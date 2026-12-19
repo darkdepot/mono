@@ -9,19 +9,21 @@ permissions:
   contents: read
 
 env:
-  CODE_SHA: 74b6cc07e5a5e2355d8a6786a4e2898595027392
+  CODE_SHA: 56c2f86dabeedd854c05d7bc5697f943911f5091
   MACHINES: 12
 
 jobs:
   four:
     name: four required tests
+    # Changed paths first; the full verification follows their result.
+    if: ${{ false }}
     runs-on: macos-26
     timeout-minutes: 20
     steps:
       # The tested code never contains this workflow file.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 74b6cc07e5a5e2355d8a6786a4e2898595027392
+          ref: 56c2f86dabeedd854c05d7bc5697f943911f5091
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -112,7 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 74b6cc07e5a5e2355d8a6786a4e2898595027392
+          ref: 56c2f86dabeedd854c05d7bc5697f943911f5091
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -171,14 +173,69 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  release:
-    name: release cycles through the product code
+  changed:
+    name: changed paths ${{ matrix.repeat }}/3
     runs-on: macos-26
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        repeat: [1, 2, 3]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 74b6cc07e5a5e2355d8a6786a4e2898595027392
+          ref: 56c2f86dabeedd854c05d7bc5697f943911f5091
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.24.0
+      - name: Run the test files of the changed paths
+        shell: bash
+        env:
+          MONO_REQUIRE_HOST_SANDBOX: "1"
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/changed"
+          mkdir -p "$out"
+          test "$(git rev-parse HEAD)" = "$CODE_SHA" || exit 1
+          test -z "$(git status --porcelain --untracked-files=all)" || exit 1
+          git show "$GITHUB_SHA:.github/probe/machine.sh" | bash > "$out/environment.txt" 2>&1
+          rc=0
+          for file in scripts/host-verification-sandbox.test.mjs scripts/pack-install.test.mjs scripts/claude-worker.test.mjs; do
+            name=$(basename "$file" .test.mjs)
+            code=0
+            node --test --test-reporter=tap "$file" > "$out/$name.tap" 2> "$out/$name.stderr" || code=$?
+            failed=$(grep -c '^not ok' "$out/$name.tap" || true)
+            echo "$name exit=$code not_ok=$failed" | tee -a "$out/summary.txt"
+            if [ "$code" != 0 ] || [ "$failed" != 0 ]; then rc=1; fi
+          done
+          grep -h -B2 -A30 '^not ok' "$out"/*.tap | head -n 400 || true
+          { hdiutil info; echo "code_dirty_lines_after=$(git status --porcelain --untracked-files=all | wc -l | tr -d ' ')"; } > "$out/after.txt" 2>&1 || true
+          exit "$rc"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: changed-${{ matrix.repeat }}
+          path: ${{ runner.temp }}/changed
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    name: release cycles ${{ matrix.mode }}
+    runs-on: macos-26
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # Serial isolates create and detach on its own machine; parallel stays as before.
+        include:
+          - { mode: parallel, workers: 3, cycles: 25 }
+          - { mode: serial, workers: 1, cycles: 40 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 56c2f86dabeedd854c05d7bc5697f943911f5091
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -196,7 +253,7 @@ jobs:
           git show "$GITHUB_SHA:.github/probe/machine.sh" | bash 2>&1 | tee "$out/environment.txt"
           git show "$GITHUB_SHA:.github/probe/release-cycles.mjs" > "$RUNNER_TEMP/release-cycles.mjs"
           rc=0
-          node "$RUNNER_TEMP/release-cycles.mjs" "$PWD" "$out" 3 25 2>&1 | tee "$out/summary.txt" || rc=$?
+          node "$RUNNER_TEMP/release-cycles.mjs" "$PWD" "$out" ${{ matrix.workers }} ${{ matrix.cycles }} 2>&1 | tee "$out/summary.txt" || rc=$?
           hdiutil info > "$out/hdiutil-info-end.txt" 2>&1 || true
           if ls "$out"/case-* >/dev/null 2>&1; then
             log show --style compact --info --start "$started" --predicate 'process CONTAINS[c] "diskimage" OR process == "hdiutil" OR process == "diskarbitrationd" OR process BEGINSWITH "fsck"' > "$out/system-log.txt" 2>&1 || true
@@ -205,13 +262,14 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: release-cycles
+          name: release-cycles-${{ matrix.mode }}
           path: ${{ runner.temp }}/release
           retention-days: 14
           if-no-files-found: error
 
   part:
     name: verify ${{ matrix.machine }}/12
+    if: ${{ false }}
     runs-on: macos-26
     timeout-minutes: 60
     strategy:
@@ -221,7 +279,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 74b6cc07e5a5e2355d8a6786a4e2898595027392
+          ref: 56c2f86dabeedd854c05d7bc5697f943911f5091
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -277,13 +335,13 @@ jobs:
   collect:
     name: collect all parts
     needs: part
-    if: ${{ always() }}
+    if: ${{ false }}
     runs-on: macos-26
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 74b6cc07e5a5e2355d8a6786a4e2898595027392
+          ref: 56c2f86dabeedd854c05d7bc5697f943911f5091
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
