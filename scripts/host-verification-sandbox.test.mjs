@@ -10,7 +10,7 @@ import { runHostVerification } from "./gate.mjs";
 import { createVerificationMount, mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, darwinUserTemp, hostVerificationSandbox } from "./host-verification-sandbox.mjs";
 import { guardVerificationRoot } from "./test-fixtures/decision-home.mjs";
 import { hostRunCheckout, removeHostCheckout, settleHostRun } from "./review-rounds.mjs";
-import { stateRoot } from "./runtime.mjs";
+import { stateRoot, tryDescriptorLock } from "./runtime.mjs";
 import { checkVolumeProbe, usableHostVerificationSandbox, verifyFixture } from "./test-fixtures/host-verification-sandbox.mjs";
 
 function layout(t, ownVolume = false) {
@@ -518,22 +518,31 @@ test("macOS shared filesystem never allows file-link before the private volume h
   } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
 });
 
-test("a second busy create keeps both causes and a dead holder does not block the disk queue", {
+test("a second busy create keeps both causes and waits for the disk queue holder", {
   skip: process.platform !== 'darwin' && 'macOS only',
-}, t => {
+}, async t => {
   const { checkout } = layout(t);
   const parent = path.dirname(checkout);
   t.mock.method(os, 'userInfo', () => ({ homedir: parent }));
   const mount = fs.mkdtempSync(path.join(parent, '.mv')), image = checkout + '.sparseimage';
-  // A queue folder left by a process that is gone.
-  const queue = path.join(stateRoot(), 'verification-disk.lock');
-  const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout;
+  const queue = path.join(fs.realpathSync(parent), '.mono-agent-workflow', 'verification-disk-queue');
   fs.mkdirSync(queue, { recursive: true });
-  fs.writeFileSync(path.join(queue, 'pid'), dead);
+  // Another Mono process holds the queue and exits without closing it.
+  const runtime = new URL('./runtime.mjs', import.meta.url).href;
+  const holder = childProcess.spawn(process.execPath, ['--input-type=module', '-e',
+    `import fs from 'node:fs'; import { tryDescriptorLock } from ${JSON.stringify(runtime)};
+     const fd = fs.openSync(${JSON.stringify(queue)}, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+     if (!tryDescriptorLock(fd, { exclusive: true })) process.exit(3);
+     process.stdout.write('held'); setTimeout(() => process.exit(0), 700);`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = new Promise(resolve => holder.on('exit', (code) => resolve({ code, at: Date.now() })));
+  await new Promise((resolve, reject) => { holder.stdout.once('data', resolve); holder.once('exit', reject); });
   const original = childProcess.execFileSync, seen = [];
-  let listed = false;
+  let listed = false, firstDisk = 0;
   t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
     if (bin !== '/usr/bin/hdiutil') return original(bin, args, options);
+    firstDisk ||= Date.now();
+    // hdiutil inherits the queue descriptor while it runs.
+    assert.equal(options.stdio.length, 4);
     seen.push(args[0] === 'detach' ? args.at(-1) : args[0]);
     if (args[0] === 'create') {
       fs.writeFileSync(args.at(-1), 'empty fixture');
@@ -549,9 +558,15 @@ test("a second busy create keeps both causes and a dead holder does not block th
   syncBuiltinESMExports();
   try {
     assert.throws(() => mountVerificationVolume(checkout, mount), /create failed - Resource busy[^]*second failure/);
+    const { code, at } = await exited;
+    assert.equal(code, 0);
+    assert.ok(firstDisk >= at, 'a disk step ran while another process held the queue');
     assert.deepEqual(seen.filter(step => step !== 'info'), ['create', '/dev/disk96', 'create']);
-    for (const file of [mount, image, checkout + '.mount', queue]) assert.equal(fs.existsSync(file), false, file);
-  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+    for (const file of [mount, image, checkout + '.mount']) assert.equal(fs.existsSync(file), false, file);
+    // The queue folder stays and is free again.
+    const fd = fs.openSync(queue, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try { assert.equal(tryDescriptorLock(fd, { exclusive: true }), true); } finally { fs.closeSync(fd); }
+  } finally { holder.kill(); t.mock.restoreAll(); syncBuiltinESMExports(); }
 });
 
 // Exercise node:test teardown and the independent decision-home exit hook

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { stateRoot, validateEvidenceGrants } from "./runtime.mjs";
+import { tryDescriptorLock, validateEvidenceGrants } from "./runtime.mjs";
 import { decisionRoots, mountName, mountParent, protectedLocation, verificationMount } from "./decision-storage.mjs";
 
 // Old attempts can still be using these directories when a newer collector runs.
@@ -66,7 +66,10 @@ export function createHostVerificationTemp() {
 // link and rename across the user-temp boundary then fail with EXDEV.
 // The image and recovery record live beside the checkout, never in shared T.
 function disk(...args) {
-  try { return execFileSync('/usr/bin/hdiutil', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); }
+  // Inside the disk queue hdiutil inherits the lock descriptor, so the lock
+  // stays held while hdiutil runs even if this process is killed first.
+  const stdio = ['ignore', 'pipe', 'pipe', ...(queueFd === null ? [] : [queueFd])];
+  try { return execFileSync('/usr/bin/hdiutil', args, { encoding: 'utf8', stdio }); }
   catch (error) {
     // Node already appends stderr to the message. Keep the exit status too.
     error.message += `\nhdiutil ${args[0]}: exit ${error.status ?? 'none'}, signal ${error.signal ?? 'none'}`;
@@ -76,36 +79,25 @@ function disk(...args) {
 
 // Concurrent hdiutil create, attach and detach on one Mac leave images busy and
 // stuck. Mono processes of this user take these disk steps one at a time; the
-// verification itself runs outside the queue. The folder lives in the state
-// root, which the verification sandbox cannot write.
+// verification itself runs outside the queue. The queue is an exclusive flock
+// on one permanent folder in the account's own Mono home, the same for every
+// state root and closed to the verification sandbox. It is never renamed or
+// removed: the lock ends when the last descriptor closes, also on exit.
 const QUEUE_WAIT_MS = 15 * 60 * 1000;
 const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+let queueFd = null;
 function inDiskQueue(action) {
-  const queue = path.join(stateRoot(), 'verification-disk.lock');
-  fs.mkdirSync(path.dirname(queue), { recursive: true, mode: 0o700 });
-  for (const started = Date.now(); ;) {
-    try { fs.mkdirSync(queue, { mode: 0o700 }); break; }
-    catch (error) { if (error.code !== 'EEXIST') throw error; }
-    // A holder that died leaves its folder: take it over only when its process is gone.
-    let holder = NaN, age = 0;
-    try { age = Date.now() - fs.statSync(queue).mtimeMs; holder = Number(fs.readFileSync(path.join(queue, 'pid'), 'utf8')); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
-    let gone = false;
-    if (Number.isInteger(holder) && holder > 0) {
-      try { process.kill(holder, 0); } catch (error) { gone = error.code === 'ESRCH'; }
-    } else gone = age > 10_000;
-    if (gone) {
-      const stale = queue + '.stale-' + process.pid + '-' + Date.now();
-      try { fs.renameSync(queue, stale); fs.rmSync(stale, { recursive: true, force: true }); continue; }
-      catch (error) { if (error.code !== 'ENOENT') throw error; }
-    }
-    if (Date.now() - started > QUEUE_WAIT_MS) throw new Error('verification disk queue is still held by process ' + holder);
-    pause(50);
-  }
+  const queue = path.join(fs.realpathSync(os.userInfo().homedir), '.mono-agent-workflow', 'verification-disk-queue');
+  fs.mkdirSync(queue, { recursive: true, mode: 0o700 });
+  const fd = fs.openSync(queue, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
   try {
-    fs.writeFileSync(path.join(queue, 'pid'), String(process.pid), { flag: 'wx', mode: 0o600 });
+    for (const started = Date.now(); !tryDescriptorLock(fd, { exclusive: true, label: 'verification disk queue' });) {
+      if (Date.now() - started > QUEUE_WAIT_MS) throw new Error('verification disk queue is still held after 15 minutes: ' + queue);
+      pause(50);
+    }
+    queueFd = fd;
     return action();
-  } finally { fs.rmSync(queue, { recursive: true, force: true }); }
+  } finally { queueFd = null; fs.closeSync(fd); }
 }
 
 export function mountVerificationVolume(checkout, mount) {
