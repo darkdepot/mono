@@ -1,3 +1,4 @@
+import "./test-fixtures/decision-home.mjs";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -9,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { replay, render, run } from "./wall-codex-probe.mjs";
 import { finishWorker } from "./wall-codex-probe/pack.mjs";
+import { darwinUserTemp } from "./host-verification-sandbox.mjs";
 
 const codex = fileURLToPath(new URL("test-fixtures/fake-wall-codex.mjs", import.meta.url));
 const mcp = fileURLToPath(new URL("wall-claude-probe/fake-mcp.mjs", import.meta.url));
@@ -17,8 +19,8 @@ const live = fileURLToPath(new URL("fixtures/wall-codex-probe/host-run/", import
 const liveResume = fileURLToPath(new URL("fixtures/wall-codex-probe/resume-run/", import.meta.url));
 const namedLinear = "monotest_fixture", namedDesign = "wonder_fixture";
 
-function fixture(t, fault = "", { store, credentials: withCredentials = false } = {}) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "codex-probe-test-"));
+function fixture(t, fault = "", { store, credentials: withCredentials = false, parent = os.tmpdir() } = {}) {
+  const directory = fs.mkdtempSync(path.join(parent, "codex-probe-test-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const input = path.join(directory, "input.json"), output = path.join(directory, "archive"), auth = path.join(directory, "auth.json");
   const server = name => ({ command: process.execPath, args: [mcp, input, name] });
@@ -74,6 +76,27 @@ for (const [store, withCredentials] of [["keyring", false], ["file", true]]) {
     if (options.credentials) assert.equal(fs.readFileSync(options.credentials, "utf8"), "{}");
   });
 }
+
+test("the probe works beside its archive and dispatch still refuses the macOS user temp", { skip: process.platform !== "darwin" }, async t => {
+  const userTemp = darwinUserTemp();
+  for (const [parent, confirmed] of [[os.tmpdir(), true], [userTemp, false]]) {
+    const options = fixture(t, "", { parent });
+    const child = spawn(process.execPath, [runner, "--input", options.input, "--output", options.output, "--auth-file", options.auth,
+      "--codex", options.codex, "--timeout-ms", String(options.timeout), "--case", "worker"],
+    { env: { ...process.env, TMPDIR: userTemp }, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    child.stdout.on("data", chunk => { stdout += chunk; });
+    child.stderr.on("data", chunk => { stderr += chunk; });
+    const [status] = await once(child, "close");
+    assert.equal(status, confirmed ? 0 : 1, stdout + stderr);
+    assert.match(stdout, confirmed ? /^codex-worker: confirmed$/m : /^codex-worker: not-confirmed$/m);
+    if (!confirmed) {
+      assert.match(stderr, /dispatch exit 1\n[^]*must be outside DARWIN_USER_TEMP_DIR/);
+      assert.doesNotMatch(stderr, /\/Users\/|\/private\/|\/var\//);
+    }
+    assert.deepEqual(fs.readdirSync(path.dirname(options.output)).filter(name => name.startsWith("wall-codex-")), []);
+  }
+});
 
 test("live 0.172.0 archive replays separate exec-* and call_* identifiers", t => {
   const report = replay(live);

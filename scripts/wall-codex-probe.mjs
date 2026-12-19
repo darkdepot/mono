@@ -193,7 +193,9 @@ export async function run({ input: inputFile, output, codex = "codex", auth, cre
   // Reserve the archive before any sessions, including version diagnostics.
   fs.mkdirSync(output, { mode: 0o700 });
   fs.mkdirSync(path.join(output, "journals"), { mode: 0o700 });
-  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wall-codex-")));
+  // Dispatch refuses a product in Darwin's shared user temp. Work beside the
+  // archive, so an archive path inside that directory is still refused.
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(path.dirname(path.resolve(output)), "wall-codex-")));
   const home = path.join(directory, "codex-home");
   let preserveDirectory = false;
   try {
