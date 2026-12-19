@@ -564,15 +564,22 @@ function checkReady(location, release, cwd) {
       'не подтверждён профиль ' + profile);
   }
   const codex = progress.places.find(p => p.kind === 'codex' && p.place === progress.workbench.codex);
-  requireState(codex?.verified && codex.actual === version && codex.folders.length === 1, 'нет подтверждения Codex');
+  requireState(codex?.verified && codex.actual === version && codex.folders.length === 1,
+    `нет подтверждения Codex в ${progress.workbench.codex}, ожидалась версия ${version}, найдена ${codex?.actual ?? 'неизвестна'}`);
   if (release) {
-    requireState(codex.place === path.resolve(process.env.CODEX_HOME || path.join(home, '.codex')),
-      'другая активная установка Codex, ожидалась ' + codex.place);
-    const entries = codexEntries(codex, process.env).filter(row => row.pluginId === 'mono@mono-marketplace');
-    const found = entries.map(row => row.version).join(', ') || 'неизвестна';
-    requireState(entries.length === 1 && entries[0].enabled !== false && entries[0].version === version &&
-      entries[0].source?.path === codex.folders[0] && codexRef(codex) === 'v' + version,
-      `не подтверждена регистрация Codex в ${codex.place}, ожидалась версия ${version}, найдена ${found}`);
+    const active = path.resolve(process.env.CODEX_HOME || path.join(home, '.codex'));
+    requireState(codex.place === active,
+      `другая активная установка Codex в ${active}, ожидалась версия ${version} в ${codex.place}, найденная версия неизвестна`);
+    let found = 'неизвестна';
+    try {
+      const entries = codexEntries(codex, process.env).filter(row => row.pluginId === 'mono@mono-marketplace');
+      found = entries.map(row => row.version).join(', ') || found;
+      if (entries.length !== 1 || entries[0].enabled === false || entries[0].version !== version ||
+          entries[0].source?.path !== codex.folders[0] || codexRef(codex) !== 'v' + version)
+        throw new Error('не совпадают версия, папка или источник');
+    } catch (error) {
+      requireState(false, `не подтверждена регистрация Codex в ${codex.place}, ожидалась версия ${version}, найдена ${found}. ${error.message}`);
+    }
   }
   const selected = release ? undefined : [selectProduct(ready, cwd)];
   checkWorkbenchProfiles(ready, home, sha, progress.places, selected, cwd);

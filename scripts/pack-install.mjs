@@ -153,6 +153,9 @@ export function installed(place, env, wave = true) {
     version: row.version, installPath: row.source?.path, ...codexProof(row.source?.path, env, wave),
   }));
 }
+function versionContext(place, expected, actual) {
+  return `${place.place}: expected ${expected.version}, found ${actual || 'unknown'}`;
+}
 function inspect(place, expected, { env, wave }, pins = true) {
   let entries = [];
   try {
@@ -181,7 +184,7 @@ function inspect(place, expected, { env, wave }, pins = true) {
     const actual = entries.map(row => row.version).join(',') || null;
     return { ...place, expected: expected.version, actual,
       folders: entries.map(row => row.installPath).filter(folder => path.isAbsolute(folder ?? '')), verified: false,
-      error: `${place.place}: expected ${expected.version}, found ${actual ?? 'unknown'}: ${error.message}` };
+      error: `${versionContext(place, expected, actual)}: ${error.message}` };
   }
 }
 function profilePins(place) {
@@ -370,7 +373,8 @@ export async function recoverInstallWave(root, sha) {
 export async function replayClosedWave(args, places, close = closeDrain) {
   const file = path.join(args.root, 'landing/installed', `${args['install-sha']}.json`);
   if (!fs.existsSync(file)) return false;
-  if (places.some(place => !place.verified)) throw new Error('closed wave differs from installed places; use standalone repair');
+  const failed = places.find(place => !place.verified);
+  if (failed) throw new Error('closed wave differs from installed places; use standalone repair: ' + failed.error);
   const archive = readJson(file);
   const result = await close({ ...args, evidence: archive.evidence ?? JSON.stringify(places) }, { underInstallLocks: true });
   if (result.code !== 0) throw new Error('landing-drain close replay refused installation');
@@ -657,17 +661,22 @@ export async function installPack(input, overrides = {}) {
         if (errors.length) throw new Error(errors.join('; '));
       }
       const previousState = place => {
-        const tags = [...new Set(place.entries.map(row => `v${row.version}`))];
-        if (tags.length > 1) throw new Error(`multiple previous versions at ${place.place}`);
-        const prior = tags.length ? target(tags[0]) : null;
-        if (prior && place.entries.some(row => row.gitCommitSha !== prior.sha)) {
-          // Only repair a missing proof for this exact previously verified
-          // cache. Never infer a rollback SHA from an unverified version.
-          const known = progress.places?.find(p => p.verified && p.place === place.place && p.actual === prior.version);
-          if (!wb || place.kind !== 'codex' || !known || place.entries.some(row => !known.folders?.includes(row.installPath)) ||
-              prior.sha !== expected.sha || place.entries.some(row => row.revision != null))
-            throw new Error(`previous commit differs from release tag at ${place.place}: expected ${expected.version}, found ${prior.version}`);
-          for (const row of place.entries) verifyTree(row.installPath, prior, place.kind);
+        const versions = [...new Set(place.entries.map(row => row.version))];
+        let prior = null;
+        try {
+          if (versions.length > 1) throw new Error('multiple previous versions');
+          if (versions.length) prior = target('v' + versions[0]);
+          if (prior && place.entries.some(row => row.gitCommitSha !== prior.sha)) {
+            // Only a previously verified Workbench cache can recover a lost proof.
+            // A fallback Git HEAD is not a recorded Codex revision.
+            const known = progress.places?.find(p => p.verified && p.place === place.place && p.actual === prior.version);
+            if (!wb || place.kind !== 'codex' || !known || place.entries.some(row => !known.folders?.includes(row.installPath)) ||
+                prior.sha !== expected.sha || place.entries.some(row => row.revision != null))
+              throw new Error('previous commit differs from release tag');
+            for (const row of place.entries) verifyTree(row.installPath, prior, place.kind);
+          }
+        } catch (error) {
+          throw new Error(`${versionContext(place, expected, versions.join(','))}: ${error.message}`, { cause: error });
         }
         const profileRecords = place.kind === 'claude' ? profilePins(place) : undefined;
         const projectScope = place.workbenchProject ? { workbenchProject: place.workbenchProject } : {};

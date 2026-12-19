@@ -2730,6 +2730,19 @@ test('Codex proof agrees in installer and Deploy across metadata states and repe
     else fs.writeFileSync(file, revision === '{' ? revision : JSON.stringify({ revision }));
     await check(false, accepted);
   });
+  await t.test('a broken Git directory cannot borrow the matching HEAD of a parent', async () => {
+    fs.unlinkSync(file);
+    const local = path.join(folder, '.git'), parent = path.join(folder, '..', '.git');
+    fs.renameSync(local, parent);
+    fs.mkdirSync(local);
+    try {
+      assert.equal(git('rev-parse', 'HEAD').toString().trim(), sha);
+      await check(false, false);
+    } finally {
+      fs.rmdirSync(local);
+      fs.renameSync(parent, local);
+    }
+  });
   for (const wave of [true, false]) await t.test('repeat with wave=' + wave, async () => {
     atomicJson(file, { revision: sha });
     result = await f.run({ wave });
@@ -2748,6 +2761,14 @@ test('Codex proof agrees in installer and Deploy across metadata states and repe
     const release = releaseCheck(f, result);
     assert.notEqual(release.status, 0);
     assert.ok(release.stderr.includes(f.env.CODEX_HOME), release.stderr);
+  });
+  await t.test('a closed wave reports the place and versions on missing proof', async () => {
+    atomicJson(path.join(f.root, 'landing/installed', sha + '.json'), { closed: true });
+    const refused = await f.run({ wave: true });
+    assert.equal(refused.outcome, 'stopped');
+    assert.match(refused.reason, /closed wave differs/);
+    assert.ok(refused.reason.includes(f.env.CODEX_HOME), refused.reason);
+    assert.match(refused.reason, /1\.2\.0.*1\.2\.0/);
   });
 });
 
@@ -2811,10 +2832,8 @@ for (const fault of ['unverified', 'actual', 'folders', 'baseline alone', 'other
     const offset = f.calls().length, refused = await f.run();
     assert.equal(refused.outcome, 'stopped', refused.reason ?? refused.outcome);
     assert.match(refused.reason, fault === 'second tree' ? /tree differs.*executable/ : /previous commit differs/);
-    if (fault === 'other release') {
-      assert.ok(refused.reason.includes(f.env.CODEX_HOME));
-      assert.match(refused.reason, /1\.2\.0.*1\.1\.0/);
-    }
+    assert.ok(refused.reason.includes(f.env.CODEX_HOME), refused.reason);
+    assert.match(refused.reason, fault === 'other release' ? /1\.2\.0.*1\.1\.0/ : /1\.2\.0.*1\.2\.0/);
     assert.ok(!f.calls().slice(offset).some(c => c.args[1] === 'marketplace'));
   });
 }
@@ -2850,4 +2869,16 @@ test('Deploy names the Codex home and both versions when the active version chan
   assert.notEqual(release.status, 0);
   assert.ok(release.stderr.includes(f.env.CODEX_HOME), release.stderr);
   assert.match(release.stderr, /1\.2\.0.*1\.1\.0/);
+});
+
+test('Deploy preserves the place and versions when Codex reports a different marketplace source', async t => {
+  const f = workbenchFixture(t), result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  const file = path.join(f.env.CODEX_HOME, 'config.toml');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('darkdepot/mono', 'elsewhere/mono'));
+  const release = releaseCheck(f, result);
+  assert.notEqual(release.status, 0);
+  assert.match(release.stderr, /marketplace source differs/);
+  assert.ok(release.stderr.includes(f.env.CODEX_HOME), release.stderr);
+  assert.match(release.stderr, /1\.2\.0.*1\.2\.0/);
 });

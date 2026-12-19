@@ -26,7 +26,7 @@ export function codexProof(folder, env, wave) {
     }
     // Do not borrow HEAD from a parent checkout containing the cache.
     if (wave === false && fs.lstatSync(path.join(folder, '.git')).isDirectory())
-      return { ...unknown, gitCommitSha: releaseGit(folder, env)('rev-parse', 'HEAD') };
+      return { ...unknown, gitCommitSha: releaseGit(folder, env)('--git-dir=.git', 'rev-parse', 'HEAD') };
   } catch { /* Unreadable or malformed proof cannot verify a copy. */ }
   return unknown;
 }
