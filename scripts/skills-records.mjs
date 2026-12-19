@@ -960,11 +960,18 @@ function textApprovalCheck(request,write,data,dump,{createProject,packageStart,b
 }
 
 export function runRecordGate(request,args,gateResults) {
- const env=request.host==='codex'&&request.designHome?{...process.env,HOME:request.designHome}:process.env;
+ const command=args[1],home=request.designHome;
+ if(request.host==='codex'&&command==='design'&&
+    (typeof home!=='string'||!path.isAbsolute(home)||!fs.lstatSync(home,{throwIfNoEntry:false})?.isDirectory()||
+     fs.realpathSync(home)===fs.realpathSync(os.homedir()))) {
+  const result={ok:false,code:'stale-images',detail:'архива нет в отдельном тестовом доме (designHome)'};
+  gateResults.push({command,exitCode:null,result});
+  throw new Error(`idea-gate design: stale-images — ${result.detail}`);
+ }
+ const env=request.host==='codex'&&home?{...process.env,HOME:home}:process.env;
  const run=spawnSync(process.execPath,args,{encoding:'utf8',env});
  let result;
  try{result=JSON.parse(run.stdout.trim().split('\n').at(-1));}catch{missing('idea-gate result unreadable');}
- const command=args[1];
  gateResults.push({command,exitCode:run.status,result});
  if(run.status!==0||!result.ok)throw new Error(`idea-gate ${command}: ${result.code}${result.detail?' — '+result.detail:''}`);
 }
@@ -1368,6 +1375,8 @@ export function resumeScenarioRecords({resumeEvidence,bindingsFile,prepareReview
  }
  for(const key of ['approvalBindings','presentationBindings','gates'])if(bindings[key]!==undefined&&!isDeepStrictEqual(bindings[key],saved.request[key]))throw new Error('saved bindings changed; resume refused');
  const result=verifyRecords({...saved.request,rubric:bindings.rubric??saved.request.rubric});
+ // A failed archive check stops before the rubric can be computed.
+ if(result.status==='failed'&&result.gateResults?.some(g=>g.result.code==='stale-images'))return {...result,reviewEvidence:resumeEvidence};
  if((result.rubricDigest??null)!==(saved.rubricDigest??null))throw new Error(saved.rubricDigest?'saved rubric digest changed; resume refused':'review preparation required: no saved rubric digest');
  return {...result,reviewEvidence:resumeEvidence};
 }

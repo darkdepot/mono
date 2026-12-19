@@ -582,7 +582,8 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   }
   if (current && ['Agent', 'Task'].includes(current.call.name)) uniqueDefinition(ctx, current.call.input.subagent_type);
   if (ctx.bundle.mode === 'work') closedInstall();
-  return { ...evidence, path: entry.path, call: entry.meta.toolUseId, target };
+  return { ...evidence, path: entry.path, call: entry.meta.toolUseId, target,
+    ...(launch && log.summaries.length ? { summaries: log.summaries } : {}) };
 }
 
 export async function guard(name, input, pointer) {

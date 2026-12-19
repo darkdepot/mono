@@ -2789,7 +2789,10 @@ Run full verification and Claude scenario suites from a terminal outside Workben
 The host check runs before any checks or scenarios. A Codex-only suite may run
 inside Workbench. For Codex Design use a separate test home with memory at
 `<home>/.mono-agent-workflow/design/<product>/memory.md`. Design and subsequent
-record checks in the chain use this home. Only Design gets the archive write grant.
+record checks in the chain use this home. For a mixed suite set separate
+`designMemoryFile.claude` and `designMemoryFile.codex` paths. Claude keeps its
+existing home. A standalone Codex Design record check requires the same
+`designHome` as the run. Only Design gets the archive write grant.
 
 `node --test scripts/workbench*.test.mjs scripts/agent-launch.test.mjs`
 checks the Workbench definitions, private probe permissions, Agent and Task

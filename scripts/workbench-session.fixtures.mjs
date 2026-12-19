@@ -74,7 +74,9 @@ const refused = (run, reason = /Workbench/, status = 2) => {
 const use = (id, name, input = {}) => ({ type: 'tool_use', id, name, input });
 const answer = (id, result) => ({ type: 'tool_result', tool_use_id: id,
   content: [{ type: 'text', text: JSON.stringify(result) }] });
-const loadLinear = op => [use('load-linear', 'ToolSearch', { query: 'select:' + linear + op }), answer('load-linear', {})];
+const schemaResult = (id, name) => ({ type: 'tool_result', tool_use_id: id,
+  content: [{ type: 'tool_reference', tool_name: name }] });
+const loadLinear = op => [use('load-linear', 'ToolSearch', { query: 'select:' + linear + op }), schemaResult('load-linear', linear + op)];
 const delta = (addedNames, removedNames = []) => ({ type: 'attachment',
   attachment: { type: 'deferred_tools_delta', addedNames, removedNames } });
 const listing = addedTypes => ({ type: 'attachment', attachment: { type: 'agent_listing_delta', addedTypes, removedTypes: [] } });
@@ -236,7 +238,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
     } else {
       ok(executed);
       if (/__(save_|create_|prepare_)/.test(part.name)) stats.writes++;
-      if (result) child.push(answer(part.id, result));
+      if (result) child.push(part.name === 'ToolSearch' ? schemaResult(part.id, part.input.query.slice(7)) : answer(part.id, result));
     }
     sync();
   }
@@ -747,6 +749,8 @@ for (const profile of ['claude', 'claude-depot']) {
     f.child.push(boundary, summary, delta(f.child[0].attachment.addedNames));
     send('last-resume', 'Продолжи и заверши исходную проверку');
     f.child.push(...(profile === 'claude' ? [signed, noticeRow, thinking, handback, delivered] : [native, receipt]));
+    // Compaction may also occur after the handback, before publication.
+    f.child.push(boundary, summary, delta(f.child[0].attachment.addedNames));
     f.sync();
     let turn = ok(check('publication-claude-begin'));
     send('publication-' + turn.turn, turn.prompt);
@@ -1667,6 +1671,12 @@ for (const create of [false, true]) test('first Linear read waits for exact succ
   const read = use('own', linear + op, { query: create ? 'Q' : project });
   const result = answer('own', create ? { key: 'Q', id: team } : record);
   f.action(read, null, /нет загрузки инструмента/);
+  for (const content of [[], '', [{ type: 'text', text: 'No matching tools found' }],
+    [{ type: 'tool_reference', tool_name: linear + 'get_issue' }]]) {
+    f.child.push(search, { ...loaded, content });
+    f.action(read, null, /нет загрузки инструмента/);
+    f.child.splice(-2);
+  }
   f.action(use('wrong', 'ToolSearch', { query: 'select:' + linear + (create ? 'get_project' : 'get_team') }),
     null, /нет загрузки инструмента/);
   f.child.push(search);

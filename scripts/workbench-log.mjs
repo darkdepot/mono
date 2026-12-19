@@ -39,7 +39,7 @@ export function successfulHandback(reply, requireDelivery = false) {
 
 export function timeline(rows, session, cwd, agentId, role) {
   const tools = new Set(), agents = new Set(), ids = new Set(), results = new Set();
-  const events = [], instructions = [];
+  const events = [], instructions = [], summaries = [];
   const checkedDirs = new Set([cwd]);
   let compact, restored = false, lastDir = cwd;
   for (const row of rows) {
@@ -69,6 +69,7 @@ export function timeline(rows, session, cwd, agentId, role) {
     if (compact && !compact.summary && row.type === 'user' && row.isCompactSummary === true &&
         calls(row).every(part => part.type === 'text')) {
       compact.summary = true;
+      summaries.push(rows.indexOf(row));
       continue;
     }
     if (compact && row.type === 'user' && hostNotice(row) && calls(row).every(part => part.type === 'text')) continue;
@@ -130,7 +131,7 @@ export function timeline(rows, session, cwd, agentId, role) {
   }
   need(lastDir === cwd, 'вернитесь в папку запуска Workbench');
   need(!compact, 'нет полного каталога после сжатия');
-  return { rows, events, tools, agents, instructions };
+  return { rows, events, tools, agents, instructions, summaries };
 }
 
 export function exactCall(log, id, input) {
@@ -319,7 +320,13 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
     if (event.type === 'tool_result') {
       if (searches.has(event.tool_use_id)) {
         need(!event.is_error, 'нет загрузки инструмента: отказ ToolSearch при загрузке схемы Linear');
-        loaded = searches.get(event.tool_use_id);
+        const query = searches.get(event.tool_use_id);
+        if (firstRead) {
+          need(Array.isArray(event.content) && event.content.some(part =>
+            part?.type === 'tool_reference' && 'select:' + part.tool_name === query),
+          'нет загрузки инструмента: ToolSearch не вернул запрошенную схему Linear');
+          loaded = query;
+        }
         continue;
       }
       if (transfer && event.tool_use_id === transfer) {

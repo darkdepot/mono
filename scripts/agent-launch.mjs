@@ -597,7 +597,10 @@ export function verifyClaudeQaLog(log, agentId, launch, reconcile = false, budge
     if (events.some(row => !row || typeof row !== 'object' || Array.isArray(row))) throw new Error('invalid session event');
   } catch { reject(route.role, route, 'журнал запущенного помощника Claude прочитать не удалось'); }
   const verified = verifyAgentModel(events, route, { native: true, agentId });
-  if (wbName(launch.agent)) after({ name: launch.agent, session: verified.session, agent: agentId, log, launch, reconcile }, budget);
+  if (wbName(launch.agent)) {
+    const workbench = after({ name: launch.agent, session: verified.session, agent: agentId, log, launch, reconcile }, budget);
+    if (workbench.summaries) verified.summaries = workbench.summaries;
+  }
   const marker = `mono-qa launch: ${launch.id}`;
   const launched = events.some(row => {
     if (row.type !== 'user' || row.agentId !== agentId || sessionId(row) !== verified.session) return false;

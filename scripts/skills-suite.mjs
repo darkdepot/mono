@@ -78,7 +78,7 @@ function testDesignHome({designMemoryFile: file, cwd}) {
   }
   if(fs.existsSync(home)&&fs.realpathSync(home)===fs.realpathSync(os.homedir()))invalid();
   const config=json(path.join(cwd,'.agents/mono-workflow.config.json'));
-  if(designProductDirectory(config,cwd,root)!==product)invalid();
+  if(designProductDirectory(config,path.resolve(cwd),root)!==product)invalid();
   return home;
 }
 
@@ -141,6 +141,8 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
   const results=[],exportLeftovers=new Set(saved.exportLeftovers??[]);
   runs: for (const unit of selection.units) for (const host of selection.hosts) {
     const projectName=`monotest-${request.runId}-${host}-${unit.id}`;
+    const designMemoryFile=typeof request.designMemoryFile==='string'
+      ? request.designMemoryFile : request.designMemoryFile?.[host];
     let project=null,previousResult=null,designHome;const chainExchanges=[],sessions=[];
     // MONO-485: earlier passed text stages of this chain; a later record under an
     // inherited step binds to the owner's forward words found in them.
@@ -161,8 +163,8 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
           if(!parent.session)throw new Error('same-session continuation: parent conversation session missing');
           continueSession=parent.session;continued=sessions.at(-1).stage==='design'?'parent':'self';
         }
-        if(host==='codex' && catalog.scenarios.get(key)?.stage==='design' && request.designMemoryFile) {
-          designHome=testDesignHome(request);
+        if(host==='codex' && catalog.scenarios.get(key)?.stage==='design' && designMemoryFile) {
+          designHome=testDesignHome({designMemoryFile,cwd:request.cwd});
         }
         if(prior) {
           scenario=catalog.scenarios.get(key);runRequest=prior.runRequest;result=prior.run;
@@ -188,9 +190,9 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
         const servers={...request.mcpServers};
         let exportRunDir;
         if (scenario.stage === 'design') {
-          if (!Array.isArray(request.paper?.fileIds) || !request.paper.fileIds.length || request.paper.fileIds.some(id=>typeof id!=='string'||!id.trim()) || !request.paper.command || !Array.isArray(request.paper.args) || !path.isAbsolute(request.designMemoryFile ?? '')) throw new Error('Design requires nonempty fileIds, Paper command/args and test designMemoryFile');
+          if (!Array.isArray(request.paper?.fileIds) || !request.paper.fileIds.length || request.paper.fileIds.some(id=>typeof id!=='string'||!id.trim()) || !request.paper.command || !Array.isArray(request.paper.args) || !path.isAbsolute(designMemoryFile ?? '')) throw new Error('Design requires nonempty fileIds, Paper command/args and test designMemoryFile');
           exportRunDir=outputDir+'-exports';fs.mkdirSync(exportRunDir);
-          fs.mkdirSync(path.join(path.dirname(request.designMemoryFile),'approved'),{recursive:true});
+          fs.mkdirSync(path.join(path.dirname(designMemoryFile),'approved'),{recursive:true});
           const guardFile=path.join(request.outputDir,`${unit.id}-${host}-${position}-paper.json`);
           fs.writeFileSync(guardFile,JSON.stringify({...request.paper,exportDir:request.paper.exportDir ?? path.join(os.homedir(),'Downloads'),exportRunDir,log:guardFile+'.jsonl'})+'\n',{flag:'wx'});
           paperLog=guardFile+'.jsonl';
@@ -198,7 +200,7 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
         }
         const memorySeed=scenario.stage==='design' ? json(catalogFile(catalog.root,scenario.seed)).designMemory : null;
         if(memorySeed?.mainFileRequired && (request.paper.fileIds.length<2 || request.paper.fileIds[0]===request.paper.fileIds[1])) throw new Error('Design main-file scenario requires distinct sandbox and main fileIds');
-        const designMemory=memorySeed ? {...memorySeed,memoryFile:request.designMemoryFile,firstLine:`Репозиторий: ${request.cwd}`,fileId:request.paper.fileIds[0],mainFileId:request.paper.fileIds[1]??null} : null;
+        const designMemory=memorySeed ? {...memorySeed,memoryFile:designMemoryFile,firstLine:`Репозиторий: ${path.resolve(request.cwd)}`,fileId:request.paper.fileIds[0],mainFileId:request.paper.fileIds[1]??null} : null;
         if(seed&&designMemory)seed.designMemory=designMemory;
         const target=catalog.scenarios.get(unit.target);
         if (!target) throw new Error('selected unit target missing');
@@ -207,12 +209,12 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
           const destination=catalog.scenarios.get(nextKey)?.stage;
           if(!flow.expectedReplies.some(r=>r.outcome.startNext&&permittedStages(r).includes(destination)))throw new Error('chain has no predefined next-stage permission');
         }
-        const prompt=scenarioPrompt({scenario:{...scenario,brief},host,seed,seedProjectFile,projectName,projectFile,project,next,packRoot:request.packRoot,paper:scenario.stage==='design'?request.paper:null,designMemoryFile:request.designMemoryFile,
+        const prompt=scenarioPrompt({scenario:{...scenario,brief},host,seed,seedProjectFile,projectName,projectFile,project,next,packRoot:request.packRoot,paper:scenario.stage==='design'?request.paper:null,designMemoryFile,
           designMemory,
           productName:catalog.index.productName,skillPrefix:catalog.index.skillPrefix,routeHint:release?catalog.index.release.routeHint:scenario.routeHint??catalog.index.routeHints?.[next],continued});
         runRequest={host,cwd:request.cwd,packRoot:request.packRoot,outputDir,authFile:request.authFile,...(continueSession?{continueSession}:{}),
           ...(designHome?{designHome}:{}),
-          ...(scenario.stage==='design'?{writableRoots:[path.dirname(request.designMemoryFile),path.join(path.dirname(request.designMemoryFile),'approved'),exportRunDir]}:{}),
+          ...(scenario.stage==='design'?{writableRoots:[path.dirname(designMemoryFile),path.join(path.dirname(designMemoryFile),'approved'),exportRunDir]}:{}),
           timeoutMs:request.timeoutMs ?? 1_800_000,idleMs:20_000,maxTurns:request.maxTurns??128,mcpServers:servers,
           workspaceProof:proof,
           ...(seed?{seed:{prompt:seedPrompt({seed,projectName,projectFile:seedProjectFile,dumpDir,packRoot:request.packRoot,brief}),projectName,projectFile:seedProjectFile,dumpDir,expectedStage:seed.entryStage??null,configFile:path.join(request.cwd,'.agents/mono-workflow.config.json')}}:{}),
@@ -270,7 +272,10 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
       sessions.push({stage:scenario?.stage,session:result?.session,continuation:scenario?.continuation});
       const item={durationMs:Date.now()-stageStart,monotestTasks:result.records?.monotestTasks??null,unit:unit.id,scenario:key,host,status:result.status,outputDir,result};results.push(item);
       const files=[outputDir+'-request.json',outputDir+'-project.json',result.records?.reviewEvidence].filter(file=>file&&fs.existsSync(file)).map(file=>[file,rubricDigest(fs.readFileSync(file,'utf8'))]);
-      checkpoints.push({unit:unit.id,scenario:key,host,run:stageRun,runRequest,project:observedProject??project??seedProject,reviewEvidence:result.records?.reviewEvidence??prior?.reviewEvidence,records:result.records,files});saveState();
+      // A failed resume must not replace the original capture with a failed run.
+      if(prior && result.status==='failed')checkpoints.push(prior);
+      else checkpoints.push({unit:unit.id,scenario:key,host,run:stageRun,runRequest,project:observedProject??project??seedProject,reviewEvidence:result.records?.reviewEvidence??prior?.reviewEvidence,records:result.records,files});
+      saveState();
       if(result.records?.stop)break runs;
       if (result.status === 'failed'||previousResult.anchored&&result.status!=='passed') break;
     }

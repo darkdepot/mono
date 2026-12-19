@@ -69,14 +69,20 @@
   "authFile": "/explicit/codex-auth.json",
   "mcpServers": {"monotest": {"url": "https://mcp.linear.app/mcp"}},
   "paper": {"fileIds": ["<test sandbox file>", "<test main file>"], "command": "paper", "args": ["mcp"]},
-  "designMemoryFile": "/scratch/test-home/.mono-agent-workflow/design/test-product/memory.md"
+  "designMemoryFile": {
+    "claude": "/Users/tester/.mono-agent-workflow/design/test-product/memory.md",
+    "codex": "/scratch/test-home/.mono-agent-workflow/design/test-product/memory.md"
+  }
 }
 ```
 
 `cwd` — отдельный тестовый продукт с латинским `projectName` и конфигом Mono,
 не рабочая папка владельца. Перед запуском оркестратор проверяет, что
 `designMemoryFile` относится к этому тестовому продукту и путь соответствует
-его slug в `idea-gate`. Для Codex путь задаёт отдельный тестовый дом для Design и дальнейших проверок записей этой цепочки. Реальные id файлов и настройки подключений не коммитить.
+его slug в `idea-gate`. При запуске на одном хосте можно передать путь строкой.
+Для двух хостов укажи оба пути. Claude сохраняет текущий домашний каталог
+(в примере `/Users/tester`). Для Codex путь задаёт отдельный тестовый дом
+для Design и дальнейших проверок записей этой цепочки. Реальные id файлов и настройки подключений не коммитить.
 `packRoot` — корень Git checkout ровно на сохранённом `selection.head`.
 Незакоммиченные tracked-правки и новые execution-файлы не допускаются. Проверка
 повторяется до и после каждого этапа; смена версии останавливает цепочку.

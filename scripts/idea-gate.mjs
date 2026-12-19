@@ -1014,6 +1014,11 @@ function checkDesignDump(root, config, repository) {
     const directory = path.join(designProductDirectory(config, repository), 'approved', projectId, d.images.slice(0, 12));
     let images;
     try {
+      // The files themselves are checked by designArtifactNames. Reject linked
+      // directories too, including approved/<project> and its version.
+      for (let entry = directory; entry !== path.dirname(path.dirname(DESIGN_HOME)); entry = path.dirname(entry)) {
+        if (fs.lstatSync(entry).isSymbolicLink()) fail('stale-images');
+      }
       images = designArtifactFingerprint(directory, designArtifactNames(directory));
     } catch {
       const detail = fs.existsSync(directory) ? 'архив изменился' : 'архива нет';

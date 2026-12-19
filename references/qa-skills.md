@@ -496,6 +496,8 @@ get_* после ответа и до записи; его тело должно
 `node scripts/skills-records.mjs <request.json>` проверяет сохранённые доказательства
 без хостового запуска: host, trace, sent (Claude), dumpDir, dumpTrace, project,
 expectedRecords из сценария, approvalBindings, gates, packRoot и configFile.
+Для проверки Design на Codex передай также `designHome` из сохранённого запроса
+прогона. Без абсолютного пути к отдельному тестовому дому проверка остановится.
 Exit 0 — passed, 1 — failed, 2 — unverified. Suite публикует результат каждого
 сценария/хоста, время, число уникальных задач monotest и незапущенный хвост.
 
