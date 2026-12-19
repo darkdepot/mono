@@ -330,7 +330,8 @@ test("Claude and Codex launch from the shared MCP list", async () => {
       const refusal = JSON.parse(fs.readFileSync(path.join(root, "launch-refusals", "MONO-999-a1.json")));
       assert.match(refusal.action, reason);
       assert.equal(refusal.attempt_registered, false);
-      assert.equal(refusal.startupGroup, undefined);
+      // Name only the cleanup cause on failure: no environment, processes or arguments.
+      assert.equal(refusal.startupGroup, undefined, 'startup cleanup: ' + (refusal.action.split('not confirmed stopped: ')[1] ?? 'none'));
     }
 
     await start("shared-connected");

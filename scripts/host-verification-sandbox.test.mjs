@@ -519,7 +519,7 @@ test("macOS shared filesystem never allows file-link before the private volume h
 
 // Exercise node:test teardown and the independent decision-home exit hook
 // in a child. Only disk commands and the device number are simulated.
-for (const ownVolume of [true, false]) for (const outcome of ['success', 'early exit', 'foreign volume', 'detach error', 'stuck image', 'freed in pause']) {
+for (const ownVolume of [true, false]) for (const outcome of ['success', 'early exit', 'foreign volume', 'detach error', 'stuck image', 'freed in pause', 'two listings']) {
   const name = 'AE8 teardown ' + (ownVolume ? 'owned' : 'gate') + ' volume ' + outcome;
   test(name, { skip: process.platform !== 'darwin' && 'Darwin volume lifecycle' }, t => {
     if (!process.env.MONO_VOLUME_WITNESS) {
@@ -531,15 +531,17 @@ for (const ownVolume of [true, false]) for (const outcome of ['success', 'early 
       const output = run.stdout + run.stderr;
       assert.equal(run.status, ['success', 'stuck image', 'freed in pause'].includes(outcome) ? 0 : 1, output);
       if (!['success', 'stuck image', 'freed in pause'].includes(outcome)) assert.match(output,
-        outcome === 'early exit' ? /early failure/ : outcome === 'foreign volume' ? /identity changed/ : /mock busy/);
+        outcome === 'early exit' ? /early failure/ : outcome === 'foreign volume' ? /identity changed/
+          : outcome === 'two listings' ? /Resource busy[^]*still attached as \/dev\/disk97, \/dev\/disk98/ : /mock busy/);
       const { paths, calls } = JSON.parse(fs.readFileSync(witness, 'utf8'));
       // A busy eject is retried only on the device listed for this image after the pause: three times, then it is kept.
       // A device freed during the pause is not touched.
       assert.equal(calls, { 'foreign volume': 0, 'detach error': 4, 'stuck image': 2 }[outcome] ?? 1);
-      const retained = outcome === 'foreign volume' || outcome === 'detach error';
-      for (const file of paths) assert.equal(fs.existsSync(file), retained, file);
+      // An image listed twice is ambiguous: nothing is detached and the image and record are kept.
+      const retained = ['foreign volume', 'detach error', 'two listings'].includes(outcome);
+      for (const file of paths) assert.equal(fs.existsSync(file), retained && !(outcome === 'two listings' && file === paths.at(-1)), file);
       if (retained) {
-        assert.equal(fs.readFileSync(paths.at(-1), 'utf8'), 'untouched');
+        if (outcome !== 'two listings') assert.equal(fs.readFileSync(paths.at(-1), 'utf8'), 'untouched');
         // No real mount was made. Clean only this child's private fixture.
         const parent = path.dirname(os.tmpdir());
         if (parent.startsWith('/Users/Shared/.mv'))
@@ -574,7 +576,7 @@ for (const ownVolume of [true, false]) for (const outcome of ['success', 'early 
         const images = listed ? [{
           'image-path': outcome === 'foreign volume' ? image + '-other' : image,
           'system-entities': [{ 'dev-entry': '/dev/disk97', 'mount-point': attached ? mount : undefined }],
-        }] : [];
+        }, ...outcome === 'two listings' ? [{ 'image-path': image, 'system-entities': [{ 'dev-entry': '/dev/disk98' }] }] : []] : [];
         // The system frees the stuck device during the pause, after this read.
         if (outcome === 'freed in pause' && !attached) listed = false;
         return JSON.stringify({ images });
@@ -588,7 +590,7 @@ for (const ownVolume of [true, false]) for (const outcome of ['success', 'early 
       fs.unlinkSync(sample);
       attached = false;
       // As on GitHub macOS: unmounted, but the image keeps its device.
-      if (['stuck image', 'freed in pause'].includes(outcome)) throw new Error('couldn\'t eject "disk97" - Resource busy');
+      if (['stuck image', 'freed in pause', 'two listings'].includes(outcome)) throw new Error('couldn\'t eject "disk97" - Resource busy');
       listed = false;
     });
     syncBuiltinESMExports();

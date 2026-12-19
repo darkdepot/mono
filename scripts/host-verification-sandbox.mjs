@@ -136,12 +136,11 @@ function detachImage(image, mount, failure = null) {
     if (!left.length) break;
     const devices = left.map(item => item['system-entities'][0]?.['dev-entry']);
     const report = `verification image still attached as ${devices.join(', ')}, mount point ${fs.existsSync(mount) ? 'present' : 'gone'}`;
-    // A failed detach or busy mount must leave all recovery data intact.
-    if (attempt > 3 || !devices.every(device => /^\/dev\/disk[0-9]+$/.test(device ?? '')))
+    // A failed detach, a busy mount or more than one listing for this file
+    // must leave all recovery data intact.
+    if (attempt > 3 || devices.length !== 1 || !/^\/dev\/disk[0-9]+$/.test(devices[0] ?? ''))
       throw Object.assign(failure ?? new Error(report), { message: (failure ? failure.message + '\n' : '') + report });
-    for (const device of devices) {
-      try { disk('detach', '-force', device); } catch (error) { failure = error; }
-    }
+    try { disk('detach', '-force', devices[0]); } catch (error) { failure = error; }
   }
 }
 
