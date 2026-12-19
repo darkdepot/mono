@@ -1288,6 +1288,10 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.deepEqual(JSON.parse(cost.stdout.split('\nЦена волны')[0]).autoreview.receipts, { receipts: 1, rounds: 1, not_reviewed: 0, calls: 1, measured_calls: 0 }, cost.stderr);
       }
       if (fixture.mode === "history") assert.deepEqual(fs.readFileSync(receiptFile), receiptBefore, "history verification does not reconcile the mutable head");
+    } catch (error) {
+      // A refused cleanup below would replace this error.
+      t.diagnostic(error.stack);
+      throw error;
     } finally {
       cleanup();
     }

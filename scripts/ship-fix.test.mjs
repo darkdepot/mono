@@ -307,5 +307,11 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     assert.equal(fs.existsSync(path.join(path.dirname(pinsFile), 'task-changes.json')), false);
     assert.deepEqual(fs.readFileSync(path.join(reports, 'ship-1.json')), attempt1);
     assert.equal(JSON.parse(fs.readFileSync(path.join(reports, 'ship-2.json'), 'utf8')).head, fixed);
-  } finally { cleanup(); }
+  } catch (error) {
+    // A refused cleanup below would replace this error.
+    t.diagnostic(error.stack);
+    throw error;
+  } finally {
+    cleanup();
+  }
 });

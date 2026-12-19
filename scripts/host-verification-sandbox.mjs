@@ -112,7 +112,7 @@ export function releaseVerificationVolume(checkout) {
     if (!JSON.parse(info).images.some(item => item['image-path'] === image &&
         item['system-entities'].some(entity => entity['mount-point'] === mount)))
       throw new Error('verification volume identity changed');
-    disk('detach', '-quiet', '-force', mount);
+    disk('detach', '-force', mount);
   }
   // A failed detach or busy mount must leave all recovery data intact.
   if (fs.existsSync(mount)) fs.rmdirSync(mount);

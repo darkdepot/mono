@@ -563,7 +563,7 @@ for (const ownVolume of [true, false]) for (const outcome of ['success', 'early 
       }] });
       assert.equal(bin, '/usr/bin/hdiutil');
       if (args[0] === 'info') return '';
-      assert.deepEqual(args, ['detach', '-quiet', '-force', mount]);
+      assert.deepEqual(args, ['detach', '-force', mount]);
       calls++;
       if (outcome === 'detach error') throw new Error('mock busy');
       fs.unlinkSync(sample);
