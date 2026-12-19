@@ -497,6 +497,8 @@ test("macOS shared filesystem never allows file-link before the private volume h
   t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
     if (bin !== '/usr/bin/hdiutil') return original(bin, args, options);
     if (args[0] === 'create') fs.writeFileSync(args.at(-1), 'empty fixture');
+    // Release always asks which images are still attached; none in this fixture.
+    else if (args[0] === 'info') return '<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array/></dict></plist>';
     else assert.equal(args[0], 'attach');
   });
   syncBuiltinESMExports();
@@ -508,7 +510,7 @@ test("macOS shared filesystem never allows file-link before the private volume h
 
 // Exercise node:test teardown and the independent decision-home exit hook
 // in a child. Only disk commands and the device number are simulated.
-for (const ownVolume of [true, false]) for (const outcome of ['success', 'early exit', 'foreign volume', 'detach error']) {
+for (const ownVolume of [true, false]) for (const outcome of ['success', 'early exit', 'foreign volume', 'detach error', 'stuck image']) {
   const name = 'AE8 teardown ' + (ownVolume ? 'owned' : 'gate') + ' volume ' + outcome;
   test(name, { skip: process.platform !== 'darwin' && 'Darwin volume lifecycle' }, t => {
     if (!process.env.MONO_VOLUME_WITNESS) {
@@ -518,11 +520,12 @@ for (const ownVolume of [true, false]) for (const outcome of ['success', 'early 
       const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern=^' + name + '$',
         import.meta.filename], { env, encoding: 'utf8' });
       const output = run.stdout + run.stderr;
-      assert.equal(run.status, outcome === 'success' ? 0 : 1, output);
-      if (outcome !== 'success') assert.match(output,
+      assert.equal(run.status, ['success', 'stuck image'].includes(outcome) ? 0 : 1, output);
+      if (!['success', 'stuck image'].includes(outcome)) assert.match(output,
         outcome === 'early exit' ? /early failure/ : outcome === 'foreign volume' ? /identity changed/ : /mock busy/);
       const { paths, calls } = JSON.parse(fs.readFileSync(witness, 'utf8'));
-      assert.equal(calls, outcome === 'foreign volume' ? 0 : 1);
+      // A busy eject is retried only on the device listed for this image: three times, then it is kept.
+      assert.equal(calls, { 'foreign volume': 0, 'detach error': 4, 'stuck image': 2 }[outcome] ?? 1);
       const retained = outcome === 'foreign volume' || outcome === 'detach error';
       for (const file of paths) assert.equal(fs.existsSync(file), retained, file);
       if (retained) {
@@ -547,7 +550,7 @@ for (const ownVolume of [true, false]) for (const outcome of ['success', 'early 
     fs.writeFileSync(sample, 'untouched');
     fs.writeFileSync(marker, mount);
     fs.writeFileSync(image, 'fixture');
-    let attached = true, calls = 0;
+    let attached = true, listed = true, calls = 0;
     const paths = [path.dirname(os.tmpdir()), root, checkout, image, marker, mount, sample];
     process.once('exit', () => fs.writeFileSync(process.env.MONO_VOLUME_WITNESS, JSON.stringify({ paths, calls })));
     const stat = fs.statSync;
@@ -557,17 +560,21 @@ for (const ownVolume of [true, false]) for (const outcome of ['success', 'early 
       return result;
     });
     t.mock.method(childProcess, 'execFileSync', (bin, args) => {
-      if (bin === '/usr/bin/plutil') return JSON.stringify({ images: [{
+      if (bin === '/usr/bin/plutil') return JSON.stringify({ images: listed ? [{
         'image-path': outcome === 'foreign volume' ? image + '-other' : image,
-        'system-entities': [{ 'mount-point': mount }],
-      }] });
+        'system-entities': [{ 'dev-entry': '/dev/disk97', 'mount-point': attached ? mount : undefined }],
+      }] : [] });
       assert.equal(bin, '/usr/bin/hdiutil');
       if (args[0] === 'info') return '';
-      assert.deepEqual(args, ['detach', '-force', mount]);
       calls++;
       if (outcome === 'detach error') throw new Error('mock busy');
+      if (args.at(-1) === '/dev/disk97') { assert.equal(attached, false); listed = false; return; }
+      assert.deepEqual(args, ['detach', '-force', mount]);
       fs.unlinkSync(sample);
       attached = false;
+      // As on GitHub macOS: unmounted, but the image keeps its device.
+      if (outcome === 'stuck image') throw new Error('couldn\'t eject "disk97" - Resource busy');
+      listed = false;
     });
     syncBuiltinESMExports();
     try { if (outcome === 'early exit') throw new Error('early failure'); }

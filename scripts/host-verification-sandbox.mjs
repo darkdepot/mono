@@ -100,32 +100,41 @@ export function mountVerificationVolume(checkout, mount) {
   }
 }
 
+// hdiutil info entries of this exact image file. A device listed there is
+// attached even when its mount point is already gone.
+function attachedImage(image) {
+  const info = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], { input: disk('info', '-plist') });
+  return JSON.parse(info).images.filter(item => item['image-path'] === image);
+}
+
 export function releaseVerificationVolume(checkout) {
   const record = checkout + '.mount', image = checkout + '.sparseimage';
   if (process.platform !== 'darwin' || !fs.existsSync(record)) return;
   const mount = fs.readFileSync(record, 'utf8');
   if ((!privateMount(mount) && !/^\/private\/tmp(?:\/v[A-Za-z0-9]{6})+$/.test(mount)) || (fs.existsSync(mount) && fs.realpathSync(mount) !== mount))
     throw new Error('invalid verification mount');
+  let failure = null;
   if (fs.existsSync(mount) && fs.statSync(mount).dev !== fs.statSync(path.dirname(mount)).dev) {
     // Never detach a different volume at a reused name, even on recovery.
-    const info = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], { input: disk('info', '-plist') });
-    if (!JSON.parse(info).images.some(item => item['image-path'] === image &&
-        item['system-entities'].some(entity => entity['mount-point'] === mount)))
+    if (!attachedImage(image).some(item => item['system-entities'].some(entity => entity['mount-point'] === mount)))
       throw new Error('verification volume identity changed');
-    try { disk('detach', '-force', mount); }
-    catch (error) {
-      // MONO-908 diagnostics: name who keeps the volume busy, by pid and executable only, never arguments.
-      const listed = spawnSync('/usr/sbin/lsof', ['-F', 'pc', '--', mount], { encoding: 'utf8', timeout: 10000 });
-      const holders = []; let pid = null;
-      for (const line of (listed.stdout ?? '').split('\n')) {
-        if (line.startsWith('p')) pid = line.slice(1);
-        else if (line.startsWith('c') && pid) { holders.push(`${pid} ${line.slice(1)}`); pid = null; }
-      }
-      error.message += `\nholders: ${holders.join(', ') || 'none listed'} (lsof exit ${listed.status ?? 'none'})`;
-      throw error;
+    try { disk('detach', '-force', mount); } catch (error) { failure = error; }
+  }
+  // A busy eject can unmount the volume and leave this image attached. Follow
+  // the image itself and detach only the device hdiutil lists for this file.
+  for (let attempt = 1; ; attempt++) {
+    const left = attachedImage(image);
+    if (!left.length) break;
+    const devices = left.map(item => item['system-entities'][0]?.['dev-entry']);
+    const report = `verification image still attached as ${devices.join(', ')}, mount point ${fs.existsSync(mount) ? 'present' : 'gone'}`;
+    // A failed detach or busy mount must leave all recovery data intact.
+    if (attempt > 3 || !devices.every(device => /^\/dev\/disk[0-9]+$/.test(device ?? '')))
+      throw Object.assign(failure ?? new Error(report), { message: (failure ? failure.message + '\n' : '') + report });
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+    for (const device of devices) {
+      try { disk('detach', '-force', device); } catch (error) { failure = error; }
     }
   }
-  // A failed detach or busy mount must leave all recovery data intact.
   if (fs.existsSync(mount)) fs.rmdirSync(mount);
   fs.rmSync(image, { force: true });
   fs.unlinkSync(record);
