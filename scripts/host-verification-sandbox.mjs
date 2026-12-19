@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { validateEvidenceGrants } from "./runtime.mjs";
+import { stateRoot, validateEvidenceGrants } from "./runtime.mjs";
 import { decisionRoots, mountName, mountParent, protectedLocation, verificationMount } from "./decision-storage.mjs";
 
 // Old attempts can still be using these directories when a newer collector runs.
@@ -74,6 +74,40 @@ function disk(...args) {
   }
 }
 
+// Concurrent hdiutil create, attach and detach on one Mac leave images busy and
+// stuck. Mono processes of this user take these disk steps one at a time; the
+// verification itself runs outside the queue. The folder lives in the state
+// root, which the verification sandbox cannot write.
+const QUEUE_WAIT_MS = 15 * 60 * 1000;
+const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function inDiskQueue(action) {
+  const queue = path.join(stateRoot(), 'verification-disk.lock');
+  fs.mkdirSync(path.dirname(queue), { recursive: true, mode: 0o700 });
+  for (const started = Date.now(); ;) {
+    try { fs.mkdirSync(queue, { mode: 0o700 }); break; }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+    // A holder that died leaves its folder: take it over only when its process is gone.
+    let holder = NaN, age = 0;
+    try { age = Date.now() - fs.statSync(queue).mtimeMs; holder = Number(fs.readFileSync(path.join(queue, 'pid'), 'utf8')); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    let gone = false;
+    if (Number.isInteger(holder) && holder > 0) {
+      try { process.kill(holder, 0); } catch (error) { gone = error.code === 'ESRCH'; }
+    } else gone = age > 10_000;
+    if (gone) {
+      const stale = queue + '.stale-' + process.pid + '-' + Date.now();
+      try { fs.renameSync(queue, stale); fs.rmSync(stale, { recursive: true, force: true }); continue; }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    if (Date.now() - started > QUEUE_WAIT_MS) throw new Error('verification disk queue is still held by process ' + holder);
+    pause(50);
+  }
+  try {
+    fs.writeFileSync(path.join(queue, 'pid'), String(process.pid), { flag: 'wx', mode: 0o600 });
+    return action();
+  } finally { fs.rmSync(queue, { recursive: true, force: true }); }
+}
+
 export function mountVerificationVolume(checkout, mount) {
   const image = checkout + '.sparseimage';
   const record = checkout + '.mount';
@@ -84,16 +118,19 @@ export function mountVerificationVolume(checkout, mount) {
   fs.writeFileSync(record, mount, { flag: 'wx', mode: 0o600 });
   const create = () => disk('create', '-type', 'SPARSE', '-fs', 'APFS', '-size', '128g', '-volname', path.basename(mount), image);
   try {
-    try { create(); }
-    catch (error) {
-      // A busy create can leave this image attached. Free it by its path and
-      // try once more; a still attached image keeps the recovery data.
-      if (!/Resource busy/.test(error.message)) throw error;
-      detachImage(image, mount, error);
-      fs.rmSync(image, { force: true });
-      create();
-    }
-    disk('attach', '-nobrowse', '-noautoopen', '-mountpoint', mount, image);
+    inDiskQueue(() => {
+      try { create(); }
+      catch (error) {
+        // A busy create can leave this image attached. Free it by its path and
+        // try once more; a still attached image keeps the recovery data.
+        if (!/Resource busy/.test(error.message)) throw error;
+        detachImage(image, mount, error);
+        fs.rmSync(image, { force: true });
+        // Keep both causes when the second create fails too.
+        try { create(); } catch (again) { again.message = error.message + '\n' + again.message; throw again; }
+      }
+      disk('attach', '-nobrowse', '-noautoopen', '-mountpoint', mount, image);
+    });
     if (fs.statSync(mount).dev === fs.statSync(path.dirname(mount)).dev ||
         fs.statSync(mount).dev === fs.statSync(darwinUserTemp()).dev)
       throw new Error('verification volume is not isolated');
@@ -118,9 +155,17 @@ export function mountVerificationVolume(checkout, mount) {
 
 // hdiutil info entries of this exact image file. A device listed there is
 // attached even when its mount point is already gone.
+// hdiutil may name the file through another spelling of the same folder
+// (/private/var and /var): compare real folders, never only the text.
+function samePath(listed, image) {
+  if (listed === image) return true;
+  const real = file => { try { return path.join(fs.realpathSync(path.dirname(file)), path.basename(file)); } catch { return null; } };
+  const left = typeof listed === 'string' && real(listed);
+  return Boolean(left) && left === real(image);
+}
 function attachedImage(image) {
   const info = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], { input: disk('info', '-plist') });
-  return JSON.parse(info).images.filter(item => item['image-path'] === image);
+  return JSON.parse(info).images.filter(item => samePath(item['image-path'], image));
 }
 
 // A busy eject can unmount the volume and leave this image attached. Follow
@@ -129,7 +174,7 @@ function attachedImage(image) {
 function detachImage(image, mount, failure = null) {
   for (let attempt = 1; ; attempt++) {
     if (!attachedImage(image).length) break;
-    if (attempt <= 3) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+    if (attempt <= 3) pause(2000);
     // Take the device only from a fresh read after the pause: the number
     // seen before it may already be freed and given to another image.
     const left = attachedImage(image);
@@ -153,14 +198,16 @@ export function releaseVerificationVolume(checkout) {
   const mount = fs.readFileSync(record, 'utf8');
   if ((!privateMount(mount) && !/^\/private\/tmp(?:\/v[A-Za-z0-9]{6})+$/.test(mount)) || (fs.existsSync(mount) && fs.realpathSync(mount) !== mount))
     throw new Error('invalid verification mount');
-  let failure = null;
-  if (fs.existsSync(mount) && fs.statSync(mount).dev !== fs.statSync(path.dirname(mount)).dev) {
-    // Never detach a different volume at a reused name, even on recovery.
-    if (!attachedImage(image).some(item => item['system-entities'].some(entity => entity['mount-point'] === mount)))
-      throw new Error('verification volume identity changed');
-    try { disk('detach', '-force', mount); } catch (error) { failure = error; }
-  }
-  detachImage(image, mount, failure);
+  inDiskQueue(() => {
+    let failure = null;
+    if (fs.existsSync(mount) && fs.statSync(mount).dev !== fs.statSync(path.dirname(mount)).dev) {
+      // Never detach a different volume at a reused name, even on recovery.
+      if (!attachedImage(image).some(item => item['system-entities'].some(entity => entity['mount-point'] === mount)))
+        throw new Error('verification volume identity changed');
+      try { disk('detach', '-force', mount); } catch (error) { failure = error; }
+    }
+    detachImage(image, mount, failure);
+  });
   if (fs.existsSync(mount)) fs.rmdirSync(mount);
   fs.rmSync(image, { force: true });
   fs.unlinkSync(record);

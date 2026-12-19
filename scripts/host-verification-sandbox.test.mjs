@@ -10,6 +10,7 @@ import { runHostVerification } from "./gate.mjs";
 import { createVerificationMount, mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, darwinUserTemp, hostVerificationSandbox } from "./host-verification-sandbox.mjs";
 import { guardVerificationRoot } from "./test-fixtures/decision-home.mjs";
 import { hostRunCheckout, removeHostCheckout, settleHostRun } from "./review-rounds.mjs";
+import { stateRoot } from "./runtime.mjs";
 import { checkVolumeProbe, usableHostVerificationSandbox, verifyFixture } from "./test-fixtures/host-verification-sandbox.mjs";
 
 function layout(t, ownVolume = false) {
@@ -517,9 +518,45 @@ test("macOS shared filesystem never allows file-link before the private volume h
   } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
 });
 
+test("a second busy create keeps both causes and a dead holder does not block the disk queue", {
+  skip: process.platform !== 'darwin' && 'macOS only',
+}, t => {
+  const { checkout } = layout(t);
+  const parent = path.dirname(checkout);
+  t.mock.method(os, 'userInfo', () => ({ homedir: parent }));
+  const mount = fs.mkdtempSync(path.join(parent, '.mv')), image = checkout + '.sparseimage';
+  // A queue folder left by a process that is gone.
+  const queue = path.join(stateRoot(), 'verification-disk.lock');
+  const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout;
+  fs.mkdirSync(queue, { recursive: true });
+  fs.writeFileSync(path.join(queue, 'pid'), dead);
+  const original = childProcess.execFileSync, seen = [];
+  let listed = false;
+  t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+    if (bin !== '/usr/bin/hdiutil') return original(bin, args, options);
+    seen.push(args[0] === 'detach' ? args.at(-1) : args[0]);
+    if (args[0] === 'create') {
+      fs.writeFileSync(args.at(-1), 'empty fixture');
+      if (seen.filter(step => step === 'create').length === 1) { listed = true; throw new Error('hdiutil: create failed - Resource busy'); }
+      throw new Error('second failure');
+    }
+    if (args[0] === 'info') return '<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array>' + (listed ?
+      `<dict><key>image-path</key><string>${image}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk96</string></dict></array></dict>` : '') +
+      '</array></dict></plist>';
+    assert.equal(args[0], 'detach');
+    listed = false;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => mountVerificationVolume(checkout, mount), /create failed - Resource busy[^]*second failure/);
+    assert.deepEqual(seen.filter(step => step !== 'info'), ['create', '/dev/disk96', 'create']);
+    for (const file of [mount, image, checkout + '.mount', queue]) assert.equal(fs.existsSync(file), false, file);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
 // Exercise node:test teardown and the independent decision-home exit hook
 // in a child. Only disk commands and the device number are simulated.
-for (const ownVolume of [true, false]) for (const outcome of ['success', 'early exit', 'foreign volume', 'detach error', 'stuck image', 'freed in pause', 'two listings']) {
+for (const ownVolume of [true, false]) for (const outcome of ['success', 'early exit', 'foreign volume', 'detach error', 'stuck image', 'freed in pause', 'two listings', 'other spelling']) {
   const name = 'AE8 teardown ' + (ownVolume ? 'owned' : 'gate') + ' volume ' + outcome;
   test(name, { skip: process.platform !== 'darwin' && 'Darwin volume lifecycle' }, t => {
     if (!process.env.MONO_VOLUME_WITNESS) {
@@ -529,14 +566,18 @@ for (const ownVolume of [true, false]) for (const outcome of ['success', 'early 
       const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern=^' + name + '$',
         import.meta.filename], { env, encoding: 'utf8' });
       const output = run.stdout + run.stderr;
-      assert.equal(run.status, ['success', 'stuck image', 'freed in pause'].includes(outcome) ? 0 : 1, output);
-      if (!['success', 'stuck image', 'freed in pause'].includes(outcome)) assert.match(output,
+      assert.equal(run.status, ['success', 'stuck image', 'freed in pause', 'other spelling'].includes(outcome) ? 0 : 1, output);
+      // The refusal says whether the volume is still mounted on its mount point.
+      if (outcome === 'detach error') assert.match(output, /volume still mounted at its mount point/);
+      if (outcome === 'two listings') assert.match(output, /volume unmounted at its mount point/);
+      if (!['success', 'stuck image', 'freed in pause', 'other spelling'].includes(outcome)) assert.match(output,
         outcome === 'early exit' ? /early failure/ : outcome === 'foreign volume' ? /identity changed/
           : outcome === 'two listings' ? /Resource busy[^]*still attached as \/dev\/disk97, \/dev\/disk98/ : /mock busy/);
       const { paths, calls } = JSON.parse(fs.readFileSync(witness, 'utf8'));
       // A busy eject is retried only on the device listed for this image after the pause: three times, then it is kept.
       // A device freed during the pause is not touched.
-      assert.equal(calls, { 'foreign volume': 0, 'detach error': 4, 'stuck image': 2 }[outcome] ?? 1);
+      // hdiutil may list the image through another spelling of its folder: it is still this image.
+      assert.equal(calls, { 'foreign volume': 0, 'detach error': 4, 'stuck image': 2, 'other spelling': 2 }[outcome] ?? 1);
       // An image listed twice is ambiguous: nothing is detached and the image and record are kept.
       const retained = ['foreign volume', 'detach error', 'two listings'].includes(outcome);
       for (const file of paths) assert.equal(fs.existsSync(file), retained && !(outcome === 'two listings' && file === paths.at(-1)), file);
@@ -564,6 +605,9 @@ for (const ownVolume of [true, false]) for (const outcome of ['success', 'early 
     fs.writeFileSync(image, 'fixture');
     let attached = true, listed = true, calls = 0;
     const paths = [path.dirname(os.tmpdir()), root, checkout, image, marker, mount, sample];
+    const alias = path.join(root, 'alias');
+    fs.symlinkSync(path.dirname(image), alias);
+    const listedImage = outcome === 'other spelling' ? path.join(alias, path.basename(image)) : image;
     process.once('exit', () => fs.writeFileSync(process.env.MONO_VOLUME_WITNESS, JSON.stringify({ paths, calls })));
     const stat = fs.statSync;
     t.mock.method(fs, 'statSync', (file, ...args) => {
@@ -574,7 +618,7 @@ for (const ownVolume of [true, false]) for (const outcome of ['success', 'early 
     t.mock.method(childProcess, 'execFileSync', (bin, args) => {
       if (bin === '/usr/bin/plutil') {
         const images = listed ? [{
-          'image-path': outcome === 'foreign volume' ? image + '-other' : image,
+          'image-path': outcome === 'foreign volume' ? image + '-other' : listedImage,
           'system-entities': [{ 'dev-entry': '/dev/disk97', 'mount-point': attached ? mount : undefined }],
         }, ...outcome === 'two listings' ? [{ 'image-path': image, 'system-entities': [{ 'dev-entry': '/dev/disk98' }] }] : []] : [];
         // The system frees the stuck device during the pause, after this read.
@@ -590,7 +634,7 @@ for (const ownVolume of [true, false]) for (const outcome of ['success', 'early 
       fs.unlinkSync(sample);
       attached = false;
       // As on GitHub macOS: unmounted, but the image keeps its device.
-      if (['stuck image', 'freed in pause', 'two listings'].includes(outcome)) throw new Error('couldn\'t eject "disk97" - Resource busy');
+      if (['stuck image', 'freed in pause', 'two listings', 'other spelling'].includes(outcome)) throw new Error('couldn\'t eject "disk97" - Resource busy');
       listed = false;
     });
     syncBuiltinESMExports();
