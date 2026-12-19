@@ -123,6 +123,10 @@ export function releaseVerificationVolume(checkout) {
   // A busy eject can unmount the volume and leave this image attached. Follow
   // the image itself and detach only the device hdiutil lists for this file.
   for (let attempt = 1; ; attempt++) {
+    if (!attachedImage(image).length) break;
+    if (attempt <= 3) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+    // Take the device only from a fresh read after the pause: the number
+    // seen before it may already be freed and given to another image.
     const left = attachedImage(image);
     if (!left.length) break;
     const devices = left.map(item => item['system-entities'][0]?.['dev-entry']);
@@ -130,7 +134,6 @@ export function releaseVerificationVolume(checkout) {
     // A failed detach or busy mount must leave all recovery data intact.
     if (attempt > 3 || !devices.every(device => /^\/dev\/disk[0-9]+$/.test(device ?? '')))
       throw Object.assign(failure ?? new Error(report), { message: (failure ? failure.message + '\n' : '') + report });
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
     for (const device of devices) {
       try { disk('detach', '-force', device); } catch (error) { failure = error; }
     }
