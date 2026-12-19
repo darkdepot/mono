@@ -109,8 +109,10 @@ export function mountVerificationVolume(checkout, mount) {
     throw new Error('verification image already exists');
   fs.writeFileSync(record, mount, { flag: 'wx', mode: 0o600 });
   const create = () => disk('create', '-type', 'SPARSE', '-fs', 'APFS', '-size', '128g', '-volname', path.basename(mount), image);
+  let queued = false;
   try {
     inDiskQueue(() => {
+      queued = true;
       try { create(); }
       catch (error) {
         // A busy create can leave this image attached. Free it by its path and
@@ -138,8 +140,12 @@ export function mountVerificationVolume(checkout, mount) {
     fs.symlinkSync('t/.ti', path.join(mount, '.TemporaryItems'));
     return { checkout: work, tempRoot };
   } catch (error) {
-    // Keep the first cause visible when cleanup fails too.
-    try { releaseVerificationVolume(checkout); }
+    // Keep the first cause visible when cleanup fails too. Without the queue
+    // no disk step ran and there is no image: do not wait for the queue again.
+    try {
+      if (queued || fs.lstatSync(image, { throwIfNoEntry: false })) releaseVerificationVolume(checkout);
+      else { if (fs.existsSync(mount)) fs.rmdirSync(mount); fs.unlinkSync(record); }
+    }
     catch (cleanup) { cleanup.message = error.message + '\n' + cleanup.message; throw cleanup; }
     throw error;
   }
@@ -149,11 +155,15 @@ export function mountVerificationVolume(checkout, mount) {
 // attached even when its mount point is already gone.
 // hdiutil may name the file through another spelling of the same folder
 // (/private/var and /var): compare real folders, never only the text.
+// A file of the same name whose folder cannot be resolved may still be this
+// image: refuse, so the caller keeps the image and its recovery record.
 function samePath(listed, image) {
   if (listed === image) return true;
+  if (typeof listed !== 'string' || path.basename(listed).toLowerCase() !== path.basename(image).toLowerCase()) return false;
   const real = file => { try { return path.join(fs.realpathSync(path.dirname(file)), path.basename(file)); } catch { return null; } };
-  const left = typeof listed === 'string' && real(listed);
-  return Boolean(left) && left === real(image);
+  const left = real(listed), right = real(image);
+  if (!left || !right) throw new Error('verification image identity unknown: ' + listed);
+  return left === right;
 }
 function attachedImage(image) {
   const info = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], { input: disk('info', '-plist') });

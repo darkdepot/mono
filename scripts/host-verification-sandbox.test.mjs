@@ -577,6 +577,72 @@ test("a second busy create keeps both causes and waits for the disk queue holder
   } finally { holder.kill(); t.mock.restoreAll(); syncBuiltinESMExports(); }
 });
 
+test("a disk queue timeout before create waits once and leaves no recovery record", {
+  skip: process.platform !== 'darwin' && 'macOS only',
+}, async t => {
+  const { checkout } = layout(t);
+  const parent = path.dirname(checkout);
+  t.mock.method(os, 'userInfo', () => ({ homedir: parent }));
+  const mount = fs.mkdtempSync(path.join(parent, '.mv')), image = checkout + '.sparseimage';
+  const queue = path.join(fs.realpathSync(parent), '.mono-agent-workflow', 'verification-disk-queue');
+  fs.mkdirSync(queue, { recursive: true });
+  // Another Mono process holds the queue for the whole test.
+  const runtime = new URL('./runtime.mjs', import.meta.url).href;
+  const holder = childProcess.spawn(process.execPath, ['--input-type=module', '-e',
+    `import fs from 'node:fs'; import { tryDescriptorLock } from ${JSON.stringify(runtime)};
+     const fd = fs.openSync(${JSON.stringify(queue)}, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+     if (!tryDescriptorLock(fd, { exclusive: true })) process.exit(3);
+     process.stdout.write('held'); setInterval(() => {}, 1000);`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  await new Promise((resolve, reject) => { holder.stdout.once('data', resolve); holder.once('exit', reject); });
+  const original = childProcess.execFileSync;
+  t.mock.method(childProcess, 'execFileSync', (bin, args, options) => {
+    assert.notEqual(bin, '/usr/bin/hdiutil', 'a disk step ran outside the queue');
+    return original(bin, args, options);
+  });
+  syncBuiltinESMExports();
+  // Each clock read is 16 minutes after the previous one: every queue entry times out at once.
+  let clock = 0, failure;
+  const now = t.mock.method(Date, 'now', () => (clock++) * 16 * 60 * 1000);
+  try {
+    try { mountVerificationVolume(checkout, mount); } catch (error) { failure = error; }
+    now.mock.restore();
+    assert.match(failure?.message ?? '', /still held after 15 minutes/);
+    // Cleanup does not wait for the queue a second time: no image was created.
+    assert.equal(failure.message.match(/still held/g).length, 1, failure.message);
+    for (const file of [mount, image, checkout + '.mount']) assert.equal(fs.existsSync(file), false, file);
+  } finally { holder.kill(); t.mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
+test("release keeps the image and its record when hdiutil lists an unresolvable spelling", {
+  skip: process.platform !== 'darwin' && 'macOS only',
+}, t => {
+  const { checkout } = layout(t);
+  const parent = path.dirname(checkout);
+  t.mock.method(os, 'userInfo', () => ({ homedir: parent }));
+  const mount = fs.mkdtempSync(path.join(parent, '.mv')), image = checkout + '.sparseimage', record = checkout + '.mount';
+  fs.writeFileSync(image, 'empty fixture');
+  fs.writeFileSync(record, mount, { mode: 0o600 });
+  // hdiutil names a file of this name through a folder that no longer resolves.
+  const listed = path.join(parent, 'gone', path.basename(image));
+  const original = childProcess.execFileSync, seen = [];
+  t.mock.method(childProcess, 'execFileSync', (bin, args, options) => {
+    if (bin !== '/usr/bin/hdiutil') return original(bin, args, options);
+    seen.push(args[0]);
+    assert.equal(args[0], 'info', 'a disk step ran for an image of unknown identity');
+    return '<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array>' +
+      `<dict><key>image-path</key><string>${listed}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk96</string></dict></array></dict>` +
+      '</array></dict></plist>';
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => releaseVerificationVolume(checkout), /identity unknown/);
+    assert.deepEqual(seen, ['info']);
+    // The image may still be attached: every recovery file stays.
+    for (const file of [mount, image, record]) assert.equal(fs.existsSync(file), true, file);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+  fs.rmSync(image); fs.unlinkSync(record); fs.rmdirSync(mount);
+});
+
 // Exercise node:test teardown and the independent decision-home exit hook
 // in a child. Only disk commands and the device number are simulated.
 for (const ownVolume of [true, false]) for (const outcome of ['success', 'early exit', 'foreign volume', 'detach error', 'stuck image', 'freed in pause', 'two listings', 'other spelling']) {
