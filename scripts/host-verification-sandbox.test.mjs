@@ -527,20 +527,29 @@ test("a second busy create keeps both causes and waits for the disk queue holder
   const mount = fs.mkdtempSync(path.join(parent, '.mv')), image = checkout + '.sparseimage';
   const queue = path.join(fs.realpathSync(parent), '.mono-agent-workflow', 'verification-disk-queue');
   fs.mkdirSync(queue, { recursive: true });
+  const released = path.join(parent, 'holder-released');
   // Another Mono process holds the queue and exits without closing it.
   const runtime = new URL('./runtime.mjs', import.meta.url).href;
   const holder = childProcess.spawn(process.execPath, ['--input-type=module', '-e',
     `import fs from 'node:fs'; import { tryDescriptorLock } from ${JSON.stringify(runtime)};
      const fd = fs.openSync(${JSON.stringify(queue)}, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
      if (!tryDescriptorLock(fd, { exclusive: true })) process.exit(3);
-     process.stdout.write('held'); setTimeout(() => process.exit(0), 700);`], { stdio: ['ignore', 'pipe', 'inherit'] });
-  const exited = new Promise(resolve => holder.on('exit', (code) => resolve({ code, at: Date.now() })));
+     process.stdout.write('held');
+     setTimeout(() => { fs.writeFileSync(${JSON.stringify(released)}, ''); process.exit(0); }, 700);`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = new Promise(resolve => holder.on('exit', resolve));
   await new Promise((resolve, reject) => { holder.stdout.once('data', resolve); holder.once('exit', reject); });
   const original = childProcess.execFileSync, seen = [];
-  let listed = false, firstDisk = 0;
+  let listed = false, waited = false;
+  const held = () => {
+    const fd = fs.openSync(queue, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try { return !tryDescriptorLock(fd, { exclusive: true }); } finally { fs.closeSync(fd); }
+  };
   t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
     if (bin !== '/usr/bin/hdiutil') return original(bin, args, options);
-    firstDisk ||= Date.now();
+    // The holder only marks its release right before it exits.
+    if (!waited) { assert.ok(fs.existsSync(released), 'a disk step ran while another process held the queue'); waited = true; }
+    // The queue stays held by this process for the whole disk step.
+    assert.equal(held(), true, 'disk step ran outside the queue');
     // hdiutil inherits the queue descriptor while it runs.
     assert.equal(options.stdio.length, 4);
     seen.push(args[0] === 'detach' ? args.at(-1) : args[0]);
@@ -558,9 +567,8 @@ test("a second busy create keeps both causes and waits for the disk queue holder
   syncBuiltinESMExports();
   try {
     assert.throws(() => mountVerificationVolume(checkout, mount), /create failed - Resource busy[^]*second failure/);
-    const { code, at } = await exited;
-    assert.equal(code, 0);
-    assert.ok(firstDisk >= at, 'a disk step ran while another process held the queue');
+    assert.equal(await exited, 0);
+    assert.equal(waited, true);
     assert.deepEqual(seen.filter(step => step !== 'info'), ['create', '/dev/disk96', 'create']);
     for (const file of [mount, image, checkout + '.mount']) assert.equal(fs.existsSync(file), false, file);
     // The queue folder stays and is free again.
