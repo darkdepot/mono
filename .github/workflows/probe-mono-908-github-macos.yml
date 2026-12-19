@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  CODE_SHA: dfe9a46f3a95a647ac2b85d79f9751588555f8b9
+  CODE_SHA: d1f70fb019982a2ae818765535b943322dc3bc6a
   MACHINES: 12
 
 jobs:
@@ -23,7 +23,7 @@ jobs:
       # The tested code never contains this workflow file.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: dfe9a46f3a95a647ac2b85d79f9751588555f8b9
+          ref: d1f70fb019982a2ae818765535b943322dc3bc6a
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -110,11 +110,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        repeat: [1, 2, 3]
+        repeat: [1]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: dfe9a46f3a95a647ac2b85d79f9751588555f8b9
+          ref: d1f70fb019982a2ae818765535b943322dc3bc6a
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -174,7 +174,7 @@ jobs:
           if-no-files-found: error
 
   changed:
-    name: changed paths ${{ matrix.repeat }}/3
+    name: changed paths ${{ matrix.repeat }}/1
     runs-on: macos-26
     timeout-minutes: 40
     strategy:
@@ -184,7 +184,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: dfe9a46f3a95a647ac2b85d79f9751588555f8b9
+          ref: d1f70fb019982a2ae818765535b943322dc3bc6a
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -234,19 +234,21 @@ jobs:
 
   release:
     name: release cycles ${{ matrix.mode }}
+    # 3x25 only after the targeted check on one machine has passed.
+    needs: changed
     runs-on: macos-26
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         # Same 3x25 as 50502018472 (70/75) and 50504068863 (queued harness, 75/75), now on the
-        # fix with the queue in the product code; the harness queue stays off.
+        # descriptor-lock queue in the product code (d1f70fb0); the harness queue stays off.
         include:
           - { mode: parallel, workers: 3, cycles: 25 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: dfe9a46f3a95a647ac2b85d79f9751588555f8b9
+          ref: d1f70fb019982a2ae818765535b943322dc3bc6a
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -290,7 +292,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: dfe9a46f3a95a647ac2b85d79f9751588555f8b9
+          ref: d1f70fb019982a2ae818765535b943322dc3bc6a
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -352,7 +354,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: dfe9a46f3a95a647ac2b85d79f9751588555f8b9
+          ref: d1f70fb019982a2ae818765535b943322dc3bc6a
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
