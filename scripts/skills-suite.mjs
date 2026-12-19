@@ -4,6 +4,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { designProductDirectory } from './idea-gate.mjs';
+import { hostKind } from './workbench-host.mjs';
 import { loadCatalog, catalogFile } from './skills-catalog.mjs';
 import { scenarioExpectation } from './skills-select.mjs';
 import { verifyScenarioRecords } from './skills-records.mjs';
@@ -67,9 +69,30 @@ function seedPrompt({seed,projectName,projectFile,dumpDir,packRoot,brief}){
   ].join('\n\n');
 }
 
+function testDesignHome({designMemoryFile: file, cwd}) {
+  const product=path.dirname(file), root=path.dirname(product), home=path.dirname(path.dirname(root));
+  const invalid=()=>{throw new Error('designMemoryFile must be in the test home under .mono-agent-workflow/design/<product>/memory.md');};
+  if(!path.isAbsolute(file)||file!==path.join(home,'.mono-agent-workflow','design',path.basename(product),'memory.md'))invalid();
+  for(const entry of [home,path.dirname(root),root,product,file,path.join(product,'approved')]) {
+    if(fs.lstatSync(entry,{throwIfNoEntry:false})?.isSymbolicLink())invalid();
+  }
+  if(fs.existsSync(home)&&fs.realpathSync(home)===fs.realpathSync(os.homedir()))invalid();
+  const config=json(path.join(cwd,'.agents/mono-workflow.config.json'));
+  if(designProductDirectory(config,cwd,root)!==product)invalid();
+  return home;
+}
+
 export async function runSuite(request, execute = runScenario, verify = verifyScenarioRecords) {
   const startedAt=new Date().toISOString(),suiteStart=Date.now();
-  const selection=json(request.selectionFile), catalog=loadCatalog(request.indexFile);
+  const selection=json(request.selectionFile);
+  if (selection.hosts?.includes('claude')) {
+    try {
+      if (hostKind('runSuite') === 'workbench') throw new Error('Сценарии Claude недоступны из чата Workbench');
+    } catch (error) {
+      throw new Error(`${error.message} — запустите в терминале вне Workbench`);
+    }
+  }
+  const catalog=loadCatalog(request.indexFile);
   if (selection.indexFile !== catalog.indexFile || selection.catalogDigest !== catalog.digest) throw new Error('selection catalog changed');
   checkPack(request.packRoot,selection.head);
   if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(request.runId ?? '') || !path.isAbsolute(request.outputDir ?? '') || !path.isAbsolute(request.cwd ?? '')) throw new Error('runId and absolute outputDir/cwd required');
@@ -118,7 +141,7 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
   const results=[],exportLeftovers=new Set(saved.exportLeftovers??[]);
   runs: for (const unit of selection.units) for (const host of selection.hosts) {
     const projectName=`monotest-${request.runId}-${host}-${unit.id}`;
-    let project=null,previousResult=null;const chainExchanges=[],sessions=[];
+    let project=null,previousResult=null,designHome;const chainExchanges=[],sessions=[];
     // MONO-485: earlier passed text stages of this chain; a later record under an
     // inherited step binds to the owner's forward words found in them.
     const forwardEvidence=[];
@@ -138,8 +161,12 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
           if(!parent.session)throw new Error('same-session continuation: parent conversation session missing');
           continueSession=parent.session;continued=sessions.at(-1).stage==='design'?'parent':'self';
         }
+        if(host==='codex' && catalog.scenarios.get(key)?.stage==='design' && request.designMemoryFile) {
+          designHome=testDesignHome(request);
+        }
         if(prior) {
           scenario=catalog.scenarios.get(key);runRequest=prior.runRequest;result=prior.run;
+          if(runRequest.designHome!==designHome)throw new Error('saved Design home differs from test home');
           observedProject=prior.project;project=observedProject??project;
           if(result.status==='passed') {chainExchanges.push(...result.check.exchanges);checkEndings(chainExchanges);}
           if(position>0&&previousResult?.anchored&&!releaseDesignStart(previousResult,scenario.stage,parentContinues())&&(previousResult.status!=='passed'||!previousResult.records?.starts?.some(signal=>signal.stage===scenario.stage)))throw new Error('driver start blocked: passed rubric, scenario permission and post-reply stage signal required');
@@ -184,6 +211,7 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
           designMemory,
           productName:catalog.index.productName,skillPrefix:catalog.index.skillPrefix,routeHint:release?catalog.index.release.routeHint:scenario.routeHint??catalog.index.routeHints?.[next],continued});
         runRequest={host,cwd:request.cwd,packRoot:request.packRoot,outputDir,authFile:request.authFile,...(continueSession?{continueSession}:{}),
+          ...(designHome?{designHome}:{}),
           ...(scenario.stage==='design'?{writableRoots:[path.dirname(request.designMemoryFile),path.join(path.dirname(request.designMemoryFile),'approved'),exportRunDir]}:{}),
           timeoutMs:request.timeoutMs ?? 1_800_000,idleMs:20_000,maxTurns:request.maxTurns??128,mcpServers:servers,
           workspaceProof:proof,

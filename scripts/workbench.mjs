@@ -376,7 +376,7 @@ function child(ctx, agent, name, depth) {
   const id = roleFor(ctx.bundle, name);
   const { role, file } = uniqueDefinition(ctx, name);
   const rows = journal(base + '.jsonl');
-  const log = timeline(rows, ctx.session, ctx.cwd, agent);
+  const log = timeline(rows, ctx.session, ctx.cwd, agent, role);
   return { id, agent, log, meta, role, file, path: base + '.jsonl' };
 }
 

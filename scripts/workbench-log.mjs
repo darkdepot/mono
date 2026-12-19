@@ -37,11 +37,11 @@ export function successfulHandback(reply, requireDelivery = false) {
   } catch { return !requireDelivery; }
 }
 
-export function timeline(rows, session, cwd, agentId) {
+export function timeline(rows, session, cwd, agentId, role) {
   const tools = new Set(), agents = new Set(), ids = new Set(), results = new Set();
   const events = [], instructions = [];
   const checkedDirs = new Set([cwd]);
-  let compact, lastDir = cwd;
+  let compact, restoredLeaf = false, lastDir = cwd;
   for (const row of rows) {
     const delta = row.type === 'attachment' ? row.attachment : row;
     const listing = delta?.type === 'agent_listing_delta', catalog = delta?.type === 'deferred_tools_delta';
@@ -78,12 +78,29 @@ export function timeline(rows, session, cwd, agentId) {
       const set = listing ? agents : tools;
       need(Array.isArray(added) && Array.isArray(removed) && [...added, ...removed].every(v => typeof v === 'string'),
         'не удалось сверить изменения каталога');
+      if (restoredLeaf && listing) {
+        need(![...added, ...removed].some(wbName), 'изменились роли после сжатия');
+      }
+      if (restoredLeaf && catalog) {
+        need(!removed.some(name => role.tools.includes(name) && !role.optionalTools.includes(name)),
+          'удалён обязательный инструмент после сжатия');
+      }
       if (compact && listing) {
         need(compact.tools && !removed.some(wbName) &&
           isDeepStrictEqual(new Set(added.filter(wbName)), compact.names), 'изменились роли после сжатия');
         compact = undefined;
       }
-      if (compact && catalog) compact.tools = true;
+      if (compact && catalog) {
+        compact.tools = true;
+        // Leaf roles receive no agent listing. Only their own fresh catalog
+        // can finish restoration, never an empty delta or the pre-summary set.
+        if (role && !role.helpers.length && !compact.names.size) {
+          need(added.length && !removed.length, 'нет полного каталога после сжатия');
+          requireTools({ tools: new Set(added) }, role);
+          restoredLeaf = true;
+          compact = undefined;
+        }
+      }
       if (catalog && removed.some(name => name.startsWith(linear))) events.push({ type: 'disconnect' });
       for (const name of removed) set.delete(name);
       for (const name of added) {
@@ -268,12 +285,13 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
   const scope = linked && linearScope(bundle.binding, target, id, launch, publicationBody);
   let put, prepared, transfer, uploaded = false;
   const ready = () => !linked || scope.ready();
-  const searches = new Set(), transfers = new Set(), failedReads = new Set();
+  const searches = new Map(), transfers = new Set(), failedReads = new Set();
   const pending = new Map(), uncertain = new Map(), earlier = new Map(), writes = new Map();
   const recovery = call => {
     const op = call.name.slice(linear.length);
     return id === 'qa' && ['save_comment', 'create_attachment_from_upload'].includes(op);
   };
+  let firstRead = !parent && id !== 'qa', loaded;
   let started = !parent, used = false, turn = 0;
   for (const event of events) {
     // The hook also sees reads completed since the latest instruction.
@@ -297,7 +315,8 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
     }
     if (event.type === 'tool_result') {
       if (searches.has(event.tool_use_id)) {
-        need(!event.is_error, 'отказ ToolSearch при загрузке схемы Linear');
+        need(!event.is_error, 'нет загрузки инструмента: отказ ToolSearch при загрузке схемы Linear');
+        loaded = searches.get(event.tool_use_id);
         continue;
       }
       if (transfer && event.tool_use_id === transfer) {
@@ -383,10 +402,14 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
     }
     if (name === 'ToolSearch') {
       search(event, role, ready(), linked && scope.initial());
-      if (!ready()) searches.add(event.id);
+      if (!ready()) searches.set(event.id, input.query);
     } else if (name.startsWith(linear)) {
       need(event.tools.has(name), 'инструмент отсутствует в текущем подключении');
       const op = name.slice(linear.length);
+      if (firstRead && !isWrite(op)) {
+        need(loaded === 'select:' + name, 'нет загрузки инструмента ' + name);
+        firstRead = false;
+      }
       if (bundle?.mode === 'probe') need(op === 'get_project', 'в пробе можно читать только проект');
       if (parent && event.id && isWrite(op) && scope.unrelated(op, input)) continue;
       if (id === 'qa' && ['list_comments', 'get_issue'].includes(op)) {

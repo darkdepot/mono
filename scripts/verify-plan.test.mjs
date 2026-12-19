@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { loadCatalog } from "./skills-catalog.mjs";
+import { workerProcessStub } from "./fixtures/workbench.mjs";
 import { fileURLToPath } from "node:url";
 import { decide, nextPoll, partNames } from "./ci-wait-parts.mjs";
 
@@ -13,7 +15,7 @@ const SHA = "0123456789abcdef0123456789abcdef01234567";
 // Fixture executables stand in for the suites: `node` passes unless its
 // arguments name the failing check, `git rev-parse HEAD` answers a fixed SHA.
 function fixture(t, { failing = null, sha = SHA } = {}) {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-verify-plan-"));
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-verify-plan-")));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   const bin = path.join(scratch, "bin");
   fs.mkdirSync(bin);
@@ -31,11 +33,52 @@ fi
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nif [ "$1" = rev-parse ]; then echo ${sha}; fi\nexit 0\n`, { mode: 0o700 });
   const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, TMPDIR: scratch, MONO_VERIFY_JOBS: "2" };
   delete env.GITHUB_BASE_REF;
-  const run = (...args) => spawnSync(process.execPath, [verify, ...args], { env, encoding: "utf8" });
+  const run = (...args) => spawnSync(process.execPath, [verify, ...args], { cwd: scratch, env, encoding: "utf8" });
   return { scratch, env, run };
 }
 
 const listPlan = (run, machines) => JSON.parse(run("--list", "--machines", String(machines)).stdout);
+
+for (const origin of ["live", "exited", "unknown"]) test("verification origin " + origin, t => {
+  const { scratch, env } = fixture(t);
+  const cwd = origin === "unknown" ? path.join(scratch, ".linear/local-coding-worker/worktrees/test") : scratch;
+  fs.mkdirSync(cwd, { recursive: true });
+  const stub = workerProcessStub(scratch);
+  if (origin !== "live") fs.writeFileSync(stub, fs.readFileSync(stub, "utf8").replace("98765001 /bin/sh", "1 /bin/sh"));
+  env.HOME = scratch;
+  const run = (...args) => spawnSync(process.execPath, ["--import", stub, ...args], { env, cwd, encoding: "utf8" });
+  const selectionFile = path.join(scratch, "selection.json"), request = path.join(scratch, "request.json");
+  const suite = fileURLToPath(new URL("./skills-suite.mjs", import.meta.url));
+  const { indexFile, digest } = loadCatalog(fileURLToPath(new URL("../evals/scenarios/index.json", import.meta.url)));
+  const outputDir = path.join(scratch, "results");
+  const select = host => fs.writeFileSync(selectionFile, JSON.stringify({
+    hosts: [host], units: [], expectedItems: [], indexFile, catalogDigest: digest, head: SHA,
+  }));
+  fs.writeFileSync(request, JSON.stringify({ selectionFile, indexFile, outputDir, cwd, packRoot: scratch, runId: "origin" }));
+  fs.writeFileSync(path.join(scratch, "bin/git"), `#!/bin/sh
+case "$*" in
+  *--show-toplevel) echo "$2";;
+  *HEAD) echo ${SHA};;
+esac
+`);
+  select("claude");
+  const checks = run(verify), scenarios = run(suite, request);
+  if (origin === "exited") {
+    assert.equal(checks.status, 0, checks.stderr);
+    assert.equal(scenarios.status, 0, scenarios.stderr);
+    return;
+  }
+  for (const result of [checks, scenarios]) {
+    assert.equal(result.status, result === checks ? 1 : 2, result.stderr);
+    assert.match(result.stderr, origin === "live" ? /чат.*Workbench/ : /источник.*Linear/);
+    assert.match(result.stderr, /запустите в терминале вне Workbench/);
+    assert.equal(result.stdout, "");
+  }
+  assert(!fs.existsSync(outputDir));
+  select("codex");
+  const codex = run(suite, request);
+  assert.equal(codex.status, 0, codex.stderr);
+});
 
 test("the plan puts every check on exactly one machine and is stable", (t) => {
   const { run } = fixture(t);
