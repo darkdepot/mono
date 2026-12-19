@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  CODE_SHA: 6b9c2c0b9f5de8817f3ca91e7e0324b2affff7c9
+  CODE_SHA: 251f8751a630797bff1c716aba4e434ef0b30c3d
   MACHINES: 12
 
 jobs:
@@ -21,12 +21,12 @@ jobs:
       # The tested code never contains this workflow file.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 6b9c2c0b9f5de8817f3ca91e7e0324b2affff7c9
+          ref: 251f8751a630797bff1c716aba4e434ef0b30c3d
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          node-version: 22.24.0
       - name: Record and check the source and the machine
         shell: bash
         run: |
@@ -99,9 +99,44 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  swift:
+    name: swift comparison ${{ matrix.repeat }}/3
+    runs-on: macos-26
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        repeat: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 251f8751a630797bff1c716aba4e434ef0b30c3d
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.24.0
+      - name: Compare a volume and a folder, with and without the sandbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/swift"
+          mkdir -p "$out"
+          test "$(git rev-parse HEAD)" = "$CODE_SHA"
+          # The helper stays outside the tested checkout.
+          git show "$GITHUB_SHA:.github/probe/machine.sh" | bash 2>&1 | tee "$out/environment.txt"
+          git show "$GITHUB_SHA:.github/probe/swift-matrix.mjs" > "$RUNNER_TEMP/swift-matrix.mjs"
+          node "$RUNNER_TEMP/swift-matrix.mjs" "$PWD" "$out" ${{ matrix.repeat }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: swift-${{ matrix.repeat }}
+          path: ${{ runner.temp }}/swift
+          retention-days: 14
+          if-no-files-found: error
+
   part:
     name: verify ${{ matrix.machine }}/12
-    needs: four
     runs-on: macos-26
     timeout-minutes: 60
     strategy:
@@ -111,12 +146,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 6b9c2c0b9f5de8817f3ca91e7e0324b2affff7c9
+          ref: 251f8751a630797bff1c716aba4e434ef0b30c3d
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          node-version: 22.24.0
       - name: Run this part of the full verification
         shell: bash
         env:
@@ -133,14 +168,27 @@ jobs:
             echo "code_dirty_lines=$(git status --porcelain --untracked-files=all | wc -l | tr -d ' ')"
             echo "macos=$(sw_vers -productVersion) $(sw_vers -buildVersion) node=$(node --version)"
             shasum -a 256 scripts/verify.mjs
-          } | tee "$out/environment-$MACHINE.txt"
+            git show "$GITHUB_SHA:.github/probe/machine.sh" | bash
+          } 2>&1 | tee "$out/environment-$MACHINE.txt"
           test "$(git rev-parse HEAD)" = "$CODE_SHA" || exit 1
           test -z "$(git status --porcelain --untracked-files=all)" || exit 1
+          started=$(date '+%Y-%m-%d %H:%M:%S')
+          # Load, space and live volumes. It does not call hdiutil, which could disturb the tests.
+          (while sleep 5; do echo "$(date '+%H:%M:%S') $(uptime | sed 's/.*averages: //') free_kb=$(df -k / | awk 'NR==2{print $4}') volumes=$(mount | grep -c '/Users/Shared/.mv') hdiutil=$(pgrep -x hdiutil | wc -l | tr -d ' ')"; done > "$out/samples-$MACHINE.txt") &
+          sampler=$!
           rc=0
           node scripts/verify.mjs --machine "$MACHINE/$MACHINES" \
             --report "$out/part-$MACHINE.json" \
             --timings "$out/timings-$MACHINE" 2>&1 | tee "$out/log-$MACHINE.txt" || rc=$?
+          kill "$sampler" 2>/dev/null || true
           echo "$rc" > "$out/exit-code-$MACHINE.txt"
+          {
+            df -k /; hdiutil info
+            echo "code_dirty_lines_after=$(git status --porcelain --untracked-files=all | wc -l | tr -d ' ')"
+          } > "$out/after-$MACHINE.txt" 2>&1 || true
+          if [ "$rc" != 0 ]; then
+            log show --style compact --info --start "$started" --predicate 'process CONTAINS[c] "diskimage" OR process == "hdiutil" OR (eventMessage CONTAINS " deny(" AND eventMessage CONTAINS[c] "swift")' 2>&1 | tail -n 4000 > "$out/system-log-$MACHINE.txt" || true
+          fi
           exit "$rc"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -153,18 +201,18 @@ jobs:
 
   collect:
     name: collect all parts
-    needs: [four, part]
-    if: ${{ always() && needs.four.result == 'success' }}
+    needs: part
+    if: ${{ always() }}
     runs-on: macos-26
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 6b9c2c0b9f5de8817f3ca91e7e0324b2affff7c9
+          ref: 251f8751a630797bff1c716aba4e434ef0b30c3d
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          node-version: 22.24.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: verify-part-*
