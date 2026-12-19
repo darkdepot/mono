@@ -493,18 +493,27 @@ test("macOS shared filesystem never allows file-link before the private volume h
   t.mock.method(os, 'userInfo', () => ({ homedir: parent }));
   assert.throws(() => createVerificationMount(['/private/tmp', '/Users']), /overlapping grants/);
   const mount = fs.mkdtempSync(path.join(parent, '.mv'));
-  const original = childProcess.execFileSync;
+  const original = childProcess.execFileSync, image = checkout + '.sparseimage', seen = [];
+  // As on GitHub macOS: the first create fails busy and leaves its image attached.
+  let listed = false;
   t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
     if (bin !== '/usr/bin/hdiutil') return original(bin, args, options);
-    if (args[0] === 'create') fs.writeFileSync(args.at(-1), 'empty fixture');
-    // Release always asks which images are still attached; none in this fixture.
-    else if (args[0] === 'info') return '<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array/></dict></plist>';
+    seen.push(args[0] === 'detach' ? args.at(-1) : args[0]);
+    if (args[0] === 'create') {
+      fs.writeFileSync(args.at(-1), 'empty fixture');
+      if (seen.filter(step => step === 'create').length === 1) { listed = true; throw new Error('hdiutil: create failed - Resource busy'); }
+    } else if (args[0] === 'info') return '<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array>' + (listed ?
+      `<dict><key>image-path</key><string>${image}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk96</string></dict></array></dict>` : '') +
+      '</array></dict></plist>';
+    else if (args[0] === 'detach') { assert.equal(args.at(-1), '/dev/disk96'); listed = false; }
     else assert.equal(args[0], 'attach');
   });
   syncBuiltinESMExports();
   try {
     assert.throws(() => mountVerificationVolume(checkout, mount), /not isolated/);
-    for (const file of [mount, checkout + '.sparseimage', checkout + '.mount']) assert.equal(fs.existsSync(file), false);
+    // The busy create's image is detached by its listed device, then created again.
+    assert.deepEqual(seen.filter(step => step !== 'info'), ['create', '/dev/disk96', 'create', 'attach']);
+    for (const file of [mount, image, checkout + '.mount']) assert.equal(fs.existsSync(file), false);
   } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
 });
 

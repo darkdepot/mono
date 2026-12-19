@@ -82,8 +82,17 @@ export function mountVerificationVolume(checkout, mount) {
   if (fs.lstatSync(image, { throwIfNoEntry: false }))
     throw new Error('verification image already exists');
   fs.writeFileSync(record, mount, { flag: 'wx', mode: 0o600 });
+  const create = () => disk('create', '-type', 'SPARSE', '-fs', 'APFS', '-size', '128g', '-volname', path.basename(mount), image);
   try {
-    disk('create', '-type', 'SPARSE', '-fs', 'APFS', '-size', '128g', '-volname', path.basename(mount), image);
+    try { create(); }
+    catch (error) {
+      // A busy create can leave this image attached. Free it by its path and
+      // try once more; a still attached image keeps the recovery data.
+      if (!/Resource busy/.test(error.message)) throw error;
+      detachImage(image, mount, error);
+      fs.rmSync(image, { force: true });
+      create();
+    }
     disk('attach', '-nobrowse', '-noautoopen', '-mountpoint', mount, image);
     if (fs.statSync(mount).dev === fs.statSync(path.dirname(mount)).dev ||
         fs.statSync(mount).dev === fs.statSync(darwinUserTemp()).dev)
@@ -100,7 +109,9 @@ export function mountVerificationVolume(checkout, mount) {
     fs.symlinkSync('t/.ti', path.join(mount, '.TemporaryItems'));
     return { checkout: work, tempRoot };
   } catch (error) {
-    releaseVerificationVolume(checkout);
+    // Keep the first cause visible when cleanup fails too.
+    try { releaseVerificationVolume(checkout); }
+    catch (cleanup) { cleanup.message = error.message + '\n' + cleanup.message; throw cleanup; }
     throw error;
   }
 }
@@ -112,21 +123,10 @@ function attachedImage(image) {
   return JSON.parse(info).images.filter(item => item['image-path'] === image);
 }
 
-export function releaseVerificationVolume(checkout) {
-  const record = checkout + '.mount', image = checkout + '.sparseimage';
-  if (process.platform !== 'darwin' || !fs.existsSync(record)) return;
-  const mount = fs.readFileSync(record, 'utf8');
-  if ((!privateMount(mount) && !/^\/private\/tmp(?:\/v[A-Za-z0-9]{6})+$/.test(mount)) || (fs.existsSync(mount) && fs.realpathSync(mount) !== mount))
-    throw new Error('invalid verification mount');
-  let failure = null;
-  if (fs.existsSync(mount) && fs.statSync(mount).dev !== fs.statSync(path.dirname(mount)).dev) {
-    // Never detach a different volume at a reused name, even on recovery.
-    if (!attachedImage(image).some(item => item['system-entities'].some(entity => entity['mount-point'] === mount)))
-      throw new Error('verification volume identity changed');
-    try { disk('detach', '-force', mount); } catch (error) { failure = error; }
-  }
-  // A busy eject can unmount the volume and leave this image attached. Follow
-  // the image itself and detach only the device hdiutil lists for this file.
+// A busy eject can unmount the volume and leave this image attached. Follow
+// the image itself and detach only the device hdiutil lists for this file.
+// Throws, keeping every file, while the image stays attached.
+function detachImage(image, mount, failure = null) {
   for (let attempt = 1; ; attempt++) {
     if (!attachedImage(image).length) break;
     if (attempt <= 3) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
@@ -143,6 +143,22 @@ export function releaseVerificationVolume(checkout) {
       try { disk('detach', '-force', device); } catch (error) { failure = error; }
     }
   }
+}
+
+export function releaseVerificationVolume(checkout) {
+  const record = checkout + '.mount', image = checkout + '.sparseimage';
+  if (process.platform !== 'darwin' || !fs.existsSync(record)) return;
+  const mount = fs.readFileSync(record, 'utf8');
+  if ((!privateMount(mount) && !/^\/private\/tmp(?:\/v[A-Za-z0-9]{6})+$/.test(mount)) || (fs.existsSync(mount) && fs.realpathSync(mount) !== mount))
+    throw new Error('invalid verification mount');
+  let failure = null;
+  if (fs.existsSync(mount) && fs.statSync(mount).dev !== fs.statSync(path.dirname(mount)).dev) {
+    // Never detach a different volume at a reused name, even on recovery.
+    if (!attachedImage(image).some(item => item['system-entities'].some(entity => entity['mount-point'] === mount)))
+      throw new Error('verification volume identity changed');
+    try { disk('detach', '-force', mount); } catch (error) { failure = error; }
+  }
+  detachImage(image, mount, failure);
   if (fs.existsSync(mount)) fs.rmdirSync(mount);
   fs.rmSync(image, { force: true });
   fs.unlinkSync(record);
