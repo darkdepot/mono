@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  CODE_SHA: aacd07bfb2bc521d5929fdbe5af1abaaaecd6d12
+  CODE_SHA: 74b6cc07e5a5e2355d8a6786a4e2898595027392
   MACHINES: 12
 
 jobs:
@@ -21,7 +21,7 @@ jobs:
       # The tested code never contains this workflow file.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: aacd07bfb2bc521d5929fdbe5af1abaaaecd6d12
+          ref: 74b6cc07e5a5e2355d8a6786a4e2898595027392
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -112,7 +112,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: aacd07bfb2bc521d5929fdbe5af1abaaaecd6d12
+          ref: 74b6cc07e5a5e2355d8a6786a4e2898595027392
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -178,7 +178,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: aacd07bfb2bc521d5929fdbe5af1abaaaecd6d12
+          ref: 74b6cc07e5a5e2355d8a6786a4e2898595027392
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -221,7 +221,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: aacd07bfb2bc521d5929fdbe5af1abaaaecd6d12
+          ref: 74b6cc07e5a5e2355d8a6786a4e2898595027392
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -283,7 +283,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: aacd07bfb2bc521d5929fdbe5af1abaaaecd6d12
+          ref: 74b6cc07e5a5e2355d8a6786a4e2898595027392
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
