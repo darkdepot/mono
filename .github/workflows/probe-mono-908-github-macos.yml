@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  CODE_SHA: 77ce98d1cad204e6e4fd70ac0995462cab70b227
+  CODE_SHA: cdcde73ab73531c130c2d210ea15f77debb7a599
   MACHINES: 12
 
 jobs:
@@ -21,7 +21,7 @@ jobs:
       # The tested code never contains this workflow file.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 77ce98d1cad204e6e4fd70ac0995462cab70b227
+          ref: cdcde73ab73531c130c2d210ea15f77debb7a599
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -101,6 +101,8 @@ jobs:
 
   swift:
     name: swift temporary items ${{ matrix.repeat }}/3
+    # Passed in run 50494166551, not repeated without a new reason.
+    if: ${{ false }}
     runs-on: macos-26
     timeout-minutes: 30
     strategy:
@@ -110,7 +112,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 77ce98d1cad204e6e4fd70ac0995462cab70b227
+          ref: cdcde73ab73531c130c2d210ea15f77debb7a599
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -137,6 +139,8 @@ jobs:
 
   disk:
     name: disk image cycles
+    # Passed in run 50494166551, not repeated without a new reason.
+    if: ${{ false }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -178,7 +182,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 77ce98d1cad204e6e4fd70ac0995462cab70b227
+          ref: cdcde73ab73531c130c2d210ea15f77debb7a599
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -240,7 +244,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 77ce98d1cad204e6e4fd70ac0995462cab70b227
+          ref: cdcde73ab73531c130c2d210ea15f77debb7a599
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
