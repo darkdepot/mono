@@ -93,6 +93,11 @@ export function mountVerificationVolume(checkout, mount) {
     fs.mkdirSync(work, { mode: 0o700 });
     const tempRoot = path.join(mount, 't');
     fs.mkdirSync(tempRoot, { mode: 0o700 });
+    // macOS keeps .TemporaryItems at the volume root, which the sandbox cannot
+    // write, and SwiftPM then fails with an I/O error. Point it into t before
+    // the sandbox starts; the root itself stays closed.
+    fs.mkdirSync(path.join(tempRoot, '.ti'), { mode: 0o700 });
+    fs.symlinkSync('t/.ti', path.join(mount, '.TemporaryItems'));
     return { checkout: work, tempRoot };
   } catch (error) {
     releaseVerificationVolume(checkout);
