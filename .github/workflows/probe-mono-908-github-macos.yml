@@ -1,0 +1,178 @@
+name: probe MONO-908 on GitHub macOS
+
+# One-off probe. Not an acceptance check, not a replacement for validate.
+on:
+  push:
+    branches: [probe/mono-908-github-macos]
+
+permissions:
+  contents: read
+
+env:
+  CODE_SHA: 6b9c2c0b9f5de8817f3ca91e7e0324b2affff7c9
+  MACHINES: 12
+
+jobs:
+  four:
+    name: four required tests
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      # The tested code never contains this workflow file.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 6b9c2c0b9f5de8817f3ca91e7e0324b2affff7c9
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Record and check the source and the machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/four"
+          # Diagnostics never fail the job; the three strict checks follow them.
+          {
+            set +eu
+            echo "repository=$GITHUB_REPOSITORY"
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "workflow_commit=$GITHUB_SHA"
+            echo "workflow_ref=$GITHUB_WORKFLOW_REF"
+            echo "code_head=$(git rev-parse HEAD)"
+            echo "code_dirty_lines=$(git status --porcelain --untracked-files=all | wc -l | tr -d ' ')"
+            echo "node=$(node --version) $(node -p process.arch)"
+            echo "runner=$RUNNER_ENVIRONMENT $RUNNER_OS $RUNNER_ARCH image=${ImageOS:-} ${ImageVersion:-}"
+            sw_vers
+            uname -a
+            csrutil status || true
+            echo "cwd=$(pwd -P)"
+            echo "tmpdir=$TMPDIR"
+            df "$(pwd -P)" "$TMPDIR"
+            if /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true; then
+              echo "sandbox_apply=works, this process is not inside a sandbox that forbids nesting"
+            else
+              echo "sandbox_apply=refused"
+            fi
+            shasum -a 256 scripts/claude-worker.test.mjs scripts/delivery-runtime.test.mjs scripts/verify.mjs
+            true
+          } 2>&1 | tee "$RUNNER_TEMP/four/environment.txt"
+          test "$(git rev-parse HEAD)" = "$CODE_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          shasum -a 256 -c - <<'SUMS'
+          8397731112a67c53e119a14d28027d066673364bdb30e4b04e78063b19b675ab  scripts/claude-worker.test.mjs
+          ebc540ed657bbb7216375d391bd533438c35a985cbe5613715af1585ad4c1649  scripts/delivery-runtime.test.mjs
+          65ba4969b53f3d41a829e35cbf595948badf5d55b041d965bd0dab38e185cad8  scripts/verify.mjs
+          SUMS
+      - name: Run the four tests
+        shell: bash
+        env:
+          MONO_REQUIRE_HOST_SANDBOX: "1"
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/four"
+          rc=0
+          node --test --test-reporter=tap '--test-name-pattern=^(Claude and Codex launch from the shared MCP list|Claude adapter pins stdin, session, model, effort, and closed tool sources|A new Claude spawn without pins uses the product tool list|launch and resume derive exact Git grants from the requested worktree)$' --test-concurrency=1 scripts/claude-worker.test.mjs scripts/delivery-runtime.test.mjs > "$out/four.tap" 2> "$out/four.stderr" || rc=$?
+          echo "$rc" > "$out/exit-code.txt"
+          {
+            echo "code_head_after=$(git rev-parse HEAD)"
+            echo "code_dirty_lines_after=$(git status --porcelain --untracked-files=all | wc -l | tr -d ' ')"
+            (cd "$out" && shasum -a 256 four.tap four.stderr)
+          } | tee "$out/after.txt"
+          cat "$out/four.tap"
+          cat "$out/four.stderr" >&2
+          echo "exit code $rc"
+          # Exit 0 alone is not enough: no test may be missing, skipped or todo.
+          for want in '1..4' '# tests 4' '# pass 4' '# fail 0' '# cancelled 0' '# skipped 0' '# todo 0'; do
+            if [ "$(grep -cxF -- "$want" "$out/four.tap")" != 1 ]; then
+              echo "missing TAP line: $want"
+              [ "$rc" != 0 ] || rc=1
+            fi
+          done
+          exit "$rc"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: four-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/four
+          retention-days: 14
+          if-no-files-found: error
+
+  part:
+    name: verify ${{ matrix.machine }}/12
+    needs: four
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 6b9c2c0b9f5de8817f3ca91e7e0324b2affff7c9
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Run this part of the full verification
+        shell: bash
+        env:
+          MONO_REQUIRE_HOST_SANDBOX: "1"
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/verify"
+          mkdir -p "$out"
+          {
+            echo "run_id=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT machine=$MACHINE"
+            echo "workflow_commit=$GITHUB_SHA"
+            echo "code_head=$(git rev-parse HEAD)"
+            echo "code_dirty_lines=$(git status --porcelain --untracked-files=all | wc -l | tr -d ' ')"
+            echo "macos=$(sw_vers -productVersion) $(sw_vers -buildVersion) node=$(node --version)"
+            shasum -a 256 scripts/verify.mjs
+          } | tee "$out/environment-$MACHINE.txt"
+          test "$(git rev-parse HEAD)" = "$CODE_SHA" || exit 1
+          test -z "$(git status --porcelain --untracked-files=all)" || exit 1
+          rc=0
+          node scripts/verify.mjs --machine "$MACHINE/$MACHINES" \
+            --report "$out/part-$MACHINE.json" \
+            --timings "$out/timings-$MACHINE" 2>&1 | tee "$out/log-$MACHINE.txt" || rc=$?
+          echo "$rc" > "$out/exit-code-$MACHINE.txt"
+          exit "$rc"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: verify-part-${{ matrix.machine }}
+          path: ${{ runner.temp }}/verify
+          retention-days: 14
+          overwrite: true
+          if-no-files-found: warn
+
+  collect:
+    name: collect all parts
+    needs: [four, part]
+    if: ${{ always() && needs.four.result == 'success' }}
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 6b9c2c0b9f5de8817f3ca91e7e0324b2affff7c9
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: verify-part-*
+          path: ${{ runner.temp }}/parts
+          merge-multiple: true
+      - name: Require every planned check, once, green, on this commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CODE_SHA"
+          node scripts/verify.mjs --collect "$RUNNER_TEMP/parts" --machines "$MACHINES"
