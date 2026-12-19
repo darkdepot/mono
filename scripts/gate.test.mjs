@@ -917,8 +917,9 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
           path.join(fs.realpathSync(evidence), 'verification', 'preflight-collect-' + first + '-1.checkout'));
         assert.deepEqual([ran.head, receipt.verification.head, fs.existsSync(ran.cwd), ran.gitDir], [first, first, false, null]);
         assert.equal(git('worktree', 'list', '--porcelain').split('\n').filter(line => line.startsWith('worktree ')).length, 1, 'no checkout left registered');
+        // Since 8f6e396 the Darwin verification volume is mounted under /Users/Shared, as in host-verification-sandbox.test.mjs.
         if (process.platform === 'darwin')
-          assert.match(path.relative(fs.realpathSync(os.userInfo().homedir), ran.tmp), /^\.mv[A-Za-z0-9]{6}\/v[A-Za-z0-9]{6}$/);
+          assert.match(ran.tmp, /^\/Users\/Shared\/\.mv[A-Za-z0-9]{6}\/t$/);
         else assert.match(path.relative(fs.realpathSync('/tmp'), ran.tmp), /^v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*$/);
         assert.equal(fs.existsSync(smudged), false, 'no worker filter ran for the checkout');
         assert.equal(fs.existsSync(ran.tmp), false, 'the private temporary directory is removed');

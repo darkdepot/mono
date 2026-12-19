@@ -112,7 +112,18 @@ export function releaseVerificationVolume(checkout) {
     if (!JSON.parse(info).images.some(item => item['image-path'] === image &&
         item['system-entities'].some(entity => entity['mount-point'] === mount)))
       throw new Error('verification volume identity changed');
-    disk('detach', '-force', mount);
+    try { disk('detach', '-force', mount); }
+    catch (error) {
+      // MONO-908 diagnostics: name who keeps the volume busy, by pid and executable only, never arguments.
+      const listed = spawnSync('/usr/sbin/lsof', ['-F', 'pc', '--', mount], { encoding: 'utf8', timeout: 10000 });
+      const holders = []; let pid = null;
+      for (const line of (listed.stdout ?? '').split('\n')) {
+        if (line.startsWith('p')) pid = line.slice(1);
+        else if (line.startsWith('c') && pid) { holders.push(`${pid} ${line.slice(1)}`); pid = null; }
+      }
+      error.message += `\nholders: ${holders.join(', ') || 'none listed'} (lsof exit ${listed.status ?? 'none'})`;
+      throw error;
+    }
   }
   // A failed detach or busy mount must leave all recovery data intact.
   if (fs.existsSync(mount)) fs.rmdirSync(mount);
