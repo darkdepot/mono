@@ -5848,11 +5848,21 @@ async function runFixtureShards(cwd, file, count, flags, companions) {
 
 // The model consumers run on a clean copy of the pack, independently of the
 // policy mutations. Keep the direct --model-policy-fixtures path whole.
-async function validateModelConsumers(scratch, split) {
+async function validateModelConsumers(scratch, mode) {
   const launch = ["--test-name-pattern=launch pins resolve BASE", "scripts/delivery-runtime.test.mjs"];
-  if (!split) {
+  if (!mode) {
     runNode(["--test", "scripts/project-config.test.mjs", "scripts/gate.test.mjs"], { cwd: scratch });
     runNode(["--test", ...launch], { cwd: scratch });
+  } else if (mode === "gate") {
+    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], []);
+  } else if (mode === "rest") {
+    const run = promisify(execFile);
+    const start = async (args) => {
+      const dir = fs.mkdtempSync(path.join(validationStateRoot, "fixture-"));
+      await run(process.execPath, ["--test", ...args], { cwd: scratch, env: { ...process.env, MONO_WORKFLOW_STATE_ROOT: dir } });
+    };
+    const results = await Promise.allSettled([start(["scripts/project-config.test.mjs"]), start(launch)]);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
   } else {
     await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], [["scripts/project-config.test.mjs"], launch]);
   }
@@ -5868,8 +5878,8 @@ async function validateModelPolicyFixtures(mode = "all") {
     const script = path.join(scratch, "scripts/validate-workflow.mjs");
     fs.mkdirSync(path.join(scratch, '.agents'), { recursive: true });
     fs.copyFileSync(path.join(root, '.agents/mono-workflow.config.json'), path.join(scratch, '.agents/mono-workflow.config.json'));
-    if (mode === "consumers") {
-      await validateModelConsumers(scratch, true);
+    if (mode === "consumers" || mode === "consumers-gate" || mode === "consumers-rest") {
+      await validateModelConsumers(scratch, mode === "consumers" ? "split" : mode.slice("consumers-".length));
       return;
     }
     const check = () => runNode([script, "--model-policy-only"], { cwd: scratch });
@@ -7960,47 +7970,48 @@ function validateRecordReadbackFixtures() {
 // records it, so the run can prove every section ran exactly once. Weights are
 // seconds on a GitHub runner; MONO_SECTION_TIMINGS=<file> records actual ones.
 const SECTIONS = [
-  ["read-budget", 2, () => { validateReadBudget(); validateReadBudgetFixtures(); }],
+  ["read-budget", 1, () => { validateReadBudget(); validateReadBudgetFixtures(); }],
   // Fixtures assume a policy that already passes its own check.
-  ["model-policy", 23, async () => { const before = failures.length; failures.push(...checkModelPolicy(root)); if (failures.length === before) await validateModelPolicyFixtures("mutations"); }],
-  ["model-consumers", 25, () => validateModelPolicyFixtures("consumers")],
-  ["plugin", 2, () => failures.push(...checkPlugin(root))],
-  ["plugin-agents", 2, validatePluginAgents],
-  ["stage-delegation", 2, validateStageDelegation],
-  ["stage-dialogue", 2, validateStageDialogueRules],
-  ["landing-surface", 2, validateLandingSurface],
-  ["document-skeleton", 2, () => { validateDocumentSkeleton(); validateChangeSizeSync(); }],
-  ["check-mode", 2, validateCheckModeDeclaration],
-  ["document-boundaries", 2, validateDocumentBoundaries],
-  ["cost-command", 2, validateCostCommandStructure],
-  ["machine-shapes", 2, validateMachineShapes],
+  ["model-policy", 22, async () => { const before = failures.length; failures.push(...checkModelPolicy(root)); if (failures.length === before) await validateModelPolicyFixtures("mutations"); }],
+  ["model-consumers-gate", 22, () => validateModelPolicyFixtures("consumers-gate")],
+  ["model-consumers-rest", 12, () => validateModelPolicyFixtures("consumers-rest")],
+  ["plugin", 1, () => failures.push(...checkPlugin(root))],
+  ["plugin-agents", 1, validatePluginAgents],
+  ["stage-delegation", 1, validateStageDelegation],
+  ["stage-dialogue", 1, validateStageDialogueRules],
+  ["landing-surface", 1, validateLandingSurface],
+  ["document-skeleton", 1, () => { validateDocumentSkeleton(); validateChangeSizeSync(); }],
+  ["check-mode", 1, validateCheckModeDeclaration],
+  ["document-boundaries", 1, validateDocumentBoundaries],
+  ["cost-command", 1, validateCostCommandStructure],
+  ["machine-shapes", 1, validateMachineShapes],
   // Partial modes above intentionally do not load the scenario corpus.
-  ["scenario-catalog", 2, () => { try { loadCatalog(path.join(root, "evals/scenarios/index.json")); } catch (error) { failures.push(error.message); } }],
-  ["record-readback", 5, validateRecordReadbackFixtures],
-  ["skills", 5, validateSkills],
-  ["read-first-tier", 2, validateReadFirstTierContract],
-  ["project-update", 2, validateProjectUpdateSurface],
-  ["retired-adapters", 2, validateRetiredAdapterReferenceAllowlist],
-  ["artifact-parity", 2, validateArtifactContractParity],
-  ["repair-routing", 2, validateRepairAndRoutingContract],
-  ["landing-behavior", 20, validateLandingBehavior],
-  ["project-config-behavior", 20, validateProjectConfigBehavior],
-  ["issue-only-lane", 10, validateIssueOnlyLaneBehavior],
-  ["issue-owner", 10, validateIssueOwnerFixtures],
-  ["issue-decision", 5, validateIssueDecisionSteps],
+  ["scenario-catalog", 1, () => { try { loadCatalog(path.join(root, "evals/scenarios/index.json")); } catch (error) { failures.push(error.message); } }],
+  ["record-readback", 2, validateRecordReadbackFixtures],
+  ["skills", 1, validateSkills],
+  ["read-first-tier", 1, validateReadFirstTierContract],
+  ["project-update", 1, validateProjectUpdateSurface],
+  ["retired-adapters", 1, validateRetiredAdapterReferenceAllowlist],
+  ["artifact-parity", 1, validateArtifactContractParity],
+  ["repair-routing", 1, validateRepairAndRoutingContract],
+  ["landing-behavior", 26, validateLandingBehavior],
+  ["project-config-behavior", 2, validateProjectConfigBehavior],
+  ["issue-only-lane", 14, validateIssueOnlyLaneBehavior],
+  ["issue-owner", 4, validateIssueOwnerFixtures],
+  ["issue-decision", 1, validateIssueDecisionSteps],
   ["issue-recovery", 5, validateIssueRecoveryStates],
-  ["watcher-contamination", 10, validateWatcherContaminationBehavior],
-  ["watcher-inactive-gate", 10, validateWatcherInactiveGateSpawnBehavior],
-  ["watcher-v3", 10, validateWatcherV3Behavior],
-  ["watcher-gate-ack", 10, validateWatcherGateAckBehavior],
-  ["gate-ack-suppression", 2, validateGateAckSuppressionPredicate],
-  ["compaction", 2, validateCompactionContract],
-  ["registry-gate", 2, validateRegistryGateContract],
-  ["cost-template", 2, validateCostTemplateFields],
-  ["wave-cost", 10, validateWaveCostBehavior],
-  ["ae6", 35, () => validateAe6Fixtures("source")],
-  ["ae6-reworded", 38, () => validateAe6Fixtures("reworded")],
-  ["status-template", 2, validateStatusTemplateFields],
+  ["watcher-contamination", 1, validateWatcherContaminationBehavior],
+  ["watcher-inactive-gate", 3, validateWatcherInactiveGateSpawnBehavior],
+  ["watcher-v3", 9, validateWatcherV3Behavior],
+  ["watcher-gate-ack", 1, validateWatcherGateAckBehavior],
+  ["gate-ack-suppression", 1, validateGateAckSuppressionPredicate],
+  ["compaction", 1, validateCompactionContract],
+  ["registry-gate", 1, validateRegistryGateContract],
+  ["cost-template", 1, validateCostTemplateFields],
+  ["wave-cost", 1, validateWaveCostBehavior],
+  ["ae6", 30, () => validateAe6Fixtures("source")],
+  ["ae6-reworded", 30, () => validateAe6Fixtures("reworded")],
+  ["status-template", 1, validateStatusTemplateFields],
 ];
 const sectionTimings = {};
 for (const { name, run } of shardSections(SECTIONS.map(([name, weight, run]) => ({ name, weight, run })))) {

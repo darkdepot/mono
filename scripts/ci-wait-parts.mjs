@@ -44,11 +44,11 @@ export function decide(jobs, machines) {
   return { state: "pending", reasons: [] };
 }
 
-// Spend the first minute's polling budget near completion. Even if every
+// Spend the first two minutes' polling budget near completion. Even if every
 // response is instantaneous we issue at most 1 + floor(elapsed / 2000) polls.
 export function nextPoll(elapsed, polls, completed, machines) {
   const normal = Math.min(10000, Math.max(2000, elapsed / 30));
-  if (elapsed >= 60000 || completed === null) return normal;
+  if (elapsed >= 120000 || completed === null) return normal;
   if (completed === 0 && elapsed < 24000) return 4000;
   if (completed < Math.ceil(machines * 0.75)) return normal;
   return Math.max(600, polls * 2000 - elapsed);

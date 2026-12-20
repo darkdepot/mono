@@ -16,17 +16,17 @@ concurrency:
 # scripts/verify.mjs splits its checks between MACHINES parts; the matrix and
 # the part names below list the same count.
 env:
-  MACHINES: 12
+  MACHINES: 20
 
 jobs:
   part:
-    name: verify ${{ matrix.machine }}/12
+    name: verify ${{ matrix.machine }}/20
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
       # The cold start of the cached Node binary and Git fetch are independent.
       # Keep the probe in runner temp, outside the checkout, and join it below.
@@ -66,10 +66,13 @@ jobs:
           node-version: 22
       - env:
           MONO_REQUIRE_HOST_SANDBOX: "1"
-        run: >-
-          node scripts/verify.mjs --machine "${{ matrix.machine }}/$MACHINES"
-          --report "$RUNNER_TEMP/verify/part-${{ matrix.machine }}.json"
-          --timings "$RUNNER_TEMP/verify/timings-${{ matrix.machine }}"
+          MATRIX_MACHINE: ${{ matrix.machine }}
+          PR_SCOPE: ${{ github.event_name == 'pull_request' && '1' || '' }}
+        shell: bash
+        run: |
+          args=(scripts/verify.mjs --machine "$MATRIX_MACHINE/$MACHINES" --report "$RUNNER_TEMP/verify/part-$MATRIX_MACHINE.json" --timings "$RUNNER_TEMP/verify/timings-$MATRIX_MACHINE")
+          if [[ "$PR_SCOPE" == "1" ]]; then args+=(--pr-scope); fi
+          node "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -84,16 +87,44 @@ jobs:
   # this exact commit. A red, cancelled, skipped or missing part fails it.
   validate:
     name: validate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 45
     permissions:
       contents: read
       actions: read
     steps:
+      - name: Start checking the runner's Node cache
+        id: probe
+        shell: bash
+        run: |
+          arch=$(printf '%s' "$RUNNER_ARCH" | tr 'A-Z' 'a-z')
+          (
+            while IFS= read -r dir; do
+              [[ -f "$dir.complete" && -x "$dir/bin/node" ]] || continue
+              version=$(timeout 30 "$dir/bin/node" -p 'process.versions.node + "/" + process.arch') || continue
+              [[ $version =~ ^22\.[0-9]+\.[0-9]+/$arch$ ]] || continue
+              printf '%s\n' "$dir/bin" > "$RUNNER_TEMP/mono-node-bin"
+              break
+            done < <(printf '%s\n' "$RUNNER_TOOL_CACHE"/node/22.*/"$arch" | sort -Vr)
+          ) </dev/null >/dev/null 2>&1 &
+          echo "pid=$!" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Use the verified Node 22 installation
+        id: node
+        shell: bash
+        env:
+          PROBE_PID: ${{ steps.probe.outputs.pid }}
+        run: |
+          tail --pid="$PROBE_PID" -s 0.1 -f /dev/null
+          if [[ -s "$RUNNER_TEMP/mono-node-bin" ]]; then
+            cat "$RUNNER_TEMP/mono-node-bin" >> "$GITHUB_PATH"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.node.outputs.found != 'true'
         with:
           node-version: 22
       - name: Wait for every part
@@ -106,4 +137,10 @@ jobs:
           path: ${{ runner.temp }}/parts
           merge-multiple: true
       - name: Require every planned check, once, green, on this commit
-        run: node scripts/verify.mjs --collect "$RUNNER_TEMP/parts" --machines "$MACHINES"
+        env:
+          PR_SCOPE: ${{ github.event_name == 'pull_request' && '1' || '' }}
+        shell: bash
+        run: |
+          args=(scripts/verify.mjs --collect "$RUNNER_TEMP/parts" --machines "$MACHINES")
+          if [[ "$PR_SCOPE" == "1" ]]; then args+=(--pr-scope); fi
+          node "${args[@]}"

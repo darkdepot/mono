@@ -2039,7 +2039,7 @@ from `scripts/settings-defaults.json` (`reviewBots`), none are listed in
 pre-merge rollback target and action intentions with read-backs, and uses raw PR
 publications after the latest Ship marker on the same head; a `Бот:` certificate
 waives bot waits. Managed attempts still check late PR remarks. QA beforeMerge and
-landing tip remain merge gates. After merging it waits up to 8 minutes outside
+landing tip remain merge gates. After merging it waits up to 4 minutes outside
 the lock for the main check on the merge commit; `waiting-validation` means repeat
 the same call. The ledger gets a DEPLOY line only when run state changes. It never uses auto-merge. Manual pack PRs without
 registry attempts skip landing-drain record. CLI calls are bounded at 120 seconds.
@@ -2048,7 +2048,7 @@ approved whole-body fingerprint; changed or revoked approval stops the merge (K-
 Review body edit times come from GraphQL. Before rollback or a final outcome,
 the live build/process must still match the recorded checks; a mismatch stops.
 
-Web proof reads the domain every 20 seconds, waits 10 minutes from merged_at,
+Web proof reads the domain with progressive backoff (2s, 5s, 10s, then every 20 seconds), waits 10 minutes from merged_at,
 repeats once with GitHub repoId, waits 10 more. New touched main changes prevent
 old-code repeat; a missing or capped compare file list cannot authorize it. Domain
 reads continue while a repeat builds. Browser checks of protected own URLs use the owner's Vercel
@@ -2913,7 +2913,7 @@ through `scripts/test-fixtures/shard.mjs` (`MONO_TEST_SHARD=k/n`). Every shard r
 the tests it kept; the run fails unless all shards saw the same tests and together kept each one exactly once.
 A test file of a sharded check imports `test` from that helper instead of `node:test`.
 `scripts/validate-workflow.mjs` splits the same way by named, weighted sections (`shardSections`); its partial modes such as
-`--handbook-only` run whole.
+`--handbook-only` run whole. In PR CI (`--pr-scope`), diffs strictly inside `docs/`, `changelog.d/`, `plans/` or `SECURITY.md` plan only doc/changelog checks while keeping `validate` green; pushes to `main` and local runs always run the full plan.
 A green run also prints both reading budgets from `scripts/read-budget.mjs` (delivery and Deploy): bytes, ceiling and remaining bytes.
 Its session-audit step runs every `*.test.mjs` of the project skill `.claude/skills/session-audit/scripts/` (not part of the pack) on synthetic fixtures without listing the files.
 It also runs the recorded code-review round and evaluation fixtures:

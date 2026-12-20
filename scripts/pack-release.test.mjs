@@ -82,7 +82,7 @@ function fakeGh({ releases = [], statuses = new Map(), failReleases = false, fai
   const gh = (args) => {
     calls.push(args);
     const endpoint = args.find(arg => arg.startsWith("repos/"));
-    if (endpoint?.endsWith("/releases")) {
+    if (/\/releases(?:\?|$)/.test(endpoint ?? "")) {
       if (failReleases) throw new Error("HTTP 500 releases unavailable");
       return JSON.stringify([releases]);
     }

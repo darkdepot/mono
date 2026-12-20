@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { test } from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import { checkPolishPackage, kindEnabled, packageRules, packageRecords, validatePolishGate, polishSince, instant } from './polish-gate.mjs';
 import { POLISH_RULES_DEFAULT_SINCE } from './idea-gate.mjs';
 

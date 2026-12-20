@@ -1,0 +1,11 @@
+name: "Mono CodeQL config"
+
+# Scan every runtime JS/MJS/CJS source file while excluding test suites and
+# synthetic fixture data, which accounted for ~48% of extraction time without
+# shipping in the pack.
+paths-ignore:
+  - "**/*.test.mjs"
+  - "**/*.fixtures.mjs"
+  - "scripts/fixtures/**"
+  - "scripts/test-fixtures/**"
+  - "evals/**"
