@@ -138,6 +138,7 @@ function scanConversationState(entry) {
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let event; try { event = JSON.parse(line); } catch { continue; }
+    if (!event || typeof event !== "object" || Array.isArray(event)) continue;
     if (event.event === "init" && typeof event.conversation_id === "string" && event.conversation_id) {
       currentConversation = event.conversation_id;
       initCount += 1;

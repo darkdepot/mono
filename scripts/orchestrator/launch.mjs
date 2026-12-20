@@ -8,7 +8,7 @@ import { startGate, issuePasses, progressStop } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
 import { selectWorkerAttempt, workerTransport } from "../worker-transport.mjs";
-import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, attemptLimitWarning, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
+import { effectivePins, attemptState, validateTaskChange, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, attemptLimitWarning, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger, stopHostGroup } from "../review-rounds.mjs";
 import { checkLogins, checkModels } from "../login-preflight.mjs";
@@ -296,10 +296,13 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   registry[entry.issue].procStart = procStart;
   registry[entry.issue].procStartEpoch = processStartEpoch(child.pid);
   Object.assign(registry[entry.issue], { logOffset, stderrOffset });
-  if (resume && entry.thread_id) registry[entry.issue].last_resume = { pid: child.pid, thread_id: entry.thread_id,
-    registeredAt: registry[entry.issue].last_activity_at, gateAckDigest, logOffset };
+  const pendingResume = resume && entry.thread_id
+    ? { pid: child.pid, thread_id: entry.thread_id, registeredAt: registry[entry.issue].last_activity_at, gateAckDigest, logOffset }
+    : null;
+  if (pendingResume && !transport.verifyIdentity) registry[entry.issue].last_resume = pendingResume;
   atomicJson(registryPath, registry);
-  return { pid: child.pid, thread_id: entry.thread_id, procStart, logOffset, stderrOffset };
+  return { pid: child.pid, thread_id: entry.thread_id, procStart, logOffset, stderrOffset,
+    ...(pendingResume && transport.verifyIdentity ? { pendingResume } : {}) };
 }
 function markClaudeReady(entry, identity) {
   entry.model_launch.actual_model = identity.model;
@@ -307,7 +310,7 @@ function markClaudeReady(entry, identity) {
   entry.startup = { status: "ready", identity, first_response: true };
 }
 
-async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, register = true) {
+async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, register = true, { pendingResume = null, onConfirmed = null } = {}) {
   const registryPath = path.join(root, "workers.json");
   const transport = workerTransport(entry.transport);
   const deadline = Date.now() + (transport.startupTimeoutMs ?? 120_000);
@@ -362,7 +365,9 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
             writer.model_launch.evidence = `${transport.transport} init identity`;
             if (transport.verifyIdentity) writer.startup = { status: "ready", identity: state.identity };
           }
+          if (pendingResume) writer.last_resume = pendingResume;
           if (writer.handshake === "wait" && !writer.procStart) throw new Error("waiting writer process start unavailable");
+          onConfirmed?.();
           atomicJson(registryPath, current);
           return { pid, thread_id: threadId };
         });
@@ -381,8 +386,11 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
     : "Claude startup missing identity in startup window; inspect retained logs and retry"
     : "spawn-fail: no thread.started within 120 seconds; inspect retained attempt and pid " + pid);
 }
-async function confirmStartup(root, entry, launched) {
-  try { return await waitForThread(root, entry, launched.pid, launched.procStart, launched.logOffset); }
+async function confirmStartup(root, entry, launched, options) {
+  try {
+    return await waitForThread(root, entry, launched.pid, launched.procStart, launched.logOffset, true,
+      { pendingResume: launched.pendingResume ?? null, onConfirmed: options?.onConfirmed ?? null });
+  }
   catch (error) {
     if (workerDeathCause(entry.log, undefined, launched) === MODEL_CAUSE)
       error.message = `model-unavailable: ${entry.model_policy.role} (${entry.model}): the CLI refused the requested model; see the attempt log`;
@@ -697,9 +705,15 @@ export async function resumeWorker(request) {
     }
     if (prepared?.credentialPaths) updated.githubCredentialPaths = [...new Set([...(entry.githubCredentialPaths ?? []), ...prepared.credentialPaths])];
     let change = null, retry = null;
-    return { entry: updated, retry: () => retry, ...await launchTransport(request.root, updated, prompt, true, prepared, { beforeSpawn() {
+    const confirmTaskChange = request.taskChange !== undefined && transport.verifyIdentity
+      ? () => recordTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText)
+      : null;
+    return { entry: updated, retry: () => retry, confirmTaskChange, ...await launchTransport(request.root, updated, prompt, true, prepared, { beforeSpawn() {
       // Recorded at delivery: the review round reads every delivered task change with the Issue.
-      if (request.taskChange !== undefined) change = recordTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText);
+      if (request.taskChange !== undefined) {
+        if (transport.verifyIdentity) validateTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText);
+        else change = recordTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText);
+      }
       // A review retry is recorded at delivery too; the gate reads it only against an environmental streak.
       if (request.reviewRetry) retry = recordReviewRetry(path.dirname(entry.pins.file));
       const registryFile = path.join(request.root, "workers.json");
@@ -722,7 +736,7 @@ export async function resumeWorker(request) {
   const collector = await startCollector(request.root, launched.entry);
   const transport = workerTransport(launched.entry.transport);
   if (!launched.entry.thread_id || transport?.startupEvent || transport?.verifyIdentity) {
-    try { return { ...await confirmStartup(request.root, launched.entry, launched), collector }; }
+    try { return { ...await confirmStartup(request.root, launched.entry, launched, { onConfirmed: launched.confirmTaskChange }), collector }; }
     catch (error) {
       // A refused startup delivered nothing either: its review retry must not stay effective.
       // It is voided under the attempt's own lock (bounded retries), never the shared launch.lock another issue may hold.

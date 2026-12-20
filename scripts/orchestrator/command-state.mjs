@@ -600,10 +600,13 @@ export function retiredShip(root, issue, attempt, repo) {
   if (!branch || branch.startsWith("-") || /[\s~^:?*\[\\]/.test(branch)) throw new Error("landing branch unavailable in pins");
   return { repo: certificateRepo, pr, head: report.head, branch };
 }
-export function recordTaskChange(pinsDirectory, url, text) {
+export function validateTaskChange(pinsDirectory, url, text) {
   if (!LINEAR_URL.test(url ?? "") || !text.includes(url))
     throw new Error("taskChange must be the Linear URL of the «Изменение задачи» comment, quoted in the resume file");
-  const changes = taskChanges(pinsDirectory);
+  return taskChanges(pinsDirectory);
+}
+export function recordTaskChange(pinsDirectory, url, text) {
+  const changes = validateTaskChange(pinsDirectory, url, text);
   const change = { number: changes.length + 1, url, text, recordedAt: new Date().toISOString() };
   atomicJson(taskChangesFile(pinsDirectory), [...changes, change]);
   return change;
