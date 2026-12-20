@@ -22,7 +22,8 @@ export function deployReply(file, cwd, name, a) {
     if(s.probeMutex){ try{ execFileSync(process.execPath,[s.probeScript,JSON.stringify(s.probeMutex)],{cwd,stdio:'ignore'}); s.probe='free'; }catch{ s.probe='held'; } }
     if(s.mergeFail){ s.mergeFail=false; return fail('merge refused'); }
     if(s.mergeNoop){ s.mergeNoop=false; return send({}); }
-    if(s.mergeLost){ s.mergeLost=false; s.merged=true; return fail('connection reset'); } s.merged=true; return send({}); }
+    if(s.mergeLost){ s.mergeLost=false; s.merged=true; if(s.advanceMainOnMerge) s.main=s.merge; const num=Number(a[2]); if(s.prs?.[num]) s.prs[num].merged=true; return fail('connection reset'); }
+    s.merged=true; if(s.advanceMainOnMerge) s.main=s.merge; const num=Number(a[2]); if(s.prs?.[num]) s.prs[num].merged=true; return send({}); }
    const endpoint=a.find(x=>x.startsWith('repos/'));
    if(a[1]==='graphql') {
     if(s.advanceOnSnapshot&&!s.advanced){s.clock+=s.advanceOnSnapshot===true?600001:s.advanceOnSnapshot;s.advanced=true;}
@@ -80,9 +81,23 @@ export function deployReply(file, cwd, name, a) {
    if(endpoint?.includes('/git/ref/tags/')) { const v=s.tags?.[endpoint.split('/').at(-1)]; if(!v) return fail('HTTP 404: Not Found'); return send({ref:'refs/tags/'+endpoint.split('/').at(-1),object:typeof v==='string'?{type:'commit',sha:v}:{type:'tag',sha:v.tag}}); }
    if(endpoint?.includes('/git/tags/')) return send({object:{type:'commit',sha:s.tagObjects[endpoint.split('/').at(-1)]}});
    if(endpoint?.includes('/compare/')) { if(s.compareError) return fail(s.compareError); const pair=endpoint.split('/compare/')[1]; return send(s.comparisons[pair]||{status:pair.split('...')[0]===pair.split('...')[1]?'identical':'behind',files:[]}); }
-   if(endpoint?.includes('/check-runs')) { if(s.checkDelay) s.clock+=s.checkDelay; if(s.merged&&s.landingPending>0&&s.landingPending--) return send({total_count:1,check_runs:[{id:1,name:'validate',head_sha:s.main,status:'in_progress',conclusion:null}]}); return send({total_count:1,check_runs:[{id:1,name:'validate',head_sha:s.main,status:'completed',conclusion:s.landingRed?'failure':'success',completed_at:new Date(s.clock).toISOString()}]}); }
-   if(endpoint?.endsWith('/pulls/1')&&s.merged&&s.probeOnConfirm&&!s.confirmProbe){ try{ execFileSync(process.execPath,[s.probeScript,JSON.stringify(s.probeOnConfirm)],{cwd,stdio:'ignore'}); s.confirmProbe='free'; }catch{ s.confirmProbe='held'; } }
-   if(endpoint?.endsWith('/pulls/1')) return send({number:1,changed_files:Object.hasOwn(s,'changedFiles')?s.changedFiles:s.files.length,user:{login:'owner'},head:{sha:s.head},base:{ref:'main',repo:{full_name:'test/product'}},state:s.merged?'closed':'open',merged:s.merged,mergeable_state:(s.mergeState||'CLEAN').toLowerCase(),merged_at:s.merged?new Date(s.clock- (s.mergeAge||0)).toISOString():null,merge_commit_sha:s.merge});
+   if(endpoint?.includes('/check-runs')) {
+    if(s.checkDelay) s.clock+=s.checkDelay;
+    const sha=/\/commits\/([a-f0-9]{40})\/check-runs/.exec(endpoint)?.[1];
+    if(sha&&s.landingBySha&&Object.hasOwn(s.landingBySha,sha)){
+     const entry=s.landingBySha[sha];
+     if(entry==='pending') return send({total_count:1,check_runs:[{id:1,name:'validate',head_sha:sha,status:'in_progress',conclusion:null}]});
+     return send({total_count:1,check_runs:[{id:1,name:'validate',head_sha:sha,status:'completed',conclusion:entry==='red'?'failure':'success',completed_at:new Date(s.clock).toISOString()}]});
+    }
+    if(s.merged&&s.landingPending>0&&s.landingPending--) return send({total_count:1,check_runs:[{id:1,name:'validate',head_sha:s.main,status:'in_progress',conclusion:null}]});
+    return send({total_count:1,check_runs:[{id:1,name:'validate',head_sha:s.main,status:'completed',conclusion:s.landingRed?'failure':'success',completed_at:new Date(s.clock).toISOString()}]});
+   }
+   const prMatch=/\/pulls\/(\d+)$/.exec(endpoint??'');
+   if(prMatch){
+    const num=Number(prMatch[1]),p=s.prs?.[num]||s;
+    if(num===1&&p.merged&&s.probeOnConfirm&&!s.confirmProbe){ try{ execFileSync(process.execPath,[s.probeScript,JSON.stringify(s.probeOnConfirm)],{cwd,stdio:'ignore'}); s.confirmProbe='free'; }catch{ s.confirmProbe='held'; } }
+    return send({number:num,changed_files:Object.hasOwn(p,'changedFiles')?p.changedFiles:(p.files||s.files).length,user:{login:'owner'},head:{sha:p.head},base:{ref:'main',repo:{full_name:'test/product'}},state:p.merged?'closed':'open',merged:p.merged,mergeable_state:(p.mergeState||'CLEAN').toLowerCase(),merged_at:p.merged?new Date(s.clock-(p.mergeAge||0)).toISOString():null,merge_commit_sha:p.merge});
+   }
    return fail('unexpected gh '+JSON.stringify(a));
   }
   if(name==='vercel') {
