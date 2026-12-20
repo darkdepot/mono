@@ -13,7 +13,8 @@ import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, ve
 import { urgentRemark } from './pr-publications.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
 import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, withQaGateBasis } from './qa-gate.mjs';
-import { productId, packDefaults, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
+import { productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
+import { readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
 import { confirmedShip, retireState, effectivePins } from './orchestrator/command-state.mjs';
 
@@ -194,6 +195,7 @@ export async function performIntent({ state, key, action, target, persist, obser
 export async function runDeploy(command, request, clock = {}) {
   const now = clock.now ?? Date.now;
   const sleep = clock.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  const verifyRelease = clock.verifyRelease ?? verifyPackRelease;
   need(['merge', 'prove', 'local', 'check', 'rollback', 'return', 'outcome'].includes(command), 'unknown command');
   // MONO-559: a certificate copied from the folded Linear comment is compared and stored as its core.
   if (typeof request.certificate === 'string') request = { ...request, certificate: shipCertificateCore(request.certificate) };
@@ -564,10 +566,18 @@ export async function runDeploy(command, request, clock = {}) {
       const found = [...(p.latestDeployments ?? []), p.targets?.production].filter(Boolean).find(item => commit(item) === run.merge && item.target === 'production');
       return found ? api(t, `/v13/deployments/${found.id}`) : null;
     };
-    const intent = (key, action, destination, observe, execute, deadline) => performIntent({
+    const intent = (key, action, destination, observe, execute, deadline, guard) => performIntent({
       state: run, key: `${target.key}:${key}`, action, target: destination, persist, observe, execute, now, sleep, deadline,
-      withExecution: ['install', 'repeat', 'promote'].includes(action) ? withReleaseAdmission : undefined,
+      withExecution: ['install', 'repeat', 'promote'].includes(action)
+        ? (runAction => withReleaseAdmission(() => { guard?.(); return runAction(); }))
+        : undefined,
     });
+    const releaseVerificationOn = sha => {
+      if (config?.orchestration?.delivery?.releaseVerification === true) return true;
+      if (!SHA.test(sha ?? '') || !fs.existsSync(path.join(request.worktree, '.git'))) return false;
+      try { return readBaseConfig(request.worktree, sha)?.orchestration?.delivery?.releaseVerification === true; }
+      catch { return false; }
+    };
     const retry = async deadline => {
       // Admission governs a new POST, not observation of a recorded action.
       if (!run.intents[`${target.key}:retry`]) {
@@ -745,7 +755,7 @@ export async function runDeploy(command, request, clock = {}) {
       };
       const rb = rollback(target), desired = run.merge;
       if (!target.baseline) { target.baseline = current(); target.baseline.id = target.baseline.processCommit; persist(); }
-      const action = async (verb, sha, key, previous) => {
+      const action = async (verb, sha, key, previous, guard) => {
         await intent(key, verb, sha, async recorded => {
           try {
             const s = current();
@@ -754,22 +764,49 @@ export async function runDeploy(command, request, clock = {}) {
             if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit && !s.installing && !s.restoring) return { state: 'not-executed' };
           } catch {}
           return { state: 'unknown' };
-        }, () => cli('sh', ['-c', `${target.recipe.command} ${verb} "$1"`, 'deploy-local', sha], { cwd: request.worktree }), now() + 600_000);
+        }, () => cli('sh', ['-c', `${target.recipe.command} ${verb} "$1"`, 'deploy-local', sha], { cwd: request.worktree }), now() + 600_000, guard);
       };
-      const restore = async before => {
+      const restore = async (before, stopReason = null) => {
         const destination = rb?.rollback ?? target.baseline;
         if (!run.intents[`${target.key}:restore`]) { const s = current(); need(s.copyCommit === before.copyCommit && s.processCommit === before.processCommit, 'локальная версия изменилась; откат не делаю'); }
-        target.restoreFrom = before; persist();
+        target.restoreFrom = before;
+        if (stopReason) target.restoreStopReason = stopReason;
+        persist();
         await action('restore', destination.processCommit, 'restore', before);
         proveProcess(current()); health(target);
         if (!rb) save(rollbackFile(target), { head: run.head, issue: request.repairIssue ?? null, rollback: destination, before, fix: null, phase: 'rolled-back' });
-        target.rolledBack = true; delete run.stop; persist();
+        target.rolledBack = true;
+        const reason = stopReason ?? target.restoreStopReason ?? null;
+        if (reason) return stopped(reason, target);
+        delete run.stop; persist();
         return rb ? stopped('local repair failed; restored rollback version until morning', target) : { state: 'rolled-back', outcome: 'откатили' };
       };
+      const ensureLocalReleaseRecord = async sha => {
+        try { return readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: sha }); }
+        catch {
+          await verifyRelease({ root: request.root, repo: request.worktree, commit: sha });
+          return readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: sha });
+        }
+      };
       try {
-        if (run.intents[`${target.key}:restore`]) return await restore(target.restoreFrom ?? target.proof);
-        await action('install', desired, 'install', target.baseline);
+        if (run.intents[`${target.key}:restore`]) return await restore(target.restoreFrom ?? target.proof, target.restoreStopReason ?? null);
+        const verifyRequired = releaseVerificationOn(desired);
+        if (verifyRequired && !run.intents[`${target.key}:install`]?.result) {
+          await ensureLocalReleaseRecord(desired);
+        }
+        await action('install', desired, 'install', target.baseline,
+          verifyRequired ? () => readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: desired }) : undefined);
         const s = current(); need(follows(desired, s.copyCommit) && follows(desired, s.processCommit), 'local process version not proven');
+        if (verifyRequired || releaseVerificationOn(s.processCommit)) {
+          let verifyError = null;
+          if (s.copyCommit !== s.processCommit) {
+            verifyError = `версия файлов (${s.copyCommit}) и процесса (${s.processCommit}) не совпадают`;
+          } else {
+            try { readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: s.processCommit }); }
+            catch (error) { verifyError = error.message; }
+          }
+          if (verifyError) return await restore(s, `выкатка local остановлена: ${verifyError}`);
+        }
         proveProcess(s);
         const first = quick(target, '');
         if (first.result === 'green' || quick(target, '').result === 'green') {
@@ -810,6 +847,11 @@ export async function runDeploy(command, request, clock = {}) {
         if (t.proof && t.recipe.kind === 'local') {
           const current = JSON.parse(cli('sh', ['-c', `${t.recipe.command} status`], { cwd: request.worktree }));
           need(current.copyCommit === t.proof.copyCommit && current.processCommit === t.proof.id && stamp(current.startedAt) === stamp(t.proof.startedAt) && !current.installing && !current.restoring, 'current local version changed; rerun local');
+          if (!t.rolledBack && !t.failed && (releaseVerificationOn(run.merge) || releaseVerificationOn(t.proof.id))) {
+            if (t.proof.copyCommit !== t.proof.id) return stopped(`версия файлов (${t.proof.copyCommit}) и процесса (${t.proof.id}) не совпадают`, t);
+            try { readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: t.proof.id }); }
+            catch (error) { return stopped(`нет годной записи проверки выпуска для ${t.proof.id}: ${error.message}`, t); }
+          }
         }
         if (t.unread) { outcome = order[2]; reason = `На проде подтвердить не смог: ${t.unread}`; }
         else if (t.rolledBack) outcome = order[0];

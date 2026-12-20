@@ -2009,6 +2009,16 @@ install stops before files are replaced. `status` prints JSON with `copyCommit`,
 `processCommit`, `startedAt` (ISO or epoch milliseconds) and the booleans
 `installing` and `restoring`. Deploy then requires both the copy and the running
 process to contain the merge, with the process started after the install intent.
+When `orchestration.delivery.releaseVerification` is enabled, `deploy.mjs local`
+verifies the exact commit passed to `install` on the host before starting the
+`install` intent (outside its 600-second deadline) or reuses a matching green
+`landing/release-verification/<tree>.json` record for the commit's
+`orchestration.dispatch.verification`; without a valid green record `install` is
+not invoked and Deploy stops with the reason. The recipe must install the passed
+commit; if `copyCommit` and `processCommit` report a later commit without its
+own green record (or disagree), Deploy restores the saved build and stops with
+the reason, and `outcome` never yields «выкатили и проверили» without a valid
+record.
 `deploy.mjs merge` locks the run and rereads PR, head, checks, remarks, QA and
 landing before merging, and records the previous deployment; `qa.beforeMerge`
 (on by default) with a recipe needs the host tester's pass on the same head; a

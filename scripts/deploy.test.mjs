@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 import { before, after, test } from './test-fixtures/shard.mjs';
 import { standalone, startDeployCli } from './test-fixtures/cli-worker.mjs';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +23,7 @@ import { publishLateReply } from './pr-publications.mjs';
 import { openHostRun, settleHostRun } from './review-rounds.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
 import { publishPhase } from './delivery-state.mjs';
+import { releaseVerificationFile } from './pack-release.mjs';
 
 const H = 'a'.repeat(40), M = 'b'.repeat(40), F = 'c'.repeat(40), FM = 'd'.repeat(40), OLD = 'e'.repeat(40);
 const T = Date.parse('2026-11-15T10:00:00Z');
@@ -904,7 +905,7 @@ test('MONO-650 release holds the QA state and task mutexes through the install c
   ];
   // Ask another host process to take each mutex while the install is executing.
   fs.appendFileSync(path.join(f.root, 'local.mjs'), `
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 if (verb === 'install') {
   s.releaseProbes = ${JSON.stringify(probes)}.map(probe =>
     spawnSync(process.execPath, [${JSON.stringify(probeScript)}, JSON.stringify(probe)], { encoding: 'utf8' }).status);
@@ -2434,4 +2435,169 @@ test('PR 591 regression 2: Deploy refuses unresolved urgent Greptile P1 thread p
   });
   await assert.rejects(m.call('merge'), /unresolved review thread/);
   assert.equal(m.read().merged, false);
+});
+
+function setupLocalReleaseGit(f, { releaseVerification = true, command = 'node', args = ['verify-local.mjs'] } = {}) {
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+  };
+  const git = (...a) => execFileSync('git', a, { cwd: f.root, env: gitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '-q', '-b', 'main');
+  const writeCommit = (label, extra = {}) => {
+    const cfg = {
+      schemaVersion: 1, projectName: 'Проба', linearTeam: 'Mono', languages: { linear: 'Russian', repo: 'English' },
+      deploy: { targets: [{ kind: 'local', command: 'node local.mjs', check: 'node health.mjs' }] },
+      qa: { mode: 'terminal', install: [], start: 'true', ready: { command: 'true', identity: 'copy' }, data: { source: 'synthetic', description: 'fixture' }, forbiddenActions: ['no real writes'], beforeMerge: false },
+      orchestration: {
+        dispatch: { verification: { command, args } },
+        delivery: { releaseVerification },
+      },
+      ...extra,
+    };
+    fs.mkdirSync(path.join(f.root, '.agents'), { recursive: true });
+    atomicJson(path.join(f.root, '.agents/mono-workflow.config.json'), cfg);
+    atomicJson(f.config, cfg);
+    fs.writeFileSync(path.join(f.root, 'app.txt'), `${label}\n`);
+    git('add', '.agents/mono-workflow.config.json', 'app.txt');
+    git('commit', '-qm', label);
+    return { sha: git('rev-parse', 'HEAD'), tree: git('rev-parse', 'HEAD^{tree}') };
+  };
+  const base = writeCommit('old-build');
+  const merged = writeCommit('merged-build');
+  const later = writeCommit('later-build');
+  f.mutate(s => {
+    s.merge = merged.sha;
+    s.main = merged.sha;
+    s.local = { copyCommit: base.sha, processCommit: base.sha, startedAt: T - 10000, installing: false, restoring: false };
+    s.saved = base.sha;
+    s.comparisons[`${merged.sha}...${later.sha}`] = { status: 'ahead', files: [] };
+  });
+  const writeGreen = (c, override = {}) => {
+    atomicJson(releaseVerificationFile(f.root, c.tree), {
+      tree: c.tree, commit: c.sha, command, args, result: 'green', failed: [],
+      startedAt: new Date(T).toISOString(), finishedAt: new Date(T + 1000).toISOString(), history: [],
+      ...override,
+    });
+  };
+  return { base, merged, later, writeGreen };
+}
+
+test('MONO-882 U5: local target blocks install without valid green record (missing, red, wrong command) and allows >600s verification before intent', async t => {
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+
+  // 1. Missing record (verify fails without writing) -> recipe install never called, deploy stops.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    await f.call('merge');
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock, sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      verifyRelease: async () => { throw new Error('verify interrupted'); },
+    });
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /verify interrupted/);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal(f.read().local.processCommit, g.base.sha);
+  }
+
+  // 2. Red record -> recipe install never called, deploy stops with reason.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    await f.call('merge');
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock, sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      verifyRelease: async () => { g.writeGreen(g.merged, { result: 'red', failed: ['macOS check'] }); return { ok: false }; },
+    });
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /проверка выпуска красная/);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+  }
+
+  // 3. Record of another command -> refused, recipe install never called.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged, { command: 'node', args: ['other-check.mjs'] });
+    await f.call('merge');
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock, sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      verifyRelease: async () => ({ ok: true }),
+    });
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /команда записи .* не совпадает/);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+  }
+
+  // 4. Verification longer than 600s runs before intent and does NOT expire the 600s install deadline.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    await f.call('merge');
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock, sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      verifyRelease: async () => {
+        f.mutate(s => { s.clock += 700_000; });
+        g.writeGreen(g.merged);
+        return { ok: true };
+      },
+    });
+    assert.equal(res.state, 'proven', res.reason);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+    assert.equal(f.read().local.processCommit, g.merged.sha);
+  }
+});
+
+test('MONO-882 U5: local recipe installing later commit restores saved build without record, proceeds with green record, and outcome guards verified build', async t => {
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+
+  // 1. Recipe installs later commit WITHOUT its own green record -> restores saved build and stops with reason.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    // Override local.mjs so install puts g.later.sha while restore puts the passed sha.
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{const target=verb==='install'?${JSON.stringify(g.later.sha)}:sha;if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:target,processCommit:target,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /нет записи проверки выпуска/);
+    assert.equal(f.read().local.processCommit, g.base.sha, 'saved build restored');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
+    const out = await f.call('outcome');
+    assert.equal(out.state, 'stopped');
+    assert.notEqual(out.outcome, 'выкатили и проверили');
+  }
+
+  // 2. Recipe installs later commit WITH its own green record -> proceeds to proven and outcome verified.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    g.writeGreen(g.later);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{const target=verb==='install'?${JSON.stringify(g.later.sha)}:sha;if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:target,processCommit:target,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    const res = await f.call('local');
+    assert.equal(res.state, 'proven', res.reason);
+    assert.equal(f.read().local.processCommit, g.later.sha);
+    await f.check('scenario', 'green', g.later.sha, 'local');
+    const out = await f.call('outcome');
+    assert.equal(out.outcome, 'выкатили и проверили');
+  }
+
+  // 3. Outcome refuses «выкатили и проверили» if the record is missing at outcome time.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    await f.call('merge');
+    assert.equal((await f.call('local')).state, 'proven');
+    await f.check('scenario', 'green', g.merged.sha, 'local');
+    fs.rmSync(releaseVerificationFile(f.root, g.merged.tree));
+    const out = await f.call('outcome');
+    assert.equal(out.state, 'stopped');
+    assert.match(out.reason, /нет годной записи проверки выпуска/);
+  }
 });
