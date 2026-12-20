@@ -7454,6 +7454,7 @@ function validateLandingSurface() {
     assertIncludes("references/install.md", token);
   assertIncludes("HANDBOOK.md", "scripts/pack-install.mjs");
   assertIncludes("HANDBOOK.md", "scripts/pack-release.mjs");
+  assertIncludes("skills/deploy/references/local.md", "releaseVerification");
   assertIncludes("scripts/verify.mjs", "scripts/pack-install.test.mjs");
   assertIncludes("scripts/verify.mjs", "scripts/pack-release.test.mjs");
   assertIncludes("scripts/settings-defaults.json", "\"releaseVerification\": false");

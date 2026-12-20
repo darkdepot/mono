@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 import { before, after, test } from './test-fixtures/shard.mjs';
 import { standalone, startDeployCli } from './test-fixtures/cli-worker.mjs';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +23,7 @@ import { publishLateReply } from './pr-publications.mjs';
 import { openHostRun, settleHostRun } from './review-rounds.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
 import { publishPhase } from './delivery-state.mjs';
+import { releaseVerificationFile } from './pack-release.mjs';
 
 const H = 'a'.repeat(40), M = 'b'.repeat(40), F = 'c'.repeat(40), FM = 'd'.repeat(40), OLD = 'e'.repeat(40);
 const T = Date.parse('2026-11-15T10:00:00Z');
@@ -42,7 +43,7 @@ function fixture(t, targets = [web], { legacyQa = true } = {}) {
   const baseline = { ...vercelFixture('06-domain-read-before-rollback'), id: 'old', url: 'old.vercel.app', projectId: 'prj_probe', meta: { githubCommitSha: OLD }, gitSource: { sha: OLD } };
   const fresh = { ...vercelFixture('11-new-deploy-ready-staged'), id: 'new', url: 'new.vercel.app', projectId: 'prj_probe', readySubstate: 'PROMOTED', createdAt: T, meta: { githubCommitSha: M }, gitSource: { sha: M } };
   const project = { ...vercelFixture('05-project-before-rollback'), id: 'prj_probe', name: 'probe', link: { repoId: 123, productionBranch: 'main' }, latestDeployments: [], targets: { production: baseline } };
-  const initial = { clock: T, head: H, merge: M, merged: false, files: [{ filename: 'src/a.js', patch: '+hello' }], comments: [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${H}`, created_at: new Date(T - 1000).toISOString() }], reviewComments: [], reviews: [], checks: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { commit: { oid: H } } }], threads: [], domain: baseline, deployments: { old: baseline, new: fresh }, project, main: M, comparisons: {}, calls: [], health: 0, local: { copyCommit: OLD, processCommit: OLD, startedAt: T - 10000, installing: false, restoring: false }, saved: OLD };
+  const initial = { clock: T, head: H, merge: M, merged: false, files: [{ filename: 'src/a.js', patch: '+hello' }], comments: [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${H}`, created_at: new Date(T - 1000).toISOString() }], reviewComments: [], reviews: [], checks: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { commit: { oid: H } } }], threads: [], domain: baseline, deployments: { old: baseline, new: fresh }, project, main: M, comparisons: {}, commitConfigs: { [M]: {}, [F]: {}, [FM]: {}, [OLD]: {} }, calls: [], health: 0, local: { copyCommit: OLD, processCommit: OLD, startedAt: T - 10000, installing: false, restoring: false }, saved: OLD };
   fs.writeFileSync(file, JSON.stringify(initial));
   fs.writeFileSync(config, JSON.stringify({ projectName: 'Проба', deploy: { targets }, qa: { mode: 'terminal', install: [], start: 'true', ready: { command: 'true', identity: 'copy' }, data: { source: 'synthetic', description: 'fixture' }, forbiddenActions: ['no real writes'], beforeMerge: false } }));
   for (const name of ['gh', 'vercel']) { fs.writeFileSync(path.join(root, name), cli.script); fs.chmodSync(path.join(root, name), 0o755); }
@@ -904,7 +905,7 @@ test('MONO-650 release holds the QA state and task mutexes through the install c
   ];
   // Ask another host process to take each mutex while the install is executing.
   fs.appendFileSync(path.join(f.root, 'local.mjs'), `
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 if (verb === 'install') {
   s.releaseProbes = ${JSON.stringify(probes)}.map(probe =>
     spawnSync(process.execPath, [${JSON.stringify(probeScript)}, JSON.stringify(probe)], { encoding: 'utf8' }).status);
@@ -2434,6 +2435,504 @@ test('PR 591 regression 2: Deploy refuses unresolved urgent Greptile P1 thread p
   });
   await assert.rejects(m.call('merge'), /unresolved review thread/);
   assert.equal(m.read().merged, false);
+});
+
+function setupLocalReleaseGit(f, { releaseVerification = true, command = 'node', args = ['verify-local.mjs'] } = {}) {
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+  };
+  const git = (...a) => execFileSync('git', a, { cwd: f.root, env: gitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '-q', '-b', 'main');
+  const writeCommit = (label, extra = {}) => {
+    const cfg = {
+      schemaVersion: 1, projectName: 'Проба', linearTeam: 'Mono', languages: { linear: 'Russian', repo: 'English' },
+      deploy: { targets: [{ kind: 'local', command: 'node local.mjs', check: 'node health.mjs' }] },
+      qa: { mode: 'terminal', install: [], start: 'true', ready: { command: 'true', identity: 'copy' }, data: { source: 'synthetic', description: 'fixture' }, forbiddenActions: ['no real writes'], beforeMerge: false },
+      orchestration: {
+        dispatch: { verification: { command, args } },
+        delivery: { releaseVerification },
+      },
+      ...extra,
+    };
+    fs.mkdirSync(path.join(f.root, '.agents'), { recursive: true });
+    atomicJson(path.join(f.root, '.agents/mono-workflow.config.json'), cfg);
+    atomicJson(f.config, cfg);
+    fs.writeFileSync(path.join(f.root, 'app.txt'), `${label}\n`);
+    git('add', '.agents/mono-workflow.config.json', 'app.txt');
+    git('commit', '-qm', label);
+    return { sha: git('rev-parse', 'HEAD'), tree: git('rev-parse', 'HEAD^{tree}') };
+  };
+  const base = writeCommit('old-build');
+  const merged = writeCommit('merged-build');
+  const later = writeCommit('later-build');
+  f.mutate(s => {
+    s.merge = merged.sha;
+    s.main = merged.sha;
+    s.local = { copyCommit: base.sha, processCommit: base.sha, startedAt: T - 10000, installing: false, restoring: false };
+    s.saved = base.sha;
+    s.comparisons[`${merged.sha}...${later.sha}`] = { status: 'ahead', files: [] };
+  });
+  const writeGreen = (c, override = {}) => {
+    atomicJson(releaseVerificationFile(f.root, c.tree), {
+      tree: c.tree, commit: c.sha, command, args, result: 'green', failed: [],
+      startedAt: new Date(T).toISOString(), finishedAt: new Date(T + 1000).toISOString(), history: [],
+      ...override,
+    });
+  };
+  return { base, merged, later, writeGreen };
+}
+
+test('MONO-882 U5: local target blocks install without valid green record (missing, red, wrong command) and allows >600s verification before intent', async t => {
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+
+  // 1. Missing record (verify fails without writing) -> recipe install never called, deploy stops.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    await f.call('merge');
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock, sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      verifyRelease: async () => { throw new Error('verify interrupted'); },
+    });
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /verify interrupted/);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal(f.read().local.processCommit, g.base.sha);
+  }
+
+  // 2. Red record -> recipe install never called, deploy stops with reason.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    await f.call('merge');
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock, sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      verifyRelease: async () => { g.writeGreen(g.merged, { result: 'red', failed: ['macOS check'] }); return { ok: false }; },
+    });
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /проверка выпуска красная/);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+  }
+
+  // 3. Record of another command -> refused, recipe install never called.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged, { command: 'node', args: ['other-check.mjs'] });
+    await f.call('merge');
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock, sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      verifyRelease: async () => ({ ok: true }),
+    });
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /команда записи .* не совпадает/);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+  }
+
+  // 4. Verification longer than 600s runs before intent and does NOT expire the 600s install deadline.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    await f.call('merge');
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock, sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      verifyRelease: async () => {
+        f.mutate(s => { s.clock += 700_000; });
+        g.writeGreen(g.merged);
+        return { ok: true };
+      },
+    });
+    assert.equal(res.state, 'proven', res.reason);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+    assert.equal(f.read().local.processCommit, g.merged.sha);
+  }
+});
+
+test('MONO-882 U5: local recipe installing later commit restores saved build without record, proceeds with green record, and outcome guards verified build', async t => {
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+
+  // 1. Recipe installs later commit WITHOUT its own green record -> restores saved build and stops with reason.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    // Override local.mjs so install puts g.later.sha while restore puts the passed sha.
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{const target=verb==='install'?${JSON.stringify(g.later.sha)}:sha;if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:target,processCommit:target,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /нет записи проверки выпуска/);
+    assert.equal(f.read().local.processCommit, g.base.sha, 'saved build restored');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
+    const out = await f.call('outcome');
+    assert.equal(out.state, 'stopped');
+    assert.notEqual(out.outcome, 'выкатили и проверили');
+  }
+
+  // 2. Recipe installs later commit WITH its own green record -> proceeds to proven and outcome verified.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    g.writeGreen(g.later);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{const target=verb==='install'?${JSON.stringify(g.later.sha)}:sha;if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:target,processCommit:target,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    const res = await f.call('local');
+    assert.equal(res.state, 'proven', res.reason);
+    assert.equal(f.read().local.processCommit, g.later.sha);
+    await f.check('scenario', 'green', g.later.sha, 'local');
+    const out = await f.call('outcome');
+    assert.equal(out.outcome, 'выкатили и проверили');
+  }
+
+  // 3. Outcome refuses «выкатили и проверили» if the record is missing at outcome time.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    await f.call('merge');
+    assert.equal((await f.call('local')).state, 'proven');
+    await f.check('scenario', 'green', g.merged.sha, 'local');
+    fs.rmSync(releaseVerificationFile(f.root, g.merged.tree));
+    const out = await f.call('outcome');
+    assert.equal(out.state, 'stopped');
+    assert.match(out.reason, /нет годной записи проверки выпуска/);
+  }
+});
+
+test('MONO-882 review: all five local release-verification edge cases fail closed and recover cleanly', async t => {
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+
+  // 1. Unfetched merge commit with old local config (releaseVerification=false) fails closed before install and never claims verified outcome.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f, { releaseVerification: false });
+    const unfetchedSha = '9'.repeat(40);
+    f.mutate(s => { s.merge = unfetchedSha; s.main = unfetchedSha; });
+    await f.call('merge');
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /не удалось прочитать настройки выпуска/);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal(f.read().local.processCommit, g.base.sha);
+    const out = await f.call('outcome');
+    assert.equal(out.state, 'stopped');
+    assert.notEqual(out.outcome, 'выкатили и проверили');
+  }
+
+  // 2a. After rollback of unverified later commit, binding repairIssue clears stop, closes outcome as откатили, and unblocks repair PR merge.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{const target=verb==='install'?${JSON.stringify(g.later.sha)}:sha;if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:target,processCommit:target,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    assert.equal((await f.call('local')).state, 'stopped');
+    assert.equal((await f.call('rollback', { repairIssue: 'MONO-424' })).state, 'repair-bound');
+    const out = await f.call('outcome');
+    assert.equal(out.state, 'closed');
+    assert.equal(out.outcome, 'откатили');
+    assert.ok(f.savedRun().closedAt);
+    f.request.head = F;
+    f.request.issue = 'MONO-424';
+    f.request.certificate = cert(F, 'MONO-424');
+    f.mutate(s => {
+      s.head = F; s.merge = g.later.sha; s.main = g.later.sha; s.merged = false;
+      s.checks[0].checkSuite.commit.oid = F;
+      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock).toISOString() }];
+    });
+    const repairMerge = await f.call('merge', { fix: 'MONO-424' });
+    assert.equal(repairMerge.state, 'merged');
+  }
+
+  // 2b. After rollback of unverified later commit, adding its green record unblocks local retry and closes outcome verified.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{const target=verb==='install'?${JSON.stringify(g.later.sha)}:sha;if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:target,processCommit:target,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    assert.equal((await f.call('local')).state, 'stopped');
+    assert.equal(f.read().local.processCommit, g.base.sha);
+    g.writeGreen(g.later);
+    const retry = await f.call('local');
+    assert.equal(retry.state, 'proven', retry.reason);
+    assert.equal(f.read().local.processCommit, g.later.sha);
+    await f.check('scenario', 'green', g.later.sha, 'local');
+    const out = await f.call('outcome');
+    assert.equal(out.state, 'closed');
+    assert.equal(out.outcome, 'выкатили и проверили');
+  }
+
+  // 3. After successful local, a foreign launch installing an unverified later commit is never rolled back by rerunning local.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    await f.call('merge');
+    assert.equal((await f.call('local')).state, 'proven');
+    f.mutate(s => {
+      s.clock += 5000;
+      s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: s.clock, installing: false, restoring: false };
+    });
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /чужую установку не откатываю/);
+    assert.equal(f.read().local.processCommit, g.later.sha, 'foreign installation preserved');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+  }
+
+  // 4. Split-brain install (recipe replaces files with unverified later commit while old process stays running) restores immediately without 600s timeout.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else if(verb==='install'){s.saved=s.local.processCommit;s.local={...s.local,copyCommit:${JSON.stringify(g.later.sha)},installing:false,restoring:false};}else{s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    const beforeClock = f.read().clock;
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /версия файлов .* и процесса .* не совпадают/);
+    assert.ok(f.read().clock - beforeClock < 600_000, 'did not wait for 600s timeout');
+    assert.equal(f.read().local.copyCommit, g.base.sha, 'unverified files restored');
+    assert.equal(f.read().local.processCommit, g.base.sha, 'saved process restored');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
+  }
+
+  // 5. Interrupted install with unverified descendant already running and merge record turned red still observes live host and restores saved build.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged, { result: 'red', failed: ['smoke'] });
+    await f.call('merge');
+    f.editRun(run => {
+      run.targets[0].baseline = { ...f.read().local, id: g.base.sha };
+      run.intents[`${run.targets[0].key}:install`] = { action: 'install', target: g.merged.sha, at: T };
+    });
+    f.mutate(s => {
+      s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: T + 1000, installing: false, restoring: false };
+    });
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /нет записи проверки выпуска/);
+    assert.equal(f.read().local.processCommit, g.base.sha, 'unverified running descendant rolled back');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
+  }
+});
+
+test('MONO-882 review round 2: missing .git fails closed, post-rollback foreign install never closes as rolled back, and Compare outage still restores unverified builds', async t => {
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+
+  // 1a. Missing .git with old local config (releaseVerification=false) and commit absent from GitHub contents fails closed before install.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f, { releaseVerification: false });
+    fs.rmSync(path.join(f.root, '.git'), { recursive: true, force: true });
+    await f.call('merge');
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /без локального git/);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal((await f.call('outcome')).state, 'stopped');
+  }
+
+  // 1b. Missing .git with old local config and GitHub contents showing releaseVerification=true fails closed before install.
+  {
+    const f = fixture(t, [local]);
+    f.mutate(s => {
+      s.commitConfigs[M] = { orchestration: { delivery: { releaseVerification: true } } };
+    });
+    await f.call('merge');
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.notEqual((await f.call('outcome')).outcome, 'выкатили и проверили');
+  }
+
+  // 2. After rollback, foreign unverified install + rerun local never overwrites rollback proof and never lets repairIssue close outcome as откатили.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{const target=verb==='install'?${JSON.stringify(g.later.sha)}:sha;if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:target,processCommit:target,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    assert.equal((await f.call('local')).state, 'stopped');
+    assert.equal(f.savedRun().targets[0].proof.id, g.base.sha);
+    // Foreign launch installs unverified g.later.sha after rollback.
+    f.mutate(s => {
+      s.clock += 5000;
+      s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: s.clock, installing: false, restoring: false };
+    });
+    const rerun = await f.call('local');
+    assert.equal(rerun.state, 'stopped');
+    assert.match(rerun.reason, /локальная версия изменилась после отката/);
+    assert.equal(f.savedRun().targets[0].proof.id, g.base.sha, 'rollback proof preserved');
+    await assert.rejects(f.call('rollback', { repairIssue: 'MONO-424' }), /локальная версия изменилась после отката/);
+    const out = await f.call('outcome');
+    assert.equal(out.state, 'stopped');
+    assert.notEqual(out.outcome, 'откатили');
+    assert.equal(f.savedRun().closedAt, undefined);
+  }
+
+  // 3a. GitHub Compare unavailable when recipe installs unverified later commit -> immediate restore without 600s timeout.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{const target=verb==='install'?${JSON.stringify(g.later.sha)}:sha;if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:target,processCommit:target,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    f.mutate(s => { s.compareError = 'HTTP 503: compare unavailable'; });
+    const beforeClock = f.read().clock;
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /нет записи проверки выпуска/);
+    assert.ok(f.read().clock - beforeClock < 600_000, 'did not wait for 600s timeout');
+    assert.equal(f.read().local.copyCommit, g.base.sha);
+    assert.equal(f.read().local.processCommit, g.base.sha);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
+  }
+
+  // 3b. GitHub Compare unavailable on split-brain install (unverified files, old process) -> immediate restore without 600s timeout.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else if(verb==='install'){s.saved=s.local.processCommit;s.local={...s.local,copyCommit:${JSON.stringify(g.later.sha)},installing:false,restoring:false};}else{s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    f.mutate(s => { s.compareError = 'HTTP 503: compare unavailable'; });
+    const beforeClock = f.read().clock;
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /версия файлов .* и процесса .* не совпадают/);
+    assert.ok(f.read().clock - beforeClock < 600_000, 'did not wait for 600s timeout');
+    assert.equal(f.read().local.copyCommit, g.base.sha);
+    assert.equal(f.read().local.processCommit, g.base.sha);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
+  }
+});
+
+test('MONO-882 review round 3: same-SHA reinstall restart confirms without timeout, and foreign build during verify or before failed install is never rolled back', async t => {
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+
+  // 1. Same-SHA reinstall restart: baseline is already at desired SHA with older startedAt; install restarts with startedAt >= recorded.at -> immediately proven, no 600s timeout, no replay on retry.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    f.mutate(s => {
+      s.local = { copyCommit: g.merged.sha, processCommit: g.merged.sha, startedAt: T - 10000, installing: false, restoring: false };
+      s.saved = g.merged.sha;
+    });
+    await f.call('merge');
+    const beforeClock = f.read().clock;
+    const res = await f.call('local');
+    assert.equal(res.state, 'proven', res.reason);
+    assert.ok(f.read().clock - beforeClock < 600_000, 'same-SHA restart confirmed immediately');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+    const retry = await f.call('local');
+    assert.equal(retry.state, 'proven', retry.reason);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1, 'no replay on retry');
+  }
+
+  // 2a. Foreign unverified build starts during verifyRelease -> local aborts without running install or restore; foreign build stays untouched.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    await f.call('merge');
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      verifyRelease: async () => {
+        f.mutate(s => {
+          s.clock += 2000;
+          s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: s.clock, installing: false, restoring: false };
+        });
+        g.writeGreen(g.merged);
+        return { ok: true };
+      },
+    });
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /локальная версия изменилась во время проверки выпуска/);
+    assert.equal(f.read().local.processCommit, g.later.sha, 'foreign build preserved');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+  }
+
+  // 2b. Foreign unverified build started before intent (startedAt < recorded.at) + failed install without writing -> observe does not treat foreign build as occurred and never calls restore.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    await f.call('merge');
+    f.editRun(run => {
+      run.targets[0].baseline = { ...f.read().local, id: g.base.sha };
+      run.intents[`${run.targets[0].key}:install`] = { action: 'install', target: g.merged.sha, at: T + 5000, error: 'install failed before writing' };
+    });
+    f.mutate(s => {
+      s.clock = T + 5000;
+      s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: T + 1000, installing: false, restoring: false };
+    });
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.equal(f.read().local.processCommit, g.later.sha, 'foreign build started before intent preserved');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+  }
+});
+
+test('MONO-882 review round 4: failed install without writes stops immediately without polling into a foreign build, while failed partial install still restores', async t => {
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+
+  // 1. Install exits non-zero without writing; if polling were to run, a foreign unverified build would start on sleep -> must stop immediately on not-executed, never sleep, never restore, and stay safe on retry.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));fs.writeFileSync(p,JSON.stringify(s));}else if(verb==='install'){fs.writeFileSync(p,JSON.stringify(s));console.error('install failed before write');process.exit(1);}else{s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));}`);
+    await f.call('merge');
+    let sleepCalls = 0;
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => {
+        sleepCalls += 1;
+        f.mutate(s => {
+          s.clock += ms;
+          s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: s.clock, installing: false, restoring: false };
+        });
+      },
+    });
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /did not confirm.*Stop without repeating/s);
+    assert.equal(sleepCalls, 0, 'stopped immediately on not-executed without polling');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+    // Even if a foreign unverified build starts afterwards and local is retried, foreign build is never adopted or rolled back.
+    f.mutate(s => {
+      s.clock += 5000;
+      s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: s.clock, installing: false, restoring: false };
+    });
+    const retry = await f.call('local');
+    assert.equal(retry.state, 'stopped');
+    assert.equal(f.read().local.processCommit, g.later.sha, 'foreign build preserved on retry');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+  }
+
+  // 2. Install exits non-zero AFTER writing unverified files (split-brain) -> still confirms occurred and restores saved build immediately.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));fs.writeFileSync(p,JSON.stringify(s));}else if(verb==='install'){s.saved=s.local.processCommit;s.local={...s.local,copyCommit:${JSON.stringify(g.later.sha)},installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));console.error('install crashed mid-way');process.exit(1);}else{s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));}`);
+    await f.call('merge');
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /версия файлов .* и процесса .* не совпадают/);
+    assert.equal(f.read().local.copyCommit, g.base.sha);
+    assert.equal(f.read().local.processCommit, g.base.sha);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
+  }
 });
 
 test('MONO-977: deploy merge and outcome carry Размер: sizeLine from host receipt and from PR files fallback', async t => {

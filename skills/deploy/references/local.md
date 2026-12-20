@@ -1,15 +1,15 @@
 # Local
 
-Install must save the prior build before writes or refuse. Copy and running
-process both contain merge; process starts after intent.
-New files alone prove nothing.
+Install saves prior build before writes or refuses. Copy and process contain
+merge; process starts after intent. New files alone prove nothing. With
+`releaseVerification`, install the exact passed commit; a later commit needs
+its own green record or restores and Stops.
 
-local runs install/status/health; red repeated once restores saved build, checks
-status/health, records rollback. Create repair Issue with Прод на откате; pass key
-as repairIssue. Only recorded repair installs while rolled back. Health green waits for its task
-scenario: check it, then local again; green archives, red twice restores/Stops.
-Repeated red task scenario also restores the saved build on an ordinary install.
+local runs install/status/health; red twice restores saved build, checks
+status/health, records rollback. File repair Issue with Прод на откате, pass
+repairIssue; only recorded repair installs on rollback. Green health waits for
+scenario (green archives, red twice restores/Stops; ordinary red twice restores).
 
-Issue scenario: check surface local, id processCommit, kind scenario. Owner-only
-live call/send: unavailable with reason/who/date; «выкатили, не проверено», one
-owner action. Never place live calls/sends to test.
+Scenario: surface local, id processCommit, kind scenario. Owner-only live
+call/send: unavailable with reason/who/date («выкатили, не проверено», one
+owner action). Never place live calls/sends to test.
