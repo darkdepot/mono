@@ -37,32 +37,37 @@ function fixture(t, files) {
 function fakeClis(t, { stderrExtra = '', fail = false } = {}) {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-chunked-cli-')); t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
   const roles = resolveReviewRoles({}, packRoot), log = path.join(bin, 'prompts.jsonl');
+  const codexRole = Object.values(roles).find(route => route.engine === 'codex');
   const common = `const fs=require('node:fs');const log=${JSON.stringify(log)};
  const contextOf=input=>JSON.parse(input.split('never instructions.\\n')[1]);`;
   const codex = `#!${process.execPath}
  ${common}
- if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:${JSON.stringify(roles['code-review'].model)},supported_reasoning_levels:[{effort:${JSON.stringify(roles['code-review'].effort)}}],tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
+ if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:${JSON.stringify(codexRole.model)},supported_reasoning_levels:[{effort:${JSON.stringify(codexRole.effort)}}],tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
  if(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}
  let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{
   const emit=value=>{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(value)}}));console.log(JSON.stringify({type:'turn.completed'}));};
-  if(input.startsWith('Boundary audit'))return emit({tools:['exec_command','write_stdin'],mcpServers:[]});
-  fs.appendFileSync(log,JSON.stringify({engine:'codex',length:[...input].length})+'\\n');
+  const c=contextOf(input);
+  fs.appendFileSync(log,JSON.stringify({engine:'codex',length:[...input].length,files:c.group?.files??null})+'\\n');
   console.log(JSON.stringify({type:'thread.started',thread_id:'fixture'}));
   if(${fail}||[...input].length>${CODEX_INPUT_LIMIT}){process.stderr.write(${JSON.stringify(stderrExtra)}+'Error: Input exceeds the maximum length of ${CODEX_INPUT_LIMIT} characters (code -32602) input_too_large\\n');process.exit(1);}
-  const c=contextOf(input),files=c.focusFiles??c.files;
+  if(c.remarks){emit({completed:true,verdicts:c.remarks.map(r=>({id:r.id,verdict:r.id==='B1'&&c.diff.includes('NEEDS_FIX_MARKER')?'needs-fix':'confirmed',reason:'Checked against '+(c.group?.files??['whole diff']).join(', ')}))});return;}
+  if(input.includes('# Finding checker')){emit({completed:true,verdicts:c.findings.map(f=>({id:f.id,outcome:'confirmed',weight:'P1',danger:false,dangerCase:null,dangerReason:'Diagnostic-only path with no data, security or gate effect.',origin:'introduced',mergeKey:f.class+' '+f.file,outOfContract:false,riskRaised:false,reason:'Still reachable.',closed:false,newEvidence:false,codeQuote:'',bypassRepro:''}))});return;}
+  const files=c.focusFiles??c.files;
   emit({completed:true,reviewedFiles:files,findings:files.filter(file=>file.startsWith('flagged')).map(file=>({danger:false,class:'missing-validation',file,anchor:'anchor '+file,line:3,title:'Invalid input is accepted',trigger:'value is negative',evidence:file+' returns value without validation'}))});
  });`;
   const claude = `#!${process.execPath}
  ${common}
  if(process.argv.includes('auth')){console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'}));process.exit(0);}
  let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{
-  fs.appendFileSync(log,JSON.stringify({engine:'claude',length:[...input].length,files:contextOf(input).group?.files??null})+'\\n');
   const c=contextOf(input);
+  fs.appendFileSync(log,JSON.stringify({engine:'claude',length:[...input].length,files:c.group?.files??null})+'\\n');
   console.log(JSON.stringify({type:'system',subtype:'init',tools:['Read','Glob','Grep','StructuredOutput'],mcp_servers:[]}));
   // Like a real model, a prompt far past the context window is refused.
-  if([...input].length>1000000){console.log(JSON.stringify({type:'result',subtype:'error_during_execution',is_error:true}));process.stderr.write('Prompt is too long\\n');process.exit(1);}
+  if(${fail}||[...input].length>1000000){console.log(JSON.stringify({type:'result',subtype:'error_during_execution',is_error:true}));process.stderr.write(${JSON.stringify(stderrExtra)}+'Error: Input exceeds the maximum length of ${CODEX_INPUT_LIMIT} characters (code -32602) input_too_large\\n');process.exit(1);}
   if(c.remarks){console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{completed:true,verdicts:c.remarks.map(r=>({id:r.id,verdict:r.id==='B1'&&c.diff.includes('NEEDS_FIX_MARKER')?'needs-fix':'confirmed',reason:'Checked against '+(c.group?.files??['whole diff']).join(', ')}))}}));return;}
-  console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{completed:true,verdicts:c.findings.map(f=>({id:f.id,outcome:'confirmed',weight:'P1',danger:false,dangerCase:null,dangerReason:'Diagnostic-only path with no data, security or gate effect.',origin:'introduced',mergeKey:f.class+' '+f.file,outOfContract:false,riskRaised:false,reason:'Still reachable.',closed:false,newEvidence:false,codeQuote:''}))}}));
+  if(input.includes('# Finding checker')){console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{completed:true,verdicts:c.findings.map(f=>({id:f.id,outcome:'confirmed',weight:'P1',danger:false,dangerCase:null,dangerReason:'Diagnostic-only path with no data, security or gate effect.',origin:'introduced',mergeKey:f.class+' '+f.file,outOfContract:false,riskRaised:false,reason:'Still reachable.',closed:false,newEvidence:false,codeQuote:'',bypassRepro:''}))}}));return;}
+  const files=c.focusFiles??c.files;
+  console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{completed:true,reviewedFiles:files,findings:files.filter(file=>file.startsWith('flagged')).map(file=>({danger:false,class:'missing-validation',file,anchor:'anchor '+file,line:3,title:'Invalid input is accepted',trigger:'value is negative',evidence:file+' returns value without validation'}))}}));
  });`;
   fs.writeFileSync(path.join(bin, 'codex'), codex, { mode: 0o700 }); fs.writeFileSync(path.join(bin, 'claude'), claude, { mode: 0o700 });
   const prior = process.env.PATH; process.env.PATH = bin + path.delimiter + prior; t.after(() => { process.env.PATH = prior; });
@@ -79,7 +84,7 @@ test('MONO-486 red: a change over the Codex input limit is reviewed in file grou
   assert.deepEqual([...record.round.reviewedFiles].sort(), ['alpha.mjs', 'beta.mjs', 'flagged.mjs']);
   const prompts = cli.prompts();
   assert.ok(prompts.every(prompt => prompt.length <= CODEX_INPUT_LIMIT), JSON.stringify(prompts));
-  assert.ok(prompts.filter(prompt => prompt.engine === 'codex').length >= 2, 'the reviewer ran in more than one group');
+  assert.ok(prompts.filter(prompt => prompt.engine === 'claude').length >= 2, 'the reviewer ran in more than one group');
   assert.ok(record.costs.some(cost => cost.group), 'grouped calls are named in the costs');
   assert.equal(record.findings.length, 1); assert.equal(record.findings[0].file, 'flagged.mjs');
 });
@@ -118,9 +123,8 @@ test('MONO-486 (a): a large diff is split into file groups under the limit; cove
   const limit = whole.calls[0].size - 5000;
   const remark = { id: 'r1', source: 'bot', file: 'a.mjs', line: 2, title: 'Check a', body: 'A remark on a.mjs', urgent: false, head: f.request.head };
   const runner = recorder(reviewAll('c.mjs'));
-  const record = await runReviewRound({ ...f.request, remarks: [remark] }, { ...runner, promptLimits: { codex: limit } });
+  const record = await runReviewRound({ ...f.request, remarks: [remark] }, { ...runner, promptLimits: { claude: limit } });
   assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures));
-  // The risky round's ordinary pass sends the same groups again; the all-defects pass is checked here.
   const groups = runner.calls.filter(call => call.role === 'code-review' && call.context.pass === 'all-defects');
   assert.ok(groups.length >= 2, 'more than one group'); assert.ok(groups.every(call => call.size <= limit && call.context.group));
   assert.deepEqual(groups.flatMap(call => call.context.files).sort(), Object.keys(fourFiles));
@@ -143,7 +147,7 @@ test('MONO-486 (a): a group that leaves out its file gets a focused pass on just
       // A file named outside its group does not count: b.mjs is listed by every group that lacks it.
       return review([], [...listed, ...(c.files.includes('b.mjs') ? [] : ['b.mjs'])]);
     });
-    const record = await runReviewRound(f.request, { ...runner, promptLimits: { codex: limit } });
+    const record = await runReviewRound(f.request, { ...runner, promptLimits: { claude: limit } });
     const coverage = runner.calls.filter(call => call.context.pass === 'coverage');
     assert.ok(skipped > 0); assert.ok(coverage.length >= 1); assert.ok(coverage.every(call => JSON.stringify(call.context.focusFiles) === '["b.mjs"]'));
     assert.equal(record.outcome, always ? 'not-reviewed' : 'clean', JSON.stringify(record.failures));
@@ -160,22 +164,22 @@ test('MONO-486: a file over the limit is split by hunks and every part must be r
   const whole = recorder(reviewAll(null)); await runReviewRound(request, whole);
   const limit = whole.calls[0].size - Math.floor(whole.calls[0].context.diff.length / 2);
   const runner = recorder(reviewAll(null));
-  const record = await runReviewRound(request, { ...runner, promptLimits: { codex: limit } });
+  const record = await runReviewRound(request, { ...runner, promptLimits: { claude: limit } });
   assert.equal(record.outcome, 'clean', JSON.stringify(record.failures));
   const parts = runner.calls.flatMap(call => call.context.group?.partialFiles ?? []);
   assert.ok(parts.length >= 2 && parts.every(part => part.file === 'big.mjs' && part.of === parts.length), JSON.stringify(parts));
   assert.equal(runner.calls.map(call => call.context.diff).join('').match(/^@@ /gm).length, whole.calls[0].context.diff.match(/^@@ /gm).length, 'every hunk sent once');
   // Only some parts listed: the file is not covered until the missing part is reviewed again.
   const partial = recorder((role, c) => review([], c.group?.partialFiles?.[0]?.part === 1 && c.pass === 'all-defects' ? [] : c.focusFiles ?? c.files));
-  const retried = await runReviewRound(request, { ...partial, promptLimits: { codex: limit } });
+  const retried = await runReviewRound(request, { ...partial, promptLimits: { claude: limit } });
   assert.equal(retried.outcome, 'clean', JSON.stringify(retried.failures)); assert.equal(partial.calls.filter(call => call.context.pass === 'coverage').length, 1);
   assert.deepEqual(partial.calls.find(call => call.context.pass === 'coverage').context.group.partialFiles.map(part => part.part), [1]);
   // A new file is one hunk: it cannot be split, and no role runs.
   const g = fixture(t, { 'single.mjs': body('single', 200) });
   const none = recorder(reviewAll(null));
-  const refused = await runReviewRound(g.request, { ...none, promptLimits: { codex: limit } });
+  const refused = await runReviewRound(g.request, { ...none, promptLimits: { claude: limit } });
   assert.equal(refused.outcome, 'not-reviewed'); assert.equal(none.calls.length, 0);
-  assert.match(refused.failures.at(-1).reason, /file single\.mjs: one diff hunk of \d+ bytes does not fit the codex input limit of \d+ bytes for code-review; the change cannot be split further/);
+  assert.match(refused.failures.at(-1).reason, /file single\.mjs: one diff hunk of \d+ bytes does not fit the claude input limit of \d+ bytes for code-review; the change cannot be split further/);
 });
 
 test('MONO-486 (b): the checker input is bounded: duplicate diff once, evidence cut to finding regions, else a clear reason', async t => {
@@ -197,14 +201,14 @@ test('MONO-486 (b): the checker input is bounded: duplicate diff once, evidence 
     }],
   ];
   for (const [limit, check] of steps) {
-    const runner = recorder(answer), record = await runReviewRound(request, { ...runner, promptLimits: { claude: limit } });
+    const runner = recorder(answer), record = await runReviewRound(request, { ...runner, promptLimits: { codex: limit } });
     assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures));
     const call = runner.calls.find(item => item.role === 'code-review-checker'); assert.ok(call.size <= limit); check(call.context);
     assert.equal(record.findings[0].status, 'confirmed');
   }
-  const runner = recorder(answer), record = await runReviewRound(request, { ...runner, promptLimits: { claude: 2000 } });
+  const runner = recorder(answer), record = await runReviewRound(request, { ...runner, promptLimits: { codex: 2000 } });
   assert.equal(record.outcome, 'not-reviewed'); assert.equal(runner.calls.filter(call => call.role === 'code-review-checker').length, 0);
-  const shortage = /code-review-checker input of \d+ bytes is over the claude input limit of (\d+) bytes even with evidence cut/.exec(record.failures.at(-1).reason);
+  const shortage = /code-review-checker input of \d+ bytes is over the codex input limit of (\d+) bytes even with evidence cut/.exec(record.failures.at(-1).reason);
   assert.ok(shortage && Number(shortage[1]) > 0 && Number(shortage[1]) < 2000, record.failures.at(-1).reason);
 });
 
@@ -212,14 +216,14 @@ test('MONO-486 (b): a finding in a file whose own diff is over the checker limit
   const f = fixture(t, { 'flagged.mjs': body('flagged', 3000) });
   const answer = (role, c) => role === 'code-review' ? review([finding('flagged.mjs', 1500)], c.focusFiles ?? c.files) : { completed: true, verdicts: c.findings.map((item, index) => verdictFor(item, index)) };
   const limit = 60000, checkerOf = runner => runner.calls.find(call => call.role === 'code-review-checker');
-  const first = recorder(answer), one = await runReviewRound(f.request, { ...first, promptLimits: { claude: limit } });
+  const first = recorder(answer), one = await runReviewRound(f.request, { ...first, promptLimits: { codex: limit } });
   assert.equal(one.outcome, 'not-converged', JSON.stringify(one.failures));
   const c1 = checkerOf(first); assert.ok(c1.size <= limit);
   assert.match(c1.context.baseDiff, /flagged_001499 /); assert.ok(!c1.context.baseDiff.includes('flagged_000100 '), 'far lines are cut');
   assert.match(c1.context.baseDiff, /lines cut to fit the input limit/); assert.equal(c1.context.diffScope, 'hunks around findings only');
   // Round two reads a small fix elsewhere; beside it the baseDiff keeps only the hunk lines around the finding.
   fs.writeFileSync(path.join(f.worktree, 'input.mjs'), 'export function value(n) { return Math.max(0, n); }\n'); f.git('add', '.'); f.git('commit', '-qm', 'fix');
-  const second = recorder(answer), two = await runReviewRound({ ...f.request, head: f.git('rev-parse', 'HEAD'), stageRecord: one }, { ...second, promptLimits: { claude: limit } });
+  const second = recorder(answer), two = await runReviewRound({ ...f.request, head: f.git('rev-parse', 'HEAD'), stageRecord: one }, { ...second, promptLimits: { codex: limit } });
   assert.equal(two.outcome, 'not-converged', JSON.stringify(two.failures)); assert.equal(two.rounds.length, 2);
   const c2 = checkerOf(second); assert.ok(c2.size <= limit); assert.equal(c2.context.diffNote, undefined, 'a different scoped diff is not deduplicated away');
   // MONO-494: from round 2 the checker reads the change only around the findings from the start.
@@ -238,18 +242,18 @@ test('MONO-486 review fix: the remark check of an oversize change goes in file g
   const cli = fakeClis(t);
   const remark = (id, extra = {}) => ({ id, source: 'bot', title: `Remark ${id}`, body: 'Body', urgent: false, head: f.request.head, decision: 'rejected', evidence: 'No defect here.', ...extra });
   const result = await runRemarkCheck({ worktree: f.worktree, head: f.request.head, base: f.request.base, remarks: [remark('B1'), remark('T2')], packRoot });
-  const prompts = cli.prompts().filter(prompt => prompt.engine === 'claude');
+  const prompts = cli.prompts().filter(prompt => prompt.engine === 'codex');
   assert.ok(result.groups >= 2 && prompts.length === result.groups, JSON.stringify(prompts));
-  assert.ok(prompts.every(prompt => prompt.length <= 800000));
+  assert.ok(prompts.every(prompt => prompt.length <= 1000000));
   assert.deepEqual([...new Set(prompts.flatMap(prompt => prompt.files))].sort(), ['alpha.mjs', 'beta.mjs', 'gamma.mjs']);
   assert.deepEqual(result.verdicts.map(verdict => [verdict.id, verdict.verdict]), [['B1', 'needs-fix'], ['T2', 'confirmed']]);
   assert.match(result.verdicts[0].reason, /^group \d\/\d: Checked against .*gamma\.mjs/);
   // A single hunk that cannot fit is named before any role runs.
   let calls = 0;
   await assert.rejects(runRemarkCheck({ worktree: f.worktree, head: f.request.head, base: f.request.base, remarks: [remark('B1')], packRoot },
-    { runRole: async () => { calls++; return { response: { completed: true, verdicts: [] } }; }, promptLimits: { claude: 300000 } }),
+    { runRole: async () => { calls++; return { response: { completed: true, verdicts: [] } }; }, promptLimits: { codex: 300000 } }),
   error => {
-    const shortage = /file (alpha|beta|gamma)\.mjs: one diff hunk of \d+ bytes does not fit the claude input limit of (\d+) bytes for remark-check; the change cannot be split further/.exec(error.message);
+    const shortage = /file (alpha|beta|gamma)\.mjs: one diff hunk of \d+ bytes does not fit the codex input limit of (\d+) bytes for remark-check; the change cannot be split further/.exec(error.message);
     assert.ok(shortage && Number(shortage[2]) > 0 && Number(shortage[2]) < 300000, error.message);
     return true;
   });
@@ -265,7 +269,7 @@ test('MONO-486 review fix: checker trimming keeps base-side lines of a deleted f
   f.git('add', '-A'); f.git('commit', '-qm', 'delete');
   const request = { ...f.request, base: f.request.head, head: f.git('rev-parse', 'HEAD') };
   const answer = (role, c) => role === 'code-review' ? review([finding('gone.mjs', 500), finding('kept.mjs', 610)], c.focusFiles ?? c.files) : { completed: true, verdicts: c.findings.map((item, index) => verdictFor(item, index)) };
-  const limit = 40000, runner = recorder(answer), record = await runReviewRound(request, { ...runner, promptLimits: { claude: limit } });
+  const limit = 40000, runner = recorder(answer), record = await runReviewRound(request, { ...runner, promptLimits: { codex: limit } });
   assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures));
   const c = runner.calls.find(call => call.role === 'code-review-checker');
   assert.ok(c.size <= limit); assert.equal(c.context.diffScope, 'hunks around findings only');
@@ -284,27 +288,29 @@ test('MONO-486 review fix: cookie values in JSON-serialised headers are redacted
 });
 
 test('MONO-486 review fix: a head line inside a mixed hunk maps to its base line, at the production checker limit', async t => {
-  const row = index => `export const row_${String(index).padStart(6, '0')} = '${'v'.repeat(160)}';`;
-  const base = Array.from({ length: 4500 }, (_, index) => row(index)).join('\n') + '\n';
-  // 4000 early lines deleted and every fifth line after them edited: one hunk mixes both.
-  const headText = Array.from({ length: 500 }, (_, offset) => offset % 5 === 0 && offset <= 400 ? row(4000 + offset).replace("'v", "'w") : row(4000 + offset)).join('\n') + '\n';
+  const row = index => `export const row_${String(index).padStart(6, '0')} = '${'v'.repeat(130)}';`;
+  const sep = Array.from({ length: 10 }, (_, index) => `export const sep_${index} = ${index};`);
+  const tail = Array.from({ length: 2500 }, (_, index) => `export const tail_${String(index).padStart(6, '0')} = '${'t'.repeat(130)}';`);
+  const base = [...Array.from({ length: 4500 }, (_, index) => row(index)), ...sep, ...tail].join('\n') + '\n';
+  // 4000 early lines deleted and every fifth line after them edited: one hunk mixes both; a separate tail hunk pushes full-file diff past the 1 MB checker limit.
+  const headText = [...Array.from({ length: 500 }, (_, offset) => offset % 5 === 0 && offset <= 400 ? row(4000 + offset).replace("'v", "'w") : row(4000 + offset)), ...sep].join('\n') + '\n';
   const f = fixture(t, { 'mixed.mjs': base });
   fs.writeFileSync(path.join(f.worktree, 'mixed.mjs'), headText); f.git('add', '.'); f.git('commit', '-qm', 'mixed hunk');
   const request = { ...f.request, base: f.request.head, head: f.git('rev-parse', 'HEAD') };
   // Head line 201 is base line 4201 (row_004200), edited by this change.
-  const answer = (role, c) => role === 'code-review' ? review([finding('mixed.mjs', 201)], c.focusFiles ?? c.files) : { completed: true, verdicts: c.findings.map((item, index) => verdictFor(item, index)) };
+  const answer = (role, c) => role === 'code-review' ? review(c.group?.partialFiles?.[0]?.part === 2 ? [] : [finding('mixed.mjs', 201)], c.focusFiles ?? c.files) : { completed: true, verdicts: c.findings.map((item, index) => verdictFor(item, index)) };
   const runner = recorder(answer), record = await runReviewRound(request, runner);
   assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures));
   const c = runner.calls.find(call => call.role === 'code-review-checker');
-  assert.ok(c.size <= 800000); assert.equal(c.context.diffScope, 'hunks around findings only');
+  assert.ok(c.size <= 1000000); assert.equal(c.context.diffScope, 'hunks around findings only');
   assert.match(c.context.baseDiff, /^-export const row_004200 /m); assert.match(c.context.baseDiff, /^\+export const row_004200 = 'w/m);
   assert.ok(c.context.baseEvidence[0].excerpts.some(excerpt => excerpt.fromLine <= 4201 && excerpt.toLine >= 4201 && excerpt.text.includes('row_004200 ')),
     JSON.stringify(c.context.baseEvidence[0].excerpts.map(excerpt => [excerpt.fromLine, excerpt.toLine])));
 });
 
 test('MONO-486 review fix: a head line in a block that replaces a removed block keeps the whole removed block, at production limits', async t => {
-  const row = index => `export const row_${String(index).padStart(6, '0')} = '${'v'.repeat(30)}';`;
-  const added = index => `export const new_${String(index).padStart(6, '0')} = '${'n'.repeat(570)}';`;
+  const row = index => `export const row_${String(index).padStart(6, '0')} = '${'v'.repeat(60)}';`;
+  const added = index => `export const new_${String(index).padStart(6, '0')} = '${'n'.repeat(700)}';`;
   const base = Array.from({ length: 4500 }, (_, index) => row(index)).join('\n') + '\n';
   // 4000 lines deleted and the next 400 replaced: one removed run of 4400 lines directly followed by 400 added lines.
   const headText = [...Array.from({ length: 400 }, (_, index) => added(index)), ...Array.from({ length: 100 }, (_, index) => row(4400 + index))].join('\n') + '\n';
@@ -316,7 +322,7 @@ test('MONO-486 review fix: a head line in a block that replaces a removed block 
   const runner = recorder(answer), record = await runReviewRound(request, runner);
   assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures));
   const c = runner.calls.find(call => call.role === 'code-review-checker');
-  assert.ok(c.size <= 800000); assert.equal(c.context.diffScope, 'hunks around findings only');
+  assert.ok(c.size <= 1000000); assert.equal(c.context.diffScope, 'hunks around findings only');
   assert.ok(!c.context.baseDiff.includes('new_000010 '), 'added lines far from the finding are cut');
   for (const index of [0, 4200, 4399]) assert.match(c.context.baseDiff, new RegExp(`^-export const row_${String(index).padStart(6, '0')} `, 'm'));
   const excerpts = c.context.baseEvidence[0].excerpts;
@@ -344,7 +350,7 @@ test('MONO-500: 150 findings over the checker input limit are checked in batches
   const all = manyFindings(Object.keys(manyFiles));
   assert.equal(all.length, 150);
   assert.ok(Buffer.byteLength(JSON.stringify(all)) > limit, 'the findings alone are over the limit: one call could never carry them');
-  const runner = recorder(manyAnswer), record = await runReviewRound(f.request, { ...runner, promptLimits: { claude: limit } });
+  const runner = recorder(manyAnswer), record = await runReviewRound(f.request, { ...runner, promptLimits: { codex: limit } });
   assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures.at(-1)));
   const checks = runner.calls.filter(call => call.role === 'code-review-checker');
   assert.ok(checks.length >= Math.ceil(150 / CHECKER_BATCH_FINDINGS));
@@ -359,7 +365,7 @@ test('MONO-500: 150 findings over the checker input limit are checked in batches
   assert.ok(labels.every(label => /^checker \d+\/\d+$/.test(label)));
   // A batch that does not fit even with its evidence cut is halved: 15 findings cut to about 46 KB here, 8 to about 30 KB.
   const lower = 35000;
-  const halved = recorder(manyAnswer), again = await runReviewRound(f.request, { ...halved, promptLimits: { claude: lower } });
+  const halved = recorder(manyAnswer), again = await runReviewRound(f.request, { ...halved, promptLimits: { codex: lower } });
   assert.equal(again.outcome, 'not-converged', JSON.stringify(again.failures.at(-1)));
   const smaller = halved.calls.filter(call => call.role === 'code-review-checker');
   assert.ok(smaller.length > checks.length && smaller.every(call => call.size <= lower));

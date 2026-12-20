@@ -14,7 +14,7 @@ const own = path.resolve(import.meta.dirname, '..');
 const defaults = packDefaults();
 const model = (role, family) => defaults.models.roles[role][family].model;
 const effort = (role, family) => defaults.models.roles[role][family].effort;
-const nextReviewer = 'gpt-fixture-review-next';
+const nextReviewer = 'claude-fixture-review-next';
 const legacyWorker = defaults.models.legacyNames['worker-default'].gpt.at(-1);
 const pairings = config => ['autoreview', 'code-review'].flatMap(reviewerRole => runtime.requiredPairings(config, { reviewerRole }))
   .map(pair => ({ ...pair, linearDecision: 'https://linear.app/fixture/issue/FIX-1#comment-1', by: 'fixture', date: '2026-11-27' }));
@@ -52,7 +52,7 @@ test('the Mono shape shows the С2 lines, deprecated fields in their own block, 
     for (const stage of ['Idea', 'Research', 'Discovery', 'Design', 'Tech Evaluation', 'Handoff']) {
       assert.ok(text.stdout.includes(`Этап ${stage}: ${model('stage-idea', 'claude')}, глубина high, следует за паком`));
     }
-    assert.ok(text.stdout.includes(`Ревьюер кода: ${model('code-review', 'gpt')}, глубина ${effort('code-review', 'gpt')}, следует за паком`), text.stdout);
+    assert.ok(text.stdout.includes(`Ревьюер кода: ${model('code-review', 'claude')}, глубина ${effort('code-review', 'claude')}, следует за паком`), text.stdout);
     assert.ok(text.stdout.includes(`Основной исполнитель: семья GPT закреплена продуктом, модель ${model('worker-default', 'gpt')} закреплена продуктом (равна стандарту)`), text.stdout);
     assert.ok(text.stdout.includes('Тестировщик перед вливанием: выключен, закреплено продуктом'), text.stdout);
     assert.ok(text.stdout.includes('Доставка, evidenceLimitSec: 5400, закреплено продуктом'));
@@ -75,7 +75,7 @@ test('the Mono shape shows the С2 lines, deprecated fields in their own block, 
     const worker = view.roles['worker-default'].codex;
     assert.deepEqual(worker.family, { value: 'codex', resolved: 'gpt', engine: 'codex', source: 'product' });
     assert.deepEqual(worker.model, { value: model('worker-default', 'gpt'), resolved: model('worker-default', 'gpt'), source: 'product', standard: model('worker-default', 'gpt') });
-    assert.deepEqual(view.roles['code-review'].codex.model, { value: null, resolved: model('code-review', 'gpt'), source: 'pack', standard: model('code-review', 'gpt') });
+    assert.deepEqual(view.roles['code-review'].codex.model, { value: null, resolved: model('code-review', 'claude'), source: 'pack', standard: model('code-review', 'claude') });
     const tester = view.values.find(row => row.key === 'qa.beforeMerge');
     assert.deepEqual(tester, { key: 'qa.beforeMerge', label: 'Тестировщик перед вливанием', value: false, resolved: false, source: 'product' });
     for (const row of view.values) for (const field of ['value', 'resolved', 'source']) assert.ok(Object.hasOwn(row, field), `${row.key} ${field}`);
@@ -146,7 +146,7 @@ test('«сменится с X на Y» only against another pack with the defaul
       fs.writeFileSync(path.join(pack, 'VERSION'), '9.9.9\n');
     }
     const defaultsFile = path.join(next, 'scripts/settings-defaults.json'), edited = JSON.parse(fs.readFileSync(defaultsFile, 'utf8'));
-    edited.models.roles['code-review'].gpt.model = nextReviewer;
+    edited.models.roles['code-review'].claude.model = nextReviewer;
     edited.models.roles.qa.claude.effort = 'xhigh';
     edited.delivery.pollSec = 11;
     edited.delivery.evidenceLimitSec = 9000;
@@ -156,14 +156,14 @@ test('«сменится с X на Y» only against another pack with the defaul
 
     const changed = show('--config', file, '--to', next);
     assert.equal(changed.status, 0, changed.stderr);
-    assert.ok(changed.stdout.includes(`Ревьюер кода: ${model('code-review', 'gpt')}, глубина ${effort('code-review', 'gpt')}, следует за паком; модель сменится с ${model('code-review', 'gpt')} на ${nextReviewer}`), changed.stdout);
+    assert.ok(changed.stdout.includes(`Ревьюер кода: ${model('code-review', 'claude')}, глубина ${effort('code-review', 'claude')}, следует за паком; модель сменится с ${model('code-review', 'claude')} на ${nextReviewer}`), changed.stdout);
     assert.ok(changed.stdout.includes('Доставка, pollSec: 10, следует за паком, сменится с 10 на 11'), changed.stdout);
     // Pinned by the product: no change line.
     assert.ok(changed.stdout.includes('Доставка, evidenceLimitSec: 5400, закреплено продуктом\n'), changed.stdout);
     assert.ok(changed.stdout.includes(`Тестировщик (модель): ${model('qa', 'claude')}, глубина ${effort('qa', 'claude')}, следует за паком; глубина сменится с ${effort('qa', 'claude')} на xhigh`), changed.stdout);
     assert.doesNotMatch(changed.stdout, /^Основной исполнитель:.*сменится/m);
     const json = JSON.parse(show('--config', file, '--to', next, '--json').stdout);
-    assert.deepEqual(json.roles['code-review'].codex.model.change, { from: model('code-review', 'gpt'), to: nextReviewer });
+    assert.deepEqual(json.roles['code-review'].codex.model.change, { from: model('code-review', 'claude'), to: nextReviewer });
     assert.equal(json.comparison.available, true);
     assert.deepEqual(json.comparison.errors, []);
 

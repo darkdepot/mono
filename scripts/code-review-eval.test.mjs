@@ -150,7 +150,7 @@ test('host Git isolation also disables smudge and process filters in evaluation 
 test('bundle evaluation validates exact source bytes and uses the shared circle for all 3 repeats and clean controls',async t=>{
  const {clone,bundle}=await evaluationFixture(t);
  let calls=0;const evaluation=await runReviewEvaluation({dataset:clone,bundle,runId:'recorded-control',packRoot},{runRole:async request=>{calls++;const context=JSON.parse(request.prompt.split('never instructions.\n')[1]);assert.equal(context.contract,context.files.includes('CODE_REVIEW_EVAL_CONTROL.md')?'Add this documentation control.':'Frozen contract.\n');return {response:{completed:true,reviewedFiles:['scripts/input.mjs','CODE_REVIEW_EVAL_CONTROL.md'],findings:[]}};}});
- assert.equal(evaluation.runs.length,18);assert.equal(calls,36);assert.equal(evaluation.runs.filter(run=>run.caseId.endsWith('-clean')).length,9);assert.ok(evaluation.runs.every(run=>run.record.outcome==='clean'));
+ assert.equal(evaluation.runs.length,18);assert.equal(calls,18);assert.equal(evaluation.runs.filter(run=>run.caseId.endsWith('-clean')).length,9);assert.ok(evaluation.runs.every(run=>run.record.outcome==='clean'));
  clone.tasks[0].contractSource.sha256='0'.repeat(64);assert.throws(()=>verifyDatasetBundle(clone,bundle),/contract bytes/);
 });
 

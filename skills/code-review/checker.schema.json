@@ -83,6 +83,9 @@
           },
           "codeQuote": {
             "type": "string"
+          },
+          "bypassRepro": {
+            "type": "string"
           }
         },
         "required": [
@@ -99,7 +102,8 @@
           "reason",
           "closed",
           "newEvidence",
-          "codeQuote"
+          "codeQuote",
+          "bypassRepro"
         ],
         "additionalProperties": false
       }

@@ -1021,23 +1021,23 @@ test('AE2: save a Claude review pair and second voice with warnings, even with a
   const f = fixture(t, { models: { roles: { 'worker-default': { effort: 'invalid' } } } });
   await chooseQa(f);
   const values = {
-    'models.roles.code-review.engine': 'claude',
-    'models.roles.code-review.model': 'sonnet',
+    'models.roles.code-review-checker.engine': 'claude',
+    'models.roles.code-review-checker.model': 'sonnet',
     'models.roles.second-voice.model': 'claude-latest',
   };
   const saved = await settingsChoose({ ...f.options, values });
-  assert.equal(f.read().models.roles['code-review'].model, 'sonnet');
+  assert.equal(f.read().models.roles['code-review-checker'].model, 'sonnet');
   assert.match(saved.warnings.join('\n'), /code-review.*одна семья/u);
   assert.match(saved.warnings.join('\n'), /second-voice.*противовес той же семьи/u);
   const check = await settingsCheck({ ...f.options, sessionHost: 'claude-code', roles: ['code-review', 'code-review-checker', 'second-voice'] });
   assert.deepEqual(check.errors, []);
   assert.match(check.warnings.join('\n'), /code-review.*одна семья/u);
-  const swapped = await settingsChoose({ ...f.options, values: { 'models.roles.code-review-checker.model': 'gpt-latest' } });
+  const swapped = await settingsChoose({ ...f.options, values: { 'models.roles.code-review.model': 'gpt-latest' } });
   assert.doesNotMatch(swapped.warnings.join('\n'), /code-review.*одна семья/u);
 });
 
 test('MONO-581 review: startup and saves probe the default profile for Claude workers and their remark checker', async t => {
-  const f = fixture(t, { orchestration: { transport: 'claude-cli' } });
+  const f = fixture(t, { orchestration: { transport: 'claude-cli' }, models: { roles: { 'code-review-checker': { engine: 'claude', model: model('code-review-checker', 'claude'), effort: 'high' } } } });
   f.env.CLAUDE_CONFIG_DIR = path.join(f.tmp, 'signed-in');
   const calls = [];
   f.host.modelProbes.login = async (engine, env) => {

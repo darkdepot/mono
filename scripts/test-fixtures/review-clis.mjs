@@ -32,11 +32,11 @@ if(process.argv[2]!=='sandbox'){
   if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:state().model,supported_reasoning_levels:[{effort:'high'}]}]}));process.exit(0);}
   if(process.argv[2]==='login'){console.error(state().loggedOut==='codex'?'Not logged in':'Logged in using ChatGPT');process.exit(0);}
   onInput(input=>{
-    const fail=input.startsWith('Boundary audit')?null:state().failRole;
+    const fail=state().failRole;
     if(fail==='network'){console.error('error: Could not resolve host: api.openai.com');process.exit(1);}
     if(fail==='capacity'){const message='Selected model is at capacity. Please try a different model.';console.log(JSON.stringify({type:'error',message}));console.log(JSON.stringify({type:'turn.failed',error:{message}}));process.exit(0);}
     if(fail==='malformed'){console.log(JSON.stringify({type:'turn.completed'}));process.exit(0);}
-    const value=input.startsWith('Boundary audit')?{tools:['exec_command','write_stdin'],mcpServers:[]}:roleAnswer(input);
+    const value=roleAnswer(input);
     console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(value)}}));console.log(JSON.stringify({type:'turn.completed'}));
   });
   return;
@@ -46,6 +46,10 @@ const claude = `#!/usr/bin/env node
 const fs=require('node:fs'),path=require('node:path');${answer}
 if(process.argv.includes('auth')){console.log(JSON.stringify(state().loggedOut==='claude'?{loggedIn:false}:{loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'}));process.exit(0);}
 onInput(input=>{
+  const fail=state().failRole;
+  if(fail==='network'){console.error('error: Could not resolve host: api.anthropic.com');process.exit(1);}
+  if(fail==='capacity'){console.log(JSON.stringify({type:'system',subtype:'init',tools:['Read','Glob','Grep','StructuredOutput'],mcp_servers:[]}));console.log(JSON.stringify({type:'result',subtype:'error',is_error:true,api_error_status:529}));process.exit(0);}
+  if(fail==='malformed'){console.log(JSON.stringify({type:'system',subtype:'init',tools:['Read','Glob','Grep','StructuredOutput'],mcp_servers:[]}));console.log(JSON.stringify({type:'result',subtype:'success',is_error:false}));process.exit(0);}
   console.log(JSON.stringify({type:'system',subtype:'init',tools:['Read','Glob','Grep','StructuredOutput'],mcp_servers:[]}));
   console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:roleAnswer(input)}));
 });
@@ -53,7 +57,9 @@ onInput(input=>{
 // codexStub: the body of the harness's own sandbox launcher (CommonJS, no shebang), or none.
 export function installReviewClis(bin, { packRoot = process.cwd(), codexStub = 'process.exit(71);', ...state } = {}) {
   fs.mkdirSync(bin, { recursive: true });
-  setReview(bin, { model: resolveReviewRoles({}, packRoot)['code-review'].model, ...state });
+  const roles = resolveReviewRoles({}, packRoot);
+  const codexModel = Object.values(roles).find(route => route.engine === 'codex')?.model ?? roles['code-review'].model;
+  setReview(bin, { model: codexModel, ...state });
   fs.writeFileSync(path.join(bin, 'codex'), `#!/usr/bin/env node\n(function(){${codexReviewPrelude}{${codexStub}\n}})();\n`, { mode: 0o700 });
   fs.writeFileSync(path.join(bin, 'claude'), claude, { mode: 0o700 });
 }

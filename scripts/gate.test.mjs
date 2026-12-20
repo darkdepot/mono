@@ -164,7 +164,8 @@ test("review outcome mapping: what leaves the rounds as a successor candidate", 
     ['minor leftovers are fixed in round one', record('not-converged', [minor()]), 1, 'not-converged'],
     ['minor leftovers pass from round two, dangerous or unresolved', record('not-converged', [minor({ outcome: 'unresolved', status: 'unresolved', dangerCase: 'unknown' })]), 2, 'clean-with-successors'],
     ['a minor leftover about data never passes', record('not-converged', [minor({ dangerCase: 'data' })]), 3, 'not-converged'],
-    ['a minor leftover about a gate bypass never passes', record('not-converged', [minor({ dangerCase: 'gate-bypass' })]), 2, 'not-converged'],
+    ['an unverified minor gate bypass becomes a successor from round two', record('not-converged', [minor({ dangerCase: 'gate-bypass' })]), 2, 'clean-with-successors'],
+    ['a verified P1 gate bypass with reproduction never passes', record('not-converged', [reviewed({ weight: 'P1', danger: true, dangerCase: 'gate-bypass', trigger: 'omit check', bypassRepro: 'run ship.mjs --skip -> merges unreviewed head' })]), 2, 'not-converged'],
     ['a minor leftover does not carry a serious one', record('not-converged', [minor(), reviewed({ key: 'k2', danger: true, dangerCase: 'security' })]), 2, 'not-converged'],
     ['an older dangerous defect holds in every round', record('not-converged', [reviewed({ origin: 'pre-existing', danger: true, dangerCase: 'data' })]), 1, 'not-converged'],
     ['an older unresolved defect still blocks', record('not-converged', [reviewed({ origin: 'pre-existing', outcome: 'unresolved', status: 'unresolved' })]), 3, 'clean-with-successors'],
@@ -755,17 +756,17 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.equal(fs.existsSync(savedGroups), false, 'a spent round clears its saved groups after its receipt');
         assert.deepEqual([receipt.producer, receipt.review.spent, receipt.verification.exitCode, receipt.base], [REVIEW_PRODUCER, true, null, base]);
         const verifySaw = path.join(repo, '.orchestrator/verify-saw');
-        assert.deepEqual([reviewCalls(bin), fs.existsSync(verifySaw)], [['reviewer', 'reviewer', 'checker'], false], 'the collection never runs the verification');
+        assert.deepEqual([reviewCalls(bin), fs.existsSync(verifySaw)], [['reviewer', 'checker'], false], 'the collection never runs the verification');
         receipt = await round(at(first, 2), 1, /review not-converged \(round 1 of 2\)/);
-        assert.equal(receipt.review.spent, false); assert.ok(receipt.review.reusedFrom); assert.equal(reviewCalls(bin).length, 3, 'the same head reuses its round');
+        assert.equal(receipt.review.spent, false); assert.ok(receipt.review.reusedFrom); assert.equal(reviewCalls(bin).length, 2, 'the same head reuses its round');
         // A role that cannot run spends no round.
-        setReview(bin, { loggedOut: 'codex' });
+        setReview(bin, { loggedOut: 'claude' });
         const offline = commit('export const offline = 0;\n');
         receipt = await round(at(offline), 1, /fail: not-reviewed: .*no round spent, request this head once more/);
         assert.deepEqual([receipt.review.spent, receipt.review.record], [false, null]);
         await round(at(offline, 2), 1, /fail: blocked: not-reviewed twice in a row on this head/);
         const blocked = call(at(offline, 3)); assert.equal(blocked.status, 1); assert.match(blocked.stdout, /fail: blocked: not-reviewed twice in a row/);
-        assert.match(blocked.stdout, /environment: login/, 'a logged-out Codex is an environmental login cause');
+        assert.match(blocked.stdout, /environment: login/, 'a logged-out Claude is an environmental login cause');
         setReview(bin, { loggedOut: null, findings: [], verdict: closing });
         const second = commit('export const two = 2;\n');
         // A bot remark from the draft PR, fixed on this head: it enters the round and is signed with the receipt.
@@ -1081,7 +1082,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.deepEqual([JSON.parse(checked.stdout).outcome, JSON.parse(checked.stdout).remarks], ['passed', ['SC-L1']], checked.stderr);
         assert.equal(reviewCalls(bin).length, 0, 'waiting for the continuation ran no reviewer');
         // Waiting refusals never count toward not-reviewed: the first one after them is not yet blocked.
-        setReview(bin, { loggedOut: 'codex' });
+        setReview(bin, { loggedOut: 'claude' });
         receipt = await round(at(second, 2), 1, /fail: not-reviewed: .*no round spent, request this head once more/);
         setReview(bin, { loggedOut: null });
         // The round's line carries the host's result for this head: the worker cannot read evidenceRoot.
@@ -2107,11 +2108,17 @@ test('MONO-623: the second round sends unclassified P1 and out-of-contract findi
   const decision = roundOutcome(record, 2, true);
   assert.equal(decision.outcome, 'clean-with-successors');
   assert.deepEqual(decision.successors.map(item => item.key), ['k1', 'k2']);
-  for (const dangerCase of ['data', 'security', 'gate-bypass']) {
+  for (const dangerCase of ['data', 'security']) {
     for (const origin of ['introduced', 'pre-existing']) {
       const open = [...findings, reviewed({ key: 'k3', dangerCase, origin })];
       assert.equal(roundOutcome({ ...record, findings: open }, 3, true).outcome, 'not-converged');
     }
+  }
+  for (const origin of ['introduced', 'pre-existing']) {
+    const unverified = [...findings, reviewed({ key: 'k3', dangerCase: 'gate-bypass', origin })];
+    assert.equal(roundOutcome({ ...record, findings: unverified }, 3, true).outcome, 'clean-with-successors');
+    const verified = [...findings, reviewed({ key: 'k3', weight: 'P1', danger: true, dangerCase: 'gate-bypass', origin, trigger: 'worker writes checkout', bypassRepro: 'rewrite /tmp checkout before verify exits -> forged pass receipt' })];
+    assert.equal(roundOutcome({ ...record, findings: verified }, 3, true).outcome, 'not-converged');
   }
 });
 
@@ -2734,7 +2741,7 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
   assert.match(r3.collected.stdout, /gate preflight: fail: warning: review has not converged after 2 rounds; review not-converged \(round 3 \(advisory threshold 2\)\)/);
   assert.match(r3.collected.stdout, /Missing auth check/);
 
-  // Rewritten branch on attempt 3: earlier attempts' rounds do not carry; first full read is round 1 with the extra ordinary pass.
+  // Rewritten branch on attempt 3: earlier attempts' rounds do not carry; first full read is round 1 with a single reviewer pass.
   const a3 = setupAttempt(3);
   git('reset', '-q', '--hard', base);
   const rewrittenHead = commit('export const fresh = 4;\n', 'rewritten approach');
@@ -2745,7 +2752,7 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
   assert.equal(rFresh.collected.status, 1, rFresh.collected.stdout + rFresh.collected.stderr);
   assert.match(rFresh.collected.stdout, /gate preflight: fail: review not-converged \(round 1 of 2\)/);
   assert.equal(rFresh.receipt.review.round, 1, 'rewritten branch starts at round 1');
-  assert.deepEqual(reviewCalls(bin).slice(callsBefore), ['reviewer', 'reviewer', 'checker'], 'first full read of rewritten branch runs both all-defects and ordinary passes');
+  assert.deepEqual(reviewCalls(bin).slice(callsBefore), ['reviewer', 'checker'], 'first full read of rewritten branch runs a single all-defects pass and the checker');
 });
 
 test('Greptile-silent head ships after 5 minutes using a fake clock while urgent remarks still require a reviewed fix', async t => {

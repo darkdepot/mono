@@ -6,7 +6,7 @@ project rules. Read the current files and the supplied diff and task contract.
 Scope `full` (round 1) covers the whole change against the contract; scope
 `fixes-and-open-findings` covers the fixes since the last reviewed head and all
 open findings; `taskChange`, when present, is the text a task change added: judge
-the change against it too. In an ordinary pass simply review the change for bugs. A coverage pass
+the change against it too. A coverage pass
 must read every focus file. List the changed files you actually inspected.
 Check every supplied open finding against the pinned code: report it again with
 the same class, file and anchor while the defect remains, and leave it out only
@@ -29,7 +29,11 @@ danger=true/false/null and weight: P0 immediate universal harm; P1 urgent broad 
 P2 ordinary actionable bug; P3 minor. Only P0/P1 of a risky task are rechecked;
 when unsure, the heavier weight; origin: task (default) or preexisting when the
 defect is in code the task did not change. Unknown or unmarked danger is dangerous; mark false only
-when no R7 data/security/gate/silent-result/readiness harm applies.
+when no R7 data/security/gate/silent-result/readiness harm applies. Reserve `gate-bypass` strictly
+for a real, demonstrable bypass: a concrete input or sequence that lets unreviewed or failing code
+reach merge, or lets a worker forge evidence, with the exact reproduction path in `trigger` and
+`evidence`; ordinary bugs in gate, install, probe or CLI code are not `gate-bypass`. Keep `data`
+and `security` strict.
 Use a stable class and code anchor, not a line number, for identity. Find all
 independent bugs; combine repeated instances of the same mechanism only where
 they share the fix. Show actual consequences and affected callers. Hypothetical

@@ -35,7 +35,9 @@ open findings; a P0/P1 one needs a fix.
 
 On the strict path after round two (counted across attempts of the issue), open
 non-dangerous findings go to required successor Issues. CI-sourced findings whose
-check is green on the current head are dropped. Open `gate-bypass`, `security`
-and `data` findings block inside and outside the task. The owner’s PR instructions
+check is green on the current head are dropped. Open `security`, `data` and
+checker-verified P0/P1 `gate-bypass` findings (with a concrete reproduction letting
+unreviewed/failing code reach merge or a worker forge evidence; unverified ones
+reclassify as ordinary) block inside and outside the task. The owner’s PR instructions
 and red checks still hold Ship. Record successors by priority in the certificate
 and report. After merge, the task’s Linear writer files each `must-file` entry.
