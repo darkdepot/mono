@@ -359,11 +359,6 @@ export function groupSessions(infos) {
       continue;
     }
     if (info.subagent) continue;
-    for (const sid of [info.fileId, ...info.recordSessionIds]) {
-      if (!sid) continue;
-      const key = `claude-sid:${sid}`;
-      if (owner.has(key)) union(name, owner.get(key)); else owner.set(key, name);
-    }
     for (const event of info.events) {
       const key = `claude-uuid:${event.key}`;
       if (owner.has(key)) union(name, owner.get(key)); else owner.set(key, name);
@@ -644,7 +639,12 @@ export function describeSessions({ sessions, graphSessions = sessions, window, c
     } else if (isHeadless(session, config)) {
       const graphSession = graphSessions.find((other) => sameSession(other, session)) || session;
       const found = outputParent(graphSession, graphSessions);
-      if (found) parent = { id: found.id, via: "parent-output" };
+      if (found) {
+        const mapped = kept.find((other) => sameSession(other, found))
+          || sessions.find((other) => sameSession(other, found))
+          || found;
+        parent = { id: mapped.id, via: "parent-output" };
+      }
     }
     let orchestrator = null;
     if (isHeadless(session, config)) {

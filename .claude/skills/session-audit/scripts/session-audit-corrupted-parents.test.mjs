@@ -268,6 +268,70 @@ test("MONO-1016 regression 3b: corrupted audit session and healthy resume copy t
   assert.equal(byId(map, auditChildId), undefined, "corrupted audit + healthy resume copy must not double-count parents");
 });
 
+test("MONO-1016 round-1 blocker 1: Codex fork with corrupted first session_meta and audit load does not merge with or exclude its healthy parent", (t) => {
+  const w = world(t);
+  const forkAuditChildId = "66666666-7780-4111-8111-111111111111";
+  writeHeadlessCodexReview(w, forkAuditChildId, 705);
+
+  const forkFile = path.join(w.home, ".codex", "sessions", "2026", "11", "22", `rollout-2026-11-22T14-00-00-${IDS.codexFork}.jsonl`);
+  const auditSkill = path.join(w.repo, ".claude", "skills", "session-audit", "SKILL.md");
+  const lines = fs.readFileSync(forkFile, "utf8").trim().split("\n");
+  const f1 = codex(IDS.codexFork, { cwd: w.alpha, originator: "Codex Desktop", source: "vscode", forkedFrom: IDS.codexOwner });
+  const extra = [
+    f1.exec(at(BOUNDARY, 703), "call_f_audit", execCmd(`cat ${auditSkill}`)),
+    f1.output(at(BOUNDARY, 703), "call_f_audit", ["# Session audit\n"]),
+    f1.exec(at(BOUNDARY, 704), "call_f_child", execCmd("codex exec 'audit fork child'")),
+    f1.output(at(BOUNDARY, 704), "call_f_child", [`session id: ${forkAuditChildId}\nok`]),
+  ].map((record) => JSON.stringify(record));
+  // Corrupt line 1 (the fork's own session_meta), leaving line 2 (the copied parent session_meta) intact.
+  fs.writeFileSync(forkFile, ["{corrupt first session_meta", ...lines.slice(1), ...extra].join("\n") + "\n");
+  touch(forkFile);
+
+  const result = run(w.env, ["collect", "--session", AUDIT_SESSION, "--now", NOW]);
+  assert.equal(result.status, 0, result.stderr);
+  const map = readJson(result.out.map);
+  const report = readJson(result.out.collectReport);
+
+  assert.equal(report.skipped.find((s) => s.file === forkFile)?.reason, "unparsable");
+  assert.ok(byId(map, IDS.codexOwner), "healthy non-audit parent codexOwner must stay in map.json");
+  assert.equal(byId(map, IDS.codexFork), undefined, "corrupted audit fork must stay out of map.json");
+  assert.equal(byId(map, forkAuditChildId), undefined, "headless child of corrupted audit fork must stay out of map.json");
+});
+
+test("MONO-1016 round-1 blocker 2: links.parent.id points to the healthy resume parent present in map.json when original Claude file is corrupted", (t) => {
+  const w = world(t);
+  const ownerFile = path.join(w.projectDir, `${IDS.owner}.jsonl`);
+  const ownerResumeFile = path.join(w.projectDir, `${IDS.ownerResume}.jsonl`);
+  const ownerRecords = fs.readFileSync(ownerFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const resumeRecords = fs.readFileSync(ownerResumeFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+
+  // Ensure BOTH the corrupted original and the healthy resume copy contain childWorker's UUID,
+  // while the corrupted original has an earlier firstTs than the healthy resume copy.
+  const childCall = ownerRecords.filter((r) => JSON.stringify(r).includes(IDS.childWorker) || JSON.stringify(r).includes("toolu_cx"));
+  const updatedResume = [
+    ...resumeRecords.slice(1),
+    ...childCall.map((r) => ({ ...r, sessionId: IDS.ownerResume })),
+  ];
+  fs.writeFileSync(ownerFile, fs.readFileSync(ownerFile, "utf8") + "{corrupt json line\n");
+  jsonl(ownerResumeFile, updatedResume);
+  touch(ownerFile);
+  touch(ownerResumeFile);
+
+  const result = run(w.env, ["collect", "--session", AUDIT_SESSION, "--now", NOW]);
+  assert.equal(result.status, 0, result.stderr);
+  const map = readJson(result.out.map);
+  const report = readJson(result.out.collectReport);
+
+  assert.equal(report.skipped.find((s) => s.file === ownerFile)?.reason, "unparsable");
+  const healthyOwner = byId(map, IDS.ownerResume);
+  assert.ok(healthyOwner, "healthy resume parent must be in map.json");
+  assert.equal(healthyOwner.id, IDS.ownerResume);
+
+  const child = byId(map, IDS.childWorker);
+  assert.ok(child, "childWorker must remain in map.json");
+  assert.deepEqual(child.links.parent, { id: IDS.ownerResume, via: "parent-output" }, "links.parent.id must point to the healthy parent in map.json, not the skipped original");
+});
+
 test("MONO-1016: unknown record type in corrupted out-of-window Codex fork parent still stops collect loudly", (t) => {
   const w = world(t);
   const parentFile = path.join(w.home, ".codex", "sessions", "2026", "11", "22", `rollout-2026-11-22T13-00-00-${IDS.codexOwner}.jsonl`);
