@@ -302,7 +302,10 @@ test('launch-watcher-required through task-change resume: a refused resume recor
       assert.equal(f.entry().pid, entry.pid); assert.equal(f.entry().last_resume, undefined);
       assert.equal(fs.existsSync(changes), false, 'an undelivered task change is not recorded');
       pulse(f.root); pass(f.call('orchestrator/resume.mjs', '--request', request));
-      assert.deepEqual(read(changes).map(change => change.url), [url]);
+      const recordedChanges = read(changes);
+      assert.deepEqual(recordedChanges.map(change => change.url), [url]);
+      assert.equal(recordedChanges[0].status, undefined);
+      assert.equal(recordedChanges[0].pending, undefined);
       assert.equal(read(path.join(f.root, 'attempts.json'))[f.issue], 1, 'restoring the watcher resumes the same attempt');
     } finally { await f.cleanup(); }
   });

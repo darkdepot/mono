@@ -1147,3 +1147,25 @@ test("Claude startup accepts a new Linear tool that is not allowed", async () =>
     assert.equal(policy.permissions.allow.includes("mcp__claude_ai_Linear__brand_new_tool"), false);
   });
 });
+
+test("Claude resume with taskChange keeps immediate confirmed task-changes.json recording under launch.lock", async () => {
+  await fixture(async ({ start, registry, root, request, runtime }) => {
+    await start("success");
+    const entry = registry()[request.issue];
+    while (true) { try { process.kill(entry.pid, 0); } catch { break; } await new Promise(resolve => setTimeout(resolve, 20)); }
+    const dir = path.join(root, "dispatch", `${request.issue}-a1`), pinsFile = path.join(dir, "pins.json"), changesFile = path.join(dir, "task-changes.json");
+    write(pinsFile, { packVersion: "0.31.0", workerWritableRoots: entry.workerWritableRoots });
+    const all = registry(); all[request.issue].pins = { file: pinsFile, digest: crypto.createHash("sha256").update(fs.readFileSync(pinsFile)).digest("hex") };
+    write(path.join(root, "workers.json"), all);
+    const url = `https://linear.app/fixture/issue/${request.issue}/x#comment-1`;
+    const resumeFile = path.join(root, "task-change.md");
+    write(resumeFile, `{"mode":"success"}\nИзменение задачи: ${url}\nKeep Claude task-change behavior unchanged.\n`);
+    await runtime.resumeWorker({ root, issue: request.issue, resumeFile, taskChange: url });
+    const recorded = JSON.parse(fs.readFileSync(changesFile, "utf8"));
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0].number, 1);
+    assert.equal(recorded[0].url, url);
+    assert.equal(recorded[0].status, undefined);
+    assert.equal(recorded[0].pending, undefined);
+  });
+});

@@ -8,11 +8,11 @@ import crypto from "node:crypto";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, MODEL_CAUSE, INFRA_CAUSES } from "../runtime.mjs";
+import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, syncDir, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, MODEL_CAUSE, INFRA_CAUSES } from "../runtime.mjs";
 import { configParseDeath } from "../transports/codex-linear.mjs";
 import { workerDeaths } from "./worker-deaths.mjs";
 import { validatePhase, requirePredecessors } from "../delivery-state.mjs";
-import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles, spentRounds } from "../review-rounds.mjs";
+import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles, spentRounds, TASK_CHANGES_LOCK, isValidPendingTaskChangeMeta, isConfirmedTaskChange, isPendingTaskChange, confirmedTaskChangeOf, pendingTaskChangeKey, taskChangeResolutionsFile, readTaskChangeResolutions } from "../review-rounds.mjs";
 import { checkIdea, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
 import { readConfigFile, choicesBeside, withQaChoices } from '../settings.mjs';
 import { roundLimit } from '../timing.mjs';
@@ -439,25 +439,35 @@ export function admitUnderLock(root, round, reportsDir = path.join(root, "report
 // with its link. Resume records the delivered text append-only beside the launch pins, so the
 // review round reads it with the Issue; pins, risk and grants never change within an attempt.
 const taskChangesFile = pinsDirectory => path.join(pinsDirectory, "task-changes.json");
+export const taskChangesLock = pinsDirectory => path.join(pinsDirectory, TASK_CHANGES_LOCK);
 const LINEAR_URL = /^https:\/\/linear\.app\/\S+$/u;
 export function requireControlDirectory(directory) {
   const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
   if (stat && !stat.isDirectory()) throw new Error(`invalid attempt directory: ${directory}`);
 }
-export function taskChanges(pinsDirectory) {
+function readRawTaskChanges(pinsDirectory) {
   requireControlDirectory(pinsDirectory);
   const file = taskChangesFile(pinsDirectory);
   if (!fs.lstatSync(file, { throwIfNoEntry: false })) return [];
   const changes = readJson(file);
-  if (!Array.isArray(changes) || changes.some((change, index) => change?.number !== index + 1 ||
-      !LINEAR_URL.test(change.url ?? "") || typeof change.text !== "string" || !change.text.trim()))
-    throw new Error("invalid task-changes.json");
+  if (!Array.isArray(changes) || changes.some((change, index) => {
+    const number = index + 1;
+    if (index === changes.length - 1 && (change?.status !== undefined || change?.pending !== undefined)) {
+      return !isPendingTaskChange(change, number);
+    }
+    return !isConfirmedTaskChange(change, number);
+  })) throw new Error("invalid task-changes.json");
   return changes;
 }
+export function taskChanges(pinsDirectory) {
+  return readRawTaskChanges(pinsDirectory).filter(change => change.status !== "pending");
+}
 // A proven refused spawn delivered nothing: drop exactly the change it recorded.
-export function dropTaskChange(pinsDirectory, change) {
-  const changes = taskChanges(pinsDirectory);
-  if (canonical(changes.at(-1) ?? null) === canonical(change)) atomicJson(taskChangesFile(pinsDirectory), changes.slice(0, -1));
+export function dropTaskChange(pinsDirectory, change, options) {
+  withLockSync(taskChangesLock(pinsDirectory), () => {
+    const changes = readRawTaskChanges(pinsDirectory);
+    if (canonical(changes.at(-1) ?? null) === canonical(change)) atomicJson(taskChangesFile(pinsDirectory), changes.slice(0, -1));
+  }, options);
 }
 // MONO-483: a review retry is a resume with reviewRetry after the orchestrator restored the environment
 // (a role timeout, a sleeping host, the network, a login). Resume records it append-only beside the launch pins,
@@ -605,9 +615,89 @@ export function validateTaskChange(pinsDirectory, url, text) {
     throw new Error("taskChange must be the Linear URL of the «Изменение задачи» comment, quoted in the resume file");
   return taskChanges(pinsDirectory);
 }
-export function recordTaskChange(pinsDirectory, url, text) {
-  const changes = validateTaskChange(pinsDirectory, url, text);
-  const change = { number: changes.length + 1, url, text, recordedAt: new Date().toISOString() };
-  atomicJson(taskChangesFile(pinsDirectory), [...changes, change]);
-  return change;
+export function recordTaskChange(pinsDirectory, url, text, options) {
+  return withLockSync(taskChangesLock(pinsDirectory), () => {
+    const changes = validateTaskChange(pinsDirectory, url, text);
+    const change = { number: changes.length + 1, url, text, recordedAt: new Date().toISOString() };
+    atomicJson(taskChangesFile(pinsDirectory), [...changes, change]);
+    return change;
+  }, options);
+}
+// For transports that verify startup identity after releasing launch.lock (agy-cli), record a pending entry
+// while still inside launch.lock so concurrent host checks snapshot it; confirmStartup then flips it to
+// confirmed or removes it on refusal.
+export function recordPendingTaskChange(pinsDirectory, url, text, pending, options) {
+  if (!isValidPendingTaskChangeMeta(pending)) throw new Error("invalid pending task change identity");
+  return withLockSync(taskChangesLock(pinsDirectory), () => {
+    const confirmed = validateTaskChange(pinsDirectory, url, text);
+    const change = {
+      number: confirmed.length + 1,
+      url,
+      text,
+      recordedAt: new Date().toISOString(),
+      status: "pending",
+      pending: {
+        attempt: pending.attempt,
+        thread_id: pending.thread_id,
+        pid: pending.pid,
+        procStart: pending.procStart,
+        logOffset: pending.logOffset,
+      },
+    };
+    atomicJson(taskChangesFile(pinsDirectory), [...confirmed, change]);
+    return change;
+  }, options);
+}
+function writeTaskChangeResolution(pinsDirectory, pendingChange, outcome) {
+  const resolutionsFile = taskChangeResolutionsFile(pinsDirectory);
+  if (!resolutionsFile) return;
+  const resolutions = readTaskChangeResolutions(resolutionsFile);
+  const key = pendingTaskChangeKey(pendingChange);
+  if (resolutions[key] === outcome) return;
+  if (resolutions[key] !== undefined) throw new Error(`pending task change already resolved as ${resolutions[key]}`);
+  atomicJson(resolutionsFile, { ...resolutions, [key]: outcome });
+}
+export function confirmPendingTaskChange(pinsDirectory, pendingChange, options) {
+  return withLockSync(taskChangesLock(pinsDirectory), () => {
+    const raw = readRawTaskChanges(pinsDirectory);
+    const tail = raw.at(-1) ?? null;
+    if (canonical(tail) !== canonical(pendingChange)) {
+      throw new Error("pending task change missing or changed before startup confirmation");
+    }
+    const resolutionsFile = taskChangeResolutionsFile(pinsDirectory);
+    if (resolutionsFile && readTaskChangeResolutions(resolutionsFile)[pendingTaskChangeKey(tail)] === "refused") {
+      throw new Error("pending task change was already refused");
+    }
+    const confirmed = confirmedTaskChangeOf(tail);
+    atomicJson(taskChangesFile(pinsDirectory), [...raw.slice(0, -1), confirmed]);
+    writeTaskChangeResolution(pinsDirectory, tail, "confirmed");
+    return confirmed;
+  }, options);
+}
+export function dropPendingTaskChange(pinsDirectory, pendingChange, options) {
+  return withLockSync(taskChangesLock(pinsDirectory), () => {
+    const resolutionsFile = taskChangeResolutionsFile(pinsDirectory);
+    if (resolutionsFile && readTaskChangeResolutions(resolutionsFile)[pendingTaskChangeKey(pendingChange)] === "confirmed") {
+      return false;
+    }
+    if (options?.recordRefusal) {
+      writeTaskChangeResolution(pinsDirectory, pendingChange, "refused");
+    }
+    const raw = readRawTaskChanges(pinsDirectory);
+    const tail = raw.at(-1) ?? null;
+    const matched = canonical(tail) === canonical(pendingChange);
+    if (!matched) return false;
+    if (!options?.recordRefusal) {
+      writeTaskChangeResolution(pinsDirectory, pendingChange, "refused");
+    }
+    const remaining = raw.slice(0, -1);
+    const file = taskChangesFile(pinsDirectory);
+    if (remaining.length === 0) {
+      fs.rmSync(file, { force: true });
+      syncDir(pinsDirectory);
+    } else {
+      atomicJson(file, remaining);
+    }
+    return true;
+  }, options);
 }

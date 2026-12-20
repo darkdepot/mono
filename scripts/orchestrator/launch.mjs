@@ -8,7 +8,7 @@ import { startGate, issuePasses, progressStop } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
 import { selectWorkerAttempt, workerTransport } from "../worker-transport.mjs";
-import { effectivePins, attemptState, validateTaskChange, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, attemptLimitWarning, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
+import { effectivePins, attemptState, validateTaskChange, recordTaskChange, dropTaskChange, recordPendingTaskChange, confirmPendingTaskChange, dropPendingTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, attemptLimitWarning, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger, stopHostGroup } from "../review-rounds.mjs";
 import { checkLogins, checkModels } from "../login-preflight.mjs";
@@ -369,7 +369,7 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
               writer.model_launch.actual_model = state.identity.model;
               writer.model_launch.evidence = `${transport.transport} init identity`;
             }
-            if (transport.verifyIdentity) writer.startup = { status: "ready", identity: state.identity };
+            if (transport.verifyIdentity) writer.startup = { status: "ready", pid, logOffset, identity: state.identity };
             else if (writer.startup?.status === "refused") delete writer.startup;
           }
           if (pendingResume) writer.last_resume = pendingResume;
@@ -405,14 +405,36 @@ async function confirmStartup(root, entry, launched, options) {
     const transport = workerTransport(entry.transport);
     if (transport?.startupEvent || transport?.verifyIdentity) {
       try { process.kill(launched.pid, "SIGTERM"); } catch (cause) { if (cause.code !== "ESRCH") throw cause; }
-      await withLock(path.join(root, "launch.lock"), () => {
+      const recordRefusal = () => withLock(path.join(root, "launch.lock"), () => {
         const file = path.join(root, "workers.json"), registry = readJson(file);
         if (registry[entry.issue]?.attempt === entry.attempt && registry[entry.issue].pid === launched.pid) {
-          registry[entry.issue].startup = { status: "refused", reason: error.message, identity: error.observedIdentity ?? null };
+          registry[entry.issue].startup = {
+            status: "refused",
+            ...(transport.verifyIdentity ? { pid: launched.pid, logOffset: launched.logOffset } : {}),
+            reason: error.message,
+            identity: error.observedIdentity ?? null,
+          };
           registry[entry.issue].model_launch.actual_model = error.observedIdentity?.model ?? null;
           atomicJson(file, registry);
+          try { options?.onRefused?.(); }
+          catch (cleanup) {
+            const wrapped = new Error(`${error.message}; pending task change cleanup failed (${cleanup.message})`);
+            wrapped.refusalCleanup = true;
+            throw wrapped;
+          }
         }
       });
+      if (transport.verifyIdentity) {
+        for (let attempt = 1; ; attempt++) {
+          try { await recordRefusal(); break; }
+          catch (lockError) {
+            if (lockError.refusalCleanup || lockError.code !== "ELOCKED" || attempt >= 20) throw lockError;
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+        }
+      } else {
+        await recordRefusal();
+      }
     }
     throw error;
   }
@@ -713,10 +735,8 @@ export async function resumeWorker(request) {
     }
     if (prepared?.credentialPaths) updated.githubCredentialPaths = [...new Set([...(entry.githubCredentialPaths ?? []), ...prepared.credentialPaths])];
     let change = null, retry = null;
-    const confirmTaskChange = request.taskChange !== undefined && transport.verifyIdentity
-      ? () => recordTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText)
-      : null;
-    return { entry: updated, retry: () => retry, confirmTaskChange, ...await launchTransport(request.root, updated, prompt, true, prepared, { beforeSpawn() {
+    let pendingChange = null;
+    const spawned = await launchTransport(request.root, updated, prompt, true, prepared, { beforeSpawn() {
       // Recorded at delivery: the review round reads every delivered task change with the Issue.
       if (request.taskChange !== undefined) {
         if (transport.verifyIdentity) validateTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText);
@@ -738,19 +758,51 @@ export async function resumeWorker(request) {
         const file = path.join(request.root, "workers.json"), registry = readJson(file);
         registry[entry.issue] = entry; atomicJson(file, registry);
       }
-    } }) };
+    } });
+    // Record pending task change while still holding launch.lock so concurrent host checks snapshot it
+    // instead of flagging the later confirmation as a foreign write.
+    if (request.taskChange !== undefined && transport.verifyIdentity) {
+      try {
+        pendingChange = recordPendingTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText, {
+          attempt: updated.attempt,
+          thread_id: updated.thread_id ?? null,
+          pid: spawned.pid,
+          procStart: spawned.procStart ?? null,
+          logOffset: spawned.logOffset,
+        });
+      } catch (error) {
+        try { process.kill(spawned.pid, "SIGTERM"); } catch {}
+        const registryFile = path.join(request.root, "workers.json"), registry = readJson(registryFile);
+        if (registry[request.issue]?.attempt === updated.attempt && registry[request.issue].pid === spawned.pid) {
+          registry[request.issue].startup = { status: "refused", pid: spawned.pid, logOffset: spawned.logOffset, reason: error.message, identity: null };
+          atomicJson(registryFile, registry);
+        }
+        throw error;
+      }
+    }
+    return { entry: updated, retry: () => retry, pendingChange, ...spawned };
   });
   if (launched.waiting) return launched;
   const collector = await startCollector(request.root, launched.entry);
   const transport = workerTransport(launched.entry.transport);
   if (!launched.entry.thread_id || transport?.startupEvent || transport?.verifyIdentity) {
-    try { return { ...await confirmStartup(request.root, launched.entry, launched, { onConfirmed: launched.confirmTaskChange }), collector }; }
+    let pendingDropped = false;
+    const directory = launched.entry.pins ? path.dirname(launched.entry.pins.file) : null;
+    const onConfirmed = launched.pendingChange ? () => confirmPendingTaskChange(directory, launched.pendingChange) : null;
+    const onRefused = launched.pendingChange ? () => { dropPendingTaskChange(directory, launched.pendingChange, { recordRefusal: true }); pendingDropped = true; } : null;
+    try { return { ...await confirmStartup(request.root, launched.entry, launched, { onConfirmed, onRefused }), collector }; }
     catch (error) {
+      if (launched.pendingChange && !pendingDropped && !error.refusalCleanup) {
+        try { dropPendingTaskChange(directory, launched.pendingChange, { recordRefusal: true }); }
+        catch (cleanup) {
+          throw new Error(`${error.message}; pending task change ${launched.pendingChange.number} in ${path.join(directory, "task-changes.json")} could not be removed ` +
+            `(${cleanup.message}): remove the pending entry before the next collection`);
+        }
+      }
       // A refused startup delivered nothing either: its review retry must not stay effective.
       // It is voided under the attempt's own lock (bounded retries), never the shared launch.lock another issue may hold.
       const retry = launched.retry();
       if (retry) {
-        const directory = path.dirname(launched.entry.pins.file);
         try { voidReviewRetry(directory, retry, `startup refused: ${error.message}`); }
         catch (cleanup) {
           throw new Error(`${error.message}; review retry ${retry.number} in ${path.join(directory, "review-retries.json")} could not be voided ` +
