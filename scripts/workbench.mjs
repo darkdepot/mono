@@ -554,7 +554,7 @@ function finished(parent, call, { log, meta }) {
   return handback ? log.events.find(e => e.tool_use_id === handback.id).row : last;
 }
 
-function linked(ctx, entry, expected) {
+function linked(ctx, entry, expected, complete = false) {
   const { meta, role, id } = entry;
   if (meta.spawnDepth === 1) {
     need(role.helpers.length || id === 'qa', 'помощнику нужен назначенный этап');
@@ -581,6 +581,9 @@ function linked(ctx, entry, expected) {
     }
     const target = parentScope(ctx, prior, order, undefined, id === 'qa' && ctx.bundle.mode === 'work');
     const history = id === 'qa' && ctx.bundle.mode === 'work' ? qaHistory(ctx.main.events, call, order.target) : ctx.main.events;
+    if (id === 'qa' && ctx.bundle.mode === 'work' && complete) {
+      parentScope(ctx, history, order, undefined, true);
+    }
     const observations = parentReads(history, order.read,
       [call, ...continuations(ctx.main, call, entry.agent)]);
     return { target, call, parent: ctx.main, observations };
@@ -641,7 +644,7 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   const entry = child(ctx, agent, name, depth);
   const { log, role } = entry;
   const current = input && exactCall(log, input.tool_use_id, input);
-  const { target, call, parent, observations } = linked(ctx, entry, expected);
+  const { target, call, parent, observations } = linked(ctx, entry, expected, !current);
   // A scout's generic tool-error verdict would hide the failed Linear load.
   // Replay its ordered calls first, still requiring model proof before use.
   const linearScout = id.endsWith('-linear-scout');
