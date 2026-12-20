@@ -3012,6 +3012,7 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
     return JSON.parse(fs.readFileSync(path.join(evidence, `${req.head}.json`), 'utf8')).receipt;
   };
   const greenValidate = tip => ({ [tip]: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { commit: { oid: tip }, app: { slug: 'github-actions' } } }] });
+  const redValidate = tip => ({ [tip]: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { commit: { oid: tip }, app: { slug: 'github-actions' } } }] });
 
   // 1. Initial head reaches clean.
   const h1 = commit('export const one = 1;\n');
@@ -3026,12 +3027,25 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
   const r2 = collect(at(h2, 1, [ciRemark]), 1);
   assert.equal(r2.review.outcome, 'not-converged');
 
-  // 3. New code commit h3 where CI is now green: must run a real review round on the delta, NEVER workerFixed.
+  // 3a. New code commit h3 where CI is already green: stale CI remark does not count -> refused (0 LLM calls, no clean receipt; Ship refuses).
   const h3 = commit('export const three = 3;\n');
   atomicJson(ghState, greenValidate(h3));
   setReview(bin, { findings: [] });
   const callsBeforeH3 = reviewCalls(bin).length;
-  const r3 = collect(at(h3), 0);
+  const h3Refused = call(at(h3));
+  assert.equal(h3Refused.status, 1, h3Refused.stdout + h3Refused.stderr);
+  assert.match(h3Refused.stdout, /clean head .* is final on this contract/);
+  for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+  admitRound(root, issue, 1, at(h3));
+  const h3ColRefused = call({ ...at(h3), collect: true });
+  assert.equal(h3ColRefused.status, 1, h3ColRefused.stdout + h3ColRefused.stderr);
+  assert.match(h3ColRefused.stdout, /clean head .* is final on this contract/);
+  assert.equal(reviewCalls(bin).length, callsBeforeH3, 'green CI on h3 spends zero LLM calls');
+  await assert.rejects(verifyPreflight(at(h3), { head: h3, baseRefOid: r1.base, checks: greenValidate(h3)[h3] }), /clean head .* is final on this contract/);
+
+  // 3b. When validate IS red on h3, h3 opens a real narrow review round on its delta (NEVER workerFixed).
+  atomicJson(ghState, redValidate(h3));
+  const r3 = collect(at(h3, 2), 0);
   assert.equal(r3.review.outcome, 'clean');
   assert.equal(r3.review.spent, true, 'new head after clean must run a review round, never workerFixed');
   assert.ok(reviewCalls(bin).length > callsBeforeH3, 'reviewer actually reviewed h3 delta');
@@ -3239,4 +3253,217 @@ test('PR 591 regression 4: verified Greptile P1 fix stays checked (unchecked: fa
   const f4 = r4.review.record.findings.find(item => item.anchor === `bot ${urgentBot.id}`);
   assert.deepEqual([f4?.status, f4?.unchecked], ['closed', false], 'P1 verified status carries across CI heads');
   checkShipPasses(r4, h4, greptileComment);
+});
+
+test('freeze gap 1: ordinary non-dangerous P1 left after a post-clean CI fix does not open rounds on later commits', async t => {
+  const { postCleanReason } = await import('./gate.mjs');
+  const { atomicJson } = await import('./runtime.mjs');
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-freeze-gap1-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'orchestrator'),
+    evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
+  for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
+  const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
+  git('init', '-q', '-b', 'mono/mono-995');
+  git('add', '.gitignore');
+  git(...author, 'commit', '-q', '-m', 'base');
+  git('branch', 'review-base');
+  fs.mkdirSync(path.join(skills, 'references'), { recursive: true });
+  fs.copyFileSync('references/model-policy.md', path.join(skills, 'references/model-policy.md'));
+  installReviewClis(bin);
+  fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nif [ "$1" = -p ]; then echo fixture-start; else exec /bin/ps "$@"; fi\n', { mode: 0o700 });
+
+  const issue = 'MONO-995', pinsFile = path.join(root, `dispatch/${issue}-a1/pins.json`);
+  fs.mkdirSync(path.join(path.dirname(pinsFile), 'snapshot'), { recursive: true });
+  fs.writeFileSync(path.join(path.dirname(pinsFile), `snapshot/issue-${issue}.md`), '# MONO-995\nFreeze after clean.\n');
+  const pins = {
+    product: 'mono-agent-workflow', root, worktree: repo, skillsRoot: skills, baseRef: 'review-base',
+    evidenceRoot: evidence, risk: 'standard', critical: null, shipBotMode: 'on-demand', shipBotChecks: [],
+    verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] }, workerWritableRoots: [repo],
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, 'workers.json'), {
+    [issue]: { issue, attempt: 1, stage: 'mono-deliver', worktree: repo, packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 6, pins: binding, pinsVersion: 0 },
+  });
+
+  const reqFile = path.join(scratch, 'request.json');
+  const call = value => { atomicJson(reqFile, value); return spawnSync(process.execPath, ['scripts/gate.mjs', 'preflight', '--request', reqFile], { env, encoding: 'utf8' }); };
+  const commit = text => { fs.appendFileSync(path.join(repo, 'input.mjs'), text); git('add', 'input.mjs'); git(...author, 'commit', '-q', '-m', text.trim()); return git('rev-parse', 'HEAD'); };
+  const at = (tip, n = 1, prRemarks = undefined) => ({
+    ...pins, head: tip, collect: false, collectionId: `preflight-collect:${tip}:${n}`, pins: binding,
+    workerVerification: { head: tip, exitCode: 0 }, ...(prRemarks ? { prRemarks } : {}),
+  });
+  const collect = (req, expected) => {
+    const pending = call(req);
+    assert.equal(pending.status, 2, pending.stdout + pending.stderr);
+    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+    admitRound(root, issue, 1, req);
+    const col = call({ ...req, collect: true });
+    assert.equal(col.status, expected, col.stdout + col.stderr);
+    return JSON.parse(fs.readFileSync(path.join(evidence, `${req.head}.json`), 'utf8')).receipt;
+  };
+
+  // 1. Initial clean head.
+  const h1 = commit('export const one = 1;\n');
+  setReview(bin, { findings: [] });
+  const r1 = collect(at(h1), 0);
+  assert.equal(r1.review.outcome, 'clean');
+
+  // 2. Post-clean CI fix closes CI, but leaves an ordinary P1 with danger: false (not-converged).
+  const h2 = commit('export const two = 2;\n');
+  const ciRemark = { id: 'ci:validate', source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: validate', body: 'validate: FAILURE', urgent: false, head: h1 };
+  setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'two', title: 'Ordinary P1 non-dangerous', weight: 'P1', danger: false })] });
+  const r2 = collect(at(h2, 1, [ciRemark]), 1);
+  assert.equal(r2.review.outcome, 'not-converged');
+  assert.equal(postCleanReason({ receipts: [r1, r2], base: r1.base, contractDigest: r1.review.contractDigest, record: r2.review.record }).reason, 'frozen');
+
+  // 3. Next 3 commits with no allowed reason are all refused (0 rounds, 0 LLM calls, Ship/verifyPreflight refuses).
+  const callsAfterR2 = reviewCalls(bin).length;
+  for (const label of ['c3', 'c4', 'c5']) {
+    const tip = commit(`export const ${label} = 1;\n`);
+    const refused = call(at(tip));
+    assert.equal(refused.status, 1, `${label} must be refused after clean`);
+    assert.match(refused.stdout, /clean head .* is final on this contract/);
+    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+    admitRound(root, issue, 1, at(tip));
+    const colRefused = call({ ...at(tip), collect: true });
+    assert.equal(colRefused.status, 1, `${label} collect:true must refuse`);
+    assert.match(colRefused.stdout, /clean head .* is final on this contract/);
+    await assert.rejects(verifyPreflight(at(tip), { head: tip, baseRefOid: r1.base }), /clean head .* is final on this contract/);
+  }
+  assert.equal(reviewCalls(bin).length, callsAfterR2, 'ordinary non-dangerous P1 after clean opens zero extra rounds');
+});
+
+test('freeze gap 2: green CI re-run on same SHA produces clean receipt and blocks next unrelated commit', async t => {
+  const { atomicJson } = await import('./runtime.mjs');
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-freeze-gap2-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'orchestrator'),
+    evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
+  for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
+  const ghState = path.join(scratch, 'gh-checks.json');
+  atomicJson(ghState, {});
+  const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
+  git('init', '-q', '-b', 'mono/mono-996');
+  git('add', '.gitignore');
+  git(...author, 'commit', '-q', '-m', 'base');
+  git('branch', 'review-base');
+  fs.mkdirSync(path.join(skills, 'references'), { recursive: true });
+  fs.copyFileSync('references/model-policy.md', path.join(skills, 'references/model-policy.md'));
+  installReviewClis(bin);
+  fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nif [ "$1" = -p ]; then echo fixture-start; else exec /bin/ps "$@"; fi\n', { mode: 0o700 });
+  fs.writeFileSync(path.join(bin, 'gh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const headArg = process.argv.slice(2).find(a => a.startsWith('head='));
+const head = headArg ? headArg.slice('head='.length) : '';
+const nodes = (JSON.parse(fs.readFileSync(${JSON.stringify(ghState)}, 'utf8')))[head] || [];
+console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: { contexts: { nodes, pageInfo: { hasNextPage: false, endCursor: null } } } } } } }));
+`, { mode: 0o700 });
+
+  const issue = 'MONO-996', pinsFile = path.join(root, `dispatch/${issue}-a1/pins.json`);
+  fs.mkdirSync(path.join(path.dirname(pinsFile), 'snapshot'), { recursive: true });
+  fs.writeFileSync(path.join(path.dirname(pinsFile), `snapshot/issue-${issue}.md`), '# MONO-996\nCI remark only counts while red.\n');
+  const pins = {
+    product: 'mono-agent-workflow', root, worktree: repo, skillsRoot: skills, baseRef: 'review-base',
+    evidenceRoot: evidence, risk: 'standard', critical: null, shipRepo: 'darkdepot/mono', shipBotMode: 'on-demand', shipBotChecks: [],
+    verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] }, workerWritableRoots: [repo],
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, 'workers.json'), {
+    [issue]: { issue, attempt: 1, stage: 'mono-deliver', worktree: repo, packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 6, pins: binding, pinsVersion: 0 },
+  });
+
+  const reqFile = path.join(scratch, 'request.json');
+  const call = value => { atomicJson(reqFile, value); return spawnSync(process.execPath, ['scripts/gate.mjs', 'preflight', '--request', reqFile], { env, encoding: 'utf8' }); };
+  const commit = text => { fs.appendFileSync(path.join(repo, 'input.mjs'), text); git('add', 'input.mjs'); git(...author, 'commit', '-q', '-m', text.trim()); return git('rev-parse', 'HEAD'); };
+  const at = (tip, n = 1, prRemarks = undefined) => ({
+    ...pins, head: tip, collect: false, collectionId: `preflight-collect:${tip}:${n}`, pins: binding,
+    workerVerification: { head: tip, exitCode: 0 }, ...(prRemarks ? { prRemarks } : {}),
+  });
+  const collect = (req, expected) => {
+    const pending = call(req);
+    assert.equal(pending.status, 2, pending.stdout + pending.stderr);
+    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+    admitRound(root, issue, 1, req);
+    const col = call({ ...req, collect: true });
+    assert.equal(col.status, expected, col.stdout + col.stderr);
+    return JSON.parse(fs.readFileSync(path.join(evidence, `${req.head}.json`), 'utf8')).receipt;
+  };
+  const checkRun = (tip, name, conclusion) => ({ __typename: 'CheckRun', name, status: 'COMPLETED', conclusion, checkSuite: { commit: { oid: tip }, app: { slug: 'github-actions' } } });
+
+  // 1. Initial clean head.
+  const h1 = commit('export const one = 1;\n');
+  setReview(bin, { findings: [] });
+  const r1 = collect(at(h1), 0);
+  assert.equal(r1.review.outcome, 'clean');
+
+  // 2. Red CI remark opens round 2 on h2 and leaves ci:validate open (not-converged).
+  const h2 = commit('export const two = 2;\n');
+  atomicJson(ghState, { [h2]: [checkRun(h2, 'validate', 'FAILURE')] });
+  const ciRemark = { id: 'ci:validate', source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: validate', body: 'validate: FAILURE', urgent: false, head: h1 };
+  setReview(bin, { findings: [reviewFinding('(pr)', { class: 'pr-remark', anchor: 'ci ci:validate', title: 'CI check failed: validate', weight: 'P2', danger: false })] });
+  const r2 = collect(at(h2, 1, [ciRemark]), 1);
+  assert.equal(r2.review.outcome, 'not-converged');
+
+  // 3. Same SHA h2 green CI re-run (without resending prRemarks): reuses r2 with 0 LLM calls and produces a clean receipt on h2.
+  atomicJson(ghState, { [h2]: [checkRun(h2, 'validate', 'SUCCESS')] });
+  const callsBeforeReuse = reviewCalls(bin).length;
+  const r2Clean = collect(at(h2, 2), 0);
+  assert.equal(r2Clean.review.outcome, 'clean');
+  assert.equal(r2Clean.review.reusedFrom, r2.runId);
+  assert.equal(reviewCalls(bin).length, callsBeforeReuse, 'same-SHA green CI re-run reuses r2 without new LLM calls');
+
+  // Also verify a not-converged same-SHA reuse that dropped CI while leaving an ordinary non-dangerous P1 stays frozen.
+  const { postCleanReason } = await import('./gate.mjs');
+  const r2NotConvergedReuse = {
+    ...r2Clean,
+    runId: 'reuse-not-converged',
+    review: { ...r2Clean.review, outcome: 'not-converged', record: { ...r2Clean.review.record, outcome: 'not-converged', findings: [reviewFinding('input.mjs', { anchor: 'two', title: 'Ordinary P1', weight: 'P1', danger: false })] } },
+  };
+  assert.equal(postCleanReason({ receipts: [r1, r2, r2NotConvergedReuse], base: r1.base, contractDigest: r1.review.contractDigest, record: r2.review.record }).reason, 'frozen');
+
+  // 4. Next unrelated commit h3 (whether unpushed, green CI, no prRemarks, or carrying stale ciRemark) is REFUSED; Ship refuses h3.
+  const h3 = commit('export const unrelated = 3;\n');
+  for (const [n, checks, remarks] of [
+    [1, {}, undefined],
+    [2, {}, [ciRemark]],
+    [3, { [h3]: [checkRun(h3, 'validate', 'SUCCESS')] }, undefined],
+    [4, { [h3]: [checkRun(h3, 'validate', 'SUCCESS')] }, [ciRemark]],
+    [5, { [h3]: [checkRun(h3, 'validate', 'SUCCESS')] }, [{ ...ciRemark, head: h2 }]],
+  ]) {
+    atomicJson(ghState, checks);
+    const req = at(h3, n, remarks);
+    const refused = call(req);
+    assert.equal(refused.status, 1, `h3 variant ${n} must be refused`);
+    assert.match(refused.stdout, new RegExp(`clean head ${h2} is final on this contract`));
+    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+    admitRound(root, issue, 1, req);
+    const colRefused = call({ ...req, collect: true });
+    assert.equal(colRefused.status, 1, `h3 variant ${n} collect:true must refuse`);
+    assert.match(colRefused.stdout, new RegExp(`clean head ${h2} is final on this contract`));
+    await assert.rejects(verifyPreflight(req, { head: h3, baseRefOid: r1.base, checks: checks[h3] ?? [] }), /clean head .* is final on this contract/);
+  }
+  assert.equal(reviewCalls(bin).length, callsBeforeReuse, 'stale CI remark after same-SHA clean re-run spends zero LLM calls');
+
+  // 5. A genuinely red CI check on a new head h4 STILL opens a narrow review round (delta reviewed, never workerFixed).
+  const h4 = commit('export const fixLint = 4;\n');
+  atomicJson(ghState, { [h4]: [checkRun(h4, 'lint', 'FAILURE')] });
+  setReview(bin, { findings: [] });
+  const lintRemark = { id: 'ci:lint', source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: lint', body: 'lint: FAILURE', urgent: false, head: h2 };
+  const r4 = collect(at(h4, 1, [lintRemark]), 0);
+  assert.equal(r4.review.outcome, 'clean');
+  assert.equal(r4.review.spent, true);
+  assert.ok(reviewCalls(bin).length > callsBeforeReuse, 'genuinely red CI opens a real review round');
 });
