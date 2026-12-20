@@ -153,7 +153,7 @@ function defaultGh(args, env = process.env) {
 
 export function readGithubReleases(githubRepo, { gh = defaultGh, env = process.env } = {}) {
   let raw;
-  try { raw = gh(["api", "--paginate", "--slurp", `repos/${githubRepo}/releases`], env); }
+  try { raw = gh(["api", "--paginate", "--slurp", `repos/${githubRepo}/releases?per_page=100`], env); }
   catch (error) { throw new Error(`не удалось прочитать список выпусков ${githubRepo}: ${error.stderr?.trim() || error.message}`); }
   let parsed;
   try { parsed = JSON.parse(String(raw ?? "").trim() || "null"); }

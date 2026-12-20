@@ -220,6 +220,9 @@ function mergeRemarkRefusal(prData, request, binding, entry, bots) {
   return open.length ? `new remarks after Ship: ${open.map(remark => remark.id ?? 'unknown id').join(', ')}; use pr-publications.mjs reply (dangerous: resume.mjs with «Изменение задачи», gate.mjs preflight and ship, then reply fixed)` : null;
 }
 
+const POLL_BACKOFF_MS = [2_000, 5_000, 10_000, 20_000];
+const pollDelay = attempt => POLL_BACKOFF_MS[Math.min(attempt, POLL_BACKOFF_MS.length - 1)];
+
 // An interrupted action is never replayed merely because its result is absent.
 // The adapter must positively establish non-execution; unknown waits then stops.
 export async function performIntent({ state, key, action, target, persist, observe, execute, withExecution = run => run(), now, sleep, deadline }) {
@@ -227,12 +230,12 @@ export async function performIntent({ state, key, action, target, persist, obser
   if (intent?.result) return intent.result;
   if (intent) {
     need(intent.action === action && intent.target === target, 'intent target changed');
-    while (true) {
+    for (let attempt = 0; ; attempt++) {
       const fact = await observe(intent);
       if (fact.state === 'occurred') { intent.result = fact.value; persist(); return intent.result; }
       if (fact.state === 'not-executed' && !intent.replayed) break;
       need(now() < deadline, `${action} did not confirm${intent.error ? ` (${intent.error})` : ''}; Stop without repeating`);
-      await sleep(Math.min(20_000, deadline - now()));
+      await sleep(Math.min(pollDelay(attempt), deadline - now()));
     }
   }
   let issued = false;
@@ -248,7 +251,7 @@ export async function performIntent({ state, key, action, target, persist, obser
     if (!issued) throw error;
     intent.error = error.message; persist();
   }
-  while (true) {
+  for (let attempt = 0; ; attempt++) {
     const fact = await observe(intent);
     if (fact.state === 'occurred') { intent.result = fact.value; persist(); return intent.result; }
     if (intent.error && fact.state === 'not-executed') {
@@ -256,7 +259,7 @@ export async function performIntent({ state, key, action, target, persist, obser
       need(false, `${action} did not confirm (${intent.error}); Stop without repeating`);
     }
     need(now() < deadline, `${action} did not confirm${intent.error ? ` (${intent.error})` : ''}; Stop without repeating`);
-    await sleep(Math.min(20_000, deadline - now()));
+    await sleep(Math.min(pollDelay(attempt), deadline - now()));
   }
 }
 
@@ -742,7 +745,7 @@ export async function runDeploy(command, request, clock = {}) {
         try { await retry(pendingRepeat.at + 600_000); }
         catch (error) { return actionFailure(error); }
       }
-      while (true) {
+      for (let attempt = 0; ; attempt++) {
         let d;
         try { d = repair ? deploymentFor(target) : domain(target); }
         catch (error) { target.unread = error.message; persist(); return { state: 'unverified', outcome: 'выкатили, не проверено', versionProven: false }; }
@@ -769,7 +772,7 @@ export async function runDeploy(command, request, clock = {}) {
           }
           return stopped('deployment not confirmed before deadline', target);
         }
-        await sleep(Math.min(20_000, deadline - now()));
+        await sleep(Math.min(pollDelay(attempt), deadline - now()));
       }
     }
     if (command === 'check') {
@@ -1158,11 +1161,12 @@ export async function runDeploy(command, request, clock = {}) {
       return { state: 'closed', ...result };
     }
   });
-  // Merge waits ≤8 min for the main check outside deploy.lock; a pause plus a bounded guard read (≤40 s) must fit.
-  // The main check takes about two minutes, so a short pause shows its result without a dead wait.
+  // Merge waits ≤4 min for the main check outside deploy.lock; a pause plus a bounded guard read (≤40 s) must fit.
+  // The main check finishes in about a minute, so poll every 3 s for the first 90 s and 5 s after that.
   let landing = command === 'merge' ? result.landing : null, waited = false;
-  while (landing?.code === 2 && now() + 45_000 <= started + 480_000) {
-    await sleep(5_000); waited = true; landing = await landingCheck({ root: request.root, repo: request.repo, sha: result.merge, config: request.config });
+  while (landing?.code === 2 && now() + 45_000 <= started + 240_000) {
+    const pause = now() - started < 90_000 ? 3_000 : 5_000;
+    await sleep(pause); waited = true; landing = await landingCheck({ root: request.root, repo: request.repo, sha: result.merge, config: request.config });
   }
   if (waited) landing = await withLock(lock, () => { // Only the result write retakes the lock; a newer persisted result wins.
     const run = readJson(runFile), logged = phase(run);
