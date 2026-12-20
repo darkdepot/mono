@@ -3,6 +3,8 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { parseDocument, extractSnapshot } from "./snapshot.mjs";
+import { CONFIG_FILE, deliveryConfig } from "../settings.mjs";
+import { unfinishedCiPinnedAttempts } from "./command-state.mjs";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 function* walk(node) { yield node; for (const child of node.children ?? []) yield* walk(child); }
@@ -79,6 +81,32 @@ export function preapplyMandate(config) {
   try { url = new URL(mandate); } catch { throw new Error("orchestration.preapply.mandate must be a comment URL"); }
   if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || /\s/u.test(mandate)) throw new Error("orchestration.preapply.mandate must be a comment URL");
   return mandate;
+}
+
+// MONO-883 (U6, U15): pre-applied .agents/mono-workflow.config.json bytes must satisfy delivery rules and cannot
+// disable releaseVerification while ciVerification is enabled (in the new bytes or on BASE) or while unfinished
+// attempts in root carry a ciVerification pin.
+export function validatePreapplyDelivery(manifest, { baseConfig = {}, root = null, packRoot } = {}) {
+  if (!manifest?.entries?.length) return;
+  const entry = manifest.entries.find(item => item.path === CONFIG_FILE);
+  if (!entry) return;
+  let nextConfig;
+  try { nextConfig = JSON.parse(entry.bytes); }
+  catch (error) { throw new Error(`preapply ${CONFIG_FILE} is not valid JSON: ${error.message}`); }
+  if (!nextConfig || typeof nextConfig !== "object" || Array.isArray(nextConfig)) {
+    throw new Error(`preapply ${CONFIG_FILE} must be a JSON object`);
+  }
+  const nextDelivery = deliveryConfig(nextConfig, packRoot);
+  if (nextDelivery.releaseVerification) return;
+  const baseDelivery = deliveryConfig(baseConfig ?? {}, packRoot);
+  if (baseDelivery.ciVerification) {
+    throw new Error("preapply: нельзя выключать orchestration.delivery.releaseVerification при включённом ciVerification на BASE");
+  }
+  const activeCi = unfinishedCiPinnedAttempts(root);
+  if (activeCi.length) {
+    const names = activeCi.map(item => `${item.issue}${item.attempt ? ` a${item.attempt}` : ""}`).join(", ");
+    throw new Error(`preapply: нельзя выключать orchestration.delivery.releaseVerification, пока есть незавершённые попытки с пином CI (${names})`);
+  }
 }
 
 export function applyPreapply(worktree, issue, manifest, base) {

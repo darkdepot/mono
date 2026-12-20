@@ -6,6 +6,7 @@ import { atomicJson, canonical, isMain, readJson, withLock } from "./runtime.mjs
 import { dispatchVerification, readBaseConfig } from "./settings.mjs";
 import { runHostVerification } from "./gate.mjs";
 import { directoryEntries, recoverHostRun, settleHostRun } from "./review-rounds.mjs";
+import { unfinishedCiPinnedAttempts } from "./orchestrator/command-state.mjs";
 
 export const RELEASE_VERIFICATION_CONTEXT = "mono/release-verification";
 export const RELEASE_VERIFICATION_DIR = "landing/release-verification";
@@ -191,15 +192,26 @@ function readReleaseFlag(repo, commit, label) {
   if (value !== undefined && typeof value !== "boolean") {
     throw new Error(`неверное значение orchestration.delivery.releaseVerification на ${label}`);
   }
-  return { enabled: value === true, config };
+  const ci = config?.orchestration?.delivery?.ciVerification;
+  return { enabled: value === true, ciEnabled: ci !== undefined && ci !== null, config };
 }
 
-export function releaseVerificationRequired({ repo, tag, commit, githubRepo, gh = defaultGh, env = process.env, allowLocalWithoutGithub = false }) {
+export function releaseVerificationRequired({ repo, tag, commit, root = null, githubRepo, gh = defaultGh, env = process.env, allowLocalWithoutGithub = false }) {
   if (!TAG_PATTERN.test(tag ?? "")) throw new Error(`release tag v<VERSION> required: ${tag}`);
   const sha = resolveCommit(repo, commit ?? `refs/tags/${tag}`, env);
-  const { enabled: tagEnabled, config: tagConfig } = readReleaseFlag(repo, sha, tag);
+  const { enabled: tagEnabled, ciEnabled: tagCiEnabled, config: tagConfig } = readReleaseFlag(repo, sha, tag);
   if (tagEnabled) {
     return { required: true, reason: `releaseVerification включена на ${tag}`, tagConfig, previous: null };
+  }
+  if (tagCiEnabled) {
+    return { required: true, reason: `ciVerification включена на ${tag}: проверка выпуска остаётся обязательной`, tagConfig, previous: null };
+  }
+  if (root) {
+    const activeCi = unfinishedCiPinnedAttempts(root);
+    if (activeCi.length) {
+      const names = activeCi.map(item => `${item.issue}${item.attempt ? ` a${item.attempt}` : ""}`).join(", ");
+      return { required: true, reason: `есть незавершённые попытки с пином CI (${names}): проверка выпуска остаётся обязательной`, tagConfig, previous: null };
+    }
   }
   const ghRepo = parseGithubRepo(repo, { env, githubRepo });
   if (!ghRepo) {
@@ -212,7 +224,8 @@ export function releaseVerificationRequired({ repo, tag, commit, githubRepo, gh 
       for (const candidate of tags) {
         if (compareSemver(candidate, tag) >= 0 || compareSemver(candidate, tag) === null) continue;
         const candidateSha = resolveCommit(repo, `refs/tags/${candidate}`, env);
-        if (readReleaseFlag(repo, candidateSha, candidate).enabled) {
+        const flag = readReleaseFlag(repo, candidateSha, candidate);
+        if (flag.enabled || flag.ciEnabled) {
           throw new Error(`проверка выпуска была включена на теге ${candidate}, но GitHub-репозиторий для чтения списка выпусков не определён`);
         }
       }
@@ -222,8 +235,8 @@ export function releaseVerificationRequired({ repo, tag, commit, githubRepo, gh 
   }
   const prev = previousRelease(repo, tag, ghRepo, { gh, env });
   if (prev) {
-    const { enabled: prevEnabled } = readReleaseFlag(repo, prev.commit, prev.tag);
-    if (prevEnabled) {
+    const prevFlag = readReleaseFlag(repo, prev.commit, prev.tag);
+    if (prevFlag.enabled || prevFlag.ciEnabled) {
       return { required: true, reason: `releaseVerification была включена на предыдущем выпуске ${prev.tag}`, tagConfig, previous: prev };
     }
   }
@@ -339,6 +352,7 @@ function checkReleaseVersionAtCommit(repo, sha, tag, env) {
 }
 
 export function publishPackRelease({ root, repo, tag, commit = "HEAD", githubRepo, context = RELEASE_VERIFICATION_CONTEXT, push = true, gh = defaultGh, env = process.env }) {
+  if (!path.isAbsolute(root ?? "")) throw new Error("absolute --root required");
   if (!path.isAbsolute(repo ?? "")) throw new Error("absolute --repo required");
   if (!TAG_PATTERN.test(tag ?? "")) throw new Error(`release tag v<VERSION> required: ${tag}`);
   const sha = resolveCommit(repo, commit, env);
@@ -351,10 +365,11 @@ export function publishPackRelease({ root, repo, tag, commit = "HEAD", githubRep
   }
   const ghRepo = parseGithubRepo(repo, { env, githubRepo });
   if (!ghRepo) throw new Error("не удалось определить GitHub-репозиторий для публикации выпуска");
-  const req = releaseVerificationRequired({ repo, tag, commit: sha, githubRepo: ghRepo, gh, env });
+  const req = releaseVerificationRequired({ repo, tag, commit: sha, root: root ?? null, githubRepo: ghRepo, gh, env });
   let status = null;
   if (req.required) {
-    readAndValidateReleaseRecord({ root, repo, commit: sha, env });
+    try { readAndValidateReleaseRecord({ root, repo, commit: sha, env }); }
+    catch (error) { throw new Error(`${error.message} (${req.reason})`); }
     status = writeCommitVerificationStatus(ghRepo, sha, {
       state: "success", context, description: `Host release verification passed for tree ${tree.slice(0, 12)}`, gh, env,
     });
@@ -366,10 +381,10 @@ export function publishPackRelease({ root, repo, tag, commit = "HEAD", githubRep
   return { ok: true, tag, commit: sha, tree, required: req.required, reason: req.reason, statusPosted: req.required, status, pushed: push };
 }
 
-export function checkReleaseStatus({ repo, tag, githubRepo, context = RELEASE_VERIFICATION_CONTEXT, gh = defaultGh, env = process.env }) {
+export function checkReleaseStatus({ repo, tag, root = null, githubRepo, context = RELEASE_VERIFICATION_CONTEXT, gh = defaultGh, env = process.env }) {
   if (!TAG_PATTERN.test(tag ?? "")) throw new Error(`release tag v<VERSION> required: ${tag}`);
   const sha = resolveCommit(repo, `refs/tags/${tag}`, env);
-  const req = releaseVerificationRequired({ repo, tag, commit: sha, githubRepo, gh, env });
+  const req = releaseVerificationRequired({ repo, tag, commit: sha, root, githubRepo, gh, env });
   if (!req.required) {
     return { ok: true, skipped: true, required: false, tag, commit: sha, reason: req.reason };
   }
@@ -377,7 +392,7 @@ export function checkReleaseStatus({ repo, tag, githubRepo, context = RELEASE_VE
   if (!ghRepo) throw new Error("не удалось определить GitHub-репозиторий для проверки статуса выпуска");
   const status = readCommitVerificationStatus(ghRepo, sha, { context, gh, env });
   if (!status.ok) {
-    throw new Error(`отсутствует зелёный статус ${context} у коммита ${sha} (${tag}): ${status.state ?? "нет статуса"}`);
+    throw new Error(`отсутствует зелёный статус ${context} у коммита ${sha} (${tag}): ${status.state ?? "нет статуса"} (${req.reason})`);
   }
   return { ok: true, skipped: false, required: true, tag, commit: sha, reason: req.reason, status: status.entry };
 }

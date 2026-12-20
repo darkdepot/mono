@@ -133,7 +133,8 @@
     "stallSec": 120,
     "ackWaitSec": 420,
     "hostVerification": false,
-    "releaseVerification": false
+    "releaseVerification": false,
+    "ciVerification": null
   },
   "tools": [
     { "name": "linear" }, { "name": "context7" }, { "name": "exa" },

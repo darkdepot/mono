@@ -2,6 +2,26 @@ const object = value => value && typeof value === 'object' && !Array.isArray(val
 const text = value => typeof value === 'string' && value.trim() && !/[\r\n\0]/.test(value);
 const need = (ok, message) => { if (!ok) throw new Error(`deploy: ${message}`); };
 
+export const RELEASE_STEP_KINDS = Object.freeze(['pack', 'local']);
+export const NON_RELEASING_KINDS = Object.freeze(['none']);
+
+export function ciVerificationTargetRefusal(deploy) {
+  if (deploy === undefined || deploy === null) {
+    return 'orchestration.delivery.ciVerification требует deploy.targets с хотя бы одной выпускающей целью через шаг Mono (pack или local)';
+  }
+  validateDeployConfig(deploy);
+  const disallowed = [...new Set(deploy.targets
+    .map(target => target.kind)
+    .filter(kind => !RELEASE_STEP_KINDS.includes(kind) && !NON_RELEASING_KINDS.includes(kind)))];
+  if (disallowed.length) {
+    return `orchestration.delivery.ciVerification недоступна при цели, выходящей при вливании (${disallowed.join(', ')}): все выпускающие цели должны выходить через шаг Mono (pack или local)`;
+  }
+  if (!deploy.targets.some(target => RELEASE_STEP_KINDS.includes(target.kind))) {
+    return 'orchestration.delivery.ciVerification требует хотя бы одну выпускающую цель через шаг Mono (pack или local); одних целей none недостаточно';
+  }
+  return null;
+}
+
 export function validateDeployConfig(deploy) {
   need(object(deploy) && Object.keys(deploy).every(key => key === 'targets'), 'expected {targets}, unknown field');
   need(Array.isArray(deploy.targets) && deploy.targets.length, 'targets must be nonempty');

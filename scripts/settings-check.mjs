@@ -22,7 +22,7 @@ import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETT
 import { greptileBranchOffer, readGreptileConfig } from './greptile-settings.mjs';
 import { claudeProfiles, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
 import { agyPlaceDir } from './pack-catalog.mjs';
-import { attemptState } from './orchestrator/command-state.mjs';
+import { attemptState, unfinishedCiPinnedAttempts } from './orchestrator/command-state.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { validateConfig } from './project-config.mjs';
 import { ROLE_LABELS } from './settings-show.mjs';
@@ -630,8 +630,18 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   }
   result.text = render(result, repo, root);
   const config = { ...merged, orchestration: input.main.orchestration };
-  try { deliveryConfig(config, packRoot); }
-  catch (error) { result.errors.push(error.message); }
+  try {
+    const delivery = deliveryConfig(config, packRoot);
+    if (!delivery.releaseVerification) {
+      const productSlug = productId(input.main);
+      const registryRoot = root ?? (productSlug ? path.join(stateRoot(env), 'orchestrator', productSlug) : null);
+      const activeCi = registryRoot ? unfinishedCiPinnedAttempts(registryRoot, { attemptState: host?.attemptState }) : [];
+      if (activeCi.length) {
+        const names = activeCi.map(item => `${item.issue}${item.attempt ? ` a${item.attempt}` : ''}`).join(', ');
+        result.errors.push(`нельзя выключать orchestration.delivery.releaseVerification, пока есть незавершённые попытки с пином CI (${names})`);
+      }
+    }
+  } catch (error) { result.errors.push(error.message); }
   let workers = [];
   try { workers = workerAssignments(config, packRoot); }
   catch (error) { result.errors.push(error.message); }
@@ -720,6 +730,22 @@ export async function settingsChoose({ repo, values, unless, packRoot = OWN_ROOT
         }
       }
       const targetBefore = file === input.mainFile ? input.main : input.choices ?? {};
+      if (Object.keys(values).some(key => key === 'orchestration' || key.startsWith('orchestration.delivery') || key === 'deploy' || key.startsWith('deploy.'))) {
+        let nextDelivery;
+        try { nextDelivery = deliveryConfig(after, packRoot); }
+        catch (error) { throw choiceRefusal(error.message); }
+        if (!nextDelivery.releaseVerification) {
+          const productSlug = productId(after) ?? productId(input.main);
+          const registryRoot = root ?? (productSlug ? path.join(stateRoot(env), 'orchestrator', productSlug) : null);
+          let activeCi = [];
+          try { activeCi = registryRoot ? unfinishedCiPinnedAttempts(registryRoot, { attemptState: host?.attemptState }) : []; }
+          catch (error) { throw choiceRefusal(error.message); }
+          if (activeCi.length) {
+            const names = activeCi.map(item => `${item.issue}${item.attempt ? ` a${item.attempt}` : ''}`).join(', ');
+            throw choiceRefusal(`нельзя выключать orchestration.delivery.releaseVerification, пока есть незавершённые попытки с пином CI (${names})`);
+          }
+        }
+      }
       checkStageReaders(targetBefore, current, { ...options, config: input.main });
       return () => { writeFileAtomic(file, current); return { file, warnings }; };
     });

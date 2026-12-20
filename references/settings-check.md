@@ -123,3 +123,20 @@ until the release that supports all three.
   and preserves its other keys. The answering session commits the settings
   through an ordinary product PR. Both files take effect from the default
   branch when the PR merges.
+
+## CI verification boundary
+
+`orchestration.delivery.ciVerification` (`{ "check": "<name>", "waitSec": <seconds> }`,
+default `null`) lets review rounds read full verification from CI on the exact head
+instead of running full verification on the host. The settings check accepts it only
+when `orchestration.delivery.releaseVerification` is `true` and every releasing target
+in `deploy.targets` goes through a Mono release step (`pack` or `local`, optionally
+alongside `none`, with at least one `pack` or `local` target); merge-released targets
+such as `vercel` and `none`-only target lists are refused with a reason.
+
+Each attempt pins `ciVerification` from BASE at dispatch; turning it off applies only
+to new attempts while in-flight attempts finish under their pin. Turning off
+`orchestration.delivery.releaseVerification` is refused by the settings check and by
+`dispatch.mjs --preapply` while `ciVerification` is enabled or any unfinished attempt
+in the product registry carries a `ciVerification` pin; `pack-release.mjs` and
+`pack-install.mjs` keep treating release verification as enabled and report the reason.

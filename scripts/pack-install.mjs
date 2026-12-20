@@ -104,15 +104,19 @@ function withInstallerSettings(options, installLock, check) {
 
 function checkPackReleaseVerification(options, expected, overrides = {}) {
   const req = releaseVerificationRequired({
-    repo: options.repo, tag: expected.tag, commit: expected.sha,
+    repo: options.repo, tag: expected.tag, commit: expected.sha, root: options.root,
     githubRepo: options.githubRepo, gh: overrides.gh, env: options.env, allowLocalWithoutGithub: true,
   });
   if (!req.required) return;
-  readAndValidateReleaseRecord({ root: options.root, repo: options.repo, commit: expected.sha, env: options.env });
+  try {
+    readAndValidateReleaseRecord({ root: options.root, repo: options.repo, commit: expected.sha, env: options.env });
+  } catch (error) {
+    throw new Error(`${error.message} (${req.reason})`);
+  }
   const ghRepo = parseGithubRepo(options.repo, { env: options.env, githubRepo: options.githubRepo });
-  if (!ghRepo) throw new Error('не удалось определить GitHub-репозиторий для проверки статуса выпуска');
+  if (!ghRepo) throw new Error(`не удалось определить GitHub-репозиторий для проверки статуса выпуска (${req.reason})`);
   const status = readCommitVerificationStatus(ghRepo, expected.sha, { gh: overrides.gh, env: options.env });
-  if (!status.ok) throw new Error(`отсутствует зелёный статус mono/release-verification у коммита ${expected.sha} (${expected.tag}): ${status.state ?? 'нет статуса'}`);
+  if (!status.ok) throw new Error(`отсутствует зелёный статус mono/release-verification у коммита ${expected.sha} (${expected.tag}): ${status.state ?? 'нет статуса'} (${req.reason})`);
 }
 
 function withPackAdmission(options, expected, before, inspections, installLock, action, overrides = {}) {

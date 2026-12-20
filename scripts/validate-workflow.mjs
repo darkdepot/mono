@@ -6832,7 +6832,7 @@ const MACHINE_TOKENS = new Set([
   // MONO-422: installer command/flags; installation behavior lives in its CLI fixtures.
   "scripts/pack-install.mjs", "scripts/pack-install.test.mjs", "--tag", "--profile", "--remove-place", "--watcher-config", "--breaking", "--wave",
   // MONO-881: pack release verification setting, script, status context and record path.
-  "releaseVerification", "\"releaseVerification\": false", "scripts/pack-release.mjs", "scripts/pack-release.test.mjs", "mono/release-verification", "landing/release-verification/<tree>.json",
+  "releaseVerification", "\"releaseVerification\": false", "\"ciVerification\": null", "orchestration.delivery.ciVerification", "scripts/pack-release.mjs", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "mono/release-verification", "landing/release-verification/<tree>.json",
   ...Object.values(ISSUE_STEP_INPUTS).flat(),
   ...Object.values(ISSUE_STEP_COMMANDS).flat(),
   ...Object.entries(ISSUE_DECISION_STEPS).flatMap(([lane, names]) => names.map(name => `issue-${lane}:${name}`)),
@@ -7441,7 +7441,7 @@ function validateSettingsCheckEntries() {
   const modes = packDefaults().greptileModes;
   if (!Array.isArray(modes) || modes.length !== GREPTILE_MODES.length || !GREPTILE_MODES.every(mode => modes.includes(mode)))
     fail("scripts/settings-defaults.json: greptileModes must advertise every supported mode");
-  for (const token of ["orchestration.ship.greptile", "--greptile", "--branch-consent", "autoReview: []"])
+  for (const token of ["orchestration.ship.greptile", "--greptile", "--branch-consent", "autoReview: []", "orchestration.delivery.ciVerification"])
     assertIncludes("references/settings-check.md", token);
   assertIncludes("scripts/verify.mjs", "scripts/settings-check.test.mjs");
   for (const skill of ["orchestrate", "idea", "research", "discovery", "design", "tech-evaluation", "handoff", "issue"])
@@ -7457,7 +7457,9 @@ function validateLandingSurface() {
   assertIncludes("skills/deploy/references/local.md", "releaseVerification");
   assertIncludes("scripts/verify.mjs", "scripts/pack-install.test.mjs");
   assertIncludes("scripts/verify.mjs", "scripts/pack-release.test.mjs");
+  assertIncludes("scripts/verify.mjs", "scripts/ci-verification-pin.test.mjs");
   assertIncludes("scripts/settings-defaults.json", "\"releaseVerification\": false");
+  assertIncludes("scripts/settings-defaults.json", "\"ciVerification\": null");
   for (const file of ["references/worker-contract.md", "skills/implement/SKILL.md", "skills/preflight/SKILL.md", "skills/ship/SKILL.md"]) {
     const target = file.startsWith("references/") ? "landing.md" : "references/landing.md";
     requireMachineToken(target);

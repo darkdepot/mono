@@ -1854,8 +1854,10 @@ running sessions to load new rules. Exact commands and allowed service files:
 For Workbench the [full installer](references/install.md#mono-in-linear-workbench)
 `scripts/pack-install.mjs` handles holders, pauses and rollback. Run it even
 if the plugin caches already match. Admission alone cannot close the release.
-When `orchestration.delivery.releaseVerification` is `true` on the release commit
-or on the previous published release (highest semver version below the tag with
+When `orchestration.delivery.releaseVerification` is `true` on the release commit,
+`orchestration.delivery.ciVerification` is enabled on the release commit, any
+unfinished attempt in `workers.json` carries a `ciVerification` pin, or release
+verification was enabled on the previous published release (highest semver version below the tag with
 `draft: false`), pack releases go through `scripts/pack-release.mjs` (`verify`
 runs `orchestration.dispatch.verification` from the release commit via
 `runHostVerification`/`settleHostRun` and writes `landing/release-verification/<tree>.json`
@@ -2279,7 +2281,7 @@ recipe on the host, stops its process group, verifies that the Codex turn's
 commands finished and settles the certificate. Saving
 GPT QA or starting it for web and mobile reports that those modes are unreleased.
 
-Optional `orchestration.preapply.mandate` names the owner comment URL; absent/empty means no pre-application mandate.
+Optional `orchestration.preapply.mandate` names the owner comment URL; absent/empty means no pre-application mandate. Pre-applied `.agents/mono-workflow.config.json` bytes are validated against delivery rules (`orchestration.delivery.ciVerification` requires `releaseVerification: true` and Mono release-step targets `pack`/`local`, refusing `vercel` and `none`-only lists) and refused when they disable `releaseVerification` while `ciVerification` is enabled on BASE or any unfinished attempt in `workers.json` carries a `ciVerification` pin. Dispatch pins `ciVerification` from BASE per attempt, so turning CI off applies only to new attempts.
 
 Product repositories keep only `.agents/mono-workflow.config.json` for Mono. Do not vendor skill bodies, wrappers, locks, local workflow checkers, hooks or updater CI there.
 
