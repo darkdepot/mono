@@ -4,9 +4,14 @@ on:
   push:
     branches: [main]
     paths:
-      - 'scripts/**'
-      - 'templates/**/*.mjs'
-      - '.claude/**/*.mjs'
+      - '**/*.js'
+      - '**/*.mjs'
+      - '**/*.cjs'
+      - '**/*.ts'
+      - '**/*.mts'
+      - '**/*.cts'
+      - '**/*.jsx'
+      - '**/*.tsx'
       - '.github/workflows/**'
       - '.github/actions/**'
       - '.github/codeql/**'
@@ -14,12 +19,18 @@ on:
       - '!**/*.fixtures.mjs'
       - '!scripts/fixtures/**'
       - '!scripts/test-fixtures/**'
+      - '!evals/**'
   pull_request:
     branches: [main]
     paths:
-      - 'scripts/**'
-      - 'templates/**/*.mjs'
-      - '.claude/**/*.mjs'
+      - '**/*.js'
+      - '**/*.mjs'
+      - '**/*.cjs'
+      - '**/*.ts'
+      - '**/*.mts'
+      - '**/*.cts'
+      - '**/*.jsx'
+      - '**/*.tsx'
       - '.github/workflows/**'
       - '.github/actions/**'
       - '.github/codeql/**'
@@ -27,6 +38,7 @@ on:
       - '!**/*.fixtures.mjs'
       - '!scripts/fixtures/**'
       - '!scripts/test-fixtures/**'
+      - '!evals/**'
   schedule:
     - cron: '23 4 * * 1'
   workflow_dispatch:
@@ -69,7 +81,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PUSH_BEFORE: ${{ github.event.before }}
           TARGET_LANGUAGE: ${{ matrix.language }}
-          DRY_RUN: "true"
+          DRY_RUN: ${{ inputs.dry_run || false }}
         shell: bash
         run: |
           node - <<'EOF'
@@ -131,7 +143,7 @@ jobs:
                   if ((commit.files || []).length >= 300) truncated = true;
                 }
                 if (files.length > 0 && !truncated) {
-                  const isIgnored = (p) => /(?:^|\/)(?:fixtures|test-fixtures)\/|\.(?:test|fixtures)\.mjs$|^evals\//.test(p);
+                  const isIgnored = (p) => /^(?:scripts\/(?:fixtures|test-fixtures)|evals)\/|\.(?:test|fixtures)\.mjs$/.test(p);
                   if (target === "actions") {
                     shouldRun = files.some((p) => p.startsWith(".github/workflows/") || p.startsWith(".github/actions/") || p.startsWith(".github/codeql/"));
                   } else {

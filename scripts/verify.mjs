@@ -118,7 +118,7 @@ const whitespaceArgs = whitespaceCheckArgs();
 // stays strictly inside docs/, changelog.d/, plans/ or SECURITY.md uses the
 // docs-only plan. Any other file, rename from outside, missing ref or git error
 // runs the full suite. Push-to-main and local runs never pass --pr-scope.
-const DOCS_ONLY_PATH = /^(?:docs\/|changelog\.d\/|plans\/|SECURITY\.md$)/;
+const DOCS_ONLY_PATH = /^(?:docs\/(?:.+\.md|sources\.lock\.json)|changelog\.d\/[^/]+\.md|plans\/.+\.md|SECURITY\.md)$/;
 const DOCS_ONLY_STEPS = new Set([
   "whitespace", "lint-artifacts", "docs-check", "docs-check-test",
   "prose-check", "wiki-sync", "read-budget", "release-notes", "verify-plan",
@@ -163,7 +163,7 @@ function sessionAuditTestSteps() {
   files.forEach((name, index) => groups[index % 2].push(path.posix.join(dir, name)));
   return groups.map((group, index) => ({
     id: `session-audit-${index + 1}`,
-    weight: index === 0 ? 13 : 15,
+    weight: index === 0 ? 14 : 18,
     label: `${label} [${index + 1}/2]`,
     cmd: "node",
     cmdArgs: ["--test", ...group],
@@ -203,7 +203,7 @@ const steps = [
   { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs"] },
   { id: "prose-check", weight: 1, label: "node --test prose check", cmd: "node", cmdArgs: ["--test", "scripts/prose-check.test.mjs"] },
   { id: "settings", weight: 23, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/design-tool.test.mjs", "scripts/codex-review-tools.test.mjs"] },
-  { id: "agent-launch", weight: [4, 7, 47, 5, 35, 27, 28, 13, 10, 10, 5, 13, 8, 9, 7, 12, 2, 3, 4, 17, 9, 8, 26, 8, 13], shards: 25, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
+  { id: "agent-launch", weight: [8, 7, 10, 46, 10, 50, 26, 25, 18, 6, 11, 5, 11, 13, 8, 8, 10, 4, 5, 8, 16, 9, 10, 19, 9], shards: 25, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
   { id: "idea-gates", weight: [8, 12, 13], shards: 3, label: "node --test idea gate fixtures", cmd: "node", cmdArgs: ["--test", "scripts/idea-gate.test.mjs", "scripts/idea-record.test.mjs", "scripts/research-gate.test.mjs", "scripts/tech-gate.test.mjs", "scripts/initiative-gate.test.mjs", "scripts/route-gate.test.mjs", "scripts/design-gate.test.mjs", "scripts/polish-gate.test.mjs"] },
   { id: "watcher-launch", weight: [12, 21, 6, 9, 9], shards: 5, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
   // Run the installed command scenarios immediately. In the delivery group
@@ -248,7 +248,7 @@ const units = steps.flatMap((step) => step.shards === undefined
 // leave one of the three outer queues free there. The plan never depends on the
 // CPU count of the calculating host.
 const PLAN_QUEUES = 3;
-const busy = new Set(["orchestrator-commands-4", "agent-launch-3", "orchestrator-commands-9", "validate-workflow-5", "validate-workflow-2", "validate-workflow-1", "delivery-runtime-2"]);
+const busy = new Set(["agent-launch-6", "agent-launch-4", "orchestrator-commands-4", "orchestrator-commands-9", "validate-workflow-5", "validate-workflow-2", "validate-workflow-1", "delivery-runtime-2"]);
 // Several files run concurrently inside one Node test step. When two runners
 // could both start it immediately, prefer the one launching fewer such groups.
 const nested = new Set(["delivery-runtime", "code-review", "skills", "session-audit", "session-audit-1", "session-audit-2", "idea-gates", "settings", "qa"]);

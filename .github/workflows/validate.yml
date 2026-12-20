@@ -16,17 +16,17 @@ concurrency:
 # scripts/verify.mjs splits its checks between MACHINES parts; the matrix and
 # the part names below list the same count.
 env:
-  MACHINES: 20
+  MACHINES: 24
 
 jobs:
   part:
-    name: verify ${{ matrix.machine }}/20
+    name: verify ${{ matrix.machine }}/24
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
     steps:
       # The cold start of the cached Node binary and Git fetch are independent.
       # Keep the probe in runner temp, outside the checkout, and join it below.

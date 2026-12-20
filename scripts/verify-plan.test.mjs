@@ -88,20 +88,20 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
   const { run } = fixture(t);
   const whole = listPlan(run, 1);
   assert.ok(whole.units.length > 20, "the plan lists the checks");
-  const splits = new Map([3, 4, 6, 12, 16, 20, 40].map((machines) => [machines, listPlan(run, machines)]));
+  const splits = new Map([3, 4, 6, 12, 16, 20, 24, 40].map((machines) => [machines, listPlan(run, machines)]));
   for (const [machines, split] of splits) {
     assert.deepEqual(split.units.map((unit) => unit.id).sort(), whole.units.map((unit) => unit.id).sort());
     assert.ok(split.units.every((unit) => Number.isInteger(unit.machine) && unit.machine >= 1 && unit.machine <= machines));
   }
   assert.equal(listPlan(run, 6).digest, splits.get(6).digest, "same code and count give the same plan");
   assert.notEqual(splits.get(3).digest, splits.get(4).digest);
-  const ci = splits.get(20);
+  const ci = splits.get(24);
   const claude = ci.units.filter(unit => unit.step === "claude-worker");
   assert.deepEqual(claude.map(unit => unit.shard).sort(), ["1/4", "2/4", "3/4", "4/4"]);
   assert.ok(claude.every(unit => unit.files === 3));
   assert.ok(ci.units.every(unit => Number.isFinite(unit.weight) && unit.weight > 0));
-  const busy = ["orchestrator-commands-4", "agent-launch-3", "orchestrator-commands-9", "validate-workflow-5", "validate-workflow-2", "validate-workflow-1", "delivery-runtime-2"];
-  for (const machines of [12, 16, 20]) {
+  const busy = ["agent-launch-6", "agent-launch-4", "orchestrator-commands-4", "orchestrator-commands-9", "validate-workflow-5", "validate-workflow-2", "validate-workflow-1", "delivery-runtime-2"];
+  for (const machines of [12, 16, 20, 24]) {
     const split = splits.get(machines);
     const heavy = split.units.filter(unit => busy.includes(unit.id));
     assert.equal(new Set(heavy.map(unit => unit.machine)).size, busy.length);
@@ -259,7 +259,7 @@ exit 0
     return (...args) => spawnSync(process.execPath, ["--import", stub, verify, ...args], { cwd: scratch, env: runEnv, encoding: "utf8" });
   };
 
-  const docsRun = runWithDiff(["docs/index.md", "changelog.d/MONO-1.md", "plans/note.md", "SECURITY.md"]);
+  const docsRun = runWithDiff(["docs/index.md", "docs/sources.lock.json", "changelog.d/MONO-1.md", "plans/note.md", "SECURITY.md"]);
   const docsPlan = JSON.parse(docsRun("--list", "--machines", "20", "--pr-scope").stdout);
   assert.equal(docsPlan.scope, "docs-only");
   assert.deepEqual(docsPlan.units.map((u) => u.id).sort(), [
@@ -285,6 +285,7 @@ exit 0
   // Any file outside the allowlist, empty diff, missing GITHUB_BASE_REF, or git failure falls back to full.
   for (const [label, files, opts] of [
     ["code file", ["docs/a.md", "scripts/verify.mjs"], {}],
+    ["non-doc file inside docs", ["docs/helper.mjs"], {}],
     ["handbook", ["HANDBOOK.md"], {}],
     ["skill", ["skills/idea/SKILL.md"], {}],
     ["empty diff", [], {}],
