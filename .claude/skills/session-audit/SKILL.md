@@ -63,7 +63,7 @@ its lock on release.
 - `queue.json`: `{signals: []}`, signals not opened yet; `collect` only counts
   them, `signals` writes them, `commit` drops the opened ones.
 - `findings.json`: the findings registry (U7), apart from what was read.
-- `runs/<pass uuid>/`: `map.json`, `log`, `extract/<session>/chunk-NN.md`,
+- `runs/<pass uuid>/`: `map.json`, `collect-report.json`, `log`, `extract/<session>/chunk-NN.md`,
   `signals.json`, `opened.json`, `checked/`, `checks.json`, `findings.json`,
   `F-<uuid>/finding.json` (quotes; the pointer of the report),
   `selection.json`, `plan.json`, `summary.json`.
@@ -84,6 +84,10 @@ files not written since the window start.
   `nothingNew: true` and writes nothing.
 - An unknown record kind in a session file stops the run with every file and
   line; add the kind to `config.json` only after reading such a record.
+- `collect` writes `collect-report.json` next to `map.json` with the list of
+  read sessions (`read`) and skipped files (`skipped`, each with a reason:
+  `compressed` for `.zst`, `unreadable`, or `unparsable`), and prints
+  `прочитано N, пропущено M` at the end. `map.json` keeps its format.
 
 A session counts only with a real Mono load: a Claude `isMeta` user record
 starting with `Base directory for this skill: <dir>/skills/<name>` whose body

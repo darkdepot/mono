@@ -16,19 +16,24 @@ import {
 const AUDIT_DIR = /(^|\/)\.claude\/skills\/session-audit$/;
 const AUDIT_FILE = /(^|\/)\.claude\/skills\/session-audit\/SKILL\.md$/;
 
-function walk(dir, visit) {
+function walk(dir, visit, onError = null) {
   let entries = [];
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (error) {
+    if (onError && error?.code !== "ENOENT") onError(dir, error);
+    return;
+  }
   for (const entry of entries) {
     const child = path.join(dir, entry.name);
-    if (entry.isDirectory()) walk(child, visit);
+    if (entry.isDirectory()) walk(child, visit, onError);
     else if (entry.isFile()) visit(child);
   }
 }
 
-function mtime(file) {
-  try { return fs.statSync(file).mtimeMs; } catch { return 0; }
+function statFile(file) {
+  try { return { stat: fs.statSync(file), error: null }; } catch (error) { return { stat: null, error }; }
 }
+
+const UNKNOWN_RECORD = /^unknown (?:Claude|Codex) record type /;
 
 export function codexRoots(config, env) {
   const roots = config.roots.codex.flatMap((pattern) => expandPath(pattern, env));
@@ -43,24 +48,38 @@ export function claudeProjectRoots(config, env) {
 }
 
 // Claude: <projects>/<project>/<id>.jsonl and <projects>/<project>/<id>/subagents/agent-*.jsonl.
-export function listClaudeFiles(config, env) {
+export function listClaudeFiles(config, env, { includeCompressed = false, onError = null } = {}) {
   const files = [];
   for (const projects of claudeProjectRoots(config, env)) {
     const profile = path.basename(path.dirname(projects));
     let projectDirs = [];
-    try { projectDirs = fs.readdirSync(projects, { withFileTypes: true }).filter((entry) => entry.isDirectory()); } catch { continue; }
+    try { projectDirs = fs.readdirSync(projects, { withFileTypes: true }).filter((entry) => entry.isDirectory()); } catch (error) {
+      if (onError && error?.code !== "ENOENT") onError(projects, error);
+      continue;
+    }
     for (const project of projectDirs) {
       const projectDir = path.join(projects, project.name);
       let entries = [];
-      try { entries = fs.readdirSync(projectDir, { withFileTypes: true }); } catch { continue; }
+      try { entries = fs.readdirSync(projectDir, { withFileTypes: true }); } catch (error) {
+        if (onError && error?.code !== "ENOENT") onError(projectDir, error);
+        continue;
+      }
       for (const entry of entries) {
-        if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push({ file: path.join(projectDir, entry.name), profile, projects });
+        if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+          files.push({ file: path.join(projectDir, entry.name), profile, projects, compressed: false });
+        } else if (includeCompressed && entry.isFile() && entry.name.endsWith(".zst")) {
+          files.push({ file: path.join(projectDir, entry.name), profile, projects, compressed: true });
+        }
         if (entry.isDirectory()) {
           const subagents = path.join(projectDir, entry.name, "subagents");
           let names = [];
-          try { names = fs.readdirSync(subagents); } catch { names = []; }
+          try { names = fs.readdirSync(subagents); } catch (error) {
+            if (onError && error?.code !== "ENOENT") onError(subagents, error);
+            names = [];
+          }
           for (const name of names) {
-            if (/^agent-.+\.jsonl$/.test(name)) files.push({ file: path.join(subagents, name), profile, projects });
+            if (/^agent-.+\.jsonl$/.test(name)) files.push({ file: path.join(subagents, name), profile, projects, compressed: false });
+            else if (includeCompressed && /^agent-.+\.zst$/.test(name)) files.push({ file: path.join(subagents, name), profile, projects, compressed: true });
           }
         }
       }
@@ -69,11 +88,14 @@ export function listClaudeFiles(config, env) {
   return files;
 }
 
-export function listCodexFiles(config, env) {
+export function listCodexFiles(config, env, { includeCompressed = false, onError = null } = {}) {
   const files = [];
   for (const root of codexRoots(config, env)) {
     const home = path.dirname(root);
-    walk(root, (file) => { if (file.endsWith(".jsonl")) files.push({ file, home, root }); });
+    walk(root, (file) => {
+      if (file.endsWith(".jsonl")) files.push({ file, home, root, compressed: false });
+      else if (includeCompressed && file.endsWith(".zst")) files.push({ file, home, root, compressed: true });
+    }, onError);
   }
   return files;
 }
@@ -238,7 +260,7 @@ export function parseFile(entry, host, index, config, problems) {
         for (const id of uuidsIn(item.text)) info.outputIds.add(id);
         const use = uses.get(item.toolUseId);
         if (!use) continue;
-        const filePath = use.input?.file_path || "";
+        const filePath = typeof use.input?.file_path === "string" ? use.input.file_path : "";
         for (const root of roots) {
           if (!filePath.startsWith(`${root}/`) || !filePath.endsWith(".md")) continue;
           const content = claudeReadContent(item);
@@ -279,9 +301,16 @@ export function parseFile(entry, host, index, config, problems) {
       }
     }
   }
-  const times = info.events.map((event) => Date.parse(event.ts)).filter(Number.isFinite);
-  info.firstTs = times.length ? Math.min(...times) : null;
-  info.lastTs = times.length ? Math.max(...times) : null;
+  let firstTs = null;
+  let lastTs = null;
+  for (const event of info.events) {
+    const time = Date.parse(event.ts);
+    if (!Number.isFinite(time)) continue;
+    if (firstTs === null || time < firstTs) firstTs = time;
+    if (lastTs === null || time > lastTs) lastTs = time;
+  }
+  info.firstTs = firstTs;
+  info.lastTs = lastTs;
   return info;
 }
 
@@ -563,6 +592,10 @@ export function describeSessions({ sessions, window, config, env, orchRoot, fork
   }
   const configured = new Set(config.excludedSessions || []);
   const kept = [];
+  const read = [];
+  const recordRead = (session, inMap, excludedReason = null) => {
+    read.push({ id: session.id, ids: session.ids, host: session.host, files: session.files, inMap, excludedReason });
+  };
   for (const session of sessions) {
     const parentKeys = session.forkedFrom ? forkParentKeys.get(session.forkedFrom) : null;
     const end = Date.parse(window.end);
@@ -573,12 +606,14 @@ export function describeSessions({ sessions, window, config, env, orchRoot, fork
     session.newEvents = fresh;
     session.revisitKeys = session.events.filter(revisited).map((event) => event.key);
     session.forkCopies = session.events.filter((event) => isForkCopy(session, event, parentKeys)).length;
-    if (session.ids.some((id) => auditIds.has(id))) { if (fresh.length) excluded.audit += 1; continue; }
-    if (session.ids.some((id) => configured.has(id))) { if (fresh.length) excluded.configured += 1; continue; }
-    if (!session.loads.some((load) => load.mono)) { if (fresh.length) excluded.noMonoLoad += 1; continue; }
-    if (!fresh.length) { excluded.noNewEvents += 1; continue; }
+    if (session.ids.some((id) => auditIds.has(id))) { if (fresh.length) excluded.audit += 1; recordRead(session, false, "audit"); continue; }
+    if (session.ids.some((id) => configured.has(id))) { if (fresh.length) excluded.configured += 1; recordRead(session, false, "configured"); continue; }
+    if (!session.loads.some((load) => load.mono)) { if (fresh.length) excluded.noMonoLoad += 1; recordRead(session, false, "noMonoLoad"); continue; }
+    if (!fresh.length) { excluded.noNewEvents += 1; recordRead(session, false, "noNewEvents"); continue; }
+    recordRead(session, true, null);
     kept.push(session);
   }
+  read.sort((a, b) => a.host.localeCompare(b.host) || a.id.localeCompare(b.id));
   const headlessIds = kept.filter((session) => isHeadless(session, config)).flatMap((session) => session.ids);
   const mentions = orchestratorMentions(orchRoot, headlessIds, config);
   const described = kept.map((session) => {
@@ -630,33 +665,108 @@ export function describeSessions({ sessions, window, config, env, orchRoot, fork
       lastNewEvent: { key: session.newEvents.at(-1).key, ts: session.newEvents.at(-1).ts },
     };
   });
-  return { sessions: described, excluded };
+  return { sessions: described, excluded, read };
 }
 
 export function loadAllSessions({ config, env, index, window, problems }) {
   const since = Date.parse(window.start);
-  const claudeFiles = listClaudeFiles(config, env).filter((entry) => mtime(entry.file) > since);
-  const codexFiles = listCodexFiles(config, env).filter((entry) => mtime(entry.file) > since);
-  const infos = [
-    ...claudeFiles.map((entry) => parseFile(entry, "claude", index, config, problems)),
-    ...codexFiles.map((entry) => parseFile(entry, "codex", index, config, problems)),
-  ];
+  const skipped = [];
+  const skippedFiles = new Set();
+  const infos = [];
+  const recordSkipped = (entry) => {
+    if (skippedFiles.has(entry.file)) return;
+    skippedFiles.add(entry.file);
+    skipped.push(entry);
+  };
+  const recordUnreadable = (file, host, error) => {
+    recordSkipped({ file, host, reason: "unreadable", detail: `файл не читается: ${error?.code || error?.message || "unknown error"}` });
+  };
+  const inspect = (entries, host) => {
+    for (const entry of entries) {
+      const { stat, error } = statFile(entry.file);
+      if (error) {
+        if (error.code !== "ENOENT") recordUnreadable(entry.file, host, error);
+        continue;
+      }
+      if (!stat.isFile() || stat.mtimeMs <= since) continue;
+      if (entry.compressed) {
+        recordSkipped({ file: entry.file, host, reason: "compressed", detail: "сжатый файл .zst" });
+        continue;
+      }
+      const fileProblems = [];
+      let info = null;
+      let parseError = null;
+      try { info = parseFile(entry, host, index, config, fileProblems); } catch (error) {
+        parseError = error;
+      }
+      const unknown = fileProblems.filter((problem) => UNKNOWN_RECORD.test(problem.kind));
+      if (unknown.length) {
+        for (const problem of unknown) problems.push(problem);
+        continue;
+      }
+      if (parseError) {
+        if (parseError.code && typeof parseError.syscall === "string") recordUnreadable(entry.file, host, parseError);
+        else recordSkipped({ file: entry.file, host, reason: "unparsable", detail: `файл не разбирается: ${parseError.message}` });
+        continue;
+      }
+      if (fileProblems.length) {
+        recordSkipped({
+          file: entry.file,
+          host,
+          reason: "unparsable",
+          detail: `файл не разбирается: строка ${fileProblems[0].line}: ${fileProblems[0].kind}`,
+        });
+        continue;
+      }
+      infos.push(info);
+    }
+  };
+  inspect(listClaudeFiles(config, env, { includeCompressed: true, onError: (file, error) => recordUnreadable(file, "claude", error) }), "claude");
+  inspect(listCodexFiles(config, env, { includeCompressed: true, onError: (file, error) => recordUnreadable(file, "codex", error) }), "codex");
   const sessions = groupSessions(infos);
   const parentKeys = new Map();
   const idIndex = codexIdIndex(config, env);
   for (const session of sessions) {
     if (!session.forkedFrom || parentKeys.has(session.forkedFrom)) continue;
-    parentKeys.set(session.forkedFrom, forkParentKeys(session.forkedFrom, config, env, index, problems, idIndex));
+    parentKeys.set(session.forkedFrom, forkParentKeys(session.forkedFrom, config, env, index, problems, idIndex, recordSkipped));
   }
+  skipped.sort((a, b) => a.file.localeCompare(b.file));
   const tails = sessions.flatMap((session) => session.tails.map(({ file, offset, line }) => ({ session: session.id, file, offset, line })));
-  return { sessions, forkParentKeys: parentKeys, tails };
+  return { sessions, forkParentKeys: parentKeys, tails, skipped };
 }
 
 // Event keys of a fork's parent, found by id in every Codex root regardless of file time.
-export function forkParentKeys(parentId, config, env, index, problems, idIndex = codexIdIndex(config, env)) {
+export function forkParentKeys(parentId, config, env, index, problems, idIndex = codexIdIndex(config, env), recordSkipped = null) {
   const keys = new Set();
   for (const entry of idIndex.get(parentId) || []) {
-    const info = parseFile(entry, "codex", index, config, problems);
+    const fileProblems = [];
+    let info = null;
+    let parseError = null;
+    try { info = parseFile(entry, "codex", index, config, fileProblems); } catch (error) {
+      parseError = error;
+    }
+    const unknown = fileProblems.filter((problem) => UNKNOWN_RECORD.test(problem.kind));
+    if (unknown.length) {
+      for (const problem of unknown) problems.push(problem);
+      continue;
+    }
+    if (parseError) {
+      if (parseError.code && typeof parseError.syscall === "string") {
+        recordSkipped?.({ file: entry.file, host: "codex", reason: "unreadable", detail: `файл не читается: ${parseError.code || parseError.message}` });
+      } else {
+        recordSkipped?.({ file: entry.file, host: "codex", reason: "unparsable", detail: `файл не разбирается: ${parseError.message}` });
+      }
+      continue;
+    }
+    if (fileProblems.length) {
+      recordSkipped?.({
+        file: entry.file,
+        host: "codex",
+        reason: "unparsable",
+        detail: `файл не разбирается: строка ${fileProblems[0].line}: ${fileProblems[0].kind}`,
+      });
+      continue;
+    }
     info.events.forEach((event) => keys.add(event.copyKey));
   }
   return keys;
