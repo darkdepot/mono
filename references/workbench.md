@@ -283,7 +283,10 @@ including when beginning another publication turn. An overlapping call
 or a successful read of a different target cannot repair a failed read.
 After a lost response reread list_comments or get_issue without repeating
 the write. Read comments from the first page, following each returned
-cursor until the final page. Use the most recent complete list. A later
+cursor until the final page. Read list_comments in small pages via limit
+(for example limit: 5); if Claude Code persists a large response to a file
+instead of inline JSON, restart from the first page without cursor using a
+smaller limit (down to 1). Use the most recent complete list. A later
 missing or changed comment invalidates the previous proof. Close the turn.
 After the tester's final reply and delivery receipt, the orchestrator must
 independently call get_issue with the assigned UUID and list_comments

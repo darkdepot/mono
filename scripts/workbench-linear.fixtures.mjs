@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from './test-fixtures/shard.mjs';
-import { verifyReadback } from './workbench-log.mjs';
+import { replay, verifyReadback } from './workbench-log.mjs';
 import { linearScope } from './workbench-linear.mjs';
 
 const team = '00000000-0000-4000-a000-000000000010';
@@ -302,4 +302,152 @@ test('only registered Linear identities can authorize creation or a project hand
     stage.result('get_project', { query: project }, projectRecord);
     stage.check('save_issue', { project, team });
   }
+});
+
+test('MONO-933: persisted >50KB list_comments does not brick QA, parent or stage and guides paginated retry', () => {
+  const linear = 'mcp__linear__';
+  const c1 = '00000000-0000-4000-a000-000000000101';
+  const c2 = '00000000-0000-4000-a000-000000000102';
+  const reportId = '00000000-0000-4000-a000-000000000103';
+  const largeA = 'a'.repeat(28000);
+  const largeB = 'b'.repeat(28000);
+  const persisted = '<persisted-output>\nOutput too large (56.4KB). Full output saved to: /tmp/tool-results/list.txt\n\nPreview (first 2KB):\n{"comments":[\n</persisted-output>';
+  const launch = { id: 'run-933', mainVideo: null };
+  const body = 'report ' + launch.id;
+  const bundle = { binding, mode: 'work' };
+  const qaTarget = { ...target, issue: task.id, issueId: issue };
+  const qaRole = { tools: ['Read', 'ToolSearch', ...['get_issue', 'list_comments', 'save_comment', 'prepare_attachment_upload', 'create_attachment_from_upload'].map(op => linear + op)], optionalTools: [] };
+  const tools = new Set(qaRole.tools);
+  const use = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+  const rawRes = (id, content, is_error = false) => ({ type: 'tool_result', tool_use_id: id, content, ...(is_error && { is_error }) });
+
+  // 1. QA check phase: persisted list_comments does not deadlock completion before publication.
+  const qaInit = [
+    use('g1', 'get_issue', { id: task.id }), okRes('g1', { ...task, attachments: [] }),
+    use('g2', 'get_issue', { id: issue }), okRes('g2', { ...task, attachments: [] }),
+  ];
+  assert.doesNotThrow(() => replay([...qaInit, use('c0', 'list_comments', { issueId: issue }), rawRes('c0', persisted)],
+    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body, complete: true }));
+  // An actual error wrapping <persisted-output> remains fail-closed.
+  assert.throws(() => replay([...qaInit, use('c0', 'list_comments', { issueId: issue }), rawRes('c0', persisted, true)],
+    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body, complete: true }),
+    /не удалось подтвердить чтение QA/);
+  // Persisted get_issue remains fail-closed.
+  assert.throws(() => replay([...qaInit, use('g3', 'get_issue', { id: issue }), rawRes('g3', persisted)],
+    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body, complete: true }),
+    /не удалось подтвердить чтение QA/);
+
+  // 2. QA publication: persisted list_comments blocks writes with file+limit hint, rejects stale cursor before execution, and recovers with small pages.
+  const pubStart = [
+    ...qaInit, { type: 'instruction' },
+    use('r1', 'get_issue', { id: issue }), okRes('r1', { ...task, attachments: [] }),
+    use('big', 'list_comments', { issueId: issue }), rawRes('big', [{ type: 'text', text: persisted }]),
+  ];
+  assert.throws(() => replay([...pubStart, use('w1', 'save_comment', { issueId: issue, body })],
+    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
+    /сохранён в файл.*limit/u);
+  // A tampered save_comment body or non-error execution is never excused even after persisted list_comments.
+  assert.throws(() => replay([
+    ...pubStart,
+    use('tampered', 'save_comment', { issueId: issue, body: 'tampered' }), rawRes('tampered', 'blocked', true),
+    use('s1', 'list_comments', { issueId: issue, limit: 1 }),
+  ], { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
+  /сохранён в файл.*limit/u);
+  assert.throws(() => replay([
+    ...pubStart,
+    use('bypass', 'save_comment', { issueId: issue, body }), okRes('bypass', { id: reportId, issueId: issue, body, parentId: null }),
+    use('s1', 'list_comments', { issueId: issue, limit: 1 }),
+  ], { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
+  /сохранён в файл.*limit/u);
+  // A valid-body save_comment blocked by PreToolUse stays in the append-only transcript and still allows paginated recovery.
+  const afterBlockedWrite = [
+    ...pubStart,
+    use('w0', 'save_comment', { issueId: issue, body }), rawRes('w0', 'PreToolUse hook error: ответ list_comments сохранён в файл', true),
+  ];
+  const page2Persisted = [
+    ...afterBlockedWrite,
+    use('p1', 'list_comments', { issueId: issue, limit: 2 }), okRes('p1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
+    use('p2', 'list_comments', { issueId: issue, limit: 2, cursor: c1 }), rawRes('p2', persisted),
+  ];
+  assert.throws(() => replay([...page2Persisted, use('bad-cursor', 'list_comments', { issueId: issue, limit: 1, cursor: c1 })],
+    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
+    /сохранён в файл.*без cursor.*limit/u);
+  // After the blocked cursor retry (recorded as is_error by the hook), restarting from page 1 with limit: 1 succeeds and allows save_comment.
+  const recovered = [
+    ...page2Persisted,
+    use('bad-cursor', 'list_comments', { issueId: issue, limit: 1, cursor: c1 }), rawRes('bad-cursor', 'blocked', true),
+    use('s1', 'list_comments', { issueId: issue, limit: 1 }), okRes('s1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
+    use('s2', 'list_comments', { issueId: issue, limit: 1, cursor: c1 }), okRes('s2', { comments: [{ id: c2, body: largeB }], hasNextPage: false }),
+    use('w1', 'save_comment', { issueId: issue, body }), okRes('w1', { id: reportId, issueId: issue, body, parentId: null }),
+    use('rb1', 'list_comments', { issueId: issue, limit: 1 }), okRes('rb1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
+    use('rb2', 'list_comments', { issueId: issue, limit: 1, cursor: c1 }), okRes('rb2', { comments: [{ id: c2, body: largeB }], hasNextPage: true, cursor: c2 }),
+    use('rb3', 'list_comments', { issueId: issue, limit: 1, cursor: c2 }), okRes('rb3', { comments: [{ id: reportId, body, parentId: null }], hasNextPage: false }),
+    use('rg', 'get_issue', { id: issue }), okRes('rg', { ...task, attachments: [] }),
+  ];
+  assert.doesNotThrow(() => replay(recovered,
+    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body, complete: true }));
+
+  // 3. Uncertain QA write cannot be reconciled by a persisted list_comments.
+  const uncertainWrite = [
+    ...qaInit, { type: 'instruction' },
+    use('r1', 'get_issue', { id: issue }), okRes('r1', { ...task, attachments: [] }),
+    use('s1', 'list_comments', { issueId: issue, limit: 1 }), okRes('s1', { comments: [], hasNextPage: false }),
+    use('w1', 'save_comment', { issueId: issue, body }), rawRes('w1', 'lost'),
+    use('rec0', 'list_comments', { issueId: issue }), rawRes('rec0', persisted),
+  ];
+  assert.throws(() => replay(uncertainWrite,
+    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body, complete: true }),
+    /завершения записи/);
+
+  // 4. Parent (orchestrator) and stage (handoff) survive persisted list_comments without granting unread comment edits.
+  const parentTools = new Set([linear + 'get_project', linear + 'get_issue', linear + 'list_comments', linear + 'save_comment']);
+  const pUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: parentTools });
+  const parentEvents = [
+    pUse('gp', 'get_project', { query: record.id }), okRes('gp', record),
+    pUse('gi', 'get_issue', { id: task.id }), okRes('gi', task),
+    pUse('lc0', 'list_comments', { issueId: issue }), rawRes('lc0', persisted),
+    pUse('lc1', 'list_comments', { issueId: issue, limit: 1 }), okRes('lc1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
+    pUse('lc2', 'list_comments', { issueId: issue, limit: 1, cursor: c1 }), okRes('lc2', { comments: [{ id: c2, body: largeB }], hasNextPage: false }),
+  ];
+  assert.doesNotThrow(() => replay(parentEvents, { target: qaTarget, id: 'orchestrator', read: 'gp', bundle, requireIssue: true, complete: true }));
+  // Unread comment id is still refused for editing after persisted list_comments.
+  assert.throws(() => replay([
+    pUse('gp', 'get_project', { query: record.id }), okRes('gp', record),
+    pUse('lc0', 'list_comments', { projectId: project }), rawRes('lc0', persisted),
+    pUse('ed', 'save_comment', { id: c1, body: 'edit' }),
+  ], { target, id: 'orchestrator', read: 'gp', bundle }));
+
+  const stageRole = { tools: ['ToolSearch', linear + 'get_project', linear + 'list_comments', linear + 'save_comment'], optionalTools: [] };
+  const sTools = new Set(stageRole.tools);
+  const sUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: sTools });
+  const stageEvents = [
+    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'get_project' }, tools: sTools },
+    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'get_project' }] },
+    sUse('gp', 'get_project', { query: record.id }), okRes('gp', record),
+    sUse('lc0', 'list_comments', { projectId: project }), rawRes('lc0', persisted),
+    sUse('lc1', 'list_comments', { projectId: project, limit: 1 }), okRes('lc1', { comments: [{ id: c1, body: largeA }], hasNextPage: false }),
+  ];
+  assert.doesNotThrow(() => replay(stageEvents, { target, id: 'handoff', role: stageRole, bundle, complete: true }));
+
+  // 5. verifyReadback reports persisted list_comments clearly and accepts paginated >50KB read-back.
+  const childOnlyPersisted = [
+    use('w1', 'save_comment', { issueId: issue, body }), okRes('w1', { id: reportId, issueId: issue, body, parentId: null }),
+    use('rb0', 'list_comments', { issueId: issue }), rawRes('rb0', persisted),
+    use('rg', 'get_issue', { id: issue }), okRes('rg', { ...task, attachments: [] }),
+  ];
+  const parentPaginated = [
+    pUse('pc0', 'list_comments', { issueId: issue }), rawRes('pc0', persisted),
+    pUse('pc1', 'list_comments', { issueId: issue, limit: 1 }), okRes('pc1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
+    pUse('pc2', 'list_comments', { issueId: issue, limit: 1, cursor: c1 }), okRes('pc2', { comments: [{ id: c2, body: largeB }], hasNextPage: true, cursor: c2 }),
+    pUse('pc3', 'list_comments', { issueId: issue, limit: 1, cursor: c2 }), okRes('pc3', { comments: [{ id: reportId, body, parentId: null }], hasNextPage: false }),
+    pUse('pg', 'get_issue', { id: issue }), okRes('pg', { ...task, attachments: [] }),
+  ];
+  assert.throws(() => verifyReadback(childOnlyPersisted, { commentId: reportId, body }, launch, parentPaginated, qaTarget),
+    /обратного чтения.*сохранён в файл.*limit/u);
+  assert.throws(() => verifyReadback(recovered, { commentId: reportId, body }, launch, [
+    pUse('pc0', 'list_comments', { issueId: issue }), rawRes('pc0', persisted),
+    pUse('pg', 'get_issue', { id: issue }), okRes('pg', { ...task, attachments: [] }),
+  ], qaTarget), /независимое.*сохранён в файл.*limit/u);
+  assert.doesNotThrow(() => verifyReadback(recovered, { commentId: reportId, body }, launch, parentPaginated, qaTarget));
 });

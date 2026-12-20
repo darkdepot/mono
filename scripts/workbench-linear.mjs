@@ -53,13 +53,13 @@ function uploadDestination(asset, request) {
 export function commentPages() {
   const items = new Map(), cursors = new Set();
   let next, complete = false, ordering;
+  const canContinue = args => !complete && nonempty(next) && args.cursor === next && args.orderBy === ordering;
   function append(args, data) {
     if (!has(args, 'cursor')) {
       items.clear();
       cursors.clear();
       ordering = args.orderBy;
-    } else need(!complete && nonempty(next) && args.cursor === next && args.orderBy === ordering,
-      'нарушен порядок страниц комментариев');
+    } else need(canContinue(args), 'нарушен порядок страниц комментариев');
     complete = false;
     need(typeof data.hasNextPage === 'boolean' && Array.isArray(data.comments), 'неполная страница комментариев');
     for (const item of data.comments) {
@@ -75,7 +75,7 @@ export function commentPages() {
       complete = true;
     }
   }
-  return { append, items, complete: () => complete };
+  return { append, canContinue, items, complete: () => complete };
 }
 
 export function failedResponse(data) {
@@ -116,17 +116,23 @@ export function linearScope(binding, target, role, launch, publicationBody) {
   let project = target.projectId, key = target.project;
   let confirmed = false, teamConfirmed = false, attempted = false, taskRead = false, asset;
   let pages = commentPages();
+  let persistedComments = false;
   let resourcesRead = false;
   const seenBodies = new Set(), seenAssets = new Set(), foreignIssueRefs = new Set(), movedDocuments = new Set();
   // New turns must read both lists for themselves. Keep previous attempts
   // and observations so a missing response never permits a duplicate.
   function newTurn() {
     pages = commentPages();
+    persistedComments = false;
     resourcesRead = false;
     asset = undefined;
   }
-  function invalidateRead(op) {
-    if (op === 'list_comments') pages = commentPages();
+  function invalidateRead(op, persisted = false, keepPersisted = false) {
+    if (op === 'list_comments') {
+      pages = commentPages();
+      if (persisted) persistedComments = true;
+      else if (!keepPersisted) persistedComments = false;
+    }
     if (op === 'get_issue') resourcesRead = false;
   }
   const otherComments = new Set(), otherProjects = new Set(), otherIssues = new Set(), otherDocuments = new Set();
@@ -216,12 +222,18 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       'неоднозначные вложения QA в ресурсах задачи');
     for (const file of data.attachments) seenAssets.add(file.title);
   }
+  const commentsHint = fallback => persistedComments
+    ? 'ответ list_comments сохранён в файл и не разобран: перечитайте все страницы комментариев QA с первой страницы через limit'
+    : fallback;
+  function checkComments(fallback = 'сначала прочитайте все страницы комментариев QA') {
+    need(pages.complete(), commentsHint(fallback));
+  }
   function checkResource(title) {
     need(resourcesRead, 'сначала перечитайте ресурсы задачи QA');
     need(!seenAssets.has(title), 'вложение уже опубликовано');
   }
   function checkUpload(title) {
-    need(pages.complete(), 'сначала прочитайте все страницы комментариев QA');
+    checkComments();
     checkReport();
     checkResource(title);
   }
@@ -284,12 +296,17 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     } else if (op === 'list_comments') {
       only(a, 'projectId issueId documentId orderBy cursor limit');
       parent(a);
+      if (qa && has(a, 'cursor')) {
+        need(pages.canContinue(a), persistedComments
+          ? 'ответ list_comments сохранён в файл и не разобран: начните list_comments с первой страницы без cursor и с меньшим limit'
+          : 'нарушен порядок страниц комментариев: начните list_comments с первой страницы без cursor');
+      }
     } else if (op === 'save_comment') {
       only(a, 'id body projectId documentId issueId parentId');
       if (qa) need(!seenBodies.has(a.body) && ![...seenBodies].some(body => launch && body.includes(launch.id)), 'отчёт уже опубликован');
       const ref = parent(a, !has(a, 'id'));
       if (qa) {
-        need(pages.complete(), 'сначала перечитайте все комментарии запуска QA');
+        checkComments('сначала перечитайте все комментарии запуска QA');
         need(resourcesRead, 'сначала перечитайте ресурсы задачи QA');
       }
       for (const field of ['id', 'parentId']) if (has(a, field)) {
@@ -396,7 +413,10 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       documents.add(data.id);
     } else if (op === 'list_comments') {
       const ref = parent(a);
-      if (qa) pages.append(a, data);
+      if (qa) {
+        pages.append(a, data);
+        persistedComments = false;
+      }
       for (const item of data.comments) {
         need(uuid(item.id) && (!comments.has(item.id) || comments.get(item.id) === ref));
         if (qa && nonempty(item.body)) {
@@ -521,7 +541,45 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       otherIssues.has(a.issueId ?? a.issue ?? (op === 'save_issue' ? a.id : null)) ||
       otherDocuments.has(a.documentId ?? (op === 'save_document' ? a.id : null));
   }
-  return { check, checkUpload, result, reference, outside, verifyParent, unrelated, destination, newTurn, invalidateRead, get pages() { return pages; }, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
+  function canExcusePersistedBlock(op, a) {
+    if (!qa || !persistedComments || !confirmed || pendingIssues.size || !a || typeof a !== 'object' || Array.isArray(a)) return false;
+    try {
+      if (op === 'list_comments') {
+        only(a, 'projectId issueId documentId orderBy cursor limit');
+        parent(a);
+        return has(a, 'cursor') && !pages.canContinue(a);
+      }
+      if (pages.complete()) return false;
+      checkReport();
+      if (op === 'save_comment') {
+        only(a, 'id body projectId documentId issueId parentId');
+        need(!has(a, 'id') && !has(a, 'parentId') && publicationBody && a.body === publicationBody());
+        need(!seenBodies.has(a.body) && ![...seenBodies].some(body => launch && body.includes(launch.id)));
+        parent(a, true);
+        need(resourcesRead);
+        return true;
+      }
+      if (op === 'prepare_attachment_upload' || op === 'create_attachment_from_upload') {
+        need(target.issueId && a.issue === target.issueId && issues.has(a.issue));
+        checkResource(a.title ?? a.filename);
+        const expected = launch?.mainVideo?.split('/').at(-1);
+        if (op === 'prepare_attachment_upload') {
+          only(a, 'issue filename contentType size title subtitle');
+          need(expected && a.filename === expected && (!has(a, 'title') || a.title === a.filename));
+        } else {
+          only(a, 'issue assetUrl title subtitle');
+          need(expected && a.title === expected && nonempty(asset) && a.assetUrl === asset);
+        }
+        return true;
+      }
+      if (op === 'Bash') {
+        checkResource(a.title ?? a.filename);
+        return true;
+      }
+      return false;
+    } catch { return false; }
+  }
+  return { check, checkComments, checkUpload, canExcusePersistedBlock, persistedComments: () => persistedComments, result, reference, outside, verifyParent, unrelated, destination, newTurn, invalidateRead, get pages() { return pages; }, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
     assignedIssue: () => !!target.issueId && issues.get(target.issueId) === target.issue,
     ready: () => !pendingIssues.size && (confirmed || (teamConfirmed && !attempted)),
     target: () => confirmed && creating ? { project: key, projectId: project } : target };

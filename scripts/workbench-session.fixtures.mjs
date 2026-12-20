@@ -3305,3 +3305,125 @@ test('Antigravity Workbench fails closed on missing/tampered evidence, enforces 
 
   assert.equal(fs.existsSync(path.join(f.home, '.claude')), false, 'Antigravity refusals must never touch ~/.claude');
 });
+
+test('MONO-933: QA publication on >50KB comments recovers from persisted-output without bricking the append-only session', async t => {
+  const f = fixture(t, 'claude', 'qa');
+  const head = '1'.repeat(40);
+  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40), kind: 'no-behavior' });
+  f.parent.push(use('parent-issue', linear + 'get_issue', { id: task.id }), answer('parent-issue', task));
+  f.sync();
+  const expectation = { ...qa.expected, workbench: ok(f.run([wb, 'product'])).workbench, issueId: issue, projectId: project };
+  ok(f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'publish', '--root', f.root, '--issue', task.id,
+    '--head', head, '--part', 'expected', '--file', write(path.join(f.root, 'expected.json'), expectation)]));
+  const start = ok(f.launch());
+  const opened = ok(f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'launch-claude', '--config', f.file,
+    '--root', f.root, '--issue', task.id, '--head', head, '--definition', start.definition, '--name', start.name,
+    '--session-started', start.started, '--video-omission-reason', 'Comments only', ...f.before]));
+  const started = opened.launch;
+  const command = (cmd, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), cmd,
+    '--root', f.root, '--issue', task.id, '--head', head, '--launch-id', started.id, ...args]);
+  const check = cmd => command(cmd, '--agent-id', f.agent, '--log', f.base(f.agent) + '.jsonl');
+  const user = content => ({ type: 'user', message: { content } });
+  const send = (id, message) => {
+    f.parent.push(use(id, 'SendMessage', { to: f.agent, message }), answer(id, { success: true, resumedAgentId: f.agent }));
+    f.child.push(user(message));
+  };
+  const reply = text => ({ type: 'assistant', effort: f.role.effort, message: { model: f.role.model,
+    stop_reason: 'end_turn', content: [{ type: 'text', text }] } });
+  const persisted = '<persisted-output>\nOutput too large (56.4KB). Full output saved to: /tmp/tool-results/comments.txt\n\nPreview (first 2KB):\n{"comments":[\n</persisted-output>';
+  const c1 = '00000000-0000-4000-a000-000000000201';
+  const c2 = '00000000-0000-4000-a000-000000000202';
+  const largeA = 'а'.repeat(16000);
+  const largeB = 'б'.repeat(16000);
+  assert.match(f.role.bytes, /list_comments.*limit/u);
+
+  f.call.input.prompt = 'mono-qa launch: ' + started.id + '\nmono-qa scope: task ' + head + '\n' + start.order;
+  f.parent.push(f.call, answer('launch', { agentId: f.agent }));
+  f.child.push(original(f.call.input.prompt), reply('Готов'));
+  f.sync();
+  const assignment = 'mono-qa check: ' + started.id + '\nmono-qa video: ' + started.videoOmissionReason + '\nВыполни mono:qa';
+  send('assignment', assignment);
+  f.action(use('r-key', linear + 'get_issue', { id: task.id }), task);
+  f.action(use('r-uuid', linear + 'get_issue', { id: issue }), task);
+  // Large persisted list_comments during check phase must not block publication-claude-begin.
+  f.action(use('check-comments', linear + 'list_comments', { issueId: issue }));
+  f.child.push({ type: 'tool_result', tool_use_id: 'check-comments', content: persisted });
+  qa.config = readGateConfig(f.file);
+  const report = fixtureReport(qa, opened);
+  publishPassFile({ ...qa, part: 'report', value: report });
+  if (opened.progress) assert.equal(settlePass(qa).action, 'closed');
+  const reportBlock = '\n`````json\n' + JSON.stringify(report) + '\n`````';
+  f.child.push(use('hb', 'SubagentHandback', { message: reportBlock }), answer('hb', { success: true, message: 'ok' }));
+  f.sync();
+
+  const turn = ok(check('publication-claude-begin'));
+  assert.match(turn.prompt, /list_comments.*limit/u);
+  send('pub-1', turn.prompt);
+  const body = formatQaPublication({ ...qa, launchId: started.id });
+  f.action(use('pub-issue', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
+  f.action(use('pub-big', linear + 'list_comments', { issueId: issue }));
+  f.child.push({ type: 'tool_result', tool_use_id: 'pub-big', content: [{ type: 'text', text: persisted }] });
+  f.sync();
+
+  // Append-only transcript: PreToolUse rejects save_comment with persisted-output guidance and leaves the error result in the log.
+  const blockedWrite = use('blocked-write', linear + 'save_comment', { issueId: issue, body });
+  f.child.push(blockedWrite);
+  f.sync();
+  const blockedRes = f.hookRun(blockedWrite);
+  refused(blockedRes, /сохранён в файл.*limit/u);
+  f.child.push({ type: 'tool_result', tool_use_id: blockedWrite.id, is_error: true, content: blockedRes.stderr });
+  f.sync();
+
+  // Page 1 succeeds, page 2 hits >50KB persisted-output, stale cursor retry is rejected before execution and kept in the log.
+  f.action(use('p1', linear + 'list_comments', { issueId: issue, limit: 2 }),
+    { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 });
+  f.action(use('p2', linear + 'list_comments', { issueId: issue, limit: 2, cursor: c1 }));
+  f.child.push({ type: 'tool_result', tool_use_id: 'p2', content: persisted });
+  const staleCursor = use('stale-cursor', linear + 'list_comments', { issueId: issue, limit: 1, cursor: c1 });
+  f.child.push(staleCursor);
+  f.sync();
+  const staleRes = f.hookRun(staleCursor);
+  refused(staleRes, /сохранён в файл.*без cursor.*limit/u);
+  f.child.push({ type: 'tool_result', tool_use_id: staleCursor.id, is_error: true, content: staleRes.stderr });
+  f.sync();
+
+  // Restart from page 1 with limit: 1, complete >50KB comments, publish, and read back in pages.
+  f.action(use('s1', linear + 'list_comments', { issueId: issue, limit: 1 }),
+    { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 });
+  f.action(use('s2', linear + 'list_comments', { issueId: issue, limit: 1, cursor: c1 }),
+    { comments: [{ id: c2, body: largeB }], hasNextPage: false });
+  const saved = { id: other, body, parentId: null, attachments: [], createdAt: f.started, updatedAt: f.started,
+    resolvedAt: null, quotedText: null, author: { id: team }, onBehalfOf: null };
+  f.action(use('real-write', linear + 'save_comment', { issueId: issue, body }), saved);
+  f.action(use('rb1', linear + 'list_comments', { issueId: issue, limit: 1 }),
+    { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 });
+  f.action(use('rb2', linear + 'list_comments', { issueId: issue, limit: 1, cursor: c1 }),
+    { comments: [{ id: c2, body: largeB }], hasNextPage: true, cursor: c2 });
+  f.action(use('rb3', linear + 'list_comments', { issueId: issue, limit: 1, cursor: c2 }),
+    { comments: [saved], hasNextPage: false });
+  f.action(use('rb-issue', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
+  f.child.push(reply(JSON.stringify({ launchId: started.id, commentId: other })));
+  f.sync();
+
+  ok(check('verify-claude'));
+  ok(command('publication-claude-end', '--token', turn.token));
+
+  // Parent also hits persisted-output first, gets clear guidance, then confirms via limit: 1 pages.
+  const later = (...args) => ({ ...use(...args), timestamp: new Date(Date.parse(f.started) + 20).toISOString() });
+  const bodyFile = write(path.join(f.root, 'readback.md'), body);
+  const confirm = () => command('confirm-publication', '--body-file', bodyFile, '--comment-id', other);
+  f.parent.push(
+    later('p-big', linear + 'list_comments', { issueId: issue }), { type: 'tool_result', tool_use_id: 'p-big', content: persisted },
+    later('p-issue', linear + 'get_issue', { id: issue }), answer('p-issue', { ...task, attachments: [] }),
+  );
+  f.sync();
+  refused(confirm(), /независимое.*сохранён в файл.*limit/u, 1);
+
+  f.parent.push(
+    later('p-c1', linear + 'list_comments', { issueId: issue, limit: 1 }), answer('p-c1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
+    later('p-c2', linear + 'list_comments', { issueId: issue, limit: 1, cursor: c1 }), answer('p-c2', { comments: [{ id: c2, body: largeB }], hasNextPage: true, cursor: c2 }),
+    later('p-c3', linear + 'list_comments', { issueId: issue, limit: 1, cursor: c2 }), answer('p-c3', { comments: [saved], hasNextPage: false }),
+  );
+  f.sync();
+  ok(confirm());
+});
