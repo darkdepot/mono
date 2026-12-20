@@ -230,7 +230,7 @@ function issueRef(finding) {
   return linear?.url ? `${id} ${linear.url}` : id;
 }
 
-export function renderReport({ passUuid, map, findings, selection, signals, opened, checks, stages = null, key = "report", revision = 0 }) {
+export function renderReport({ passUuid, map, findings, selection, signals, opened, checks, stages = null, key = "report", revision = 0, measurements = [] }) {
   const byId = new Map(findings.map((finding) => [finding.id, finding]));
   const lines = [];
   lines.push(`Проход ${passUuid}${revision ? `, правка ${revision}` : ""}. Окно ${map.window.start} — ${map.window.end}.`);
@@ -270,6 +270,13 @@ export function renderReport({ passUuid, map, findings, selection, signals, open
   for (const entry of checks?.dropped || []) reasons[entry.reason] = (reasons[entry.reason] || 0) + 1;
   lines.push(`Снято при проверке: ${checks?.dropped?.length || 0}${checks?.dropped?.length ? ` (${counts(reasons)})` : ""}.`);
   lines.push("");
+  for (const measurement of measurements || []) {
+    const text = typeof measurement === "string" ? measurement.trim() : String(measurement?.section || "").trim();
+    if (text) {
+      lines.push(text);
+      lines.push("");
+    }
+  }
   const outcomes = [
     ...findings.map((finding) => `${finding.id} ${finding.outcome}`),
     ...selection.triage.filter((entry) => entry.carried).map((entry) => `${entry.id} queued-again`),
