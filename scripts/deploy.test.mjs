@@ -2935,6 +2935,122 @@ test('MONO-882 review round 4: failed install without writes stops immediately w
   }
 });
 
+test('MONO-1017: failed local install never polls into or rolls back a foreign build when status is unavailable, installing, or already replaced', async t => {
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+
+  // 1. Install fails without writing, first post-error status is unavailable -> stops immediately without polling or rolling back a foreign unverified build (including on retry).
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){if(s.failStatusOnce){s.failStatusOnce=false;fs.writeFileSync(p,JSON.stringify(s));console.error('status unavailable');process.exit(1);}console.log(JSON.stringify(s.local));fs.writeFileSync(p,JSON.stringify(s));}else if(verb==='install'){s.failStatusOnce=true;fs.writeFileSync(p,JSON.stringify(s));console.error('install failed before write');process.exit(1);}else{s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));}`);
+    await f.call('merge');
+    let sleepCalls = 0;
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => {
+        sleepCalls += 1;
+        f.mutate(s => {
+          s.clock += ms;
+          s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: s.clock, installing: false, restoring: false };
+        });
+      },
+    });
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /чужую установку не откатываю/);
+    assert.equal(sleepCalls, 0, 'must stop immediately when status is unavailable after failed install');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+
+    // Foreign unverified build completes later -> retrying local must neither replay install nor restore foreign build.
+    f.mutate(s => {
+      s.clock += 5000;
+      s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: s.clock, installing: false, restoring: false };
+    });
+    const retry = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => { sleepCalls += 1; f.mutate(s => { s.clock += ms; }); },
+    });
+    assert.equal(retry.state, 'stopped');
+    assert.match(retry.reason, /чужую установку не откатываю/);
+    assert.equal(sleepCalls, 0, 'retry must also stop immediately without polling');
+    assert.equal(f.read().local.processCommit, g.later.sha, 'foreign build preserved');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+    assert.equal((await f.call('outcome')).state, 'stopped');
+  }
+
+  // 2. Install fails without writing, first post-error status reports installing=true (concurrent foreign install) -> stops immediately without polling or rolling back the foreign build (including on retry).
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));fs.writeFileSync(p,JSON.stringify(s));}else if(verb==='install'){s.local={...s.local,installing:true};fs.writeFileSync(p,JSON.stringify(s));console.error('install lock busy');process.exit(1);}else{s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));}`);
+    await f.call('merge');
+    let sleepCalls = 0;
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => {
+        sleepCalls += 1;
+        f.mutate(s => {
+          s.clock += ms;
+          s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: s.clock, installing: false, restoring: false };
+        });
+      },
+    });
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /installing=true.*чужую установку не откатываю/);
+    assert.equal(sleepCalls, 0, 'must stop immediately when status shows installing=true after failed install');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+
+    // Concurrent foreign build finishes -> retry must preserve it and never call restore.
+    f.mutate(s => {
+      s.clock += 5000;
+      s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: s.clock, installing: false, restoring: false };
+    });
+    const retry = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => { sleepCalls += 1; f.mutate(s => { s.clock += ms; }); },
+    });
+    assert.equal(retry.state, 'stopped');
+    assert.match(retry.reason, /чужую установку не откатываю/);
+    assert.equal(sleepCalls, 0);
+    assert.equal(f.read().local.processCommit, g.later.sha, 'foreign build preserved');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+  }
+
+  // 3. Install fails without writing while a concurrent foreign unverified build already completed (copyCommit === processCommit === g.later.sha, startedAt >= intent.at) -> stops without restoring.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));fs.writeFileSync(p,JSON.stringify(s));}else if(verb==='install'){s.local={copyCommit:${JSON.stringify(g.later.sha)},processCommit:${JSON.stringify(g.later.sha)},startedAt:s.clock,installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));console.error('install failed while foreign finished');process.exit(1);}else{s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));}`);
+    await f.call('merge');
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /чужую установку не откатываю/);
+    assert.equal(f.read().local.processCommit, g.later.sha, 'foreign build preserved');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+  }
+
+  // 4. Transient status outage after failed install followed by untouched baseline -> retry replays install once cleanly (clearing stale error/ownership flags) and succeeds.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){if(s.failStatusOnce){s.failStatusOnce=false;fs.writeFileSync(p,JSON.stringify(s));console.error('status timeout');process.exit(1);}console.log(JSON.stringify(s.local));fs.writeFileSync(p,JSON.stringify(s));}else if(verb==='install'&&!s.failedOnce){s.failedOnce=true;s.failStatusOnce=true;fs.writeFileSync(p,JSON.stringify(s));console.error('transient install error');process.exit(1);}else{if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));}`);
+    await f.call('merge');
+    const first = await f.call('local');
+    assert.equal(first.state, 'stopped');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+    const second = await f.call('local');
+    assert.equal(second.state, 'proven', second.reason);
+    assert.equal(f.read().local.processCommit, g.merged.sha);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 2);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+  }
+});
+
 test('MONO-977: deploy merge and outcome carry Размер: sizeLine from host receipt and from PR files fallback', async t => {
   // 1. Managed Issue with host review receipt -> merge & outcome carry exact receipt size & sizeLine.
   const f = fixture(t, [{ kind: 'pack' }]);

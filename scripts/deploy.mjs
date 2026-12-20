@@ -230,7 +230,12 @@ export async function performIntent({ state, key, action, target, persist, obser
     while (true) {
       const fact = await observe(intent);
       if (fact.state === 'occurred') { intent.result = fact.value; persist(); return intent.result; }
+      if (fact.state === 'stopped') {
+        if (fact.mark) { Object.assign(intent, fact.mark); persist(); }
+        need(false, fact.reason);
+      }
       if (fact.state === 'not-executed' && !intent.replayed) break;
+      if (intent.error && fact.state === 'not-executed') need(false, `${action} did not confirm (${intent.error}); Stop without repeating`);
       need(now() < deadline, `${action} did not confirm${intent.error ? ` (${intent.error})` : ''}; Stop without repeating`);
       await sleep(Math.min(20_000, deadline - now()));
     }
@@ -238,8 +243,12 @@ export async function performIntent({ state, key, action, target, persist, obser
   let issued = false;
   try {
     await withExecution(() => {
-      if (intent) intent.replayed = true;
-      else intent = state.intents[key] = { action, target, at: now() };
+      if (intent) {
+        intent.replayed = true;
+        intent.at = now();
+        delete intent.error;
+        delete intent.ownershipUnproven;
+      } else intent = state.intents[key] = { action, target, at: now() };
       persist();
       issued = true;
       return execute(intent);
@@ -251,6 +260,10 @@ export async function performIntent({ state, key, action, target, persist, obser
   while (true) {
     const fact = await observe(intent);
     if (fact.state === 'occurred') { intent.result = fact.value; persist(); return intent.result; }
+    if (fact.state === 'stopped') {
+      if (fact.mark) { Object.assign(intent, fact.mark); persist(); }
+      need(false, fact.reason);
+    }
     if (intent.error && fact.state === 'not-executed') {
       delete state.intents[key]; persist();
       need(false, `${action} did not confirm (${intent.error}); Stop without repeating`);
@@ -884,23 +897,56 @@ export async function runDeploy(command, request, clock = {}) {
       const sameLiveState = (a, b) => a.copyCommit === b.copyCommit && a.processCommit === b.processCommit && stamp(a.startedAt) === stamp(b.startedAt);
       const action = async (verb, sha, key, previous, guard, verifyRequired = false) => {
         return await intent(key, verb, sha, async recorded => {
-          try {
-            const s = current();
-            if (s.installing || s.restoring) return { state: 'unknown' };
-            const confirmedTime = stamp(s.startedAt) >= recorded.at || (verb === 'restore' && previous.copyCommit !== sha);
-            if (verb === 'restore') {
-              if (s.copyCommit === sha && s.processCommit === sha && confirmedTime) return { state: 'occurred', value: s };
-              if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit) return { state: 'not-executed' };
-              return { state: 'unknown' };
+          const stopUnowned = (detail, mark = null) => ({
+            state: 'stopped',
+            ...(mark ? { mark } : {}),
+            reason: `${verb} did not confirm (${recorded.error}): ${detail}; авторство сборки не доказано, чужую установку не откатываю; Stop without repeating`,
+          });
+          let s;
+          try { s = current(); } catch (error) {
+            if (verb === 'install' && recorded.error) {
+              return stopUnowned(`status недоступен (${error.message})`, { ownershipUnproven: true });
             }
+            return { state: 'unknown' };
+          }
+          if (s.installing || s.restoring) {
+            if (verb === 'install' && recorded.error) {
+              return stopUnowned(`идёт ${s.installing ? 'установка (installing=true)' : 'откат (restoring=true)'}`, { ownershipUnproven: true });
+            }
+            return { state: 'unknown' };
+          }
+          const confirmedTime = stamp(s.startedAt) >= recorded.at || (verb === 'restore' && previous.copyCommit !== sha);
+          if (verb === 'restore') {
             if (s.copyCommit === sha && s.processCommit === sha && confirmedTime) return { state: 'occurred', value: s };
-            const changedFromPrevious = s.copyCommit !== previous.copyCommit || s.processCommit !== previous.processCommit;
-            if (changedFromPrevious && releaseCheckApplies(s, verifyRequired) && isUnverifiedLocalBuild(s)) {
-              const splitBrain = s.copyCommit !== s.processCommit;
-              if (splitBrain || stamp(s.startedAt) >= recorded.at) return { state: 'occurred', value: s };
-            }
-            if (confirmedTime && follows(sha, s.copyCommit) && follows(sha, s.processCommit)) return { state: 'occurred', value: s };
             if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit) return { state: 'not-executed' };
+            return { state: 'unknown' };
+          }
+          if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit) {
+            if (s.copyCommit === sha && s.processCommit === sha && confirmedTime) {
+              if (recorded.error && recorded.ownershipUnproven) {
+                return stopUnowned('сборка подтвердилась только после недоступного/занятого status');
+              }
+              return { state: 'occurred', value: s };
+            }
+            if (!recorded.error || sameLiveState(s, previous)) return { state: 'not-executed' };
+            return stopUnowned(`локальный процесс перезапущен (${s.processCommit}) при ошибке install`);
+          }
+          if (recorded.error && recorded.ownershipUnproven) {
+            return stopUnowned(`локальная версия изменилась (${s.copyCommit}/${s.processCommit}) после недоступного/занятого status`);
+          }
+          if (s.copyCommit === sha && s.processCommit === sha && confirmedTime) return { state: 'occurred', value: s };
+          const splitBrain = s.copyCommit !== s.processCommit;
+          if (recorded.error) {
+            if (splitBrain && s.processCommit === previous.processCommit && releaseCheckApplies(s, verifyRequired) && isUnverifiedLocalBuild(s)) {
+              return { state: 'occurred', value: s };
+            }
+            return stopUnowned(`локальная версия изменилась (${s.copyCommit}/${s.processCommit}) при ошибке install`);
+          }
+          if (releaseCheckApplies(s, verifyRequired) && isUnverifiedLocalBuild(s)) {
+            if (splitBrain || stamp(s.startedAt) >= recorded.at) return { state: 'occurred', value: s };
+          }
+          try {
+            if (confirmedTime && follows(sha, s.copyCommit) && follows(sha, s.processCommit)) return { state: 'occurred', value: s };
           } catch {}
           return { state: 'unknown' };
         }, () => cli('sh', ['-c', `${target.recipe.command} ${verb} "$1"`, 'deploy-local', sha], { cwd: request.worktree }), now() + 600_000, guard);
