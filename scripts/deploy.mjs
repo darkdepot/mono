@@ -121,8 +121,15 @@ function resolveMergeSize(request, entry, pr, files) {
     const presentPaths = files.filter(file => file.status !== 'removed' && !exclusionCategory(file.filename)).map(file => file.filename);
     const removedPaths = files.filter(file => file.status === 'removed' && !exclusionCategory(file.filename)).map(file => file.filename);
     const baseRef = SHA.test(pr?.base?.sha ?? '') ? pr.base.sha : (pr?.base?.ref ?? null);
+    let removedRef = baseRef ?? request.head;
+    if (removedPaths.length && baseRef) {
+      try {
+        const compared = gh(`repos/${request.repo}/compare/${encodeURIComponent(baseRef)}...${request.head}`);
+        if (SHA.test(compared?.merge_base_commit?.sha ?? '')) removedRef = compared.merge_base_commit.sha;
+      } catch {}
+    }
     const gitattributes = readGithubGitattributes(request.repo, request.head, presentPaths);
-    const baseGitattributes = removedPaths.length ? readGithubGitattributes(request.repo, baseRef ?? request.head, removedPaths) : null;
+    const baseGitattributes = removedPaths.length ? readGithubGitattributes(request.repo, removedRef, removedPaths) : null;
     return measureChangeSizeFromPrFiles(files, { forecast: pins?.sizeForecast ?? null, gitattributes, baseGitattributes });
   }
   return null;

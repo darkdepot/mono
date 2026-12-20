@@ -3394,4 +3394,13 @@ exec "${realGit}" "$@"
   } finally {
     process.env.PATH = prevPath;
   }
+
+  // Regression 3: POSIX character classes such as [[:digit:]] and [![:digit:]] in .gitattributes.
+  const { evaluateLinguistGenerated } = await import('./change-size.mjs');
+  const posixAttrs = { '.gitattributes': 'gen-[[:digit:]].js linguist-generated\nsrc/[![:digit:]]*.pb.go linguist-generated=true\n' };
+  const posixMatched = evaluateLinguistGenerated(
+    ['gen-7.js', 'gen-a.js', 'src/foo.pb.go', 'src/9bar.pb.go'],
+    posixAttrs,
+  );
+  assert.deepEqual([...posixMatched].sort(), ['gen-7.js', 'src/foo.pb.go']);
 });

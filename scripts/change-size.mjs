@@ -163,8 +163,29 @@ export function attributePathsFor(paths) {
     .map(dir => (dir ? `${dir}/.gitattributes` : ".gitattributes"));
 }
 
+const POSIX_CLASSES = Object.freeze({
+  alnum: "0-9A-Za-z",
+  alpha: "A-Za-z",
+  ascii: "\\x00-\\x7F",
+  blank: " \\t",
+  cntrl: "\\x00-\\x1F\\x7F",
+  digit: "0-9",
+  graph: "\\x21-\\x7E",
+  lower: "a-z",
+  print: "\\x20-\\x7E",
+  punct: "!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~",
+  space: " \\t\\n\\r\\v\\f",
+  upper: "A-Z",
+  word: "0-9A-Za-z_",
+  xdigit: "0-9A-Fa-f",
+});
+
 function escapeRegexChar(ch) {
   return /[.+^${}()|\\[\]]/.test(ch) ? `\\${ch}` : ch;
+}
+
+function escapeCharClassChar(ch) {
+  return /[\\\]^[-]/u.test(ch) ? `\\${ch}` : ch;
 }
 
 function globToRegex(pattern) {
@@ -209,24 +230,36 @@ function globToRegex(pattern) {
         neg = true;
         j += 1;
       }
-      if (j < pattern.length && pattern[j] === "]") j += 1;
+      let inner = "";
       let closed = false;
-      for (; j < pattern.length; j += 1) {
-        if (pattern[j] === "\\" && j + 1 < pattern.length) { j += 1; continue; }
-        if (pattern[j] === "]") { closed = true; break; }
+      if (j < pattern.length && pattern[j] === "]") {
+        inner += "\\]";
+        j += 1;
       }
-      if (closed) {
-        let inner = "";
-        for (let k = i + 1 + (neg ? 1 : 0); k < j; k += 1) {
-          if (pattern[k] === "\\" && k + 1 < j) {
-            inner += `\\${pattern[++k]}`;
-          } else if (pattern[k] === "]") {
-            inner += "\\]";
-          } else {
-            inner += pattern[k];
+      for (; j < pattern.length; j += 1) {
+        if (pattern[j] === "\\" && j + 1 < pattern.length) {
+          inner += escapeCharClassChar(pattern[++j]);
+          continue;
+        }
+        if (pattern[j] === "[" && pattern[j + 1] === ":") {
+          const end = pattern.indexOf(":]", j + 2);
+          if (end !== -1) {
+            const name = pattern.slice(j + 2, end);
+            if (Object.hasOwn(POSIX_CLASSES, name)) {
+              inner += POSIX_CLASSES[name];
+              j = end + 1;
+              continue;
+            }
           }
         }
-        body += `[${neg ? "^" : ""}${inner}]`;
+        if (pattern[j] === "]") {
+          closed = true;
+          break;
+        }
+        inner += pattern[j] === "[" ? "\\[" : pattern[j];
+      }
+      if (closed && inner) {
+        body += `(?:(?!/)[${neg ? "^" : ""}${inner}])`;
         i = j;
         continue;
       }
@@ -235,7 +268,11 @@ function globToRegex(pattern) {
     }
     body += escapeRegexChar(ch);
   }
-  return new RegExp(`^${body}$`, "u");
+  try {
+    return new RegExp(`^${body}$`, "u");
+  } catch {
+    return null;
+  }
 }
 
 function splitAttrLine(trimmed) {
@@ -318,7 +355,8 @@ function parseGitattributes(content, macros = new Map(), allowMacros = false) {
     const anchored = pattern.includes("/");
     const effective = pattern.startsWith("/") ? pattern.slice(1) : pattern;
     if (!effective) continue;
-    rules.push({ anchored, regex: globToRegex(effective), value });
+    const regex = globToRegex(effective);
+    if (regex) rules.push({ anchored, regex, value });
   }
   return rules;
 }

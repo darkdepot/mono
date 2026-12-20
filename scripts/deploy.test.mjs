@@ -2478,24 +2478,31 @@ test('MONO-977: deploy merge and outcome carry Размер: sizeLine from host 
   const outManual = await m.call('outcome');
   assert.equal(outManual.sizeLine, 'Размер: прогноза нет, факт 640 строк (тесты 41%), L');
 
-  // 3. Manual PR fallback respects linguist-generated from GitHub .gitattributes (head for present, base for removed).
+  // 3. Manual PR fallback respects linguist-generated from GitHub .gitattributes:
+  //    - POSIX classes such as [[:digit:]] work on head files (1001-line generated file -> XS);
+  //    - removed files read .gitattributes from merge_base_commit.sha even if current main already deleted the rule.
+  const FORK = 'f'.repeat(40);
   const g = fixture(t, [{ kind: 'pack' }]);
   g.mutate(s => {
+    s.comparisons[`main...${H}`] = { status: 'ahead', merge_base_commit: { sha: FORK }, files: [] };
     s.contentsByRef = {
-      [H]: { '.gitattributes': 'gen/** linguist-generated\n' },
-      main: { '.gitattributes': 'gen/** linguist-generated\nold.gen.js linguist-generated=true\n' },
+      [H]: { '.gitattributes': 'gen-[[:digit:]].ts linguist-generated\n' },
+      main: {},
+      [FORK]: { '.gitattributes': 'old.gen.js linguist-generated=true\n' },
     };
     s.files = [
-      { filename: 'gen/schema.ts', additions: 1001, deletions: 0, status: 'added', patch: '@@' },
+      { filename: 'gen-4.ts', additions: 1001, deletions: 0, status: 'added', patch: '@@' },
       { filename: 'old.gen.js', additions: 0, deletions: 1001, status: 'removed', patch: '@@' },
+      { filename: '.gitattributes', additions: 0, deletions: 1, status: 'removed', patch: '@@' },
     ];
   });
   const mergedGenerated = await g.call('merge');
-  assert.equal(mergedGenerated.size.lines, 0);
+  assert.equal(mergedGenerated.size.lines, 1);
+  assert.equal(mergedGenerated.size.files, 1);
   assert.equal(mergedGenerated.size.actual, 'XS');
   assert.equal(mergedGenerated.size.excluded.generated, 2);
   assert.deepEqual(mergedGenerated.size.reasons, []);
-  assert.equal(mergedGenerated.sizeLine, 'Размер: прогноза нет, факт 0 строк (тесты: нет строк), XS');
+  assert.equal(mergedGenerated.sizeLine, 'Размер: прогноза нет, факт 1 строк (тесты 0%), XS');
   const outGenerated = await g.call('outcome');
-  assert.equal(outGenerated.sizeLine, 'Размер: прогноза нет, факт 0 строк (тесты: нет строк), XS');
+  assert.equal(outGenerated.sizeLine, 'Размер: прогноза нет, факт 1 строк (тесты 0%), XS');
 });
