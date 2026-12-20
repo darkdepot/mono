@@ -1277,6 +1277,67 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   return { reason, receipt: { path: verifiedReceiptFile, runId: receipt.runId, digest: digest(receipt) } };
 }
 
+const checkTerminal = check => check.__typename === "CheckRun"
+  ? check.status === "COMPLETED"
+  : check.__typename === "StatusContext" && ["SUCCESS", "FAILURE", "ERROR"].includes(check.state);
+const checkPassing = check => check.__typename === "CheckRun"
+  ? check.status === "COMPLETED" && ["SUCCESS", "SKIPPED", "NEUTRAL"].includes(check.conclusion)
+  : check.__typename === "StatusContext" && check.state === "SUCCESS";
+
+// Resolve required status checks from branch protection and rulesets while dropping checks
+// from inactive rulesets (evaluate/disabled) or rulesets GitHub is not enforcing on this PR.
+export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = () => null, pr, final = pr, checks = [], head = pr?.headRefOid, branchProtectionChecks = [] }) {
+  requireThat(branchProtectionChecks.every(name => typeof name === "string" && name.trim()), "invalid required checks");
+  const activeChecks = [], ignored = [];
+  for (const rule of rules.filter(item => item?.type === "required_status_checks")) {
+    requireThat(Array.isArray(rule.parameters?.required_status_checks), "required status rule incomplete");
+    const contexts = rule.parameters.required_status_checks.map(check => check?.context);
+    requireThat(contexts.every(name => typeof name === "string" && name.trim()), "invalid required checks");
+    const enforcement = typeof rule.enforcement === "string"
+      ? rule.enforcement
+      : Number.isInteger(rule.ruleset_id) && rule.ruleset_id > 0 ? rulesetEnforcement(rule.ruleset_id) : null;
+    if (["evaluate", "disabled"].includes(enforcement)) {
+      for (const name of contexts)
+        ignored.push({ name, reason: `ruleset enforcement is ${enforcement}`, ...(Number.isInteger(rule.ruleset_id) ? { rulesetId: rule.ruleset_id } : {}) });
+      continue;
+    }
+    activeChecks.push(...contexts);
+  }
+  const uniqueActive = [...new Set(activeChecks)];
+  const protectedSet = new Set(branchProtectionChecks);
+  const nonBotChecks = checks.filter(check => {
+    const name = checkName(check);
+    return !greptileAppCheck(check) && !BOTS.recognized.includes(name);
+  });
+  const prNotBlockedByRuleset =
+    pr?.state === "OPEN" && final?.state === "OPEN" &&
+    pr?.isDraft !== true && final?.isDraft !== true &&
+    pr?.mergeable === "MERGEABLE" && final?.mergeable === "MERGEABLE" &&
+    ["CLEAN", "UNSTABLE"].includes(pr?.mergeStateStatus) &&
+    ["CLEAN", "UNSTABLE"].includes(final?.mergeStateStatus) &&
+    nonBotChecks.length > 0 &&
+    nonBotChecks.every(check => check.head === head && checkTerminal(check)) &&
+    nonBotChecks.some(checkPassing);
+  const present = new Set(checks.map(checkName));
+  const enforced = [];
+  for (const name of uniqueActive) {
+    if (prNotBlockedByRuleset && !protectedSet.has(name) && !present.has(name)) {
+      ignored.push({ name, reason: `not enforced by GitHub on this PR (${final.mergeStateStatus}) and absent from CI checks` });
+    } else {
+      enforced.push(name);
+    }
+  }
+  const requiredChecks = [...new Set([...branchProtectionChecks, ...enforced])];
+  const requiredSet = new Set(requiredChecks);
+  const seenIgnored = new Set();
+  const effectiveIgnored = ignored.filter(item => {
+    if (requiredSet.has(item.name) || seenIgnored.has(item.name)) return false;
+    seenIgnored.add(item.name);
+    return true;
+  });
+  return { requiredChecks, ignored: effectiveIgnored };
+}
+
 export function readShipSnapshot(repo, number, deadline = Infinity, botSince = null, { greptileCalls = false, managed = false, accepted = [] } = {}) {
   const gh = (...args) => {
     const remaining = deadline - Date.now();
@@ -1327,14 +1388,25 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
     if (![403, 404].includes(error.httpStatus)) throw error;
     rulesEvidence = { available: false, reason: `rules unavailable on this plan/visibility (HTTP ${error.httpStatus})` };
   }
-  const requiredChecks = [...new Set([
-    ...(pr.baseRef?.branchProtectionRule?.requiredStatusCheckContexts ?? []),
-    ...rules.filter(rule => rule.type === "required_status_checks").flatMap(rule => {
-      requireThat(Array.isArray(rule.parameters?.required_status_checks), "required status rule incomplete");
-      return rule.parameters.required_status_checks.map(check => check.context);
-    }),
-  ])];
-  requireThat(requiredChecks.every(name => typeof name === "string" && name.trim()), "invalid required checks");
+  const branchProtectionChecks = pr.baseRef?.branchProtectionRule?.requiredStatusCheckContexts ?? [];
+  requireThat(branchProtectionChecks.every(name => typeof name === "string" && name.trim()), "invalid required checks");
+  const rulesetEnforcementMap = new Map();
+  for (const rule of rules.filter(item => item?.type === "required_status_checks")) {
+    requireThat(Array.isArray(rule.parameters?.required_status_checks), "required status rule incomplete");
+    requireThat(rule.parameters.required_status_checks.every(check => typeof check?.context === "string" && check.context.trim()), "invalid required checks");
+    if (typeof rule.enforcement !== "string" && Number.isInteger(rule.ruleset_id) && rule.ruleset_id > 0 && !rulesetEnforcementMap.has(rule.ruleset_id)) {
+      let enforcement = null;
+      try {
+        const ruleset = gh("api", `repos/${repo}/rulesets/${rule.ruleset_id}`);
+        if (!ruleset || typeof ruleset !== "object" || Array.isArray(ruleset))
+          throw new ShipPending("ruleset response incomplete");
+        enforcement = typeof ruleset.enforcement === "string" ? ruleset.enforcement : null;
+      } catch (error) {
+        if (![403, 404].includes(error.httpStatus)) throw error;
+      }
+      rulesetEnforcementMap.set(rule.ruleset_id, enforcement);
+    }
+  }
   function checksFor(head) {
     let headStartedAt;
     const checks = pages('query($owner:String!,$name:String!,$head:GitObjectID!,$after:String){repository(owner:$owner,name:$name){object(oid:$head){... on Commit{committedDate statusCheckRollup{contexts(first:100,after:$after){nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt checkSuite{commit{oid} app{slug}}} ... on StatusContext{context state createdAt targetUrl creator{__typename login}}} pageInfo{hasNextPage endCursor}}}}}}}',
@@ -1361,6 +1433,12 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
     .map(comment => ({ id: comment.node_id, body: comment.body, user: comment.user, reviewBot: isReviewBot(comment.user), head: comment.commit_id, createdAt: comment.created_at ?? comment.submitted_at, updatedAt: comment.updated_at ?? comment.submitted_at }));
   const final = graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid createdAt state isDraft author{login} mergeStateStatus mergeable baseRefName baseRefOid baseRef{branchProtectionRule{requiredStatusCheckContexts}}}}}', variables).repository.pullRequest;
   requireThat(final.headRefOid === head && final.baseRefName === pr.baseRefName && final.baseRefOid === pr.baseRefOid && canonical(final.baseRef) === canonical(pr.baseRef), "head/base policy changed during GitHub read");
+  const { requiredChecks, ignored } = filterEnforcedRulesetChecks({
+    rules,
+    rulesetEnforcement: id => rulesetEnforcementMap.get(id) ?? null,
+    pr, final, checks, head, branchProtectionChecks,
+  });
+  if (rulesEvidence.available && ignored.length) rulesEvidence = { ...rulesEvidence, unenforcedChecks: ignored };
   return { ...final, head, headStartedAt, ciHistory, botSince, rules: rulesEvidence, requiredChecks, checks, threads, viewer, reviews, botComments, greptile,
     ...(greptileCalls ? { inlineComments } : {}) };
 }
@@ -1480,8 +1558,13 @@ export function evaluateShip(snapshot, judgment, policy = {}, verifiedBotFix = n
     if (pass && (check.__typename === "StatusContext" || check.conclusion === "SUCCESS")) botSuccessful.add(name);
   }
   for (const name of requiredShipChecks(s, policy)) {
-    if (!s.checks.some(c => (c.name ?? c.context) === name) || pendingChecks.has(name)) pending(`required check ${name} absent or pending`);
-    else requireThat(successful.has(name), `required check ${name} not successful`);
+    const present = s.checks.some(c => (c.name ?? c.context) === name);
+    if (!present || pendingChecks.has(name)) {
+      const ciPending = [...pendingChecks].some(check => !isBotCheck(check, s, policy));
+      pending(!present && s.checks.length > 0 && !ciPending
+        ? `required check ${name} absent or pending (not among current CI checks on head)`
+        : `required check ${name} absent or pending`);
+    } else requireThat(successful.has(name), `required check ${name} not successful`);
   }
   if (!policy.botOutcome && !policy.botUnavailable?.trim()) for (const name of expectedBotChecks(policy)) {
     if (solelyGreptile(name, s)) {

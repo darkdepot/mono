@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { MAC_TESTS, evaluateShip, validatePreflight, verifyPreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification, greenCiCheckNames, dropGreenCiFindings } from "./gate.mjs";
+import { MAC_TESTS, evaluateShip, validatePreflight, verifyPreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification, greenCiCheckNames, dropGreenCiFindings, readShipSnapshot } from "./gate.mjs";
 import { REVIEW_PRODUCER, digest, validateEvidenceGrants } from "./runtime.mjs";
 import { hostRunMarker, settleHostRun } from "./review-rounds.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding, reviewVerdict } from "./test-fixtures/review-clis.mjs";
@@ -3610,4 +3610,152 @@ exec "${realGit}" "$@"
     posixAttrs,
   );
   assert.deepEqual([...posixMatched].sort(), ['gen-7.js', 'src/foo.pb.go']);
+});
+
+test('MONO-739: readShipSnapshot ignores inactive or GitHub-unenforced ruleset checks while keeping enforced ones', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-739-gh-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const scenarioFile = path.join(dir, 'scenario.json');
+  fs.writeFileSync(path.join(dir, 'gh'), `#!${process.execPath}
+const fs = require('node:fs');
+const s = JSON.parse(fs.readFileSync(${JSON.stringify(scenarioFile)}, 'utf8'));
+const args = process.argv.slice(2);
+const send = v => { process.stdout.write(JSON.stringify(v) + '\\n'); process.exit(0); };
+const fail = (status, msg) => { process.stdout.write(JSON.stringify({ status: String(status), message: msg }) + '\\n'); process.stderr.write('gh: ' + msg + ' (HTTP ' + status + ')\\n'); process.exit(1); };
+const query = args.find(a => a.startsWith('query=')) || '';
+if (args.includes('user')) send({ login: 'worker' });
+if (args.includes('--slurp')) send([[]]);
+const rulesetArg = args.find(a => /\\/rulesets\\/\\d+$/.test(a));
+if (rulesetArg) {
+  const id = rulesetArg.split('/').at(-1);
+  const entry = (s.rulesets || {})[id];
+  if (!entry) fail(404, 'Not Found');
+  if (entry.status) fail(entry.status, 'ruleset error');
+  send(entry);
+}
+if (args.some(a => a.includes('/rules/branches/'))) send(s.rules || []);
+if (query.includes('statusCheckRollup')) send({ data: { repository: { object: { committedDate: '2026-12-12T00:00:00Z', statusCheckRollup: { contexts: { nodes: s.checks || [], pageInfo: { hasNextPage: false, endCursor: null } } } } } } });
+if (query.includes('reviewThreads')) send({ data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+send({ data: { repository: { pullRequest: s.pr } } });
+`, { mode: 0o755 });
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${dir}${path.delimiter}${prevPath}`;
+  t.after(() => { process.env.PATH = prevPath; });
+
+  const basePr = (overrides = {}) => ({
+    headRefOid: head, createdAt: '2026-12-12T00:00:00Z', state: 'OPEN', isDraft: false,
+    author: { login: 'worker' }, mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE',
+    baseRefName: 'main', baseRefOid: 'b'.repeat(40),
+    baseRef: { branchProtectionRule: null }, ...overrides,
+  });
+  const staleRules = [{
+    type: 'required_status_checks', ruleset_id: 19054929, ruleset_source_type: 'Repository', ruleset_source: 'darkdepot/zeni',
+    parameters: { required_status_checks: [{ context: 'Verify' }, { context: 'Subscription DB gate' }] },
+  }];
+  const zeniChecks = [
+    { __typename: 'CheckRun', name: 'Можно вливать', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } } },
+    { __typename: 'CheckRun', name: 'Greptile Review', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { commit: { oid: head }, app: { slug: 'greptile-apps' } } },
+  ];
+
+  // 1. Zeni scenario: active ruleset on a plan where GitHub does not enforce it (CLEAN + completed CI, stale checks absent).
+  fs.writeFileSync(scenarioFile, JSON.stringify({
+    pr: basePr(), rules: staleRules, rulesets: { 19054929: { id: 19054929, name: 'main-required-checks', enforcement: 'active' } }, checks: zeniChecks,
+  }));
+  const zeniSnap = readShipSnapshot('darkdepot/zeni', 1109);
+  assert.deepEqual(zeniSnap.requiredChecks, []);
+  assert.deepEqual(zeniSnap.rules.unenforcedChecks.map(item => item.name), ['Verify', 'Subscription DB gate']);
+  assert.equal(evaluateShip(zeniSnap, judgment(), { botChecks: ['Greptile Review'] }), 'all ship conditions satisfied');
+
+  // 2. Inactive ruleset (evaluate / disabled) is excluded even if PR is BLOCKED for another reason.
+  for (const enforcement of ['evaluate', 'disabled']) {
+    fs.writeFileSync(scenarioFile, JSON.stringify({
+      pr: basePr({ mergeStateStatus: 'BLOCKED' }), rules: staleRules,
+      rulesets: { 19054929: { id: 19054929, name: 'main-required-checks', enforcement } }, checks: zeniChecks,
+    }));
+    const snap = readShipSnapshot('darkdepot/zeni', 1109);
+    assert.deepEqual(snap.requiredChecks, [], enforcement);
+    assert.ok(snap.rules.unenforcedChecks.every(item => item.reason.includes(enforcement)));
+  }
+
+  // 3. Genuinely enforced active ruleset (BLOCKED/UNKNOWN when check absent) MUST stay required and wait.
+  for (const state of ['BLOCKED', 'UNKNOWN']) {
+    fs.writeFileSync(scenarioFile, JSON.stringify({
+      pr: basePr({ mergeStateStatus: state, mergeable: state === 'UNKNOWN' ? 'UNKNOWN' : 'MERGEABLE' }),
+      rules: staleRules, rulesets: { 19054929: { id: 19054929, enforcement: 'active' } }, checks: zeniChecks,
+    }));
+    const snap = readShipSnapshot('darkdepot/zeni', 1109);
+    assert.deepEqual(snap.requiredChecks, ['Verify', 'Subscription DB gate']);
+    assert.throws(() => evaluateShip(snap, judgment(), { botChecks: ['Greptile Review'] }), err => err.constructor.name === 'ShipPending');
+  }
+
+  // 4. Never drop ruleset checks on a draft PR, while a CI check is still pending, when only bot checks ran,
+  // or when the check comes from classic branchProtectionRule.
+  const keepCases = [
+    ['draft PR', { pr: basePr({ isDraft: true }), checks: zeniChecks }],
+    ['pending CI check', { pr: basePr(), checks: [...zeniChecks, { __typename: 'CheckRun', name: 'build', status: 'IN_PROGRESS', conclusion: null, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } } }] }],
+    ['only bot checks', { pr: basePr(), checks: [zeniChecks[1]] }],
+    ['classic branch protection', { pr: basePr({ baseRef: { branchProtectionRule: { requiredStatusCheckContexts: ['Verify'] } } }), checks: zeniChecks }],
+  ];
+  for (const [label, extra] of keepCases) {
+    fs.writeFileSync(scenarioFile, JSON.stringify({
+      rules: staleRules, rulesets: { 19054929: { id: 19054929, enforcement: 'active' } }, ...extra,
+    }));
+    const snap = readShipSnapshot('darkdepot/zeni', 1109);
+    assert.ok(snap.requiredChecks.includes('Verify'), label);
+  }
+
+  // 5. Ruleset metadata 403/404 falls back safely; 500 fails closed as retryable ShipPending.
+  for (const status of [403, 404]) {
+    fs.writeFileSync(scenarioFile, JSON.stringify({
+      pr: basePr(), rules: staleRules, rulesets: { 19054929: { status } }, checks: zeniChecks,
+    }));
+    const snap = readShipSnapshot('darkdepot/zeni', 1109);
+    assert.deepEqual(snap.requiredChecks, []);
+    fs.writeFileSync(scenarioFile, JSON.stringify({
+      pr: basePr({ mergeStateStatus: 'BLOCKED' }), rules: staleRules, rulesets: { 19054929: { status } }, checks: zeniChecks,
+    }));
+    assert.deepEqual(readShipSnapshot('darkdepot/zeni', 1109).requiredChecks, ['Verify', 'Subscription DB gate']);
+  }
+  fs.writeFileSync(scenarioFile, JSON.stringify({
+    pr: basePr(), rules: staleRules, rulesets: { 19054929: { status: 500 } }, checks: zeniChecks,
+  }));
+  assert.throws(() => readShipSnapshot('darkdepot/zeni', 1109), err => err.constructor.name === 'ShipPending' && /HTTP 500/.test(err.message));
+
+  // 6. Mixed rulesets: evaluate + active naming the same check keeps it required when BLOCKED, and does not list it in unenforcedChecks.
+  fs.writeFileSync(scenarioFile, JSON.stringify({
+    pr: basePr({ mergeStateStatus: 'BLOCKED' }),
+    rules: [
+      { type: 'required_status_checks', ruleset_id: 1, parameters: { required_status_checks: [{ context: 'Verify' }] } },
+      { type: 'required_status_checks', ruleset_id: 2, parameters: { required_status_checks: [{ context: 'Verify' }] } },
+    ],
+    rulesets: { 1: { id: 1, enforcement: 'evaluate' }, 2: { id: 2, enforcement: 'active' } },
+    checks: zeniChecks,
+  }));
+  const mixedSnap = readShipSnapshot('darkdepot/zeni', 1109);
+  assert.deepEqual(mixedSnap.requiredChecks, ['Verify']);
+  assert.equal(mixedSnap.rules.unenforcedChecks, undefined);
+  assert.throws(() => evaluateShip(mixedSnap, judgment(), { botChecks: ['Greptile Review'] }),
+    err => err.constructor.name === 'ShipPending' && /required check Verify absent or pending \(not among current CI checks on head\)/.test(err.message));
+
+  // 7. UNSTABLE PR due to failed bot check still drops unenforced ruleset checks, while unwaived failed CI still fails.
+  const unstableChecks = [
+    zeniChecks[0],
+    { __typename: 'CheckRun', name: 'Greptile Review', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { commit: { oid: head }, app: { slug: 'greptile-apps' } } },
+  ];
+  fs.writeFileSync(scenarioFile, JSON.stringify({
+    pr: basePr({ mergeStateStatus: 'UNSTABLE' }), rules: staleRules,
+    rulesets: { 19054929: { id: 19054929, enforcement: 'active' } }, checks: unstableChecks,
+  }));
+  const unstableSnap = readShipSnapshot('darkdepot/zeni', 1109);
+  assert.deepEqual(unstableSnap.requiredChecks, []);
+  assert.equal(evaluateShip(unstableSnap, judgment(), { botChecks: ['Greptile Review'], botOutcome: 'ответил' }), 'all ship conditions satisfied');
+
+  // 8. Unknown or empty enforcement strings fail closed when GitHub reports BLOCKED.
+  for (const enforcement of ['', 'unknown']) {
+    fs.writeFileSync(scenarioFile, JSON.stringify({
+      pr: basePr({ mergeStateStatus: 'BLOCKED' }), rules: staleRules,
+      rulesets: { 19054929: { id: 19054929, enforcement } }, checks: zeniChecks,
+    }));
+    assert.deepEqual(readShipSnapshot('darkdepot/zeni', 1109).requiredChecks, ['Verify', 'Subscription DB gate']);
+  }
 });
