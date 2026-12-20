@@ -3365,8 +3365,18 @@ test('MONO-933: QA publication on >50KB comments recovers from persisted-output 
   f.child.push({ type: 'tool_result', tool_use_id: 'pub-big', content: [{ type: 'text', text: persisted }] });
   f.sync();
 
-  // PreToolUse rejects save_comment with persisted-output guidance while pages are incomplete.
-  f.action(use('blocked-write', linear + 'save_comment', { issueId: issue, body }), null, /сохранён в файл.*limit/u);
+  // Append-only transcript: a timeout on save_comment stays fatal, while a real PreToolUse hook refusal allows paginated recovery.
+  const blockedWrite = use('blocked-write', linear + 'save_comment', { issueId: issue, body });
+  f.child.push(blockedWrite);
+  f.sync();
+  const blockedRes = f.hookRun(blockedWrite);
+  refused(blockedRes, /сохранён в файл.*limit/u);
+  f.child.push({ type: 'tool_result', tool_use_id: blockedWrite.id, is_error: true, content: 'Request timed out' });
+  f.action(use('blocked-after-timeout', linear + 'list_comments', { issueId: issue, limit: 1 }), null, /сохранён в файл.*limit/u);
+  f.child.pop();
+  f.child.push({ type: 'tool_result', tool_use_id: blockedWrite.id, is_error: true,
+    content: 'PreToolUse:mcp__linear__save_comment hook error: ' + blockedRes.stderr });
+  f.sync();
 
   // Page 1 succeeds, page 2 hits >50KB persisted-output, stale cursor retry is rejected before execution and kept in the log.
   f.action(use('p1', linear + 'list_comments', { issueId: issue, limit: 2 }),

@@ -1,9 +1,9 @@
 // Native Claude evidence. Only assistant tool_use and its matching user
 // tool_result can change state. Never search in prompts or returned prose.
 import { localHistory } from './workbench-products.mjs';
-import { wbName } from './workbench-host.mjs';
+import { diagnostic, wbName } from './workbench-host.mjs';
 import { isDeepStrictEqual } from 'node:util';
-import { commentPages, failedResponse, isWrite, linearScope, listedResources, sameAsset, uuid } from './workbench-linear.mjs';
+import { commentPages, failedResponse, isWrite, linearScope, listedResources, PERSISTED_COMMENTS_REASON, sameAsset, uuid } from './workbench-linear.mjs';
 
 export const need = (ok, reason) => { if (!ok) throw new Error(reason); };
 const linear = 'mcp__linear__';
@@ -308,10 +308,25 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
     const event = events[i];
     if (event.type === 'tool_result' && event.tool_use_id) outcome.set(event.tool_use_id, { event, index: i });
   }
+  const hookDiagnostic = id === 'qa' && bundle?.product && role?.name
+    ? diagnostic(role.name, new Error(PERSISTED_COMMENTS_REASON), bundle.product).message
+    : null;
   const blockedCursorCall = (call, index) => {
     const entry = outcome.get(call.id);
     return !!entry && entry.event.is_error === true && entry.index > index &&
       !events.slice(index + 1, entry.index).some(e => e.type === 'instruction');
+  };
+  const blockedPersistedWrite = (call, index) => {
+    if (!hookDiagnostic || !blockedCursorCall(call, index)) return false;
+    let text;
+    try { text = resultText(outcome.get(call.id).event.content); } catch { return false; }
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') return false;
+    } catch { /* plain text */ }
+    return trimmed === hookDiagnostic || trimmed.endsWith(': ' + hookDiagnostic) || trimmed.endsWith('\n' + hookDiagnostic);
   };
   const recovery = call => {
     const op = call.name.slice(linear.length);
@@ -464,11 +479,14 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
         'нет результата предыдущего вызова. Перечитайте состояние без повтора');
       const reference = !(parent && event.id === read) && scope.reference(op, input);
       need(!reference || bundle?.mode !== 'probe', 'другая цель приватной пробы');
-      // Only a failed read-only list_comments with a stale cursor can be
-      // skipped in append-only replay, including while reconciling an
-      // uncertain write. Never excuse a write tool_use.
-      if (id === 'qa' && !reference && !pending.size && blockedCursorCall(event, index) &&
-          scope.canExcuseBlockedCursor(op, input)) {
+      // A failed read-only stale-cursor list_comments (including during
+      // reconciliation) or an exact PreToolUse hook block for persisted
+      // comments can be skipped in append-only replay. Other write errors
+      // (such as timeouts) are never excused.
+      if (id === 'qa' && !reference && !pending.size &&
+          ((blockedCursorCall(event, index) && scope.canExcuseBlockedCursor(op, input)) ||
+           (!uncertain.size && blockedPersistedWrite(event, index) &&
+            (op !== 'create_attachment_from_upload' || uploaded) && scope.canExcusePersistedWrite(op, input)))) {
         skippedBlocked.add(event.id);
         continue;
       }
@@ -492,6 +510,11 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       // Compare the entire command once, never parse shell syntax.
       if (id === 'qa' && name === 'Bash' && transfers.size) {
         need(put, 'повтор передачи PUT без новой подготовки');
+        if (!pending.size && !uncertain.size && blockedPersistedWrite(event, index) &&
+            input.command === put && !input.run_in_background && scope.canExcusePersistedWrite('Bash', prepared)) {
+          skippedBlocked.add(event.id);
+          continue;
+        }
         scope.checkUpload(prepared.title ?? prepared.filename);
         checkPut(event, prepared);
         need(input.command === put, 'команда PUT не совпадает с подготовленной передачей QA');

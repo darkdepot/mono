@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from './test-fixtures/shard.mjs';
+import { diagnostic } from './workbench-host.mjs';
 import { replay, verifyReadback } from './workbench-log.mjs';
-import { linearScope } from './workbench-linear.mjs';
+import { linearScope, PERSISTED_COMMENTS_REASON } from './workbench-linear.mjs';
 
 const team = '00000000-0000-4000-a000-000000000010';
 const project = '00000000-0000-4000-a000-000000000001';
@@ -314,9 +315,12 @@ test('MONO-933: persisted >50KB list_comments does not brick QA, parent or stage
   const persisted = '<persisted-output>\nOutput too large (56.4KB). Full output saved to: /tmp/tool-results/list.txt\n\nPreview (first 2KB):\n{"comments":[\n</persisted-output>';
   const launch = { id: 'run-933', mainVideo: null };
   const body = 'report ' + launch.id;
-  const bundle = { binding, mode: 'work' };
+  const bundle = { binding, mode: 'work', product: 'sample' };
   const qaTarget = { ...target, issue: task.id, issueId: issue };
-  const qaRole = { tools: ['Read', 'ToolSearch', ...['get_issue', 'list_comments', 'save_comment', 'prepare_attachment_upload', 'create_attachment_from_upload'].map(op => linear + op)], optionalTools: [] };
+  const qaRole = { name: 'mono-sample-wb-' + 'a'.repeat(20) + '-qa',
+    tools: ['Read', 'ToolSearch', ...['get_issue', 'list_comments', 'save_comment', 'prepare_attachment_upload', 'create_attachment_from_upload'].map(op => linear + op)], optionalTools: [] };
+  const hookBlock = 'PreToolUse:mcp__linear__save_comment hook error: ' +
+    diagnostic(qaRole.name, new Error(PERSISTED_COMMENTS_REASON), bundle.product).message;
   const tools = new Set(qaRole.tools);
   const use = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
   const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
@@ -347,22 +351,26 @@ test('MONO-933: persisted >50KB list_comments does not brick QA, parent or stage
   assert.throws(() => replay([...pubStart, use('w1', 'save_comment', { issueId: issue, body })],
     { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
     /сохранён в файл.*limit/u);
-  // A save_comment with is_error: true (e.g. timeout) after persisted list_comments is NEVER excused, preventing duplicate writes.
-  assert.throws(() => replay([
-    ...pubStart,
-    use('timed-out', 'save_comment', { issueId: issue, body }), rawRes('timed-out', 'Request timed out', true),
-    use('s1', 'list_comments', { issueId: issue, limit: 1 }), okRes('s1', { comments: [], hasNextPage: false }),
-    use('dup', 'save_comment', { issueId: issue, body }),
-  ], { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
-  /сохранён в файл.*limit/u);
-  assert.throws(() => replay([
-    ...pubStart,
-    use('bypass', 'save_comment', { issueId: issue, body }), okRes('bypass', { id: reportId, issueId: issue, body, parentId: null }),
-    use('s1', 'list_comments', { issueId: issue, limit: 1 }),
-  ], { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
-  /сохранён в файл.*limit/u);
+  // A save_comment with a timeout, partial text, tampered body, or non-error execution is NEVER excused.
+  for (const [id, payload, res] of [
+    ['timed-out', { issueId: issue, body }, rawRes('timed-out', 'Request timed out', true)],
+    ['partial', { issueId: issue, body }, rawRes('partial', 'PreToolUse hook error: ' + PERSISTED_COMMENTS_REASON, true)],
+    ['json-err', { issueId: issue, body }, rawRes('json-err', JSON.stringify({ error: hookBlock }), true)],
+    ['tampered', { issueId: issue, body: 'tampered' }, rawRes('tampered', hookBlock, true)],
+    ['bypass', { issueId: issue, body }, okRes('bypass', { id: reportId, issueId: issue, body, parentId: null })],
+  ]) {
+    assert.throws(() => replay([
+      ...pubStart,
+      use(id, 'save_comment', payload), res,
+      use('s1', 'list_comments', { issueId: issue, limit: 1 }), okRes('s1', { comments: [], hasNextPage: false }),
+      use('dup', 'save_comment', { issueId: issue, body }),
+    ], { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
+    /сохранён в файл.*limit/u, id);
+  }
+  // An exact PreToolUse hook block for persisted comments stays in the append-only transcript and permits paginated recovery.
   const page2Persisted = [
     ...pubStart,
+    use('w0', 'save_comment', { issueId: issue, body }), rawRes('w0', hookBlock, true),
     use('p1', 'list_comments', { issueId: issue, limit: 2 }), okRes('p1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
     use('p2', 'list_comments', { issueId: issue, limit: 2, cursor: c1 }), rawRes('p2', persisted),
   ];
