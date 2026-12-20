@@ -501,7 +501,8 @@ export function verifyRestoredWorkbench(location, journal, places, target, progr
   if (!ready) return;
   const expected = target('v' + ready.version);
   const codex = places.find(p => p.kind === 'codex' && p.place === journal.codex);
-  requireState(codex?.verified && codex.actual === ready.version, 'не восстановлена версия Codex');
+  requireState(codex?.verified && codex.actual === ready.version && codex.folders.length === 1,
+    `${journal.codex}: не восстановлена единственная копия Codex, ожидалась ${ready.version}, найдена ${codex?.actual || 'неизвестная версия'}`);
   checkWorkbenchProfiles(ready, location.home, expected.sha, places);
   const release = checkCaches(ready, expected, true);
   const rebuilt = build(location, places, ready.version, expected, ready);

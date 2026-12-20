@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { run, releaseGit, codexProof, codexMarketplace, codexRef, codexEntries, verifyClaudeMarketplace } from './pack-catalog.mjs';
+import { run, releaseGit, codexProof, codexRef, codexEntries, verifyClaudeMarketplace } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 export { verifyTree };
 import { spawn } from 'node:child_process';
@@ -150,14 +150,14 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
 function installedEntries(place, env, wave) {
   if (place.kind === 'claude') return claudeEntries(place).filter(row => !row.projectPath);
   return codexEntries(place, env).filter(row => row.pluginId === plugin).map(row => ({
-    version: row.version, installPath: row.source?.path, ...codexProof(row.source?.path, env, wave),
+    version: row.version, enabled: row.enabled, installPath: row.source?.path, ...codexProof(row.source?.path, env, wave),
   }));
 }
 
 // The settings reader consumes the public inventory, without recovery metadata.
 export function installed(place, env) {
   const entries = installedEntries(place, env, true);
-  return place.kind === 'claude' ? entries : entries.map(({ revision, ...row }) => row);
+  return place.kind === 'claude' ? entries : entries.map(({ revision, enabled, ...row }) => row);
 }
 function versionContext(place, expected, actual) {
   return `${place.place}: expected ${expected.version}, found ${actual || 'unknown'}`;
@@ -167,6 +167,7 @@ function inspect(place, expected, { env, wave }, pins = true) {
   try {
     entries = installedEntries(place, env, wave);
     if (!entries.length) throw new Error('plugin not installed');
+    if (place.kind === 'codex' && entries.some(row => row.enabled === false)) throw new Error('Codex plugin disabled');
     if (pins && place.kind === 'codex' && codexRef(place) !== expected.tag) throw new Error('Codex config ref differs');
     if (pins && place.kind === 'claude') {
       const settings = readJson(path.join(place.place, 'settings.json')), known = readJson(path.join(place.place, 'plugins/known_marketplaces.json'));
@@ -255,7 +256,12 @@ function pinClaude(place, tag, env, original) {
 }
 function pinCodex(place, tag, env) {
   const options = { env: { ...env, CODEX_HOME: place.place } };
-  if (codexMarketplace(place) !== null) run('codex', ['plugin', 'marketplace', 'remove', marketplace], options);
+  // Codex resolves all equivalent TOML forms. Only its explicit absence
+  // response is safe to ignore when bootstrapping a profile.
+  try { run('codex', ['plugin', 'marketplace', 'remove', marketplace], options); }
+  catch (error) {
+    if (error.status !== 1 || error.stderr?.trim() !== 'Error: marketplace `mono-marketplace` is not configured or installed') throw error;
+  }
   run('codex', ['plugin', 'marketplace', 'add', 'darkdepot/mono', '--ref', tag], options);
 }
 function put(place, expected, env, original) {
@@ -718,10 +724,6 @@ export async function installPack(input, overrides = {}) {
       }
       if (wb && (!progress.workbench || progress.outcome)) {
         progress.workbench = { ...beginWorkbench(wb, before.map(previousState)), rolesOnly, codex: activeCodex };
-      } else if (wb && !resumingRollback) {
-        // A saved rollback plan (for example before verifyDrain) is not proof
-        // of the current copies. Recheck without replacing the rollback plan.
-        for (const place of before) if (place.kind === 'codex') previousState(place);
       }
       if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex))
         throw new Error('Workbench: resume the installation with the original product settings');
@@ -830,6 +832,9 @@ export async function installPack(input, overrides = {}) {
             admit(() => {
               if (canonical(workbenchLocation(options)) !== canonical(wb))
                 throw new Error('Workbench: product changed during installation');
+              // Neither the saved rollback plan nor a pre-drain snapshot
+              // proves the copies that we are about to replace.
+              if (wb) for (const place of current) if (place.kind === 'codex') previousState(place);
               admitted = true;
               // Synchronous replacements hold Deploy's QA and settings locks
               // until the final place has been verified.

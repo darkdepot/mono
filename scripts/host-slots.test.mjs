@@ -186,5 +186,7 @@ test('a missing lock helper leaves the stale file intact and allows a free secon
       assert.equal(owner.slot, 2);
       assert.equal(fs.readFileSync(file, 'utf8'), 'stale');
     } finally { owner.release(); }
+    await assert.rejects(acquireHostSlot({ dir, count: 1, signal: AbortSignal.timeout(1000) }), /host slot cleanup requires/);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'stale');
   } finally { process.env.PATH = saved; }
 });

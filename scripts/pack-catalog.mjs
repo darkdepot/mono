@@ -40,7 +40,7 @@ export function codexProof(folder, env, wave) {
 
 // Accept the literal table emitted by the CLI; refuse ambiguous/unsupported TOML
 // rather than interpreting another profile's setting or editing config ourselves.
-export function codexMarketplace(place) {
+function codexMarketplace(place) {
   const file = path.join(place.place, 'config.toml');
   if (!fs.existsSync(file)) return null;
   const sections = [...fs.readFileSync(file, 'utf8').matchAll(/(?:^|\n)[ \t]*\[[ \t]*marketplaces[ \t]*\.[ \t]*(?:mono-marketplace|"mono-marketplace"|'mono-marketplace')[ \t]*\][ \t]*(?:#[^\n]*)?\r?\n([\s\S]*?)(?=\n[ \t]*\[|$)/g)];

@@ -96,7 +96,6 @@ function claimOne(file, label) {
   catch (error) { if (error.code === 'EEXIST') return null; throw error; }
   finally { try { fs.unlinkSync(temp); } catch {} }
 }
-let warnedCleanup = false;
 function reclaim(file, beforeReclaim) {
   let fd;
   try { fd = fs.openSync(file, 'r'); } catch { return; } // Gone or unreadable: never evict.
@@ -109,24 +108,30 @@ function reclaim(file, beforeReclaim) {
       if (!tryDescriptorLock(fd, { exclusive: true, label: 'host slot cleanup' })) return;
     } catch (error) {
       // No safe cleanup here. Other slots can still be claimed normally.
-      if (!warnedCleanup) process.stderr.write(`mono host slots: ${error.message}; leaving ${file} in place\n`);
-      warnedCleanup = true;
-      return;
+      return { error };
     }
     const seen = fs.fstatSync(fd, { bigint: true });
     const current = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
     if (current?.ino !== seen.ino || current.dev !== seen.dev) return;
     fs.unlinkSync(file);
-    return true;
+    return { removed: true };
   } finally { fs.closeSync(fd); }
 }
 function tryTake(dir, count, label, beforeReclaim) {
+  let blocked = 0, failure;
   for (let n = 1; n <= count; n++) {
     const file = path.join(dir, `slot-${n}`);
     let token = claimOne(file, label);
-    if (!token && reclaim(file, beforeReclaim)) token = claimOne(file, label);
+    if (!token) {
+      const cleanup = reclaim(file, beforeReclaim);
+      if (cleanup?.error) { blocked++; failure = cleanup.error; }
+      if (cleanup?.removed) token = claimOne(file, label);
+    }
     if (token) return { file, token, slot: n };
   }
+  // A live owner can release a slot. If all owners are dead and cleanup
+  // itself is unavailable, waiting for a release would never finish.
+  if (failure && blocked === count) throw failure;
   return null;
 }
 
