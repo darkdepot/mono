@@ -171,6 +171,39 @@ test('dispatch pins the plugin script folder and refuses resume when that folder
     } finally {
       try { process.kill(sized.pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
     }
+    // MONO-978: polish task (without `Размер:` in body) accepts orchestrator `--size-forecast`,
+    // pins it into `pins.json` without changing the Issue body, and rejects invalid/conflicting forecasts.
+    const snapshotPolish = path.join(scratch, 'snapshot-polish');
+    const polishBody = '# Доводка\n# Что сделать\nPolish QA noise\n# Готовность агента\nAFK\n# Зависимости\n- Причина задачи: доводка\n# Как проверить\nRun verification\n# Ключевые контракты\nKeep roots\nРиск: risky\n';
+    write(path.join(snapshotPolish, 'issue-MONO-996.md'), polishBody);
+    for (const file of ['approval.md', 'project-brief.md', 'prd.md', 'tech-spec.md']) write(path.join(snapshotPolish, file), 'Approved fixture');
+    ideaDispatchFixture(snapshotPolish, 'MONO-996');
+    const badForecast = spawnSync(process.execPath, [path.join(pack, 'scripts/orchestrator/dispatch.mjs'), '--issue', 'MONO-996', '--root', root, '--config', config, '--snapshot', snapshotPolish, '--skills-root', helper, '--worker-writable-roots', writable, '--size-forecast', 'XXL'], { cwd: repo, env, encoding: 'utf8' });
+    assert.equal(badForecast.status, 1);
+    assert.match(badForecast.stderr, /--size-forecast must be one of: XS, S, M, L, XL/);
+    const conflictForecast = spawnSync(process.execPath, [path.join(pack, 'scripts/orchestrator/dispatch.mjs'), '--issue', 'MONO-998', '--root', root, '--config', config, '--snapshot', snapshotSized, '--skills-root', helper, '--worker-writable-roots', writable, '--size-forecast', 'S'], { cwd: repo, env, encoding: 'utf8' });
+    assert.equal(conflictForecast.status, 1);
+    assert.match(conflictForecast.stderr, /--size-forecast \(S\) differs from Issue Размер: \(M\)/);
+    const polish = JSON.parse(run(process.execPath, [path.join(pack, 'scripts/orchestrator/dispatch.mjs'), '--issue', 'MONO-996', '--root', root, '--config', config, '--snapshot', snapshotPolish, '--skills-root', helper, '--worker-writable-roots', writable, '--size-forecast', 'S']));
+    try {
+      const polishPins = JSON.parse(fs.readFileSync(polish.pins.file));
+      assert.equal(polishPins.sizeForecast, 'S');
+      assert.equal(fs.readFileSync(path.join(polish.snapshot, 'issue-MONO-996.md'), 'utf8'), polishBody, 'polish Issue body stays unchanged');
+      // Verify the pinned polish forecast reaches both the review line and merge closeout formatting.
+      const { validatePreflight } = await import('./gate.mjs');
+      const { formatSizeLine, summarizeEntries } = await import('./change-size.mjs');
+      const size = summarizeEntries([{ path: 'src/polish.css', lines: 12, binary: false }], { forecast: polishPins.sizeForecast });
+      const reviewLine = validatePreflight({
+        producer: 'gate-review-v3', head: 'a'.repeat(40), base: 'b'.repeat(40),
+        review: { outcome: 'clean', round: 1, limit: 2, record: { findings: [] } },
+        verification: { exitCode: null }, workerVerification: { head: 'a'.repeat(40), exitCode: 0 },
+        consistency: { passed: true, error: null }, size,
+      }, 'a'.repeat(40), 'b'.repeat(40));
+      assert.match(reviewLine, /Размер: прогноз S, факт 12 строк \(тесты 0%\), XS/);
+      assert.equal(formatSizeLine(size), 'Размер: прогноз S, факт 12 строк (тесты 0%), XS');
+    } finally {
+      try { process.kill(polish.pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
     const rendered = fs.readFileSync(launched.dispatchFile, 'utf8'); assert.ok(rendered.includes(path.join(pack, 'skills/deliver/SKILL.md')));
     assert.ok(rendered.includes(`--pack-root '${pack}'`)); assert.ok(!rendered.includes('--source-commit'));
     const spawnRequest = JSON.parse(fs.readFileSync(launched.spawnFile));

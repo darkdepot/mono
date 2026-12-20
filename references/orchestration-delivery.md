@@ -331,7 +331,15 @@ that passed or none saved; a failed or open one reaches the closeout only) (open
 `remarks.json` entries and the `polish`/`standGap` rows of their `gate.json`, ids
 prefixed by the source task, once each; a gate row is the ledger entry only for the
 same finding: bug, build, scope and pass). Changes go through its own PR, ship, QA
-and `mono:deploy`; the project pass runs on its build, a defect there is a held-chain
+and `mono:deploy`; before launching a polish task that needs a PR, the orchestrator
+does NOT edit the polish Issue body or the package record (scope, record hash,
+and IS-003/IS-004 stay unchanged). Instead, it forecasts the polish T-shirt size
+from the QA noise rows, sets the Linear `estimate` using the same separate-update
+and read-back rule (`scripts/linear-estimates.mjs`, `linearEstimates.scale`,
+default `tshirt`), records the forecast T-shirt line (and any S1 estimate-failure
+wording) in its QA/closeout comment, and passes `--size-forecast <XS|S|M|L|XL>`
+to `dispatch.mjs` so launch pins carry `sizeForecast` into every review line and
+the merge closeout `Размер:` line. The project pass runs on its build, a defect there is a held-chain
 task and touched looks are rechecked on the chain's last build. That project pass
 carries the polish duty whenever a polish task on the new rules is held before it
 or merged after its polish pass: save its `project-expected.json` with `polish: true`,
@@ -361,7 +369,9 @@ the four lists and, on success, marks the row `closedWithoutChanges` with
 defect on `main-final` is a fix task from current main with an ordinary PR; after it
 merges, the polish closes on the new main SHA and touched looks are rechecked
 there. Log the closure time in the ledger (measurement). Close the task and the
-project with all four lists; the project closes without a proven mobile release by
+project with all four lists; a polish task closed without a PR stays without a
+Linear estimate and its closeout comment carries «без прогноза, без PR». The
+project closes without a proven mobile release by
 the result's `closing` line verbatim: «мобильный выпуск решает владелец». Without a
 project the polish task comes from `mono:issue` (`skills/issue/references/polish.md`);
 a stand gap still out of reach closes with it in the final comment, no new polish.

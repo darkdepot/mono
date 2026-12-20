@@ -683,3 +683,265 @@ test('MONO-645: CLI choose uses the main transport, refuses a new conflict in ei
   }
   assert.deepEqual(fs.readFileSync(main), before[0]);
 });
+
+test('MONO-978: linearEstimates.scale defaults to tshirt, validates all 4 scales, and keeps zero/extended values unreachable', async t => {
+  const {
+    ESTIMATE_SCALES, ESTIMATE_TABLES, estimateForSize, resolveEstimateScale,
+    validateLinearEstimatesConfig,
+  } = await import('./linear-estimates.mjs');
+  const { TSHIRT_SIZES } = await import('./change-size.mjs');
+
+  assert.deepEqual(ESTIMATE_SCALES, ['tshirt', 'fibonacci', 'exponential', 'linear']);
+  assert.deepEqual(TSHIRT_SIZES.map(s => estimateForSize(s, 'tshirt')), [1, 2, 3, 5, 8]);
+  assert.deepEqual(TSHIRT_SIZES.map(s => estimateForSize(s, 'fibonacci')), [1, 2, 3, 5, 8]);
+  assert.deepEqual(TSHIRT_SIZES.map(s => estimateForSize(s, 'exponential')), [1, 2, 4, 8, 16]);
+  assert.deepEqual(TSHIRT_SIZES.map(s => estimateForSize(s, 'linear')), [1, 2, 3, 4, 5]);
+
+  // Zero and extended scale values (0, 6, 13, 21, 32) are unreachable across every scale/size.
+  const reachable = new Set(ESTIMATE_SCALES.flatMap(scale => Object.values(ESTIMATE_TABLES[scale])));
+  for (const forbidden of [0, 6, 13, 21, 32]) assert.equal(reachable.has(forbidden), false, String(forbidden));
+  assert.throws(() => estimateForSize('XXL', 'tshirt'), /unknown size/);
+  assert.throws(() => estimateForSize('больше XL', 'tshirt'), /unknown size/);
+  assert.throws(() => estimateForSize('M', 'points'), /unknown scale/);
+
+  // Absent setting defaults to tshirt; explicit valid scales are read as product choices.
+  assert.equal(resolveEstimateScale({}), 'tshirt');
+  const defaultRead = readSettings({ config: { projectName: 'Fixture' }, overlay: false });
+  assert.deepEqual(defaultRead.effective.linearEstimates, { scale: 'tshirt' });
+  assert.equal(defaultRead.sources['linearEstimates.scale'], 'pack');
+  assert.deepEqual(defaultRead.errors, []);
+
+  for (const scale of ESTIMATE_SCALES) {
+    const read = readSettings({ config: { projectName: 'Fixture', linearEstimates: { scale } }, overlay: false });
+    assert.deepEqual(read.effective.linearEstimates, { scale });
+    assert.equal(read.sources['linearEstimates.scale'], 'product');
+    assert.deepEqual(read.errors, []);
+  }
+
+  for (const bad of [null, 'tshirt', [], { scale: 'points' }, { scale: null }, { scale: 'tshirt', allowZero: true }]) {
+    assert.throws(() => validateLinearEstimatesConfig(bad), /linearEstimates:/);
+    const read = readSettings({ config: { projectName: 'Fixture', linearEstimates: bad }, overlay: false });
+    assert.ok(read.errors.some(err => err.startsWith('linearEstimates:')), JSON.stringify(bad));
+  }
+
+  // `settings.mjs choose` rejects invalid scale and keeps config untouched, accepts valid scale.
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-estimates-choose-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(repo, '.agents'));
+  const main = path.join(repo, CONFIG_FILE);
+  fs.writeFileSync(main, JSON.stringify({ schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } }));
+  const beforeBytes = fs.readFileSync(main);
+  const badChoose = spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', 'linearEstimates.scale=points'], { encoding: 'utf8' });
+  assert.equal(badChoose.status, 3, badChoose.stderr);
+  assert.match(badChoose.stderr, /linearEstimates\.scale/);
+  assert.deepEqual(fs.readFileSync(main), beforeBytes);
+  const okChoose = spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', 'linearEstimates.scale=exponential'], { encoding: 'utf8' });
+  assert.equal(okChoose.status, 0, okChoose.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(main, 'utf8')).linearEstimates.scale, 'exponential');
+});
+
+test('MONO-978: Linear estimate write/read-back protocol covers creation, S1 failures, lost response, and polish', async () => {
+  const { createIssueWithEstimate, applyLinearEstimate, applyPolishEstimate, POLISH_NO_PR_LINE } = await import('./linear-estimates.mjs');
+
+  // 1. Create without estimate, read back, then set estimate separately and read back.
+  {
+    const log = [];
+    let stored = null;
+    const res = await createIssueWithEstimate({
+      issuePayload: { title: 'Task 1', team: 'Mono', estimate: 99 },
+      size: 'M',
+      scale: 'tshirt',
+      createIssue: async payload => {
+        log.push(['create', Object.hasOwn(payload, 'estimate')]);
+        stored = { id: 'MONO-1001', estimate: null };
+        return stored;
+      },
+      getIssue: async id => { log.push(['get', id]); return { ...stored }; },
+      updateEstimate: async (id, value) => { log.push(['update', id, value]); stored.estimate = value; },
+    });
+    assert.deepEqual(log, [['create', false], ['get', 'MONO-1001'], ['update', 'MONO-1001', 3], ['get', 'MONO-1001']]);
+    assert.equal(res.estimate.ok, true);
+    assert.equal(res.estimate.status, 'confirmed');
+    assert.equal(res.estimate.expected, 3);
+    assert.equal(res.estimate.actual, 3);
+  }
+
+  // 2. Polish issue at package creation (size: null) never calls updateEstimate.
+  {
+    let updates = 0;
+    const res = await createIssueWithEstimate({
+      issuePayload: { title: 'Доводка', team: 'Mono' },
+      size: null,
+      createIssue: async () => ({ id: 'MONO-1002', estimate: null }),
+      getIssue: async () => ({ id: 'MONO-1002', estimate: null }),
+      updateEstimate: async () => { updates += 1; },
+    });
+    assert.equal(updates, 0);
+    assert.equal(res.estimate.status, 'omitted');
+  }
+
+  // 3. Refusal on write -> «без оценки», no retry.
+  {
+    let updates = 0;
+    const res = await applyLinearEstimate({
+      issueId: 'MONO-1003',
+      size: 'L',
+      scale: 'tshirt',
+      updateEstimate: async () => { updates += 1; throw new Error('forbidden'); },
+      readEstimate: async () => { throw new Error('should not read'); },
+    });
+    assert.equal(updates, 1);
+    assert.equal(res.ok, false);
+    assert.equal(res.summary, 'без оценки');
+  }
+
+  // 4a. Mismatched read-back -> clear with null and read back -> «оценку сняли».
+  {
+    const calls = [];
+    let current = 4;
+    const res = await applyLinearEstimate({
+      issueId: 'MONO-1004',
+      size: 'M',
+      scale: 'tshirt',
+      updateEstimate: async (_id, val) => { calls.push(['update', val]); if (val === null) current = null; },
+      readEstimate: async () => { calls.push(['read']); return current; },
+    });
+    assert.deepEqual(calls, [['update', 3], ['read'], ['update', null], ['read']]);
+    assert.equal(res.ok, false);
+    assert.equal(res.cleared, true);
+    assert.equal(res.summary, 'оценка не подтверждена: записали M (3), прочитали 4; оценку сняли');
+  }
+
+  // 4b. Mismatched read-back where clear fails -> «снять не удалось».
+  {
+    const res = await applyLinearEstimate({
+      issueId: 'MONO-1005',
+      size: 'M',
+      scale: 'tshirt',
+      updateEstimate: async (_id, val) => { if (val === null) throw new Error('clear failed'); },
+      readEstimate: async () => 4,
+    });
+    assert.equal(res.cleared, false);
+    assert.equal(res.summary, 'оценка не подтверждена: записали M (3), прочитали 4; снять не удалось');
+  }
+
+  // 4c. Mismatched read-back where estimate remains non-null after clear -> «снять не удалось».
+  {
+    const res = await applyLinearEstimate({
+      issueId: 'MONO-1006',
+      size: 'M',
+      scale: 'tshirt',
+      updateEstimate: async () => {},
+      readEstimate: async () => 4,
+    });
+    assert.equal(res.cleared, false);
+    assert.equal(res.summary, 'оценка не подтверждена: записали M (3), прочитали 4; снять не удалось');
+  }
+
+  // 5a. Read-back unavailable -> send null once; accepted -> «оценку сняли без проверки» (no second read).
+  {
+    const calls = [];
+    const res = await applyLinearEstimate({
+      issueId: 'MONO-1007',
+      size: 'S',
+      scale: 'tshirt',
+      updateEstimate: async (_id, val) => { calls.push(['update', val]); },
+      readEstimate: async () => { calls.push(['read']); throw new Error('network down'); },
+    });
+    assert.deepEqual(calls, [['update', 2], ['read'], ['update', null]]);
+    assert.equal(res.cleared, true);
+    assert.equal(res.summary, 'оценка не подтверждена: чтение недоступно; оценку сняли без проверки');
+  }
+
+  // 5b. Read-back unavailable + clear refused -> «снять не удалось».
+  {
+    const res = await applyLinearEstimate({
+      issueId: 'MONO-1008',
+      size: 'S',
+      scale: 'tshirt',
+      updateEstimate: async (_id, val) => { if (val === null) throw new Error('clear refused'); },
+      readEstimate: async () => { throw new Error('network down'); },
+    });
+    assert.equal(res.cleared, false);
+    assert.equal(res.summary, 'оценка не подтверждена: чтение недоступно; снять не удалось');
+  }
+
+  // 6. Lost response on update: reads Issue by key and repeats only the update (zero duplicate createIssue).
+  {
+    let creates = 0, updates = 0, stored = null;
+    const res = await createIssueWithEstimate({
+      issuePayload: { title: 'Lost reply task', team: 'Mono' },
+      size: 'L',
+      scale: 'exponential',
+      createIssue: async () => { creates += 1; stored = { id: 'MONO-1009', estimate: null }; return stored; },
+      getIssue: async () => ({ ...stored }),
+      updateEstimate: async (_id, val) => {
+        updates += 1;
+        if (updates === 1) throw Object.assign(new Error('socket hang up'), { lostResponse: true });
+        stored.estimate = val;
+      },
+    });
+    assert.equal(creates, 1, 'no duplicate Issue created on lost update response');
+    assert.equal(updates, 2, 'only the estimate update is repeated once');
+    assert.equal(res.estimate.ok, true);
+    assert.equal(res.estimate.actual, 8);
+  }
+
+  // 6b. Lost response where the write actually landed -> read-back confirms without repeating update.
+  {
+    let updates = 0;
+    const res = await applyLinearEstimate({
+      issueId: 'MONO-1010',
+      size: 'XL',
+      scale: 'linear',
+      updateEstimate: async () => {
+        updates += 1;
+        throw Object.assign(new Error('timeout after commit'), { lostResponse: true });
+      },
+      readEstimate: async () => 5,
+    });
+    assert.equal(updates, 1);
+    assert.equal(res.ok, true);
+    assert.equal(res.actual, 5);
+  }
+
+  // 7. Polish after QA: without PR leaves estimate empty + «без прогноза, без PR»; with PR uses U5/S1.
+  {
+    let touched = 0;
+    const noPr = await applyPolishEstimate({
+      issueId: 'MONO-1011',
+      hasPr: false,
+      updateEstimate: async () => { touched += 1; },
+      readEstimate: async () => { touched += 1; return null; },
+    });
+    assert.equal(touched, 0);
+    assert.equal(noPr.forecast, null);
+    assert.equal(noPr.commentLine, POLISH_NO_PR_LINE);
+
+    let stored = null;
+    const withPr = await applyPolishEstimate({
+      issueId: 'MONO-1011',
+      hasPr: true,
+      size: 'S',
+      scale: 'tshirt',
+      updateEstimate: async (_id, val) => { stored = val; },
+      readEstimate: async () => stored,
+    });
+    assert.equal(withPr.ok, true);
+    assert.equal(withPr.forecast, 'S');
+    assert.equal(withPr.actual, 2);
+    assert.equal(withPr.commentLine, 'Прогноз доводки: S, оценка Linear: 2');
+
+    const failedPolish = await applyPolishEstimate({
+      issueId: 'MONO-1011',
+      hasPr: true,
+      size: 'M',
+      scale: 'tshirt',
+      updateEstimate: async () => { throw new Error('denied'); },
+      readEstimate: async () => null,
+    });
+    assert.equal(failedPolish.ok, false);
+    assert.equal(failedPolish.forecast, 'M');
+    assert.equal(failedPolish.commentLine, 'Прогноз доводки: M, оценка Linear: без оценки');
+  }
+});
