@@ -282,7 +282,7 @@ const roundElapsed = review => Number.isFinite(timestamp(review.startedAt)) ? `;
 export const EXITS = "pick an exit yourself, record it with «Решил сам:» and tell the owner (no question): merge what is done (behind a flag if incomplete) " +
   "and file the rest as successor issues; move the open findings to successor issues; or park the task";
 const FAST_FIX = 'fix, run the full verification on the final head and request it with workerVerification {head, exitCode: 0}';
-const HOST_FAST_FIX = 'fix and request the final head; the collection runs the full verification on the host';
+const HOST_FAST_FIX = 'fix and request the final head; the collection verifies it on the host';
 // The worker cannot rerun a check that needs the host (process table): it fixes from this line and the log.
 const hostFailure = verification => `verification failed on this head on the host (exit ${verification.exitCode}); fix and request again, ` +
   `the same head too for a flaky run; log ${verification.log}${verification.tail ? `; tail: ${clip(verification.tail.slice(-2000), 2000)}` : ''}`;
@@ -323,9 +323,10 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
     let runs;
     try { runs = read("api", `repos/${MONO_REPO}/actions/workflows/validate.yml/runs?event=pull_request&head_sha=${head}`).workflow_runs; }
     catch { return null; }
-    const run = runs.find(r => r.head_sha === head && r.event === "pull_request" && r.path === VALIDATION_FILES[0] &&
+    if (!Array.isArray(runs)) return null;
+    const run = runs.find(r => Number.isSafeInteger(r.id) && r.id > 0 && r.head_sha === head && r.event === "pull_request" && r.path === VALIDATION_FILES[0] &&
       r.head_repository?.full_name === MONO_REPO && r.head_branch === pins.branch &&
-      r.pull_requests?.some(pr => pr.head.sha === head && pr.base.ref === "main"));
+      r.pull_requests?.some(pr => pr.head?.sha === head && pr.base?.ref === "main"));
     if (run?.status === "completed") {
       if (run.conclusion !== "success") return { refusal: `validate run ${run.id} on ${head}: ${run.conclusion}; fix or rerun CI and request again` };
       return { id: run.id, head, base, conclusion: run.conclusion };
@@ -381,9 +382,10 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
         // Seatbelt cannot be nested. Only the installed pack's trusted test
         // runs here. All code from the head still runs inside Seatbelt.
         preparing = "installed macOS sandbox test";
+        delete env.MONO_TEST_SHARD;
+        delete env.MONO_TEST_SHARD_REPORT;
+        delete env.NODE_TEST_CONTEXT;
         const testEnv = { ...env, MONO_REQUIRE_HOST_SANDBOX: "1" };
-        delete testEnv.MONO_TEST_SHARD;
-        delete testEnv.NODE_TEST_CONTEXT;
         execFileSync(process.execPath, ["--test", "--test-name-pattern=^macOS sandbox permits", path.join(scriptDir, "host-verification-sandbox.test.mjs")],
           { cwd: scriptDir, env: testEnv, stdio: ["ignore", fd, fd], timeout: 60_000 });
       }
@@ -596,6 +598,14 @@ export function sourceReceipts(evidenceRoot, pinsFile, current) {
 function receiptHistory(evidenceRoot, pinsFile) {
   return receiptHistoryEntries(evidenceRoot).flatMap(({ receipt }) =>
     sameAttempt(receipt.pins?.file, pinsFile) ? [receipt] : []);
+}
+
+export function releasePass(evidenceRoot, binding, head, base) {
+  return receiptHistory(evidenceRoot, binding.file).find(receipt =>
+    receipt.producer === REVIEW_PRODUCER && receipt.head === head && receipt.base === base &&
+    canonical(receipt.pins) === canonical(binding) && receipt.consistency?.passed === true && receipt.consistency.error === null &&
+    receipt.verification?.host === true && receipt.verification.head === head && receipt.verification.exitCode === 0 &&
+    !receipt.verification.ci && !receipt.verification.hostArgs && !receiptHasOpenHostRun(evidenceRoot, receipt));
 }
 
 export function lateFixReceipt(pins, entries, head) {
@@ -841,11 +851,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     // Skipped only where the answer is the blocked refusal anyway (not-reviewed twice, no stored round to reuse).
     if (hostVerify && !screen && (prior.reuse || prior.notReviewed < 2)) {
       const mono = standardMono(pins);
-      const passed = mono && pins.release && receiptHistory(evidenceRoot, request.pins.file).find(receipt =>
-        receipt.producer === REVIEW_PRODUCER && receipt.head === head && receipt.base === base &&
-        canonical(receipt.pins) === canonical(request.pins) && receipt.consistency?.passed && !receipt.consistency.error &&
-        receipt.verification?.host && receipt.verification.head === head && receipt.verification.exitCode === 0 &&
-        !receipt.verification.ci && !receipt.verification.hostArgs && !receiptHasOpenHostRun(evidenceRoot, receipt));
+      const passed = mono && pins.release && releasePass(evidenceRoot, request.pins, head, base);
       if (passed) verification = { ...passed.verification, reusedFrom: passed.runId };
       else {
         const ci = await reviewCI(pins, repo, head, base);
@@ -1399,7 +1405,8 @@ preflight request: {product,collectionId,root,worktree,head,issue?,skillsRoot,ri
   collect:true runs the read-only review round first (reviewer and checker from different model families, both CLIs logged in by subscription),
   and records verification unrun (exitCode null); one gate-review-v3 receipt per collectionId.
   Pinned hostVerification (BASE orchestration.delivery.hostVerification): collect:true first runs the pinned verification in a clean checkout of the head
-  outside the worker sandbox (log in <evidenceRoot>/verification/); exit 0 passes in place of workerVerification, a red head spends no round.
+  outside the worker sandbox (log in <evidenceRoot>/verification/). Mono on macOS can pair green validate on that head with focused host tests.
+  Releases still require full verification. Exit 0 passes in place of workerVerification, a red head spends no round.
   Strict path warns after ${ROUND_LIMIT} rounds and accepts non-dangerous leftovers as successors. Fast path verifies fixes after one round per contract. Blocking findings need a checked fix. The same head reuses its round; not-reviewed spends nothing.
   not-reviewed names review.cause: environment (every failed role attempt timed out, met a sleeping host, the network, a login still failing after its refresh, an overloaded model or a rate limit)
   or review (anything else, and older receipts); with host load at the start and end of the round and a sleep flag. Twice in a row on a head is blocked:

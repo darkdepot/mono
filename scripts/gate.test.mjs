@@ -928,7 +928,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.deepEqual([reviewCalls(bin).length, receipt.review.spent, receipt.consistency.passed, git('status', '--porcelain')], [0, false, true, '']);
         fs.unlinkSync(path.join(scratch, 'verify-probe'));
         // The same head again (a flaky run): the verification reruns, then the round runs.
-        receipt = await round(at(first, 3), 1, /fail: review not-converged \(round 1 of 1\); fix and request the final head; the collection runs the full verification on the host/);
+        receipt = await round(at(first, 3), 1, /fail: review not-converged \(round 1 of 1\); fix and request the final head; the collection verifies it on the host/);
         assert.deepEqual([runs().length, receipt.review.spent, receipt.verification.exitCode], [3, true, 0]);
         // Fast path: the fixed head passes on the host verification without a second round.
         const fixed = commit('export const fixed = 1;\n'), calls = reviewCalls(bin).length;
@@ -2211,4 +2211,26 @@ test("Mono review accepts only the validate workflow for this head and unchanged
     assert.equal(await check({}, { read: () => assert.fail("unexpected CI query") }, commit()), null);
     fs.writeFileSync(path.join(repo, name), "trusted");
   }
+});
+
+test("a Mono release reuses only a settled full pass for the same attempt, head and base", async t => {
+  const { releasePass } = await import("./gate.mjs");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-release-pass-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const pins = { file: path.join(root, "dispatch/MONO-1-a1/pins.json"), digest: "a".repeat(64) };
+  const base = "b".repeat(40), collectionId = `preflight-collect:${head}:1`;
+  const verification = { host: true, head, exitCode: 0 };
+  const receipt = { producer: REVIEW_PRODUCER, pins, head, base, collectionId, verification, consistency: { passed: true, error: null } };
+  fs.mkdirSync(path.join(root, "history"));
+  const save = change => fs.writeFileSync(path.join(root, "history/receipt.json"), JSON.stringify({ receipt: { ...receipt, ...change } }));
+  for (const change of [{ pins: { ...pins, digest: "old" } }, { head: base }, { base: head }, { consistency: { passed: false } },
+    { verification: { ...verification, exitCode: 1 } }, { verification: { ...verification, ci: { head }, hostArgs: MAC_TESTS } }]) {
+    save(change);
+    assert.equal(releasePass(root, pins, head, base), undefined);
+  }
+  save({});
+  assert.deepEqual(releasePass(root, pins, head, base), receipt);
+  fs.mkdirSync(path.join(root, "verification"));
+  fs.writeFileSync(hostRunMarker(root, collectionId), JSON.stringify({ collectionId, pinsFile: pins.file }));
+  assert.equal(releasePass(root, pins, head, base), undefined);
 });
