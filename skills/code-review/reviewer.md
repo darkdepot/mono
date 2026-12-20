@@ -18,6 +18,7 @@ connectors, subagents or background jobs. Read files only. Do not inspect auth,
 signing keys or credentials. Never run project commands or tests. Git repository
 access is neutralized in the role environment. Use the supplied pinned diff and
 direct file reads; do not override the environment or inspect future commits.
+Binary blobs are omitted from worktree; check binaryObjects (pinned ls-tree at head: path, mode, type, size, oid) before claiming a binary file is missing.
 Never claim a gate outcome.
 
 Return ONLY the reviewer JSON schema: completed=true, reviewedFiles, findings.
