@@ -1510,6 +1510,28 @@ test('unreadable, ambiguous, symlink and special gitdir files cannot justify QA 
   checkRefusal(linked);
 });
 
+test('stale worktree entries and legacy gitfile productRoots do not mark unrelated directories as registered', t => {
+  const { f, linked, pointer } = outsideWorktree(t);
+  const stale = path.join(f.env.HOME, 'stale');
+  const add = spawnSync('git', ['-C', f.cwd, 'worktree', 'add', '--detach', stale], { env: fixtureGitEnv, encoding: 'utf8' });
+  assert.equal(add.status, 0, add.stderr);
+  const staleAdmin = path.resolve(stale, fs.readFileSync(path.join(stale, '.git'), 'utf8').trim().slice('gitdir: '.length));
+  fs.rmSync(stale, { recursive: true, force: true });
+  const unrelated = path.join(f.env.HOME, 'unrelated');
+  fs.mkdirSync(unrelated);
+  assert.equal(registeredCheckout(f.ready, unrelated), false);
+  assert.equal(registeredCheckout({ productRoot: f.cwd }, unrelated), false);
+  assert.equal(registeredCheckout({ productRoot: linked }, unrelated), false);
+  fs.unlinkSync(pointer);
+  assert.equal(registeredCheckout(f.ready, linked), true);
+  assert.equal(registeredCheckout(f.ready, unrelated), false);
+  // Non-ENOENT errors on a worktree target parent still fail closed.
+  fs.writeFileSync(stale, 'not-a-directory');
+  assert.equal(registeredCheckout(f.ready, unrelated), true);
+  fs.writeFileSync(path.join(staleAdmin, 'gitdir'), path.join(stale, 'nested', '.git') + '\n');
+  assert.equal(registeredCheckout(f.ready, unrelated), true);
+});
+
 test('registered checkout and linked tree outside the Linear folder refuse partial ancestry before QA state-write', t => {
   const { f, linked, gitDir, common, pointer, checkRefusal } = outsideWorktree(t);
   for (const dir of [f.cwd, linked]) {

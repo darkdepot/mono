@@ -210,17 +210,18 @@ export function registrations(file, mode = 'work') {
 }
 
 // Git keeps the reverse link even if the worktree loses its .git file.
-// Only the parent of that file has to exist. Relative links start at the
-// worktree's administrative directory, not at the caller's cwd.
+// Only the parent of that file has to exist; stale entries whose parent
+// directory is gone cannot match an existing cwd. Relative links start at
+// the worktree's administrative directory, not at the caller's cwd.
 function linkedCheckout(copies, locations) {
   const seen = new Set();
   for (const copy of copies) {
-    const common = copy.common?.dir ?? path.join(copy.dir, '.git');
-    if (seen.has(common)) continue;
-    const current = physical(common);
+    const gitDir = copy.common?.dir ?? path.join(copy.dir, '.git');
+    const current = copy.common || !fs.lstatSync(gitDir).isFile() ? physical(gitDir) : worktreeOwner(copy.dir, true);
     if (copy.common && !isDeepStrictEqual(current, copy.common)) return true;
-    seen.add(common);
-    const trees = path.join(common, 'worktrees');
+    if (seen.has(current.dir)) continue;
+    seen.add(current.dir);
+    const trees = path.join(current.dir, 'worktrees');
     if (!fs.lstatSync(trees, { throwIfNoEntry: false })) continue;
     physical(trees);
     for (const name of fs.readdirSync(trees, { encoding: 'buffer' })) {
@@ -229,7 +230,9 @@ function linkedCheckout(copies, locations) {
       const link = gitLine(path.join(admin, 'gitdir'));
       if (!link.endsWith('/.git')) return true;
       const target = path.isAbsolute(link) ? link : admin + '/' + link;
-      const parent = physical(fs.realpathSync.native(path.dirname(target)));
+      let parent;
+      try { parent = physical(fs.realpathSync.native(path.dirname(target))); }
+      catch (error) { if (error?.code === 'ENOENT') continue; throw error; }
       if (locations.some(location => knownLocation(location, parent))) return true;
     }
   }
