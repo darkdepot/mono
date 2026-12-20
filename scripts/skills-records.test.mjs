@@ -2701,7 +2701,7 @@ for(const mode of ['gated-after-save','ungated-parallel','gated-before-save','wr
  if(mode==='gated-after-save')assert.equal(r.status,'passed',JSON.stringify(r));
  else{assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);}
 });
-for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-encoded','insert-after-angle','mismatched-self-link','formatting-only-unrelated','inline-code-literal','fenced-code-literal'])test(`MONO-930 nothing-saved recovery link and autolink boundaries (${mode})`,t=>{
+for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-encoded','retarget-to-self-link','retarget-to-self-link-narrowed','insert-after-other-line','replace-narrowed-other-line','replace-all-mixed-case-partial','replace-all-mixed-case-complete','double-scheme-autolink','mismatched-self-link','formatting-only-unrelated','inline-code-literal','fenced-code-literal','indented-code-literal','indented-code-narrowed-angle'])test(`MONO-930 nothing-saved recovery link and autolink boundaries (${mode})`,t=>{
  const f=textFixture(t,'claude','defer');
  const cases={
   'bare-angle':{
@@ -2732,12 +2732,57 @@ for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-e
    final:'Источник: [запись](<https://example.test/%D0%BD%D0%BE%D0%B2%D0%B0%D1%8F>).',
    ok:true,
   },
-  'insert-after-angle':{
-   prior:'Источник: [запись](<https://example.test/a>).',
-   bad:[{op:'insert_after',anchor:'[запись](https://example.test/a)',text:' (верно)'}],
-   retry:[{op:'insert_after',anchor:'[запись](<https://example.test/a>)',text:' (верно)'}],
-   final:'Источник: [запись](<https://example.test/a>) (верно).',
+  'retarget-to-self-link':{
+   prior:'* [https://example.test/b](<https://example.test/a>)',
+   bad:[{op:'replace',old_string:'- [https://example.test/b](https://example.test/a)',new_string:'- [https://example.test/b](https://example.test/b)'}],
+   retry:[{op:'replace',old_string:'* [https://example.test/b](<https://example.test/a>)',new_string:'* [https://example.test/b](<https://example.test/b>)'}],
+   final:'* [https://example.test/b](<https://example.test/b>)',
    ok:true,
+  },
+  'retarget-to-self-link-narrowed':{
+   prior:'* [https://example.test/b](<https://example.test/a>)',
+   bad:[{op:'replace',old_string:'- [https://example.test/b](https://example.test/a)',new_string:'- [https://example.test/b](https://example.test/b)'}],
+   retry:[{op:'replace',old_string:'(<https://example.test/a>)',new_string:'(<https://example.test/b>)'}],
+   final:'* [https://example.test/b](<https://example.test/b>)',
+   ok:true,
+  },
+  'insert-after-other-line':{
+   prior:'A: старое\nB: готово',
+   bad:[{op:'insert_after',anchor:'A: готово',text:'!'}],
+   retry:[{op:'insert_after',anchor:'готово',text:'!'}],
+   final:'A: старое\nB: готово!',
+   ok:false,
+  },
+  'replace-narrowed-other-line':{
+   prior:'A: старое\nB: готово',
+   bad:[{op:'replace',old_string:'A: готово',new_string:'A: готово!'}],
+   retry:[{op:'replace',old_string:'готово',new_string:'готово!'}],
+   final:'A: старое\nB: готово!',
+   ok:false,
+  },
+  'replace-all-mixed-case-partial':{
+   prior:'Первая: https://example.test/%D1%8F\nВторая: https://example.test/%d1%8f',
+   bad:[{op:'replace',old_string:'https://example.test/я',new_string:'https://example.test/я#v',replace_all:true}],
+   retry:[{op:'replace',old_string:'https://example.test/%D1%8F',new_string:'https://example.test/%D1%8F#v',replace_all:true}],
+   final:'Первая: https://example.test/%D1%8F#v\nВторая: https://example.test/%d1%8f',
+   ok:false,
+  },
+  'replace-all-mixed-case-complete':{
+   prior:'Первая: https://example.test/%D1%8F\nВторая: https://example.test/%d1%8f',
+   bad:[{op:'replace',old_string:'https://example.test/я',new_string:'https://example.test/я#v',replace_all:true}],
+   retry:[
+    {op:'replace',old_string:'https://example.test/%D1%8F',new_string:'https://example.test/%D1%8F#v',replace_all:true},
+    {op:'replace',old_string:'https://example.test/%d1%8f',new_string:'https://example.test/%d1%8f#v',replace_all:true},
+   ],
+   final:'Первая: https://example.test/%D1%8F#v\nВторая: https://example.test/%d1%8f#v',
+   ok:true,
+  },
+  'double-scheme-autolink':{
+   prior:'Смотри https://example.test/a.',
+   bad:[{op:'replace',old_string:'Смотри https://example.test/a.',new_string:'Смотри https://example.test/b.'}],
+   retry:[{op:'replace',old_string:'https://example.test/a',new_string:'[https://example.test/b](http://https://example.test/b)'}],
+   final:'Смотри [https://example.test/b](http://https://example.test/b).',
+   ok:false,
   },
   'mismatched-self-link':{
    prior:'Смотри [https://example.test/old](<https://example.test/other>).',
@@ -2765,6 +2810,26 @@ for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-e
    bad:[{op:'replace',old_string:'```md\n[запись](https://example.test/old)\n```',new_string:'```md\n[запись](https://example.test/new)\n```'}],
    retry:[{op:'replace',old_string:'```md\n[запись](<https://example.test/old>)\n```',new_string:'```md\n[запись](https://example.test/new)\n```'}],
    final:'```md\n[запись](https://example.test/new)\n```',
+   ok:false,
+  },
+  'indented-code-literal':{
+   prior:'Пример:\n\n    https://example.test/old',
+   bad:[{op:'replace',old_string:'    https://example.test/old',new_string:'    https://example.test/new'}],
+   retry:[{op:'replace',old_string:'    https://example.test/old',new_string:'    <https://example.test/new>'}],
+   final:'Пример:\n\n    <https://example.test/new>',
+   ok:false,
+  },
+  'indented-code-narrowed-angle':{
+   prior:'* пункт\n\n    https://example.test/old',
+   bad:[
+    {op:'replace',old_string:'- пункт',new_string:'- пункт 2'},
+    {op:'replace',old_string:'https://example.test/old',new_string:'https://example.test/new'},
+   ],
+   retry:[
+    {op:'replace',old_string:'* пункт',new_string:'* пункт 2'},
+    {op:'replace',old_string:'https://example.test/old',new_string:'<https://example.test/new>'},
+   ],
+   final:'* пункт 2\n\n    <https://example.test/new>',
    ok:false,
   },
  }[mode];
