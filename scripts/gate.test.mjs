@@ -3395,11 +3395,20 @@ exec "${realGit}" "$@"
     process.env.PATH = prevPath;
   }
 
-  // Regression 3: POSIX character classes such as [[:digit:]] and [![:digit:]] in .gitattributes.
+  // Regression 3: POSIX character classes match Git wildmatch (12 standard POSIX classes work;
+  // non-POSIX classes like [:ascii:] and [:word:] never match, even when negated).
   const { evaluateLinguistGenerated } = await import('./change-size.mjs');
-  const posixAttrs = { '.gitattributes': 'gen-[[:digit:]].js linguist-generated\nsrc/[![:digit:]]*.pb.go linguist-generated=true\n' };
+  const posixAttrs = {
+    '.gitattributes': [
+      'gen-[[:digit:]].js linguist-generated',
+      'src/[![:digit:]]*.pb.go linguist-generated=true',
+      'nonposix-[[:ascii:]].js linguist-generated',
+      'nonposix-[[:word:]].js linguist-generated',
+      'nonposix-neg-[![:ascii:]].js linguist-generated',
+    ].join('\n') + '\n',
+  };
   const posixMatched = evaluateLinguistGenerated(
-    ['gen-7.js', 'gen-a.js', 'src/foo.pb.go', 'src/9bar.pb.go'],
+    ['gen-7.js', 'gen-a.js', 'src/foo.pb.go', 'src/9bar.pb.go', 'nonposix-a.js', 'nonposix-a].js', 'nonposix-neg-a.js'],
     posixAttrs,
   );
   assert.deepEqual([...posixMatched].sort(), ['gen-7.js', 'src/foo.pb.go']);

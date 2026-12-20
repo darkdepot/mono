@@ -166,7 +166,6 @@ export function attributePathsFor(paths) {
 const POSIX_CLASSES = Object.freeze({
   alnum: "0-9A-Za-z",
   alpha: "A-Za-z",
-  ascii: "\\x00-\\x7F",
   blank: " \\t",
   cntrl: "\\x00-\\x1F\\x7F",
   digit: "0-9",
@@ -176,7 +175,6 @@ const POSIX_CLASSES = Object.freeze({
   punct: "!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~",
   space: " \\t\\n\\r\\v\\f",
   upper: "A-Z",
-  word: "0-9A-Za-z_",
   xdigit: "0-9A-Fa-f",
 });
 
@@ -245,11 +243,10 @@ function globToRegex(pattern) {
           const end = pattern.indexOf(":]", j + 2);
           if (end !== -1) {
             const name = pattern.slice(j + 2, end);
-            if (Object.hasOwn(POSIX_CLASSES, name)) {
-              inner += POSIX_CLASSES[name];
-              j = end + 1;
-              continue;
-            }
+            if (!Object.hasOwn(POSIX_CLASSES, name)) return null;
+            inner += POSIX_CLASSES[name];
+            j = end + 1;
+            continue;
           }
         }
         if (pattern[j] === "]") {
