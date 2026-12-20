@@ -300,6 +300,10 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
     ? { pid: child.pid, thread_id: entry.thread_id, registeredAt: registry[entry.issue].last_activity_at, gateAckDigest, logOffset }
     : null;
   if (pendingResume && !transport.verifyIdentity) registry[entry.issue].last_resume = pendingResume;
+  if (resume && entry.thread_id && !transport.startupEvent && !transport.verifyIdentity &&
+      registry[entry.issue].startup?.status === "refused") {
+    delete registry[entry.issue].startup;
+  }
   atomicJson(registryPath, registry);
   return { pid: child.pid, thread_id: entry.thread_id, procStart, logOffset, stderrOffset,
     ...(pendingResume && transport.verifyIdentity ? { pendingResume } : {}) };
@@ -360,10 +364,13 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
           writer.thread_id = threadId; writer.procStart = currentStart ?? launchedStart ?? state.procStart;
           if (transport.waitingPhase && !writer.procStart) throw new Error("managed worker process start unavailable; inspect retained attempt");
           if (transport.startupEvent) markClaudeReady(writer, state.identity);
-          else if (state.identity?.model) {
-            writer.model_launch.actual_model = state.identity.model;
-            writer.model_launch.evidence = `${transport.transport} init identity`;
+          else {
+            if (state.identity?.model) {
+              writer.model_launch.actual_model = state.identity.model;
+              writer.model_launch.evidence = `${transport.transport} init identity`;
+            }
             if (transport.verifyIdentity) writer.startup = { status: "ready", identity: state.identity };
+            else if (writer.startup?.status === "refused") delete writer.startup;
           }
           if (pendingResume) writer.last_resume = pendingResume;
           if (writer.handshake === "wait" && !writer.procStart) throw new Error("waiting writer process start unavailable");
@@ -372,13 +379,14 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
           return { pid, thread_id: threadId };
         });
       } catch (error) { if (error.code !== "ELOCKED") throw error; }
+    } else {
+      if (exited) {
+        if (transport.startupEvent) throw new Error(state.identity ? "Claude startup missing first successful response; inspect retained logs and retry"
+          : "Claude startup missing identity; inspect retained logs and retry");
+        throw new Error("spawn-fail: process " + pid + " exited before thread.started; attempt retained");
+      }
+      try { process.kill(pid, 0); } catch { exited = true; continue; }
     }
-    if (exited) {
-      if (transport.startupEvent) throw new Error(state.identity ? "Claude startup missing first successful response; inspect retained logs and retry"
-        : "Claude startup missing identity; inspect retained logs and retry");
-      throw new Error("spawn-fail: process " + pid + " exited before thread.started; attempt retained");
-    }
-    try { process.kill(pid, 0); } catch { exited = true; continue; }
     await new Promise(resolve => setTimeout(resolve, transport.startupEvent || transport.verifyIdentity ? 50 : 1000));
   }
   throw new Error(transport.startupEvent ? state.identity

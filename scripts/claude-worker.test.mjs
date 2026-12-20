@@ -952,6 +952,52 @@ test("Claude startup ack stops, then same-session resume registers before consum
   });
 });
 
+test("Claude relaunch after an earlier refused startup clears startup.status and lets acceptAck apply", async () => {
+  await fixture(async ({ root, pack, request, registry, runtime, scratch }) => {
+    const { acceptAck } = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/accept.mjs")));
+    const ack = path.join(root, "reports/MONO-999-gate-ack-a1.json");
+    request.gates = ["identity"];
+    request.lifecycle_moves = [{ entity: "issue", key: "MONO-999", from: "Backlog", to: "In Progress" }];
+    write(request.dispatchFile, JSON.stringify({ mode: "gate-pause", ack }));
+    const launched = await runtime.spawnWorker(request);
+    const waitExit = async () => {
+      const current = registry()[request.issue];
+      while (current?.pid) { try { process.kill(current.pid, 0); } catch { break; } await new Promise(resolve => setTimeout(resolve, 20)); }
+    };
+    await waitExit();
+    assert.ok(fs.existsSync(ack));
+
+    // First resume fails startup -> startup.status=refused blocks acceptAck and preserves gates.
+    const resumeFile = path.join(root, "resume.md");
+    write(resumeFile, '{"mode":"wrong-model"}');
+    await assert.rejects(runtime.resumeWorker({ root, issue: request.issue, resumeFile }), /model/);
+    await waitExit();
+    assert.equal(registry()[request.issue].startup.status, "refused");
+    let plan = null;
+    await acceptAck({ root, issue: request.issue, attempt: "1" }, value => { plan = value; });
+    const readbackFile = path.join(scratch, "readback.json");
+    write(readbackFile, {
+      planDigest: plan.planDigest,
+      readback: plan.moves.map(move => ({ moveDigest: move.moveDigest, evidence: "synthetic In Progress read-back", observedAt: new Date().toISOString() })),
+    });
+    await assert.rejects(acceptAck({ root, issue: request.issue, attempt: "1", readback: readbackFile }, () => {}), /worker startup was refused/);
+    assert.deepEqual(registry()[request.issue].gates, ["identity"]);
+    assert.ok(fs.existsSync(ack));
+
+    // Subsequent successful relaunch clears startup.status=refused to ready and lets acceptAck apply.
+    write(resumeFile, '{"mode":"success"}');
+    await runtime.resumeWorker({ root, issue: request.issue, resumeFile });
+    const entry = registry()[request.issue];
+    assert.equal(entry.thread_id, launched.thread_id);
+    assert.equal(entry.startup.status, "ready");
+    assert.equal(entry.last_resume.pid, entry.pid);
+    const applied = await acceptAck({ root, issue: request.issue, attempt: "1", readback: readbackFile }, () => {});
+    assert.equal(applied.outcome, "applied");
+    assert.ok(fs.existsSync(ack.replace(".json", ".applied.json")));
+    assert.equal(registry()[request.issue].gates, undefined);
+  });
+});
+
 test("Claude resume refuses a live writer and changed pinned grants", async () => {
   await fixture(async ({ start, registry, root, request, runtime, scratch }) => {
     await start("live");
