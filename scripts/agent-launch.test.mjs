@@ -4,7 +4,7 @@ import './fixtures/terminal-ancestry.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import { agentRoute, prepareAgentLaunch, renderAgentDefinition, verifyAgentModel } from './agent-launch.mjs';
 import { lintResearchDraft } from './idea-gate.mjs';
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';

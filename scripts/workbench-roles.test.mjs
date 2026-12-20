@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import './workbench-linear.fixtures.mjs';
 import './workbench-session.fixtures.mjs';
 import { definitionParts } from './agent-launch.mjs';
