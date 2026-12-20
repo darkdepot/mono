@@ -18,7 +18,7 @@ import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
-import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths } from './workbench-install.mjs';
+import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot } from './workbench-install.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 import { parseGithubRepo, readAndValidateReleaseRecord, readCommitVerificationStatus, releaseVerificationRequired } from './pack-release.mjs';
 
@@ -1331,6 +1331,17 @@ export async function installAntigravity(input, overrides = {}) {
           installed: { tag: expected.tag, version: expected.version, sha: expected.sha, digest: ownership.current.digest },
           completedAt: new Date().toISOString(),
         });
+        try {
+          await registerAntigravityPackRoot({ root: options.root, home: options.home, expected, pluginDir });
+        } catch (error) {
+          return base({
+            outcome: 'stopped',
+            expected: expected.version,
+            actual: expected.version,
+            folders: [pluginDir],
+            reason: error.message,
+          });
+        }
         return base({ code: 0, outcome: 'installed', expected: expected.version, actual: expected.version, folders: [pluginDir], verified: true });
       }
       const { holders, restart } = agyProcessHolders(host, pluginDir);
@@ -1375,7 +1386,6 @@ export async function installAntigravity(input, overrides = {}) {
           installed: written,
           completedAt: new Date().toISOString(),
         });
-        return base({ code: 0, outcome: 'installed', expected: expected.version, actual: expected.version, folders: [pluginDir], verified: true });
       } catch (installError) {
         if (!wrote) {
           persistState({ status: 'failed', place: placeDir, reason: installError.message, failedAt: new Date().toISOString() });
@@ -1463,6 +1473,18 @@ export async function installAntigravity(input, overrides = {}) {
           });
         }
       }
+      try {
+        await registerAntigravityPackRoot({ root: options.root, home: options.home, expected, pluginDir });
+      } catch (error) {
+        return base({
+          outcome: 'stopped',
+          expected: expected.version,
+          actual: expected.version,
+          folders: [pluginDir],
+          reason: error.message,
+        });
+      }
+      return base({ code: 0, outcome: 'installed', expected: expected.version, actual: expected.version, folders: [pluginDir], verified: true });
     }, { reclaim: true });
   } catch (error) {
     if (error.waiting) {
@@ -1499,6 +1521,10 @@ export async function installPack(input, overrides = {}) {
         };
       }
       outcomeResult.antigravity = agy;
+      if (agy.outcome === 'installed' && outcomeResult.workbench) {
+        const readyFile = path.join(path.resolve(input.root), 'workbench/ready.json');
+        if (fs.existsSync(readyFile)) outcomeResult.workbench = readJson(readyFile);
+      }
       if (agy.outcome === 'skipped') {
         outcomeResult.skipped = [...(outcomeResult.skipped ?? []), { kind: 'agy', place: agy.place, reason: agy.reason }];
       }
