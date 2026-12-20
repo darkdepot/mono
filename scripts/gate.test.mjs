@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { MAC_TESTS, evaluateShip, validatePreflight, verifyPreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification } from "./gate.mjs";
+import { MAC_TESTS, evaluateShip, validatePreflight, verifyPreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification, greenCiCheckNames, dropGreenCiFindings } from "./gate.mjs";
 import { REVIEW_PRODUCER, digest, validateEvidenceGrants } from "./runtime.mjs";
 import { hostRunMarker, settleHostRun } from "./review-rounds.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding, reviewVerdict } from "./test-fixtures/review-clis.mjs";
@@ -211,14 +211,14 @@ test("review refusal and successor lines: an older dangerous defect must be file
     review: { outcome: 'not-converged', round: 1, successors: [], record: { findings: many } } };
   assert.throws(() => validatePreflight(receipt, head, base), error => error.message.length < 48000 && /^review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 200 open: /.test(error.message) && / more in the next round$/.test(error.message));
 });
-test("review rounds are counted per task attempt from receipt history", () => {
+test("review rounds are counted across attempts from receipt history", () => {
   const pins = { file: '/root/dispatch/MONO-1-a1/pins.json', digest: 'd' }, base = 'b'.repeat(40), contractDigest = 'c'.repeat(64);
   const heads = ['1', '2', '3', '4'].map(digit => digit.repeat(40));
   let clock = 0;
   const receipt = (at, outcome, extra = {}) => ({ producer: REVIEW_PRODUCER, recordedAt: new Date(Date.UTC(2026, 10, 10, 0, clock++)).toISOString(), runId: `run-${clock}`, pins, head: at, base,
     ...extra, review: { outcome, spent: !['not-reviewed', 'refused'].includes(outcome), contractDigest, record: { run: clock }, ...extra.review } });
   const read = (receipts, at = heads[0], other = {}) => reviewHistory(receipts, { pins, head: at, base, contractDigest, ...other });
-  assert.deepEqual(read([]), { spent: 0, onContract: 0, notReviewed: 0, notReviewedCause: null, notReviewedCauses: [], notReviewedWork: [], notReviewedReason: null, reuse: null, record: null });
+  assert.deepEqual(read([]), { spent: 0, attemptSpent: 0, onContract: 0, notReviewed: 0, notReviewedCause: null, notReviewedCauses: [], notReviewedWork: [], notReviewedReason: null, reuse: null, record: null });
   const three = [receipt(heads[0], 'not-converged'), receipt(heads[1], 'not-converged'), receipt(heads[2], 'clean-with-successors')];
   assert.equal(read(three, heads[3]).spent, 3, 'a fourth head finds the limit spent');
   assert.equal(read(three, heads[3]).reuse, null);
@@ -232,14 +232,20 @@ test("review rounds are counted per task attempt from receipt history", () => {
   assert.equal(read([...failed, receipt(heads[0], 'refused')]).notReviewed, 2, 'a refusal is not a review attempt');
   const changedContract = 'f'.repeat(64);
   assert.equal(read(failed, heads[0], { contractDigest: changedContract }).notReviewed, 0, 'a task change clears the failure streak');
-  assert.deepEqual(read(three, heads[3], { contractDigest: changedContract }), { spent: 3, onContract: 0, notReviewed: 0, notReviewedCause: null, notReviewedCauses: [], notReviewedWork: [], notReviewedReason: null, reuse: null, record: three[2].review.record },
+  assert.deepEqual(read(three, heads[3], { contractDigest: changedContract }), { spent: 3, attemptSpent: 3, onContract: 0, notReviewed: 0, notReviewedCause: null, notReviewedCauses: [], notReviewedWork: [], notReviewedReason: null, reuse: null, record: three[2].review.record },
     'a task change keeps the count, starts the count on its contract and continues the record');
   assert.equal(read(three, heads[2], { contractDigest: changedContract }).reuse, null, 'a changed contract never reuses a round');
-  assert.deepEqual(read(three.slice(0, 2), heads[1], { contractDigest: changedContract }), { spent: 2, onContract: 0, notReviewed: 0, notReviewedCause: null, notReviewedCauses: [], notReviewedWork: [], notReviewedReason: null, reuse: null, record: three[1].review.record }, 'a new contract continues the record');
-  assert.deepEqual(read(three.slice(0, 2), heads[1], { base: 'e'.repeat(40) }), { spent: 2, onContract: 2, notReviewed: 0, notReviewedCause: null, notReviewedCauses: [], notReviewedWork: [], notReviewedReason: null, reuse: null, record: null }, 'a new base starts a fresh record and keeps the count');
+  assert.deepEqual(read(three.slice(0, 2), heads[1], { contractDigest: changedContract }), { spent: 2, attemptSpent: 2, onContract: 0, notReviewed: 0, notReviewedCause: null, notReviewedCauses: [], notReviewedWork: [], notReviewedReason: null, reuse: null, record: three[1].review.record }, 'a new contract continues the record');
+  assert.deepEqual(read(three.slice(0, 2), heads[1], { base: 'e'.repeat(40) }), { spent: 2, attemptSpent: 2, onContract: 2, notReviewed: 0, notReviewedCause: null, notReviewedCauses: [], notReviewedWork: [], notReviewedReason: null, reuse: null, record: null }, 'a new base starts a fresh record and keeps the count');
   const foreign = [{ ...three[0], producer: 'gate-autoreview-v2' }, { ...three[1], pins: { file: '/root/dispatch/MONO-2-a1/pins.json', digest: 'd' } },
     { ...three[2], pins: { file: '/root/dispatch/MONO-1-a2/pins.json', digest: 'd' } }, { producer: REVIEW_PRODUCER, pins }, null];
   assert.equal(read(foreign).spent, 0, 'old receipts, other tasks and other attempts are never counted');
+  const earlier1 = receipt(heads[0], 'not-converged', { pins: { file: '/root/dispatch/MONO-1-a0/pins.json', digest: 'd' } });
+  const earlier2 = receipt(heads[1], 'not-converged', { pins: { file: '/root/dispatch/MONO-1-a0/pins.json', digest: 'd' } });
+  const carried = read([three[0]], heads[1], { sources: [earlier1], ancestor: () => true });
+  assert.deepEqual([carried.spent, carried.attemptSpent], [2, 1], 'carried earlier attempts count toward spent rounds while attemptSpent stays per attempt');
+  const rewritten = read([], heads[2], { sources: [earlier1, earlier2], ancestor: () => false });
+  assert.deepEqual([rewritten.spent, rewritten.attemptSpent, rewritten.record], [0, 0, null], 'a rewritten branch counts zero earlier rounds and carries nothing');
 });
 test("MONO-488: a round's work causes come only from the call that ended it", () => {
   const head = 'a'.repeat(40), on = extra => ({ head, round: 1, ...extra });
@@ -433,7 +439,7 @@ test('MONO-502 a new attempt on the same branch carries the record, never an ear
     const source = seal('source', receipt(a1, reviewed, 'not-converged'));
     const request = pins => ({ worktree: repo, baseRef: 'origin/main', evidenceRoot, pins, risk: 'risky', critical: null });
     let context = reviewContext(request(a2), branchPins);
-    assert.equal(context.history.spent, 0, 'a new attempt counts its rounds afresh');
+    assert.deepEqual([context.history.spent, context.history.attemptSpent], [1, 0], 'spent rounds count across attempts of the same issue');
     assert.deepEqual(context.history.record, { schemaVersion: 1, contractDigest: record.contractDigest, findings: record.findings, rounds: [], failures: [],
       carried: { head: reviewed, base, runId: source.runId, reviewedFiles: ['input.mjs', 'other.mjs'] } }, 'findings and the last reviewed head carry over');
     assert.equal(context.history.reuse, null, 'a not-converged earlier round is never reused');
@@ -441,7 +447,7 @@ test('MONO-502 a new attempt on the same branch carries the record, never an ear
     // A clean earlier round on this very head, base and contract is not reused: the new attempt reviews it as a delta.
     const clean = seal('clean', receipt(a1, fixed, 'clean'));
     context = reviewContext(request(a2), branchPins);
-    assert.deepEqual([context.history.reuse, context.history.record?.carried?.head], [null, fixed], 'an earlier attempt\'s round is never reused; its record carries');
+    assert.deepEqual([context.history.spent, context.history.attemptSpent, context.history.reuse, context.history.record?.carried?.head], [2, 0, null, fixed], 'an earlier attempt\'s round is never reused; its record and round count carry');
     assert.equal(sourceReceipts(evidenceRoot, a2.file, { ...branchPins, risk: 'standard', critical: null }).length, 0, 'another risk carries nothing');
     assert.equal(sourceReceipts(evidenceRoot, a2.file, { ...branchPins, branch: 'mono/other', risk: 'risky', critical: null }).length, 0, 'another branch carries nothing');
     assert.equal(sourceReceipts(evidenceRoot, a1.file, { ...branchPins, risk: 'risky', critical: null }).length, 0, 'a later attempt is never a source');
@@ -453,9 +459,10 @@ test('MONO-502 a new attempt on the same branch carries the record, never an ear
     git('switch', 'mono/mono-999'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'merge', '-q', '--no-edit', 'main');
     context = reviewContext(request(a2), branchPins);
     assert.deepEqual([context.base, context.history.record?.carried?.head, context.history.reuse], [main, fixed, null], 'main merged in: carried from the latest earlier head');
-    // A rewritten branch (the reviewed heads are gone from it) carries nothing.
+    // A rewritten branch (the reviewed heads are gone from it) carries nothing and resets earlier round counts.
     git('reset', '-q', '--hard', main); commit('rewritten');
-    assert.equal(reviewContext(request(a2), branchPins).history.record, null);
+    const rewritten = reviewContext(request(a2), branchPins).history;
+    assert.deepEqual([rewritten.spent, rewritten.attemptSpent, rewritten.record], [0, 0, null]);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 test("preflight accepts only a v3 receipt with an accepted review, exact head/base and proven verification", () => {
@@ -2259,4 +2266,162 @@ test("macOS review fails when the selected files have no matching tests", async 
   } finally {
     settleHostRun(evidence, id, pins);
   }
+});
+
+test('stale CI findings are dropped when their check is green on the current head, letting round two converge', () => {
+  const olderHead = 'b'.repeat(40);
+  const ciVerify = reviewed({ key: 'ci-1', class: 'pr-remark', source: 'ci', file: '(pr)', line: 1, anchor: 'ci ci:verify-2/12', title: 'CI check failed: verify 2/12', weight: 'P2', danger: false, firstSeenHead: olderHead, lastCheckedHead: olderHead });
+  const ciLint = reviewed({ key: 'ci-2', class: 'pr-remark', source: 'ci', file: '(pr)', line: 1, anchor: 'ci ci:lint', title: 'CI check failed: lint', weight: 'P2', danger: false, firstSeenHead: olderHead, lastCheckedHead: olderHead });
+  const p2 = reviewed({ key: 'p2-1', weight: 'P2', gateWeight: 'P1', danger: false, title: 'Edge case in helper' });
+  const record = { outcome: 'not-converged', findings: [ciVerify, ciLint, p2], successorKeys: ['p2-1'] };
+  const actionsCheck = (name, conclusion, at = head, slug = 'github-actions') =>
+    ({ __typename: 'CheckRun', name, status: 'COMPLETED', conclusion, head: at, checkSuite: { commit: { oid: at }, app: { slug } } });
+
+  // Still failing, on an older head, a StatusContext, or a non-Actions CheckRun: nothing is dropped.
+  const untrustedOrRed = [
+    actionsCheck('verify 2/12', 'SUCCESS', olderHead),
+    actionsCheck('verify 2/12', 'FAILURE', head),
+    actionsCheck('lint', 'SUCCESS', head, 'third-party-app'),
+    { __typename: 'StatusContext', context: 'verify 2/12', state: 'SUCCESS', head },
+    { __typename: 'StatusContext', context: 'lint', state: 'SUCCESS', head },
+  ];
+  assert.deepEqual([...greenCiCheckNames(untrustedOrRed, head)], []);
+  assert.equal(dropGreenCiFindings(record, untrustedOrRed, head).findings.length, 3);
+  assert.equal(roundOutcome(dropGreenCiFindings(record, untrustedOrRed, head), 2, true).outcome, 'not-converged');
+
+  // One GitHub Actions check green on current head, the other still pending/StatusContext: only the green Actions check drops.
+  const partialChecks = [
+    actionsCheck('verify 2/12', 'SUCCESS', head),
+    { __typename: 'StatusContext', context: 'lint', state: 'SUCCESS', head },
+  ];
+  const partial = dropGreenCiFindings(record, partialChecks, head);
+  assert.deepEqual(partial.findings.map(item => item.key), ['ci-2', 'p2-1']);
+  assert.equal(roundOutcome(partial, 2, true).outcome, 'not-converged');
+
+  // Both GitHub Actions checks green on current head: both stale CI findings drop and round two passes with P2 as must-file successor.
+  const greenChecks = [
+    actionsCheck('verify 2/12', 'SUCCESS', head),
+    actionsCheck('lint', 'SUCCESS', head),
+  ];
+  const cleaned = dropGreenCiFindings(record, greenChecks, head);
+  assert.deepEqual(cleaned.findings.map(item => item.key), ['p2-1']);
+  const converged = roundOutcome(cleaned, 2, true);
+  assert.equal(converged.outcome, 'clean-with-successors');
+  assert.deepEqual(converged.successors.map(item => item.line), ['must-file P2 a.mjs:3 Edge case in helper']);
+});
+
+test('end-to-end preflight: strict review converges in two rounds across attempts, drops green CI findings, and still blocks on dangerous findings', async t => {
+  const { atomicJson, packLayout, resolveModelRoutes } = await import('./runtime.mjs');
+  const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-converge-e2e-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const write = (file, content) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, content); };
+  const repo = path.join(scratch, 'repo'), origin = path.join(scratch, 'origin.git'), root = path.join(scratch, 'control');
+  const evidence = path.join(scratch, 'evidence'), bin = path.join(scratch, 'bin'), packRoot = process.cwd();
+  fs.mkdirSync(repo); fs.mkdirSync(bin);
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const commit = (text, msg) => { fs.appendFileSync(path.join(repo, 'input.mjs'), text); git('add', 'input.mjs'); git(...author, 'commit', '-m', msg); return git('rev-parse', 'HEAD'); };
+  git('init', '-b', 'main');
+  write(path.join(repo, 'input.mjs'), 'export const base = 0;\n');
+  git('add', '.'); git(...author, 'commit', '-m', 'base');
+  const base = git('rev-parse', 'HEAD');
+  git('init', '--bare', origin); git('remote', 'add', 'origin', origin); git('push', 'origin', 'main');
+  git('switch', '-c', 'mono/mono-999');
+
+  installReviewClis(bin);
+  const ghState = path.join(scratch, 'gh-checks.json');
+  write(ghState, JSON.stringify({}));
+  const gh = path.join(bin, 'gh');
+  write(gh, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const headArg = args.find(a => a.startsWith('head='));
+const head = headArg ? headArg.slice('head='.length) : '';
+const map = JSON.parse(fs.readFileSync(${JSON.stringify(ghState)}, 'utf8'));
+const nodes = map[head] || [];
+console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: { contexts: { nodes, pageInfo: { hasNextPage: false, endCursor: null } } } } } } }));
+`);
+  fs.chmodSync(gh, 0o700);
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+  const modelRoutes = resolveModelRoutes(repo, base, 'worker-default', { packRoot, skillsRoot: packRoot });
+  const verification = { command: process.execPath, args: ['-e', 'process.exit(0)'] };
+  const workerWritableRoots = [repo, path.join(root, 'reports')];
+
+  const setupAttempt = attempt => {
+    const dir = path.join(root, 'dispatch', `MONO-999-a${attempt}`);
+    write(path.join(dir, 'snapshot', 'issue-MONO-999.md'), '# MONO-999\nKeep input.mjs clean.\n');
+    const pinsFile = path.join(dir, 'pins.json');
+    const pinsData = { product: 'mono', root, issue: 'MONO-999', attempt, worktree: repo, branch: 'mono/mono-999', base, packRoot, skillsRoot: packRoot,
+      packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 4, evidenceRoot: evidence, workerWritableRoots, verification,
+      baseRef: 'origin/main', risk: 'risky', critical: null, modelRoutes, shipRepo: 'darkdepot/mono', shipBotChecks: [] };
+    atomicJson(pinsFile, pinsData);
+    const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+    const registryFile = path.join(root, 'workers.json');
+    atomicJson(registryFile, { 'MONO-999': { issue: 'MONO-999', attempt, stage: 'mono-deliver', worktree: repo,
+      packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 4, pins: binding, pinsVersion: 0, spawned_at: new Date().toISOString() } });
+    return binding;
+  };
+  const runPreflight = (attempt, binding, tip, n = 1, extra = {}) => {
+    const req = { product: 'mono', collectionId: `preflight-collect:${tip}:${n}`, root, worktree: repo, head: tip, issue: 'MONO-999',
+      packRoot, skillsRoot: packRoot, risk: 'risky', critical: null, baseRef: 'origin/main', evidenceRoot: evidence,
+      workerWritableRoots, pins: binding, modelRoutes, verification, workerVerification: { head: tip, exitCode: 0 }, collect: false, ...extra };
+    for (const open of inFlight(readLedger(root, 'MONO-999', attempt))) recordResult(root, 'MONO-999', attempt, open.admission, { status: 'done' });
+    admitRound(root, 'MONO-999', attempt, req);
+    const reqFile = path.join(scratch, `req-a${attempt}-${n}.json`);
+    atomicJson(reqFile, { ...req, collect: true });
+    const collected = spawnSync(process.execPath, [packLayout(packRoot).script('gate.mjs'), 'preflight', '--request', reqFile], { env, encoding: 'utf8' });
+    atomicJson(reqFile, req);
+    const checked = spawnSync(process.execPath, [packLayout(packRoot).script('gate.mjs'), 'preflight', '--request', reqFile], { env, encoding: 'utf8' });
+    const receiptPath = path.join(evidence, `${tip}.json`);
+    assert.ok(fs.existsSync(receiptPath), `missing receipt: ${collected.stdout}\n${collected.stderr}`);
+    return { collected, checked, receipt: JSON.parse(fs.readFileSync(receiptPath, 'utf8')).receipt };
+  };
+
+  // Attempt 1, Round 1: open P2 (downgraded from P1 so checked) + stale CI failure on head1.
+  const a1 = setupAttempt(1);
+  const head1 = commit('export const one = 1;\n', 'first edit');
+  const ciRemark = { id: 'ci:verify-2/12', source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: verify 2/12', body: 'verify 2/12: FAILURE', urgent: false, head: head1 };
+  const p2Finding = reviewFinding('input.mjs', { anchor: 'one', title: 'P2 edge case on one', weight: 'P1', danger: false });
+  setReview(bin, { findings: [p2Finding], verdict: reviewVerdict({ outcome: 'confirmed', weight: 'P2', danger: false, dangerCase: null, closed: false }) });
+  const r1 = runPreflight(1, a1, head1, 1, { prRemarks: [ciRemark] });
+  assert.equal(r1.collected.status, 1, r1.collected.stdout + r1.collected.stderr);
+  assert.match(r1.collected.stdout, /gate preflight: fail: review not-converged \(round 1 of 2\)/);
+  assert.equal(r1.receipt.review.round, 1);
+
+  // Attempt 2, Round 2 (counts across attempts!): CI check verify 2/12 is now GREEN on head2, P2 stays open -> passes with must-file successor!
+  const a2 = setupAttempt(2);
+  const head2 = commit('export const two = 2;\n', 'second edit');
+  atomicJson(ghState, { [head2]: [{ __typename: 'CheckRun', name: 'verify 2/12', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { commit: { oid: head2 }, app: { slug: 'github-actions' } } }] });
+  const ciEcho = reviewFinding('(pr)', { class: 'pr-remark', anchor: 'ci ci:verify-2/12', title: 'CI check failed: verify 2/12', weight: 'P2', danger: false });
+  setReview(bin, { findings: [p2Finding, ciEcho], verdict: reviewVerdict({ outcome: 'confirmed', weight: 'P2', danger: false, dangerCase: null, closed: false }) });
+  const r2 = runPreflight(2, a2, head2, 1);
+  assert.equal(r2.collected.status, 0, r2.collected.stdout + r2.collected.stderr);
+  assert.equal(r2.checked.status, 0, r2.checked.stdout + r2.checked.stderr);
+  assert.match(r2.checked.stdout, /gate preflight: pass: review clean-with-successors \(round 2 of 2\)/);
+  assert.match(r2.checked.stdout, /successor candidates: must-file P2 input\.mjs:1 P2 edge case on one/);
+  assert.equal(r2.receipt.review.record.findings.some(finding => finding.source === 'ci' || /^ci /.test(finding.anchor ?? '')), false, 'stale green CI finding was dropped');
+
+  // Dangerous finding (security) on head3 still forces another round past round 2.
+  const head3 = commit('export const three = 3;\n', 'third edit');
+  const secFinding = reviewFinding('input.mjs', { anchor: 'three', title: 'Missing auth check', weight: 'P1', danger: true });
+  setReview(bin, { findings: [secFinding], verdict: reviewVerdict({ outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'security', dangerReason: 'allows bypass', closed: false }) });
+  const r3 = runPreflight(2, a2, head3, 1);
+  assert.equal(r3.collected.status, 1, r3.collected.stdout + r3.collected.stderr);
+  assert.match(r3.collected.stdout, /gate preflight: fail: warning: review has not converged after 2 rounds; review not-converged \(round 3 \(advisory threshold 2\)\)/);
+  assert.match(r3.collected.stdout, /Missing auth check/);
+
+  // Rewritten branch on attempt 3: earlier attempts' rounds do not carry; first full read is round 1 with the extra ordinary pass.
+  const a3 = setupAttempt(3);
+  git('reset', '-q', '--hard', base);
+  const rewrittenHead = commit('export const fresh = 4;\n', 'rewritten approach');
+  const freshFinding = reviewFinding('input.mjs', { anchor: 'fresh', title: 'P1 bug in new approach', weight: 'P1', danger: false });
+  setReview(bin, { findings: [freshFinding], verdict: reviewVerdict({ outcome: 'confirmed', weight: 'P1', danger: false, dangerCase: null, closed: false }) });
+  const callsBefore = reviewCalls(bin).length;
+  const rFresh = runPreflight(3, a3, rewrittenHead, 1);
+  assert.equal(rFresh.collected.status, 1, rFresh.collected.stdout + rFresh.collected.stderr);
+  assert.match(rFresh.collected.stdout, /gate preflight: fail: review not-converged \(round 1 of 2\)/);
+  assert.equal(rFresh.receipt.review.round, 1, 'rewritten branch starts at round 1');
+  assert.deepEqual(reviewCalls(bin).slice(callsBefore), ['reviewer', 'reviewer', 'checker'], 'first full read of rewritten branch runs both all-defects and ordinary passes');
 });

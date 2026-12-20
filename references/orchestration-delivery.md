@@ -549,8 +549,8 @@ permits a new fast-path round even on the same head. A blocking finding gets a
 checked fix. Each round after the first reads fixes and open findings, the
 files named in a task change and reviewed files rewritten by more than half.
 An unchanged head and contract reuse the round. `not-reviewed` spends nothing.
-A new attempt on the same branch and risk carries the findings and last reviewed
-head, with a fresh round count. The same verified receipt governs green Ship.
+A new attempt on the same branch and risk carries the findings, last reviewed
+head and spent round count. The same verified receipt governs green Ship.
 
 An open `gate-bypass`, `security` or `data` finding holds work in and outside
 the task. Fix and request `gate.mjs preflight` in the same attempt. Repair a red
@@ -575,11 +575,12 @@ Parks:
   the same head with `reviewRetry: true` as above. A collection again on the same
   head is never a task change: it would change the contract for nothing.
 
-`clean-with-successors` passes. After the second strict round every open
-non-dangerous finding is a required successor, including serious findings
-and ones outside the task. File serious findings of the task first. A raised
-risk is a warning. The task's Linear writer files each `must-file` entry after
-merge and reads it back.
+`clean-with-successors` passes. After the second strict round (counted across
+attempts of the issue) every open non-dangerous finding is a required successor,
+including serious findings and ones outside the task. File serious findings of
+the task first. Open CI-sourced findings whose check is green on the current
+head are dropped before convergence is judged. A raised risk is a warning. The
+task's Linear writer files each `must-file` entry after merge and reads it back.
 
 ### Live run
 

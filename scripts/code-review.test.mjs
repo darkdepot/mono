@@ -1490,3 +1490,24 @@ test('pinned export batches exact blobs and rejects damaged replies before calli
   }
  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
 });
+test('full re-read runs the extra ordinary pass even when roundNumber > 1, while narrow or carried reads skip it', async t => {
+ const f = deltaFixture(t);
+ // Same-attempt rebase / full re-read with roundNumber 2: not narrow and no carried record -> ordinary pass runs.
+ const fullRunner = echo();
+ const fullReRead = await runReviewRound({ ...f.request, risk: 'risky', roundNumber: 2 }, fullRunner);
+ assert.equal(fullReRead.outcome, 'clean', JSON.stringify(fullReRead.failures));
+ assert.deepEqual(seen(fullRunner).map(ctx => ctx.pass), ['all-defects', 'ordinary'], 'full re-read runs ordinary pass regardless of roundNumber');
+ assert.equal(fullReRead.round.number, 2);
+ // Normal round 2 (narrow delta): ordinary pass does not run.
+ const h2 = f.commit('a.mjs', f.lines('a').replace('a0 = 100', 'a0 = 101'), 'narrow follow-up');
+ const narrowRunner = echo();
+ const narrowRound = await runReviewRound({ ...f.request, risk: 'risky', head: h2, stageRecord: fullReRead, roundNumber: 3 }, narrowRunner);
+ assert.equal(narrowRound.outcome, 'clean', JSON.stringify(narrowRound.failures));
+ assert.deepEqual(seen(narrowRunner).map(ctx => ctx.pass), ['all-defects'], 'narrow round skips ordinary pass');
+ // Carried record from an earlier attempt (even with roundNumber 1): ordinary pass does not run.
+ const carriedRecord = { ...fullReRead, rounds: [], failures: [], carried: { head: f.request.head, base: f.base, runId: 'run-a1', reviewedFiles: both } };
+ const carriedRunner = echo();
+ const carriedRound = await runReviewRound({ ...f.request, risk: 'risky', head: h2, stageRecord: carriedRecord, roundNumber: 1 }, carriedRunner);
+ assert.equal(carriedRound.outcome, 'clean', JSON.stringify(carriedRound.failures));
+ assert.deepEqual(seen(carriedRunner).map(ctx => ctx.pass), ['all-defects'], 'carried attempt skips ordinary pass');
+});

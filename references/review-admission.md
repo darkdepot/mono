@@ -6,8 +6,9 @@ the result; findings are in the receipt (`review.record.findings`).
 Behavior changes: a live main-scenario run before round 1. With `liveRun`,
 the orchestrator's run can be pending during review and Ship needs its result.
 
-Pinned `risky` work warns after two rounds and can request another round on a
-new head. The fast path spends one round per contract, then verifies its fixes.
+Pinned `risky` work converges in at most two rounds across attempts of the issue;
+only a dangerous finding, owner instruction or failing CI check forces another round.
+The fast path spends one round per contract, then verifies its fixes.
 Round 1 reads the whole change. Later rounds read fixes and open findings.
 The same head reuses its round until the contract or remarks change.
 
@@ -32,8 +33,9 @@ reviewer stops reporting it on a new head (a checked one also needs the
 checker's verified fix). Fixed PR remarks (bot, CI, owner) go in `prRemarks` as
 open findings; a P0/P1 one needs a fix.
 
-On the strict path after round two, open findings go to required successor
-Issues. Open `gate-bypass`, `security` and `data` findings block inside and
-outside the task. The owner’s PR instructions and red checks still hold Ship.
-Record successors by priority in the certificate and report. After merge, the
-task’s Linear writer files each `must-file` entry.
+On the strict path after round two (counted across attempts of the issue), open
+non-dangerous findings go to required successor Issues. CI-sourced findings whose
+check is green on the current head are dropped. Open `gate-bypass`, `security`
+and `data` findings block inside and outside the task. The owner’s PR instructions
+and red checks still hold Ship. Record successors by priority in the certificate
+and report. After merge, the task’s Linear writer files each `must-file` entry.

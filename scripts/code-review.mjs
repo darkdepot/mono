@@ -991,7 +991,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
   requireValue(object(record) && ['rounds', 'findings', 'failures'].every(key => Array.isArray(record[key] ?? [])), 'stage record unreadable');
   record.rounds ??= []; record.findings ??= []; record.failures ??= [];
   // unreviewedFiles: a finding names a path that exists at head but has no readable text.
-  const costs = [], binaryFiles = [], unreviewedFiles = new Set(), number = record.rounds.length + 1;
+  const costs = [], binaryFiles = [], unreviewedFiles = new Set(), number = Number.isInteger(input.roundNumber) && input.roundNumber > 0 ? input.roundNumber : record.rounds.length + 1;
   // MONO-483: facts for diagnosis, not a threshold: host load at the start and end of the round and whether the host slept.
   const gap = (wall, mono) => (clock.wall() - wall) - (clock.mono() - mono) > SLEEP_GAP_MS;
   const roundWall = clock.wall(), roundMono = clock.mono(), loadStart = load();
@@ -1268,7 +1268,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     };
     await runPass({ openFindings: open, pass: 'all-defects' });
     const lines = git(worktree, ['diff', '--numstat', base, head, '--']).trim().split('\n').reduce((total, row) => total + row.split('\t').slice(0, 2).reduce((sum, part) => sum + (Number(part) || 0), 0), 0);
-    if (number === 1 && !narrow && (risk.startsWith('risky') || lines >= 1000)) await runPass({ openFindings: open, pass: 'ordinary', instruction: ORDINARY_INSTRUCTION });
+    if (!narrow && !record.carried && (risk.startsWith('risky') || lines >= 1000)) await runPass({ openFindings: open, pass: 'ordinary', instruction: ORDINARY_INSTRUCTION });
     const merged = new Map(record.findings.map(finding => [finding.key, finding])), byKey = new Map(), reported = new Set(found.map(finding => finding.key));
     // A reviewer report without an origin mark is the task's; task wins over preexisting within and across rounds.
     const reports = new Set(found), markOf = item => item?.reviewerOrigin ?? (reports.has(item) ? 'task' : undefined);

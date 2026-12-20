@@ -31,16 +31,16 @@ start with the host run pending. [Ship waits for the result on its head](referen
 A task change («Изменение задачи»)
 keeps the strict path's count and gives the fast path one more round, even on an
 unchanged head. Only round 1 of the first attempt reads the whole change; every
-other round, after a task change or in a new attempt on the same branch (its record
-and last reviewed head carry over, its round count starts afresh), reads only the
+other round, after a task change or in a new attempt on the same branch (its record,
+last reviewed head and spent round count carry over), reads only the
 fixes since the last reviewed head and open findings, plus the files the task change
 names and any reviewed file rewritten by more than half. The worker fixes open findings and asks for the next round without
 waiting for anyone. The checker rechecks P0/P1 findings of a `risky` task and urgent
 managed on-demand bot remarks on either path.
 Elsewhere findings stand as the reviewer reported them, and a finding closes when
 the reviewer stops reporting it (a checked one also needs the checker's verified
-fix). After the second strict round, open non-dangerous findings become required
-successors. Open `gate-bypass`, `security` and `data` findings hold Ship and
+fix). After the second strict round (counted across attempts of the issue), open non-dangerous findings become required
+successors, and CI-sourced findings whose check is green on the current head are dropped. Open `gate-bypass`, `security` and `data` findings hold Ship and
 Deploy, including defects outside the task. Fix and request another round via
 `gate.mjs preflight` in the same attempt. The collector
 uses subscription logins for the pinned review roles. A family match is marked
