@@ -249,117 +249,30 @@ test("MONO-879: unknown record type still stops collect loudly even when compres
   assert.deepEqual(result.err.problems, [`${badRecordFile}:2: unknown Claude record type "mystery-record"`]);
 });
 
-test("MONO-879 review fixes: non-string Read file_path never hides unknown record; corrupt audit session still excludes subagent; corrupt out-of-window fork parent keeps dedup and is reported", (t) => {
-  // 1. Unknown record followed by Read with array file_path still stops collect loudly.
-  {
-    const root = scratch(t);
-    const repo = makePackRepo(path.join(root, "pack-repo"));
-    const built = buildWorld(root, { repo });
-    const data = path.join(root, "data");
-    fs.mkdirSync(data, { recursive: true });
-    const badFile = path.join(built.projectDir, "aaaaaaaa-1111-4aaa-8aaa-aaaaaaaaaaaa.jsonl");
-    const c = claude("aaaaaaaa-1111-4aaa-8aaa-aaaaaaaaaaaa", built.alpha);
-    jsonl(badFile, [
-      c.load(at(BOUNDARY, 5), path.join(built.clone, "skills", "review"), "body"),
-      { type: "mystery-record", timestamp: at(BOUNDARY, 6) },
-      {
-        type: "assistant", uuid: "u-read-use", timestamp: at(BOUNDARY, 7),
-        message: { role: "assistant", content: [{ type: "tool_use", id: "tu-bad", name: "Read", input: { file_path: ["/not/a/string.md"] } }] },
-      },
-      {
-        type: "user", uuid: "u-read-res", timestamp: at(BOUNDARY, 8),
-        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-bad", content: "1\ttext" }] },
-      },
-    ]);
-    fs.utimesSync(badFile, new Date(NOW), new Date(NOW));
-    const env = { PATH: process.env.PATH, HOME: built.home, SESSION_AUDIT_HOME: data, SESSION_AUDIT_REPO: repo };
-    const result = run(env, ["collect", "--session", AUDIT_SESSION, "--now", NOW]);
-    assert.equal(result.status, 2);
-    assert.match(result.err.error, /unknown session records \(1\)/);
-    assert.deepEqual(result.err.problems, [`${badFile}:2: unknown Claude record type "mystery-record"`]);
-  }
-
-  // 2. Corrupt line in the audit session skips it as unparsable without leaking its subagent into map.json.
-  {
-    const root = scratch(t);
-    const repo = makePackRepo(path.join(root, "pack-repo"));
-    const built = buildWorld(root, { repo });
-    const data = path.join(root, "data");
-    fs.mkdirSync(data, { recursive: true });
-    const auditFile = path.join(built.projectDir, `${AUDIT_SESSION}.jsonl`);
-    fs.appendFileSync(auditFile, "{corrupt audit line\n");
-    fs.utimesSync(auditFile, new Date(NOW), new Date(NOW));
-    const env = { PATH: process.env.PATH, HOME: built.home, SESSION_AUDIT_HOME: data, SESSION_AUDIT_REPO: repo };
-    const result = run(env, ["collect", "--session", AUDIT_SESSION, "--now", NOW]);
-    assert.equal(result.status, 0, result.stderr);
-    const map = JSON.parse(fs.readFileSync(result.out.map, "utf8"));
-    const report = JSON.parse(fs.readFileSync(result.out.collectReport, "utf8"));
-    assert.equal(map.sessions.find((s) => s.id === `agent-${IDS.auditAgent}`), undefined, "audit subagent must stay excluded");
-    assert.equal(report.skipped.find((s) => s.file === auditFile)?.reason, "unparsable");
-  }
-
-  // 3. Corrupt line in an out-of-window Codex fork parent preserves fork dedup and reports the parent as skipped.
-  {
-    const root = scratch(t);
-    const repo = makePackRepo(path.join(root, "pack-repo"));
-    const built = buildWorld(root, { repo });
-    const data = path.join(root, "data");
-    fs.mkdirSync(data, { recursive: true });
-    fs.writeFileSync(path.join(data, "state.json"), JSON.stringify({ boundary: BOUNDARY, pending: null }));
-    const parentFile = built.files.find((file) => file.includes(IDS.codexOwner));
-    assert.ok(parentFile);
-    fs.appendFileSync(parentFile, "{corrupt parent line\n");
-    const beforeBoundary = new Date(Date.parse(BOUNDARY) - 60_000);
-    fs.utimesSync(parentFile, beforeBoundary, beforeBoundary);
-    const env = { PATH: process.env.PATH, HOME: built.home, SESSION_AUDIT_HOME: data, SESSION_AUDIT_REPO: repo };
-    const result = run(env, ["collect", "--session", AUDIT_SESSION, "--now", NOW]);
-    assert.equal(result.status, 0, result.stderr);
-    const map = JSON.parse(fs.readFileSync(result.out.map, "utf8"));
-    const report = JSON.parse(fs.readFileSync(result.out.collectReport, "utf8"));
-    const fork = map.sessions.find((s) => s.ids.includes(IDS.codexFork));
-    assert.equal(fork.newEvents, 2, "fork dedup still strips the 4 parent copies");
-    assert.equal(fork.forkCopiesSkipped, 4);
-    assert.equal(report.skipped.find((s) => s.file === parentFile)?.reason, "unparsable");
-  }
-
-  // 4. Corrupt audit session mentioning a worker UUID alongside another parent does not exclude the worker;
-  //    and a corrupt audit subagent does not exclude its non-audit parent session.
-  {
-    const root = scratch(t);
-    const repo = makePackRepo(path.join(root, "pack-repo"));
-    const built = buildWorld(root, { repo });
-    const data = path.join(root, "data");
-    fs.mkdirSync(data, { recursive: true });
-    // Mention IDS.childWorker (whose real parent is IDS.owner) in the corrupt audit session's tool output.
-    const auditFile = path.join(built.projectDir, `${AUDIT_SESSION}.jsonl`);
-    const cAudit = claude(AUDIT_SESSION, built.alpha);
-    fs.appendFileSync(auditFile, [
-      JSON.stringify({
-        ...cAudit.user(at(BOUNDARY, 90), "audit output"),
-        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-mention", content: `seen worker ${IDS.childWorker}` }] },
-      }),
-      "{corrupt audit tail",
-    ].join("\n") + "\n");
-    fs.utimesSync(auditFile, new Date(NOW), new Date(NOW));
-
-    // Add a corrupt subagent that loaded session-audit under IDS.owner (a real non-audit session).
-    const ownerSubDir = path.join(built.projectDir, IDS.owner, "subagents");
-    fs.mkdirSync(ownerSubDir, { recursive: true });
-    const cSub = claude(IDS.owner, built.alpha);
-    const ownerAuditSub = path.join(ownerSubDir, "agent-subaudit123.jsonl");
-    jsonl(ownerAuditSub, [
-      { ...cSub.load(at(BOUNDARY, 91), path.join(built.alpha, ".claude", "skills", "session-audit"), "audit body"), isSidechain: true, agentId: "subaudit123" },
-    ]);
-    fs.appendFileSync(ownerAuditSub, "{corrupt subagent line\n");
-    fs.writeFileSync(path.join(ownerSubDir, "agent-subaudit123.meta.json"), JSON.stringify({ agentType: "general-purpose" }));
-    fs.utimesSync(ownerAuditSub, new Date(NOW), new Date(NOW));
-
-    const env = { PATH: process.env.PATH, HOME: built.home, SESSION_AUDIT_HOME: data, SESSION_AUDIT_REPO: repo };
-    const result = run(env, ["collect", "--session", AUDIT_SESSION, "--now", NOW]);
-    assert.equal(result.status, 0, result.stderr);
-    const map = JSON.parse(fs.readFileSync(result.out.map, "utf8"));
-    assert.ok(map.sessions.find((s) => s.ids.includes(IDS.childWorker)), "childWorker stays in map when also printed by owner");
-    assert.ok(map.sessions.find((s) => s.ids.includes(IDS.owner)), "owner stays in map when its subagent loaded session-audit and had a corrupt line");
-    assert.equal(map.sessions.find((s) => s.id === `agent-${IDS.auditAgent}`), undefined, "real audit subagent stays excluded");
-  }
+test("MONO-879: non-string Read file_path never hides an unknown record type", (t) => {
+  const root = scratch(t);
+  const repo = makePackRepo(path.join(root, "pack-repo"));
+  const built = buildWorld(root, { repo });
+  const data = path.join(root, "data");
+  fs.mkdirSync(data, { recursive: true });
+  const badFile = path.join(built.projectDir, "aaaaaaaa-1111-4aaa-8aaa-aaaaaaaaaaaa.jsonl");
+  const c = claude("aaaaaaaa-1111-4aaa-8aaa-aaaaaaaaaaaa", built.alpha);
+  jsonl(badFile, [
+    c.load(at(BOUNDARY, 5), path.join(built.clone, "skills", "review"), "body"),
+    { type: "mystery-record", timestamp: at(BOUNDARY, 6) },
+    {
+      type: "assistant", uuid: "u-read-use", timestamp: at(BOUNDARY, 7),
+      message: { role: "assistant", content: [{ type: "tool_use", id: "tu-bad", name: "Read", input: { file_path: ["/not/a/string.md"] } }] },
+    },
+    {
+      type: "user", uuid: "u-read-res", timestamp: at(BOUNDARY, 8),
+      message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-bad", content: "1\ttext" }] },
+    },
+  ]);
+  fs.utimesSync(badFile, new Date(NOW), new Date(NOW));
+  const env = { PATH: process.env.PATH, HOME: built.home, SESSION_AUDIT_HOME: data, SESSION_AUDIT_REPO: repo };
+  const result = run(env, ["collect", "--session", AUDIT_SESSION, "--now", NOW]);
+  assert.equal(result.status, 2);
+  assert.match(result.err.error, /unknown session records \(1\)/);
+  assert.deepEqual(result.err.problems, [`${badFile}:2: unknown Claude record type "mystery-record"`]);
 });

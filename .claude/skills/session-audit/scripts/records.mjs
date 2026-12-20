@@ -96,8 +96,8 @@ export function* claudeItems(file, problems, config, tails = null) {
 // ---------------------------------------------------------------- Codex
 
 export function codexFileId(file) {
-  const match = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zst)?$/i.exec(file);
-  return match ? match[1] : path.basename(file).replace(/\.jsonl(?:\.zst)?$|\.zst$/i, "");
+  const match = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(file);
+  return match ? match[1] : path.basename(file, ".jsonl");
 }
 
 function codexContentText(content) {

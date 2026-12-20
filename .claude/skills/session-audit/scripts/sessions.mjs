@@ -327,9 +327,9 @@ function inWindow(ts, window) {
   return Number.isFinite(time) && time > Date.parse(window.start) && time <= Date.parse(window.end);
 }
 
-export function codexIdIndex(config, env, { includeCompressed = false } = {}) {
+export function codexIdIndex(config, env) {
   const map = new Map();
-  for (const entry of listCodexFiles(config, env, { includeCompressed })) {
+  for (const entry of listCodexFiles(config, env)) {
     const id = codexFileId(entry.file);
     if (!map.has(id)) map.set(id, []);
     map.get(id).push(entry);
@@ -564,19 +564,14 @@ export function isForkCopy(session, event, parentKeys) {
 }
 
 // The headless child whose id is printed in exactly one other session's output.
-function outputParent(session, sessions, extraParents = []) {
-  const candidates = [...sessions, ...extraParents];
-  const parents = candidates.filter((other) => other !== session && !other.ids.some((id) => session.ids.includes(id)) &&
-    session.ids.some((id) => other.outputIds.has(id.toLowerCase())));
+function outputParent(session, sessions) {
+  const parents = sessions.filter((other) => other !== session && session.ids.some((id) => other.outputIds.has(id.toLowerCase())));
   return parents.length === 1 ? parents[0] : null;
 }
 
-export function describeSessions({ sessions, window, config, env, orchRoot, forkParentKeys, revisit = new Set(), skippedAuditSessions = [] }) {
+export function describeSessions({ sessions, window, config, env, orchRoot, forkParentKeys, revisit = new Set() }) {
   const excluded = { noMonoLoad: 0, audit: 0, configured: 0, noNewEvents: 0 };
   const auditIds = new Set();
-  for (const skipped of skippedAuditSessions) {
-    for (const id of skipped.ids) auditIds.add(id);
-  }
   for (const session of sessions) {
     if (session.loads.some((load) => load.audit)) session.ids.forEach((id) => auditIds.add(id));
   }
@@ -587,7 +582,7 @@ export function describeSessions({ sessions, window, config, env, orchRoot, fork
     for (const session of sessions) {
       if (session.ids.some((id) => auditIds.has(id))) continue;
       let parentId = session.subagent?.parentId || session.parentThread || session.forkedFrom || null;
-      if (!parentId && isHeadless(session, config)) parentId = outputParent(session, sessions, skippedAuditSessions)?.id ?? null;
+      if (!parentId && isHeadless(session, config)) parentId = outputParent(session, sessions)?.id ?? null;
       const parent = parentId ? sessions.find((other) => other.ids.includes(parentId)) : null;
       if (parentId && (auditIds.has(parentId) || parent?.ids.some((id) => auditIds.has(id)))) {
         session.ids.forEach((id) => auditIds.add(id));
@@ -677,7 +672,6 @@ export function loadAllSessions({ config, env, index, window, problems }) {
   const since = Date.parse(window.start);
   const skipped = [];
   const skippedFiles = new Set();
-  const skippedAuditSessions = [];
   const infos = [];
   const recordSkipped = (entry) => {
     if (skippedFiles.has(entry.file)) return;
@@ -686,16 +680,6 @@ export function loadAllSessions({ config, env, index, window, problems }) {
   };
   const recordUnreadable = (file, host, error) => {
     recordSkipped({ file, host, reason: "unreadable", detail: `файл не читается: ${error?.code || error?.message || "unknown error"}` });
-  };
-  const recordAuditHints = (info) => {
-    if (!info || !info.loads.some((load) => load.audit)) return;
-    const id = info.subagent ? `agent-${info.subagent.agentId}` : info.fileId;
-    const ids = new Set(id ? [id] : []);
-    // A Claude subagent carries its parent's sessionId in recordSessionIds; never mark the parent as audit.
-    if (!info.subagent) {
-      for (const sid of info.recordSessionIds || []) ids.add(sid);
-    }
-    skippedAuditSessions.push({ id: id || [...ids][0] || null, ids: [...ids], outputIds: info.outputIds || new Set() });
   };
   const inspect = (entries, host) => {
     for (const entry of entries) {
@@ -726,7 +710,6 @@ export function loadAllSessions({ config, env, index, window, problems }) {
         continue;
       }
       if (fileProblems.length) {
-        recordAuditHints(info);
         recordSkipped({
           file: entry.file,
           host,
@@ -742,24 +725,20 @@ export function loadAllSessions({ config, env, index, window, problems }) {
   inspect(listCodexFiles(config, env, { includeCompressed: true, onError: (file, error) => recordUnreadable(file, "codex", error) }), "codex");
   const sessions = groupSessions(infos);
   const parentKeys = new Map();
-  const idIndex = codexIdIndex(config, env, { includeCompressed: true });
+  const idIndex = codexIdIndex(config, env);
   for (const session of sessions) {
     if (!session.forkedFrom || parentKeys.has(session.forkedFrom)) continue;
     parentKeys.set(session.forkedFrom, forkParentKeys(session.forkedFrom, config, env, index, problems, idIndex, recordSkipped));
   }
   skipped.sort((a, b) => a.file.localeCompare(b.file));
   const tails = sessions.flatMap((session) => session.tails.map(({ file, offset, line }) => ({ session: session.id, file, offset, line })));
-  return { sessions, forkParentKeys: parentKeys, tails, skipped, skippedAuditSessions };
+  return { sessions, forkParentKeys: parentKeys, tails, skipped };
 }
 
 // Event keys of a fork's parent, found by id in every Codex root regardless of file time.
-export function forkParentKeys(parentId, config, env, index, problems, idIndex = codexIdIndex(config, env, { includeCompressed: true }), recordSkipped = null) {
+export function forkParentKeys(parentId, config, env, index, problems, idIndex = codexIdIndex(config, env), recordSkipped = null) {
   const keys = new Set();
   for (const entry of idIndex.get(parentId) || []) {
-    if (entry.compressed) {
-      recordSkipped?.({ file: entry.file, host: "codex", reason: "compressed", detail: "сжатый файл .zst" });
-      continue;
-    }
     const fileProblems = [];
     let info = null;
     let parseError = null;
@@ -786,6 +765,7 @@ export function forkParentKeys(parentId, config, env, index, problems, idIndex =
         reason: "unparsable",
         detail: `файл не разбирается: строка ${fileProblems[0].line}: ${fileProblems[0].kind}`,
       });
+      continue;
     }
     info.events.forEach((event) => keys.add(event.copyKey));
   }
