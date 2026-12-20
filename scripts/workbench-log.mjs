@@ -72,7 +72,10 @@ export function timeline(rows, session, cwd, agentId, role) {
     if (boundary) {
       need(!compact && row.level === 'info' && row.compactMetadata?.trigger === 'auto',
         'неподтверждённая граница сжатия');
-      compact = { names: new Set([...agents].filter(wbName)) };
+      compact = {
+        names: new Set([...agents].filter(wbName)),
+        linearTools: new Set([...tools].filter(name => name.startsWith(linear))),
+      };
       restored = false;
       tools.clear();
       agents.clear();
@@ -99,10 +102,12 @@ export function timeline(rows, session, cwd, agentId, role) {
         need(!removed.some(name => role.tools.includes(name) && !role.optionalTools.includes(name)),
           'удалён обязательный инструмент после сжатия');
       }
+      let finished;
       if (compact && listing) {
         need(compact.tools && !removed.some(wbName) &&
           isDeepStrictEqual(new Set(added.filter(wbName)), compact.names), 'изменились роли после сжатия');
         restored = Boolean(role);
+        finished = compact;
         compact = undefined;
       }
       if (compact && catalog) {
@@ -114,14 +119,19 @@ export function timeline(rows, session, cwd, agentId, role) {
         // Claude may omit the listing only for a role with no helpers.
         if (role && !role.helpers.length && !compact.names.size) {
           restored = true;
+          finished = compact;
           compact = undefined;
         }
       }
-      if (catalog && removed.some(name => name.startsWith(linear))) events.push({ type: 'disconnect' });
+      const removedLinear = catalog && removed.some(name => name.startsWith(linear));
+      if (removedLinear && compact) compact.disconnected = true;
       for (const name of removed) set.delete(name);
       for (const name of added) {
         need((!set.has(name) && !removed.includes(name)) || !wbName(name), 'неоднозначное определение роли');
         set.add(name);
+      }
+      if (removedLinear || (finished && !finished.disconnected && [...finished.linearTools].some(name => !tools.has(name)))) {
+        events.push({ type: 'disconnect' });
       }
       continue;
     }
