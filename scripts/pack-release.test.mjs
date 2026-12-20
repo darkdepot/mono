@@ -8,6 +8,7 @@ import { atomicJson, deliveryConfig, readJson } from "./runtime.mjs";
 import { settingsCheck } from "./settings-check.mjs";
 import { openHostRun } from "./review-rounds.mjs";
 import { installAntigravity, installPack } from "./pack-install.mjs";
+import { usableHostVerificationSandbox } from "./test-fixtures/host-verification-sandbox.mjs";
 import {
   RELEASE_VERIFICATION_CONTEXT,
   checkReleaseStatus,
@@ -117,6 +118,25 @@ function fakeGh({ releases = [], statuses = new Map(), failReleases = false, fai
   return { gh, calls, statuses };
 }
 
+// Runs the commit's configured command in a clean detached checkout while opening
+// the real host-run marker, so U3/U4 tests stay runnable even when verify.mjs
+// executes tests inside a macOS Seatbelt sandbox (where nested sandbox-exec is denied).
+async function localRunHost(expected, repo, head, evidenceRoot, collectionId, pinsFile, onMarker) {
+  openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
+  const checkout = fs.mkdtempSync(path.join(os.tmpdir(), "mono-pack-rel-co-"));
+  const log = path.join(evidenceRoot, "verification", `${collectionId.replace(/[^A-Za-z0-9.-]+/g, "-")}.log`);
+  try {
+    execFileSync("git", ["clone", "-q", repo, checkout], { env: { ...process.env, ...GIT_ENV }, stdio: "ignore" });
+    execFileSync("git", ["checkout", "-q", "--detach", head], { cwd: checkout, env: { ...process.env, ...GIT_ENV }, stdio: "ignore" });
+    const res = spawnSync(expected.command, expected.args, { cwd: checkout, encoding: "utf8" });
+    const output = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+    fs.writeFileSync(log, output);
+    return { command: expected.command, args: expected.args, host: true, head, exitCode: res.status ?? 1, log, tail: output.slice(-4000) };
+  } finally {
+    fs.rmSync(checkout, { recursive: true, force: true });
+  }
+}
+
 test("MONO-881 settings: releaseVerification defaults to false and requires orchestration.dispatch.verification", async t => {
   assert.equal(deliveryConfig().releaseVerification, false);
   for (const bad of ["true", 1, {}]) {
@@ -156,7 +176,7 @@ test("MONO-881 U3: verify writes green/red records, preserves history, recovers 
   });
 
   // First run: red (simulate failure via commit script that fails, then rerun green on same tree? Use file outside? No — clean checkout has committed files, so verify red commit then green commit AND test red->green history on same tree via runHost).
-  const first = await verifyPackRelease({ root: f.root, repo: f.repo, commit: rel.sha, env: f.env });
+  const first = await verifyPackRelease({ root: f.root, repo: f.repo, commit: rel.sha, runHost: localRunHost, env: f.env });
   assert.equal(first.ok, true);
   assert.equal(first.record.tree, rel.tree);
   assert.equal(first.record.commit, rel.sha);
@@ -175,7 +195,7 @@ test("MONO-881 U3: verify writes green/red records, preserves history, recovers 
       "fail.mjs": "console.log('not ok 1 - darwin timeout check\\nFAIL suite-alpha'); process.exit(1);\n",
     },
   });
-  const redRun = await verifyPackRelease({ root: f.root, repo: f.repo, commit: redRel.sha, env: f.env });
+  const redRun = await verifyPackRelease({ root: f.root, repo: f.repo, commit: redRel.sha, runHost: localRunHost, env: f.env });
   assert.equal(redRun.ok, false);
   assert.equal(redRun.record.result, "red");
   assert.deepEqual(redRun.record.failed, ["darwin timeout check", "suite-alpha"]);
@@ -222,7 +242,7 @@ test("MONO-881 U3: verify writes green/red records, preserves history, recovers 
   const verDir = path.join(fs.realpathSync(f.root), "landing/release-verification/verification");
   assert.equal(fs.readdirSync(verDir).filter(name => name.endsWith(".running")).length, 1, "marker remains until recovery");
 
-  const recovered = await verifyPackRelease({ root: f.root, repo: f.repo, commit: interRel.sha, env: f.env });
+  const recovered = await verifyPackRelease({ root: f.root, repo: f.repo, commit: interRel.sha, runHost: localRunHost, env: f.env });
   assert.equal(recovered.ok, true);
   assert.equal(fs.readdirSync(verDir).filter(name => name.endsWith(".running")).length, 0, "recovery cleared stale marker");
 
@@ -294,7 +314,7 @@ test("MONO-881 U4/AE4: publish, release.yml check-status, previous-release rule,
 
   // Verify legitimately -> publish posts status, reads it back, creates & pushes tag.
   fs.rmSync(releaseVerificationFile(f.root, r1.tree));
-  await verifyPackRelease({ root: f.root, repo: f.repo, commit: r1.sha, env: f.env });
+  await verifyPackRelease({ root: f.root, repo: f.repo, commit: r1.sha, runHost: localRunHost, env: f.env });
   const pub = publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.0.0", commit: r1.sha, githubRepo: "example/mono", gh: stub.gh, env: f.env });
   assert.equal(pub.ok, true);
   assert.equal(pub.statusPosted, true);
@@ -363,8 +383,43 @@ test("MONO-881 U4/AE4: publish, release.yml check-status, previous-release rule,
     () => checkReleaseStatus({ repo: f.repo, tag: "v1.0.0", githubRepo: "example/mono", gh: errStatus.gh, env: f.env }),
     /не удалось прочитать статус/
   );
+  // SSH-alias remote + missing local previous tag fails closed even with allowLocalWithoutGithub.
+  const sshFixture = makeRepo(t, { withRemote: false });
+  sshFixture.git(sshFixture.repo, "remote", "add", "origin", "git@github-work:example/mono.git");
+  const rSsh = sshFixture.commitVersion("2.0.0", { releaseVerification: false, tag: true });
+  const envNoGhRepo = { ...sshFixture.env };
+  delete envNoGhRepo.GH_REPO;
+  assert.throws(
+    () => releaseVerificationRequired({ repo: sshFixture.repo, tag: "v2.0.0", commit: rSsh.sha, env: envNoGhRepo, allowLocalWithoutGithub: true }),
+    /не удалось определить GitHub-репозиторий из remote/
+  );
+
+  // Missing local git tag for previous published GitHub release fails closed.
+  const ghMissingTag = fakeGh({
+    releases: [{ id: 99, tag_name: "v1.9.0", draft: false, prerelease: false, target_commitish: "main" }],
+  });
+  assert.throws(
+    () => releaseVerificationRequired({ repo: sshFixture.repo, tag: "v2.0.0", commit: rSsh.sha, githubRepo: "example/mono", gh: ghMissingTag.gh, env: envNoGhRepo, allowLocalWithoutGithub: true }),
+    /коммит предыдущего выпуска v1\.9\.0 не найден в локальном git/
+  );
+
   // Keep unused variables referenced cleanly.
   assert.ok(r09.sha && r11.sha && r20.sha);
+});
+
+test("MONO-881 U3: verify runs default runHostVerification when host sandbox is available", async t => {
+  const f = makeRepo(t, { withRemote: false });
+  const probeTemp = fs.mkdtempSync(path.join(os.tmpdir(), "mono-pack-rel-probe-"));
+  t.after(() => fs.rmSync(probeTemp, { recursive: true, force: true }));
+  if (!usableHostVerificationSandbox(t, f.repo, probeTemp)) return;
+  const rel = f.commitVersion("1.0.0", {
+    releaseVerification: true,
+    verification: { command: process.execPath, args: ["check.mjs"] },
+    extraFiles: { "check.mjs": "console.log('ok 1 - sandboxed');\n" },
+  });
+  const res = await verifyPackRelease({ root: f.root, repo: f.repo, commit: rel.sha, env: f.env });
+  assert.equal(res.ok, true);
+  assert.equal(res.record.tree, rel.tree);
 });
 
 test("MONO-881 pack-install admission enforces releaseVerification record + status outside testerMode and allows rollback", async t => {

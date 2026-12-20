@@ -4,12 +4,13 @@ Ordinary pack PR: outcome «влито, ждёт выпуска»; Issue Done on
 attempt's pending-install record stays open and does not block retirement.
 
 Release PR: [Claude launch](../../../references/qa-claude-launch.md) or
-[`qa.mjs launch-gpt`](../../../references/qa-gpt-launch.md). Publish via
-`scripts/pack-release.mjs` (`verify`, `publish`), then install from the
-verified tag per `references/install.md`, starting with admission.
+[`qa.mjs launch-gpt`](../../../references/qa-gpt-launch.md). When
+`releaseVerification` is active (tag or prior release), run
+`scripts/pack-release.mjs` (`verify`, `publish`). Install from the verified
+tag per `references/install.md`, starting with admission.
 Pass full `packResult` after cache and fresh-run checks
-for all Claude profiles and Codex. Mono needs all Workbench profiles,
-private checks and release read-back per Plugin Updates. Tag contains this merge. Then «выкатили и проверили».
+for all Claude profiles and Codex. Mono needs Workbench profiles,
+private checks and read-back per Plugin Updates. Tag contains this merge. Then «выкатили и проверили».
 A refusal or mismatch yields `stopped` with reason; the run stays open.
 `rolled-back` means «откатили».
 

@@ -204,6 +204,10 @@ export function releaseVerificationRequired({ repo, tag, commit, githubRepo, gh 
   const ghRepo = parseGithubRepo(repo, { env, githubRepo });
   if (!ghRepo) {
     if (allowLocalWithoutGithub) {
+      const remotes = git(repo, ["remote"], env).split(/\r?\n/).filter(Boolean);
+      if (remotes.length > 0) {
+        throw new Error(`не удалось определить GitHub-репозиторий из remote (${remotes.join(", ")}) для проверки предыдущего выпуска; укажите GH_REPO или --github-repo`);
+      }
       const tags = git(repo, ["tag", "-l", "v*"], env).split(/\r?\n/).filter(Boolean);
       for (const candidate of tags) {
         if (compareSemver(candidate, tag) >= 0 || compareSemver(candidate, tag) === null) continue;
