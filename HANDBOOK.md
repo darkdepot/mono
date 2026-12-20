@@ -1060,6 +1060,8 @@ Keep whole PRD and Tech Spec bodies out of Issues. Link them through Project res
 
 Handoff uses a ceiling of about 1000 counted lines including tests (excluding lockfiles, snapshots, generated and binary files) and assigns each new non-polish Issue a T-shirt size (`XS` ≤ 50, `S` ≤ 200, `M` ≤ 500, `L` ≤ 800, `XL` ≤ 1000) in the package record (`размер:` strictly after `зависит от:`), Issue `Зависимости` (`Размер:`) and Handoff summary; `L` and `XL` are checked for a second goal, and an indivisible goal over 1000 lines stays `XL` with `неделимая:` / `Неделимая:` and its own summary line. Legacy records with `одна`, `too-big` and without size fields remain valid.
 
+One shared module (`scripts/change-size.mjs`) holds the exclusion lists, test-path patterns, T-shirt thresholds, and post-work warning limits (strictly above 1000 lines -> `больше XL`, above 50 files, or above 2 task changes). Dispatch pins `sizeForecast` from the Issue's `Размер:` line (`прогноза нет` for legacy packages, projectless tasks, and unsized polish); `gate.mjs` counts fork-to-head changes with rename detection, records `size` on the receipt, prints forecast/actual/test share and any triggered warning reasons on every review line, and passes the same reasons through `progressStop` without blocking attempts or PRs. At merge, `deploy.mjs` emits `size` and `sizeLine` (`Размер: прогноз M, факт 640 строк (тесты 41%), L`) for the Linear closeout comment; legacy receipts with only `oversized` stay readable.
+
 ### Issue-only work and repair
 
 `mono:issue` ведёт маленькую самостоятельную задачу без проекта по-русски:

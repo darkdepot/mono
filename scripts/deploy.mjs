@@ -16,6 +16,7 @@ import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHo
 import { productId, packDefaults, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
 import { confirmedShip, retireState, effectivePins } from './orchestrator/command-state.mjs';
+import { measureChangeSize, measureChangeSizeFromPrFiles, formatSizeLine } from './change-size.mjs';
 
 // MONO-542: a managed Issue (its key in attempts.json) merges only the request of its registered attempt
 // (`workerAttempt`), with the certificate of that attempt's confirmed green Ship on this head. A retired attempt,
@@ -71,6 +72,40 @@ function qaOutcome(root, run) {
     // MONO-522 (U8): the polish task of a project closes it even without a proven mobile release, with this line.
     ...(gate.polish ? { polish: gate.polish } : {}), ...(gate.closesProject ? { closing: MOBILE_RELEASE_LINE } : {}) } } : {};
 }
+function resolveMergeSize(request, entry, pr, files) {
+  let worker = entry;
+  if (!worker) {
+    try {
+      const registryFile = path.join(request.root, 'workers.json');
+      if (fs.existsSync(registryFile)) worker = readJson(registryFile)[request.issue] ?? null;
+    } catch {}
+  }
+  let pins = null;
+  if (worker?.pins) {
+    try { pins = effectivePins(worker); } catch {}
+  }
+  if (typeof pins?.evidenceRoot === 'string' && path.isAbsolute(pins.evidenceRoot)) {
+    try {
+      const file = path.join(pins.evidenceRoot, `${request.head}.json`);
+      if (fs.existsSync(file)) {
+        const receipt = readJson(file)?.receipt;
+        if (receipt?.head === request.head && receipt.size && Number.isFinite(receipt.size.lines)) return receipt.size;
+      }
+    } catch {}
+  }
+  const worktree = worker?.worktree ?? request.worktree;
+  const base = pins?.base ?? pr?.base?.sha;
+  if (typeof worktree === 'string' && fs.existsSync(worktree) && SHA.test(base ?? '')) {
+    try {
+      return measureChangeSize(worktree, base, request.head, { forecast: pins?.sizeForecast ?? null });
+    } catch {}
+  }
+  if (Array.isArray(files) && files.length > 0 && files.every(file => Number.isFinite(file?.additions) && Number.isFinite(file?.deletions))) {
+    return measureChangeSizeFromPrFiles(files, { forecast: pins?.sizeForecast ?? null });
+  }
+  return null;
+}
+
 const filesIn = directory => fs.existsSync(directory) ? fs.readdirSync(directory).filter(name => name.endsWith('.json')).map(name => path.join(directory, name)) : [];
 
 // Only the latest Ship publication on this head is the boundary. Resolved replies
@@ -316,9 +351,14 @@ export async function runDeploy(command, request, clock = {}) {
       };
       // MONO-532 (R9): a merge without the tester carries its line (по запросу, ещё не настроен, не подключён) to the closeout.
       let testerLine = null;
+      let files = null;
       // The landing work after a confirmed merge (pack install record, main check) is done on every path to success.
       const finish = async () => {
         confirmMerge();
+        if (!run.size) {
+          const size = resolveMergeSize(request, entry, pr, files);
+          if (size) { run.size = size; run.sizeLine = formatSizeLine(size); persist(); }
+        }
         if (run.targets.some(target => target.recipe.kind === 'pack') && config.landing) {
           const registryFile = path.join(request.root, 'workers.json');
           const entry = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
@@ -326,11 +366,12 @@ export async function runDeploy(command, request, clock = {}) {
         }
         if (config.landing?.validation) { run.landing = await landingCheck({ root: request.root, repo: request.repo, sha: run.merge, config: request.config }); persist(); }
         return { state: run.landing && run.landing.code !== 0 ? 'waiting-validation' : 'merged', head: run.head, merge: run.merge, landing: run.landing, targets: run.targets.map(target => target.index),
-          ...(testerLine ? { tester: testerLine } : {}) };
+          ...(testerLine ? { tester: testerLine } : {}),
+          ...(run.size ? { size: run.size, sizeLine: run.sizeLine ?? formatSizeLine(run.size) } : {}) };
       };
       // Repaying that debt skips the QA read, rollback and repair checks, never the landing work.
       if (run?.merge && run.qaRevision === null && pr.merged) return finish();
-      let files, fileError;
+      let fileError;
       try { files = pages(`repos/${request.repo}/pulls/${binding.pr}/files`); }
       catch (error) { fileError = error.message; }
       const complete = Number.isSafeInteger(pr.changed_files) && pr.changed_files >= 0 && Array.isArray(files) &&
@@ -881,6 +922,7 @@ export async function runDeploy(command, request, clock = {}) {
       rows.sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
       const bare = !run.config && { reason: 'у продукта нет настроек выкатки (блок `deploy`)', noDeployBlock: true };
       const result = { outcome: rows[0]?.outcome ?? (bare ? order[2] : null), ...bare, targets: rows, followups: run.followups ?? [], noTargets: !rows.length && !bare, projectUpdateAllowed: rows.length > 0 && rows.every(row => row.versionProven && ['выкатили и проверили', 'выкатили, не проверено'].includes(row.outcome)),
+        ...(run.size ? { size: run.size, sizeLine: run.sizeLine ?? formatSizeLine(run.size) } : {}),
         ...qaOutcome(request.root, run) };
       run.closedAt = now(); run.outcome = result; persist();
       return { state: 'closed', ...result };

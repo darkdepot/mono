@@ -159,6 +159,18 @@ test('dispatch pins the plugin script folder and refuses resume when that folder
     const saved = JSON.parse(fs.readFileSync(path.join(root, 'workers.json')))['MONO-999'];
     assert.equal(saved.packRoot, pack); assert.equal(saved.skillsRoot, helper); assert.equal(saved.sourceCommit, undefined);
     const pins = JSON.parse(fs.readFileSync(launched.pins.file)); assert.equal(pins.packRoot, pack); assert.equal(pins.surfaceRevision, currentProtocol);
+    assert.equal(pins.sizeForecast, undefined, 'issue without Размер: leaves sizeForecast unset');
+    // Dispatching an issue with `Размер:` in `# Зависимости` pins its T-shirt size forecast.
+    const snapshotSized = path.join(scratch, 'snapshot-sized');
+    write(path.join(snapshotSized, 'issue-MONO-998.md'), '# Fixture\n# Что сделать\nSized dispatch\n# Готовность агента\nAFK\n# Зависимости\n- Размер: M, около 350 строк, тесты около 40%\n# Как проверить\nRun verification\n# Ключевые контракты\nKeep roots\nРиск: risky\n');
+    for (const file of ['approval.md', 'project-brief.md', 'prd.md', 'tech-spec.md']) write(path.join(snapshotSized, file), 'Approved fixture');
+    ideaDispatchFixture(snapshotSized, 'MONO-998');
+    const sized = JSON.parse(run(process.execPath, [path.join(pack, 'scripts/orchestrator/dispatch.mjs'), '--issue', 'MONO-998', '--root', root, '--config', config, '--snapshot', snapshotSized, '--skills-root', helper, '--worker-writable-roots', writable]));
+    try {
+      assert.equal(JSON.parse(fs.readFileSync(sized.pins.file)).sizeForecast, 'M');
+    } finally {
+      try { process.kill(sized.pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
     const rendered = fs.readFileSync(launched.dispatchFile, 'utf8'); assert.ok(rendered.includes(path.join(pack, 'skills/deliver/SKILL.md')));
     assert.ok(rendered.includes(`--pack-root '${pack}'`)); assert.ok(!rendered.includes('--source-commit'));
     const spawnRequest = JSON.parse(fs.readFileSync(launched.spawnFile));
