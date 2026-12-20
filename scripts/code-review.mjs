@@ -228,14 +228,15 @@ function readExportBatch(worktree, policy, batch, write) {
 // Export pinned blobs directly: archive attributes must not hide or rewrite files.
 // Symlinks become their target text, never links into the host filesystem.
 // Binary blobs (NUL or non-UTF-8) are not role inputs and are left out, as are
-// changed paths that are binary on either side of the diff (skipped).
+// changed paths that are binary on either side of the diff (skipped); their pinned
+// ls-tree metadata (path, mode, type, size, oid) is returned so roles can verify presence.
 function exportReviewTree(worktree, head, skipped = new Set()) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-tree-'));
-  const symlinks = [], directories = new Set([root]);
+  const symlinks = [], binaryObjects = [], directories = new Set([root]);
   try {
     const policy = gitReadPolicy(worktree);
     const entries = readGit(worktree, policy.env, policy.args, ['ls-tree', '-r', '-l', '-z', '--full-tree', head]).split('\0').filter(Boolean);
-    const write = ({ mode, oid, name, file }, bytes) => {
+    const write = ({ mode, oid, name, file, size }, bytes) => {
       const parent = path.dirname(file);
       fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
       for (let dir = parent; dir.startsWith(root); dir = path.dirname(dir)) {
@@ -248,7 +249,8 @@ function exportReviewTree(worktree, head, skipped = new Set()) {
         else fs.writeFileSync(fd, bytes);
         binary = binarySourceFile(fd);
       } finally { fs.closeSync(fd); if (binary) fs.unlinkSync(file); }
-      if (!binary && mode === '120000') symlinks.push(name);
+      if (binary) binaryObjects.push({ path: name, mode, type: 'blob', size, oid });
+      else if (mode === '120000') symlinks.push(name);
     };
     const batch = [];
     let total = 0;
@@ -262,16 +264,19 @@ function exportReviewTree(worktree, head, skipped = new Set()) {
       requireValue(match, 'unsupported pinned tree entry');
       const [, mode, oid, length, name] = match, file = path.resolve(root, name);
       requireValue(file.startsWith(root + path.sep) && !name.split('/').some(part => part.toLowerCase() === '.git'), 'unsafe pinned tree path');
-      if (skipped.has(name)) continue;
-      const size = Number(length), blob = { mode, oid, name, file, size };
+      const size = Number(length);
+      requireValue(Number.isSafeInteger(size), 'unsupported pinned tree entry');
+      if (skipped.has(name)) { binaryObjects.push({ path: name, mode, type: 'blob', size, oid }); continue; }
+      const blob = { mode, oid, name, file, size };
       if (batch.length === EXPORT_BATCH_FILES || total + size > EXPORT_BATCH_BYTES) flush();
       // Large objects still stream directly from Git into their private file.
       if (size > EXPORT_BATCH_BYTES) write(blob);
       else { batch.push(blob); total += size; }
     }
     flush();
+    binaryObjects.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
     for (const dir of [...directories].sort((a, b) => b.length - a.length)) fs.chmodSync(dir, 0o500);
-    return { root, symlinks };
+    return { root, symlinks, binaryObjects };
   } catch (error) { removeReviewTree(root); throw error; }
 }
 function removeReviewTree(root) {
@@ -782,7 +787,31 @@ function packGroups(units, budget, cost, where) {
 }
 // MONO-494: a large change is reviewed in small groups (long inputs lose quality and the reviewer's time grows with
 // its answer): about GROUP_DIFF_BYTES of diff each, files of one directory together, a huge file split by hunks.
-export const GROUP_DIFF_BYTES = 200_000, GROUP_CONCURRENCY = 2, CHANGE_MAP_BYTES = 40_000, CHECKER_RADIUS = 80;
+export const GROUP_DIFF_BYTES = 200_000, GROUP_CONCURRENCY = 2, CHANGE_MAP_BYTES = 40_000, BINARY_OBJECTS_BYTES = 40_000, CHECKER_RADIUS = 80;
+const BINARY_OBJECTS_TRUNCATED_NOTE = 'Truncated to fit limit; changed binary paths were prioritized, so unlisted binary files may still exist at head.';
+const byPath = (a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+// Bounded pinned ls-tree inventory of blobs omitted from the exported review tree.
+// Changed binary paths are prioritized first when the list exceeds the bound.
+export function binaryObjectsSummary(objects, changed = new Set(), limit = BINARY_OBJECTS_BYTES) {
+  const sorted = [...objects].sort(byPath);
+  const envelope = (entries, omitted) => ({
+    total: sorted.length,
+    entries,
+    ...(omitted > 0 ? { omitted, note: BINARY_OBJECTS_TRUNCATED_NOTE } : {}),
+  });
+  if (jsonBytes(envelope(sorted, 0)) <= limit) return envelope(sorted, 0);
+  const ordered = [...sorted.filter(entry => changed.has(entry.path)), ...sorted.filter(entry => !changed.has(entry.path))];
+  const reserve = jsonBytes(envelope([], sorted.length)), kept = [];
+  let used = reserve;
+  for (const entry of ordered) {
+    const cost = jsonBytes(entry) + (kept.length ? 1 : 0);
+    if (used + cost > limit) break;
+    kept.push(entry);
+    used += cost;
+  }
+  kept.sort(byPath);
+  return envelope(kept, sorted.length - kept.length);
+}
 const directoryOf = file => file.split('/').slice(0, -1).slice(0, 2).join('/');
 // Pieces packed into groups under the budget: one directory's pieces stay together and in order (a split file's parts
 // stay adjacent); a directory that does not fit what is left of a group at least half full starts the next group.
@@ -1157,7 +1186,8 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     exported = exportReviewTree(worktree, head, binary);
     const rulesFile = path.join(exported.root, 'AGENTS.md');
     const rules = fs.existsSync(rulesFile) ? fs.readFileSync(rulesFile, 'utf8') : '';
-    const context = { worktree: exported.root, symlinks: exported.symlinks, head, base, contract, rules, round: number, scope: narrow ? 'fixes-and-open-findings' : 'full', files, diff: view(scoped), ...(taskChange ? { taskChange } : {}), ...(ownFragment ? { ownFragment } : {}) };
+    const binaryObjects = exported.binaryObjects.length || binary.size ? binaryObjectsSummary(exported.binaryObjects, binary) : null;
+    const context = { worktree: exported.root, symlinks: exported.symlinks, head, base, contract, rules, round: number, scope: narrow ? 'fixes-and-open-findings' : 'full', files, diff: view(scoped), ...(binaryFiles.length ? { binaryFiles: [...binary] } : {}), ...(binaryObjects ? { binaryObjects } : {}), ...(taskChange ? { taskChange } : {}), ...(ownFragment ? { ownFragment } : {}) };
     // MONO-494: every group carries the map of the whole change; reused lists the groups answered by an earlier collection.
     const map = changeMap(full.parts.filter(part => !binary.has(part.file)), [...binary]), reused = [];
     const limitFor = role => {
@@ -1524,7 +1554,8 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
   let exported;
   try {
     exported = exportReviewTree(worktree, head, binary);
-    const context = { worktree: exported.root, head, base, diff: changed.parts.map(part => part.diff).join(''), binaryFiles: [...binary], remarks };
+    const binaryObjects = exported.binaryObjects.length || binary.size ? binaryObjectsSummary(exported.binaryObjects, binary) : null;
+    const context = { worktree: exported.root, head, base, diff: changed.parts.map(part => part.diff).join(''), binaryFiles: [...binary], ...(binaryObjects ? { binaryObjects } : {}), remarks };
     const own = promptLimits?.[route.engine], limit = Math.min(PROMPT_LIMITS[route.engine] ?? 0, Number.isSafeInteger(own) && own > 0 ? own : Infinity) - promptSize(timing()) - 16;
     const launch = (prompt, login) => inHostSlot('remark-check', secondMs, () => runRole({ role: 'remark-check', route, worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...timeout, ...(login ? { login } : {}) }));
     const run = async prompt => {

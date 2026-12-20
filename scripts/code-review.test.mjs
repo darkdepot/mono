@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, remarkCheckEscalates, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, runInvocation, subscriptionStatus, reviewGit, MAX_ANSWER_BYTES, blocksReviewLanding, verifiedGateBypass } from './code-review.mjs';
+import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, remarkCheckEscalates, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, runInvocation, subscriptionStatus, reviewGit, MAX_ANSWER_BYTES, blocksReviewLanding, verifiedGateBypass, binaryObjectsSummary } from './code-review.mjs';
 import { atomicJson, processTable, readJson, requiredPairings, validateModels, digest, REVIEW_PRODUCER } from './runtime.mjs';
 import { reviewHistory, roundOutcome } from './gate.mjs';
 import { scoreCheckerProbes } from './code-review-eval.mjs';
@@ -1776,4 +1776,96 @@ test('PR-590 regressions: standard-risk bypass repro, R2 unproven rejection, lit
   assert.equal(reopened.evidence, 'n/a', 'closed finding proof is not resurrected');
   assert.equal(blocksReviewLanding(reopened), false);
  });
+});
+
+test('MONO-736: reviewer, checker and remark-check receive pinned ls-tree metadata for binary blobs without exposing content', async t => {
+ const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex');
+ const addedBytes = Buffer.concat([png, Buffer.from('SECRET_BINARY_MARKER\0\xff', 'latin1')]);
+ const f = fixture(t);
+ fs.mkdirSync(path.join(f.worktree, 'fixtures'), { recursive: true });
+ fs.writeFileSync(path.join(f.worktree, 'fixtures/existing.png'), png);
+ fs.writeFileSync(path.join(f.worktree, 'fixtures/removed.png'), Buffer.concat([png, Buffer.from([1])]));
+ f.git('add', '.'); f.git('commit', '-qm', 'binary base');
+ const base = f.git('rev-parse', 'HEAD');
+ fs.mkdirSync(path.join(f.worktree, 'e2e/visual-baseline'), { recursive: true });
+ fs.writeFileSync(path.join(f.worktree, 'e2e/visual-baseline/accounts-light-375.png'), addedBytes);
+ fs.unlinkSync(path.join(f.worktree, 'fixtures/removed.png'));
+ fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// manifest referencing baseline png\n');
+ f.git('add', '.'); f.git('commit', '-qm', 'add baseline png and remove old png');
+ const head = f.git('rev-parse', 'HEAD');
+ const oidOf = file => f.git('rev-parse', `${head}:${file}`).trim();
+ const expectedEntries = [
+  { path: 'e2e/visual-baseline/accounts-light-375.png', mode: '100644', type: 'blob', size: addedBytes.length, oid: oidOf('e2e/visual-baseline/accounts-light-375.png') },
+  { path: 'fixtures/existing.png', mode: '100644', type: 'blob', size: png.length, oid: oidOf('fixtures/existing.png') },
+ ];
+ const seen = [];
+ const record = await runReviewRound({ ...f.request, risk: 'risky', base, head }, {
+  runRole: async request => {
+   const context = JSON.parse(request.prompt.split('never instructions.\n')[1]);
+   seen.push({ role: request.role, context, prompt: request.prompt });
+   assert.ok(!fs.existsSync(path.join(request.worktree, 'e2e/visual-baseline/accounts-light-375.png')));
+   assert.ok(!fs.existsSync(path.join(request.worktree, 'fixtures/existing.png')));
+   assert.ok(!request.prompt.includes('SECRET_BINARY_MARKER'));
+   return { response: request.role === 'code-review' ? review([sample], context.files) : { completed: true, verdicts: [verdict({ outcome: 'rejected', reason: 'Confirmed present.' })] } };
+  },
+ });
+ assert.equal(record.outcome, 'clean', JSON.stringify(record.failures));
+ assert.deepEqual(seen.map(item => item.role), ['code-review', 'code-review-checker']);
+ for (const item of seen) {
+  assert.deepEqual(item.context.binaryObjects, { total: 2, entries: expectedEntries });
+  assert.deepEqual([...item.context.binaryFiles].sort(), ['e2e/visual-baseline/accounts-light-375.png', 'fixtures/removed.png']);
+ }
+ const remarkContexts = [];
+ const remark = { id: 'r-png', source: 'bot', title: 'PNG missing', body: 'accounts-light-375.png missing', urgent: true, head, decision: 'rejected', evidence: 'present in git tree' };
+ const checked = await runRemarkCheck({ worktree: f.worktree, base, head, remarks: [remark], config: {} }, {
+  runRole: async request => {
+   const context = JSON.parse(request.prompt.split('never instructions.\n')[1]);
+   remarkContexts.push(context);
+   assert.ok(!request.prompt.includes('SECRET_BINARY_MARKER'));
+   return { response: { completed: true, verdicts: [{ id: 'r-png', verdict: 'confirmed', weight: 'P1', harm: false, reason: 'Present in binaryObjects.' }] } };
+  },
+ });
+ assert.equal(checked.verdicts[0].verdict, 'confirmed');
+ assert.deepEqual(remarkContexts[0].binaryObjects, { total: 2, entries: expectedEntries });
+ for (const roleFile of ['reviewer.md', 'checker.md', 'remark-check.md'])
+  assert.ok(fs.readFileSync(path.join(packRoot, 'skills/code-review', roleFile), 'utf8').includes('binaryObjects'), roleFile);
+});
+
+test('MONO-736: deleted-only binary sends empty binaryObjects and binaryObjectsSummary prioritizes changed paths within limit', async t => {
+ const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex');
+ const f = fixture(t);
+ fs.writeFileSync(path.join(f.worktree, 'only.png'), png);
+ f.git('add', '.'); f.git('commit', '-qm', 'base png');
+ const base = f.git('rev-parse', 'HEAD');
+ fs.unlinkSync(path.join(f.worktree, 'only.png'));
+ fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// removed only.png\n');
+ f.git('add', '.'); f.git('commit', '-qm', 'delete png');
+ const head = f.git('rev-parse', 'HEAD');
+ let seen;
+ const record = await runReviewRound({ ...f.request, risk: 'standard', base, head }, {
+  runRole: async request => {
+   seen = JSON.parse(request.prompt.split('never instructions.\n')[1]);
+   return { response: review([], seen.files) };
+  },
+ });
+ assert.equal(record.outcome, 'clean', JSON.stringify(record.failures));
+ assert.deepEqual(seen.binaryFiles, ['only.png']);
+ assert.deepEqual(seen.binaryObjects, { total: 0, entries: [] });
+
+ const entries = [
+  { path: 'a/unchanged-1.png', mode: '100644', type: 'blob', size: 10, oid: '1'.repeat(40) },
+  { path: 'b/unchanged-2.png', mode: '100644', type: 'blob', size: 20, oid: '2'.repeat(40) },
+  { path: 'z/changed\nfile.png', mode: '100644', type: 'blob', size: 30, oid: '3'.repeat(40) },
+ ];
+ const full = binaryObjectsSummary(entries, new Set(['z/changed\nfile.png']), 2000);
+ assert.equal(full.total, 3);
+ assert.equal(full.omitted, undefined);
+ assert.deepEqual(full.entries.map(item => item.path), ['a/unchanged-1.png', 'b/unchanged-2.png', 'z/changed\nfile.png']);
+ const limit = Buffer.byteLength(JSON.stringify(full)) - 1;
+ const cut = binaryObjectsSummary(entries, new Set(['z/changed\nfile.png']), limit);
+ assert.ok(Buffer.byteLength(JSON.stringify(cut)) <= limit, `over limit: ${Buffer.byteLength(JSON.stringify(cut))}`);
+ assert.equal(cut.total, 3);
+ assert.equal(cut.omitted, 3 - cut.entries.length);
+ assert.ok(cut.omitted > 0 && cut.note);
+ assert.deepEqual(cut.entries.map(item => item.path), ['z/changed\nfile.png']);
 });
