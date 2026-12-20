@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { copyPluginFixture, writeWatcherFixture } from "./plugin-fixture.mjs";
@@ -59,30 +59,25 @@ const model = ${JSON.stringify(modes.initModel ?? null)} || value("--model") || 
 if (${JSON.stringify(Boolean(modes.ignoreSigterm))}) {
   process.on("SIGTERM", () => {});
 }
-const delayInitMs = ${JSON.stringify(modes.delayInitMs ?? 0)};
 const waitAckCommand = ${JSON.stringify(modes.waitAckCommand ?? null)};
 const stayAliveMs = ${JSON.stringify(modes.stayAliveMs ?? 0)};
-const emit = () => {
-  console.log(JSON.stringify({ event: "init", conversation_id: cid, init: { model, cwd: process.cwd(), tools: ["run_command", "view_file", "call_mcp_tool"], permission_mode: "always-proceed" } }));
-  if (waitAckCommand) {
-    console.log(JSON.stringify({
-      event: "step_update",
-      step_update: {
-        conversation_id: cid, step_index: 1, state: "ACTIVE", step_type: "tool", tool_name: "run_command",
-        tool_info: { name: "run_command", parameters: { CommandLine: waitAckCommand } },
-      },
-    }));
-  }
-  if (stayAliveMs > 0) {
-    setTimeout(() => process.exit(0), stayAliveMs);
-  } else {
-    console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: cid, step_index: 0, state: "DONE", step_type: "user_input" } }));
-    const turn = value("--conversation") ? 2 : 1;
-    console.log(JSON.stringify({ event: "result", result: { conversation_id: cid, status: "SUCCESS", response: "ok", duration_seconds: 0.5, num_turns: turn, usage: { input_tokens: 100 * turn, output_tokens: 10 * turn, thinking_tokens: 5 * turn, cache_read_tokens: 50 * turn, total_tokens: 110 * turn } } }));
-  }
-};
-if (delayInitMs > 0) setTimeout(emit, delayInitMs);
-else emit();
+console.log(JSON.stringify({ event: "init", conversation_id: cid, init: { model, cwd: process.cwd(), tools: ["run_command", "view_file", "call_mcp_tool"], permission_mode: "always-proceed" } }));
+if (waitAckCommand) {
+  console.log(JSON.stringify({
+    event: "step_update",
+    step_update: {
+      conversation_id: cid, step_index: 1, state: "ACTIVE", step_type: "tool", tool_name: "run_command",
+      tool_info: { name: "run_command", parameters: { CommandLine: waitAckCommand } },
+    },
+  }));
+}
+if (stayAliveMs > 0) {
+  setTimeout(() => process.exit(0), stayAliveMs);
+} else {
+  console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: cid, step_index: 0, state: "DONE", step_type: "user_input" } }));
+  const turn = value("--conversation") ? 2 : 1;
+  console.log(JSON.stringify({ event: "result", result: { conversation_id: cid, status: "SUCCESS", response: "ok", duration_seconds: 0.5, num_turns: turn, usage: { input_tokens: 100 * turn, output_tokens: 10 * turn, thinking_tokens: 5 * turn, cache_read_tokens: 50 * turn, total_tokens: 110 * turn } } }));
+}
 `;
   write(bin, script);
   fs.chmodSync(bin, 0o700);
@@ -738,7 +733,7 @@ async function setupLaunchFixture(t, issue = "AGY-FIX", { gates = [], lifecycle_
     handshake, profile: "full", risk: "standard", critical: null, afk: true, openDecisions: 0,
     ...(pins ? { pins } : {}),
   };
-  return { scratch, root, pack, evidence, bin, request, spawnWorker, resumeWorker, acceptAck };
+  return { scratch, root, bin, request, spawnWorker, resumeWorker, acceptAck };
 }
 
 async function waitForExit(pid, timeoutMs = 3000) {
@@ -1208,70 +1203,7 @@ test("regression(9): handshake wait refuses acceptAck while a refused wrong-mode
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-9"].gates, undefined);
 });
 
-test("regression(10): confirmed taskChange resume serializes with concurrent host verification snapshot", async t => {
-  const { scratch, root, pack, evidence, bin, request, spawnWorker, resumeWorker } = await setupLaunchFixture(t, "AGY-10", { withPins: true });
-  const linearMcp = "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n";
-  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
-
-  const spawned = await spawnWorker(request);
-  t.after(() => {
-    for (const pid of [spawned.collector?.pid, spawned.pid]) {
-      if (pid) { try { process.kill(pid, "SIGTERM"); } catch {} }
-    }
-  });
-  assert.equal(spawned.thread_id, "cid-1");
-  assert.equal(await waitForExit(spawned.pid), true);
-
-  const changeUrl = "https://linear.app/fixture/issue/AGY-10/x#comment-1";
-  const resumeFile = path.join(scratch, "task-change.md");
-  write(resumeFile, `Изменение задачи: ${changeUrl}\nKeep the stricter timeout.\n`);
-  const changesFile = path.join(root, "dispatch", "AGY-10-a1", "task-changes.json");
-  const pinsFile = request.pins.file;
-
-  // Delay init so a concurrent host check attempts openHostRun while resumeWorker is waiting for confirmation.
-  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1", delayInitMs: 400 } });
-  const resumePromise = resumeWorker({ root, issue: "AGY-10", resumeFile, taskChange: changeUrl });
-
-  // Wait until launch.lock is held by resumeWorker, then start openHostRun in a separate process.
-  const lockFile = path.join(root, "launch.lock");
-  for (let i = 0; i < 40 && !fs.existsSync(lockFile); i++) {
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  const hostRunner = path.join(scratch, "open-host-run.mjs");
-  const reviewRoundsUrl = pathToFileURL(path.join(pack, "scripts/review-rounds.mjs")).href;
-  const collectionId = `preflight-collect:${"a".repeat(40)}:1`;
-  write(hostRunner, `import { openHostRun } from ${JSON.stringify(reviewRoundsUrl)};
-const marker = openHostRun(${JSON.stringify(evidence)}, ${JSON.stringify(collectionId)}, ${JSON.stringify(pinsFile)});
-console.log(marker);
-`);
-  const hostChild = spawn(process.execPath, [hostRunner], { cwd: checkout, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  let hostOut = "", hostErr = "";
-  hostChild.stdout.on("data", chunk => { hostOut += chunk; });
-  hostChild.stderr.on("data", chunk => { hostErr += chunk; });
-  const hostDone = new Promise((resolve, reject) => {
-    hostChild.once("error", reject);
-    hostChild.once("close", code => resolve(code));
-  });
-
-  const [resumed, hostCode] = await Promise.all([resumePromise, hostDone]);
-  assert.equal(hostCode, 0, `openHostRun failed: ${hostErr}`);
-  assert.equal(resumed.thread_id, "cid-1");
-  assert.equal(await waitForExit(resumed.pid), true);
-
-  const markerPath = hostOut.trim();
-  assert.ok(markerPath && fs.existsSync(markerPath), "host run marker must exist");
-  const { settleHostRun } = await import(reviewRoundsUrl);
-  const settled = settleHostRun(evidence, collectionId, pinsFile);
-  assert.equal(settled.touched, null, "host check snapshot must include confirmed task-changes.json without integrity violation");
-  assert.equal(settled.pending, false);
-  assert.equal(fs.existsSync(changesFile), true, "task-changes.json must not be quarantined");
-  assert.equal(fs.existsSync(path.join(evidence, "quarantine")), false);
-  const recorded = JSON.parse(fs.readFileSync(changesFile, "utf8"));
-  assert.equal(recorded.length, 1);
-  assert.equal(recorded[0].url, changeUrl);
-});
-
-test("regression(11): worker-deaths recognizes confirmed Linear writes from agy step_update events between HTTP 429s", t => {
+test("regression(10): worker-deaths recognizes confirmed Linear writes from agy step_update events between HTTP 429s", t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-reg11-")));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   const root = path.join(scratch, "control");

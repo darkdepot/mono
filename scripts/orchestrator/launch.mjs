@@ -300,6 +300,10 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
     ? { pid: child.pid, thread_id: entry.thread_id, registeredAt: registry[entry.issue].last_activity_at, gateAckDigest, logOffset }
     : null;
   if (pendingResume && !transport.verifyIdentity) registry[entry.issue].last_resume = pendingResume;
+  if (resume && entry.thread_id && !transport.startupEvent && !transport.verifyIdentity &&
+      registry[entry.issue].startup?.status === "refused") {
+    delete registry[entry.issue].startup;
+  }
   atomicJson(registryPath, registry);
   return { pid: child.pid, thread_id: entry.thread_id, procStart, logOffset, stderrOffset,
     ...(pendingResume && transport.verifyIdentity ? { pendingResume } : {}) };
@@ -310,7 +314,7 @@ function markClaudeReady(entry, identity) {
   entry.startup = { status: "ready", identity, first_response: true };
 }
 
-async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, register = true, { pendingResume = null, onConfirmed = null, locked = false } = {}) {
+async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, register = true, { pendingResume = null, onConfirmed = null } = {}) {
   const registryPath = path.join(root, "workers.json");
   const transport = workerTransport(entry.transport);
   const deadline = Date.now() + (transport.startupTimeoutMs ?? 120_000);
@@ -349,7 +353,7 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
         return { procStart: state.procStart };
       }
       try {
-        const commit = () => {
+        return await withLock(path.join(root, "launch.lock"), () => {
           const current = readJson(registryPath), writer = current[entry.issue];
           if (!writer || writer.attempt !== entry.attempt || writer.pid !== pid ||
               (writer.thread_id && writer.thread_id !== threadId)) throw new Error("startup writer changed before thread registration");
@@ -360,26 +364,29 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
           writer.thread_id = threadId; writer.procStart = currentStart ?? launchedStart ?? state.procStart;
           if (transport.waitingPhase && !writer.procStart) throw new Error("managed worker process start unavailable; inspect retained attempt");
           if (transport.startupEvent) markClaudeReady(writer, state.identity);
-          else if (state.identity?.model) {
-            writer.model_launch.actual_model = state.identity.model;
-            writer.model_launch.evidence = `${transport.transport} init identity`;
+          else {
+            if (state.identity?.model) {
+              writer.model_launch.actual_model = state.identity.model;
+              writer.model_launch.evidence = `${transport.transport} init identity`;
+            }
             if (transport.verifyIdentity) writer.startup = { status: "ready", identity: state.identity };
+            else if (writer.startup?.status === "refused") delete writer.startup;
           }
           if (pendingResume) writer.last_resume = pendingResume;
           if (writer.handshake === "wait" && !writer.procStart) throw new Error("waiting writer process start unavailable");
           onConfirmed?.();
           atomicJson(registryPath, current);
           return { pid, thread_id: threadId };
-        };
-        return locked ? commit() : await withLock(path.join(root, "launch.lock"), commit);
+        });
       } catch (error) { if (error.code !== "ELOCKED") throw error; }
+    } else {
+      if (exited) {
+        if (transport.startupEvent) throw new Error(state.identity ? "Claude startup missing first successful response; inspect retained logs and retry"
+          : "Claude startup missing identity; inspect retained logs and retry");
+        throw new Error("spawn-fail: process " + pid + " exited before thread.started; attempt retained");
+      }
+      try { process.kill(pid, 0); } catch { exited = true; continue; }
     }
-    if (exited) {
-      if (transport.startupEvent) throw new Error(state.identity ? "Claude startup missing first successful response; inspect retained logs and retry"
-        : "Claude startup missing identity; inspect retained logs and retry");
-      throw new Error("spawn-fail: process " + pid + " exited before thread.started; attempt retained");
-    }
-    try { process.kill(pid, 0); } catch { exited = true; continue; }
     await new Promise(resolve => setTimeout(resolve, transport.startupEvent || transport.verifyIdentity ? 50 : 1000));
   }
   throw new Error(transport.startupEvent ? state.identity
@@ -390,7 +397,7 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
 async function confirmStartup(root, entry, launched, options) {
   try {
     return await waitForThread(root, entry, launched.pid, launched.procStart, launched.logOffset, true,
-      { pendingResume: launched.pendingResume ?? null, onConfirmed: options?.onConfirmed ?? null, locked: options?.locked === true });
+      { pendingResume: launched.pendingResume ?? null, onConfirmed: options?.onConfirmed ?? null });
   }
   catch (error) {
     if (workerDeathCause(entry.log, undefined, launched) === MODEL_CAUSE)
@@ -398,16 +405,14 @@ async function confirmStartup(root, entry, launched, options) {
     const transport = workerTransport(entry.transport);
     if (transport?.startupEvent || transport?.verifyIdentity) {
       try { process.kill(launched.pid, "SIGTERM"); } catch (cause) { if (cause.code !== "ESRCH") throw cause; }
-      const recordRefusal = () => {
+      await withLock(path.join(root, "launch.lock"), () => {
         const file = path.join(root, "workers.json"), registry = readJson(file);
         if (registry[entry.issue]?.attempt === entry.attempt && registry[entry.issue].pid === launched.pid) {
           registry[entry.issue].startup = { status: "refused", reason: error.message, identity: error.observedIdentity ?? null };
           registry[entry.issue].model_launch.actual_model = error.observedIdentity?.model ?? null;
           atomicJson(file, registry);
         }
-      };
-      if (options?.locked) recordRefusal();
-      else await withLock(path.join(root, "launch.lock"), recordRefusal);
+      });
     }
     throw error;
   }
@@ -711,7 +716,7 @@ export async function resumeWorker(request) {
     const confirmTaskChange = request.taskChange !== undefined && transport.verifyIdentity
       ? () => recordTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText)
       : null;
-    const started = await launchTransport(request.root, updated, prompt, true, prepared, { beforeSpawn() {
+    return { entry: updated, retry: () => retry, confirmTaskChange, ...await launchTransport(request.root, updated, prompt, true, prepared, { beforeSpawn() {
       // Recorded at delivery: the review round reads every delivered task change with the Issue.
       if (request.taskChange !== undefined) {
         if (transport.verifyIdentity) validateTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText);
@@ -733,20 +738,13 @@ export async function resumeWorker(request) {
         const file = path.join(request.root, "workers.json"), registry = readJson(file);
         registry[entry.issue] = entry; atomicJson(file, registry);
       }
-    } });
-    // Keep launch.lock until confirmed so a concurrent host check cannot snapshot task-changes.json before this write.
-    if (confirmTaskChange) {
-      const confirmed = await confirmStartup(request.root, updated, started, { locked: true, onConfirmed: confirmTaskChange });
-      return { entry: updated, retry: () => retry, confirmed, ...started };
-    }
-    return { entry: updated, retry: () => retry, ...started };
+    } }) };
   });
   if (launched.waiting) return launched;
   const collector = await startCollector(request.root, launched.entry);
-  if (launched.confirmed) return { ...launched.confirmed, collector };
   const transport = workerTransport(launched.entry.transport);
   if (!launched.entry.thread_id || transport?.startupEvent || transport?.verifyIdentity) {
-    try { return { ...await confirmStartup(request.root, launched.entry, launched), collector }; }
+    try { return { ...await confirmStartup(request.root, launched.entry, launched, { onConfirmed: launched.confirmTaskChange }), collector }; }
     catch (error) {
       // A refused startup delivered nothing either: its review retry must not stay effective.
       // It is voided under the attempt's own lock (bounded retries), never the shared launch.lock another issue may hold.
