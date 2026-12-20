@@ -16,7 +16,7 @@ import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHo
 import { productId, packDefaults, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
 import { confirmedShip, retireState, effectivePins } from './orchestrator/command-state.mjs';
-import { measureChangeSize, measureChangeSizeFromPrFiles, formatSizeLine } from './change-size.mjs';
+import { measureChangeSize, measureChangeSizeFromPrFiles, formatSizeLine, attributePathsFor, exclusionCategory } from './change-size.mjs';
 
 // MONO-542: a managed Issue (its key in attempts.json) merges only the request of its registered attempt
 // (`workerAttempt`), with the certificate of that attempt's confirmed green Ship on this head. A retired attempt,
@@ -72,6 +72,23 @@ function qaOutcome(root, run) {
     // MONO-522 (U8): the polish task of a project closes it even without a proven mobile release, with this line.
     ...(gate.polish ? { polish: gate.polish } : {}), ...(gate.closesProject ? { closing: MOBILE_RELEASE_LINE } : {}) } } : {};
 }
+function readGithubGitattributes(repo, ref, paths) {
+  const result = new Map();
+  if (!ref || !paths.length) return result;
+  for (const attrPath of attributePathsFor(paths)) {
+    const encodedPath = attrPath.split('/').map(encodeURIComponent).join('/');
+    try {
+      const data = gh(`repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`);
+      if (data?.type === 'file' && typeof data.content === 'string') {
+        const text = data.encoding === 'base64'
+          ? Buffer.from(data.content.replace(/\s+/g, ''), 'base64').toString('utf8')
+          : data.content;
+        result.set(attrPath, text);
+      }
+    } catch {}
+  }
+  return result;
+}
 function resolveMergeSize(request, entry, pr, files) {
   let worker = entry;
   if (!worker) {
@@ -101,7 +118,12 @@ function resolveMergeSize(request, entry, pr, files) {
     } catch {}
   }
   if (Array.isArray(files) && files.length > 0 && files.every(file => Number.isFinite(file?.additions) && Number.isFinite(file?.deletions))) {
-    return measureChangeSizeFromPrFiles(files, { forecast: pins?.sizeForecast ?? null });
+    const presentPaths = files.filter(file => file.status !== 'removed' && !exclusionCategory(file.filename)).map(file => file.filename);
+    const removedPaths = files.filter(file => file.status === 'removed' && !exclusionCategory(file.filename)).map(file => file.filename);
+    const baseRef = SHA.test(pr?.base?.sha ?? '') ? pr.base.sha : (pr?.base?.ref ?? null);
+    const gitattributes = readGithubGitattributes(request.repo, request.head, presentPaths);
+    const baseGitattributes = removedPaths.length ? readGithubGitattributes(request.repo, baseRef ?? request.head, removedPaths) : null;
+    return measureChangeSizeFromPrFiles(files, { forecast: pins?.sizeForecast ?? null, gitattributes, baseGitattributes });
   }
   return null;
 }

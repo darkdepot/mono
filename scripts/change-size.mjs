@@ -55,12 +55,13 @@ function safeGitEnv() {
   return env;
 }
 
-function runGit(repo, args, { input } = {}) {
+function runGit(repo, args, { input, binary = false } = {}) {
   return execFileSync("git", [...SAFE_GIT_ARGS, ...args], {
     cwd: repo,
     env: safeGitEnv(),
-    encoding: "utf8",
+    ...(binary ? {} : { encoding: "utf8" }),
     maxBuffer: 64 * 1024 * 1024,
+    stdio: ["pipe", "pipe", "pipe"],
     ...(input !== undefined ? { input } : {}),
   });
 }
@@ -125,14 +126,305 @@ export function parseNumstatZ(output) {
   return entries;
 }
 
-function readLinguistGeneratedAttrs(repo, head, paths) {
+export function parseNameStatusZ(output) {
+  const tokens = String(output ?? "").split("\0");
+  const statuses = new Map();
+  for (let i = 0; i < tokens.length; i += 1) {
+    const status = tokens[i];
+    if (!status) continue;
+    const code = status[0];
+    if (code === "R" || code === "C") {
+      i += 1; // previousPath
+      const nextPath = tokens[++i] ?? "";
+      if (nextPath) statuses.set(normalizePath(nextPath), code);
+    } else {
+      const filePath = tokens[++i] ?? "";
+      if (filePath) statuses.set(normalizePath(filePath), code);
+    }
+  }
+  return statuses;
+}
+
+export function attributePathsFor(paths) {
+  const dirs = new Set([""]);
+  for (const raw of paths ?? []) {
+    const normalized = normalizePath(raw);
+    if (!normalized) continue;
+    let dir = path.posix.dirname(normalized);
+    while (dir && dir !== ".") {
+      dirs.add(dir);
+      const parent = path.posix.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return [...dirs]
+    .sort((a, b) => (a ? a.split("/").length : 0) - (b ? b.split("/").length : 0) || a.localeCompare(b))
+    .map(dir => (dir ? `${dir}/.gitattributes` : ".gitattributes"));
+}
+
+function escapeRegexChar(ch) {
+  return /[.+^${}()|\\[\]]/.test(ch) ? `\\${ch}` : ch;
+}
+
+function globToRegex(pattern) {
+  let body = "";
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === "\\" && i + 1 < pattern.length) {
+      body += escapeRegexChar(pattern[++i]);
+      continue;
+    }
+    if (ch === "/" && pattern.slice(i, i + 4) === "/**/") {
+      body += "/(?:.*/)?";
+      i += 3;
+      continue;
+    }
+    if (ch === "/" && pattern.slice(i) === "/**") {
+      body += "/.*";
+      break;
+    }
+    if (i === 0 && pattern.startsWith("**/")) {
+      body += "(?:.*/)?";
+      i += 2;
+      continue;
+    }
+    if (ch === "*" && pattern[i + 1] === "*") {
+      body += ".*";
+      i += 1;
+      continue;
+    }
+    if (ch === "*") {
+      body += "[^/]*";
+      continue;
+    }
+    if (ch === "?") {
+      body += "[^/]";
+      continue;
+    }
+    if (ch === "[") {
+      let j = i + 1;
+      let neg = false;
+      if (j < pattern.length && (pattern[j] === "!" || pattern[j] === "^")) {
+        neg = true;
+        j += 1;
+      }
+      if (j < pattern.length && pattern[j] === "]") j += 1;
+      let closed = false;
+      for (; j < pattern.length; j += 1) {
+        if (pattern[j] === "\\" && j + 1 < pattern.length) { j += 1; continue; }
+        if (pattern[j] === "]") { closed = true; break; }
+      }
+      if (closed) {
+        let inner = "";
+        for (let k = i + 1 + (neg ? 1 : 0); k < j; k += 1) {
+          if (pattern[k] === "\\" && k + 1 < j) {
+            inner += `\\${pattern[++k]}`;
+          } else if (pattern[k] === "]") {
+            inner += "\\]";
+          } else {
+            inner += pattern[k];
+          }
+        }
+        body += `[${neg ? "^" : ""}${inner}]`;
+        i = j;
+        continue;
+      }
+      body += "\\[";
+      continue;
+    }
+    body += escapeRegexChar(ch);
+  }
+  return new RegExp(`^${body}$`, "u");
+}
+
+function splitAttrLine(trimmed) {
+  let pattern = "";
+  let i = 0;
+  if (trimmed[0] === '"') {
+    i = 1;
+    while (i < trimmed.length && trimmed[i] !== '"') {
+      if (trimmed[i] === "\\" && i + 1 < trimmed.length) {
+        const next = trimmed[++i];
+        pattern += next === "t" ? "\t" : next === "n" ? "\n" : next;
+      } else {
+        pattern += trimmed[i];
+      }
+      i += 1;
+    }
+    if (trimmed[i] === '"') i += 1;
+  } else {
+    while (i < trimmed.length && trimmed[i] !== " " && trimmed[i] !== "\t") {
+      if (trimmed[i] === "\\" && i + 1 < trimmed.length) {
+        pattern += trimmed[++i];
+      } else {
+        pattern += trimmed[i];
+      }
+      i += 1;
+    }
+  }
+  const rest = trimmed.slice(i).trim();
+  const tokens = rest ? rest.split(/[ \t]+/) : [];
+  return { pattern, tokens };
+}
+
+function resolveAttrTokens(tokens, macros) {
+  let hasUpdate = false;
+  let value = undefined;
+  const apply = (list, depth = 0) => {
+    if (depth > 8) return;
+    for (const token of list) {
+      if (token === GENERATED_ATTR || token === `${GENERATED_ATTR}=true`) {
+        hasUpdate = true;
+        value = true;
+      } else if (token === `-${GENERATED_ATTR}` || token === `${GENERATED_ATTR}=false`) {
+        hasUpdate = true;
+        value = false;
+      } else if (token === `!${GENERATED_ATTR}`) {
+        hasUpdate = true;
+        value = undefined;
+      } else if (token.startsWith(`${GENERATED_ATTR}=`)) {
+        hasUpdate = true;
+        value = false;
+      } else if (macros.has(token)) {
+        apply(macros.get(token), depth + 1);
+      } else if (token.startsWith("-") && macros.has(token.slice(1))) {
+        apply(macros.get(token.slice(1)).map(item => (item.startsWith("-") || item.startsWith("!") ? item : `-${item.split("=")[0]}`)), depth + 1);
+      } else if (token.startsWith("!") && macros.has(token.slice(1))) {
+        apply(macros.get(token.slice(1)).map(item => `!${item.replace(/^[-!]/, "").split("=")[0]}`), depth + 1);
+      }
+    }
+  };
+  apply(tokens);
+  return { hasUpdate, value };
+}
+
+function parseGitattributes(content, macros = new Map(), allowMacros = false) {
+  const rules = [];
+  for (const rawLine of String(content ?? "").replace(/\r\n?/g, "\n").split("\n")) {
+    const trimmed = rawLine.replace(/^[ \t]+/, "");
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("!")) continue;
+    if (trimmed.startsWith("[attr]")) {
+      if (allowMacros) {
+        const parts = trimmed.slice(6).trim().split(/[ \t]+/);
+        if (parts.length >= 2) macros.set(parts[0], parts.slice(1));
+      }
+      continue;
+    }
+    const { pattern, tokens } = splitAttrLine(trimmed);
+    if (!pattern || !tokens.length || pattern.endsWith("/")) continue;
+    const { hasUpdate, value } = resolveAttrTokens(tokens, macros);
+    if (!hasUpdate) continue;
+    const anchored = pattern.includes("/");
+    const effective = pattern.startsWith("/") ? pattern.slice(1) : pattern;
+    if (!effective) continue;
+    rules.push({ anchored, regex: globToRegex(effective), value });
+  }
+  return rules;
+}
+
+export function evaluateLinguistGenerated(paths, attrFiles) {
+  const generated = new Set();
+  if (!paths?.length || !attrFiles) return generated;
+  const entries = attrFiles instanceof Map ? [...attrFiles.entries()] : Object.entries(attrFiles);
+  if (!entries.length) return generated;
+  const byDir = new Map();
+  const sorted = entries
+    .map(([attrPath, content]) => {
+      const norm = normalizePath(attrPath);
+      const dir = norm === ".gitattributes" ? "" : norm.endsWith("/.gitattributes") ? norm.slice(0, -("/.gitattributes".length)) : null;
+      return dir === null || typeof content !== "string" ? null : { dir, content };
+    })
+    .filter(Boolean)
+    .sort((a, b) => (a.dir ? a.dir.split("/").length : 0) - (b.dir ? b.dir.split("/").length : 0) || a.dir.localeCompare(b.dir));
+  const macros = new Map();
+  for (const { dir, content } of sorted) {
+    const rules = parseGitattributes(content, macros, dir === "");
+    if (rules.length) byDir.set(dir, rules);
+  }
+  if (!byDir.size) return generated;
+  for (const raw of paths) {
+    const normalized = normalizePath(raw);
+    if (!normalized) continue;
+    const segments = normalized.split("/");
+    const ancestorDirs = [""];
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      ancestorDirs.push(segments.slice(0, i + 1).join("/"));
+    }
+    let state = undefined;
+    for (const dir of ancestorDirs) {
+      const rules = byDir.get(dir);
+      if (!rules) continue;
+      const rel = dir ? normalized.slice(dir.length + 1) : normalized;
+      const base = path.posix.basename(rel);
+      for (const rule of rules) {
+        if (rule.regex.test(rule.anchored ? rel : base)) state = rule.value;
+      }
+    }
+    if (state === true) generated.add(normalized);
+  }
+  return generated;
+}
+
+export function readLinguistGeneratedFromTree(repo, ref, paths) {
+  const generated = new Set();
+  if (!paths?.length) return generated;
+  const attrPaths = attributePathsFor(paths);
+  const treeOut = runGit(repo, ["--literal-pathspecs", "ls-tree", "-r", "-z", ref, "--", ...attrPaths]);
+  const blobs = [];
+  for (const entry of treeOut.split("\0")) {
+    if (!entry) continue;
+    const tab = entry.indexOf("\t");
+    if (tab < 0) continue;
+    const meta = entry.slice(0, tab).split(" ");
+    const filePath = normalizePath(entry.slice(tab + 1));
+    if (meta[1] === "blob" && /^[a-f0-9]{40,64}$/.test(meta[2] ?? "")) {
+      blobs.push({ path: filePath, sha: meta[2] });
+    }
+  }
+  if (!blobs.length) return generated;
+  const uniqueShas = [...new Set(blobs.map(blob => blob.sha))];
+  const raw = runGit(repo, ["cat-file", "--batch"], { input: `${uniqueShas.join("\n")}\n`, binary: true });
+  const contentsBySha = new Map();
+  let pos = 0;
+  while (pos < raw.length) {
+    const nl = raw.indexOf(0x0a, pos);
+    if (nl === -1) break;
+    const header = raw.subarray(pos, nl).toString("utf8");
+    pos = nl + 1;
+    const parts = header.split(" ");
+    if (parts.length < 3 || parts[1] === "missing") continue;
+    const size = Number(parts[2]);
+    if (!Number.isFinite(size) || size < 0 || pos + size > raw.length) break;
+    contentsBySha.set(parts[0], raw.subarray(pos, pos + size).toString("utf8"));
+    pos += size;
+    if (raw[pos] === 0x0a) pos += 1;
+  }
+  const attrFiles = new Map();
+  for (const blob of blobs) {
+    if (contentsBySha.has(blob.sha)) attrFiles.set(blob.path, contentsBySha.get(blob.sha));
+  }
+  return evaluateLinguistGenerated(paths, attrFiles);
+}
+
+function readLinguistGeneratedAttrs(repo, ref, paths) {
   const generated = new Set();
   if (!paths.length) return generated;
-  const output = runGit(
-    repo,
-    ["check-attr", `--source=${head}`, "--stdin", "-z", GENERATED_ATTR],
-    { input: `${paths.join("\0")}\0` },
-  );
+  let output;
+  try {
+    output = runGit(
+      repo,
+      ["check-attr", `--source=${ref}`, "--stdin", "-z", GENERATED_ATTR],
+      { input: `${paths.join("\0")}\0` },
+    );
+  } catch (error) {
+    // Git < 2.40 (for example Git 2.39) does not support `check-attr --source`.
+    const detail = `${error?.stderr ?? ""} ${error?.message ?? ""}`;
+    if (error?.status === 129 || /unknown option|usage:\s*git check-attr/i.test(detail)) {
+      return readLinguistGeneratedFromTree(repo, ref, paths);
+    }
+    throw error;
+  }
   const tokens = output.split("\0");
   for (let i = 0; i + 2 < tokens.length; i += 3) {
     const filePath = tokens[i];
@@ -198,23 +490,48 @@ export function measureChangeSize(repo, base, head, { taskChanges = 0, forecast 
   }
   const output = runGit(repo, ["-c", "diff.renames=true", "diff", "--find-renames", "--numstat", "-z", fork, head, "--"]);
   const entries = parseNumstatZ(output);
-  const attrCandidates = entries.filter(entry => !exclusionCategory(entry.path)).map(entry => entry.path);
-  const generatedAttrs = readLinguistGeneratedAttrs(repo, head, attrCandidates);
+  const statusOutput = runGit(repo, ["-c", "diff.renames=true", "diff", "--find-renames", "--name-status", "-z", fork, head, "--"]);
+  const statuses = parseNameStatusZ(statusOutput);
+  const presentCandidates = [];
+  const deletedCandidates = [];
+  for (const entry of entries) {
+    if (exclusionCategory(entry.path)) continue;
+    if (statuses.get(entry.path) === "D") deletedCandidates.push(entry.path);
+    else presentCandidates.push(entry.path);
+  }
+  const generatedAttrs = new Set([
+    ...readLinguistGeneratedAttrs(repo, head, presentCandidates),
+    ...readLinguistGeneratedAttrs(repo, fork, deletedCandidates),
+  ]);
   return summarizeEntries(entries, { taskChanges, forecast, generatedAttrs });
 }
 
-export function measureChangeSizeFromPrFiles(files, { taskChanges = 0, forecast = null } = {}) {
+export function measureChangeSizeFromPrFiles(files, {
+  taskChanges = 0,
+  forecast = null,
+  generatedAttrs = null,
+  gitattributes = null,
+  baseGitattributes = null,
+} = {}) {
   const entries = (Array.isArray(files) ? files : []).map(file => {
     const additions = Number(file.additions) || 0;
     const deletions = Number(file.deletions) || 0;
     const binary = file.binary === true || (additions === 0 && deletions === 0 && file.patch === undefined && file.status !== "renamed");
     return {
       path: normalizePath(file.filename),
+      status: file.status ?? null,
       lines: binary ? 0 : additions + deletions,
       binary,
     };
   });
-  return summarizeEntries(entries, { taskChanges, forecast });
+  const combinedGenerated = new Set(generatedAttrs ?? []);
+  if (gitattributes || baseGitattributes) {
+    const presentPaths = entries.filter(entry => !entry.binary && entry.status !== "removed" && !exclusionCategory(entry.path)).map(entry => entry.path);
+    const removedPaths = entries.filter(entry => !entry.binary && entry.status === "removed" && !exclusionCategory(entry.path)).map(entry => entry.path);
+    for (const p of evaluateLinguistGenerated(presentPaths, gitattributes)) combinedGenerated.add(p);
+    for (const p of evaluateLinguistGenerated(removedPaths, baseGitattributes ?? gitattributes)) combinedGenerated.add(p);
+  }
+  return summarizeEntries(entries, { taskChanges, forecast, generatedAttrs: combinedGenerated });
 }
 
 // Reads both new receipts (with `reasons`) and legacy receipts (with only `oversized`).

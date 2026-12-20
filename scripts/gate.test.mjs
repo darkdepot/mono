@@ -3336,4 +3336,62 @@ test('MONO-977: unified change-size module handles exclusions, linguist-generate
   assert.deepEqual(measured.reasons, []);
   assert.equal(measured.oversized, false);
   assert.equal(formatSizeLine(measured), 'Размер: прогноз M, факт 26 строк (тесты 38%), XS');
+
+  // Regression 1 (Git 2.39): when `git check-attr --source` fails with exit 129 (unknown option),
+  // measureChangeSize falls back to reading `.gitattributes` from the commit tree and keeps exact counts.
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const fakeBin = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-git239-'));
+  t.after(() => fs.rmSync(fakeBin, { recursive: true, force: true }));
+  const fakeGit = path.join(fakeBin, 'git');
+  fs.writeFileSync(fakeGit, `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    --source=*) echo "error: unknown option 'source'" >&2; exit 129 ;;
+  esac
+done
+exec "${realGit}" "$@"
+`, { mode: 0o755 });
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${fakeBin}${path.delimiter}${prevPath}`;
+  try {
+    const measuredGit239 = measureChangeSize(dir, advancedMain, featHead, { forecast: 'M' });
+    assert.deepEqual(measuredGit239, measured);
+    const onlyExcludedGit239 = measureChangeSize(dir, base, runGit('rev-parse', 'feat~1'), { forecast: 'S' });
+    assert.deepEqual(onlyExcludedGit239, onlyExcluded);
+  } finally {
+    process.env.PATH = prevPath;
+  }
+
+  // Regression 2: deleting a 1001-line linguist-generated file together with its 1-line .gitattributes
+  // evaluates the deleted file against the fork commit's .gitattributes -> 1 line (XS), no warning.
+  const delDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-change-size-del-'));
+  t.after(() => fs.rmSync(delDir, { recursive: true, force: true }));
+  const runDelGit = (...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args], { cwd: delDir, encoding: 'utf8' }).trim();
+  const putDel = (rel, content) => { const full = path.join(delDir, rel); fs.mkdirSync(path.dirname(full), { recursive: true }); fs.writeFileSync(full, content); };
+  runDelGit('init', '-b', 'main');
+  putDel('.gitattributes', 'gen/big.js linguist-generated\n');
+  putDel('gen/big.js', 'line\n'.repeat(1001));
+  runDelGit('add', '.'); runDelGit('commit', '-m', 'base with generated file');
+  const delBase = runDelGit('rev-parse', 'HEAD');
+  fs.unlinkSync(path.join(delDir, 'gen/big.js'));
+  fs.unlinkSync(path.join(delDir, '.gitattributes'));
+  runDelGit('add', '-A'); runDelGit('commit', '-m', 'delete generated file and .gitattributes');
+  const delHead = runDelGit('rev-parse', 'HEAD');
+
+  const delMeasured = measureChangeSize(delDir, delBase, delHead);
+  assert.equal(delMeasured.lines, 1);
+  assert.equal(delMeasured.files, 1);
+  assert.equal(delMeasured.excluded.generated, 1);
+  assert.equal(delMeasured.excluded.lines, 1001);
+  assert.equal(delMeasured.actual, 'XS');
+  assert.deepEqual(delMeasured.reasons, []);
+  assert.equal(delMeasured.oversized, false);
+
+  // Also verify deleted-file exclusion works on the Git 2.39 tree fallback.
+  process.env.PATH = `${fakeBin}${path.delimiter}${prevPath}`;
+  try {
+    assert.deepEqual(measureChangeSize(delDir, delBase, delHead), delMeasured);
+  } finally {
+    process.env.PATH = prevPath;
+  }
 });

@@ -2477,4 +2477,25 @@ test('MONO-977: deploy merge and outcome carry Размер: sizeLine from host 
   assert.equal(mergedManual.size.excluded.lock, 1);
   const outManual = await m.call('outcome');
   assert.equal(outManual.sizeLine, 'Размер: прогноза нет, факт 640 строк (тесты 41%), L');
+
+  // 3. Manual PR fallback respects linguist-generated from GitHub .gitattributes (head for present, base for removed).
+  const g = fixture(t, [{ kind: 'pack' }]);
+  g.mutate(s => {
+    s.contentsByRef = {
+      [H]: { '.gitattributes': 'gen/** linguist-generated\n' },
+      main: { '.gitattributes': 'gen/** linguist-generated\nold.gen.js linguist-generated=true\n' },
+    };
+    s.files = [
+      { filename: 'gen/schema.ts', additions: 1001, deletions: 0, status: 'added', patch: '@@' },
+      { filename: 'old.gen.js', additions: 0, deletions: 1001, status: 'removed', patch: '@@' },
+    ];
+  });
+  const mergedGenerated = await g.call('merge');
+  assert.equal(mergedGenerated.size.lines, 0);
+  assert.equal(mergedGenerated.size.actual, 'XS');
+  assert.equal(mergedGenerated.size.excluded.generated, 2);
+  assert.deepEqual(mergedGenerated.size.reasons, []);
+  assert.equal(mergedGenerated.sizeLine, 'Размер: прогноза нет, факт 0 строк (тесты: нет строк), XS');
+  const outGenerated = await g.call('outcome');
+  assert.equal(outGenerated.sizeLine, 'Размер: прогноза нет, факт 0 строк (тесты: нет строк), XS');
 });

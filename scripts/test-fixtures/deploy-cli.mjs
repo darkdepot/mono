@@ -56,6 +56,14 @@ export function deployReply(file, cwd, name, a) {
     return send([endpoint.includes('/issues/')?s.comments:s.reviewComments]);
    }
    if(endpoint?.endsWith('/commits')) return send([s.commitHistory||[]]);
+   if(endpoint?.includes('/contents/')) {
+    const [rawPath, query = ''] = endpoint.split('/contents/')[1].split('?');
+    const filePath = decodeURIComponent(rawPath);
+    const ref = new URLSearchParams(query).get('ref') || '';
+    const table = s.contentsByRef?.[ref] || s.contents || {};
+    if(!Object.hasOwn(table, filePath)) return fail('HTTP 404: Not Found');
+    return send({type:'file',encoding:'base64',content:Buffer.from(table[filePath],'utf8').toString('base64')});
+   }
    if(endpoint?.endsWith('/files')) { if(s.filesError) return fail('PR file list unavailable'); return send([s.files]); }
    if(endpoint?.includes('/check-runs') && !s.merged && s.onLandingCheck) {
     const { state, journal } = s.onLandingCheck; delete s.onLandingCheck; Object.assign(s, state);
