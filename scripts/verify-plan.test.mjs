@@ -100,7 +100,7 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
   assert.deepEqual(claude.map(unit => unit.shard).sort(), ["1/4", "2/4", "3/4", "4/4"]);
   assert.ok(claude.every(unit => unit.files === 3));
   assert.ok(ci.units.every(unit => Number.isFinite(unit.weight) && unit.weight > 0));
-  const busy = ["orchestrator-commands-4", "agent-launch-3", "orchestrator-commands-9", "delivery-runtime-2", "delivery-runtime-3", "validate-workflow-1", "validate-workflow-2"];
+  const busy = ["orchestrator-commands-4", "agent-launch-3", "orchestrator-commands-9", "validate-workflow-5", "validate-workflow-2", "validate-workflow-1", "delivery-runtime-2"];
   for (const machines of [12, 16, 20]) {
     const split = splits.get(machines);
     const heavy = split.units.filter(unit => busy.includes(unit.id));
