@@ -6,6 +6,11 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.75.4] - 2026-12-20
+
+<!-- fragment: AGYINSTALL-20261220 sha256:4077d2097291e76e9075a09123951707f580b2424ccc4b806386ff162eb91cf3 -->
+Mono можно поставить в Antigravity: отдельный шаг установки `--antigravity` (после Claude и Codex) или `--antigravity-only` кладёт пакет в общий каталог `agy` и Antigravity App, проверяет вход, сверяет файлы с тегом и проверяет новую сессию. Этот шаг не влияет на установку и откат Claude и Codex. Обновляется и откатывается только копия, которую поставил сам установщик; ручную копию он не трогает и объясняет, что сделать.
+
 ## [0.75.3] - 2026-12-20
 
 <!-- fragment: AGYWORKER-20261220 sha256:85bdabf1c4c7591c10d1618922c6a8a703d6083e4bf888fc3751ddf8ce72882c -->
