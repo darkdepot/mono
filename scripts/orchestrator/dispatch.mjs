@@ -93,8 +93,10 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const lane = issueOnly ? readJson(path.join(args.snapshot, "issue-only.json")) : null;
   let workbench;
   if (checkSnapshot) {
+    if (issueOnly && !path.isAbsolute(args["owner-comments"] ?? ""))
+      throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh list_comments read of the Issue");
     const context = readJson(issueOnly ? args["owner-comments"] : path.join(args.snapshot, "issue-context.json"));
-    workbench = checkSnapshot(body, context.issueId, issueOnly ? null : context.projectId);
+    workbench = checkSnapshot(body, context?.issueId, issueOnly ? null : context?.projectId, context);
   }
   const brief = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "project-brief.md");
   const prd = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "prd.md");

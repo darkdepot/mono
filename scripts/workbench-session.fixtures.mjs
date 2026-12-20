@@ -3142,10 +3142,11 @@ else {
 });
 
 test('Antigravity Workbench fails closed on missing/tampered evidence, enforces targets, refuses Claude-only commands, and leaves Claude+agy child on Claude path', t => {
-  const f = agyFixture(t, { targets: { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] } });
+  const f = agyFixture(t, { targets: { projectIds: [project], standaloneIssueIds: [issue, other], initiativeIds: [] } });
   const agyWb = path.join(f.agyPack, 'scripts/workbench.mjs');
   const agyInstall = path.join(f.agyPack, 'scripts/workbench-install.mjs');
   const agyDispatch = path.join(f.agyPack, 'scripts/orchestrator/dispatch.mjs');
+  const agySpawn = path.join(f.agyPack, 'scripts/orchestrator/spawn.mjs');
   const agyQa = path.join(f.agyPack, 'scripts/orchestrator/qa.mjs');
   const snapshot = path.join(f.home, 'snapshot');
   write(path.join(snapshot, 'approval.md'), 'approved');
@@ -3156,12 +3157,86 @@ test('Antigravity Workbench fails closed on missing/tampered evidence, enforces 
   assert.equal(f.run([agyInstall]).stdout.trim(), f.agyPack);
   assert.equal(ok(f.run([agyWb, 'product'])).product, 'demo');
 
-  // Shared-team targets enforcement: foreign projectId in snapshot or mismatched --target fails closed.
+  // Shared-team targets enforcement: foreign projectId in snapshot, wrong issueKey, or mismatched --target fails closed.
   write(path.join(snapshot, 'issue-context.json'), { issueId: issue, issueKey: task.id, projectId: other });
   refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', snapshot]), /targets/, 1);
+  write(path.join(snapshot, 'issue-context.json'), { issueId: other, issueKey: 'Q-2', projectId: project });
+  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', snapshot]), /снимок не совпадает с задачей Q-1/, 1);
   write(path.join(snapshot, 'issue-context.json'), { issueId: issue, issueKey: task.id, projectId: project });
   refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', snapshot,
     '--target', JSON.stringify({ issue: task.id, issueId: other, projectId: project })]), /снимок не совпадает/, 1);
+
+  // Issue-only Antigravity dispatch without --target must refuse --owner-comments from another issue (Q-2),
+  // missing issueKey, or comments pointing to another issue, even when Q-2's UUID is in standaloneIssueIds.
+  const laneSnap = path.join(f.home, 'lane-snapshot');
+  const laneBody = 'Synthetic standalone assignment';
+  const laneDigest = createHash('sha256').update(laneBody).digest('hex');
+  write(path.join(laneSnap, 'approval.md'), 'approved');
+  write(path.join(laneSnap, 'issue-Q-1.md'), laneBody);
+  write(path.join(laneSnap, 'issue-only.json'), {
+    marker: 'mono-issue-approval', label: 'issue-only', fingerprint: laneDigest,
+    config: 'enabled=true', ownerApproval: { id: 'c2', body: 'Старт: сейчас' },
+    seam: { package_kind: 'issue-only', lifecycle_state_entity: 'issue', behavioral_oracle: 'fixture',
+      risk_class: 'standard', approval_status: 'approved-fresh' },
+  });
+  const foreignCommentsKey = write(path.join(f.home, 'q2-comments-key.json'), {
+    issueId: other, issueKey: 'Q-2', comments: [{ id: 'c2', body: 'Старт: сейчас ' + laneDigest }],
+  });
+  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
+    '--owner-comments', foreignCommentsKey]), /снимок не совпадает с задачей Q-1/, 1);
+  const foreignCommentsNoKey = write(path.join(f.home, 'q2-comments-nokey.json'), {
+    issueId: other, comments: [{ id: 'c2', body: 'Старт: сейчас ' + laneDigest }],
+  });
+  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
+    '--owner-comments', foreignCommentsNoKey]), /снимок не совпадает с задачей Q-1/, 1);
+  const foreignCommentsUrl = write(path.join(f.home, 'q2-comments-url.json'), {
+    issueId: issue, issueKey: task.id,
+    comments: [{ id: 'c2', url: 'https://linear.app/sample/issue/Q-2#comment-c2', body: 'Старт: сейчас ' + laneDigest }],
+  });
+  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
+    '--owner-comments', foreignCommentsUrl]), /комментарии не принадлежат задаче Q-1/, 1);
+  const foreignCommentsField = write(path.join(f.home, 'q2-comments-field.json'), {
+    issueId: issue, issueKey: task.id,
+    comments: [{ id: 'c2', issueKey: 'Q-2', body: 'Старт: сейчас ' + laneDigest }],
+  });
+  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
+    '--owner-comments', foreignCommentsField]), /комментарии не принадлежат задаче Q-1/, 1);
+  const matchingComments = write(path.join(f.home, 'q1-comments.json'), {
+    issueId: issue, issueKey: task.id,
+    comments: [{ id: 'c2', url: 'https://linear.app/sample/issue/Q-1#comment-c2', body: 'Старт: сейчас ' + laneDigest }],
+  });
+  // Matching Q-1 --owner-comments passes workbench checkSnapshot and proceeds to downstream dispatch validation.
+  const matchingLane = f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
+    '--owner-comments', matchingComments]);
+  assert.equal(matchingLane.status, 1);
+  assert.doesNotMatch(matchingLane.stderr, /Workbench, dispatch/);
+
+  // Saved spawn.json retry of an issue-only Antigravity attempt also refuses Q-2's --owner-comments.
+  const prod = ok(f.run([agyWb, 'product']));
+  const attemptDir = path.join(f.root, 'dispatch/Q-1-a1');
+  const attemptSnap = path.join(attemptDir, 'snapshot');
+  write(path.join(attemptSnap, 'issue-Q-1.md'), laneBody);
+  const dispatchFile = write(path.join(attemptDir, 'dispatch.md'), 'fixture dispatch');
+  const pinsFile = write(path.join(attemptDir, 'pins.json'), {
+    root: f.root, product: prod.product, shipRepo: 'sample-0/demo',
+    idea: { path: attemptSnap, projectId: null },
+    workbench: {
+      binding: prod.workbench,
+      target: { issue: task.id, issueId: issue, projectId: null },
+      description: digest(laneBody),
+      body: digest(laneBody),
+      client: 'antigravity',
+      session,
+    },
+  });
+  const spawnFile = write(path.join(attemptDir, 'spawn.json'), {
+    root: f.root, issue: task.id, attempt: 1, config: f.file, product_name: prod.product,
+    worktree: path.join(f.cwd, '.worktrees', task.id), dispatchFile,
+    workbenchDispatch: digest('fixture dispatch'),
+    pins: { file: pinsFile, digest: createHash('sha256').update(fs.readFileSync(pinsFile)).digest('hex') },
+  });
+  refused(f.run([agySpawn, '--request', spawnFile, '--owner-comments', foreignCommentsKey]), /снимок не совпадает с поручением/, 1);
+  refused(f.run([agySpawn, '--request', spawnFile, '--owner-comments', foreignCommentsUrl]), /комментарии не принадлежат задаче Q-1/, 1);
 
   // Claude-only commands fail closed cleanly in Antigravity Workbench.
   refused(f.run([agyWb, 'product', '--probe']), /только для Claude/, 1);

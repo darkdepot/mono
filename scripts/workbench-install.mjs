@@ -22,6 +22,26 @@ function requireState(ok, reason) {
   if (!ok) throw new Error('Workbench: ' + reason + '. Проверьте файлы и повторите полную установку.');
 }
 
+function withoutAntigravity(ready) {
+  if (!ready?.packRoots || !Object.hasOwn(ready.packRoots, ANTIGRAVITY_PROFILE)) return ready;
+  const { [ANTIGRAVITY_PROFILE]: _, ...packRoots } = ready.packRoots;
+  return { ...ready, packRoots };
+}
+
+function checkAntigravityPointer(ready, home) {
+  if (!ready?.packRoots || !Object.hasOwn(ready.packRoots, ANTIGRAVITY_PROFILE)) return;
+  requireState(ready.packRoots[ANTIGRAVITY_PROFILE] === antigravityPackDir(fs.realpathSync(home)),
+    'неверный путь пакета Antigravity в ready.json');
+}
+
+function releaseSupportsAntigravity(dir, expected) {
+  if (!dir || !expected?.tree?.has('scripts/workbench-install.mjs') || !expected.tree.has('scripts/workbench-profiles.mjs')) return false;
+  const profiles = contents(path.join(dir, 'scripts/workbench-profiles.mjs'));
+  const installer = contents(path.join(dir, 'scripts/workbench-install.mjs'));
+  return Boolean(profiles && /\bexport\s+const\s+ANTIGRAVITY_PROFILE\s*=\s*['"]antigravity['"]/u.test(profiles) &&
+    installer?.includes('ANTIGRAVITY_PROFILE'));
+}
+
 // realpath alone misses dangling symlinks. Check each existing component
 // before descending, including on recovery and on an otherwise empty HOME.
 function directory(dir) {
@@ -209,8 +229,10 @@ export function beginWorkbench(location, places) {
     const prior = JSON.parse(previous);
     requireState(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(prior?.version) && prior.productRoot === productRoot,
       'неизвестный указатель ' + file);
+    checkAntigravityPointer(prior, location.home);
     const progress = readJson(path.join(root, 'landing/install', 'v' + prior.version + '.progress.json'));
-    requireState(text(progress.workbench?.active) === previous, 'указатель изменён ' + file);
+    requireState(text(withoutAntigravity(progress.workbench?.active)) === text(withoutAntigravity(prior)),
+      'указатель изменён ' + file);
     // Excluded profiles are never modified. Recheck their original places
     // only if a rollback must restore a pointer that still names them.
     const priorDirs = readyProfiles(prior, location.home).map(p => p.dir);
@@ -320,7 +342,10 @@ function build(location, places, version, expected, restoring, previous) {
       bundles.push({ bundle, configDir: dir, cwd, agents, pinned });
     }
   }
-  if (named && restoring?.packRoots && Object.hasOwn(restoring.packRoots, ANTIGRAVITY_PROFILE)) {
+  const primaryPack = firstPack({ packRoots });
+  if (named && restoring?.packRoots && Object.hasOwn(restoring.packRoots, ANTIGRAVITY_PROFILE) &&
+      releaseSupportsAntigravity(primaryPack, expected)) {
+    checkAntigravityPointer(restoring, home);
     packRoots[ANTIGRAVITY_PROFILE] = restoring.packRoots[ANTIGRAVITY_PROFILE];
   }
   const identity = multi ? { products, owners: stateOwners(location, entries, restoring ?? previous) } : { profiles: products[0].profiles };
@@ -463,8 +488,12 @@ function verifyAntigravityPack(home, ready, sha, expected, before = Infinity) {
 export async function registerAntigravityPackRoot({ root, home, expected, pluginDir }) {
   const readyFile = path.join(root, 'workbench/ready.json');
   if (!stat(readyFile)) return null;
-  if (!expected?.tree?.has('scripts/workbench-install.mjs') || !expected.tree.has('scripts/workbench-profiles.mjs')) return null;
   const realHome = fs.realpathSync(home);
+  const expectedDir = antigravityPackDir(realHome);
+  const realPlugin = fs.realpathSync(pluginDir);
+  requireState(realPlugin === expectedDir && stat(realPlugin)?.isDirectory(),
+    'неверный путь пакета Antigravity ' + pluginDir);
+  if (!releaseSupportsAntigravity(realPlugin, expected)) return null;
   const expectedRoot = path.join(realHome, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
   requireState(fs.realpathSync(root) === expectedRoot, 'неверная папка состояния Workbench');
   const lockFile = path.join(path.dirname(root), 'pack-install.lock');
@@ -476,31 +505,19 @@ export async function registerAntigravityPackRoot({ root, home, expected, plugin
     if (ready?.mode !== 'work' || ready.version !== expected.version) return null;
     requireState(ready.packRoots && typeof ready.packRoots === 'object' && !Array.isArray(ready.packRoots),
       'неверный указатель ' + readyFile);
+    checkAntigravityPointer(ready, realHome);
     const base = path.join(root, 'landing/install', 'v' + ready.version);
     const record = readJson(base + '.json');
-    const progressFile = base + '.progress.json';
-    const progress = readJson(progressFile);
+    const progress = readJson(base + '.progress.json');
     requireState(record.version === expected.version && record.sha === expected.sha &&
       progress.outcome === 'installed' && !progress.pauseActive &&
-      text(progress.workbench?.active) === before,
+      text(withoutAntigravity(progress.workbench?.active)) === text(withoutAntigravity(ready)),
       'не совпадают комплект и запись установки');
-    const expectedDir = antigravityPackDir(realHome);
-    const realPlugin = fs.realpathSync(pluginDir);
-    requireState(realPlugin === expectedDir && stat(realPlugin)?.isDirectory(),
-      'неверный путь пакета Antigravity ' + pluginDir);
     const updated = { ...ready, packRoots: { ...ready.packRoots, [ANTIGRAVITY_PROFILE]: realPlugin } };
     const next = text(updated);
     if (next === before) return ready;
     atomicJson(readyFile, updated);
-    try {
-      requireState(contents(readyFile) === next, 'не удалось сверить ' + readyFile);
-      progress.workbench.active = updated;
-      atomicJson(progressFile, progress);
-      requireState(text(readJson(progressFile).workbench?.active) === next, 'не удалось сверить ' + progressFile);
-    } catch (error) {
-      try { atomicJson(readyFile, ready); } catch { /* preserve original error */ }
-      throw error;
-    }
+    requireState(contents(readyFile) === next, 'не удалось сверить ' + readyFile);
     return updated;
   }, { reclaim: true });
 }
@@ -588,7 +605,7 @@ export function verifyRestoredWorkbench(location, journal, places, target, progr
   if (ready.products && progressFile && active !== progressFile) {
     const progress = JSON.parse(contents(active));
     const saved = progress.workbench;
-    requireState(text(saved?.active) === text(ready) && saved.release?.algorithm === release.algorithm &&
+    requireState(text(withoutAntigravity(saved?.active)) === text(withoutAntigravity(ready)) && saved.release?.algorithm === release.algorithm &&
       canonical(saved.release.tree) === canonical(release.tree), 'изменён журнал восстановленной версии');
     saved.release.stamps = release.stamps;
     atomicJson(active, progress);
@@ -612,19 +629,22 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
   const ready = JSON.parse(before);
   requireState(ready?.mode === 'work' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(ready.version) &&
     ready.productRoot === productRoot && ready.packRoot === firstPack(ready), 'не подтверждена полная установка');
+  checkAntigravityPointer(ready, home);
   const dirs = readyProfiles(ready, home).map(p => p.dir);
   const base = path.join(root, 'landing/install', 'v' + ready.version);
   const { sha, version } = readJson(base + '.json');
   const progress = readJson(base + '.progress.json');
-  requireState(ready.version === version && text(progress.workbench?.active) === before,
+  requireState(ready.version === version && text(withoutAntigravity(progress.workbench?.active)) === text(withoutAntigravity(ready)),
     'не совпадают комплект и запись установки');
   if (release) {
     const { installed } = release;
     const sites = rows => canonical(rows.map(({ kind, place }) => canonical([kind, place])).sort());
     requireState(sites(progress.places) === sites(progress.workbench.places), 'изменился состав мест установки');
+    checkAntigravityPointer(installed.workbench, home);
     requireState(sha === release.sha && version === release.version && progress.outcome === 'installed' &&
       canonical(progress.places) === canonical(installed.places) && installed.workbench &&
-      canonical(ready) === canonical(installed.workbench), 'не совпадают выпуск, отчёт и установленный комплект');
+      canonical(withoutAntigravity(ready)) === canonical(withoutAntigravity(installed.workbench)),
+      'не совпадают выпуск, отчёт и установленный комплект');
   } else {
     requireState(Object.values(ready.packRoots).includes(path.resolve(import.meta.dirname, '..')),
       'проверка запущена из другой версии плагина');

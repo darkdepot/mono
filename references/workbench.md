@@ -42,8 +42,9 @@ and `packRoots.antigravity` (`~/.gemini/config/plugins/mono` with valid
 session identity or Antigravity pack metadata fails closed. Claude-only checks
 (`before`, `after`, `--probe`, PreToolUse hooks and Claude QA subagent logs)
 still require a Claude Workbench session; in Antigravity `dispatch.mjs`,
-`--target` and `--read` are optional while `teamKey`, UUIDs and shared-team
-`targets` remain enforced.
+`--target` and `--read` are optional while `teamKey`, matching `issueKey` and
+`issueId` in `issue-context.json` or `{issueId, issueKey, comments}` in
+`--owner-comments`, and shared-team `targets` remain enforced.
 
 ## Parent check
 

@@ -215,6 +215,26 @@ function checkExpected(ctx, args, expected, target) {
     'не совпадает состав сборки проекта QA');
 }
 
+function checkAntigravityContext(binding, issue, issueId, context) {
+  const scope = context && typeof context === 'object' && !Array.isArray(context) ? context : null;
+  if (!scope || scope.issueKey !== issue) return 'снимок не совпадает с задачей ' + issue;
+  if (Array.isArray(scope.comments)) {
+    const prefix = 'https://linear.app/' + binding.workspace + '/issue/' + issue;
+    for (const comment of scope.comments) {
+      if (!comment || typeof comment !== 'object') continue;
+      if ((comment.issueKey != null && comment.issueKey !== issue) ||
+          (comment.issueId != null && comment.issueId !== issueId) ||
+          (comment.issue?.identifier != null && comment.issue.identifier !== issue) ||
+          (comment.issue?.id != null && comment.issue.id !== issueId) ||
+          (typeof comment.url === 'string' && comment.url.trim() &&
+            !(comment.url === prefix || comment.url.startsWith(prefix + '/') || comment.url.startsWith(prefix + '#')))) {
+        return 'комментарии не принадлежат задаче ' + issue;
+      }
+    }
+  }
+  return null;
+}
+
 function dispatchTarget(ctx, args) {
   if (ctx.client === 'antigravity') {
     let explicit = null;
@@ -223,12 +243,14 @@ function dispatchTarget(ctx, args) {
       need(explicit && typeof explicit === 'object' && !Array.isArray(explicit) &&
         explicit.issue === args.issue && uuid(explicit.issueId), 'другая задача dispatch');
     }
-    return (body, issueId, projectId) => {
+    return (body, issueId, projectId, context) => {
       const target = explicit ?? { issue: args.issue, issueId, projectId };
       if (explicit && (explicit.issueId !== issueId || explicit.projectId !== projectId))
         throw diagnostic('dispatch', new Error('снимок не совпадает с поручением'), ctx.bundle.product);
       if (!uuid(issueId) || (projectId !== null && !uuid(projectId)) || typeof body !== 'string' || !body.trim())
         throw diagnostic('dispatch', new Error('нужны идентификаторы и полное описание задачи для dispatch'), ctx.bundle.product);
+      const mismatch = checkAntigravityContext(ctx.bundle.binding, args.issue, issueId, context);
+      if (mismatch) throw diagnostic('dispatch', new Error(mismatch), ctx.bundle.product);
       try { linearScope(ctx.bundle.binding, target, 'orchestrator'); }
       catch (error) { throw diagnostic('dispatch', error, ctx.bundle.product); }
       return { binding: assignment(ctx).workbench, target, description: digest(body.trimEnd()),
@@ -358,6 +380,14 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
               typeof order.description === 'string' && /^[a-f0-9]{64}$/.test(order.description) &&
               order.body === digest(bytes(path.join(pins.idea.path, 'issue-' + args.issue + '.md'))),
               'снимок исполнителя не совпадает с поручением');
+            if (order.target.projectId === null) {
+              need(typeof ownerComments === 'string' && path.isAbsolute(ownerComments),
+                'нужны --owner-comments для самостоятельной задачи');
+              const comments = json(ownerComments);
+              need(comments?.issueId === order.target.issueId, 'снимок не совпадает с поручением');
+              const mismatch = checkAntigravityContext(binding, args.issue, order.target.issueId, comments);
+              need(!mismatch, mismatch);
+            }
           }
         } else {
           const data = issueRead(ctx, order.target);
