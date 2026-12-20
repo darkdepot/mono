@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 import { execFile, spawnSync } from 'node:child_process';
-import test from 'node:test';
+import { after, test } from './test-fixtures/shard.mjs';
 import { createHash } from 'node:crypto';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
@@ -30,7 +30,7 @@ const shellWord = value => "'" + value.split("'").join("'\\''") + "'";
 // Use separate release trees so that every hook checks the real package
 // reader, even on an unfinished working tree.
 const releaseDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wb-pack-')));
-test.after(() => fs.rmSync(releaseDir, { recursive: true, force: true }));
+after(() => fs.rmSync(releaseDir, { recursive: true, force: true }));
 const pack = path.join(releaseDir, 'claude');
 const depot = path.join(releaseDir, 'claude-depot');
 for (const name of ['scripts', 'agents', 'templates', 'VERSION', 'references/qa-recipes.md']) {

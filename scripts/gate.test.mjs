@@ -2218,6 +2218,307 @@ test("Mono review accepts only the validate workflow for this head and unchanged
     assert.equal(await check({}, { read: () => assert.fail("unexpected CI query") }, commit()), null);
     fs.writeFileSync(path.join(repo, name), "trusted");
   }
+  const abort = new AbortController();
+  const started = Date.now();
+  setTimeout(() => abort.abort(), 30);
+  const aborted = await reviewCI(pins, repo, tip, base, { platform: "darwin", signal: abort.signal,
+    read: () => ({ workflow_runs: [{ ...run, status: "in_progress" }] }) });
+  assert.equal(aborted, null);
+  assert.ok(Date.now() - started < 2000, "abort stops CI polling without waiting for the 15s sleep");
+
+  // Regression: gh exiting 0 with non-JSON (HTML proxy/gateway page) must reject inside the promise and return null.
+  const htmlBin = path.join(repo, ".tmp-html-gh");
+  fs.mkdirSync(htmlBin, { recursive: true });
+  fs.writeFileSync(path.join(htmlBin, "gh"), `#!/bin/sh\nprintf '<html>502 Bad Gateway</html>\\n'\nexit 0\n`, { mode: 0o700 });
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${htmlBin}:${prevPath}`;
+  try {
+    assert.equal(await reviewCI(pins, repo, tip, base, { platform: "darwin", sleep: async () => {} }), null);
+  } finally {
+    process.env.PATH = prevPath;
+    fs.rmSync(htmlBin, { recursive: true, force: true });
+  }
+});
+
+test("Mono review runs CI wait, focused macOS tests and model review concurrently and fails closed", async t => {
+  if (process.platform !== "darwin") { t.skip("macOS CI+host parallel path"); return; }
+  const { atomicJson, resolveModelRoutes } = await import("./runtime.mjs");
+  const { admitRound, inFlight, readLedger, recordResult } = await import("./review-rounds.mjs");
+  const { sha256File } = await import("./orchestrator/command-state.mjs");
+  const { preflightGate } = await import("./gate.mjs");
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-parallel-round-")));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, "repo"), root = path.join(scratch, "control"), evidence = path.join(scratch, "evidence"), bin = path.join(scratch, "bin");
+  fs.mkdirSync(repo); fs.mkdirSync(bin);
+  if (!usableHostVerificationSandbox(t, repo, fs.mkdtempSync(path.join(scratch, "probe-")))) return;
+  const write = (file, content) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, content); };
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const commit = msg => { git("add", "."); git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", msg); return git("rev-parse", "HEAD"); };
+  git("init", "-qb", "main");
+  const validationFiles = [".github/workflows/validate.yml", "scripts/verify.mjs", "scripts/ci-wait-parts.mjs",
+    "scripts/host-verification-sandbox.mjs", "scripts/host-verification-sandbox.test.mjs"];
+  for (const name of validationFiles) write(path.join(repo, name), name === "scripts/verify.mjs"
+    ? 'console.log("FULL_VERIFY_RAN");\n' : "trusted\n");
+  write(path.join(repo, "scripts/delivery-runtime.test.mjs"), 'import test from "node:test"; test("watcher shares configured clocks", () => {});\n');
+  write(path.join(repo, "scripts/claude-worker.test.mjs"), 'import test from "node:test"; test("Claude refuses a write grant", () => {});\n');
+  write(path.join(repo, "scripts/skills-process.test.mjs"), 'import test from "node:test"; test("cleanup after parent exit", () => {}); test("MONO-585: recipe leaves", () => {});\n');
+  write(path.join(repo, "scripts/qa-gpt-launch.test.mjs"), 'import test from "node:test"; test("MONO-666", () => {});\n');
+  write(path.join(repo, "app.mjs"), "export const v = 0;\n");
+  const base = commit("base");
+  git("switch", "-qc", "mono/parallel");
+  const modelRoutes = resolveModelRoutes(repo, base, "worker-default", { packRoot: process.cwd(), skillsRoot: process.cwd() });
+  installReviewClis(bin, { packRoot: process.cwd(), model: modelRoutes.roles["code-review"].model });
+  const traceFile = path.join(scratch, "trace.json"), ghModeFile = path.join(scratch, "gh-mode.json"), reviewReadyFile = path.join(scratch, "review-started");
+  // Wrap the installed reviewer CLI to record start/end timestamps and signal the CI overlap barrier.
+  const reviewExe = modelRoutes.roles["code-review"].engine === "codex" ? "codex" : "claude";
+  const realReview = path.join(bin, `${reviewExe}.real`);
+  fs.renameSync(path.join(bin, reviewExe), realReview);
+  write(path.join(bin, reviewExe), `#!${process.execPath}
+const fs = require('node:fs'), { spawnSync } = require('node:child_process');
+const isReview = process.argv.includes('exec') || process.argv.includes('-p');
+const start = Date.now();
+if (isReview) fs.writeFileSync(${JSON.stringify(reviewReadyFile)}, String(start));
+const r = spawnSync(${JSON.stringify(realReview)}, process.argv.slice(2), { stdio: 'inherit' });
+if (isReview) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+const end = Date.now();
+if (isReview) fs.appendFileSync(${JSON.stringify(traceFile)}, JSON.stringify({ who: 'review', start, end }) + '\\n');
+process.exit(r.status ?? 1);
+`);
+  fs.chmodSync(path.join(bin, reviewExe), 0o700);
+  write(path.join(bin, "gh"), `#!${process.execPath}
+const fs = require('node:fs');
+const cfg = JSON.parse(fs.readFileSync(${JSON.stringify(ghModeFile)}, 'utf8'));
+const start = Date.now();
+let sawReview = false;
+if (cfg.waitForReview) {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline && !fs.existsSync(${JSON.stringify(reviewReadyFile)}))
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  sawReview = fs.existsSync(${JSON.stringify(reviewReadyFile)});
+  if (sawReview) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+}
+if (cfg.waitForMacSettle) {
+  const deadline = Date.now() + 10_000;
+  const logFile = cfg.waitForMacSettle.logFile, markerFile = cfg.waitForMacSettle.markerFile;
+  while (Date.now() < deadline && !(fs.existsSync(logFile) && !fs.existsSync(markerFile)))
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  if (cfg.waitForMacSettle.taskChangesFile && !fs.existsSync(cfg.waitForMacSettle.taskChangesFile)) {
+    fs.writeFileSync(cfg.waitForMacSettle.taskChangesFile, JSON.stringify(cfg.waitForMacSettle.changes, null, 2));
+  }
+}
+const end = Date.now();
+fs.appendFileSync(${JSON.stringify(traceFile)}, JSON.stringify({ who: 'ci', start, end, sawReview }) + '\\n');
+if (cfg.mode === 'missing') process.exit(1);
+if (cfg.mode === 'html') { console.log('<html>502 Bad Gateway</html>'); process.exit(0); }
+const run = { id: cfg.runId ?? 777, head_sha: cfg.head, head_repository: { full_name: 'darkdepot/mono' }, head_branch: 'mono/parallel',
+  event: 'pull_request', path: '.github/workflows/validate.yml',
+  status: cfg.mode === 'pending' ? 'in_progress' : 'completed',
+  conclusion: cfg.mode === 'red' ? 'failure' : cfg.mode === 'pending' ? null : 'success',
+  pull_requests: [{ head: { sha: cfg.head }, base: { ref: 'main' } }] };
+console.log(JSON.stringify({ workflow_runs: [run] }));
+`);
+  fs.chmodSync(path.join(bin, "gh"), 0o700);
+  const savedEnv = { PATH: process.env.PATH, MONO_HOST_SLOTS_DIR: process.env.MONO_HOST_SLOTS_DIR,
+    MONO_CLAUDE_LOGIN_CHECK: process.env.MONO_CLAUDE_LOGIN_CHECK, MONO_LOGIN_PROBE_BIN: process.env.MONO_LOGIN_PROBE_BIN };
+  process.env.PATH = `${bin}:${process.env.PATH}`;
+  process.env.MONO_HOST_SLOTS_DIR = path.join(scratch, "slots");
+  process.env.MONO_CLAUDE_LOGIN_CHECK = "off";
+  process.env.MONO_LOGIN_PROBE_BIN = path.join(process.cwd(), "scripts/test-fixtures/fake-login-probe.mjs");
+  t.after(() => { for (const [k, v] of Object.entries(savedEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
+
+  const pinsDir = path.join(root, "dispatch/MONO-999-a1"), pinsFile = path.join(pinsDir, "pins.json");
+  write(path.join(pinsDir, "snapshot/issue-MONO-999.md"), "# MONO-999\nKeep app.mjs clean.\n");
+  const pins = { product: "mono", root, issue: "MONO-999", attempt: 1, worktree: repo, branch: "mono/parallel", base,
+    packRoot: process.cwd(), skillsRoot: process.cwd(), packVersion: "fixture", sourceCommit: base, surfaceRevision: 4,
+    evidenceRoot: evidence, workerWritableRoots: [repo], verification: { command: "node", args: ["scripts/verify.mjs"] },
+    baseRef: "main", risk: "standard", critical: null, modelRoutes, shipRepo: "darkdepot/mono", shipBotChecks: [],
+    release: false, hostVerification: true };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, "workers.json"), { "MONO-999": { issue: "MONO-999", attempt: 1, stage: "mono-deliver",
+    worktree: repo, packVersion: "fixture", sourceCommit: base, surfaceRevision: 4, pins: binding, pinsVersion: 0 } });
+  const makeReq = (tip, n) => ({ ...pins, pins: binding, head: tip, collect: false, collectionId: `preflight-collect:${tip}:${n}` });
+  const admit = async req => {
+    for (const open of inFlight(readLedger(root, "MONO-999", 1))) recordResult(root, "MONO-999", 1, open.admission, { status: "done" });
+    await admitRound(root, "MONO-999", 1, req);
+  };
+
+  // 1. Red CI fails closed even when review runs concurrently: refuses without spending a round or recording hostArgs.
+  write(path.join(repo, "app.mjs"), "export const v = 1;\n");
+  const head1 = commit("v1");
+  atomicJson(ghModeFile, { mode: "red", head: head1, runId: 778, ciDelayMs: 50, reviewDelayMs: 0 });
+  const req1 = makeReq(head1, 1);
+  await admit(req1);
+  await assert.rejects(preflightGate({ ...req1, collect: true }), /validate run 778.*failure/);
+  const r1 = JSON.parse(fs.readFileSync(path.join(evidence, `${head1}.json`), "utf8")).receipt;
+  assert.equal(r1.review.outcome, "refused");
+  assert.equal(r1.review.spent, false);
+  assert.match(r1.verification.busy, /validate run 778/);
+  assert.equal(r1.verification.hostArgs, undefined);
+
+  // 2. Red Mac test fails closed, aborts pending CI polling promptly, and spends no round.
+  fs.rmSync(traceFile, { force: true });
+  write(path.join(repo, "scripts/qa-gpt-launch.test.mjs"), 'import test from "node:test"; test("MONO-666", () => { throw new Error("mac boom"); });\n');
+  const head2 = commit("break mac");
+  atomicJson(ghModeFile, { mode: "pending", head: head2, runId: 779, ciDelayMs: 0, reviewDelayMs: 0 });
+  const req2 = makeReq(head2, 1);
+  await admit(req2);
+  await assert.rejects(preflightGate({ ...req2, collect: true }), /verification failed on this head on the host \(exit 1\)/);
+  const redMacCiPolls = fs.readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(e => e.who === "ci").length;
+  assert.equal(redMacCiPolls, 1, "failed Mac test aborts CI polling before the next 15s poll");
+  const r2 = JSON.parse(fs.readFileSync(path.join(evidence, `${head2}.json`), "utf8")).receipt;
+  assert.equal(r2.review.outcome, "refused");
+  assert.equal(r2.review.spent, false);
+  assert.equal(r2.verification.exitCode, 1);
+  assert.equal(r2.verification.ci, undefined);
+
+  // 3. Happy path: CI wait, focused Mac tests, and model review overlap concurrently (CI sees reviewer start while still alive).
+  fs.rmSync(traceFile, { force: true });
+  fs.rmSync(reviewReadyFile, { force: true });
+  write(path.join(repo, "scripts/qa-gpt-launch.test.mjs"), 'import test from "node:test"; test("MONO-666", () => {});\n');
+  const head3 = commit("fix mac");
+  atomicJson(ghModeFile, { mode: "pass", head: head3, runId: 777, waitForReview: true });
+  const req3 = makeReq(head3, 1);
+  await admit(req3);
+  const t0 = Date.now();
+  const passLine = await preflightGate({ ...req3, collect: true });
+  const wallMs = Date.now() - t0;
+  assert.match(passLine, /review clean \(round 1 of 1\) and CI and macOS verification verified on head/);
+  const events = fs.readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const ciEv = events.find(e => e.who === "ci"), revEv = events.find(e => e.who === "review");
+  assert.ok(ciEv && revEv, "both CI poll and reviewer ran");
+  assert.equal(ciEv.sawReview, true, "CI poll observed the concurrent reviewer start before returning");
+  assert.ok(Math.max(ciEv.start, revEv.start) < Math.min(ciEv.end, revEv.end),
+    `CI (${ciEv.start}-${ciEv.end}) and review (${revEv.start}-${revEv.end}) must overlap`);
+  const r3 = JSON.parse(fs.readFileSync(path.join(evidence, `${head3}.json`), "utf8")).receipt;
+  assert.deepEqual(r3.verification.ci, { id: 777, head: head3, base, conclusion: "success" });
+  assert.deepEqual(r3.verification.hostArgs, MAC_TESTS);
+  assert.equal(r3.verification.exitCode, 0);
+  assert.equal(r3.consistency.passed, true);
+  assert.equal(r3.review.spent, true);
+  const macEnd = fs.statSync(r3.verification.log).mtimeMs;
+  const macStart = macEnd - r3.verification.durationMs;
+  assert.ok(macStart < Math.max(ciEv.end, revEv.end),
+    `Mac tests (${macStart}-${macEnd}) must start before CI (${ciEv.end}) and review (${revEv.end}) finish`);
+
+  // 4. Missing CI falls back to full verification (scripts/verify.mjs), with no ci/hostArgs on receipt.
+  write(path.join(repo, "app.mjs"), "export const v = 4;\n");
+  const head4 = commit("v4");
+  atomicJson(ghModeFile, { mode: "missing", head: head4, ciDelayMs: 0, reviewDelayMs: 0 });
+  const req4 = makeReq(head4, 1);
+  await admit(req4);
+  const fallbackLine = await preflightGate({ ...req4, collect: true });
+  assert.match(fallbackLine, /fixes after it confirmed by the full verification on the host, and host verification verified on head/);
+  const r4 = JSON.parse(fs.readFileSync(path.join(evidence, `${head4}.json`), "utf8")).receipt;
+  assert.equal(r4.verification.host, true);
+  assert.equal(r4.verification.exitCode, 0);
+  assert.equal(r4.verification.ci, undefined);
+  assert.equal(r4.verification.hostArgs, undefined);
+  assert.match(fs.readFileSync(r4.verification.log, "utf8"), /FULL_VERIFY_RAN/);
+
+  // 5. Regression: gh exiting 0 with HTML does not crash JSON.parse outside Promise; falls back cleanly to full verification.
+  write(path.join(repo, "app.mjs"), "export const v = 5;\n");
+  const head5 = commit("v5");
+  atomicJson(ghModeFile, { mode: "html", head: head5 });
+  const req5 = makeReq(head5, 1);
+  await admit(req5);
+  const htmlFallbackLine = await preflightGate({ ...req5, collect: true });
+  assert.match(htmlFallbackLine, /fixes after it confirmed by the full verification on the host, and host verification verified on head/);
+  const r5 = JSON.parse(fs.readFileSync(path.join(evidence, `${head5}.json`), "utf8")).receipt;
+  assert.equal(r5.verification.host, true);
+  assert.equal(r5.verification.exitCode, 0);
+  assert.equal(r5.verification.ci, undefined);
+  assert.equal(r5.verification.hostArgs, undefined);
+  assert.match(fs.readFileSync(r5.verification.log, "utf8"), /FULL_VERIFY_RAN/);
+
+  // 6. Regression: a task change arriving after Mac tests settle while CI is still running invalidates the old contract;
+  // gate must re-review on the new contract so the written receipt is bound to the current contract and passes collect:false.
+  write(path.join(repo, "app.mjs"), "export const v = 6;\n");
+  const head6 = commit("v6");
+  const id6 = `preflight-collect:${head6}:1`;
+  const marker6 = hostRunMarker(evidence, id6), log6 = marker6.replace(/\.running$/, ".log");
+  const taskChangeUrl = "https://linear.app/darkdepot/issue/MONO-999/x#comment-late-ci";
+  const taskChangeText = `Изменение задачи: ${taskChangeUrl}\nKeep app.mjs strictly scoped.`;
+  atomicJson(ghModeFile, { mode: "pass", head: head6, runId: 780, waitForMacSettle: {
+    logFile: log6, markerFile: marker6, taskChangesFile: path.join(pinsDir, "task-changes.json"),
+    changes: [{ number: 1, url: taskChangeUrl, text: taskChangeText, recordedAt: new Date().toISOString() }],
+  } });
+  const req6 = makeReq(head6, 1);
+  await admit(req6);
+  const changedLine = await preflightGate({ ...req6, collect: true });
+  assert.match(changedLine, /review clean \(round 2\) and CI and macOS verification verified on head/);
+  const r6 = JSON.parse(fs.readFileSync(path.join(evidence, `${head6}.json`), "utf8")).receipt;
+  assert.equal(r6.review.spent, true);
+  assert.equal(r6.review.taskChanges?.length, 1);
+  assert.equal(r6.review.taskChanges[0].url, taskChangeUrl);
+  // Confirming collect:false must accept the receipt because it was bound to the contract current at write time.
+  const confirmed = await preflightGate({ ...req6, collect: false });
+  assert.match(confirmed, /review clean \(round 2\) and CI and macOS verification verified on head/);
+});
+
+test("preflight refuses before writing a passing receipt when a task change arrives mid-review", async t => {
+  const { atomicJson, resolveModelRoutes } = await import("./runtime.mjs");
+  const { admitRound } = await import("./review-rounds.mjs");
+  const { sha256File } = await import("./orchestrator/command-state.mjs");
+  const { preflightGate } = await import("./gate.mjs");
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-mid-review-change-")));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, "repo"), root = path.join(scratch, "control"), evidence = path.join(scratch, "evidence"), bin = path.join(scratch, "bin");
+  fs.mkdirSync(repo); fs.mkdirSync(bin);
+  const write = (file, content) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, content); };
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const commit = msg => { git("add", "."); git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", msg); return git("rev-parse", "HEAD"); };
+  git("init", "-qb", "main");
+  write(path.join(repo, "app.mjs"), "export const v = 0;\n");
+  const base = commit("base");
+  git("switch", "-qc", "mono/mid-change");
+  write(path.join(repo, "app.mjs"), "export const v = 1;\n");
+  const tip = commit("v1");
+  const modelRoutes = resolveModelRoutes(repo, base, "worker-default", { packRoot: process.cwd(), skillsRoot: process.cwd() });
+  installReviewClis(bin, { packRoot: process.cwd(), model: modelRoutes.roles["code-review"].model });
+  const pinsDir = path.join(root, "dispatch/MONO-999-a1"), pinsFile = path.join(pinsDir, "pins.json");
+  const taskChangesPath = path.join(pinsDir, "task-changes.json");
+  const reviewExe = modelRoutes.roles["code-review"].engine === "codex" ? "codex" : "claude";
+  const realReview = path.join(bin, `${reviewExe}.real`);
+  fs.renameSync(path.join(bin, reviewExe), realReview);
+  write(path.join(bin, reviewExe), `#!${process.execPath}
+const fs = require('node:fs'), { spawnSync } = require('node:child_process');
+if ((process.argv.includes('exec') || process.argv.includes('-p')) && !fs.existsSync(${JSON.stringify(taskChangesPath)})) {
+  fs.writeFileSync(${JSON.stringify(taskChangesPath)}, JSON.stringify([{
+    number: 1, url: 'https://linear.app/darkdepot/issue/MONO-999/x#comment-mid',
+    text: 'Изменение задачи: https://linear.app/darkdepot/issue/MONO-999/x#comment-mid\\nNarrow scope.',
+    recordedAt: new Date().toISOString(),
+  }], null, 2));
+}
+const r = spawnSync(${JSON.stringify(realReview)}, process.argv.slice(2), { stdio: 'inherit' });
+process.exit(r.status ?? 1);
+`);
+  fs.chmodSync(path.join(bin, reviewExe), 0o700);
+  const savedEnv = { PATH: process.env.PATH, MONO_HOST_SLOTS_DIR: process.env.MONO_HOST_SLOTS_DIR,
+    MONO_CLAUDE_LOGIN_CHECK: process.env.MONO_CLAUDE_LOGIN_CHECK, MONO_LOGIN_PROBE_BIN: process.env.MONO_LOGIN_PROBE_BIN };
+  process.env.PATH = `${bin}:${process.env.PATH}`;
+  process.env.MONO_HOST_SLOTS_DIR = path.join(scratch, "slots");
+  process.env.MONO_CLAUDE_LOGIN_CHECK = "off";
+  process.env.MONO_LOGIN_PROBE_BIN = path.join(process.cwd(), "scripts/test-fixtures/fake-login-probe.mjs");
+  t.after(() => { for (const [k, v] of Object.entries(savedEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
+
+  write(path.join(pinsDir, "snapshot/issue-MONO-999.md"), "# MONO-999\nKeep app.mjs clean.\n");
+  const pins = { product: "mono", root, issue: "MONO-999", attempt: 1, worktree: repo, branch: "mono/mid-change", base,
+    packRoot: process.cwd(), skillsRoot: process.cwd(), packVersion: "fixture", sourceCommit: base, surfaceRevision: 4,
+    evidenceRoot: evidence, workerWritableRoots: [repo], verification: { command: process.execPath, args: ["-e", "process.exit(0)"] },
+    baseRef: "main", risk: "standard", critical: null, modelRoutes, shipRepo: "darkdepot/mono", shipBotChecks: [],
+    release: false, hostVerification: false };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, "workers.json"), { "MONO-999": { issue: "MONO-999", attempt: 1, stage: "mono-deliver",
+    worktree: repo, packVersion: "fixture", sourceCommit: base, surfaceRevision: 4, pins: binding, pinsVersion: 0 } });
+  const req = { ...pins, pins: binding, head: tip, collect: false, collectionId: `preflight-collect:${tip}:1`, workerVerification: { head: tip, exitCode: 0 } };
+  await admitRound(root, "MONO-999", 1, req);
+  await assert.rejects(preflightGate({ ...req, collect: true }), /the task changed after this review round/);
+  const receipt = JSON.parse(fs.readFileSync(path.join(evidence, `${tip}.json`), "utf8")).receipt;
+  assert.equal(receipt.review.outcome, "refused");
+  assert.equal(receipt.review.spent, false);
+  await assert.rejects(preflightGate({ ...req, collect: false }), /the task changed after this review round/);
 });
 
 test("a Mono release reuses only a settled full pass for the same attempt, head and base", async t => {

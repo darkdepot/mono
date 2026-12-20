@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import test from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import { verifyReadback } from './workbench-log.mjs';
 import { linearScope } from './workbench-linear.mjs';
 

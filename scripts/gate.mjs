@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { execFileSync, spawnSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawnSync, spawn } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, verificationEnvironment, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
 import { selectWorkerAttempt } from "./worker-transport.mjs";
 import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries, deliveryTiming } from "./orchestrator/command-state.mjs";
@@ -394,19 +394,38 @@ function requireMacTests(tap, patterns) {
 const standardMono = pins => pins.shipRepo === MONO_REPO && pins.verification.command === "node" &&
   canonical(pins.verification.args) === canonical(["scripts/verify.mjs"]);
 
-export async function reviewCI(pins, repo, head, base, { platform = process.platform, read = ghJson,
-  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
-  if (platform !== "darwin" || !standardMono(pins) || pins.release !== false) return null;
+function canUseReviewCI(pins, repo, head, base, platform = process.platform) {
+  if (platform !== "darwin" || !standardMono(pins) || pins.release !== false) return false;
   const tree = ref => git(repo, "ls-tree", ref, "--", ...VALIDATION_FILES);
   const trusted = tree(base);
-  if (trusted.split("\n").length !== VALIDATION_FILES.length || trusted !== tree(head) || trusted !== tree(pins.base)) return null;
+  return trusted.split("\n").length === VALIDATION_FILES.length && trusted === tree(head) && trusted === tree(pins.base);
+}
+
+const ghJsonAsync = (signal, ...args) => new Promise((resolve, reject) =>
+  execFile("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 120_000, signal },
+    (error, stdout) => {
+      if (error) return reject(error);
+      try { resolve(JSON.parse(stdout.trim() || "null")); } catch (parseError) { reject(parseError); }
+    }));
+
+export async function reviewCI(pins, repo, head, base, { platform = process.platform, read,
+  sleep, signal } = {}) {
+  if (!canUseReviewCI(pins, repo, head, base, platform)) return null;
+  const fetch = read ?? ((...args) => ghJsonAsync(signal, ...args));
+  const wait = sleep ?? (ms => new Promise(resolve => {
+    if (signal?.aborted) return resolve();
+    const done = () => { clearTimeout(timer); signal?.removeEventListener("abort", done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  }));
   // The draft opens at first collection. Give GitHub time to register the
   // push, without tying up a machine slot while its matrix is running.
   for (let poll = 0; poll <= 40; poll++) {
+    if (signal?.aborted) return null;
     let runs;
-    try { runs = read("api", `repos/${MONO_REPO}/actions/workflows/validate.yml/runs?event=pull_request&head_sha=${head}`).workflow_runs; }
+    try { runs = (await fetch("api", `repos/${MONO_REPO}/actions/workflows/validate.yml/runs?event=pull_request&head_sha=${head}`))?.workflow_runs; }
     catch { return null; }
-    if (!Array.isArray(runs)) return null;
+    if (signal?.aborted || !Array.isArray(runs)) return null;
     const run = runs.find(r => Number.isSafeInteger(r.id) && r.id > 0 && r.head_sha === head && r.event === "pull_request" && r.path === VALIDATION_FILES[0] &&
       r.head_repository?.full_name === MONO_REPO && r.head_branch === pins.branch &&
       r.pull_requests?.some(pr => pr.head?.sha === head && pr.base?.ref === "main"));
@@ -415,7 +434,7 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
       return { id: run.id, head, base, conclusion: run.conclusion };
     }
     if (!run && poll >= 2) return null;
-    if (poll < 40) await sleep(15_000);
+    if (poll < 40) await wait(15_000);
   }
   return { refusal: `validate still pending on ${head}; request again when CI completes` };
 }
@@ -425,7 +444,7 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
 export async function runHostVerification(verification, repo, head, evidenceRoot, collectionId, pinsFile, onMarker) {
   return withHostSlot({ ...hostRunPool(), label: `host verification ${collectionId}` }, slot => runHostVerificationInSlot(verification, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker));
 }
-async function runHostVerificationInSlot({ command, args, ci, mono }, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker) {
+async function runHostVerificationInSlot({ command, args, ci, macOnly = !!ci, mono }, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker) {
   const marker = hostRunMarker(evidenceRoot, collectionId), log = marker.replace(/\.running$/, ".log"), checkout = hostRunCheckout(evidenceRoot, collectionId);
   // MONO-482 review: a conflicting open run refuses this one before anything runs.
   let opened;
@@ -461,7 +480,7 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       preparing = "host verification sandbox";
       sandbox = hostVerificationSandbox(checkout, tempRoot);
       probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
-      if (ci || (mono && process.platform === "darwin")) {
+      if (macOnly || (mono && process.platform === "darwin")) {
         delete env.MONO_TEST_SHARD;
         delete env.MONO_TEST_SHARD_REPORT;
         delete env.NODE_TEST_CONTEXT;
@@ -471,8 +490,12 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
         // runs here. All code from the head still runs inside Seatbelt.
         preparing = "installed macOS sandbox test";
         const testEnv = { ...env, MONO_REQUIRE_HOST_SANDBOX: "1" };
-        execFileSync(process.execPath, ["--test", "--test-reporter=tap", `--test-name-pattern=^${SANDBOX_TEST}`, path.join(scriptDir, "host-verification-sandbox.test.mjs")],
-          { cwd: scriptDir, env: testEnv, stdio: ["ignore", fd, fd], timeout: 60_000 });
+        await new Promise((resolve, reject) => {
+          const probe = spawn(process.execPath, ["--test", "--test-reporter=tap", `--test-name-pattern=^${SANDBOX_TEST}`, path.join(scriptDir, "host-verification-sandbox.test.mjs")],
+            { cwd: scriptDir, env: testEnv, stdio: ["ignore", fd, fd], timeout: 60_000 });
+          probe.once("error", reject);
+          probe.once("close", (code, signal) => code === 0 ? resolve() : reject(new Error(signal ? `signal ${signal}` : `exit ${code}`)));
+        });
         requireMacTests(fs.readFileSync(log, "utf8"), [SANDBOX_TEST]);
       }
     } catch (cause) {
@@ -483,7 +506,7 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
     }
     let group = null, registered = null;
     const { exitCode, error } = await new Promise(resolve => {
-      const launch = [sandbox.command, ...sandbox.args, command, ...(ci ? MAC_TESTS : args)];
+      const launch = [sandbox.command, ...sandbox.args, command, ...(macOnly ? MAC_TESTS : args)];
       const child = spawn(process.execPath, ["--input-type=commonjs", "-e", wrapper, JSON.stringify(launch)],
         { cwd: checkout, detached: true, stdio: ["pipe", fd, fd], env });
       child.stdin.on("error", () => {});
@@ -510,11 +533,11 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
     let text, logError;
     try { text = fs.readFileSync(log, "utf8"); }
     catch (cause) { text = logError = `host verification log unavailable: ${cause.message}`; }
-    if (ci && exitCode === 0 && !logError) {
+    if (macOnly && exitCode === 0 && !logError) {
       try { requireMacTests(text, MAC_PATTERNS); }
       catch (cause) { logError = cause.message; text += "\n" + logError; }
     }
-    return { command, args, host: true, head, ...(ci ? { ci, hostArgs: MAC_TESTS } : {}), exitCode: registered === true && !logError ? exitCode ?? 1 : 1,
+    return { command, args, host: true, head, ...(macOnly ? { hostArgs: MAC_TESTS } : {}), ...(ci ? { ci } : {}), exitCode: registered === true && !logError ? exitCode ?? 1 : 1,
       ...((logError ?? error) ? { error: logError ?? error } : {}),
       ...(registered !== true ? { error: `verification group registration failed: ${registered}` } : {}), ...(descendants ? { descendants } : {}),
       durationMs: Date.now() - startedAt, log, tail: (failureLines(text) || text).slice(-4000) };
@@ -949,32 +972,97 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     // this head. Waiting and mismatches are refusals: no round, no reviewer, no host run, never a not-reviewed.
     const hold = () => screenCheckHold({ pins, binding: request.pins, spent: prior.attemptSpent, head });
     let screen = hold();
-    let markerState;
+    const runAndSettleHost = async spec => {
+      let state;
+      const result = await runHostVerification(spec, repo, head, evidenceRoot, request.collectionId, request.pins.file, value => { state = value; });
+      if (result.busy === undefined && result.host === true) {
+        // Settled under launch.lock from the live snapshot: touched evidence is put back or quarantined, then the
+        // contract and history are read again with the attempt reservation still held (MONO-482 review: no decision
+        // from a control file read before this run opened); a group that may still live keeps the marker.
+        const settled = settleHostRun(evidenceRoot, request.collectionId, request.pins.file, { markerState: state, keepMarker: !!result.descendants,
+          reread: () => { try { return { value: attemptContext(request, pins, head, base) }; } catch (error) { return { error: error.message }; } } });
+        if (!settled.gone && !settled.pending) await globalThis.monoHostRunCheckpoint?.(null);
+        const touched = settled.gone ? 'host verification was settled by recovery before this collection ended' : settled.touched ?? result.descendants ?? settled.read.error ?? null;
+        if (touched) { consistency.passed = false; consistency.error = touched; }
+        else {
+          ({ contract, contractDigest, history, taskChangeRecords } = settled.read.value); prior = history; remarkReuse();
+        }
+        checkConsistency();
+      }
+      return result;
+    };
+    const executeReview = async reviewPriorRecord => {
+      // MONO-494: answers of groups finished by an earlier collection on this head and contract; only missing groups run.
+      // Off whenever this attempt or any attempt of the root has host verification (reviewGroupStore).
+      const groupStore = !hostVerify && contractDigest ? reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile: request.pins?.file ?? null }, { root: request.root, pins }) : null;
+      const startedAt = new Date().toISOString();
+      const roundNumber = prior.spent + 1;
+      const delivery = pinnedIssue ? deliveryTiming(request.root, pinnedIssue, { round: roundNumber }) : undefined;
+      const roundRemarks = request.prRemarks?.length
+        ? (hasOpenCi(null, request.prRemarks) ? dropGreenCiRemarks(request.prRemarks, loadHeadChecks(), head) : request.prRemarks)
+        : undefined;
+      const record = await runReviewRound({ worktree: repo, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
+        config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
+        // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
+        ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(reviewPriorRecord ? { stageRecord: reviewPriorRecord } : {}),
+        ...(roundRemarks?.length ? { remarks: roundRemarks, checkBotRemarks } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore });
+      return { record, groupStore, startedAt, roundNumber };
+    };
+    const finalizeReview = ({ record, groupStore, startedAt, roundNumber }) => {
+      // A spent round covered every group of every pass; its saved answers go once its receipt is durable (below).
+      if (record.outcome !== 'not-reviewed') spentGroups = groupStore;
+      const cleanedRecord = record.outcome !== 'not-reviewed' && hasOpenCi(record) ? dropGreenCiFindings(record, loadHeadChecks(), head) : record;
+      const { costs, host, cause: _cause, ...stageRecord } = cleanedRecord;
+      // MONO-483: environment only when every failed role attempt of the round failed on the environment and every file was read.
+      const cause = record.cause === 'environment' && !record.unreviewedFiles?.length ? 'environment' : 'review';
+      const repeated = prior.notReviewed > 0, number = roundNumber;
+      const roleCauses = record.failures.filter(failure => failure.head === head && failure.round === number && failure.role && failure.cause).map(failure => failure.cause);
+      const work = record.outcome === 'not-reviewed' ? roundWork(record, head, number) : [];
+      return record.outcome === 'not-reviewed'
+        ? { outcome: 'not-reviewed', spent: false, round: null, repeated, cause, workCauses: work,
+          reason: record.failures.at(-1)?.reason ?? `no readable text for ${record.unreviewedFiles.join(', ') || 'the review'}`,
+          // The refusal line of a second one names the streak's cause: environment only when the whole streak is.
+          ...(repeated ? { streakCause: prior.notReviewedCause === 'environment' && cause === 'environment' ? 'environment' : 'review',
+            causes: [...new Set([...prior.notReviewedCauses, ...roleCauses])], streakWork: [...new Set([...prior.notReviewedWork, ...work])] } : {}),
+          successors: [], record: null, failures: record.failures.slice(-6), costs, ...(record.reviewPair ? { reviewPair: record.reviewPair } : {}), ...(host ? { host } : {}) }
+        : { ...roundOutcome(cleanedRecord, roundNumber, strict), spent: true, round: roundNumber, startedAt, record: stageRecord, ...(host ? { host } : {}) };
+    };
+    const reviewContextDigest = () => canonical({ contractDigest, spent: prior.spent, notReviewed: prior.notReviewed,
+      record: prior.record ?? null, taskChanges: taskChangeRecords ?? [] });
+    let parallelReview = null, parallelReviewDigest = null;
     // Skipped only where the answer is the blocked refusal anyway (not-reviewed twice, no stored round to reuse).
     if (hostVerify && !screen && (prior.reuse || prior.notReviewed < 2)) {
       const mono = standardMono(pins);
       const passed = mono && pins.release && releasePass(evidenceRoot, request.pins, head, base);
       if (passed) verification = { ...passed.verification, reusedFrom: passed.runId };
-      else {
-        const ci = await reviewCI(pins, repo, head, base);
-        if (ci?.refusal) verification.busy = ci.refusal;
-        else verification = await runHostVerification({ ...request.verification, ci, mono },
-          repo, head, evidenceRoot, request.collectionId, request.pins.file, state => { markerState = state; });
+      else if (canUseReviewCI(pins, repo, head, base)) {
+        // CI wait, focused macOS tests and model review each depend only on the pushed head: run them concurrently.
+        const ciAbort = new AbortController();
+        const startReview = !prior.reuse && prior.notReviewed < 2 && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior);
+        parallelReviewDigest = startReview ? reviewContextDigest() : null;
+        const ciPromise = reviewCI(pins, repo, head, base, { signal: ciAbort.signal });
+        const macPromise = runAndSettleHost({ ...request.verification, macOnly: true, mono }).then(result => {
+          if (result.busy !== undefined || !consistency.passed || result.exitCode !== 0) ciAbort.abort();
+          return result;
+        }, error => { ciAbort.abort(); throw error; });
+        const reviewPromise = startReview ? executeReview(prior.record) : null;
+        const [ciRes, macRes, reviewRes] = await Promise.allSettled([ciPromise, macPromise, reviewPromise]);
+        ciAbort.abort();
+        if (macRes.status === 'rejected') throw macRes.reason;
+        if (ciRes.status === 'rejected') throw ciRes.reason;
+        const mac = macRes.value, ci = ciRes.value;
+        parallelReview = reviewRes;
+        if (mac.busy !== undefined || !consistency.passed || mac.exitCode !== 0) verification = mac;
+        else if (ci?.refusal) verification = { command: request.verification.command, args: request.verification.args, exitCode: null, busy: ci.refusal };
+        else if (ci) {
+          verification = { ...mac, ci };
+          // Refresh the attempt contract after CI settles: a task change can land after Mac tests drop their marker.
+          try { ({ contract, contractDigest, history, taskChangeRecords } = attemptContext(request, pins, head, base)); prior = history; remarkReuse(); }
+          catch (error) { consistency.passed = false; consistency.error = error.message; }
+        }
+        else verification = await runAndSettleHost({ ...request.verification, ci: null, mono });
       }
-    }
-    if (hostVerify && verification.busy === undefined && verification.host === true && !verification.reusedFrom) {
-      // Settled under launch.lock from the live snapshot: touched evidence is put back or quarantined, then the
-      // contract and history are read again with the attempt reservation still held (MONO-482 review: no decision
-      // from a control file read before this run opened); a group that may still live keeps the marker.
-      const settled = settleHostRun(evidenceRoot, request.collectionId, request.pins.file, { markerState, keepMarker: !!verification.descendants,
-        reread: () => { try { return { value: attemptContext(request, pins, head, base) }; } catch (error) { return { error: error.message }; } } });
-      if (!settled.gone && !settled.pending) await globalThis.monoHostRunCheckpoint?.(null);
-      const touched = settled.gone ? 'host verification was settled by recovery before this collection ended' : settled.touched ?? verification.descendants ?? settled.read.error ?? null;
-      if (touched) { consistency.passed = false; consistency.error = touched; }
-      else {
-        ({ contract, contractDigest, history, taskChangeRecords } = settled.read.value); prior = history; remarkReuse();
-      }
-      checkConsistency();
+      else verification = await runAndSettleHost({ ...request.verification, ci: null, mono });
     }
     // Re-validated fresh after any host run, right before the round: a run that changed the approved design (or the
     // result) leaves the round waiting. The receipt names the result this decision read.
@@ -994,37 +1082,28 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     else if (prior.notReviewed >= 2) review = refuse(blockedTwice(prior));
     else if (!roundOpen(effectivePrior)) review = workerFixed(effectivePrior, hostVerify ? verification.exitCode === 0 : workerVerified, true) ?? refuse(closedRefusal(effectivePrior));
     else {
-      // MONO-494: answers of groups finished by an earlier collection on this head and contract; only missing groups run.
-      // Off whenever this attempt or any attempt of the root has host verification (reviewGroupStore).
-      const groupStore = contractDigest ? reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile: request.pins?.file ?? null }, { root: request.root, pins }) : null;
-      const startedAt = new Date().toISOString();
-      const roundNumber = prior.spent + 1;
-      const delivery = pinnedIssue ? deliveryTiming(request.root, pinnedIssue, { round: roundNumber }) : undefined;
-      const roundRemarks = request.prRemarks?.length
-        ? (hasOpenCi(null, request.prRemarks) ? dropGreenCiRemarks(request.prRemarks, loadHeadChecks(), head) : request.prRemarks)
-        : undefined;
-      const record = await runReviewRound({ worktree: repo, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
-        config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
-        // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
-        ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(priorRecord ? { stageRecord: priorRecord } : {}),
-        ...(roundRemarks?.length ? { remarks: roundRemarks, checkBotRemarks } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore });
-      // A spent round covered every group of every pass; its saved answers go once its receipt is durable (below).
-      if (record.outcome !== 'not-reviewed') spentGroups = groupStore;
-      const cleanedRecord = record.outcome !== 'not-reviewed' && hasOpenCi(record) ? dropGreenCiFindings(record, loadHeadChecks(), head) : record;
-      const { costs, host, cause: _cause, ...stageRecord } = cleanedRecord;
-      // MONO-483: environment only when every failed role attempt of the round failed on the environment and every file was read.
-      const cause = record.cause === 'environment' && !record.unreviewedFiles?.length ? 'environment' : 'review';
-      const repeated = prior.notReviewed > 0, number = roundNumber;
-      const roleCauses = record.failures.filter(failure => failure.head === head && failure.round === number && failure.role && failure.cause).map(failure => failure.cause);
-      const work = record.outcome === 'not-reviewed' ? roundWork(record, head, number) : [];
-      review = record.outcome === 'not-reviewed'
-        ? { outcome: 'not-reviewed', spent: false, round: null, repeated, cause, workCauses: work,
-          reason: record.failures.at(-1)?.reason ?? `no readable text for ${record.unreviewedFiles.join(', ') || 'the review'}`,
-          // The refusal line of a second one names the streak's cause: environment only when the whole streak is.
-          ...(repeated ? { streakCause: prior.notReviewedCause === 'environment' && cause === 'environment' ? 'environment' : 'review',
-            causes: [...new Set([...prior.notReviewedCauses, ...roleCauses])], streakWork: [...new Set([...prior.notReviewedWork, ...work])] } : {}),
-          successors: [], record: null, failures: record.failures.slice(-6), costs, ...(record.reviewPair ? { reviewPair: record.reviewPair } : {}), ...(host ? { host } : {}) }
-        : { ...roundOutcome(cleanedRecord, roundNumber, strict), spent: true, round: roundNumber, startedAt, record: stageRecord, ...(host ? { host } : {}) };
+      let ran;
+      if (parallelReview && parallelReviewDigest === reviewContextDigest()) {
+        if (parallelReview.status === 'rejected') throw parallelReview.reason;
+        ran = parallelReview.value;
+      } else {
+        ran = await executeReview(priorRecord);
+      }
+      review = finalizeReview(ran);
+    }
+    // A task change arriving while the review ran invalidates the reviewed contract before the receipt is written.
+    if (contractDigest && review.outcome !== 'refused' && review.outcome !== 'not-reviewed') {
+      let latestDigest;
+      try { latestDigest = attemptContext(request, pins, head, base).contractDigest; }
+      catch (error) {
+        consistency.passed = false; consistency.error ??= error.message;
+        review = refuse(`collection consistency failed: ${consistency.error}`);
+        spentGroups = null;
+      }
+      if (latestDigest && latestDigest !== contractDigest) {
+        review = refuse("the task changed after this review round («Изменение задачи»); request a new round on this head");
+        spentGroups = null;
+      }
     }
     // A task change keeps the attempt count and records the reviewed additions.
     review.contractDigest = contractDigest; review.limit = limit; review.attemptLimit = ROUND_LIMIT;
