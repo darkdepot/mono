@@ -15,6 +15,10 @@ import { RUSSIAN_STAGES, isRussianStage } from "./russian-stages.mjs";
 import { renderAgentDefinition } from "./agent-launch.mjs";
 import { loadCatalog } from './skills-catalog.mjs';
 import { shardSections } from './test-fixtures/shard.mjs';
+import {
+  LOCK_SUFFIX, LOCK_FILENAMES, SNAPSHOT_DIR, SNAPSHOT_SUFFIX,
+  GENERATED_MARKER, GENERATED_ATTR, TEST_DIRS, TEST_PATTERNS, TSHIRT_THRESHOLDS,
+} from './change-size.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Fixture watchers and roles never read the real Claude login or start the real CLI.
@@ -6151,6 +6155,7 @@ const STRING_PINS = [
   ["skills/handoff/SKILL.md", "цель"],
   ["skills/handoff/SKILL.md", "shared-base"],
   ["skills/handoff/SKILL.md", "probe"],
+  ["skills/handoff/SKILL.md", "scripts/change-size.mjs"],
   // MONO-976: goal-based slicing reason and size fields in package record, issue template and handoff check.
   ["skills/handoff/references/record.md", "размер:"],
   ["skills/handoff/references/record.md", "неделимая:"],
@@ -6862,7 +6867,7 @@ const MACHINE_TOKENS = new Set([
   "next=",
   "mono-tech-page",
   "mono-prd: approved", "by=owner", "by=orchestrator", "prd-before-package-approval",
-  "mono-package: recorded", "mono-package: start", "цель", "shared-base", "probe", "размер:", "неделимая:", "Размер:",
+  "mono-package: recorded", "mono-package: start", "цель", "shared-base", "probe", "размер:", "неделимая:", "Размер:", "scripts/change-size.mjs",
   "доводка", "Доводка", "scripts/polish-gate.mjs", "main-final", "close-polish", "мобильный выпуск решает владелец",
   "Этап", // MONO-183: Linear stage-task label, not editorial wording.
   "mono-research", "ready", "hold", "not-required", "web-scout", "mono:research",
@@ -7895,6 +7900,7 @@ if (PARTIAL_MODES.some((flag) => process.argv.includes(flag))) {
   validateDocumentBoundaries();
   validateCostCommandStructure();
   validateMachineShapes();
+  validateChangeSizeSync();
   if (process.argv.includes("--document-skeleton-only") || process.argv.includes("--ae6-fixtures")) {
     validateSkills();
     validateReadFirstTierContract();
@@ -7915,6 +7921,27 @@ if (PARTIAL_MODES.some((flag) => process.argv.includes(flag))) {
     if (process.argv.includes("--ae6-fixtures")) validateAe6Fixtures();
     if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
     console.log("Document skeleton validation passed."); process.exit(0);
+  }
+}
+
+function validateChangeSizeSync() {
+  const handoff = read("skills/handoff/SKILL.md");
+  const expectedTokens = [
+    "scripts/change-size.mjs",
+    LOCK_SUFFIX,
+    ...LOCK_FILENAMES,
+    SNAPSHOT_DIR,
+    SNAPSHOT_SUFFIX,
+    GENERATED_MARKER,
+    GENERATED_ATTR,
+    ...TEST_DIRS,
+    ...TEST_PATTERNS,
+    ...Object.entries(TSHIRT_THRESHOLDS).map(([size, limit]) => `\`${size}\` до ${limit}`),
+  ];
+  for (const token of expectedTokens) {
+    if (!handoff.includes(token)) {
+      fail(`skills/handoff/SKILL.md is out of sync with scripts/change-size.mjs: missing ${token}`);
+    }
   }
 }
 
@@ -7941,7 +7968,7 @@ const SECTIONS = [
   ["stage-delegation", 2, validateStageDelegation],
   ["stage-dialogue", 2, validateStageDialogueRules],
   ["landing-surface", 2, validateLandingSurface],
-  ["document-skeleton", 2, validateDocumentSkeleton],
+  ["document-skeleton", 2, () => { validateDocumentSkeleton(); validateChangeSizeSync(); }],
   ["check-mode", 2, validateCheckModeDeclaration],
   ["document-boundaries", 2, validateDocumentBoundaries],
   ["cost-command", 2, validateCostCommandStructure],

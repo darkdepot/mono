@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { atomicJson, canonical, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, validateEvidenceGrants, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
-import { extractSnapshot, section } from "./snapshot.mjs";
+import { extractSnapshot, section, extractSizeForecast } from "./snapshot.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
 import { copyChainSnapshot } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply } from "./preapply.mjs";
@@ -190,8 +190,10 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const modelRoutes = JSON.parse(run("spawn.mjs", ["--pins", modelFile]));
   const mode = shipBotMode(baseConfig);
   const shipRepo = githubRepo(git(repo, 'remote', 'get-url', 'origin'));
+  const sizeForecast = issueOnly ? null : extractSizeForecast(body);
   const pins = { ...gate, ...(shipRepo ? { shipRepo } : {}), release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", handshake, profile,
     risk, critical, afk, openDecisions, workerWritableRoots: roots, packageKind: seam.package_kind,
+    ...(sizeForecast ? { sizeForecast } : {}),
     tools,
     ...(args["live-run"] === true ? { liveRun: true } : {}),
     // From BASE, immutable for the attempt: the collection runs the full verification on the host.

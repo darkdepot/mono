@@ -2435,3 +2435,74 @@ test('PR 591 regression 2: Deploy refuses unresolved urgent Greptile P1 thread p
   await assert.rejects(m.call('merge'), /unresolved review thread/);
   assert.equal(m.read().merged, false);
 });
+
+test('MONO-977: deploy merge and outcome carry Размер: sizeLine from host receipt and from PR files fallback', async t => {
+  // 1. Managed Issue with host review receipt -> merge & outcome carry exact receipt size & sizeLine.
+  const f = fixture(t, [{ kind: 'pack' }]);
+  const certificate = cert(H);
+  manage(f, 1, { certificate });
+  const evidenceRoot = path.join(f.root, 'evidence');
+  const pinsFile = path.join(f.root, 'dispatch', 'MONO-423-a1', 'pins.json');
+  atomicJson(pinsFile, { evidenceRoot, base: OLD, sizeForecast: 'M' });
+  const reg = readJson(path.join(f.root, 'workers.json'));
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  reg['MONO-423'].pins = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(f.root, 'workers.json'), reg);
+  const receiptSize = {
+    lines: 640, testLines: 262, testShare: 41, files: 14,
+    excluded: { files: 1, lines: 120, lock: 1, snapshot: 0, generated: 0, binary: 0 },
+    taskChanges: 0, forecast: 'M', actual: 'L', reasons: [], oversized: false,
+  };
+  atomicJson(path.join(evidenceRoot, `${H}.json`), { receipt: { head: H, size: receiptSize } });
+
+  const merged = await f.call('merge', { workerAttempt: 1, certificate });
+  assert.equal(merged.state, 'merged');
+  assert.equal(merged.sizeLine, 'Размер: прогноз M, факт 640 строк (тесты 41%), L');
+  assert.deepEqual(merged.size, receiptSize);
+  const out = await f.call('outcome');
+  assert.equal(out.sizeLine, 'Размер: прогноз M, факт 640 строк (тесты 41%), L');
+  assert.deepEqual(out.size, receiptSize);
+
+  // 2. Manual PR without receipt/worktree -> PR files fallback applies the same exclusions and test share.
+  const m = fixture(t, [{ kind: 'pack' }]);
+  m.mutate(s => {
+    s.files = [
+      { filename: 'src/app.js', additions: 300, deletions: 78, status: 'modified', patch: '@@' },
+      { filename: 'tests/app.test.js', additions: 262, deletions: 0, status: 'added', patch: '@@' },
+      { filename: 'package-lock.json', additions: 5000, deletions: 0, status: 'modified', patch: '@@' },
+    ];
+  });
+  const mergedManual = await m.call('merge');
+  assert.equal(mergedManual.sizeLine, 'Размер: прогноза нет, факт 640 строк (тесты 41%), L');
+  assert.equal(mergedManual.size.excluded.lock, 1);
+  const outManual = await m.call('outcome');
+  assert.equal(outManual.sizeLine, 'Размер: прогноза нет, факт 640 строк (тесты 41%), L');
+
+  // 3. Manual PR fallback respects linguist-generated from GitHub .gitattributes:
+  //    - POSIX classes such as [[:digit:]] work on head files (1001-line generated file -> XS);
+  //    - removed files read .gitattributes from merge_base_commit.sha even if current main already deleted the rule.
+  const FORK = 'f'.repeat(40);
+  const g = fixture(t, [{ kind: 'pack' }]);
+  g.mutate(s => {
+    s.comparisons[`main...${H}`] = { status: 'ahead', merge_base_commit: { sha: FORK }, files: [] };
+    s.contentsByRef = {
+      [H]: { '.gitattributes': 'gen-[[:digit:]].ts linguist-generated\n' },
+      main: {},
+      [FORK]: { '.gitattributes': 'old.gen.js linguist-generated=true\n' },
+    };
+    s.files = [
+      { filename: 'gen-4.ts', additions: 1001, deletions: 0, status: 'added', patch: '@@' },
+      { filename: 'old.gen.js', additions: 0, deletions: 1001, status: 'removed', patch: '@@' },
+      { filename: '.gitattributes', additions: 0, deletions: 1, status: 'removed', patch: '@@' },
+    ];
+  });
+  const mergedGenerated = await g.call('merge');
+  assert.equal(mergedGenerated.size.lines, 1);
+  assert.equal(mergedGenerated.size.files, 1);
+  assert.equal(mergedGenerated.size.actual, 'XS');
+  assert.equal(mergedGenerated.size.excluded.generated, 2);
+  assert.deepEqual(mergedGenerated.size.reasons, []);
+  assert.equal(mergedGenerated.sizeLine, 'Размер: прогноза нет, факт 1 строк (тесты 0%), XS');
+  const outGenerated = await g.call('outcome');
+  assert.equal(outGenerated.sizeLine, 'Размер: прогноза нет, факт 1 строк (тесты 0%), XS');
+});
