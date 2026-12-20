@@ -35,7 +35,7 @@ else {console.error('unexpected gh call '+a.join(' '));process.exit(9);}
 console.log(JSON.stringify(out));
 `;
 
-for (const [risk, host] of [['standard', false], ['risky', false], ['standard', true]]) test(`bot P2 with a code fix reaches green in the same attempt without a park (${risk}${host ? ', host verification' : ''})`, async t => {
+for (const [risk, host] of [['standard', false], ['risky', false], ['standard', true]]) test(`post-clean P2 bot remark is frozen as a successor while red CI ship-fix reaches green in the same attempt (${risk}${host ? ', host verification' : ''})`, async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-fix-'));
   try {
     const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'orchestrator'), evidence = path.join(scratch, 'evidence'),
@@ -90,7 +90,7 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     round(at(first), new RegExp(`pass: review clean \\(round 1 of ${limit}\\)`));
     const reviewersAfterRound1 = reviewCalls(bin).length;
 
-    // Greptile answers on time with a valid P2 that needs code.
+    // Greptile answers on time with a P2 thread; clean is final, so a new commit for a non-urgent P2 bot remark is refused.
     const now = () => new Date().toISOString();
     const greptile = { login: 'greptile-apps[bot]', type: 'Bot' };
     const summary = { id: 1, node_id: 'PRR_summary', state: 'COMMENTED', user: greptile, body: 'Greptile summary: 1 comment', commit_id: first, submitted_at: now() };
@@ -117,24 +117,29 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     assert.equal(JSON.parse(fs.readFileSync(botFile, 'utf8')).outcome, 'ответил', 'the bot answered within its window');
     const attempt1 = fs.readFileSync(path.join(scratch, 'ship-1.json'));
 
-    // Ship fix in the same session: fix, verify, push, one round per path with the remark in prRemarks.
+    // A non-urgent P2 bot remark alone cannot open another round after clean (becomes a successor note).
     const fixed = commit('export const fixed = 1;\n');
-    const prRemarks = [{ id: 'PRRT_p2', source: 'bot', file: 'input.mjs', line: 1, title: 'P2 Leftover personal identifier in input.mjs',
+    const p2Only = [{ id: 'PRRT_p2', source: 'bot', file: 'input.mjs', line: 1, title: 'P2 Leftover personal identifier in input.mjs',
       body: p2.body, urgent: false, head: first }];
+    const refusedP2 = gate('preflight', at(fixed, { prRemarks: p2Only }));
+    assert.equal(refusedP2.status, 1, refusedP2.stdout + refusedP2.stderr);
+    assert.match(refusedP2.stdout, /clean head .* is final on this contract/);
+    assert.equal(reviewCalls(bin).length, reviewersAfterRound1, 'non-urgent P2 after clean spends no review round');
+
+    // A red CI check after clean IS allowed to open a ship-fix round in the same attempt without a park.
+    const prRemarks = [{ id: 'ci:validate', source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: validate',
+      body: 'validate: FAILURE', urgent: false, head: first }];
     const fixRequest = at(fixed, { prRemarks });
     const receipt = round(fixRequest, risk === 'risky'
       ? /pass: review clean \(round 2 of 2\) and verification verified on head/
-      : host ? /pass: review clean \(round 1 of 1\), fixes after it confirmed by the full verification on the host/
-      : /pass: review clean \(round 1 of 1\), fixes after it confirmed by the worker's full verification/);
+      : host ? /pass: review clean \(round 2\) and host verification verified on head/
+      : /pass: review clean \(round 2\) and verification verified on head/);
     assert.deepEqual(receipt.prRemarks, prRemarks);
-    if (risk === 'risky') assert.ok(reviewCalls(bin).length > reviewersAfterRound1, 'the strict path spends its next round on the fix');
-    else {
-      assert.equal(reviewCalls(bin).length, reviewersAfterRound1, 'the fast path confirms the fix without a second round');
-      assert.equal(receipt.review.spent, false);
-    }
+    assert.ok(reviewCalls(bin).length > reviewersAfterRound1, 'red CI ship-fix runs a review round on either path');
+    assert.equal(receipt.review.spent, true);
 
-    // Reply in the thread with the Ship marker, resolve; the bot check on the new head may still run: no new bot wait.
-    const reply = { id: 'PRRC_reply', body: '<!-- mono:ship -->\nFixed in the next commit.', publishedAt: now(), author: { login: 'worker' }, pullRequestReview: { state: 'COMMENTED' } };
+    // Reply in the thread with the Ship marker (successor note), resolve; the bot check on the new head may still run: no new bot wait.
+    const reply = { id: 'PRRC_reply', body: '<!-- mono:ship -->\nRecorded as successor issue note.', publishedAt: now(), author: { login: 'worker' }, pullRequestReview: { state: 'COMMENTED' } };
     Object.assign(state, { head: fixed, committedDate: now(), threads: [{ id: 'PRRT_p2', isResolved: true, comments: [p2, reply] }] });
     state.checks[fixed] = green(fixed, [{ __typename: 'CheckRun', name: 'Greptile Review', status: 'IN_PROGRESS', conclusion: null, startedAt: now(), completedAt: null,
       checkSuite: { commit: { oid: fixed }, app: { slug: 'greptile-apps' } } }]);

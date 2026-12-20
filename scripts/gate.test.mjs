@@ -806,8 +806,13 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.equal(reviewCalls(bin).length, calls2, 'the same head reuses its round');
         setReview(bin, { findings: leftover('Second leftover'), verdict: reviewVerdict() });
         const fourth = commit('export const four = 4;\n'), calls = reviewCalls(bin).length;
-        const unpublished = call(at(fourth)); assert.equal(unpublished.status, 2, 'strict path requests another round on a new head');
-        receipt = await round(at(fourth), 0, /pass: review clean-with-successors .*successor candidates: must-file .*Second leftover.*warning: review has not converged after 2 rounds/);
+        const frozen = call(at(fourth)); assert.equal(frozen.status, 1, 'clean head is final without a qualifying post-clean trigger');
+        assert.match(frozen.stdout, /clean head .* is final on this contract/);
+        assert.equal(reviewCalls(bin).length, calls, 'frozen post-clean commit spends no reviewer call');
+        const ownerRemark = { id: 'IC_owner_4', source: 'owner', file: 'input.mjs', line: 1, title: 'Owner check four', body: 'Please handle four', urgent: false, head: second };
+        const fourthWithOwner = { ...at(fourth), prRemarks: [ownerRemark] };
+        const unpublished = call(fourthWithOwner); assert.equal(unpublished.status, 2, 'owner remark after clean still opens another round');
+        receipt = await round(fourthWithOwner, 0, /pass: review clean-with-successors .*successor candidates: must-file .*Second leftover.*warning: review has not converged after 2 rounds/);
         assert.equal(receipt.review.round, 3);
         assert.ok(reviewCalls(bin).length > calls);
         const url = 'https://linear.app/darkdepot/issue/MONO-999/x#comment-2', launchContract = receipt.review.contractDigest;
@@ -1135,21 +1140,20 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         before = reviewers();
         await round(at(fixed, 3), 0, /pass: review clean \(round 2\)/);
         const afterChange = commit('export const afterChange = 1;\n');
-        const spentAgain = call(at(afterChange, 1, { workerVerification: undefined })); assert.equal(spentAgain.status, 1); assert.match(spentAgain.stdout, spent);
-        await round(at(afterChange), 0, /pass: review clean \(round 2\), fixes after it confirmed by the worker's full verification/);
-        assert.equal(reviewers(), before, 'no second round without another task change');
+        const frozenAfterClean = call(at(afterChange)); assert.equal(frozenAfterClean.status, 1); assert.match(frozenAfterClean.stdout, /clean head .* is final on this contract/);
+        assert.equal(reviewers(), before, 'clean head stays final without another task change or qualifying trigger');
         changeTask(2); before = reviewers();
         setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Fast pass', title: 'Fast pass', weight: 'P1' })] });
         await round(at(afterChange, 2), 1, /fail: review not-converged \(round 3\); fix, run the full verification/);
         assert.equal(reviewers() - before, 1, 'a further task change gets a fast-path round in the same attempt');
         const fresh =() => { for (const name of fs.readdirSync(path.join(evidence, 'history'))) fs.unlinkSync(path.join(evidence, 'history', name)); };
         // MONO-512: the fast path never calls the checker. A P2 the reviewer reports leaves as a successor candidate on
-        // the worker-verified head; a P1 stands and blocks the round.
+        // the clean head; chasing it on another commit is refused while P1 stands and blocks the round.
         fresh(); setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Minor', title: 'Minor', weight: 'P2' })] });
         const minorHead = commit('export const minor = 1;\n'), checkers = () => reviewCalls(bin).filter(role => role === 'checker').length, checked = checkers();
         await round(at(minorHead), 0, /pass: review clean-with-successors \(round 1 of 1\).*successor candidates: P2 input\.mjs:1 Minor; начало .*Z, прошло \d+ мин$/m);
         const minorFix = commit('export const minorFix = 1;\n');
-        await round(at(minorFix), 0, /pass: review clean-with-successors \(round 1 of 1\), fixes after it confirmed by the worker's full verification.*successor candidates: P2 input\.mjs:1 Minor; начало .*Z, прошло \d+ мин$/m);
+        const frozenMinor = call(at(minorFix)); assert.equal(frozenMinor.status, 1); assert.match(frozenMinor.stdout, /clean head .* is final on this contract/);
         fresh(); setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Serious', title: 'Serious', weight: 'P1' })] });
         await round(at(commit('export const serious = 1;\n')), 1, /fail: review not-converged \(round 1 of 1\); fix, run the full verification.*1 open: P1 input\.mjs:1 Serious/);
         assert.equal(checkers(), checked, 'no checker on the fast path');
@@ -1618,8 +1622,10 @@ test('ship-bot-policy: project configuration accepts no bots and requires unique
 });
 
 
-test('ship bot clock starts at fully green mandatory CI, persists over heads and expires at thirty minutes', async () => {
+test('ship bot clock starts at fully green mandatory CI, persists over heads and expires at five minutes for Greptile and thirty for other bots', async () => {
   const { advanceBotWait } = await import('./gate.mjs');
+  const { GREPTILE_WINDOW_MS } = await import('./greptile-ship.mjs');
+  assert.equal(GREPTILE_WINDOW_MS, 5 * 60_000);
   const policy = { botChecks: ['Greptile Review'], requiredChecks: ['validate'] };
   const start = 1_000_000, s = sample(); s.checks.pop();
   const pending = structuredClone(s); pending.checks[0].status = 'IN_PROGRESS';
@@ -1633,11 +1639,17 @@ test('ship bot clock starts at fully green mandatory CI, persists over heads and
   let clock = advanceBotWait(null, s, policy, start);
   assert.equal(clock.startedAt, start); assert.equal(clock.outcome, null);
   const changed = structuredClone(s); changed.head = 'b'.repeat(40); changed.checks.forEach(c => c.head = changed.head);
-  clock = advanceBotWait(JSON.parse(JSON.stringify(clock)), changed, policy, start + 1_799_999);
+  clock = advanceBotWait(JSON.parse(JSON.stringify(clock)), changed, policy, start + GREPTILE_WINDOW_MS - 1);
   assert.equal(clock.startedAt, start); assert.equal(clock.outcome, null);
-  clock = advanceBotWait(clock, changed, policy, start + 1_800_000);
+  clock = advanceBotWait(clock, changed, policy, start + GREPTILE_WINDOW_MS);
   assert.equal(clock.outcome, 'молчал');
   assert.doesNotThrow(() => evaluateShip(changed, { ...judgment(), head: changed.head }, { ...policy, botOutcome: clock.outcome }));
+  // Other configured bots keep their thirty-minute window.
+  const devinPolicy = { botChecks: ['Devin Review'], requiredChecks: ['validate'] };
+  const devinPending = structuredClone(s); devinPending.checks[1].state = 'PENDING';
+  let devinClock = advanceBotWait(null, devinPending, devinPolicy, start);
+  assert.equal(advanceBotWait(devinClock, devinPending, devinPolicy, start + 1_799_999).outcome, null);
+  assert.equal(advanceBotWait(devinClock, devinPending, devinPolicy, start + 1_800_000).outcome, 'молчал');
   assert.equal(advanceBotWait(null, s, { botChecks: [] }, start).outcome, 'нет');
 });
 
@@ -1879,7 +1891,7 @@ test('on-demand Greptile waits for an exact-head reply to the latest call and pr
     { firstCleanAt: new Date(clean).toISOString() }).at(-1);
   assert.equal(idle(at - 90 * 60_000, { checks: [replyCheck], inlineComments: [inline] }), 'Простой Greptile: 90 мин');
   assert.equal(idle(after + 60_000, { checks: [replyCheck] }), 'Простой Greptile: 0 мин');
-  assert.equal(idle(at - 60_000, github), 'Простой Greptile: 31 мин');
+  assert.equal(idle(at - 60_000, github), 'Простой Greptile: 6 мин');
   assert.equal(greptileCertificateLines({ calls: [] }, {}, {}).at(-1), 'Простой Greptile: не звали');
   assert.equal(greptileCertificateLines(first, {}).at(-1), 'Простой Greptile: не мерили');
   for (const wrong of [
@@ -2054,7 +2066,8 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   assert.match(pending.pendingReason, /^bot /, 'even a poll without watch records bot waiting');
   comments[0].created_at = firstCleanAt;
   call.created_at = new Date(Date.parse(firstCleanAt) + 5 * 60_000).toISOString();
-  const deadline = Date.parse(call.created_at) + 30 * 60_000;
+  const { GREPTILE_WINDOW_MS } = await import('./greptile-ship.mjs');
+  const deadline = Date.parse(call.created_at) + GREPTILE_WINDOW_MS;
   atomicJson(stateFile, { ...pending, botDeadline: deadline + 1000, greptileWait: { deadline, outcome: null } });
   current.inlineComments = [{ user: { login: 'greptile-apps[bot]' }, commit_id: head,
     created_at: call.created_at, body: 'Inline review' }];
@@ -2066,7 +2079,7 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   await assert.rejects(shipGate(req), /bot reply not seen/);
   assert.equal(comments.length, 4);
   const realNow = Date.now;
-  t.mock.method(Date, 'now', () => realNow() + 31 * 60_000);
+  t.mock.method(Date, 'now', () => realNow() + GREPTILE_WINDOW_MS + 60_000);
   // Recreate the earlier call with an earlier response to preserve ordering in the expired retry.
   comments[1].created_at = new Date(Date.parse(firstCleanAt) + 9 * 60_000).toISOString();
   current.inlineComments[0].created_at = comments[1].created_at;
@@ -2162,20 +2175,21 @@ for (const edit of ['deleted', 'edited']) test(`MONO-791: accepted call is not r
 });
 
 test('MONO-791: an expired deleted call keeps its idle time and permits a manual retry for a new risk', async t => {
+  const { GREPTILE_WINDOW_MS } = await import('./greptile-ship.mjs');
   const { shipGate, req, current, comments, decide, moveTo } =
-    await greptileShipFixture(t, new Date(Date.now() - 31 * 60_000).toISOString());
+    await greptileShipFixture(t, new Date(Date.now() - GREPTILE_WINDOW_MS - 60_000).toISOString());
   current.isDraft = false;
   current.mergeStateStatus = 'CLEAN';
   await decide(null, null, true);
   await assert.rejects(shipGate(req), /call awaiting read-back/);
   comments.pop();
-  assert.match(await shipGate({ ...req, watch: true }), /Бот: молчал.*Вызовов Greptile: 1.*Простой Greptile: 70 мин/);
+  assert.match(await shipGate({ ...req, watch: true }), /Бот: молчал.*Вызовов Greptile: 1.*Простой Greptile: 45 мин/);
   moveTo('b'.repeat(40), 'manual.json');
   await decide('call', 'Риск двойного списания');
   await assert.rejects(decide(null, null, true), /already recorded/);
   await assert.rejects(shipGate(req), /call awaiting read-back/);
   assert.match(comments.at(-1).body, /@greptileai review b{40}.*\n\nПричина: Риск двойного списания/);
-  assert.match(await shipGate({ ...req, watch: true }), /Бот: молчал.*Вызовов Greptile: 2.*Простой Greptile: 70 мин/);
+  assert.match(await shipGate({ ...req, watch: true }), /Бот: молчал.*Вызовов Greptile: 2.*Простой Greptile: 45 мин/);
 });
 
 test("Mono review accepts only the validate workflow for this head and unchanged validation files", async t => {
@@ -2401,14 +2415,17 @@ console.log(JSON.stringify({ workflow_runs: [run] }));
   assert.ok(macStart < Math.max(ciEv.end, revEv.end),
     `Mac tests (${macStart}-${macEnd}) must start before CI (${ciEv.end}) and review (${revEv.end}) finish`);
 
-  // 4. Missing CI falls back to full verification (scripts/verify.mjs), with no ci/hostArgs on receipt.
+  // 4. Unprompted post-clean commit is frozen; a qualifying owner remark enters CI wait, and missing CI falls back to full verification (scripts/verify.mjs), with no ci/hostArgs on receipt.
   write(path.join(repo, "app.mjs"), "export const v = 4;\n");
   const head4 = commit("v4");
   atomicJson(ghModeFile, { mode: "missing", head: head4, ciDelayMs: 0, reviewDelayMs: 0 });
-  const req4 = makeReq(head4, 1);
+  const req4Frozen = makeReq(head4, 1);
+  await admit(req4Frozen);
+  await assert.rejects(preflightGate({ ...req4Frozen, collect: true }), /clean head .* is final on this contract/);
+  const req4 = { ...makeReq(head4, 2), prRemarks: [{ id: "owner:v4", source: "owner", file: "app.mjs", line: 1, title: "Owner follow-up v4", body: "Adjust v4", urgent: false, head: head3 }] };
   await admit(req4);
   const fallbackLine = await preflightGate({ ...req4, collect: true });
-  assert.match(fallbackLine, /fixes after it confirmed by the full verification on the host, and host verification verified on head/);
+  assert.match(fallbackLine, /review clean \(round 2\) and host verification verified on head/);
   const r4 = JSON.parse(fs.readFileSync(path.join(evidence, `${head4}.json`), "utf8")).receipt;
   assert.equal(r4.verification.host, true);
   assert.equal(r4.verification.exitCode, 0);
@@ -2420,10 +2437,10 @@ console.log(JSON.stringify({ workflow_runs: [run] }));
   write(path.join(repo, "app.mjs"), "export const v = 5;\n");
   const head5 = commit("v5");
   atomicJson(ghModeFile, { mode: "html", head: head5 });
-  const req5 = makeReq(head5, 1);
+  const req5 = { ...makeReq(head5, 1), prRemarks: [{ id: "owner:v5", source: "owner", file: "app.mjs", line: 1, title: "Owner follow-up v5", body: "Adjust v5", urgent: false, head: head4 }] };
   await admit(req5);
   const htmlFallbackLine = await preflightGate({ ...req5, collect: true });
-  assert.match(htmlFallbackLine, /fixes after it confirmed by the full verification on the host, and host verification verified on head/);
+  assert.match(htmlFallbackLine, /review clean \(round 3\) and host verification verified on head/);
   const r5 = JSON.parse(fs.readFileSync(path.join(evidence, `${head5}.json`), "utf8")).receipt;
   assert.equal(r5.verification.host, true);
   assert.equal(r5.verification.exitCode, 0);
@@ -2443,17 +2460,17 @@ console.log(JSON.stringify({ workflow_runs: [run] }));
     logFile: log6, markerFile: marker6, taskChangesFile: path.join(pinsDir, "task-changes.json"),
     changes: [{ number: 1, url: taskChangeUrl, text: taskChangeText, recordedAt: new Date().toISOString() }],
   } });
-  const req6 = makeReq(head6, 1);
+  const req6 = { ...makeReq(head6, 1), prRemarks: [{ id: "owner:v6", source: "owner", file: "app.mjs", line: 1, title: "Owner follow-up v6", body: "Adjust v6", urgent: false, head: head5 }] };
   await admit(req6);
   const changedLine = await preflightGate({ ...req6, collect: true });
-  assert.match(changedLine, /review clean \(round 2\) and CI and macOS verification verified on head/);
+  assert.match(changedLine, /review clean \(round 4\) and CI and macOS verification verified on head/);
   const r6 = JSON.parse(fs.readFileSync(path.join(evidence, `${head6}.json`), "utf8")).receipt;
   assert.equal(r6.review.spent, true);
   assert.equal(r6.review.taskChanges?.length, 1);
   assert.equal(r6.review.taskChanges[0].url, taskChangeUrl);
   // Confirming collect:false must accept the receipt because it was bound to the contract current at write time.
   const confirmed = await preflightGate({ ...req6, collect: false });
-  assert.match(confirmed, /review clean \(round 2\) and CI and macOS verification verified on head/);
+  assert.match(confirmed, /review clean \(round 4\) and CI and macOS verification verified on head/);
 });
 
 test("preflight refuses before writing a passing receipt when a task change arrives mid-review", async t => {
@@ -2704,11 +2721,15 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
   assert.match(r2.checked.stdout, /successor candidates: must-file P2 input\.mjs:1 P2 edge case on one/);
   assert.equal(r2.receipt.review.record.findings.some(finding => finding.source === 'ci' || /^ci /.test(finding.anchor ?? '')), false, 'stale green CI finding was dropped');
 
-  // Dangerous finding (security) on head3 still forces another round past round 2.
+  // Unprompted new commit after clean-with-successors is frozen; a qualifying reason (e.g. owner/urgent remark) opens round 3,
+  // where a dangerous finding (security) still forces another round past round 2.
   const head3 = commit('export const three = 3;\n', 'third edit');
   const secFinding = reviewFinding('input.mjs', { anchor: 'three', title: 'Missing auth check', weight: 'P1', danger: true });
   setReview(bin, { findings: [secFinding], verdict: reviewVerdict({ outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'security', dangerReason: 'allows bypass', closed: false }) });
-  const r3 = runPreflight(2, a2, head3, 1);
+  const r3Frozen = runPreflight(2, a2, head3, 1);
+  assert.equal(r3Frozen.collected.status, 1, r3Frozen.collected.stdout + r3Frozen.collected.stderr);
+  assert.match(r3Frozen.collected.stdout, /clean head .* is final on this contract/);
+  const r3 = runPreflight(2, a2, head3, 2, { prRemarks: [{ id: 'owner:auth', source: 'owner', file: 'input.mjs', line: 1, title: 'Check auth', body: 'Verify auth check', urgent: false, head: head2 }] });
   assert.equal(r3.collected.status, 1, r3.collected.stdout + r3.collected.stderr);
   assert.match(r3.collected.stdout, /gate preflight: fail: warning: review has not converged after 2 rounds; review not-converged \(round 3 \(advisory threshold 2\)\)/);
   assert.match(r3.collected.stdout, /Missing auth check/);
@@ -2725,4 +2746,161 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
   assert.match(rFresh.collected.stdout, /gate preflight: fail: review not-converged \(round 1 of 2\)/);
   assert.equal(rFresh.receipt.review.round, 1, 'rewritten branch starts at round 1');
   assert.deepEqual(reviewCalls(bin).slice(callsBefore), ['reviewer', 'reviewer', 'checker'], 'first full read of rewritten branch runs both all-defects and ordinary passes');
+});
+
+test('Greptile-silent head ships after 5 minutes using a fake clock while urgent remarks still require a reviewed fix', async t => {
+  const { GREPTILE_WINDOW_MS } = await import('./greptile-ship.mjs');
+  assert.equal(GREPTILE_WINDOW_MS, 5 * 60_000);
+  const start = Date.parse('2026-12-20T00:00:00.000Z');
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  const { shipGate, req, current, comments, decide } = await greptileShipFixture(t, new Date(start).toISOString());
+  current.isDraft = false;
+  current.mergeStateStatus = 'CLEAN';
+  await decide(null, null, true);
+  await assert.rejects(shipGate(req), /call awaiting read-back/);
+  // 1 ms before 5 minutes: still waiting for Greptile.
+  now = start + 5 * 60_000 - 1;
+  await assert.rejects(shipGate(req), /bot reply not seen/);
+  // At 5 minutes: Greptile becomes advisory (молчал) and Ship proceeds after quietSec.
+  now = start + 5 * 60_000;
+  await assert.rejects(shipGate(req), /quiet period pending/);
+  now = start + 5 * 60_000 + 10;
+  assert.match(await shipGate(req), /Бот: молчал.*Вызовов Greptile: 1.*Простой Greptile: 45 мин/);
+  // Urgent Greptile remark arriving before green Ship still forces a verified fix.
+  const urgent = { user: { login: 'greptile-apps[bot]' }, id: 'P1-late', body: 'P1: data loss', updatedAt: new Date(start + 60_000).toISOString() };
+  assert.throws(() => evaluateShip({ ...sample(), botComments: [urgent] },
+    { ...judgment(), botRemarks: [{ id: urgent.id, commentDigest: botRemarkDigest(urgent), outcome: 'deferred', evidence: 'successor' }] },
+    { shipBotMode: 'on-demand', botOutcome: 'молчал' }, () => false), /urgent Greptile remark/);
+});
+
+test('MONO-931 replay: clean is final for its head; only dangerous findings, red CI, or owner remarks open another round', async t => {
+  const { postCleanReason, postCleanFreeze } = await import('./gate.mjs');
+  const { atomicJson } = await import('./runtime.mjs');
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-931-freeze-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'orchestrator'),
+    evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
+  for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
+  const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
+  git('init', '-q', '-b', 'mono/mono-931');
+  git('add', '.gitignore');
+  git(...author, 'commit', '-q', '-m', 'base');
+  git('branch', 'review-base');
+  fs.mkdirSync(path.join(skills, 'references'), { recursive: true });
+  fs.copyFileSync('references/model-policy.md', path.join(skills, 'references/model-policy.md'));
+  installReviewClis(bin);
+  const ps = path.join(bin, 'ps');
+  fs.writeFileSync(ps, '#!/bin/sh\nif [ "$1" = -p ]; then echo fixture-start; else exec /bin/ps "$@"; fi\n', { mode: 0o700 });
+
+  const issue = 'MONO-931', pinsFile = path.join(root, `dispatch/${issue}-a1/pins.json`);
+  fs.mkdirSync(path.join(path.dirname(pinsFile), 'snapshot'), { recursive: true });
+  fs.writeFileSync(path.join(path.dirname(pinsFile), `snapshot/issue-${issue}.md`), '# MONO-931\n\nVerify brief read before approval.\n');
+  const pins = {
+    product: 'mono-agent-workflow', root, worktree: repo, skillsRoot: skills, baseRef: 'review-base',
+    evidenceRoot: evidence, risk: 'standard', critical: null, shipBotMode: 'on-demand', shipBotChecks: [],
+    verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] }, workerWritableRoots: [repo],
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, 'workers.json'), {
+    [issue]: { issue, attempt: 1, stage: 'mono-deliver', worktree: repo, packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 6, pins: binding, pinsVersion: 0 },
+  });
+
+  const reqFile = path.join(scratch, 'request.json');
+  const call = value => { atomicJson(reqFile, value); return spawnSync(process.execPath, ['scripts/gate.mjs', 'preflight', '--request', reqFile], { env, encoding: 'utf8' }); };
+  const commit = text => { fs.appendFileSync(path.join(repo, 'input.mjs'), text); git('add', 'input.mjs'); git(...author, 'commit', '-q', '-m', text.trim()); return git('rev-parse', 'HEAD'); };
+  const at = (tip, n = 1, prRemarks = undefined) => ({
+    ...pins, head: tip, collect: false, collectionId: `preflight-collect:${tip}:${n}`, pins: binding,
+    workerVerification: { head: tip, exitCode: 0 }, ...(prRemarks ? { prRemarks } : {}),
+  });
+  const runRound = (req, expectedCollect) => {
+    const pending = call(req);
+    assert.equal(pending.status, 2, pending.stdout + pending.stderr);
+    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+    admitRound(root, issue, 1, req);
+    const col = call({ ...req, collect: true });
+    assert.equal(col.status, expectedCollect, col.stdout + col.stderr);
+    const ver = call(req);
+    assert.equal(ver.status, expectedCollect, ver.stdout + ver.stderr);
+    return JSON.parse(fs.readFileSync(path.join(evidence, `${req.head}.json`), 'utf8')).receipt;
+  };
+
+  // Round 1 reaches clean-with-successors (P2 only).
+  const h1 = commit('export const checkBrief = () => true;\n');
+  setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'checkBrief', title: 'P2 indented code comparison', weight: 'P2' })] });
+  const r1 = runRound(at(h1), 0);
+  assert.equal(r1.review.outcome, 'clean-with-successors');
+
+  // Round 2: red CI + urgent Greptile P1 remark (allowed after clean); closes urgent Greptile, leaves CI open.
+  const h2 = commit('export const fixUrgent = () => true;\n');
+  const ciRemark = { id: 'ci:CodeQL', source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: CodeQL', body: 'CodeQL: FAILURE', urgent: false, head: h1 };
+  const urgentBot = { id: 'PRRT_kwDOSf2ZUM7FaOZJ', source: 'bot', file: 'input.mjs', line: 1, title: '**Valid replies block approval**', body: 'P1: Valid replies block approval', urgent: true, head: h1 };
+  const p2Bot = { id: 'PRRT_kwDOSf2ZUM7FaOZO', source: 'bot', file: 'input.mjs', line: 1, title: '**Helper changes skip stage checks**', body: 'P2: Helper changes skip stage checks', urgent: false, head: h1 };
+  const carried = [ciRemark, urgentBot, p2Bot];
+  setReview(bin, {
+    findings: [reviewFinding('(pr)', { class: 'pr-remark', anchor: 'ci ci:CodeQL', title: 'CI check failed: CodeQL', weight: 'P2', danger: false })],
+    verdict: reviewVerdict({ outcome: 'rejected', closed: true }),
+  });
+  const r2 = runRound(at(h2, 1, carried), 1);
+  assert.equal(r2.review.outcome, 'not-converged');
+
+  // Round 3: closes red CI -> clean-with-successors (both CodeQL and urgent Greptile closed on clean head).
+  const h3 = commit('export const fixCodeQL = () => true;\n');
+  setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'fixCodeQL', title: 'P2 quoted code nit', weight: 'P2' })], verdict: reviewVerdict({ outcome: 'rejected', closed: true }) });
+  const r3 = runRound(at(h3, 1, carried), 0);
+  assert.equal(r3.review.outcome, 'clean-with-successors');
+
+  // Re-running preflight on the same clean head with an extra non-urgent P2 bot remark is refused (clean is final for its head).
+  const p2Extra = { id: 'PRRC_p2_nit', source: 'bot', file: 'input.mjs', line: 1, title: 'P2 style nit', body: 'P2: style nit', urgent: false, head: h3 };
+  const callsBeforeFreeze = reviewCalls(bin).length;
+  const sameHeadNit = call(at(h3, 2, [...carried, p2Extra]));
+  assert.equal(sameHeadNit.status, 1, 'same clean head refuses non-qualifying remark rerun');
+  assert.match(sameHeadNit.stdout, /clean head .* is final on this contract/);
+
+  // Post-clean nitpick commits carrying already-closed prRemarks + new P2 bot remarks STOP immediately (0 rounds, 0 LLM calls).
+  for (const label of ['nit1', 'nit2', 'nit3']) {
+    const hNit = commit(`export const ${label} = 1;\n`);
+    const refused = call(at(hNit, 1, [...carried, p2Extra]));
+    assert.equal(refused.status, 1, `${label} must stop after clean`);
+    assert.match(refused.stdout, /clean head .* is final on this contract; only a dangerous finding \(data, security\), a red CI check, or an owner remark may open another review round; record anything else as a successor issue note/);
+    // Direct collect:true must also refuse without spending a review round.
+    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+    admitRound(root, issue, 1, at(hNit, 1, [...carried, p2Extra]));
+    const colRefused = call({ ...at(hNit, 1, [...carried, p2Extra]), collect: true });
+    assert.equal(colRefused.status, 1, `${label} collect:true must refuse`);
+    assert.match(colRefused.stdout, /clean head .* is final on this contract/);
+  }
+  assert.equal(reviewCalls(bin).length, callsBeforeFreeze, 'post-clean nitpicks spend zero LLM calls');
+
+  // Dangerous finding (security) after clean STILL forces a round, and an open security finding forces the follow-up round.
+  const hSec1 = commit('export const fixSec1 = () => true;\n');
+  const secRemark = { id: 'PRRT_sec_1', source: 'bot', file: 'input.mjs', line: 1, title: 'P1 security: auth bypass', body: 'P1: security bypass', urgent: true, head: h3 };
+  setReview(bin, {
+    findings: [reviewFinding('input.mjs', { anchor: 'fixSec1', title: 'Auth bypass still open', weight: 'P1', danger: true })],
+    verdict: reviewVerdict({ outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'security', dangerReason: 'Allows unauthorized access.', closed: false }),
+  });
+  const rSec1 = runRound(at(hSec1, 1, [secRemark]), 1);
+  assert.equal(rSec1.review.outcome, 'not-converged');
+  const hSec2 = commit('export const fixSec2 = () => true;\n');
+  setReview(bin, { findings: [], verdict: reviewVerdict({ outcome: 'rejected', closed: true }) });
+  const rSec2 = runRound(at(hSec2), 0);
+  assert.equal(rSec2.review.outcome, 'clean');
+
+  // Owner remark after clean ALSO forces a round.
+  const hOwner = commit('export const fixOwner = () => true;\n');
+  const ownerRemark = { id: 'IC_owner_1', source: 'owner', file: 'input.mjs', line: 1, title: 'Owner instruction', body: 'Adjust error text', urgent: false, head: hSec2 };
+  const rOwner = runRound(at(hOwner, 1, [ownerRemark]), 0);
+  assert.equal(rOwner.review.outcome, 'clean');
+
+  // Pure helper checks: data danger finding and red CI open rounds; clean base change clears freeze.
+  const baseSha = r1.base, contractDigest = r1.review.contractDigest;
+  assert.equal(postCleanReason({ receipts: [r1], base: baseSha, contractDigest, record: { findings: [{ status: 'confirmed', dangerCase: 'data' }] } }).reason, 'dangerous-finding');
+  assert.equal(postCleanReason({ receipts: [r1], base: baseSha, contractDigest, prRemarks: [{ id: 'ci:validate', source: 'ci', file: '(pr)', line: 1, title: 'CI failed', body: 'validate: FAILURE', urgent: false, head: h1 }] }).reason, 'red-ci');
+  assert.equal(postCleanFreeze({ receipts: [r1], head: 'f'.repeat(40), base: 'e'.repeat(40), contractDigest }), null, 'a moved base is not frozen by an older base');
 });
