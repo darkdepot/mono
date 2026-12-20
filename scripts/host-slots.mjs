@@ -104,15 +104,17 @@ function reclaim(file, beforeReclaim) {
     beforeReclaim?.();
     // Claim files are immutable. Serialize cleaners on the inode we read,
     // keeping it open so it cannot be recycled under a replacement.
+    let failure;
     try {
       if (!tryDescriptorLock(fd, { exclusive: true, label: 'host slot cleanup' })) return;
     } catch (error) {
-      // No safe cleanup here. Other slots can still be claimed normally.
-      return { error };
+      // A failure on an obsolete file says nothing about the current owner.
+      failure = error;
     }
     const seen = fs.fstatSync(fd, { bigint: true });
     const current = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
     if (current?.ino !== seen.ino || current.dev !== seen.dev) return;
+    if (failure) return { error: failure };
     fs.unlinkSync(file);
     return { removed: true };
   } finally { fs.closeSync(fd); }

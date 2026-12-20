@@ -190,3 +190,20 @@ test('a missing lock helper leaves the stale file intact and allows a free secon
     assert.equal(fs.readFileSync(file, 'utf8'), 'stale');
   } finally { process.env.PATH = saved; }
 });
+
+test('a missing lock helper cannot fail a wait on a replaced slot', async t => {
+  const dir = scratch(t), file = path.join(dir, 'slot-1'), saved = process.env.PATH;
+  fs.writeFileSync(file, 'stale');
+  const options = { dir, count: 1, pollMs: 5, signal: AbortSignal.timeout(3000) };
+  let winner, waiting;
+  try {
+    waiting = acquireHostSlot({ ...options, beforeReclaim() {
+      winner = acquireHostSlot({ ...options, label: 'winner' });
+      process.env.PATH = dir;
+    } });
+  } finally { process.env.PATH = saved; }
+  const first = await winner;
+  try { assert.equal(await pending(waiting, 50), 'pending'); }
+  finally { first.release(); }
+  (await waiting).release();
+});

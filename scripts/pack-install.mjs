@@ -746,9 +746,16 @@ export async function installPack(input, overrides = {}) {
       delete progress.outcome;
       progress.pauseControl = saved; progress.pauseActive = true; persist();
       atomicJson(control, { ...saved, halt: true }); paused = true;
-      const apply = (place, desired) => {
+      let completed = false, admissionRefused = false;
+      const apply = (place, desired, firstReplacement) => {
         if (rolesOnly) throw new Error('Workbench: plugin changed during role preparation');
         const { verified: pinOnly, actual } = inspect(place, desired, options, false);
+        if (firstReplacement && place.kind === 'codex') {
+          // Earlier profiles may have taken time. A changed proof stops
+          // before either installation or rollback can overwrite this copy.
+          try { previousState({ ...place, entries: installedEntries(place, options.env, options.wave) }); }
+          catch (error) { admissionRefused = true; throw error; }
+        }
         const intent = { place: place.place, action: pinOnly ? 'pin' : progress.phase, tag: desired.tag, at: new Date().toISOString() };
         progress.intents.push(intent); persist();
         try {
@@ -790,7 +797,7 @@ export async function installPack(input, overrides = {}) {
             if (!desired && wb && rollback) continue;
             if (!desired) throw new Error(`no previous release to restore at ${place.place}`);
             for (let attempt = 0; !item.inspected.verified && attempt < 2; attempt++) {
-              const intent = apply(place, desired);
+              const intent = apply(place, desired, !rollback && attempt === 0);
               item.inspected = observe(place, desired);
               intent.result = item.inspected; persist();
             }
@@ -821,7 +828,6 @@ export async function installPack(input, overrides = {}) {
         const desired = rollback ? rollbackRelease(place) : expected;
         await watchers(place.folders[0], desired);
       }
-      let completed = false, admissionRefused = false;
       try {
         if (progress.phase !== 'rollback' && options.wave && !closedWave && (await host.verifyDrain(drainArgs, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain verify refused installation');
         if (progress.phase !== 'rollback') {
@@ -834,7 +840,7 @@ export async function installPack(input, overrides = {}) {
                 throw new Error('Workbench: product changed during installation');
               // Neither the saved rollback plan nor a pre-drain snapshot
               // proves the copies that we are about to replace.
-              if (wb) for (const place of current) if (place.kind === 'codex') previousState(place);
+              for (const place of current) if (place.kind === 'codex') previousState(place);
               admitted = true;
               // Synchronous replacements hold Deploy's QA and settings locks
               // until the final place has been verified.
@@ -850,7 +856,7 @@ export async function installPack(input, overrides = {}) {
             if (wb) result.workbench = withInstallerSettings(options, installLock, verifyWorkbench);
           }
           catch (error) {
-            if (!admitted) { admissionRefused = true; throw error; }
+            if (!admitted || admissionRefused) { admissionRefused = true; throw error; }
             if (error.waiting) throw error;
             progress.phase = 'rollback'; progress.reason = error.message; persist();
           }
@@ -926,9 +932,11 @@ export async function installPack(input, overrides = {}) {
       catch (cause) { restoreError = cause.message; }
     }
     if (expected) result.places = places.map(place => {
-      const observed = inspect(place, expected, options), previous = result.places.find(row => row.place === place.place);
+      const previous = result.places.find(row => row.place === place.place);
+      const observed = inspect(place, releases.get('v' + previous?.expected) ?? expected, options);
       return previous ? { ...previous, actual: observed.actual, folders: observed.folders,
-        verified: previous.verified && previous.expected === observed.actual } : observed;
+        ...(!observed.verified && { error: observed.error }),
+        verified: previous.verified && observed.verified && previous.expected === observed.actual } : observed;
     });
     if (error.waiting) result.holders.push({ product: null, issue: null, ...(error.pid ? { pid: error.pid } : {}), state: 'unknown', reason: error.message });
     return { ...result, code: error.waiting ? 2 : 1, outcome: error.waiting ? 'waiting' : 'stopped', reason: error.message, ...(restoreError ? { restoreError } : {}) };
