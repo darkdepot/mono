@@ -2807,7 +2807,10 @@ identifiers. Reread the new issue before writing again or finishing.
 The tester must reread comments and issue resources even for a pass
 without video. The orchestrator must independently read both after the
 tester's final reply in the same turn. Earlier observations can prevent
-a duplicate write but cannot confirm publication.
+a duplicate write but cannot confirm publication. When Claude Code persists a
+large `list_comments` response to a file instead of inline JSON, Workbench does
+not permanently block the helper or parent; it rejects writes and read-back
+until comments are reread from the first page in smaller `limit` pages.
 In Workbench both forms of QA report require a successful SubagentHandback
 receipt before publication. A pause needs a separate continuation.
 

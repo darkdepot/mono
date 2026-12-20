@@ -1,9 +1,9 @@
 // Native Claude evidence. Only assistant tool_use and its matching user
 // tool_result can change state. Never search in prompts or returned prose.
 import { localHistory } from './workbench-products.mjs';
-import { wbName } from './workbench-host.mjs';
+import { diagnostic, wbName } from './workbench-host.mjs';
 import { isDeepStrictEqual } from 'node:util';
-import { commentPages, failedResponse, isWrite, linearScope, listedResources, sameAsset, uuid } from './workbench-linear.mjs';
+import { commentPages, failedResponse, isWrite, linearScope, listedResources, PERSISTED_COMMENTS_REASON, sameAsset, uuid } from './workbench-linear.mjs';
 
 export const need = (ok, reason) => { if (!ok) throw new Error(reason); };
 const linear = 'mcp__linear__';
@@ -23,6 +23,18 @@ const resultText = value => {
   if (Array.isArray(value) && value.length === 1 && value[0].type === 'text') return value[0].text;
   throw new Error('неоднозначный ответ Linear');
 };
+
+// Claude Code replaces large tool results (>~50 KB) with a short preview
+// wrapped in <persisted-output> pointing to a local file. Never read or
+// trust that file from the hook; treat it as an unparsed page requiring
+// smaller list_comments pages via limit.
+export function persistedOutput(event) {
+  if (!event || event.is_error) return false;
+  let text;
+  try { text = resultText(event.content); } catch { return false; }
+  const trimmed = text.trim();
+  return trimmed.startsWith('<persisted-output>') && trimmed.endsWith('</persisted-output>');
+}
 
 // Native tool results can be plain text. Do not treat an explicit
 // delivery refusal in a structured receipt as a successful handback.
@@ -289,15 +301,41 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
   const scope = linked && linearScope(bundle.binding, target, id, launch, publicationBody);
   let put, prepared, transfer, uploaded = false;
   const ready = () => !linked || scope.ready();
-  const searches = new Map(), transfers = new Set(), failedReads = new Set();
+  const searches = new Map(), transfers = new Set(), failedReads = new Set(), skippedBlocked = new Set();
   const pending = new Map(), uncertain = new Map(), earlier = new Map(), writes = new Map();
+  const outcome = new Map();
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i];
+    if (event.type === 'tool_result' && event.tool_use_id) outcome.set(event.tool_use_id, { event, index: i });
+  }
+  const hookDiagnostic = id === 'qa' && bundle?.product && role?.name
+    ? diagnostic(role.name, new Error(PERSISTED_COMMENTS_REASON), bundle.product).message
+    : null;
+  const blockedCursorCall = (call, index) => {
+    const entry = outcome.get(call.id);
+    return !!entry && entry.event.is_error === true && entry.index > index &&
+      !events.slice(index + 1, entry.index).some(e => e.type === 'instruction');
+  };
+  const blockedPersistedWrite = (call, index) => {
+    if (!hookDiagnostic || !blockedCursorCall(call, index)) return false;
+    let text;
+    try { text = resultText(outcome.get(call.id).event.content); } catch { return false; }
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') return false;
+    } catch { /* plain text */ }
+    return trimmed === hookDiagnostic || trimmed.endsWith(': ' + hookDiagnostic) || trimmed.endsWith('\n' + hookDiagnostic);
+  };
   const recovery = call => {
     const op = call.name.slice(linear.length);
     return id === 'qa' && ['save_comment', 'create_attachment_from_upload'].includes(op);
   };
   let firstRead = linked && !parent && id !== 'qa', loaded;
   let started = !parent, used = false, turn = 0;
-  for (const event of events) {
+  for (let index = 0; index < events.length; index++) {
+    const event = events[index];
     // The hook also sees reads completed since the latest instruction.
     // Never apply them retroactively to the preceding turn.
     if (linked && !complete && event === events.at(-1)) {
@@ -318,6 +356,7 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       continue;
     }
     if (event.type === 'tool_result') {
+      if (skippedBlocked.delete(event.tool_use_id)) continue;
       if (searches.has(event.tool_use_id)) {
         need(!event.is_error, 'нет загрузки инструмента: отказ ToolSearch при загрузке схемы Linear');
         const query = searches.get(event.tool_use_id);
@@ -348,6 +387,7 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       const op = call.name.slice(linear.length);
       let data;
       try { data = JSON.parse(resultText(event.content)); } catch { /* handle unreadable results below */ }
+      const persisted = data === undefined && persistedOutput(event);
       // Never swallow a contradictory parent or asset as a retryable error.
       if (recovery(call)) {
         scope.destination(op, call.input, data);
@@ -360,8 +400,12 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
           continue;
         }
         if (id === 'qa' && ready() && ['get_issue', 'list_comments'].includes(op)) {
-          scope.invalidateRead(op);
-          failedReads.add(op);
+          scope.invalidateRead(op, persisted, Object.hasOwn(call.input ?? {}, 'cursor'));
+          if (!persisted || op !== 'list_comments') failedReads.add(op);
+          continue;
+        }
+        if (op === 'list_comments' && persisted && (ready() || (parent && call.reference))) {
+          if (parent) scope.outside(op, call.input, null);
           continue;
         }
         if (parent && (call.reference || ready()) && ['get_project', 'get_issue', 'get_document', 'get_team'].includes(op)) {
@@ -435,8 +479,19 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
         'нет результата предыдущего вызова. Перечитайте состояние без повтора');
       const reference = !(parent && event.id === read) && scope.reference(op, input);
       need(!reference || bundle?.mode !== 'probe', 'другая цель приватной пробы');
+      // A failed read-only stale-cursor list_comments (including during
+      // reconciliation) or an exact PreToolUse hook block for persisted
+      // comments can be skipped in append-only replay. Other write errors
+      // (such as timeouts) are never excused.
+      if (id === 'qa' && !reference && !pending.size &&
+          ((blockedCursorCall(event, index) && scope.canExcuseBlockedCursor(op, input)) ||
+           (!uncertain.size && blockedPersistedWrite(event, index) &&
+            (op !== 'create_attachment_from_upload' || uploaded) && scope.canExcusePersistedWrite(op, input)))) {
+        skippedBlocked.add(event.id);
+        continue;
+      }
       if (!reference) scope.check(op, input);
-      if (id === 'qa' && isWrite(op)) need(scope.pages.complete(), 'сначала прочитайте все страницы комментариев QA');
+      if (id === 'qa' && isWrite(op)) scope.checkComments();
       if (id === 'qa' && op === 'create_attachment_from_upload') {
         need(uploaded, 'нет успешной передачи файла QA через PUT');
         uploaded = false;
@@ -455,6 +510,11 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       // Compare the entire command once, never parse shell syntax.
       if (id === 'qa' && name === 'Bash' && transfers.size) {
         need(put, 'повтор передачи PUT без новой подготовки');
+        if (!pending.size && !uncertain.size && blockedPersistedWrite(event, index) &&
+            input.command === put && !input.run_in_background && scope.canExcusePersistedWrite('Bash', prepared)) {
+          skippedBlocked.add(event.id);
+          continue;
+        }
         scope.checkUpload(prepared.title ?? prepared.filename);
         checkPut(event, prepared);
         need(input.command === put, 'команда PUT не совпадает с подготовленной передачей QA');
@@ -496,12 +556,13 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
     return true;
   }
   function verify(log, parent) {
-    let resources = false, pages = commentPages();
+    let resources = false, pages = commentPages(), persistedComments = false;
     const pending = new Map();
     for (const event of log) {
       if (event.type === 'instruction') {
         pages = commentPages();
         resources = false;
+        persistedComments = false;
         pending.clear();
       }
       if (event.type === 'tool_use' && event.name.startsWith(linear)) {
@@ -515,6 +576,7 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
           if (op === 'create_attachment_from_upload') asset = input.assetUrl;
           pages = commentPages();
           resources = false;
+          persistedComments = false;
           pending.clear();
           continue;
         }
@@ -538,18 +600,26 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
       let data;
       try { data = JSON.parse(resultText(event.content)); } catch { /* no proof */ }
       if (event.is_error || failedResponse(data)) {
-        if (op === 'list_comments') pages = commentPages();
+        if (op === 'list_comments') {
+          pages = commentPages();
+          if (data === undefined && persistedOutput(event)) persistedComments = true;
+          else if (!Object.hasOwn(input ?? {}, 'cursor')) persistedComments = false;
+        }
         continue;
       }
       if (op === 'list_comments') {
         pages.append(input, data);
+        persistedComments = false;
         need(data.comments.every(item => item.id !== commentId || item.parentId == null), 'у отчёта QA другой родитель');
       } else resources = matchesResources(data);
     }
     const reports = [...pages.items.values()].filter(value => value.includes(launch.id));
+    const suffix = !pages.complete() && persistedComments
+      ? ': ответ list_comments сохранён в файл и не разобран, перечитайте с первой страницы меньшими страницами через limit'
+      : '';
     need(!pending.size && pages.complete() && reports.length === 1 && pages.items.get(commentId) === body && resources,
-      parent ? 'нужно независимое чтение комментариев и ресурсов QA после завершения' :
-        'нет однозначного обратного чтения публикации QA');
+      (parent ? 'нужно независимое чтение комментариев и ресурсов QA после завершения' :
+        'нет однозначного обратного чтения публикации QA') + suffix);
   }
   verify(events, false);
   verify(independent, true);
