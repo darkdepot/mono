@@ -55,7 +55,11 @@ For [execution Issues](lifecycle.md#задачи-этапов), installed comman
 --config FILE --snapshot DIR`. Optional risk/critical, profile, handshake and
 role/reason pin the attempt. --moves JSON, --open-decisions N, --verification JSON
 or `orchestration.dispatch` defaults are required; defaults also cover product,
-evidenceRoot, budget. --gates JSON overrides
+evidenceRoot, budget. When `orchestration.dispatch.verification` is set, worker
+dispatch without `--verification` uses it as default; passing an explicit
+`--verification` that differs from `orchestration.dispatch.verification` prints
+a warning, and release verification (`scripts/pack-release.mjs`) always uses
+only `orchestration.dispatch.verification` from the released commit. --gates JSON overrides
 the four startup gates (issue-only adds delivery check). --worker-writable-roots
 JSON adds roots including temp; worktree/Git/mailbox roots are derived.
 --skills-root overrides the installed root for scratch tests.

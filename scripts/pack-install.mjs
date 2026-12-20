@@ -20,6 +20,7 @@ import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths } from './workbench-install.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
+import { parseGithubRepo, readAndValidateReleaseRecord, readCommitVerificationStatus, releaseVerificationRequired } from './pack-release.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
 const optional = (file, fallback) => fs.existsSync(file) ? readJson(file) : fallback;
@@ -101,9 +102,23 @@ function withInstallerSettings(options, installLock, check) {
   }, SETTINGS_LOCK_OPTIONS);
 }
 
-function withPackAdmission(options, expected, before, inspections, installLock, action) {
+function checkPackReleaseVerification(options, expected, overrides = {}) {
+  const req = releaseVerificationRequired({
+    repo: options.repo, tag: expected.tag, commit: expected.sha,
+    githubRepo: options.githubRepo, gh: overrides.gh, env: options.env, allowLocalWithoutGithub: true,
+  });
+  if (!req.required) return;
+  readAndValidateReleaseRecord({ root: options.root, repo: options.repo, commit: expected.sha, env: options.env });
+  const ghRepo = parseGithubRepo(options.repo, { env: options.env, githubRepo: options.githubRepo });
+  if (!ghRepo) throw new Error('не удалось определить GitHub-репозиторий для проверки статуса выпуска');
+  const status = readCommitVerificationStatus(ghRepo, expected.sha, { gh: overrides.gh, env: options.env });
+  if (!status.ok) throw new Error(`отсутствует зелёный статус mono/release-verification у коммита ${expected.sha} (${expected.tag}): ${status.state ?? 'нет статуса'}`);
+}
+
+function withPackAdmission(options, expected, before, inspections, installLock, action, overrides = {}) {
   const settingsLock = settingsLockFile(options.config);
   const underSettings = check => withInstallerSettings(options, installLock, check);
+  const guardedAction = () => { checkPackReleaseVerification(options, expected, overrides); return action(); };
   const connected = config => qaBeforeMerge(config) && qaRecipeSource(config);
   const record = underSettings(() => {
     const config = readGateConfig(options.config);
@@ -126,7 +141,7 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
         if (testerMode(config, { root: options.root, issue: run.issue, head: run.head }) === 'gate') return run;
       }
     }
-    action();
+    guardedAction();
     return null;
   });
   if (!record) return;
@@ -143,7 +158,7 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
       requireQaPassed({ root: options.root, config, issue: record.issue, head: record.head, shipCertificate: shipCertificateCore(certificate),
         state, legacyPublications: legacyPublicationsAtAdmission(options.root, issues, recipeSource) });
     }
-    return action();
+    return guardedAction();
   }));
 }
 
@@ -650,7 +665,7 @@ async function installMultiPlace(input, overrides = {}) {
           throw new Error('Workbench: watcher config does not match product ' + dir);
       }
       const admit = (action, inspections = result.places, current = before) =>
-        resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action);
+        resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action, overrides);
       if (options.checkAdmission) {
         admit(() => {});
         return { ...result, code: 0, outcome: 'admitted' };
@@ -1286,6 +1301,7 @@ export async function installAntigravity(input, overrides = {}) {
           reason: ownership.reason,
         });
       }
+      checkPackReleaseVerification(options, expected, overrides);
       try {
         checkAgyLogin(bin, place, options.env, options.home, expected);
       } catch (error) {

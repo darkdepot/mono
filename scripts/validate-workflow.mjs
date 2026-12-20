@@ -6820,6 +6820,8 @@ const MACHINE_TOKENS = new Set([
   "references/output.md",
   // MONO-422: installer command/flags; installation behavior lives in its CLI fixtures.
   "scripts/pack-install.mjs", "scripts/pack-install.test.mjs", "--tag", "--profile", "--remove-place", "--watcher-config", "--breaking", "--wave",
+  // MONO-881: pack release verification setting, script, status context and record path.
+  "releaseVerification", "\"releaseVerification\": false", "scripts/pack-release.mjs", "scripts/pack-release.test.mjs", "mono/release-verification", "landing/release-verification/<tree>.json",
   ...Object.values(ISSUE_STEP_INPUTS).flat(),
   ...Object.values(ISSUE_STEP_COMMANDS).flat(),
   ...Object.entries(ISSUE_DECISION_STEPS).flatMap(([lane, names]) => names.map(name => `issue-${lane}:${name}`)),
@@ -7437,10 +7439,13 @@ function validateSettingsCheckEntries() {
 }
 // Mode declarations are a machine dictionary, separate from explanatory prose.
 function validateLandingSurface() {
-  for (const token of ["scripts/pack-install.mjs", "--tag", "--profile", "--remove-place", "--watcher-config", "--breaking", "--wave"])
+  for (const token of ["scripts/pack-install.mjs", "--tag", "--profile", "--remove-place", "--watcher-config", "--breaking", "--wave", "scripts/pack-release.mjs", "mono/release-verification", "landing/release-verification/<tree>.json"])
     assertIncludes("references/install.md", token);
   assertIncludes("HANDBOOK.md", "scripts/pack-install.mjs");
+  assertIncludes("HANDBOOK.md", "scripts/pack-release.mjs");
   assertIncludes("scripts/verify.mjs", "scripts/pack-install.test.mjs");
+  assertIncludes("scripts/verify.mjs", "scripts/pack-release.test.mjs");
+  assertIncludes("scripts/settings-defaults.json", "\"releaseVerification\": false");
   for (const file of ["references/worker-contract.md", "skills/implement/SKILL.md", "skills/preflight/SKILL.md", "skills/ship/SKILL.md"]) {
     const target = file.startsWith("references/") ? "landing.md" : "references/landing.md";
     requireMachineToken(target);

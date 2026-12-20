@@ -132,7 +132,8 @@
     "pollSec": 10,
     "stallSec": 120,
     "ackWaitSec": 420,
-    "hostVerification": false
+    "hostVerification": false,
+    "releaseVerification": false
   },
   "tools": [
     { "name": "linear" }, { "name": "context7" }, { "name": "exa" },

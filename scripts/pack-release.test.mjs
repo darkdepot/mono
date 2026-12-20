@@ -1,0 +1,458 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { test } from "./test-fixtures/shard.mjs";
+import { atomicJson, deliveryConfig, readJson } from "./runtime.mjs";
+import { settingsCheck } from "./settings-check.mjs";
+import { openHostRun } from "./review-rounds.mjs";
+import { installAntigravity, installPack } from "./pack-install.mjs";
+import {
+  RELEASE_VERIFICATION_CONTEXT,
+  checkReleaseStatus,
+  compareSemver,
+  parseFailedChecks,
+  publishPackRelease,
+  readAndValidateReleaseRecord,
+  releaseVerificationFile,
+  releaseVerificationRequired,
+  verifyPackRelease,
+} from "./pack-release.mjs";
+
+process.env.MONO_LOGIN_PROBE_BIN ??= new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname;
+
+const GIT_ENV = {
+  GIT_AUTHOR_NAME: "Fixture",
+  GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+  GIT_COMMITTER_NAME: "Fixture",
+  GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+};
+
+function makeRepo(t, { withRemote = true } = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mono-pack-release-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(tmp, "repo");
+  const root = path.join(tmp, "state/mono");
+  const bare = path.join(tmp, "origin.git");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(root, { recursive: true });
+  const env = { ...process.env, ...GIT_ENV, MONO_HOST_SLOTS_DIR: path.join(tmp, "slots") };
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git(repo, "init", "-q", "-b", "main");
+  if (withRemote) {
+    fs.mkdirSync(bare, { recursive: true });
+    git(bare, "init", "--bare", "-q");
+    git(repo, "remote", "add", "origin", bare);
+  }
+  const commitVersion = (version, { releaseVerification = false, verification = null, extraFiles = {}, tag = false } = {}) => {
+    const config = {
+      schemaVersion: 1,
+      projectName: "Mono Fixture",
+      linearTeam: "Mono",
+      languages: { linear: "Russian", repo: "English" },
+      deploy: { targets: [{ kind: "pack" }] },
+      qa: { beforeMerge: false },
+      orchestration: {
+        ...(verification ? { dispatch: { verification } } : {}),
+        delivery: { releaseVerification },
+      },
+    };
+    fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+    atomicJson(path.join(repo, ".agents/mono-workflow.config.json"), config);
+    fs.writeFileSync(path.join(repo, "VERSION"), `${version}\n`);
+    for (const [rel, content] of Object.entries(extraFiles)) {
+      const full = path.join(repo, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    }
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", `release ${version}`);
+    const sha = git(repo, "rev-parse", "HEAD");
+    const tree = git(repo, "rev-parse", "HEAD^{tree}");
+    if (tag) git(repo, "tag", `v${version}`, sha);
+    return { sha, tree, version, tag: `v${version}` };
+  };
+  return { tmp, repo, root, bare, env, git, commitVersion };
+}
+
+function fakeGh({ releases = [], statuses = new Map(), failReleases = false, failStatus = false } = {}) {
+  const calls = [];
+  const gh = (args) => {
+    calls.push(args);
+    const endpoint = args.find(arg => arg.startsWith("repos/"));
+    if (endpoint?.endsWith("/releases")) {
+      if (failReleases) throw new Error("HTTP 500 releases unavailable");
+      return JSON.stringify([releases]);
+    }
+    const statusRead = /^repos\/[^/]+\/[^/]+\/commits\/([a-f0-9]{40})\/status$/.exec(endpoint ?? "");
+    if (statusRead) {
+      if (failStatus) throw new Error("HTTP 500 status unavailable");
+      const list = statuses.get(statusRead[1]) ?? [];
+      return JSON.stringify({ state: list.length ? list[0].state : "pending", statuses: list, total_count: list.length, sha: statusRead[1] });
+    }
+    const statusWrite = /^repos\/[^/]+\/[^/]+\/statuses\/([a-f0-9]{40})$/.exec(endpoint ?? "");
+    if (statusWrite && args.includes("POST")) {
+      const fields = {};
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === "-f" && args[i + 1]) {
+          const idx = args[i + 1].indexOf("=");
+          fields[args[i + 1].slice(0, idx)] = args[i + 1].slice(idx + 1);
+        }
+      }
+      const entry = {
+        id: calls.length,
+        context: fields.context,
+        state: fields.state,
+        description: fields.description,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+      const existing = statuses.get(statusWrite[1]) ?? [];
+      statuses.set(statusWrite[1], [...existing.filter(item => item.context !== entry.context), entry]);
+      return JSON.stringify(entry);
+    }
+    throw new Error(`unexpected gh call: ${args.join(" ")}`);
+  };
+  return { gh, calls, statuses };
+}
+
+test("MONO-881 settings: releaseVerification defaults to false and requires orchestration.dispatch.verification", async t => {
+  assert.equal(deliveryConfig().releaseVerification, false);
+  for (const bad of ["true", 1, {}]) {
+    assert.throws(() => deliveryConfig({ orchestration: { delivery: { releaseVerification: bad } } }), /releaseVerification must be true or false/);
+  }
+  assert.throws(
+    () => deliveryConfig({ orchestration: { delivery: { releaseVerification: true } } }),
+    /releaseVerification requires orchestration\.dispatch\.verification/
+  );
+  assert.equal(
+    deliveryConfig({
+      orchestration: {
+        dispatch: { verification: { command: "node", args: ["scripts/verify.mjs"] } },
+        delivery: { releaseVerification: true },
+      },
+    }).releaseVerification,
+    true
+  );
+
+  const f = makeRepo(t, { withRemote: false });
+  f.commitVersion("1.0.0", { releaseVerification: true, verification: null });
+  const cli = spawnSync(process.execPath, [path.resolve("scripts/project-config.mjs"), "--repo", f.repo, "--check"], { encoding: "utf8" });
+  assert.equal(cli.status, 1);
+  assert.match(cli.stderr, /releaseVerification requires orchestration\.dispatch\.verification/);
+  const checked = await settingsCheck({ repo: f.repo, env: f.env, host: { modelProbes: { probe: async () => ({ ok: true }) }, delivery: () => ({ ok: true }) } });
+  assert.ok(checked.errors.some(line => /releaseVerification requires orchestration\.dispatch\.verification/.test(line)));
+});
+
+test("MONO-881 U3: verify writes green/red records, preserves history, recovers interrupted runs, and refuses tampering", async t => {
+  const f = makeRepo(t, { withRemote: false });
+  const rel = f.commitVersion("1.0.0", {
+    releaseVerification: true,
+    verification: { command: process.execPath, args: ["check.mjs"] },
+    extraFiles: {
+      "check.mjs": "import fs from 'node:fs';\nif (process.env.FORCE_FAIL) { console.log('not ok 1 - macOS test'); process.exit(1); }\nconsole.log('ok 1 - all good');\n",
+    },
+  });
+
+  // First run: red (simulate failure via commit script that fails, then rerun green on same tree? Use file outside? No — clean checkout has committed files, so verify red commit then green commit AND test red->green history on same tree via runHost).
+  const first = await verifyPackRelease({ root: f.root, repo: f.repo, commit: rel.sha, env: f.env });
+  assert.equal(first.ok, true);
+  assert.equal(first.record.tree, rel.tree);
+  assert.equal(first.record.commit, rel.sha);
+  assert.deepEqual(first.record.command, process.execPath);
+  assert.deepEqual(first.record.args, ["check.mjs"]);
+  assert.equal(first.record.result, "green");
+  assert.deepEqual(first.record.failed, []);
+  assert.deepEqual(first.record.history, []);
+  assert.equal(f.git(f.repo, "tag", "-l"), "", "verify never creates a tag");
+
+  // Red run on a second commit, then green retry on the same tree appends to history rather than erasing it.
+  const redRel = f.commitVersion("1.0.1", {
+    releaseVerification: true,
+    verification: { command: process.execPath, args: ["fail.mjs"] },
+    extraFiles: {
+      "fail.mjs": "console.log('not ok 1 - darwin timeout check\\nFAIL suite-alpha'); process.exit(1);\n",
+    },
+  });
+  const redRun = await verifyPackRelease({ root: f.root, repo: f.repo, commit: redRel.sha, env: f.env });
+  assert.equal(redRun.ok, false);
+  assert.equal(redRun.record.result, "red");
+  assert.deepEqual(redRun.record.failed, ["darwin timeout check", "suite-alpha"]);
+  assert.deepEqual(redRun.record.history, []);
+
+  // Re-run on the same tree (simulated flake passing on retry via custom runHost opening real marker).
+  const retry = await verifyPackRelease({
+    root: f.root,
+    repo: f.repo,
+    commit: redRel.sha,
+    env: f.env,
+    runHost: async (expected, _repo, head, evidenceRoot, collectionId, pinsFile, onMarker) => {
+      openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
+      return { command: expected.command, args: expected.args, host: true, head, exitCode: 0 };
+    },
+  });
+  assert.equal(retry.ok, true);
+  assert.equal(retry.record.result, "green");
+  assert.deepEqual(retry.record.failed, []);
+  assert.equal(retry.record.history.length, 1);
+  assert.equal(retry.record.history[0].result, "red");
+  assert.deepEqual(retry.record.history[0].failed, ["darwin timeout check", "suite-alpha"]);
+  assert.equal("history" in retry.record.history[0], false);
+
+  // Interrupted run leaves marker and writes NO record; retry recovers the stale marker and succeeds.
+  const interRel = f.commitVersion("1.0.2", {
+    releaseVerification: true,
+    verification: { command: process.execPath, args: ["check.mjs"] },
+  });
+  await assert.rejects(
+    verifyPackRelease({
+      root: f.root,
+      repo: f.repo,
+      commit: interRel.sha,
+      env: f.env,
+      runHost: async (_expected, _repo, _head, evidenceRoot, collectionId, pinsFile, onMarker) => {
+        openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
+        throw new Error("simulated crash before settleHostRun");
+      },
+    }),
+    /simulated crash/
+  );
+  assert.equal(fs.existsSync(releaseVerificationFile(f.root, interRel.tree)), false, "interrupted run writes no record");
+  const verDir = path.join(fs.realpathSync(f.root), "landing/release-verification/verification");
+  assert.equal(fs.readdirSync(verDir).filter(name => name.endsWith(".running")).length, 1, "marker remains until recovery");
+
+  const recovered = await verifyPackRelease({ root: f.root, repo: f.repo, commit: interRel.sha, env: f.env });
+  assert.equal(recovered.ok, true);
+  assert.equal(fs.readdirSync(verDir).filter(name => name.endsWith(".running")).length, 0, "recovery cleared stale marker");
+
+  // Tampering with release-verification directory during host run is caught by settleHostRun.
+  const tamperRel = f.commitVersion("1.0.3", {
+    releaseVerification: true,
+    verification: { command: process.execPath, args: ["check.mjs"] },
+  });
+  await assert.rejects(
+    verifyPackRelease({
+      root: f.root,
+      repo: f.repo,
+      commit: tamperRel.sha,
+      env: f.env,
+      runHost: async (expected, _repo, head, evidenceRoot, collectionId, pinsFile, onMarker) => {
+        openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
+        atomicJson(path.join(evidenceRoot, `${tamperRel.tree}.json`), { forged: true });
+        return { command: expected.command, args: expected.args, host: true, head, exitCode: 0 };
+      },
+    }),
+    /evidence changed during host verification/
+  );
+  assert.equal(fs.existsSync(releaseVerificationFile(f.root, tamperRel.tree)), false, "forged record quarantined and rejected");
+});
+
+test("MONO-881 U4/AE4: publish, release.yml check-status, previous-release rule, and read errors", async t => {
+  const f = makeRepo(t);
+  const cmd = { command: process.execPath, args: ["check.mjs"] };
+  const okScript = { "check.mjs": "console.log('ok');\n" };
+  const r1 = f.commitVersion("1.0.0", { releaseVerification: true, verification: cmd, extraFiles: okScript });
+
+  // Publish without record -> refused.
+  const stub = fakeGh();
+  assert.throws(
+    () => publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.0.0", commit: r1.sha, githubRepo: "example/mono", gh: stub.gh, env: f.env }),
+    /нет записи проверки выпуска/
+  );
+
+  // Record with another tree -> refused.
+  const wrongTree = "a".repeat(40);
+  atomicJson(releaseVerificationFile(f.root, r1.tree), {
+    tree: wrongTree, commit: r1.sha, command: cmd.command, args: cmd.args, result: "green", failed: [],
+    startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), history: [],
+  });
+  assert.throws(
+    () => publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.0.0", commit: r1.sha, githubRepo: "example/mono", gh: stub.gh, env: f.env }),
+    /дерево записи .* не совпадает/
+  );
+
+  // Record with different command (e.g. CLI override differing from commit config) -> refused.
+  atomicJson(releaseVerificationFile(f.root, r1.tree), {
+    tree: r1.tree, commit: r1.sha, command: "node", args: ["other.mjs"], result: "green", failed: [],
+    startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), history: [],
+  });
+  assert.throws(
+    () => publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.0.0", commit: r1.sha, githubRepo: "example/mono", gh: stub.gh, env: f.env }),
+    /команда записи .* не совпадает/
+  );
+
+  // Red record -> refused.
+  atomicJson(releaseVerificationFile(f.root, r1.tree), {
+    tree: r1.tree, commit: r1.sha, command: cmd.command, args: cmd.args, result: "red", failed: ["suite-x"],
+    startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), history: [],
+  });
+  assert.throws(
+    () => publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.0.0", commit: r1.sha, githubRepo: "example/mono", gh: stub.gh, env: f.env }),
+    /проверка выпуска красная/
+  );
+
+  // Verify legitimately -> publish posts status, reads it back, creates & pushes tag.
+  fs.rmSync(releaseVerificationFile(f.root, r1.tree));
+  await verifyPackRelease({ root: f.root, repo: f.repo, commit: r1.sha, env: f.env });
+  const pub = publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.0.0", commit: r1.sha, githubRepo: "example/mono", gh: stub.gh, env: f.env });
+  assert.equal(pub.ok, true);
+  assert.equal(pub.statusPosted, true);
+  assert.equal(f.git(f.bare, "rev-parse", "refs/tags/v1.0.0^{commit}"), r1.sha);
+
+  // release.yml check-status succeeds with green status, fails if status absent or non-success.
+  const okStatus = checkReleaseStatus({ repo: f.repo, tag: "v1.0.0", githubRepo: "example/mono", gh: stub.gh, env: f.env });
+  assert.equal(okStatus.ok, true);
+  assert.equal(okStatus.skipped, false);
+
+  const emptyGh = fakeGh();
+  assert.throws(
+    () => checkReleaseStatus({ repo: f.repo, tag: "v1.0.0", githubRepo: "example/mono", gh: emptyGh.gh, env: f.env }),
+    /отсутствует зелёный статус mono\/release-verification/
+  );
+
+  // Previous release rule:
+  // v1.0.0 is published (draft: false) with releaseVerification: true.
+  // v1.1.0 turns releaseVerification: false, fails (no release page / draft: true).
+  // v1.2.0 also has releaseVerification: false -> STILL required because v1.1.0 has no release page!
+  const r11 = f.commitVersion("1.1.0", { releaseVerification: false, verification: cmd, tag: true });
+  const r12 = f.commitVersion("1.2.0", { releaseVerification: false, verification: cmd, tag: true });
+  const releases = [
+    { id: 1, tag_name: "v1.0.0", draft: false, prerelease: false, target_commitish: "main" },
+    { id: 2, tag_name: "v1.1.0", draft: true, prerelease: false, target_commitish: "main" },
+  ];
+  const ghPrev = fakeGh({ releases });
+  const req12 = releaseVerificationRequired({ repo: f.repo, tag: "v1.2.0", commit: r12.sha, githubRepo: "example/mono", gh: ghPrev.gh, env: f.env });
+  assert.equal(req12.required, true);
+  assert.equal(req12.previous.tag, "v1.0.0");
+
+  // Hotfix on older line after a newer release:
+  // Suppose v0.9.0 (OFF, published), v1.0.0 (ON, published), v2.0.0 (OFF, published).
+  // Hotfix v0.9.1 (OFF): highest published below v0.9.1 is v0.9.0 (OFF) -> NOT required!
+  // Hotfix v1.0.1 (OFF): highest published below v1.0.1 is v1.0.0 (ON) -> REQUIRED even though v2.0.0 is OFF!
+  const r09 = f.commitVersion("0.9.0", { releaseVerification: false, tag: true });
+  const r091 = f.commitVersion("0.9.1", { releaseVerification: false, tag: true });
+  const r101 = f.commitVersion("1.0.1", { releaseVerification: false, verification: cmd, tag: true });
+  const r20 = f.commitVersion("2.0.0", { releaseVerification: false, tag: true });
+  const hotfixGh = fakeGh({
+    releases: [
+      { id: 10, tag_name: "v0.9.0", draft: false, prerelease: false, target_commitish: "main" },
+      { id: 11, tag_name: "v1.0.0", draft: false, prerelease: false, target_commitish: "main" },
+      { id: 12, tag_name: "v2.0.0", draft: false, prerelease: false, target_commitish: "main" },
+    ],
+  });
+  const req091 = releaseVerificationRequired({ repo: f.repo, tag: "v0.9.1", commit: r091.sha, githubRepo: "example/mono", gh: hotfixGh.gh, env: f.env });
+  assert.equal(req091.required, false);
+  assert.equal(req091.previous.tag, "v0.9.0");
+  const skippedCheck = checkReleaseStatus({ repo: f.repo, tag: "v0.9.1", githubRepo: "example/mono", gh: hotfixGh.gh, env: f.env });
+  assert.equal(skippedCheck.ok, true);
+  assert.equal(skippedCheck.skipped, true);
+
+  const req101 = releaseVerificationRequired({ repo: f.repo, tag: "v1.0.1", commit: r101.sha, githubRepo: "example/mono", gh: hotfixGh.gh, env: f.env });
+  assert.equal(req101.required, true);
+  assert.equal(req101.previous.tag, "v1.0.0");
+
+  // Read errors fail closed.
+  const errReleases = fakeGh({ failReleases: true });
+  assert.throws(
+    () => releaseVerificationRequired({ repo: f.repo, tag: "v0.9.1", commit: r091.sha, githubRepo: "example/mono", gh: errReleases.gh, env: f.env }),
+    /не удалось прочитать список выпусков/
+  );
+  const errStatus = fakeGh({ releases, failStatus: true });
+  assert.throws(
+    () => checkReleaseStatus({ repo: f.repo, tag: "v1.0.0", githubRepo: "example/mono", gh: errStatus.gh, env: f.env }),
+    /не удалось прочитать статус/
+  );
+  // Keep unused variables referenced cleanly.
+  assert.ok(r09.sha && r11.sha && r20.sha);
+});
+
+test("MONO-881 pack-install admission enforces releaseVerification record + status outside testerMode and allows rollback", async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mono-pack-rel-install-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const home = path.join(tmp, "home"), repo = path.join(tmp, "repo"), root = path.join(tmp, "products/mono"), bin = path.join(tmp, "bin");
+  for (const dir of [home, repo, root, bin]) fs.mkdirSync(dir, { recursive: true });
+  const env = { ...process.env, ...GIT_ENV, HOME: home, CLAUDE_CONFIG_DIR: "", CODEX_HOME: path.join(home, ".codex"), GH_REPO: "example/mono", PATH: `${bin}:${process.env.PATH}` };
+  const git = (...args) => execFileSync("git", args, { cwd: repo, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git("init", "-q", "-b", "main");
+  fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+  fs.mkdirSync(path.join(repo, "skills/ship"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "skills/ship/SKILL.md"), "# Ship\n");
+  const cmd = { command: process.execPath, args: ["-e", "process.exit(0)"] };
+
+  // v1.0.0 without releaseVerification
+  atomicJson(path.join(repo, ".agents/mono-workflow.config.json"), {
+    schemaVersion: 1, projectName: "Mono", linearTeam: "Mono", languages: { linear: "Russian", repo: "English" },
+    qa: { beforeMerge: false }, orchestration: { delivery: { releaseVerification: false } },
+  });
+  fs.writeFileSync(path.join(repo, "VERSION"), "1.0.0\n");
+  git("add", "."); git("commit", "-qm", "v1.0.0"); git("tag", "v1.0.0");
+
+  // v1.1.0 with releaseVerification: true and qa.beforeMerge: false (testerMode off)
+  atomicJson(path.join(repo, ".agents/mono-workflow.config.json"), {
+    schemaVersion: 1, projectName: "Mono", linearTeam: "Mono", languages: { linear: "Russian", repo: "English" },
+    qa: { beforeMerge: false },
+    orchestration: { dispatch: { verification: cmd }, delivery: { releaseVerification: true } },
+  });
+  fs.writeFileSync(path.join(repo, "VERSION"), "1.1.0\n");
+  git("add", "."); git("commit", "-qm", "v1.1.0"); git("tag", "v1.1.0");
+  const sha11 = git("rev-parse", "v1.1.0^{commit}"), tree11 = git("rev-parse", "v1.1.0^{tree}");
+
+  atomicJson(path.join(root, "control.json"), { state: "idle" });
+  atomicJson(path.join(root, "workers.json"), {});
+  const config = path.join(repo, ".agents/mono-workflow.config.json");
+  // Minimal fake claude/codex so pack-install --check-admission runs without touching real profiles.
+  for (const tool of ["claude", "codex"]) {
+    const script = path.join(bin, tool);
+    fs.writeFileSync(script, tool === "codex"
+      ? `#!${process.execPath}\nif (process.argv.includes('list')) console.log(JSON.stringify({ installed: [] }));\n`
+      : `#!${process.execPath}\nconsole.log('ok');\n`);
+    fs.chmodSync(script, 0o755);
+  }
+  const baseOpts = { root, repo, tag: "v1.1.0", config, home, env, profiles: [], removePlaces: [], checkAdmission: true };
+  const host = { processes: () => [], cwdOf: () => tmp };
+
+  // 1. No record -> stopped.
+  const ghNoStatus = fakeGh();
+  const rNoRecord = await installPack(baseOpts, { ...host, gh: ghNoStatus.gh });
+  assert.equal(rNoRecord.outcome, "stopped");
+  assert.match(rNoRecord.reason, /нет записи проверки выпуска/);
+
+  // 2. Green record, but NO GitHub status -> stopped.
+  atomicJson(releaseVerificationFile(root, tree11), {
+    tree: tree11, commit: sha11, command: cmd.command, args: cmd.args, result: "green", failed: [],
+    startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), history: [],
+  });
+  const rNoStatus = await installPack(baseOpts, { ...host, gh: ghNoStatus.gh });
+  assert.equal(rNoStatus.outcome, "stopped");
+  assert.match(rNoStatus.reason, /отсутствует зелёный статус mono\/release-verification/);
+
+  // 3. Green record + green GitHub status -> admitted even with qa.beforeMerge: false!
+  const ghGreen = fakeGh({
+    statuses: new Map([[sha11, [{ id: 1, context: RELEASE_VERIFICATION_CONTEXT, state: "success", updated_at: new Date().toISOString() }]]]),
+  });
+  const rOk = await installPack(baseOpts, { ...host, gh: ghGreen.gh });
+  assert.equal(rOk.outcome, "admitted", rOk.reason);
+
+  // 4. Antigravity-only path refuses when record is missing (stub agy binary).
+  const agyBin = path.join(bin, "agy");
+  fs.writeFileSync(agyBin, `#!${process.execPath}\nif (process.argv.includes('list')) console.log(JSON.stringify([]));\n`);
+  fs.chmodSync(agyBin, 0o755);
+  fs.rmSync(releaseVerificationFile(root, tree11));
+  const rAgy = await installAntigravity({ root, repo, tag: "v1.1.0", home, env, removePlaces: [] }, { ...host, gh: ghGreen.gh });
+  assert.equal(rAgy.outcome, "stopped");
+  assert.match(rAgy.reason, /нет записи проверки выпуска/);
+
+  // 5. v1.0.0 (key off, no previous release) -> admitted without record or status!
+  const rOff = await installPack({ ...baseOpts, tag: "v1.0.0" }, { ...host, gh: ghNoStatus.gh });
+  assert.equal(rOff.outcome, "admitted", rOff.reason);
+});
+
+test("MONO-881 helpers: compareSemver and parseFailedChecks", () => {
+  assert.equal(compareSemver("v0.74.1", "v0.74.2"), -1);
+  assert.equal(compareSemver("v0.75.0", "v0.74.2"), 1);
+  assert.equal(compareSemver("v1.0.0-alpha.1", "v1.0.0"), -1);
+  assert.equal(compareSemver("v1.0.0", "v1.0.0"), 0);
+  assert.deepEqual(parseFailedChecks("not ok 1 - alpha (12ms)\n✖ beta (4.5ms)\nFAIL gamma\nnot ok 2 - alpha"), ["alpha", "beta", "gamma"]);
+  assert.deepEqual(parseFailedChecks("plain stderr", "exit 1"), ["exit 1"]);
+});

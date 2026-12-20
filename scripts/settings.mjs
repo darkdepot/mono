@@ -44,6 +44,13 @@ function positive(value, fallback, name) {
   if (!Number.isFinite(value) || value <= 0) throw new Error(`invalid ${name}`);
   return value;
 }
+export function dispatchVerification(config) {
+  const verification = config?.orchestration?.dispatch?.verification;
+  if (!object(verification) || typeof verification.command !== 'string' || !verification.command.trim() ||
+      !Array.isArray(verification.args) || verification.args.some(arg => typeof arg !== 'string')) return null;
+  return { command: verification.command, args: [...verification.args] };
+}
+
 // Delivery timings: the product's orchestration.delivery over the pack's defaults.
 export function deliveryConfig(source, packRoot = OWN_ROOT) {
   const root = typeof source === 'string' ? readJson(source) : source ?? {};
@@ -60,10 +67,16 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
     ackWaitSec: positive(config.ackWaitSec, pack.ackWaitSec, 'ackWaitSec'),
     // The product's full verification needs the host (for example the process table): the collection runs it.
     hostVerification: config.hostVerification ?? pack.hostVerification,
+    // Release step runs the full verification on the host for the released commit before publication/install.
+    releaseVerification: config.releaseVerification ?? pack.releaseVerification ?? false,
   };
   if (!Number.isSafeInteger(result.collectionRetries) || result.collectionRetries < 0)
     throw new Error('invalid collectionRetries');
   if (typeof result.hostVerification !== 'boolean') throw new Error('orchestration.delivery.hostVerification must be true or false');
+  if (typeof result.releaseVerification !== 'boolean') throw new Error('orchestration.delivery.releaseVerification must be true or false');
+  if (result.releaseVerification && !dispatchVerification(root)) {
+    throw new Error('orchestration.delivery.releaseVerification requires orchestration.dispatch.verification ({command, args})');
+  }
   if (result.ackWaitSec > result.stallSec * 4 - result.pollSec) {
     throw new Error('ackWaitSec must be <= stallSec * 4 - pollSec');
   }
