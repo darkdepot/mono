@@ -187,6 +187,10 @@ export async function performIntent({ state, key, action, target, persist, obser
   while (true) {
     const fact = await observe(intent);
     if (fact.state === 'occurred') { intent.result = fact.value; persist(); return intent.result; }
+    if (intent.error && fact.state === 'not-executed') {
+      delete state.intents[key]; persist();
+      need(false, `${action} did not confirm (${intent.error}); Stop without repeating`);
+    }
     need(now() < deadline, `${action} did not confirm${intent.error ? ` (${intent.error})` : ''}; Stop without repeating`);
     await sleep(Math.min(20_000, deadline - now()));
   }

@@ -2882,3 +2882,55 @@ test('MONO-882 review round 3: same-SHA reinstall restart confirms without timeo
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
   }
 });
+
+test('MONO-882 review round 4: failed install without writes stops immediately without polling into a foreign build, while failed partial install still restores', async t => {
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+
+  // 1. Install exits non-zero without writing; if polling were to run, a foreign unverified build would start on sleep -> must stop immediately on not-executed, never sleep, never restore, and stay safe on retry.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));fs.writeFileSync(p,JSON.stringify(s));}else if(verb==='install'){fs.writeFileSync(p,JSON.stringify(s));console.error('install failed before write');process.exit(1);}else{s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));}`);
+    await f.call('merge');
+    let sleepCalls = 0;
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => {
+        sleepCalls += 1;
+        f.mutate(s => {
+          s.clock += ms;
+          s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: s.clock, installing: false, restoring: false };
+        });
+      },
+    });
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /did not confirm.*Stop without repeating/s);
+    assert.equal(sleepCalls, 0, 'stopped immediately on not-executed without polling');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+    // Even if a foreign unverified build starts afterwards and local is retried, foreign build is never adopted or rolled back.
+    f.mutate(s => {
+      s.clock += 5000;
+      s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: s.clock, installing: false, restoring: false };
+    });
+    const retry = await f.call('local');
+    assert.equal(retry.state, 'stopped');
+    assert.equal(f.read().local.processCommit, g.later.sha, 'foreign build preserved on retry');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+  }
+
+  // 2. Install exits non-zero AFTER writing unverified files (split-brain) -> still confirms occurred and restores saved build immediately.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));fs.writeFileSync(p,JSON.stringify(s));}else if(verb==='install'){s.saved=s.local.processCommit;s.local={...s.local,copyCommit:${JSON.stringify(g.later.sha)},installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));console.error('install crashed mid-way');process.exit(1);}else{s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));}`);
+    await f.call('merge');
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /версия файлов .* и процесса .* не совпадают/);
+    assert.equal(f.read().local.copyCommit, g.base.sha);
+    assert.equal(f.read().local.processCommit, g.base.sha);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
+  }
+});
