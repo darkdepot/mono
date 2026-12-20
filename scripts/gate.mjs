@@ -13,13 +13,13 @@ import { roundLimit, elapsed, timestamp } from './timing.mjs';
 import { powerEvents, awakeWindow } from './qa-sleep.mjs';
 import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
-import { withHostSlot } from './host-slots.mjs';
+import { hostRunPool, withHostSlot } from './host-slots.mjs';
 import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
 import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
-import { readPrIssueComments, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
+import { ghJson, readPrIssueComments, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
 import { greenShipHistory, lateRemarks, verifiesGreptileFix, commentId, isShipReply, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, urgentGreptileReply, threadEvidence, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
   waitingForGreptile, readAcceptedCalls, readGreptileDecision, greptileCallReason, requestGreptileCall, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
@@ -300,16 +300,52 @@ const failureLines = text => text.split("\n").filter(line => /^\s*(FAIL\b|not ok
 // that died mid-run (collector recovery).
 // Inherited Git routing would point the command's Git back at the worker repository whatever its directory.
 const GIT_ROUTING = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"];
-// MONO-507: the run first takes a machine-wide host slot (shared with review roles); the wait is outside its duration.
+// Only Mono's standard pinned command has a CI equivalent. A release or
+// changed validation plan always takes the original full host path.
+const MONO_REPO = "darkdepot/mono";
+const VALIDATION_FILES = [".github/workflows/validate.yml", "scripts/verify.mjs", "scripts/ci-wait-parts.mjs",
+  "scripts/host-verification-sandbox.mjs", "scripts/host-verification-sandbox.test.mjs"];
+export const MAC_TESTS = ["--test", "--test-concurrency=2",
+  "--test-name-pattern=watcher shares configured clocks|Claude refuses a write grant|cleanup after parent exit|MONO-585: recipe leaves|MONO-666",
+  "scripts/delivery-runtime.test.mjs", "scripts/claude-worker.test.mjs", "scripts/skills-process.test.mjs", "scripts/qa-gpt-launch.test.mjs"];
+const standardMono = pins => pins.shipRepo === MONO_REPO && pins.verification.command === "node" &&
+  canonical(pins.verification.args) === canonical(["scripts/verify.mjs"]);
+
+export async function reviewCI(pins, repo, head, base, { platform = process.platform, read = ghJson,
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
+  if (platform !== "darwin" || !standardMono(pins) || pins.release !== false) return null;
+  const tree = ref => git(repo, "ls-tree", ref, "--", ...VALIDATION_FILES);
+  const trusted = tree(base);
+  if (trusted.split("\n").length !== VALIDATION_FILES.length || trusted !== tree(head) || trusted !== tree(pins.base)) return null;
+  // The draft opens at first collection. Give GitHub time to register the
+  // push, without tying up a machine slot while its matrix is running.
+  for (let poll = 0; poll <= 40; poll++) {
+    let runs;
+    try { runs = read("api", `repos/${MONO_REPO}/actions/workflows/validate.yml/runs?event=pull_request&head_sha=${head}`).workflow_runs; }
+    catch { return null; }
+    const run = runs.find(r => r.head_sha === head && r.event === "pull_request" && r.path === VALIDATION_FILES[0] &&
+      r.head_repository?.full_name === MONO_REPO && r.head_branch === pins.branch &&
+      r.pull_requests?.some(pr => pr.head.sha === head && pr.base.ref === "main"));
+    if (run?.status === "completed") {
+      if (run.conclusion !== "success") return { refusal: `validate run ${run.id} on ${head}: ${run.conclusion}; fix or rerun CI and request again` };
+      return { id: run.id, head, base, conclusion: run.conclusion };
+    }
+    if (!run && poll >= 2) return null;
+    if (poll < 40) await sleep(15_000);
+  }
+  return { refusal: `validate still pending on ${head}; request again when CI completes` };
+}
+
+// MONO-507: the run first takes a machine-wide host slot in the verification pool; the wait is outside its duration.
 // A gate stopped by SIGINT/SIGTERM ends the detached verification group before its slot is released.
 export async function runHostVerification(verification, repo, head, evidenceRoot, collectionId, pinsFile, onMarker) {
-  return withHostSlot({ label: `host verification ${collectionId}` }, slot => runHostVerificationInSlot(verification, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker));
+  return withHostSlot({ ...hostRunPool(), label: `host verification ${collectionId}` }, slot => runHostVerificationInSlot(verification, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker));
 }
-async function runHostVerificationInSlot({ command, args }, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker) {
+async function runHostVerificationInSlot({ command, args, ci, mono }, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker) {
   const marker = hostRunMarker(evidenceRoot, collectionId), log = marker.replace(/\.running$/, ".log"), checkout = hostRunCheckout(evidenceRoot, collectionId);
-  // MONO-482 review: one host run per orchestrator root; another open run refuses this one before anything runs.
+  // MONO-482 review: a conflicting open run refuses this one before anything runs.
   let opened;
-  try { openHostRun(evidenceRoot, collectionId, pinsFile, { onOpen: state => { opened = state; onMarker?.(state); } }); }
+  try { openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: state => { opened = state; onMarker?.(state); } }); }
   catch (error) { if (error.code === "EHOSTRUN") return { command, args, host: true, head, exitCode: null, busy: error.message }; throw error; }
   const fd = fs.openSync(log, "w", 0o644);
   const startedAt = Date.now();
@@ -341,6 +377,16 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       preparing = "host verification sandbox";
       sandbox = hostVerificationSandbox(checkout, tempRoot);
       probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
+      if (mono && process.platform === "darwin") {
+        // Seatbelt cannot be nested. Only the installed pack's trusted test
+        // runs here. All code from the head still runs inside Seatbelt.
+        preparing = "installed macOS sandbox test";
+        const testEnv = { ...env, MONO_REQUIRE_HOST_SANDBOX: "1" };
+        delete testEnv.MONO_TEST_SHARD;
+        delete testEnv.NODE_TEST_CONTEXT;
+        execFileSync(process.execPath, ["--test", "--test-name-pattern=^macOS sandbox permits", path.join(scriptDir, "host-verification-sandbox.test.mjs")],
+          { cwd: scriptDir, env: testEnv, stdio: ["ignore", fd, fd], timeout: 60_000 });
+      }
     } catch (cause) {
       const error = `${preparing} failed: ${cause.message}`;
       fs.writeSync(fd, error + "\n");
@@ -349,7 +395,7 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
     }
     let group = null, registered = null;
     const { exitCode, error } = await new Promise(resolve => {
-      const launch = [sandbox.command, ...sandbox.args, command, ...args];
+      const launch = [sandbox.command, ...sandbox.args, command, ...(ci ? MAC_TESTS : args)];
       const child = spawn(process.execPath, ["--input-type=commonjs", "-e", wrapper, JSON.stringify(launch)],
         { cwd: checkout, detached: true, stdio: ["pipe", fd, fd], env });
       child.stdin.on("error", () => {});
@@ -376,7 +422,7 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
     let text, logError;
     try { text = fs.readFileSync(log, "utf8"); }
     catch (cause) { text = logError = `host verification log unavailable: ${cause.message}`; }
-    return { command, args, host: true, head, exitCode: registered === true && !logError ? exitCode ?? 1 : 1,
+    return { command, args, host: true, head, ...(ci ? { ci, hostArgs: MAC_TESTS } : {}), exitCode: registered === true && !logError ? exitCode ?? 1 : 1,
       ...((logError ?? error) ? { error: logError ?? error } : {}),
       ...(registered !== true ? { error: `verification group registration failed: ${registered}` } : {}), ...(descendants ? { descendants } : {}),
       durationMs: Date.now() - startedAt, log, tail: (failureLines(text) || text).slice(-4000) };
@@ -394,7 +440,7 @@ export function validatePreflight(receipt, head, base) {
   requireThat(!leftover(receipt.review.record).some(blocksReviewLanding),
     "review has an open blocking finding; fix and request the next round with gate.mjs preflight");
   requireThat(receipt.consistency?.passed === true && receipt.consistency.error === null, `collection consistency failed or missing: ${receipt.consistency?.error ?? "no record"}`);
-  // Host verification (pinned hostVerification): the collection ran the full verification of this head on the host.
+  // Host verification binds the full command or the combined CI and macOS proof.
   // Otherwise the collection does not verify (exitCode null): only the worker's full verification of this head, exit 0, passes it.
   // Older receipts keep their own sandbox verification.
   const host = receipt.verification?.host === true;
@@ -402,6 +448,9 @@ export function validatePreflight(receipt, head, base) {
     requireThat(receipt.verification.exitCode === 0, hostFailure(receipt.verification));
     // Bound to the SHA its clean checkout held; MONO-457 receipts without it need a new collection.
     requireThat(receipt.verification.head === head, "host verification is not bound to this head: request a new collection");
+    const { ci, hostArgs } = receipt.verification;
+    if (ci || hostArgs) requireThat(ci?.head === head && ci.base === base && ci.conclusion === "success" &&
+      Number.isSafeInteger(ci.id) && ci.id > 0 && canonical(hostArgs) === canonical(MAC_TESTS), "invalid CI or macOS verification proof");
   }
   else if (receipt.verification?.exitCode === null) requireThat(receipt.workerVerification?.head === head && receipt.workerVerification.exitCode === 0,
     "worker verification missing on this head: run the full verification and request with workerVerification {head, exitCode: 0}");
@@ -411,9 +460,10 @@ export function validatePreflight(receipt, head, base) {
   }
   const successors = receipt.review.successors ?? [], worker = receipt.review.workerVerification;
   requireThat(!worker || (worker.head === head && worker.exitCode === 0), "worker verification is not on this head");
-  const fixes = receipt.review.hostVerified ? ', fixes after it confirmed by the full verification on the host,' : worker ? ', fixes after it confirmed by the worker\'s full verification,' : '';
+  const fixes = receipt.review.hostVerified && receipt.verification.ci ? ', fixes after it confirmed by validate and macOS tests,' :
+    receipt.review.hostVerified ? ', fixes after it confirmed by the full verification on the host,' : worker ? ', fixes after it confirmed by the worker\'s full verification,' : '';
   const limit = receipt.review.limit ?? ROUND_LIMIT;
-  return `review ${receipt.review.outcome} (${roundText(receipt.review.round, receipt.review.startedAt ? limit : receipt.review.attemptLimit ?? limit, strictPath(receipt.risk, limit))})${fixes} and ${host ? 'host ' : ''}verification verified on head` +
+  return `review ${receipt.review.outcome} (${roundText(receipt.review.round, receipt.review.startedAt ? limit : receipt.review.attemptLimit ?? limit, strictPath(receipt.risk, limit))})${fixes} and ${receipt.verification.ci ? 'CI and macOS ' : host ? 'host ' : ''}verification verified on head` +
     (successors.length ? `; successor candidates: ${successors.map(item => item.line).join('; ')}` : '') + screen + sizeNote(receipt) + (receipt.review.warning ? `; ${receipt.review.warning}` : '') + roundElapsed(receipt.review);
 }
 // MONO-505: a task is about SIZE_BUDGET; past 1.5 times it, or after more than two task changes, the collection marks the
@@ -777,7 +827,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     // A round is spent only by a completed round on a new head.
     let review;
     const refuse = reason => ({ outcome: 'refused', spent: false, round: null, reason, successors: [], record: null });
-    // Host verification runs first, on every collection (a same-head retry reruns it): a red head spends no
+    // Host verification runs first. A release can reuse a settled full pass on this head. A red head spends no
     // round and no reviewer call, and the refusal never counts toward not-reviewed.
     // New PR remarks on the same head are not covered by the stored round: they need a round of their own.
     const remarkReuse = () => { if (prior.reuse && canonical(prior.reuse.prRemarks ?? null) !== canonical(request.prRemarks?.length ? request.prRemarks : null)) prior.reuse = null; };
@@ -790,12 +840,23 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     let markerState;
     // Skipped only where the answer is the blocked refusal anyway (not-reviewed twice, no stored round to reuse).
     if (hostVerify && !screen && (prior.reuse || prior.notReviewed < 2)) {
-      verification = await runHostVerification(request.verification, repo, head, evidenceRoot, request.collectionId,
-        request.pins.file, state => { markerState = state; });
+      const mono = standardMono(pins);
+      const passed = mono && pins.release && receiptHistory(evidenceRoot, request.pins.file).find(receipt =>
+        receipt.producer === REVIEW_PRODUCER && receipt.head === head && receipt.base === base &&
+        canonical(receipt.pins) === canonical(request.pins) && receipt.consistency?.passed && !receipt.consistency.error &&
+        receipt.verification?.host && receipt.verification.head === head && receipt.verification.exitCode === 0 &&
+        !receipt.verification.ci && !receipt.verification.hostArgs && !receiptHasOpenHostRun(evidenceRoot, receipt));
+      if (passed) verification = { ...passed.verification, reusedFrom: passed.runId };
+      else {
+        const ci = await reviewCI(pins, repo, head, base);
+        if (ci?.refusal) verification.busy = ci.refusal;
+        else verification = await runHostVerification({ ...request.verification, ci, mono },
+          repo, head, evidenceRoot, request.collectionId, request.pins.file, state => { markerState = state; });
+      }
     }
-    if (hostVerify && verification.busy === undefined && verification.host === true) {
+    if (hostVerify && verification.busy === undefined && verification.host === true && !verification.reusedFrom) {
       // Settled under launch.lock from the live snapshot: touched evidence is put back or quarantined, then the
-      // contract and history are read again with the root's only host-run slot still held (MONO-482 review: no decision
+      // contract and history are read again with the attempt reservation still held (MONO-482 review: no decision
       // from a control file read before this run opened); a group that may still live keeps the marker.
       const settled = settleHostRun(evidenceRoot, request.collectionId, request.pins.file, { markerState, keepMarker: !!verification.descendants,
         reread: () => { try { return { value: attemptContext(request, pins, head, base) }; } catch (error) { return { error: error.message }; } } });
@@ -864,6 +925,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   const reason = validatePreflight(receipt, head, base);
   // The pin, not the receipt, decides the verification: a pinned attempt passes only on the collection's host run.
   requireThat(!hostVerify || receipt.verification?.host === true, "host verification missing on this head: request a new collection");
+  requireThat(!pins?.release || !receipt.verification.ci, "release requires full host verification");
   unchanged();
   return { reason, receipt: { path: verifiedReceiptFile, runId: receipt.runId, digest: digest(receipt) } };
 }

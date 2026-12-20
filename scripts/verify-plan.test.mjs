@@ -289,3 +289,25 @@ console.log(process.env.MONO_TEST_SHARD ?? "cleared");
   assert.ok(shards.every((shard) => shard.report.total === 5));
   assert.equal(shards.reduce((sum, shard) => sum + shard.report.kept, 0), 5);
 });
+
+test("local retry runs only failed checks and rejects stale or incomplete reports", t => {
+  const { scratch, run } = fixture(t, { failing: "scripts/deploy.test.mjs" });
+  const report = path.join(scratch, "local.json");
+  const failed = run("--report", report);
+  assert.equal(failed.status, 1, failed.stderr);
+  const original = JSON.parse(fs.readFileSync(report));
+  const retry = fixture(t).run;
+  for (const edit of [{ sha: "0".repeat(40) }, { digest: "changed" }, { machine: 1 }, { units: original.units.slice(1) }]) {
+    fs.writeFileSync(report, JSON.stringify({ ...original, ...edit }));
+    assert.match(retry("--rerun-failed", report).stderr, /complete local report/);
+  }
+  fs.writeFileSync(report, JSON.stringify(original));
+  const result = retry("--rerun-failed", report);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(result.stdout.match(/^PASS /gm).length, 12);
+  assert.doesNotMatch(result.stdout, /^PASS (?!node --test deploy)/m);
+  const updated = JSON.parse(fs.readFileSync(report));
+  assert.equal(updated.units.length, original.units.length);
+  assert.ok(updated.units.every(unit => unit.ok));
+  assert.match(retry("--rerun-failed", report).stderr, /no failed checks/);
+});

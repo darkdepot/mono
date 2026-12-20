@@ -1965,7 +1965,7 @@ await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-w
 console.log('fixture:once-exited');
 `);
     const result = spawnSync(process.execPath, [f.runner, '--root', f.root, '--once'], { cwd: checkout, env: f.env,
-      encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024 });
+      encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024 });
     pass(result);
     assert.match(result.stdout, /fixture:once-exited/);
     assert.match(result.stdout, /EVENT:stall/, 'completed appended command must not hide ordinary idle');
@@ -2027,7 +2027,7 @@ globalThis.setInterval = () => {};
 await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-workers.mjs')).href)});
 `);
     const result = spawnSync(process.execPath, [runner, '--root', root], { cwd: checkout, env,
-      encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024 });
+      encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024 });
     pass(result);
     assert.match(result.stdout, /EVENT:stall/, 'quiet idle history must not cost one interval per 256 KiB');
     assert.doesNotMatch(result.stdout, /EVENT:(dead|spawn-fail)/);

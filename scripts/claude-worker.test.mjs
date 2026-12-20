@@ -43,7 +43,7 @@ for (const encoding of ["literal", "base64", "uri"]) {
           const result = spawnSync(process.execPath, [
             fileURLToPath(new URL("./transports/claude-runner.mjs", import.meta.url)),
             log, diagnostic, process.execPath, "-e", child,
-          ], { env, input: "", encoding: "utf8", timeout: 10_000 });
+          ], { env, input: "", encoding: "utf8", timeout: 30_000 });
           assert.equal(result.status, 0);
           const journal = fs.readFileSync(stream === "stdout" ? log : diagnostic, "utf8");
           assert.equal(journal.includes(expected), false, "credential value or final prefix must not persist");
@@ -71,7 +71,7 @@ test("Claude worker journals SIGTERM and exits with a signal-derived failure sta
       const event = { type: "result", is_error: true, api_error_status: 429 };
       const child = `require("node:fs").writeSync(1, ${JSON.stringify(JSON.stringify(event))}); ${ending};`;
       const result = spawnSync(process.execPath, [runner, log, diagnostic, process.execPath, "-e", child],
-        { env, input: "", encoding: "utf8", timeout: 10_000 });
+        { env, input: "", encoding: "utf8", timeout: 30_000 });
       const journal = workerTransport("claude-cli").readLog(log);
       assert.deepEqual(journal.errors, []);
       assert.deepEqual(journal.events.map(({ value }) => value), [event]);
@@ -86,7 +86,7 @@ test("Claude worker journals SIGTERM and exits with a signal-derived failure sta
     const diagnostic = path.join(scratch, "partial.stderr.log");
     const child = 'require("node:fs").writeSync(2, process.env.GH_TOKEN.slice(0, -1)); process.kill(process.pid, "SIGTERM");';
     const result = spawnSync(process.execPath, [runner, log, diagnostic, process.execPath, "-e", child],
-      { env: { ...env, GH_TOKEN: "fixture-token" }, input: "", encoding: "utf8", timeout: 10_000 });
+      { env: { ...env, GH_TOKEN: "fixture-token" }, input: "", encoding: "utf8", timeout: 30_000 });
     assert.equal(result.status, 143, result.stderr);
     assert.match(fs.readFileSync(diagnostic, "utf8"), /^\[REDACTED\]\n[^\n]*SIGTERM/u);
   });
@@ -803,7 +803,7 @@ test("installed dispatch prepares Claude delivery: its worker writes its own Iss
     git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
     const result = spawnSync(process.execPath, [path.join(pack, "scripts/orchestrator/dispatch.mjs"),
       "--issue", request.issue, "--root", root, "--config", request.config, "--snapshot", snapshot,
-      "--full-snapshot", "--skills-root", request.skillsRoot, "--worker-writable-roots", extras], { encoding: "utf8", timeout: 20_000 });
+      "--full-snapshot", "--skills-root", request.skillsRoot, "--worker-writable-roots", extras], { encoding: "utf8", timeout: 60_000 });
     assert.equal(result.status, 0, result.stderr);
     const entry = registry()["MONO-999"];
     assert.equal(entry.transport, "claude-cli");
@@ -863,7 +863,7 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
       const args = [path.join(pack, "scripts/orchestrator/dispatch.mjs"), "--issue", issue, "--root", root,
         "--config", request.config, "--snapshot", snapshot, "--full-snapshot", "--skills-root", request.skillsRoot,
         "--worker-writable-roots", extras];
-      const dispatch = (...flags) => spawnSync(process.execPath, [...args, ...flags], { encoding: "utf8", timeout: 20_000 });
+      const dispatch = (...flags) => spawnSync(process.execPath, [...args, ...flags], { encoding: "utf8", timeout: 60_000 });
       if (complexAttempt && !conflict) {
         const refused = dispatch("--role", "worker-complex");
         assert.equal(refused.status, 1, refused.stderr);

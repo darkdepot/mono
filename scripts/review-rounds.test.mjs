@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
-import { admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, openHostRun, settleHostRun, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold } from "./review-rounds.mjs";
+import { beginCollection, admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, openHostRun, settleHostRun, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold } from "./review-rounds.mjs";
 import { acceptScreenRemark, readRemarks } from "./qa-remarks.mjs";
 import { screenDesignFixture } from "./test-fixtures/qa-screen.mjs";
 import { designArtifactFingerprint } from "./design-artifacts.mjs";
@@ -1342,4 +1342,38 @@ test('MONO-780: only successful gate results start the clock, in attempt order a
     { status: 'done', gate: 'gate preflight: fail: fetch unavailable', cleanReceipt: true });
   admitRound(...args, request(root, 5));
   assert.deepEqual(cleanRounds(readLedger(...args)).map(item => item.result), [first, next, recovered]);
+});
+
+test("sandboxed collections overlap across issues and settle only their own evidence", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-parallel-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const evidence = path.join(root, "evidence"), history = path.join(evidence, "history");
+  fs.mkdirSync(history, { recursive: true });
+  const attempts = [];
+  for (const n of [1, 2, 3, 4]) {
+    const file = path.join(root, "dispatch", `MONO-${n}-a1`, "pins.json");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ evidenceRoot: evidence, hostVerification: true }));
+    const id = `preflight-collect:${String(n).repeat(40)}:1`;
+    const pins = { file }, saved = path.join(history, n + ".json");
+    const bytes = JSON.stringify({ receipt: { pins, collectionId: id } });
+    fs.writeFileSync(saved, bytes);
+    const reservation = beginCollection(pins, id, true);
+    t.after(() => reservation.end(false));
+    const marker = openHostRun(evidence, id, file, { sandboxed: true });
+    assert.deepEqual(JSON.parse(fs.readFileSync(marker)).snapshot.filter(([, r]) => r.history).map(([f]) => f), [saved]);
+    attempts.push({ id, file, saved, bytes });
+  }
+  const [a, b, c, d] = attempts;
+  assert.throws(() => beginCollection({ file: b.file }, a.id, true), /waiting/);
+  fs.writeFileSync(a.saved, "edited");
+  fs.writeFileSync(b.saved, "edited");
+  assert.match(settleHostRun(evidence, a.id, a.file).touched, /1.json/);
+  assert.equal(fs.readFileSync(a.saved, "utf8"), a.bytes);
+  assert.equal(fs.readFileSync(b.saved, "utf8"), "edited");
+  assert.match(await recoverHostRun(evidence, b.id, b.file), /2.json/);
+  assert.equal(fs.existsSync(b.saved), false);
+  fs.writeFileSync(path.join(history, "published.json"), a.bytes);
+  for (const peer of [c, d]) assert.equal(settleHostRun(evidence, peer.id, peer.file).touched, null);
+  assert.equal(fs.readFileSync(path.join(history, "published.json"), "utf8"), a.bytes);
 });

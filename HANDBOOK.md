@@ -45,7 +45,7 @@ Deploy, including defects outside the task. Fix and request another round via
 `gate.mjs preflight` in the same attempt. The collector
 uses subscription logins for the pinned review roles. A family match is marked
 «одна семья». A logged-out CLI whose role has to run gives `not-reviewed`. The Claude login refreshes itself: before each Claude role on the host, and every five minutes from the watcher while a worker is registered; a role that fails on an expired login names it («вход Claude истёк или не найден»), gets one refresh and one relaunch. Spawn and resume first check each pinned role's CLI login in the profile it runs with, a second Claude profile included, and refuse with `login-expired` and the profile to log in without spending the attempt; the watcher re-checks hourly. A `not-reviewed` receipt names its cause: `environment` when every failed role attempt timed out, met a sleeping host, the network, a login still failing after its refresh, an overloaded model or a rate limit (the second attempt waits a minute), otherwise `review`, with the host load and a sleep flag; two in a row on one head park `blocked`, and a pair is retried by resuming the worker with `reviewRetry` after the host or the cause is fixed, never with a task change; a `review` pair names the work's cause on its blocked line (a malformed or incomplete answer, incomplete coverage, a refused model fallback, unreadable or binary files, a CLI that could not start) and mentions the CLI login only when a login failed. See [review rounds](references/orchestration-delivery.md#review-rounds).
-A large change (over about 200 KB of diff, or over the engine's input limit: Codex 1,000,000 bytes, Claude 800,000) is reviewed in small file groups of about 200 KB of diff, files of one directory together, a large file by its hunks (one indivisible hunk over 200 KB gets a group of its own up to the engine limit), with the same contract and open findings in every group plus a bounded map of the whole change (every changed file with its added and removed lines and the headers of its changed places; hunk headers are dropped first when the map is too large); the groups of one pass run two at a time, each call with its own single retry (the PR remark check also goes in groups, where one group's needs-fix decides). Every role call keeps the fixed 600 s limit, and a timeout names it (`role failed (timeout after 600 s)`, cause `timeout`). Answers of finished groups are kept in the host's evidence root (`review-groups/<head>.json`, outside every worker grant, bound to head, base, contract and launch pins and judged by the host-run evidence snapshot for every attempt of the root: any change, a symlink or a missing file discards the saved answers instead of restoring them, it is touched evidence for the attempt whose run it was). Reuse is off under host verification: when this attempt or any attempt of the orchestrator root has `hostVerification` pinned (checked under launch.lock at opening and again right before every read and write), nothing is saved or read and every collection reviews every group, because host verification runs worker code with host rights that could plant saved answers; isolating it is MONO-489. Otherwise, when a group fails twice the round is `not-reviewed` and spends nothing, and the next collection on the same head and contract runs only the missing groups; any change of head, contract, open findings or group plan reuses nothing. The round is spent only when every group of every pass is covered: each pass must cover every changed file from its own answers (an answer that leaves out files it was sent gets its pass one focused pass on them, then the round is `not-reviewed`), so an empty answer never rides on an earlier pass; from round 2 on (same contract) the checker reads the fixes since the last round and the change and files only around the open findings; the checker's evidence is otherwise cut to the findings' regions to fit; over 16 findings go to the checker in batches of at most 16 (whole files, one directory together, halved when over the input limit, two at a time, each with its own retry), a merge holds only inside one batch (a duplicate across a batch boundary counts twice) and one failed batch leaves the round `not-reviewed`; what cannot fit fails with its reason, as does a role failure, which keeps the engine's trimmed stderr.
+A large change (over about 200 KB of diff, or over the engine's input limit: Codex 1,000,000 bytes, Claude 800,000) is reviewed in small file groups of about 200 KB of diff, files of one directory together, a large file by its hunks (one indivisible hunk over 200 KB gets a group of its own up to the engine limit), with the same contract and open findings in every group plus a bounded map of the whole change (every changed file with its added and removed lines and the headers of its changed places; hunk headers are dropped first when the map is too large); the groups of one pass run two at a time, each call with its own single retry (the PR remark check also goes in groups, where one group's needs-fix decides). Every role call keeps the fixed 600 s limit, and a timeout names it (`role failed (timeout after 600 s)`, cause `timeout`). Answers of finished groups are kept in the host's evidence root (`review-groups/<head>.json`, outside every worker grant, bound to head, base, contract and launch pins and judged by the host-run evidence snapshot for the current head: any change, a symlink or a missing file discards the saved answers instead of restoring them, it is touched evidence for the attempt whose run it was). Reuse is off under host verification: when this attempt or any attempt of the orchestrator root has `hostVerification` pinned (checked under launch.lock at opening and again right before every read and write), nothing is saved or read and every collection reviews every group, because host verification runs worker code with host rights that could plant saved answers; isolating it is MONO-489. Otherwise, when a group fails twice the round is `not-reviewed` and spends nothing, and the next collection on the same head and contract runs only the missing groups; any change of head, contract, open findings or group plan reuses nothing. The round is spent only when every group of every pass is covered: each pass must cover every changed file from its own answers (an answer that leaves out files it was sent gets its pass one focused pass on them, then the round is `not-reviewed`), so an empty answer never rides on an earlier pass; from round 2 on (same contract) the checker reads the fixes since the last round and the change and files only around the open findings; the checker's evidence is otherwise cut to the findings' regions to fit; over 16 findings go to the checker in batches of at most 16 (whole files, one directory together, halved when over the input limit, two at a time, each with its own retry), a merge holds only inside one batch (a duplicate across a batch boundary counts twice) and one failed batch leaves the round `not-reviewed`; what cannot fit fails with its reason, as does a role failure, which keeps the engine's trimmed stderr.
 Every collection requires a pinned request and correlated admission; unpinned
 legacy requests cannot start collections. Receipts of the previous format are not accepted.
 
@@ -1479,12 +1479,10 @@ rounds are never reused). Round 1 reads the whole change;
 later rounds read the fixes and open findings. Findings the checker merged under one
 `mergeKey` on the same head count once at their heaviest weight in the gate's open
 list and successor lines, while a closed member never closes an open one. The
-host-run evidence snapshot covers the control files of every attempt of the root,
-with one host run per root at a time (another collection's run refuses this one
-before anything runs, no round spent; a retired attempt's marker is settled by the
-next opening; every settlement holds launch.lock and re-reads the marker; a
-collection with a host run reads the contract and retries again only after its run
-opened); a resume writing one waits for every host run and, with a retry, for the
+host-run evidence snapshot covers this attempt's control files. Each settlement
+holds `launch.lock`, checks the marker and rereads the contract and retries.
+The next opening settles retired attempts whose groups have ended. For control files,
+a resume writing one waits for every host run and, with a retry, for the
 attempt's round in flight. After two strict rounds, the gate warns when review
 has not converged. Open non-dangerous findings go into required successors and
 the ready work proceeds through Ship and Deploy. Fix any open gate-bypass,
@@ -1494,10 +1492,11 @@ Refusals are receipts too and reach the worker as a `gate preflight: fail:`
 line. With pin `screenCheck` the attempt's first round waits for the host's
 screen check of the same head; waiting and mismatches spend no round. The optional
 `liveRun` pin lets the first round proceed while the orchestrator runs the
-scenario on the host. Ship requires the recorded result on the same head. Every review role and
-host verification takes one of the machine's shared slots first (`scripts/host-slots.mjs`:
-`host-slots/` under the state root, `MONO_HOST_SLOTS`, default 2, for every orchestrator on
-the host; a dead owner's slot is reclaimed); the wait is outside the role timer, the role's
+scenario on the host. Ship requires the recorded result on the same head. Review roles share `MONO_HOST_SLOTS` (default 2) across
+the machine. Host verification uses a separate pool under `host-slots/verification`.
+`MONO_HOST_RUN_SLOTS` overrides an explicit `MONO_HOST_SLOTS` or the default of
+one slot per four available cores, rounded down with a minimum of one (4 on 18 cores).
+Both pools reclaim dead owners. In both, the wait is outside the role timer, the role's
 time and sleep check and the gate's stuck ceiling, never yields `not-reviewed`, and Ctrl-C
 ends it without launching; a stopped gate ends its host-verification group before releasing. The orchestrator approves nothing between rounds and after merge decides
 which candidates from the receipt's list become Issues (every `must-file` one does; the task's Linear writer files them): [review rounds](references/orchestration-delivery.md#review-rounds),
@@ -1512,8 +1511,19 @@ from BASE and pins it for the attempt (`hostVerification` in the launch pins;
 the dispatch adds a «Проверка на хосте» block), so neither the worker's branch
 nor its round request can switch it.
 
-With the pin, every collection first runs the pinned `verification` command
-in a host OS sandbox in a clean checkout of exactly the request's committed head:
+Mono on macOS checks the draft PR's `validate.yml` run for the exact head and
+pinned branch targeting main. With the standard command and unchanged workflow,
+verification plan, CI waiter and sandbox implementation and test against the
+pinned and review bases, a green run plus focused macOS tests passes verification.
+The receipt records the CI run ID and actual host arguments. The installed pack
+tests real Seatbelt isolation separately because macOS denies nested sandboxes.
+A red or still pending run after ten minutes spends no round. Missing CI evidence
+or changed validation files fall back to the full command. Release attempts
+require a full pass per head and base, reusable within that attempt. Other
+products keep their pinned command.
+
+The host runs the chosen checks in an OS write sandbox in a clean checkout of
+exactly the request's committed head,
 a fresh repository at `<evidenceRoot>/verification/<collectionId>.checkout`,
 outside every worker grant, that reads the head's objects from the worker
 repository but none of its configuration, hooks, filters or sparse patterns, so
@@ -1535,13 +1545,10 @@ round in flight.
 
 Before reading receipts or control files, the collector checks the root's
 host verification markers and records its active collection under
-`launch.lock`. A foreign marker or a conflicting collection leaves the round
-in flight without launching a gate or spending a round. A collection with host
-verification runs on its own, and a collection without it can run alongside
-other collections without it. The record lasts through receipt reconciliation
-and continues to hold the slot for a gate that may still be alive. Opening host
-verification while another attempt is collecting returns `EHOSTRUN`. Request
-the same head with a new collection number once the other collection finishes.
+`launch.lock`. Sandboxed runs for different issues and heads proceed concurrently.
+The same issue shares history and the same head shares its receipt shortcut.
+Conflicting collections wait through receipt reconciliation, including recovery
+of a gate that may still be alive. Legacy root-wide markers remain exclusive.
 Dispatch refuses to publish new pins while a host marker is open or unrecovered.
 The watcher saves green Ship history after any open host marker settles and
 then announces the green result. The first publication time on the head sets
@@ -1563,22 +1570,11 @@ the reviewed head:
   tail, fixes and requests again (the same head with the next collection number
   for a flaky run);
 - if the head, base, worktree or protected evidence changes during the run,
-  the collection fails its consistency check. The snapshot covers receipt
-  history and head copies in each pinned evidence root. Settlement restores
-  changed or deleted history receipts and the current attempt's head receipts
-  byte for byte with their saved modes. An irregular entry replacing one of
-  the attempt's head receipts goes to quarantine before restoration.
-  A readable foreign head copy that changes, disappears or is newly created
-  fails the check. Copies still present at settlement go to the corresponding
-  evidence root's `quarantine/`, as do new history receipts. Older markers
-  settle within their recorded scope. Settlement restores saved directory modes
-  and fails if a mode cannot be restored. An unchanged read-only directory
-  keeps its mode after settlement and the consistency check passes.
-  Control-file readers require a real attempt directory. Settlement quarantines
-  an irregular directory entry itself. An unreadable head can be skipped at
-  opening when the same root's history ties it exclusively to other attempts.
-  If it becomes readable, settlement requires an exact byte match with one of
-  those history receipts. If evidence or
+  the collection fails its consistency check. The snapshot protects the attempt's
+  controls, the issue's receipt history (including earlier attempts), the
+  current head copy and review groups, and Greptile records. Settlement restores
+  changed receipts and modes and quarantines new receipts within this scope.
+  Earlier markers keep their recorded scope. If evidence or
   the marker is inaccessible, the live gate restores what it can from its
   original snapshot and leaves the marker open for recovery. Other collections
   wait until marker access is restored and settlement finishes.
@@ -2859,6 +2855,12 @@ result. GitHub runs the parts as `verify <i>/<n>` jobs side by side. The final `
 waits for every part and passes only when `--collect` finds one green report per machine for this exact commit
 and plan, covering every check once. A red, cancelled, skipped or missing part fails `validate`, the only check
 merge and release read. Without options the same checks run on the local machine.
+On macOS the local runner schedules up to four checks by default, with one
+test file at a time per check. For local diagnostics on a clean checkout, use
+`--report /tmp/verify.json` and then `--rerun-failed /tmp/verify.json` on the
+same commit and plan. The retry updates that report and checks combined shard
+coverage. CI and the review gate do not import local reports.
+
 A heavy check can declare `shards: n`: it runs as n processes, and each keeps every n-th top-level test of its files
 through `scripts/test-fixtures/shard.mjs` (`MONO_TEST_SHARD=k/n`). Every shard records each file's test count and
 the tests it kept; the run fails unless all shards saw the same tests and together kept each one exactly once.
