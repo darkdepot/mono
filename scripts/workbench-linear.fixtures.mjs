@@ -523,3 +523,92 @@ test('MONO-859: failed reference list_comments for neighboring issue Q-2 does no
     use('edit-stale', 'save_comment', { id: c2, body: 'edited' }),
   ], { target, id: 'orchestrator', read: 'gp', bundle }), /Linear отказал/);
 });
+
+test('MONO-824: ToolSearch permits only get_issue schema while a newly created issue awaits confirmation', () => {
+  const linear = 'mcp__linear__';
+  const bundle = { binding, mode: 'work' };
+  const role = {
+    tools: ['Read', 'ToolSearch', ...['get_project', 'get_issue', 'save_issue', 'save_comment', 'save_document', 'list_issues'].map(op => linear + op)],
+    optionalTools: [],
+  };
+  const tools = new Set(role.tools);
+  const ts = (id, query) => ({ id, type: 'tool_use', name: 'ToolSearch', input: { query }, tools });
+  const tsOk = (id, name) => ({ type: 'tool_result', tool_use_id: id, content: [{ type: 'tool_reference', tool_name: name }] });
+  const call = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+  const created = [
+    ts('ts1', 'select:' + linear + 'get_project'), tsOk('ts1', linear + 'get_project'),
+    call('gp', 'get_project', { query: record.id }), okRes('gp', record),
+    ts('ts2', 'select:' + linear + 'save_issue'), tsOk('ts2', linear + 'save_issue'),
+    call('si', 'save_issue', { project, team, title: 'created task' }), okRes('si', task),
+  ];
+
+  // After save_issue without preloading get_issue, loading only get_issue and reading by uuid succeeds.
+  assert.doesNotThrow(() => replay([
+    ...created,
+    ts('ts3', 'select:' + linear + 'get_issue'), tsOk('ts3', linear + 'get_issue'),
+    call('gi', 'get_issue', { id: issue }), okRes('gi', task),
+    call('sc', 'save_comment', { issueId: issue, body: 'confirmed' }), okRes('sc', { id: project, issueId: issue, parentId: null }),
+  ], { target, id: 'handoff', role, bundle, complete: true }));
+
+  // Any other ToolSearch while pendingIssues is non-empty is refused (including get_project and compound queries).
+  for (const query of [
+    'select:' + linear + 'get_project',
+    'select:' + linear + 'save_comment',
+    'select:' + linear + 'save_issue',
+    'select:' + linear + 'list_issues',
+    'select:' + linear + 'get_issue,' + linear + 'get_issue',
+    'select:' + linear + 'get_issue,' + linear + 'save_comment',
+    'select:' + linear + 'get_issue,' + linear + 'get_project',
+    'select:mcp__claude_ai_Linear__get_issue',
+    'get_issue',
+  ]) {
+    assert.throws(() => replay([
+      ...created,
+      ts('ts-bad', query),
+    ], { target, id: 'handoff', role, bundle }), /схема|ToolSearch/, query);
+  }
+
+  // Failed or empty ToolSearch for get_issue after save_issue is refused.
+  for (const badResult of [
+    { type: 'tool_result', tool_use_id: 'ts3', is_error: true, content: 'error' },
+    { type: 'tool_result', tool_use_id: 'ts3', content: [{ type: 'text', text: 'No matching tools found' }] },
+  ]) {
+    assert.throws(() => replay([
+      ...created,
+      ts('ts3', 'select:' + linear + 'get_issue'), badResult,
+      call('gi', 'get_issue', { id: issue }), okRes('gi', task),
+    ], { target, id: 'handoff', role, bundle }), /нет загрузки инструмента/);
+  }
+
+  // Reading a different issue does not clear the pending created issue.
+  const otherTask = { id: 'Q-2', uuid: '00000000-0000-4000-a000-000000000099', url: 'https://linear.app/test-space/issue/Q-2', projectId: project, teamId: team };
+  assert.throws(() => replay([
+    ...created,
+    ts('ts3', 'select:' + linear + 'get_issue'), tsOk('ts3', linear + 'get_issue'),
+    call('gi-other', 'get_issue', { id: otherTask.uuid }), okRes('gi-other', otherTask),
+    call('w2', 'save_comment', { issueId: otherTask.uuid, body: 'early' }),
+  ], { target, id: 'handoff', role, bundle }), /Перечитайте созданную задачу/);
+
+  // Premature writes, local tools, and handback remain forbidden until get_issue confirms both id and uuid.
+  assert.throws(() => replay([...created, call('w2', 'save_comment', { projectId: project, body: 'early' })],
+    { target, id: 'handoff', role, bundle }), /Перечитайте созданную задачу/);
+  assert.throws(() => replay([...created, { id: 'rd', type: 'tool_use', name: 'Read', input: {}, tools }],
+    { target, id: 'handoff', role, bundle }), /сначала подтвердите цель/);
+  assert.throws(() => replay([...created, { id: 'hb', type: 'tool_use', name: 'SubagentHandback', input: { summary: 'done' }, tools }],
+    { target, id: 'handoff', role, bundle }), /подтверждения перед возвратом/);
+  assert.throws(() => replay([...created, ts('ts3', 'select:' + linear + 'get_issue'), tsOk('ts3', linear + 'get_issue')],
+    { target, id: 'handoff', role, bundle, complete: true }), /нет успешного чтения/);
+
+  // Spoofing the issue number or uuid on read-back is refused.
+  assert.throws(() => replay([
+    ...created,
+    ts('ts3', 'select:' + linear + 'get_issue'), tsOk('ts3', linear + 'get_issue'),
+    call('gi', 'get_issue', { id: issue }), okRes('gi', { ...task, id: 'Q-99' }),
+  ], { target, id: 'handoff', role, bundle }), /цель Linear не совпадает/);
+  assert.throws(() => replay([
+    ...created,
+    ts('ts3', 'select:' + linear + 'get_issue'), tsOk('ts3', linear + 'get_issue'),
+    call('gi', 'get_issue', { id: task.id }), okRes('gi', { ...task, uuid: otherTask.uuid }),
+  ], { target, id: 'handoff', role, bundle }), /цель Linear не совпадает/);
+});
