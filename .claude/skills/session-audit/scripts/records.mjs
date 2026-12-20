@@ -95,9 +95,11 @@ export function* claudeItems(file, problems, config, tails = null) {
 
 // ---------------------------------------------------------------- Codex
 
+const CODEX_UUID = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.jsonl(?:\.zst)?|\.zst)$/i;
+
 export function codexFileId(file) {
-  const match = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(file);
-  return match ? match[1] : path.basename(file, ".jsonl");
+  const match = CODEX_UUID.exec(file);
+  return match ? match[1] : path.basename(file).replace(/(?:\.jsonl(?:\.zst)?|\.zst)$/i, "");
 }
 
 function codexContentText(content) {
@@ -121,8 +123,12 @@ export function codexOutputText(output) {
 
 export function* codexItems(file, problems, config, tails = null) {
   const known = new Set(config.codex.knownRecordTypes);
+  const fileUuid = CODEX_UUID.exec(file)?.[1]?.toLowerCase() ?? null;
+  const initialProblems = problems.length;
   let sawMeta = false;
+  let sawPriorProblem = false;
   for (const { record, lineNo, offset } of readRecords(file, problems, tails)) {
+    if (!sawMeta && problems.length > initialProblems) sawPriorProblem = true;
     const type = record.type;
     if (!known.has(type)) {
       problems.push({ file, line: lineNo, kind: `unknown Codex record type ${JSON.stringify(type ?? null)}` });
@@ -131,17 +137,37 @@ export function* codexItems(file, problems, config, tails = null) {
     const payload = record.payload || {};
     if (type === "session_meta") {
       // A fork copies the parent's meta after its own; only the first is ours.
+      // When the fork's own meta line is corrupted and only a copied parent
+      // meta remains, keep the file's own id so it never merges with its parent.
       if (!sawMeta) {
         sawMeta = true;
-        yield {
-          kind: "session",
-          id: payload.id || payload.session_id || codexFileId(file),
-          forkedFrom: payload.forked_from_id || null,
-          originator: payload.originator || null,
-          source: payload.source ?? null,
-          cwd: payload.cwd || null,
-          ts: record.timestamp || payload.timestamp || null,
-        };
+        const metaId = payload.id || (payload.forked_from_id ? codexFileId(file) : payload.session_id) || null;
+        const foreignMeta = Boolean(metaId) && (
+          fileUuid
+            ? metaId.toLowerCase() !== fileUuid
+            : sawPriorProblem && !payload.forked_from_id
+        );
+        if (foreignMeta) {
+          yield {
+            kind: "session",
+            id: codexFileId(file),
+            forkedFrom: metaId,
+            originator: null,
+            source: null,
+            cwd: payload.cwd || null,
+            ts: record.timestamp || payload.timestamp || null,
+          };
+        } else {
+          yield {
+            kind: "session",
+            id: metaId || codexFileId(file),
+            forkedFrom: payload.forked_from_id || null,
+            originator: payload.originator || null,
+            source: payload.source ?? null,
+            cwd: payload.cwd || null,
+            ts: record.timestamp || payload.timestamp || null,
+          };
+        }
       }
       continue;
     }

@@ -327,14 +327,18 @@ function inWindow(ts, window) {
   return Number.isFinite(time) && time > Date.parse(window.start) && time <= Date.parse(window.end);
 }
 
-export function codexIdIndex(config, env) {
+function indexCodexEntries(entries) {
   const map = new Map();
-  for (const entry of listCodexFiles(config, env)) {
+  for (const entry of entries) {
     const id = codexFileId(entry.file);
     if (!map.has(id)) map.set(id, []);
     map.get(id).push(entry);
   }
   return map;
+}
+
+export function codexIdIndex(config, env, { includeCompressed = false, onError = null } = {}) {
+  return indexCodexEntries(listCodexFiles(config, env, { includeCompressed, onError }));
 }
 
 // Group files into sessions: Claude files that share event uuids are one
@@ -400,11 +404,11 @@ export function groupSessions(infos) {
       files: files.map((info) => info.path),
       cwd: files.map((info) => info.cwd).find(Boolean) || null,
       entrypoint: files.map((info) => info.entrypoint).find(Boolean) || null,
-      originator: first.originator,
-      source: first.source,
-      forkedFrom: first.forkedFrom,
-      forkTime: first.metaTs,
-      parentThread: first.parentThread,
+      originator: files.map((info) => info.originator).find(Boolean) || null,
+      source: files.map((info) => info.source).find((value) => value !== null && value !== undefined) ?? null,
+      forkedFrom: files.map((info) => info.forkedFrom).find(Boolean) || null,
+      forkTime: files.map((info) => info.metaTs).find(Boolean) || null,
+      parentThread: files.map((info) => info.parentThread).find(Boolean) || null,
       subagent: first.subagent,
       recordSessionIds: new Set(files.flatMap((info) => [...info.recordSessionIds])),
       tails: files.flatMap((info) => info.tails),
@@ -563,27 +567,31 @@ export function isForkCopy(session, event, parentKeys) {
   return !Number.isFinite(forkTime) || Date.parse(event.ts) <= forkTime + FORK_COPY_MS;
 }
 
+function sameSession(left, right) {
+  return left === right || left.ids.some((id) => right.ids.includes(id));
+}
+
 // The headless child whose id is printed in exactly one other session's output.
 function outputParent(session, sessions) {
-  const parents = sessions.filter((other) => other !== session && session.ids.some((id) => other.outputIds.has(id.toLowerCase())));
+  const parents = sessions.filter((other) => !sameSession(other, session) && session.ids.some((id) => other.outputIds.has(id.toLowerCase())));
   return parents.length === 1 ? parents[0] : null;
 }
 
-export function describeSessions({ sessions, window, config, env, orchRoot, forkParentKeys, revisit = new Set() }) {
+export function describeSessions({ sessions, graphSessions = sessions, window, config, env, orchRoot, forkParentKeys, revisit = new Set() }) {
   const excluded = { noMonoLoad: 0, audit: 0, configured: 0, noNewEvents: 0 };
   const auditIds = new Set();
-  for (const session of sessions) {
+  for (const session of graphSessions) {
     if (session.loads.some((load) => load.audit)) session.ids.forEach((id) => auditIds.add(id));
   }
   // Subagents, Codex children and headless runs started by an audit session
   // (linked as below) are part of it, to any depth.
   for (let changed = true; changed;) {
     changed = false;
-    for (const session of sessions) {
+    for (const session of graphSessions) {
       if (session.ids.some((id) => auditIds.has(id))) continue;
       let parentId = session.subagent?.parentId || session.parentThread || session.forkedFrom || null;
-      if (!parentId && isHeadless(session, config)) parentId = outputParent(session, sessions)?.id ?? null;
-      const parent = parentId ? sessions.find((other) => other.ids.includes(parentId)) : null;
+      if (!parentId && isHeadless(session, config)) parentId = outputParent(session, graphSessions)?.id ?? null;
+      const parent = parentId ? graphSessions.find((other) => other.ids.includes(parentId)) : null;
       if (parentId && (auditIds.has(parentId) || parent?.ids.some((id) => auditIds.has(id)))) {
         session.ids.forEach((id) => auditIds.add(id));
         changed = true;
@@ -629,8 +637,14 @@ export function describeSessions({ sessions, window, config, env, orchRoot, fork
     } else if (session.forkedFrom) {
       parent = { id: session.forkedFrom, via: "codex-fork" };
     } else if (isHeadless(session, config)) {
-      const found = outputParent(session, sessions);
-      if (found) parent = { id: found.id, via: "parent-output" };
+      const graphSession = graphSessions.find((other) => sameSession(other, session)) || session;
+      const found = outputParent(graphSession, graphSessions);
+      if (found) {
+        const mapped = kept.find((other) => sameSession(other, found))
+          || sessions.find((other) => sameSession(other, found))
+          || found;
+        parent = { id: mapped.id, via: "parent-output" };
+      }
     }
     let orchestrator = null;
     if (isHeadless(session, config)) {
@@ -673,6 +687,7 @@ export function loadAllSessions({ config, env, index, window, problems }) {
   const skipped = [];
   const skippedFiles = new Set();
   const infos = [];
+  const corruptInfos = [];
   const recordSkipped = (entry) => {
     if (skippedFiles.has(entry.file)) return;
     skippedFiles.add(entry.file);
@@ -716,29 +731,38 @@ export function loadAllSessions({ config, env, index, window, problems }) {
           reason: "unparsable",
           detail: `файл не разбирается: строка ${fileProblems[0].line}: ${fileProblems[0].kind}`,
         });
+        // Keep parsed valid records for parent/audit graph resolution without
+        // letting the corrupted file enter healthy sessions, map or tails.
+        if (info) corruptInfos.push(info);
         continue;
       }
       infos.push(info);
     }
   };
+  const codexFiles = listCodexFiles(config, env, { includeCompressed: true, onError: (file, error) => recordUnreadable(file, "codex", error) });
   inspect(listClaudeFiles(config, env, { includeCompressed: true, onError: (file, error) => recordUnreadable(file, "claude", error) }), "claude");
-  inspect(listCodexFiles(config, env, { includeCompressed: true, onError: (file, error) => recordUnreadable(file, "codex", error) }), "codex");
+  inspect(codexFiles, "codex");
   const sessions = groupSessions(infos);
+  const graphSessions = corruptInfos.length ? groupSessions([...infos, ...corruptInfos]) : sessions;
   const parentKeys = new Map();
-  const idIndex = codexIdIndex(config, env);
+  const idIndex = indexCodexEntries(codexFiles);
   for (const session of sessions) {
     if (!session.forkedFrom || parentKeys.has(session.forkedFrom)) continue;
     parentKeys.set(session.forkedFrom, forkParentKeys(session.forkedFrom, config, env, index, problems, idIndex, recordSkipped));
   }
   skipped.sort((a, b) => a.file.localeCompare(b.file));
   const tails = sessions.flatMap((session) => session.tails.map(({ file, offset, line }) => ({ session: session.id, file, offset, line })));
-  return { sessions, forkParentKeys: parentKeys, tails, skipped };
+  return { sessions, graphSessions, forkParentKeys: parentKeys, tails, skipped };
 }
 
 // Event keys of a fork's parent, found by id in every Codex root regardless of file time.
 export function forkParentKeys(parentId, config, env, index, problems, idIndex = codexIdIndex(config, env), recordSkipped = null) {
   const keys = new Set();
   for (const entry of idIndex.get(parentId) || []) {
+    if (entry.compressed) {
+      recordSkipped?.({ file: entry.file, host: "codex", reason: "compressed", detail: "сжатый файл .zst" });
+      continue;
+    }
     const fileProblems = [];
     let info = null;
     let parseError = null;
@@ -751,6 +775,7 @@ export function forkParentKeys(parentId, config, env, index, problems, idIndex =
       continue;
     }
     if (parseError) {
+      if (parseError.code === "ENOENT") continue;
       if (parseError.code && typeof parseError.syscall === "string") {
         recordSkipped?.({ file: entry.file, host: "codex", reason: "unreadable", detail: `файл не читается: ${parseError.code || parseError.message}` });
       } else {
@@ -765,9 +790,8 @@ export function forkParentKeys(parentId, config, env, index, problems, idIndex =
         reason: "unparsable",
         detail: `файл не разбирается: строка ${fileProblems[0].line}: ${fileProblems[0].kind}`,
       });
-      continue;
     }
-    info.events.forEach((event) => keys.add(event.copyKey));
+    info?.events.forEach((event) => keys.add(event.copyKey));
   }
   return keys;
 }
