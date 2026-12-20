@@ -3779,4 +3779,22 @@ send({ data: { repository: { pullRequest: s.pr } } });
   }));
   const withCiAndCustomBot = readShipSnapshot('darkdepot/zeni', 1109);
   assert.equal(evaluateShip(withCiAndCustomBot, judgment(), { botChecks: ['Custom Review'] }), 'all ship conditions satisfied');
+
+  // 10. Overlapping inactive + active ruleset naming the same check retains pr-unenforced kind,
+  // so custom policy.botChecks without a CI run still restores it to ShipPending.
+  fs.writeFileSync(scenarioFile, JSON.stringify({
+    pr: basePr(),
+    rules: [
+      { type: 'required_status_checks', ruleset_id: 1, parameters: { required_status_checks: [{ context: 'Verify' }] } },
+      { type: 'required_status_checks', ruleset_id: 2, parameters: { required_status_checks: [{ context: 'Verify' }] } },
+    ],
+    rulesets: { 1: { id: 1, enforcement: 'evaluate' }, 2: { id: 2, enforcement: 'active' } },
+    checks: [customBotCheck],
+  }));
+  const overlapNoHint = readShipSnapshot('darkdepot/zeni', 1109);
+  assert.equal(overlapNoHint.rules.unenforcedChecks[0].kind, 'pr-unenforced');
+  assert.throws(() => evaluateShip(overlapNoHint, judgment(), { botChecks: ['Custom Review'] }),
+    err => err.constructor.name === 'ShipPending' && /required check Verify absent or pending/.test(err.message));
+  const overlapWithHint = readShipSnapshot('darkdepot/zeni', 1109, Infinity, null, { botChecks: ['Custom Review'] });
+  assert.deepEqual(overlapWithHint.requiredChecks, ['Verify']);
 });

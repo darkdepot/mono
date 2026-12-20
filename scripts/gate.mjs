@@ -1295,7 +1295,7 @@ function hasCompletedNonBotChecks(checks, head, botChecks = []) {
 // from inactive rulesets (evaluate/disabled) or rulesets GitHub is not enforcing on this PR.
 export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = () => null, pr, final = pr, checks = [], head = pr?.headRefOid, branchProtectionChecks = [], botChecks = [] }) {
   requireThat(branchProtectionChecks.every(name => typeof name === "string" && name.trim()), "invalid required checks");
-  const activeChecks = [], ignored = [];
+  const activeChecks = [], inactiveIgnored = [], prUnenforced = [];
   for (const rule of rules.filter(item => item?.type === "required_status_checks")) {
     requireThat(Array.isArray(rule.parameters?.required_status_checks), "required status rule incomplete");
     const contexts = rule.parameters.required_status_checks.map(check => check?.context);
@@ -1305,7 +1305,7 @@ export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = (
       : Number.isInteger(rule.ruleset_id) && rule.ruleset_id > 0 ? rulesetEnforcement(rule.ruleset_id) : null;
     if (["evaluate", "disabled"].includes(enforcement)) {
       for (const name of contexts)
-        ignored.push({ name, kind: "inactive-ruleset", reason: `ruleset enforcement is ${enforcement}`, ...(Number.isInteger(rule.ruleset_id) ? { rulesetId: rule.ruleset_id } : {}) });
+        inactiveIgnored.push({ name, kind: "inactive-ruleset", reason: `ruleset enforcement is ${enforcement}`, ...(Number.isInteger(rule.ruleset_id) ? { rulesetId: rule.ruleset_id } : {}) });
       continue;
     }
     activeChecks.push(...contexts);
@@ -1323,7 +1323,7 @@ export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = (
   const enforced = [];
   for (const name of uniqueActive) {
     if (prNotBlockedByRuleset && !protectedSet.has(name) && !present.has(name)) {
-      ignored.push({ name, kind: "pr-unenforced", reason: `not enforced by GitHub on this PR (${final.mergeStateStatus}) and absent from CI checks` });
+      prUnenforced.push({ name, kind: "pr-unenforced", reason: `not enforced by GitHub on this PR (${final.mergeStateStatus}) and absent from CI checks` });
     } else {
       enforced.push(name);
     }
@@ -1331,7 +1331,7 @@ export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = (
   const requiredChecks = [...new Set([...branchProtectionChecks, ...enforced])];
   const requiredSet = new Set(requiredChecks);
   const seenIgnored = new Set();
-  const effectiveIgnored = ignored.filter(item => {
+  const effectiveIgnored = [...prUnenforced, ...inactiveIgnored].filter(item => {
     if (requiredSet.has(item.name) || seenIgnored.has(item.name)) return false;
     seenIgnored.add(item.name);
     return true;
@@ -1728,7 +1728,7 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
           throw error;
         }
       }
-      const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed, accepted });
+      const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed, accepted, botChecks: policy.botChecks });
       requireThat(request.preflight?.collect === false, "ship requires preflight collect:false request");
       const proof = await verifyPreflight(request.preflight, snapshot);
       const judgment = readJson(request.judgmentFile);
