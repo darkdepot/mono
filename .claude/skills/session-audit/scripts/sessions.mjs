@@ -260,7 +260,7 @@ export function parseFile(entry, host, index, config, problems) {
         for (const id of uuidsIn(item.text)) info.outputIds.add(id);
         const use = uses.get(item.toolUseId);
         if (!use) continue;
-        const filePath = use.input?.file_path || "";
+        const filePath = typeof use.input?.file_path === "string" ? use.input.file_path : "";
         for (const root of roots) {
           if (!filePath.startsWith(`${root}/`) || !filePath.endsWith(".md")) continue;
           const content = claudeReadContent(item);
@@ -327,9 +327,9 @@ function inWindow(ts, window) {
   return Number.isFinite(time) && time > Date.parse(window.start) && time <= Date.parse(window.end);
 }
 
-export function codexIdIndex(config, env) {
+export function codexIdIndex(config, env, { includeCompressed = false } = {}) {
   const map = new Map();
-  for (const entry of listCodexFiles(config, env)) {
+  for (const entry of listCodexFiles(config, env, { includeCompressed })) {
     const id = codexFileId(entry.file);
     if (!map.has(id)) map.set(id, []);
     map.get(id).push(entry);
@@ -569,11 +569,14 @@ function outputParent(session, sessions) {
   return parents.length === 1 ? parents[0] : null;
 }
 
-export function describeSessions({ sessions, window, config, env, orchRoot, forkParentKeys, revisit = new Set() }) {
+export function describeSessions({ sessions, window, config, env, orchRoot, forkParentKeys, revisit = new Set(), extraAuditIds = new Set(), extraAuditOutputIds = new Set() }) {
   const excluded = { noMonoLoad: 0, audit: 0, configured: 0, noNewEvents: 0 };
-  const auditIds = new Set();
+  const auditIds = new Set(extraAuditIds);
   for (const session of sessions) {
     if (session.loads.some((load) => load.audit)) session.ids.forEach((id) => auditIds.add(id));
+    if (isHeadless(session, config) && session.ids.some((id) => extraAuditOutputIds.has(id.toLowerCase()))) {
+      session.ids.forEach((id) => auditIds.add(id));
+    }
   }
   // Subagents, Codex children and headless runs started by an audit session
   // (linked as below) are part of it, to any depth.
@@ -671,9 +674,24 @@ export function describeSessions({ sessions, window, config, env, orchRoot, fork
 export function loadAllSessions({ config, env, index, window, problems }) {
   const since = Date.parse(window.start);
   const skipped = [];
+  const skippedFiles = new Set();
+  const extraAuditIds = new Set();
+  const extraAuditOutputIds = new Set();
   const infos = [];
+  const recordSkipped = (entry) => {
+    if (skippedFiles.has(entry.file)) return;
+    skippedFiles.add(entry.file);
+    skipped.push(entry);
+  };
   const recordUnreadable = (file, host, error) => {
-    skipped.push({ file, host, reason: "unreadable", detail: `файл не читается: ${error?.code || error?.message || "unknown error"}` });
+    recordSkipped({ file, host, reason: "unreadable", detail: `файл не читается: ${error?.code || error?.message || "unknown error"}` });
+  };
+  const recordAuditHints = (info) => {
+    if (!info || !info.loads.some((load) => load.audit)) return;
+    const id = info.subagent ? `agent-${info.subagent.agentId}` : info.fileId;
+    if (id) extraAuditIds.add(id);
+    for (const sid of info.recordSessionIds || []) extraAuditIds.add(sid);
+    for (const oid of info.outputIds || []) extraAuditOutputIds.add(oid);
   };
   const inspect = (entries, host) => {
     for (const entry of entries) {
@@ -682,24 +700,30 @@ export function loadAllSessions({ config, env, index, window, problems }) {
         if (error.code !== "ENOENT") recordUnreadable(entry.file, host, error);
         continue;
       }
-      if (stat.mtimeMs <= since) continue;
+      if (!stat.isFile() || stat.mtimeMs <= since) continue;
       if (entry.compressed) {
-        skipped.push({ file: entry.file, host, reason: "compressed", detail: "сжатый файл .zst" });
+        recordSkipped({ file: entry.file, host, reason: "compressed", detail: "сжатый файл .zst" });
         continue;
       }
       const fileProblems = [];
-      let info;
-      try { info = parseFile(entry, host, index, config, fileProblems); } catch (readError) {
-        recordUnreadable(entry.file, host, readError);
-        continue;
+      let info = null;
+      let parseError = null;
+      try { info = parseFile(entry, host, index, config, fileProblems); } catch (error) {
+        parseError = error;
       }
       const unknown = fileProblems.filter((problem) => UNKNOWN_RECORD.test(problem.kind));
       if (unknown.length) {
         for (const problem of unknown) problems.push(problem);
         continue;
       }
+      if (parseError) {
+        if (parseError.code && typeof parseError.syscall === "string") recordUnreadable(entry.file, host, parseError);
+        else recordSkipped({ file: entry.file, host, reason: "unparsable", detail: `файл не разбирается: ${parseError.message}` });
+        continue;
+      }
       if (fileProblems.length) {
-        skipped.push({
+        recordAuditHints(info);
+        recordSkipped({
           file: entry.file,
           host,
           reason: "unparsable",
@@ -712,31 +736,53 @@ export function loadAllSessions({ config, env, index, window, problems }) {
   };
   inspect(listClaudeFiles(config, env, { includeCompressed: true, onError: (file, error) => recordUnreadable(file, "claude", error) }), "claude");
   inspect(listCodexFiles(config, env, { includeCompressed: true, onError: (file, error) => recordUnreadable(file, "codex", error) }), "codex");
-  skipped.sort((a, b) => a.file.localeCompare(b.file));
   const sessions = groupSessions(infos);
   const parentKeys = new Map();
-  const idIndex = codexIdIndex(config, env);
+  const idIndex = codexIdIndex(config, env, { includeCompressed: true });
   for (const session of sessions) {
     if (!session.forkedFrom || parentKeys.has(session.forkedFrom)) continue;
-    parentKeys.set(session.forkedFrom, forkParentKeys(session.forkedFrom, config, env, index, problems, idIndex));
+    parentKeys.set(session.forkedFrom, forkParentKeys(session.forkedFrom, config, env, index, problems, idIndex, recordSkipped));
   }
+  skipped.sort((a, b) => a.file.localeCompare(b.file));
   const tails = sessions.flatMap((session) => session.tails.map(({ file, offset, line }) => ({ session: session.id, file, offset, line })));
-  return { sessions, forkParentKeys: parentKeys, tails, skipped };
+  return { sessions, forkParentKeys: parentKeys, tails, skipped, extraAuditIds, extraAuditOutputIds };
 }
 
 // Event keys of a fork's parent, found by id in every Codex root regardless of file time.
-export function forkParentKeys(parentId, config, env, index, problems, idIndex = codexIdIndex(config, env)) {
+export function forkParentKeys(parentId, config, env, index, problems, idIndex = codexIdIndex(config, env, { includeCompressed: true }), recordSkipped = null) {
   const keys = new Set();
   for (const entry of idIndex.get(parentId) || []) {
+    if (entry.compressed) {
+      recordSkipped?.({ file: entry.file, host: "codex", reason: "compressed", detail: "сжатый файл .zst" });
+      continue;
+    }
     const fileProblems = [];
-    let info;
-    try { info = parseFile(entry, "codex", index, config, fileProblems); } catch { continue; }
+    let info = null;
+    let parseError = null;
+    try { info = parseFile(entry, "codex", index, config, fileProblems); } catch (error) {
+      parseError = error;
+    }
     const unknown = fileProblems.filter((problem) => UNKNOWN_RECORD.test(problem.kind));
     if (unknown.length) {
       for (const problem of unknown) problems.push(problem);
       continue;
     }
-    if (fileProblems.length) continue;
+    if (parseError) {
+      if (parseError.code && typeof parseError.syscall === "string") {
+        recordSkipped?.({ file: entry.file, host: "codex", reason: "unreadable", detail: `файл не читается: ${parseError.code || parseError.message}` });
+      } else {
+        recordSkipped?.({ file: entry.file, host: "codex", reason: "unparsable", detail: `файл не разбирается: ${parseError.message}` });
+      }
+      continue;
+    }
+    if (fileProblems.length) {
+      recordSkipped?.({
+        file: entry.file,
+        host: "codex",
+        reason: "unparsable",
+        detail: `файл не разбирается: строка ${fileProblems[0].line}: ${fileProblems[0].kind}`,
+      });
+    }
     info.events.forEach((event) => keys.add(event.copyKey));
   }
   return keys;
