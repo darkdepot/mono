@@ -144,15 +144,6 @@ export function atomicJson(file, value) {
   finally { fs.closeSync(fd); }
   fs.renameSync(temp, file); syncDir(path.dirname(file));
 }
-function readPsCommands() {
-  const commandOutput = execFileSync("ps", ["-ww", "-axo", "pid=,command="],
-    { encoding: "utf8", env: processCommandEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
-  return new Map(commandOutput.split("\n").filter(line => line.trim()).map(line => {
-    const match = /^\s*(\d+)(?:\s+(.*))?$/.exec(line);
-    if (!match) throw new Error("process commands unavailable");
-    return [Number(match[1]), match[2] ?? ""];
-  }));
-}
 function readDarwinCommands(pids) {
   const input = JSON.stringify({ pids });
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -166,7 +157,10 @@ function readDarwinCommands(pids) {
       return new Map(result);
     } catch {}
   }
-  return readPsCommands();
+  // Never fall back to Darwin ps command=/comm=/ucomm=: command=/comm= drop the
+  // kernel executable path on custom argv[0] and leak envp on empty argv[0],
+  // while ucomm= follows symlinks and drops paths. Fail closed instead.
+  return new Map();
 }
 // A dedicated process group preserves descendants after their parent exits.
 export function processTable() {
@@ -174,9 +168,19 @@ export function processTable() {
   // records. Isolate the probe so group observers never see their own child.
   // Read commands separately so date parsing cannot consume argv.
   const output = execFileSync("ps", ["-axo", "pid=,ppid=,pgid=,stat=,uid=,lstart="], { detached: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  const commands = process.platform === "darwin"
-    ? readDarwinCommands(output.trim().split("\n").filter(Boolean).map(line => Number(line.trim().split(/\s+/)[0])))
-    : readPsCommands();
+  let commands;
+  if (process.platform === "darwin") {
+    const pids = output.trim().split("\n").filter(Boolean).map(line => Number(line.trim().split(/\s+/)[0]));
+    commands = readDarwinCommands(pids);
+  } else {
+    const commandOutput = execFileSync("ps", ["-ww", "-axo", "pid=,command="],
+      { encoding: "utf8", env: processCommandEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
+    commands = new Map(commandOutput.split("\n").filter(line => line.trim()).map(line => {
+      const match = /^\s*(\d+)(?:\s+(.*))?$/.exec(line);
+      if (!match) throw new Error("process commands unavailable");
+      return [Number(match[1]), match[2] ?? ""];
+    }));
+  }
   const utcOutput = execFileSync("ps", ["-axo", "pid=,lstart="],
     { encoding: "utf8", env: utcProcessEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
   const epochs = new Map(utcOutput.split("\n").filter(line => line.trim()).map(line => {
