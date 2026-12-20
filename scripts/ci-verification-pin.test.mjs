@@ -9,10 +9,10 @@ import { atomicJson, packLayout, readJson } from "./runtime.mjs";
 import { deliveryConfig, validateCiVerification } from "./settings.mjs";
 import { ciVerificationTargetRefusal } from "./deploy-config.mjs";
 import { validateConfig } from "./project-config.mjs";
-import { settingsCheck } from "./settings-check.mjs";
+import { settingsCheck, settingsChoose } from "./settings-check.mjs";
 import { effectivePins, sha256File, unfinishedCiPinnedAttempts } from "./orchestrator/command-state.mjs";
 import { dispatchDeliveryPins } from "./orchestrator/dispatch.mjs";
-import { validatePreapplyDelivery } from "./orchestrator/preapply.mjs";
+import { validatePreapplyDelivery, validateWorktreeDelivery } from "./orchestrator/preapply.mjs";
 import {
   publishPackRelease,
   releaseVerificationFile,
@@ -353,4 +353,130 @@ test("MONO-883 U6/U15 rollback end-to-end: disabling releaseVerification is refu
   const published = publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.1.0", commit: r11.sha, githubRepo: "example/mono", push: false, gh: ghWithPrev10, env: f.env });
   assert.equal(published.ok, true);
   assert.equal(published.statusPosted, true);
+});
+
+test("MONO-883 regression(1): settingsChoose refuses disabling releaseVerification or switching to vercel while ciVerification is enabled or CI-pinned attempts are unfinished", async t => {
+  const f = makeGitRepo(t);
+  const head = "e".repeat(40);
+  const cfgCiOn = baseProductConfig({ targets: [{ kind: "pack" }], releaseVerification: true, ciVerification: CI_OPT, extra: { qa: { beforeMerge: false } } });
+  f.commitConfig("1.0.0", cfgCiOn);
+
+  // Even with an empty worker registry, disabling ciVerification and releaseVerification in one settingsChoose write is refused.
+  await assert.rejects(
+    () => settingsChoose({
+      repo: f.repo, root: f.root, home: f.home, env: f.env,
+      values: { "orchestration.delivery.ciVerification": null, "orchestration.delivery.releaseVerification": false },
+      host: { delivery: () => ({ ok: true }) },
+    }),
+    /нельзя выключать orchestration\.delivery\.releaseVerification, пока включён orchestration\.delivery\.ciVerification/,
+  );
+
+  // Switching deploy.targets to vercel while disabling ciVerification in the same write is also refused.
+  await assert.rejects(
+    () => settingsChoose({
+      repo: f.repo, root: f.root, home: f.home, env: f.env,
+      values: { "orchestration.delivery.ciVerification": null, "deploy.targets": [VERCEL_TARGET] },
+      host: { delivery: () => ({ ok: true }) },
+    }),
+    /нельзя менять deploy\.targets на несовместимые с CI, пока включён orchestration\.delivery\.ciVerification/,
+  );
+
+  // Rollback step 1: turning off ciVerification alone (keeping releaseVerification: true and pack target) succeeds.
+  await settingsChoose({
+    repo: f.repo, root: f.root, home: f.home, env: f.env,
+    values: { "orchestration.delivery.ciVerification": null },
+    host: { delivery: () => ({ ok: true }) },
+  });
+  const afterStep1 = readJson(path.join(f.repo, ".agents/mono-workflow.config.json"));
+  assert.equal(afterStep1.orchestration.delivery.ciVerification, null);
+  assert.equal(afterStep1.orchestration.delivery.releaseVerification, true);
+
+  // With an unfinished CI-pinned attempt, both disabling releaseVerification and switching deploy.targets to vercel are refused.
+  writeAttemptFixture({ root: f.root, repo: f.repo, issue: "MONO-920", attempt: 1, head, ciVerification: CI_OPT, landed: false });
+  await assert.rejects(
+    () => settingsChoose({
+      repo: f.repo, root: f.root, home: f.home, env: f.env,
+      values: { "orchestration.delivery.releaseVerification": false },
+      host: { delivery: () => ({ ok: true }) },
+    }),
+    /незавершённые попытки с пином CI \(MONO-920 a1\)/,
+  );
+  await assert.rejects(
+    () => settingsChoose({
+      repo: f.repo, root: f.root, home: f.home, env: f.env,
+      values: { "deploy.targets": [VERCEL_TARGET] },
+      host: { delivery: () => ({ ok: true }) },
+    }),
+    /нельзя менять deploy\.targets.*незавершённые попытки с пином CI \(MONO-920 a1\)/,
+  );
+
+  // Once the CI-pinned attempt lands, both changes succeed.
+  writeAttemptFixture({ root: f.root, repo: f.repo, issue: "MONO-920", attempt: 1, head, ciVerification: CI_OPT, landed: true });
+  await settingsChoose({
+    repo: f.repo, root: f.root, home: f.home, env: f.env,
+    values: { "orchestration.delivery.releaseVerification": false, "deploy.targets": [VERCEL_TARGET] },
+    host: { delivery: () => ({ ok: true }) },
+  });
+  const afterStep2 = readJson(path.join(f.repo, ".agents/mono-workflow.config.json"));
+  assert.equal(afterStep2.orchestration.delivery.releaseVerification, false);
+  assert.deepEqual(afterStep2.deploy.targets, [VERCEL_TARGET]);
+});
+
+test("MONO-883 regression(2): preapply and settingsCheck refuse switching deploy.targets to vercel while CI is enabled on BASE or CI-pinned attempts are unfinished", async t => {
+  const f = makeGitRepo(t);
+  const head = "f".repeat(40);
+  const cfgCiOn = baseProductConfig({ targets: [{ kind: "pack" }], releaseVerification: true, ciVerification: CI_OPT, extra: { qa: { beforeMerge: false } } });
+  const cfgCiOff = baseProductConfig({ targets: [{ kind: "pack" }], releaseVerification: true, ciVerification: null, extra: { qa: { beforeMerge: false } } });
+  const cfgVercel = baseProductConfig({ targets: [VERCEL_TARGET], releaseVerification: true, ciVerification: null, extra: { qa: { beforeMerge: false } } });
+  const preapplyManifestFor = cfg => {
+    const bytes = JSON.stringify(cfg, null, 2) + "\n";
+    return { entries: [{ path: ".agents/mono-workflow.config.json", sha256: sha256(bytes), bytes }] };
+  };
+
+  // BASE has pack + CI enabled -> preapply disables CI and switches deploy.targets to vercel while keeping releaseVerification: true -> refused.
+  assert.throws(
+    () => validatePreapplyDelivery(preapplyManifestFor(cfgVercel), { baseConfig: cfgCiOn, root: f.root }),
+    /нельзя менять deploy\.targets на несовместимые с CI при включённом ciVerification на BASE/,
+  );
+
+  // BASE has CI off, but unfinished CI-pinned attempt exists -> switching deploy.targets to vercel is refused in preapply and settingsCheck.
+  writeAttemptFixture({ root: f.root, repo: f.repo, issue: "MONO-921", attempt: 1, head, ciVerification: CI_OPT, landed: false });
+  assert.throws(
+    () => validatePreapplyDelivery(preapplyManifestFor(cfgVercel), { baseConfig: cfgCiOff, root: f.root }),
+    /нельзя менять deploy\.targets.*незавершённые попытки с пином CI \(MONO-921 a1\)/,
+  );
+  f.commitConfig("1.0.0", cfgVercel);
+  const check = await settingsCheck({
+    repo: f.repo, root: f.root, home: f.home, env: f.env, roles: [],
+    host: { delivery: () => ({ ok: true }) },
+  });
+  assert.ok(check.errors.some(line => /нельзя менять deploy\.targets.*MONO-921 a1/.test(line)), check.errors.join("; "));
+});
+
+test("MONO-883 regression(3): validateWorktreeDelivery catches preapplied releaseVerification disable or config removal after a concurrent CI-pinned attempt registers", t => {
+  const f = makeGitRepo(t);
+  const head = "1".repeat(40);
+  const cfgCiOn = baseProductConfig({ targets: [{ kind: "pack" }], releaseVerification: true, ciVerification: CI_OPT, extra: { qa: { beforeMerge: false } } });
+  const cfgCiOff = baseProductConfig({ targets: [{ kind: "pack" }], releaseVerification: true, ciVerification: null, extra: { qa: { beforeMerge: false } } });
+  const cfgReleaseOff = baseProductConfig({ targets: [{ kind: "pack" }], releaseVerification: false, ciVerification: null, extra: { qa: { beforeMerge: false } } });
+
+  // BASE has CI off + releaseVerification: true; branch preapplies releaseVerification: false.
+  const base = f.commitConfig("1.0.0", cfgCiOff);
+  f.commitConfig("1.0.1", cfgReleaseOff);
+  assert.doesNotThrow(() => validateWorktreeDelivery(f.repo, base.sha, { root: f.root }));
+
+  // Concurrent CI-pinned attempt registers before spawn acquires launch.lock -> direct retry check refuses.
+  writeAttemptFixture({ root: f.root, repo: f.repo, issue: "MONO-930", attempt: 1, head, ciVerification: CI_OPT, landed: false });
+  assert.throws(
+    () => validateWorktreeDelivery(f.repo, base.sha, { root: f.root }),
+    /незавершённые попытки с пином CI \(MONO-930 a1\)/,
+  );
+
+  // Removing .agents/mono-workflow.config.json in worktree when BASE has ciVerification enabled is also refused.
+  const ciBase = f.commitConfig("1.0.2", cfgCiOn);
+  fs.rmSync(path.join(f.repo, ".agents/mono-workflow.config.json"));
+  assert.throws(
+    () => validateWorktreeDelivery(f.repo, ciBase.sha, { root: f.root }),
+    /при включённом ciVerification на BASE/,
+  );
 });

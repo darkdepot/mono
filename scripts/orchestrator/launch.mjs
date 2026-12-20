@@ -13,6 +13,7 @@ import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger, stopHostGroup } from "../review-rounds.mjs";
 import { checkLogins, checkModels } from "../login-preflight.mjs";
 import { isMcpServerName, orchestrationTools } from "../settings.mjs";
+import { validateWorktreeDelivery } from "./preapply.mjs";
 import { codexFoundTools, sharedToolUrls } from "../transports/codex-cli.mjs";
 import { deliveryTiming } from "./command-state.mjs";
 import { roundLimit, workerTiming } from "../timing.mjs";
@@ -527,6 +528,7 @@ export async function spawnWorker(request, preparation = {}) {
           throw new Error("Workbench: нет записи PREAPPLY. Повторите dispatch с --preapply");
       }
       const preparedPrompt = await preparation.beforeStart?.();
+      validateWorktreeDelivery(request.worktree, request.base, { root: request.root, packRoot: request.packRoot });
       startGate(request, { beforeSpawn: true });
       if (!path.isAbsolute(request.dispatchFile ?? "")) throw new Error("absolute dispatch file required");
       const dispatch = fs.readFileSync(request.dispatchFile, "utf8");

@@ -299,6 +299,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
     launchMerge = mergeBaseOnLaunch({ worktree, branch, base, issue, attempt });
     if (launchMerge.commit) appendDispatch(`\n## Влитый main\n\nЗапуск влил базу ${base} коммитом слияния ${launchMerge.commit}.\n`);
     originalHead = git(worktree, "rev-parse", "HEAD");
+    if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
     preapplied = manifest ? applyPreapply(worktree, issue, manifest, base) : null;
     preapplyLine = preapplied ? `PREAPPLY ${issue} ${preapplied.fromBase ? "base " : ""}${preapplied.commit} per mandate ${mandate}` : null;
     if (preapplied && (!fs.existsSync(ledgerFile) || !fs.readFileSync(ledgerFile, "utf8").split("\n").some(line => line.endsWith(` ${preapplyLine}`)))) {
