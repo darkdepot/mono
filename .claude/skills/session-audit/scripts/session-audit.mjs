@@ -104,6 +104,7 @@ function main() {
     throw new AuditError(`unknown command ${command}\n${USAGE}`);
   }
   console.log(JSON.stringify(result, null, 2));
+  if (command === "collect" && result?.summary) console.error(result.summary);
   return 0;
 }
 

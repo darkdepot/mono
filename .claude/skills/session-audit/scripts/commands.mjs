@@ -113,13 +113,18 @@ export function collectSources(orchRoot, window, config, env = process.env) {
           if (fs.statSync(file).size > 16 << 20) return;
           text = fs.readFileSync(file, "utf8");
         } catch { return; }
-        const times = (text.match(ISO) || []).map((stamp) => Date.parse(stamp)).filter(Number.isFinite);
-        if (!times.length) return;
-        const time = Math.max(...times);
+        let time = null;
+        for (const [stamp] of text.matchAll(ISO)) {
+          const parsed = Date.parse(stamp);
+          if (Number.isFinite(parsed) && (time === null || parsed > time)) time = parsed;
+        }
+        if (time === null) return;
         if (inWindowMs(time, window)) sources.reports.push({ kind: source.kind, product, path: file, ts: new Date(time).toISOString() });
       });
     }
-    sources.reports.push(...collectReceipts(orchRoot, product, window, env, config));
+    for (const receipt of collectReceipts(orchRoot, product, window, env, config)) {
+      sources.reports.push(receipt);
+    }
   }
   return sources;
 }
@@ -173,17 +178,17 @@ export function silentMinutes(sessionId, config, env, now) {
   return last === null ? null : Math.floor((Date.parse(now) - last) / 60000);
 }
 
-export function buildMap({ config, env, repo, window, passUuid, startedAt, dataRoot, revisitTails = [] }) {
+function buildCollection({ config, env, repo, window, passUuid, startedAt, dataRoot, revisitTails = [] }) {
   const index = new TagIndex(repo);
   const problems = [];
-  const { sessions, forkParentKeys, tails } = loadAllSessions({ config, env, index, window, problems });
+  const { sessions, forkParentKeys, tails, skipped } = loadAllSessions({ config, env, index, window, problems });
   failOnProblems(problems);
   const orchRoot = orchestratorRoot(env);
   const revisit = new Set(revisitTails.map((tail) => `${tail.file}|${tail.offset}`));
-  const { sessions: described, excluded } = describeSessions({ sessions, window, config, env, orchRoot, forkParentKeys, revisit });
+  const { sessions: described, excluded, read } = describeSessions({ sessions, window, config, env, orchRoot, forkParentKeys, revisit });
   const sources = collectSources(orchRoot, window, config, env);
   const queueLength = readQueue(dataRoot).length;
-  return {
+  const map = {
     schema: MAP_SCHEMA,
     passUuid,
     startedAt,
@@ -195,6 +200,21 @@ export function buildMap({ config, env, repo, window, passUuid, startedAt, dataR
     deferredTails: tails,
     queueLength,
   };
+  const collectReport = {
+    schema: 1,
+    passUuid,
+    startedAt,
+    window,
+    summary: `прочитано ${read.length}, пропущено ${skipped.length}`,
+    counts: { read: read.length, inMap: described.length, skipped: skipped.length },
+    read,
+    skipped,
+  };
+  return { map, collectReport };
+}
+
+export function buildMap(args) {
+  return buildCollection(args).map;
 }
 
 export function collect({ env = process.env, sessionId, now, takeOver = false } = {}) {
@@ -233,10 +253,18 @@ export function collect({ env = process.env, sessionId, now, takeOver = false } 
     const passUuid = pass ? pass.uuid : crypto.randomUUID();
     const startedAt = pass ? pass.startedAt : at;
     const revisitTails = Array.isArray(state.deferredTails) ? state.deferredTails : [];
-    const map = buildMap({ config, env, repo, window, passUuid, startedAt, dataRoot, revisitTails });
+    const { map, collectReport } = buildCollection({ config, env, repo, window, passUuid, startedAt, dataRoot, revisitTails });
     const sourceCount = map.sources.ledger.length + map.sources.reports.length;
     if (!pass && map.sessions.length === 0 && sourceCount === 0 && map.queueLength === 0 && !queuedFindings(dataRoot)) {
-      return { nothingNew: true, window, written: false, deferredTails: map.deferredTails.length };
+      return {
+        nothingNew: true,
+        window,
+        written: false,
+        deferredTails: map.deferredTails.length,
+        summary: collectReport.summary,
+        read: collectReport.read.length,
+        skipped: collectReport.skipped.length,
+      };
     }
     if (!pass) {
       // Compare-and-write: still no pass when the new one is written.
@@ -251,11 +279,16 @@ export function collect({ env = process.env, sessionId, now, takeOver = false } 
     }
     assertFence(dataRoot, passUuid, sessionId);
     const mapFile = writeJsonAtomic(dataRoot, ["runs", passUuid, "map.json"], map);
+    const reportFile = writeJsonAtomic(dataRoot, ["runs", passUuid, "collect-report.json"], collectReport);
     return {
       passUuid,
       resumed,
       window,
       map: mapFile,
+      collectReport: reportFile,
+      summary: collectReport.summary,
+      read: collectReport.read.length,
+      skipped: collectReport.skipped.length,
       sessions: map.sessions.length,
       newEvents: map.counters.newEvents,
       sources: { ledger: map.sources.ledger.length, reports: map.sources.reports.length },
