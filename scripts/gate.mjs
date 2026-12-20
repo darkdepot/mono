@@ -305,9 +305,17 @@ const GIT_ROUTING = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_D
 const MONO_REPO = "darkdepot/mono";
 const VALIDATION_FILES = [".github/workflows/validate.yml", "scripts/verify.mjs", "scripts/ci-wait-parts.mjs",
   "scripts/host-verification-sandbox.mjs", "scripts/host-verification-sandbox.test.mjs"];
-export const MAC_TESTS = ["--test", "--test-concurrency=2",
-  "--test-name-pattern=watcher shares configured clocks|Claude refuses a write grant|cleanup after parent exit|MONO-585: recipe leaves|MONO-666",
+const SANDBOX_TEST = "macOS sandbox permits";
+const MAC_PATTERNS = ["watcher shares configured clocks", "Claude refuses a write grant", "cleanup after parent exit", "MONO-585: recipe leaves", "MONO-666"];
+export const MAC_TESTS = ["--test", "--test-reporter=tap", "--test-concurrency=2",
+  `--test-name-pattern=^(${MAC_PATTERNS.join("|")})`,
   "scripts/delivery-runtime.test.mjs", "scripts/claude-worker.test.mjs", "scripts/skills-process.test.mjs", "scripts/qa-gpt-launch.test.mjs"];
+// Node can report a passing file when its name filter selects no tests.
+function requireMacTests(tap, patterns) {
+  const passed = [...tap.matchAll(/^ok \d+ - (.+)$/gm)].map(match => match[1]).filter(name => !/ # (SKIP|TODO)\b/i.test(name));
+  for (const prefix of patterns) requireThat(passed.some(name => name.startsWith(prefix)), `no passing macOS test for ${prefix}`);
+}
+
 const standardMono = pins => pins.shipRepo === MONO_REPO && pins.verification.command === "node" &&
   canonical(pins.verification.args) === canonical(["scripts/verify.mjs"]);
 
@@ -378,16 +386,19 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       preparing = "host verification sandbox";
       sandbox = hostVerificationSandbox(checkout, tempRoot);
       probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
+      if (ci || (mono && process.platform === "darwin")) {
+        delete env.MONO_TEST_SHARD;
+        delete env.MONO_TEST_SHARD_REPORT;
+        delete env.NODE_TEST_CONTEXT;
+      }
       if (mono && process.platform === "darwin") {
         // Seatbelt cannot be nested. Only the installed pack's trusted test
         // runs here. All code from the head still runs inside Seatbelt.
         preparing = "installed macOS sandbox test";
-        delete env.MONO_TEST_SHARD;
-        delete env.MONO_TEST_SHARD_REPORT;
-        delete env.NODE_TEST_CONTEXT;
         const testEnv = { ...env, MONO_REQUIRE_HOST_SANDBOX: "1" };
-        execFileSync(process.execPath, ["--test", "--test-name-pattern=^macOS sandbox permits", path.join(scriptDir, "host-verification-sandbox.test.mjs")],
+        execFileSync(process.execPath, ["--test", "--test-reporter=tap", `--test-name-pattern=^${SANDBOX_TEST}`, path.join(scriptDir, "host-verification-sandbox.test.mjs")],
           { cwd: scriptDir, env: testEnv, stdio: ["ignore", fd, fd], timeout: 60_000 });
+        requireMacTests(fs.readFileSync(log, "utf8"), [SANDBOX_TEST]);
       }
     } catch (cause) {
       const error = `${preparing} failed: ${cause.message}`;
@@ -424,6 +435,10 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
     let text, logError;
     try { text = fs.readFileSync(log, "utf8"); }
     catch (cause) { text = logError = `host verification log unavailable: ${cause.message}`; }
+    if (ci && exitCode === 0 && !logError) {
+      try { requireMacTests(text, MAC_PATTERNS); }
+      catch (cause) { logError = cause.message; text += "\n" + logError; }
+    }
     return { command, args, host: true, head, ...(ci ? { ci, hostArgs: MAC_TESTS } : {}), exitCode: registered === true && !logError ? exitCode ?? 1 : 1,
       ...((logError ?? error) ? { error: logError ?? error } : {}),
       ...(registered !== true ? { error: `verification group registration failed: ${registered}` } : {}), ...(descendants ? { descendants } : {}),

@@ -2234,3 +2234,29 @@ test("a Mono release reuses only a settled full pass for the same attempt, head 
   fs.writeFileSync(hostRunMarker(root, collectionId), JSON.stringify({ collectionId, pinsFile: pins.file }));
   assert.equal(releasePass(root, pins, head, base), undefined);
 });
+
+test("macOS review fails when the selected files have no matching tests", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-empty-mac-tests-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, "repo"), evidence = path.join(root, "evidence");
+  fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
+  if (!usableHostVerificationSandbox(t, repo, fs.mkdtempSync(path.join(root, "probe-")))) return;
+  for (const file of MAC_TESTS.filter(arg => arg.endsWith(".test.mjs"))) {
+    fs.writeFileSync(path.join(repo, file), 'import test from "node:test"; test("renamed", () => {});\n');
+  }
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-q");
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+  const head = git("rev-parse", "HEAD"), id = `preflight-collect:${head}:1`;
+  const pins = path.join(root, "dispatch", "MONO-1-a1", "pins.json");
+  fs.mkdirSync(path.dirname(pins), { recursive: true });
+  fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
+  try {
+    const proof = await runHostVerification({ command: process.execPath, args: [], mono: true, ci: { head } }, repo, head, evidence, id, pins);
+    assert.equal(proof.exitCode, 1, proof.tail);
+    assert.match(proof.error, /no passing macOS test for watcher shares configured clocks/);
+  } finally {
+    settleHostRun(evidence, id, pins);
+  }
+});
