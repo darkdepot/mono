@@ -69,7 +69,7 @@ Tech Spec:
 
 Issue:
 
-- One independent verifiable goal and one PR contract (with `Размер:` in `Зависимости`, except `доводка`).
+- One independent verifiable goal and one PR contract (new package Issues carry `Размер:` in `Зависимости`, except `доводка`; issue-only and legacy package Issues do not require it).
 - Includes `Прочитать сначала` / Read first context, context snapshot, validation, acceptance, and non-goals.
 - States `AFK` or `HITL`, dependencies, and blockers.
 - For bug/perf work, includes current vs desired behavior and a reproduction, baseline, or feedback-loop expectation.
