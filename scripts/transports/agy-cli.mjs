@@ -72,6 +72,19 @@ function startIdentity(event) {
   return { thread_id: event.conversation_id, ...(model ? { model } : {}) };
 }
 
+function verifyIdentity(identity, entry) {
+  if (entry.thread_id && identity.thread_id !== entry.thread_id) {
+    throw new Error(`agy-cli startup conversation differs from pinned conversation: expected ${entry.thread_id}, observed ${identity.thread_id}`);
+  }
+  const { cliModel } = resolveAgyModel(
+    entry.model_launch.model_parameter,
+    entry.model_launch.effort_parameter
+  );
+  if (identity.model !== cliModel) {
+    throw new Error(`agy-cli startup model differs from requested model: ${entry.model_policy?.role ?? "worker-default"} requested ${cliModel}, observed ${identity.model ?? "none"}`);
+  }
+}
+
 function stringsIn(value, collected = []) {
   if (typeof value === "string") collected.push(value);
   else if (Array.isArray(value)) for (const item of value) stringsIn(item, collected);
@@ -86,39 +99,70 @@ function commandLineOf(update) {
   return typeof params?.CommandLine === "string" ? params.CommandLine : "";
 }
 
+function runStartOffset(entry) {
+  const direct = Number.isSafeInteger(entry?.logOffset) && entry.logOffset >= 0 ? entry.logOffset : null;
+  const resumed = Number.isSafeInteger(entry?.last_resume?.logOffset) && entry.last_resume.logOffset >= 0 ? entry.last_resume.logOffset : null;
+  if (direct !== null && resumed !== null) return Math.max(direct, resumed);
+  return direct ?? resumed ?? 0;
+}
+
+function readLogFromOffset(logPath, startOffset) {
+  let fd;
+  try {
+    fd = fs.openSync(logPath, "r");
+    const { size } = fs.fstatSync(fd);
+    if (size < startOffset) return null;
+    if (size === startOffset) return "";
+    const length = size - startOffset;
+    const buffer = Buffer.alloc(length);
+    let received = 0;
+    while (received < length) {
+      const count = fs.readSync(fd, buffer, received, length - received, startOffset + received);
+      if (!count) break;
+      received += count;
+    }
+    return buffer.subarray(0, received).toString("utf8");
+  } catch { return null; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
 function scanConversationState(entry) {
+  if (!entry?.log || typeof entry.thread_id !== "string" || !entry.thread_id) return null;
+  const startOffset = runStartOffset(entry);
+  const text = readLogFromOffset(entry.log, startOffset);
+  if (text === null) return null;
   let currentConversation = null;
+  let initCount = 0;
   const activeCommands = new Map();
   let lastResult = null;
-  try {
-    for (const line of fs.readFileSync(entry.log, "utf8").split("\n")) {
-      if (!line.trim()) continue;
-      let event; try { event = JSON.parse(line); } catch { continue; }
-      if (event.event === "init" && typeof event.conversation_id === "string" && event.conversation_id) {
-        currentConversation = event.conversation_id;
-        activeCommands.clear();
-        lastResult = null;
-        continue;
-      }
-      if (currentConversation !== entry.thread_id) continue;
-      if (event.event === "result" && event.result?.conversation_id === entry.thread_id) {
-        activeCommands.clear();
-        lastResult = event.result;
-        continue;
-      }
-      if (event.event !== "step_update") continue;
-      const update = event.step_update;
-      if (update?.conversation_id !== entry.thread_id || update?.step_type !== "tool") continue;
-      const key = String(update.step_index ?? "");
-      if (!key) continue;
-      if (update.state === "ACTIVE" && update.tool_name === "run_command") {
-        activeCommands.set(key, commandLineOf(update));
-      } else if (update.state !== "ACTIVE") {
-        activeCommands.delete(key);
-      }
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    let event; try { event = JSON.parse(line); } catch { continue; }
+    if (event.event === "init" && typeof event.conversation_id === "string" && event.conversation_id) {
+      currentConversation = event.conversation_id;
+      initCount += 1;
+      activeCommands.clear();
+      lastResult = null;
+      continue;
     }
-  } catch { return null; }
-  return { currentConversation, activeCommands, lastResult };
+    if (currentConversation !== entry.thread_id) continue;
+    if (event.event === "result" && event.result?.conversation_id === entry.thread_id) {
+      activeCommands.clear();
+      lastResult = event.result;
+      continue;
+    }
+    if (event.event !== "step_update") continue;
+    const update = event.step_update;
+    if (update?.conversation_id !== entry.thread_id || update?.step_type !== "tool") continue;
+    const key = String(update.step_index ?? "");
+    if (!key) continue;
+    if (update.state === "ACTIVE" && update.tool_name === "run_command") {
+      activeCommands.set(key, commandLineOf(update));
+    } else if (update.state !== "ACTIVE") {
+      activeCommands.delete(key);
+    }
+  }
+  return { currentConversation, initCount, activeCommands, lastResult, startOffset };
 }
 
 function waitingCommand(entry, issue, attempt) {
@@ -137,8 +181,9 @@ function waitingCommand(entry, issue, attempt) {
 
 function runningCommandState(entry) {
   const state = scanConversationState(entry);
-  return state && state.currentConversation === entry.thread_id && state.activeCommands.size > 0
-    ? { conversation_id: entry.thread_id } : null;
+  if (!state || state.currentConversation !== entry.thread_id || state.activeCommands.size === 0) return null;
+  const firstStep = state.activeCommands.keys().next().value;
+  return `${entry.thread_id}:${state.startOffset}:${state.initCount}:${firstStep}`;
 }
 
 function turnState(entry) {
@@ -187,12 +232,19 @@ function reportsThreadTotals(series) {
 }
 
 function attemptUsage(parsed, source) {
-  const usage = zeroUsage(), errors = [], series = [];
+  const usage = zeroUsage(), errors = [], byConversation = new Map();
   let turns = 0, lastUsage = null, unfinished = false, interrupted = false;
+  let primaryConversation = null, currentConversation = null, conversationMismatch = false;
   for (const { value, line } of parsed.events) {
     if (value?.event === "init") {
       if (unfinished) interrupted = true;
       unfinished = true;
+      const cid = typeof value.conversation_id === "string" && value.conversation_id ? value.conversation_id : null;
+      if (cid) {
+        if (primaryConversation === null) primaryConversation = cid;
+        else if (cid !== primaryConversation) conversationMismatch = true;
+        currentConversation = cid;
+      }
       continue;
     }
     if (value?.event === "step_update") {
@@ -202,6 +254,11 @@ function attemptUsage(parsed, source) {
     if (value?.event !== "result") continue;
     unfinished = false;
     const res = value.result;
+    const cid = typeof res?.conversation_id === "string" && res.conversation_id ? res.conversation_id : currentConversation;
+    if (cid) {
+      if (primaryConversation === null) primaryConversation = cid;
+      else if (cid !== primaryConversation) conversationMismatch = true;
+    }
     if (res?.status !== "SUCCESS") {
       interrupted = true;
       const raw = res?.usage;
@@ -211,15 +268,26 @@ function attemptUsage(parsed, source) {
     }
     const measured = normalizedUsage(res?.usage, `${source}:${line}`, errors);
     if (!measured) continue;
-    series.push(measured);
+    const key = cid ?? "";
+    if (!byConversation.has(key)) byConversation.set(key, []);
+    byConversation.get(key).push(measured);
     lastUsage = measured;
     turns += 1;
   }
-  const counting = reportsThreadTotals(series) ? "thread-total" : "per-turn";
-  if (counting === "thread-total") addUsage(usage, lastUsage);
-  else for (const measured of series) addUsage(usage, measured);
+  let anyThreadTotal = false;
+  for (const series of byConversation.values()) {
+    if (reportsThreadTotals(series)) {
+      anyThreadTotal = true;
+      addUsage(usage, series.at(-1));
+    } else {
+      for (const measured of series) addUsage(usage, measured);
+    }
+  }
+  const counting = byConversation.size > 1 ? "per-conversation"
+    : anyThreadTotal ? "thread-total" : "per-turn";
   errors.push(...parsed.errors.map(error => `${source}:${error}`));
   const status = errors.length ? unavailable("worker logs contain malformed JSON or invalid turn usage")
+    : conversationMismatch ? "incomplete: attempt resumed into a different conversation"
     : unfinished || interrupted ? "incomplete: attempt interrupted before final usage"
     : turns === 0 ? unavailable("worker log contains no usage events") : "measured";
   return { usage: turns ? finalizeUsage(usage) : null, lastUsage, turns, counting, status, complete: status === "measured", errors };
@@ -282,6 +350,7 @@ export const agyCli = Object.freeze({
   invocation,
   resolveLinearPath,
   startIdentity,
+  verifyIdentity,
   waitingCommand,
   runningCommandState,
   turnState,

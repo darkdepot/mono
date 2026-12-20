@@ -311,7 +311,7 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
   const registryPath = path.join(root, "workers.json");
   const transport = workerTransport(entry.transport);
   const deadline = Date.now() + (transport.startupTimeoutMs ?? 120_000);
-  let offset = logOffset, pending = Buffer.alloc(0), threadId = null;
+  let offset = logOffset, pending = Buffer.alloc(0), threadId = null, exited = false;
   const state = {};
   while (Date.now() < deadline) {
     const fd = fs.openSync(entry.log, "r"); const buffer = Buffer.alloc(1024 * 1024); let size;
@@ -332,7 +332,11 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
         catch (error) { error.observedIdentity = state.identity; throw error; }
       } else {
         const observed = transport.startIdentity(event);
-        if (observed) { threadId = observed.thread_id; state.identity = observed; }
+        if (observed) {
+          try { transport.verifyIdentity?.(observed, entry); }
+          catch (error) { error.observedIdentity = observed; throw error; }
+          threadId = observed.thread_id; state.identity = observed;
+        }
       }
     }
     if (threadId) {
@@ -356,6 +360,7 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
           else if (state.identity?.model) {
             writer.model_launch.actual_model = state.identity.model;
             writer.model_launch.evidence = `${transport.transport} init identity`;
+            if (transport.verifyIdentity) writer.startup = { status: "ready", identity: state.identity };
           }
           if (writer.handshake === "wait" && !writer.procStart) throw new Error("waiting writer process start unavailable");
           atomicJson(registryPath, current);
@@ -363,12 +368,13 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
         });
       } catch (error) { if (error.code !== "ELOCKED") throw error; }
     }
-    try { process.kill(pid, 0); } catch {
+    if (exited) {
       if (transport.startupEvent) throw new Error(state.identity ? "Claude startup missing first successful response; inspect retained logs and retry"
         : "Claude startup missing identity; inspect retained logs and retry");
       throw new Error("spawn-fail: process " + pid + " exited before thread.started; attempt retained");
     }
-    await new Promise(resolve => setTimeout(resolve, transport.startupEvent ? 50 : 1000));
+    try { process.kill(pid, 0); } catch { exited = true; continue; }
+    await new Promise(resolve => setTimeout(resolve, transport.startupEvent || transport.verifyIdentity ? 50 : 1000));
   }
   throw new Error(transport.startupEvent ? state.identity
     ? "Claude startup missing first successful response in startup window; inspect retained logs and retry"
@@ -380,7 +386,8 @@ async function confirmStartup(root, entry, launched) {
   catch (error) {
     if (workerDeathCause(entry.log, undefined, launched) === MODEL_CAUSE)
       error.message = `model-unavailable: ${entry.model_policy.role} (${entry.model}): the CLI refused the requested model; see the attempt log`;
-    if (workerTransport(entry.transport)?.startupEvent) {
+    const transport = workerTransport(entry.transport);
+    if (transport?.startupEvent || transport?.verifyIdentity) {
       try { process.kill(launched.pid, "SIGTERM"); } catch (cause) { if (cause.code !== "ESRCH") throw cause; }
       await withLock(path.join(root, "launch.lock"), () => {
         const file = path.join(root, "workers.json"), registry = readJson(file);
@@ -713,7 +720,8 @@ export async function resumeWorker(request) {
   });
   if (launched.waiting) return launched;
   const collector = await startCollector(request.root, launched.entry);
-  if (!launched.entry.thread_id || workerTransport(launched.entry.transport)?.startupEvent) {
+  const transport = workerTransport(launched.entry.transport);
+  if (!launched.entry.thread_id || transport?.startupEvent || transport?.verifyIdentity) {
     try { return { ...await confirmStartup(request.root, launched.entry, launched), collector }; }
     catch (error) {
       // A refused startup delivered nothing either: its review retry must not stay effective.

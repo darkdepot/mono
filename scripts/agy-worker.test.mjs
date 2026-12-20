@@ -52,12 +52,17 @@ const record = ${JSON.stringify(modes.recordFile ?? null)};
 if (record) {
   fs.appendFileSync(record, JSON.stringify({ args, cwd: process.cwd() }) + "\\n");
 }
-const cid = value("--conversation") || "11111111-2222-4333-8444-555555555555";
-const model = value("--model") || "gemini-4-neon-high";
+const cid = ${JSON.stringify(modes.initConversation ?? null)} || value("--conversation") || "11111111-2222-4333-8444-555555555555";
+const model = ${JSON.stringify(modes.initModel ?? null)} || value("--model") || "gemini-4-neon-high";
 console.log(JSON.stringify({ event: "init", conversation_id: cid, init: { model, cwd: process.cwd(), tools: ["run_command", "view_file", "call_mcp_tool"], permission_mode: "always-proceed" } }));
-console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: cid, step_index: 0, state: "DONE", step_type: "user_input" } }));
-const turn = value("--conversation") ? 2 : 1;
-console.log(JSON.stringify({ event: "result", result: { conversation_id: cid, status: "SUCCESS", response: "ok", duration_seconds: 0.5, num_turns: turn, usage: { input_tokens: 100 * turn, output_tokens: 10 * turn, thinking_tokens: 5 * turn, cache_read_tokens: 50 * turn, total_tokens: 110 * turn } } }));
+const stayAliveMs = ${JSON.stringify(modes.stayAliveMs ?? 0)};
+if (stayAliveMs > 0) {
+  setTimeout(() => process.exit(0), stayAliveMs);
+} else {
+  console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: cid, step_index: 0, state: "DONE", step_type: "user_input" } }));
+  const turn = value("--conversation") ? 2 : 1;
+  console.log(JSON.stringify({ event: "result", result: { conversation_id: cid, status: "SUCCESS", response: "ok", duration_seconds: 0.5, num_turns: turn, usage: { input_tokens: 100 * turn, output_tokens: 10 * turn, thinking_tokens: 5 * turn, cache_read_tokens: 50 * turn, total_tokens: 110 * turn } } }));
+}
 `;
   write(bin, script);
   fs.chmodSync(bin, 0o700);
@@ -236,7 +241,9 @@ test("agy-cli tracks waitingCommand, runningCommandState, turnState, and error/i
   writeLines([init, waitStart]);
   assert.equal(transport.waitingCommand(entry, "MONO-99", 1), true);
   assert.equal(transport.waitingCommand(entry, "MONO-99", 2), false);
-  assert.deepEqual(transport.runningCommandState(entry), { conversation_id: cid });
+  const runningId = transport.runningCommandState(entry);
+  assert.equal(typeof runningId, "string");
+  assert.strictEqual(transport.runningCommandState(entry), runningId);
   assert.equal(transport.turnState(entry), null);
 
   writeLines([init, waitStart, waitDone]);
@@ -639,4 +646,302 @@ test("settingsCheck reports agy-cli delivery readiness and warns when complex wo
   assert.equal(result.delivery.ok, false);
   assert.match(result.text, /Исполнитель задач agy-cli \(семья роли worker-default\) не сможет вести задачи/);
   assert.ok(result.warnings.includes("сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Antigravity"));
+});
+
+async function setupLaunchFixture(t, issue = "AGY-FIX") {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-reg-")));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, "repo");
+  const root = path.join(scratch, "control");
+  const pack = path.join(scratch, "pack");
+  const skills = path.join(scratch, "skills");
+  const bin = path.join(scratch, "bin");
+  const evidence = path.join(scratch, "evidence");
+  const temp = path.join(scratch, "temp");
+  for (const dir of [repo, root, skills, bin, evidence, temp]) fs.mkdirSync(dir, { recursive: true });
+  copyPluginFixture(pack);
+
+  const git = (...args) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args], {
+    cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  git("init", "-b", `mono/${issue.toLowerCase()}`);
+  const configFile = path.join(repo, ".agents/mono-workflow.config.json");
+  write(configFile, {
+    schemaVersion: 1,
+    projectName: "Fixture Agy",
+    linearTeam: "Fixture",
+    languages: { linear: "Russian", repo: "English" },
+    models: {
+      roles: {
+        "worker-default": { engine: "antigravity", model: "gemini-4-neon", effort: "high" },
+        "worker-complex": { engine: "antigravity", model: "gemini-4-neon", effort: "xhigh" },
+        "code-review": { engine: "codex", model: codexReviewModel, effort: "high" },
+      },
+    },
+  });
+  git("add", ".");
+  git("commit", "-m", "fixture");
+  const base = git("rev-parse", "HEAD");
+  const gitDir = fs.realpathSync(git("rev-parse", "--absolute-git-dir"));
+  const reportsDir = path.join(root, "reports");
+  fs.mkdirSync(reportsDir, { recursive: true });
+  const roots = [...new Set([repo, reportsDir, gitDir, temp].map(p => fs.realpathSync(p)))].sort();
+  const dispatchFile = path.join(scratch, "dispatch.md");
+  write(dispatchFile, "# Fixture dispatch\n");
+  write(path.join(root, "control.json"), { state: "active", halt: false });
+  write(path.join(root, "workers.json"), {});
+
+  const savedEnv = { ...process.env };
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+    Object.assign(process.env, savedEnv);
+  });
+  process.env.PATH = `${bin}${path.delimiter}${savedEnv.PATH}`;
+  process.env.MONO_LOGIN_PROBE_BIN = fakeLoginBin;
+  process.env.MONO_FAKE_LOGIN = "{}";
+  writeWatcherFixture(root, process.env);
+
+  const { spawnWorker, resumeWorker } = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/launch.mjs")));
+  const { packLayout } = await import(pathToFileURL(path.join(pack, "scripts/runtime.mjs")));
+  const installed = packLayout(pack).identity();
+  const request = {
+    root, issue, worktree: repo, branch: `mono/${issue.toLowerCase()}`, base, packRoot: pack, skillsRoot: skills,
+    ...installed, dispatchFile, evidenceRoot: evidence, writable_roots: [temp], workerWritableRoots: roots,
+    gates: [], lifecycle_moves: [], config: configFile, product_name: "fixture-agy",
+    handshake: "resume", profile: "full", risk: "standard", critical: null, afk: true, openDecisions: 0,
+  };
+  return { scratch, root, bin, request, spawnWorker, resumeWorker };
+}
+
+async function waitForExit(pid, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try { process.kill(pid, 0); }
+    catch { return true; }
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  return false;
+}
+
+function watcherProcessFixture(root) {
+  const bin = path.join(root, "bin");
+  write(path.join(bin, "ps"), '#!/usr/bin/env node\nconsole.log("fixture-start");\n');
+  fs.chmodSync(path.join(bin, "ps"), 0o700);
+  return { ...process.env, PATH: bin + path.delimiter + process.env.PATH };
+}
+
+test("regression(1): agy deliveryReadiness uses agy mcp list enabled state without running a model probe", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-reg1-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // agy 1.6.1 exposes only enabled/disabled in `agy mcp list`; accepted limit is that an enabled
+  // broken stdio target (e.g. /bin/false) still passes without making a model call.
+  const recordFile = path.join(dir, "model-calls.jsonl");
+  const brokenEnabledBin = makeFakeAgy(path.join(dir, "broken-enabled"), {
+    mcpOutput: "NAME    TYPE   STATUS   COMMAND/URL\nlinear  stdio  enabled  /bin/false\n",
+    modes: { recordFile },
+  });
+  assert.deepEqual(
+    deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: brokenEnabledBin }, cwd: dir }),
+    { ok: true }
+  );
+  assert.equal(fs.existsSync(recordFile), false, "readiness must not launch a model turn");
+
+  // Non-enabled status or failed `agy mcp list` exit must fail cleanly.
+  const errorStatusBin = makeFakeAgy(path.join(dir, "error-status"), {
+    mcpOutput: "NAME    TYPE   STATUS  COMMAND/URL\nlinear  stdio  error   /bin/false\n",
+  });
+  const errored = deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: errorStatusBin }, cwd: dir });
+  assert.equal(errored.ok, false);
+  assert.match(errored.reason, /linear-unavailable: the linear MCP server in Antigravity is error/);
+
+  const nonZeroBin = makeFakeAgy(path.join(dir, "nonzero"), { mcpOutput: "", mcpExit: 1 });
+  const failed = deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: nonZeroBin }, cwd: dir });
+  assert.equal(failed.ok, false);
+  assert.match(failed.reason, /agy mcp list failed \(exit 1\)/);
+});
+
+test("regression(2): spawnWorker fails launch when agy init.model differs from pinned model", async t => {
+  const { root, bin, request, spawnWorker } = await setupLaunchFixture(t, "AGY-2");
+  makeFakeAgy(bin, {
+    mcpOutput: "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n",
+    modes: { initModel: "gemini-4-neon-low", stayAliveMs: 10_000 },
+  });
+
+  await assert.rejects(
+    () => spawnWorker(request),
+    /agy-cli startup model differs from requested model: worker-default requested gemini-4-neon-high, observed gemini-4-neon-low/
+  );
+  const saved = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-2"];
+  t.after(() => { if (saved?.pid) { try { process.kill(saved.pid, "SIGKILL"); } catch {} } });
+  assert.equal(saved.thread_id, null);
+  assert.equal(saved.startup.status, "refused");
+  assert.equal(saved.startup.identity.model, "gemini-4-neon-low");
+  assert.equal(saved.model_launch.actual_model, "gemini-4-neon-low");
+  assert.equal(await waitForExit(saved.pid), true, "refused worker process must be terminated");
+});
+
+test("regression(3): resumeWorker fails when agy opens a different conversation and attemptUsage does not merge conversations", async t => {
+  const { scratch, root, bin, request, spawnWorker, resumeWorker } = await setupLaunchFixture(t, "AGY-3");
+  const linearMcp = "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n";
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
+
+  const spawned = await spawnWorker(request);
+  t.after(() => {
+    for (const pid of [spawned.collector?.pid, spawned.pid]) {
+      if (pid) { try { process.kill(pid, "SIGTERM"); } catch {} }
+    }
+  });
+  assert.equal(spawned.thread_id, "cid-1");
+  assert.equal(await waitForExit(spawned.pid), true);
+
+  // Swap stub so resume opens cid-2 instead of pinned cid-1.
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-2", stayAliveMs: 10_000 } });
+  const resumeFile = path.join(scratch, "resume.md");
+  write(resumeFile, "Continue in cid-1");
+  await assert.rejects(
+    () => resumeWorker({ root, issue: "AGY-3", resumeFile }),
+    /agy-cli startup conversation differs from pinned conversation: expected cid-1, observed cid-2/
+  );
+  const saved = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-3"];
+  t.after(() => { if (saved?.pid) { try { process.kill(saved.pid, "SIGKILL"); } catch {} } });
+  assert.equal(saved.thread_id, "cid-1");
+  assert.equal(saved.startup.status, "refused");
+  assert.equal(saved.startup.identity.thread_id, "cid-2");
+  assert.equal(await waitForExit(saved.pid), true, "mismatched resume worker must be terminated");
+
+  // Journal containing cid-1 (120 tokens) + cid-2 (120 tokens) must sum to 240 and mark incomplete, never thread-total 120.
+  const mismatchLog = path.join(scratch, "AGY-3-mismatch.jsonl");
+  const lines = [
+    { type: "mono.launch", issue: "AGY-3", attempt: 1, model: "gemini-4-neon", effort: "high", model_launch: { case: "agy-cli", model_parameter: "gemini-4-neon", effort_parameter: "high" } },
+    { event: "init", conversation_id: "cid-1", init: { model: "gemini-4-neon-high" } },
+    { event: "result", result: { conversation_id: "cid-1", status: "SUCCESS", num_turns: 1, usage: { input_tokens: 100, output_tokens: 20, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 120 } } },
+    { event: "init", conversation_id: "cid-2", init: { model: "gemini-4-neon-high" } },
+    { event: "result", result: { conversation_id: "cid-2", status: "SUCCESS", num_turns: 1, usage: { input_tokens: 100, output_tokens: 20, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 120 } } },
+  ];
+  write(mismatchLog, lines.map(line => JSON.stringify(line)).join("\n") + "\n");
+  const parsed = workerLog(mismatchLog);
+  const measured = parsed.transport.attemptUsage(parsed, "AGY-3-mismatch.jsonl");
+  assert.equal(measured.complete, false);
+  assert.equal(measured.status, "incomplete: attempt resumed into a different conversation");
+  assert.equal(measured.counting, "per-conversation");
+  assert.equal(measured.usage.non_overlapping_total_tokens, 240);
+  assert.equal(measured.usage.input_tokens, 200);
+  assert.equal(measured.usage.output_tokens, 40);
+});
+
+test("regression(4): after resume before new init arrives, previous run result does not trigger completed-without-report or dead", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-reg4-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = watcherProcessFixture(root);
+  const transport = workerTransport("agy-cli");
+  const nowIso = new Date().toISOString();
+
+  // Case A: Run 1 ended with SUCCESS; Run 2 resumed (logOffset past Run 1) and has not emitted init yet.
+  const logSuccess = path.join(root, "logs", "AGY-4S-mono-deliver-a1.jsonl");
+  write(logSuccess, [
+    { event: "init", conversation_id: "cid-s", init: { model: "gemini-4-neon-high" } },
+    { event: "result", result: { conversation_id: "cid-s", status: "SUCCESS", usage: { input_tokens: 10, output_tokens: 5, thinking_tokens: 0, cache_read_tokens: 0 } } },
+  ].map(e => JSON.stringify(e)).join("\n") + "\n");
+  const offsetS = fs.statSync(logSuccess).size;
+  const entrySuccess = {
+    issue: "AGY-4S", stage: "mono-deliver", transport: "agy-cli", attempt: 1,
+    pid: process.pid, procStart: "fixture-start", thread_id: "cid-s", log: logSuccess,
+    logOffset: offsetS, last_resume: { pid: process.pid, thread_id: "cid-s", registeredAt: nowIso, logOffset: offsetS },
+  };
+
+  // Case B: Run 1 ended with ERROR; Run 2 resumed (logOffset past Run 1) and has not emitted init yet.
+  const logError = path.join(root, "logs", "AGY-4E-mono-deliver-a1.jsonl");
+  write(logError, [
+    { event: "init", conversation_id: "cid-e", init: { model: "gemini-4-neon-high" } },
+    { event: "result", result: { conversation_id: "cid-e", status: "ERROR", error: "transient error", usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0 } } },
+  ].map(e => JSON.stringify(e)).join("\n") + "\n");
+  const offsetE = fs.statSync(logError).size;
+  const entryError = {
+    issue: "AGY-4E", stage: "mono-deliver", transport: "agy-cli", attempt: 1,
+    pid: process.pid, procStart: "fixture-start", thread_id: "cid-e", log: logError,
+    logOffset: offsetE, last_resume: { pid: process.pid, thread_id: "cid-e", registeredAt: nowIso, logOffset: offsetE },
+  };
+
+  assert.equal(transport.turnState(entrySuccess), null);
+  assert.equal(transport.turnState(entryError), null);
+
+  write(path.join(root, "workers.json"), { "AGY-4S": entrySuccess, "AGY-4E": entryError });
+  write(path.join(root, "control.json"), { state: "active" });
+  const watch = spawnSync(process.execPath, ["scripts/watch-workers.mjs", "--root", root, "--once"], {
+    cwd: checkout, env, encoding: "utf8",
+  });
+  assert.equal(watch.status, 0, watch.stderr + watch.stdout);
+  assert.doesNotMatch(watch.stdout, /EVENT:(completed-without-report|failed|dead)/);
+  assert.equal(fs.existsSync(path.join(root, "deaths.json")), false, "live resumed process after Run 1 ERROR must not be recorded dead");
+
+  // Once Run 2 emits init, turnState stays null until Run 2 emits its own result.
+  fs.appendFileSync(logSuccess, JSON.stringify({ event: "init", conversation_id: "cid-s", init: { model: "gemini-4-neon-high" } }) + "\n");
+  fs.appendFileSync(logError, JSON.stringify({ event: "init", conversation_id: "cid-e", init: { model: "gemini-4-neon-high" } }) + "\n");
+  assert.equal(transport.turnState(entrySuccess), null);
+  assert.equal(transport.turnState(entryError), null);
+
+  fs.appendFileSync(logSuccess, JSON.stringify({ event: "result", result: { conversation_id: "cid-s", status: "SUCCESS", usage: { input_tokens: 20, output_tokens: 10, thinking_tokens: 0, cache_read_tokens: 0 } } }) + "\n");
+  fs.appendFileSync(logError, JSON.stringify({ event: "result", result: { conversation_id: "cid-e", status: "ERROR", error: "run 2 failed", usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0 } } }) + "\n");
+  assert.deepEqual(transport.turnState(entrySuccess), { status: "completed", session: "cid-s" });
+  assert.deepEqual(transport.turnState(entryError), { status: "failed", session: "cid-e" });
+});
+
+test("regression(5): runningCommandState keeps a stable identity for a hung command so watch-workers fires the 60-minute warning", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-reg5-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = watcherProcessFixture(root);
+  const pack = path.join(root, "pack");
+  copyPluginFixture(pack);
+  const watcher = path.join(pack, "scripts/watch-workers.mjs");
+  write(watcher, fs.readFileSync(watcher, "utf8").replace("const RUNNING_COMMAND_LIMIT_MS = 60 * 60 * 1000;", "const RUNNING_COMMAND_LIMIT_MS = 2000;"));
+
+  const issue = "AGY-5";
+  const log = path.join(root, "logs", `${issue}-mono-deliver-a1.jsonl`);
+  const entry = {
+    issue, stage: "mono-deliver", transport: "agy-cli", attempt: 1,
+    pid: process.pid, procStart: "fixture-start", thread_id: "cid-hung-5", log, logOffset: 0,
+  };
+  write(log, [
+    { event: "init", conversation_id: entry.thread_id, init: { model: "gemini-4-neon-high" } },
+    {
+      event: "step_update",
+      step_update: {
+        conversation_id: entry.thread_id, step_index: 3, state: "ACTIVE", step_type: "tool", tool_name: "run_command",
+        tool_info: { name: "run_command", parameters: { CommandLine: "sleep 9999" } },
+      },
+    },
+  ].map(e => JSON.stringify(e)).join("\n") + "\n");
+  const quiet = new Date(Date.now() - 7200_000);
+  fs.utimesSync(log, quiet, quiet);
+
+  const transport = workerTransport("agy-cli");
+  const firstId = transport.runningCommandState(entry);
+  const secondId = transport.runningCommandState(entry);
+  assert.ok(firstId);
+  assert.strictEqual(firstId, secondId, "repeated scans of the same hung command must return an identical token");
+
+  write(path.join(root, "workers.json"), { [issue]: entry });
+  write(path.join(root, "control.json"), { state: "active" });
+  const runner = path.join(root, "clock.mjs");
+  write(runner, `let clock = Date.now(); Date.now = () => clock;
+globalThis.setInterval = scan => {
+  clock += 1999; scan(); console.log("fixture:before-limit");
+  clock += 1; scan(); console.log("fixture:at-limit");
+  clock += 301000; scan(); console.log("fixture:after-repeat");
+};
+await import(${JSON.stringify(pathToFileURL(watcher).href)});
+`);
+  const run = spawnSync(process.execPath, [runner, "--root", root], { cwd: checkout, env, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr + run.stdout);
+  assert.doesNotMatch(run.stdout.split("fixture:before-limit")[0], /EVENT:stall/);
+  assert.match(run.stdout.split("fixture:at-limit")[0], new RegExp(`EVENT:stall ${issue}.*идёт команда дольше 60 минут`));
+  assert.equal((run.stdout.match(new RegExp(`EVENT:stall ${issue}`, "g")) ?? []).length, 1);
+
+  // Completing step 3 clears the running command state.
+  fs.appendFileSync(log, JSON.stringify({
+    event: "step_update",
+    step_update: { conversation_id: entry.thread_id, step_index: 3, state: "DONE", step_type: "tool", tool_name: "run_command" },
+  }) + "\n");
+  assert.equal(transport.runningCommandState(entry), null);
 });

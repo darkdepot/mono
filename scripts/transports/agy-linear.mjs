@@ -53,6 +53,8 @@ export function readAgyMcpServers({ bin = process.env.MONO_AGY_PROBE_BIN || "agy
 }
 
 // Probes `agy mcp list` for an enabled `linear` MCP server. Throws "linear-unavailable: ..." when absent or disabled.
+// CLI limit (agy 1.6.1): `agy mcp list` only exposes static configured status (enabled/disabled) with no health or
+// connection probe; a misconfigured enabled server (e.g. broken stdio target or expired OAuth) is not probed here.
 export function resolveLinearPath({ env = process.env, recorded = null, cwd = process.cwd(),
   bin = env.MONO_AGY_PROBE_BIN || "agy", servers } = {}) {
   if (recorded && recorded.kind !== "mcp") {
