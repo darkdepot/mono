@@ -1,15 +1,15 @@
 // MONO-507: a machine-wide limit on heavy work (review roles, host verification) shared by every orchestrator on the host.
 // A slot is a file slot-N holding its owner's pid, process start and a token. It is claimed only by an exclusive create
 // (a hard link of a fully written file, so a reader never sees it half written). A slot whose owner is gone (dead pid,
-// a pid reused by another process, or this process's own released claim) is reclaimed by renaming it to a unique
-// tombstone: only one renamer gets the file, and a renamer that got a live claim puts it back.
+// a pid reused by another process, or this process's own released claim) is reclaimed under an exclusive lock
+// on the dead file itself. The kernel drops that lock even if the reclaimer exits unexpectedly.
 // Slots are released when the work ends, on process exit and on SIGINT/SIGTERM (after the slot's stop action, which
 // ends work the slot covers, such as a detached host-verification group). A waiting claimant rejects on those signals.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { processStartEpoch } from './runtime.mjs';
+import { processStartEpoch, tryDescriptorLock } from './runtime.mjs';
 
 export const HOST_SLOTS_DEFAULT = 2;
 export const SLOT_POLL_MS = 2000;
@@ -96,27 +96,44 @@ function claimOne(file, label) {
   catch (error) { if (error.code === 'EEXIST') return null; throw error; }
   finally { try { fs.unlinkSync(temp); } catch {} }
 }
-// Moves a dead claim aside. Only one renamer gets a given file; one that got a live claim (it changed since it was
-// read) puts it back with an exclusive link and leaves the slot to its owner.
-function reclaim(file, seen) {
-  const tomb = `${file}.dead-${crypto.randomUUID()}`;
-  try { fs.renameSync(file, tomb); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
-  const moved = readOwner(tomb);
-  if (moved?.token !== seen?.token || (moved?.token === undefined && !moved?.garbage)) { try { fs.linkSync(tomb, file); } catch {} }
-  try { fs.unlinkSync(tomb); } catch {}
+function reclaim(file, beforeReclaim) {
+  let fd;
+  try { fd = fs.openSync(file, 'r'); } catch { return; } // Gone or unreadable: never evict.
+  try {
+    if (ownerAlive(readOwner(fd))) return;
+    beforeReclaim?.();
+    // Claim files are immutable. Serialize cleaners on the inode we read,
+    // keeping it open so it cannot be recycled under a replacement.
+    let failure;
+    try {
+      if (!tryDescriptorLock(fd, { exclusive: true, label: 'host slot cleanup' })) return;
+    } catch (error) {
+      // A failure on an obsolete file says nothing about the current owner.
+      failure = error;
+    }
+    const seen = fs.fstatSync(fd, { bigint: true });
+    const current = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (current?.ino !== seen.ino || current.dev !== seen.dev) return;
+    if (failure) return { error: failure };
+    fs.unlinkSync(file);
+    return { removed: true };
+  } finally { fs.closeSync(fd); }
 }
-function tryTake(dir, count, label) {
+function tryTake(dir, count, label, beforeReclaim) {
+  let blocked = 0, failure;
   for (let n = 1; n <= count; n++) {
     const file = path.join(dir, `slot-${n}`);
     let token = claimOne(file, label);
     if (!token) {
-      const owner = readOwner(file);
-      if (owner === null || ownerAlive(owner)) continue;
-      reclaim(file, owner);
-      token = claimOne(file, label);
+      const cleanup = reclaim(file, beforeReclaim);
+      if (cleanup?.error) { blocked++; failure = cleanup.error; }
+      if (cleanup?.removed) token = claimOne(file, label);
     }
     if (token) return { file, token, slot: n };
   }
+  // A live owner can release a slot. If all owners are dead and cleanup
+  // itself is unavailable, waiting for a release would never finish.
+  if (failure && blocked === count) throw failure;
   return null;
 }
 
@@ -129,7 +146,7 @@ function warnOnce(error) {
 // Waits for a free slot and returns { slot, waitedMs, release, setStop }. The wait has no limit: heavy work queues,
 // never fails. A stopping signal (or `signal` aborting) rejects the wait with error.interrupted. slot is null when the
 // directory cannot be written: silently in the worker sandbox, otherwise with one stderr line.
-export async function acquireHostSlot({ label = 'work', dir = hostSlotsDir(), count = hostSlotCount(), pollMs = SLOT_POLL_MS, signal } = {}) {
+export async function acquireHostSlot({ label = 'work', dir = hostSlotsDir(), count = hostSlotCount(), pollMs = SLOT_POLL_MS, signal, beforeReclaim } = {}) {
   const started = Date.now();
   const free = { slot: null, waitedMs: 0, release: () => {}, setStop: () => {} };
   const unwritable = error => {
@@ -143,7 +160,7 @@ export async function acquireHostSlot({ label = 'work', dir = hostSlotsDir(), co
     for (;;) {
       if (signal?.aborted) throw Object.assign(new Error('host slot wait aborted'), { interrupted: true });
       let taken;
-      try { taken = tryTake(dir, count, label); } catch (error) { return unwritable(error); }
+      try { taken = tryTake(dir, count, label, beforeReclaim); } catch (error) { return unwritable(error); }
       if (taken) {
         const entry = { token: taken.token, stop: null };
         held.set(taken.file, entry); hook();

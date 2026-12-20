@@ -6,7 +6,7 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { atomicJson, canonical, durableDirectory, isMain, readJson, syncDir } from './runtime.mjs';
-import { codexRef, codexEntries, verifyClaudeMarketplace } from './pack-catalog.mjs';
+import { codexProof, codexRef, codexEntries, verifyClaudeMarketplace } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
@@ -501,7 +501,8 @@ export function verifyRestoredWorkbench(location, journal, places, target, progr
   if (!ready) return;
   const expected = target('v' + ready.version);
   const codex = places.find(p => p.kind === 'codex' && p.place === journal.codex);
-  requireState(codex?.verified && codex.actual === ready.version, 'не восстановлена версия Codex');
+  requireState(codex?.verified && codex.actual === ready.version && codex.folders.length === 1,
+    `${journal.codex}: не восстановлена единственная копия Codex, ожидалась ${ready.version}, найдена ${codex?.actual || 'неизвестная версия'}`);
   checkWorkbenchProfiles(ready, location.home, expected.sha, places);
   const release = checkCaches(ready, expected, true);
   const rebuilt = build(location, places, ready.version, expected, ready);
@@ -564,13 +565,26 @@ function checkReady(location, release, cwd) {
       'не подтверждён профиль ' + profile);
   }
   const codex = progress.places.find(p => p.kind === 'codex' && p.place === progress.workbench.codex);
-  requireState(codex?.verified && codex.actual === version && codex.folders.length === 1, 'нет подтверждения Codex');
+  requireState(codex?.verified && codex.actual === version && codex.folders.length === 1,
+    `нет подтверждения Codex в ${progress.workbench.codex}, ожидалась версия ${version}, найдена ${codex?.actual ?? 'неизвестна'}`);
   if (release) {
-    requireState(codex.place === path.resolve(process.env.CODEX_HOME || path.join(home, '.codex')) &&
-      codexRef(codex) === 'v' + version, 'другая активная установка Codex');
-    const entries = codexEntries(codex, process.env).filter(row => row.pluginId === 'mono@mono-marketplace');
-    requireState(entries.length === 1 && entries[0].enabled !== false && entries[0].version === version &&
-      entries[0].source?.path === codex.folders[0], 'не подтверждена регистрация Codex');
+    const active = path.resolve(process.env.CODEX_HOME || path.join(home, '.codex'));
+    requireState(codex.place === active,
+      `другая активная установка Codex в ${active}, ожидалась версия ${version} в ${codex.place}, найденная версия неизвестна`);
+    // A remembered home can still contain the old cache after it switches source.
+    for (const place of progress.places.filter(p => p.kind === 'codex')) {
+      let found = 'неизвестна';
+      try {
+        const entries = codexEntries(place, process.env).filter(row => row.pluginId === 'mono@mono-marketplace');
+        found = entries.map(row => row.version).join(', ') || found;
+        if (entries.some(row => row.enabled === false || row.version !== version) ||
+            canonical(entries.map(row => row.source?.path).sort()) !== canonical([...place.folders].sort()) ||
+            codexRef(place) !== 'v' + version)
+          throw new Error('не совпадают версия, папка или источник');
+      } catch (error) {
+        requireState(false, `не подтверждена регистрация Codex в ${place.place}, ожидалась версия ${version}, найдена ${found}. ${error.message}`);
+      }
+    }
   }
   const selected = release ? undefined : [selectProduct(ready, cwd)];
   checkWorkbenchProfiles(ready, home, sha, progress.places, selected, cwd);
@@ -580,14 +594,17 @@ function checkReady(location, release, cwd) {
     if (!release && !dirs.includes(place.place)) continue;
     requireState(place.verified && place.actual === version && place.folders.length > 0, 'изменился состав установки');
     for (const folder of place.folders) {
-      directory(folder);
-      // Always enumerate the live tree for each profile. Release
-      // acceptance ignores cached proof and hashes all files once more.
-      verifyTree(folder, expected, place.kind, undefined,
-        { verified: !release && released.stamps?.[folder] });
-      if (place.kind === 'codex')
-        requireState(JSON.parse(contents(path.join(folder, '.codex-marketplace-install.json')))?.revision === sha,
-          'изменилась версия Codex');
+      try {
+        directory(folder);
+        // Release acceptance ignores cached proof and hashes all files once more.
+        verifyTree(folder, expected, place.kind, undefined,
+          { verified: !release && released.stamps?.[folder] });
+        if (place.kind === 'codex' && codexProof(folder, process.env, progress.wave).gitCommitSha !== sha)
+          throw new Error('не подтверждён коммит Codex');
+      } catch (error) {
+        if (place.kind !== 'codex') throw error;
+        requireState(false, `Codex в ${place.place}, ожидалась версия ${version}, найдена ${place.actual}. ${error.message}`);
+      }
     }
   }
   let bundles;

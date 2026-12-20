@@ -88,6 +88,7 @@ if(tool==='claude') {
  if(args[1]==='list'){console.log('{}');process.exit(0)}
  if(args[1]==='marketplace'){process.exit(0)}
  if(!['update','install'].includes(args[1]))process.exit(12);
+ if(fault.changeProofDuringClaude)write(fault.changeProofDuringClaude,{revision:'0'.repeat(40)});
  const priorPlugins=fs.existsSync(path.join(profile,'plugins/installed_plugins.json'))?read(path.join(profile,'plugins/installed_plugins.json')).plugins:{};
  if(args[1]==='update'&&!(priorPlugins['mono@mono-marketplace']||[]).some(row=>!row.projectPath))process.exit(18);
  const r=releases[a],dest=path.join(profile,'plugins/cache/mono-marketplace/mono',r.version);
@@ -115,6 +116,11 @@ if(tool==='claude') {
  if(fault.replace&&a==='v1.1.0')process.exit(17);
 } else {
  if(args[1]==='marketplace'){
+  if(args[2]==='remove'){
+   if(fault.refuseRemove){console.error('remove refused');process.exit(19)}
+   if(!fs.existsSync(path.join(profile,'config.toml'))){console.error('Error: marketplace \`mono-marketplace\` is not configured or installed');process.exit(1)}
+   fs.unlinkSync(path.join(profile,'config.toml'));process.exit(0)
+  }
   const ref=args[args.indexOf('--ref')+1];fs.mkdirSync(profile,{recursive:true,verbatimSymlinks:true});fs.writeFileSync(path.join(profile,'config.toml'),'[marketplaces.mono-marketplace]\\nsource_type = "git"\\nsource = "https://github.com/darkdepot/mono.git"\\nref = "'+ref+'"\\n');process.exit(0);
  }
  if(args[1]==='list'){
@@ -123,6 +129,7 @@ if(tool==='claude') {
   if(listFault==='invalid-json'){console.log('{');process.exit(0)}
   if(listFault==='refused'){console.error('fixture Codex refusal');process.exit(19)}
   let list=[];if(fs.existsSync(path.join(profile,'config.toml'))){const folder=installed();if(fs.existsSync(folder))list=[{pluginId:'mono@mono-marketplace',enabled:true,version:fs.readFileSync(path.join(folder,'VERSION'),'utf8').trim(),source:{source:'local',path:folder}}]}
+  if(fault.extraCodex&&(!fault.extraHome||fault.extraHome===profile))list.push({...list[0],enabled:!fault.disabled,source:{source:'local',path:fault.extraCodex}});
   if(fault.codexLocal)list.push({pluginId:'mono@mono-dev',version:'0.0.0',source:{source:'local',path:'/local/codex-mono'}});
   console.log(JSON.stringify({installed:list}));process.exit(0);
  }
@@ -130,6 +137,7 @@ if(tool==='claude') {
  const folder=installed(),v=path.basename(folder),r=releases['v'+v];
  fs.rmSync(path.join(profile,'plugins/cache/mono-marketplace/mono'),{recursive:true,force:true});fs.mkdirSync(path.dirname(folder),{recursive:true,verbatimSymlinks:true});fs.cpSync(r.folder,folder,{recursive:true,verbatimSymlinks:true});
  write(path.join(folder,'.codex-marketplace-install.json'),{revision:fault.codexRevision&&v==='1.1.0'?'0'.repeat(40):r.sha,ref_name:'v'+v});
+ if(fault.editDuringCodex)fs.appendFileSync(fault.editDuringCodex,'changed');
  console.log(JSON.stringify({plugin:{installPath:folder}}));
 }
 `;
@@ -591,14 +599,28 @@ test('interactive Codex in a product directory protects the shared cache even wi
 
 test('an interrupted Codex metadata write is repaired from the immutable baseline', async t => {
   for (const damaged of ['missing', 'truncated']) await t.test(damaged, async t => {
-    const f = fixture(t); assert.equal((await f.run()).outcome, 'installed');
-    const baseline = path.join(f.root, 'landing/install/v1.1.0.json'), bytes = fs.readFileSync(baseline);
-    const file = path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono/1.1.0/.codex-marketplace-install.json');
+    const f = workbenchFixture(t); assert.equal((await f.run()).outcome, 'installed');
+    const baseline = path.join(f.root, 'landing/install/v1.2.0.json'), bytes = fs.readFileSync(baseline);
+    const file = path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono/1.2.0/.codex-marketplace-install.json');
     if (damaged === 'missing') fs.rmSync(file); else fs.writeFileSync(file, '{');
     const offset = f.calls().length, result = await f.run();
-    assert.equal(result.outcome, 'installed', JSON.stringify(result)); assert.equal(read(file).revision, f.releases['v1.1.0'].sha);
+    assert.equal(result.outcome, 'installed', JSON.stringify(result)); assert.equal(read(file).revision, f.releases['v1.2.0'].sha);
     assert.equal(f.calls().slice(offset).filter(row => row.tool === 'codex' && row.args[1] === 'add').length, 1);
     assert.deepEqual(fs.readFileSync(baseline), bytes);
+  });
+});
+
+test('a repeat outside Workbench cannot repair a lost Codex proof even with verified progress', async t => {
+  const f = fixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  const file = path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono/1.1.0/.codex-marketplace-install.json');
+  const offset = f.calls().length;
+  for (const damaged of ['missing', 'truncated']) await t.test(damaged, async () => {
+    if (damaged === 'missing') fs.rmSync(file); else fs.writeFileSync(file, '{');
+    const result = await f.run();
+    assert.equal(result.outcome, 'stopped', result.reason ?? result.outcome);
+    assert.match(result.reason, /previous commit differs/);
+    assert.ok(!f.calls().slice(offset).some(c => c.args[1] === 'marketplace'));
   });
 });
 
@@ -2686,4 +2708,355 @@ test('Workbench reserves installer state and refuses rollback until the old inde
   const repaired = await upgrade();
   assert.equal(repaired.outcome, 'installed', repaired.reason);
   assert.equal(releaseCheck(f, repaired, '1.3.0').status, 0);
+});
+
+test('Codex proof agrees in installer and Deploy across metadata states and repeated mode changes', async t => {
+  const f = workbenchFixture(t), progress = f.progress('1.2.0');
+  const baseline = progress.replace('.progress.json', '.json');
+  f.host.verifyDrain = f.host.closeDrain = async () => ({ code: 0 });
+  let result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  const original = fs.readFileSync(baseline);
+  const folder = result.places.find(p => p.kind === 'codex').folders[0];
+  const file = path.join(folder, '.codex-marketplace-install.json');
+  const git = (...args) => execFileSync('git', ['-C', folder, ...args], { env: f.env });
+  git('clone', '-q', '--no-checkout', f.repo, '.git-copy');
+  fs.renameSync(path.join(folder, '.git-copy/.git'), path.join(folder, '.git'));
+  fs.rmdirSync(path.join(folder, '.git-copy'));
+  const check = async (wave, accepted) => {
+    const admission = await f.run({ wave, checkAdmission: true });
+    assert.equal(admission.outcome, 'admitted', admission.reason);
+    const inspected = admission.places.find(p => p.kind === 'codex');
+    const release = releaseCheck(f, result);
+    assert.deepEqual([inspected.verified, release.status === 0], [accepted, accepted],
+      [inspected.error, release.stderr].join('\n'));
+    if (!accepted) for (const message of [inspected.error, release.stderr]) {
+      assert.ok(message.includes(f.env.CODEX_HOME), message);
+      assert.match(message, /1\.2\.0.*1\.2\.0/);
+    }
+  };
+  const sha = f.releases['v1.2.0'].sha;
+  for (const [name, revision, head, accepted] of [
+    ['valid revision overrides Git', sha, 'v1.1.0', true],
+    ['absent with another HEAD', null, 'v1.1.0', false],
+    ['absent with matching HEAD', null, 'v1.2.0', true],
+    ['truncated', '{', 'v1.2.0', false],
+    ['missing revision', undefined, 'v1.2.0', false],
+    ['foreign revision', 'b'.repeat(40), 'v1.2.0', false],
+  ]) await t.test(name, async () => {
+    git('update-ref', 'HEAD', head);
+    if (revision === null) fs.rmSync(file, { force: true });
+    else fs.writeFileSync(file, revision === '{' ? revision : JSON.stringify({ revision }));
+    await check(false, accepted);
+  });
+  await t.test('a broken Git directory cannot borrow the matching HEAD of a parent', async () => {
+    fs.unlinkSync(file);
+    const local = path.join(folder, '.git'), parent = path.join(folder, '..', '.git');
+    fs.renameSync(local, parent);
+    fs.mkdirSync(local);
+    try {
+      assert.equal(git('rev-parse', 'HEAD').toString().trim(), sha);
+      await check(false, false);
+    } finally {
+      fs.rmdirSync(local);
+      fs.renameSync(parent, local);
+    }
+  });
+  for (const wave of [true, false]) await t.test('repeat with wave=' + wave, async () => {
+    atomicJson(file, { revision: sha });
+    result = await f.run({ wave });
+    assert.equal(result.outcome, 'installed', result.reason);
+    assert.deepEqual(fs.readFileSync(baseline), original);
+    assert.ok(!Object.hasOwn(read(baseline), 'wave'));
+    fs.unlinkSync(file);
+    await check(wave, !wave);
+    assert.equal(read(progress).wave, wave);
+  });
+  await t.test('legacy progress defaults to wave', () => {
+    const journal = read(progress);
+    delete journal.wave;
+    atomicJson(progress, journal);
+    fs.rmSync(file, { force: true });
+    const release = releaseCheck(f, result);
+    assert.notEqual(release.status, 0);
+    assert.ok(release.stderr.includes(f.env.CODEX_HOME), release.stderr);
+  });
+  await t.test('a closed wave reports the place and versions on missing proof', async () => {
+    atomicJson(path.join(f.root, 'landing/installed', sha + '.json'), { closed: true });
+    const refused = await f.run({ wave: true });
+    assert.equal(refused.outcome, 'stopped');
+    assert.match(refused.reason, /closed wave differs/);
+    assert.ok(refused.reason.includes(f.env.CODEX_HOME), refused.reason);
+    assert.match(refused.reason, /1\.2\.0.*1\.2\.0/);
+  });
+});
+
+for (const pinOnly of [false, true]) test('Codex replaces its source before adding each tag, pinOnly=' + pinOnly, async t => {
+  const f = fixture(t);
+  for (const tag of ['v1.1.0', 'v1.0.0']) await t.test(tag, async () => {
+    if (pinOnly) {
+      // The requested plugin is already present but registered to a different source.
+      const codex = (...args) => execFileSync('codex', ['plugin', ...args], { env: f.env });
+      codex('marketplace', 'add', 'darkdepot/mono', '--ref', tag);
+      codex('add', 'mono@mono-marketplace', '--json');
+      const file = path.join(f.env.CODEX_HOME, 'config.toml');
+      fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('darkdepot/mono', 'elsewhere/mono'));
+    }
+    const config = path.join(f.env.CODEX_HOME, 'config.toml');
+    const header = pinOnly ? "  [marketplaces.'mono-marketplace']" : '[marketplaces.mono-marketplace] # Mono';
+    const original = fs.readFileSync(config, 'utf8');
+    const fields = original.trim().split('\n').slice(1).join(', ');
+    fs.writeFileSync(config, tag === 'v1.0.0' && pinOnly
+      ? '[marketplaces]\nmono-marketplace = { ' + fields + ' }\n'
+      : original.replace('[marketplaces.mono-marketplace]', tag === 'v1.0.0' ? '["marketplaces"."mono-marketplace"]' : header));
+    const offset = f.calls().length;
+    const result = await f.run({ tag });
+    assert.equal(result.outcome, 'installed', result.reason);
+    const calls = f.calls().slice(offset).filter(c => c.tool === 'codex' && c.args[0] === 'plugin' && c.args[1] !== 'list');
+    assert.ok(calls.every(c => c.profile === f.env.CODEX_HOME));
+    assert.deepEqual(calls.map(c => c.args), [
+      ['plugin', 'marketplace', 'remove', 'mono-marketplace'],
+      ['plugin', 'marketplace', 'add', 'darkdepot/mono', '--ref', tag],
+      ...(pinOnly ? [] : [['plugin', 'add', 'mono@mono-marketplace', '--json']]),
+    ]);
+  });
+});
+
+test('a refused Codex removal reports the place and both versions even after rollback', async t => {
+  const f = fixture(t), config = path.join(f.env.CODEX_HOME, 'config.toml');
+  fs.writeFileSync(config, '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.0.0"\n');
+  f.fault({ refuseRemove: true });
+  const result = await f.run();
+  assert.equal(result.outcome, 'rolled-back', result.reason);
+  assert.match(result.reason, /remove refused/);
+  assert.ok(result.reason.includes(f.env.CODEX_HOME), result.reason);
+  assert.match(result.reason, /1\.1\.0.*1\.0\.0/);
+});
+
+for (const fault of ['unverified', 'actual', 'folders', 'baseline alone', 'other release', 'second revision', 'second tree',
+  'string verified', 'string folders', 'unreadable revision']) {
+  test('Codex lost proof refuses recovery with ' + fault, async t => {
+    const f = workbenchFixture(t), file = f.progress('1.2.0');
+    const initial = await f.run();
+    assert.equal(initial.outcome, 'installed', initial.reason);
+    const journal = read(file), known = journal.places.find(p => p.kind === 'codex');
+    const metadata = '.codex-marketplace-install.json';
+    if (fault === 'unverified') known.verified = false;
+    if (fault === 'actual') known.actual = '1.1.0';
+    if (fault === 'baseline alone') {
+      assert.ok(fs.existsSync(file.replace('.progress.json', '.json')));
+      journal.places = journal.places.filter(p => p !== known);
+    }
+    if (fault === 'other release') {
+      // Change the actual copy and match its history. Only the target commit differs.
+      const codex = (...args) => execFileSync('codex', ['plugin', ...args], { env: f.env });
+      codex('marketplace', 'add', 'darkdepot/mono', '--ref', 'v1.1.0');
+      const copy = JSON.parse(codex('add', 'mono@mono-marketplace', '--json'));
+      known.folders = [copy.plugin.installPath];
+      known.actual = '1.1.0';
+    }
+    const folder = known.folders[0];
+    fs.unlinkSync(path.join(folder, metadata));
+    if (fault === 'string verified') known.verified = 'false';
+    if (fault === 'string folders') known.folders = folder + '-other';
+    if (fault === 'unreadable revision') {
+      const record = path.join(folder, metadata);
+      atomicJson(record, { revision: '0'.repeat(40) });
+      const readFile = fs.readFileSync;
+      t.mock.method(fs, 'readFileSync', (file, ...args) => {
+        if (file === record) throw Object.assign(new Error('access denied'), { code: 'EACCES' });
+        return readFile(file, ...args);
+      });
+    }
+    if (fault === 'folders') known.folders = [path.join(f.tmp, 'different')];
+    if (fault.startsWith('second')) {
+      const extra = path.join(f.tmp, 'second');
+      fs.cpSync(folder, extra, { recursive: true, verbatimSymlinks: true });
+      known.folders.push(extra);
+      f.fault({ extraCodex: extra });
+      if (fault === 'second revision') atomicJson(path.join(extra, metadata), { revision: f.releases['v1.2.0'].sha });
+      else fs.appendFileSync(path.join(extra, 'executable'), 'changed');
+    }
+    atomicJson(file, journal);
+    const offset = f.calls().length, refused = await f.run();
+    assert.equal(refused.outcome, 'stopped', refused.reason ?? refused.outcome);
+    assert.match(refused.reason, fault === 'second tree' ? /tree differs.*executable/ : /previous commit differs/);
+    assert.ok(refused.reason.includes(f.env.CODEX_HOME), refused.reason);
+    assert.match(refused.reason, fault === 'other release' ? /1\.2\.0.*1\.1\.0/ : /1\.2\.0.*1\.2\.0/);
+    assert.ok(!f.calls().slice(offset).some(c => c.args[1] === 'marketplace'));
+  });
+}
+
+test('Codex recovery rechecks every place before fresh sessions', async t => {
+  const f = workbenchFixture(t);
+  const initial = await f.run();
+  assert.equal(initial.outcome, 'installed', initial.reason);
+  const loseProof = () => fs.unlinkSync(path.join(initial.places.find(p => p.kind === 'codex').folders[0], '.codex-marketplace-install.json'));
+  loseProof();
+  const offset = f.calls().length, repaired = await f.run();
+  assert.equal(repaired.outcome, 'installed', repaired.reason);
+  assert.deepEqual(f.calls().slice(offset).filter(c => ['exec', '-p'].includes(c.args[0])).map(c => c.profile).sort(),
+    initial.places.map(p => p.place).sort());
+  loseProof();
+  const other = initial.places.find(p => p.kind === 'claude');
+  f.fault({ editDuringCodex: path.join(other.folders[0], 'executable') });
+  const failed = await f.run();
+  assert.notEqual(failed.outcome, 'installed');
+  // Rollback can fail on the edited tree too. The journal retains the original failure.
+  const original = read(f.progress('1.2.0')).reason;
+  assert.match(original, /final all-place verification differs/);
+  assert.ok(original.includes(other.place), original);
+});
+
+test('Deploy names the Codex home and both versions when the active version changes', async t => {
+  const f = workbenchFixture(t), result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  const codex = (...args) => execFileSync('codex', ['plugin', ...args], { env: f.env });
+  codex('marketplace', 'add', 'darkdepot/mono', '--ref', 'v1.1.0');
+  codex('add', 'mono@mono-marketplace', '--json');
+  const release = releaseCheck(f, result);
+  assert.notEqual(release.status, 0);
+  assert.ok(release.stderr.includes(f.env.CODEX_HOME), release.stderr);
+  assert.match(release.stderr, /1\.2\.0.*1\.1\.0/);
+});
+
+test('Deploy preserves the place and versions when Codex reports a different marketplace source', async t => {
+  const f = workbenchFixture(t), result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  const file = path.join(f.env.CODEX_HOME, 'config.toml');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('darkdepot/mono', 'elsewhere/mono'));
+  const release = releaseCheck(f, result);
+  assert.notEqual(release.status, 0);
+  assert.match(release.stderr, /marketplace source differs/);
+  assert.ok(release.stderr.includes(f.env.CODEX_HOME), release.stderr);
+  assert.match(release.stderr, /1\.2\.0.*1\.2\.0/);
+});
+
+test('Workbench rechecks the old Codex proof when resuming before the first replacement', async t => {
+  const f = workbenchFixture(t);
+  f.host.verifyDrain = async () => ({ code: 1 });
+  const paused = await f.run({ wave: true });
+  assert.match(paused.reason, /landing-drain verify refused/);
+  const journal = read(f.progress('1.2.0'));
+  assert.ok(journal.workbench);
+  assert.equal(journal.places, undefined);
+  assert.deepEqual(journal.intents, []);
+  const previous = journal.workbench.places.find(p => p.kind === 'codex').previous;
+  const proof = path.join(previous.folders[0], '.codex-marketplace-install.json');
+  f.host.verifyDrain = f.host.closeDrain = async () => ({ code: 0 });
+  const offset = f.calls().length;
+  fs.unlinkSync(proof);
+  for (const revision of [null, '0'.repeat(40)]) {
+    if (revision) atomicJson(proof, { revision });
+    const refused = await f.run({ wave: true });
+    assert.equal(refused.outcome, 'stopped', refused.reason ?? refused.outcome);
+    assert.match(refused.reason, /previous commit differs/);
+    assert.ok(!f.calls().slice(offset).some(c => c.args[1] === 'marketplace'));
+  }
+  atomicJson(proof, { revision: previous.sha });
+  f.host.verifyDrain = async () => { fs.unlinkSync(proof); return { code: 0 }; };
+  const changed = await f.run({ wave: true });
+  assert.equal(changed.outcome, 'stopped', changed.reason ?? changed.outcome);
+  assert.match(changed.reason, /previous commit differs/);
+  assert.deepEqual(read(f.progress('1.2.0')).intents, []);
+  atomicJson(proof, { revision: previous.sha });
+  f.host.verifyDrain = async () => ({ code: 0 });
+  assert.equal((await f.run({ wave: true })).outcome, 'installed');
+});
+
+test('a resumed wave outside Workbench rejects a missing Codex proof', async t => {
+  const f = fixture(t);
+  f.host.verifyDrain = async () => ({ code: 1 });
+  assert.match((await f.run({ wave: true })).reason, /landing-drain verify refused/);
+  fs.unlinkSync(path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono/1.0.0/.codex-marketplace-install.json'));
+  f.host.verifyDrain = f.host.closeDrain = async () => ({ code: 0 });
+  const result = await f.run({ wave: true });
+  assert.equal(result.outcome, 'stopped', result.reason ?? result.outcome);
+  assert.match(result.reason, /previous commit differs/);
+  assert.ok(!f.calls().some(c => c.args[1] === 'marketplace'));
+});
+
+test('Workbench checks the Codex proof again after replacing Claude', async t => {
+  const f = workbenchFixture(t);
+  const file = path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono/1.0.0/.codex-marketplace-install.json');
+  const original = read(file);
+  f.fault({ changeProofDuringClaude: file });
+  const result = await f.run();
+  assert.equal(result.outcome, 'stopped', result.reason ?? result.outcome);
+  assert.match(result.reason, /previous commit differs/);
+  assert.ok(!f.calls().some(c => c.tool === 'codex' && c.args[1] === 'marketplace'));
+  f.fault({});
+  atomicJson(file, original);
+  assert.equal((await f.run()).outcome, 'installed');
+});
+
+test('a stopped wave reports a changed Codex proof as unverified', async t => {
+  const f = workbenchFixture(t), installed = await f.run();
+  const folder = installed.places.find(p => p.kind === 'codex').folders[0];
+  f.host.verifyDrain = async () => {
+    atomicJson(path.join(folder, '.codex-marketplace-install.json'), { revision: '0'.repeat(40) });
+    return { code: 0 };
+  };
+  const stopped = await f.run({ wave: true });
+  assert.equal(stopped.outcome, 'stopped', stopped.reason);
+  const copy = stopped.places.find(p => p.kind === 'codex');
+  assert.equal(copy.verified, false);
+  assert.match(copy.error, /commit differs/);
+});
+
+test('Workbench cannot publish a release with two active Codex copies', async t => {
+  const f = workbenchFixture(t), result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  const folder = result.places.find(p => p.kind === 'codex').folders[0];
+  const extra = path.join(f.tmp, 'extra-copy');
+  fs.cpSync(folder, extra, { recursive: true, verbatimSymlinks: true });
+  f.fault({ extraCodex: extra });
+  const repeat = await f.run();
+  assert.equal(repeat.outcome, 'stopped', repeat.reason);
+  assert.equal(read(f.progress('1.2.0')).outcome, undefined);
+  assert.ok(repeat.reason.includes(f.env.CODEX_HOME), repeat.reason);
+});
+
+test('Workbench rejects a disabled registration in a remembered Codex home', async t => {
+  const f = workbenchFixture(t), old = f.env.CODEX_HOME;
+  const initial = await f.run();
+  assert.equal(initial.outcome, 'installed', initial.reason);
+  const extra = path.join(f.tmp, 'disabled-copy');
+  fs.cpSync(initial.places.find(p => p.place === old).folders[0], extra, { recursive: true, verbatimSymlinks: true });
+  f.env.CODEX_HOME = path.join(f.home, '.codex-other');
+  f.fault({ extraCodex: extra, extraHome: old, disabled: true });
+  const repeat = await f.run();
+  assert.equal(repeat.outcome, 'stopped', repeat.reason ?? repeat.outcome);
+  assert.ok(repeat.reason.includes(old), repeat.reason);
+});
+
+test('Deploy checks the live registration of a remembered Codex home even if its cache is intact', async t => {
+  const f = workbenchFixture(t), old = f.env.CODEX_HOME;
+  const initial = await f.run();
+  assert.equal(initial.outcome, 'installed', initial.reason);
+  f.env.CODEX_HOME = path.join(f.home, '.codex-other');
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  assert.equal(result.places.filter(p => p.kind === 'codex').length, 2);
+  const valid = releaseCheck(f, result);
+  assert.equal(valid.status, 0, valid.stderr);
+  const file = path.join(old, 'config.toml');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('darkdepot/mono', 'elsewhere/mono'));
+  const refused = releaseCheck(f, result);
+  assert.notEqual(refused.status, 0);
+  assert.ok(refused.stderr.includes(old), refused.stderr);
+});
+
+test('Deploy reports the Codex home and versions when the proof is a directory', async t => {
+  const f = workbenchFixture(t), result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  const place = result.places.find(p => p.kind === 'codex');
+  const file = path.join(place.folders[0], '.codex-marketplace-install.json');
+  fs.unlinkSync(file);
+  fs.mkdirSync(file);
+  const release = releaseCheck(f, result);
+  assert.notEqual(release.status, 0);
+  assert.match(release.stderr, /tree differs/);
+  assert.ok(release.stderr.includes(place.place), release.stderr);
+  assert.match(release.stderr, /1\.2\.0.*1\.2\.0/);
 });
