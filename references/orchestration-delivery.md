@@ -510,7 +510,7 @@ runs no reviewer, a change to the head, worktree or this attempt's receipts
 during the run fails consistency (receipts restored or quarantined), recovery
 after a gate that died mid-run quarantines that collection's receipts, and the
 fast path accepts a fixed head on this run. No orchestrator step: the worker requests without
-`workerVerification` ([HANDBOOK](../HANDBOOK.md#host-verification)). For Mono on macOS, green PR validation on the exact head plus focused Mac tests
+`workerVerification` ([HANDBOOK](../HANDBOOK.md#host-verification)). For Mono on macOS, green merge validation tied to the exact PR head plus focused Mac tests
 covers ordinary rounds when the pinned verification files are unchanged.
 Missing evidence or changes to those files require the full command. A release
 requires a full host pass once per head and base in the attempt.

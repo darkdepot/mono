@@ -13,8 +13,6 @@ concurrency:
   group: validate-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# The host gate consumes evidence for the PR head. Both the parts and
-# their collector must check out that SHA, including when main has moved.
 # scripts/verify.mjs splits its checks between MACHINES parts; the matrix and
 # the part names below list the same count.
 env:
@@ -49,7 +47,6 @@ jobs:
           echo "pid=$!" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Use the verified Node 22 installation
@@ -95,7 +92,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:

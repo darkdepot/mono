@@ -1512,7 +1512,8 @@ the dispatch adds a «Проверка на хосте» block), so neither the 
 nor its round request can switch it.
 
 Mono on macOS checks the draft PR's `validate.yml` run for the exact head and
-pinned branch targeting main. With the standard command and unchanged workflow,
+pinned branch targeting main. GitHub tests the proposed merge with main.
+With the standard command and unchanged workflow,
 verification plan, CI waiter and sandbox implementation and test against the
 pinned and review bases, a green run plus focused macOS tests passes verification.
 The receipt records the CI run ID and actual host arguments. The installed pack
