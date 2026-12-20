@@ -1283,10 +1283,17 @@ const checkTerminal = check => check.__typename === "CheckRun"
 const checkPassing = check => check.__typename === "CheckRun"
   ? check.status === "COMPLETED" && ["SUCCESS", "SKIPPED", "NEUTRAL"].includes(check.conclusion)
   : check.__typename === "StatusContext" && check.state === "SUCCESS";
+function hasCompletedNonBotChecks(checks, head, botChecks = []) {
+  const bots = new Set([...BOTS.recognized, ...(BOTS.ship ?? []), ...(botChecks ?? [])]);
+  const nonBotChecks = checks.filter(check => !greptileAppCheck(check) && !bots.has(checkName(check)));
+  return nonBotChecks.length > 0 &&
+    nonBotChecks.every(check => check.head === head && checkTerminal(check)) &&
+    nonBotChecks.some(checkPassing);
+}
 
 // Resolve required status checks from branch protection and rulesets while dropping checks
 // from inactive rulesets (evaluate/disabled) or rulesets GitHub is not enforcing on this PR.
-export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = () => null, pr, final = pr, checks = [], head = pr?.headRefOid, branchProtectionChecks = [] }) {
+export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = () => null, pr, final = pr, checks = [], head = pr?.headRefOid, branchProtectionChecks = [], botChecks = [] }) {
   requireThat(branchProtectionChecks.every(name => typeof name === "string" && name.trim()), "invalid required checks");
   const activeChecks = [], ignored = [];
   for (const rule of rules.filter(item => item?.type === "required_status_checks")) {
@@ -1298,31 +1305,25 @@ export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = (
       : Number.isInteger(rule.ruleset_id) && rule.ruleset_id > 0 ? rulesetEnforcement(rule.ruleset_id) : null;
     if (["evaluate", "disabled"].includes(enforcement)) {
       for (const name of contexts)
-        ignored.push({ name, reason: `ruleset enforcement is ${enforcement}`, ...(Number.isInteger(rule.ruleset_id) ? { rulesetId: rule.ruleset_id } : {}) });
+        ignored.push({ name, kind: "inactive-ruleset", reason: `ruleset enforcement is ${enforcement}`, ...(Number.isInteger(rule.ruleset_id) ? { rulesetId: rule.ruleset_id } : {}) });
       continue;
     }
     activeChecks.push(...contexts);
   }
   const uniqueActive = [...new Set(activeChecks)];
   const protectedSet = new Set(branchProtectionChecks);
-  const nonBotChecks = checks.filter(check => {
-    const name = checkName(check);
-    return !greptileAppCheck(check) && !BOTS.recognized.includes(name);
-  });
   const prNotBlockedByRuleset =
     pr?.state === "OPEN" && final?.state === "OPEN" &&
     pr?.isDraft !== true && final?.isDraft !== true &&
     pr?.mergeable === "MERGEABLE" && final?.mergeable === "MERGEABLE" &&
     ["CLEAN", "UNSTABLE"].includes(pr?.mergeStateStatus) &&
     ["CLEAN", "UNSTABLE"].includes(final?.mergeStateStatus) &&
-    nonBotChecks.length > 0 &&
-    nonBotChecks.every(check => check.head === head && checkTerminal(check)) &&
-    nonBotChecks.some(checkPassing);
+    hasCompletedNonBotChecks(checks, head, botChecks);
   const present = new Set(checks.map(checkName));
   const enforced = [];
   for (const name of uniqueActive) {
     if (prNotBlockedByRuleset && !protectedSet.has(name) && !present.has(name)) {
-      ignored.push({ name, reason: `not enforced by GitHub on this PR (${final.mergeStateStatus}) and absent from CI checks` });
+      ignored.push({ name, kind: "pr-unenforced", reason: `not enforced by GitHub on this PR (${final.mergeStateStatus}) and absent from CI checks` });
     } else {
       enforced.push(name);
     }
@@ -1338,7 +1339,7 @@ export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = (
   return { requiredChecks, ignored: effectiveIgnored };
 }
 
-export function readShipSnapshot(repo, number, deadline = Infinity, botSince = null, { greptileCalls = false, managed = false, accepted = [] } = {}) {
+export function readShipSnapshot(repo, number, deadline = Infinity, botSince = null, { greptileCalls = false, managed = false, accepted = [], botChecks = [] } = {}) {
   const gh = (...args) => {
     const remaining = deadline - Date.now();
     if (!(remaining > 0)) throw new ShipPending("GitHub evidence read timed out; gate.mjs ship can poll again");
@@ -1436,7 +1437,7 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
   const { requiredChecks, ignored } = filterEnforcedRulesetChecks({
     rules,
     rulesetEnforcement: id => rulesetEnforcementMap.get(id) ?? null,
-    pr, final, checks, head, branchProtectionChecks,
+    pr, final, checks, head, branchProtectionChecks, botChecks,
   });
   if (rulesEvidence.available && ignored.length) rulesEvidence = { ...rulesEvidence, unenforcedChecks: ignored };
   return { ...final, head, headStartedAt, ciHistory, botSince, rules: rulesEvidence, requiredChecks, checks, threads, viewer, reviews, botComments, greptile,
@@ -1460,8 +1461,15 @@ function solelyGreptile(name, snapshot) {
   return matching.length > 0 && matching.every(greptileAppCheck);
 }
 
-function requiredShipChecks(snapshot, policy) {
-  return [...new Set([...(snapshot.requiredChecks ?? []), ...(policy.requiredChecks ?? [])])]
+function requiredShipChecks(snapshot, policy = {}) {
+  const extraBots = policy.botChecks ?? [];
+  const restored = [];
+  if (extraBots.length && Array.isArray(snapshot.rules?.unenforcedChecks) && Array.isArray(snapshot.checks) &&
+      !hasCompletedNonBotChecks(snapshot.checks, snapshot.head, extraBots)) {
+    for (const item of snapshot.rules.unenforcedChecks)
+      if (item?.kind === "pr-unenforced" && typeof item.name === "string") restored.push(item.name);
+  }
+  return [...new Set([...(snapshot.requiredChecks ?? []), ...restored, ...(policy.requiredChecks ?? [])])]
     .filter(name => !solelyGreptile(name, snapshot));
 }
 

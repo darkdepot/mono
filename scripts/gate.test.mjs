@@ -3612,7 +3612,7 @@ exec "${realGit}" "$@"
   assert.deepEqual([...posixMatched].sort(), ['gen-7.js', 'src/foo.pb.go']);
 });
 
-test('MONO-739: readShipSnapshot ignores inactive or GitHub-unenforced ruleset checks while keeping enforced ones', t => {
+test('MONO-739: readShipSnapshot ignores inactive or GitHub-unenforced ruleset checks while keeping enforced ones', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-739-gh-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const scenarioFile = path.join(dir, 'scenario.json');
@@ -3758,4 +3758,25 @@ send({ data: { repository: { pullRequest: s.pr } } });
     }));
     assert.deepEqual(readShipSnapshot('darkdepot/zeni', 1109).requiredChecks, ['Verify', 'Subscription DB gate']);
   }
+
+  // 9. Custom bot check in policy.botChecks never counts as CI: neither readShipSnapshot({ botChecks })
+  // nor readShipSnapshot() + evaluateShip/advanceBotWait({ botChecks }) drops absent ruleset checks without a CI run.
+  const customBotCheck = { __typename: 'CheckRun', name: 'Custom Review', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { commit: { oid: head }, app: { slug: 'custom-bot' } } };
+  fs.writeFileSync(scenarioFile, JSON.stringify({
+    pr: basePr(), rules: staleRules, rulesets: { 19054929: { id: 19054929, enforcement: 'active' } }, checks: [customBotCheck],
+  }));
+  const withBotHint = readShipSnapshot('darkdepot/zeni', 1109, Infinity, null, { botChecks: ['Custom Review'] });
+  assert.deepEqual(withBotHint.requiredChecks, ['Verify', 'Subscription DB gate']);
+  const withoutBotHint = readShipSnapshot('darkdepot/zeni', 1109);
+  assert.throws(() => evaluateShip(withoutBotHint, judgment(), { botChecks: ['Custom Review'] }),
+    err => err.constructor.name === 'ShipPending' && /required check Verify absent or pending/.test(err.message));
+  const { advanceBotWait } = await import('./gate.mjs');
+  assert.equal(advanceBotWait(null, withoutBotHint, { botChecks: ['Custom Review'] }, 1_000_000).startedAt, null);
+
+  // Once a real CI check completes alongside the custom bot, unenforced ruleset checks stay excluded.
+  fs.writeFileSync(scenarioFile, JSON.stringify({
+    pr: basePr(), rules: staleRules, rulesets: { 19054929: { id: 19054929, enforcement: 'active' } }, checks: [zeniChecks[0], customBotCheck],
+  }));
+  const withCiAndCustomBot = readShipSnapshot('darkdepot/zeni', 1109);
+  assert.equal(evaluateShip(withCiAndCustomBot, judgment(), { botChecks: ['Custom Review'] }), 'all ship conditions satisfied');
 });
