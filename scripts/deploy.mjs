@@ -921,33 +921,28 @@ export async function runDeploy(command, request, clock = {}) {
             if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit) return { state: 'not-executed' };
             return { state: 'unknown' };
           }
-          if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit) {
-            if (s.copyCommit === sha && s.processCommit === sha && confirmedTime) {
-              if (recorded.error && recorded.ownershipUnproven) {
-                return stopUnowned('сборка подтвердилась только после недоступного/занятого status');
-              }
-              return { state: 'occurred', value: s };
-            }
-            if (!recorded.error || sameLiveState(s, previous)) return { state: 'not-executed' };
-            return stopUnowned(`локальный процесс перезапущен (${s.processCommit}) при ошибке install`);
-          }
-          if (recorded.error && recorded.ownershipUnproven) {
-            return stopUnowned(`локальная версия изменилась (${s.copyCommit}/${s.processCommit}) после недоступного/занятого status`);
-          }
-          if (s.copyCommit === sha && s.processCommit === sha && confirmedTime) return { state: 'occurred', value: s };
-          const splitBrain = s.copyCommit !== s.processCommit;
           if (recorded.error) {
+            if (sameLiveState(s, previous)) return { state: 'not-executed' };
+            if (recorded.ownershipUnproven) {
+              return stopUnowned(`локальная версия изменилась (${s.copyCommit}/${s.processCommit}) после недоступного/занятого status`);
+            }
+            if (s.copyCommit === sha && s.processCommit === sha && confirmedTime) return { state: 'occurred', value: s };
+            const splitBrain = s.copyCommit !== s.processCommit;
             if (splitBrain && s.processCommit === previous.processCommit && releaseCheckApplies(s, verifyRequired) && isUnverifiedLocalBuild(s)) {
               return { state: 'occurred', value: s };
             }
             return stopUnowned(`локальная версия изменилась (${s.copyCommit}/${s.processCommit}) при ошибке install`);
           }
-          if (releaseCheckApplies(s, verifyRequired) && isUnverifiedLocalBuild(s)) {
+          if (s.copyCommit === sha && s.processCommit === sha && confirmedTime) return { state: 'occurred', value: s };
+          const changedFromPrevious = s.copyCommit !== previous.copyCommit || s.processCommit !== previous.processCommit;
+          if (changedFromPrevious && releaseCheckApplies(s, verifyRequired) && isUnverifiedLocalBuild(s)) {
+            const splitBrain = s.copyCommit !== s.processCommit;
             if (splitBrain || stamp(s.startedAt) >= recorded.at) return { state: 'occurred', value: s };
           }
           try {
             if (confirmedTime && follows(sha, s.copyCommit) && follows(sha, s.processCommit)) return { state: 'occurred', value: s };
           } catch {}
+          if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit) return { state: 'not-executed' };
           return { state: 'unknown' };
         }, () => cli('sh', ['-c', `${target.recipe.command} ${verb} "$1"`, 'deploy-local', sha], { cwd: request.worktree }), now() + 600_000, guard);
       };

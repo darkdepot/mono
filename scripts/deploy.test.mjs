@@ -3049,6 +3049,33 @@ test('MONO-1017: failed local install never polls into or rolls back a foreign b
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 2);
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
   }
+
+  // 5. Verified descendant already running as baseline; successful install restarts the same descendant with new startedAt -> confirms occurred via follows without sleeping or replaying.
+  for (const releaseVerification of [true, false]) {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f, { releaseVerification });
+    if (releaseVerification) {
+      g.writeGreen(g.merged);
+      g.writeGreen(g.later);
+    }
+    f.mutate(s => {
+      s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: T - 10_000, installing: false, restoring: false };
+      s.saved = g.later.sha;
+    });
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{const target=verb==='install'?${JSON.stringify(g.later.sha)}:sha;if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:target,processCommit:target,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    let sleepCalls = 0;
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => { sleepCalls += 1; f.mutate(s => { s.clock += ms; }); },
+    });
+    assert.equal(res.state, 'proven', res.reason);
+    assert.equal(sleepCalls, 0, `descendant restart (releaseVerification=${releaseVerification}) must confirm immediately`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+    const retry = await f.call('local');
+    assert.equal(retry.state, 'proven', retry.reason);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1, 'retry must not replay install');
+  }
 });
 
 test('MONO-977: deploy merge and outcome carry Размер: sizeLine from host receipt and from PR files fallback', async t => {
