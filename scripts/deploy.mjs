@@ -524,7 +524,13 @@ export async function runDeploy(command, request, clock = {}) {
     if (command === 'rollback' && request.repairIssue && target?.rolledBack) {
       const rb = rollback(target);
       need(/^[A-Z][A-Z0-9]*-\d+$/.test(request.repairIssue) && rb?.head === run.head && (!rb.issue || rb.issue === request.repairIssue), 'repair Issue binding conflicts');
-      rb.issue = request.repairIssue; save(rollbackFile(target), rb); persist();
+      rb.issue = request.repairIssue; save(rollbackFile(target), rb);
+      if (target.restoreStopReason && run.stop?.target === target.key) {
+        delete target.restoreStopReason;
+        delete target.restoreUnverifiedCommit;
+        delete run.stop;
+      }
+      persist();
       return { state: 'repair-bound', outcome: 'откатили' };
     }
     // MONO-529: a gate.json recorded again after the closeout (a repaired backfill) still reaches the closed outcome.
@@ -576,7 +582,9 @@ export async function runDeploy(command, request, clock = {}) {
       if (config?.orchestration?.delivery?.releaseVerification === true) return true;
       if (!SHA.test(sha ?? '') || !fs.existsSync(path.join(request.worktree, '.git'))) return false;
       try { return readBaseConfig(request.worktree, sha)?.orchestration?.delivery?.releaseVerification === true; }
-      catch { return false; }
+      catch (error) {
+        throw new Error(`не удалось прочитать настройки выпуска для коммита ${sha} в ${request.worktree}: ${error.message}`);
+      }
     };
     const retry = async deadline => {
       // Admission governs a new POST, not observation of a recorded action.
@@ -754,23 +762,40 @@ export async function runDeploy(command, request, clock = {}) {
         target.proof = { ...s, id: s.processCommit, checksFrom: same ? previous.checksFrom ?? 0 : target.checks.length }; persist();
       };
       const rb = rollback(target), desired = run.merge;
+      const repairRun = rb && rb.fix?.head === run.head ? rb : null;
+      const ownRollback = rb && rb.head === run.head ? rb : null;
       if (!target.baseline) { target.baseline = current(); target.baseline.id = target.baseline.processCommit; persist(); }
-      const action = async (verb, sha, key, previous, guard) => {
-        await intent(key, verb, sha, async recorded => {
+      const splitBrainNeedsRestore = (s, verifyRequired) => {
+        if (verifyRequired) return true;
+        for (const commitSha of [s.copyCommit, s.processCommit]) {
+          try { if (releaseVerificationOn(commitSha)) return true; }
+          catch { return true; }
+        }
+        return false;
+      };
+      const action = async (verb, sha, key, previous, guard, verifyRequired = false) => {
+        return await intent(key, verb, sha, async recorded => {
           try {
             const s = current();
             const matches = verb === 'install' ? follows(sha, s.copyCommit) && follows(sha, s.processCommit) : s.copyCommit === sha && s.processCommit === sha;
-            if (matches && stamp(s.startedAt) >= recorded.at && !s.installing && !s.restoring) return { state: 'occurred', value: s };
+            const confirmedTime = stamp(s.startedAt) >= recorded.at || (verb === 'restore' && previous.copyCommit !== sha);
+            if (matches && confirmedTime && !s.installing && !s.restoring) return { state: 'occurred', value: s };
+            if (verb === 'install' && !s.installing && !s.restoring && s.copyCommit !== s.processCommit &&
+                (s.copyCommit !== previous.copyCommit || s.processCommit !== previous.processCommit) &&
+                splitBrainNeedsRestore(s, verifyRequired)) {
+              return { state: 'occurred', value: s };
+            }
             if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit && !s.installing && !s.restoring) return { state: 'not-executed' };
           } catch {}
           return { state: 'unknown' };
         }, () => cli('sh', ['-c', `${target.recipe.command} ${verb} "$1"`, 'deploy-local', sha], { cwd: request.worktree }), now() + 600_000, guard);
       };
-      const restore = async (before, stopReason = null) => {
-        const destination = rb?.rollback ?? target.baseline;
+      const restore = async (before, stopReason = null, unverifiedCommit = null) => {
+        const destination = repairRun?.rollback ?? target.baseline;
         if (!run.intents[`${target.key}:restore`]) { const s = current(); need(s.copyCommit === before.copyCommit && s.processCommit === before.processCommit, 'локальная версия изменилась; откат не делаю'); }
         target.restoreFrom = before;
         if (stopReason) target.restoreStopReason = stopReason;
+        if (unverifiedCommit) target.restoreUnverifiedCommit = unverifiedCommit;
         persist();
         await action('restore', destination.processCommit, 'restore', before);
         proveProcess(current()); health(target);
@@ -779,7 +804,7 @@ export async function runDeploy(command, request, clock = {}) {
         const reason = stopReason ?? target.restoreStopReason ?? null;
         if (reason) return stopped(reason, target);
         delete run.stop; persist();
-        return rb ? stopped('local repair failed; restored rollback version until morning', target) : { state: 'rolled-back', outcome: 'откатили' };
+        return repairRun ? stopped('local repair failed; restored rollback version until morning', target) : { state: 'rolled-back', outcome: 'откатили' };
       };
       const ensureLocalReleaseRecord = async sha => {
         try { return readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: sha }); }
@@ -789,24 +814,88 @@ export async function runDeploy(command, request, clock = {}) {
         }
       };
       try {
-        if (run.intents[`${target.key}:restore`]) return await restore(target.restoreFrom ?? target.proof, target.restoreStopReason ?? null);
+        const restoreIntent = run.intents[`${target.key}:restore`];
+        if (restoreIntent) {
+          if (restoreIntent.result && target.rolledBack && target.restoreStopReason) {
+            if (request.repairIssue && ownRollback) {
+              need(/^[A-Z][A-Z0-9]*-\d+$/.test(request.repairIssue) && (!ownRollback.issue || ownRollback.issue === request.repairIssue), 'repair Issue binding conflicts');
+              ownRollback.issue = request.repairIssue;
+              save(rollbackFile(target), ownRollback);
+              delete target.restoreStopReason;
+              delete target.restoreUnverifiedCommit;
+              if (run.stop?.target === target.key) delete run.stop;
+              persist();
+              return { state: 'repair-bound', outcome: 'откатили' };
+            }
+            if (target.restoreUnverifiedCommit && !ownRollback?.issue) {
+              let allGreen = true;
+              try {
+                if (releaseVerificationOn(desired)) readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: desired });
+                readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: target.restoreUnverifiedCommit });
+              } catch { allGreen = false; }
+              if (allGreen) {
+                const destination = repairRun?.rollback ?? target.baseline;
+                const live = current();
+                if (live.copyCommit === destination.processCommit && live.processCommit === destination.processCommit && !live.installing && !live.restoring) {
+                  if (ownRollback) fs.rmSync(rollbackFile(target), { force: true });
+                  delete run.intents[`${target.key}:install`];
+                  delete run.intents[`${target.key}:restore`];
+                  delete target.rolledBack;
+                  delete target.restoreFrom;
+                  delete target.restoreStopReason;
+                  delete target.restoreUnverifiedCommit;
+                  delete target.proof;
+                  if (run.stop?.target === target.key) delete run.stop;
+                  persist();
+                }
+              }
+            }
+          }
+          if (run.intents[`${target.key}:restore`]) {
+            return await restore(target.restoreFrom ?? target.proof, target.restoreStopReason ?? null, target.restoreUnverifiedCommit ?? null);
+          }
+        }
         const verifyRequired = releaseVerificationOn(desired);
-        if (verifyRequired && !run.intents[`${target.key}:install`]?.result) {
+        const pendingInstall = run.intents[`${target.key}:install`];
+        if (verifyRequired && !pendingInstall) {
           await ensureLocalReleaseRecord(desired);
         }
-        await action('install', desired, 'install', target.baseline,
-          verifyRequired ? () => readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: desired }) : undefined);
-        const s = current(); need(follows(desired, s.copyCommit) && follows(desired, s.processCommit), 'local process version not proven');
-        if (verifyRequired || releaseVerificationOn(s.processCommit)) {
-          let verifyError = null;
-          if (s.copyCommit !== s.processCommit) {
-            verifyError = `версия файлов (${s.copyCommit}) и процесса (${s.processCommit}) не совпадают`;
-          } else {
-            try { readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: s.processCommit }); }
-            catch (error) { verifyError = error.message; }
-          }
-          if (verifyError) return await restore(s, `выкатка local остановлена: ${verifyError}`);
+        const installed = await action('install', desired, 'install', target.baseline,
+          verifyRequired ? () => readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: desired }) : undefined,
+          verifyRequired);
+        const s = current();
+        const installedByThisRun = !target.proof && s.copyCommit === installed.copyCommit && s.processCommit === installed.processCommit;
+        const splitBrain = s.copyCommit !== s.processCommit;
+        let checkRelease = verifyRequired;
+        let configReadError = null;
+        for (const commitSha of splitBrain ? [s.processCommit, s.copyCommit] : [s.processCommit]) {
+          if (checkRelease) break;
+          try { if (releaseVerificationOn(commitSha)) checkRelease = true; }
+          catch (error) { checkRelease = true; configReadError = error.message; }
         }
+        if (checkRelease) {
+          let verifyError = configReadError;
+          let unverifiedCommit = configReadError ? (splitBrain ? s.copyCommit : s.processCommit) : null;
+          if (!verifyError) {
+            if (splitBrain) {
+              verifyError = `версия файлов (${s.copyCommit}) и процесса (${s.processCommit}) не совпадают`;
+              if (s.copyCommit !== target.baseline.copyCommit) {
+                try { readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: s.copyCommit }); }
+                catch (error) { unverifiedCommit = s.copyCommit; verifyError = `${verifyError}; ${error.message}`; }
+              }
+            } else {
+              try { readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: s.processCommit }); }
+              catch (error) { unverifiedCommit = s.processCommit; verifyError = error.message; }
+            }
+          }
+          if (verifyError) {
+            if (!installedByThisRun) {
+              return stopped(`локальная версия изменилась (${verifyError}); чужую установку не откатываю`, target);
+            }
+            return await restore(s, `выкатка local остановлена: ${verifyError}`, unverifiedCommit);
+          }
+        }
+        need(follows(desired, s.copyCommit) && follows(desired, s.processCommit), 'local process version not proven');
         proveProcess(s);
         const first = quick(target, '');
         if (first.result === 'green' || quick(target, '').result === 'green') {
@@ -815,8 +904,8 @@ export async function runDeploy(command, request, clock = {}) {
             const twice = [1, 2].every(attempt => currentChecks(target).some(c => c.id === target.proof.id && c.surface === 'local' && c.kind === 'scenario' && c.result === 'red' && c.attempt === attempt));
             return twice ? await restore(s) : { state: 'awaiting-local-scenario-repeat', outcome: null };
           }
-          if (rb && scenario?.result !== 'green') return { state: 'awaiting-local-scenario', outcome: null };
-          if (rb) archive(target); target.returned = !!rb;
+          if (repairRun && scenario?.result !== 'green') return { state: 'awaiting-local-scenario', outcome: null };
+          if (repairRun) archive(target); target.returned = !!repairRun;
           if (run.stop?.target === target.key) delete run.stop;
           persist(); return { state: 'proven' };
         }
@@ -847,7 +936,10 @@ export async function runDeploy(command, request, clock = {}) {
         if (t.proof && t.recipe.kind === 'local') {
           const current = JSON.parse(cli('sh', ['-c', `${t.recipe.command} status`], { cwd: request.worktree }));
           need(current.copyCommit === t.proof.copyCommit && current.processCommit === t.proof.id && stamp(current.startedAt) === stamp(t.proof.startedAt) && !current.installing && !current.restoring, 'current local version changed; rerun local');
-          if (!t.rolledBack && !t.failed && (releaseVerificationOn(run.merge) || releaseVerificationOn(t.proof.id))) {
+          let verifyOutcome = false;
+          try { verifyOutcome = !t.rolledBack && !t.failed && (releaseVerificationOn(run.merge) || releaseVerificationOn(t.proof.id)); }
+          catch (error) { return stopped(error.message, t); }
+          if (verifyOutcome) {
             if (t.proof.copyCommit !== t.proof.id) return stopped(`версия файлов (${t.proof.copyCommit}) и процесса (${t.proof.id}) не совпадают`, t);
             try { readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: t.proof.id }); }
             catch (error) { return stopped(`нет годной записи проверки выпуска для ${t.proof.id}: ${error.message}`, t); }
