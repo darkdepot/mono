@@ -10,7 +10,7 @@ export function isolatedDesignGate(scratch, home) {
   const script = path.join(directory, 'idea-gate.mjs');
   fs.writeFileSync(script, fs.readFileSync(new URL('../idea-gate.mjs', import.meta.url), 'utf8')
     .replace("const DESIGN_HOME = path.join(os.homedir(), '.mono-agent-workflow', 'design');", `const DESIGN_HOME = ${JSON.stringify(home)};`));
-  for (const name of ['runtime.mjs', 'settings.mjs', 'settings-defaults.json', 'qa-recipe.mjs', 'design-artifacts.mjs', 'linear-readback.mjs'])
+  for (const name of ['runtime.mjs', 'settings.mjs', 'settings-defaults.json', 'qa-recipe.mjs', 'design-artifacts.mjs', 'linear-readback.mjs', 'linear-estimates.mjs', 'change-size.mjs'])
     fs.copyFileSync(new URL(`../${name}`, import.meta.url), path.join(directory, name));
   return script;
 }
