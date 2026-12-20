@@ -174,7 +174,8 @@ function inspect(place, expected, { env, wave }, pins = true) {
       verifyClaudeMarketplace(settings, known, expected.tag, place.workbench);
     }
     for (const row of entries) {
-      if (row.version !== expected.version || row.gitCommitSha !== expected.sha) throw new Error('installed version/commit differs');
+      if (row.version !== expected.version || row.gitCommitSha !== expected.sha)
+        throw new Error(`installed version/commit differs: found ${row.version}@${row.gitCommitSha}, expected ${expected.version}@${expected.sha}`);
       if (!path.isAbsolute(row.installPath ?? '')) throw new Error('installed folder unavailable');
       verifyTree(row.installPath, expected, place.kind);
     }
@@ -304,16 +305,33 @@ export function pluginCopies(claudeDirs, codexPlaces, env) {
   for (const place of codexPlaces) for (const row of codexEntries(place, env)) if (row.pluginId === 'mono@mono-dev' || row.pluginId === plugin && row.projectPath) copies.push({ place: place.place, plugin: row.pluginId, ...row });
   return copies;
 }
-function fresh(place, verified, env, cwd) {
-  const prompt = 'Find the installed mono:ship skill in this fresh session. Do not invoke it or change files. Return only JSON {"skill":"mono:ship","path":"absolute path to its SKILL.md"}. If unavailable return {"skill":null,"path":null}.';
-  let message;
-  if (place.kind === 'claude') message = JSON.parse(run('claude', ['-p', prompt, '--output-format', 'json', '--tools', 'Read,Glob', '--permission-mode', 'dontAsk'], { cwd, env: { ...env, CLAUDE_CONFIG_DIR: place.place } })).result;
-  else {
-    const rows = run('codex', ['exec', '--json', '--sandbox', 'read-only', '--skip-git-repo-check', '--cd', cwd, prompt], { cwd, env: { ...env, CODEX_HOME: place.place } })
+// A fresh session is a model call; 0.75.0 ran it under a 360 s limit, keep that margin.
+const FRESH_TIMEOUT = 360_000;
+// desired: the release this place must hold now (the previous one during rollback).
+function fresh(place, verified, env, cwd, home, desired) {
+  if (place.kind === 'claude') {
+    // The standard profile keeps its login only when Claude finds ~/.claude by default.
+    const claudeEnv = { ...env, CLAUDE_CONFIG_DIR: place.place };
+    if (resolvedLocation(place.place) === resolvedLocation(path.join(home, '.claude'))) delete claudeEnv.CLAUDE_CONFIG_DIR;
+    // A short prompt: a large profile overflows the context of a search task. The init event lists what loaded.
+    const rows = run('claude', ['-p', 'Reply with the single word OK. Do not use tools.', '--output-format', 'stream-json', '--verbose',
+      '--strict-mcp-config', '--tools', 'Read', '--permission-mode', 'dontAsk'], { cwd, env: claudeEnv, timeout: FRESH_TIMEOUT })
       .trim().split('\n').map(line => JSON.parse(line));
-    message = rows.filter(row => row.type === 'item.completed' && row.item?.type === 'agent_message').at(-1)?.item.text;
+    const init = rows.filter(row => row.type === 'system' && row.subtype === 'init'), reply = rows.filter(row => row.type === 'result');
+    const mono = init[0]?.plugins?.filter(row => row.name === 'mono') ?? [];
+    if (init.length !== 1 || mono.length !== 1 || mono[0].source !== plugin || !verified.folders.includes(mono[0].path) ||
+        !init[0].skills?.includes('mono:ship') || reply.length !== 1 || reply[0].is_error !== false ||
+        !fs.statSync(path.join(mono[0].path, 'skills/ship/SKILL.md'), { throwIfNoEntry: false })?.isFile())
+      throw new Error(`fresh session did not load mono:ship from the verified folder at ${place.place}`);
+    return;
   }
-  const result = JSON.parse(message);
+  const prompt = 'Find the installed mono:ship skill in this fresh session. Do not invoke it or change files. Return only JSON {"skill":"mono:ship","path":"absolute path to its SKILL.md"}. If unavailable return {"skill":null,"path":null}.';
+  const rows = run('codex', ['exec', '--json', '--sandbox', 'read-only', '--skip-git-repo-check', '--cd', cwd, prompt], { cwd, env: { ...env, CODEX_HOME: place.place }, timeout: FRESH_TIMEOUT })
+    .trim().split('\n').map(line => JSON.parse(line));
+  const result = JSON.parse(rows.filter(row => row.type === 'item.completed' && row.item?.type === 'agent_message').at(-1)?.item.text);
+  // Codex loads skills from its version cache, not from the marketplace clone it lists.
+  const cache = desired?.version ? path.join(place.place, 'plugins/cache/mono-marketplace/mono', desired.version) : null;
+  if (cache && result.skill === 'mono:ship' && result.path === path.join(cache, 'skills/ship/SKILL.md')) { verifyTree(cache, desired, 'codex'); return; }
   if (result.skill !== 'mono:ship' || !verified.folders.some(folder => result.path === path.join(folder, 'skills/ship/SKILL.md'))) throw new Error(`fresh session cannot find mono:ship at ${place.place}`);
 }
 export function cwdOf(pid) {
@@ -685,7 +703,7 @@ export async function installPack(input, overrides = {}) {
             if (!wb || place.kind !== 'codex' || !Array.isArray(known?.folders) ||
                 place.entries.some(row => !known.folders.includes(row.installPath)) ||
                 prior.sha !== expected.sha || place.entries.some(row => row.revision !== null))
-              throw new Error('previous commit differs from release tag');
+              throw new Error(`previous commit differs from release tag: found ${place.entries.map(row => row.gitCommitSha).join(',')}, expected ${prior.sha}`);
             for (const row of place.entries) verifyTree(row.installPath, prior, place.kind);
           }
         } catch (error) {
@@ -819,7 +837,7 @@ export async function installPack(input, overrides = {}) {
             throw new Error(`${versionContext(active, expected, active.actual)}: expected one active Codex copy`);
         }
         const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fresh-'));
-        try { for (const place of result.places) if (place.verified) fresh(place, place, options.env, cwd); }
+        try { for (const place of result.places) if (place.verified) fresh(place, place, options.env, cwd, options.home, plan.find(row => row.place.place === place.place)?.desired); }
         finally { fs.rmSync(cwd, { recursive: true, force: true }); }
       }
       async function installedWatchers(rollback) {
