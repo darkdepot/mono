@@ -285,9 +285,14 @@ the previous marketplace settings. Leave unrelated project paths alone.
 Keep the same profile exclusions when repeating the full command.
 At least one Claude profile and the active Codex home are required. Antigravity
 is a separate opt-in step (`--antigravity` or `--antigravity-only`) outside the
-Claude/Codex transaction, rollback journals and Workbench launch check; errors
-in the Antigravity step are reported in `result.antigravity` and never fail or
-roll back Claude, Codex or Workbench, and machines without `agy` skip it cleanly.
+Claude/Codex transaction, rollback journals and Claude Workbench launch check;
+errors in the Antigravity step are reported in `result.antigravity` and never
+fail or roll back Claude, Codex or Claude Workbench, and machines without `agy`
+skip it cleanly. When the Antigravity step completes for the active Workbench
+release version, it registers `~/.gemini/config/plugins/mono` under
+`packRoots.antigravity` in `workbench/ready.json` so Antigravity Workbench
+sessions can verify their installed pack via `.mono-agy-install.json` without
+reading `~/.claude`.
 A project-only
 installation of Mono gains its user copy during the full step. Keep the same
 `CODEX_HOME` through Deploy. Its active catalog and release ref must still

@@ -30,9 +30,20 @@ commit in its history. No folder-name or shared-parent matching. Never
 use config or choices from a separate clone or choose a different product by
 argument. Run commands from the registered checkout root. If the parent
 visited a subdirectory, return to the root first. Its history remains
-usable only for physical directories in this same Git checkout. A link,
-nested repository or missing directory requires a new chat. Keep the
+usable only for physical directories in this same Git checkout. A link, nested repository or missing directory requires a new chat. Keep the
 existing approval, review and publication rules.
+
+In an Antigravity Workbench session (signed Linear Coding Worker with an
+`antigravity` or `agy` child process), `workbench-install.mjs`, `workbench.mjs
+host` / `product`, and worker commands (`dispatch`, `spawn`, `resume`, `retire`)
+verify `ANTIGRAVITY_CONVERSATION_ID`, the live Antigravity process start time,
+and `packRoots.antigravity` (`~/.gemini/config/plugins/mono` with valid
+`.mono-agy-install.json` and release tree) without touching `~/.claude`. Missing
+session identity or Antigravity pack metadata fails closed. Claude-only checks
+(`before`, `after`, `--probe`, PreToolUse hooks and Claude QA subagent logs)
+still require a Claude Workbench session; in Antigravity `dispatch.mjs`,
+`--target` and `--read` are optional while `teamKey`, UUIDs and shared-team
+`targets` remain enforced.
 
 ## Parent check
 

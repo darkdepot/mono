@@ -138,7 +138,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const attemptsFile = path.join(args.root, "attempts.json"), attempt = (fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0) + 1;
   if (unresolvedStartup(args.root, issue, attempt)) throw new Error("a refused Claude startup group is unverified; reconcile its process group and retained log before retry");
   const worktree = path.join(repo, ".worktrees", issue), branch = `mono/${issue.toLowerCase()}`;
-  const origin = beforeStateChange('dispatch', checkSnapshot && sessionDirectory(home), budget);
+  const origin = beforeStateChange('dispatch', checkSnapshot ? (workbench?.client === 'antigravity' ? 'antigravity' : sessionDirectory(home)) : false, budget);
   fetchMain(repo);
   const base = git(repo, "rev-parse", "origin/main");
   const baseConfig = baseModelConfig(repo, base);

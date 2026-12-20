@@ -10,7 +10,7 @@ import './workbench-session.fixtures.mjs';
 import { definitionParts } from './agent-launch.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
-import { agentsDir, detectConnectors, discoverProfiles, sessionProfile } from './workbench-profiles.mjs';
+import { agentsDir, antigravityPackDir, antigravityProfile, detectConnectors, discoverProfiles, readyProfiles, sessionProfile } from './workbench-profiles.mjs';
 
 const stages = ['idea', 'research', 'discovery', 'design-paper', 'design-wonder', 'design-figma', 'tech-evaluation', 'handoff'];
 const kinds = ['linear', 'code', 'web'];
@@ -388,4 +388,18 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   assert.throws(() => discoverProfiles(home), /не ссылкой/);
   assert.throws(() => sessionProfile(ready, home, path.join(home, '.claude-alias')), /не ссылкой/);
   assert.throws(() => sessionProfile(ready, home, path.join(home, 'elsewhere')), /~\/\.claude/);
+  // readyProfiles skips antigravity while still rejecting arbitrary profile names.
+  assert.deepEqual(readyProfiles({ packRoots: { claude: '/p', 'claude-work': '/p2', antigravity: '/a' } }, home).map(p => p.name),
+    ['claude', 'claude-work']);
+  assert.throws(() => readyProfiles({ packRoots: { claude: '/p', bogus: '/x' } }, home), /неверное имя профиля/);
+  const agyDir = antigravityPackDir(home);
+  assert.throws(() => antigravityProfile({ packRoots: { antigravity: agyDir } }, home), /нет установленного пакета Antigravity/);
+  fs.mkdirSync(path.dirname(agyDir), { recursive: true });
+  fs.symlinkSync(main, agyDir);
+  assert.throws(() => antigravityProfile({ packRoots: { antigravity: agyDir } }, home), /нет установленного пакета Antigravity/);
+  fs.unlinkSync(agyDir);
+  fs.mkdirSync(agyDir, { recursive: true });
+  assert.throws(() => antigravityProfile({ packRoots: { claude: '/p' } }, home), /не подготовлен для Workbench/);
+  assert.throws(() => antigravityProfile({ packRoots: { antigravity: '/other' } }, home), /не совпадает/);
+  assert.equal(antigravityProfile({ packRoots: { claude: '/p', antigravity: agyDir } }, home), 'antigravity');
 });

@@ -7,12 +7,12 @@ import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { checkWorkbenchRole } from './workbench-roles.mjs';
-import { home, root, probeRoot, hostKind, currentSession, processBudget, diagnostic } from './workbench-host.mjs';
+import { home, root, probeRoot, hostKind, workbenchSession, processBudget, diagnostic } from './workbench-host.mjs';
 import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, qaHistory, requireTools, timeline } from './workbench-log.mjs';
 import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
-import { isWrite, linearScope } from './workbench-linear.mjs';
+import { isWrite, linearScope, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
-import { agentsDir, NOT_INSTALLED, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
+import { agentsDir, antigravityProfile, NOT_INSTALLED, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { digest, isMain } from './runtime.mjs';
 
@@ -77,11 +77,25 @@ function sessionContext(requested, probe = false, budget) {
   const cwd = fs.realpathSync('.');
   const readyFile = path.join(probe ? probeRoot : root, 'workbench/ready.json');
   if (!probe) need(stat(readyFile), NOT_INSTALLED);
-  const configDir = sessionDirectory(home);
-  const session = currentSession(configDir, cwd, budget, id => {
+  const resolved = workbenchSession(cwd, budget, () => sessionDirectory(home), (id, client) => {
     need(validId(id) && (requested === undefined || requested === id) &&
-      (!process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === id), 'другая сессия Workbench');
+      (client === 'antigravity' || !process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === id), 'другая сессия Workbench');
   });
+  if (resolved.client === 'antigravity') {
+    need(!probe, 'приватная проба Workbench доступна только для Claude');
+    const { session, started } = resolved;
+    closedInstall();
+    const ready = json(readyFile, started);
+    const profile = antigravityProfile(ready, fs.realpathSync(home));
+    need(ready.packRoots[profile] === pack && ready.mode === 'work', 'не совпадает пакет');
+    need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
+    const bundle = verifyWorkPair(cwd, ready, profile, started);
+    const { binding } = bundle;
+    const state = path.join(path.dirname(root), binding.product);
+    need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
+    return { client: 'antigravity', bundle, state, session, cwd, started };
+  }
+  const { session, configDir } = resolved;
   const file = sessionTranscript(session, cwd, { CLAUDE_CONFIG_DIR: configDir });
   need(file, 'нет журнала текущей сессии');
   const rows = journal(file);
@@ -101,7 +115,7 @@ function sessionContext(requested, probe = false, budget) {
   need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
   need(!process.env.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_SUBAGENT_MODEL,
     'переопределена модель или усилие');
-  return { bundle, state, main, file, session, cwd, started, configDir,
+  return { client: 'claude', bundle, state, main, file, session, cwd, started, configDir,
     agents: path.join(path.dirname(file), session, 'subagents') };
 }
 
@@ -140,6 +154,14 @@ function issueRead(ctx, target, read = null) {
   return data;
 }
 
+function requireIssueEvidence(ctx, target) {
+  if (ctx.client === 'antigravity') {
+    linearScope(ctx.bundle.binding, target, 'orchestrator');
+    return;
+  }
+  issueRead(ctx, target);
+}
+
 function verifyState(ctx, state) {
   need(isDeepStrictEqual(state.workbench, assignment(ctx).workbench), 'другое состояние QA');
   need(Object.keys(state.tasks).length, 'нет задач QA');
@@ -151,11 +173,11 @@ function verifyState(ctx, state) {
       need(!members.has(issue) && (!task || task.project === projectId && (!issueId || issueId === task.issueId)),
         'другое назначение проекта QA');
       members.add(issue);
-      issueRead(ctx, { issue, issueId: task?.issueId ?? issueId, projectId });
+      requireIssueEvidence(ctx, { issue, issueId: task?.issueId ?? issueId, projectId });
     }
   }
   for (const [issue, task] of Object.entries(state.tasks)) {
-    if (task.project === null) issueRead(ctx, { issue, issueId: task.issueId, projectId: null });
+    if (task.project === null) requireIssueEvidence(ctx, { issue, issueId: task.issueId, projectId: null });
     else need(members.has(issue), 'нет задачи в составе проекта QA');
   }
 }
@@ -170,7 +192,7 @@ function checkExpected(ctx, args, expected, target) {
   const { issue, issueId, projectId } = expected;
   need(issueId && (projectId === null || projectId) && (!target || target.issueId === issueId && target.projectId === projectId),
     'другая цель ожиданий QA');
-  issueRead(ctx, { issue, issueId, projectId });
+  requireIssueEvidence(ctx, { issue, issueId, projectId });
   if (scope !== 'project') return;
   const state = json(path.join(current.root, 'qa/state.json'));
   const task = state.tasks?.[issue], members = state.projects?.[projectId]?.issues;
@@ -185,7 +207,7 @@ function checkExpected(ctx, args, expected, target) {
     need(!build.has(row.issue) && /^[a-f0-9]{40}$/.test(row.head) &&
       (!member || member.project === projectId && (!row.issueId || row.issueId === member.issueId)),
       'другая задача в составе сборки QA');
-    issueRead(ctx, { issue: row.issue, issueId: member?.issueId ?? row.issueId, projectId });
+    requireIssueEvidence(ctx, { issue: row.issue, issueId: member?.issueId ?? row.issueId, projectId });
     build.set(row.issue, row.head);
   }
   need(build.get(issue) === args.head && expected.build.length === build.size &&
@@ -194,6 +216,25 @@ function checkExpected(ctx, args, expected, target) {
 }
 
 function dispatchTarget(ctx, args) {
+  if (ctx.client === 'antigravity') {
+    let explicit = null;
+    if (args.target !== undefined) {
+      explicit = JSON.parse(args.target);
+      need(explicit && typeof explicit === 'object' && !Array.isArray(explicit) &&
+        explicit.issue === args.issue && uuid(explicit.issueId), 'другая задача dispatch');
+    }
+    return (body, issueId, projectId) => {
+      const target = explicit ?? { issue: args.issue, issueId, projectId };
+      if (explicit && (explicit.issueId !== issueId || explicit.projectId !== projectId))
+        throw diagnostic('dispatch', new Error('снимок не совпадает с поручением'), ctx.bundle.product);
+      if (!uuid(issueId) || (projectId !== null && !uuid(projectId)) || typeof body !== 'string' || !body.trim())
+        throw diagnostic('dispatch', new Error('нужны идентификаторы и полное описание задачи для dispatch'), ctx.bundle.product);
+      try { linearScope(ctx.bundle.binding, target, 'orchestrator'); }
+      catch (error) { throw diagnostic('dispatch', error, ctx.bundle.product); }
+      return { binding: assignment(ctx).workbench, target, description: digest(body.trimEnd()),
+        client: 'antigravity', session: ctx.session };
+    };
+  }
   need(args.target && args.read, 'нужны --target и --read для dispatch');
   const target = JSON.parse(args.target);
   need(target.issue === args.issue && target.issueId, 'другая задача dispatch');
@@ -236,6 +277,12 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
     if (role === 'QA') {
       need(!['open', 'check-owner', 'launch-gpt', 'publish-gpt'].includes(command),
         'в Workbench используйте launch-claude с проверенным поручением');
+      if (ctx.client === 'antigravity' && (command === 'launch-claude' || command?.startsWith('progress ') ||
+          (command === 'publish' && args.part === 'report') ||
+          ['verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
+            'publication-claude-end', 'confirm-publication'].includes(command))) {
+        need(false, 'в Antigravity Workbench недоступны проверки помощника QA Claude');
+      }
       if (command === 'launch-claude' || command === 'publish' && args.part === 'expected') {
         return expected => {
           try {
@@ -303,13 +350,24 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
             : 'повторите dispatch после сверки задачи в Workbench');
         need(saved.workbenchDispatch === worker.workbenchDispatch && saved.workbenchDispatch === digest(bytes(saved.dispatchFile)),
           'изменился dispatch.md. Сверьте поручение и подготовьте его заново');
-        const data = issueRead(ctx, order.target);
-        if (role === 'spawn') {
-          const { ownerComments, sourceComments, ...request } = args;
-          need(isDeepStrictEqual(JSON.parse(JSON.stringify(request)), saved) &&
-            order.description === digest(data.description.trimEnd()) &&
-            order.body === digest(bytes(path.join(pins.idea.path, 'issue-' + args.issue + '.md'))),
-            'снимок исполнителя не совпадает с поручением');
+        if (ctx.client === 'antigravity') {
+          linearScope(binding, order.target, 'orchestrator');
+          if (role === 'spawn') {
+            const { ownerComments, sourceComments, ...request } = args;
+            need(isDeepStrictEqual(JSON.parse(JSON.stringify(request)), saved) &&
+              typeof order.description === 'string' && /^[a-f0-9]{64}$/.test(order.description) &&
+              order.body === digest(bytes(path.join(pins.idea.path, 'issue-' + args.issue + '.md'))),
+              'снимок исполнителя не совпадает с поручением');
+          }
+        } else {
+          const data = issueRead(ctx, order.target);
+          if (role === 'spawn') {
+            const { ownerComments, sourceComments, ...request } = args;
+            need(isDeepStrictEqual(JSON.parse(JSON.stringify(request)), saved) &&
+              order.description === digest(data.description.trimEnd()) &&
+              order.body === digest(bytes(path.join(pins.idea.path, 'issue-' + args.issue + '.md'))),
+              'снимок исполнителя не совпадает с поручением');
+          }
         }
       }
       need(stateRoot(pins.root) === current.root && pins.product === current.product &&
@@ -598,6 +656,7 @@ export async function guard(name, input, pointer) {
         const probe = pointer === path.join(probeRoot, 'workbench/ready.json');
         need(probe || pointer === path.join(root, 'workbench/ready.json'), 'неверное расположение защиты');
         ctx = sessionContext(input.session_id, probe, budget);
+        need(ctx.client !== 'antigravity', 'защита PreToolUse требует сессию Claude Workbench');
         // Claude may report the configured spelling of HOME. Accept only
         // that exact second spelling of the already verified session log.
         const configured = path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
@@ -657,6 +716,7 @@ export function checkLaunch(options, route, budget) {
         'нужны настройки зарегистрированного продукта');
       return;
     }
+    need(ctx.client !== 'antigravity', 'проверка определения роли Claude требует сессию Claude Workbench');
     launch(ctx, { ...options, target: options.target && JSON.parse(options.target) }, route);
   } catch (error) { throw diagnostic(options.role, error, ctx?.bundle.product); }
 }
@@ -665,6 +725,7 @@ export function after({ session, probe, agent, name, call, log, launch, target, 
   let ctx;
   try {
     ctx = sessionContext(session, probe, budget);
+    need(ctx.client !== 'antigravity', 'команда after требует сессию Claude Workbench');
     const expected = launch?.workbench?.order ?? { target: target && JSON.parse(target), read };
     need(expected.target && validId(expected.read), 'нужны цель и чтение текущего поручения');
     const result = inspect(ctx, agent, name, null, expected, launch, publication, reconcile);
@@ -675,6 +736,7 @@ export function after({ session, probe, agent, name, call, log, launch, target, 
 }
 
 function before(ctx, args, input) {
+  need(ctx.client !== 'antigravity', 'команда before требует сессию Claude Workbench');
   const target = JSON.parse(args.target);
   const { bundle, main } = ctx;
   let read = args.read;

@@ -5,14 +5,14 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { atomicJson, canonical, durableDirectory, isMain, readJson, syncDir } from './runtime.mjs';
-import { codexProof, codexRef, codexEntries, verifyClaudeMarketplace } from './pack-catalog.mjs';
+import { atomicJson, canonical, durableDirectory, isMain, readJson, syncDir, withLock } from './runtime.mjs';
+import { AGY_INSTALL_METADATA, agyTreeDigest, codexProof, codexRef, codexEntries, readAgyMetadata, verifyClaudeMarketplace } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
-import { probeRoot } from './workbench-host.mjs';
+import { currentAntigravitySession, probeRoot, processBudget, workbenchClient } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
-import { agentsDir, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
+import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 
 const firstPack = ready => ready?.packRoots?.[readyProfiles(ready, '/')[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -320,6 +320,9 @@ function build(location, places, version, expected, restoring, previous) {
       bundles.push({ bundle, configDir: dir, cwd, agents, pinned });
     }
   }
+  if (named && restoring?.packRoots && Object.hasOwn(restoring.packRoots, ANTIGRAVITY_PROFILE)) {
+    packRoots[ANTIGRAVITY_PROFILE] = restoring.packRoots[ANTIGRAVITY_PROFILE];
+  }
   const identity = multi ? { products, owners: stateOwners(location, entries, restoring ?? previous) } : { profiles: products[0].profiles };
   return { bundles, ready: { productRoot, packRoot: firstPack({ packRoots }), packRoots, mode: 'work', version, ...identity,
     ...(named ? { connectors } : {}) } };
@@ -428,11 +431,78 @@ export function publishProbe(location, bundles, target) {
 
 function checkCaches(ready, expected, capture) {
   const stamps = Object.create(null);
-  for (const folder of Object.values(ready.packRoots)) {
+  for (const { name } of readyProfiles(ready, '/')) {
+    const folder = ready.packRoots[name];
     if (capture) stamps[folder] = Object.create(null);
     verifyTree(folder, expected, 'claude', undefined, { capture: stamps[folder] });
   }
   return { tree: [...expected.tree], algorithm: expected.algorithm, stamps };
+}
+
+function verifyAntigravityPack(home, ready, sha, expected, before = Infinity) {
+  const profile = antigravityProfile(ready, home);
+  const dir = ready.packRoots[profile];
+  directory(dir);
+  const metaFile = path.join(dir, AGY_INSTALL_METADATA);
+  const info = stat(metaFile);
+  requireState(info?.isFile() && info.nlink === 1 && fs.realpathSync(metaFile) === metaFile,
+    'нет метаданных установки Antigravity ' + metaFile);
+  requireState(info.mtimeMs < before, 'метаданные Antigravity обновлены после старта сессии');
+  const meta = readAgyMetadata(dir);
+  requireState(meta.ok, 'неверные метаданные Antigravity: ' + meta.reason);
+  requireState(meta.data.version === ready.version && meta.data.tag === 'v' + ready.version && meta.data.revision === sha,
+    'версия или коммит Antigravity не совпадают с ' + ready.version);
+  requireState(contents(path.join(dir, 'VERSION'))?.trim() === ready.version,
+    'устаревшая версия Antigravity в ' + dir);
+  verifyTree(dir, expected, 'agy');
+  requireState(agyTreeDigest(dir) === meta.data.digest,
+    'изменены файлы установленного пакета Antigravity в ' + dir);
+  return dir;
+}
+
+export async function registerAntigravityPackRoot({ root, home, expected, pluginDir }) {
+  const readyFile = path.join(root, 'workbench/ready.json');
+  if (!stat(readyFile)) return null;
+  if (!expected?.tree?.has('scripts/workbench-install.mjs') || !expected.tree.has('scripts/workbench-profiles.mjs')) return null;
+  const realHome = fs.realpathSync(home);
+  const expectedRoot = path.join(realHome, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  requireState(fs.realpathSync(root) === expectedRoot, 'неверная папка состояния Workbench');
+  const lockFile = path.join(path.dirname(root), 'pack-install.lock');
+  return await withLock(lockFile, () => {
+    const before = contents(readyFile);
+    if (before === null) return null;
+    closedInstall(root);
+    const ready = JSON.parse(before);
+    if (ready?.mode !== 'work' || ready.version !== expected.version) return null;
+    requireState(ready.packRoots && typeof ready.packRoots === 'object' && !Array.isArray(ready.packRoots),
+      'неверный указатель ' + readyFile);
+    const base = path.join(root, 'landing/install', 'v' + ready.version);
+    const record = readJson(base + '.json');
+    const progressFile = base + '.progress.json';
+    const progress = readJson(progressFile);
+    requireState(record.version === expected.version && record.sha === expected.sha &&
+      progress.outcome === 'installed' && !progress.pauseActive &&
+      text(progress.workbench?.active) === before,
+      'не совпадают комплект и запись установки');
+    const expectedDir = antigravityPackDir(realHome);
+    const realPlugin = fs.realpathSync(pluginDir);
+    requireState(realPlugin === expectedDir && stat(realPlugin)?.isDirectory(),
+      'неверный путь пакета Antigravity ' + pluginDir);
+    const updated = { ...ready, packRoots: { ...ready.packRoots, [ANTIGRAVITY_PROFILE]: realPlugin } };
+    const next = text(updated);
+    if (next === before) return ready;
+    atomicJson(readyFile, updated);
+    try {
+      requireState(contents(readyFile) === next, 'не удалось сверить ' + readyFile);
+      progress.workbench.active = updated;
+      atomicJson(progressFile, progress);
+      requireState(text(readJson(progressFile).workbench?.active) === next, 'не удалось сверить ' + progressFile);
+    } catch (error) {
+      try { atomicJson(readyFile, ready); } catch { /* preserve original error */ }
+      throw error;
+    }
+    return updated;
+  }, { reclaim: true });
 }
 
 export function publishWorkbench(location, journal, persist, places, expected) {
@@ -534,7 +604,7 @@ export function verifyWorkbenchRelease(options, installed, version, sha) {
   if (location) checkReady(location, { installed, version, sha });
 }
 
-function checkReady(location, release, cwd) {
+function checkReady(location, release, cwd, { antigravity = false, before: sessionBefore = Infinity } = {}) {
   const { file, home, root, productRoot } = location;
   const before = contents(file);
   if (before === null) throw new Error(NOT_INSTALLED);
@@ -558,6 +628,15 @@ function checkReady(location, release, cwd) {
   } else {
     requireState(Object.values(ready.packRoots).includes(path.resolve(import.meta.dirname, '..')),
       'проверка запущена из другой версии плагина');
+  }
+  if (antigravity) {
+    const selected = selectProduct(ready, cwd);
+    const released = progress.workbench.release;
+    const expected = { tree: new Map(released.tree), algorithm: released.algorithm };
+    verifyAntigravityPack(home, ready, sha, expected, sessionBefore);
+    closedInstall(root);
+    requireState(contents(file) === before, 'сменился комплект');
+    return { ready, selected };
   }
   for (const { name: profile, dir } of readyProfiles(ready, home)) {
     const place = progress.places.find(p => p.kind === 'claude' && p.place === dir);
@@ -620,7 +699,7 @@ function checkReady(location, release, cwd) {
 
 // Called by the session reader on every work path, including completion.
 // The pointer, journal and caches are shared. Settings and roles are local.
-export function verifyWorkPair(cwd, expected, profile) {
+export function verifyWorkPair(cwd, expected, profile, before = Infinity) {
   const home = fs.realpathSync(os.homedir());
   const root = expected?.mode === 'probe' ? probeRoot : path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
   const file = path.join(root, 'workbench/ready.json');
@@ -633,9 +712,23 @@ export function verifyWorkPair(cwd, expected, profile) {
   if (saved === null) throw new Error(NOT_INSTALLED);
   const pointer = expected ?? JSON.parse(saved);
   const { productRoot } = pointer;
-  const selected = profile ?? sessionProfile(pointer, home, sessionDirectory(home));
-  const { ready, bundles } = checkReady({ home, root, file, productRoot }, null, cwd);
+  let selected = profile;
+  if (!selected) {
+    const budget = processBudget();
+    if (workbenchClient('оркестратор', budget) === ANTIGRAVITY_PROFILE) {
+      currentAntigravitySession(cwd, budget);
+      selected = antigravityProfile(pointer, home);
+    } else {
+      selected = sessionProfile(pointer, home, sessionDirectory(home));
+    }
+  }
+  const isAgy = selected === ANTIGRAVITY_PROFILE;
+  const { ready, bundles, selected: product } = checkReady({ home, root, file, productRoot }, null, cwd, { antigravity: isAgy, before });
   requireState(!expected || canonical(ready) === canonical(expected), 'сменился комплект');
+  if (isAgy && profile) {
+    return { product: product.binding.product, productRoot: product.binding.productRoot,
+      binding: product.binding, mode: ready.mode, profile: ANTIGRAVITY_PROFILE, version: ready.version };
+  }
   if (profile) return bundles[profile];
   return ready.packRoots[selected];
 }
@@ -659,7 +752,8 @@ if (isMain(import.meta.url)) {
   try {
     console.log(verifyWorkPair(fs.realpathSync('.')));
   } catch (error) {
-    console.error('Workbench, оркестратор: ' + error.message + ' Сверьте установку и откройте новый чат.');
+    console.error(error.message?.startsWith('Workbench, ') ? error.message
+      : 'Workbench, оркестратор: ' + error.message + (error.message?.endsWith('.') ? '' : '.') + ' Сверьте установку и откройте новый чат.');
     process.exitCode = 1;
   }
 }

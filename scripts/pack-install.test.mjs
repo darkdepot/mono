@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { agyTreeDigest } from './pack-catalog.mjs';
 import { installPack, installAntigravity } from './pack-install.mjs';
-import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub } from './fixtures/workbench.mjs';
+import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
 import { registrations } from './workbench-products.mjs';
 import { restoreWorkbench, workbenchLocation } from './workbench-install.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
@@ -1580,7 +1580,7 @@ test('Workbench installs ten profiles: any names, ~/.claude-work with agents lin
   // Both linked profiles write into the one physical folder under their own names.
   assert.equal(fs.readdirSync(path.join(f.profiles[0], 'agents')).length, 68);
   const selected = execFileSync(process.execPath, [path.join(ready.packRoots['claude-work'], 'scripts/workbench-install.mjs')],
-    { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: work }, encoding: 'utf8' }).trim();
+    { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: work, NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' }).trim();
   assert.equal(selected, ready.packRoots['claude-work']);
   assert.equal((await f.run()).outcome, 'installed');
   assert.deepEqual(read(f.ready), ready);
@@ -1599,7 +1599,7 @@ test('Workbench installs only the installer profile when the default is excluded
   assert.equal(ready.packRoot, ready.packRoots['claude-work']);
   assert.equal(fs.existsSync(f.profiles[0]), false);
   const reader = path.join(ready.packRoot, 'scripts/workbench-install.mjs');
-  assert.equal(execFileSync(process.execPath, [reader], { cwd: f.product, env: f.env, encoding: 'utf8' }).trim(), ready.packRoot);
+  assert.equal(execFileSync(process.execPath, [reader], { cwd: f.product, env: { ...f.env, NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' }).trim(), ready.packRoot);
   const sessionId = 'only-work';
   const cwd = f.product;
   const { binding } = ready.products[0];
@@ -1797,7 +1797,7 @@ function checkInstalled(f, version) {
     const folder = path.join(f.profiles[index], 'plugins/cache/mono-marketplace/mono', version);
     assert.equal(ready.packRoots[profile], folder);
     const selected = execFileSync(process.execPath, [path.join(folder, 'scripts/workbench-install.mjs')],
-      { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: f.profiles[index] }, encoding: 'utf8' }).trim();
+      { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: f.profiles[index], NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' }).trim();
     assert.equal(selected, ready.packRoots[profile]);
     assert.equal(ready.products[0].profiles[profile], bundle.fingerprint);
     assert.equal(fs.readFileSync(bundle.hook.path, 'utf8'), bundle.hook.bytes);
@@ -1954,7 +1954,7 @@ console.log(JSON.stringify(result));process.exitCode=result.code;`);
     assert.equal(progress.outcome, undefined);
     const pack = f.releases['v' + version].folder;
     const blocked = spawnSync(process.execPath, [path.join(pack, 'scripts/workbench-install.mjs')], {
-      env: { ...f.env, HOME: f.home }, encoding: 'utf8',
+      env: { ...f.env, HOME: f.home, NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8',
     });
     assert.equal(blocked.status, 1);
     assert.match(blocked.stderr, /установка ещё не завершена/);
@@ -2551,7 +2551,7 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
       assert.equal(names.filter(n => n.startsWith('mono-' + product + '-wb-')).length, 34);
   }
   const select = cwd => spawnSync(process.execPath, [path.join(ready.packRoot, 'scripts/workbench-install.mjs')],
-    { cwd, env: f.env, encoding: 'utf8' });
+    { cwd, env: { ...f.env, NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' });
   const child = path.join(f.home, 'new-chat');
   execFileSync('git', ['-C', clone, 'worktree', 'add', '-q', '--detach', child, 'HEAD'], { env: fixtureGitEnv });
   for (const dir of [clone, ...products.map(row => row.productRoot), child, clone]) {
@@ -3149,7 +3149,7 @@ test('0751 depot+Codex only: --remove-place ~/.claude installs depot and Codex, 
   assert.equal(fs.readFileSync(mainOld.hook.path, 'utf8'), mainOld.hook.bytes);
   // A depot chat selects the new pack.
   const selected = execFileSync(process.execPath, [path.join(ready.packRoots['claude-depot'], 'scripts/workbench-install.mjs')],
-    { cwd: f.product, env: { ...f.env, CLAUDE_CONFIG_DIR: f.profiles[1] }, encoding: 'utf8' }).trim();
+    { cwd: f.product, env: { ...f.env, CLAUDE_CONFIG_DIR: f.profiles[1], NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' }).trim();
   assert.equal(selected, ready.packRoots['claude-depot']);
   // A repeat with the same flags is a no-op for ~/.claude too.
   assert.equal((await f.run({ tag: 'v1.3.0', removePlaces: [f.profiles[0]] })).outcome, 'installed');
@@ -3624,7 +3624,8 @@ test('Antigravity Astra scenario 3: Workbench rollback and launch check succeed 
   assert.equal(check.status, 0, check.stderr);
   const ready = read(f.ready);
   const launchScript = path.join(ready.packRoot, 'scripts/workbench-install.mjs');
-  const launch = spawnSync(process.execPath, [launchScript], { cwd: f.product, env: f.env, encoding: 'utf8' });
+  const launch = spawnSync(process.execPath, [launchScript], { cwd: f.product,
+    env: { ...f.env, NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' });
   assert.equal(launch.status, 0, launch.stderr);
   assert.equal(launch.stdout.trim(), ready.packRoot);
 });
@@ -3705,4 +3706,72 @@ test('Antigravity Astra scenario 5: agy plugin list failure never blocks Claude/
   assert.equal(installed.antigravity?.outcome, 'stopped');
   assert.equal(installed.antigravity?.verified, false);
   assert.match(installed.antigravity?.reason, /Command failed|agy|refusal/i);
+});
+
+test('Antigravity Workbench install: --antigravity and --antigravity-only register packRoots.antigravity, stubbed agy session resolves pack/product without ~/.claude, missing metadata fails closed', async t => {
+  const f = workbenchFixture(t);
+  fs.rmSync(f.profiles[0], { recursive: true, force: true });
+  const agyPlace = addFakeAgy(f);
+  const pluginDir = path.join(agyPlace, 'plugins/mono');
+
+  // 1. Install Claude depot + Codex without Antigravity: ready.json has no antigravity key.
+  const first = await f.run({ tag: 'v1.2.0', removePlaces: [f.profiles[0]] });
+  assert.equal(first.outcome, 'installed', first.reason ?? JSON.stringify(first));
+  assert.deepEqual(Object.keys(read(f.ready).packRoots), ['claude-depot']);
+  assert.equal(fs.existsSync(f.profiles[0]), false, '~/.claude must remain absent');
+
+  const agyStub = agyWorkerProcessStub(f.home);
+  const agyEnv = { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: '', ANTIGRAVITY_AGENT: '1',
+    ANTIGRAVITY_CONVERSATION_ID: '00000000-0000-4000-b000-000000000099',
+    NODE_OPTIONS: '--import=' + pathToFileURL(agyStub).href };
+
+  // 2. Standalone --antigravity-only registers packRoots.antigravity into ready.json and progress.workbench.active.
+  const agyOnly = await installAntigravity({ ...f.options, tag: 'v1.2.0' }, f.host);
+  assert.equal(agyOnly.outcome, 'installed', JSON.stringify(agyOnly));
+  const readyAfterOnly = read(f.ready);
+  assert.equal(readyAfterOnly.packRoots.antigravity, pluginDir);
+  assert.equal(read(f.progress('1.2.0')).workbench.active.packRoots.antigravity, pluginDir);
+  assert.equal(fs.existsSync(f.profiles[0]), false, '~/.claude must remain untouched');
+
+  // Make timestamps precede the stubbed session start (which is 60s ago).
+  fs.utimesSync(f.ready, 1, 1);
+  fs.utimesSync(path.join(pluginDir, '.mono-agy-install.json'), 1, 1);
+
+  // 3. Stubbed Antigravity Workbench session passes workbench-install.mjs and workbench.mjs product.
+  const resolved = spawnSync(process.execPath, [path.join(pluginDir, 'scripts/workbench-install.mjs')],
+    { cwd: f.product, env: agyEnv, encoding: 'utf8' });
+  assert.equal(resolved.status, 0, resolved.stderr);
+  assert.equal(resolved.stdout.trim(), pluginDir);
+  const product = spawnSync(process.execPath, [path.join(pluginDir, 'scripts/workbench.mjs'), 'product'],
+    { cwd: f.product, env: agyEnv, encoding: 'utf8' });
+  assert.equal(product.status, 0, product.stderr);
+  assert.equal(JSON.parse(product.stdout).product, 'mono-agent-workflow');
+
+  // 4. Missing .mono-agy-install.json fails closed for Antigravity, while Claude depot stays green.
+  const metaFile = path.join(pluginDir, '.mono-agy-install.json');
+  const savedMeta = fs.readFileSync(metaFile, 'utf8');
+  fs.unlinkSync(metaFile);
+  const missingMetaInstall = spawnSync(process.execPath, [path.join(pluginDir, 'scripts/workbench-install.mjs')],
+    { cwd: f.product, env: agyEnv, encoding: 'utf8' });
+  assert.equal(missingMetaInstall.status, 1);
+  assert.match(missingMetaInstall.stderr, /метаданных установки Antigravity/);
+  const missingMetaProduct = spawnSync(process.execPath, [path.join(pluginDir, 'scripts/workbench.mjs'), 'product'],
+    { cwd: f.product, env: agyEnv, encoding: 'utf8' });
+  assert.equal(missingMetaProduct.status, 1);
+  assert.match(missingMetaProduct.stderr, /метаданных установки Antigravity/);
+  const depotCheck = spawnSync(process.execPath, [path.join(readyAfterOnly.packRoots['claude-depot'], 'scripts/workbench-install.mjs')],
+    { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: f.profiles[1],
+      NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' });
+  assert.equal(depotCheck.status, 0, depotCheck.stderr);
+  assert.equal(depotCheck.stdout.trim(), readyAfterOnly.packRoots['claude-depot']);
+
+  // 5. Restore metadata and run combined --antigravity install: releaseCheck passes and packRoots.antigravity is registered.
+  fs.writeFileSync(metaFile, savedMeta);
+  const combined = await f.run({ tag: 'v1.2.0', removePlaces: [f.profiles[0]], antigravity: true });
+  assert.equal(combined.outcome, 'installed', combined.reason ?? JSON.stringify(combined));
+  assert.equal(combined.antigravity?.outcome, 'installed', JSON.stringify(combined.antigravity));
+  assert.equal(combined.workbench.packRoots.antigravity, pluginDir);
+  assert.equal(read(f.ready).packRoots.antigravity, pluginDir);
+  assert.equal(releaseCheck(f, combined, '1.2.0').status, 0);
+  assert.equal(fs.existsSync(f.profiles[0]), false, '~/.claude must remain absent after --antigravity install');
 });
