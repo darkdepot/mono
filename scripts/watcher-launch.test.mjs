@@ -45,6 +45,7 @@ function fixture({ mcpServers, mcpChoices } = {}) {
   put(path.join(bin, 'ps'), '#!/bin/sh\necho fixture-start\n'); fs.chmodSync(path.join(bin, 'ps'), 0o700);
   const policy = read(path.join(checkout, '.agents/mono-workflow.config.json'));
   policy.orchestration.transport = 'codex-cli';
+  policy.models = { ...policy.models, roles: { ...policy.models?.roles, 'worker-default': { engine: 'codex' }, 'worker-complex': { engine: 'codex' } } };
   if (mcpServers) policy.orchestration.codex = { mcpServers };
   policy.ideaGate = { since: '2026-10-17' };
   policy.orchestration.dispatch = { product: 'watcher-fixture', evidenceRoot: evidence, openDecisions: 0, lifecycle_moves: [], verification: { command: 'node', args: ['scripts/verify.mjs'] } };

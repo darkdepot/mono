@@ -1888,6 +1888,7 @@ async function runPreapplyAE12(t, { refusalsOnly }) {
     git(repo, "init", "-b", "main"); const origin = path.join(scratch, "origin.git"); git(scratch, "init", "--bare", origin); git(repo, "remote", "add", "origin", origin);
     const config = path.join(repo, ".agents/mono-workflow.config.json"), policy = readJson(path.join(checkout, ".agents/mono-workflow.config.json"));
     policy.orchestration.transport = "codex-cli";
+    policy.models = { ...policy.models, roles: { ...policy.models?.roles, "worker-default": { engine: "codex" }, "worker-complex": { engine: "codex" } } };
     policy.ideaGate = { since: '2026-10-17' };
     policy.orchestration.preapply = { mandate: input.mandate };
     // MONO-505: a task has 3 counted attempts; this fixture's many attempts are recorded as uncounted (MONO-504).
@@ -2173,7 +2174,8 @@ test("MONO-543 AE1 AE2: launch merge of fresh main on real git with a bare remot
     git(repo, "init", "-b", "main"); const origin = path.join(scratch, "origin.git"); git(scratch, "init", "--bare", origin); git(repo, "remote", "add", "origin", origin);
     const config = path.join(repo, ".agents/mono-workflow.config.json"), policy = readJson(path.join(checkout, ".agents/mono-workflow.config.json"));
     const mandate = JSON.parse(fixture("preapply-ae12.json")).mandate;
-    Object.assign(policy, { ideaGate: { since: "2026-10-17" } });
+    Object.assign(policy, { ideaGate: { since: "2026-10-17" },
+      models: { ...policy.models, roles: { ...policy.models?.roles, "worker-default": { engine: "codex" }, "worker-complex": { engine: "codex" } } } });
     Object.assign(policy.orchestration, { transport: "codex-cli", preapply: { mandate },
       dispatch: { product: "ae543", evidenceRoot: path.join(scratch, "evidence"), openDecisions: 0, lifecycle_moves: [], verification: { command: "node", args: ["scripts/verify.mjs"] } } });
     atomicJson(path.join(root, "attempts-uncounted.json"), { [issue]: Array.from({ length: 10 }, (_, index) => ({ attempt: index + 1, reason: "MONO-543 fixture attempt" })) });
