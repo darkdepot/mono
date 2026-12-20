@@ -15,6 +15,10 @@ import { RUSSIAN_STAGES, isRussianStage } from "./russian-stages.mjs";
 import { renderAgentDefinition } from "./agent-launch.mjs";
 import { loadCatalog } from './skills-catalog.mjs';
 import { shardSections } from './test-fixtures/shard.mjs';
+import {
+  LOCK_SUFFIX, LOCK_FILENAMES, SNAPSHOT_DIR, SNAPSHOT_SUFFIX,
+  GENERATED_MARKER, GENERATED_ATTR, TEST_DIRS, TEST_PATTERNS, TSHIRT_THRESHOLDS,
+} from './change-size.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Fixture watchers and roles never read the real Claude login or start the real CLI.
@@ -795,7 +799,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/project.md",
       ledgerSourcePath: "references/contracts/project.md",
       templatePath: "templates/project.md",
-      contractFingerprint: "0360fe724caed235c1820e2c69d138e595dd0a2c48005cd61a6fc9fa4d5f3b4e",
+      contractFingerprint: "90856509f956e37850eaaac160599ef0b2f4969156c9e2746783296b76cd942c",
       contractConsumers: [
         "skills/initiative/SKILL.md",
         "skills/idea/SKILL.md",
@@ -831,7 +835,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/issue.md",
       ledgerSourcePath: "references/contracts/issue.md",
       templatePath: "templates/issue.md",
-      contractFingerprint: "9f9e943aff69fd885c6c038e444e5042e3528f870e0cbf654b4daded15633de2",
+      contractFingerprint: "192608e9f5d15903681eb5d31c09213853b558c277dc6611b40511f17760bfad",
       contractConsumers: ["skills/issue/SKILL.md", "skills/handoff/SKILL.md"],
     },
   };
@@ -6148,9 +6152,16 @@ const STRING_PINS = [
     "skills/check/references/delivery.md", "skills/issue/references/run.md", "HANDBOOK.md"]
     .map(file => [file, "references/linear-links.md"]),
   ["skills/check/references/before-work.md", "mono-package: recorded"],
-  ["skills/handoff/SKILL.md", "too-big"],
+  ["skills/handoff/SKILL.md", "цель"],
   ["skills/handoff/SKILL.md", "shared-base"],
   ["skills/handoff/SKILL.md", "probe"],
+  ["skills/handoff/SKILL.md", "scripts/change-size.mjs"],
+  // MONO-976: goal-based slicing reason and size fields in package record, issue template and handoff check.
+  ["skills/handoff/references/record.md", "размер:"],
+  ["skills/handoff/references/record.md", "неделимая:"],
+  ["skills/handoff/references/record.md", "Размер:"],
+  ["templates/issue.md", "Размер:"],
+  ["skills/check/references/before-work.md", "цель"],
   // MONO-522: polish task reason, label, gate command and closure mode; behavior lives in polish-gate/qa-gate fixtures.
   ["skills/handoff/SKILL.md", "доводка"],
   ["skills/handoff/references/record.md", "Доводка"],
@@ -6820,6 +6831,8 @@ const MACHINE_TOKENS = new Set([
   "references/output.md",
   // MONO-422: installer command/flags; installation behavior lives in its CLI fixtures.
   "scripts/pack-install.mjs", "scripts/pack-install.test.mjs", "--tag", "--profile", "--remove-place", "--watcher-config", "--breaking", "--wave",
+  // MONO-881: pack release verification setting, script, status context and record path.
+  "releaseVerification", "\"releaseVerification\": false", "scripts/pack-release.mjs", "scripts/pack-release.test.mjs", "mono/release-verification", "landing/release-verification/<tree>.json",
   ...Object.values(ISSUE_STEP_INPUTS).flat(),
   ...Object.values(ISSUE_STEP_COMMANDS).flat(),
   ...Object.entries(ISSUE_DECISION_STEPS).flatMap(([lane, names]) => names.map(name => `issue-${lane}:${name}`)),
@@ -6854,7 +6867,7 @@ const MACHINE_TOKENS = new Set([
   "next=",
   "mono-tech-page",
   "mono-prd: approved", "by=owner", "by=orchestrator", "prd-before-package-approval",
-  "mono-package: recorded", "mono-package: start", "too-big", "shared-base", "probe",
+  "mono-package: recorded", "mono-package: start", "цель", "shared-base", "probe", "размер:", "неделимая:", "Размер:", "scripts/change-size.mjs",
   "доводка", "Доводка", "scripts/polish-gate.mjs", "main-final", "close-polish", "мобильный выпуск решает владелец",
   "Этап", // MONO-183: Linear stage-task label, not editorial wording.
   "mono-research", "ready", "hold", "not-required", "web-scout", "mono:research",
@@ -7437,10 +7450,13 @@ function validateSettingsCheckEntries() {
 }
 // Mode declarations are a machine dictionary, separate from explanatory prose.
 function validateLandingSurface() {
-  for (const token of ["scripts/pack-install.mjs", "--tag", "--profile", "--remove-place", "--watcher-config", "--breaking", "--wave"])
+  for (const token of ["scripts/pack-install.mjs", "--tag", "--profile", "--remove-place", "--watcher-config", "--breaking", "--wave", "scripts/pack-release.mjs", "mono/release-verification", "landing/release-verification/<tree>.json"])
     assertIncludes("references/install.md", token);
   assertIncludes("HANDBOOK.md", "scripts/pack-install.mjs");
+  assertIncludes("HANDBOOK.md", "scripts/pack-release.mjs");
   assertIncludes("scripts/verify.mjs", "scripts/pack-install.test.mjs");
+  assertIncludes("scripts/verify.mjs", "scripts/pack-release.test.mjs");
+  assertIncludes("scripts/settings-defaults.json", "\"releaseVerification\": false");
   for (const file of ["references/worker-contract.md", "skills/implement/SKILL.md", "skills/preflight/SKILL.md", "skills/ship/SKILL.md"]) {
     const target = file.startsWith("references/") ? "landing.md" : "references/landing.md";
     requireMachineToken(target);
@@ -7884,6 +7900,7 @@ if (PARTIAL_MODES.some((flag) => process.argv.includes(flag))) {
   validateDocumentBoundaries();
   validateCostCommandStructure();
   validateMachineShapes();
+  validateChangeSizeSync();
   if (process.argv.includes("--document-skeleton-only") || process.argv.includes("--ae6-fixtures")) {
     validateSkills();
     validateReadFirstTierContract();
@@ -7904,6 +7921,27 @@ if (PARTIAL_MODES.some((flag) => process.argv.includes(flag))) {
     if (process.argv.includes("--ae6-fixtures")) validateAe6Fixtures();
     if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
     console.log("Document skeleton validation passed."); process.exit(0);
+  }
+}
+
+function validateChangeSizeSync() {
+  const handoff = read("skills/handoff/SKILL.md");
+  const expectedTokens = [
+    "scripts/change-size.mjs",
+    LOCK_SUFFIX,
+    ...LOCK_FILENAMES,
+    SNAPSHOT_DIR,
+    SNAPSHOT_SUFFIX,
+    GENERATED_MARKER,
+    GENERATED_ATTR,
+    ...TEST_DIRS,
+    ...TEST_PATTERNS,
+    ...Object.entries(TSHIRT_THRESHOLDS).map(([size, limit]) => `\`${size}\` до ${limit}`),
+  ];
+  for (const token of expectedTokens) {
+    if (!handoff.includes(token)) {
+      fail(`skills/handoff/SKILL.md is out of sync with scripts/change-size.mjs: missing ${token}`);
+    }
   }
 }
 
@@ -7930,7 +7968,7 @@ const SECTIONS = [
   ["stage-delegation", 2, validateStageDelegation],
   ["stage-dialogue", 2, validateStageDialogueRules],
   ["landing-surface", 2, validateLandingSurface],
-  ["document-skeleton", 2, validateDocumentSkeleton],
+  ["document-skeleton", 2, () => { validateDocumentSkeleton(); validateChangeSizeSync(); }],
   ["check-mode", 2, validateCheckModeDeclaration],
   ["document-boundaries", 2, validateDocumentBoundaries],
   ["cost-command", 2, validateCostCommandStructure],

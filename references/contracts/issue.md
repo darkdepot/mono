@@ -57,9 +57,11 @@ A later owner stop or revocation controls start.
 Write Issue content in the project-config language; default to Russian when the
 config is absent.
 
-## IS-007 — One Issue by default
+## IS-007 — Goal-based Issue slicing
 
-Create one Issue by default; each extra Issue names its reason under IS-023.
+Create one Issue per independent verifiable goal, naming its reason and T-shirt
+size under IS-023 (except a polish Issue, which stays unsized at package
+creation).
 
 ## IS-008 — Project-first sources
 
@@ -148,15 +150,20 @@ Do not attach PRD or Tech Spec documents to the Issue.
 
 ## IS-023 — Vertical slicing
 
-Only `mono:handoff` may split work, by behavior that can be verified, never by
-layer. An Issue is one screen or one flow, about 400 changed lines or 25 files.
-Each extra Issue needs one recorded reason: `too-big` (past that size or one
-review), `shared-base` (several parts wait for it), or `probe` (an external
-service needs a live sample first). The count is not capped. A request for
-slicing is ineligible for `mono:issue`. A package with a mockup on the polish
-rules adds one more Issue with reason `доводка` and label `Доводка`: last,
-blocked by every implementation Issue, outside the limit of three; its final
-pass checks every artboard 1 to 1 (`scripts/polish-gate.mjs`).
+Only `mono:handoff` may slice work, by independent verifiable goal, never by
+layer. Each Issue carries one recorded reason: `цель` (an independent verifiable
+goal, ceiling about 1000 counted lines including tests), `shared-base` (a shared
+base several parts wait for), or `probe` (an external service needs a live
+sample first). Every new package Issue except `доводка` carries a T-shirt size
+forecast (`XS`–`XL`) by the shared counting categories (tests included;
+lockfiles, snapshots, generated and binary files excluded); an indivisible goal
+over 1000 lines stays `XL` with a recorded indivisibility reason. The Issue count
+is not capped. Legacy package records with `одна` and `too-big` and without size
+fields remain valid. A request for slicing is ineligible for `mono:issue`. A
+package with a mockup on the polish rules adds one more Issue with reason
+`доводка` and label `Доводка`: last, blocked by every implementation Issue,
+without a size field at package creation; its final pass checks every artboard
+1 to 1 (`scripts/polish-gate.mjs`).
 
 ## IS-024 — Ready before coding
 

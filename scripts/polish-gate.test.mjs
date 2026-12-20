@@ -84,7 +84,7 @@ test('package with mockup recorded at or after the release needs the polish task
   const good = [record({ id: 'r1', createdAt: '2026-12-03T11:00:00.000Z', tasks: [T1, T2, POLISH] })];
   const passed = checkPolishPackage({ comments: good, since: RELEASE, issues: issues() });
   assert.equal(passed.ok, true); assert.equal(passed.code, 'pass');
-  // Not counted in the limit of three: three implementation tasks plus the polish task.
+  // Multiple implementation tasks plus the polish task.
   const four = [record({ id: 'r1', createdAt: '2026-12-04T00:00:00.000Z', tasks: [T1, T2,
     '- T3. Экран C; причина: too-big; зависит от: T2; покрывает: R3', '- T4. Доводка; причина: доводка; зависит от: T1, T2, T3; покрывает: R6'] })];
   assert.equal(checkPolishPackage({ comments: four, since: RELEASE }).implementation, 3);
@@ -281,4 +281,39 @@ test('MONO-558: a folded package record and start read the same as the older ord
     assert.equal(kindEnabled({ projectId: PROJECT, comments, since: RELEASE }).kind, true);
     assert.equal(checkPolishPackage({ comments, since: RELEASE, issues: issues() }).code, 'pass');
   }
+});
+
+test('MONO-976: polish parser handles goal-based size/indivisible fields, unsized polish, and legacy reasons', () => {
+  const goalTasks = [
+    '- T1. Цель один; причина: цель; зависит от: нет; размер: S; покрывает: R1',
+    '- T2. Цель два; причина: цель; зависит от: T1; размер: M; покрывает: R2',
+    '- T3. Цель три; причина: цель; зависит от: нет; размер: L; покрывает: R3',
+    '- T4. Цель четыре; причина: цель; зависит от: T2, T3; размер: XL; неделимая: перенос контракта целиком; покрывает: R4',
+    '- T5. Доводка; причина: доводка; зависит от: T1, T2, T3, T4; покрывает: R5',
+  ];
+  const goalRec = record({ id: 'r-goals', createdAt: '2026-12-21T00:00:00.000Z', tasks: goalTasks });
+  const parsed = packageRecords([goalRec]).get('r-goals');
+  assert.deepEqual(parsed.tasks, [
+    { id: 'T1', title: 'Цель один', reason: 'цель', deps: [] },
+    { id: 'T2', title: 'Цель два', reason: 'цель', deps: ['T1'] },
+    { id: 'T3', title: 'Цель три', reason: 'цель', deps: [] },
+    { id: 'T4', title: 'Цель четыре', reason: 'цель', deps: ['T2', 'T3'] },
+    { id: 'T5', title: 'Доводка', reason: 'доводка', deps: ['T1', 'T2', 'T3', 'T4'] },
+  ]);
+  const goalIssues = [
+    { identifier: 'P-1', labels: [], statusType: 'unstarted', blockedBy: [] },
+    { identifier: 'P-2', labels: [], statusType: 'unstarted', blockedBy: ['P-1'] },
+    { identifier: 'P-3', labels: [], statusType: 'unstarted', blockedBy: [] },
+    { identifier: 'P-4', labels: [], statusType: 'unstarted', blockedBy: ['P-2', 'P-3'] },
+    { identifier: 'P-5', labels: ['Доводка'], statusType: 'unstarted', blockedBy: ['P-1', 'P-2', 'P-3', 'P-4'] },
+  ];
+  const checked = checkPolishPackage({ comments: [goalRec], since: RELEASE, issues: goalIssues });
+  assert.deepEqual({ ok: checked.ok, code: checked.code, implementation: checked.implementation, polish: checked.polish },
+    { ok: true, code: 'pass', implementation: 4, polish: 'T5' });
+  assert.equal(kindEnabled({ projectId: PROJECT, comments: [goalRec, start(goalRec, '2026-12-21T01:00:00.000Z')], since: RELEASE }).kind, true);
+
+  // Legacy records with reasons `одна` / `too-big` and without size fields stay valid alongside new rules.
+  const legacyRec = record({ id: 'r-legacy', createdAt: '2026-12-21T00:00:00.000Z', tasks: [T1, T2, POLISH] });
+  assert.deepEqual(packageRecords([legacyRec]).get('r-legacy').tasks.map(t => t.reason), ['одна', 'too-big', 'доводка']);
+  assert.equal(checkPolishPackage({ comments: [legacyRec], since: RELEASE, issues: issues() }).ok, true);
 });

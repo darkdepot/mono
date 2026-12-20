@@ -478,11 +478,20 @@ by `dispatch.mjs --approach-changed`, or `retire.mjs` to remove the worker.
 `attempt-cap.mjs show` prints the count and warns at 3 counted attempts.
 Only `dispatch.mjs --approach-changed` counts. Other attempts record the last
 death or park reason, or «без смены подхода». `progressStop` warns when open
-blockers stop decreasing over two passes, a blocker comes back twice or the
-reviewed change is oversized. GitHub and Linear evidence still governs outcomes.
-Size: the review line says `oversized` when the change passes 1.5 times the task budget
-(about 600 lines or 38 files) or after more than two task changes: merge what is done
-and split the rest; it never blocks the PR.
+blockers stop decreasing over two passes, a blocker comes back twice, or the
+last reviewed change triggers any size threshold (naming every triggered reason
+and their combination, without blocking the attempt or PR). GitHub and Linear
+evidence still governs outcomes.
+Size (`scripts/change-size.mjs`): counts fork-to-head changes with rename
+detection (tests included with test share; lockfiles, snapshots, generated and
+binary files excluded). Dispatch pins `sizeForecast` from the Issue's `Размер:`
+line (`null` -> «прогноза нет» for legacy packages, projectless issues, and
+unsized polish). Every review line carries `Размер: прогноз …, факт … строк (тесты …%), …`;
+separate warning thresholds fire above 1000 lines («больше XL»), above 50 files,
+or above 2 task changes, and never block the PR or next attempt. Legacy receipts
+carrying only `oversized` remain readable. At merge, `deploy.mjs` carries the
+same `size` and `sizeLine` (`Размер: прогноз M, факт 640 строк (тесты 41%), L`)
+to the closeout comment.
 Keep dirty work on same-thread resume. If that thread cannot resume, park
 needs-decision with its capsule and preserved dirty tree; never loop new spawns,
 discard changes or bypass the mandatory clean-tree start gate. A clean recovery

@@ -82,12 +82,14 @@ Research («Исследование»). The package record is a Project comment
 document: one current version holds input versions, shared decisions, «Решил
 сам», the reconciliation result and the execution Issue graph.
 
-## PC-009 — Default Issue plan
+## PC-009 — Goal-based Issue plan
 
-Plan one active execution Issue by default. Each extra one needs a named,
-recorded reason (past one screen or flow of about 400 lines or 25 files, a shared
-base several parts wait for, or an external-service probe first); the count is
-not capped.
+Plan one active execution Issue per independent verifiable goal (reason `цель`),
+with a ceiling of about 1000 counted lines including tests. Additional recorded
+reasons remain `shared-base` (a shared base several parts wait for), `probe` (an
+external service needs a live sample first), and `доводка` (one final polish
+Issue for a mockup package on the polish rules); the Issue count is not capped.
+Legacy package records with reasons `одна` and `too-big` remain valid.
 
 ## PC-010 — Review-gate record
 

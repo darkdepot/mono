@@ -4,8 +4,11 @@
 // connector names it read from each profile's own settings.
 import fs from 'node:fs';
 import path from 'node:path';
+import { AGY_PLUGIN_NAME, agyPlaceDir } from './pack-catalog.mjs';
 
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
+export const ANTIGRAVITY_PROFILE = 'antigravity';
+export const antigravityPackDir = home => path.join(agyPlaceDir(home), 'plugins', AGY_PLUGIN_NAME);
 export const NOT_INSTALLED = 'Mono для Workbench на этой машине не установлен. Выполните полную установку Mono по references/install.md и откройте новый чат';
 
 export function profileDir(home, name) {
@@ -62,7 +65,20 @@ export function discoverProfiles(home, extra = [], exclude = []) {
 }
 
 export const readyProfiles = (ready, home) => Object.keys(ready?.packRoots ?? {})
+  .filter(name => name !== ANTIGRAVITY_PROFILE)
   .map(name => ({ name, dir: profileDir(home, name) })).sort(byName);
+
+export function antigravityProfile(ready, home) {
+  const dir = antigravityPackDir(fs.realpathSync(home));
+  const info = stat(dir);
+  if (!info?.isDirectory() || fs.realpathSync(dir) !== dir)
+    throw new Error('нет установленного пакета Antigravity в ' + dir);
+  if (!Object.hasOwn(ready?.packRoots ?? {}, ANTIGRAVITY_PROFILE))
+    throw new Error('профиль Antigravity (' + dir + ') не подготовлен для Workbench. Выполните установку Mono с --antigravity');
+  if (ready.packRoots[ANTIGRAVITY_PROFILE] !== dir)
+    throw new Error('пакет Antigravity в ready.json не совпадает с ' + dir);
+  return ANTIGRAVITY_PROFILE;
+}
 
 // A session belongs to the profile whose directory is its CLAUDE_CONFIG_DIR.
 export function sessionProfile(ready, home, configDir) {

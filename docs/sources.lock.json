@@ -91,11 +91,11 @@
       }
     },
     "docs/stages/handoff.md": {
-      "version": "0.72.0",
+      "version": "0.75.4",
       "sources": {
-        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
-        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
-        "skills/handoff/SKILL.md": "1609ac1f5dfbc5f9be3f2e585f8d48cf172659609bf05fc727a71da45a302e10"
+        "README.md": "0c8b73c6431588c62162d0b0868d8ca597cbc0926ab128e2aafd2bf9007966a2",
+        "references/lifecycle.md": "6b459d60302b4a381fd4cb6a72d9766738197a0e2c7fb71cb25cd432b1779e5e",
+        "skills/handoff/SKILL.md": "357293d6f239083469852fa3159b594aa756126e8cde2b0a1bf855b7af107d55"
       }
     },
     "docs/stages/idea.md": {

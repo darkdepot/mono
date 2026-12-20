@@ -51,6 +51,36 @@ file in a verified checkout of the release tag. Use that checkout's installer
 for the first release with QA publication admission, including when updating
 from an older installed pack.
 
+### Release verification and publication (`releaseVerification`)
+
+When `orchestration.delivery.releaseVerification` is `true` on the release commit
+or on the previous published GitHub release (highest semver version strictly
+below the tag with `draft: false`; tags without a release page do not count),
+pack releases must be verified on the host and published through
+`scripts/pack-release.mjs`:
+
+1. Verify the release merge commit on the host:
+   `node scripts/pack-release.mjs verify --root "$PRODUCT_STATE" --repo "$REPO" --commit "$RELEASE_COMMIT"`.
+   It runs `orchestration.dispatch.verification` read from that commit's config
+   via the host verification sandbox and writes `landing/release-verification/<tree>.json`
+   (without posting a status or creating a tag).
+2. Publish the tag:
+   `node scripts/pack-release.mjs publish --root "$PRODUCT_STATE" --repo "$REPO" --tag "v$RELEASE_VERSION" --commit "$RELEASE_COMMIT"`.
+   It validates the green record for the commit's tree and configured command,
+   posts GitHub commit status `mono/release-verification` (`success`), reads it
+   back, then creates and pushes `v$RELEASE_VERSION`.
+3. `.github/workflows/release.yml` requires green `mono/release-verification`
+   before creating the release page whenever release verification is required.
+4. `scripts/pack-install.mjs` checks both the local `landing/release-verification/<tree>.json`
+   record and the green `mono/release-verification` GitHub status under its lock
+   right before replacing files on every installer path (including `--check-admission`
+   and `--antigravity-only`), even when `qa.beforeMerge` is off (`testerMode` is
+   not `gate`).
+
+Residual risk: manual host plugin update commands run directly outside
+`scripts/pack-install.mjs` are not stopped by code; keeping updates on
+`scripts/pack-install.mjs` is an operational rule of this instruction.
+
 ### QA admission before updating
 
 For the product that owns the pack target, run this as the first manual step,
@@ -285,9 +315,14 @@ the previous marketplace settings. Leave unrelated project paths alone.
 Keep the same profile exclusions when repeating the full command.
 At least one Claude profile and the active Codex home are required. Antigravity
 is a separate opt-in step (`--antigravity` or `--antigravity-only`) outside the
-Claude/Codex transaction, rollback journals and Workbench launch check; errors
-in the Antigravity step are reported in `result.antigravity` and never fail or
-roll back Claude, Codex or Workbench, and machines without `agy` skip it cleanly.
+Claude/Codex transaction, rollback journals and Claude Workbench launch check;
+errors in the Antigravity step are reported in `result.antigravity` and never
+fail or roll back Claude, Codex or Claude Workbench, and machines without `agy`
+skip it cleanly. When the Antigravity step completes for the active Workbench
+release version, it registers `~/.gemini/config/plugins/mono` under
+`packRoots.antigravity` in `workbench/ready.json` so Antigravity Workbench
+sessions can verify their installed pack via `.mono-agy-install.json` without
+reading `~/.claude`.
 A project-only
 installation of Mono gains its user copy during the full step. Keep the same
 `CODEX_HOME` through Deploy. Its active catalog and release ref must still

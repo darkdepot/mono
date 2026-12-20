@@ -15,7 +15,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, engineFamily, explicitWorkerRoute, isMain, processTable, readJson, resolveWorkerRole, REVIEW_ROUND_ROLES,
   stateRoot, validateModels, withLockSync, workerTransportConflict, workerTransportName, WORKER_ROLES } from './runtime.mjs';
-import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deprecatedFields, isOldShape, overlayChoices,
+import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deliveryConfig, deprecatedFields, isOldShape, overlayChoices,
   choicePlan, modelChoiceRole, modelRolesInChoice, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
   settingsSnapshot, shipBotMode, toolConfigWarning, SETTINGS_HOSTS as HOSTS,
   workerChoiceWarnings, writeFileAtomic, writeFileBytesAtomic } from './settings.mjs';
@@ -630,6 +630,8 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   }
   result.text = render(result, repo, root);
   const config = { ...merged, orchestration: input.main.orchestration };
+  try { deliveryConfig(config, packRoot); }
+  catch (error) { result.errors.push(error.message); }
   let workers = [];
   try { workers = workerAssignments(config, packRoot); }
   catch (error) { result.errors.push(error.message); }

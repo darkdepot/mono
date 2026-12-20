@@ -1377,3 +1377,119 @@ test("sandboxed collections overlap across issues and settle only their own evid
   for (const peer of [c, d]) assert.equal(settleHostRun(evidence, peer.id, peer.file).touched, null);
   assert.equal(fs.readFileSync(path.join(history, "published.json"), "utf8"), a.bytes);
 });
+
+test("pending task-changes.json settlement guards against tampering while accepting confirmed and refused startup resolutions", async t => {
+  const { recordPendingTaskChange, confirmPendingTaskChange, dropPendingTaskChange, taskChanges } =
+    await import("./orchestrator/command-state.mjs");
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-pending-tc-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const evidence = path.join(root, "evidence");
+  const dir = path.join(root, "dispatch", "MONO-88-a1");
+  const pinsFile = path.join(dir, "pins.json");
+  const changesFile = path.join(dir, "task-changes.json");
+  const workersFile = path.join(root, "workers.json");
+  fs.mkdirSync(path.join(evidence, "history"), { recursive: true });
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(pinsFile, JSON.stringify({ evidenceRoot: evidence }));
+
+  const url = "https://linear.app/fixture/issue/MONO-88/x#comment-1";
+  const text = `Изменение задачи: ${url}\nKeep error codes intact.`;
+  const meta = { attempt: 1, thread_id: "cid-88", pid: 424242, procStart: "start-88", logOffset: 128 };
+  const writeWorkers = startup => fs.writeFileSync(workersFile, JSON.stringify({
+    "MONO-88": { issue: "MONO-88", attempt: 1, thread_id: "cid-88", pid: meta.pid, procStart: meta.procStart, logOffset: meta.logOffset, ...(startup ? { startup } : {}) },
+  }));
+
+  // Starting state: premature strip or deletion during host verification is tampering and restores the pending entry.
+  writeWorkers({ status: "ready", pid: 111111, logOffset: 0 });
+  const pending = recordPendingTaskChange(dir, url, text, meta);
+  assert.deepEqual(taskChanges(dir), [], "pending entry is hidden from active taskChanges");
+  const snapshot = evidenceSnapshot(evidence, pinsFile);
+
+  const forgedConfirmed = [{ number: 1, url, text, recordedAt: pending.recordedAt }];
+  fs.writeFileSync(changesFile, JSON.stringify(forgedConfirmed));
+  assert.match(evidenceTouched(snapshot, evidence, pinsFile), /task-changes\.json/, "premature confirmation while starting must fail consistency");
+  assert.deepEqual(JSON.parse(fs.readFileSync(changesFile, "utf8")), [pending], "tampered premature confirmation restores pending entry");
+
+  fs.rmSync(changesFile);
+  assert.match(evidenceTouched(snapshot, evidence, pinsFile), /task-changes\.json/, "premature deletion while starting must fail consistency");
+  assert.deepEqual(JSON.parse(fs.readFileSync(changesFile, "utf8")), [pending], "tampered deletion restores pending entry");
+
+  // Confirmed state: legitimate confirmation passes cleanly; rollback to pending, extra plant, chmod 000,
+  // or deletion after a later plain resume (new PID) are all caught while keeping confirmation.
+  const pendingBytes = fs.readFileSync(changesFile);
+  confirmPendingTaskChange(dir, pending);
+  writeWorkers({ status: "ready", pid: meta.pid, logOffset: meta.logOffset, identity: { thread_id: "cid-88" } });
+  assert.equal(evidenceTouched(snapshot, evidence, pinsFile), null, "confirmed pending -> confirmed transition must pass");
+  assert.deepEqual(taskChanges(dir), forgedConfirmed);
+
+  // Blocker 2: byte-for-byte rollback to original pending bytes after confirmation must fail and restore confirmed.
+  fs.writeFileSync(changesFile, pendingBytes);
+  assert.match(evidenceTouched(snapshot, evidence, pinsFile), /task-changes\.json/, "byte-for-byte rollback to pending after confirmation must fail");
+  assert.deepEqual(JSON.parse(fs.readFileSync(changesFile, "utf8")), forgedConfirmed, "rollback to pending restores confirmed entry");
+
+  // Blocker 3: later plain resume updates workers.json to a new PID; confirmed file still passes intact,
+  // while deleting it must fail and restore confirmed.
+  fs.writeFileSync(workersFile, JSON.stringify({
+    "MONO-88": { issue: "MONO-88", attempt: 1, thread_id: "cid-88", pid: 999999, procStart: "start-later", logOffset: 512, startup: { status: "ready", pid: 999999, logOffset: 512 } },
+  }));
+  assert.equal(evidenceTouched(snapshot, evidence, pinsFile), null, "confirmed file survives a later plain resume");
+  fs.rmSync(changesFile);
+  assert.match(evidenceTouched(snapshot, evidence, pinsFile), /task-changes\.json/, "deletion after confirm + plain resume must fail");
+  assert.deepEqual(JSON.parse(fs.readFileSync(changesFile, "utf8")), forgedConfirmed, "deletion after confirm + plain resume restores confirmed entry");
+
+  fs.writeFileSync(changesFile, JSON.stringify([...forgedConfirmed, { number: 2, url: url + "2", text: `Plant ${url}2`, recordedAt: pending.recordedAt }]));
+  assert.match(evidenceTouched(snapshot, evidence, pinsFile), /task-changes\.json/, "planted second entry after confirmation must fail consistency");
+  assert.deepEqual(JSON.parse(fs.readFileSync(changesFile, "utf8")), forgedConfirmed, "legitimate confirmation survives plant cleanup");
+
+  fs.chmodSync(changesFile, 0o000);
+  assert.match(evidenceTouched(snapshot, evidence, pinsFile), /task-changes\.json/, "chmod 000 after confirmation must fail consistency");
+  assert.equal(fs.statSync(changesFile).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(fs.readFileSync(changesFile, "utf8")), forgedConfirmed);
+
+  // Refused state: legitimate removal passes; forged confirmation or byte-for-byte rollback to pending
+  // (including after a later plain resume) is caught and removed.
+  fs.rmSync(changesFile);
+  writeWorkers({ status: "ready", pid: 111111, logOffset: 0 });
+  const pending2 = recordPendingTaskChange(dir, url, text, meta);
+  const snapshot2 = evidenceSnapshot(evidence, pinsFile);
+  writeWorkers({ status: "refused", pid: meta.pid, logOffset: meta.logOffset, reason: "wrong model" });
+  fs.writeFileSync(changesFile, JSON.stringify([{ number: 1, url, text, recordedAt: pending2.recordedAt }]));
+  assert.match(evidenceTouched(snapshot2, evidence, pinsFile), /task-changes\.json/, "forged confirmation on refused startup must fail");
+  assert.equal(fs.existsSync(changesFile), false, "refused pending entry stays removed");
+
+  // Re-create pending3, drop it without updating workers.json (simulating ELOCKED on launch.lock),
+  // then verify clean removal passes, while rollback to pending or forged confirm after plain resume fails.
+  writeWorkers({ status: "ready", pid: 111111, logOffset: 0 });
+  const pending3 = recordPendingTaskChange(dir, url, text, meta);
+  const pending3Bytes = fs.readFileSync(changesFile);
+  const snapshot3 = evidenceSnapshot(evidence, pinsFile);
+  assert.equal(dropPendingTaskChange(dir, pending3, { recordRefusal: true }), true);
+  assert.equal(evidenceTouched(snapshot3, evidence, pinsFile), null, "refused removal recorded in resolution ledger passes even without workers.json update");
+  assert.equal(fs.existsSync(changesFile), false);
+
+  fs.writeFileSync(changesFile, pending3Bytes);
+  assert.match(evidenceTouched(snapshot3, evidence, pinsFile), /task-changes\.json/, "byte-for-byte rollback to pending after refusal must fail");
+  assert.equal(fs.existsSync(changesFile), false);
+
+  fs.writeFileSync(workersFile, JSON.stringify({
+    "MONO-88": { issue: "MONO-88", attempt: 1, thread_id: "cid-88", pid: 888888, procStart: "start-later-2", logOffset: 768 },
+  }));
+  fs.writeFileSync(changesFile, JSON.stringify([{ number: 1, url, text, recordedAt: pending3.recordedAt }]));
+  assert.match(evidenceTouched(snapshot3, evidence, pinsFile), /task-changes\.json/, "forged confirmation after refusal + plain resume must fail");
+  assert.equal(fs.existsSync(changesFile), false);
+
+  // Editorial mark refuses while a pending task change has not settled yet.
+  const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+  const f = editorialAttempt(t);
+  const rawActive = JSON.parse(fs.readFileSync(f.activeFile, "utf8"));
+  rawActive.push({
+    number: rawActive.length + 1,
+    url: `https://linear.app/darkdepot/issue/${f.mark.issue}/x#comment-pending`,
+    text: `https://linear.app/darkdepot/issue/${f.mark.issue}/x#comment-pending\nPending change.`,
+    recordedAt: new Date().toISOString(),
+    status: "pending",
+    pending: { attempt: f.mark.attempt, thread_id: "cid-mark", pid: 55555, procStart: "start-mark", logOffset: 64 },
+  });
+  f.put(f.activeFile, rawActive);
+  await assert.rejects(markTaskChange(f.mark), /pending task change startup has not settled yet/);
+});
