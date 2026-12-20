@@ -1716,4 +1716,44 @@ test('PR-590 regressions: standard-risk bypass repro, R2 unproven rejection, lit
   assert.equal(mergedR2.findings.some(item => item.dangerCase === 'gate-bypass' && item.bypassRepro === bypassVerdict.bypassRepro && blocksReviewLanding(item)), true);
   assert.equal(roundOutcome(mergedR2, 2, true).outcome, 'not-converged');
  });
+
+ await t.test('5. closed bypass drops its proof and never leaks onto an unrelated finding reusing mergeKey "m0"', async t => {
+  const f = fixture(t);
+  const r1 = await runReviewRound(f.request, responder({
+   findings: [bypassFinding],
+   verdicts: [verdict({ id: 'F1', ...bypassVerdict, mergeKey: 'm0' })],
+  }));
+  assert.equal(r1.findings[0].dangerCase, 'gate-bypass');
+  assert.equal(blocksReviewLanding(r1.findings[0]), true);
+  // R2: canMerge(null) is fixed and closed; checker reuses mergeKey "m0" for an unrelated P2 rounding bug.
+  fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// fix canMerge(null)\n'); f.git('add', '.'); f.git('commit', '-qm', 'fix bypass');
+  const h2 = f.git('rev-parse', 'HEAD');
+  const rounding = { ...sample, class: 'rounding', anchor: 'Math.round', title: 'Rounding off by one', weight: 'P1', danger: false, trigger: '0.5', evidence: 'Math.round rounds half up' };
+  const roundingKey = findingKey(rounding);
+  const r2 = await runReviewRound({ ...f.request, head: h2, stageRecord: r1 }, responder({
+   findings: [rounding],
+   verdicts: [
+    verdict({ id: 'F1', outcome: 'rejected', closed: true, weight: 'P1', danger: false, dangerCase: null, mergeKey: 'm0-closed', bypassRepro: '', reason: 'Null input is now rejected.' }),
+    verdict({ id: 'F2', outcome: 'confirmed', weight: 'P2', danger: false, dangerCase: null, mergeKey: 'm0', bypassRepro: '', reason: 'Minor rounding discrepancy.' }),
+   ],
+  }));
+  const closedBypass = r2.findings.find(item => item.key === bypassKey);
+  const roundingFinding = r2.findings.find(item => item.key === roundingKey);
+  assert.equal(closedBypass.status, 'closed');
+  assert.equal(closedBypass.bypassRepro, '', 'proof dropped once closed by agreed fix');
+  assert.equal(roundingFinding.dangerCase, null, 'unrelated P2 must not inherit closed bypass proof');
+  assert.equal(roundingFinding.danger, false);
+  assert.equal(roundingFinding.bypassRepro, '');
+  assert.equal(blocksReviewLanding(roundingFinding), false);
+  assert.equal(roundOutcome(r2, 2, true).outcome, 'clean-with-successors');
+  // R3: if a non-bypass finding is later reported at the closed bypass key without repro, the closed proof is not resurrected.
+  fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// unrelated edit\n'); f.git('add', '.'); f.git('commit', '-qm', 'unrelated');
+  const h3 = f.git('rev-parse', 'HEAD');
+  const r3 = await runReviewRound({ ...f.request, risk: 'standard', head: h3, stageRecord: { ...r2, rounds: [] } },
+   responder({ findings: [{ ...bypassFinding, evidence: 'n/a', weight: 'P2', danger: false }] }));
+  assert.equal(r3.outcome, 'not-converged', JSON.stringify(r3.failures));
+  const reopened = r3.findings.find(item => item.key === bypassKey);
+  assert.equal(reopened.evidence, 'n/a', 'closed finding proof is not resurrected');
+  assert.equal(blocksReviewLanding(reopened), false);
+ });
 });
