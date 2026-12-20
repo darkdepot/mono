@@ -795,7 +795,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/project.md",
       ledgerSourcePath: "references/contracts/project.md",
       templatePath: "templates/project.md",
-      contractFingerprint: "0360fe724caed235c1820e2c69d138e595dd0a2c48005cd61a6fc9fa4d5f3b4e",
+      contractFingerprint: "90856509f956e37850eaaac160599ef0b2f4969156c9e2746783296b76cd942c",
       contractConsumers: [
         "skills/initiative/SKILL.md",
         "skills/idea/SKILL.md",
@@ -831,7 +831,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/issue.md",
       ledgerSourcePath: "references/contracts/issue.md",
       templatePath: "templates/issue.md",
-      contractFingerprint: "9f9e943aff69fd885c6c038e444e5042e3528f870e0cbf654b4daded15633de2",
+      contractFingerprint: "192608e9f5d15903681eb5d31c09213853b558c277dc6611b40511f17760bfad",
       contractConsumers: ["skills/issue/SKILL.md", "skills/handoff/SKILL.md"],
     },
   };
@@ -6148,9 +6148,15 @@ const STRING_PINS = [
     "skills/check/references/delivery.md", "skills/issue/references/run.md", "HANDBOOK.md"]
     .map(file => [file, "references/linear-links.md"]),
   ["skills/check/references/before-work.md", "mono-package: recorded"],
-  ["skills/handoff/SKILL.md", "too-big"],
+  ["skills/handoff/SKILL.md", "цель"],
   ["skills/handoff/SKILL.md", "shared-base"],
   ["skills/handoff/SKILL.md", "probe"],
+  // MONO-976: goal-based slicing reason and size fields in package record, issue template and handoff check.
+  ["skills/handoff/references/record.md", "размер:"],
+  ["skills/handoff/references/record.md", "неделимая:"],
+  ["skills/handoff/references/record.md", "Размер:"],
+  ["templates/issue.md", "Размер:"],
+  ["skills/check/references/before-work.md", "цель"],
   // MONO-522: polish task reason, label, gate command and closure mode; behavior lives in polish-gate/qa-gate fixtures.
   ["skills/handoff/SKILL.md", "доводка"],
   ["skills/handoff/references/record.md", "Доводка"],
@@ -6854,7 +6860,7 @@ const MACHINE_TOKENS = new Set([
   "next=",
   "mono-tech-page",
   "mono-prd: approved", "by=owner", "by=orchestrator", "prd-before-package-approval",
-  "mono-package: recorded", "mono-package: start", "too-big", "shared-base", "probe",
+  "mono-package: recorded", "mono-package: start", "цель", "shared-base", "probe", "размер:", "неделимая:", "Размер:",
   "доводка", "Доводка", "scripts/polish-gate.mjs", "main-final", "close-polish", "мобильный выпуск решает владелец",
   "Этап", // MONO-183: Linear stage-task label, not editorial wording.
   "mono-research", "ready", "hold", "not-required", "web-scout", "mono:research",

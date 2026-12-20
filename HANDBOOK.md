@@ -351,15 +351,16 @@ Idea. Инициативой проекты не запускаются и не 
 `idea-gate.mjs tech --mode fresh --dump` проверяют запись техлида, версию PRD,
 точную страницу, тело Tech Spec и связь с последней записью дизайна.
 
-Размер определяется признаками в [правилах Discovery](skills/discovery/references/prd.md),
-а не одним числом задач; при сомнении больший. Research называет предварительный
+Размер определяется признаками в [правилах Discovery](skills/discovery/references/prd.md)
+и не зависит от числа задач; при сомнении больший. Research называет предварительный
 размер и признак в совете. Discovery утверждает их с PRD и показывает этапы впереди;
-в «Кратко» одна строка: «Размер: средний; признак: меняет правило этапа; задач: одна».
+в «Кратко» одна строка: «Размер: средний; признак: меняет правило этапа».
 Старые слова читаются через соответствие там же, старые записи не переписываются;
 маршрут задаёт `next=`. Риск задачи tiny/standard/deep/risky — отдельная шкала.
 Design, Tech Evaluation и Handoff называют рост в итоге и до нарезки возвращают
 в Discovery на повторное утверждение PRD; нужный техлид идёт до нарезки. У небольшого
-на Handoff ростом также считаются больше одной задачи или риск deep/risky.
+на Handoff ростом считается также риск задачи deep/risky (несколько независимых
+задач сами по себе размер проекта не меняют).
 Понижение только при повторном утверждении PRD; после старта удерживают объём
 или ремонтируют пакет.
 
@@ -1055,9 +1056,9 @@ Known limitation: inline code spanning multiple source lines refuses `unsupporte
 | GitHub | Branch, PR, code review, CI, deploy and merge history |
 | Worker report | Phase, exact head, decisions, collection request and verification result; Linear comments/statuses are written by the worker through Linear MCP |
 
-Keep whole PRD and Tech Spec bodies out of Issues. Link them through Project resources and Issue references/snapshots, following [references/linear-links.md](references/linear-links.md) for each entity's format. Use stable requirement and acceptance IDs when required by risk. Prefer one Issue; each extra one needs a named reason (`too-big`, `shared-base`, `probe`; a mockup package on the polish rules adds the last `доводка` Issue), with no cap on the count; Issues touching the same surfaces are chained. Mark **AFK** when an agent can execute alone, or **HITL** when a named human action remains. For a bug or performance issue, carry reproduction/baseline and fix-proof expectations, or an explicit reason that the symptom cannot yet be reproduced.
+Keep whole PRD and Tech Spec bodies out of Issues. Link them through Project resources and Issue references/snapshots, following [references/linear-links.md](references/linear-links.md) for each entity's format. Use stable requirement and acceptance IDs when required by risk. Handoff slices by independent verifiable goal (never by layer), with one named reason per Issue (`цель`, `shared-base`, `probe`; a mockup package on the polish rules adds the last `доводка` Issue without a size field at creation), with no cap on the count; Issues touching the same surfaces are chained. Mark **AFK** when an agent can execute alone, or **HITL** when a named human action remains. For a bug or performance issue, carry reproduction/baseline and fix-proof expectations, or an explicit reason that the symptom cannot yet be reproduced.
 
-Handoff keeps an Issue to one screen or one flow, about 400 changed lines or 25 files; a larger change is `too-big` and splits into one-PR Issues with verifiable contracts and dependencies.
+Handoff uses a ceiling of about 1000 counted lines including tests (excluding lockfiles, snapshots, generated and binary files) and assigns each new non-polish Issue a T-shirt size (`XS` ≤ 50, `S` ≤ 200, `M` ≤ 500, `L` ≤ 800, `XL` ≤ 1000) in the package record (`размер:` strictly after `зависит от:`), Issue `Зависимости` (`Размер:`) and Handoff summary; `L` and `XL` are checked for a second goal, and an indivisible goal over 1000 lines stays `XL` with `неделимая:` / `Неделимая:` and its own summary line. Legacy records with `одна`, `too-big` and without size fields remain valid.
 
 ### Issue-only work and repair
 
@@ -2491,7 +2492,7 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 | [mono:design](skills/design/SKILL.md) | Designer stage after PRD routing, consented taste memory and immutable Paper/Wonder/Figma PNG approval; orchestrator chooses with reasons |
 | [mono:tech-evaluation](skills/tech-evaluation/SKILL.md) | One checked technical solution, one version-approved plain-language page, then a short Tech Spec; same stage for owner or delegated orchestrator |
 | [mono:issue](skills/issue/SKILL.md) | Одна задача без проекта: короткий итог, согласие со стартом или на потом, отзыв и восстановление; доводка вида после вливания такой задачи |
-| [mono:handoff](skills/handoff/SKILL.md) | Team lead: reconciles approved inputs, slices (one Issue by default, plus the last polish Issue of a mockup package on the polish rules), one reviewed package record, Ready; work starts by owner or delegated orchestrator; repair by the record |
+| [mono:handoff](skills/handoff/SKILL.md) | Team lead: reconciles approved inputs, slices by verifiable goal with T-shirt sizes (`XS`–`XL`, ceiling ~1000 lines with tests, plus the last unsized polish Issue of a mockup package on the polish rules), one reviewed package record, Ready; work starts by owner or delegated orchestrator; repair by the record |
 | [mono:code-review](skills/code-review/SKILL.md) | Manual code report; the checker joins only for P0/P1 at risk=risky; delivery still uses Preflight |
 | [mono:review](skills/review/SKILL.md) | Report-only quality/risk review |
 | [mono:check](skills/check/SKILL.md) | Readiness-only transition assessment |
