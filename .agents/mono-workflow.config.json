@@ -17,7 +17,6 @@
     ]
   },
   "orchestration": {
-    "transport": "codex-cli",
     "maxParallelWorkers": 3,
     "delivery": {
       "evidenceLimitSec": 5400,
@@ -59,13 +58,13 @@
   "models": {
     "roles": {
       "worker-default": {
-        "engine": "codex",
-        "model": "gpt-6.3-astra",
-        "effort": "high"
+        "engine": "antigravity",
+        "model": "gemini-4-neon",
+        "effort": "xhigh"
       },
       "worker-complex": {
-        "engine": "codex",
-        "model": "gpt-6.3-astra",
+        "engine": "antigravity",
+        "model": "gemini-4-neon",
         "effort": "xhigh"
       },
       "second-voice": {
