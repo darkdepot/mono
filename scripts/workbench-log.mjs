@@ -250,7 +250,7 @@ export function qaHistory(events, launch, target) {
         failed.clear();
       }
       const issue = event.name === linear + 'get_issue' && [target.issue, target.issueId].includes(event.input.id);
-      const comments = event.name === linear + 'list_comments' && event.input.issueId === target.issueId;
+      const comments = event.name === linear + 'list_comments' && [target.issue, target.issueId].includes(event.input.issueId);
       if (issue || comments) reads.set(event.id, { event, retry: failed.get(event.name) });
       continue;
     }
@@ -263,7 +263,7 @@ export function qaHistory(events, launch, target) {
       failed.set(name, [...(failed.get(name) ?? []), read.event, event]);
     } else if (read.retry && failed.get(name) === read.retry &&
         (name === linear + 'get_issue' ? data.uuid === target.issueId && data.id === target.issue
-          : !input.cursor && Array.isArray(data.comments))) {
+          : input.issueId === target.issueId && !input.cursor && Array.isArray(data.comments))) {
       for (const row of read.retry) recovered.add(row);
       failed.delete(name);
     }
@@ -412,10 +412,7 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
           scope.outside(op, call.input, null);
           continue;
         }
-        if (parent && call.reference && op === 'list_comments' &&
-            (!target.issueId || ![target.issueId, target.issue].includes(call.input?.issueId)) &&
-            (!target.project || call.input?.projectId !== target.project) &&
-            (!target.projectId || call.input?.projectId !== target.projectId)) {
+        if (parent && call.reference && op === 'list_comments' && !scope.ownsCommentParent(call.input)) {
           scope.outside(op, call.input, null);
           continue;
         }

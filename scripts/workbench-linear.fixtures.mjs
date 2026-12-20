@@ -512,4 +512,14 @@ test('MONO-859: failed reference list_comments for neighboring issue Q-2 does no
       /Linear отказал/, ref);
     }
   }
+
+  // In a project assignment without target.issueId, a failed list_comments by short key for a known project issue Q-1
+  // must stay fatal and block save_comment on previously read stale comments.
+  assert.throws(() => replay([
+    use('gp', 'get_project', { query: record.id }), okRes('gp', record),
+    use('gi', 'get_issue', { id: task.id }), okRes('gi', task),
+    use('lc-ok', 'list_comments', { issueId: issue }), okRes('lc-ok', { comments: [{ id: c2, body: 'old' }], hasNextPage: false }),
+    use('lc-key-fail', 'list_comments', { issueId: task.id }), errRes('lc-key-fail'),
+    use('edit-stale', 'save_comment', { id: c2, body: 'edited' }),
+  ], { target, id: 'orchestrator', read: 'gp', bundle }), /Linear отказал/);
 });

@@ -3517,10 +3517,18 @@ test('MONO-859: begin and end agree on neighboring Q-2 list_comments errors whil
   ok(command('publication-claude-end', '--token', turn.token));
 
   const later = (...args) => ({ ...use(...args), timestamp: new Date(Date.parse(f.started) + 20).toISOString() });
+  const bodyFile = write(path.join(f.root, 'readback.md'), body);
+  const confirm = () => command('confirm-publication', '--body-file', bodyFile, '--comment-id', other);
+  // After end, a failed list_comments by short key Q-1 blocks confirmation until a same-turn UUID retry succeeds.
   f.parent.push(
-    later('par-comments', linear + 'list_comments', { issueId: issue }), answer('par-comments', { comments: [saved], hasNextPage: false }),
+    later('par-key-fail', linear + 'list_comments', { issueId: task.id }), { ...answer('par-key-fail', {}), is_error: true },
     later('par-issue', linear + 'get_issue', { id: issue }), answer('par-issue', { ...task, attachments: [] }),
   );
   f.sync();
-  ok(command('confirm-publication', '--body-file', write(path.join(f.root, 'readback.md'), body), '--comment-id', other));
+  refused(confirm(), /Linear отказал/, 1);
+  f.parent.push(
+    later('par-comments', linear + 'list_comments', { issueId: issue }), answer('par-comments', { comments: [saved], hasNextPage: false }),
+  );
+  f.sync();
+  ok(confirm());
 });

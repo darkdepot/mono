@@ -581,7 +581,19 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       return false;
     } catch { return false; }
   }
-  return { check, checkComments, checkUpload, canExcuseBlockedCursor, canExcusePersistedWrite, persistedComments: () => persistedComments, result, reference, outside, verifyParent, unrelated, destination, newTurn, invalidateRead, get pages() { return pages; }, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
+  function ownsCommentParent(a) {
+    if (!a || typeof a !== 'object' || Array.isArray(a)) return true;
+    const keys = ['projectId', 'documentId', 'issueId'].filter(k => has(a, k));
+    if (keys.length !== 1) return true;
+    const field = keys[0], value = a[field];
+    if (field === 'projectId') return value === project || (!!key && value === key);
+    if (field === 'issueId') {
+      const id = issueIds.get(value) ?? value;
+      return issues.has(id) || (!!target.issueId && (value === target.issueId || value === target.issue));
+    }
+    return documents.has(documentIds.get(value) ?? value);
+  }
+  return { check, checkComments, checkUpload, canExcuseBlockedCursor, canExcusePersistedWrite, ownsCommentParent, persistedComments: () => persistedComments, result, reference, outside, verifyParent, unrelated, destination, newTurn, invalidateRead, get pages() { return pages; }, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
     assignedIssue: () => !!target.issueId && issues.get(target.issueId) === target.issue,
     ready: () => !pendingIssues.size && (confirmed || (teamConfirmed && !attempted)),
     target: () => confirmed && creating ? { project: key, projectId: project } : target };
