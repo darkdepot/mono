@@ -12,7 +12,7 @@ import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, syn
 import { configParseDeath } from "../transports/codex-linear.mjs";
 import { workerDeaths } from "./worker-deaths.mjs";
 import { validatePhase, requirePredecessors } from "../delivery-state.mjs";
-import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles, spentRounds, TASK_CHANGES_LOCK, isValidPendingTaskChangeMeta, isConfirmedTaskChange, isPendingTaskChange, confirmedTaskChangeOf } from "../review-rounds.mjs";
+import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles, spentRounds, TASK_CHANGES_LOCK, isValidPendingTaskChangeMeta, isConfirmedTaskChange, isPendingTaskChange, confirmedTaskChangeOf, pendingTaskChangeKey, taskChangeResolutionsFile, readTaskChangeResolutions } from "../review-rounds.mjs";
 import { checkIdea, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
 import { readConfigFile, choicesBeside, withQaChoices } from '../settings.mjs';
 import { roundLimit } from '../timing.mjs';
@@ -648,6 +648,15 @@ export function recordPendingTaskChange(pinsDirectory, url, text, pending, optio
     return change;
   }, options);
 }
+function writeTaskChangeResolution(pinsDirectory, pendingChange, outcome) {
+  const resolutionsFile = taskChangeResolutionsFile(pinsDirectory);
+  if (!resolutionsFile) return;
+  const resolutions = readTaskChangeResolutions(resolutionsFile);
+  const key = pendingTaskChangeKey(pendingChange);
+  if (resolutions[key] === outcome) return;
+  if (resolutions[key] !== undefined) throw new Error(`pending task change already resolved as ${resolutions[key]}`);
+  atomicJson(resolutionsFile, { ...resolutions, [key]: outcome });
+}
 export function confirmPendingTaskChange(pinsDirectory, pendingChange, options) {
   return withLockSync(taskChangesLock(pinsDirectory), () => {
     const raw = readRawTaskChanges(pinsDirectory);
@@ -655,16 +664,32 @@ export function confirmPendingTaskChange(pinsDirectory, pendingChange, options) 
     if (canonical(tail) !== canonical(pendingChange)) {
       throw new Error("pending task change missing or changed before startup confirmation");
     }
+    const resolutionsFile = taskChangeResolutionsFile(pinsDirectory);
+    if (resolutionsFile && readTaskChangeResolutions(resolutionsFile)[pendingTaskChangeKey(tail)] === "refused") {
+      throw new Error("pending task change was already refused");
+    }
     const confirmed = confirmedTaskChangeOf(tail);
     atomicJson(taskChangesFile(pinsDirectory), [...raw.slice(0, -1), confirmed]);
+    writeTaskChangeResolution(pinsDirectory, tail, "confirmed");
     return confirmed;
   }, options);
 }
 export function dropPendingTaskChange(pinsDirectory, pendingChange, options) {
   return withLockSync(taskChangesLock(pinsDirectory), () => {
+    const resolutionsFile = taskChangeResolutionsFile(pinsDirectory);
+    if (resolutionsFile && readTaskChangeResolutions(resolutionsFile)[pendingTaskChangeKey(pendingChange)] === "confirmed") {
+      return false;
+    }
+    if (options?.recordRefusal) {
+      writeTaskChangeResolution(pinsDirectory, pendingChange, "refused");
+    }
     const raw = readRawTaskChanges(pinsDirectory);
     const tail = raw.at(-1) ?? null;
-    if (canonical(tail) !== canonical(pendingChange)) return false;
+    const matched = canonical(tail) === canonical(pendingChange);
+    if (!matched) return false;
+    if (!options?.recordRefusal) {
+      writeTaskChangeResolution(pinsDirectory, pendingChange, "refused");
+    }
     const remaining = raw.slice(0, -1);
     const file = taskChangesFile(pinsDirectory);
     if (remaining.length === 0) {

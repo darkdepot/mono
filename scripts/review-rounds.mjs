@@ -138,6 +138,32 @@ export function confirmedTaskChangeOf(change) {
   const { status: _status, pending: _pending, ...confirmed } = change;
   return confirmed;
 }
+
+export function pendingTaskChangeKey(change) {
+  return digest({
+    number: change.number,
+    url: change.url,
+    text: change.text,
+    recordedAt: change.recordedAt,
+    pending: change.pending,
+  });
+}
+
+export function taskChangeResolutionsFile(pinsDirectory) {
+  const attemptDir = path.basename(pinsDirectory);
+  const dispatchDir = path.dirname(pinsDirectory);
+  if (path.basename(dispatchDir) !== "dispatch" || !/^[A-Z][A-Z0-9]*-[1-9][0-9]*-a[1-9][0-9]*$/u.test(attemptDir)) return null;
+  return path.join(path.dirname(dispatchDir), "consumed", attemptDir, "task-change-resolutions.json");
+}
+
+export function readTaskChangeResolutions(file) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return {};
+  if (!stat.isFile()) throw new Error(`invalid task-change-resolutions.json: ${file}`);
+  const data = readJson(file);
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error(`invalid task-change-resolutions.json: ${file}`);
+  return data;
+}
 // MONO-482 review: the run's host rights reach every attempt of the root, so the control files of every attempt
 // directory under dispatch/ are judged (a later attempt's directory created during the run too), not only its own.
 const attemptDirectories = (pinsFile, reader) => {
@@ -310,18 +336,24 @@ function restoreVoidable(file, bytes) {
     if (canonical(restored) === canonical(old)) fs.writeFileSync(file, Buffer.from(bytes, "base64"), { flag: "wx" }); else atomicJson(file, restored);
   });
 }
-function startupResolution(root, issue, meta) {
-  const file = path.join(root, "workers.json");
-  let registry;
-  try { registry = readJson(file); }
-  catch (error) { return error.code === "ENOENT" ? "moved-on" : "starting"; }
-  if (!registry || typeof registry !== "object" || Array.isArray(registry)) return "starting";
-  const entry = registry[issue];
-  if (!entry || entry.attempt !== meta.attempt || entry.pid !== meta.pid) return "moved-on";
-  if (meta.procStart && entry.procStart && entry.procStart !== meta.procStart) return "moved-on";
-  if (entry.startup?.status === "ready" && entry.startup.pid === meta.pid && entry.startup.logOffset === meta.logOffset &&
-      (!meta.thread_id || entry.thread_id === meta.thread_id)) return "confirmed";
-  if (entry.startup?.status === "refused" && entry.startup.pid === meta.pid && entry.startup.logOffset === meta.logOffset) return "refused";
+function pendingResolution(root, file, pending, issue) {
+  const key = pendingTaskChangeKey(pending);
+  const resolutionsFile = taskChangeResolutionsFile(path.dirname(file));
+  if (resolutionsFile) {
+    const outcome = readTaskChangeResolutions(resolutionsFile)[key];
+    if (outcome === "confirmed" || outcome === "refused") return outcome;
+  }
+  try {
+    const registry = readJson(path.join(root, "workers.json"));
+    const entry = registry && typeof registry === "object" && !Array.isArray(registry) ? registry[issue] : null;
+    const meta = pending.pending;
+    if (entry && entry.attempt === meta.attempt && entry.pid === meta.pid &&
+        (!meta.procStart || !entry.procStart || entry.procStart === meta.procStart)) {
+      if (entry.startup?.status === "ready" && entry.startup.pid === meta.pid && entry.startup.logOffset === meta.logOffset &&
+          (!meta.thread_id || entry.thread_id === meta.thread_id)) return "confirmed";
+      if (entry.startup?.status === "refused" && entry.startup.pid === meta.pid && entry.startup.logOffset === meta.logOffset) return "refused";
+    }
+  } catch {}
   return "starting";
 }
 function pendingRestoreTarget(status, confirmedPrefix, expectedConfirmed, oldBytes) {
@@ -329,10 +361,7 @@ function pendingRestoreTarget(status, confirmedPrefix, expectedConfirmed, oldByt
   if (status === "refused") return confirmedPrefix.length ? { kind: "json", value: confirmedPrefix } : { kind: "remove" };
   return { kind: "bytes", bytes: oldBytes };
 }
-// An agy-cli resume records a pending task-changes.json entry under launch.lock before releasing the lock
-// across confirmStartup. A host verification snapshot taken in that window already holds the pending entry;
-// settlement accepts only its legitimate confirmation (pending -> confirmed) or refused-startup removal.
-function pendingTaskChangeTransition(file, oldBytes, now, root, failures, repaired) {
+function parsePendingTaskChangeSnapshot(file, oldBytes) {
   let oldList;
   try { oldList = JSON.parse(Buffer.from(oldBytes, "base64").toString("utf8")); }
   catch { return null; }
@@ -343,37 +372,82 @@ function pendingTaskChangeTransition(file, oldBytes, now, root, failures, repair
   if (confirmedPrefix.some((item, index) => !isConfirmedTaskChange(item, index + 1))) return null;
   const named = /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a([1-9][0-9]*)$/u.exec(path.basename(path.dirname(file)));
   if (!named || pending.pending.attempt !== Number(named[2])) return null;
-  const expectedConfirmed = [...confirmedPrefix, confirmedTaskChangeOf(pending)];
-  const status = startupResolution(root, named[1], pending.pending);
-  const target = pendingRestoreTarget(status, confirmedPrefix, expectedConfirmed, oldBytes);
-  if (failures.has(file) || repaired.has(file)) return { allowed: false, target };
-  if (!now) {
-    const parentOk = fs.lstatSync(path.dirname(file), { throwIfNoEntry: false })?.isDirectory() ?? false;
-    return { allowed: parentOk && confirmedPrefix.length === 0 && (status === "refused" || status === "moved-on"), target };
+  return {
+    issue: named[1],
+    pending,
+    confirmedPrefix,
+    expectedConfirmed: [...confirmedPrefix, confirmedTaskChangeOf(pending)],
+    oldBytes,
+  };
+}
+function restorePendingTaskChangesUnlocked(file, target, oldMode) {
+  fs.rmSync(file, { recursive: true, force: true });
+  const parent = path.dirname(file);
+  if (target.kind === "remove") {
+    if (fs.existsSync(parent)) syncDir(parent);
+    return;
   }
-  if (now.bytes !== undefined) {
-    let nowList;
-    try { nowList = JSON.parse(Buffer.from(now.bytes, "base64").toString("utf8")); }
-    catch { nowList = null; }
-    if (Array.isArray(nowList)) {
-      if (canonical(nowList) === canonical(expectedConfirmed)) {
-        return { allowed: status === "confirmed" || status === "moved-on", target };
-      }
-      if (canonical(nowList) === canonical(confirmedPrefix)) {
-        return { allowed: status === "refused" || status === "moved-on", target };
-      }
+  if (target.kind === "json") atomicJson(file, target.value);
+  else {
+    fs.mkdirSync(parent, { recursive: true });
+    fs.writeFileSync(file, Buffer.from(target.bytes, "base64"), { flag: "wx" });
+  }
+  restoreFileMode(file, oldMode);
+}
+// An agy-cli resume records a pending task-changes.json entry under launch.lock before releasing the lock
+// across confirmStartup. A host verification snapshot taken in that window already holds the pending entry;
+// settlement reads both task-changes.json and its host-owned resolution ledger under task-changes.lock and
+// accepts only the exact state matching the authoritative startup status (starting, confirmed, or refused).
+function checkAndRestorePendingTaskChange(file, old, parsed, root, failures, repaired) {
+  if (failures.has(file)) return { allowed: false };
+  const parent = path.dirname(file);
+  const parentStat = fs.lstatSync(parent, { throwIfNoEntry: false });
+  if (!parentStat || !parentStat.isDirectory()) {
+    try {
+      if (parentStat && !parentStat.isDirectory()) throw new Error(`invalid evidence directory: ${parent}`);
+      const status = pendingResolution(root, file, parsed.pending, parsed.issue);
+      const target = pendingRestoreTarget(status, parsed.confirmedPrefix, parsed.expectedConfirmed, parsed.oldBytes);
+      restorePendingTaskChangesUnlocked(file, target, old.mode);
+      return { allowed: false };
+    } catch {
+      return { allowed: false, restoreError: true };
     }
   }
-  return { allowed: false, target };
-}
-function restorePendingTaskChanges(file, target, oldMode) {
-  withLockSync(path.join(path.dirname(file), TASK_CHANGES_LOCK), () => {
-    fs.rmSync(file, { recursive: true, force: true });
-    if (target.kind === "remove") { syncDir(path.dirname(file)); return; }
-    if (target.kind === "json") atomicJson(file, target.value);
-    else fs.writeFileSync(file, Buffer.from(target.bytes, "base64"), { flag: "wx" });
-    restoreFileMode(file, oldMode);
-  });
+  try {
+    return withLockSync(path.join(parent, TASK_CHANGES_LOCK), () => {
+      const status = pendingResolution(root, file, parsed.pending, parsed.issue);
+      const target = pendingRestoreTarget(status, parsed.confirmedPrefix, parsed.expectedConfirmed, parsed.oldBytes);
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      let allowed = false;
+      if (!repaired.has(file)) {
+        if (!stat) {
+          allowed = status === "refused" && parsed.confirmedPrefix.length === 0;
+        } else if (stat.isFile()) {
+          const bytes = fs.readFileSync(file);
+          if (status === "starting") {
+            allowed = crypto.createHash("sha256").update(bytes).digest("hex") === old.hash;
+          } else {
+            let nowList = null;
+            try { nowList = JSON.parse(bytes.toString("utf8")); } catch {}
+            if (Array.isArray(nowList)) {
+              if (status === "confirmed") allowed = canonical(nowList) === canonical(parsed.expectedConfirmed);
+              else if (status === "refused") allowed = canonical(nowList) === canonical(parsed.confirmedPrefix);
+            }
+          }
+        }
+      }
+      if (allowed) {
+        if (old.mode !== undefined && stat?.isFile() && (stat.mode & 0o7777) !== old.mode) {
+          restoreFileMode(file, old.mode);
+        }
+      } else {
+        restorePendingTaskChangesUnlocked(file, target, old.mode);
+      }
+      return { allowed };
+    });
+  } catch {
+    return { allowed: false, restoreError: true };
+  }
 }
 // Restore earlier evidence and quarantine additions within the scope recorded by the marker.
 export function evidenceTouched(snapshot, evidenceRoot, pinsFile, historyDirectories = null) {
@@ -466,6 +540,16 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, { historyDirectorie
       if (now) restore(file, () => quarantineRecord(file, old));
       continue;
     }
+    const pendingTaskChange = old.control && path.basename(file) === "task-changes.json" && old.ours && old.bytes !== undefined
+      ? parsePendingTaskChangeSnapshot(file, old.bytes)
+      : null;
+    if (pendingTaskChange) {
+      const checked = checkAndRestorePendingTaskChange(file, old, pendingTaskChange, hostRunRoot(pinsFile), failures, repaired);
+      if (checked.allowed) continue;
+      touched.push(controlLabel(file, pinsFile));
+      if (checked.restoreError) failures.add(file);
+      continue;
+    }
     if (now?.hash === old.hash) {
       if (now.mode !== old.mode || repaired.has(file)) restore(file, () => restoreFileMode(file, old.mode));
       continue;
@@ -478,24 +562,13 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, { historyDirectorie
     }
     const unreadableOwnReceipt = old.ours && now?.hash === "unreadable";
     if (!(old.history || old.control || old.decision || ownHead || now?.ours || unreadableOwnReceipt)) continue;
-    const pendingTaskChange = old.control && path.basename(file) === "task-changes.json" && old.ours && old.bytes !== undefined
-      ? pendingTaskChangeTransition(file, old.bytes, now, hostRunRoot(pinsFile), failures, repaired)
-      : null;
-    if (pendingTaskChange?.allowed) {
-      if (now && now.mode !== old.mode) restore(file, () => restoreFileMode(file, old.mode));
-      continue;
-    }
     touched.push(old.control ? controlLabel(file, pinsFile) : path.relative(evidenceRoot, file));
     const voidable = old.control && VOIDABLE[path.basename(file)];
-    if ((voidable || pendingTaskChange) && failures.has(file)) continue; // Leave the marker open until any current voids or pending state can be preserved.
+    if (voidable && failures.has(file)) continue; // Leave the marker open until any current voids can be preserved.
     restore(file, () => {
       const parent = path.dirname(file), stat = fs.lstatSync(parent, { throwIfNoEntry: false });
       if (stat && !stat.isDirectory()) throw new Error(`invalid evidence directory: ${parent}`);
       if (old.ours && old.bytes !== undefined) {
-        if (pendingTaskChange) {
-          restorePendingTaskChanges(file, pendingTaskChange.target, old.mode);
-          return;
-        }
         if (voidable) restoreVoidable(file, old.bytes);
         else {
           if (!stat && old.history && historyDirectories) {

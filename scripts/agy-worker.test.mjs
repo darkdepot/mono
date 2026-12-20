@@ -1509,7 +1509,8 @@ test("regression(12): refused agy-cli startup cleans up pending taskChange durin
   assert.equal(settledB.touched, null, `host check must accept refused pending removal preserving confirmed prefix: ${settledB.touched}`);
   assert.deepEqual(settledB.read.map(c => [c.number, c.url]), [[1, url1]]);
 
-  // Case C: another launch holds launch.lock while agy startup is refused; fallback cleanup still drops pending #2 under task-changes.lock.
+  // Case C (blocker 1): host check snapshots pending #2, then another launch holds launch.lock across all
+  // refusal retries; fallback cleanup still drops pending #2 and records refusal so settlement passes cleanly.
   const gateC = path.join(scratch, "refuse-gate-c");
   makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-2", waitForFile: gateC, stayAliveMs: 10_000 } });
   const resumingC = resumeWorker({ root, issue: "AGY-13", resumeFile: resume2, taskChange: url2 });
@@ -1526,6 +1527,9 @@ test("regression(12): refused agy-cli startup cleans up pending taskChange durin
     }),
     true
   );
+  const idC = `preflight-collect:${"e".repeat(40)}:1`;
+  let openedC = null;
+  openHostRun(evidence, idC, request.pins.file, { sandboxed: true, onOpen: state => { openedC = state; } });
   write(launchLock, { pid: process.pid, lockId: "held-by-other-launch" });
   t.after(() => fs.rmSync(launchLock, { force: true }));
   write(gateC, "go");
@@ -1534,4 +1538,77 @@ test("regression(12): refused agy-cli startup cleans up pending taskChange durin
   fs.rmSync(launchLock, { force: true });
   assert.equal(await waitForExit(pidC), true);
   assert.deepEqual(JSON.parse(fs.readFileSync(changesFile, "utf8")).map(c => [c.number, c.url, c.status]), [[1, url1, undefined]]);
+  const settledC = settleHostRun(evidence, idC, request.pins.file, { markerState: openedC, reread: () => taskChanges(attemptDir) });
+  assert.equal(settledC.touched, null, `host check must accept refusal recorded under held launch.lock: ${settledC.touched}`);
+  assert.deepEqual(settledC.read.map(c => [c.number, c.url]), [[1, url1]]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(changesFile, "utf8")).map(c => [c.number, c.url, c.status]), [[1, url1, undefined]]);
+
+  // Case D (blockers 2 & 3): after confirmation, a byte-for-byte rollback to pending OR a deletion after a
+  // later plain resume (new PID in workers.json) is still caught and restored to the confirmed entry.
+  const gateD = path.join(scratch, "confirm-gate-d");
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1", waitForFile: gateD } });
+  const resumingD = resumeWorker({ root, issue: "AGY-13", resumeFile: resume2, taskChange: url2 });
+  let pidD = null;
+  t.after(() => { if (pidD) { try { process.kill(pidD, "SIGKILL"); } catch {} } });
+  assert.equal(
+    await waitUntil(() => {
+      const entry = readWorker();
+      if (entry?.pid && entry.pid !== pidC && !fs.existsSync(launchLock)) {
+        pidD = entry.pid;
+        return true;
+      }
+      return false;
+    }),
+    true
+  );
+  const pendingBytesD = fs.readFileSync(changesFile);
+  const idD1 = `preflight-collect:${"f".repeat(40)}:1`;
+  let openedD1 = null;
+  openHostRun(evidence, idD1, request.pins.file, { sandboxed: true, onOpen: state => { openedD1 = state; } });
+  write(gateD, "go");
+  const resumedD = await resumingD;
+  assert.equal(await waitForExit(resumedD.pid), true);
+  // Tamper 1 (blocker 2): overwrite task-changes.json byte-for-byte back to original pending snapshot.
+  fs.writeFileSync(changesFile, pendingBytesD);
+  const settledD1 = settleHostRun(evidence, idD1, request.pins.file, { markerState: openedD1 });
+  assert.match(settledD1.touched ?? "", /task-changes\.json/, "byte-for-byte rollback to pending after confirmation must fail consistency");
+  assert.deepEqual(taskChanges(attemptDir).map(c => [c.number, c.url]), [[1, url1], [2, url2]]);
+
+  // Tamper 2 (blocker 3): after confirmation, run a plain resume (new PID) and delete task-changes.json during a host run.
+  const gateD2 = path.join(scratch, "confirm-gate-d2");
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1", waitForFile: gateD2 } });
+  const url3 = "https://linear.app/fixture/issue/AGY-13/x#comment-3";
+  const resume3 = path.join(scratch, "tc-3.md");
+  write(resume3, `Изменение задачи: ${url3}\nThird change.\n`);
+  const resumingD2 = resumeWorker({ root, issue: "AGY-13", resumeFile: resume3, taskChange: url3 });
+  let pidD2 = null;
+  t.after(() => { if (pidD2) { try { process.kill(pidD2, "SIGKILL"); } catch {} } });
+  assert.equal(
+    await waitUntil(() => {
+      const entry = readWorker();
+      if (entry?.pid && entry.pid !== resumedD.pid && !fs.existsSync(launchLock)) {
+        pidD2 = entry.pid;
+        return true;
+      }
+      return false;
+    }),
+    true
+  );
+  const idD2 = `preflight-collect:${"1".repeat(40)}:1`;
+  let openedD2 = null;
+  openHostRun(evidence, idD2, request.pins.file, { sandboxed: true, onOpen: state => { openedD2 = state; } });
+  write(gateD2, "go");
+  const resumedD2 = await resumingD2;
+  assert.equal(await waitForExit(resumedD2.pid), true);
+  // Plain resume advances workers.json to a newer PID while the host run is still open.
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
+  const plainResumeFile = path.join(scratch, "plain-resume.md");
+  write(plainResumeFile, "Continue after task change.\n");
+  const plainResumed = await resumeWorker({ root, issue: "AGY-13", resumeFile: plainResumeFile });
+  assert.notEqual(plainResumed.pid, resumedD2.pid);
+  assert.equal(await waitForExit(plainResumed.pid), true);
+  fs.rmSync(changesFile);
+  const settledD2 = settleHostRun(evidence, idD2, request.pins.file, { markerState: openedD2 });
+  assert.match(settledD2.touched ?? "", /task-changes\.json/, "deleting task-changes.json after confirm + plain resume must fail consistency");
+  assert.deepEqual(taskChanges(attemptDir).map(c => [c.number, c.url]), [[1, url1], [2, url2], [3, url3]]);
 });

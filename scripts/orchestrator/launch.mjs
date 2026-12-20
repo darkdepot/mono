@@ -789,11 +789,11 @@ export async function resumeWorker(request) {
     let pendingDropped = false;
     const directory = launched.entry.pins ? path.dirname(launched.entry.pins.file) : null;
     const onConfirmed = launched.pendingChange ? () => confirmPendingTaskChange(directory, launched.pendingChange) : null;
-    const onRefused = launched.pendingChange ? () => { dropPendingTaskChange(directory, launched.pendingChange); pendingDropped = true; } : null;
+    const onRefused = launched.pendingChange ? () => { dropPendingTaskChange(directory, launched.pendingChange, { recordRefusal: true }); pendingDropped = true; } : null;
     try { return { ...await confirmStartup(request.root, launched.entry, launched, { onConfirmed, onRefused }), collector }; }
     catch (error) {
       if (launched.pendingChange && !pendingDropped && !error.refusalCleanup) {
-        try { dropPendingTaskChange(directory, launched.pendingChange); }
+        try { dropPendingTaskChange(directory, launched.pendingChange, { recordRefusal: true }); }
         catch (cleanup) {
           throw new Error(`${error.message}; pending task change ${launched.pendingChange.number} in ${path.join(directory, "task-changes.json")} could not be removed ` +
             `(${cleanup.message}): remove the pending entry before the next collection`);
