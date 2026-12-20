@@ -123,3 +123,16 @@ until the release that supports all three.
   and preserves its other keys. The answering session commits the settings
   through an ordinary product PR. Both files take effect from the default
   branch when the PR merges.
+
+## Linear estimates
+
+`linearEstimates.scale` in `.agents/mono-workflow.config.json` (or
+`.agents/mono-workflow.choices.json` on old-shape configs, read via
+`settings-show.mjs --repo <product> --json` / `readSettings`) selects the
+Linear estimate mapping table used by Handoff and post-QA polish (`scripts/linear-estimates.mjs`):
+`tshirt` (default when omitted), `fibonacci`, `exponential`, or `linear`.
+The setting is only needed when a team uses a scale other than T-shirt.
+`project-config.mjs --check`, `settings-check.mjs`, `settings-show.mjs`, and
+`settings.mjs choose` reject unknown scale values, `null`, non-objects, and
+unknown keys inside `linearEstimates`. Zero and extended scale values are
+never produced.
