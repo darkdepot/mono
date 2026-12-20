@@ -275,84 +275,58 @@ export async function applyPolishEstimate({
     throw new Error("linearEstimates: issueId required");
   }
   if (!hasPr) {
-    if (readEstimate) {
-      let existing;
-      try {
-        existing = await readEstimate(issueId);
-      } catch {
-        if (!updateEstimate) {
-          return {
-            ok: false,
-            status: "no-pr-unreadable-clear-failed",
-            size: null,
-            scale,
-            expected: null,
-            actual: null,
-            cleared: false,
-            forecast: null,
-            commentLine: `${POLISH_NO_PR_LINE}; чтение недоступно, снять оценку не удалось`,
-          };
-        }
-        try {
-          await updateEstimate(issueId, null);
-          return {
-            ok: false,
-            status: "no-pr-unreadable-cleared",
-            size: null,
-            scale,
-            expected: null,
-            actual: null,
-            cleared: true,
-            forecast: null,
-            commentLine: `${POLISH_NO_PR_LINE}; чтение недоступно, оценку сняли без проверки`,
-          };
-        } catch {
-          return {
-            ok: false,
-            status: "no-pr-unreadable-clear-failed",
-            size: null,
-            scale,
-            expected: null,
-            actual: null,
-            cleared: false,
-            forecast: null,
-            commentLine: `${POLISH_NO_PR_LINE}; чтение недоступно, снять оценку не удалось`,
-          };
-        }
+    const clearUnreadable = async () => {
+      if (typeof updateEstimate !== "function") {
+        return {
+          ok: false,
+          status: "no-pr-unreadable-clear-failed",
+          size: null,
+          scale,
+          expected: null,
+          actual: null,
+          cleared: false,
+          forecast: null,
+          commentLine: `${POLISH_NO_PR_LINE}; чтение недоступно, снять оценку не удалось`,
+        };
       }
-      if (!isEmptyEstimate(existing)) {
-        if (!updateEstimate) {
-          return {
-            ok: false,
-            status: "no-pr-clear-failed",
-            size: null,
-            scale,
-            expected: null,
-            actual: existing,
-            cleared: false,
-            forecast: null,
-            commentLine: `${POLISH_NO_PR_LINE}; оценку (${existing}) снять не удалось`,
-          };
-        }
-        try {
-          await updateEstimate(issueId, null);
-          const afterClear = await readEstimate(issueId);
-          if (isEmptyEstimate(afterClear)) {
-            return {
-              ok: true,
-              status: "no-pr",
-              size: null,
-              scale,
-              expected: null,
-              actual: null,
-              cleared: true,
-              forecast: null,
-              commentLine: POLISH_NO_PR_LINE,
-            };
-          }
-        } catch {
-          // Fall through to explicit clear-failed outcome below.
-        }
+      try {
+        await updateEstimate(issueId, null);
+        return {
+          ok: false,
+          status: "no-pr-unreadable-cleared",
+          size: null,
+          scale,
+          expected: null,
+          actual: null,
+          cleared: true,
+          forecast: null,
+          commentLine: `${POLISH_NO_PR_LINE}; чтение недоступно, оценку сняли без проверки`,
+        };
+      } catch {
+        return {
+          ok: false,
+          status: "no-pr-unreadable-clear-failed",
+          size: null,
+          scale,
+          expected: null,
+          actual: null,
+          cleared: false,
+          forecast: null,
+          commentLine: `${POLISH_NO_PR_LINE}; чтение недоступно, снять оценку не удалось`,
+        };
+      }
+    };
+    if (typeof readEstimate !== "function") {
+      return clearUnreadable();
+    }
+    let existing;
+    try {
+      existing = await readEstimate(issueId);
+    } catch {
+      return clearUnreadable();
+    }
+    if (!isEmptyEstimate(existing)) {
+      if (typeof updateEstimate !== "function") {
         return {
           ok: false,
           status: "no-pr-clear-failed",
@@ -365,6 +339,36 @@ export async function applyPolishEstimate({
           commentLine: `${POLISH_NO_PR_LINE}; оценку (${existing}) снять не удалось`,
         };
       }
+      try {
+        await updateEstimate(issueId, null);
+        const afterClear = await readEstimate(issueId);
+        if (isEmptyEstimate(afterClear)) {
+          return {
+            ok: true,
+            status: "no-pr",
+            size: null,
+            scale,
+            expected: null,
+            actual: null,
+            cleared: true,
+            forecast: null,
+            commentLine: POLISH_NO_PR_LINE,
+          };
+        }
+      } catch {
+        // Fall through to explicit clear-failed outcome below.
+      }
+      return {
+        ok: false,
+        status: "no-pr-clear-failed",
+        size: null,
+        scale,
+        expected: null,
+        actual: existing,
+        cleared: false,
+        forecast: null,
+        commentLine: `${POLISH_NO_PR_LINE}; оценку (${existing}) снять не удалось`,
+      };
     }
     return {
       ok: true,

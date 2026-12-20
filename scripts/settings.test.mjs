@@ -980,6 +980,28 @@ test('MONO-978: Linear estimate write/read-back protocol covers creation, S1 fai
     assert.equal(noPrClearFailed.status, 'no-pr-clear-failed');
     assert.match(noPrClearFailed.commentLine, /без прогноза, без PR.*снять не удалось/);
 
+    // If readEstimate is omitted on hasPr: false, still clears any prior estimate (S = 2 -> null) and never returns ok: true unverified.
+    let priorNoReader = 2;
+    const noPrWithoutReader = await applyPolishEstimate({
+      issueId: 'MONO-1011',
+      hasPr: false,
+      updateEstimate: async (_id, val) => { priorNoReader = val; },
+    });
+    assert.equal(priorNoReader, null);
+    assert.equal(noPrWithoutReader.ok, false);
+    assert.equal(noPrWithoutReader.cleared, true);
+    assert.equal(noPrWithoutReader.status, 'no-pr-unreadable-cleared');
+    assert.match(noPrWithoutReader.commentLine, /без прогноза, без PR.*оценку сняли без проверки/);
+
+    const noPrWithoutCallbacks = await applyPolishEstimate({
+      issueId: 'MONO-1011',
+      hasPr: false,
+    });
+    assert.equal(noPrWithoutCallbacks.ok, false);
+    assert.equal(noPrWithoutCallbacks.cleared, false);
+    assert.equal(noPrWithoutCallbacks.status, 'no-pr-unreadable-clear-failed');
+    assert.match(noPrWithoutCallbacks.commentLine, /без прогноза, без PR.*снять оценку не удалось/);
+
     let stored = null;
     const withPr = await applyPolishEstimate({
       issueId: 'MONO-1011',
