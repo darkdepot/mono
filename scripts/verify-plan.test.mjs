@@ -33,7 +33,11 @@ fi
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nif [ "$1" = rev-parse ]; then echo ${sha}; fi\nexit 0\n`, { mode: 0o700 });
   const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, TMPDIR: scratch, MONO_VERIFY_JOBS: "2" };
   delete env.GITHUB_BASE_REF;
-  const run = (...args) => spawnSync(process.execPath, [verify, ...args], { cwd: scratch, env, encoding: "utf8" });
+  // The plan fixture models a terminal, independently of the test runner's
+  // own process tree. The origin tests below supply their own process tables.
+  const stub = workerProcessStub(scratch);
+  fs.writeFileSync(stub, fs.readFileSync(stub, "utf8").replace("98765001 /bin/sh", "1 /bin/sh"));
+  const run = (...args) => spawnSync(process.execPath, ["--import", stub, verify, ...args], { cwd: scratch, env, encoding: "utf8" });
   return { scratch, env, run };
 }
 
@@ -295,6 +299,7 @@ test("local retry runs only failed checks and rejects stale or incomplete report
   const report = path.join(scratch, "local.json");
   const failed = run("--report", report);
   assert.equal(failed.status, 1, failed.stderr);
+  assert.match(failed.stdout, /FAIL node --test deploy/, failed.stderr);
   const original = JSON.parse(fs.readFileSync(report));
   const retry = fixture(t).run;
   for (const edit of [{ sha: "0".repeat(40) }, { digest: "changed" }, { machine: 1 }, { units: original.units.slice(1) }]) {
