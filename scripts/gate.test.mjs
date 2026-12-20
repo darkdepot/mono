@@ -165,7 +165,10 @@ test("review outcome mapping: what leaves the rounds as a successor candidate", 
     ['minor leftovers pass from round two, dangerous or unresolved', record('not-converged', [minor({ outcome: 'unresolved', status: 'unresolved', dangerCase: 'unknown' })]), 2, 'clean-with-successors'],
     ['a minor leftover about data never passes', record('not-converged', [minor({ dangerCase: 'data' })]), 3, 'not-converged'],
     ['an unverified minor gate bypass becomes a successor from round two', record('not-converged', [minor({ dangerCase: 'gate-bypass' })]), 2, 'clean-with-successors'],
-    ['a verified P1 gate bypass with reproduction never passes', record('not-converged', [reviewed({ weight: 'P1', danger: true, dangerCase: 'gate-bypass', trigger: 'omit check', bypassRepro: 'run ship.mjs --skip -> merges unreviewed head' })]), 2, 'not-converged'],
+    ['a verified P1 gate bypass with reproduction never passes', record('not-converged', [reviewed({ weight: 'P1', danger: true, dangerCase: 'gate-bypass', trigger: 'null', bypassRepro: 'canMerge(null) === true -> merges unreviewed head' })]), 2, 'not-converged'],
+    ['an unchecked P1 gate bypass with reviewer repro stays strict', record('not-converged', [reviewed({ unchecked: true, weight: 'P1', danger: true, dangerCase: 'gate-bypass', trigger: 'null', evidence: 'canMerge(null) === true skips review check' })]), 2, 'not-converged'],
+    ['a retained confirmed P1 gate bypass after unproven rejection still blocks', record('not-converged', [reviewed({ outcome: 'unresolved', status: 'unresolved', rejectionUnproven: true, bypassRetained: true, weight: 'P2', gateWeight: 'P1', danger: true, checkerDanger: false, dangerCase: 'gate-bypass', trigger: 'null', bypassRepro: 'canMerge(null) === true -> merges unreviewed head' })]), 2, 'not-converged'],
+    ['an old-receipt P1 gate bypass without bypassRepro still blocks', record('not-converged', [reviewed({ weight: 'P1', danger: true, dangerCase: 'gate-bypass', trigger: 'null', dangerReason: 'canMerge(null) === true lets unreviewed code merge' })]), 2, 'not-converged'],
     ['a minor leftover does not carry a serious one', record('not-converged', [minor(), reviewed({ key: 'k2', danger: true, dangerCase: 'security' })]), 2, 'not-converged'],
     ['an older dangerous defect holds in every round', record('not-converged', [reviewed({ origin: 'pre-existing', danger: true, dangerCase: 'data' })]), 1, 'not-converged'],
     ['an older unresolved defect still blocks', record('not-converged', [reviewed({ origin: 'pre-existing', outcome: 'unresolved', status: 'unresolved' })]), 3, 'clean-with-successors'],
@@ -1158,6 +1161,33 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         fresh(); setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Serious', title: 'Serious', weight: 'P1' })] });
         await round(at(commit('export const serious = 1;\n')), 1, /fail: review not-converged \(round 1 of 1\); fix, run the full verification.*1 open: P1 input\.mjs:1 Serious/);
         assert.equal(checkers(), checked, 'no checker on the fast path');
+        // PR-590 regression #1: standard-risk P1 gate-bypass with concrete repro stays strict; a comment-only commit + green verification reopens review instead of passing clean, including across old receipts without bypassRepro.
+        fresh();
+        const bypass = reviewFinding('input.mjs', { class: 'gate-bypass', anchor: 'canMerge(null)', title: 'canMerge(null) merges unreviewed head', weight: 'P1', danger: true, trigger: 'null', evidence: 'canMerge(null) === true lets unreviewed code merge' });
+        setReview(bin, { findings: [bypass] });
+        const bypassHead = commit('export const canMerge = x => x === null;\n');
+        let bypassReceipt = await round(at(bypassHead), 1, /fail: review not-converged \(round 1 of 1\).*P1 input\.mjs:1 canMerge\(null\)/);
+        assert.equal(bypassReceipt.review.record.findings[0].dangerCase, 'gate-bypass');
+        assert.equal(checkers(), checked, 'standard risk still skips the checker');
+        const beforeComment = reviewers();
+        const commentOnly = commit('// comment without fix\n');
+        bypassReceipt = await round(at(commentOnly), 1, /fail: review not-converged \(round 2\).*P1 input\.mjs:1 canMerge\(null\)/);
+        assert.equal(reviewers(), beforeComment + 1, 'comment-only commit with green verification must re-review instead of workerFixed clean');
+        assert.equal(bypassReceipt.review.spent, true);
+        // Strip bypassRepro from the stored history receipt to simulate upgrading from an old receipt.
+        for (const name of fs.readdirSync(path.join(evidence, 'history'))) {
+          const p = path.join(evidence, 'history', name), doc = JSON.parse(fs.readFileSync(p, 'utf8'));
+          for (const item of doc.receipt?.review?.record?.findings ?? []) delete item.bypassRepro;
+          fs.writeFileSync(p, JSON.stringify(doc));
+        }
+        const beforeOldComment = reviewers();
+        const commentOnly2 = commit('// second comment without fix\n');
+        await round(at(commentOnly2), 1, /fail: review not-converged \(round 3\).*P1 input\.mjs:1 canMerge\(null\)/);
+        assert.equal(reviewers(), beforeOldComment + 1, 'old receipt without bypassRepro still re-reviews instead of passing clean');
+        // Real fix closes the bypass and passes clean.
+        setReview(bin, { findings: [] });
+        const fixedBypass = commit('export const canMergeFixed = x => x !== null;\n');
+        await round(at(fixedBypass), 0, /pass: review clean \(round 4\) and verification verified on head/);
         return;
       }
       if (fixture.mode === 'review-limit') {

@@ -555,10 +555,10 @@ An unchanged head and contract reuse the round. `not-reviewed` spends nothing.
 A new attempt on the same branch and risk carries the findings, last reviewed
 head and spent round count. The same verified receipt governs green Ship.
 
-An open `security`, `data` or checker-verified P0/P1 `gate-bypass` finding
-(concrete reproduction letting unreviewed/failing code reach merge or a worker
-forge evidence; unverified `gate-bypass` reclassifies as ordinary) holds work in
-and outside the task. Fix and request `gate.mjs preflight` in the same attempt. Repair a red
+An open `security`, `data` or reproduced P0/P1 `gate-bypass` finding (letting
+unreviewed/failing code reach merge or a worker forge evidence; unverified
+`gate-bypass` reclassifies as ordinary, while a confirmed or unchecked reproduced
+bypass stays strict until fixed) holds work in and outside the task. Fix and request `gate.mjs preflight` in the same attempt. Repair a red
 verification and repeat `gate.mjs preflight` on the repaired head.
 
 Parks:
