@@ -10,6 +10,7 @@ import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck, lateFixReceipt } from './gate.mjs';
 import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
+import { urgentRemark } from './pr-publications.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
 import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { productId, packDefaults, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
@@ -94,7 +95,15 @@ function manualShipRemarks({ snapshot, issueComments, reviewComments, pr, review
   const inline = reviewComments.filter(comment => !threadComments.has(comment.node_id) || comment.user?.type === 'Bot' || reviewBot(comment.user));
   const comments = [...issueComments, ...reviewBodies, ...inline];
   if (pr.body && !ship(pr)) comments.push(pr);
-  return { unresolved: false, open: comments.filter(comment => comment.body?.trim() && !ship(comment) && time(comment) > boundary) };
+  const open = comments.filter(comment => comment.body?.trim() && !ship(comment) && time(comment) > boundary);
+  if (!open.length && ignoreBots) {
+    const restById = new Map(reviewComments.map(item => [commentId(item), item]));
+    if (snapshot.threads.some(thread => thread.isResolved !== true && (thread.comments ?? []).some(comment =>
+      comment.pullRequestReview?.state !== 'PENDING' && !isShipReply(comment, snapshot.viewer) &&
+      urgentRemark(comment.body ?? restById.get(commentId(comment))?.body ?? ''))))
+      return { unresolved: true, open: [] };
+  }
+  return { unresolved: false, open };
 }
 
 export function afterShip(...args) {
@@ -120,13 +129,28 @@ function mergeRemarkRefusal(prData, request, binding, entry, bots) {
   const journal = replyJournal(context, grants);
   const fixes = journal.some(row => row.reply.kind === 'fixed') && pins ? lateFixReceipt(pins, entry.pins, request.head) : null;
   const hasWrite = writeAccess(request.repo);
-  const { remarks } = lateRemarks(prData, { publications, journal, hasWrite,
+  const { remarks, danger } = lateRemarks(prData, { publications, journal, hasWrite,
     fixed: remark => verifiesLateFix(fixes, remark, request.head) });
-  const { snapshot } = prData;
+  const { snapshot, reviewComments = [] } = prData;
   const late = new Set(remarks.map(remark => remark.id));
-  if (snapshot.threads.some(thread => !thread.isResolved && thread.comments.some(comment =>
-    !late.has(commentId(comment)) && !isShipReply(comment, snapshot.viewer) && hasWrite(comment.author?.login))))
+  const restById = new Map(reviewComments.map(item => [commentId(item), item]));
+  const reviewBot = user => isReviewBot(user, [...new Set([...bots, ...recognizedBots()])], [...(snapshot.checks ?? []), ...(snapshot.ciHistory ?? []).flatMap(item => item.checks)]);
+  const isBotActor = (comment, rest = restById.get(commentId(comment))) => {
+    const actor = rest?.user ?? comment.user ?? comment.author;
+    return Boolean(actor && (actor.type === 'Bot' || actor.__typename === 'Bot' || /\[bot\]$/i.test(actor.login ?? '') ||
+      /^(greptile-apps|greptile|devin-ai-integration|devin-ai)$/.test(actor.login ?? '') || reviewBot(actor)));
+  };
+  const urgentOrDangerousBot = comment => {
+    if (comment.pullRequestReview?.state === 'PENDING' || isShipReply(comment, snapshot.viewer)) return false;
+    const id = commentId(comment), rest = restById.get(id);
+    return isBotActor(comment, rest) && (danger.has(id) || urgentRemark(comment.body ?? rest?.body ?? ''));
+  };
+  if (snapshot.threads.some(thread => !thread.isResolved && (thread.comments ?? []).some(comment =>
+    !late.has(commentId(comment)) && !isShipReply(comment, snapshot.viewer) && !isBotActor(comment) && hasWrite(comment.author?.login))))
     return 'unresolved review thread; resolve the owner thread and run gate.mjs ship';
+  if (snapshot.threads.some(thread => !thread.isResolved && (thread.comments ?? []).some(comment =>
+    !late.has(commentId(comment)) && urgentOrDangerousBot(comment))))
+    return 'unresolved urgent bot review thread; fix or resolve the bot thread and run gate.mjs ship';
   const open = remarks.filter(remark => !remark.closed);
   return open.length ? `new remarks after Ship: ${open.map(remark => remark.id ?? 'unknown id').join(', ')}; use pr-publications.mjs reply (dangerous: resume.mjs with «Изменение задачи», gate.mjs preflight and ship, then reply fixed)` : null;
 }

@@ -26,21 +26,24 @@ and draft exit use the same policy.
    A call from any attempt survives restarts and fixes. Only a manual
    `call` naming a new risk recorded before the automatic decision on a new
    clean head allows another call.
-3. A called Greptile has thirty minutes from the PR comment. Only an exact-SHA
+3. A called Greptile has five minutes from the PR comment. Only an exact-SHA
    Greptile review, inline review comment or completed `Greptile Review` by
-   its app within that window counts. Security checks and SHA-less comments
-   do not answer. Once the latest call settles, any timely answer on the PR
-   gives «ответил». A later `skip` leaves earlier responses intact. Auto-review
-   and other expected bots keep their clock from the first fully green mandatory
-   CI of the attempt. Combine outcomes as «нет» if no bot was expected,
-   «молчал» if an expected bot was silent, and «ответил» otherwise.
+   its app within that window counts. After five minutes Greptile becomes
+   advisory for that head (`молчал`), Ship proceeds, and late Greptile comments
+   go to the late-PR-remarks / late-bot-feedback paths as successors. Security
+   checks and SHA-less comments do not answer. Once the latest call settles,
+   any timely answer on the PR gives «ответил». A later `skip` leaves earlier
+   responses intact. Auto-review Greptile also waits five minutes from first
+   green mandatory CI; other expected bots keep thirty minutes. Combine outcomes
+   as «нет» if no bot was expected, «молчал» if an expected bot was silent, and
+   «ответил» otherwise.
 
 4. Previously settled findings get a published reference to the prior reply/commit,
    without a round. Never weaken tests.
 5. Finish the quiet period and gates; pending CI is never green.
 
 The evidence warning and quiet period (`orchestration.delivery`) run separately
-from the bot's thirty-minute reply window.
+from the bot's reply window (5 min for Greptile, 30 min for other bots).
 
 ## Authorized Ship Fix
 

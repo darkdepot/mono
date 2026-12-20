@@ -356,6 +356,68 @@ const roundElapsed = review => Number.isFinite(timestamp(review.startedAt)) ? `;
 // MONO-512: also the way out after the last not-converged round, never another round.
 export const EXITS = "pick an exit yourself, record it with «Решил сам:» and tell the owner (no question): merge what is done (behind a flag if incomplete) " +
   "and file the rest as successor issues; move the open findings to successor issues; or park the task";
+const isCleanReceipt = (receipt, base, contractDigest) =>
+  receipt?.producer === REVIEW_PRODUCER &&
+  ACCEPTED.includes(receipt.review?.outcome) &&
+  receipt.base === base &&
+  (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest) &&
+  receipt.consistency?.passed !== false &&
+  !leftover(receipt.review?.record).some(blocksReviewLanding);
+function remarkSettled(remark, cleanReceipts, record) {
+  const [{ key }] = prRemarkFindings([remark]);
+  const existing = record?.findings?.find(finding => finding.key === key);
+  if (remark.source === 'ci' && !existing) {
+    return cleanReceipts.some(receipt =>
+      receipt.prRemarks?.some(prior => canonical(prior) === canonical(remark)) &&
+      !leftover(receipt.review?.record).some(finding => finding.key === key));
+  }
+  if (!existing || !['closed', 'rejected'].includes(existing.status)) return false;
+  if (existing.evidence !== remark.body) return false;
+  if (remark.urgent && existing.unchecked !== false) return false;
+  return cleanReceipts.some(receipt =>
+    receipt.prRemarks?.some(prior => canonical(prior) === canonical(remark)) &&
+    receipt.review?.record?.findings?.some(finding =>
+      finding.key === key && ['closed', 'rejected'].includes(finding.status) &&
+      finding.evidence === remark.body && (!remark.urgent || finding.unchecked === false)));
+}
+// Clean is final for its head on the current base and contract: after the first clean
+// receipt, only (a) a dangerous finding (data, security, or an unsettled urgent remark),
+// (b) an unsettled red CI check, or (c) an unsettled owner remark may open another round.
+export function postCleanReason({ receipts = [], base, contractDigest, prRemarks = [], record = null }) {
+  const sameScope = receipts.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.base === base &&
+    (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest));
+  const cleanReceipts = sameScope
+    .filter(receipt => isCleanReceipt(receipt, base, contractDigest))
+    .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
+  if (!cleanReceipts.length) return { cleanHead: null, reason: null, cleanReceipts: [] };
+  const latestClean = cleanReceipts.at(-1), cleanHead = latestClean.head;
+  const latestSpent = sameScope
+    .filter(receipt => receipt.review?.spent === true)
+    .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)))
+    .at(-1);
+  const unsettled = (prRemarks ?? []).filter(item => !remarkSettled(item, cleanReceipts, record));
+  const unsettledUrgentBot = unsettled.some(item => item.source === 'bot' && item.urgent);
+  if (leftover(record).some(blocksReviewLanding) || unsettledUrgentBot)
+    return { cleanHead, reason: 'dangerous-finding', cleanReceipts };
+  if (unsettled.some(item => item.source === 'ci'))
+    return { cleanHead, reason: 'red-ci', cleanReceipts };
+  if (unsettled.some(item => item.source === 'owner'))
+    return { cleanHead, reason: 'owner-remark', cleanReceipts };
+  if (latestSpent && !ACCEPTED.includes(latestSpent.review?.outcome) && String(latestSpent.recordedAt) > String(latestClean.recordedAt))
+    return { cleanHead, reason: 'open-round', cleanReceipts };
+  return { cleanHead, reason: 'frozen', cleanReceipts };
+}
+export function postCleanFreeze({ receipts = [], head, base, contractDigest, prRemarks = [], record = null }) {
+  const state = postCleanReason({ receipts, base, contractDigest, prRemarks, record });
+  if (state.reason !== 'frozen') return null;
+  const cleanOnHead = state.cleanReceipts.findLast(receipt => receipt.head === head);
+  const remarksDiffer = cleanOnHead && canonical(cleanOnHead.prRemarks ?? null) !== canonical(prRemarks?.length ? prRemarks : null);
+  if (cleanOnHead && !remarksDiffer) return null;
+  return {
+    cleanHead: state.cleanHead,
+    reason: `clean head ${state.cleanHead} is final on this contract; only a dangerous finding (data, security), a red CI check, or an owner remark may open another review round; record anything else as a successor issue note`,
+  };
+}
 const FAST_FIX = 'fix, run the full verification on the final head and request it with workerVerification {head, exitCode: 0}';
 const HOST_FAST_FIX = 'fix and request the final head; the collection verifies it on the host';
 // The worker cannot rerun a check that needs the host (process table): it fixes from this line and the log.
@@ -779,10 +841,10 @@ export function reviewContext(request, pins, liveTip = null) {
 // decision taken from a control file beside the pins. A collection with a host run reads it again once its run opened.
 function attemptContext(request, pins, head, base) {
   let contract = null, contractDigest = null;
-  if (!pins || !request.pins) return { contract, contractDigest, history: null };
+  if (!pins || !request.pins) return { contract, contractDigest, history: null, receipts: [] };
   const pinnedIssue = /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a[1-9][0-9]*$/.exec(path.basename(path.dirname(request.pins.file)))?.[1];
   const file = path.join(pins.fullSnapshot?.directory ?? path.join(path.dirname(request.pins.file), "snapshot"), `issue-${pinnedIssue}.md`);
-  if (!pinnedIssue || !fs.lstatSync(file, { throwIfNoEntry: false })) return { contract, contractDigest, history: null };
+  if (!pinnedIssue || !fs.lstatSync(file, { throwIfNoEntry: false })) return { contract, contractDigest, history: null, receipts: [] };
   contract = fs.readFileSync(file, "utf8");
   // Delivered task changes («Изменение задачи» comment plus resume) narrow or correct the task:
   // the reviewer reads them with the Issue. Resume records them append-only beside the launch pins.
@@ -796,7 +858,7 @@ function attemptContext(request, pins, head, base) {
   const ancestor = (a, b) => { try { return a === b || git(repo, "merge-base", a, b) === a; } catch { return false; } };
   const sources = sourceReceipts(request.evidenceRoot, request.pins.file, { worktree: pins.worktree, branch: pins.branch, risk: request.risk, critical: request.critical });
   const history = reviewHistory(receipts, { pins: request.pins, head, base, contractDigest, retries: reviewRetries(path.dirname(request.pins.file)), now, sources, ancestor });
-  return { contract, contractDigest, history, taskChangeRecords };
+  return { contract, contractDigest, history, taskChangeRecords, receipts };
 }
 export async function verifyPreflight(request, live = null, allowPending = false) {
   requireThat(!Object.hasOwn(request, 'greptileDecision'), 'worker Greptile decision requires collector decide');
@@ -838,8 +900,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   const workerVerified = workerCheck?.head === request.head && workerCheck.exitCode === 0;
   // A blocking finding always gets a checked fix. Otherwise the fast path needs
   // one round per contract and full verification after fixes, as before.
-  const checkBotRemarks = pins && needsGreptileDecision(pins) && request.prRemarks?.some(item => item.source === 'bot' && item.urgent);
-  const roundOpen = prior => strict || checkBotRemarks || prior.onContract < 1 || leftover(prior.record).some(blocksReviewLanding);
+  const hasUrgentBot = Boolean(pins && needsGreptileDecision(pins) && request.prRemarks?.some(item => item.source === 'bot' && item.urgent));
   const hostVerify = pins?.hostVerification === true;
   const closedRefusal = () => `review round spent (1 of 1 on this task attempt); ${hostVerify ? HOST_FAST_FIX : FAST_FIX}`;
   const evidenceRoot = preflightEvidenceRoot(request);
@@ -847,7 +908,18 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   validateEvidenceGrants(request.skillsRoot, request.workerWritableRoots, 'installed skillsRoot');
   const repo = fs.realpathSync(request.worktree);
   requireCleanTree(repo);
-  let { head, base, contract, contractDigest, history, taskChangeRecords } = reviewContext(request, pins, live?.baseRefOid);
+  let { head, base, contract, contractDigest, history, taskChangeRecords, receipts: attemptReceipts = [] } = reviewContext(request, pins, live?.baseRefOid);
+  const postCleanOf = (prior, receipts = attemptReceipts) => postCleanReason({
+    receipts, base, contractDigest, prRemarks: request.prRemarks, record: prior?.record,
+  });
+  const hasVerifiedBotRemark = record => Boolean(record?.findings?.some(finding =>
+    finding.class === 'pr-remark' && finding.source === 'bot' && finding.status === 'closed' &&
+    finding.unchecked === false && ['P0', 'P1'].includes(finding.gateWeight ?? finding.weight ?? 'P1')));
+  const roundOpen = (prior, receipts = attemptReceipts) => {
+    const postClean = postCleanOf(prior, receipts);
+    if (postClean.reason !== null) return postClean.reason !== 'frozen';
+    return strict || hasUrgentBot || prior.onContract < 1 || leftover(prior.record).some(blocksReviewLanding);
+  };
   if (pins && head !== request.head) throw new Error(`collection request mismatch: head; expected ${canonical(head)}`);
   if (pins && !new RegExp(`^preflight-collect:${head}:[1-9][0-9]*$`).test(request.collectionId ?? ""))
     throw new Error(`collection request mismatch: collectionId; expected ${canonical(`preflight-collect:${head}:<n>`)}`);
@@ -899,10 +971,14 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       requireThat(allowPending, "missing or stale review receipt/head/base");
       // Refuse here, before the worker publishes a request that could only be refused.
       const prior = history;
+      if (prior) {
+        const freeze = postCleanFreeze({ receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record });
+        requireThat(!freeze, freeze?.reason);
+      }
       if (prior && !prior.reuse) {
         requireThat(prior.notReviewed < 2, blockedTwice(prior));
         // With host verification the collection itself verifies the fixed head.
-        requireThat(roundOpen(prior) || workerFixed(prior, hostVerify || workerVerified), closedRefusal(prior));
+        requireThat(roundOpen(prior, attemptReceipts) || workerFixed(prior, hostVerify || workerVerified), closedRefusal(prior));
       }
       return { publishRequest: { ...request, collect: false } };
     }
@@ -935,6 +1011,9 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   // round left for a decision (out of contract, raised risk) never passes on the worker's word.
   function workerFixed(prior, verified = workerVerified, dropCi = false) {
     if (strict || prior.onContract < 1 || !verified) return null;
+    // Never issue an unreviewed clean receipt for a new head once a clean head already exists.
+    const postClean = postCleanOf(prior, attemptReceipts);
+    if (postClean.cleanHead && !postClean.cleanReceipts.some(receipt => receipt.head === head)) return null;
     // The attempt's last completed round, on any base: a newer base does not clear its blockers or successors.
     const last = receiptHistory(request.evidenceRoot, request.pins.file).filter(receipt => receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true)
       .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1)?.review ?? null;
@@ -964,14 +1043,21 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     const refuse = reason => ({ outcome: 'refused', spent: false, round: null, reason, successors: [], record: null });
     // Host verification runs first. A release can reuse a settled full pass on this head. A red head spends no
     // round and no reviewer call, and the refusal never counts toward not-reviewed.
-    // New PR remarks on the same head are not covered by the stored round: they need a round of their own.
-    const remarkReuse = () => { if (prior.reuse && canonical(prior.reuse.prRemarks ?? null) !== canonical(request.prRemarks?.length ? request.prRemarks : null)) prior.reuse = null; };
+    // New PR remarks on the same head are not covered by the stored round: they need a round of their own,
+    // except non-qualifying remarks on an already-clean head (clean is final for its head).
+    const remarkReuse = () => {
+      if (prior.reuse && canonical(prior.reuse.prRemarks ?? null) !== canonical(request.prRemarks?.length ? request.prRemarks : null) &&
+          postCleanOf(prior, attemptReceipts).reason !== 'frozen')
+        prior.reuse = null;
+    };
+    const cleanFreeze = () => postCleanFreeze({ receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record });
     remarkReuse();
     let verification = { command: request.verification.command, args: request.verification.args, exitCode: null };
     // MONO-481 pinned screenCheck: until the attempt's first spent round the round waits for the host's screen check of
     // this head. Waiting and mismatches are refusals: no round, no reviewer, no host run, never a not-reviewed.
     const hold = () => screenCheckHold({ pins, binding: request.pins, spent: prior.attemptSpent, head });
     let screen = hold();
+    let freeze = cleanFreeze();
     const runAndSettleHost = async spec => {
       let state;
       const result = await runHostVerification(spec, repo, head, evidenceRoot, request.collectionId, request.pins.file, value => { state = value; });
@@ -985,19 +1071,20 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
         const touched = settled.gone ? 'host verification was settled by recovery before this collection ended' : settled.touched ?? result.descendants ?? settled.read.error ?? null;
         if (touched) { consistency.passed = false; consistency.error = touched; }
         else {
-          ({ contract, contractDigest, history, taskChangeRecords } = settled.read.value); prior = history; remarkReuse();
+          ({ contract, contractDigest, history, taskChangeRecords, receipts: attemptReceipts = [] } = settled.read.value); prior = history; remarkReuse(); freeze = cleanFreeze();
         }
         checkConsistency();
       }
       return result;
     };
-    const executeReview = async reviewPriorRecord => {
+    const executeReview = async (reviewPriorRecord, reviewPrior = prior) => {
       // MONO-494: answers of groups finished by an earlier collection on this head and contract; only missing groups run.
       // Off whenever this attempt or any attempt of the root has host verification (reviewGroupStore).
       const groupStore = !hostVerify && contractDigest ? reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile: request.pins?.file ?? null }, { root: request.root, pins }) : null;
       const startedAt = new Date().toISOString();
       const roundNumber = prior.spent + 1;
       const delivery = pinnedIssue ? deliveryTiming(request.root, pinnedIssue, { round: roundNumber }) : undefined;
+      const checkBotRemarks = Boolean(pins && needsGreptileDecision(pins) && (hasUrgentBot || hasVerifiedBotRemark(reviewPriorRecord)));
       const roundRemarks = request.prRemarks?.length
         ? (hasOpenCi(null, request.prRemarks) ? dropGreenCiRemarks(request.prRemarks, loadHeadChecks(), head) : request.prRemarks)
         : undefined;
@@ -1005,7 +1092,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
         config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
         ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(reviewPriorRecord ? { stageRecord: reviewPriorRecord } : {}),
-        ...(roundRemarks?.length ? { remarks: roundRemarks, checkBotRemarks } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore });
+        ...(roundRemarks?.length ? { remarks: roundRemarks } : {}), ...(checkBotRemarks ? { checkBotRemarks: true } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore });
       return { record, groupStore, startedAt, roundNumber };
     };
     const finalizeReview = ({ record, groupStore, startedAt, roundNumber }) => {
@@ -1028,24 +1115,24 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
         : { ...roundOutcome(cleanedRecord, roundNumber, strict), spent: true, round: roundNumber, startedAt, record: stageRecord, ...(host ? { host } : {}) };
     };
     const reviewContextDigest = () => canonical({ contractDigest, spent: prior.spent, notReviewed: prior.notReviewed,
-      record: prior.record ?? null, taskChanges: taskChangeRecords ?? [] });
+      record: prior.record ?? null, taskChanges: taskChangeRecords ?? [], cleanHead: postCleanOf(prior, attemptReceipts).cleanHead });
     let parallelReview = null, parallelReviewDigest = null;
     // Skipped only where the answer is the blocked refusal anyway (not-reviewed twice, no stored round to reuse).
-    if (hostVerify && !screen && (prior.reuse || prior.notReviewed < 2)) {
+    if (hostVerify && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
       const mono = standardMono(pins);
       const passed = mono && pins.release && releasePass(evidenceRoot, request.pins, head, base);
       if (passed) verification = { ...passed.verification, reusedFrom: passed.runId };
       else if (canUseReviewCI(pins, repo, head, base)) {
         // CI wait, focused macOS tests and model review each depend only on the pushed head: run them concurrently.
         const ciAbort = new AbortController();
-        const startReview = !prior.reuse && prior.notReviewed < 2 && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior);
+        const startReview = !prior.reuse && prior.notReviewed < 2 && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
         parallelReviewDigest = startReview ? reviewContextDigest() : null;
         const ciPromise = reviewCI(pins, repo, head, base, { signal: ciAbort.signal });
         const macPromise = runAndSettleHost({ ...request.verification, macOnly: true, mono }).then(result => {
           if (result.busy !== undefined || !consistency.passed || result.exitCode !== 0) ciAbort.abort();
           return result;
         }, error => { ciAbort.abort(); throw error; });
-        const reviewPromise = startReview ? executeReview(prior.record) : null;
+        const reviewPromise = startReview ? executeReview(prior.record, prior) : null;
         const [ciRes, macRes, reviewRes] = await Promise.allSettled([ciPromise, macPromise, reviewPromise]);
         ciAbort.abort();
         if (macRes.status === 'rejected') throw macRes.reason;
@@ -1057,7 +1144,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
         else if (ci) {
           verification = { ...mac, ci };
           // Refresh the attempt contract after CI settles: a task change can land after Mac tests drop their marker.
-          try { ({ contract, contractDigest, history, taskChangeRecords } = attemptContext(request, pins, head, base)); prior = history; remarkReuse(); }
+          try { ({ contract, contractDigest, history, taskChangeRecords, receipts: attemptReceipts = [] } = attemptContext(request, pins, head, base)); prior = history; remarkReuse(); freeze = cleanFreeze(); }
           catch (error) { consistency.passed = false; consistency.error = error.message; }
         }
         else verification = await runAndSettleHost({ ...request.verification, ci: null, mono });
@@ -1070,9 +1157,11 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     const passedScreen = !screen && pins?.screenCheck === true && prior.attemptSpent === 0 ? readScreenCheck(head, request.pins) : null;
     const priorRecord = hasOpenCi(prior.record) ? dropGreenCiFindings(prior.record, loadHeadChecks(), head) : prior.record;
     const effectivePrior = priorRecord === prior.record ? prior : { ...prior, record: priorRecord };
+    const postCleanBeforeDrop = postCleanOf(prior, attemptReceipts);
     if (verification.busy !== undefined) review = refuse(verification.busy);
     else if (!consistency.passed) review = refuse(`collection consistency failed: ${consistency.error}`);
     else if (screen) review = refuse(screen.reason);
+    else if (freeze) review = refuse(freeze.reason);
     else if (hostVerify && verification.host !== true) review = refuse(blockedTwice(prior));
     else if (verification.host && verification.exitCode !== 0) review = refuse(hostFailure(verification));
     else if (prior.reuse) {
@@ -1080,14 +1169,14 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       review = { ...prior.reuse.review, record: reusedRecord, ...roundOutcome(reusedRecord, prior.reuse.review.round, strict), spent: false, reusedFrom: prior.reuse.runId };
     }
     else if (prior.notReviewed >= 2) review = refuse(blockedTwice(prior));
-    else if (!roundOpen(effectivePrior)) review = workerFixed(effectivePrior, hostVerify ? verification.exitCode === 0 : workerVerified, true) ?? refuse(closedRefusal(effectivePrior));
+    else if (!roundOpen(postCleanBeforeDrop.cleanHead ? prior : effectivePrior, attemptReceipts)) review = workerFixed(effectivePrior, hostVerify ? verification.exitCode === 0 : workerVerified, true) ?? refuse(closedRefusal(effectivePrior));
     else {
       let ran;
       if (parallelReview && parallelReviewDigest === reviewContextDigest()) {
         if (parallelReview.status === 'rejected') throw parallelReview.reason;
         ran = parallelReview.value;
       } else {
-        ran = await executeReview(priorRecord);
+        ran = await executeReview(priorRecord, effectivePrior);
       }
       review = finalizeReview(ran);
     }
@@ -1273,7 +1362,8 @@ export function advanceBotWait(previous, snapshot, policy, now) {
     });
     if (greens.length) state.startedAt = Math.min(...greens);
   }
-  const deadline = state.startedAt === null ? Infinity : state.startedAt + 30 * 60_000;
+  const botWindowMs = names.every(name => name === GREPTILE_CHECK) ? GREPTILE_WINDOW_MS : 30 * 60_000;
+  const deadline = state.startedAt === null ? Infinity : state.startedAt + botWindowMs;
   const checks = candidates.flatMap(candidate => candidate.checks);
   const heads = new Set(candidates.map(candidate => candidate.head));
   const commits = candidates.map(candidate => Date.parse(candidate.headStartedAt)).filter(Number.isFinite);
@@ -1598,7 +1688,7 @@ preflight request: {product,collectionId,root,worktree,head,issue?,skillsRoot,ri
   Pinned hostVerification (BASE orchestration.delivery.hostVerification): collect:true first runs the pinned verification in a clean checkout of the head
   outside the worker sandbox (log in <evidenceRoot>/verification/). Mono on macOS can pair green validate on that head with focused host tests.
   Releases still require full verification. Exit 0 passes in place of workerVerification, a red head spends no round.
-  Strict path warns after ${ROUND_LIMIT} rounds and accepts non-dangerous leftovers as successors. Fast path verifies fixes after one round per contract. Blocking findings need a checked fix. The same head reuses its round; not-reviewed spends nothing.
+  Strict path warns after ${ROUND_LIMIT} rounds and accepts non-dangerous leftovers as successors. Fast path verifies fixes after one round per contract. Blocking findings need a checked fix. After the first clean/clean-with-successors on a base and contract, clean is final for its head: only a dangerous finding (data, security, or unsettled urgent remark), a red CI check, or an owner remark may open another round. The same head reuses its round; not-reviewed spends nothing.
   not-reviewed names review.cause: environment (every failed role attempt timed out, met a sleeping host, the network, a login still failing after its refresh, an overloaded model or a rate limit)
   or review (anything else, and older receipts); with host load at the start and end of the round and a sleep flag. Twice in a row on a head is blocked:
   environment -> restore it and resume the worker with reviewRetry (no task change, no round, same contract); review -> fix the cause (a code fix is a new head) or resume with reviewRetry; never a task change.
@@ -1608,7 +1698,7 @@ ship request: {preflight:<complete preflight collect:false request>, repo:"owner
   Refresh remote-tracking baseRef; bind receipts to head/merge-base, not the moving base tip.
   Ship uses the live PR base tip for merge-base; require that sealed proof before judgment and record its path.
   Required bots come from immutable attempt pins (orchestration.ship.botChecks, default Greptile Review).
-  Worker botChecks must match; botUnavailable stays null. The automatic wait ends 30 minutes after green required CI.
+  Worker botChecks must match; botUnavailable stays null. Greptile silence ends after 5 minutes (advisory thereafter); other bots wait 30 minutes after green required CI.
   On demand, wait for the collector decision on the current head before draft exit (manual PRs: leader decision). Only a manual risk can repeat the managed call.
   Other policy exceptions must come from the repository's accepted policy, never worker convenience.
   judgment: {head,preShipReview:"выполнено",readinessCheck:"пройдена",documentation:"выполнен на этой голове|без изменений|намеренно недоступен",documentationReason,closures:[{threadId,replyId}],botRemarks:[{id,commentDigest,outcome:"fixed|rejected|deferred|informational",evidence}]}

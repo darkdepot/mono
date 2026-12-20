@@ -36,7 +36,9 @@ Linear: worker-contract Linear Writes.
 2. Preflight/commit; round request, wait-round, gate.mjs preflight collect:false
    per worker-contract; gate line per review-admission. Pass: ready certificate
    comment once, before formal review.
-3. Ship. New head repeats checks/review round/evidence.
+3. Ship. First `clean`/`clean-with-successors` is final for its head: a new round
+   runs only for a dangerous finding (`data`, `security`), red CI, or owner remark;
+   anything else is a successor note, not another commit or round.
    gate.mjs ship --request <file> → pass/decision/deadline; ready, In Review, certificate.
    Orchestrator rechecks collect:false at green.
 

@@ -24,7 +24,11 @@ delivery, deploy and release, product prod scripts, user data and migrations,
 security, public API and review-gate changes `risky`. The strict path warns
 after two rounds. Everything else, `deep` included, takes the fast
 path with one round, after which the worker fixes and the final head passes on
-its full verification. Urgent managed on-demand bot remarks require a checked round. Run a behavior change's main
+its full verification. Urgent managed on-demand bot remarks require a checked round.
+First `clean`/`clean-with-successors` is final for its head on the current base
+and contract: a new round runs only for a dangerous finding (`data`, `security`,
+or an unsettled urgent remark), a red CI check, or an owner remark; anything else
+becomes a successor issue note. Run a behavior change's main
 scenario before the first round. For pack skills and stages run by the
 orchestrator in the test Linear workspace, `dispatch.mjs --live-run` lets review
 start with the host run pending. [Ship waits for the result on its head](references/orchestration-delivery.md#live-run).
@@ -1173,12 +1177,15 @@ A call from any attempt makes later heads reuse its result. For a new risk,
 the orchestrator can use `collector.mjs decide` before the automatic decision
 on a new clean head. Each decision is final. Manual PRs without a collector
 still use `ship-pr.mjs decide`. Ready rechecks the decision at draft exit.
-Ship rechecks it and prior calls under lock before posting, waits up to thirty
-minutes from the call, and reports idle minutes from the caller's first clean
-result to the first timely reply or timeout.
+Ship rechecks it and prior calls under lock before posting, waits up to five
+minutes from the call (after which Greptile becomes advisory for that head and
+late comments go through late-PR-remarks / late-bot-feedback as successors),
+and reports idle minutes from the caller's first clean result to the first
+timely reply or timeout.
 
-With auto-review and for other configured bots, the usual wait starts at first
-green mandatory CI and survives restarts or fixes. Ship calls auto-review
+With auto-review, Greptile also waits five minutes from first green mandatory
+CI; other configured bots keep thirty minutes. The wait survives restarts or
+fixes. Ship calls auto-review
 Greptile once if it is silent. A red Greptile app check, including security,
 does not block Ready, Ship or Deploy. Only `Greptile Review`, an inline Greptile
 comment or Greptile review can answer an on-demand call.

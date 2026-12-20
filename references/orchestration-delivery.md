@@ -544,7 +544,10 @@ outside the role timer and the gate's stuck ceiling and never yields `not-review
 The worker fixes open findings and requests the next round. The strict path's
 `ROUND_LIMIT` warns after two rounds. The fast path spends one round per
 contract plus checked rounds for urgent managed on-demand bot remarks. It verifies
-subsequent fixes on the host when pinned. A task change
+subsequent fixes on the host when pinned. First `clean`/`clean-with-successors`
+is final for its head on the current base and contract: a new round runs only for
+a dangerous finding (`data`, `security`, or unsettled urgent remark), a red CI
+check, or an owner remark; anything else becomes a successor note. A task change
 permits a new fast-path round even on the same head. A blocking finding gets a
 checked fix. Each round after the first reads fixes and open findings, the
 files named in a task change and reviewed files rewritten by more than half.
@@ -899,8 +902,10 @@ Only a named risk warrants a repeat on a new clean head. Run
 `collector.mjs decide --root DIR --issue KEY --attempt N --repo OWNER/REPO
 --pr N --head SHA --decision call --reason TEXT` before the automatic decision.
 The first writer wins. Ship rechecks all calls under the PR lock after draft
-exit and suppresses a duplicate automatic call. It waits up to thirty minutes
-per call. A later skip preserves the earlier answer and idle time. Greptile's
+exit and suppresses a duplicate automatic call. It waits up to five minutes
+per call; after that Greptile becomes advisory for that head (`молчал`) and late
+comments go through the late-PR-remarks / late-bot-feedback paths as successors.
+A later skip preserves the earlier answer and idle time. Greptile's
 security check is advisory and cannot answer a call. Use normal quiescence
 for upgrade or rollback. Previous packs keep the files and resume manual decisions.
 

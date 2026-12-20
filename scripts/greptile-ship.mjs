@@ -8,7 +8,7 @@ import { HostRunBusy, hostRunsInProgress, withHostRunLock } from './review-round
 export { greptileModeAtBase } from './settings.mjs';
 
 export const GREPTILE_CHECK = 'Greptile Review';
-export const GREPTILE_WINDOW_MS = 30 * 60_000;
+export const GREPTILE_WINDOW_MS = 5 * 60_000;
 const SHA = /^[a-f0-9]{40}$/;
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const AUTHOR = /^(greptile-apps|greptile)\[bot\]$/;
