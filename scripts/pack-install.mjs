@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { run, releaseGit, codexProof, codexRef, codexEntries, verifyClaudeMarketplace } from './pack-catalog.mjs';
+import { run, releaseGit, codexProof, codexRef, codexEntries, verifyClaudeMarketplace, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyProof, agyRef, agyEntries, stageRelease } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 export { verifyTree };
 import { spawn } from 'node:child_process';
@@ -149,6 +149,9 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
 
 function installedEntries(place, env, wave) {
   if (place.kind === 'claude') return claudeEntries(place).filter(row => !row.projectPath);
+  if (place.kind === 'agy') return agyEntries(place, env).filter(row => row.name === AGY_PLUGIN_NAME).map(row => ({
+    version: row.version, enabled: row.enabled, installPath: row.path, ...agyProof(row.path, env, wave),
+  }));
   return codexEntries(place, env).filter(row => row.pluginId === plugin).map(row => ({
     version: row.version, enabled: row.enabled, installPath: row.source?.path, ...codexProof(row.source?.path, env, wave),
   }));
@@ -157,7 +160,7 @@ function installedEntries(place, env, wave) {
 // The settings reader consumes the public inventory, without recovery metadata.
 export function installed(place, env) {
   const entries = installedEntries(place, env, true);
-  return place.kind === 'claude' ? entries : entries.map(({ revision, enabled, ...row }) => row);
+  return place.kind === 'claude' ? entries : entries.map(({ revision, enabled, tag, source, ...row }) => row);
 }
 function versionContext(place, expected, actual) {
   return `${place.place}: expected ${expected.version}, found ${actual || 'unknown'}`;
@@ -168,7 +171,9 @@ function inspect(place, expected, { env, wave }, pins = true) {
     entries = installedEntries(place, env, wave);
     if (!entries.length) throw new Error('plugin not installed');
     if (place.kind === 'codex' && entries.some(row => row.enabled === false)) throw new Error('Codex plugin disabled');
+    if (place.kind === 'agy' && entries.some(row => row.enabled === false)) throw new Error('Antigravity plugin disabled');
     if (pins && place.kind === 'codex' && codexRef(place) !== expected.tag) throw new Error('Codex config ref differs');
+    if (pins && place.kind === 'agy' && entries.some(row => agyRef(row.installPath) !== expected.tag)) throw new Error('Antigravity install ref differs');
     if (pins && place.kind === 'claude') {
       const settings = readJson(path.join(place.place, 'settings.json')), known = readJson(path.join(place.place, 'plugins/known_marketplaces.json'));
       verifyClaudeMarketplace(settings, known, expected.tag, place.workbench);
@@ -265,7 +270,19 @@ function pinCodex(place, tag, env) {
   }
   run('codex', ['plugin', 'marketplace', 'add', 'darkdepot/mono', '--ref', tag], options);
 }
-function put(place, expected, env, original) {
+function pinAgy(place, expected, env, home) {
+  const resolvedHome = agyHomeFor(place, home);
+  const installedRow = agyEntries(place, env, resolvedHome).find(row => row.name === AGY_PLUGIN_NAME);
+  if (!installedRow || !path.isAbsolute(installedRow.path ?? ''))
+    throw new Error(`Antigravity plugin path unavailable at ${place.place}`);
+  if (resolvedLocation(installedRow.path) !== resolvedLocation(path.join(place.place, 'plugins', AGY_PLUGIN_NAME)))
+    throw new Error(`unexpected Antigravity install path: ${installedRow.path}`);
+  const metadataFile = path.join(installedRow.path, AGY_INSTALL_METADATA);
+  const metadata = { source: 'darkdepot/mono', tag: expected.tag, version: expected.version, revision: expected.sha, installedAt: new Date().toISOString() };
+  atomicJson(metadataFile, metadata);
+  if (canonical(readJson(metadataFile)) !== canonical(metadata)) throw new Error('Antigravity install metadata read-back differs');
+}
+function put(place, expected, env, original, repo, home) {
   if (place.kind === 'claude') {
     env = { ...env, CLAUDE_CONFIG_DIR: place.place };
     // Register clean profiles before the dual-file pin; registration never installs.
@@ -285,6 +302,17 @@ function put(place, expected, env, original) {
       if (split) select(expected.project.tag);
       run('claude', ['plugin', 'update', plugin, '--scope', 'project'], { env, cwd: place.workbenchProject });
       if (split) select(expected.tag);
+    }
+  } else if (place.kind === 'agy') {
+    const stage = stageRelease(repo, expected.sha, env);
+    try {
+      const resolvedHome = agyHomeFor(place, home);
+      const bin = findAgyBinary(env, resolvedHome);
+      if (!bin) throw Object.assign(new Error(`Antigravity CLI (agy) not found for ${place.place}`), { code: 'ENOENT' });
+      run(bin, ['plugin', 'install', stage], { env: agyEnv(place, env, resolvedHome) });
+      pinAgy(place, expected, env, resolvedHome);
+    } finally {
+      fs.rmSync(stage, { recursive: true, force: true });
     }
   } else {
     pinCodex(place, expected.tag, env);
@@ -325,6 +353,62 @@ function fresh(place, verified, env, cwd, home, desired) {
       throw new Error(`fresh session did not load mono:ship from the verified folder at ${place.place}`);
     return;
   }
+  if (place.kind === 'agy') {
+    const resolvedHome = agyHomeFor(place, home);
+    const bin = findAgyBinary(env, resolvedHome);
+    if (!bin) throw Object.assign(new Error(`Antigravity CLI (agy) not found for ${place.place}`), { code: 'ENOENT' });
+    const prompt = 'Find the installed Mono ship skill in your available skills list in this fresh session. Do not invoke it, do not read files, and do not use tools. Return only JSON {"skill":"ship","path":"absolute path to its SKILL.md"}. If unavailable return {"skill":null,"path":null}.';
+    const schema = JSON.stringify({
+      type: 'object',
+      properties: {
+        skill: { type: ['string', 'null'] },
+        path: { type: ['string', 'null'] },
+      },
+      required: ['skill', 'path'],
+    });
+    const expectedVersion = desired?.version ?? verified.expected ?? 'unknown';
+    const expectedSha = desired?.sha ?? 'unknown';
+    try {
+      run(bin, ['login', '--status'], { cwd, env: agyEnv(place, env, resolvedHome), timeout: 30_000 });
+    } catch (error) {
+      throw new Error(`Antigravity CLI (agy) is not signed in at ${place.place} (expected ${expectedVersion}@${expectedSha}); run 'agy login' before installing: ${error.stderr?.trim() || error.message}`);
+    }
+    const raw = run(bin, ['-p', prompt, '--no-server', '--output-format', 'json', '--json-schema', schema], {
+      cwd, env: agyEnv(place, env, resolvedHome), timeout: FRESH_TIMEOUT,
+    }).trim();
+    const envelope = JSON.parse(raw);
+    if (envelope.status && envelope.status !== 'SUCCESS') {
+      throw new Error(`fresh session failed at ${place.place} (expected ${expectedVersion}@${expectedSha}): ${envelope.error || envelope.status}`);
+    }
+    const parsed = envelope.structured_output ?? (typeof envelope.response === 'string' ? JSON.parse(envelope.response) : null);
+    const loadedPath = parsed?.path ?? null;
+    const loadedSkill = parsed?.skill ?? null;
+    const expectedFolder = verified.folders[0];
+    const expectedSkillPath = expectedFolder ? path.join(expectedFolder, 'skills/ship/SKILL.md') : null;
+    const validSkill = loadedSkill === 'ship' || loadedSkill === 'mono:ship';
+    const pathMatches = Boolean(expectedSkillPath && path.isAbsolute(loadedPath ?? '') &&
+      resolvedLocation(loadedPath) === resolvedLocation(expectedSkillPath));
+    const loadedFolder = path.isAbsolute(loadedPath ?? '') && loadedPath.endsWith(`${path.sep}skills${path.sep}ship${path.sep}SKILL.md`)
+      ? path.dirname(path.dirname(path.dirname(loadedPath))) : null;
+    const readObserved = folder => {
+      if (!folder || !fs.existsSync(folder)) return { version: null, sha: null };
+      let version = null;
+      try { version = fs.readFileSync(path.join(folder, 'VERSION'), 'utf8').trim() || null; } catch { /* absent */ }
+      return { version, sha: agyProof(folder, env, false).gitCommitSha };
+    };
+    const observed = readObserved(pathMatches ? expectedFolder : loadedFolder);
+    const observedVersion = parsed?.version ?? observed.version ?? 'unknown';
+    const observedSha = parsed?.commit ?? observed.sha ?? 'unknown';
+    if (!validSkill || !pathMatches || !expectedSkillPath || !fs.statSync(expectedSkillPath, { throwIfNoEntry: false })?.isFile() ||
+        (desired && (observedVersion !== desired.version || observedSha !== desired.sha))) {
+      throw new Error(
+        `fresh session version/path mismatch at ${place.place}: expected ${expectedVersion}@${expectedSha} (${expectedSkillPath}), ` +
+        `found ${observedVersion}@${observedSha} (${loadedPath ?? 'null'})`,
+      );
+    }
+    if (desired) verifyTree(expectedFolder, desired, 'agy');
+    return;
+  }
   const prompt = 'Find the installed mono:ship skill in this fresh session. Do not invoke it or change files. Return only JSON {"skill":"mono:ship","path":"absolute path to its SKILL.md"}. If unavailable return {"skill":null,"path":null}.';
   const rows = run('codex', ['exec', '--json', '--sandbox', 'read-only', '--skip-git-repo-check', '--cd', cwd, prompt], { cwd, env: { ...env, CODEX_HOME: place.place }, timeout: FRESH_TIMEOUT })
     .trim().split('\n').map(line => JSON.parse(line));
@@ -342,7 +426,7 @@ export function cwdOf(pid) {
 }
 export function processPlaces(host) {
   return host.processes().flatMap(row => {
-    const command = /(?:^|[\s/])(claude|codex)(?:\.(?:js|mjs))?(?:\s|$)/.exec(row.command)?.[1];
+    const command = /(?:^|[\s/])(claude|codex|agy)(?:\.(?:js|mjs))?(?:\s|$)/.exec(row.command)?.[1];
     if (!command || row.state?.startsWith('Z')) return [];
     let cwd = null;
     try {
@@ -448,7 +532,7 @@ export async function installPack(input, overrides = {}) {
       return rows;
     } catch (error) { throw Object.assign(error, { waiting: true }); }
   };
-  const result = { code: 1, outcome: 'stopped', places: [], holders: [], restart: [], localCopies: [] };
+  const result = { code: 1, outcome: 'stopped', places: [], skipped: [], holders: [], restart: [], localCopies: [] };
   let saved, snapshot, baseline, places = [], expected, paused = false, root, progressFile, progress;
   const releases = new Map();
   const target = tag => { if (!releases.has(tag)) releases.set(tag, release(options.repo, tag, options.env)); return releases.get(tag); };
@@ -530,12 +614,18 @@ export async function installPack(input, overrides = {}) {
       const discovered = wb?.dirs ?? [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles];
       places = [...new Map(discovered.map(place => [resolvedLocation(path.resolve(place)), { kind: 'claude', place: path.resolve(place) }])).values()];
       places.push({ kind: 'codex', place: path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex')) });
-      if (places.some(place => resolvedLocation(place.place) === resolvedLocation(places.at(-1).place) && place.kind !== places.at(-1).kind)) throw new Error('Claude and Codex places must be separate directories');
+      if (places.some(place => resolvedLocation(place.place) === resolvedLocation(places.at(-1).place) && place.kind !== places.at(-1).kind)) throw new Error('Claude, Codex and Antigravity places must be separate directories');
       const activeCodex = places.at(-1).place;
+      const agyBin = findAgyBinary(options.env, options.home);
+      const activeAgy = wb ? profilePath(agyPlaceDir(options.home)) : agyPlaceDir(options.home);
+      if (agyBin) {
+        places.push({ kind: 'agy', place: activeAgy });
+        if (places.some(place => resolvedLocation(place.place) === resolvedLocation(activeAgy) && place.kind !== 'agy')) throw new Error('Claude, Codex and Antigravity places must be separate directories');
+      }
       const remembered = [...history.flatMap(record => record.places), ...(baseline?.places ?? [])];
       for (const prior of remembered) {
         const current = places.find(place => resolvedLocation(place.place) === resolvedLocation(prior.place));
-        if (current && current.kind !== prior.kind) throw new Error('Claude and Codex places must be separate directories');
+        if (current && current.kind !== prior.kind) throw new Error('Claude, Codex and Antigravity places must be separate directories');
         if (current) current.place = prior.place;
         if (!current) places.push({ kind: prior.kind, place: prior.place });
       }
@@ -546,6 +636,9 @@ export async function installPack(input, overrides = {}) {
       const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].filter(dir => !required.includes(dir)).concat(exclude))];
       result.removedPlaces = removed;
       places = places.filter(place => !removed.includes(place.place));
+      if (!agyBin && !places.some(place => place.kind === 'agy') && !removed.includes(activeAgy)) {
+        result.skipped.push({ kind: 'agy', place: activeAgy, reason: 'Antigravity CLI (agy) not found; skipping Antigravity place' });
+      }
       if (wb) {
         const rememberedProfiles = places.filter(p => p.kind === 'claude' && !wb.dirs.includes(p.place));
         if (rememberedProfiles.length) {
@@ -597,6 +690,7 @@ export async function installPack(input, overrides = {}) {
       const folders = [...new Set(before.flatMap(place => {
         const savedPlace = (progress.workbench?.places ?? baseline?.places)?.find(row => row.place === place.place);
         const prior = savedPlace?.previous;
+        if (place.kind === 'agy') return [...place.entries.map(row => row.installPath), ...(prior?.folders ?? []), path.join(place.place, 'plugins', AGY_PLUGIN_NAME)];
         const cache = path.join(place.place, 'plugins/cache/mono-marketplace/mono');
         const project = place.workbenchProject ? claudeEntries(place).filter(row => row.projectPath === place.workbenchProject) : [];
         return [...place.entries.map(row => row.installPath), ...project.map(row => row.installPath), savedPlace?.project?.folder, ...(prior?.folders ?? []), ...(prior ? [path.join(cache, prior.version)] : []),
@@ -616,11 +710,14 @@ export async function installPack(input, overrides = {}) {
           result.holders.push(...found.unknown.map(row => ({ ...row, issue: row.key, state: 'unknown' })));
         }
         const sessions = processPlaces(host), codexFolders = before.filter(place => place.kind === 'codex').flatMap(place => place.entries.map(row => row.installPath));
+        const agyFolders = before.filter(place => place.kind === 'agy').flatMap(place => place.entries.map(row => row.installPath));
         if (wb) result.holders.push(...sessions.filter(row => row.command === 'claude' &&
           folders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder)))
           .map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'live' })));
         result.holders.push(...sessions.filter(row => codexFolders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder))).map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'live' })));
         if (before.some(place => place.kind === 'codex')) result.holders.push(...sessions.filter(row => row.command === 'codex' && !codexFolders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder))).map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'unknown', reason: 'live Codex session may use the installed cache' })));
+        result.holders.push(...sessions.filter(row => agyFolders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder))).map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'live' })));
+        if (before.some(place => place.kind === 'agy')) result.holders.push(...sessions.filter(row => row.command === 'agy' && !agyFolders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder))).map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'unknown', reason: 'live Antigravity session may use the installed plugin' })));
         result.restart = sessions.map(({ argv, ...row }) => row);
         result.holders = [...new Map(result.holders.map(row => [canonical(row), row])).values()];
       }
@@ -700,7 +797,7 @@ export async function installPack(input, overrides = {}) {
             // Only a previously verified Workbench cache can recover a lost proof.
             // A fallback Git HEAD is not a recorded Codex revision.
             const known = progress.places?.find(p => p.verified === true && p.place === place.place && p.actual === prior.version);
-            if (!wb || place.kind !== 'codex' || !Array.isArray(known?.folders) ||
+            if (!wb || !['codex', 'agy'].includes(place.kind) || !Array.isArray(known?.folders) ||
                 place.entries.some(row => !known.folders.includes(row.installPath)) ||
                 prior.sha !== expected.sha || place.entries.some(row => row.revision !== null))
               throw new Error(`previous commit differs from release tag: found ${place.entries.map(row => row.gitCommitSha).join(',')}, expected ${prior.sha}`);
@@ -740,10 +837,11 @@ export async function installPack(input, overrides = {}) {
         if (canonical(readJson(file)) !== canonical(extension)) throw new Error('place recovery read-back differs');
         baseline = installRecord(baselineFile);
       }
+      const activeAgyPlace = places.find(place => place.kind === 'agy' && place.place === activeAgy)?.place ?? null;
       if (wb && (!progress.workbench || progress.outcome)) {
-        progress.workbench = { ...beginWorkbench(wb, before.map(previousState)), rolesOnly, codex: activeCodex };
+        progress.workbench = { ...beginWorkbench(wb, before.map(previousState)), rolesOnly, codex: activeCodex, ...(activeAgyPlace ? { agy: activeAgyPlace } : {}) };
       }
-      if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex))
+      if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex || (progress.workbench.agy ?? null) !== activeAgyPlace))
         throw new Error('Workbench: resume the installation with the original product settings');
       const recovery = progress.workbench?.places ?? baseline.places;
       const rollbackRelease = place => {
@@ -768,7 +866,7 @@ export async function installPack(input, overrides = {}) {
       const apply = (place, desired, firstReplacement) => {
         if (rolesOnly) throw new Error('Workbench: plugin changed during role preparation');
         const { verified: pinOnly, actual } = inspect(place, desired, options, false);
-        if (firstReplacement && place.kind === 'codex') {
+        if (firstReplacement && (place.kind === 'codex' || place.kind === 'agy')) {
           // Earlier profiles may have taken time. A changed proof stops
           // before either installation or rollback can overwrite this copy.
           try { previousState({ ...place, entries: installedEntries(place, options.env, options.wave) }); }
@@ -782,16 +880,17 @@ export async function installPack(input, overrides = {}) {
             refreshHolders();
             if (result.holders.some(row => row.state !== 'dead')) throw Object.assign(new Error('holders appeared before replacement'), { waiting: true });
             if (progress.phase === 'rollback' && options.breaking) quiescence();
-            put(place, desired, options.env, original);
+            put(place, desired, options.env, original, options.repo, options.home);
           }
           else if (place.kind === 'claude') {
             const env = { ...options.env, CLAUDE_CONFIG_DIR: place.place };
             pinClaude(place, desired.tag, env, original);
             run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
-          } else pinCodex(place, desired.tag, options.env);
+          } else if (place.kind === 'agy') pinAgy(place, desired, options.env, options.home);
+          else pinCodex(place, desired.tag, options.env);
         }
         catch (error) {
-          const failure = place.kind === 'codex' && !error.waiting
+          const failure = (place.kind === 'codex' || place.kind === 'agy') && !error.waiting
             ? new Error(`${versionContext(place, desired, actual)}: ${error.message}`, { cause: error }) : error;
           intent.error = failure.message; persist(); throw failure;
         }
@@ -830,11 +929,16 @@ export async function installPack(input, overrides = {}) {
         if (errors.length) throw new Error(errors.join('; '));
         const failed = result.places.find(place => !place.verified && place.expected !== null);
         if (failed) throw new Error('final all-place verification differs: ' + failed.error);
-        // A Workbench pointer must select exactly one active Codex cache, as in checkReady.
+        // A Workbench pointer must select exactly one active Codex (and Antigravity, if present) copy, as in checkReady.
         if (wb && !rollback && expected.tree.has('scripts/workbench-install.mjs')) {
           const active = result.places.find(place => place.place === activeCodex);
           if (active.folders.length !== 1)
             throw new Error(`${versionContext(active, expected, active.actual)}: expected one active Codex copy`);
+          if (activeAgyPlace) {
+            const activeAgyResult = result.places.find(place => place.kind === 'agy' && place.place === activeAgyPlace);
+            if (!activeAgyResult || activeAgyResult.folders.length !== 1)
+              throw new Error(`${versionContext(activeAgyResult ?? { place: activeAgyPlace }, expected, activeAgyResult?.actual)}: expected one active Antigravity copy`);
+          }
         }
         const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fresh-'));
         try { for (const place of result.places) if (place.verified) fresh(place, place, options.env, cwd, options.home, plan.find(row => row.place.place === place.place)?.desired); }
@@ -858,7 +962,7 @@ export async function installPack(input, overrides = {}) {
                 throw new Error('Workbench: product changed during installation');
               // Neither the saved rollback plan nor a pre-drain snapshot
               // proves the copies that we are about to replace.
-              for (const place of current) if (place.kind === 'codex') previousState(place);
+              for (const place of current) if (place.kind === 'codex' || place.kind === 'agy') previousState(place);
               admitted = true;
               // Synchronous replacements hold Deploy's QA and settings locks
               // until the final place has been verified.
@@ -974,14 +1078,14 @@ async function isolated(argv) {
     const forward = signal => { if (Number.isSafeInteger(child.pid) && child.pid > 0) { try { process.kill(-child.pid, signal); } catch { /* child already stopped */ } } };
     const interrupt = () => forward('SIGINT'), terminate = () => forward('SIGTERM');
     process.on('SIGINT', interrupt); process.on('SIGTERM', terminate);
-    child.on('error', error => resolve({ code: 1, outcome: 'stopped', reason: error.message, places: [], holders: [], restart: [], localCopies: [] }));
+    child.on('error', error => resolve({ code: 1, outcome: 'stopped', reason: error.message, places: [], skipped: [], holders: [], restart: [], localCopies: [] }));
     child.on('close', (code, signal) => {
       process.off('SIGINT', interrupt); process.off('SIGTERM', terminate);
       try {
         const result = JSON.parse(output);
         if (signal || code !== result.code) throw new Error('incomplete installer result');
         resolve(result);
-      } catch { resolve({ code: 1, outcome: 'stopped', reason: `installer interrupted (${signal ?? code}); rerun to recover its recorded pause`, places: [], holders: [], restart: [], localCopies: [] }); }
+      } catch { resolve({ code: 1, outcome: 'stopped', reason: `installer interrupted (${signal ?? code}); rerun to recover its recorded pause`, places: [], skipped: [], holders: [], restart: [], localCopies: [] }); }
     });
   });
 }
@@ -1011,5 +1115,5 @@ if (isMain(import.meta.url) && !process.argv.includes('--help') && Number(proces
       }
       const result = await installPack(options); console.log(JSON.stringify(result)); process.exitCode = result.code;
     }
-  } catch (error) { console.log(JSON.stringify({ code: 1, outcome: 'stopped', reason: error.message, places: [], holders: [], restart: [], localCopies: [] })); process.exitCode = 1; }
+  } catch (error) { console.log(JSON.stringify({ code: 1, outcome: 'stopped', reason: error.message, places: [], skipped: [], holders: [], restart: [], localCopies: [] })); process.exitCode = 1; }
 }

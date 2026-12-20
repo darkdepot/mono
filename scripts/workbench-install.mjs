@@ -6,7 +6,7 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { atomicJson, canonical, durableDirectory, isMain, readJson, syncDir } from './runtime.mjs';
-import { codexProof, codexRef, codexEntries, verifyClaudeMarketplace } from './pack-catalog.mjs';
+import { codexProof, codexRef, codexEntries, verifyClaudeMarketplace, AGY_PLUGIN_NAME, agyPlaceDir, agyProof, agyRef, agyEntries } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
@@ -189,6 +189,12 @@ export function checkInstallPaths(location, expected, places = []) {
     requireState(legacy.every(dir => location.dirs.includes(dir)), 'для прежнего выпуска нужны оба прежних профиля');
   }
   for (const { kind, place: dir } of places) {
+    if (kind === 'agy') {
+      directory(dir);
+      contents(path.join(dir, 'config.json'));
+      directory(path.join(dir, 'plugins', AGY_PLUGIN_NAME));
+      continue;
+    }
     if (kind === 'codex') contents(path.join(dir, 'config.toml'));
     else checkClaudePaths(dir);
     const cache = path.join(dir, 'plugins/cache/mono-marketplace/mono');
@@ -503,6 +509,11 @@ export function verifyRestoredWorkbench(location, journal, places, target, progr
   const codex = places.find(p => p.kind === 'codex' && p.place === journal.codex);
   requireState(codex?.verified && codex.actual === ready.version && codex.folders.length === 1,
     `${journal.codex}: не восстановлена единственная копия Codex, ожидалась ${ready.version}, найдена ${codex?.actual || 'неизвестная версия'}`);
+  if (journal.agy) {
+    const agy = places.find(p => p.kind === 'agy' && p.place === journal.agy);
+    requireState(agy?.verified && agy.actual === ready.version && agy.folders.length === 1,
+      `${journal.agy}: не восстановлена единственная копия Antigravity, ожидалась ${ready.version}, найдена ${agy?.actual || 'неизвестная версия'}`);
+  }
   checkWorkbenchProfiles(ready, location.home, expected.sha, places);
   const release = checkCaches(ready, expected, true);
   const rebuilt = build(location, places, ready.version, expected, ready);
@@ -567,10 +578,23 @@ function checkReady(location, release, cwd) {
   const codex = progress.places.find(p => p.kind === 'codex' && p.place === progress.workbench.codex);
   requireState(codex?.verified && codex.actual === version && codex.folders.length === 1,
     `нет подтверждения Codex в ${progress.workbench.codex}, ожидалась версия ${version}, найдена ${codex?.actual ?? 'неизвестна'}`);
+  const agy = progress.workbench.agy
+    ? progress.places.find(p => p.kind === 'agy' && p.place === progress.workbench.agy) : null;
+  if (progress.workbench.agy) {
+    requireState(agy?.verified && agy.actual === version && agy.folders.length === 1,
+      `нет подтверждения Antigravity в ${progress.workbench.agy}, ожидалась версия ${version}, найдена ${agy?.actual ?? 'неизвестна'}`);
+  }
   if (release) {
     const active = path.resolve(process.env.CODEX_HOME || path.join(home, '.codex'));
     requireState(codex.place === active,
       `другая активная установка Codex в ${active}, ожидалась версия ${version} в ${codex.place}, найденная версия неизвестна`);
+    if (agy) {
+      const activeAgy = agyPlaceDir(home);
+      const sameAgy = agy.place === activeAgy ||
+        (fs.existsSync(activeAgy) && fs.existsSync(agy.place) && fs.realpathSync(agy.place) === fs.realpathSync(activeAgy));
+      requireState(sameAgy,
+        `другая активная установка Antigravity в ${activeAgy}, ожидалась версия ${version} в ${agy.place}, найденная версия неизвестна`);
+    }
     // A remembered home can still contain the old cache after it switches source.
     for (const place of progress.places.filter(p => p.kind === 'codex')) {
       let found = 'неизвестна';
@@ -583,6 +607,19 @@ function checkReady(location, release, cwd) {
           throw new Error('не совпадают версия, папка или источник');
       } catch (error) {
         requireState(false, `не подтверждена регистрация Codex в ${place.place}, ожидалась версия ${version}, найдена ${found}. ${error.message}`);
+      }
+    }
+    for (const place of progress.places.filter(p => p.kind === 'agy')) {
+      let found = 'неизвестна';
+      try {
+        const entries = agyEntries(place, process.env, home).filter(row => row.name === AGY_PLUGIN_NAME);
+        found = entries.map(row => row.version).join(', ') || found;
+        if (!entries.length || entries.some(row => row.enabled === false || row.version !== version) ||
+            canonical(entries.map(row => row.path).sort()) !== canonical([...place.folders].sort()) ||
+            entries.some(row => agyRef(row.path) !== 'v' + version))
+          throw new Error('не совпадают версия, папка или источник');
+      } catch (error) {
+        requireState(false, `не подтверждена регистрация Antigravity в ${place.place}, ожидалась версия ${version}, найдена ${found}. ${error.message}`);
       }
     }
   }
@@ -601,9 +638,17 @@ function checkReady(location, release, cwd) {
           { verified: !release && released.stamps?.[folder] });
         if (place.kind === 'codex' && codexProof(folder, process.env, progress.wave).gitCommitSha !== sha)
           throw new Error('не подтверждён коммит Codex');
+        if (place.kind === 'agy') {
+          const proof = agyProof(folder, process.env, progress.wave);
+          if (proof.gitCommitSha !== sha)
+            throw new Error(`не подтверждён коммит Antigravity: ожидался ${sha}, найден ${proof.gitCommitSha ?? 'неизвестен'}`);
+        }
       } catch (error) {
-        if (place.kind !== 'codex') throw error;
-        requireState(false, `Codex в ${place.place}, ожидалась версия ${version}, найдена ${place.actual}. ${error.message}`);
+        if (place.kind === 'codex')
+          requireState(false, `Codex в ${place.place}, ожидалась версия ${version}, найдена ${place.actual}. ${error.message}`);
+        if (place.kind === 'agy')
+          requireState(false, `Antigravity в ${place.place}, ожидалась версия ${version}, найдена ${place.actual}. ${error.message}`);
+        throw error;
       }
     }
   }

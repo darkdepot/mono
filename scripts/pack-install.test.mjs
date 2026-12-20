@@ -19,6 +19,29 @@ import { fixtureReport, writeFixtureVideo, writeQaFixtureInputs } from './fixtur
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+function pathWithoutAgy(bin) {
+  const kept = [], omitted = [];
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, 'agy');
+    let hasAgy = false;
+    try { fs.accessSync(candidate, fs.constants.X_OK); hasAgy = fs.statSync(candidate).isFile(); } catch { /* absent */ }
+    if (hasAgy) omitted.push(dir); else kept.push(dir);
+  }
+  for (const tool of [path.basename(process.execPath), 'git', 'tar', 'sh', 'bash', 'lsof', 'python3']) {
+    const existsInKept = kept.some(dir => {
+      try { fs.accessSync(path.join(dir, tool), fs.constants.X_OK); return fs.statSync(path.join(dir, tool)).isFile(); } catch { return false; }
+    });
+    if (existsInKept || fs.existsSync(path.join(bin, tool))) continue;
+    for (const dir of omitted) {
+      const source = path.join(dir, tool);
+      try {
+        fs.accessSync(source, fs.constants.X_OK);
+        if (fs.statSync(source).isFile()) { fs.symlinkSync(source, path.join(bin, tool)); break; }
+      } catch { /* absent */ }
+    }
+  }
+  return [bin, ...kept].join(path.delimiter);
+}
 function fixture(t, { qaPublication = false, tagInstaller = false } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pack-install-'));
   t.after(() => {
@@ -32,7 +55,7 @@ function fixture(t, { qaPublication = false, tagInstaller = false } = {}) {
   const home = path.join(tmp, 'home'), repo = path.join(tmp, 'repo'), root = path.join(tmp, 'products/mono'), bin = path.join(tmp, 'bin');
   for (const dir of [home, repo, root, bin]) fs.mkdirSync(dir, { recursive: true });
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  const env = { ...clean, ...fixtureGitEnv, HOME: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: path.join(home, '.codex'), PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+  const env = { ...clean, ...fixtureGitEnv, HOME: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: path.join(home, '.codex'), PATH: pathWithoutAgy(bin),
     PACK_FIXTURE: tmp, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
   const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git('init', '-q');
@@ -3183,4 +3206,303 @@ test('0751 depot+Codex only: later run without --remove-place adds ~/.claude to 
   assert.ok(fresh.includes(f.profiles[0]), 'the fresh check now runs for ~/.claude');
   const proof = releaseCheck(f, later, '1.3.0');
   assert.equal(proof.status, 0, proof.stderr);
+});
+
+function addFakeAgy(f, { tag = null } = {}) {
+  const agyPlace = path.join(f.home, '.gemini/config');
+  const script = `#!${process.execPath}
+const fs = require('fs'), path = require('path');
+const tmp = process.env.PACK_FIXTURE, args = process.argv.slice(2);
+const read = p => JSON.parse(fs.readFileSync(p, 'utf8'));
+const write = (p, v) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, JSON.stringify(v, null, 2) + '\\n'); };
+const profile = path.join(process.env.HOME, '.gemini/config');
+const dest = path.join(profile, 'plugins/mono');
+const fault = read(path.join(tmp, 'fault.json'));
+fs.appendFileSync(path.join(tmp, 'calls.jsonl'), JSON.stringify({ tool: 'agy', args, profile }) + '\\n');
+if (args[0] === 'login' && args[1] === '--status') {
+  if (fault.agyLoggedOut) { console.error("Error: not signed in; run 'agy login' to sign in"); process.exit(1); }
+  console.log('Signed in as fixture@example.invalid (Google OAuth).');
+  process.exit(0);
+}
+if (args[0] === '-p') {
+  if (!args.includes('--no-server') || args[args.indexOf('--output-format') + 1] !== 'json') process.exit(21);
+  if (fault.agyFreshError) {
+    console.log(JSON.stringify({ conversation_id: 'fixture-agy', status: 'ERROR', error: 'fixture agy session failed' }));
+    process.exit(0);
+  }
+  const installedVersion = fs.existsSync(path.join(dest, 'VERSION')) ? fs.readFileSync(path.join(dest, 'VERSION'), 'utf8').trim() : null;
+  const trigger = !fault.agyFreshVersion || installedVersion === fault.agyFreshVersion;
+  let structured = { skill: 'ship', path: path.join(dest, 'skills/ship/SKILL.md') };
+  if (trigger && fault.agyFreshUnavailable) structured = { skill: null, path: null };
+  else if (trigger && fault.agyFreshPath) structured = { skill: 'ship', path: fault.agyFreshPath };
+  console.log(JSON.stringify({ conversation_id: 'fixture-agy', status: 'SUCCESS', response: JSON.stringify(structured) + '\\n', structured_output: structured }));
+  process.exit(0);
+}
+if (args[0] !== 'plugin') process.exit(11);
+if (args[1] === 'list') {
+  const listFault = process.env.PACK_AGY_LIST_FAULT;
+  if (listFault === 'invalid-json') { console.log('{'); process.exit(0); }
+  if (listFault === 'refused') { console.error('fixture agy refusal'); process.exit(19); }
+  const manifestPath = path.join(dest, 'plugin.json');
+  const list = [];
+  if (fs.existsSync(manifestPath)) {
+    const manifest = read(manifestPath);
+    const configPath = path.join(profile, 'config.json');
+    const cfg = fs.existsSync(configPath) ? read(configPath) : {};
+    const enabled = fault.agyDisabled ? false : cfg.plugins?.mono?.enabled !== false;
+    list.push({ name: manifest.name || 'mono', enabled, version: manifest.version, source: 'claude-code', path: dest, skills: ['ship'], agents: ['code-scout', 'linear-scout', 'web-scout'] });
+    if (fault.extraAgy) list.push({ ...list[0], path: fault.extraAgy });
+  }
+  console.log(JSON.stringify(list));
+  process.exit(0);
+}
+if (args[1] === 'install') {
+  const stage = args[2];
+  const version = fs.readFileSync(path.join(stage, 'VERSION'), 'utf8').trim();
+  if (fault.agyReplace && version === (fault.agyReplaceVersion || '1.1.0')) process.exit(17);
+  fs.rmSync(dest, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.cpSync(stage, dest, { recursive: true, verbatimSymlinks: true });
+  write(path.join(dest, 'plugin.json'), { name: 'mono', version: fault.agyWrongVersion && version === '1.1.0' ? '1.0.0' : version, description: 'Mono', skills: ['./skills'] });
+  if (fault.agyTree && version === '1.1.0') fs.writeFileSync(path.join(dest, 'VERSION'), 'broken\\n');
+  console.log('Installed to ' + dest);
+  process.exit(0);
+}
+if (args[1] === 'uninstall') {
+  fs.rmSync(dest, { recursive: true, force: true });
+  process.exit(0);
+}
+process.exit(12);
+`;
+  fs.writeFileSync(path.join(f.bin, 'agy'), script);
+  fs.chmodSync(path.join(f.bin, 'agy'), 0o755);
+  if (tag) {
+    const prior = f.releases[tag], dest = path.join(agyPlace, 'plugins/mono');
+    fs.rmSync(dest, { recursive: true, force: true });
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.cpSync(prior.folder, dest, { recursive: true, verbatimSymlinks: true });
+    atomicJson(path.join(dest, 'plugin.json'), { name: 'mono', version: prior.version, description: 'Mono', skills: ['./skills'] });
+    atomicJson(path.join(dest, '.mono-agy-install.json'), { source: 'darkdepot/mono', tag, version: prior.version, revision: prior.sha, installedAt: '2026-12-01T00:00:00.000Z' });
+  }
+  return agyPlace;
+}
+
+test('Antigravity: machine without agy skips Antigravity cleanly with a clear message', async t => {
+  const f = fixture(t);
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', JSON.stringify(result));
+  assert.equal(result.code, 0);
+  assert.equal(result.places.length, 3);
+  assert.ok(!result.places.some(p => p.kind === 'agy'));
+  assert.equal(result.skipped.length, 1);
+  assert.equal(result.skipped[0].kind, 'agy');
+  assert.equal(result.skipped[0].place, path.join(f.home, '.gemini/config'));
+  assert.match(result.skipped[0].reason, /Antigravity CLI \(agy\) not found/i);
+});
+
+test('Antigravity: clean install into temp place, update to newer tag, and fresh-session check pass', async t => {
+  const f = fixture(t);
+  const agyPlace = addFakeAgy(f);
+  const first = await f.run({ tag: 'v1.0.0' });
+  assert.equal(first.outcome, 'installed', JSON.stringify(first));
+  assert.deepEqual(first.skipped, []);
+  assert.equal(first.places.length, 4);
+  const agyFirst = first.places.find(p => p.kind === 'agy');
+  assert.equal(agyFirst.place, agyPlace);
+  assert.equal(agyFirst.actual, '1.0.0');
+  assert.equal(agyFirst.verified, true);
+  assert.deepEqual(agyFirst.folders, [path.join(agyPlace, 'plugins/mono')]);
+  const meta1 = read(path.join(agyPlace, 'plugins/mono/.mono-agy-install.json'));
+  assert.equal(meta1.tag, 'v1.0.0');
+  assert.equal(meta1.revision, f.releases['v1.0.0'].sha);
+  assert.equal(f.calls().filter(c => c.tool === 'agy' && c.args[0] === '-p').length, 1);
+
+  // Update to v1.1.0 and verify old files are replaced cleanly and fresh session passes.
+  const offset = f.calls().length;
+  const second = await f.run({ tag: 'v1.1.0' });
+  assert.equal(second.outcome, 'installed', JSON.stringify(second));
+  const agySecond = second.places.find(p => p.kind === 'agy');
+  assert.equal(agySecond.actual, '1.1.0');
+  assert.equal(agySecond.verified, true);
+  const meta2 = read(path.join(agyPlace, 'plugins/mono/.mono-agy-install.json'));
+  assert.equal(meta2.tag, 'v1.1.0');
+  assert.equal(meta2.revision, f.releases['v1.1.0'].sha);
+  assert.equal(fs.readFileSync(path.join(agyPlace, 'plugins/mono/VERSION'), 'utf8').trim(), '1.1.0');
+  assert.equal(f.calls().slice(offset).filter(c => c.tool === 'agy' && c.args[0] === '-p').length, 1);
+  assert.equal(f.calls().slice(offset).filter(c => c.tool === 'agy' && c.args[1] === 'install').length, 1);
+});
+
+test('Antigravity: rollback restores previous tag across Claude, Codex and Antigravity on tree or watcher failure', async t => {
+  for (const mode of ['agyTree', 'watcher']) await t.test(mode, async t => {
+    const f = fixture(t);
+    const agyPlace = addFakeAgy(f, { tag: 'v1.0.0' });
+    if (mode === 'agyTree') f.fault({ agyTree: true });
+    else f.host.restartWatcher = async (_folder, _options, desired) => { if (desired.version === '1.1.0') throw new Error('watcher boom'); };
+    const result = await f.run({ tag: 'v1.1.0' });
+    assert.equal(result.outcome, 'rolled-back', JSON.stringify(result));
+    assert.equal(result.code, 1);
+    assert.equal(result.places.length, 4);
+    assert.ok(result.places.every(p => p.expected === '1.0.0' && p.actual === '1.0.0' && p.verified), JSON.stringify(result.places));
+    const meta = read(path.join(agyPlace, 'plugins/mono/.mono-agy-install.json'));
+    assert.equal(meta.tag, 'v1.0.0');
+    assert.equal(meta.revision, f.releases['v1.0.0'].sha);
+    assert.equal(fs.readFileSync(path.join(agyPlace, 'plugins/mono/VERSION'), 'utf8').trim(), '1.0.0');
+    assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
+  });
+});
+
+test('Antigravity: fresh-session mismatch names place, both versions and both commits and rolls back', async t => {
+  const f = fixture(t);
+  const agyPlace = addFakeAgy(f, { tag: 'v1.0.0' });
+  const stale = path.join(f.tmp, 'stale-1.0.0');
+  fs.cpSync(f.releases['v1.0.0'].folder, stale, { recursive: true, verbatimSymlinks: true });
+  atomicJson(path.join(stale, '.mono-agy-install.json'), {
+    source: 'darkdepot/mono', tag: 'v1.0.0', version: '1.0.0', revision: f.releases['v1.0.0'].sha,
+  });
+  f.fault({ agyFreshVersion: '1.1.0', agyFreshPath: path.join(stale, 'skills/ship/SKILL.md') });
+  const result = await f.run({ tag: 'v1.1.0' });
+  assert.equal(result.outcome, 'rolled-back', JSON.stringify(result));
+  assert.ok(result.reason.includes(agyPlace), result.reason);
+  assert.ok(result.reason.includes('1.1.0'), result.reason);
+  assert.ok(result.reason.includes('1.0.0'), result.reason);
+  assert.ok(result.reason.includes(f.releases['v1.1.0'].sha), result.reason);
+  assert.ok(result.reason.includes(f.releases['v1.0.0'].sha), result.reason);
+  assert.ok(result.places.every(p => p.actual === '1.0.0' && p.verified));
+
+  // Unavailable skill in fresh session also rolls back naming place and expected version/commit.
+  f.fault({ agyFreshVersion: '1.1.0', agyFreshUnavailable: true });
+  const missing = await f.run({ tag: 'v1.1.0' });
+  assert.equal(missing.outcome, 'rolled-back', JSON.stringify(missing));
+  assert.ok(missing.reason.includes(agyPlace), missing.reason);
+  assert.ok(missing.reason.includes(`1.1.0@${f.releases['v1.1.0'].sha}`), missing.reason);
+  assert.ok(missing.places.every(p => p.actual === '1.0.0' && p.verified));
+
+  // Signed-out agy fails fast on login --status without ever launching agy -p.
+  const offset = f.calls().length;
+  f.fault({ agyLoggedOut: true });
+  const loggedOut = await f.run({ tag: 'v1.1.0' });
+  assert.equal(loggedOut.outcome, 'stopped', JSON.stringify(loggedOut));
+  assert.match(loggedOut.reason, /not signed in/);
+  assert.ok(!f.calls().slice(offset).some(c => c.tool === 'agy' && c.args[0] === '-p'), 'must not run agy -p when signed out');
+  f.fault({});
+});
+
+test('Antigravity: --remove-place excludes Antigravity untouched and retires a disappeared remembered place', async t => {
+  const f = fixture(t);
+  const agyPlace = addFakeAgy(f, { tag: 'v1.0.0' });
+  fs.writeFileSync(path.join(agyPlace, 'custom.json'), '{"keep":true}\n');
+  const before = snapshotTree(agyPlace);
+  const offset = f.calls().length;
+  const excluded = await f.run({ tag: 'v1.1.0', removePlaces: [agyPlace] });
+  assert.equal(excluded.outcome, 'installed', JSON.stringify(excluded));
+  assert.equal(excluded.places.length, 3);
+  assert.ok(!excluded.places.some(p => p.kind === 'agy'));
+  assert.deepEqual(excluded.removedPlaces, [agyPlace]);
+  assert.deepEqual(excluded.skipped, []);
+  assert.deepEqual(snapshotTree(agyPlace), before, 'excluded Antigravity place must stay byte-identical');
+  assert.deepEqual(f.calls().slice(offset).filter(c => c.tool === 'agy'), [], 'no agy CLI calls when excluded');
+
+  // Separate fixture: once installed and remembered, disappearing agy place stops until --remove-place.
+  const f2 = fixture(t);
+  const agy2 = addFakeAgy(f2, { tag: 'v1.0.0' });
+  assert.equal((await f2.run({ tag: 'v1.1.0' })).outcome, 'installed');
+  fs.rmSync(agy2, { recursive: true, force: true });
+  const stopped = await f2.run({ tag: 'v1.1.0' });
+  assert.equal(stopped.outcome, 'stopped', JSON.stringify(stopped));
+  assert.match(stopped.reason, /remembered place disappeared/);
+  const retired = await f2.run({ tag: 'v1.1.0', removePlaces: [agy2] });
+  assert.equal(retired.outcome, 'installed', JSON.stringify(retired));
+  assert.equal(retired.places.length, 3);
+});
+
+test('Antigravity: unproven pre-existing copy stops before overwrite and live agy session waits', async t => {
+  const f = fixture(t);
+  const agyPlace = addFakeAgy(f, { tag: 'v1.0.0' });
+  // Remove metadata to model a hand-copied plugin without commit proof.
+  fs.unlinkSync(path.join(agyPlace, 'plugins/mono/.mono-agy-install.json'));
+  const unproven = await f.run({ tag: 'v1.1.0' });
+  assert.equal(unproven.outcome, 'stopped', JSON.stringify(unproven));
+  assert.ok(unproven.reason.includes(agyPlace), unproven.reason);
+  assert.ok(unproven.reason.includes(f.releases['v1.0.0'].sha), unproven.reason);
+  assert.ok(!f.calls().some(c => c.tool === 'agy' && c.args[1] === 'install'));
+
+  // Restore valid proof, then simulate a live agy session holding the plugin.
+  atomicJson(path.join(agyPlace, 'plugins/mono/.mono-agy-install.json'), {
+    source: 'darkdepot/mono', tag: 'v1.0.0', version: '1.0.0', revision: f.releases['v1.0.0'].sha,
+  });
+  f.host.processes = () => [{ pid: 4321, command: '/Users/sasha/.local/bin/agy -p work', procStartEpoch: 200, state: 'S' }];
+  f.host.cwdOf = () => '/product';
+  const waiting = await installPack(f.options, f.host);
+  assert.equal(waiting.outcome, 'waiting', JSON.stringify(waiting));
+  assert.equal(waiting.code, 2);
+  assert.equal(waiting.holders[0].pid, 4321);
+  assert.deepEqual(waiting.restart, [{ pid: 4321, command: 'agy', cwd: '/product', startedAt: 200 }]);
+  assert.ok(!f.calls().some(c => c.tool === 'agy' && c.args[1] === 'install'));
+});
+
+test('Workbench + Deploy release check verifies Antigravity alongside Codex and supports --remove-place and rollback', async t => {
+  const f = workbenchFixture(t);
+  const agyPlace = addFakeAgy(f, { tag: 'v1.0.0' });
+  const installed = await f.run();
+  assert.equal(installed.outcome, 'installed', installed.reason ?? JSON.stringify(installed));
+  assert.equal(installed.places.length, 4);
+  const agy = installed.places.find(p => p.kind === 'agy');
+  assert.equal(agy.actual, '1.2.0');
+  assert.equal(agy.verified, true);
+  assert.equal(read(f.progress('1.2.0')).workbench.agy, agyPlace);
+  assert.equal(releaseCheck(f, installed).status, 0, releaseCheck(f, installed).stderr);
+
+  // Disabled registration fails releaseCheck naming the Antigravity place.
+  f.fault({ agyDisabled: true });
+  const disabled = releaseCheck(f, installed);
+  assert.notEqual(disabled.status, 0);
+  assert.ok(disabled.stderr.includes(agyPlace), disabled.stderr);
+  f.fault({});
+
+  // Tampered metadata commit fails releaseCheck naming place, versions and commits.
+  const metaFile = path.join(agy.folders[0], '.mono-agy-install.json');
+  const goodMeta = read(metaFile);
+  atomicJson(metaFile, { ...goodMeta, revision: '0'.repeat(40) });
+  const badCommit = releaseCheck(f, installed);
+  assert.notEqual(badCommit.status, 0);
+  assert.ok(badCommit.stderr.includes(agyPlace), badCommit.stderr);
+  assert.ok(badCommit.stderr.includes(f.releases['v1.2.0'].sha), badCommit.stderr);
+  assert.ok(badCommit.stderr.includes('0'.repeat(40)), badCommit.stderr);
+
+  // Proof replaced with directory fails tree check in releaseCheck.
+  fs.unlinkSync(metaFile);
+  fs.mkdirSync(metaFile);
+  const dirProof = releaseCheck(f, installed);
+  assert.notEqual(dirProof.status, 0);
+  assert.match(dirProof.stderr, /tree differs|invalid Antigravity/);
+  assert.ok(dirProof.stderr.includes(agyPlace), dirProof.stderr);
+  fs.rmSync(metaFile, { recursive: true });
+  atomicJson(metaFile, goodMeta);
+  assert.equal(releaseCheck(f, installed).status, 0);
+
+  // Upgrade to v1.3.0 with watcher failure rolls back Workbench and Antigravity to v1.2.0.
+  addRelease(f, '1.3.0');
+  const priorReady = fs.readFileSync(f.ready);
+  const origWatcher = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.3.0') throw new Error('stop after switch');
+    return origWatcher(...args);
+  };
+  const rolledBack = await f.run({ tag: 'v1.3.0' });
+  assert.equal(rolledBack.outcome, 'rolled-back', rolledBack.reason ?? JSON.stringify(rolledBack));
+  assert.deepEqual(fs.readFileSync(f.ready), priorReady);
+  assert.equal(read(metaFile).tag, 'v1.2.0');
+  f.host.restartWatcher = origWatcher;
+
+  // --remove-place excludes Antigravity cleanly in Workbench and passes releaseCheck.
+  const snapAgy = snapshotTree(agyPlace);
+  const offset = f.calls().length;
+  const withoutAgy = await f.run({ tag: 'v1.3.0', removePlaces: [agyPlace] });
+  assert.equal(withoutAgy.outcome, 'installed', withoutAgy.reason ?? JSON.stringify(withoutAgy));
+  assert.equal(withoutAgy.places.length, 3);
+  assert.ok(!withoutAgy.places.some(p => p.kind === 'agy'));
+  assert.deepEqual(snapshotTree(agyPlace), snapAgy);
+  assert.deepEqual(f.calls().slice(offset).filter(c => c.tool === 'agy'), []);
+  const checkWithoutAgy = releaseCheck(f, withoutAgy, '1.3.0');
+  assert.equal(checkWithoutAgy.status, 0, checkWithoutAgy.stderr);
 });

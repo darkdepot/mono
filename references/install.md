@@ -44,9 +44,11 @@ not. The plugin has the repository layout: `skills/`, `references/`, `templates/
 ## Plugin Updates
 
 The Mono session installs a merged, tagged release `v<VERSION>` in every place:
-each Claude Code profile and Codex. Follow this file in a verified checkout of
-the release tag. Use that checkout's installer for the first release with QA
-publication admission, including when updating from an older installed pack.
+each Claude Code profile, Codex, and Antigravity (`~/.gemini/config`, when `agy`
+is installed on the machine; skipped cleanly when `agy` is absent). Follow this
+file in a verified checkout of the release tag. Use that checkout's installer
+for the first release with QA publication admission, including when updating
+from an older installed pack.
 
 ### QA admission before updating
 
@@ -86,7 +88,7 @@ manual rollback, leave places already verified at the target tag untouched.
 On first install, admission may consult the legacy report and certificate
 pairs eligible at that moment. A launch record still requires confirmed
 publication. The installation records the permanent snapshot after the
-successful replacements (step 5 for a manual update).
+successful replacements (step 6 for a manual update).
 
 Folder condition, before any command: list the installed version folders each
 update will overwrite or delete, pause launches in the affected products and run
@@ -114,16 +116,28 @@ For manual plugin updates outside that path follow these steps.
 2. Codex: `codex plugin marketplace remove mono-marketplace`,
    `codex plugin marketplace add darkdepot/mono --ref v<VERSION>`, then
    `codex plugin add mono@mono-marketplace`.
-3. Compare each place's version cache with `git archive v<VERSION>`: every path,
+3. Antigravity (when `agy` is installed; shared by `agy` CLI and Antigravity App):
+   install into `~/.gemini/config/plugins/mono` with `agy plugin install` from a
+   staged `git archive v<VERSION>` directory (or `https://github.com/darkdepot/mono/tree/v<VERSION>`),
+   then verify `agy plugin list --json` reports `mono` enabled at `<VERSION>`.
+   Exclude this place with `--remove-place "$HOME/.gemini/config"`; if an
+   earlier hand-edited copy without install metadata sits there, uninstall it
+   with `agy plugin uninstall mono` or exclude the place before running the
+   installer.
+4. Compare each place's version cache with `git archive v<VERSION>`: every path,
    type, mode and content must match. Allowed extras are only tool service
-   objects: Claude's `.in_use/`, Codex's `.git/` and `.codex-marketplace-install.json`.
+   objects: Claude's `.in_use/`, Codex's `.git/` and `.codex-marketplace-install.json`,
+   and Antigravity's `plugin.json`, `.mono-agy-install.json`, and optional `.git/`.
    Codex commit proof: take `source.path` of the Mono entry from
    `codex plugin list --json`; `revision` in its `.codex-marketplace-install.json`
    when the file exists, else `git -C <source.path> rev-parse HEAD`, must equal
    the full commit of `v<VERSION>`; otherwise the Codex place is not verified.
-4. Fresh run in each host: `claude -p` and `codex exec` must load a Mono skill
-   from the new version folder. Running sessions keep old rules until restarted.
-5. For each product with an orchestrator state root: `node <new version
+   Antigravity commit proof uses the same rule on `.mono-agy-install.json`
+   (or `.git/` outside a wave) inside `path` from `agy plugin list --json`.
+5. Fresh run in each host: `claude -p`, `codex exec`, and `agy -p --no-server`
+   must load a Mono skill from the new version folder. Running sessions keep old
+   rules until restarted.
+6. For each product with an orchestrator state root: `node <new version
    folder>/scripts/qa-setup.mjs installed --root <state root> --config <product
    settings file>`. It records once when the tester before merge became the
    default, whether the product had a recipe and which attempts had a confirmed
@@ -247,7 +261,7 @@ check ignores local replacement objects and grafts.
 #### Publish and recover
 
 Keep pack launches paused. After admission use the full command
-below in place of manual steps 0–5. It covers clean installs, updates and the
+below in place of manual steps 0–6. It covers clean installs, updates and the
 same tag already present after those steps. If the plugins have already been
 updated manually, still run it. Do not edit agent files from a Claude session.
 
@@ -262,13 +276,16 @@ verify both user and project scope, even if they share a cache. A mixed
 upgrade needs admission. The journal keeps both original versions and
 the previous marketplace settings. Leave unrelated project paths alone.
 Keep the same profile exclusions when repeating the full command.
-At least one Claude profile and the active Codex home are required. A project-only
+At least one Claude profile and the active Codex home are required. When `agy`
+is installed, `~/.gemini/config` is also updated and verified unless excluded
+with `--remove-place "$HOME/.gemini/config"`; machines without `agy` skip it
+cleanly and report the skip in `result.skipped`. A project-only
 installation of Mono gains its user copy during the full step. Keep the same
 `CODEX_HOME` through Deploy. Its active catalog and release ref must still
 point to the verified cache. After a rollback verify each profile's original
 marketplace settings, including any unpinned source and automatic updates. When all places
 already match, a compatible standalone run prepares roles without changing
-plugins, waiting for an open Codex client or restarting neighboring watchers.
+plugins, waiting for an open Codex or Antigravity client or restarting neighboring watchers.
 
 ```bash
 PRODUCT_STATE="$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow"

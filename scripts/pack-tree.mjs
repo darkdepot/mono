@@ -18,8 +18,9 @@ export function verifyTree(folder, expected, kind, settingsLock, { capture, veri
       const file = prefix + name, absolute = path.join(dir, name), stat = fs.lstatSync(absolute, precise ? { bigint: true } : undefined), wanted = expected.tree.get(file);
       if (kind === 'git' && !wanted && !prefix && name === '.git' && (stat.isFile() || stat.isDirectory())) continue;
       if (kind === 'git' && !wanted && absolute === settingsLock && stat.isFile()) continue;
-      if (!wanted && !prefix && ((kind === 'codex' && name === '.git' || kind === 'claude' && name === '.in_use') && stat.isDirectory() ||
-          kind === 'codex' && name === '.codex-marketplace-install.json' && stat.isFile())) continue;
+      if (!wanted && !prefix && (((kind === 'codex' || kind === 'agy') && name === '.git' || kind === 'claude' && name === '.in_use') && stat.isDirectory() ||
+          (kind === 'codex' && name === '.codex-marketplace-install.json' ||
+            kind === 'agy' && (name === 'plugin.json' || name === '.mono-agy-install.json')) && stat.isFile())) continue;
       seen.add(file);
       const mode = stat.isSymbolicLink() ? '120000' : stat.isDirectory() ? '040000' : stat.isFile() ? Number(stat.mode) & 0o100 ? '100755' : '100644' : 'unsupported';
       if (!wanted || mode !== wanted.mode) errors.push(`${file}: type/mode or extra object`);
