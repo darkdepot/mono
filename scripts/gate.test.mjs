@@ -240,9 +240,12 @@ test("review rounds are counted across attempts from receipt history", () => {
   const foreign = [{ ...three[0], producer: 'gate-autoreview-v2' }, { ...three[1], pins: { file: '/root/dispatch/MONO-2-a1/pins.json', digest: 'd' } },
     { ...three[2], pins: { file: '/root/dispatch/MONO-1-a2/pins.json', digest: 'd' } }, { producer: REVIEW_PRODUCER, pins }, null];
   assert.equal(read(foreign).spent, 0, 'old receipts, other tasks and other attempts are never counted');
-  const earlier = receipt(heads[0], 'not-converged', { pins: { file: '/root/dispatch/MONO-1-a0/pins.json', digest: 'd' } });
-  const carried = read([three[0]], heads[1], { sources: [earlier] });
-  assert.deepEqual([carried.spent, carried.attemptSpent], [2, 1], 'earlier attempts of the same issue count toward spent rounds while attemptSpent stays per attempt');
+  const earlier1 = receipt(heads[0], 'not-converged', { pins: { file: '/root/dispatch/MONO-1-a0/pins.json', digest: 'd' } });
+  const earlier2 = receipt(heads[1], 'not-converged', { pins: { file: '/root/dispatch/MONO-1-a0/pins.json', digest: 'd' } });
+  const carried = read([three[0]], heads[1], { sources: [earlier1], ancestor: () => true });
+  assert.deepEqual([carried.spent, carried.attemptSpent], [2, 1], 'carried earlier attempts count toward spent rounds while attemptSpent stays per attempt');
+  const rewritten = read([], heads[2], { sources: [earlier1, earlier2], ancestor: () => false });
+  assert.deepEqual([rewritten.spent, rewritten.attemptSpent, rewritten.record], [0, 0, null], 'a rewritten branch counts zero earlier rounds and carries nothing');
 });
 test("MONO-488: a round's work causes come only from the call that ended it", () => {
   const head = 'a'.repeat(40), on = extra => ({ head, round: 1, ...extra });
@@ -456,9 +459,10 @@ test('MONO-502 a new attempt on the same branch carries the record, never an ear
     git('switch', 'mono/mono-999'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'merge', '-q', '--no-edit', 'main');
     context = reviewContext(request(a2), branchPins);
     assert.deepEqual([context.base, context.history.record?.carried?.head, context.history.reuse], [main, fixed, null], 'main merged in: carried from the latest earlier head');
-    // A rewritten branch (the reviewed heads are gone from it) carries nothing.
+    // A rewritten branch (the reviewed heads are gone from it) carries nothing and resets earlier round counts.
     git('reset', '-q', '--hard', main); commit('rewritten');
-    assert.equal(reviewContext(request(a2), branchPins).history.record, null);
+    const rewritten = reviewContext(request(a2), branchPins).history;
+    assert.deepEqual([rewritten.spent, rewritten.attemptSpent, rewritten.record], [0, 0, null]);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 test("preflight accepts only a v3 receipt with an accepted review, exact head/base and proven verification", () => {
@@ -2270,30 +2274,34 @@ test('stale CI findings are dropped when their check is green on the current hea
   const ciLint = reviewed({ key: 'ci-2', class: 'pr-remark', source: 'ci', file: '(pr)', line: 1, anchor: 'ci ci:lint', title: 'CI check failed: lint', weight: 'P2', danger: false, firstSeenHead: olderHead, lastCheckedHead: olderHead });
   const p2 = reviewed({ key: 'p2-1', weight: 'P2', gateWeight: 'P1', danger: false, title: 'Edge case in helper' });
   const record = { outcome: 'not-converged', findings: [ciVerify, ciLint, p2], successorKeys: ['p2-1'] };
+  const actionsCheck = (name, conclusion, at = head, slug = 'github-actions') =>
+    ({ __typename: 'CheckRun', name, status: 'COMPLETED', conclusion, head: at, checkSuite: { commit: { oid: at }, app: { slug } } });
 
-  // Still failing or on an older head: nothing is dropped.
-  const redChecks = [
-    { __typename: 'CheckRun', name: 'verify 2/12', status: 'COMPLETED', conclusion: 'SUCCESS', head: olderHead },
-    { __typename: 'CheckRun', name: 'verify 2/12', status: 'COMPLETED', conclusion: 'FAILURE', head },
-    { __typename: 'StatusContext', context: 'lint', state: 'FAILURE', head },
+  // Still failing, on an older head, a StatusContext, or a non-Actions CheckRun: nothing is dropped.
+  const untrustedOrRed = [
+    actionsCheck('verify 2/12', 'SUCCESS', olderHead),
+    actionsCheck('verify 2/12', 'FAILURE', head),
+    actionsCheck('lint', 'SUCCESS', head, 'third-party-app'),
+    { __typename: 'StatusContext', context: 'verify 2/12', state: 'SUCCESS', head },
+    { __typename: 'StatusContext', context: 'lint', state: 'SUCCESS', head },
   ];
-  assert.deepEqual([...greenCiCheckNames(redChecks, head)], []);
-  assert.equal(dropGreenCiFindings(record, redChecks, head).findings.length, 3);
-  assert.equal(roundOutcome(dropGreenCiFindings(record, redChecks, head), 2, true).outcome, 'not-converged');
+  assert.deepEqual([...greenCiCheckNames(untrustedOrRed, head)], []);
+  assert.equal(dropGreenCiFindings(record, untrustedOrRed, head).findings.length, 3);
+  assert.equal(roundOutcome(dropGreenCiFindings(record, untrustedOrRed, head), 2, true).outcome, 'not-converged');
 
-  // One check green on current head, the other still red: only the green one drops.
+  // One GitHub Actions check green on current head, the other still pending/StatusContext: only the green Actions check drops.
   const partialChecks = [
-    { __typename: 'CheckRun', name: 'verify 2/12', status: 'COMPLETED', conclusion: 'SUCCESS', head },
-    { __typename: 'StatusContext', context: 'lint', state: 'PENDING', head },
+    actionsCheck('verify 2/12', 'SUCCESS', head),
+    { __typename: 'StatusContext', context: 'lint', state: 'SUCCESS', head },
   ];
   const partial = dropGreenCiFindings(record, partialChecks, head);
   assert.deepEqual(partial.findings.map(item => item.key), ['ci-2', 'p2-1']);
   assert.equal(roundOutcome(partial, 2, true).outcome, 'not-converged');
 
-  // Both checks green on current head: both stale CI findings drop and round two passes with P2 as must-file successor.
+  // Both GitHub Actions checks green on current head: both stale CI findings drop and round two passes with P2 as must-file successor.
   const greenChecks = [
-    { __typename: 'CheckRun', name: 'verify 2/12', status: 'COMPLETED', conclusion: 'SUCCESS', head },
-    { __typename: 'StatusContext', context: 'lint', state: 'SUCCESS', head },
+    actionsCheck('verify 2/12', 'SUCCESS', head),
+    actionsCheck('lint', 'SUCCESS', head),
   ];
   const cleaned = dropGreenCiFindings(record, greenChecks, head);
   assert.deepEqual(cleaned.findings.map(item => item.key), ['p2-1']);
@@ -2403,4 +2411,17 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
   assert.equal(r3.collected.status, 1, r3.collected.stdout + r3.collected.stderr);
   assert.match(r3.collected.stdout, /gate preflight: fail: warning: review has not converged after 2 rounds; review not-converged \(round 3 \(advisory threshold 2\)\)/);
   assert.match(r3.collected.stdout, /Missing auth check/);
+
+  // Rewritten branch on attempt 3: earlier attempts' rounds do not carry; first full read is round 1 with the extra ordinary pass.
+  const a3 = setupAttempt(3);
+  git('reset', '-q', '--hard', base);
+  const rewrittenHead = commit('export const fresh = 4;\n', 'rewritten approach');
+  const freshFinding = reviewFinding('input.mjs', { anchor: 'fresh', title: 'P1 bug in new approach', weight: 'P1', danger: false });
+  setReview(bin, { findings: [freshFinding], verdict: reviewVerdict({ outcome: 'confirmed', weight: 'P1', danger: false, dangerCase: null, closed: false }) });
+  const callsBefore = reviewCalls(bin).length;
+  const rFresh = runPreflight(3, a3, rewrittenHead, 1);
+  assert.equal(rFresh.collected.status, 1, rFresh.collected.stdout + rFresh.collected.stderr);
+  assert.match(rFresh.collected.stdout, /gate preflight: fail: review not-converged \(round 1 of 2\)/);
+  assert.equal(rFresh.receipt.review.round, 1, 'rewritten branch starts at round 1');
+  assert.deepEqual(reviewCalls(bin).slice(callsBefore), ['reviewer', 'reviewer', 'checker'], 'first full read of rewritten branch runs both all-defects and ordinary passes');
 });

@@ -1268,7 +1268,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     };
     await runPass({ openFindings: open, pass: 'all-defects' });
     const lines = git(worktree, ['diff', '--numstat', base, head, '--']).trim().split('\n').reduce((total, row) => total + row.split('\t').slice(0, 2).reduce((sum, part) => sum + (Number(part) || 0), 0), 0);
-    if (number === 1 && !narrow && (risk.startsWith('risky') || lines >= 1000)) await runPass({ openFindings: open, pass: 'ordinary', instruction: ORDINARY_INSTRUCTION });
+    if (!narrow && !record.carried && (risk.startsWith('risky') || lines >= 1000)) await runPass({ openFindings: open, pass: 'ordinary', instruction: ORDINARY_INSTRUCTION });
     const merged = new Map(record.findings.map(finding => [finding.key, finding])), byKey = new Map(), reported = new Set(found.map(finding => finding.key));
     // A reviewer report without an origin mark is the task's; task wins over preexisting within and across rounds.
     const reports = new Set(found), markOf = item => item?.reviewerOrigin ?? (reports.has(item) ? 'task' : undefined);

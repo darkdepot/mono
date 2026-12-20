@@ -191,7 +191,8 @@ export function reviewHistory(receipts, { pins, head, base, contractDigest, retr
   const mine = receipts.filter(receipt => receipt?.producer === REVIEW_PRODUCER && sameAttempt(receipt.pins?.file, pins.file) && receipt.review)
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
   const completed = mine.filter(receipt => receipt.review.spent === true);
-  const earlierSpent = sources.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.review?.spent === true && !sameAttempt(receipt.pins?.file, pins.file)).length;
+  const earlierSpent = sources.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.review?.spent === true &&
+    !sameAttempt(receipt.pins?.file, pins.file) && ancestor(receipt.base, base) && ancestor(receipt.head, head)).length;
   const same = receipt => receipt.base === base && receipt.review.contractDigest === contractDigest;
   // A not-reviewed streak belongs to one contract: a task change after restoring the CLIs may try again.
   const onHead = mine.filter(receipt => receipt.head === head && receipt.pins.file === pins.file && receipt.review.outcome !== 'refused' &&
@@ -237,9 +238,8 @@ function carriedRecord(completed, sources, head, base, ancestor) {
 }
 const isOpenCiFinding = finding => finding?.class === 'pr-remark' && (finding.source === 'ci' || /^ci /.test(finding.anchor ?? '')) && !['closed', 'rejected'].includes(finding.status);
 const ciRemarkId = value => String(value).replace(/[^A-Za-z0-9_.:/-]/g, '-').slice(0, 200);
-const passingCiCheck = check => check?.__typename === 'CheckRun'
-  ? check.status === 'COMPLETED' && ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(check.conclusion)
-  : check?.__typename === 'StatusContext' && check.state === 'SUCCESS';
+const passingCiCheck = check => check?.__typename === 'CheckRun' && check.checkSuite?.app?.slug === 'github-actions' &&
+  check.status === 'COMPLETED' && ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(check.conclusion);
 export function greenCiCheckNames(checks, head) {
   if (!Array.isArray(checks) || !/^[a-f0-9]{40}$/.test(head ?? '')) return new Set();
   const byName = new Map();
@@ -302,7 +302,9 @@ export function readHeadChecks(repo, head, { timeoutMs = 15_000 } = {}) {
       after = next;
     } while (after);
   } catch { return null; }
-  return nodes.map(check => ({ ...check, head: check.__typename === 'CheckRun' ? check.checkSuite?.commit?.oid : head }));
+  return nodes
+    .filter(check => check?.__typename === 'CheckRun' && check.checkSuite?.app?.slug === 'github-actions')
+    .map(check => ({ ...check, head: check.checkSuite?.commit?.oid }));
 }
 // The first round keeps its normal fix pass. From the convergence limit onward,
 // every open non-dangerous finding becomes a required successor to file after merge.
