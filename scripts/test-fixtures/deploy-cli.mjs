@@ -65,7 +65,13 @@ export function deployReply(file, cwd, name, a) {
    if(endpoint?.includes('/commits/v')) return send({sha:s.tags?.[endpoint.split('/').at(-1)]||s.branches?.[endpoint.split('/').at(-1)]||'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'});
    if(endpoint?.includes('/git/ref/tags/')) { const v=s.tags?.[endpoint.split('/').at(-1)]; if(!v) return fail('HTTP 404: Not Found'); return send({ref:'refs/tags/'+endpoint.split('/').at(-1),object:typeof v==='string'?{type:'commit',sha:v}:{type:'tag',sha:v.tag}}); }
    if(endpoint?.includes('/git/tags/')) return send({object:{type:'commit',sha:s.tagObjects[endpoint.split('/').at(-1)]}});
-   if(endpoint?.includes('/compare/')) { const pair=endpoint.split('/compare/')[1]; return send(s.comparisons[pair]||{status:pair.split('...')[0]===pair.split('...')[1]?'identical':'behind',files:[]}); }
+   if(endpoint?.includes('/compare/')) { if(s.compareError) return fail(s.compareError); const pair=endpoint.split('/compare/')[1]; return send(s.comparisons[pair]||{status:pair.split('...')[0]===pair.split('...')[1]?'identical':'behind',files:[]}); }
+   if(endpoint?.includes('/contents/.agents/mono-workflow.config.json')) {
+    const ref=new URLSearchParams(endpoint.split('?')[1]||'').get('ref');
+    if(s.contentsError) return fail(s.contentsError);
+    if(!Object.hasOwn(s.commitConfigs??{},ref)) return fail('HTTP 404: Not Found');
+    return send({encoding:'base64',content:Buffer.from(JSON.stringify(s.commitConfigs[ref])).toString('base64')});
+   }
    if(endpoint?.includes('/check-runs')) { if(s.checkDelay) s.clock+=s.checkDelay; if(s.merged&&s.landingPending>0&&s.landingPending--) return send({total_count:1,check_runs:[{id:1,name:'validate',head_sha:s.main,status:'in_progress',conclusion:null}]}); return send({total_count:1,check_runs:[{id:1,name:'validate',head_sha:s.main,status:'completed',conclusion:s.landingRed?'failure':'success',completed_at:new Date(s.clock).toISOString()}]}); }
    if(endpoint?.endsWith('/pulls/1')&&s.merged&&s.probeOnConfirm&&!s.confirmProbe){ try{ execFileSync(process.execPath,[s.probeScript,JSON.stringify(s.probeOnConfirm)],{cwd,stdio:'ignore'}); s.confirmProbe='free'; }catch{ s.confirmProbe='held'; } }
    if(endpoint?.endsWith('/pulls/1')) return send({number:1,changed_files:Object.hasOwn(s,'changedFiles')?s.changedFiles:s.files.length,user:{login:'owner'},head:{sha:s.head},base:{ref:'main',repo:{full_name:'test/product'}},state:s.merged?'closed':'open',merged:s.merged,mergeable_state:(s.mergeState||'CLEAN').toLowerCase(),merged_at:s.merged?new Date(s.clock- (s.mergeAge||0)).toISOString():null,merge_commit_sha:s.merge});

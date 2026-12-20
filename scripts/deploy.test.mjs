@@ -43,7 +43,7 @@ function fixture(t, targets = [web], { legacyQa = true } = {}) {
   const baseline = { ...vercelFixture('06-domain-read-before-rollback'), id: 'old', url: 'old.vercel.app', projectId: 'prj_probe', meta: { githubCommitSha: OLD }, gitSource: { sha: OLD } };
   const fresh = { ...vercelFixture('11-new-deploy-ready-staged'), id: 'new', url: 'new.vercel.app', projectId: 'prj_probe', readySubstate: 'PROMOTED', createdAt: T, meta: { githubCommitSha: M }, gitSource: { sha: M } };
   const project = { ...vercelFixture('05-project-before-rollback'), id: 'prj_probe', name: 'probe', link: { repoId: 123, productionBranch: 'main' }, latestDeployments: [], targets: { production: baseline } };
-  const initial = { clock: T, head: H, merge: M, merged: false, files: [{ filename: 'src/a.js', patch: '+hello' }], comments: [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${H}`, created_at: new Date(T - 1000).toISOString() }], reviewComments: [], reviews: [], checks: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { commit: { oid: H } } }], threads: [], domain: baseline, deployments: { old: baseline, new: fresh }, project, main: M, comparisons: {}, calls: [], health: 0, local: { copyCommit: OLD, processCommit: OLD, startedAt: T - 10000, installing: false, restoring: false }, saved: OLD };
+  const initial = { clock: T, head: H, merge: M, merged: false, files: [{ filename: 'src/a.js', patch: '+hello' }], comments: [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${H}`, created_at: new Date(T - 1000).toISOString() }], reviewComments: [], reviews: [], checks: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { commit: { oid: H } } }], threads: [], domain: baseline, deployments: { old: baseline, new: fresh }, project, main: M, comparisons: {}, commitConfigs: { [M]: {}, [F]: {}, [FM]: {}, [OLD]: {} }, calls: [], health: 0, local: { copyCommit: OLD, processCommit: OLD, startedAt: T - 10000, installing: false, restoring: false }, saved: OLD };
   fs.writeFileSync(file, JSON.stringify(initial));
   fs.writeFileSync(config, JSON.stringify({ projectName: 'Проба', deploy: { targets }, qa: { mode: 'terminal', install: [], start: 'true', ready: { command: 'true', identity: 'copy' }, data: { source: 'synthetic', description: 'fixture' }, forbiddenActions: ['no real writes'], beforeMerge: false } }));
   for (const name of ['gh', 'vercel']) { fs.writeFileSync(path.join(root, name), cli.script); fs.chmodSync(path.join(root, name), 0o755); }
@@ -2719,6 +2719,97 @@ test('MONO-882 review: all five local release-verification edge cases fail close
     assert.match(res.reason, /нет записи проверки выпуска/);
     assert.equal(f.read().local.processCommit, g.base.sha, 'unverified running descendant rolled back');
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
+  }
+});
+
+test('MONO-882 review round 2: missing .git fails closed, post-rollback foreign install never closes as rolled back, and Compare outage still restores unverified builds', async t => {
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+
+  // 1a. Missing .git with old local config (releaseVerification=false) and commit absent from GitHub contents fails closed before install.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f, { releaseVerification: false });
+    fs.rmSync(path.join(f.root, '.git'), { recursive: true, force: true });
+    await f.call('merge');
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /без локального git/);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal((await f.call('outcome')).state, 'stopped');
+  }
+
+  // 1b. Missing .git with old local config and GitHub contents showing releaseVerification=true fails closed before install.
+  {
+    const f = fixture(t, [local]);
+    f.mutate(s => {
+      s.commitConfigs[M] = { orchestration: { delivery: { releaseVerification: true } } };
+    });
+    await f.call('merge');
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.notEqual((await f.call('outcome')).outcome, 'выкатили и проверили');
+  }
+
+  // 2. After rollback, foreign unverified install + rerun local never overwrites rollback proof and never lets repairIssue close outcome as откатили.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{const target=verb==='install'?${JSON.stringify(g.later.sha)}:sha;if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:target,processCommit:target,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    assert.equal((await f.call('local')).state, 'stopped');
+    assert.equal(f.savedRun().targets[0].proof.id, g.base.sha);
+    // Foreign launch installs unverified g.later.sha after rollback.
+    f.mutate(s => {
+      s.clock += 5000;
+      s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: s.clock, installing: false, restoring: false };
+    });
+    const rerun = await f.call('local');
+    assert.equal(rerun.state, 'stopped');
+    assert.match(rerun.reason, /локальная версия изменилась после отката/);
+    assert.equal(f.savedRun().targets[0].proof.id, g.base.sha, 'rollback proof preserved');
+    await assert.rejects(f.call('rollback', { repairIssue: 'MONO-424' }), /локальная версия изменилась после отката/);
+    const out = await f.call('outcome');
+    assert.equal(out.state, 'stopped');
+    assert.notEqual(out.outcome, 'откатили');
+    assert.equal(f.savedRun().closedAt, undefined);
+  }
+
+  // 3a. GitHub Compare unavailable when recipe installs unverified later commit -> immediate restore without 600s timeout.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{const target=verb==='install'?${JSON.stringify(g.later.sha)}:sha;if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:target,processCommit:target,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    f.mutate(s => { s.compareError = 'HTTP 503: compare unavailable'; });
+    const beforeClock = f.read().clock;
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /нет записи проверки выпуска/);
+    assert.ok(f.read().clock - beforeClock < 600_000, 'did not wait for 600s timeout');
+    assert.equal(f.read().local.copyCommit, g.base.sha);
+    assert.equal(f.read().local.processCommit, g.base.sha);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
+  }
+
+  // 3b. GitHub Compare unavailable on split-brain install (unverified files, old process) -> immediate restore without 600s timeout.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else if(verb==='install'){s.saved=s.local.processCommit;s.local={...s.local,copyCommit:${JSON.stringify(g.later.sha)},installing:false,restoring:false};}else{s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    f.mutate(s => { s.compareError = 'HTTP 503: compare unavailable'; });
+    const beforeClock = f.read().clock;
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /версия файлов .* и процесса .* не совпадают/);
+    assert.ok(f.read().clock - beforeClock < 600_000, 'did not wait for 600s timeout');
+    assert.equal(f.read().local.copyCommit, g.base.sha);
+    assert.equal(f.read().local.processCommit, g.base.sha);
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
   }
 });
