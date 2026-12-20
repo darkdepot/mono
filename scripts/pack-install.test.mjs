@@ -68,13 +68,18 @@ const pulse=()=>fs.writeFileSync(path.join(root,'watcher.json'),JSON.stringify({
 const fs=require('fs'),path=require('path');
 const tmp=process.env.PACK_FIXTURE,args=process.argv.slice(2),tool=path.basename(process.argv[1]);
 const read=p=>JSON.parse(fs.readFileSync(p,'utf8')),write=(p,v)=>{fs.mkdirSync(path.dirname(p),{recursive:true,verbatimSymlinks:true});fs.writeFileSync(p,JSON.stringify(v))};
-const profile=tool==='claude'?process.env.CLAUDE_CONFIG_DIR:process.env.CODEX_HOME;
+const profile=tool==='claude'?process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude'):process.env.CODEX_HOME;
 const releases=read(path.join(tmp,'releases.json')),fault=read(path.join(tmp,'fault.json'));
 fs.appendFileSync(path.join(tmp,'calls.jsonl'),JSON.stringify({tool,args,profile})+'\\n');
 const installed=()=>{if(tool==='claude')return read(path.join(profile,'plugins/installed_plugins.json')).plugins['mono@mono-marketplace'][0].installPath; const v=/ref = "([^"]+)"/.exec(fs.readFileSync(path.join(profile,'config.toml'),'utf8'))[1];return path.join(profile,'plugins/cache/mono-marketplace/mono',releases[v].version)};
-if(args[0]==='-p'||args[0]==='exec') {
+if(args[0]==='-p'&&tool==='claude') {
+ const folder=fault.skill&&installed().endsWith('1.1.0')?'wrong':installed();
+ console.log(JSON.stringify({type:'system',subtype:'init',plugins:[{name:'mono',path:folder,source:'mono@mono-marketplace'}],skills:['mono:ship']}));
+ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,result:'OK'}));process.exit(0);
+}
+if(args[0]==='exec') {
  const text=JSON.stringify({skill:'mono:ship',path:fault.skill&&installed().endsWith('1.1.0')?'wrong':path.join(installed(),'skills/ship/SKILL.md')});
- console.log(tool==='claude'?JSON.stringify({result:text}):JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));process.exit(0);
+ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));process.exit(0);
 }
 if(args[0]!=='plugin')process.exit(11);
 if(tool==='claude') {
@@ -3059,4 +3064,123 @@ test('Deploy reports the Codex home and versions when the proof is a directory',
   assert.match(release.stderr, /tree differs/);
   assert.ok(release.stderr.includes(place.place), release.stderr);
   assert.match(release.stderr, /1\.2\.0.*1\.2\.0/);
+});
+
+// Installing into some Claude profiles only (MONO-913).
+// Real Mac on 20.12.2026: ~/.claude is out of its weekly limit until 22.12 17:00,
+// so 0.75.1 goes to ~/.claude-depot and ~/.codex only with --remove-place ~/.claude.
+
+function snapshotTree(root) {
+  const out = {};
+  const walk = dir => {
+    for (const name of fs.readdirSync(dir).sort()) {
+      const file = path.join(dir, name), info = fs.lstatSync(file), key = path.relative(root, file);
+      if (info.isSymbolicLink()) out[key] = 'link:' + fs.readlinkSync(file);
+      else if (info.isDirectory()) { out[key] = 'dir:' + (info.mode & 0o7777) + ':' + info.mtimeMs; walk(file); }
+      else out[key] = 'file:' + (info.mode & 0o7777) + ':' + info.ino + ':' + info.mtimeMs + ':' + createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    }
+  };
+  out['.'] = 'dir:' + fs.lstatSync(root).mtimeMs;
+  walk(root);
+  return out;
+}
+function snapshotMain(f) {
+  const main = f.profiles[0], json = path.join(f.home, '.claude.json');
+  return { tree: snapshotTree(main), json: fs.existsSync(json) ? fs.readFileSync(json, 'utf8') : null };
+}
+function mainProfileTouched(f, offset) {
+  return f.calls().slice(offset).filter(call => call.profile === f.profiles[0]);
+}
+
+test('0751 depot+Codex only: --remove-place ~/.claude installs depot and Codex, ~/.claude byte-identical, depot roles generated', async t => {
+  const f = workbenchFixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  checkInstalled(f, '1.2.0');
+  // Real ~/.claude/agents has its own role files from 0.75.0; keep a user file too.
+  fs.writeFileSync(path.join(f.profiles[0], 'agents/user-own.md'), '# mine\n');
+  addRelease(f, '1.3.0');
+  const before = snapshotMain(f), offset = f.calls().length;
+  // The installer runs from a depot session.
+  f.env.CLAUDE_CONFIG_DIR = f.profiles[1];
+  const result = await f.run({ tag: 'v1.3.0', removePlaces: [f.profiles[0]] });
+  assert.equal(result.outcome, 'installed', result.reason ?? JSON.stringify(result));
+  assert.deepEqual(snapshotMain(f), before, '~/.claude must stay byte-identical');
+  assert.deepEqual(mainProfileTouched(f, offset), [], 'no CLI call may target ~/.claude');
+  assert.deepEqual(result.removedPlaces, [f.profiles[0]]);
+  assert.deepEqual(result.places.map(p => [p.place, p.actual, p.verified]),
+    [[f.profiles[1], '1.3.0', true], [f.env.CODEX_HOME, '1.3.0', true]]);
+  const fresh = f.calls().slice(offset).filter(c => c.args[0] === '-p' || c.args[0] === 'exec').map(c => c.profile);
+  assert.deepEqual(fresh, [f.profiles[1], f.env.CODEX_HOME]);
+  const ready = read(f.ready);
+  assert.equal(ready.version, '1.3.0');
+  assert.deepEqual(Object.keys(ready.packRoots), ['claude-depot']);
+  const bundle = releaseBundle(f, 'claude-depot', '1.3.0');
+  assert.equal(ready.products[0].profiles['claude-depot'], bundle.fingerprint);
+  for (const role of Object.values(bundle.roles))
+    assert.equal(fs.readFileSync(path.join(f.profiles[1], 'agents', role.name + '.md'), 'utf8'), role.bytes);
+  const proof = releaseCheck(f, result, '1.3.0');
+  assert.equal(proof.status, 0, proof.stderr);
+  // The 0.75.0-equivalent hook of ~/.claude stays in place (only rollback removes journal-created files).
+  const mainOld = releaseBundle(f, 'claude', '1.2.0');
+  assert.equal(fs.readFileSync(mainOld.hook.path, 'utf8'), mainOld.hook.bytes);
+  // A depot chat selects the new pack.
+  const selected = execFileSync(process.execPath, [path.join(ready.packRoots['claude-depot'], 'scripts/workbench-install.mjs')],
+    { cwd: f.product, env: { ...f.env, CLAUDE_CONFIG_DIR: f.profiles[1] }, encoding: 'utf8' }).trim();
+  assert.equal(selected, ready.packRoots['claude-depot']);
+  // A repeat with the same flags is a no-op for ~/.claude too.
+  assert.equal((await f.run({ tag: 'v1.3.0', removePlaces: [f.profiles[0]] })).outcome, 'installed');
+  assert.deepEqual(snapshotMain(f), before);
+  assert.deepEqual(mainProfileTouched(f, offset), []);
+});
+
+test('0751 depot+Codex only: installer started with CLAUDE_CONFIG_DIR=~/.claude still leaves it untouched', async t => {
+  const f = workbenchFixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  addRelease(f, '1.3.0');
+  const before = snapshotMain(f), offset = f.calls().length;
+  f.env.CLAUDE_CONFIG_DIR = f.profiles[0];
+  const result = await f.run({ tag: 'v1.3.0', removePlaces: [f.profiles[0]] });
+  assert.equal(result.outcome, 'installed', result.reason ?? JSON.stringify(result));
+  assert.deepEqual(snapshotMain(f), before);
+  assert.deepEqual(mainProfileTouched(f, offset), []);
+  assert.deepEqual(Object.keys(read(f.ready).packRoots), ['claude-depot']);
+});
+
+test('0751 depot+Codex only: a failure after the switch rolls depot and Codex back, ready.json restored, ~/.claude byte-identical', async t => {
+  const f = workbenchFixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  const prior = fs.readFileSync(f.ready);
+  addRelease(f, '1.3.0');
+  const restart = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.3.0') throw new Error('stop after switch');
+    return restart(...args);
+  };
+  const before = snapshotMain(f), offset = f.calls().length;
+  const result = await f.run({ tag: 'v1.3.0', removePlaces: [f.profiles[0]] });
+  assert.equal(result.outcome, 'rolled-back', result.reason ?? JSON.stringify(result));
+  assert.deepEqual(snapshotMain(f), before);
+  assert.deepEqual(mainProfileTouched(f, offset), []);
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  checkInstalled(f, '1.2.0');
+});
+
+test('0751 depot+Codex only: later run without --remove-place adds ~/.claude to the same release', async t => {
+  const f = workbenchFixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  addRelease(f, '1.3.0');
+  const first = await f.run({ tag: 'v1.3.0', removePlaces: [f.profiles[0]] });
+  assert.equal(first.outcome, 'installed', first.reason ?? JSON.stringify(first));
+  f.options.removePlaces = [];
+  const offset = f.calls().length;
+  const later = await f.run({ tag: 'v1.3.0', removePlaces: [] });
+  assert.equal(later.outcome, 'installed', later.reason ?? JSON.stringify(later));
+  assert.ok(later.places.every(p => p.actual === '1.3.0' && p.verified), JSON.stringify(later.places));
+  assert.equal(later.places.length, 3);
+  checkInstalled(f, '1.3.0');
+  assert.deepEqual(Object.keys(read(f.ready).packRoots).sort(), ['claude', 'claude-depot']);
+  const fresh = f.calls().slice(offset).filter(c => c.args[0] === '-p').map(c => c.profile);
+  assert.ok(fresh.includes(f.profiles[0]), 'the fresh check now runs for ~/.claude');
+  const proof = releaseCheck(f, later, '1.3.0');
+  assert.equal(proof.status, 0, proof.stderr);
 });
