@@ -17,7 +17,7 @@ const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaults = JSON.parse(fs.readFileSync(path.join(OWN, 'scripts/settings-defaults.json'), 'utf8'));
 const packModel = (role, family) => defaults.models.roles[role][family].model;
 // Model names come from the defaults file (validate-workflow keeps model ids out of scripts).
-const WORKER = packModel('worker-default', 'gpt'), REVIEWER = 'gpt-fixture-reviewer', OPUS = packModel('worker-claude', 'claude');
+const WORKER = packModel('worker-default', 'gpt'), REVIEWER = 'claude-fixture-reviewer', OPUS = packModel('worker-claude', 'claude');
 const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const env = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
@@ -100,7 +100,7 @@ test('the choices file joins routes and pins from the same base; configDigest st
   // carried a choices file: they keep verifying by that rule. The same pins marked as new-shape would not.
   const old = resolveModelRoutes(p.repo, second, 'worker-default', { packRoot: own, choices: false });
   assert.equal(Object.hasOwn(old, 'choices'), false);
-  assert.equal(old.roles['code-review'].model, packModel('code-review', 'gpt'), 'the old rule ignores the choices file');
+  assert.equal(old.roles['code-review'].model, packModel('code-review', 'claude'), 'the old rule ignores the choices file');
   assert.doesNotThrow(() => verify(p.repo, old, own, second));
   assert.throws(() => verify(p.repo, { ...old, choices: true }, own, second), /model route fingerprint mismatch: code-review/);
   const { choices: _flag, ...unmarked } = chosen;
@@ -109,10 +109,10 @@ test('the choices file joins routes and pins from the same base; configDigest st
   assert.doesNotThrow(() => verify(p.repo, early, own, second));
   assert.doesNotThrow(() => verify(p.repo, chosen, own, second));
   // The choice changes again after the launch: the pins still hold and the review runs the attempt's model.
-  const third = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: WORKER } } } } });
+  const third = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: OPUS } } } } });
   assert.doesNotThrow(() => verify(p.repo, chosen, own, third));
   const now = attemptModelConfig(p.repo, third).config;
-  assert.equal(resolveReviewRoles(now, own)['code-review'].model, WORKER, 'a new attempt would take the new choice');
+  assert.equal(resolveReviewRoles(now, own)['code-review'].model, OPUS, 'a new attempt would take the new choice');
   assert.equal(resolveReviewRoles(now, own, chosen.roles)['code-review'].model, REVIEWER, 'the attempt reviews on its own model');
   // An alias in the choices file resolves like one in the main file.
   const fourth = p.commit({ [CHOICES_FILE]: { models: { roles: { 'worker-default': { model: 'gpt-latest' } } } } });
@@ -121,7 +121,7 @@ test('the choices file joins routes and pins from the same base; configDigest st
 
 test('U3: launch pins accept both review roles on Claude; pair records change nothing', t => {
   const root = scratch(t), own = pack(root, 'pack'), p = product(root);
-  const same = { models: { roles: { 'code-review': { engine: 'claude', model: packModel('code-review-checker', 'claude'), effort: 'high' } } } };
+  const same = { models: { roles: { 'code-review-checker': { engine: 'claude', model: packModel('code-review-checker', 'claude'), effort: 'high' } } } };
   const base = p.commit({ [CONFIG_FILE]: same });
   const pinned = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: own });
   assert.equal(pinned.roles['code-review'].engine, 'claude');
@@ -131,8 +131,8 @@ test('U3: launch pins accept both review roles on Claude; pair records change no
   const current = resolveModelRoutes(p.repo, p.commit({ [CONFIG_FILE]: withRecords }), 'worker-default', { packRoot: own });
   assert.equal(current.roles['code-review'].model, pinned.roles['code-review'].model);
   // A worker and its code reviewer of one family launch (U4 shows it in the launch record).
-  const plain = p.commit({ [CONFIG_FILE]: {} });
-  const routes = resolveModelRoutes(p.repo, plain, 'worker-default', { packRoot: own });
+  const sameWorker = p.commit({ [CONFIG_FILE]: { models: { roles: { 'code-review': { model: 'gpt-latest' } } } } });
+  const routes = resolveModelRoutes(p.repo, sameWorker, 'worker-default', { packRoot: own });
   assert.equal(routes.roles['worker-default'].engine, routes.roles['code-review'].engine);
 });
 
@@ -193,7 +193,7 @@ test('the Ship remark check runs the checker the attempt pinned, not the one a l
   const pins = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: own });
   // A later main moves the checker; the attempt keeps its own.
   fs.writeFileSync(path.join(p.repo, 'change.mjs'), 'export const value = 1;\n');
-  const head = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review-checker': { model: 'claude-fixture-later' } } } } });
+  const head = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review-checker': { model: 'gpt-fixture-later' } } } } });
   const seen = [], remark = { id: 'B1', source: 'bot', title: 'Remark', body: 'Body', urgent: false, head, decision: 'rejected', evidence: 'No defect here.' };
   const stop = async ({ route }) => { seen.push(route.model); throw new Error('fixture stop'); };
   const later = attemptModelConfig(p.repo, head).config, fresh = async () => ({ status: 'fresh' });
@@ -202,5 +202,5 @@ test('the Ship remark check runs the checker the attempt pinned, not the one a l
   await assert.rejects(runRemarkCheck({ worktree: p.repo, base, head, remarks: [remark], config: later, packRoot: OWN }, { runRole: stop, ensureLogin: fresh }));
   assert.ok(pinnedSeen > 0 && seen.length > pinnedSeen, JSON.stringify(seen));
   assert.deepEqual([...new Set(seen.slice(0, pinnedSeen))], [pins.roles['code-review-checker'].model]);
-  assert.deepEqual([...new Set(seen.slice(pinnedSeen))], ['claude-fixture-later']);
+  assert.deepEqual([...new Set(seen.slice(pinnedSeen))], ['gpt-fixture-later']);
 });

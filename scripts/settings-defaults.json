@@ -52,12 +52,12 @@
         "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "code-review": {
-        "defaultFamily": "gpt",
+        "defaultFamily": "claude",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
         "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "code-review-checker": {
-        "defaultFamily": "claude",
+        "defaultFamily": "gpt",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
         "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },

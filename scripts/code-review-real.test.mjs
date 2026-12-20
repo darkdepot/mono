@@ -35,7 +35,7 @@ for(const c of manifest.changes)test('real pack change '+c.head.slice(0,8)+' is 
    for(const file of context.files.filter(file=>tracked.includes(file)))assert.deepEqual(fs.readFileSync(path.join(request.worktree,file)),execFileSync('git',['cat-file','blob',c.head+':'+file],{cwd:repo,env,maxBuffer:64*1024*1024}));
    return {response:{completed:true,reviewedFiles:context.files,findings:[]}};
   }});
-  assert.deepEqual(result.failures,[]);assert.equal(result.outcome,'clean');assert.ok(groups.size?calls===groups.size:calls===1||calls===2,'one pass, plus the ordinary pass for a change of 1000+ lines, each in groups when over the limit');
+  assert.deepEqual(result.failures,[]);assert.equal(result.outcome,'clean');assert.ok(groups.size?calls===groups.size:calls===1,'one pass, in groups when over the limit');
   assert.deepEqual([...seen].sort(),[...result.round.reviewedFiles].sort(),'every reviewed file reached the reviewer');
   assert.deepEqual(result.unreviewedFiles,[]);assert.deepEqual([...result.round.reviewedFiles,...result.binaryFiles].sort(),[...changed].sort());
   t.diagnostic(JSON.stringify({head:c.head,changedFiles:changed.length,binaryFiles:result.binaryFiles.length,roleCalls:calls,groups:groups.size,outcome:result.outcome}));

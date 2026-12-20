@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runReviewRound, runRemarkCheck } from './code-review.mjs';
+import { runReviewRound, runRemarkCheck, resolveReviewRoles } from './code-review.mjs';
 
 // Expired Claude login during review roles. The login check and refresh are injected;
 // the real keychain and CLI are never touched (defaults are off under node --test).
@@ -66,7 +66,8 @@ let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{
 });
 `, { mode: 0o700 });
   const prior = process.env.PATH; process.env.PATH = bin + path.delimiter + prior;
-  const input = { worktree: f.worktree, head: f.request.head, base: f.request.base, remarks, packRoot };
+  const input = { worktree: f.worktree, head: f.request.head, base: f.request.base, remarks, packRoot,
+    config: { models: { roles: { 'code-review-checker': { engine: 'claude', model: resolveReviewRoles({}, packRoot)['code-review'].model, effort: 'high' } } } } };
   try {
     fs.writeFileSync(mode, 'expired-once'); const refreshes = [];
     const result = await runRemarkCheck(input, { ensureLogin: async options => { refreshes.push(options ?? 'precheck'); return { status: 'refreshed' }; } });

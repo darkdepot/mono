@@ -211,7 +211,7 @@ async function installedRuntime(t, ship) {
     assert.deepEqual([envelope.receipt.producer, envelope.receipt.review.outcome, envelope.receipt.review.round, envelope.receipt.verification.exitCode], ["gate-review-v3", "clean", 1, null]);
     // MONO-505: the collection measures the change against the base; a small one is not oversized.
     assert.deepEqual(envelope.receipt.size, { lines: 0, files: 0, taskChanges: 0, oversized: false });
-    assert.deepEqual(reviewCalls(bin), ["reviewer", "reviewer"], "the gate ran the review round itself: a risky first round adds the ordinary pass");
+    assert.deepEqual(reviewCalls(bin), ["reviewer"], "the gate ran the review round itself: a risky first round runs a single all-defects pass");
     assert.equal(Object.hasOwn(envelope, "signature"), false, "receipts are trusted by the write boundary, not a signature");
     write(gateRequest, preflight); pass(preflightCall());
     const tree = pass(run("git", ["rev-parse", "HEAD^{tree}"], repo, env)).stdout.trim();
@@ -867,8 +867,8 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     process.env.CLAUDE_CONFIG_DIR = loginProfile;
     process.env.MONO_LOGIN_PROBE_BIN = new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname;
     process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ mcp: "absent" });
-    for (const [spec, message] of [[{ claude: false }, /login-expired: войди в Claude в профиле \S*profiles\/second: CLAUDE_CONFIG_DIR=\S*profiles\/second claude \/login \(нужен для code-review-checker, remark-check\)/],
-      [{ codex: false }, /login-expired: worker-default \(gpt-[^)]+\): войди в Codex в профиле \S*codex-home: CODEX_HOME=\S*codex-home codex login \(нужен для code-review, worker-default\)/]]) {
+    for (const [spec, message] of [[{ claude: false }, /login-expired: войди в Claude в профиле \S*profiles\/second: CLAUDE_CONFIG_DIR=\S*profiles\/second claude \/login \(нужен для code-review\)/],
+      [{ codex: false }, /login-expired: worker-default \(gpt-[^)]+\): войди в Codex в профиле \S*codex-home: CODEX_HOME=\S*codex-home codex login \(нужен для code-review-checker, remark-check, worker-default\)/]]) {
       process.env.MONO_FAKE_LOGIN = JSON.stringify({ ...spec, seenFile, lockFile: path.join(state, "launch.lock") });
       await assert.rejects(spawnWorker({ ...request, worktree: alias }), message);
       assert.equal(starts().length, 0); assert.equal(fs.existsSync(path.join(state, "attempts.json")), false, "a login refusal spends no attempt");
@@ -888,7 +888,7 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     const entry = json(path.join(state, "workers.json"))[request.issue];
     // The attempt records each checked profile as its roles see it; the watcher checks exactly these.
     assert.deepEqual(entry.loginTargets.map(({ engine, configDir, uses }) => ({ engine, configDir, uses })),
-      [{ engine: "codex", configDir: codexHome, uses: ["code-review", "worker-default"] }, { engine: "claude", configDir: loginProfile, uses: ["code-review-checker", "remark-check"] }]);
+      [{ engine: "claude", configDir: loginProfile, uses: ["code-review"] }, { engine: "codex", configDir: codexHome, uses: ["code-review-checker", "remark-check", "worker-default"] }]);
     assert.deepEqual(entry.linearPath, { kind: "mcp" });
     assert.ok(starts().at(-1).args.includes(`mcp_servers.${oneOff.name}={url="http://127.0.0.1:9/",enabled=false}`));
     const launch = jsonFromRun({ stdout: fs.readFileSync(entry.log, "utf8").split("\n")[0] });
@@ -1328,6 +1328,7 @@ test('installed collector accepts an all-Claude review from immutable BASE pins 
     // The pinned base puts the checker in the reviewer's family.
     const config={models:{roles:{
       'code-review':{engine:'claude',model:'sonnet'},
+      'code-review-checker':{engine:'claude',model:'sonnet'},
       'second-voice':{model:'claude-latest'},
     }}};
     config.models.pairingAccepted=requiredPairings(config,{packRoot:skills,reviewerRole:'code-review'}).map(pair=>({...pair,linearDecision:'https://linear.app/example/issue/TEST-1#decision',by:'owner',date:'2026-11-10'}));
@@ -1340,8 +1341,9 @@ test('installed collector accepts an all-Claude review from immutable BASE pins 
     assert.equal(pinned.modelRoutes.roles['code-review-checker'].engine,'claude');
     write(file,pinned);
     assert.match(pass(call()).stdout,/pass: review clean(?:-with-successors)? \(round 1 of 2\)/);
-    assert.deepEqual(reviewCalls(bin),['reviewer','reviewer','checker'],'both roles completed with Codex logged out');
-    assert.equal(request(ancestor,2).modelRoutes.roles['code-review'].engine,'codex');
+    assert.deepEqual(reviewCalls(bin),['reviewer','checker'],'both roles completed with Codex logged out');
+    assert.equal(request(ancestor,2).modelRoutes.roles['code-review'].engine,'claude');
+    assert.equal(request(ancestor,2).modelRoutes.roles['code-review-checker'].engine,'codex');
     const receipt = JSON.parse(fs.readFileSync(path.join(root,'evidence',head+'.json'),'utf8')).receipt;
     assert.equal(receipt.review.record.reviewPair,'одна семья');
   } finally { fs.rmSync(root,{recursive:true,force:true}); }

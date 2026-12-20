@@ -44,7 +44,7 @@ managed on-demand bot remarks on either path.
 Elsewhere findings stand as the reviewer reported them, and a finding closes when
 the reviewer stops reporting it (a checked one also needs the checker's verified
 fix). After the second strict round (counted across attempts of the issue), open non-dangerous findings become required
-successors, and CI-sourced findings whose check is green on the current head are dropped. Open `gate-bypass`, `security` and `data` findings hold Ship and
+successors, and CI-sourced findings whose check is green on the current head are dropped. Open `security`, `data` and reproduced P0/P1 `gate-bypass` findings (letting unreviewed/failing code reach merge or a worker forge evidence; unverified `gate-bypass` reclassifies as ordinary, while a confirmed or unchecked reproduced bypass stays strict until fixed) hold Ship and
 Deploy, including defects outside the task. Fix and request another round via
 `gate.mjs preflight` in the same attempt. The collector
 uses subscription logins for the pinned review roles. A family match is marked

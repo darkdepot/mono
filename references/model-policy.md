@@ -15,8 +15,8 @@ Defaults live in `scripts/settings-defaults.json`. Link roles to `#roles`.
 | `idea-helper` | claude-code: `claude-opus-5-5`; codex: `gpt-6.3-astra` | `high` | Read-only idea facts. | Owner. |
 | `scout` | claude-code: `sonnet`; codex: `gpt-6.3-astra` | claude-code: `medium`; codex: `high` | Read-only scouts. | Owner. |
 | `qa` | `claude-opus-5-5` | `high` | Independent QA; overridable. | Owner. |
-| `code-review` | `gpt-6.3-astra` | `high` | Round reviewer. | Owner. |
-| `code-review-checker` | `claude-opus-5-5` | `high` | Finding checker. | Owner. |
+| `code-review` | `claude-opus-5-5` | `high` | Round reviewer. | Owner. |
+| `code-review-checker` | `gpt-6.3-astra` | `high` | Finding checker. | Owner. |
 | `autoreview` | `claude-opus-5-5` | tiny: `low`; standard: `medium`; deep: `high`; risky: `high`; riskyCritical: `xhigh` | Legacy pins/configs; never runs. | Owner. |
 | `stage-idea` | `claude-opus-5-5` | `high` | Idea | Owner. |
 | `stage-research` | `claude-opus-5-5` | `high` | Research | Owner. |

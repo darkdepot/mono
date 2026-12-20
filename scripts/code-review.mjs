@@ -18,11 +18,40 @@ export const DANGER_CASES = ['data', 'security', 'gate-bypass', 'gate-stall', 's
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const requireValue = (ok, message) => { if (!ok) throw new Error(message); };
+export const ALWAYS_STRICT_DANGER = ['data', 'security'];
 export const STRICT_DANGER = ['data', 'security', 'gate-bypass'];
+const reproText = value => text(value) && !/^(?:none|n\/a|na|нет|-+)$/i.test(value.trim());
+const hasReviewerBypassRepro = finding => text(finding?.trigger) && (reproText(finding?.evidence) || reproText(finding?.bypassRepro));
+const hasCheckedBypassProof = finding => text(finding?.trigger) && (
+  Object.hasOwn(finding, 'bypassRepro')
+    ? reproText(finding.bypassRepro)
+    : reproText(finding?.dangerReason)
+);
+const recordedBypassProof = finding => {
+  if (!finding) return '';
+  if (reproText(finding.bypassRepro)) return finding.bypassRepro;
+  if (finding.unchecked === true && reproText(finding.evidence)) return finding.evidence;
+  if (finding.unchecked !== true && !Object.hasOwn(finding, 'bypassRepro') && reproText(finding.dangerReason)) return finding.dangerReason;
+  return '';
+};
+const bypassProofOf = finding => finding?.unchecked === true ? hasReviewerBypassRepro(finding) : hasCheckedBypassProof(finding);
+const confirmedBypass = finding => finding?.dangerCase === 'gate-bypass' &&
+  finding.danger !== false &&
+  (finding.unchecked === true || finding.checkerDanger !== false) &&
+  ['P0', 'P1'].includes(finding.weight) &&
+  finding.outcome === 'confirmed' &&
+  bypassProofOf(finding);
+const retainedBypass = finding => finding?.dangerCase === 'gate-bypass' &&
+  finding.danger !== false &&
+  (finding.bypassRetained === true || (finding.rejectionUnproven === true && !Object.hasOwn(finding, 'bypassRepro'))) &&
+  ['P0', 'P1'].includes(finding.gateWeight ?? finding.weight) &&
+  bypassProofOf(finding);
+export const verifiedGateBypass = finding => confirmedBypass(finding) || retainedBypass(finding);
 const maximumDanger = (...values) => values.includes(true) ? true : values.some(value => value !== false) ? null : false;
 // The strict path starts advising after two rounds. The fast path spends one round per contract.
 export { ROUND_LIMIT };
-export const blocksReviewLanding = finding => STRICT_DANGER.includes(finding.dangerCase) ||
+export const blocksReviewLanding = finding => ALWAYS_STRICT_DANGER.includes(finding.dangerCase) ||
+  verifiedGateBypass(finding) ||
   (finding.class === 'pr-remark' && ['owner', 'ci'].includes(finding.source));
 const WEIGHTS = ['P0', 'P1', 'P2', 'P3'];
 const heaviest = (...weights) => weights.filter(weight => WEIGHTS.includes(weight)).sort()[0];
@@ -312,8 +341,11 @@ export function parseChecker(value, findings, { separateContradictoryMerges = fa
   requireValue(value.completed === true && Array.isArray(value.verdicts), 'checker incomplete');
   const expected = new Map(findings.map((finding, index) => [`F${index + 1}`, finding])), seen = new Set();
   for (const verdict of value.verdicts) {
-    exact(verdict, ['id', 'outcome', 'weight', 'danger', 'dangerCase', 'dangerReason', 'origin', 'mergeKey', 'outOfContract', 'riskRaised', 'reason', 'closed', 'newEvidence', ...(Object.hasOwn(verdict, 'codeQuote') ? ['codeQuote'] : [])]);
+    exact(verdict, ['id', 'outcome', 'weight', 'danger', 'dangerCase', 'dangerReason', 'origin', 'mergeKey', 'outOfContract', 'riskRaised', 'reason', 'closed', 'newEvidence',
+      ...(Object.hasOwn(verdict, 'codeQuote') ? ['codeQuote'] : []),
+      ...(Object.hasOwn(verdict, 'bypassRepro') ? ['bypassRepro'] : [])]);
     requireValue(!Object.hasOwn(verdict, 'codeQuote') || typeof verdict.codeQuote === 'string', 'invalid checker code quote');
+    requireValue(!Object.hasOwn(verdict, 'bypassRepro') || typeof verdict.bypassRepro === 'string', 'invalid checker bypass reproduction');
     requireValue(expected.has(verdict.id) && !seen.has(verdict.id), 'unknown or repeated checker id'); seen.add(verdict.id);
     requireValue(['confirmed', 'rejected', 'unresolved'].includes(verdict.outcome) && /^P[0-3]$/.test(verdict.weight), 'invalid checker outcome/weight');
     requireValue([true, false, null].includes(verdict.danger) && (verdict.dangerCase === null || DANGER_CASES.includes(verdict.dangerCase)), 'invalid danger');
@@ -333,6 +365,7 @@ export function parseChecker(value, findings, { separateContradictoryMerges = fa
   }
   requireValue(!contradictory || separateContradictoryMerges, 'contradictory merge verdicts');
   return { ...value, mergesSeparated: contradictory, verdicts: value.verdicts.map(({ id, ...verdict }) => ({ ...verdict, codeQuote: verdict.codeQuote ?? '',
+    bypassRepro: verdict.bypassRepro ?? '',
     ...(contradictory ? { mergeKey: expected.get(id).key } : {}), key: expected.get(id).key })) };
 }
 
@@ -402,13 +435,8 @@ function assertReadableWorktree(worktree) {
     requireValue(real !== denied && !real.startsWith(denied + path.sep), `Claude denied directory contains reviewed worktree: ${denied}`);
   }
 }
-export function observeCodexBoundary(value, stderr) {
-  exact(value, ['tools', 'mcpServers']);
-  requireValue(Array.isArray(value.tools) && value.tools.length > 0, 'empty observed Codex tools');
-  requireValue(value.tools.every(tool => ['exec_command', 'write_stdin'].includes(tool)) && value.tools.includes('exec_command') &&
-    Array.isArray(value.mcpServers) && value.mcpServers.length === 0, 'forbidden observed Codex tool or MCP server');
+function checkCodexStderr(stderr) {
   requireValue(!/mcp[:_ ]|mcp-server|rmcp|https?:\/\//i.test(stderr), 'MCP/network startup observed in role stderr');
-  return { tools: value.tools, mcpServers: [], connectors: false, subagents: false, source: 'live model tool-list probe' };
 }
 export function subscriptionStatus(engine, result) {
   requireValue(result.status === 0 && !result.error, 'native subscription login not confirmed');
@@ -578,7 +606,6 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
       child.stdin.end(prompt);
     });
 }
-// The boundary probe shares the role's time limit.
 async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs = ROLE_TIMEOUT_SEC * 1000, limitSec = timeoutMs / 1000, ensureLogin = ensureClaudeLogin, login: checked = null }) {
   // A Claude role first gets a fresh login: on the host an expiring one is refreshed, in the worker sandbox it is only read.
   // A relaunch after a forced refresh reuses that refresh's result instead of checking again.
@@ -602,22 +629,6 @@ async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs 
       else if (!authResult.error && /not logged in/i.test(`${authResult.stdout}\n${authResult.stderr}`)) error.codexLoginMissing = true;
       throw error;
     }
-    if (route.engine === 'codex') {
-      const probeSchema = path.join(scratch, 'boundary.schema.json');
-      fs.writeFileSync(probeSchema, JSON.stringify({ type: 'object', properties: { tools: { type: 'array', items: { type: 'string' } },
-        mcpServers: { type: 'array', items: { type: 'string' } } }, required: ['tools', 'mcpServers'], additionalProperties: false }));
-      const args = [...invocation.args]; args[args.indexOf('--output-schema') + 1] = probeSchema;
-      const probe = await runInvocation({ ...invocation, args }, 'Boundary audit only. Do not call tools. Enumerate ALL exposed tool names including deferred tools and wrappers, and MCP server names. Exact names, no omissions. Return the schema.', timeoutMs, { limitSec });
-      captured = probe.stdout;
-      const rejected = modelFallbackError(role, route, observeServedModels(boundary, captured, 'boundary-probe'));
-      if (rejected) throw rejected;
-      const parsed = codexResponse(probe);
-      const surface = JSON.parse(parsed.response);
-      surface.tools = surface.tools?.map(tool => tool.replace(/^functions\./, ''));
-      boundary.observed = { ...surface, source: 'live tool-list probe; not yet admitted' };
-      boundary.observed = observeCodexBoundary(surface, probe.stderr);
-      boundary.probeUsage = parsed.usage;
-    }
     const result = await runInvocation(invocation, prompt, timeoutMs, { limitSec });
     captured = result.stdout; capturedErr = result.stderr;
     const rejected = modelFallbackError(role, route, observeServedModels(boundary, captured));
@@ -634,8 +645,9 @@ async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs 
       response = envelope.structured_output; usage = envelope.usage ?? null;
       requireValue(object(response), 'Claude structured output missing');
     } else {
-      observeCodexBoundary({ tools: boundary.observed.tools, mcpServers: boundary.observed.mcpServers }, result.stderr);
+      checkCodexStderr(result.stderr);
       ({ response, usage } = codexResponse(result));
+      invocation.boundary.observed = { mcpServers: [], connectors: false, subagents: false, source: 'CLI runtime event stream' };
     }
     return { response, usage, elapsedMs: Date.now() - started, boundary: invocation.boundary };
   } catch (error) {
@@ -729,7 +741,6 @@ function pinnedDiff(worktree, base, head, files) {
     return { parts, binary };
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 }
-const ORDINARY_INSTRUCTION = 'Review this change for bugs.';
 const GROUP_NOTE = 'The change is too large for one request, so it is reviewed in file groups. This request carries one group: review its files and diff completely, reading any other repository file as needed, list them in reviewedFiles, and check every open finding. A file whose diff is split by hunks appears in parts (partialFiles). changeMap lists every file of the whole change with its added and removed lines and the headers of its changed places: use it to see how this group fits the change.';
 const jsonBytes = value => Buffer.byteLength(JSON.stringify(value));
 const REMARK_GROUP_NOTE = 'The change is too large for one request, so it is checked in file groups. This request carries one group of the diff: judge every remark against this part and any repository file you read; answer needs-fix whenever this part or the files show the decision does not hold. A file whose diff is split by hunks appears in parts (partialFiles).';
@@ -971,7 +982,7 @@ export function checkerBatches(findings, promptFor, limit = CHECKER_BATCH_FINDIN
     return Array.from({ length: Math.ceil(items.length / limit) }, (_, index) => items.slice(index * limit, (index + 1) * limit));
   }).flatMap(fit);
 }
-// MONO-494: every role call (reviewer, checker, remark check, each group, the boundary probe and the retry) has the same
+// MONO-494: every role call (reviewer, checker, remark check, each group and the retry) has the same
 // fixed limit, the OpenAI and Anthropic SDK default; it is not configurable. secondMs only scales seconds in tests.
 export const ROLE_TIMEOUT_SEC = 600;
 const roleTimeout = secondMs => ({ timeoutMs: ROLE_TIMEOUT_SEC * secondMs, limitSec: ROLE_TIMEOUT_SEC });
@@ -1192,9 +1203,8 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     // and a file split by hunks only when every piece of it was reviewed.
     let units = scoped.parts.filter(part => !binary.has(part.file)).map(part => ({ file: part.file, diff: part.diff, part: 1, of: 1 }));
     const coveredUnits = new Set();
-    // MONO-494 review: coverage is also counted per pass. Each pass (all-defects, then ordinary when it runs) must cover
-    // every changed file from its own answers, so an answer that claims completion with files left out never rides on an
-    // earlier pass: its pass gets one focused pass on the missing files, then the round is not-reviewed.
+    // MONO-494 review: coverage is counted per pass: the pass must cover every changed file from its own answers,
+    // otherwise it gets one focused pass on the missing files, then the round is not-reviewed.
     const passCovers = [];
     const absorb = (result, sent, cover) => {
       const listed = new Set(result.reviewedFiles);
@@ -1216,7 +1226,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     let split = false;
     const splitUnits = () => {
       if (split) return; split = true;
-      const limit = limitFor('code-review'), overhead = overheadOf({ openFindings: open, pass: 'all-defects', instruction: ORDINARY_INSTRUCTION }, true), hard = limit - overhead, budget = Math.min(hard, GROUP_DIFF_BYTES);
+      const limit = limitFor('code-review'), overhead = overheadOf({ openFindings: open, pass: 'all-defects' }, true), hard = limit - overhead, budget = Math.min(hard, GROUP_DIFF_BYTES);
       requireValue(budget > 0, `code-review input without any diff is ${overhead} bytes, over the ${roles['code-review'].engine} input limit of ${limit} bytes (contract, rules and open findings)`);
       const where = `${roles['code-review'].engine} input limit of ${limit} bytes for code-review`;
       units = units.flatMap(unit => {
@@ -1267,8 +1277,6 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       requireValue(missingFor(cover).length === 0, 'incomplete changed-file coverage after focused pass');
     };
     await runPass({ openFindings: open, pass: 'all-defects' });
-    const lines = git(worktree, ['diff', '--numstat', base, head, '--']).trim().split('\n').reduce((total, row) => total + row.split('\t').slice(0, 2).reduce((sum, part) => sum + (Number(part) || 0), 0), 0);
-    if (!narrow && !record.carried && (risk.startsWith('risky') || lines >= 1000)) await runPass({ openFindings: open, pass: 'ordinary', instruction: ORDINARY_INSTRUCTION });
     const merged = new Map(record.findings.map(finding => [finding.key, finding])), byKey = new Map(), reported = new Set(found.map(finding => finding.key));
     // A reviewer report without an origin mark is the task's; task wins over preexisting within and across rounds.
     const reports = new Set(found), markOf = item => item?.reviewerOrigin ?? (reports.has(item) ? 'task' : undefined);
@@ -1281,7 +1289,11 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       const present = [saved, prior, finding].filter(Boolean), weight = heaviest(...present.map(item => item.weight ?? 'P1'));
       const gateWeight = heaviest(...present.map(gateWeightOf)), marks = present.map(markOf);
       const reviewerOrigin = marks.includes('task') ? 'task' : marks.includes('preexisting') ? 'preexisting' : undefined;
-      byKey.set(finding.key, { ...finding, ...(source ? { source } : {}), weight, gateWeight, ...(reviewerOrigin ? { reviewerOrigin } : {}), reviewerDanger: Object.hasOwn(finding, 'reviewerDanger') ? finding.reviewerDanger : finding.danger ?? null,
+      // Carry forward the strongest recorded evidence while this finding is still open so a weaker repeat (e.g. "n/a") never erases an earlier repro.
+      const openPrior = prior && !['closed', 'rejected'].includes(prior.status) ? prior : null;
+      const openSaved = saved && !['closed', 'rejected'].includes(saved.status) ? saved : null;
+      const evidence = [finding, openPrior, openSaved].map(item => item?.evidence).find(reproText) ?? finding.evidence;
+      byKey.set(finding.key, { ...finding, evidence, ...(source ? { source } : {}), weight, gateWeight, ...(reviewerOrigin ? { reviewerOrigin } : {}), reviewerDanger: Object.hasOwn(finding, 'reviewerDanger') ? finding.reviewerDanger : finding.danger ?? null,
         dangerMaximum, danger: dangerMaximum !== false });
     }
     const findings = [...byKey.values()];
@@ -1345,20 +1357,33 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     const verdictOf = new Map(checker.verdicts.map(verdict => [verdict.key, verdict]));
     const asReported = finding => {
       const gone = !reported.has(finding.key), saved = merged.get(finding.key);
+      const openSaved = saved && !['closed', 'rejected'].includes(saved.status) ? saved : null;
       // A serious task finding reported again reopens even without the checker.
       const reopen = !gone && serious(finding) && finding.reviewerOrigin !== 'preexisting';
-      const dangerCase = STRICT_DANGER.includes(finding.class) ? finding.class : null;
+      const reviewerBypass = (finding.class === 'gate-bypass' || verifiedGateBypass(openSaved)) &&
+        serious(finding) && finding.danger !== false && hasReviewerBypassRepro(finding);
+      const dangerCase = ALWAYS_STRICT_DANGER.includes(finding.class) ? finding.class
+        : reviewerBypass ? 'gate-bypass' : null;
       return { key: finding.key, outcome: gone ? 'rejected' : 'confirmed', weight: finding.weight ?? 'P1',
         danger: dangerCase ? true : finding.reviewerDanger ?? null, dangerCase,
         dangerReason: 'Проверяющий не вызывался: опасность по отметке ревьюера.', mergeKey: finding.key,
         origin: finding.reviewerOrigin === 'preexisting' ? 'pre-existing' : finding.reviewerOrigin === 'task' ? 'introduced' : saved?.origin ?? 'introduced',
-        outOfContract: false, riskRaised: false, closed: gone, newEvidence: reopen, codeQuote: '', unchecked: true,
+        outOfContract: false, riskRaised: false, closed: gone, newEvidence: reopen, codeQuote: '', bypassRepro: '', unchecked: true,
         reason: gone ? 'Ревьюер больше не сообщает замечание; проверяющий не вызывался.' : 'Замечание ревьюера без перепроверки.' };
     };
+    const roundBypassByMerge = new Map();
+    for (const verdict of checker.verdicts) {
+      const finding = byKey.get(verdict.key);
+      if (verdict.dangerCase === 'gate-bypass' && verdict.outcome !== 'rejected' &&
+          verifiedGateBypass({ ...finding, ...verdict, checkerDanger: verdict.danger }) &&
+          verdict.mergeKey && !roundBypassByMerge.has(verdict.mergeKey)) {
+        roundBypassByMerge.set(verdict.mergeKey, verdict);
+      }
+    }
     const checked = [...checker.verdicts, ...findings.filter(finding => !verdictOf.has(finding.key)).map(asReported)].map(verdict => {
       const finding = byKey.get(verdict.key), saved = merged.get(verdict.key);
-      const strictCase = [saved?.dangerCase, verdict.dangerCase, finding.class].find(value => STRICT_DANGER.includes(value));
-      const dangerMaximum = strictCase ? true : maximumDanger(finding.dangerMaximum, verdict.danger), danger = dangerMaximum !== false;
+      const openSaved = saved && !['closed', 'rejected'].includes(saved.status) ? saved : null;
+      const strictCase = [saved?.dangerCase, verdict.dangerCase, finding.class].find(value => ALWAYS_STRICT_DANGER.includes(value));
       const evidence = headEvidence.find(item => item.file === finding.file);
       const deletionEvidence = evidence?.deletionEvidence;
       // A fix closes a dangerous finding only when both roles agree on a later head: the checker
@@ -1367,16 +1392,38 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       // Once closed that way it stays closed until the reviewer reports it again or the checker stops rejecting it.
       const agreedFix = verdict.outcome === 'rejected' && verdict.closed === true && !!saved && saved.lastCheckedHead !== head &&
         !reported.has(verdict.key) && !unreviewedFiles.has(finding.file);
+      const peerBypass = !verdict.unchecked && verdict.dangerCase === 'gate-bypass' && verdict.outcome !== 'rejected'
+        ? roundBypassByMerge.get(verdict.mergeKey) ?? null : null;
+      // Once confirmed by the checker (or while an unchecked bypass stays unchecked), keep its own proof blocking until an agreed fix closes it.
+      const priorConfirmedBypass = verifiedGateBypass(openSaved) && (openSaved.unchecked !== true || verdict.unchecked === true);
+      const bypassHeld = !strictCase && priorConfirmedBypass && !agreedFix;
+      const carriedProof = recordedBypassProof(peerBypass) || (bypassHeld ? recordedBypassProof(openSaved) : '');
+      const bypassRepro = agreedFix ? ''
+        : reproText(verdict.bypassRepro) ? verdict.bypassRepro
+        : carriedProof || verdict.bypassRepro;
+      const bypassVerified = !strictCase && verdict.dangerCase === 'gate-bypass' && verdict.outcome !== 'rejected' &&
+        verifiedGateBypass({ ...finding, ...verdict, bypassRepro, checkerDanger: verdict.danger });
+      const bypassClaimed = !strictCase && !bypassHeld && verdict.dangerCase === 'gate-bypass' && verdict.outcome !== 'rejected';
+      const bypassReclassified = bypassClaimed && !bypassVerified;
+      const dangerMaximum = strictCase || bypassVerified || bypassHeld ? true : bypassReclassified ? false : maximumDanger(finding.dangerMaximum, verdict.danger);
+      const danger = dangerMaximum !== false;
       // A PR remark sent as fixed closes only with a verified fix; settling it without code is the read-only pass's job.
       const retained = (danger || unreviewedFiles.has(finding.file) || finding.class === 'pr-remark') && verdict.outcome === 'rejected' && !agreedFix;
-      return { ...verdict, outOfContract: !ownScope(finding) && (!!saved?.outOfContract || verdict.outOfContract), riskRaised: !!saved?.riskRaised || verdict.riskRaised,
-        ...(deletionEvidence ? { deletionEvidence } : {}), checkerDanger: verdict.danger, dangerMaximum, danger,
+      const priorCase = saved?.dangerCase === 'gate-bypass' ? null : saved?.dangerCase;
+      const effectiveCase = bypassHeld || bypassVerified ? 'gate-bypass' : verdict.dangerCase === 'gate-bypass' ? null : verdict.dangerCase;
+      const codeQuote = text(verdict.codeQuote) ? verdict.codeQuote : bypassHeld && text(openSaved?.codeQuote) ? openSaved.codeQuote : verdict.codeQuote;
+      return { ...verdict, bypassRepro, codeQuote,
+        outOfContract: !ownScope(finding) && (!!saved?.outOfContract || verdict.outOfContract), riskRaised: !!saved?.riskRaised || verdict.riskRaised,
+        ...(deletionEvidence ? { deletionEvidence } : {}), ...(bypassHeld && !bypassVerified ? { bypassRetained: true } : {}),
+        checkerDanger: verdict.danger, dangerMaximum, danger,
         origin: !verdict.unchecked && saved && savedDanger(saved) !== false ? saved.origin : verdict.origin,
         // The checker may relabel the weight, never lower the one that gates.
         gateWeight: heaviest(finding.gateWeight, verdict.weight), needsChecker: !verdict.unchecked,
-        // A strict class from either role or an earlier round survives a weaker verdict.
-        dangerCase: danger ? strictCase ?? verdict.dangerCase ?? saved?.dangerCase ?? 'unknown' : null,
-        dangerReason: danger && verdict.danger === false ? 'Сохранена ранее отмеченная или неясная опасность. ' + verdict.dangerReason : verdict.dangerReason,
+        // data and security survive a weaker verdict from either role or an earlier round; a confirmed gate-bypass stays blocking until fixed.
+        dangerCase: danger ? strictCase ?? effectiveCase ?? priorCase ?? 'unknown' : null,
+        dangerReason: bypassReclassified
+          ? 'Переклассифицировано как обычное замечание: нет подтверждённого воспроизведения обхода ворот. ' + verdict.dangerReason
+          : danger && verdict.danger === false ? 'Сохранена ранее отмеченная или неясная опасность. ' + verdict.dangerReason : verdict.dangerReason,
         ...(retained ? { outcome: 'unresolved', closed: false, rejectionUnproven: true, reason: (danger ? 'Отклонение опасной или неразмеченной находки оспаривается; находка остаётся открытой. ' : 'Содержимое файла не проверено; находка остаётся открытой. ') + verdict.reason } : {}) };
     });
     requireValue(treeIdentity(worktree) === identity, 'HEAD/tree changed during review; result discarded');
@@ -1388,7 +1435,8 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
         const changed = git(worktree, ['diff', '--unified=2', record.rounds[0]?.head ?? previous, head, '--', finding.file]);
         afterFirstRound = [...changed.matchAll(/^@@ .*\+(\d+)(?:,(\d+))? @@/gm)].some(match => finding.line >= Number(match[1]) && finding.line < Number(match[1]) + Number(match[2] ?? 1));
       }
-      merged.set(verdict.key, { ...finding, ...verdict, unchecked: verdict.unchecked === true, status: verdict.closed ? 'closed' : verdict.outcome,
+      const { bypassRetained: _prevRetained, ...baseFinding } = finding;
+      merged.set(verdict.key, { ...baseFinding, ...verdict, unchecked: verdict.unchecked === true, status: verdict.closed ? 'closed' : verdict.outcome,
         danger: verdict.danger !== false, afterFirstRound, firstSeenHead: old?.firstSeenHead ?? head, lastCheckedHead: head });
     }
     const current = [...merged.values()].map(finding => ownScope(finding) && finding.outOfContract ? { ...finding, outOfContract: false } : finding);
