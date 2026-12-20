@@ -347,11 +347,12 @@ test('MONO-933: persisted >50KB list_comments does not brick QA, parent or stage
   assert.throws(() => replay([...pubStart, use('w1', 'save_comment', { issueId: issue, body })],
     { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
     /сохранён в файл.*limit/u);
-  // A tampered save_comment body or non-error execution is never excused even after persisted list_comments.
+  // A save_comment with is_error: true (e.g. timeout) after persisted list_comments is NEVER excused, preventing duplicate writes.
   assert.throws(() => replay([
     ...pubStart,
-    use('tampered', 'save_comment', { issueId: issue, body: 'tampered' }), rawRes('tampered', 'blocked', true),
-    use('s1', 'list_comments', { issueId: issue, limit: 1 }),
+    use('timed-out', 'save_comment', { issueId: issue, body }), rawRes('timed-out', 'Request timed out', true),
+    use('s1', 'list_comments', { issueId: issue, limit: 1 }), okRes('s1', { comments: [], hasNextPage: false }),
+    use('dup', 'save_comment', { issueId: issue, body }),
   ], { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
   /сохранён в файл.*limit/u);
   assert.throws(() => replay([
@@ -360,13 +361,8 @@ test('MONO-933: persisted >50KB list_comments does not brick QA, parent or stage
     use('s1', 'list_comments', { issueId: issue, limit: 1 }),
   ], { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
   /сохранён в файл.*limit/u);
-  // A valid-body save_comment blocked by PreToolUse stays in the append-only transcript and still allows paginated recovery.
-  const afterBlockedWrite = [
-    ...pubStart,
-    use('w0', 'save_comment', { issueId: issue, body }), rawRes('w0', 'PreToolUse hook error: ответ list_comments сохранён в файл', true),
-  ];
   const page2Persisted = [
-    ...afterBlockedWrite,
+    ...pubStart,
     use('p1', 'list_comments', { issueId: issue, limit: 2 }), okRes('p1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
     use('p2', 'list_comments', { issueId: issue, limit: 2, cursor: c1 }), rawRes('p2', persisted),
   ];
@@ -388,7 +384,8 @@ test('MONO-933: persisted >50KB list_comments does not brick QA, parent or stage
   assert.doesNotThrow(() => replay(recovered,
     { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body, complete: true }));
 
-  // 3. Uncertain QA write cannot be reconciled by a persisted list_comments.
+  // 3. Uncertain QA write cannot be reconciled by a persisted list_comments,
+  // and a blocked stale-cursor retry during reconciliation does not prevent page-1 recovery.
   const uncertainWrite = [
     ...qaInit, { type: 'instruction' },
     use('r1', 'get_issue', { id: issue }), okRes('r1', { ...task, attachments: [] }),
@@ -399,6 +396,20 @@ test('MONO-933: persisted >50KB list_comments does not brick QA, parent or stage
   assert.throws(() => replay(uncertainWrite,
     { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body, complete: true }),
     /завершения записи/);
+  const uncertainCursorBlocked = [
+    ...uncertainWrite,
+    use('rec-p1', 'list_comments', { issueId: issue, limit: 2 }), okRes('rec-p1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
+    use('rec-p2', 'list_comments', { issueId: issue, limit: 2, cursor: c1 }), rawRes('rec-p2', persisted),
+    use('rec-bad-cursor', 'list_comments', { issueId: issue, limit: 1, cursor: c1 }),
+  ];
+  assert.throws(() => replay(uncertainCursorBlocked,
+    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
+    /сохранён в файл.*без cursor.*limit/u);
+  assert.doesNotThrow(() => replay([
+    ...uncertainCursorBlocked, rawRes('rec-bad-cursor', 'blocked', true),
+    use('rec-ok1', 'list_comments', { issueId: issue, limit: 1 }), okRes('rec-ok1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
+    use('rec-ok2', 'list_comments', { issueId: issue, limit: 1, cursor: c1 }), okRes('rec-ok2', { comments: [{ id: reportId, body, parentId: null }], hasNextPage: false }),
+  ], { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body, complete: true }));
 
   // 4. Parent (orchestrator) and stage (handoff) survive persisted list_comments without granting unread comment edits.
   const parentTools = new Set([linear + 'get_project', linear + 'get_issue', linear + 'list_comments', linear + 'save_comment']);

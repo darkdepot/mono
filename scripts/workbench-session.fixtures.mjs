@@ -3365,14 +3365,8 @@ test('MONO-933: QA publication on >50KB comments recovers from persisted-output 
   f.child.push({ type: 'tool_result', tool_use_id: 'pub-big', content: [{ type: 'text', text: persisted }] });
   f.sync();
 
-  // Append-only transcript: PreToolUse rejects save_comment with persisted-output guidance and leaves the error result in the log.
-  const blockedWrite = use('blocked-write', linear + 'save_comment', { issueId: issue, body });
-  f.child.push(blockedWrite);
-  f.sync();
-  const blockedRes = f.hookRun(blockedWrite);
-  refused(blockedRes, /сохранён в файл.*limit/u);
-  f.child.push({ type: 'tool_result', tool_use_id: blockedWrite.id, is_error: true, content: blockedRes.stderr });
-  f.sync();
+  // PreToolUse rejects save_comment with persisted-output guidance while pages are incomplete.
+  f.action(use('blocked-write', linear + 'save_comment', { issueId: issue, body }), null, /сохранён в файл.*limit/u);
 
   // Page 1 succeeds, page 2 hits >50KB persisted-output, stale cursor retry is rejected before execution and kept in the log.
   f.action(use('p1', linear + 'list_comments', { issueId: issue, limit: 2 }),

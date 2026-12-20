@@ -541,45 +541,15 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       otherIssues.has(a.issueId ?? a.issue ?? (op === 'save_issue' ? a.id : null)) ||
       otherDocuments.has(a.documentId ?? (op === 'save_document' ? a.id : null));
   }
-  function canExcusePersistedBlock(op, a) {
-    if (!qa || !persistedComments || !confirmed || pendingIssues.size || !a || typeof a !== 'object' || Array.isArray(a)) return false;
+  function canExcuseBlockedCursor(op, a) {
+    if (!qa || op !== 'list_comments' || !confirmed || pendingIssues.size || !a || typeof a !== 'object' || Array.isArray(a)) return false;
     try {
-      if (op === 'list_comments') {
-        only(a, 'projectId issueId documentId orderBy cursor limit');
-        parent(a);
-        return has(a, 'cursor') && !pages.canContinue(a);
-      }
-      if (pages.complete()) return false;
-      checkReport();
-      if (op === 'save_comment') {
-        only(a, 'id body projectId documentId issueId parentId');
-        need(!has(a, 'id') && !has(a, 'parentId') && publicationBody && a.body === publicationBody());
-        need(!seenBodies.has(a.body) && ![...seenBodies].some(body => launch && body.includes(launch.id)));
-        parent(a, true);
-        need(resourcesRead);
-        return true;
-      }
-      if (op === 'prepare_attachment_upload' || op === 'create_attachment_from_upload') {
-        need(target.issueId && a.issue === target.issueId && issues.has(a.issue));
-        checkResource(a.title ?? a.filename);
-        const expected = launch?.mainVideo?.split('/').at(-1);
-        if (op === 'prepare_attachment_upload') {
-          only(a, 'issue filename contentType size title subtitle');
-          need(expected && a.filename === expected && (!has(a, 'title') || a.title === a.filename));
-        } else {
-          only(a, 'issue assetUrl title subtitle');
-          need(expected && a.title === expected && nonempty(asset) && a.assetUrl === asset);
-        }
-        return true;
-      }
-      if (op === 'Bash') {
-        checkResource(a.title ?? a.filename);
-        return true;
-      }
-      return false;
+      only(a, 'projectId issueId documentId orderBy cursor limit');
+      parent(a);
+      return has(a, 'cursor') && !pages.canContinue(a);
     } catch { return false; }
   }
-  return { check, checkComments, checkUpload, canExcusePersistedBlock, persistedComments: () => persistedComments, result, reference, outside, verifyParent, unrelated, destination, newTurn, invalidateRead, get pages() { return pages; }, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
+  return { check, checkComments, checkUpload, canExcuseBlockedCursor, persistedComments: () => persistedComments, result, reference, outside, verifyParent, unrelated, destination, newTurn, invalidateRead, get pages() { return pages; }, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
     assignedIssue: () => !!target.issueId && issues.get(target.issueId) === target.issue,
     ready: () => !pendingIssues.size && (confirmed || (teamConfirmed && !attempted)),
     target: () => confirmed && creating ? { project: key, projectId: project } : target };

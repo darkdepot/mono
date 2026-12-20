@@ -308,19 +308,10 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
     const event = events[i];
     if (event.type === 'tool_result' && event.tool_use_id) outcome.set(event.tool_use_id, { event, index: i });
   }
-  const blockedByHook = (call, index) => {
+  const blockedCursorCall = (call, index) => {
     const entry = outcome.get(call.id);
-    if (!entry || !entry.event.is_error || entry.index <= index) return false;
-    if (events.slice(index + 1, entry.index).some(e => e.type === 'instruction')) return false;
-    let text;
-    try { text = resultText(entry.event.content); } catch { return false; }
-    if (!text.trim()) return false;
-    // A structured JSON error could come from Linear after execution; excuse
-    // only a plain-text PreToolUse hook block recorded before execution.
-    try {
-      const parsed = JSON.parse(text);
-      return parsed == null || typeof parsed !== 'object';
-    } catch { return true; }
+    return !!entry && entry.event.is_error === true && entry.index > index &&
+      !events.slice(index + 1, entry.index).some(e => e.type === 'instruction');
   };
   const recovery = call => {
     const op = call.name.slice(linear.length);
@@ -473,8 +464,11 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
         'нет результата предыдущего вызова. Перечитайте состояние без повтора');
       const reference = !(parent && event.id === read) && scope.reference(op, input);
       need(!reference || bundle?.mode !== 'probe', 'другая цель приватной пробы');
-      if (id === 'qa' && !reference && !pending.size && !uncertain.size && blockedByHook(event, index) &&
-          (op !== 'create_attachment_from_upload' || uploaded) && scope.canExcusePersistedBlock(op, input)) {
+      // Only a failed read-only list_comments with a stale cursor can be
+      // skipped in append-only replay, including while reconciling an
+      // uncertain write. Never excuse a write tool_use.
+      if (id === 'qa' && !reference && !pending.size && blockedCursorCall(event, index) &&
+          scope.canExcuseBlockedCursor(op, input)) {
         skippedBlocked.add(event.id);
         continue;
       }
@@ -498,11 +492,6 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       // Compare the entire command once, never parse shell syntax.
       if (id === 'qa' && name === 'Bash' && transfers.size) {
         need(put, 'повтор передачи PUT без новой подготовки');
-        if (blockedByHook(event, index) && input.command === put && !input.run_in_background &&
-            scope.canExcusePersistedBlock('Bash', prepared)) {
-          skippedBlocked.add(event.id);
-          continue;
-        }
         scope.checkUpload(prepared.title ?? prepared.filename);
         checkPut(event, prepared);
         need(input.command === put, 'команда PUT не совпадает с подготовленной передачей QA');
