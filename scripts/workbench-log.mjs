@@ -412,6 +412,13 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
           scope.outside(op, call.input, null);
           continue;
         }
+        if (parent && call.reference && op === 'list_comments' &&
+            (!target.issueId || ![target.issueId, target.issue].includes(call.input?.issueId)) &&
+            (!target.project || call.input?.projectId !== target.project) &&
+            (!target.projectId || call.input?.projectId !== target.projectId)) {
+          scope.outside(op, call.input, null);
+          continue;
+        }
         throw new Error('Linear отказал. Сверьте результат чтением без повторной записи');
       }
       // A parallel child read can precede the project result. Validate it
