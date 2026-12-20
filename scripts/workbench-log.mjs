@@ -184,13 +184,13 @@ export function helper(call, role, nested = false) {
   available(call, role, nested);
 }
 
-function search(call, role, ready, initial) {
+function search(call, role, ready, required) {
   const query = call.input.query;
   need(typeof query === 'string' && query.startsWith('select:'), 'нужна точная загрузка схемы ToolSearch');
-  for (const name of query.slice(7).split(',')) {
-    need(role.tools.includes(name) && call.tools.has(name) &&
-      (ready || name === linear + initial),
-    'схема инструмента вне поручения');
+  const names = query.slice(7).split(',');
+  if (!ready) need(names.length === 1 && names[0] === linear + required, 'схема инструмента вне поручения');
+  for (const name of names) {
+    need(role.tools.includes(name) && call.tools.has(name), 'схема инструмента вне поручения');
   }
 }
 
@@ -250,7 +250,7 @@ export function qaHistory(events, launch, target) {
         failed.clear();
       }
       const issue = event.name === linear + 'get_issue' && [target.issue, target.issueId].includes(event.input.id);
-      const comments = event.name === linear + 'list_comments' && event.input.issueId === target.issueId;
+      const comments = event.name === linear + 'list_comments' && [target.issue, target.issueId].includes(event.input.issueId);
       if (issue || comments) reads.set(event.id, { event, retry: failed.get(event.name) });
       continue;
     }
@@ -263,7 +263,7 @@ export function qaHistory(events, launch, target) {
       failed.set(name, [...(failed.get(name) ?? []), read.event, event]);
     } else if (read.retry && failed.get(name) === read.retry &&
         (name === linear + 'get_issue' ? data.uuid === target.issueId && data.id === target.issue
-          : !input.cursor && Array.isArray(data.comments))) {
+          : input.issueId === target.issueId && !input.cursor && Array.isArray(data.comments))) {
       for (const row of read.retry) recovered.add(row);
       failed.delete(name);
     }
@@ -360,12 +360,10 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       if (searches.has(event.tool_use_id)) {
         need(!event.is_error, 'нет загрузки инструмента: отказ ToolSearch при загрузке схемы Linear');
         const query = searches.get(event.tool_use_id);
-        if (firstRead) {
-          need(Array.isArray(event.content) && event.content.some(part =>
-            part?.type === 'tool_reference' && 'select:' + part.tool_name === query),
-          'нет загрузки инструмента: ToolSearch не вернул запрошенную схему Linear');
-          loaded = query;
-        }
+        need(Array.isArray(event.content) && event.content.some(part =>
+          part?.type === 'tool_reference' && 'select:' + part.tool_name === query),
+        'нет загрузки инструмента: ToolSearch не вернул запрошенную схему Linear');
+        if (firstRead) loaded = query;
         continue;
       }
       if (transfer && event.tool_use_id === transfer) {
@@ -409,6 +407,10 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
           continue;
         }
         if (parent && (call.reference || ready()) && ['get_project', 'get_issue', 'get_document', 'get_team'].includes(op)) {
+          scope.outside(op, call.input, null);
+          continue;
+        }
+        if (parent && call.reference && op === 'list_comments' && !scope.ownsCommentParent(call.input)) {
           scope.outside(op, call.input, null);
           continue;
         }
@@ -457,7 +459,7 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
     if (name === 'ToolSearch') {
       if (firstRead) need(input.query === 'select:' + linear + scope.initial(),
         'нет загрузки инструмента: нужна точная схема ' + linear + scope.initial());
-      search(event, role, ready(), linked && scope.initial());
+      search(event, role, ready(), linked && scope.requiredRead());
       if (!ready()) searches.set(event.id, input.query);
     } else if (name.startsWith(linear)) {
       need(event.tools.has(name), 'инструмент отсутствует в текущем подключении');

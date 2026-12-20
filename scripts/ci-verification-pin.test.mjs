@@ -283,7 +283,7 @@ test("MONO-883 U6/U15 rollback end-to-end: disabling releaseVerification is refu
 
   //    (c) publishPackRelease & releaseVerificationRequired treat releaseVerification as enabled and state the reason (even with no prior published releases!).
   const ghEmpty = args => {
-    if (args.includes("repos/example/mono/releases")) return JSON.stringify([[]]);
+    if (args.some(arg => arg.startsWith("repos/example/mono/releases"))) return JSON.stringify([[]]);
     throw new Error(`unexpected gh ${args.join(" ")}`);
   };
   const reqActive = releaseVerificationRequired({ repo: f.repo, tag: "v1.1.0", commit: r11.sha, root: f.root, githubRepo: "example/mono", gh: ghEmpty, env: f.env });
@@ -332,7 +332,7 @@ test("MONO-883 U6/U15 rollback end-to-end: disabling releaseVerification is refu
   assert.deepEqual(checkUnblocked.errors, [], checkUnblocked.errors.join("; "));
 
   const ghWithPrev10 = args => {
-    if (args.includes("repos/example/mono/releases")) return JSON.stringify([[{ tag_name: "v1.0.0", draft: false }]]);
+    if (args.some(arg => arg.startsWith("repos/example/mono/releases"))) return JSON.stringify([[{ tag_name: "v1.0.0", draft: false }]]);
     if (args.includes(`repos/example/mono/statuses/${r11.sha}`)) return JSON.stringify({ context: RELEASE_VERIFICATION_CONTEXT, state: "success", id: 1 });
     if (args.includes(`repos/example/mono/commits/${r11.sha}/status`)) return JSON.stringify({ statuses: [{ context: RELEASE_VERIFICATION_CONTEXT, state: "success", id: 1, updated_at: "2026-12-20T00:00:00Z" }] });
     throw new Error(`unexpected gh ${args.join(" ")}`);

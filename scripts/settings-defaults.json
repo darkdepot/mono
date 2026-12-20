@@ -3,6 +3,7 @@
   "fullSet": true,
   "greptileModes": ["none", "own", "on-demand"],
   "design": { "askOnce": true },
+  "linearEstimates": { "scale": "tshirt" },
   "models": {
     "families": { "gpt": "codex", "claude": "claude", "antigravity": "antigravity" },
     "aliases": { "gpt-latest": "gpt", "claude-latest": "claude" },

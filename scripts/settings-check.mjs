@@ -26,6 +26,7 @@ import { attemptState, unfinishedCiPinnedAttempts } from './orchestrator/command
 import { ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { validateConfig } from './project-config.mjs';
+import { validateLinearEstimatesConfig } from './linear-estimates.mjs';
 import { ROLE_LABELS } from './settings-show.mjs';
 import { deliveryReadiness, workerTransport } from './worker-transport.mjs';
 import { checkSettingsModels } from './login-preflight.mjs';
@@ -456,7 +457,7 @@ export function legacyOffers(config, packRoot = OWN_ROOT) {
 // separately and stay pinned.
 // Choices written by the pack: design settings, QA settings, and model selections.
 const CHOICE_FIELDS = [/^design\.tool$/, /^design\.parts\.[A-Za-z0-9_-]+\.(path|tool|main|sandbox)$/,
-  /^qa(\.|$)/, /^models\.roles\.[A-Za-z0-9_-]+\.(model|engine|transport|effort)$/];
+  /^qa(\.|$)/, /^models\.roles\.[A-Za-z0-9_-]+\.(model|engine|transport|effort)$/, /^linearEstimates\.scale$/];
 function leaves(value, prefix = '') {
   return object(value) && Object.keys(value).length ? Object.entries(value).flatMap(([key, entry]) => leaves(entry, prefix ? `${prefix}.${key}` : key)) : [[prefix, value]];
 }
@@ -649,6 +650,8 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
       }
     }
   } catch (error) { result.errors.push(error.message); }
+  try { validateLinearEstimatesConfig(merged.linearEstimates); }
+  catch (error) { result.errors.push(error.message); }
   let workers = [];
   try { workers = workerAssignments(config, packRoot); }
   catch (error) { result.errors.push(error.message); }

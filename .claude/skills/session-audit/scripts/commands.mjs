@@ -181,11 +181,11 @@ export function silentMinutes(sessionId, config, env, now) {
 function buildCollection({ config, env, repo, window, passUuid, startedAt, dataRoot, revisitTails = [] }) {
   const index = new TagIndex(repo);
   const problems = [];
-  const { sessions, forkParentKeys, tails, skipped } = loadAllSessions({ config, env, index, window, problems });
+  const { sessions, graphSessions, forkParentKeys, tails, skipped } = loadAllSessions({ config, env, index, window, problems });
   failOnProblems(problems);
   const orchRoot = orchestratorRoot(env);
   const revisit = new Set(revisitTails.map((tail) => `${tail.file}|${tail.offset}`));
-  const { sessions: described, excluded, read } = describeSessions({ sessions, window, config, env, orchRoot, forkParentKeys, revisit });
+  const { sessions: described, excluded, read } = describeSessions({ sessions, graphSessions, window, config, env, orchRoot, forkParentKeys, revisit });
   const sources = collectSources(orchRoot, window, config, env);
   const queueLength = readQueue(dataRoot).length;
   const map = {

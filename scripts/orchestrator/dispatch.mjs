@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { atomicJson, canonical, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, validateEvidenceGrants, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { extractSnapshot, section, extractSizeForecast } from "./snapshot.mjs";
+import { TSHIRT_SIZES } from "../change-size.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
 import { copyChainSnapshot } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply, validatePreapplyDelivery } from "./preapply.mjs";
@@ -81,12 +82,18 @@ export async function dispatch(args) {
 
 async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   allowedFlags(args, [...(checkSnapshot ? ["session", "target", "read"] : []), "issue", "root", "config", "snapshot", "risk", "critical", "profile", "handshake", "role", "reason", "full-snapshot", "preapply",
-    "skills-root", "moves", "gates", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run"]);
+    "skills-root", "moves", "gates", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run", "size-forecast"]);
   // MONO-505: a new attempt after a stalled pass names what changes in the approach.
   const approach = args["approach-changed"] === undefined ? undefined : { changed: true, reason: String(args["approach-changed"]) };
   approachChange(approach);
   if (args.release !== undefined && !["true", "false"].includes(args.release)) throw new Error("--release must be true or false");
   const release = args.release === "true";
+  let explicitForecast = null;
+  if (args["size-forecast"] !== undefined) {
+    const candidate = String(args["size-forecast"]).trim();
+    if (!TSHIRT_SIZES.includes(candidate)) throw new Error(`--size-forecast must be one of: ${TSHIRT_SIZES.join(", ")}`);
+    explicitForecast = candidate;
+  }
   const issue = args.issue;
   if (!/^[A-Z][A-Z0-9]*-\d+$/.test(issue)) throw new Error("valid --issue required");
   for (const key of ["root", "config", "snapshot"]) if (!path.isAbsolute(args[key] ?? "")) throw new Error(`absolute --${key} required`);
@@ -113,6 +120,11 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   if (manifest && !args.preapply) throw new Error("preapply section requires --preapply before spawn");
   if (args.preapply && !manifest) throw new Error("--preapply requires a preapply manifest");
   if (manifest && !issueOnly && !manifest.alreadyMaterialized) body = body.replace(/\n*$/u, "\n\n") + manifest.materialized;
+  const bodyForecast = issueOnly ? null : extractSizeForecast(body);
+  if (explicitForecast && bodyForecast && explicitForecast !== bodyForecast) {
+    throw new Error(`--size-forecast (${explicitForecast}) differs from Issue Размер: (${bodyForecast})`);
+  }
+  const sizeForecast = explicitForecast ?? bodyForecast;
   const risk = args.risk ?? settings.risk ?? /(?:Риск|risk_class)\s*[:=]\s*(tiny|standard|deep|risky)/u.exec(body)?.[1];
   const critical = args.critical ?? settings.critical ?? null;
   if (!RISK_KEYS.slice(0, 4).includes(risk) || (critical !== null && (risk !== "risky" || !critical.trim()))) throw new Error("approved risk/critical required");
@@ -199,7 +211,6 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const modelRoutes = JSON.parse(run("spawn.mjs", ["--pins", modelFile]));
   const mode = shipBotMode(baseConfig);
   const shipRepo = githubRepo(git(repo, 'remote', 'get-url', 'origin'));
-  const sizeForecast = issueOnly ? null : extractSizeForecast(body);
   const pins = { ...gate, ...(shipRepo ? { shipRepo } : {}), release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", handshake, profile,
     risk, critical, afk, openDecisions, workerWritableRoots: roots, packageKind: seam.package_kind,
     ...(sizeForecast ? { sizeForecast } : {}),
@@ -349,7 +360,7 @@ if (isMain(import.meta.url)) {
   enableLoginProbe(); // MONO-516: the real CLI login probe runs only from the entry points
   try {
     const args = commandFlags(process.argv.slice(2), ["preapply", "full-snapshot", "live-run"]);
-    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON]\nExplicit facts: --moves JSON --open-decisions N --verification JSON [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. --preapply applies approved .agents/ bytes under a configured mandate before start gates. Project repo derives from the config path; worktree .worktrees/KEY and branch mono/key start at origin/main; an existing branch gets the pinned base merged as a merge commit at launch, or a refusal that changes nothing. Issue-only uses issue-only.json with marker/label/fingerprint/config/ownerApproval/seam; no Project docs; --owner-comments FILE (a fresh list_comments read of the Issue) re-verifies the owner's latest approval with resolve-issue-context --verify-owner, or the task does not start. For a delegated small fix from a tester report, pass --source-comments FILE (a fresh list_comments read of the source Issue). For a code-review finding, name the source Issue, attempt, host review receipt and finding key in the approval. --source-comments is only for tester reports. Every pre-spawn refusal leaves attempts unregistered.");
+    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL]\nExplicit facts: --moves JSON --open-decisions N --verification JSON [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. --preapply applies approved .agents/ bytes under a configured mandate before start gates. Project repo derives from the config path; worktree .worktrees/KEY and branch mono/key start at origin/main; an existing branch gets the pinned base merged as a merge commit at launch, or a refusal that changes nothing. Issue-only uses issue-only.json with marker/label/fingerprint/config/ownerApproval/seam; no Project docs; --owner-comments FILE (a fresh list_comments read of the Issue) re-verifies the owner's latest approval with resolve-issue-context --verify-owner, or the task does not start. For a delegated small fix from a tester report, pass --source-comments FILE (a fresh list_comments read of the source Issue). For a code-review finding, name the source Issue, attempt, host review receipt and finding key in the approval. --source-comments is only for tester reports. Every pre-spawn refusal leaves attempts unregistered.");
     else console.log(JSON.stringify(await dispatch(args)));
   } catch (error) { console.error(`dispatch: ${error.message}`); process.exitCode = 1; }
 }

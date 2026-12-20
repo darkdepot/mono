@@ -331,7 +331,21 @@ that passed or none saved; a failed or open one reaches the closeout only) (open
 `remarks.json` entries and the `polish`/`standGap` rows of their `gate.json`, ids
 prefixed by the source task, once each; a gate row is the ledger entry only for the
 same finding: bug, build, scope and pass). Changes go through its own PR, ship, QA
-and `mono:deploy`; the project pass runs on its build, a defect there is a held-chain
+and `mono:deploy`; for a polish task of a new-rule sized package (legacy-package
+polish tasks are excluded per U3 and keep their prior flow without a Linear
+estimate or `--size-forecast`), before launching a polish task that needs a PR,
+the orchestrator does NOT edit the polish Issue body or the package record
+(scope, record hash, and IS-003/IS-004 stay unchanged). Instead, it forecasts
+the polish T-shirt size from the QA noise rows, reads effective
+`linearEstimates.scale` via `settings-show.mjs --repo <product> --json` /
+`readSettings` (merging `.agents/mono-workflow.choices.json` over
+`.agents/mono-workflow.config.json`; default `tshirt`), sets the Linear
+`estimate` using the same separate-update and read-back rule
+(`scripts/linear-estimates.mjs`), records the forecast T-shirt line (and any S1
+estimate-failure wording) in its QA/closeout comment, and passes
+`--size-forecast <XS|S|M|L|XL>` to `dispatch.mjs` so launch pins carry
+`sizeForecast` into every review line and the merge closeout `Размер:` line.
+The project pass runs on its build, a defect there is a held-chain
 task and touched looks are rechecked on the chain's last build. That project pass
 carries the polish duty whenever a polish task on the new rules is held before it
 or merged after its polish pass: save its `project-expected.json` with `polish: true`,
@@ -361,7 +375,11 @@ the four lists and, on success, marks the row `closedWithoutChanges` with
 defect on `main-final` is a fix task from current main with an ordinary PR; after it
 merges, the polish closes on the new main SHA and touched looks are rechecked
 there. Log the closure time in the ledger (measurement). Close the task and the
-project with all four lists; the project closes without a proven mobile release by
+project with all four lists; for a new-rule sized package (excluding legacy-package
+polish tasks), a polish task closed without a PR must remain without a Linear
+estimate (clear it with `estimate: null` and read back if an estimate had already
+been set) and its closeout comment carries «без прогноза, без PR». The
+project closes without a proven mobile release by
 the result's `closing` line verbatim: «мобильный выпуск решает владелец». Without a
 project the polish task comes from `mono:issue` (`skills/issue/references/polish.md`);
 a stand gap still out of reach closes with it in the final comment, no new polish.
@@ -375,7 +393,7 @@ After green Ship and Independent QA above, invoke `mono:deploy` in this product'
 session; its script owns the merge, version proof, checks, rollback and outcome.
 It closes the Issue on merge and publishes an update only after delivery; retain
 proof and retire the worker after closeout. No deploy worker.
-Merge waits up to 8 min for the main check; on `waiting-validation` repeat the same call, no polling.
+Merge waits up to 4 min for the main check; on `waiting-validation` repeat the same call, no polling.
 
 ## Monitoring Protocol
 

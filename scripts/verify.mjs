@@ -14,9 +14,9 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_JOBS = 4;
 
 function usage(exitCode = 2) {
-  console.error("Usage: node scripts/verify.mjs [--machine <i>/<n> [--report <file>]] [--timings <dir>]");
-  console.error("       node scripts/verify.mjs --list [--machines <n>]");
-  console.error("       node scripts/verify.mjs --collect <dir> --machines <n>");
+  console.error("Usage: node scripts/verify.mjs [--machine <i>/<n> [--report <file>]] [--timings <dir>] [--pr-scope]");
+  console.error("       node scripts/verify.mjs --list [--machines <n>] [--pr-scope]");
+  console.error("       node scripts/verify.mjs --collect <dir> --machines <n> [--pr-scope]");
   console.error("");
   console.error("Without options every check runs on this machine.");
   console.error("Options:");
@@ -24,6 +24,7 @@ function usage(exitCode = 2) {
   console.error("  --report <file>    Write local or machine results as JSON");
   console.error("  --rerun-failed <file>  Retry failed units from a local report on this clean HEAD");
   console.error("  --timings <dir>    Write per-test JUnit timings of node --test checks");
+  console.error("  --pr-scope         On a PR touching only docs/changelog/plans/SECURITY.md, plan only doc checks");
   console.error("  --list             Print the plan as JSON (with --machines: the machine split)");
   console.error("  --collect <dir>    Check that the part reports in <dir> cover the whole plan");
   console.error("                     for this commit, once each, all green");
@@ -59,6 +60,8 @@ function parseArgs(argv) {
       options.retry = path.resolve(value());
     } else if (arg === "--timings") {
       options.timings = path.resolve(value());
+    } else if (arg === "--pr-scope") {
+      options.prScope = true;
     } else if (arg === "--list") {
       options.list = true;
     } else if (arg === "--collect") {
@@ -111,10 +114,37 @@ function whitespaceCheckArgs() {
 
 const whitespaceArgs = whitespaceCheckArgs();
 
+// Fail-closed PR scope: only a PR whose diff against origin/$GITHUB_BASE_REF
+// stays strictly inside docs/, changelog.d/, plans/ or SECURITY.md uses the
+// docs-only plan. Any other file, rename from outside, missing ref or git error
+// runs the full suite. Push-to-main and local runs never pass --pr-scope.
+const DOCS_ONLY_PATH = /^(?:docs\/(?:.+\.md|sources\.lock\.json)|changelog\.d\/[^/]+\.md|plans\/.+\.md|SECURITY\.md)$/;
+const DOCS_ONLY_STEPS = new Set([
+  "whitespace", "lint-artifacts", "retired-adapters", "docs-check", "docs-check-test",
+  "prose-check", "wiki-sync", "read-budget", "release-notes", "verify-plan",
+]);
+function resolveScope(prScope) {
+  if (!prScope) return "full";
+  const baseRef = process.env.GITHUB_BASE_REF;
+  if (!baseRef) return "full";
+  try {
+    execFileSync("git", ["rev-parse", "--verify", `origin/${baseRef}`], { cwd: root, env: verificationEnv, stdio: "ignore" });
+    const raw = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", `origin/${baseRef}...HEAD`], {
+      cwd: root, env: verificationEnv, encoding: "utf8",
+    });
+    const files = raw.split("\0").filter(Boolean);
+    if (files.length > 0 && files.every((file) => DOCS_ONLY_PATH.test(file))) return "docs-only";
+  } catch {
+    // Missing base ref or unreadable diff fails closed to the full suite.
+  }
+  return "full";
+}
+
 // The project skill .claude/skills/session-audit keeps its tests next to its
 // scripts; the step finds every *.test.mjs there, so new test files need no edit
-// here. No test file found is a failure, not a silent pass.
-function sessionAuditTestStep() {
+// here. Split across two units when multiple files exist so it stays off the CI
+// critical path. No test file found is a failure, not a silent pass.
+function sessionAuditTestSteps() {
   const dir = ".claude/skills/session-audit/scripts";
   let files = [];
   try {
@@ -123,30 +153,40 @@ function sessionAuditTestStep() {
     files = [];
   }
   const label = "node --test session-audit skill";
-  const id = "session-audit", weight = 18;
   if (files.length === 0) {
-    return { id, weight, label, cmd: "node", cmdArgs: ["-e", `console.error("no *.test.mjs in ${dir}"); process.exit(1);`] };
+    return [{ id: "session-audit", weight: 18, label, cmd: "node", cmdArgs: ["-e", `console.error("no *.test.mjs in ${dir}"); process.exit(1);`] }];
   }
-  return { id, weight, label, cmd: "node", cmdArgs: ["--test", ...files.map((name) => path.posix.join(dir, name))] };
+  if (files.length === 1) {
+    return [{ id: "session-audit", weight: 18, label, cmd: "node", cmdArgs: ["--test", path.posix.join(dir, files[0])] }];
+  }
+  const groups = [[], []];
+  files.forEach((name, index) => groups[index % 2].push(path.posix.join(dir, name)));
+  return groups.map((group, index) => ({
+    id: `session-audit-${index + 1}`,
+    weight: index === 0 ? 14 : 18,
+    label: `${label} [${index + 1}/2]`,
+    cmd: "node",
+    cmdArgs: ["--test", ...group],
+  }));
 }
 
 const steps = [
-  { id: "deploy", weight: [9, 15, 20, 9, 10, 13, 13, 14, 12, 12, 17, 11], shards: 12, label: "node --test deploy", cmd: "node", cmdArgs: ["--test", "scripts/deploy.test.mjs"] },
+  { id: "deploy", weight: [10, 18, 25, 10, 15, 11, 16, 14, 13, 18, 11, 10], shards: 12, label: "node --test deploy", cmd: "node", cmdArgs: ["--test", "scripts/deploy.test.mjs"] },
   // A green run still shows both budget lines: bytes, ceiling and what remains.
   { id: "read-budget", weight: 1, label: "node scripts/read-budget.mjs", cmd: "node", cmdArgs: ["scripts/read-budget.mjs", "--advisory"], echo: /^(?:Read budget|Deploy):/ },
-  { id: "pack-install", weight: [59, 57, 77, 49, 61, 68, 44], shards: 7, label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
-  { id: "codex-gpt-rights", weight: 10, label: "node --test Codex GPT rights probe", cmd: "node", cmdArgs: ["--test", "scripts/codex-gpt-rights-probe.test.mjs"] },
+  { id: "pack-install", weight: [21, 19, 21, 19, 11, 32, 11, 11, 10, 15, 6, 9, 7, 26, 17, 7, 19, 15, 13, 13, 19, 11, 22, 22, 16], shards: 25, label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
+  { id: "codex-gpt-rights", weight: 7, label: "node --test Codex GPT rights probe", cmd: "node", cmdArgs: ["--test", "scripts/codex-gpt-rights-probe.test.mjs"] },
   { id: "wiki-sync", weight: 8, label: "node --test wiki sync program", cmd: "node", cmdArgs: ["--test", "scripts/wiki-sync.test.mjs"] },
-  { id: "wall-channels", weight: 5, label: "node --test wall channels probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-channels-probe.test.mjs"] },
-  { id: "wall-claude", weight: 29, label: "node --test Claude wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-claude-probe.test.mjs"] },
-  { id: "wall-codex", weight: [26, 25, 16, 18, 17], shards: 5, label: "node --test Codex wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-codex-probe.test.mjs"] },
-  { id: "code-review", weight: [15, 16, 13, 10, 11, 13, 21], shards: 7, label: "node --test code review rounds and dataset", cmd: "node", cmdArgs: ["--test", "scripts/code-review.test.mjs", "scripts/code-review-eval.test.mjs", "scripts/code-review-real.test.mjs", "scripts/code-review-login.test.mjs", "scripts/code-review-chunked.test.mjs", "scripts/code-review-cause.test.mjs", "scripts/host-slots.test.mjs", "scripts/review-groups.test.mjs", "scripts/login-preflight.test.mjs"] },
+  { id: "wall-channels", weight: 4, label: "node --test wall channels probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-channels-probe.test.mjs"] },
+  { id: "wall-claude", weight: 32, label: "node --test Claude wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-claude-probe.test.mjs"] },
+  { id: "wall-codex", weight: [12, 12, 14, 7, 6, 7, 6, 9, 8], shards: 9, label: "node --test Codex wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-codex-probe.test.mjs"] },
+  { id: "code-review", weight: [9, 16, 19, 10, 7, 10, 16], shards: 7, label: "node --test code review rounds and dataset", cmd: "node", cmdArgs: ["--test", "scripts/code-review.test.mjs", "scripts/code-review-eval.test.mjs", "scripts/code-review-real.test.mjs", "scripts/code-review-login.test.mjs", "scripts/code-review-chunked.test.mjs", "scripts/code-review-cause.test.mjs", "scripts/host-slots.test.mjs", "scripts/review-groups.test.mjs", "scripts/login-preflight.test.mjs"] },
   // Kept whole until MONO-713 settles its timing fixes in this file.
   { id: "claude-login", weight: 1, label: "node --test Claude login", cmd: "node", cmdArgs: ["--test", "scripts/claude-login.test.mjs"] },
-  { id: "skills", weight: [21, 23, 24], shards: 3, label: "node --test skills probe samples", cmd: "node", cmdArgs: ["--test", "scripts/skills-probe.test.mjs", "scripts/skills-owner.test.mjs", "scripts/skills-run.test.mjs", "scripts/skills-trace.test.mjs", "scripts/skills-proof.test.mjs", "scripts/skills-records.test.mjs", "scripts/skills-process.test.mjs", "scripts/skills-catalog.test.mjs", "scripts/skills-dialogue.test.mjs", "scripts/skills-window-roles.test.mjs", "scripts/skills-release.test.mjs"] },
-  { id: "sim-seats", weight: [11, 8, 8], shards: 3, label: "node --test simulator seats", cmd: "node", cmdArgs: ["--test", "--test-timeout=120000", "scripts/sim-seats.test.mjs"] },
-  { id: "qa", weight: 8, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-certificate.test.mjs", "scripts/qa-evals.test.mjs", "scripts/ship-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-publication.test.mjs"] },
-  { id: "qa-gpt-launch", weight: [29, 20], shards: 2, label: "node --test QA GPT launch", cmd: "node", cmdArgs: ["--test", "scripts/qa-gpt-launch.test.mjs"] },
+  { id: "skills", weight: [10, 10, 12, 15, 8], shards: 5, label: "node --test skills probe samples", cmd: "node", cmdArgs: ["--test", "scripts/skills-probe.test.mjs", "scripts/skills-owner.test.mjs", "scripts/skills-run.test.mjs", "scripts/skills-trace.test.mjs", "scripts/skills-proof.test.mjs", "scripts/skills-records.test.mjs", "scripts/skills-process.test.mjs", "scripts/skills-catalog.test.mjs", "scripts/skills-dialogue.test.mjs", "scripts/skills-window-roles.test.mjs", "scripts/skills-release.test.mjs"] },
+  { id: "sim-seats", weight: [8, 6, 8], shards: 3, label: "node --test simulator seats", cmd: "node", cmdArgs: ["--test", "--test-timeout=120000", "scripts/sim-seats.test.mjs"] },
+  { id: "qa", weight: 6, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-certificate.test.mjs", "scripts/qa-evals.test.mjs", "scripts/ship-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-publication.test.mjs"] },
+  { id: "qa-gpt-launch", weight: [8, 7, 20, 8], shards: 4, label: "node --test QA GPT launch", cmd: "node", cmdArgs: ["--test", "scripts/qa-gpt-launch.test.mjs"] },
   { id: "whitespace", weight: 1, label: `git ${whitespaceArgs.join(" ")}`, cmd: "git", cmdArgs: whitespaceArgs },
   { id: "check-project-config", weight: 1, label: "node --check scripts/project-config.mjs", cmd: "node", cmdArgs: ["--check", "scripts/project-config.mjs"] },
   { id: "check-lint-artifacts", weight: 1, label: "node --check scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["--check", "scripts/lint-mono-artifacts.mjs"] },
@@ -155,31 +195,30 @@ const steps = [
   { id: "check-watch-workers", weight: 1, label: "node --check scripts/watch-workers.mjs", cmd: "node", cmdArgs: ["--check", "scripts/watch-workers.mjs"] },
   { id: "check-verify", weight: 1, label: "node --check scripts/verify.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify.mjs"] },
   { id: "lint-artifacts", weight: 1, label: "node scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["scripts/lint-mono-artifacts.mjs"] },
+  { id: "retired-adapters", weight: 1, label: "node scripts/validate-workflow.mjs --retired-adapters-only", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs", "--retired-adapters-only"] },
   { id: "release-notes", weight: 2, label: "node --test release notes fixtures", cmd: "node", cmdArgs: ["--test", "scripts/release-notes.test.mjs", "scripts/worktree-fingerprint.test.mjs"] },
   { id: "pack-release", weight: 5, label: "node --test pack release verification", cmd: "node", cmdArgs: ["--test", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs"] },
-  { id: "verify-plan", weight: 6, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
+  { id: "verify-plan", weight: 10, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
   // A green run still names the wiki pages whose sources changed since they were last read.
   { id: "docs-check", weight: 1, label: "node scripts/docs-check.mjs", cmd: "node", cmdArgs: ["scripts/docs-check.mjs"], echo: /^Docs:/ },
   { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs"] },
   { id: "prose-check", weight: 1, label: "node --test prose check", cmd: "node", cmdArgs: ["--test", "scripts/prose-check.test.mjs"] },
-  { id: "settings", weight: 13, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/design-tool.test.mjs", "scripts/codex-review-tools.test.mjs"] },
-  { id: "agent-launch", weight: [17, 15, 59, 20, 50, 19, 43, 18, 17, 31, 21, 18], shards: 12, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
-  { id: "idea-gates", weight: 38, label: "node --test idea gate fixtures", cmd: "node", cmdArgs: ["--test", "scripts/idea-gate.test.mjs", "scripts/idea-record.test.mjs", "scripts/research-gate.test.mjs", "scripts/tech-gate.test.mjs", "scripts/initiative-gate.test.mjs", "scripts/route-gate.test.mjs", "scripts/design-gate.test.mjs", "scripts/polish-gate.test.mjs"] },
-  { id: "watcher-launch", weight: [31, 21, 12], shards: 3, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
+  { id: "settings", weight: 23, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/design-tool.test.mjs", "scripts/codex-review-tools.test.mjs"] },
+  { id: "agent-launch", weight: [8, 7, 10, 46, 10, 50, 26, 25, 18, 6, 11, 5, 11, 13, 8, 8, 10, 4, 5, 8, 16, 9, 10, 19, 9], shards: 25, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
+  { id: "idea-gates", weight: [8, 12, 13], shards: 3, label: "node --test idea gate fixtures", cmd: "node", cmdArgs: ["--test", "scripts/idea-gate.test.mjs", "scripts/idea-record.test.mjs", "scripts/research-gate.test.mjs", "scripts/tech-gate.test.mjs", "scripts/initiative-gate.test.mjs", "scripts/route-gate.test.mjs", "scripts/design-gate.test.mjs", "scripts/polish-gate.test.mjs"] },
+  { id: "watcher-launch", weight: [12, 21, 6, 9, 9], shards: 5, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
   // Run the installed command scenarios immediately. In the delivery group
   // Node queued this file behind shorter files even on an otherwise idle host.
-  { id: "orchestrator-commands", weight: [34, 6, 43, 24, 9, 5, 44], shards: 7, label: "node --test orchestrator commands", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-commands.test.mjs"] },
-  { id: "delivery-runtime", weight: [19, 35, 27, 26, 14, 13], shards: 6, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
-  { id: "claude-worker", weight: [6, 24, 14, 13], shards: 4, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=1", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
-  { id: "agy-worker", weight: 2, label: "node --test Antigravity worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/agy-worker.test.mjs"] },
-  { id: "validate-workflow", weight: [31, 30, 30, 33, 27, 10, 15, 5], shards: 8, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
-  sessionAuditTestStep(),
+  { id: "orchestrator-commands", weight: [10, 6, 6, 44, 3, 12, 6, 2, 38, 29], shards: 10, label: "node --test orchestrator commands", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-commands.test.mjs"] },
+  { id: "delivery-runtime", weight: [15, 26, 23, 19, 14, 13, 14, 16], shards: 8, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
+  { id: "claude-worker", weight: [6, 17, 13, 15], shards: 4, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=1", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
+  { id: "agy-worker", weight: 14, label: "node --test Antigravity worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/agy-worker.test.mjs"] },
+  { id: "validate-workflow", weight: [28, 30, 31, 24, 38, 24, 15, 16, 15, 10], shards: 10, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
+  ...sessionAuditTestSteps(),
 ];
 
-// Each check has a stable id. Weights estimate seconds on GitHub Ubuntu.
-// Longer checks use rounded medians from runs 50606537318, 50606454067 and
-// 50609227432; agent-launch shards use per-test JUnit timings from 50606537318.
-// Stale weights never drop checks.
+// Each check has a stable id. Weights estimate seconds on GitHub Ubuntu ARM64
+// (measured from run 50693764854 across 20 runners). Stale weights never drop checks.
 for (const [index, step] of steps.entries()) {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(step.id ?? "")) throw new Error(`check ${index} needs an id`);
   const weights = Array.isArray(step.weight) ? step.weight : [step.weight];
@@ -205,20 +244,23 @@ const units = steps.flatMap((step) => step.shards === undefined
     shard: { k: index + 1, n: step.shards },
   })));
 
-// The busiest groups start several CPU-bound children on their own. Place
-// them first on different runners and leave one of the three outer queues
-// free there. The plan never depends on the CPU count of the calculating host.
+// The busiest groups start several CPU-bound children on their own or sit on
+// the single-test critical path. Place them first on different runners and
+// leave one of the three outer queues free there. The plan never depends on the
+// CPU count of the calculating host.
 const PLAN_QUEUES = 3;
-const busy = new Set(["delivery-runtime-2", "delivery-runtime-3", "validate-workflow-3", "validate-workflow-5"]);
+const busy = new Set(["agent-launch-6", "agent-launch-4", "orchestrator-commands-4", "orchestrator-commands-9", "validate-workflow-5", "validate-workflow-2", "validate-workflow-1", "delivery-runtime-2"]);
 // Several files run concurrently inside one Node test step. When two runners
 // could both start it immediately, prefer the one launching fewer such groups.
-const nested = new Set(["delivery-runtime", "code-review", "skills", "session-audit", "idea-gates", "settings", "qa"]);
-function plan(machines = 1) {
-  const order = [...units].sort((left, right) =>
+const nested = new Set(["delivery-runtime", "code-review", "skills", "session-audit", "session-audit-1", "session-audit-2", "idea-gates", "settings", "qa"]);
+function plan(machines = 1, scope = "full") {
+  const active = scope === "docs-only" ? units.filter((unit) => DOCS_ONLY_STEPS.has(unit.step)) : units;
+  const order = [...active].sort((left, right) =>
     Number(busy.has(right.id)) - Number(busy.has(left.id)) ||
     right.weight - left.weight || left.id.localeCompare(right.id));
   const queues = Array.from({ length: machines }, () => Array(PLAN_QUEUES).fill(0));
   const launching = Array(machines).fill(0);
+  const busyMachines = new Set();
   const total = (loads) => loads.reduce((sum, load) => sum + load, 0);
   const machineOf = new Map();
   for (const step of order) {
@@ -226,13 +268,19 @@ function plan(machines = 1) {
     let best = 0;
     for (let machine = 1; machine < machines; machine += 1) {
       const [low, bestLow] = [Math.min(...queues[machine]), Math.min(...queues[best])];
-      if (low === 0 && bestLow === 0 && parallel && launching[machine] !== launching[best]) {
+      const [busyNested, bestBusyNested] = [
+        nested.has(step.step) && low === 0 && busyMachines.has(machine),
+        nested.has(step.step) && bestLow === 0 && busyMachines.has(best),
+      ];
+      if (busyNested !== bestBusyNested) {
+        if (!busyNested) best = machine;
+      } else if (low === 0 && bestLow === 0 && parallel && launching[machine] !== launching[best]) {
         if (launching[machine] < launching[best]) best = machine;
       } else if (low < bestLow || (low === bestLow && total(queues[machine]) < total(queues[best]))) best = machine;
     }
     const loads = queues[best];
-    if (parallel && Math.min(...loads) === 0) launching[best] += 1;
-    if (busy.has(step.id) && total(loads) === 0) loads.pop();
+    if (parallel && Math.min(...loads) === 0) launching[best] += busy.has(step.id) ? 2 : 1;
+    if (busy.has(step.id) && total(loads) === 0) { loads.pop(); busyMachines.add(best); }
     loads[loads.indexOf(Math.min(...loads))] += step.weight;
     machineOf.set(step.id, best + 1);
   }
@@ -242,9 +290,9 @@ function plan(machines = 1) {
   }));
   const parallelism = queues.map(loads => loads.length);
   const digest = crypto.createHash("sha256")
-    .update(JSON.stringify({ machines, parallelism, units: planned.map((unit) => [unit.id, unit.machine]) }))
+    .update(JSON.stringify({ machines, scope, parallelism, units: planned.map((unit) => [unit.id, unit.machine]) }))
     .digest("hex");
-  return { machines, parallelism, digest, units: planned };
+  return { machines, scope, parallelism, digest, units: planned };
 }
 
 // Every shard of a check must report each of the check's files with the same
@@ -294,8 +342,10 @@ function headSha() {
   }
 }
 
+const runScope = resolveScope(options.prScope);
+
 if (options.list) {
-  console.log(JSON.stringify(plan(options.machines ?? 1), null, 2));
+  console.log(JSON.stringify(plan(options.machines ?? 1, runScope), null, 2));
   process.exit(0);
 }
 
@@ -303,7 +353,7 @@ if (options.list) {
 // plan, every machine reports once, every check of the plan appears exactly
 // once and passed. A missing, foreign, duplicated or red part fails the check.
 if (options.collect) {
-  const expected = plan(options.machines);
+  const expected = plan(options.machines, runScope);
   const sha = headSha();
   const problems = [];
   let files = [];
@@ -350,11 +400,11 @@ if (options.collect) {
     for (const problem of problems) console.log(`  ${problem}`);
     process.exit(1);
   }
-  console.log(`Verification passed (${expected.units.length} checks on ${expected.machines} machines, commit ${sha}).`);
+  console.log(`Verification passed (${expected.units.length} checks on ${expected.machines} machines${expected.scope === "docs-only" ? ", scope docs-only" : ""}, commit ${sha}).`);
   process.exit(0);
 }
 
-const currentPlan = plan(options.machines ?? 1);
+const currentPlan = plan(options.machines ?? 1, runScope);
 let selected = options.machine === undefined
   ? currentPlan.units
   : currentPlan.units.filter((unit) => unit.machine === options.machine);

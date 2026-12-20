@@ -79,6 +79,9 @@ function valueRows(settings) {
       }
     }
   }
+  if (effective.linearEstimates) {
+    add('linearEstimates.scale', 'Шкала оценок Linear', 'linearEstimates.scale', effective.linearEstimates.scale, sources['linearEstimates.scale']);
+  }
   for (const [key, field, stage] of [['ideaSince', 'ideaGate.since', 'Idea'], ['researchSince', 'researchGate.since', 'Research'], ['polishSince', 'polishGate.since', 'Polish']])
     if (effective.rules) add(`rules.${key}`, `Правило ${stage} действует с`, field, effective.rules[key], sources[`rules.${key}`]);
   return rows;
