@@ -19,7 +19,7 @@ import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHo
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
-import { ghJson, readPrIssueComments, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
+import { ghJson, githubRepo, readPrIssueComments, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
 import { greenShipHistory, lateRemarks, verifiesGreptileFix, commentId, isShipReply, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, urgentGreptileReply, threadEvidence, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
   waitingForGreptile, readAcceptedCalls, readGreptileDecision, greptileCallReason, requestGreptileCall, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
@@ -177,19 +177,21 @@ const openItems = findings => {
   return [...groups.values()].map(members => ({ ...members.reduce((top, item) => weightRank(item) < weightRank(top) ? item : top), members }));
 };
 const openDefects = record => openItems(leftover(record));
-// Rounds are counted per task attempt from receipt history; a task change continues the record. The strict path
-// keeps the count; the fast path has one round per contract (onContract: rounds on the current one).
+// Rounds are counted across attempts of the same issue from receipt history; a task change continues the record. The strict path
+// keeps the count across attempts; the fast path has one round per contract (onContract: rounds on the current one).
 // receipts: history in evidenceRoot, any producer or issue. reuse: a completed round on this exact head.
 const sameAttempt = (file, pinsFile) => typeof file === 'string' && path.dirname(file) === path.dirname(pinsFile);
 // MONO-483: a not-reviewed receipt names its cause; an old one without it counts as the work's own.
 const notReviewedCause = receipt => receipt.review.cause === 'environment' ? 'environment' : 'review';
-// MONO-502: sources are spent receipts of earlier attempts of the same issue on the same branch (sourceReceipts): only
-// their record carries over (carriedRecord); a round of an earlier attempt is never reused;
+// MONO-502: sources are spent receipts of earlier attempts of the same issue on the same branch (sourceReceipts):
+// their spent rounds count toward the issue's round limit and their record carries over (carriedRecord); a round of an
+// earlier attempt is never reused;
 // ancestor(a, b) says the review may build on commit a at b (the gate injects git ancestry; pure callers get equality).
 export function reviewHistory(receipts, { pins, head, base, contractDigest, retries = [], now = new Date().toISOString(), sources = [], ancestor = (a, b) => a === b }) {
   const mine = receipts.filter(receipt => receipt?.producer === REVIEW_PRODUCER && sameAttempt(receipt.pins?.file, pins.file) && receipt.review)
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
   const completed = mine.filter(receipt => receipt.review.spent === true);
+  const earlierSpent = sources.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.review?.spent === true && !sameAttempt(receipt.pins?.file, pins.file)).length;
   const same = receipt => receipt.base === base && receipt.review.contractDigest === contractDigest;
   // A not-reviewed streak belongs to one contract: a task change after restoring the CLIs may try again.
   const onHead = mine.filter(receipt => receipt.head === head && receipt.pins.file === pins.file && receipt.review.outcome !== 'refused' &&
@@ -209,7 +211,7 @@ export function reviewHistory(receipts, { pins, head, base, contractDigest, retr
     if (cut) { streak = streak.slice(index + 1); break; }
   }
   const causes = streak.flatMap(receipt => (receipt.review.failures ?? []).filter(failure => failure?.role && failure.cause).map(failure => failure.cause));
-  return { spent: completed.length, onContract: completed.filter(receipt => receipt.review.contractDigest === contractDigest).length, notReviewed: streak.length,
+  return { spent: completed.length + earlierSpent, attemptSpent: completed.length, onContract: completed.filter(receipt => receipt.review.contractDigest === contractDigest).length, notReviewed: streak.length,
     notReviewedCause: streak.length ? (streak.every(receipt => notReviewedCause(receipt) === 'environment') ? 'environment' : 'review') : null,
     notReviewedCauses: [...new Set(causes)],
     // MONO-488: what in the work kept the streak's rounds from happening, and the last reason for a line without a known cause.
@@ -221,8 +223,8 @@ export function reviewHistory(receipts, { pins, head, base, contractDigest, retr
 }
 // The record the next round continues: this attempt's latest on this base, or on an older base main moved forward from
 // (main merged into the branch). Without one, the latest record of an earlier attempt whose reviewed head and base the
-// branch still contains: its findings and last reviewed head carry over, its rounds and failures do not (a new
-// attempt counts its rounds afresh). A rewritten branch carries nothing and reads the whole change.
+// branch still contains: its findings and last reviewed head carry over, while its rounds list and failures start empty
+// for this attempt (spent rounds still count across attempts via reviewHistory). A rewritten branch carries nothing and reads the whole change.
 function carriedRecord(completed, sources, head, base, ancestor) {
   const own = completed.findLast(receipt => receipt.base === base || (ancestor(receipt.base, base) && ancestor(receipt.head, head)));
   if (own) return own.review.record ?? null;
@@ -233,8 +235,77 @@ function carriedRecord(completed, sources, head, base, ancestor) {
     // Files reviewed in every earlier attempt, not only the last: a source record may itself be a carried one.
     reviewedFiles: [...new Set([...(rest.carried?.reviewedFiles ?? []), ...rounds.flatMap(round => round.reviewedFiles ?? [])])] } };
 }
-// The first round keeps its normal fix pass. From the advisory threshold onward,
-// every open finding that can leave the review becomes an issue to file after merge.
+const isOpenCiFinding = finding => finding?.class === 'pr-remark' && (finding.source === 'ci' || /^ci /.test(finding.anchor ?? '')) && !['closed', 'rejected'].includes(finding.status);
+const ciRemarkId = value => String(value).replace(/[^A-Za-z0-9_.:/-]/g, '-').slice(0, 200);
+const passingCiCheck = check => check?.__typename === 'CheckRun'
+  ? check.status === 'COMPLETED' && ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(check.conclusion)
+  : check?.__typename === 'StatusContext' && check.state === 'SUCCESS';
+export function greenCiCheckNames(checks, head) {
+  if (!Array.isArray(checks) || !/^[a-f0-9]{40}$/.test(head ?? '')) return new Set();
+  const byName = new Map();
+  for (const check of checks) {
+    if (!check || check.head !== head) continue;
+    const name = checkName(check);
+    if (!name) continue;
+    byName.set(name, [...(byName.get(name) ?? []), check]);
+  }
+  const green = new Set();
+  for (const [name, list] of byName) if (list.length > 0 && list.every(passingCiCheck)) green.add(name);
+  return green;
+}
+function ciFindingGreen(finding, greenNames) {
+  if (!greenNames.size) return false;
+  for (const name of greenNames) {
+    if (finding.title === `CI check failed: ${name}`) return true;
+    const id = ciRemarkId(`ci:${name}`);
+    if (finding.anchor === `ci ${id}` || finding.id === id) return true;
+  }
+  return false;
+}
+export function dropGreenCiFindings(record, checks, head) {
+  if (!record || !Array.isArray(record.findings)) return record;
+  const green = greenCiCheckNames(checks, head);
+  if (!green.size) return record;
+  const dropped = new Set();
+  const findings = record.findings.filter(finding => {
+    if (isOpenCiFinding(finding) && ciFindingGreen(finding, green)) { dropped.add(finding.key); return false; }
+    return true;
+  });
+  if (!dropped.size) return record;
+  const successorKeys = Array.isArray(record.successorKeys) ? record.successorKeys.filter(key => !dropped.has(key)) : record.successorKeys;
+  return { ...record, findings, ...(successorKeys !== undefined ? { successorKeys } : {}) };
+}
+function dropGreenCiRemarks(remarks, checks, head) {
+  if (!Array.isArray(remarks) || !remarks.length) return remarks;
+  const green = greenCiCheckNames(checks, head);
+  if (!green.size) return remarks;
+  return remarks.filter(remark => !(remark?.source === 'ci' && ciFindingGreen(remark, green)));
+}
+export function readHeadChecks(repo, head, { timeoutMs = 15_000 } = {}) {
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo ?? '') || !/^[a-f0-9]{40}$/.test(head ?? '')) return null;
+  const [owner, name] = repo.split('/');
+  const query = 'query($owner:String!,$name:String!,$head:GitObjectID!,$after:String){repository(owner:$owner,name:$name){object(oid:$head){... on Commit{statusCheckRollup{contexts(first:100,after:$after){nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt checkSuite{commit{oid} app{slug}}} ... on StatusContext{context state createdAt targetUrl creator{__typename login}}} pageInfo{hasNextPage endCursor}}}}}}}';
+  const nodes = [];
+  let after = null;
+  try {
+    do {
+      const args = ['api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-f', `head=${head}`];
+      if (after !== null) args.push('-f', `after=${after}`);
+      const data = JSON.parse(execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, stdio: ['ignore', 'pipe', 'pipe'] }));
+      if (data.errors) return null;
+      const connection = data.data?.repository?.object?.statusCheckRollup?.contexts;
+      if (!connection) return [];
+      if (!Array.isArray(connection.nodes) || typeof connection.pageInfo?.hasNextPage !== 'boolean') return null;
+      nodes.push(...connection.nodes);
+      const next = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
+      if (connection.pageInfo.hasNextPage && (!next || next === after)) return null;
+      after = next;
+    } while (after);
+  } catch { return null; }
+  return nodes.map(check => ({ ...check, head: check.__typename === 'CheckRun' ? check.checkSuite?.commit?.oid : head }));
+}
+// The first round keeps its normal fix pass. From the convergence limit onward,
+// every open non-dangerous finding becomes a required successor to file after merge.
 export function roundOutcome(record, round, strict = false) {
   const open = leftover(record);
   const threshold = strict && round >= ROUND_LIMIT;
@@ -265,7 +336,9 @@ function reviewRefusal(review, host = false, risk = undefined) {
   // The collector reads the last 64 KiB of gate output: keep the line inside it and say what was left out.
   const limit = review.limit ?? ROUND_LIMIT;
   const strict = strictPath(risk, limit);
-  const all = openDefects(review.record).map(openLine), round = roundText(review.round, review.startedAt ? limit : review.attemptLimit ?? limit, strict), open = [];
+  const all = openDefects(review.record)
+    .sort((a, b) => Number(b.members.some(blocksReviewLanding)) - Number(a.members.some(blocksReviewLanding)))
+    .map(openLine), round = roundText(review.round, review.startedAt ? limit : review.attemptLimit ?? limit, strict), open = [];
   for (const line of all) { if (open.join('; ').length + line.length > 40000) break; open.push(line); }
   const list = `${all.length} open: ${open.join('; ')}${open.length < all.length ? `; ${all.length - open.length} more in the next round` : ''}`;
   const safetyFix = leftover(review.record).some(blocksReviewLanding);
@@ -822,18 +895,30 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   }
   verifyModelPins(request, base);
   validateEvidenceGrants(request.skillsRoot, [repo], "installed skillsRoot");
+  const hasOpenCi = (record, remarks) => (record?.findings ?? []).some(isOpenCiFinding) || (remarks ?? []).some(remark => remark?.source === 'ci');
+  let headChecksLoaded = false, headChecks = null;
+  const loadHeadChecks = () => {
+    if (headChecksLoaded) return headChecks;
+    headChecksLoaded = true;
+    if (Array.isArray(live?.checks) && live?.head === head) { headChecks = live.checks; return headChecks; }
+    let slug = typeof pins?.shipRepo === 'string' && pins.shipRepo.trim() ? pins.shipRepo.trim() : null;
+    if (!slug) { try { slug = githubRepo(git(repo, 'remote', 'get-url', 'origin')); } catch {} }
+    headChecks = slug ? readHeadChecks(slug, head) : null;
+    return headChecks;
+  };
   // Fast path after its round on this contract: accepted on the worker's full verification (exit 0) of this head; what the
   // round left for a decision (out of contract, raised risk) never passes on the worker's word.
-  function workerFixed(prior, verified = workerVerified) {
+  function workerFixed(prior, verified = workerVerified, dropCi = false) {
     if (strict || prior.onContract < 1 || !verified) return null;
     // The attempt's last completed round, on any base: a newer base does not clear its blockers or successors.
     const last = receiptHistory(request.evidenceRoot, request.pins.file).filter(receipt => receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true)
       .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1)?.review ?? null;
-    const older = leftover(last?.record).filter(finding => finding.origin === 'pre-existing' || finding.outOfContract);
+    const lastRecord = dropCi && hasOpenCi(last?.record) ? dropGreenCiFindings(last.record, loadHeadChecks(), head) : (last?.record ?? null);
+    const older = leftover(lastRecord).filter(finding => finding.origin === 'pre-existing' || finding.outOfContract);
     const successors = last?.successors?.length ? last.successors : roundOutcome({ outcome: 'clean', findings: older }, ROUND_LIMIT).successors;
     return { outcome: successors.length ? 'clean-with-successors' : 'clean', spent: false, round: prior.spent, successors,
       ...(last?.startedAt ? { startedAt: last.startedAt } : {}),
-      record: last?.record ?? null, ...(hostVerify ? { hostVerified: true } : { workerVerification: workerCheck }) };
+      record: lastRecord, ...(hostVerify ? { hostVerified: true } : { workerVerification: workerCheck }) };
   }
   const unchanged = () => {
     if (idea) verifyIdeaArtifact(idea, pinnedIssue ?? request.issue);
@@ -860,7 +945,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     let verification = { command: request.verification.command, args: request.verification.args, exitCode: null };
     // MONO-481 pinned screenCheck: until the attempt's first spent round the round waits for the host's screen check of
     // this head. Waiting and mismatches are refusals: no round, no reviewer, no host run, never a not-reviewed.
-    const hold = () => screenCheckHold({ pins, binding: request.pins, spent: prior.spent, head });
+    const hold = () => screenCheckHold({ pins, binding: request.pins, spent: prior.attemptSpent, head });
     let screen = hold();
     let markerState;
     // Skipped only where the answer is the blocked refusal anyway (not-reviewed twice, no stored round to reuse).
@@ -892,32 +977,42 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     // Re-validated fresh after any host run, right before the round: a run that changed the approved design (or the
     // result) leaves the round waiting. The receipt names the result this decision read.
     screen ??= hold();
-    const passedScreen = !screen && pins?.screenCheck === true && prior.spent === 0 ? readScreenCheck(head, request.pins) : null;
+    const passedScreen = !screen && pins?.screenCheck === true && prior.attemptSpent === 0 ? readScreenCheck(head, request.pins) : null;
+    const priorRecord = hasOpenCi(prior.record) ? dropGreenCiFindings(prior.record, loadHeadChecks(), head) : prior.record;
+    const effectivePrior = priorRecord === prior.record ? prior : { ...prior, record: priorRecord };
     if (verification.busy !== undefined) review = refuse(verification.busy);
     else if (!consistency.passed) review = refuse(`collection consistency failed: ${consistency.error}`);
     else if (screen) review = refuse(screen.reason);
     else if (hostVerify && verification.host !== true) review = refuse(blockedTwice(prior));
     else if (verification.host && verification.exitCode !== 0) review = refuse(hostFailure(verification));
-    else if (prior.reuse) review = { ...prior.reuse.review, ...roundOutcome(prior.reuse.review.record, prior.reuse.review.round, strict), spent: false, reusedFrom: prior.reuse.runId };
+    else if (prior.reuse) {
+      const reusedRecord = hasOpenCi(prior.reuse.review.record) ? dropGreenCiFindings(prior.reuse.review.record, loadHeadChecks(), head) : prior.reuse.review.record;
+      review = { ...prior.reuse.review, record: reusedRecord, ...roundOutcome(reusedRecord, prior.reuse.review.round, strict), spent: false, reusedFrom: prior.reuse.runId };
+    }
     else if (prior.notReviewed >= 2) review = refuse(blockedTwice(prior));
-    else if (!roundOpen(prior)) review = workerFixed(prior, hostVerify ? verification.exitCode === 0 : workerVerified) ?? refuse(closedRefusal(prior));
+    else if (!roundOpen(effectivePrior)) review = workerFixed(effectivePrior, hostVerify ? verification.exitCode === 0 : workerVerified, true) ?? refuse(closedRefusal(effectivePrior));
     else {
       // MONO-494: answers of groups finished by an earlier collection on this head and contract; only missing groups run.
       // Off whenever this attempt or any attempt of the root has host verification (reviewGroupStore).
       const groupStore = contractDigest ? reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile: request.pins?.file ?? null }, { root: request.root, pins }) : null;
       const startedAt = new Date().toISOString();
-      const delivery = pinnedIssue ? deliveryTiming(request.root, pinnedIssue, { round: prior.spent + 1 }) : undefined;
+      const roundNumber = prior.spent + 1;
+      const delivery = pinnedIssue ? deliveryTiming(request.root, pinnedIssue, { round: roundNumber }) : undefined;
+      const roundRemarks = request.prRemarks?.length
+        ? (hasOpenCi(null, request.prRemarks) ? dropGreenCiRemarks(request.prRemarks, loadHeadChecks(), head) : request.prRemarks)
+        : undefined;
       const record = await runReviewRound({ worktree: repo, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
-        config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT,
+        config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
-        ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(prior.record ? { stageRecord: prior.record } : {}),
-        ...(request.prRemarks?.length ? { remarks: request.prRemarks, checkBotRemarks } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore });
+        ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(priorRecord ? { stageRecord: priorRecord } : {}),
+        ...(roundRemarks?.length ? { remarks: roundRemarks, checkBotRemarks } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore });
       // A spent round covered every group of every pass; its saved answers go once its receipt is durable (below).
       if (record.outcome !== 'not-reviewed') spentGroups = groupStore;
-      const { costs, host, cause: _cause, ...stageRecord } = record;
+      const cleanedRecord = record.outcome !== 'not-reviewed' && hasOpenCi(record) ? dropGreenCiFindings(record, loadHeadChecks(), head) : record;
+      const { costs, host, cause: _cause, ...stageRecord } = cleanedRecord;
       // MONO-483: environment only when every failed role attempt of the round failed on the environment and every file was read.
       const cause = record.cause === 'environment' && !record.unreviewedFiles?.length ? 'environment' : 'review';
-      const repeated = prior.notReviewed > 0, number = (record.rounds?.length ?? 0) + 1;
+      const repeated = prior.notReviewed > 0, number = roundNumber;
       const roleCauses = record.failures.filter(failure => failure.head === head && failure.round === number && failure.role && failure.cause).map(failure => failure.cause);
       const work = record.outcome === 'not-reviewed' ? roundWork(record, head, number) : [];
       review = record.outcome === 'not-reviewed'
@@ -927,7 +1022,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
           ...(repeated ? { streakCause: prior.notReviewedCause === 'environment' && cause === 'environment' ? 'environment' : 'review',
             causes: [...new Set([...prior.notReviewedCauses, ...roleCauses])], streakWork: [...new Set([...prior.notReviewedWork, ...work])] } : {}),
           successors: [], record: null, failures: record.failures.slice(-6), costs, ...(record.reviewPair ? { reviewPair: record.reviewPair } : {}), ...(host ? { host } : {}) }
-        : { ...roundOutcome(record, prior.spent + 1, strict), spent: true, round: prior.spent + 1, startedAt, record: stageRecord, ...(host ? { host } : {}) };
+        : { ...roundOutcome(cleanedRecord, roundNumber, strict), spent: true, round: roundNumber, startedAt, record: stageRecord, ...(host ? { host } : {}) };
     }
     // A task change keeps the attempt count and records the reviewed additions.
     review.contractDigest = contractDigest; review.limit = limit; review.attemptLimit = ROUND_LIMIT;

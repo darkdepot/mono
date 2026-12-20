@@ -991,7 +991,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
   requireValue(object(record) && ['rounds', 'findings', 'failures'].every(key => Array.isArray(record[key] ?? [])), 'stage record unreadable');
   record.rounds ??= []; record.findings ??= []; record.failures ??= [];
   // unreviewedFiles: a finding names a path that exists at head but has no readable text.
-  const costs = [], binaryFiles = [], unreviewedFiles = new Set(), number = record.rounds.length + 1;
+  const costs = [], binaryFiles = [], unreviewedFiles = new Set(), number = Number.isInteger(input.roundNumber) && input.roundNumber > 0 ? input.roundNumber : record.rounds.length + 1;
   // MONO-483: facts for diagnosis, not a threshold: host load at the start and end of the round and whether the host slept.
   const gap = (wall, mono) => (clock.wall() - wall) - (clock.mono() - mono) > SLEEP_GAP_MS;
   const roundWall = clock.wall(), roundMono = clock.mono(), loadStart = load();
