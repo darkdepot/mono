@@ -3240,3 +3240,97 @@ test('PR 591 regression 4: verified Greptile P1 fix stays checked (unchecked: fa
   assert.deepEqual([f4?.status, f4?.unchecked], ['closed', false], 'P1 verified status carries across CI heads');
   checkShipPasses(r4, h4, greptileComment);
 });
+
+test('MONO-889: failed liveRun on clean head lifts postCleanFreeze so fix head runs a full round and re-freezes once clean', async t => {
+  const { postCleanReason, postCleanFreeze } = await import('./gate.mjs');
+  const { atomicJson } = await import('./runtime.mjs');
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  const { admitRound, recordResult, readLedger, inFlight, writeLiveRun } = await import('./review-rounds.mjs');
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-889-live-run-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'orchestrator'),
+    evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
+  for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
+  const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
+  git('init', '-q', '-b', 'mono/mono-889');
+  git('add', '.gitignore');
+  git(...author, 'commit', '-q', '-m', 'base');
+  git('branch', 'review-base');
+  fs.mkdirSync(path.join(skills, 'references'), { recursive: true });
+  fs.copyFileSync('references/model-policy.md', path.join(skills, 'references/model-policy.md'));
+  installReviewClis(bin);
+  const ps = path.join(bin, 'ps');
+  fs.writeFileSync(ps, '#!/bin/sh\nif [ "$1" = -p ]; then echo fixture-start; else exec /bin/ps "$@"; fi\n', { mode: 0o700 });
+
+  const issue = 'MONO-889', pinsFile = path.join(root, `dispatch/${issue}-a1/pins.json`);
+  fs.mkdirSync(path.join(path.dirname(pinsFile), 'snapshot'), { recursive: true });
+  fs.writeFileSync(path.join(path.dirname(pinsFile), `snapshot/issue-${issue}.md`), '# MONO-889\n\nLive run unfreezes fix head.\n');
+  const pins = {
+    product: 'mono-agent-workflow', root, worktree: repo, skillsRoot: skills, baseRef: 'review-base',
+    evidenceRoot: evidence, risk: 'standard', critical: null, shipBotMode: 'on-demand', shipBotChecks: [],
+    liveRun: true, verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] }, workerWritableRoots: [repo],
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, 'workers.json'), {
+    [issue]: { issue, attempt: 1, stage: 'mono-deliver', worktree: repo, packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 6, pins: binding, pinsVersion: 0 },
+  });
+
+  const reqFile = path.join(scratch, 'request.json');
+  const call = value => { atomicJson(reqFile, value); return spawnSync(process.execPath, ['scripts/gate.mjs', 'preflight', '--request', reqFile], { env, encoding: 'utf8' }); };
+  const commit = text => { fs.appendFileSync(path.join(repo, 'input.mjs'), text); git('add', 'input.mjs'); git(...author, 'commit', '-q', '-m', text.trim()); return git('rev-parse', 'HEAD'); };
+  const at = (tip, n = 1) => ({
+    ...pins, head: tip, collect: false, collectionId: `preflight-collect:${tip}:${n}`, pins: binding,
+    workerVerification: { head: tip, exitCode: 0 },
+  });
+  const recordLive = (tip, outcome, reason = undefined) => writeLiveRun({
+    head: tip, outcome, report: `https://linear.app/test/issue/${issue}/fixture#comment-${outcome}-${tip.slice(0, 6)}`, reason,
+  }, binding);
+  const runRound = (req, expectedCollect) => {
+    const pending = call(req);
+    assert.equal(pending.status, 2, pending.stdout + pending.stderr);
+    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+    admitRound(root, issue, 1, req);
+    const col = call({ ...req, collect: true });
+    assert.equal(col.status, expectedCollect, col.stdout + col.stderr);
+    const ver = call(req);
+    assert.equal(ver.status, expectedCollect, ver.stdout + ver.stderr);
+    return JSON.parse(fs.readFileSync(path.join(evidence, `${req.head}.json`), 'utf8')).receipt;
+  };
+
+  // 1. Round 1 reaches clean on h1.
+  const h1 = commit('export const v1 = 1;\n');
+  setReview(bin, { findings: [] });
+  const r1 = runRound(at(h1), 0);
+  assert.equal(r1.review.outcome, 'clean');
+
+  // 2. While liveRun is pending (no failed record), a new commit h2 is frozen.
+  const h2 = commit('export const v2 = 2;\n');
+  const frozenBeforeFail = call(at(h2));
+  assert.equal(frozenBeforeFail.status, 1);
+  assert.match(frozenBeforeFail.stdout, /clean head .* is final on this contract/);
+
+  // 3. Pure helper checks: non-liveRun pins ignore failed file; liveRunFailed: true lifts freeze.
+  assert.equal(postCleanReason({ receipts: [r1], base: r1.base, contractDigest: r1.review.contractDigest, liveRunFailed: true }).reason, 'live-run-failed');
+  assert.equal(postCleanFreeze({ receipts: [r1], head: h2, base: r1.base, contractDigest: r1.review.contractDigest, liveRunFailed: true }), null);
+
+  // 4. Host records failed liveRun on h1 -> freeze lifts on h2 and h2 runs a FULL review round (spent: true, not workerFixed).
+  recordLive(h1, 'failed', 'crash in live app');
+  assert.equal(postCleanReason({ receipts: [r1], base: r1.base, contractDigest: r1.review.contractDigest, pins: { liveRun: false }, binding }).reason, 'frozen');
+  assert.equal(postCleanReason({ receipts: [r1], base: r1.base, contractDigest: r1.review.contractDigest, pins, binding }).reason, 'live-run-failed');
+  const callsBeforeH2 = reviewCalls(bin).length;
+  const r2 = runRound(at(h2), 0);
+  assert.equal(r2.review.outcome, 'clean');
+  assert.equal(r2.review.spent, true, 'fix head after failed liveRun must run a full review round, never workerFixed');
+  assert.ok(reviewCalls(bin).length > callsBeforeH2);
+
+  // 5. Once h2 is clean (with passed or pending liveRun on h2), freeze re-engages on h3.
+  recordLive(h2, 'passed');
+  const h3 = commit('export const nitAfterClean = 3;\n');
+  const refrozen = call(at(h3));
+  assert.equal(refrozen.status, 1);
+  assert.match(refrozen.stdout, new RegExp(`clean head ${h2} is final on this contract`));
+});

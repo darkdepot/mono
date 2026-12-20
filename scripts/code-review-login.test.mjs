@@ -62,7 +62,7 @@ let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{
  const how=fs.readFileSync(${JSON.stringify(mode)},'utf8');
  if(how==='answer-mentions-401'){emit({type:'assistant',message:{content:[{type:'text',text:'This code returns 401 when the OAuth token has expired.'}]}});process.exit(1);}
  if(how==='always-expired'||n===1){emit({type:'assistant',error:'authentication_failed',message:{content:[{type:'text',text:'Failed to authenticate. API Error: 401 OAuth token has expired'}]}});emit({type:'result',subtype:'success',is_error:true,result:'Failed to authenticate. API Error: 401'});process.exit(1);}
- emit({type:'result',subtype:'success',is_error:false,structured_output:{completed:true,verdicts:[{id:'B1',verdict:'confirmed',reason:'summary only'}]}});
+ emit({type:'result',subtype:'success',is_error:false,structured_output:{completed:true,verdicts:[{id:'B1',verdict:'confirmed',weight:'P3',harm:false,reason:'summary only'}]}});
 });
 `, { mode: 0o700 });
   const prior = process.env.PATH; process.env.PATH = bin + path.delimiter + prior;

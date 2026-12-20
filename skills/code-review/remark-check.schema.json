@@ -20,6 +20,18 @@
               "needs-fix"
             ]
           },
+          "weight": {
+            "type": "string",
+            "enum": [
+              "P0",
+              "P1",
+              "P2",
+              "P3"
+            ]
+          },
+          "harm": {
+            "type": "boolean"
+          },
           "reason": {
             "type": "string"
           }
@@ -27,6 +39,8 @@
         "required": [
           "id",
           "verdict",
+          "weight",
+          "harm",
           "reason"
         ],
         "additionalProperties": false

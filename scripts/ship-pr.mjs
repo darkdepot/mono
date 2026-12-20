@@ -232,7 +232,9 @@ export const requestRemark = ({ digest: _, ...remark }) => remark;
 const settled = remark => ({ ...requestRemark(remark), head: null });
 export function readyBlockers({ head, remarks, sent = [], check = null }) {
   const blockers = [], fixed = new Set(sent.map(item => canonical(settled(item))));
-  const confirmed = check?.head === head ? new Set(check.remarks.filter(item => check.verdicts.some(verdict => verdict.id === item.id && verdict.verdict === 'confirmed'))
+  const confirmed = check?.head === head ? new Set(check.remarks.filter(item => check.verdicts.some(verdict =>
+    verdict.id === item.id && verdict.verdict === 'confirmed' && verdict.harm !== true &&
+    !(item.decision === 'deferred' && ['P0', 'P1'].includes(verdict.weight))))
     .map(item => `${item.id}\0${item.digest}`)) : new Set();
   for (const remark of remarks) {
     if (remark.source === 'ci') { blockers.push(`failed CI on head: ${remark.title}`); continue; }

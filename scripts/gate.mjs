@@ -382,8 +382,9 @@ function remarkSettled(remark, cleanReceipts, record) {
 }
 // Clean is final for its head on the current base and contract: after the first clean
 // receipt, only (a) a dangerous finding (data, security, or an unsettled urgent remark),
-// (b) an unsettled red CI check, or (c) an unsettled owner remark may open another round.
-export function postCleanReason({ receipts = [], base, contractDigest, prRemarks = [], record = null }) {
+// (b) an unsettled red CI check, (c) an unsettled owner remark, or (d) a failed live run
+// on the clean head may open another round.
+export function postCleanReason({ receipts = [], base, contractDigest, prRemarks = [], record = null, liveRunFailed = false, pins = null, binding = null }) {
   const sameScope = receipts.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.base === base &&
     (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest));
   const cleanReceipts = sameScope
@@ -403,12 +404,16 @@ export function postCleanReason({ receipts = [], base, contractDigest, prRemarks
     return { cleanHead, reason: 'red-ci', cleanReceipts };
   if (unsettled.some(item => item.source === 'owner'))
     return { cleanHead, reason: 'owner-remark', cleanReceipts };
+  const failedLiveRun = liveRunFailed === true ||
+    Boolean(pins?.liveRun === true && binding && readLiveRun(cleanHead, binding)?.outcome === 'failed');
+  if (failedLiveRun)
+    return { cleanHead, reason: 'live-run-failed', cleanReceipts };
   if (latestSpent && !ACCEPTED.includes(latestSpent.review?.outcome) && String(latestSpent.recordedAt) > String(latestClean.recordedAt))
     return { cleanHead, reason: 'open-round', cleanReceipts };
   return { cleanHead, reason: 'frozen', cleanReceipts };
 }
-export function postCleanFreeze({ receipts = [], head, base, contractDigest, prRemarks = [], record = null }) {
-  const state = postCleanReason({ receipts, base, contractDigest, prRemarks, record });
+export function postCleanFreeze({ receipts = [], head, base, contractDigest, prRemarks = [], record = null, liveRunFailed = false, pins = null, binding = null }) {
+  const state = postCleanReason({ receipts, base, contractDigest, prRemarks, record, liveRunFailed, pins, binding });
   if (state.reason !== 'frozen') return null;
   const cleanOnHead = state.cleanReceipts.findLast(receipt => receipt.head === head);
   const remarksDiffer = cleanOnHead && canonical(cleanOnHead.prRemarks ?? null) !== canonical(prRemarks?.length ? prRemarks : null);
@@ -910,7 +915,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   requireCleanTree(repo);
   let { head, base, contract, contractDigest, history, taskChangeRecords, receipts: attemptReceipts = [] } = reviewContext(request, pins, live?.baseRefOid);
   const postCleanOf = (prior, receipts = attemptReceipts) => postCleanReason({
-    receipts, base, contractDigest, prRemarks: request.prRemarks, record: prior?.record,
+    receipts, base, contractDigest, prRemarks: request.prRemarks, record: prior?.record, pins, binding: request.pins,
   });
   const hasVerifiedBotRemark = record => Boolean(record?.findings?.some(finding =>
     finding.class === 'pr-remark' && finding.source === 'bot' && finding.status === 'closed' &&
@@ -972,7 +977,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       // Refuse here, before the worker publishes a request that could only be refused.
       const prior = history;
       if (prior) {
-        const freeze = postCleanFreeze({ receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record });
+        const freeze = postCleanFreeze({ receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record, pins, binding: request.pins });
         requireThat(!freeze, freeze?.reason);
       }
       if (prior && !prior.reuse) {
@@ -1050,7 +1055,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
           postCleanOf(prior, attemptReceipts).reason !== 'frozen')
         prior.reuse = null;
     };
-    const cleanFreeze = () => postCleanFreeze({ receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record });
+    const cleanFreeze = () => postCleanFreeze({ receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record, pins, binding: request.pins });
     remarkReuse();
     let verification = { command: request.verification.command, args: request.verification.args, exitCode: null };
     // MONO-481 pinned screenCheck: until the attempt's first spent round the round waits for the host's screen check of

@@ -1459,19 +1459,25 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
 }
 // The read-only pass for PR remarks settled without a code change (rejected, deferred, informational).
 // One fresh session on the checker's engine reads the change from base to head and every proposed
-// decision with its evidence; each remark comes back confirmed or needs-fix. Nothing is written.
+// decision with its evidence; each remark comes back confirmed or needs-fix with weight P0..P3 and harm flag.
+const blocksRemarkSettlement = (verdict, remark) =>
+  verdict.harm === true || (remark.decision === 'deferred' && ['P0', 'P1'].includes(verdict.weight));
 export function parseRemarkCheck(value, remarks) {
   value = readRoleAnswer(value);
   exact(value, ['completed', 'verdicts']);
   requireValue(value.completed === true && Array.isArray(value.verdicts), 'remark check incomplete');
-  const expected = new Set(remarks.map(remark => remark.id)), seen = new Set();
+  const byId = new Map(remarks.map(remark => [remark.id, remark])), seen = new Set();
+  const normalized = [];
   for (const verdict of value.verdicts) {
-    exact(verdict, ['id', 'verdict', 'reason']);
-    requireValue(expected.has(verdict.id) && !seen.has(verdict.id), 'unknown or repeated remark id'); seen.add(verdict.id);
-    requireValue(['confirmed', 'needs-fix'].includes(verdict.verdict) && text(verdict.reason), 'invalid remark verdict');
+    exact(verdict, ['id', 'verdict', 'weight', 'harm', 'reason']);
+    requireValue(byId.has(verdict.id) && !seen.has(verdict.id), 'unknown or repeated remark id'); seen.add(verdict.id);
+    requireValue(['confirmed', 'needs-fix'].includes(verdict.verdict) && WEIGHTS.includes(verdict.weight) && typeof verdict.harm === 'boolean' && text(verdict.reason), 'invalid remark verdict');
+    const remark = byId.get(verdict.id);
+    normalized.push(verdict.verdict === 'confirmed' && blocksRemarkSettlement(verdict, remark)
+      ? { ...verdict, verdict: 'needs-fix' } : verdict);
   }
-  requireValue(seen.size === expected.size, 'remark without verdict');
-  return { verdicts: value.verdicts };
+  requireValue(seen.size === byId.size, 'remark without verdict');
+  return { verdicts: normalized };
 }
 // The digest of what was checked: the remark's own text, never a value the worker supplies.
 export const remarkDigest = remark => digest([remark.id, remark.source, remark.title, remark.body, remark.urgent, remark.head]);
@@ -1532,6 +1538,7 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
     const units = changed.parts.filter(part => !binary.has(part.file)).flatMap(part => hunkPieces({ file: part.file, diff: part.diff, part: 1, of: 1 }, budget, cost, where));
     const groups = packGroups(units, budget, cost, where);
     requireValue(groups.flat().length === units.length, 'remark check groups do not cover the change');
+    const byId = new Map(remarks.map(remark => [remark.id, remark]));
     const verdicts = new Map(), usage = [];
     let elapsedMs = 0;
     for (const [index, group] of groups.entries()) {
@@ -1541,8 +1548,18 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
       for (const verdict of parsed.verdicts) {
         const prior = verdicts.get(verdict.id), reason = `${label}: ${verdict.reason}`;
         if (!prior) verdicts.set(verdict.id, { ...verdict, reason });
-        else if (prior.verdict === verdict.verdict) prior.reason = `${prior.reason} | ${reason}`;
-        else if (verdict.verdict === 'needs-fix') verdicts.set(verdict.id, { ...verdict, reason });
+        else {
+          const weight = heaviest(prior.weight, verdict.weight);
+          const harm = prior.harm || verdict.harm;
+          const remark = byId.get(verdict.id);
+          const nextVerdict = prior.verdict === 'needs-fix' || verdict.verdict === 'needs-fix' || blocksRemarkSettlement({ weight, harm }, remark)
+            ? 'needs-fix' : 'confirmed';
+          const upgraded = weight !== prior.weight || harm !== prior.harm;
+          const nextReason = prior.verdict === verdict.verdict || (prior.verdict === 'needs-fix' && upgraded)
+            ? `${prior.reason} | ${reason}`
+            : verdict.verdict === 'needs-fix' ? reason : prior.reason;
+          verdicts.set(verdict.id, { id: verdict.id, verdict: nextVerdict, weight, harm, reason: nextReason });
+        }
       }
     }
     return { ...summary, verdicts: remarks.map(remark => verdicts.get(remark.id)), groups: groups.length, elapsedMs, usage };
