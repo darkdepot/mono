@@ -64,6 +64,14 @@ by a bracketed paraphrase with the same meaning; Idea's read-back compares the a
 with that copy. Archive entries already written stay unchanged; machine lines and the
 other three contracts do not change. The bounded Project fingerprint changes with this rule.
 
+MONO-976 explicitly changes PC-009 (and IS-007, IS-023 below): Handoff plans and
+slices by independent verifiable goal (reason `цель`, ceiling about 1000 counted
+lines including tests, no Issue count cap, T-shirt sizes `XS`–`XL`, unsized
+`доводка`), replacing the previous single-Issue default, line/file split guide,
+and count-limit wording. Legacy records with `одна`, `too-big` and without size
+fields remain valid. The Project and Issue contract fingerprints change with
+these rules; PRD and Tech Spec contracts do not change.
+
 | Contract source | Rule ID | Named consumers |
 | --- | --- | --- |
 | `references/contracts/project.md#PC-001` | `PC-001` | `mono:initiative`, `mono:idea`, `mono:research`, `mono:handoff`, `mono:check`, `mono:review`, `scripts/lint-mono-artifacts.mjs` |
@@ -165,6 +173,13 @@ other three contracts do not change. The bounded Project fingerprint changes wit
 | `references/contracts/tech-spec.md#TS-035` | `TS-035` | `mono:tech-evaluation`, `mono:handoff`, `mono:ship`, `mono:check`, `mono:review`, `scripts/lint-mono-artifacts.mjs` |
 
 ## Issue parity
+
+MONO-976 explicitly changes IS-007 and IS-023: Issues are sliced by independent
+verifiable goal (`цель`, ceiling about 1000 counted lines including tests, T-shirt
+sizes `XS`–`XL`, indivisible > 1000 stays `XL` with reason, `доводка` unsized at
+package creation), removing the previous single-Issue default, line/file split
+guide, and count-limit wording. Legacy records with `одна`, `too-big` and without
+size fields remain valid. The bounded Issue fingerprint changes with these rules.
 
 | Contract source | Rule ID | Named consumers |
 | --- | --- | --- |

@@ -22,7 +22,7 @@ Always apply:
 
 - Coherence: artifact sections agree with each other.
 - Feasibility: the proposed delivery can be implemented and verified.
-- Scope: Issue slicing and non-goals keep the work to a one-PR contract by default.
+- Scope: Issue slicing and non-goals keep each Issue to one independent verifiable goal and a one-PR contract.
 - Agent readiness: Issues are durable, independently verifiable, and honest about `AFK` vs `HITL`.
 
 Apply conditionally:
@@ -54,7 +54,7 @@ PRD:
 Package record:
 
 - Input versions name the approved PRD and Research; reconciliation findings are resolved; `U` decisions include every Spec decision needed by the Issues (deep/risky: at least one); a single Issue uses their numbers without retelling, omitted work is in non-goals.
-- One Issue unless a recorded `too-big`, `shared-base` or `probe` reason (a mockup package on the polish rules adds its last `доводка` Issue); every PRD requirement has an Issue and every Issue a requirement.
+- Goal-based slicing with no cap on Issue count: each Issue has reason `цель`, `shared-base`, `probe`, or `доводка` (last Issue of a mockup package on the polish rules); flag an Issue without its own verifiable goal or sliced by layer; every non-polish Issue carries `размер:` (after `зависит от:`, plus `неделимая:` when > 1000) and `Размер:` in its body, while `доводка` stays without size at package creation; legacy records with `одна`/`too-big` and without size fields stay valid; every PRD requirement has an Issue and every Issue a requirement.
 - No `approval_status`, `mono-idea:` or `mono-idea-snapshot` inside it.
 
 Tech Spec:
@@ -69,7 +69,7 @@ Tech Spec:
 
 Issue:
 
-- One PR by default.
+- One independent verifiable goal and one PR contract (with `Размер:` in `Зависимости`, except `доводка`).
 - Includes `Прочитать сначала` / Read first context, context snapshot, validation, acceptance, and non-goals.
 - States `AFK` or `HITL`, dependencies, and blockers.
 - For bug/perf work, includes current vs desired behavior and a reproduction, baseline, or feedback-loop expectation.
