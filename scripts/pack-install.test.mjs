@@ -271,6 +271,132 @@ else console.log('  1 ' + start + '\\n  ${process.pid} ' + start);
   assert.deepEqual(JSON.parse(result.stdout), [[1, -2], [process.pid, process.getuid()]]);
 });
 
+function withDarwinProcessStub({ onProbe, stats = { python3Calls: 0, psCommandCalls: 0 } }, fn) {
+  const start = 'Mon Dec 21 00:00:00 2026';
+  const uid = process.getuid();
+  const originalExec = childProcess.execFileSync;
+  const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+  try {
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    childProcess.execFileSync = (file, args, options) => {
+      if (file === 'ps') {
+        const format = args.at(-1);
+        if (format === 'pid=,ppid=,pgid=,stat=,uid=,lstart=') {
+          return [
+            `  1 0 1 Ss 0 ${start}`,
+            `  ${process.pid} 1 ${process.pid} S ${uid} ${start}`,
+            `  42424 1 42424 S ${uid} ${start}`,
+          ].join('\n') + '\n';
+        }
+        if (format === 'pid=,lstart=') {
+          return `  1 ${start}\n  ${process.pid} ${start}\n  42424 ${start}\n`;
+        }
+        if (format.includes('command=') || format.includes('comm=')) {
+          stats.psCommandCalls++;
+          throw new Error(`darwin processTable must not invoke ps ${format}`);
+        }
+      }
+      if (file === 'python3' && args[0] === '-I' && args[1] === '-S' && args[2] === '-c') {
+        stats.python3Calls++;
+        return onProbe(stats.python3Calls, JSON.parse(options.input));
+      }
+      throw new Error(`unexpected execFileSync in darwin process stub: ${file} ${args.join(' ')}`);
+    };
+    syncBuiltinESMExports();
+    return { value: fn(), stats };
+  } finally {
+    Object.defineProperty(process, 'platform', platformDescriptor);
+    childProcess.execFileSync = originalExec;
+    syncBuiltinESMExports();
+  }
+}
+
+test('processTable on darwin retries a failed probe once and fails closed without ps command fallback', async t => {
+  await t.test('probe fails once then succeeds -> commands present', () => {
+    const { value: rows, stats } = withDarwinProcessStub({
+      onProbe: call => {
+        if (call === 1) throw new Error('transient probe failure');
+        return JSON.stringify([[process.pid, '/usr/bin/node'], [42424, '/bin/codex']]);
+      },
+    }, () => processTable());
+    assert.equal(stats.python3Calls, 2);
+    assert.equal(stats.psCommandCalls, 0);
+    assert.equal(rows.find(r => r.pid === process.pid)?.command, '/usr/bin/node');
+    assert.equal(rows.find(r => r.pid === 42424)?.command, '/bin/codex');
+    assert.equal(rows.find(r => r.pid === 1)?.command, '');
+  });
+
+  await t.test('probe returns unavailable once then succeeds -> commands present', () => {
+    const { value: rows, stats } = withDarwinProcessStub({
+      onProbe: call => call === 1 ? 'unavailable\n' : JSON.stringify([[process.pid, '/usr/bin/node'], [42424, '/bin/zsh']]),
+    }, () => processTable());
+    assert.equal(stats.python3Calls, 2);
+    assert.equal(stats.psCommandCalls, 0);
+    assert.equal(rows.find(r => r.pid === process.pid)?.command, '/usr/bin/node');
+    assert.equal(rows.find(r => r.pid === 42424)?.command, '/bin/zsh');
+  });
+
+  await t.test('probe returns empty array once while current process is present -> retries and succeeds', () => {
+    const { value: rows, stats } = withDarwinProcessStub({
+      onProbe: call => call === 1 ? '[]' : JSON.stringify([[process.pid, '/usr/bin/node'], [42424, '/bin/zsh']]),
+    }, () => processTable());
+    assert.equal(stats.python3Calls, 2);
+    assert.equal(stats.psCommandCalls, 0);
+    assert.equal(rows.find(r => r.pid === process.pid)?.command, '/usr/bin/node');
+    assert.equal(rows.find(r => r.pid === 42424)?.command, '/bin/zsh');
+  });
+
+  await t.test('probe fails twice -> fails closed with empty commands and never calls ps command=', () => {
+    const { value: rows, stats } = withDarwinProcessStub({
+      onProbe: call => {
+        if (call === 1) throw new Error('probe fail 1');
+        return 'not-json';
+      },
+    }, () => processTable());
+    assert.equal(stats.python3Calls, 2);
+    assert.equal(stats.psCommandCalls, 0);
+    assert.deepEqual(rows.map(r => [r.pid, r.command]), [[1, ''], [process.pid, ''], [42424, '']]);
+  });
+
+  await t.test('specific process missing from probe stays empty without retry', () => {
+    const { value: rows, stats } = withDarwinProcessStub({
+      onProbe: () => JSON.stringify([[process.pid, '/usr/bin/node']]),
+    }, () => processTable());
+    assert.equal(stats.python3Calls, 1);
+    assert.equal(stats.psCommandCalls, 0);
+    assert.equal(rows.find(r => r.pid === process.pid)?.command, '/usr/bin/node');
+    assert.equal(rows.find(r => r.pid === 42424)?.command, '');
+  });
+});
+
+test('installPack admission recovers via darwin probe retry and fails closed on persistent or partial unavailability', async t => {
+  for (const [scenario, stub, runOptions, expected] of [
+    ['probe fails once then succeeds -> admitted', {
+      onProbe: call => {
+        if (call === 1) throw new Error('transient probe failure');
+        return JSON.stringify([[process.pid, '/usr/bin/node'], [42424, '/bin/zsh']]);
+      },
+    }, { checkAdmission: true }, { outcome: 'admitted', code: 0, python3Calls: 2 }],
+    ['probe fails twice during install -> waiting (never falls back to unsafe ps command=)', {
+      onProbe: () => { throw new Error('probe failed'); },
+    }, {}, { outcome: 'waiting', code: 2, reason: /process commands unavailable/, python3Calls: 4 }],
+    ['specific real process with empty command from probe -> waiting', {
+      onProbe: () => JSON.stringify([[process.pid, '/usr/bin/node']]),
+    }, { checkAdmission: true }, { outcome: 'waiting', code: 2, reason: /process commands unavailable/, python3Calls: 2 }],
+  ]) await t.test(scenario, async t => {
+    const f = fixture(t);
+    const totals = { python3Calls: 0, psCommandCalls: 0 };
+    f.host.processes = () => withDarwinProcessStub({ ...stub, stats: totals }, () => processTable()).value;
+    const result = await f.run(runOptions);
+    assert.equal(result.outcome, expected.outcome, JSON.stringify(result));
+    assert.equal(result.code, expected.code);
+    assert.equal(totals.python3Calls, expected.python3Calls);
+    assert.equal(totals.psCommandCalls, 0);
+    if (expected.reason) assert.match(result.reason, expected.reason);
+    assert.ok(!f.calls().some(row => ['update', 'install', 'add'].includes(row.args[1])));
+  });
+});
+
 test('installs the released version in every auto-discovered profile and Codex; verifies fresh sessions before unhalt', async t => {
   const f = fixture(t), result = await f.run();
   assert.equal(result.outcome, 'installed', JSON.stringify(result));

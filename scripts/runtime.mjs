@@ -144,6 +144,24 @@ export function atomicJson(file, value) {
   finally { fs.closeSync(fd); }
   fs.renameSync(temp, file); syncDir(path.dirname(file));
 }
+function readDarwinCommands(pids) {
+  const input = JSON.stringify({ pids });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const result = JSON.parse(execFileSync("python3", ["-I", "-S", "-c", darwinProcessProbe], {
+        input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"]
+      }));
+      if (!Array.isArray(result) || (pids.includes(process.pid) && result.length === 0) ||
+        result.some(row => !Array.isArray(row) || row.length !== 2 ||
+          !pids.includes(row[0]) || typeof row[1] !== "string")) throw new Error("invalid process commands");
+      return new Map(result);
+    } catch {}
+  }
+  // Never fall back to Darwin ps command=/comm=/ucomm=: command=/comm= drop the
+  // kernel executable path on custom argv[0] and leak envp on empty argv[0],
+  // while ucomm= follows symlinks and drops paths. Fail closed instead.
+  return new Map();
+}
 // A dedicated process group preserves descendants after their parent exits.
 export function processTable() {
   // Preserve the existing caller-locale start identity, including legacy
@@ -153,14 +171,7 @@ export function processTable() {
   let commands;
   if (process.platform === "darwin") {
     const pids = output.trim().split("\n").filter(Boolean).map(line => Number(line.trim().split(/\s+/)[0]));
-    try {
-      const result = JSON.parse(execFileSync("python3", ["-I", "-S", "-c", darwinProcessProbe], {
-        input: JSON.stringify({ pids }), encoding: "utf8", stdio: ["pipe", "pipe", "pipe"]
-      }));
-      if (!Array.isArray(result) || result.some(row => !Array.isArray(row) || row.length !== 2 ||
-        !pids.includes(row[0]) || typeof row[1] !== "string")) throw new Error("invalid process commands");
-      commands = new Map(result);
-    } catch { commands = new Map(); }
+    commands = readDarwinCommands(pids);
   } else {
     const commandOutput = execFileSync("ps", ["-ww", "-axo", "pid=,command="],
       { encoding: "utf8", env: processCommandEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
@@ -263,7 +274,7 @@ try:
             else:
                 print("absent")
 except Exception:
-    print("[]" if "pids" in locals().get("request", {}) else "unavailable")
+    print("unavailable")
 `;
 // Environment bytes stay inside this reader, including on errors. The caller
 // receives only a verdict bound to the observed process incarnation.
