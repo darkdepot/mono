@@ -7,17 +7,23 @@
 
 ## Установка в Antigravity (следующий выпуск)
 
-Установщик `scripts/pack-install.mjs` теперь обновляет и откатывает пакет Mono
-в Antigravity (`~/.gemini/config/plugins/mono`, общий каталог для `agy` CLI и
-Antigravity App), записывает проверочную метадату `.mono-agy-install.json`,
-сверяет дерево файлов с тегом и проверяет свежую сессию `agy -p --no-server`.
+В `scripts/pack-install.mjs` добавлен отдельный opt-in шаг для Antigravity
+(`--antigravity` после успешной установки Claude/Codex или `--antigravity-only`
+самостоятельно). Он устанавливает пакет Mono в `~/.gemini/config/plugins/mono`
+(общий каталог для `agy` CLI и Antigravity App), проверяет вход
+`agy login --status`, записывает в `.mono-agy-install.json` тег и SHA-256
+дайджест дерева, сверяет дерево с тегом и проверяет свежую сессию
+`agy -p --no-server`.
 
-- На машинах без `agy` место Antigravity пропускается чисто с записью в `skipped`.
-- Исключить Antigravity из установки можно флагом `--remove-place "$HOME/.gemini/config"`.
-- Если в `~/.gemini/config/plugins/mono` раньше лежала ручная копия без
-  `.mono-agy-install.json` и `.git`, установщик откажется её перезаписывать:
-  удалите прежнюю ручную копию командой `agy plugin uninstall mono` или
-  исключите место через `--remove-place "$HOME/.gemini/config"`.
+- Шаг Antigravity изолирован от транзакции Claude/Codex, журналов отката и
+  проверки запуска Workbench: ошибки `agy` попадают в отчёт `result.antigravity`
+  и не ломают установку или откат Claude/Codex.
+- На машинах без `agy` шаг пропускается чисто.
+- Обновляются и откатываются только копии с совпадающей метадатой
+  `.mono-agy-install.json` (тег + дайджест). Ручные или изменённые копии не
+  перезаписываются и не удаляются: удалите ручную копию командой
+  `agy plugin uninstall mono` или не передавайте `--antigravity`
+  (либо исключите место через `--remove-place "$HOME/.gemini/config"`).
 
 ## Обновление до 0.75.2
 

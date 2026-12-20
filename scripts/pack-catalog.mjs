@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
 export const AGY_PLUGIN_NAME = 'mono';
 export const AGY_INSTALL_METADATA = '.mono-agy-install.json';
+export const AGY_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 export const agyPlaceDir = home => path.resolve(path.join(home, '.gemini/config'));
 
 export function agyHomeFor(place, home) {
@@ -100,8 +102,58 @@ export function codexEntries(place, env) {
   return entries;
 }
 
-export function agyProof(folder, env, wave) {
-  const unreadable = { gitCommitSha: null, revision: undefined, tag: null, source: null, lastUpdated: null };
+export function agyTreeDigest(folder) {
+  const hash = crypto.createHash('sha256');
+  function walk(dir, prefix = '') {
+    const names = fs.readdirSync(dir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const name of names) {
+      if (!prefix && name === AGY_INSTALL_METADATA) continue;
+      const rel = prefix + name;
+      const abs = path.join(dir, name);
+      const stat = fs.lstatSync(abs);
+      if (stat.isSymbolicLink()) {
+        hash.update(`link\0${rel}\0${fs.readlinkSync(abs)}\0`);
+      } else if (stat.isDirectory()) {
+        hash.update(`dir\0${rel}\0`);
+        walk(abs, `${rel}/`);
+      } else if (stat.isFile()) {
+        const mode = Number(stat.mode) & 0o100 ? '100755' : '100644';
+        const bytes = fs.readFileSync(abs);
+        hash.update(`file\0${rel}\0${mode}\0${bytes.length}\0`).update(bytes).update('\0');
+      } else {
+        throw new Error(`unsupported file type in Antigravity plugin: ${rel}`);
+      }
+    }
+  }
+  walk(folder);
+  return `sha256:${hash.digest('hex')}`;
+}
+
+export function readAgyMetadata(folder) {
+  if (!path.isAbsolute(folder ?? '')) return { ok: false, reason: 'Antigravity plugin path is not absolute' };
+  const file = path.join(folder, AGY_INSTALL_METADATA);
+  let info;
+  try { info = fs.lstatSync(file, { throwIfNoEntry: false }); }
+  catch (error) { return { ok: false, reason: `cannot inspect ${AGY_INSTALL_METADATA}: ${error.message}` }; }
+  if (!info) return { ok: false, reason: `missing ${AGY_INSTALL_METADATA}` };
+  if (!info.isFile() || info.nlink !== 1) return { ok: false, reason: `invalid ${AGY_INSTALL_METADATA} (must be a regular unshared file)` };
+  let data;
+  try { data = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (error) { return { ok: false, reason: `unreadable ${AGY_INSTALL_METADATA}: ${error.message}` }; }
+  if (data?.source !== 'darkdepot/mono') return { ok: false, reason: 'Antigravity metadata source differs' };
+  if (typeof data?.tag !== 'string' || !/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(data.tag))
+    return { ok: false, reason: 'Antigravity metadata missing valid release tag' };
+  if (typeof data?.version !== 'string' || data.tag !== `v${data.version}`)
+    return { ok: false, reason: 'Antigravity metadata tag and version differ' };
+  if (typeof data?.revision !== 'string' || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(data.revision))
+    return { ok: false, reason: 'Antigravity metadata missing valid commit revision' };
+  if (typeof data?.digest !== 'string' || !AGY_DIGEST_RE.test(data.digest))
+    return { ok: false, reason: 'Antigravity metadata missing valid tree digest' };
+  return { ok: true, data, lastUpdated: info.mtime.toISOString() };
+}
+
+export function agyProof(folder) {
+  const unreadable = { gitCommitSha: null, revision: undefined, tag: null, source: null, digest: null, lastUpdated: null };
   const missing = { ...unreadable, revision: null };
   if (!path.isAbsolute(folder ?? '')) return unreadable;
   try {
@@ -113,35 +165,20 @@ export function agyProof(folder, env, wave) {
       const revision = typeof data?.revision === 'string' ? data.revision : null;
       const tag = typeof data?.tag === 'string' ? data.tag : null;
       const source = typeof data?.source === 'string' ? data.source : null;
-      return { gitCommitSha: info.nlink === 1 ? revision : null, revision, tag, source, lastUpdated: info.mtime.toISOString() };
+      const digest = typeof data?.digest === 'string' ? data.digest : null;
+      return { gitCommitSha: info.nlink === 1 ? revision : null, revision, tag, source, digest, lastUpdated: info.mtime.toISOString() };
     }
   } catch (error) {
     return error instanceof SyntaxError ? missing : unreadable;
   }
-  if (wave === false) try {
-    if (fs.lstatSync(path.join(folder, '.git')).isDirectory())
-      return { ...missing, gitCommitSha: releaseGit(folder, env)('--git-dir=.git', 'rev-parse', 'HEAD') };
-  } catch { /* No usable Git proof. */ }
   return missing;
-}
-
-export function agyRef(folder) {
-  if (!path.isAbsolute(folder ?? '')) return null;
-  const file = path.join(folder, AGY_INSTALL_METADATA);
-  const info = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (!info) return null;
-  if (!info.isFile() || info.nlink !== 1) throw new Error('invalid Antigravity install metadata');
-  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (data?.source !== 'darkdepot/mono') throw new Error('Antigravity plugin source differs');
-  if (typeof data?.tag !== 'string' || !data.tag) throw new Error('Antigravity install metadata requires a tag');
-  return data.tag;
 }
 
 export function agyEntries(place, env, home, bin) {
   const resolvedHome = agyHomeFor(place, home);
   const command = bin || findAgyBinary(env, resolvedHome);
   if (!command) throw Object.assign(
-    new Error(`Antigravity CLI (agy) not found for ${place.place}; install agy or exclude it with --remove-place ${place.place}`),
+    new Error(`Antigravity CLI (agy) not found for ${place.place}; install agy or omit --antigravity`),
     { code: 'ENOENT' },
   );
   const list = () => run(command, ['plugin', 'list', '--json'], { env: agyEnv(place, env, resolvedHome) });
