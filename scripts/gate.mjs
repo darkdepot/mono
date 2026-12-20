@@ -23,6 +23,7 @@ import { ghJson, githubRepo, readPrIssueComments, readPrPublications, SHIP_MARKE
 import { greenShipHistory, lateRemarks, verifiesGreptileFix, commentId, isShipReply, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, urgentGreptileReply, threadEvidence, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
   waitingForGreptile, readAcceptedCalls, readGreptileDecision, greptileCallReason, requestGreptileCall, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
+import { measureChangeSize, sizeReasons, formatSizeLine, formatSizeWarningReasons, SIZE_THRESHOLDS } from './change-size.mjs';
 // MONO-548: the built-in review bots come from the pack's defaults file: required for Ship and recognized.
 const BOTS = packDefaults().reviewBots;
 
@@ -684,17 +685,19 @@ export function validatePreflight(receipt, head, base) {
   return `review ${receipt.review.outcome} (${roundText(receipt.review.round, receipt.review.startedAt ? limit : receipt.review.attemptLimit ?? limit, strictPath(receipt.risk, limit))})${fixes} and ${receipt.verification.ci ? 'CI and macOS ' : host ? 'host ' : ''}verification verified on head` +
     (successors.length ? `; successor candidates: ${successors.map(item => item.line).join('; ')}` : '') + screen + sizeNote(receipt) + (receipt.review.warning ? `; ${receipt.review.warning}` : '') + roundElapsed(receipt.review);
 }
-// MONO-505: a task is about SIZE_BUDGET; past 1.5 times it, or after more than two task changes, the collection marks the
-// receipt oversized and the line says so: a signal for the orchestrator (merge what is done, split the rest), never a block.
-export const SIZE_BUDGET = { lines: 400, files: 25 };
-function changeSize(repo, base, head, taskChangeCount) {
-  const rows = git(repo, "diff", "--no-renames", "--numstat", base, head, "--").split("\n").filter(Boolean);
-  const lines = rows.reduce((sum, row) => sum + row.split("\t").slice(0, 2).reduce((n, value) => n + (Number(value) || 0), 0), 0);
-  return { lines, files: rows.length, taskChanges: taskChangeCount,
-    oversized: lines > SIZE_BUDGET.lines * 1.5 || rows.length > SIZE_BUDGET.files * 1.5 || taskChangeCount > 2 };
+// Unified post-work size rule (P-MONO-425 U4, U6): counts lines with tests (excluding lockfiles,
+// snapshots, generated and binary files), reports forecast/actual/test share on every review line,
+// and warns separately on lines > 1000 («больше XL»), files > 50, and taskChanges > 2 without blocking.
+export { SIZE_THRESHOLDS };
+function changeSize(repo, base, head, taskChangeCount, forecast = null) {
+  return measureChangeSize(repo, base, head, { taskChanges: taskChangeCount, forecast });
 }
-const sizeNote = receipt => receipt.size?.oversized ? `; oversized: ${receipt.size.lines} lines, ${receipt.size.files} files, ` +
-  `${receipt.size.taskChanges} task changes (budget about ${SIZE_BUDGET.lines} lines or ${SIZE_BUDGET.files} files, at most two task changes); merge what is done and split the rest` : '';
+function sizeNote(receipt) {
+  if (!receipt?.size || !Number.isFinite(receipt.size.lines)) return '';
+  const summary = formatSizeLine(receipt.size);
+  const reasons = formatSizeWarningReasons(receipt.size);
+  return `; ${summary}${reasons ? `; предупреждение по размеру: ${reasons}` : ''}`;
+}
 // MONO-505: the issue's review rounds and QA passes from host-owned facts only (the review receipts bound to each attempt's
 // pins, the QA reports under qa/<KEY>/), oldest first. A pass is stalled when its review did not converge or its QA did not
 // pass; its blockers are the open findings (finding key, P0/P1 critical) or blocking QA bugs (by item, always critical).
@@ -709,7 +712,9 @@ export function issuePasses(root, issue, used) {
       // A reused round repeats a pass; refused and not-reviewed collections are none.
       if (receipt.producer !== REVIEW_PRODUCER || review?.reusedFrom || !['not-converged', ...ACCEPTED].includes(review?.outcome)) continue;
       const stalled = !ACCEPTED.includes(review.outcome);
-      passes.push({ kind: "review", at: String(receipt.recordedAt), stalled, oversized: receipt.size?.oversized === true,
+      const reasons = receipt.size ? sizeReasons(receipt.size) : [];
+      passes.push({ kind: "review", at: String(receipt.recordedAt), stalled, oversized: reasons.length > 0,
+        size: receipt.size ?? null, sizeReasons: reasons,
         blockers: stalled ? openDefects(review.record).map(item => ({ id: item.key, critical: item.members.some(finding => ["P0", "P1"].includes(finding.weight)) })) : [] });
     }
   }
@@ -723,7 +728,8 @@ export function issuePasses(root, issue, used) {
   return passes.sort((a, b) => a.at.localeCompare(b.at));
 }
 // Why the work makes no progress, or null: open blockers (of the latest review plus the latest QA) did not decrease over two
-// consecutive passes while some stayed open, a blocker still open came back twice (open in three passes), or the last reviewed change is oversized.
+// consecutive passes while some stayed open, a blocker still open came back twice (open in three passes), or the last reviewed
+// change triggered size warning thresholds (lines > 1000, files > 50, taskChanges > 2, or legacy oversized flag).
 export function progressStop(passes) {
   const latest = {}, totals = [], seen = new Map();
   for (const pass of passes) {
@@ -732,7 +738,11 @@ export function progressStop(passes) {
     for (const id of new Set(pass.blockers.map(item => item.id))) seen.set(id, (seen.get(id) ?? 0) + 1);
     totals.push((latest.review?.length ?? 0) + (latest.qa?.length ?? 0));
   }
-  if (passes.findLast(pass => pass.kind === "review")?.oversized) return "the change is oversized";
+  const lastReview = passes.findLast(pass => pass.kind === "review");
+  const lastReasons = lastReview?.size ? sizeReasons(lastReview.size) : lastReview?.oversized ? ["oversized"] : [];
+  if (lastReasons.length) {
+    return lastReview?.size ? `предупреждение по размеру: ${formatSizeWarningReasons(lastReview.size)}` : "the change is oversized";
+  }
   const [a, b, c] = totals.slice(-3), open = [...(latest.review ?? []), ...(latest.qa ?? [])];
   if (totals.length >= 3 && a > 0 && c >= b && b >= a) return `open blockers did not decrease over the last two passes (${a}, ${b}, ${c})`;
   const back = open.find(item => seen.get(item.id) >= 3);
@@ -1251,7 +1261,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     checkConsistency();
     receipt = { producer: REVIEW_PRODUCER, recordedAt, ...binding, runId: crypto.randomUUID(), head, base, review,
       // Without host verification the worker runs the full verification; the collection records the pinned command unrun.
-      verification, consistency, size: changeSize(repo, base, head, request.pins ? taskChanges(path.dirname(request.pins.file)).length : 0) };
+      verification, consistency, size: changeSize(repo, base, head, request.pins ? taskChanges(path.dirname(request.pins.file)).length : 0, pins?.sizeForecast ?? null) };
     // The screen check this round waited for, named in the round's line (validatePreflight).
     if (passedScreen?.outcome === 'passed') receipt.screenCheck = { head, report: passedScreen.report };
     atomicJson(path.join(evidenceRoot, "history", `${receipt.runId}.json`), { receipt });

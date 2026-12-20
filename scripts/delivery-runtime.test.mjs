@@ -209,8 +209,12 @@ async function installedRuntime(t, ship) {
     write(gateRequest, preflight); pass(preflightCall());
     const receiptFile = path.join(preflight.evidenceRoot, `${head}.json`), envelope = json(receiptFile);
     assert.deepEqual([envelope.receipt.producer, envelope.receipt.review.outcome, envelope.receipt.review.round, envelope.receipt.verification.exitCode], ["gate-review-v3", "clean", 1, null]);
-    // MONO-505: the collection measures the change against the base; a small one is not oversized.
-    assert.deepEqual(envelope.receipt.size, { lines: 0, files: 0, taskChanges: 0, oversized: false });
+    // MONO-977: the collection measures the change against the base via scripts/change-size.mjs.
+    assert.deepEqual(envelope.receipt.size, {
+      lines: 0, testLines: 0, testShare: null, files: 0,
+      excluded: { files: 0, lines: 0, lock: 0, snapshot: 0, generated: 0, binary: 0 },
+      taskChanges: 0, forecast: null, actual: "XS", reasons: [], oversized: false,
+    });
     assert.deepEqual(reviewCalls(bin), ["reviewer"], "the gate ran the review round itself: a risky first round runs a single all-defects pass");
     assert.equal(Object.hasOwn(envelope, "signature"), false, "receipts are trusted by the write boundary, not a signature");
     write(gateRequest, preflight); pass(preflightCall());
@@ -258,7 +262,7 @@ async function installedRuntime(t, ship) {
     assert.equal(envelope.receipt.base, head);
     setReview(bin, { findings: blocking });
     write(gateRequest, { ...preflight, collect: true });
-    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\); начало .*Z, прошло \d+ мин$/u);
+    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\); начало .*Z, прошло \d+ мин; Размер: прогноза нет, факт 0 строк \(тесты: нет строк\), XS$/u);
     setReview(bin, { findings: [] });
     write(receiptFile, envelope); write(gateRequest, preflight); pass(preflightCall());
     // Request pins describe the worker boundary; they never become collector grants.
@@ -269,12 +273,12 @@ async function installedRuntime(t, ship) {
     write(gateRequest, { ...preflight, collect: true });
     const findingResult = preflightCall();
     assert.equal(findingResult.status, 1);
-    assert.match(findingResult.stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\); начало .*Z, прошло \d+ мин$/u);
+    assert.match(findingResult.stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\); начало .*Z, прошло \d+ мин; Размер: прогноза нет, факт 0 строк \(тесты: нет строк\), XS$/u);
     const failedReview = json(receiptFile).receipt;
     assert.deepEqual([failedReview.review.outcome, failedReview.review.spent, failedReview.verification.exitCode], ["not-converged", true, null], "no verification after an unaccepted review");
     setReview(bin, { findings: [] });
     write(gateRequest, preflight);
-    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\); начало .*Z, прошло \d+ мин$/u);
+    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\); начало .*Z, прошло \d+ мин; Размер: прогноза нет, факт 0 строк \(тесты: нет строк\), XS$/u);
     write(receiptFile, envelope);
     write(receiptFile, envelope); write(gateRequest, preflight);
     const retry = { ...preflight, collectionId: `preflight-collect:${head}:2` };
