@@ -1161,33 +1161,41 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         fresh(); setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Serious', title: 'Serious', weight: 'P1' })] });
         await round(at(commit('export const serious = 1;\n')), 1, /fail: review not-converged \(round 1 of 1\); fix, run the full verification.*1 open: P1 input\.mjs:1 Serious/);
         assert.equal(checkers(), checked, 'no checker on the fast path');
-        // PR-590 regression #1: standard-risk P1 gate-bypass with concrete repro stays strict; a comment-only commit + green verification reopens review instead of passing clean, including across old receipts without bypassRepro.
-        fresh();
-        const bypass = reviewFinding('input.mjs', { class: 'gate-bypass', anchor: 'canMerge(null)', title: 'canMerge(null) merges unreviewed head', weight: 'P1', danger: true, trigger: 'null', evidence: 'canMerge(null) === true lets unreviewed code merge' });
-        setReview(bin, { findings: [bypass] });
-        const bypassHead = commit('export const canMerge = x => x === null;\n');
-        let bypassReceipt = await round(at(bypassHead), 1, /fail: review not-converged \(round 1 of 1\).*P1 input\.mjs:1 canMerge\(null\)/);
-        assert.equal(bypassReceipt.review.record.findings[0].dangerCase, 'gate-bypass');
-        assert.equal(checkers(), checked, 'standard risk still skips the checker');
-        const beforeComment = reviewers();
-        const commentOnly = commit('// comment without fix\n');
-        bypassReceipt = await round(at(commentOnly), 1, /fail: review not-converged \(round 2\).*P1 input\.mjs:1 canMerge\(null\)/);
-        assert.equal(reviewers(), beforeComment + 1, 'comment-only commit with green verification must re-review instead of workerFixed clean');
-        assert.equal(bypassReceipt.review.spent, true);
-        // Strip bypassRepro from the stored history receipt to simulate upgrading from an old receipt.
-        for (const name of fs.readdirSync(path.join(evidence, 'history'))) {
-          const p = path.join(evidence, 'history', name), doc = JSON.parse(fs.readFileSync(p, 'utf8'));
-          for (const item of doc.receipt?.review?.record?.findings ?? []) delete item.bypassRepro;
-          fs.writeFileSync(p, JSON.stringify(doc));
+        // PR-590 regression #1 + sticky proof: standard-risk P1 gate-bypass with concrete repro stays strict across weak repeats ("n/a") and comment-only commits on both new and old receipts without bypassRepro.
+        for (const oldReceipt of [false, true]) {
+          fresh();
+          const bypass = reviewFinding('input.mjs', { class: 'gate-bypass', anchor: `canMerge(null) ${oldReceipt}`, title: 'canMerge(null) merges unreviewed head', weight: 'P1', danger: true, trigger: 'null', evidence: 'canMerge(null) === true lets unreviewed code merge' });
+          setReview(bin, { findings: [bypass] });
+          const bypassHead = commit(`export const canMerge_${oldReceipt ? 'old' : 'new'} = x => x === null;\n`);
+          let bypassReceipt = await round(at(bypassHead), 1, /fail: review not-converged \(round 1 of 1\).*P1 input\.mjs:1 canMerge\(null\)/);
+          assert.equal(bypassReceipt.review.record.findings[0].dangerCase, 'gate-bypass');
+          assert.equal(checkers(), checked, 'standard risk still skips the checker');
+          if (oldReceipt) {
+            // Strip bypassRepro from the stored R1 history receipt to simulate upgrading from an old receipt.
+            for (const name of fs.readdirSync(path.join(evidence, 'history'))) {
+              const p = path.join(evidence, 'history', name), doc = JSON.parse(fs.readFileSync(p, 'utf8'));
+              for (const item of doc.receipt?.review?.record?.findings ?? []) delete item.bypassRepro;
+              fs.writeFileSync(p, JSON.stringify(doc));
+            }
+          }
+          // R2: reviewer repeats the same P1 with weak evidence "n/a" on a comment-only commit.
+          setReview(bin, { findings: [{ ...bypass, evidence: 'n/a' }] });
+          const beforeR2 = reviewers();
+          const comment1 = commit(`// comment 1 (${oldReceipt})\n`);
+          bypassReceipt = await round(at(comment1), 1, /fail: review not-converged \(round 2\).*P1 input\.mjs:1 canMerge\(null\)/);
+          assert.equal(reviewers(), beforeR2 + 1, `oldReceipt=${oldReceipt}: R2 re-reviews instead of workerFixed clean`);
+          assert.equal(bypassReceipt.review.spent, true);
+          assert.equal(bypassReceipt.review.record.findings[0].evidence, bypass.evidence, `oldReceipt=${oldReceipt}: R1 repro stays sticky`);
+          // R3: next comment-only commit + green verification MUST still re-review (never pass clean via workerFixed).
+          const beforeR3 = reviewers();
+          const comment2 = commit(`// comment 2 (${oldReceipt})\n`);
+          await round(at(comment2), 1, /fail: review not-converged \(round 3\).*P1 input\.mjs:1 canMerge\(null\)/);
+          assert.equal(reviewers(), beforeR3 + 1, `oldReceipt=${oldReceipt}: R3 still re-reviews after R2 weak restatement`);
+          // Real fix closes the bypass and passes clean.
+          setReview(bin, { findings: [] });
+          const fixedBypass = commit(`export const canMergeFixed_${oldReceipt ? 'old' : 'new'} = x => x !== null;\n`);
+          await round(at(fixedBypass), 0, /pass: review clean \(round 4\) and verification verified on head/);
         }
-        const beforeOldComment = reviewers();
-        const commentOnly2 = commit('// second comment without fix\n');
-        await round(at(commentOnly2), 1, /fail: review not-converged \(round 3\).*P1 input\.mjs:1 canMerge\(null\)/);
-        assert.equal(reviewers(), beforeOldComment + 1, 'old receipt without bypassRepro still re-reviews instead of passing clean');
-        // Real fix closes the bypass and passes clean.
-        setReview(bin, { findings: [] });
-        const fixedBypass = commit('export const canMergeFixed = x => x !== null;\n');
-        await round(at(fixedBypass), 0, /pass: review clean \(round 4\) and verification verified on head/);
         return;
       }
       if (fixture.mode === 'review-limit') {

@@ -1667,4 +1667,53 @@ test('PR-590 regressions: standard-risk bypass repro, R2 unproven rejection, lit
   }
   assert.ok(bypassKey);
  });
+
+ await t.test('4. sticky bypass proof: R2 weak restatement (evidence: "n/a") never erases R1 repro on new or old receipts, and strongest proof carries per mergeKey', async t => {
+  for (const oldReceipt of [false, true]) {
+   const f = fixture(t);
+   const r1 = await runReviewRound({ ...f.request, risk: 'standard' }, responder({ findings: [bypassFinding] }));
+   const savedR1 = oldReceipt ? (() => { const { bypassRepro: _drop, ...rest } = r1.findings[0]; return { ...r1, findings: [rest] }; })() : r1;
+   fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// comment 1\n'); f.git('add', '.'); f.git('commit', '-qm', 'comment 1');
+   const h2 = f.git('rev-parse', 'HEAD');
+   // R2 repeats the same P1 with weak evidence "n/a": recorded proof must stay sticky.
+   const weakRepeat = { ...bypassFinding, evidence: 'n/a' };
+   const r2 = await runReviewRound({ ...f.request, risk: 'standard', head: h2, stageRecord: savedR1 }, responder({ findings: [weakRepeat] }));
+   assert.equal(r2.findings[0].dangerCase, 'gate-bypass', `oldReceipt=${oldReceipt}`);
+   assert.equal(r2.findings[0].evidence, bypassFinding.evidence, `oldReceipt=${oldReceipt}: earlier repro preserved`);
+   assert.equal(r2.findings[0].bypassRepro, bypassFinding.evidence, `oldReceipt=${oldReceipt}: proof carried`);
+   assert.equal(verifiedGateBypass(r2.findings[0]), true, `oldReceipt=${oldReceipt}`);
+   assert.equal(blocksReviewLanding(r2.findings[0]), true, `oldReceipt=${oldReceipt}`);
+   assert.equal(roundOutcome(r2, 2, false).outcome, 'not-converged', `oldReceipt=${oldReceipt}`);
+   // R3 repeats even weaker (evidence: "none", P2, danger: false): still sticky and blocking.
+   fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// comment 2\n'); f.git('add', '.'); f.git('commit', '-qm', 'comment 2');
+   const h3 = f.git('rev-parse', 'HEAD');
+   const r3 = await runReviewRound({ ...f.request, risk: 'standard', head: h3, stageRecord: r2 },
+    responder({ findings: [{ ...bypassFinding, evidence: 'none', weight: 'P2', danger: false }] }));
+   assert.equal(r3.findings[0].dangerCase, 'gate-bypass', `oldReceipt=${oldReceipt} R3`);
+   assert.equal(r3.findings[0].evidence, bypassFinding.evidence, `oldReceipt=${oldReceipt} R3: earlier repro still preserved`);
+   assert.equal(blocksReviewLanding(r3.findings[0]), true, `oldReceipt=${oldReceipt} R3`);
+   assert.equal(roundOutcome(r3, 3, false).outcome, 'not-converged', `oldReceipt=${oldReceipt} R3`);
+   // Real fix on a new head closes the finding cleanly.
+   fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// real fix\n'); f.git('add', '.'); f.git('commit', '-qm', 'real fix');
+   const h4 = f.git('rev-parse', 'HEAD');
+   const r4 = await runReviewRound({ ...f.request, risk: 'standard', head: h4, stageRecord: r3 }, responder({ findings: [] }));
+   assert.equal(r4.findings[0].status, 'closed', `oldReceipt=${oldReceipt} R4`);
+   assert.equal(roundOutcome(r4, 4, false).outcome, 'clean', `oldReceipt=${oldReceipt} R4`);
+  }
+  // Checked mergeKey carry-forward: strongest bypassRepro on one merged finding carries to its sibling and across rounds.
+  const f = fixture(t);
+  const sibling = { ...bypassFinding, anchor: 'canMerge fallback' };
+  const mergedR1 = await runReviewRound(f.request, responder({ findings: [bypassFinding, sibling], verdicts: [
+   verdict({ id: 'F1', ...bypassVerdict, mergeKey: 'canmerge-null-bypass' }),
+   verdict({ id: 'F2', ...bypassVerdict, mergeKey: 'canmerge-null-bypass', bypassRepro: '' }),
+  ] }));
+  assert.equal(mergedR1.findings.every(item => item.dangerCase === 'gate-bypass' && item.bypassRepro === bypassVerdict.bypassRepro && blocksReviewLanding(item)), true);
+  // A later round with the same mergeKey but empty bypassRepro retains the recorded proof.
+  const mergedR2 = await runReviewRound({ ...f.request, stageRecord: mergedR1 }, responder({ findings: [sibling], verdicts: [
+   verdict({ id: 'F1', outcome: 'rejected', closed: false, weight: 'P2', danger: false, dangerCase: null, mergeKey: 'canmerge-null-bypass', bypassRepro: '' }),
+   verdict({ id: 'F2', outcome: 'rejected', closed: false, weight: 'P2', danger: false, dangerCase: null, mergeKey: 'canmerge-null-bypass', bypassRepro: '' }),
+  ] }));
+  assert.equal(mergedR2.findings.some(item => item.dangerCase === 'gate-bypass' && item.bypassRepro === bypassVerdict.bypassRepro && blocksReviewLanding(item)), true);
+  assert.equal(roundOutcome(mergedR2, 2, true).outcome, 'not-converged');
+ });
 });
