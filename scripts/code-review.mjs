@@ -1481,6 +1481,26 @@ export function parseRemarkCheck(value, remarks) {
 }
 // The digest of what was checked: the remark's own text, never a value the worker supplies.
 export const remarkDigest = remark => digest([remark.id, remark.source, remark.title, remark.body, remark.urgent, remark.head]);
+// A bot remark labeled non-urgent (P2) that remark-check upgraded to P0/P1 or harm=true must
+// lift post-clean freeze and be verified as urgent in the fix round.
+export const remarkCheckEscalates = (remark, checks = [], { heads = null, base = null, checker = null } = {}) => {
+  if (!remark || remark.source !== 'bot') return false;
+  const list = Array.isArray(checks) ? checks : checks ? [checks] : [];
+  if (!list.length) return false;
+  const headSet = heads ? new Set(Array.isArray(heads) ? heads : [heads]) : null;
+  const wantDigest = remarkDigest(remark);
+  return list.some(check => {
+    if (!check || typeof check !== 'object' || !Array.isArray(check.remarks) || !Array.isArray(check.verdicts)) return false;
+    if (headSet && !headSet.has(check.head)) return false;
+    if (base && check.base && check.base !== base) return false;
+    if (checker && check.checker !== checker) return false;
+    if (!check.remarks.some(item => item?.id === remark.id && item?.digest === wantDigest)) return false;
+    return check.verdicts.some(verdict =>
+      verdict?.id === remark.id &&
+      verdict.verdict === 'needs-fix' &&
+      (verdict.harm === true || ['P0', 'P1'].includes(verdict.weight)));
+  });
+};
 export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin = ensureClaudeLogin, promptLimits = {}, secondMs = 1000 } = {}) {
   const start = Date.now();
   const timing = () => helperTiming({ start, delivery: input.delivery, seconds: ROLE_TIMEOUT_SEC }) + '\n\n';

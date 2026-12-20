@@ -383,7 +383,17 @@ async function main(argv) {
       config: attemptModelConfig(worktree, routes?.base ?? args.base, { choices: !routes || routes.choices === true }).config,
       ...(routes?.roles?.['code-review'] && routes.roles['code-review-checker'] ? { roles: routes.roles } : {}),
       ...(pinned?.packRoot ? { packRoot: pinned.packRoot } : {}) });
-    atomicJson(file, { ...result, checker: routes?.roles?.['code-review-checker']?.fingerprint ?? null, recordedAt: new Date().toISOString() });
+    const payload = { ...result, checker: routes?.roles?.['code-review-checker']?.fingerprint ?? null, recordedAt: new Date().toISOString() };
+    atomicJson(file, payload);
+    if (pinned?.root) {
+      const reportsDir = path.resolve(pinned.root, 'reports');
+      if (path.dirname(file) !== reportsDir) {
+        try {
+          fs.mkdirSync(reportsDir, { recursive: true });
+          atomicJson(path.join(reportsDir, `remark-check-${path.basename(file)}`), payload);
+        } catch { /* stay within worker sandbox when reports dir is not writable */ }
+      }
+    }
     const needs = result.verdicts.filter(verdict => verdict.verdict !== 'confirmed');
     console.log(JSON.stringify({ file, needsFix: needs }));
     if (needs.length) process.exitCode = 1;
