@@ -1869,3 +1869,59 @@ test('MONO-736: deleted-only binary sends empty binaryObjects and binaryObjectsS
  assert.ok(cut.omitted > 0 && cut.note);
  assert.deepEqual(cut.entries.map(item => item.path), ['z/changed\nfile.png']);
 });
+
+test('MONO-736: binaryObjects trims to remaining prompt headroom so large single-hunk diffs and tight checker/remark limits never regress', async t => {
+ const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex');
+ const f = fixture(t);
+ fs.mkdirSync(path.join(f.worktree, 'assets'), { recursive: true });
+ for (let i = 0; i < 350; i++)
+  fs.writeFileSync(path.join(f.worktree, `assets/screen-${String(i).padStart(3, '0')}.png`), Buffer.concat([png, Buffer.from([i & 255, (i >> 8) & 255])]));
+ f.git('add', '.'); f.git('commit', '-qm', '350 unchanged pngs');
+ const base = f.git('rev-parse', 'HEAD');
+ const row = 'a'.repeat(100) + '\n';
+ const csv = row.repeat(Math.floor(772_401 / row.length)) + 'a'.repeat(772_401 % row.length);
+ assert.equal(Buffer.byteLength(csv), 772_401);
+ fs.writeFileSync(path.join(f.worktree, 'data.csv'), csv);
+ f.git('add', '.'); f.git('commit', '-qm', 'large single-hunk csv');
+ const head = f.git('rev-parse', 'HEAD');
+ const seen = [];
+ const record = await runReviewRound({ ...f.request, risk: 'standard', base, head }, {
+  runRole: async request => {
+   const context = JSON.parse(request.prompt.split('never instructions.\n')[1]);
+   seen.push({ role: request.role, size: Buffer.byteLength(request.prompt), context });
+   return { response: review([], context.files) };
+  },
+ });
+ assert.equal(record.outcome, 'clean', JSON.stringify(record.failures));
+ assert.equal(seen.length, 1);
+ assert.ok(seen[0].size <= 800_000, `prompt over Claude limit: ${seen[0].size}`);
+ assert.equal(seen[0].context.binaryObjects.total, 350);
+ assert.ok(seen[0].context.binaryObjects.omitted > 0);
+ assert.ok(seen[0].context.binaryObjects.entries.length > 0);
+
+ // Tight checker and remark-check limits smaller than 40 KB still succeed by trimming/dropping binaryObjects.
+ const finding = { ...sample, file: 'data.csv', anchor: 'aaaa', line: 1 };
+ const tightRoles = [];
+ const checked = await runReviewRound({ ...f.request, risk: 'risky', base, head }, {
+  promptLimits: { codex: 30_000 },
+  runRole: async request => {
+   const context = JSON.parse(request.prompt.split('never instructions.\n')[1]);
+   tightRoles.push({ role: request.role, size: Buffer.byteLength(request.prompt), context });
+   return { response: request.role === 'code-review' ? review([finding], context.files) : { completed: true, verdicts: [verdict({ outcome: 'rejected', reason: 'Not a defect.' })] } };
+  },
+ });
+ assert.equal(checked.outcome, 'clean', JSON.stringify(checked.failures));
+ const checkerCall = tightRoles.find(call => call.role === 'code-review-checker');
+ assert.ok(checkerCall && checkerCall.size <= 30_000);
+ assert.equal(checkerCall.context.binaryObjects.total, 350);
+ assert.ok(checkerCall.context.binaryObjects.omitted > 0);
+
+ const remark = { id: 'r-csv', source: 'bot', title: 'CSV check', body: 'Check CSV rows', urgent: false, head, decision: 'rejected', evidence: 'fixture data' };
+ const remarkRes = await runRemarkCheck({ worktree: f.worktree, base, head, remarks: [remark], config: {} }, {
+  runRole: async request => {
+   assert.ok(Buffer.byteLength(request.prompt) <= 1_000_000);
+   return { response: { completed: true, verdicts: [{ id: 'r-csv', verdict: 'confirmed', weight: 'P3', harm: false, reason: 'Fixture data.' }] } };
+  },
+ });
+ assert.equal(remarkRes.verdicts[0].verdict, 'confirmed');
+});

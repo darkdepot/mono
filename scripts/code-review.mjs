@@ -772,13 +772,18 @@ function hunkPieces(unit, budget, cost, where, hardBudget = budget) {
   if (current.length) chunks.push(current);
   return chunks.map((list, index) => ({ file: unit.file, diff: header + list.join(''), part: index + 1, of: chunks.length }));
 }
-// Pieces packed in order into groups under the budget.
-function packGroups(units, budget, cost, where) {
+// Pieces packed in order into groups under the budget; an indivisible piece over budget still within hardBudget goes alone.
+function packGroups(units, budget, cost, where, hardBudget = budget) {
   const groups = [];
   let current = [], used = 0;
   for (const unit of units) {
     const size = cost(unit);
-    requireValue(size <= budget, `file ${unit.file}: its diff does not fit the ${where}`);
+    requireValue(size <= hardBudget, `file ${unit.file}: its diff does not fit the ${where}`);
+    if (size > budget) {
+      if (current.length) { groups.push(current); current = []; used = 0; }
+      groups.push([unit]);
+      continue;
+    }
     if (current.length && used + size > budget) { groups.push(current); current = []; used = 0; }
     current.push(unit); used += size;
   }
@@ -811,6 +816,13 @@ export function binaryObjectsSummary(objects, changed = new Set(), limit = BINAR
   }
   kept.sort(byPath);
   return envelope(kept, sorted.length - kept.length);
+}
+// Fit binaryObjects inside the remaining byte room of an already-measured prompt; omit it if even the envelope would overflow.
+function fitBinaryObjects(objects, changed, room) {
+  const avail = Math.min(BINARY_OBJECTS_BYTES, room - 17);
+  if (avail <= 0) return null;
+  const summary = binaryObjectsSummary(objects, changed, avail);
+  return jsonBytes(summary) <= avail ? summary : null;
 }
 const directoryOf = file => file.split('/').slice(0, -1).slice(0, 2).join('/');
 // Pieces packed into groups under the budget: one directory's pieces stay together and in order (a split file's parts
@@ -957,9 +969,9 @@ function diffAroundFindings(result, findings, radius, binary) {
   }).join('');
 }
 // The checker's input stays under its engine limit: least lossy cuts first, then a named failure.
-function boundedCheckerPrompt({ build, extra, limit, engine, findings, scopedDiff, full, scoped, binary, narrowBase = false, rawEvidence = extra }) {
-  let current = { ...extra }, prompt;
-  const fits = () => promptSize(prompt = build('code-review-checker', current)) <= limit;
+function boundedCheckerPrompt({ build, extra, limit, engine, findings, scopedDiff, full, scoped, binary, narrowBase = false, rawEvidence = extra, fitBinary = null }) {
+  let current = { ...extra }, binaryExtra, prompt;
+  const fits = () => promptSize(prompt = build('code-review-checker', current, binaryExtra)) <= limit;
   if (fits()) return prompt;
   const findingFiles = new Set(findings.map(finding => finding.file));
   const onlyFindingFiles = result => result.parts.filter(part => !binary.has(part.file) && findingFiles.has(part.file)).map(part => part.diff).join('');
@@ -981,6 +993,7 @@ function boundedCheckerPrompt({ build, extra, limit, engine, findings, scopedDif
     () => { current = { ...current, ...(current.diff === '' ? {} : { diff: aroundFindings(scoped, 80) }), baseDiff: aroundFindings(full, 80), diffScope: 'hunks around findings only' }; },
     () => { current = { ...current, headEvidence: head(20), baseEvidence: base(20) }; },
     () => { current = { ...current, ...(current.diff === '' ? {} : { diff: aroundFindings(scoped, 20) }), baseDiff: aroundFindings(full, 20) }; },
+    () => { if (fitBinary) binaryExtra = fitBinary(promptSize(build('code-review-checker', current, {})), limit); },
   ];
   for (const step of steps) { step(); if (fits()) return prompt; }
   throw Object.assign(new Error(`code-review-checker input of ${promptSize(prompt)} bytes is over the ${engine} input limit of ${limit} bytes even with evidence cut to the regions of its ${findings.length} findings`), { inputLimit: true });
@@ -1186,8 +1199,24 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     exported = exportReviewTree(worktree, head, binary);
     const rulesFile = path.join(exported.root, 'AGENTS.md');
     const rules = fs.existsSync(rulesFile) ? fs.readFileSync(rulesFile, 'utf8') : '';
-    const binaryObjects = exported.binaryObjects.length || binary.size ? binaryObjectsSummary(exported.binaryObjects, binary) : null;
-    const context = { worktree: exported.root, symlinks: exported.symlinks, head, base, contract, rules, round: number, scope: narrow ? 'fixes-and-open-findings' : 'full', files, diff: view(scoped), ...(binaryFiles.length ? { binaryFiles: [...binary] } : {}), ...(binaryObjects ? { binaryObjects } : {}), ...(taskChange ? { taskChange } : {}), ...(ownFragment ? { ownFragment } : {}) };
+    const hasBinaryContext = exported.binaryObjects.length > 0 || binary.size > 0;
+    const fitReviewBinary = (bareSize, limit) => {
+      if (!hasBinaryContext) return {};
+      let room = limit - bareSize;
+      const extra = {};
+      if (binaryFiles.length) {
+        const filesCost = 15 + jsonBytes(binaryFiles);
+        if (filesCost <= Math.min(BINARY_OBJECTS_BYTES, room)) {
+          extra.binaryFiles = binaryFiles;
+          room -= filesCost;
+        }
+      }
+      const summary = fitBinaryObjects(exported.binaryObjects, binary, room);
+      if (summary) extra.binaryObjects = summary;
+      return extra;
+    };
+    const defaultBinary = fitReviewBinary(0, Infinity);
+    const context = { worktree: exported.root, symlinks: exported.symlinks, head, base, contract, rules, round: number, scope: narrow ? 'fixes-and-open-findings' : 'full', files, diff: view(scoped), ...(taskChange ? { taskChange } : {}), ...(ownFragment ? { ownFragment } : {}) };
     // MONO-494: every group carries the map of the whole change; reused lists the groups answered by an earlier collection.
     const map = changeMap(full.parts.filter(part => !binary.has(part.file)), [...binary]), reused = [];
     const limitFor = role => {
@@ -1195,7 +1224,14 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       // A caller may only lower a limit (tests); the engine's own ceiling is never raised.
       return Math.min(PROMPT_LIMITS[engine] ?? 0, Number.isSafeInteger(own) && own > 0 ? own : Infinity) - timingBytes;
     };
-    const build = (role, extra) => promptFor(packRoot, role, { ...context, ...extra, unreviewedFiles: [...unreviewedFiles] });
+    const build = (role, extra, binaryExtra = defaultBinary) => promptFor(packRoot, role, { ...context, ...binaryExtra, ...extra, unreviewedFiles: [...unreviewedFiles] });
+    const buildBounded = (role, extra, limit) => {
+      const fullPrompt = build(role, extra);
+      if (!hasBinaryContext || promptSize(fullPrompt) <= limit) return fullPrompt;
+      const bare = build(role, extra, {});
+      if (promptSize(bare) > limit) return bare;
+      return build(role, extra, fitReviewBinary(promptSize(bare), limit));
+    };
     const call = async (role, prompt, parse, group = null, onAnswer = null) => {
       const ensureLogin = serialLogin;
       // No role call ever carries a prompt over its engine's input limit.
@@ -1250,14 +1286,15 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       return { ...extra, files: groupFiles, diff: group.map(unit => unit.diff).join(''), ...(focus ? { focusFiles: groupFiles } : {}),
         group: { number: index, of, note: GROUP_NOTE, ...(parts.length ? { partialFiles: parts } : {}) }, changeMap: map };
     };
-    const overheadOf = (extra, focus) => promptSize(build('code-review', groupExtra(extra, [], 99999, 99999, focus))) + jsonBytes({ partialFiles: [] });
+    const overheadOf = (extra, focus, binaryExtra = defaultBinary) => promptSize(build('code-review', groupExtra(extra, [], 99999, 99999, focus), binaryExtra)) + jsonBytes({ partialFiles: [] });
     const unitCost = (unit, newFile, focus) => jsonBytes(unit.diff) - 2 + (newFile ? (jsonBytes(unit.file) + 1) * (focus ? 2 : 1) : 0)
       + (unit.of > 1 ? jsonBytes({ file: unit.file, part: 999999, of: 999999 }) + 1 : 0);
     let split = false;
     const splitUnits = () => {
       if (split) return; split = true;
-      const limit = limitFor('code-review'), overhead = overheadOf({ openFindings: open, pass: 'all-defects' }, true), hard = limit - overhead, budget = Math.min(hard, GROUP_DIFF_BYTES);
-      requireValue(budget > 0, `code-review input without any diff is ${overhead} bytes, over the ${roles['code-review'].engine} input limit of ${limit} bytes (contract, rules and open findings)`);
+      const limit = limitFor('code-review'), bareOverhead = overheadOf({ openFindings: open, pass: 'all-defects' }, true, {}), fullOverhead = overheadOf({ openFindings: open, pass: 'all-defects' }, true);
+      const hard = limit - bareOverhead, budget = Math.min(limit - fullOverhead > 0 ? limit - fullOverhead : hard, GROUP_DIFF_BYTES);
+      requireValue(hard > 0, `code-review input without any diff is ${bareOverhead} bytes, over the ${roles['code-review'].engine} input limit of ${limit} bytes (contract, rules and open findings)`);
       const where = `${roles['code-review'].engine} input limit of ${limit} bytes for code-review`;
       units = units.flatMap(unit => {
         const children = hunkPieces(unit, budget, piece => unitCost(piece, true, true), where, hard);
@@ -1282,18 +1319,19 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       });
     };
     const reviewerPass = async (extra, cover) => {
-      const whole = build('code-review', extra);
-      if (promptSize(whole) <= limitFor('code-review') && jsonBytes(context.diff) <= GROUP_DIFF_BYTES) return absorb(await reviewCall(whole, null, extra.focusFiles ?? files), units, cover);
+      const limit = limitFor('code-review');
+      const whole = buildBounded('code-review', extra, limit);
+      if (promptSize(whole) <= limit && jsonBytes(context.diff) <= GROUP_DIFF_BYTES) return absorb(await reviewCall(whole, null, extra.focusFiles ?? files), units, cover);
       splitUnits();
       const focus = Object.hasOwn(extra, 'focusFiles'), pending = focus ? units.filter(unit => !cover.units.has(unit)) : units;
-      const limit = limitFor('code-review');
-      const hard = limit - overheadOf(extra, focus), budget = Math.min(hard, GROUP_DIFF_BYTES);
+      const bareOverhead = overheadOf(extra, focus, {}), fullOverhead = overheadOf(extra, focus);
+      const hard = limit - bareOverhead, budget = Math.min(limit - fullOverhead > 0 ? limit - fullOverhead : hard, GROUP_DIFF_BYTES);
       const groups = packCoherent(pending, budget, unit => unitCost(unit, true, focus), `${roles['code-review'].engine} input limit of ${limit} bytes for code-review`, hard);
       // Groups of one pass run GROUP_CONCURRENCY at a time; each call keeps its own retry. Passes stay in order: a pass's
       // focused pass depends on what that pass covered. A failed group fails the pass after the others settle,
       // so their answers are kept; nothing is absorbed from a pass that did not finish.
       const settled = await boundedQueue(groups.map((group, index) => () =>
-        reviewCall(build('code-review', groupExtra(extra, group, index + 1, groups.length, focus)), `${extra.pass} ${index + 1}/${groups.length}`, [...new Set(group.map(unit => unit.file))])));
+        reviewCall(buildBounded('code-review', groupExtra(extra, group, index + 1, groups.length, focus), limit), `${extra.pass} ${index + 1}/${groups.length}`, [...new Set(group.map(unit => unit.file))])));
       const failed = settled.find(result => result && !result.ok);
       if (failed) throw failed.error;
       requireValue(settled.every(result => result?.ok), 'review interrupted before every group ran');
@@ -1366,7 +1404,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     };
     const checkerPrompt = subset => boundedCheckerPrompt({ build, extra: checkerExtra(subset), limit: limitFor('code-review-checker'),
       engine: roles['code-review-checker'].engine, findings: subset, scopedDiff: context.diff, full, scoped, binary, narrowBase: narrow,
-      rawEvidence: { headEvidence: evidenceOf(subset, headEvidence), baseEvidence: evidenceOf(subset, baseEvidence) } });
+      rawEvidence: { headEvidence: evidenceOf(subset, headEvidence), baseEvidence: evidenceOf(subset, baseEvidence) }, fitBinary: hasBinaryContext ? fitReviewBinary : null });
     const checkWith = subset => (value, attempt) => parseChecker(value, subset, { separateContradictoryMerges: attempt === 2 });
     const batches = toCheck.length ? checkerBatches(toCheck, checkerPrompt) : [];
     let checker = { verdicts: [], mergesSeparated: false };
@@ -1554,9 +1592,19 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
   let exported;
   try {
     exported = exportReviewTree(worktree, head, binary);
-    const binaryObjects = exported.binaryObjects.length || binary.size ? binaryObjectsSummary(exported.binaryObjects, binary) : null;
-    const context = { worktree: exported.root, head, base, diff: changed.parts.map(part => part.diff).join(''), binaryFiles: [...binary], ...(binaryObjects ? { binaryObjects } : {}), remarks };
+    const hasBinaryContext = exported.binaryObjects.length > 0 || binary.size > 0;
+    const defaultBinary = hasBinaryContext ? { binaryObjects: binaryObjectsSummary(exported.binaryObjects, binary) } : {};
+    const context = { worktree: exported.root, head, base, diff: changed.parts.map(part => part.diff).join(''), binaryFiles: [...binary], remarks };
     const own = promptLimits?.[route.engine], limit = Math.min(PROMPT_LIMITS[route.engine] ?? 0, Number.isSafeInteger(own) && own > 0 ? own : Infinity) - promptSize(timing()) - 16;
+    const buildRemark = (payload, binaryExtra = defaultBinary) => promptFor(packRoot, 'remark-check', { ...payload, ...binaryExtra });
+    const buildBoundedRemark = payload => {
+      const fullPrompt = buildRemark(payload);
+      if (!hasBinaryContext || promptSize(fullPrompt) <= limit) return fullPrompt;
+      const bare = buildRemark(payload, {});
+      if (promptSize(bare) > limit) return bare;
+      const fitted = fitBinaryObjects(exported.binaryObjects, binary, limit - promptSize(bare));
+      return buildRemark(payload, fitted ? { binaryObjects: fitted } : {});
+    };
     const launch = (prompt, login) => inHostSlot('remark-check', secondMs, () => runRole({ role: 'remark-check', route, worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...timeout, ...(login ? { login } : {}) }));
     const run = async prompt => {
       requireValue(promptSize(prompt) <= limit, `remark-check input of ${promptSize(prompt)} bytes is over the ${route.engine} input limit of ${limit} bytes`);
@@ -1570,7 +1618,7 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
       }
     };
     const summary = { head, base, engine: route.engine, model: route.model, remarks: remarks.map(remark => ({ id: remark.id, digest: remarkDigest(remark), decision: remark.decision })) };
-    const whole = promptFor(packRoot, 'remark-check', context);
+    const whole = buildBoundedRemark(context);
     if (promptSize(whole) <= limit) {
       const result = await run(whole);
       return { ...summary, ...parseRemarkCheck(result.response, remarks), elapsedMs: result.elapsedMs ?? null, usage: result.usage ?? null };
@@ -1582,18 +1630,20 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
       return { ...context, diff: group.map(unit => unit.diff).join(''),
         group: { number, of, note: REMARK_GROUP_NOTE, files: [...new Set(group.map(unit => unit.file))], ...(parts.length ? { partialFiles: parts } : {}) } };
     };
-    const overhead = promptSize(promptFor(packRoot, 'remark-check', groupContext([], 99999, 99999))) + jsonBytes({ partialFiles: [] }), budget = limit - overhead;
-    requireValue(budget > 0, `remark-check input without any diff is ${overhead} bytes, over the ${route.engine} input limit of ${limit} bytes (remarks and their evidence)`);
+    const bareOverhead = promptSize(buildRemark(groupContext([], 99999, 99999), {})) + jsonBytes({ partialFiles: [] });
+    const fullOverhead = promptSize(buildRemark(groupContext([], 99999, 99999))) + jsonBytes({ partialFiles: [] });
+    const hard = limit - bareOverhead, budget = limit - fullOverhead > 0 ? limit - fullOverhead : hard;
+    requireValue(hard > 0, `remark-check input without any diff is ${bareOverhead} bytes, over the ${route.engine} input limit of ${limit} bytes (remarks and their evidence)`);
     const cost = unit => jsonBytes(unit.diff) - 2 + jsonBytes(unit.file) + 1 + (unit.of > 1 ? jsonBytes({ file: unit.file, part: 999999, of: 999999 }) + 1 : 0);
     const where = `${route.engine} input limit of ${limit} bytes for remark-check`;
-    const units = changed.parts.filter(part => !binary.has(part.file)).flatMap(part => hunkPieces({ file: part.file, diff: part.diff, part: 1, of: 1 }, budget, cost, where));
-    const groups = packGroups(units, budget, cost, where);
+    const units = changed.parts.filter(part => !binary.has(part.file)).flatMap(part => hunkPieces({ file: part.file, diff: part.diff, part: 1, of: 1 }, budget, cost, where, hard));
+    const groups = packGroups(units, budget, cost, where, hard);
     requireValue(groups.flat().length === units.length, 'remark check groups do not cover the change');
     const byId = new Map(remarks.map(remark => [remark.id, remark]));
     const verdicts = new Map(), usage = [];
     let elapsedMs = 0;
     for (const [index, group] of groups.entries()) {
-      const result = await run(promptFor(packRoot, 'remark-check', groupContext(group, index + 1, groups.length)));
+      const result = await run(buildBoundedRemark(groupContext(group, index + 1, groups.length)));
       const parsed = parseRemarkCheck(result.response, remarks), label = `group ${index + 1}/${groups.length}`;
       elapsedMs += result.elapsedMs ?? 0; usage.push(result.usage ?? null);
       for (const verdict of parsed.verdicts) {
