@@ -246,17 +246,126 @@ export async function createIssueWithEstimate({
   return { issue, estimate };
 }
 
-// Post-QA polish flow (U3): closed without PR leaves estimate empty with «без прогноза, без PR»;
-// with PR sets estimate via the same U5/S1 rule without modifying the Issue body or package record.
+// Post-QA polish flow (U3): legacy-package polish tasks are excluded; closed without PR
+// ensures the Issue has no Linear estimate (clearing any previously set value) and writes
+// «без прогноза, без PR»; with PR sets estimate via the same U5/S1 rule without modifying
+// the Issue body or package record.
 export async function applyPolishEstimate({
   issueId,
   hasPr,
+  legacyPackage = false,
   size = null,
   scale = DEFAULT_ESTIMATE_SCALE,
   updateEstimate,
   readEstimate,
 }) {
+  if (legacyPackage) {
+    return {
+      ok: true,
+      status: "legacy-skipped",
+      size: null,
+      scale,
+      expected: null,
+      actual: null,
+      forecast: null,
+      commentLine: null,
+    };
+  }
+  if (typeof issueId !== "string" || !issueId.trim()) {
+    throw new Error("linearEstimates: issueId required");
+  }
   if (!hasPr) {
+    if (readEstimate) {
+      let existing;
+      try {
+        existing = await readEstimate(issueId);
+      } catch {
+        if (!updateEstimate) {
+          return {
+            ok: false,
+            status: "no-pr-unreadable-clear-failed",
+            size: null,
+            scale,
+            expected: null,
+            actual: null,
+            cleared: false,
+            forecast: null,
+            commentLine: `${POLISH_NO_PR_LINE}; чтение недоступно, снять оценку не удалось`,
+          };
+        }
+        try {
+          await updateEstimate(issueId, null);
+          return {
+            ok: false,
+            status: "no-pr-unreadable-cleared",
+            size: null,
+            scale,
+            expected: null,
+            actual: null,
+            cleared: true,
+            forecast: null,
+            commentLine: `${POLISH_NO_PR_LINE}; чтение недоступно, оценку сняли без проверки`,
+          };
+        } catch {
+          return {
+            ok: false,
+            status: "no-pr-unreadable-clear-failed",
+            size: null,
+            scale,
+            expected: null,
+            actual: null,
+            cleared: false,
+            forecast: null,
+            commentLine: `${POLISH_NO_PR_LINE}; чтение недоступно, снять оценку не удалось`,
+          };
+        }
+      }
+      if (!isEmptyEstimate(existing)) {
+        if (!updateEstimate) {
+          return {
+            ok: false,
+            status: "no-pr-clear-failed",
+            size: null,
+            scale,
+            expected: null,
+            actual: existing,
+            cleared: false,
+            forecast: null,
+            commentLine: `${POLISH_NO_PR_LINE}; оценку (${existing}) снять не удалось`,
+          };
+        }
+        try {
+          await updateEstimate(issueId, null);
+          const afterClear = await readEstimate(issueId);
+          if (isEmptyEstimate(afterClear)) {
+            return {
+              ok: true,
+              status: "no-pr",
+              size: null,
+              scale,
+              expected: null,
+              actual: null,
+              cleared: true,
+              forecast: null,
+              commentLine: POLISH_NO_PR_LINE,
+            };
+          }
+        } catch {
+          // Fall through to explicit clear-failed outcome below.
+        }
+        return {
+          ok: false,
+          status: "no-pr-clear-failed",
+          size: null,
+          scale,
+          expected: null,
+          actual: existing,
+          cleared: false,
+          forecast: null,
+          commentLine: `${POLISH_NO_PR_LINE}; оценку (${existing}) снять не удалось`,
+        };
+      }
+    }
     return {
       ok: true,
       status: "no-pr",

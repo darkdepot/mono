@@ -275,8 +275,11 @@ ISO UTC, равенство уже новые правила) или ремон�
 ### Оценка Linear
 
 Таблица перевода футболки в число задана в `<корень>/scripts/linear-estimates.mjs`
-и выбирается по настройке продукта `linearEstimates.scale` в
-`.agents/mono-workflow.config.json` (без настройки — `tshirt`):
+и выбирается по итоговой настройке продукта `linearEstimates.scale` из
+`node <корень>/scripts/settings-show.mjs --repo <продукт> --json` (или
+`readSettings` в `<корень>/scripts/settings.mjs`, который накладывает
+`.agents/mono-workflow.choices.json` поверх `.agents/mono-workflow.config.json`
+для старого вида конфига; без настройки — `tshirt`):
 - `tshirt` и `fibonacci`: `XS=1`, `S=2`, `M=3`, `L=5`, `XL=8`;
 - `exponential`: `XS=1`, `S=2`, `M=4`, `L=8`, `XL=16`;
 - `linear`: `XS=1`, `S=2`, `M=3`, `L=4`, `XL=5`.

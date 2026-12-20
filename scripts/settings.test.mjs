@@ -738,6 +738,23 @@ test('MONO-978: linearEstimates.scale defaults to tshirt, validates all 4 scales
   const okChoose = spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', 'linearEstimates.scale=exponential'], { encoding: 'utf8' });
   assert.equal(okChoose.status, 0, okChoose.stderr);
   assert.equal(JSON.parse(fs.readFileSync(main, 'utf8')).linearEstimates.scale, 'exponential');
+
+  // Old-shape repo: `settings.mjs choose` writes exponential into choices.json; effective settings & settings-show read L = 8.
+  const oldRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-estimates-old-'));
+  t.after(() => fs.rmSync(oldRepo, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(oldRepo, '.agents'));
+  fs.writeFileSync(path.join(oldRepo, CONFIG_FILE), JSON.stringify(productShapes.redShape));
+  const oldChoose = spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', oldRepo, '--set', 'linearEstimates.scale=exponential'], { encoding: 'utf8' });
+  assert.equal(oldChoose.status, 0, oldChoose.stderr);
+  assert.equal(oldChoose.stdout.trim(), path.join(oldRepo, CHOICES_FILE));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(oldRepo, CONFIG_FILE), 'utf8')).linearEstimates, undefined);
+  const effectiveOld = readSettings({ worktree: oldRepo }).effective.linearEstimates.scale;
+  assert.equal(effectiveOld, 'exponential');
+  assert.equal(estimateForSize('L', effectiveOld), 8);
+  const shownOld = spawnSync(process.execPath, ['scripts/settings-show.mjs', '--repo', oldRepo, '--json'], { encoding: 'utf8' });
+  assert.equal(shownOld.status, 0, shownOld.stderr);
+  const row = JSON.parse(shownOld.stdout).values.find(item => item.key === 'linearEstimates.scale');
+  assert.deepEqual([row.resolved, row.source], ['exponential', 'product']);
 });
 
 test('MONO-978: Linear estimate write/read-back protocol covers creation, S1 failures, lost response, and polish', async () => {
@@ -905,18 +922,63 @@ test('MONO-978: Linear estimate write/read-back protocol covers creation, S1 fai
     assert.equal(res.actual, 5);
   }
 
-  // 7. Polish after QA: without PR leaves estimate empty + «без прогноза, без PR»; with PR uses U5/S1.
+  // 7. Polish after QA: legacy packages skipped; without PR keeps/clears estimate + «без прогноза, без PR»; with PR uses U5/S1.
   {
-    let touched = 0;
+    let legacyTouched = 0;
+    const legacy = await applyPolishEstimate({
+      issueId: 'MONO-1010',
+      hasPr: true,
+      legacyPackage: true,
+      size: 'S',
+      scale: 'tshirt',
+      updateEstimate: async () => { legacyTouched += 1; },
+      readEstimate: async () => { legacyTouched += 1; return null; },
+    });
+    assert.equal(legacyTouched, 0);
+    assert.equal(legacy.status, 'legacy-skipped');
+    assert.equal(legacy.forecast, null);
+    assert.equal(legacy.commentLine, null);
+
+    let noPrUpdates = 0, noPrReads = 0;
     const noPr = await applyPolishEstimate({
       issueId: 'MONO-1011',
       hasPr: false,
-      updateEstimate: async () => { touched += 1; },
-      readEstimate: async () => { touched += 1; return null; },
+      updateEstimate: async () => { noPrUpdates += 1; },
+      readEstimate: async () => { noPrReads += 1; return null; },
     });
-    assert.equal(touched, 0);
+    assert.equal(noPrReads, 1);
+    assert.equal(noPrUpdates, 0);
+    assert.equal(noPr.ok, true);
     assert.equal(noPr.forecast, null);
     assert.equal(noPr.commentLine, POLISH_NO_PR_LINE);
+
+    // If S = 2 had been set before discovering no PR is needed, hasPr: false clears it and reads back empty.
+    let prior = 2;
+    const clearCalls = [];
+    const noPrCleared = await applyPolishEstimate({
+      issueId: 'MONO-1011',
+      hasPr: false,
+      updateEstimate: async (_id, val) => { clearCalls.push(['update', val]); prior = val; },
+      readEstimate: async () => { clearCalls.push(['read', prior]); return prior; },
+    });
+    assert.deepEqual(clearCalls, [['read', 2], ['update', null], ['read', null]]);
+    assert.equal(prior, null);
+    assert.equal(noPrCleared.ok, true);
+    assert.equal(noPrCleared.cleared, true);
+    assert.equal(noPrCleared.status, 'no-pr');
+    assert.equal(noPrCleared.commentLine, POLISH_NO_PR_LINE);
+
+    // If clearing the prior estimate fails, reports clear failure explicitly alongside «без прогноза, без PR».
+    const noPrClearFailed = await applyPolishEstimate({
+      issueId: 'MONO-1011',
+      hasPr: false,
+      updateEstimate: async () => { throw new Error('denied'); },
+      readEstimate: async () => 2,
+    });
+    assert.equal(noPrClearFailed.ok, false);
+    assert.equal(noPrClearFailed.cleared, false);
+    assert.equal(noPrClearFailed.status, 'no-pr-clear-failed');
+    assert.match(noPrClearFailed.commentLine, /без прогноза, без PR.*снять не удалось/);
 
     let stored = null;
     const withPr = await applyPolishEstimate({

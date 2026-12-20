@@ -126,7 +126,9 @@ until the release that supports all three.
 
 ## Linear estimates
 
-`linearEstimates.scale` in `.agents/mono-workflow.config.json` selects the
+`linearEstimates.scale` in `.agents/mono-workflow.config.json` (or
+`.agents/mono-workflow.choices.json` on old-shape configs, read via
+`settings-show.mjs --repo <product> --json` / `readSettings`) selects the
 Linear estimate mapping table used by Handoff and post-QA polish (`scripts/linear-estimates.mjs`):
 `tshirt` (default when omitted), `fibonacci`, `exponential`, or `linear`.
 The setting is only needed when a team uses a scale other than T-shirt.
