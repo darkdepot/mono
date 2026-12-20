@@ -25,7 +25,7 @@ export const ROLE_LABELS = {
   'stage-idea': 'Этап Idea', 'stage-research': 'Этап Research', 'stage-discovery': 'Этап Discovery',
   'stage-design': 'Этап Design', 'stage-tech-evaluation': 'Этап Tech Evaluation', 'stage-handoff': 'Этап Handoff',
 };
-const FAMILY_LABELS = { gpt: 'GPT', claude: 'Claude' };
+const FAMILY_LABELS = { gpt: 'GPT', claude: 'Claude', antigravity: 'Antigravity' };
 const DEPRECATED_KINDS = { warn: 'устарело, предупреждение при проверке', silent: 'устарело, принимается молча', humanText: 'текст человека, перенесите его' };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const getPath = (value, dotted) => dotted.split('.').reduce((at, key) => object(at) && Object.hasOwn(at, key) ? at[key] : undefined, value);

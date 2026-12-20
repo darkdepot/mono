@@ -952,7 +952,7 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false) {
     commandObservations.set(log.filePath, command);
   }
 
-  if (transport.transport === "codex-cli" && registryEntry?.thread_id === null &&
+  if ((transport.transport === "codex-cli" || transport.transport === "agy-cli") && registryEntry?.thread_id === null &&
       pidState === "dead" && inspection.scanComplete && !inspection.hasThreadStarted &&
       isCorrelatedDeliveryLog(log, registryEntry)) {
     emitDeath("spawn-fail", log.issue, "writer exited before thread.started (" + log.name + ")", registryEntry, log.filePath, nowMs);

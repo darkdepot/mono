@@ -557,9 +557,10 @@ precedence from immutable BASE.
 
 1. Explicit `orchestration.transport` in the main product config.
 2. An explicit family choice for the attempted role in the effective model
-   settings, including the choices file. GPT uses `codex-cli` and Claude uses
-   `claude-cli`. Ordinary attempts consult `worker-default`, complex attempts
-   consult `worker-complex` and require a recorded reason.
+   settings, including the choices file. GPT uses `codex-cli`, Claude uses
+   `claude-cli`, and Antigravity uses `agy-cli`. Ordinary attempts consult
+   `worker-default`, complex attempts consult `worker-complex` and require a
+   recorded reason.
 3. `codex-cli` when neither setting selects a transport.
 
 A new dispatch or launch stops if the attempted role explicitly selects a
@@ -650,6 +651,19 @@ recorded launch pins; do not resolve new policy values for an existing thread.
   remove old helpers/spawn-codex-gate.sh, helpers/resume-codex.sh and
   helpers/consume-gate-ack.mjs, recording the installed replacements. Workers do
   not delete the external helpers.
+- `agy-cli`: managed Antigravity CLI launch and resume through installed
+  spawn/resume scripts using `worker-default` or `worker-complex` with a native
+  `antigravity` route. Launch runs `agy --print <prompt> --output-format
+  stream-json --model <id> --effort <effort> --dangerously-skip-permissions
+  --no-server` with `--add-dir <root>/reports`; resume passes `--conversation
+  <id>` with the recorded launch pins and appends to the same log. Known split
+  model + effort pairs map to `agy`'s fused `<model>-<effort>` id while
+  preserving the requested pins in `model_policy` and `model_launch`;
+  `init.model` is recorded as `actual_model` (`agy-cli init identity`), and
+  resumed `result.usage` totals are counted without double-counting across
+  turns. Pre-launch and readiness checks probe `agy mcp list` for an enabled
+  `linear` MCP server and refuse before attempt registration when it is absent
+  or disabled.
 
 ### Claude worker transports
 
@@ -744,7 +758,7 @@ separate from the policy target:
   cannot represent that model, report the unavailable route rather than
   silently select another row.
 
-Worktree provisioning: for `codex-cli`, `claude-cli` and `fallback` the orchestrator
+Worktree provisioning: for `codex-cli`, `claude-cli`, `agy-cli` and `fallback` the orchestrator
 creates the worker's worktree before spawn
 (`git worktree add <repo>/.worktrees/<ISSUE-KEY> -b <branch>`), keeps it
 across stages, and removes it only after deploy closeout. An attempt leaves

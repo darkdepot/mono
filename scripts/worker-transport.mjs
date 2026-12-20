@@ -1,11 +1,12 @@
 import { codexCli, sharedToolUrls } from "./transports/codex-cli.mjs";
 import { claudeCli } from "./transports/claude-cli.mjs";
+import { agyCli } from "./transports/agy-cli.mjs";
 import { readJsonLines } from "./transports/journal.mjs";
 import { workerTransportConflict, workerTransportName } from "./runtime.mjs";
 import { orchestrationTools } from "./settings.mjs";
 
 // Consumers use capabilities; journal events and CLI options belong to implementations.
-export const workerTransports = Object.freeze({ "codex-cli": codexCli, "claude-cli": claudeCli });
+export const workerTransports = Object.freeze({ "codex-cli": codexCli, "claude-cli": claudeCli, "agy-cli": agyCli });
 
 export function workerTransport(transport) {
   return Object.hasOwn(workerTransports, transport) ? workerTransports[transport] : null;
@@ -35,7 +36,7 @@ export function workerLog(filename) {
 // The static answer is deterministic (config validation); the host answer probes this machine (settings check, choose).
 export function deliveryCapability(name) {
   const transport = workerTransport(name);
-  if (!transport) return { ok: false, reason: `${name} has no managed delivery worker; dispatch.mjs launches codex-cli or claude-cli` };
+  if (!transport) return { ok: false, reason: `${name} has no managed delivery worker; dispatch.mjs launches codex-cli, claude-cli or agy-cli` };
   if (transport.linearWrites !== true) return { ok: false, reason: `${name} delivery workers have no Linear MCP to write and read back their own comments and statuses` };
   return { ok: true };
 }

@@ -10,9 +10,18 @@ import { spawn } from 'node:child_process';
 import { packDefaults } from './settings.mjs';
 import { ensureClaudeLogin, inWorkerSandbox, keychainService } from './claude-login.mjs';
 import { codexModelProblem, readCodexModelCatalog } from './codex-review-tools.mjs';
+import { resolveAgyModel } from './transports/agy-cli.mjs';
 
-const PROFILE = { claude: ['CLAUDE_CONFIG_DIR', '.claude', 'Claude', 'claude /login'], codex: ['CODEX_HOME', '.codex', 'Codex', 'codex login'] };
-const PROBE_ARGS = { claude: ['--safe-mode', '--setting-sources', '', 'auth', 'status', '--json'], codex: ['login', 'status'] };
+const PROFILE = {
+  claude: ['CLAUDE_CONFIG_DIR', '.claude', 'Claude', 'claude /login'],
+  codex: ['CODEX_HOME', '.codex', 'Codex', 'codex login'],
+  antigravity: [null, '.gemini/antigravity-cli', 'Antigravity', 'agy login'],
+};
+const PROBE_ARGS = {
+  claude: ['--safe-mode', '--setting-sources', '', 'auth', 'status', '--json'],
+  codex: ['login', 'status'],
+  antigravity: ['models'],
+};
 // The probe sees what a review role sees (scripts/code-review.mjs roleInvocation): never a provider key.
 const PROBE_ENV = ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'USER', 'LOGNAME', 'SystemRoot', 'PATHEXT', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'];
 const PROBE_TIMEOUT_MS = 30 * 1000;
@@ -25,10 +34,11 @@ export const loginChecksOff = (env = process.env) => !env.MONO_LOGIN_PROBE_BIN &
 // One login store per target: Claude's keychain entry (the default and an explicit ~/.claude differ), Codex's home.
 function storeKey(engine, env) {
   if (engine === 'claude') return `claude:${keychainService(env)}`;
+  if (engine === 'antigravity') return `antigravity:${path.resolve(env.HOME || os.homedir(), '.gemini/antigravity-cli')}`;
   return `codex:${path.resolve(env.CODEX_HOME || path.join(env.HOME || os.homedir(), '.codex'))}`;
 }
 function target(engine, env, uses) {
-  const [variable, directory] = PROFILE[engine], custom = env[variable] || null;
+  const [variable, directory] = PROFILE[engine], custom = variable ? env[variable] || null : null;
   // The profile as resolved, printed exactly: the variable's own value, or the default directory.
   const profile = custom ?? path.join(env.HOME || os.homedir(), directory);
   return { key: storeKey(engine, env), engine, profile, custom, env, uses: [...uses] };
@@ -72,13 +82,20 @@ export function probeLoginStatus(engine, source, { timeoutMs = PROBE_TIMEOUT_MS 
     if (source.MONO_LOGIN_PROBE_BIN && source.MONO_FAKE_LOGIN) env.MONO_FAKE_LOGIN = source.MONO_FAKE_LOGIN;
     let child, stdout = '', stderr = '', done = false;
     const finish = value => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };
-    try { child = spawn(source.MONO_LOGIN_PROBE_BIN || engine, PROBE_ARGS[engine], { cwd: os.tmpdir(), env, stdio: ['ignore', 'pipe', 'pipe'] }); }
+    const bin = source.MONO_LOGIN_PROBE_BIN || (engine === 'antigravity' ? 'agy' : engine);
+    try { child = spawn(bin, PROBE_ARGS[engine], { cwd: os.tmpdir(), env, stdio: ['ignore', 'pipe', 'pipe'] }); }
     catch (error) { resolve(error.code === 'ENOENT' ? 'missing' : null); return; }
     const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} finish(null); }, timeoutMs);
     child.stdout.on('data', data => { if (stdout.length < 64 * 1024) stdout += data; });
     child.stderr.on('data', data => { if (stderr.length < 64 * 1024) stderr += data; });
     child.once('error', error => finish(error.code === 'ENOENT' ? 'missing' : null));
     child.once('close', code => {
+      if (engine === 'antigravity') {
+        const combined = `${stdout}\n${stderr}`;
+        if (/please sign in|not logged in/i.test(combined)) return finish(false);
+        if (code !== 0) return finish(null);
+        return finish(/\S/.test(stdout) ? true : null);
+      }
       if (engine === 'codex') {
         const lines = `${stdout}\n${stderr}`.split(/\r?\n/).map(line => line.trim());
         if (lines.some(line => /^not logged in/i.test(line))) return finish(false);
@@ -112,7 +129,7 @@ export async function checkLogin(target, { ensure, probe = probeLogin, now = Dat
 
 export function loginAdvice(target, state = 'expired') {
   const [variable, , name, command] = PROFILE[target.engine];
-  const run = `${target.custom ? `${variable}=${shell(target.custom)}` : `env -u ${variable}`} ${command}`;
+  const run = target.custom ? `${variable}=${shell(target.custom)} ${command}` : variable ? `env -u ${variable} ${command}` : command;
   const need = state === 'api-key' ? `нужен вход по подписке, не по API-ключу: войди в ${name}` : `войди в ${name}`;
   return `${need} в профиле ${target.profile}: ${run} (нужен для ${target.uses.join(', ')})`;
 }
@@ -124,7 +141,7 @@ export function recordedTargets(records, source = process.env) {
   if (!Array.isArray(records)) return [];
   return records.filter(record => PROFILE[record?.engine]).map(record => {
     const env = { ...source }; delete env.CLAUDE_CONFIG_DIR; delete env.CODEX_HOME;
-    if (record.configDir) env[PROFILE[record.engine][0]] = record.configDir;
+    if (record.configDir && PROFILE[record.engine][0]) env[PROFILE[record.engine][0]] = record.configDir;
     return target(record.engine, env, record.uses ?? []);
   });
 }
@@ -173,7 +190,9 @@ export function codexCatalog(env = process.env) {
   return readCodexModelCatalog({ cwd: os.tmpdir(), env: probeEnv, bin: env.MONO_MODEL_CATALOG_BIN || 'codex' });
 }
 const native = route => route?.provider?.endpoint === null && route.credentialEnv === null &&
-  ((route.engine === 'codex' && route.provider.id === 'openai') || (route.engine === 'claude' && route.provider.id === 'anthropic'));
+  ((route.engine === 'codex' && route.provider.id === 'openai') ||
+   (route.engine === 'claude' && route.provider.id === 'anthropic') ||
+   (route.engine === 'antigravity' && route.provider.id === 'google'));
 export { native as isNativeRoute };
 const efforts = route => route.effortByRisk ? [...new Set(Object.values(route.effortByRisk))] : [route.effort];
 
@@ -186,10 +205,19 @@ function catalogByProfile(read) {
   };
 }
 
-function modelProblems(role, route, claudeModels, catalog, profiles) {
+function modelProblems(role, route, claudeModels, catalog, profiles, antigravityModels = {}) {
   if (route.engine === 'claude') {
     if (!Object.hasOwn(claudeModels, route.model)) return [`модель ${route.model} (${role}) неизвестна этой версии пака: проверь имя или обнови пак`];
     return efforts(route).filter(effort => !claudeModels[route.model].includes(effort))
+      .map(effort => `глубина ${effort} модели ${route.model} (${role}) неизвестна этой версии пака: проверь имя или обнови пак`);
+  }
+  if (route.engine === 'antigravity') {
+    let resolved;
+    try { resolved = resolveAgyModel(route.model, route.effort, antigravityModels); }
+    catch (error) { return [`${role} (${route.model}): ${error.message}`]; }
+    if (!Object.hasOwn(antigravityModels, resolved.baseModel))
+      return [`модель ${route.model} (${role}) неизвестна этой версии пака: проверь имя или обнови пак`];
+    return efforts(route).filter(effort => !antigravityModels[resolved.baseModel].includes(effort))
       .map(effort => `глубина ${effort} модели ${route.model} (${role}) неизвестна этой версии пака: проверь имя или обнови пак`);
   }
   const sources = new Map(profiles.map(([source]) => [storeKey('codex', source), source]));
@@ -205,8 +233,14 @@ export function checkModels(modelRoutes, { packRoot, env = process.env, catalog 
   const routes = Object.entries(modelRoutes?.roles ?? {}).filter(([, route]) => native(route));
   const claude = routes.filter(([, route]) => route.engine === 'claude');
   const codex = routes.filter(([, route]) => route.engine === 'codex');
-  const known = claude.length ? packDefaults(packRoot).models.claudeModels ?? {} : {};
-  const refused = claude.flatMap(([role, route]) => modelProblems(role, route, known));
+  const antigravity = routes.filter(([, route]) => route.engine === 'antigravity');
+  const defaults = claude.length || antigravity.length ? packDefaults(packRoot).models : {};
+  const known = claude.length ? defaults.claudeModels ?? {} : {};
+  const knownAgy = antigravity.length ? defaults.antigravityModels ?? {} : {};
+  const refused = [
+    ...claude.flatMap(([role, route]) => modelProblems(role, route, known)),
+    ...antigravity.flatMap(([role, route]) => modelProblems(role, route, known, null, [], knownAgy)),
+  ];
   if (codex.length && (env.MONO_MODEL_CATALOG_BIN || (probeEnabled && !env.MONO_LOGIN_PROBE_BIN))) {
     const lookup = catalogByProfile(catalog);
     for (const [role, route] of codex) {
@@ -218,14 +252,15 @@ export function checkModels(modelRoutes, { packRoot, env = process.env, catalog 
 
 // Settings and session startup share the launch profiles and reuse each login store's result.
 export async function checkSettingsModels(routes, { packRoot, env = process.env, catalog = codexCatalog, login = probeLoginStatus, transport, claudeWorker = transport === 'claude-cli', launchHost } = {}) {
-  const claudeModels = packDefaults(packRoot).models.claudeModels;
+  const { claudeModels, antigravityModels = {} } = packDefaults(packRoot).models;
   const errors = [], warnings = [], pending = new Map();
   const lookup = catalogByProfile(catalog);
   for (const [role, route] of routes) {
-    if (!['claude', 'codex'].includes(route.engine)) continue; // Legacy reviewer engines keep their existing routes.
+    if (!['claude', 'codex', 'antigravity'].includes(route.engine)) continue; // Legacy reviewer engines keep their existing routes.
     const engine = route.engine, name = PROFILE[engine][2], label = `${role} (${route.model})`;
-    if ((engine === 'claude' && /^gpt-/u.test(route.model)) ||
-        (engine === 'codex' && (Object.hasOwn(claudeModels, route.model) || /^claude-/u.test(route.model)))) {
+    if ((engine === 'claude' && (/^gpt-/u.test(route.model) || /^gemini-/u.test(route.model))) ||
+        (engine === 'codex' && (Object.hasOwn(claudeModels, route.model) || /^claude-/u.test(route.model) || /^gemini-/u.test(route.model))) ||
+        (engine === 'antigravity' && (/^gpt-/u.test(route.model) || Object.hasOwn(claudeModels, route.model) || /^claude-/u.test(route.model)))) {
       errors.push(`${label}: модель другой семьи, выбран ${name}`);
       continue;
     }
@@ -235,7 +270,7 @@ export async function checkSettingsModels(routes, { packRoot, env = process.env,
     }
     const localWorker = engine === 'claude' && ['worker-default', 'worker-complex', 'worker-claude'].includes(role);
     const profiles = loginProfiles(role, env, claudeWorker, localWorker);
-    const issues = modelProblems(role, route, claudeModels, lookup, profiles);
+    const issues = modelProblems(role, route, claudeModels, lookup, profiles, antigravityModels);
     if (issues.length) { errors.push(...issues); continue; }
     for (const [source, use] of profiles) {
       const profile = target(engine, source, [use]);

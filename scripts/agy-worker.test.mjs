@@ -1,0 +1,1105 @@
+import "./fixtures/terminal-ancestry.mjs";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { test } from "node:test";
+import { copyPluginFixture, writeWatcherFixture } from "./plugin-fixture.mjs";
+import { deliveryCapability, deliveryReadiness, selectWorkerAttempt, workerLog, workerTransport } from "./worker-transport.mjs";
+import { resolveAgyModel } from "./transports/agy-cli.mjs";
+import { parseAgyMcpList, resolveLinearPath } from "./transports/agy-linear.mjs";
+import { packDefaults, readSettings } from "./settings.mjs";
+import { resolveModelRoutes, resolveRole, resolveWorkerRole, streamFailureCause, validateModels, workerDeathCause, workerTransportConflict, workerTransportName } from "./runtime.mjs";
+import { checkModels, checkSettingsModels, loginTargets, probeLoginStatus } from "./login-preflight.mjs";
+import { settingsCheck } from "./settings-check.mjs";
+
+const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const fixtureLog = path.join(checkout, "scripts/fixtures/agy-stream-json.jsonl");
+const fakeLoginBin = path.join(checkout, "scripts/test-fixtures/fake-login-probe.mjs");
+const defaults = packDefaults();
+const packModel = (role, family) => defaults.models.roles[role][family].model;
+const codexReviewModel = packModel("code-review", "gpt");
+const claudeWorkerModel = packModel("worker-default", "claude");
+
+const write = (file, value) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value));
+};
+
+function makeFakeAgy(dir, { mcpOutput = "", mcpExit = 0, modes = {} } = {}) {
+  const bin = path.join(dir, "agy");
+  const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const value = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : null;
+if (args[0] === "mcp" && args[1] === "list") {
+  process.stdout.write(${JSON.stringify(mcpOutput)});
+  process.exit(${mcpExit});
+}
+if (args[0] === "models") {
+  if (${JSON.stringify(Boolean(modes.loggedOut))}) {
+    console.error("Error: Please sign in to view available models. Launch the CLI without arguments to sign in.");
+    process.exit(1);
+  }
+  console.log("gemini-4-neon-high            Gemini Neon (High)");
+  console.log("gemini-4-neon-xhigh           Gemini Neon (XHigh)");
+  process.exit(0);
+}
+const record = ${JSON.stringify(modes.recordFile ?? null)};
+if (record) {
+  fs.appendFileSync(record, JSON.stringify({ args, cwd: process.cwd() }) + "\\n");
+}
+const cid = ${JSON.stringify(modes.initConversation ?? null)} || value("--conversation") || "11111111-2222-4333-8444-555555555555";
+const model = ${JSON.stringify(modes.initModel ?? null)} || value("--model") || "gemini-4-neon-high";
+console.log(JSON.stringify({ event: "init", conversation_id: cid, init: { model, cwd: process.cwd(), tools: ["run_command", "view_file", "call_mcp_tool"], permission_mode: "always-proceed" } }));
+const stayAliveMs = ${JSON.stringify(modes.stayAliveMs ?? 0)};
+if (stayAliveMs > 0) {
+  setTimeout(() => process.exit(0), stayAliveMs);
+} else {
+  console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: cid, step_index: 0, state: "DONE", step_type: "user_input" } }));
+  const turn = value("--conversation") ? 2 : 1;
+  console.log(JSON.stringify({ event: "result", result: { conversation_id: cid, status: "SUCCESS", response: "ok", duration_seconds: 0.5, num_turns: turn, usage: { input_tokens: 100 * turn, output_tokens: 10 * turn, thinking_tokens: 5 * turn, cache_read_tokens: 50 * turn, total_tokens: 110 * turn } } }));
+}
+`;
+  write(bin, script);
+  fs.chmodSync(bin, 0o700);
+  return bin;
+}
+
+test("resolveAgyModel maps split Workbench model+effort and fused agy ids explicitly", () => {
+  assert.deepEqual(resolveAgyModel("gemini-4-neon", "high"), {
+    requestedModel: "gemini-4-neon",
+    baseModel: "gemini-4-neon",
+    effort: "high",
+    cliModel: "gemini-4-neon-high",
+    cliEffort: "high",
+    fused: true,
+  });
+  assert.deepEqual(resolveAgyModel("gemini-4-neon", "xhigh"), {
+    requestedModel: "gemini-4-neon",
+    baseModel: "gemini-4-neon",
+    effort: "xhigh",
+    cliModel: "gemini-4-neon-xhigh",
+    cliEffort: "xhigh",
+    fused: true,
+  });
+  assert.deepEqual(resolveAgyModel("gemini-4-neon-xhigh", "xhigh"), {
+    requestedModel: "gemini-4-neon-xhigh",
+    baseModel: "gemini-4-neon",
+    effort: "xhigh",
+    cliModel: "gemini-4-neon-xhigh",
+    cliEffort: "xhigh",
+    fused: true,
+  });
+  assert.deepEqual(resolveAgyModel("gemini-4-neon-medium", null), {
+    requestedModel: "gemini-4-neon-medium",
+    baseModel: "gemini-4-neon",
+    effort: "medium",
+    cliModel: "gemini-4-neon-medium",
+    cliEffort: "medium",
+    fused: true,
+  });
+  assert.throws(
+    () => resolveAgyModel("gemini-4-neon-high", "xhigh"),
+    /embeds effort high, which conflicts with requested effort xhigh/
+  );
+  // Models outside the known split-effort catalog pass through unchanged without inventing suffixes.
+  assert.deepEqual(resolveAgyModel("gemini-pro-orchestrator-neon", "high"), {
+    requestedModel: "gemini-pro-orchestrator-neon",
+    baseModel: "gemini-pro-orchestrator-neon",
+    effort: "high",
+    cliModel: "gemini-pro-orchestrator-neon",
+    cliEffort: "high",
+    fused: false,
+  });
+});
+
+test("agy-cli builds launch and resume argv with pinned model, effort, add-dir, and conversation id", () => {
+  const transport = workerTransport("agy-cli");
+  assert.ok(transport);
+  assert.deepEqual(transport.workerRoles, ["worker-default", "worker-complex"]);
+  assert.equal(transport.complexRole, "worker-complex");
+  assert.equal(transport.linearWrites, true);
+
+  const entry = {
+    worktree: "/fixture/worktree",
+    thread_id: "ba61e729-3c96-4b40-a4c4-d6442f9ddb61",
+    model_launch: { model_parameter: "gemini-4-neon", effort_parameter: "high" },
+  };
+  const launch = transport.invocation(entry, {
+    reportsDir: "/fixture/control/reports",
+    prompt: "deliver task",
+    resume: false,
+  });
+  assert.equal(launch.command, "agy");
+  assert.equal(launch.stdin, undefined);
+  assert.deepEqual(launch.args, [
+    "--print", "deliver task",
+    "--output-format", "stream-json",
+    "--model", "gemini-4-neon-high",
+    "--effort", "high",
+    "--dangerously-skip-permissions",
+    "--no-server",
+    "--add-dir", "/fixture/control/reports",
+  ]);
+
+  const complexEntry = {
+    ...entry,
+    model_launch: { model_parameter: "gemini-4-neon", effort_parameter: "xhigh" },
+  };
+  const resumed = transport.invocation(complexEntry, {
+    reportsDir: "/fixture/control/reports",
+    prompt: "continue task",
+    resume: true,
+  });
+  assert.deepEqual(resumed.args, [
+    "--print", "continue task",
+    "--output-format", "stream-json",
+    "--model", "gemini-4-neon-xhigh",
+    "--effort", "xhigh",
+    "--dangerously-skip-permissions",
+    "--no-server",
+    "--add-dir", "/fixture/control/reports",
+    "--conversation", "ba61e729-3c96-4b40-a4c4-d6442f9ddb61",
+  ]);
+
+  // Same reportsDir as worktree omits redundant --add-dir.
+  const sameDir = transport.invocation(entry, { reportsDir: "/fixture/worktree", prompt: "ok", resume: false });
+  assert.equal(sameDir.args.includes("--add-dir"), false);
+});
+
+test("agy-cli parses real captured stream-json fixture (init, tools, cumulative resume usage, metadata)", () => {
+  const parsed = workerLog(fixtureLog);
+  assert.equal(parsed.transport.transport, "agy-cli");
+  assert.deepEqual(parsed.errors, []);
+
+  const inits = parsed.events.map(({ value }) => parsed.transport.startIdentity(value)).filter(Boolean);
+  assert.equal(inits.length, 2);
+  assert.deepEqual(inits[0], { thread_id: "ba61e729-3c96-4b40-a4c4-d6442f9ddb61", model: "gemini-4-neon-high" });
+  assert.deepEqual(inits[1], { thread_id: "ba61e729-3c96-4b40-a4c4-d6442f9ddb61", model: "gemini-4-neon-high" });
+
+  // Usage: two cumulative result events across resume -> thread-total, no double counting;
+  // uncached input_tokens (28302) + cache_read_tokens (58065) = 86367 total input_tokens.
+  const measured = parsed.transport.attemptUsage(parsed, "agy-stream-json.jsonl");
+  assert.equal(measured.status, "measured");
+  assert.equal(measured.complete, true);
+  assert.equal(measured.turns, 2);
+  assert.equal(measured.counting, "thread-total");
+  assert.deepEqual(measured.usage, {
+    input_tokens: 28302 + 58065,
+    cached_input_tokens: 58065,
+    cache_write_input_tokens: 0,
+    output_tokens: 792,
+    reasoning_output_tokens: 596,
+    uncached_input_tokens: 28302,
+    non_overlapping_total_tokens: 28302 + 58065 + 792,
+  });
+
+  // Model metadata from mono.launch and from agy init (fused model + effort, and unfused fallback).
+  const metadata = parsed.events.map(({ value }) => parsed.transport.modelMetadata(value, "agy.jsonl")).filter(Boolean);
+  assert.deepEqual(metadata[0], { model: "gemini-4-neon", effort: "high", source: "agy.jsonl" });
+  assert.deepEqual(metadata[1], { model: "gemini-4-neon-high", effort: "high", source: "agy.jsonl" });
+  assert.deepEqual(
+    parsed.transport.modelMetadata({ event: "init", conversation_id: "cid-1", init: { model: "gemini-4-neon" } }, "agy.jsonl"),
+    { model: "gemini-4-neon", effort: "unavailable: effort is requested, not observed", source: "agy.jsonl" }
+  );
+
+  // Read inputs counted once on DONE tool step; command output extracted from DONE run_command step.
+  const reads = parsed.events.map(({ value }) => parsed.transport.readingInputs(value)).filter(Boolean);
+  assert.deepEqual(reads, [["/tmp/agy-fixture/sample.txt"]]);
+  const outputs = parsed.events.map(({ value }) => parsed.transport.commandOutput(value)).filter(Boolean);
+  assert.deepEqual(outputs, ["Command exited with code 0.\n\nCommand output:\nhi-from-shell\r\n"]);
+});
+
+test("agy-cli tracks waitingCommand, runningCommandState, turnState, and error/interrupted usage", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-state-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const transport = workerTransport("agy-cli");
+  const log = path.join(dir, "MONO-99-mono-deliver-a1.jsonl");
+  const cid = "cid-wait-1";
+  const entry = { log, thread_id: cid };
+
+  const writeLines = lines => fs.writeFileSync(log, lines.map(line => JSON.stringify(line)).join("\n") + "\n");
+  const init = { event: "init", conversation_id: cid, init: { model: "gemini-4-neon-high" } };
+  const waitStart = {
+    event: "step_update",
+    step_update: {
+      conversation_id: cid, step_index: 3, state: "ACTIVE", step_type: "tool", tool_name: "run_command",
+      tool_info: { name: "run_command", parameters: { CommandLine: "node '/pack/scripts/delivery-state.mjs' wait-ack --root '/r' --issue MONO-99 --attempt 1" } },
+    },
+  };
+  const waitDone = {
+    event: "step_update",
+    step_update: {
+      conversation_id: cid, step_index: 3, state: "DONE", step_type: "tool", tool_name: "run_command",
+      tool_info: { name: "run_command", parameters: { CommandLine: "node '/pack/scripts/delivery-state.mjs' wait-ack --root '/r' --issue MONO-99 --attempt 1" }, output: "released" },
+    },
+  };
+  writeLines([init, waitStart]);
+  assert.equal(transport.waitingCommand(entry, "MONO-99", 1), true);
+  assert.equal(transport.waitingCommand(entry, "MONO-99", 2), false);
+  const runningId = transport.runningCommandState(entry);
+  assert.equal(typeof runningId, "string");
+  assert.strictEqual(transport.runningCommandState(entry), runningId);
+  assert.equal(transport.turnState(entry), null);
+
+  writeLines([init, waitStart, waitDone]);
+  assert.equal(transport.waitingCommand(entry, "MONO-99", 1), false);
+  assert.equal(transport.runningCommandState(entry), null);
+
+  const errorResult = {
+    event: "result",
+    result: {
+      conversation_id: cid, status: "ERROR", response: "",
+      error: 'invalid model selection (--model "bad-model" --effort ""): bad-model is not recognized',
+      duration_seconds: 0, num_turns: 0,
+      usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
+      finished_reason: "error",
+    },
+  };
+  writeLines([init, errorResult]);
+  assert.deepEqual(transport.turnState(entry), { status: "failed", session: cid });
+  assert.equal(streamFailureCause(JSON.stringify(errorResult)), "model");
+  assert.equal(workerDeathCause(log), "model");
+
+  const rateLimitResult = {
+    event: "result",
+    result: { conversation_id: cid, status: "ERROR", error: "HTTP 429 too many requests", usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0 } },
+  };
+  assert.equal(streamFailureCause(JSON.stringify(rateLimitResult)), "rate-limit");
+
+  const parsedErr = transport.readLog(log);
+  const errUsage = transport.attemptUsage(parsedErr, "err.jsonl");
+  assert.equal(errUsage.complete, false);
+  assert.match(errUsage.status, /^incomplete:/);
+});
+
+test("config validation, route resolution, transport selection, and conflict detection for antigravity / agy-cli", t => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agy-config-"));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const productConfig = {
+    schemaVersion: 1,
+    projectName: "Fixture Agy",
+    linearTeam: "Fixture",
+    languages: { linear: "Russian", repo: "English" },
+    models: {
+      roles: {
+        "worker-default": { engine: "antigravity", model: "gemini-4-neon", effort: "high" },
+        "worker-complex": { engine: "antigravity", model: "gemini-4-neon", effort: "xhigh" },
+        "code-review": { engine: "codex", model: codexReviewModel, effort: "high" },
+      },
+    },
+  };
+  write(path.join(repo, ".agents/mono-workflow.config.json"), productConfig);
+  const checked = spawnSync(process.execPath, ["scripts/project-config.mjs", "--repo", repo, "--check"], { cwd: checkout, encoding: "utf8" });
+  assert.equal(checked.status, 0, checked.stderr + checked.stdout);
+
+  // Role routes resolve accurately and code-review stays on Codex untouched.
+  const roles = validateModels(productConfig, { reviewerRole: "code-review" });
+  assert.deepEqual(roles["worker-default"], {
+    engine: "antigravity", model: "gemini-4-neon", effort: "high",
+    provider: { id: "google", endpoint: null }, credentialEnv: null,
+  });
+  assert.deepEqual(roles["worker-complex"], {
+    engine: "antigravity", model: "gemini-4-neon", effort: "xhigh",
+    provider: { id: "google", endpoint: null }, credentialEnv: null,
+  });
+  assert.equal(roles["code-review"].engine, "codex");
+  assert.equal(roles["code-review"].model, codexReviewModel);
+
+  const settings = readSettings({ config: productConfig, overlay: false });
+  assert.deepEqual(settings.errors, []);
+
+  // Transport auto-selection from engine=antigravity (no orchestration.transport needed).
+  assert.equal(workerTransportName(productConfig, "worker-default"), "agy-cli");
+  assert.equal(workerTransportName(productConfig, "worker-complex"), "agy-cli");
+  assert.equal(selectWorkerAttempt(productConfig, undefined).transport.transport, "agy-cli");
+  assert.equal(selectWorkerAttempt(productConfig, "worker-complex").transport.transport, "agy-cli");
+
+  // Explicit orchestration.transport: "agy-cli" without model overrides resolves Antigravity defaults
+  // and keeps code-review untouched.
+  const transportOnly = {
+    schemaVersion: 1, projectName: "Fixture Agy", linearTeam: "Fixture",
+    languages: { linear: "Russian", repo: "English" },
+    orchestration: { transport: "agy-cli" },
+  };
+  write(path.join(repo, ".agents/mono-workflow.config.json"), transportOnly);
+  const checkedTransportOnly = spawnSync(process.execPath, ["scripts/project-config.mjs", "--repo", repo, "--check"], { cwd: checkout, encoding: "utf8" });
+  assert.equal(checkedTransportOnly.status, 0, checkedTransportOnly.stderr + checkedTransportOnly.stdout);
+  assert.equal(workerTransportName(transportOnly, "worker-default"), "agy-cli");
+  assert.equal(workerTransportConflict(transportOnly, "worker-default"), null);
+  const defaultAgy = resolveWorkerRole("worker-default", transportOnly, "agy-cli");
+  assert.deepEqual([defaultAgy.engine, defaultAgy.model, defaultAgy.effort], ["antigravity", "gemini-4-neon", "high"]);
+  const complexAgy = resolveWorkerRole("worker-complex", transportOnly, "agy-cli");
+  assert.deepEqual([complexAgy.engine, complexAgy.model, complexAgy.effort], ["antigravity", "gemini-4-neon", "xhigh"]);
+  const reviewUnchanged = resolveRole("code-review", transportOnly);
+  assert.equal(reviewUnchanged.engine, "claude");
+
+  // code-review rejects antigravity.
+  assert.throws(
+    () => validateModels({ models: { roles: { "code-review": { engine: "antigravity", model: "gemini-4-neon", effort: "high" } } } }, { reviewerRole: "code-review" }),
+    /code-review: unsupported engine\/transport/
+  );
+
+  // Conflict detection in both directions.
+  const conflictAgyVsCodex = {
+    orchestration: { transport: "agy-cli" },
+    models: { roles: { "worker-default": { engine: "codex", model: codexReviewModel, effort: "high" } } },
+  };
+  assert.match(workerTransportConflict(conflictAgyVsCodex, "worker-default"), /worker-default .*orchestration\.transport=agy-cli/);
+  assert.throws(() => selectWorkerAttempt(conflictAgyVsCodex, "worker-default"), /orchestration\.transport=agy-cli/);
+
+  const conflictCodexVsAgy = {
+    orchestration: { transport: "codex-cli" },
+    models: { roles: { "worker-default": { engine: "antigravity", model: "gemini-4-neon", effort: "high" } } },
+  };
+  assert.match(workerTransportConflict(conflictCodexVsAgy, "worker-default"), /worker-default \(gemini-4-neon\).*orchestration\.transport=codex-cli/);
+  assert.throws(() => selectWorkerAttempt(conflictCodexVsAgy, "worker-default"), /orchestration\.transport=codex-cli/);
+
+  const conflictClaudeVsAgy = {
+    orchestration: { transport: "claude-cli" },
+    models: { roles: { "worker-complex": { transport: "agy-cli", model: "gemini-4-neon", effort: "xhigh" } } },
+  };
+  assert.match(workerTransportConflict(conflictClaudeVsAgy, "worker-complex"), /worker-complex \(gemini-4-neon\).*orchestration\.transport=claude-cli/);
+});
+
+test("model catalog and login preflight checks validate antigravity routes and logins", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-preflight-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const validRoute = resolveRole("worker-default", {
+    models: { roles: { "worker-default": { engine: "antigravity", model: "gemini-4-neon", effort: "high" } } },
+  });
+  const fusedRoute = resolveRole("worker-complex", {
+    models: { roles: { "worker-complex": { engine: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" } } },
+  });
+  const badEffortRoute = resolveRole("worker-default", {
+    models: { roles: { "worker-default": { engine: "antigravity", model: "gemini-4-neon", effort: "max" } } },
+  });
+  const unknownModelRoute = resolveRole("worker-default", {
+    models: { roles: { "worker-default": { engine: "antigravity", model: "gemini-99-unknown", effort: "high" } } },
+  });
+
+  assert.equal(checkModels({ roles: { "worker-default": validRoute, "worker-complex": fusedRoute } }).refusal, null);
+  assert.match(checkModels({ roles: { "worker-default": badEffortRoute } }).refusal, /глубина max модели gemini-4-neon/);
+  assert.match(checkModels({ roles: { "worker-default": unknownModelRoute } }).refusal, /модель gemini-99-unknown.*неизвестна/);
+
+  const targets = loginTargets({
+    workerTransport: "agy-cli",
+    roles: {
+      "worker-default": validRoute,
+      "code-review": resolveRole("code-review", { models: { roles: { "code-review": { engine: "codex", model: codexReviewModel, effort: "high" } } } }),
+      "code-review-checker": resolveRole("code-review-checker", {}),
+    },
+  }, "worker-default", { HOME: "/home/owner" });
+  assert.ok(targets.some(item => item.engine === "antigravity" && item.uses.includes("worker-default")));
+
+  // Probe login via fake-login-probe.mjs.
+  const okProbe = await probeLoginStatus("antigravity", { PATH: process.env.PATH, MONO_LOGIN_PROBE_BIN: fakeLoginBin, MONO_FAKE_LOGIN: "{}" });
+  assert.equal(okProbe, true);
+  const outProbe = await probeLoginStatus("antigravity", { PATH: process.env.PATH, MONO_LOGIN_PROBE_BIN: fakeLoginBin, MONO_FAKE_LOGIN: JSON.stringify({ antigravity: false }) });
+  assert.equal(outProbe, false);
+
+  // checkSettingsModels validates family, effort, and login for antigravity.
+  const settingsOk = await checkSettingsModels([["worker-default", validRoute], ["worker-complex", fusedRoute]], {
+    login: async () => true,
+  });
+  assert.deepEqual(settingsOk.errors, []);
+
+  const wrongFamily = await checkSettingsModels([
+    ["worker-default", { ...validRoute, model: codexReviewModel }],
+    ["worker-complex", { ...validRoute, model: claudeWorkerModel }],
+  ], { login: async () => true });
+  assert.equal(wrongFamily.errors.length, 2);
+  assert.ok(wrongFamily.errors.every(line => /модель другой семьи, выбран Antigravity/.test(line)));
+
+  const loggedOut = await checkSettingsModels([["worker-default", validRoute]], { login: async () => false });
+  assert.match(loggedOut.errors.join("\n"), /войди в Antigravity.*agy login/);
+});
+
+test("deliveryReadiness and resolveLinearPath check agy mcp list honestly (enabled, missing, disabled, missing CLI)", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-linear-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  assert.deepEqual(deliveryCapability("agy-cli"), { ok: true });
+
+  // Parser handles real table format, disabled rows, and empty notice.
+  const sampleTable = [
+    "NAME      TYPE   STATUS    COMMAND/URL",
+    "exa       stdio  enabled   /usr/local/bin/exa",
+    "linear    http   enabled   https://mcp.linear.app/mcp",
+    "paper     stdio  disabled  /usr/local/bin/paper",
+  ].join("\n");
+  assert.deepEqual(parseAgyMcpList(sampleTable), [
+    { name: "exa", type: "stdio", status: "enabled", enabled: true },
+    { name: "linear", type: "http", status: "enabled", enabled: true },
+    { name: "paper", type: "stdio", status: "disabled", enabled: false },
+  ]);
+  assert.deepEqual(parseAgyMcpList("No MCP servers configured.\n"), []);
+
+  // Connected / enabled linear server passes.
+  const enabledDir = path.join(dir, "enabled");
+  const enabledBin = makeFakeAgy(enabledDir, { mcpOutput: sampleTable });
+  assert.deepEqual(resolveLinearPath({ env: { ...process.env, MONO_AGY_PROBE_BIN: enabledBin }, cwd: dir }), {
+    kind: "mcp", name: "linear", type: "http",
+  });
+  assert.deepEqual(deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: enabledBin }, cwd: dir }), { ok: true });
+
+  // Missing linear server (only exa configured) fails cleanly.
+  const missingDir = path.join(dir, "missing");
+  const missingBin = makeFakeAgy(missingDir, {
+    mcpOutput: "NAME  TYPE   STATUS   COMMAND/URL\nexa   stdio  enabled  /usr/local/bin/exa\n",
+  });
+  const missingReady = deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: missingBin }, cwd: dir });
+  assert.equal(missingReady.ok, false);
+  assert.match(missingReady.reason, /linear-unavailable: no linear MCP server configured in Antigravity/);
+
+  // Empty MCP list fails cleanly.
+  const emptyDir = path.join(dir, "empty");
+  const emptyBin = makeFakeAgy(emptyDir, { mcpOutput: "No MCP servers configured.\n" });
+  const emptyReady = deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: emptyBin }, cwd: dir });
+  assert.equal(emptyReady.ok, false);
+  assert.match(emptyReady.reason, /linear-unavailable/);
+
+  // Disabled linear server fails cleanly.
+  const disabledDir = path.join(dir, "disabled");
+  const disabledBin = makeFakeAgy(disabledDir, {
+    mcpOutput: "NAME    TYPE  STATUS    COMMAND/URL\nlinear  http  disabled  https://mcp.linear.app/mcp\n",
+  });
+  const disabledReady = deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: disabledBin }, cwd: dir });
+  assert.equal(disabledReady.ok, false);
+  assert.match(disabledReady.reason, /linear-unavailable: the linear MCP server in Antigravity is disabled/);
+
+  // Missing agy binary fails cleanly without throwing.
+  const absentReady = deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: path.join(dir, "no-such-agy") }, cwd: dir });
+  assert.equal(absentReady.ok, false);
+  assert.match(absentReady.reason, /agy-cli is not installed/);
+});
+
+test("orchestrator spawnWorker and resumeWorker launch, pin actual_model, refuse without Linear MCP, and resume agy-cli", async t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-launch-")));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, "repo");
+  const root = path.join(scratch, "control");
+  const pack = path.join(scratch, "pack");
+  const skills = path.join(scratch, "skills");
+  const bin = path.join(scratch, "bin");
+  const evidence = path.join(scratch, "evidence");
+  const temp = path.join(scratch, "temp");
+  for (const dir of [repo, root, skills, bin, evidence, temp]) fs.mkdirSync(dir, { recursive: true });
+  copyPluginFixture(pack);
+
+  const git = (...args) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args], {
+    cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  git("init", "-b", "mono/agy-1");
+  const configFile = path.join(repo, ".agents/mono-workflow.config.json");
+  write(configFile, {
+    schemaVersion: 1,
+    projectName: "Fixture Agy",
+    linearTeam: "Fixture",
+    languages: { linear: "Russian", repo: "English" },
+    models: {
+      roles: {
+        "worker-default": { engine: "antigravity", model: "gemini-4-neon", effort: "high" },
+        "worker-complex": { engine: "antigravity", model: "gemini-4-neon", effort: "xhigh" },
+        "code-review": { engine: "codex", model: codexReviewModel, effort: "high" },
+      },
+    },
+  });
+  git("add", ".");
+  git("commit", "-m", "fixture");
+  const base = git("rev-parse", "HEAD");
+  const gitDir = fs.realpathSync(git("rev-parse", "--absolute-git-dir"));
+  const reportsDir = path.join(root, "reports");
+  fs.mkdirSync(reportsDir, { recursive: true });
+  const roots = [...new Set([repo, reportsDir, gitDir, temp].map(p => fs.realpathSync(p)))].sort();
+  const dispatchFile = path.join(scratch, "dispatch.md");
+  write(dispatchFile, "# Fixture dispatch\n");
+  write(path.join(root, "control.json"), { state: "active", halt: false });
+  write(path.join(root, "workers.json"), {});
+
+  const recordFile = path.join(scratch, "agy-calls.jsonl");
+  const savedEnv = { ...process.env };
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+    Object.assign(process.env, savedEnv);
+  });
+  process.env.PATH = `${bin}${path.delimiter}${savedEnv.PATH}`;
+  process.env.MONO_LOGIN_PROBE_BIN = fakeLoginBin;
+  process.env.MONO_FAKE_LOGIN = "{}";
+  writeWatcherFixture(root, process.env);
+
+  const { spawnWorker, resumeWorker, resolveWorkerPins } = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/launch.mjs")));
+  const { packLayout } = await import(pathToFileURL(path.join(pack, "scripts/runtime.mjs")));
+  const installed = packLayout(pack).identity();
+
+  const request = {
+    root, issue: "AGY-1", worktree: repo, branch: "mono/agy-1", base, packRoot: pack, skillsRoot: skills,
+    ...installed, dispatchFile, evidenceRoot: evidence, writable_roots: [temp], workerWritableRoots: roots,
+    gates: [], lifecycle_moves: [], config: configFile, product_name: "fixture-agy",
+    handshake: "resume", profile: "full", risk: "standard", critical: null, afk: true, openDecisions: 0,
+  };
+
+  // Pin resolution works with antigravity worker + codex code-review.
+  const pins = resolveWorkerPins(request);
+  assert.equal(pins.workerTransport, "agy-cli");
+  assert.equal(pins.roles["worker-default"].engine, "antigravity");
+  assert.equal(pins.roles["worker-default"].model, "gemini-4-neon");
+  assert.equal(pins.roles["code-review"].engine, "codex");
+  assert.equal(pins.roles["code-review"].model, codexReviewModel);
+
+  // 1) Refusal when Linear MCP is missing in agy: no attempt registered.
+  makeFakeAgy(bin, { mcpOutput: "No MCP servers configured.\n", modes: { recordFile } });
+  await assert.rejects(() => spawnWorker(request), /linear-unavailable/);
+  assert.equal(fs.existsSync(path.join(root, "attempts.json")), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8")), {});
+
+  // 2) Launch succeeds when Linear MCP is enabled; records conversation_id and actual_model from init.
+  makeFakeAgy(bin, {
+    mcpOutput: "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n",
+    modes: { recordFile },
+  });
+  const spawned = await spawnWorker(request);
+  t.after(() => {
+    for (const pid of [spawned.collector?.pid, spawned.pid]) {
+      if (pid) { try { process.kill(pid, "SIGTERM"); } catch {} }
+    }
+  });
+  assert.equal(spawned.attempt, 1);
+  assert.equal(spawned.thread_id, "11111111-2222-4333-8444-555555555555");
+
+  const registry = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"));
+  const saved = registry["AGY-1"];
+  assert.equal(saved.transport, "agy-cli");
+  assert.equal(saved.model, "gemini-4-neon");
+  assert.equal(saved.effort, "high");
+  assert.equal(saved.model_launch.case, "agy-cli");
+  assert.equal(saved.model_launch.model_parameter, "gemini-4-neon");
+  assert.equal(saved.model_launch.effort_parameter, "high");
+  assert.equal(saved.model_launch.actual_model, "gemini-4-neon-high");
+  assert.equal(saved.model_launch.evidence, "agy-cli init identity");
+  assert.deepEqual(saved.linearPath, { kind: "mcp", name: "linear", type: "http" });
+
+  // Wait for stub process to finish cleanly, then resume the same conversation.
+  for (let i = 0; i < 40; i++) {
+    try { process.kill(saved.pid, 0); await new Promise(resolve => setTimeout(resolve, 50)); }
+    catch { break; }
+  }
+  const resumeFile = path.join(scratch, "resume.md");
+  write(resumeFile, "Follow-up instruction");
+  const resumed = await resumeWorker({ root, issue: "AGY-1", resumeFile });
+  assert.equal(resumed.thread_id, "11111111-2222-4333-8444-555555555555");
+  for (let i = 0; i < 40; i++) {
+    try { process.kill(resumed.pid, 0); await new Promise(resolve => setTimeout(resolve, 50)); }
+    catch { break; }
+  }
+
+  const calls = fs.readFileSync(recordFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].args.includes("--conversation"), false);
+  assert.equal(calls[0].args[calls[0].args.indexOf("--model") + 1], "gemini-4-neon-high");
+  assert.equal(calls[0].args[calls[0].args.indexOf("--effort") + 1], "high");
+  assert.equal(calls[1].args[calls[1].args.indexOf("--conversation") + 1], "11111111-2222-4333-8444-555555555555");
+  assert.equal(calls[1].args[calls[1].args.indexOf("--model") + 1], "gemini-4-neon-high");
+
+  // workerLog reads back the full launch + resume journal cleanly.
+  const logRead = workerLog(saved.log);
+  assert.equal(logRead.transport.transport, "agy-cli");
+  const usage = logRead.transport.attemptUsage(logRead, path.basename(saved.log));
+  assert.equal(usage.complete, true);
+  assert.equal(usage.turns, 2);
+  assert.equal(usage.counting, "thread-total");
+  assert.equal(usage.usage.uncached_input_tokens, 200);
+  assert.equal(usage.usage.cached_input_tokens, 100);
+});
+
+test("settingsCheck reports agy-cli delivery readiness and warns when complex worker falls back to Codex", async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-settings-check-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(tmp, "product"), home = path.join(tmp, "home"), state = path.join(tmp, "state");
+  fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+  write(path.join(repo, ".agents/mono-workflow.config.json"), {
+    schemaVersion: 1, projectName: "Fixture Agy", linearTeam: "Fixture",
+    languages: { linear: "Russian", repo: "English" },
+    orchestration: { ship: { greptile: { mode: "none" } } },
+    models: { roles: { "worker-default": { engine: "antigravity", model: "gemini-4-neon", effort: "high" } } },
+  });
+  const host = {
+    installed: () => [{ installPath: checkout, version: fs.readFileSync(path.join(checkout, "VERSION"), "utf8").trim(), lastUpdated: "2026-12-01T00:00:00.000Z" }],
+    profiles: () => [], copies: () => [], processes: () => [], cwdOf: () => repo,
+    attemptState: () => ({ state: "landed" }),
+    delivery: transport => transport === "agy-cli"
+      ? { ok: false, reason: "agy-cli cannot deliver on this computer: linear-unavailable" }
+      : { ok: true },
+    modelProbes: {
+      catalog: () => ({ bundled: { models: [{ slug: packModel("worker-complex", "gpt"), supported_reasoning_levels: ["low", "medium", "high", "xhigh"].map(effort => ({ effort })) }] }, liveAvailable: false }),
+      login: async () => true,
+    },
+  };
+  const result = await settingsCheck({ repo, home, env: { MONO_WORKFLOW_STATE_ROOT: state }, host, roles: [] });
+  assert.equal(result.delivery.transport, "agy-cli");
+  assert.equal(result.delivery.ok, false);
+  assert.match(result.text, /Исполнитель задач agy-cli \(семья роли worker-default\) не сможет вести задачи/);
+  assert.ok(result.warnings.includes("сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Antigravity"));
+});
+
+async function setupLaunchFixture(t, issue = "AGY-FIX", { gates = [], lifecycle_moves = [], withPins = false } = {}) {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-reg-")));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, "repo");
+  const root = path.join(scratch, "control");
+  const pack = path.join(scratch, "pack");
+  const skills = path.join(scratch, "skills");
+  const bin = path.join(scratch, "bin");
+  const evidence = path.join(scratch, "evidence");
+  const temp = path.join(scratch, "temp");
+  for (const dir of [repo, root, skills, bin, evidence, temp]) fs.mkdirSync(dir, { recursive: true });
+  copyPluginFixture(pack);
+
+  const git = (...args) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args], {
+    cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  git("init", "-b", `mono/${issue.toLowerCase()}`);
+  const configFile = path.join(repo, ".agents/mono-workflow.config.json");
+  write(configFile, {
+    schemaVersion: 1,
+    projectName: "Fixture Agy",
+    linearTeam: "Fixture",
+    languages: { linear: "Russian", repo: "English" },
+    models: {
+      roles: {
+        "worker-default": { engine: "antigravity", model: "gemini-4-neon", effort: "high" },
+        "worker-complex": { engine: "antigravity", model: "gemini-4-neon", effort: "xhigh" },
+        "code-review": { engine: "codex", model: codexReviewModel, effort: "high" },
+      },
+    },
+  });
+  git("add", ".");
+  git("commit", "-m", "fixture");
+  const base = git("rev-parse", "HEAD");
+  const gitDir = fs.realpathSync(git("rev-parse", "--absolute-git-dir"));
+  const reportsDir = path.join(root, "reports");
+  fs.mkdirSync(reportsDir, { recursive: true });
+  const roots = [...new Set([repo, reportsDir, gitDir, temp].map(p => fs.realpathSync(p)))].sort();
+  const dispatchFile = path.join(scratch, "dispatch.md");
+  write(dispatchFile, "# Fixture dispatch\n");
+  write(path.join(root, "control.json"), { state: "active", halt: false });
+  write(path.join(root, "workers.json"), {});
+
+  const savedEnv = { ...process.env };
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+    Object.assign(process.env, savedEnv);
+  });
+  process.env.PATH = `${bin}${path.delimiter}${savedEnv.PATH}`;
+  process.env.MONO_LOGIN_PROBE_BIN = fakeLoginBin;
+  process.env.MONO_FAKE_LOGIN = "{}";
+  writeWatcherFixture(root, process.env);
+
+  const { spawnWorker, resumeWorker } = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/launch.mjs")));
+  const { acceptAck } = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/accept.mjs")));
+  const { packLayout } = await import(pathToFileURL(path.join(pack, "scripts/runtime.mjs")));
+  const installed = packLayout(pack).identity();
+  let pins;
+  if (withPins) {
+    const pinsFile = path.join(root, "dispatch", `${issue}-a1`, "pins.json");
+    write(pinsFile, { risk: "standard", idea: { path: path.join(scratch, "idea") }, packVersion: installed.packVersion, evidenceRoot: evidence });
+    pins = { file: pinsFile, digest: crypto.createHash("sha256").update(fs.readFileSync(pinsFile)).digest("hex") };
+  }
+  const request = {
+    root, issue, worktree: repo, branch: `mono/${issue.toLowerCase()}`, base, packRoot: pack, skillsRoot: skills,
+    ...installed, dispatchFile, evidenceRoot: evidence, writable_roots: [temp], workerWritableRoots: roots,
+    gates, lifecycle_moves, config: configFile, product_name: "fixture-agy",
+    handshake: "resume", profile: "full", risk: "standard", critical: null, afk: true, openDecisions: 0,
+    ...(pins ? { pins } : {}),
+  };
+  return { scratch, root, bin, request, spawnWorker, resumeWorker, acceptAck };
+}
+
+async function waitForExit(pid, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try { process.kill(pid, 0); }
+    catch { return true; }
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  return false;
+}
+
+function watcherProcessFixture(root) {
+  const bin = path.join(root, "bin");
+  write(path.join(bin, "ps"), '#!/usr/bin/env node\nconsole.log("fixture-start");\n');
+  fs.chmodSync(path.join(bin, "ps"), 0o700);
+  return { ...process.env, PATH: bin + path.delimiter + process.env.PATH };
+}
+
+test("regression(1): agy deliveryReadiness uses agy mcp list enabled state without running a model probe", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-reg1-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // agy 1.6.1 exposes only enabled/disabled in `agy mcp list`; accepted limit is that an enabled
+  // broken stdio target (e.g. /bin/false) still passes without making a model call.
+  const recordFile = path.join(dir, "model-calls.jsonl");
+  const brokenEnabledBin = makeFakeAgy(path.join(dir, "broken-enabled"), {
+    mcpOutput: "NAME    TYPE   STATUS   COMMAND/URL\nlinear  stdio  enabled  /bin/false\n",
+    modes: { recordFile },
+  });
+  assert.deepEqual(
+    deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: brokenEnabledBin }, cwd: dir }),
+    { ok: true }
+  );
+  assert.equal(fs.existsSync(recordFile), false, "readiness must not launch a model turn");
+
+  // Non-enabled status or failed `agy mcp list` exit must fail cleanly.
+  const errorStatusBin = makeFakeAgy(path.join(dir, "error-status"), {
+    mcpOutput: "NAME    TYPE   STATUS  COMMAND/URL\nlinear  stdio  error   /bin/false\n",
+  });
+  const errored = deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: errorStatusBin }, cwd: dir });
+  assert.equal(errored.ok, false);
+  assert.match(errored.reason, /linear-unavailable: the linear MCP server in Antigravity is error/);
+
+  const nonZeroBin = makeFakeAgy(path.join(dir, "nonzero"), { mcpOutput: "", mcpExit: 1 });
+  const failed = deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: nonZeroBin }, cwd: dir });
+  assert.equal(failed.ok, false);
+  assert.match(failed.reason, /agy mcp list failed \(exit 1\)/);
+});
+
+test("regression(2): spawnWorker fails launch when agy init.model differs from pinned model", async t => {
+  const { root, bin, request, spawnWorker } = await setupLaunchFixture(t, "AGY-2");
+  makeFakeAgy(bin, {
+    mcpOutput: "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n",
+    modes: { initModel: "gemini-4-neon-low", stayAliveMs: 10_000 },
+  });
+
+  await assert.rejects(
+    () => spawnWorker(request),
+    /agy-cli startup model differs from requested model: worker-default requested gemini-4-neon-high, observed gemini-4-neon-low/
+  );
+  const saved = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-2"];
+  t.after(() => { if (saved?.pid) { try { process.kill(saved.pid, "SIGKILL"); } catch {} } });
+  assert.equal(saved.thread_id, null);
+  assert.equal(saved.startup.status, "refused");
+  assert.equal(saved.startup.identity.model, "gemini-4-neon-low");
+  assert.equal(saved.model_launch.actual_model, "gemini-4-neon-low");
+  assert.equal(await waitForExit(saved.pid), true, "refused worker process must be terminated");
+});
+
+test("regression(3): resumeWorker fails when agy opens a different conversation and attemptUsage does not merge conversations", async t => {
+  const { scratch, root, bin, request, spawnWorker, resumeWorker } = await setupLaunchFixture(t, "AGY-3");
+  const linearMcp = "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n";
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
+
+  const spawned = await spawnWorker(request);
+  t.after(() => {
+    for (const pid of [spawned.collector?.pid, spawned.pid]) {
+      if (pid) { try { process.kill(pid, "SIGTERM"); } catch {} }
+    }
+  });
+  assert.equal(spawned.thread_id, "cid-1");
+  assert.equal(await waitForExit(spawned.pid), true);
+
+  // Swap stub so resume opens cid-2 instead of pinned cid-1.
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-2", stayAliveMs: 10_000 } });
+  const resumeFile = path.join(scratch, "resume.md");
+  write(resumeFile, "Continue in cid-1");
+  await assert.rejects(
+    () => resumeWorker({ root, issue: "AGY-3", resumeFile }),
+    /agy-cli startup conversation differs from pinned conversation: expected cid-1, observed cid-2/
+  );
+  const saved = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-3"];
+  t.after(() => { if (saved?.pid) { try { process.kill(saved.pid, "SIGKILL"); } catch {} } });
+  assert.equal(saved.thread_id, "cid-1");
+  assert.equal(saved.startup.status, "refused");
+  assert.equal(saved.startup.identity.thread_id, "cid-2");
+  assert.equal(await waitForExit(saved.pid), true, "mismatched resume worker must be terminated");
+
+  // Journal containing cid-1 (120 tokens) + cid-2 (120 tokens) must sum to 240 and mark incomplete, never thread-total 120.
+  const mismatchLog = path.join(scratch, "AGY-3-mismatch.jsonl");
+  const lines = [
+    { type: "mono.launch", issue: "AGY-3", attempt: 1, model: "gemini-4-neon", effort: "high", model_launch: { case: "agy-cli", model_parameter: "gemini-4-neon", effort_parameter: "high" } },
+    { event: "init", conversation_id: "cid-1", init: { model: "gemini-4-neon-high" } },
+    { event: "result", result: { conversation_id: "cid-1", status: "SUCCESS", num_turns: 1, usage: { input_tokens: 100, output_tokens: 20, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 120 } } },
+    { event: "init", conversation_id: "cid-2", init: { model: "gemini-4-neon-high" } },
+    { event: "result", result: { conversation_id: "cid-2", status: "SUCCESS", num_turns: 1, usage: { input_tokens: 100, output_tokens: 20, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 120 } } },
+  ];
+  write(mismatchLog, lines.map(line => JSON.stringify(line)).join("\n") + "\n");
+  const parsed = workerLog(mismatchLog);
+  const measured = parsed.transport.attemptUsage(parsed, "AGY-3-mismatch.jsonl");
+  assert.equal(measured.complete, false);
+  assert.equal(measured.status, "incomplete: attempt resumed into a different conversation");
+  assert.equal(measured.counting, "per-conversation");
+  assert.equal(measured.usage.non_overlapping_total_tokens, 240);
+  assert.equal(measured.usage.input_tokens, 200);
+  assert.equal(measured.usage.output_tokens, 40);
+});
+
+test("regression(4): after resume before new init arrives, previous run result does not trigger completed-without-report or dead", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-reg4-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = watcherProcessFixture(root);
+  const transport = workerTransport("agy-cli");
+  const nowIso = new Date().toISOString();
+
+  // Case A: Run 1 ended with SUCCESS; Run 2 resumed (logOffset past Run 1) and has not emitted init yet.
+  const logSuccess = path.join(root, "logs", "AGY-4S-mono-deliver-a1.jsonl");
+  write(logSuccess, [
+    { event: "init", conversation_id: "cid-s", init: { model: "gemini-4-neon-high" } },
+    { event: "result", result: { conversation_id: "cid-s", status: "SUCCESS", usage: { input_tokens: 10, output_tokens: 5, thinking_tokens: 0, cache_read_tokens: 0 } } },
+  ].map(e => JSON.stringify(e)).join("\n") + "\n");
+  const offsetS = fs.statSync(logSuccess).size;
+  const entrySuccess = {
+    issue: "AGY-4S", stage: "mono-deliver", transport: "agy-cli", attempt: 1,
+    pid: process.pid, procStart: "fixture-start", thread_id: "cid-s", log: logSuccess,
+    logOffset: offsetS, last_resume: { pid: process.pid, thread_id: "cid-s", registeredAt: nowIso, logOffset: offsetS },
+  };
+
+  // Case B: Run 1 ended with ERROR; Run 2 resumed (logOffset past Run 1) and has not emitted init yet.
+  const logError = path.join(root, "logs", "AGY-4E-mono-deliver-a1.jsonl");
+  write(logError, [
+    { event: "init", conversation_id: "cid-e", init: { model: "gemini-4-neon-high" } },
+    { event: "result", result: { conversation_id: "cid-e", status: "ERROR", error: "transient error", usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0 } } },
+  ].map(e => JSON.stringify(e)).join("\n") + "\n");
+  const offsetE = fs.statSync(logError).size;
+  const entryError = {
+    issue: "AGY-4E", stage: "mono-deliver", transport: "agy-cli", attempt: 1,
+    pid: process.pid, procStart: "fixture-start", thread_id: "cid-e", log: logError,
+    logOffset: offsetE, last_resume: { pid: process.pid, thread_id: "cid-e", registeredAt: nowIso, logOffset: offsetE },
+  };
+
+  assert.equal(transport.turnState(entrySuccess), null);
+  assert.equal(transport.turnState(entryError), null);
+
+  write(path.join(root, "workers.json"), { "AGY-4S": entrySuccess, "AGY-4E": entryError });
+  write(path.join(root, "control.json"), { state: "active" });
+  const watch = spawnSync(process.execPath, ["scripts/watch-workers.mjs", "--root", root, "--once"], {
+    cwd: checkout, env, encoding: "utf8",
+  });
+  assert.equal(watch.status, 0, watch.stderr + watch.stdout);
+  assert.doesNotMatch(watch.stdout, /EVENT:(completed-without-report|failed|dead)/);
+  assert.equal(fs.existsSync(path.join(root, "deaths.json")), false, "live resumed process after Run 1 ERROR must not be recorded dead");
+
+  // Once Run 2 emits init, turnState stays null until Run 2 emits its own result.
+  fs.appendFileSync(logSuccess, JSON.stringify({ event: "init", conversation_id: "cid-s", init: { model: "gemini-4-neon-high" } }) + "\n");
+  fs.appendFileSync(logError, JSON.stringify({ event: "init", conversation_id: "cid-e", init: { model: "gemini-4-neon-high" } }) + "\n");
+  assert.equal(transport.turnState(entrySuccess), null);
+  assert.equal(transport.turnState(entryError), null);
+
+  fs.appendFileSync(logSuccess, JSON.stringify({ event: "result", result: { conversation_id: "cid-s", status: "SUCCESS", usage: { input_tokens: 20, output_tokens: 10, thinking_tokens: 0, cache_read_tokens: 0 } } }) + "\n");
+  fs.appendFileSync(logError, JSON.stringify({ event: "result", result: { conversation_id: "cid-e", status: "ERROR", error: "run 2 failed", usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0 } } }) + "\n");
+  assert.deepEqual(transport.turnState(entrySuccess), { status: "completed", session: "cid-s" });
+  assert.deepEqual(transport.turnState(entryError), { status: "failed", session: "cid-e" });
+});
+
+test("regression(5): runningCommandState keeps a stable identity for a hung command so watch-workers fires the 60-minute warning", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-reg5-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = watcherProcessFixture(root);
+  const pack = path.join(root, "pack");
+  copyPluginFixture(pack);
+  const watcher = path.join(pack, "scripts/watch-workers.mjs");
+  write(watcher, fs.readFileSync(watcher, "utf8").replace("const RUNNING_COMMAND_LIMIT_MS = 60 * 60 * 1000;", "const RUNNING_COMMAND_LIMIT_MS = 2000;"));
+
+  const issue = "AGY-5";
+  const log = path.join(root, "logs", `${issue}-mono-deliver-a1.jsonl`);
+  const entry = {
+    issue, stage: "mono-deliver", transport: "agy-cli", attempt: 1,
+    pid: process.pid, procStart: "fixture-start", thread_id: "cid-hung-5", log, logOffset: 0,
+  };
+  write(log, [
+    { event: "init", conversation_id: entry.thread_id, init: { model: "gemini-4-neon-high" } },
+    {
+      event: "step_update",
+      step_update: {
+        conversation_id: entry.thread_id, step_index: 3, state: "ACTIVE", step_type: "tool", tool_name: "run_command",
+        tool_info: { name: "run_command", parameters: { CommandLine: "sleep 9999" } },
+      },
+    },
+  ].map(e => JSON.stringify(e)).join("\n") + "\n");
+  const quiet = new Date(Date.now() - 7200_000);
+  fs.utimesSync(log, quiet, quiet);
+
+  const transport = workerTransport("agy-cli");
+  const firstId = transport.runningCommandState(entry);
+  const secondId = transport.runningCommandState(entry);
+  assert.ok(firstId);
+  assert.strictEqual(firstId, secondId, "repeated scans of the same hung command must return an identical token");
+
+  write(path.join(root, "workers.json"), { [issue]: entry });
+  write(path.join(root, "control.json"), { state: "active" });
+  const runner = path.join(root, "clock.mjs");
+  write(runner, `let clock = Date.now(); Date.now = () => clock;
+globalThis.setInterval = scan => {
+  clock += 1999; scan(); console.log("fixture:before-limit");
+  clock += 1; scan(); console.log("fixture:at-limit");
+  clock += 301000; scan(); console.log("fixture:after-repeat");
+};
+await import(${JSON.stringify(pathToFileURL(watcher).href)});
+`);
+  const run = spawnSync(process.execPath, [runner, "--root", root], { cwd: checkout, env, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr + run.stdout);
+  assert.doesNotMatch(run.stdout.split("fixture:before-limit")[0], /EVENT:stall/);
+  assert.match(run.stdout.split("fixture:at-limit")[0], new RegExp(`EVENT:stall ${issue}.*идёт команда дольше 60 минут`));
+  assert.equal((run.stdout.match(new RegExp(`EVENT:stall ${issue}`, "g")) ?? []).length, 1);
+
+  // Completing step 3 clears the running command state.
+  fs.appendFileSync(log, JSON.stringify({
+    event: "step_update",
+    step_update: { conversation_id: entry.thread_id, step_index: 3, state: "DONE", step_type: "tool", tool_name: "run_command" },
+  }) + "\n");
+  assert.equal(transport.runningCommandState(entry), null);
+});
+
+test("regression(6): refused resume for foreign conversation does not record last_resume, refuses acceptAck, and keeps gates", async t => {
+  const { scratch, root, bin, request, spawnWorker, resumeWorker, acceptAck } = await setupLaunchFixture(t, "AGY-6", {
+    gates: ["identity"],
+    lifecycle_moves: [{ kind: "status", issue: "AGY-6", state: "In Progress" }],
+  });
+  const linearMcp = "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n";
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
+
+  const spawned = await spawnWorker(request);
+  t.after(() => {
+    for (const pid of [spawned.collector?.pid, spawned.pid]) {
+      if (pid) { try { process.kill(pid, "SIGTERM"); } catch {} }
+    }
+  });
+  assert.equal(spawned.thread_id, "cid-1");
+  assert.equal(await waitForExit(spawned.pid), true);
+
+  const ackFile = path.join(root, "reports", "AGY-6-gate-ack-a1.json");
+  write(ackFile, {
+    issue: "AGY-6", phase: "gate", status: "gates-passed",
+    gates: [{ gate: "identity", status: "pass", evidence: "verified" }],
+  });
+
+  // Refused resume (opens cid-2 instead of cid-1) must not persist last_resume.
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-2", stayAliveMs: 10_000 } });
+  const resumeFile = path.join(scratch, "resume.md");
+  write(resumeFile, "Gates passed, continue.");
+  await assert.rejects(
+    () => resumeWorker({ root, issue: "AGY-6", resumeFile }),
+    /agy-cli startup conversation differs from pinned conversation: expected cid-1, observed cid-2/
+  );
+  const afterRefusal = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-6"];
+  t.after(() => { if (afterRefusal?.pid) { try { process.kill(afterRefusal.pid, "SIGKILL"); } catch {} } });
+  assert.equal(await waitForExit(afterRefusal.pid), true);
+  assert.equal(afterRefusal.startup.status, "refused");
+  assert.equal(afterRefusal.last_resume, undefined);
+  assert.deepEqual(afterRefusal.gates, ["identity"]);
+
+  // acceptAck must refuse to apply and keep gates + unconsumed ack file.
+  let plan = null;
+  await acceptAck({ root, issue: "AGY-6", attempt: "1" }, value => { plan = value; });
+  assert.ok(plan?.planDigest);
+  const readbackFile = path.join(scratch, "readback.json");
+  write(readbackFile, {
+    planDigest: plan.planDigest,
+    readback: plan.moves.map(move => ({ moveDigest: move.moveDigest, evidence: "status confirmed", observedAt: new Date().toISOString() })),
+  });
+  await assert.rejects(
+    () => acceptAck({ root, issue: "AGY-6", attempt: "1", readback: readbackFile }, () => {}),
+    /resumed writer registration for this ack required before consumption/
+  );
+  const afterRejectedAck = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-6"];
+  assert.deepEqual(afterRejectedAck.gates, ["identity"]);
+  assert.equal(fs.existsSync(ackFile), true);
+  assert.equal(fs.existsSync(path.join(root, "consumed", "AGY-6-gate-ack-a1.json")), false);
+
+  // A subsequent confirmed resume for cid-1 records last_resume and lets acceptAck apply cleanly.
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
+  const resumed = await resumeWorker({ root, issue: "AGY-6", resumeFile });
+  assert.equal(resumed.thread_id, "cid-1");
+  assert.equal(await waitForExit(resumed.pid), true);
+  const afterConfirm = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-6"];
+  assert.equal(afterConfirm.last_resume.thread_id, "cid-1");
+  assert.equal(afterConfirm.last_resume.pid, resumed.pid);
+  const applied = await acceptAck({ root, issue: "AGY-6", attempt: "1", readback: readbackFile }, () => {});
+  assert.equal(applied.outcome, "applied");
+  const afterApplied = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-6"];
+  assert.equal(afterApplied.gates, undefined);
+});
+
+test("regression(7): refused resume with taskChange leaves task-changes.json untouched so retry records it once", async t => {
+  const { scratch, root, bin, request, spawnWorker, resumeWorker } = await setupLaunchFixture(t, "AGY-7", { withPins: true });
+  const linearMcp = "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n";
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
+
+  const spawned = await spawnWorker(request);
+  t.after(() => {
+    for (const pid of [spawned.collector?.pid, spawned.pid]) {
+      if (pid) { try { process.kill(pid, "SIGTERM"); } catch {} }
+    }
+  });
+  assert.equal(spawned.thread_id, "cid-1");
+  assert.equal(await waitForExit(spawned.pid), true);
+
+  const changeUrl = "https://linear.app/fixture/issue/AGY-7/x#comment-1";
+  const resumeFile = path.join(scratch, "task-change.md");
+  write(resumeFile, `Изменение задачи: ${changeUrl}\nKeep the old response header.\n`);
+  const changesFile = path.join(root, "dispatch", "AGY-7-a1", "task-changes.json");
+
+  // Refused resume for foreign cid-2 must not leave a record in task-changes.json.
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-2", stayAliveMs: 10_000 } });
+  await assert.rejects(
+    () => resumeWorker({ root, issue: "AGY-7", resumeFile, taskChange: changeUrl }),
+    /agy-cli startup conversation differs from pinned conversation: expected cid-1, observed cid-2/
+  );
+  const afterRefusal = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-7"];
+  t.after(() => { if (afterRefusal?.pid) { try { process.kill(afterRefusal.pid, "SIGKILL"); } catch {} } });
+  assert.equal(await waitForExit(afterRefusal.pid), true);
+  assert.equal(fs.existsSync(changesFile), false, "refused resume must not write task-changes.json");
+
+  // Subsequent confirmed resume for cid-1 records the task change exactly once.
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
+  const resumed = await resumeWorker({ root, issue: "AGY-7", resumeFile, taskChange: changeUrl });
+  assert.equal(resumed.thread_id, "cid-1");
+  assert.equal(await waitForExit(resumed.pid), true);
+  const recorded = JSON.parse(fs.readFileSync(changesFile, "utf8"));
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].number, 1);
+  assert.equal(recorded[0].url, changeUrl);
+});
+
+test("regression(8): null and non-object JSON lines after init do not throw or crash watch-workers", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-reg8-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = watcherProcessFixture(root);
+  const transport = workerTransport("agy-cli");
+  const issue = "AGY-8";
+  const log = path.join(root, "logs", `${issue}-mono-deliver-a1.jsonl`);
+  const entry = {
+    issue, stage: "mono-deliver", transport: "agy-cli", attempt: 1,
+    pid: process.pid, procStart: "fixture-start", thread_id: "cid-null-8", log, logOffset: 0,
+  };
+  write(log, [
+    JSON.stringify({ event: "init", conversation_id: entry.thread_id, init: { model: "gemini-4-neon-high" } }),
+    "null",
+    "42",
+    '"str"',
+    "[]",
+    JSON.stringify({
+      event: "step_update",
+      step_update: {
+        conversation_id: entry.thread_id, step_index: 2, state: "ACTIVE", step_type: "tool", tool_name: "run_command",
+        tool_info: { name: "run_command", parameters: { CommandLine: "echo ok" } },
+      },
+    }),
+  ].join("\n") + "\n");
+
+  assert.equal(transport.turnState(entry), null);
+  assert.equal(transport.runningCommandState(entry), "cid-null-8:0:1:2");
+
+  write(path.join(root, "workers.json"), { [issue]: entry });
+  write(path.join(root, "control.json"), { state: "active" });
+  const watch = spawnSync(process.execPath, ["scripts/watch-workers.mjs", "--root", root, "--once"], {
+    cwd: checkout, env, encoding: "utf8",
+  });
+  assert.equal(watch.status, 0, watch.stderr + watch.stdout);
+  assert.doesNotMatch(watch.stderr, /TypeError/);
+});

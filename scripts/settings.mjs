@@ -296,7 +296,7 @@ export function overlayChoices(main, choices) {
 }
 
 const familyOfEngine = (defaults, engine) => Object.entries(defaults.models.families).find(([, value]) => value === engine)?.[0] ?? null;
-export const TRANSPORT_ENGINES = { 'codex-cli': 'codex', 'claude-cli': 'claude', 'claude-code-desktop': 'claude', fallback: 'claude', codex: 'codex', claude: 'claude', kimi: 'kimi', pi: 'pi' };
+export const TRANSPORT_ENGINES = { 'codex-cli': 'codex', 'claude-cli': 'claude', 'agy-cli': 'antigravity', 'claude-code-desktop': 'claude', fallback: 'claude', codex: 'codex', claude: 'claude', antigravity: 'antigravity', kimi: 'kimi', pi: 'pi' };
 export function modelChoiceRole(models, overrides, role, engine) {
   if (engine !== models.families.claude || overrides?.[role]?.model !== undefined) return role;
   const legacy = Object.keys(models.roles).find(name => models.roles[name].legacyFor === role);
