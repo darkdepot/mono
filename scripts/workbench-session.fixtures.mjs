@@ -15,7 +15,7 @@ import { collectorLock } from './review-rounds.mjs';
 import { writeWatcherFixture } from './plugin-fixture.mjs';
 import { digest } from './runtime.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub } from './fixtures/workbench.mjs';
-import { registrations, selectProduct } from './workbench-products.mjs';
+import { registeredCheckout, registrations, selectProduct } from './workbench-products.mjs';
 import { qaHistory, timeline } from './workbench-log.mjs';
 import { linearScope } from './workbench-linear.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
@@ -1438,29 +1438,84 @@ test('repeated timeout, ordinary errors and changed identity refuse the operatio
   }
 });
 
-test('registered checkout and linked tree outside the Linear folder refuse partial ancestry before QA state-write', t => {
+function outsideWorktree(t) {
   const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', undefined, { outside: true });
   const linked = path.join(f.env.HOME, 'linked');
   const git = spawnSync('git', ['-C', f.cwd, 'worktree', 'add', '--detach', linked], { env: fixtureGitEnv, encoding: 'utf8' });
   assert.equal(git.status, 0, git.stderr);
   const file = write(path.join(f.env.HOME, 'state.json'), { tasks: {}, projects: {} });
-  const locations = [f.cwd, linked].flatMap(dir => [dir, path.join(dir, 'scripts', 'nested')]);
   function checkRefusal(cwd) {
     fs.mkdirSync(cwd, { recursive: true });
     for (const error of ['EIO', 'ETIMEDOUT']) {
       const step = { comm: '/Applications/Claude.app/Contents/MacOS/Claude', timeout: 'worker', error };
       processTable(f, [step, step]);
       const run = spawnSync(process.execPath, [path.join(pack, 'scripts/orchestrator/qa.mjs'), 'state-write',
-        '--root', f.root, '--file', file, '--expect', '0'], { cwd, env: f.env, encoding: 'utf8' });
-      refused(run, error === 'EIO' ? /цепочка процессов/ : /тайм-аут.*ps.*Не повторяйте действие вслепую/, 1);
+        '--root', f.root, '--file', file, '--expect', '0'], { cwd, env: f.env, encoding: 'utf8', timeout: 16000 });
+      refused(run, error === 'EIO' ? /цепочка процессов.*родительском процессе Claude/ : /тайм-аут.*ps.*Не повторяйте действие вслепую/, 1);
+      assert.match(run.stderr, /Workbench, QA/);
       assert.equal(fs.existsSync(path.join(f.root, 'qa/state.json')), false);
     }
   }
-  locations.forEach(checkRefusal);
   const gitDir = path.resolve(linked, fs.readFileSync(path.join(linked, '.git'), 'utf8').trim().slice('gitdir: '.length));
   const common = path.join(f.cwd, '.git');
   assert.equal(path.dirname(gitDir), path.join(common, 'worktrees'));
   const pointer = path.join(linked, '.git');
+  return { f, linked, gitDir, common, pointer, checkRefusal };
+}
+
+test('a missing .git and unreadable Claude parent refuse QA by backlink without granting product access', t => {
+  const { f, linked, gitDir, pointer, checkRefusal } = outsideWorktree(t);
+  fs.unlinkSync(pointer);
+  checkRefusal(linked);
+  checkRefusal(path.join(linked, 'scripts', 'nested'));
+  assert.throws(() => selectProduct(f.ready, linked), /нет регистрации/);
+  const sibling = linked + '-other';
+  fs.mkdirSync(sibling);
+  assert.equal(registeredCheckout(f.ready, sibling), false);
+  const another = spawnSync('git', ['-C', f.cwd, 'worktree', 'add', '--detach', path.join(f.env.HOME, 'another')],
+    { env: fixtureGitEnv, encoding: 'utf8' });
+  assert.equal(another.status, 0, another.stderr);
+  fs.writeFileSync(path.join(gitDir, 'gitdir'), path.relative(gitDir, pointer) + '\n');
+  assert.equal(registeredCheckout(f.ready, linked), true);
+  assert.equal(registeredCheckout(f.ready, sibling), false);
+});
+
+test('unreadable, ambiguous, symlink and special gitdir files cannot justify QA fallback', t => {
+  const { f, linked, gitDir, pointer, checkRefusal } = outsideWorktree(t);
+  fs.unlinkSync(pointer);
+  const backlink = path.join(gitDir, 'gitdir');
+  const elsewhere = path.join(f.cwd, '.git') + '\n';
+  fs.writeFileSync(backlink, elsewhere);
+  assert.equal(registeredCheckout(f.ready, linked), false);
+  fs.chmodSync(backlink, 0o000);
+  if (process.getuid() !== 0) checkRefusal(linked);
+  fs.unlinkSync(backlink);
+  checkRefusal(linked);
+  fs.writeFileSync(backlink, elsewhere + pointer + '\n');
+  checkRefusal(linked);
+  fs.mkdirSync(path.join(f.env.HOME, '\uFFFD'));
+  fs.writeFileSync(backlink, Buffer.concat([Buffer.from(f.env.HOME + '/'), Buffer.from([0xff]), Buffer.from('/.git\n')]));
+  checkRefusal(linked);
+  fs.unlinkSync(backlink);
+  fs.symlinkSync(write(path.join(f.env.HOME, 'other-link'), elsewhere), backlink);
+  checkRefusal(linked);
+  fs.unlinkSync(backlink);
+  const fifo = spawnSync('mkfifo', [backlink], { encoding: 'utf8' });
+  assert.equal(fifo.status, 0, fifo.stderr);
+  checkRefusal(linked);
+  fs.unlinkSync(backlink);
+  fs.writeFileSync(backlink, elsewhere);
+  fs.renameSync(gitDir, path.join(f.env.HOME, 'admin'));
+  fs.symlinkSync(path.join(f.env.HOME, 'admin'), gitDir);
+  checkRefusal(linked);
+});
+
+test('registered checkout and linked tree outside the Linear folder refuse partial ancestry before QA state-write', t => {
+  const { f, linked, gitDir, common, pointer, checkRefusal } = outsideWorktree(t);
+  for (const dir of [f.cwd, linked]) {
+    checkRefusal(dir);
+    checkRefusal(path.join(dir, 'scripts', 'nested'));
+  }
   fs.renameSync(pointer, pointer + '.saved');
   fs.symlinkSync(pointer + '.saved', pointer);
   checkRefusal(linked);
@@ -2570,6 +2625,7 @@ test('Workbench binds dispatch and QA refresh to the current issue even with a s
   refused(refresh({ ...state, projects: {} }), /составе проекта/, 1);
   assert.equal(fs.existsSync(path.join(f.root, 'qa/state.json')), false);
   assert.equal(ok(refresh(state)).revision, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json'))).tasks[task.id], state.tasks[task.id]);
   f.parent.push(use('new', linear + 'get_issue', { id: task.id }), answer('new', { ...task, uuid: other, projectId: null }));
   f.sync();
   refused(refresh(standalone, 1), /цель/, 1);

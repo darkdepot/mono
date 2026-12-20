@@ -23,6 +23,7 @@ function regular(file, optional = false) {
   const info = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!info && optional) return;
   requireProduct(info?.isFile() && info.nlink === 1 && fs.realpathSync(file) === file, 'нужен обычный файл ' + file);
+  return info;
 }
 
 // A parent can return to the checkout after visiting a subdirectory.
@@ -104,19 +105,31 @@ function knownCommon(copies, owner) {
   }
 }
 
+const gitText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function gitLine(name) {
+  const before = regular(name);
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  const fd = fs.openSync(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    requireProduct(stat.isFile() && stat.nlink === 1 && stat.dev === before.dev && stat.ino === before.ino &&
+      stat.size > 0 && stat.size <= 65536, 'неверный файл ссылки Git');
+    const bytes = Buffer.alloc(stat.size + 1);
+    requireProduct(fs.readSync(fd, bytes) === stat.size, 'изменилась ссылка Git');
+    const value = gitText.decode(bytes.subarray(0, stat.size)).replace(/\r?\n$/, '');
+    requireProduct(value && !/[\0\r\n]/.test(value), 'неоднозначная ссылка Git');
+    return value;
+  } finally { fs.closeSync(fd); }
+}
+
 // Linear creates the worktree after the first message. Discover it through
 // Git's own forward and reverse links, never by matching directory prefixes.
 // A clone with the same history and origin has a different common directory.
 function worktreeOwner(cwd, allowStandalone = false) {
   physical(cwd);
   const file = path.join(cwd, '.git');
-  const line = name => {
-    regular(name);
-    const value = fs.readFileSync(name, 'utf8').replace(/\r?\n$/, '');
-    requireProduct(value && !/[\r\n]/.test(value), 'неоднозначная ссылка Git');
-    return value;
-  };
-  const link = line(file);
+  const link = gitLine(file);
   requireProduct(link.startsWith('gitdir: '), 'нет ссылки на рабочее дерево');
   const gitDir = path.resolve(cwd, link.slice(8));
   const location = physical(gitDir);
@@ -126,9 +139,9 @@ function worktreeOwner(cwd, allowStandalone = false) {
     requireProduct(!fs.lstatSync(path.join(gitDir, 'gitdir'), { throwIfNoEntry: false }), 'нет commondir рабочего дерева');
     return location;
   }
-  const common = path.resolve(gitDir, line(commonFile));
+  const common = path.resolve(gitDir, gitLine(commonFile));
   requireProduct(path.dirname(gitDir) === path.join(common, 'worktrees') &&
-    path.resolve(gitDir, line(path.join(gitDir, 'gitdir'))) === file, 'не совпала обратная ссылка Git');
+    path.resolve(gitDir, gitLine(path.join(gitDir, 'gitdir'))) === file, 'не совпала обратная ссылка Git');
   return physical(common);
 }
 
@@ -196,12 +209,41 @@ export function registrations(file, mode = 'work') {
   return entries;
 }
 
+// Git keeps the reverse link even if the worktree loses its .git file.
+// Only the parent of that file has to exist. Relative links start at the
+// worktree's administrative directory, not at the caller's cwd.
+function linkedCheckout(copies, locations) {
+  const seen = new Set();
+  for (const copy of copies) {
+    const common = copy.common?.dir ?? path.join(copy.dir, '.git');
+    if (seen.has(common)) continue;
+    const current = physical(common);
+    if (copy.common && !isDeepStrictEqual(current, copy.common)) return true;
+    seen.add(common);
+    const trees = path.join(common, 'worktrees');
+    if (!fs.lstatSync(trees, { throwIfNoEntry: false })) continue;
+    physical(trees);
+    for (const name of fs.readdirSync(trees, { encoding: 'buffer' })) {
+      const admin = path.join(trees, gitText.decode(name));
+      physical(admin);
+      const link = gitLine(path.join(admin, 'gitdir'));
+      if (!link.endsWith('/.git')) return true;
+      const target = path.isAbsolute(link) ? link : admin + '/' + link;
+      const parent = physical(fs.realpathSync.native(path.dirname(target)));
+      if (locations.some(location => knownLocation(location, parent))) return true;
+    }
+  }
+  return false;
+}
+
 // A partial process table must not enable fallback from a registered checkout
 // or any directory below it. Membership here can only refuse, never grant access.
 export function registeredCheckout(ready, cwd) {
   const copies = ready.products ? ready.products.flatMap(row => row.binding.checkouts) : [{ dir: ready.productRoot }];
+  const locations = [];
   for (let dir = cwd; ; dir = path.dirname(dir)) {
     const location = physical(dir);
+    locations.push(location);
     if (copies.some(copy => knownLocation(copy, location))) return true;
     const gitDir = path.join(dir, '.git');
     const entry = fs.lstatSync(gitDir, { throwIfNoEntry: false });
@@ -211,8 +253,10 @@ export function registeredCheckout(ready, cwd) {
       const owner = entry.isDirectory() ? physical(gitDir) : worktreeOwner(dir, true);
       if (knownCommon(copies, owner)) return true;
     }
-    if (dir === path.dirname(dir)) return false;
+    if (dir === path.dirname(dir)) break;
   }
+  try { return linkedCheckout(copies, locations); }
+  catch { return true; } // An unreadable registration cannot justify fallback.
 }
 
 export function selectProduct(ready, cwd) {

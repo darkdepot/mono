@@ -201,7 +201,7 @@ function ancestors(chain, budget, session, cwd) {
   if (budget.candidate) throw new WorkerFailure();
   if (unresolved instanceof ProcessTimeout && !otherHost(chain)) throw unresolved;
   if (pid !== 1 && (session || requiresOrigin(cwd)))
-    throw new Error('не подтверждена цепочка процессов в рабочей папке Linear');
+    throw new Error('не подтверждена цепочка процессов для этой рабочей папки. Проверьте доступ к сведениям о родительском процессе Claude');
 }
 
 function identify(cwd, budget, configDir, checkSession) {
