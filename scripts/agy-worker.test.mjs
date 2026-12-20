@@ -61,22 +61,35 @@ if (${JSON.stringify(Boolean(modes.ignoreSigterm))}) {
 }
 const waitAckCommand = ${JSON.stringify(modes.waitAckCommand ?? null)};
 const stayAliveMs = ${JSON.stringify(modes.stayAliveMs ?? 0)};
-console.log(JSON.stringify({ event: "init", conversation_id: cid, init: { model, cwd: process.cwd(), tools: ["run_command", "view_file", "call_mcp_tool"], permission_mode: "always-proceed" } }));
-if (waitAckCommand) {
-  console.log(JSON.stringify({
-    event: "step_update",
-    step_update: {
-      conversation_id: cid, step_index: 1, state: "ACTIVE", step_type: "tool", tool_name: "run_command",
-      tool_info: { name: "run_command", parameters: { CommandLine: waitAckCommand } },
-    },
-  }));
+const waitForFile = ${JSON.stringify(modes.waitForFile ?? null)};
+function emitAndRun() {
+  console.log(JSON.stringify({ event: "init", conversation_id: cid, init: { model, cwd: process.cwd(), tools: ["run_command", "view_file", "call_mcp_tool"], permission_mode: "always-proceed" } }));
+  if (waitAckCommand) {
+    console.log(JSON.stringify({
+      event: "step_update",
+      step_update: {
+        conversation_id: cid, step_index: 1, state: "ACTIVE", step_type: "tool", tool_name: "run_command",
+        tool_info: { name: "run_command", parameters: { CommandLine: waitAckCommand } },
+      },
+    }));
+  }
+  if (stayAliveMs > 0) {
+    setTimeout(() => process.exit(0), stayAliveMs);
+  } else {
+    console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: cid, step_index: 0, state: "DONE", step_type: "user_input" } }));
+    const turn = value("--conversation") ? 2 : 1;
+    console.log(JSON.stringify({ event: "result", result: { conversation_id: cid, status: "SUCCESS", response: "ok", duration_seconds: 0.5, num_turns: turn, usage: { input_tokens: 100 * turn, output_tokens: 10 * turn, thinking_tokens: 5 * turn, cache_read_tokens: 50 * turn, total_tokens: 110 * turn } } }));
+  }
 }
-if (stayAliveMs > 0) {
-  setTimeout(() => process.exit(0), stayAliveMs);
+if (waitForFile && !fs.existsSync(waitForFile)) {
+  const poll = setInterval(() => {
+    if (fs.existsSync(waitForFile)) {
+      clearInterval(poll);
+      emitAndRun();
+    }
+  }, 20);
 } else {
-  console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: cid, step_index: 0, state: "DONE", step_type: "user_input" } }));
-  const turn = value("--conversation") ? 2 : 1;
-  console.log(JSON.stringify({ event: "result", result: { conversation_id: cid, status: "SUCCESS", response: "ok", duration_seconds: 0.5, num_turns: turn, usage: { input_tokens: 100 * turn, output_tokens: 10 * turn, thinking_tokens: 5 * turn, cache_read_tokens: 50 * turn, total_tokens: 110 * turn } } }));
+  emitAndRun();
 }
 `;
   write(bin, script);
@@ -718,6 +731,8 @@ async function setupLaunchFixture(t, issue = "AGY-FIX", { gates = [], lifecycle_
 
   const { spawnWorker, resumeWorker } = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/launch.mjs")));
   const { acceptAck } = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/accept.mjs")));
+  const { taskChanges } = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/command-state.mjs")));
+  const { openHostRun, settleHostRun } = await import(pathToFileURL(path.join(pack, "scripts/review-rounds.mjs")));
   const { packLayout } = await import(pathToFileURL(path.join(pack, "scripts/runtime.mjs")));
   const installed = packLayout(pack).identity();
   let pins;
@@ -733,7 +748,7 @@ async function setupLaunchFixture(t, issue = "AGY-FIX", { gates = [], lifecycle_
     handshake, profile: "full", risk: "standard", critical: null, afk: true, openDecisions: 0,
     ...(pins ? { pins } : {}),
   };
-  return { scratch, root, bin, request, spawnWorker, resumeWorker, acceptAck };
+  return { scratch, root, bin, evidence, request, spawnWorker, resumeWorker, acceptAck, taskChanges, openHostRun, settleHostRun };
 }
 
 async function waitForExit(pid, timeoutMs = 3000) {
@@ -1275,4 +1290,248 @@ test("regression(10): worker-deaths recognizes confirmed Linear writes from agy 
   assert.equal(second.progress.writes.length, 1, "agy step_update save_issue + get_issue must count as confirmed Linear write");
   assert.equal(second.repeat, 1, "confirmed Linear write between 429s must reset repeat counter");
   assert.equal(second.retryAt, t1 + 5 * 60_000, "second 429 after progress must retry in 5 minutes, not park");
+});
+
+async function waitUntil(predicate, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  return false;
+}
+
+test("regression(11): agy-cli taskChange resume survives concurrent host verification snapshot taken between launch.lock release and init", async t => {
+  const { scratch, root, bin, evidence, request, spawnWorker, resumeWorker, taskChanges, openHostRun, settleHostRun } =
+    await setupLaunchFixture(t, "AGY-12", { withPins: true });
+  const linearMcp = "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n";
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
+
+  const spawned = await spawnWorker(request);
+  t.after(() => {
+    for (const pid of [spawned.collector?.pid, spawned.pid]) {
+      if (pid) { try { process.kill(pid, "SIGTERM"); } catch {} }
+    }
+  });
+  assert.equal(spawned.thread_id, "cid-1");
+  assert.equal(await waitForExit(spawned.pid), true);
+
+  const attemptDir = path.dirname(request.pins.file);
+  const changesFile = path.join(attemptDir, "task-changes.json");
+  const launchLock = path.join(root, "launch.lock");
+  const readWorker = () => JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-12"];
+
+  // Window 1: same-attempt sandboxed host verification snapshot between launch.lock release and agy init.
+  const gate1 = path.join(scratch, "init-gate-1");
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1", waitForFile: gate1 } });
+  const changeUrl1 = "https://linear.app/fixture/issue/AGY-12/x#comment-1";
+  const resumeFile1 = path.join(scratch, "task-change-1.md");
+  write(resumeFile1, `Изменение задачи: ${changeUrl1}\nKeep the header format unchanged.\n`);
+
+  const resuming1 = resumeWorker({ root, issue: "AGY-12", resumeFile: resumeFile1, taskChange: changeUrl1 });
+  let childPid1 = null;
+  t.after(() => { if (childPid1) { try { process.kill(childPid1, "SIGKILL"); } catch {} } });
+  assert.equal(
+    await waitUntil(() => {
+      const entry = readWorker();
+      if (entry?.pid && entry.pid !== spawned.pid && !fs.existsSync(launchLock)) {
+        childPid1 = entry.pid;
+        return true;
+      }
+      return false;
+    }),
+    true,
+    "resumeWorker must release launch.lock before agy emits init"
+  );
+  // While startup is pending, openHostRun must succeed without waiting on launch.lock,
+  // task-changes.json holds the pending entry with startup identity, and active taskChanges remains empty.
+  assert.equal(fs.existsSync(launchLock), false, "launch.lock must not be held across confirmStartup");
+  const rawPending1 = JSON.parse(fs.readFileSync(changesFile, "utf8"));
+  assert.equal(rawPending1.length, 1);
+  assert.equal(rawPending1[0].status, "pending");
+  assert.equal(rawPending1[0].pending.attempt, 1);
+  assert.equal(rawPending1[0].pending.thread_id, "cid-1");
+  assert.equal(rawPending1[0].pending.pid, childPid1);
+  assert.deepEqual(taskChanges(attemptDir), [], "pending taskChange must not enter active taskChanges before init");
+  const collectionId1 = `preflight-collect:${"a".repeat(40)}:1`;
+  let opened1 = null;
+  openHostRun(evidence, collectionId1, request.pins.file, { sandboxed: true, onOpen: state => { opened1 = state; } });
+  assert.ok(opened1, "concurrent openHostRun must open cleanly while agy init is pending");
+
+  // Release agy init while the host run is open; confirmStartup flips pending -> confirmed.
+  write(gate1, "go");
+  const resumed1 = await resuming1;
+  assert.equal(resumed1.thread_id, "cid-1");
+  assert.equal(await waitForExit(resumed1.pid), true);
+
+  const settled1 = settleHostRun(evidence, collectionId1, request.pins.file, {
+    markerState: opened1,
+    reread: () => taskChanges(attemptDir),
+  });
+  assert.equal(settled1.touched, null, `host check must not flag confirmed task-changes.json: ${settled1.touched}`);
+  assert.equal(settled1.read.length, 1);
+  assert.equal(settled1.read[0].url, changeUrl1);
+  assert.equal(fs.existsSync(changesFile), true, "confirmed task-changes.json must not be quarantined");
+  const rawAfter1 = JSON.parse(fs.readFileSync(changesFile, "utf8"));
+  assert.equal(rawAfter1.length, 1);
+  assert.equal(rawAfter1[0].number, 1);
+  assert.equal(rawAfter1[0].url, changeUrl1);
+  assert.equal(rawAfter1[0].status, undefined);
+  assert.equal(rawAfter1[0].pending, undefined);
+
+  // Window 2: sibling-attempt root-wide host verification snapshot between launch.lock release and agy init.
+  const siblingPins = path.join(root, "dispatch", "OTHER-1-a1", "pins.json");
+  write(siblingPins, { risk: "standard", evidenceRoot: evidence });
+  const gate2 = path.join(scratch, "init-gate-2");
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1", waitForFile: gate2 } });
+  const changeUrl2 = "https://linear.app/fixture/issue/AGY-12/x#comment-2";
+  const resumeFile2 = path.join(scratch, "task-change-2.md");
+  write(resumeFile2, `Изменение задачи: ${changeUrl2}\nAlso cover the retry header.\n`);
+
+  const resuming2 = resumeWorker({ root, issue: "AGY-12", resumeFile: resumeFile2, taskChange: changeUrl2 });
+  let childPid2 = null;
+  t.after(() => { if (childPid2) { try { process.kill(childPid2, "SIGKILL"); } catch {} } });
+  assert.equal(
+    await waitUntil(() => {
+      const entry = readWorker();
+      if (entry?.pid && entry.pid !== resumed1.pid && !fs.existsSync(launchLock)) {
+        childPid2 = entry.pid;
+        return true;
+      }
+      return false;
+    }),
+    true
+  );
+  assert.equal(taskChanges(attemptDir).length, 1, "second pending taskChange stays hidden until confirmed");
+  const collectionId2 = `preflight-collect:${"b".repeat(40)}:1`;
+  let opened2 = null;
+  openHostRun(evidence, collectionId2, siblingPins, { onOpen: state => { opened2 = state; } });
+  write(gate2, "go");
+  const resumed2 = await resuming2;
+  assert.equal(resumed2.thread_id, "cid-1");
+  assert.equal(await waitForExit(resumed2.pid), true);
+
+  const settled2 = settleHostRun(evidence, collectionId2, siblingPins, { markerState: opened2 });
+  assert.equal(settled2.touched, null, `sibling root-wide host check must not flag confirmed task-changes.json: ${settled2.touched}`);
+  assert.deepEqual(taskChanges(attemptDir).map(item => [item.number, item.url]), [[1, changeUrl1], [2, changeUrl2]]);
+});
+
+test("regression(12): refused agy-cli startup cleans up pending taskChange during host check, with prior confirmed entry, and under held launch.lock", async t => {
+  const { scratch, root, bin, evidence, request, spawnWorker, resumeWorker, taskChanges, openHostRun, settleHostRun } =
+    await setupLaunchFixture(t, "AGY-13", { withPins: true });
+  const linearMcp = "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n";
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
+
+  const spawned = await spawnWorker(request);
+  t.after(() => {
+    for (const pid of [spawned.collector?.pid, spawned.pid]) {
+      if (pid) { try { process.kill(pid, "SIGTERM"); } catch {} }
+    }
+  });
+  assert.equal(spawned.thread_id, "cid-1");
+  assert.equal(await waitForExit(spawned.pid), true);
+
+  const attemptDir = path.dirname(request.pins.file);
+  const changesFile = path.join(attemptDir, "task-changes.json");
+  const launchLock = path.join(root, "launch.lock");
+  const readWorker = () => JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-13"];
+
+  // Case A: no prior confirmed entry; host check snapshots pending entry, then startup refuses (foreign cid-2).
+  const gateA = path.join(scratch, "refuse-gate-a");
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-2", waitForFile: gateA, stayAliveMs: 10_000 } });
+  const url1 = "https://linear.app/fixture/issue/AGY-13/x#comment-1";
+  const resume1 = path.join(scratch, "tc-1.md");
+  write(resume1, `Изменение задачи: ${url1}\nFirst change.\n`);
+  const resumingA = resumeWorker({ root, issue: "AGY-13", resumeFile: resume1, taskChange: url1 });
+  let pidA = null;
+  t.after(() => { if (pidA) { try { process.kill(pidA, "SIGKILL"); } catch {} } });
+  assert.equal(
+    await waitUntil(() => {
+      const entry = readWorker();
+      if (entry?.pid && entry.pid !== spawned.pid && !fs.existsSync(launchLock)) {
+        pidA = entry.pid;
+        return true;
+      }
+      return false;
+    }),
+    true
+  );
+  assert.equal(fs.existsSync(changesFile), true, "pending task-changes.json must exist before host snapshot");
+  assert.deepEqual(taskChanges(attemptDir), []);
+  const idA = `preflight-collect:${"c".repeat(40)}:1`;
+  let openedA = null;
+  openHostRun(evidence, idA, request.pins.file, { sandboxed: true, onOpen: state => { openedA = state; } });
+  write(gateA, "go");
+  await assert.rejects(() => resumingA, /agy-cli startup conversation differs from pinned conversation: expected cid-1, observed cid-2/);
+  assert.equal(await waitForExit(pidA), true);
+  assert.equal(fs.existsSync(changesFile), false, "refused startup with no confirmed prefix must unlink task-changes.json");
+  const settledA = settleHostRun(evidence, idA, request.pins.file, { markerState: openedA, reread: () => taskChanges(attemptDir) });
+  assert.equal(settledA.touched, null, `host check must accept refused pending removal: ${settledA.touched}`);
+  assert.deepEqual(settledA.read, []);
+  assert.equal(fs.existsSync(changesFile), false, "host settlement must not resurrect a refused pending entry");
+
+  // Confirm change #1 so a confirmed prefix [C1] exists for Cases B and C.
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1" } });
+  const confirmed1 = await resumeWorker({ root, issue: "AGY-13", resumeFile: resume1, taskChange: url1 });
+  assert.equal(await waitForExit(confirmed1.pid), true);
+  assert.deepEqual(taskChanges(attemptDir).map(c => [c.number, c.url]), [[1, url1]]);
+
+  // Case B: prior confirmed [C1] exists; host check snapshots [C1, pending2], then startup refuses (wrong model).
+  const gateB = path.join(scratch, "refuse-gate-b");
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1", initModel: "gemini-4-neon-low", waitForFile: gateB, stayAliveMs: 10_000 } });
+  const url2 = "https://linear.app/fixture/issue/AGY-13/x#comment-2";
+  const resume2 = path.join(scratch, "tc-2.md");
+  write(resume2, `Изменение задачи: ${url2}\nSecond change.\n`);
+  const resumingB = resumeWorker({ root, issue: "AGY-13", resumeFile: resume2, taskChange: url2 });
+  let pidB = null;
+  t.after(() => { if (pidB) { try { process.kill(pidB, "SIGKILL"); } catch {} } });
+  assert.equal(
+    await waitUntil(() => {
+      const entry = readWorker();
+      if (entry?.pid && entry.pid !== confirmed1.pid && !fs.existsSync(launchLock)) {
+        pidB = entry.pid;
+        return true;
+      }
+      return false;
+    }),
+    true
+  );
+  assert.equal(JSON.parse(fs.readFileSync(changesFile, "utf8")).length, 2);
+  assert.equal(taskChanges(attemptDir).length, 1);
+  const idB = `preflight-collect:${"d".repeat(40)}:1`;
+  let openedB = null;
+  openHostRun(evidence, idB, request.pins.file, { sandboxed: true, onOpen: state => { openedB = state; } });
+  write(gateB, "go");
+  await assert.rejects(() => resumingB, /agy-cli startup model differs from requested model/);
+  assert.equal(await waitForExit(pidB), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(changesFile, "utf8")).map(c => [c.number, c.url, c.status]), [[1, url1, undefined]]);
+  const settledB = settleHostRun(evidence, idB, request.pins.file, { markerState: openedB, reread: () => taskChanges(attemptDir) });
+  assert.equal(settledB.touched, null, `host check must accept refused pending removal preserving confirmed prefix: ${settledB.touched}`);
+  assert.deepEqual(settledB.read.map(c => [c.number, c.url]), [[1, url1]]);
+
+  // Case C: another launch holds launch.lock while agy startup is refused; fallback cleanup still drops pending #2 under task-changes.lock.
+  const gateC = path.join(scratch, "refuse-gate-c");
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-2", waitForFile: gateC, stayAliveMs: 10_000 } });
+  const resumingC = resumeWorker({ root, issue: "AGY-13", resumeFile: resume2, taskChange: url2 });
+  let pidC = null;
+  t.after(() => { if (pidC) { try { process.kill(pidC, "SIGKILL"); } catch {} } });
+  assert.equal(
+    await waitUntil(() => {
+      const entry = readWorker();
+      if (entry?.pid && entry.pid !== pidB && !fs.existsSync(launchLock)) {
+        pidC = entry.pid;
+        return true;
+      }
+      return false;
+    }),
+    true
+  );
+  write(launchLock, { pid: process.pid, lockId: "held-by-other-launch" });
+  t.after(() => fs.rmSync(launchLock, { force: true }));
+  write(gateC, "go");
+  await assert.rejects(() => resumingC, /operation locked|agy-cli startup conversation differs/);
+  assert.equal(fs.existsSync(launchLock), true, "external launch.lock must stay intact");
+  fs.rmSync(launchLock, { force: true });
+  assert.equal(await waitForExit(pidC), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(changesFile, "utf8")).map(c => [c.number, c.url, c.status]), [[1, url1, undefined]]);
 });

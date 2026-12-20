@@ -260,6 +260,9 @@ export async function markTaskChange(request) {
       pack = await pinnedPack(pins);
       if (pins.idea) pack.verifyIdeaArtifact(pins.idea, issue);
       const active = pack.taskChanges(directory);
+      if (activeBefore !== null) {
+        requireThat(!JSON.parse(activeBefore).some(item => item?.status === "pending"), "pending task change startup has not settled yet");
+      }
       requireThat(!alreadyRemoved || active.length === entry - 1, "removed entry does not match the editorial mark");
       if (mark && !alreadyRemoved) {
         rollback = rollbackWithAppendedChanges(active, mark);
