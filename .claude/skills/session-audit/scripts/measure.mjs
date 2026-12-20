@@ -13,7 +13,7 @@ import {
   AuditError, checkName, isDirectory, isFile, orchestratorRoot, readJson, readLines,
   safeFile, stateRoot, writeJsonAtomic,
 } from "./lib.mjs";
-import { commandStrings } from "./records.mjs";
+import { codexOutputText, commandStrings } from "./records.mjs";
 import { claudeProjectRoots, codexRoots, taskOf } from "./sessions.mjs";
 import { setup } from "./commands.mjs";
 
@@ -21,6 +21,11 @@ export const MEASURE_SCHEMA = 1;
 const FIVE_MIN_MS = 5 * 60_000;
 const WAIT_CMD = /\bwait-round\b|\bship-pr\.mjs\s+ready\b|\bgate\.mjs\s+ship\b|\bgh\s+(?:pr\s+checks\b[^\n]*--watch|run\s+watch)\b/;
 const DRAFT_EXIT_CMD = /\bship-pr\.mjs\s+ready\b|\bgate\.mjs\s+ship\b|\bgh\s+(?:pr\s+checks\b[^\n]*--watch|run\s+watch)\b/;
+const STILL_RUNNING_RE = /Process running\b|still running\b|running in background/i;
+const PTY_SID_RE = /(?:session ID|with ID:?)\s+([A-Za-z0-9._-]+)/i;
+const POLL_CMD_RE = /\b(?:wait-round|ship-pr\.mjs\s+ready|gate\.mjs\s+ship|gh\s+(?:pr\s+checks|run\s+(?:list|view|watch)|pr\s+view|api\b[^\n]*(?:check-runs|check-suites|status|pulls))|sleep\b|ps\b)\b/i;
+const WORK_CMD_RE = /\b(?:git\s+(?:add|commit|push|rebase|merge|checkout)|npm\s+test|node\s+--test)\b/i;
+const NON_SUCCESS_CONCLUSIONS = new Set(["failure", "cancelled", "timed_out", "action_required", "stale", "startup_failure"]);
 const ISSUE_KEY_RE = /\b([A-Z][A-Z0-9]*-[1-9][0-9]*)\b/g;
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
@@ -197,6 +202,9 @@ function fetchCheckSuites(repo, sha, ghJson) {
     const response = ghJson(["api", `repos/${repo}/commits/${sha}/check-suites?per_page=100&page=${page}`]);
     const list = Array.isArray(response?.check_suites) ? response.check_suites : Array.isArray(response) ? response : [];
     for (const suite of list) {
+      const runAttempt = suite.run_attempt ?? suite.runAttempt;
+      const workflowId = suite.workflow_id ?? suite.workflowId;
+      const workflowName = suite.workflow_name ?? suite.workflowName ?? suite.name;
       suites.push({
         id: suite.id ?? null,
         appSlug: suite.app?.slug ?? null,
@@ -207,10 +215,39 @@ function fetchCheckSuites(repo, sha, ghJson) {
         updatedAt: suite.updated_at ?? null,
         latestCheckRunsCount: Number.isFinite(suite.latest_check_runs_count) ? suite.latest_check_runs_count : 0,
         rerequestable: Boolean(suite.rerequestable),
-        ...(Number.isFinite(suite.run_attempt) ? { runAttempt: suite.run_attempt } : {}),
+        ...(Number.isFinite(runAttempt) ? { runAttempt } : {}),
+        ...(workflowId != null ? { workflowId } : {}),
+        ...(workflowName ? { workflowName } : {}),
       });
     }
     if (list.length < 100 || (Number.isFinite(response?.total_count) && suites.length >= response.total_count)) break;
+  }
+  // Enrich GitHub Actions check suites with workflow identity & run_attempt when available.
+  if (suites.some((s) => s.appSlug === "github-actions" && s.latestCheckRunsCount > 0)) {
+    try {
+      const runsResp = ghJson(["api", `repos/${repo}/actions/runs?head_sha=${sha}&per_page=100`]);
+      const runs = Array.isArray(runsResp?.workflow_runs) ? runsResp.workflow_runs : [];
+      const bySuiteId = new Map();
+      for (const run of runs) {
+        if (run?.check_suite_id == null) continue;
+        const prev = bySuiteId.get(run.check_suite_id);
+        const attempt = Number.isFinite(run.run_attempt) ? run.run_attempt : 1;
+        if (!prev || attempt > prev.runAttempt) {
+          bySuiteId.set(run.check_suite_id, {
+            workflowId: run.workflow_id ?? null,
+            workflowName: run.name || null,
+            runAttempt: attempt,
+          });
+        }
+      }
+      for (const suite of suites) {
+        const meta = bySuiteId.get(suite.id);
+        if (!meta) continue;
+        if (suite.workflowId == null && meta.workflowId != null) suite.workflowId = meta.workflowId;
+        if (!suite.workflowName && meta.workflowName) suite.workflowName = meta.workflowName;
+        if (!Number.isFinite(suite.runAttempt) && Number.isFinite(meta.runAttempt)) suite.runAttempt = meta.runAttempt;
+      }
+    } catch { /* optional enrichment; check-suites alone remains valid */ }
   }
   suites.sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")) || Number(a.id || 0) - Number(b.id || 0));
   return suites;
@@ -258,12 +295,31 @@ function usageSum(u) {
   return (u?.inputTokens || 0) + (u?.outputTokens || 0);
 }
 
+function parseToolArgs(raw) {
+  if (raw && typeof raw === "object") return raw;
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch { return null; }
+}
+
+function claudeResultText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((b) => (typeof b === "string" ? b : b?.text || "")).join("\n");
+}
+
 // Parse one or more files of a single session (Claude or Codex, .jsonl or .jsonl.zst).
 // Unknown record types are ignored; unreadable or corrupt files go into `skipped`.
 export function parseRawSessionFiles(files, host, skipped) {
   const sortedFiles = [...files].sort();
   let sessionId = null;
   let cwd = null;
+  let entrypoint = null;
+  let originator = null;
+  let source = null;
+  let sawCodexMeta = false;
   let firstTs = null;
   let lastTs = null;
   const noteTs = (ms) => {
@@ -276,17 +332,34 @@ export function parseRawSessionFiles(files, host, skipped) {
   const claudeByMsgId = new Map();
   const claudeResultFallback = [];
   const claudePendingWait = new Map();
+  const claudePendingBgCheck = new Map();
+  const claudePendingBgPoll = new Map();
+  const claudeBgWaits = [];
   // Codex state
   const codexByResponseId = new Map();
   const codexTokenCountCalls = [];
   const codexTurnSegments = [[]];
+  let codexCurrentThreadId = null;
   const codexSeenIds = new Set();
   let codexPrevTotal = null;
   const codexPendingWait = new Map();
+  const codexPendingBgCheck = new Map();
+  const codexPendingBgPoll = new Map();
+  const codexBgWaits = [];
   const codexWaitInitTs = [];
+  const codexMidWaitPollTs = [];
 
   const waitIntervals = [];
   let validFiles = 0;
+
+  const closeBgWait = (list, bg, endTs) => {
+    const idx = list.indexOf(bg);
+    if (idx >= 0) list.splice(idx, 1);
+    const end = Number.isFinite(endTs) && endTs >= bg.start ? endTs : bg.lastSeenTs;
+    if (Number.isFinite(end) && end >= bg.start) {
+      waitIntervals.push({ kind: bg.kind, start: bg.start, end });
+    }
+  };
 
   // Order multi-file sessions chronologically by first timestamp (computed once per file).
   let orderedFiles = sortedFiles;
@@ -328,18 +401,42 @@ export function parseRawSessionFiles(files, host, skipped) {
         if (host === "claude") {
           if (record.sessionId && !sessionId) sessionId = record.sessionId;
           if (record.cwd && !cwd) cwd = record.cwd;
+          if (record.entrypoint && !entrypoint) entrypoint = record.entrypoint;
           if (record.type === "assistant") {
             const content = Array.isArray(record.message?.content) ? record.message.content : [];
             let isWaitInit = false;
+            let isMidWaitPoll = false;
             for (const block of content) {
-              if (block?.type === "tool_use" && block.name === "Bash") {
+              if (block?.type !== "tool_use") continue;
+              if (block.name === "Bash") {
                 const cmd = String(block.input?.command || "");
                 if (WAIT_CMD.test(cmd)) {
-                  isWaitInit = true;
-                  if (block.id && Number.isFinite(ts)) {
-                    claudePendingWait.set(block.id, { kind: DRAFT_EXIT_CMD.test(cmd) ? "draft-exit" : "round", start: ts });
+                  const kind = DRAFT_EXIT_CMD.test(cmd) ? "draft-exit" : "round";
+                  const existingBg = claudeBgWaits.find((bg) => bg.kind === kind);
+                  if (existingBg) {
+                    isMidWaitPoll = true;
+                    if (block.id) claudePendingBgPoll.set(block.id, existingBg);
+                  } else {
+                    isWaitInit = true;
+                    if (block.id && Number.isFinite(ts)) claudePendingWait.set(block.id, { kind, start: ts });
+                  }
+                } else if (claudeBgWaits.length > 0) {
+                  if (POLL_CMD_RE.test(cmd)) {
+                    isMidWaitPoll = true;
+                    if (block.id) claudePendingBgPoll.set(block.id, claudeBgWaits.at(-1));
+                  } else if (WORK_CMD_RE.test(cmd)) {
+                    for (const bg of [...claudeBgWaits]) closeBgWait(claudeBgWaits, bg, bg.lastSeenTs);
                   }
                 }
+              } else if ((block.name === "TaskOutput" || block.name === "BashOutput") && claudeBgWaits.length > 0) {
+                const sid = block.input?.task_id ?? block.input?.bash_id ?? block.input?.shell_id ?? null;
+                const matchedBg = (sid != null && claudeBgWaits.find((bg) => bg.ptySessionId === String(sid))) || claudeBgWaits.at(-1);
+                if (matchedBg && block.id) {
+                  isMidWaitPoll = true;
+                  claudePendingBgCheck.set(block.id, matchedBg);
+                }
+              } else if ((block.name === "Edit" || block.name === "Write") && claudeBgWaits.length > 0) {
+                for (const bg of [...claudeBgWaits]) closeBgWait(claudeBgWaits, bg, bg.lastSeenTs);
               }
             }
             const usage = normalizeClaudeUsage(record.message?.usage);
@@ -352,27 +449,44 @@ export function parseRawSessionFiles(files, host, skipped) {
                   ts: Number.isFinite(ts) ? ts : (prev?.ts ?? null),
                   ...usage,
                   isWaitInit: isWaitInit || Boolean(prev?.isWaitInit),
+                  isMidWaitPoll: isMidWaitPoll || Boolean(prev?.isMidWaitPoll),
                 });
-              } else if (isWaitInit) {
-                prev.isWaitInit = true;
+              } else {
+                if (isWaitInit) prev.isWaitInit = true;
+                if (isMidWaitPoll) prev.isMidWaitPoll = true;
               }
             }
           } else if (record.type === "user") {
             const content = Array.isArray(record.message?.content) ? record.message.content : [];
             for (const block of content) {
-              if (block?.type === "tool_result" && claudePendingWait.has(block.tool_use_id)) {
+              if (block?.type !== "tool_result") continue;
+              const out = claudeResultText(block.content);
+              const stillRunning = STILL_RUNNING_RE.test(out);
+              if (claudePendingWait.has(block.tool_use_id)) {
                 const open = claudePendingWait.get(block.tool_use_id);
                 claudePendingWait.delete(block.tool_use_id);
-                if (Number.isFinite(ts) && ts >= open.start) {
+                if (stillRunning) {
+                  const sid = PTY_SID_RE.exec(out)?.[1] || null;
+                  claudeBgWaits.push({ kind: open.kind, start: open.start, lastSeenTs: Number.isFinite(ts) ? ts : open.start, ptySessionId: sid });
+                } else if (Number.isFinite(ts) && ts >= open.start) {
                   waitIntervals.push({ kind: open.kind, start: open.start, end: ts });
                 }
+              } else if (claudePendingBgCheck.has(block.tool_use_id)) {
+                const bg = claudePendingBgCheck.get(block.tool_use_id);
+                claudePendingBgCheck.delete(block.tool_use_id);
+                if (Number.isFinite(ts) && ts > bg.lastSeenTs) bg.lastSeenTs = ts;
+                if (!stillRunning) closeBgWait(claudeBgWaits, bg, ts);
+              } else if (claudePendingBgPoll.has(block.tool_use_id)) {
+                const bg = claudePendingBgPoll.get(block.tool_use_id);
+                claudePendingBgPoll.delete(block.tool_use_id);
+                if (Number.isFinite(ts) && ts > bg.lastSeenTs) bg.lastSeenTs = ts;
               }
             }
           } else if (record.type === "result" && record.usage) {
             const usage = normalizeClaudeUsage(record.usage);
             if (usage) {
               const id = record.uuid || `claude-result:${file}:${lineNo}`;
-              claudeResultFallback.push({ id, ts: Number.isFinite(ts) ? ts : null, ...usage, isWaitInit: false });
+              claudeResultFallback.push({ id, ts: Number.isFinite(ts) ? ts : null, ...usage, isWaitInit: false, isMidWaitPoll: false });
             }
           }
           continue;
@@ -381,11 +495,21 @@ export function parseRawSessionFiles(files, host, skipped) {
         // Codex session or worker log
         const payload = record.payload || {};
         if (record.type === "session_meta") {
+          if (!sawCodexMeta) {
+            sawCodexMeta = true;
+            if (payload.originator) originator = payload.originator;
+            if (payload.source != null) source = payload.source;
+          }
           if (!sessionId && (payload.id || payload.session_id)) sessionId = payload.id || payload.session_id;
           if (!cwd && payload.cwd) cwd = payload.cwd;
         } else if (record.type === "thread.started") {
-          if (record.thread_id && !sessionId) sessionId = record.thread_id;
-          if (codexTurnSegments.at(-1).length > 0) codexTurnSegments.push([]);
+          const tid = record.thread_id || null;
+          if (tid && !sessionId) sessionId = tid;
+          // Only start a new turn segment when switching to a different thread; resuming the same thread keeps cumulative continuity.
+          if (tid && codexCurrentThreadId && tid !== codexCurrentThreadId && codexTurnSegments.at(-1).length > 0) {
+            codexTurnSegments.push([]);
+          }
+          if (tid) codexCurrentThreadId = tid;
         } else if (record.type === "turn_context" && payload.cwd && !cwd) {
           cwd = payload.cwd;
         } else if (record.type === "token_usage_record" && payload.usage) {
@@ -394,7 +518,7 @@ export function parseRawSessionFiles(files, host, skipped) {
             const id = payload.response_id || record.id || `tur:${file}:${lineNo}`;
             const prev = codexByResponseId.get(id);
             if (!prev || usageSum(usage) > usageSum(prev)) {
-              codexByResponseId.set(id, { id, ts: Number.isFinite(ts) ? ts : (prev?.ts ?? null), ...usage, isWaitInit: false });
+              codexByResponseId.set(id, { id, ts: Number.isFinite(ts) ? ts : (prev?.ts ?? null), ...usage, isWaitInit: false, isMidWaitPoll: false });
             }
           }
         } else if (record.type === "event_msg" && payload.type === "token_count" && payload.info) {
@@ -427,10 +551,10 @@ export function parseRawSessionFiles(files, host, skipped) {
             }
             codexPrevTotal = total;
             if (delta && usageSum(delta) > 0) {
-              codexTokenCountCalls.push({ id: recId || `tc:${file}:${lineNo}`, ts: Number.isFinite(ts) ? ts : null, ...delta, isWaitInit: false });
+              codexTokenCountCalls.push({ id: recId || `tc:${file}:${lineNo}`, ts: Number.isFinite(ts) ? ts : null, ...delta, isWaitInit: false, isMidWaitPoll: false });
             }
           } else if (last && usageSum(last) > 0) {
-            codexTokenCountCalls.push({ id: recId || `tc:${file}:${lineNo}`, ts: Number.isFinite(ts) ? ts : null, ...last, isWaitInit: false });
+            codexTokenCountCalls.push({ id: recId || `tc:${file}:${lineNo}`, ts: Number.isFinite(ts) ? ts : null, ...last, isWaitInit: false, isMidWaitPoll: false });
           }
         } else if (record.type === "turn.completed" && record.usage) {
           const recId = record.turn_id || record.id || null;
@@ -444,19 +568,58 @@ export function parseRawSessionFiles(files, host, skipped) {
           }
         } else if (record.type === "response_item") {
           if (payload.type === "custom_tool_call" || payload.type === "function_call") {
-            const cmds = commandStrings(payload.input ?? payload.arguments ?? "");
-            const matched = cmds.find((cmd) => WAIT_CMD.test(cmd));
-            if (matched && Number.isFinite(ts)) {
-              codexWaitInitTs.push(ts);
-              if (payload.call_id) {
-                codexPendingWait.set(payload.call_id, { kind: DRAFT_EXIT_CMD.test(matched) ? "draft-exit" : "round", start: ts });
+            const rawInput = payload.input ?? payload.arguments ?? "";
+            const parsedArgs = parseToolArgs(rawInput);
+            if ((payload.name === "write_stdin" || parsedArgs?.session_id != null) && codexBgWaits.length > 0) {
+              const sid = parsedArgs?.session_id != null ? String(parsedArgs.session_id) : null;
+              const matchedBg = (sid !== null && codexBgWaits.find((bg) => bg.ptySessionId === sid)) || codexBgWaits.at(-1);
+              if (matchedBg) {
+                if (Number.isFinite(ts)) codexMidWaitPollTs.push(ts);
+                if (payload.call_id) codexPendingBgCheck.set(payload.call_id, matchedBg);
+              }
+            } else {
+              const cmds = commandStrings(rawInput);
+              const matched = cmds.find((cmd) => WAIT_CMD.test(cmd));
+              if (matched && Number.isFinite(ts)) {
+                const kind = DRAFT_EXIT_CMD.test(matched) ? "draft-exit" : "round";
+                const existingBg = codexBgWaits.find((bg) => bg.kind === kind);
+                if (existingBg) {
+                  codexMidWaitPollTs.push(ts);
+                  if (payload.call_id) codexPendingBgPoll.set(payload.call_id, existingBg);
+                } else {
+                  codexWaitInitTs.push(ts);
+                  if (payload.call_id) codexPendingWait.set(payload.call_id, { kind, start: ts });
+                }
+              } else if (codexBgWaits.length > 0) {
+                if (cmds.some((cmd) => POLL_CMD_RE.test(cmd))) {
+                  if (Number.isFinite(ts)) codexMidWaitPollTs.push(ts);
+                  if (payload.call_id) codexPendingBgPoll.set(payload.call_id, codexBgWaits.at(-1));
+                } else if (payload.name === "apply_patch" || cmds.some((cmd) => WORK_CMD_RE.test(cmd))) {
+                  for (const bg of [...codexBgWaits]) closeBgWait(codexBgWaits, bg, bg.lastSeenTs);
+                }
               }
             }
-          } else if ((payload.type === "custom_tool_call_output" || payload.type === "function_call_output") && codexPendingWait.has(payload.call_id)) {
-            const open = codexPendingWait.get(payload.call_id);
-            codexPendingWait.delete(payload.call_id);
-            if (Number.isFinite(ts) && ts >= open.start) {
-              waitIntervals.push({ kind: open.kind, start: open.start, end: ts });
+          } else if (payload.type === "custom_tool_call_output" || payload.type === "function_call_output") {
+            const out = codexOutputText(payload.output);
+            const stillRunning = STILL_RUNNING_RE.test(out);
+            if (codexPendingWait.has(payload.call_id)) {
+              const open = codexPendingWait.get(payload.call_id);
+              codexPendingWait.delete(payload.call_id);
+              if (stillRunning) {
+                const sid = PTY_SID_RE.exec(out)?.[1] || null;
+                codexBgWaits.push({ kind: open.kind, start: open.start, lastSeenTs: Number.isFinite(ts) ? ts : open.start, ptySessionId: sid });
+              } else if (Number.isFinite(ts) && ts >= open.start) {
+                waitIntervals.push({ kind: open.kind, start: open.start, end: ts });
+              }
+            } else if (codexPendingBgCheck.has(payload.call_id)) {
+              const bg = codexPendingBgCheck.get(payload.call_id);
+              codexPendingBgCheck.delete(payload.call_id);
+              if (Number.isFinite(ts) && ts > bg.lastSeenTs) bg.lastSeenTs = ts;
+              if (!stillRunning) closeBgWait(codexBgWaits, bg, ts);
+            } else if (codexPendingBgPoll.has(payload.call_id)) {
+              const bg = codexPendingBgPoll.get(payload.call_id);
+              codexPendingBgPoll.delete(payload.call_id);
+              if (Number.isFinite(ts) && ts > bg.lastSeenTs) bg.lastSeenTs = ts;
             }
           }
         }
@@ -470,6 +633,9 @@ export function parseRawSessionFiles(files, host, skipped) {
       skipped.push({ file, host, reason: "unreadable", detail: `файл не читается: ${error?.code || error?.message || "unknown"}` });
     }
   }
+
+  for (const bg of [...claudeBgWaits]) closeBgWait(claudeBgWaits, bg, bg.lastSeenTs);
+  for (const bg of [...codexBgWaits]) closeBgWait(codexBgWaits, bg, bg.lastSeenTs);
 
   let calls = [];
   if (host === "claude") {
@@ -498,24 +664,27 @@ export function parseRawSessionFiles(files, host, skipped) {
           delta = { inputTokens: dIn, cachedTokens: dCached, cacheWriteTokens: 0, outputTokens: dOut };
         }
         prev = entry.raw;
-        calls.push({ id: entry.id, ts: entry.ts, ...delta, isWaitInit: false });
+        calls.push({ id: entry.id, ts: entry.ts, ...delta, isWaitInit: false, isMidWaitPoll: false });
       }
     }
   }
 
   calls.sort((a, b) => (a.ts ?? Infinity) - (b.ts ?? Infinity) || String(a.id).localeCompare(String(b.id)));
-  if (host === "codex" && codexWaitInitTs.length) {
-    for (const initTs of codexWaitInitTs) {
-      // Tag the call at or immediately before the wait-round / ship-pr ready tool call.
-      let best = null;
-      for (const call of calls) {
-        if (!Number.isFinite(call.ts)) continue;
-        if (Math.abs(call.ts - initTs) <= 15_000 && (!best || Math.abs(call.ts - initTs) < Math.abs(best.ts - initTs))) {
-          best = call;
+  if (host === "codex") {
+    const tagNearest = (timestamps, field) => {
+      for (const targetTs of timestamps) {
+        let best = null;
+        for (const call of calls) {
+          if (!Number.isFinite(call.ts)) continue;
+          if (Math.abs(call.ts - targetTs) <= 15_000 && (!best || Math.abs(call.ts - targetTs) < Math.abs(best.ts - targetTs))) {
+            best = call;
+          }
         }
+        if (best) best[field] = true;
       }
-      if (best) best.isWaitInit = true;
-    }
+    };
+    if (codexWaitInitTs.length) tagNearest(codexWaitInitTs, "isWaitInit");
+    if (codexMidWaitPollTs.length) tagNearest(codexMidWaitPollTs, "isMidWaitPoll");
   }
 
   let inputTokens = 0;
@@ -532,6 +701,9 @@ export function parseRawSessionFiles(files, host, skipped) {
     sessionId,
     host,
     cwd,
+    entrypoint,
+    originator,
+    source,
     files: sortedFiles,
     firstTs,
     lastTs,
@@ -729,17 +901,26 @@ function discoverProductContext(productDirPath) {
       const ctx = ensure(issue);
       ctx.attempts.add(Number(attemptStr));
       const pf = path.join(dispatchDir, entry.name, "pins.json");
-      if (!isFile(pf)) continue;
-      try {
-        const pins = readJson(pf);
-        if (!inferredRepo && typeof pins.shipRepo === "string" && pins.shipRepo) inferredRepo = pins.shipRepo;
-        if (typeof pins.branch === "string" && pins.branch) issueByBranch.set(pins.branch, issue);
-        if (typeof pins.worktree === "string" && pins.worktree) ctx.worktrees.add(pins.worktree);
-        if (typeof pins.thread_id === "string" && pins.thread_id) {
-          ctx.sessionIds.add(pins.thread_id);
-          ctx.attemptBySessionId.set(pins.thread_id, Number(attemptStr));
-        }
-      } catch { /* ignore */ }
+      if (isFile(pf)) {
+        try {
+          const pins = readJson(pf);
+          if (!inferredRepo && typeof pins.shipRepo === "string" && pins.shipRepo) inferredRepo = pins.shipRepo;
+          if (typeof pins.branch === "string" && pins.branch) issueByBranch.set(pins.branch, issue);
+          if (typeof pins.worktree === "string" && pins.worktree) ctx.worktrees.add(pins.worktree);
+          if (typeof pins.thread_id === "string" && pins.thread_id) {
+            ctx.sessionIds.add(pins.thread_id);
+            ctx.attemptBySessionId.set(pins.thread_id, Number(attemptStr));
+          }
+        } catch { /* ignore */ }
+      }
+      const sf = path.join(dispatchDir, entry.name, "spawn.json");
+      if (isFile(sf)) {
+        try {
+          const sp = readJson(sf);
+          const ts = Date.parse(sp?.spawned_at || sp?.timestamp || "");
+          if (Number.isFinite(ts)) ctx.dispatchTimes.push(ts);
+        } catch { /* ignore */ }
+      }
     }
   }
 
@@ -790,7 +971,10 @@ function discoverProductContext(productDirPath) {
         const ctx = ensure(issue);
         if (entry?.thread_id) ctx.sessionIds.add(entry.thread_id);
         if (entry?.branch) issueByBranch.set(entry.branch, issue);
-        if (entry?.startedAt && Number.isFinite(Date.parse(entry.startedAt))) ctx.dispatchTimes.push(Date.parse(entry.startedAt));
+        for (const field of [entry?.spawned_at, entry?.startedAt]) {
+          const ts = Date.parse(field || "");
+          if (Number.isFinite(ts)) ctx.dispatchTimes.push(ts);
+        }
       }
     } catch { /* ignore */ }
   }
@@ -817,13 +1001,19 @@ function inspectWorkerLogHead(file) {
   let host = null;
   let threadId = null;
   let firstTs = null;
+  let launchTs = null;
   try {
-    for (const { text, complete } of readLines(file)) {
-      if (!text.trim() || !complete) continue;
+    for (const { text } of readLines(file)) {
+      if (!text.trim()) continue;
       let rec;
       try { rec = JSON.parse(text); } catch { continue; }
-      const ts = Date.parse(rec.timestamp || rec.at || "");
-      if (Number.isFinite(ts) && (firstTs === null || ts < firstTs)) firstTs = ts;
+      const ts = Date.parse(rec.timestamp || rec.spawned_at || rec.at || "");
+      if (Number.isFinite(ts)) {
+        if (firstTs === null || ts < firstTs) firstTs = ts;
+        if ((rec.type === "mono.launch" || rec.type === "mono.worker-instance") && (launchTs === null || ts < launchTs)) {
+          launchTs = ts;
+        }
+      }
       if (rec.type === "thread.started") { host = "codex"; if (rec.thread_id) threadId = rec.thread_id; }
       else if (rec.type === "turn.completed") { host ||= "codex"; }
       else if (rec.type === "mono.worker-instance" || (rec.type === "system" && rec.subtype === "init")) {
@@ -835,7 +1025,7 @@ function inspectWorkerLogHead(file) {
       }
     }
   } catch { /* unreadable worker log handled during parse */ }
-  return { host, threadId, firstTs };
+  return { host, threadId, firstTs, launchTs };
 }
 
 function readReleaseVerificationRecords(productDirPath) {
@@ -960,13 +1150,21 @@ export function analyzeCheckSuites(suites, earliestRoundAdmittedMs = null) {
     .filter((suite) => Number.isFinite(suite.createdMs) && Number.isFinite(suite.updatedMs))
     .sort((a, b) => a.createdMs - b.createdMs || a.updatedMs - b.updatedMs || Number(a.id || 0) - Number(b.id || 0));
 
-  const earliestCompletedByApp = new Map();
+  const seenSuiteIds = new Set();
+  const seenWorkflows = new Set();
+  const failedDoneByApp = new Map();
   const initial = [];
   const reruns = [];
   for (const suite of completed) {
     const appKey = suite.appSlug || "unknown";
-    const priorDone = earliestCompletedByApp.get(appKey);
-    const isRerun = (suite.runAttempt && suite.runAttempt > 1) || (priorDone !== undefined && suite.createdMs >= priorDone);
+    const hasWorkflowIdentity = suite.workflowId != null || Boolean(suite.workflowName) || Number.isFinite(suite.runAttempt);
+    const wfKey = suite.workflowId != null ? `${appKey}:wf:${suite.workflowId}` : suite.workflowName ? `${appKey}:name:${suite.workflowName}` : null;
+    const priorFailedDone = failedDoneByApp.get(appKey);
+    const isRerun =
+      (Number.isFinite(suite.runAttempt) && suite.runAttempt > 1) ||
+      (suite.id != null && seenSuiteIds.has(suite.id)) ||
+      (wfKey !== null && seenWorkflows.has(wfKey)) ||
+      (!hasWorkflowIdentity && priorFailedDone !== undefined && suite.createdMs >= priorFailedDone);
     if (isRerun) {
       reruns.push({
         id: suite.id,
@@ -978,7 +1176,11 @@ export function analyzeCheckSuites(suites, earliestRoundAdmittedMs = null) {
       });
     } else {
       initial.push(suite);
-      if (priorDone === undefined || suite.updatedMs < priorDone) earliestCompletedByApp.set(appKey, suite.updatedMs);
+      if (suite.id != null) seenSuiteIds.add(suite.id);
+      if (wfKey !== null) seenWorkflows.add(wfKey);
+      if (NON_SUCCESS_CONCLUSIONS.has(suite.conclusion) && (priorFailedDone === undefined || suite.updatedMs < priorFailedDone)) {
+        failedDoneByApp.set(appKey, suite.updatedMs);
+      }
     }
   }
   if (!initial.length) return { pushAt: new Date(pushMs).toISOString(), firstConclusionMs: null, lastConclusionMs: null, gapToRoundRequestMs: null, reruns };
@@ -1133,7 +1335,8 @@ export function computeReport(observations) {
         const inWaitCalls = [];
         for (const call of session.calls || []) {
           if (!Number.isFinite(call.ts)) continue;
-          if (call.ts <= wStart || call.ts >= wEnd) continue;
+          if (call.ts <= wStart) continue;
+          if (call.ts > wEnd || (call.ts === wEnd && !call.isMidWaitPoll)) continue;
           // Exclude at most one wait-initiating call near wStart (advancing effectiveStart).
           if (!skippedInit && call.isWaitInit && call.ts <= wStart + 15_000) {
             skippedInit = true;
@@ -1299,18 +1502,18 @@ export function computeReport(observations) {
 // ---------------------------------------------------------------- Russian report section (no paths/secrets)
 
 function fmtMinutes(ms) {
-  if (!Number.isFinite(ms)) return "н/д";
+  if (!Number.isFinite(ms)) return "нет данных";
   const min = ms / 60_000;
   if (Math.abs(min) >= 120) return `${(min / 60).toFixed(2)} ч`;
   return `${min.toFixed(1)} мин`;
 }
 
 function fmtPct(ratio) {
-  return Number.isFinite(ratio) ? `${(ratio * 100).toFixed(1)}%` : "н/д";
+  return Number.isFinite(ratio) ? `${(ratio * 100).toFixed(1)}%` : "нет данных";
 }
 
 function fmtTokens(n) {
-  if (!Number.isFinite(n)) return "н/д";
+  if (!Number.isFinite(n)) return "нет данных";
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(3)} млрд`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)} млн`;
   if (n >= 1_000) return `${Math.round(n / 1_000)} тыс.`;
@@ -1357,6 +1560,15 @@ export function renderMeasurementSection(report, { includeComparison = false } =
 }
 
 // ---------------------------------------------------------------- main command
+
+function isInteractiveOwnerSession(parsed, config) {
+  const claudeHeadless = config?.kinds?.claudeHeadlessEntrypoints || [];
+  const codexHeadless = config?.kinds?.codexHeadlessOriginators || [];
+  if (parsed.host === "claude") {
+    return Boolean(parsed.entrypoint) && !claudeHeadless.includes(parsed.entrypoint);
+  }
+  return Boolean(parsed.originator || parsed.source) && !codexHeadless.includes(parsed.originator) && parsed.source !== "exec";
+}
 
 function toSessionObs(id, host, attempt, parsed) {
   return {
@@ -1477,12 +1689,16 @@ export function measure({ env = process.env, product, from, to, repo = null, com
       }
 
       // Gather sessions across all attempts of this issue.
+      const mergedMs = Date.parse(latestPr.mergedAt);
       const candidateIds = new Set(issueCtx ? [...issueCtx.sessionIds] : []);
       const attemptById = new Map(issueCtx ? issueCtx.attemptBySessionId : []);
+      const workerLaunchTimes = [];
       const fallbackWorkerLogs = [];
       if (issueCtx) {
         for (const [wl, attempt] of [...issueCtx.workerLogs.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
           const meta = inspectWorkerLogHead(wl);
+          if (Number.isFinite(meta.launchTs)) workerLaunchTimes.push(meta.launchTs);
+          if (Number.isFinite(meta.firstTs)) workerLaunchTimes.push(meta.firstTs);
           if (meta.threadId) {
             candidateIds.add(meta.threadId);
             if (!attemptById.has(meta.threadId)) attemptById.set(meta.threadId, attempt);
@@ -1516,20 +1732,23 @@ export function measure({ env = process.env, product, from, to, repo = null, com
           sessions.push(toSessionObs(id, host, wl.attempt ?? null, parsed));
         }
       }
-      // Add any raw sessions matched by worktree/task cwd not already covered by id.
+      // Add any pre-merge worker sessions matched by worktree/task cwd (excluding post-merge & interactive owner sessions).
       for (const { entry, parsed } of cwdMatchedByIssue.get(issue) || []) {
         if (coveredIds.has(entry.id)) continue;
+        if (Number.isFinite(parsed.firstTs) && Number.isFinite(mergedMs) && parsed.firstTs > mergedMs) continue;
+        if (isInteractiveOwnerSession(parsed, config)) continue;
         coveredIds.add(entry.id);
         sessions.push(toSessionObs(entry.id, entry.host, attemptById.get(entry.id) ?? null, parsed));
       }
 
+      const dispatchTimes = [...(issueCtx ? issueCtx.dispatchTimes : []), ...workerLaunchTimes].sort((a, b) => a - b);
       sessions.sort((a, b) => a.host.localeCompare(b.host) || a.id.localeCompare(b.id));
       tasks.push({
         issue,
         prNumber: latestPr.number,
         mergedAt: latestPr.mergedAt,
         attempts: issueCtx ? [...issueCtx.attempts].sort((a, b) => a - b) : [],
-        dispatchTimes: issueCtx ? [...issueCtx.dispatchTimes].sort((a, b) => a - b) : [],
+        dispatchTimes,
         collectorStarts: collectorStarts.sort((a, b) => a - b),
         rounds: rounds.sort((a, b) => (a.admittedAt ?? Infinity) - (b.admittedAt ?? Infinity) || a.collectionId.localeCompare(b.collectionId)),
         ciWaits: ciWaits.sort((a, b) => a.start - b.start || a.end - b.end),

@@ -273,7 +273,7 @@ test("MONO-880: measure computes 5 R9 metrics, U1 interval rules, CI readiness, 
       total_count: 4,
       check_suites: [
         { id: 1, app: { slug: "empty-app" }, head_sha: shaA1, status: "queued", conclusion: null, created_at: "2026-12-13T10:06:00Z", updated_at: "2026-12-13T10:06:00Z", latest_check_runs_count: 0, rerequestable: false },
-        { id: 2, app: { slug: "github-actions" }, head_sha: shaA1, status: "completed", conclusion: "success", created_at: "2026-12-13T10:06:05Z", updated_at: "2026-12-13T10:08:00Z", latest_check_runs_count: 3, rerequestable: true },
+        { id: 2, app: { slug: "github-actions" }, head_sha: shaA1, status: "completed", conclusion: "failure", created_at: "2026-12-13T10:06:05Z", updated_at: "2026-12-13T10:08:00Z", latest_check_runs_count: 3, rerequestable: true },
         { id: 3, app: { slug: "other-bot" }, head_sha: shaA1, status: "completed", conclusion: "success", created_at: "2026-12-13T10:06:10Z", updated_at: "2026-12-13T10:09:00Z", latest_check_runs_count: 1, rerequestable: false },
         { id: 4, app: { slug: "github-actions" }, head_sha: shaA1, status: "completed", conclusion: "success", created_at: "2026-12-13T10:15:00Z", updated_at: "2026-12-13T10:18:00Z", latest_check_runs_count: 3, rerequestable: true },
       ],
@@ -501,4 +501,115 @@ test("MONO-880: unit checks for corrupt .zst, Codex token_usage_record dedup, ch
   ], { start: "2026-12-12T00:00:00.000Z", end: "2026-12-19T23:59:59.999Z" });
   assert.equal(rv.repeat, 1);
   assert.equal(rv.distinct, 0);
+});
+
+test("MONO-880: regressions for resumed Codex thread, second Actions workflow, post-merge owner session, mono.launch, Process running wait, and plan integration", (t) => {
+  const root = scratch(t);
+
+  // 1. Resumed Codex worker log on the same thread_id: cumulative 1000 -> 1600 must total 1600, not 2600.
+  const resumedLog = path.join(root, "resumed-worker.jsonl");
+  writeJsonl(resumedLog, [
+    { type: "thread.started", thread_id: "thr-same", timestamp: "2026-12-13T10:00:00.000Z" },
+    { type: "turn.completed", timestamp: "2026-12-13T10:05:00.000Z", usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 50 } },
+    { type: "thread.started", thread_id: "thr-same", timestamp: "2026-12-13T10:10:00.000Z" },
+    { type: "turn.completed", timestamp: "2026-12-13T10:15:00.000Z", usage: { input_tokens: 1600, cached_input_tokens: 1300, output_tokens: 80 } },
+  ]);
+  const resSame = parseRawSessionFiles([resumedLog], "codex", []);
+  assert.equal(resSame.inputTokens, 1600);
+  assert.equal(resSame.cachedTokens, 1300);
+
+  // 2. Second independent GitHub Actions workflow starting after first completes is NOT a rerun (8 min, not 2 min).
+  const twoWorkflows = analyzeCheckSuites([
+    { id: 10, appSlug: "github-actions", status: "completed", conclusion: "success", createdAt: "2026-12-13T10:00:00Z", updatedAt: "2026-12-13T10:02:00Z", latestCheckRunsCount: 3 },
+    { id: 11, appSlug: "github-actions", status: "completed", conclusion: "success", createdAt: "2026-12-13T10:03:00Z", updatedAt: "2026-12-13T10:08:00Z", latestCheckRunsCount: 1 },
+  ]);
+  assert.equal(twoWorkflows.firstConclusionMs, 2 * 60_000);
+  assert.equal(twoWorkflows.lastConclusionMs, 8 * 60_000);
+  assert.equal(twoWorkflows.reruns.length, 0);
+
+  // 3, 4, 5 & 6 end-to-end: mono.launch (10:00 -> 10:20 = 20m), post-merge owner session excluded (100 not 1000),
+  // Codex `Process running` keeps draft-exit wait open across 2m CI polls, and `plan` embeds the measurement section.
+  const repo = makePackRepo(path.join(root, "pack-repo"));
+  const home = path.join(root, "home");
+  const stateRoot = path.join(home, ".mono-agent-workflow");
+  const orchProduct = path.join(stateRoot, "orchestrator", "mono-agent-workflow");
+  const dataRoot = path.join(root, "data");
+  const worktree = path.join(root, "wt", ".worktrees", "MONO-20");
+  const sha = "a".repeat(40);
+  const workerSid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const ownerSid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+  writeJson(path.join(orchProduct, "dispatch", "MONO-20-a1", "pins.json"), {
+    shipRepo: "example/mono", branch: "mono/mono-20", worktree, thread_id: workerSid,
+  });
+  // Worker log has mono.launch at 10:00:00Z while raw session starts at 10:01:00Z; merge at 10:20:00Z => 20m.
+  writeJsonl(path.join(orchProduct, "logs", "MONO-20-mono-deliver-a1.jsonl"), [
+    { type: "mono.launch", timestamp: "2026-12-13T10:00:00.000Z", issue: "MONO-20", attempt: 1 },
+    { type: "thread.started", thread_id: workerSid, timestamp: "2026-12-13T10:00:05.000Z" },
+  ]);
+  // Worker raw Codex session: total 100 tokens, starts at 10:01, calls `ship-pr.mjs ready` at 10:10 -> `Process running`,
+  // polls CI at 10:12 (30 tokens) and `write_stdin` finishes at 10:14 (20 tokens), final result at 10:14:10 (10 tokens).
+  writeJsonl(path.join(home, ".codex", "sessions", `rollout-2026-12-13T10-01-00-${workerSid}.jsonl`), [
+    { type: "session_meta", timestamp: "2026-12-13T10:01:00.000Z", payload: { id: workerSid, cwd: worktree, originator: "codex_exec", source: "exec" } },
+    { id: "r1", type: "event_msg", timestamp: "2026-12-13T10:10:00.000Z", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 40, cached_input_tokens: 30, output_tokens: 5 }, last_token_usage: { input_tokens: 40, cached_input_tokens: 30, output_tokens: 5 } } } },
+    { type: "response_item", timestamp: "2026-12-13T10:10:00.000Z", payload: { type: "function_call", name: "exec_command", call_id: "c1", arguments: JSON.stringify({ cmd: "node scripts/ship-pr.mjs ready --pr 20" }) } },
+    { type: "response_item", timestamp: "2026-12-13T10:10:10.000Z", payload: { type: "function_call_output", call_id: "c1", output: "Wall time: 10s\nProcess running with session ID 777\nwaiting..." } },
+    { id: "r2", type: "event_msg", timestamp: "2026-12-13T10:12:00.000Z", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 70, cached_input_tokens: 55, output_tokens: 8 }, last_token_usage: { input_tokens: 30, cached_input_tokens: 25, output_tokens: 3 } } } },
+    { type: "response_item", timestamp: "2026-12-13T10:12:00.000Z", payload: { type: "function_call", name: "exec_command", call_id: "c2", arguments: JSON.stringify({ cmd: "gh pr checks 20" }) } },
+    { type: "response_item", timestamp: "2026-12-13T10:12:02.000Z", payload: { type: "function_call_output", call_id: "c2", output: "validate pending" } },
+    { id: "r3", type: "event_msg", timestamp: "2026-12-13T10:14:00.000Z", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 90, cached_input_tokens: 70, output_tokens: 10 }, last_token_usage: { input_tokens: 20, cached_input_tokens: 15, output_tokens: 2 } } } },
+    { type: "response_item", timestamp: "2026-12-13T10:14:00.000Z", payload: { type: "function_call", name: "write_stdin", call_id: "c3", arguments: JSON.stringify({ session_id: 777, chars: "" }) } },
+    { type: "response_item", timestamp: "2026-12-13T10:14:02.000Z", payload: { type: "function_call_output", call_id: "c3", output: "Process exited with code 0\nready" } },
+    { id: "r4", type: "event_msg", timestamp: "2026-12-13T10:14:10.000Z", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 100, cached_input_tokens: 78, output_tokens: 12 }, last_token_usage: { input_tokens: 10, cached_input_tokens: 8, output_tokens: 2 } } } },
+  ]);
+  // Owner session in the SAME worktree AFTER merge (10:30:00Z, 900 tokens) -> must be EXCLUDED!
+  writeJsonl(path.join(home, ".claude", "projects", "-wt-mono", `${ownerSid}.jsonl`), [
+    { type: "assistant", uuid: "o1", sessionId: ownerSid, cwd: worktree, entrypoint: "cli", timestamp: "2026-12-13T10:30:00.000Z", message: { id: "msg_owner", content: [{ type: "text", text: "post-merge check" }], usage: { input_tokens: 900, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 50 } } },
+  ]);
+
+  const ghBin = makeGhStub(root, {
+    "repos/example/mono/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=1": [
+      { number: 20, title: "Fix (MONO-20)", head: { ref: "mono/mono-20", sha }, base: { ref: "main" }, created_at: "2026-12-13T10:05:00Z", updated_at: "2026-12-13T10:20:00Z", merged_at: "2026-12-13T10:20:00Z" },
+    ],
+    [`repos/example/mono/commits/${sha}/check-suites?per_page=100&page=1`]: { total_count: 0, check_suites: [] },
+  });
+  const env = {
+    PATH: `${ghBin}:${process.env.PATH}`,
+    HOME: home,
+    MONO_WORKFLOW_STATE_ROOT: stateRoot,
+    SESSION_AUDIT_HOME: dataRoot,
+    SESSION_AUDIT_REPO: repo,
+  };
+
+  const measured = runCli(env, ["measure", "--product", "Mono", "--from", "2026-12-12", "--to", "2026-12-19", "--compare"]);
+  assert.equal(measured.status, 0, measured.stderr);
+  const task = measured.out.report.tasks[0];
+  // Blocker 4: mono.launch at 10:00 -> merge 10:20 = 20m (not 19m from 10:01 raw session)
+  assert.equal(task.launchToMergeMs, 20 * 60_000);
+  // Blocker 3: owner post-merge session (900 tokens) excluded -> total 100 (not 1000)
+  assert.equal(task.inputTokens, 100);
+  // Blocker 5: Process running kept draft-exit wait [10:10:00, 10:14:02] open -> 30 + 20 = 50 wait tokens, 1 violated wait (gaps 2m, 2m)
+  assert.equal(task.waitInputTokens, 50);
+  assert.equal(measured.out.report.executors.codex.waitsTotal, 1);
+  assert.equal(measured.out.report.executors.codex.waitsViolated, 1);
+  assert.deepEqual(measured.out.report.executors.codex.callGapsMs.min, 2 * 60_000);
+
+  // Blocker 6: standard `plan` automatically loads saved measurements for the pass window and embeds them (passing guardText!).
+  const callerSession = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  fs.writeFileSync(path.join(orchProduct, "ledger.md"), "- 2026-12-13T10:00:00Z MONO-20 DISPATCHED\n");
+  writeJson(path.join(dataRoot, "config.json"), { reportTeam: "MONO", triageTeam: "MONO" });
+  const collected = runCli(env, ["collect", "--session", callerSession, "--now", "2026-12-19T12:00:00.000Z"]);
+  assert.equal(collected.status, 0, collected.stderr);
+  assert.ok(collected.out.passUuid, `expected passUuid, got: ${collected.stdout}`);
+  const passDir = path.join(dataRoot, "runs", collected.out.passUuid);
+  writeJson(path.join(passDir, "signals.json"), { order: [], signals: [] });
+  writeJson(path.join(passDir, "findings.json"), { findings: [] });
+  writeJson(path.join(passDir, "selection.json"), { triage: [], queued: [], rows: [], carried: [] });
+  const planned = runCli(env, ["plan", "--session", callerSession]);
+  assert.equal(planned.status, 0, planned.stderr);
+  const planDoc = JSON.parse(fs.readFileSync(planned.out.plan, "utf8"));
+  const reportOp = planDoc.ops.find((op) => op.key === "report");
+  assert.ok(reportOp, "report op must exist in plan");
+  assert.match(reportOp.body, /## Замер доставки: Mono/);
+  assert.match(reportOp.body, /Сверка с разбором 01–14\.12\.2026/);
 });
