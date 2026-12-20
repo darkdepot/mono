@@ -27,6 +27,8 @@
 node <корень>/scripts/idea-gate.mjs check --mode fresh --dump <папка>/linear --config <конфиг>
 ```
 
+Если Linear заменил в `description` номер соседнего проекта карточкой, добавь к команде `--reference-read <папка>/<номер>.json` с его полным ответом `get_project` (как на шаге 4 записи Idea).
+
 Решает код строки `idea-gate: <pass|fail>: <код>`, не exit. `pass`: дальше;
 `stale` печатается как `fail`: дальше, в журнал «описание менялось после утверждения»;
 `legacy-migrate`: дальше, «Зачем» из описания, в журнал «до записи Idea»;

@@ -41,6 +41,8 @@ Spec или задача, созданные во время Idea без явн�
 ## discovery
 
 Идея: `node <корень>/scripts/idea-gate.mjs check --mode fresh --dump <папка> --config <путь>`
+(если Linear заменил в `description` номер соседнего проекта карточкой, передай его полный
+ответ `get_project` через `--reference-read <папка>/<номер>.json`, как на шаге 4 записи Idea)
 допускает `pass`, `stale`, `legacy-migrate`. Ведёт владелец: stale или legacy едет
 показанной идеей в Handoff и старт (найденные Research неизвестные сохраняются).
 Делегированный stale или legacy останавливает самостоятельные Research и работу до

@@ -415,3 +415,106 @@ test('inline code followed by a prose hyphen does not create list indentation', 
   options.project.body = body; options.records.comments = [record(body)];
   expectCode(options, 'pass');
 });
+
+test('MONO-983: fresh accepts verified neighboring and self project cards while preserving fingerprint', () => {
+  const related = { id: 'P-TEST-17', uuid: otherId, url: 'https://linear.app/monotest/project/source-abcdef123456' };
+  const second = { id: 'P-TEST-23', uuid: '22222222-2222-2222-2222-222222222222', url: related.url + '-second' };
+  const selfKey = 'P-MONO-270', selfUrl = 'https://linear.app/monotest/project/target-123456abcdef';
+  const card = (u, l, h) => `<project id="${u}" label="${l}" href="${h}" />`;
+  const paired = (u, l, h) => `<project id="${u}" href="${h}">${l}</project>`;
+  const relatedCard = card(otherId, 'Соседний `проект` _A_ | B', related.url);
+  const relatedPaired = paired(otherId, 'Соседний проект', related.url);
+  const secondCard = card(second.uuid, 'Второй проект', second.url);
+  const selfCard = card(projectId, 'Текущий проект', selfUrl);
+  const selfNoHref = `<project id="${projectId}" />`;
+  const snapshot = [
+    '## Что', '', `Дополнить P-TEST-17 и _P-TEST-23_:\n* связать с P-TEST-17\n* обновить ${selfKey}`,
+    '', '## Зачем', '', `См. ${selfKey} и P-TEST-17.`,
+    '', '## Образ результата', '', 'Результат по P-TEST-17.',
+    '', '## Неизвестные', '', '1. Важный вопрос', '',
+  ].join('\n');
+  const live = [
+    '## Что', '', `Дополнить ${relatedCard} и _${secondCard}_:\n\n* связать с ${relatedPaired}\n* обновить ${selfCard}`,
+    '', '## Зачем', '', `См. ${selfNoHref} и ${relatedCard}.`,
+    '', '## Образ результата', '', `Результат по ${relatedCard}.`, '',
+  ].join('\n');
+  const options = { ...input(), mode: 'fresh',
+    project: { ...input().project, key: selfKey, url: selfUrl, body: live },
+    records: { complete: true, comments: [record(snapshot)] } };
+  expectCode(options, 'stale');
+  const passed = expectCode({ ...options, references: [related, second] }, 'pass');
+  assert.equal(passed.fingerprint, ideaFingerprint(snapshot));
+  assert.deepEqual(passed, checkIdea({ ...options, mode: 'approved' }));
+
+  // Historical card already in snapshot tolerates project rename only when proved by reference read.
+  const historicSnap = idea(`См. ${card(otherId, 'Старое имя', related.url)}.`);
+  const historicLive = idea(`См. ${card(otherId, 'Новое имя', related.url)}.`);
+  const historic = { ...input(), mode: 'fresh',
+    project: { ...input().project, body: historicLive },
+    records: { complete: true, comments: [record(historicSnap)] } };
+  expectCode(historic, 'stale');
+  expectCode({ ...historic, references: [related] }, 'pass');
+});
+
+test('MONO-983: fresh rejects unverified, forged, boundary-violating, multiline and code-embedded cards', () => {
+  const related = { id: 'P-TEST-17', uuid: otherId, url: 'https://linear.app/monotest/project/source-abcdef123456' };
+  const second = { id: 'P-TEST-23', uuid: '22222222-2222-2222-2222-222222222222', url: related.url + '-second' };
+  const selfKey = 'P-MONO-270', selfUrl = 'https://linear.app/monotest/project/target-123456abcdef';
+  const relatedCard = `<project id="${otherId}" label="Соседний проект" href="${related.url}" />`;
+  const secondCard = `<project id="${second.uuid}" label="Второй" href="${second.url}" />`;
+  const cases = [
+    ['unverified neighbor named like key', 'См. P-TEST-17.', `См. <project id="${otherId}" label="P-TEST-17" href="${related.url}" />.`, []],
+    ['swapped neighbor UUID', 'См. P-TEST-17.', `См. <project id="${second.uuid}" label="Соседний проект" href="${related.url}" />.`, [related]],
+    ['wrong neighbor URL', 'См. P-TEST-17.', `См. <project id="${otherId}" label="Соседний проект" href="${second.url}" />.`, [related]],
+    ['neighbor card without href', 'См. P-TEST-17.', `См. <project id="${otherId}" label="Соседний проект" />.`, [related]],
+    ['duplicate id attribute', 'См. P-TEST-17.', `См. <project id="${otherId}" id="${second.uuid}" href="${related.url}" />.`, [related]],
+    ['unknown attribute', 'См. P-TEST-17.', `См. <project id="${otherId}" href="${related.url}" data-x="1" />.`, [related]],
+    ['swapped proven pair', 'P-TEST-17 и P-TEST-23', `${secondCard} и ${relatedCard}`, [related, second]],
+    ['suffix on neighbor card', 'P-TEST-170', `${relatedCard}0`, [related]],
+    ['prefix on neighbor card', 'XP-TEST-17', `X${relatedCard}`, [related]],
+    ['suffix on self card', 'P-MONO-2700', `<project id="${projectId}" />0`, []],
+    ['self card with wrong href', selfKey, `<project id="${projectId}" href="${related.url}" />`, []],
+    ['self card with blank href', selfKey, `<project id="${projectId}" href=" " />`, []],
+    ['card inside inline code', '`P-TEST-17`', `\`${relatedCard}\``, [related]],
+    ['card inside fenced code', '```text\nP-TEST-17\n```', `\`\`\`text\n${relatedCard}\n\`\`\``, [related]],
+    ['escaped card tag', '\\P-TEST-17', `\\${relatedCard}`, [related]],
+    ['multiline attribute card', 'P-TEST-17', `<project id="${otherId}"\nhref="${related.url}" />`, [related]],
+    ['multiline paired card', 'P-TEST-17', `<project id="${otherId}" href="${related.url}">Имя\nстрока</project>`, [related]],
+    ['adjacent cards without separator', 'P-TEST-17P-TEST-23', `${relatedCard}${secondCard}`, [related, second]],
+  ];
+  for (const [name, snapWhat, liveWhat, references] of cases) {
+    const snapshot = idea(snapWhat), live = idea(liveWhat);
+    const options = { ...input(), mode: 'fresh',
+      project: { ...input().project, key: selfKey, url: selfUrl, body: live },
+      records: { complete: true, comments: [record(snapshot)] },
+      references };
+    assert.equal(checkIdea(options).code, 'stale', name);
+  }
+  // Self card with href when project.url is absent or blank must fail closed.
+  for (const badUrl of [undefined, '', ' ']) {
+    const snapshot = idea(selfKey), live = idea(`<project id="${projectId}" href="${selfUrl}" />`);
+    const options = { ...input(), mode: 'fresh',
+      project: { ...input().project, key: selfKey, ...(badUrl === undefined ? {} : { url: badUrl }), body: live },
+      records: { complete: true, comments: [record(snapshot)] } };
+    expectCode(options, 'stale');
+  }
+  // Malformed or colliding references fail closed with reference-read-failed.
+  for (const badRefs of [
+    'not-an-array',
+    [null],
+    [{ ...related, uuid: projectId }],
+    [{ ...related, uuid: 'not-a-uuid' }],
+    [{ ...related, id: 'BAD' }],
+    [{ ...related, url: 'https://example.com/project/x' }],
+    [{ ...related, id: selfKey }],
+    [{ ...related, url: selfUrl }],
+    [related, related],
+    [related, { ...second, id: related.id }],
+    [related, { ...second, url: related.url }],
+  ]) {
+    const options = { ...input(), mode: 'fresh',
+      project: { ...input().project, key: selfKey, url: selfUrl },
+      references: badRefs };
+    expectCode(options, 'reference-read-failed');
+  }
+});
