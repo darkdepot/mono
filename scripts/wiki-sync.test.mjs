@@ -925,6 +925,7 @@ function world({ pages = {}, branch = "main", text = functionText, collection = 
   const w = {
     log: [],
     queue: [],
+    onGate: null,
     held: false,
     branch,
     // The repository: path -> text. The page list follows the pages unless a test sets it.
@@ -951,7 +952,7 @@ function world({ pages = {}, branch = "main", text = functionText, collection = 
     serial: 0,
   };
   const col = () => w.collections[0];
-  const gate = (run, label) => (w.held ? new Promise((release) => { w.queue.push({ run, label, release }); }) : Promise.resolve());
+  const gate = (run, label) => (w.held ? new Promise((release) => { w.queue.push({ run, label, release }); w.onGate?.(); }) : Promise.resolve());
   const variableOf = (name) => col().variables.find((variable) => `$control__${variable.id}` === name);
   const bodyId = () => col().variables.find((variable) => variable.type === "richtext").id;
   const slugId = () => col().variables.find((variable) => variable.type === "slug").id;
@@ -2015,14 +2016,23 @@ test("a test argument next to the real Framer API stops a run before the first c
 async function drive(w, running, pick, eachStep = () => {}) {
   let open = running.length;
   const reports = [];
-  running.forEach((run, at) => run.then((report) => { reports[at] = report; open--; }));
-  for (let idle = 0; open > 0;) {
-    await tick();
-    if (w.queue.length === 0) { assert.ok(++idle < 1000, "the runs wait for nothing"); continue; }
-    idle = 0;
-    w.queue.splice(pick(w.queue), 1)[0].release();
-    await tick();
-    eachStep();
+  let wake = null;
+  const ping = () => { if (wake) { const go = wake; wake = null; go(); } };
+  w.onGate = ping;
+  running.forEach((run, at) => run.then((report) => { reports[at] = report; open--; ping(); }));
+  try {
+    while (open > 0) {
+      await tick();
+      if (new Set(w.queue.map((held) => held.run)).size < open) {
+        await new Promise((resolve) => { wake = resolve; });
+        continue;
+      }
+      w.queue.splice(pick(w.queue), 1)[0].release();
+      await tick();
+      eachStep();
+    }
+  } finally {
+    w.onGate = null;
   }
   return reports;
 }
