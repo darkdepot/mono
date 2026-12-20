@@ -51,3 +51,53 @@ syncBuiltinESMExports();
 `);
   return stub;
 }
+
+function utcPsStart(date = new Date(Date.now() - 60_000)) {
+  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const pad = value => String(value).padStart(2, '0');
+  return `${days[date.getUTCDay()]} ${months[date.getUTCMonth()]} ${String(date.getUTCDate()).padStart(2, ' ')} ` +
+    `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())} ${date.getUTCFullYear()}`;
+}
+
+// Simulate a signed Linear Coding Worker launching an Antigravity (antigravity/agy) session.
+export function agyWorkerProcessStub(home, {
+  comm = '/Users/operator/.linear/local-coding-worker/agent-packages/fixture/release/antigravity',
+  parentComm = '/bin/sh',
+  lstart = utcPsStart(),
+  unsigned = false,
+  file = 'agy-process.mjs',
+} = {}) {
+  const stub = path.join(home, file);
+  fs.writeFileSync(stub, `
+import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const original = child.execFileSync;
+const spawn = child.spawnSync;
+const comm = ${JSON.stringify(comm)};
+const parentComm = ${JSON.stringify(parentComm)};
+const start = ${JSON.stringify(lstart)};
+const unsigned = ${JSON.stringify(unsigned)};
+child.spawnSync = (bin, args, options) => bin === '/usr/bin/codesign'
+  ? (unsigned ? { status: 1, stderr: 'not signed' } : { status: 0, stderr: child.execFileSync(bin, args, options) })
+  : spawn(bin, args, options);
+child.execFileSync = (bin, ...args) => {
+  if (bin === '/usr/bin/codesign' && args[0].at(-1) === '98765002') {
+    if (unsigned) throw new Error('not signed');
+    return 'Identifier=com.linear.local-coding-worker\\nTeamIdentifier=7VZ2S3V9RV\\nCDHash=' + 'a'.repeat(40);
+  }
+  if (process.env.WB_FIXTURE_RETIRE && bin === 'ps') {
+    if (args[0].includes('lstart=')) return start;
+    if (args[0].includes('pid=,command=')) return process.pid + ' node';
+    return process.pid + ' 1 ' + process.pid + ' S 501 ' + start;
+  }
+  if ((bin === 'ps' || bin === '/bin/ps') && args[0].includes('lstart=') && args[1]?.env?.TZ === 'UTC') return start;
+  if (bin !== '/bin/ps') return original(bin, ...args);
+  if (args[0][1] === '98765001') return '98765002 ' + comm;
+  if (args[0][1] === '98765002') return '1 ' + process.env.HOME + '/Applications/Linear Coding Worker.app.df98a262-6d25-4d06-a84f-a4dac5fd1216.old/Contents/MacOS/linear-local-coding-worker';
+  return '98765001 ' + parentComm;
+};
+syncBuiltinESMExports();
+`);
+  return stub;
+}

@@ -944,17 +944,21 @@ Ship и реализация бриф не ведут.
 где запущена команда; чужие репозитории и коммиты не проверяются. Вне checkout
 черновик с путями даёт `"paths":"unchecked"`. Предупреждения не блокируют запись.
 
-`idea-gate.mjs verify --project UUID --dump DIR --expect COMMENT --config CONFIG`
+`idea-gate.mjs verify --project UUID --dump DIR --expect COMMENT --config CONFIG [--reference-read FILE ...]`
 читает ответы Linear как есть: `project.json`, `comments-1.json`, `comments-2.json`…
 Рядом с каждым ответом сохраните `comments-N.request.json` с фактически переданным
 cursor: `{}` для первой страницы, `{"cursor":"…"}` для следующих. Каждый следующий
 запрос должен продолжать cursor предыдущего ответа; перенумерация файлов не
 заменяет эту цепочку. Нужны все страницы: `hasNextPage`, cursor последнего
 комментария на промежуточных, без cursor на последней. Достаточно полей, которые
-читает скрипт (`uuid`, `createdAt`, `status.name`, `description`; `comments`,
+читает скрипт (`uuid`, `createdAt`, `status.name`, `description`, а при карточке своего
+проекта в описании также `id` и `url`; `comments`,
 `hasNextPage`, `cursor`; у комментария `id`, `createdAt`, `updatedAt`, `body`), их
 значения не меняются. Для `verify` у комментариев без записи утверждения `body` можно
 опустить; `check --dump` требует все тела.
+Если Linear заменил в `description` номер другого проекта карточкой, передайте его полный
+ответ `get_project` через `--reference-read FILE`: `fresh` сверит номер, UUID и ссылку
+карточки без изменения отпечатка.
 UUID берётся из `uuid`, а не из человекочитаемого `id`.
 «Готово» означает `pass` для комментария `--expect`: при сравнении снимаются только
 завершающие переводы строк с обеих сторон, остальной текст совпадает байт в байт.
@@ -983,8 +987,8 @@ JSON с машинным кодом. Скрипт не обращается в L
 проверку записи запущенного помощника и причины отказа.
 
 `scripts/idea-gate.mjs` проверяет запись «да» по снимку без сети.
-`check --mode fresh --dump DIR --config CONFIG` читает сырые ответы Linear в той же
-раскладке и с теми же проверками страниц и курсоров, что `verify`. Язык из конфига:
+`check --mode fresh --dump DIR --config CONFIG [--reference-read FILE ...]` читает сырые ответы Linear в той же
+раскладке и с теми же проверками страниц, курсоров и справочных чтений, что `verify`. Язык из конфига:
 `Russian` → `ru`, `English` → `en`, либо `ideaGate.headings`. Команда сравнивает текущие Что/Зачем/
 Образ результата с записанными Неизвестными; `check --mode approved --snapshot DIR` проверяет целостность
 записи без сравнения текущего тела. Принимается новейшая корректная запись проекта
@@ -1059,6 +1063,8 @@ Known limitation: inline code spanning multiple source lines refuses `unsupporte
 Keep whole PRD and Tech Spec bodies out of Issues. Link them through Project resources and Issue references/snapshots, following [references/linear-links.md](references/linear-links.md) for each entity's format. Use stable requirement and acceptance IDs when required by risk. Handoff slices by independent verifiable goal (never by layer), with one named reason per Issue (`цель`, `shared-base`, `probe`; a mockup package on the polish rules adds the last `доводка` Issue without a size field at creation), with no cap on the count; Issues touching the same surfaces are chained. Mark **AFK** when an agent can execute alone, or **HITL** when a named human action remains. For a bug or performance issue, carry reproduction/baseline and fix-proof expectations, or an explicit reason that the symptom cannot yet be reproduced.
 
 Handoff uses a ceiling of about 1000 counted lines including tests (excluding lockfiles, snapshots, generated and binary files) and assigns each new non-polish Issue a T-shirt size (`XS` ≤ 50, `S` ≤ 200, `M` ≤ 500, `L` ≤ 800, `XL` ≤ 1000) in the package record (`размер:` strictly after `зависит от:`), Issue `Зависимости` (`Размер:`) and Handoff summary; `L` and `XL` are checked for a second goal, and an indivisible goal over 1000 lines stays `XL` with `неделимая:` / `Неделимая:` and its own summary line. Legacy records with `одна`, `too-big` and without size fields remain valid.
+
+One shared module (`scripts/change-size.mjs`) holds the exclusion lists, test-path patterns, T-shirt thresholds, and post-work warning limits (strictly above 1000 lines -> `больше XL`, above 50 files, or above 2 task changes). Dispatch pins `sizeForecast` from the Issue's `Размер:` line (`прогноза нет` for legacy packages, projectless tasks, and unsized polish); `gate.mjs` counts fork-to-head changes with rename detection, records `size` on the receipt, prints forecast/actual/test share and any triggered warning reasons on every review line, and passes the same reasons through `progressStop` without blocking attempts or PRs. At merge, `deploy.mjs` emits `size` and `sizeLine` (`Размер: прогноз M, факт 640 строк (тесты 41%), L`) for the Linear closeout comment; legacy receipts with only `oversized` stay readable.
 
 ### Issue-only work and repair
 

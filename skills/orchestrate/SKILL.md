@@ -121,7 +121,8 @@ Workflow states:
 
 1. `resume`
    - Rebuild state from Linear + ledger + mailbox + workers + sessions before acting (Resume in `references/orchestration.md`).
-     Idea check: `node <pack-root>/scripts/idea-gate.mjs check --mode fresh --dump <dir> --config <config>`.
+     Idea check: `node <pack-root>/scripts/idea-gate.mjs check --mode fresh --dump <dir> --config <config> [--reference-read <dir>/<key>.json ...]`.
+     When Linear turned a neighboring project key in `project.json` `description` into a `<project ... />` card, confirm the target project first, then read each referenced key via `get_project` and pass its unmodified JSON response via `--reference-read`.
    - Find live `codex-cli`/`claude-cli` workers by thread id, not respawn; registry and
      `surfaceRevision` must match. Never rebind another surface revision's thread.
    - Read each live attempt's Issue comments and status back from Linear; the

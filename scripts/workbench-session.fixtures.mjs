@@ -14,7 +14,8 @@ import { guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixtur
 import { collectorLock } from './review-rounds.mjs';
 import { writeWatcherFixture } from './plugin-fixture.mjs';
 import { digest } from './runtime.mjs';
-import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub } from './fixtures/workbench.mjs';
+import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
+import { agyTreeDigest } from './pack-catalog.mjs';
 import { registeredCheckout, registrations, selectProduct } from './workbench-products.mjs';
 import { qaHistory, timeline } from './workbench-log.mjs';
 import { linearScope } from './workbench-linear.mjs';
@@ -2973,4 +2974,334 @@ test('only the parent can return from a physical subdirectory between two automa
   f.action(use('own', linear + 'get_project', { query: project }), record);
   f.finish();
   ok(f.after());
+});
+
+function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, includeAgyInReady = true, outside = false } = {}) {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-agy-wb-')));
+  if (dispatch) guardScratch(home);
+  t.after(async () => {
+    try { if (dispatch) assert.deepEqual(await reapScratch(home), []); }
+    finally { fs.rmSync(home, { recursive: true, force: true }); }
+  });
+  const cwd = path.join(home, outside ? 'registered' : '.linear/local-coding-worker/worktrees/mono');
+  const shared = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const pointer = path.join(shared, 'workbench/ready.json');
+  const root = path.join(path.dirname(shared), 'demo');
+  fs.mkdirSync(root, { recursive: true });
+  const file = write(path.join(cwd, CONFIG_FILE), { projectName: 'demo', linearTeam: 'Cloud House',
+    ...(dispatch && { ideaGate: { since: '2026-10-17' }, orchestration: { transport: 'codex-cli',
+      dispatch: { product: 'demo', evidenceRoot: path.join(home, 'evidence'), openDecisions: 0,
+        verification: { command: 'node', args: ['scripts/verify.mjs'] }, lifecycle_moves: [] } } }),
+    qa: { mode: 'terminal', install: [], start: 'node --version', ready: { command: 'pwd', identity: 'QA copy' },
+      data: { source: 'synthetic', description: 'QA fixture' }, forbiddenActions: ['external writes'] } });
+  const [bound] = registrations(write(registryPath(shared), [{ ...fixtureProduct(cwd, 'demo'), targets }]), 'work');
+  const bundle = buildWorkbenchRoles({ productRoot: cwd, binding: bound, profile: 'claude-depot', hookRoot: path.join(shared, 'hooks'), mode: 'work' });
+  const { version } = bundle;
+  const sha = '1'.repeat(40);
+  const agyPack = path.join(home, '.gemini/config/plugins/mono');
+  fs.cpSync(pack, agyPack, { recursive: true });
+  write(path.join(agyPack, 'plugin.json'), { name: 'mono', version, description: 'Mono', skills: ['./skills'] });
+  const packDigest = agyTreeDigest(agyPack);
+  const metaFile = write(path.join(agyPack, '.mono-agy-install.json'), {
+    source: 'darkdepot/mono', tag: 'v' + version, version, revision: sha, digest: packDigest, installedAt: '2026-12-01T00:00:00.000Z',
+  });
+  fs.utimesSync(metaFile, 1, 1);
+  // Register only claude-depot (plus optional antigravity); never create ~/.claude.
+  const depotDir = path.join(home, '.claude-depot');
+  const source = { source: 'github', repo: 'darkdepot/mono', ref: 'v' + version };
+  write(path.join(depotDir, 'settings.json'), { extraKnownMarketplaces: { 'mono-marketplace': { source } } });
+  write(path.join(depotDir, 'plugins/known_marketplaces.json'), { 'mono-marketplace': { source } });
+  write(path.join(depotDir, 'plugins/installed_plugins.json'), { plugins: { 'mono@mono-marketplace': [
+    { version, gitCommitSha: sha, installPath: depot, scope: 'user' }] } });
+  const codex = path.join(home, '.codex');
+  const packRoots = { 'claude-depot': depot, ...(includeAgyInReady ? { antigravity: agyPack } : {}) };
+  const ready = { productRoot: cwd, mode: 'work', connectors: { 'claude-depot': bundle.connectors },
+    products: [{ binding: bound, profiles: { 'claude-depot': bundle.fingerprint } }],
+    packRoot: depot, packRoots, version };
+  const places = [
+    { place: depotDir, kind: 'claude', actual: version, verified: true, folders: [depot] },
+    { place: codex, kind: 'codex', actual: version, verified: true, folders: [codex] },
+  ];
+  const baseline = path.join(shared, 'landing/install/v' + version);
+  write(baseline + '.json', { version, sha });
+  write(baseline + '.progress.json', { outcome: 'installed', places,
+    workbench: { active: ready, codex, release: { tree, algorithm: 'sha1' } } });
+  write(pointer, JSON.stringify(ready, null, 2) + '\n');
+  fs.utimesSync(pointer, 1, 1);
+  const stub = agyWorkerProcessStub(home, { comm, parentComm, unsigned });
+  const watchdog = dispatch && write(path.join(home, 'collector-watch.cjs'),
+    "if (process.argv.includes('--foreground')) " + ownerWatchdog());
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !key.startsWith('GIT_') && !key.startsWith('CLAUDE_') && !key.startsWith('ANTIGRAVITY_')));
+  const env = { ...clean, HOME: home, ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: session,
+    NODE_OPTIONS: '--import=' + pathToFileURL(stub).href };
+  if (watchdog) env.NODE_OPTIONS += ' --require=' + JSON.stringify(watchdog);
+  const run = (args, input) => spawnSync(process.execPath, args,
+    { cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 30000 });
+  return { home, cwd, root, shared, file, binding: bound, agyPack, metaFile, pointer, ready, env, run, version, sha };
+}
+
+test('Antigravity Workbench session passes host, workbench-install, product, dispatch, spawn, resume, retire and QA checks without ~/.claude', async t => {
+  for (const comm of [
+    '/Users/operator/.linear/local-coding-worker/agent-packages/fixture/release/antigravity',
+    '/Users/operator/.local/bin/agy',
+  ]) {
+    const f = agyFixture(t, { comm, parentComm: comm, dispatch: true });
+    assert.equal(fs.existsSync(path.join(f.home, '.claude')), false);
+    const agyWb = path.join(f.agyPack, 'scripts/workbench.mjs');
+    const agyInstall = path.join(f.agyPack, 'scripts/workbench-install.mjs');
+    assert.equal(f.run([agyWb, 'host']).stdout.trim(), 'workbench');
+    assert.equal(f.run([agyInstall]).stdout.trim(), f.agyPack);
+    const prod = ok(f.run([agyWb, 'product']));
+    assert.equal(prod.product, 'demo');
+    assert.equal(prod.config, f.file);
+    assert.equal(prod.root, f.root);
+    assert.equal(prod.teamKey, 'Q');
+    assert.equal(prod.mode, 'work');
+    const head = '1'.repeat(40);
+    const state = { workbench: prod.workbench, tasks: { [task.id]: { issueId: issue, project, head } },
+      projects: { [project]: { issues: [{ issue: task.id, head }] } } };
+    const command = (name, ...args) => f.run([path.join(f.agyPack, 'scripts/orchestrator', name + '.mjs'), ...args]);
+    assert.equal(ok(command('qa', 'state-write', '--root', f.root,
+      '--file', write(path.join(f.home, 'state.json'), state), '--expect', '0')).revision, 1);
+    const snapshot = path.join(f.home, 'snapshot');
+    const body = '# Fixture\n# Что сделать\nLaunch fixture.\n# Как проверить\nFixture only.\n# Ключевые контракты\nNo live model.\n# Готовность агента\nHITL\nРиск: standard\n';
+    write(path.join(snapshot, 'issue-Q-1.md'), body);
+    for (const name of ['project-brief.md', 'prd.md', 'tech-spec.md']) write(path.join(snapshot, name), 'Fixture');
+    ideaDispatchFixture(snapshot, task.id, input => {
+      input.project.id = input.context.projectId = project;
+      input.context.issueId = issue;
+      input.records.comments[0].body = input.records.comments[0].body.replace(ideaProjectId, project);
+    });
+    const bin = path.join(f.home, 'bin');
+    const makeBin = (name, script) => fs.chmodSync(write(path.join(bin, name), '#!/bin/bash\n' + script + '\n'), 0o700);
+    const git = (...args) => {
+      const result = spawnSync('git', args, { cwd: f.cwd, env: fixtureGitEnv, encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+    };
+    git('config', 'user.name', 'Fixture');
+    git('config', 'user.email', 'test@example.invalid');
+    git('add', CONFIG_FILE);
+    git('commit', '-qm', 'Fixture');
+    git('branch', '-M', 'main');
+    makeBin('git', 'for arg do case "$arg" in fetch) exec /usr/bin/git fetch . +refs/heads/main:refs/remotes/origin/main;; ls-remote) exit 0;; esac; done\nexec /usr/bin/git "$@"');
+    const lock = collectorLock(f.root, task.id, 1);
+    fs.chmodSync(write(path.join(bin, 'ps'), '#!' + process.execPath + '\n' + `
+const fs = require('node:fs');
+const lock = ${JSON.stringify(lock)};
+if (!process.argv.includes('-axo')) console.log('fixture-start');
+else {
+  const pids = new Set([process.ppid]);
+  if (fs.existsSync(lock)) {
+    const { pid } = JSON.parse(fs.readFileSync(lock));
+    try { process.kill(pid, 0); pids.add(pid); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+  }
+  for (const pid of pids) console.log(pid + ' 1 ' + pid + ' S ' + process.getuid() + ' fixture-start');
+}
+`), 0o700);
+    makeBin('codex', 'echo \'{"type":"thread.started","thread_id":"fixture-thread"}\'');
+    Object.assign(f.env, { PATH: bin + path.delimiter + f.env.PATH, GIT_ALLOW_PROTOCOL: 'file',
+      MONO_CODEX_PROBE_BIN: path.join(import.meta.dirname, 'test-fixtures/fake-codex-linear.mjs'),
+      MONO_LOGIN_PROBE_BIN: path.join(import.meta.dirname, 'test-fixtures/fake-login-probe.mjs') });
+    writeWatcherFixture(f.root, f.env);
+    write(path.join(f.root, 'control.json'), { state: 'active' });
+    write(path.join(f.root, 'workers.json'), {});
+    const extras = path.join(f.home, 'tmp');
+    fs.mkdirSync(extras);
+    try {
+      const launched = ok(command('dispatch', '--issue', task.id, '--config', f.file, '--root', f.root, '--snapshot', snapshot,
+        '--worker-writable-roots', write(path.join(f.home, 'extras.json'), [extras]), '--skills-root', f.agyPack));
+      assert.equal(launched.attempt, 1);
+      const pins = JSON.parse(fs.readFileSync(launched.pins.file, 'utf8'));
+      assert.equal(pins.workbench.client, 'antigravity');
+      assert.equal(pins.workbench.session, session);
+      assert.deepEqual(pins.workbench.binding, prod.workbench);
+      assert.equal(pins.workbench.target.issue, task.id);
+      assert.equal(pins.workbench.target.issueId, issue);
+      const resumeRequest = write(path.join(f.home, 'resume.json'), { root: f.root, issue: task.id,
+        resumeFile: write(path.join(f.home, 'resume.md'), 'Fixture resume') });
+      const continued = ok(command('resume', '--request', resumeRequest));
+      assert.equal(continued.collector.pid, launched.collector.pid);
+      const retired = command('retire', '--root', f.root, '--issue', task.id, '--attempt', '1', '--mode', 'retry', '--inner');
+      assert.equal(retired.status, 0, retired.stderr + retired.stdout);
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, 'workers.json'), 'utf8')), {});
+    } finally {
+      if (fs.existsSync(lock)) {
+        const stopped = ok(command('collector', 'stop', '--issue', task.id, '--attempt', '1', '--root', f.root));
+        assert.equal(stopped.status, 'stopping');
+        const until = Date.now() + 5000;
+        while (Date.now() < until) {
+          try { process.kill(stopped.pid, 0); }
+          catch (error) { if (error.code === 'ESRCH') break; throw error; }
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      }
+    }
+    assert.equal(fs.existsSync(path.join(f.home, '.claude')), false, 'Antigravity checks must never touch ~/.claude');
+  }
+});
+
+test('Antigravity Workbench fails closed on missing/tampered evidence, enforces targets, refuses Claude-only commands, and leaves Claude+agy child on Claude path', t => {
+  const f = agyFixture(t, { targets: { projectIds: [project], standaloneIssueIds: [issue, other], initiativeIds: [] } });
+  const agyWb = path.join(f.agyPack, 'scripts/workbench.mjs');
+  const agyInstall = path.join(f.agyPack, 'scripts/workbench-install.mjs');
+  const agyDispatch = path.join(f.agyPack, 'scripts/orchestrator/dispatch.mjs');
+  const agySpawn = path.join(f.agyPack, 'scripts/orchestrator/spawn.mjs');
+  const agyQa = path.join(f.agyPack, 'scripts/orchestrator/qa.mjs');
+  const snapshot = path.join(f.home, 'snapshot');
+  write(path.join(snapshot, 'approval.md'), 'approved');
+  write(path.join(snapshot, 'issue-Q-1.md'), 'Synthetic assignment');
+  write(path.join(snapshot, 'issue-context.json'), { issueId: issue, issueKey: task.id, projectId: project });
+
+  // Baseline passes.
+  assert.equal(f.run([agyInstall]).stdout.trim(), f.agyPack);
+  assert.equal(ok(f.run([agyWb, 'product'])).product, 'demo');
+
+  // Shared-team targets enforcement: foreign projectId in snapshot, wrong issueKey, or mismatched --target fails closed.
+  write(path.join(snapshot, 'issue-context.json'), { issueId: issue, issueKey: task.id, projectId: other });
+  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', snapshot]), /targets/, 1);
+  write(path.join(snapshot, 'issue-context.json'), { issueId: other, issueKey: 'Q-2', projectId: project });
+  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', snapshot]), /снимок не совпадает с задачей Q-1/, 1);
+  write(path.join(snapshot, 'issue-context.json'), { issueId: issue, issueKey: task.id, projectId: project });
+  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', snapshot,
+    '--target', JSON.stringify({ issue: task.id, issueId: other, projectId: project })]), /снимок не совпадает/, 1);
+
+  // Issue-only Antigravity dispatch without --target must refuse --owner-comments from another issue (Q-2),
+  // missing issueKey, or comments pointing to another issue, even when Q-2's UUID is in standaloneIssueIds.
+  const laneSnap = path.join(f.home, 'lane-snapshot');
+  const laneBody = 'Synthetic standalone assignment';
+  const laneDigest = createHash('sha256').update(laneBody).digest('hex');
+  write(path.join(laneSnap, 'approval.md'), 'approved');
+  write(path.join(laneSnap, 'issue-Q-1.md'), laneBody);
+  write(path.join(laneSnap, 'issue-only.json'), {
+    marker: 'mono-issue-approval', label: 'issue-only', fingerprint: laneDigest,
+    config: 'enabled=true', ownerApproval: { id: 'c2', body: 'Старт: сейчас' },
+    seam: { package_kind: 'issue-only', lifecycle_state_entity: 'issue', behavioral_oracle: 'fixture',
+      risk_class: 'standard', approval_status: 'approved-fresh' },
+  });
+  const foreignCommentsKey = write(path.join(f.home, 'q2-comments-key.json'), {
+    issueId: other, issueKey: 'Q-2', comments: [{ id: 'c2', body: 'Старт: сейчас ' + laneDigest }],
+  });
+  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
+    '--owner-comments', foreignCommentsKey]), /снимок не совпадает с задачей Q-1/, 1);
+  const foreignCommentsNoKey = write(path.join(f.home, 'q2-comments-nokey.json'), {
+    issueId: other, comments: [{ id: 'c2', body: 'Старт: сейчас ' + laneDigest }],
+  });
+  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
+    '--owner-comments', foreignCommentsNoKey]), /снимок не совпадает с задачей Q-1/, 1);
+  const foreignCommentsUrl = write(path.join(f.home, 'q2-comments-url.json'), {
+    issueId: issue, issueKey: task.id,
+    comments: [{ id: 'c2', url: 'https://linear.app/sample/issue/Q-2#comment-c2', body: 'Старт: сейчас ' + laneDigest }],
+  });
+  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
+    '--owner-comments', foreignCommentsUrl]), /комментарии не принадлежат задаче Q-1/, 1);
+  const foreignCommentsField = write(path.join(f.home, 'q2-comments-field.json'), {
+    issueId: issue, issueKey: task.id,
+    comments: [{ id: 'c2', issueKey: 'Q-2', body: 'Старт: сейчас ' + laneDigest }],
+  });
+  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
+    '--owner-comments', foreignCommentsField]), /комментарии не принадлежат задаче Q-1/, 1);
+  const matchingComments = write(path.join(f.home, 'q1-comments.json'), {
+    issueId: issue, issueKey: task.id,
+    comments: [{ id: 'c2', url: 'https://linear.app/sample/issue/Q-1#comment-c2', body: 'Старт: сейчас ' + laneDigest }],
+  });
+  // Matching Q-1 --owner-comments passes workbench checkSnapshot and proceeds to downstream dispatch validation.
+  const matchingLane = f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
+    '--owner-comments', matchingComments]);
+  assert.equal(matchingLane.status, 1);
+  assert.doesNotMatch(matchingLane.stderr, /Workbench, dispatch/);
+
+  // Saved spawn.json retry of an issue-only Antigravity attempt also refuses Q-2's --owner-comments.
+  const prod = ok(f.run([agyWb, 'product']));
+  const attemptDir = path.join(f.root, 'dispatch/Q-1-a1');
+  const attemptSnap = path.join(attemptDir, 'snapshot');
+  write(path.join(attemptSnap, 'issue-Q-1.md'), laneBody);
+  const dispatchFile = write(path.join(attemptDir, 'dispatch.md'), 'fixture dispatch');
+  const pinsFile = write(path.join(attemptDir, 'pins.json'), {
+    root: f.root, product: prod.product, shipRepo: 'sample-0/demo',
+    idea: { path: attemptSnap, projectId: null },
+    workbench: {
+      binding: prod.workbench,
+      target: { issue: task.id, issueId: issue, projectId: null },
+      description: digest(laneBody),
+      body: digest(laneBody),
+      client: 'antigravity',
+      session,
+    },
+  });
+  const spawnFile = write(path.join(attemptDir, 'spawn.json'), {
+    root: f.root, issue: task.id, attempt: 1, config: f.file, product_name: prod.product,
+    worktree: path.join(f.cwd, '.worktrees', task.id), dispatchFile,
+    workbenchDispatch: digest('fixture dispatch'),
+    pins: { file: pinsFile, digest: createHash('sha256').update(fs.readFileSync(pinsFile)).digest('hex') },
+  });
+  refused(f.run([agySpawn, '--request', spawnFile, '--owner-comments', foreignCommentsKey]), /снимок не совпадает с поручением/, 1);
+  refused(f.run([agySpawn, '--request', spawnFile, '--owner-comments', foreignCommentsUrl]), /комментарии не принадлежат задаче Q-1/, 1);
+
+  // Claude-only commands fail closed cleanly in Antigravity Workbench.
+  refused(f.run([agyWb, 'product', '--probe']), /только для Claude/, 1);
+  refused(f.run([agyWb, 'before', '--role', 'handoff', '--target', JSON.stringify({ project: record.id, projectId: project })]), /Claude Workbench/, 1);
+  refused(f.run([agyWb, 'after', '--agent', 'a1', '--name', 'x', '--session', session, '--read', 'r',
+    '--target', JSON.stringify({ project: record.id, projectId: project })]), /Claude Workbench/, 1);
+  refused(f.run([agyQa, 'launch-claude', '--root', f.root, '--config', f.file, '--issue', task.id, '--head', '1'.repeat(40)]), /помощника QA Claude/, 1);
+
+  // Running workbench.mjs from a non-Antigravity pack fails closed.
+  refused(f.run([path.join(depot, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
+
+  // Missing or invalid ANTIGRAVITY_CONVERSATION_ID fails closed.
+  const savedCid = f.env.ANTIGRAVITY_CONVERSATION_ID;
+  delete f.env.ANTIGRAVITY_CONVERSATION_ID;
+  refused(f.run([agyInstall]), /ANTIGRAVITY_CONVERSATION_ID/, 1);
+  refused(f.run([agyWb, 'product']), /ANTIGRAVITY_CONVERSATION_ID/, 1);
+  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', snapshot]), /ANTIGRAVITY_CONVERSATION_ID/, 1);
+  f.env.ANTIGRAVITY_CONVERSATION_ID = '../bad';
+  refused(f.run([agyWb, 'product']), /ANTIGRAVITY_CONVERSATION_ID/, 1);
+  f.env.ANTIGRAVITY_CONVERSATION_ID = savedCid;
+  refused(f.run([agyWb, 'product', '--session', other]), /другая сессия Workbench/, 1);
+
+  // Missing .mono-agy-install.json fails closed across workbench-install, product and dispatch.
+  const savedMeta = fs.readFileSync(f.metaFile, 'utf8');
+  fs.unlinkSync(f.metaFile);
+  refused(f.run([agyInstall]), /метаданных установки Antigravity/, 1);
+  refused(f.run([agyWb, 'product']), /метаданных установки Antigravity/, 1);
+  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', snapshot]), /метаданных установки Antigravity/, 1);
+
+  // Tampered metadata revision fails closed.
+  write(f.metaFile, { ...JSON.parse(savedMeta), revision: '2'.repeat(40) });
+  fs.utimesSync(f.metaFile, 1, 1);
+  refused(f.run([agyInstall]), /версия или коммит Antigravity/, 1);
+  refused(f.run([agyWb, 'product']), /версия или коммит Antigravity/, 1);
+
+  // Metadata modified after session start fails closed for workbench.mjs product.
+  write(f.metaFile, savedMeta);
+  const future = new Date(Date.now() + 60_000);
+  fs.utimesSync(f.metaFile, future, future);
+  refused(f.run([agyWb, 'product']), /обновлены после старта сессии/, 1);
+  fs.utimesSync(f.metaFile, 1, 1);
+
+  // File edited in installed Antigravity pack after installation fails closed.
+  const versionFile = path.join(f.agyPack, 'VERSION');
+  const savedVersion = fs.readFileSync(versionFile, 'utf8');
+  fs.writeFileSync(versionFile, savedVersion + ' ');
+  refused(f.run([agyInstall]), /tree differs|изменены файлы|устаревшая версия/, 1);
+  refused(f.run([agyWb, 'product']), /tree differs|изменены файлы|устаревшая версия/, 1);
+  fs.writeFileSync(versionFile, savedVersion);
+
+  // Missing packRoots.antigravity in ready.json fails closed without mentioning ~/.claude.
+  const noAgy = agyFixture(t, { includeAgyInReady: false });
+  const rInstall = noAgy.run([path.join(noAgy.agyPack, 'scripts/workbench-install.mjs')]);
+  refused(rInstall, /Antigravity.*не подготовлен/, 1);
+  assert.doesNotMatch(rInstall.stderr, /\.claude/);
+  refused(noAgy.run([path.join(noAgy.agyPack, 'scripts/workbench.mjs'), 'product']), /Antigravity.*не подготовлен/, 1);
+
+  // Unsigned Linear Coding Worker fails closed.
+  const bad = agyFixture(t, { unsigned: true });
+  refused(bad.run([path.join(bad.agyPack, 'scripts/workbench.mjs'), 'product']), /Не удалось подтвердить подпись Linear Coding Worker/, 1);
+
+  // A Claude Workbench session that spawns an agy child stays on the Claude path (never misdetected as Antigravity).
+  const claudeWithAgyChild = agyFixture(t, { comm: 'claude', parentComm: '/Users/operator/.local/bin/agy' });
+  claudeWithAgyChild.env.CLAUDE_CONFIG_DIR = path.join(claudeWithAgyChild.home, '.claude-depot');
+  refused(claudeWithAgyChild.run([path.join(depot, 'scripts/workbench.mjs'), 'product']), /нет регистрации сессии процесса Claude/, 1);
+
+  assert.equal(fs.existsSync(path.join(f.home, '.claude')), false, 'Antigravity refusals must never touch ~/.claude');
 });

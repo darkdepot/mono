@@ -924,7 +924,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.equal(call(at(first)).status, 2, 'pending without workerVerification: the round verifies');
         // A red head: no review call, no round spent, the line names the log and its tail.
         write(path.join(scratch, 'verify-exit'), '1');
-        let receipt = await round(at(first), 1, /fail: verification failed on this head on the host \(exit 1\); fix and request again, the same head too for a flaky run; log .*preflight-collect-[a-f0-9]{40}-1\.log; tail: FAIL fixture step$/m);
+        let receipt = await round(at(first), 1, /fail: verification failed on this head on the host \(exit 1\); fix and request again, the same head too for a flaky run; log .*preflight-collect-[a-f0-9]{40}-1\.log; tail: FAIL fixture step; Размер: прогноза нет, факт \d+ строк \(тесты (?:\d+%|нет строк)\), XS$/m);
         assert.deepEqual([reviewCalls(bin).length, receipt.review.outcome, receipt.review.spent, receipt.verification.host, receipt.verification.exitCode], [0, 'refused', false, true, 1]);
         assert.match(fs.readFileSync(receipt.verification.log, 'utf8'), /host verify output/);
         const [ran] = runs();
@@ -1046,7 +1046,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
           fs.unlinkSync(path.join(scratch, 'verify-screen'));
           // The result lives in the host-owned ledger, not in evidenceRoot: nothing a host run is judged on, nothing to quarantine.
           assert.equal(fs.existsSync(path.join(evidence, 'screen-check')), false);
-          receipt = await round(at(first, 3), 0, /pass: review clean \(round 1 of 1\) and host verification verified on head; screen check on the host passed on this head \(report .*#comment-screen-passed\); начало .*Z, прошло \d+ мин$/m);
+          receipt = await round(at(first, 3), 0, /pass: review clean \(round 1 of 1\) and host verification verified on head; screen check on the host passed on this head \(report .*#comment-screen-passed\); Размер: прогноза нет, факт \d+ строк \(тесты (?:\d+%|нет строк)\), XS; начало .*Z, прошло \d+ мин$/m);
           assert.deepEqual([runs().length, reviewers(), receipt.review.spent], [2, 1, true]);
           return;
         }
@@ -1089,7 +1089,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         receipt = await round(at(second, 2), 1, /fail: not-reviewed: .*no round spent, request this head once more/);
         setReview(bin, { loggedOut: null });
         // The round's line carries the host's result for this head: the worker cannot read evidenceRoot.
-        receipt = await round(at(second, 3), 1, /fail: review not-converged \(round 1 of 1\).*; начало .*Z, прошло \d+ мин; screen check on the host passed on this head \(report .*#comment-screen-passed\)$/m);
+        receipt = await round(at(second, 3), 1, /fail: review not-converged \(round 1 of 1\).*; начало .*Z, прошло \d+ мин; screen check on the host passed on this head \(report .*#comment-screen-passed\); Размер: прогноза нет, факт \d+ строк \(тесты (?:\d+%|нет строк)\), XS$/m);
         assert.deepEqual([receipt.review.spent, reviewers(), receipt.screenCheck.head], [true, 1, second]);
         // From the first spent round on no screen check is needed: the fixed head passes on the worker's verification.
         const third = commit('export const third = 3;\n');
@@ -1155,7 +1155,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         // the clean head; chasing it on another commit is refused while P1 stands and blocks the round.
         fresh(); setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Minor', title: 'Minor', weight: 'P2' })] });
         const minorHead = commit('export const minor = 1;\n'), checkers = () => reviewCalls(bin).filter(role => role === 'checker').length, checked = checkers();
-        await round(at(minorHead), 0, /pass: review clean-with-successors \(round 1 of 1\).*successor candidates: P2 input\.mjs:1 Minor; начало .*Z, прошло \d+ мин$/m);
+        await round(at(minorHead), 0, /pass: review clean-with-successors \(round 1 of 1\).*successor candidates: P2 input\.mjs:1 Minor; Размер: прогноза нет, факт \d+ строк \(тесты (?:\d+%|нет строк)\), XS; начало .*Z, прошло \d+ мин$/m);
         const minorFix = commit('export const minorFix = 1;\n');
         const frozenMinor = call(at(minorFix)); assert.equal(frozenMinor.status, 1); assert.match(frozenMinor.stdout, /clean head .* is final on this contract/);
         fresh(); setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Serious', title: 'Serious', weight: 'P1' })] });
@@ -3239,4 +3239,375 @@ test('PR 591 regression 4: verified Greptile P1 fix stays checked (unchecked: fa
   const f4 = r4.review.record.findings.find(item => item.anchor === `bot ${urgentBot.id}`);
   assert.deepEqual([f4?.status, f4?.unchecked], ['closed', false], 'P1 verified status carries across CI heads');
   checkShipPasses(r4, h4, greptileComment);
+});
+
+test('MONO-889: failed liveRun on clean head lifts postCleanFreeze so fix head runs a full round and re-freezes once clean', async t => {
+  const { postCleanReason, postCleanFreeze } = await import('./gate.mjs');
+  const { atomicJson } = await import('./runtime.mjs');
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  const { admitRound, recordResult, readLedger, inFlight, writeLiveRun } = await import('./review-rounds.mjs');
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-889-live-run-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'orchestrator'),
+    evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
+  for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
+  const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
+  git('init', '-q', '-b', 'mono/mono-889');
+  git('add', '.gitignore');
+  git(...author, 'commit', '-q', '-m', 'base');
+  git('branch', 'review-base');
+  fs.mkdirSync(path.join(skills, 'references'), { recursive: true });
+  fs.copyFileSync('references/model-policy.md', path.join(skills, 'references/model-policy.md'));
+  installReviewClis(bin);
+  const ps = path.join(bin, 'ps');
+  fs.writeFileSync(ps, '#!/bin/sh\nif [ "$1" = -p ]; then echo fixture-start; else exec /bin/ps "$@"; fi\n', { mode: 0o700 });
+
+  const issue = 'MONO-889', pinsFile = path.join(root, `dispatch/${issue}-a1/pins.json`);
+  fs.mkdirSync(path.join(path.dirname(pinsFile), 'snapshot'), { recursive: true });
+  fs.writeFileSync(path.join(path.dirname(pinsFile), `snapshot/issue-${issue}.md`), '# MONO-889\n\nLive run unfreezes fix head.\n');
+  const pins = {
+    product: 'mono-agent-workflow', root, worktree: repo, skillsRoot: skills, baseRef: 'review-base',
+    evidenceRoot: evidence, risk: 'standard', critical: null, shipBotMode: 'on-demand', shipBotChecks: [],
+    liveRun: true, verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] }, workerWritableRoots: [repo],
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, 'workers.json'), {
+    [issue]: { issue, attempt: 1, stage: 'mono-deliver', worktree: repo, packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 6, pins: binding, pinsVersion: 0 },
+  });
+
+  const reqFile = path.join(scratch, 'request.json');
+  const call = value => { atomicJson(reqFile, value); return spawnSync(process.execPath, ['scripts/gate.mjs', 'preflight', '--request', reqFile], { env, encoding: 'utf8' }); };
+  const commit = text => { fs.appendFileSync(path.join(repo, 'input.mjs'), text); git('add', 'input.mjs'); git(...author, 'commit', '-q', '-m', text.trim()); return git('rev-parse', 'HEAD'); };
+  const at = (tip, n = 1) => ({
+    ...pins, head: tip, collect: false, collectionId: `preflight-collect:${tip}:${n}`, pins: binding,
+    workerVerification: { head: tip, exitCode: 0 },
+  });
+  const recordLive = (tip, outcome, reason = undefined) => writeLiveRun({
+    head: tip, outcome, report: `https://linear.app/test/issue/${issue}/fixture#comment-${outcome}-${tip.slice(0, 6)}`, reason,
+  }, binding);
+  const runRound = (req, expectedCollect) => {
+    const pending = call(req);
+    assert.equal(pending.status, 2, pending.stdout + pending.stderr);
+    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+    admitRound(root, issue, 1, req);
+    const col = call({ ...req, collect: true });
+    assert.equal(col.status, expectedCollect, col.stdout + col.stderr);
+    const ver = call(req);
+    assert.equal(ver.status, expectedCollect, ver.stdout + ver.stderr);
+    return JSON.parse(fs.readFileSync(path.join(evidence, `${req.head}.json`), 'utf8')).receipt;
+  };
+
+  // 1. Round 1 reaches clean on h1.
+  const h1 = commit('export const v1 = 1;\n');
+  setReview(bin, { findings: [] });
+  const r1 = runRound(at(h1), 0);
+  assert.equal(r1.review.outcome, 'clean');
+
+  // 2. While liveRun is pending (no failed record), a new commit h2 is frozen.
+  const h2 = commit('export const v2 = 2;\n');
+  const frozenBeforeFail = call(at(h2));
+  assert.equal(frozenBeforeFail.status, 1);
+  assert.match(frozenBeforeFail.stdout, /clean head .* is final on this contract/);
+
+  // 3. Pure helper checks: non-liveRun pins ignore failed file; liveRunFailed: true lifts freeze.
+  assert.equal(postCleanReason({ receipts: [r1], base: r1.base, contractDigest: r1.review.contractDigest, liveRunFailed: true }).reason, 'live-run-failed');
+  assert.equal(postCleanFreeze({ receipts: [r1], head: h2, base: r1.base, contractDigest: r1.review.contractDigest, liveRunFailed: true }), null);
+
+  // 4. Host records failed liveRun on h1 -> freeze lifts on h2 and h2 runs a FULL review round (spent: true, not workerFixed).
+  recordLive(h1, 'failed', 'crash in live app');
+  assert.equal(postCleanReason({ receipts: [r1], base: r1.base, contractDigest: r1.review.contractDigest, pins: { liveRun: false }, binding }).reason, 'frozen');
+  assert.equal(postCleanReason({ receipts: [r1], base: r1.base, contractDigest: r1.review.contractDigest, pins, binding }).reason, 'live-run-failed');
+  const callsBeforeH2 = reviewCalls(bin).length;
+  const r2 = runRound(at(h2), 0);
+  assert.equal(r2.review.outcome, 'clean');
+  assert.equal(r2.review.spent, true, 'fix head after failed liveRun must run a full review round, never workerFixed');
+  assert.ok(reviewCalls(bin).length > callsBeforeH2);
+
+  // 5. Once h2 is clean (with passed or pending liveRun on h2), freeze re-engages on h3.
+  recordLive(h2, 'passed');
+  const h3 = commit('export const nitAfterClean = 3;\n');
+  const refrozen = call(at(h3));
+  assert.equal(refrozen.status, 1);
+  assert.match(refrozen.stdout, new RegExp(`clean head ${h2} is final on this contract`));
+});
+
+test('MONO-889 round 1 regression: P2 bot remark escalated to P1/harm=true by remark-check lifts postCleanFreeze, gets checker-verified on fix head, leaves draft, and re-freezes', async t => {
+  const { postCleanReason, postCleanFreeze } = await import('./gate.mjs');
+  const { remarkDigest } = await import('./code-review.mjs');
+  const { readyBlockers, requestRemark } = await import('./ship-pr.mjs');
+  const { atomicJson } = await import('./runtime.mjs');
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-889-escalated-p2-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'orchestrator'),
+    evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
+  for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
+  const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
+  git('init', '-q', '-b', 'mono/mono-889-esc');
+  git('add', '.gitignore');
+  git(...author, 'commit', '-q', '-m', 'base');
+  git('branch', 'review-base');
+  fs.mkdirSync(path.join(skills, 'references'), { recursive: true });
+  fs.copyFileSync('references/model-policy.md', path.join(skills, 'references/model-policy.md'));
+  installReviewClis(bin);
+  const ps = path.join(bin, 'ps');
+  fs.writeFileSync(ps, '#!/bin/sh\nif [ "$1" = -p ]; then echo fixture-start; else exec /bin/ps "$@"; fi\n', { mode: 0o700 });
+
+  const issue = 'MONO-889', pinsFile = path.join(root, `dispatch/${issue}-a1/pins.json`);
+  fs.mkdirSync(path.join(path.dirname(pinsFile), 'snapshot'), { recursive: true });
+  fs.writeFileSync(path.join(path.dirname(pinsFile), `snapshot/issue-${issue}.md`), '# MONO-889\n\nNo double debit on retry.\n');
+  const pins = {
+    product: 'mono-agent-workflow', root, worktree: repo, skillsRoot: skills, baseRef: 'review-base',
+    evidenceRoot: evidence, risk: 'standard', critical: null, shipBotMode: 'on-demand', shipBotChecks: [],
+    verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] }, workerWritableRoots: [repo, path.join(root, 'reports')],
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, 'workers.json'), {
+    [issue]: { issue, attempt: 1, stage: 'mono-deliver', worktree: repo, packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 6, pins: binding, pinsVersion: 0 },
+  });
+
+  const reqFile = path.join(scratch, 'request.json');
+  const call = value => { atomicJson(reqFile, value); return spawnSync(process.execPath, ['scripts/gate.mjs', 'preflight', '--request', reqFile], { env, encoding: 'utf8' }); };
+  const commit = text => { fs.appendFileSync(path.join(repo, 'input.mjs'), text); git('add', 'input.mjs'); git(...author, 'commit', '-q', '-m', text.trim()); return git('rev-parse', 'HEAD'); };
+  const at = (tip, n = 1, prRemarks = undefined) => ({
+    ...pins, head: tip, collect: false, collectionId: `preflight-collect:${tip}:${n}`, pins: binding,
+    workerVerification: { head: tip, exitCode: 0 }, ...(prRemarks ? { prRemarks } : {}),
+  });
+  const runRound = (req, expectedCollect) => {
+    const pending = call(req);
+    assert.equal(pending.status, 2, pending.stdout + pending.stderr);
+    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+    admitRound(root, issue, 1, req);
+    const col = call({ ...req, collect: true });
+    assert.equal(col.status, expectedCollect, col.stdout + col.stderr);
+    const ver = call(req);
+    assert.equal(ver.status, expectedCollect, ver.stdout + ver.stderr);
+    return JSON.parse(fs.readFileSync(path.join(evidence, `${req.head}.json`), 'utf8')).receipt;
+  };
+
+  // 1. Round 1 reaches clean on h1.
+  const h1 = commit('export const debit = () => charge();\n');
+  setReview(bin, { findings: [] });
+  const r1 = runRound(at(h1), 0);
+  assert.equal(r1.review.outcome, 'clean');
+
+  // 2. Bot posts a P2 (urgent=false) remark about retry double-debit.
+  const p2DoubleDebit = { id: 'PRRT_debit_1', source: 'bot', file: 'input.mjs', line: 1, title: 'P2: retry may double-charge', body: 'P2: retry may double-charge', urgent: false, head: h1 };
+  const h2 = commit('export const debit = key => chargeOnce(key);\n');
+
+  // 3. Before remark-check (or with a non-harmful P2 needs-fix), h2 is frozen.
+  const p2MinorCheck = {
+    head: h1, base: r1.base,
+    remarks: [{ id: p2DoubleDebit.id, digest: remarkDigest(p2DoubleDebit), decision: 'rejected' }],
+    verdicts: [{ id: p2DoubleDebit.id, verdict: 'needs-fix', weight: 'P2', harm: false, reason: 'minor style defect' }],
+  };
+  assert.equal(postCleanReason({ receipts: [r1], base: r1.base, contractDigest: r1.review.contractDigest, prRemarks: [p2DoubleDebit], remarkChecks: [p2MinorCheck] }).reason, 'frozen');
+  assert.equal(call(at(h2, 1, [p2DoubleDebit])).status, 1, 'un-escalated P2 stays frozen');
+
+  // 4. ship-pr.mjs check records P1 + harm=true needs-fix in reports/<state>.u6-<h1>.json -> freeze lifts!
+  const escalatedCheck = {
+    head: h1, base: r1.base, checker: null,
+    remarks: [{ id: p2DoubleDebit.id, digest: remarkDigest(p2DoubleDebit), decision: 'deferred' }],
+    verdicts: [{ id: p2DoubleDebit.id, verdict: 'needs-fix', weight: 'P1', harm: true, reason: 'double debit on retry' }],
+  };
+  atomicJson(path.join(root, 'reports', `${issue}-ship-a1.json.u6-${h1}.json`), escalatedCheck);
+  assert.equal(postCleanReason({ receipts: [r1], base: r1.base, contractDigest: r1.review.contractDigest, prRemarks: [p2DoubleDebit], root }).reason, 'dangerous-finding');
+  assert.equal(postCleanFreeze({ receipts: [r1], head: h2, base: r1.base, contractDigest: r1.review.contractDigest, prRemarks: [p2DoubleDebit], root }), null);
+
+  // 5. Fix head h2 passes preflight, runs a FULL checker-verified round (status=closed, unchecked=false), and clears readyBlockers.
+  setReview(bin, { findings: [], verdict: reviewVerdict({ outcome: 'rejected', closed: true }) });
+  const r2 = runRound(at(h2, 1, [p2DoubleDebit]), 0);
+  assert.equal(r2.review.outcome, 'clean');
+  assert.equal(r2.review.spent, true);
+  const f2 = r2.review.record.findings.find(item => item.anchor === `bot ${p2DoubleDebit.id}`);
+  assert.deepEqual([f2?.status, f2?.unchecked], ['closed', false], 'escalated P2 must be verified by checker on fix head');
+  assert.deepEqual(readyBlockers({ head: h2, remarks: [{ ...p2DoubleDebit, digest: remarkDigest(p2DoubleDebit) }], sent: [requestRemark(p2DoubleDebit)] }), []);
+
+  // 6. Once fixed on clean head h2, freeze re-engages on h3 (even if prRemarks still carries the settled remark).
+  const h3 = commit('export const nitAfterFix = 1;\n');
+  const refrozen = call(at(h3, 1, [p2DoubleDebit]));
+  assert.equal(refrozen.status, 1);
+  assert.match(refrozen.stdout, new RegExp(`clean head ${h2} is final on this contract`));
+});
+
+test('MONO-977: unified change-size module handles exclusions, linguist-generated, binaries, renames, tests, zero lines, and thresholds', async t => {
+  const { measureChangeSize, formatSizeLine, tshirtForLines, isTestPath, exclusionCategory } = await import('./change-size.mjs');
+  const { extractSizeForecast } = await import('./orchestrator/snapshot.mjs');
+
+  // T-shirt thresholds inclusive: XS<=50, S<=200, M<=500, L<=800, XL<=1000, >1000 «больше XL».
+  assert.deepEqual(
+    [0, 50, 51, 200, 201, 500, 501, 800, 801, 1000, 1001].map(tshirtForLines),
+    ['XS', 'XS', 'S', 'S', 'M', 'M', 'L', 'L', 'XL', 'XL', 'больше XL'],
+  );
+
+  // Test path patterns.
+  for (const p of ['test/a.js', 'src/tests/b.ts', 'pkg/__tests__/c.mjs', 'App/Tests/Foo.swift', 'src/a.test.js', 'src/b.spec.tsx', 'AppTests.swift', 'pkg/foo_test.go', 'py/test_bar.py']) {
+    assert.equal(isTestPath(p), true, p);
+  }
+  for (const p of ['src/contest.js', 'src/attestation.ts', 'src/app.swift', 'pkg/foo.go', 'py/bar.py']) {
+    assert.equal(isTestPath(p), false, p);
+  }
+
+  // Known lockfile names and suffixes.
+  for (const p of ['yarn.lock', 'Cargo.lock', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'bun.lockb', 'go.sum', 'ios/Package.resolved']) {
+    assert.equal(exclusionCategory(p), 'lock', p);
+  }
+  assert.equal(exclusionCategory('src/__snapshots__/a.js.snap'), 'snapshot');
+  assert.equal(exclusionCategory('src/a.snap'), 'snapshot');
+  assert.equal(exclusionCategory('src/schema.generated.ts'), 'generated');
+
+  // Forecast parsing from Issue `Зависимости` (ignores fences and other sections).
+  assert.equal(extractSizeForecast('# Зависимости\n- Размер: M, около 350 строк, тесты около 40%\n'), 'M');
+  assert.equal(extractSizeForecast('# Зависимости\n* **Размер:** XL, неделимая\n'), 'XL');
+  assert.equal(extractSizeForecast('# Зависимости\n```text\nРазмер: L\n```\n'), null);
+  assert.equal(extractSizeForecast('# Коротко\nРазмер: S\n'), null);
+  assert.equal(extractSizeForecast('# Зависимости\n- Причина: доводка\n'), null);
+
+  // Real git repo: exclusions, linguist-generated, binary, rename with small edit, fork-to-head when main advances, zero counted lines.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-change-size-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const runGit = (...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args], { cwd: dir, encoding: 'utf8' }).trim();
+  const put = (rel, content) => { const full = path.join(dir, rel); fs.mkdirSync(path.dirname(full), { recursive: true }); fs.writeFileSync(full, content); };
+
+  runGit('init', '-b', 'main');
+  put('.gitattributes', 'gen/** linguist-generated=true\nnotgen/** linguist-generated=false\n');
+  put('src/move.js', Array.from({ length: 40 }, (_, i) => `export const line${i} = ${i};`).join('\n') + '\n');
+  runGit('add', '.'); runGit('commit', '-m', 'base');
+  const base = runGit('rev-parse', 'HEAD');
+
+  // Commit with only excluded & binary files -> 0 counted lines -> XS, «нет строк».
+  runGit('checkout', '-b', 'feat');
+  put('yarn.lock', 'a\n'.repeat(120));
+  put('package-lock.json', '{}\n'.repeat(80));
+  put('pnpm-lock.yaml', 'x\n'.repeat(50));
+  put('go.sum', 'h\n'.repeat(40));
+  put('ios/Package.resolved', 'p\n'.repeat(30));
+  put('src/__snapshots__/ui.snap', 's\n'.repeat(60));
+  put('src/api.generated.ts', 'g\n'.repeat(90));
+  put('gen/schema.ts', 'attr\n'.repeat(70));
+  put('assets/icon.png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x00]));
+  runGit('add', '.'); runGit('commit', '-m', 'excluded only');
+  const onlyExcluded = measureChangeSize(dir, base, runGit('rev-parse', 'HEAD'), { forecast: 'S' });
+  assert.equal(onlyExcluded.lines, 0);
+  assert.equal(onlyExcluded.files, 0);
+  assert.equal(onlyExcluded.testShare, null);
+  assert.equal(onlyExcluded.actual, 'XS');
+  assert.equal(onlyExcluded.excluded.lock, 5);
+  assert.equal(onlyExcluded.excluded.snapshot, 1);
+  assert.equal(onlyExcluded.excluded.generated, 2);
+  assert.equal(onlyExcluded.excluded.binary, 1);
+  assert.equal(onlyExcluded.excluded.files, 9);
+  assert.equal(formatSizeLine(onlyExcluded), 'Размер: прогноз S, факт 0 строк (тесты: нет строк), XS');
+
+  // Add real code + tests + linguist-generated=false file + rename of 40-line file with 2 changed lines.
+  put('src/app.js', 'a\n'.repeat(10));
+  put('notgen/keep.ts', 'k\n'.repeat(4));
+  put('tests/app.test.js', 't\n'.repeat(10));
+  fs.unlinkSync(path.join(dir, 'src/move.js'));
+  const renamed = Array.from({ length: 40 }, (_, i) => i === 0 ? 'export const line0 = 999;' : `export const line${i} = ${i};`).join('\n') + '\n';
+  put('src/moved.js', renamed);
+  runGit('add', '.'); runGit('commit', '-m', 'real changes and rename');
+  const featHead = runGit('rev-parse', 'HEAD');
+
+  // Advance main independently: fork-to-head measurement must ignore main's unrelated commit.
+  runGit('checkout', 'main');
+  put('unrelated-main.js', 'm\n'.repeat(500));
+  runGit('add', '.'); runGit('commit', '-m', 'main moves ahead');
+  const advancedMain = runGit('rev-parse', 'HEAD');
+
+  const measured = measureChangeSize(dir, advancedMain, featHead, { forecast: 'M' });
+  // 10 (app.js) + 4 (notgen/keep.ts) + 10 (tests/app.test.js) + 2 (1 del + 1 add in 40-line rename) = 26 lines, 4 files.
+  assert.equal(measured.lines, 26);
+  assert.equal(measured.testLines, 10);
+  assert.equal(measured.testShare, Math.round((10 / 26) * 100));
+  assert.equal(measured.files, 4);
+  assert.equal(measured.actual, 'XS');
+  assert.deepEqual(measured.reasons, []);
+  assert.equal(measured.oversized, false);
+  assert.equal(formatSizeLine(measured), 'Размер: прогноз M, факт 26 строк (тесты 38%), XS');
+
+  // Regression 1 (Git 2.39): when `git check-attr --source` fails with exit 129 (unknown option),
+  // measureChangeSize falls back to reading `.gitattributes` from the commit tree and keeps exact counts.
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const fakeBin = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-git239-'));
+  t.after(() => fs.rmSync(fakeBin, { recursive: true, force: true }));
+  const fakeGit = path.join(fakeBin, 'git');
+  fs.writeFileSync(fakeGit, `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    --source=*) echo "error: unknown option 'source'" >&2; exit 129 ;;
+  esac
+done
+exec "${realGit}" "$@"
+`, { mode: 0o755 });
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${fakeBin}${path.delimiter}${prevPath}`;
+  try {
+    const measuredGit239 = measureChangeSize(dir, advancedMain, featHead, { forecast: 'M' });
+    assert.deepEqual(measuredGit239, measured);
+    const onlyExcludedGit239 = measureChangeSize(dir, base, runGit('rev-parse', 'feat~1'), { forecast: 'S' });
+    assert.deepEqual(onlyExcludedGit239, onlyExcluded);
+  } finally {
+    process.env.PATH = prevPath;
+  }
+
+  // Regression 2: deleting a 1001-line linguist-generated file together with its 1-line .gitattributes
+  // evaluates the deleted file against the fork commit's .gitattributes -> 1 line (XS), no warning.
+  const delDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-change-size-del-'));
+  t.after(() => fs.rmSync(delDir, { recursive: true, force: true }));
+  const runDelGit = (...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args], { cwd: delDir, encoding: 'utf8' }).trim();
+  const putDel = (rel, content) => { const full = path.join(delDir, rel); fs.mkdirSync(path.dirname(full), { recursive: true }); fs.writeFileSync(full, content); };
+  runDelGit('init', '-b', 'main');
+  putDel('.gitattributes', 'gen/big.js linguist-generated\n');
+  putDel('gen/big.js', 'line\n'.repeat(1001));
+  runDelGit('add', '.'); runDelGit('commit', '-m', 'base with generated file');
+  const delBase = runDelGit('rev-parse', 'HEAD');
+  fs.unlinkSync(path.join(delDir, 'gen/big.js'));
+  fs.unlinkSync(path.join(delDir, '.gitattributes'));
+  runDelGit('add', '-A'); runDelGit('commit', '-m', 'delete generated file and .gitattributes');
+  const delHead = runDelGit('rev-parse', 'HEAD');
+
+  const delMeasured = measureChangeSize(delDir, delBase, delHead);
+  assert.equal(delMeasured.lines, 1);
+  assert.equal(delMeasured.files, 1);
+  assert.equal(delMeasured.excluded.generated, 1);
+  assert.equal(delMeasured.excluded.lines, 1001);
+  assert.equal(delMeasured.actual, 'XS');
+  assert.deepEqual(delMeasured.reasons, []);
+  assert.equal(delMeasured.oversized, false);
+
+  // Also verify deleted-file exclusion works on the Git 2.39 tree fallback.
+  process.env.PATH = `${fakeBin}${path.delimiter}${prevPath}`;
+  try {
+    assert.deepEqual(measureChangeSize(delDir, delBase, delHead), delMeasured);
+  } finally {
+    process.env.PATH = prevPath;
+  }
+
+  // Regression 3: POSIX character classes match Git wildmatch (12 standard POSIX classes work;
+  // non-POSIX classes like [:ascii:] and [:word:] never match, even when negated).
+  const { evaluateLinguistGenerated } = await import('./change-size.mjs');
+  const posixAttrs = {
+    '.gitattributes': [
+      'gen-[[:digit:]].js linguist-generated',
+      'src/[![:digit:]]*.pb.go linguist-generated=true',
+      'nonposix-[[:ascii:]].js linguist-generated',
+      'nonposix-[[:word:]].js linguist-generated',
+      'nonposix-neg-[![:ascii:]].js linguist-generated',
+    ].join('\n') + '\n',
+  };
+  const posixMatched = evaluateLinguistGenerated(
+    ['gen-7.js', 'gen-a.js', 'src/foo.pb.go', 'src/9bar.pb.go', 'nonposix-a.js', 'nonposix-a].js', 'nonposix-neg-a.js'],
+    posixAttrs,
+  );
+  assert.deepEqual([...posixMatched].sort(), ['gen-7.js', 'src/foo.pb.go']);
 });

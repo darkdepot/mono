@@ -947,3 +947,72 @@ test('MONO-558: the Idea record lead follows the Linear language; an unknown lan
     assert.equal(checkIdea({ mode: 'fresh', project, records: { complete: true, comments: [{ id: 'r', createdAt: '2026-10-17T01:00:00Z', body: comment }] } }).code, 'pass');
   }
 }));
+
+test('MONO-983: verify and check --mode fresh --dump accept --reference-read for neighboring project cards', () => sandbox(root => {
+  const draft = `## Что\n\nДополнить ${related.id} и ${second.id}.\n\n## Зачем\n\nСм. ${target.id} и ${related.id}.\n\n## Образ результата\n\nРезультат для ${related.id}.\n\n## Неизвестные\n\n1. Вопрос`;
+  const s = setup(root, 'claude-code', 'Russian', draft);
+  const selfLiveCard = `<project id="${projectId}" label="${s.project.name}" href="${s.project.url}" />`;
+  s.project.description = s.body
+    .replaceAll(related.id, relatedCard)
+    .replaceAll(second.id, secondCard)
+    .replaceAll(target.id, selfLiveCard);
+  write(root, 'dump/project.json', s.project);
+
+  // Without --reference-read, neighboring project cards remain unverified and fail closed as stale.
+  verify(s.verify, 'stale');
+  checkDump(root, 'stale');
+
+  // With --reference-read (raw JSON and wrapped MCP text/structuredContent), both verify and check --dump pass.
+  const ref1 = write(root, 'ref-1.json', related);
+  const ref2Text = write(root, 'ref-2.json', { content: [{ type: 'text', text: JSON.stringify(second) }], isError: false });
+  const ref2Struct = write(root, 'ref-2-struct.json', { structuredContent: second, content: [{ type: 'text', text: 'Linear' }] });
+  const v = verify([...s.verify, '--reference-read', ref1, '--reference-read', ref2Text], 'pass');
+  assert.equal(v.fingerprint, ideaFingerprint(draft));
+  assert.deepEqual(verify([...s.verify, '--reference-read', ref1, '--reference-read', ref2Struct], 'pass'), v);
+  assert.equal(checkDump(root, 'pass', ['--reference-read', ref1, '--reference-read', ref2Text]).fingerprint, v.fingerprint);
+
+  // Self-project card alone passes without --reference-read when project.json carries id and url.
+  s.project.description = s.body.replaceAll(target.id, selfLiveCard);
+  write(root, 'dump/project.json', s.project);
+  assert.equal(verify(s.verify, 'pass').fingerprint, v.fingerprint);
+  assert.equal(checkDump(root, 'pass').fingerprint, v.fingerprint);
+
+  // Minimal project.json (without id and url) still verifies neighboring project cards via --reference-read.
+  const { id: _dropId, url: _dropUrl, ...minimalProject } = s.project;
+  minimalProject.description = s.body.replaceAll(related.id, relatedCard).replaceAll(second.id, secondCard);
+  write(root, 'dump/project.json', minimalProject);
+  verify(s.verify, 'stale');
+  assert.equal(verify([...s.verify, '--reference-read', ref1, '--reference-read', ref2Text], 'pass').fingerprint, v.fingerprint);
+  assert.equal(checkDump(root, 'pass', ['--reference-read', ref1, '--reference-read', ref2Text]).fingerprint, v.fingerprint);
+  write(root, 'dump/project.json', s.project);
+
+  // Invalid, colliding, missing or MCP-error --reference-read files fail closed with reference-read-failed.
+  const badFiles = [
+    path.join(root, 'missing-ref.json'),
+    write(root, 'err-ref.json', { isError: true, structuredContent: related }),
+    write(root, 'self-uuid-ref.json', { ...related, uuid: projectId }),
+    write(root, 'self-key-ref.json', { ...related, id: s.project.id }),
+    write(root, 'self-url-ref.json', { ...related, url: s.project.url }),
+  ];
+  for (const bad of badFiles) {
+    const vr = cli([...s.verify, '--reference-read', bad]);
+    assert.equal(vr.status, 1, vr.stdout + vr.stderr);
+    const lines = vr.stdout.trim().split('\n');
+    assert.match(lines[0], /^Стоп: проверьте отдельные ответы get_project/);
+    assert.ok(!lines[0].includes('бриф'), lines[0]);
+    assert.equal(JSON.parse(lines[1]).code, 'reference-read-failed');
+    checkDump(root, 'reference-read-failed', ['--reference-read', bad]);
+  }
+  // Missing argument after --reference-read and duplicate reference reads fail with reference-read-failed.
+  verify([...s.verify, '--reference-read'], 'reference-read-failed');
+  verify([...s.verify, '--reference-read', ref1, '--reference-read', ref1], 'reference-read-failed');
+  checkDump(root, 'reference-read-failed', ['--reference-read', ref1, '--reference-read', ref1]);
+  checkDump(root, 'reference-read-failed', ['--reference-read'], null);
+
+  // --reference-read is rejected on non-dump or non-fresh check modes.
+  checkDump(root, 'read-failed', ['--mode', 'approved', '--reference-read', ref1], null);
+  const snap = cli(['check', '--mode', 'fresh', '--snapshot', path.join(import.meta.dirname, 'fixtures/idea-gate/project'),
+    '--config', path.join(import.meta.dirname, 'fixtures/idea-gate/project/config.json'), '--reference-read', ref1]);
+  assert.equal(snap.status, 1);
+  assert.match(snap.stdout.trim(), /^idea-gate: fail: read-failed project=/);
+}));

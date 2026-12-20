@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { atomicJson, canonical, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, validateEvidenceGrants, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
-import { extractSnapshot, section } from "./snapshot.mjs";
+import { extractSnapshot, section, extractSizeForecast } from "./snapshot.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
 import { copyChainSnapshot } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply } from "./preapply.mjs";
@@ -93,8 +93,10 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const lane = issueOnly ? readJson(path.join(args.snapshot, "issue-only.json")) : null;
   let workbench;
   if (checkSnapshot) {
+    if (issueOnly && !path.isAbsolute(args["owner-comments"] ?? ""))
+      throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh list_comments read of the Issue");
     const context = readJson(issueOnly ? args["owner-comments"] : path.join(args.snapshot, "issue-context.json"));
-    workbench = checkSnapshot(body, context.issueId, issueOnly ? null : context.projectId);
+    workbench = checkSnapshot(body, context?.issueId, issueOnly ? null : context?.projectId, context);
   }
   const brief = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "project-brief.md");
   const prd = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "prd.md");
@@ -141,7 +143,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const attemptsFile = path.join(args.root, "attempts.json"), attempt = (fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0) + 1;
   if (unresolvedStartup(args.root, issue, attempt)) throw new Error("a refused Claude startup group is unverified; reconcile its process group and retained log before retry");
   const worktree = path.join(repo, ".worktrees", issue), branch = `mono/${issue.toLowerCase()}`;
-  const origin = beforeStateChange('dispatch', checkSnapshot && sessionDirectory(home), budget);
+  const origin = beforeStateChange('dispatch', checkSnapshot ? (workbench?.client === 'antigravity' ? 'antigravity' : sessionDirectory(home)) : false, budget);
   fetchMain(repo);
   const base = git(repo, "rev-parse", "origin/main");
   const baseConfig = baseModelConfig(repo, base);
@@ -188,8 +190,10 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const modelRoutes = JSON.parse(run("spawn.mjs", ["--pins", modelFile]));
   const mode = shipBotMode(baseConfig);
   const shipRepo = githubRepo(git(repo, 'remote', 'get-url', 'origin'));
+  const sizeForecast = issueOnly ? null : extractSizeForecast(body);
   const pins = { ...gate, ...(shipRepo ? { shipRepo } : {}), release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", handshake, profile,
     risk, critical, afk, openDecisions, workerWritableRoots: roots, packageKind: seam.package_kind,
+    ...(sizeForecast ? { sizeForecast } : {}),
     tools,
     ...(args["live-run"] === true ? { liveRun: true } : {}),
     // From BASE, immutable for the attempt: the collection runs the full verification on the host.

@@ -17,6 +17,7 @@ node .claude/skills/session-audit/scripts/session-audit.mjs collect --session ${
 node .claude/skills/session-audit/scripts/session-audit.mjs extract <session id> --session ${CLAUDE_SESSION_ID} [--from <event|ISO>] [--to <event|ISO>]
 node .claude/skills/session-audit/scripts/session-audit.mjs cost --pass <pass uuid>
 node .claude/skills/session-audit/scripts/session-audit.mjs cost <session id>...
+node .claude/skills/session-audit/scripts/session-audit.mjs measure --product <name> --from <UTC date|ISO> --to <UTC date|ISO> [--repo <owner/repo>] [--compare]
 ```
 
 The weekly pass adds `signals`, `opened`, `check`, `confirm`, `candidates`,
@@ -62,7 +63,7 @@ its lock on release.
 - `queue.json`: `{signals: []}`, signals not opened yet; `collect` only counts
   them, `signals` writes them, `commit` drops the opened ones.
 - `findings.json`: the findings registry (U7), apart from what was read.
-- `runs/<pass uuid>/`: `map.json`, `log`, `extract/<session>/chunk-NN.md`,
+- `runs/<pass uuid>/`: `map.json`, `collect-report.json`, `log`, `extract/<session>/chunk-NN.md`,
   `signals.json`, `opened.json`, `checked/`, `checks.json`, `findings.json`,
   `F-<uuid>/finding.json` (quotes; the pointer of the report),
   `selection.json`, `plan.json`, `summary.json`.
@@ -83,6 +84,10 @@ files not written since the window start.
   `nothingNew: true` and writes nothing.
 - An unknown record kind in a session file stops the run with every file and
   line; add the kind to `config.json` only after reading such a record.
+- `collect` writes `collect-report.json` next to `map.json` with the list of
+  read sessions (`read`) and skipped files (`skipped`, each with a reason:
+  `compressed` for `.zst`, `unreadable`, or `unparsable`), and prints
+  `прочитано N, пропущено M` at the end. `map.json` keeps its format.
 
 A session counts only with a real Mono load: a Claude `isMeta` user record
 starting with `Base directory for this skill: <dir>/skills/<name>` whose body
@@ -174,6 +179,17 @@ with the largest usage wins). Fields and sums follow `scripts/token-usage.mjs`:
 summary count every holder of the pass (`holders` across takeovers) with
 their subagents from the pass start, as `budgetTokens`: `tokens`
 without cache reads, which are shown apart.
+
+## measure
+
+Repeatable delivery measurement for any UTC window and product (`Mono`, `Whispr`, `Zeni` or any orchestrator product folder), independent of `collect`.
+
+- Tasks enter the window by PR merge timestamp in UTC (`--from`..`--to`), carrying all attempts of each task.
+- Computes the five R9 numbers plus cache share: first-launch-to-merge duration (median, p90); share of verification and result waiting together with CI (time-interval union without double counting, using `review.startedAt` only when `review.spent === true` and not earlier than `admitted round N`, else `verification.log` mtime, else `round N ... done`, plus `ci wait start/end` lines); worker input tokens per task and cache share; share of input tokens spent inside waiting (round wait and draft-exit CI wait, including self-written polls); CI readiness from earliest check-suite `created_at` to first and last initial conclusion, gap to round request, and reruns apart.
+- Reads Claude and Codex raw sessions (`.jsonl` and `.jsonl.zst` via `zlib.zstdDecompressSync`), taking cumulative deltas on resumed sessions, deduplicating by id, ignoring unknown record types, and reporting unreadable/corrupt files in `skipped`.
+- Reports per-executor inter-call intervals inside waiting and the share of waits violating the 5-minute goal (excluding the result call).
+- Classifies release-verification stops from `<orchestrator>/<product>/landing/release-verification/<tree>.json` (U3) into environment failures (same tree later green without edits), repeats (same failed check set as an earlier red run), and distinct failures, or «записей нет» when absent.
+- Saves GitHub answers and per-session measurements under `<data root>/measurements/<product>/<window>/` (`observations.json`, `report.json`, `section.md`). Re-running on the same window reuses `observations.json` and writes the exact same `report.json` and `section.md` byte-for-byte even if raw session files changed or disappeared. `--compare` prints the 01–14.12.2026 reference numbers and lists metrics absent from that report.
 
 ## Weekly pass
 

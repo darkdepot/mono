@@ -11,6 +11,9 @@ export const probeRoot = path.join(home, '.mono-agent-workflow/workbench-probes'
 export const workerDir = path.join(home, '.linear/local-coding-worker');
 export const inside = (dir, cwd) => cwd === dir || cwd.startsWith(dir + path.sep);
 export const wbName = name => typeof name === 'string' && /^mono-[a-z0-9][a-z0-9-]*-wb-[a-f0-9]{20}-[a-z-]+$/.test(name);
+export const isAgyProcess = file => typeof file === 'string' && file.length > 0 && /^(?:agy|antigravity)(?:\.(?:js|mjs))?$/u.test(path.basename(file));
+const ANTIGRAVITY_SENTINEL = Symbol('antigravity');
+const validSessionId = id => typeof id === 'string' && /^[\w-]+$/.test(id);
 
 class WorkerFailure extends Error {
   constructor(role) {
@@ -219,6 +222,17 @@ function identify(cwd, budget, configDir, checkSession) {
         budget.selected = worker;
         return { worker, chain };
       }
+      if (configDir === ANTIGRAVITY_SENTINEL)
+        return antigravityRegistration(worker, cwd, budget, checkSession);
+      if (typeof configDir === 'function') {
+        if (worker && isAgyProcess(worker.chain.at(-1)?.file)) {
+          const { session, started } = antigravityRegistration(worker, cwd, budget, id => checkSession?.(id, 'antigravity'));
+          return { client: 'antigravity', session, started };
+        }
+        const resolved = configDir();
+        const session = registration(worker, resolved, cwd, budget, id => checkSession?.(id, 'claude'));
+        return { client: 'claude', session, configDir: resolved };
+      }
       return registration(worker, configDir, cwd, budget, checkSession);
     } catch (error) {
       if (!(error instanceof ProcessTimeout)) throw error;
@@ -235,8 +249,8 @@ function identify(cwd, budget, configDir, checkSession) {
 // Dispatch and QA complete process reads before their first state change.
 // Only the nested checks of that operation can reuse this in-memory result.
 class CheckedOrigin {
-  constructor(cwd, kind, configDir, session) {
-    Object.assign(this, { cwd, kind, configDir, session });
+  constructor(cwd, kind, configDir, session, client = null, started = null) {
+    Object.assign(this, { cwd, kind, configDir, session, client, started });
     Object.freeze(this);
   }
 }
@@ -246,9 +260,30 @@ export function beforeStateChange(role, configDir, budget = processBudget()) {
   const kind = hostKind(role, budget);
   if ((kind === 'workbench') !== !!configDir) throw new WorkerFailure(role);
   try {
+    if (configDir === 'antigravity') {
+      const { session, started } = currentAntigravitySession(cwd, budget);
+      return new CheckedOrigin(cwd, kind, configDir, session, 'antigravity', started);
+    }
     const session = configDir && currentSession(configDir, cwd, budget);
-    return new CheckedOrigin(cwd, kind, configDir, session);
+    return new CheckedOrigin(cwd, kind, configDir, session, kind === 'workbench' ? 'claude' : null);
   } catch (error) { throw diagnostic(role, error); }
+}
+
+export function workbenchClient(role, budget = processBudget()) {
+  const cwd = fs.realpathSync('.');
+  if (budget instanceof CheckedOrigin) {
+    if (budget.cwd !== cwd) throw new WorkerFailure(role);
+    return budget.client;
+  }
+  if (budget.selected) {
+    if (budget.observed.get('cwd') !== cwd) throw new WorkerFailure(role);
+    return isAgyProcess(budget.selected.chain.at(-1)?.file) ? 'antigravity' : 'claude';
+  }
+  let origin;
+  try { origin = identify(cwd, budget); }
+  catch (error) { throw diagnostic(role, error); }
+  if (!origin.worker) return null;
+  return isAgyProcess(origin.worker.chain.at(-1)?.file) ? 'antigravity' : 'claude';
 }
 
 function otherHost(rows) {
@@ -284,6 +319,52 @@ export function currentSession(configDir, cwd, budget = processBudget(), checkSe
     return budget.session;
   }
   return identify(cwd, budget, configDir, checkSession);
+}
+
+export function currentAntigravitySession(cwd, budget = processBudget(), checkSession) {
+  if (budget instanceof CheckedOrigin) {
+    if (budget.cwd !== cwd || budget.client !== 'antigravity' || !budget.session || !Number.isFinite(budget.started))
+      throw new WorkerFailure();
+    checkSession?.(budget.session);
+    return { session: budget.session, started: budget.started };
+  }
+  return identify(cwd, budget, ANTIGRAVITY_SENTINEL, checkSession);
+}
+
+export function workbenchSession(cwd, budget = processBudget(), resolveClaudeConfigDir, checkSession) {
+  if (budget instanceof CheckedOrigin) {
+    if (budget.cwd !== cwd || !budget.session) throw new WorkerFailure();
+    if (budget.client === 'antigravity') {
+      if (!Number.isFinite(budget.started)) throw new WorkerFailure();
+      checkSession?.(budget.session, 'antigravity');
+      return { client: 'antigravity', session: budget.session, started: budget.started };
+    }
+    const configDir = resolveClaudeConfigDir();
+    if (budget.configDir !== configDir) throw new WorkerFailure();
+    checkSession?.(budget.session, 'claude');
+    return { client: 'claude', session: budget.session, configDir };
+  }
+  return identify(cwd, budget, resolveClaudeConfigDir, checkSession);
+}
+
+function antigravityRegistration(worker, cwd, budget, checkSession) {
+  if (!worker) throw new Error('не подтверждён процесс Linear Coding Worker');
+  const child = worker.chain.at(-1);
+  if (!child || !isAgyProcess(child.file)) throw new Error('не подтверждён процесс Antigravity в Linear Workbench');
+  const sessionId = process.env.ANTIGRAVITY_CONVERSATION_ID;
+  if (!validSessionId(sessionId))
+    throw new Error('нет идентификатора сессии Antigravity (ANTIGRAVITY_CONVERSATION_ID)');
+  if (fs.realpathSync('.') !== cwd)
+    throw new Error('изменилась рабочая папка сессии Antigravity');
+  let epoch;
+  try { epoch = startTime(child.pid, budget); }
+  catch (error) { if (error instanceof ProcessTimeout) throw error; }
+  if (!Number.isFinite(epoch) || epoch <= 0 || epoch > Date.now())
+    throw new Error('не подтверждено начало процесса Antigravity');
+  observe(budget, 'registration', JSON.stringify(['antigravity', child.pid, epoch, sessionId]));
+  checkSession?.(sessionId);
+  workerRead(() => checkInstance(worker, budget));
+  return { session: sessionId, started: epoch };
 }
 
 function registration(worker, configDir, cwd, budget, checkSession) {

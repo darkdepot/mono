@@ -27,6 +27,9 @@ const DEFAULT_HEADINGS = {
   en: { what: 'What', why: 'Why', outcome: 'Target outcome', unknowns: 'Unknowns' },
 };
 const KEYS = ['what', 'why', 'outcome', 'unknowns'];
+const PROJECT_KEY = /^P-[A-Z0-9]+-\d+$/;
+const PROJECT_URL = /^https:\/\/linear\.app\/[^/\s]+\/project\/\S+$/;
+const PROJECT_CARD = /<project((?:[ \t]+[\w-]+="[^"<>\r\n]*")+)[ \t]*(?:\/[ \t]*>|>[^<>\r\n]*<\/project>)/y;
 const sha256 = text => crypto.createHash('sha256').update(text, 'utf8').digest('hex');
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -167,7 +170,25 @@ function blocks(markdown, allowUnclosed = false) {
 }
 export { blocks as approvalBlocks };
 
-function ordinary(text) {
+function resolveCard(attrs, cards) {
+  const fields = new Map();
+  for (const [, key, value] of attrs.matchAll(/([\w-]+)="([^"]*)"/g)) {
+    if (fields.has(key)) return null;
+    fields.set(key, value);
+  }
+  if ([...fields.keys()].some(key => !['id', 'href', 'label'].includes(key))) return null;
+  const id = fields.get('id');
+  if (!uuid(id)) return null;
+  if (cards.self && id === cards.self.uuid) {
+    if (fields.has('href') && (!cards.self.url || fields.get('href') !== cards.self.url)) return null;
+    return cards.self.id;
+  }
+  const ref = cards.refs.get(id);
+  if (!ref || fields.get('href') !== ref.url) return null;
+  return ref.id;
+}
+
+function ordinary(text, cards = null) {
   const sourceLines = text.split('\n');
   // Block structure uses source lines, before inline spans can hide markers or
   // introduce synthetic whitespace. Fences and headings were handled by blocks/sections.
@@ -202,6 +223,17 @@ function ordinary(text) {
         append(span, true); i = end + run.length; continue;
       }
       append(run); i += run.length;
+    } else if (cards && text[i] === '<' && text.startsWith('<project', i)) {
+      let slashes = 0;
+      for (let j = i - 1; j >= 0 && text[j] === '\\'; j--) slashes++;
+      PROJECT_CARD.lastIndex = i;
+      const match = slashes % 2 === 0 ? PROJECT_CARD.exec(text) : null;
+      const end = match ? PROJECT_CARD.lastIndex : -1;
+      const prevEmitted = lines.at(-1).parts.at(-1)?.text ?? '';
+      const resolved = match && !/[\p{L}\p{N}]$/u.test(text.slice(0, i)) && !/[\p{L}\p{N}]$/u.test(prevEmitted) && !/^[\p{L}\p{N}]/u.test(text.slice(end))
+        ? resolveCard(match[1], cards) : null;
+      if (resolved) { append(resolved); i = end; continue; }
+      append(text[i++]);
     } else if (text[i] === '\\' && text[i + 1] && /[\\`*\[\]_#>]/.test(text[i + 1])) {
       const next = text[i + 1];
       append(/[*\[\]_#>]/.test(next) ? next : text.slice(i, i + 2)); i += 2;
@@ -245,10 +277,10 @@ function sections(markdown, headings, requireUnknowns = true, rejectOutside = fa
   return found;
 }
 
-function normalized(section) {
+function normalized(section, cards = null) {
   const lines = [];
   let prose = [];
-  const flush = () => { if (prose.length) lines.push(...ordinary(prose.join('\n'))); prose = []; };
+  const flush = () => { if (prose.length) lines.push(...ordinary(prose.join('\n'), cards)); prose = []; };
   for (const block of section) {
     if (block.fenced) { flush(); lines.push({ text: block.text, list: false, literal: true, fenced: true }); }
     else prose.push(block.text);
@@ -265,8 +297,8 @@ function normalized(section) {
   return result;
 }
 
-function freshnessText(section) {
-  const lines = normalized(section);
+function freshnessText(section, cards = null) {
+  const lines = normalized(section, cards);
   return lines.filter((line, index) => {
     const previous = lines[index - 1], next = lines[index + 1];
     return !(line.text === '' && previous?.text && !previous.fenced && !previous.list && next?.list);
@@ -303,19 +335,21 @@ function approvedRecord(comment, projectId, headings) {
   return { recordId: comment.id, fingerprint, found };
 }
 
-export function checkIdea({ mode, project, records, approval, since = IDEA_GATE_DEFAULT_SINCE, headings, issueOnlySeam, issueContext } = {}) {
+export function checkIdea({ mode, project, records, approval, since = IDEA_GATE_DEFAULT_SINCE, headings, issueOnlySeam, issueContext, references } = {}) {
   const projectId = typeof project?.id === 'string' ? project.id : null;
   if (!Number.isFinite(date(since, true))) return verdict('bad-since', projectId);
   try {
     if (!['fresh', 'approved'].includes(mode)) fail('read-failed');
     if (issueOnlySeam !== undefined) {
       if (project || (issueContext && issueContext.projectId !== null)) fail('other-project');
+      if (references !== undefined) fail('reference-read-failed');
       return verdict(issueOnlySeam?.package_kind === 'issue-only' && issueOnlySeam?.lifecycle_state_entity === 'issue' &&
         issueOnlySeam?.approval_status === 'approved-fresh' ? 'issue-only' : 'no-record');
     }
     if (!object(project) || !uuid(project.id) || !Number.isFinite(date(project.createdAt)) ||
         typeof project.body !== 'string' || typeof project.status !== 'string' || typeof project.language !== 'string' ||
         !object(records) || records.complete !== true || !Array.isArray(records.comments)) fail('read-failed');
+    const refs = normalizeReferences(references, project);
     headings = headingDictionary(headings ?? project.language);
     if (issueContext && issueContext.projectId !== project.id) fail('other-project');
     const ids = new Set();
@@ -346,13 +380,18 @@ export function checkIdea({ mode, project, records, approval, since = IDEA_GATE_
     if (mode === 'fresh') {
       const live = sections(project.body, headings, false);
       live.unknowns = selected.found.unknowns;
+      const selfKey = text(project.key) && PROJECT_KEY.test(project.key) ? project.key : null;
+      const selfUrl = text(project.url) ? project.url : null;
+      const cards = selfKey || refs.size
+        ? { self: selfKey ? { uuid: project.id, id: selfKey, url: selfUrl } : null, refs }
+        : null;
       if (fingerprintSections(live, headings) !== selected.fingerprint &&
-          KEYS.some(key => freshnessText(live[key]) !== freshnessText(selected.found[key])))
+          KEYS.some(key => freshnessText(live[key], cards) !== freshnessText(selected.found[key], cards)))
         return verdict('stale', projectId, selected.recordId, selected.fingerprint);
     }
     return verdict('pass', projectId, selected.recordId, selected.fingerprint);
   } catch (error) {
-    return verdict(['other-project', 'missing-heading', 'duplicate-heading', 'unsupported-format', 'read-failed'].includes(error.code) ? error.code : 'read-failed', projectId);
+    return verdict(['other-project', 'missing-heading', 'duplicate-heading', 'unsupported-format', 'reference-read-failed', 'read-failed'].includes(error.code) ? error.code : 'read-failed', projectId);
   }
 }
 
@@ -489,19 +528,32 @@ function readResponse(file, code) {
   return value;
 }
 
-// Only record consumes these additional reads. A reference never becomes the target.
-function projectReferences(files, project) {
-  const refs = new Map(), keys = new Set([project.id]), urls = new Set([project.url]);
-  for (const file of files ?? []) {
-    const { id, uuid: ref, url } = readResponse(file, 'reference-read-failed');
-    if (!uuid(ref) || ref === project.uuid || !text(id) || !/^P-[A-Z0-9]+-\d+$/.test(id) ||
-        !text(url) || !/^https:\/\/linear\.app\/[^/\s]+\/project\/\S+$/.test(url) ||
+function normalizeReferences(entries, project) {
+  if (entries === undefined) return new Map();
+  if (!Array.isArray(entries)) fail('reference-read-failed');
+  const refs = new Map();
+  const keys = new Set(text(project.key) ? [project.key] : []);
+  const urls = new Set(text(project.url) ? [project.url] : []);
+  for (const entry of entries) {
+    if (!object(entry)) fail('reference-read-failed');
+    const { id, uuid: ref, url } = entry;
+    if (!uuid(ref) || ref === project.id || !text(id) || !PROJECT_KEY.test(id) ||
+        !text(url) || !PROJECT_URL.test(url) ||
         refs.has(ref) || keys.has(id) || urls.has(url)) fail('reference-read-failed');
     refs.set(ref, { id, url });
     keys.add(id);
     urls.add(url);
   }
   return refs;
+}
+
+function readReferenceFiles(files) {
+  return files?.map(file => readResponse(file, 'reference-read-failed'));
+}
+
+// Only record, verify and check --mode fresh consume these additional reads. A reference never becomes the target.
+function projectReferences(files, project) {
+  return normalizeReferences(readReferenceFiles(files) ?? [], { id: project.uuid, key: project.id, url: project.url });
 }
 
 function briefWords(prose, project, refs) {
@@ -751,7 +803,9 @@ function readDump(root, raw, config, { elidedBodies = false } = {}) {
   if (!object(raw) || !uuid(raw.uuid)) fail('read-failed');
   const headings = configuredHeadings(config);
   const project = { id: raw.uuid, createdAt: raw.createdAt, status: raw.status?.name,
-    body: raw.description, language: 'custom' };
+    body: raw.description, language: 'custom',
+    ...(typeof raw.id === 'string' ? { key: raw.id } : {}),
+    ...(typeof raw.url === 'string' ? { url: raw.url } : {}) };
   return { project, records: { complete: true, comments: readCommentDump(root, { elidedBodies }) }, headings };
 }
 
@@ -795,10 +849,11 @@ function verifyDump(options, config) {
   const matches = comments.filter(comment => comment.body.replace(/[\r\n]+$/, '') === expected);
   if (!matches.length) return verdict('no-record', projectId);
   if (matches.length !== 1) fail('read-failed');
+  const references = readReferenceFiles(options['--reference-read']);
   // Select the exact comment, ignoring only trailing line endings: fresh must not pick another
   // approval or accept the legacy migration exception for a missing new write.
   return checkIdea({ mode: 'fresh', project, records: { complete: true, comments: matches },
-    headings, since: config.ideaGate?.since ?? IDEA_GATE_DEFAULT_SINCE });
+    headings, since: config.ideaGate?.since ?? IDEA_GATE_DEFAULT_SINCE, references });
 }
 
 export function latestApproval(comments, marker, required, optional = []) {
@@ -1063,6 +1118,7 @@ const VERIFY_REASONS = {
   'duplicate-heading': 'заголовок повторён; устраните повтор и проверьте одобренную версию',
   'unsupported-format': 'формат текста не поддерживается; оставьте четыре раздела без текста вне них, таблиц и вложенных списков',
   'bad-since': 'в пакете не задана корректная дата начала проверки; исправьте установку или настройку',
+  'reference-read-failed': BRIEF_ERRORS['reference-read-failed'],
   'read-failed': 'ответы Linear, страницы или настройки неполны либо повреждены; сохраните проект и все страницы заново',
 };
 function authoringMain(argv) {
@@ -1073,7 +1129,7 @@ function authoringMain(argv) {
       verify: ['--project', '--dump', '--expect', '--config'], helper: ['--host', '--config'] }[command];
     while (argv.length) {
       const key = argv.shift();
-      if (command === 'record' && key === '--reference-read') {
+      if (['record', 'verify'].includes(command) && key === '--reference-read') {
         if (!argv.length || argv[0].startsWith('--')) fail('reference-read-failed');
         (options[key] ??= []).push(argv.shift());
         continue;
@@ -1081,7 +1137,7 @@ function authoringMain(argv) {
       if (!allowed.includes(key) || key in options || !argv.length || argv[0].startsWith('--')) fail('read-failed');
       options[key] = argv.shift();
     }
-    if (options['--reference-read'] && !options['--project']) fail('read-failed');
+    if (options['--reference-read'] && command === 'record' && !options['--project']) fail('read-failed');
     const config = options['--config'] ? readSettings({ file: options['--config'], overlay: command === 'helper' }).merged : {};
     validateIdeaGate(config.ideaGate);
     if (command === 'record') return recordIdea(options, config);
@@ -1095,13 +1151,13 @@ function authoringMain(argv) {
     result = verifyDump(options, config);
   } catch (error) {
     const briefError = command === 'record' && Object.hasOwn(BRIEF_ERRORS, error.code);
-    result = verdict(briefError || ['bad-since', 'other-project', 'bad-record', 'missing-heading', 'duplicate-heading', 'unsupported-format'].includes(error.code)
+    result = verdict(briefError || ['bad-since', 'other-project', 'bad-record', 'missing-heading', 'duplicate-heading', 'unsupported-format', 'reference-read-failed'].includes(error.code)
       ? error.code : 'read-failed', options['--project'] ?? null);
   }
   const pass = result.code === 'pass';
   if (['record', 'verify'].includes(command)) {
     console.log(pass ? 'Готово' : result.code === 'stale' ? 'Нужно новое утверждение: тело проекта изменилось; покажите владельцу текущую версию'
-      : BRIEF_ERRORS[result.code] ? `Стоп: ${BRIEF_ERRORS[result.code]}. Прочитайте бриф и проект из Linear заново после записи и повторите команду.`
+      : command === 'record' && BRIEF_ERRORS[result.code] ? `Стоп: ${BRIEF_ERRORS[result.code]}. Прочитайте бриф и проект из Linear заново после записи и повторите команду.`
       : `Стоп: ${VERIFY_REASONS[result.code] ?? VERIFY_REASONS['read-failed']}`);
     console.log(JSON.stringify(result));
   } else console.log(`idea-gate: fail: ${result.code} project=${result.projectId}`);
@@ -1261,9 +1317,9 @@ function main(argv) {
   if (argv.length === 1 && argv[0] === '--help') {
     console.log(`Usage: idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR [--brief-draft FILE]
        idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR --project UUID --brief URL --brief-draft FILE --brief-read FILE --project-read FILE [--reference-read FILE ...] [--decision FILE]
-       idea-gate.mjs verify --project UUID --dump DIR --expect COMMENT --config CONFIG
+       idea-gate.mjs verify --project UUID --dump DIR --expect COMMENT --config CONFIG [--reference-read FILE ...]
        idea-gate.mjs helper --host claude-code|codex [--config CONFIG]
-       idea-gate.mjs check --mode fresh --dump DIR --config CONFIG
+       idea-gate.mjs check --mode fresh --dump DIR --config CONFIG [--reference-read FILE ...]
        idea-gate.mjs check --mode fresh|approved --snapshot DIR [--config CONFIG]
        idea-gate.mjs research --snapshot DIR [--config CONFIG]
        idea-gate.mjs route|design|tech|initiative --mode fresh --dump DIR [--config CONFIG]
@@ -1307,6 +1363,11 @@ It never gates work; exit 1 means findings to fix before writing.`);
     const command = argv.shift(), options = {};
     while (argv.length) {
       const key = argv.shift();
+      if (command === 'check' && key === '--reference-read') {
+        if (!argv.length || argv[0].startsWith('--')) fail('reference-read-failed');
+        (options[key] ??= []).push(argv.shift());
+        continue;
+      }
       if (!['--mode', '--snapshot', '--dump', '--config'].includes(key) || key in options || !argv.length) fail('read-failed');
       options[key] = argv.shift();
     }
@@ -1323,6 +1384,7 @@ It never gates work; exit 1 means findings to fix before writing.`);
     const project = command === 'check' && snapshot ? optionalJson(path.join(snapshot, 'idea/project.json')) : undefined;
     projectId = raw?.uuid ?? project?.id ?? null;
     if (options['--dump'] && (command !== 'check' || options['--mode'] !== 'fresh' || !options['--config'])) fail('read-failed');
+    if (options['--reference-read'] && (command !== 'check' || options['--mode'] !== 'fresh' || !options['--dump'])) fail('read-failed');
     const config = options['--config'] ? readJson(options['--config']) : {};
     try { validateIdeaGate(config.ideaGate); } catch (error) {
       fail(error.code === 'bad-since' ? 'bad-since' : 'read-failed');
@@ -1336,7 +1398,8 @@ It never gates work; exit 1 means findings to fix before writing.`);
       if (!Number.isFinite(date(since, true))) fail('bad-since');
       if (options['--dump']) {
         const input = readDump(options['--dump'], raw, config);
-        result = checkIdea({ ...input, mode: 'fresh', since });
+        const references = readReferenceFiles(options['--reference-read']);
+        result = checkIdea({ ...input, mode: 'fresh', since, references });
       } else {
         const lane = optionalJson(path.join(snapshot, 'issue-only.json'));
         const approval = optionalJson(path.join(snapshot, 'approval.json'));
@@ -1348,7 +1411,7 @@ It never gates work; exit 1 means findings to fix before writing.`);
       }
     } else fail('read-failed');
   } catch (error) {
-    result = verdict(['bad-since', 'missing-heading', 'duplicate-heading', 'unsupported-format'].includes(error.code) ? error.code : 'read-failed', projectId);
+    result = verdict(['bad-since', 'missing-heading', 'duplicate-heading', 'unsupported-format', 'reference-read-failed'].includes(error.code) ? error.code : 'read-failed', projectId);
   }
   console.log(`${research ? 'research-gate' : 'idea-gate'}: ${result.ok ? 'pass' : 'fail'}: ${result.code} project=${result.projectId}`);
   if (result.ok) console.log(JSON.stringify(result));

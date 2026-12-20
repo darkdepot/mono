@@ -263,7 +263,7 @@ node <корень>/scripts/idea-gate.mjs record --project <id> --draft <пап�
 Прочитай проект и все страницы его комментариев, оба чтения в одном сообщении.
 Сохрани в `<папка>/linear/` только поля, которые читает скрипт, значения без изменений:
 
-- `project.json`: `uuid`, `createdAt`, `status` с его `name`, `description`;
+- `project.json`: `uuid`, `createdAt`, `status` с его `name`, `description` (если в описании есть номер самого проекта, оставь также `id` и `url`);
 - `comments-1.json`, `comments-2.json`…: `comments`, `hasNextPage`, `cursor`, если есть;
   у каждого комментария `id`, `createdAt`, `updatedAt` и `body`. Поле `body` можно
   опустить только у комментариев без строки `mono-idea`; сомневаешься, оставь.
@@ -283,6 +283,8 @@ node <корень>/scripts/idea-gate.mjs record --project <id> --draft <пап�
 node <корень>/scripts/idea-gate.mjs verify --project <id> --dump <папка>/linear \
   --expect <папка>/comment.md --config <конфиг>
 ```
+
+Если Linear заменил в `description` номер другого проекта карточкой, передай к команде по одному `--reference-read <папка>/<номер>.json` с полным ответом `get_project` этого проекта (те же файлы, что на шаге 3; если номер был только в описании, сначала подтверди свой проект, затем прочитай соседний через `get_project`).
 
 Скрипт проверяет, что прочитаны все страницы, находит именно комментарий из `--expect`
 (завершающие переводы строки не важны) и прогоняет ту же проверку, что оркестратор

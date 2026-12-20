@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
-  AuditError, compareTags, isFile, isoNow, readJson, readQueue, readState, TagIndex,
+  AuditError, compareTags, isDirectory, isFile, isoNow, readJson, readQueue, readState, TagIndex,
 } from "./lib.mjs";
 import { setup } from "./commands.mjs";
 import { METRICS, normalizeSpace, passInput, passSpend, readRegistry, runFile, withPass } from "./review.mjs";
@@ -230,7 +230,7 @@ function issueRef(finding) {
   return linear?.url ? `${id} ${linear.url}` : id;
 }
 
-export function renderReport({ passUuid, map, findings, selection, signals, opened, checks, stages = null, key = "report", revision = 0 }) {
+export function renderReport({ passUuid, map, findings, selection, signals, opened, checks, stages = null, key = "report", revision = 0, measurements = [] }) {
   const byId = new Map(findings.map((finding) => [finding.id, finding]));
   const lines = [];
   lines.push(`Проход ${passUuid}${revision ? `, правка ${revision}` : ""}. Окно ${map.window.start} — ${map.window.end}.`);
@@ -270,6 +270,13 @@ export function renderReport({ passUuid, map, findings, selection, signals, open
   for (const entry of checks?.dropped || []) reasons[entry.reason] = (reasons[entry.reason] || 0) + 1;
   lines.push(`Снято при проверке: ${checks?.dropped?.length || 0}${checks?.dropped?.length ? ` (${counts(reasons)})` : ""}.`);
   lines.push("");
+  for (const measurement of measurements || []) {
+    const text = typeof measurement === "string" ? measurement.trim() : String(measurement?.section || "").trim();
+    if (text) {
+      lines.push(text);
+      lines.push("");
+    }
+  }
   const outcomes = [
     ...findings.map((finding) => `${finding.id} ${finding.outcome}`),
     ...selection.triage.filter((entry) => entry.carried).map((entry) => `${entry.id} queued-again`),
@@ -348,7 +355,55 @@ function passesForGuard(passUuid, findings, selection) {
   return passes;
 }
 
-function desiredOps({ passUuid, config, map, inputs, stages }) {
+function loadMeasurementsForPass(dataRoot, map) {
+  const root = path.join(dataRoot, "measurements");
+  if (!isDirectory(root)) return [];
+  const mapStart = Date.parse(map?.window?.start || "");
+  const mapEnd = Date.parse(map?.window?.end || "");
+  const mapStartDay = String(map?.window?.start || "").slice(0, 10);
+  const mapEndDay = String(map?.window?.end || "").slice(0, 10);
+  const sections = [];
+  for (const prod of fs.readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
+    const prodDir = path.join(root, prod.name);
+    let best = null;
+    for (const win of fs.readdirSync(prodDir, { withFileTypes: true }).filter((e) => e.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
+      const reportFile = path.join(prodDir, win.name, "report.json");
+      const sectionFile = path.join(prodDir, win.name, "section.md");
+      if (!isFile(reportFile) || !isFile(sectionFile)) continue;
+      try {
+        const rep = readJson(reportFile);
+        const section = fs.readFileSync(sectionFile, "utf8").trim();
+        if (!section) continue;
+        const repStart = Date.parse(rep?.window?.start || "");
+        const repEnd = Date.parse(rep?.window?.end || "");
+        const exact = rep?.window?.start === map?.window?.start && rep?.window?.end === map?.window?.end;
+        const sameDays = String(rep?.window?.start || "").slice(0, 10) === mapStartDay && String(rep?.window?.end || "").slice(0, 10) === mapEndDay;
+        if (Number.isFinite(mapStart) && Number.isFinite(mapEnd)) {
+          if (!Number.isFinite(repStart) || !Number.isFinite(repEnd)) continue;
+          if (!exact) {
+            if (repEnd <= mapStart || repStart >= mapEnd) continue;
+            const overlap = Math.min(repEnd, mapEnd) - Math.max(repStart, mapStart);
+            const minSpan = Math.min(repEnd - repStart, mapEnd - mapStart);
+            if (!sameDays && minSpan > 0 && overlap * 2 < minSpan) continue;
+          }
+        }
+        const rank = exact ? 3 : sameDays ? 2 : 1;
+        const candidate = { rank, repEnd: repEnd || 0, repStart: repStart || 0, slug: win.name, section };
+        if (
+          !best ||
+          candidate.rank > best.rank ||
+          (candidate.rank === best.rank && (candidate.repEnd > best.repEnd || (candidate.repEnd === best.repEnd && (candidate.repStart > best.repStart || (candidate.repStart === best.repStart && candidate.slug > best.slug)))))
+        ) {
+          best = candidate;
+        }
+      } catch { /* skip unreadable measurement */ }
+    }
+    if (best) sections.push(best.section);
+  }
+  return sections;
+}
+
+function desiredOps({ passUuid, config, map, inputs, stages, measurements = [] }) {
   const { findings, selection } = inputs;
   const byId = new Map([...findings, ...(selection.carried || [])].map((finding) => [finding.id, finding]));
   const ops = [];
@@ -357,7 +412,7 @@ function desiredOps({ passUuid, config, map, inputs, stages }) {
     type: "create-document",
     title: `Разбор сессий: ${ruDate(map.window.end)}`,
     ...reportParent(config),
-    body: renderReport({ passUuid, map, ...inputs, stages }),
+    body: renderReport({ passUuid, map, ...inputs, stages, measurements }),
   });
   for (const entry of selection.triage) {
     const finding = byId.get(entry.id);
@@ -419,7 +474,8 @@ export function plan(options = {}) {
     }
     const inputs = passInputs(dataRoot, passUuid);
     const stages = new Set(new TagIndex(repo).skillNames());
-    const desired = desiredOps({ passUuid, config, map, inputs, stages });
+    const measurements = loadMeasurementsForPass(dataRoot, map);
+    const desired = desiredOps({ passUuid, config, map, inputs, stages, measurements });
     const context = guardContext(dataRoot, passUuid, config, inputs);
     refuseUnsafe(desired, context);
     const fresh = (op) => ({ ...op, marker: marker(passUuid, op.key), status: "planned", checks: 0 });
@@ -446,12 +502,12 @@ export function plan(options = {}) {
       } else if (normalizeSpace(lastContent) !== normalizeSpace(newReport.body)) {
         if (last.type === "update-document" && !REACHED(last)) {
           const revision = Number(last.key.split(".")[1]);
-          Object.assign(last, { title: newReport.title, body: renderReport({ passUuid, map, ...inputs, stages, key: last.key, revision }), content: newReport.body });
+          Object.assign(last, { title: newReport.title, body: renderReport({ passUuid, map, ...inputs, stages, key: last.key, revision, measurements }), content: newReport.body });
           refuseUnsafe([last], context);
         } else {
           const revision = current.ops.filter((op) => op.type === "update-document").length + 1;
           const key = `report.${revision}`;
-          const body = renderReport({ passUuid, map, ...inputs, stages, key, revision });
+          const body = renderReport({ passUuid, map, ...inputs, stages, key, revision, measurements });
           const update = { key, type: "update-document", title: newReport.title, target: null, body, content: newReport.body, marker: marker(passUuid, key), status: "planned", checks: 0 };
           refuseUnsafe([update], context);
           current.ops.push(update);

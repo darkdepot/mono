@@ -63,9 +63,9 @@
   "claude": {
     "knownRecordTypes": [
       "user", "assistant", "attachment", "system", "summary", "progress",
-      "agent-name", "ai-title", "api-request", "api-request-blob", "api-request-shape",
+      "agent-name", "agent-setting", "ai-title", "api-request", "api-request-blob", "api-request-route", "api-request-shape",
       "artifact-autoreact-ledger", "artifact-comment-monitor", "atis-latch", "bridge-session",
-      "cost-state", "custom-title", "data-flow-incomplete", "data-flow-records", "derived-from",
+      "cost-state", "custom-title", "data-flow-incomplete", "data-flow-records", "denial-counts", "derived-from",
       "dev-mods", "file-history-delta", "file-history-snapshot", "fork-context-ref", "frame-link",
       "last-prompt", "launched", "mode", "permission-mode", "pr-link", "queue-operation",
       "relocated", "result", "session-owner", "started", "tools-used", "worktree-state"

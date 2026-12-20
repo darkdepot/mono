@@ -101,6 +101,23 @@ export function section(text, title, required = false) {
   return node ? sourceText(document, node.start, node.end) : "";
 }
 
+// Extracts the T-shirt size forecast from the Issue's `Зависимости` section (`Размер: M, ...`),
+// ignoring fenced blocks and other sections. Returns XS|S|M|L|XL or null when absent or ambiguous.
+export function extractSizeForecast(issueText) {
+  if (typeof issueText !== "string" || !issueText) return null;
+  const document = parseDocument(issueText);
+  let node;
+  try { node = findSection(document, "Зависимости", false); } catch { return null; }
+  if (!node) return null;
+  const found = [];
+  for (const rawLine of visibleText(document, node).split("\n").slice(1)) {
+    const match = /^(?:[-*]\s+)?(?:\*\*)?Размер(?:\*\*)?:(?:\*\*)?\s*(?:\*\*)?(XS|S|M|L|XL)(?:\*\*)?(?:[\s,;.(]|$)/u.exec(rawLine.trim());
+    if (match) found.push(match[1]);
+  }
+  const unique = [...new Set(found)];
+  return unique.length === 1 ? unique[0] : null;
+}
+
 function definitions(document, name) {
   return [...walk(document.root)].filter(node => node.id).map(node => ({
     node, id: node.id, document: name, start: node.start, end: node.type === "heading" ? node.contentEnd : node.end,

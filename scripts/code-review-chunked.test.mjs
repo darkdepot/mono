@@ -50,7 +50,7 @@ function fakeClis(t, { stderrExtra = '', fail = false } = {}) {
   fs.appendFileSync(log,JSON.stringify({engine:'codex',length:[...input].length,files:c.group?.files??null})+'\\n');
   console.log(JSON.stringify({type:'thread.started',thread_id:'fixture'}));
   if(${fail}||[...input].length>${CODEX_INPUT_LIMIT}){process.stderr.write(${JSON.stringify(stderrExtra)}+'Error: Input exceeds the maximum length of ${CODEX_INPUT_LIMIT} characters (code -32602) input_too_large\\n');process.exit(1);}
-  if(c.remarks){emit({completed:true,verdicts:c.remarks.map(r=>({id:r.id,verdict:r.id==='B1'&&c.diff.includes('NEEDS_FIX_MARKER')?'needs-fix':'confirmed',reason:'Checked against '+(c.group?.files??['whole diff']).join(', ')}))});return;}
+  if(c.remarks){emit({completed:true,verdicts:c.remarks.map(r=>({id:r.id,verdict:r.id==='B1'&&c.diff.includes('NEEDS_FIX_MARKER')?'needs-fix':'confirmed',weight:r.id==='B1'&&c.diff.includes('NEEDS_FIX_MARKER')?'P1':'P2',harm:r.id==='B1'&&c.diff.includes('NEEDS_FIX_MARKER'),reason:'Checked against '+(c.group?.files??['whole diff']).join(', ')}))});return;}
   if(input.includes('# Finding checker')){emit({completed:true,verdicts:c.findings.map(f=>({id:f.id,outcome:'confirmed',weight:'P1',danger:false,dangerCase:null,dangerReason:'Diagnostic-only path with no data, security or gate effect.',origin:'introduced',mergeKey:f.class+' '+f.file,outOfContract:false,riskRaised:false,reason:'Still reachable.',closed:false,newEvidence:false,codeQuote:'',bypassRepro:''}))});return;}
   const files=c.focusFiles??c.files;
   emit({completed:true,reviewedFiles:files,findings:files.filter(file=>file.startsWith('flagged')).map(file=>({danger:false,class:'missing-validation',file,anchor:'anchor '+file,line:3,title:'Invalid input is accepted',trigger:'value is negative',evidence:file+' returns value without validation'}))});
@@ -64,7 +64,7 @@ function fakeClis(t, { stderrExtra = '', fail = false } = {}) {
   console.log(JSON.stringify({type:'system',subtype:'init',tools:['Read','Glob','Grep','StructuredOutput'],mcp_servers:[]}));
   // Like a real model, a prompt far past the context window is refused.
   if(${fail}||[...input].length>1000000){console.log(JSON.stringify({type:'result',subtype:'error_during_execution',is_error:true}));process.stderr.write(${JSON.stringify(stderrExtra)}+'Error: Input exceeds the maximum length of ${CODEX_INPUT_LIMIT} characters (code -32602) input_too_large\\n');process.exit(1);}
-  if(c.remarks){console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{completed:true,verdicts:c.remarks.map(r=>({id:r.id,verdict:r.id==='B1'&&c.diff.includes('NEEDS_FIX_MARKER')?'needs-fix':'confirmed',reason:'Checked against '+(c.group?.files??['whole diff']).join(', ')}))}}));return;}
+  if(c.remarks){console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{completed:true,verdicts:c.remarks.map(r=>({id:r.id,verdict:r.id==='B1'&&c.diff.includes('NEEDS_FIX_MARKER')?'needs-fix':'confirmed',weight:r.id==='B1'&&c.diff.includes('NEEDS_FIX_MARKER')?'P1':'P2',harm:r.id==='B1'&&c.diff.includes('NEEDS_FIX_MARKER'),reason:'Checked against '+(c.group?.files??['whole diff']).join(', ')}))}}));return;}
   if(input.includes('# Finding checker')){console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{completed:true,verdicts:c.findings.map(f=>({id:f.id,outcome:'confirmed',weight:'P1',danger:false,dangerCase:null,dangerReason:'Diagnostic-only path with no data, security or gate effect.',origin:'introduced',mergeKey:f.class+' '+f.file,outOfContract:false,riskRaised:false,reason:'Still reachable.',closed:false,newEvidence:false,codeQuote:'',bypassRepro:''}))}}));return;}
   const files=c.focusFiles??c.files;
   console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{completed:true,reviewedFiles:files,findings:files.filter(file=>file.startsWith('flagged')).map(file=>({danger:false,class:'missing-validation',file,anchor:'anchor '+file,line:3,title:'Invalid input is accepted',trigger:'value is negative',evidence:file+' returns value without validation'}))}}));
@@ -246,8 +246,28 @@ test('MONO-486 review fix: the remark check of an oversize change goes in file g
   assert.ok(result.groups >= 2 && prompts.length === result.groups, JSON.stringify(prompts));
   assert.ok(prompts.every(prompt => prompt.length <= 1000000));
   assert.deepEqual([...new Set(prompts.flatMap(prompt => prompt.files))].sort(), ['alpha.mjs', 'beta.mjs', 'gamma.mjs']);
-  assert.deepEqual(result.verdicts.map(verdict => [verdict.id, verdict.verdict]), [['B1', 'needs-fix'], ['T2', 'confirmed']]);
+  assert.deepEqual(result.verdicts.map(verdict => [verdict.id, verdict.verdict, verdict.weight, verdict.harm]), [['B1', 'needs-fix', 'P1', true], ['T2', 'confirmed', 'P2', false]]);
   assert.match(result.verdicts[0].reason, /^group \d\/\d: Checked against .*gamma\.mjs/);
+  // MONO-889: merging groups keeps the heaviest weight and any harm across all groups even when an earlier group already returned needs-fix.
+  let callIndex = 0;
+  const merged = await runRemarkCheck({ worktree: f.worktree, head: f.request.head, base: f.request.base, remarks: [remark('B1', { decision: 'deferred' }), remark('T2', { decision: 'deferred' })], packRoot }, {
+    promptLimits: { codex: 600000 },
+    runRole: async () => {
+      const n = ++callIndex;
+      return {
+        response: {
+          completed: true,
+          verdicts: n === 1
+            ? [{ id: 'B1', verdict: 'needs-fix', weight: 'P2', harm: false, reason: 'minor defect' }, { id: 'T2', verdict: 'confirmed', weight: 'P3', harm: false, reason: 'ok in g1' }]
+            : [{ id: 'B1', verdict: 'confirmed', weight: 'P0', harm: true, reason: 'data loss in g2' }, { id: 'T2', verdict: 'confirmed', weight: 'P2', harm: false, reason: 'ok in g2' }],
+        },
+        elapsedMs: 1,
+        usage: null,
+      };
+    },
+  });
+  assert.ok(merged.groups >= 2);
+  assert.deepEqual(merged.verdicts.map(v => [v.id, v.verdict, v.weight, v.harm]), [['B1', 'needs-fix', 'P0', true], ['T2', 'confirmed', 'P2', false]]);
   // A single hunk that cannot fit is named before any role runs.
   let calls = 0;
   await assert.rejects(runRemarkCheck({ worktree: f.worktree, head: f.request.head, base: f.request.base, remarks: [remark('B1')], packRoot },

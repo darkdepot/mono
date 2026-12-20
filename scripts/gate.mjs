@@ -8,7 +8,7 @@ import { atomicJson, canonical, digest, readJson, flags, identity, isMain, proce
 import { selectWorkerAttempt } from "./worker-transport.mjs";
 import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries, deliveryTiming } from "./orchestrator/command-state.mjs";
 
-import { runReviewRound, prRemarkFindings, blocksReviewLanding, ROUND_LIMIT } from './code-review.mjs';
+import { runReviewRound, prRemarkFindings, blocksReviewLanding, remarkCheckEscalates, ROUND_LIMIT } from './code-review.mjs';
 import { roundLimit, elapsed, timestamp } from './timing.mjs';
 import { powerEvents, awakeWindow } from './qa-sleep.mjs';
 import { greptileCertificateLines } from './ship-certificate.mjs';
@@ -23,6 +23,7 @@ import { ghJson, githubRepo, readPrIssueComments, readPrPublications, SHIP_MARKE
 import { greenShipHistory, lateRemarks, verifiesGreptileFix, commentId, isShipReply, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, urgentGreptileReply, threadEvidence, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
   waitingForGreptile, readAcceptedCalls, readGreptileDecision, greptileCallReason, requestGreptileCall, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
+import { measureChangeSize, sizeReasons, formatSizeLine, formatSizeWarningReasons, SIZE_THRESHOLDS } from './change-size.mjs';
 // MONO-548: the built-in review bots come from the pack's defaults file: required for Ship and recognized.
 const BOTS = packDefaults().reviewBots;
 
@@ -363,7 +364,7 @@ const isCleanReceipt = (receipt, base, contractDigest) =>
   (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest) &&
   receipt.consistency?.passed !== false &&
   !leftover(receipt.review?.record).some(blocksReviewLanding);
-function remarkSettled(remark, cleanReceipts, record) {
+function remarkSettled(remark, cleanReceipts, record, urgent = Boolean(remark.urgent)) {
   const [{ key }] = prRemarkFindings([remark]);
   const existing = record?.findings?.find(finding => finding.key === key);
   if (remark.source === 'ci' && !existing) {
@@ -373,42 +374,83 @@ function remarkSettled(remark, cleanReceipts, record) {
   }
   if (!existing || !['closed', 'rejected'].includes(existing.status)) return false;
   if (existing.evidence !== remark.body) return false;
-  if (remark.urgent && existing.unchecked !== false) return false;
+  if (urgent && existing.unchecked !== false) return false;
   return cleanReceipts.some(receipt =>
     receipt.prRemarks?.some(prior => canonical(prior) === canonical(remark)) &&
     receipt.review?.record?.findings?.some(finding =>
       finding.key === key && ['closed', 'rejected'].includes(finding.status) &&
-      finding.evidence === remark.body && (!remark.urgent || finding.unchecked === false)));
+      finding.evidence === remark.body && (!urgent || finding.unchecked === false)));
+}
+function loadRemarkChecks(heads, { remarkChecks = null, remarkCheck = null, root = null, worktree = null } = {}) {
+  const out = [];
+  const addEntry = entry => {
+    if (!entry) return;
+    if (typeof entry === 'string') {
+      try {
+        if (fs.lstatSync(entry).isFile()) out.push(readJson(entry));
+      } catch { /* unreadable or missing check file */ }
+    } else if (typeof entry === 'object') {
+      out.push(entry);
+    }
+  };
+  for (const item of Array.isArray(remarkChecks) ? remarkChecks : remarkChecks ? [remarkChecks] : []) addEntry(item);
+  addEntry(remarkCheck);
+  const dirs = [root && path.join(root, 'reports'), worktree && path.join(worktree, '.orchestrator')].filter(Boolean);
+  const suffixes = [...new Set(heads.filter(head => /^[a-f0-9]{40}$/.test(head ?? '')))].map(head => `.u6-${head}.json`);
+  if (!suffixes.length) return out;
+  for (const dir of dirs) {
+    let entries = [];
+    try { entries = fs.readdirSync(dir).sort(); } catch { continue; }
+    for (const name of entries) {
+      if (!suffixes.some(suffix => name.endsWith(suffix))) continue;
+      addEntry(path.join(dir, name));
+    }
+  }
+  return out;
 }
 // Clean is final for its head on the current base and contract: after the first clean
-// receipt, only (a) a dangerous finding (data, security, or an unsettled urgent remark),
-// (b) an unsettled red CI check, or (c) an unsettled owner remark may open another round.
-export function postCleanReason({ receipts = [], base, contractDigest, prRemarks = [], record = null }) {
+// receipt, only (a) a dangerous finding (data, security, or an unsettled urgent/escalated remark),
+// (b) an unsettled red CI check, (c) an unsettled owner remark, or (d) a failed live run
+// on the clean head may open another round.
+export function postCleanReason({ receipts = [], base, contractDigest, prRemarks = [], record = null, liveRunFailed = false, pins = null, binding = null, remarkChecks = null, remarkCheck = null, root = null, worktree = null }) {
   const sameScope = receipts.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.base === base &&
     (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest));
   const cleanReceipts = sameScope
     .filter(receipt => isCleanReceipt(receipt, base, contractDigest))
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
-  if (!cleanReceipts.length) return { cleanHead: null, reason: null, cleanReceipts: [] };
+  if (!cleanReceipts.length) return { cleanHead: null, reason: null, cleanReceipts: [], escalatedIds: new Set() };
   const latestClean = cleanReceipts.at(-1), cleanHead = latestClean.head;
+  const cleanHeads = [...new Set(cleanReceipts.map(receipt => receipt.head))];
   const latestSpent = sameScope
     .filter(receipt => receipt.review?.spent === true)
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)))
     .at(-1);
-  const unsettled = (prRemarks ?? []).filter(item => !remarkSettled(item, cleanReceipts, record));
-  const unsettledUrgentBot = unsettled.some(item => item.source === 'bot' && item.urgent);
+  const checks = loadRemarkChecks(cleanHeads, { remarkChecks, remarkCheck, root: root ?? pins?.root ?? null, worktree: worktree ?? pins?.worktree ?? null });
+  const pinnedChecker = pins?.modelRoutes?.roles?.['code-review-checker']?.fingerprint ?? null;
+  const escalatedIds = new Set(
+    (prRemarks ?? [])
+      .filter(item => item?.source === 'bot' && !item.urgent && remarkCheckEscalates(item, checks, { heads: cleanHeads, base, checker: pinnedChecker }))
+      .map(item => item.id),
+  );
+  const isUrgentBot = item => item.source === 'bot' && (item.urgent === true || escalatedIds.has(item.id));
+  const unsettled = (prRemarks ?? []).filter(item => !remarkSettled(item, cleanReceipts, record, isUrgentBot(item)));
+  const unsettledUrgentBot = unsettled.some(isUrgentBot);
   if (leftover(record).some(blocksReviewLanding) || unsettledUrgentBot)
-    return { cleanHead, reason: 'dangerous-finding', cleanReceipts };
+    return { cleanHead, reason: 'dangerous-finding', cleanReceipts, escalatedIds };
   if (unsettled.some(item => item.source === 'ci'))
-    return { cleanHead, reason: 'red-ci', cleanReceipts };
+    return { cleanHead, reason: 'red-ci', cleanReceipts, escalatedIds };
   if (unsettled.some(item => item.source === 'owner'))
-    return { cleanHead, reason: 'owner-remark', cleanReceipts };
+    return { cleanHead, reason: 'owner-remark', cleanReceipts, escalatedIds };
+  const failedLiveRun = liveRunFailed === true ||
+    Boolean(pins?.liveRun === true && binding && readLiveRun(cleanHead, binding)?.outcome === 'failed');
+  if (failedLiveRun)
+    return { cleanHead, reason: 'live-run-failed', cleanReceipts, escalatedIds };
   if (latestSpent && !ACCEPTED.includes(latestSpent.review?.outcome) && String(latestSpent.recordedAt) > String(latestClean.recordedAt))
-    return { cleanHead, reason: 'open-round', cleanReceipts };
-  return { cleanHead, reason: 'frozen', cleanReceipts };
+    return { cleanHead, reason: 'open-round', cleanReceipts, escalatedIds };
+  return { cleanHead, reason: 'frozen', cleanReceipts, escalatedIds };
 }
-export function postCleanFreeze({ receipts = [], head, base, contractDigest, prRemarks = [], record = null }) {
-  const state = postCleanReason({ receipts, base, contractDigest, prRemarks, record });
+export function postCleanFreeze({ receipts = [], head, base, contractDigest, prRemarks = [], record = null, liveRunFailed = false, pins = null, binding = null, remarkChecks = null, remarkCheck = null, root = null, worktree = null }) {
+  const state = postCleanReason({ receipts, base, contractDigest, prRemarks, record, liveRunFailed, pins, binding, remarkChecks, remarkCheck, root, worktree });
   if (state.reason !== 'frozen') return null;
   const cleanOnHead = state.cleanReceipts.findLast(receipt => receipt.head === head);
   const remarksDiffer = cleanOnHead && canonical(cleanOnHead.prRemarks ?? null) !== canonical(prRemarks?.length ? prRemarks : null);
@@ -643,17 +685,19 @@ export function validatePreflight(receipt, head, base) {
   return `review ${receipt.review.outcome} (${roundText(receipt.review.round, receipt.review.startedAt ? limit : receipt.review.attemptLimit ?? limit, strictPath(receipt.risk, limit))})${fixes} and ${receipt.verification.ci ? 'CI and macOS ' : host ? 'host ' : ''}verification verified on head` +
     (successors.length ? `; successor candidates: ${successors.map(item => item.line).join('; ')}` : '') + screen + sizeNote(receipt) + (receipt.review.warning ? `; ${receipt.review.warning}` : '') + roundElapsed(receipt.review);
 }
-// MONO-505: a task is about SIZE_BUDGET; past 1.5 times it, or after more than two task changes, the collection marks the
-// receipt oversized and the line says so: a signal for the orchestrator (merge what is done, split the rest), never a block.
-export const SIZE_BUDGET = { lines: 400, files: 25 };
-function changeSize(repo, base, head, taskChangeCount) {
-  const rows = git(repo, "diff", "--no-renames", "--numstat", base, head, "--").split("\n").filter(Boolean);
-  const lines = rows.reduce((sum, row) => sum + row.split("\t").slice(0, 2).reduce((n, value) => n + (Number(value) || 0), 0), 0);
-  return { lines, files: rows.length, taskChanges: taskChangeCount,
-    oversized: lines > SIZE_BUDGET.lines * 1.5 || rows.length > SIZE_BUDGET.files * 1.5 || taskChangeCount > 2 };
+// Unified post-work size rule (P-MONO-425 U4, U6): counts lines with tests (excluding lockfiles,
+// snapshots, generated and binary files), reports forecast/actual/test share on every review line,
+// and warns separately on lines > 1000 («больше XL»), files > 50, and taskChanges > 2 without blocking.
+export { SIZE_THRESHOLDS };
+function changeSize(repo, base, head, taskChangeCount, forecast = null) {
+  return measureChangeSize(repo, base, head, { taskChanges: taskChangeCount, forecast });
 }
-const sizeNote = receipt => receipt.size?.oversized ? `; oversized: ${receipt.size.lines} lines, ${receipt.size.files} files, ` +
-  `${receipt.size.taskChanges} task changes (budget about ${SIZE_BUDGET.lines} lines or ${SIZE_BUDGET.files} files, at most two task changes); merge what is done and split the rest` : '';
+function sizeNote(receipt) {
+  if (!receipt?.size || !Number.isFinite(receipt.size.lines)) return '';
+  const summary = formatSizeLine(receipt.size);
+  const reasons = formatSizeWarningReasons(receipt.size);
+  return `; ${summary}${reasons ? `; предупреждение по размеру: ${reasons}` : ''}`;
+}
 // MONO-505: the issue's review rounds and QA passes from host-owned facts only (the review receipts bound to each attempt's
 // pins, the QA reports under qa/<KEY>/), oldest first. A pass is stalled when its review did not converge or its QA did not
 // pass; its blockers are the open findings (finding key, P0/P1 critical) or blocking QA bugs (by item, always critical).
@@ -668,7 +712,9 @@ export function issuePasses(root, issue, used) {
       // A reused round repeats a pass; refused and not-reviewed collections are none.
       if (receipt.producer !== REVIEW_PRODUCER || review?.reusedFrom || !['not-converged', ...ACCEPTED].includes(review?.outcome)) continue;
       const stalled = !ACCEPTED.includes(review.outcome);
-      passes.push({ kind: "review", at: String(receipt.recordedAt), stalled, oversized: receipt.size?.oversized === true,
+      const reasons = receipt.size ? sizeReasons(receipt.size) : [];
+      passes.push({ kind: "review", at: String(receipt.recordedAt), stalled, oversized: reasons.length > 0,
+        size: receipt.size ?? null, sizeReasons: reasons,
         blockers: stalled ? openDefects(review.record).map(item => ({ id: item.key, critical: item.members.some(finding => ["P0", "P1"].includes(finding.weight)) })) : [] });
     }
   }
@@ -682,7 +728,8 @@ export function issuePasses(root, issue, used) {
   return passes.sort((a, b) => a.at.localeCompare(b.at));
 }
 // Why the work makes no progress, or null: open blockers (of the latest review plus the latest QA) did not decrease over two
-// consecutive passes while some stayed open, a blocker still open came back twice (open in three passes), or the last reviewed change is oversized.
+// consecutive passes while some stayed open, a blocker still open came back twice (open in three passes), or the last reviewed
+// change triggered size warning thresholds (lines > 1000, files > 50, taskChanges > 2, or legacy oversized flag).
 export function progressStop(passes) {
   const latest = {}, totals = [], seen = new Map();
   for (const pass of passes) {
@@ -691,7 +738,11 @@ export function progressStop(passes) {
     for (const id of new Set(pass.blockers.map(item => item.id))) seen.set(id, (seen.get(id) ?? 0) + 1);
     totals.push((latest.review?.length ?? 0) + (latest.qa?.length ?? 0));
   }
-  if (passes.findLast(pass => pass.kind === "review")?.oversized) return "the change is oversized";
+  const lastReview = passes.findLast(pass => pass.kind === "review");
+  const lastReasons = lastReview?.size ? sizeReasons(lastReview.size) : lastReview?.oversized ? ["oversized"] : [];
+  if (lastReasons.length) {
+    return lastReview?.size ? `предупреждение по размеру: ${formatSizeWarningReasons(lastReview.size)}` : "the change is oversized";
+  }
   const [a, b, c] = totals.slice(-3), open = [...(latest.review ?? []), ...(latest.qa ?? [])];
   if (totals.length >= 3 && a > 0 && c >= b && b >= a) return `open blockers did not decrease over the last two passes (${a}, ${b}, ${c})`;
   const back = open.find(item => seen.get(item.id) >= 3);
@@ -910,7 +961,8 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   requireCleanTree(repo);
   let { head, base, contract, contractDigest, history, taskChangeRecords, receipts: attemptReceipts = [] } = reviewContext(request, pins, live?.baseRefOid);
   const postCleanOf = (prior, receipts = attemptReceipts) => postCleanReason({
-    receipts, base, contractDigest, prRemarks: request.prRemarks, record: prior?.record,
+    receipts, base, contractDigest, prRemarks: request.prRemarks, record: prior?.record, pins, binding: request.pins,
+    remarkChecks: request.remarkChecks, remarkCheck: request.remarkCheck, root: request.root, worktree: repo,
   });
   const hasVerifiedBotRemark = record => Boolean(record?.findings?.some(finding =>
     finding.class === 'pr-remark' && finding.source === 'bot' && finding.status === 'closed' &&
@@ -972,7 +1024,10 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       // Refuse here, before the worker publishes a request that could only be refused.
       const prior = history;
       if (prior) {
-        const freeze = postCleanFreeze({ receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record });
+        const freeze = postCleanFreeze({
+          receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record,
+          pins, binding: request.pins, remarkChecks: request.remarkChecks, remarkCheck: request.remarkCheck, root: request.root, worktree: repo,
+        });
         requireThat(!freeze, freeze?.reason);
       }
       if (prior && !prior.reuse) {
@@ -1050,7 +1105,10 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
           postCleanOf(prior, attemptReceipts).reason !== 'frozen')
         prior.reuse = null;
     };
-    const cleanFreeze = () => postCleanFreeze({ receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record });
+    const cleanFreeze = () => postCleanFreeze({
+      receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record,
+      pins, binding: request.pins, remarkChecks: request.remarkChecks, remarkCheck: request.remarkCheck, root: request.root, worktree: repo,
+    });
     remarkReuse();
     let verification = { command: request.verification.command, args: request.verification.args, exitCode: null };
     // MONO-481 pinned screenCheck: until the attempt's first spent round the round waits for the host's screen check of
@@ -1084,10 +1142,13 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       const startedAt = new Date().toISOString();
       const roundNumber = prior.spent + 1;
       const delivery = pinnedIssue ? deliveryTiming(request.root, pinnedIssue, { round: roundNumber }) : undefined;
-      const checkBotRemarks = Boolean(pins && needsGreptileDecision(pins) && (hasUrgentBot || hasVerifiedBotRemark(reviewPriorRecord)));
-      const roundRemarks = request.prRemarks?.length
+      const escalated = postCleanOf(reviewPrior, attemptReceipts).escalatedIds;
+      const hasEscalatedBot = Boolean(request.prRemarks?.some(item => escalated.has(item.id)));
+      const checkBotRemarks = Boolean((pins && needsGreptileDecision(pins) && (hasUrgentBot || hasVerifiedBotRemark(reviewPriorRecord))) || hasEscalatedBot);
+      const rawRoundRemarks = request.prRemarks?.length
         ? (hasOpenCi(null, request.prRemarks) ? dropGreenCiRemarks(request.prRemarks, loadHeadChecks(), head) : request.prRemarks)
         : undefined;
+      const roundRemarks = rawRoundRemarks?.map(item => escalated.has(item.id) ? { ...item, urgent: true } : item);
       const record = await runReviewRound({ worktree: repo, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
         config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
@@ -1200,7 +1261,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     checkConsistency();
     receipt = { producer: REVIEW_PRODUCER, recordedAt, ...binding, runId: crypto.randomUUID(), head, base, review,
       // Without host verification the worker runs the full verification; the collection records the pinned command unrun.
-      verification, consistency, size: changeSize(repo, base, head, request.pins ? taskChanges(path.dirname(request.pins.file)).length : 0) };
+      verification, consistency, size: changeSize(repo, base, head, request.pins ? taskChanges(path.dirname(request.pins.file)).length : 0, pins?.sizeForecast ?? null) };
     // The screen check this round waited for, named in the round's line (validatePreflight).
     if (passedScreen?.outcome === 'passed') receipt.screenCheck = { head, report: passedScreen.report };
     atomicJson(path.join(evidenceRoot, "history", `${receipt.runId}.json`), { receipt });

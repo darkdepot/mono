@@ -7,6 +7,7 @@ import process from "node:process";
 
 import { AuditError } from "./lib.mjs";
 import { collect, cost, extract } from "./commands.mjs";
+import { measure } from "./measure.mjs";
 import { commit, lastSummary, opCommand, plan, summary } from "./publish.mjs";
 import { candidates, check, confirm, opened, register, select, signals } from "./review.mjs";
 
@@ -14,6 +15,7 @@ const USAGE = `Usage:
   session-audit.mjs collect --session <calling session id> [--take-over] [--now <ISO time>]
   session-audit.mjs extract <session id> --session <calling session id> [--from <event|ISO>] [--to <event|ISO>]
   session-audit.mjs cost (--pass <pass uuid> | <session id>...)
+  session-audit.mjs measure --product <name> --from <UTC date|ISO> --to <UTC date|ISO> [--repo <owner/repo>] [--compare]
   session-audit.mjs signals --session <id> [--extra <file>]
   session-audit.mjs opened [<signal id | sample session id>...] --session <id>
   session-audit.mjs check <file> --session <id>
@@ -50,6 +52,9 @@ function parse(argv) {
     else if (arg === "--from") args.from = value();
     else if (arg === "--to") args.to = value();
     else if (arg === "--pass") args.pass = value();
+    else if (arg === "--product") args.product = value();
+    else if (arg === "--repo") args.repo = value();
+    else if (arg === "--compare") args.compare = true;
     else if (arg === "--take-over") args.takeOver = true;
     else if (arg === "--extra") args.extra = value();
     else if (arg === "--linear") args.linear = value();
@@ -96,6 +101,8 @@ function main() {
     result = extract({ sessionId: args.session || process.env.CLAUDE_SESSION_ID, target: args.positional[0], from: args.from, to: args.to });
   } else if (command === "cost") {
     result = cost({ passUuid: args.pass, ids: args.positional });
+  } else if (command === "measure") {
+    result = measure({ product: args.product, from: args.from, to: args.to, repo: args.repo, compare: Boolean(args.compare) });
   } else if (PASS_COMMANDS[command]) {
     const sessionId = args.session || process.env.CLAUDE_SESSION_ID;
     if (command === "summary" && !args.session) result = lastSummary({});
@@ -104,6 +111,7 @@ function main() {
     throw new AuditError(`unknown command ${command}\n${USAGE}`);
   }
   console.log(JSON.stringify(result, null, 2));
+  if (command === "collect" && result?.summary) console.error(result.summary);
   return 0;
 }
 
