@@ -2813,3 +2813,72 @@ test('MONO-882 review round 2: missing .git fails closed, post-rollback foreign 
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
   }
 });
+
+test('MONO-882 review round 3: same-SHA reinstall restart confirms without timeout, and foreign build during verify or before failed install is never rolled back', async t => {
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+
+  // 1. Same-SHA reinstall restart: baseline is already at desired SHA with older startedAt; install restarts with startedAt >= recorded.at -> immediately proven, no 600s timeout, no replay on retry.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    f.mutate(s => {
+      s.local = { copyCommit: g.merged.sha, processCommit: g.merged.sha, startedAt: T - 10000, installing: false, restoring: false };
+      s.saved = g.merged.sha;
+    });
+    await f.call('merge');
+    const beforeClock = f.read().clock;
+    const res = await f.call('local');
+    assert.equal(res.state, 'proven', res.reason);
+    assert.ok(f.read().clock - beforeClock < 600_000, 'same-SHA restart confirmed immediately');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+    const retry = await f.call('local');
+    assert.equal(retry.state, 'proven', retry.reason);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1, 'no replay on retry');
+  }
+
+  // 2a. Foreign unverified build starts during verifyRelease -> local aborts without running install or restore; foreign build stays untouched.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    await f.call('merge');
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      verifyRelease: async () => {
+        f.mutate(s => {
+          s.clock += 2000;
+          s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: s.clock, installing: false, restoring: false };
+        });
+        g.writeGreen(g.merged);
+        return { ok: true };
+      },
+    });
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /локальная версия изменилась во время проверки выпуска/);
+    assert.equal(f.read().local.processCommit, g.later.sha, 'foreign build preserved');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+  }
+
+  // 2b. Foreign unverified build started before intent (startedAt < recorded.at) + failed install without writing -> observe does not treat foreign build as occurred and never calls restore.
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f);
+    g.writeGreen(g.merged);
+    await f.call('merge');
+    f.editRun(run => {
+      run.targets[0].baseline = { ...f.read().local, id: g.base.sha };
+      run.intents[`${run.targets[0].key}:install`] = { action: 'install', target: g.merged.sha, at: T + 5000, error: 'install failed before writing' };
+    });
+    f.mutate(s => {
+      s.clock = T + 5000;
+      s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: T + 1000, installing: false, restoring: false };
+    });
+    const res = await f.call('local');
+    assert.equal(res.state, 'stopped');
+    assert.equal(f.read().local.processCommit, g.later.sha, 'foreign build started before intent preserved');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+  }
+});

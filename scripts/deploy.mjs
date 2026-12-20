@@ -807,21 +807,26 @@ export async function runDeploy(command, request, clock = {}) {
         try { readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: s.processCommit }); return false; }
         catch { return true; }
       };
+      const sameLiveState = (a, b) => a.copyCommit === b.copyCommit && a.processCommit === b.processCommit && stamp(a.startedAt) === stamp(b.startedAt);
       const action = async (verb, sha, key, previous, guard, verifyRequired = false) => {
         return await intent(key, verb, sha, async recorded => {
           try {
             const s = current();
             if (s.installing || s.restoring) return { state: 'unknown' };
-            if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit) return { state: 'not-executed' };
             const confirmedTime = stamp(s.startedAt) >= recorded.at || (verb === 'restore' && previous.copyCommit !== sha);
             if (verb === 'restore') {
-              return s.copyCommit === sha && s.processCommit === sha && confirmedTime ? { state: 'occurred', value: s } : { state: 'unknown' };
+              if (s.copyCommit === sha && s.processCommit === sha && confirmedTime) return { state: 'occurred', value: s };
+              if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit) return { state: 'not-executed' };
+              return { state: 'unknown' };
             }
             if (s.copyCommit === sha && s.processCommit === sha && confirmedTime) return { state: 'occurred', value: s };
-            if (releaseCheckApplies(s, verifyRequired) && isUnverifiedLocalBuild(s)) {
-              return { state: 'occurred', value: s };
+            const changedFromPrevious = s.copyCommit !== previous.copyCommit || s.processCommit !== previous.processCommit;
+            if (changedFromPrevious && releaseCheckApplies(s, verifyRequired) && isUnverifiedLocalBuild(s)) {
+              const splitBrain = s.copyCommit !== s.processCommit;
+              if (splitBrain || stamp(s.startedAt) >= recorded.at) return { state: 'occurred', value: s };
             }
-            if (follows(sha, s.copyCommit) && follows(sha, s.processCommit) && confirmedTime) return { state: 'occurred', value: s };
+            if (confirmedTime && follows(sha, s.copyCommit) && follows(sha, s.processCommit)) return { state: 'occurred', value: s };
+            if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit) return { state: 'not-executed' };
           } catch {}
           return { state: 'unknown' };
         }, () => cli('sh', ['-c', `${target.recipe.command} ${verb} "$1"`, 'deploy-local', sha], { cwd: request.worktree }), now() + 600_000, guard);
@@ -888,6 +893,7 @@ export async function runDeploy(command, request, clock = {}) {
                   delete target.restoreStopReason;
                   delete target.restoreUnverifiedCommit;
                   delete target.proof;
+                  target.baseline = { ...live, id: live.processCommit };
                   if (run.stop?.target === target.key) delete run.stop;
                   persist();
                 }
@@ -901,10 +907,20 @@ export async function runDeploy(command, request, clock = {}) {
         const verifyRequired = releaseVerificationOn(desired);
         const pendingInstall = run.intents[`${target.key}:install`];
         if (verifyRequired && !pendingInstall) {
+          const beforeVerify = current();
           await ensureLocalReleaseRecord(desired);
+          const afterVerify = current();
+          if (!sameLiveState(afterVerify, beforeVerify) || !sameLiveState(afterVerify, target.baseline) || afterVerify.installing || afterVerify.restoring) {
+            return stopped('локальная версия изменилась во время проверки выпуска; установку не запускаю и чужую сборку не откатываю', target);
+          }
         }
         const installed = await action('install', desired, 'install', target.baseline,
-          verifyRequired ? () => readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: desired }) : undefined,
+          verifyRequired ? () => {
+            readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: desired });
+            const liveAtExec = current();
+            need(sameLiveState(liveAtExec, target.baseline) && !liveAtExec.installing && !liveAtExec.restoring,
+              'локальная версия изменилась до запуска установки; чужую установку не трогаю');
+          } : undefined,
           verifyRequired);
         const s = current();
         const installedByThisRun = !target.proof && s.copyCommit === installed.copyCommit && s.processCommit === installed.processCommit;
