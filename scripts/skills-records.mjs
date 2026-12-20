@@ -26,24 +26,103 @@ const rawRead=file=>{try{return unwrap(read(file));}catch(error){missing(error.c
 const ownUrl=url=>typeof url==='string'&&url.startsWith('https://linear.app/monotest/');
 const idOf=row=>row?.uuid??row?.id;
 const bodyOf=row=>row?.body??row?.content??row?.description;
-// Linear stores a "- " list item as "* "; a retry copies the stored marker.
-const listMarkers=value=>value.replace(/^( {0,3})[-*+] /gm,'$1* ');
+// Linear stores a "- " list item as "* " and rewrites prose links (angle-bracket
+// destinations, bare <URL> autolinks, percent-encoded non-ASCII targets, and
+// self-links like [URL](URL) or [file:7](<http://file:7>)). Code stays literal.
+const listMarkers=(value,atLineStart=true)=>value.replace(/(^|\n)( {0,3})[-*+] /g,(all,lead,indent)=>lead||atLineStart?`${lead}${indent}* `:all);
+const decodeNonAsciiUri=dest=>dest.replace(/(?:%[89A-Fa-f][0-9A-Fa-f])+/g,raw=>{try{const decoded=decodeURI(raw);return /\s/.test(decoded)?raw:decoded;}catch{return raw;}});
+const patchLinks=value=>value
+ .replace(/(\]\()<([^<>\s]+)>((?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\))/g,(_,open,dest,close)=>`${open}${decodeNonAsciiUri(dest)}${close}`)
+ .replace(/(\]\()((?:[^\s<>()]|\([^\s<>()]*\))+)((?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\))/g,(_,open,dest,close)=>`${open}${decodeNonAsciiUri(dest)}${close}`)
+ .replace(/(\\*)<(https?:\/\/[^<>\s]+)>/g,(all,slashes,url)=>slashes.length%2||url.endsWith('\\')?all:`${slashes}${decodeNonAsciiUri(url)}`)
+ .replace(/(https?:\/\/(?:[^\s<>()\[\]]|\([^\s<>()\[\]]*\))+)/g,(_,url)=>decodeNonAsciiUri(url))
+ .replace(/(\\*)(\[)(https?:\/\/[^\]\s]+)\]\(\3\)/g,(all,slashes,_,url,offset,source)=>slashes.length%2||(offset>0&&source[offset-1]==='!'&&!slashes)?all:`${slashes}${url}`)
+ .replace(/(\\*)(\[)([^\[\]\s]+)\]\(http:\/\/\3\)/g,(all,slashes,_,label,offset,source)=>slashes.length%2||(offset>0&&source[offset-1]==='!'&&!slashes)?all:`${slashes}${label}`);
+function normalizeInlinePatch(segment){
+ let result='',index=0;
+ while(index<segment.length){
+  const open=segment.indexOf('`',index);
+  if(open<0){result+=patchLinks(listMarkers(segment.slice(index),index===0||segment[index-1]==='\n'));break;}
+  let end=open;while(end<segment.length&&segment[end]==='`')end++;
+  const ticks=end-open;let close=-1,scan=end;
+  while(scan<segment.length){
+   const next=segment.indexOf('`',scan);if(next<0)break;
+   let nextEnd=next;while(nextEnd<segment.length&&segment[nextEnd]==='`')nextEnd++;
+   if(nextEnd-next===ticks){close=nextEnd;break;}
+   scan=nextEnd;
+  }
+  result+=patchLinks(listMarkers(segment.slice(index,open),index===0||segment[index-1]==='\n'));
+  if(close<0){result+=segment.slice(open,end);index=end;}
+  else{result+=segment.slice(open,close);index=close;}
+ }
+ return result;
+}
+function patchText(value){
+ const lines=value.split('\n'),result=[];
+ let fence=null,paragraph=[];
+ const flush=()=>{if(paragraph.length){result.push(...normalizeInlinePatch(paragraph.join('\n')).split('\n'));paragraph=[];}};
+ for(const line of lines){
+  const marker=line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+  if(fence){
+   result.push(line);
+   if(marker&&marker[1][0]===fence[0]&&marker[1].length>=fence.length&&!marker[2].trim())fence=null;
+   continue;
+  }
+  if(marker&&!(marker[1][0]==='`'&&marker[2].includes('`'))){
+   flush();fence=marker[1];result.push(line);continue;
+  }
+  if(line.trim()===''){flush();result.push(line);continue;}
+  paragraph.push(line);
+ }
+ flush();
+ return result.join('\n');
+}
 // A nothing-saved patch is recovered by a later successful same-document write
 // that makes every intended edit, plus a fresh read-back. An edit is its
-// (old_string, new_string) pair, compared modulo Linear's list-marker rewrite:
-// the retry's pairs applied to an intended target must give exactly its
-// replacement, so a retry may narrow the context but not change target or text.
-// The read-back must no longer hold any replaced old text, and must hold every
-// retry replacement, which confirms pairs the retry added. Replacement text
-// found somewhere in the document proves nothing on its own.
-const edits=patch=>Array.isArray(patch)&&patch.length&&patch.every(p=>typeof p?.old_string==='string'&&p.old_string.length&&typeof p.new_string==='string')
- ?patch.map(p=>({old:listMarkers(p.old_string),new:listMarkers(p.new_string)})):null;
+// (old_string, new_string) pair, compared modulo Linear's list-marker and link
+// rewrites: the retry's pairs applied to an intended target must give exactly
+// its replacement, so a retry may narrow the context but not change target or
+// text. The read-back must no longer hold any replaced old text, and must hold
+// every retry replacement, which confirms pairs the retry added. Replacement
+// text found somewhere in the document proves nothing on its own.
+const patchEdit=p=>{
+ if((p?.op===undefined||p.op==='replace')&&typeof p?.old_string==='string'&&p.old_string.length&&typeof p.new_string==='string'){
+  return {rawOld:p.old_string,rawNew:p.new_string,old:patchText(p.old_string),new:patchText(p.new_string),all:p.replace_all===true};
+ }
+ if((p?.op==='insert_before'||p?.op==='insert_after')&&typeof p.anchor==='string'&&p.anchor.length&&typeof p.text==='string'&&p.text.length){
+  const rawNew=p.op==='insert_before'?p.text+p.anchor:p.anchor+p.text;
+  return {rawOld:p.anchor,rawNew,old:patchText(p.anchor),new:patchText(rawNew),all:false};
+ }
+ return null;
+};
+const edits=patch=>{
+ if(!Array.isArray(patch)||!patch.length)return null;
+ const list=patch.map(patchEdit);
+ return list.every(Boolean)?list:null;
+};
+const applyEdit=(target,edit,oldKey,newKey)=>edit.all?target.replaceAll(edit[oldKey],()=>edit[newKey]):target.replace(edit[oldKey],()=>edit[newKey]);
 const madeBy=(intended,retried)=>{
+ if(intended.old===intended.new){
+  let raw=intended.rawOld;
+  for(const edit of retried)if(raw.includes(edit.rawOld))raw=applyEdit(raw,edit,'rawOld','rawNew');
+  return raw===intended.rawNew&&intended.rawOld!==intended.rawNew;
+ }
  let target=intended.old;
- for(const edit of retried)if(target.includes(edit.old))target=target.replace(edit.old,()=>edit.new);
+ for(const edit of retried)if(target.includes(edit.old))target=applyEdit(target,edit,'old','new');
  return target===intended.new;
 };
 const gone=(edit,content)=>edit.new.includes(edit.old)||!content.includes(edit.old);
+function readStartedAfter(data,read,readInput,retryLine,savedResultLine,readResultLine){
+ if(read.line>savedResultLine)return true;
+ // Claude can stream a follow-up get_document tool_use before save_document's
+ // tool_result arrives, then gate execution with can_use_tool after the save.
+ if(data.host!=='claude'||read.line<=retryLine||readResultLine<=savedResultLine||!text(read.callId))return false;
+ const requests=data.rows.filter(r=>r.value.type==='control_request'&&r.value.request?.tool_use_id===read.callId);
+ return requests.length===1&&requests[0].line>read.line&&requests[0].line>savedResultLine&&requests[0].line<readResultLine&&
+  requests[0].value.request?.subtype==='can_use_tool'&&
+  requests[0].value.request?.tool_name===read.name&&
+  isDeepStrictEqual(requests[0].value.request?.input,readInput);
+}
 function recoveredUnsavedWrite(data,call){
  const error=unsavedResult(data.host,call,data.rows);
  if(!error||call.name!=='mcp__monotest__save_document')return false;
@@ -55,11 +134,14 @@ function recoveredUnsavedWrite(data,call){
   if(again?.id!==input.id||!retried||!wanted.every(edit=>madeBy(edit,retried)))continue;
   let saved;try{saved=resultFor(data.host,retry,data.rows);}catch{continue;}
   if(idOf(saved.value)!==input.id)continue;
-  for(const read of data.calls.filter(c=>c.line>saved.resultLine&&c.name==='mcp__monotest__get_document')){
-   if(callInput(data.host,read)?.id!==input.id)continue;
-   let fresh;try{fresh=resultFor(data.host,read,data.rows).value;}catch{continue;}
+  for(const read of data.calls.filter(c=>c.line>retry.line&&c.name==='mcp__monotest__get_document')){
+   const readInput=callInput(data.host,read);
+   if(readInput?.id!==input.id)continue;
+   let freshResult;try{freshResult=resultFor(data.host,read,data.rows);}catch{continue;}
+   if(!readStartedAfter(data,read,readInput,retry.line,saved.resultLine,freshResult.resultLine))continue;
+   const fresh=freshResult.value;
    if(idOf(fresh)!==input.id||typeof fresh.content!=='string'||elided(fresh.content))continue;
-   const content=listMarkers(fresh.content);
+   const content=patchText(fresh.content);
    if(wanted.every(edit=>gone(edit,content))&&retried.every(edit=>gone(edit,content)&&content.includes(edit.new)))return true;
   }
  }
