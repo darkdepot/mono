@@ -1704,7 +1704,7 @@ await withLock(path.join(request.evidenceRoot,request.head+'.collect.lock'),asyn
  atomicJson(path.join(request.evidenceRoot,'history',receipt.runId+'.json'),envelope);
  if(mode.crash){const holder=readJson(${JSON.stringify(lock)});process.kill(holder.pid,'SIGKILL');process.exit(77);}
  atomicJson(path.join(request.evidenceRoot,request.head+'.json'),envelope);
- console.log('gate preflight: pass: fixture collected');
+ console.log(mode.failed?'gate preflight: fail: fixture verification failed':'gate preflight: pass: fixture collected');
 });
 `);
     const pins = { product: "fixture", root, worktree: repo, skillsRoot: skills, baseRef: "origin/main", evidenceRoot: evidence,
@@ -2514,7 +2514,9 @@ else await withLock(path.join(q.evidenceRoot,q.head+'.collect.lock'),async()=>{
   child.unref();atomicJson(stateFile,{...state,descendant:child.pid,group:process.pid});
  }
  const envelope=${JSON.stringify(envelope)};
- atomicJson(${JSON.stringify(template.receipt)},envelope);console.log('gate preflight: '+(mode==='signed-failure'?'fail: provider unavailable':'pass: collected'));
+ atomicJson(${JSON.stringify(template.receipt)},envelope);
+ if(mode==='crash-after-receipt')process.exit(78);
+ console.log('gate preflight: '+(mode==='signed-failure'?'fail: provider unavailable':'pass: collected'));
 });
 `);
     // Model host process telemetry inside the worker sandbox. Group signals and
@@ -2544,12 +2546,22 @@ if(process.argv.at(-1)==='pid=,ppid=,pgid=,stat=,uid=,lstart='){
   });
 }
 
-test('retry-normal-completion: one collection and one collect:false reconciliation record a done result', async () => {
+test('retry-normal-completion: one collection uses its verified receipt without a redundant collect:false spawn', async () => {
   await collectionRetryFixture('complete', async f => {
+    f.publish(); await f.poll();
+    assert.deepEqual(readJson(f.stateFile), { collections: 1, reconciles: 0 });
+    assert.equal(f.result().status, 'done'); assert.equal(f.result().receipt, f.template.receipt);
+    assert.match(f.result().gate, /pass: collected/);
+    assert.doesNotMatch(fs.readFileSync(path.join(f.options.root, 'reports/MONO-999-collector-a1.log'), 'utf8'), /retry refused|attention:/);
+  });
+});
+
+test('retry-crash-after-receipt: a receipt left by a crashed gate still reconciles via collect:false', async () => {
+  await collectionRetryFixture('crash-after-receipt', async f => {
     f.publish(); await f.poll();
     assert.deepEqual(readJson(f.stateFile), { collections: 1, reconciles: 1 });
     assert.equal(f.result().status, 'done'); assert.equal(f.result().receipt, f.template.receipt);
-    assert.doesNotMatch(fs.readFileSync(path.join(f.options.root, 'reports/MONO-999-collector-a1.log'), 'utf8'), /retry refused|attention:/);
+    assert.match(f.result().gate, /pass: reconciled/);
   });
 });
 

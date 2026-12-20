@@ -108,7 +108,7 @@ async function settleHostRun(options, request, started, observed) {
   try {
     if (!request.pins?.file) return;
     const markerState = observed?.markerState;
-    if (!markerState && (observed?.settled || !ownsHostRun(request.evidenceRoot, request.collectionId, request.pins.file))) return;
+    if (!markerState && !ownsHostRun(request.evidenceRoot, request.collectionId, request.pins.file)) return;
     const gate = observed?.gate ?? collectionStart(started)?.gate;
     if (gate && !lockTreeDead(gate)) throw new Error("gate with a host verification run live/unverified; retry refused");
     settled = await recoverHostRun(request.evidenceRoot, request.collectionId, request.pins.file, { binding: request.pins, markerState });
@@ -191,7 +191,7 @@ catch (error) { console.error(error); process.exitCode = 1; }`;
   child.stdin.on("error", () => {}); // Child exit may close the release pipe.
   if (observed) child.on("message", ({ markerState }) => {
     if (markerState?.collectionId === request.collectionId && markerState.pinsFile === request.pins.file) observed.markerState = markerState;
-    if (markerState === null && observed.markerState) { observed.markerState = null; observed.settled = true; }
+    if (markerState === null && observed.markerState) observed.markerState = null;
   });
   let gate;
   try {
@@ -266,6 +266,7 @@ async function collection(options, entry, admission, pins, running) {
     }
   }
   fs.rmSync(note, { force: true });
+  let collectedGate = null;
   while (!found) {
     const prior = collectionStart(started);
     if (prior && prior.requestDigest !== admission.requestDigest) throw new Error("collection retry admission mismatch");
@@ -300,6 +301,7 @@ async function collection(options, entry, admission, pins, running) {
     hostCheckpoints.delete(options);
     if (changed) throw new Error(`collection consistency failed: ${changed}`);
     found = historyReceipt(request);
+    if (found && gate) collectedGate = gate;
     // Recovery can quarantine a refusal written while the run's marker was still open.
     // A gate that reported changed evidence failed verification even after that recovery.
     const evidenceRefusal = "gate preflight: fail: collection consistency failed: evidence changed during host verification";
@@ -308,6 +310,7 @@ async function collection(options, entry, admission, pins, running) {
   const gate = await withLock(headLock, async () => {
     // History wins, even if another run replaced the mutable head receipt.
     atomicJson(path.join(evidenceRoot, `${request.head}.json`), found.envelope);
+    if (collectedGate) return collectedGate;
     try { return await runGate(options, { ...request, collect: false }, running, headLock); }
     catch (error) { if (error instanceof GateAlive) throw error; throw new Error(`receipt reconciliation failed: ${error.message}`); }
   }, { reclaim: true });
