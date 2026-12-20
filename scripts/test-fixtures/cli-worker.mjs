@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { MessageChannel, Worker, parentPort, receiveMessageOnPort, workerData } from 'node:worker_threads';
 import { deployReply } from './deploy-cli.mjs';
+import { packReply } from './pack-cli.mjs';
 import { shipReply } from './ship-cli.mjs';
 
 if (workerData?.fixtureSocket) {
@@ -30,11 +31,20 @@ if (workerData?.fixtureSocket) {
     client.on('data', chunk => { request += chunk; });
     client.on('error', () => client.destroy());
     client.on('end', () => {
-      const [key, script, ...args] = request.split('\0');
       try {
-        const { status, out, err } = workerData.shipFile
-          ? shipReply(workerData.shipFile, args)
-          : deployReply(registeredFile(key), process.cwd(), path.basename(script), args);
+        let reply;
+        if (workerData.mode === 'pack') {
+          const [key, script, ppid, cwd, claudeConfigDir, home, codexHome, listFault, ...args] = request.split('\0');
+          reply = packReply({
+            tmp: registeredFile(key), cwd, tool: path.basename(script), ppid, claudeConfigDir, home, codexHome, listFault,
+          }, args);
+        } else {
+          const [key, script, ...args] = request.split('\0');
+          reply = workerData.shipFile
+            ? shipReply(workerData.shipFile, args)
+            : deployReply(registeredFile(key), process.cwd(), path.basename(script), args);
+        }
+        const { status, out, err } = reply;
         client.end([status, out, err].join('\0'));
       } catch (error) {
         client.end(['2', '', error.stack].join('\0'));
@@ -46,7 +56,32 @@ if (workerData?.fixtureSocket) {
 
 // Restricted local verification can lack a Unix socket or a Perl interpreter.
 // In that case each command starts Node with the very same response generator.
-function standaloneCli(shipFile) {
+function standaloneCli(shipFile, mode = 'deploy') {
+  if (mode === 'pack') {
+    const module = new URL('./pack-cli.mjs', import.meta.url);
+    return {
+      script: `#!${process.execPath}
+const path = require('node:path');
+import(${JSON.stringify(module.href)}).then(({ packReply }) => {
+  const { status, out, err } = packReply({
+    tmp: process.env.PACK_FIXTURE,
+    cwd: process.cwd(),
+    tool: path.basename(process.argv[1]),
+    ppid: process.ppid,
+    claudeConfigDir: process.env.CLAUDE_CONFIG_DIR ?? '',
+    home: process.env.HOME ?? '',
+    codexHome: process.env.CODEX_HOME ?? '',
+    listFault: process.env.PACK_CODEX_LIST_FAULT ?? '',
+  }, process.argv.slice(2));
+  process.stdout.write(out);
+  process.stderr.write(err);
+  process.exitCode = status;
+});
+`,
+      close() {},
+      register() {},
+    };
+  }
   const handler = shipFile ? 'shipReply' : 'deployReply';
   const module = new URL(shipFile ? './ship-cli.mjs' : './deploy-cli.mjs', import.meta.url);
   const params = shipFile ? JSON.stringify(shipFile) : 'process.env.MONO_DEPLOY_FIXTURE, process.cwd(), path.basename(process.argv[1])';
@@ -68,9 +103,10 @@ import(${JSON.stringify(module.href)}).then(({ ${handler} }) => {
 export const standalone = standaloneCli();
 export const startDeployCli = () => startCli();
 export const startShipCli = file => startCli(file);
+export const startPackCli = () => startCli(undefined, 'pack');
 
-async function startCli(shipFile) {
-  const fallback = shipFile ? standaloneCli(shipFile) : standalone;
+async function startCli(shipFile, mode = 'deploy') {
+  const fallback = mode === 'pack' ? standaloneCli(undefined, 'pack') : shipFile ? standaloneCli(shipFile) : standalone;
   if (!fs.existsSync('/usr/bin/perl')) return fallback;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-deploy-cli-'));
   const socket = path.join(dir, 'cli.sock');
@@ -91,7 +127,7 @@ async function startCli(shipFile) {
   const [, family, type, hex] = packed;
   const { port1, port2 } = new MessageChannel();
   const worker = new Worker(new URL(import.meta.url), {
-    workerData: { fixtureSocket: socket, shipFile, registration: port2 }, transferList: [port2],
+    workerData: { fixtureSocket: socket, shipFile, mode, registration: port2 }, transferList: [port2],
   });
   const close = async () => {
     port1.close();
@@ -107,10 +143,13 @@ async function startCli(shipFile) {
   }
   // NUL separates arguments without shell parsing or losing empty strings.
   // The socket lives in this process's private (0700) temp directory.
+  const payload = mode === 'pack'
+    ? 'my $cwd = (@ARGV && $ARGV[-1] eq "project") ? do { require Cwd; Cwd::getcwd() } : "";\nmy $input = join("\\0", $ENV{PACK_FIXTURE} // "", $0, getppid, $cwd, $ENV{CLAUDE_CONFIG_DIR} // "", $ENV{HOME} // "", $ENV{CODEX_HOME} // "", $ENV{PACK_CODEX_LIST_FAULT} // "", @ARGV);'
+    : 'my $input = join("\\0", $ENV{MONO_DEPLOY_FIXTURE}, $0, @ARGV);';
   const script = `#!/usr/bin/perl
 socket(my $s, ${family}, ${type}, 0) or die $!;
 connect($s, pack("H*", "${hex}")) or die $!;
-my $input = join("\\0", $ENV{MONO_DEPLOY_FIXTURE}, $0, @ARGV);
+${payload}
 while (length($input)) {
   my $n = syswrite($s, $input) or die $!;
   substr($input, 0, $n, "");

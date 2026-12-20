@@ -858,7 +858,7 @@ export function settleRetiredHostRunsSync(root) {
     if (state.group !== null) {
       let disposition = "unconfirmed";
       try {
-        disposition = hostGroupState(processTable(), state.group, { procStart: state.procStart ?? null, procStartEpoch: state.procStartEpoch ?? null });
+        disposition = hostGroupState(processTable({ commands: false }), state.group, { procStart: state.procStart ?? null, procStartEpoch: state.procStartEpoch ?? null });
       } catch { continue; }
       if (disposition !== "stopped") continue;
     }
@@ -935,7 +935,7 @@ export async function stopHostGroup(group, procStart = null, {
   let unconfirmedRetries = 0;
   for (let attempt = 0; attempt < 40; attempt++) {
     let rows;
-    try { rows = readProcessTable(); }
+    try { rows = readProcessTable === processTable ? processTable({ commands: false }) : readProcessTable(); }
     catch (error) { return `verification descendants unverified: ${error.message}`; }
     const disposition = hostGroupState(rows, group, { procStart, procStartEpoch, leaderExited, leaderConfirmed, stoppedEpoch });
     if (disposition === "stopped") return null;

@@ -187,6 +187,15 @@ function processCommandEnvironment() {
   delete env.LC_ALL;
   return env;
 }
+export function processGroupOf(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const out = execFileSync("ps", ["-p", String(pid), "-o", "pgid="], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    if (/^\d+$/.test(out)) return Number(out);
+  } catch {}
+  try { return processTable({ commands: false, epochs: false }).find(row => row.pid === pid)?.group ?? null; }
+  catch { return null; }
+}
 export function processStart(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   try { return execFileSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim() || null; }
@@ -249,36 +258,41 @@ function readDarwinCommands(pids) {
   return new Map();
 }
 // A dedicated process group preserves descendants after their parent exits.
-export function processTable() {
+export function processTable({ commands = true, epochs = true } = {}) {
   // Preserve the existing caller-locale start identity, including legacy
   // records. Isolate the probe so group observers never see their own child.
   // Read commands separately so date parsing cannot consume argv.
   const output = execFileSync("ps", ["-axo", "pid=,ppid=,pgid=,stat=,uid=,lstart="], { detached: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  const utcOutput = execFileSync("ps", ["-axo", "pid=,lstart="],
-    { encoding: "utf8", env: utcProcessEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
-  const epochs = new Map(utcOutput.split("\n").filter(line => line.trim()).map(line => {
-    const match = /^\s*(\d+)\s+(.+)$/.exec(line);
-    if (!match) throw new Error("process start identities unavailable");
-    return [Number(match[1]), startEpoch(match[2])];
-  }));
-  let commands;
-  if (process.platform === "darwin") {
-    const pids = output.trim().split("\n").filter(Boolean).map(line => Number(line.trim().split(/\s+/)[0]));
-    commands = readDarwinCommands(pids);
-  } else {
-    const commandOutput = execFileSync("ps", ["-ww", "-axo", "pid=,command="],
-      { encoding: "utf8", env: processCommandEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
-    commands = new Map(commandOutput.split("\n").filter(line => line.trim()).map(line => {
-      const match = /^\s*(\d+)(?:\s+(.*))?$/.exec(line);
-      if (!match) throw new Error("process commands unavailable");
-      return [Number(match[1]), match[2] ?? ""];
+  let commandMap = new Map();
+  if (commands) {
+    if (process.platform === "darwin") {
+      const pids = output.trim().split("\n").filter(Boolean).map(line => Number(line.trim().split(/\s+/)[0]));
+      commandMap = readDarwinCommands(pids);
+    } else {
+      const commandOutput = execFileSync("ps", ["-ww", "-axo", "pid=,command="],
+        { encoding: "utf8", env: processCommandEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
+      commandMap = new Map(commandOutput.split("\n").filter(line => line.trim()).map(line => {
+        const match = /^\s*(\d+)(?:\s+(.*))?$/.exec(line);
+        if (!match) throw new Error("process commands unavailable");
+        return [Number(match[1]), match[2] ?? ""];
+      }));
+    }
+  }
+  let epochMap = new Map();
+  if (epochs) {
+    const utcOutput = execFileSync("ps", ["-axo", "pid=,lstart="],
+      { encoding: "utf8", env: utcProcessEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
+    epochMap = new Map(utcOutput.split("\n").filter(line => line.trim()).map(line => {
+      const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+      if (!match) throw new Error("process start identities unavailable");
+      return [Number(match[1]), startEpoch(match[2])];
     }));
   }
   return output.trim().split("\n").filter(Boolean).map(line => {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(-?\d+)\s+(.+)$/.exec(line);
     if (!match) throw new Error("process tree unavailable");
     return { pid: Number(match[1]), ppid: Number(match[2]), group: Number(match[3]), state: match[4], procStart: match[6].trim(),
-      procStartEpoch: epochs.get(Number(match[1])) ?? null, command: commands.get(Number(match[1])) ?? "", uid: Number(match[5]) };
+      procStartEpoch: epochMap.get(Number(match[1])) ?? null, command: commandMap.get(Number(match[1])) ?? "", uid: Number(match[5]) };
   });
 }
 // Darwin ps can consume environment entries when initial arguments are empty.
@@ -309,13 +323,12 @@ def decode(raw):
         pos = end + 1
     entries = [entry for entry in raw[pos:].split(b"\0") if entry]
     return executable, argv, entries
-def read(pid, libc, argmax):
+def read(pid, libc, raw, buf_size):
     mib = (ctypes.c_int * 3)(1, 49, pid)
-    size = ctypes.c_size_t(min(argmax, 1024 * 1024))
-    raw = ctypes.create_string_buffer(size.value)
+    size = ctypes.c_size_t(buf_size)
     if libc.sysctl(mib, 3, raw, ctypes.byref(size), None, 0) != 0:
         return None
-    return decode(raw.raw[:size.value])
+    return decode(ctypes.string_at(raw, size.value))
 try:
     request = json.load(sys.stdin)
     libc = ctypes.CDLL(None, use_errno=True)
@@ -324,15 +337,17 @@ try:
     max_mib = (ctypes.c_int * 2)(1, 8)
     if libc.sysctl(max_mib, 2, ctypes.byref(argmax), ctypes.byref(max_size), None, 0) != 0 or argmax.value <= 4:
         raise ValueError("unavailable")
+    buf_size = min(argmax.value, 1024 * 1024)
+    raw = ctypes.create_string_buffer(buf_size)
     if "pids" in request:
         commands = []
         for pid in request["pids"]:
-            parts = read(pid, libc, argmax.value)
+            parts = read(pid, libc, raw, buf_size)
             if parts is not None:
                 commands.append([pid, parts[0].decode("utf8", errors="replace")])
         print(json.dumps(commands))
     else:
-        parts = read(request["pid"], libc, argmax.value)
+        parts = read(request["pid"], libc, raw, buf_size)
         if parts is None:
             print("unavailable")
         elif "references" in request:
@@ -472,7 +487,7 @@ export function readProcessTempRootMarker(row, references) {
   } catch { return "unavailable"; }
 }
 export function lockTreeDead(holder) {
-  const processes = processTable().filter(row => !row.state.startsWith("Z"));
+  const processes = processTable({ commands: false, epochs: false }).filter(row => !row.state.startsWith("Z"));
   const dead = record => Number.isInteger(record?.pid) && record.pid > 0 && record.procStart &&
     Number.isInteger(record.processGroup) && record.processGroup > 0 &&
     !processes.some(row => (row.pid === record.pid && row.procStart === record.procStart) ||
@@ -542,8 +557,7 @@ export async function withLock(file, action, { reclaim = false } = {}) {
   durableDirectory(path.dirname(file));
   if (reclaim && fs.existsSync(file)) reclaimLock(file);
   if (fs.existsSync(file + ".reclaim")) throw new Error(`operation locked: ${file}.reclaim`);
-  let processGroup = null;
-  try { processGroup = processTable().find(row => row.pid === process.pid)?.group ?? null; } catch {}
+  const processGroup = processGroupOf(process.pid);
   const holder = { pid: process.pid, procStart: processStart(process.pid), procStartEpoch: processStartEpoch(process.pid), processGroup, lockId: crypto.randomUUID(), createdAt: new Date().toISOString() };
   let fd;
   try { fd = fs.openSync(file, "wx", 0o600); }

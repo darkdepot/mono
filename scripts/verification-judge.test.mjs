@@ -4,8 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import test from "./test-fixtures/shard.mjs";
-import { atomicJson, digest, packLayout, REVIEW_PRODUCER } from "./runtime.mjs";
+import test, { atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
+import { digest, packLayout, REVIEW_PRODUCER } from "./runtime.mjs";
 import { effectivePins, sha256File } from "./orchestrator/command-state.mjs";
 import { admitRound, readCiFallback, recordResult, writeCiFallback } from "./review-rounds.mjs";
 import {

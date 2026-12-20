@@ -1,7 +1,7 @@
 import './test-fixtures/host-slots-isolation.mjs';
 import { fixturePack, registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
-import { atomicJson, packLayout, canonical } from './runtime.mjs';
+import { packLayout, canonical } from './runtime.mjs';
 import { copyPluginFixture, writeWatcherFixture } from './plugin-fixture.mjs';
 import { DELIVERY_SKILLS, READ_BUDGET_MAX_BYTES } from './read-budget.mjs';
 import assert from "node:assert/strict";
@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { spawnSync, execFileSync } from "node:child_process";
-import { test } from "./test-fixtures/shard.mjs";
+import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
 import { startShipCli } from "./test-fixtures/cli-worker.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding } from "./test-fixtures/review-clis.mjs";
 import { guardScratch, ownerWatchdog, reapScratch } from "./test-fixtures/fixture-processes.mjs";
@@ -1127,10 +1127,14 @@ const r=cp.spawnSync(${JSON.stringify(realGit)},a,{stdio:'inherit'});process.exi
     assert.ok(!fresh.mcpServers.includes(oneOff.name));
 
   } finally {
+    try {
+      const current = json(path.join(state, "workers.json"))[request.issue];
+      if (current?.pid) process.kill(current.pid, "SIGKILL");
+    } catch {}
     for (const key of Object.keys(process.env)) if (!(key in oldEnv)) delete process.env[key];
     Object.assign(process.env, oldEnv);
     catalog.unregister();
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -1614,8 +1618,8 @@ test('MONO-623: Codex death before thread.started restarts the same attempt (MON
   let pid;
   t.after(() => {
     process.env.PATH = oldPath;
-    if (pid) { try { process.kill(pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; } }
-    fs.rmSync(root, { recursive: true, force: true });
+    if (pid) { try { process.kill(pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; } }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   registerFixtureCatalog(root, { t });
   fs.mkdirSync(repo);
@@ -1629,7 +1633,9 @@ test('MONO-623: Codex death before thread.started restarts the same attempt (MON
   write(path.join(bin, 'codex'), `#!/usr/bin/env node
 ${ownerWatchdog()}
 const fs = require('node:fs');
-fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify(process.argv.slice(2)));
+const tmpCapture = ${JSON.stringify(capture)} + '.' + process.pid + '.tmp';
+fs.writeFileSync(tmpCapture, JSON.stringify(process.argv.slice(2)));
+fs.renameSync(tmpCapture, ${JSON.stringify(capture)});
 if (!fs.existsSync(${JSON.stringify(marker)})) {
   fs.writeFileSync(${JSON.stringify(marker)}, 'started');
   process.exit(1);

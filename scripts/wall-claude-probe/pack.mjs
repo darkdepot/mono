@@ -230,5 +230,6 @@ export async function dispatchWorker(directory, base, claude, env, refuseJudge =
     ...(staged && hooks.some(event => event.evidence.git) ? [] : ["Git index"]),
   ];
   journal(fileJournal, { type: "worker-evidence", reportWritten, staged, missing });
+  stop();
   return { channels: null, worker: missing.length ? "нет подтверждения: " + missing.join(", ") : null };
 }

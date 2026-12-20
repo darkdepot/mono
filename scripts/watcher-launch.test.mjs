@@ -5,12 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { test } from './test-fixtures/shard.mjs';
+import { test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
 import { copyPluginFixture } from './plugin-fixture.mjs';
 import { fixtureGitEnv } from './fixtures/workbench.mjs';
 import { ideaDispatchFixture } from './fixtures/idea-dispatch.mjs';
-import { atomicJson } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login

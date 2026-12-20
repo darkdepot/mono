@@ -70,5 +70,15 @@ export function shardSections(sections) {
   return sections.filter((section) => mine.has(section.name));
 }
 
+// Atomic JSON write for scratch test fixtures: preserves temp+rename atomicity
+// and 0700/0600 modes without global APFS fsync barriers. Production code keeps
+// runtime.mjs atomicJson.
+export function atomicFixtureJson(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  fs.renameSync(temp, file);
+}
+
 export const { before, after, beforeEach, afterEach, mock } = nodeTest;
 export default test;

@@ -7,7 +7,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { atomicJson, canonical, readJson, reclaimLock, lockTreeDead, processTable, processStart, processStartEpoch, readProcessAttemptReference, syncDir, isMain } from "../runtime.mjs";
+import { atomicJson, canonical, readJson, reclaimLock, lockTreeDead, processGroupOf, processTable, processStart, processStartEpoch, readProcessAttemptReference, syncDir, isMain } from "../runtime.mjs";
 import { commandFlags, allowedFlags, confirmedShip, retireFiles, attemptDeployContext } from "./command-state.mjs";
 import { collectorStop, CollectorChanged } from "./collector.mjs";
 import { collectorLock, hostGroupState, hostRunsInProgress, stopHostGroup } from "../review-rounds.mjs";
@@ -449,8 +449,7 @@ function reclaimRetireLock(file) {
 async function holdLock(file, action) {
   reclaimRetireLock(file);
   if (fs.existsSync(`${file}.reclaim`)) throw new Error(`operation locked: ${file}.reclaim`);
-  let processGroup = null;
-  try { processGroup = processTable().find(row => row.pid === process.pid)?.group ?? null; } catch {}
+  const processGroup = processGroupOf(process.pid);
   const holder = { pid: process.pid, procStart: processStart(process.pid), procStartEpoch: processStartEpoch(process.pid), processGroup,
     lockId: crypto.randomUUID(), createdAt: new Date().toISOString(), retire: true };
   // Only a lock a later run can prove dead is published: a start identity and a process group of its own.

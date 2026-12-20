@@ -4,8 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { test } from "./test-fixtures/shard.mjs";
-import { atomicJson, deliveryConfig, readJson } from "./runtime.mjs";
+import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
+import { deliveryConfig, readJson } from "./runtime.mjs";
 import { settingsCheck } from "./settings-check.mjs";
 import { openHostRun } from "./review-rounds.mjs";
 import { installAntigravity, installPack } from "./pack-install.mjs";
@@ -164,7 +164,7 @@ test("MONO-881 settings: releaseVerification defaults to false and requires orch
   const cli = spawnSync(process.execPath, [path.resolve("scripts/project-config.mjs"), "--repo", f.repo, "--check"], { encoding: "utf8" });
   assert.equal(cli.status, 1);
   assert.match(cli.stderr, /releaseVerification requires orchestration\.dispatch\.verification/);
-  const checked = await settingsCheck({ repo: f.repo, env: f.env, host: { modelProbes: { probe: async () => ({ ok: true }) }, delivery: () => ({ ok: true }) } });
+  const checked = await settingsCheck({ repo: f.repo, root: f.root, home: f.tmp, env: f.env, roles: [], host: { modelProbes: { probe: async () => ({ ok: true }) }, delivery: () => ({ ok: true }) } });
   assert.ok(checked.errors.some(line => /releaseVerification requires orchestration\.dispatch\.verification/.test(line)));
 });
 

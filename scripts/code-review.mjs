@@ -163,14 +163,14 @@ function gitReadPolicy(worktree, inherited = process.env) {
   }
   return { env, args: [...safeArgs, ...disabled] };
 }
-export function reviewGit(worktree, args, extraEnv = {}, raw = false) {
-  const policy = gitReadPolicy(worktree), env = policy.env;
+function runPolicyGit(worktree, policy, args, extraEnv = {}, raw = false, { checkIndex = true } = {}) {
+  const env = Object.keys(extraEnv).length ? { ...policy.env } : policy.env;
   for (const [key, value] of Object.entries(extraEnv)) {
     requireValue(/^GIT_(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL|DATE)$/.test(key), 'unsupported review Git environment override'); env[key] = value;
   }
   const run = (commandArgs, binary = false) => readGit(worktree, env, policy.args, commandArgs, binary);
   const [command, ...rest] = args;
-  if (['status', 'diff', 'checkout', 'add'].includes(command)) {
+  if (checkIndex && ['status', 'diff', 'checkout', 'add'].includes(command)) {
     const entries = run(['ls-files', '-v', '--stage', '-z']).split('\0').filter(Boolean);
     requireValue(!entries.some(entry => /^[a-zS] /.test(entry)), 'index hints (assume-unchanged/skip-worktree) are unsupported for pinned review');
     requireValue(!entries.some(entry => entry.slice(2).startsWith('160000 ')), 'gitlink changes and submodules are unsupported for host review reads');
@@ -179,11 +179,16 @@ export function reviewGit(worktree, args, extraEnv = {}, raw = false) {
     : command === 'status' ? ['--ignore-submodules=none'] : [];
   return run([command, ...readOptions, ...rest], raw);
 }
+export function reviewGit(worktree, args, extraEnv = {}, raw = false) {
+  return runPolicyGit(worktree, gitReadPolicy(worktree), args, extraEnv, raw);
+}
 const git = reviewGit;
 function treeIdentity(worktree) {
-  const untracked = git(worktree, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean).sort();
-  return digest({ head: git(worktree, ['rev-parse', 'HEAD']).trim(), status: git(worktree, ['status', '--porcelain=v1', '-z']),
-    diff: git(worktree, ['diff', '--binary', 'HEAD', '--no-ext-diff', '--no-textconv']),
+  const policy = gitReadPolicy(worktree);
+  const run = (args, opts) => runPolicyGit(worktree, policy, args, {}, false, opts);
+  const untracked = run(['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean).sort();
+  return digest({ head: run(['rev-parse', 'HEAD']).trim(), status: run(['status', '--porcelain=v1', '-z']),
+    diff: run(['diff', '--binary', 'HEAD', '--no-ext-diff', '--no-textconv'], { checkIndex: false }),
     untracked: untracked.map(file => [file, fs.lstatSync(path.join(worktree, file)).isSymbolicLink()
       ? fs.readlinkSync(path.join(worktree, file)) : digest(fs.readFileSync(path.join(worktree, file)).toString('base64'))]) });
 }
@@ -577,7 +582,7 @@ async function markReviewerStopped(file, reviewer, readProcessTable) {
     atomicJson(file, started);
   });
 }
-export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeoutMs / 1000, readProcessTable = processTable } = {}) {
+export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeoutMs / 1000, readProcessTable = () => processTable({ commands: false }) } = {}) {
   return new Promise((resolve, reject) => {
       // MONO-542: under a collector's check the role starts behind a release token, like the gate itself: the group
       // leader waits for "go" and only then starts the role executable, so a reviewer runs only once it is recorded.
@@ -774,7 +779,7 @@ function pinnedDiff(worktree, base, head, files, grants = [], makeScratch = pref
     const policy = gitReadPolicy(worktree);
     for (const file of files) {
       const sides = [base, head].map(revision => {
-        const treeEntry = git(worktree, ['ls-tree', revision, '--', file]);
+        const treeEntry = readGit(worktree, policy.env, policy.args, ['ls-tree', revision, '--', file]);
         // A path that is a directory on this side is not this file.
         if (!/^\d{6} blob /.test(treeEntry)) return { exists: false, value: '' };
         const blob = path.join(scratch, 'blob'), fd = fs.openSync(blob, 'w', 0o600);
@@ -1120,8 +1125,10 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     const roundLimit = input.roundLimit === undefined ? ROUND_LIMIT : input.roundLimit;
     requireValue(roundLimit === ROUND_LIMIT, `invalid round limit: ${ROUND_LIMIT}`);
     const contractDigest = digest(contract);
+    const setupPolicy = gitReadPolicy(worktree);
+    const setupGit = (args, extraEnv = {}, raw = false, opts) => runPolicyGit(worktree, setupPolicy, args, extraEnv, raw, opts);
     // MONO-502: a commit `a` the review may build on: an ancestor of (or equal to) `b`.
-    const ancestor = (a, b) => { try { return a === b || git(worktree, ['merge-base', a, b]).trim() === a; } catch { return false; } };
+    const ancestor = (a, b) => { try { return a === b || setupGit(['merge-base', a, b]).trim() === a; } catch { return false; } };
     // A changed contract (a delivered task change) continues the record: open findings stay open. A new base continues
     // it too when main moved forward under the branch (main merged in); any other base change refuses.
     requireValue(!record.base || ancestor(record.base, base), 'stage base changed');
@@ -1140,8 +1147,8 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
         weight: heaviest(record.findings[index].weight, remark.weight), gateWeight: heaviest(gateWeightOf(record.findings[index]), remark.weight),
         dangerMaximum: maximumDanger(savedDanger(record.findings[index]), savedDanger(remark)), danger: maximumDanger(savedDanger(record.findings[index]), savedDanger(remark)) !== false };
     }
-    requireValue(git(worktree, ['rev-parse', 'HEAD']).trim() === head && !git(worktree, ['status', '--porcelain=v1', '--untracked-files=all']).trim(), 'review requires the clean pinned HEAD');
-    requireValue(git(worktree, ['merge-base', base, head]).trim() === base, 'base must be an ancestor of the reviewed head');
+    requireValue(setupGit(['rev-parse', 'HEAD']).trim() === head && !setupGit(['status', '--porcelain=v1', '--untracked-files=all']).trim(), 'review requires the clean pinned HEAD');
+    requireValue(setupGit(['merge-base', base, head]).trim() === base, 'base must be an ancestor of the reviewed head');
     const identity = treeIdentity(worktree);
     const roles = resolveReviewRoles(config, packRoot, input.roles);
     reviewPair = roles['code-review'].engine === roles['code-review-checker'].engine ? 'одна семья' : null;
@@ -1150,9 +1157,9 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     let loginChain = Promise.resolve();
     const serialLogin = options => { const next = loginChain.then(() => options === undefined ? baseLogin() : baseLogin(options)); loginChain = next.catch(() => {}); return next; };
     assertReadableWorktree(worktree);
-    requireValue(!git(worktree, ['diff', '--raw', '--no-renames', base, head, '--']).split('\n')
+    requireValue(!setupGit(['diff', '--raw', '--no-renames', base, head, '--'], {}, false, { checkIndex: false }).split('\n')
       .some(row => /^:(?:160000 \d{6}|\d{6} 160000) /.test(row)), 'gitlink changes are unsupported; review the submodule separately');
-    const changedFiles = (from, to) => git(worktree, ['diff', '--name-only', '--no-renames', '-z', from, to, '--']).split('\0').filter(Boolean);
+    const changedFiles = (from, to) => setupGit(['diff', '--name-only', '--no-renames', '-z', from, to, '--'], {}, false, { checkIndex: false }).split('\0').filter(Boolean);
     // MONO-502: the last reviewed head: this record's last round, or the head an earlier attempt of the issue reviewed
     // (the gate carries its record with the round count started afresh).
     const previous = record.rounds.at(-1)?.head ?? record.carried?.head;
@@ -1166,7 +1173,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     // the last reviewed base's content at the last reviewed head and holds this base's content at head (main merged in).
     // Any file the branch touched stays, a restore to base or to main's version (a removed guard) included.
     const previousBase = record.rounds.at(-1)?.base ?? record.carried?.base;
-    const blob = (revision, file) => git(worktree, ['ls-tree', revision, '--', file]).split('\t')[0].split(' ')[2] ?? null;
+    const blob = (revision, file) => setupGit(['ls-tree', revision, '--', file]).split('\t')[0].split(' ')[2] ?? null;
     const fromMain = file => !!previousBase && previousBase !== base && blob(previous, file) === blob(previousBase, file) && blob(head, file) === blob(base, file);
     const delta = previous && ancestor(previous, head) ? changedFiles(previous, head).filter(file => baseFiles.includes(file) || !fromMain(file)) : null;
     const narrow = delta !== null;
@@ -1179,14 +1186,14 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     }
     const reviewedBefore = new Set([...record.rounds.flatMap(round => round.reviewedFiles ?? []), ...(record.carried?.reviewedFiles ?? [])]);
     const rewritten = file => {
-      if (!reviewedBefore.has(file) || !/^\d{6} blob /.test(git(worktree, ['ls-tree', previous, '--', file]))) return false;
-      const [added, removed] = git(worktree, ['diff', '--numstat', '--no-renames', previous, head, '--', file]).split('\t').map(Number);
+      if (!reviewedBefore.has(file) || !/^\d{6} blob /.test(setupGit(['ls-tree', previous, '--', file]))) return false;
+      const [added, removed] = setupGit(['diff', '--numstat', '--no-renames', previous, head, '--', file], {}, false, { checkIndex: false }).split('\t').map(Number);
       if (!Number.isFinite(added) || !Number.isFinite(removed)) return false;
-      return Math.max(added, removed) > git(worktree, ['cat-file', 'blob', `${previous}:${file}`]).split('\n').length / 2;
+      return Math.max(added, removed) > setupGit(['cat-file', 'blob', `${previous}:${file}`]).split('\n').length / 2;
     };
     // Line counts at the four heads: what the merge alone gives (the task's earlier head plus main's own change) against
     // what the head holds. Fewer copies of a line the task added, or more of a line it removed, undo its edit.
-    const blobText = (revision, file) => /^\d{6} blob /.test(git(worktree, ['ls-tree', revision, '--', file])) ? git(worktree, ['cat-file', 'blob', `${revision}:${file}`]) : '';
+    const blobText = (revision, file) => /^\d{6} blob /.test(setupGit(['ls-tree', revision, '--', file])) ? setupGit(['cat-file', 'blob', `${revision}:${file}`]) : '';
     const undoneEdits = file => {
       // A binary file is listed, never decoded: its four sides may not be text.
       if (full.binary.includes(file)) return [];
@@ -1459,11 +1466,12 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     const toCheck = findings.filter(finding => lateFix(finding) ||
       (input.checkBotRemarks && finding.class === 'pr-remark' && finding.source === 'bot' && serious(finding)) ||
       (risk.startsWith('risky') && (serious(finding) || routed(finding) || rejudge.has(finding.key))));
-    const existsAt = (revision, file, blobOnly = true) => git(worktree, ['ls-tree', '-z', revision, '--', file]).split('\0')
+    const evidencePolicy = gitReadPolicy(worktree);
+    const existsAt = (revision, file, blobOnly = true) => runPolicyGit(worktree, evidencePolicy, ['ls-tree', '-z', revision, '--', file]).split('\0')
       .some(row => row.slice(row.indexOf('\t') + 1) === file && (!blobOnly || row.includes(' blob ')));
     const evidenceAt = revision => [...new Set(findings.map(finding => finding.file))].map(file => {
       if (!existsAt(revision, file) || binary.has(file)) return { file, content: null };
-      return { file, content: sourceText(git(worktree, ['cat-file', 'blob', `${revision}:${file}`], {}, 'blob')) };
+      return { file, content: sourceText(runPolicyGit(worktree, evidencePolicy, ['cat-file', 'blob', `${revision}:${file}`], {}, 'blob')) };
     });
     const baseEvidence = evidenceAt(base), headEvidence = evidenceAt(head);
     for (const item of headEvidence.filter(item => item.content === null)) {
@@ -1673,11 +1681,13 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
     requireValue(!remark.urgent || remark.decision !== 'deferred', 'an urgent remark cannot be deferred');
   }
   requireValue(new Set(remarks.map(remark => remark.id)).size === remarks.length, 'repeated remark id');
-  requireValue(git(worktree, ['rev-parse', 'HEAD']).trim() === head && !git(worktree, ['status', '--porcelain=v1', '--untracked-files=all']).trim(), 'remark check requires the clean pinned HEAD');
-  requireValue(git(worktree, ['merge-base', base, head]).trim() === base, 'base must be an ancestor of the checked head');
+  const remarkPolicy = gitReadPolicy(worktree);
+  const remarkGit = (args, opts) => runPolicyGit(worktree, remarkPolicy, args, {}, false, opts);
+  requireValue(remarkGit(['rev-parse', 'HEAD']).trim() === head && !remarkGit(['status', '--porcelain=v1', '--untracked-files=all']).trim(), 'remark check requires the clean pinned HEAD');
+  requireValue(remarkGit(['merge-base', base, head]).trim() === base, 'base must be an ancestor of the checked head');
   const route = resolveReviewRoles(config, packRoot, input.roles)['code-review-checker'];
   const timeout = roleTimeout(secondMs);
-  const files = git(worktree, ['diff', '--name-only', '--no-renames', '-z', base, head, '--']).split('\0').filter(Boolean);
+  const files = remarkGit(['diff', '--name-only', '--no-renames', '-z', base, head, '--'], { checkIndex: false }).split('\0').filter(Boolean);
   const grants = [worktree, ...workerGrants(input.root), ...(input.workerWritableRoots ?? [])];
   decisionRoots(grants);
   // Until U16 moves remark-check to the host collector, workers still invoke

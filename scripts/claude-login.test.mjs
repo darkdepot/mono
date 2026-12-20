@@ -139,7 +139,7 @@ test('a stopped watcher or interrupted review stops the refresh run with it', as
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-login-signal-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const pidFile = path.join(dir, 'claude.pid'), module = path.join(path.dirname(fileURLToPath(import.meta.url)), 'claude-login.mjs');
   // A fake CLI only: the refresh runner is pointed at this directory, never at the real claude.
-  fs.writeFileSync(path.join(dir, 'claude'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000);\n`, { mode: 0o700 });
+  fs.writeFileSync(path.join(dir, 'claude'), `#!${process.execPath}\nconst fs=require('node:fs'),f=${JSON.stringify(pidFile)},t=f+'.tmp';fs.writeFileSync(t,String(process.pid));fs.renameSync(t,f);setInterval(()=>{},1000);\n`, { mode: 0o700 });
   const driver = path.join(dir, 'driver.mjs');
   fs.writeFileSync(driver, `import { runClaudeRefresh } from ${JSON.stringify(pathToFileURL(module).href)};
 await runClaudeRefresh({ env: { PATH: ${JSON.stringify(dir)}, HOME: ${JSON.stringify(dir)}, USER: 'fixture' }, timeoutMs: 600000 });

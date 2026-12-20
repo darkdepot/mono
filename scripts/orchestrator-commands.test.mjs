@@ -9,14 +9,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn, spawnSync, execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
-import { test } from "./test-fixtures/shard.mjs";
+import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
 import { guardScratch, ownerWatchdog, reapScratch } from "./test-fixtures/fixture-processes.mjs";
 import { screenDesignFixture } from "./test-fixtures/qa-screen.mjs";
 import { extractSnapshot, references, section } from "./orchestrator/snapshot.mjs";
 import { renderDispatch } from "./orchestrator/dispatch.mjs";
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { applyPreapply, preapplyManifest } from "./orchestrator/preapply.mjs";
-import { digest, readJson, atomicJson, withLock, canonical, REVIEW_PRODUCER } from "./runtime.mjs";
+import { digest, readJson, withLock, canonical, REVIEW_PRODUCER } from "./runtime.mjs";
 import { publishPhase } from "./delivery-state.mjs";
 import { effectivePins, admitCollection, collectionPinsBinding, checkCollectionRequest, pinnedShipPolicy, verifyIssueOnlyOwner } from "./orchestrator/command-state.mjs";
 import { acceptAck } from "./orchestrator/accept.mjs";
@@ -1279,7 +1279,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       finally { await reapScratch(scratch, { graceMs: 0 }); }
     }
     catalog.unregister();
-    fs.rmSync(scratch, { recursive: true, force: true });
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
