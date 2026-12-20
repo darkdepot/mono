@@ -145,6 +145,11 @@ test('ready: no failed CI, every remark carried in the clean collection or confi
   assert.deepEqual(readyBlockers({ head, remarks: [owner], sent: [requestRemark(owner)] }), [], 'an owner instruction done in a clean round');
   assert.deepEqual(readyBlockers({ head, remarks: [owner], sent: [{ ...requestRemark(owner), head: older }] }), [], 'collected on the head before the fix');
   assert.match(readyBlockers({ head, remarks: [owner], sent: [{ ...requestRemark(owner), body: 'other' }] })[0], /owner instruction/);
+  // MONO-889: readyBlockers refuses a check verdict with harm=true or deferred P0/P1 even if marked confirmed.
+  const defCheck = { head, remarks: [{ id: b1.id, digest: b1.digest, decision: 'deferred' }], verdicts: [{ id: b1.id, verdict: 'confirmed', weight: 'P1', harm: false, reason: 'r' }] };
+  assert.match(readyBlockers({ head, remarks: [b1], check: defCheck })[0], /not settled/);
+  const harmCheck = { head, remarks: [{ id: b1.id, digest: b1.digest, decision: 'deferred' }], verdicts: [{ id: b1.id, verdict: 'confirmed', weight: 'P2', harm: true, reason: 'r' }] };
+  assert.match(readyBlockers({ head, remarks: [b1], check: harmCheck })[0], /not settled/);
 });
 test('mention: once per head and only while the bot has not reported on it', () => {
   assert.equal(mentionNeeded({ snapshot: snapshot() }), true);

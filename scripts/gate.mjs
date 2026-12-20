@@ -8,7 +8,7 @@ import { atomicJson, canonical, digest, readJson, flags, identity, isMain, proce
 import { selectWorkerAttempt } from "./worker-transport.mjs";
 import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries, deliveryTiming } from "./orchestrator/command-state.mjs";
 
-import { runReviewRound, prRemarkFindings, blocksReviewLanding, ROUND_LIMIT } from './code-review.mjs';
+import { runReviewRound, prRemarkFindings, blocksReviewLanding, remarkCheckEscalates, ROUND_LIMIT } from './code-review.mjs';
 import { roundLimit, elapsed, timestamp } from './timing.mjs';
 import { powerEvents, awakeWindow } from './qa-sleep.mjs';
 import { greptileCertificateLines } from './ship-certificate.mjs';
@@ -364,7 +364,7 @@ const isCleanReceipt = (receipt, base, contractDigest) =>
   (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest) &&
   receipt.consistency?.passed !== false &&
   !leftover(receipt.review?.record).some(blocksReviewLanding);
-function remarkSettled(remark, cleanReceipts, record) {
+function remarkSettled(remark, cleanReceipts, record, urgent = Boolean(remark.urgent)) {
   const [{ key }] = prRemarkFindings([remark]);
   const existing = record?.findings?.find(finding => finding.key === key);
   if (remark.source === 'ci' && !existing) {
@@ -374,42 +374,83 @@ function remarkSettled(remark, cleanReceipts, record) {
   }
   if (!existing || !['closed', 'rejected'].includes(existing.status)) return false;
   if (existing.evidence !== remark.body) return false;
-  if (remark.urgent && existing.unchecked !== false) return false;
+  if (urgent && existing.unchecked !== false) return false;
   return cleanReceipts.some(receipt =>
     receipt.prRemarks?.some(prior => canonical(prior) === canonical(remark)) &&
     receipt.review?.record?.findings?.some(finding =>
       finding.key === key && ['closed', 'rejected'].includes(finding.status) &&
-      finding.evidence === remark.body && (!remark.urgent || finding.unchecked === false)));
+      finding.evidence === remark.body && (!urgent || finding.unchecked === false)));
+}
+function loadRemarkChecks(heads, { remarkChecks = null, remarkCheck = null, root = null, worktree = null } = {}) {
+  const out = [];
+  const addEntry = entry => {
+    if (!entry) return;
+    if (typeof entry === 'string') {
+      try {
+        if (fs.lstatSync(entry).isFile()) out.push(readJson(entry));
+      } catch { /* unreadable or missing check file */ }
+    } else if (typeof entry === 'object') {
+      out.push(entry);
+    }
+  };
+  for (const item of Array.isArray(remarkChecks) ? remarkChecks : remarkChecks ? [remarkChecks] : []) addEntry(item);
+  addEntry(remarkCheck);
+  const dirs = [root && path.join(root, 'reports'), worktree && path.join(worktree, '.orchestrator')].filter(Boolean);
+  const suffixes = [...new Set(heads.filter(head => /^[a-f0-9]{40}$/.test(head ?? '')))].map(head => `.u6-${head}.json`);
+  if (!suffixes.length) return out;
+  for (const dir of dirs) {
+    let entries = [];
+    try { entries = fs.readdirSync(dir).sort(); } catch { continue; }
+    for (const name of entries) {
+      if (!suffixes.some(suffix => name.endsWith(suffix))) continue;
+      addEntry(path.join(dir, name));
+    }
+  }
+  return out;
 }
 // Clean is final for its head on the current base and contract: after the first clean
-// receipt, only (a) a dangerous finding (data, security, or an unsettled urgent remark),
-// (b) an unsettled red CI check, or (c) an unsettled owner remark may open another round.
-export function postCleanReason({ receipts = [], base, contractDigest, prRemarks = [], record = null }) {
+// receipt, only (a) a dangerous finding (data, security, or an unsettled urgent/escalated remark),
+// (b) an unsettled red CI check, (c) an unsettled owner remark, or (d) a failed live run
+// on the clean head may open another round.
+export function postCleanReason({ receipts = [], base, contractDigest, prRemarks = [], record = null, liveRunFailed = false, pins = null, binding = null, remarkChecks = null, remarkCheck = null, root = null, worktree = null }) {
   const sameScope = receipts.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.base === base &&
     (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest));
   const cleanReceipts = sameScope
     .filter(receipt => isCleanReceipt(receipt, base, contractDigest))
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
-  if (!cleanReceipts.length) return { cleanHead: null, reason: null, cleanReceipts: [] };
+  if (!cleanReceipts.length) return { cleanHead: null, reason: null, cleanReceipts: [], escalatedIds: new Set() };
   const latestClean = cleanReceipts.at(-1), cleanHead = latestClean.head;
+  const cleanHeads = [...new Set(cleanReceipts.map(receipt => receipt.head))];
   const latestSpent = sameScope
     .filter(receipt => receipt.review?.spent === true)
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)))
     .at(-1);
-  const unsettled = (prRemarks ?? []).filter(item => !remarkSettled(item, cleanReceipts, record));
-  const unsettledUrgentBot = unsettled.some(item => item.source === 'bot' && item.urgent);
+  const checks = loadRemarkChecks(cleanHeads, { remarkChecks, remarkCheck, root: root ?? pins?.root ?? null, worktree: worktree ?? pins?.worktree ?? null });
+  const pinnedChecker = pins?.modelRoutes?.roles?.['code-review-checker']?.fingerprint ?? null;
+  const escalatedIds = new Set(
+    (prRemarks ?? [])
+      .filter(item => item?.source === 'bot' && !item.urgent && remarkCheckEscalates(item, checks, { heads: cleanHeads, base, checker: pinnedChecker }))
+      .map(item => item.id),
+  );
+  const isUrgentBot = item => item.source === 'bot' && (item.urgent === true || escalatedIds.has(item.id));
+  const unsettled = (prRemarks ?? []).filter(item => !remarkSettled(item, cleanReceipts, record, isUrgentBot(item)));
+  const unsettledUrgentBot = unsettled.some(isUrgentBot);
   if (leftover(record).some(blocksReviewLanding) || unsettledUrgentBot)
-    return { cleanHead, reason: 'dangerous-finding', cleanReceipts };
+    return { cleanHead, reason: 'dangerous-finding', cleanReceipts, escalatedIds };
   if (unsettled.some(item => item.source === 'ci'))
-    return { cleanHead, reason: 'red-ci', cleanReceipts };
+    return { cleanHead, reason: 'red-ci', cleanReceipts, escalatedIds };
   if (unsettled.some(item => item.source === 'owner'))
-    return { cleanHead, reason: 'owner-remark', cleanReceipts };
+    return { cleanHead, reason: 'owner-remark', cleanReceipts, escalatedIds };
+  const failedLiveRun = liveRunFailed === true ||
+    Boolean(pins?.liveRun === true && binding && readLiveRun(cleanHead, binding)?.outcome === 'failed');
+  if (failedLiveRun)
+    return { cleanHead, reason: 'live-run-failed', cleanReceipts, escalatedIds };
   if (latestSpent && !ACCEPTED.includes(latestSpent.review?.outcome) && String(latestSpent.recordedAt) > String(latestClean.recordedAt))
-    return { cleanHead, reason: 'open-round', cleanReceipts };
-  return { cleanHead, reason: 'frozen', cleanReceipts };
+    return { cleanHead, reason: 'open-round', cleanReceipts, escalatedIds };
+  return { cleanHead, reason: 'frozen', cleanReceipts, escalatedIds };
 }
-export function postCleanFreeze({ receipts = [], head, base, contractDigest, prRemarks = [], record = null }) {
-  const state = postCleanReason({ receipts, base, contractDigest, prRemarks, record });
+export function postCleanFreeze({ receipts = [], head, base, contractDigest, prRemarks = [], record = null, liveRunFailed = false, pins = null, binding = null, remarkChecks = null, remarkCheck = null, root = null, worktree = null }) {
+  const state = postCleanReason({ receipts, base, contractDigest, prRemarks, record, liveRunFailed, pins, binding, remarkChecks, remarkCheck, root, worktree });
   if (state.reason !== 'frozen') return null;
   const cleanOnHead = state.cleanReceipts.findLast(receipt => receipt.head === head);
   const remarksDiffer = cleanOnHead && canonical(cleanOnHead.prRemarks ?? null) !== canonical(prRemarks?.length ? prRemarks : null);
@@ -920,7 +961,8 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   requireCleanTree(repo);
   let { head, base, contract, contractDigest, history, taskChangeRecords, receipts: attemptReceipts = [] } = reviewContext(request, pins, live?.baseRefOid);
   const postCleanOf = (prior, receipts = attemptReceipts) => postCleanReason({
-    receipts, base, contractDigest, prRemarks: request.prRemarks, record: prior?.record,
+    receipts, base, contractDigest, prRemarks: request.prRemarks, record: prior?.record, pins, binding: request.pins,
+    remarkChecks: request.remarkChecks, remarkCheck: request.remarkCheck, root: request.root, worktree: repo,
   });
   const hasVerifiedBotRemark = record => Boolean(record?.findings?.some(finding =>
     finding.class === 'pr-remark' && finding.source === 'bot' && finding.status === 'closed' &&
@@ -982,7 +1024,10 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       // Refuse here, before the worker publishes a request that could only be refused.
       const prior = history;
       if (prior) {
-        const freeze = postCleanFreeze({ receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record });
+        const freeze = postCleanFreeze({
+          receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record,
+          pins, binding: request.pins, remarkChecks: request.remarkChecks, remarkCheck: request.remarkCheck, root: request.root, worktree: repo,
+        });
         requireThat(!freeze, freeze?.reason);
       }
       if (prior && !prior.reuse) {
@@ -1060,7 +1105,10 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
           postCleanOf(prior, attemptReceipts).reason !== 'frozen')
         prior.reuse = null;
     };
-    const cleanFreeze = () => postCleanFreeze({ receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record });
+    const cleanFreeze = () => postCleanFreeze({
+      receipts: attemptReceipts, head, base, contractDigest, prRemarks: request.prRemarks, record: prior.record,
+      pins, binding: request.pins, remarkChecks: request.remarkChecks, remarkCheck: request.remarkCheck, root: request.root, worktree: repo,
+    });
     remarkReuse();
     let verification = { command: request.verification.command, args: request.verification.args, exitCode: null };
     // MONO-481 pinned screenCheck: until the attempt's first spent round the round waits for the host's screen check of
@@ -1094,10 +1142,13 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       const startedAt = new Date().toISOString();
       const roundNumber = prior.spent + 1;
       const delivery = pinnedIssue ? deliveryTiming(request.root, pinnedIssue, { round: roundNumber }) : undefined;
-      const checkBotRemarks = Boolean(pins && needsGreptileDecision(pins) && (hasUrgentBot || hasVerifiedBotRemark(reviewPriorRecord)));
-      const roundRemarks = request.prRemarks?.length
+      const escalated = postCleanOf(reviewPrior, attemptReceipts).escalatedIds;
+      const hasEscalatedBot = Boolean(request.prRemarks?.some(item => escalated.has(item.id)));
+      const checkBotRemarks = Boolean((pins && needsGreptileDecision(pins) && (hasUrgentBot || hasVerifiedBotRemark(reviewPriorRecord))) || hasEscalatedBot);
+      const rawRoundRemarks = request.prRemarks?.length
         ? (hasOpenCi(null, request.prRemarks) ? dropGreenCiRemarks(request.prRemarks, loadHeadChecks(), head) : request.prRemarks)
         : undefined;
+      const roundRemarks = rawRoundRemarks?.map(item => escalated.has(item.id) ? { ...item, urgent: true } : item);
       const record = await runReviewRound({ worktree: repo, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
         config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
