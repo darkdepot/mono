@@ -9,7 +9,8 @@ import { test } from './test-fixtures/shard.mjs';
 import { atomicJson, processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
-import { installPack } from './pack-install.mjs';
+import { agyTreeDigest } from './pack-catalog.mjs';
+import { installPack, installAntigravity } from './pack-install.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub } from './fixtures/workbench.mjs';
 import { registrations } from './workbench-products.mjs';
 import { restoreWorkbench, workbenchLocation } from './workbench-install.mjs';
@@ -19,6 +20,29 @@ import { fixtureReport, writeFixtureVideo, writeQaFixtureInputs } from './fixtur
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+function pathWithoutAgy(bin) {
+  const kept = [], omitted = [];
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, 'agy');
+    let hasAgy = false;
+    try { fs.accessSync(candidate, fs.constants.X_OK); hasAgy = fs.statSync(candidate).isFile(); } catch { /* absent */ }
+    if (hasAgy) omitted.push(dir); else kept.push(dir);
+  }
+  for (const tool of [path.basename(process.execPath), 'git', 'tar', 'sh', 'bash', 'lsof', 'python3']) {
+    const existsInKept = kept.some(dir => {
+      try { fs.accessSync(path.join(dir, tool), fs.constants.X_OK); return fs.statSync(path.join(dir, tool)).isFile(); } catch { return false; }
+    });
+    if (existsInKept || fs.existsSync(path.join(bin, tool))) continue;
+    for (const dir of omitted) {
+      const source = path.join(dir, tool);
+      try {
+        fs.accessSync(source, fs.constants.X_OK);
+        if (fs.statSync(source).isFile()) { fs.symlinkSync(source, path.join(bin, tool)); break; }
+      } catch { /* absent */ }
+    }
+  }
+  return [bin, ...kept].join(path.delimiter);
+}
 function fixture(t, { qaPublication = false, tagInstaller = false } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pack-install-'));
   t.after(() => {
@@ -32,7 +56,7 @@ function fixture(t, { qaPublication = false, tagInstaller = false } = {}) {
   const home = path.join(tmp, 'home'), repo = path.join(tmp, 'repo'), root = path.join(tmp, 'products/mono'), bin = path.join(tmp, 'bin');
   for (const dir of [home, repo, root, bin]) fs.mkdirSync(dir, { recursive: true });
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  const env = { ...clean, ...fixtureGitEnv, HOME: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: path.join(home, '.codex'), PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+  const env = { ...clean, ...fixtureGitEnv, HOME: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: path.join(home, '.codex'), PATH: pathWithoutAgy(bin),
     PACK_FIXTURE: tmp, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
   const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git('init', '-q');
@@ -3183,4 +3207,502 @@ test('0751 depot+Codex only: later run without --remove-place adds ~/.claude to 
   assert.ok(fresh.includes(f.profiles[0]), 'the fresh check now runs for ~/.claude');
   const proof = releaseCheck(f, later, '1.3.0');
   assert.equal(proof.status, 0, proof.stderr);
+});
+
+function addFakeAgy(f, { tag = null } = {}) {
+  const agyPlace = path.join(f.home, '.gemini/config');
+  const script = `#!${process.execPath}
+const fs = require('fs'), path = require('path');
+const tmp = process.env.PACK_FIXTURE, args = process.argv.slice(2);
+const read = p => JSON.parse(fs.readFileSync(p, 'utf8'));
+const write = (p, v) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, JSON.stringify(v, null, 2) + '\\n'); };
+const profile = path.join(process.env.HOME, '.gemini/config');
+const dest = path.join(profile, 'plugins/mono');
+const fault = read(path.join(tmp, 'fault.json'));
+fs.appendFileSync(path.join(tmp, 'calls.jsonl'), JSON.stringify({ tool: 'agy', args, profile }) + '\\n');
+if (args[0] === 'login' && args[1] === '--status') {
+  const installedVersion = fs.existsSync(path.join(dest, 'VERSION')) ? fs.readFileSync(path.join(dest, 'VERSION'), 'utf8').trim() : null;
+  if (fault.agyLoggedOut || (fault.agyLoggedOutOnVersion && installedVersion === fault.agyLoggedOutOnVersion)) {
+    console.error("Error: not signed in; run 'agy login' to sign in");
+    process.exit(1);
+  }
+  console.log('Signed in as fixture@example.invalid (Google OAuth).');
+  process.exit(0);
+}
+if (args[0] === '-p') {
+  if (!args.includes('--no-server') || args[args.indexOf('--output-format') + 1] !== 'json') process.exit(21);
+  if (fault.agyFreshError) {
+    console.log(JSON.stringify({ conversation_id: 'fixture-agy', status: 'ERROR', error: 'fixture agy session failed' }));
+    process.exit(0);
+  }
+  const installedVersion = fs.existsSync(path.join(dest, 'VERSION')) ? fs.readFileSync(path.join(dest, 'VERSION'), 'utf8').trim() : null;
+  const trigger = !fault.agyFreshVersion || installedVersion === fault.agyFreshVersion;
+  let structured = { skill: 'ship', path: path.join(dest, 'skills/ship/SKILL.md') };
+  if (trigger && fault.agyFreshUnavailable) structured = { skill: null, path: null };
+  else if (trigger && fault.agyFreshPath) structured = { skill: 'ship', path: fault.agyFreshPath };
+  console.log(JSON.stringify({ conversation_id: 'fixture-agy', status: 'SUCCESS', response: JSON.stringify(structured) + '\\n', structured_output: structured }));
+  process.exit(0);
+}
+if (args[0] !== 'plugin') process.exit(11);
+if (args[1] === 'list') {
+  const listFault = process.env.PACK_AGY_LIST_FAULT;
+  if (listFault === 'invalid-json') { console.log('{'); process.exit(0); }
+  if (listFault === 'refused') { console.error('fixture agy refusal'); process.exit(19); }
+  const manifestPath = path.join(dest, 'plugin.json');
+  const list = [];
+  if (fs.existsSync(manifestPath)) {
+    const manifest = read(manifestPath);
+    const configPath = path.join(profile, 'config.json');
+    const cfg = fs.existsSync(configPath) ? read(configPath) : {};
+    const enabled = fault.agyDisabled ? false : cfg.plugins?.mono?.enabled !== false;
+    list.push({ name: manifest.name || 'mono', enabled, version: manifest.version, source: 'claude-code', path: dest, skills: ['ship'], agents: ['code-scout', 'linear-scout', 'web-scout'] });
+    if (fault.extraAgy) list.push({ ...list[0], path: fault.extraAgy });
+  }
+  console.log(JSON.stringify(list));
+  process.exit(0);
+}
+if (args[1] === 'install') {
+  const stage = args[2];
+  const version = fs.readFileSync(path.join(stage, 'VERSION'), 'utf8').trim();
+  if (fault.agyReplace && version === (fault.agyReplaceVersion || '1.1.0')) process.exit(17);
+  fs.rmSync(dest, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.cpSync(stage, dest, { recursive: true, verbatimSymlinks: true });
+  write(path.join(dest, 'plugin.json'), { name: 'mono', version: fault.agyWrongVersion && version === '1.1.0' ? '1.0.0' : version, description: 'Mono', skills: ['./skills'] });
+  if (fault.agyTree && version === '1.1.0') fs.writeFileSync(path.join(dest, 'VERSION'), 'broken\\n');
+  if (fault.agyCrashAfterInstall && version === '1.1.0') { write(path.join(tmp, 'fault.json'), {}); process.kill(process.ppid, 'SIGKILL'); }
+  console.log('Installed to ' + dest);
+  process.exit(0);
+}
+if (args[1] === 'uninstall') {
+  fs.rmSync(dest, { recursive: true, force: true });
+  process.exit(0);
+}
+process.exit(12);
+`;
+  fs.writeFileSync(path.join(f.bin, 'agy'), script);
+  fs.chmodSync(path.join(f.bin, 'agy'), 0o755);
+  if (tag) {
+    const prior = f.releases[tag], dest = path.join(agyPlace, 'plugins/mono');
+    fs.rmSync(dest, { recursive: true, force: true });
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.cpSync(prior.folder, dest, { recursive: true, verbatimSymlinks: true });
+    atomicJson(path.join(dest, 'plugin.json'), { name: 'mono', version: prior.version, description: 'Mono', skills: ['./skills'] });
+    const digest = agyTreeDigest(dest);
+    atomicJson(path.join(dest, '.mono-agy-install.json'), {
+      source: 'darkdepot/mono', tag, version: prior.version, revision: prior.sha, digest, installedAt: '2026-12-01T00:00:00.000Z',
+    });
+  }
+  return agyPlace;
+}
+
+test('Antigravity: opt-in only by default and skips cleanly when agy is absent', async t => {
+  const f = fixture(t);
+  const agyPlace = addFakeAgy(f);
+  // Default installPack (without antigravity: true) never touches Antigravity.
+  const defaultRun = await f.run({ tag: 'v1.0.0' });
+  assert.equal(defaultRun.outcome, 'installed', JSON.stringify(defaultRun));
+  assert.equal(defaultRun.code, 0);
+  assert.equal(defaultRun.places.length, 3);
+  assert.equal(defaultRun.antigravity, undefined);
+  assert.deepEqual(f.calls().filter(c => c.tool === 'agy'), []);
+  assert.equal(fs.existsSync(path.join(agyPlace, 'plugins/mono')), false);
+
+  // Separate fixture without agy binary: opt-in --antigravity skips cleanly with a clear message.
+  const fNoAgy = fixture(t);
+  const skipped = await fNoAgy.run({ tag: 'v1.0.0', antigravity: true });
+  assert.equal(skipped.outcome, 'installed', JSON.stringify(skipped));
+  assert.equal(skipped.code, 0);
+  assert.equal(skipped.places.length, 3);
+  assert.equal(skipped.antigravity?.outcome, 'skipped');
+  assert.equal(skipped.antigravity?.code, 0);
+  assert.equal(skipped.antigravity?.place, path.join(fNoAgy.home, '.gemini/config'));
+  assert.match(skipped.antigravity?.reason, /Antigravity CLI \(agy\) not found/i);
+  assert.equal(skipped.skipped?.length, 1);
+  assert.equal(skipped.skipped[0].kind, 'agy');
+
+  // Standalone installAntigravity without agy also skips cleanly.
+  const standalone = await installAntigravity({ ...fNoAgy.options, tag: 'v1.0.0' }, fNoAgy.host);
+  assert.equal(standalone.code, 0);
+  assert.equal(standalone.outcome, 'skipped');
+  assert.match(standalone.reason, /Antigravity CLI \(agy\) not found/i);
+});
+
+test('Antigravity: clean opt-in install, update to newer tag, digest metadata, fresh session, and --remove-place', async t => {
+  const f = fixture(t);
+  const agyPlace = addFakeAgy(f);
+  const pluginDir = path.join(agyPlace, 'plugins/mono');
+  const stateFile = path.join(f.root, 'landing/install/antigravity.state.json');
+
+  const first = await f.run({ tag: 'v1.0.0', antigravity: true });
+  assert.equal(first.outcome, 'installed', JSON.stringify(first));
+  assert.equal(first.code, 0);
+  assert.equal(first.places.length, 3, 'Antigravity stays outside Claude/Codex multi-place transaction');
+  assert.ok(!first.places.some(p => p.kind === 'agy'));
+  assert.ok(!read(path.join(f.root, 'landing/install/v1.0.0.json')).places.some(p => p.kind === 'agy'));
+  assert.equal(first.antigravity?.outcome, 'installed');
+  assert.equal(first.antigravity?.actual, '1.0.0');
+  assert.equal(first.antigravity?.verified, true);
+  assert.deepEqual(first.antigravity?.folders, [pluginDir]);
+  const meta1 = read(path.join(pluginDir, '.mono-agy-install.json'));
+  assert.equal(meta1.tag, 'v1.0.0');
+  assert.equal(meta1.revision, f.releases['v1.0.0'].sha);
+  assert.equal(meta1.digest, agyTreeDigest(pluginDir));
+  assert.equal(read(stateFile).status, 'completed');
+  assert.equal(read(stateFile).intent, undefined);
+  assert.equal(f.calls().filter(c => c.tool === 'agy' && c.args[0] === '-p').length, 1);
+
+  // --remove-place excludes Antigravity untouched without sticking to later releases.
+  const beforeExcluded = snapshotTree(agyPlace);
+  const offsetExcl = f.calls().length;
+  const excluded = await f.run({ tag: 'v1.1.0', antigravity: true, removePlaces: [agyPlace] });
+  assert.equal(excluded.outcome, 'installed', JSON.stringify(excluded));
+  assert.equal(excluded.antigravity?.outcome, 'skipped');
+  assert.match(excluded.antigravity?.reason, /--remove-place/);
+  assert.deepEqual(snapshotTree(agyPlace), beforeExcluded, 'excluded Antigravity place stays byte-identical');
+  assert.deepEqual(f.calls().slice(offsetExcl).filter(c => c.tool === 'agy'), []);
+
+  // Omitting --remove-place on the next run brings Antigravity back and updates cleanly.
+  const offsetUpdate = f.calls().length;
+  const updated = await f.run({ tag: 'v1.1.0', antigravity: true, removePlaces: [] });
+  assert.equal(updated.outcome, 'installed', JSON.stringify(updated));
+  assert.equal(updated.antigravity?.outcome, 'installed');
+  assert.equal(updated.antigravity?.actual, '1.1.0');
+  assert.equal(updated.antigravity?.verified, true);
+  const meta2 = read(path.join(pluginDir, '.mono-agy-install.json'));
+  assert.equal(meta2.tag, 'v1.1.0');
+  assert.equal(meta2.revision, f.releases['v1.1.0'].sha);
+  assert.equal(meta2.digest, agyTreeDigest(pluginDir));
+  assert.equal(fs.readFileSync(path.join(pluginDir, 'VERSION'), 'utf8').trim(), '1.1.0');
+  assert.equal(f.calls().slice(offsetUpdate).filter(c => c.tool === 'agy' && c.args[1] === 'install').length, 1);
+  assert.equal(f.calls().slice(offsetUpdate).filter(c => c.tool === 'agy' && c.args[0] === '-p').length, 1);
+});
+
+test('Antigravity: login precheck, fresh-session mismatch, own-copy rollback (update and first-time), and live session wait', async t => {
+  const f = fixture(t);
+  const agyPlace = addFakeAgy(f, { tag: 'v1.0.0' });
+  const pluginDir = path.join(agyPlace, 'plugins/mono');
+
+  // Signed-out login precheck fails fast BEFORE installing or running agy -p; Claude/Codex still succeeds.
+  const offsetAuth = f.calls().length;
+  f.fault({ agyLoggedOut: true });
+  const loggedOut = await f.run({ tag: 'v1.1.0', antigravity: true });
+  assert.equal(loggedOut.outcome, 'installed', 'Claude/Codex succeeds even when agy login precheck fails');
+  assert.equal(loggedOut.code, 0);
+  assert.equal(loggedOut.antigravity?.outcome, 'stopped');
+  assert.match(loggedOut.antigravity?.reason, /not signed in/);
+  assert.ok(!f.calls().slice(offsetAuth).some(c => c.tool === 'agy' && c.args[1] === 'install'), 'must not install when login precheck fails');
+  assert.ok(!f.calls().slice(offsetAuth).some(c => c.tool === 'agy' && c.args[0] === '-p'), 'must not invoke agy -p when signed out');
+  assert.equal(read(path.join(pluginDir, '.mono-agy-install.json')).tag, 'v1.0.0');
+
+  // Fresh-session mismatch on update names place, both versions and both commits, and rolls back ONLY Antigravity.
+  const stale = path.join(f.tmp, 'stale-1.0.0');
+  fs.cpSync(f.releases['v1.0.0'].folder, stale, { recursive: true, verbatimSymlinks: true });
+  atomicJson(path.join(stale, '.mono-agy-install.json'), {
+    source: 'darkdepot/mono', tag: 'v1.0.0', version: '1.0.0', revision: f.releases['v1.0.0'].sha, digest: 'sha256:' + 'a'.repeat(64),
+  });
+  f.fault({ agyFreshVersion: '1.1.0', agyFreshPath: path.join(stale, 'skills/ship/SKILL.md') });
+  const mismatch = await installAntigravity({ ...f.options, tag: 'v1.1.0' }, f.host);
+  assert.equal(mismatch.outcome, 'rolled-back', JSON.stringify(mismatch));
+  assert.equal(mismatch.code, 1);
+  assert.equal(mismatch.actual, '1.0.0');
+  assert.equal(mismatch.verified, true);
+  assert.ok(mismatch.reason.includes(agyPlace), mismatch.reason);
+  assert.ok(mismatch.reason.includes('1.1.0'), mismatch.reason);
+  assert.ok(mismatch.reason.includes('1.0.0'), mismatch.reason);
+  assert.ok(mismatch.reason.includes(f.releases['v1.1.0'].sha), mismatch.reason);
+  assert.ok(mismatch.reason.includes(f.releases['v1.0.0'].sha), mismatch.reason);
+  assert.equal(read(path.join(pluginDir, '.mono-agy-install.json')).tag, 'v1.0.0');
+  assert.equal(read(path.join(pluginDir, '.mono-agy-install.json')).digest, agyTreeDigest(pluginDir));
+
+  // Tree corruption during update also rolls back ONLY Antigravity to v1.0.0.
+  f.fault({ agyTree: true });
+  const badTree = await installAntigravity({ ...f.options, tag: 'v1.1.0' }, f.host);
+  assert.equal(badTree.outcome, 'rolled-back', JSON.stringify(badTree));
+  assert.equal(badTree.actual, '1.0.0');
+  assert.equal(badTree.verified, true);
+  assert.equal(fs.readFileSync(path.join(pluginDir, 'VERSION'), 'utf8').trim(), '1.0.0');
+
+  // First-time Antigravity install whose fresh session fails uninstalls ONLY its own verified copy, and retry installs cleanly.
+  const fFresh = fixture(t);
+  const agyFresh = addFakeAgy(fFresh);
+  const freshDir = path.join(agyFresh, 'plugins/mono');
+  fFresh.fault({ agyFreshUnavailable: true });
+  const firstFail = await fFresh.run({ tag: 'v1.1.0', antigravity: true });
+  assert.equal(firstFail.outcome, 'installed', 'Claude/Codex stays installed at v1.1.0');
+  assert.equal(firstFail.antigravity?.outcome, 'rolled-back', JSON.stringify(firstFail.antigravity));
+  assert.equal(firstFail.antigravity?.actual, null);
+  assert.equal(firstFail.antigravity?.verified, true);
+  assert.equal(fs.existsSync(freshDir), false, 'own newly written copy is uninstalled cleanly');
+  fFresh.fault({});
+  const retry = await installAntigravity({ ...fFresh.options, tag: 'v1.1.0' }, fFresh.host);
+  assert.equal(retry.outcome, 'installed', JSON.stringify(retry));
+  assert.equal(retry.actual, '1.1.0');
+  assert.equal(retry.verified, true);
+
+  // Live agy session causes Antigravity step to wait (code 2) without blocking Claude/Codex.
+  f.fault({});
+  const liveHost = {
+    ...f.host,
+    processes: () => [{ pid: 4321, command: '/Users/sasha/.local/bin/agy -p work', procStartEpoch: 200, state: 'S' }],
+    cwdOf: () => '/product',
+  };
+  const waiting = await installAntigravity({ ...f.options, tag: 'v1.1.0' }, liveHost);
+  assert.equal(waiting.outcome, 'waiting', JSON.stringify(waiting));
+  assert.equal(waiting.code, 2);
+  assert.equal(waiting.holders[0].pid, 4321);
+  assert.deepEqual(waiting.restart, [{ pid: 4321, command: 'agy', cwd: '/product', startedAt: 200 }]);
+  // Claude/Codex itself does NOT wait on agy processes.
+  const claudeRun = await installPack({ ...f.options, tag: 'v1.1.0' }, liveHost);
+  assert.equal(claudeRun.outcome, 'installed', JSON.stringify(claudeRun));
+});
+
+test('Antigravity: interrupted install with active in-progress state recovers on retry and refuses if modified', async t => {
+  const f = fixture(t);
+  const agyPlace = addFakeAgy(f, { tag: 'v1.0.0' });
+  const pluginDir = path.join(agyPlace, 'plugins/mono');
+  const stateFile = path.join(f.root, 'landing/install/antigravity.state.json');
+  const agyRunner = path.join(f.tmp, 'agy-runner.mjs');
+  fs.writeFileSync(agyRunner, `import {installAntigravity} from ${JSON.stringify(path.resolve('scripts/pack-install.mjs'))};
+const options=${JSON.stringify({ root: f.root, repo: f.repo, home: f.home, tag: 'v1.1.0' })};
+const result=await installAntigravity({...options,env:process.env},{processes:()=>[]});
+console.log(JSON.stringify(result));process.exitCode=result.code;`);
+
+  f.fault({ agyCrashAfterInstall: true });
+  const killed = spawnSync(process.execPath, [agyRunner], { env: f.env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(killed.signal, 'SIGKILL', killed.stdout + killed.stderr);
+  assert.equal(fs.readFileSync(path.join(pluginDir, 'VERSION'), 'utf8').trim(), '1.1.0');
+  assert.equal(fs.existsSync(path.join(pluginDir, '.mono-agy-install.json')), false);
+  assert.equal(read(stateFile).status, 'in-progress');
+  assert.equal(read(stateFile).intent?.tag, 'v1.1.0');
+
+  // If the user manually modifies a file after interruption, recovery refuses instead of overwriting.
+  const skillFile = path.join(pluginDir, 'skills/ship/SKILL.md');
+  const originalSkill = fs.readFileSync(skillFile, 'utf8');
+  fs.writeFileSync(skillFile, originalSkill + '\n# user edit\n');
+  const refusedModified = await installAntigravity({ ...f.options, tag: 'v1.1.0' }, f.host);
+  assert.equal(refusedModified.outcome, 'refused', JSON.stringify(refusedModified));
+  assert.equal(fs.readFileSync(skillFile, 'utf8'), originalSkill + '\n# user edit\n');
+
+  // Restore exact unmodified interrupted tree: retry finalizes metadata and clears intent.
+  fs.writeFileSync(skillFile, originalSkill);
+  const recovered = spawnSync(process.execPath, [agyRunner], { env: f.env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(recovered.status, 0, recovered.stdout + recovered.stderr);
+  const res = JSON.parse(recovered.stdout);
+  assert.equal(res.outcome, 'installed', JSON.stringify(res));
+  assert.equal(res.actual, '1.1.0');
+  assert.equal(res.verified, true);
+  const meta = read(path.join(pluginDir, '.mono-agy-install.json'));
+  assert.equal(meta.tag, 'v1.1.0');
+  assert.equal(meta.revision, f.releases['v1.1.0'].sha);
+  assert.equal(meta.digest, agyTreeDigest(pluginDir));
+  assert.equal(read(stateFile).status, 'completed');
+  assert.equal(read(stateFile).intent, undefined);
+});
+
+test('Antigravity Astra scenario 1: manual copy without plugin.json or metadata is refused and never uninstalled on rollback', async t => {
+  const f = fixture(t);
+  const agyPlace = addFakeAgy(f);
+  const manualDir = path.join(agyPlace, 'plugins/mono');
+  fs.mkdirSync(path.join(manualDir, 'skills/custom'), { recursive: true });
+  fs.writeFileSync(path.join(manualDir, 'user-notes.txt'), 'do not delete\n');
+  fs.writeFileSync(path.join(manualDir, 'skills/custom/SKILL.md'), '# hand-written skill\n');
+  const snap = snapshotTree(manualDir);
+
+  // (a) Opt-in installPack refuses the manual Antigravity copy without installing or uninstalling it,
+  // while Claude/Codex installs cleanly.
+  const installed = await f.run({ tag: 'v1.1.0', antigravity: true });
+  assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
+  assert.equal(installed.code, 0);
+  assert.equal(installed.antigravity?.outcome, 'refused', JSON.stringify(installed.antigravity));
+  assert.match(installed.antigravity?.reason, /ownership metadata|refusing to overwrite or uninstall/i);
+  assert.deepEqual(snapshotTree(manualDir), snap, 'manual user files must stay byte-identical');
+  assert.ok(!f.calls().some(c => c.tool === 'agy' && ['install', 'uninstall'].includes(c.args[1])));
+
+  // (b) Claude/Codex rollback on a subsequent release never touches or uninstalls the manual copy.
+  addRelease(f, '1.2.0');
+  const origWatcher = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.2.0') throw new Error('watcher boom');
+    return origWatcher(...args);
+  };
+  const rolledBack = await f.run({ tag: 'v1.2.0', antigravity: true });
+  f.host.restartWatcher = origWatcher;
+  assert.equal(rolledBack.outcome, 'rolled-back', JSON.stringify(rolledBack));
+  assert.equal(rolledBack.antigravity?.outcome, 'skipped');
+  assert.deepEqual(snapshotTree(manualDir), snap, 'rollback must never delete manual user files');
+  assert.ok(!f.calls().some(c => c.tool === 'agy' && c.args[1] === 'uninstall'));
+
+  // (c) Standalone installAntigravity also refuses without touching user files, including metadata missing digest.
+  const standalone = await installAntigravity({ ...f.options, tag: 'v1.1.0' }, f.host);
+  assert.equal(standalone.outcome, 'refused', JSON.stringify(standalone));
+  assert.equal(standalone.code, 1);
+  assert.deepEqual(snapshotTree(manualDir), snap);
+
+  atomicJson(path.join(manualDir, '.mono-agy-install.json'), {
+    source: 'darkdepot/mono', tag: 'v1.0.0', version: '1.0.0', revision: f.releases['v1.0.0'].sha,
+  });
+  const missingDigest = await installAntigravity({ ...f.options, tag: 'v1.1.0' }, f.host);
+  assert.equal(missingDigest.outcome, 'refused', JSON.stringify(missingDigest));
+  assert.match(missingDigest.reason, /digest/i);
+  assert.ok(!f.calls().some(c => c.tool === 'agy' && ['install', 'uninstall'].includes(c.args[1])));
+});
+
+test('Antigravity Astra scenario 2: completed install clears intent and stale intent never overwrites a manually modified same-tag copy', async t => {
+  const f = fixture(t);
+  const agyPlace = addFakeAgy(f);
+  const pluginDir = path.join(agyPlace, 'plugins/mono');
+  const stateFile = path.join(f.root, 'landing/install/antigravity.state.json');
+
+  // Complete a clean install of v1.1.0; verify intent is cleared on completion.
+  const first = await f.run({ tag: 'v1.1.0', antigravity: true });
+  assert.equal(first.outcome, 'installed', JSON.stringify(first));
+  assert.equal(first.antigravity?.outcome, 'installed');
+  const completedState = read(stateFile);
+  assert.equal(completedState.status, 'completed');
+  assert.equal(completedState.intent, undefined, 'intent must be cleared on completion');
+
+  // (a) User manually edits a file in the same-tag copy -> digest mismatch refuses without overwriting.
+  const editedSkill = path.join(pluginDir, 'skills/ship/SKILL.md');
+  fs.appendFileSync(editedSkill, '\n# local owner customization\n');
+  const editedSnap = snapshotTree(pluginDir);
+  const offsetA = f.calls().length;
+  const retryA = await f.run({ tag: 'v1.1.0', antigravity: true });
+  assert.equal(retryA.outcome, 'installed', 'Claude/Codex remains unaffected');
+  assert.equal(retryA.antigravity?.outcome, 'refused', JSON.stringify(retryA.antigravity));
+  assert.match(retryA.antigravity?.reason, /modified|digest/i);
+  assert.deepEqual(snapshotTree(pluginDir), editedSnap, 'manually modified same-tag copy must not be overwritten');
+  assert.ok(!f.calls().slice(offsetA).some(c => c.tool === 'agy' && ['install', 'uninstall'].includes(c.args[1])));
+
+  // (b) Plant a stale intent into the completed state file AND remove metadata:
+  // an intent without status === 'in-progress' must be ignored, never acted on.
+  atomicJson(stateFile, {
+    ...completedState,
+    status: 'completed',
+    intent: { action: 'install', tag: 'v1.1.0', sha: f.releases['v1.1.0'].sha, at: '2026-12-01T00:00:00.000Z' },
+  });
+  fs.unlinkSync(path.join(pluginDir, '.mono-agy-install.json'));
+  const snapNoMeta = snapshotTree(pluginDir);
+  const offsetB = f.calls().length;
+  const retryB = await installAntigravity({ ...f.options, tag: 'v1.1.0' }, f.host);
+  assert.equal(retryB.outcome, 'refused', JSON.stringify(retryB));
+  assert.equal(retryB.code, 1);
+  assert.deepEqual(snapshotTree(pluginDir), snapNoMeta, 'stale intent must never overwrite modified same-tag copy');
+  assert.ok(!f.calls().slice(offsetB).some(c => c.tool === 'agy' && ['install', 'uninstall'].includes(c.args[1])));
+});
+
+test('Antigravity Astra scenario 3: Workbench rollback and launch check succeed cleanly without demanding Antigravity', async t => {
+  const f = workbenchFixture(t);
+  const agyPlace = addFakeAgy(f);
+
+  const installed = await f.run({ tag: 'v1.2.0', antigravity: true });
+  assert.equal(installed.outcome, 'installed', installed.reason ?? JSON.stringify(installed));
+  assert.equal(installed.places.length, 3, 'Antigravity never enters Workbench places');
+  assert.equal(installed.antigravity?.outcome, 'installed');
+  assert.equal(read(f.progress('1.2.0')).workbench.agy, undefined, 'Workbench journal must not track Antigravity');
+  assert.equal(releaseCheck(f, installed, '1.2.0').status, 0);
+
+  // Trigger Workbench rollback on v1.3.0; remove Antigravity entirely before verifying launch check.
+  addRelease(f, '1.3.0');
+  const priorReady = fs.readFileSync(f.ready);
+  const origWatcher = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.3.0') throw new Error('stop after switch');
+    return origWatcher(...args);
+  };
+  const rolledBack = await f.run({ tag: 'v1.3.0', antigravity: true });
+  f.host.restartWatcher = origWatcher;
+  assert.equal(rolledBack.outcome, 'rolled-back', rolledBack.reason ?? JSON.stringify(rolledBack));
+  assert.equal(rolledBack.places.length, 3);
+  assert.ok(rolledBack.places.every(p => p.actual === '1.2.0' && p.verified));
+  assert.equal(read(f.progress('1.3.0')).outcome, 'rolled-back');
+  assert.deepEqual(fs.readFileSync(f.ready), priorReady);
+
+  // Remove Antigravity copy completely: Workbench launch check and releaseCheck must still pass cleanly.
+  fs.rmSync(agyPlace, { recursive: true, force: true });
+  const check = releaseCheck(f, installed, '1.2.0');
+  assert.equal(check.status, 0, check.stderr);
+  const ready = read(f.ready);
+  const launchScript = path.join(ready.packRoot, 'scripts/workbench-install.mjs');
+  const launch = spawnSync(process.execPath, [launchScript], { cwd: f.product, env: f.env, encoding: 'utf8' });
+  assert.equal(launch.status, 0, launch.stderr);
+  assert.equal(launch.stdout.trim(), ready.packRoot);
+});
+
+test('Antigravity Astra scenario 4: Workbench rollback after a skipped release finishes cleanly without demanding Antigravity at intermediate version', async t => {
+  const f = workbenchFixture(t);
+  const agyPlace = addFakeAgy(f);
+  const pluginDir = path.join(agyPlace, 'plugins/mono');
+
+  // Release 1.1.0 installs with Antigravity opted in -> Antigravity at 1.1.0.
+  addRelease(f, '1.1.0');
+  const r110 = await f.run({ tag: 'v1.1.0', antigravity: true });
+  assert.equal(r110.outcome, 'installed', r110.reason ?? JSON.stringify(r110));
+  assert.equal(r110.antigravity?.actual, '1.1.0');
+
+  // Release 1.2.0 skips Antigravity -> Claude/Codex at 1.2.0, Antigravity remains at 1.1.0.
+  const r120 = await f.run({ tag: 'v1.2.0' });
+  assert.equal(r120.outcome, 'installed', r120.reason ?? JSON.stringify(r120));
+  assert.equal(r120.antigravity, undefined);
+  assert.equal(read(path.join(pluginDir, '.mono-agy-install.json')).tag, 'v1.1.0');
+  const ready120 = fs.readFileSync(f.ready);
+
+  // Release 1.3.0 runs with --antigravity and hits a Workbench rollback failure:
+  // journal must finish cleanly as rolled-back at 1.2.0 without demanding Antigravity at 1.2.0.
+  addRelease(f, '1.3.0');
+  const origWatcher = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.3.0') throw new Error('watcher boom on 1.3.0');
+    return origWatcher(...args);
+  };
+  const rolledBack = await f.run({ tag: 'v1.3.0', antigravity: true });
+  f.host.restartWatcher = origWatcher;
+  assert.equal(rolledBack.outcome, 'rolled-back', rolledBack.reason ?? JSON.stringify(rolledBack));
+  assert.equal(rolledBack.places.length, 3);
+  assert.ok(rolledBack.places.every(p => p.actual === '1.2.0' && p.verified));
+  assert.equal(read(f.progress('1.3.0')).outcome, 'rolled-back', 'journal must finish cleanly');
+  assert.deepEqual(fs.readFileSync(f.ready), ready120);
+  assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle' });
+  assert.equal(read(path.join(pluginDir, '.mono-agy-install.json')).tag, 'v1.1.0', 'Antigravity stays untouched at 1.1.0');
+  assert.equal(releaseCheck(f, r120, '1.2.0').status, 0);
+});
+
+test('Antigravity Astra scenario 5: agy plugin list failure never blocks Claude/Codex rollback or install', async t => {
+  const f = fixture(t);
+  addFakeAgy(f, { tag: 'v1.0.0' });
+
+  // (a) Claude/Codex rollback completes cleanly even while `agy plugin list` fails.
+  const origWatcher = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.1.0') throw new Error('watcher boom');
+    return origWatcher(...args);
+  };
+  const rolledBack = await f.run({
+    tag: 'v1.1.0',
+    antigravity: true,
+    env: { ...f.env, PACK_AGY_LIST_FAULT: 'refused' },
+  });
+  f.host.restartWatcher = origWatcher;
+  assert.equal(rolledBack.outcome, 'rolled-back', JSON.stringify(rolledBack));
+  assert.equal(rolledBack.code, 1);
+  assert.equal(rolledBack.places.length, 3);
+  assert.ok(rolledBack.places.every(p => p.expected === '1.0.0' && p.actual === '1.0.0' && p.verified), JSON.stringify(rolledBack.places));
+  assert.equal(read(path.join(f.root, 'landing/install/v1.1.0.progress.json')).outcome, 'rolled-back');
+  assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
+  assert.equal(rolledBack.antigravity?.outcome, 'skipped');
+
+  // (b) When Claude/Codex succeeds while `agy plugin list` fails, Claude/Codex still finishes installed
+  // and the agy error is reported cleanly in result.antigravity (never thrown into Claude/Codex).
+  const installed = await f.run({
+    tag: 'v1.1.0',
+    antigravity: true,
+    env: { ...f.env, PACK_AGY_LIST_FAULT: 'refused' },
+  });
+  assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
+  assert.equal(installed.code, 0);
+  assert.equal(installed.places.length, 3);
+  assert.ok(installed.places.every(p => p.actual === '1.1.0' && p.verified));
+  assert.equal(installed.antigravity?.outcome, 'stopped');
+  assert.equal(installed.antigravity?.verified, false);
+  assert.match(installed.antigravity?.reason, /Command failed|agy|refusal/i);
 });

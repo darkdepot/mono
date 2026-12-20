@@ -445,6 +445,45 @@ test('pack-install reports the Codex install record time as the install moment',
   assert.deepEqual(rows, [{ version: '9.9.9', installPath: folder, gitCommitSha: 'a'.repeat(40), lastUpdated: moment.toISOString() }]);
 });
 
+test('pack-install reports the Antigravity install record time as the install moment and readersState classifies agy places', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-agy-record-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const agyPlace = path.join(tmp, '.gemini/config'), folder = path.join(agyPlace, 'plugins/mono'), bin = path.join(tmp, 'bin');
+  fs.mkdirSync(folder, { recursive: true }); fs.mkdirSync(bin);
+  const meta = path.join(folder, '.mono-agy-install.json');
+  fs.writeFileSync(meta, JSON.stringify({ source: 'darkdepot/mono', tag: 'v9.9.9', version: '9.9.9', revision: 'b'.repeat(40) }));
+  const moment = new Date('2026-12-01T00:00:00.000Z');
+  fs.utimesSync(meta, moment, moment);
+  fs.writeFileSync(path.join(bin, 'agy'), `#!/bin/sh\necho '${JSON.stringify([{ name: 'mono', enabled: true, version: '9.9.9', path: folder }])}'\n`, { mode: 0o755 });
+  const { installed } = await import('./pack-install.mjs');
+  const rows = installed({ kind: 'agy', place: agyPlace }, { ...process.env, HOME: tmp, PATH: `${bin}:${process.env.PATH}` });
+  assert.deepEqual(rows, [{ version: '9.9.9', installPath: folder, gitCommitSha: 'b'.repeat(40), lastUpdated: moment.toISOString() }]);
+
+  // A remembered agy place in landing/install must be queried as kind 'agy', never as Claude.
+  const f = fixture(t);
+  const rememberedAgy = path.join(f.tmp, 'agy-home/.gemini/config');
+  fs.mkdirSync(rememberedAgy, { recursive: true });
+  const installDir = path.join(f.options.root, 'landing/install');
+  fs.mkdirSync(installDir, { recursive: true });
+  fs.writeFileSync(path.join(installDir, 'v1.0.0.json'), JSON.stringify({
+    tag: 'v1.0.0', sha: 'b'.repeat(40), version: '1.0.0', createdAt: moment.toISOString(),
+    places: [{ kind: 'agy', place: rememberedAgy }],
+  }));
+  const seen = [];
+  const host = {
+    ...f.host,
+    installed: place => {
+      seen.push(`${place.kind}:${place.place}`);
+      if (place.kind === 'agy') return [{ installPath: OWN, version: packVersion(), lastUpdated: moment.toISOString() }];
+      return f.world.installs;
+    },
+  };
+  const state = readersState({ repo: f.repo, config: f.read(), home: f.home, env: f.env, host, root: f.options.root });
+  assert.equal(state.ok, true, JSON.stringify(state.waits));
+  assert.ok(seen.includes(`agy:${rememberedAgy}`), seen.join(', '));
+  assert.ok(!seen.includes(`claude:${rememberedAgy}`), seen.join(', '));
+});
+
 // MONO-572: a delivery worker that cannot deliver on this computer is named at the settings check, not at launch.
 test('settings check reports a delivery worker that cannot deliver here', async t => {
   const f = fixture(t, { ...oldShape(), orchestration: { transport: 'claude-cli' } });

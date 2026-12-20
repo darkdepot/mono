@@ -44,9 +44,12 @@ not. The plugin has the repository layout: `skills/`, `references/`, `templates/
 ## Plugin Updates
 
 The Mono session installs a merged, tagged release `v<VERSION>` in every place:
-each Claude Code profile and Codex. Follow this file in a verified checkout of
-the release tag. Use that checkout's installer for the first release with QA
-publication admission, including when updating from an older installed pack.
+each Claude Code profile and Codex, plus an optional Antigravity step
+(`~/.gemini/config`, opt-in via `--antigravity` or `--antigravity-only`; skipped
+cleanly when `agy` is absent). Follow this
+file in a verified checkout of the release tag. Use that checkout's installer
+for the first release with QA publication admission, including when updating
+from an older installed pack.
 
 ### QA admission before updating
 
@@ -86,7 +89,7 @@ manual rollback, leave places already verified at the target tag untouched.
 On first install, admission may consult the legacy report and certificate
 pairs eligible at that moment. A launch record still requires confirmed
 publication. The installation records the permanent snapshot after the
-successful replacements (step 5 for a manual update).
+successful replacements (step 6 for a manual update).
 
 Folder condition, before any command: list the installed version folders each
 update will overwrite or delete, pause launches in the affected products and run
@@ -114,16 +117,34 @@ For manual plugin updates outside that path follow these steps.
 2. Codex: `codex plugin marketplace remove mono-marketplace`,
    `codex plugin marketplace add darkdepot/mono --ref v<VERSION>`, then
    `codex plugin add mono@mono-marketplace`.
-3. Compare each place's version cache with `git archive v<VERSION>`: every path,
+3. Antigravity (optional separate step outside the Claude/Codex transaction,
+   shared by `agy` CLI and Antigravity App): run `pack-install.mjs` with
+   `--antigravity` (after Claude/Codex succeed) or `--antigravity-only`, or
+   install manually into `~/.gemini/config/plugins/mono` with
+   `agy plugin install` from a staged `git archive v<VERSION>` directory, then
+   verify `agy plugin list --json` reports `mono` enabled at `<VERSION>`. The
+   installer runs `agy login --status` first, records tag and tree digest in
+   `.mono-agy-install.json`, verifies a fresh `agy -p --no-server` session, and
+   rolls back only its own Antigravity copy on failure. It never updates or
+   uninstalls a directory whose `.mono-agy-install.json` tag and digest do not
+   match what it wrote: remove a manual copy with `agy plugin uninstall mono`
+   or skip Antigravity with `--remove-place "$HOME/.gemini/config"` (or by
+   omitting `--antigravity`).
+4. Compare each place's version cache with `git archive v<VERSION>`: every path,
    type, mode and content must match. Allowed extras are only tool service
-   objects: Claude's `.in_use/`, Codex's `.git/` and `.codex-marketplace-install.json`.
+   objects: Claude's `.in_use/`, Codex's `.git/` and `.codex-marketplace-install.json`,
+   and Antigravity's `plugin.json` and `.mono-agy-install.json`.
    Codex commit proof: take `source.path` of the Mono entry from
    `codex plugin list --json`; `revision` in its `.codex-marketplace-install.json`
    when the file exists, else `git -C <source.path> rev-parse HEAD`, must equal
    the full commit of `v<VERSION>`; otherwise the Codex place is not verified.
-4. Fresh run in each host: `claude -p` and `codex exec` must load a Mono skill
-   from the new version folder. Running sessions keep old rules until restarted.
-5. For each product with an orchestrator state root: `node <new version
+   Antigravity ownership proof requires `.mono-agy-install.json` inside `path`
+   from `agy plugin list --json` with matching `source`, `tag`, `revision`, and
+   tree `digest`.
+5. Fresh run in each host: `claude -p`, `codex exec`, and (when opting in)
+   `agy -p --no-server` must load a Mono skill from the new version folder.
+   Running sessions keep old rules until restarted.
+6. For each product with an orchestrator state root: `node <new version
    folder>/scripts/qa-setup.mjs installed --root <state root> --config <product
    settings file>`. It records once when the tester before merge became the
    default, whether the product had a recipe and which attempts had a confirmed
@@ -143,7 +164,7 @@ commands, or report it with the reason. Deploy's `packResult` lists each place
 The installer automates these steps with holders, pauses and rollback.
 Run the following from the verified tag copy:
 `node scripts/pack-install.mjs --root DIR --repo DIR --tag v<VERSION> --config FILE --issue KEY`
-(`--wave`, `--profile`, `--remove-place`, `--watcher-config`, `--breaking`; see `--help`).
+(`--wave`, `--profile`, `--remove-place`, `--watcher-config`, `--breaking`, `--antigravity`, `--antigravity-only`; see `--help`).
 
 ### Mono in Linear Workbench
 
@@ -247,7 +268,7 @@ check ignores local replacement objects and grafts.
 #### Publish and recover
 
 Keep pack launches paused. After admission use the full command
-below in place of manual steps 0–5. It covers clean installs, updates and the
+below in place of manual steps 0–6. It covers clean installs, updates and the
 same tag already present after those steps. If the plugins have already been
 updated manually, still run it. Do not edit agent files from a Claude session.
 
@@ -262,7 +283,12 @@ verify both user and project scope, even if they share a cache. A mixed
 upgrade needs admission. The journal keeps both original versions and
 the previous marketplace settings. Leave unrelated project paths alone.
 Keep the same profile exclusions when repeating the full command.
-At least one Claude profile and the active Codex home are required. A project-only
+At least one Claude profile and the active Codex home are required. Antigravity
+is a separate opt-in step (`--antigravity` or `--antigravity-only`) outside the
+Claude/Codex transaction, rollback journals and Workbench launch check; errors
+in the Antigravity step are reported in `result.antigravity` and never fail or
+roll back Claude, Codex or Workbench, and machines without `agy` skip it cleanly.
+A project-only
 installation of Mono gains its user copy during the full step. Keep the same
 `CODEX_HOME` through Deploy. Its active catalog and release ref must still
 point to the verified cache. After a rollback verify each profile's original

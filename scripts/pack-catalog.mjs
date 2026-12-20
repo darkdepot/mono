@@ -1,6 +1,36 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+
+export const AGY_PLUGIN_NAME = 'mono';
+export const AGY_INSTALL_METADATA = '.mono-agy-install.json';
+export const AGY_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+export const agyPlaceDir = home => path.resolve(path.join(home, '.gemini/config'));
+
+export function agyHomeFor(place, home) {
+  const dir = typeof place === 'string' ? place : place?.place;
+  if (dir && path.basename(dir) === 'config' && path.basename(path.dirname(dir)) === '.gemini')
+    return path.dirname(path.dirname(dir));
+  return home ?? os.homedir();
+}
+
+export function agyEnv(place, env, home) {
+  return { ...env, HOME: agyHomeFor(place, home) };
+}
+
+export function findAgyBinary(env = process.env, home = env?.HOME ?? os.homedir()) {
+  const dirs = (env?.PATH ?? '').split(path.delimiter).filter(Boolean);
+  const candidates = [...dirs.map(dir => path.join(dir, 'agy')), ...(home ? [path.join(home, '.local/bin/agy')] : [])];
+  for (const candidate of candidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch { /* not executable */ }
+  }
+  return null;
+}
 
 export const run = (command, args, options = {}) => execFileSync(command, args, { encoding: 'utf8', timeout: 120_000,
   maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options });
@@ -70,6 +100,115 @@ export function codexEntries(place, env) {
   const entries = JSON.parse(output).installed;
   if (!Array.isArray(entries)) throw new Error('Codex installed list unavailable');
   return entries;
+}
+
+export function agyTreeDigest(folder) {
+  const hash = crypto.createHash('sha256');
+  function walk(dir, prefix = '') {
+    const names = fs.readdirSync(dir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const name of names) {
+      if (!prefix && name === AGY_INSTALL_METADATA) continue;
+      const rel = prefix + name;
+      const abs = path.join(dir, name);
+      const stat = fs.lstatSync(abs);
+      if (stat.isSymbolicLink()) {
+        hash.update(`link\0${rel}\0${fs.readlinkSync(abs)}\0`);
+      } else if (stat.isDirectory()) {
+        hash.update(`dir\0${rel}\0`);
+        walk(abs, `${rel}/`);
+      } else if (stat.isFile()) {
+        const mode = Number(stat.mode) & 0o100 ? '100755' : '100644';
+        const bytes = fs.readFileSync(abs);
+        hash.update(`file\0${rel}\0${mode}\0${bytes.length}\0`).update(bytes).update('\0');
+      } else {
+        throw new Error(`unsupported file type in Antigravity plugin: ${rel}`);
+      }
+    }
+  }
+  walk(folder);
+  return `sha256:${hash.digest('hex')}`;
+}
+
+export function readAgyMetadata(folder) {
+  if (!path.isAbsolute(folder ?? '')) return { ok: false, reason: 'Antigravity plugin path is not absolute' };
+  const file = path.join(folder, AGY_INSTALL_METADATA);
+  let info;
+  try { info = fs.lstatSync(file, { throwIfNoEntry: false }); }
+  catch (error) { return { ok: false, reason: `cannot inspect ${AGY_INSTALL_METADATA}: ${error.message}` }; }
+  if (!info) return { ok: false, reason: `missing ${AGY_INSTALL_METADATA}` };
+  if (!info.isFile() || info.nlink !== 1) return { ok: false, reason: `invalid ${AGY_INSTALL_METADATA} (must be a regular unshared file)` };
+  let data;
+  try { data = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (error) { return { ok: false, reason: `unreadable ${AGY_INSTALL_METADATA}: ${error.message}` }; }
+  if (data?.source !== 'darkdepot/mono') return { ok: false, reason: 'Antigravity metadata source differs' };
+  if (typeof data?.tag !== 'string' || !/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(data.tag))
+    return { ok: false, reason: 'Antigravity metadata missing valid release tag' };
+  if (typeof data?.version !== 'string' || data.tag !== `v${data.version}`)
+    return { ok: false, reason: 'Antigravity metadata tag and version differ' };
+  if (typeof data?.revision !== 'string' || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(data.revision))
+    return { ok: false, reason: 'Antigravity metadata missing valid commit revision' };
+  if (typeof data?.digest !== 'string' || !AGY_DIGEST_RE.test(data.digest))
+    return { ok: false, reason: 'Antigravity metadata missing valid tree digest' };
+  return { ok: true, data, lastUpdated: info.mtime.toISOString() };
+}
+
+export function agyProof(folder) {
+  const unreadable = { gitCommitSha: null, revision: undefined, tag: null, source: null, digest: null, lastUpdated: null };
+  const missing = { ...unreadable, revision: null };
+  if (!path.isAbsolute(folder ?? '')) return unreadable;
+  try {
+    const file = path.join(folder, AGY_INSTALL_METADATA);
+    const info = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (info) {
+      if (!info.isFile()) return unreadable;
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const revision = typeof data?.revision === 'string' ? data.revision : null;
+      const tag = typeof data?.tag === 'string' ? data.tag : null;
+      const source = typeof data?.source === 'string' ? data.source : null;
+      const digest = typeof data?.digest === 'string' ? data.digest : null;
+      return { gitCommitSha: info.nlink === 1 ? revision : null, revision, tag, source, digest, lastUpdated: info.mtime.toISOString() };
+    }
+  } catch (error) {
+    return error instanceof SyntaxError ? missing : unreadable;
+  }
+  return missing;
+}
+
+export function agyEntries(place, env, home, bin) {
+  const resolvedHome = agyHomeFor(place, home);
+  const command = bin || findAgyBinary(env, resolvedHome);
+  if (!command) throw Object.assign(
+    new Error(`Antigravity CLI (agy) not found for ${place.place}; install agy or omit --antigravity`),
+    { code: 'ENOENT' },
+  );
+  const list = () => run(command, ['plugin', 'list', '--json'], { env: agyEnv(place, env, resolvedHome) });
+  let output;
+  try { output = list(); }
+  catch (error) {
+    if (error.code !== 'ETIMEDOUT' && (error.code || error.signal !== 'SIGTERM')) throw error;
+    output = list();
+  }
+  const entries = JSON.parse(output);
+  if (!Array.isArray(entries)) throw new Error('Antigravity installed list unavailable');
+  return entries;
+}
+
+export function stageRelease(repo, sha, env) {
+  const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-agy-stage-'));
+  try {
+    const gitEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('GIT_')));
+    Object.assign(gitEnv, { GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' });
+    const archive = execFileSync('git', ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', 'archive', sha], {
+      env: gitEnv, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    execFileSync('tar', ['-xf', '-', '-C', stage], {
+      input: archive, env, maxBuffer: 64 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    return stage;
+  } catch (error) {
+    fs.rmSync(stage, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 export function verifyClaudeMarketplace(settings, known, tag, workbench) {

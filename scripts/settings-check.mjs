@@ -21,6 +21,7 @@ import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETT
   workerChoiceWarnings, writeFileAtomic, writeFileBytesAtomic } from './settings.mjs';
 import { greptileBranchOffer, readGreptileConfig } from './greptile-settings.mjs';
 import { claudeProfiles, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
+import { agyPlaceDir } from './pack-catalog.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { validateConfig } from './project-config.mjs';
@@ -143,11 +144,12 @@ export function readersState({ repo, config, home = os.homedir(), env = process.
   // Profiles the installer recorded for this product (`--profile`), from its installation records.
   const installDir = registryRoot ? path.join(registryRoot, 'landing/install') : null;
   const codexHomes = new Set([path.resolve(env.CODEX_HOME || path.join(home, '.codex'))]);
+  const agyHomes = new Set([agyPlaceDir(home)]);
   if (installDir && fs.existsSync(installDir)) {
     try {
       for (const name of fs.readdirSync(installDir).filter(name => /^v.*\.json$/.test(name) && !name.endsWith('.progress.json')))
         for (const place of installRecord(path.join(installDir, name)).places ?? []) if (path.isAbsolute(place?.place ?? ''))
-          (place.kind === 'codex' ? codexHomes : claudeDirs).add(place.place);
+          (place.kind === 'codex' ? codexHomes : place.kind === 'agy' ? agyHomes : claudeDirs).add(place.place);
     } catch (error) { wait(`записи установки ${installDir} не прочитаны: ${error.message}`); }
   }
   for (const [key, entry] of Object.entries(workers)) {
@@ -178,6 +180,15 @@ export function readersState({ repo, config, home = os.homedir(), env = process.
         wait(`установки Codex в ${codexHome} не прочитаны: ${String(error.message).split('\n')[0]}`);
     }
   }
+  for (const agyHome of [...agyHomes].filter(dir => fs.existsSync(dir))) {
+    try {
+      for (const row of h.installed({ kind: 'agy', place: agyHome }, env)) check(row.installPath, `установка Antigravity в ${agyHome}`, row.version, row.lastUpdated);
+    } catch (error) {
+      // Only a host without the Antigravity CLI and without an installed Mono plugin has no Antigravity reader.
+      if (error.code !== 'ENOENT' || fs.existsSync(path.join(agyHome, 'plugins/mono')))
+        wait(`установки Antigravity в ${agyHome} не прочитаны: ${String(error.message).split('\n')[0]}`);
+    }
+  }
   // (b) project copies of this product (or user-wide development copies) and open sessions of the product.
   let copies = [];
   try { copies = h.copies(claudePlaces, codexPlaces, env); } catch (error) { wait(`копии плагина не прочитаны: ${error.message}`); }
@@ -188,7 +199,7 @@ export function readersState({ repo, config, home = os.homedir(), env = process.
   }
   let rows = [];
   try { rows = h.processes(); } catch (error) { wait(`список открытых сессий не прочитан: ${error.message}`); }
-  const sessionOf = row => /(?:^|[\s/])(claude|codex)(?:\.(?:js|mjs|exe))?(?:\s|$)/.exec(row.command ?? '')?.[1];
+  const sessionOf = row => /(?:^|[\s/])(claude|codex|agy)(?:\.(?:js|mjs|exe))?(?:\s|$)/.exec(row.command ?? '')?.[1];
   // The checking session: the nearest Claude or Codex ancestor of this process.
   let own = null;
   for (let pid = process.ppid, guard = 0; pid > 1 && guard < 64 && own === null; guard++) {

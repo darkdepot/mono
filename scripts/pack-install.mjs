@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { run, releaseGit, codexProof, codexRef, codexEntries, verifyClaudeMarketplace } from './pack-catalog.mjs';
+import { run, releaseGit, codexProof, codexRef, codexEntries, verifyClaudeMarketplace, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 export { verifyTree };
 import { spawn } from 'node:child_process';
@@ -149,6 +149,9 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
 
 function installedEntries(place, env, wave) {
   if (place.kind === 'claude') return claudeEntries(place).filter(row => !row.projectPath);
+  if (place.kind === 'agy') return agyEntries(place, env).filter(row => row.name === AGY_PLUGIN_NAME).map(row => ({
+    version: row.version, enabled: row.enabled, installPath: row.path, ...agyProof(row.path),
+  }));
   return codexEntries(place, env).filter(row => row.pluginId === plugin).map(row => ({
     version: row.version, enabled: row.enabled, installPath: row.source?.path, ...codexProof(row.source?.path, env, wave),
   }));
@@ -157,7 +160,7 @@ function installedEntries(place, env, wave) {
 // The settings reader consumes the public inventory, without recovery metadata.
 export function installed(place, env) {
   const entries = installedEntries(place, env, true);
-  return place.kind === 'claude' ? entries : entries.map(({ revision, enabled, ...row }) => row);
+  return place.kind === 'claude' ? entries : entries.map(({ revision, enabled, tag, source, digest, ...row }) => row);
 }
 function versionContext(place, expected, actual) {
   return `${place.place}: expected ${expected.version}, found ${actual || 'unknown'}`;
@@ -428,7 +431,7 @@ export function installRecord(file) {
   return { ...record, places };
 }
 
-export async function installPack(input, overrides = {}) {
+async function installMultiPlace(input, overrides = {}) {
   const options = { home: os.homedir(), env: process.env, wave: false, profiles: [], removePlaces: [], watcherConfigs: {}, ...input };
   const host = { processes: processTable, cwdOf, restartWatcher, verifyDrain, closeDrain, ...overrides };
   const processes = host.processes;
@@ -961,6 +964,545 @@ export async function installPack(input, overrides = {}) {
   }
 }
 
+function checkAgyLogin(bin, place, env, home, expected) {
+  const resolvedHome = agyHomeFor(place, home);
+  const expectedVersion = expected?.version ?? 'unknown';
+  const expectedSha = expected?.sha ?? 'unknown';
+  try {
+    run(bin, ['login', '--status'], { env: agyEnv(place, env, resolvedHome), timeout: 30_000 });
+  } catch (error) {
+    throw new Error(
+      `Antigravity CLI (agy) is not signed in at ${place.place} (expected ${expectedVersion}@${expectedSha}); run 'agy login' before installing: ${error.stderr?.trim() || error.message}`,
+    );
+  }
+}
+
+function verifyOwnedAgyCopy(pluginDir, expectedCopy) {
+  const dirStat = fs.lstatSync(pluginDir, { throwIfNoEntry: false });
+  if (!dirStat || !dirStat.isDirectory()) throw new Error(`Antigravity directory missing at ${pluginDir}`);
+  const meta = readAgyMetadata(pluginDir);
+  if (!meta.ok) throw new Error(`Antigravity ownership check failed at ${pluginDir} (${meta.reason}); refusing to overwrite or uninstall`);
+  if (meta.data.tag !== expectedCopy.tag || meta.data.revision !== expectedCopy.sha || meta.data.digest !== expectedCopy.digest) {
+    throw new Error(
+      `Antigravity ownership metadata mismatch at ${pluginDir}: expected ${expectedCopy.tag}@${expectedCopy.sha} (${expectedCopy.digest}), ` +
+      `found ${meta.data.tag}@${meta.data.revision} (${meta.data.digest}); refusing to overwrite or uninstall`,
+    );
+  }
+  const actualDigest = agyTreeDigest(pluginDir);
+  if (actualDigest !== expectedCopy.digest) {
+    throw new Error(
+      `Antigravity copy at ${pluginDir} was modified (expected digest ${expectedCopy.digest}, found ${actualDigest}); refusing to overwrite or uninstall`,
+    );
+  }
+  return meta.data;
+}
+
+function installAndPinAgy(bin, place, pluginDir, desired, repo, env, home, { skipInstall = false, onWrite = null } = {}) {
+  const resolvedHome = agyHomeFor(place, home);
+  if (!skipInstall) {
+    const stage = stageRelease(repo, desired.sha, env);
+    try {
+      onWrite?.();
+      run(bin, ['plugin', 'install', stage], { env: agyEnv(place, env, resolvedHome) });
+    } finally {
+      fs.rmSync(stage, { recursive: true, force: true });
+    }
+  }
+  const rows = agyEntries(place, env, resolvedHome, bin).filter(row => row.name === AGY_PLUGIN_NAME);
+  if (rows.length !== 1) throw new Error(`expected one Antigravity plugin entry at ${place.place}, found ${rows.length}`);
+  if (rows[0].enabled === false) throw new Error(`Antigravity plugin disabled at ${place.place}`);
+  if (!path.isAbsolute(rows[0].path ?? '') || resolvedLocation(rows[0].path) !== resolvedLocation(pluginDir))
+    throw new Error(`unexpected Antigravity install path at ${place.place}: ${rows[0].path ?? 'null'}`);
+  if (rows[0].version !== desired.version)
+    throw new Error(`Antigravity installed version differs at ${place.place}: expected ${desired.version}, found ${rows[0].version}`);
+  verifyTree(pluginDir, desired, 'agy');
+  const digest = agyTreeDigest(pluginDir);
+  const metadata = {
+    source: 'darkdepot/mono',
+    tag: desired.tag,
+    version: desired.version,
+    revision: desired.sha,
+    digest,
+    installedAt: new Date().toISOString(),
+  };
+  const metaFile = path.join(pluginDir, AGY_INSTALL_METADATA);
+  atomicJson(metaFile, metadata);
+  if (canonical(readJson(metaFile)) !== canonical(metadata)) throw new Error('Antigravity install metadata read-back differs');
+  return { tag: desired.tag, version: desired.version, sha: desired.sha, digest };
+}
+
+function uninstallOwnedAgy(place, pluginDir, expectedWritten, env, home, bin) {
+  verifyOwnedAgyCopy(pluginDir, expectedWritten);
+  const resolvedHome = agyHomeFor(place, home);
+  run(bin, ['plugin', 'uninstall', AGY_PLUGIN_NAME], { env: agyEnv(place, env, resolvedHome) });
+  if (fs.lstatSync(pluginDir, { throwIfNoEntry: false }) ||
+      agyEntries(place, env, resolvedHome, bin).some(row => row.name === AGY_PLUGIN_NAME)) {
+    throw new Error(`Antigravity plugin still present after uninstall at ${place.place}`);
+  }
+}
+
+function freshAgy(bin, place, pluginDir, desired, env, home, expectedDigest) {
+  const resolvedHome = agyHomeFor(place, home);
+  checkAgyLogin(bin, place, env, resolvedHome, desired);
+  const prompt = 'Find the installed Mono ship skill in your available skills list in this fresh session. Do not invoke it, do not read files, and do not use tools. Return only JSON {"skill":"ship","path":"absolute path to its SKILL.md"}. If unavailable return {"skill":null,"path":null}.';
+  const schema = JSON.stringify({
+    type: 'object',
+    properties: {
+      skill: { type: ['string', 'null'] },
+      path: { type: ['string', 'null'] },
+    },
+    required: ['skill', 'path'],
+  });
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fresh-agy-'));
+  try {
+    const raw = run(bin, ['-p', prompt, '--no-server', '--output-format', 'json', '--json-schema', schema], {
+      cwd, env: agyEnv(place, env, resolvedHome), timeout: FRESH_TIMEOUT,
+    }).trim();
+    const envelope = JSON.parse(raw);
+    if (envelope.status && envelope.status !== 'SUCCESS') {
+      throw new Error(`fresh session failed at ${place.place} (expected ${desired.version}@${desired.sha}): ${envelope.error || envelope.status}`);
+    }
+    const parsed = envelope.structured_output ?? (typeof envelope.response === 'string' ? JSON.parse(envelope.response) : null);
+    const loadedPath = parsed?.path ?? null;
+    const loadedSkill = parsed?.skill ?? null;
+    const expectedSkillPath = path.join(pluginDir, 'skills/ship/SKILL.md');
+    const validSkill = loadedSkill === 'ship' || loadedSkill === 'mono:ship';
+    const pathMatches = Boolean(path.isAbsolute(loadedPath ?? '') && resolvedLocation(loadedPath) === resolvedLocation(expectedSkillPath));
+    const loadedFolder = path.isAbsolute(loadedPath ?? '') && loadedPath.endsWith(`${path.sep}skills${path.sep}ship${path.sep}SKILL.md`)
+      ? path.dirname(path.dirname(path.dirname(loadedPath))) : null;
+    const readObserved = folder => {
+      if (!folder || !fs.existsSync(folder)) return { version: null, sha: null };
+      let version = null;
+      try { version = fs.readFileSync(path.join(folder, 'VERSION'), 'utf8').trim() || null; } catch { /* absent */ }
+      return { version, sha: agyProof(folder).gitCommitSha };
+    };
+    const observed = readObserved(pathMatches ? pluginDir : loadedFolder);
+    const observedVersion = parsed?.version ?? observed.version ?? 'unknown';
+    const observedSha = parsed?.commit ?? observed.sha ?? 'unknown';
+    if (!validSkill || !pathMatches || !fs.statSync(expectedSkillPath, { throwIfNoEntry: false })?.isFile() ||
+        observedVersion !== desired.version || observedSha !== desired.sha) {
+      throw new Error(
+        `fresh session version/path mismatch at ${place.place}: expected ${desired.version}@${desired.sha} (${expectedSkillPath}), ` +
+        `found ${observedVersion}@${observedSha} (${loadedPath ?? 'null'})`,
+      );
+    }
+    verifyTree(pluginDir, desired, 'agy');
+    if (expectedDigest && agyTreeDigest(pluginDir) !== expectedDigest) {
+      throw new Error(`Antigravity plugin changed during fresh-session verification at ${pluginDir}`);
+    }
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+function agyProcessHolders(host, pluginDir) {
+  const processes = host.processes;
+  const uid = process.getuid();
+  let rows;
+  try {
+    rows = processes();
+    if (!Array.isArray(rows)) throw new Error('process commands unavailable');
+    const unknown = rows.filter(row => (row.uid === undefined || row.uid === uid) && !row.state?.startsWith('Z') && !row.command?.trim());
+    if (unknown.length) {
+      const current = processes();
+      if (!Array.isArray(current) || unknown.some(row => current.some(next =>
+        next.pid === row.pid && (!row.procStart || !next.procStart || next.procStart === row.procStart)))) {
+        throw new Error('process commands unavailable');
+      }
+    }
+  } catch (error) {
+    throw Object.assign(error, { waiting: true });
+  }
+  const sessions = [];
+  for (const row of rows) {
+    const command = /(?:^|[\s/])(agy)(?:\.(?:js|mjs))?(?:\s|$)/.exec(row.command ?? '')?.[1];
+    if (!command || row.state?.startsWith('Z')) continue;
+    let cwd = null;
+    try {
+      cwd = host.cwdOf(row.pid);
+      if (!path.isAbsolute(cwd ?? '')) throw new Error('absolute process cwd unavailable');
+    } catch (error) {
+      throw Object.assign(new Error(`process cwd unavailable: ${row.pid}: ${error.message}`), { waiting: true, pid: row.pid });
+    }
+    sessions.push({ pid: row.pid, command, cwd, startedAt: row.procStartEpoch, argv: row.command });
+  }
+  const holders = sessions.map(row => inside(row.cwd, pluginDir) || row.argv.includes(pluginDir)
+    ? { product: row.cwd, issue: null, pid: row.pid, state: 'live' }
+    : { product: row.cwd, issue: null, pid: row.pid, state: 'unknown', reason: 'live Antigravity session may use the installed plugin' });
+  const restart = sessions.map(({ argv, ...row }) => row);
+  return { holders, restart };
+}
+
+function inspectAgyOwnership(placeDir, pluginDir, dirStat, entries, expected, target, activeIntent, savedState) {
+  if (!dirStat && entries.length === 0) return { ok: true, kind: 'absent', previous: null, current: null, enabled: false };
+  if (!dirStat && entries.length > 0) {
+    return { ok: false, reason: `Antigravity plugin is registered outside ${pluginDir} (${entries.map(r => r.path ?? 'null').join(', ')}); refusing to overwrite or uninstall` };
+  }
+  if (!dirStat.isDirectory()) {
+    return { ok: false, reason: `Antigravity plugin path ${pluginDir} is not a directory; refusing to overwrite or uninstall` };
+  }
+  const metaStat = fs.lstatSync(path.join(pluginDir, AGY_INSTALL_METADATA), { throwIfNoEntry: false });
+  if (!metaStat) {
+    // Only a matching in-progress install intent whose directory still matches the
+    // exact unmodified target release tree can recover an interrupted metadata write.
+    if (activeIntent && activeIntent.tag === expected.tag && activeIntent.sha === expected.sha) {
+      try {
+        if (entries.length !== 1 || entries[0].enabled === false || entries[0].version !== expected.version ||
+            !path.isAbsolute(entries[0].path ?? '') || resolvedLocation(entries[0].path) !== resolvedLocation(pluginDir)) {
+          throw new Error('Antigravity registration does not match interrupted target release');
+        }
+        verifyTree(pluginDir, expected, 'agy');
+        let previous = null;
+        if (savedState?.previous) {
+          const prior = target(savedState.previous.tag);
+          if (prior.sha !== savedState.previous.sha || prior.version !== savedState.previous.version)
+            throw new Error('saved previous release commit changed');
+          previous = savedState.previous;
+        }
+        return { ok: true, kind: 'interrupted', previous, current: null, enabled: true };
+      } catch (error) {
+        return { ok: false, reason: `Antigravity copy at ${pluginDir} cannot recover interrupted install (${error.message}); refusing to overwrite or uninstall` };
+      }
+    }
+    return { ok: false, reason: `Antigravity copy at ${pluginDir} has no ${AGY_INSTALL_METADATA} ownership metadata; refusing to overwrite or uninstall user files` };
+  }
+  const meta = readAgyMetadata(pluginDir);
+  if (!meta.ok) {
+    return { ok: false, reason: `Antigravity copy at ${pluginDir} failed ownership check (${meta.reason}); refusing to overwrite or uninstall` };
+  }
+  let prior;
+  try { prior = target(meta.data.tag); }
+  catch (error) {
+    return { ok: false, reason: `Antigravity metadata tag ${meta.data.tag} at ${pluginDir} is unavailable (${error.message}); refusing to overwrite or uninstall` };
+  }
+  if (prior.sha !== meta.data.revision || prior.version !== meta.data.version) {
+    return {
+      ok: false,
+      reason: `Antigravity metadata commit at ${pluginDir} differs from release tag ${meta.data.tag}: found ${meta.data.revision}, expected ${prior.sha}; refusing to overwrite or uninstall`,
+    };
+  }
+  let actualDigest;
+  try { actualDigest = agyTreeDigest(pluginDir); }
+  catch (error) {
+    return { ok: false, reason: `Antigravity copy at ${pluginDir} cannot be hashed (${error.message}); refusing to overwrite or uninstall` };
+  }
+  if (actualDigest !== meta.data.digest) {
+    return {
+      ok: false,
+      reason: `Antigravity copy at ${pluginDir} was modified after installation (recorded digest ${meta.data.digest}, actual ${actualDigest}); refusing to overwrite or uninstall`,
+    };
+  }
+  try { verifyTree(pluginDir, prior, 'agy'); }
+  catch (error) {
+    return { ok: false, reason: `Antigravity copy at ${pluginDir} failed tree check (${error.message}); refusing to overwrite or uninstall` };
+  }
+  if (entries.length !== 1 || !path.isAbsolute(entries[0].path ?? '') ||
+      resolvedLocation(entries[0].path) !== resolvedLocation(pluginDir) || entries[0].version !== prior.version) {
+    return { ok: false, reason: `Antigravity registration at ${placeDir} does not match owned copy at ${pluginDir}; refusing to overwrite or uninstall` };
+  }
+  const current = { tag: prior.tag, version: prior.version, sha: prior.sha, digest: meta.data.digest, folder: pluginDir };
+  const resumingFresh = Boolean(
+    activeIntent && savedState?.written &&
+    savedState.written.tag === expected.tag && savedState.written.sha === expected.sha &&
+    savedState.written.digest === meta.data.digest &&
+    prior.tag === expected.tag && prior.sha === expected.sha,
+  );
+  if (resumingFresh) {
+    let previous = null;
+    if (savedState.previous) {
+      try {
+        const savedPrior = target(savedState.previous.tag);
+        if (savedPrior.sha !== savedState.previous.sha || savedPrior.version !== savedState.previous.version)
+          return { ok: false, reason: `saved previous Antigravity release ${savedState.previous.tag} changed; refusing to overwrite or uninstall` };
+        previous = savedState.previous;
+      } catch (error) {
+        return { ok: false, reason: `saved previous Antigravity release unavailable (${error.message}); refusing to overwrite or uninstall` };
+      }
+    }
+    return { ok: true, kind: 'resuming-fresh', previous, current, written: savedState.written, enabled: entries[0].enabled !== false };
+  }
+  return { ok: true, kind: 'owned', previous: current, current, enabled: entries[0].enabled !== false };
+}
+
+// Separate opt-in Antigravity step outside the Claude/Codex multi-place
+// transaction, rollback journals and Workbench launch check.
+export async function installAntigravity(input, overrides = {}) {
+  const options = { home: os.homedir(), env: process.env, removePlaces: [], ...input };
+  const host = { processes: processTable, cwdOf, ...overrides };
+  const placeDir = agyPlaceDir(options.home);
+  const place = { kind: 'agy', place: placeDir };
+  const pluginDir = path.join(placeDir, 'plugins', AGY_PLUGIN_NAME);
+  const base = fields => ({ kind: 'agy', place: placeDir, code: 1, outcome: 'stopped', expected: null, actual: null, folders: [], verified: false, ...fields });
+  const releases = new Map();
+  const target = tag => { if (!releases.has(tag)) releases.set(tag, release(options.repo, tag, options.env)); return releases.get(tag); };
+  let expected = null;
+  try {
+    for (const field of ['root', 'repo']) {
+      if (!path.isAbsolute(options[field] ?? '')) throw new Error(`absolute --${field} required`);
+      options[field] = path.resolve(options[field]);
+    }
+    expected = target(options.tag);
+    const excluded = (options.removePlaces ?? []).some(dir => resolvedLocation(path.resolve(dir)) === resolvedLocation(placeDir));
+    if (excluded) {
+      return base({ code: 0, outcome: 'skipped', expected: expected.version, reason: `excluded by --remove-place ${placeDir}` });
+    }
+    const bin = findAgyBinary(options.env, options.home);
+    if (!bin) {
+      return base({ code: 0, outcome: 'skipped', expected: expected.version, reason: 'Antigravity CLI (agy) not found; skipping Antigravity step' });
+    }
+    const installDir = path.join(options.root, 'landing/install');
+    const lockFile = path.join(installDir, 'antigravity.lock');
+    const stateFile = path.join(installDir, 'antigravity.state.json');
+    const persistState = next => {
+      atomicJson(stateFile, next);
+      if (canonical(readJson(stateFile)) !== canonical(next)) throw new Error('Antigravity state read-back differs');
+    };
+    return await withLock(lockFile, async () => {
+      const savedState = optional(stateFile, null);
+      // An intent is valid only while status === 'in-progress'. Any intent on a
+      // completed, rolled-back, failed, or unknown state is ignored and never acted on.
+      const activeIntent = savedState?.status === 'in-progress' &&
+        path.isAbsolute(savedState.place ?? '') &&
+        resolvedLocation(savedState.place) === resolvedLocation(placeDir) &&
+        savedState.intent?.action === 'install' &&
+        typeof savedState.intent.tag === 'string' &&
+        typeof savedState.intent.sha === 'string'
+        ? savedState.intent : null;
+      if (activeIntent && (activeIntent.tag !== expected.tag || activeIntent.sha !== expected.sha)) {
+        return base({
+          outcome: 'refused', expected: expected.version,
+          reason: `unfinished Antigravity installation ${activeIntent.tag} at ${placeDir}; resume ${activeIntent.tag} before installing ${expected.tag}`,
+        });
+      }
+      const dirStat = fs.lstatSync(pluginDir, { throwIfNoEntry: false });
+      const entries = agyEntries(place, options.env, options.home, bin).filter(row => row.name === AGY_PLUGIN_NAME);
+      const ownership = inspectAgyOwnership(placeDir, pluginDir, dirStat, entries, expected, target, activeIntent, savedState);
+      if (!ownership.ok) {
+        return base({
+          outcome: 'refused',
+          expected: expected.version,
+          actual: entries.map(row => row.version).join(',') || null,
+          folders: dirStat ? [pluginDir] : [],
+          reason: ownership.reason,
+        });
+      }
+      try {
+        checkAgyLogin(bin, place, options.env, options.home, expected);
+      } catch (error) {
+        return base({
+          outcome: 'stopped',
+          expected: expected.version,
+          actual: ownership.current?.version ?? null,
+          folders: ownership.current ? [pluginDir] : [],
+          reason: error.message,
+        });
+      }
+      if (ownership.kind === 'owned' && ownership.current.tag === expected.tag && ownership.current.sha === expected.sha && ownership.enabled) {
+        try {
+          freshAgy(bin, place, pluginDir, expected, options.env, options.home, ownership.current.digest);
+        } catch (error) {
+          return base({
+            outcome: 'stopped',
+            expected: expected.version,
+            actual: expected.version,
+            folders: [pluginDir],
+            reason: error.message,
+          });
+        }
+        persistState({
+          status: 'completed',
+          place: placeDir,
+          installed: { tag: expected.tag, version: expected.version, sha: expected.sha, digest: ownership.current.digest },
+          completedAt: new Date().toISOString(),
+        });
+        return base({ code: 0, outcome: 'installed', expected: expected.version, actual: expected.version, folders: [pluginDir], verified: true });
+      }
+      const { holders, restart } = agyProcessHolders(host, pluginDir);
+      if (holders.some(row => row.state !== 'dead')) {
+        return base({
+          code: 2,
+          outcome: 'waiting',
+          expected: expected.version,
+          actual: ownership.current?.version ?? null,
+          folders: ownership.current ? [pluginDir] : [],
+          holders,
+          restart,
+          reason: 'live Antigravity session may use the installed plugin',
+        });
+      }
+      const previous = ownership.previous;
+      let wrote = ownership.kind === 'interrupted' || ownership.kind === 'resuming-fresh';
+      let written = ownership.kind === 'resuming-fresh' ? ownership.written : null;
+      const inProgressState = extra => ({
+        status: 'in-progress',
+        place: placeDir,
+        target: { tag: expected.tag, version: expected.version, sha: expected.sha },
+        previous,
+        intent: { action: 'install', tag: expected.tag, sha: expected.sha, at: activeIntent?.at ?? new Date().toISOString() },
+        ...extra,
+      });
+      if (ownership.kind !== 'resuming-fresh') {
+        persistState(inProgressState({}));
+      }
+      try {
+        if (ownership.kind !== 'resuming-fresh') {
+          written = installAndPinAgy(bin, place, pluginDir, expected, options.repo, options.env, options.home, {
+            skipInstall: ownership.kind === 'interrupted',
+            onWrite: () => { wrote = true; },
+          });
+          persistState(inProgressState({ written }));
+        }
+        freshAgy(bin, place, pluginDir, expected, options.env, options.home, written.digest);
+        persistState({
+          status: 'completed',
+          place: placeDir,
+          installed: written,
+          completedAt: new Date().toISOString(),
+        });
+        return base({ code: 0, outcome: 'installed', expected: expected.version, actual: expected.version, folders: [pluginDir], verified: true });
+      } catch (installError) {
+        if (!wrote) {
+          persistState({ status: 'failed', place: placeDir, reason: installError.message, failedAt: new Date().toISOString() });
+          return base({
+            outcome: 'stopped',
+            expected: expected.version,
+            actual: previous?.version ?? null,
+            folders: previous ? [pluginDir] : [],
+            reason: installError.message,
+          });
+        }
+        try {
+          if (previous) {
+            const priorRelease = target(previous.tag);
+            if (priorRelease.sha !== previous.sha) throw new Error(`previous release commit changed: ${placeDir}`);
+            let restored = null;
+            try {
+              verifyOwnedAgyCopy(pluginDir, previous);
+              const rows = agyEntries(place, options.env, options.home, bin).filter(row => row.name === AGY_PLUGIN_NAME);
+              if (rows.length === 1 && rows[0].enabled !== false && rows[0].version === priorRelease.version &&
+                  path.isAbsolute(rows[0].path ?? '') && resolvedLocation(rows[0].path) === resolvedLocation(pluginDir)) {
+                restored = { tag: previous.tag, version: previous.version, sha: previous.sha, digest: previous.digest };
+              }
+            } catch { /* Reinstall our previously owned release below. */ }
+            if (!restored) {
+              if (written) verifyOwnedAgyCopy(pluginDir, written);
+              restored = installAndPinAgy(bin, place, pluginDir, priorRelease, options.repo, options.env, options.home);
+            }
+            freshAgy(bin, place, pluginDir, priorRelease, options.env, options.home, restored.digest);
+            persistState({
+              status: 'rolled-back',
+              place: placeDir,
+              restored,
+              reason: installError.message,
+              rolledBackAt: new Date().toISOString(),
+            });
+            return base({
+              code: 1,
+              outcome: 'rolled-back',
+              expected: priorRelease.version,
+              actual: priorRelease.version,
+              folders: [pluginDir],
+              verified: true,
+              reason: installError.message,
+            });
+          }
+          if (!written) {
+            // If agy plugin install failed before creating pluginDir, nothing was left behind.
+            const present = Boolean(fs.lstatSync(pluginDir, { throwIfNoEntry: false })) ||
+              agyEntries(place, options.env, options.home, bin).some(row => row.name === AGY_PLUGIN_NAME);
+            if (!present) {
+              persistState({ status: 'rolled-back', place: placeDir, restored: null, reason: installError.message, rolledBackAt: new Date().toISOString() });
+              return base({ code: 1, outcome: 'rolled-back', expected: null, actual: null, folders: [], verified: true, reason: installError.message });
+            }
+            throw new Error(`cannot uninstall Antigravity directory at ${pluginDir} without matching installer metadata`);
+          }
+          uninstallOwnedAgy(place, pluginDir, written, options.env, options.home, bin);
+          persistState({
+            status: 'rolled-back',
+            place: placeDir,
+            restored: null,
+            reason: installError.message,
+            rolledBackAt: new Date().toISOString(),
+          });
+          return base({ code: 1, outcome: 'rolled-back', expected: null, actual: null, folders: [], verified: true, reason: installError.message });
+        } catch (rollbackError) {
+          persistState({
+            status: 'rollback-failed',
+            place: placeDir,
+            target: { tag: expected.tag, sha: expected.sha },
+            previous,
+            reason: installError.message,
+            rollbackError: rollbackError.message,
+            failedAt: new Date().toISOString(),
+          });
+          return base({
+            code: 1,
+            outcome: 'stopped',
+            expected: previous?.version ?? null,
+            actual: null,
+            folders: fs.existsSync(pluginDir) ? [pluginDir] : [],
+            verified: false,
+            reason: installError.message,
+            rollbackError: rollbackError.message,
+          });
+        }
+      }
+    }, { reclaim: true });
+  } catch (error) {
+    if (error.waiting) {
+      return base({
+        code: 2,
+        outcome: 'waiting',
+        expected: expected?.version ?? null,
+        holders: [{ product: null, issue: null, ...(error.pid ? { pid: error.pid } : {}), state: 'unknown', reason: error.message }],
+        reason: error.message,
+      });
+    }
+    return base({ expected: expected?.version ?? null, reason: error.message });
+  }
+}
+
+export async function installPack(input, overrides = {}) {
+  const outcomeResult = await installMultiPlace(input, overrides);
+  if (input?.antigravity && !input?.checkAdmission) {
+    if (outcomeResult.outcome === 'installed') {
+      let agy;
+      try {
+        agy = await installAntigravity(input, overrides);
+      } catch (error) {
+        agy = {
+          kind: 'agy',
+          place: agyPlaceDir(input.home ?? os.homedir()),
+          code: 1,
+          outcome: 'stopped',
+          expected: null,
+          actual: null,
+          folders: [],
+          verified: false,
+          reason: error.message,
+        };
+      }
+      outcomeResult.antigravity = agy;
+      if (agy.outcome === 'skipped') {
+        outcomeResult.skipped = [...(outcomeResult.skipped ?? []), { kind: 'agy', place: agy.place, reason: agy.reason }];
+      }
+    } else {
+      outcomeResult.antigravity = {
+        kind: 'agy',
+        place: agyPlaceDir(input.home ?? os.homedir()),
+        code: 0,
+        outcome: 'skipped',
+        expected: null,
+        actual: null,
+        folders: [],
+        verified: false,
+        reason: `skipped because Claude/Codex installation ended with ${outcomeResult.outcome}`,
+      };
+    }
+  }
+  return outcomeResult;
+}
+
 // Lock recovery must not mistake the still-running caller's process group for
 // installer descendants. The public CLI always waits on its own isolated group.
 async function isolated(argv) {
@@ -991,12 +1533,12 @@ if (isMain(import.meta.url) && !process.argv.includes('--help') && Number(proces
 } else if (isMain(import.meta.url)) {
   const args = process.argv.slice(2), options = { profiles: [], removePlaces: [], watcherConfigs: {} };
   try {
-    if (args.includes('--help')) console.log('pack-install.mjs --root STATE --repo CHECKOUT --tag v<VERSION> --config FILE [--issue KEY] [--ship-certificate FILE] [--check-admission] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave]');
+    if (args.includes('--help')) console.log('pack-install.mjs --root STATE --repo CHECKOUT --tag v<VERSION> --config FILE [--issue KEY] [--ship-certificate FILE] [--check-admission] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
     else {
       for (let i = 0; i < args.length; i++) {
         const flag = args[i];
-        if (flag === '--breaking' || flag === '--wave' || flag === '--check-admission') {
-          options[flag === '--check-admission' ? 'checkAdmission' : flag.slice(2)] = true; continue;
+        if (flag === '--breaking' || flag === '--wave' || flag === '--check-admission' || flag === '--antigravity' || flag === '--antigravity-only') {
+          options[flag === '--check-admission' ? 'checkAdmission' : flag === '--antigravity-only' ? 'antigravityOnly' : flag.slice(2)] = true; continue;
         }
         if (!['--root', '--repo', '--tag', '--config', '--issue', '--ship-certificate', '--profile', '--remove-place', '--products-root', '--watcher-config'].includes(flag) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error(`invalid argument ${flag}`);
         const value = args[++i];
@@ -1009,7 +1551,7 @@ if (isMain(import.meta.url) && !process.argv.includes('--help') && Number(proces
         }
         else options[{ '--products-root': 'productsRoot', '--ship-certificate': 'shipCertificate' }[flag] ?? flag.slice(2)] = value;
       }
-      const result = await installPack(options); console.log(JSON.stringify(result)); process.exitCode = result.code;
+      const result = options.antigravityOnly ? await installAntigravity(options) : await installPack(options); console.log(JSON.stringify(result)); process.exitCode = result.code;
     }
   } catch (error) { console.log(JSON.stringify({ code: 1, outcome: 'stopped', reason: error.message, places: [], holders: [], restart: [], localCopies: [] })); process.exitCode = 1; }
 }
