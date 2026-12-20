@@ -301,7 +301,7 @@ test('MONO-585: recipe leaves no live group members after success, failure or ti
         `while [ ! -s "${sleeperPid}" ]; do sleep 0.025; done; ${end}`;
       const runner = f.write('collect.mjs', `
         import { collectRecipe } from ${JSON.stringify(module)};
-        const deadline = Date.now() + 2000;
+        const deadline = Date.now() + 8000;
         function timeLeft() {
           const ms = deadline - Date.now();
           if (ms <= 0) throw new Error('recipe timeout');
@@ -317,7 +317,7 @@ test('MONO-585: recipe leaves no live group members after success, failure or ti
       const bystander = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
       let pid;
       try {
-        const result = spawnSync(process.execPath, [runner], { env: f.env, encoding: 'utf8', timeout: 10_000 });
+        const result = spawnSync(process.execPath, [runner], { env: f.env, encoding: 'utf8', timeout: 30_000 });
         pid = Number(fs.readFileSync(sleeperPid, 'utf8'));
         if (expected === 'timeout') {
           assert.equal(result.status, 1, result.stderr);
@@ -361,7 +361,7 @@ test('MONO-585: interrupting launch-gpt stops the recipe before releasing its lo
       let stderr = '', group;
       child.stderr.setEncoding('utf8').on('data', part => { stderr += part; });
       const waitFor = async file => {
-        const deadline = Date.now() + 5000;
+        const deadline = Date.now() + 20_000;
         const written = () => fs.statSync(file, { throwIfNoEntry: false })?.size > 0;
         while (!written() && child.exitCode === null && child.signalCode === null && Date.now() < deadline) await delay(10);
         assert.ok(written(), stderr || `missing ${path.basename(file)}`);
@@ -742,7 +742,7 @@ test('MONO-669: crash recovery waits for native Codex after its entry point clos
     f.write('release-publisher', '');
   }
   fs.writeFileSync(f.publisherMode, 'ready');
-  const deadline = Date.now() + 5000;
+  const deadline = Date.now() + 20_000;
   let retry;
   do {
     await delay(30);

@@ -510,7 +510,11 @@ runs no reviewer, a change to the head, worktree or this attempt's receipts
 during the run fails consistency (receipts restored or quarantined), recovery
 after a gate that died mid-run quarantines that collection's receipts, and the
 fast path accepts a fixed head on this run. No orchestrator step: the worker requests without
-`workerVerification` ([HANDBOOK](../HANDBOOK.md#host-verification)). The collector uses native subscriptions
+`workerVerification` ([HANDBOOK](../HANDBOOK.md#host-verification)). For Mono on macOS, green merge validation tied to the exact PR head plus focused Mac tests
+covers ordinary rounds when the pinned verification files are unchanged.
+Missing evidence or changes to those files require the full command. A release
+requires a full host pass once per head and base in the attempt.
+The collector uses native subscriptions
 for the pinned review roles. The record marks «одна семья» if both roles share
 a family. A logged-out CLI whose role has to run gives `not-reviewed` (the checker
 runs for P0/P1 findings of a `risky` task and urgent managed on-demand bot
@@ -530,8 +534,11 @@ carries `review.cause`: `environment` when a role failed and every failed
 attempt of the round has one of the first six causes with every file read,
 otherwise `review` (also every older receipt); and `review.host`, the host load
 at the start and end of the round with a sleep flag, as facts, not a threshold.
-Every review role and host verification first takes one of the host's shared slots
-(`MONO_HOST_SLOTS`, default 2, for all orchestrators on the machine); the wait is
+Sandboxed host runs for distinct issues and heads can overlap. Each protects
+its own controls, issue history and head receipt. Review roles share
+`MONO_HOST_SLOTS` (default 2). Host runs have their own pool sized by
+`MONO_HOST_RUN_SLOTS`, an explicit `MONO_HOST_SLOTS`, or one slot per four
+cores rounded down (at least one), in that order. The wait is
 outside the role timer and the gate's stuck ceiling and never yields `not-reviewed`.
 
 The worker fixes open findings and requests the next round. The strict path's

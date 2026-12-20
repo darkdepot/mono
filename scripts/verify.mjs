@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { hostKind } from "./workbench-host.mjs";
+import { hostKind, processBudget } from "./workbench-host.mjs";
 import { verificationEnvironment } from "./runtime.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -21,7 +21,8 @@ function usage(exitCode = 2) {
   console.error("Without options every check runs on this machine.");
   console.error("Options:");
   console.error("  --machine <i>/<n>  Run only the checks the plan assigns to machine i of n");
-  console.error("  --report <file>    With --machine: write the part result as JSON");
+  console.error("  --report <file>    Write local or machine results as JSON");
+  console.error("  --rerun-failed <file>  Retry failed units from a local report on this clean HEAD");
   console.error("  --timings <dir>    Write per-test JUnit timings of node --test checks");
   console.error("  --list             Print the plan as JSON (with --machines: the machine split)");
   console.error("  --collect <dir>    Check that the part reports in <dir> cover the whole plan");
@@ -54,6 +55,8 @@ function parseArgs(argv) {
       options.machinesFlag = parseCount(value(), "--machines");
     } else if (arg === "--report") {
       options.report = path.resolve(value());
+    } else if (arg === "--rerun-failed") {
+      options.retry = path.resolve(value());
     } else if (arg === "--timings") {
       options.timings = path.resolve(value());
     } else if (arg === "--list") {
@@ -71,7 +74,8 @@ function parseArgs(argv) {
     options.machines = options.machinesFlag;
   }
   if (options.collect && !options.machines) { console.error("--collect needs --machines"); usage(); }
-  if (options.report && options.machine === undefined) { console.error("--report needs --machine"); usage(); }
+  if (options.report && (options.list || options.collect)) usage();
+  if (options.retry && (options.report || options.machine || options.list || options.collect)) usage();
   if ([options.list, options.collect, options.machine !== undefined].filter(Boolean).length > 1) {
     console.error("--list, --collect and --machine are separate modes");
     usage();
@@ -82,7 +86,7 @@ function parseArgs(argv) {
 const options = parseArgs(process.argv.slice(2));
 if (!options.list && !options.collect) {
   try {
-    if (hostKind("verify") === "workbench") throw new Error("Полная проверка недоступна из чата Workbench");
+    if (hostKind("verify", processBudget(Infinity, 20_000)) === "workbench") throw new Error("Полная проверка недоступна из чата Workbench");
   } catch (error) {
     console.error(`${error.message} — запустите в терминале вне Workbench`);
     process.exit(1);
@@ -348,9 +352,30 @@ if (options.collect) {
 }
 
 const currentPlan = plan(options.machines ?? 1);
-const selected = options.machine === undefined
+let selected = options.machine === undefined
   ? currentPlan.units
   : currentPlan.units.filter((unit) => unit.machine === options.machine);
+// Local retries are a diagnostic convenience, never input to CI or the gate.
+const localReport = !options.machine && (options.retry || options.report);
+function cleanHead() {
+  const sha = headSha();
+  if (!sha || execFileSync("git", ["status", "--porcelain"], { cwd: root, env: verificationEnv, encoding: "utf8" }))
+    throw new Error("local reports need a clean checkout; keep the report outside it");
+  return sha;
+}
+const reportHead = localReport && cleanHead();
+const results = [];
+if (options.retry) {
+  const prior = JSON.parse(fs.readFileSync(options.retry, "utf8"));
+  const seen = new Map(prior.units.map(unit => [unit.id, unit]));
+  if (prior.schema !== 1 || prior.sha !== reportHead || prior.digest !== currentPlan.digest || prior.machine !== undefined ||
+      prior.machines !== 1 || prior.units.length !== selected.length || selected.some(unit => typeof seen.get(unit.id)?.ok !== "boolean"))
+    throw new Error("retry requires a complete local report for this commit and plan");
+  results.push(...prior.units.filter(unit => unit.ok));
+  selected = selected.filter(unit => !seen.get(unit.id).ok);
+  if (!selected.length) throw new Error("no failed checks to retry");
+  options.report = options.retry;
+}
 const byId = new Map(units.map((unit) => [unit.id, unit]));
 
 // Steps do not depend on each other, so they run side by side, heaviest
@@ -386,9 +411,15 @@ function readShardReports(dir) {
 // --timings adds a JUnit reporter next to the usual one; node --test options
 // must come before the test files.
 function commandArgs(step) {
-  if (!options.timings || step.cmd !== "node" || step.cmdArgs[0] !== "--test") return step.cmdArgs;
+  if (step.cmd !== "node" || step.cmdArgs[0] !== "--test") return step.cmdArgs;
+  // Four checks per run already fill the share of an 18-core Mac. Avoid
+  // multiplying each one by another cores-1 simultaneous test files.
+  const args = process.platform === "darwin" && !options.machine
+    ? ["--test", "--test-concurrency=1", ...step.cmdArgs.slice(1).filter(arg => !arg.startsWith("--test-concurrency="))]
+    : step.cmdArgs;
+  if (!options.timings) return args;
   return ["--test", "--test-reporter=spec", "--test-reporter-destination=stdout",
-    "--test-reporter=junit", `--test-reporter-destination=${path.join(options.timings, `${step.id}.xml`)}`, ...step.cmdArgs.slice(1)];
+    "--test-reporter=junit", `--test-reporter-destination=${path.join(options.timings, `${step.id}.xml`)}`, ...args.slice(1)];
 }
 
 function runStep(step) {
@@ -414,7 +445,6 @@ function runStep(step) {
 }
 
 const failures = [];
-const results = [];
 const queue = selected.map((unit) => byId.get(unit.id));
 
 // Each result prints as soon as its step ends, so a long step never hides a
@@ -443,11 +473,12 @@ if (options.machine === undefined) {
     failures.push(problem);
   }
 }
-const where = options.machine === undefined ? "" : `, machine ${options.machine}/${options.machines}`;
+const where = options.retry ? ", failed checks only" : options.machine === undefined ? "" : `, machine ${options.machine}/${options.machines}`;
 if (options.report) {
+  if (localReport && reportHead !== cleanHead()) throw new Error("HEAD changed during verification");
   fs.mkdirSync(path.dirname(options.report), { recursive: true });
   fs.writeFileSync(options.report, `${JSON.stringify({
-    schema: 1, sha: headSha(), digest: currentPlan.digest, machines: currentPlan.machines, machine: options.machine, units: results,
+    schema: 1, sha: reportHead || headSha(), digest: currentPlan.digest, machines: currentPlan.machines, machine: options.machine, units: results,
   }, null, 2)}\n`);
 }
 const total = selected.length;

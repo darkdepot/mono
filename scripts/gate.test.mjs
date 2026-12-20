@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { evaluateShip, validatePreflight, verifyPreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification } from "./gate.mjs";
+import { MAC_TESTS, evaluateShip, validatePreflight, verifyPreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification } from "./gate.mjs";
 import { REVIEW_PRODUCER, digest, validateEvidenceGrants } from "./runtime.mjs";
 import { hostRunMarker, settleHostRun } from "./review-rounds.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding, reviewVerdict } from "./test-fixtures/review-clis.mjs";
@@ -500,6 +500,10 @@ test("preflight accepts only a v3 receipt with an accepted review, exact head/ba
   ]) assert.throws(() => validatePreflight(receipt(extra), head, base), { message: refusal });
   assert.match(validatePreflight(receipt({ verification: { host: true, head, exitCode: 0, log: '/e/v.log' } }), head, base),
     /^review clean \(round 1 of 2\) and host verification verified on head$/);
+  const proof = { host: true, head, exitCode: 0, hostArgs: MAC_TESTS, ci: { id: 123, head, base, conclusion: "success" } };
+  assert.match(validatePreflight(receipt({ verification: proof }), head, base), /CI and macOS/);
+  for (const ci of [null, { ...proof.ci, head: base }, { ...proof.ci, base: head }, { ...proof.ci, conclusion: "failure" }])
+    assert.throws(() => validatePreflight(receipt({ verification: { ...proof, ci } }), head, base), /invalid CI/);
   // The collection no longer verifies: its receipt passes only with the worker's full verification of this head.
   assert.match(validatePreflight(receipt({ verification: { command: 'node', args: ['verify.mjs'], exitCode: null }, workerVerification: { head, exitCode: 0 } }), head, base),
     /^review clean \(round 1 of 2\) and verification verified on head$/);
@@ -924,7 +928,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.deepEqual([reviewCalls(bin).length, receipt.review.spent, receipt.consistency.passed, git('status', '--porcelain')], [0, false, true, '']);
         fs.unlinkSync(path.join(scratch, 'verify-probe'));
         // The same head again (a flaky run): the verification reruns, then the round runs.
-        receipt = await round(at(first, 3), 1, /fail: review not-converged \(round 1 of 1\); fix and request the final head; the collection runs the full verification on the host/);
+        receipt = await round(at(first, 3), 1, /fail: review not-converged \(round 1 of 1\); fix and request the final head; the collection verifies it on the host/);
         assert.deepEqual([runs().length, receipt.review.spent, receipt.verification.exitCode], [3, true, 0]);
         // Fast path: the fixed head passes on the host verification without a second round.
         const fixed = commit('export const fixed = 1;\n'), calls = reviewCalls(bin).length;
@@ -2165,4 +2169,94 @@ test('MONO-791: an expired deleted call keeps its idle time and permits a manual
   await assert.rejects(shipGate(req), /call awaiting read-back/);
   assert.match(comments.at(-1).body, /@greptileai review b{40}.*\n\nПричина: Риск двойного списания/);
   assert.match(await shipGate({ ...req, watch: true }), /Бот: молчал.*Вызовов Greptile: 2.*Простой Greptile: 70 мин/);
+});
+
+test("Mono review accepts only the validate workflow for this head and unchanged validation files", async t => {
+  const { reviewCI } = await import("./gate.mjs");
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "mono-review-ci-"));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-q");
+  const commit = () => {
+    git("add", ".");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+    return git("rev-parse", "HEAD");
+  };
+  const files = [".github/workflows/validate.yml", "scripts/verify.mjs", "scripts/ci-wait-parts.mjs",
+    "scripts/host-verification-sandbox.mjs", "scripts/host-verification-sandbox.test.mjs"];
+  for (const name of files) {
+    const file = path.join(repo, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "trusted");
+  }
+  const base = commit();
+  fs.writeFileSync(path.join(repo, "change"), "change");
+  const tip = commit();
+  const pins = { shipRepo: "darkdepot/mono", branch: "mono/proof", verification: { command: "node", args: ["scripts/verify.mjs"] }, release: false, base };
+  const run = { id: 123, head_sha: tip, head_repository: { full_name: pins.shipRepo }, head_branch: pins.branch, event: "pull_request",
+    path: files[0], status: "completed", conclusion: "success", pull_requests: [{ head: { sha: tip }, base: { ref: "main" } }] };
+  const check = (change, opts = {}, sha = tip) => reviewCI(pins, repo, sha, base,
+    { platform: "darwin", sleep: async () => {}, read: () => ({ workflow_runs: [{ ...run, ...change }] }), ...opts });
+  assert.deepEqual(await check({}), { id: 123, head: tip, base, conclusion: "success" });
+  for (const other of [{ head_sha: base }, { head_branch: "other" }, { event: "push" }, { path: "other" }, { pull_requests: [] },
+    { head_repository: { full_name: "fork/mono" } }]) assert.equal(await check(other), null);
+  for (const conclusion of ["failure", "skipped", "cancelled"]) assert.match((await check({ conclusion })).refusal, /validate run/);
+  assert.match((await check({ status: "in_progress" })).refusal, /pending/);
+  assert.equal(await check({}, { platform: "linux" }), null);
+  pins.release = true;
+  assert.equal(await check({}), null);
+  pins.release = false;
+  for (const name of files) {
+    fs.writeFileSync(path.join(repo, name), "changed");
+    assert.equal(await check({}, { read: () => assert.fail("unexpected CI query") }, commit()), null);
+    fs.writeFileSync(path.join(repo, name), "trusted");
+  }
+});
+
+test("a Mono release reuses only a settled full pass for the same attempt, head and base", async t => {
+  const { releasePass } = await import("./gate.mjs");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-release-pass-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const pins = { file: path.join(root, "dispatch/MONO-1-a1/pins.json"), digest: "a".repeat(64) };
+  const base = "b".repeat(40), collectionId = `preflight-collect:${head}:1`;
+  const verification = { host: true, head, exitCode: 0 };
+  const receipt = { producer: REVIEW_PRODUCER, pins, head, base, collectionId, verification, consistency: { passed: true, error: null } };
+  fs.mkdirSync(path.join(root, "history"));
+  const save = change => fs.writeFileSync(path.join(root, "history/receipt.json"), JSON.stringify({ receipt: { ...receipt, ...change } }));
+  for (const change of [{ pins: { ...pins, digest: "old" } }, { head: base }, { base: head }, { consistency: { passed: false } },
+    { verification: { ...verification, exitCode: 1 } }, { verification: { ...verification, ci: { head }, hostArgs: MAC_TESTS } }]) {
+    save(change);
+    assert.equal(releasePass(root, pins, head, base), undefined);
+  }
+  save({});
+  assert.deepEqual(releasePass(root, pins, head, base), receipt);
+  fs.mkdirSync(path.join(root, "verification"));
+  fs.writeFileSync(hostRunMarker(root, collectionId), JSON.stringify({ collectionId, pinsFile: pins.file }));
+  assert.equal(releasePass(root, pins, head, base), undefined);
+});
+
+test("macOS review fails when the selected files have no matching tests", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-empty-mac-tests-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, "repo"), evidence = path.join(root, "evidence");
+  fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
+  if (!usableHostVerificationSandbox(t, repo, fs.mkdtempSync(path.join(root, "probe-")))) return;
+  for (const file of MAC_TESTS.filter(arg => arg.endsWith(".test.mjs"))) {
+    fs.writeFileSync(path.join(repo, file), 'import test from "node:test"; test("renamed", () => {});\n');
+  }
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-q");
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+  const head = git("rev-parse", "HEAD"), id = `preflight-collect:${head}:1`;
+  const pins = path.join(root, "dispatch", "MONO-1-a1", "pins.json");
+  fs.mkdirSync(path.dirname(pins), { recursive: true });
+  fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
+  try {
+    const proof = await runHostVerification({ command: process.execPath, args: [], mono: true, ci: { head } }, repo, head, evidence, id, pins);
+    assert.equal(proof.exitCode, 1, proof.tail);
+    assert.match(proof.error, /no passing macOS test for watcher shares configured clocks/);
+  } finally {
+    settleHostRun(evidence, id, pins);
+  }
 });

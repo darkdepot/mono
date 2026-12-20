@@ -58,10 +58,11 @@ blobs from the named revision to that block and the snapshot manifest.
 <!-- host-verification:start -->
 ## Проверка на хосте
 
-Pinned `hostVerification: true`: the full verification (the pinned
-`verification` command) needs the host, so the collection runs it on the
+Pinned `hostVerification: true`: the collection verifies the
 committed head outside your sandbox, before the review round, and the round
-receipt carries its exit code. Do not run it in the sandbox and do not park for
+receipt carries the result. Mono on macOS can combine green CI for this head
+with focused host checks. Releases require the full command.
+Do not run it in the sandbox and do not park for
 it: run focused checks, report the full verification as `unverified` /
 `deferred` with the reason «проверка на хосте в круге ревью», then commit and
 request the round without `workerVerification`. The line

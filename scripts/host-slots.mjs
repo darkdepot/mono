@@ -1,4 +1,4 @@
-// MONO-507: a machine-wide limit on heavy work (review roles, host verification) shared by every orchestrator on the host.
+// MONO-507: machine-wide limits for review roles and host verification shared by every orchestrator on the host.
 // A slot is a file slot-N holding its owner's pid, process start and a token. It is claimed only by an exclusive create
 // (a hard link of a fully written file, so a reader never sees it half written). A slot whose owner is gone (dead pid,
 // a pid reused by another process, or this process's own released claim) is reclaimed under an exclusive lock
@@ -22,6 +22,13 @@ export function hostSlotsDir(env = process.env) {
 export function hostSlotCount(env = process.env) {
   const value = Number(env.MONO_HOST_SLOTS);
   return Number.isSafeInteger(value) && value > 0 ? value : HOST_SLOTS_DEFAULT;
+}
+// Leave the original directory and default for review roles. An explicit
+// legacy limit still applies to both pools unless overridden for host runs.
+export function hostRunPool(env = process.env, cores = os.availableParallelism()) {
+  const count = Number(env.MONO_HOST_RUN_SLOTS ?? env.MONO_HOST_SLOTS);
+  return { dir: path.join(hostSlotsDir(env), 'verification'),
+    count: Number.isSafeInteger(count) && count > 0 ? count : Math.max(1, Math.floor(cores / 4)) };
 }
 // Inside the worker's Codex sandbox the state root is read-only: there the work runs without a slot.
 const inWorkerSandbox = (env = process.env) => !!env.CODEX_SANDBOX;

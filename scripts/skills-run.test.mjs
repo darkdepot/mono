@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { driverStageNames, launchPermitted } from './skills-stage-driver.mjs';
 import { runScenario as runTextScenario } from './skills-run.mjs';
 import { runScenario as runWindowFixture, runPersona, runClaude, runCodex } from './test-fixtures/legacy-window-run.mjs';
@@ -72,14 +73,34 @@ test('Codex unfinished scenario still fails on the final allowed iteration',asyn
  assert.equal(cut.replies.length,0);
 });
 test('Codex exited leader cannot extend the scenario timeout by holding pipes',async t=>{
- const request=setup(t,'codex');request.timeoutMs=500;
+ const request=setup(t,'codex');request.timeoutMs=5000;
+ // Both plugin probes and process startup use real I/O. Advance only the
+ // scenario timers, after the leader exits with its child's pipes open.
+ t.mock.timers.enable({apis:['setTimeout']});
+ const spawn=childProcess.spawn;
+ t.mock.method(childProcess,'spawn',(...args)=>{
+  const child=spawn(...args);
+  child.once('exit',()=>{
+   // The leader exits with 500 ms left. The deadline and cleanup
+   // must both fire before the child can close its pipes naturally.
+   t.mock.timers.tick(request.timeoutMs-500);
+   setImmediate(()=>t.mock.timers.tick(500));
+  });
+  return child;
+ });
+ syncBuiltinESMExports();t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports();});
  const cli=path.join(request.cwd,'held-pipes.mjs');
  fs.writeFileSync(cli,`import {spawn} from 'node:child_process';if(process.argv[2]==='plugin')process.exit(0);const child=spawn(process.execPath,['-e','setTimeout(()=>{},1500)'],{stdio:['ignore',process.stdout,process.stderr]});process.stdout.write(JSON.stringify({type:'test_child',pid:child.pid})+'\\n');process.exit(0);`);
  request.binary={command:process.execPath,args:[cli]};
- const realKill=process.kill.bind(process);t.mock.method(process,'kill',(pid,signal)=>signal==='SIGTERM'?true:realKill(pid,signal));
- const started=performance.now(),r=await runScenario(request),elapsed=performance.now()-started;
+ let killed=false;
+ const realKill=process.kill.bind(process);t.mock.method(process,'kill',(pid,signal)=>{
+  if(signal==='SIGTERM')return true;
+  if(signal==='SIGKILL')killed=true;
+  return realKill(pid,signal);
+ });
+ const r=await runScenario(request);
  assert.equal(r.status,'failed',JSON.stringify(r));assert.equal(r.reason,'Codex process failed: host timeout');
- assert.ok(elapsed<1000,`500ms budget plus 500ms grace exceeded: ${elapsed}ms`);
+ assert.ok(killed,'group cleanup must not wait for natural pipe closure');
 });
 for(const host of ['claude','codex']){
  test(`${host}: one call drives read proof, window, reply and successful trace`,async t=>{

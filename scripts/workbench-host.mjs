@@ -28,8 +28,8 @@ class ProcessTimeout extends Error {
 
 // One budget per operation. Remember observations only to reject changes:
 // every attempt must independently read the entire chain and registration.
-export function processBudget(deadline = Infinity) {
-  return { remaining: 5000, deadline, retried: false, observed: new Map() };
+export function processBudget(deadline = Infinity, remaining = 5000) {
+  return { remaining, deadline, retried: false, observed: new Map() };
 }
 
 function observe(budget, key, value) {

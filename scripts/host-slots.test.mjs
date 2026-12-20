@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { acquireHostSlot, hostSlotsDir, hostSlotCount, HOST_SLOTS_DEFAULT } from './host-slots.mjs';
+import { hostRunPool, acquireHostSlot, hostSlotsDir, hostSlotCount, HOST_SLOTS_DEFAULT } from './host-slots.mjs';
 import { tryDescriptorLock } from './runtime.mjs';
 import { runReviewRound } from './code-review.mjs';
 import { installReviewClis } from './test-fixtures/review-clis.mjs';
@@ -206,4 +206,20 @@ test('a missing lock helper cannot fail a wait on a replaced slot', async t => {
   try { assert.equal(await pending(waiting, 50), 'pending'); }
   finally { first.release(); }
   (await waiting).release();
+});
+
+test('host verification has a separate pool sized by cores', async t => {
+  const env = { MONO_HOST_SLOTS_DIR: scratch(t) };
+  const pool = hostRunPool(env, 18);
+  assert.equal(pool.count, 4);
+  assert.equal(hostRunPool(env, 2).count, 1);
+  assert.equal(hostRunPool({ ...env, MONO_HOST_SLOTS: '3' }, 18).count, 3);
+  assert.equal(hostRunPool({ ...env, MONO_HOST_RUN_SLOTS: '6', MONO_HOST_SLOTS: '3' }, 18).count, 6);
+  const review = await acquireHostSlot({ dir: env.MONO_HOST_SLOTS_DIR, count: 1 });
+  t.after(review.release);
+  for (let i = 1; i <= 4; i++) {
+    const host = await acquireHostSlot({ ...pool, signal: AbortSignal.timeout(1000) });
+    t.after(host.release);
+    assert.equal(host.slot, i);
+  }
 });
