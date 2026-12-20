@@ -430,7 +430,9 @@ export function parseRawSessionFiles(files, host, skipped) {
                 }
               } else if ((block.name === "TaskOutput" || block.name === "BashOutput") && claudeBgWaits.length > 0) {
                 const sid = block.input?.task_id ?? block.input?.bash_id ?? block.input?.shell_id ?? null;
-                const matchedBg = (sid != null && claudeBgWaits.find((bg) => bg.ptySessionId === String(sid))) || claudeBgWaits.at(-1);
+                const matchedBg = sid != null
+                  ? (claudeBgWaits.find((bg) => bg.ptySessionId === String(sid)) || claudeBgWaits.find((bg) => bg.ptySessionId === null) || null)
+                  : claudeBgWaits.at(-1);
                 if (matchedBg && block.id) {
                   isMidWaitPoll = true;
                   claudePendingBgCheck.set(block.id, matchedBg);
@@ -572,7 +574,9 @@ export function parseRawSessionFiles(files, host, skipped) {
             const parsedArgs = parseToolArgs(rawInput);
             if ((payload.name === "write_stdin" || parsedArgs?.session_id != null) && codexBgWaits.length > 0) {
               const sid = parsedArgs?.session_id != null ? String(parsedArgs.session_id) : null;
-              const matchedBg = (sid !== null && codexBgWaits.find((bg) => bg.ptySessionId === sid)) || codexBgWaits.at(-1);
+              const matchedBg = sid !== null
+                ? (codexBgWaits.find((bg) => bg.ptySessionId === sid) || codexBgWaits.find((bg) => bg.ptySessionId === null) || null)
+                : codexBgWaits.at(-1);
               if (matchedBg) {
                 if (Number.isFinite(ts)) codexMidWaitPollTs.push(ts);
                 if (payload.call_id) codexPendingBgCheck.set(payload.call_id, matchedBg);
@@ -1160,11 +1164,13 @@ export function analyzeCheckSuites(suites, earliestRoundAdmittedMs = null) {
     const hasWorkflowIdentity = suite.workflowId != null || Boolean(suite.workflowName) || Number.isFinite(suite.runAttempt);
     const wfKey = suite.workflowId != null ? `${appKey}:wf:${suite.workflowId}` : suite.workflowName ? `${appKey}:name:${suite.workflowName}` : null;
     const priorFailedDone = failedDoneByApp.get(appKey);
-    const isRerun =
-      (Number.isFinite(suite.runAttempt) && suite.runAttempt > 1) ||
-      (suite.id != null && seenSuiteIds.has(suite.id)) ||
-      (wfKey !== null && seenWorkflows.has(wfKey)) ||
-      (!hasWorkflowIdentity && priorFailedDone !== undefined && suite.createdMs >= priorFailedDone);
+    const isRerun = Number.isFinite(suite.runAttempt)
+      ? suite.runAttempt > 1
+      : (
+        (suite.id != null && seenSuiteIds.has(suite.id)) ||
+        (wfKey !== null && seenWorkflows.has(wfKey)) ||
+        (!hasWorkflowIdentity && priorFailedDone !== undefined && suite.createdMs >= priorFailedDone)
+      );
     if (isRerun) {
       reruns.push({
         id: suite.id,

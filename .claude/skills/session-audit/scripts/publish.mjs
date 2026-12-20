@@ -376,11 +376,17 @@ function loadMeasurementsForPass(dataRoot, map) {
         if (!section) continue;
         const repStart = Date.parse(rep?.window?.start || "");
         const repEnd = Date.parse(rep?.window?.end || "");
-        if (Number.isFinite(mapStart) && Number.isFinite(mapEnd)) {
-          if (!Number.isFinite(repStart) || !Number.isFinite(repEnd) || repStart > mapEnd || repEnd < mapStart) continue;
-        }
         const exact = rep?.window?.start === map?.window?.start && rep?.window?.end === map?.window?.end;
         const sameDays = String(rep?.window?.start || "").slice(0, 10) === mapStartDay && String(rep?.window?.end || "").slice(0, 10) === mapEndDay;
+        if (Number.isFinite(mapStart) && Number.isFinite(mapEnd)) {
+          if (!Number.isFinite(repStart) || !Number.isFinite(repEnd)) continue;
+          if (!exact) {
+            if (repEnd <= mapStart || repStart >= mapEnd) continue;
+            const overlap = Math.min(repEnd, mapEnd) - Math.max(repStart, mapStart);
+            const minSpan = Math.min(repEnd - repStart, mapEnd - mapStart);
+            if (!sameDays && minSpan > 0 && overlap * 2 < minSpan) continue;
+          }
+        }
         const rank = exact ? 3 : sameDays ? 2 : 1;
         const candidate = { rank, repEnd: repEnd || 0, repStart: repStart || 0, slug: win.name, section };
         if (

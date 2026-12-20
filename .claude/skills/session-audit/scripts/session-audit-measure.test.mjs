@@ -518,7 +518,8 @@ test("MONO-880: regressions for resumed Codex thread, second Actions workflow, p
   assert.equal(resSame.inputTokens, 1600);
   assert.equal(resSame.cachedTokens, 1300);
 
-  // 2. Second independent GitHub Actions workflow starting after first completes is NOT a rerun (8 min, not 2 min).
+  // 2. Second independent GitHub Actions workflow starting after first completes is NOT a rerun (8 min, not 2 min),
+  //    including two independent runs of the SAME workflowId when runAttempt === 1.
   const twoWorkflows = analyzeCheckSuites([
     { id: 10, appSlug: "github-actions", status: "completed", conclusion: "success", createdAt: "2026-12-13T10:00:00Z", updatedAt: "2026-12-13T10:02:00Z", latestCheckRunsCount: 3 },
     { id: 11, appSlug: "github-actions", status: "completed", conclusion: "success", createdAt: "2026-12-13T10:03:00Z", updatedAt: "2026-12-13T10:08:00Z", latestCheckRunsCount: 1 },
@@ -526,6 +527,14 @@ test("MONO-880: regressions for resumed Codex thread, second Actions workflow, p
   assert.equal(twoWorkflows.firstConclusionMs, 2 * 60_000);
   assert.equal(twoWorkflows.lastConclusionMs, 8 * 60_000);
   assert.equal(twoWorkflows.reruns.length, 0);
+
+  const sameWfAttemptOne = analyzeCheckSuites([
+    { id: 20, appSlug: "github-actions", workflowId: 500, runAttempt: 1, status: "completed", conclusion: "success", createdAt: "2026-12-13T10:00:00Z", updatedAt: "2026-12-13T10:02:00Z", latestCheckRunsCount: 3 },
+    { id: 21, appSlug: "github-actions", workflowId: 500, runAttempt: 1, status: "completed", conclusion: "success", createdAt: "2026-12-13T10:03:00Z", updatedAt: "2026-12-13T10:08:00Z", latestCheckRunsCount: 3 },
+  ]);
+  assert.equal(sameWfAttemptOne.firstConclusionMs, 2 * 60_000);
+  assert.equal(sameWfAttemptOne.lastConclusionMs, 8 * 60_000);
+  assert.equal(sameWfAttemptOne.reruns.length, 0);
 
   // 3, 4, 5 & 6 end-to-end: mono.launch (10:00 -> 10:20 = 20m), post-merge owner session excluded (100 not 1000),
   // Codex `Process running` keeps draft-exit wait open across 2m CI polls, and `plan` embeds the measurement section.
@@ -554,6 +563,9 @@ test("MONO-880: regressions for resumed Codex thread, second Actions workflow, p
     { id: "r1", type: "event_msg", timestamp: "2026-12-13T10:10:00.000Z", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 40, cached_input_tokens: 30, output_tokens: 5 }, last_token_usage: { input_tokens: 40, cached_input_tokens: 30, output_tokens: 5 } } } },
     { type: "response_item", timestamp: "2026-12-13T10:10:00.000Z", payload: { type: "function_call", name: "exec_command", call_id: "c1", arguments: JSON.stringify({ cmd: "node scripts/ship-pr.mjs ready --pr 20" }) } },
     { type: "response_item", timestamp: "2026-12-13T10:10:10.000Z", payload: { type: "function_call_output", call_id: "c1", output: "Wall time: 10s\nProcess running with session ID 777\nwaiting..." } },
+    // Unrelated PTY session 999 finishing via write_stdin must NOT close wait session 777!
+    { type: "response_item", timestamp: "2026-12-13T10:10:20.000Z", payload: { type: "function_call", name: "write_stdin", call_id: "c_other", arguments: JSON.stringify({ session_id: 999, chars: "" }) } },
+    { type: "response_item", timestamp: "2026-12-13T10:10:21.000Z", payload: { type: "function_call_output", call_id: "c_other", output: "Process exited with code 0\nother done" } },
     { id: "r2", type: "event_msg", timestamp: "2026-12-13T10:12:00.000Z", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 70, cached_input_tokens: 55, output_tokens: 8 }, last_token_usage: { input_tokens: 30, cached_input_tokens: 25, output_tokens: 3 } } } },
     { type: "response_item", timestamp: "2026-12-13T10:12:00.000Z", payload: { type: "function_call", name: "exec_command", call_id: "c2", arguments: JSON.stringify({ cmd: "gh pr checks 20" }) } },
     { type: "response_item", timestamp: "2026-12-13T10:12:02.000Z", payload: { type: "function_call_output", call_id: "c2", output: "validate pending" } },
@@ -612,4 +624,30 @@ test("MONO-880: regressions for resumed Codex thread, second Actions workflow, p
   assert.ok(reportOp, "report op must exist in plan");
   assert.match(reportOp.body, /## Замер доставки: Mono/);
   assert.match(reportOp.body, /Сверка с разбором 01–14\.12\.2026/);
+
+  // Adjacent previous-week measurement whose end equals the current pass's start must NOT be included in `plan`.
+  const prevOnlyData = path.join(root, "data-prev-only");
+  fs.mkdirSync(prevOnlyData, { recursive: true });
+  const prevEnv = { ...env, SESSION_AUDIT_HOME: prevOnlyData };
+  writeJson(path.join(prevOnlyData, "config.json"), { reportTeam: "MONO", triageTeam: "MONO" });
+  const prevMeasure = measure({
+    env: prevEnv,
+    product: "Mono",
+    from: "2026-12-05T12:00:00.000Z",
+    to: "2026-12-12T12:00:00.000Z",
+    repo: "example/mono",
+    ghJson: () => [],
+  });
+  assert.equal(prevMeasure.window.end, "2026-12-12T12:00:00.000Z");
+  const prevCollected = runCli(prevEnv, ["collect", "--session", callerSession, "--now", "2026-12-19T12:00:00.000Z"]);
+  assert.equal(prevCollected.status, 0, prevCollected.stderr);
+  assert.equal(prevCollected.out.window.start, "2026-12-12T12:00:00.000Z");
+  const prevPassDir = path.join(prevOnlyData, "runs", prevCollected.out.passUuid);
+  writeJson(path.join(prevPassDir, "signals.json"), { order: [], signals: [] });
+  writeJson(path.join(prevPassDir, "findings.json"), { findings: [] });
+  writeJson(path.join(prevPassDir, "selection.json"), { triage: [], queued: [], rows: [], carried: [] });
+  const prevPlanned = runCli(prevEnv, ["plan", "--session", callerSession]);
+  assert.equal(prevPlanned.status, 0, prevPlanned.stderr);
+  const prevReportOp = JSON.parse(fs.readFileSync(prevPlanned.out.plan, "utf8")).ops.find((op) => op.key === "report");
+  assert.doesNotMatch(prevReportOp.body, /## Замер доставки:/, "previous-week measurement touching window start must not enter current week report");
 });
