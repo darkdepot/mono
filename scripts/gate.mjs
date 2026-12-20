@@ -403,7 +403,10 @@ function canUseReviewCI(pins, repo, head, base, platform = process.platform) {
 
 const ghJsonAsync = (signal, ...args) => new Promise((resolve, reject) =>
   execFile("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 120_000, signal },
-    (error, stdout) => error ? reject(error) : resolve(JSON.parse(stdout.trim() || "null"))));
+    (error, stdout) => {
+      if (error) return reject(error);
+      try { resolve(JSON.parse(stdout.trim() || "null")); } catch (parseError) { reject(parseError); }
+    }));
 
 export async function reviewCI(pins, repo, head, base, { platform = process.platform, read,
   sleep, signal } = {}) {
@@ -1051,7 +1054,12 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
         parallelReview = reviewRes;
         if (mac.busy !== undefined || !consistency.passed || mac.exitCode !== 0) verification = mac;
         else if (ci?.refusal) verification = { command: request.verification.command, args: request.verification.args, exitCode: null, busy: ci.refusal };
-        else if (ci) verification = { ...mac, ci };
+        else if (ci) {
+          verification = { ...mac, ci };
+          // Refresh the attempt contract after CI settles: a task change can land after Mac tests drop their marker.
+          try { ({ contract, contractDigest, history, taskChangeRecords } = attemptContext(request, pins, head, base)); prior = history; remarkReuse(); }
+          catch (error) { consistency.passed = false; consistency.error = error.message; }
+        }
         else verification = await runAndSettleHost({ ...request.verification, ci: null, mono });
       }
       else verification = await runAndSettleHost({ ...request.verification, ci: null, mono });
@@ -1082,6 +1090,20 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
         ran = await executeReview(priorRecord);
       }
       review = finalizeReview(ran);
+    }
+    // A task change arriving while the review ran invalidates the reviewed contract before the receipt is written.
+    if (contractDigest && review.outcome !== 'refused' && review.outcome !== 'not-reviewed') {
+      let latestDigest;
+      try { latestDigest = attemptContext(request, pins, head, base).contractDigest; }
+      catch (error) {
+        consistency.passed = false; consistency.error ??= error.message;
+        review = refuse(`collection consistency failed: ${consistency.error}`);
+        spentGroups = null;
+      }
+      if (latestDigest && latestDigest !== contractDigest) {
+        review = refuse("the task changed after this review round («Изменение задачи»); request a new round on this head");
+        spentGroups = null;
+      }
     }
     // A task change keeps the attempt count and records the reviewed additions.
     review.contractDigest = contractDigest; review.limit = limit; review.attemptLimit = ROUND_LIMIT;

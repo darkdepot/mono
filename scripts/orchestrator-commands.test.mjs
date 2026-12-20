@@ -2505,7 +2505,7 @@ async function collectionRetryFixture(mode, run) {
 import {atomicJson,readJson,withLock} from ${JSON.stringify(runtime)};
 const q=readJson(process.argv.at(-1)),stateFile=${JSON.stringify(stateFile)},mode=${JSON.stringify(mode)};
 const state=readJson(stateFile);state[q.collect?'collections':'reconciles']++;atomicJson(stateFile,state);
-if(!q.collect)console.log('gate preflight: '+(mode==='signed-failure'?'fail: provider unavailable':'pass: reconciled'));
+if(!q.collect)console.log('gate preflight: '+(mode==='signed-failure'?'fail: provider unavailable':mode==='task-change'?'fail: the task changed after this review round':'pass: reconciled'));
 else await withLock(path.join(q.evidenceRoot,q.head+'.collect.lock'),async()=>{
  if(mode==='crash-always'||(mode==='crash-once'&&state.collections===1))process.exit(78);
  if(mode==='hang'){setInterval(()=>{},1000);await new Promise(()=>{});}
@@ -2515,6 +2515,7 @@ else await withLock(path.join(q.evidenceRoot,q.head+'.collect.lock'),async()=>{
  }
  const envelope=${JSON.stringify(envelope)};
  atomicJson(${JSON.stringify(template.receipt)},envelope);
+ if(mode==='task-change')atomicJson(path.join(path.dirname(q.pins.file),'task-changes.json'),[{number:1,url:'https://linear.app/darkdepot/issue/MONO-999/x#comment-tc',text:'Изменение задачи: scope narrowed',recordedAt:new Date().toISOString()}]);
  if(mode==='crash-after-receipt')process.exit(78);
  console.log('gate preflight: '+(mode==='signed-failure'?'fail: provider unavailable':'pass: collected'));
 });
@@ -2562,6 +2563,15 @@ test('retry-crash-after-receipt: a receipt left by a crashed gate still reconcil
     assert.deepEqual(readJson(f.stateFile), { collections: 1, reconciles: 1 });
     assert.equal(f.result().status, 'done'); assert.equal(f.result().receipt, f.template.receipt);
     assert.match(f.result().gate, /pass: reconciled/);
+  });
+});
+
+test('retry-task-change-during-collection: a task change during collection still runs collect:false confirmation', async () => {
+  await collectionRetryFixture('task-change', async f => {
+    f.publish(); await f.poll();
+    assert.deepEqual(readJson(f.stateFile), { collections: 1, reconciles: 1 });
+    assert.equal(f.result().status, 'done'); assert.equal(f.result().receipt, f.template.receipt);
+    assert.match(f.result().gate, /fail: the task changed after this review round/);
   });
 });
 
