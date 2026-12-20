@@ -6,7 +6,7 @@ import { workerTransport } from "../worker-transport.mjs";
 import { correlatedDeliveryReport } from "../delivery-state.mjs";
 
 function waitingWriter(entry, issue, attempt) {
-  if (entry.handshake !== "wait" || !entry.thread_id || !entry.procStart || !Number.isInteger(entry.pid) || entry.pid <= 0) return false;
+  if (entry.handshake !== "wait" || entry.startup?.status === "refused" || !entry.thread_id || !entry.procStart || !Number.isInteger(entry.pid) || entry.pid <= 0) return false;
   try { process.kill(entry.pid, 0); } catch (error) { if (error.code !== "EPERM") return false; }
   if (processStart(entry.pid) !== entry.procStart) return false;
   const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
@@ -38,6 +38,7 @@ export async function consumeAck({ root, issue, attempt, outcome, readback, stal
     const blocked = ack.status === "blocked" && ack.gates?.some(g => g.status === "blocked");
     if (outcome !== "rejected" && ((!passed && !blocked) || (outcome === "applied" && !passed) || (outcome === "blocked" && !blocked))) throw new Error("ack outcome mismatch");
     if (outcome === "applied" && !prior) {
+      if (entry.startup?.status === "refused") throw new Error("worker startup was refused; ack cannot be applied");
       const resumed = entry.thread_id && entry.pid && entry.last_resume?.pid === entry.pid && entry.last_resume.thread_id === entry.thread_id &&
         entry.last_resume.gateAckDigest === digest(ack) && Number.isFinite(Date.parse(entry.last_resume.registeredAt));
       if (entry.handshake === "wait" && !resumed) {

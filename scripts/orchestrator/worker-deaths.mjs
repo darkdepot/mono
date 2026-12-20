@@ -20,7 +20,7 @@ function parse(value) {
 }
 
 function toolData(content) {
-  return parse(typeof content === 'string' ? content : content?.find(block => block.type === 'text')?.text);
+  return parse(typeof content === 'string' ? content : Array.isArray(content) ? content.find(block => block?.type === 'text')?.text : content);
 }
 
 // Transport results are progress only after a matching read-back. Store
@@ -63,6 +63,27 @@ export function confirmedLinearWrites(log, issue) {
         const call = claudeCalls.get(result.tool_use_id);
         if (call && !result.is_error) observe(call.name, toolData(result.content));
         claudeCalls.delete(result.tool_use_id);
+      }
+    } else if (event?.event === 'step_update') {
+      const update = event.step_update, info = update?.tool_info;
+      if (update?.step_type === 'tool' && update.state === 'DONE' && !update.error && !info?.error && !info?.is_error && !info?.isError) {
+        const name = update.tool_name || info?.name || '';
+        let tool = null;
+        if (name === 'call_mcp_tool') {
+          const params = info?.parameters;
+          const server = params?.ServerName ?? params?.server_name;
+          const target = params?.ToolName ?? params?.tool_name;
+          if (typeof server === 'string' && server.toLowerCase() === 'linear' &&
+              typeof target === 'string' && /^(?:save_(?:issue|comment)|get_issue|list_comments)$/i.test(target)) {
+            tool = target;
+          }
+        } else if (/^(?:mcp__[^ ]*linear[^ ]*__|linear[._])(?:save_(?:issue|comment)|get_issue|list_comments)$/i.test(name)) {
+          tool = name;
+        }
+        if (tool) {
+          const data = toolData(info?.output ?? info?.result);
+          if (data && !data.isError && !data.is_error) observe(tool, data);
+        }
       }
     }
   }

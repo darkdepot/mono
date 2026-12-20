@@ -133,6 +133,7 @@ function scanConversationState(entry) {
   if (text === null) return null;
   let currentConversation = null;
   let initCount = 0;
+  let lastInit = null;
   const activeCommands = new Map();
   let lastResult = null;
   for (const line of text.split("\n")) {
@@ -142,6 +143,7 @@ function scanConversationState(entry) {
     if (event.event === "init" && typeof event.conversation_id === "string" && event.conversation_id) {
       currentConversation = event.conversation_id;
       initCount += 1;
+      lastInit = startIdentity(event);
       activeCommands.clear();
       lastResult = null;
       continue;
@@ -163,12 +165,17 @@ function scanConversationState(entry) {
       activeCommands.delete(key);
     }
   }
-  return { currentConversation, initCount, activeCommands, lastResult, startOffset };
+  return { currentConversation, initCount, lastInit, activeCommands, lastResult, startOffset };
 }
 
 function waitingCommand(entry, issue, attempt) {
+  if (entry?.startup?.status === "refused") return false;
   const state = scanConversationState(entry);
   if (!state || state.currentConversation !== entry.thread_id) return false;
+  if (entry.model_launch?.model_parameter) {
+    try { verifyIdentity(state.lastInit ?? {}, entry); }
+    catch { return false; }
+  }
   for (const command of state.activeCommands.values()) {
     const flag = name => [...command.matchAll(new RegExp(`--${name}\\s+["']?([A-Za-z0-9-]+)(?=[\\s"']|$)`, "g"))].map(match => match[1]);
     const issues = flag("issue"), attempts = flag("attempt");
