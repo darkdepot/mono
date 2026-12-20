@@ -5819,7 +5819,7 @@ function checkModelPolicy(base) {
 
 // Split only the long file. Companion commands run whole and have their own
 // state roots. Wait for every child before scratch cleanup, even on failure.
-async function runFixtureShards(cwd, file, count, flags, companions) {
+async function runFixtureShards(cwd, file, count, flags, companions, subset = null) {
   const run = promisify(execFile);
   const start = async (args, shard) => {
     const dir = fs.mkdtempSync(path.join(validationStateRoot, "fixture-"));
@@ -5835,15 +5835,16 @@ async function runFixtureShards(cwd, file, count, flags, companions) {
       throw new Error(`${file} ${shard}: invalid shard report`);
     return report;
   };
-  const parts = Array.from({ length: count }, (_, index) => start([...flags, file], `${index + 1}/${count}`));
+  const indices = subset ?? Array.from({ length: count }, (_, index) => index + 1);
+  const parts = indices.map((shardIndex) => start([...flags, file], `${shardIndex}/${count}`));
   const results = await Promise.allSettled([...parts, ...companions.map(args => start(args))]);
   for (const result of results) if (result.status === "rejected") throw result.reason;
-  const reports = results.slice(0, count).map(result => result.value);
+  const reports = results.slice(0, indices.length).map(result => result.value);
   const total = reports[0].total;
-  if (reports.some((report, index) => report.total !== total || report.kept !== Math.ceil((total - index) / count)) ||
-      reports.reduce((sum, report) => sum + report.kept, 0) !== total)
+  if (reports.some((report, index) => report.total !== total || report.kept !== Math.ceil((total - (indices[index] - 1)) / count)) ||
+      (!subset && reports.reduce((sum, report) => sum + report.kept, 0) !== total))
     throw new Error(`${file}: inconsistent fixture counts`);
-  console.log(`PASS ${file}: ${total} registrations across ${count} shards`);
+  console.log(`PASS ${file}: ${total} registrations across ${subset ? `shards ${subset.join(",")}/${count}` : `${count} shards`}`);
 }
 
 // The model consumers run on a clean copy of the pack, independently of the
@@ -5853,6 +5854,10 @@ async function validateModelConsumers(scratch, mode) {
   if (!mode) {
     runNode(["--test", "scripts/project-config.test.mjs", "scripts/gate.test.mjs"], { cwd: scratch });
     runNode(["--test", ...launch], { cwd: scratch });
+  } else if (mode === "gate-1") {
+    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], [], [1, 2]);
+  } else if (mode === "gate-2") {
+    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], [], [3, 4]);
   } else if (mode === "gate") {
     await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], []);
   } else if (mode === "rest") {
@@ -5878,7 +5883,7 @@ async function validateModelPolicyFixtures(mode = "all") {
     const script = path.join(scratch, "scripts/validate-workflow.mjs");
     fs.mkdirSync(path.join(scratch, '.agents'), { recursive: true });
     fs.copyFileSync(path.join(root, '.agents/mono-workflow.config.json'), path.join(scratch, '.agents/mono-workflow.config.json'));
-    if (mode === "consumers" || mode === "consumers-gate" || mode === "consumers-rest") {
+    if (["consumers", "consumers-gate", "consumers-gate-1", "consumers-gate-2", "consumers-rest"].includes(mode)) {
       await validateModelConsumers(scratch, mode === "consumers" ? "split" : mode.slice("consumers-".length));
       return;
     }
@@ -7972,9 +7977,10 @@ function validateRecordReadbackFixtures() {
 const SECTIONS = [
   ["read-budget", 1, () => { validateReadBudget(); validateReadBudgetFixtures(); }],
   // Fixtures assume a policy that already passes its own check.
-  ["model-policy", 22, async () => { const before = failures.length; failures.push(...checkModelPolicy(root)); if (failures.length === before) await validateModelPolicyFixtures("mutations"); }],
-  ["model-consumers-gate", 22, () => validateModelPolicyFixtures("consumers-gate")],
-  ["model-consumers-rest", 12, () => validateModelPolicyFixtures("consumers-rest")],
+  ["model-policy", 24, async () => { const before = failures.length; failures.push(...checkModelPolicy(root)); if (failures.length === before) await validateModelPolicyFixtures("mutations"); }],
+  ["model-consumers-gate-1", 20, () => validateModelPolicyFixtures("consumers-gate-1")],
+  ["model-consumers-gate-2", 20, () => validateModelPolicyFixtures("consumers-gate-2")],
+  ["model-consumers-rest", 16, () => validateModelPolicyFixtures("consumers-rest")],
   ["plugin", 1, () => failures.push(...checkPlugin(root))],
   ["plugin-agents", 1, validatePluginAgents],
   ["stage-delegation", 1, validateStageDelegation],
@@ -7987,7 +7993,7 @@ const SECTIONS = [
   ["machine-shapes", 1, validateMachineShapes],
   // Partial modes above intentionally do not load the scenario corpus.
   ["scenario-catalog", 1, () => { try { loadCatalog(path.join(root, "evals/scenarios/index.json")); } catch (error) { failures.push(error.message); } }],
-  ["record-readback", 2, validateRecordReadbackFixtures],
+  ["record-readback", 1, validateRecordReadbackFixtures],
   ["skills", 1, validateSkills],
   ["read-first-tier", 1, validateReadFirstTierContract],
   ["project-update", 1, validateProjectUpdateSurface],
@@ -7995,8 +8001,8 @@ const SECTIONS = [
   ["artifact-parity", 1, validateArtifactContractParity],
   ["repair-routing", 1, validateRepairAndRoutingContract],
   ["landing-behavior", 26, validateLandingBehavior],
-  ["project-config-behavior", 2, validateProjectConfigBehavior],
-  ["issue-only-lane", 14, validateIssueOnlyLaneBehavior],
+  ["project-config-behavior", 1, validateProjectConfigBehavior],
+  ["issue-only-lane", 12, validateIssueOnlyLaneBehavior],
   ["issue-owner", 4, validateIssueOwnerFixtures],
   ["issue-decision", 1, validateIssueDecisionSteps],
   ["issue-recovery", 5, validateIssueRecoveryStates],
@@ -8009,8 +8015,8 @@ const SECTIONS = [
   ["registry-gate", 1, validateRegistryGateContract],
   ["cost-template", 1, validateCostTemplateFields],
   ["wave-cost", 1, validateWaveCostBehavior],
-  ["ae6", 30, () => validateAe6Fixtures("source")],
-  ["ae6-reworded", 30, () => validateAe6Fixtures("reworded")],
+  ["ae6", 28, () => validateAe6Fixtures("source")],
+  ["ae6-reworded", 28, () => validateAe6Fixtures("reworded")],
   ["status-template", 1, validateStatusTemplateFields],
 ];
 const sectionTimings = {};

@@ -100,7 +100,7 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
   assert.deepEqual(claude.map(unit => unit.shard).sort(), ["1/4", "2/4", "3/4", "4/4"]);
   assert.ok(claude.every(unit => unit.files === 3));
   assert.ok(ci.units.every(unit => Number.isFinite(unit.weight) && unit.weight > 0));
-  const busy = ["agent-launch-2", "agent-launch-4", "delivery-runtime-2", "delivery-runtime-3", "validate-workflow-1", "validate-workflow-2"];
+  const busy = ["orchestrator-commands-4", "agent-launch-3", "orchestrator-commands-9", "delivery-runtime-2", "delivery-runtime-3", "validate-workflow-1", "validate-workflow-2"];
   for (const machines of [12, 16, 20]) {
     const split = splits.get(machines);
     const heavy = split.units.filter(unit => busy.includes(unit.id));
@@ -114,7 +114,7 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
     }
   }
   for (const [step, count, files] of [["agent-launch", 25, 2], ["orchestrator-commands", 10, 1], ["delivery-runtime", 8, 21], ["code-review", 7, 9],
-    ["skills", 5, 11], ["idea-gates", 3, 8], ["watcher-launch", 5, 4], ["wall-codex", 9, 1], ["pack-install", 25, 1], ["sim-seats", 3, 1], ["qa-gpt-launch", 4, 1], ["validate-workflow", 9, 1]]) {
+    ["skills", 5, 11], ["idea-gates", 3, 8], ["watcher-launch", 5, 4], ["wall-codex", 9, 1], ["pack-install", 25, 1], ["sim-seats", 3, 1], ["qa-gpt-launch", 4, 1], ["validate-workflow", 10, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`).sort());
     assert.ok(group.every(unit => unit.files === files));

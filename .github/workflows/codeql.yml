@@ -62,7 +62,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PUSH_BEFORE: ${{ github.event.before }}
-          DRY_RUN: ${{ inputs.dry_run || false }}
+          DRY_RUN: "true"
         shell: bash
         run: |
           node - <<'EOF'
