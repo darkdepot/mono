@@ -2388,3 +2388,50 @@ test('Mono release stays open when Plugin Updates only reports verified plugin v
   assert.equal(result.open, true);
   assert.equal(f.savedRun().closedAt, undefined);
 });
+
+test('PR 591 regression 2: Deploy refuses unresolved urgent Greptile P1 thread posted before publishedAt (and after)', async t => {
+  const f = fixture(t);
+  const certificate = `${cert(H)}\nБот: молчал`;
+  manage(f, 1, { certificate, publishedAt: isoLate(1_000) });
+  // Greptile posts a P1 inline thread between Ship's last read and publishedAt (at <= boundary).
+  const p1Body = '<a href=""><img alt="P1" src="https://greptile-static-assets.s3.amazonaws.com/badges/p1.svg"></a> **Data corruption on retry**';
+  const p1Before = { id: 9001, node_id: 'PRRC_greptile_p1_race', user: { login: 'greptile-apps[bot]', type: 'Bot' },
+    body: p1Body, created_at: isoLate(500), updated_at: isoLate(500), commit_id: H };
+  f.mutate(s => {
+    s.reviewComments = [p1Before];
+    s.threads = [{ id: 'PRRT_greptile_p1_race', isResolved: false, comments: [
+      { id: p1Before.node_id, author: { login: 'greptile-apps' }, body: p1Body, publishedAt: p1Before.created_at },
+    ] }];
+  });
+  await assert.rejects(f.call('merge', { workerAttempt: 1, certificate }), /unresolved urgent bot review thread/);
+  assert.equal(merges(f), 0, 'Deploy must never merge past an unresolved urgent Greptile P1 posted before publishedAt');
+
+  // Same check when the P1 arrives after publishedAt (at > boundary): still refuses.
+  f.mutate(s => {
+    s.reviewComments[0].created_at = s.reviewComments[0].updated_at = isoLate(2_000);
+    s.threads[0].comments[0].publishedAt = isoLate(2_000);
+  });
+  await assert.rejects(f.call('merge', { workerAttempt: 1, certificate }), new RegExp(`new remarks after Ship: ${p1Before.node_id}`));
+  assert.equal(merges(f), 0);
+
+  // Back to pre-boundary timestamp: non-urgent P2 does not falsely block, while resolving P1 allows merge.
+  f.mutate(s => {
+    s.reviewComments[0].created_at = s.reviewComments[0].updated_at = isoLate(500);
+    s.threads[0].comments[0].publishedAt = isoLate(500);
+    s.threads[0].isResolved = true;
+  });
+  await f.call('merge', { workerAttempt: 1, certificate });
+  assert.equal(merges(f), 1);
+
+  // Manual Deploy path with Бот: молчал also refuses an unresolved P1 bot thread posted at <= boundary.
+  const m = fixture(t, [{ kind: 'pack' }]);
+  m.request.certificate += '\nБот: молчал';
+  m.mutate(s => {
+    s.threads = [{ id: 'early-p1', isResolved: false, comments: [
+      { id: 'bot-early-p1', author: { login: 'greptile-apps[bot]' }, body: 'P1: early urgent finding', publishedAt: new Date(T - 5000).toISOString() },
+    ] }];
+    s.reviewComments = [{ node_id: 'bot-early-p1', user: { login: 'greptile-apps[bot]', type: 'Bot' }, body: 'P1: early urgent finding', created_at: new Date(T - 5000).toISOString() }];
+  });
+  await assert.rejects(m.call('merge'), /unresolved review thread/);
+  assert.equal(m.read().merged, false);
+});
