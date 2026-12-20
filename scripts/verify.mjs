@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { hostKind } from "./workbench-host.mjs";
 import { verificationEnvironment } from "./runtime.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -79,6 +80,14 @@ function parseArgs(argv) {
 }
 
 const options = parseArgs(process.argv.slice(2));
+if (!options.list && !options.collect) {
+  try {
+    if (hostKind("verify") === "workbench") throw new Error("Полная проверка недоступна из чата Workbench");
+  } catch (error) {
+    console.error(`${error.message} — запустите в терминале вне Workbench`);
+    process.exit(1);
+  }
+}
 const verificationEnv = verificationEnvironment();
 
 // In CI (GITHUB_BASE_REF set, base ref fetched) the working tree is clean, so a

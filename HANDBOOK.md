@@ -153,6 +153,12 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 затронутый запуск и подсказывает, что проверить. После установки откройте
 новый чат. Desktop и терминал используют прежний способ запуска.
 
+В Workbench этап и его разведчик Linear ждут ответа ToolSearch до первого чтения.
+До создания проекта в Idea они загружают get_team, для существующего проекта — get_project.
+Если этап нарушил порядок, результат отклоняется. После сжатия чата тестировщик
+может опубликовать отчёт, когда восстановлены все обязательные инструменты.
+Роли с помощниками также ждут совпадающего списка ролей.
+
 Одну команду Linear можно подключить к нескольким репозиториям. В этом случае
 укажите в [реестре](references/install.md#register-products-outside-chats)
 `targets` каждого продукта с UUID проектов, самостоятельных задач и инициатив.
@@ -517,7 +523,10 @@ Research, Discovery, Design и Tech Evaluation сначала находят и�
 заводят свою задачу с меткой `Этап` (`Research: <проект>`, `Discovery: <проект>`
 и так далее). У Idea и Handoff задачи этапа нет. Записи о ходе работы — в
 комментариях задачи, результат — в документе проекта; задачи этапов не входят
-в набор задач реализации.
+в набор задач реализации. Статус задаётся точным именем из списка команды.
+В итоге Research сохраняет регистр названия колонки из задания. Discovery
+оставляет владельцу выбор, который тот явно оставил открытым в утверждённой
+идее или описании проекта. Правило «Решил сам» приведено в [Discovery](skills/discovery/SKILL.md).
 Правила повторного входа, роли и единое определение задач реализации — в
 [«Задачах этапов»](references/lifecycle.md#задачи-этапов), форма поручения —
 [в шаблоне](templates/stage-task.md). Каждый этап отвечает только за свою задачу.
@@ -2775,6 +2784,15 @@ In Workbench both forms of QA report require a successful SubagentHandback
 receipt before publication. A pause needs a separate continuation.
 
 ## Validation
+
+Run full verification and Claude scenario suites from a terminal outside Workbench.
+The host check runs before any checks or scenarios. A Codex-only suite may run
+inside Workbench. For Codex Design use a separate test home with memory at
+`<home>/.mono-agent-workflow/design/<product>/memory.md`. Design and subsequent
+record checks in the chain use this home. For a mixed suite set separate
+`designMemoryFile.claude` and `designMemoryFile.codex` paths. Claude keeps its
+existing home. A standalone Codex Design record check requires the same
+`designHome` as the run. Only Design gets the archive write grant.
 
 `node --test scripts/workbench*.test.mjs scripts/agent-launch.test.mjs`
 checks the Workbench definitions, private probe permissions, Agent and Task

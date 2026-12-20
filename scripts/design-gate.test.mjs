@@ -53,17 +53,17 @@ test('design binds the approval to PNGs and compositions and detects changed JSO
   assert.equal(check('design', 'pass').directory, version);
   const composition = path.join(version, '01-settings-default.json');
   fs.writeFileSync(composition, fs.readFileSync(composition, 'utf8').replace('Save changes', 'Save'));
-  check('design', 'stale-images');
+  assert.equal(check('design', 'stale-images').detail, 'архив изменился');
 }));
 
 test('design rejects a correctly hashed folder with a missing composition', () => fixture(({ product, dump, check }) => {
   compositionFixture(path.join(product, 'approved', project), dump, { compositions: ['01-settings-default.png'] });
-  check('design', 'stale-images');
+  assert.equal(check('design', 'stale-images').detail, 'архив изменился');
 }));
 
 test('design rejects paired files whose names omit the state', () => fixture(({ product, dump, check }) => {
   compositionFixture(path.join(product, 'approved', project), dump, { pngs: ['01-settings.png'] });
-  check('design', 'stale-images');
+  assert.equal(check('design', 'stale-images').detail, 'архив изменился');
 }));
 
 // MONO-531: the Figma canvas is the probe's link shape (design URL, file name, `node-id` with a dash); synthetic key.
@@ -118,13 +118,18 @@ for (const action of ['change', 'remove', 'extra']) test(`design detects ${actio
   check('design','stale-images');
 }));
 
+test('a missing Design archive is distinct from an incomplete one', () => fixture(({ product, check }) => {
+  fs.renameSync(path.join(product, 'approved'), path.join(product, 'archive'));
+  assert.equal(check('design', 'stale-images').detail, 'архива нет');
+}));
+
 test('design resolves slug collisions by repository identity', () => fixture(({ product, repo, check }) => {
   fs.renameSync(product,product+'-2');
   fs.mkdirSync(product);
   fs.writeFileSync(path.join(product,'memory.md'),'Репозиторий: /another/repo\n');
   check('design','pass');
   fs.writeFileSync(path.join(product+'-2','memory.md'),`Репозиторий: ${repo}/other\n`);
-  check('design','stale-images');
+  assert.equal(check('design','stale-images').detail, 'архива нет');
 }));
 
 test('tech requires the latest design record id, including omitted field as none', () => fixture(({ change, check }) => {

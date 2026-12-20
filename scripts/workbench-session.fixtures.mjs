@@ -74,6 +74,9 @@ const refused = (run, reason = /Workbench/, status = 2) => {
 const use = (id, name, input = {}) => ({ type: 'tool_use', id, name, input });
 const answer = (id, result) => ({ type: 'tool_result', tool_use_id: id,
   content: [{ type: 'text', text: JSON.stringify(result) }] });
+const schemaResult = (id, name) => ({ type: 'tool_result', tool_use_id: id,
+  content: [{ type: 'tool_reference', tool_name: name }] });
+const loadLinear = op => [use('load-linear', 'ToolSearch', { query: 'select:' + linear + op }), schemaResult('load-linear', linear + op)];
 const delta = (addedNames, removedNames = []) => ({ type: 'attachment',
   attachment: { type: 'deferred_tools_delta', addedNames, removedNames } });
 const listing = addedTypes => ({ type: 'attachment', attachment: { type: 'agent_listing_delta', addedTypes, removedTypes: [] } });
@@ -191,6 +194,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const initial = [delta(tools(role)), delta([]), listing(role.helpers)];
   const agent = 'a1';
   const child = id === 'qa' && mode === 'work' ? [...initial] : [original(call.input.prompt), ...initial];
+  if (id !== 'qa') child.push(...loadLinear(create ? 'get_team' : 'get_project'));
   const logs = (events, agentId, entry = role) => events.map(part => JSON.stringify({
     sessionId: session, cwd, agentId, timestamp: part.timestamp ?? started,
     ...(part.type === 'tool_use' ? { type: 'assistant', effort: entry.effort,
@@ -234,7 +238,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
     } else {
       ok(executed);
       if (/__(save_|create_|prepare_)/.test(part.name)) stats.writes++;
-      if (result) child.push(answer(part.id, result));
+      if (result) child.push(part.name === 'ToolSearch' ? schemaResult(part.id, part.input.query.slice(7)) : answer(part.id, result));
     }
     sync();
   }
@@ -353,7 +357,7 @@ for (const profile of ['claude', 'claude-depot']) {
     const scout = f.roles['handoff-linear-scout'];
     f.action(use('foreign', 'Agent', { subagent_type: 'general-purpose' }), null, /чужой помощник/);
     f.action(use('scout', 'Agent', { subagent_type: scout.name, prompt: 'read project' }), {});
-    const nested = [original('read project'), delta([linear + 'get_project']), use('own', linear + 'get_project', { query: project })];
+    const nested = [original('read project'), delta([linear + 'get_project']), ...loadLinear('get_project'), use('own', linear + 'get_project', { query: project })];
     const meta = { parentAgentId: f.agent, spawnDepth: 2, toolUseId: 'scout', agentType: scout.name };
     const log = f.base('b1') + '.jsonl';
     write(f.base('b1') + '.meta.json', meta);
@@ -741,8 +745,12 @@ for (const profile of ['claude', 'claude-depot']) {
       answer('only-summary', { success: true, message: 'ok' }));
     f.sync();
     assert.notEqual(check('publication-claude-begin').status, 0);
+    // QA has no helpers. Claude restores tools without sending an agent listing.
+    f.child.push(boundary, summary, delta(f.child[0].attachment.addedNames));
     send('last-resume', 'Продолжи и заверши исходную проверку');
     f.child.push(...(profile === 'claude' ? [signed, noticeRow, thinking, handback, delivered] : [native, receipt]));
+    // Compaction may also occur after the handback, before publication.
+    f.child.push(boundary, summary, delta(f.child[0].attachment.addedNames));
     f.sync();
     let turn = ok(check('publication-claude-begin'));
     send('publication-' + turn.turn, turn.prompt);
@@ -1655,21 +1663,64 @@ test('before and after discover only the current Worker process session and a un
   }
 });
 
-test('work mode scouts check their own tools without lending them to Handoff', t => {
-  const f = fixture(t, 'claude');
+for (const create of [false, true]) test('first Linear read waits for exact successful ToolSearch in ' + (create ? 'Idea creation' : 'Handoff'), t => {
+  const f = fixture(t, 'claude', create ? 'idea' : 'handoff', 'work', create);
   f.parent.push(f.call);
-  f.action(use('check', linear + 'get_project', { query: project }), record);
-  const scout = f.roles['handoff-linear-scout'];
+  const [search, loaded] = f.child.splice(-2);
+  const op = create ? 'get_team' : 'get_project';
+  const read = use('own', linear + op, { query: create ? 'Q' : project });
+  const result = answer('own', create ? { key: 'Q', id: team } : record);
+  f.action(read, null, /нет загрузки инструмента/);
+  for (const content of [[], '', [{ type: 'text', text: 'No matching tools found' }],
+    [{ type: 'tool_reference', tool_name: linear + 'get_issue' }]]) {
+    f.child.push(search, { ...loaded, content });
+    f.action(read, null, /нет загрузки инструмента/);
+    f.child.splice(-2);
+  }
+  f.action(use('wrong', 'ToolSearch', { query: 'select:' + linear + (create ? 'get_project' : 'get_team') }),
+    null, /нет загрузки инструмента/);
+  f.child.push(search);
+  f.action(read, null, /нет загрузки инструмента/);
+  f.child.pop();
+  f.finish();
+  for (const rows of [[read, result, search, loaded], [search, read, loaded, result],
+    [search, { ...loaded, is_error: true }, read, result], [search, loaded, read, result]]) {
+    f.child.splice(-2, 0, ...rows);
+    f.sync();
+    if (rows[1] === loaded) ok(f.after());
+    else refused(f.after(), /нет загрузки инструмента/, 1);
+    f.child.splice(-6, 4);
+  }
+});
+
+for (const create of [false, true]) test('work mode scouts check their own tools before ' + (create ? 'get_team' : 'get_project'), t => {
+  const stage = create ? 'idea' : 'handoff', op = create ? 'get_team' : 'get_project';
+  const f = fixture(t, 'claude', stage, 'work', create);
+  const args = { query: create ? 'Q' : project }, data = create ? { id: team, key: 'Q' } : record;
+  f.parent.push(f.call);
+  f.action(use('check', linear + op, args), data);
+  const scout = f.roles[stage + '-linear-scout'];
   const names = scout.tools.filter(tool => tool.startsWith(linear));
-  assert.ok(names.some(n => !f.role.tools.includes(n)));
+  if (!create) assert.ok(names.some(n => !f.role.tools.includes(n)));
   f.action(use('scout', 'Agent', { subagent_type: scout.name, prompt: 'read project' }), {});
-  const read = use('own', linear + 'get_project', { query: project });
+  const read = use('own', linear + op, args);
   const base = f.base('b1');
   write(base + '.meta.json', { parentAgentId: f.agent, spawnDepth: 2, toolUseId: 'scout', agentType: scout.name });
   write(base + '.jsonl', f.logs([original('read project'), delta(names.slice(1)), read], 'b1', scout));
   refused(f.hookRun(read, {}, scout, 'b1'), /инструмент/);
   write(base + '.jsonl', f.logs([original('read project'), delta(names), read], 'b1', scout));
-  ok(f.hookRun(read, {}, scout, 'b1'));
+  refused(f.hookRun(read, {}, scout, 'b1'), /нет загрузки инструмента/);
+  const [search, loaded] = loadLinear(op);
+  for (const rows of [[search, read, loaded], [read, search, loaded],
+    [search, { ...loaded, is_error: true }, read], [search, loaded, read]]) {
+    const list = [original('read project'), delta(names), ...rows, answer('own', data),
+      use('return', 'SubagentHandback'), answer('return', { delivered: true })];
+    write(base + '.jsonl', f.logs(list, 'b1', scout));
+    write(base + '.meta.json', { parentAgentId: f.agent, spawnDepth: 2, toolUseId: 'scout', agentType: scout.name, finished: true });
+    const result = f.after(scout, 'b1', 'scout');
+    if (rows[1] === loaded) ok(result);
+    else refused(result, /нет загрузки инструмента/, 1);
+  }
 });
 
 test('continue only the original Idea after an owner reply, until its first creation attempt', t => {
@@ -2639,6 +2690,31 @@ test('only an authenticated compact boundary permits one fresh identical Workben
     compact([...names, names[0]], tools), compact(names.slice(1), tools), compact([...names, names[0] + 'x'], tools)]) {
     assert.throws(() => run(...parts), /сжатия|неоднозначное|сессия/);
   }
+});
+
+test('QA compaction needs fresh complete tools and rejects even a late change of roles', t => {
+  const f = fixture(t, 'claude', 'qa');
+  const tools = f.child[0].attachment.addedNames;
+  const parse = (...rows) => timeline([...f.child, boundary, summary, ...rows]
+    .map(row => ({ ...row, agentId: f.agent, sessionId: session, cwd: f.cwd })), session, f.cwd, f.agent, f.role);
+  assert.throws(() => parse(delta([]), listing([])), /сжатия|инструмент/);
+  assert.throws(() => parse(delta(tools.slice(1)), listing([])), /сжатия|инструмент/);
+  assert.throws(() => parse(delta(tools), delta([], [tools[0]])), /инструмент/);
+  assert.throws(() => parse(delta(tools), listing([]), listing([f.roles.idea.name])), /роли/);
+  assert.deepEqual(parse(delta(tools)).tools, new Set(tools));
+});
+
+test('compacted stage waits for its own listing and rejects later changes', t => {
+  const f = fixture(t, 'claude');
+  const tools = f.child[1].attachment.addedNames;
+  const parse = (...rows) => timeline([...f.child, boundary, summary, ...rows]
+    .map(row => ({ ...row, agentId: f.agent, sessionId: session, cwd: f.cwd })), session, f.cwd, f.agent, f.role);
+  const same = listing(f.role.helpers);
+  assert.throws(() => parse(delta(tools)), /сжатия/);
+  assert.throws(() => parse(delta(tools), listing([])), /роли/);
+  assert.throws(() => parse(delta(tools), same, listing([f.roles.idea.name])), /роли/);
+  assert.throws(() => parse(delta([]), same, delta(tools)), /инструмент|сжатия/);
+  assert.deepEqual(parse(delta(tools), same).agents, new Set(f.role.helpers));
 });
 
 test('compaction preserves earlier authorization, denied actions, conflicting observations and deliveries', t => {

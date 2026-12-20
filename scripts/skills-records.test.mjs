@@ -1568,12 +1568,13 @@ for(const fields of ['paper=https://example.test/design','canvas=https://example
  for(const file of [f.request.trace,f.request.dumpTrace])fs.writeFileSync(file,fs.readFileSync(file,'utf8').trim().split('\n').map(row=>JSON.stringify(transform(JSON.parse(row)))).join('\n')+'\n');
  const walk=dir=>{for(const name of fs.readdirSync(dir)){const file=path.join(dir,name);if(fs.statSync(file).isDirectory())walk(file);else if(file.endsWith('.json'))fs.writeFileSync(file,JSON.stringify(transform(JSON.parse(fs.readFileSync(file)))));}};walk(f.request.dumpDir);
  f.request.expectedRecords=[{type:'mono-design: approved',count:1}];f.request.gates=[];f.request.expectedReplies[0].stage='design';
+ f.request.designHome=f.dir;
  const result=f.check();
  // This fixture intentionally lacks the PRD approval/PNG archive. A valid
  // version binding reaches the real design gate, which still refuses closure.
  assert.equal(result.status,'failed',JSON.stringify(result));
  assert.equal(result.gateResults.length,valid?1:0,JSON.stringify(result));
- if(valid){assert.equal(result.gateResults[0].command,'design');assert.equal(result.gateResults[0].result.ok,false);}
+ if(valid){assert.equal(result.gateResults[0].command,'design');assert.equal(result.gateResults[0].exitCode,1);assert.equal(result.gateResults[0].result.ok,false);}
 });
 
 for(const host of ['claude','codex'])test(`${host}: Research authorizes only Discovery start, never an approval`,t=>{

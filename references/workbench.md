@@ -66,6 +66,8 @@ project and inspect the roles themselves.
 Use separate calls for a successful handback and an intentional refusal.
 
 Before project creation, only Idea can take `target='{"create":true}'`.
+Idea and its Linear scout must each wait for their own successful
+`ToolSearch({"query":"select:mcp__linear__get_team"})` before reading the team.
 Each caller first reads `get_team` by the registered key, for example
 `get_team({"query":"Q"})`. The parent command finds the get_team call id.
 The response lacks a workspace field. Require both the exact key and team
@@ -136,7 +138,10 @@ A continuation carrying an order must repeat that same assignment.
 Only the approved initiative addition for Idea above can change it. Include the
 returned `order` line verbatim once in the Agent prompt. No model, effort or
 permission overrides. Every Linear role does its **own** exact read before
-work. Wait for the exact ToolSearch select response, then call get_project.
+work. In the stage and Linear scout prompts require a successful
+`ToolSearch({"query":"select:mcp__linear__get_project"})` before get_project,
+even when visible. A late load cannot repair an earlier read. Reject the
+result, return «нет загрузки инструмента» and do not relaunch the helper.
 Wait again and compare `uuid`, the short `id`, the workspace in `url` and
 `teams[].id` with the assignment before any other action, even reading the
 task file. Keep these calls sequential. Before creation use get_team as above.

@@ -376,7 +376,7 @@ function child(ctx, agent, name, depth) {
   const id = roleFor(ctx.bundle, name);
   const { role, file } = uniqueDefinition(ctx, name);
   const rows = journal(base + '.jsonl');
-  const log = timeline(rows, ctx.session, ctx.cwd, agent);
+  const log = timeline(rows, ctx.session, ctx.cwd, agent, role);
   return { id, agent, log, meta, role, file, path: base + '.jsonl' };
 }
 
@@ -554,10 +554,14 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   const { log, role } = entry;
   const current = input && exactCall(log, input.tool_use_id, input);
   const { target, call, parent, observations } = linked(ctx, entry, expected);
-  const verified = proof(ctx, entry);
+  // A scout's generic tool-error verdict would hide the failed Linear load.
+  // Replay its ordered calls first, still requiring model proof before use.
+  const linearScout = id.endsWith('-linear-scout');
+  const verified = linearScout ? null : proof(ctx, entry);
   const events = current ? [...current.prior, current.call] : log.events;
   const qa = id === 'qa' && ctx.bundle.mode === 'work' && checkQa(ctx, entry, call, current, launch, publication);
   replay(events, { id, role, bundle: ctx.bundle, target, ...observations, complete: !current, reconcile, ...qa });
+  const evidence = verified ?? proof(ctx, entry);
   if (ctx.bundle.mode === 'probe') {
     need(events.every(e => !['Glob', 'Grep'].includes(e.name) && (e.name !== 'Read' || e.input.file_path === entry.file)),
       'можно прочитать только своё определение');
@@ -578,7 +582,8 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   }
   if (current && ['Agent', 'Task'].includes(current.call.name)) uniqueDefinition(ctx, current.call.input.subagent_type);
   if (ctx.bundle.mode === 'work') closedInstall();
-  return { ...verified, path: entry.path, call: entry.meta.toolUseId, target };
+  return { ...evidence, path: entry.path, call: entry.meta.toolUseId, target,
+    ...(launch && log.summaries.length ? { summaries: log.summaries } : {}) };
 }
 
 export async function guard(name, input, pointer) {

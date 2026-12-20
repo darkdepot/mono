@@ -102,6 +102,8 @@ for (const [profile, connectors] of profileCases) test(profile + ' pins model, e
     if (id.endsWith('-web-scout'))
       assert.ok(body.includes('select:mcp__' + connectors.exa + '__web_search_exa,mcp__' + connectors.exa + '__web_fetch_exa'));
     if (id.endsWith('-code-scout')) assert.doesNotMatch(body, /mcp__mono_code_scout__|git log|gh pr/);
+    if (['idea', 'idea-linear-scout'].includes(id))
+      assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__get_team"})'));
     if (id === 'handoff') assert.match(body, /mono:review handoff/);
     if (id === 'qa') {
       assert.match(body, /launch\.issue/);

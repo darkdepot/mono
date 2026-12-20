@@ -985,12 +985,12 @@ function checkInitiativeDump(root) {
   } catch { return { ok: false, code: 'bad-record', initiativeId }; }
 }
 
-function designProductDirectory(config, repository) {
+export function designProductDirectory(config, repository, designRoot = DESIGN_HOME) {
   if (typeof config.projectName !== 'string' || !config.projectName.trim() || !repository) fail('bad-record');
   const slug = config.projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   if (!slug) fail('bad-record');
   for (let n = 1; ; n++) {
-    const directory = path.join(DESIGN_HOME, slug + (n === 1 ? '' : `-${n}`));
+    const directory = path.join(designRoot, slug + (n === 1 ? '' : `-${n}`));
     const memory = path.join(directory, 'memory.md');
     if (!fs.existsSync(memory)) return directory;
     const first = fs.readFileSync(memory, 'utf8').split(/\r?\n/)[0];
@@ -1014,10 +1014,18 @@ function checkDesignDump(root, config, repository) {
     const directory = path.join(designProductDirectory(config, repository), 'approved', projectId, d.images.slice(0, 12));
     let images;
     try {
+      // The files themselves are checked by designArtifactNames. Reject linked
+      // directories too, including approved/<project> and its version.
+      for (let entry = directory; entry !== path.dirname(path.dirname(DESIGN_HOME)); entry = path.dirname(entry)) {
+        if (fs.lstatSync(entry).isSymbolicLink()) fail('stale-images');
+      }
       images = designArtifactFingerprint(directory, designArtifactNames(directory));
-    } catch { return { ok: false, code: 'stale-images', projectId, recordId: design.comment.id }; }
+    } catch {
+      const detail = fs.existsSync(directory) ? 'архив изменился' : 'архива нет';
+      return { ok: false, code: 'stale-images', detail, projectId, recordId: design.comment.id };
+    }
     const code = images === d.images ? 'pass' : 'stale-images';
-    return { ok: code === 'pass', code, projectId, recordId: design.comment.id, directory, tool: d.tool };
+    return { ok: code === 'pass', code, ...(code === 'pass' ? {} : { detail: 'архив изменился' }), projectId, recordId: design.comment.id, directory, tool: d.tool };
   } catch { return { ok: false, code: 'bad-record', projectId, stage: 'mono:design' }; }
 }
 
@@ -1040,7 +1048,7 @@ function approvalMain(command, argv) {
     'stale-brief': 'описание инициативы изменилось; нужен новый показ и согласие владельца',
     'stale-decision': 'решение инициативы изменилось; нужен новый показ и согласие владельца',
     'stale-prd': 'PRD изменился; нужна новая запись этапа', 'stale-spec': 'тело Tech Spec изменилось; нужен Tech Evaluation',
-    'stale-images': 'картинки или файлы состава изменились либо отсутствуют; нужен Design', 'stale-design': 'запись дизайна сменилась; нужен Tech Evaluation',
+    'stale-images': result.detail + '. Нужен Design', 'stale-design': 'запись дизайна сменилась; нужен Tech Evaluation',
     'bad-record': 'запись или ответы Linear неполны либо повреждены' };
   console.log(result.ok ? 'Готово' : `Стоп: ${reasons[result.code]}${result.stage ? '; ' + result.stage : ''}`);
   console.log(JSON.stringify(result));

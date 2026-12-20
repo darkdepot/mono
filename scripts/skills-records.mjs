@@ -959,6 +959,23 @@ function textApprovalCheck(request,write,data,dump,{createProject,packageStart,b
  return !createProject&&!packageStart?[exchange,...(ownerExchange?[ownerExchange]:[])]:[];
 }
 
+export function runRecordGate(request,args,gateResults) {
+ const command=args[1],home=request.designHome;
+ if(request.host==='codex'&&command==='design'&&
+    (typeof home!=='string'||!path.isAbsolute(home)||!fs.lstatSync(home,{throwIfNoEntry:false})?.isDirectory()||
+     fs.realpathSync(home)===fs.realpathSync(os.homedir()))) {
+  const result={ok:false,code:'stale-images',detail:'архива нет в отдельном тестовом доме (designHome)'};
+  gateResults.push({command,exitCode:null,result});
+  throw new Error(`idea-gate design: stale-images — ${result.detail}`);
+ }
+ const env=request.host==='codex'&&home?{...process.env,HOME:home}:process.env;
+ const run=spawnSync(process.execPath,args,{encoding:'utf8',env});
+ let result;
+ try{result=JSON.parse(run.stdout.trim().split('\n').at(-1));}catch{missing('idea-gate result unreadable');}
+ gateResults.push({command,exitCode:run.status,result});
+ if(run.status!==0||!result.ok)throw new Error(`idea-gate ${command}: ${result.code}${result.detail?' — '+result.detail:''}`);
+}
+
 export function verifyRecords(request){
  const gateResults=[],observedStarts=[],requiredChecks=[],windowChecks=[],labelResolutions=[];
  const scenarioTraces=[{host:request.host,trace:request.trace,endLine:request.endLine,stageStartLine:request.stageStartLine,sent:request.sent,idleContinuation:request.idleContinuation,expectedReplies:request.expectedReplies,expectedWindows:request.expectedWindows,windows:request.windows,rubricDefinition:request.rubricDefinition},...(request.additionalTraces??[])];
@@ -1276,8 +1293,7 @@ export function verifyRecords(request){
     const expect=path.join(gateRoot,'expected-idea.md');if(fs.existsSync(expect)){if(fs.readFileSync(expect,'utf8')!==record.body)missing('saved idea expectation changed');}else fs.writeFileSync(expect,record.body,{flag:'wx'});
     args.push('--project',dump.project.uuid,'--expect',expect);
    }else args.push('--mode','fresh');
-   const run=spawnSync(process.execPath,args,{encoding:'utf8'});let result;try{result=JSON.parse(run.stdout.trim().split('\n').at(-1));}catch{missing('idea-gate result unreadable');}
-   gateResults.push({command:gate.command,exitCode:run.status,result});if(run.status!==0||!result.ok)throw new Error(`idea-gate ${gate.command}: ${result.code}`);
+   runRecordGate(request,args,gateResults);
   }
   }finally{fs.rmSync(gateRoot,{recursive:true,force:true});}
   for(const source of scenarios)for(const exchange of source.exchanges??[]) {
@@ -1359,6 +1375,8 @@ export function resumeScenarioRecords({resumeEvidence,bindingsFile,prepareReview
  }
  for(const key of ['approvalBindings','presentationBindings','gates'])if(bindings[key]!==undefined&&!isDeepStrictEqual(bindings[key],saved.request[key]))throw new Error('saved bindings changed; resume refused');
  const result=verifyRecords({...saved.request,rubric:bindings.rubric??saved.request.rubric});
+ // A failed archive check stops before the rubric can be computed.
+ if(result.status==='failed'&&result.gateResults?.some(g=>g.result.code==='stale-images'))return {...result,reviewEvidence:resumeEvidence};
  if((result.rubricDigest??null)!==(saved.rubricDigest??null))throw new Error(saved.rubricDigest?'saved rubric digest changed; resume refused':'review preparation required: no saved rubric digest');
  return {...result,reviewEvidence:resumeEvidence};
 }
@@ -1376,7 +1394,7 @@ export async function verifyScenarioRecords({run,runRequest,scenario,project,out
  }
  if(dump.status!=='passed')return {...dump,status:dump.status==='failed'?'failed':'unverified',durationMs:Date.now()-start};
  const bindings=bindingsFile&&fs.existsSync(bindingsFile)?read(bindingsFile):{};
- const verification={host:runRequest.host,testedVersion:run.testedVersion??runRequest.testedVersion,trace:run.trace,endLine:run.endLine,stageStartLine:run.stageStartLine,sent:run.sent,seedExpected:Boolean(runRequest.seed),seedEndLine:run.seedEndLine,seedProjectId:run.seedRoute?.project?.id,dumpDir:dump.dumpDir,dumpTrace:dump.trace,additionalTraces:traces,dumpAdditionalTraces:(dump.auditedTraces??[]).filter(trace=>trace!==dump.trace).map(trace=>({host:runRequest.host,trace})),
+ const verification={host:runRequest.host,designHome:runRequest.designHome,testedVersion:run.testedVersion??runRequest.testedVersion,trace:run.trace,endLine:run.endLine,stageStartLine:run.stageStartLine,sent:run.sent,seedExpected:Boolean(runRequest.seed),seedEndLine:run.seedEndLine,seedProjectId:run.seedRoute?.project?.id,dumpDir:dump.dumpDir,dumpTrace:dump.trace,additionalTraces:traces,dumpAdditionalTraces:(dump.auditedTraces??[]).filter(trace=>trace!==dump.trace).map(trace=>({host:runRequest.host,trace})),
   idleContinuation:runRequest.scenario?.idleContinuation,expectedReplies:runRequest.scenario?.expectedReplies,expectedWindows:runRequest.scenario?.expectedWindows,windows:runRequest.scenario?.windows,rubricDefinition:runRequest.scenario?.rubricDefinition,approvalBindings:bindings.approvalBindings,presentationBindings:bindings.presentationBindings,rubric:bindings.rubric,gates:bindings.gates,forwardEvidence,project,projectName:runRequest.context.projectName,expectedRecords:scenario.expectedRecords,nextStage:next,skillPrefix:rules.skillPrefix,nextSkill:rules.nextSkill,nextAgent:rules.nextAgent,packRoot:runRequest.packRoot,configFile:path.join(runRequest.cwd,'.agents/mono-workflow.config.json')};
  const result=verifyRecords(verification),reviewEvidence=outputDir+'-evidence.json';
  const payload={request:verification,files:evidenceFiles(verification),rubricDigest:result.rubricDigest??null,rubricInput:result.rubricInput??null};

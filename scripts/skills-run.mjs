@@ -31,7 +31,8 @@ export function checkSeedRoute(request){
   const project=JSON.parse(raw);
   if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(project.id??'')||project.name!==seed.projectName||!project.url?.startsWith('https://linear.app/monotest/'))throw new Error('seed project read-back mismatch');
   if(!seed.expectedStage)return {project};
-  const run=spawnSync(process.execPath,[path.join(request.packRoot,'scripts/idea-gate.mjs'),'route','--mode','fresh','--dump',seed.dumpDir,'--config',seed.configFile],{cwd:request.cwd,encoding:'utf8',timeout:30_000});
+  const run=spawnSync(process.execPath,[path.join(request.packRoot,'scripts/idea-gate.mjs'),'route','--mode','fresh','--dump',seed.dumpDir,'--config',seed.configFile],{cwd:request.cwd,encoding:'utf8',timeout:30_000,
+    env:request.host==='codex'&&request.designHome?{...process.env,HOME:request.designHome}:process.env});
   let route;try{route=JSON.parse(run.stdout.trim().split('\n').at(-1));}catch{route=null;}
   const result={project,route,expectedStage:seed.expectedStage,exitCode:run.status};
   fs.writeFileSync(path.join(request.outputDir,'seed-route.json'),JSON.stringify(result,null,2)+'\n');
@@ -257,6 +258,7 @@ export async function runCodex(request){
   const home=continued?request.continueSession.home:path.join(request.outputDir,'codex-home');
   if(continued)codexHomeConfig(home,request.mcpServers);else privateCodexHome(home,request.authFile,request.mcpServers);
   const env=childEnv(home),binary=request.binary??{command:'codex'};
+  if(request.designHome)env.HOME=request.designHome;
   for(const args of continued?[]:[['plugin','marketplace','add',request.packRoot],['plugin','add','mono@mono-marketplace']]){
     const result=spawnSync(binary.command,[...(binary.args??[]),...args],{cwd:request.cwd,env,encoding:'utf8',timeout:request.timeoutMs??3_600_000,maxBuffer:16*1024*1024});
     fs.appendFileSync(path.join(request.outputDir,'setup.log'),(result.stdout??'')+(result.stderr??''));

@@ -121,7 +121,9 @@ export function verifyClaudeQaPassLog(log, agentId, launch, report, reconcile = 
     if (fs.readFileSync(log, 'utf8') !== transcript) throw new Error('журнал изменился во время итоговой сверки');
     model = proof.model;
     const rows = transcript.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
-    const returned = returnedReport(rows, agentId, proof.session, launch);
+    // Ignore only summaries authenticated by the Workbench timeline on this same log.
+    const messages = proof.summaries ? rows.filter((_, index) => !proof.summaries.includes(index)) : rows;
+    const returned = returnedReport(messages, agentId, proof.session, launch);
     if (returned.launchId !== launch.id || !isDeepStrictEqual(returned, report)) throw new Error(differs);
     return { model };
   } catch (error) {

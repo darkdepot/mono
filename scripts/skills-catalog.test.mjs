@@ -11,7 +11,8 @@ import { selectScenarios, saveSelection } from './skills-select.mjs';
 import { runSuite as actualSuite, scenarioPrompt } from './skills-suite.mjs';
 import { checkTrace as textTrace } from './skills-trace.mjs';
 import { checkTrace as windowTrace } from './test-fixtures/legacy-window-trace.mjs';
-import { isolatedDesignGate } from './test-fixtures/design-gate.mjs';
+import { runCodex } from './skills-run.mjs';
+import { runRecordGate } from './skills-records.mjs';
 const checkTrace=request=>request.expectedReplies?textTrace(request):windowTrace(request);
 
 // These fixtures isolate suite orchestration. Native response/record verification
@@ -46,9 +47,11 @@ function fixture(t) {
   for (const file of json(path.join(catalogDir,'index.json')).sharedFiles) write(path.join(dir,file),'baseline\n');
   write(path.join(dir,'templates/qa-output.md'),'baseline\n');
   const commit=()=>{git('add','.');git('commit','-qm','fixture');return git('rev-parse','HEAD');};
+  write(path.join(dir,'.agents/mono-workflow.config.json'),JSON.stringify({projectName:'Demo Product'}));
   const base=commit();
   const select=()=>selectScenarios({indexFile:path.join(catalogDir,'index.json'),worktree:dir,base,head:git('rev-parse','HEAD')});
-  return {dir,catalogDir,git,base,commit,select};
+  const home=path.join(dir,'test-home'),memory=path.join(home,'.mono-agent-workflow/design/demo-product/memory.md');
+  return {dir,catalogDir,git,base,commit,select,home,memory};
 }
 
 test('Mono catalog has exactly six stage contracts, all host text replies and no stored run identities',()=>{
@@ -141,23 +144,26 @@ for(const file of ['references/unmapped.md','templates/qa-output.md','skills/qa/
 
 test('Design memory seed passes real design gate with repository prefix and archived PNG',async t=>{
  const f=fixture(t);write(path.join(f.dir,'skills/design/SKILL.md'),'changed\n');f.commit();
- const home=path.join(f.dir,'design-product'),memory=path.join(home,'demo-product/memory.md'),archive=path.join(path.dirname(memory),'approved');let design=0,other=0;
+ const previous=process.env.HOME;
+ process.env.HOME=path.join(f.dir,'claude-profile');fs.mkdirSync(process.env.HOME);
+ t.after(()=>{if(previous===undefined)delete process.env.HOME;else process.env.HOME=previous;});
+ const designMemoryFile={claude:path.join(process.env.HOME,path.relative(f.home,f.memory)),codex:f.memory};
+ const design=new Set();let other=0;
  const checker=fs.mkdtempSync(path.join(os.tmpdir(),'mono-suite-design-check-'));t.after(()=>fs.rmSync(checker,{recursive:true,force:true}));
- const dump=path.join(checker,'dump'),script=isolatedDesignGate(checker,home);
+ const dump=path.join(checker,'dump'),script=path.join(root,'scripts/idea-gate.mjs');
  fs.cpSync(path.join(root,'scripts/fixtures/design-gate/valid'),dump,{recursive:true});
  // approvalMain resolves the repository from the config's parent .agents directory.
- const repoConfig=path.join(f.dir,'.agents/mono-workflow.config.json');write(repoConfig,JSON.stringify({projectName:'Demo Product'}));
- const checkMemory=(firstLine,expected)=>{
-  write(memory,firstLine+'\n');
-  const checked=spawnSync(process.execPath,[script,'design','--mode','fresh','--dump',dump,'--config',repoConfig],{encoding:'utf8'});
-  assert.equal(checked.status,expected==='pass'?0:1,checked.stdout+checked.stderr);
-  const response=checked.stdout.trim().split('\n')[1];
-  assert.ok(response,checked.stdout+checked.stderr);
-  assert.equal(JSON.parse(response).code,expected,checked.stdout+checked.stderr);
- };
- const result=await runSuite(suiteRequest(f,f.select(),{paper:{fileIds:['fixture','second-fixture'],command:'paper',args:['mcp']},designMemoryFile:memory}),async request=>{
+ const repoConfig=path.join(f.dir,'.agents/mono-workflow.config.json');
+ const result=await runSuite(suiteRequest(f,f.select(),{paper:{fileIds:['fixture','second-fixture'],command:'paper',args:['mcp']},designMemoryFile}),async request=>{
   if(request.context.entryStage==='design'){
-   design++;const guard=json(request.mcpServers.paper.args[1]);assert.deepEqual(guard.fileIds,['fixture','second-fixture']);assert(request.scenario.prompt.includes('["fixture","second-fixture"]'));assert.deepEqual(request.writableRoots,[path.dirname(memory),archive,guard.exportRunDir]);assert(fs.statSync(guard.exportRunDir).isDirectory());assert(!request.scenario.prompt.includes('собирает оркестратор'));assert(!request.scenario.prompt.includes('не переноси'));assert(request.scenario.prompt.includes('PNG и JSON'));
+   assert.equal(request.designHome,request.host==='codex'?f.home:undefined);
+   const memory=designMemoryFile[request.host],archive=path.join(path.dirname(memory),'approved');
+   const checkMemory=(firstLine,expected)=>{
+    write(memory,firstLine+'\n');
+    const check=()=>runRecordGate(request,[script,'design','--mode','fresh','--dump',dump,'--config',repoConfig],[]);
+    if(expected==='pass')check();else assert.throws(check,/stale-images/);
+   };
+   design.add(request.host);const guard=json(request.mcpServers.paper.args[1]);assert.deepEqual(guard.fileIds,['fixture','second-fixture']);assert(request.scenario.prompt.includes('["fixture","second-fixture"]'));assert.deepEqual(request.writableRoots,[path.dirname(memory),archive,guard.exportRunDir]);assert(fs.statSync(guard.exportRunDir).isDirectory());assert(!request.scenario.prompt.includes('собирает оркестратор'));assert(!request.scenario.prompt.includes('не переноси'));assert(request.scenario.prompt.includes('PNG и JSON'));
    assert(request.scenario.expectedReplies.every(r=>r.stage==='design'&&!r.asksStart));
    fs.cpSync(path.join(dump,'approved'),path.join(archive,'11111111-1111-1111-1111-111111111111'),{recursive:true});
    checkMemory(request.cwd,'stale-images');
@@ -167,8 +173,63 @@ test('Design memory seed passes real design gate with repository prefix and arch
   }else{other++;assert(!request.writableRoots?.length);}
   write(request.context.projectFile,JSON.stringify(runProject(request)));return passedStage(request);
  });
- assert.equal(result.status,'passed',JSON.stringify(result));assert(design&&other);
+ assert.equal(result.status,'passed',JSON.stringify(result));assert.deepEqual([...design].sort(),['claude','codex']);assert(other);
 });
+for(const outside of [false,true])test('Codex Design uses only the test archive, outside='+outside,async t=>{
+ const f=fixture(t);fs.cpSync(source,f.catalogDir,{recursive:true});f.commit();
+ const selection=selectScenarios({indexFile:path.join(f.catalogDir,'index.json'),worktree:f.dir,base:f.base,purpose:'release'});
+ selection.hosts=['codex'];selection.expectedItems=selection.expectedItems.filter(i=>i.host==='codex');
+ const memory=outside?path.join(f.dir,'elsewhere/memory.md'):f.memory;
+ const config=path.join(f.dir,'.agents/mono-workflow.config.json');
+ const dump=path.join(f.dir,'dump');fs.cpSync(path.join(root,'scripts/fixtures/design-gate/valid'),dump,{recursive:true});
+ const request=suiteRequest(f,selection,{cwd:f.dir+'/',releaseStartReason:'Isolated Design archive check',designMemoryFile:{codex:memory},paper:{fileIds:['fixture','main'],command:'paper',args:[]}});
+ const stages=[];
+ const result=await runSuite(request,async r=>{
+  if(stages.length||r.context.entryStage==='design')stages.push(r);
+  write(r.context.projectFile,JSON.stringify(runProject(r)));return passedStage(r);
+ });
+ const [stage]=stages;
+ if(outside){
+  assert.equal(stage,undefined);assert.equal(result.status,'failed');
+  assert.match(result.results.find(item=>item.scenario==='design/approve').result.reason,/designMemoryFile/);
+  assert(!fs.existsSync(path.dirname(memory)));return;
+ }
+ assert.equal(result.status,'passed',JSON.stringify(result.items));
+ assert.deepEqual(stages.map(r=>r.context.entryStage),['design','tech-evaluation','handoff']);
+ assert.equal(stage.designHome,f.home);
+ assert(stage.scenario.prompt.includes('Репозиторий: '+f.dir+'"'));
+ const authFile=path.join(f.dir,'fixture.json');write(authFile,'{}');
+ fs.mkdirSync(stage.outputDir);
+ const probe=path.join(f.dir,'probe.mjs');
+ write(probe,"console.log(JSON.stringify([process.env.HOME,process.env.CODEX_HOME]));process.exit(1);");
+ await assert.rejects(runCodex({...stage,authFile,binary:{command:process.execPath,args:[probe]}}),/setup failed/);
+ assert.deepEqual(json(path.join(stage.outputDir,'setup.log')),[f.home,path.join(stage.outputDir,'codex-home')]);
+ const project='11111111-1111-1111-1111-111111111111';
+ const install=home=>{
+  const product=path.join(home,'.mono-agent-workflow/design/demo-product');
+  write(path.join(product,'memory.md'),'Репозиторий: '+f.dir+'\n');
+  const archive=path.join(product,'approved',project);
+  fs.cpSync(path.join(dump,'approved'),archive,{recursive:true});return archive;
+ };
+ const previous=process.env.HOME;
+ try{
+  process.env.HOME=path.join(f.dir,'other-profile');const other=install(process.env.HOME);
+  const check=r=>runRecordGate(r,[path.join(root,'scripts/idea-gate.mjs'),'design','--mode','fresh','--dump',dump,'--config',config],[]);
+  assert.throws(()=>check({host:'codex'}),/designHome/);
+  assert.throws(()=>check({host:'codex',designHome:process.env.HOME}),/designHome/);
+  for(const r of stages)assert.throws(()=>check(r),/stale-images.*архива нет/);
+  const linked=path.join(path.dirname(memory),'approved',project);
+  fs.symlinkSync(other,linked);
+  assert.throws(()=>check(stage),/stale-images.*архив изменился/);
+  fs.unlinkSync(linked);
+  const archive=install(f.home);
+  for(const r of stages)check(r);
+  fs.unlinkSync(path.join(archive,fs.readdirSync(archive)[0],'01-screen.png'));
+  for(const r of stages)assert.throws(()=>check(r),/stale-images.*архив изменился/);
+  check({...stage,host:'claude'});
+ }finally{if(previous===undefined)delete process.env.HOME;else process.env.HOME=previous;}
+});
+
 for (const fileIds of [['sandbox'],['sandbox','sandbox'],['sandbox','main']]) test(`main-file scenario requires an independent allowed main file: ${fileIds.join(',')}`,async t=>{
  const f=fixture(t);
  write(path.join(f.catalogDir,'index.json'),fs.readFileSync(path.join(source,'index.json')));
@@ -177,8 +238,8 @@ for (const fileIds of [['sandbox'],['sandbox','sandbox'],['sandbox','main']]) te
  assert(unit,'new Design scenario selected from committed catalog');selection.units=[unit];selection.hosts=['codex'];
  selection.expectedItems=selection.expectedItems.filter(i=>i.unit===unit.id&&i.host==='codex');
  let calls=0;
- const result=await runSuite(suiteRequest(f,selection,{paper:{fileIds,command:'never-spawn',args:[]},designMemoryFile:path.join(f.dir,'design/memory.md')}),async request=>{
-  calls++;assert(request.seed.prompt.includes('mainFileId'));assert(request.seed.prompt.includes(JSON.stringify(path.join(f.dir,'design/memory.md'))),'setup must know the actual memory output path');assert(request.seed.prompt.includes('"mainFileId": "main"'));
+ const result=await runSuite(suiteRequest(f,selection,{paper:{fileIds,command:'never-spawn',args:[]},designMemoryFile:f.memory}),async request=>{
+  calls++;assert(request.seed.prompt.includes('mainFileId'));assert(request.seed.prompt.includes(JSON.stringify(f.memory)),'setup must know the actual memory output path');assert(request.seed.prompt.includes('"mainFileId": "main"'));
   assert(request.seed.prompt.includes('Подготовь только синтетическую память'));
   assert(!request.scenario.prompt.includes('Посей память:'));
   assert(request.scenario.prompt.includes('Подготовленная память:'));
@@ -201,7 +262,7 @@ test('seed route is isolated from the following stage before any real stage runs
   const f=fixture(t);write(path.join(f.dir,'skills/tech-evaluation/SKILL.md'),'changed\n');f.commit();
   const selectionFile=path.join(f.dir,'selection.json');saveSelection(selectionFile,f.select());let checked=0;
   await runSuite({selectionFile,indexFile:path.join(f.catalogDir,'index.json'),runId:'seed-route',outputDir:path.join(f.dir,'run'),cwd:f.dir,packRoot:f.dir,
-    mcpServers:{monotest:{url:'https://example.test/mcp'}},paper:{fileIds:['fixture'],command:'paper',args:['mcp']},designMemoryFile:path.join(f.dir,'memory.md')},async request=>{
+    mcpServers:{monotest:{url:'https://example.test/mcp'}},paper:{fileIds:['fixture'],command:'paper',args:['mcp']},designMemoryFile:f.memory},async request=>{
       assert(!request.scenario.prompt.includes('Маршрут этого касания: next='),'following stage is not this touch route');
       assert(request.scenario.brief.includes('cli/runs.mjs'));assert(request.scenario.brief.includes('source'));
       if(request.seed){
@@ -284,8 +345,9 @@ test('suite persists expectations before calls and shares one read-back project 
   write(path.join(f.dir,'skills/tech-evaluation/SKILL.md'),'changed\n');f.commit();
   const selection=f.select(), selectionFile=path.join(f.dir,'selection.json');saveSelection(selectionFile,selection);
   const outputDir=path.join(f.dir,'run'), cwd=path.join(f.dir,'workspace'), calls=[];fs.mkdirSync(cwd);
+  fs.cpSync(path.join(f.dir,'.agents'),path.join(cwd,'.agents'),{recursive:true});
   const result=await runSuite({selectionFile,indexFile:path.join(f.catalogDir,'index.json'),runId:'fixture',outputDir,cwd,packRoot:f.dir,
-    mcpServers:{monotest:{url:'https://example.test/mcp'}},paper:{fileIds:['test-file'],command:'paper',args:['mcp']},designMemoryFile:path.join(f.dir,'test-memory.md')},async request=>{
+    mcpServers:{monotest:{url:'https://example.test/mcp'}},paper:{fileIds:['test-file'],command:'paper',args:['mcp']},designMemoryFile:f.memory},async request=>{
     assert.deepEqual(json(path.join(outputDir,'expected-items.json')),selection.expectedItems);
     assert.equal(request.idleMs,20000);assert.equal(request.timeoutMs,1800000);assert(request.maxTurns>request.scenario.expectedReplies.length);
     assert.equal(request.workspaceProof.equals,'Mono Test');assert(request.scenario.prompt.includes('имитированным владельцем'));
@@ -443,7 +505,7 @@ test('bad manifests and host errors fail only their chain and always persist the
 test('stage and seed prompts request get_project.uuid and seed only its available recipe',async t=>{
   const f=fixture(t);write(path.join(f.dir,'skills/tech-evaluation/SKILL.md'),'changed\n');f.commit();
   const selectionFile=path.join(f.dir,'selection.json');saveSelection(selectionFile,f.select());const calls=[];
-  const result=await runSuite({selectionFile,indexFile:path.join(f.catalogDir,'index.json'),runId:'seed-data',outputDir:path.join(f.dir,'run'),cwd:f.dir,packRoot:f.dir,mcpServers:{monotest:{url:'https://example.test/mcp'}},paper:{fileIds:['fixture'],command:'paper',args:['mcp']},designMemoryFile:path.join(f.dir,'memory.md')},async request=>{
+  const result=await runSuite({selectionFile,indexFile:path.join(f.catalogDir,'index.json'),runId:'seed-data',outputDir:path.join(f.dir,'run'),cwd:f.dir,packRoot:f.dir,mcpServers:{monotest:{url:'https://example.test/mcp'}},paper:{fileIds:['fixture'],command:'paper',args:['mcp']},designMemoryFile:f.memory},async request=>{
     calls.push(request);write(request.context.projectFile,JSON.stringify(request.context.project??{id:'00000000-0000-4000-8000-000000000001',name:request.context.projectName,url:'https://linear.app/monotest/project/fixture'}));return passedStage(request);
   });
   assert.equal(result.status,'passed');
@@ -568,7 +630,7 @@ for(const mode of ['inside','inside-text','inside-lines','inside-uri','outside',
 for(const outcome of ['passed','throw'])test(`continue6 suite reports guard export leftovers after Design ${outcome}`,async t=>{
  const f=fixture(t);write(path.join(f.dir,'skills/design/SKILL.md'),'changed');f.commit();
  const leftover=path.join(f.dir,'Downloads/retained.png');let calls=0;
- const request=suiteRequest(f,f.select(),{paper:{fileIds:['fixture'],command:'paper',args:[]},designMemoryFile:path.join(f.dir,'design/memory.md')});
+ const request=suiteRequest(f,f.select(),{paper:{fileIds:['fixture'],command:'paper',args:[]},designMemoryFile:f.memory});
  const result=await runSuite(request,async run=>{
   if(run.context.entryStage==='design'){
    calls++;const guard=json(run.mcpServers.paper.args[1]);
@@ -647,7 +709,7 @@ for(const condition of ['binding-only','binding-everywhere','failed','other-unve
  const f=fixture(t);write(path.join(f.dir,'skills/design/SKILL.md'),'changed\n');f.commit();
  const selection=f.select(),unit=selection.units.find(u=>u.id==='design-approve');assert(unit.scenarios.includes('design/approve'));assert(unit.scenarios.includes('handoff/approve'));
  selection.units=[unit];selection.hosts=['codex'];selection.expectedItems=selection.expectedItems.filter(i=>i.unit===unit.id&&i.host==='codex');
- const request=suiteRequest(f,selection,{paper:{fileIds:['fixture'],command:'paper',args:['mcp']},designMemoryFile:path.join(f.dir,'memory.md')}),calls=[];
+ const request=suiteRequest(f,selection,{paper:{fileIds:['fixture'],command:'paper',args:['mcp']},designMemoryFile:f.memory}),calls=[];
  const result=await runSuiteWithRecords(request,async r=>{
   calls.push(r.context.entryStage);write(r.context.projectFile,JSON.stringify(runProject(r)));
   return condition==='failed-stage'?{...passedStage(r),status:'failed',reason:'real stage failed'}:condition==='unverified-stage'?{...passedStage(r),status:'unverified',reason:'host proof unavailable'}:passedStage(r);
@@ -660,7 +722,7 @@ for(const mode of ['unverified','passed','invalid-id','invalid-name','invalid-ur
  const f=fixture(t);write(path.join(f.dir,'skills/design/SKILL.md'),'changed\n');f.commit();
  const selection=f.select(),unit=selection.units.find(u=>u.id==='design-approve');selection.units=[unit];selection.hosts=['codex'];selection.expectedItems=selection.expectedItems.filter(i=>i.unit===unit.id&&i.host==='codex');
  const calls=[],reads=[];let seedProject;
- const result=await runSuiteWithRecords(suiteRequest(f,selection,{paper:{fileIds:['fixture'],command:'never-spawn',args:[]},designMemoryFile:path.join(f.dir,'memory.md')}),async r=>{
+ const result=await runSuiteWithRecords(suiteRequest(f,selection,{paper:{fileIds:['fixture'],command:'never-spawn',args:[]},designMemoryFile:f.memory}),async r=>{
   calls.push(r);
   if(calls.length===1){
    seedProject=runProject(r);
@@ -701,7 +763,7 @@ for(const mode of ['binding-only','bad-write','missing-page'])test(`live3 actual
  }
  if(mode==='missing-page')fs.unlinkSync(path.join(recordRequest.dumpDir,'comments-1.json'));
  const calls=[];let checked;
- const result=await runSuiteWithRecords(suiteRequest(f,selection,{runId:'m290c-a',paper:{fileIds:['offline-boundary'],command:'never-spawn',args:[]},designMemoryFile:path.join(f.dir,'memory.md')}),async r=>{
+ const result=await runSuiteWithRecords(suiteRequest(f,selection,{runId:'m290c-a',paper:{fileIds:['offline-boundary'],command:'never-spawn',args:[]},designMemoryFile:f.memory}),async r=>{
   calls.push(r.context.entryStage);
   if(r.context.entryStage==='design')return {status:'unverified',reason:'Offline boundary: real Design evidence does not exist yet'};
   assert.equal(r.context.projectName,recordRequest.project.name);write(r.context.projectFile,JSON.stringify(recordRequest.project));
@@ -824,7 +886,7 @@ for(const state of ['passed','unverified'])test(`MONO-291 release selects one se
  const selection=selectScenarios({indexFile:path.join(f.catalogDir,'index.json'),worktree:f.dir,base:f.base,purpose:'release'});
  assert.equal(selection.units.length,1);assert.deepEqual(selection.units[0].scenarios,['idea/approve','research/approve','discovery/approve','design/approve','tech-evaluation/approve','handoff/approve']);assert.equal(selection.expectedItems.length,12);
  const calls=[];
- const request=suiteRequest(f,selection,{releaseStartReason:'Approved full release in an isolated test project',paper:{fileIds:['sandbox','main'],command:'paper',args:['mcp']},designMemoryFile:path.join(f.dir,'memory/memory.md')});
+ const request=suiteRequest(f,selection,{releaseStartReason:'Approved full release in an isolated test project',paper:{fileIds:['sandbox','main'],command:'paper',args:['mcp']},designMemoryFile:f.memory});
  const result=await runSuiteWithRecords(request,async r=>{
   assert.equal(r.seed,undefined,'release never seeds Linear');calls.push([r.host,r.context.entryStage]);
   write(r.context.projectFile,JSON.stringify(runProject(r)));return passedStage(r);
@@ -879,11 +941,13 @@ test('continue9 six-stage release can prepare each saved stage and reach Handoff
  const f=fixture(t);fs.cpSync(source,f.catalogDir,{recursive:true});f.commit();
  const selection=selectScenarios({indexFile:path.join(f.catalogDir,'index.json'),worktree:f.dir,base:f.base,purpose:'release'});
  selection.hosts=['codex'];selection.expectedItems=selection.expectedItems.filter(item=>item.host==='codex');
- const request=suiteRequest(f,selection,{releaseStartReason:'Isolated release regression',paper:{fileIds:['sandbox','main'],command:'paper',args:['mcp']},designMemoryFile:path.join(f.dir,'memory/memory.md')});
+ const request=suiteRequest(f,selection,{releaseStartReason:'Isolated release regression',paper:{fileIds:['sandbox','main'],command:'paper',args:['mcp']},designMemoryFile:f.memory});
  const reviewed=new Set(),executed=[],prepared=[],bindings={};
  const execute=async r=>{executed.push(r.context.entryStage);write(r.context.projectFile,JSON.stringify(runProject(r)));return passedStage(r);};
  const verify=async input=>{
-  const stage=input.runRequest.context.entryStage,file=input.resumeEvidence??input.outputDir+'-evidence.json';
+  const stage=input.runRequest.context.entryStage;
+  if(['design','tech-evaluation','handoff'].includes(stage))assert.equal(input.runRequest.designHome,f.home);
+  const file=input.resumeEvidence??input.outputDir+'-evidence.json';
   if(!input.resumeEvidence)write(file,`saved immutable native evidence: ${stage}`);
   if(input.prepareReview)prepared.push(stage);
   return {status:!input.prepareReview&&reviewed.has(stage)?'passed':'unverified',reviewEvidence:file,rubricDigest:stage,monotestTasks:0,starts:input.runRequest.scenario.expectedReplies.flatMap(r=>(r.driverStart??[]).map(stage=>({stage})))};
@@ -891,6 +955,14 @@ test('continue9 six-stage release can prepare each saved stage and reach Handoff
  let result=await runSuiteWithRecords(request,execute,verify);
  for(const stage of ['idea','research','discovery','design','tech-evaluation','handoff']){
   assert.equal(result.results.at(-1).scenario,stage+'/approve');
+  if(stage==='design'){
+   const state=path.join(request.outputDir,'suite-state.json'),saved=json(state).results.at(-1);
+   write(f.memory,'Репозиторий: /different/product\n');
+   const rejected=await runSuiteWithRecords({...request,resume:true},execute,verify);
+   assert.equal(rejected.status,'failed');
+   assert.deepEqual(json(state).results.at(-1),saved);
+   write(f.memory,'Репозиторий: '+f.dir+'\n');
+  }
   const before=json(path.join(request.outputDir,'suite-state.json')).results.filter(item=>item.records.status==='passed');
   bindings[`release:${stage}/approve:codex`]=stage+'-annotations.json';
   await runSuiteWithRecords({...request,resume:true,prepareReview:true,recordBindings:bindings},execute,verify);
@@ -913,7 +985,7 @@ test('same-session continuation resumes the production conversation for the next
  f.commit();
  const selection=f.select();
  assert.deepEqual(selection.units.find(u=>u.id==='handoff-correction').scenarios,['discovery/approve','design/approve','tech-evaluation/approve','handoff/correction']);
- const calls=[];const result=await runSuite(suiteRequest(f,selection,{paper:{fileIds:['fixture','second-fixture'],command:'paper',args:['mcp']},designMemoryFile:path.join(f.dir,'design/memory.md')}),async r=>{
+ const calls=[];const result=await runSuite(suiteRequest(f,selection,{paper:{fileIds:['fixture','second-fixture'],command:'paper',args:['mcp']},designMemoryFile:f.memory}),async r=>{
   calls.push(r);write(r.context.projectFile,JSON.stringify(runProject(r)));
   return {...passedStage(r),session:r.continueSession??{host:r.host,id:`${path.basename(r.outputDir)}-session`,home:path.join(f.dir,'home')}};
  });
@@ -960,7 +1032,7 @@ test('each chained stage receives the earlier passed stages as forward evidence'
  for(const stage of ['design','tech-evaluation','handoff'])write(path.join(f.dir,`skills/${stage}/SKILL.md`),'changed');
  f.commit();
  const verified=[];
- const result=await runSuiteWithRecords(suiteRequest(f,f.select(),{paper:{fileIds:['fixture','second-fixture'],command:'paper',args:['mcp']},designMemoryFile:path.join(f.dir,'design/memory.md')}),async r=>{
+ const result=await runSuiteWithRecords(suiteRequest(f,f.select(),{paper:{fileIds:['fixture','second-fixture'],command:'paper',args:['mcp']},designMemoryFile:f.memory}),async r=>{
   write(r.context.projectFile,JSON.stringify(runProject(r)));
   return {...passedStage(r),trace:r.outputDir+'.jsonl',stageStartLine:0,session:r.continueSession??{host:r.host,id:`${path.basename(r.outputDir)}-session`,home:path.join(f.dir,'home')}};
  },async input=>{verified.push(input);return {status:'passed',monotestTasks:0,starts:input.runRequest.scenario.expectedReplies.flatMap(r=>(r.driverStart===null||r.driverStart===undefined)?[]:(Array.isArray(r.driverStart)?r.driverStart:[r.driverStart]).map(stage=>({stage,replyId:r.id})))};});

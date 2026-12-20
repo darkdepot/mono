@@ -57,7 +57,8 @@ const projectGuide = project => `В Workbench используй только в
 До изменения задачи прочитай get_issue с полями id, uuid, teamId, projectId, url. До изменения
 документа прочитай get_document, комментария — list_comments с проверенным родителем.
 После отказа или потери ответа сверь состояние через родителя, не повторяй создание. Назови роль и причину, предложи восстановить встроенное подключение.`;
-const creationGuide = ({ teamKey, teamId, workspace }) => `Если проекта ещё нет, проверь get_team({"query":"${teamKey}"}), ключ ${teamKey} и UUID
+const creationGuide = ({ teamKey, teamId, workspace }) => `Если проекта ещё нет, сначала вызови ToolSearch({"query":"select:mcp__linear__get_team"}).
+Дождись успешного ответа и только затем проверь get_team({"query":"${teamKey}"}), ключ ${teamKey} и UUID
 ${teamId} в ${workspace}. Для создания передай только этот UUID в addTeams.`;
 const qaGuide = `На первом вызове только подтверди готовность. launch.id обозначает запуск.
 Получив полное задание, до работы вызови mcp__linear__get_issue по ключу задачи из launch.issue.
