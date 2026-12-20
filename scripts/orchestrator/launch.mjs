@@ -332,7 +332,7 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
         catch (error) { error.observedIdentity = state.identity; throw error; }
       } else {
         const observed = transport.startIdentity(event);
-        if (observed) threadId = observed.thread_id;
+        if (observed) { threadId = observed.thread_id; state.identity = observed; }
       }
     }
     if (threadId) {
@@ -353,6 +353,10 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
           writer.thread_id = threadId; writer.procStart = currentStart ?? launchedStart ?? state.procStart;
           if (transport.waitingPhase && !writer.procStart) throw new Error("managed worker process start unavailable; inspect retained attempt");
           if (transport.startupEvent) markClaudeReady(writer, state.identity);
+          else if (state.identity?.model) {
+            writer.model_launch.actual_model = state.identity.model;
+            writer.model_launch.evidence = `${transport.transport} init identity`;
+          }
           if (writer.handshake === "wait" && !writer.procStart) throw new Error("waiting writer process start unavailable");
           atomicJson(registryPath, current);
           return { pid, thread_id: threadId };
@@ -616,7 +620,7 @@ export async function resumeWorker(request) {
     if (!entry || !identity(entry) || entry.stage !== "mono-deliver") throw new Error("no resumable delivery thread");
     checkEntry?.(entry);
     const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
-    if (!entry.thread_id && transport.transport !== "codex-cli") throw new Error("no resumable delivery thread");
+    if (!entry.thread_id && transport.transport !== "codex-cli" && transport.transport !== "agy-cli") throw new Error("no resumable delivery thread");
     // MONO-542: an attempt whose retire plan is unfinished is finished by retire.mjs, never resumed.
     const retiring = retireState(request.root, entry.issue, entry.attempt);
     if (retiring.unfinished || retiring.retired) throw new Error(`retire plan of ${entry.issue} a${entry.attempt} is unfinished; run the same retire.mjs command to finish it`);

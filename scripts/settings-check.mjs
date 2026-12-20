@@ -639,6 +639,8 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   const [ordinary, complex] = workers;
   if (ordinary?.name === 'claude-cli' && complex?.name === 'codex-cli' && complex.fallback)
     result.warnings.push('сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Claude');
+  if (ordinary?.name === 'agy-cli' && complex?.name === 'codex-cli' && complex.fallback)
+    result.warnings.push('сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Antigravity');
   return result;
 }
 

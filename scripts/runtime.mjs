@@ -485,6 +485,10 @@ export function streamFailureCause(stdout) {
     if (event.type === "system" && event.subtype === "api_retry") return statusCause(event.error_status);
     // A Claude result counts only by its provider status or error type, never by its text.
     if (event.type === "result") return event.is_error === true ? statusCause(event.api_error_status) ?? typeCause(event.error?.type) : null;
+    if (event.event === "result") {
+      if (event.result?.status !== "ERROR") return null;
+      return /\binvalid model selection\b/i.test(String(event.result?.error ?? "")) ? MODEL_CAUSE : infraCause(event.result?.error);
+    }
     // Any other event (more work, or a pack line such as a resumed worker instance) means the failure was not the end.
     return null;
   }
@@ -547,9 +551,10 @@ export { shipBotMode } from "./settings.mjs";
 export function deliveryConfig(source) { return settingsDeliveryConfig(source); }
 
 export const RISK_KEYS = ['tiny', 'standard', 'deep', 'risky', 'riskyCritical'];
-const NATIVE_PROVIDERS = { claude: 'anthropic', codex: 'openai', kimi: 'moonshot', pi: 'openai' };
+const NATIVE_PROVIDERS = { claude: 'anthropic', codex: 'openai', antigravity: 'google', kimi: 'moonshot', pi: 'openai' };
 const EFFORTS = {
   claude: ['low', 'medium', 'high', 'xhigh', 'max'], codex: ['low', 'medium', 'high', 'xhigh', 'max'],
+  antigravity: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
   kimi: ['on', 'off'], pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'],
 };
 const need = (condition, message) => { if (!condition) throw new Error(`models: ${message}`); };
@@ -637,7 +642,7 @@ function providerFor(value, engine, role) {
   }
   const native = NATIVE_PROVIDERS[engine];
   if (value.id !== native || value.endpoint !== null) need(value.credentialEnv !== null, `${role}: external provider requires credentialEnv`);
-  if (['claude', 'codex', 'kimi'].includes(engine) && value.id !== native) need(value.endpoint !== null, `${role}: external provider requires endpoint`);
+  if (['claude', 'codex', 'antigravity', 'kimi'].includes(engine) && value.id !== native) need(value.endpoint !== null, `${role}: external provider requires endpoint`);
   return { provider: { id: value.id, endpoint: value.endpoint }, credentialEnv: value.credentialEnv };
 }
 function checkCredentialFields(value, location = '') {
@@ -734,7 +739,7 @@ export function requiredPairings(config, { packRoot, skillsRoot, host, reviewerR
   return changedPairs(modelState(config, packRoot ?? skillsRoot, host), reviewerRole);
 }
 // Pairing records do not change the native-subscription requirement.
-export const engineFamily = engine => ({ codex: 'gpt', claude: 'claude' })[engine] ?? null;
+export const engineFamily = engine => ({ codex: 'gpt', claude: 'claude', antigravity: 'antigravity' })[engine] ?? null;
 export function reviewFamilies(roles, packRoot) {
   const routes = ['code-review', 'code-review-checker'].map(role => roles[role]);
   const { claudeModels = {} } = modelPolicy(packRoot);
@@ -773,11 +778,12 @@ export function explicitWorkerRoute(role, config, packRoot) {
 export function workerTransportName(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
   if (transport != null) return transport;
   const policyRole = role === 'worker-complex' ? role : 'worker-default';
-  return explicitWorkerRoute(policyRole, config, packRoot)?.engine === 'claude' ? 'claude-cli' : 'codex-cli';
+  const engine = explicitWorkerRoute(policyRole, config, packRoot)?.engine;
+  return engine === 'claude' ? 'claude-cli' : engine === 'antigravity' ? 'agy-cli' : 'codex-cli';
 }
 
 export function workerTransportConflict(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
-  if (transport !== 'codex-cli' && transport !== 'claude-cli') return null;
+  if (!['codex-cli', 'claude-cli', 'agy-cli'].includes(transport)) return null;
   const policyRole = role === 'worker-complex' ? role : 'worker-default';
   const selected = explicitWorkerRoute(policyRole, config, packRoot);
   if (!selected || selected.engine === TRANSPORT_ENGINES[transport]) return null;

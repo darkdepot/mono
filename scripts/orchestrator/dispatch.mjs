@@ -19,7 +19,7 @@ import { enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
-import { orchestrationTools, overlayChoices, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
+import { orchestrationTools, overlayChoices, pinToolAddress, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
 import { home, hostKind, processBudget, beforeStateChange } from '../workbench-host.mjs';
 import { sessionDirectory } from '../workbench-profiles.mjs';
 import { sharedToolUrls } from '../transports/codex-cli.mjs';
@@ -151,7 +151,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   if (role === transport.complexRole && !reason?.trim()) throw new Error("complex worker requires --reason");
   if (!transport.handshakeModes.includes(handshake)) throw new Error(transport.transport + " requires handshake " + transport.handshakeModes.join(" or "));
   const capability = deliveryCapability(transport.transport); // MONO-572: the transport's declared delivery capability
-  if (!capability.ok) throw new Error(capability.reason + "; set orchestration.transport to codex-cli on BASE");
+  if (!capability.ok) throw new Error(capability.reason + "; set orchestration.transport to codex-cli, claude-cli or agy-cli on BASE");
   const configuredTools = orchestrationTools(overlayChoices(baseConfig, baseChoices), packRoot);
   requireAuthor(fs.existsSync(worktree) ? worktree : repo); // MONO-543: before the first change, even when no commit follows
   const createdWorktree = prepareWorktree(repo, worktree, branch, base);
@@ -162,7 +162,11 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const actualBranch = git(worktree, "branch", "--show-current");
   if (actualBranch !== branch) throw new Error("existing dispatch worktree has another branch");
   let tools;
-  try { tools = sharedToolUrls(configuredTools, { cwd: worktree }, transport.transport); }
+  try {
+    tools = transport.transport === "agy-cli"
+      ? configuredTools.map(pinToolAddress)
+      : sharedToolUrls(configuredTools, { cwd: worktree }, transport.transport);
+  }
   catch (error) { recordLaunchRefusal(args.root, issue, attempt, error); throw error; }
   const product = productId(config); // MONO-528: the same id as `sim-seats.mjs hold --config`
   if (!product) throw new Error("product slug required");

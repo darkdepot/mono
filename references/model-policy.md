@@ -61,6 +61,8 @@ Legacy `worker-claude` and `second-voice-alt` supply Claude models for
 `worker-default` and `second-voice`. Legacy `autoreview` reads Claude, Codex,
 Kimi and Pi. [Worker roles and transport order](orchestration-dispatch.md#worker-transports).
 
+Worker roles also accept `antigravity`/`agy-cli` (native Google; split `<id>`+effort fuses to `<id>-<effort>`).
+
 Startup reports worker transport conflicts. Launches reject them and pin effort.
 
 [Checks at save and launch](settings-check.md#model-choices).
@@ -99,5 +101,6 @@ before releasing stages or scouts on GPT.
 | --- | --- | --- | --- |
 | `codex-cli` | Pinned id. | Pinned effort. | Unknown. |
 | `claude-cli` | Pin id; match startup. | Explicit, unobserved. | Init + first response; check subscription login separately. |
+| `agy-cli` | Pinned (fused). | Pinned. | `init.model`. |
 | `fallback` | Alias; record alias/id assumption. | Runtime default. | Unknown. |
 | `claude-code-desktop` | Owner selects. | Unverified. | Unverified. |
