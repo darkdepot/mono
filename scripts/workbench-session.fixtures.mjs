@@ -3532,3 +3532,47 @@ test('MONO-859: begin and end agree on neighboring Q-2 list_comments errors whil
   f.sync();
   ok(confirm());
 });
+
+for (const [profile, stage, preload] of [
+  ['claude', 'handoff', false],
+  ['claude-depot', 'research', false],
+  ['claude', 'discovery', true],
+  ['claude-depot', 'handoff', true],
+]) test(`MONO-824: ${profile} ${stage} ${preload ? 'with' : 'without'} preloaded get_issue confirms created issue and blocks spoofing or extra schemas`, t => {
+  const f = fixture(t, profile, stage);
+  f.parent.push(f.call);
+  f.action(use('own', linear + 'get_project', { query: record.id }), record);
+  if (preload) {
+    const loadBoth = use('load-both', 'ToolSearch', { query: 'select:' + linear + 'get_issue,' + linear + 'save_issue' });
+    f.action(loadBoth);
+    f.child.push({ type: 'tool_result', tool_use_id: loadBoth.id, content: [
+      { type: 'tool_reference', tool_name: linear + 'get_issue' },
+      { type: 'tool_reference', tool_name: linear + 'save_issue' },
+    ] });
+    f.sync();
+  } else {
+    f.action(use('load-save', 'ToolSearch', { query: 'select:' + linear + 'save_issue' }), {});
+  }
+  f.action(use('create', linear + 'save_issue', { project, team, title: 'created' }), task);
+  // Before confirming the created issue, premature writes, extra schemas and completion are refused.
+  f.action(use('early-write', linear + 'save_comment', { projectId: project, body: 'early' }), null, /Перечитайте созданную задачу/);
+  f.action(use('early-create', linear + 'save_issue', { project, team, title: 'second' }), null, /Перечитайте созданную задачу/);
+  f.action(use('bad-schema-project', 'ToolSearch', { query: 'select:' + linear + 'get_project' }), null, /схема/);
+  f.action(use('bad-schema-extra', 'ToolSearch', { query: 'select:' + linear + 'get_issue,' + linear + 'save_comment' }), null, /схема/);
+  f.action(use('bad-schema-foreign', 'ToolSearch', { query: 'select:mcp__claude_ai_Linear__get_issue' }), null, /схема/);
+  f.action(use('early-done', 'SubagentHandback', { summary: 'early' }), null, /подтверждения перед возвратом/);
+  if (!preload) {
+    f.action(use('load-read', 'ToolSearch', { query: 'select:' + linear + 'get_issue' }), {});
+  }
+  // Spoofing the returned issue number on get_issue is refused.
+  f.child.push(use('spoof', linear + 'get_issue', { id: issue }), answer('spoof', { ...task, id: 'Q-99' }));
+  f.sync();
+  f.action(use('after-spoof', linear + 'save_comment', { projectId: project, body: 'x' }), null, /цель Linear не совпадает/);
+  f.child.splice(-2);
+  f.sync();
+  // Confirming by UUID with matching key unlocks writes and completion.
+  f.action(use('confirm', linear + 'get_issue', { id: issue }), task);
+  f.action(use('comment', linear + 'save_comment', { issueId: issue, body: 'ok' }), { id: other, issueId: issue, parentId: null });
+  f.finish();
+  ok(f.after());
+});
