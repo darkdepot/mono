@@ -282,6 +282,15 @@ function pinAgy(place, expected, env, home) {
   atomicJson(metadataFile, metadata);
   if (canonical(readJson(metadataFile)) !== canonical(metadata)) throw new Error('Antigravity install metadata read-back differs');
 }
+function uninstallAgy(place, env, home) {
+  const resolvedHome = agyHomeFor(place, home);
+  const bin = findAgyBinary(env, resolvedHome);
+  if (!bin) throw Object.assign(new Error(`Antigravity CLI (agy) not found for ${place.place}`), { code: 'ENOENT' });
+  run(bin, ['plugin', 'uninstall', AGY_PLUGIN_NAME], { env: agyEnv(place, env, resolvedHome) });
+  const pluginDir = path.join(place.place, 'plugins', AGY_PLUGIN_NAME);
+  if (fs.existsSync(pluginDir) || agyEntries(place, env, resolvedHome, bin).some(row => row.name === AGY_PLUGIN_NAME))
+    throw new Error(`Antigravity plugin still present after uninstall at ${place.place}`);
+}
 function put(place, expected, env, original, repo, home) {
   if (place.kind === 'claude') {
     env = { ...env, CLAUDE_CONFIG_DIR: place.place };
@@ -633,7 +642,10 @@ export async function installPack(input, overrides = {}) {
       const required = wb ? [...wb.dirs, activeCodex] : [];
       const exclude = options.removePlaces.map(wb ? profilePath : value => path.resolve(value));
       if (exclude.some(dir => required.includes(dir))) throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
-      const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].filter(dir => !required.includes(dir)).concat(exclude))];
+      // In Workbench, omitting --remove-place brings an active Antigravity place back in,
+      // mirroring how discovered Claude profiles re-enter when no longer excluded.
+      const activeWorkbench = wb && agyBin && !exclude.includes(activeAgy) ? [...required, activeAgy] : required;
+      const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].filter(dir => !activeWorkbench.includes(dir)).concat(exclude))];
       result.removedPlaces = removed;
       places = places.filter(place => !removed.includes(place.place));
       if (!agyBin && !places.some(place => place.kind === 'agy') && !removed.includes(activeAgy)) {
@@ -794,12 +806,16 @@ export async function installPack(input, overrides = {}) {
           if (versions.length > 1) throw new Error('multiple previous versions');
           if (versions.length) prior = target('v' + versions[0]);
           if (prior && place.entries.some(row => row.gitCommitSha !== prior.sha)) {
-            // Only a previously verified Workbench cache can recover a lost proof.
-            // A fallback Git HEAD is not a recorded Codex revision.
+            // Only a previously verified Workbench cache, or this run's own
+            // interrupted Antigravity install whose tree matches the target
+            // release, can recover a missing install proof.
             const known = progress.places?.find(p => p.verified === true && p.place === place.place && p.actual === prior.version);
-            if (!wb || !['codex', 'agy'].includes(place.kind) || !Array.isArray(known?.folders) ||
+            const interruptedAgy = place.kind === 'agy' && prior.sha === expected.sha &&
+              progress.intents.some(intent => intent.place === place.place && intent.tag === prior.tag) &&
+              place.entries.every(row => row.revision === null);
+            if (!interruptedAgy && (!wb || !['codex', 'agy'].includes(place.kind) || !Array.isArray(known?.folders) ||
                 place.entries.some(row => !known.folders.includes(row.installPath)) ||
-                prior.sha !== expected.sha || place.entries.some(row => row.revision !== null))
+                prior.sha !== expected.sha || place.entries.some(row => row.revision !== null)))
               throw new Error(`previous commit differs from release tag: found ${place.entries.map(row => row.gitCommitSha).join(',')}, expected ${prior.sha}`);
             for (const row of place.entries) verifyTree(row.installPath, prior, place.kind);
           }
@@ -840,6 +856,12 @@ export async function installPack(input, overrides = {}) {
       const activeAgyPlace = places.find(place => place.kind === 'agy' && place.place === activeAgy)?.place ?? null;
       if (wb && (!progress.workbench || progress.outcome)) {
         progress.workbench = { ...beginWorkbench(wb, before.map(previousState)), rolesOnly, codex: activeCodex, ...(activeAgyPlace ? { agy: activeAgyPlace } : {}) };
+      }
+      if (progress.workbench?.agy && !activeAgyPlace && removed.includes(progress.workbench.agy)) {
+        const excludedAgy = progress.workbench.agy;
+        delete progress.workbench.agy;
+        if (Array.isArray(progress.workbench.places))
+          progress.workbench.places = progress.workbench.places.filter(row => row.place !== excludedAgy);
       }
       if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex || (progress.workbench.agy ?? null) !== activeAgyPlace))
         throw new Error('Workbench: resume the installation with the original product settings');
@@ -905,12 +927,41 @@ export async function installPack(input, overrides = {}) {
         const observe = (place, desired) => inspect(place, desired, options, !(rollback && wb && place.kind === 'claude'));
         const plan = places.map(place => {
           const desired = rollback ? rollbackRelease(place) : expected;
-          return { place, desired, inspected: desired ? observe(place, desired) : { ...inspect(place, expected, options), expected: null, verified: false, error: 'no previous release to restore' } };
+          if (desired) return { place, desired, inspected: observe(place, desired) };
+          if (rollback && place.kind === 'agy') {
+            const current = installedEntries(place, options.env, options.wave);
+            return {
+              place, desired: null, uninstall: true,
+              inspected: {
+                ...place, expected: null, actual: current.map(row => row.version).join(',') || null,
+                folders: current.map(row => row.installPath).filter(folder => path.isAbsolute(folder ?? '')),
+                verified: current.length === 0 && !fs.existsSync(path.join(place.place, 'plugins', AGY_PLUGIN_NAME)),
+              },
+            };
+          }
+          return { place, desired: null, inspected: { ...inspect(place, expected, options), expected: null, verified: false, error: 'no previous release to restore' } };
         });
         const errors = [];
         for (const item of plan) {
           const { place, desired } = item;
           try {
+            if (item.uninstall) {
+              if (!item.inspected.verified) {
+                const intent = { place: place.place, action: 'uninstall', tag: null, at: new Date().toISOString() };
+                progress.intents.push(intent); persist();
+                try {
+                  refreshHolders();
+                  if (result.holders.some(row => row.state !== 'dead')) throw Object.assign(new Error('holders appeared before replacement'), { waiting: true });
+                  if (options.breaking) quiescence();
+                  uninstallAgy(place, options.env, options.home);
+                  item.inspected = { ...place, expected: null, actual: null, folders: [], verified: true };
+                  intent.result = item.inspected; persist();
+                } catch (error) {
+                  intent.error = error.message; persist(); throw error;
+                }
+              }
+              continue;
+            }
             if (!desired && wb && rollback) continue;
             if (!desired) throw new Error(`no previous release to restore at ${place.place}`);
             for (let attempt = 0; !item.inspected.verified && attempt < 2; attempt++) {
@@ -925,9 +976,21 @@ export async function installPack(input, overrides = {}) {
             }
           } catch (error) { if (!rollback || error.waiting) throw error; errors.push(`${place.place}: ${error.message}`); }
         }
-        result.places = plan.map(({ place, desired, inspected }) => desired ? observe(place, desired) : inspected);
+        result.places = plan.map(({ place, desired, inspected, uninstall }) => {
+          if (desired) return observe(place, desired);
+          if (uninstall) {
+            const current = installedEntries(place, options.env, options.wave);
+            const clean = current.length === 0 && !fs.existsSync(path.join(place.place, 'plugins', AGY_PLUGIN_NAME));
+            return {
+              ...place, expected: null, actual: current.map(row => row.version).join(',') || null,
+              folders: current.map(row => row.installPath).filter(folder => path.isAbsolute(folder ?? '')),
+              verified: clean, ...(!clean ? { error: 'Antigravity plugin still present after rollback uninstall' } : {}),
+            };
+          }
+          return inspected;
+        });
         if (errors.length) throw new Error(errors.join('; '));
-        const failed = result.places.find(place => !place.verified && place.expected !== null);
+        const failed = result.places.find(place => !place.verified && (place.expected !== null || plan.find(row => row.place.place === place.place)?.uninstall));
         if (failed) throw new Error('final all-place verification differs: ' + failed.error);
         // A Workbench pointer must select exactly one active Codex (and Antigravity, if present) copy, as in checkReady.
         if (wb && !rollback && expected.tree.has('scripts/workbench-install.mjs')) {
@@ -941,11 +1004,17 @@ export async function installPack(input, overrides = {}) {
           }
         }
         const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fresh-'));
-        try { for (const place of result.places) if (place.verified) fresh(place, place, options.env, cwd, options.home, plan.find(row => row.place.place === place.place)?.desired); }
+        try {
+          for (const place of result.places) {
+            const desired = plan.find(row => row.place.place === place.place)?.desired;
+            if (place.verified && desired) fresh(place, place, options.env, cwd, options.home, desired);
+          }
+        }
         finally { fs.rmSync(cwd, { recursive: true, force: true }); }
       }
       async function installedWatchers(rollback) {
-        const place = result.places.find(place => place.kind === 'codex' && place.verified) ?? result.places.find(place => place.verified);
+        const place = result.places.find(place => place.kind === 'codex' && place.verified && place.folders.length)
+          ?? result.places.find(place => place.verified && place.folders.length);
         if (!place) return;
         const desired = rollback ? rollbackRelease(place) : expected;
         await watchers(place.folders[0], desired);
@@ -991,7 +1060,7 @@ export async function installPack(input, overrides = {}) {
           else reconcile(true);
           await installedWatchers(true);
           if (wb) try {
-            if (recovery.some(place => !place.previous)) throw new Error('нет прежней версии для части профилей');
+            if (recovery.some(place => !place.previous && place.kind !== 'agy')) throw new Error('нет прежней версии для части профилей');
             withInstallerSettings(options, installLock, () => {
               const { retained = [], active } = progress.workbench;
               if (active) for (const place of retained)

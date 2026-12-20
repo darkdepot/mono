@@ -3265,6 +3265,7 @@ if (args[1] === 'install') {
   fs.cpSync(stage, dest, { recursive: true, verbatimSymlinks: true });
   write(path.join(dest, 'plugin.json'), { name: 'mono', version: fault.agyWrongVersion && version === '1.1.0' ? '1.0.0' : version, description: 'Mono', skills: ['./skills'] });
   if (fault.agyTree && version === '1.1.0') fs.writeFileSync(path.join(dest, 'VERSION'), 'broken\\n');
+  if (fault.agyCrashAfterInstall && version === '1.1.0') { write(path.join(tmp, 'fault.json'), {}); process.kill(process.ppid, 'SIGKILL'); }
   console.log('Installed to ' + dest);
   process.exit(0);
 }
@@ -3505,4 +3506,128 @@ test('Workbench + Deploy release check verifies Antigravity alongside Codex and 
   assert.deepEqual(f.calls().slice(offset).filter(c => c.tool === 'agy'), []);
   const checkWithoutAgy = releaseCheck(f, withoutAgy, '1.3.0');
   assert.equal(checkWithoutAgy.status, 0, checkWithoutAgy.stderr);
+});
+
+test('Antigravity regression: Workbench install without --remove-place brings Antigravity back on a later release', async t => {
+  const f = workbenchFixture(t);
+  const agyPlace = addFakeAgy(f, { tag: 'v1.0.0' });
+  const first = await f.run({ tag: 'v1.2.0', removePlaces: [agyPlace] });
+  assert.equal(first.outcome, 'installed', first.reason ?? JSON.stringify(first));
+  assert.equal(first.places.length, 3);
+  assert.ok(!first.places.some(p => p.kind === 'agy'));
+  assert.equal(fs.readFileSync(path.join(agyPlace, 'plugins/mono/VERSION'), 'utf8').trim(), '1.0.0');
+  assert.equal(releaseCheck(f, first, '1.2.0').status, 0);
+
+  // Installing a later release without --remove-place brings Antigravity back in.
+  addRelease(f, '1.3.0');
+  const second = await f.run({ tag: 'v1.3.0', removePlaces: [] });
+  assert.equal(second.outcome, 'installed', second.reason ?? JSON.stringify(second));
+  assert.equal(second.places.length, 4);
+  const agy = second.places.find(p => p.kind === 'agy');
+  assert.equal(agy?.actual, '1.3.0');
+  assert.equal(agy?.verified, true);
+  assert.equal(read(f.progress('1.3.0')).workbench.agy, agyPlace);
+  assert.equal(read(path.join(agyPlace, 'plugins/mono/.mono-agy-install.json')).tag, 'v1.3.0');
+  const check = releaseCheck(f, second, '1.3.0');
+  assert.equal(check.status, 0, check.stderr);
+});
+
+test('Antigravity regression: first-time Antigravity auth failure uninstalls on rollback and retry installs cleanly', async t => {
+  const f = fixture(t);
+  const agyPlace = addFakeAgy(f);
+  f.fault({ agyLoggedOut: true });
+  const rolledBack = await f.run({ tag: 'v1.1.0' });
+  assert.equal(rolledBack.outcome, 'rolled-back', JSON.stringify(rolledBack));
+  assert.equal(rolledBack.code, 1);
+  assert.match(rolledBack.reason, /not signed in/);
+  assert.ok(rolledBack.places.filter(p => p.kind !== 'agy').every(p => p.expected === '1.0.0' && p.actual === '1.0.0' && p.verified));
+  const agyAfter = rolledBack.places.find(p => p.kind === 'agy');
+  assert.equal(agyAfter.expected, null);
+  assert.equal(agyAfter.actual, null);
+  assert.deepEqual(agyAfter.folders, []);
+  assert.equal(agyAfter.verified, true);
+  assert.equal(fs.existsSync(path.join(agyPlace, 'plugins/mono')), false);
+  assert.ok(!f.calls().some(c => c.tool === 'agy' && c.args[0] === '-p'), 'must not invoke agy -p while signed out');
+
+  // Restore auth and retry: proceeds from rolled-back to installed cleanly.
+  f.fault({});
+  const retried = await f.run({ tag: 'v1.1.0' });
+  assert.equal(retried.outcome, 'installed', JSON.stringify(retried));
+  assert.equal(retried.code, 0);
+  assert.equal(retried.places.length, 4);
+  assert.ok(retried.places.every(p => p.actual === '1.1.0' && p.verified));
+
+  // Same first-time Antigravity auth failure inside Workbench rolls back and retries cleanly.
+  const wf = workbenchFixture(t);
+  const wAgy = addFakeAgy(wf);
+  assert.equal((await wf.run({ tag: 'v1.2.0', removePlaces: [wAgy] })).outcome, 'installed');
+  const priorReady = fs.readFileSync(wf.ready);
+  addRelease(wf, '1.3.0');
+  wf.fault({ agyLoggedOut: true });
+  const wRolled = await wf.run({ tag: 'v1.3.0', removePlaces: [] });
+  assert.equal(wRolled.outcome, 'rolled-back', wRolled.reason ?? JSON.stringify(wRolled));
+  assert.equal(fs.existsSync(path.join(wAgy, 'plugins/mono')), false);
+  assert.deepEqual(fs.readFileSync(wf.ready), priorReady);
+  wf.fault({});
+  const wRetried = await wf.run({ tag: 'v1.3.0', removePlaces: [] });
+  assert.equal(wRetried.outcome, 'installed', wRetried.reason ?? JSON.stringify(wRetried));
+  assert.equal(wRetried.places.find(p => p.kind === 'agy')?.actual, '1.3.0');
+  assert.equal(releaseCheck(wf, wRetried, '1.3.0').status, 0);
+});
+
+test('Antigravity regression: interruption after agy plugin install before metadata write recovers on retry', t => {
+  const f = fixture(t);
+  const agyPlace = addFakeAgy(f, { tag: 'v1.0.0' });
+  f.fault({ agyCrashAfterInstall: true });
+  const first = spawnSync(process.execPath, [f.runner], { env: f.env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(first.signal, 'SIGKILL', first.stdout + first.stderr);
+  assert.equal(read(path.join(f.root, 'control.json')).halt, true);
+  assert.equal(fs.readFileSync(path.join(agyPlace, 'plugins/mono/VERSION'), 'utf8').trim(), '1.1.0');
+  assert.equal(fs.existsSync(path.join(agyPlace, 'plugins/mono/.mono-agy-install.json')), false);
+  const baseline = path.join(f.root, 'landing/install/v1.1.0.json'), baselineBytes = fs.readFileSync(baseline);
+
+  const second = spawnSync(process.execPath, [f.runner], { env: f.env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+  const res = JSON.parse(second.stdout);
+  assert.equal(res.outcome, 'installed', JSON.stringify(res));
+  assert.equal(res.places.length, 4);
+  assert.ok(res.places.every(p => p.actual === '1.1.0' && p.verified));
+  const meta = read(path.join(agyPlace, 'plugins/mono/.mono-agy-install.json'));
+  assert.equal(meta.tag, 'v1.1.0');
+  assert.equal(meta.revision, f.releases['v1.1.0'].sha);
+  assert.deepEqual(fs.readFileSync(baseline), baselineBytes);
+  assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
+});
+
+test('Antigravity regression: unfinished Workbench rollback recovers Claude and Codex when vanished Antigravity is excluded with --remove-place', async t => {
+  const f = workbenchFixture(t);
+  const agyPlace = addFakeAgy(f, { tag: 'v1.0.0' });
+  assert.equal((await f.run({ tag: 'v1.2.0' })).outcome, 'installed');
+  const priorReady = fs.readFileSync(f.ready);
+
+  // Start v1.3.0, fail forward install to enter rollback, and fail rollback once so it stays unfinished.
+  addRelease(f, '1.3.0');
+  const origWatcher = f.host.restartWatcher;
+  f.host.restartWatcher = async () => { throw new Error('interrupted rollback watcher'); };
+  const interrupted = await f.run({ tag: 'v1.3.0' });
+  assert.equal(interrupted.outcome, 'stopped', JSON.stringify(interrupted));
+  assert.equal(read(f.progress('1.3.0')).phase, 'rollback');
+  assert.equal(read(f.progress('1.3.0')).outcome, undefined);
+  assert.equal(read(f.progress('1.3.0')).workbench.agy, agyPlace);
+
+  // Antigravity vanishes before recovery finishes; retrying with --remove-place must restore Claude and Codex.
+  f.host.restartWatcher = origWatcher;
+  fs.rmSync(agyPlace, { recursive: true, force: true });
+  const blocked = await f.run({ tag: 'v1.3.0' });
+  assert.equal(blocked.outcome, 'stopped', JSON.stringify(blocked));
+  assert.match(blocked.reason, /remembered place disappeared/);
+
+  const recovered = await f.run({ tag: 'v1.3.0', removePlaces: [agyPlace] });
+  assert.equal(recovered.outcome, 'rolled-back', recovered.reason ?? JSON.stringify(recovered));
+  assert.equal(recovered.code, 1);
+  assert.equal(recovered.places.length, 3);
+  assert.ok(recovered.places.every(p => p.actual === '1.2.0' && p.verified), JSON.stringify(recovered.places));
+  assert.equal(read(f.progress('1.3.0')).outcome, 'rolled-back');
+  assert.deepEqual(fs.readFileSync(f.ready), priorReady);
+  assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle' });
 });

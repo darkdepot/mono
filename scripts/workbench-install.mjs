@@ -511,8 +511,14 @@ export function verifyRestoredWorkbench(location, journal, places, target, progr
     `${journal.codex}: не восстановлена единственная копия Codex, ожидалась ${ready.version}, найдена ${codex?.actual || 'неизвестная версия'}`);
   if (journal.agy) {
     const agy = places.find(p => p.kind === 'agy' && p.place === journal.agy);
-    requireState(agy?.verified && agy.actual === ready.version && agy.folders.length === 1,
-      `${journal.agy}: не восстановлена единственная копия Antigravity, ожидалась ${ready.version}, найдена ${agy?.actual || 'неизвестная версия'}`);
+    const priorAgy = journal.places?.find(p => p.kind === 'agy' && p.place === journal.agy)?.previous;
+    if (priorAgy) {
+      requireState(agy?.verified && agy.actual === ready.version && agy.folders.length === 1,
+        `${journal.agy}: не восстановлена единственная копия Antigravity, ожидалась ${ready.version}, найдена ${agy?.actual || 'неизвестная версия'}`);
+    } else {
+      requireState(agy?.verified && agy.actual === null && agy.folders.length === 0,
+        `${journal.agy}: не удалена новая копия Antigravity при откате`);
+    }
   }
   checkWorkbenchProfiles(ready, location.home, expected.sha, places);
   const release = checkCaches(ready, expected, true);
