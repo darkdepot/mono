@@ -154,7 +154,6 @@ if(tool==='claude') {
  }
  if(args[1]==='list'){
   const listFault=process.env.PACK_CODEX_LIST_FAULT;
-  if(listFault?.startsWith('timeout')){setTimeout(()=>{},5000);return}
   if(listFault==='invalid-json'){console.log('{');process.exit(0)}
   if(listFault==='refused'){console.error('fixture Codex refusal');process.exit(19)}
   let list=[];if(fs.existsSync(path.join(profile,'config.toml'))){const folder=installed();if(fs.existsSync(folder))list=[{pluginId:'mono@mono-marketplace',enabled:true,version:fs.readFileSync(path.join(folder,'VERSION'),'utf8').trim(),source:{source:'local',path:folder}}]}
@@ -393,15 +392,15 @@ test('Codex list retries a timeout once per read and inspect keeps the first err
       if (file !== 'codex' || args.join(' ') !== listArgs.join(' ')) return original(file, args, options);
       assert.equal(options.timeout, 120_000);
       const fault = faults[calls++];
-      try {
-        return original(file, args, { ...options,
-          ...(fault?.startsWith('timeout') ? { timeout: 500 } : {}),
-          env: { ...options.env, PACK_CODEX_LIST_FAULT: fault ?? '' },
-        });
-      } catch (error) {
-        if (fault === 'timeout-signal' && error.code === 'ETIMEDOUT') delete error.code;
-        throw error;
+      if (fault === 'timeout') {
+        throw Object.assign(new Error('spawnSync codex ETIMEDOUT'), { code: 'ETIMEDOUT', signal: 'SIGTERM', status: null });
       }
+      if (fault === 'timeout-signal') {
+        throw Object.assign(new Error('Command failed: codex plugin list --json'), { signal: 'SIGTERM', status: null });
+      }
+      return original(file, args, { ...options,
+        env: { ...options.env, PACK_CODEX_LIST_FAULT: fault ?? '' },
+      });
     });
     syncBuiltinESMExports();
     t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
@@ -416,7 +415,9 @@ test('Codex list retries a timeout once per read and inspect keeps the first err
       assert.equal(codex.actual, '1.0.0');
       assert.equal(codex.verified, true);
     }
-    assert.equal(f.calls().filter(row => row.tool === 'codex' && row.args.join(' ') === listArgs.join(' ')).length, expectedCalls);
+    const simulatedTimeouts = faults.filter(fault => fault?.startsWith('timeout')).length;
+    assert.equal(calls, expectedCalls);
+    assert.equal(f.calls().filter(row => row.tool === 'codex' && row.args.join(' ') === listArgs.join(' ')).length, expectedCalls - simulatedTimeouts);
   });
 });
 
