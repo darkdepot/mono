@@ -888,7 +888,7 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     const entry = json(path.join(state, "workers.json"))[request.issue];
     // The attempt records each checked profile as its roles see it; the watcher checks exactly these.
     assert.deepEqual(entry.loginTargets.map(({ engine, configDir, uses }) => ({ engine, configDir, uses })),
-      [{ engine: "codex", configDir: codexHome, uses: ["code-review-checker", "remark-check", "worker-default"] }, { engine: "claude", configDir: loginProfile, uses: ["code-review"] }]);
+      [{ engine: "claude", configDir: loginProfile, uses: ["code-review"] }, { engine: "codex", configDir: codexHome, uses: ["code-review-checker", "remark-check", "worker-default"] }]);
     assert.deepEqual(entry.linearPath, { kind: "mcp" });
     assert.ok(starts().at(-1).args.includes(`mcp_servers.${oneOff.name}={url="http://127.0.0.1:9/",enabled=false}`));
     const launch = jsonFromRun({ stdout: fs.readFileSync(entry.log, "utf8").split("\n")[0] });
