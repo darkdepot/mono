@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode, shipBotChecks, stateRoot, resolvedLocation } from './runtime.mjs';
-import { ignoresGreptileCheck, lateFixReceipt, readShipSnapshot, shipPolicyAtBase } from './gate.mjs';
+import { ciRemarkId, ignoresGreptileCheck, lateFixReceipt, readShipSnapshot, shipPolicyAtBase } from './gate.mjs';
 import { effectivePins, pinnedShipPolicy, deliveryTiming } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
@@ -216,7 +216,7 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
     const name = checkName(check);
     if (greptileAppCheck(check) || ignoresGreptileCheck(name, snapshot, policy)) continue;
     const failed = check.__typename === 'StatusContext' ? ['FAILURE', 'ERROR'].includes(check.state) : check.status === 'COMPLETED' && FAILED_RUNS.includes(check.conclusion);
-    if (failed && check.head === head) remarks.push({ id: remarkId(`ci:${name}`), source: 'ci', file: '(pr)', line: 1, title: `CI check failed: ${name}`,
+    if (failed && check.head === head) remarks.push({ id: ciRemarkId(name), source: 'ci', file: '(pr)', line: 1, title: `CI check failed: ${name}`,
       body: clip(`${name}: ${check.conclusion ?? check.state}${check.targetUrl ? ` ${check.targetUrl}` : ''}`, 4000), urgent: false, head,
       digest: digest({ name, conclusion: check.conclusion ?? check.state, head }) });
   }

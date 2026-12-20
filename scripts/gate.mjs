@@ -237,7 +237,12 @@ function carriedRecord(completed, sources, head, base, ancestor) {
     reviewedFiles: [...new Set([...(rest.carried?.reviewedFiles ?? []), ...rounds.flatMap(round => round.reviewedFiles ?? [])])] } };
 }
 const isOpenCiFinding = finding => finding?.class === 'pr-remark' && (finding.source === 'ci' || /^ci /.test(finding.anchor ?? '')) && !['closed', 'rejected'].includes(finding.status);
-const ciRemarkId = value => String(value).replace(/[^A-Za-z0-9_.:/-]/g, '-').slice(0, 200);
+export function ciRemarkId(name) {
+  const raw = String(name);
+  if (/^[A-Za-z0-9_.:/-]{1,197}$/.test(raw) && !raw.includes('--')) return `ci:${raw}`;
+  return `ci:${raw.replace(/[^A-Za-z0-9_.:/-]/g, '-').slice(0, 179)}--${digest(raw).slice(0, 16)}`;
+}
+const ciTitleName = title => /^CI check failed: (.+)$/.exec(title ?? '')?.[1] ?? null;
 const passingCiCheck = check => check?.__typename === 'CheckRun' && check.checkSuite?.app?.slug === 'github-actions' &&
   check.status === 'COMPLETED' && ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(check.conclusion);
 export function greenCiCheckNames(checks, head) {
@@ -255,9 +260,10 @@ export function greenCiCheckNames(checks, head) {
 }
 function ciFindingGreen(finding, greenNames) {
   if (!greenNames.size) return false;
+  const exactName = ciTitleName(finding.title);
+  if (exactName !== null) return greenNames.has(exactName);
   for (const name of greenNames) {
-    if (finding.title === `CI check failed: ${name}`) return true;
-    const id = ciRemarkId(`ci:${name}`);
+    const id = ciRemarkId(name);
     if (finding.anchor === `ci ${id}` || finding.id === id) return true;
   }
   return false;
@@ -356,24 +362,16 @@ const roundElapsed = review => Number.isFinite(timestamp(review.startedAt)) ? `;
 // MONO-512: also the way out after the last not-converged round, never another round.
 export const EXITS = "pick an exit yourself, record it with «Решил сам:» and tell the owner (no question): merge what is done (behind a flag if incomplete) " +
   "and file the rest as successor issues; move the open findings to successor issues; or park the task";
-const isCleanReceipt = (receipt, base, contractDigest) =>
+const isCleanReceipt = (receipt, base, contractDigest, { anyBase = false } = {}) =>
   receipt?.producer === REVIEW_PRODUCER &&
   ACCEPTED.includes(receipt.review?.outcome) &&
-  receipt.base === base &&
+  (anyBase || receipt.base === base) &&
   (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest) &&
   receipt.consistency?.passed !== false &&
   !leftover(receipt.review?.record).some(blocksReviewLanding);
-function remarkSettled(remark, cleanReceipts, record, receipts = []) {
+function remarkSettled(remark, cleanReceipts, record) {
   const [{ key }] = prRemarkFindings([remark]);
   const existing = record?.findings?.find(finding => finding.key === key);
-  if (remark.source === 'ci' && !existing) {
-    return cleanReceipts.some(receipt =>
-      (receipt.prRemarks?.some(prior => canonical(prior) === canonical(remark)) ||
-       (receipt.review?.reusedFrom && receipts.some(src =>
-         src.runId === receipt.review.reusedFrom &&
-         src.prRemarks?.some(prior => canonical(prior) === canonical(remark))))) &&
-      !leftover(receipt.review?.record).some(finding => finding.key === key));
-  }
   if (!existing || !['closed', 'rejected'].includes(existing.status)) return false;
   if (existing.evidence !== remark.body) return false;
   if (remark.urgent && existing.unchecked !== false) return false;
@@ -398,26 +396,26 @@ export function postCleanReason({ receipts = [], base, contractDigest, prRemarks
     .filter(receipt => receipt.review?.spent === true)
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)))
     .at(-1);
-  // A newer clean receipt or same-SHA reuse of the last spent round (e.g. after green CI)
-  // supersedes stale open CI findings still sitting on that older spent round.
-  const latestReuse = latestSpent
+  // Only a newer receipt that re-evaluates or follows the last spent round (never a reuse
+  // of an earlier head) may clear stale open CI findings still sitting on that spent round.
+  const latestAfterSpent = latestSpent
     ? sameScope
-      .filter(receipt => receipt.review?.reusedFrom === latestSpent.runId && receipt.review?.record &&
-        String(receipt.recordedAt) > String(latestSpent.recordedAt))
+      .filter(receipt => receipt.review?.record &&
+        String(receipt.recordedAt) > String(latestSpent.recordedAt) &&
+        (receipt.review.reusedFrom === latestSpent.runId ||
+          (!receipt.review.reusedFrom && isCleanReceipt(receipt, base, contractDigest))))
       .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)))
       .at(-1)
     : null;
-  let activeRecord = latestSpent && String(latestClean.recordedAt) > String(latestSpent.recordedAt)
-    ? latestClean.review.record
-    : record;
-  if (latestReuse && activeRecord === record) {
-    if (!record) activeRecord = latestReuse.review.record;
+  let activeRecord = record;
+  if (latestAfterSpent) {
+    if (!record) activeRecord = latestAfterSpent.review.record;
     else {
-      const reusedOpen = new Set(leftover(latestReuse.review.record).map(finding => finding.key));
-      activeRecord = { ...record, findings: (record.findings ?? []).filter(finding => !isOpenCiFinding(finding) || reusedOpen.has(finding.key)) };
+      const stillOpen = new Set(leftover(latestAfterSpent.review.record).map(finding => finding.key));
+      activeRecord = { ...record, findings: (record.findings ?? []).filter(finding => !isOpenCiFinding(finding) || stillOpen.has(finding.key)) };
     }
   }
-  const unsettled = (prRemarks ?? []).filter(item => !remarkSettled(item, cleanReceipts, activeRecord, sameScope));
+  const unsettled = (prRemarks ?? []).filter(item => !remarkSettled(item, cleanReceipts, activeRecord));
   const unsettledUrgentBot = unsettled.some(item => item.source === 'bot' && item.urgent);
   const open = leftover(activeRecord);
   if (open.some(finding => !isOpenCiFinding(finding) && !(finding.class === 'pr-remark' && finding.source === 'owner') && blocksReviewLanding(finding)) || unsettledUrgentBot)
@@ -971,7 +969,9 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   const roundOpen = (prior, receipts = attemptReceipts) => {
     const postClean = postCleanOf(prior, receipts);
     if (postClean.reason !== null) return postClean.reason !== 'frozen';
-    return strict || hasUrgentBot || prior.onContract < 1 || leftover(prior.record).some(blocksReviewLanding);
+    return strict || hasUrgentBot || prior.onContract < 1 ||
+      receipts.some(receipt => isCleanReceipt(receipt, base, contractDigest, { anyBase: true })) ||
+      leftover(prior.record).some(blocksReviewLanding);
   };
   if (pins && head !== request.head) throw new Error(`collection request mismatch: head; expected ${canonical(head)}`);
   if (pins && !new RegExp(`^preflight-collect:${head}:[1-9][0-9]*$`).test(request.collectionId ?? ""))
@@ -1054,8 +1054,8 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   function workerFixed(prior, verified = workerVerified, dropCi = false) {
     if (strict || prior.onContract < 1 || !verified) return null;
     // Never issue an unreviewed clean receipt for a new head once a clean head already exists.
-    const postClean = postCleanOf(prior, attemptReceipts);
-    if (postClean.cleanHead && !postClean.cleanReceipts.some(receipt => receipt.head === head)) return null;
+    if (attemptReceipts.some(receipt => isCleanReceipt(receipt, base, contractDigest, { anyBase: true })) &&
+        !attemptReceipts.some(receipt => isCleanReceipt(receipt, base, contractDigest) && receipt.head === head)) return null;
     // The attempt's last completed round, on any base: a newer base does not clear its blockers or successors.
     const last = receiptHistory(request.evidenceRoot, request.pins.file).filter(receipt => receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true)
       .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1)?.review ?? null;

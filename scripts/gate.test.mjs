@@ -3434,14 +3434,13 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
   };
   assert.equal(postCleanReason({ receipts: [r1, r2, r2NotConvergedReuse], base: r1.base, contractDigest: r1.review.contractDigest, record: r2.review.record }).reason, 'frozen');
 
-  // 4. Next unrelated commit h3 (whether unpushed, green CI, no prRemarks, or carrying stale ciRemark) is REFUSED; Ship refuses h3.
+  // 4. Next unrelated commit h3 (unpushed without CI remark, or with green CI on h3 even carrying stale ciRemark) is REFUSED; Ship refuses h3.
   const h3 = commit('export const unrelated = 3;\n');
   for (const [n, checks, remarks] of [
     [1, {}, undefined],
-    [2, {}, [ciRemark]],
-    [3, { [h3]: [checkRun(h3, 'validate', 'SUCCESS')] }, undefined],
-    [4, { [h3]: [checkRun(h3, 'validate', 'SUCCESS')] }, [ciRemark]],
-    [5, { [h3]: [checkRun(h3, 'validate', 'SUCCESS')] }, [{ ...ciRemark, head: h2 }]],
+    [2, { [h3]: [checkRun(h3, 'validate', 'SUCCESS')] }, undefined],
+    [3, { [h3]: [checkRun(h3, 'validate', 'SUCCESS')] }, [ciRemark]],
+    [4, { [h3]: [checkRun(h3, 'validate', 'SUCCESS')] }, [{ ...ciRemark, head: h2 }]],
   ]) {
     atomicJson(ghState, checks);
     const req = at(h3, n, remarks);
@@ -3466,4 +3465,376 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
   assert.equal(r4.review.outcome, 'clean');
   assert.equal(r4.review.spent, true);
   assert.ok(reviewCalls(bin).length > callsBeforeReuse, 'genuinely red CI opens a real review round');
+});
+
+test('PR 592 blocker 1: moved base after clean on standard risk runs a review round instead of workerFixed clean', async t => {
+  const { atomicJson } = await import('./runtime.mjs');
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pr592-moved-base-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'orchestrator'),
+    evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
+  for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
+  const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
+  git('init', '-q', '-b', 'review-base');
+  git('add', '.gitignore');
+  git(...author, 'commit', '-q', '-m', 'base-1');
+  git('checkout', '-q', '-b', 'mono/mono-997');
+  fs.mkdirSync(path.join(skills, 'references'), { recursive: true });
+  fs.copyFileSync('references/model-policy.md', path.join(skills, 'references/model-policy.md'));
+  installReviewClis(bin);
+  fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nif [ "$1" = -p ]; then echo fixture-start; else exec /bin/ps "$@"; fi\n', { mode: 0o700 });
+
+  const issue = 'MONO-997', pinsFile = path.join(root, `dispatch/${issue}-a1/pins.json`);
+  fs.mkdirSync(path.join(path.dirname(pinsFile), 'snapshot'), { recursive: true });
+  fs.writeFileSync(path.join(path.dirname(pinsFile), `snapshot/issue-${issue}.md`), '# MONO-997\nMoved base must review new code.\n');
+  const pins = {
+    product: 'mono-agent-workflow', root, worktree: repo, skillsRoot: skills, baseRef: 'review-base',
+    evidenceRoot: evidence, risk: 'standard', critical: null, shipBotMode: 'on-demand', shipBotChecks: [],
+    verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] }, workerWritableRoots: [repo],
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, 'workers.json'), {
+    [issue]: { issue, attempt: 1, stage: 'mono-deliver', worktree: repo, packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 6, pins: binding, pinsVersion: 0 },
+  });
+
+  const reqFile = path.join(scratch, 'request.json');
+  const call = value => { atomicJson(reqFile, value); return spawnSync(process.execPath, ['scripts/gate.mjs', 'preflight', '--request', reqFile], { env, encoding: 'utf8' }); };
+  const commit = (file, text) => { fs.appendFileSync(path.join(repo, file), text); git('add', file); git(...author, 'commit', '-q', '-m', text.trim()); return git('rev-parse', 'HEAD'); };
+  const at = (tip, n = 1) => ({
+    ...pins, head: tip, collect: false, collectionId: `preflight-collect:${tip}:${n}`, pins: binding,
+    workerVerification: { head: tip, exitCode: 0 },
+  });
+  const collect = (req, expected) => {
+    const pending = call(req);
+    assert.equal(pending.status, 2, pending.stdout + pending.stderr);
+    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+    admitRound(root, issue, 1, req);
+    const col = call({ ...req, collect: true });
+    assert.equal(col.status, expected, col.stdout + col.stderr);
+    return JSON.parse(fs.readFileSync(path.join(evidence, `${req.head}.json`), 'utf8')).receipt;
+  };
+
+  // 1. Standard risk: H1 reaches clean on base-1.
+  const h1 = commit('input.mjs', 'export const one = 1;\n');
+  setReview(bin, { findings: [] });
+  const r1 = collect(at(h1), 0);
+  assert.equal(r1.review.outcome, 'clean');
+  assert.equal(r1.review.spent, true);
+
+  // 2. Base updates (review-base moves forward), branch merges base-2 and adds new code on H2.
+  git('checkout', '-q', 'review-base');
+  const base2 = commit('base.mjs', 'export const base = 2;\n');
+  git('checkout', '-q', 'mono/mono-997');
+  git(...author, 'merge', '-q', '--no-edit', 'review-base');
+  const h2 = commit('input.mjs', 'export const two = 2;\n');
+  assert.notEqual(base2, r1.base);
+
+  // Ship refuses unreviewed H2 before a review round runs.
+  await assert.rejects(verifyPreflight(at(h2), { head: h2, baseRefOid: base2 }), /missing or stale review receipt/);
+
+  // 3. Preflight on H2 MUST run a real review round (never workerFixed clean with 0 reviewer calls).
+  const callsBeforeH2 = reviewCalls(bin).length;
+  setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'two', title: 'Moved-base defect', weight: 'P1', danger: false })] });
+  const r2 = collect(at(h2), 1);
+  assert.equal(r2.review.outcome, 'not-converged');
+  assert.equal(r2.review.spent, true, 'moved base after clean must spend a review round, never workerFixed');
+  assert.ok(reviewCalls(bin).length > callsBeforeH2, 'reviewer actually reviewed H2');
+  await assert.rejects(verifyPreflight(at(h2), { head: h2, baseRefOid: base2 }), /review not-converged/);
+
+  // 4. Fixing H2 on H3 also runs a real review round (never workerFixed) and only passes Ship once reviewed clean.
+  const callsBeforeH3 = reviewCalls(bin).length;
+  const h3 = commit('input.mjs', 'export const three = 3;\n');
+  setReview(bin, { findings: [] });
+  const r3 = collect(at(h3), 0);
+  assert.equal(r3.review.outcome, 'clean');
+  assert.equal(r3.review.spent, true, 'new code on moved base after clean never passes via workerFixed');
+  assert.ok(reviewCalls(bin).length > callsBeforeH3, 'reviewer actually reviewed H3');
+  const verified = await verifyPreflight(at(h3), { head: h3, baseRefOid: base2 });
+  assert.match(verified.reason, /review clean/);
+});
+
+test('PR 592 blocker 2: reusing an older clean head never supersedes a later dangerous data finding', async t => {
+  const { atomicJson } = await import('./runtime.mjs');
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pr592-reuse-danger-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'orchestrator'),
+    evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
+  for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
+  const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
+  git('init', '-q', '-b', 'mono/mono-998');
+  git('add', '.gitignore');
+  git(...author, 'commit', '-q', '-m', 'base');
+  git('branch', 'review-base');
+  fs.mkdirSync(path.join(skills, 'references'), { recursive: true });
+  fs.copyFileSync('references/model-policy.md', path.join(skills, 'references/model-policy.md'));
+  installReviewClis(bin);
+  fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nif [ "$1" = -p ]; then echo fixture-start; else exec /bin/ps "$@"; fi\n', { mode: 0o700 });
+
+  const issue = 'MONO-998', pinsFile = path.join(root, `dispatch/${issue}-a1/pins.json`);
+  fs.mkdirSync(path.join(path.dirname(pinsFile), 'snapshot'), { recursive: true });
+  fs.writeFileSync(path.join(path.dirname(pinsFile), `snapshot/issue-${issue}.md`), '# MONO-998\nOld clean reuse must not hide later danger.\n');
+  const pins = {
+    product: 'mono-agent-workflow', root, worktree: repo, skillsRoot: skills, baseRef: 'review-base',
+    evidenceRoot: evidence, risk: 'standard', critical: null, shipBotMode: 'on-demand', shipBotChecks: [],
+    verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] }, workerWritableRoots: [repo],
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, 'workers.json'), {
+    [issue]: { issue, attempt: 1, stage: 'mono-deliver', worktree: repo, packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 6, pins: binding, pinsVersion: 0 },
+  });
+
+  const reqFile = path.join(scratch, 'request.json');
+  const call = value => { atomicJson(reqFile, value); return spawnSync(process.execPath, ['scripts/gate.mjs', 'preflight', '--request', reqFile], { env, encoding: 'utf8' }); };
+  const commit = text => { fs.appendFileSync(path.join(repo, 'input.mjs'), text); git('add', 'input.mjs'); git(...author, 'commit', '-q', '-m', text.trim()); return git('rev-parse', 'HEAD'); };
+  const at = (tip, n = 1, prRemarks = undefined) => ({
+    ...pins, head: tip, collect: false, collectionId: `preflight-collect:${tip}:${n}`, pins: binding,
+    workerVerification: { head: tip, exitCode: 0 }, ...(prRemarks ? { prRemarks } : {}),
+  });
+  const collect = (req, expected) => {
+    const pending = call(req);
+    assert.equal(pending.status, 2, pending.stdout + pending.stderr);
+    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+    admitRound(root, issue, 1, req);
+    const col = call({ ...req, collect: true });
+    assert.equal(col.status, expected, col.stdout + col.stderr);
+    return JSON.parse(fs.readFileSync(path.join(evidence, `${req.head}.json`), 'utf8')).receipt;
+  };
+
+  // 1. H1 reaches clean.
+  const h1 = commit('export const one = 1;\n');
+  setReview(bin, { findings: [] });
+  const r1 = collect(at(h1), 0);
+  assert.equal(r1.review.outcome, 'clean');
+
+  // 2. H2 opens a post-clean round (via owner remark) and raises an open P1 data (dangerous) finding.
+  const h2 = commit('export const two = 2;\n');
+  const ownerRemark = { id: 'IC_owner_data', source: 'owner', file: 'input.mjs', line: 1, title: 'Persist state', body: 'Persist state safely', urgent: false, head: h1 };
+  setReview(bin, { findings: [reviewFinding('input.mjs', { class: 'data', anchor: 'two', title: 'Drops saved rows on write', weight: 'P1', danger: true })] });
+  const r2 = collect(at(h2, 1, [ownerRemark]), 1);
+  assert.equal(r2.review.outcome, 'not-converged');
+  assert.ok(r2.review.record.findings.some(finding => finding.dangerCase === 'data' && !['closed', 'rejected'].includes(finding.status)));
+
+  // 3. Reusing H1 writes a clean receipt with recordedAt > r2.recordedAt and reusedFrom: r1.runId.
+  git('checkout', '-q', '--detach', h1);
+  const r1Reused = collect(at(h1, 2), 0);
+  assert.equal(r1Reused.review.outcome, 'clean');
+  assert.equal(r1Reused.review.reusedFrom, r1.runId);
+  assert.ok(String(r1Reused.recordedAt) > String(r2.recordedAt));
+
+  // 4. H3 with the fix for the P1 data finding MUST open a review round (not be refused by H1's reused clean receipt).
+  git('checkout', '-q', 'mono/mono-998');
+  const h3 = commit('export const fixData = 3;\n');
+  const callsBeforeH3 = reviewCalls(bin).length;
+  setReview(bin, { findings: [] });
+  const r3 = collect(at(h3), 0);
+  assert.equal(r3.review.outcome, 'clean');
+  assert.equal(r3.review.spent, true);
+  assert.ok(reviewCalls(bin).length > callsBeforeH3, 'H3 fix round runs after reuse of older clean head H1');
+});
+
+test('PR 592 blocker 3: repeat CI failure after a green rerun opens a fix round while the check is red', async t => {
+  const { atomicJson } = await import('./runtime.mjs');
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pr592-ci-repeat-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'orchestrator'),
+    evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
+  for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
+  const ghState = path.join(scratch, 'gh-checks.json');
+  atomicJson(ghState, {});
+  const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
+  git('init', '-q', '-b', 'mono/mono-999');
+  git('add', '.gitignore');
+  git(...author, 'commit', '-q', '-m', 'base');
+  git('branch', 'review-base');
+  fs.mkdirSync(path.join(skills, 'references'), { recursive: true });
+  fs.copyFileSync('references/model-policy.md', path.join(skills, 'references/model-policy.md'));
+  installReviewClis(bin);
+  fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nif [ "$1" = -p ]; then echo fixture-start; else exec /bin/ps "$@"; fi\n', { mode: 0o700 });
+  fs.writeFileSync(path.join(bin, 'gh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const headArg = process.argv.slice(2).find(a => a.startsWith('head='));
+const head = headArg ? headArg.slice('head='.length) : '';
+const nodes = (JSON.parse(fs.readFileSync(${JSON.stringify(ghState)}, 'utf8')))[head] || [];
+console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: { contexts: { nodes, pageInfo: { hasNextPage: false, endCursor: null } } } } } } }));
+`, { mode: 0o700 });
+
+  const issue = 'MONO-999', pinsFile = path.join(root, `dispatch/${issue}-a1/pins.json`);
+  fs.mkdirSync(path.join(path.dirname(pinsFile), 'snapshot'), { recursive: true });
+  fs.writeFileSync(path.join(path.dirname(pinsFile), `snapshot/issue-${issue}.md`), '# MONO-999\nRepeat CI failure must open a fix round.\n');
+  const pins = {
+    product: 'mono-agent-workflow', root, worktree: repo, skillsRoot: skills, baseRef: 'review-base',
+    evidenceRoot: evidence, risk: 'standard', critical: null, shipRepo: 'darkdepot/mono', shipBotMode: 'on-demand', shipBotChecks: [],
+    verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] }, workerWritableRoots: [repo],
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, 'workers.json'), {
+    [issue]: { issue, attempt: 1, stage: 'mono-deliver', worktree: repo, packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 6, pins: binding, pinsVersion: 0 },
+  });
+
+  const reqFile = path.join(scratch, 'request.json');
+  const call = value => { atomicJson(reqFile, value); return spawnSync(process.execPath, ['scripts/gate.mjs', 'preflight', '--request', reqFile], { env, encoding: 'utf8' }); };
+  const commit = text => { fs.appendFileSync(path.join(repo, 'input.mjs'), text); git('add', 'input.mjs'); git(...author, 'commit', '-q', '-m', text.trim()); return git('rev-parse', 'HEAD'); };
+  const at = (tip, n = 1, prRemarks = undefined) => ({
+    ...pins, head: tip, collect: false, collectionId: `preflight-collect:${tip}:${n}`, pins: binding,
+    workerVerification: { head: tip, exitCode: 0 }, ...(prRemarks ? { prRemarks } : {}),
+  });
+  const collect = (req, expected) => {
+    const pending = call(req);
+    assert.equal(pending.status, 2, pending.stdout + pending.stderr);
+    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+    admitRound(root, issue, 1, req);
+    const col = call({ ...req, collect: true });
+    assert.equal(col.status, expected, col.stdout + col.stderr);
+    return JSON.parse(fs.readFileSync(path.join(evidence, `${req.head}.json`), 'utf8')).receipt;
+  };
+  const checkRun = (tip, name, conclusion) => ({ __typename: 'CheckRun', name, status: 'COMPLETED', conclusion, checkSuite: { commit: { oid: tip }, app: { slug: 'github-actions' } } });
+
+  // 1. H1 clean.
+  const h1 = commit('export const one = 1;\n');
+  setReview(bin, { findings: [] });
+  assert.equal(collect(at(h1), 0).review.outcome, 'clean');
+
+  // 2. validate red on H2 -> r2 not-converged with open ci:validate.
+  const h2 = commit('export const two = 2;\n');
+  atomicJson(ghState, { [h2]: [checkRun(h2, 'validate', 'FAILURE')] });
+  const ciRemark = { id: 'ci:validate', source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: validate', body: 'validate: FAILURE', urgent: false, head: h2 };
+  setReview(bin, { findings: [reviewFinding('(pr)', { class: 'pr-remark', anchor: 'ci ci:validate', title: 'CI check failed: validate', weight: 'P2', danger: false })] });
+  const r2 = collect(at(h2, 1, [ciRemark]), 1);
+  assert.equal(r2.review.outcome, 'not-converged');
+
+  // 3. validate reruns green on H2 -> r2Clean (reusedFrom: r2.runId).
+  atomicJson(ghState, { [h2]: [checkRun(h2, 'validate', 'SUCCESS')] });
+  const r2Clean = collect(at(h2, 2, [ciRemark]), 0);
+  assert.equal(r2Clean.review.outcome, 'clean');
+  assert.equal(r2Clean.review.reusedFrom, r2.runId);
+
+  // 4. validate fails again; H3 carries the fix and the same remark while validate is red on H3 -> MUST open a review round.
+  const h3 = commit('export const fixRepeatCi = 3;\n');
+  atomicJson(ghState, { [h2]: [checkRun(h2, 'validate', 'FAILURE')], [h3]: [checkRun(h3, 'validate', 'FAILURE')] });
+  const callsBeforeH3 = reviewCalls(bin).length;
+  setReview(bin, { findings: [] });
+  const r3 = collect(at(h3, 1, [ciRemark]), 0);
+  assert.equal(r3.review.outcome, 'clean');
+  assert.equal(r3.review.spent, true);
+  assert.ok(reviewCalls(bin).length > callsBeforeH3, 'repeat CI failure opens a real fix round while validate is red');
+});
+
+test('PR 592 blocker 4: distinct CI check names (unit tests vs unit-tests) never collide or drop a red check', async t => {
+  const { ciRemarkId } = await import('./gate.mjs');
+  const { collectRemarks, requestRemark } = await import('./ship-pr.mjs');
+  const { prRemarkFindings } = await import('./code-review.mjs');
+  const { atomicJson } = await import('./runtime.mjs');
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
+
+  // 1. Distinct check names get distinct valid remark IDs and never collide in collectRemarks / prRemarkFindings / dropGreenCiFindings.
+  assert.notEqual(ciRemarkId('unit tests'), ciRemarkId('unit-tests'));
+  assert.notEqual(ciRemarkId('unit tests'), ciRemarkId('unit_tests'));
+  assert.equal(ciRemarkId('validate'), 'ci:validate');
+  const checkRun = (tip, name, conclusion) => ({ __typename: 'CheckRun', name, status: 'COMPLETED', conclusion, head: tip, checkSuite: { commit: { oid: tip }, app: { slug: 'github-actions' } } });
+  const sampleHead = 'a'.repeat(40);
+  const collected = collectRemarks({
+    snapshot: { head: sampleHead, viewer: 'owner', checks: [checkRun(sampleHead, 'unit tests', 'FAILURE'), checkRun(sampleHead, 'unit-tests', 'FAILURE')], threads: [], botComments: [], reviews: [] },
+  });
+  assert.equal(collected.length, 2);
+  assert.notEqual(collected[0].id, collected[1].id);
+  assert.doesNotThrow(() => prRemarkFindings(collected.map(requestRemark)));
+
+  const redFindingLegacy = reviewed({ key: 'ci-space', class: 'pr-remark', source: 'ci', file: '(pr)', line: 1, anchor: 'ci ci:unit-tests', title: 'CI check failed: unit tests', weight: 'P2', danger: false, firstSeenHead: sampleHead, lastCheckedHead: sampleHead });
+  const redFindingHashed = reviewed({ key: 'ci-space-2', class: 'pr-remark', source: 'ci', file: '(pr)', line: 1, anchor: `ci ${ciRemarkId('unit tests')}`, title: 'CI failed', weight: 'P2', danger: false, firstSeenHead: sampleHead, lastCheckedHead: sampleHead });
+  const onlyHyphenGreen = [checkRun(sampleHead, 'unit-tests', 'SUCCESS'), checkRun(sampleHead, 'unit tests', 'FAILURE')];
+  const kept = dropGreenCiFindings({ outcome: 'not-converged', findings: [redFindingLegacy, redFindingHashed] }, onlyHyphenGreen, sampleHead);
+  assert.equal(kept.findings.length, 2, 'green unit-tests must not drop red unit tests (legacy or hashed id)');
+  const dropped = dropGreenCiFindings({ outcome: 'not-converged', findings: [redFindingLegacy, redFindingHashed] }, [checkRun(sampleHead, 'unit tests', 'SUCCESS')], sampleHead);
+  assert.equal(dropped.findings.length, 0, 'green unit tests drops its own findings');
+
+  // 2. End-to-end preflight: after clean H1, red "unit tests" with green "unit-tests" on H2 MUST open a review round.
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pr592-ci-collision-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'orchestrator'),
+    evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
+  for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
+  const ghState = path.join(scratch, 'gh-checks.json');
+  atomicJson(ghState, {});
+  const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
+  git('init', '-q', '-b', 'mono/mono-1000');
+  git('add', '.gitignore');
+  git(...author, 'commit', '-q', '-m', 'base');
+  git('branch', 'review-base');
+  fs.mkdirSync(path.join(skills, 'references'), { recursive: true });
+  fs.copyFileSync('references/model-policy.md', path.join(skills, 'references/model-policy.md'));
+  installReviewClis(bin);
+  fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nif [ "$1" = -p ]; then echo fixture-start; else exec /bin/ps "$@"; fi\n', { mode: 0o700 });
+  fs.writeFileSync(path.join(bin, 'gh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const headArg = process.argv.slice(2).find(a => a.startsWith('head='));
+const head = headArg ? headArg.slice('head='.length) : '';
+const nodes = (JSON.parse(fs.readFileSync(${JSON.stringify(ghState)}, 'utf8')))[head] || [];
+console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: { contexts: { nodes, pageInfo: { hasNextPage: false, endCursor: null } } } } } } }));
+`, { mode: 0o700 });
+
+  const issue = 'MONO-1000', pinsFile = path.join(root, `dispatch/${issue}-a1/pins.json`);
+  fs.mkdirSync(path.join(path.dirname(pinsFile), 'snapshot'), { recursive: true });
+  fs.writeFileSync(path.join(path.dirname(pinsFile), `snapshot/issue-${issue}.md`), '# MONO-1000\nDistinct CI check names must not collide.\n');
+  const pins = {
+    product: 'mono-agent-workflow', root, worktree: repo, skillsRoot: skills, baseRef: 'review-base',
+    evidenceRoot: evidence, risk: 'standard', critical: null, shipRepo: 'darkdepot/mono', shipBotMode: 'on-demand', shipBotChecks: [],
+    verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] }, workerWritableRoots: [repo],
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, 'workers.json'), {
+    [issue]: { issue, attempt: 1, stage: 'mono-deliver', worktree: repo, packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 6, pins: binding, pinsVersion: 0 },
+  });
+
+  const reqFile = path.join(scratch, 'request.json');
+  const call = value => { atomicJson(reqFile, value); return spawnSync(process.execPath, ['scripts/gate.mjs', 'preflight', '--request', reqFile], { env, encoding: 'utf8' }); };
+  const commit = text => { fs.appendFileSync(path.join(repo, 'input.mjs'), text); git('add', 'input.mjs'); git(...author, 'commit', '-q', '-m', text.trim()); return git('rev-parse', 'HEAD'); };
+  const at = (tip, n = 1, prRemarks = undefined) => ({
+    ...pins, head: tip, collect: false, collectionId: `preflight-collect:${tip}:${n}`, pins: binding,
+    workerVerification: { head: tip, exitCode: 0 }, ...(prRemarks ? { prRemarks } : {}),
+  });
+  const collect = (req, expected) => {
+    const pending = call(req);
+    assert.equal(pending.status, 2, pending.stdout + pending.stderr);
+    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+    admitRound(root, issue, 1, req);
+    const col = call({ ...req, collect: true });
+    assert.equal(col.status, expected, col.stdout + col.stderr);
+    return JSON.parse(fs.readFileSync(path.join(evidence, `${req.head}.json`), 'utf8')).receipt;
+  };
+
+  const h1 = commit('export const one = 1;\n');
+  setReview(bin, { findings: [] });
+  assert.equal(collect(at(h1), 0).review.outcome, 'clean');
+
+  const h2 = commit('export const fixUnitTests = 2;\n');
+  atomicJson(ghState, { [h2]: [checkRun(h2, 'unit-tests', 'SUCCESS'), checkRun(h2, 'unit tests', 'FAILURE')] });
+  const redSpaceRemark = { id: ciRemarkId('unit tests'), source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: unit tests', body: 'unit tests: FAILURE', urgent: false, head: h1 };
+  const callsBeforeH2 = reviewCalls(bin).length;
+  const r2 = collect(at(h2, 1, [redSpaceRemark]), 0);
+  assert.equal(r2.review.outcome, 'clean');
+  assert.equal(r2.review.spent, true);
+  assert.ok(reviewCalls(bin).length > callsBeforeH2, 'red "unit tests" opens a round even when "unit-tests" is green');
 });
