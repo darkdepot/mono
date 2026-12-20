@@ -570,15 +570,19 @@ function checkReady(location, release, cwd) {
     const active = path.resolve(process.env.CODEX_HOME || path.join(home, '.codex'));
     requireState(codex.place === active,
       `другая активная установка Codex в ${active}, ожидалась версия ${version} в ${codex.place}, найденная версия неизвестна`);
-    let found = 'неизвестна';
-    try {
-      const entries = codexEntries(codex, process.env).filter(row => row.pluginId === 'mono@mono-marketplace');
-      found = entries.map(row => row.version).join(', ') || found;
-      if (entries.length !== 1 || entries[0].enabled === false || entries[0].version !== version ||
-          entries[0].source?.path !== codex.folders[0] || codexRef(codex) !== 'v' + version)
-        throw new Error('не совпадают версия, папка или источник');
-    } catch (error) {
-      requireState(false, `не подтверждена регистрация Codex в ${codex.place}, ожидалась версия ${version}, найдена ${found}. ${error.message}`);
+    // A remembered home can still contain the old cache after it switches source.
+    for (const place of progress.places.filter(p => p.kind === 'codex')) {
+      let found = 'неизвестна';
+      try {
+        const entries = codexEntries(place, process.env).filter(row => row.pluginId === 'mono@mono-marketplace');
+        found = entries.map(row => row.version).join(', ') || found;
+        if (entries.some(row => row.enabled === false || row.version !== version) ||
+            canonical(entries.map(row => row.source?.path).sort()) !== canonical([...place.folders].sort()) ||
+            codexRef(place) !== 'v' + version)
+          throw new Error('не совпадают версия, папка или источник');
+      } catch (error) {
+        requireState(false, `не подтверждена регистрация Codex в ${place.place}, ожидалась версия ${version}, найдена ${found}. ${error.message}`);
+      }
     }
   }
   const selected = release ? undefined : [selectProduct(ready, cwd)];
@@ -589,14 +593,17 @@ function checkReady(location, release, cwd) {
     if (!release && !dirs.includes(place.place)) continue;
     requireState(place.verified && place.actual === version && place.folders.length > 0, 'изменился состав установки');
     for (const folder of place.folders) {
-      directory(folder);
-      // Always enumerate the live tree for each profile. Release
-      // acceptance ignores cached proof and hashes all files once more.
-      verifyTree(folder, expected, place.kind, undefined,
-        { verified: !release && released.stamps?.[folder] });
-      if (place.kind === 'codex')
-        requireState(codexProof(folder, process.env, progress.wave).gitCommitSha === sha,
-          `не подтверждён коммит Codex в ${place.place}, ожидалась версия ${version}, найдена ${place.actual}`);
+      try {
+        directory(folder);
+        // Release acceptance ignores cached proof and hashes all files once more.
+        verifyTree(folder, expected, place.kind, undefined,
+          { verified: !release && released.stamps?.[folder] });
+        if (place.kind === 'codex' && codexProof(folder, process.env, progress.wave).gitCommitSha !== sha)
+          throw new Error('не подтверждён коммит Codex');
+      } catch (error) {
+        if (place.kind !== 'codex') throw error;
+        requireState(false, `Codex в ${place.place}, ожидалась версия ${version}, найдена ${place.actual}. ${error.message}`);
+      }
     }
   }
   let bundles;

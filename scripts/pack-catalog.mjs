@@ -14,21 +14,28 @@ export function releaseGit(repo, env) {
 // Only an absent record outside a wave allows Git. Keep the recorded
 // revision separate: Workbench recovery concerns lost metadata, not HEAD.
 export function codexProof(folder, env, wave) {
-  const unknown = { gitCommitSha: null, revision: null, lastUpdated: null };
-  if (!path.isAbsolute(folder ?? '')) return unknown;
+  // Only null proves a missing revision. A read failure leaves it unknown.
+  const unreadable = { gitCommitSha: null, revision: undefined, lastUpdated: null };
+  const missing = { ...unreadable, revision: null };
+  if (!path.isAbsolute(folder ?? '')) return unreadable;
   try {
     const file = path.join(folder, '.codex-marketplace-install.json');
     const info = fs.lstatSync(file, { throwIfNoEntry: false });
     if (info) {
-      if (!info.isFile()) return unknown;
+      if (!info.isFile()) return unreadable;
       const revision = JSON.parse(fs.readFileSync(file, 'utf8'))?.revision ?? null;
       return { gitCommitSha: info.nlink === 1 ? revision : null, revision, lastUpdated: info.mtime.toISOString() };
     }
-    // Do not borrow HEAD from a parent checkout containing the cache.
-    if (wave === false && fs.lstatSync(path.join(folder, '.git')).isDirectory())
-      return { ...unknown, gitCommitSha: releaseGit(folder, env)('--git-dir=.git', 'rev-parse', 'HEAD') };
-  } catch { /* Unreadable or malformed proof cannot verify a copy. */ }
-  return unknown;
+  } catch (error) {
+    // An interrupted JSON write can still use the existing Workbench repair.
+    return error instanceof SyntaxError ? missing : unreadable;
+  }
+  // Do not borrow HEAD from a parent checkout containing the cache.
+  if (wave === false) try {
+    if (fs.lstatSync(path.join(folder, '.git')).isDirectory())
+      return { ...missing, gitCommitSha: releaseGit(folder, env)('--git-dir=.git', 'rev-parse', 'HEAD') };
+  } catch { /* No usable Git proof. */ }
+  return missing;
 }
 
 // Accept the literal table emitted by the CLI; refuse ambiguous/unsupported TOML
@@ -36,7 +43,7 @@ export function codexProof(folder, env, wave) {
 export function codexMarketplace(place) {
   const file = path.join(place.place, 'config.toml');
   if (!fs.existsSync(file)) return null;
-  const sections = [...fs.readFileSync(file, 'utf8').matchAll(/(?:^|\n)\[marketplaces\.(?:mono-marketplace|"mono-marketplace")\]\s*\n([\s\S]*?)(?=\n\[|$)/g)];
+  const sections = [...fs.readFileSync(file, 'utf8').matchAll(/(?:^|\n)[ \t]*\[[ \t]*marketplaces[ \t]*\.[ \t]*(?:mono-marketplace|"mono-marketplace"|'mono-marketplace')[ \t]*\][ \t]*(?:#[^\n]*)?\r?\n([\s\S]*?)(?=\n[ \t]*\[|$)/g)];
   if (!sections.length) return null;
   if (sections.length !== 1) throw new Error('ambiguous Codex marketplace table');
   return sections[0][1];

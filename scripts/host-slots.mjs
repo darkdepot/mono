@@ -96,6 +96,7 @@ function claimOne(file, label) {
   catch (error) { if (error.code === 'EEXIST') return null; throw error; }
   finally { try { fs.unlinkSync(temp); } catch {} }
 }
+let warnedCleanup = false;
 function reclaim(file, beforeReclaim) {
   let fd;
   try { fd = fs.openSync(file, 'r'); } catch { return; } // Gone or unreadable: never evict.
@@ -104,7 +105,14 @@ function reclaim(file, beforeReclaim) {
     beforeReclaim?.();
     // Claim files are immutable. Serialize cleaners on the inode we read,
     // keeping it open so it cannot be recycled under a replacement.
-    if (!tryDescriptorLock(fd, { exclusive: true, label: 'host slot cleanup' })) return;
+    try {
+      if (!tryDescriptorLock(fd, { exclusive: true, label: 'host slot cleanup' })) return;
+    } catch (error) {
+      // No safe cleanup here. Other slots can still be claimed normally.
+      if (!warnedCleanup) process.stderr.write(`mono host slots: ${error.message}; leaving ${file} in place\n`);
+      warnedCleanup = true;
+      return;
+    }
     const seen = fs.fstatSync(fd, { bigint: true });
     const current = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
     if (current?.ino !== seen.ino || current.dev !== seen.dev) return;

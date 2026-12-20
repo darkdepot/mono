@@ -175,3 +175,16 @@ test('a competing cleanup waits for the stale file lock and can proceed after it
   owner.release();
   assert.deepEqual(fs.readdirSync(dir), []);
 });
+
+test('a missing lock helper leaves the stale file intact and allows a free second slot', async t => {
+  const dir = scratch(t), file = path.join(dir, 'slot-1'), saved = process.env.PATH;
+  fs.writeFileSync(file, 'stale');
+  try {
+    process.env.PATH = dir;
+    const owner = await acquireHostSlot({ dir, count: 2, signal: AbortSignal.timeout(3000) });
+    try {
+      assert.equal(owner.slot, 2);
+      assert.equal(fs.readFileSync(file, 'utf8'), 'stale');
+    } finally { owner.release(); }
+  } finally { process.env.PATH = saved; }
+});

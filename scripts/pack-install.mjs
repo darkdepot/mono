@@ -675,9 +675,10 @@ export async function installPack(input, overrides = {}) {
           if (prior && place.entries.some(row => row.gitCommitSha !== prior.sha)) {
             // Only a previously verified Workbench cache can recover a lost proof.
             // A fallback Git HEAD is not a recorded Codex revision.
-            const known = progress.places?.find(p => p.verified && p.place === place.place && p.actual === prior.version);
-            if (!wb || place.kind !== 'codex' || !known || place.entries.some(row => !known.folders?.includes(row.installPath)) ||
-                prior.sha !== expected.sha || place.entries.some(row => row.revision != null))
+            const known = progress.places?.find(p => p.verified === true && p.place === place.place && p.actual === prior.version);
+            if (!wb || place.kind !== 'codex' || !Array.isArray(known?.folders) ||
+                place.entries.some(row => !known.folders.includes(row.installPath)) ||
+                prior.sha !== expected.sha || place.entries.some(row => row.revision !== null))
               throw new Error('previous commit differs from release tag');
             for (const row of place.entries) verifyTree(row.installPath, prior, place.kind);
           }
@@ -717,6 +718,10 @@ export async function installPack(input, overrides = {}) {
       }
       if (wb && (!progress.workbench || progress.outcome)) {
         progress.workbench = { ...beginWorkbench(wb, before.map(previousState)), rolesOnly, codex: activeCodex };
+      } else if (wb && !resumingRollback) {
+        // A saved rollback plan (for example before verifyDrain) is not proof
+        // of the current copies. Recheck without replacing the rollback plan.
+        for (const place of before) if (place.kind === 'codex') previousState(place);
       }
       if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex))
         throw new Error('Workbench: resume the installation with the original product settings');
@@ -741,7 +746,7 @@ export async function installPack(input, overrides = {}) {
       atomicJson(control, { ...saved, halt: true }); paused = true;
       const apply = (place, desired) => {
         if (rolesOnly) throw new Error('Workbench: plugin changed during role preparation');
-        const pinOnly = inspect(place, desired, options, false).verified;
+        const { verified: pinOnly, actual } = inspect(place, desired, options, false);
         const intent = { place: place.place, action: pinOnly ? 'pin' : progress.phase, tag: desired.tag, at: new Date().toISOString() };
         progress.intents.push(intent); persist();
         try {
@@ -758,7 +763,11 @@ export async function installPack(input, overrides = {}) {
             run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
           } else pinCodex(place, desired.tag, options.env);
         }
-        catch (error) { intent.error = error.message; persist(); throw error; }
+        catch (error) {
+          const failure = place.kind === 'codex' && !error.waiting
+            ? new Error(`${versionContext(place, desired, actual)}: ${error.message}`, { cause: error }) : error;
+          intent.error = failure.message; persist(); throw failure;
+        }
         return intent;
       };
       function reconcile(rollback) {
@@ -794,6 +803,12 @@ export async function installPack(input, overrides = {}) {
         if (errors.length) throw new Error(errors.join('; '));
         const failed = result.places.find(place => !place.verified && place.expected !== null);
         if (failed) throw new Error('final all-place verification differs: ' + failed.error);
+        // A Workbench pointer must select exactly one active Codex cache, as in checkReady.
+        if (wb && !rollback && expected.tree.has('scripts/workbench-install.mjs')) {
+          const active = result.places.find(place => place.place === activeCodex);
+          if (active.folders.length !== 1)
+            throw new Error(`${versionContext(active, expected, active.actual)}: expected one active Codex copy`);
+        }
         const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fresh-'));
         try { for (const place of result.places) if (place.verified) fresh(place, place, options.env, cwd); }
         finally { fs.rmSync(cwd, { recursive: true, force: true }); }
