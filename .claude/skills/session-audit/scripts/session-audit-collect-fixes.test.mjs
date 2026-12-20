@@ -321,4 +321,45 @@ test("MONO-879 review fixes: non-string Read file_path never hides unknown recor
     assert.equal(fork.forkCopiesSkipped, 4);
     assert.equal(report.skipped.find((s) => s.file === parentFile)?.reason, "unparsable");
   }
+
+  // 4. Corrupt audit session mentioning a worker UUID alongside another parent does not exclude the worker;
+  //    and a corrupt audit subagent does not exclude its non-audit parent session.
+  {
+    const root = scratch(t);
+    const repo = makePackRepo(path.join(root, "pack-repo"));
+    const built = buildWorld(root, { repo });
+    const data = path.join(root, "data");
+    fs.mkdirSync(data, { recursive: true });
+    // Mention IDS.childWorker (whose real parent is IDS.owner) in the corrupt audit session's tool output.
+    const auditFile = path.join(built.projectDir, `${AUDIT_SESSION}.jsonl`);
+    const cAudit = claude(AUDIT_SESSION, built.alpha);
+    fs.appendFileSync(auditFile, [
+      JSON.stringify({
+        ...cAudit.user(at(BOUNDARY, 90), "audit output"),
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-mention", content: `seen worker ${IDS.childWorker}` }] },
+      }),
+      "{corrupt audit tail",
+    ].join("\n") + "\n");
+    fs.utimesSync(auditFile, new Date(NOW), new Date(NOW));
+
+    // Add a corrupt subagent that loaded session-audit under IDS.owner (a real non-audit session).
+    const ownerSubDir = path.join(built.projectDir, IDS.owner, "subagents");
+    fs.mkdirSync(ownerSubDir, { recursive: true });
+    const cSub = claude(IDS.owner, built.alpha);
+    const ownerAuditSub = path.join(ownerSubDir, "agent-subaudit123.jsonl");
+    jsonl(ownerAuditSub, [
+      { ...cSub.load(at(BOUNDARY, 91), path.join(built.alpha, ".claude", "skills", "session-audit"), "audit body"), isSidechain: true, agentId: "subaudit123" },
+    ]);
+    fs.appendFileSync(ownerAuditSub, "{corrupt subagent line\n");
+    fs.writeFileSync(path.join(ownerSubDir, "agent-subaudit123.meta.json"), JSON.stringify({ agentType: "general-purpose" }));
+    fs.utimesSync(ownerAuditSub, new Date(NOW), new Date(NOW));
+
+    const env = { PATH: process.env.PATH, HOME: built.home, SESSION_AUDIT_HOME: data, SESSION_AUDIT_REPO: repo };
+    const result = run(env, ["collect", "--session", AUDIT_SESSION, "--now", NOW]);
+    assert.equal(result.status, 0, result.stderr);
+    const map = JSON.parse(fs.readFileSync(result.out.map, "utf8"));
+    assert.ok(map.sessions.find((s) => s.ids.includes(IDS.childWorker)), "childWorker stays in map when also printed by owner");
+    assert.ok(map.sessions.find((s) => s.ids.includes(IDS.owner)), "owner stays in map when its subagent loaded session-audit and had a corrupt line");
+    assert.equal(map.sessions.find((s) => s.id === `agent-${IDS.auditAgent}`), undefined, "real audit subagent stays excluded");
+  }
 });

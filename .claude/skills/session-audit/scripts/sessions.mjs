@@ -564,19 +564,21 @@ export function isForkCopy(session, event, parentKeys) {
 }
 
 // The headless child whose id is printed in exactly one other session's output.
-function outputParent(session, sessions) {
-  const parents = sessions.filter((other) => other !== session && session.ids.some((id) => other.outputIds.has(id.toLowerCase())));
+function outputParent(session, sessions, extraParents = []) {
+  const candidates = [...sessions, ...extraParents];
+  const parents = candidates.filter((other) => other !== session && !other.ids.some((id) => session.ids.includes(id)) &&
+    session.ids.some((id) => other.outputIds.has(id.toLowerCase())));
   return parents.length === 1 ? parents[0] : null;
 }
 
-export function describeSessions({ sessions, window, config, env, orchRoot, forkParentKeys, revisit = new Set(), extraAuditIds = new Set(), extraAuditOutputIds = new Set() }) {
+export function describeSessions({ sessions, window, config, env, orchRoot, forkParentKeys, revisit = new Set(), skippedAuditSessions = [] }) {
   const excluded = { noMonoLoad: 0, audit: 0, configured: 0, noNewEvents: 0 };
-  const auditIds = new Set(extraAuditIds);
+  const auditIds = new Set();
+  for (const skipped of skippedAuditSessions) {
+    for (const id of skipped.ids) auditIds.add(id);
+  }
   for (const session of sessions) {
     if (session.loads.some((load) => load.audit)) session.ids.forEach((id) => auditIds.add(id));
-    if (isHeadless(session, config) && session.ids.some((id) => extraAuditOutputIds.has(id.toLowerCase()))) {
-      session.ids.forEach((id) => auditIds.add(id));
-    }
   }
   // Subagents, Codex children and headless runs started by an audit session
   // (linked as below) are part of it, to any depth.
@@ -585,7 +587,7 @@ export function describeSessions({ sessions, window, config, env, orchRoot, fork
     for (const session of sessions) {
       if (session.ids.some((id) => auditIds.has(id))) continue;
       let parentId = session.subagent?.parentId || session.parentThread || session.forkedFrom || null;
-      if (!parentId && isHeadless(session, config)) parentId = outputParent(session, sessions)?.id ?? null;
+      if (!parentId && isHeadless(session, config)) parentId = outputParent(session, sessions, skippedAuditSessions)?.id ?? null;
       const parent = parentId ? sessions.find((other) => other.ids.includes(parentId)) : null;
       if (parentId && (auditIds.has(parentId) || parent?.ids.some((id) => auditIds.has(id)))) {
         session.ids.forEach((id) => auditIds.add(id));
@@ -675,8 +677,7 @@ export function loadAllSessions({ config, env, index, window, problems }) {
   const since = Date.parse(window.start);
   const skipped = [];
   const skippedFiles = new Set();
-  const extraAuditIds = new Set();
-  const extraAuditOutputIds = new Set();
+  const skippedAuditSessions = [];
   const infos = [];
   const recordSkipped = (entry) => {
     if (skippedFiles.has(entry.file)) return;
@@ -689,9 +690,12 @@ export function loadAllSessions({ config, env, index, window, problems }) {
   const recordAuditHints = (info) => {
     if (!info || !info.loads.some((load) => load.audit)) return;
     const id = info.subagent ? `agent-${info.subagent.agentId}` : info.fileId;
-    if (id) extraAuditIds.add(id);
-    for (const sid of info.recordSessionIds || []) extraAuditIds.add(sid);
-    for (const oid of info.outputIds || []) extraAuditOutputIds.add(oid);
+    const ids = new Set(id ? [id] : []);
+    // A Claude subagent carries its parent's sessionId in recordSessionIds; never mark the parent as audit.
+    if (!info.subagent) {
+      for (const sid of info.recordSessionIds || []) ids.add(sid);
+    }
+    skippedAuditSessions.push({ id: id || [...ids][0] || null, ids: [...ids], outputIds: info.outputIds || new Set() });
   };
   const inspect = (entries, host) => {
     for (const entry of entries) {
@@ -745,7 +749,7 @@ export function loadAllSessions({ config, env, index, window, problems }) {
   }
   skipped.sort((a, b) => a.file.localeCompare(b.file));
   const tails = sessions.flatMap((session) => session.tails.map(({ file, offset, line }) => ({ session: session.id, file, offset, line })));
-  return { sessions, forkParentKeys: parentKeys, tails, skipped, extraAuditIds, extraAuditOutputIds };
+  return { sessions, forkParentKeys: parentKeys, tails, skipped, skippedAuditSessions };
 }
 
 // Event keys of a fork's parent, found by id in every Codex root regardless of file time.
