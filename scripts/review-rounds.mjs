@@ -167,7 +167,8 @@ export function readTaskChangeResolutions(file) {
 // MONO-482 review: the run's host rights reach every attempt of the root, so the control files of every attempt
 // directory under dispatch/ are judged (a later attempt's directory created during the run too), not only its own.
 const attemptDirectories = (pinsFile, reader) => {
-  const own = path.dirname(pinsFile), dispatch = path.dirname(own);
+  const own = path.dirname(pinsFile);
+  const dispatch = path.basename(path.dirname(own)) === "dispatch" ? path.dirname(own) : path.join(hostRunRoot(pinsFile), "dispatch");
   const stat = reader.stat(dispatch);
   if (stat && !stat.isDirectory()) { reader.invalidDirectory(dispatch); return []; }
   if (!stat) return [];
@@ -284,7 +285,8 @@ export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = nu
         return true;
       } : undefined;
       const bytes = entry.isFile() ? reader.bytes(file, classify) : null;
-      let ours = decision || (coveredHistory && !scopedHead);
+      const releaseRecord = !history && directory === evidenceRoot && resolvedLocation(path.dirname(pinsFile)) === resolvedLocation(evidenceRoot) && /^[a-f0-9]{40,64}\.json$/i.test(name);
+      let ours = decision || releaseRecord || (coveredHistory && !scopedHead);
       let receipt;
       if (bytes && (!ours || indexHistory)) {
         try { receipt = JSON.parse(bytes)?.receipt; } catch {}
@@ -626,7 +628,7 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, { historyDirectorie
 // running or unrecovered, so a legitimate grant, retry or task change is never taken for a planted one.
 // Both reservations and markers conflict on issue history and the mutable
 // head shortcut. Unknown or older markers still own the entire root.
-const collectionHead = id => /^preflight-collect:([a-f0-9]{40}):[1-9][0-9]*$/.exec(id)?.[1];
+const collectionHead = id => /^preflight-collect:([a-f0-9]{40}):[1-9][0-9]*$/.exec(id)?.[1] ?? null;
 function conflictsWith(pinsFile, head, otherPins, otherHead) {
   return !head || !otherHead || head === otherHead || !issueOf(pinsFile) ||
     !otherPins || !issueOf(otherPins) || issueOf(pinsFile) === issueOf(otherPins);
@@ -657,6 +659,8 @@ function evidenceRoots(root) {
     const evidenceRoot = readRunRecord(pinsFile)?.evidenceRoot;
     if (typeof evidenceRoot === "string" && path.isAbsolute(evidenceRoot)) roots.add(evidenceRoot);
   }
+  const releaseVerification = path.join(root, "landing", "release-verification");
+  if (fs.existsSync(path.join(releaseVerification, "verification"))) roots.add(releaseVerification);
   return roots;
 }
 

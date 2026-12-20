@@ -1847,9 +1847,20 @@ running sessions to load new rules. Exact commands and allowed service files:
 
 For Workbench the [full installer](references/install.md#mono-in-linear-workbench)
 `scripts/pack-install.mjs` handles holders, pauses and rollback. Run it even
-if the plugin caches already match. Admission alone cannot close the release. Its fake-CLI fixtures run with a
+if the plugin caches already match. Admission alone cannot close the release.
+When `orchestration.delivery.releaseVerification` is `true` on the release commit
+or on the previous published release (highest semver version below the tag with
+`draft: false`), pack releases go through `scripts/pack-release.mjs` (`verify`
+runs `orchestration.dispatch.verification` from the release commit via
+`runHostVerification`/`settleHostRun` and writes `landing/release-verification/<tree>.json`
+with failed checks and history; `publish` validates the green record, posts
+GitHub status `mono/release-verification`, and pushes the tag), `.github/workflows/release.yml`
+verifies `mono/release-verification` before creating the release page, and
+`scripts/pack-install.mjs` requires both the matching record and green status
+under lock right before replacing files, independent of `testerMode`. Its fake-CLI fixtures run with a
 temporary HOME: `node --test scripts/deploy.test.mjs
-node --test scripts/pack-install.test.mjs`; do not use owner profiles.
+node --test scripts/pack-install.test.mjs
+node --test scripts/pack-release.test.mjs`; do not use owner profiles.
 
 To try unreleased code without installation, launch Claude from the checkout with
 `claude --plugin-dir "$PWD"`, or open `skills/<skill>/SKILL.md` from Codex in that

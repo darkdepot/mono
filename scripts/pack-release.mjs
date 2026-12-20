@@ -1,0 +1,435 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { atomicJson, canonical, isMain, readJson, withLock } from "./runtime.mjs";
+import { dispatchVerification, readBaseConfig } from "./settings.mjs";
+import { runHostVerification } from "./gate.mjs";
+import { directoryEntries, recoverHostRun, settleHostRun } from "./review-rounds.mjs";
+
+export const RELEASE_VERIFICATION_CONTEXT = "mono/release-verification";
+export const RELEASE_VERIFICATION_DIR = "landing/release-verification";
+
+const TAG_PATTERN = /^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+const COMMIT_PATTERN = /^[a-f0-9]{40}$/;
+const TREE_PATTERN = /^[a-f0-9]{40,64}$/;
+const REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function cleanGitEnv(env = process.env) {
+  const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("GIT_")));
+  return { ...clean, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null", GIT_NO_LAZY_FETCH: "1" };
+}
+
+function git(repo, args, env = process.env) {
+  return execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", ...args],
+    { cwd: repo, env: cleanGitEnv(env), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+export function resolveCommit(repo, ref, env = process.env) {
+  const sha = git(repo, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], env);
+  if (!COMMIT_PATTERN.test(sha)) throw new Error(`invalid commit for ${ref}: ${sha}`);
+  return sha;
+}
+
+export function resolveTree(repo, commit, env = process.env) {
+  const tree = git(repo, ["rev-parse", "--verify", "--end-of-options", `${commit}^{tree}`], env);
+  if (!TREE_PATTERN.test(tree)) throw new Error(`invalid tree for ${commit}: ${tree}`);
+  return tree;
+}
+
+export function compareSemver(leftTag, rightTag) {
+  const left = TAG_PATTERN.exec(leftTag ?? ""), right = TAG_PATTERN.exec(rightTag ?? "");
+  if (!left || !right) return null;
+  for (let i = 1; i <= 3; i++) {
+    const a = BigInt(left[i]), b = BigInt(right[i]);
+    if (a !== b) return a < b ? -1 : 1;
+  }
+  if (!left[4] && !right[4]) return 0;
+  if (!left[4] || !right[4]) return left[4] ? -1 : 1;
+  const a = left[4].split("."), b = right[4].split(".");
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const numA = /^\d+$/.test(a[i]), numB = /^\d+$/.test(b[i]);
+    if (numA && numB) {
+      const va = BigInt(a[i]), vb = BigInt(b[i]);
+      if (va !== vb) return va < vb ? -1 : 1;
+    } else if (numA !== numB) return numA ? -1 : 1;
+    else if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+}
+
+export function parseGithubRepo(repo, { env = process.env, githubRepo } = {}) {
+  const explicit = githubRepo ?? env?.GH_REPO;
+  if (typeof explicit === "string" && REPO_SLUG_PATTERN.test(explicit.trim())) return explicit.trim();
+  let remote;
+  try { remote = git(repo, ["remote", "get-url", "origin"], env); }
+  catch { return null; }
+  const match = /^(?:https?:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(remote);
+  return match && REPO_SLUG_PATTERN.test(match[1]) ? match[1] : null;
+}
+
+export function releaseVerificationFile(root, tree) {
+  if (!TREE_PATTERN.test(tree ?? "")) throw new Error(`invalid tree hash: ${tree}`);
+  return path.join(root, RELEASE_VERIFICATION_DIR, `${tree}.json`);
+}
+
+export function parseFailedChecks(text, fallback = "verification failed") {
+  const names = [];
+  const add = raw => {
+    const clean = String(raw ?? "").trim().replace(/\s+\(\d+(?:\.\d+)?m?s\)$/, "").trim();
+    if (clean && !names.includes(clean)) names.push(clean);
+  };
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    let match;
+    if ((match = /^\s*not ok \d+\s+-\s+(.+)$/.exec(line))) add(match[1]);
+    else if ((match = /^\s*✖\s+(.+)$/.exec(line))) add(match[1]);
+    else if ((match = /^\s*FAIL[:\s]+(.+)$/.exec(line))) add(match[1]);
+  }
+  if (!names.length) add(fallback);
+  return names;
+}
+
+function validateEntry(entry) {
+  if (!object(entry)) return "запись должна быть JSON-объектом";
+  if (!TREE_PATTERN.test(entry.tree ?? "")) return "неверное поле tree";
+  if (!COMMIT_PATTERN.test(entry.commit ?? "")) return "неверное поле commit";
+  if (typeof entry.command !== "string" || !entry.command.trim()) return "неверное поле command";
+  if (!Array.isArray(entry.args) || entry.args.some(arg => typeof arg !== "string")) return "неверное поле args";
+  if (!["green", "red"].includes(entry.result)) return "поле result должно быть green или red";
+  if (!Array.isArray(entry.failed) || entry.failed.some(item => typeof item !== "string" || !item.trim())) return "неверное поле failed";
+  if (entry.result === "green" && entry.failed.length > 0) return "у зелёной записи список failed должен быть пустым";
+  if (entry.result === "red" && entry.failed.length === 0) return "у красной записи должен быть список упавших проверок";
+  if (typeof entry.startedAt !== "string" || !Number.isFinite(Date.parse(entry.startedAt))) return "неверное поле startedAt";
+  if (typeof entry.finishedAt !== "string" || !Number.isFinite(Date.parse(entry.finishedAt))) return "неверное поле finishedAt";
+  return null;
+}
+
+export function validateReleaseVerificationRecord(record, { tree, command, args }) {
+  const err = validateEntry(record);
+  if (err) return { ok: false, reason: err };
+  if (!Array.isArray(record.history)) return { ok: false, reason: "поле history должно быть списком" };
+  for (const item of record.history) {
+    if (Object.hasOwn(item ?? {}, "history")) return { ok: false, reason: "элемент history не должен содержать history" };
+    const itemErr = validateEntry(item);
+    if (itemErr) return { ok: false, reason: `неверная запись в history: ${itemErr}` };
+  }
+  if (record.tree !== tree) return { ok: false, reason: `дерево записи ${record.tree} не совпадает с ${tree}` };
+  if (record.command !== command || canonical(record.args) !== canonical(args)) {
+    return { ok: false, reason: `команда записи (${record.command} ${record.args.join(" ")}) не совпадает с настройками коммита (${command} ${args.join(" ")})` };
+  }
+  if (record.result !== "green") {
+    return { ok: false, reason: `проверка выпуска красная (${record.failed.join(", ")})` };
+  }
+  return { ok: true };
+}
+
+export function readAndValidateReleaseRecord({ root, repo, commit, env = process.env }) {
+  if (!path.isAbsolute(root ?? "")) throw new Error("absolute --root required");
+  const sha = resolveCommit(repo, commit, env);
+  const tree = resolveTree(repo, sha, env);
+  const config = readBaseConfig(repo, sha);
+  const expected = dispatchVerification(config);
+  if (!expected) throw new Error(`на коммите ${sha} не задана команда проверки orchestration.dispatch.verification`);
+  const file = releaseVerificationFile(root, tree);
+  let stat;
+  try { stat = fs.lstatSync(file); }
+  catch (error) {
+    if (error.code === "ENOENT") throw new Error(`нет записи проверки выпуска для дерева ${tree} (${file})`);
+    throw error;
+  }
+  if (!stat.isFile()) throw new Error(`запись проверки выпуска не является обычным файлом: ${file}`);
+  let record;
+  try { record = readJson(file); }
+  catch (error) { throw new Error(`запись проверки выпуска повреждена (${file}): ${error.message}`); }
+  const check = validateReleaseVerificationRecord(record, { tree, command: expected.command, args: expected.args });
+  if (!check.ok) throw new Error(`проверка выпуска для дерева ${tree} не принята: ${check.reason}`);
+  return { file, tree, commit: sha, command: expected.command, args: expected.args, record };
+}
+
+function defaultGh(args, env = process.env) {
+  return execFileSync("gh", args, { encoding: "utf8", env, maxBuffer: 64 * 1024 * 1024, timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] });
+}
+
+export function readGithubReleases(githubRepo, { gh = defaultGh, env = process.env } = {}) {
+  let raw;
+  try { raw = gh(["api", "--paginate", "--slurp", `repos/${githubRepo}/releases`], env); }
+  catch (error) { throw new Error(`не удалось прочитать список выпусков ${githubRepo}: ${error.stderr?.trim() || error.message}`); }
+  let parsed;
+  try { parsed = JSON.parse(String(raw ?? "").trim() || "null"); }
+  catch (error) { throw new Error(`неверный ответ списка выпусков ${githubRepo}: ${error.message}`); }
+  if (!Array.isArray(parsed)) throw new Error(`список выпусков ${githubRepo} не является массивом`);
+  const list = parsed.every(Array.isArray) ? parsed.flat() : parsed;
+  for (const item of list) {
+    if (!object(item) || typeof item.tag_name !== "string" || typeof item.draft !== "boolean") {
+      throw new Error(`неверная запись выпуска в ${githubRepo}`);
+    }
+  }
+  return list;
+}
+
+export function previousRelease(repo, tag, githubRepo, { gh = defaultGh, env = process.env } = {}) {
+  if (!TAG_PATTERN.test(tag ?? "")) throw new Error(`release tag v<VERSION> required: ${tag}`);
+  const releases = readGithubReleases(githubRepo, { gh, env });
+  let best = null;
+  for (const rel of releases) {
+    if (rel.draft !== false) continue;
+    const cmp = compareSemver(rel.tag_name, tag);
+    if (cmp === null || cmp >= 0) continue;
+    if (!best || compareSemver(rel.tag_name, best.tag_name) > 0) best = rel;
+  }
+  if (!best) return null;
+  let commit;
+  try { commit = resolveCommit(repo, `refs/tags/${best.tag_name}`, env); }
+  catch { throw new Error(`коммит предыдущего выпуска ${best.tag_name} не найден в локальном git; выполните git fetch --tags`); }
+  return { tag: best.tag_name, commit };
+}
+
+function readReleaseFlag(repo, commit, label) {
+  const config = readBaseConfig(repo, commit);
+  const value = config?.orchestration?.delivery?.releaseVerification;
+  if (value !== undefined && typeof value !== "boolean") {
+    throw new Error(`неверное значение orchestration.delivery.releaseVerification на ${label}`);
+  }
+  return { enabled: value === true, config };
+}
+
+export function releaseVerificationRequired({ repo, tag, commit, githubRepo, gh = defaultGh, env = process.env, allowLocalWithoutGithub = false }) {
+  if (!TAG_PATTERN.test(tag ?? "")) throw new Error(`release tag v<VERSION> required: ${tag}`);
+  const sha = resolveCommit(repo, commit ?? `refs/tags/${tag}`, env);
+  const { enabled: tagEnabled, config: tagConfig } = readReleaseFlag(repo, sha, tag);
+  if (tagEnabled) {
+    return { required: true, reason: `releaseVerification включена на ${tag}`, tagConfig, previous: null };
+  }
+  const ghRepo = parseGithubRepo(repo, { env, githubRepo });
+  if (!ghRepo) {
+    if (allowLocalWithoutGithub) {
+      const remotes = git(repo, ["remote"], env).split(/\r?\n/).filter(Boolean);
+      if (remotes.length > 0) {
+        throw new Error(`не удалось определить GitHub-репозиторий из remote (${remotes.join(", ")}) для проверки предыдущего выпуска; укажите GH_REPO или --github-repo`);
+      }
+      const tags = git(repo, ["tag", "-l", "v*"], env).split(/\r?\n/).filter(Boolean);
+      for (const candidate of tags) {
+        if (compareSemver(candidate, tag) >= 0 || compareSemver(candidate, tag) === null) continue;
+        const candidateSha = resolveCommit(repo, `refs/tags/${candidate}`, env);
+        if (readReleaseFlag(repo, candidateSha, candidate).enabled) {
+          throw new Error(`проверка выпуска была включена на теге ${candidate}, но GitHub-репозиторий для чтения списка выпусков не определён`);
+        }
+      }
+      return { required: false, reason: `releaseVerification выключена на ${tag}`, tagConfig, previous: null };
+    }
+    throw new Error("не удалось определить GitHub-репозиторий для чтения списка выпусков");
+  }
+  const prev = previousRelease(repo, tag, ghRepo, { gh, env });
+  if (prev) {
+    const { enabled: prevEnabled } = readReleaseFlag(repo, prev.commit, prev.tag);
+    if (prevEnabled) {
+      return { required: true, reason: `releaseVerification была включена на предыдущем выпуске ${prev.tag}`, tagConfig, previous: prev };
+    }
+  }
+  return { required: false, reason: `releaseVerification выключена на ${tag}${prev ? ` и предыдущем выпуске ${prev.tag}` : ""}`, tagConfig, previous: prev };
+}
+
+export function readCommitVerificationStatus(githubRepo, commit, { context = RELEASE_VERIFICATION_CONTEXT, gh = defaultGh, env = process.env } = {}) {
+  if (!COMMIT_PATTERN.test(commit ?? "")) throw new Error(`invalid commit SHA: ${commit}`);
+  let raw;
+  try { raw = gh(["api", `repos/${githubRepo}/commits/${commit}/status`], env); }
+  catch (error) { throw new Error(`не удалось прочитать статус ${context} для ${commit}: ${error.stderr?.trim() || error.message}`); }
+  let data;
+  try { data = JSON.parse(String(raw ?? "").trim() || "null"); }
+  catch (error) { throw new Error(`неверный ответ статуса GitHub для ${commit}: ${error.message}`); }
+  if (!object(data) || !Array.isArray(data.statuses)) {
+    throw new Error(`ответ статуса GitHub для ${commit} не содержит список statuses`);
+  }
+  const matches = data.statuses.filter(entry => object(entry) && entry.context === context);
+  if (!matches.length) return { ok: false, state: null, entry: null };
+  matches.sort((a, b) => (Date.parse(b.updated_at ?? b.created_at ?? "") || 0) - (Date.parse(a.updated_at ?? a.created_at ?? "") || 0) || (Number(b.id) || 0) - (Number(a.id) || 0));
+  const entry = matches[0];
+  return { ok: entry.state === "success", state: typeof entry.state === "string" ? entry.state : null, entry };
+}
+
+export function writeCommitVerificationStatus(githubRepo, commit, { state = "success", context = RELEASE_VERIFICATION_CONTEXT, description, gh = defaultGh, env = process.env } = {}) {
+  if (!COMMIT_PATTERN.test(commit ?? "")) throw new Error(`invalid commit SHA: ${commit}`);
+  let raw;
+  try {
+    raw = gh(["api", "--method", "POST", `repos/${githubRepo}/statuses/${commit}`,
+      "-f", `state=${state}`, "-f", `context=${context}`, "-f", `description=${description}`], env);
+  } catch (error) {
+    throw new Error(`не удалось записать статус ${context} для ${commit}: ${error.stderr?.trim() || error.message}`);
+  }
+  let entry;
+  try { entry = JSON.parse(String(raw ?? "").trim() || "null"); }
+  catch (error) { throw new Error(`неверный ответ при записи статуса ${context}: ${error.message}`); }
+  if (!object(entry) || entry.context !== context || entry.state !== state) {
+    throw new Error(`записанный статус ${context} не подтверждён ответом GitHub`);
+  }
+  return entry;
+}
+
+async function recoverReleaseHostRuns(evidenceRoot) {
+  const dir = path.join(evidenceRoot, "verification");
+  for (const name of directoryEntries(dir).filter(entry => entry.endsWith(".running")).sort()) {
+    const file = path.join(dir, name);
+    const state = readJson(file);
+    if (!state?.collectionId || !state?.pinsFile) throw new Error(`повреждённая метка проверки выпуска: ${file}`);
+    await recoverHostRun(evidenceRoot, state.collectionId, state.pinsFile);
+  }
+}
+
+export async function verifyPackRelease({ root, repo, commit, runHost = runHostVerification, env = process.env }) {
+  if (!path.isAbsolute(root ?? "")) throw new Error("absolute --root required");
+  if (!path.isAbsolute(repo ?? "")) throw new Error("absolute --repo required");
+  const sha = resolveCommit(repo, commit, env);
+  const tree = resolveTree(repo, sha, env);
+  const config = readBaseConfig(repo, sha);
+  const expected = dispatchVerification(config);
+  if (!expected) throw new Error(`на коммите ${sha} не задана команда проверки orchestration.dispatch.verification`);
+  fs.mkdirSync(root, { recursive: true });
+  const realRoot = fs.realpathSync(root);
+  const evidenceRoot = path.join(realRoot, RELEASE_VERIFICATION_DIR);
+  const pinsFile = path.join(evidenceRoot, "pins.json");
+  fs.mkdirSync(evidenceRoot, { recursive: true });
+  return withLock(path.join(evidenceRoot, "verify.lock"), async () => {
+    await recoverReleaseHostRuns(evidenceRoot);
+    const collectionId = `release-verify:${tree}:${Date.now()}-${process.pid}`;
+    const startedAt = new Date().toISOString();
+    let markerState = null;
+    const verification = await runHost(expected, repo, sha, evidenceRoot, collectionId, pinsFile, state => { markerState = state; });
+    if (verification.busy !== undefined) throw new Error(`проверка выпуска не запущена: ${verification.busy}`);
+    const settled = settleHostRun(evidenceRoot, collectionId, pinsFile, { markerState, keepMarker: !!verification.descendants });
+    if (!settled || settled.gone || settled.pending || settled.touched || verification.descendants) {
+      const reason = settled?.gone ? "метка проверки снята восстановлением до завершения"
+        : settled?.touched ?? verification.descendants ?? "прогон проверки выпуска не завершился чисто";
+      throw new Error(`запись проверки выпуска не создана: ${reason}`);
+    }
+    const finishedAt = new Date().toISOString();
+    const result = verification.exitCode === 0 ? "green" : "red";
+    let logText = verification.tail ?? "";
+    if (result === "red" && typeof verification.log === "string") {
+      try { logText = fs.readFileSync(verification.log, "utf8"); } catch { /* use tail */ }
+    }
+    const failed = result === "green" ? [] : parseFailedChecks(logText, verification.error ?? `exit ${verification.exitCode}`);
+    const recordFile = releaseVerificationFile(realRoot, tree);
+    let history = [];
+    if (fs.existsSync(recordFile)) {
+      if (!fs.lstatSync(recordFile).isFile()) throw new Error(`запись проверки выпуска не является обычным файлом: ${recordFile}`);
+      const prev = readJson(recordFile);
+      const { history: prevHistory, ...prevEntry } = prev;
+      if (Array.isArray(prevHistory)) history = [...prevHistory];
+      if (!validateEntry(prevEntry)) history.push(prevEntry);
+    }
+    const record = { tree, commit: sha, command: expected.command, args: expected.args, result, failed, startedAt, finishedAt, history };
+    atomicJson(recordFile, record);
+    if (canonical(readJson(recordFile)) !== canonical(record)) throw new Error("ошибка сверки записи проверки выпуска");
+    return { ok: result === "green", file: recordFile, record, log: verification.log ?? null };
+  }, { reclaim: true });
+}
+
+function checkReleaseVersionAtCommit(repo, sha, tag, env) {
+  const version = tag.slice(1);
+  let fileVersion;
+  try { fileVersion = git(repo, ["show", `${sha}:VERSION`], env); }
+  catch { throw new Error(`на коммите ${sha} отсутствует файл VERSION`); }
+  if (fileVersion !== version) throw new Error(`VERSION (${fileVersion}) на коммите ${sha} не совпадает с тегом ${tag}`);
+  for (const manifest of [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"]) {
+    if (!git(repo, ["ls-tree", sha, "--", manifest], env)) continue;
+    const parsed = JSON.parse(git(repo, ["show", `${sha}:${manifest}`], env));
+    if (parsed.version !== version) throw new Error(`${manifest} (${parsed.version}) не совпадает с тегом ${tag}`);
+  }
+}
+
+export function publishPackRelease({ root, repo, tag, commit = "HEAD", githubRepo, context = RELEASE_VERIFICATION_CONTEXT, push = true, gh = defaultGh, env = process.env }) {
+  if (!path.isAbsolute(repo ?? "")) throw new Error("absolute --repo required");
+  if (!TAG_PATTERN.test(tag ?? "")) throw new Error(`release tag v<VERSION> required: ${tag}`);
+  const sha = resolveCommit(repo, commit, env);
+  const tree = resolveTree(repo, sha, env);
+  checkReleaseVersionAtCommit(repo, sha, tag, env);
+  let existingTagCommit = null;
+  try { existingTagCommit = resolveCommit(repo, `refs/tags/${tag}`, env); } catch { /* absent */ }
+  if (existingTagCommit && existingTagCommit !== sha) {
+    throw new Error(`тег ${tag} уже указывает на другой коммит ${existingTagCommit} (ожидался ${sha})`);
+  }
+  const ghRepo = parseGithubRepo(repo, { env, githubRepo });
+  if (!ghRepo) throw new Error("не удалось определить GitHub-репозиторий для публикации выпуска");
+  const req = releaseVerificationRequired({ repo, tag, commit: sha, githubRepo: ghRepo, gh, env });
+  let status = null;
+  if (req.required) {
+    readAndValidateReleaseRecord({ root, repo, commit: sha, env });
+    status = writeCommitVerificationStatus(ghRepo, sha, {
+      state: "success", context, description: `Host release verification passed for tree ${tree.slice(0, 12)}`, gh, env,
+    });
+    const verified = readCommitVerificationStatus(ghRepo, sha, { context, gh, env });
+    if (!verified.ok) throw new Error(`статус ${context} на ${sha} не подтверждён при чтении обратно`);
+  }
+  if (!existingTagCommit) git(repo, ["tag", tag, sha], env);
+  if (push) git(repo, ["push", "origin", `refs/tags/${tag}`], env);
+  return { ok: true, tag, commit: sha, tree, required: req.required, reason: req.reason, statusPosted: req.required, status, pushed: push };
+}
+
+export function checkReleaseStatus({ repo, tag, githubRepo, context = RELEASE_VERIFICATION_CONTEXT, gh = defaultGh, env = process.env }) {
+  if (!TAG_PATTERN.test(tag ?? "")) throw new Error(`release tag v<VERSION> required: ${tag}`);
+  const sha = resolveCommit(repo, `refs/tags/${tag}`, env);
+  const req = releaseVerificationRequired({ repo, tag, commit: sha, githubRepo, gh, env });
+  if (!req.required) {
+    return { ok: true, skipped: true, required: false, tag, commit: sha, reason: req.reason };
+  }
+  const ghRepo = parseGithubRepo(repo, { env, githubRepo });
+  if (!ghRepo) throw new Error("не удалось определить GitHub-репозиторий для проверки статуса выпуска");
+  const status = readCommitVerificationStatus(ghRepo, sha, { context, gh, env });
+  if (!status.ok) {
+    throw new Error(`отсутствует зелёный статус ${context} у коммита ${sha} (${tag}): ${status.state ?? "нет статуса"}`);
+  }
+  return { ok: true, skipped: false, required: true, tag, commit: sha, reason: req.reason, status: status.entry };
+}
+
+function usage() {
+  return [
+    "Usage:",
+    "  pack-release.mjs verify --root STATE --repo DIR --commit SHA",
+    "  pack-release.mjs publish --root STATE --repo DIR --tag v<VERSION> [--commit SHA] [--github-repo OWNER/REPO] [--context NAME] [--no-push]",
+    "  pack-release.mjs check-status [--repo DIR] --tag v<VERSION> [--github-repo OWNER/REPO] [--context NAME]",
+  ].join("\n");
+}
+
+if (isMain(import.meta.url)) {
+  const argv = process.argv.slice(2);
+  if (!argv.length || argv.includes("--help") || argv.includes("-h")) {
+    console.log(usage());
+    process.exit(argv.length ? 0 : 2);
+  }
+  const command = argv.shift();
+  const options = { repo: process.cwd(), push: true };
+  try {
+    for (let i = 0; i < argv.length; i++) {
+      const flag = argv[i];
+      if (flag === "--no-push") { options.push = false; continue; }
+      if (!["--root", "--repo", "--commit", "--tag", "--github-repo", "--context"].includes(flag) || !argv[i + 1] || argv[i + 1].startsWith("--")) {
+        throw new Error(`invalid argument: ${flag}`);
+      }
+      const key = flag === "--github-repo" ? "githubRepo" : flag.slice(2);
+      options[key] = argv[++i];
+    }
+    options.repo = path.resolve(options.repo);
+    if (options.root) options.root = path.resolve(options.root);
+    if (command === "verify") {
+      if (!options.root || !options.commit) throw new Error("verify requires --root DIR and --commit SHA");
+      const result = await verifyPackRelease(options);
+      console.log(JSON.stringify(result));
+      process.exitCode = result.ok ? 0 : 1;
+    } else if (command === "publish") {
+      if (!options.tag) throw new Error("publish requires --tag v<VERSION>");
+      const result = publishPackRelease(options);
+      console.log(JSON.stringify(result));
+    } else if (command === "check-status") {
+      if (!options.tag) throw new Error("check-status requires --tag v<VERSION>");
+      const result = checkReleaseStatus(options);
+      if (result.skipped) console.error(`release-verification: skipped (${result.reason})`);
+      console.log(JSON.stringify(result));
+    } else {
+      throw new Error(`unknown command: ${command}`);
+    }
+  } catch (error) {
+    console.error(`pack-release: ${error.message}`);
+    process.exitCode = 1;
+  }
+}

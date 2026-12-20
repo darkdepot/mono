@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: write
+  statuses: read
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -42,6 +43,10 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
+      - name: Check release verification status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/pack-release.mjs check-status --repo . --tag "$RELEASE_TAG"
       - name: Validate tag data and extract notes
         run: node scripts/release-notes.mjs --tag "$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md"
       - name: Publish once
