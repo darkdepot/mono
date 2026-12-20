@@ -120,7 +120,7 @@ const whitespaceArgs = whitespaceCheckArgs();
 // runs the full suite. Push-to-main and local runs never pass --pr-scope.
 const DOCS_ONLY_PATH = /^(?:docs\/(?:.+\.md|sources\.lock\.json)|changelog\.d\/[^/]+\.md|plans\/.+\.md|SECURITY\.md)$/;
 const DOCS_ONLY_STEPS = new Set([
-  "whitespace", "lint-artifacts", "docs-check", "docs-check-test",
+  "whitespace", "lint-artifacts", "retired-adapters", "docs-check", "docs-check-test",
   "prose-check", "wiki-sync", "read-budget", "release-notes", "verify-plan",
 ]);
 function resolveScope(prScope) {
@@ -195,6 +195,7 @@ const steps = [
   { id: "check-watch-workers", weight: 1, label: "node --check scripts/watch-workers.mjs", cmd: "node", cmdArgs: ["--check", "scripts/watch-workers.mjs"] },
   { id: "check-verify", weight: 1, label: "node --check scripts/verify.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify.mjs"] },
   { id: "lint-artifacts", weight: 1, label: "node scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["scripts/lint-mono-artifacts.mjs"] },
+  { id: "retired-adapters", weight: 1, label: "node scripts/validate-workflow.mjs --retired-adapters-only", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs", "--retired-adapters-only"] },
   { id: "release-notes", weight: 2, label: "node --test release notes fixtures", cmd: "node", cmdArgs: ["--test", "scripts/release-notes.test.mjs", "scripts/worktree-fingerprint.test.mjs"] },
   { id: "pack-release", weight: 4, label: "node --test pack release verification", cmd: "node", cmdArgs: ["--test", "scripts/pack-release.test.mjs"] },
   { id: "verify-plan", weight: 10, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },

@@ -264,7 +264,7 @@ exit 0
   assert.equal(docsPlan.scope, "docs-only");
   assert.deepEqual(docsPlan.units.map((u) => u.id).sort(), [
     "docs-check", "docs-check-test", "lint-artifacts", "prose-check",
-    "read-budget", "release-notes", "verify-plan", "whitespace", "wiki-sync",
+    "read-budget", "release-notes", "retired-adapters", "verify-plan", "whitespace", "wiki-sync",
   ]);
   // Without --pr-scope, even a docs-only diff plans the full suite.
   const forcedFull = JSON.parse(docsRun("--list", "--machines", "20").stdout);

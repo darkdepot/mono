@@ -7894,6 +7894,12 @@ if (process.argv.includes("--issue-recovery-only")) {
   console.log("Issue recovery validation passed."); process.exit(0);
 }
 
+if (process.argv.includes("--retired-adapters-only")) {
+  validateRetiredAdapterReferenceAllowlist();
+  if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
+  console.log("Retired adapter reference validation passed."); process.exit(0);
+}
+
 // Partial modes run their own subset in the original order and always exit.
 const PARTIAL_MODES = ["--ae6-fixtures", "--document-skeleton-only", "--model-policy-only", "--model-policy-fixtures"];
 if (PARTIAL_MODES.some((flag) => process.argv.includes(flag))) {
