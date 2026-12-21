@@ -550,11 +550,28 @@ async function installMultiPlace(input, overrides = {}) {
       const history = fs.existsSync(installDir) ? fs.readdirSync(installDir).filter(file => /^v.*\.json$/.test(file) && !file.endsWith('.progress.json')).map(file => installRecord(path.join(installDir, file))).sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : [];
       const profiles = claudeProfiles(options.home);
       const activeCodex = path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex'));
+      const samePathEntry = (left, right) => {
+        const a = path.resolve(left), b = path.resolve(right);
+        if (a === b) return true;
+        const pa = a.split(path.sep).filter(Boolean), pb = b.split(path.sep).filter(Boolean);
+        if (pa.length !== pb.length) return false;
+        let ca = path.sep, cb = path.sep;
+        for (let i = 0; i < pa.length; i++) {
+          ca = path.join(ca, pa[i]);
+          cb = path.join(cb, pb[i]);
+          if (pa[i] === pb[i]) continue;
+          const sa = fs.lstatSync(ca, { throwIfNoEntry: false });
+          const sb = fs.lstatSync(cb, { throwIfNoEntry: false });
+          if (!sa || !sb || sa.dev !== sb.dev || sa.ino !== sb.ino) return false;
+        }
+        return true;
+      };
       const retired = history.flatMap(record => optional(path.join(installDir, `${record.tag}.progress.json`), {}).removedPlaces ?? []);
       const required = wb ? [...wb.dirs, activeCodex] : [];
       const exclude = options.removePlaces.map(wb ? profilePath : value => path.resolve(value));
-      if (exclude.some(dir => required.includes(dir) || wb && dir === profilePath(activeCodex))) throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
-      const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].map(dir => path.resolve(dir)).filter(dir => !required.includes(dir)).concat(exclude))];
+      if (exclude.some(dir => required.some(req => samePathEntry(req, dir)) || wb && samePathEntry(profilePath(activeCodex), dir)))
+        throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
+      const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].map(dir => path.resolve(dir)).filter(dir => !required.some(req => samePathEntry(req, dir))).concat(exclude))];
       const commonPrefix = (left, right) => {
         const a = left.split(path.sep), b = right.split(path.sep);
         let i = 0;
@@ -577,21 +594,21 @@ async function installMultiPlace(input, overrides = {}) {
       // candidate passes through that excluded path, never the reverse.
       const excludedBy = (candidate, retiredDir) => {
         const a = path.resolve(candidate), b = path.resolve(retiredDir);
-        if (a === b) return true;
+        if (samePathEntry(a, b)) return true;
         if (resolvedLocation(a) !== resolvedLocation(b)) return false;
         const base = commonPrefix(a, b);
         const realBase = resolvedLocation(base);
-        const targets = new Set([b, path.join(realBase, path.relative(base, b))]);
+        const targets = [...new Set([b, path.join(realBase, path.relative(base, b))])];
         let cur = path.join(realBase, path.relative(base, a));
         const seen = new Set([cur]);
         for (let step = 0; step < 40; step++) {
-          if (targets.has(cur)) return true;
+          if (targets.some(target => samePathEntry(cur, target))) return true;
           const next = expandOneSymlink(cur);
           if (!next || seen.has(next)) break;
           seen.add(next);
           cur = next;
         }
-        return targets.has(cur);
+        return targets.some(target => samePathEntry(cur, target));
       };
       const isRemoved = dir => removed.some(retiredDir => excludedBy(dir, retiredDir));
       result.removedPlaces = removed;

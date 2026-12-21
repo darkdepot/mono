@@ -4120,4 +4120,18 @@ test('MONO-904 chained symlinks exclude only downstream aliases, never upstream 
   assert.deepEqual(excludeSecond.places.map(p => [p.place, p.actual, p.verified]),
     [[f.profiles[0], '1.3.0', true], [f.env.CODEX_HOME, '1.3.0', true]]);
   assert.deepEqual(read(path.join(storage, 'plugins/installed_plugins.json')), secondAt120);
+
+  // On a case-insensitive filesystem, a mixed-case symlink hop (.claude-link -> .claude-SECOND -> storage)
+  // still honors the retired .claude-second exclusion.
+  const upperSecond = path.join(f.home, '.claude-SECOND');
+  if (fs.existsSync(upperSecond)) {
+    fs.unlinkSync(claudeLink);
+    fs.symlinkSync(upperSecond, claudeLink);
+    addRelease(f, '1.4.0');
+    const excludeMixed = await f.run({ tag: 'v1.4.0', removePlaces: [f.profiles[1]] });
+    assert.equal(excludeMixed.outcome, 'installed', excludeMixed.reason ?? JSON.stringify(excludeMixed));
+    assert.deepEqual(excludeMixed.places.map(p => [p.place, p.actual, p.verified]),
+      [[f.profiles[0], '1.4.0', true], [f.env.CODEX_HOME, '1.4.0', true]]);
+    assert.deepEqual(read(path.join(storage, 'plugins/installed_plugins.json')), secondAt120);
+  }
 });
