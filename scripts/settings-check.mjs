@@ -22,7 +22,8 @@ import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETT
 import { greptileBranchOffer, readGreptileConfig } from './greptile-settings.mjs';
 import { claudeProfiles, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
 import { agyPlaceDir } from './pack-catalog.mjs';
-import { attemptState } from './orchestrator/command-state.mjs';
+import { attemptState, unfinishedCiPinnedAttempts } from './orchestrator/command-state.mjs';
+import { ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { validateConfig } from './project-config.mjs';
 import { validateLinearEstimatesConfig } from './linear-estimates.mjs';
@@ -631,8 +632,24 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   }
   result.text = render(result, repo, root);
   const config = { ...merged, orchestration: input.main.orchestration };
-  try { deliveryConfig(config, packRoot); }
-  catch (error) { result.errors.push(error.message); }
+  try {
+    const delivery = deliveryConfig(config, packRoot);
+    const targetRefusal = ciVerificationTargetRefusal(config.deploy);
+    if (!delivery.releaseVerification || targetRefusal) {
+      const productSlug = productId(input.main);
+      const registryRoot = root ?? (productSlug ? path.join(stateRoot(env), 'orchestrator', productSlug) : null);
+      const activeCi = registryRoot ? unfinishedCiPinnedAttempts(registryRoot, { attemptState: host?.attemptState }) : [];
+      if (activeCi.length) {
+        const names = activeCi.map(item => `${item.issue}${item.attempt ? ` a${item.attempt}` : ''}`).join(', ');
+        if (!delivery.releaseVerification) {
+          result.errors.push(`нельзя выключать orchestration.delivery.releaseVerification, пока есть незавершённые попытки с пином CI (${names})`);
+        }
+        if (targetRefusal) {
+          result.errors.push(`нельзя менять deploy.targets на несовместимые с CI, пока есть незавершённые попытки с пином CI (${names}): ${targetRefusal}`);
+        }
+      }
+    }
+  } catch (error) { result.errors.push(error.message); }
   try { validateLinearEstimatesConfig(merged.linearEstimates); }
   catch (error) { result.errors.push(error.message); }
   let workers = [];
@@ -723,6 +740,31 @@ export async function settingsChoose({ repo, values, unless, packRoot = OWN_ROOT
         }
       }
       const targetBefore = file === input.mainFile ? input.main : input.choices ?? {};
+      if (Object.keys(values).some(key => key === 'orchestration' || key.startsWith('orchestration.delivery') || key === 'deploy' || key.startsWith('deploy.'))) {
+        let nextDelivery;
+        try { nextDelivery = deliveryConfig(after, packRoot); }
+        catch (error) { throw choiceRefusal(error.message); }
+        const beforeCi = before.orchestration?.delivery?.ciVerification != null || input.main.orchestration?.delivery?.ciVerification != null;
+        const productSlug = productId(after) ?? productId(input.main);
+        const registryRoot = root ?? (productSlug ? path.join(stateRoot(env), 'orchestrator', productSlug) : null);
+        let activeCi = [];
+        if (beforeCi || !nextDelivery.releaseVerification || Object.keys(values).some(key => key === 'deploy' || key.startsWith('deploy.'))) {
+          try { activeCi = registryRoot ? unfinishedCiPinnedAttempts(registryRoot, { attemptState: host?.attemptState }) : []; }
+          catch (error) { throw choiceRefusal(error.message); }
+        }
+        if (beforeCi || activeCi.length) {
+          const why = beforeCi
+            ? 'пока включён orchestration.delivery.ciVerification'
+            : `пока есть незавершённые попытки с пином CI (${activeCi.map(item => `${item.issue}${item.attempt ? ` a${item.attempt}` : ''}`).join(', ')})`;
+          if (!nextDelivery.releaseVerification) {
+            throw choiceRefusal(`нельзя выключать orchestration.delivery.releaseVerification, ${why}`);
+          }
+          const targetRefusal = ciVerificationTargetRefusal(after.deploy);
+          if (targetRefusal) {
+            throw choiceRefusal(`нельзя менять deploy.targets на несовместимые с CI, ${why}: ${targetRefusal}`);
+          }
+        }
+      }
       checkStageReaders(targetBefore, current, { ...options, config: input.main });
       return () => { writeFileAtomic(file, current); return { file, warnings }; };
     });

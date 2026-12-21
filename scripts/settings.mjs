@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { validateModels, validateLanding, withLockSync, workerTransportConflict, WORKER_ROLES } from './runtime.mjs';
+import { ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { qaRecipeSource } from './qa-recipe.mjs';
 import { validateLinearEstimatesConfig, resolveEstimateScale } from './linear-estimates.mjs';
 
@@ -52,6 +53,21 @@ export function dispatchVerification(config) {
   return { command: verification.command, args: [...verification.args] };
 }
 
+export function validateCiVerification(value) {
+  if (value === undefined || value === null) return null;
+  const field = 'orchestration.delivery.ciVerification';
+  if (!object(value)) throw new Error(`${field} must be an object {check, waitSec} or null`);
+  const unknown = Object.keys(value).filter(key => !['check', 'waitSec'].includes(key));
+  if (unknown.length) throw new Error(`${field} may only contain check and waitSec (unknown: ${unknown.join(', ')})`);
+  if (typeof value.check !== 'string' || !value.check.length || value.check.trim() !== value.check || /[\u0000-\u001f\u007f]/.test(value.check)) {
+    throw new Error(`${field}.check must be a trimmed nonempty string without control characters`);
+  }
+  if (typeof value.waitSec !== 'number' || !Number.isFinite(value.waitSec) || value.waitSec <= 0) {
+    throw new Error(`${field}.waitSec must be a positive number`);
+  }
+  return { check: value.check, waitSec: value.waitSec };
+}
+
 // Delivery timings: the product's orchestration.delivery over the pack's defaults.
 export function deliveryConfig(source, packRoot = OWN_ROOT) {
   const root = typeof source === 'string' ? readJson(source) : source ?? {};
@@ -59,6 +75,7 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
   if (configured !== undefined && !object(configured)) throw new Error('orchestration.delivery must be an object');
   const config = configured ?? {}, pack = packDefaults(packRoot).delivery;
   // confirmationTimeoutSec, collectionTimeoutSec and attemptCap (MONO-505) no longer exist; older configs may still carry them.
+  const ciVerification = validateCiVerification(config.ciVerification === undefined ? pack.ciVerification : config.ciVerification);
   const result = {
     collectionRetries: config.collectionRetries ?? pack.collectionRetries,
     quietSec: positive(config.quietSec, pack.quietSec, 'quietSec'),
@@ -70,6 +87,8 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
     hostVerification: config.hostVerification ?? pack.hostVerification,
     // Release step runs the full verification on the host for the released commit before publication/install.
     releaseVerification: config.releaseVerification ?? pack.releaseVerification ?? false,
+    // Review round takes full verification from CI on the exact head when releaseVerification and release-step targets allow it.
+    ciVerification,
   };
   if (!Number.isSafeInteger(result.collectionRetries) || result.collectionRetries < 0)
     throw new Error('invalid collectionRetries');
@@ -77,6 +96,13 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
   if (typeof result.releaseVerification !== 'boolean') throw new Error('orchestration.delivery.releaseVerification must be true or false');
   if (result.releaseVerification && !dispatchVerification(root)) {
     throw new Error('orchestration.delivery.releaseVerification requires orchestration.dispatch.verification ({command, args})');
+  }
+  if (result.ciVerification) {
+    if (!result.releaseVerification) {
+      throw new Error('orchestration.delivery.ciVerification requires orchestration.delivery.releaseVerification: true');
+    }
+    const targetRefusal = ciVerificationTargetRefusal(root.deploy);
+    if (targetRefusal) throw new Error(targetRefusal);
   }
   if (result.ackWaitSec > result.stallSec * 4 - result.pollSec) {
     throw new Error('ackWaitSec must be <= stallSec * 4 - pollSec');

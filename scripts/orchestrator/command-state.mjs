@@ -14,7 +14,7 @@ import { workerDeaths } from "./worker-deaths.mjs";
 import { validatePhase, requirePredecessors } from "../delivery-state.mjs";
 import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles, spentRounds, TASK_CHANGES_LOCK, isValidPendingTaskChangeMeta, isConfirmedTaskChange, isPendingTaskChange, confirmedTaskChangeOf, pendingTaskChangeKey, taskChangeResolutionsFile, readTaskChangeResolutions } from "../review-rounds.mjs";
 import { checkIdea, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
-import { readConfigFile, choicesBeside, withQaChoices } from '../settings.mjs';
+import { readConfigFile, choicesBeside, withQaChoices, validateCiVerification } from '../settings.mjs';
 import { roundLimit } from '../timing.mjs';
 
 export function dispatchIdea(directory, config, issue, lane = null) {
@@ -228,6 +228,7 @@ export function effectivePins(entry) {
   if ((entry.pinsVersion ?? 0) !== 0) throw new Error("amended attempt from an older pack: pins versions no longer exist; start a new attempt on the same branch");
   const base = readJson(entry.pins.file);
   if (base.release !== undefined && typeof base.release !== "boolean") throw new Error("release pin must be boolean");
+  if (base.ciVerification !== undefined) validateCiVerification(base.ciVerification);
   // The first release containing the machine idea gate is 0.32.0. Compare the
   // launch identity, never the current pack/config, to finish older attempts.
   const versionParts = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/u.exec(base.packVersion ?? entry.packVersion ?? '');
@@ -330,6 +331,40 @@ export function attemptState(root, entry, config) {
       return active("matching landing record absent, malformed or ambiguous");
     return { issue: entry.issue, attempt: entry.attempt, state: "landed", reason: "matching landing recorded and worker stopped", ...(qa ? { qa } : {}) };
   } catch (error) { return active(error.message); }
+}
+
+// MONO-883 (U6, U15): unfinished attempts in workers.json whose immutable launch pins carry ciVerification.
+// Fails closed if workers.json is malformed or an unfinished attempt's pins cannot be verified.
+export function unfinishedCiPinnedAttempts(root, { attemptState: checkAttemptState = attemptState } = {}) {
+  if (!root) return [];
+  if (!path.isAbsolute(root)) throw new Error("absolute --root required");
+  const file = path.join(root, "workers.json");
+  if (!fs.existsSync(file)) return [];
+  let workers;
+  try { workers = readJson(file); }
+  catch (error) { throw new Error(`реестр попыток ${file} не прочитан: ${error.message}`); }
+  if (!workers || typeof workers !== "object" || Array.isArray(workers)) {
+    throw new Error(`реестр попыток ${file} повреждён`);
+  }
+  const active = [];
+  for (const [key, entry] of Object.entries(workers)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`реестр попыток ${file} содержит неверную запись ${key}`);
+    }
+    if (entry.issue && Number.isInteger(entry.attempt) && retireState(root, entry.issue, entry.attempt).retired) continue;
+    const status = checkAttemptState(root, entry);
+    if (status?.state === "landed") continue;
+    if (!entry.pins) continue;
+    let pins;
+    try { pins = effectivePins(entry); }
+    catch (error) {
+      throw new Error(`пины незавершённой попытки ${entry.issue ?? key} a${entry.attempt ?? "?"} не прочитаны: ${error.message}`);
+    }
+    if (pins.ciVerification) {
+      active.push({ issue: entry.issue ?? key, attempt: entry.attempt ?? null, check: pins.ciVerification.check });
+    }
+  }
+  return active;
 }
 
 export function collectionPinsBinding(entry) {

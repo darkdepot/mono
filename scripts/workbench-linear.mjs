@@ -593,7 +593,9 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     }
     return documents.has(documentIds.get(value) ?? value);
   }
-  return { check, checkComments, checkUpload, canExcuseBlockedCursor, canExcusePersistedWrite, ownsCommentParent, persistedComments: () => persistedComments, result, reference, outside, verifyParent, unrelated, destination, newTurn, invalidateRead, get pages() { return pages; }, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
+  const initial = () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team';
+  return { check, checkComments, checkUpload, canExcuseBlockedCursor, canExcusePersistedWrite, ownsCommentParent, persistedComments: () => persistedComments, result, reference, outside, verifyParent, unrelated, destination, newTurn, invalidateRead, get pages() { return pages; }, initial,
+    requiredRead: () => pendingIssues.size ? 'get_issue' : initial(),
     assignedIssue: () => !!target.issueId && issues.get(target.issueId) === target.issue,
     ready: () => !pendingIssues.size && (confirmed || (teamConfirmed && !attempted)),
     target: () => confirmed && creating ? { project: key, projectId: project } : target };

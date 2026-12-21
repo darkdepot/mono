@@ -1,0 +1,1 @@
+- Добавлена граница выбора `orchestration.delivery.ciVerification` (`pack`/`local` при включённой `releaseVerification`, отказ для `vercel` и `none`-only) и пин `ciVerification` на попытку из BASE; выключение `releaseVerification` запрещено при включённом CI или незавершённых попытках с пином CI.
