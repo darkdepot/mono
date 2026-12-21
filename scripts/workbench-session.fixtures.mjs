@@ -17,7 +17,7 @@ import { digest } from './runtime.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
 import { agyTreeDigest } from './pack-catalog.mjs';
 import { registeredCheckout, registrations, selectProduct } from './workbench-products.mjs';
-import { qaHistory, timeline } from './workbench-log.mjs';
+import { qaHistory, replay, timeline } from './workbench-log.mjs';
 import { linearScope } from './workbench-linear.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { definitionParts } from './agent-launch.mjs';
@@ -2816,6 +2816,84 @@ test('compaction preserves earlier authorization, denied actions, conflicting ob
     answer('changed', { ...record, teams: [{ id: other }] }));
   f.sync();
   refused(f.after(), /проект|команд|цел/, 1);
+});
+
+test('MONO-858: losing a Linear tool during auto-compaction stops a running helper just like explicit removal', t => {
+  const f = fixture(t, 'claude');
+  const allRoles = Object.values(f.roles).map(entry => entry.name);
+  assert.equal(allRoles.length, 34);
+  const fullTools = f.parent[1].attachment.addedNames;
+  assert.ok(fullTools.includes(linear + 'get_project') && fullTools.includes(linear + 'save_issue'));
+  const withoutGetProject = fullTools.filter(name => name !== linear + 'get_project');
+
+  f.parent[0] = listing(allRoles);
+  f.parent.push(f.call);
+  f.action(use('confirm', linear + 'get_project', { query: project }), record);
+  f.action(use('load-both', 'ToolSearch', { query: 'select:' + linear + 'get_issue,' + linear + 'save_issue' }), {});
+
+  const writeAttempt = use('write', linear + 'save_issue', { team, project, title: 'after disconnect' });
+  const baseline = f.parent.length;
+
+  // Compare explicit removal vs auto-compaction dropping get_project (keeping save_issue and all 34 roles).
+  // Even re-adding get_project later must not revive the earlier assignment.
+  for (const disruption of [
+    [delta([], [linear + 'get_project'])],
+    compact(allRoles.toReversed(), withoutGetProject),
+    [...compact(allRoles.toReversed(), withoutGetProject), delta([linear + 'get_project'])],
+  ]) {
+    f.parent.push(...disruption);
+    f.sync();
+    f.action(writeAttempt, null, /подключение родителя изменилось/);
+    f.finish();
+    refused(f.after(), /подключение родителя изменилось/, 1);
+    f.child.splice(-2);
+    f.meta.finished = undefined;
+    f.parent.splice(baseline);
+    f.sync();
+  }
+  assert.equal(f.stats.writes, 0);
+
+  // Compaction before launch that drops get_project invalidates the pre-compaction parent read even if re-added later.
+  const preLaunch = f.parent.indexOf(f.call);
+  f.parent.splice(preLaunch, 1, ...compact(allRoles, withoutGetProject), delta([linear + 'get_project']));
+  f.sync();
+  refused(f.launch(), /изменились инструменты Linear/, 1);
+  f.parent.splice(preLaunch, f.parent.length - preLaunch, f.call);
+
+  // Compaction preserving all Linear tools (even split across two deltas and without Desktop Linear) and all 34 roles succeeds.
+  const mid = Math.ceil(fullTools.length / 2);
+  f.parent.push(boundary, { type: 'progress' }, notice('service'), summary,
+    delta(fullTools.slice(0, mid)), delta(fullTools.slice(mid)), listing(allRoles.toReversed()));
+  f.sync();
+  f.action(writeAttempt, task);
+  f.action(use('verify-created', linear + 'get_issue', { id: issue }), task);
+  f.finish();
+  ok(f.after());
+
+  // Unit check: no-helper role compaction waits for trailing deltas before checking missing Linear tools.
+  const qa = fixture(t, 'claude', 'qa');
+  const qaTools = qa.child[0].attachment.addedNames;
+  const qaSearch = { type: 'assistant', effort: qa.role.effort, message: { model: qa.role.model,
+    content: [use('qa-ts', 'ToolSearch', { query: 'select:' + linear + 'get_issue' })] } };
+  const parseQa = (...rows) => timeline([delta([...qaTools, linear + 'get_project']), boundary, summary, ...rows]
+    .map(row => ({ ...row, agentId: qa.agent, sessionId: session, cwd: qa.cwd })), session, qa.cwd, qa.agent, qa.role);
+  assert.ok(parseQa(delta(qaTools)).events.some(e => e.type === 'disconnect'));
+  assert.ok(parseQa(delta(qaTools), listing([])).events.some(e => e.type === 'disconnect'));
+  assert.ok(parseQa(delta(qaTools), qaSearch, delta([linear + 'get_project'])).events.some(e => e.type === 'disconnect'));
+  assert.equal(parseQa(delta([...qaTools, linear + 'get_project'])).events.some(e => e.type === 'disconnect'), false);
+  const qaTarget = { projectId: project, project: record.id, issue: task.id, issueId: issue };
+  // Restoring get_project in a second delta before listing or the next ToolSearch must NOT emit disconnect.
+  for (const restoredRows of [
+    [delta(qaTools), delta([linear + 'get_project']), listing([]), qaSearch],
+    [delta(qaTools), delta([linear + 'get_project']), qaSearch],
+  ]) {
+    const parsed = parseQa(...restoredRows);
+    assert.equal(parsed.events.some(e => e.type === 'disconnect'), false);
+    assert.doesNotThrow(() => replay(parsed.events, { target: qaTarget, id: 'qa', role: qa.role, bundle: { binding, mode: 'work' } }));
+  }
+  assert.throws(() => replay(parseQa(delta(qaTools), listing([]), qaSearch).events,
+    { target: qaTarget, id: 'qa', role: qa.role, bundle: { binding, mode: 'work' } }), /изменились инструменты Linear/);
+  assert.throws(() => parseQa(delta(qaTools), delta([linear + 'get_project']), listing([qa.roles.idea.name])), /роли/);
 });
 
 for (const profile of ['claude', 'claude-depot']) {
