@@ -7,7 +7,7 @@ import { run, releaseGit, codexProof, codexRef, codexEntries, verifyClaudeMarket
 import { readReleaseTree, verifyTree } from './pack-tree.mjs';
 export { verifyTree };
 import { recordProductCatalog } from './decision-storage.mjs';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicJson, canonical, createLockFileAtomically, currentBootUuid, readJson, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, resolvedLocation } from './runtime.mjs';
 import { updateBlockers, verifyQuiescence, isBenchRoot, inspectBenchRoot, cleanupAbandonedBenchRoot, readSystemArgv } from './verify-pack-state.mjs';
@@ -21,14 +21,15 @@ import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication } from './workbench-install.mjs';
-import { JQ_DEFAULT_BIN, buildU3HookEntry, checkLiveClaudeVersions, checkRegistryBeforeSelection, claudeReadyDigest, discoverKnownSessionIds, installBoundaryScript, readPublication, readRegularFile, removeSettingsHook, upsertSettingsHook, verifyJq } from './workbench-publication.mjs';
-import { closeOperation, computeAdapterHashes, computePlaceSnapshotSha256, createOperation, inspectSessionTurnBoundary, isOperationDeadReadOnly, nextRollbackPublicationNumber, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, selectTransitioningSessions, stageAdapterCopy, updateOperation, verifyPostSwitchSelection, waitForOperationBoundary } from './workbench-operation.mjs';
+import { JQ_DEFAULT_BIN, buildU3HookEntry, checkLiveClaudeVersions, checkRegistryBeforeSelection, claudeReadyDigest, discoverKnownSessionIds, installBoundaryScript, readPublication, readRegularFile, removeSettingsHook, setPublicationCodexDeferred, upsertSettingsHook, verifyJq } from './workbench-publication.mjs';
+import { classifyRollbackPlaceState, closeOperation, computeAdapterHashes, computePlaceSnapshotSha256, createOperation, inspectSessionTurnBoundary, isOperationDeadReadOnly, nextRollbackPublicationNumber, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, selectTransitioningSessions, stageAdapterCopy, updateOperation, verifyPostSwitchSelection, waitForOperationBoundary } from './workbench-operation.mjs';
 import { buildAgentEnv, cleanupLeftoverAgents, defaultLaunchctl, registerTemporaryAgent, stageAgentBundle, verifyAgentReadyMark } from './workbench-agent.mjs';
 import {
   assertSameGeneration,
   computeExpectedPlacesSha,
   findPackDirectoryHolders,
   findReviewRoundHolders,
+  finishPostDecisionFinalization,
   recordOperationDecision,
   releaseBansInOrder,
   sanitizeHolder,
@@ -553,6 +554,57 @@ function fresh(place, verified, env, cwd, home, desired) {
   if (cache && result.skill === 'mono:ship' && result.path === path.join(cache, 'skills/ship/SKILL.md')) { verifyTree(cache, desired, 'codex'); return; }
   if (result.skill !== 'mono:ship' || !verified.folders.some(folder => result.path === path.join(folder, 'skills/ship/SKILL.md'))) throw new Error(`fresh session cannot find mono:ship at ${place.place}`);
 }
+// T7 (Stand Row 8 & Probe 22): Default CLI login check run after place reconciliation and BEFORE fresh().
+// Skips under `node --test` or MONO_CLAUDE_LOGIN_CHECK=off (matching scripts/claude-login.mjs), unless overridden.
+export function defaultCheckLogin({ place, kind, env = process.env, home = os.homedir() } = {}) {
+  if (env?.MONO_CLAUDE_LOGIN_CHECK === 'off' || Boolean(env?.NODE_TEST_CONTEXT)) {
+    return { ok: true, skipped: true };
+  }
+  const targetKind = kind ?? place?.kind;
+  const targetPlace = place?.place ?? '';
+  if (targetKind === 'claude') {
+    const claudeEnv = { ...env, CLAUDE_CONFIG_DIR: targetPlace };
+    if (targetPlace && resolvedLocation(targetPlace) === resolvedLocation(path.join(home, '.claude'))) {
+      delete claudeEnv.CLAUDE_CONFIG_DIR;
+    }
+    const res = spawnSync('claude', ['--safe-mode', '--setting-sources', '', 'auth', 'status', '--json'], {
+      env: claudeEnv,
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    if (res.error) {
+      return { ok: false, reason: `нужен вход Claude (${targetPlace}): ${res.error.message}` };
+    }
+    const stdout = String(res.stdout ?? '').trim();
+    const stderr = String(res.stderr ?? '').trim();
+    let parsed = null;
+    try { parsed = stdout ? JSON.parse(stdout) : null; } catch { parsed = null; }
+    if (parsed?.loggedIn === false) {
+      return { ok: false, reason: `нужен вход Claude (${targetPlace})` };
+    }
+    if (res.status === 0 && parsed?.loggedIn === true) {
+      return { ok: true };
+    }
+    const detail = stderr || stdout || `exit ${res.status ?? 'timeout'}`;
+    return { ok: false, reason: `нужен вход Claude (${targetPlace}): ${detail}` };
+  }
+  if (targetKind === 'codex') {
+    const res = spawnSync('codex', ['login', 'status'], {
+      env: { ...env, CODEX_HOME: targetPlace },
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    if (res.error) {
+      return { ok: false, reason: `нужен вход Codex (${targetPlace}): ${res.error.message}` };
+    }
+    const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`.trim();
+    if (/not logged in/i.test(combined) || res.status !== 0) {
+      return { ok: false, reason: `нужен вход Codex (${targetPlace})${combined ? ': ' + combined : ''}` };
+    }
+    return { ok: true };
+  }
+  return { ok: true };
+}
 export function cwdOf(pid) {
   if (process.platform === 'linux') return fs.readlinkSync(`/proc/${pid}/cwd`);
   const value = run('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn']).split('\n').find(line => line.startsWith('n'));
@@ -599,26 +651,25 @@ async function locks(files, action, lockOpts = {}, index = 0) {
   if (index === files.length) return action();
   const file = files[index];
   if (lockOpts.adoptOperationLocks && lockOpts.operationId && fs.existsSync(file)) {
-    try {
-      const held = readJson(file);
-      const selfStart = processStart(process.pid);
-      // Only adopt directly if THIS exact live process already owns the lock (e.g. in-process rollback resume);
-      // dead previous-process locks of this op are atomically replaced IN PLACE by withLock below.
-      if (held?.operationId === lockOpts.operationId && held?.pid === process.pid &&
-          (!selfStart || !held.procStart || held.procStart === selfStart) && held?.lockId) {
-        lockOpts.onAcquired?.(file, held);
-        try {
-          return await locks(files, action, lockOpts, index + 1);
-        } finally {
-          if (!(typeof lockOpts.keepOnExit === 'function' && lockOpts.keepOnExit())) {
-            try {
-              const cur = fs.existsSync(file) ? readJson(file) : null;
-              if (cur?.lockId === held.lockId) fs.unlinkSync(file);
-            } catch { /* ignore */ }
-          }
+    let held = null;
+    try { held = readJson(file); } catch { held = null; }
+    const selfStart = processStart(process.pid);
+    // Only adopt directly if THIS exact live process already owns the lock (e.g. in-process rollback resume);
+    // dead previous-process locks of this op are atomically replaced IN PLACE by withLock below.
+    if (held?.operationId === lockOpts.operationId && held?.pid === process.pid &&
+        (!selfStart || !held.procStart || held.procStart === selfStart) && held?.lockId) {
+      lockOpts.onAcquired?.(file, held);
+      try {
+        return await locks(files, action, lockOpts, index + 1);
+      } finally {
+        if (!(typeof lockOpts.keepOnExit === 'function' && lockOpts.keepOnExit())) {
+          try {
+            const cur = fs.existsSync(file) ? readJson(file) : null;
+            if (cur?.lockId === held.lockId) fs.unlinkSync(file);
+          } catch { /* ignore */ }
         }
       }
-    } catch { /* fall through to normal withLock */ }
+    }
   }
   return withLock(file, holder => {
     lockOpts.onAcquired?.(file, holder);
@@ -683,7 +734,7 @@ export function installRecord(file) {
 
 async function installMultiPlace(input, overrides = {}) {
   const options = { home: os.homedir(), env: process.env, wave: false, profiles: [], removePlaces: [], watcherConfigs: {}, ...input };
-  const host = { processes: processTable, cwdOf, restartWatcher, verifyDrain, closeDrain, ...overrides };
+  const host = { processes: processTable, cwdOf, restartWatcher, verifyDrain, closeDrain, checkLogin: defaultCheckLogin, ...overrides };
   const processes = host.processes;
   const uid = process.getuid();
   host.processes = () => {
@@ -837,7 +888,11 @@ async function installMultiPlace(input, overrides = {}) {
     const verifiedInstallerParent = actualParentStart && (!parentStartEnv || actualParentStart === parentStartEnv)
       ? { pid: parentPidEnv, procStart: actualParentStart }
       : null;
+    let codexOutsideWorkbench = Boolean(wb && (options.codexOutsideWorkbench === true || options.env?.MONO_WB_CODEX_OUTSIDE === '1'));
+    let codexIncompatibleWithPrior = Boolean(options.codexIncompatibleWithPrior === true);
     let resumedIncompleteRollback = false;
+    let resumedPostDecision = false;
+    let resumedPostReadyAt = false;
     let u5Selection = null;
     if (opSupported) {
       activeOpRoot = wb.root;
@@ -850,7 +905,8 @@ async function installMultiPlace(input, overrides = {}) {
         if (!activeOp || activeOp.id !== options.operationId) {
           throw new Error('не найдена открытая операция ' + options.operationId);
         }
-        resumedIncompleteRollback = activeOp.outcome === 'rollback-incomplete' || Boolean(activeOp.rollbackIntent) || options.mode === 'rollback';
+        resumedPostDecision = Boolean(!activeOp.readyAt && (activeOp.outcome === 'installed' || activeOp.outcome === 'rolled-back'));
+        resumedIncompleteRollback = !resumedPostDecision && (activeOp.outcome === 'rollback-incomplete' || Boolean(activeOp.rollbackIntent) || options.mode === 'rollback');
         if (verifiedInstallerParent && !activeOp.installerParent) {
           activeOp = updateOperation(wb.root, activeOp.id, op => { op.installerParent = verifiedInstallerParent; });
         }
@@ -880,15 +936,183 @@ async function installMultiPlace(input, overrides = {}) {
           throw opErr;
         }
         activeOp = opened.operation;
-        resumedIncompleteRollback = opened.resumedIncompleteRollback;
+        resumedIncompleteRollback = Boolean(opened.resumedIncompleteRollback);
+        resumedPostDecision = Boolean(opened.resumedPostDecision);
+        resumedPostReadyAt = Boolean(opened.resumedPostReadyAt);
       }
-      // Blocker #7 fix: applies identically to both direct installPack and --detach (which passes --operation-id):
-      // when resuming a dead prior operation of another tag, finish rolling back that prior tag FIRST!
-      if ((resumedIncompleteRollback || activeOp.rollbackIntent) && activeOp.tag && activeOp.tag !== expected.tag) {
+      // T7 (П4/П5): Resuming via --operation-id or dead-op recovery MUST inherit the operation's П4/П5 mode
+      // even when the resuming caller (e.g. temporary launchd agent) did not repeat CLI flags.
+      if (activeOp.codexOutsideWorkbench === true) codexOutsideWorkbench = true;
+      if (activeOp.codexIncompatibleWithPrior === true) codexIncompatibleWithPrior = true;
+      if (codexOutsideWorkbench && (!activeOp.codexOutsideWorkbench || (codexIncompatibleWithPrior && !activeOp.codexIncompatibleWithPrior))) {
+        activeOp = updateOperation(wb.root, activeOp.id, op => {
+          op.codexOutsideWorkbench = true;
+          if (codexIncompatibleWithPrior) op.codexIncompatibleWithPrior = true;
+        });
+      }
+      // Blocker #7 & T7 Probe 19: when resuming a dead prior operation of another tag (rollback or post-decision),
+      // finish that prior tag FIRST before installing any new tag!
+      if ((resumedIncompleteRollback || resumedPostDecision || resumedPostReadyAt || activeOp.rollbackIntent) && activeOp.tag && activeOp.tag !== expected.tag) {
         expected = target(activeOp.tag);
         result.finishedPriorOperation = activeOp.id;
       }
       result.operationId = activeOp.id;
+    }
+
+    const hydrateFinalPlaces = (opObj, progObj, explicitPlaces = null) => {
+      if (Array.isArray(explicitPlaces) && explicitPlaces.length) return explicitPlaces;
+      if (Array.isArray(opObj?.places) && opObj.places.length) return opObj.places;
+      if (Array.isArray(progObj?.places) && progObj.places.length) return progObj.places;
+      if (Array.isArray(progObj?.workbench?.places) && progObj.workbench.places.length) {
+        const inspectTarget = opObj?.outcome === 'rolled-back' && progObj?.workbench?.previous
+          ? (() => { try { return target('v' + JSON.parse(progObj.workbench.previous).version); } catch { return expected; } })()
+          : expected;
+        return progObj.workbench.places.map(p => inspectPlace(p, inspectTarget, false));
+      }
+      return [];
+    };
+
+    // T7 (Probe 19, «Фаза отката в файле» row 5): crash between readyAt and writing progress.outcome.
+    // Finish writing progress.outcome and verified places with 0 replacement commands and return cleanly.
+    if (activeOp && resumedPostReadyAt) {
+      const pf = path.join(root, 'landing/install', `${expected.tag}.progress.json`);
+      let prog = fs.existsSync(pf) ? readJson(pf) : null;
+      const resolvedPlaces = hydrateFinalPlaces(activeOp, prog);
+      if (prog && (!prog.outcome || (resolvedPlaces.length && (!Array.isArray(prog.places) || !prog.places.length)))) {
+        prog.pauseActive = false;
+        prog.outcome = activeOp.outcome;
+        if (resolvedPlaces.length && (!Array.isArray(prog.places) || !prog.places.length)) {
+          prog.places = resolvedPlaces;
+        }
+        atomicJson(pf, prog);
+        const progBack = readJson(pf);
+        if (progBack?.outcome !== activeOp.outcome || (resolvedPlaces.length && !Array.isArray(progBack?.places))) {
+          throw new Error('не подтверждено обратное чтение outcome журнала тега');
+        }
+      }
+      const resolvedWorkbench = prog?.workbench?.active ?? (fs.existsSync(wb.file) ? readJson(wb.file) : null);
+      if (resolvedPlaces.length && (!Array.isArray(activeOp.places) || !activeOp.places.length)) {
+        try { activeOp = updateOperation(wb.root, activeOp.id, op => { op.places = resolvedPlaces; if (resolvedWorkbench) op.workbench = resolvedWorkbench; }); } catch { /* ignore */ }
+      }
+      return {
+        ...result,
+        places: resolvedPlaces,
+        ...(resolvedWorkbench ? { workbench: resolvedWorkbench } : {}),
+        code: activeOp.outcome === 'installed' ? 0 : 1,
+        outcome: activeOp.outcome,
+        readyAt: activeOp.readyAt,
+        finalizedWithoutReplacement: true,
+      };
+    }
+
+    // T7 (Probe 19, «Фаза отката в файле» row 4): crash between decision (`installed`|`rolled-back`) and `readyAt`.
+    // Finish finalization with 0 replacement commands; on mismatch restore released bans first, then rollback or rollback-incomplete!
+    if (activeOp && resumedPostDecision) {
+      const pf = path.join(root, 'landing/install', `${expected.tag}.progress.json`);
+      const postRes = await withLock(installLock, async lockHolder => {
+        const fin = await finishPostDecisionFinalization({
+          root: wb.root,
+          opId: activeOp.id,
+          home: options.home,
+          installLock,
+          expectedInstallLockId: lockHolder?.lockId ?? null,
+          progressFile: pf,
+          isLockTreeDead: options.isLockTreeDead ?? lockTreeDead,
+          readClock: options.readClock,
+          verifyPlace: options.verifyFinalPlace ?? null,
+          onBeforeStep: options.onBeforeBanStep ?? null,
+          onAfterStep: options.onAfterBanStep ?? null,
+        });
+        return fin;
+      }, {
+        reclaim: true,
+        operationId: activeOp.id,
+        bootUuid: activeOp.bootUuid,
+        reclaimOptions: { callerOperationId: activeOp.id, operation: activeOp },
+      });
+      if (postRes.ok) {
+        const latestOp = (() => { try { return readOperation(wb.root); } catch { return null; } })();
+        const prog = fs.existsSync(pf) ? readJson(pf) : null;
+        const resolvedPlaces = hydrateFinalPlaces(latestOp ?? activeOp, prog, postRes.places);
+        if (prog && resolvedPlaces.length && (!Array.isArray(prog.places) || !prog.places.length)) {
+          prog.places = resolvedPlaces;
+          atomicJson(pf, prog);
+          if (!Array.isArray(readJson(pf)?.places)) {
+            throw new Error('не подтверждено обратное чтение places журнала тега');
+          }
+        }
+        const resolvedWorkbench = prog?.workbench?.active ?? (fs.existsSync(wb.file) ? readJson(wb.file) : null);
+        if (latestOp?.open && ((resolvedPlaces.length && (!Array.isArray(latestOp.places) || !latestOp.places.length)) || (resolvedWorkbench && !latestOp.workbench))) {
+          try { updateOperation(wb.root, activeOp.id, op => { if (resolvedPlaces.length) op.places = resolvedPlaces; if (resolvedWorkbench) op.workbench = resolvedWorkbench; }); } catch { /* ignore */ }
+        }
+        const hasPending = Boolean(latestOp?.selected?.sessionIds?.length) || Boolean(options.keepOpenForCollection);
+        if (latestOp?.open && !hasPending) {
+          closeOperation(wb.root, activeOp.id, {
+            outcome: postRes.outcome,
+            exitKind: 'handedOver',
+            collected: true,
+            removeActiveFile: true,
+          });
+        }
+        return {
+          ...result,
+          places: resolvedPlaces,
+          ...(resolvedWorkbench ? { workbench: resolvedWorkbench } : {}),
+          code: postRes.outcome === 'installed' ? 0 : 1,
+          outcome: postRes.outcome,
+          readyAt: postRes.readyAt,
+          publication: postRes.publication,
+          finalizedWithoutReplacement: true,
+        };
+      }
+      if (postRes.generationChanged) {
+        return { ...result, code: 1, outcome: 'stopped', generationChanged: true, reason: postRes.reason };
+      }
+      if (postRes.pauseRestoreFailed) {
+        keepProductBansOnExit = true;
+        activeOp = updateOperation(wb.root, activeOp.id, op => {
+          op.outcome = 'pause-restore-failed';
+          op.exitKind = 'stopped';
+          op.reason = postRes.reason;
+        });
+        return { ...result, code: 1, outcome: 'pause-restore-failed', reason: postRes.reason };
+      }
+      if (postRes.mismatch) {
+        if (activeOp.outcome === 'installed') {
+          const rbPubNum = activeOp.rollbackIntent?.publicationNumber ?? nextRollbackPublicationNumber(wb.root, activeOp, { home: options.home });
+          activeOp = recordRollbackIntent(wb.root, activeOp.id, {
+            reason: postRes.reason ?? 'не сошлось после записи исхода',
+            publicationNumber: rbPubNum,
+            attempt: (activeOp.rollbackIntent?.attempt ?? 0) + 1,
+          });
+          activeOp = updateOperation(wb.root, activeOp.id, op => {
+            op.outcome = null;
+            op.phase = 'rollback';
+          });
+          if (fs.existsSync(pf)) {
+            const prog = readJson(pf);
+            prog.phase = 'rollback';
+            prog.reason = postRes.reason ?? 'не сошлось после записи исхода';
+            delete prog.outcome;
+            atomicJson(pf, prog);
+          }
+          resumedPostDecision = false;
+          resumedIncompleteRollback = true;
+          // Fall through into normal rollback pipeline with bans already restored & standing!
+        } else {
+          keepProductBansOnExit = true;
+          const incReason = 'возврат не завершён: ' + (postRes.reason ?? 'не сошлось после записи исхода');
+          activeOp = updateOperation(wb.root, activeOp.id, op => {
+            op.outcome = 'rollback-incomplete';
+            op.exitKind = 'stopped';
+            op.reason = incReason;
+            if (postRes.holders) op.holders = postRes.holders;
+          });
+          return { ...result, code: 1, outcome: 'rollback-incomplete', ...(postRes.holders ? { holders: postRes.holders } : {}), reason: incReason };
+        }
+      } else {
+        return { ...result, code: 1, outcome: 'stopped', reason: postRes.reason ?? 'не удалось завершить фиксацию операции' };
+      }
     }
 
     let u5PendingTargets = null;
@@ -974,6 +1198,8 @@ async function installMultiPlace(input, overrides = {}) {
             binDirs,
             tag: expected.tag,
             home: options.home,
+            codexOutsideWorkbench,
+            codexIncompatibleWithPrior,
           },
         });
         const pubForAgent = activeOp.publicationNumber ?? ((activeOp.previousPublicationNumber ?? 0) + 1);
@@ -1039,7 +1265,7 @@ async function installMultiPlace(input, overrides = {}) {
             path.join(p.dir, 'plugins/cache/mono-marketplace/mono'),
             ...claudeEntries({ place: p.dir }).map(row => row.installPath),
           ]),
-          path.join(activeCodex, 'plugins/cache/mono-marketplace/mono'),
+          ...(codexOutsideWorkbench ? [] : [path.join(activeCodex, 'plugins/cache/mono-marketplace/mono')]),
         ].filter(Boolean))];
         activeOp = updateOperation(wb.root, activeOp.id, op => {
           op.launchesClosed = true;
@@ -1142,11 +1368,19 @@ async function installMultiPlace(input, overrides = {}) {
         if (!fs.existsSync(recordFile)) continue;
         const record = readJson(recordFile);
         if (unfinished.pauseActive && !options.checkAdmission) {
-          saved = unfinished.pauseControl ?? readJson(record.snapshot);
-          atomicJson(control, saved);
-          unfinished.pauseActive = false;
-          atomicJson(unfinishedFile, unfinished);
-          if (canonical(readJson(unfinishedFile)) !== canonical(unfinished)) throw new Error('pause recovery read-back differs');
+          // T7 («Живой Codex»): never unconditionally clear pause when resuming or blocking on an incomplete rollback!
+          const keepUnfinishedPause = Boolean(
+            activeOp && (resumedIncompleteRollback || activeOp.outcome === 'rollback-incomplete' || activeOp.rollbackIntent || unfinished.phase === 'rollback'),
+          );
+          if (!keepUnfinishedPause) {
+            saved = unfinished.pauseControl ?? readJson(record.snapshot);
+            atomicJson(control, saved);
+            unfinished.pauseActive = false;
+            atomicJson(unfinishedFile, unfinished);
+            if (canonical(readJson(unfinishedFile)) !== canonical(unfinished)) throw new Error('pause recovery read-back differs');
+          } else {
+            keepProductBansOnExit = true;
+          }
         }
         places = installRecord(recordFile).places.filter(place => !unfinished.removedPlaces?.includes(place.place))
           .map(({ kind, place }) => ({ kind, place }));
@@ -1294,6 +1528,12 @@ async function installMultiPlace(input, overrides = {}) {
         throw new Error('Workbench: every Claude profile of this machine is required');
       if (wb && !places.some(place => place.kind === 'codex' && place.place === activeCodex))
         throw new Error('Workbench: active Codex directory does not match installation record');
+      // T7 (П4 = «да»): keep Codex completely outside the Workbench update and rollback set.
+      // Codex is only updated after collection closes (`collected === true`) when zero Codex processes run.
+      const deferredCodexPlaces = codexOutsideWorkbench ? places.filter(p => p.kind === 'codex') : [];
+      if (codexOutsideWorkbench) {
+        places = places.filter(p => p.kind !== 'codex');
+      }
       if (wb) for (const place of places.filter(p => wb.dirs.includes(p.place))) {
         place.workbench = true;
         const project = wb.productRoot ? claudeEntries(place).filter(row => row.projectPath === wb.productRoot) : [];
@@ -1434,13 +1674,34 @@ async function installMultiPlace(input, overrides = {}) {
         admit(() => {});
         return { ...result, code: 0, outcome: 'admitted' };
       }
+      const classifyCurrentPlaces = () => {
+        const states = [];
+        for (const place of places) {
+          let priorDesired = null;
+          try { priorDesired = rollbackRelease(place); } catch { priorDesired = null; }
+          const priorVerified = priorDesired ? inspectPlace(place, priorDesired, false).verified : false;
+          const expectedObs = inspectPlace(place, expected, false);
+          const sameVersion = Boolean(priorDesired && priorDesired.version === expected.version);
+          const state = classifyRollbackPlaceState({
+            priorVerified,
+            expectedVerified: expectedObs.verified,
+            sameVersion,
+          });
+          states.push({ place: place.place, kind: place.kind, state, actual: expectedObs.actual ?? null });
+        }
+        return states;
+      };
       const markRollbackIncomplete = (incReason, holders = null) => {
         keepProductBansOnExit = true;
+        let placeStates = null;
+        try { placeStates = classifyCurrentPlaces(); } catch { placeStates = null; }
+        if (placeStates) result.placeStates = placeStates;
         if (activeOp) {
           activeOp = updateOperation(wb.root, activeOp.id, op => {
             op.outcome = 'rollback-incomplete';
             op.exitKind = 'stopped';
             if (holders !== null) op.holders = holders;
+            if (placeStates) op.placeStates = placeStates;
             op.reason = incReason;
           });
         }
@@ -1449,6 +1710,7 @@ async function installMultiPlace(input, overrides = {}) {
           code: 1,
           outcome: 'rollback-incomplete',
           ...(holders !== null ? { holders } : {}),
+          ...(placeStates ? { placeStates } : {}),
           reason: incReason,
         };
       };
@@ -1598,7 +1860,16 @@ async function installMultiPlace(input, overrides = {}) {
         baseline = installRecord(baselineFile);
       }
       if (wb && (!progress.workbench || progress.outcome)) {
-        progress.workbench = { ...beginWorkbench(wb, priorStates ?? before.map(previousState)), rolesOnly, codex: activeCodex, intentOffset: progress.intents.length };
+        progress.workbench = {
+          ...beginWorkbench(wb, priorStates ?? before.map(previousState)),
+          rolesOnly,
+          codex: activeCodex,
+          ...(codexOutsideWorkbench ? { codexOutsideWorkbench: true, codexDeferred: true } : {}),
+          intentOffset: progress.intents.length,
+        };
+      }
+      if (wb && progress.workbench && codexOutsideWorkbench) {
+        progress.workbench.codexOutsideWorkbench = true;
       }
       if (!wb && (priorStates || progress.outcome || progress.phase === 'install' && Array.isArray(progress.places))) {
         delete progress.places;
@@ -1999,11 +2270,63 @@ async function installMultiPlace(input, overrides = {}) {
         if (errors.length) throw new Error(errors.join('; '));
         const failed = result.places.find(place => !place.verified && place.expected !== null);
         if (failed) throw new Error('final all-place verification differs: ' + failed.error);
-        // A Workbench pointer must select exactly one active Codex cache, as in checkReady.
-        if (wb && !rollback && expected.tree.has('scripts/workbench-install.mjs')) {
+        // A Workbench pointer must select exactly one active Codex cache, as in checkReady (unless П4 = «да»).
+        if (wb && !rollback && !codexOutsideWorkbench && expected.tree.has('scripts/workbench-install.mjs')) {
           const active = result.places.find(place => place.place === activeCodex);
           if (active.folders.length !== 1)
             throw new Error(`${versionContext(active, expected, active.actual)}: expected one active Codex copy`);
+        }
+        // T7 (Stand Row 9 & Probe 23): on rollback, every retained profile (in prior ready.json but absent
+        // from this install's active set) MUST exist, match the prior release, and pass fresh-session check BEFORE unhalt!
+        const retainedChecks = [];
+        if (rollback && wb && Array.isArray(progress.workbench?.retained) && progress.workbench.retained.length) {
+          const priorReadyObj = progress.workbench?.previous ? JSON.parse(progress.workbench.previous) : null;
+          if (priorReadyObj?.version) {
+            const priorTarget = target('v' + priorReadyObj.version);
+            for (const retPlace of progress.workbench.retained) {
+              if (!fs.existsSync(retPlace.place)) {
+                const incReason = `возврат не завершён: отсутствует сохранённый профиль ${retPlace.place}`;
+                if (activeOp) markRollbackIncomplete(incReason);
+                throw Object.assign(new Error(incReason), { rollbackIncomplete: Boolean(activeOp) });
+              }
+              const retObs = inspectPlace(retPlace, priorTarget, false);
+              if (!retObs.verified) {
+                const incReason = `возврат не завершён: сохранённый профиль ${retPlace.place} не подтверждён (${retObs.error})`;
+                if (activeOp) markRollbackIncomplete(incReason);
+                throw Object.assign(new Error(incReason), { rollbackIncomplete: Boolean(activeOp) });
+              }
+              retainedChecks.push({ place: retPlace, inspected: retObs, desired: priorTarget });
+            }
+          }
+        }
+        // T7 (Stand Row 8 & Probe 22): check login AFTER all places are reconciled on disk and BEFORE running
+        // any fresh-session model call! If login is revoked, 0 fresh calls run, reconciled places remain intact,
+        // and pause/locks stay standing with reason «нужен вход».
+        const loginChecker = options.checkLogin === false ? null : (options.checkLogin ?? host.checkLogin);
+        if (typeof loginChecker === 'function') {
+          const loginTargets = [
+            ...result.places.filter(p => p.verified),
+            ...retainedChecks.map(r => r.inspected),
+          ];
+          for (const targetPlace of loginTargets) {
+            let checkRes;
+            try {
+              checkRes = loginChecker({ place: targetPlace, kind: targetPlace.kind, env: options.env, home: options.home });
+            } catch (err) {
+              checkRes = { ok: false, reason: err?.message ?? 'нужен вход' };
+            }
+            if (checkRes && checkRes.ok === false) {
+              const reasonText = checkRes.reason && /нужен вход/i.test(checkRes.reason)
+                ? checkRes.reason
+                : `нужен вход (${targetPlace.place}${checkRes.reason ? ': ' + checkRes.reason : ''})`;
+              if (activeOp && rollback) {
+                const incReason = `возврат не завершён: ${reasonText}`;
+                markRollbackIncomplete(incReason);
+                throw Object.assign(new Error(incReason), { rollbackIncomplete: true, loginRevoked: true });
+              }
+              throw Object.assign(new Error(reasonText), { loginRevoked: true });
+            }
+          }
         }
         const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fresh-'));
         try {
@@ -2017,14 +2340,37 @@ async function installMultiPlace(input, overrides = {}) {
               fresh(place, place, options.env, cwd, options.home, plan.find(row => row.place.place === place.place)?.desired);
             }
           }
+          for (const { place: retPlace, inspected: retInspected, desired: retDesired } of retainedChecks) {
+            setOpStepDeadline('fresh:' + retPlace.place, 120);
+            if (typeof options.onBeforeFresh === 'function') {
+              options.onBeforeFresh({ place: retInspected, activeOp, retained: true });
+            }
+            try {
+              fresh(retPlace, retInspected, options.env, cwd, options.home, retDesired);
+            } catch (err) {
+              const incReason = `возврат не завершён: свежая сессия сохранённого профиля ${retPlace.place}: ${err.message}`;
+              if (activeOp) markRollbackIncomplete(incReason);
+              throw Object.assign(new Error(incReason), { rollbackIncomplete: Boolean(activeOp) });
+            }
+          }
         }
         finally { fs.rmSync(cwd, { recursive: true, force: true }); }
       }
       async function installedWatchers(rollback) {
-        const place = result.places.find(place => place.kind === 'codex' && place.verified) ?? result.places.find(place => place.verified);
+        // T7 (П4 = «да»): watchers & workers launch from an explicit verified Mono tree (Claude profile),
+        // never from a Codex clone. Record watcherPackRoot in operation.json & progress.workbench.
+        const place = codexOutsideWorkbench
+          ? result.places.find(p => p.kind === 'claude' && p.verified)
+          : (result.places.find(p => p.kind === 'codex' && p.verified) ?? result.places.find(p => p.verified));
         if (!place) return;
         setOpStepDeadline('watchers', Math.max(25, watcherConfigs.length * 25));
         const desired = rollback ? rollbackRelease(place) : expected;
+        if (activeOp && place.folders?.[0]) {
+          activeOp = updateOperation(wb.root, activeOp.id, op => { op.watcherPackRoot = place.folders[0]; });
+        }
+        if (progress.workbench && place.folders?.[0]) {
+          progress.workbench.watcherPackRoot = place.folders[0];
+        }
         await watchers(place.folders[0], desired);
       }
 
@@ -2198,6 +2544,7 @@ async function installMultiPlace(input, overrides = {}) {
             verifiedReadySha256: ver.verifiedReadySha256,
             publicationSha256: ver.publicationSha256,
             progressSha256: ver.progressSha256,
+            places: result.places,
             bans: {
               monoControl: { file: control, operationId: activeOp.id, setByInstaller: saved.halt !== true },
               locks: [...acquiredProductLocks.values()],
@@ -2252,6 +2599,8 @@ async function installMultiPlace(input, overrides = {}) {
                 verifyWorkbench = publishWorkbench(wb, progress.workbench, persist, result.places, expected, {
                   knownOrchestrators: knownSessionIds,
                   selectedAt,
+                  codexIncompatibleWithPrior,
+                  codexDeferred: codexOutsideWorkbench,
                 });
               }
               if (activeOp) {
@@ -2575,18 +2924,174 @@ async function installMultiPlace(input, overrides = {}) {
         }
         if (activeOp) {
           const hasPendingSessions = Boolean(u5Selection?.sessions?.length) || Boolean(options.keepOpenForCollection);
+          // T7 (П4 = «да»): upgrade deferred Codex ONLY AFTER collection closes (`collected === true`)
+          // and ONLY when zero Codex processes are running; otherwise record «Codex отложен».
+          let codexUpdateMeta = {};
+          let codexBrokenReason = null;
+          if (codexOutsideWorkbench) {
+            const liveCodexRunning = () => {
+              try {
+                const rows = host.processes();
+                return Array.isArray(rows) && rows.some(r =>
+                  r && !r.state?.startsWith('Z') && /(?:^|[\s/])codex(?:\.(?:js|mjs))?(?:\s|$)/.test(String(r.command ?? '')),
+                );
+              } catch {
+                return true; // fail closed: do not touch Codex if process table unreadable
+              }
+            };
+            const deferredLoginChecker = options.checkLogin === false ? null : (options.checkLogin ?? host.checkLogin);
+            if (!hasPendingSessions && result.outcome === 'installed' && deferredCodexPlaces.length && !liveCodexRunning()) {
+              let allCodexUpdated = true;
+              const updatedCodexResults = [];
+              const cwdCodex = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-codex-fresh-'));
+              try {
+                for (const cp of deferredCodexPlaces) {
+                  const priorTag = (() => { try { return codexRef(cp); } catch { return null; } })();
+                  const priorTarget = priorTag ? (() => { try { return target(priorTag); } catch { return null; } })() : null;
+                  const configPath = path.join(cp.place, 'config.toml');
+                  const priorConfigRaw = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : null;
+                  const hadPriorRegistration = Boolean(priorTag || priorConfigRaw !== null);
+                  let obs = inspectPlace(cp, expected, true);
+                  let touched = false;
+                  let failErr = null;
+                  try {
+                    if (typeof deferredLoginChecker === 'function') {
+                      const lRes = deferredLoginChecker({ place: cp, kind: 'codex', env: options.env, home: options.home });
+                      if (lRes && lRes.ok === false) {
+                        throw new Error(lRes.reason || 'нужен вход Codex');
+                      }
+                    }
+                    if (!obs.verified) {
+                      touched = true;
+                      put(cp, expected, options.env, null);
+                      obs = inspectPlace(cp, expected, true);
+                    }
+                    if (!obs.verified) throw new Error(obs.error ?? 'Codex verification failed');
+                    fresh(cp, obs, options.env, cwdCodex, options.home, expected);
+                    updatedCodexResults.push(obs);
+                  } catch (err) {
+                    failErr = err;
+                    allCodexUpdated = false;
+                    // Restore prior Codex registration/version whenever we mutated an existing Codex setup,
+                    // even if an earlier `plugin list` check failed transiently, and verify restoration!
+                    if (touched && hadPriorRegistration) {
+                      let restored = false;
+                      if (priorTarget) {
+                        try {
+                          put(cp, priorTarget, options.env, null);
+                          restored = inspectPlace(cp, priorTarget, true).verified;
+                        } catch { restored = false; }
+                      }
+                      if (!restored && priorConfigRaw !== null) {
+                        try {
+                          const tmpCfg = `${configPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+                          fs.writeFileSync(tmpCfg, priorConfigRaw, 'utf8');
+                          fs.renameSync(tmpCfg, configPath);
+                          restored = priorTarget
+                            ? inspectPlace(cp, priorTarget, true).verified
+                            : (fs.existsSync(configPath) && fs.readFileSync(configPath, 'utf8') === priorConfigRaw);
+                        } catch { restored = false; }
+                      }
+                      if (!restored) {
+                        codexBrokenReason = `обновление Codex не завершено, прежняя регистрация ${cp.place} не восстановлена: ${failErr?.message ?? 'ошибка'}`;
+                      }
+                    }
+                    break;
+                  }
+                }
+              } finally {
+                fs.rmSync(cwdCodex, { recursive: true, force: true });
+              }
+              if (allCodexUpdated && updatedCodexResults.length === deferredCodexPlaces.length) {
+                result.places = [...result.places, ...updatedCodexResults];
+                result.codexDeferred = false;
+                result.codexStatus = 'updated';
+                progress.places = result.places;
+                progress.workbench.codexDeferred = false;
+                delete progress.workbench.codexDeferredReason;
+                persist();
+                try { setPublicationCodexDeferred(wb.root, false, { home: options.home }); } catch { /* ignore */ }
+                codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: false, codexStatus: 'updated', places: result.places };
+              } else if (codexBrokenReason) {
+                result.code = 1;
+                result.outcome = 'stopped';
+                result.reason = codexBrokenReason;
+                result.codexDeferred = true;
+                result.codexStatus = 'broken';
+                result.codexRestoreFailed = true;
+                result.codexDeferredReason = codexBrokenReason;
+                progress.workbench.codexDeferred = true;
+                progress.workbench.codexStatus = 'broken';
+                progress.workbench.codexDeferredReason = codexBrokenReason;
+                persist();
+                codexUpdateMeta = {
+                  codexOutsideWorkbench: true,
+                  codexDeferred: true,
+                  codexStatus: 'broken',
+                  codexRestoreFailed: true,
+                  codexDeferredReason: codexBrokenReason,
+                  places: result.places,
+                };
+              } else {
+                result.codexDeferred = true;
+                result.codexStatus = 'deferred';
+                result.codexDeferredReason = 'Codex отложен';
+                progress.workbench.codexDeferred = true;
+                progress.workbench.codexDeferredReason = 'Codex отложен';
+                persist();
+                codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'deferred', codexDeferredReason: 'Codex отложен', places: result.places };
+              }
+            } else {
+              result.codexDeferred = true;
+              result.codexStatus = 'deferred';
+              result.codexDeferredReason = 'Codex отложен';
+              progress.workbench.codexDeferred = true;
+              progress.workbench.codexDeferredReason = 'Codex отложен';
+              persist();
+              codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'deferred', codexDeferredReason: 'Codex отложен', places: result.places };
+            }
+          }
           if (!hasPendingSessions) {
+            activeOp = updateOperation(wb.root, activeOp.id, op => {
+              op.places = result.places;
+              if (result.workbench) op.workbench = result.workbench;
+              if (Object.keys(codexUpdateMeta).length) Object.assign(op, codexUpdateMeta);
+            });
             closeOperation(wb.root, activeOp.id, {
-              outcome: result.outcome,
+              outcome: codexBrokenReason ? 'stopped' : result.outcome,
               exitKind: 'handedOver',
               collected: true,
+              ...(codexBrokenReason ? { reason: codexBrokenReason } : {}),
               removeActiveFile: true,
+            });
+          } else {
+            activeOp = updateOperation(wb.root, activeOp.id, op => {
+              op.places = result.places;
+              if (result.workbench) op.workbench = result.workbench;
+              if (Object.keys(codexUpdateMeta).length) Object.assign(op, codexUpdateMeta);
             });
           }
         }
         completed = true;
         return result;
       } finally {
+        // T7 («Живой Codex»): `finally` NEVER clears pause or locks on an incomplete rollback!
+        if (!completed && activeOp && (activeOp.outcome === 'rollback-incomplete' || activeOp.outcome === 'pause-restore-failed')) {
+          keepProductBansOnExit = true;
+        }
+        if (!completed && activeOp && progress.phase === 'rollback' && hasWorkbenchPrevious && activeOp.open !== false && !keepProductBansOnExit) {
+          keepProductBansOnExit = true;
+          let placeStates = null;
+          try { placeStates = classifyCurrentPlaces(); } catch { placeStates = null; }
+          if (placeStates) result.placeStates = placeStates;
+          try {
+            activeOp = updateOperation(wb.root, activeOp.id, op => {
+              if (!op.outcome) op.outcome = 'rollback-incomplete';
+              op.exitKind = 'stopped';
+              if (placeStates) op.placeStates = placeStates;
+            });
+          } catch { /* ignore */ }
+        }
         if (!completed && !admissionRefused && !keepProductBansOnExit) {
           const candidates = before.filter(place => place.entries.length).sort((a, b) => Number(b.kind === 'codex') - Number(a.kind === 'codex'));
           for (const place of candidates) {
@@ -3265,7 +3770,7 @@ export async function installPack(input, overrides = {}) {
   return outcomeResult;
 }
 
-export function startDetachedInstall(argv, { root, productsRoot = null, tag = null, version = null, sha = null, profiles = [], env = process.env, scriptPath = fileURLToPath(import.meta.url), readClock = null } = {}) {
+export function startDetachedInstall(argv, { root, productsRoot = null, tag = null, version = null, sha = null, profiles = [], codexOutsideWorkbench = false, codexIncompatibleWithPrior = false, env = process.env, scriptPath = fileURLToPath(import.meta.url), readClock = null } = {}) {
   const realRoot = resolvedLocation(path.resolve(root));
   const bootSample = readMonotonicClock({ readClock });
   const bootUuid = bootSample.ok ? bootSample.reading.bootUuid : currentBootUuid();
@@ -3290,6 +3795,14 @@ export function startDetachedInstall(argv, { root, productsRoot = null, tag = nu
     throw error;
   }
   const op = opened.operation;
+  if (codexOutsideWorkbench || codexIncompatibleWithPrior) {
+    try {
+      updateOperation(realRoot, op.id, draft => {
+        if (codexOutsideWorkbench) draft.codexOutsideWorkbench = true;
+        if (codexIncompatibleWithPrior) draft.codexIncompatibleWithPrior = true;
+      });
+    } catch { /* ignore */ }
+  }
   const childArgs = [
     scriptPath,
     ...argv.filter(arg => arg !== '--detach'),
@@ -3360,12 +3873,16 @@ if (isMain(import.meta.url) && !process.argv.includes('--help') && !process.argv
 } else if (isMain(import.meta.url)) {
   const args = process.argv.slice(2), options = { profiles: [], removePlaces: [], watcherConfigs: {} };
   try {
-    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--config FILE] [--issue KEY] [--ship-certificate FILE] [--check-admission] [--detach] [--operation-id ID] [--operation-status ID] [--adopted-lock-id ID] [--mode rollback] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
+    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--config FILE] [--issue KEY] [--ship-certificate FILE] [--check-admission] [--detach] [--operation-id ID] [--operation-status ID] [--adopted-lock-id ID] [--mode rollback] [--codex-outside-workbench] [--codex-incompatible-with-prior] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
     else {
       for (let i = 0; i < args.length; i++) {
         const flag = args[i];
-        if (flag === '--breaking' || flag === '--wave' || flag === '--check-admission' || flag === '--antigravity' || flag === '--antigravity-only' || flag === '--detach') {
-          options[flag === '--check-admission' ? 'checkAdmission' : flag === '--antigravity-only' ? 'antigravityOnly' : flag.slice(2)] = true; continue;
+        if (flag === '--breaking' || flag === '--wave' || flag === '--check-admission' || flag === '--antigravity' || flag === '--antigravity-only' || flag === '--detach' || flag === '--codex-outside-workbench' || flag === '--codex-incompatible-with-prior') {
+          options[flag === '--check-admission' ? 'checkAdmission'
+            : flag === '--antigravity-only' ? 'antigravityOnly'
+              : flag === '--codex-outside-workbench' ? 'codexOutsideWorkbench'
+                : flag === '--codex-incompatible-with-prior' ? 'codexIncompatibleWithPrior'
+                  : flag.slice(2)] = true; continue;
         }
         if (!['--root', '--repo', '--source', '--tag', '--config', '--issue', '--ship-certificate', '--operation-id', '--operation-status', '--adopted-lock-id', '--agent-pid', '--agent-start', '--agent-group', '--return-lock-id', '--mode', '--profile', '--remove-place', '--products-root', '--watcher-config'].includes(flag) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error(`invalid argument ${flag}`);
         const value = args[++i];
@@ -3404,13 +3921,26 @@ if (isMain(import.meta.url) && !process.argv.includes('--help') && !process.argv
             outcome: op.outcome,
             readyAt: op.readyAt,
             collected: op.collected,
+            places: op.places ?? [],
+            ...(op.workbench ? { workbench: op.workbench } : {}),
+            ...(op.codexOutsideWorkbench ? { codexOutsideWorkbench: true } : {}),
+            ...(op.codexDeferred !== undefined ? { codexDeferred: op.codexDeferred } : {}),
+            ...(op.codexStatus ? { codexStatus: op.codexStatus } : {}),
+            ...(op.codexDeferredReason ? { codexDeferredReason: op.codexDeferredReason } : {}),
             holders: op.holders ?? [],
             reason: op.reason ?? null,
           }));
         }
       } else if (options.detach) {
         const opRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());
-        const started = startDetachedInstall(args, { root: opRoot, productsRoot: options.productsRoot ?? null, tag: options.tag ?? null, profiles: options.profiles });
+        const started = startDetachedInstall(args, {
+          root: opRoot,
+          productsRoot: options.productsRoot ?? null,
+          tag: options.tag ?? null,
+          profiles: options.profiles,
+          codexOutsideWorkbench: Boolean(options.codexOutsideWorkbench || process.env.MONO_WB_CODEX_OUTSIDE === '1'),
+          codexIncompatibleWithPrior: Boolean(options.codexIncompatibleWithPrior),
+        });
         console.log(JSON.stringify(started));
         process.exitCode = started.code;
       } else {

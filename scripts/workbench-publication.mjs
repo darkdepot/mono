@@ -1038,6 +1038,9 @@ export function preparePublication({
   previousPublication = undefined,
   selectedAt = null,
   knownOrchestrators = [],
+  codexIncompatibleWithPrior = false,
+  codexDeferred = false,
+  inheritCodexIncompat = true,
 }) {
   const realRoot = fs.realpathSync(root);
   if (!['work', 'probe'].includes(mode)) throw new Error('неверный режим публикации: ' + mode);
@@ -1060,6 +1063,11 @@ export function preparePublication({
   }
   const profiles = Object.keys(packRoots).sort();
   if (!profiles.length) throw new Error('в публикации нет профилей Claude');
+  // T7 (П5): Carry forward unresolved Codex incompatibility across subsequent forward П4 upgrades
+  // while Codex remains deferred on an older version; rollbacks pass inheritCodexIncompat: false
+  // so restoring a compatible prior version never inherits the failed newer release's ban.
+  const inheritedIncompat = Boolean(inheritCodexIncompat && codexDeferred && prior?.codexDeferred === true && prior?.codexIncompatibleWithPrior === true);
+  const effectiveCodexIncompat = Boolean(codexIncompatibleWithPrior || inheritedIncompat);
   const pub = {
     schema: PUBLICATION_SCHEMA,
     root: realRoot,
@@ -1083,6 +1091,8 @@ export function preparePublication({
     testIds: collected.testIds,
     testPairs: collected.testPairs,
     conflictingTestIds: collected.conflictingTestIds,
+    ...(effectiveCodexIncompat ? { codexIncompatibleWithPrior: true } : {}),
+    ...(codexDeferred ? { codexDeferred: true } : {}),
     previous: prior ? {
       number: prior.number,
       version: prior.version,
@@ -1098,6 +1108,26 @@ export function preparePublication({
     throw new Error('не удалось подтвердить запись публикации');
   }
   return pub;
+}
+
+export function setPublicationCodexDeferred(root, deferred, { home = os.homedir(), mode = 'work' } = {}) {
+  const realRoot = fs.realpathSync(root);
+  const pub = readPublication(realRoot, { home, mode, allowLegacyPub0: false });
+  if (!pub) return null;
+  const updated = { ...pub };
+  if (deferred) {
+    updated.codexDeferred = true;
+  } else {
+    delete updated.codexDeferred;
+    delete updated.codexIncompatibleWithPrior;
+  }
+  const file = publicationPath(realRoot);
+  atomicJson(file, updated);
+  const check = readPublication(realRoot, { home, mode, allowLegacyPub0: false });
+  if (!check || canonical(check) !== canonical(updated)) {
+    throw new Error('не удалось подтвердить обновление статуса Codex в публикации');
+  }
+  return updated;
 }
 
 export function markPublicationReady({ root, home = os.homedir(), mode = 'work', readyAt = new Date().toISOString() }) {

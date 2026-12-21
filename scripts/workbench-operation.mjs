@@ -161,7 +161,8 @@ export function evaluateActiveWindow({
 // --- Single Machine Operation Record (linkSync atomic create, single writer) ---
 
 export function readOperation(root) {
-  const file = operationPath(root);
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const file = operationPath(realRoot);
   const raw = readRegularFile(file);
   if (raw === null) return null;
   let op;
@@ -210,6 +211,12 @@ function createOperationAtomic(root, op) {
   return check;
 }
 
+export function classifyRollbackPlaceState({ priorVerified = false, expectedVerified = false, sameVersion = false } = {}) {
+  if (priorVerified) return 'returned';
+  if (!sameVersion && expectedVerified) return 'still-new';
+  return 'mixed';
+}
+
 export function archiveClosedOperation(root, op) {
   const historyDir = path.join(root, 'workbench/operations');
   durableDir(historyDir);
@@ -220,11 +227,12 @@ export function archiveClosedOperation(root, op) {
 
 export function readOperationById(root, opId) {
   if (typeof opId !== 'string' || !/^[\w.-]+$/u.test(opId)) return null;
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
   try {
-    const active = readOperation(root);
+    const active = readOperation(realRoot);
     if (active?.id === opId) return active;
   } catch { /* fall through to archive check */ }
-  const archiveFile = path.join(root, 'workbench/operations', `${opId}.json`);
+  const archiveFile = path.join(realRoot, 'workbench/operations', `${opId}.json`);
   const raw = readRegularFile(archiveFile);
   if (raw === null) return null;
   try { return JSON.parse(raw); }
@@ -346,6 +354,50 @@ export function createOperation(root, {
         continue;
       }
       const dead = isOperationProcessDead(existing, { isPidAlive, currentBootUuid });
+      // T7 (Probe 19, «Фаза отката в файле» row 4): dead operation WITH a recorded decision
+      // (`installed` or `rolled-back`) and WITHOUT `readyAt` must finish finalization with 0 replacements,
+      // never force a rollback or start a fresh installation!
+      if (dead && !existing.readyAt && (existing.outcome === 'installed' || existing.outcome === 'rolled-back')) {
+        const resumedOp = updateOperation(realRoot, existing.id, draft => {
+          draft.installer = payload.installer;
+          draft.installerParent = payload.installerParent ?? null;
+          draft.exitKind = null;
+        });
+        return {
+          created: false,
+          resumedIncompleteRollback: false,
+          resumedPostDecision: true,
+          resumedDeadOperation: true,
+          resumedSameTag: existing.tag === payload.tag,
+          operation: resumedOp,
+        };
+      }
+      // T7 (Probe 19, «Фаза отката в файле» row 5): dead operation WITH `readyAt` whose tag progress
+      // still has no `outcome` written yet -> finish writing `progress.outcome` with 0 replacements.
+      if (dead && existing.readyAt && (existing.outcome === 'installed' || existing.outcome === 'rolled-back')) {
+        const tagProgFile = existing.tag ? path.join(realRoot, 'landing/install', `${existing.tag}.progress.json`) : null;
+        const tagProg = (() => {
+          if (!tagProgFile) return null;
+          try {
+            const raw = readRegularFile(tagProgFile);
+            return raw === null ? null : JSON.parse(raw);
+          } catch { return null; }
+        })();
+        if (tagProg && !tagProg.outcome) {
+          const resumedOp = updateOperation(realRoot, existing.id, draft => {
+            draft.installer = payload.installer;
+            draft.installerParent = payload.installerParent ?? null;
+          });
+          return {
+            created: false,
+            resumedIncompleteRollback: false,
+            resumedPostReadyAt: true,
+            resumedDeadOperation: true,
+            resumedSameTag: existing.tag === payload.tag,
+            operation: resumedOp,
+          };
+        }
+      }
       const forceRollback = dead && (
         existing.outcome === 'rollback-incomplete' ||
         Boolean(existing.rollbackIntent) ||
@@ -1619,6 +1671,8 @@ export function publishRollbackPublication({
   readyAt = null,
   sessionIds = [],
   ruleContentsFor = null,
+  codexIncompatibleWithPrior = false,
+  codexDeferred = false,
 }) {
   const realRoot = fs.realpathSync(path.resolve(root));
   const realHome = fs.realpathSync(path.resolve(home));
@@ -1642,6 +1696,9 @@ export function publishRollbackPublication({
       ? { ...currentPub, number: nextNumber - 1 }
       : { number: nextNumber - 1, testIds: [], testPairs: {}, conflictingTestIds: [] },
     knownOrchestrators,
+    codexIncompatibleWithPrior,
+    codexDeferred,
+    inheritCodexIncompat: false,
   });
 
   // Mark rollback provenance explicitly without mutating readySha256 or prior files.

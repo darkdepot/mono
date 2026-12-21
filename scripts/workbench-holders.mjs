@@ -1240,6 +1240,7 @@ export function recordOperationDecision({
   verifiedReadySha256 = null,
   publicationSha256 = null,
   progressSha256 = null,
+  places = null,
   bans = { monoControl: null, locks: [] },
   installLock = null,
   expectedInstallLockId = null,
@@ -1281,6 +1282,7 @@ export function recordOperationDecision({
     op.holders = [];
     op.bansRestored = false;
     op.decision = decision;
+    if (Array.isArray(places) && places.length) op.places = places;
     op.releasedBans = op.releasedBans ?? { monoControl: false, locks: {} };
   });
 
@@ -1745,6 +1747,9 @@ export async function finishPostDecisionFinalization({
     const prog = readJson(expectedProgressFile);
     prog.pauseActive = false;
     prog.outcome = op.outcome;
+    if (Array.isArray(op.places) && op.places.length && (!Array.isArray(prog.places) || !prog.places.length)) {
+      prog.places = op.places;
+    }
     atomicJson(expectedProgressFile, prog);
     const progBack = readJson(expectedProgressFile);
     if (progBack.outcome !== op.outcome) {
@@ -1753,5 +1758,8 @@ export async function finishPostDecisionFinalization({
     if (typeof onAfterStep === 'function') await onAfterStep({ step: 'write-progress-outcome' });
   }
 
-  return { ok: true, readyAt: readyAtIso, publication, outcome: op.outcome };
+  const finalPlaces = Array.isArray(op.places) && op.places.length
+    ? op.places
+    : (expectedProgressFile && stat(expectedProgressFile) ? (readJson(expectedProgressFile).places ?? []) : []);
+  return { ok: true, readyAt: readyAtIso, publication, outcome: op.outcome, places: finalPlaces };
 }

@@ -3095,6 +3095,26 @@ operation locks atomically in place under `.reclaim`. Direct non-sandbox launche
 (`agent-launch.mjs`, `orchestrator/qa.mjs`, `qa-gpt-launch.mjs`, `code-review.mjs --request`,
 `code-review-eval.mjs`; excluding sandboxed `ship-pr.mjs check`) enforce M1 `launchesClosed`.
 Verified by `scripts/workbench-holders.test.mjs`.
+
+### Unified readiness, Live Codex (П4) and Deploy operation states (T7)
+
+Forward and rollback follow the same readiness order in `scripts/pack-install.mjs`: place
+reconciliation (recording `returned` / `still-new` / `mixed` states on rollback), login check
+before fresh-session verification (reconciling mixed places first without login and stopping with
+`«нужен вход»` before any fresh call), mandatory fresh-session verification on every place
+including retained profiles, pointer switch last on rollback, final under-lock verification,
+atomic decision, ordered ban release, `readyAt`, and `progress.outcome`. Crash resume after the
+decision finishes finalization with zero replacement commands; `finally` and repeat runs never
+clear pause or product locks on an incomplete rollback. With П4 (`--codex-outside-workbench`),
+Codex stays outside Workbench updates/rollbacks, watchers launch from the verified Claude Mono
+tree (`watcherPackRoot`), `verifyWorkbenchRelease`/`checkReady` accept deferred Codex, Codex
+upgrades only after `collected === true` with zero live Codex processes (otherwise `«Codex отложен»`),
+and `checkCodexCompatibility` in `scripts/orchestrator/launch.mjs` enforces П5 incompatibility.
+`scripts/deploy.mjs` reads `operation.json` / archived operation records by `operationId` to return
+`waiting` (open pre-`readyAt`), `collecting` (open post-`readyAt`), closed `collected` -> existing
+release checks («выкатили и проверили»), closed `rolled-back` -> «откатили» (even when `packResult`
+reports `installed`), or `stopped` (closed `not-installed` / missing record). Verified by
+`scripts/workbench-deploy-readiness.test.mjs`.
 Record for each product and profile the old and new names from the session listing,
 the Handoff and scout models and efforts from their actual calls, the project
 UUID and the rejection. Do not copy chats. Missing proof stops the release.
