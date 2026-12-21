@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { copyPluginFixture } from '../plugin-fixture.mjs';
 import { createHostVerificationTemp } from '../host-verification-sandbox.mjs';
-import { recordProductCatalog, verificationMount } from '../decision-storage.mjs';
+import { atomicJson, canonical, readJson, samePhysicalPath, withLockSync } from '../runtime.mjs';
+import { productCatalogsFile, readProductCatalogs, recordProductCatalog, verificationMount } from '../decision-storage.mjs';
 
 // Fake collectors need writable service storage even under an outer verification.
 // Keep their evidence, home and registry outside Darwin's shared user temp.
@@ -39,8 +40,36 @@ export function guardVerificationRoot(directory) {
     pending.delete(directory);
   };
 }
-export function registerFixtureCatalog(productsRoot, { home = process.env.HOME, env = process.env } = {}) {
-  return recordProductCatalog(productsRoot, { home, env });
+const catalogRefCounts = new Map();
+export function registerFixtureCatalog(productsRoot, { t, home = process.env.HOME, env = {} } = {}) {
+  const realProducts = path.resolve(productsRoot);
+  const res = recordProductCatalog(realProducts, { home, env });
+  const key = `${path.resolve(home)}\0${realProducts}`;
+  catalogRefCounts.set(key, (catalogRefCounts.get(key) ?? 0) + 1);
+  let released = false;
+  const unregister = () => {
+    if (released) return;
+    released = true;
+    const next = (catalogRefCounts.get(key) ?? 1) - 1;
+    if (next > 0) {
+      catalogRefCounts.set(key, next);
+      return;
+    }
+    catalogRefCounts.delete(key);
+    try {
+      const file = productCatalogsFile(home);
+      if (!fs.existsSync(file)) return;
+      withLockSync(file + '.lock', () => {
+        const current = readProductCatalogs([], { home }).catalogs;
+        const kept = current.filter(entry => !samePhysicalPath(entry, realProducts));
+        if (kept.length > 0 && canonical(kept) !== canonical(current)) {
+          atomicJson(file, { version: 1, catalogs: kept });
+        }
+      });
+    } catch { /* test may have removed or modified its own home */ }
+  };
+  if (t) t.after(unregister);
+  return { ...res, unregister };
 }
 process.env.HOME = path.join(root, 'home');
 fs.mkdirSync(process.env.HOME);

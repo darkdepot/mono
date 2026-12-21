@@ -52,7 +52,9 @@ Select [execution Issues](lifecycle.md#задачи-этапов) before dispatc
 every dispatch path below, including retries and corrective work.
 
 For [execution Issues](lifecycle.md#задачи-этапов), installed command: `scripts/orchestrator/dispatch.mjs --issue KEY --root DIR
---config FILE --snapshot DIR`. Optional risk/critical, profile, handshake and
+--config FILE --snapshot DIR`. Keep the source snapshot and control JSON files outside worker grants
+and macOS user temp, for example under `~/.mono-agent-workflow/decisions`.
+Use real directories and single-link files; `--root` must belong to a catalog registered in `~/.mono-agent-workflow/product-catalogs.json`. Optional risk/critical, profile, handshake and
 role/reason pin the attempt. --moves JSON, --open-decisions N, --verification JSON
 or `orchestration.dispatch` defaults are required; defaults also cover product,
 evidenceRoot, budget. When `orchestration.dispatch.verification` is set, worker
@@ -129,7 +131,11 @@ JSON and pass `--source-comments` to `dispatch.mjs` or `spawn.mjs --request`
 for verification against the confirmed publication. For a code-review source,
 the launch reads the named attempt's pins under `--root` and verifies the
 finding against the host's review receipt. Both sources require the live
-permission setting. Supply fresh comment reads as applicable on each retry.
+permission setting. For both flags create a new, unlinked JSON file directly in
+`~/.mono-agent-workflow/decisions` (create the directory with mode 0700).
+Use its absolute physical path and remove the file after the command returns.
+Repeat the Linear reads for every saved request retry. Keep that directory and
+`~/.mono-review-trees` outside all worker grants.
 
 For a UI task with U2, its Read first must contain
 `Дизайн: запись mono-design <id>,` and its full `images` hash. Prepare

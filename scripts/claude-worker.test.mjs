@@ -1,3 +1,5 @@
+import './test-fixtures/decision-home.mjs';
+import { recordProductCatalog } from './decision-storage.mjs';
 import assert from "node:assert/strict";
 import { ideaDispatchFixture, ideaAttemptFixture } from './fixtures/idea-dispatch.mjs';
 import fs from "node:fs";
@@ -272,7 +274,10 @@ done
 echo 'fixture-start-${process.execPath.replaceAll("'", "'\\''")}'
 `);
     fs.chmodSync(path.join(bin, "ps"), 0o700);
-    Object.assign(process.env, { HOME: path.join(scratch, "home"), PATH: bin, FIXTURE_GH_INPUT: secret,
+    const home = path.join(scratch, "home");
+    fs.mkdirSync(home, { recursive: true });
+    recordProductCatalog(scratch, { home, env: {} });
+    Object.assign(process.env, { HOME: home, PATH: bin, FIXTURE_GH_INPUT: secret,
       GH_CONFIG_DIR: path.join(scratch, "github-config"), XDG_CONFIG_HOME: path.join(scratch, "xdg"),
       ANTHROPIC_API_KEY: secret, ANTHROPIC_BASE_URL: "https://provider.example.invalid",
       OPENAI_API_KEY: secret, CLAUDE_CODE_OAUTH_TOKEN: secret });

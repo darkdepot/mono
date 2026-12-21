@@ -207,7 +207,11 @@ the assignment to the expected project target. Read the project, then call
 Pass `--target "$target" --read "$read_id"` for that initial call. Keep
 the returned description intact in `issue-<KEY>.md`. Use the Linear UUID
 in `issue-context.json` or, for standalone tasks, export `--owner-comments`
-as `{issueId, issueKey, comments}`. Run from the matched directory with
+as `{issueId, issueKey, comments}`. Write it and any `--source-comments` read to
+separate new files directly in `~/.mono-agent-workflow/decisions` (mode 0700).
+Use absolute physical paths without links. Remove the files after use and
+repeat both applicable reads before retrying a saved request.
+Run from the matched directory with
 the exact config and root from `product`. Clear Git directory and index
 overrides before starting. Retry only with that attempt’s saved `spawn.json`.
 Before retry or resume, refresh `get_issue` in this session. The assignment

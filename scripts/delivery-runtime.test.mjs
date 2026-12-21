@@ -1,4 +1,6 @@
 import './test-fixtures/host-slots-isolation.mjs';
+import { fixturePack, registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
+import { recordProductCatalog } from './decision-storage.mjs';
 import { atomicJson, packLayout, canonical } from './runtime.mjs';
 import { copyPluginFixture, writeWatcherFixture } from './plugin-fixture.mjs';
 import { DELIVERY_SKILLS, READ_BUDGET_MAX_BYTES } from './read-budget.mjs';
@@ -100,9 +102,12 @@ test("clean installed runtime: Ship checks receipts, remote bases and live GitHu
 async function installedRuntime(t, ship) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-delivery-installed-"));
   guardScratch(root);
+  const catalog = registerFixtureCatalog(root);
   const skills = path.join(root, "skills"), state = path.join(root, "orchestrator"), repo = path.join(root, "repo"), bin = path.join(root, "bin");
   const mailbox = path.join(state, "reports");
   const env = { ...process.env, HOME: path.join(root, "home"), PATH: `${bin}:${process.env.PATH}` };
+  fs.mkdirSync(env.HOME, { recursive: true });
+  recordProductCatalog(root, { home: env.HOME, env: {} });
   let livePid, passed = false;
   const oldPath = process.env.PATH;
   const oldMcpProbe = process.env.MONO_FAKE_CODEX_LINEAR;
@@ -190,8 +195,17 @@ async function installedRuntime(t, ship) {
     // outside both modeled worker grants; the worker only invokes collect:false.
     const { publishPhase: publishCollection } = await import(pathToFileURL(path.join(runtime, "delivery-state.mjs")));
     const { digest: receiptDigest, canonical, resolveModelRoutes } = await import(pathToFileURL(path.join(runtime, "runtime.mjs")));
-    write(gateRequest, { ...preflight, workerWritableRoots: [path.parse(root).root] });
-    assert.match(preflightCall().stdout, /evidenceRoot must be outside/);
+    for (const [overlap, expected] of [
+      [path.join(state, "dispatch"), /dispatch must be outside/],
+      [path.join(state, "consumed"), /consumed must be outside/],
+      [preflight.evidenceRoot, /evidenceRoot must be outside/],
+      [path.parse(root).root, /evidenceRoot must be outside/],
+    ]) {
+      write(gateRequest, { ...preflight, workerWritableRoots: [...preflight.workerWritableRoots, overlap] });
+      const rejected = preflightCall();
+      assert.equal(rejected.status, 1);
+      assert.match(rejected.stdout, expected);
+    }
     const collectionRequest = { ...preflight, collect: true };
     fs.mkdirSync(preflight.evidenceRoot, { recursive: true });
     const collectionLock = path.join(preflight.evidenceRoot, `${head}.collect.lock`);
@@ -266,9 +280,24 @@ async function installedRuntime(t, ship) {
     setReview(bin, { findings: [] });
     write(receiptFile, envelope); write(gateRequest, preflight); pass(preflightCall());
     // Request pins describe the worker boundary; they never become collector grants.
-    const broadRequest = { ...preflight, collect: true, workerWritableRoots: [repo, state, path.join(state, "consumed")] };
-    write(gateRequest, broadRequest); pass(preflightCall());
-    write(gateRequest, { ...broadRequest, collect: false }); pass(preflightCall());
+    const broadRequest = { ...preflight, workerWritableRoots: [repo, state, path.join(state, "consumed")] };
+    for (const [collect, expected] of [
+      [false, /dispatch must be outside/],
+      [true, /(worker registry|dispatch(?: directory)?) must be outside/],
+    ]) {
+      write(gateRequest, { ...broadRequest, collect });
+      const rejected = preflightCall();
+      assert.equal(rejected.status, 1);
+      assert.match(rejected.stdout, expected);
+      if (collect) {
+        const rejectedIssue = json(gateRequest).issue;
+        assert.match(rejectedIssue, /^FIXTURE-\d+$/);
+        fs.rmSync(path.join(state, 'dispatch', rejectedIssue + '-a1'), { recursive: true });
+      }
+    }
+    const separate = { ...preflight, workerWritableRoots: [repo, mailbox, path.join(root, "worker-scratch")] };
+    write(gateRequest, { ...separate, collect: true }); pass(preflightCall());
+    write(gateRequest, separate); pass(preflightCall());
     setReview(bin, { findings: blocking });
     write(gateRequest, { ...preflight, collect: true });
     const findingResult = preflightCall();
@@ -292,6 +321,11 @@ async function installedRuntime(t, ship) {
       for (const collect of [true, false]) {
         write(gateRequest, { ...preflight, collect, workerWritableRoots: [...preflight.workerWritableRoots, path.join(preflight.evidenceRoot, nested)] });
         assert.match(preflightCall().stdout, /evidenceRoot must be outside/);
+        if (collect) {
+          const rejectedIssue = json(gateRequest).issue;
+          assert.match(rejectedIssue, /^FIXTURE-\d+$/);
+          fs.rmSync(path.join(state, 'dispatch', rejectedIssue + '-a1'), { recursive: true });
+        }
       }
     }
     const filter = path.join(root, "clean-filter"), filterMarker = path.join(root, "filter-ran");
@@ -332,15 +366,30 @@ async function installedRuntime(t, ship) {
         write(gateRequest, { ...preflight, evidenceRoot: planted, collect });
         assert.match(preflightCall().stdout, /fail: evidenceRoot must be outside/);
       }
+      // The mock admission wrote intentionally invalid pins. They never
+      // belonged to an accepted attempt and must not model retired evidence.
+      const rejected = json(gateRequest).issue;
+      assert.match(rejected, /^FIXTURE-\d+$/);
+      fs.rmSync(path.join(state, 'dispatch', rejected + '-a1'), { recursive: true });
       fs.rmSync(planted, { recursive: true });
     }
     const writable = path.join(root, "worker-extra"); fs.mkdirSync(writable);
     write(gateRequest, { ...preflight, evidenceRoot: writable, workerWritableRoots: [repo, mailbox, writable] });
     assert.match(preflightCall().stdout, /fail: evidenceRoot must be outside/);
-    const alias = path.join(root, "evidence-alias"); fs.symlinkSync(state, alias);
+    const aliasDir = path.join(root, "aliases"); fs.mkdirSync(aliasDir);
+    const alias = path.join(aliasDir, "evidence-alias"); fs.symlinkSync(state, alias);
     write(gateRequest, { ...preflight, evidenceRoot: alias });
     assert.match(preflightCall().stdout, /fail: evidenceRoot must be outside/);
+    const externalAlias = path.join(aliasDir, "external-alias");
+    fs.symlinkSync(preflight.evidenceRoot, externalAlias);
+    write(gateRequest, { ...preflight, evidenceRoot: externalAlias });
+    assert.match(preflightCall().stdout, /fail: evidenceRoot must have a real path without symlinks/);
+    const linkedState = path.join(root, "linked-orchestrator"); fs.symlinkSync(state, linkedState);
+    write(gateRequest, preflight);
+    assert.match(preflightCall().stdout, /fail: dispatch directory must have a real path without symlinks/);
+    fs.unlinkSync(linkedState);
     write(gateRequest, preflight); pass(preflightCall());
+    fs.rmSync(aliasDir, { recursive: true });
 
     write(path.join(state, "control.json"), { state: "active", halt: false }); writeWatcherFixture(state, env); write(path.join(state, "workers.json"), {});
     const capture = path.join(root, "codex-args.json"), threadReady = path.join(root, "thread-ready");
@@ -528,6 +577,7 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     const registryFile = path.join(state, "workers.json");
     if (fs.existsSync(registryFile)) atomicJson(registryFile, {});
     const leaked = await reapScratch(root, { graceMs: 20_000 });
+    catalog.unregister();
     fs.rmSync(root, { recursive: true, force: true });
     if (passed) assert.deepEqual(leaked.map(row => row.command), [], "no fixture child outlives its test");
   }
@@ -803,6 +853,7 @@ function jsonFromRun(result) { return JSON.parse(result.stdout); }
 
 test("launch and resume derive exact Git grants from the requested worktree", async () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-git-grants-")));
+  const catalog = registerFixtureCatalog(root);
   const skills = path.join(root, "skills"), state = path.join(root, "state"), main = path.join(root, "main");
   const worktree = path.join(root, "linked"), mailbox = path.join(state, "reports"), bin = path.join(root, "bin");
   const common = path.join(main, ".git"), metadata = path.join(common, "worktrees/linked");
@@ -908,6 +959,38 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     assert.deepEqual(starts().at(-1).credentialDigests, credentialDigests);
     // The fixture child exits immediately after its observable launch event.
     await new Promise(resolve => setTimeout(resolve, 100));
+    if (process.platform === 'darwin') {
+      const { dispatch } = await import(pathToFileURL(path.join(skills, 'scripts/orchestrator/dispatch.mjs')));
+      const source = path.join(root, 'grants.json'), registry = path.join(state, 'workers.json');
+      const original = json(registry), shared = path.join(root, 'shared');
+      fs.symlinkSync('/Users/Shared', shared);
+      const snapshot = () => ({
+        files: fs.readdirSync(state, { recursive: true }).sort(),
+        modified: fs.statSync(state, { bigint: true }).mtimeNs, // even a transient lock changes this
+        workers: fs.readFileSync(registry, 'utf8'), starts: starts().length,
+      });
+      const volume = '/Users/Shared/.mvAbC123';
+      const dangling = path.join(root, 'pending-mount');
+      fs.symlinkSync(volume, dangling);
+      for (const grant of [volume, volume + '/t/child', '/Users/Shared', '/System/Volumes/Data/Users/Shared',
+        '/System/Volumes/Data/Users/Shared/.mvAbC123/t', '/Users', '/',
+        shared + '/.mvX9y8Z7/checkout', dangling + '/t', '/uSERS/sHaRed/.MVabC456/t']) {
+        write(source, [grant]);
+        const grants = { writable_roots: [grant], workerWritableRoots: [...expected, grant] };
+        const before = snapshot(), refusal = /private host verification volumes/;
+        await assert.rejects(dispatch({ root: state, issue: request.issue, config: path.join(main, '.agents/config.json'),
+          snapshot: root, 'worker-writable-roots': source }), refusal);
+        await assert.rejects(spawnWorker({ ...request, ...grants }), refusal);
+        assert.deepEqual(snapshot(), before, grant);
+        write(registry, { ...original, [request.issue]: { ...entry, ...grants } });
+        const saved = snapshot();
+        await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), refusal);
+        assert.deepEqual(snapshot(), saved, grant);
+        write(registry, original);
+      }
+      fs.unlinkSync(shared);
+      fs.unlinkSync(dangling);
+    }
     for (const badPin of [canonicalExpected.filter(p => p !== path.join(commonReal, "worktrees/linked")), canonicalExpected.filter(p => p !== commonReal), [...canonicalExpected, extra]]) {
       // Resume compares the derived Git grants with the registered launch grants only.
       const registered = json(path.join(state, "workers.json")), saved = registered[request.issue].workerWritableRoots;
@@ -980,11 +1063,18 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     assert.deepEqual(movedEndpoint.toolAdditions, [oneOffPin]);
     assert.ok(movedEndpoint.missingMcpServers.includes(oneOff.name));
     assert.ok(!movedEndpoint.mcpServers.includes(oneOff.name));
-    const regularExpected = [second, mailbox, path.join(second, ".git")].sort();
+    const siblings = process.platform === 'darwin' ? ['/Users/Shared/project'] : [];
+    const regularExpected = [second, mailbox, path.join(second, ".git"), ...siblings].sort();
     const regularHead = pass(run("git", ["rev-parse", "HEAD"], second, env)).stdout.trim();
-    await spawnWorker({ ...request, issue: "MONO-996", worktree: second, branch: "other", base: regularHead, workerWritableRoots: regularExpected });
+    await spawnWorker({ ...request, issue: "MONO-996", worktree: second, branch: "other", base: regularHead,
+      writable_roots: siblings, workerWritableRoots: regularExpected });
     const regular = json(path.join(state, "workers.json"))["MONO-996"];
     for (const actual of [regular.writable_roots, regular.workerWritableRoots, regular.capsule.writable_roots, argsRoots(starts().at(-1).args)]) assert.deepEqual(actual, regularExpected);
+    if (siblings.length) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      await resumeWorker({ root: state, issue: "MONO-996", resumeFile: dispatchFile });
+      assert.deepEqual(argsRoots(starts().at(-1).args), regularExpected);
+    }
 
     const guarded = [
       [path.join(root, "evidence/git"), /evidenceRoot must be outside/],
@@ -1001,10 +1091,14 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
       const grantPin = [guardedTree, mailbox, gitDir];
       await assert.rejects(spawnWorker({ ...request, issue: `MONO-${990-index}`, worktree: guardedTree, branch: "guarded", base: guardedHead, workerWritableRoots: grantPin }), reason);
       const registry = json(path.join(state, "workers.json"));
+      const saved = registry[request.issue];
       registry[request.issue] = { ...entry, pid: null, worktree: guardedTree, writable_roots: [], workerWritableRoots: grantPin };
       write(path.join(state, "workers.json"), registry);
       await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), reason);
       assert.equal(starts().length, count, "guarded derived directories must refuse before codex starts");
+      // The next spawn checks every registered grant, including this one.
+      registry[request.issue] = saved;
+      write(path.join(state, "workers.json"), registry);
     }
     const registry = json(path.join(state, "workers.json"));
     registry[request.issue] = { ...entry, pid: null, writable_roots: [] };
@@ -1020,6 +1114,7 @@ const r=cp.spawnSync(${JSON.stringify(realGit)},a,{stdio:'inherit'});process.exi
     await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /Git directory must be absolute/);
     fs.unlinkSync(path.join(bin, "git"));
     const empty = path.join(root, "not-a-repo"); fs.mkdirSync(empty);
+    write(path.join(empty, ".git"), "gitdir: missing\n");
     registry[request.issue].worktree = empty; write(path.join(state, "workers.json"), registry);
     await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /Cannot read worktree Git/);
     assert.equal(starts().length, count);
@@ -1034,6 +1129,7 @@ const r=cp.spawnSync(${JSON.stringify(realGit)},a,{stdio:'inherit'});process.exi
   } finally {
     for (const key of Object.keys(process.env)) if (!(key in oldEnv)) delete process.env[key];
     Object.assign(process.env, oldEnv);
+    catalog.unregister();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -1371,6 +1467,8 @@ test('installed collector accepts an all-Claude review from immutable BASE pins 
   const skills=path.join(root,'skills'),repo=path.join(root,'repo'),state=path.join(root,'state'),bin=path.join(root,'bin');
   const env={...process.env,HOME:path.join(root,'home'),MONO_WORKFLOW_STATE_ROOT:path.join(root,'state-root'),
     PATH:bin+path.delimiter+process.env.PATH,GIT_AUTHOR_NAME:'Fixture',GIT_AUTHOR_EMAIL:'fixture@example.invalid',GIT_COMMITTER_NAME:'Fixture',GIT_COMMITTER_EMAIL:'fixture@example.invalid'};
+  fs.mkdirSync(env.HOME,{recursive:true});
+  recordProductCatalog(root,{home:env.HOME,env:{}});
   try {
     copyPluginFixture(skills);
     const runtime=path.join(skills,'scripts');
@@ -1395,7 +1493,7 @@ test('installed collector accepts an all-Claude review from immutable BASE pins 
     config.models.pairingAccepted=requiredPairings(config,{packRoot:skills,reviewerRole:'code-review'}).map(pair=>({...pair,linearDecision:'https://linear.app/example/issue/TEST-1#decision',by:'owner',date:'2026-11-10'}));
     const base=commit('base with one family',config),head=commit('head config differs',{});
     const request=(baseRef,n)=>({product:'fixture',workerVerification:{ head:head, exitCode:0 }, collectionId:`preflight-collect:${head}:${n}`,root:state,worktree:repo,head,skillsRoot:skills,risk:'risky',critical:null,baseRef,evidenceRoot:path.join(root,'evidence'),
-      workerWritableRoots:[repo,state],collect:true,modelRoutes:resolveModelRoutes(repo,baseRef,'worker-default'),verification:{command:process.execPath,args:['-e','process.exit(0)']}});
+      workerWritableRoots:[repo,path.join(state,"reports")],collect:true,modelRoutes:resolveModelRoutes(repo,baseRef,'worker-default'),verification:{command:process.execPath,args:['-e','process.exit(0)']}});
     const file=path.join(root,'request.json'),call=installedAdmissionFixture(runtime,file,repo,env);
     const pinned = request(base,1);
     assert.equal(pinned.modelRoutes.roles['code-review'].model,'sonnet');
@@ -1466,6 +1564,7 @@ test('wait-mode consumption verifies the live writer incarnation and outstanding
 test('scratch short launch pins profile, handshake, pins digest, version and process start', async () => {
   const { spawnWorker } = await import('./orchestrator/launch.mjs');
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-short-launch-')));
+  const catalog = registerFixtureCatalog(root);
   const skills = path.join(root, 'skills'), state = path.join(root, 'state'), repo = path.join(root, 'repo'), bin = path.join(root, 'bin');
   const env = { ...process.env, };
   const oldPath = process.env.PATH; let pid;
@@ -1501,7 +1600,7 @@ test('scratch short launch pins profile, handshake, pins digest, version and pro
     assert.equal(entry.profile, 'short'); assert.equal(entry.handshake, 'wait');
     assert.deepEqual(entry.pins, pins); assert.equal(entry.pinsVersion, undefined);
     assert.equal(entry.procStart, 'Mon Jan  1 00:00:00 2024');
-  } finally { process.env.PATH = oldPath; if (pid) { try { process.kill(pid, 'SIGTERM'); } catch {} } fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { process.env.PATH = oldPath; if (pid) { try { process.kill(pid, 'SIGTERM'); } catch {} } catalog.unregister(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('MONO-623: Codex death before thread.started restarts the same attempt (MONO-684: starts and resumes attempt one)', async t => {
@@ -1518,6 +1617,7 @@ test('MONO-623: Codex death before thread.started restarts the same attempt (MON
     if (pid) { try { process.kill(pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; } }
     fs.rmSync(root, { recursive: true, force: true });
   });
+  registerFixtureCatalog(root, { t });
   fs.mkdirSync(repo);
   pass(run('git', ['init', '-b', 'delivery'], repo, process.env));
   pass(run('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'base'], repo, process.env));
@@ -1540,8 +1640,8 @@ setTimeout(() => process.exit(0), 10000);
   fs.chmodSync(path.join(bin, 'codex'), 0o700);
   process.env.PATH = bin + path.delimiter + oldPath;
   writeWatcherFixture(state);
-  const request = { root: state, issue, worktree: repo, branch: 'delivery', base, packRoot: checkout, skillsRoot: checkout,
-    ...packLayout(checkout).identity(), role: 'worker-default', risk: 'risky', dispatchFile, evidenceRoot: path.join(root, 'evidence'), writable_roots: [],
+  const request = { root: state, issue, worktree: repo, branch: 'delivery', base, packRoot: fixturePack(), skillsRoot: fixturePack(),
+    ...packLayout(fixturePack()).identity(), role: 'worker-default', risk: 'risky', dispatchFile, evidenceRoot: path.join(root, 'evidence'), writable_roots: [],
     workerWritableRoots: [repo, path.join(repo, '.git'), path.join(state, 'reports')], lifecycle_moves: [] };
   await assert.rejects(spawnWorker(request), /exited before thread.started/);
   const registryFile = path.join(state, 'workers.json');

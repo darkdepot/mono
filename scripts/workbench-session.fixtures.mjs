@@ -1,3 +1,4 @@
+import './test-fixtures/decision-home.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -28,6 +29,7 @@ import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtur
 import { publishPassFile, settlePass } from './qa-progress.mjs';
 import { formatQaPublication } from './qa-publication.mjs';
 import { CONFIG_FILE, readGateConfig, packDefaults } from './settings.mjs';
+import { recordProductCatalog } from './decision-storage.mjs';
 
 const shellWord = value => "'" + value.split("'").join("'\\''") + "'";
 // Use separate release trees so that every hook checks the real package
@@ -100,6 +102,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const pointer = path.join(shared, 'workbench/ready.json');
   const root = path.join(path.dirname(shared), product);
   fs.mkdirSync(root, { recursive: true });
+  recordProductCatalog(path.dirname(shared), { home, env: {} });
   const configDir = path.join(home, '.' + profile);
   // Any profile name works; the machine here has ~/.claude plus this one.
   const names = ['claude', 'claude-depot'].includes(profile) ? ['claude', 'claude-depot'] : ['claude', profile];
@@ -2845,6 +2848,9 @@ else {
 
 test('Workbench binds dispatch and QA refresh to the current issue even with a shared team key', t => {
   const f = fixture(t, 'claude', 'qa');
+  // The fixture's HOME contains the protected snapshot. Only its dedicated
+  // temporary directory belongs to the synthetic worker.
+  f.env.TMPDIR = fs.mkdtempSync(path.join(f.env.HOME, 'tmp-'));
   const product = ok(f.run([wb, 'product']));
   const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
   const snapshot = path.join(f.env.HOME, 'snapshot');
@@ -3612,6 +3618,7 @@ function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, 
   const pointer = path.join(shared, 'workbench/ready.json');
   const root = path.join(path.dirname(shared), 'demo');
   fs.mkdirSync(root, { recursive: true });
+  recordProductCatalog(path.dirname(shared), { home, env: {} });
   const file = write(path.join(cwd, CONFIG_FILE), { projectName: 'demo', linearTeam: 'Cloud House',
     ...(dispatch && { ideaGate: { since: '2026-10-17' }, orchestration: { transport: 'codex-cli',
       dispatch: { product: 'demo', evidenceRoot: path.join(home, 'evidence'), openDecisions: 0,
@@ -3657,7 +3664,8 @@ function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, 
     "if (process.argv.includes('--foreground')) " + ownerWatchdog());
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !key.startsWith('GIT_') && !key.startsWith('CLAUDE_') && !key.startsWith('ANTIGRAVITY_')));
-  const env = { ...clean, HOME: home, ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: session,
+  const env = { ...clean, HOME: home, TMPDIR: fs.mkdtempSync(path.join(home, 'tmp-')),
+    ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: session,
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href };
   if (watchdog) env.NODE_OPTIONS += ' --require=' + JSON.stringify(watchdog);
   const run = (args, input) => spawnSync(process.execPath, args,
@@ -3803,29 +3811,30 @@ test('Antigravity Workbench fails closed on missing/tampered evidence, enforces 
     seam: { package_kind: 'issue-only', lifecycle_state_entity: 'issue', behavioral_oracle: 'fixture',
       risk_class: 'standard', approval_status: 'approved-fresh' },
   });
-  const foreignCommentsKey = write(path.join(f.home, 'q2-comments-key.json'), {
+  const decisionsDir = path.join(f.home, '.mono-agent-workflow', 'decisions');
+  const foreignCommentsKey = write(path.join(decisionsDir, 'q2-comments-key.json'), {
     issueId: other, issueKey: 'Q-2', comments: [{ id: 'c2', body: 'Старт: сейчас ' + laneDigest }],
   });
   refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
     '--owner-comments', foreignCommentsKey]), /снимок не совпадает с задачей Q-1/, 1);
-  const foreignCommentsNoKey = write(path.join(f.home, 'q2-comments-nokey.json'), {
+  const foreignCommentsNoKey = write(path.join(decisionsDir, 'q2-comments-nokey.json'), {
     issueId: other, comments: [{ id: 'c2', body: 'Старт: сейчас ' + laneDigest }],
   });
   refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
     '--owner-comments', foreignCommentsNoKey]), /снимок не совпадает с задачей Q-1/, 1);
-  const foreignCommentsUrl = write(path.join(f.home, 'q2-comments-url.json'), {
+  const foreignCommentsUrl = write(path.join(decisionsDir, 'q2-comments-url.json'), {
     issueId: issue, issueKey: task.id,
     comments: [{ id: 'c2', url: 'https://linear.app/sample/issue/Q-2#comment-c2', body: 'Старт: сейчас ' + laneDigest }],
   });
   refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
     '--owner-comments', foreignCommentsUrl]), /комментарии не принадлежат задаче Q-1/, 1);
-  const foreignCommentsField = write(path.join(f.home, 'q2-comments-field.json'), {
+  const foreignCommentsField = write(path.join(decisionsDir, 'q2-comments-field.json'), {
     issueId: issue, issueKey: task.id,
     comments: [{ id: 'c2', issueKey: 'Q-2', body: 'Старт: сейчас ' + laneDigest }],
   });
   refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
     '--owner-comments', foreignCommentsField]), /комментарии не принадлежат задаче Q-1/, 1);
-  const matchingComments = write(path.join(f.home, 'q1-comments.json'), {
+  const matchingComments = write(path.join(decisionsDir, 'q1-comments.json'), {
     issueId: issue, issueKey: task.id,
     comments: [{ id: 'c2', url: 'https://linear.app/sample/issue/Q-1#comment-c2', body: 'Старт: сейчас ' + laneDigest }],
   });

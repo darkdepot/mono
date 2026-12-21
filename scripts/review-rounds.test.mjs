@@ -1,3 +1,4 @@
+import { fixturePack, registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import crypto from "node:crypto";
@@ -919,10 +920,11 @@ function editorialIssueOnly(snapshot, issue, issueText, put) {
 function editorialAttempt(t, { withEarlier = true, issueOnly = false } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-editorial-")));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
   const root = path.join(scratch, "orchestrator"), worktree = path.join(scratch, "repo");
   const evidenceRoot = path.join(scratch, "evidence"), history = path.join(evidenceRoot, "history");
   const issue = "MONO-615", attempt = 3, branch = "mono/mono-615", baseRef = "refs/heads/main";
-  const packRoot = path.dirname(scripts), attemptDir = path.join(root, "dispatch", `${issue}-a${attempt}`);
+  const packRoot = fixturePack(), attemptDir = path.join(root, "dispatch", `${issue}-a${attempt}`);
   const pinsFile = path.join(attemptDir, "pins.json"), activeFile = path.join(attemptDir, "task-changes.json");
   const editorialFile = path.join(attemptDir, "task-changes-editorial.json");
   const commentsFile = path.join(scratch, "comments.json");

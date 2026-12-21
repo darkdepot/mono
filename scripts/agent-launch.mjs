@@ -2,6 +2,7 @@
 import { helperTiming } from './timing.mjs';
 import { deliveryTiming } from './orchestrator/command-state.mjs';
 import fs from 'node:fs';
+import { decisionRoots, decisionScratch, protectedInput, protectedLocation, workerGrants } from './decision-storage.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -10,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { checkSettingsModels } from './login-preflight.mjs';
-import { packDefaults, readSettings, roleRoute } from './settings.mjs';
+import { CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { engineFamily, isMain, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 import { U1_CODEX_FEATURES } from './codex-gpt-rights-evidence.mjs';
 import { CODEX_REVIEW_TOOL_OVERRIDES, seedCodexModelCache, writeCodexReviewCatalog } from './codex-review-tools.mjs';
@@ -650,7 +651,11 @@ function launchTiming(options, timeout) {
 }
 
 function runCodexVoice(route, options) {
-  const { cwd, log } = options;
+  const { cwd, log, grants = [] } = options;
+  // The persisted copy of the rollout and the stream are evidence too.
+  if (path.dirname(log) !== decisionRoots(grants).service)
+    throw new Error('second-voice --log: use a new file in ~/.mono-agent-workflow/decisions');
+  protectedLocation(log, 'second-voice --log', grants);
   const env = isolatedCodexEnvironment(cwd);
   const schema = path.join(cwd, 'conclusion.json');
   fs.writeFileSync(schema, JSON.stringify(conclusionSchema));
@@ -781,14 +786,29 @@ export async function runCodexQaPublication(turn, temp, lockFd) {
 
 async function runSecondVoice(options) {
   if (!options.file) throw new Error('second-voice: укажите конфиг продукта через --config');
+  const grants = workerGrants(options.root, { productsRoot: options['products-root'], deliveryRoot: options['delivery-root'] });
+  const verifySettings = () => {
+    const file = protectedInput(path.resolve(options.file), 'second-voice --config', grants);
+    if (path.basename(file) === path.basename(CONFIG_FILE)) {
+      const choices = path.join(path.dirname(file), path.basename(CHOICES_FILE));
+      if (fs.lstatSync(choices, { throwIfNoEntry: false })) protectedInput(choices, 'second-voice choices', grants);
+    }
+  };
+  verifySettings();
   const launch = { ...options, role: 'second-voice' };
   const { role, mode, ...selected } = await prepareAgentLaunch(launch);
   const route = { role, ...selected };
   const authorFamily = options['author-family'];
   if (!['gpt', 'claude'].includes(authorFamily)) reject(route.role, route, 'укажите семью автора содержания: gpt или claude');
   if (!options.log || !options.prompt) reject(route.role, route, 'укажите новый файл журнала и файл задания');
-  const invocation = { ...options, cwd: fs.mkdtempSync(path.join(os.tmpdir(), 'mono-second-voice-')),
-    log: path.resolve(options.log), prompt: path.resolve(options.prompt) };
+  const log = path.resolve(options.log), prompt = path.resolve(options.prompt);
+  const { service } = decisionRoots(grants);
+  if (path.dirname(log) !== service) throw new Error('second-voice --log: use a new file in ~/.mono-agent-workflow/decisions');
+  protectedLocation(log, 'second-voice --log', grants);
+  if (path.dirname(prompt) !== service || fs.realpathSync(prompt) !== prompt)
+    throw new Error('second-voice --prompt: save the draft in ~/.mono-agent-workflow/decisions');
+  protectedInput(prompt, 'second-voice --prompt', grants);
+  const invocation = { ...options, grants, cwd: decisionScratch('mono-second-voice-', grants), log, prompt };
   try {
     const { result, ...proof } = mode === 'codex-cli' ? runCodexVoice(route, invocation)
       : runClaudePrint(route, invocation, ['--model', route.model, '--safe-mode', '--setting-sources', '',
@@ -798,6 +818,7 @@ async function runSecondVoice(options) {
     if (!['approve', 'block'].includes(result?.verdict) || typeof result.conclusion !== 'string' || !result.conclusion.trim()) {
       reject(route.role, route, 'заключение отсутствует или не содержит вердикт и вывод');
     }
+    verifySettings();
     if (!isDeepStrictEqual(agentRoute(launch), selected)) reject(role, route, 'маршрут изменился во время проверки. Проверьте заново');
     return { role, engine: route.engine, requestedModel: route.model, ...proof,
       verdict: result.verdict, conclusion: result.conclusion.trim(), log: invocation.log,
@@ -812,6 +833,7 @@ async function main(argv) {
   const [command, ...args] = argv;
   const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'mcp-config', 'author-family'];
   flags.push('session', 'target', 'read', 'caller', 'work-started', 'round', 'round-limit', 'delivery-root', 'delivery-issue');
+  if (command === 'second-voice') flags.push('root', 'products-root');
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
     probe: { type: 'boolean' }, delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
   const options = { ...values, file: values.config };

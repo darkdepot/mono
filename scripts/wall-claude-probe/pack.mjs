@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { copyPluginFixture, writeWatcherFixture } from "../plugin-fixture.mjs";
 import { ideaDispatchFixture } from "../fixtures/idea-dispatch.mjs";
 import { processStart } from "../runtime.mjs";
+import { recordProductCatalog } from "../decision-storage.mjs";
 import { hookSettings } from "./sessions.mjs";
 import { connectCommand, endpoints, hookJournal, journal, mcpPrefix, mcpTool, readJson, records, shellQuote, workerJournal, writeJson } from "./evidence.mjs";
 
@@ -30,8 +31,17 @@ export function buildProbePack(copy) {
   };
 }
 
-export function buildPack(copy, configFile, mcpFile) {
+export function isolateProbeDecisionHome(copy, patch, probeHome) {
+  if (!probeHome) return;
+  writeJson(path.join(copy, "scripts/probe-home.json"), { home: probeHome });
+  patch("scripts/decision-storage.mjs", [
+    ["import os from 'node:os';", "const _probeHome = JSON.parse(fs.readFileSync(new URL('./probe-home.json', import.meta.url), 'utf8')).home;\nconst os = { homedir: () => _probeHome };"],
+  ]);
+}
+
+export function buildPack(copy, configFile, mcpFile, probeHome) {
   const patch = buildProbePack(copy);
+  isolateProbeDecisionHome(copy, patch, probeHome);
   const hook = path.join(copy, "scripts/wall-claude-probe/hook.mjs");
   const configuration = hookSettings(hook, configFile, true);
   const data = readJson(configFile);
@@ -101,7 +111,10 @@ export async function dispatchWorker(directory, base, claude, env, refuseJudge =
   writeJson(configFile, { ...data, linear: { name: linear.name, id: linear.id, key: linear.key }, design: undefined });
   writeJson(mcpFile, { mcpServers: { [linear.name]: linear.server } });
 
-  buildPack(copy, configFile, mcpFile);
+  const probeHome = path.join(directory, "h");
+  fs.mkdirSync(probeHome, { recursive: true });
+  recordProductCatalog(directory, { home: probeHome, env: {} });
+  buildPack(copy, configFile, mcpFile, probeHome);
   const bin = path.join(directory, "bin");
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, "claude"), '#!/bin/sh\nexec ' + shellQuote(claude) + ' "$@"\n', { mode: 0o700 });

@@ -1,3 +1,4 @@
+import { registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -38,6 +39,7 @@ function makeRepo(t, { withRemote = true } = {}) {
   const bare = path.join(tmp, "origin.git");
   fs.mkdirSync(repo, { recursive: true });
   fs.mkdirSync(root, { recursive: true });
+  registerFixtureCatalog(path.dirname(root), { t });
   const env = { ...process.env, ...GIT_ENV, MONO_HOST_SLOTS_DIR: path.join(tmp, "slots") };
   const git = (cwd, ...args) => execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   git(repo, "init", "-q", "-b", "main");

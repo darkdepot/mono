@@ -1,4 +1,5 @@
 import "./fixtures/terminal-ancestry.mjs";
+import { registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -510,6 +511,7 @@ test("deliveryReadiness and resolveLinearPath check agy mcp list honestly (enabl
 test("orchestrator spawnWorker and resumeWorker launch, pin actual_model, refuse without Linear MCP, and resume agy-cli", async t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-launch-")));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
   const repo = path.join(scratch, "repo");
   const root = path.join(scratch, "control");
   const pack = path.join(scratch, "pack");
@@ -679,6 +681,7 @@ test("settingsCheck reports agy-cli delivery readiness and warns when complex wo
 async function setupLaunchFixture(t, issue = "AGY-FIX", { gates = [], lifecycle_moves = [], withPins = false, handshake = "resume" } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-reg-")));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
   const repo = path.join(scratch, "repo");
   const root = path.join(scratch, "control");
   const pack = path.join(scratch, "pack");

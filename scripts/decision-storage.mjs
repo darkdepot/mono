@@ -20,6 +20,12 @@ export const PRODUCT_CATALOGS_FILENAME = 'product-catalogs.json';
 const DARWIN_USER_TEMP_RE = /^\/private\/var\/folders\/[^/]+\/[^/]+\/T(?:\/|$)/i;
 const ATTEMPT_DIR_RE = /^[A-Za-z0-9_-]+-a[1-9]\d*$/;
 const isPlainObject = value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
+const systemAlias = (link, target) => {
+  try { return fs.lstatSync(link).isSymbolicLink() && fs.realpathSync(link) === target; }
+  catch { return false; }
+};
+const SYSTEM_TMP_ALIAS = systemAlias('/tmp', '/private/tmp');
+const SYSTEM_VAR_ALIAS = systemAlias('/var', '/private/var');
 
 export function verificationMount(file, platform = process.platform) {
   if (!path.isAbsolute(file ?? '')) return null;
@@ -119,7 +125,9 @@ export function protectedLocation(file, label, grants, { platform = process.plat
   if (typeof file !== 'string' || !path.isAbsolute(file) || file.includes('\0'))
     throw new Error(label + ' requires an absolute path');
   const absolute = path.resolve(file);
-  const name = process.platform === 'darwin' ? absolute.replace(/^\/(tmp|var)(?=\/|$)/, '/private/$1') : absolute;
+  const name = SYSTEM_TMP_ALIAS && /^\/tmp(?=\/|$)/.test(absolute) ? '/private' + absolute
+    : SYSTEM_VAR_ALIAS && /^\/var(?=\/|$)/.test(absolute) ? '/private' + absolute
+    : absolute;
   const real = validateEvidenceGrants(outsideUserTemp(file, label, { platform }), grants, label, { platform });
   if (name !== real || fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink())
     throw new Error(label + ' must have a real path without symlinks: ' + file);

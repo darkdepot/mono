@@ -1,3 +1,4 @@
+import { fixturePack, registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -38,7 +39,7 @@ import {
   waitForReadyChecks,
 } from "./ship-pr.mjs";
 
-const PACK_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const PACK_ROOT = fixturePack();
 const FIXTURE_IDENTITY = { packVersion: "fixture", sourceCommit: "b".repeat(40), surfaceRevision: 6 };
 const PASS_CMD = { command: process.execPath, args: ["-e", "process.exit(0)"] };
 const FAIL_CMD = { command: process.execPath, args: ["-e", "process.exit(42)"] };
@@ -59,6 +60,7 @@ function makeCollectorEnv(t, {
 } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-ci-wait-")));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
   const repo = path.join(scratch, "repo");
   const root = path.join(scratch, "orchestrator");
   const evidenceRoot = path.join(scratch, "evidence");

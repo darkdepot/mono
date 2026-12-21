@@ -14,6 +14,7 @@ import { powerEvents, awakeWindow } from './qa-sleep.mjs';
 import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { hostRunPool, withHostSlot } from './host-slots.mjs';
+import { decisionRoots, evidenceStorage, outsideUserTemp, protectedInput, protectedLocation, validateVerificationGrants, workerGrants } from './decision-storage.mjs';
 import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
 import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, readCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
@@ -613,6 +614,9 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       for (const key of GIT_ROUTING) delete env[key];
       Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
       preparing = "host verification sandbox";
+      const pins = pinsFile && fs.lstatSync(pinsFile, { throwIfNoEntry: false }) ? readJson(pinsFile) : null;
+      const grants = [...(pins?.workerWritableRoots ?? []), ...workerGrants(pins?.root)];
+      decisionRoots(grants);
       sandbox = hostVerificationSandbox(checkout, tempRoot);
       probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
       if (macOnly || (mono && process.platform === "darwin")) {
@@ -1030,7 +1034,9 @@ export function lateFixReceipt(pins, entries, head, { historical = false } = {})
     catch { return null; }
   }
   if (!path.isAbsolute(resolvedPins?.evidenceRoot ?? "")) return null;
-  const evidenceRoot = validateEvidenceGrants(resolvedPins.evidenceRoot, resolvedPins.workerWritableRoots ?? []);
+  const grants = [...(resolvedPins.workerWritableRoots ?? []), ...workerGrants(resolvedPins.root)];
+  const transport = resolvedPins.modelRoutes?.workerTransport ?? resolvedPins.workerTransport ?? resolvedPins.transport;
+  const evidenceRoot = evidenceStorage(resolvedPins.evidenceRoot, grants, transport);
   const receipts = receiptHistory(evidenceRoot, entries.file).filter(candidate =>
     candidate.producer === REVIEW_PRODUCER && candidate.head === head && canonical(candidate.pins) === canonical(entries))
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
@@ -1045,13 +1051,19 @@ export function lateFixReceipt(pins, entries, head, { historical = false } = {})
 }
 
 function preflightEvidenceRoot(request) {
-  const evidenceRoot = validateEvidenceGrants(request.evidenceRoot, [request.worktree, request.root, ...(request.workerWritableRoots ?? [])]);
+  outsideUserTemp(request.root, "orchestrator root");
+  const grants = [...(request.workerWritableRoots ?? []), ...workerGrants(request.root)];
+  const transport = request.modelRoutes?.workerTransport;
+  const evidenceRoot = evidenceStorage(request.evidenceRoot, [request.worktree, request.root, ...grants], transport);
+  for (const child of ['dispatch', 'consumed']) protectedLocation(path.join(request.root, child), child, grants);
+  validateVerificationGrants(grants);
   if (request.collect === true) fs.mkdirSync(evidenceRoot, { recursive: true, mode: 0o700 });
   requireThat(fs.realpathSync(evidenceRoot) === evidenceRoot, "evidence root changed during resolution");
   return evidenceRoot;
 }
 function regularEvidence(file) {
-  requireThat(fs.lstatSync(file).isFile() && !fs.lstatSync(file).isSymbolicLink(), "evidence file must be a regular file in evidenceRoot");
+  const stat = fs.lstatSync(file);
+  requireThat(stat.isFile() && stat.nlink === 1, "evidence file must be a regular file in evidenceRoot");
 }
 export async function preflightGate(request) {
   if (request.collect !== true) {
@@ -1093,7 +1105,9 @@ function attemptContext(request, pins, head, base) {
   const pinnedIssue = /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a[1-9][0-9]*$/.exec(path.basename(path.dirname(request.pins.file)))?.[1];
   const file = path.join(pins.fullSnapshot?.directory ?? path.join(path.dirname(request.pins.file), "snapshot"), `issue-${pinnedIssue}.md`);
   if (!pinnedIssue || !fs.lstatSync(file, { throwIfNoEntry: false })) return { contract, contractDigest, history: null, receipts: [] };
-  contract = fs.readFileSync(file, "utf8");
+  contract = fs.readFileSync(protectedInput(file, "review snapshot", [
+    ...(request.workerWritableRoots ?? []), ...workerGrants(request.root),
+  ]), "utf8");
   // Delivered task changes («Изменение задачи» comment plus resume) narrow or correct the task:
   // the reviewer reads them with the Issue. Resume records them append-only beside the launch pins.
   const taskChangeRecords = taskChanges(path.dirname(request.pins.file));
@@ -1400,7 +1414,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         ? (hasOpenCi(null, request.prRemarks) ? dropGreenCiRemarks(request.prRemarks, loadHeadChecks(), head) : request.prRemarks)
         : undefined;
       const roundRemarks = rawRoundRemarks?.map(item => escalated.has(item.id) ? { ...item, urgent: true } : item);
-      const record = await runReviewRound({ worktree: repo, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
+      const record = await runReviewRound({ root: request.root, worktree: repo, workerWritableRoots: request.workerWritableRoots, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
         config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
         ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(reviewPriorRecord ? { stageRecord: reviewPriorRecord } : {}),

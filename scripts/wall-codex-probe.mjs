@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { validateEvidenceGrants } from "./runtime.mjs";
+import { implicitWorkerGrants, outsideUserTemp } from "./decision-storage.mjs";
 import { readJson, records, writeJson } from "./wall-claude-probe/evidence.mjs";
 import { crashCommand, networkCommand, patch, reviewRead, reviewTarget, shellControl, shellTarget, stageCommand, warmup } from "./wall-codex-probe/hook.mjs";
 import { dispatchVerdict, dispatchWorker, reviewSession } from "./wall-codex-probe/pack.mjs";
@@ -169,6 +171,20 @@ function executable(command, env) {
   throw new Error("Codex CLI недоступен");
 }
 
+function probeDirectory() {
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wall-codex-")));
+  try {
+    outsideUserTemp(directory, "probe directory");
+    validateEvidenceGrants(directory, implicitWorkerGrants("codex-cli"), "probe directory");
+    return directory;
+  } catch {
+    fs.rmdirSync(directory);
+    const parent = path.join(fs.realpathSync(os.homedir()), ".mono-agent-workflow");
+    fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+    return fs.realpathSync(fs.mkdtempSync(path.join(parent, "wall-codex-")));
+  }
+}
+
 export async function run({ input: inputFile, output, codex = "codex", auth, credentials, timeout = 150_000, only }) {
   if (only && !cases.includes(only)) throw new Error("Неизвестный случай пробы: " + only);
   const selected = only ? [only] : cases;
@@ -181,7 +197,7 @@ export async function run({ input: inputFile, output, codex = "codex", auth, cre
   // Reserve the archive before any sessions, including version diagnostics.
   fs.mkdirSync(output, { mode: 0o700 });
   fs.mkdirSync(path.join(output, "journals"), { mode: 0o700 });
-  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wall-codex-")));
+  const directory = probeDirectory();
   const home = path.join(directory, "codex-home");
   let preserveDirectory = false;
   try {

@@ -1,4 +1,6 @@
 import './test-fixtures/host-slots-isolation.mjs';
+import { registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
+import { recordProductCatalog } from './decision-storage.mjs';
 import test, { before, after } from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -1418,7 +1420,7 @@ test('D7: denied Claude worktrees are refused before any model call, including s
  // HOME is fixture-local: exercise the actual deny roots without touching the real registry.
  const home=fs.mkdtempSync(path.join(os.tmpdir(),'mono-denied-home-'));t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
  const prior=process.env.HOME;process.env.HOME=home;
- try {fs.mkdirSync(path.join(home,'.mono-agent-workflow'));const denied=path.join(home,'.mono-agent-workflow','tree');fs.renameSync(f.worktree,denied);
+ try {fs.mkdirSync(path.join(home,'.mono-agent-workflow'));recordProductCatalog(path.join(home,'.mono-agent-workflow','orchestrator'),{home,env:{}});const denied=path.join(home,'.mono-agent-workflow','tree');fs.renameSync(f.worktree,denied);
  const alias=path.join(home,'alias');fs.symlinkSync(denied,alias);
  for(const worktree of [denied,alias]){const record=await runReviewRound({...f.request,worktree},runner);assert.equal(record.outcome,'not-reviewed');assert.match(record.failures.at(-1).reason,/Claude.*denied.*worktree/i);}
  assert.equal(runner.calls.length,0);
@@ -2116,6 +2118,108 @@ test('MONO-792: the checker receives the entire urgent bot message in ordinary a
     for (const change of [{ urgent: false }, { source: 'owner' }])
       assert.throws(() => prRemarkFindings([{ ...remarks[0], ...change }]), /invalid PR remark text/);
   }
+});
+
+test('Claude checker can open the pinned export while service data stays under its Read deny rule and S9 peer grants block review', async t => {
+  const f = fixture(t), runner = responder({ findings: [sample] });
+  const service = path.join(os.homedir(), '.mono-agent-workflow', 'decisions');
+  const trees = path.join(os.homedir(), '.mono-review-trees');
+  for (const grant of [service, path.join(trees, 'nested')]) {
+    const refused = await runReviewRound({ ...f.request, workerWritableRoots: [grant] }, runner);
+    assert.equal(refused.outcome, 'not-reviewed');
+    assert.match(refused.failures.at(-1).reason, /overlapping grants/);
+    assert.equal(runner.calls.length, 0);
+  }
+  let checked = false;
+  const record = await runReviewRound(f.request, { runRole: async call => {
+    if (call.role === 'code-review') {
+      const argsFor = worktree => roleInvocation(call.role, call.route, {
+        scratch: service, worktree, schemaFile: path.join(packRoot, 'skills/code-review/reviewer.schema.json'),
+      }).args;
+      const args = argsFor(call.worktree);
+      fs.mkdirSync(service, { recursive: true, mode: 0o700 });
+      const allowed = args[args.indexOf('--add-dir') + 1];
+      assert.equal(path.dirname(allowed), trees);
+      assert.match(fs.readFileSync(path.join(allowed, 'input.mjs'), 'utf8'), /return n;/);
+      const { permissions } = JSON.parse(args[args.indexOf('--settings') + 1]);
+      assert.ok(permissions.allow.includes('Read'));
+      assert.ok(permissions.deny.includes(`Read(/${os.homedir()}/.mono-agent-workflow/**)`));
+      assert.throws(() => argsFor(service), /Claude denied directory/);
+      checked = true;
+    }
+    return runner.runRole(call);
+  } });
+  assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures));
+  assert.equal(checked, true);
+
+  // S9: retired pins.json in a peer registered catalog overlapping decision storage blocks both runReviewRound and runRemarkCheck.
+  const peerCatalog = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-s9-review-peer-')));
+  t.after(() => fs.rmSync(peerCatalog, { recursive: true, force: true }));
+  registerFixtureCatalog(peerCatalog, { t });
+  const peerRoot = path.join(peerCatalog, 'peer-product');
+  atomicJson(path.join(peerRoot, 'dispatch/PEER-1-a1/pins.json'), {
+    root: peerRoot, worktree: f.worktree, workerWritableRoots: [service],
+  });
+  const peerBlocked = await runReviewRound(f.request, runner);
+  assert.equal(peerBlocked.outcome, 'not-reviewed');
+  assert.match(peerBlocked.failures.at(-1).reason, /Mono decision storage must be outside/);
+  const remark = { id: 'r-s9', source: 'bot', title: 'S9 check', body: 'Check S9', urgent: false, head: f.request.head, decision: 'rejected', evidence: 'fixture' };
+  await assert.rejects(
+    runRemarkCheck({ worktree: f.worktree, base: f.request.base, head: f.request.head, remarks: [remark], config: {} }, runner),
+    /Mono decision storage must be outside/,
+  );
+});
+
+test('ship-pr check --pins succeeds when protected decision roots are read-only for the worker', t => {
+  const f = fixture(t);
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-remark-ro-')));
+  const home = path.join(scratch, 'home');
+  const workflowDir = path.join(home, '.mono-agent-workflow');
+  const decisionsDir = path.join(workflowDir, 'decisions');
+  const treesDir = path.join(home, '.mono-review-trees');
+  const catalog = path.join(scratch, 'catalog');
+  const productRoot = path.join(catalog, 'product');
+  const bin = path.join(scratch, 'bin');
+  fs.mkdirSync(workflowDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(productRoot, 'reports'), { recursive: true });
+  fs.mkdirSync(bin, { recursive: true });
+  recordProductCatalog(catalog, { home, env: {} });
+  t.after(() => {
+    for (const dir of [home, workflowDir]) {
+      try { fs.chmodSync(dir, 0o700); } catch {}
+    }
+    fs.rmSync(scratch, { recursive: true, force: true });
+  });
+  const roles = resolveReviewRoles({}, packRoot);
+  const answer = { completed: true, verdicts: [{ id: 'B1', verdict: 'confirmed', weight: 'P3', harm: false, reason: 'already guarded' }] };
+  const codex = `#!/usr/bin/env node
+if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:${JSON.stringify(roles['code-review-checker'].model)},supported_reasoning_levels:[{effort:${JSON.stringify(roles['code-review-checker'].effort)}}],tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
+if(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}
+process.stdin.resume();process.stdin.on('end',()=>{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:${JSON.stringify(JSON.stringify(answer))}}}));console.log(JSON.stringify({type:'turn.completed'}));});`;
+  fs.writeFileSync(path.join(bin, 'codex'), codex, { mode: 0o700 });
+  const pinsFile = path.join(productRoot, 'dispatch/TEST-1-a1/pins.json');
+  atomicJson(pinsFile, {
+    root: productRoot, worktree: f.worktree, packRoot,
+    workerWritableRoots: [f.worktree, path.join(productRoot, 'reports')],
+    modelRoutes: { base: f.request.base, choices: true, roles },
+  });
+  const remarksFile = path.join(productRoot, 'reports/remarks.json');
+  const stateFile = path.join(productRoot, 'reports/ship-state.json');
+  atomicJson(remarksFile, [{ id: 'B1', source: 'bot', title: 'Bot note', body: 'Check null case', urgent: false, head: f.request.head, decision: 'rejected', evidence: 'guarded in input.mjs' }]);
+  // Simulate a worker sandbox where HOME and protected decision roots are read-only.
+  fs.chmodSync(workflowDir, 0o500);
+  fs.chmodSync(home, 0o500);
+  const result = spawnSync(process.execPath, [
+    path.join(packRoot, 'scripts/ship-pr.mjs'), 'check',
+    '--worktree', f.worktree, '--base', f.request.base, '--head', f.request.head,
+    '--remarks', remarksFile, '--state-file', stateFile, '--pins', pinsFile,
+  ], { env: { ...process.env, HOME: home, PATH: bin + path.delimiter + process.env.PATH }, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const parsed = JSON.parse(result.stdout);
+  assert.deepEqual(parsed.needsFix, []);
+  assert.equal(JSON.parse(fs.readFileSync(parsed.file, 'utf8')).verdicts[0].verdict, 'confirmed');
+  assert.equal(fs.existsSync(decisionsDir), false);
+  assert.equal(fs.existsSync(treesDir), false);
 });
 
 test('MONO-1027: separateIssues («В отдельную задачу») does not turn a round red while blockers still block', async t => {

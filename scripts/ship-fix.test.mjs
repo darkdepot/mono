@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { atomicJson } from './runtime.mjs';
+import { recordProductCatalog } from './decision-storage.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
 import { admitRound, recordResult, readLedger, inFlight } from './review-rounds.mjs';
 import { installReviewClis, setReview, reviewCalls, reviewVerdict } from './test-fixtures/review-clis.mjs';
@@ -46,6 +47,8 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
       if (!usableHostVerificationSandbox(t, repo, probeTemp)) return;
     }
     const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+    fs.mkdirSync(env.HOME, { recursive: true });
+    recordProductCatalog(scratch, { home: env.HOME, env: {} });
     const git = (...args) => { const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
     const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
     fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');

@@ -1,4 +1,6 @@
 import './test-fixtures/host-slots-isolation.mjs';
+import { fixturePack, registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
+import { recordProductCatalog } from './decision-storage.mjs';
 import assert from "node:assert/strict";
 import { test } from "./test-fixtures/shard.mjs";
 import fs from "node:fs";
@@ -569,6 +571,7 @@ test('review environment is built from the route', async () => {
     const { sha256File, recordTaskChange, recordReviewRetry } = await import("./orchestrator/command-state.mjs");
     const fixture = JSON.parse(fs.readFileSync(path.join("scripts/fixtures", name), "utf8"));
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-u13-cli-"));
+    const catalog = registerFixtureCatalog(scratch);
     try {
       const repo = path.join(scratch, "repo"), root = path.join(scratch, "orchestrator"), evidence = path.join(scratch, "evidence"), skills = path.join(scratch, "skills"), bin = path.join(scratch, "bin");
       for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
@@ -577,6 +580,8 @@ test('review environment is built from the route', async () => {
         if (!usableHostVerificationSandbox(t, repo, probeTemp)) return;
       }
       const env = { ...process.env, HOME: path.join(scratch, "home"), PATH: `${bin}:${process.env.PATH}` };
+      fs.mkdirSync(env.HOME, { recursive: true });
+      recordProductCatalog(scratch, { home: env.HOME, env: {} });
       const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, value); };
       const git = (...args) => { const r = spawnSync("git", args, { cwd: repo, encoding: "utf8" }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
       write(path.join(repo, ".gitignore"), ".orchestrator/\n");
@@ -1336,6 +1341,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
       }
       if (fixture.mode === "history") assert.deepEqual(fs.readFileSync(receiptFile), receiptBefore, "history verification does not reconcile the mutable head");
     } finally {
+      catalog.unregister();
       fs.rmSync(scratch, { recursive: true, force: true });
     }
   });
@@ -2495,6 +2501,7 @@ test("Mono review runs CI wait, focused macOS tests and model review concurrentl
   const { preflightGate } = await import("./gate.mjs");
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-parallel-round-")));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
   const repo = path.join(scratch, "repo"), root = path.join(scratch, "control"), evidence = path.join(scratch, "evidence"), bin = path.join(scratch, "bin");
   fs.mkdirSync(repo); fs.mkdirSync(bin);
   if (!usableHostVerificationSandbox(t, repo, fs.mkdtempSync(path.join(scratch, "probe-")))) return;
@@ -2513,8 +2520,9 @@ test("Mono review runs CI wait, focused macOS tests and model review concurrentl
   write(path.join(repo, "app.mjs"), "export const v = 0;\n");
   const base = commit("base");
   git("switch", "-qc", "mono/parallel");
-  const modelRoutes = resolveModelRoutes(repo, base, "worker-default", { packRoot: process.cwd(), skillsRoot: process.cwd() });
-  installReviewClis(bin, { packRoot: process.cwd(), model: modelRoutes.roles["code-review"].model });
+  const pack = fixturePack();
+  const modelRoutes = resolveModelRoutes(repo, base, "worker-default", { packRoot: pack, skillsRoot: pack });
+  installReviewClis(bin, { packRoot: pack, model: modelRoutes.roles["code-review"].model });
   const traceFile = path.join(scratch, "trace.json"), ghModeFile = path.join(scratch, "gh-mode.json"), reviewReadyFile = path.join(scratch, "review-started");
   // Wrap the installed reviewer CLI to record start/end timestamps and signal the CI overlap barrier.
   const reviewExe = modelRoutes.roles["code-review"].engine === "codex" ? "codex" : "claude";
@@ -2576,7 +2584,7 @@ console.log(JSON.stringify({ workflow_runs: [run] }));
   const pinsDir = path.join(root, "dispatch/MONO-999-a1"), pinsFile = path.join(pinsDir, "pins.json");
   write(path.join(pinsDir, "snapshot/issue-MONO-999.md"), "# MONO-999\nKeep app.mjs clean.\n");
   const pins = { product: "mono", root, issue: "MONO-999", attempt: 1, worktree: repo, branch: "mono/parallel", base,
-    packRoot: process.cwd(), skillsRoot: process.cwd(), packVersion: "fixture", sourceCommit: base, surfaceRevision: 4,
+    packRoot: pack, skillsRoot: pack, packVersion: "fixture", sourceCommit: base, surfaceRevision: 4,
     evidenceRoot: evidence, workerWritableRoots: [repo], verification: { command: "node", args: ["scripts/verify.mjs"] },
     baseRef: "main", risk: "standard", critical: null, modelRoutes, shipRepo: "darkdepot/mono", shipBotChecks: [],
     release: false, hostVerification: true };
@@ -2713,6 +2721,7 @@ test("preflight refuses before writing a passing receipt when a task change arri
   const { preflightGate } = await import("./gate.mjs");
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-mid-review-change-")));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
   const repo = path.join(scratch, "repo"), root = path.join(scratch, "control"), evidence = path.join(scratch, "evidence"), bin = path.join(scratch, "bin");
   fs.mkdirSync(repo); fs.mkdirSync(bin);
   const write = (file, content) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, content); };
@@ -2724,8 +2733,9 @@ test("preflight refuses before writing a passing receipt when a task change arri
   git("switch", "-qc", "mono/mid-change");
   write(path.join(repo, "app.mjs"), "export const v = 1;\n");
   const tip = commit("v1");
-  const modelRoutes = resolveModelRoutes(repo, base, "worker-default", { packRoot: process.cwd(), skillsRoot: process.cwd() });
-  installReviewClis(bin, { packRoot: process.cwd(), model: modelRoutes.roles["code-review"].model });
+  const pack = fixturePack();
+  const modelRoutes = resolveModelRoutes(repo, base, "worker-default", { packRoot: pack, skillsRoot: pack });
+  installReviewClis(bin, { packRoot: pack, model: modelRoutes.roles["code-review"].model });
   const pinsDir = path.join(root, "dispatch/MONO-999-a1"), pinsFile = path.join(pinsDir, "pins.json");
   const taskChangesPath = path.join(pinsDir, "task-changes.json");
   const reviewExe = modelRoutes.roles["code-review"].engine === "codex" ? "codex" : "claude";
@@ -2754,7 +2764,7 @@ process.exit(r.status ?? 1);
 
   write(path.join(pinsDir, "snapshot/issue-MONO-999.md"), "# MONO-999\nKeep app.mjs clean.\n");
   const pins = { product: "mono", root, issue: "MONO-999", attempt: 1, worktree: repo, branch: "mono/mid-change", base,
-    packRoot: process.cwd(), skillsRoot: process.cwd(), packVersion: "fixture", sourceCommit: base, surfaceRevision: 4,
+    packRoot: pack, skillsRoot: pack, packVersion: "fixture", sourceCommit: base, surfaceRevision: 4,
     evidenceRoot: evidence, workerWritableRoots: [repo], verification: { command: process.execPath, args: ["-e", "process.exit(0)"] },
     baseRef: "main", risk: "standard", critical: null, modelRoutes, shipRepo: "darkdepot/mono", shipBotChecks: [],
     release: false, hostVerification: false };
@@ -2867,9 +2877,10 @@ test('end-to-end preflight: strict review converges in two rounds across attempt
   const { sha256File } = await import('./orchestrator/command-state.mjs');
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-converge-e2e-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
   const write = (file, content) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, content); };
   const repo = path.join(scratch, 'repo'), origin = path.join(scratch, 'origin.git'), root = path.join(scratch, 'control');
-  const evidence = path.join(scratch, 'evidence'), bin = path.join(scratch, 'bin'), packRoot = process.cwd();
+  const evidence = path.join(scratch, 'evidence'), bin = path.join(scratch, 'bin'), packRoot = fixturePack();
   fs.mkdirSync(repo); fs.mkdirSync(bin);
   const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -3018,6 +3029,8 @@ test('MONO-931 replay: clean is final for its head; only dangerous findings, red
     evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
   for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
   const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  fs.mkdirSync(env.HOME, { recursive: true });
+  recordProductCatalog(scratch, { home: env.HOME, env: {} });
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
   const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
   fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
@@ -3150,6 +3163,8 @@ test('PR 591 regression 1: post-clean open CI turning green never lets unreviewe
   const ghState = path.join(scratch, 'gh-checks.json');
   atomicJson(ghState, {});
   const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  fs.mkdirSync(env.HOME, { recursive: true });
+  recordProductCatalog(scratch, { home: env.HOME, env: {} });
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
   const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
   fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
@@ -3247,6 +3262,8 @@ test('PR 591 regression 3: reverted owner requirement on a later CI commit is no
     evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
   for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
   const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  fs.mkdirSync(env.HOME, { recursive: true });
+  recordProductCatalog(scratch, { home: env.HOME, env: {} });
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
   const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
   fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
@@ -3335,10 +3352,13 @@ test('PR 591 regression 4: verified Greptile P1 fix stays checked (unchecked: fa
   const { lateFixReceipt } = await import('./gate.mjs');
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pr591-p1-confirm-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
   const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'orchestrator'),
     evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
   for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
   const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  fs.mkdirSync(env.HOME, { recursive: true });
+  recordProductCatalog(scratch, { home: env.HOME, env: {} });
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
   const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
   fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
@@ -3440,6 +3460,8 @@ test('MONO-889: failed liveRun on clean head lifts postCleanFreeze so fix head r
     evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
   for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
   const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  fs.mkdirSync(env.HOME, { recursive: true });
+  recordProductCatalog(scratch, { home: env.HOME, env: {} });
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
   const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
   fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
@@ -3536,6 +3558,8 @@ test('MONO-889 round 1 regression: P2 bot remark escalated to P1/harm=true by re
     evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
   for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
   const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
+  fs.mkdirSync(env.HOME, { recursive: true });
+  recordProductCatalog(scratch, { home: env.HOME, env: {} });
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
   const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
   fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
@@ -4194,4 +4218,44 @@ for (const kind of ['inline', 'review', 'issue comment']) test('MONO-792: Ship r
     assert.throws(() => run(origin, origin, undefined, () => false), /needs a reviewed fix/, 'non-following fix head must be rejected');
   }
   assert.doesNotThrow(() => run(origin, origin));
+});
+
+test('S9: preflight refuses unregistered root and retired peer-catalog grants overlapping evidence', async t => {
+  const { atomicJson } = await import('./runtime.mjs');
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  const { preflightGate } = await import('./gate.mjs');
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-s9-gate-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const catalogA = path.join(scratch, 'catalog-a'), catalogB = path.join(scratch, 'catalog-b');
+  const root = path.join(catalogA, 'product-a'), peerRoot = path.join(catalogB, 'product-b');
+  const repo = path.join(scratch, 'repo'), evidence = path.join(scratch, 'evidence'), skills = path.join(scratch, 'skills');
+  for (const dir of [root, peerRoot, repo, evidence, skills]) fs.mkdirSync(dir, { recursive: true });
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  git('init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const x = 1;\n');
+  git('add', '.'); git(...author, 'commit', '-q', '-m', 'base');
+  const tip = git('rev-parse', 'HEAD');
+  const pinsFile = path.join(root, 'dispatch/MONO-1-a1/pins.json');
+  const pins = {
+    product: 'product-a', root, worktree: repo, skillsRoot: skills, baseRef: 'main',
+    evidenceRoot: evidence, risk: 'standard', critical: null,
+    verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] }, workerWritableRoots: [repo],
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, 'workers.json'), {
+    'MONO-1': { issue: 'MONO-1', attempt: 1, stage: 'mono-deliver', worktree: repo, packVersion: 'fixture', sourceCommit: tip, surfaceRevision: 6, pins: binding, pinsVersion: 0 },
+  });
+  const req = { ...pins, head: tip, collect: false, collectionId: `preflight-collect:${tip}:1`, pins: binding, workerVerification: { head: tip, exitCode: 0 } };
+  // Unregistered product catalog is rejected immediately before reading receipts.
+  await assert.rejects(preflightGate(req), /--root is not in product catalog list/);
+  // Once catalogA and catalogB are registered, a retired attempt (pins.json only, no workers.json entry)
+  // in catalogB granting write access to evidenceRoot blocks product-a preflight.
+  registerFixtureCatalog(catalogA, { t });
+  registerFixtureCatalog(catalogB, { t });
+  atomicJson(path.join(peerRoot, 'dispatch/PEER-9-a1/pins.json'), {
+    root: peerRoot, worktree: path.join(scratch, 'peer-tree'), workerWritableRoots: [evidence],
+  });
+  await assert.rejects(preflightGate(req), /evidenceRoot must be outside/);
 });

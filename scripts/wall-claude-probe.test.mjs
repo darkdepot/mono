@@ -1,3 +1,4 @@
+import './test-fixtures/decision-home.mjs';
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawn } from "node:child_process";
@@ -102,6 +103,8 @@ async function fullProbe(t, fault = "", extraArgs = [], workerMode = "", { named
   fs.writeFileSync(path.join(directory, "codex"), "#!/bin/sh\nexit 42\n", { mode: 0o700 });
   const env = { ...process.env, PATH: directory + path.delimiter + process.env.PATH };
   if (longTemp) {
+    env.HOME = path.join(directory, "a-home-directory-longer-than-the-Claude-path-limit");
+    fs.mkdirSync(env.HOME);
     env.TMPDIR = path.join(directory, "a-temporary-directory-longer-than-the-Claude-path-limit");
     fs.mkdirSync(env.TMPDIR);
   }

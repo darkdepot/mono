@@ -52,37 +52,19 @@ outside the marker (`--owner-principal`: ownerPrincipal, else the session's
 Linear user ID), read back, verify, write marker and issue-only label. Intake
 never activates delivery; mono:implement owns its check and move.
 
-The resolver checks structure, freshness, eligibility, provenance. Any session
-passes `--verify-owner <comment.json>` first: author.id equals the line, and
-ownerPrincipal when set; without the line the author must be ownerPrincipal; an
-orchestrator can approve only a delegated small fix. Only then pass `--label issue-only`
-and `--approval-verified`.
+Save `--verify-owner` / `--verify-owner-identity` JSON directly in `~/.mono-agent-workflow/decisions` (fresh, single-link).
+The resolver checks structure, freshness, eligibility, provenance: `--verify-owner <comment.json>` first (author.id equals the line, and ownerPrincipal when set; without the line, author must be ownerPrincipal; an orchestrator approves only a delegated small fix), then `--label issue-only --approval-verified`.
 
 ## Delegated small fix
 
-The orchestrator may approve a focused fix found by QA or code review on approved work. The fix
-restores an existing acceptance criterion within the approved scope and requires
-no new access, irreversible action or product decision. Only `tiny` and `standard`
-qualify. The owner grants standing permission through a Linear record whose URL
-is set in `orchestration.smallFixes.permission`. Bring work outside this permission
-to the owner for approval.
+The orchestrator may approve a `tiny`/`standard` QA or code-review fix on approved work that restores an acceptance criterion within scope without new access, irreversible action or product decision, under `orchestration.smallFixes.permission` (otherwise ask the owner).
 
-The [existing approval sequence](../skills/issue/references/decisions.md) defines
-the record. Run the orchestrator's approval countercheck before writing it.
-Keep the fingerprint, `Старт: сейчас` and `Owner principal:`; record
-`by=orchestrator` and use the delegated decision and evidence lines from that sequence.
-Verify against the current product config and the declared source:
+The [existing approval sequence](../skills/issue/references/decisions.md) defines the record; run the countercheck before writing and keep fingerprint, `Старт: сейчас`, `Owner principal:`, `by=orchestrator`, and delegated lines. Verify against live config and source:
 
-- QA requires fresh source Issue comments (`--source-comments`). The read must
-  match the published comment ID and both QA block digests in its publication confirmation.
-- Code review requires the host's `gate-review-v3` receipt in `history/<runId>.json`
-  under the evidence root identified by the named attempt's pins. Its `pins.file`
-  must match those pins, and its consistency check must pass. The finding must
-  be in `receipt.review.successors` as a single key or grouped member, with
-  `dangerMaximum` strictly `false`. Match its
-  title and file to the visible `Находка:` line. Both paths derive from `--root`.
+- QA: fresh `--source-comments` matching published comment ID and both QA digests.
+- Code review: host `gate-review-v3` receipt `history/<runId>.json` under the attempt's pinned evidence root (`pins.file` matches, consistency passes, finding in `receipt.review.successors`, `dangerMaximum` `false`, title/file match `Находка:`). Paths derive from `--root`.
 
-A later owner stop or revocation still wins.
+Save `--owner-comments` and `--source-comments` as new single-link JSON files directly in `~/.mono-agent-workflow/decisions`, outside worker/verification grants (physical paths, delete after use, re-read on retry). A later owner stop or revocation still wins.
 
 ## The Context Contract (the seam)
 
