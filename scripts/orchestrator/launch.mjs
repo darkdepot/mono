@@ -504,8 +504,9 @@ export function recordLaunchRefusal(root, issue, attempt, error, startupGroup) {
 }
 
 export async function spawnWorker(request, preparation = {}) {
-  await checkWorkerRequest(request, 'spawn', preparation.budget);
+  if (!path.isAbsolute(request.root ?? "") || !/^[A-Z][A-Z0-9]*-\d+$/.test(request.issue)) throw new Error("root/issue required");
   checkWorkerVolumes(request, request.root);
+  await checkWorkerRequest(request, 'spawn', preparation.budget);
   const attemptRoute = selectedTransport(request), { transport, role } = attemptRoute;
   request = { ...request, role };
   checkWorkerVolumes({ ...request, transport: transport.transport }, request.root);

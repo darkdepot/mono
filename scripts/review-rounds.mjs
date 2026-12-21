@@ -1,6 +1,8 @@
 // Review rounds: the worker writes a round request file into its mailbox; the
 // collector, started at attempt launch, admits it into a host-owned ledger and
 // records one terminal result bound to that request (collectionId and digest).
+import { releaseVerificationVolume } from "./host-verification-sandbox.mjs";
+import { verificationMount } from "./decision-storage.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -27,8 +29,10 @@ export function receiptHistoryEntries(evidenceRoot) {
   const history = path.join(evidenceRoot, "history");
   return directoryEntries(history).filter(name => name.endsWith(".json")).flatMap(name => {
     const file = path.join(history, name);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat?.isFile()) return [];
+    if (stat.nlink !== 1) throw new Error("linked review history receipt: " + file);
     try {
-      if (!fs.lstatSync(file).isFile()) return [];
       const receipt = readJson(file)?.receipt;
       return receipt ? [{ file, receipt }] : [];
     } catch (error) {
@@ -69,7 +73,11 @@ export function receiptHasOpenHostRun(evidenceRoot, receipt) {
 // The clean checkout of the request's committed head that the host run executes in (a repository of its own, never
 // the worker's working copy). Derived like the marker, so recovery never removes a path read from a file.
 export const hostRunCheckout = (evidenceRoot, collectionId) => hostRunMarker(evidenceRoot, collectionId).replace(/\.running$/, ".checkout");
-export const removeHostCheckout = (evidenceRoot, collectionId) => fs.rmSync(hostRunCheckout(evidenceRoot, collectionId), { recursive: true, force: true });
+export function removeHostCheckout(evidenceRoot, collectionId) {
+  const checkout = hostRunCheckout(evidenceRoot, collectionId);
+  releaseVerificationVolume(checkout);
+  fs.rmSync(checkout, { recursive: true, force: true });
+}
 export function quarantineEvidence(evidenceRoot, file) {
   const target = path.join(evidenceRoot, "quarantine", `${Date.now()}-${path.basename(file)}`);
   fs.mkdirSync(path.dirname(target), { recursive: true }); fs.renameSync(file, target);
@@ -973,12 +981,16 @@ export async function reapHostTempProcesses(tempRoot, {
   waitMs = 50,
   maxWaitMs = 1000,
 } = {}) {
-  if (typeof tempRoot !== "string" || !path.isAbsolute(tempRoot) || path.basename(tempRoot).length < 7) return [];
+  const mount = typeof tempRoot === "string" && path.isAbsolute(tempRoot) ? verificationMount(tempRoot) : null;
+  const volumeTemp = mount !== null && (tempRoot === path.join(mount, "t") || path.dirname(tempRoot) === path.join(mount, "t"));
+  if (typeof tempRoot !== "string" || !path.isAbsolute(tempRoot) || (!volumeTemp && path.basename(tempRoot).length < 7)) return [];
   const baseNames = new Set([path.resolve(tempRoot)]);
   try { baseNames.add(fs.realpathSync(tempRoot)); } catch {}
   for (const name of [...baseNames]) {
     if (name.startsWith("/private/")) baseNames.add(name.slice("/private".length));
     else if (name.startsWith("/var/") || name.startsWith("/tmp/")) baseNames.add("/private" + name);
+    if (name.startsWith("/System/Volumes/Data/")) baseNames.add(name.slice("/System/Volumes/Data".length));
+    else if (volumeTemp && name.startsWith("/Users/")) baseNames.add("/System/Volumes/Data" + name);
   }
   const references = [...baseNames].map(name => name.replace(/\/+$/u, "")).filter(Boolean);
   let effectiveStart = Number.isFinite(startedAt) ? startedAt : null;

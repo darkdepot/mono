@@ -659,3 +659,29 @@ test("pack-release publish ignores global push.followTags=true and pushes only t
   assert.equal(pub.ok, true);
   assert.equal(f.git(f.bare, "tag", "-l"), "v1.0.1");
 });
+
+test("MONO-908 C11=A: verifyPackRelease forwards darwinUserTemp only when hostVerificationDarwinUserTemp is true", async t => {
+  const f = makeRepo(t);
+  const cmd = { command: process.execPath, args: ["-e", "process.exit(0)"] };
+  const seen = [];
+  const runHost = async (spec, repo, head, evidenceRoot, collectionId, pinsFile, onMarker) => {
+    seen.push(spec);
+    return localRunHost(spec, repo, head, evidenceRoot, collectionId, pinsFile, onMarker);
+  };
+  const off = f.commitVersion("1.0.0", { releaseVerification: true, verification: cmd });
+  await verifyPackRelease({ root: f.root, repo: f.repo, commit: off.sha, runHost, env: f.env });
+  assert.deepEqual(seen.at(-1), cmd);
+
+  atomicJson(path.join(f.repo, ".agents/mono-workflow.config.json"), {
+    schemaVersion: 1, projectName: "Mono", linearTeam: "Mono", languages: { linear: "Russian", repo: "English" },
+    orchestration: {
+      dispatch: { verification: cmd },
+      delivery: { releaseVerification: true, hostVerificationDarwinUserTemp: true },
+    },
+  });
+  f.git(f.repo, "add", ".");
+  f.git(f.repo, "commit", "-qm", "enable darwinUserTemp");
+  const onSha = f.git(f.repo, "rev-parse", "HEAD");
+  await verifyPackRelease({ root: f.root, repo: f.repo, commit: onSha, runHost, env: f.env });
+  assert.deepEqual(seen.at(-1), { ...cmd, darwinUserTemp: true });
+});

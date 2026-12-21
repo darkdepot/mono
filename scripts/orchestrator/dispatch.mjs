@@ -64,6 +64,7 @@ export function dispatchDeliveryPins(baseConfig, packRoot) {
   const delivery = deliveryConfig(baseConfig, packRoot);
   return {
     ...(delivery.hostVerification ? { hostVerification: true } : {}),
+    ...(delivery.hostVerificationDarwinUserTemp ? { hostVerificationDarwinUserTemp: true } : {}),
     ...(delivery.ciVerification ? { ciVerification: { ...delivery.ciVerification } } : {}),
   };
 }

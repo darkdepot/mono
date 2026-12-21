@@ -1772,3 +1772,44 @@ test("MONO-716 stopHostGroup never signals reused, foreign-leaderless, or unconf
     for (const child of [inspector, sibling]) { try { process.kill(-child.pid, "SIGKILL"); } catch {} }
   }
 });
+
+test("MONO-908: receiptHistoryEntries rejects hard-linked receipts and reapHostTempProcesses accepts volume temp root", async t => {
+  const { receiptHistoryEntries, reapHostTempProcesses } = await import("./review-rounds.mjs");
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-rr-908-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const history = path.join(root, "history");
+  fs.mkdirSync(history, { recursive: true });
+  const receiptFile = path.join(history, "r1.json");
+  fs.writeFileSync(receiptFile, JSON.stringify({ receipt: { head: "a".repeat(40) } }));
+  assert.equal(receiptHistoryEntries(root).length, 1);
+  fs.linkSync(receiptFile, path.join(root, "linked-copy.json"));
+  assert.throws(() => receiptHistoryEntries(root), /linked review history receipt/);
+
+  const volumeTemp = "/Users/Shared/.mvAbC123/t";
+  let aliveRows = [
+    { pid: 100, ppid: 1, group: 100, uid: 501, state: "S", procStartEpoch: 1000 * 1000, command: "node" },
+    { pid: 501, ppid: 1, group: 501, uid: 501, state: "S", procStartEpoch: 2000 * 1000, command: "swift-child" },
+  ];
+  const seenRefs = [];
+  const signals = [];
+  const reaped = await reapHostTempProcesses(volumeTemp, {
+    startedAt: 1500 * 1000,
+    ownPid: 100,
+    ownUid: 501,
+    waitMs: 5,
+    maxWaitMs: 50,
+    readProcessTable: () => aliveRows,
+    checkTempRoot: (row, refs) => {
+      if (row.pid === 501) { seenRefs.push(...refs); return "matched"; }
+      return "none";
+    },
+    signal: (target, sig) => {
+      signals.push([target, sig]);
+      aliveRows = aliveRows.filter(row => row.pid !== Math.abs(target));
+    },
+  });
+  assert.deepEqual(reaped.map(row => row.pid), [501]);
+  assert.deepEqual(signals, [[-501, "SIGKILL"]]);
+  assert.ok(seenRefs.includes(volumeTemp));
+  assert.ok(seenRefs.includes("/System/Volumes/Data" + volumeTemp));
+});

@@ -15,7 +15,7 @@ import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { hostRunPool, withHostSlot } from './host-slots.mjs';
 import { decisionRoots, evidenceStorage, outsideUserTemp, protectedInput, protectedLocation, validateVerificationGrants, workerGrants } from './decision-storage.mjs';
-import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
+import { createVerificationMount, mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
 import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, readCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
 
@@ -580,8 +580,10 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
 export async function runHostVerification(verification, repo, head, evidenceRoot, collectionId, pinsFile, onMarker) {
   return withHostSlot({ ...hostRunPool(), label: `host verification ${collectionId}` }, slot => runHostVerificationInSlot(verification, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker));
 }
-async function runHostVerificationInSlot({ command, args, ci, macOnly = !!ci, mono }, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker) {
-  const marker = hostRunMarker(evidenceRoot, collectionId), log = marker.replace(/\.running$/, ".log"), checkout = hostRunCheckout(evidenceRoot, collectionId);
+async function runHostVerificationInSlot({ command, args, ci, macOnly = !!ci, mono, darwinUserTemp }, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker) {
+  const marker = hostRunMarker(evidenceRoot, collectionId), log = marker.replace(/\.running$/, ".log"), staging = hostRunCheckout(evidenceRoot, collectionId);
+  let checkout = staging;
+  let releaseAttempted = false;
   // MONO-482 review: a conflicting open run refuses this one before anything runs.
   let opened;
   try { openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: state => { opened = state; onMarker?.(state); } }); }
@@ -603,22 +605,54 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
     try {
       removeHostCheckout(evidenceRoot, collectionId);
       const objects = path.resolve(repo, git(repo, "rev-parse", "--git-common-dir"), "objects");
-      fs.mkdirSync(checkout, { recursive: true });
-      execFileSync("git", [...safeGitArgs, "init", "--quiet", "--template="], { cwd: checkout, env: safeGitEnv(), stdio: "ignore" });
-      fs.writeFileSync(path.join(checkout, ".git/objects/info/alternates"), objects + "\n");
-      git(checkout, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", head);
-      requireThat(git(checkout, "rev-parse", "HEAD") === head && git(checkout, "status", "--porcelain", "--untracked-files=all") === "", "the checkout is not the clean head");
-      preparing = "private host verification temporary directory";
-      tempRoot = createHostVerificationTemp();
-      env = verificationEnvironment();
-      for (const key of GIT_ROUTING) delete env[key];
-      Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
-      preparing = "host verification sandbox";
+      const prepare = () => {
+        fs.mkdirSync(checkout, { recursive: true });
+        execFileSync("git", [...safeGitArgs, "init", "--quiet", "--template="], { cwd: checkout, env: safeGitEnv(), stdio: "ignore" });
+        fs.writeFileSync(path.join(checkout, ".git/objects/info/alternates"), objects + "\n");
+        git(checkout, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", head);
+        requireThat(git(checkout, "rev-parse", "HEAD") === head && git(checkout, "status", "--porcelain", "--untracked-files=all") === "", "the checkout is not the clean head");
+      };
       const pins = pinsFile && fs.lstatSync(pinsFile, { throwIfNoEntry: false }) ? readJson(pinsFile) : null;
       const grants = [...(pins?.workerWritableRoots ?? []), ...workerGrants(pins?.root)];
-      decisionRoots(grants);
-      sandbox = hostVerificationSandbox(checkout, tempRoot);
-      probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
+      const allowDarwinUserTemp = process.platform === "darwin" && (darwinUserTemp === true || pins?.hostVerificationDarwinUserTemp === true);
+      env = verificationEnvironment();
+      for (const key of GIT_ROUTING) delete env[key];
+      if (allowDarwinUserTemp) {
+        fs.mkdirSync(staging, { recursive: true });
+        preparing = "private host verification temporary directory";
+        tempRoot = fs.mkdtempSync(path.join(staging, "probe-"));
+        Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
+        preparing = "host verification sandbox";
+        decisionRoots(grants);
+        protectedLocation(tempRoot, 'private host verification volume', grants);
+        const protectedRoots = [
+          repo, git(repo, "rev-parse", "--absolute-git-dir"), path.dirname(objects),
+          ...opened.headDirectories, ...opened.historyDirectories, evidenceRoot, pinsFile,
+          pins?.root, pins?.root && path.join(pins.root, "workers.json"),
+          pins?.packRoot, pins?.skillsRoot, path.resolve(scriptDir, ".."),
+        ].filter(Boolean);
+        const profile = () => hostVerificationSandbox(checkout, tempRoot, process.platform, protectedRoots, { darwinUserTemp: true });
+        sandbox = profile();
+        probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
+        preparing = "isolated macOS checkout and private temporary directory";
+        fs.rmdirSync(tempRoot);
+        tempRoot = createVerificationMount(grants);
+        ({ checkout, tempRoot } = mountVerificationVolume(staging, tempRoot));
+        Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
+        sandbox = profile();
+        probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
+        preparing = "clean checkout of the head";
+        prepare();
+      } else {
+        prepare();
+        preparing = "private host verification temporary directory";
+        tempRoot = createHostVerificationTemp();
+        Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
+        preparing = "host verification sandbox";
+        decisionRoots(grants);
+        sandbox = hostVerificationSandbox(checkout, tempRoot);
+        probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
+      }
       if (macOnly || (mono && process.platform === "darwin")) {
         delete env.MONO_TEST_SHARD;
         delete env.MONO_TEST_SHARD_REPORT;
@@ -640,7 +674,10 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
     } catch (cause) {
       const error = `${preparing} failed: ${cause.message}`;
       fs.writeSync(fd, error + "\n");
-      removeHostCheckout(evidenceRoot, collectionId);
+      if (!cause?.volumeCleanupFailed) {
+        releaseAttempted = true;
+        removeHostCheckout(evidenceRoot, collectionId);
+      }
       return { command, args, host: true, head, exitCode: 1, error, durationMs: Date.now() - startedAt, log, tail: error };
     }
     let group = null, procStart = null, procStartEpoch = null, exited = false, registered = null;
@@ -683,8 +720,10 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       durationMs: Date.now() - startedAt, log, tail: (failureLines(text) || text).slice(-4000) };
   } finally {
     try { fs.closeSync(fd); } catch {}
-    if (tempRoot) {
-      await reapHostTempProcesses(tempRoot, { startedAt }).catch(() => {});
+    if (tempRoot) await reapHostTempProcesses(tempRoot, { startedAt }).catch(() => {});
+    if (checkout !== staging) {
+      if (!releaseAttempted) releaseVerificationVolume(staging);
+    } else if (tempRoot && !fs.existsSync(staging + '.mount')) {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   }

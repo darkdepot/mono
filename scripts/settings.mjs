@@ -85,6 +85,8 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
     ackWaitSec: positive(config.ackWaitSec, pack.ackWaitSec, 'ackWaitSec'),
     // The product's full verification needs the host (for example the process table): the collection runs it.
     hostVerification: config.hostVerification ?? pack.hostVerification,
+    // C11=A: opt-in isolated APFS verification volume + DARWIN_USER_TEMP_DIR write grant on macOS (for Swift builds).
+    hostVerificationDarwinUserTemp: config.hostVerificationDarwinUserTemp ?? pack.hostVerificationDarwinUserTemp ?? false,
     // Release step runs the full verification on the host for the released commit before publication/install.
     releaseVerification: config.releaseVerification ?? pack.releaseVerification ?? false,
     // Review round takes full verification from CI on the exact head when releaseVerification and release-step targets allow it.
@@ -93,6 +95,7 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
   if (!Number.isSafeInteger(result.collectionRetries) || result.collectionRetries < 0)
     throw new Error('invalid collectionRetries');
   if (typeof result.hostVerification !== 'boolean') throw new Error('orchestration.delivery.hostVerification must be true or false');
+  if (typeof result.hostVerificationDarwinUserTemp !== 'boolean') throw new Error('orchestration.delivery.hostVerificationDarwinUserTemp must be true or false');
   if (typeof result.releaseVerification !== 'boolean') throw new Error('orchestration.delivery.releaseVerification must be true or false');
   if (result.releaseVerification && !dispatchVerification(root)) {
     throw new Error('orchestration.delivery.releaseVerification requires orchestration.dispatch.verification ({command, args})');
