@@ -82,6 +82,7 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
   assertComposition(actual, 'build composition');
   const differences = [];
   const observedAsValue = new Set();
+  const unconfirmedObjectTokens = new Set();
   function compare(point, want, got) {
     if (isDeepStrictEqual(want, got)) return;
     if (object(want) && object(got)) {
@@ -106,9 +107,10 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
       if (object(want[key]) && object(got[key])) {
         const expectedRef = layout && owns(want, alias) ? want[alias] : undefined;
         const actualRef = layout && owns(got, alias) ? got[alias] : undefined;
-        if (typeof expectedRef === 'string' && !actualRef && owns(expected.tokens, expectedRef) &&
-            isDeepStrictEqual(got[key], expected.tokens[expectedRef]))
-          observedAsValue.add(expectedRef);
+        if (typeof expectedRef === 'string' && owns(expected.tokens, expectedRef)) {
+          if (!actualRef && isDeepStrictEqual(got[key], expected.tokens[expectedRef])) observedAsValue.add(expectedRef);
+          else unconfirmedObjectTokens.add(expectedRef);
+        }
         if (expectedRef && actualRef && expectedRef !== actualRef) {
           differences.push({ point: at, kind: 'visible',
             description: `Ожидалось ${shown(expectedRef)} (${shown(want[key])}). Получено ${shown(actualRef)} (${shown(got[key])}).` });
@@ -191,6 +193,8 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
   } else {
     order(expected.children, actual.children, 'children');
   }
+  // A matching node cannot cover another node whose aliased object token stayed unconfirmed.
+  for (const ref of unconfirmedObjectTokens) observedAsValue.delete(ref);
   for (const [token, value] of Object.entries(expected.tokens)) {
     if (owns(actual.tokens, token) || !observedAsValue.has(token))
       compare(`tokens/${token}`, value, owns(actual.tokens, token) ? actual.tokens[token] : undefined);

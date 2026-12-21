@@ -184,12 +184,14 @@ test('MONO-731 Paper confirms an object token alias when all texts and shadows m
   changed.children[0].children[1].layout.shadow = { ...shadow, blur: 8 };
   assert.deepEqual(comparePaper(approved, changed), [
     { point: 'children/1/2/layout/shadow/blur', kind: 'visible', description: 'Ожидалось 4. Получено 8.' },
+    missingShadow,
   ]);
 
   const extended = structuredClone(build);
   extended.children[0].children[1].layout.shadow = { ...shadow, inset: false };
   assert.deepEqual(comparePaper(approved, extended), [
     { point: 'children/1/2/layout/shadow/inset', kind: 'visible', description: 'Ожидалось отсутствует. Получено false.' },
+    missingShadow,
   ]);
 
   // Mismatched build alias still reports the token divergence.
@@ -226,12 +228,26 @@ test('MONO-731 Paper checks aliased object tokens strictly on matched instances 
   const omitted = screen([instance(1, 'Button', { label: 'Buy' }, undefined, { color: '#fff' })]);
   assert.deepEqual(comparePaper(approved, omitted), [missingShadow]);
 
-  // An inline object that disagrees with expected.tokens[alias] cannot confirm the token.
-  const driftedInline = screen([textNode(1, 'Buy', { shadow: { ...shadow, blur: 8 }, shadow_token: shadowToken })],
+  // An inline object that disagrees with expected.tokens[alias] cannot confirm the token,
+  // even when another matched text on the same screen matches expected.tokens[alias] (in either order).
+  const driftedShadow = { ...shadow, blur: 8 };
+  const driftedInline = screen([textNode(1, 'Buy', { shadow: driftedShadow, shadow_token: shadowToken })],
     { [shadowToken]: shadow });
-  assert.deepEqual(comparePaper(driftedInline, screen([textNode(1, 'Buy', { shadow: { ...shadow, blur: 8 } })])), [
+  assert.deepEqual(comparePaper(driftedInline, screen([textNode(1, 'Buy', { shadow: driftedShadow })])), [
     missingShadow,
   ]);
+
+  for (const [first, second] of [[shadow, driftedShadow], [driftedShadow, shadow]]) {
+    const mixedApproved = screen([
+      textNode(1, 'Buy', { shadow: first, shadow_token: shadowToken }),
+      textNode(2, 'Details', { shadow: second, shadow_token: shadowToken }),
+    ], { [shadowToken]: shadow });
+    const mixedBuild = screen([
+      textNode(1, 'Buy', { shadow: first }),
+      textNode(2, 'Details', { shadow: second }),
+    ]);
+    assert.deepEqual(comparePaper(mixedApproved, mixedBuild), [missingShadow]);
+  }
 
   const nonObjectToken = screen([textNode(1, 'Buy', { shadow, shadow_token: shadowToken })],
     { [shadowToken]: '0 2px 4px #000' });
