@@ -1,1 +1,0 @@
-В `scripts/runtime.mjs` роль `second-voice` на хосте Codex с точным именем модели Claude (или родным провайдером `anthropic`) без явного `engine` теперь сохраняет семью Claude вместо переключения на Codex.
