@@ -49,7 +49,7 @@ export function successfulHandback(reply, requireDelivery = false) {
   } catch { return !requireDelivery; }
 }
 
-const PARENT_TIMELINE_VERSION = 1;
+const PARENT_TIMELINE_VERSION = 2;
 const parentCallKind = name => typeof name !== 'string' ? null
   : name.startsWith(linear) ? 'linear'
   : ['Agent', 'Task'].includes(name) ? 'agent'
@@ -68,7 +68,8 @@ export function verifyParentCheckedDirs(cwd, checkedDirs) {
 
 function restoreParentCheckpoint(cwd, checkpoint) {
   if (!checkpoint || typeof checkpoint !== 'object' || checkpoint.version !== PARENT_TIMELINE_VERSION) return null;
-  if (typeof checkpoint.hasTimestamp !== 'boolean' || typeof checkpoint.lastDir !== 'string') return null;
+  if (typeof checkpoint.hasTimestamp !== 'boolean' || typeof checkpoint.lastDir !== 'string' ||
+      typeof checkpoint.seenLinear !== 'boolean') return null;
   if (!Number.isSafeInteger(checkpoint.rowCount) || checkpoint.rowCount < 0) return null;
   if (!isStringArray(checkpoint.checkedDirs) || !isStringArray(checkpoint.tools) ||
       !isStringArray(checkpoint.agents) || !isStringArray(checkpoint.results)) return null;
@@ -170,6 +171,7 @@ function restoreParentCheckpoint(cwd, checkpoint) {
     serializedEvents,
     rowCount: checkpoint.rowCount,
     summaries: [...checkpoint.summaries],
+    seenLinear: checkpoint.seenLinear,
   };
 }
 
@@ -194,6 +196,7 @@ function createTimelineState(session, cwd, agentId, role, { compactEvents = fals
   let rowCount = restoredState ? restoredState.rowCount : 0;
   let hasTimestamp = restoredState ? restoredState.hasTimestamp : false;
   let firstTimestamp = restoredState ? restoredState.firstTimestamp : undefined;
+  let seenLinear = restoredState ? restoredState.seenLinear : false;
 
   function invalidateCatalog() {
     currentCatalogIndex = -1;
@@ -303,6 +306,7 @@ function createTimelineState(session, cwd, agentId, role, { compactEvents = fals
         }
       }
       const removedLinear = catalog && removed.some(name => name.startsWith(linear));
+      if (catalog && added.some(name => name.startsWith(linear))) seenLinear = true;
       if (removedLinear) {
         if (compact) compact.disconnected = true;
         pushDisconnect();
@@ -399,6 +403,7 @@ function createTimelineState(session, cwd, agentId, role, { compactEvents = fals
       events: [...serializedEvents],
       rowCount,
       summaries: [...summaries],
+      seenLinear,
     };
   }
 
@@ -407,8 +412,8 @@ function createTimelineState(session, cwd, agentId, role, { compactEvents = fals
     need(lastDir === cwd, 'вернитесь в папку запуска Workbench');
     need(!compact, 'нет полного каталога после сжатия');
     const main = keepRows
-      ? { rows, events, tools, agents, instructions, summaries }
-      : { events, tools, agents, instructions, summaries };
+      ? { rows, events, tools, agents, instructions, summaries, seenLinear }
+      : { events, tools, agents, instructions, summaries, seenLinear };
     return { started: hasTimestamp ? Date.parse(firstTimestamp) : NaN, main };
   }
 

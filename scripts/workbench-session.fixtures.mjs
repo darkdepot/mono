@@ -25,7 +25,7 @@ import { linearScope } from './workbench-linear.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { customProfileName } from './workbench-profiles.mjs';
 import { definitionParts } from './agent-launch.mjs';
-import { diagnostic, executable, JOURNAL_TIMEOUT_REASON, MAX_PROCESS_RETRIES, PROCESS_BUDGET_MS, PROCESS_COMMAND_TIMEOUT_MS, PROCESS_RETRY_TIMEOUT_MS, ProcessTimeout, SIGNATURE_CACHE_TTL_MS } from './workbench-host.mjs';
+import { diagnostic, executable, INITIAL_LINEAR_WAIT_MS, JOURNAL_TIMEOUT_REASON, MAX_PROCESS_RETRIES, PROCESS_BUDGET_MS, PROCESS_COMMAND_TIMEOUT_MS, PROCESS_RETRY_TIMEOUT_MS, ProcessTimeout, SIGNATURE_CACHE_TTL_MS } from './workbench-host.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { publishPassFile, settlePass } from './qa-progress.mjs';
 import { formatQaPublication } from './qa-publication.mjs';
@@ -5230,4 +5230,138 @@ test('MONO-901 AE6 custom profile outside ~/.claude* without Mono checkout passe
   ok(dot.launch());
   dot.parent.push(dot.call);
   dot.action(use('check-dot', linear + 'get_project', { query: record.id }), record);
+});
+
+test('MONO-877: workbench product waits for initial built-in Linear catalog on both profiles and fails immediately on revocation or compaction', async t => {
+  assert.equal(INITIAL_LINEAR_WAIT_MS, 8000);
+  const runProductAsync = (f, extraArgs = []) => new Promise((resolve, reject) => {
+    const args = [wb, 'product', ...extraArgs];
+    const child = spawn(process.execPath, args, { cwd: f.cwd, env: f.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', status => resolve({ status, stdout, stderr }));
+  });
+
+  // 1. Both standard Claude and Claude Depot profiles: fast start, late initial load (work + probe),
+  //    roles-only/no-connection refusal, Desktop-only refusal, revocation, compaction, and mid-wait tamper.
+  for (const profile of ['claude', 'claude-depot']) {
+    // 1a. Fast start passes immediately.
+    const fast = fixture(t, profile);
+    assert.equal(ok(fast.run([wb, 'product'])).product, 'demo');
+
+    // 1b. Late initial load (0 Linear tools at product call, 89 tools including get_project arrive shortly after).
+    for (const mode of ['work', 'probe']) {
+      const late = fixture(t, profile, 'handoff', mode);
+      const allRoles = Object.values(late.roles).map(entry => entry.name);
+      late.parent.splice(0, late.parent.length,
+        listing(allRoles),
+        use('first-product', 'Bash', { command: 'node scripts/workbench.mjs product' }),
+      );
+      late.sync();
+      const pendingRun = runProductAsync(late, mode === 'probe' ? ['--probe'] : []);
+      await delay(120);
+      // Simulate mid-flush partial line followed by complete built-in Linear catalog delta.
+      const linearCatalog = late.logs([delta([
+        linear + 'get_project',
+        linear + 'get_issue',
+        ...Array.from({ length: 87 }, (_, i) => `${linear}tool_${i}`),
+      ])]);
+      fs.appendFileSync(late.main, linearCatalog.slice(0, 24));
+      await delay(60);
+      fs.appendFileSync(late.main, linearCatalog.slice(24));
+      const res = await pendingRun;
+      assert.equal(res.status, 0, `${profile}/${mode}: ${res.stderr}`);
+      assert.equal(JSON.parse(res.stdout).product, 'demo');
+    }
+
+    // 1c. Roles loaded but built-in Linear never connects -> bounded 8s wait expires with specific initial-load reason,
+    //     not "пропали инструменты Workbench", and never treats roles as Linear readiness.
+    const absent = fixture(t, profile);
+    const allRoles = Object.values(absent.roles).map(entry => entry.name);
+    absent.parent.splice(0, absent.parent.length,
+      listing(allRoles),
+      use('p1', 'Bash', { command: 'node scripts/workbench.mjs product' }),
+    );
+    absent.sync();
+    const absentTrace = processTable(absent, [{}]);
+    const absentRes = absent.run([wb, 'product']);
+    refused(absentRes, /не загрузились инструменты встроенного Linear/, 1);
+    assert.doesNotMatch(absentRes.stderr, /пропали инструменты Workbench|восстановите комплект/);
+    assert.equal(absentTrace().filter(row => row.key === 'shell').length, 1, 'polling must not re-run ps/codesign while waiting for initial catalog');
+
+    // 1d. Desktop-only Linear tools without built-in mcp__linear__* -> bounded 8s wait expires with initial-load reason.
+    const desktopOnly = fixture(t, profile);
+    desktopOnly.parent.splice(0, desktopOnly.parent.length,
+      listing(Object.values(desktopOnly.roles).map(entry => entry.name)),
+      delta(['mcp__claude_ai_Linear__get_project', 'mcp__desktop_linear__get_project']),
+      use('p2', 'Bash', { command: 'node scripts/workbench.mjs product' }),
+    );
+    desktopOnly.sync();
+    processTable(desktopOnly, [{}]);
+    const desktopRes = desktopOnly.run([wb, 'product']);
+    refused(desktopRes, /не загрузились инструменты встроенного Linear/, 1);
+    assert.doesNotMatch(desktopRes.stderr, /пропали инструменты Workbench/);
+  }
+
+  // 2. Revocation of already-available Linear tools (both fresh and via incremental journal checkpoint)
+  //    fails IMMEDIATELY without waiting, preserving "пропали инструменты Workbench".
+  const revoked = fixture(t, 'claude-depot');
+  const fullTools = revoked.parent[1].attachment.addedNames;
+  assert.equal(ok(revoked.run([wb, 'product'])).product, 'demo'); // warms v2 incremental checkpoint with seenLinear=true
+  revoked.parent.push(delta([], fullTools));
+  revoked.sync();
+  const tRevoke = Date.now();
+  const revokedRes = revoked.run([wb, 'product']);
+  const revokeElapsed = Date.now() - tRevoke;
+  refused(revokedRes, /пропали инструменты Workbench/, 1);
+  assert.ok(revokeElapsed < 4000, `revocation must fail immediately without waiting INITIAL_LINEAR_WAIT_MS (took ${revokeElapsed}ms)`);
+
+  // 3. Auto-compaction dropping Linear tools fails IMMEDIATELY without waiting, preserving "пропали инструменты Workbench".
+  const compacted = fixture(t, 'claude');
+  const compactRoles = Object.values(compacted.roles).map(entry => entry.name);
+  compacted.parent[0] = listing(compactRoles);
+  compacted.parent.push(
+    { type: 'system', subtype: 'compact_boundary', level: 'info', compactMetadata: { trigger: 'auto' } },
+    { type: 'user', isCompactSummary: true, message: { content: [{ type: 'text', text: 'summary' }] } },
+    delta(['Bash', 'Read']),
+    listing(compactRoles),
+  );
+  compacted.sync();
+  const tCompact = Date.now();
+  const compactRes = compacted.run([wb, 'product']);
+  const compactElapsed = Date.now() - tCompact;
+  refused(compactRes, /пропали инструменты Workbench/, 1);
+  assert.ok(compactElapsed < 4000, `compaction loss must fail immediately without waiting (took ${compactElapsed}ms)`);
+
+  // 4. Session that already launched a helper (Agent) with 0 Linear tools fails immediately, never waiting.
+  const afterHelper = fixture(t, 'claude');
+  afterHelper.parent.splice(0, afterHelper.parent.length,
+    listing(Object.values(afterHelper.roles).map(entry => entry.name)),
+    afterHelper.call,
+  );
+  afterHelper.sync();
+  const tHelper = Date.now();
+  const helperRes = afterHelper.run([wb, 'product']);
+  const helperElapsed = Date.now() - tHelper;
+  refused(helperRes, /пропали инструменты Workbench/, 1);
+  assert.ok(helperElapsed < 4000, `post-helper missing tools must fail immediately (took ${helperElapsed}ms)`);
+
+  // 5. Bundle/ready.json tampered during initial Linear wait -> final re-verification fails closed.
+  const tampered = fixture(t, 'claude-depot');
+  tampered.parent.splice(0, tampered.parent.length,
+    listing(Object.values(tampered.roles).map(entry => entry.name)),
+    use('p3', 'Bash', { command: 'node scripts/workbench.mjs product' }),
+  );
+  tampered.sync();
+  const readyFile = path.join(tampered.env.HOME, '.mono-agent-workflow/orchestrator/mono-agent-workflow/workbench/ready.json');
+  const tamperPending = runProductAsync(tampered);
+  await delay(120);
+  const future = new Date(Date.now() + 5000);
+  fs.utimesSync(readyFile, future, future);
+  fs.appendFileSync(tampered.main, tampered.logs([delta([linear + 'get_project'])]));
+  const tamperRes = await tamperPending;
+  refused(tamperRes, /подготовленного до старта сессии/, 1);
+  assert.equal(tampered.stats.writes, 0);
 });

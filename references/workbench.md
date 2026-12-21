@@ -22,6 +22,13 @@ session, then open a new chat.
 pack=$(node "$pack/scripts/workbench-install.mjs") || exit 1
 ```
 From this same directory run `node "$pack/scripts/workbench.mjs" product`.
+On a fresh Claude chat where no Linear call, helper launch, compaction or
+disconnect has happened yet, `product` waits up to 8 seconds for the built-in
+`mcp__linear__*` catalog delta to appear in the session journal (re-verifying
+the process and bundle before returning) and reports that built-in Linear tools
+have not loaded if the wait expires; loaded roles or Desktop Linear tools never
+count as built-in readiness, and revocation or post-compaction loss fails
+immediately without waiting.
 Use its `product`, `config`, `root` and `teamKey` for the whole session, including
 settings checks, QA, watcher and worker state. Verify `mode` matches the intended
 run. The session accepts a pinned physical checkout or a fresh Git worktree

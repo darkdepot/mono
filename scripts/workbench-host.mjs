@@ -17,6 +17,7 @@ export const PROCESS_COMMAND_TIMEOUT_MS = 4000;
 export const PROCESS_RETRY_TIMEOUT_MS = 6000;
 export const PROCESS_BUDGET_MS = 25000;
 export const GUARD_JOURNAL_WAIT_MS = 8000;
+export const INITIAL_LINEAR_WAIT_MS = 8000;
 export const MAX_PROCESS_RETRIES = 2;
 export const SIGNATURE_CACHE_TTL_MS = 60000;
 export const JOURNAL_TIMEOUT_REASON = 'истекло время проверки журнала Workbench';
@@ -562,6 +563,9 @@ export function diagnostic(role, error, product) {
   if (product) role = product + ' / ' + (role || 'orchestrator');
   if (error instanceof ProcessTimeout)
     return new Error((role ? 'Workbench, ' + role : 'Workbench') + ': ' + error.message);
+  if (error?.initialLinearPending) {
+    return new Error(`Workbench, ${role || 'orchestrator'}: ${error.message}. Сверьте подключение встроенного сервера Linear в чате и повторите команду.`);
+  }
   const reason = error.code || error instanceof SyntaxError ? 'нет корректного файла с доказательством' : error.message;
   return new Error(`Workbench, ${role || 'orchestrator'}: ${reason}. Сверьте поручение и состояние Linear, восстановите комплект и откройте новый чат.`);
 }
