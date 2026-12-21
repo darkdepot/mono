@@ -198,7 +198,7 @@ export async function run({ input, output, command = "claude", selected, startup
     throw new Error("Папка прогона уже существует. Укажите новый путь через --output.");
   }
   fs.mkdirSync(path.join(output, "journals"), { mode: 0o700 });
-  const version = spawnSync(claude, ["--version"], { env, encoding: "utf8", timeout: 10_000 });
+  const version = spawnSync(claude, ["--version"], { env, encoding: "utf8", timeout: 30_000 });
   if (version.status !== 0 || !/^\d+\.\d+\.\d+/m.test(version.stdout)) throw new Error("версия Claude Code не получена");
   const directory = probeDirectory();
   const verdicts = {};

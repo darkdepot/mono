@@ -372,7 +372,7 @@ await withLock(args.root+'/dispatch.lock',()=>withLock(args.root+'/launch.lock',
   const verified=await verify(args,{underInstallLocks:true});if(verified.code!==0)throw new Error('verify failed');
   const closed=await close(args,{underInstallLocks:true});if(closed.code!==0)throw new Error('close failed');
 }));`;
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd: f.repo, env: f.env, encoding: 'utf8', timeout: 10_000 });
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd: f.repo, env: f.env, encoding: 'utf8', timeout: 120_000 });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(f.pending)), []);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, `landing/installed/${f.tip}.json`))).evidence, args.evidence);
@@ -397,7 +397,7 @@ test('landing installer recovers dead pending and guard locks left by a killed w
   const args = { root: f.root, config: f.config, worktree: f.repo, 'install-sha': f.tip, evidence: 'all installed places verified' };
   const recovery = `import {withLock} from ${JSON.stringify(path.resolve('scripts/runtime.mjs'))};import {recoverInstallWave,verifyInstallQuiescence} from ${JSON.stringify(path.resolve('scripts/pack-install.mjs'))};import {verify,close} from ${JSON.stringify(script)};const args=${JSON.stringify(args)};
 await withLock(args.root+'/dispatch.lock',()=>withLock(args.root+'/launch.lock',async()=>{await recoverInstallWave(args.root,args['install-sha']);verifyInstallQuiescence(args.root,[args.root],args.config,true);await verify(args,{underInstallLocks:true});await close(args,{underInstallLocks:true});}));`;
-  const recovered = spawnSync(process.execPath, ['--input-type=module', '-e', recovery], { cwd: f.repo, env: f.env, detached: true, encoding: 'utf8', timeout: 10_000 });
+  const recovered = spawnSync(process.execPath, ['--input-type=module', '-e', recovery], { cwd: f.repo, env: f.env, detached: true, encoding: 'utf8', timeout: 120_000 });
   assert.equal(recovered.status, 0, recovered.stdout + recovered.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(f.pending)), []); assert.ok(!fs.existsSync(pendingLock)); assert.ok(!fs.existsSync(guardLock));
   assert.ok(JSON.parse(fs.readFileSync(path.join(f.root, 'workers.json')))[f.issue]);

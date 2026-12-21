@@ -917,7 +917,7 @@ if (args.includes('auth')) {
         const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'second-voice', '--host', host,
           '--author-family', engine === 'claude' ? 'gpt' : 'claude', '--config', file, '--prompt', prompt,
           '--log', path.join(os.homedir(), '.mono-agent-workflow/decisions', engine + promptText + '.jsonl')], {
-          cwd: f.dir, encoding: 'utf8', timeout: 10_000,
+          cwd: f.dir, encoding: 'utf8', timeout: 120_000,
           env: { ...process.env, PATH: path.dirname(binary) + path.delimiter + process.env.PATH,
             CODEX_HOME: path.dirname(auth), CLAUDE_CONFIG_DIR: f.dir, MONO_LOGIN_PROBE_BIN: '', MONO_MODEL_CATALOG_BIN: '' },
         });

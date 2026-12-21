@@ -221,10 +221,12 @@ function temporaryDirectory(transport, entry, roots) {
 }
 async function stopClaudeStartup(group, procStart) {
   try {
-    process.kill(-group, "SIGKILL");
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 30; i++) {
+      try { process.kill(-group, "SIGKILL"); }
+      catch (error) { if (error.code !== "EPERM") throw error; }
       await new Promise(resolve => setTimeout(resolve, 100));
-      process.kill(-group, 0);
+      try { process.kill(-group, 0); }
+      catch (error) { if (error.code !== "EPERM") throw error; }
     }
   } catch (error) {
     return error.code === "ESRCH" ? null : error.message;

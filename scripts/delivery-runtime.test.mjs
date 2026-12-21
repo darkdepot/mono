@@ -1845,21 +1845,27 @@ test('watcher shares configured clocks and bounds wait continuation after consum
   const entry = { issue, stage: 'mono-deliver', transport: 'codex-cli', attempt: 1, packVersion: 'test', sourceCommit: 'a'.repeat(40), surfaceRevision: 4,
     pid: process.pid, procStart: 'fixture-start', thread_id: 'fixture-thread', handshake: 'wait', worktree: path.join(root, 'repo'), log, gates: ['identity'] };
   const registry = change => write(path.join(root, 'workers.json'), { [issue]: { ...entry, ...change } });
-  const watch = (extra = []) => run(process.execPath, ['scripts/watch-workers.mjs', '--root', root, '--config', config, '--once', ...extra], checkout, env);
-  const silence = seconds => { const past = new Date(Date.now() - seconds * 1000); fs.utimesSync(log, past, past); };
+  const clockFile = path.join(root, 'fixed-clock.mjs');
+  write(clockFile, 'if (process.env.MONO_TEST_NOW) { const fixed = Number(process.env.MONO_TEST_NOW); Date.now = () => fixed; }\n');
+  const watch = (extra = [], fixedNow = null) => run(process.execPath,
+    ['--import', pathToFileURL(clockFile).href, 'scripts/watch-workers.mjs', '--root', root, '--config', config, '--once', ...extra],
+    checkout, fixedNow === null ? env : { ...env, MONO_TEST_NOW: String(fixedNow) });
+  const silence = (seconds, now = Date.now()) => { const past = new Date(now - seconds * 1000); fs.utimesSync(log, past, past); };
   try {
     const defaultClock = run(process.execPath, ['scripts/watch-workers.mjs', '--root', root, '--stall-sec', '90', '--once'], checkout);
     assert.notEqual(defaultClock.status, 0); assert.match(defaultClock.stderr, /ackWaitSec.*effective.*stall/i);
     write(config, { orchestration: { delivery: { stallSec: 150, ackWaitSec: 500, pollSec: 10 } } });
     write(log, events.slice(0, 3).map(e => JSON.stringify(e)).join('\n') + '\n'); registry();
     write(path.join(root, 'control.json'), { state: 'active' }); write(ackFile, ack);
-    silence(400);
-    const pending = pass(watch()); assert.match(pending.stderr, /stall-sec=150/); assert.doesNotMatch(pending.stdout, /EVENT:(stall|dead)/);
-    const incompatible = watch(['--stall-sec', '120']); assert.notEqual(incompatible.status, 0); assert.match(incompatible.stderr, /ackWaitSec.*effective.*stall/i);
+    const pendingNow = Date.now();
+    silence(400, pendingNow);
+    const pending = pass(watch([], pendingNow)); assert.match(pending.stderr, /stall-sec=150/); assert.doesNotMatch(pending.stdout, /EVENT:(stall|dead)/);
+    const incompatible = watch(['--stall-sec', '120'], pendingNow); assert.notEqual(incompatible.status, 0); assert.match(incompatible.stderr, /ackWaitSec.*effective.*stall/i);
     write(config, { orchestration: { delivery: { stallSec: 120, ackWaitSec: 420, pollSec: 10 } } });
-    silence(481);
-    const past = new Date(Date.now() - 421_000); fs.utimesSync(ackFile, past, past);
-    const warning = pass(watch()).stdout;
+    const warnNow = Date.now();
+    silence(481, warnNow);
+    const past = new Date(warnNow - 421_000); fs.utimesSync(ackFile, past, past);
+    const warning = pass(watch([], warnNow)).stdout;
     assert.match(warning, /EVENT:warning MONO-993 ackWaitSec exceeded.*начало .*Z, прошло \d+ мин/u);
     assert.doesNotMatch(warning, /EVENT:(stall|dead|parked)/);
     if (process.platform === 'darwin') {
@@ -1868,26 +1874,32 @@ test('watcher shares configured clocks and bounds wait continuation after consum
       const journal = [[-10, 'Sleep'], [10, 'Wake'], [250, 'Sleep'], [260, 'Wake']]
         .map(([offset, type]) => stamp(offset) + ' ' + type + '\tfixture').join('\n');
       fs.writeFileSync(pmset, "#!/bin/sh\ncat <<'EOF'\n" + journal + "\nEOF\n", { mode: 0o700 });
-      assert.doesNotMatch(pass(watch()).stdout, /ackWaitSec exceeded/u);
+      assert.doesNotMatch(pass(watch([], warnNow)).stdout, /ackWaitSec exceeded/u);
       fs.writeFileSync(pmset, '#!/bin/sh\nexit 1\n');
-      assert.match(pass(watch()).stdout, /ackWaitSec exceeded.*сон не учтён/u);
+      assert.match(pass(watch([], warnNow)).stdout, /ackWaitSec exceeded.*сон не учтён/u);
     }
     fs.renameSync(ackFile, applied);
     for (const age of [0, 100, 119]) {
-      registry({ gates: undefined, last_wait: { pid: entry.pid, procStart: entry.procStart, thread_id: entry.thread_id, gateAckDigest: crypto.createHash('sha256').update('fixture').digest('hex'), consumedAt: new Date(Date.now() - age * 1000).toISOString() } });
-      assert.doesNotMatch(pass(watch()).stdout, /EVENT:(stall|dead)/, `bounded continuation at age ${age}`);
+      const contNow = Date.now();
+      silence(481, contNow);
+      registry({ gates: undefined, last_wait: { pid: entry.pid, procStart: entry.procStart, thread_id: entry.thread_id, gateAckDigest: crypto.createHash('sha256').update('fixture').digest('hex'), consumedAt: new Date(contNow - age * 1000).toISOString() } });
+      assert.doesNotMatch(pass(watch([], contNow)).stdout, /EVENT:(stall|dead)/, `bounded continuation at age ${age}`);
     }
     for (const change of [{ pid: 2147483647 }, { procStart: 'reused-pid-start' }]) {
       const writer = { ...entry, ...change };
-      registry({ ...change, gates: undefined, last_wait: { pid: writer.pid, procStart: writer.procStart, thread_id: writer.thread_id, consumedAt: new Date().toISOString() } });
-      assert.match(pass(watch()).stdout, /EVENT:(stall|dead)/, 'continuation must not hide a dead or reused writer');
+      const checkNow = Date.now();
+      silence(481, checkNow);
+      registry({ ...change, gates: undefined, last_wait: { pid: writer.pid, procStart: writer.procStart, thread_id: writer.thread_id, consumedAt: new Date(checkNow).toISOString() } });
+      assert.match(pass(watch([], checkNow)).stdout, /EVENT:(stall|dead)/, 'continuation must not hide a dead or reused writer');
     }
-    for (const stamp of [new Date(Date.now() - 120_500).toISOString(), new Date(Date.now() + 30_000).toISOString(), 'invalid']) {
-      registry({ gates: undefined, last_wait: { consumedAt: stamp } }); assert.match(pass(watch()).stdout, /EVENT:stall/);
+    const edgeNow = Date.now();
+    silence(481, edgeNow);
+    for (const stamp of [new Date(edgeNow - 120_500).toISOString(), new Date(edgeNow + 30_000).toISOString(), 'invalid']) {
+      registry({ gates: undefined, last_wait: { consumedAt: stamp } }); assert.match(pass(watch([], edgeNow)).stdout, /EVENT:stall/);
     }
-    registry({ gates: undefined, handshake: 'resume', last_wait: { consumedAt: new Date().toISOString() } }); assert.match(pass(watch()).stdout, /EVENT:stall/);
-    registry({ gates: undefined, last_wait: { consumedAt: new Date().toISOString() } });
-    fs.unlinkSync(applied); assert.match(pass(watch()).stdout, /EVENT:stall/, 'no tombstone, no continuation');
+    registry({ gates: undefined, handshake: 'resume', last_wait: { consumedAt: new Date(edgeNow).toISOString() } }); assert.match(pass(watch([], edgeNow)).stdout, /EVENT:stall/);
+    registry({ gates: undefined, last_wait: { consumedAt: new Date(edgeNow).toISOString() } });
+    fs.unlinkSync(applied); assert.match(pass(watch([], edgeNow)).stdout, /EVENT:stall/, 'no tombstone, no continuation');
     write(applied, ack);
     fs.appendFileSync(log, JSON.stringify(events[3]) + '\n');
     assert.doesNotMatch(pass(watch()).stdout, /EVENT:(stall|dead)/, 'completed command makes the log live');

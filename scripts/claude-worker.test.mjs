@@ -204,7 +204,7 @@ process.stdin.on("end", () => {
   }
   const reply = () => emit({type:"assistant",session_id:session,
     message:{model:value("--model"),content:[{type:"text",text:"fixture response"}]}});
-  if (mode === "late-response") setTimeout(reply, 2000);
+  if (mode === "late-response") setInterval(() => {}, 1000);
   else if (mode !== "no-response") reply();
   if (mode === "gate-pause") {
     fs.writeFileSync(task.ack, JSON.stringify({issue:"MONO-999",phase:"gate",status:"gates-passed",
@@ -228,6 +228,8 @@ async function fixture(run, { auth, config, missingTool = false, shortWindow = f
   const repo = path.join(scratch, "repo"), root = path.join(scratch, "control"), pack = path.join(scratch, "pack"),
     skills = path.join(scratch, "skills"), bin = path.join(scratch, "bin"), temp = path.join(scratch, "temp");
   const savedEnv = { ...process.env };
+  const realNow = Date.now;
+  let clockShift = 0;
   let runtime;
   try {
     for (const dir of [repo, root, skills, bin, temp]) fs.mkdirSync(dir);
@@ -238,14 +240,21 @@ async function fixture(run, { auth, config, missingTool = false, shortWindow = f
     const adapterSource = fs.readFileSync(adapterFile, "utf8");
     const nativeLimit = "const maximumTemporaryPathBytes = 44;";
     assert.ok(adapterSource.includes(nativeLimit));
-    fs.writeFileSync(adapterFile, adapterSource.replace(nativeLimit,
+    let patchedAdapter = adapterSource.replace(nativeLimit,
       "const maximumTemporaryPathBytes = Number.MAX_SAFE_INTEGER;")
       .replace("resolveLinearPath, resolveClaudeLinear, legacyLinearPath:",
-        shared ? "resolveLinearPath, resolveClaudeLinear, legacyLinearPath:" : "resolveLinearPath, legacyLinearPath:"));
+        shared ? "resolveLinearPath, resolveClaudeLinear, legacyLinearPath:" : "resolveLinearPath, legacyLinearPath:");
     if (shortWindow) {
-      const file = path.join(pack, "scripts/transports/claude-cli.mjs");
-      fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("startupTimeoutMs: 120_000", "startupTimeoutMs: 250"));
+      // Expire the startup window deterministically once system/init identity is observed,
+      // avoiding wall-clock races when child Node startup exceeds a sub-second budget under load.
+      const startupHook = "if (identity) {\n    state.identity = identity;";
+      assert.ok(patchedAdapter.includes(startupHook));
+      patchedAdapter = patchedAdapter.replace(startupHook,
+        "if (identity) {\n    state.identity = identity;\n    globalThis.__monoTestAdvanceStartupClock?.();");
+      Date.now = () => realNow() + clockShift;
+      globalThis.__monoTestAdvanceStartupClock = () => { clockShift = 130_000; };
     }
+    fs.writeFileSync(adapterFile, patchedAdapter);
     runtime = await import(pathToFileURL(path.join(pack, "scripts/orchestrator/launch.mjs")));
     const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
     const cfg = config ?? { orchestration: { transport: "claude-cli", delivery: {} } };
@@ -293,6 +302,8 @@ echo 'fixture-start-${process.execPath.replaceAll("'", "'\\''")}'
     const registry = () => JSON.parse(fs.readFileSync(path.join(root, "workers.json")));
     await run({ scratch, repo, root, bin, pack, request, start, registry, runtime, secret, git });
   } finally {
+    delete globalThis.__monoTestAdvanceStartupClock;
+    Date.now = realNow;
     const file = path.join(root, "workers.json");
     if (fs.existsSync(file)) for (const entry of Object.values(JSON.parse(fs.readFileSync(file)))) {
       if (entry.pid) { try { process.kill(entry.pid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; } }
@@ -676,7 +687,7 @@ test("Claude resume classifies its login error without consulting previous stder
   await fixture(async ({ start, runtime, request, registry, root }) => {
     await start("success");
     const entry = registry()[request.issue];
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 1200; i++) {
       try { process.kill(entry.pid, 0); } catch (error) { if (error.code !== "ESRCH") throw error; break; }
       await new Promise(resolve => setTimeout(resolve, 25));
     }

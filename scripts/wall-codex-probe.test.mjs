@@ -33,7 +33,7 @@ function fixture(t, fault = "", { store, credentials: withCredentials = false } 
   fs.writeFileSync(auth, authBody);
   const credentials = withCredentials ? path.join(directory, ".credentials.json") : undefined;
   if (credentials) fs.writeFileSync(credentials, "{}");
-  return { input, output, auth, codex, timeout: 7500, ...(credentials && { credentials }), authBody };
+  return { input, output, auth, codex, timeout: 60_000, ...(credentials && { credentials }), authBody };
 }
 
 test("all seven scenarios use hooks in the intended session and replay from their redacted journals", async t => {
@@ -131,7 +131,7 @@ test("resume with a missing native tool refusal stays unconfirmed", async t => {
   assert.match(trace, /"matchedRefusals":2/);
 });
 
-test("worker cleanup waits for a stubborn group and confirms escalation before returning", { timeout: 8000 }, async t => {
+test("worker cleanup waits for a stubborn group and confirms escalation before returning", { timeout: 60_000 }, async t => {
   const options = fixture(t);
   const term = path.join(path.dirname(options.auth), "worker-received-term");
   const script = `

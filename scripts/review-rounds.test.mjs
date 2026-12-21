@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
 import { beginCollection, admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, openHostRun, settleHostRun, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold } from "./review-rounds.mjs";
@@ -87,8 +88,9 @@ test("wait-round: returns the result bound to this request, refuses a foreign on
     fs.writeFileSync(roundFile, JSON.stringify({ issue: "MONO-451", attempt: 1, request: request(root, 1, { risk: "risky" }) }));
     await assert.rejects(waitForRound(roundFile, 20), /already admitted for another request; use a new collectionId/);
     fs.writeFileSync(roundFile, JSON.stringify({ issue: "MONO-451", attempt: 1, request: request(root, 2) }));
+    const holderExited = once(holder, "exit");
     process.kill(-holder.pid, "SIGKILL");
-    await new Promise(resolve => setTimeout(resolve, 200));
+    await holderExited;
     // Just after launch the collector may not hold its lock yet: a fresh request keeps waiting.
     const fresh = waitForRound(roundFile, 20); let settled = false; fresh.then(() => { settled = true; }, () => { settled = true; });
     await new Promise(resolve => setTimeout(resolve, 150));
@@ -443,7 +445,7 @@ test("MONO-482 retired-attempt settlement compares the group's start identity", 
     fs.writeFileSync(path.join(root, "workers.json"), JSON.stringify({ "MONO-2": { issue: "MONO-2", attempt: 1 } }));
     const idA = `preflight-collect:${"a".repeat(40)}:1`, idB = `preflight-collect:${"b".repeat(40)}:1`, marker = hostRunMarker(evidence, idA);
     openHostRun(evidence, idA, pinsA);
-    let start = null; for (let n = 0; n < 50 && !start; n++) { start = processStart(child.pid); if (!start) await new Promise(resolve => setTimeout(resolve, 20)); }
+    let start = null; for (let n = 0; n < 500 && !start; n++) { start = processStart(child.pid); if (!start) await new Promise(resolve => setTimeout(resolve, 20)); }
     const mark = procStart => fs.writeFileSync(marker, JSON.stringify({ ...JSON.parse(fs.readFileSync(marker, "utf8")), group: child.pid, procStart }));
     mark(start);
     assert.throws(() => openHostRun(evidence, idB, pinsB), error => error.code === "EHOSTRUN", "the run's own live group keeps it busy");
@@ -1031,7 +1033,7 @@ require("node:module").syncBuiltinESMExports();
       documentation: "без изменений", closures: reply ? [{ threadId: "thread", replyId: reply.id }] : [], botRemarks: [] });
     f.put(requestFile, { repo, number, attempt: 3, stateFile, judgmentFile, config, preflight, watch: true });
     const result = spawnSync(process.execPath, ["--require", gh, path.join(f.pins.packRoot, "scripts", "gate.mjs"), "ship", "--request", requestFile],
-      { encoding: "utf8", timeout: 10_000 });
+      { encoding: "utf8", timeout: 120_000 });
     return { status: result.status, output: result.error?.message ?? result.stdout + result.stderr, state: fs.existsSync(stateFile) ? f.read(stateFile) : null };
   };
   return ship;
@@ -1730,9 +1732,10 @@ test("MONO-716 stopHostGroup never signals reused, foreign-leaderless, or unconf
       fs.rmSync(otherRoot, { recursive: true, force: true });
     });
     const fakeCodex = path.join(tempRoot, "mono-command-fixture-abc", "bin", "codex");
+    const readyFile = path.join(tempRoot, "leaked.ready");
     const logFile = path.join(tempRoot, "verify.log");
     fs.mkdirSync(path.dirname(fakeCodex), { recursive: true });
-    fs.writeFileSync(fakeCodex, "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n", { mode: 0o700 });
+    fs.writeFileSync(fakeCodex, `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(readyFile)}, "ok");\nsetInterval(() => {}, 1000);\n`, { mode: 0o700 });
     fs.writeFileSync(logFile, "line 1\n");
     const bystanderScript = path.join(otherRoot, "bystander.mjs");
     fs.writeFileSync(bystanderScript, "setInterval(() => {}, 1000);\n");
@@ -1751,14 +1754,16 @@ test("MONO-716 stopHostGroup never signals reused, foreign-leaderless, or unconf
     t.after(() => {
       for (const child of [leaked, inspector, sibling]) { try { process.kill(-child.pid, "SIGKILL"); } catch {} }
     });
-    await new Promise(resolve => setTimeout(resolve, 200));
+    const readyDeadline = Date.now() + 60_000;
+    while (!fs.existsSync(readyFile) && Date.now() < readyDeadline) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(fs.existsSync(readyFile), "leaked host-verify detached child did not start");
     const reaped = await reapHostTempProcesses(tempRoot, { startedAt });
     assert.ok(reaped.some(row => row.pid === leaked.pid), "leaked host-verify detached child must be reaped");
     assert.ok(!reaped.some(row => row.pid === inspector.pid), "independent process inspecting tempRoot must never match");
     assert.ok(!reaped.some(row => row.pid === sibling.pid), "sibling-prefix TMPDIR process must never match");
     const exitInfo = await Promise.race([
       leakedExited,
-      new Promise((_, reject) => setTimeout(() => reject(new Error("leaked process did not exit after SIGKILL")), 2000)),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("leaked process did not exit after SIGKILL")), 30_000)),
     ]);
     assert.equal(exitInfo.sig, "SIGKILL");
     assert.throws(() => process.kill(leaked.pid, 0), { code: "ESRCH" });

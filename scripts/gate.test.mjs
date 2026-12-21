@@ -2472,12 +2472,22 @@ test("Mono review accepts only the validate workflow for this head and unchanged
     fs.writeFileSync(path.join(repo, name), "trusted");
   }
   const abort = new AbortController();
-  const started = Date.now();
-  setTimeout(() => abort.abort(), 30);
-  const aborted = await reviewCI(pins, repo, tip, base, { platform: "darwin", signal: abort.signal,
-    read: () => ({ workflow_runs: [{ ...run, status: "in_progress" }] }) });
-  assert.equal(aborted, null);
-  assert.ok(Date.now() - started < 2000, "abort stops CI polling without waiting for the 15s sleep");
+  let polls = 0, settled = false;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    setTimeout(() => abort.abort(), 30);
+    const pending = reviewCI(pins, repo, tip, base, { platform: "darwin", signal: abort.signal,
+      read: () => { polls++; return { workflow_runs: [{ ...run, status: "in_progress" }] }; } });
+    pending.then(() => { settled = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(30);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settled, true, "abort stops CI polling without waiting for the 15s sleep");
+    assert.equal(await pending, null);
+    assert.equal(polls, 1);
+  } finally {
+    t.mock.timers.reset();
+  }
 
   // Regression: gh exiting 0 with non-JSON (HTML proxy/gateway page) must reject inside the promise and return null.
   const htmlBin = path.join(repo, ".tmp-html-gh");
