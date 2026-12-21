@@ -389,12 +389,14 @@ function removeOwned(record, file) {
   syncDir(path.dirname(file));
 }
 
-function validSavedAgents(home, dir) {
+function validSavedAgents(home, dir, identity) {
   if (typeof dir !== 'string' || path.basename(dir) !== 'agents') return false;
   const owner = path.dirname(dir);
   if (path.join(owner, 'agents') !== dir || !profileName(home, owner)) return false;
   const info = stat(dir);
-  return !info || (info.isDirectory() && fs.realpathSync(dir) === dir);
+  if (!info?.isDirectory() || fs.realpathSync(dir) !== dir) return false;
+  if (!Array.isArray(identity) || identity.length !== 2) return false;
+  return canonical([info.dev, info.ino]) === canonical(identity);
 }
 
 function savedAgents(location, journal, profile) {
@@ -404,7 +406,7 @@ function savedAgents(location, journal, profile) {
     if (rows.length !== 1) return null;
     const [row] = rows;
     if (row.dir !== undefined && row.dir !== profileDir(location.home, profile)) return null;
-    return validSavedAgents(location.home, row.agents) ? row.agents : null;
+    return validSavedAgents(location.home, row.agents, row.identity) ? row.agents : null;
   }
   return location.profiles?.find(p => p.name === profile)?.agents ?? agentsDir(profileDir(location.home, profile));
 }
@@ -470,7 +472,7 @@ export function publishProbe(location, bundles, target) {
   requireState(prior === null && contents(location.file) === null, 'сначала завершите прежнюю пробу командой cleanup');
   const agents = location.profiles ?? [...new Map(bundles.map(ctx => [
     ctx.bundle.profile,
-    ctx.pinned ?? { name: ctx.bundle.profile, dir: ctx.configDir, agents: ctx.agents },
+    ctx.pinned ?? { name: ctx.bundle.profile, dir: ctx.configDir, agents: ctx.agents, identity: agentIdentity(ctx.agents) },
   ])).values()];
   const journal = { target, previous: null, agents, created: [] };
   const persist = () => atomicJson(file, journal);

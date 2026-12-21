@@ -4270,4 +4270,32 @@ test('MONO-905: probe cleanup removes files from original physical agents dir af
   assert.ok(Array.isArray(workEntry?.identity) && workEntry.identity.length === 2, 'newly created agents dir identity is persisted');
   publishProbe(location);
   assert.deepEqual(fs.readdirSync(path.join(workDir, 'agents')), []);
+
+  // Case 6 (round-1 regression): if the physical agents directory itself is moved away
+  // (e.g. rm ~/.claude-work/agents && mv ~/.claude-other/agents ~/.claude-work/agents),
+  // cleanup must refuse and preserve probe.json instead of silently leaving probe roles behind.
+  fs.rmSync(path.join(workDir, 'agents'), { recursive: true });
+  fs.symlinkSync(otherAgents, path.join(workDir, 'agents'));
+  prepareProbe();
+  assert.ok(fs.readdirSync(otherAgents).length >= 34);
+  fs.unlinkSync(path.join(workDir, 'agents'));
+  fs.renameSync(otherAgents, path.join(workDir, 'agents'));
+  assert.throws(() => publishProbe(location), /неизвестный файл/, 'missing moved physical agents dir must fail cleanup');
+  assert.ok(fs.existsSync(journalFile), 'probe.json must stay preserved for recovery');
+  assert.ok(fs.existsSync(location.file), 'ready.json must stay preserved on refusal');
+  assert.ok(fs.readdirSync(path.join(workDir, 'agents')).length >= 34);
+
+  // Even recreating a new empty dir at the old path must fail because [dev, ino] identity changed.
+  fs.mkdirSync(otherAgents);
+  assert.throws(() => publishProbe(location), /неизвестный файл/, 'recreated dir with different inode must fail cleanup');
+  assert.ok(fs.existsSync(journalFile));
+  fs.rmdirSync(otherAgents);
+
+  // Moving the original physical directory back restores [dev, ino] and allows full cleanup.
+  fs.renameSync(path.join(workDir, 'agents'), otherAgents);
+  publishProbe(location);
+  assert.equal(fs.existsSync(journalFile), false);
+  assert.equal(fs.existsSync(location.file), false);
+  assert.deepEqual(fs.readdirSync(otherAgents), []);
+  assert.deepEqual(fs.readdirSync(claudeAgents), ['custom-user-role.md']);
 });
