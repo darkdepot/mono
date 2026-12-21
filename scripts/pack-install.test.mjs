@@ -59,54 +59,71 @@ function pathWithoutAgy(bin) {
   }
   return [bin, ...kept].join(path.delimiter);
 }
+// Prevent Git 2.54+ commits from spawning detached `git maintenance run --auto`
+// repacks that delete `.git/objects/??` dirs or leave `tmp_pack_*` files while
+// `getRepoTemplate` and `git clone --local` are running.
+const NO_AUTO_MAINT = ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0'];
+const NO_AUTO_MAINT_ENV = {
+  GIT_CONFIG_COUNT: '2',
+  GIT_CONFIG_KEY_0: 'maintenance.auto',
+  GIT_CONFIG_VALUE_0: 'false',
+  GIT_CONFIG_KEY_1: 'gc.auto',
+  GIT_CONFIG_VALUE_1: '0',
+};
+
 function getRepoTemplate({ qaPublication = false, tagInstaller = false, workbench = false }, env) {
   const key = `${Number(qaPublication)}-${Number(tagInstaller)}-${Number(workbench)}`;
   if (repoTemplates.has(key)) return repoTemplates.get(key);
-  const base = path.join(templateRoot, key);
+  const base = fs.mkdtempSync(path.join(templateRoot, `${key}-`));
   const repo = path.join(base, 'repo');
-  fs.mkdirSync(repo, { recursive: true });
-  const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-  git('init', '-q');
-  fs.mkdirSync(path.join(repo, 'skills/ship'), { recursive: true });
-  fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
-  fs.writeFileSync(path.join(repo, 'scripts/watch-workers.mjs'), `import fs from 'node:fs'; import path from 'node:path'; import {execFileSync} from 'node:child_process';
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync('git', [...NO_AUTO_MAINT, ...args], { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    git('init', '-q');
+    fs.mkdirSync(path.join(repo, 'skills/ship'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'scripts/watch-workers.mjs'), `import fs from 'node:fs'; import path from 'node:path'; import {execFileSync} from 'node:child_process';
 const root=process.argv[process.argv.indexOf('--root')+1],startedAt=new Date().toISOString(),version=fs.readFileSync(new URL('../VERSION',import.meta.url),'utf8').trim();
 const pulse=()=>{const f=path.join(root,'watcher.json'),tmpFile=f+'.'+process.pid+'.tmp';fs.writeFileSync(tmpFile,JSON.stringify({pid:process.pid,procStart:execFileSync('ps',['-p',String(process.pid),'-o','lstart='],{encoding:'utf8'}).trim(),packVersion:version,startedAt,beatAt:new Date().toISOString(),intervalSec:1}));fs.renameSync(tmpFile,f);};pulse();setInterval(pulse,1000);
 `);
-  fs.writeFileSync(path.join(repo, 'skills/ship/SKILL.md'), '# Ship\n');
-  fs.writeFileSync(path.join(repo, 'executable'), '#!/bin/sh\n'); fs.chmodSync(path.join(repo, 'executable'), 0o755);
-  fs.symlinkSync('VERSION', path.join(repo, 'version-link'));
-  const releases = {};
-  const snapshot = (version, suffix = '') => {
-    fs.writeFileSync(path.join(repo, 'VERSION'), `${version}\n`);
-    git('add', '.'); git('commit', '-qm', version); git('tag', `v${version}`);
-    const folder = path.join(base, version + suffix); fs.mkdirSync(folder);
-    const archive = path.join(base, `v${version}${suffix}.tar`);
-    git('archive', '--output', archive, `v${version}`);
-    try { execFileSync('tar', ['-xf', archive, '-C', folder], { env }); }
-    finally { fs.rmSync(archive, { force: true }); }
-    releases[`v${version}`] = { folder, version, sha: git('rev-parse', 'HEAD') };
-  };
-  snapshot('1.0.0');
-  if (tagInstaller) {
-    fs.cpSync(new URL('./', import.meta.url), path.join(repo, 'scripts'), { recursive: true, verbatimSymlinks: true,
-      filter: source => !source.split(path.sep).some(part => ['fixtures', 'test-fixtures'].includes(part)) && !source.endsWith('.test.mjs') });
-    fs.mkdirSync(path.join(repo, 'references'));
-    fs.copyFileSync(new URL('../references/qa-recipes.md', import.meta.url), path.join(repo, 'references/qa-recipes.md'));
-  } else if (qaPublication) {
-    fs.writeFileSync(path.join(repo, 'scripts/qa-publication.mjs'), '// Release marker\n');
-  }
-  snapshot('1.1.0');
-  if (workbench) {
-    for (const name of ['templates', 'agents']) {
-      fs.cpSync(new URL('../' + name, import.meta.url), path.join(repo, name), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'skills/ship/SKILL.md'), '# Ship\n');
+    fs.writeFileSync(path.join(repo, 'executable'), '#!/bin/sh\n'); fs.chmodSync(path.join(repo, 'executable'), 0o755);
+    fs.symlinkSync('VERSION', path.join(repo, 'version-link'));
+    const releases = {};
+    const snapshot = (version, suffix = '') => {
+      fs.writeFileSync(path.join(repo, 'VERSION'), `${version}\n`);
+      git('add', '.'); git('commit', '-qm', version); git('tag', `v${version}`);
+      const folder = path.join(base, version + suffix); fs.mkdirSync(folder);
+      const archive = path.join(base, `v${version}${suffix}.tar`);
+      git('archive', '--output', archive, `v${version}`);
+      try { execFileSync('tar', ['-xf', archive, '-C', folder], { env }); }
+      finally { fs.rmSync(archive, { force: true }); }
+      releases[`v${version}`] = { folder, version, sha: git('rev-parse', 'HEAD') };
+    };
+    snapshot('1.0.0');
+    if (tagInstaller) {
+      fs.cpSync(new URL('./', import.meta.url), path.join(repo, 'scripts'), { recursive: true, verbatimSymlinks: true,
+        filter: source => !source.split(path.sep).some(part => ['fixtures', 'test-fixtures'].includes(part)) && !source.endsWith('.test.mjs') });
+      fs.mkdirSync(path.join(repo, 'references'));
+      fs.copyFileSync(new URL('../references/qa-recipes.md', import.meta.url), path.join(repo, 'references/qa-recipes.md'));
+    } else if (qaPublication) {
+      fs.writeFileSync(path.join(repo, 'scripts/qa-publication.mjs'), '// Release marker\n');
     }
-    snapshot('1.2.0', '-extra');
+    snapshot('1.1.0');
+    if (workbench) {
+      for (const name of ['templates', 'agents']) {
+        fs.cpSync(new URL('../' + name, import.meta.url), path.join(repo, name), { recursive: true });
+      }
+      snapshot('1.2.0', '-extra');
+    }
+    git('repack', '-adq');
+    const entry = { repo, releases };
+    repoTemplates.set(key, entry);
+    return entry;
+  } catch (error) {
+    try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* preserve original error */ }
+    throw error;
   }
-  git('repack', '-adq');
-  const entry = { repo, releases };
-  repoTemplates.set(key, entry);
-  return entry;
 }
 function fixture(t, { qaPublication = false, tagInstaller = false, workbench = false } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pack-install-'));
@@ -121,11 +138,11 @@ function fixture(t, { qaPublication = false, tagInstaller = false, workbench = f
   const home = path.join(tmp, 'home'), repo = path.join(tmp, 'repo'), root = path.join(tmp, 'products/mono'), bin = path.join(tmp, 'bin');
   for (const dir of [home, root, bin]) fs.mkdirSync(dir, { recursive: true });
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  const env = { ...clean, ...fixtureGitEnv, HOME: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: path.join(home, '.codex'), PATH: pathWithoutAgy(bin),
+  const env = { ...clean, ...fixtureGitEnv, ...NO_AUTO_MAINT_ENV, HOME: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: path.join(home, '.codex'), PATH: pathWithoutAgy(bin),
     PACK_FIXTURE: tmp, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
   const tpl = getRepoTemplate({ qaPublication, tagInstaller, workbench }, env);
-  execFileSync('git', ['clone', '--local', '-q', tpl.repo, repo], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  execFileSync('git', [...NO_AUTO_MAINT, 'clone', '--local', '--no-hardlinks', '-q', tpl.repo, repo], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const git = (...args) => execFileSync('git', [...NO_AUTO_MAINT, ...args], { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git('remote', 'remove', 'origin');
   const releases = { ...tpl.releases };
   atomicJson(path.join(tmp, 'releases.json'), releases);
@@ -204,6 +221,29 @@ test('pack ps fixture distinguishes live and missing processes and returns the p
   assert.equal(ps('-ww', '-axo', 'pid=,ppid=,pgid=,stat=,uid=,lstart=').stdout.trim(),
     `${process.pid} 1 ${process.pid} S ${process.getuid()} ${stamp}`);
   assert.equal(ps('-axo', 'pid=,lstart=').stdout.trim(), `${process.pid} ${stamp}`);
+});
+
+test('pack repo template disables background maintenance, clones without hardlinks, and cleans up partial builds on failure', t => {
+  const f = fixture(t, { tagInstaller: true, workbench: true });
+  const tplPackDir = path.join(repoTemplates.get('0-1-1').repo, '.git/objects/pack');
+  const clonePackDir = path.join(f.repo, '.git/objects/pack');
+  const tplEntries = fs.readdirSync(tplPackDir);
+  assert.ok(tplEntries.some(name => name.endsWith('.pack')), `expected repacked template packfile, got ${tplEntries.join(', ')}`);
+  assert.deepEqual(tplEntries.filter(name => name.includes('tmp_pack') || name.startsWith('.tmp-')), []);
+  const tplPacks = new Map(tplEntries.filter(name => name.endsWith('.pack')).map(name => [name, fs.statSync(path.join(tplPackDir, name)).ino]));
+  const clonePacks = fs.readdirSync(clonePackDir).filter(entry => entry.endsWith('.pack'));
+  assert.deepEqual(clonePacks.sort(), [...tplPacks.keys()].sort());
+  for (const name of clonePacks) {
+    const st = fs.statSync(path.join(clonePackDir, name));
+    assert.equal(st.nlink, 1, `cloned pack ${name} must not share hardlinks with template`);
+    assert.notEqual(st.ino, tplPacks.get(name), `cloned pack ${name} must have its own inode`);
+  }
+  // A failure after creating version-link must remove the partial staging dir so retries do not cascade with EEXIST.
+  assert.throws(() => getRepoTemplate({ qaPublication: true }, { ...f.env, GIT_INDEX_FILE: path.join(f.tmp, 'missing/index') }));
+  assert.equal(repoTemplates.has('1-0-0'), false);
+  assert.deepEqual(fs.readdirSync(templateRoot).filter(name => name.startsWith('1-0-0-')), []);
+  const recovered = fixture(t, { qaPublication: true });
+  assert.ok(fs.existsSync(path.join(recovered.repo, 'scripts/qa-publication.mjs')));
 });
 
 test('processTable reports the current process uid and start identity', t => {
@@ -1299,7 +1339,7 @@ test('review regression: clean added place resumes before its directory exists b
 });
 
 function addRelease(f, version) {
-  const git = (...args) => execFileSync('git', ['-C', f.repo, ...args], { env: f.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const git = (...args) => execFileSync('git', [...NO_AUTO_MAINT, '-C', f.repo, ...args], { env: f.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   fs.writeFileSync(path.join(f.repo, 'VERSION'), version + '\n'); git('add', '.'); git('commit', '-qm', version); git('tag', '-f', 'v' + version);
   const folder = path.join(f.tmp, version + '-extra'); fs.mkdirSync(folder);
   const archive = path.join(f.tmp, `v${version}-extra.tar`);
