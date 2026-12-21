@@ -4054,3 +4054,72 @@ test('MONO-792: a deleted dangerous bot reply survives in full and stays open af
   assert.deepEqual(f.open(null), [id]);
   await assert.rejects(publishLateReply(binding, { id, kind: 'fixed', head: F, reason: 'Правка.' }, { load, json, post }), /fix requires green Ship/);
 });
+
+test('MONO-792: classified dangerous late bot remarks preserve sealed onHead over later collector observation and keep full >4000 P2 text through fixed/Deploy', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-792-classified-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const binding = { root, issue: 'MONO-792', attempt: 1, pr: 437, repo: 'darkdepot/mono' };
+
+  // 1. Late P1 Greptile issue comment registered dangerous on H, fixed & verified on F;
+  //    collector first observes the comment on F (observedHeads=[F]), must NOT overwrite sealed onHead=H.
+  {
+    const p1 = { node_id: 'IC_p1_late', user: { login: 'greptile-apps[bot]', type: 'Bot' },
+      body: 'P1\nData loss on late path', created_at: isoLate(1500), updated_at: isoLate(1500) };
+    const f = lateFixture();
+    f.data.reviewComments = [];
+    f.data.issueComments = [p1];
+    f.data.snapshot.botComments = [{ id: p1.node_id, body: p1.body, user: p1.user, createdAt: p1.created_at, updatedAt: p1.updated_at }];
+    let currentReceipt = null;
+    const load = () => ({ ...f, grants: [path.join(root, 'reports')], receipt: currentReceipt });
+    const json = (...args) => args[1] === 'user' ? lateOwner.user : [f.data.issueComments];
+    const post = (...args) => f.data.issueComments.push({ node_id: 'posted-p1-' + f.data.issueComments.length, user: lateOwner.user,
+      body: args.at(-1).slice('body='.length), created_at: isoLate(2000 + f.data.issueComments.length * 100) });
+    const dangerReply = await publishLateReply(binding, { id: p1.node_id, kind: 'dangerous', reason: 'Опасно.' }, { load, json, post });
+    assert.equal(dangerReply.onHead, H);
+    f.journal.push(dangerReply);
+
+    // Move PR to F and simulate collector observing IC_p1_late for the FIRST time on F.
+    f.data.snapshot.head = F;
+    f.data.snapshot.botComments[0].head = F;
+    f.data.snapshot.botComments[0].observedHeads = [F];
+    f.publications.push(latePublication(F, 3000));
+    const [remark] = collectRemarks({ ...f.data, late: f }).map(requestRemark);
+    assert.equal(remark.head, H, 'sealed classified.onHead must win over later first collector observation on F');
+    const [{ key }] = prRemarkFindings([remark]);
+    currentReceipt = { head: F, recordedAt: isoLate(2500), prRemarks: [remark], review: { round: 2, outcome: 'clean',
+      taskChanges: [{ text: `Исправить замечание ${p1.node_id}.` }],
+      record: { rounds: [{ head: F, number: 2, findingKeys: [key] }],
+        findings: [{ key, status: 'closed', unchecked: false, firstSeenHead: H, lastCheckedHead: F }] } } };
+    const fixReply = await publishLateReply(binding, { id: p1.node_id, kind: 'fixed', head: F, reason: 'Исправлено.' }, { load, json, post });
+    f.journal.push(fixReply);
+    assert.deepEqual(f.open(currentReceipt), [], 'Deploy must see the classified late P1 remark as closed on F');
+  }
+
+  // 2. Live P2 bot comment > 4000 chars marked dangerous keeps full unclipped text in verifiesLateFix (fixed + Deploy).
+  {
+    const binding2 = { root, issue: 'MONO-793', attempt: 1, pr: 438, repo: 'darkdepot/mono' };
+    const longP2 = 'P2\n' + 'z'.repeat(5010) + ' subtle data risk';
+    const p2Comment = { ...pr437, node_id: 'RC_long_p2', body: longP2 };
+    const f = lateFixture(p2Comment);
+    let currentReceipt = null;
+    const load = () => ({ ...f, grants: [path.join(root, 'reports')], receipt: currentReceipt });
+    const json = (...args) => args[1] === 'user' ? lateOwner.user : [f.data.issueComments];
+    const post = (...args) => f.data.issueComments.push({ node_id: 'posted-p2-' + f.data.issueComments.length, user: lateOwner.user,
+      body: args.at(-1).slice('body='.length), created_at: isoLate(2000 + f.data.issueComments.length * 100) });
+    const dangerReply = await publishLateReply(binding2, { id: p2Comment.node_id, kind: 'dangerous', reason: 'Реальный риск данных.' }, { load, json, post });
+    f.journal.push(dangerReply);
+    f.data.snapshot.head = F;
+    f.publications.push(latePublication(F, 3000));
+    const [remark] = collectRemarks({ ...f.data, late: f }).map(requestRemark);
+    assert.equal(remark.body, longP2, 'checker receives full unclipped >4000 P2 text once classified dangerous');
+    assert.equal(remark.urgent, true);
+    const [{ key }] = prRemarkFindings([remark]);
+    currentReceipt = { head: F, recordedAt: isoLate(2500), prRemarks: [remark], review: { round: 2, outcome: 'clean',
+      taskChanges: [{ text: `Исправить замечание ${p2Comment.node_id}.` }],
+      record: { rounds: [{ head: F, number: 2, findingKeys: [key] }],
+        findings: [{ key, status: 'closed', unchecked: false, firstSeenHead: H, lastCheckedHead: F }] } } };
+    const fixReply = await publishLateReply(binding2, { id: p2Comment.node_id, kind: 'fixed', head: F, reason: 'Исправлено.' }, { load, json, post });
+    f.journal.push(fixReply);
+    assert.deepEqual(f.open(currentReceipt), [], 'Deploy must close live >4000 P2 dangerous remark after verified fix');
+  }
+});
