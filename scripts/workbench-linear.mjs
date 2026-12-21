@@ -185,7 +185,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     if (uuid(data.uuid)) otherIssues.add(data.uuid);
   }
   function foreignDocument(a, data) {
-    rejectedDocuments.add(a.id);
+    if (nonempty(a.id)) rejectedDocuments.add(a.id);
     for (const id of [data.id, a.id, documentIds.get(a.id)]) if (uuid(id)) {
       documents.delete(id);
       revoke('documentId', id);
@@ -520,11 +520,15 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         rejectedProjects.add(a.query);
         need(a.query !== project && a.query !== key, 'отказ повторного чтения проекта');
       }
+      if (op === 'save_project' && nonempty(a.id)) {
+        rejectedProjects.add(a.id);
+        need(a.id !== project && (!key || a.id !== key), 'отказ сохранения проекта');
+      }
       if (op === 'get_issue' || op === 'save_issue') {
         foreignIssue(a, {});
         need(!target.issueId || ![target.issueId, target.issue].includes(a.id), 'отказ чтения задачи');
       }
-      if (op === 'get_document') foreignDocument(a, {});
+      if (op === 'get_document' || (op === 'save_document' && nonempty(a.id))) foreignDocument(a, {});
       return;
     }
     if (op === 'get_team') {
@@ -537,6 +541,19 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       } else {
         if (current) for (const ref of [data.id, a.query]) if (projectKey(ref)) rejectedProjects.add(ref);
         if (data.uuid !== project && uuid(data.uuid) && [data.id, data.uuid].includes(a.query)) otherProjects.add(data.uuid);
+      }
+    } else if (op === 'save_project' && current) {
+      if (project && (a.id === project || (key && (a.id === key || data.id === key)) || data.uuid === project)) {
+        need(uuid(data.uuid) && projectKey(data.id) && local(data.url, 'project'));
+        need(!rejectedProjects.has(data.id) && !rejectedProjects.has(data.uuid), 'противоречие при чтении проекта');
+        need(data.uuid === project && (!key || data.id === key));
+        need(!projectKey(a.id) || a.id === data.id);
+        need(!uuid(a.id) || a.id === data.uuid);
+        if (has(data, 'teams')) need(Array.isArray(data.teams) && data.teams.some(t => t.id === team));
+        else if (has(a, 'setTeams')) need(Array.isArray(a.setTeams) && a.setTeams.includes(team));
+        else if (has(a, 'removeTeams')) need(Array.isArray(a.removeTeams) && !a.removeTeams.length);
+      } else if (project) {
+        for (const ref of [data.id, a.id]) if (projectKey(ref)) rejectedProjects.add(ref);
       }
     } else if (op === 'save_issue' && current) {
       if (data.projectId !== project || !local(data.url, 'issue') ||
@@ -562,6 +579,11 @@ export function linearScope(binding, target, role, launch, publicationBody) {
           (documentIds.has(a.id) && documentIds.get(a.id) !== data.id)) {
         foreignDocument(a, data);
       } else documentIds.set(a.id, data.id);
+    } else if (op === 'save_document' && current) {
+      if (!validDocument(a, data) || (nonempty(a.id) && (rejectedDocuments.has(a.id) ||
+          (documentIds.has(a.id) && documentIds.get(a.id) !== data.id)))) {
+        foreignDocument(a, data);
+      } else if (nonempty(a.id)) documentIds.set(a.id, data.id);
     } else if (qa && current && op === 'list_comments' && [target.issueId, target.issue].includes(a.issueId)) {
       need(Array.isArray(data.comments), 'нет списка комментариев QA');
       observeParentReports(a, data);

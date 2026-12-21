@@ -292,7 +292,7 @@ export function qaHistory(events, launch, target) {
 // apply to that turn. These may revoke, never grant, a child's permission.
 export function parentReads(events, read, instructions) {
   const calls = new Map(), turns = [];
-  const relevant = new Set(['get_team', 'get_project', 'get_issue', 'get_document', 'save_issue', 'list_comments']);
+  const relevant = new Set(['get_team', 'get_project', 'get_issue', 'get_document', 'save_issue', 'save_document', 'save_project', 'list_comments']);
   let started = read === null, observations = [];
   for (const event of events) {
     if (event === instructions[turns.length]) {
