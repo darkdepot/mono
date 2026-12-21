@@ -2807,7 +2807,11 @@ and working `ready.json` before preparing anything.
    }
    ```
 
-3. Keep the terminal open with
+3. Run the supervisor strictly outside Workbench — in an interactive
+   `Terminal.app` window (never inside a Workbench chat or agent shell, as
+   `prepare` refuses `hostKind() === 'workbench'` and the controller needs a
+   live foreground terminal attached outside the Linear Coding Worker process
+   tree). Keep that `Terminal.app` window open with
    `node "$pack/scripts/workbench-transition.mjs" prepare "$input"`.
    Preparation checks the U2 `sysctl` monotonic clock against Node before any
    write, fails closed on any clock failure, checks both file-time refusals

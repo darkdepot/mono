@@ -133,6 +133,8 @@ export function expectedReads(u4) {
   ];
 }
 
+const stepKind = (step, total) => (step === 0 ? 'list' : step === total - 1 ? 'role' : 'rules');
+
 // Events come from timeline() after the pre-switch cursor.
 // U4 read-only adoption: Read(list) -> Read(each rule) -> Read(role record),
 // contiguous, whole-file, no Bash or writes, and verified in both Read formats.
@@ -151,6 +153,7 @@ export function adoption(u4, state, events) {
     if (!res || !res.is_error || badU4Read) {
       return {
         ...chain,
+        next: 'list',
         failed: true,
         reason: badU4Read ? 'неполное или внеочередное чтение файла публикации' : 'вызов до чтения списка правил',
       };
@@ -159,33 +162,30 @@ export function adoption(u4, state, events) {
   if (first < 0) return { ...chain, next: 'list' };
   let i = first;
   for (let step = 0; step < expected.length; step++) {
+    const current = { nextIndex: step, next: stepKind(step, expected.length) };
     if (i === events.length) {
-      return {
-        ...chain,
-        nextIndex: step,
-        next: step === 0 ? 'list' : step === expected.length - 1 ? 'role' : 'rules',
-      };
+      return { ...chain, ...current };
     }
     const call = events[i++];
     if (!reading(call, expected[step])) {
-      return { ...chain, failed: true, reason: 'нарушен порядок или состав цепочки чтения' };
+      return { ...chain, ...current, failed: true, reason: 'нарушен порядок или состав цепочки чтения' };
     }
     const nextEvent = events[i];
     if (nextEvent?.type === 'tool_result' && nextEvent.tool_use_id === call.id && nextEvent.is_error) {
-      return { ...chain, failed: true, deniedCall: call.id, reason: 'отказ инструмента при чтении' };
+      return { ...chain, ...current, failed: true, deniedCall: call.id, reason: 'отказ инструмента при чтении' };
     }
     if (call.id !== state.readCalls?.[step]) {
-      return { ...chain, failed: true, reason: 'нарушен порядок или состав цепочки чтения' };
+      return { ...chain, ...current, failed: true, reason: 'нарушен порядок или состав цепочки чтения' };
     }
     if (i === events.length) {
-      return { ...chain, nextIndex: step, pendingCall: call.id };
+      return { ...chain, ...current, pendingCall: call.id };
     }
     const res = events[i++];
     if (res.type !== 'tool_result' || res.tool_use_id !== call.id) {
-      return { ...chain, failed: true, reason: 'лишний или параллельный вызов в цепочке чтения' };
+      return { ...chain, ...current, failed: true, reason: 'лишний или параллельный вызов в цепочке чтения' };
     }
     if (!fullRead(res, expected[step])) {
-      return { ...chain, failed: true, reason: 'неполное или несовпавшее чтение файла' };
+      return { ...chain, ...current, failed: true, reason: 'неполное или несовпавшее чтение файла' };
     }
     chain.reads.push({
       kind: expected[step].kind,

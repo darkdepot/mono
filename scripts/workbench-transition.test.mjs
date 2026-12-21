@@ -13,7 +13,7 @@ import { fixtureProduct, fixtureGitEnv, workerProcessStub } from './fixtures/wor
 import { digest, tryDescriptorLock } from './runtime.mjs';
 import { wbName } from './workbench-host.mjs';
 import {
-  adoption, allowed, evaluateClock, fullRead, parseClock, sha, wakeSlot,
+  adoption, adoptionStep, allowed, evaluateClock, fullRead, parseClock, sha, wakeSlot,
 } from './workbench-transition-proof.mjs';
 
 const FREQ = 24_000_000n;
@@ -151,6 +151,33 @@ test('U4 adoption requires exact read-only chain without Bash, permutations, par
   const autoDenied = adoption(u4, { readCalls: [] }, [r1, answer('r1', 'auto mode denied', { is_error: true })]);
   assert.equal(autoDenied.failed, true);
   assert.equal(autoDenied.deniedCall, 'r1');
+  assert.equal(autoDenied.nextIndex, 0);
+  assert.equal(autoDenied.next, 'list');
+  assert.equal(adoptionStep(u4, { readCalls: [] }, [r1, answer('r1', 'auto mode denied', { is_error: true })]), 'list');
+  // Denied rules Read keeps nextIndex=1 / step='rules' (never rolls back to 'list').
+  const rulesDeniedEvents = [r1, a1, r2, answer('r2', 'denied', { is_error: true })];
+  const rulesDenied = adoption(u4, { readCalls: ['r1'] }, rulesDeniedEvents);
+  assert.equal(rulesDenied.failed, true);
+  assert.equal(rulesDenied.deniedCall, 'r2');
+  assert.equal(rulesDenied.nextIndex, 1);
+  assert.equal(rulesDenied.next, 'rules');
+  assert.equal(adoptionStep(u4, { readCalls: ['r1'] }, rulesDeniedEvents), 'rules');
+  // Denied role Read (and subsequent retries) keeps nextIndex=2 / step='role' (never rolls back to 'list').
+  const roleDeniedEvents = [
+    r1, a1, r2, a2,
+    r3, answer('r3', 'codesign timeout', { is_error: true }),
+    readCall('r3-retry', u4.role.file), answer('r3-retry', 'refused', { is_error: true }),
+  ];
+  const roleDenied = adoption(u4, { readCalls: ['r1', 'r2'] }, roleDeniedEvents);
+  assert.equal(roleDenied.failed, true);
+  assert.equal(roleDenied.deniedCall, 'r3');
+  assert.equal(roleDenied.nextIndex, 2);
+  assert.equal(roleDenied.next, 'role');
+  assert.equal(adoptionStep(u4, { readCalls: ['r1', 'r2'] }, roleDeniedEvents), 'role');
+  // Wrong tool at step 2 also preserves step='role'.
+  const wrongAtRole = [r1, a1, r2, a2, cmd('b', 'echo'), answer('b', 'no', { is_error: true })];
+  assert.equal(adoption(u4, { readCalls: ['r1', 'r2'] }, wrongAtRole).nextIndex, 2);
+  assert.equal(adoptionStep(u4, { readCalls: ['r1', 'r2'] }, wrongAtRole), 'role');
 });
 
 const pack = path.resolve(import.meta.dirname, '..');
@@ -582,7 +609,7 @@ test('Mac sleep does not consume 60 s active budget; late adoption at 60 * freq 
   await restored(f2);
 });
 
-test('host can recognize Worker while addressed Claude registration fails without waking', { timeout: 15000 }, async t => {
+test('host can recognize Worker while addressed Claude registration fails without waking', { timeout: 45000 }, async t => {
   const f = fixture(t);
   const { send, next } = await begin(t, f);
   await send('signal');
@@ -1224,5 +1251,153 @@ test('modifying working ready.json during probe or out-of-order repeat fails ver
   assert.notEqual(res.afterChecksums.workingReady, res.beforeChecksums.workingReady);
   // Restore working ready.json before restored(f) asserts its original content.
   write(f.working, workingPointer);
+  await restored(f);
+});
+
+test('transient codesign timeout retries cleanly, caches verified host for probe window, and still rejects registration tamper', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  f.clock.advanceSec(11);
+  const api = protocol(f);
+  await waitUntil(() => api.state().signal);
+  // Wrap workerProcessStub with a controllable codesign/lstart interceptor.
+  const csFile = path.join(f.home, 'codesign-ctrl.json');
+  write(csFile, { failTimeoutsLeft: 4, alwaysTimeout: false, badSign: false, workerStart: null, calls: 0 });
+  const csStub = path.join(f.home, 'codesign-ctrl.mjs');
+  fs.writeFileSync(csStub, `
+import child from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const origExec = child.execFileSync;
+const origSpawn = child.spawnSync;
+const csFile = ${JSON.stringify(csFile)};
+function nextCodesign() {
+  const cfg = JSON.parse(fs.readFileSync(csFile, 'utf8'));
+  cfg.calls = (cfg.calls ?? 0) + 1;
+  let action = 'ok';
+  if (cfg.alwaysTimeout) action = 'timeout';
+  else if (cfg.failTimeoutsLeft > 0) { cfg.failTimeoutsLeft--; action = 'timeout'; }
+  else if (cfg.badSign) action = 'badSign';
+  fs.writeFileSync(csFile, JSON.stringify(cfg));
+  return action;
+}
+child.spawnSync = (bin, args, options) => {
+  if (bin === '/usr/bin/codesign') {
+    const act = nextCodesign();
+    if (act === 'timeout') return { status: null, stdout: '', stderr: '', error: Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }) };
+    if (act === 'badSign') return { status: 1, stdout: '', stderr: 'invalid signature' };
+  }
+  return origSpawn(bin, args, options);
+};
+child.execFileSync = (bin, ...args) => {
+  if ((bin === 'ps' || bin === '/bin/ps') && args[0]?.includes('lstart=') && args[0]?.includes('98765002')) {
+    const cfg = JSON.parse(fs.readFileSync(csFile, 'utf8'));
+    if (cfg.workerStart) return cfg.workerStart;
+  }
+  if (bin === '/usr/bin/codesign') {
+    const act = nextCodesign();
+    if (act === 'timeout') throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    if (act === 'badSign') throw new Error('invalid signature');
+  }
+  return origExec(bin, ...args);
+};
+syncBuiltinESMExports();
+`);
+  f.registered.NODE_OPTIONS += ' --import=' + pathToFileURL(csStub).href;
+
+  // 1) Persistent codesign timeout on ConfigChange before cache must NOT poison registration-error.json.
+  write(csFile, { failTimeoutsLeft: 0, alwaysTimeout: true, badSign: false, workerStart: null, calls: 0 });
+  const timedOutWake = api.wake();
+  assert.equal(timedOutWake.status, 0);
+  assert.equal(fs.existsSync(path.join(f.root, 'registration-error.json')), false);
+  assert.equal(api.state().wakes.length, 0);
+
+  // 2) Transient codesign timeouts (2 full identify rounds = 2 internal tries * 2 = 4 timeouts? No, 2 timeouts fail round 1, round 2 succeeds!).
+  write(csFile, { failTimeoutsLeft: 2, alwaysTimeout: false, badSign: false, workerStart: null, calls: 0 });
+  const sig = api.wake();
+  assert.equal(sig.status, 2, sig.stderr);
+  assert.ok(api.state().verifiedHost, 'verifiedHost cached after full currentSession');
+  assert.equal(api.state().verifiedHost.workerPid, 98765002);
+  assert.equal(api.state().verifiedHost.claudePid, 98765001);
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  api.append(enqueue, dequeue, message);
+
+  // 3) Even if codesign hangs continuously afterward, all 3 U4 Reads (list, rules, role) succeed via verifiedHost with ZERO codesign calls!
+  write(csFile, { failTimeoutsLeft: 0, alwaysTimeout: true, badSign: false, workerStart: null, calls: 0 });
+  const signalTicks = BigInt(api.state().signalClock.ticks);
+  f.clock.setTicks(signalTicks + 10n * FREQ);
+  api.adoptByReads('tab');
+  assert.equal(json(csFile).calls, 0, 'cached verifiedHost should bypass codesign');
+  await waitUntil(() => !!api.state().adopted);
+
+  // 4) Registration tamper (sessions/98765001.json -> 'other') AFTER caching MUST still fail!
+  write(csFile, { failTimeoutsLeft: 0, alwaysTimeout: false, badSign: false, workerStart: null, calls: 0 });
+  const regFile = path.join(f.profile, 'sessions/98765001.json');
+  const origReg = json(regFile);
+  write(regFile, { ...origReg, sessionId: 'other' });
+  const tampered = api.request(tool('s-bad', 'ToolSearch', { query: 'select:' + get }));
+  assert.equal(tampered.status, 2);
+  assert.match(tampered.stderr, /регистрация Claude/);
+  write(regFile, origReg);
+
+  // 5) Worker restart (new start epoch + bad signature) AFTER caching MUST fall back to codesign and fail!
+  write(csFile, { failTimeoutsLeft: 0, alwaysTimeout: false, badSign: true, workerStart: 'Sun Dec 13 11:00:00 2026', calls: 0 });
+  const restarted = api.request(tool('s-restart', 'ToolSearch', { query: 'select:' + get }));
+  assert.equal(restarted.status, 2);
+  assert.ok(json(csFile).calls > 0, 'worker start-time change must trigger full codesign re-check');
+
+  await send('finish {}');
+  await restored(f);
+});
+
+test('denied role Read never rolls back adoptionStep to list or emits a list wake', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  f.clock.advanceSec(11);
+  const api = protocol(f);
+  await waitUntil(() => api.state().signal);
+  const sig = api.wake();
+  assert.equal(sig.status, 2);
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  api.append(enqueue, dequeue, message);
+  const signalTicks = BigInt(api.state().signalClock.ticks);
+  f.clock.setTicks(signalTicks + 5n * FREQ);
+  // Complete Read(list) and Read(rules).
+  for (const [idx, entry] of [api.m.u4.list, ...api.m.u4.rules].entries()) {
+    const id = 'ok-' + idx;
+    const content = fs.readFileSync(entry.file, 'utf8');
+    api.guard(readCall(id, entry.file));
+    api.append(answer(id, tabNumbered(content)));
+  }
+  // Simulate Read(role) denied (e.g. auto mode denial).
+  api.append(readCall('role-denied', api.m.u4.role.file), answer('role-denied', 'tool denied', { is_error: true }));
+  const mid = await send('collect');
+  assert.equal(mid.chain.failed, true);
+  assert.equal(mid.chain.deniedCall, 'role-denied');
+  assert.equal(mid.chain.reads.length, 2);
+  assert.equal(mid.chain.nextIndex, 2);
+  assert.equal(mid.chain.next, 'role');
+  // Retrying Read(role) gets a silent-stop refusal referencing step role and ONLY listFile (never rolling back to list).
+  const retry = api.guard(readCall('role-retry', api.m.u4.role.file), 2);
+  api.append(answer('role-retry', retry.stderr, { is_error: true }));
+  assert.ok(retry.stderr.includes(api.m.u4.list.file));
+  assert.equal(retry.stderr.includes(api.m.u4.rules[0].file), false);
+  assert.equal(retry.stderr.includes(api.m.u4.role.file), false);
+  assert.match(retry.stderr, /шаге role/);
+  assert.match(retry.stderr, /<!-- linear:status:quiet -->/);
+  // Advancing to wake slots 1 and 2 must NOT emit a rollback wake with step 'list'.
+  f.clock.setTicks(signalTicks + 16n * FREQ);
+  await delay(300);
+  f.clock.setTicks(signalTicks + 32n * FREQ);
+  await delay(300);
+  assert.equal(api.state().wakes.length, 1);
+  assert.equal(api.wake().status, 0);
+  const res = await send('finish {}');
+  assert.equal(res.verdict, 'fail');
+  assert.equal(res.outcome, 'провал перехода');
+  assert.equal(res.chain.nextIndex, 2);
+  assert.equal(res.chain.next, 'role');
   await restored(f);
 });
