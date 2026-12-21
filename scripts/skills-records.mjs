@@ -69,7 +69,7 @@ function referenceProjects(sources,project,ownWrites=[],seedBoundary=null){
   if(unique.length){
    const target=unique.find(e=>e.own)??unique[0];
    if(target.own){
-    if(uuid===own.uuid&&(!url||(PROJECT_URL.test(url)&&ownUrl(url)))){
+    if(uuid===own.uuid&&text(row.status?.name)&&(!url||(PROJECT_URL.test(url)&&ownUrl(url)))&&(!Object.hasOwn(row,'description')||!elided(row.description))){
      target.uuid=mergedUuid;target.id=mergedId;target.url=mergedUrl;
      if(mergedUuid)byUuid.set(mergedUuid,target);
      if(mergedId)byId.set(mergedId,target);
@@ -98,23 +98,23 @@ function referenceProjects(sources,project,ownWrites=[],seedBoundary=null){
   if(mergedId)byId.set(mergedId,entry);
   if(mergedUrl)byUrl.set(mergedUrl,entry);
  }
- const confirmedBefore=r=>Boolean(own?.reads.some(o=>
-  before(o.data,o.resultLine,r.data,r.call)&&
-  ownWrites.every(w=>before(r.data,r.resultLine,w.data,w)||before(w.data,w.resultLine,o.data,o.call))
- ));
- const verified=new Map();
- for(const [uuid,entry] of byUuid){
-  if(entry.own||!entry.complete||!entry.reads.length)continue;
-  const reads=entry.reads.filter(confirmedBefore);
-  if(reads.length)verified.set(uuid,{...entry,reads});
- }
- return verified;
+ const entries=new Map();
+ for(const [uuid,entry] of byUuid)if(!entry.own&&entry.complete&&entry.reads.length)entries.set(uuid,entry);
+ return {entries,ownReads:own?.reads??[],ownWrites};
 }
-function referencesBefore(refs,cutoff){
- if(!cutoff||!refs?.size)return refs;
+function referencesBefore(index,cutoff,write=null){
+ if(!index?.entries?.size||!index.ownReads.length)return new Map();
+ const boundary=cutoff??write;
+ const confirmed=r=>index.ownReads.some(o=>
+  before(o.data,o.resultLine,r.data,r.call)&&
+  index.ownWrites.every(w=>
+   (before(r.data,r.resultLine,w.data,w)&&(!boundary||before(boundary.data,boundary.resultLine,w.data,w)))||
+   before(w.data,w.resultLine,o.data,o.call)
+  )
+ );
  const filtered=new Map();
- for(const [uuid,ref] of refs){
-  if(ref.reads.some(r=>before(r.data,r.resultLine,cutoff.data,cutoff)))filtered.set(uuid,ref);
+ for(const [uuid,ref] of index.entries){
+  if(ref.reads.some(r=>(!cutoff||before(r.data,r.resultLine,cutoff.data,cutoff))&&confirmed(r)))filtered.set(uuid,ref);
  }
  return filtered;
 }
@@ -1439,7 +1439,7 @@ export function verifyRecords(request){
   const dump=readRecordDump(request.dumpDir,request.project,request.projectName);
   const ownProjectWrites=dump.project?.uuid?writes.filter(w=>!w.seed&&/__(?:save|create)_project$/.test(w.name)&&(idOf(w.value)===dump.project.uuid||(text(dump.project.id)&&w.value?.id===dump.project.id))):[];
   const refProjects=referenceProjects(scenarios,dump.project,ownProjectWrites,seedEndLine>0?{data,line:seedEndLine}:null);
-  dump.refProjects=refProjects;
+  dump.refProjects=referencesBefore(refProjects,null);
   if(!request.dumpTrace)missing('fresh native dump trace required');
   if(request.dumpTrace){
    const reads=dumps.flatMap(fresh=>fresh.calls.filter(c=>!isWrite(c.name)).flatMap(c=>{
@@ -1483,7 +1483,7 @@ export function verifyRecords(request){
    const after=approvalWrites.find(a=>a.data===write.data?write.line<a.line:before(write.data,write.resultLine,a.data,a));
    return after??approvalWrites.at(-1);
   };
-  dump.refsFor=write=>referencesBefore(refProjects,approvalCutoffFor(write));
+  dump.refsFor=write=>referencesBefore(refProjects,approvalCutoffFor(write),write);
   // Resolve UUID/name aliases only from native reads in the relevant scope.
   const resolveInput=(write,field,value)=>{
    if(field==='labels')return dump.project?resolveLabels(write,value,dump,labelResolutions):value;

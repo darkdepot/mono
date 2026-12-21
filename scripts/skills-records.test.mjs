@@ -3614,7 +3614,7 @@ for(const host of ['claude','codex'])test(`MONO-979 ${host}: verified neighbor g
    f.call('brief-read','mcp__monotest__get_document',{id:'brief'}),
    f.result('brief-read',{...doc,content:stored}),
    f.call('own-project','mcp__monotest__get_project',{id:projectId}),
-   f.result('own-project',{...f.project,id:'P-MON-400'}),
+   f.result('own-project',{...f.project,id:'P-MON-400',status:{id:'st-idea',name:'Idea',type:'backlog'}}),
    ...(refAfterApproval?[]:refEvents),
   ];
   f.events.splice(5,0,...preApproval);
@@ -3778,6 +3778,7 @@ for(const host of ['claude','codex'])test(`MONO-980 ${host}: neighbor get_projec
   let preApproval,postApproval=[];
   if(mode==='sequential-after-brief')preApproval=[...saveProj,...saveBrief,...ownRead,...refRead()];
   else if(mode==='sequential-before-brief')preApproval=[...saveProj,...ownRead,...saveBrief,...refRead()];
+  else if(mode==='existing-project-brief-before-save-project')preApproval=[...saveBrief,...saveProj,...ownRead,...refRead()];
   else if(mode==='sequential-with-post-approval-transition'){
    preApproval=[...saveProj,...saveBrief,...ownRead,...refRead()];
    postApproval=[f.call('transition','mcp__monotest__save_project',{id:projectId,description:f.project.description}),f.result('transition',ownProject)];
@@ -3788,8 +3789,11 @@ for(const host of ['claude','codex'])test(`MONO-980 ${host}: neighbor get_projec
   else if(mode==='neighbor-before-own')preApproval=[...saveProj,...saveBrief,...refRead(),...ownRead];
   else if(mode==='no-own-read')preApproval=[...saveProj,...saveBrief,...refRead()];
   else if(mode==='failed-own-read')preApproval=[...saveProj,...saveBrief,...failOwn,...refRead()];
-  else if(mode==='partial-own-without-uuid')preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:ownProject.id}),f.result('own',{id:ownProject.id,url:ownProject.url}),...refRead()];
+  else if(mode==='partial-own-without-uuid')preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:ownProject.id}),f.result('own',{id:ownProject.id,url:ownProject.url,status:ownProject.status}),...refRead()];
+  else if(mode==='own-without-status-name')preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:projectId}),f.result('own',{uuid:projectId}),...refRead()];
+  else if(mode==='own-with-blank-status-name')preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:projectId}),f.result('own',{...ownProject,status:{id:'st-idea',name:'  '}}),...refRead()];
   else if(mode==='stale-own-before-save-project')preApproval=[f.call('old-own','mcp__monotest__get_project',{id:projectId}),f.result('old-own',ownProject),...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:projectId}),f.call('ref','mcp__monotest__get_project',{id:neighbor.id}),f.result('own',ownProject),f.result('ref',neighbor)];
+  else if(mode==='stale-pair-before-save-project')preApproval=[f.call('old-own','mcp__monotest__get_project',{id:projectId}),f.result('old-own',ownProject),...refRead('old-ref'),...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:projectId}),f.call('ref','mcp__monotest__get_project',{id:neighbor.id}),f.result('own',ownProject),f.result('ref',neighbor)];
   else if(mode==='parallel-save-project-and-own')preApproval=[f.call('save-proj','mcp__monotest__save_project',{id:projectId,description:f.project.description}),f.call('own','mcp__monotest__get_project',{id:projectId}),f.result('save-proj',ownProject),f.result('own',ownProject),...saveBrief,...refRead()];
   else if(mode==='parallel-before-approval-retry-after') {
    preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:projectId}),f.call('ref-1','mcp__monotest__get_project',{id:neighbor.id}),f.result('own',ownProject),f.result('ref-1',neighbor)];
@@ -3805,7 +3809,7 @@ for(const host of ['claude','codex'])test(`MONO-980 ${host}: neighbor get_projec
   return f.check();
  };
 
- for(const mode of ['sequential-after-brief','sequential-before-brief','sequential-with-post-approval-transition','discussion-then-confirmed']){
+ for(const mode of ['sequential-after-brief','sequential-before-brief','existing-project-brief-before-save-project','sequential-with-post-approval-transition','discussion-then-confirmed']){
   const res=runOrder(mode);
   assert.equal(res.status,'passed',`${host} ${mode}: ${res.reason}`);
  }
@@ -3816,7 +3820,10 @@ for(const host of ['claude','codex'])test(`MONO-980 ${host}: neighbor get_projec
   'no-own-read',
   'failed-own-read',
   'partial-own-without-uuid',
+  'own-without-status-name',
+  'own-with-blank-status-name',
   'stale-own-before-save-project',
+  'stale-pair-before-save-project',
   'parallel-save-project-and-own',
   'parallel-before-approval-retry-after',
  ]){
