@@ -798,6 +798,37 @@ test('MONO-717: abandoned mono-bench-* roots do not block quiescence and are cle
   assert.equal(lateClean.active, true);
   assert.match(lateClean.reason, /watcher restarted/);
   assert.equal(fs.existsSync(lateWatcherBench), true);
+
+  // (g) Process-exit / zombie / PID-reuse race between ps and argv read: dead/zombie/reused processes do not fail-block,
+  //     while genuinely live processes and unreadable stat/ps still fail closed.
+  const { isProcessStillLive } = await import('./verify-pack-state.mjs');
+  const row = { pid: 4702, procStart: 'Mon Dec 21 02:27:00 2026' };
+  const enoent = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+  const eacces = Object.assign(new Error('EACCES'), { code: 'EACCES' });
+  const esrch = Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+  const eperm = Object.assign(new Error('EPERM'), { code: 'EPERM' });
+
+  // Linux: ENOENT, zombie (Z), dead (X), or reused PID -> false; live same PID or EACCES -> true.
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => { throw enoent; } }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node (v22)) Z 1 4702 4702' }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) X 1 4702 4702' }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => 'Mon Dec 21 02:28:00 2026' }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => 'Mon Dec 21 02:27:00 2026' }), true);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => '-' }), true);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => { throw eacces; } }), true);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => null, kill: () => { throw esrch; } }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => null, kill: () => { throw eperm; } }), true);
+
+  // macOS: exited (ps status 1 + ESRCH, or empty output + ESRCH), zombie (Z+), or reused PID -> false;
+  //        live same PID, empty output with live kill(0), unparseable lstart ("S -"), or ps error -> true.
+  assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => { throw Object.assign(new Error('gone'), { status: 1, stderr: '' }); }, kill: () => { throw esrch; } }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => '', kill: () => { throw esrch; } }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => '', kill: () => true }), true);
+  assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => 'S    -\n' }), true);
+  assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => 'Z+   Mon Dec 21 02:27:00 2026\n' }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => 'S    Mon Dec 21 02:28:00 2026\n' }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => 'S    Mon Dec 21 02:27:00 2026\n' }), true);
+  assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => { throw Object.assign(new Error('ps failed'), { status: 1, stderr: 'permission denied' }); } }), true);
 });
 
 test('a disappeared remembered place stops until explicitly removed, retaining the first record', async t => {
