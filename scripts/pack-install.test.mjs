@@ -2847,6 +2847,128 @@ test('Workbench rollback keeps original update options for every discovered Clau
     assert.equal((doc.extraKnownMarketplaces ?? doc)['mono-marketplace'].autoUpdate, false);
 });
 
+for (const variant of ['no-container', 'other-marketplace', 'no-settings-file', 'no-settings-owner-added']) {
+  test(`MONO-874: Workbench rollback removes installer-created Claude marketplace entry (${variant})`, async t => {
+    const f = workbenchFixture(t);
+    const personal = path.join(f.home, '.claude-personal');
+    addClaudeProfile(f, personal);
+    const settingsFile = path.join(personal, 'settings.json');
+    const knownFile = path.join(personal, 'plugins/known_marketplaces.json');
+    const otherMarket = { source: { source: 'github', repo: 'other/repo', ref: 'v2.0.0' } };
+    if (variant === 'no-container') atomicJson(settingsFile, { custom: 'keep' });
+    else if (variant === 'other-marketplace') atomicJson(settingsFile, { custom: 'keep', extraKnownMarketplaces: { other: otherMarket } });
+    else fs.rmSync(settingsFile, { force: true });
+    // Keep a pinned tag on profiles[0] to verify pinned rollback alongside absent entry rollback.
+    const pinnedSettings = path.join(f.profiles[0], 'settings.json');
+    const pinnedKnown = path.join(f.profiles[0], 'plugins/known_marketplaces.json');
+    for (const file of [pinnedSettings, pinnedKnown]) {
+      const doc = read(file);
+      (doc.extraKnownMarketplaces ?? doc)['mono-marketplace'].source.ref = 'v1.1.0';
+      atomicJson(file, doc);
+    }
+    const savedBefore = {
+      personalSettings: fs.existsSync(settingsFile) ? read(settingsFile) : null,
+      personalKnown: read(knownFile),
+      pinnedSettings: read(pinnedSettings),
+      pinnedKnown: read(pinnedKnown),
+    };
+    f.host.restartWatcher = async (_folder, _args, desired) => {
+      if (desired.version === '1.2.0') {
+        if (variant === 'no-settings-owner-added' || variant === 'no-container') {
+          atomicJson(settingsFile, { ...read(settingsFile), ownerAdded: true });
+        }
+        throw Error('watcher failed');
+      }
+    };
+    const result = await f.run();
+    assert.equal(result.outcome, 'rolled-back', `${variant}: ${result.reason ?? result.outcome}`);
+    if (variant === 'no-settings-file') {
+      assert.equal(fs.existsSync(settingsFile), false, 'absent settings.json must be removed on rollback');
+    } else if (variant === 'no-settings-owner-added') {
+      assert.deepEqual(read(settingsFile), { ownerAdded: true });
+    } else if (variant === 'no-container') {
+      assert.deepEqual(read(settingsFile), { custom: 'keep', ownerAdded: true });
+    } else {
+      assert.deepEqual(read(settingsFile), savedBefore.personalSettings);
+    }
+    assert.deepEqual(read(knownFile), savedBefore.personalKnown);
+    assert.deepEqual(read(pinnedSettings), savedBefore.pinnedSettings);
+    assert.deepEqual(read(pinnedKnown), savedBefore.pinnedKnown);
+  });
+}
+
+test('MONO-874: Workbench rollback preserves non-conflicting owner edits on pinned Claude profile', async t => {
+  const f = workbenchFixture(t);
+  const personal = path.join(f.home, '.claude-personal');
+  addClaudeProfile(f, personal);
+  const settingsFile = path.join(personal, 'settings.json');
+  const doc = read(settingsFile);
+  doc.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.0.0';
+  atomicJson(settingsFile, doc);
+  f.host.restartWatcher = async (_folder, _args, desired) => {
+    if (desired.version === '1.2.0') {
+      const live = read(settingsFile);
+      live.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
+      live.extraKnownMarketplaces['mono-marketplace'].note = 'owner';
+      live.ownerCustom = 1;
+      atomicJson(settingsFile, live);
+      throw Error('watcher failed');
+    }
+  };
+  const result = await f.run();
+  assert.equal(result.outcome, 'rolled-back', result.reason ?? result.outcome);
+  assert.deepEqual(read(settingsFile), {
+    ownerCustom: 1,
+    extraKnownMarketplaces: {
+      'mono-marketplace': {
+        source: { source: 'github', repo: 'darkdepot/mono', ref: 'v1.0.0' },
+        autoUpdate: true,
+        note: 'owner',
+      },
+    },
+  });
+});
+
+for (const mode of ['absent-edited-ref', 'absent-edited-autoUpdate', 'absent-extra-key', 'pinned-edited-ref', 'pinned-deleted-entry']) {
+  test(`MONO-874: Workbench rollback stops on irreconcilable owner edit without clobbering (${mode})`, async t => {
+    const f = workbenchFixture(t);
+    const personal = path.join(f.home, '.claude-personal');
+    addClaudeProfile(f, personal);
+    const settingsFile = path.join(personal, 'settings.json');
+    const initiallyAbsent = mode.startsWith('absent-');
+    if (initiallyAbsent) atomicJson(settingsFile, { custom: 'keep' });
+    let ownerSnapshot;
+    f.host.restartWatcher = async (_folder, _args, desired) => {
+      if (desired.version === '1.2.0') {
+        const live = read(settingsFile);
+        if (mode === 'absent-edited-ref') live.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v9.9.9';
+        else if (mode === 'absent-edited-autoUpdate') live.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
+        else if (mode === 'absent-extra-key') live.extraKnownMarketplaces['mono-marketplace'].customFlag = true;
+        else if (mode === 'pinned-edited-ref') live.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v9.9.9';
+        else if (mode === 'pinned-deleted-entry') delete live.extraKnownMarketplaces['mono-marketplace'];
+        ownerSnapshot = structuredClone(live);
+        atomicJson(settingsFile, live);
+        throw Error('watcher failed');
+      }
+    };
+    const stopped = await f.run();
+    assert.equal(stopped.outcome, 'stopped', `${mode}: expected stopped, got ${stopped.outcome}`);
+    assert.deepEqual(read(settingsFile), ownerSnapshot, `${mode}: owner edit must not be overwritten`);
+    assert.match(stopped.reason, /settings\.json/, `${mode}: reason must name the conflicting file`);
+    assert.match(stopped.reason, /mono-marketplace/, `${mode}: reason must name the entry`);
+    assert.match(stopped.reason, /повторите/i, `${mode}: reason must give a recovery step`);
+
+    // After the owner restores the conflicting entry, resuming rollback finishes cleanly as rolled-back.
+    if (initiallyAbsent) atomicJson(settingsFile, { custom: 'keep' });
+    else atomicJson(settingsFile, { extraKnownMarketplaces: { 'mono-marketplace': { source: { source: 'github', repo: 'darkdepot/mono', ref: 'v1.0.0' }, autoUpdate: false } } });
+    f.host.restartWatcher = async () => {};
+    const resumed = await f.run();
+    assert.equal(resumed.outcome, 'rolled-back', `${mode} resume: ${resumed.reason ?? resumed.outcome}`);
+    if (initiallyAbsent) assert.deepEqual(read(settingsFile), { custom: 'keep' });
+    else assert.equal(read(settingsFile).extraKnownMarketplaces['mono-marketplace'].source.ref, 'v1.0.0');
+  });
+}
+
 test('Workbench additional profile must not redirect plugin writes', async t => {
   const f = workbenchFixture(t);
   const personal = path.join(f.home, '.claude-personal'), outside = path.join(f.tmp, 'other');
