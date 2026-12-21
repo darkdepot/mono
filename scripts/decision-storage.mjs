@@ -15,6 +15,7 @@ import {
 
 export const mountParent = '/Users/Shared';
 export const mountName = /^\.mv[A-Za-z0-9]{6}$/;
+export const tempName = /^\.mt[A-Za-z0-9]{6}$/;
 export const PRODUCT_CATALOGS_FILENAME = 'product-catalogs.json';
 
 const DARWIN_USER_TEMP_RE = /^\/private\/var\/folders\/[^/]+\/[^/]+\/T(?:\/|$)/i;
@@ -27,14 +28,14 @@ const systemAlias = (link, target) => {
 const SYSTEM_TMP_ALIAS = systemAlias('/tmp', '/private/tmp');
 const SYSTEM_VAR_ALIAS = systemAlias('/var', '/private/var');
 
-export function verificationMount(file, platform = process.platform) {
+function sharedEntry(file, pattern, platform) {
   if (!path.isAbsolute(file ?? '')) return null;
   const resolved = resolvedLocation(file);
   for (const spelling of darwinPathSpellings(resolved, platform)) {
     const prefix = mountParent + '/';
     if (!spelling.toLowerCase().startsWith(prefix.toLowerCase())) continue;
     const name = spelling.slice(prefix.length).split('/')[0];
-    if (mountName.test(name.toLowerCase())) return spelling.slice(0, prefix.length + name.length);
+    if (pattern.test(name.toLowerCase())) return spelling.slice(0, prefix.length + name.length);
   }
   if (platform === 'darwin') {
     let current = resolved;
@@ -42,13 +43,21 @@ export function verificationMount(file, platform = process.platform) {
       const parent = path.dirname(current);
       if (parent === current) break;
       const name = path.basename(current);
-      if (mountName.test(name.toLowerCase()) && samePhysicalPath(parent, mountParent, platform)) {
+      if (pattern.test(name.toLowerCase()) && samePhysicalPath(parent, mountParent, platform)) {
         return current;
       }
       current = parent;
     }
   }
   return null;
+}
+
+export function verificationMount(file, platform = process.platform) {
+  return sharedEntry(file, mountName, platform);
+}
+
+export function verificationTemp(file, platform = process.platform) {
+  return platform === 'darwin' ? sharedEntry(file, tempName, platform) : null;
 }
 
 // Reserve the whole family before a random mount exists. A sibling is safe,
@@ -60,7 +69,7 @@ export function validateVerificationGrants(grants, { platform = process.platform
     if (typeof grant !== 'string' || !path.isAbsolute(grant))
       throw new Error('absolute worker write grant required: ' + grant);
     for (const location of [path.resolve(grant), resolvedLocation(grant)]) {
-      if (isSameOrAncestorPath(location, mountParent, platform) || verificationMount(location, platform))
+      if (isSameOrAncestorPath(location, mountParent, platform) || verificationMount(location, platform) || verificationTemp(location, platform))
         throw new Error('worker write grant overlaps private host verification volumes: ' + grant);
     }
     // resolvedLocation keeps missing components verbatim. A dangling alias

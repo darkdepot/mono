@@ -16,6 +16,7 @@ import {
   darwinUserTemp,
   hostVerificationSandbox,
 } from "./host-verification-sandbox.mjs";
+import { verificationMount, verificationTemp } from "./decision-storage.mjs";
 import { guardVerificationRoot, registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
 import { hostRunCheckout, removeHostCheckout, settleHostRun } from "./review-rounds.mjs";
 import { tryDescriptorLock } from "./runtime.mjs";
@@ -212,10 +213,50 @@ test("macOS default host verification stays outside APFS volumes (C11=A)", { ski
     const info = JSON.parse(log.trim());
     assert.ok(!info.cwd.startsWith("/Users/Shared/.mv"), info.cwd);
     assert.ok(!info.tmp.startsWith("/Users/Shared/.mv"), info.tmp);
+    assert.ok(verificationTemp(info.tmp), info.tmp);
+    assert.ok(info.tmp.length <= 28, info.tmp);
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();
   }
+});
+
+test("macOS default host verification keeps nested decision-home and createHostVerificationTemp short and writable under Seatbelt", { skip: process.platform !== "darwin" }, async t => {
+  const { root, checkout, tempRoot } = layout(t);
+  if (!usableHostVerificationSandbox(t, checkout, tempRoot, undefined, { darwinUserTemp: false })) return;
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(repo);
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "--quiet");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture");
+  const deepParent = path.join(root, "mono-agent-workflow", "landing", "release-verification", "long-host-checkout-prefix-012345678901234567890123456789");
+  fs.mkdirSync(deepParent, { recursive: true });
+  const decisionHomeUrl = new URL("./test-fixtures/decision-home.mjs", import.meta.url).href;
+  const sandboxUrl = new URL("./host-verification-sandbox.mjs", import.meta.url).href;
+  const log = await verifyFixture(deepParent, repo, {
+    command: process.execPath,
+    args: [
+      "--input-type=module",
+      "-e",
+      `import fs from "node:fs";
+       import os from "node:os";
+       import path from "node:path";
+       import ${JSON.stringify(decisionHomeUrl)};
+       import { createHostVerificationTemp } from ${JSON.stringify(sandboxUrl)};
+       const nested = createHostVerificationTemp();
+       const slugDir = path.join(os.tmpdir(), "mono809-check", ".linear/local-coding-worker/worktrees/mono");
+       const slug = slugDir.replace(/[^a-zA-Z0-9]/gu, "-");
+       fs.mkdirSync(path.join(os.tmpdir(), slug), { recursive: true });
+       console.log(JSON.stringify({ cwdLen: process.cwd().length, tmp: process.env.TMPDIR, home: process.env.HOME, nested, slugLen: slug.length }));
+       fs.rmSync(nested, { recursive: true, force: true });`,
+    ],
+  }, { darwinUserTemp: false });
+  const info = JSON.parse(log.trim());
+  assert.ok(info.cwdLen > 140, `expected long checkout path, got ${info.cwdLen}`);
+  assert.ok(verificationTemp(info.tmp), info.tmp);
+  assert.ok(verificationTemp(info.home), info.home);
+  assert.ok(verificationTemp(info.nested), info.nested);
+  assert.ok(info.slugLen < 120, `expected short Claude project slug, got ${info.slugLen}`);
 });
 
 test("Linux bwrap allows the checkout and private temp, and denies a neighboring write", { skip: process.platform !== "linux" && "Linux required for real bwrap" }, t => {
@@ -240,7 +281,7 @@ test("host verification creates a fresh private temp subtree and grants only tha
   t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
   const systemTemp = fs.realpathSync(process.platform === "darwin" ? "/private/tmp" : "/tmp");
   if (process.platform === "darwin" && !tempRoot.startsWith(systemTemp + "/"))
-    assert.match(tempRoot, /^\/Users\/Shared\/\.mv[A-Za-z0-9]{6}\/t\/[a-z0-9]{1,2}$/);
+    assert.match(tempRoot, /^\/Users\/Shared\/(?:\.mv[A-Za-z0-9]{6}\/t\/[a-z0-9]{1,2}|\.mt[A-Za-z0-9]{6}(?:\/[a-z0-9]{1,2})?)$/);
   else assert.match(path.relative(systemTemp, tempRoot), /^v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*$/);
   assert.equal(tempRoot, fs.realpathSync(tempRoot));
   assert.equal(fs.statSync(tempRoot).mode & 0o777, 0o700);
@@ -253,7 +294,8 @@ test("host verification creates a fresh private temp subtree and grants only tha
   { env: { ...process.env, TMPDIR: longTmp }, encoding: "utf8" }).trim();
   t.after(() => fs.rmSync(nested, { recursive: true, force: true }));
   assert.notEqual(nested, tempRoot);
-  assert.equal(path.dirname(nested), tempRoot.startsWith("/Users/Shared/.mv") ? path.dirname(tempRoot) : tempRoot,
+  const expectedParent = verificationTemp(tempRoot) ?? (verificationMount(tempRoot) ? path.dirname(tempRoot) : tempRoot);
+  assert.equal(path.dirname(nested), expectedParent,
     "a long nested TMPDIR keeps the new directory in the private run");
 });
 
@@ -953,7 +995,7 @@ for (const ownVolume of [true, false]) for (const outcome of ["success", "early 
         if (outcome !== "two listings") assert.equal(fs.readFileSync(paths.at(-1), "utf8"), "untouched");
         // No real mount was made. Clean only this child's private fixture.
         const parent = path.dirname(os.tmpdir());
-        if (parent.startsWith("/Users/Shared/.mv"))
+        if (parent.startsWith("/Users/Shared/.mv") || parent.startsWith("/Users/Shared/.mt"))
           assert.match(path.relative(path.dirname(parent), paths[0]), /^[a-z0-9]{1,2}$/);
         else assert.match(path.relative(path.dirname(parent), paths[0]), /^v[A-Za-z0-9]{6}$/);
         assert.notEqual(paths[0], parent);

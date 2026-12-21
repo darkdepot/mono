@@ -28,6 +28,7 @@ import {
   recordProductCatalog,
   validateVerificationGrants,
   verificationMount,
+  verificationTemp,
   workerGrants,
 } from './decision-storage.mjs';
 import { verifyPackTree } from './verify-pack-state.mjs';
@@ -94,6 +95,8 @@ test('validateVerificationGrants refuses /Users/Shared ancestors, /System/Volume
     '/Users/Shared/.mvAb12Cd/sub',
     '/System/Volumes/Data/Users/Shared/.mvAb12Cd',
     '/System/Volumes/Data/Users/Shared/.mvAb12Cd/sub',
+    '/Users/Shared/.mtAb12Cd',
+    '/System/Volumes/Data/Users/Shared/.mtAb12Cd/sub',
   ]) {
     assert.throws(
       () => validateVerificationGrants([bad], { platform: 'darwin' }),
@@ -104,6 +107,8 @@ test('validateVerificationGrants refuses /Users/Shared ancestors, /System/Volume
 
   assert.equal(verificationMount('/System/Volumes/Data/Users/Shared/.mvAb12Cd/sub', 'darwin'), '/Users/Shared/.mvAb12Cd');
   assert.equal(verificationMount('/Users/Shared/project', 'darwin'), null);
+  assert.equal(verificationTemp('/System/Volumes/Data/Users/Shared/.mtAb12Cd/sub', 'darwin'), '/Users/Shared/.mtAb12Cd');
+  assert.equal(verificationTemp('/Users/Shared/project', 'darwin'), null);
 
   assert.doesNotThrow(() => validateVerificationGrants(['/Users/Shared/project', '/System/Volumes/Data/Users/Shared/project'], { platform: 'darwin' }));
 

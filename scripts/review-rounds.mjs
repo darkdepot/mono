@@ -2,7 +2,7 @@
 // collector, started at attempt launch, admits it into a host-owned ledger and
 // records one terminal result bound to that request (collectionId and digest).
 import { releaseVerificationVolume } from "./host-verification-sandbox.mjs";
-import { verificationMount } from "./decision-storage.mjs";
+import { verificationMount, verificationTemp } from "./decision-storage.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -982,7 +982,9 @@ export async function reapHostTempProcesses(tempRoot, {
   maxWaitMs = 1000,
 } = {}) {
   const mount = typeof tempRoot === "string" && path.isAbsolute(tempRoot) ? verificationMount(tempRoot) : null;
-  const volumeTemp = mount !== null && (tempRoot === path.join(mount, "t") || path.dirname(tempRoot) === path.join(mount, "t"));
+  const sharedTemp = typeof tempRoot === "string" && path.isAbsolute(tempRoot) ? verificationTemp(tempRoot) : null;
+  const volumeTemp = (mount !== null && (tempRoot === path.join(mount, "t") || path.dirname(tempRoot) === path.join(mount, "t"))) ||
+    (sharedTemp !== null && (tempRoot === sharedTemp || path.dirname(tempRoot) === sharedTemp));
   if (typeof tempRoot !== "string" || !path.isAbsolute(tempRoot) || (!volumeTemp && path.basename(tempRoot).length < 7)) return [];
   const baseNames = new Set([path.resolve(tempRoot)]);
   try { baseNames.add(fs.realpathSync(tempRoot)); } catch {}

@@ -6,6 +6,7 @@ import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
 import { deliveryConfig, readJson } from "./runtime.mjs";
+import { productCatalogsFile, readProductCatalogs } from "./decision-storage.mjs";
 import { settingsCheck } from "./settings-check.mjs";
 import { openHostRun } from "./review-rounds.mjs";
 import { installAntigravity, installPack } from "./pack-install.mjs";
@@ -684,4 +685,41 @@ test("MONO-908 C11=A: verifyPackRelease forwards darwinUserTemp only when hostVe
   const onSha = f.git(f.repo, "rev-parse", "HEAD");
   await verifyPackRelease({ root: f.root, repo: f.repo, commit: onSha, runHost, env: f.env });
   assert.deepEqual(seen.at(-1), { ...cmd, darwinUserTemp: true });
+});
+
+test("MONO-908 S9 bootstrap: verify on a host with no product-catalogs.json registers its catalog and fails closed on a symlinked catalog", async t => {
+  const f = makeRepo(t);
+  const probeTemp = fs.mkdtempSync(path.join(f.tmp, "sandbox-probe-"));
+  if (!usableHostVerificationSandbox(t, f.repo, probeTemp)) return;
+  const cmd = { command: process.execPath, args: ["-e", "console.log('bootstrap-ok')"] };
+  const commit = f.commitVersion("1.0.0", { releaseVerification: true, verification: cmd });
+
+  const freshHome = path.join(f.tmp, "fresh-verify-home");
+  fs.mkdirSync(freshHome, { recursive: true });
+  const catalogFile = productCatalogsFile(freshHome);
+  assert.equal(fs.existsSync(catalogFile), false);
+
+  const cli = path.resolve("scripts/pack-release.mjs");
+  const res = spawnSync(process.execPath, [cli, "verify", "--root", f.root, "--repo", f.repo, "--commit", commit.sha], {
+    env: { ...f.env, HOME: freshHome },
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(fs.existsSync(catalogFile), true, "verify must bootstrap missing product-catalogs.json");
+  const { catalogs } = readProductCatalogs([], { home: freshHome });
+  assert.ok(catalogs.includes(fs.realpathSync(path.dirname(f.root))), `expected ${path.dirname(f.root)} in ${JSON.stringify(catalogs)}`);
+
+  // If product-catalogs.json is a symlink, verify must still fail closed (never overwrite or follow).
+  const symlinkHome = path.join(f.tmp, "symlink-verify-home");
+  const badTarget = path.join(f.tmp, "outside-target.json");
+  fs.writeFileSync(badTarget, JSON.stringify({ version: 1, catalogs: [path.dirname(f.root)] }));
+  const badCatalogFile = productCatalogsFile(symlinkHome);
+  fs.mkdirSync(path.dirname(badCatalogFile), { recursive: true });
+  fs.symlinkSync(badTarget, badCatalogFile);
+  const badRes = spawnSync(process.execPath, [cli, "verify", "--root", f.root, "--repo", f.repo, "--commit", commit.sha], {
+    env: { ...f.env, HOME: symlinkHome },
+    encoding: "utf8",
+  });
+  assert.notEqual(badRes.status, 0, "symlinked product-catalogs.json must fail closed");
+  assert.match(badRes.stdout + badRes.stderr, /without symlinks|regular file/i);
 });
