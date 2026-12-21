@@ -170,7 +170,7 @@ function makeAttemptEnv(t, { issue = "MONO-884", hostVerification = false, ciVer
   return { scratch, repo, root, evidenceRoot, base, pins, binding, contractDigest, commit, makeReceipt, writeReceipt, makeRequest };
 }
 
-function readAllU10Verdicts(env, receipt, request) {
+async function readAllU10Verdicts(env, receipt, request) {
   const { pins, binding, base, contractDigest } = env;
   const { head } = receipt;
 
@@ -184,7 +184,7 @@ function readAllU10Verdicts(env, receipt, request) {
     gateValidateOk = true;
   } catch { gateValidateOk = false; }
 
-  const collectorOk = isCleanCollectedReceipt(receipt, request, pins);
+  const collectorOk = await isCleanCollectedReceipt(receipt, request, pins);
 
   env.writeReceipt(receipt);
   const lateFixOk = lateFixReceipt(pins, binding, head) !== null;
@@ -367,7 +367,7 @@ test("MONO-884 U10: every reader agrees on CI-pinned receipts across source=ci, 
     const receipt = env.makeReceipt({ head, ...built });
     const request = env.makeRequest(head, { workerVerification: built.workerVerification });
 
-    const verdicts = readAllU10Verdicts(env, receipt, request);
+    const verdicts = await readAllU10Verdicts(env, receipt, request);
     for (const [reader, ok] of Object.entries(verdicts)) {
       assert.equal(ok, scenario.expectPass, `${scenario.name}: ${reader} returned ${ok}, expected ${scenario.expectPass}`);
     }

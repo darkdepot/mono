@@ -15,7 +15,7 @@ import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { hostRunPool, withHostSlot } from './host-slots.mjs';
 import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
-import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
@@ -658,17 +658,7 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
   }
 }
 export const VERIFICATION_SOURCES = ["host", "ci", "worker"];
-
-function validVerificationCommand(verification) {
-  return Boolean(verification && typeof verification === "object" && !Array.isArray(verification) &&
-    typeof verification.command === "string" && verification.command.trim() &&
-    Array.isArray(verification.args) && verification.args.every(arg => typeof arg === "string"));
-}
-
-export function verificationCommandMatches(verification, expected) {
-  return validVerificationCommand(verification) && validVerificationCommand(expected) &&
-    canonical({ command: verification.command, args: verification.args }) === canonical({ command: expected.command, args: expected.args });
-}
+export { verificationCommandMatches };
 
 // MONO-884 (U10): single verification judge for every reader (collector, collection, fast path, gates, history,
 // task-change, recovery). `verification` carries `command` and `args`; CI-pinned attempts also require `source`

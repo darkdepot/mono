@@ -1341,6 +1341,17 @@ export function writeLiveRun({ head, outcome, report, reason, replace }, binding
     return file;
   });
 }
+export function validVerificationCommand(verification) {
+  return Boolean(verification && typeof verification === "object" && !Array.isArray(verification) &&
+    typeof verification.command === "string" && verification.command.trim() &&
+    Array.isArray(verification.args) && verification.args.every(arg => typeof arg === "string"));
+}
+
+export function verificationCommandMatches(verification, expected) {
+  return validVerificationCommand(verification) && validVerificationCommand(expected) &&
+    canonical({ command: verification.command, args: verification.args }) === canonical({ command: expected.command, args: expected.args });
+}
+
 function ciFallbackFile(binding, head, create = false) {
   if (!liveRunSha.test(head ?? "")) throw new Error("ci-fallback: head must be a full commit SHA");
   if (!path.isAbsolute(binding?.file ?? "") || !/^[a-f0-9]{64}$/.test(binding?.digest ?? ""))
