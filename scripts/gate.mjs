@@ -326,14 +326,14 @@ export function readHeadChecks(repo, head, { timeoutMs = 15_000 } = {}) {
     .filter(check => check?.__typename === 'CheckRun' && check.checkSuite?.app?.slug === 'github-actions')
     .map(check => ({ ...check, head: check.checkSuite?.commit?.oid }));
 }
+const isSeparateIssue = finding => finding.section === 'separate-issue' && finding.unchecked === true &&
+  finding.danger === false && ['P2', 'P3'].includes(finding.gateWeight ?? finding.weight);
 // The first round keeps its normal fix pass. From the convergence limit onward,
 // every open non-dangerous finding becomes a required successor to file after merge.
 export function roundOutcome(record, round, strict = false) {
   const open = leftover(record);
   const threshold = strict && round >= ROUND_LIMIT;
-  const separateIssue = finding => finding.section === 'separate-issue' && finding.unchecked === true &&
-    finding.danger === false && ['P2', 'P3'].includes(finding.gateWeight ?? finding.weight);
-  const successor = finding => threshold || finding.outOfContract || separateIssue(finding) ||
+  const successor = finding => threshold || finding.outOfContract || isSeparateIssue(finding) ||
     (finding.origin === 'pre-existing' && finding.outcome !== 'unresolved') ||
     (finding.unchecked === true && ['P2', 'P3'].includes(finding.gateWeight ?? finding.weight));
   const blockers = open.some(finding => blocksReviewLanding(finding) || !successor(finding));
@@ -349,7 +349,7 @@ export function roundOutcome(record, round, strict = false) {
     ['P0', 'P1'].includes(finding.gateWeight ?? finding.weight));
   const ordered = openItems(open).sort((a, b) => Number(priority(b)) - Number(priority(a)));
   return { outcome: 'clean-with-successors', successors: ordered.map(item => {
-    const separate = item.members.find(separateIssue);
+    const separate = item.members.find(isSeparateIssue);
     const mustFile = threshold || Boolean(separate) || item.members.some(finding => finding.outOfContract || (finding.danger !== false && finding.weight !== 'P3'));
     return {
       key: item.key,
@@ -1305,12 +1305,13 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     const last = receiptHistory(request.evidenceRoot, request.pins.file).filter(receipt => receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true)
       .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1)?.review ?? null;
     const lastRecord = dropCi && hasOpenCi(last?.record) ? dropGreenCiFindings(last.record, loadHeadChecks(), head) : (last?.record ?? null);
-    const older = leftover(lastRecord).filter(finding => finding.origin === 'pre-existing' || finding.outOfContract);
+    const older = leftover(lastRecord).filter(finding => finding.origin === 'pre-existing' || finding.outOfContract || isSeparateIssue(finding));
     const successors = last?.successors?.length ? last.successors : roundOutcome({ outcome: 'clean', findings: older }, ROUND_LIMIT).successors;
     const proof = verdict?.source === "ci" ? { ciVerified: true }
       : (verdict ? verdict.host : hostVerify) ? { hostVerified: true }
       : { workerVerification: workerCheck };
     return { outcome: successors.length ? 'clean-with-successors' : 'clean', spent: false, round: prior.spent, successors,
+      ...(last?.simplifications?.length ? { simplifications: last.simplifications } : {}),
       ...(last?.startedAt ? { startedAt: last.startedAt } : {}),
       record: lastRecord, ...proof };
   }
