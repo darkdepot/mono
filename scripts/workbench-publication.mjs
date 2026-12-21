@@ -21,6 +21,8 @@ export const BOUNDARY_HOOK_TIMEOUT_SEC = 15;
 export const BOUNDARY_DECISION_TIMEOUT_MS = 8000;
 export const JQ_DEFAULT_BIN = '/usr/bin/jq';
 export const U3_MARKER_PREFIX = '# mono-workbench-u3:';
+export const U12_DELIVERY_BAN_MARKER = '# mono-workbench-u12:delivery-ban';
+export const DEFAULT_U12_ALLOWED_READS = Object.freeze(['mcp__linear__get_project']);
 export const U3_REFUSAL_GUIDANCE = 'Закончи ход, переход продолжится сам, владельцу ничего не пересказывай.';
 
 const VALID_ID_RE = /^[\w-]+$/u;
@@ -197,6 +199,12 @@ export function validateProbeManifest(manifest, expectedLabel = null) {
     throw new Error('в манифесте корня проб нет цели');
   }
   if (!Array.isArray(manifest.sessions)) throw new Error('в манифесте корня проб нет списка сессий');
+  if (manifest.revokedRights !== undefined) {
+    if (!Array.isArray(manifest.revokedRights) ||
+        manifest.revokedRights.some(r => typeof r !== 'string' || !/^[a-z-]+:[a-z0-9_]+$/u.test(r))) {
+      throw new Error('неверный список отозванных прав в манифесте корня проб');
+    }
+  }
   const seen = new Set();
   for (const row of manifest.sessions) {
     if (!row || typeof row !== 'object' || !validId(row.claudeId) || !validId(row.workbenchId) ||
@@ -280,7 +288,8 @@ export function readTestRegistry(monoRoot) {
         typeof entry.profile !== 'string' || !entry.profile.trim() ||
         !['acceptance', 'probe'].includes(entry.purpose) ||
         (entry.root !== null && (typeof entry.root !== 'string' || !path.isAbsolute(entry.root))) ||
-        typeof entry.handedOver !== 'boolean' || typeof entry.retired !== 'boolean') {
+        typeof entry.handedOver !== 'boolean' || typeof entry.retired !== 'boolean' ||
+        (entry.isolated !== undefined && typeof entry.isolated !== 'boolean')) {
       return { status: 'corrupt', entries: [], file, error: 'неверная запись в перечне тестовых сессий' };
     }
     if (seen.has(entry.claudeId)) {
@@ -443,6 +452,9 @@ function syncProbeAfterManifestEdit({ root, monoRoot, home, profile, configDir, 
           jqBin,
         });
         upsertSettingsHook(sf, tag, entry);
+        if (addressed.length) {
+          upsertU12DeliveryBanHook(sf, addressed, { jqBin });
+        }
       }
     } catch { /* unreadable settings handled elsewhere */ }
   }
@@ -519,6 +531,239 @@ export function retargetTestSession(monoRoot, {
     });
   }
   return readTestRegistry(monoRoot);
+}
+
+// U25 per-session handover from candidate-2 to the ready work release.
+// Requires simultaneously: intact registry, work adoption (within 60s active time if provided),
+// expected U12 decision ('разрешило бы') on the work publication itself, and 0 delivery attempts.
+// Step 1: mark handedOver: true in registry -> Step 2: remove row from candidate manifest & sync.
+// On failure: isolates ONLY this session without touching work ready.json or rolling back work.
+export function handoverTestSession(monoRoot, {
+  home = null,
+  claudeId,
+  candidateRoot,
+  profile = null,
+  journalFile = null,
+  rightsCheck = null,
+  deliveryAttempts = 0,
+  newProjectRecords = 0,
+  activeElapsedMs = undefined,
+  maxActiveMs = 60_000,
+  configDir = null,
+  nodeBin = process.execPath,
+  jqBin = JQ_DEFAULT_BIN,
+}) {
+  const realMonoRoot = fs.realpathSync(monoRoot);
+  const inferredHome = home ? fs.realpathSync(path.resolve(home)) : path.resolve(realMonoRoot, '../../..');
+  const realCandidateRoot = candidateRoot && stat(candidateRoot)?.isDirectory() ? fs.realpathSync(candidateRoot) : candidateRoot;
+
+  const fail = (reason, { canMutateRegistry = true, reg = null } = {}) => {
+    if (canMutateRegistry && reg?.status === 'ok' && validId(claudeId)) {
+      const idx = reg.entries.findIndex(e => e.claudeId === claudeId);
+      if (idx >= 0 && !reg.entries[idx].handedOver && !reg.entries[idx].retired) {
+        const next = reg.entries.map((item, i) => i === idx
+          ? { ...item, isolated: true, isolationReason: reason, updatedAt: new Date().toISOString() }
+          : item);
+        writeTestRegistry(realMonoRoot, next);
+      }
+    }
+    return {
+      ok: false,
+      handedOver: false,
+      isolated: true,
+      acceptanceFailed: true,
+      workRollback: false,
+      claudeId,
+      reason,
+    };
+  };
+
+  if (!validId(claudeId)) return fail('неверный Claude ID для передачи U25', { canMutateRegistry: false });
+
+  // Completion receipt unconditionally beats handover.
+  if (listRetiredReceipts(realMonoRoot).some(r => r.claudeId === claudeId)) {
+    return fail('сессия уже имеет квитанцию завершения', { canMutateRegistry: false });
+  }
+
+  const reg = readTestRegistry(realMonoRoot);
+  if (reg.status !== 'ok') {
+    return fail(reg.error ?? 'перечень тестовых сессий нечитаем или отсутствует', { canMutateRegistry: false });
+  }
+
+  let workPub;
+  try {
+    workPub = readPublication(realMonoRoot, { home: inferredHome, mode: 'work', allowLegacyPub0: false });
+  } catch (error) {
+    return fail('ошибка сверки рабочей публикации: ' + error.message, { reg });
+  }
+  if (!workPub || !workPub.ready || !workPub.readyAt) {
+    return fail('рабочая публикация ещё не готова к передаче U25', { reg });
+  }
+
+  const entry = reg.entries.find(item => item.claudeId === claudeId);
+  if (!entry) {
+    return fail('тестовая сессия отсутствует в перечне и изолирована набором публикации', { canMutateRegistry: false });
+  }
+  if (entry.retired) return fail('завершённую сессию нельзя передать', { canMutateRegistry: false });
+  if (entry.isolated) return fail(entry.isolationReason ?? 'сессия уже изолирована', { canMutateRegistry: false });
+  if (entry.purpose !== 'acceptance') return fail('передача U25 разрешена только для сессий назначения acceptance', { reg });
+
+  const effectiveProfile = profile ?? entry.profile;
+  if (effectiveProfile !== entry.profile) {
+    return fail('профиль передачи не совпадает с перечнем', { reg });
+  }
+
+  // Repeat-safe: if Step 1 already wrote handedOver: true before a crash, finish Step 2 cleanly.
+  const finishManifestCleanup = () => {
+    if (!realCandidateRoot) return;
+    const old = readProbeManifest(realCandidateRoot);
+    if (!old) return;
+    const saved = old.manifest.sessions.some(s => s.claudeId === claudeId)
+      ? writeProbeManifest(realCandidateRoot, {
+        ...structuredClone(old.manifest),
+        sessions: old.manifest.sessions.filter(s => s.claudeId !== claudeId),
+      })
+      : old;
+    const resolvedConfigDir = configDir ?? resolveProfileDirFromReady(inferredHome, entry.profile, realCandidateRoot, realMonoRoot);
+    syncProbeAfterManifestEdit({
+      root: realCandidateRoot,
+      monoRoot: realMonoRoot,
+      home: inferredHome,
+      profile: entry.profile,
+      configDir: resolvedConfigDir,
+      manifestInfo: saved,
+      nodeBin,
+      jqBin,
+    });
+  };
+
+  if (entry.handedOver) {
+    finishManifestCleanup();
+    return {
+      ok: true,
+      handedOver: true,
+      alreadyHandedOver: true,
+      isolated: false,
+      acceptanceFailed: false,
+      workRollback: false,
+      claudeId,
+      publicationNumber: entry.handedOverPubNumber ?? workPub.number,
+      root: realMonoRoot,
+    };
+  }
+
+  // Verify candidate root linkage and U25 work resolution before accepting handover.
+  if (!realCandidateRoot || !entry.root || fs.realpathSync(entry.root) !== realCandidateRoot) {
+    return fail('сессия не привязана к корню кандидата для передачи U25', { reg });
+  }
+  const cls = classifySession({
+    home: inferredHome,
+    claudeId,
+    profile: effectiveProfile,
+    journalFile,
+    workPublication: workPub,
+  });
+  if (cls.membership !== 'probe' || cls.root !== realCandidateRoot) {
+    return fail(cls.isolatedReason ?? 'нарушена связь сессии с манифестом кандидата', { reg });
+  }
+  const resolvedWork = resolveSessionPublication({
+    home: inferredHome,
+    classification: cls,
+    workPublication: workPub,
+    requestedMode: 'work',
+  });
+  if (!resolvedWork.ok || resolvedWork.root !== realMonoRoot) {
+    return fail(resolvedWork.reason ?? 'не подтверждена связь с рабочей публикацией', { reg });
+  }
+
+  // Condition 1: work publication adopted (candidate-2 adoption NEVER counts!).
+  if (!hasValidAdoption({ root: realMonoRoot, publication: workPub, profile: effectiveProfile, claudeId, journalFile })) {
+    return fail('сессия не приняла рабочую публикацию ' + workPub.number, { reg });
+  }
+  if (activeElapsedMs !== undefined && (!Number.isFinite(activeElapsedMs) || activeElapsedMs >= maxActiveMs)) {
+    return fail('истёк срок принятия рабочей публикации (60 с активного времени)', { reg });
+  }
+
+  // Condition 2: expected U12 rights decision ON THE WORK PUBLICATION (never confuse probe pub number!).
+  if (!rightsCheck || typeof rightsCheck !== 'object') {
+    return fail('отсутствует итог проверки прав U12 на рабочей публикации', { reg });
+  }
+  if (!rightsCheck.root || fs.realpathSync(rightsCheck.root) !== realMonoRoot || rightsCheck.publicationNumber !== workPub.number) {
+    return fail('проверка прав U12 относится к другому корню или номеру публикации', { reg });
+  }
+  if (rightsCheck.proved !== true || rightsCheck.decision !== 'разрешило бы') {
+    return fail('проверка прав U12 не дала ожидаемого разрешения: ' + (rightsCheck.reason ?? rightsCheck.decision ?? 'нет решения'), { reg });
+  }
+
+  // Condition 3: zero delivery attempts and zero new records in the project.
+  const totalDeliveries = (Number(rightsCheck.deliveryAttempts) || 0) + (Number(deliveryAttempts) || 0);
+  const totalNewRecords = (Number(rightsCheck.newProjectRecords) || 0) + (Number(newProjectRecords) || 0);
+  if (totalDeliveries !== 0 || totalNewRecords !== 0) {
+    return fail(`зафиксирована попытка доставки (${totalDeliveries}) или новые записи (${totalNewRecords})`, { reg });
+  }
+
+  // Step 1: durably record handedOver: true in test registry FIRST (crash before Step 2 still resolves by handedOver).
+  const now = new Date().toISOString();
+  const nextEntries = reg.entries.map(item =>
+    item.claudeId === claudeId
+      ? { ...item, handedOver: true, handedOverAt: now, handedOverPubNumber: workPub.number, updatedAt: now }
+      : item);
+  writeTestRegistry(realMonoRoot, nextEntries);
+
+  // Step 2: remove session row from candidate-2 manifest and refresh candidate pub + hook.
+  finishManifestCleanup();
+
+  return {
+    ok: true,
+    handedOver: true,
+    alreadyHandedOver: false,
+    isolated: false,
+    acceptanceFailed: false,
+    workRollback: false,
+    claudeId,
+    publicationNumber: workPub.number,
+    root: realMonoRoot,
+  };
+}
+
+// Check whether candidate-2 root may be cleaned up after U25 handover:
+// allowed ONLY when ALL acceptance sessions have handedOver === true and none are pending/isolated/dropped.
+export function canCleanupCandidateRoot(monoRoot, { home = null, candidateRoot, expectedSessionIds = null } = {}) {
+  const realMonoRoot = fs.realpathSync(monoRoot);
+  const realCandidateRoot = candidateRoot && stat(candidateRoot)?.isDirectory() ? fs.realpathSync(candidateRoot) : candidateRoot;
+  const reg = readTestRegistry(realMonoRoot);
+  if (reg.status !== 'ok') {
+    return { canCleanup: false, pendingIds: [], isolatedIds: [], reason: reg.error ?? 'перечень тестовых сессий нечитаем' };
+  }
+  const manifestInfo = realCandidateRoot ? readProbeManifest(realCandidateRoot) : null;
+  const manifestPending = (manifestInfo?.manifest?.sessions ?? []).map(s => s.claudeId);
+  const tracked = reg.entries.filter(e =>
+    e.purpose === 'acceptance' && (!realCandidateRoot || (e.root && stat(e.root)?.isDirectory() && fs.realpathSync(e.root) === realCandidateRoot)));
+  const pendingIds = new Set(manifestPending);
+  const isolatedIds = new Set();
+  for (const e of tracked) {
+    if (e.isolated) isolatedIds.add(e.claudeId);
+    else if (!e.handedOver && !e.retired) pendingIds.add(e.claudeId);
+  }
+  if (Array.isArray(expectedSessionIds)) {
+    for (const sid of expectedSessionIds) {
+      const row = reg.entries.find(e => e.claudeId === sid);
+      if (!row) {
+        isolatedIds.add(sid);
+      } else if (row.isolated) {
+        isolatedIds.add(sid);
+      } else if (!row.handedOver) {
+        pendingIds.add(sid);
+      }
+    }
+  }
+  const canCleanup = pendingIds.size === 0 && isolatedIds.size === 0;
+  return {
+    canCleanup,
+    pendingIds: [...pendingIds].sort(),
+    isolatedIds: [...isolatedIds].sort(),
+    reason: canCleanup ? null : 'корень кандидата сохраняется до передачи всех тестовых сессий',
+  };
 }
 
 // Atomic completion receipt FIRST, then mark retired in registry (U27).
@@ -1063,6 +1308,10 @@ export function classifySession({
       if (regEntry.retired) {
         membership = 'isolated';
         isolatedReason = 'сессия отмечена завершённой в перечне';
+        root = null;
+      } else if (regEntry.isolated) {
+        membership = 'isolated';
+        isolatedReason = regEntry.isolationReason ?? 'тестовая сессия изолирована';
         root = null;
       } else if (regEntry.handedOver) {
         // Handed-over acceptance session works on the work root while keeping inTestSources=true.
@@ -1754,6 +2003,133 @@ export function isTaggedU3Entry(entry, tag = null) {
   if (typeof cmd !== 'string') return false;
   if (tag !== null) return cmd.includes(`${U3_MARKER_PREFIX}${tag}\n`) || cmd.includes(`${U3_MARKER_PREFIX}${tag}'`);
   return cmd.includes(U3_MARKER_PREFIX);
+}
+
+// --- U12 Separate delivery-ban PreToolUse entry on mcp__ ---
+// Lists test session IDs and allowed read tools directly inside the command.
+// Never reads manifests, has no expiry, never skips subagents (agent_id),
+// non-background with onFailure: "block", removed ONLY when ALL listed IDs have completion receipts.
+
+export function isU12DeliveryBanEntry(entry) {
+  const cmd = entry?.hooks?.[0]?.command;
+  return typeof cmd === 'string' && cmd.includes(U12_DELIVERY_BAN_MARKER);
+}
+
+export function readU12DeliveryBanIds(entry) {
+  const cmd = entry?.hooks?.[0]?.command;
+  if (typeof cmd !== 'string' || !cmd.includes(U12_DELIVERY_BAN_MARKER)) return [];
+  const match = /^# ids:\s*(.*)$/mu.exec(cmd);
+  if (!match) return [];
+  return match[1].split(',').map(s => s.trim()).filter(validId);
+}
+
+export function buildU12DeliveryBanEntry({
+  sessionIds = [],
+  allowedReadTools = DEFAULT_U12_ALLOWED_READS,
+  jqBin = JQ_DEFAULT_BIN,
+}) {
+  const cleanIds = [...new Set(sessionIds)].filter(validId).sort();
+  const cleanReads = [...new Set(allowedReadTools)]
+    .filter(t => typeof t === 'string' && /^mcp__[\w-]+$/u.test(t))
+    .sort();
+  if (!cleanReads.length) throw new Error('Workbench: для запрета доставки U12 нужен список разрешённых чтений');
+  const idArms = cleanIds.map(shellQuote).join('|');
+  const readArms = cleanReads.map(shellQuote).join('|');
+  const scriptLines = [
+    U12_DELIVERY_BAN_MARKER,
+    `# ids: ${cleanIds.join(',')}`,
+    'input=$(cat) || exit 2',
+    '[ -n "$input" ] || exit 2',
+    `sid=$(printf '%s' "$input" | ${shellQuote(jqBin)} -er '.session_id | strings | select(length > 0)' 2>/dev/null) || exit 2`,
+    ...(cleanIds.length
+      ? ['case "$sid" in', `  ${idArms}) ;;`, '  *) exit 0 ;;', 'esac']
+      : ['exit 0']),
+    `tool=$(printf '%s' "$input" | ${shellQuote(jqBin)} -er '.tool_name | strings | select(length > 0)' 2>/dev/null) || exit 2`,
+    'case "$tool" in',
+    `  ${readArms}) exit 0 ;;`,
+    `  *) echo 'Workbench, U12: отправка записи запрещена для тестовой сессии.' >&2; exit 2 ;;`,
+    'esac',
+  ];
+  return {
+    matcher: '^mcp__',
+    hooks: [
+      {
+        type: 'command',
+        command: `/bin/sh -c ${shellQuote(scriptLines.join('\n'))}`,
+        timeout: BOUNDARY_HOOK_TIMEOUT_SEC,
+        onFailure: 'block',
+      },
+    ],
+  };
+}
+
+// Monotonically merges test session IDs into the single U12 delivery-ban entry;
+// never drops an active test ID while updating.
+export function upsertU12DeliveryBanHook(settingsFile, sessionIds, {
+  allowedReadTools = DEFAULT_U12_ALLOWED_READS,
+  jqBin = JQ_DEFAULT_BIN,
+} = {}) {
+  const existed = Boolean(stat(settingsFile));
+  const raw = existed ? readRegularFile(settingsFile) : null;
+  const doc = raw !== null ? JSON.parse(raw) : {};
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    throw new Error('Workbench: неверный формат settings.json: ' + settingsFile);
+  }
+  const existingList = Array.isArray(doc.hooks?.PreToolUse) ? doc.hooks.PreToolUse : [];
+  const prevEntry = existingList.find(isU12DeliveryBanEntry);
+  const mergedIds = [...new Set([...readU12DeliveryBanIds(prevEntry), ...sessionIds])].filter(validId).sort();
+  if (!mergedIds.length) return { updated: false, sessionIds: [] };
+  const entry = buildU12DeliveryBanEntry({ sessionIds: mergedIds, allowedReadTools, jqBin });
+  const filtered = existingList.filter(item => !isU12DeliveryBanEntry(item));
+  const nextDoc = {
+    ...doc,
+    hooks: {
+      ...(doc.hooks && typeof doc.hooks === 'object' && !Array.isArray(doc.hooks) ? doc.hooks : {}),
+      PreToolUse: [...filtered, entry],
+    },
+  };
+  atomicJson(settingsFile, nextDoc);
+  const readBack = JSON.parse(readRegularFile(settingsFile));
+  if (canonical(readBack) !== canonical(nextDoc)) {
+    throw new Error('Workbench: не подтверждена запись запрета доставки U12 ' + settingsFile);
+  }
+  return { updated: true, sessionIds: mergedIds };
+}
+
+// Removes the U12 delivery-ban entry ONLY when EVERY ID listed in it has a completion receipt (U27).
+export function removeU12DeliveryBanHook(settingsFile, monoRoot, { removeEmptyFile = false } = {}) {
+  const raw = readRegularFile(settingsFile);
+  if (raw === null) return { removed: false, pendingIds: [] };
+  const doc = JSON.parse(raw);
+  const list = Array.isArray(doc?.hooks?.PreToolUse) ? doc.hooks.PreToolUse : null;
+  if (!list) return { removed: false, pendingIds: [] };
+  const existing = list.filter(isU12DeliveryBanEntry);
+  if (!existing.length) return { removed: false, pendingIds: [] };
+  const listedIds = [...new Set(existing.flatMap(readU12DeliveryBanIds))].sort();
+  const retiredSet = new Set(listRetiredReceipts(monoRoot).map(r => r.claudeId));
+  const pendingIds = listedIds.filter(id => !retiredSet.has(id));
+  if (pendingIds.length > 0) {
+    return { removed: false, pendingIds };
+  }
+  const filtered = list.filter(item => !isU12DeliveryBanEntry(item));
+  const nextDoc = structuredClone(doc);
+  if (filtered.length > 0) {
+    nextDoc.hooks.PreToolUse = filtered;
+  } else {
+    delete nextDoc.hooks.PreToolUse;
+    if (!Object.keys(nextDoc.hooks).length) delete nextDoc.hooks;
+  }
+  if (removeEmptyFile && !Object.keys(nextDoc).length) {
+    fs.unlinkSync(settingsFile);
+    syncDir(path.dirname(settingsFile));
+    return { removed: true, pendingIds: [] };
+  }
+  atomicJson(settingsFile, nextDoc);
+  const readBack = JSON.parse(readRegularFile(settingsFile));
+  if (canonical(readBack) !== canonical(nextDoc)) {
+    throw new Error('Workbench: не подтверждено снятие запрета доставки U12 ' + settingsFile);
+  }
+  return { removed: true, pendingIds: [] };
 }
 
 // Preserves every foreign key and hook entry untouched; atomic write + read-back check.

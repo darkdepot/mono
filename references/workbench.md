@@ -127,6 +127,17 @@ record adoption, update `pack=$current` and continue silently without writing
 to the owner about the version or transition. Stop on verification error,
 preserve the assignment and follow recovery.
 
+For U12 local Handoff rights verification in test sessions (any Claude ID present
+in U27 sources, including `publication.testIds` and completion receipts), `before --role handoff`
+always returns the local `handoff-check` role with zero Linear write tools and explicit
+`disallowedTools`, guarded by a separate non-background `PreToolUse` delivery-ban hook on `^mcp__`
+(`onFailure: "block"`). The parent, `handoff-check`, and `handoff-linear-scout` read only the
+assigned project; `handoff-check` writes its proposed `mcp__linear__save_comment` JSON to a local
+file, and `after` evaluates that description through the real `inspect`/`replay` path using the
+checked bundle's work Handoff rights (`разрешило бы`, `отказ`, or `недоказательство` on early
+mode/connection refusal) with zero delivery attempts. U25 hands over acceptance sessions one by
+one only after work adoption, expected U12 allow, and zero deliveries.
+
 ```sh
 current=$(node "$pack/scripts/workbench-install.mjs") || exit 1
 pack="$current"

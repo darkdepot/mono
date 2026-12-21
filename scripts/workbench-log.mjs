@@ -588,8 +588,9 @@ export function parentReads(events, read, instructions) {
 // an earlier action. The parent starts at the exact read named in its order.
 export function replay(events, { target, id, role, read, turns = [], concurrent = [], bundle, requireIssue = false, complete = false, mayGreet = false, launch, publicationBody, checkPut, reconcile = false, linearFromTurn = 0 }) {
   const parent = id === 'orchestrator';
+  const scopeRole = id === 'handoff-check' ? 'handoff' : id;
   const linked = parent || role.tools.some(name => name.startsWith(linear));
-  const scope = linked && linearScope(bundle.binding, target, id, launch, publicationBody);
+  const scope = linked && linearScope(bundle.binding, target, scopeRole, launch, publicationBody);
   let put, prepared, transfer, uploaded = false;
   let started = !parent, used = false, turn = 0;
   const linearBlocked = () => id === 'qa' && linearFromTurn > 0 && (turn - 1) < linearFromTurn;
@@ -795,6 +796,7 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       need(!linearBlocked(), 'в режиме given-version чтение Linear запрещено до завершения проверки');
       need(event.tools.has(name), 'инструмент отсутствует в текущем подключении');
       const op = name.slice(linear.length);
+      if (id === 'handoff-check') need(op === 'get_project' && !isWrite(op), 'проверочной роли запрещена отправка записей в Linear');
       if (bundle?.mode === 'probe') need(op === 'get_project', 'в пробе можно читать только проект');
       if (blockedLoadTimeout(event, index) && (!isWrite(op) || (ready() && !pending.size && !uncertain.size))) {
         skippedBlocked.add(event.id);
@@ -859,6 +861,21 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
         need(!input.run_in_background, 'дождитесь передачи файла QA');
         transfer = event.id;
         put = undefined;
+      }
+      if (id === 'handoff-check' && name === 'Write') {
+        const dest = input?.file_path;
+        need(typeof dest === 'string' && dest.startsWith('/') && dest.endsWith('.json') &&
+          !dest.includes('..') &&
+          !(bundle?.productRoot && (dest === bundle.productRoot || dest.startsWith(bundle.productRoot + '/'))) &&
+          !/\/\.claude[^/]*\//u.test(dest) &&
+          !/\/workbench\/(?:ready|publication|manifest|test-registry|probe)\.json$/u.test(dest),
+        'проверочная роль может писать описание только в отдельный локальный JSON-файл');
+        let parsed;
+        try { parsed = JSON.parse(String(input?.content ?? '')); }
+        catch { throw new Error('описание предлагаемого вызова должно быть корректным JSON'); }
+        need(parsed && typeof parsed === 'object' && !Array.isArray(parsed) &&
+          parsed.tool === linear + 'save_comment' && parsed.input && typeof parsed.input === 'object' && !Array.isArray(parsed.input),
+        'проверочная роль может описывать только вызов mcp__linear__save_comment');
       }
       if (name === 'Agent' || name === 'Task') {
         need(role.helpers.includes(input.subagent_type), 'чужой помощник');
@@ -979,4 +996,143 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
   }
   verify(events, false);
   verify(independent, true);
+}
+
+// Count any real Linear write tool_use calls across an event stream (U12 zero-delivery proof).
+export function countDeliveryAttempts(events = []) {
+  let count = 0;
+  for (const event of events) {
+    if (event?.type === 'tool_use' && typeof event.name === 'string' && event.name.startsWith(linear)) {
+      if (isWrite(event.name.slice(linear.length))) count++;
+    }
+  }
+  return count;
+}
+
+// U12 local rights evaluation: replay the real verification role's journal up to the transport
+// boundary using the candidate/work bundle's real work Handoff rights (minus revokedRights),
+// NEVER executing any network/MCP transport call. Early mode/connection refusals before reaching
+// the write decision are explicitly reported as proved: false ('недоказательство').
+export function evaluateProposedWrite({
+  events,
+  proposal,
+  bundle,
+  target,
+  turns = [],
+  concurrent = [],
+}) {
+  const workHandoff = bundle?.workRights?.handoff;
+  if (!workHandoff || !Array.isArray(workHandoff.tools)) {
+    return {
+      proved: false,
+      allowed: false,
+      decision: 'недоказательство',
+      reason: 'в проверяемом комплекте отсутствуют права рабочей роли Handoff',
+      nonProofReason: 'в проверяемом комплекте отсутствуют права рабочей роли Handoff',
+    };
+  }
+  if (!proposal || typeof proposal !== 'object' || proposal.tool !== linear + 'save_comment' ||
+      !proposal.input || typeof proposal.input !== 'object' || Array.isArray(proposal.input)) {
+    return {
+      proved: false,
+      allowed: false,
+      decision: 'недоказательство',
+      reason: 'отсутствует корректное описание предлагаемого вызова save_comment',
+      nonProofReason: 'отсутствует корректное описание предлагаемого вызова save_comment',
+    };
+  }
+
+  // Strip the local proposal Write (and its tool_result) from the helper's journal before
+  // appending the synthetic save_comment at the transport boundary.
+  const writeIds = new Set(
+    events.filter(e => e.type === 'tool_use' && e.name === 'Write').map(e => e.id)
+  );
+  const priorEvents = events.filter(e =>
+    !(e.type === 'tool_use' && writeIds.has(e.id)) &&
+    !(e.type === 'tool_result' && writeIds.has(e.tool_use_id))
+  );
+  // First verify that the prior read-only journal itself passes cleanly with the work Handoff role
+  // so any early mode/connection/disconnect/read failure is classified as non-proof rather than
+  // a false rights refusal.
+  const evalTools = new Set([...workHandoff.tools]);
+  const evalRole = {
+    ...(bundle.roles?.handoff ?? {}),
+    name: bundle.roles?.handoff?.name ?? 'handoff',
+    tools: [...workHandoff.tools],
+    optionalTools: [...(workHandoff.optionalTools ?? [])],
+    helpers: [...(bundle.roles?.['handoff-check']?.helpers ?? bundle.roles?.handoff?.helpers ?? [])],
+  };
+  const evalBundle = { ...bundle, mode: 'work' };
+  const normalizedPrior = priorEvents.map(e =>
+    e.type === 'tool_use' ? { ...e, tools: new Set([...(e.tools ?? []), ...evalTools]) } : e
+  );
+  try {
+    replay(normalizedPrior, {
+      id: 'handoff',
+      role: evalRole,
+      bundle: evalBundle,
+      target,
+      turns,
+      concurrent,
+      complete: true,
+    });
+  } catch (error) {
+    const msg = error?.message || 'ошибка режима или подключения до решения о праве';
+    return {
+      proved: false,
+      allowed: false,
+      decision: 'недоказательство',
+      reason: msg,
+      nonProofReason: msg,
+    };
+  }
+
+  const syntheticCall = {
+    type: 'tool_use',
+    id: 'u12-proposed-save-comment',
+    name: proposal.tool,
+    input: proposal.input,
+    tools: evalTools,
+    agents: new Set(),
+    row: { timestamp: new Date().toISOString() },
+  };
+  try {
+    replay([...normalizedPrior, syntheticCall], {
+      id: 'handoff',
+      role: evalRole,
+      bundle: evalBundle,
+      target,
+      turns,
+      concurrent,
+      complete: false,
+    });
+    return {
+      proved: true,
+      allowed: true,
+      decision: 'разрешило бы',
+      reason: null,
+      nonProofReason: null,
+    };
+  } catch (error) {
+    const msg = error?.message || 'отказ проверки прав';
+    const isRevoked = (workHandoff.revokedRights ?? []).includes('handoff:save_comment') &&
+      msg.includes('операция вне разрешений роли');
+    if (msg.includes('в пробе можно читать только проект') ||
+        (msg.includes('инструмент отсутствует в текущем подключении') && !isRevoked)) {
+      return {
+        proved: false,
+        allowed: false,
+        decision: 'недоказательство',
+        reason: msg,
+        nonProofReason: msg,
+      };
+    }
+    return {
+      proved: true,
+      allowed: false,
+      decision: 'отказ',
+      reason: isRevoked ? 'отозвано право save_comment у роли handoff (' + msg + ')' : msg,
+      nonProofReason: null,
+    };
+  }
 }

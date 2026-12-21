@@ -557,6 +557,9 @@ export function publishProbe(location, bundles, target, options = {}) {
     syncDir(path.dirname(file));
     return;
   }
+  if (target.revokedRights?.length) {
+    requireState(target.mode === 'probe', 'рабочий корень не принимает отзыв прав кандидата');
+  }
   const previousReady = contents(location.file);
   if (!labeled) {
     requireState(prior === null && previousReady === null, 'сначала завершите прежнюю пробу командой cleanup');
@@ -678,6 +681,7 @@ export async function registerAntigravityPackRoot({ root, home, expected, plugin
 }
 
 export function publishWorkbench(location, journal, persist, places, expected, pubOptions = {}) {
+  requireState(!(pubOptions?.revokedRights?.length), 'рабочий корень не принимает отзыв прав кандидата');
   const settings = () => {
     const entries = expected.tree.has('scripts/workbench-products.mjs')
       ? registrations(path.join(location.root, 'workbench/products.json')) : [];
@@ -961,6 +965,7 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
   closedInstall(root);
   const ready = JSON.parse(before);
   requireState(ready?.mode === 'work' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(ready.version) &&
+    !(ready.revokedRights?.length) &&
     (ready.productRoot ?? null) === (productRoot ?? null) && ready.packRoot === firstPack(ready, home), 'не подтверждена полная установка');
   checkAntigravityPointer(ready, home);
   const pub = readPublication(root, { home, mode: 'work', allowLegacyPub0: true });
@@ -1219,8 +1224,9 @@ function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = b
   for (const { name: profile, dir } of profiles) {
     const connectors = ready.connectors?.[profile];
     requireState(connectors, 'нет подключений профиля ' + profile);
+    const revokedRights = ready.mode === 'probe' ? (ready.revokedRights ?? []) : [];
     const bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: ready.mode,
-      hookRoot: path.join(root, 'hooks'), connectors });
+      hookRoot: path.join(root, 'hooks'), connectors, revokedRights });
     requireState(bundle.version === ready.version && bundle.fingerprint === ids[profile],
       'устаревшая сборка ' + binding.product + ' ' + profile);
     verifyWorkbenchBundle({ bundle, configDir: dir, cwd, agents: agentsDir(dir, { home, allowedOwners }), home, allowedOwners }, snapshots);

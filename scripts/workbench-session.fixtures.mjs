@@ -2988,8 +2988,8 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   ok(manage('cleanup'));
   fs.unlinkSync(alias);
   assert.equal(fs.existsSync(pointer), false);
-  assert.equal(fs.readdirSync(agents).length, 35);
-  assert.equal(fs.readdirSync(path.join(isolated, '.claude-depot/agents')).length, 34);
+  assert.equal(fs.readdirSync(agents).length, 36);
+  assert.equal(fs.readdirSync(path.join(isolated, '.claude-depot/agents')).length, 35);
   assert.equal(fs.readFileSync(modified, 'utf8'), 'my change');
   assert.deepEqual(fs.readFileSync(original.pointer), work);
   assert.deepEqual(fs.readFileSync(personal), savedSettings);
@@ -3402,7 +3402,7 @@ test('compaction preserves earlier authorization, denied actions, conflicting ob
 test('MONO-858: losing a Linear tool during auto-compaction stops a running helper just like explicit removal', t => {
   const f = fixture(t, 'claude');
   const allRoles = Object.values(f.roles).map(entry => entry.name);
-  assert.equal(allRoles.length, 34);
+  assert.equal(allRoles.length, 35);
   const fullTools = f.parent[1].attachment.addedNames;
   assert.ok(fullTools.includes(linear + 'get_project') && fullTools.includes(linear + 'save_issue'));
   const withoutGetProject = fullTools.filter(name => name !== linear + 'get_project');

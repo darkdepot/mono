@@ -24,6 +24,7 @@ import {
   installBoundaryScript,
   inspectJournalIdentity,
   isTaggedU3Entry,
+  isU12DeliveryBanEntry,
   listRetiredReceipts,
   markPublicationReady,
   monoStateRoot,
@@ -38,6 +39,7 @@ import {
   receiptFile,
   recordAdoption,
   removeSettingsHook,
+  removeU12DeliveryBanHook,
   reserveTestSession,
   resolveSessionPublication,
   retargetTestSession,
@@ -635,10 +637,16 @@ test('U27 three-axis classification, probe root isolation, crash-safe retargetin
   fs.writeFileSync(receiptFile(monoRoot, 'wb-acc-1', 'cl-acc-1'), '');
   assert.equal(classifySession({ home, claudeId: 'cl-acc-1', profile: 'claude' }).membership, 'isolated');
 
-  // Out-of-process probe cleanup removes ONLY its labeled entry (repeat-safe), preserving work & foreign settings.
+  // Out-of-process probe cleanup removes ONLY its labeled entry (repeat-safe), preserving work & foreign settings;
+  // U12 delivery ban stays until all listed test IDs have completion receipts!
   cleanupLabeledProbe({ home, workRoot: monoRoot, label: 'cand1' });
   cleanupLabeledProbe({ home, workRoot: monoRoot, label: 'cand1' }); // repeat-safe
   cleanupLabeledProbe({ home, workRoot: monoRoot, label: 'cand2' });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(claude, 'settings.json'), 'utf8')).hooks.PreToolUse.some(isU12DeliveryBanEntry), true,
+    'U12 delivery ban must stay until every listed ID has a completion receipt');
+  retireTestSession(monoRoot, { workbenchId: 'wb-acc-2', claudeId: 'cl-acc-2', profile: 'claude', purpose: 'acceptance' });
+  retireTestSession(monoRoot, { workbenchId: 'wb-prb-1', claudeId: 'cl-prb-1', profile: 'claude', purpose: 'probe' });
+  assert.equal(removeU12DeliveryBanHook(path.join(claude, 'settings.json'), monoRoot).removed, true);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(claude, 'settings.json'), 'utf8')), JSON.parse(workSettingsBefore));
 
   // Without live probe roots, corrupt registry does NOT block install and testIds carries forward from prior publication!

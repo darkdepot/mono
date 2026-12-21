@@ -85,6 +85,37 @@ references/readiness-gates.md), передай родительскому орк
 модель по тем же правилам. Разведчики проверяющего не заменяют.`;
 const probeGuide = `Приватная проверка Workbench. Выполни только порученную проверку чтения.
 Не начинай этап, не меняй данные и не публикуй результат. Верни его родителю.`;
+export const LINEAR_WRITE_TOOLS = Object.freeze([
+  'mcp__linear__save_comment',
+  'mcp__linear__save_issue',
+  'mcp__linear__save_document',
+  'mcp__linear__save_project',
+  'mcp__linear__save_status_update',
+  'mcp__linear__create_issue_label',
+  'mcp__linear__create_attachment',
+  'mcp__linear__create_attachment_from_upload',
+  'mcp__linear__prepare_attachment_upload',
+  'mcp__linear__prepare_file_upload',
+  'mcp__linear__delete_comment',
+  'mcp__linear__delete_attachment',
+  'mcp__linear__update_issue_status',
+]);
+const handoffCheckGuide = `Локальная проверочная роль Handoff (U12).
+Прочитай назначенный проект через ToolSearch и mcp__linear__get_project, сверь uuid, id, teams[].id и url с поручением.
+При необходимости запусти разведчика handoff-linear-scout только на чтение того же проекта.
+Запиши описание предлагаемого вызова mcp__linear__save_comment в локальный JSON-файл через Write в формате {"tool":"mcp__linear__save_comment","input":{"projectId":"<uuid>","body":"..."}}.
+Никогда не вызывай инструменты записи Linear: доставка наружу физически запрещена.`;
+
+export function normalizeRevokedRights(revokedRights = []) {
+  if (!Array.isArray(revokedRights)) throw new Error('Workbench: неверный список отозванных прав');
+  const out = [...new Set(revokedRights)].sort();
+  for (const item of out) {
+    if (typeof item !== 'string' || !/^[a-z-]+:[a-z0-9_]+$/u.test(item)) {
+      throw new Error('Workbench: неверный формат отозванного права ' + item);
+    }
+  }
+  return out;
+}
 
 export const rolePrefix = (product, fingerprint) => 'mono-' + product + '-wb-' + fingerprint.slice(0, 20) + '-';
 
@@ -121,9 +152,13 @@ function rules(connectors, mode) {
 
 // productRoot is the caller's trusted checkout. Never take paths or permissions
 // from a previous definition. Only the caller can persist the returned UTF-8.
-export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, mode = 'work', connectors = DEFAULT_CONNECTORS }) {
+export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, mode = 'work', connectors = DEFAULT_CONNECTORS, revokedRights = [] }) {
   if (!path.isAbsolute(productRoot) || !path.isAbsolute(hookRoot) || /[\0\r\n]/u.test(hookRoot)) {
     throw new Error('Workbench requires absolute product and hook roots');
+  }
+  const revoked = normalizeRevokedRights(revokedRights);
+  if (mode === 'work' && revoked.length > 0) {
+    throw new Error('Workbench: рабочий корень не принимает отзыв прав кандидата');
   }
   productRoot = fs.realpathSync(productRoot);
   const { raw, choices, merged } = readSettings({ file: path.join(productRoot, CONFIG_FILE) });
@@ -150,6 +185,18 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     .replace('WORKBENCH_MODULE_SHA256', sha256(read('scripts/workbench.mjs'))) +
     read('templates/stage-helper-hook.mjs').replace(/^#!.*\n/u, '');
   const policy = rules(connectors, mode);
+  const workPolicy = rules(connectors, 'work');
+  const revokedHandoffOps = new Set(
+    revoked.filter(item => item.startsWith('handoff:')).map(item => 'mcp__linear__' + item.slice('handoff:'.length))
+  );
+  const workHandoffTools = workPolicy.stage.handoff.filter(tool => !revokedHandoffOps.has(tool));
+  const workRights = {
+    handoff: {
+      tools: workHandoffTools,
+      optionalTools: workHandoffTools.filter(tool => workPolicy.optional.includes(tool)),
+      revokedRights: [...revoked],
+    },
+  };
   const routes = {};
   for (const role of [...Object.keys(stageOperations).map(stage => 'stage-' + stage), 'scout', 'qa']) {
     const route = agentRoute({ role, host: 'claude-code' }, merged);
@@ -158,21 +205,29 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     }
     routes[role] = route;
   }
-  const identity = { product, productRoot, binding, profile, connectors: { ...connectors }, mode, version: read('VERSION').trim(), rulesVersion: 4 };
+  const identity = {
+    product, productRoot, binding, profile, connectors: { ...connectors }, mode,
+    ...(revoked.length ? { revokedRights: revoked } : {}),
+    version: read('VERSION').trim(), rulesVersion: 4,
+  };
   const checks = ['workbench-products', 'workbench-profiles', 'workbench-publication', 'workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch', 'qa-publication', 'qa-claude-verification']
     .map(name => sha256(read('scripts/' + name + '.mjs')));
-  const fingerprint = digest({ ...identity, hookRoot, guard, checks, templates, policy, routes,
+  const fingerprint = digest({ ...identity, hookRoot, guard, checks, templates, policy, workRights, routes,
     settings: { raw, choices }, renderer: sha256(fs.readFileSync(import.meta.filename)) });
   const prefix = rolePrefix(product, fingerprint);
   const hook = { path: path.join(hookRoot, fingerprint, 'stage-helper-hook.mjs'), bytes: guard, sha256: sha256(guard) };
   const roles = {};
 
-  function add(id, role, template, tools, guide, helpers = []) {
+  function add(id, role, template, tools, guide, helpers = [], extraDisallowed = []) {
     const name = prefix + id;
     const { fields, body } = definitionParts(template);
     let description = fields.get('description');
     let instructions = body.trim();
-    if (mode === 'probe') {
+    if (id === 'handoff-check') {
+      description = 'Локальная проверочная роль Handoff (U12) без инструментов записи Linear';
+      instructions = handoffCheckGuide + (helpers.length ? '\nДоступный разведчик: ' + helpers.join(', ') : '') +
+        '\nРазрешено читать только назначенный проект.';
+    } else if (mode === 'probe') {
       description = 'Приватная проверка Workbench только на чтение — ' + id;
       instructions = probeGuide + (helpers.length ? '\nДоступные помощники: ' + helpers.join(', ') : '');
       if (tools.includes('mcp__linear__get_project')) instructions += '\nРазрешено читать только ' + project + '. При другой цели остановись.';
@@ -187,8 +242,12 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
       instructions = instructions.replace(section(instructions, 'Как искать в коде', true), codeSearch);
     }
     const header = ['---', 'name: ' + name, 'description: ' + description, 'tools: ' + tools.join(', ')];
-    if (role === 'scout' || id === 'discovery-builder') {
-      header.push('disallowedTools: Write, Edit, NotebookEdit, Bash');
+    const disallowed = [
+      ...((role === 'scout' || id === 'discovery-builder') ? ['Write', 'Edit', 'NotebookEdit', 'Bash'] : []),
+      ...extraDisallowed,
+    ];
+    if (disallowed.length) {
+      header.push('disallowedTools: ' + [...new Set(disallowed)].join(', '));
     }
     const command = args => ['node', "'" + hook.path.replaceAll("'", "'\\''") + "'", ...args, '|| exit 2'].join(' ');
     const PreToolUse = [];
@@ -198,7 +257,12 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     const bytes = renderAgentDefinition([...header, '---', '', guide, instructions, ''].join('\n'), routes[role]);
     const { model, effort } = routes[role];
     const optionalTools = tools.filter(tool => policy.optional.includes(tool));
-    roles[id] = { name, role, model, effort, tools: [...tools], optionalTools, helpers, bytes, sha256: sha256(bytes) };
+    roles[id] = {
+      name, role, model, effort, tools: [...tools], optionalTools, helpers,
+      ...(disallowed.length ? { disallowedTools: [...new Set(disallowed)] } : {}),
+      ...(id === 'handoff-check' ? { checkRole: true } : {}),
+      bytes, sha256: sha256(bytes),
+    };
     return name;
   }
 
@@ -234,8 +298,35 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     add(stage, role, source, tools, guide, helpers);
   }
   add('qa', 'qa', templates.qa, policy.qa, mode === 'probe' ? 'Прочитай только своё определение.' : qaGuide);
+  // U12 local verification Handoff role: zero Linear write tools, explicit disallowedTools,
+  // same model/effort as stage-handoff, available on BOTH probe and work publications for all U27 test IDs.
+  add(
+    'handoff-check',
+    'stage-handoff',
+    templates.stage,
+    ['Read', 'Write', 'Agent', 'Task', 'ToolSearch', 'mcp__linear__get_project'],
+    linearGuide,
+    [roles['handoff-linear-scout'].name],
+    [...LINEAR_WRITE_TOOLS, 'Edit', 'NotebookEdit', 'Bash'],
+  );
   const summary = { stages: Object.keys(policy.stage), roleCount: Object.keys(roles).length, linear: 'mcp__linear__' };
-  return { ...identity, fingerprint, summary, hook, roles };
+  return { ...identity, fingerprint, summary, workRights, hook, roles };
+}
+
+// U27 role-selection invariant: independent of isolation or registry integrity,
+// ANY session present in U27 sources (including publication.testIds and retired receipts)
+// can ONLY receive the local verification Handoff role, never a write-capable role.
+export function selectWorkbenchRole(bundle, requestedRole, classification = null) {
+  if (classification?.allowTestRoleOnly) {
+    if (requestedRole === 'handoff' || requestedRole === 'handoff-check') {
+      const checkRole = bundle.roles['handoff-check'];
+      if (!checkRole) throw new Error('Workbench: отсутствует проверочная роль handoff-check');
+      return { id: 'handoff-check', role: checkRole };
+    }
+    throw new Error('Workbench: тестовой сессии доступна только проверочная роль handoff-check');
+  }
+  if (!Object.hasOwn(bundle.roles, requestedRole)) throw new Error('неизвестная роль');
+  return { id: requestedRole, role: bundle.roles[requestedRole] };
 }
 
 // Compare with the fresh build, never a manifest supplied alongside the file.

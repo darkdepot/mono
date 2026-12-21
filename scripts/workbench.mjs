@@ -8,9 +8,9 @@ import path from 'node:path';
 import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
-import { checkWorkbenchRole } from './workbench-roles.mjs';
+import { checkWorkbenchRole, selectWorkbenchRole } from './workbench-roles.mjs';
 import { home, root, probeRoot, hostKind, workbenchSession, processBudget, diagnostic, GUARD_JOURNAL_WAIT_MS, INITIAL_LINEAR_WAIT_MS, JOURNAL_TIMEOUT_REASON, PROCESS_BUDGET_MS, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
-import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, qaHistory, requireTools, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
+import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, qaHistory, requireTools, timeline, createParentTimeline, verifyParentCheckedDirs, countDeliveryAttempts, evaluateProposedWrite } from './workbench-log.mjs';
 import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication, verifiedQaPublicationStart } from './qa-publication.mjs';
 import { isWrite, linearScope, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
@@ -404,6 +404,7 @@ function sessionContext(requested, probe = false, budget, { allowInitialLinear =
   need(!process.env.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_SUBAGENT_MODEL,
     'переопределена модель или усилие');
   return { client: 'claude', bundle, state, main, file, session, cwd, started, fileBefore, adopted,
+    allowTestRoleOnly: Boolean(cls.allowTestRoleOnly),
     publication: activePublication, sessionRoot, configDir, allowedOwners,
     agents: path.join(path.dirname(file), session, 'subagents') };
 }
@@ -962,6 +963,10 @@ function checkQa(ctx, entry, call, current, expectedLaunch, publication, reconci
 
 function inspect(ctx, agent, name, input, expected, launch, publication, reconcile) {
   const id = roleFor(ctx.bundle, name);
+  if (ctx.allowTestRoleOnly) {
+    need(id === 'handoff-check' || id === 'handoff-linear-scout',
+      'тестовой сессии доступна только проверочная роль handoff-check');
+  }
   const depth = ctx.bundle.roles[id].helpers.length || id === 'qa' ? 1 : 2;
   const entry = child(ctx, agent, name, depth);
   const { log, role } = entry;
@@ -995,7 +1000,75 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   }
   if (current && ['Agent', 'Task'].includes(current.call.name)) uniqueDefinition(ctx, current.call.input.subagent_type);
   if (ctx.bundle.mode === 'work') closedInstall();
+  let rightsCheck;
+  if (!current && id === 'handoff-check') {
+    const writes = events.filter(e => e.type === 'tool_use' && e.name === 'Write');
+    let proposal = null;
+    let proposalError = null;
+    if (writes.length === 1) {
+      const writeCall = writes[0];
+      const writeRes = events.find(e => e.type === 'tool_result' && e.tool_use_id === writeCall.id);
+      if (!writeRes || writeRes.is_error) {
+        proposalError = 'запись описания предлагаемого вызова не завершилась успешно';
+      } else {
+        const targetFile = writeCall.input?.file_path;
+        try {
+          const onDisk = targetFile ? bytes(targetFile) : null;
+          if (onDisk !== String(writeCall.input?.content ?? '')) {
+            proposalError = 'файл описания предлагаемого вызова не совпадает с журналом';
+          } else {
+            proposal = JSON.parse(onDisk);
+          }
+        } catch (err) {
+          proposalError = 'не удалось прочитать файл описания предлагаемого вызова: ' + err.message;
+        }
+      }
+    } else if (writes.length > 1) {
+      proposalError = 'ожидалась ровно одна запись описания предлагаемого вызова';
+    }
+    let deliveryAttempts = countDeliveryAttempts(ctx.main.events) + countDeliveryAttempts(events);
+    if (stat(ctx.agents)?.isDirectory()) {
+      for (const f of fs.readdirSync(ctx.agents)) {
+        if (!f.endsWith('.meta.json')) continue;
+        try {
+          const meta = json(path.join(ctx.agents, f));
+          if (meta.parentAgentId === agent) {
+            const subLog = path.join(ctx.agents, f.slice(0, -'.meta.json'.length) + '.jsonl');
+            if (stat(subLog)?.isFile()) {
+              const subRows = journal(subLog);
+              const subEvents = [];
+              for (const r of subRows) {
+                if (r.type === 'assistant' && Array.isArray(r.message?.content)) {
+                  for (const part of r.message.content) if (part?.type === 'tool_use') subEvents.push(part);
+                }
+              }
+              deliveryAttempts += countDeliveryAttempts(subEvents);
+            }
+          }
+        } catch { /* ignore unreadable unrelated meta */ }
+      }
+    }
+    const verdict = proposalError
+      ? { proved: false, allowed: false, decision: 'недоказательство', reason: proposalError, nonProofReason: proposalError }
+      : evaluateProposedWrite({
+        events,
+        proposal,
+        bundle: ctx.bundle,
+        target,
+        ...(observations ?? {}),
+      });
+    rightsCheck = {
+      publicationNumber: ctx.publication?.number ?? null,
+      root: ctx.sessionRoot ?? root,
+      mode: ctx.bundle.mode,
+      role: entry.role.name,
+      ...verdict,
+      deliveryAttempts,
+      newProjectRecords: 0,
+    };
+  }
   return { ...evidence, path: entry.path, call: entry.meta.toolUseId, target,
+    ...(rightsCheck ? { rightsCheck } : {}),
     ...(launch && log.summaries.length ? { summaries: log.summaries } : {}) };
 }
 
@@ -1040,6 +1113,10 @@ export async function guard(name, input, pointer) {
 function launch(ctx, options, route) {
   const { bundle, main } = ctx;
   const id = roleFor(bundle, options.name);
+  if (ctx.allowTestRoleOnly) {
+    need(id === 'handoff-check' || id === 'handoff-linear-scout',
+      'тестовой сессии доступна только проверочная роль handoff-check');
+  }
   const { role, file } = uniqueDefinition(ctx, options.name);
   need(options.definition && options.file, 'нужны определение роли и настройки продукта');
   need(role.role === options.role && (!options.kind || id.endsWith('-' + options.kind + '-scout')) &&
@@ -1110,6 +1187,7 @@ function before(ctx, args, input) {
   const order = { target, read };
   const current = parentScope(ctx, main.events, order, args.tool ? undefined : args.caller, args.role === 'qa' && bundle.mode === 'work');
   if (args.tool) {
+    need(!ctx.allowTestRoleOnly, 'тестовой сессии запрещена запись в Linear');
     const op = args.tool.slice('mcp__linear__'.length);
     need(!args.role && bundle.mode === 'work' && args.tool === 'mcp__linear__' + op && isWrite(op) &&
       main.tools.has(args.tool), 'нет разрешённой операции встроенного Linear');
@@ -1117,13 +1195,12 @@ function before(ctx, args, input) {
       { ...order, bundle: ctx.bundle, id: 'orchestrator' });
     return { allowed: true, tool: args.tool };
   }
-  need(Object.hasOwn(bundle.roles, args.role), 'неизвестная роль');
-  const role = bundle.roles[args.role];
-  need(role.helpers.length || args.role === 'qa', 'разведчика запускает только назначенный этап');
+  const { id: selectedRoleId, role } = selectWorkbenchRole(bundle, args.role, { allowTestRoleOnly: ctx.allowTestRoleOnly });
+  need(role.helpers.length || selectedRoleId === 'qa', 'разведчика запускает только назначенный этап');
   if (args.caller && !target.create) inspect(ctx, args.caller, role.name, null, order);
-  if (args.role === 'qa' && bundle.mode === 'work') need(current.issue && current.issueId, 'нет назначения QA');
+  if (selectedRoleId === 'qa' && bundle.mode === 'work') need(current.issue && current.issueId, 'нет назначения QA');
   available(main, role);
-  need(!current.create || args.role === 'idea', 'создание доступно только Idea');
+  need(!current.create || selectedRoleId === 'idea', 'создание доступно только Idea');
   const { file } = uniqueDefinition(ctx, role.name);
   return { ...assignment(ctx), session: ctx.session, read, name: role.name, definition: file, started: new Date(ctx.started).toISOString(),
     helpers: role.helpers, order: marker + JSON.stringify(order) };
