@@ -19,6 +19,7 @@ import {
   classifyFreshness,
   classifySession,
   collectTestIds,
+  discoverKnownSessionIds,
   hasValidAdoption,
   installBoundaryScript,
   inspectJournalIdentity,
@@ -50,10 +51,13 @@ import { evaluateBoundary } from './workbench-boundary.mjs';
 import { cleanupLabeledProbe, prepareLabeledProbe } from './workbench-probe.mjs';
 import { diagnostic } from './workbench-host.mjs';
 import { checkWorkbenchRole } from './workbench-roles.mjs';
-import { NOT_INSTALLED } from './workbench-profiles.mjs';
+import { NOT_INSTALLED, antigravityPackDir } from './workbench-profiles.mjs';
 import { timeline } from './workbench-log.mjs';
 import { pathToFileURL } from 'node:url';
 import { installPack } from './pack-install.mjs';
+import { registerAntigravityPackRoot } from './workbench-install.mjs';
+import { AGY_INSTALL_METADATA } from './pack-catalog.mjs';
+import { agyTreeDigest } from './pack-catalog.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub } from './fixtures/workbench.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
@@ -832,4 +836,169 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
   assert.equal(pubAfterRollback.version, '1.2.0');
   assert.equal(pubAfterRollback.ready, true);
   assert.equal(JSON.parse(fs.readFileSync(path.join(claude, 'settings.json'), 'utf8')).customKey, 'keep-foreign');
+
+  // 4. Regression checks for Astra round-1 blockers #1, #2, #3, #7 on the live installed v1.2.0 tree:
+  // #1: Fresh orchestrator started strictly > readyAt passes U10 CLI WITHOUT adoption.
+  const afterReadySec = Math.ceil((Date.parse(pubAfterRollback.readyAt) + 5000) / 1000) * 1000;
+  const freshDate = new Date(afterReadySec);
+  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const pad2 = n => String(n).padStart(2, '0');
+  const freshLstart = `${days[freshDate.getUTCDay()]} ${months[freshDate.getUTCMonth()]} ${String(freshDate.getUTCDate()).padStart(2, ' ')} ${pad2(freshDate.getUTCHours())}:${pad2(freshDate.getUTCMinutes())}:${pad2(freshDate.getUTCSeconds())} ${freshDate.getUTCFullYear()}`;
+  const freshIso = freshDate.toISOString();
+  const freshStub = path.join(tmp, 'fresh-stub.mjs');
+  fs.writeFileSync(freshStub, fs.readFileSync(workerProcessStub(home), 'utf8').replaceAll('Sun Dec 13 10:00:00 2026', freshLstart));
+  writeSessionFile(claude, 98765001, { sessionId: 'orch-fresh-u10', cwd: product, procStart: freshLstart, version: '2.1.300' });
+  writeJournal(claude, product, 'orch-fresh-u10', [
+    { type: 'user', sessionId: 'orch-fresh-u10', cwd: product, timestamp: freshIso, message: { content: 'веди проекты Mono' } },
+  ]);
+  const selectedFresh = execFileSync(process.execPath, [path.join(v12Pack, 'scripts/workbench-install.mjs')], {
+    cwd: product,
+    env: { ...env, CLAUDE_CONFIG_DIR: claude, NODE_OPTIONS: '--import=' + pathToFileURL(freshStub).href },
+    encoding: 'utf8',
+    timeout: 20_000,
+  }).trim();
+  assert.equal(selectedFresh, v12Pack, 'fresh orchestrator must pass U10 without adoption');
+
+  // #2: Ordinary active chat open during install is NOT added to knownOrchestrators and is NOT blocked by U3.
+  writeSessionFile(claude, process.pid, { sessionId: 'ordinary-live-chat', cwd: product, procStart: Date.parse(beforeUpgrade), version: '2.1.300' });
+  const ordJournal = writeJournal(claude, product, 'ordinary-live-chat', [
+    { type: 'user', sessionId: 'ordinary-live-chat', cwd: product, timestamp: beforeUpgrade, message: { content: 'Почини верстку кнопки' } },
+  ]);
+  const discovered = discoverKnownSessionIds({ profiles: [{ name: 'claude', dir: claude }], monoRoot: root });
+  assert.equal(discovered.includes('ordinary-live-chat'), false, 'ordinary live chat must not enter knownOrchestrators');
+  const ordVerdict = evaluateBoundary({
+    root, monoRoot: root, profile: 'claude', configDir: claude, mode: 'work', expectedSid: 'ordinary-live-chat', home, checkAlive: false,
+  }, JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'ordinary-live-chat', cwd: product, transcript_path: ordJournal, tool_name: 'Bash', tool_use_id: 'tu-ord-1', tool_input: { command: 'ls' } }));
+  assert.equal(ordVerdict.allow, true);
+  assert.equal(ordVerdict.outOfScope, true);
+
+  // #7: Registering Antigravity after Claude publication & adoption keeps readySha256 and Claude adoption valid!
+  const agyDir = antigravityPackDir(home);
+  fs.cpSync(releases['v1.2.0'].folder, agyDir, { recursive: true, verbatimSymlinks: true });
+  const expectedTreeEntries = JSON.parse(fs.readFileSync(path.join(root, 'landing/install/v1.2.0.progress.json'), 'utf8')).workbench.release.tree;
+  const expectedObj = { version: '1.2.0', sha: releases['v1.2.0'].sha, tree: new Map(expectedTreeEntries), algorithm: 'sha256' };
+  atomicJson(path.join(agyDir, AGY_INSTALL_METADATA), {
+    version: '1.2.0', tag: 'v1.2.0', revision: releases['v1.2.0'].sha, digest: agyTreeDigest(agyDir),
+  });
+  const pubShaBeforeAgy = readPublication(root, { home, mode: 'work', allowLegacyPub0: false }).readySha256;
+  const agyUpdated = await registerAntigravityPackRoot({ root, home, expected: expectedObj, pluginDir: agyDir });
+  assert.ok(agyUpdated?.packRoots?.antigravity, 'Antigravity packRoot registered');
+  const pubAfterAgy = readPublication(root, { home, mode: 'work', allowLegacyPub0: false });
+  assert.equal(pubAfterAgy.readySha256, pubShaBeforeAgy, 'Antigravity registration must not invalidate Claude readySha256');
+  assert.equal(hasValidAdoption({ root, publication: pubAfterAgy, profile: 'claude', claudeId: 'orch-e2e', journalFile: orchJournal }), true,
+    'existing Claude adoption must remain valid after Antigravity registration');
+
+  // #3: Test chat WITHOUT CLAUDE_SESSION_ID in env (resolved via currentSession string) is isolated from work pack!
+  reserveTestSession(root, { workbenchId: 'wb-noenv-1', claudeId: 'cl-noenv-1', profile: 'claude', purpose: 'probe', root: null });
+  writeSessionFile(claude, 98765001, { sessionId: 'cl-noenv-1', cwd: product, procStart: freshLstart, version: '2.1.300' });
+  const noEnvRes = spawnSync(process.execPath, [path.join(v12Pack, 'scripts/workbench-install.mjs')], {
+    cwd: product,
+    env: { ...env, CLAUDE_CONFIG_DIR: claude, NODE_OPTIONS: '--import=' + pathToFileURL(freshStub).href },
+    encoding: 'utf8',
+    timeout: 20_000,
+  });
+  assert.notEqual(noEnvRes.status, 0, 'test session without CLAUDE_SESSION_ID must not select work pack');
+});
+
+test('Probe root isolation (blockers #4, #5, #6): work boundary untouched, re-publish increments number, retarget syncs hooks & U4', t => {
+  const { home, monoRoot, claude, depot } = makeTempHome(t);
+  writePub0Install(monoRoot, claude, depot, '0.75.1');
+  installBoundaryScript(monoRoot, import.meta.dirname);
+  const workBoundaryFile = path.join(monoRoot, 'hooks/workbench-boundary.mjs');
+  const workBoundaryMarker = '// work-boundary-sentinel\n';
+  fs.appendFileSync(workBoundaryFile, workBoundaryMarker);
+  const workBoundaryBefore = fs.readFileSync(workBoundaryFile, 'utf8');
+
+  const prodRoot = path.join(home, 'Mono');
+  fs.mkdirSync(path.join(prodRoot, '.agents'), { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: prodRoot });
+  execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: prodRoot });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: prodRoot });
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/darkdepot/mono.git'], { cwd: prodRoot });
+  atomicJson(path.join(prodRoot, '.agents/mono-workflow.config.json'), { projectName: 'Mono Agent Workflow', linearTeam: 'Mono' });
+  execFileSync('git', ['add', '.'], { cwd: prodRoot });
+  execFileSync('git', ['commit', '-qm', 'init'], { cwd: prodRoot });
+  const anchor = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: prodRoot, encoding: 'utf8' }).trim();
+  const regFile = path.join(home, 'probe-reg.json');
+  atomicJson(regFile, [{
+    product: 'mono-agent-workflow', productRoot: prodRoot, repository: 'darkdepot/mono', anchor, copies: [],
+    teamName: 'Mono', teamKey: 'MONO', teamId: '5042d156-099a-4bcd-8880-447b1dea2ebe', workspace: 'darkdepot',
+    probe: { project: 'P-MONO-414', projectId: 'b99a8e08-71b8-4e1a-b27a-6b7c3223cef0' },
+  }]);
+
+  const r1 = probeRootFor(home, 'c1'), r2 = probeRootFor(home, 'c2');
+  reserveTestSession(monoRoot, { workbenchId: 'wb-rt-1', claudeId: 'cl-rt-1', profile: 'claude', purpose: 'acceptance', root: r1 });
+  reserveTestSession(monoRoot, { workbenchId: 'wb-rt-2', claudeId: 'cl-rt-2', profile: 'claude', purpose: 'probe', root: r2 });
+
+  const p1a = prepareLabeledProbe({
+    home, workRoot: monoRoot, registry: regFile, label: 'c1', packRoot: REPO_ROOT,
+    manifest: {
+      product: 'mono-agent-workflow', profiles: ['claude'],
+      target: { project: 'P-MONO-414', projectId: 'b99a8e08-71b8-4e1a-b27a-6b7c3223cef0' },
+      sessions: [{ claudeId: 'cl-rt-1', workbenchId: 'wb-rt-1', profile: 'claude', purpose: 'acceptance' }],
+    },
+  });
+  // #4: Preparing candidate probe root NEVER overwrites workRoot/hooks/workbench-boundary.mjs!
+  assert.equal(fs.readFileSync(workBoundaryFile, 'utf8'), workBoundaryBefore);
+  assert.ok(fs.existsSync(path.join(r1, 'hooks/workbench-boundary.mjs')));
+
+  // #5: Re-publishing in the same labeled probe root increments publication number cleanly!
+  const p1b = prepareLabeledProbe({
+    home, workRoot: monoRoot, registry: regFile, label: 'c1', packRoot: REPO_ROOT,
+    manifest: {
+      product: 'mono-agent-workflow', profiles: ['claude'],
+      target: { project: 'P-MONO-414', projectId: 'b99a8e08-71b8-4e1a-b27a-6b7c3223cef0' },
+      sessions: [{ claudeId: 'cl-rt-1', workbenchId: 'wb-rt-1', profile: 'claude', purpose: 'acceptance' }],
+    },
+  });
+  assert.equal(p1a.publication.number, 1);
+  assert.equal(p1b.publication.number, 2);
+  assert.equal(readPublication(r1, { home, mode: 'probe', allowLegacyPub0: false }).number, 2);
+
+  // Prepare second probe root c2.
+  const p2 = prepareLabeledProbe({
+    home, workRoot: monoRoot, registry: regFile, label: 'c2', packRoot: REPO_ROOT,
+    manifest: {
+      product: 'mono-agent-workflow', profiles: ['claude'],
+      target: { project: 'P-MONO-414', projectId: 'b99a8e08-71b8-4e1a-b27a-6b7c3223cef0' },
+      sessions: [{ claudeId: 'cl-rt-2', workbenchId: 'wb-rt-2', profile: 'claude', purpose: 'probe' }],
+    },
+  });
+  assert.equal(p2.publication.number, 1);
+
+  // #6: Retarget cl-rt-1 from prepared c1 -> prepared c2 syncs BOTH U3 hooks, manifestSha256, and prepares U4 in c2!
+  retargetTestSession(monoRoot, { claudeId: 'cl-rt-1', fromRoot: r1, toRoot: r2, home });
+  const settingsAfter = JSON.parse(fs.readFileSync(path.join(claude, 'settings.json'), 'utf8'));
+  const c1Hook = settingsAfter.hooks.PreToolUse.find(e => isTaggedU3Entry(e, 'probe:c1'));
+  const c2Hook = settingsAfter.hooks.PreToolUse.find(e => isTaggedU3Entry(e, 'probe:c2'));
+  assert.ok(c1Hook && c2Hook);
+  const oldIso = new Date(Date.now() - 20_000).toISOString();
+  writeSessionFile(claude, process.pid, { sessionId: 'cl-rt-1', cwd: prodRoot, procStart: Date.parse(oldIso), version: '2.1.300' });
+  const rtJournal = writeJournal(claude, prodRoot, 'cl-rt-1', [
+    { type: 'user', sessionId: 'cl-rt-1', cwd: prodRoot, timestamp: oldIso, message: { content: 'веди проекты Mono' } },
+  ]);
+  const u4InC2 = readU4Bundle(r2, p2.publication.number, 'claude', 'cl-rt-1');
+  assert.ok(u4InC2, 'retarget must prepare U4 bundle in destination ready probe root');
+  // Old hook c1 must let cl-rt-1 pass silently (exit 0); new hook c2 must allow U4 Read(list) and block Bash with c2's list path!
+  const c1Check = spawnSync('/bin/sh', ['-c', c1Hook.hooks[0].command], {
+    input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'cl-rt-1', cwd: prodRoot, transcript_path: rtJournal, tool_name: 'Read', tool_use_id: 't1', tool_input: { file_path: u4InC2.list.file } }),
+    encoding: 'utf8', env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: claude },
+  });
+  assert.equal(c1Check.status, 0, 'old probe hook must not block retargeted session: ' + c1Check.stderr);
+  const c2Read = spawnSync('/bin/sh', ['-c', c2Hook.hooks[0].command], {
+    input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'cl-rt-1', cwd: prodRoot, transcript_path: rtJournal, tool_name: 'Read', tool_use_id: 't1', tool_input: { file_path: u4InC2.list.file } }),
+    encoding: 'utf8', env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: claude },
+  });
+  assert.equal(c2Read.status, 0, 'new probe hook must allow U4 list Read: ' + c2Read.stderr);
+  const c2Bash = spawnSync('/bin/sh', ['-c', c2Hook.hooks[0].command], {
+    input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'cl-rt-1', cwd: prodRoot, transcript_path: rtJournal, tool_name: 'Bash', tool_use_id: 't2', tool_input: { command: 'ls' } }),
+    encoding: 'utf8', env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: claude },
+  });
+  assert.equal(c2Bash.status, 2);
+  assert.match(c2Bash.stderr, new RegExp(u4InC2.list.file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  cleanupLabeledProbe({ home, workRoot: monoRoot, label: 'c1' });
+  cleanupLabeledProbe({ home, workRoot: monoRoot, label: 'c2' });
+  assert.equal(fs.readdirSync(path.join(claude, 'agents')).length, 0, 'cleanup removes roles from all re-publications');
 });

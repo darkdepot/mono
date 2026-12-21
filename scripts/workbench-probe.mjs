@@ -65,7 +65,8 @@ export function prepareLabeledProbe({
       throw new Error('В профилях машины отсутствуют профили из манифеста корня проб');
     }
     const allowedOwners = profiles.map(p => p.dir);
-    const { script: boundaryScript } = installBoundaryScript(workRoot, path.join(packRoot, 'scripts'));
+    // Isolate candidate boundary script inside the probe root so working hooks stay untouched.
+    const { script: boundaryScript } = installBoundaryScript(root, path.join(packRoot, 'scripts'));
     const tag = 'probe:' + label;
 
     // Order per U27: registry & manifest -> temporary U3 entry before pause -> publication -> readiness.
@@ -226,6 +227,7 @@ function manage(action, ...rest) {
       claudeId: opts['claude-id'],
       fromRoot: opts['from-root'] ?? null,
       toRoot: opts['to-root'],
+      home,
     });
     console.log(JSON.stringify(res));
     return;

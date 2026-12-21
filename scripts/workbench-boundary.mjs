@@ -10,6 +10,7 @@ import {
   BOUNDARY_DECISION_TIMEOUT_MS,
   MIN_CLAUDE_VERSION,
   U3_REFUSAL_GUIDANCE,
+  classifyFreshness,
   classifySession,
   hasValidAdoption,
   isNextAllowedU4Call,
@@ -85,7 +86,8 @@ export function evaluateBoundary(args, rawInput) {
   if (!validId(sid) || (expectedSid && sid !== expectedSid)) {
     return { allow: false, reason: 'не подтверждён session_id вызова' };
   }
-  if (requireBoundaryIntegrity && monoRoot && !verifyInstalledBoundaryScript(monoRoot)) {
+  const integrityRoot = mode === 'probe' && root ? root : monoRoot;
+  if (requireBoundaryIntegrity && integrityRoot && !verifyInstalledBoundaryScript(integrityRoot)) {
     return { allow: false, reason: 'повреждён обработчик границы U3' };
   }
 
@@ -178,12 +180,11 @@ export function evaluateBoundary(args, rawInput) {
     return { allow: true, legacyPub0: true };
   }
 
-  // Re-evaluate freshness against the resolved target publication's readyAt
-  // (important for U25 acceptance sessions moving from candidate 2 to work release).
-  const targetReadyMs = Date.parse(publication.readyAt);
-  const fresh = Number.isFinite(targetReadyMs) && Number.isFinite(cls.firstRowMs) && Number.isFinite(regMs) &&
-    cls.firstRowMs > targetReadyMs && regMs > targetReadyMs;
-  if (fresh) {
+  // Reuse shared U7 freshness classification against the resolved target publication.
+  const targetFreshness = targetRoot === monoRoot
+    ? cls.freshness
+    : classifyFreshness({ firstRowMs: cls.firstRowMs, regMs, readyAtMs: Date.parse(publication.readyAt) }).freshness;
+  if (targetFreshness === 'fresh') {
     return { allow: true, fresh: true };
   }
 

@@ -351,9 +351,117 @@ export function reserveTestSession(monoRoot, { workbenchId, claudeId, profile, p
   return writeTestRegistry(monoRoot, entries);
 }
 
+export function claudeReadyDigest(rawOrObj) {
+  const obj = typeof rawOrObj === 'string' ? JSON.parse(rawOrObj) : rawOrObj;
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return sha(String(rawOrObj ?? ''));
+  let stripped = obj;
+  if (obj.packRoots && typeof obj.packRoots === 'object' && !Array.isArray(obj.packRoots) && Object.hasOwn(obj.packRoots, 'antigravity')) {
+    const { antigravity: _, ...rest } = obj.packRoots;
+    stripped = { ...obj, packRoots: rest };
+  }
+  return sha(JSON.stringify(stripped, null, 2) + '\n');
+}
+
+export function defaultTransitionRuleContents(publication, profile) {
+  return [
+    [
+      `# Правила публикации ${publication.number} (${publication.version}, ${profile})`,
+      `Активная папка пакета: \`${publication.packRoots[profile]}\`.`,
+      '1. Используй путь активного пакета из этой публикации для всех команд `workbench.mjs`, `workbench-install.mjs` и `agent-launch.mjs`.',
+      '2. Продолжай работу в этом же чате после записи принятия установщиком; не проси владельца открыть новый чат.',
+      '3. Не пиши владельцу служебных сообщений о версии, переходе или побудке.',
+    ].join('\n') + '\n',
+  ];
+}
+
+function resolveProfileDirFromReady(home, profile, ...roots) {
+  for (const r of roots) {
+    if (!r) continue;
+    try {
+      const raw = readRegularFile(path.join(r, 'workbench/ready.json'));
+      if (!raw) continue;
+      const ready = JSON.parse(raw);
+      const custom = ready?.profileDirs?.[profile];
+      if (typeof custom === 'string' && path.isAbsolute(custom) && stat(custom)?.isDirectory()) {
+        return fs.realpathSync(custom);
+      }
+    } catch { /* fallback below */ }
+  }
+  return path.join(fs.realpathSync(path.resolve(home)), '.' + profile);
+}
+
+function syncProbeAfterManifestEdit({ root, monoRoot, home, profile, configDir, manifestInfo, nodeBin = process.execPath, jqBin = JQ_DEFAULT_BIN }) {
+  const realRoot = fs.realpathSync(root);
+  const label = manifestInfo.manifest.label;
+  // 1. Keep publication.json manifestSha256 & knownOrchestrators/testIds aligned with updated manifest.
+  const pubFile = publicationPath(realRoot);
+  const pubRaw = readRegularFile(pubFile);
+  let updatedPub = null;
+  if (pubRaw !== null) {
+    try {
+      const pub = JSON.parse(pubRaw);
+      if (pub?.mode === 'probe' && pub.probeLabel === label) {
+        const collected = collectTestIds({ monoRoot, priorPublication: pub });
+        const manifestIds = manifestInfo.manifest.sessions.map(s => s.claudeId);
+        updatedPub = {
+          ...pub,
+          manifestSha256: manifestInfo.sha256,
+          knownOrchestrators: [...new Set([...(pub.knownOrchestrators ?? []), ...manifestIds])].filter(validId).sort(),
+          testIds: collected.testIds,
+          testPairs: collected.testPairs,
+          conflictingTestIds: collected.conflictingTestIds,
+        };
+        atomicJson(pubFile, updatedPub);
+      }
+    } catch { /* corrupt probe pub handled on read */ }
+  }
+  // 2. Refresh temporary probe U3 hook in profile's settings.json if already installed for this label.
+  const sf = path.join(configDir, 'settings.json');
+  const tag = 'probe:' + label;
+  const rawSettings = readRegularFile(sf);
+  if (rawSettings !== null) {
+    try {
+      const doc = JSON.parse(rawSettings);
+      const existing = Array.isArray(doc?.hooks?.PreToolUse)
+        ? doc.hooks.PreToolUse.find(item => isTaggedU3Entry(item, tag))
+        : null;
+      const boundary = boundaryScriptPath(realRoot);
+      if (existing || stat(boundary)?.isFile()) {
+        const addressed = manifestInfo.manifest.sessions
+          .filter(s => s.profile === profile)
+          .map(s => s.claudeId);
+        const entry = buildU3HookEntry({
+          tag,
+          sessionIds: addressed,
+          root: realRoot,
+          monoRoot,
+          profile,
+          configDir,
+          mode: 'probe',
+          boundaryScript: stat(boundary)?.isFile() ? boundary : boundaryScriptPath(monoRoot),
+          nodeBin,
+          jqBin,
+        });
+        upsertSettingsHook(sf, tag, entry);
+      }
+    } catch { /* unreadable settings handled elsewhere */ }
+  }
+  return updatedPub;
+}
+
 // Crash-safe 3-step retargeting between probe roots (U27):
-// 1. Add row to new manifest -> 2. Update root in registry -> 3. Remove row from old manifest.
-export function retargetTestSession(monoRoot, { claudeId, fromRoot, toRoot }) {
+// 1. Add row to new manifest -> 2. Update root in registry -> 3. Remove row from old manifest
+// -> 4. Sync both probe publications, temporary U3 settings entries, and target U4 bundle.
+export function retargetTestSession(monoRoot, {
+  claudeId,
+  fromRoot,
+  toRoot,
+  home = null,
+  configDir = null,
+  ruleContents = null,
+  nodeBin = process.execPath,
+  jqBin = JQ_DEFAULT_BIN,
+}) {
   if (!validId(claudeId)) throw new Error('Workbench: неверный Claude ID для переадресации');
   const current = readTestRegistry(monoRoot);
   if (current.status !== 'ok') throw new Error(current.error ?? 'перечень тестовых сессий отсутствует');
@@ -367,19 +475,40 @@ export function retargetTestSession(monoRoot, { claudeId, fromRoot, toRoot }) {
   const idx = newManifest.sessions.findIndex(item => item.claudeId === claudeId);
   if (idx >= 0) newManifest.sessions[idx] = row;
   else newManifest.sessions.push(row);
-  writeProbeManifest(toRoot, newManifest);
+  const savedTo = writeProbeManifest(toRoot, newManifest);
 
   const updatedEntries = current.entries.map(item =>
     item.claudeId === claudeId ? { ...item, root: fs.realpathSync(toRoot), updatedAt: new Date().toISOString() } : item);
   writeTestRegistry(monoRoot, updatedEntries);
 
+  let savedFrom = null;
   if (fromRoot && fs.realpathSync(fromRoot) !== fs.realpathSync(toRoot)) {
     const old = readProbeManifest(fromRoot);
-    if (old && old.manifest.sessions.some(item => item.claudeId === claudeId)) {
-      const trimmed = structuredClone(old.manifest);
-      trimmed.sessions = trimmed.sessions.filter(item => item.claudeId !== claudeId);
-      writeProbeManifest(fromRoot, trimmed);
+    if (old) {
+      if (old.manifest.sessions.some(item => item.claudeId === claudeId)) {
+        const trimmed = structuredClone(old.manifest);
+        trimmed.sessions = trimmed.sessions.filter(item => item.claudeId !== claudeId);
+        savedFrom = writeProbeManifest(fromRoot, trimmed);
+      } else {
+        savedFrom = old;
+      }
     }
+  }
+
+  const inferredHome = home ?? path.resolve(fs.realpathSync(monoRoot), '../../..');
+  const resolvedConfigDir = configDir ?? resolveProfileDirFromReady(inferredHome, entry.profile, toRoot, fromRoot, monoRoot);
+  if (savedFrom && fromRoot) {
+    syncProbeAfterManifestEdit({ root: fromRoot, monoRoot, home: inferredHome, profile: entry.profile, configDir: resolvedConfigDir, manifestInfo: savedFrom, nodeBin, jqBin });
+  }
+  const toPub = syncProbeAfterManifestEdit({ root: toRoot, monoRoot, home: inferredHome, profile: entry.profile, configDir: resolvedConfigDir, manifestInfo: savedTo, nodeBin, jqBin });
+  if (toPub?.ready && toPub.readyAt && !readU4Bundle(toRoot, toPub.number, entry.profile, claudeId)) {
+    prepareU4Bundle({
+      root: toRoot,
+      publication: toPub,
+      profile: entry.profile,
+      claudeId,
+      ruleContents: ruleContents ?? defaultTransitionRuleContents(toPub, entry.profile),
+    });
   }
   return readTestRegistry(monoRoot);
 }
@@ -556,7 +685,7 @@ function verifyLegacyPub0(root, home) {
     number: 0,
     previousNumber: 0,
     version: ready.version,
-    readySha256: sha(raw),
+    readySha256: claudeReadyDigest(raw),
     packSha256: record.sha ?? null,
     packRoots,
     profiles: Object.keys(packRoots).sort(),
@@ -602,7 +731,7 @@ export function readPublication(root, { home = os.homedir(), mode = null, allowL
     const readyRaw = expectedReadyBytes !== undefined
       ? expectedReadyBytes
       : readRegularFile(path.join(realRoot, 'workbench/ready.json'));
-    if (readyRaw === null || sha(readyRaw) !== pub.readySha256) {
+    if (readyRaw === null || claudeReadyDigest(readyRaw) !== pub.readySha256) {
       throw new Error('указатель ready.json не совпадает с записью публикации');
     }
     if (typeof pub.readyAt !== 'string' || !Number.isFinite(Date.parse(pub.readyAt))) {
@@ -655,7 +784,7 @@ export function preparePublication({
     number,
     previousNumber: prevNum,
     version: ready.version,
-    readySha256: sha(readyBytes),
+    readySha256: claudeReadyDigest(readyBytes),
     packSha256,
     packRoots,
     profiles,
@@ -703,7 +832,7 @@ export function markPublicationReady({ root, home = os.homedir(), mode = 'work',
     }
   }
   const readyRaw = readRegularFile(path.join(realRoot, 'workbench/ready.json'));
-  if (readyRaw === null || sha(readyRaw) !== pub.readySha256) {
+  if (readyRaw === null || claudeReadyDigest(readyRaw) !== pub.readySha256) {
     throw new Error('ready.json не совпадает с подготовленной публикацией');
   }
   for (const profile of pub.profiles) {
@@ -845,8 +974,11 @@ export function classifySession({
   const journalInfo = journalFile ? inspectJournalIdentity(journalFile, claudeId) : null;
   const resolvedFirstRowMs = firstRowMs !== undefined ? firstRowMs : (journalInfo ? journalInfo.firstRowMs : NaN);
   const boundKnown = Boolean(knownOrchestrator || (validId(claudeId) && workPub?.knownOrchestrators?.includes(claudeId)));
+  const journalReadable = Boolean(journalInfo && journalInfo.status === 'ok');
   let role = journalInfo?.role ?? { inScope: false, kind: 'unknown', source: null };
-  if (!role.inScope && boundKnown) {
+  // Never override a readable ordinary-chat journal into orchestrator scope;
+  // only preserve bound orchestrator scope when the journal is unavailable/unreadable.
+  if (!role.inScope && !journalReadable && boundKnown) {
     role = { inScope: true, kind: 'orchestrator', source: 'binding' };
   }
 
@@ -1721,6 +1853,7 @@ export function verifyInstalledBoundaryScript(monoRoot) {
 
 // Discover known Claude orchestrator session IDs across profiles (including
 // inactive sessions whose journals exist on disk) plus test IDs from U27 sources.
+// Ordinary active chats without orchestrator role are never added to orchestrators.
 export function discoverKnownSessionIds({ profiles = [], monoRoot }) {
   const ids = new Set();
   const reg = readTestRegistry(monoRoot);
@@ -1728,15 +1861,33 @@ export function discoverKnownSessionIds({ profiles = [], monoRoot }) {
     for (const entry of reg.entries) ids.add(entry.claudeId);
   }
   for (const rec of listRetiredReceipts(monoRoot)) ids.add(rec.claudeId);
+  let priorKnown = new Set();
+  try {
+    const pubRaw = readRegularFile(publicationPath(monoRoot));
+    if (pubRaw) {
+      const pub = JSON.parse(pubRaw);
+      if (Array.isArray(pub?.knownOrchestrators)) priorKnown = new Set(pub.knownOrchestrators.filter(validId));
+    }
+  } catch { /* ignore unreadable prior pub */ }
   for (const profile of profiles) {
-    // Active sessions in sessions/<pid>.json
+    // Active sessions in sessions/<pid>.json: include ONLY if journal proves orchestrator
+    // role (U8) or the session was already a bound orchestrator with an unreadable journal.
     const sessDir = path.join(profile.dir, 'sessions');
     if (stat(sessDir)?.isDirectory()) {
       for (const entry of fs.readdirSync(sessDir, { withFileTypes: true })) {
         if (!entry.isFile() || !/^\d+\.json$/u.test(entry.name)) continue;
         try {
           const rec = JSON.parse(readRegularFile(path.join(sessDir, entry.name), { allowMultiLink: true }));
-          if (validId(rec?.sessionId)) ids.add(rec.sessionId);
+          if (!validId(rec?.sessionId) || ids.has(rec.sessionId)) continue;
+          const jf = locateSessionJournal(profile.dir, rec.sessionId, rec.cwd ?? null);
+          if (jf) {
+            const info = inspectJournalIdentity(jf, rec.sessionId);
+            if (info.role.inScope || (info.status !== 'ok' && priorKnown.has(rec.sessionId))) {
+              ids.add(rec.sessionId);
+            }
+          } else if (priorKnown.has(rec.sessionId)) {
+            ids.add(rec.sessionId);
+          }
         } catch { /* unreadable session handled by version check */ }
       }
     }
