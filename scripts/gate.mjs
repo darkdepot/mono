@@ -1710,8 +1710,17 @@ export function requiredShipChecks(snapshot, policy = {}) {
     .filter(name => !solelyGreptile(name, snapshot));
 }
 
-export const isBotCheck = (name, snapshot, policy) => solelyGreptile(name, snapshot) ||
-  ([...(policy.botChecks ?? []), ...BOTS.recognized].includes(name) && !requiredShipChecks(snapshot, policy).includes(name));
+export function isBotCheck(checkOrName, snapshot, policy = {}) {
+  if (checkOrName && typeof checkOrName === 'object') {
+    if (greptileAppCheck(checkOrName)) return true;
+    const name = checkName(checkOrName);
+    return [...(policy.botChecks ?? []), ...BOTS.recognized].includes(name) &&
+      !requiredShipChecks(snapshot, policy).includes(name);
+  }
+  return solelyGreptile(checkOrName, snapshot) ||
+    ([...(policy.botChecks ?? []), ...BOTS.recognized].includes(checkOrName) &&
+      !requiredShipChecks(snapshot, policy).includes(checkOrName));
+}
 export const ignoresGreptileCheck = (name, snapshot, policy) =>
   solelyGreptile(name, snapshot) || (['none', 'on-demand'].includes(policy.shipBotMode) && name === GREPTILE_CHECK && isBotCheck(name, snapshot, policy));
 const greenCheck = check => check.__typename === 'CheckRun'
@@ -1752,8 +1761,8 @@ export function advanceBotWait(previous, snapshot, policy, now) {
       Date.parse(check.completedAt ?? check.createdAt ?? check.startedAt) >= (snapshot.botSince ?? 0)));
   if (state.startedAt === null) {
     const greens = candidates.flatMap(candidate => {
-      const ci = candidate.checks.filter(check => !isBotCheck(checkName(check), { ...snapshot, checks: candidate.checks }, policy));
-      const mandatory = required.length ? candidate.checks.filter(check => required.includes(check.name ?? check.context)) : ci;
+      const ci = candidate.checks.filter(check => !isBotCheck(check, { ...snapshot, checks: candidate.checks }, policy));
+      const mandatory = required.length ? candidate.checks.filter(check => !greptileAppCheck(check) && required.includes(check.name ?? check.context)) : ci;
       if (!mandatory.length || !mandatory.every(check => check.head === candidate.head && greenCheck(check)) ||
         !required.every(name => mandatory.some(check => (check.name ?? check.context) === name))) return [];
       const completed = mandatory.map(check => Date.parse(check.completedAt ?? check.createdAt));
@@ -1801,7 +1810,7 @@ export function evaluateShip(snapshot, judgment, policy = {}, verifiedBotFix = n
   for (const check of s.checks) {
     const name = check.name ?? check.context;
     if (greptileAppCheck(check) || ignoresGreptileCheck(name, s, policy) ||
-        ((policy.botOutcome || policy.botUnavailable?.trim()) && isBotCheck(name, s, policy))) {
+        ((policy.botOutcome || policy.botUnavailable?.trim()) && isBotCheck(check, s, policy))) {
       excludedBotFailure ||= !greenCheck(check); continue;
     }
     requireThat(check.head === s.head, `check ${name} belongs to an old head`);
@@ -1814,7 +1823,7 @@ export function evaluateShip(snapshot, judgment, policy = {}, verifiedBotFix = n
       ? ["QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED"].includes(check.status)
       : check.__typename === "StatusContext" && ["PENDING", "EXPECTED"].includes(check.state);
     requireThat(pass || (nonBlocking && terminal) || awaiting, `check ${name} not green or accepted non-blocking`);
-    if (awaiting) { pendingChecks.add(name); if (!isBotCheck(name, s, policy)) pending(`check ${name} pending on head`); }
+    if (awaiting) { pendingChecks.add(name); if (!isBotCheck(check, s, policy)) pending(`check ${name} pending on head`); }
     if (!pass && nonBlocking && terminal) acceptedFailure = true;
     if (pass) successful.add(name);
     if (pass && (check.__typename === "StatusContext" || check.conclusion === "SUCCESS")) botSuccessful.add(name);
