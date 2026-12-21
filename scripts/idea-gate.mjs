@@ -731,18 +731,17 @@ function briefParts(value, project, required, refs) {
   if (!parts.some(part => part.text.trim())) fail(required ? 'brief-empty' : 'brief-draft-empty');
   const result = [], prose = [];
   const proseWords = () => briefWords(prose.join('\n'), project, refs);
-  for (const part of briefBlocks(parts.flatMap(part => part.text.split('\n')))) {
+  const parsed = briefBlocks(parts.flatMap(part => part.text.split('\n')));
+  for (let i = 0; i < parsed.length; i++) {
+    const part = parsed[i];
     if (!part.fenced) { prose.push(part.text); continue; }
-    result.push(proseWords(), part.text);
+    // Remove only the CR paired with the LF separating a code block from what follows
+    // (another line/block or the stripped mono-brief binding), never an internal or bare EOF CR.
+    const code = i + 1 < parsed.length || markers.length ? part.text.replace(/\r$/, '') : part.text;
+    result.push(proseWords(), code);
     prose.length = 0;
   }
-  // A wordless tail (including empty quotes) can separate code from the binding.
-  // Remove only the CR paired with the LF after that final block, never inside it.
-  const tail = proseWords();
-  if (result.length && !tail[0].length && (prose.length || markers.length)) {
-    result[result.length - 1] = result.at(-1).replace(/\r$/, '');
-  }
-  result.push(tail);
+  result.push(proseWords());
   return result;
 }
 
