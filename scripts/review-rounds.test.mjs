@@ -1577,6 +1577,16 @@ test("MONO-659: beginCollection reclaims its own orphaned live-gate record inste
     owner: { pid: deadPid, procStart: "dead-collector-start", processGroup: deadPid },
   }));
 
+  // 5c. Round-1 P1 regression: registering a short-lived reconciliation gate while the prior gate group is still alive
+  // never drops the prior gate on end(false), so a conflicting peer remains blocked until the old group dies.
+  const reconcileHold = beginCollection(pinsA, cid1, true);
+  reconcileHold.registerGate({ pid: deadPid, procStart: "reconcile-gate-start", processGroup: deadPid });
+  reconcileHold.end(false);
+  const afterReconcile = JSON.parse(fs.readFileSync(runFileA, "utf8"));
+  assert.equal(afterReconcile.owner, null);
+  assert.equal(afterReconcile.gate.processGroup, pgid, "live prior gate group must survive registerGate + end(false)");
+  assert.throws(() => beginCollection(pinsB, cid1, true), /waiting/, "conflicting peer must stay blocked while prior gate group is still live");
+
   // 6. Once the surviving descendant group stops, reclaiming and ending removes collection-running.json cleanly.
   const finalRecovery = beginCollection(pinsA, cid1, true);
   process.kill(-pgid, "SIGKILL");

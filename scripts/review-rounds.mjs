@@ -666,9 +666,12 @@ function evidenceRoots(root) {
 
 export class RoundWaiting extends Error {}
 const collectionRunFile = pinsFile => path.join(hostRunRoot(pinsFile), "consumed", path.basename(path.dirname(pinsFile)), "collection-running.json");
+function collectionGates(run) {
+  return [run?.gate, ...(Array.isArray(run?.priorGates) ? run.priorGates : [])].filter(Boolean);
+}
 function collectionIsRunning(run) {
   try {
-    return [run.owner, run.gate].some(identity => identity && !lockTreeDead(identity));
+    return [run.owner, ...collectionGates(run)].some(identity => identity && !lockTreeDead(identity));
   } catch { return true; }
 }
 function runningCollection(root, conflicts) {
@@ -689,11 +692,11 @@ export function beginCollection(pins, collectionId, hostVerification, { gate = f
   const scopedHead = collectionHead(collectionId);
   return withLockSync(path.join(root, "launch.lock"), () => {
     const previous = readRunRecord(file);
-    if (gate && previous?.gate?.pid === process.pid && previous.gate.procStart === procStart &&
+    if (gate && collectionGates(previous).some(g => g.pid === process.pid && g.procStart === procStart) &&
         previous.collectionId === collectionId && canonical(previous.pins) === canonical(pins)) return null;
     // MONO-659: after GateAlive (owner: null) or a crashed collector (owner dead), the same
     // attempt/collectionId can reclaim its own reservation to recover or stop the surviving gate,
-    // keeping previous.gate and hostVerification active so peers stay blocked until it settles.
+    // keeping previous.gate, priorGates and hostVerification active so peers stay blocked until all settle.
     const ownerDead = record => {
       if (record?.owner === null) return true;
       try { return lockTreeDead(record?.owner); } catch { return false; }
@@ -709,6 +712,9 @@ export function beginCollection(pins, collectionId, hostVerification, { gate = f
       hostVerification: effectiveHost,
       owner: { pid: process.pid, procStart, processGroup: process.pid },
       gate: reclaimOwn ? (previous.gate ?? null) : null,
+      ...(reclaimOwn && Array.isArray(previous.priorGates) && previous.priorGates.length
+        ? { priorGates: previous.priorGates }
+        : {}),
     };
     let markers;
     try {
@@ -733,10 +739,34 @@ export function beginCollection(pins, collectionId, hostVerification, { gate = f
     atomicJson(file, run);
     const gateDead = identity => { try { return lockTreeDead(identity); } catch { return false; } };
     return {
-      registerGate(identity) { run.gate = identity; atomicJson(file, run); },
+      registerGate(identity) {
+        if (run.gate && canonical(run.gate) !== canonical(identity) && !gateDead(run.gate)) {
+          const prior = Array.isArray(run.priorGates) ? run.priorGates : [];
+          if (!prior.some(existing => canonical(existing) === canonical(run.gate))) {
+            run.priorGates = [...prior, run.gate];
+          }
+        }
+        run.gate = identity;
+        atomicJson(file, run);
+      },
       end(keepGate) {
-        if (run.gate && (keepGate || !gateDead(run.gate))) atomicJson(file, { ...run, owner: null });
-        else fs.rmSync(file, { force: true });
+        const live = [];
+        for (const identity of collectionGates(run)) {
+          if ((keepGate && identity === run.gate) || !gateDead(identity)) {
+            if (!live.some(existing => canonical(existing) === canonical(identity))) live.push(identity);
+          }
+        }
+        if (live.length) {
+          const { priorGates: _dropped, ...baseRun } = run;
+          atomicJson(file, {
+            ...baseRun,
+            owner: null,
+            gate: live[0],
+            ...(live.length > 1 ? { priorGates: live.slice(1) } : {}),
+          });
+        } else {
+          fs.rmSync(file, { force: true });
+        }
       },
     };
   });
