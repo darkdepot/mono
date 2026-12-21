@@ -177,7 +177,9 @@ function verifyState(ctx, state) {
       need(!members.has(issue) && (!task || task.project === projectId && (!issueId || issueId === task.issueId)),
         'другое назначение проекта QA');
       if (task && !ignoredProjectRow(row)) {
-        need(/^[a-f0-9]{40}$/.test(row.head) && task.head === row.head, 'не совпадает коммит участника проекта QA');
+        need((/^[a-f0-9]{40}$/.test(row.head) && task.head === row.head) ||
+          (row.mergedAt == null && row.head == null && task.head == null),
+          'не совпадает коммит участника проекта QA');
       }
       members.add(issue);
       requireIssueEvidence(ctx, { issue, issueId: task?.issueId ?? issueId, projectId });

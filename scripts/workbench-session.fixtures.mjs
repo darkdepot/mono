@@ -3018,18 +3018,23 @@ test('MONO-860 Workbench rejects stale held member commit before state-write, pu
     use('member', linear + 'get_issue', { id: second.id }), answer('member', second));
   f.sync();
 
-  // Initial synchronized state succeeds.
-  ok(cmd('state-write', '--file', write(path.join(f.root, 'state.json'), makeState(oldHead, oldHead)), '--expect', '0'));
+  // Initial synchronized state with an unstarted peer (head: null in both tasks and project rows) succeeds.
+  ok(cmd('state-write', '--file', write(path.join(f.root, 'state-unstarted.json'), makeState(null, null)), '--expect', '0'));
+  refused(cmd('state-write', '--file', write(path.join(f.root, 'state-null-mismatch.json'), makeState(newHead, null)), '--expect', '1'),
+    /коммит/, 1);
+
+  // Synchronized state with both commits set succeeds.
+  ok(cmd('state-write', '--file', write(path.join(f.root, 'state.json'), makeState(oldHead, oldHead)), '--expect', '1'));
   const savedBefore = fs.readFileSync(statePath, 'utf8');
 
   // state-write refuses mismatched held member head without changing qa/state.json.
-  refused(cmd('state-write', '--file', write(path.join(f.root, 'state-stale.json'), makeState(newHead, oldHead)), '--expect', '1'),
+  refused(cmd('state-write', '--file', write(path.join(f.root, 'state-stale.json'), makeState(newHead, oldHead)), '--expect', '2'),
     /коммит/, 1);
   assert.equal(fs.readFileSync(statePath, 'utf8'), savedBefore);
 
   // If qa/state.json already holds a newer tasks['Q-2'].head than projects[project].issues,
   // publish refuses both the stale and the new build without writing project-expected.json.
-  const staleState = write(statePath, { ...makeState(newHead, oldHead), revision: 1 });
+  const staleState = write(statePath, { ...makeState(newHead, oldHead), revision: 2 });
   const staleStateBytes = fs.readFileSync(staleState, 'utf8');
   refused(publish(makeBuild(oldHead)), /коммит/, 1);
   refused(publish(makeBuild(newHead)), /коммит/, 1);
@@ -3047,7 +3052,7 @@ test('MONO-860 Workbench rejects stale held member commit before state-write, pu
   assert.equal(fs.readFileSync(statePath, 'utf8'), staleStateBytes);
 
   // Synchronizing both state entries and expected.build allows state-write, publish and launch-claude to pass.
-  ok(cmd('state-write', '--file', write(path.join(f.root, 'state-synced.json'), makeState(newHead, newHead)), '--expect', '1'));
+  ok(cmd('state-write', '--file', write(path.join(f.root, 'state-synced.json'), makeState(newHead, newHead)), '--expect', '2'));
   refused(publish(makeBuild(oldHead)), /состав/, 1);
   assert.equal(fs.readFileSync(expectedPath, 'utf8'), staleExpectedBytes);
   ok(publish(makeBuild(newHead)));

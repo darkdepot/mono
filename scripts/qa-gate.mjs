@@ -164,7 +164,9 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
         && Number.isFinite(Date.parse(row.mergedAt)))), 'current project merge progress required');
       for (const row of eligible) {
         const member = state.tasks?.[row.issue];
-        need(!member || (sha(row.head) && member.project === task.project && member.head === row.head),
+        const sameHead = member && (sha(row.head) ? member.head === row.head
+          : row.mergedAt === null && row.head == null && member.head == null);
+        need(!member || (member.project === task.project && sameHead),
           `project member ${row.issue} state mismatch`);
       }
       build = eligible.map(({ issue, head }) => ({ issue, head }));

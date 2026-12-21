@@ -498,6 +498,23 @@ test('MONO-860 project QA gate rejects a member head or project mismatch between
   assert.match(qaDeliveryState(f.input).reason, /build changed/);
   f.save('project', f.issue, f.head, [{ issue: f.issue, head: f.head }, { issue: held, head: newHead }]);
   assert.equal(qaDeliveryState(f.input).state, 'passed');
+
+  // An unstarted peer with head: null in both records still passes task-only QA and waits in a held chain.
+  f.state.tasks[held] = { project: 'project', head: null };
+  project.issues[1] = { issue: held, head: null, statusType: 'unstarted', mergedAt: null, labels: [] };
+  project.heldIssues = [];
+  f.saveState();
+  assert.equal(qaDeliveryState(f.input).state, 'passed');
+  project.heldIssues = [f.issue, held];
+  f.saveState();
+  const waitingPr = qaDeliveryState(f.input);
+  assert.equal(waitingPr.state, 'waiting');
+  assert.match(waitingPr.reason, /PR.*EXAMPLE-2/);
+  // Still fails when tasks[held] already has a head while the project row remains null.
+  f.state.tasks[held] = { project: 'project', head: newHead };
+  f.saveState();
+  assert.equal(qaDeliveryState(f.input).state, 'failed');
+  assert.match(qaDeliveryState(f.input).reason, /EXAMPLE-2.*mismatch/);
 });
 
 for (const held of [true, false]) {
