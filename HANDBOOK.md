@@ -1323,7 +1323,12 @@ refuses.
   before it merged does not count. `retry` refuses while a run is open or merged: a new attempt is possible only
   before the merge. `closeout` needs `--closeout` (Linear is not visible to the script, the caller confirms the
   closeout) and the run of the confirmed Ship head merged and closed with an outcome, also without targets or
-  «влито, ждёт выпуска». An outcome «откатили» needs `--repair`: a site or local target must have its rollback
+  «влито, ждёт выпуска». When that run is absent, unmerged or not closed (for example, the PR was merged directly
+  outside `mono:deploy`), `retire.mjs` names the reason and prints ready `deploy.mjs merge --already-merged` and
+  `deploy.mjs outcome` commands for the registered attempt so the missing deploy run can be backfilled before retrying
+  `closeout`; if the merged PR's head differs from the Ship certificate, `deploy.mjs merge` refuses with both heads and
+  writes no deploy run. Pack release runs (`release=true`) require `deploy.mjs outcome --request FILE` with verified
+  `packResult` (installation or rollback) and never close out via bare `outcome` as «влито, ждёт выпуска». An outcome «откатили» needs `--repair`: a site or local target must have its rollback
   record (`landing/rollback/` or its `archive/`) naming that repair for that head; a pack release rollback has no
   record. The caller checks in Linear that the original Issue is closed and linked to the repair; the receipt keeps
   the key; rollback records are never touched.
@@ -2083,7 +2088,11 @@ from `scripts/settings-defaults.json` (`reviewBots`), none are listed in
 `deploy.mjs`.
 
 `deploy.mjs` commands merge/prove/local/check/rollback/return/outcome accept
-`--request FILE`. It locks one open run per product in landing/deploy, records
+`--request FILE`. To backfill a PR that was already merged directly outside `mono:deploy`,
+`deploy.mjs merge --root DIR --issue KEY --attempt N --already-merged` and
+`deploy.mjs outcome --root DIR --issue KEY --attempt N` (plus `--config`/`--repo` when absent from the attempt record)
+build the request from the registered attempt's confirmed Ship report, never invoke `gh pr merge`, and refuse without
+writing a run if the PR is still open or its merged head differs from the Ship certificate. It locks one open run per product in landing/deploy, records
 pre-merge rollback target and action intentions with read-backs, and uses raw PR
 publications after the latest Ship marker on the same head; a `Бот:` certificate
 waives bot waits. Managed attempts still check late PR remarks. QA beforeMerge and
