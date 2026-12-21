@@ -628,14 +628,14 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       removeHostCheckout(evidenceRoot, collectionId);
       return { command, args, host: true, head, exitCode: 1, error, durationMs: Date.now() - startedAt, log, tail: error };
     }
-    let group = null, procStart = null, procStartEpoch = null, exited = false, exitedEpoch = null, registered = null;
+    let group = null, procStart = null, procStartEpoch = null, exited = false, registered = null;
     const { exitCode, error } = await new Promise(resolve => {
       const launch = [sandbox.command, ...sandbox.args, command, ...(macOnly ? MAC_TESTS : args)];
       const child = spawn(process.execPath, ["--input-type=commonjs", "-e", wrapper, JSON.stringify(launch)],
         { cwd: checkout, detached: true, stdio: ["pipe", fd, fd], env });
       child.stdin.on("error", () => {});
       child.once("error", cause => resolve({ exitCode: null, error: cause.message }));
-      child.once("exit", (code, signal) => { exited = true; exitedEpoch = Date.now(); resolve({ exitCode: code ?? (signal ? 128 : null), error: signal ? `signal ${signal}` : null }); });
+      child.once("exit", (code, signal) => { exited = true; resolve({ exitCode: code ?? (signal ? 128 : null), error: signal ? `signal ${signal}` : null }); });
       try {
         group = child.pid; slot.setStop(() => { if (!exited && group) try { process.kill(-group, "SIGKILL"); } catch {} });
         procStart = processStart(group);
@@ -653,7 +653,7 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
     });
     fs.closeSync(fd);
     // Descendants left by the command could still write evidence: the whole group ends before the evidence check.
-    const descendants = group ? await stopHostGroup(group, procStart, { procStartEpoch, leaderExited: exited, exitedEpoch }) : null;
+    const descendants = group ? await stopHostGroup(group, procStart, { procStartEpoch, leaderExited: exited }) : null;
     slot.setStop(null);
     let text, logError;
     try { text = fs.readFileSync(log, "utf8"); }

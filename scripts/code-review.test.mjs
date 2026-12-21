@@ -116,15 +116,27 @@ test('MONO-716 role close never signals an empty, reused, foreign or unverified 
   assert.deepEqual(signals, [], 'reused foreign leader must not be signalled on close');
  }
 
- // 3. Leaderless foreign survivor (started before spawn OR after exit): zero SIGKILL calls.
- for (const [label, offset] of [['older foreign member', -3_600_000], ['newer foreign member', 3_600_000]]) {
+ // 3. Leaderless foreign survivor started before spawn: zero SIGKILL calls.
+ {
   const signals = [];
   const kill = t.mock.method(process, 'kill', (target, sig) => { signals.push([target, sig]); return true; });
   await runInvocation(role(recordPid), '', 10_000, {
-   readProcessTable: () => [{ pid: readPid() + 50, group: readPid(), state: 'S', procStart: 'Sun Dec 20 00:00:00 2026', procStartEpoch: T + offset }],
+   readProcessTable: () => [{ pid: readPid() + 50, group: readPid(), state: 'S', procStart: 'Sun Dec 20 00:00:00 2026', procStartEpoch: T - 3_600_000 }],
   });
   kill.mock.restore();
-  assert.deepEqual(signals, [], `${label} must not be signalled on close`);
+  assert.deepEqual(signals, [], 'older foreign member must not be signalled on close');
+ }
+
+ // 3b. Empty at exit, then foreign leaderless member appears before close (reused PGID during drain): zero SIGKILL calls.
+ {
+  const signals = [];
+  let reads = 0;
+  const kill = t.mock.method(process, 'kill', (target, sig) => { signals.push([target, sig]); return true; });
+  await runInvocation(role(recordPid), '', 10_000, {
+   readProcessTable: () => (++reads === 1 ? [] : [{ pid: readPid() + 50, group: readPid(), state: 'S', procStart: 'later', procStartEpoch: Date.now() }]),
+  });
+  kill.mock.restore();
+  assert.deepEqual(signals, [], 'group already observed empty at exit must not be signalled later on close');
  }
 
  // 4. Process table unavailable after exit: zero SIGKILL calls.
@@ -147,6 +159,39 @@ test('MONO-716 role close never signals an empty, reused, foreign or unverified 
   });
   kill.mock.restore();
   assert.deepEqual(signals, [[-readPid(), 'SIGKILL']], 'genuine descendant must still be signalled on close');
+ }
+
+ // 5b. Real grandchild spawned in a later second by a surviving child AFTER leader exits (and child exits closing pipes):
+ //     must STILL be killed on close rather than misclassified as foreign.
+ if (!hostOnly) {
+  const grandFile = path.join(root, 'grandchild.pid');
+  const script = `
+   const { spawn } = require('node:child_process');
+   const child = spawn(process.execPath, ['-e', ${JSON.stringify(`
+    const { spawn } = require('node:child_process');
+    const fs = require('node:fs');
+    setTimeout(() => {
+     const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+     fs.writeFileSync(${JSON.stringify(grandFile)}, String(grand.pid));
+     grand.unref();
+     process.exit(0);
+    }, 1200);
+   `)}], { stdio: ['ignore', 'inherit', 'inherit'] });
+   process.stdout.write('ok');
+   child.unref();
+   process.exit(0);
+  `;
+  const res = await runInvocation(role(script), '', 10_000);
+  assert.equal(res.stdout, 'ok');
+  const grandPid = Number(fs.readFileSync(grandFile, 'utf8').trim());
+  assert.ok(Number.isSafeInteger(grandPid) && grandPid > 1);
+  t.after(() => { try { process.kill(grandPid, 'SIGKILL'); } catch {} });
+  let alive = true;
+  for (let i = 0; i < 40 && alive; i++) {
+   try { process.kill(grandPid, 0); await new Promise(resolve => setTimeout(resolve, 50)); }
+   catch (error) { if (error.code === 'ESRCH') alive = false; }
+  }
+  assert.equal(alive, false, 'grandchild spawned after leader exit in the same PGID must be killed on close');
  }
 
  // 6. Timeout while child is still live (unreaped): SIGKILL IS sent even if ps fails.
