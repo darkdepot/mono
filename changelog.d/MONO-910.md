@@ -1,1 +1,0 @@
-Команда `scripts/idea-gate.mjs design` получила штатный флаг `--design-dir <абсолютный путь>` с проверкой симлинков до указанного корня дизайна, а `scripts/design-gate.test.mjs` и `scripts/test-fixtures/design-gate.mjs` переведены на вызов реального `idea-gate.mjs` без копирования и правки исходного текста.

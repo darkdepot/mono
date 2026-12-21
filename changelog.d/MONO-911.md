@@ -1,1 +1,0 @@
-- Clarified Discovery rules and release-scenario brief so visual layout/overflow choices at `design=needed` stay with Design and unambiguous briefs proceed straight to PRD approval, and added bounded rubric-verified pre-approval `clarifications` support to the text-mode skill runner and verifier (`MONO-911`).
