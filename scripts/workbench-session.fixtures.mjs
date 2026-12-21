@@ -3280,6 +3280,107 @@ test('Workbench retirement checks the actual legacy worker, saved plan and fallb
   assert.deepEqual(JSON.parse(fs.readFileSync(registry)), {});
 });
 
+test('MONO-862 Workbench retirement checks worktree Git ownership before reading fallback reports', t => {
+  const f = fixture(t, 'claude');
+  const worktree = path.join(f.cwd, '.worktrees', task.id);
+  const registry = path.join(f.root, 'workers.json');
+  f.env.WB_FIXTURE_RETIRE = '1';
+  const git = (cwd, ...args) => {
+    const out = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', '-C', cwd, ...args], { env: fixtureGitEnv, encoding: 'utf8' });
+    assert.equal(out.status, 0, out.stderr + out.stdout);
+    return out.stdout.trim();
+  };
+  const prepareAttempt = attempt => {
+    const dir = path.join(f.root, `dispatch/${task.id}-a${attempt}`);
+    const file = write(path.join(dir, 'pins.json'), { worktree, product: 'demo', root: f.root, shipRepo: 'sample-0/app' });
+    const entry = { stage: 'mono-deliver', issue: task.id, attempt, product_name: 'demo', config: f.file,
+      worktree, dispatchFile: path.join(dir, 'dispatch.md'),
+      pins: { file, digest: createHash('sha256').update(fs.readFileSync(file)).digest('hex') } };
+    write(registry, { [task.id]: entry });
+    const report = write(path.join(f.root, `reports/${task.id}-a${attempt}.json`), { attempt });
+    const run = () => f.run([path.join(pack, 'scripts/orchestrator/retire.mjs'), '--root', f.root, '--issue', task.id,
+      '--attempt', String(attempt), '--mode', 'retry', '--inner']);
+    return { entry, report, run };
+  };
+
+  // 1. Independent repository B placed at the same physical path as A's worktree: refused, B's fallback file untouched.
+  const a1 = prepareAttempt(1);
+  fixtureProduct(worktree, 'foreign', 1);
+  const foreignFile = write(path.join(worktree, '.orchestrator', `${task.id}-a1.json`), { foreign: true });
+  const assertRefused = (file, expected) => {
+    const res = a1.run();
+    assert.equal(res.status, 2, res.stderr + res.stdout);
+    assert.match(res.stdout, /другая попытка/);
+    assert.equal(fs.existsSync(file), true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), expected);
+    assert.equal(fs.existsSync(a1.report), true);
+    assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8'))[task.id]?.attempt, 1);
+  };
+  assertRefused(foreignFile, { foreign: true });
+
+  // Crash-recovery plan replay referencing the replaced worktree is also refused before touching repo B.
+  const planFile = write(path.join(f.root, `consumed/${task.id}-a1/retire-plan.json`), {
+    issue: task.id, attempt: 1, mode: 'retry', entry: a1.entry, verdict: { head: null, run: null, rolledBack: [] },
+    stopped: [], left: [], moves: [
+      { from: foreignFile, to: path.join(f.root, `consumed/${task.id}-a1/retired/fallback/${task.id}-a1.json`),
+        digest: createHash('sha256').update(fs.readFileSync(foreignFile)).digest('hex') },
+    ],
+  });
+  assertRefused(foreignFile, { foreign: true });
+  fs.rmSync(planFile, { force: true });
+
+  // 2. Plain non-git directory at the worktree path: refused, file untouched.
+  fs.rmSync(worktree, { recursive: true, force: true });
+  const plainFile = write(path.join(worktree, '.orchestrator', `${task.id}-a1.json`), { plain: true });
+  assertRefused(plainFile, { plain: true });
+
+  // 3. Forged .git file pointing straight to repo A's .git or another worktree's admin dir: refused.
+  fs.writeFileSync(path.join(worktree, '.git'), 'gitdir: ../../.git\n');
+  assertRefused(plainFile, { plain: true });
+  const sibling = path.join(f.cwd, '.worktrees', 'Q-2');
+  git(f.cwd, 'worktree', 'add', '-q', '-b', 'mono/q-2', sibling);
+  const siblingAdmin = fs.readFileSync(path.join(sibling, '.git'), 'utf8');
+  fs.writeFileSync(path.join(worktree, '.git'), siblingAdmin);
+  assertRefused(plainFile, { plain: true });
+  git(f.cwd, 'worktree', 'remove', '--force', sibling);
+
+  // 3b. Dangling symlink at worktree path is refused cleanly.
+  fs.rmSync(worktree, { recursive: true, force: true });
+  fs.symlinkSync(path.join(f.root, 'missing-target'), worktree);
+  const danglingRes = a1.run();
+  assert.equal(danglingRes.status, 2, danglingRes.stderr + danglingRes.stdout);
+  assert.match(danglingRes.stdout, /другая попытка/);
+  assert.equal(fs.existsSync(a1.report), true);
+  fs.rmSync(worktree, { force: true });
+
+  // 4. Genuine linked worktree of repo A: normal archiving from own worktree succeeds.
+  git(f.cwd, 'worktree', 'add', '-q', '-b', 'mono/q-1', worktree);
+  // Symlinked .orchestrator inside a genuine worktree is refused before moving target files.
+  const externalFallback = write(path.join(f.root, 'outside-fallback', `${task.id}-a1.json`), { outside: true });
+  fs.symlinkSync(path.dirname(externalFallback), path.join(worktree, '.orchestrator'));
+  assertRefused(externalFallback, { outside: true });
+  fs.rmSync(path.join(worktree, '.orchestrator'), { force: true });
+
+  const ownFile = write(path.join(worktree, '.orchestrator', `${task.id}-a1.json`), { own: true });
+  const ok1 = a1.run();
+  assert.equal(ok1.status, 0, ok1.stderr + ok1.stdout);
+  assert.equal(fs.existsSync(ownFile), false);
+  assert.equal(fs.existsSync(a1.report), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, `consumed/${task.id}-a1/retired/fallback/${task.id}-a1.json`), 'utf8')), { own: true });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, `consumed/${task.id}-a1/retired/reports/${task.id}-a1.json`), 'utf8')), { attempt: 1 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), {});
+
+  // 5. Missing worktree folder: retirement succeeds cleanly without fallback moves.
+  git(f.cwd, 'worktree', 'remove', '--force', worktree);
+  assert.equal(fs.existsSync(worktree), false);
+  const a2 = prepareAttempt(2);
+  const ok2 = a2.run();
+  assert.equal(ok2.status, 0, ok2.stderr + ok2.stdout);
+  assert.equal(fs.existsSync(a2.report), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, `consumed/${task.id}-a2/retired/reports/${task.id}-a2.json`), 'utf8')), { attempt: 2 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), {});
+});
+
 test('only the parent can return from a physical subdirectory between two automatic compactions', t => {
   const f = fixture(t, 'claude');
   const names = Object.values(f.roles).map(r => r.name);
