@@ -158,7 +158,14 @@ function makeFakeWorkbenchEnv(t, prefix = 'mono-t7-wb-') {
     fixtureProduct(productB, 'product-b', 1, 'ProdB'),
   ]);
 
-  execFileSync('git', ['init', '-q', '-b', 'main', repo], { env: fixtureGitEnv });
+  const gitEnv = {
+    ...fixtureGitEnv,
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+  execFileSync('git', ['init', '-q', '-b', 'main', repo], { env: gitEnv });
   for (const name of ['templates', 'agents']) {
     fs.cpSync(path.join(REPO_ROOT, name), path.join(repo, name), { recursive: true });
   }
@@ -175,14 +182,14 @@ function makeFakeWorkbenchEnv(t, prefix = 'mono-t7-wb-') {
   const releases = {};
   const addTag = version => {
     fs.writeFileSync(path.join(repo, 'VERSION'), version + '\n');
-    execFileSync('git', ['-C', repo, 'add', '.'], { env: fixtureGitEnv });
-    execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'release ' + version], { env: fixtureGitEnv });
-    execFileSync('git', ['-C', repo, 'tag', 'v' + version], { env: fixtureGitEnv });
-    const sha = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { env: fixtureGitEnv, encoding: 'utf8' }).trim();
+    execFileSync('git', ['-C', repo, 'add', '.'], { env: gitEnv });
+    execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'release ' + version], { env: gitEnv });
+    execFileSync('git', ['-C', repo, 'tag', 'v' + version], { env: gitEnv });
+    const sha = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { env: gitEnv, encoding: 'utf8' }).trim();
     const folder = path.join(cacheReleases, version);
     fs.mkdirSync(folder, { recursive: true });
     execFileSync('tar', ['-xf', '-', '-C', folder], {
-      input: execFileSync('git', ['archive', 'v' + version], { cwd: repo, env: fixtureGitEnv, maxBuffer: 32 * 1024 * 1024 }),
+      input: execFileSync('git', ['archive', 'v' + version], { cwd: repo, env: gitEnv, maxBuffer: 32 * 1024 * 1024 }),
     });
     releases['v' + version] = { tag: 'v' + version, version, sha, folder };
   };

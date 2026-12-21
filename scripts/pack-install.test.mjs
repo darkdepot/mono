@@ -2101,7 +2101,11 @@ test('Workbench excluded profile participates in rollback', async t => {
   fs.symlinkSync(f.home, alias);
   const offset = f.calls().length;
   const restored = await f.run({ tag: 'v1.3.0', removePlaces: [path.join(alias, '.claude-depot')] });
-  assert.deepEqual(f.calls().slice(offset).filter(call => call.profile === f.profiles[1]), []);
+  // T7 (MONO-994 Stand Row 9): retained profile has zero mutation calls on rollback,
+  // and passes exactly one read-only fresh-session check (`claude -p`) before lifting pause.
+  const retainedCalls = f.calls().slice(offset).filter(call => call.profile === f.profiles[1]);
+  assert.deepEqual(retainedCalls.filter(call => call.args[0] !== '-p'), []);
+  assert.equal(retainedCalls.length, 1);
   assert.equal(restored.outcome, 'rolled-back', restored.reason);
   assert.deepEqual(fs.readFileSync(f.ready), prior);
   checkInstalled(f, '1.2.0');
@@ -4074,7 +4078,11 @@ test('0751 depot+Codex only: a failure after the switch rolls depot and Codex ba
   const result = await f.run({ tag: 'v1.3.0', removePlaces: [f.profiles[0]] });
   assert.equal(result.outcome, 'rolled-back', result.reason ?? JSON.stringify(result));
   assert.deepEqual(snapshotMain(f), before);
-  assert.deepEqual(mainProfileTouched(f, offset), []);
+  // T7 (MONO-994 Stand Row 9): rollback leaves ~/.claude byte-identical with zero mutation calls,
+  // and runs exactly one read-only fresh-session check (`claude -p`) before restoring prior ready.json.
+  const mainRbCalls = mainProfileTouched(f, offset);
+  assert.deepEqual(mainRbCalls.filter(call => call.args[0] !== '-p'), []);
+  assert.equal(mainRbCalls.length, 1);
   assert.deepEqual(fs.readFileSync(f.ready), prior);
   checkInstalled(f, '1.2.0');
 });
