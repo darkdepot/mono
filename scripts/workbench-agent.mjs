@@ -54,6 +54,7 @@ import {
 } from './workbench-publication.mjs';
 import { profileDir, readyProfiles, validProfile } from './workbench-profiles.mjs';
 import { finishPostDecisionFinalization } from './workbench-holders.mjs';
+import { runCollectionTick } from './workbench-collector.mjs';
 
 export const AGENT_THROTTLE_INTERVAL_S = 1;
 export const AGENT_READY_TIMEOUT_MS = 60_000;
@@ -1320,6 +1321,13 @@ export async function runAgentRecoveryStep({
   finishFinalizationFn = null,
   verifyMismatchRestoreFn = null,
   collectTickFn = null,
+  emitSignal = null,
+  now = Date.now,
+  minFirstEditGapMs = undefined,
+  checkAlive = true,
+  isPidAlive = undefined,
+  mode = 'work',
+  tag = null,
   reclaimOptions = {},
 }) {
   const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
@@ -1873,17 +1881,49 @@ export async function runAgentRecoveryStep({
       return { mode: 'collect', collected: false, tick, exitCode: 0 };
     }
     const currentOp = (() => { try { return readOperation(realRoot); } catch { return null; } })();
-    const collectRes = currentOp
-      ? collectPublicationAdoptions({
-        root: realRoot,
-        op: currentOp,
-        home: resolvedHome,
-        profiles: resolvedProfiles,
-        readClock,
-        logFile,
-        loggedKeys: loggedCollectKeys,
-      })
-      : { collected: true, adopted: [], failed: [], pending: [] };
+    const useClockCollector = Boolean(currentOp && (currentOp.collection || currentOp.readyClock));
+    const collectRes = !currentOp
+      ? { collected: true, adopted: [], failed: [], pending: [], signalsEmitted: [] }
+      : useClockCollector
+        ? runCollectionTick({
+          root: realRoot,
+          op: currentOp,
+          home: resolvedHome,
+          profiles: resolvedProfiles,
+          mode: currentOp.mode ?? mode ?? 'work',
+          tag: tag ?? (mode === 'work' ? 'work' : null),
+          readClock,
+          checkAlive,
+          ...(isPidAlive ? { isPidAlive } : {}),
+          emitSignal,
+          now,
+          ...(minFirstEditGapMs !== undefined ? { minFirstEditGapMs } : {}),
+        })
+        : collectPublicationAdoptions({
+          root: realRoot,
+          op: currentOp,
+          home: resolvedHome,
+          profiles: resolvedProfiles,
+          readClock,
+          logFile,
+          loggedKeys: loggedCollectKeys,
+        });
+    if (collectRes.triggerRollback) {
+      appendAgentLog(logFile, `collection timeout -> starting work rollback: ${collectRes.rollbackReason}`);
+      return {
+        mode: 'rollback',
+        triggerRollback: true,
+        outcome: 'retry',
+        rollbackReason: collectRes.rollbackReason,
+        expiredSessions: collectRes.expiredSessions ?? [],
+        acceptanceFailures: collectRes.acceptanceFailures ?? [],
+        adopted: collectRes.adopted ?? [],
+        failed: collectRes.failed ?? [],
+        pending: collectRes.pending ?? [],
+        signalsEmitted: collectRes.signalsEmitted ?? [],
+        exitCode: 1,
+      };
+    }
     const latest = (() => { try { return readOperation(realRoot); } catch { return null; } })();
     if (!latest || latest.open === false || latest.collected === true) {
       const expectedControl = op.previousControl?.[realRoot] ?? null;
@@ -1900,9 +1940,13 @@ export async function runAgentRecoveryStep({
       return {
         mode: 'collect',
         collected: true,
-        adopted: collectRes.adopted,
-        failed: collectRes.failed,
-        pending: collectRes.pending,
+        bootChanged: Boolean(collectRes.bootChanged),
+        unadoptedIds: collectRes.unadoptedIds ?? [],
+        acceptanceFailures: collectRes.acceptanceFailures ?? [],
+        adopted: collectRes.adopted ?? [],
+        failed: collectRes.failed ?? [],
+        pending: collectRes.pending ?? [],
+        signalsEmitted: collectRes.signalsEmitted ?? [],
         ...clean,
         exitCode: 0,
       };
@@ -1910,9 +1954,15 @@ export async function runAgentRecoveryStep({
     return {
       mode: 'collect',
       collected: false,
-      adopted: collectRes.adopted,
-      failed: collectRes.failed,
-      pending: collectRes.pending,
+      clockError: Boolean(collectRes.clockError),
+      clockFailures: collectRes.clockFailures ?? 0,
+      clockFailureReason: collectRes.clockFailureReason ?? null,
+      unadoptedIds: collectRes.unadoptedIds ?? [],
+      acceptanceFailures: collectRes.acceptanceFailures ?? [],
+      adopted: collectRes.adopted ?? [],
+      failed: collectRes.failed ?? [],
+      pending: collectRes.pending ?? [],
+      signalsEmitted: collectRes.signalsEmitted ?? [],
       exitCode: 0,
     };
   }
@@ -2041,8 +2091,11 @@ if (isMain(import.meta.url)) {
             keepLockForCollect: true,
           });
           firstTick = false;
+          if (step.mode === 'rollback' && step.triggerRollback) {
+            continue;
+          }
           if (step.mode === 'monitor' || (step.mode === 'collect' && !step.collected && step.outcome !== 'rollback-incomplete' && step.outcome !== 'pause-restore-failed')) {
-            await new Promise(resolve => setTimeout(resolve, 500));
+            await new Promise(resolve => setTimeout(resolve, step.clockError ? 1000 : 500));
             continue;
           }
           try { watchdog?.kill('SIGTERM'); } catch { /* ignore */ }

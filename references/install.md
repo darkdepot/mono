@@ -406,7 +406,33 @@ states on rollback), login check before fresh-session calls (finishing mixed
 places first without login and stopping with `«нужен вход»` before any fresh
 call), mandatory fresh-session checks including retained profiles on rollback,
 final under-lock verification, atomic decision, ordered ban release, `readyAt`,
-and `progress.outcome`. Crash resume after the decision completes finalization
+and `progress.outcome`. During preparation before pause, the installer also
+verifies the 3-line U2 `sysctl` clock (`kern.monotonicclock_usecs`,
+`hw.tbfrequency`, `kern.bootsessionuuid`) against Node monotonic time, installs
+the permanent out-of-pack `ConfigChange` (`asyncRewake`) handler
+(`scripts/workbench-signal.mjs` under `<monoRoot>/hooks/`, zero plugin-cache
+imports) in the first `settings.json` edit (`init`, waking nobody before
+`readyAt`), and runs a pre-pause confirmation edit (`confirm`, waiting up to
+30 s for each live affected chat to record `«запись подхвачена»`, stopping
+before pause if any chat misses confirmation and recording handler errors in
+`operation.json`). After atomic `readyAt` + `readyClock` + `collection`
+readiness, the live agent emits up to three signal-number bumps at 0, 15 and
+30 s active time (at least 10 s after the first edit, shared across restarts
+and sleep, never re-waking on `pinClaude`/`restorePins` or duplicate signal
+numbers) to wake eligible transitioning work orchestrators and U25 candidate-2
+acceptance chats silently in the same conversation (`Read`-only U4 chain +
+`<!-- linear:status:quiet -->`, never waking fresh, already-adopted, ordinary,
+CLI, Codex, worker, retired or probe-only chats). Five consecutive U2 clock
+failures log `clockFailureReason` without time-based rollback; sleep does not
+consume active time; boot-UUID change closes collection without failure.
+Restored registrations confirmed before 300 s active time (including 299 s ->
+359 s) receive a full 0/15/30 s + 60 s U2 window without truncation; later
+confirmations route to the U6 adapter. Unadopted work sessions expiring at
+`>= 60 * freq` ticks immediately record rollback intent + U3 hold and start
+work rollback, while expired U25 acceptance chats isolate only themselves in
+`test-registry.json` without rolling back work. When the temporary agent is
+dead, the next Deploy closes collection by the same U2 rules (or refuses with
+remaining time `<= 359 s`). Crash resume after the decision completes finalization
 with zero replacement commands; incomplete rollbacks never clear pause or
 product locks in `finally` or on repeat runs. Under П4 (`--codex-outside-workbench`),
 Codex stays outside Workbench updates and rollbacks, watchers launch from the

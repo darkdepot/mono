@@ -43,6 +43,7 @@ import {
   readRegularFile,
 } from './workbench-publication.mjs';
 import { finalizeWorkbenchPublication } from './workbench-install.mjs';
+import { buildInitialCollectionState } from './workbench-collector.mjs';
 
 const TARGET_PROGRAMS = new Set(['node', 'claude', 'codex']);
 const MODEL_PROGRAMS = new Set(['claude', 'codex']);
@@ -1283,7 +1284,7 @@ export function recordOperationDecision({
     op.bansRestored = false;
     op.decision = decision;
     if (Array.isArray(places) && places.length) op.places = places;
-    op.releasedBans = op.releasedBans ?? { monoControl: false, locks: {} };
+    op.releasedBans = { monoControl: false, locks: {} };
   });
 
   // Strict read-back verification.
@@ -1723,9 +1724,22 @@ export async function finishPostDecisionFinalization({
     readyAtIso = publication.readyAt;
   }
   const readyClk = readMonotonicClock({ readClock });
+  const initialCollection = !op.collection
+    ? buildInitialCollectionState({
+      root,
+      home,
+      mode: 'work',
+      publication,
+      selectedSessions: op.selected?.sessions ?? [],
+      readyClock: readyClk.ok ? readyClk.reading : null,
+      firstEditAt: op.firstEditAt ?? null,
+    })
+    : null;
   updateOperation(root, opId, draft => {
     draft.readyAt = readyAtIso;
     draft.readyClock = readyClk.ok ? readyClk.reading : null;
+    if (readyClk.ok && readyClk.reading?.bootUuid) draft.bootUuid = readyClk.reading.bootUuid;
+    if (initialCollection && !draft.collection) draft.collection = initialCollection;
     if (publication?.number !== undefined) draft.publicationNumber = publication.number;
     draft.holdU3 = false;
     draft.locksTaken = false;

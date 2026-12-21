@@ -3196,11 +3196,24 @@ adoption.
 Before pausing, the installer verifies `/usr/bin/jq`, checks the U27 test registry
 (failing before switch if corrupt while live probe roots exist), verifies that
 live orchestrator Claude processes report `version >= 2.1.295` in
-`sessions/<pid>.json`, installs the permanent out-of-pack boundary script under
-`<monoRoot>/hooks/workbench-boundary.mjs`, and upserts a non-background U3
-`PreToolUse` entry (`onFailure: "block"`, `timeout: 15`, inline `/bin/sh` using
-`/usr/bin/jq` on top-level `.session_id`) preserving all foreign `settings.json`
-entries. Listed transitioning orchestrators are refused everything except the
+`sessions/<pid>.json`, installs the permanent out-of-pack boundary and signal
+scripts under `<monoRoot>/hooks/` (`workbench-boundary.mjs` and
+`workbench-signal.mjs`), upserts a non-background U3 `PreToolUse` entry
+(`onFailure: "block"`, `timeout: 15`, inline `/bin/sh` using
+`/usr/bin/jq` on top-level `.session_id`) plus a silent `ConfigChange`
+(`asyncRewake: true`) entry in the first `settings.json` edit, verifies the
+3-line U2 `sysctl` clock against Node monotonic time, and confirms handler
+pickup (`«запись подхвачена»`, 30 s cap) before pausing. After atomic
+`readyAt` + `readyClock` + `collection` readiness, the temporary agent wakes
+unadopted transitioning work orchestrators and U25 candidate-2 acceptance chats
+at 0, 15 and 30 s active time (at least 10 s after the first edit, at most 3
+wakes per `(session, pub)` across restarts and sleep) while recording
+collector-observed unload leave/return and handling restored registrations
+(`< 300 s` -> full 60 s up to 359 s; `>= 300 s` -> U6 adapter); work expiry at
+`60 * freq` ticks immediately starts work rollback, U25 acceptance expiry
+isolates only that session without work rollback, and dead-agent collection
+closes via the next Deploy under the same U2 rules, preserving all foreign
+`settings.json` entries. Listed transitioning orchestrators are refused everything except the
 ordered read-only U4 chain (rules list, each rule file whole within the single-Read
 size cap, and the publication's unique 128-bit-marked role record) until the
 installer verifies the transcript (in either `file.content` or line-numbered text,

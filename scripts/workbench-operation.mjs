@@ -578,6 +578,21 @@ export function recordRollbackIntent(root, opId, {
     } else if (attempt > (op.rollbackIntent.attempt ?? 1)) {
       op.rollbackIntent.attempt = attempt;
     }
+    if (op.outcome === 'installed') {
+      op.previousOutcome = op.outcome;
+      op.outcome = null;
+    }
+    if (op.readyAt && op.publicationNumber !== publicationNumber) {
+      op.previousReadyAt = op.readyAt;
+      op.readyAt = null;
+      op.readyClock = null;
+      if (op.collection) {
+        op.priorCollection = op.collection;
+        op.collection = null;
+      }
+    }
+    op.decision = null;
+    op.releasedBans = { monoControl: false, locks: {} };
     op.holdU3 = true;
     op.phase = 'rollback';
     op.reason = op.rollbackIntent.reason;

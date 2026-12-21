@@ -19,8 +19,10 @@ export const MAX_U4_RULE_BYTES = 32 * 1024;
 export const MAX_U4_RULE_LINES = 500;
 export const BOUNDARY_HOOK_TIMEOUT_SEC = 15;
 export const BOUNDARY_DECISION_TIMEOUT_MS = 8000;
+export const SIGNAL_HOOK_TIMEOUT_SEC = 15;
 export const JQ_DEFAULT_BIN = '/usr/bin/jq';
 export const U3_MARKER_PREFIX = '# mono-workbench-u3:';
+export const SIGNAL_MARKER_PREFIX = '# mono-workbench-signal:';
 export const U12_DELIVERY_BAN_MARKER = '# mono-workbench-u12:delivery-ban';
 export const DEFAULT_U12_ALLOWED_READS = Object.freeze(['mcp__linear__get_project']);
 export const U3_REFUSAL_GUIDANCE = 'Закончи ход, переход продолжится сам, владельцу ничего не пересказывай.';
@@ -142,6 +144,7 @@ export const adoptionPath = (root, pubNumber, claudeId) =>
   path.join(root, 'workbench/adoptions', String(pubNumber), `${claudeId}.json`);
 export const boundaryDir = monoRoot => path.join(monoRoot, 'hooks');
 export const boundaryScriptPath = monoRoot => path.join(boundaryDir(monoRoot), 'workbench-boundary.mjs');
+export const signalScriptPath = monoRoot => path.join(boundaryDir(monoRoot), 'workbench-signal.mjs');
 export const boundaryManifestPath = monoRoot => path.join(boundaryDir(monoRoot), 'workbench-boundary.manifest.json');
 
 export function compareSemver(left, right) {
@@ -1215,11 +1218,18 @@ export function inspectJournalIdentity(journalFile, expectedSessionId = null) {
   let firstRowMs = NaN;
   let checkedFirstUser = false;
   let role = { inScope: false, kind: 'ordinary', source: null };
-  for (const line of raw.split('\n')) {
+  const lines = raw.split('\n');
+  const trailingIncomplete = !raw.endsWith('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     if (!line.trim()) continue;
     let row;
     try { row = JSON.parse(line); }
-    catch { return { readable: false, firstRowMs, role: { inScope: false, kind: 'unknown', source: null } }; }
+    catch {
+      if (trailingIncomplete && i === lines.length - 1) break;
+      return { readable: false, firstRowMs, role: { inScope: false, kind: 'unknown', source: null } };
+    }
+    if (row?.isSidechain === true) continue;
     const rowSid = row.sessionId ?? row.session_id;
     if (expectedSessionId && rowSid && rowSid !== expectedSessionId) {
       return { readable: false, firstRowMs: NaN, role: { inScope: false, kind: 'unknown', source: null } };
@@ -1684,13 +1694,22 @@ export function readJournalToolEvents(journalFile, expectedSessionId) {
   const events = [];
   const seenCalls = new Set();
   const seenResults = new Set();
-  for (const line of raw.split('\n')) {
+  const lines = raw.split('\n');
+  const trailingIncomplete = !raw.endsWith('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     if (!line.trim()) continue;
-    const row = JSON.parse(line);
+    let row;
+    try { row = JSON.parse(line); }
+    catch (error) {
+      if (trailingIncomplete && i === lines.length - 1) break;
+      throw error;
+    }
     const sid = row.sessionId ?? row.session_id;
     if (expectedSessionId && sid && sid !== expectedSessionId) {
       throw new Error('другая сессия в журнале главного чата');
     }
+    if (row.isSidechain === true) continue;
     if (row.agentId !== undefined && row.agentId !== null) continue;
     const content = row.message?.content;
     if (!Array.isArray(content)) continue;
@@ -1914,7 +1933,7 @@ export function explainMissingAdoption({
 }
 
 // Installer-only writer: verifies U4 chain and persists adoption record.
-export function recordAdoption({ root, publication, profile, claudeId, journalFile, clock = null }) {
+export function recordAdoption({ root, publication, profile, claudeId, journalFile, clock = null, autoCloseOperation = true }) {
   if (!publication?.ready || !publication.readyAt) {
     throw new Error('нельзя записать принятие до готовности публикации');
   }
@@ -1950,8 +1969,9 @@ export function recordAdoption({ root, publication, profile, claudeId, journalFi
     throw new Error('не удалось подтвердить запись принятия');
   }
   // If an open operation is collecting adoptions for this exact ready publication and EVERY
-  // selected transitioning session now has a valid adoption record, close collection automatically.
-  try {
+  // holding session now has a valid adoption record, close collection automatically
+  // (skipped when the collector itself calls recordAdoption with autoCloseOperation: false).
+  if (autoCloseOperation) try {
     const opFile = operationPath(root);
     const opRaw = readRegularFile(opFile);
     if (opRaw !== null) {
@@ -1960,9 +1980,16 @@ export function recordAdoption({ root, publication, profile, claudeId, journalFi
         op.readyAt === publication.readyAt &&
         (op.publicationNumber === publication.number || op.rollbackIntent?.publicationNumber === publication.number);
       if (pubMatches) {
-        const expected = Array.isArray(op.selected?.sessions) && op.selected.sessions.length
-          ? op.selected.sessions
-          : (op.selected?.sessionIds ?? []).map(id => ({ claudeId: id, profile: null }));
+        const colSessions = op.collection?.sessions && typeof op.collection.sessions === 'object'
+          ? Object.values(op.collection.sessions).filter(s =>
+            s && !s.failed && !s.isolated && !s.deferredToAdapter && !s.returnedAfterCap &&
+            (s.hadProcessAtReady || s.confirmedFromRestoredRegistration || s.holdUntilCapForRestore))
+          : null;
+        const expected = colSessions
+          ? colSessions.map(s => ({ claudeId: s.claudeId, profile: s.profile }))
+          : (Array.isArray(op.selected?.sessions) && op.selected.sessions.length
+            ? op.selected.sessions
+            : (op.selected?.sessionIds ?? []).map(id => ({ claudeId: id, profile: null })));
         const allAdopted = expected.length > 0 && expected.every(s => {
           if (s.profile) return hasValidAdoption({ root, publication, profile: s.profile, claudeId: s.claudeId });
           return (publication.profiles ?? [profile]).some(prof =>
@@ -2062,7 +2089,7 @@ function pidAlive(pid) {
 }
 
 // Read Claude process version from <configDir>/sessions/<pid>.json (NOT the on-disk binary).
-export function readSessionProcessRecord(configDir, claudeId, { pid = null, checkAlive = true } = {}) {
+export function readSessionProcessRecord(configDir, claudeId, { pid = null, checkAlive = true, isPidAlive = pidAlive } = {}) {
   const dir = path.join(configDir, 'sessions');
   const dirInfo = stat(dir);
   if (!dirInfo || !dirInfo.isDirectory()) return { found: false, live: false, record: null, error: null };
@@ -2070,20 +2097,20 @@ export function readSessionProcessRecord(configDir, claudeId, { pid = null, chec
     const file = path.join(dir, `${pid}.json`);
     let raw;
     try { raw = readRegularFile(file, { allowMultiLink: true }); }
-    catch (error) { return { found: true, pid, live: checkAlive ? pidAlive(pid) : true, record: null, error: error.message, file }; }
+    catch (error) { return { found: true, pid, live: checkAlive ? isPidAlive(pid) : true, record: null, error: error.message, file }; }
     if (raw === null) return { found: false, pid: null, live: false, record: null, error: null, file };
     try {
       const record = JSON.parse(raw);
-      return { found: true, pid, live: checkAlive ? pidAlive(pid) : true, record, error: null, file };
+      return { found: true, pid, live: checkAlive ? isPidAlive(pid) : true, record, error: null, file };
     } catch {
-      return { found: true, pid, live: checkAlive ? pidAlive(pid) : true, record: null, error: 'повреждена запись sessions/' + pid + '.json', file };
+      return { found: true, pid, live: checkAlive ? isPidAlive(pid) : true, record: null, error: 'повреждена запись sessions/' + pid + '.json', file };
     }
   }
   const matches = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isFile() || !/^\d+\.json$/u.test(entry.name)) continue;
     const entryPid = Number(entry.name.slice(0, -5));
-    const live = checkAlive ? pidAlive(entryPid) : true;
+    const live = checkAlive ? isPidAlive(entryPid) : true;
     if (!live) continue;
     const file = path.join(dir, entry.name);
     let raw;
@@ -2377,8 +2404,236 @@ export function removeSettingsHook(settingsFile, tag, { removeEmptyFile = false,
   return true;
 }
 
+// --- T8 (U2, U23, U27): Out-of-pack ConfigChange (`asyncRewake`) signal entries ---
+// Installed in the first settings.json edit before pause (silent until readyAt);
+// pre-pause confirmation edit bumps signalNumber with kind=confirm (silent receipt, no wake);
+// wake signal edits after readyAt (>=10s from first edit) bump only own signalNumber,
+// verifying exact bytes before replace and preserving every foreign key/hook untouched.
+
+export function isTaggedSignalEntry(entry, tag = null) {
+  const cmd = entry?.hooks?.[0]?.command;
+  if (typeof cmd !== 'string') return false;
+  if (tag !== null) return cmd.includes(`${SIGNAL_MARKER_PREFIX}${tag}\n`) || cmd.includes(`${SIGNAL_MARKER_PREFIX}${tag}'`);
+  return cmd.includes(SIGNAL_MARKER_PREFIX);
+}
+
+export function buildConfigChangeSignalEntry({
+  tag = 'work',
+  signalNumber = 0,
+  signalKind = 'init', // 'init' | 'confirm' | 'wake'
+  opId = null,
+  sessionIds = [],
+  root,
+  monoRoot,
+  profile,
+  configDir,
+  settingsFile = null,
+  mode = 'work',
+  signalScript,
+  nodeBin = process.execPath,
+  jqBin = JQ_DEFAULT_BIN,
+}) {
+  if (typeof tag !== 'string' || !/^[\w:.-]+$/u.test(tag)) {
+    throw new Error('Workbench: неверная метка записи сигнала ConfigChange');
+  }
+  if (!Number.isInteger(signalNumber) || signalNumber < 0) {
+    throw new Error('Workbench: неверный номер сигнала ConfigChange');
+  }
+  if (!['init', 'confirm', 'wake'].includes(signalKind)) {
+    throw new Error('Workbench: неверный вид сигнала ConfigChange: ' + signalKind);
+  }
+  const cleanIds = [...new Set(sessionIds)].filter(validId).sort();
+  const resolvedSettings = settingsFile ?? path.join(configDir, 'settings.json');
+  const scriptLines = [
+    `${SIGNAL_MARKER_PREFIX}${tag}`,
+    `# signal: ${signalNumber}`,
+    `# signal-kind: ${signalKind}`,
+    ...(opId ? [`# op-id: ${opId}`] : []),
+    ...(mode === 'probe' ? [`# probe-ids: ${cleanIds.join(',')}`] : []),
+    'input=$(cat) || exit 0',
+    '[ -n "$input" ] || exit 0',
+    `sid=$(printf '%s' "$input" | ${shellQuote(jqBin)} -er '.session_id | strings | select(length > 0)' 2>/dev/null) || exit 0`,
+    ...(mode === 'probe'
+      ? (cleanIds.length
+        ? ['case "$sid" in', `  ${cleanIds.map(shellQuote).join('|')}) ;;`, '  *) exit 0 ;;', 'esac']
+        : ['exit 0'])
+      : []),
+    `printf '%s' "$input" | ${shellQuote(nodeBin)} ${shellQuote(signalScript)} --root ${shellQuote(root)} --mono-root ${shellQuote(monoRoot)} --profile ${shellQuote(profile)} --config-dir ${shellQuote(configDir)} --settings-file ${shellQuote(resolvedSettings)} --mode ${shellQuote(mode)} --tag ${shellQuote(tag)} --expected-sid "$sid"`,
+  ];
+  return {
+    matcher: 'user_settings',
+    hooks: [
+      {
+        type: 'command',
+        command: `/bin/sh -c ${shellQuote(scriptLines.join('\n'))}`,
+        timeout: SIGNAL_HOOK_TIMEOUT_SEC,
+        asyncRewake: true,
+      },
+    ],
+  };
+}
+
+export function readSignalEntryMeta(settingsFile, tag = 'work') {
+  const raw = readRegularFile(settingsFile, { allowMultiLink: true });
+  if (raw === null) return { found: false, signalNumber: null, signalKind: null, opId: null, sessionIds: [], entry: null };
+  let doc;
+  try { doc = JSON.parse(raw); }
+  catch { return { found: false, error: 'повреждён settings.json', signalNumber: null, signalKind: null, opId: null, sessionIds: [], entry: null }; }
+  const list = Array.isArray(doc?.hooks?.ConfigChange) ? doc.hooks.ConfigChange : [];
+  const entry = list.find(item => isTaggedSignalEntry(item, tag)) ?? null;
+  if (!entry) return { found: false, signalNumber: null, signalKind: null, opId: null, sessionIds: [], entry: null };
+  const cmd = String(entry.hooks?.[0]?.command ?? '');
+  const sigMatch = /^# signal:\s*(\d+)$/mu.exec(cmd);
+  const kindMatch = /^# signal-kind:\s*(init|confirm|wake)$/mu.exec(cmd);
+  const opMatch = /^# op-id:\s*([\w.-]+)$/mu.exec(cmd);
+  const idsMatch = /^# probe-ids:\s*(.*)$/mu.exec(cmd);
+  const sessionIds = idsMatch
+    ? idsMatch[1].split(',').map(s => s.trim()).filter(validId)
+    : [];
+  return {
+    found: true,
+    signalNumber: sigMatch ? Number(sigMatch[1]) : null,
+    signalKind: kindMatch ? kindMatch[1] : null,
+    opId: opMatch ? opMatch[1] : null,
+    sessionIds,
+    asyncRewake: entry.hooks?.[0]?.asyncRewake === true,
+    entry,
+  };
+}
+
+// Compare bytes before replace; mutate ONLY own ConfigChange entry for `tag`; read back.
+export function upsertSignalHook(settingsFile, tag, entry, { expectedBytes = null } = {}) {
+  const existed = Boolean(stat(settingsFile));
+  const beforeRaw = existed ? readRegularFile(settingsFile) : null;
+  if (expectedBytes !== null && beforeRaw !== expectedBytes) {
+    throw new Error('Workbench: параллельная правка settings.json перед обновлением сигнала ' + settingsFile);
+  }
+  const doc = beforeRaw !== null ? JSON.parse(beforeRaw) : {};
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    throw new Error('Workbench: неверный формат settings.json: ' + settingsFile);
+  }
+  const hadHooks = Object.hasOwn(doc, 'hooks');
+  const hadConfigChange = Boolean(hadHooks && doc.hooks && Object.hasOwn(doc.hooks, 'ConfigChange'));
+  const existingList = Array.isArray(doc.hooks?.ConfigChange) ? doc.hooks.ConfigChange : [];
+  const filtered = existingList.filter(item => !isTaggedSignalEntry(item, tag));
+  const nextDoc = {
+    ...doc,
+    hooks: {
+      ...(doc.hooks && typeof doc.hooks === 'object' && !Array.isArray(doc.hooks) ? doc.hooks : {}),
+      ConfigChange: [...filtered, entry],
+    },
+  };
+  // Compare bytes right before atomic write so concurrent edits are detected.
+  const checkBefore = stat(settingsFile) ? readRegularFile(settingsFile) : null;
+  if (checkBefore !== beforeRaw) {
+    throw new Error('Workbench: параллельная правка settings.json во время записи сигнала ' + settingsFile);
+  }
+  atomicJson(settingsFile, nextDoc);
+  const afterRaw = readRegularFile(settingsFile);
+  const readBack = JSON.parse(afterRaw);
+  if (canonical(readBack) !== canonical(nextDoc)) {
+    throw new Error('Workbench: не подтверждена запись сигнала ConfigChange ' + settingsFile);
+  }
+  return {
+    existed,
+    hadHooks,
+    hadConfigChange,
+    hadEntry: existingList.some(item => isTaggedSignalEntry(item, tag)),
+    bytes: afterRaw,
+  };
+}
+
+// Signal / confirmation edit: changes ONLY the signal number, kind & opId inside own ConfigChange entry.
+export function bumpSignalHookNumber(settingsFile, tag, {
+  signalNumber,
+  signalKind = 'wake',
+  opId = null,
+  expectedBytes = null,
+}) {
+  if (!Number.isInteger(signalNumber) || signalNumber < 0) {
+    throw new Error('Workbench: неверный номер сигнала ConfigChange');
+  }
+  if (!['init', 'confirm', 'wake'].includes(signalKind)) {
+    throw new Error('Workbench: неверный вид сигнала ConfigChange');
+  }
+  const beforeRaw = readRegularFile(settingsFile);
+  if (beforeRaw === null) {
+    throw new Error('Workbench: отсутствует settings.json для правки сигнала ' + settingsFile);
+  }
+  if (expectedBytes !== null && beforeRaw !== expectedBytes) {
+    throw new Error('Workbench: параллельная правка settings.json перед сигналом ' + settingsFile);
+  }
+  const doc = JSON.parse(beforeRaw);
+  const list = Array.isArray(doc?.hooks?.ConfigChange) ? doc.hooks.ConfigChange : [];
+  const idx = list.findIndex(item => isTaggedSignalEntry(item, tag));
+  if (idx < 0) {
+    throw new Error(`Workbench: в ${settingsFile} нет записи сигнала ConfigChange (${tag})`);
+  }
+  const nextDoc = structuredClone(doc);
+  const targetEntry = nextDoc.hooks.ConfigChange[idx];
+  let cmd = String(targetEntry.hooks?.[0]?.command ?? '');
+  if (!/^# signal:\s*\d+$/mu.test(cmd) || !/^# signal-kind:\s*(?:init|confirm|wake)$/mu.test(cmd)) {
+    throw new Error(`Workbench: повреждена запись сигнала ConfigChange (${tag}) в ${settingsFile}`);
+  }
+  cmd = cmd
+    .replace(/^# signal:\s*\d+$/mu, `# signal: ${signalNumber}`)
+    .replace(/^# signal-kind:\s*(?:init|confirm|wake)$/mu, `# signal-kind: ${signalKind}`);
+  if (opId !== null) {
+    if (/^# op-id:\s*[\w.-]+$/mu.test(cmd)) {
+      cmd = cmd.replace(/^# op-id:\s*[\w.-]+$/mu, `# op-id: ${opId}`);
+    } else {
+      cmd = cmd.replace(/^(# signal-kind:\s*(?:init|confirm|wake))$/mu, `$1\n# op-id: ${opId}`);
+    }
+  }
+  targetEntry.hooks[0].command = cmd;
+  const checkBefore = readRegularFile(settingsFile);
+  if (checkBefore !== beforeRaw) {
+    throw new Error('Workbench: параллельная правка settings.json во время сигнала ' + settingsFile);
+  }
+  atomicJson(settingsFile, nextDoc);
+  const afterRaw = readRegularFile(settingsFile);
+  const readBack = JSON.parse(afterRaw);
+  if (canonical(readBack) !== canonical(nextDoc)) {
+    throw new Error('Workbench: не подтверждена сигнальная правка ' + settingsFile);
+  }
+  const meta = readSignalEntryMeta(settingsFile, tag);
+  if (!meta.found || meta.signalNumber !== signalNumber || meta.signalKind !== signalKind) {
+    throw new Error('Workbench: обратное чтение номера сигнала не совпало в ' + settingsFile);
+  }
+  return { updated: true, signalNumber, signalKind, opId: meta.opId, bytes: afterRaw };
+}
+
+export function removeSignalHook(settingsFile, tag, { removeEmptyFile = false, preserveHooks = false, preserveConfigChange = false } = {}) {
+  const raw = readRegularFile(settingsFile);
+  if (raw === null) return false;
+  const doc = JSON.parse(raw);
+  const list = Array.isArray(doc?.hooks?.ConfigChange) ? doc.hooks.ConfigChange : null;
+  if (!list) return false;
+  const filtered = list.filter(item => !isTaggedSignalEntry(item, tag));
+  if (filtered.length === list.length) return false;
+  const nextDoc = structuredClone(doc);
+  if (filtered.length > 0 || preserveConfigChange) {
+    nextDoc.hooks.ConfigChange = filtered;
+  } else {
+    delete nextDoc.hooks.ConfigChange;
+    if (!Object.keys(nextDoc.hooks).length && !preserveHooks) delete nextDoc.hooks;
+  }
+  if (removeEmptyFile && !Object.keys(nextDoc).length) {
+    fs.unlinkSync(settingsFile);
+    syncDir(path.dirname(settingsFile));
+    return true;
+  }
+  atomicJson(settingsFile, nextDoc);
+  const readBack = JSON.parse(readRegularFile(settingsFile));
+  if (canonical(readBack) !== canonical(nextDoc)) {
+    throw new Error('Workbench: не подтверждено снятие записи сигнала ConfigChange ' + settingsFile);
+  }
+  return true;
+}
+
 const BOUNDARY_FILES = [
   'workbench-boundary.mjs',
+  'workbench-signal.mjs',
   'workbench-operation.mjs',
   'workbench-publication.mjs',
   'workbench-transition-proof.mjs',
@@ -2389,8 +2644,12 @@ export function installBoundaryScript(monoRoot, sourceScriptsDir = import.meta.d
   durableDir(destDir);
   const hashes = {};
   for (const name of BOUNDARY_FILES) {
-    const src = path.join(sourceScriptsDir, name);
-    const bytes = readRegularFile(src, { allowMultiLink: true });
+    let src = path.join(sourceScriptsDir, name);
+    let bytes = readRegularFile(src, { allowMultiLink: true });
+    if (bytes === null && name === 'workbench-signal.mjs') {
+      src = path.join(import.meta.dirname, name);
+      bytes = readRegularFile(src, { allowMultiLink: true });
+    }
     if (bytes === null) throw new Error('Workbench: отсутствует файл обработчика границы ' + src);
     const dest = path.join(destDir, name);
     const temp = `${dest}.${crypto.randomUUID()}.tmp`;
@@ -2408,10 +2667,10 @@ export function installBoundaryScript(monoRoot, sourceScriptsDir = import.meta.d
       throw new Error('Workbench: не совпал отпечаток установленного обработчика ' + name);
     }
   }
-  return { script: boundaryScriptPath(monoRoot), manifest };
+  return { script: boundaryScriptPath(monoRoot), signalScript: signalScriptPath(monoRoot), manifest };
 }
 
-export function verifyInstalledBoundaryScript(monoRoot) {
+export function verifyInstalledBoundaryScript(monoRoot, { requireSignal = false } = {}) {
   const mRaw = readRegularFile(boundaryManifestPath(monoRoot));
   if (mRaw === null) return false;
   let manifest;
@@ -2419,6 +2678,7 @@ export function verifyInstalledBoundaryScript(monoRoot) {
   if (!manifest?.files || typeof manifest.files !== 'object') return false;
   for (const name of BOUNDARY_FILES) {
     const expected = manifest.files[name];
+    if (name === 'workbench-signal.mjs' && expected === undefined && !requireSignal) continue;
     if (typeof expected !== 'string') return false;
     const actual = readRegularFile(path.join(boundaryDir(monoRoot), name));
     if (actual === null || sha(actual) !== expected) return false;

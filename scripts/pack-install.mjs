@@ -21,9 +21,16 @@ import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication } from './workbench-install.mjs';
-import { JQ_DEFAULT_BIN, buildU3HookEntry, checkLiveClaudeVersions, checkRegistryBeforeSelection, claudeReadyDigest, discoverKnownSessionIds, installBoundaryScript, readPublication, readRegularFile, removeSettingsHook, setPublicationCodexDeferred, upsertSettingsHook, verifyJq } from './workbench-publication.mjs';
+import { JQ_DEFAULT_BIN, buildConfigChangeSignalEntry, buildU3HookEntry, checkLiveClaudeVersions, checkRegistryBeforeSelection, claudeReadyDigest, discoverKnownSessionIds, installBoundaryScript, readPublication, readRegularFile, readSessionProcessRecord, removeSettingsHook, removeSignalHook, setPublicationCodexDeferred, upsertSettingsHook, upsertSignalHook, verifyJq } from './workbench-publication.mjs';
 import { classifyRollbackPlaceState, closeOperation, computeAdapterHashes, computePlaceSnapshotSha256, createOperation, inspectSessionTurnBoundary, isOperationDeadReadOnly, nextRollbackPublicationNumber, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, selectTransitioningSessions, stageAdapterCopy, updateOperation, verifyPostSwitchSelection, waitForOperationBoundary } from './workbench-operation.mjs';
 import { buildAgentEnv, cleanupLeftoverAgents, defaultLaunchctl, registerTemporaryAgent, stageAgentBundle, verifyAgentReadyMark } from './workbench-agent.mjs';
+import {
+  buildInitialCollectionState,
+  discoverU25AcceptanceSessions,
+  evaluateDeadAgentCollection,
+  verifyClockBeforePause,
+  waitForSignalConfirmations,
+} from './workbench-collector.mjs';
 import {
   assertSameGeneration,
   computeExpectedPlacesSha,
@@ -911,29 +918,82 @@ async function installMultiPlace(input, overrides = {}) {
           activeOp = updateOperation(wb.root, activeOp.id, op => { op.installerParent = verifiedInstallerParent; });
         }
       } else {
-        let opened;
-        try {
-          opened = createOperation(wb.root, {
-            tag: expected.tag,
-            version: expected.version,
-            sha: expected.sha,
-            mode: 'work',
-            productsRoot: products,
-            profiles: wb.profiles.map(p => p.name),
-            bootUuid,
-            installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: processGroupOf(process.pid) ?? process.pid },
-            installerParent: verifiedInstallerParent,
-            previousControl: {},
-            packRoots: {},
-            isPidAlive: options.isPidAlive,
-            currentBootUuid: bootUuid,
-            home: options.home,
-          });
-        } catch (opErr) {
-          if (opErr.code === 'EOPOPEN') {
+        let opened = null;
+        for (let opAttempt = 0; opAttempt < 2; opAttempt++) {
+          try {
+            opened = createOperation(wb.root, {
+              tag: expected.tag,
+              version: expected.version,
+              sha: expected.sha,
+              mode: 'work',
+              productsRoot: products,
+              profiles: wb.profiles.map(p => p.name),
+              bootUuid,
+              installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: processGroupOf(process.pid) ?? process.pid },
+              installerParent: verifiedInstallerParent,
+              previousControl: {},
+              packRoots: {},
+              isPidAlive: options.isPidAlive,
+              currentBootUuid: bootUuid,
+              home: options.home,
+            });
+            break;
+          } catch (opErr) {
+            if (opErr.code !== 'EOPOPEN') throw opErr;
+            // T8 item 4 / Probe 13: When an open collecting operation's agent is provably dead,
+            // next Deploy closes collection by U2 rules (collected -> new tag, overdue -> rollback prior tag, running -> wait <= 359s).
+            if (opAttempt === 0 && opErr.operation?.phase === 'collecting' && !opErr.operation?.collected) {
+              const deadStatus = isOperationDeadReadOnly(wb.root, {
+                isLockTreeDead: options.isLockTreeDead ?? lockTreeDead,
+                currentBootUuid: bootUuid,
+                uid: options.uid,
+                checkLaunchdJob: options.checkLaunchdJob ?? (typeof options.launchctl === 'function'
+                  ? label => {
+                    const res = options.launchctl(['print', `gui/${options.uid ?? process.getuid?.() ?? 0}/${label}`]);
+                    if (res?.ok || res?.status === 0) return { ok: true, registered: true };
+                    const combined = `${res?.stdout ?? ''}\n${res?.stderr ?? ''}`;
+                    if (/Could not find service|service not found/i.test(combined) || res?.status === 113) {
+                      return { ok: true, registered: false };
+                    }
+                    return { ok: false, registered: true, reason: combined.trim() || `launchctl exit ${res?.status}` };
+                  }
+                  : null),
+              });
+              if (deadStatus.dead) {
+                const evalRes = evaluateDeadAgentCollection({
+                  root: wb.root,
+                  op: opErr.operation,
+                  home: options.home,
+                  profiles: wb.profiles,
+                  readClock: options.readClock,
+                  checkAlive: options.checkLiveClaudeAlive ?? true,
+                  isPidAlive: options.isPidAlive,
+                });
+                if (evalRes.action === 'collected' || evalRes.action === 'rollback') {
+                  continue;
+                }
+                if (evalRes.action === 'wait') {
+                  return {
+                    ...result,
+                    code: 2,
+                    outcome: 'waiting',
+                    openOperationId: opErr.operationId,
+                    remainingSeconds: evalRes.remainingSeconds,
+                    pendingSessions: evalRes.pendingSessions,
+                    reason: evalRes.reason,
+                  };
+                }
+                return {
+                  ...result,
+                  code: 1,
+                  outcome: 'stopped',
+                  openOperationId: opErr.operationId,
+                  reason: evalRes.reason,
+                };
+              }
+            }
             return { ...result, code: 1, outcome: 'stopped', openOperationId: opErr.operationId, reason: opErr.message };
           }
-          throw opErr;
         }
         activeOp = opened.operation;
         resumedIncompleteRollback = Boolean(opened.resumedIncompleteRollback);
@@ -1650,12 +1710,13 @@ async function installMultiPlace(input, overrides = {}) {
       // Already updated through Plugin Updates: no cache or marketplace
       // writes, no cross-product watcher changes. Never promote a resumed
       // replacement into this path just because it passed the last copy.
-      const rolesOnly = Boolean(wb && !options.breaking && !options.wave &&
+      const forcingOpRollback = Boolean(activeOp && (resumedIncompleteRollback || activeOp.rollbackIntent) && progress.outcome !== 'rolled-back');
+      const rolesOnly = Boolean(!forcingOpRollback && wb && !options.breaking && !options.wave &&
         (progress.outcome || (progress.workbench ? progress.workbench.rolesOnly : !progress.intents.length)) &&
         result.places.every(place => place.verified));
       // An interrupted rollback resumes directly. Retrying a completed
       // rollback starts a new forward installation and checks admission again.
-      const resumingRollback = progress.phase === 'rollback' && progress.outcome !== 'rolled-back';
+      const resumingRollback = forcingOpRollback || (progress.phase === 'rollback' && progress.outcome !== 'rolled-back');
       if (!rolesOnly) refreshHolders({ captureWaitingAsHolder: Boolean(resumingRollback && activeOp) });
       // Reject an incomplete operator registry before any plugin replacement.
       // Recovery uses the saved set even if the new input is unavailable.
@@ -1859,7 +1920,7 @@ async function installMultiPlace(input, overrides = {}) {
         if (canonical(readJson(file)) !== canonical(extension)) throw new Error('place recovery read-back differs');
         baseline = installRecord(baselineFile);
       }
-      if (wb && (!progress.workbench || progress.outcome)) {
+      if (wb && (!progress.workbench || (progress.outcome && !resumingRollback))) {
         progress.workbench = {
           ...beginWorkbench(wb, priorStates ?? before.map(previousState)),
           rolesOnly,
@@ -1939,6 +2000,7 @@ async function installMultiPlace(input, overrides = {}) {
         progress.operationId = activeOp.id;
         if (resumedIncompleteRollback || activeOp.rollbackIntent) {
           progress.phase = 'rollback';
+          delete progress.outcome;
           if (activeOp.rollbackIntent?.reason) progress.reason = activeOp.rollbackIntent.reason;
           persist();
         }
@@ -1951,19 +2013,51 @@ async function installMultiPlace(input, overrides = {}) {
             remaining.push(item);
             continue;
           }
-          if (item.hadEntry) continue;
           try {
-            removeSettingsHook(path.join(item.place, 'settings.json'), 'work', {
-              removeEmptyFile: !item.existed,
-              preserveHooks: Boolean(item.hadHooks),
-              preservePreToolUse: Boolean(item.hadPreToolUse),
-            });
+            if (!item.hadEntry) {
+              removeSettingsHook(path.join(item.place, 'settings.json'), 'work', {
+                removeEmptyFile: !item.existed && !item.hadSignalEntry,
+                preserveHooks: Boolean(item.hadHooks),
+                preservePreToolUse: Boolean(item.hadPreToolUse),
+              });
+            }
+            if (item.installedSignal && !item.hadSignalEntry) {
+              removeSignalHook(path.join(item.place, 'settings.json'), 'work', {
+                removeEmptyFile: !item.existed && !item.hadEntry,
+                preserveHooks: Boolean(item.hadHooks),
+                preserveConfigChange: Boolean(item.hadConfigChange),
+              });
+            }
           } catch { /* rollback continues to other places */ }
         }
         if (remaining.length) progress.workbench.u3Settings = remaining;
         else delete progress.workbench.u3Settings;
         persist();
       };
+      const u25AcceptanceSessions = pubSupported
+        ? discoverU25AcceptanceSessions({ home: options.home, monoRoot: wb.root })
+        : [];
+      const u25AcceptanceIds = u25AcceptanceSessions.map(s => s.claudeId);
+      if (pubSupported && (resumingRollback || resumedIncompleteRollback)) {
+        knownSessionIds = [...new Set([
+          ...discoverKnownSessionIds({ profiles: wb.profiles, monoRoot: wb.root }),
+          ...(activeOp?.selected?.sessionIds ?? []),
+          ...u25AcceptanceIds,
+        ])].sort();
+        if (activeOp?.selected?.sessions?.length) {
+          u5Selection = {
+            selectedAt: activeOp.selected.selectedAt ?? new Date().toISOString(),
+            selectedAtMs: activeOp.selected.selectedAtMs ?? Date.now(),
+            selectedClock: activeOp.selected.selectedClock ?? null,
+            sessions: activeOp.selected.sessions.map(s => {
+              const prof = wb.profiles.find(p => p.name === s.profile);
+              return { ...s, configDir: prof?.dir ?? null };
+            }),
+            sessionIds: activeOp.selected.sessionIds ?? [],
+            testIds: activeOp.selected.testIds ?? [],
+          };
+        }
+      }
       if (pubSupported && !resumingRollback && !resumedIncompleteRollback) {
         verifyJq(options.jqBin ?? JQ_DEFAULT_BIN);
         checkRegistryBeforeSelection(wb.root, options.home);
@@ -2006,6 +2100,7 @@ async function installMultiPlace(input, overrides = {}) {
         knownSessionIds = [...new Set([
           ...discoverKnownSessionIds({ profiles: wb.profiles, monoRoot: wb.root }),
           ...u5Selection.sessionIds,
+          ...u25AcceptanceIds,
         ])].sort();
         const unsupportedClaude = checkLiveClaudeVersions(wb.profiles, {
           knownSessionIds: new Set(knownSessionIds),
@@ -2030,10 +2125,11 @@ async function installMultiPlace(input, overrides = {}) {
             };
           });
         }
-        const { script: boundaryScript } = installBoundaryScript(wb.root, path.dirname(fileURLToPath(import.meta.url)));
+        const { script: boundaryScript, signalScript } = installBoundaryScript(wb.root, path.dirname(fileURLToPath(import.meta.url)));
         const existingU3Meta = Array.isArray(progress.workbench.u3Settings) ? progress.workbench.u3Settings : null;
         const u3Settings = [];
         for (const prof of wb.profiles) {
+          const sf = path.join(prof.dir, 'settings.json');
           const entry = buildU3HookEntry({
             tag: 'work',
             sessionIds: knownSessionIds,
@@ -2046,12 +2142,104 @@ async function installMultiPlace(input, overrides = {}) {
             nodeBin: options.boundaryNodeBin ?? process.execPath,
             jqBin: options.jqBin ?? JQ_DEFAULT_BIN,
           });
-          const meta = upsertSettingsHook(path.join(prof.dir, 'settings.json'), 'work', entry);
+          const meta = upsertSettingsHook(sf, 'work', entry);
+          let sigMeta = { installedSignal: false, hadSignalEntry: false, hadConfigChange: false };
+          if (signalScript) {
+            const sigEntry = buildConfigChangeSignalEntry({
+              tag: 'work',
+              sessionIds: knownSessionIds,
+              root: wb.root,
+              monoRoot: wb.root,
+              profile: prof.name,
+              configDir: prof.dir,
+              mode: 'work',
+              signalScript,
+              signalNumber: 0,
+              signalKind: 'init',
+              opId: activeOp?.id ?? null,
+              nodeBin: options.boundaryNodeBin ?? process.execPath,
+              jqBin: options.jqBin ?? JQ_DEFAULT_BIN,
+            });
+            const upSig = upsertSignalHook(sf, 'work', sigEntry);
+            sigMeta = { installedSignal: true, hadSignalEntry: upSig.hadEntry, hadConfigChange: upSig.hadConfigChange };
+          }
           const priorMeta = existingU3Meta?.find(item => item.place === prof.dir);
-          u3Settings.push(priorMeta ?? { place: prof.dir, profile: prof.name, ...meta });
+          u3Settings.push(priorMeta ?? { place: prof.dir, profile: prof.name, ...meta, ...sigMeta });
         }
         progress.workbench.u3Settings = u3Settings;
         persist();
+        if (activeOp && !activeOp.firstEditAt) {
+          activeOp = updateOperation(wb.root, activeOp.id, op => {
+            op.firstEditAt = new Date().toISOString();
+          });
+        }
+        // T8 item 4: pre-pause U2 clock sanity check against Node monotonic clock.
+        const shouldVerifyClock = options.verifyClockSanity === true || (!process.env.NODE_TEST_CONTEXT && process.platform === 'darwin');
+        if (shouldVerifyClock) {
+          const clkSanity = verifyClockBeforePause({
+            readClock: options.readClock,
+            waitMs: options.clockSanityWaitMs ?? 60,
+            ...(options.clockNowMs ? { nowMs: options.clockNowMs } : {}),
+          });
+          if (!clkSanity.ok) {
+            cleanupNewU3Settings();
+            if (activeOp) {
+              try { closeOperation(wb.root, activeOp.id, { outcome: 'not-installed', exitKind: 'stopped', reason: clkSanity.reason, removeActiveFile: true }); }
+              catch { /* best effort */ }
+            }
+            throw new Error(clkSanity.reason);
+          }
+        }
+        // T8 item 2: pre-pause confirmation edit (`signalKind='confirm'`, NOT a wake signal).
+        // Waits up to 30 s for every live affected chat to confirm «запись подхвачена» before taking pause.
+        const shouldConfirmSignals = activeOp && options.confirmSignals !== false &&
+          (!process.env.NODE_TEST_CONTEXT || options.confirmSignals === true || typeof options.onConfirmSignalEdit === 'function');
+        if (shouldConfirmSignals) {
+          const confirmTargets = [...(u5Selection?.sessions ?? [])];
+          const seenConfirm = new Set(confirmTargets.map(s => s.claudeId));
+          for (const acc of u25AcceptanceSessions) {
+            if (seenConfirm.has(acc.claudeId)) continue;
+            const prof = wb.profiles.find(p => p.name === acc.profile);
+            if (!prof) continue;
+            const proc = readSessionProcessRecord(prof.dir, acc.claudeId, {
+              checkAlive: options.checkLiveClaudeAlive ?? true,
+              isPidAlive: options.isPidAlive,
+            });
+            if (!proc.found || proc.error) continue;
+            confirmTargets.push({ claudeId: acc.claudeId, profile: acc.profile, configDir: prof.dir });
+            seenConfirm.add(acc.claudeId);
+          }
+          if (confirmTargets.length > 0) {
+            const conf = await waitForSignalConfirmations({
+              root: wb.root,
+              opId: activeOp.id,
+              profiles: wb.profiles,
+              sessions: confirmTargets,
+              tag: 'work',
+              signalNumber: 1,
+              ...(options.confirmTimeoutMs !== undefined ? { confirmTimeoutMs: options.confirmTimeoutMs } : {}),
+              ...(options.confirmPollMs !== undefined ? { confirmPollMs: options.confirmPollMs } : {}),
+              onConfirmEdit: options.onConfirmSignalEdit ?? null,
+            });
+            if (conf.handlerErrors?.length) {
+              activeOp = updateOperation(wb.root, activeOp.id, op => {
+                op.handlerErrors = conf.handlerErrors;
+              });
+            }
+            if (!conf.ok) {
+              cleanupNewU3Settings();
+              try {
+                closeOperation(wb.root, activeOp.id, {
+                  outcome: 'not-installed',
+                  exitKind: 'stopped',
+                  reason: conf.reason,
+                  removeActiveFile: true,
+                });
+              } catch { /* best effort */ }
+              throw new Error(conf.reason);
+            }
+          }
+        }
       }
       if (progress.outcome === 'rolled-back') { progress.phase = 'install'; delete progress.reason; }
       delete progress.outcome;
@@ -2886,9 +3074,23 @@ async function installMultiPlace(input, overrides = {}) {
         }
         if (activeOp) {
           const readyClk = readMonotonicClock({ readClock: options.readClock });
+          const initialCollection = buildInitialCollectionState({
+            root: wb.root,
+            home: options.home,
+            mode: 'work',
+            profiles: wb.profiles,
+            publication: result.publication ?? null,
+            selectedSessions: u5Selection?.sessions ?? [],
+            readyClock: readyClk.ok ? readyClk.reading : null,
+            firstEditAt: activeOp.firstEditAt ?? null,
+            checkAlive: options.checkLiveClaudeAlive ?? true,
+            isPidAlive: options.isPidAlive,
+          });
           activeOp = updateOperation(wb.root, activeOp.id, op => {
             op.readyAt = readyAtIso;
             op.readyClock = readyClk.ok ? readyClk.reading : null;
+            if (readyClk.ok && readyClk.reading?.bootUuid) op.bootUuid = readyClk.reading.bootUuid;
+            op.collection = initialCollection;
             if (result.publication?.number !== undefined) op.publicationNumber = result.publication.number;
             op.holdU3 = false;
             op.locksTaken = false;
@@ -2923,7 +3125,9 @@ async function installMultiPlace(input, overrides = {}) {
           await options.onAfterBanStep({ step: 'write-progress-outcome' });
         }
         if (activeOp) {
-          const hasPendingSessions = Boolean(u5Selection?.sessions?.length) || Boolean(options.keepOpenForCollection);
+          const hasPendingSessions = Boolean(
+            Object.values(activeOp.collection?.sessions ?? {}).some(s => s.hadProcessAtReady || s.confirmedFromRestoredRegistration),
+          ) || Boolean(u5Selection?.sessions?.length) || Boolean(options.keepOpenForCollection);
           // T7 (П4 = «да»): upgrade deferred Codex ONLY AFTER collection closes (`collected === true`)
           // and ONLY when zero Codex processes are running; otherwise record «Codex отложен».
           let codexUpdateMeta = {};

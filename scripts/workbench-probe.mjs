@@ -13,7 +13,9 @@ import { defaultTransitionRules, finalizeWorkbenchPublication, pinAgents, publis
 import { configuredProfiles, detectConnectors, discoverProfiles, profileName, PROFILES_FILE } from './workbench-profiles.mjs';
 import {
   JQ_DEFAULT_BIN,
+  buildConfigChangeSignalEntry,
   buildU3HookEntry,
+  bumpSignalHookNumber,
   canCleanupCandidateRoot,
   handoverTestSession,
   installBoundaryScript,
@@ -23,11 +25,13 @@ import {
   readPublication,
   recordAdoption,
   removeSettingsHook,
+  removeSignalHook,
   removeU12DeliveryBanHook,
   reserveTestSession,
   retargetTestSession,
   retireTestSession,
   upsertSettingsHook,
+  upsertSignalHook,
   upsertU12DeliveryBanHook,
   validProbeLabel,
   verifyJq,
@@ -123,10 +127,10 @@ export function prepareLabeledProbe({
     const boundarySourceDir = fs.existsSync(path.join(packScriptsDir, 'workbench-operation.mjs'))
       ? packScriptsDir
       : import.meta.dirname;
-    const { script: boundaryScript } = installBoundaryScript(root, boundarySourceDir);
+    const { script: boundaryScript, signalScript } = installBoundaryScript(root, boundarySourceDir);
     const tag = 'probe:' + label;
 
-    // Order per U27 + U12: registry & manifest -> temporary U3 entry + U12 delivery ban -> publication -> readiness.
+    // Order per U27 + U12 + U23: registry & manifest -> temporary U3 + silent ConfigChange entry + U12 delivery ban -> publication -> readiness.
     for (const prof of profiles) {
       const addressed = savedManifest.manifest.sessions
         .filter(s => s.profile === prof.name)
@@ -145,6 +149,23 @@ export function prepareLabeledProbe({
       });
       const sf = path.join(prof.dir, 'settings.json');
       upsertSettingsHook(sf, tag, entry);
+      if (signalScript) {
+        const sigEntry = buildConfigChangeSignalEntry({
+          tag,
+          sessionIds: addressed,
+          root,
+          monoRoot: workRoot,
+          profile: prof.name,
+          configDir: prof.dir,
+          mode: 'probe',
+          signalScript,
+          signalNumber: 0,
+          signalKind: 'init',
+          nodeBin,
+          jqBin,
+        });
+        upsertSignalHook(sf, tag, sigEntry);
+      }
       if (addressed.length) {
         upsertU12DeliveryBanHook(sf, addressed, { jqBin });
       }
@@ -256,7 +277,9 @@ export function cleanupLabeledProbe({
   const deliveryBanStatus = [];
   for (const prof of profiles) {
     const sf = path.join(prof.dir, 'settings.json');
-    if (removeSettingsHook(sf, tag, { removeEmptyFile: false })) {
+    const removedU3 = removeSettingsHook(sf, tag, { removeEmptyFile: false });
+    const removedSig = removeSignalHook(sf, tag, { removeEmptyFile: false });
+    if (removedU3 || removedSig) {
       removedFrom.push(sf);
     }
     // U12 delivery ban is removed ONLY when ALL listed IDs have completion receipts.
@@ -493,6 +516,37 @@ export function terminateLabeledProbe({
 }
 
 export { recordControlledFault, recordControlledFaultProvenRead };
+
+// Emit a probe-scoped ConfigChange confirmation or wake signal (T8 U27):
+// bumps ONLY the temporary `probe:<label>` entry in profiles listed by the probe manifest.
+export function emitProbeSignal({
+  home = defaultHome,
+  workRoot = monoStateRoot(home),
+  label,
+  signalNumber,
+  signalKind = 'wake',
+  opId = null,
+  extraProfiles = [],
+  env = process.env,
+}) {
+  if (!validProbeLabel(label)) throw new Error('Неверная метка корня проб: ' + label);
+  const realHome = fs.realpathSync(path.resolve(home));
+  const root = probeRootFor(realHome, label);
+  const saved = readProbeManifest(root, { expectedLabel: label });
+  if (!saved) throw new Error('отсутствует манифест корня проб: ' + label);
+  const tag = 'probe:' + label;
+  const listed = configuredProfiles(path.join(workRoot, PROFILES_FILE));
+  const discovered = discoverProfiles(realHome, [...listed, ...extraProfiles, ...(env.CLAUDE_CONFIG_DIR ? [env.CLAUDE_CONFIG_DIR] : [])]);
+  const profiles = discovered.filter(p => saved.manifest.profiles.includes(p.name));
+  const edited = [];
+  for (const prof of profiles) {
+    const sf = path.join(prof.dir, 'settings.json');
+    if (!fs.lstatSync(sf, { throwIfNoEntry: false })) continue;
+    const res = bumpSignalHookNumber(sf, tag, { signalNumber, signalKind, opId });
+    edited.push({ profile: prof.name, settingsFile: sf, ...res });
+  }
+  return { root, label, tag, signalNumber, signalKind, edited };
+}
 
 // U25 candidate-2 cleanup: allowed ONLY after ALL acceptance sessions have handedOver === true
 // and none are pending/isolated/dropped. Never wakes any chat; never removes U12 delivery ban
