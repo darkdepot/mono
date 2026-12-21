@@ -1220,3 +1220,58 @@ test('T5.7: Astra round-1 regressions (#1-#8): default agent context/readiness, 
   assert.equal(pubAfterRb.number, 2, '#6/#7: rollback publication must be #2 (> previous #1)');
   assert.equal(pubAfterRb.version, '1.1.0');
 });
+
+test('T5.8: Astra round-2 regressions (#3 fresh stepDeadline on repeat install, #4 agent releases pack-install.lock after child returns it)', async t => {
+  const f = makeFakeInstallEnv(t, 'mono-t5-r2-');
+  const r1 = await f.runInstall('v1.1.0');
+  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+
+  // r2 #3: Repeat install of already-installed v1.1.0 (skips apply(), runs fresh() directly) ->
+  // stepDeadline during fresh() MUST be updated to 120 s (NOT inherited 5 s pause deadline)!
+  const freshDeadlines = [];
+  const rRepeat = await f.runInstall('v1.1.0', {
+    onBeforeFresh: ({ place }) => {
+      freshDeadlines.push({ place: place.place, stepDeadline: readOperation(f.root)?.stepDeadline ?? null });
+    },
+  });
+  assert.equal(rRepeat.outcome, 'installed', JSON.stringify(rRepeat));
+  assert.ok(freshDeadlines.length >= 2, 'fresh() must run for verified places on repeat install');
+  for (const item of freshDeadlines) {
+    assert.ok(item.stepDeadline, 'stepDeadline must be set during fresh()');
+    assert.match(item.stepDeadline.step, /^fresh:/u, 'fresh() must NOT inherit pause stepDeadline');
+    assert.equal(item.stepDeadline.limitSeconds, 120, 'fresh() must have 120 s stepDeadline, never 5 s');
+  }
+
+  // r2 #4: After rollback child succeeds and atomically returns pack-install.lock to the agent,
+  // agent MUST release pack-install.lock before exiting so the next Deploy succeeds without `belongs to operation`!
+  const opRb = createOperation(f.root, {
+    id: 'op-r2-lock-release', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
+    installer: { pid: 999601, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999601 },
+  }).operation;
+  updateOperation(f.root, opRb.id, d => { d.startedReplacement = true; d.locksTaken = true; d.phase = 'replace'; });
+  const staged = stageAgentBundle({ root: f.root, opId: opRb.id, sourcePackRoot: REPO_ROOT });
+  const realInstallLock = path.join(path.dirname(f.root), 'pack-install.lock');
+
+  const rbStep = await runAgentRecoveryStep({
+    root: f.root, opId: opRb.id, pubNumber: 2, opDir: staged.opDir, bundleSha256: staged.bundleSha256,
+    label: agentLabelFor(f.root, 2, opRb.id),
+    readClock: () => makeClock(200),
+    isLockTreeDead: () => true,
+    launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+    spawnRollbackChild: async ({ installLock, agentHolder, returnLockId, transferToChild }) => {
+      const ch = { pid: 88801, procStart: 'T88', processGroup: 88801, lockId: 'ch-r2-1', operationId: opRb.id };
+      transferToChild(ch);
+      // Child closes op (0 waiting chats) and gaplessly returns pack-install.lock to agent!
+      closeOperation(f.root, opRb.id, { outcome: 'rolled-back', collected: true, removeActiveFile: true });
+      transferLock(installLock, { expectedLockId: ch.lockId, targetHolder: { ...agentHolder, lockId: returnLockId } });
+      return { outcome: 'rolled-back', childHolder: ch };
+    },
+  });
+  assert.equal(rbStep.mode, 'cleanup', 'completed rollback must immediately clean up agent');
+  assert.equal(rbStep.cleaned, true);
+  assert.equal(fs.existsSync(realInstallLock), false, 'r2 #4: agent MUST release pack-install.lock before exiting');
+  // Next Deploy MUST succeed without hitting `belongs to operation`!
+  const nextDeploy = await f.runInstall('v1.2.0');
+  assert.equal(nextDeploy.outcome, 'installed', 'r2 #4: next Deploy after agent rollback must succeed: ' + JSON.stringify(nextDeploy));
+});

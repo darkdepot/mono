@@ -1645,6 +1645,7 @@ async function installMultiPlace(input, overrides = {}) {
                 op.phase = progress.phase === 'rollback' ? 'rollback' : 'replace';
               });
             }
+            setOpStepDeadline('replace:' + place.place, 120);
             const env = { ...options.env, CLAUDE_CONFIG_DIR: place.place };
             pinClaude(place, desired.tag, env, original, pinHooks);
             run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
@@ -1655,6 +1656,7 @@ async function installMultiPlace(input, overrides = {}) {
                 op.phase = progress.phase === 'rollback' ? 'rollback' : 'replace';
               });
             }
+            setOpStepDeadline('replace:' + place.place, 120);
             pinCodex(place, desired.tag, options.env);
           }
         }
@@ -1756,12 +1758,24 @@ async function installMultiPlace(input, overrides = {}) {
             throw new Error(`${versionContext(active, expected, active.actual)}: expected one active Codex copy`);
         }
         const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fresh-'));
-        try { for (const place of result.places) if (place.verified) fresh(place, place, options.env, cwd, options.home, plan.find(row => row.place.place === place.place)?.desired); }
+        try {
+          for (const place of result.places) {
+            if (place.verified) {
+              // T5 «Сроки»: each fresh-session verification step gets its own 120 s deadline (never inherits pause's 5 s).
+              setOpStepDeadline('fresh:' + place.place, 120);
+              if (typeof options.onBeforeFresh === 'function') {
+                options.onBeforeFresh({ place, activeOp });
+              }
+              fresh(place, place, options.env, cwd, options.home, plan.find(row => row.place.place === place.place)?.desired);
+            }
+          }
+        }
         finally { fs.rmSync(cwd, { recursive: true, force: true }); }
       }
       async function installedWatchers(rollback) {
         const place = result.places.find(place => place.kind === 'codex' && place.verified) ?? result.places.find(place => place.verified);
         if (!place) return;
+        setOpStepDeadline('watchers', Math.max(25, watcherConfigs.length * 25));
         const desired = rollback ? rollbackRelease(place) : expected;
         await watchers(place.folders[0], desired);
       }
@@ -1985,6 +1999,7 @@ async function installMultiPlace(input, overrides = {}) {
         // 3) write readyAt & clear holdU3/locksTaken (and finalize publication U4 bundles)
         // 4) write progress.outcome to <tag>.progress.json and read back.
         if (activeOp) {
+          setOpStepDeadline('readiness', 5);
           activeOp = updateOperation(wb.root, activeOp.id, op => {
             op.outcome = result.outcome;
             op.phase = 'ready';
@@ -2014,6 +2029,7 @@ async function installMultiPlace(input, overrides = {}) {
             if (result.publication?.number !== undefined) op.publicationNumber = result.publication.number;
             op.holdU3 = false;
             op.locksTaken = false;
+            op.stepDeadline = null;
             op.phase = 'collecting';
             op.exitKind = 'handedOver';
           });
