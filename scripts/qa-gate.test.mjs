@@ -460,6 +460,46 @@ test('held predecessor and final bug successor both require the successor projec
   assert.match(qaDeliveryState(nextInput).reason, /build changed/);
 });
 
+test('MONO-860 project QA gate rejects a member head or project mismatch between tasks and project rows', t => {
+  const f = fixture(t), held = 'EXAMPLE-2', oldHead = 'c'.repeat(40), newHead = 'd'.repeat(40);
+  f.save();
+  f.save('task', held, oldHead);
+  f.state.tasks[f.issue].project = 'project';
+  f.state.tasks[held] = { project: 'project', head: newHead };
+  const project = f.state.projects.project = {
+    heldIssues: [held, f.issue],
+    issues: [
+      { issue: f.issue, head: f.head, statusType: 'started', mergedAt: null, labels: [] },
+      { issue: held, head: oldHead, statusType: 'started', mergedAt: null, labels: [] },
+    ],
+  };
+  f.save('project', f.issue, f.head, [{ issue: f.issue, head: f.head }, { issue: held, head: oldHead }]);
+  f.saveState();
+  const statePath = path.join(f.root, 'qa/state.json');
+  const before = fs.readFileSync(statePath, 'utf8');
+
+  const staleHead = qaDeliveryState(f.input);
+  assert.equal(staleHead.state, 'failed');
+  assert.match(staleHead.reason, /EXAMPLE-2.*mismatch/);
+  assert.throws(() => requireQaPassed(f.input), /EXAMPLE-2.*mismatch/);
+  assert.equal(fs.readFileSync(statePath, 'utf8'), before);
+
+  // Wrong project in tasks[held] is rejected even when the head matches.
+  f.state.tasks[held] = { project: 'other', head: oldHead };
+  f.saveState();
+  const wrongProject = qaDeliveryState(f.input);
+  assert.equal(wrongProject.state, 'failed');
+  assert.match(wrongProject.reason, /EXAMPLE-2.*mismatch/);
+
+  // Synchronizing both records and the project build passes the gate.
+  f.state.tasks[held] = { project: 'project', head: newHead };
+  project.issues[1].head = newHead;
+  f.saveState();
+  assert.match(qaDeliveryState(f.input).reason, /build changed/);
+  f.save('project', f.issue, f.head, [{ issue: f.issue, head: f.head }, { issue: held, head: newHead }]);
+  assert.equal(qaDeliveryState(f.input).state, 'passed');
+});
+
 for (const held of [true, false]) {
   test(`${held ? 'held successor' : 'fresh final'} selection after successor terminal status`, t => {
     const f = fixture(t), next = 'EXAMPLE-2', nextHead = 'c'.repeat(40);
