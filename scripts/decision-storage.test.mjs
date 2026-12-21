@@ -7,6 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import {
   atomicJson,
+  createGrantIndex,
   darwinPathSpellings,
   isSameOrAncestorPath,
   pathsOverlap,
@@ -592,4 +593,216 @@ test('verify-pack-state verify-tree validates release contents for plain/claude/
     () => verifyPackTree({ packRoot: pack, repo: path.join(repo, 'scripts'), tag: 'v1.2.3', env }),
     /must be the repository root/,
   );
+});
+
+test('createGrantIndex and validateEvidenceGrants match pairwise pathsOverlap and isSameOrAncestorPath across edge cases', t => {
+  const dir = makeScratch(t, 'mono-idx-');
+  const existingDir = path.join(dir, 'existing');
+  const existingSub = path.join(existingDir, 'sub');
+  const existingFile = path.join(existingSub, 'file.txt');
+  const siblingDir = path.join(dir, 'existing-sibling');
+  const hardlinkTarget = path.join(siblingDir, 'hardlink.txt');
+  const symlinkToSub = path.join(siblingDir, 'sym-sub');
+  const danglingLink = path.join(siblingDir, 'dangling');
+  fs.mkdirSync(existingSub, { recursive: true });
+  fs.mkdirSync(siblingDir, { recursive: true });
+  fs.writeFileSync(existingFile, 'hello\n');
+  fs.linkSync(existingFile, hardlinkTarget);
+  fs.symlinkSync(existingSub, symlinkToSub);
+  fs.symlinkSync(path.join(dir, 'nowhere', 'leaf'), danglingLink);
+
+  const missingA = path.join(existingDir, 'missing-a');
+  const missingAB = path.join(missingA, 'b');
+  const missingAC = path.join(missingA, 'c');
+  const missingUpper = path.join(existingDir, 'MISSING-A', 'B');
+  const nfcPath = path.join(existingDir, 'caf\u00e9', 'leaf');
+  const nfdPath = path.join(existingDir, 'cafe\u0301', 'leaf');
+
+  const candidates = [
+    dir,
+    existingDir,
+    existingSub,
+    existingFile,
+    siblingDir,
+    hardlinkTarget,
+    symlinkToSub,
+    path.join(symlinkToSub, 'file.txt'),
+    danglingLink,
+    path.join(danglingLink, 'nested'),
+    missingA,
+    missingAB,
+    missingAC,
+    missingUpper,
+    nfcPath,
+    nfdPath,
+    '/Users/Shared',
+    '/System/Volumes/Data/Users/Shared',
+    '/System/Volumes/Data/Users/Shared/project',
+    '/System',
+    '/System/Volumes/Data',
+  ];
+
+  const grantSets = [
+    [],
+    [existingSub],
+    [existingFile],
+    [hardlinkTarget],
+    [missingA],
+    [missingAB],
+    [danglingLink],
+    [nfcPath],
+    ['/Users/Shared'],
+    ['/System/Volumes/Data'],
+    ['/'],
+    [existingSub, missingAB, hardlinkTarget, danglingLink, '/Users/Shared/other'],
+  ];
+
+  for (const platform of ['darwin', 'linux']) {
+    for (const grants of grantSets) {
+      const index = createGrantIndex(grants, { platform });
+      for (const target of candidates) {
+        const expectedAncestor = grants.some(g => isSameOrAncestorPath(g, target, platform));
+        const expectedOverlap = grants.some(g => pathsOverlap(target, g, platform));
+        assert.equal(
+          index.hasAncestorGrant(target),
+          expectedAncestor,
+          `hasAncestorGrant mismatch platform=${platform} target=${target} grants=${JSON.stringify(grants)}`,
+        );
+        assert.equal(
+          index.hasOverlap(target),
+          expectedOverlap,
+          `hasOverlap mismatch platform=${platform} target=${target} grants=${JSON.stringify(grants)}`,
+        );
+        if (expectedOverlap) {
+          assert.throws(() => validateEvidenceGrants(target, grants, 'testTarget', { platform }), /no overlapping grants/);
+          assert.throws(() => index.validateTarget(target, 'testTarget'), /no overlapping grants/);
+        } else {
+          assert.equal(validateEvidenceGrants(target, grants, 'testTarget', { platform }), resolvedLocation(target));
+          assert.equal(index.validateTarget(target, 'testTarget'), resolvedLocation(target));
+        }
+      }
+    }
+  }
+
+  // Non-absolute grant error order matches original validateEvidenceGrants (rejects invalid grant before overlap).
+  assert.throws(
+    () => validateEvidenceGrants(existingFile, [existingDir, 'relative/grant'], 'testTarget'),
+    /absolute evidence\/root\/worktree paths required/,
+  );
+  assert.throws(
+    () => createGrantIndex([existingDir, 'relative/grant']),
+    /absolute evidence\/root\/worktree paths required/,
+  );
+});
+
+test('workerGrants and recordProductCatalog preserve identical verdicts on a 2000-attempt history within time bound', t => {
+  const dir = makeScratch(t, 'mono-2k-');
+  const home = path.join(dir, 'home');
+  const catalog = path.join(dir, 'catalog');
+  const products = ['prod-a', 'prod-b', 'prod-c'].map(name => path.join(catalog, name));
+  const evDirs = ['prod-a', 'prod-b', 'prod-c'].map(name => path.join(dir, 'evidence', name));
+  const wtRoot = path.join(dir, 'worktrees');
+  const gitCommon = path.join(dir, 'repo.git');
+  const agyHome = path.join(dir, 'agy-home');
+  for (const d of [home, wtRoot, gitCommon, agyHome, ...products, ...evDirs]) fs.mkdirSync(d, { recursive: true });
+  for (const prod of products) {
+    fs.mkdirSync(path.join(prod, 'dispatch'), { recursive: true });
+    atomicJson(path.join(prod, 'workers.json'), {});
+  }
+
+  const totalAttempts = 2000;
+  const transports = ['codex-cli', 'claude-cli', 'agy-cli'];
+  const expectedWorktrees = [];
+  for (let i = 1; i <= totalAttempts; i++) {
+    const pIdx = i % products.length;
+    const prod = products[pIdx];
+    const ev = evDirs[pIdx];
+    const wt = path.join(wtRoot, `HIST-${i}`);
+    const wtGit = path.join(gitCommon, 'worktrees', `HIST-${i}`);
+    const attemptDir = path.join(prod, 'dispatch', `HIST-${i}-a1`);
+    fs.mkdirSync(attemptDir, { recursive: true });
+    fs.writeFileSync(path.join(attemptDir, 'pins.json'), JSON.stringify({
+      worktree: wt,
+      evidenceRoot: ev,
+      workerWritableRoots: [path.join(prod, 'reports'), wt, wtGit, gitCommon],
+      modelRoutes: { workerTransport: transports[i % transports.length] },
+    }));
+    expectedWorktrees.push(wt);
+  }
+
+  const env = { ANTIGRAVITY_CLI_HOME: agyHome };
+
+  const tRecStart = performance.now();
+  const recorded = recordProductCatalog(catalog, { home, env, platform: 'darwin' });
+  const recMs = performance.now() - tRecStart;
+  assert.ok(recorded.catalogs.includes(catalog));
+  assert.ok(recMs < 5000, `recordProductCatalog on 2000 attempts took ${recMs.toFixed(1)}ms (expected < 5000ms)`);
+
+  const tWgStart = performance.now();
+  const grants = workerGrants(products[0], { home, env, platform: 'darwin' });
+  const wgMs = performance.now() - tWgStart;
+  assert.ok(wgMs < 5000, `workerGrants on 2000 attempts took ${wgMs.toFixed(1)}ms (expected < 5000ms)`);
+
+  // Exact full history grant set is preserved (every retired worktree, reports dir, git common dir, and implicit grants).
+  const grantSet = new Set(grants);
+  for (const wt of expectedWorktrees) assert.ok(grantSet.has(wt), `missing retired worktree grant ${wt}`);
+  for (const prod of products) assert.ok(grantSet.has(path.join(prod, 'reports')));
+  assert.ok(grantSet.has(gitCommon));
+  assert.ok(grantSet.has('/private/tmp'));
+  assert.ok(grantSet.has(path.join(home, '.gemini')));
+  assert.ok(grantSet.has(agyHome));
+
+  // Downstream multi-target storage checks stay fast and clean with the 4000+ grant set.
+  const tDownStart = performance.now();
+  decisionRoots(grants, { home, platform: 'darwin' });
+  evidenceStorage(evDirs[0], grants, 'codex-cli', { home, env, platform: 'darwin' });
+  const downMs = performance.now() - tDownStart;
+  assert.ok(downMs < 2000, `decisionRoots + evidenceStorage on 2000-attempt grants took ${downMs.toFixed(1)}ms`);
+
+  // Poison 1: retired attempt #1734 in prod-b grants /Users/Shared -> exact same refusal naming attempt.
+  const pin1734 = path.join(products[1734 % products.length], 'dispatch', 'HIST-1734-a1', 'pins.json');
+  const orig1734 = fs.readFileSync(pin1734, 'utf8');
+  const parsed1734 = JSON.parse(orig1734);
+  fs.writeFileSync(pin1734, JSON.stringify({ ...parsed1734, workerWritableRoots: [...parsed1734.workerWritableRoots, '/Users/Shared'] }));
+  const prod1734Name = path.basename(products[1734 % products.length]);
+  assert.throws(
+    () => workerGrants(products[0], { home, env, platform: 'darwin' }),
+    new RegExp(`overlaps private host verification volumes.*attempt ${prod1734Name}/HIST-1734-a1`),
+  );
+  fs.writeFileSync(pin1734, orig1734);
+
+  // Poison 2: retired attempt #1899 grants another product's dispatch directory -> exact refusal.
+  const pin1899 = path.join(products[1899 % products.length], 'dispatch', 'HIST-1899-a1', 'pins.json');
+  const orig1899 = fs.readFileSync(pin1899, 'utf8');
+  const parsed1899 = JSON.parse(orig1899);
+  fs.writeFileSync(pin1899, JSON.stringify({ ...parsed1899, workerWritableRoots: [...parsed1899.workerWritableRoots, path.join(products[0], 'dispatch')] }));
+  assert.throws(
+    () => workerGrants(products[0], { home, env, platform: 'darwin' }),
+    /dispatch directory must be outside/,
+  );
+  fs.writeFileSync(pin1899, orig1899);
+
+  // Poison 3: retired attempt #1950 grants another product's evidenceRoot -> exact refusal.
+  const pin1950 = path.join(products[1950 % products.length], 'dispatch', 'HIST-1950-a1', 'pins.json');
+  const orig1950 = fs.readFileSync(pin1950, 'utf8');
+  const parsed1950 = JSON.parse(orig1950);
+  fs.writeFileSync(pin1950, JSON.stringify({ ...parsed1950, workerWritableRoots: [...parsed1950.workerWritableRoots, evDirs[0]] }));
+  assert.throws(
+    () => workerGrants(products[0], { home, env, platform: 'darwin' }),
+    /evidenceRoot must be outside/,
+  );
+  fs.writeFileSync(pin1950, orig1950);
+
+  // Poison 4: proposed grant overlapping catalog or product-catalogs.json (including /System/Volumes/Data spelling).
+  assert.throws(
+    () => workerGrants(products[0], { home, env, platform: 'darwin', proposed: [catalog] }),
+    /product catalog overlaps worker write grant/,
+  );
+  assert.throws(
+    () => workerGrants(products[0], { home, env, platform: 'darwin', proposed: ['/System/Volumes/Data' + path.join(home, '.mono-agent-workflow')] }),
+    /product catalogs must be outside/,
+  );
+
+  // Clean again once poisons are restored.
+  assert.equal(workerGrants(products[0], { home, env, platform: 'darwin' }).length, grants.length);
 });

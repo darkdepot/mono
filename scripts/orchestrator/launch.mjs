@@ -4,7 +4,7 @@ import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, packLayout, runtimePackRoot } from "../runtime.mjs";
-import { decisionRoots, evidenceStorage, implicitWorkerGrants, productCatalogsFile, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
+import { decisionRoots, evidenceStorage, implicitWorkerGrants, localGrantStamp, productCatalogsFile, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
 import { startGate, issuePasses, progressStop } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
@@ -253,7 +253,7 @@ async function stopClaudeStartup(group, procStart) {
 async function launchTransport(root, entry, prompt, resume, prepared, lifecycle = {}) {
   const registryPath = path.join(root, "workers.json");
   const readRegistry = () => readJson(registryPath);
-  const roots = effectiveGrants(entry, root);
+  const roots = lifecycle.validatedRoots ?? effectiveGrants(entry, root);
   let gateAckDigest = null;
   if (resume && entry.thread_id && entry.gates?.length) {
     const candidates = [path.join(root, "reports", `${entry.issue}-gate-ack-a${entry.attempt}.json`),
@@ -553,6 +553,20 @@ export async function spawnWorker(request, preparation = {}) {
   // U4: a worker and its code reviewer of one family are allowed and named in the launch record.
   const family = engineFamily(modelRoutes.roles[request.role]?.engine);
   const sameFamily = family && family === engineFamily(modelRoutes.roles["code-review"]?.engine) ? family : null;
+  // Read-only grant verification (including the cross-catalog workerGrants scan) runs before launch.lock
+  // so other attempts' review rounds do not wait on it; under launch.lock we verify the local stamp and
+  // reports path are unchanged, re-running effectiveGrants only if state changed while waiting for the lock.
+  const grantRequest = { ...request, transport: transport.transport };
+  const stampFiles = [grantRequest.worktree, grantRequest.worktree && path.join(grantRequest.worktree, ".git"),
+    grantRequest.evidenceRoot, grantRequest.packRoot, grantRequest.skillsRoot, grantRequest.pins?.file].filter(Boolean);
+  let precheckedGrants = null;
+  if (Array.isArray(grantRequest.writable_roots) && !grantRequest.writable_roots.some(p => !path.isAbsolute(p)) &&
+      Array.isArray(grantRequest.workerWritableRoots) &&
+      typeof grantRequest.worktree === "string" && fs.existsSync(path.join(grantRequest.worktree, ".git"))) {
+    const stamp = localGrantStamp(request.root, { extraFiles: stampFiles });
+    const roots = effectiveGrants(grantRequest, request.root);
+    precheckedGrants = { stamp, roots, resolvedRoot: resolvedLocation(request.root) };
+  }
   const launched = await withLock(path.join(request.root, "launch.lock"), async () => {
     guard(request.root);
     requireWatcher(request.root);
@@ -583,7 +597,12 @@ export async function spawnWorker(request, preparation = {}) {
       const model_policy = { role: request.role, ...modelRoutes.roles[request.role] };
       if (!Array.isArray(request.writable_roots) || request.writable_roots.some(p => !path.isAbsolute(p))) throw new Error("explicit writable roots required");
       fs.mkdirSync(path.join(request.root, "reports"), { recursive: true });
-      const roots = effectiveGrants(request, request.root);
+      const roots = precheckedGrants &&
+        resolvedLocation(request.root) === precheckedGrants.resolvedRoot &&
+        localGrantStamp(request.root, { extraFiles: stampFiles }) === precheckedGrants.stamp &&
+        precheckedGrants.roots.includes(resolvedLocation(path.join(request.root, "reports")))
+        ? precheckedGrants.roots
+        : effectiveGrants(grantRequest, request.root);
       // MONO-509: the Linear write path is settled before anything of the attempt exists; a refusal spends nothing.
       // MONO-516: so are the CLI logins of the pinned roles, each in the profile it will run with.
       let linearPath, tools = pinned?.tools;
@@ -647,7 +666,7 @@ export async function spawnWorker(request, preparation = {}) {
       if (prepared?.githubConfigDir) entry.githubConfigDir = prepared.githubConfigDir;
       const timing = workerTiming({ start: entry.spawned_at, counted: cap.counted + Number(!uncounted),
         cap: cap.limit, round: 1, limit: roundLimit(entry.risk) });
-      try { return { entry, ...await launchTransport(request.root, entry, `${timing}\n\n${dispatch}`, false, prepared, { beforeSpawn() {
+      try { return { entry, ...await launchTransport(request.root, entry, `${timing}\n\n${dispatch}`, false, prepared, { validatedRoots: roots, beforeSpawn() {
         attempts[request.issue] = attempt; atomicJson(attemptsFile, attempts);
         if (uncounted) { const { all, list } = uncountedAttempts(request.root, request.issue);
           atomicJson(uncountedFile(request.root), { ...all, [request.issue]: [...list, { attempt, reason: uncounted, recordedAt: entry.spawned_at }] }); }
@@ -705,6 +724,26 @@ export async function resumeWorker(request) {
   if (request.reviewRetry !== undefined && request.reviewRetry !== true) throw new Error("reviewRetry must be true when given");
   if (request.reviewRetry && request.taskChange !== undefined)
     throw new Error("reviewRetry and taskChange are exclusive: a review retry repeats a round on the same contract, a task change changes the contract");
+  const grantKeyOf = entry => canonical({
+    worktree: entry.worktree,
+    evidenceRoot: entry.evidenceRoot,
+    transport: entry.transport,
+    packRoot: entry.packRoot,
+    skillsRoot: entry.skillsRoot,
+    writable_roots: entry.writable_roots,
+    workerWritableRoots: entry.workerWritableRoots,
+    pins: entry.pins ?? null,
+  });
+  const stampFilesOf = entry => [entry.worktree, entry.worktree && path.join(entry.worktree, ".git"),
+    entry.evidenceRoot, entry.packRoot, entry.skillsRoot, entry.pins?.file].filter(Boolean);
+  let precheckedGrants = null;
+  if (pinned && identity(pinned) && pinned.stage === "mono-deliver" &&
+      Array.isArray(pinned.writable_roots) && Array.isArray(pinned.workerWritableRoots) &&
+      typeof pinned.worktree === "string" && fs.existsSync(path.join(pinned.worktree, ".git"))) {
+    const stamp = localGrantStamp(request.root, { extraFiles: stampFilesOf(pinned) });
+    const roots = effectiveGrants(pinned, request.root);
+    precheckedGrants = { stamp, roots, key: grantKeyOf(pinned), resolvedRoot: resolvedLocation(request.root) };
+  }
   const launched = await withLock(path.join(request.root, "launch.lock"), async () => {
     guard(request.root, true);
     requireWatcher(request.root);
@@ -754,7 +793,12 @@ export async function resumeWorker(request) {
         entry.transport !== pinned?.transport || entry.model_policy?.role !== pinned?.model_policy?.role)
       throw new Error("registered pins changed during the login check; retry the resume");
     if (logins.refusal) throw new Error(logins.refusal);
-    const roots = effectiveGrants(entry, request.root);
+    const roots = precheckedGrants &&
+      precheckedGrants.key === grantKeyOf(entry) &&
+      resolvedLocation(request.root) === precheckedGrants.resolvedRoot &&
+      localGrantStamp(request.root, { extraFiles: stampFilesOf(entry) }) === precheckedGrants.stamp
+      ? precheckedGrants.roots
+      : effectiveGrants(entry, request.root);
     transport.assertStopped?.(entry);
     if (transport.startupEvent && !transport.workerRoles.includes(entry.model_policy.role)) throw new Error("registered worker role/transport mismatch");
     if (transport.prepare && !path.isAbsolute(entry.githubConfigDir ?? ""))
@@ -783,7 +827,7 @@ export async function resumeWorker(request) {
     if (prepared?.credentialPaths) updated.githubCredentialPaths = [...new Set([...(entry.githubCredentialPaths ?? []), ...prepared.credentialPaths])];
     let change = null, retry = null;
     let pendingChange = null;
-    const spawned = await launchTransport(request.root, updated, prompt, true, prepared, { beforeSpawn() {
+    const spawned = await launchTransport(request.root, updated, prompt, true, prepared, { validatedRoots: roots, beforeSpawn() {
       // Recorded at delivery: the review round reads every delivered task change with the Issue.
       if (request.taskChange !== undefined) {
         if (transport.verifyIdentity) validateTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText);
