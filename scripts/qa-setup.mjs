@@ -129,9 +129,14 @@ function stateContext(state, issue, expected) {
   }
   return task !== null || row !== null ? { task, project, row } : null;
 }
-function resolveLegacyPolish(root, issue, scope, expected, taskExpected, state, admissionState) {
-  const context = (admissionState && stateContext(admissionState, issue, expected))
-    ?? stateContext(state, issue, expected);
+function stateMatchesHead(context, head) {
+  if (!context) return false;
+  if (context.task && context.task.head !== head) return false;
+  if (context.row && context.row.head !== head) return false;
+  return Boolean(context.task || context.row);
+}
+function resolveLegacyPolish(root, issue, scope, expected, taskExpected, state) {
+  const context = stateContext(state, issue, expected);
   if (!context) return { polish: expected.polish, allowMainFinal: false };
   const { task, project, row } = context;
   const targetPolish = task?.project === null ? task.polish === true : Boolean(row?.labels.includes(POLISH_LABEL));
@@ -145,6 +150,20 @@ function resolveLegacyPolish(root, issue, scope, expected, taskExpected, state, 
   return { polish, allowMainFinal: taskPolish };
 }
 
+function validateLegacyPair(root, issue, head, scope, recipeSource, expected, taskExpected, bytes, report, state) {
+  const { polish, allowMainFinal } = resolveLegacyPolish(root, issue, scope, expected, taskExpected, state);
+  const certMode = reportCertificate(report)?.mode;
+  const mode = (expected.mode === undefined || expected.mode === 'ship') && allowMainFinal && certMode === 'main-final'
+    ? 'main-final' : (expected.mode ?? 'ship');
+  const candidate = { recipeSource, ...expected, issue, head, scope, mode, ...(polish !== undefined ? { polish } : {}) };
+  if (scope === 'project' && mode === 'ship' && !candidate.shipCertificate && taskExpected)
+    candidate.shipCertificate = taskExpected.shipCertificate;
+  const reportFile = path.join(root, 'qa', issue, head, `${scope}-report.json`);
+  const cert = validateQaCertificateAtInstall(reportWithQaCaptures(report, reportFile), candidate, path.join(root, 'qa', issue));
+  return passClosedAtInstall(root, issue, head, scope, bytes, cert)
+    ? reportPublicationDigests(report, bytes) : null;
+}
+
 function legacyPair(root, issue, head, scope, recipeSource, state, admissionState) {
   const dir = path.join(root, 'qa', issue, head);
   const reportFile = path.join(dir, `${scope}-report.json`), expectedFile = path.join(dir, `${scope}-expected.json`);
@@ -156,16 +175,12 @@ function legacyPair(root, issue, head, scope, recipeSource, state, admissionStat
   const expected = readRegularJson(expectedFile);
   if (!expected) return null;
   const taskExpected = scope === 'project' ? readRegularJson(path.join(dir, 'task-expected.json')) : null;
-  const { polish, allowMainFinal } = resolveLegacyPolish(root, issue, scope, expected, taskExpected, state, admissionState);
-  const certMode = reportCertificate(report)?.mode;
-  const mode = (expected.mode === undefined || expected.mode === 'ship') && allowMainFinal && certMode === 'main-final'
-    ? 'main-final' : (expected.mode ?? 'ship');
-  if (scope === 'project' && mode === 'ship' && !expected.shipCertificate && taskExpected)
-    expected.shipCertificate = taskExpected.shipCertificate;
-  const cert = validateQaCertificateAtInstall(reportWithQaCaptures(report, reportFile),
-    { recipeSource, ...expected, issue, head, scope, mode, ...(polish !== undefined ? { polish } : {}) }, path.dirname(dir));
-  return passClosedAtInstall(root, issue, head, scope, bytes, cert)
-    ? reportPublicationDigests(report, bytes) : null;
+  try {
+    return validateLegacyPair(root, issue, head, scope, recipeSource, expected, taskExpected, bytes, report, state);
+  } catch (error) {
+    if (!admissionState || !stateMatchesHead(stateContext(admissionState, issue, expected), head)) throw error;
+    return validateLegacyPair(root, issue, head, scope, recipeSource, expected, taskExpected, bytes, report, admissionState);
+  }
 }
 
 function scanLegacyPublications(root, issues, recipeSource, state, admissionState) {

@@ -664,3 +664,82 @@ test('MONO-655 legacy snapshot honors issue, project and carried polish context 
   assert.match(qaDeliveryState({ root: f.root, config: f.config, issue: ordinaryIssue, head: ordinaryHead,
     shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${ordinaryIssue}\nHead SHA: ${ordinaryHead}\nPR: #1`, state }).reason, /не опубликовано/);
 });
+
+test('MONO-655 stale admission state cannot shadow live carried polish of a neighbor project task', t => {
+  const f = fixture(t);
+  const look = { id: 'L1', source: 'design', expectation: 'Artboard 01 1 to 1', kind: 'look', artboard: 'artboard-01', mode: 'light' };
+  const project = 'fixture-project';
+  const polishIssue = 'TEST-2', polishHead = 'e'.repeat(40);
+  const fixIssue = 'TEST-3', fixHead = 'f'.repeat(40);
+  const build = [{ issue: polishIssue, head: polishHead }, { issue: fixIssue, head: fixHead }];
+  const writeLegacy = ({ issue, head, scope, expected }) => {
+    const dir = path.join(f.root, 'qa', issue, head);
+    fs.mkdirSync(dir, { recursive: true });
+    const evidence = path.join(dir, 'fixture.cast');
+    writeFixtureVideo(evidence);
+    const fullExpected = {
+      issue, head, base: BASE, scope, kind: 'behavior', mode: 'ship', recipeSource: 'config',
+      evidenceRoot: dir, expectedItems: [f.item, look], taskCriteria: ['C1', 'L1'],
+      shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: #1`,
+      ...expected,
+    };
+    const cert = {
+      issue, head, base: BASE, scope, kind: 'behavior', mode: 'ship', recipeSource: 'config',
+      verdict: 'passed', gateEligible: true,
+      ...(scope === 'project' ? { project, build: fullExpected.build } : {}),
+      items: fullExpected.expectedItems.map(item => ({ ...item, outcome: 'passed', evidence: [evidence] })),
+    };
+    publishPassFile({ root: f.root, issue, head, scope, part: 'expected', value: fullExpected });
+    publishPassFile({ root: f.root, issue, head, scope, part: 'report',
+      value: { certificate: 'mono-qa certificate\n' + JSON.stringify(cert) } });
+  };
+  writeLegacy({ issue: polishIssue, head: polishHead, scope: 'task', expected: { project } });
+  writeLegacy({ issue: fixIssue, head: fixHead, scope: 'task', expected: { project, expectedItems: [f.item], taskCriteria: ['C1'] } });
+  writeLegacy({ issue: fixIssue, head: fixHead, scope: 'project', expected: { project, build } });
+
+  // Saved qaAdmission.state from before polishIssue merged and before fixIssue had a HEAD.
+  const staleAdmission = {
+    tasks: { [polishIssue]: { head: polishHead, project } },
+    projects: {
+      [project]: {
+        heldIssues: [],
+        issues: [
+          { issue: polishIssue, head: polishHead, statusType: 'started', mergedAt: null, labels: ['Доводка'] },
+          { issue: fixIssue, head: null, statusType: 'started', mergedAt: null, labels: [] },
+        ],
+      },
+    },
+  };
+  // Live qa/state.json now has polishIssue merged and fixIssue at fixHead carrying polish duty.
+  const liveState = {
+    tasks: {
+      [polishIssue]: { head: polishHead, project },
+      [fixIssue]: { head: fixHead, project },
+    },
+    projects: {
+      [project]: {
+        heldIssues: [],
+        issues: [
+          { issue: polishIssue, head: polishHead, statusType: 'completed', mergedAt: '2026-12-06T00:00:00Z', labels: ['Доводка'] },
+          { issue: fixIssue, head: fixHead, statusType: 'started', mergedAt: null, labels: [] },
+        ],
+      },
+    },
+  };
+  atomicJson(path.join(f.root, 'qa/state.json'), liveState);
+
+  const recorded = recordLegacyQaPublications([{ root: f.root, config: f.configFile, state: staleAdmission }]);
+  assert.deepEqual(recorded.errors, []);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(f.snapshot, 'utf8')).passes).sort(), [
+    `${polishIssue}/${polishHead}/task`,
+    `${fixIssue}/${fixHead}/project`,
+    `${fixIssue}/${fixHead}/task`,
+  ].sort());
+  // Both tasks pass qaDeliveryState against the permanent snapshot.
+  assert.equal(qaDeliveryState({ root: f.root, config: f.config, issue: polishIssue, head: polishHead,
+    shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${polishIssue}\nHead SHA: ${polishHead}\nPR: #1`,
+    state: staleAdmission }).state, 'passed');
+  assert.equal(qaDeliveryState({ root: f.root, config: f.config, issue: fixIssue, head: fixHead,
+    shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${fixIssue}\nHead SHA: ${fixHead}\nPR: #1`,
+    state: liveState }).state, 'passed');
+});
