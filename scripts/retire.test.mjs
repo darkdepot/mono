@@ -7,7 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { test } from "./test-fixtures/shard.mjs";
 import { atomicJson, processStart, readJson, withLock } from "./runtime.mjs";
 import { retireState, retireFiles } from "./orchestrator/command-state.mjs";
-import { groupState, isRepoWorktree, stopAttempt } from "./orchestrator/retire.mjs";
+import { checkStandaloneWorktree, groupState, isRepoWorktree, stopAttempt } from "./orchestrator/retire.mjs";
 import { guardScratch, processTableAvailable, reapScratch } from "./test-fixtures/fixture-processes.mjs";
 
 const script = path.resolve("scripts/orchestrator/retire.mjs");
@@ -425,10 +425,11 @@ test("MONO-862 isRepoWorktree distinguishes own linked worktrees from foreign re
   git(repoB, "worktree", "add", "-q", "-b", "mono/b", wtB);
   assert.equal(isRepoWorktree(repoA, wtB), false);
 
-  // Symlink pointing to genuine worktree is rejected.
+  // Symlink pointing to genuine worktree is rejected (even with a trailing slash).
   const linkWt = path.join(repoA, ".worktrees", "Q-link");
   fs.symlinkSync(wt, linkWt);
   assert.equal(isRepoWorktree(repoA, linkWt), false);
+  assert.equal(isRepoWorktree(repoA, `${linkWt}/`), false);
   // Dangling symlink and missing path are rejected.
   const dangling = path.join(repoA, ".worktrees", "Q-dangling");
   fs.symlinkSync(path.join(scratch, "missing"), dangling);
@@ -455,6 +456,20 @@ test("MONO-862 isRepoWorktree distinguishes own linked worktrees from foreign re
   git(repoA, "worktree", "remove", "--force", wt);
   initRepo(wt);
   assert.equal(isRepoWorktree(repoA, wt), false);
+
+  // Legacy entry without config fails closed even when repoA/.git/config is damaged.
+  const savedGitConfig = fs.readFileSync(path.join(repoA, ".git", "config"), "utf8");
+  fs.writeFileSync(path.join(repoA, ".git", "config"), "[broken\n");
+  assert.throws(() => checkStandaloneWorktree({ worktree: wt }), /not a worktree/u);
+  assert.throws(() => checkStandaloneWorktree({ worktree: `${wt}/` }), /not a worktree/u);
+  // Missing worktree folder still passes without fallback reads.
+  fs.rmSync(wt, { recursive: true, force: true });
+  assert.doesNotThrow(() => checkStandaloneWorktree({ worktree: wt }));
+  fs.writeFileSync(path.join(repoA, ".git", "config"), savedGitConfig);
+  // Non-git fixture path (not under .worktrees and no .agents config) still passes.
+  const nonGit = path.join(scratch, "worktree");
+  fs.mkdirSync(nonGit, { recursive: true });
+  assert.doesNotThrow(() => checkStandaloneWorktree({ worktree: nonGit }));
 });
 
 test("MONO-862 standalone retire checks Git worktree ownership before using fallback reports", { skip }, async t => {
@@ -517,6 +532,20 @@ test("MONO-862 standalone retire checks Git worktree ownership before using fall
   assert.match(res.stdout, /not a worktree/u);
   assert.deepEqual(readJson(foreignReport), { issue: ISSUE, attempt: 1, phase: "preflight", foreign: true });
   fs.rmSync(planFile, { force: true });
+
+  // 1b. Legacy entry without config when repoA/.git/config is damaged and repo B sits at .worktrees/<ISSUE>: also refused.
+  const savedGitConfig = fs.readFileSync(path.join(repoA, ".git", "config"), "utf8");
+  const { config: _omitConfig, ...legacyEntry } = entry1;
+  atomicJson(path.join(root, "workers.json"), { [ISSUE]: legacyEntry });
+  fs.writeFileSync(path.join(repoA, ".git", "config"), "[broken\n");
+  res = runRetire(1);
+  assert.equal(res.status, 2, res.stdout + res.stderr);
+  assert.match(res.stdout, /not a worktree/u);
+  assert.ok(alive(worker1.pid), "worker must not be signalled when legacy repo git config is damaged");
+  assert.deepEqual(readJson(foreignReport), { issue: ISSUE, attempt: 1, phase: "preflight", foreign: true });
+  assert.equal(readJson(path.join(root, "workers.json"))[ISSUE]?.attempt, 1);
+  fs.writeFileSync(path.join(repoA, ".git", "config"), savedGitConfig);
+  atomicJson(path.join(root, "workers.json"), { [ISSUE]: entry1 });
 
   // 2. Forged .git file pointing to repo A's .git: refused, file untouched.
   fs.rmSync(worktree, { recursive: true, force: true });

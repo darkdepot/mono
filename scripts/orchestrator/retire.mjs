@@ -256,6 +256,8 @@ function readGitFileLine(file) {
 }
 export function isRepoWorktree(repo, worktree) {
   try {
+    repo = path.resolve(repo);
+    worktree = path.resolve(worktree);
     if (!fs.lstatSync(repo).isDirectory() || !fs.lstatSync(worktree).isDirectory()) return false;
     const realRepo = fs.realpathSync(repo), realWorktree = fs.realpathSync(worktree);
     const repoInfo = gitRevParse(realRepo, "--show-toplevel", "--absolute-git-dir", "--git-common-dir");
@@ -284,26 +286,23 @@ export function isRepoWorktree(repo, worktree) {
       fs.realpathSync(reverseTarget) === dotGit;
   } catch { return false; }
 }
-function expectedRepo(entry, issue) {
-  if (typeof entry?.config === "string" && path.isAbsolute(entry.config) &&
-      path.basename(path.dirname(entry.config)) === ".agents" &&
-      path.basename(entry.config) === "mono-workflow.config.json") {
-    return path.dirname(path.dirname(entry.config));
+function expectedRepo(entry) {
+  if (typeof entry?.config === "string" && path.isAbsolute(entry.config)) {
+    const cfg = path.resolve(entry.config);
+    if (path.basename(path.dirname(cfg)) === ".agents" && path.basename(cfg) === "mono-workflow.config.json")
+      return path.dirname(path.dirname(cfg));
   }
-  if (typeof entry?.worktree === "string" && path.isAbsolute(entry.worktree) &&
-      path.basename(path.dirname(entry.worktree)) === ".worktrees" &&
-      path.basename(entry.worktree) === issue) {
-    const repo = path.dirname(path.dirname(entry.worktree));
-    const top = gitRevParse(repo, "--show-toplevel")?.[0];
-    if (top) {
-      try { if (fs.realpathSync(top) === fs.realpathSync(repo)) return repo; } catch {}
-    }
+  if (typeof entry?.worktree === "string" && path.isAbsolute(entry.worktree)) {
+    const wt = path.resolve(entry.worktree);
+    if (path.basename(path.dirname(wt)) === ".worktrees") return path.dirname(path.dirname(wt));
   }
   return null;
 }
-function checkStandaloneWorktree(entry, issue) {
-  const repo = expectedRepo(entry, issue), worktree = entry?.worktree;
-  if (!repo || !path.isAbsolute(worktree ?? "") || !present(worktree)) return;
+export function checkStandaloneWorktree(entry) {
+  const repo = expectedRepo(entry);
+  if (!repo || !path.isAbsolute(entry?.worktree ?? "")) return;
+  const worktree = path.resolve(entry.worktree);
+  if (!present(worktree)) return;
   if (!isRepoWorktree(repo, worktree)) refuse(`${worktree} exists but is not a worktree of ${repo}`);
   const fallback = path.join(worktree, ".orchestrator");
   if (present(fallback) && !fs.lstatSync(fallback).isDirectory()) refuse(`${fallback} is not a directory`);
@@ -521,17 +520,17 @@ export async function retire(options) {
     if (fs.existsSync(files.receipt)) return finalize(options, readJson(files.receipt));
     if (plan && !plan.completedAt) {
       if (plan.issue !== issue || plan.attempt !== attempt) refuse("retire plan names another attempt");
-      if (!owner) checkStandaloneWorktree(plan.entry, issue);
+      if (!owner) checkStandaloneWorktree(plan.entry);
       return finish(options, plan); // The mode was checked before the plan; it is not checked again.
     }
     if (entry?.attempt !== attempt) return `retire: ${issue} a${attempt} is not in the registry; nothing changed`;
     if (entry.stage !== "mono-deliver") refuse(`registry entry of ${issue} is not a delivery attempt`);
-    if (!owner) checkStandaloneWorktree(entry, issue);
+    if (!owner) checkStandaloneWorktree(entry);
     const verdict = checkMode(options, entry);
     const stopped = await stopAttempt(root, issue, attempt, entry);
     // Re-check after stopping attempt processes in case the worktree changed during the stop wait.
     if (owner) checkRetirement(owner, options, files, entry, plan);
-    else checkStandaloneWorktree(entry, issue);
+    else checkStandaloneWorktree(entry);
     const { moves, left } = composeMoves(root, issue, attempt, entry);
     const next = { issue, attempt, mode: options.mode, verdict, closeout: options.closeout, repair: options.repair, entry, stopped, moves, left, createdAt: new Date().toISOString() };
     atomicJson(files.plan, next);
