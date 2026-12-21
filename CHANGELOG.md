@@ -31,6 +31,10 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 - **T6 (MONO-993):** Closed product launches until the atomic decision in `operation.json`, added final under-lock verification (files/records SHA-256 + lock IDs first, holders last) and ordered ban release (Mono `halt` then per-product `launch.lock` -> `dispatch.lock`) with generation verification and post-outcome crash/mismatch recovery (`scripts/workbench-holders.mjs`, `scripts/pack-install.mjs`, `scripts/workbench-agent.mjs`).
 - Added M3 in-flight review-round holder detection (independent of worker liveness), M2 pack-directory process detection (cwd, relative paths, symlinks, `-e`, `--mcp-config`) with strict PID+start exemptions and descendant/group model checks, and M1 direct-launcher refusal (`launchesClosed`) across `agent-launch.mjs`, `orchestrator/qa.mjs`, `qa-gpt-launch.mjs`, `code-review.mjs --request`, and `code-review-eval.mjs` (leaving sandboxed `ship-pr.mjs check` unchanged).
 
+<!-- fragment: MONO-1056 sha256:7decb0a9ada3b3f77c1682ca865d183d912a5908e09edd6e33b843261e8424d5 -->
+- Временный `launchd`-агент (`scripts/workbench-agent.mjs`) в режиме сбора (`collect`) автоматически проверяет завершённые цепочки U4 через `verifyU4Chain` и записывает принятие публикации через `recordAdoption`, закрывая `operation.json` после принятия всех выбранных сессий и оставляя нарушенные цепочки в отказе (MONO-1056).
+- Чаты, ставшие оркестратором после установки (без подготовленного пакета U4), а также чаты с нарушенной цепочкой U4 или закрытым сбором получают понятный путь продолжения работы вместо тупиковой блокировки в U3, `workbench-install.mjs` и `workbench.mjs`.
+
 ## [0.75.7] - 2026-12-21
 
 <!-- fragment: MONO-601 sha256:97247ad72389c909a9960285004a246f5139d67f76cfbe27c91eecbc4b32996c -->
