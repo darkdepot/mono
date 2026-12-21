@@ -366,11 +366,11 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
         return launch.id;
       }
       if (command === 'state-write') {
-        verifyState(ctx, json(args.file));
+        const state = json(args.file);
+        verifyState(ctx, state);
         return () => {
           try {
             const fresh = refreshContext(ctx);
-            const state = json(args.file);
             verifyState(fresh, state);
             return state;
           } catch (error) { throw diagnostic('QA', error, current.product); }

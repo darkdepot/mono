@@ -3197,9 +3197,27 @@ Module._load = function (request, parent, isMain) {
   refused(staleStateWrite, /цель/, 1);
   assert.equal(fs.readFileSync(statePath, 'utf8'), stateBefore);
 
-  // 4. Consistent Linear response arriving while publish waits on state-mutex.db succeeds.
+  // 3b. Overwriting the shared state input file while state-write waits on state-mutex.db keeps the snapshot bound to --expect.
   f.parent.splice(-2);
   f.sync();
+  const staleHead = '9'.repeat(40);
+  const replacedState = {
+    ...state,
+    tasks: { ...state.tasks, [second.id]: { issueId: other, head: staleHead, project } },
+    projects: {
+      [project]: {
+        ...state.projects[project],
+        issues: state.projects[project].issues.map(row => row.issue === second.id ? { ...row, head: staleHead } : row),
+      },
+    },
+  };
+  const keptStateWrite = ok(await runWhileLocked(stateMutex, stateWriteArgs, () => {
+    write(path.join(f.root, 'state.json'), replacedState);
+  }));
+  assert.equal(keptStateWrite.revision, 2);
+  assert.equal(JSON.parse(fs.readFileSync(statePath, 'utf8')).tasks[second.id].head, secondHead);
+
+  // 4. Consistent Linear response arriving while publish waits on state-mutex.db succeeds.
   ok(await runWhileLocked(stateMutex, publishArgs, () => {
     f.parent.push(use('fresh-1', linear + 'get_issue', { id: second.id }), answer('fresh-1', second));
     f.sync();
