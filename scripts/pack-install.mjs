@@ -489,8 +489,9 @@ async function installMultiPlace(input, overrides = {}) {
     const products = path.resolve(options.productsRoot ?? path.dirname(root));
     expected = target(options.tag);
     if (path.dirname(root) !== products) throw new Error('--root must be a product under --products-root');
+    const activeCodex = path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex'));
     let wb = workbenchLocation(options);
-    if (wb) checkInstallPaths(wb, expected);
+    if (wb) checkInstallPaths(wb, expected, [{ kind: 'codex', place: activeCodex }]);
     const control = path.join(root, 'control.json');
     const benchOptions = {
       processes: host.processes,
@@ -568,7 +569,6 @@ async function installMultiPlace(input, overrides = {}) {
       }
       const history = fs.existsSync(installDir) ? fs.readdirSync(installDir).filter(file => /^v.*\.json$/.test(file) && !file.endsWith('.progress.json')).map(file => installRecord(path.join(installDir, file))).sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : [];
       const profiles = claudeProfiles(options.home);
-      const activeCodex = path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex'));
       const samePathEntry = (left, right) => {
         const a = path.resolve(left), b = path.resolve(right);
         if (a === b) return true;
@@ -641,7 +641,7 @@ async function installMultiPlace(input, overrides = {}) {
       const remembered = [...history.flatMap(record => record.places), ...(baseline?.places ?? [])];
       for (const prior of remembered) {
         if (isRemoved(prior.place)) continue;
-        const current = places.find(place => resolvedLocation(place.place) === resolvedLocation(prior.place));
+        const current = places.find(place => resolvedLocation(place.place) === resolvedLocation(prior.place) || samePathEntry(place.place, prior.place));
         if (current && current.kind !== prior.kind) throw new Error('Claude and Codex places must be separate directories');
         if (current) current.place = prior.place;
         if (!current) places.push({ kind: prior.kind, place: prior.place });
@@ -659,7 +659,7 @@ async function installMultiPlace(input, overrides = {}) {
           }
           wb = expanded;
         }
-        checkInstallPaths(wb, expected, places);
+        checkInstallPaths(wb, expected, [...places, { kind: 'codex', place: activeCodex }]);
         if (!progress.outcome && progress.workbench?.agents) {
           const pinned = progress.workbench.agents;
           if (pinned.length !== wb.profiles.length || pinned.some(({ dir, agents, identity }, i) =>
@@ -670,6 +670,8 @@ async function installMultiPlace(input, overrides = {}) {
       }
       if (wb && wb.dirs.some(dir => !places.some(place => place.kind === 'claude' && place.place === dir)))
         throw new Error('Workbench: every Claude profile of this machine is required');
+      if (wb && !places.some(place => place.kind === 'codex' && place.place === activeCodex))
+        throw new Error('Workbench: active Codex directory does not match installation record');
       if (wb) for (const place of places.filter(p => wb.dirs.includes(p.place))) {
         place.workbench = true;
         const project = claudeEntries(place).filter(row => row.projectPath === wb.productRoot);
@@ -979,6 +981,7 @@ async function installMultiPlace(input, overrides = {}) {
             admit(() => {
               if (canonical(workbenchLocation(options)) !== canonical(wb))
                 throw new Error('Workbench: product changed during installation');
+              if (wb) checkInstallPaths(wb, expected, [...places, { kind: 'codex', place: activeCodex }]);
               // Neither the saved rollback plan nor a pre-drain snapshot
               // proves the copies that we are about to replace.
               for (const place of current) if (place.kind === 'codex') previousState(place);
