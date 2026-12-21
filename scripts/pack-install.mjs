@@ -247,14 +247,14 @@ function verifyAddedPinsUnchanged(place, records, allowedTags) {
       throw new Error('Workbench: изменены настройки обновления ' + place.place);
   }
 }
-function restoreUpdateOptions(place, records, allowedTags) {
+function restoreUpdateOptions(place, records, allowedTags, addedTags = allowedTags) {
   const before = profilePins(place);
   const current = structuredClone(before);
   for (const [index, row] of current.entries()) {
     const prior = records[index];
     if (!prior.hadEntry) {
       if (!row.hadEntry) continue;
-      if (!isInstallerPin(row.entry, allowedTags))
+      if (!isInstallerPin(row.entry, addedTags))
         throw new Error('Workbench: изменены настройки обновления ' + place.place);
       const document = optional(row.file, {});
       const raw = row.settings ? document.extraKnownMarketplaces : document;
@@ -897,7 +897,7 @@ async function installMultiPlace(input, overrides = {}) {
         baseline = installRecord(baselineFile);
       }
       if (wb && (!progress.workbench || progress.outcome)) {
-        progress.workbench = { ...beginWorkbench(wb, before.map(previousState)), rolesOnly, codex: activeCodex };
+        progress.workbench = { ...beginWorkbench(wb, before.map(previousState)), rolesOnly, codex: activeCodex, intentOffset: progress.intents.length };
       }
       if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex))
         throw new Error('Workbench: resume the installation with the original product settings');
@@ -964,6 +964,14 @@ async function installMultiPlace(input, overrides = {}) {
           const desired = rollback ? rollbackRelease(place) : expected;
           return { place, desired, inspected: desired ? observe(place, desired) : { ...inspect(place, expected, options), expected: null, verified: false, error: 'no previous release to restore' } };
         });
+        const addedPinTags = (place, desired) => {
+          const seen = progress.intents.slice(progress.workbench?.intentOffset ?? 0).filter(row => row.place === place.place);
+          if (!seen.length) return [];
+          const last = seen.at(-1);
+          if (last.result) return [last.tag];
+          const prev = [...seen].reverse().find(row => row.result);
+          return [...new Set([prev?.tag, last.tag, ...(last.action === 'rollback' && desired.project ? [desired.project.tag] : [])].filter(Boolean))];
+        };
         const errors = [];
         for (const item of plan) {
           const { place, desired } = item;
@@ -972,14 +980,14 @@ async function installMultiPlace(input, overrides = {}) {
             if (!desired) throw new Error(`no previous release to restore at ${place.place}`);
             const records = wb && rollback && place.kind === 'claude' ? recovery.find(row => row.place === place.place).profileRecords : null;
             const allowedTags = records ? [expected.tag, desired.tag, desired.project?.tag].filter(Boolean) : null;
-            if (records) verifyAddedPinsUnchanged(place, records, allowedTags);
+            if (records) verifyAddedPinsUnchanged(place, records, addedPinTags(place, desired));
             for (let attempt = 0; !item.inspected.verified && attempt < 2; attempt++) {
               const intent = apply(place, desired, !rollback && attempt === 0);
               item.inspected = observe(place, desired);
               intent.result = item.inspected; persist();
             }
             if (!item.inspected.verified) throw new Error(item.inspected.error);
-            if (records) restoreUpdateOptions(place, records, allowedTags);
+            if (records) restoreUpdateOptions(place, records, allowedTags, addedPinTags(place, desired));
           } catch (error) { if (!rollback || error.waiting) throw error; errors.push(`${place.place}: ${error.message}`); }
         }
         result.places = plan.map(({ place, desired, inspected }) => desired ? observe(place, desired) : inspected);

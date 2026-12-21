@@ -4692,6 +4692,33 @@ test('MONO-833 rollback refuses to delete installer-added Claude marketplace ent
     assert.deepEqual(read(settingsFile), edited);
   }
 
+  // Case 2b: personal edit changing ref to the previous version tag (v1.0.0) before rollback also stops without deleting it,
+  // even after an earlier rolled-back attempt of the same target tag recorded a rollback intent.
+  {
+    const f = workbenchFixture(t);
+    const settingsFile = path.join(f.profiles[0], 'settings.json');
+    atomicJson(settingsFile, { custom: 'keep' });
+    let attempt = 0, edited;
+    f.host.restartWatcher = async (_folder, _args, desired) => {
+      if (desired.version === '1.2.0') {
+        attempt++;
+        if (attempt === 2) {
+          edited = read(settingsFile);
+          edited.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.0.0';
+          atomicJson(settingsFile, edited);
+        }
+        throw Error('watcher failed');
+      }
+    };
+    const first = await f.run();
+    assert.equal(first.outcome, 'rolled-back', first.reason ?? JSON.stringify(first));
+    assert.deepEqual(read(settingsFile), { custom: 'keep' });
+    const second = await f.run();
+    assert.equal(second.outcome, 'stopped', second.reason ?? JSON.stringify(second));
+    assert.match(second.reason, /Workbench: изменены настройки обновления/);
+    assert.deepEqual(read(settingsFile), edited);
+  }
+
   // Case 3: personal edit adding another marketplace into the installer-created container keeps that source and removes only mono-marketplace.
   {
     const f = workbenchFixture(t);
