@@ -15,7 +15,7 @@ import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { hostRunPool, withHostSlot } from './host-slots.mjs';
 import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
-import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
@@ -330,7 +330,7 @@ export function roundOutcome(record, round, strict = false) {
     ...(item.members.length > 1 ? { keys: item.members.map(finding => finding.key) } : {}),
     line: `${threshold || item.members.some(finding => finding.outOfContract || (finding.danger !== false && finding.weight !== 'P3')) ? 'must-file ' : ''}${findingLine(item)}` })), ...warning };
 }
-function reviewRefusal(review, host = false, risk = undefined) {
+function reviewRefusal(review, host = false, risk = undefined, ciPinned = false) {
   if (review.outcome === 'refused') return /review round limit|extraRound|extra round/.test(review.reason ?? '')
     ? `warning: review threshold is ${ROUND_LIMIT} rounds; request a new collection with gate.mjs preflight` : review.reason;
   if (review.outcome === 'not-reviewed') return review.repeated
@@ -345,7 +345,7 @@ function reviewRefusal(review, host = false, risk = undefined) {
   for (const line of all) { if (open.join('; ').length + line.length > 40000) break; open.push(line); }
   const list = `${all.length} open: ${open.join('; ')}${open.length < all.length ? `; ${all.length - open.length} more in the next round` : ''}`;
   const safetyFix = leftover(review.record).some(blocksReviewLanding);
-  if (!strict && !safetyFix) return `review not-converged (${round}); ${host ? HOST_FAST_FIX : FAST_FIX}; ${list}${roundElapsed(review)}`;
+  if (!strict && !safetyFix) return `review not-converged (${round}); ${host ? HOST_FAST_FIX : ciPinned ? CI_FAST_FIX : FAST_FIX}; ${list}${roundElapsed(review)}`;
   const hint = review.warning ? `${review.warning}; ` : strict && review.round >= ROUND_LIMIT ? `warning: review has not converged after ${ROUND_LIMIT} rounds; ` : '';
   return `${hint}review not-converged (${round}); fix and request the next round with gate.mjs preflight; ${list}${roundElapsed(review)}`;
 }
@@ -357,13 +357,19 @@ const roundElapsed = review => Number.isFinite(timestamp(review.startedAt)) ? `;
 // MONO-512: also the way out after the last not-converged round, never another round.
 export const EXITS = "pick an exit yourself, record it with «Решил сам:» and tell the owner (no question): merge what is done (behind a flag if incomplete) " +
   "and file the rest as successor issues; move the open findings to successor issues; or park the task";
-const isCleanReceipt = (receipt, base, contractDigest) =>
+const isCleanReceipt = (receipt, base, contractDigest, { pins = null, binding = null } = {}) =>
   receipt?.producer === REVIEW_PRODUCER &&
   ACCEPTED.includes(receipt.review?.outcome) &&
   receipt.base === base &&
   (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest) &&
   receipt.consistency?.passed !== false &&
-  !leftover(receipt.review?.record).some(blocksReviewLanding);
+  !leftover(receipt.review?.record).some(blocksReviewLanding) &&
+  judgeHeadVerification(receipt, {
+    head: receipt.head,
+    base,
+    pins,
+    binding: binding ?? receipt.pins ?? null,
+  }).ok;
 function remarkSettled(remark, cleanReceipts, record, urgent = Boolean(remark.urgent)) {
   const [{ key }] = prRemarkFindings([remark]);
   const existing = record?.findings?.find(finding => finding.key === key);
@@ -416,7 +422,7 @@ export function postCleanReason({ receipts = [], base, contractDigest, prRemarks
   const sameScope = receipts.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.base === base &&
     (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest));
   const cleanReceipts = sameScope
-    .filter(receipt => isCleanReceipt(receipt, base, contractDigest))
+    .filter(receipt => isCleanReceipt(receipt, base, contractDigest, { pins, binding }))
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
   if (!cleanReceipts.length) return { cleanHead: null, reason: null, cleanReceipts: [], escalatedIds: new Set() };
   const latestClean = cleanReceipts.at(-1), cleanHead = latestClean.head;
@@ -462,6 +468,7 @@ export function postCleanFreeze({ receipts = [], head, base, contractDigest, prR
 }
 const FAST_FIX = 'fix, run the full verification on the final head and request it with workerVerification {head, exitCode: 0}';
 const HOST_FAST_FIX = 'fix and request the final head; the collection verifies it on the host';
+const CI_FAST_FIX = 'fix and request the final head without workerVerification; CI verifies it on the pushed head';
 // The worker cannot rerun a check that needs the host (process table): it fixes from this line and the log.
 const hostFailure = verification => `verification failed on this head on the host (exit ${verification.exitCode}); fix and request again, ` +
   `the same head too for a flaky run; log ${verification.log}${verification.tail ? `; tail: ${clip(verification.tail.slice(-2000), 2000)}` : ''}`;
@@ -499,7 +506,7 @@ const standardMono = pins => pins.shipRepo === MONO_REPO && pins.verification.co
   canonical(pins.verification.args) === canonical(["scripts/verify.mjs"]);
 
 function canUseReviewCI(pins, repo, head, base, platform = process.platform) {
-  if (platform !== "darwin" || !standardMono(pins) || pins.release !== false) return false;
+  if (pins.ciVerification || platform !== "darwin" || !standardMono(pins) || pins.release !== false) return false;
   const tree = ref => git(repo, "ls-tree", ref, "--", ...VALIDATION_FILES);
   const trusted = tree(base);
   return trusted.split("\n").length === VALIDATION_FILES.length && trusted === tree(head) && trusted === tree(pins.base);
@@ -650,39 +657,201 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
     if (tempRoot) fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 }
-export function validatePreflight(receipt, head, base) {
+export const VERIFICATION_SOURCES = ["host", "ci", "worker"];
+
+function validVerificationCommand(verification) {
+  return Boolean(verification && typeof verification === "object" && !Array.isArray(verification) &&
+    typeof verification.command === "string" && verification.command.trim() &&
+    Array.isArray(verification.args) && verification.args.every(arg => typeof arg === "string"));
+}
+
+export function verificationCommandMatches(verification, expected) {
+  return validVerificationCommand(verification) && validVerificationCommand(expected) &&
+    canonical({ command: verification.command, args: verification.args }) === canonical({ command: expected.command, args: expected.args });
+}
+
+// MONO-884 (U10): single verification judge for every reader (collector, collection, fast path, gates, history,
+// task-change, recovery). `verification` carries `command` and `args`; CI-pinned attempts also require `source`
+// (`host`, `ci` with check/head/runId, or `worker` gated on a recorded CI fallback for that exact head).
+export function judgeHeadVerification(receipt, {
+  head,
+  base = receipt?.base ?? null,
+  pins = null,
+  binding = receipt?.pins ?? null,
+  expectedVerification = pins?.verification ?? null,
+  requireFullHost = false,
+  readFallback = readCiFallback,
+} = {}) {
+  if (!/^[a-f0-9]{40}$/.test(head ?? "")) return { ok: false, reason: "invalid head SHA for verification check" };
+  const verification = receipt?.verification;
+  if (!verification || typeof verification !== "object" || Array.isArray(verification)) {
+    return { ok: false, reason: "missing verification record in receipt" };
+  }
+  const ciPin = pins?.ciVerification ?? null;
+  const hostPinned = pins?.hostVerification === true;
+  const releasePinned = pins?.release === true;
+  const source = verification.source;
+
+  if (expectedVerification) {
+    if (!verificationCommandMatches(verification, expectedVerification)) {
+      return { ok: false, reason: "receipt verification differs from dispatch request" };
+    }
+  } else if (ciPin || source !== undefined || verification.command !== undefined || verification.args !== undefined) {
+    if (!validVerificationCommand(verification)) {
+      return { ok: false, reason: "verification must contain command and string-array args" };
+    }
+  }
+
+  const checkHostProof = () => {
+    if (verification.host !== true) return { ok: false, reason: "host verification missing on this head: request a new collection" };
+    if (verification.exitCode !== 0) return { ok: false, reason: hostFailure(verification) };
+    // Bound to the SHA its clean checkout held; MONO-457 receipts without it need a new collection.
+    if (verification.head !== head) return { ok: false, reason: "host verification is not bound to this head: request a new collection" };
+    const { ci, hostArgs } = verification;
+    if (ci || hostArgs) {
+      if (requireFullHost || releasePinned) return { ok: false, reason: "release requires full host verification" };
+      if (!(ci?.head === head && ci.base === base && ci.conclusion === "success" &&
+          Number.isSafeInteger(ci.id) && ci.id > 0 && canonical(hostArgs) === canonical(MAC_TESTS))) {
+        return { ok: false, reason: "invalid CI or macOS verification proof" };
+      }
+    }
+    return { ok: true, ci: ci ?? null };
+  };
+
+  const reviewWorker = receipt?.review?.workerVerification;
+
+  if (ciPin) {
+    if (!VERIFICATION_SOURCES.includes(source)) {
+      return { ok: false, reason: "CI-pinned receipt requires verification.source (host, ci, or worker)" };
+    }
+    if (requireFullHost && source !== "host") {
+      return { ok: false, reason: "full host verification required" };
+    }
+    if (source === "ci") {
+      if (verification.host === true || verification.hostArgs !== undefined) {
+        return { ok: false, reason: "CI verification receipt cannot claim host verification" };
+      }
+      if (verification.exitCode !== undefined && verification.exitCode !== null && verification.exitCode !== 0) {
+        return { ok: false, reason: `CI verification failed on this head (exit ${verification.exitCode})` };
+      }
+      const ci = verification.ci;
+      if (!ci || typeof ci !== "object" || Array.isArray(ci) ||
+          ci.check !== ciPin.check || ci.head !== head ||
+          !Number.isSafeInteger(ci.runId) || ci.runId <= 0 ||
+          (ci.conclusion !== undefined && ci.conclusion !== "success") ||
+          (ci.base !== undefined && ci.base !== base)) {
+        return { ok: false, reason: "invalid CI verification proof: expected matching check, head, and runId" };
+      }
+      if (reviewWorker !== undefined) {
+        return { ok: false, reason: "worker verification is not allowed on a CI-verified receipt" };
+      }
+      return { ok: true, source: "ci", host: false, ci, worker: false };
+    }
+    if (source === "host") {
+      if (!hostPinned) return { ok: false, reason: "host verification is not pinned for this attempt" };
+      const checked = checkHostProof();
+      if (!checked.ok) return checked;
+      if (reviewWorker !== undefined) {
+        return { ok: false, reason: "worker verification is not allowed on a host-verified receipt" };
+      }
+      return { ok: true, source: "host", host: true, ci: checked.ci, worker: false };
+    }
+    // source === "worker"
+    if (hostPinned) return { ok: false, reason: "host verification missing on this head: request a new collection" };
+    if (verification.host === true || verification.ci !== undefined) {
+      return { ok: false, reason: "worker verification receipt cannot claim host or CI verification" };
+    }
+    if (verification.exitCode !== null && verification.exitCode !== undefined) {
+      return { ok: false, reason: "worker verification receipt must not carry a host or sandbox exitCode" };
+    }
+    const fallback = binding ? readFallback(head, binding) : null;
+    if (!fallback) {
+      return { ok: false, reason: "worker verification requires a recorded CI fallback on this head" };
+    }
+    if (!(receipt.workerVerification?.head === head && receipt.workerVerification.exitCode === 0)) {
+      return { ok: false, reason: "worker verification missing on this head: run the full verification and request with workerVerification {head, exitCode: 0}" };
+    }
+    if (reviewWorker && !(reviewWorker.head === head && reviewWorker.exitCode === 0)) {
+      return { ok: false, reason: "worker verification is not on this head" };
+    }
+    return { ok: true, source: "worker", host: false, ci: null, worker: true, fallback };
+  }
+
+  // Non-CI-pinned attempt (or bare legacy call without pins): fail closed if `source` is present so
+  // non-CI attempts or callers that forgot pins can never accept CI-sourced or unverified fallback receipts.
+  if (source !== undefined) {
+    return { ok: false, reason: pins ? "verification.source is only allowed in CI-pinned attempts" : "verification.source requires attempt pins with ciVerification" };
+  }
+  if (hostPinned) {
+    const checked = checkHostProof();
+    if (!checked.ok) return checked;
+    if (reviewWorker && !(reviewWorker.head === head && reviewWorker.exitCode === 0)) {
+      return { ok: false, reason: "worker verification is not on this head" };
+    }
+    return { ok: true, source: null, host: true, ci: checked.ci, worker: false };
+  }
+  if (verification.host === true) {
+    const checked = checkHostProof();
+    if (!checked.ok) return checked;
+    if (reviewWorker && !(reviewWorker.head === head && reviewWorker.exitCode === 0)) {
+      return { ok: false, reason: "worker verification is not on this head" };
+    }
+    return { ok: true, source: null, host: true, ci: checked.ci, worker: false };
+  }
+  if (requireFullHost) {
+    return { ok: false, reason: "full host verification required" };
+  }
+  if (verification.exitCode === null) {
+    if (!(receipt.workerVerification?.head === head && receipt.workerVerification.exitCode === 0)) {
+      return { ok: false, reason: "worker verification missing on this head: run the full verification and request with workerVerification {head, exitCode: 0}" };
+    }
+    if (reviewWorker && !(reviewWorker.head === head && reviewWorker.exitCode === 0)) {
+      return { ok: false, reason: "worker verification is not on this head" };
+    }
+    return { ok: true, source: null, host: false, ci: null, worker: true };
+  }
+  if (verification.exitCode !== 0) {
+    return { ok: false, reason: "verification failed on the reviewed head; fix and run gate.mjs preflight again" };
+  }
+  if (!(verification.sandbox?.mode === "workspace-write" && verification.sandbox.probed === true)) {
+    return { ok: false, reason: "verification sandbox proof missing" };
+  }
+  if (reviewWorker && !(reviewWorker.head === head && reviewWorker.exitCode === 0)) {
+    return { ok: false, reason: "worker verification is not on this head" };
+  }
+  return { ok: true, source: null, host: false, ci: null, worker: false };
+}
+
+export function validatePreflight(receipt, head, base, options = {}) {
   requireThat(receipt?.producer === REVIEW_PRODUCER && receipt.review, "missing review receipt or old receipt format; request a new collection");
   requireThat(receipt.head === head && receipt.base === base, "missing or stale review receipt/head/base");
+  const pins = options?.pins ?? null;
+  const ciPinned = Boolean(pins?.ciVerification);
   // MONO-481: the worker cannot read the host ledger; the round's line carries the host's screen check of this head.
   const screen = receipt.screenCheck?.head === head ? `; screen check on the host passed on this head (report ${receipt.screenCheck.report})` : '';
-  requireThat(ACCEPTED.includes(receipt.review.outcome), reviewRefusal(receipt.review, receipt.verification?.host === true, receipt.risk) + screen + sizeNote(receipt));
+  requireThat(ACCEPTED.includes(receipt.review.outcome), reviewRefusal(receipt.review, receipt.verification?.host === true, receipt.risk, ciPinned) + screen + sizeNote(receipt));
   requireThat(!leftover(receipt.review.record).some(blocksReviewLanding),
     "review has an open blocking finding; fix and request the next round with gate.mjs preflight");
   requireThat(receipt.consistency?.passed === true && receipt.consistency.error === null, `collection consistency failed or missing: ${receipt.consistency?.error ?? "no record"}`);
-  // Host verification binds the full command or the combined CI and macOS proof.
-  // Otherwise the collection does not verify (exitCode null): only the worker's full verification of this head, exit 0, passes it.
-  // Older receipts keep their own sandbox verification.
-  const host = receipt.verification?.host === true;
-  if (host) {
-    requireThat(receipt.verification.exitCode === 0, hostFailure(receipt.verification));
-    // Bound to the SHA its clean checkout held; MONO-457 receipts without it need a new collection.
-    requireThat(receipt.verification.head === head, "host verification is not bound to this head: request a new collection");
-    const { ci, hostArgs } = receipt.verification;
-    if (ci || hostArgs) requireThat(ci?.head === head && ci.base === base && ci.conclusion === "success" &&
-      Number.isSafeInteger(ci.id) && ci.id > 0 && canonical(hostArgs) === canonical(MAC_TESTS), "invalid CI or macOS verification proof");
-  }
-  else if (receipt.verification?.exitCode === null) requireThat(receipt.workerVerification?.head === head && receipt.workerVerification.exitCode === 0,
-    "worker verification missing on this head: run the full verification and request with workerVerification {head, exitCode: 0}");
-  else {
-    requireThat(receipt.verification?.exitCode === 0, "verification failed on the reviewed head; fix and run gate.mjs preflight again");
-    requireThat(receipt.verification.sandbox?.mode === "workspace-write" && receipt.verification.sandbox.probed === true, "verification sandbox proof missing");
-  }
+  const verdict = judgeHeadVerification(receipt, {
+    head,
+    base,
+    pins,
+    binding: options?.binding ?? receipt.pins ?? null,
+    expectedVerification: options?.expectedVerification ?? pins?.verification ?? null,
+    requireFullHost: options?.requireFullHost === true,
+    readFallback: options?.readFallback,
+  });
+  requireThat(verdict.ok, verdict.reason);
   const successors = receipt.review.successors ?? [], worker = receipt.review.workerVerification;
-  requireThat(!worker || (worker.head === head && worker.exitCode === 0), "worker verification is not on this head");
-  const fixes = receipt.review.hostVerified && receipt.verification.ci ? ', fixes after it confirmed by validate and macOS tests,' :
+  const host = verdict.host;
+  const fixes = receipt.review.ciVerified ? ', fixes after it confirmed by CI verification,' :
+    receipt.review.hostVerified && verdict.ci ? ', fixes after it confirmed by validate and macOS tests,' :
     receipt.review.hostVerified ? ', fixes after it confirmed by the full verification on the host,' : worker ? ', fixes after it confirmed by the worker\'s full verification,' : '';
   const limit = receipt.review.limit ?? ROUND_LIMIT;
-  return `review ${receipt.review.outcome} (${roundText(receipt.review.round, receipt.review.startedAt ? limit : receipt.review.attemptLimit ?? limit, strictPath(receipt.risk, limit))})${fixes} and ${receipt.verification.ci ? 'CI and macOS ' : host ? 'host ' : ''}verification verified on head` +
+  const proofLabel = verdict.source === "ci" ? `CI (${verdict.ci.check} #${verdict.ci.runId}) ` :
+    verdict.ci ? 'CI and macOS ' : host ? 'host ' : '';
+  return `review ${receipt.review.outcome} (${roundText(receipt.review.round, receipt.review.startedAt ? limit : receipt.review.attemptLimit ?? limit, strictPath(receipt.risk, limit))})${fixes} and ${proofLabel}verification verified on head` +
     (successors.length ? `; successor candidates: ${successors.map(item => item.line).join('; ')}` : '') + screen + sizeNote(receipt) + (receipt.review.warning ? `; ${receipt.review.warning}` : '') + roundElapsed(receipt.review);
 }
 // Unified post-work size rule (P-MONO-425 U4, U6): counts lines with tests (excluding lockfiles,
@@ -826,12 +995,12 @@ function receiptHistory(evidenceRoot, pinsFile) {
     sameAttempt(receipt.pins?.file, pinsFile) ? [receipt] : []);
 }
 
-export function releasePass(evidenceRoot, binding, head, base) {
+export function releasePass(evidenceRoot, binding, head, base, pins = null) {
   return receiptHistory(evidenceRoot, binding.file).find(receipt =>
     receipt.producer === REVIEW_PRODUCER && receipt.head === head && receipt.base === base &&
     canonical(receipt.pins) === canonical(binding) && receipt.consistency?.passed === true && receipt.consistency.error === null &&
-    receipt.verification?.host === true && receipt.verification.head === head && receipt.verification.exitCode === 0 &&
-    !receipt.verification.ci && !receipt.verification.hostArgs && !receiptHasOpenHostRun(evidenceRoot, receipt));
+    !receiptHasOpenHostRun(evidenceRoot, receipt) &&
+    judgeHeadVerification(receipt, { head, base, pins, binding, requireFullHost: true }).ok);
 }
 
 export function lateFixReceipt(pins, entries, head) {
@@ -842,8 +1011,8 @@ export function lateFixReceipt(pins, entries, head) {
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1);
   if (!receipt || fs.existsSync(hostRunMarker(evidenceRoot, receipt.collectionId))) return null;
   try {
-    validatePreflight(receipt, head, receipt.base);
-    return !pins.hostVerification || receipt.verification?.host === true ? receipt : null;
+    validatePreflight(receipt, head, receipt.base, { pins, binding: entries });
+    return receipt;
   } catch { return null; }
 }
 
@@ -953,7 +1122,8 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   // one round per contract and full verification after fixes, as before.
   const hasUrgentBot = Boolean(pins && needsGreptileDecision(pins) && request.prRemarks?.some(item => item.source === 'bot' && item.urgent));
   const hostVerify = pins?.hostVerification === true;
-  const closedRefusal = () => `review round spent (1 of 1 on this task attempt); ${hostVerify ? HOST_FAST_FIX : FAST_FIX}`;
+  const ciPinned = Boolean(pins?.ciVerification);
+  const closedRefusal = () => `review round spent (1 of 1 on this task attempt); ${hostVerify ? HOST_FAST_FIX : ciPinned ? CI_FAST_FIX : FAST_FIX}`;
   const evidenceRoot = preflightEvidenceRoot(request);
   validateEvidenceGrants(request.packRoot ?? request.skillsRoot, request.workerWritableRoots, 'packRoot');
   validateEvidenceGrants(request.skillsRoot, request.workerWritableRoots, 'installed skillsRoot');
@@ -1021,6 +1191,13 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     if (receipt || !pins) requireThat(!receiptHasOpenHostRun(evidenceRoot, receipt), "host verification of this collection did not finish; request a new collection");
     if (!receipt) {
       requireThat(allowPending, "missing or stale review receipt/head/base");
+      if (ciPinned && workerCheck !== undefined) {
+        const verdict = judgeHeadVerification(
+          { head, base, pins: request.pins, verification: { command: request.verification.command, args: request.verification.args, source: "worker", exitCode: null }, workerVerification: workerCheck },
+          { head, base, pins, binding: request.pins, expectedVerification: request.verification },
+        );
+        requireThat(verdict.ok, verdict.reason);
+      }
       // Refuse here, before the worker publishes a request that could only be refused.
       const prior = history;
       if (prior) {
@@ -1032,8 +1209,11 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       }
       if (prior && !prior.reuse) {
         requireThat(prior.notReviewed < 2, blockedTwice(prior));
-        // With host verification the collection itself verifies the fixed head.
-        requireThat(roundOpen(prior, attemptReceipts) || workerFixed(prior, hostVerify || workerVerified), closedRefusal(prior));
+        // With host verification or pinned CI the collection (or fallback) verifies the fixed head.
+        const canFastVerify = hostVerify || (ciPinned && workerCheck === undefined) ||
+          (ciPinned && !hostVerify && workerVerified && Boolean(readCiFallback(head, request.pins))) ||
+          (!ciPinned && workerVerified);
+        requireThat(roundOpen(prior, attemptReceipts) || workerFixed(prior, canFastVerify), closedRefusal(prior));
       }
       return { publishRequest: { ...request, collect: false } };
     }
@@ -1044,7 +1224,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     for (const [key, value] of Object.entries(binding)) {
       requireThat(canonical(receipt[key]) === canonical(value), `receipt ${key} differs from dispatch request`);
     }
-    requireThat(canonical({ command: receipt.verification?.command, args: receipt.verification?.args }) === canonical(request.verification), "receipt verification differs from dispatch request");
+    requireThat(verificationCommandMatches(receipt.verification, request.verification), "receipt verification differs from dispatch request");
     // A delivered task change («Изменение задачи») changes the reviewed contract: an earlier round no longer counts.
     requireThat(!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest,
       "the task changed after this review round («Изменение задачи»); request a new round on this head");
@@ -1062,10 +1242,12 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     headChecks = slug ? readHeadChecks(slug, head) : null;
     return headChecks;
   };
-  // Fast path after its round on this contract: accepted on the worker's full verification (exit 0) of this head; what the
+  // Fast path after its round on this contract: accepted on verified head proof (host, CI, or worker); what the
   // round left for a decision (out of contract, raised risk) never passes on the worker's word.
   function workerFixed(prior, verified = workerVerified, dropCi = false) {
-    if (strict || prior.onContract < 1 || !verified) return null;
+    const verdict = typeof verified === "object" && verified !== null ? verified : null;
+    const passed = verdict ? verdict.ok === true : Boolean(verified);
+    if (strict || prior.onContract < 1 || !passed) return null;
     // Never issue an unreviewed clean receipt for a new head once a clean head already exists.
     const postClean = postCleanOf(prior, attemptReceipts);
     if (postClean.cleanHead && !postClean.cleanReceipts.some(receipt => receipt.head === head)) return null;
@@ -1075,9 +1257,12 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     const lastRecord = dropCi && hasOpenCi(last?.record) ? dropGreenCiFindings(last.record, loadHeadChecks(), head) : (last?.record ?? null);
     const older = leftover(lastRecord).filter(finding => finding.origin === 'pre-existing' || finding.outOfContract);
     const successors = last?.successors?.length ? last.successors : roundOutcome({ outcome: 'clean', findings: older }, ROUND_LIMIT).successors;
+    const proof = verdict?.source === "ci" ? { ciVerified: true }
+      : (verdict ? verdict.host : hostVerify) ? { hostVerified: true }
+      : { workerVerification: workerCheck };
     return { outcome: successors.length ? 'clean-with-successors' : 'clean', spent: false, round: prior.spent, successors,
       ...(last?.startedAt ? { startedAt: last.startedAt } : {}),
-      record: lastRecord, ...(hostVerify ? { hostVerified: true } : { workerVerification: workerCheck }) };
+      record: lastRecord, ...proof };
   }
   const unchanged = () => {
     if (idea) verifyIdeaArtifact(idea, pinnedIssue ?? request.issue);
@@ -1110,7 +1295,12 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       pins, binding: request.pins, remarkChecks: request.remarkChecks, remarkCheck: request.remarkCheck, root: request.root, worktree: repo,
     });
     remarkReuse();
-    let verification = { command: request.verification.command, args: request.verification.args, exitCode: null };
+    let verification = {
+      command: request.verification.command,
+      args: request.verification.args,
+      ...(ciPinned ? { source: hostVerify ? "host" : "worker" } : {}),
+      exitCode: null,
+    };
     // MONO-481 pinned screenCheck: until the attempt's first spent round the round waits for the host's screen check of
     // this head. Waiting and mismatches are refusals: no round, no reviewer, no host run, never a not-reviewed.
     const hold = () => screenCheckHold({ pins, binding: request.pins, spent: prior.attemptSpent, head });
@@ -1181,8 +1371,8 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     // Skipped only where the answer is the blocked refusal anyway (not-reviewed twice, no stored round to reuse).
     if (hostVerify && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
       const mono = standardMono(pins);
-      const passed = mono && pins.release && releasePass(evidenceRoot, request.pins, head, base);
-      if (passed) verification = { ...passed.verification, reusedFrom: passed.runId };
+      const passed = mono && pins.release && releasePass(evidenceRoot, request.pins, head, base, pins);
+      if (passed) verification = { ...passed.verification, ...(ciPinned ? { source: "host" } : {}), reusedFrom: passed.runId };
       else if (canUseReviewCI(pins, repo, head, base)) {
         // CI wait, focused macOS tests and model review each depend only on the pushed head: run them concurrently.
         const ciAbort = new AbortController();
@@ -1211,6 +1401,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
         else verification = await runAndSettleHost({ ...request.verification, ci: null, mono });
       }
       else verification = await runAndSettleHost({ ...request.verification, ci: null, mono });
+      if (ciPinned && verification.source === undefined) verification = { ...verification, source: "host" };
     }
     // Re-validated fresh after any host run, right before the round: a run that changed the approved design (or the
     // result) leaves the round waiting. The receipt names the result this decision read.
@@ -1219,18 +1410,23 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     const priorRecord = hasOpenCi(prior.record) ? dropGreenCiFindings(prior.record, loadHeadChecks(), head) : prior.record;
     const effectivePrior = priorRecord === prior.record ? prior : { ...prior, record: priorRecord };
     const postCleanBeforeDrop = postCleanOf(prior, attemptReceipts);
+    const verificationVerdict = judgeHeadVerification(
+      { head, base, pins: request.pins, verification, ...(workerCheck ? { workerVerification: workerCheck } : {}) },
+      { head, base, pins, binding: request.pins, expectedVerification: request.verification },
+    );
     if (verification.busy !== undefined) review = refuse(verification.busy);
     else if (!consistency.passed) review = refuse(`collection consistency failed: ${consistency.error}`);
     else if (screen) review = refuse(screen.reason);
     else if (freeze) review = refuse(freeze.reason);
-    else if (hostVerify && verification.host !== true) review = refuse(blockedTwice(prior));
-    else if (verification.host && verification.exitCode !== 0) review = refuse(hostFailure(verification));
+    else if (hostVerify && verification.host !== true && verification.source !== "ci") review = refuse(blockedTwice(prior));
+    else if (verification.host && !verificationVerdict.ok) review = refuse(verificationVerdict.reason);
+    else if (ciPinned && !hostVerify && !verificationVerdict.ok) review = refuse(verificationVerdict.reason);
     else if (prior.reuse) {
       const reusedRecord = hasOpenCi(prior.reuse.review.record) ? dropGreenCiFindings(prior.reuse.review.record, loadHeadChecks(), head) : prior.reuse.review.record;
       review = { ...prior.reuse.review, record: reusedRecord, ...roundOutcome(reusedRecord, prior.reuse.review.round, strict), spent: false, reusedFrom: prior.reuse.runId };
     }
     else if (prior.notReviewed >= 2) review = refuse(blockedTwice(prior));
-    else if (!roundOpen(postCleanBeforeDrop.cleanHead ? prior : effectivePrior, attemptReceipts)) review = workerFixed(effectivePrior, hostVerify ? verification.exitCode === 0 : workerVerified, true) ?? refuse(closedRefusal(effectivePrior));
+    else if (!roundOpen(postCleanBeforeDrop.cleanHead ? prior : effectivePrior, attemptReceipts)) review = workerFixed(effectivePrior, verificationVerdict, true) ?? refuse(closedRefusal(effectivePrior));
     else {
       let ran;
       if (parallelReview && parallelReviewDigest === reviewContextDigest()) {
@@ -1269,10 +1465,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     // A round that did not finish keeps its saved group answers for the next collection.
     spentGroups?.clear();
   }
-  const reason = validatePreflight(receipt, head, base);
-  // The pin, not the receipt, decides the verification: a pinned attempt passes only on the collection's host run.
-  requireThat(!hostVerify || receipt.verification?.host === true, "host verification missing on this head: request a new collection");
-  requireThat(!pins?.release || !receipt.verification.ci, "release requires full host verification");
+  const reason = validatePreflight(receipt, head, base, { pins, binding: request.pins, expectedVerification: request.verification });
   unchanged();
   return { reason, receipt: { path: verifiedReceiptFile, runId: receipt.runId, digest: digest(receipt) } };
 }

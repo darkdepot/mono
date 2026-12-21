@@ -15,9 +15,9 @@ The same head reuses its round until the contract or remarks change.
 - `review clean` or `clean-with-successors` with verification: pass.
 - For a blocking finding, fix, verify, commit and run `gate.mjs preflight`
   for the next round in the same attempt.
-- Fast path after its round: fix, verify and request the final head.
-  With `hostVerification`, request it for host verification.
-- `worker verification missing`: run it and request again.
+- Fast path after its round: fix, verify and request the final head
+  (`hostVerification`/`ciVerification`: without `workerVerification`).
+- `worker verification missing` / CI fallback refusal: verify and send a new request.
 - `not-reviewed:` (a role failed or coverage incomplete): no round spent;
   request this head again. `blocked:` (twice in a row): park blocked. The line
   says `(environment: …)` for a host failure (timeout, sleep, network, login,

@@ -71,6 +71,19 @@ fix, commit and request again (a flaky run: the same head with the next
 collection number). Readiness cites the receipt's host verification.
 
 <!-- host-verification:end -->
+<!-- ci-verification:start -->
+## Проверка через CI
+
+Pinned `ciVerification` (`{{ci_verification_check}}`): the collector waits for
+green CI on the exact committed head before the review round, and the receipt
+records `verification.source` (`ci`, `host`, or `worker`). Do not run the full
+verification before requesting a round and do not send `workerVerification`:
+run focused checks, commit, push the draft PR head and request the round.
+Without `hostVerification`, run the full verification and send a new round
+request on the same head with `workerVerification` only after a collector
+fallback refusal names that head.
+
+<!-- ci-verification:end -->
 <!-- live-run:start -->
 Для этой попытки закреплён `liveRun`. Запроси ревью сразу после отчёта о коде.
 Ship дождётся прогона оркестратора на текущей голове. При подтверждённом провале

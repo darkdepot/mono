@@ -10,6 +10,7 @@ import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlig
 import { readBaseConfig } from '../settings.mjs';
 import { decisionFile, greptileDecisionBinding, greptileDecisionInput, greptileRequestFile, publishGreptileCall, publishGreptileDecision } from '../greptile-ship.mjs';
 import { ghJson, pushesTo } from '../pr-publications.mjs';
+import { validatePreflight, verificationCommandMatches } from '../gate.mjs';
 
 export function releaseTextOnly(worktree, base, head) {
   return changedPaths(worktree, base, head).every(file => {
@@ -97,8 +98,15 @@ function verifyReceipt(file, request) {
     risk: request.risk, critical: request.critical, workerWritableRoots: request.workerWritableRoots.map(resolvedLocation).sort(),
     modelRoutes: request.modelRoutes ?? null };
   for (const [name, value] of Object.entries(expected)) if (canonical(receipt[name] ?? null) !== canonical(value)) throw new Error(`receipt binding mismatch: ${name}`);
-  if (canonical({ command: receipt.verification?.command, args: receipt.verification?.args }) !== canonical(request.verification)) throw new Error("receipt binding mismatch: verification");
+  if (!verificationCommandMatches(receipt.verification, request.verification)) throw new Error("receipt binding mismatch: verification");
   return envelope;
+}
+// Shared collector verdict via the single verification judge in gate.mjs (MONO-884 U10).
+export function isCleanCollectedReceipt(receipt, request, pins) {
+  try {
+    validatePreflight(receipt, request.head, receipt.base, { pins, binding: request.pins, expectedVerification: request.verification });
+    return true;
+  } catch { return false; }
 }
 // A gate that died during its host verification left the marker: what that run may have written is never a
 // receipt. Its group is stopped and the evidence settled before any receipt is read; while the group may
@@ -324,9 +332,7 @@ async function collection(options, entry, admission, pins, running) {
   // Before publication verifyPreflight still revalidates the full live binding.
   let cleanReceipt = false;
   if (needsGreptileDecision(pins) && !gate.startsWith('gate preflight: pass:')) {
-    const { validatePreflight } = await import('../gate.mjs');
-    const { receipt } = found.envelope;
-    try { validatePreflight(receipt, request.head, receipt.base); cleanReceipt = true; } catch { /* refused receipt */ }
+    cleanReceipt = isCleanCollectedReceipt(found.envelope.receipt, request, pins);
   }
   return { receipt: found.file, receiptDigest: digest(found.envelope), gate, cleanReceipt };
 }

@@ -1341,6 +1341,45 @@ export function writeLiveRun({ head, outcome, report, reason, replace }, binding
     return file;
   });
 }
+function ciFallbackFile(binding, head, create = false) {
+  if (!liveRunSha.test(head ?? "")) throw new Error("ci-fallback: head must be a full commit SHA");
+  if (!path.isAbsolute(binding?.file ?? "") || !/^[a-f0-9]{64}$/.test(binding?.digest ?? ""))
+    throw new Error("ci-fallback: launch pins binding {file, digest} required");
+  const dir = attemptLedgerDir(binding.file, "ci-fallback", create, "ci-fallback");
+  return dir && path.join(dir, `${head}.json`);
+}
+
+// MONO-884 (U10): host-owned record authorizing workerVerification fallback on one exact head of a
+// CI-pinned attempt without hostVerification. Written outside worker grants under consumed/KEY-aN/ci-fallback/.
+export function writeCiFallback(head, reason, binding) {
+  if (!nonEmpty(reason)) throw new Error("ci-fallback: non-empty reason required");
+  const file = ciFallbackFile(binding, head, true);
+  noSymlink(file);
+  const existing = readRegular(file);
+  if (existing && existing.head === head && canonical(existing.pins) === canonical(binding) &&
+      nonEmpty(existing.reason) && Number.isFinite(Date.parse(existing.recordedAt))) {
+    return file;
+  }
+  atomicJson(file, {
+    head,
+    pins: { file: binding.file, digest: binding.digest },
+    reason: reason.trim(),
+    recordedAt: new Date().toISOString(),
+  });
+  return file;
+}
+
+export function readCiFallback(head, binding) {
+  try {
+    if (!binding?.file || !binding?.digest) return null;
+    const result = readRegular(ciFallbackFile(binding, head));
+    return result?.head === head && canonical(result.pins) === canonical(binding) &&
+      nonEmpty(result.reason) && Number.isFinite(Date.parse(result.recordedAt))
+      ? result
+      : null;
+  } catch { return null; }
+}
+
 // Completed (spent) review rounds of this attempt in the receipt history; unreadable files are not rounds.
 export function spentRounds(evidenceRoot, pinsFile) {
   const history = path.join(evidenceRoot, "history");
