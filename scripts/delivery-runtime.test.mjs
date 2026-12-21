@@ -376,18 +376,20 @@ async function installedRuntime(t, ship) {
     const writable = path.join(root, "worker-extra"); fs.mkdirSync(writable);
     write(gateRequest, { ...preflight, evidenceRoot: writable, workerWritableRoots: [repo, mailbox, writable] });
     assert.match(preflightCall().stdout, /fail: evidenceRoot must be outside/);
-    const alias = path.join(root, "evidence-alias"); fs.symlinkSync(state, alias);
+    const aliasDir = path.join(root, "aliases"); fs.mkdirSync(aliasDir);
+    const alias = path.join(aliasDir, "evidence-alias"); fs.symlinkSync(state, alias);
     write(gateRequest, { ...preflight, evidenceRoot: alias });
     assert.match(preflightCall().stdout, /fail: evidenceRoot must be outside/);
-    const externalAlias = path.join(root, "external-alias");
+    const externalAlias = path.join(aliasDir, "external-alias");
     fs.symlinkSync(preflight.evidenceRoot, externalAlias);
     write(gateRequest, { ...preflight, evidenceRoot: externalAlias });
     assert.match(preflightCall().stdout, /fail: evidenceRoot must have a real path without symlinks/);
+    const linkedState = path.join(root, "linked-orchestrator"); fs.symlinkSync(state, linkedState);
+    write(gateRequest, preflight);
+    assert.match(preflightCall().stdout, /fail: dispatch directory must have a real path without symlinks/);
+    fs.unlinkSync(linkedState);
     write(gateRequest, preflight); pass(preflightCall());
-    // The following launch tests create a real registry in state. Remove
-    // the test aliases before that makes one of them a linked registry.
-    fs.unlinkSync(alias);
-    fs.unlinkSync(externalAlias);
+    fs.rmSync(aliasDir, { recursive: true });
 
     write(path.join(state, "control.json"), { state: "active", halt: false }); writeWatcherFixture(state, env); write(path.join(state, "workers.json"), {});
     const capture = path.join(root, "codex-args.json"), threadReady = path.join(root, "thread-ready");
