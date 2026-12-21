@@ -180,10 +180,13 @@ export function evaluateBoundary(args, rawInput) {
     return { allow: true, legacyPub0: true };
   }
 
-  // Reuse shared U7 freshness classification against the resolved target publication.
-  const targetFreshness = targetRoot === monoRoot
-    ? cls.freshness
-    : classifyFreshness({ firstRowMs: cls.firstRowMs, regMs, readyAtMs: Date.parse(publication.readyAt) }).freshness;
+  // Always evaluate freshness against the resolved target publication's readyAt
+  // (including U25 acceptance sessions moving from candidate 2 to work release).
+  const targetFreshness = classifyFreshness({
+    firstRowMs: cls.firstRowMs,
+    regMs,
+    readyAtMs: Date.parse(publication.readyAt),
+  }).freshness;
   if (targetFreshness === 'fresh') {
     return { allow: true, fresh: true };
   }

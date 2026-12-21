@@ -13,7 +13,7 @@ import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench
 import { currentAntigravitySession, currentSession, probeRoot, processBudget, workbenchClient } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
 import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, configuredProfiles, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
-import { atomicJson as atomicPubJson, claudeReadyDigest, classifySession, hasValidAdoption, isSupportedClaudeVersion, locateSessionJournal, markPublicationReady, MIN_CLAUDE_VERSION, monoStateRoot, preparePublication, prepareU4Bundle, publicationPath, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication } from './workbench-publication.mjs';
+import { atomicJson as atomicPubJson, claudeReadyDigest, classifyFreshness, classifySession, defaultTransitionRules, hasValidAdoption, isSupportedClaudeVersion, locateSessionJournal, markPublicationReady, MIN_CLAUDE_VERSION, monoStateRoot, preparePublication, prepareU4Bundle, publicationPath, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication } from './workbench-publication.mjs';
 
 const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -770,17 +770,7 @@ export function publishWorkbench(location, journal, persist, places, expected, p
   };
 }
 
-export function defaultTransitionRules(publication, profile) {
-  return [
-    [
-      `# Правила публикации ${publication.number} (${publication.version}, ${profile})`,
-      `Активная папка пакета: \`${publication.packRoots[profile]}\`.`,
-      '1. Используй путь активного пакета из этой публикации для всех команд `workbench.mjs`, `workbench-install.mjs` и `agent-launch.mjs`.',
-      '2. Продолжай работу в этом же чате после записи принятия установщиком; не проси владельца открыть новый чат.',
-      '3. Не пиши владельцу служебных сообщений о версии, переходе или побудке.',
-    ].join('\n') + '\n',
-  ];
-}
+export { defaultTransitionRules };
 
 export function finalizeWorkbenchPublication({
   root,
@@ -1156,15 +1146,12 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
     requireState(Boolean(pub && pub.ready && pub.readySha256 === claudeReadyDigest(saved)), 'публикация корня проб ещё не готова или повреждена');
     const selected = sessionProfile(pointer, home, sessionDirectory(home));
     if (claudeSid) {
-      const probeCls = classifySession({
-        home,
-        claudeId: claudeSid,
-        profile: selected,
-        journalFile: sessionJournalFile,
+      const probeFreshness = classifyFreshness({
+        firstRowMs: sessionCls?.firstRowMs ?? NaN,
         regMs: sessionRegMs,
-        workPublication: pub,
-      });
-      if (probeCls.freshness !== 'fresh' && !hasValidAdoption({ root, publication: pub, profile: selected, claudeId: claudeSid, journalFile: sessionJournalFile })) {
+        readyAtMs: Date.parse(pub.readyAt),
+      }).freshness;
+      if (probeFreshness !== 'fresh' && !hasValidAdoption({ root, publication: pub, profile: selected, claudeId: claudeSid, journalFile: sessionJournalFile })) {
         throw new Error('требуется принятие публикации ' + pub.number + ' корня проб');
       }
     }
@@ -1205,7 +1192,14 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
       : Date.parse(String(proc.record.procStart).endsWith('Z') ? proc.record.procStart : proc.record.procStart + ' UTC')) : NaN;
     const cls = classifySession({ home, claudeId: claudeSid, profile: selected, journalFile, regMs, workPublication: publication });
     if (cls.membership === 'isolated') throw new Error(cls.isolatedReason);
-    if (cls.role.inScope && cls.freshness !== 'fresh' &&
+    // Always evaluate freshness against the resolved work publication's readyAt
+    // (never reuse probe readyAt for a U25 acceptance session moving to work release).
+    const targetFreshness = classifyFreshness({
+      firstRowMs: cls.firstRowMs,
+      regMs,
+      readyAtMs: Date.parse(publication.readyAt),
+    }).freshness;
+    if (cls.role.inScope && targetFreshness !== 'fresh' &&
         !hasValidAdoption({ root, publication, profile: selected, claudeId: claudeSid, journalFile })) {
       throw new Error('нет подтверждённого принятия публикации ' + publication.number);
     }

@@ -873,6 +873,66 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
   assert.equal(ordVerdict.allow, true);
   assert.equal(ordVerdict.outOfScope, true);
 
+  // Round-2 #2: Even if an ordinary chat ID was already present in publication.knownOrchestrators,
+  // a readable non-orchestrator journal MUST keep it outOfScope and unblocked!
+  const pubWithOrd = { ...pubAfterRollback, knownOrchestrators: [...pubAfterRollback.knownOrchestrators, 'ordinary-live-chat'] };
+  const clsOrdListed = classifySession({ home, claudeId: 'ordinary-live-chat', profile: 'claude', journalFile: ordJournal, workPublication: pubWithOrd });
+  assert.equal(clsOrdListed.role.inScope, false, 'readable ordinary journal must override knownOrchestrators');
+  const pubFileWork = publicationPath(root);
+  const savedWorkPubRaw = fs.readFileSync(pubFileWork, 'utf8');
+  atomicJson(pubFileWork, pubWithOrd);
+  try {
+    const ordListedVerdict = evaluateBoundary({
+      root, monoRoot: root, profile: 'claude', configDir: claude, mode: 'work', expectedSid: 'ordinary-live-chat', home, checkAlive: false,
+    }, JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'ordinary-live-chat', cwd: product, transcript_path: ordJournal, tool_name: 'Bash', tool_use_id: 'tu-ord-2', tool_input: { command: 'ls' } }));
+    assert.equal(ordListedVerdict.allow, true);
+    assert.equal(ordListedVerdict.outOfScope, true);
+  } finally {
+    fs.writeFileSync(pubFileWork, savedWorkPubRaw);
+  }
+
+  // Round-2 #1: U25 acceptance session started AFTER candidate-2 readyAt but BEFORE work readyAt
+  // MUST be treated as transitioning on the work release (refused Bash in U3 and refused work pack in U10 until U4 adoption)!
+  const u25Root = probeRootFor(home, 'u25cand');
+  reserveTestSession(root, { workbenchId: 'wb-u25-1', claudeId: 'cl-u25-1', profile: 'claude', purpose: 'acceptance', root: u25Root });
+  const u25Ready = { mode: 'probe', label: 'u25cand', version: '1.1.0', packRoot: v11Pack, packRoots: { claude: v11Pack }, products: [], connectors: {} };
+  const u25Manifest = writeProbeManifest(u25Root, {
+    schema: 1, label: 'u25cand', product: 'mono-agent-workflow', profiles: ['claude'],
+    target: { project: 'P-MONO-414', projectId: 'b99a8e08-71b8-4e1a-b27a-6b7c3223cef0' },
+    sessions: [{ claudeId: 'cl-u25-1', workbenchId: 'wb-u25-1', profile: 'claude', purpose: 'acceptance' }],
+  });
+  atomicJson(path.join(u25Root, 'workbench/ready.json'), u25Ready);
+  const candReadyAt = new Date(Date.parse(pubAfterRollback.readyAt) - 60_000).toISOString();
+  const chatBetweenMs = Date.parse(pubAfterRollback.readyAt) - 30_000; // > candReadyAt, < work readyAt!
+  const chatBetweenIso = new Date(chatBetweenMs).toISOString();
+  preparePublication({
+    root: u25Root, home, mode: 'probe', probeLabel: 'u25cand', ready: u25Ready,
+    readyBytes: fs.readFileSync(path.join(u25Root, 'workbench/ready.json'), 'utf8'),
+    manifestSha256: u25Manifest.sha256, monoRoot: root, previousPublication: null,
+  });
+  markPublicationReady({ root: u25Root, home, mode: 'probe', readyAt: candReadyAt });
+  writeSessionFile(claude, process.pid, { sessionId: 'cl-u25-1', cwd: product, procStart: chatBetweenMs, version: '2.1.300' });
+  const u25Journal = writeJournal(claude, product, 'cl-u25-1', [
+    { type: 'user', sessionId: 'cl-u25-1', cwd: product, timestamp: chatBetweenIso, message: { content: 'веди проекты Mono' } },
+  ]);
+  const u25U3 = evaluateBoundary({
+    root, monoRoot: root, profile: 'claude', configDir: claude, mode: 'work', expectedSid: 'cl-u25-1', home, checkAlive: false,
+  }, JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'cl-u25-1', cwd: product, transcript_path: u25Journal, tool_name: 'Bash', tool_use_id: 'tu-u25-1', tool_input: { command: 'ls' } }));
+  assert.equal(u25U3.allow, false, 'U25 session fresh on candidate but older than work release must NOT bypass work U3');
+  const betweenDate = new Date(Math.floor(chatBetweenMs / 1000) * 1000);
+  const betweenLstart = `${days[betweenDate.getUTCDay()]} ${months[betweenDate.getUTCMonth()]} ${String(betweenDate.getUTCDate()).padStart(2, ' ')} ${pad2(betweenDate.getUTCHours())}:${pad2(betweenDate.getUTCMinutes())}:${pad2(betweenDate.getUTCSeconds())} ${betweenDate.getUTCFullYear()}`;
+  const betweenStub = path.join(tmp, 'between-stub.mjs');
+  fs.writeFileSync(betweenStub, fs.readFileSync(workerProcessStub(home), 'utf8').replaceAll('Sun Dec 13 10:00:00 2026', betweenLstart));
+  writeSessionFile(claude, 98765001, { sessionId: 'cl-u25-1', cwd: product, procStart: betweenLstart, version: '2.1.300' });
+  const u25U10 = spawnSync(process.execPath, [path.join(v12Pack, 'scripts/workbench-install.mjs')], {
+    cwd: product,
+    env: { ...env, CLAUDE_CONFIG_DIR: claude, NODE_OPTIONS: '--import=' + pathToFileURL(betweenStub).href },
+    encoding: 'utf8',
+    timeout: 20_000,
+  });
+  assert.notEqual(u25U10.status, 0, 'U25 session fresh on candidate but older than work release must NOT bypass work U10');
+  fs.rmSync(u25Root, { recursive: true, force: true });
+
   // #7: Registering Antigravity after Claude publication & adoption keeps readySha256 and Claude adoption valid!
   const agyDir = antigravityPackDir(home);
   fs.cpSync(releases['v1.2.0'].folder, agyDir, { recursive: true, verbatimSymlinks: true });
@@ -967,8 +1027,9 @@ test('Probe root isolation (blockers #4, #5, #6): work boundary untouched, re-pu
   });
   assert.equal(p2.publication.number, 1);
 
-  // #6: Retarget cl-rt-1 from prepared c1 -> prepared c2 syncs BOTH U3 hooks, manifestSha256, and prepares U4 in c2!
-  retargetTestSession(monoRoot, { claudeId: 'cl-rt-1', fromRoot: r1, toRoot: r2, home });
+  // #6 (including Round-2 without --from-root): Retarget cl-rt-1 from prepared c1 -> prepared c2
+  // WITHOUT specifying fromRoot still trims c1's manifest, syncs BOTH U3 hooks & manifestSha256, and prepares U4 in c2!
+  retargetTestSession(monoRoot, { claudeId: 'cl-rt-1', toRoot: r2, home });
   const settingsAfter = JSON.parse(fs.readFileSync(path.join(claude, 'settings.json'), 'utf8'));
   const c1Hook = settingsAfter.hooks.PreToolUse.find(e => isTaggedU3Entry(e, 'probe:c1'));
   const c2Hook = settingsAfter.hooks.PreToolUse.find(e => isTaggedU3Entry(e, 'probe:c2'));

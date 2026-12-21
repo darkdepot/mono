@@ -362,7 +362,7 @@ export function claudeReadyDigest(rawOrObj) {
   return sha(JSON.stringify(stripped, null, 2) + '\n');
 }
 
-export function defaultTransitionRuleContents(publication, profile) {
+export function defaultTransitionRules(publication, profile) {
   return [
     [
       `# Правила публикации ${publication.number} (${publication.version}, ${profile})`,
@@ -477,37 +477,45 @@ export function retargetTestSession(monoRoot, {
   else newManifest.sessions.push(row);
   const savedTo = writeProbeManifest(toRoot, newManifest);
 
+  const realToRoot = fs.realpathSync(toRoot);
+  const inferredHome = home ?? path.resolve(fs.realpathSync(monoRoot), '../../..');
   const updatedEntries = current.entries.map(item =>
-    item.claudeId === claudeId ? { ...item, root: fs.realpathSync(toRoot), updatedAt: new Date().toISOString() } : item);
+    item.claudeId === claudeId ? { ...item, root: realToRoot, updatedAt: new Date().toISOString() } : item);
   writeTestRegistry(monoRoot, updatedEntries);
 
-  let savedFrom = null;
-  if (fromRoot && fs.realpathSync(fromRoot) !== fs.realpathSync(toRoot)) {
-    const old = readProbeManifest(fromRoot);
-    if (old) {
-      if (old.manifest.sessions.some(item => item.claudeId === claudeId)) {
-        const trimmed = structuredClone(old.manifest);
-        trimmed.sessions = trimmed.sessions.filter(item => item.claudeId !== claudeId);
-        savedFrom = writeProbeManifest(fromRoot, trimmed);
-      } else {
-        savedFrom = old;
-      }
+  // Collect every prior probe root (explicit --from-root, prior entry.root, or any live probe
+  // whose manifest still lists claudeId) so omitting --from-root never leaves a stale hook behind.
+  const priorCandidates = new Map();
+  for (const candidate of [fromRoot, entry.root, ...listLiveProbeRoots(inferredHome).map(p => p.root)]) {
+    if (!candidate) continue;
+    let realCandidate;
+    try { realCandidate = fs.realpathSync(candidate); } catch { continue; }
+    if (realCandidate === realToRoot || priorCandidates.has(realCandidate)) continue;
+    const old = readProbeManifest(realCandidate);
+    if (!old) continue;
+    if (old.manifest.sessions.some(item => item.claudeId === claudeId)) {
+      const trimmed = structuredClone(old.manifest);
+      trimmed.sessions = trimmed.sessions.filter(item => item.claudeId !== claudeId);
+      priorCandidates.set(realCandidate, writeProbeManifest(realCandidate, trimmed));
+    } else if (fromRoot && fs.realpathSync(fromRoot) === realCandidate) {
+      priorCandidates.set(realCandidate, old);
+    } else if (entry.root && fs.lstatSync(entry.root, { throwIfNoEntry: false }) && fs.realpathSync(entry.root) === realCandidate) {
+      priorCandidates.set(realCandidate, old);
     }
   }
 
-  const inferredHome = home ?? path.resolve(fs.realpathSync(monoRoot), '../../..');
-  const resolvedConfigDir = configDir ?? resolveProfileDirFromReady(inferredHome, entry.profile, toRoot, fromRoot, monoRoot);
-  if (savedFrom && fromRoot) {
-    syncProbeAfterManifestEdit({ root: fromRoot, monoRoot, home: inferredHome, profile: entry.profile, configDir: resolvedConfigDir, manifestInfo: savedFrom, nodeBin, jqBin });
+  const resolvedConfigDir = configDir ?? resolveProfileDirFromReady(inferredHome, entry.profile, realToRoot, ...priorCandidates.keys(), monoRoot);
+  for (const [oldRoot, savedFrom] of priorCandidates.entries()) {
+    syncProbeAfterManifestEdit({ root: oldRoot, monoRoot, home: inferredHome, profile: entry.profile, configDir: resolvedConfigDir, manifestInfo: savedFrom, nodeBin, jqBin });
   }
-  const toPub = syncProbeAfterManifestEdit({ root: toRoot, monoRoot, home: inferredHome, profile: entry.profile, configDir: resolvedConfigDir, manifestInfo: savedTo, nodeBin, jqBin });
-  if (toPub?.ready && toPub.readyAt && !readU4Bundle(toRoot, toPub.number, entry.profile, claudeId)) {
+  const toPub = syncProbeAfterManifestEdit({ root: realToRoot, monoRoot, home: inferredHome, profile: entry.profile, configDir: resolvedConfigDir, manifestInfo: savedTo, nodeBin, jqBin });
+  if (toPub?.ready && toPub.readyAt && !readU4Bundle(realToRoot, toPub.number, entry.profile, claudeId)) {
     prepareU4Bundle({
-      root: toRoot,
+      root: realToRoot,
       publication: toPub,
       profile: entry.profile,
       claudeId,
-      ruleContents: ruleContents ?? defaultTransitionRuleContents(toPub, entry.profile),
+      ruleContents: ruleContents ?? defaultTransitionRules(toPub, entry.profile),
     });
   }
   return readTestRegistry(monoRoot);
@@ -974,7 +982,7 @@ export function classifySession({
   const journalInfo = journalFile ? inspectJournalIdentity(journalFile, claudeId) : null;
   const resolvedFirstRowMs = firstRowMs !== undefined ? firstRowMs : (journalInfo ? journalInfo.firstRowMs : NaN);
   const boundKnown = Boolean(knownOrchestrator || (validId(claudeId) && workPub?.knownOrchestrators?.includes(claudeId)));
-  const journalReadable = Boolean(journalInfo && journalInfo.status === 'ok');
+  const journalReadable = Boolean(journalInfo && journalInfo.readable);
   let role = journalInfo?.role ?? { inScope: false, kind: 'unknown', source: null };
   // Never override a readable ordinary-chat journal into orchestrator scope;
   // only preserve bound orchestrator scope when the journal is unavailable/unreadable.
@@ -1882,7 +1890,7 @@ export function discoverKnownSessionIds({ profiles = [], monoRoot }) {
           const jf = locateSessionJournal(profile.dir, rec.sessionId, rec.cwd ?? null);
           if (jf) {
             const info = inspectJournalIdentity(jf, rec.sessionId);
-            if (info.role.inScope || (info.status !== 'ok' && priorKnown.has(rec.sessionId))) {
+            if (info.role.inScope || (!info.readable && priorKnown.has(rec.sessionId))) {
               ids.add(rec.sessionId);
             }
           } else if (priorKnown.has(rec.sessionId)) {
