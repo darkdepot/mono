@@ -33,11 +33,11 @@ reviewer stops reporting it on a new head (a checked one also needs the
 checker's verified fix). Fixed PR remarks (bot, CI, owner) go in `prRemarks` as
 open findings; a P0/P1 one needs a fix.
 
-On the strict path after round two (counted across attempts of the issue), open
-non-dangerous findings go to required successor Issues. CI-sourced findings whose
-check is green on the current head are dropped. Open `security`, `data` and
-reproduced P0/P1 `gate-bypass` findings (letting unreviewed/failing code reach
-merge or a worker forge evidence; unverified ones reclassify as ordinary, while
-a confirmed or unchecked reproduced bypass stays strict until fixed) block inside and outside the task. The owner’s PR instructions
-and red checks still hold Ship. Record successors by priority in the certificate
-and report. After merge, the task’s Linear writer files each `must-file` entry.
+On the strict path after round two (across attempts), open non-dangerous findings
+go to required successor Issues; green CI findings drop. Open `security`, `data`
+and reproduced P0/P1 `gate-bypass` findings (unverified ones reclassify as
+ordinary; confirmed or unchecked reproduced bypasses stay strict) block inside
+and outside the task. Owner PR instructions and red checks still hold Ship.
+Record successors by priority in the certificate and report. After merge, the
+task’s Linear writer files `must-file` entries in Triage as at most two Issues
+per PR ([review rounds](orchestration-delivery.md#review-rounds)).
