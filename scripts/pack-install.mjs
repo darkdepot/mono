@@ -549,25 +549,85 @@ async function installMultiPlace(input, overrides = {}) {
       }
       const history = fs.existsSync(installDir) ? fs.readdirSync(installDir).filter(file => /^v.*\.json$/.test(file) && !file.endsWith('.progress.json')).map(file => installRecord(path.join(installDir, file))).sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : [];
       const profiles = claudeProfiles(options.home);
-      const discovered = wb?.dirs ?? [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles];
+      const activeCodex = path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex'));
+      const samePathEntry = (left, right) => {
+        const a = path.resolve(left), b = path.resolve(right);
+        if (a === b) return true;
+        const pa = a.split(path.sep).filter(Boolean), pb = b.split(path.sep).filter(Boolean);
+        if (pa.length !== pb.length) return false;
+        let ca = path.sep, cb = path.sep;
+        for (let i = 0; i < pa.length; i++) {
+          ca = path.join(ca, pa[i]);
+          cb = path.join(cb, pb[i]);
+          if (pa[i] === pb[i]) continue;
+          const sa = fs.lstatSync(ca, { throwIfNoEntry: false });
+          const sb = fs.lstatSync(cb, { throwIfNoEntry: false });
+          if (!sa || !sb || sa.dev !== sb.dev || sa.ino !== sb.ino) return false;
+        }
+        return true;
+      };
+      const retired = history.flatMap(record => optional(path.join(installDir, `${record.tag}.progress.json`), {}).removedPlaces ?? []);
+      const required = wb ? [...wb.dirs, activeCodex] : [];
+      const exclude = options.removePlaces.map(wb ? profilePath : value => path.resolve(value));
+      if (exclude.some(dir => required.some(req => samePathEntry(req, dir)) || wb && samePathEntry(profilePath(activeCodex), dir)))
+        throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
+      const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].map(dir => path.resolve(dir)).filter(dir => !required.some(req => samePathEntry(req, dir))).concat(exclude))];
+      const commonPrefix = (left, right) => {
+        const a = left.split(path.sep), b = right.split(path.sep);
+        let i = 0;
+        while (i < a.length && i < b.length && a[i] === b[i]) i++;
+        return a.slice(0, i).join(path.sep) || path.sep;
+      };
+      const expandOneSymlink = dir => {
+        const parts = dir.split(path.sep).filter(Boolean);
+        let cur = path.sep;
+        for (let i = 0; i < parts.length; i++) {
+          cur = path.join(cur, parts[i]);
+          if (fs.lstatSync(cur, { throwIfNoEntry: false })?.isSymbolicLink()) {
+            const target = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
+            return path.resolve(path.join(target, ...parts.slice(i + 1)));
+          }
+        }
+        return null;
+      };
+      // A candidate is excluded by a retired entry only when resolving the
+      // candidate passes through that excluded path, never the reverse.
+      const excludedBy = (candidate, retiredDir) => {
+        const a = path.resolve(candidate), b = path.resolve(retiredDir);
+        if (samePathEntry(a, b)) return true;
+        if (resolvedLocation(a) !== resolvedLocation(b)) return false;
+        const base = commonPrefix(a, b);
+        const realBase = resolvedLocation(base);
+        const targets = [...new Set([b, path.join(realBase, path.relative(base, b))])];
+        let cur = path.join(realBase, path.relative(base, a));
+        const seen = new Set([cur]);
+        for (let step = 0; step < 40; step++) {
+          if (targets.some(target => samePathEntry(cur, target))) return true;
+          const next = expandOneSymlink(cur);
+          if (!next || seen.has(next)) break;
+          seen.add(next);
+          cur = next;
+        }
+        return targets.some(target => samePathEntry(cur, target));
+      };
+      const isRemoved = dir => removed.some(retiredDir => excludedBy(dir, retiredDir));
+      result.removedPlaces = removed;
+      const discovered = (wb?.dirs ?? [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles])
+        .filter(dir => !isRemoved(dir));
       places = [...new Map(discovered.map(place => [resolvedLocation(path.resolve(place)), { kind: 'claude', place: path.resolve(place) }])).values()];
-      places.push({ kind: 'codex', place: path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex')) });
-      if (places.some(place => resolvedLocation(place.place) === resolvedLocation(places.at(-1).place) && place.kind !== places.at(-1).kind)) throw new Error('Claude and Codex places must be separate directories');
-      const activeCodex = places.at(-1).place;
+      if (!isRemoved(activeCodex)) {
+        places.push({ kind: 'codex', place: activeCodex });
+        if (places.some(place => resolvedLocation(place.place) === resolvedLocation(places.at(-1).place) && place.kind !== places.at(-1).kind)) throw new Error('Claude and Codex places must be separate directories');
+      }
       const remembered = [...history.flatMap(record => record.places), ...(baseline?.places ?? [])];
       for (const prior of remembered) {
+        if (isRemoved(prior.place)) continue;
         const current = places.find(place => resolvedLocation(place.place) === resolvedLocation(prior.place));
         if (current && current.kind !== prior.kind) throw new Error('Claude and Codex places must be separate directories');
         if (current) current.place = prior.place;
         if (!current) places.push({ kind: prior.kind, place: prior.place });
       }
-      const retired = history.flatMap(record => optional(path.join(installDir, `${record.tag}.progress.json`), {}).removedPlaces ?? []);
-      const required = wb ? [...wb.dirs, activeCodex] : [];
-      const exclude = options.removePlaces.map(wb ? profilePath : value => path.resolve(value));
-      if (exclude.some(dir => required.includes(dir))) throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
-      const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].filter(dir => !required.includes(dir)).concat(exclude))];
-      result.removedPlaces = removed;
-      places = places.filter(place => !removed.includes(place.place));
+      places = places.filter(place => !isRemoved(place.place));
       if (wb) {
         const rememberedProfiles = places.filter(p => p.kind === 'claude' && !wb.dirs.includes(p.place));
         if (rememberedProfiles.length) {
@@ -602,7 +662,7 @@ async function installMultiPlace(input, overrides = {}) {
       }
       const additions = baseline ? places.filter(place => !baseline.places.some(prior => prior.place === place.place)) : [];
       if (additions.length && (!['installed', 'rolled-back'].includes(progress.outcome) ||
-          baseline.places.some(prior => !removed.includes(prior.place) && !progress.places?.some(place => place.place === prior.place))))
+          baseline.places.some(prior => !isRemoved(prior.place) && !progress.places?.some(place => place.place === prior.place))))
         throw new Error('finish the incomplete installation before adding places');
       for (const place of places) if (!fs.existsSync(place.place) && remembered.some(prior => prior.place === place.place)) {
         const pendingCreate = baseline?.places.some(prior => prior.place === place.place && prior.existed === false) &&
@@ -610,7 +670,7 @@ async function installMultiPlace(input, overrides = {}) {
           !progress.intents.some(intent => intent.place === place.place && intent.result) && !history.some(record => record.tag !== expected.tag && record.places.some(prior => prior.place === place.place));
         if (!pendingCreate) throw new Error(`remembered place disappeared: ${place.place}; requires --remove-place`);
       }
-      const localCopies = () => pluginCopies([...profiles.filter(dir => !removed.includes(dir)), ...places.filter(place => place.kind === 'claude').map(place => place.place)],
+      const localCopies = () => pluginCopies([...profiles.filter(dir => !isRemoved(dir)), ...places.filter(place => place.kind === 'claude').map(place => place.place)],
         places.filter(place => place.kind === 'codex'), options.env);
       result.localCopies = localCopies();
       const before = places.map(place => ({ ...place, entries: installedEntries(place, options.env, options.wave) }));
