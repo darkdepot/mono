@@ -664,13 +664,32 @@ test('MONO-717: abandoned mono-bench-* roots do not block quiescence and are cle
   assert.deepEqual(signalled, [], 'unrelated process from forged watcher.json must never be signalled');
 
   // 4. Round-1 regressions (all 5 blockers):
-  // (a) Corrupt control.json with empty workers.json fails closed (never deleted).
+  // (a) Corrupt/missing control.json, missing workers.json, or non-boolean halt fail closed (never deleted).
   const corruptControl = path.join(probe, 'mono-bench-corrupt-control');
   atomicJson(path.join(corruptControl, 'workers.json'), {});
   fs.writeFileSync(path.join(corruptControl, 'control.json'), '{broken');
   assert.equal(inspectBenchRoot(corruptControl, { processes: () => [] }).active, true);
   assert.equal((await cleanupAbandonedBenchRoot(corruptControl, { processes: () => [] })).cleaned, false);
   assert.equal(fs.existsSync(corruptControl), true);
+
+  const missingControl = path.join(probe, 'mono-bench-missing-control');
+  atomicJson(path.join(missingControl, 'workers.json'), {});
+  assert.equal(inspectBenchRoot(missingControl, { processes: () => [] }).active, true);
+  assert.equal((await cleanupAbandonedBenchRoot(missingControl, { processes: () => [] })).cleaned, false);
+  assert.equal(fs.existsSync(missingControl), true);
+
+  const badHalt = path.join(probe, 'mono-bench-bad-halt');
+  atomicJson(path.join(badHalt, 'workers.json'), {});
+  atomicJson(path.join(badHalt, 'control.json'), { state: 'active', halt: 'yes' });
+  assert.equal(inspectBenchRoot(badHalt, { processes: () => [] }).active, true);
+  assert.equal((await cleanupAbandonedBenchRoot(badHalt, { processes: () => [] })).cleaned, false);
+  assert.equal(fs.existsSync(badHalt), true);
+
+  const missingWorkers = path.join(probe, 'mono-bench-missing-workers');
+  atomicJson(path.join(missingWorkers, 'control.json'), { state: 'active', halt: false });
+  assert.equal(inspectBenchRoot(missingWorkers, { processes: () => [] }).active, true);
+  assert.equal((await cleanupAbandonedBenchRoot(missingWorkers, { processes: () => [] })).cleaned, false);
+  assert.equal(fs.existsSync(missingWorkers), true);
 
   // (b) A runner passing --watcher /pack/scripts/watch-workers.mjs is NOT misidentified as a watcher (never killed/deleted).
   const spoofBench = path.join(probe, 'mono-bench-runner-arg');
@@ -753,6 +772,31 @@ test('MONO-717: abandoned mono-bench-* roots do not block quiescence and are cle
   await watcherEnded;
   assert.equal(realClean.cleaned, true, JSON.stringify(realClean));
   assert.equal(fs.existsSync(realBench), false);
+
+  // (f) Round-2 regression: a late watcher appearing on finalCheck is never left behind after directory deletion.
+  const lateWatcherBench = path.join(probe, 'mono-bench-late-watcher');
+  atomicJson(path.join(lateWatcherBench, 'control.json'), { state: 'active', halt: false });
+  atomicJson(path.join(lateWatcherBench, 'workers.json'), {});
+  let lateCalls = 0;
+  const lateClean = await cleanupAbandonedBenchRoot(lateWatcherBench, {
+    processes: () => {
+      lateCalls += 1;
+      // First two checks (initial + lockedCheck) see 0 watchers; finalCheck right before delete sees a newly spawned watcher!
+      if (lateCalls >= 3) {
+        return [{
+          pid: 9992, ppid: 1, group: 9992, state: 'S', procStart: 'late-w',
+          argv: [process.execPath, '/pack/scripts/watch-workers.mjs', '--root', lateWatcherBench],
+          command: `${process.execPath} /pack/scripts/watch-workers.mjs --root ${lateWatcherBench}`,
+        }];
+      }
+      return [];
+    },
+    kill: () => {},
+  });
+  assert.equal(lateClean.cleaned, false, 'must not delete bench directory when a watcher appears on finalCheck');
+  assert.equal(lateClean.active, true);
+  assert.match(lateClean.reason, /watcher restarted/);
+  assert.equal(fs.existsSync(lateWatcherBench), true);
 });
 
 test('a disappeared remembered place stops until explicitly removed, retaining the first record', async t => {

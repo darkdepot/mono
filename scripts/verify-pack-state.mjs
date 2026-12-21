@@ -205,37 +205,34 @@ export function inspectBenchRoot(benchDir, { processes = processTable, readArgv 
 
   const controlFile = path.join(resolved, "control.json");
   const controlStat = fs.lstatSync(controlFile, { throwIfNoEntry: false });
-  if (controlStat) {
-    if (controlStat.isSymbolicLink() || !controlStat.isFile()) {
-      return { active: true, reason: "invalid control.json", watchers: [] };
-    }
-    let control;
-    try { control = JSON.parse(fs.readFileSync(controlFile, "utf8")); }
-    catch { return { active: true, reason: "unreadable control.json", watchers: [] }; }
-    if (!control || typeof control !== "object" || Array.isArray(control) || !CONTROL_STATES.has(control.state)) {
-      return { active: true, reason: "invalid control.json", watchers: [] };
-    }
+  if (!controlStat || controlStat.isSymbolicLink() || !controlStat.isFile()) {
+    return { active: true, reason: controlStat ? "invalid control.json" : "missing control.json", watchers: [] };
+  }
+  let control;
+  try { control = JSON.parse(fs.readFileSync(controlFile, "utf8")); }
+  catch { return { active: true, reason: "unreadable control.json", watchers: [] }; }
+  if (!control || typeof control !== "object" || Array.isArray(control) || !CONTROL_STATES.has(control.state) ||
+      (control.halt !== undefined && typeof control.halt !== "boolean")) {
+    return { active: true, reason: "invalid control.json", watchers: [] };
   }
 
   const workersFile = path.join(resolved, "workers.json");
   const workersStat = fs.lstatSync(workersFile, { throwIfNoEntry: false });
-  if (workersStat) {
-    if (workersStat.isSymbolicLink() || !workersStat.isFile()) {
-      return { active: true, reason: "invalid workers.json", watchers: [] };
+  if (!workersStat || workersStat.isSymbolicLink() || !workersStat.isFile()) {
+    return { active: true, reason: workersStat ? "invalid workers.json" : "missing workers.json", watchers: [] };
+  }
+  let workers;
+  try { workers = JSON.parse(fs.readFileSync(workersFile, "utf8")); }
+  catch { return { active: true, reason: "unreadable workers.json", watchers: [] }; }
+  if (!workers || typeof workers !== "object" || Array.isArray(workers)) {
+    return { active: true, reason: "invalid workers.json", watchers: [] };
+  }
+  for (const [key, entry] of Object.entries(workers)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return { active: true, reason: `invalid worker entry ${key}`, watchers: [] };
     }
-    let workers;
-    try { workers = JSON.parse(fs.readFileSync(workersFile, "utf8")); }
-    catch { return { active: true, reason: "unreadable workers.json", watchers: [] }; }
-    if (!workers || typeof workers !== "object" || Array.isArray(workers)) {
-      return { active: true, reason: "invalid workers.json", watchers: [] };
-    }
-    for (const [key, entry] of Object.entries(workers)) {
-      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-        return { active: true, reason: `invalid worker entry ${key}`, watchers: [] };
-      }
-      if (typeof entry.worktree === "string" && path.isAbsolute(entry.worktree)) worktrees.push(path.resolve(entry.worktree));
-      if (identityLive(entry, rows)) return { active: true, reason: `live worker ${key}`, watchers: [] };
-    }
+    if (typeof entry.worktree === "string" && path.isAbsolute(entry.worktree)) worktrees.push(path.resolve(entry.worktree));
+    if (identityLive(entry, rows)) return { active: true, reason: `live worker ${key}`, watchers: [] };
   }
 
   for (const name of ["dispatch.lock", "launch.lock", "deploy.lock"]) {
@@ -391,37 +388,46 @@ export async function cleanupAbandonedBenchRoot(benchDir, {
       };
 
       const stoppedWatchers = [];
-      for (const watcher of lockedCheck.watchers) {
-        for (const sig of ["SIGTERM", "SIGKILL"]) {
-          const state = watcherState(watcher);
-          if (state === "dead") break;
-          if (state !== "alive") {
-            return { cleaned: false, active: true, reason: `watcher ${watcher.pid} identity unavailable`, stoppedWatchers };
-          }
-          try { kill(watcher.pid, sig); }
-          catch (error) {
-            if (error.code === "ESRCH") break;
-            return { cleaned: false, active: true, reason: `cannot stop watcher ${watcher.pid}: ${error.message}`, stoppedWatchers };
-          }
-          const deadline = Date.now() + (sig === "SIGTERM" ? stopTimeoutMs : 2_000);
-          while (Date.now() < deadline) {
-            const after = watcherState(watcher);
-            if (after === "dead") break;
-            if (after === "unknown") {
-              return { cleaned: false, active: true, reason: `watcher ${watcher.pid} identity unavailable after ${sig}`, stoppedWatchers };
+      let check = lockedCheck;
+      for (let pass = 0; pass < 3 && check.watchers.length > 0; pass++) {
+        for (const watcher of check.watchers) {
+          for (const sig of ["SIGTERM", "SIGKILL"]) {
+            const state = watcherState(watcher);
+            if (state === "dead") break;
+            if (state !== "alive") {
+              return { cleaned: false, active: true, reason: `watcher ${watcher.pid} identity unavailable`, stoppedWatchers };
             }
-            await sleep(50);
+            try { kill(watcher.pid, sig); }
+            catch (error) {
+              if (error.code === "ESRCH") break;
+              return { cleaned: false, active: true, reason: `cannot stop watcher ${watcher.pid}: ${error.message}`, stoppedWatchers };
+            }
+            const deadline = Date.now() + (sig === "SIGTERM" ? stopTimeoutMs : 2_000);
+            while (Date.now() < deadline) {
+              const after = watcherState(watcher);
+              if (after === "dead") break;
+              if (after === "unknown") {
+                return { cleaned: false, active: true, reason: `watcher ${watcher.pid} identity unavailable after ${sig}`, stoppedWatchers };
+              }
+              await sleep(50);
+            }
           }
+          if (watcherState(watcher) !== "dead") {
+            return { cleaned: false, active: true, reason: `bench watcher ${watcher.pid} did not stop`, stoppedWatchers };
+          }
+          stoppedWatchers.push(watcher.pid);
         }
-        if (watcherState(watcher) !== "dead") {
-          return { cleaned: false, active: true, reason: `bench watcher ${watcher.pid} did not stop`, stoppedWatchers };
-        }
-        stoppedWatchers.push(watcher.pid);
+        check = inspectBenchRoot(resolved, { processes, readArgv, ignoreLocks });
+        if (check.active) return { cleaned: false, active: true, reason: check.reason, stoppedWatchers };
+        if (check.reason === "absent") return { cleaned: false, active: false, reason: "absent", stoppedWatchers };
       }
 
-      // Final re-check under both locks right before atomic rename + delete.
+      // Final re-check under both locks right before atomic rename + delete: both active processes and watchers must be empty.
       const finalCheck = inspectBenchRoot(resolved, { processes, readArgv, ignoreLocks });
       if (finalCheck.active) return { cleaned: false, active: true, reason: finalCheck.reason, stoppedWatchers };
+      if (finalCheck.watchers.length > 0) {
+        return { cleaned: false, active: true, reason: `bench watcher restarted during cleanup (${finalCheck.watchers.map(w => w.pid).join(", ")})`, stoppedWatchers };
+      }
       const staging = path.join(path.dirname(resolved), `.${path.basename(resolved)}.removing-${process.pid}-${crypto.randomUUID().slice(0, 8)}`);
       fs.renameSync(resolved, staging);
       fs.rmSync(staging, { recursive: true, force: true });
