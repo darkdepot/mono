@@ -32,6 +32,18 @@ import {
   verifyJq,
   writeProbeManifest,
 } from './workbench-publication.mjs';
+import {
+  canRemoveControlledFaultEntry,
+  createReadOnlyBaselineCopy,
+  ensureProbeBoundaryEntryRestored,
+  isolateProbeSessionsInRegistry,
+  probeBaselinePath,
+  publishRollbackPublication,
+  readControlledFault,
+  recordControlledFault,
+  recordControlledFaultProvenRead,
+  unlockDirTree,
+} from './workbench-operation.mjs';
 
 export function prepareLabeledProbe({
   home = defaultHome,
@@ -179,6 +191,7 @@ export function cleanupLabeledProbe({
   label,
   extraProfiles = [],
   keepRoot = false,
+  forceTerminate = false,
   env = process.env,
 }) {
   if (!validProbeLabel(label)) throw new Error('Неверная метка корня проб: ' + label);
@@ -187,6 +200,26 @@ export function cleanupLabeledProbe({
   const tag = 'probe:' + label;
   const listed = configuredProfiles(path.join(workRoot, PROFILES_FILE));
   const profiles = discoverProfiles(realHome, [...listed, ...extraProfiles, ...(env.CLAUDE_CONFIG_DIR ? [env.CLAUDE_CONFIG_DIR] : [])]);
+
+  // U9 controlled-fault protection: do NOT remove the temporary U3 entry until proven reading
+  // after controlled rollback unless explicitly terminating the probe (forceTerminate: true).
+  const activeFault = readControlledFault(root);
+  const manifestInfo = fs.lstatSync(path.join(root, 'workbench/manifest.json'), { throwIfNoEntry: false })
+    ? (() => { try { return readProbeManifest(root, { expectedLabel: label }); } catch { return null; } })()
+    : null;
+  const addressedIds = (manifestInfo?.manifest?.sessions ?? []).map(s => s.claudeId);
+  if (activeFault && !forceTerminate && !canRemoveControlledFaultEntry(root, addressedIds)) {
+    return {
+      label,
+      root,
+      removedFrom: [],
+      deliveryBanStatus: [],
+      keptRoot: true,
+      keptForControlledFault: true,
+      pendingProvenReads: addressedIds.filter(id => !(activeFault.provenReads ?? []).includes(id)),
+    };
+  }
+
   const removedFrom = [];
   const deliveryBanStatus = [];
   for (const prof of profiles) {
@@ -205,12 +238,230 @@ export function cleanupLabeledProbe({
       if (fs.lstatSync(path.join(root, 'workbench/probe.json'), { throwIfNoEntry: false })) {
         publishProbe(location, null, null, { label });
       }
+      const baselineDir = path.join(root, 'baseline');
+      if (fs.lstatSync(baselineDir, { throwIfNoEntry: false })) {
+        unlockDirTree(baselineDir);
+        fs.rmSync(baselineDir, { recursive: true, force: true });
+      }
     } finally {
       fs.closeSync(fd);
     }
   }
-  return { label, root, removedFrom, deliveryBanStatus, keptRoot: keepRoot };
+  return { label, root, removedFrom, deliveryBanStatus, keptRoot: keepRoot, keptForControlledFault: false };
 }
+
+// Prepare a read-only baseline copy of the installed work pack inside a labeled probe root
+// so U6 probe-root rollbacks always return ONLY this probe root to its baseline publication.
+export function prepareProbeBaseline({
+  home = defaultHome,
+  workRoot = monoStateRoot(home),
+  registry,
+  label,
+  manifest,
+  baselinePackRoot,
+  extraProfiles = [],
+  jqBin = JQ_DEFAULT_BIN,
+  nodeBin = process.execPath,
+  env = process.env,
+}) {
+  if (!validProbeLabel(label)) throw new Error('Неверная метка корня проб: ' + label);
+  const realHome = fs.realpathSync(path.resolve(home));
+  const root = probeRootFor(realHome, label);
+  durableDirectory(root);
+  const baselineDir = createReadOnlyBaselineCopy(root, baselinePackRoot);
+  const prepared = prepareLabeledProbe({
+    home: realHome,
+    workRoot,
+    registry,
+    label,
+    manifest,
+    extraProfiles,
+    packRoot: baselineDir,
+    markReady: true,
+    jqBin,
+    nodeBin,
+    env,
+  });
+  const baselineMeta = {
+    schema: 1,
+    label,
+    baselinePackRoot: baselineDir,
+    sourcePackRoot: fs.realpathSync(path.resolve(baselinePackRoot)),
+    publicationNumber: prepared.publication.number,
+    version: prepared.publication.version,
+    readyAt: prepared.publication.readyAt,
+    readyFile: prepared.readyFile,
+    createdAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(probeBaselinePath(root), JSON.stringify(baselineMeta, null, 2) + '\n', { mode: 0o600 });
+  return { ...prepared, baseline: baselineMeta };
+}
+
+// U6 probe-root rollback: rolls back ONLY this probe root to its read-only baseline
+// under a NEW publication number N+1 (preserving testIds and invalidating prior adoptions).
+// Never touches work ready.json, work publication, work U3 entry, foreign settings, or test registry.
+// Under a recorded U9 controlled fault, restores the probe's temporary U3 entry before switching
+// back and keeps addressed sessions un-isolated so they adopt N+1 or continue via adapter.
+export function rollbackProbeToBaseline({
+  home = defaultHome,
+  workRoot = monoStateRoot(home),
+  registry,
+  label,
+  reason = 'сбой кандидата в корне проб',
+  extraProfiles = [],
+  sourceScriptsDir = import.meta.dirname,
+  jqBin = JQ_DEFAULT_BIN,
+  nodeBin = process.execPath,
+  env = process.env,
+}) {
+  if (!validProbeLabel(label)) throw new Error('Неверная метка корня проб: ' + label);
+  const realHome = fs.realpathSync(path.resolve(home));
+  const root = probeRootFor(realHome, label);
+  const baseFile = probeBaselinePath(root);
+  if (!fs.lstatSync(baseFile, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error('отсутствует базовая публикация корня проб: ' + label);
+  }
+  const baseline = JSON.parse(fs.readFileSync(baseFile, 'utf8'));
+  const savedManifest = readProbeManifest(root, { expectedLabel: label });
+  if (!savedManifest) throw new Error('отсутствует манифест корня проб: ' + label);
+
+  const listed = configuredProfiles(path.join(workRoot, PROFILES_FILE));
+  const discovered = discoverProfiles(realHome, [...listed, ...extraProfiles, ...(env.CLAUDE_CONFIG_DIR ? [env.CLAUDE_CONFIG_DIR] : [])]);
+  const profiles = discovered.filter(p => savedManifest.manifest.profiles.includes(p.name));
+
+  // If a controlled U9 fault removed or damaged the probe's temporary U3 entry, restore it BEFORE switching back.
+  ensureProbeBoundaryEntryRestored({
+    probeRoot: root,
+    workRoot,
+    label,
+    profiles,
+    manifest: savedManifest.manifest,
+    sourceScriptsDir,
+    nodeBin,
+    jqBin,
+  });
+
+  const priorPub = readPublication(root, { home: realHome, mode: 'probe', allowLegacyPub0: false });
+  const baselinePackRoot = baseline.baselinePackRoot;
+  const allowedOwners = profiles.map(p => p.dir);
+  const products = registrations(registry, 'probe').map(binding => ({ binding, profiles: {} }));
+  const bundles = [], connectors = {}, packRoots = {}, profileDirs = {};
+  for (const profile of profiles) {
+    const { name, dir } = profile;
+    pinAgents(profile, { home: realHome, allowedOwners });
+    connectors[name] = detectConnectors(realHome, dir);
+    packRoots[name] = baselinePackRoot;
+    if (profileName(realHome, dir) === null) profileDirs[name] = dir;
+  }
+  for (const entry of products) {
+    const { binding } = entry;
+    for (const pinned of profiles) {
+      const { name: profile, dir, agents } = pinned;
+      const bundle = buildWorkbenchRoles({
+        productRoot: binding.productRoot,
+        binding,
+        profile,
+        mode: 'probe',
+        hookRoot: path.join(root, 'hooks'),
+        connectors: connectors[profile],
+      });
+      bundles.push({ bundle, configDir: dir, cwd: binding.productRoot, agents, pinned, home: realHome, allowedOwners });
+      entry.profiles[profile] = bundle.fingerprint;
+    }
+  }
+  const hasCustomDirs = Object.keys(profileDirs).length > 0;
+  const target = {
+    mode: 'probe',
+    label,
+    products,
+    packRoot: baselinePackRoot,
+    packRoots,
+    ...(hasCustomDirs ? { profileDirs } : {}),
+    connectors,
+    version: bundles[0].bundle.version,
+  };
+  const location = { home: realHome, root, file: path.join(root, 'workbench/ready.json') };
+  const fd = fs.openSync(root, 'r');
+  try {
+    if (!tryDescriptorLock(fd, { exclusive: true })) throw new Error('Проба уже обновляется');
+    // Publish bundles & switch probe ready.json back to baseline pack.
+    publishProbe(location, bundles, target, {
+      label,
+      monoRoot: workRoot,
+      knownOrchestrators: savedManifest.manifest.sessions.map(s => s.claudeId),
+    });
+    const readyBytes = fs.readFileSync(location.file, 'utf8');
+    const rb = publishRollbackPublication({
+      root,
+      home: realHome,
+      mode: 'probe',
+      probeLabel: label,
+      ready: target,
+      readyBytes,
+      manifestSha256: savedManifest.sha256,
+      monoRoot: workRoot,
+      previousPublication: priorPub,
+      forcedNumber: (priorPub?.number ?? 0) + 1,
+      knownOrchestrators: savedManifest.manifest.sessions.map(s => s.claudeId),
+      rollbackOf: priorPub?.number ?? null,
+      readyAt: new Date().toISOString(),
+      sessionIds: savedManifest.manifest.sessions.map(s => s.claudeId),
+    });
+    return {
+      root,
+      label,
+      reason,
+      baselineReadyAt: baseline.readyAt,
+      controlledFault: readControlledFault(root),
+      publication: rb.publication,
+      u4Bundles: rb.u4Bundles,
+      isolatedSessions: [],
+      workTouched: false,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// Terminate a probe (orchestrator stop, observer death, unrecorded failure, or unproven read):
+// isolates addressed sessions in test-registry.json and removes ONLY this probe's settings entries.
+// Keeps test-registry.json, work root, foreign settings and U12 delivery bans intact.
+export function terminateLabeledProbe({
+  home = defaultHome,
+  workRoot = monoStateRoot(home),
+  label,
+  reason = 'проба прекращена',
+  extraProfiles = [],
+  keepRoot = true,
+  env = process.env,
+}) {
+  if (!validProbeLabel(label)) throw new Error('Неверная метка корня проб: ' + label);
+  const realHome = fs.realpathSync(path.resolve(home));
+  const root = probeRootFor(realHome, label);
+  const saved = fs.lstatSync(path.join(root, 'workbench/manifest.json'), { throwIfNoEntry: false })
+    ? (() => { try { return readProbeManifest(root, { expectedLabel: label }); } catch { return null; } })()
+    : null;
+  const addressedIds = (saved?.manifest?.sessions ?? []).map(s => s.claudeId);
+  const isolation = isolateProbeSessionsInRegistry(workRoot, addressedIds, reason);
+  const cleaned = cleanupLabeledProbe({
+    home: realHome,
+    workRoot,
+    label,
+    extraProfiles,
+    keepRoot,
+    forceTerminate: true,
+    env,
+  });
+  return {
+    terminated: true,
+    label,
+    reason,
+    isolated: isolation.isolated,
+    ...cleaned,
+  };
+}
+
+export { recordControlledFault, recordControlledFaultProvenRead };
 
 // U25 candidate-2 cleanup: allowed ONLY after ALL acceptance sessions have handedOver === true
 // and none are pending/isolated/dropped. Never wakes any chat; never removes U12 delivery ban

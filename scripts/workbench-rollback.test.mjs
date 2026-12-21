@@ -1,0 +1,1025 @@
+import './test-fixtures/decision-home.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { installPack, startDetachedInstall } from './pack-install.mjs';
+import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
+import {
+  JQ_DEFAULT_BIN,
+  U3_REFUSAL_GUIDANCE,
+  atomicJson,
+  buildU3HookEntry,
+  classifySession,
+  hasValidAdoption,
+  installBoundaryScript,
+  isTaggedU3Entry,
+  isU12DeliveryBanEntry,
+  manifestPath,
+  operationPath,
+  probeRootFor,
+  publicationPath,
+  readProbeManifest,
+  readPublication,
+  readTestRegistry,
+  readU4Bundle,
+  recordAdoption,
+  reserveTestSession,
+  resolveSessionPublication,
+  retireTestSession,
+  testRegistryPath,
+  upsertSettingsHook,
+} from './workbench-publication.mjs';
+import {
+  ADAPTER_RELATIVE_FILES,
+  checkOperationEntryBan,
+  closeOperation,
+  computeAdapterHashes,
+  createOperation,
+  evaluateActiveWindow,
+  evaluateAdapterRecovery,
+  executeThroughAdapter,
+  inspectSessionTurnBoundary,
+  markOperationCollected,
+  pub0ReservePath,
+  publishRollbackPublication,
+  readOperation,
+  recordRollbackIntent,
+  resolveCrashRecoveryAction,
+  restorePub0Pointer,
+  selectTransitioningSessions,
+  swapReadyForwardFromPub0,
+  unlockDirTree,
+  updateOperation,
+  verifyAdapterIntegrity,
+  verifyHelperReceiptOnce,
+  verifyPostSwitchSelection,
+  waitForOperationBoundary,
+} from './workbench-operation.mjs';
+import { evaluateBoundary } from './workbench-boundary.mjs';
+import {
+  cleanupLabeledProbe,
+  prepareLabeledProbe,
+  prepareProbeBaseline,
+  recordControlledFault,
+  recordControlledFaultProvenRead,
+  rollbackProbeToBaseline,
+  terminateLabeledProbe,
+} from './workbench-probe.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const BOOT_A = '11111111-2222-3333-4444-555555555555';
+const BOOT_B = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+const FREQ = 1_000_000n; // 1 tick = 1 usec for clean test math
+
+function makeClock(sec, bootUuid = BOOT_A) {
+  return { ticks: (BigInt(sec) * FREQ).toString(), freq: FREQ.toString(), bootUuid };
+}
+
+function shaFile(file) {
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+function writeSessionFile(configDir, pid, record) {
+  const file = path.join(configDir, 'sessions', `${pid}.json`);
+  atomicJson(file, record);
+  return file;
+}
+
+function projectKey(cwd) {
+  return path.resolve(cwd).replace(/[^a-zA-Z0-9-]/gu, '-');
+}
+
+function writeJournal(configDir, cwd, claudeId, rows) {
+  const dir = path.join(configDir, 'projects', projectKey(cwd));
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${claudeId}.jsonl`);
+  fs.writeFileSync(file, rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+  return file;
+}
+
+function appendJournal(file, rows) {
+  fs.appendFileSync(file, rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+}
+
+function makeFakeEnv(t, prefix = 'mono-t4-') {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  t.after(() => {
+    const probes = path.join(tmp, 'home/.mono-agent-workflow/workbench-probes');
+    if (fs.existsSync(probes)) unlockDirTree(probes);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const home = path.join(tmp, 'home');
+  const repo = path.join(tmp, 'repo');
+  const bin = path.join(tmp, 'bin');
+  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const product = path.join(home, 'Mono');
+  const claude = path.join(home, '.claude');
+  const depot = path.join(home, '.claude-depot');
+  const codex = path.join(home, '.codex');
+  for (const d of [home, repo, bin, root, path.join(product, '.agents'), claude, depot, codex]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+  const env = {
+    ...cleanEnv,
+    ...fixtureGitEnv,
+    HOME: home,
+    CLAUDE_CONFIG_DIR: '',
+    CODEX_HOME: codex,
+    PATH: [bin, process.env.PATH].join(path.delimiter),
+    PACK_E2E: tmp,
+    GIT_AUTHOR_NAME: 'Fixture',
+    GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'Fixture',
+    GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+  };
+  const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '-q');
+  for (const name of ['templates', 'agents']) {
+    fs.cpSync(path.join(REPO_ROOT, name), path.join(repo, name), { recursive: true });
+  }
+  fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+  fs.cpSync(path.join(REPO_ROOT, 'scripts'), path.join(repo, 'scripts'), {
+    recursive: true,
+    verbatimSymlinks: true,
+    filter: src => !src.split(path.sep).some(p => ['fixtures', 'test-fixtures'].includes(p)) && !src.endsWith('.test.mjs'),
+  });
+  fs.mkdirSync(path.join(repo, 'references'), { recursive: true });
+  fs.copyFileSync(path.join(REPO_ROOT, 'references/qa-recipes.md'), path.join(repo, 'references/qa-recipes.md'));
+  fs.mkdirSync(path.join(repo, 'skills/ship'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'skills/ship/SKILL.md'), '# Ship\n');
+
+  const releases = {};
+  for (const version of ['1.1.0', '1.2.0', '1.3.0']) {
+    fs.writeFileSync(path.join(repo, 'VERSION'), `${version}\n`);
+    git('add', '.');
+    git('commit', '-qm', version);
+    git('tag', `v${version}`);
+    const folder = path.join(tmp, 'rel-' + version);
+    fs.mkdirSync(folder);
+    execFileSync('tar', ['-xf', '-', '-C', folder], {
+      input: execFileSync('git', ['archive', `v${version}`], { cwd: repo, env, maxBuffer: 32 * 1024 * 1024 }),
+    });
+    releases[`v${version}`] = { folder, version, sha: git('rev-parse', 'HEAD') };
+  }
+  atomicJson(path.join(tmp, 'releases.json'), releases);
+  atomicJson(path.join(tmp, 'fault.json'), {});
+  atomicJson(path.join(root, 'control.json'), { state: 'idle' });
+  atomicJson(path.join(root, 'workers.json'), {});
+  const config = path.join(product, '.agents/mono-workflow.config.json');
+  atomicJson(config, { projectName: 'Mono Agent Workflow', linearTeam: 'Mono', qa: { beforeMerge: false } });
+  atomicJson(registryPath(root), [fixtureProduct(product, 'mono-agent-workflow', 0, 'Mono')]);
+
+  const fakeCli = `#!${process.execPath}
+const fs=require('fs'),path=require('path');
+const tmp=process.env.PACK_E2E,args=process.argv.slice(2),tool=path.basename(process.argv[1]);
+const read=p=>JSON.parse(fs.readFileSync(p,'utf8')),write=(p,v)=>{fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,JSON.stringify(v))};
+const profile=tool==='claude'?process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude'):process.env.CODEX_HOME;
+const releases=read(path.join(tmp,'releases.json')),fault=read(path.join(tmp,'fault.json'));
+const installed=()=>{if(tool==='claude')return read(path.join(profile,'plugins/installed_plugins.json')).plugins['mono@mono-marketplace'][0].installPath; const v=/ref = "([^"]+)"/.exec(fs.readFileSync(path.join(profile,'config.toml'),'utf8'))[1];return path.join(profile,'plugins/cache/mono-marketplace/mono',releases[v].version)};
+if(args[0]==='-p'&&tool==='claude'){console.log(JSON.stringify({type:'system',subtype:'init',plugins:[{name:'mono',path:installed(),source:'mono@mono-marketplace'}],skills:['mono:ship']}));console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,result:'OK'}));process.exit(0)}
+if(args[0]==='exec'){console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({skill:'mono:ship',path:path.join(installed(),'skills/ship/SKILL.md')})}}));process.exit(0)}
+if(tool==='claude'){
+ if(args[1]==='marketplace'&&args[2]==='add'){const sf=path.join(profile,'settings.json'),prev=fs.existsSync(sf)?read(sf):{};write(sf,{...prev,extraKnownMarketplaces:{...prev.extraKnownMarketplaces,'mono-marketplace':{source:{source:'github',repo:'darkdepot/mono'}}}});write(path.join(profile,'plugins/known_marketplaces.json'),{'mono-marketplace':{source:{source:'github',repo:'darkdepot/mono'}}});process.exit(0)}
+ if(args[1]==='list'){console.log('{}');process.exit(0)}
+ if(args[1]==='marketplace'){process.exit(0)}
+ const a=read(path.join(profile,'settings.json')).extraKnownMarketplaces['mono-marketplace'].source.ref;
+ if(fault.failRef===a && (!fault.failProfile || profile.endsWith(fault.failProfile)))process.exit(17);
+ const r=releases[a],dest=path.join(profile,'plugins/cache/mono-marketplace/mono',r.version);
+ fs.rmSync(dest,{recursive:true,force:true});fs.mkdirSync(path.dirname(dest),{recursive:true});fs.cpSync(r.folder,dest,{recursive:true,verbatimSymlinks:true});
+ const old=fs.existsSync(path.join(profile,'plugins/installed_plugins.json'))?read(path.join(profile,'plugins/installed_plugins.json')).plugins:{};
+ write(path.join(profile,'plugins/installed_plugins.json'),{version:2,plugins:{...old,'mono@mono-marketplace':[{scope:'user',installPath:dest,version:r.version,gitCommitSha:r.sha}]}});
+ process.exit(0);
+}
+if(args[1]==='marketplace'){if(args[2]==='remove'){if(fs.existsSync(path.join(profile,'config.toml')))fs.unlinkSync(path.join(profile,'config.toml'));process.exit(0)}const ref=args[args.indexOf('--ref')+1];fs.mkdirSync(profile,{recursive:true});fs.writeFileSync(path.join(profile,'config.toml'),'[marketplaces.mono-marketplace]\\nsource_type = "git"\\nsource = "https://github.com/darkdepot/mono.git"\\nref = "'+ref+'"\\n');process.exit(0)}
+if(args[1]==='list'){let list=[];if(fs.existsSync(path.join(profile,'config.toml'))){const f=installed();if(fs.existsSync(f))list=[{pluginId:'mono@mono-marketplace',enabled:true,version:fs.readFileSync(path.join(f,'VERSION'),'utf8').trim(),source:{source:'local',path:f}}]}console.log(JSON.stringify({installed:list}));process.exit(0)}
+const folder=installed(),v=path.basename(folder),r=releases['v'+v];
+fs.rmSync(path.join(profile,'plugins/cache/mono-marketplace/mono'),{recursive:true,force:true});fs.mkdirSync(path.dirname(folder),{recursive:true});fs.cpSync(r.folder,folder,{recursive:true,verbatimSymlinks:true});
+write(path.join(folder,'.codex-marketplace-install.json'),{revision:r.sha,ref_name:'v'+v});
+console.log(JSON.stringify({plugin:{installPath:folder}}));
+`;
+  for (const name of ['claude', 'codex']) {
+    fs.writeFileSync(path.join(bin, name), fakeCli);
+    fs.chmodSync(path.join(bin, name), 0o755);
+  }
+  for (const dir of [claude, depot]) {
+    atomicJson(path.join(dir, 'settings.json'), { customForeignKey: 'keep-me' });
+    atomicJson(path.join(dir, 'plugins/installed_plugins.json'), { version: 2, plugins: {} });
+  }
+  const runInstall = (tag, extra = {}) => installPack(
+    { root, repo, tag, config, home, env, profiles: [depot], checkLiveClaudeAlive: false, ...extra },
+    { processes: () => [], cwdOf: () => product, restartWatcher: async () => {} },
+  );
+  return { tmp, home, repo, bin, root, product, config, claude, depot, codex, env, releases, runInstall };
+}
+
+test('T4.1: Single machine operation record (linkSync), concurrent refusal in every phase, dead recovery, detached CLI, and crash-recovery decision table', t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-t4-op-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const root = path.join(tmp, 'mono-root');
+  fs.mkdirSync(root, { recursive: true });
+
+  // 1. Atomic creation via linkSync and single-writer ID verification.
+  const first = createOperation(root, {
+    id: 'op-live-1',
+    tag: 'v1.2.0',
+    version: '1.2.0',
+    sha: 'a'.repeat(40),
+    profiles: ['claude', 'claude-depot'],
+    installer: { pid: process.pid, procStart: 'now', processGroup: process.pid },
+    bootUuid: BOOT_A,
+    isPidAlive: () => true,
+  });
+  assert.equal(first.created, true);
+  assert.equal(first.operation.phase, 'waiting');
+  assert.equal(first.operation.holdU3, false);
+  assert.equal(first.operation.locksTaken, false);
+  assert.throws(() => updateOperation(root, 'op-wrong-id', op => { op.phase = 'locks'; }), /не совпадает номер операции/);
+
+  // 2. Concurrent second launch fails with open operation ID in EVERY active phase without changing disk.
+  for (const phase of ['waiting', 'locks', 'replace', 'pointer', 'rollback', 'collecting']) {
+    updateOperation(root, 'op-live-1', op => { op.phase = phase; });
+    const beforeBytes = fs.readFileSync(operationPath(root), 'utf8');
+    assert.throws(
+      () => createOperation(root, {
+        id: 'op-second',
+        tag: 'v1.3.0',
+        version: '1.3.0',
+        sha: 'b'.repeat(40),
+        isPidAlive: () => true,
+      }),
+      err => err.code === 'EOPOPEN' && err.operationId === 'op-live-1' && err.message.includes('op-live-1'),
+      `concurrent launch must fail in phase ${phase}`,
+    );
+    assert.equal(fs.readFileSync(operationPath(root), 'utf8'), beforeBytes, `operation.json must stay untouched in phase ${phase}`);
+  }
+
+  // 3. Dead waiting operation (never locked or replaced) is closed as not-installed by next launch.
+  updateOperation(root, 'op-live-1', op => {
+    op.phase = 'waiting';
+    op.locksTaken = false;
+    op.startedReplacement = false;
+    op.rollbackIntent = null;
+  });
+  const afterDeadWait = createOperation(root, {
+    id: 'op-live-2',
+    tag: 'v1.3.0',
+    version: '1.3.0',
+    sha: 'b'.repeat(40),
+    isPidAlive: () => false,
+  });
+  assert.equal(afterDeadWait.created, true);
+  assert.equal(afterDeadWait.operation.id, 'op-live-2');
+
+  // 4. Dead rollback-incomplete («возврат не завершён»): next launch continues THAT rollback with same N+1 and does NOT install its own tag!
+  recordRollbackIntent(root, 'op-live-2', { reason: 'сбой сверки', publicationNumber: 4, attempt: 1, priorVersion: '1.2.0' });
+  updateOperation(root, 'op-live-2', op => { op.outcome = 'rollback-incomplete'; });
+  const resumed = createOperation(root, {
+    id: 'op-new-tag',
+    tag: 'v1.4.0',
+    version: '1.4.0',
+    sha: 'c'.repeat(40),
+    isPidAlive: () => false,
+  });
+  assert.equal(resumed.created, false);
+  assert.equal(resumed.resumedIncompleteRollback, true);
+  assert.equal(resumed.operation.id, 'op-live-2');
+  assert.equal(resumed.operation.rollbackIntent.publicationNumber, 4);
+
+  // Immutability of rollbackIntent direction & N+1 across repeat calls.
+  const again = recordRollbackIntent(root, 'op-live-2', { reason: 'другая причина', publicationNumber: 99, attempt: 2 });
+  assert.equal(again.rollbackIntent.publicationNumber, 4);
+  assert.equal(again.rollbackIntent.reason, 'сбой сверки');
+  assert.equal(again.rollbackIntent.attempt, 2);
+  closeOperation(root, 'op-live-2', { outcome: 'rolled-back', collected: true, removeActiveFile: true });
+
+  // 5. Detached launch returns operationId immediately, and pack-install.mjs no longer contains "rerun to recover".
+  const packInstallSource = fs.readFileSync(path.join(REPO_ROOT, 'scripts/pack-install.mjs'), 'utf8');
+  assert.doesNotMatch(packInstallSource, /rerun to recover/u);
+  const detached = startDetachedInstall(['--help'], { root, tag: 'v1.2.0', version: '1.2.0', profiles: ['claude'] });
+  assert.equal(detached.code, 0);
+  assert.equal(detached.started, true);
+  assert.ok(detached.operationId);
+  const statusCli = spawnSync(process.execPath, [
+    path.join(REPO_ROOT, 'scripts/pack-install.mjs'),
+    '--root', root,
+    '--operation-status', detached.operationId,
+  ], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(statusCli.status, 0, statusCli.stderr);
+  assert.equal(JSON.parse(statusCli.stdout).operationId, detached.operationId);
+  closeOperation(root, detached.operationId, { outcome: 'not-installed', removeActiveFile: true });
+
+  // 6. Crash recovery decision table («Фаза отката в файле» + «Не сошлось после исхода»).
+  assert.equal(resolveCrashRecoveryAction({
+    operation: { startedReplacement: false, rollbackIntent: null, outcome: null, readyAt: null },
+    placesMatchPreOp: true, pointerMatchesPreOp: true,
+  }).action, 'close-not-installed');
+  assert.equal(resolveCrashRecoveryAction({
+    operation: { startedReplacement: true, rollbackIntent: null, outcome: null, readyAt: null, publicationNumber: 2 },
+    placesMatchPreOp: false, pointerMatchesPreOp: true,
+  }).action, 'record-rollback-intent-and-rollback');
+  const afterIntent = resolveCrashRecoveryAction({
+    operation: { rollbackIntent: { publicationNumber: 3 }, outcome: null, readyAt: null },
+    progress: { phase: 'install' },
+  });
+  assert.equal(afterIntent.action, 'rollback');
+  assert.equal(afterIntent.publicationNumber, 3);
+  assert.equal(afterIntent.syncTagPhase, true);
+  const afterOutcomeMatch = resolveCrashRecoveryAction({
+    operation: { outcome: 'rolled-back', readyAt: null },
+    placesMatchTarget: true, pointerMatchesTarget: true,
+  });
+  assert.equal(afterOutcomeMatch.action, 'finish-finalization');
+  assert.equal(afterOutcomeMatch.needsReplacement, false);
+  const afterOutcomeMismatchFwd = resolveCrashRecoveryAction({
+    operation: { outcome: 'installed', readyAt: null },
+    placesMatchTarget: false, pointerMatchesTarget: true,
+  });
+  assert.equal(afterOutcomeMismatchFwd.action, 'mismatch-after-outcome');
+  assert.equal(afterOutcomeMismatchFwd.restorePauseFirst, true);
+  assert.equal(afterOutcomeMismatchFwd.nextAfterPause, 'rollback');
+  const afterOutcomeMismatchRb = resolveCrashRecoveryAction({
+    operation: { outcome: 'rolled-back', readyAt: null },
+    placesMatchTarget: false, pointerMatchesTarget: true,
+  });
+  assert.equal(afterOutcomeMismatchRb.action, 'mismatch-after-outcome');
+  assert.equal(afterOutcomeMismatchRb.nextAfterPause, 'rollback-incomplete');
+  const afterReadyAt = resolveCrashRecoveryAction({
+    operation: { outcome: 'rolled-back', readyAt: '2026-12-21T00:00:00.000Z' },
+    progress: { phase: 'rollback' },
+  });
+  assert.equal(afterReadyAt.action, 'finish-tag-outcome');
+  assert.equal(afterReadyAt.needsReplacement, false);
+  assert.equal(afterReadyAt.writeTagOutcome, true);
+});
+
+test('T4.2: U5 operation boundary (live busy chat, growing subagent, dead non-holding, 30-min U2 clock report, single helper acceptance) and U3 hold', async t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-t4-u5-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const home = path.join(tmp, 'home');
+  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const claude = path.join(home, '.claude');
+  const product = path.join(home, 'Mono');
+  for (const d of [home, root, claude, product]) fs.mkdirSync(d, { recursive: true });
+
+  // 1. Dead/process-less chat does NOT hold even if its journal has an open tool_use.
+  const deadJournal = writeJournal(claude, product, 'dead-orch', [
+    { type: 'user', sessionId: 'dead-orch', cwd: product, timestamp: '2026-12-20T10:00:00.000Z', message: { content: 'веди проекты Mono' } },
+    { type: 'assistant', sessionId: 'dead-orch', cwd: product, timestamp: '2026-12-20T10:00:01.000Z', message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu-dead', name: 'Agent', input: {} }] } },
+  ]);
+  writeSessionFile(claude, 999901, { sessionId: 'dead-orch', cwd: product, procStart: Date.now() - 60_000, version: '2.1.300' });
+  const deadCheck = inspectSessionTurnBoundary({
+    configDir: claude, claudeId: 'dead-orch', journalFile: deadJournal, checkAlive: true, isPidAlive: () => false,
+  });
+  assert.equal(deadCheck.holding, false);
+  assert.equal(deadCheck.alive, false);
+
+  // 2. Live busy chat with in-flight Agent/Task holds; 30-min U2 clock report writes holders without switching or killing.
+  const busyJournal = writeJournal(claude, product, 'busy-orch', [
+    { type: 'user', sessionId: 'busy-orch', cwd: product, timestamp: '2026-12-20T10:00:00.000Z', message: { content: 'веди проекты Mono' } },
+    { type: 'assistant', sessionId: 'busy-orch', cwd: product, timestamp: '2026-12-20T10:00:01.000Z', message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'order-1', name: 'Agent', input: { prompt: 'work' } }] } },
+  ]);
+  writeSessionFile(claude, 555001, { sessionId: 'busy-orch', cwd: product, procStart: Date.now() - 60_000, version: '2.1.300' });
+  const op = createOperation(root, { id: 'op-u5-1', tag: 'v1.2.0', version: '1.2.0', sha: 'a'.repeat(40), isPidAlive: () => true }).operation;
+
+  // Unreadable clock must NEVER trigger 30-minute report.
+  const noClockRes = await waitForOperationBoundary({
+    root, opId: op.id,
+    sessions: [{ claudeId: 'busy-orch', profile: 'claude', configDir: claude, journalFile: busyJournal }],
+    readClock: () => { throw new Error('sysctl unavailable'); },
+    pollIntervalMs: 0, maxPolls: 2, isPidAlive: pid => pid === 555001,
+  });
+  assert.equal(noClockRes.ready, false);
+  assert.equal(noClockRes.reported, false);
+
+  // Readable U2 clock reaching 1800s writes holders list & waitingReportAt without force-killing.
+  let tickSec = 100;
+  let reportPayload = null;
+  const waited30m = await waitForOperationBoundary({
+    root, opId: op.id,
+    sessions: [{ claudeId: 'busy-orch', profile: 'claude', configDir: claude, journalFile: busyJournal }],
+    readClock: () => { const c = makeClock(tickSec); tickSec += 1801; return c; },
+    pollIntervalMs: 0, maxPolls: 2, isPidAlive: pid => pid === 555001,
+    onReport: payload => { reportPayload = payload; },
+  });
+  assert.equal(waited30m.ready, false);
+  assert.equal(waited30m.reported, true);
+  assert.equal(reportPayload.holders[0].claudeId, 'busy-orch');
+  assert.equal(readOperation(root).holders[0].claudeId, 'busy-orch');
+  assert.ok(readOperation(root).waitingReportAt);
+
+  // 3. Growing subagent journal keeps holding until growth stops and turn ends.
+  const subDir = path.join(path.dirname(busyJournal), 'busy-orch', 'subagents');
+  fs.mkdirSync(subDir, { recursive: true });
+  const subFile = path.join(subDir, 'agent-1.jsonl');
+  fs.writeFileSync(subFile, JSON.stringify({ type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'working' }] } }) + '\n');
+  appendJournal(busyJournal, [
+    { type: 'user', sessionId: 'busy-orch', cwd: product, timestamp: '2026-12-20T10:00:05.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'order-1', content: 'done' }] } },
+    { type: 'assistant', sessionId: 'busy-orch', cwd: product, timestamp: '2026-12-20T10:00:06.000Z', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Accepted' }] } },
+  ]);
+  // Sample 1 sees subagent file -> requires stability sample; sample 2 sees growth -> still holds; sample 3 stable -> boundary reached!
+  let pollCount = 0;
+  const settled = await waitForOperationBoundary({
+    root, opId: op.id,
+    sessions: [{ claudeId: 'busy-orch', profile: 'claude', configDir: claude, journalFile: busyJournal }],
+    readClock: () => makeClock(2000),
+    pollIntervalMs: 1, maxPolls: 5, isPidAlive: pid => pid === 555001,
+    sleep: async () => {
+      pollCount++;
+      if (pollCount === 1) {
+        fs.appendFileSync(subFile, JSON.stringify({ type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'more' }] } }) + '\n');
+      }
+    },
+  });
+  assert.equal(settled.ready, true);
+  assert.equal(settled.polls, 3);
+
+  // 4. Single helper acceptance by order ID + read-only verification on unclear outcome + second-effect refusal.
+  const firstAccept = verifyHelperReceiptOnce({ journalFile: busyJournal, claudeId: 'busy-orch', orderId: 'order-1', acceptedOrderIds: [] });
+  assert.equal(firstAccept.ok, true);
+  assert.equal(firstAccept.accepted, true);
+  const dupAccept = verifyHelperReceiptOnce({ journalFile: busyJournal, claudeId: 'busy-orch', orderId: 'order-1', acceptedOrderIds: ['order-1'] });
+  assert.equal(dupAccept.ok, false);
+  assert.equal(dupAccept.duplicate, true);
+
+  // Unclear helper outcome requires a read-only check before any new action.
+  const unclearJournal = writeJournal(claude, product, 'unclear-orch', [
+    { type: 'assistant', sessionId: 'unclear-orch', cwd: product, timestamp: '2026-12-20T10:01:00.000Z', message: { content: [{ type: 'tool_use', id: 'order-2', name: 'Task', input: {} }] } },
+    { type: 'user', sessionId: 'unclear-orch', cwd: product, timestamp: '2026-12-20T10:01:02.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'order-2', is_error: true, content: 'тайм-аут помощника' }] } },
+  ]);
+  const beforeRead = verifyHelperReceiptOnce({ journalFile: unclearJournal, claudeId: 'unclear-orch', orderId: 'order-2' });
+  assert.equal(beforeRead.ok, false);
+  assert.equal(beforeRead.needsReadVerification, true);
+  appendJournal(unclearJournal, [
+    { type: 'assistant', sessionId: 'unclear-orch', cwd: product, timestamp: '2026-12-20T10:01:03.000Z', message: { content: [{ type: 'tool_use', id: 'chk-1', name: 'mcp__linear__get_issue', input: { id: 'MONO-924' } }] } },
+    { type: 'user', sessionId: 'unclear-orch', cwd: product, timestamp: '2026-12-20T10:01:04.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-1', is_error: false, content: '{"id":"MONO-924"}' }] } },
+  ]);
+  const afterRead = verifyHelperReceiptOnce({ journalFile: unclearJournal, claudeId: 'unclear-orch', orderId: 'order-2' });
+  assert.equal(afterRead.ok, true);
+  assert.equal(afterRead.readVerified, true);
+  // Duplicate write effect after acceptance is rejected.
+  appendJournal(unclearJournal, [
+    { type: 'assistant', sessionId: 'unclear-orch', cwd: product, timestamp: '2026-12-20T10:01:05.000Z', message: { content: [{ type: 'tool_use', id: 'w-1', name: 'mcp__linear__save_comment', input: { issueId: 'MONO-924', body: 'x' } }] } },
+    { type: 'assistant', sessionId: 'unclear-orch', cwd: product, timestamp: '2026-12-20T10:01:06.000Z', message: { content: [{ type: 'tool_use', id: 'w-2', name: 'mcp__linear__save_comment', input: { issueId: 'MONO-924', body: 'x' } }] } },
+  ]);
+  const dupEffect = verifyHelperReceiptOnce({ journalFile: unclearJournal, claudeId: 'unclear-orch', orderId: 'order-2' });
+  assert.equal(dupEffect.ok, false);
+  assert.equal(dupEffect.secondEffect, true);
+
+  // 5. U3 hold blocks ALL affected chats (even adopted ones!) with exact refusal guidance.
+  const packDir = path.join(tmp, 'pack');
+  fs.mkdirSync(packDir, { recursive: true });
+  const readyObj = { mode: 'work', version: '1.2.0', packRoot: packDir, packRoots: { claude: packDir } };
+  const readyBytes = JSON.stringify(readyObj, null, 2) + '\n';
+  atomicJson(path.join(root, 'workbench/ready.json'), readyObj);
+  installBoundaryScript(root, path.join(REPO_ROOT, 'scripts'));
+  atomicJson(publicationPath(root), {
+    schema: 1, root, mode: 'work', number: 1, previousNumber: 0, version: '1.2.0',
+    readySha256: crypto.createHash('sha256').update(readyBytes).digest('hex'),
+    packRoots: { claude: packDir }, profiles: ['claude'],
+    readyAt: '2026-12-20T09:00:00.000Z', ready: true, testIds: [], testPairs: {}, conflictingTestIds: [],
+    profilePermissionsVerified: { claude: true },
+  });
+  updateOperation(root, op.id, draft => { draft.holdU3 = true; draft.locksTaken = true; });
+  const holdVerdict = evaluateBoundary({
+    root, monoRoot: root, profile: 'claude', configDir: claude, mode: 'work',
+    expectedSid: 'busy-orch', home, checkAlive: false,
+  }, JSON.stringify({
+    hook_event_name: 'PreToolUse', session_id: 'busy-orch', cwd: product,
+    transcript_path: busyJournal, tool_name: 'Bash', tool_use_id: 'tu-hold', tool_input: { command: 'ls' },
+  }));
+  assert.equal(holdVerdict.allow, false);
+  assert.match(holdVerdict.reason, /переключение публикации/u);
+  assert.match(U3_REFUSAL_GUIDANCE, /Закончи ход, переход продолжится сам, владельцу ничего не пересказывай/u);
+});
+
+test('T4.3: U11 pre/post selection (Probe 25 exact boundary, new PID same Claude ID, U27 test-ID exclusion even when registry & manifest are lost, entry ban)', t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-t4-u11-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const home = path.join(tmp, 'home');
+  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const claude = path.join(home, '.claude');
+  const product = path.join(home, 'Mono');
+  for (const d of [home, root, claude, product]) fs.mkdirSync(d, { recursive: true });
+
+  const selectedMs = Date.parse('2026-12-20T12:00:00.000Z');
+  const beforeIso = '2026-12-20T11:59:55.000Z';
+  const equalIso = '2026-12-20T12:00:00.000Z';
+  const afterIso = '2026-12-20T12:00:05.000Z';
+
+  // Work orchestrator known BEFORE selection.
+  writeSessionFile(claude, 1001, { sessionId: 'work-orch-1', cwd: product, procStart: Date.parse(beforeIso), version: '2.1.300' });
+  writeJournal(claude, product, 'work-orch-1', [
+    { type: 'user', sessionId: 'work-orch-1', cwd: product, timestamp: beforeIso, message: { content: 'веди проекты Mono' } },
+  ]);
+
+  // 6 acceptance sessions + 1 retired session (MUST stay excluded from work selection & verification!).
+  const candRoot = probeRootFor(home, 'cand2');
+  fs.mkdirSync(candRoot, { recursive: true });
+  const accSessions = [];
+  for (let i = 1; i <= 6; i++) {
+    const cid = `acc-chat-${i}`;
+    const wid = `wb-acc-${i}`;
+    reserveTestSession(root, { workbenchId: wid, claudeId: cid, profile: 'claude', purpose: 'acceptance', root: candRoot });
+    writeSessionFile(claude, 2000 + i, { sessionId: cid, cwd: product, procStart: Date.parse(beforeIso), version: '2.1.300' });
+    writeJournal(claude, product, cid, [
+      { type: 'user', sessionId: cid, cwd: product, timestamp: beforeIso, message: { content: 'веди проекты Mono' } },
+    ]);
+    accSessions.push({ workbenchId: wid, claudeId: cid, profile: 'claude', purpose: 'acceptance' });
+  }
+  atomicJson(manifestPath(candRoot), {
+    schema: 1, label: 'cand2', product: 'mono-agent-workflow', profiles: ['claude'],
+    target: { project: 'P-MONO-414', projectId: 'proj-414' }, sessions: accSessions,
+  });
+  retireTestSession(root, { workbenchId: 'wb-ret-1', claudeId: 'retired-chat-1', profile: 'claude', purpose: 'probe' });
+  writeSessionFile(claude, 2099, { sessionId: 'retired-chat-1', cwd: product, procStart: Date.parse(beforeIso), version: '2.1.300' });
+  writeJournal(claude, product, 'retired-chat-1', [
+    { type: 'user', sessionId: 'retired-chat-1', cwd: product, timestamp: beforeIso, message: { content: 'веди проекты Mono' } },
+  ]);
+
+  // Pre-switch selection picks ONLY work-orch-1 and records all test IDs.
+  const selection = selectTransitioningSessions({
+    home, monoRoot: root, root, mode: 'work', profiles: [{ name: 'claude', dir: claude }],
+    checkAlive: false, nowMs: selectedMs,
+  });
+  assert.deepEqual(selection.sessionIds, ['work-orch-1']);
+  for (let i = 1; i <= 6; i++) assert.ok(selection.testIds.includes(`acc-chat-${i}`));
+  assert.ok(selection.testIds.includes('retired-chat-1'));
+
+  const workPub = {
+    schema: 1, root, mode: 'work', number: 1, version: '1.2.0',
+    ready: false, testIds: selection.testIds, testPairs: {}, conflictingTestIds: [],
+  };
+
+  // Same Claude ID with a NEW PID is recognized as the SAME selected chat (zero mismatch).
+  fs.unlinkSync(path.join(claude, 'sessions/1001.json'));
+  writeSessionFile(claude, 7777, { sessionId: 'work-orch-1', cwd: product, procStart: Date.parse(afterIso), version: '2.1.300' });
+
+  // Probe 25 — Chat opened STRICTLY AFTER selectedAt (no role) is EXEMPT.
+  writeSessionFile(claude, 3003, { sessionId: 'new-after', cwd: product, procStart: Date.parse(afterIso), version: '2.1.300' });
+  writeJournal(claude, product, 'new-after', [
+    { type: 'user', sessionId: 'new-after', cwd: product, timestamp: afterIso, message: { content: 'Привет, помоги с вопросом' } },
+  ]);
+
+  // Delete BOTH test-registry.json AND candidate manifest (including 1/6 drop) after switch!
+  // Publication's testIds MUST keep all 6 acceptance sessions & retired session excluded without mismatch or rollback.
+  fs.unlinkSync(testRegistryPath(root));
+  fs.unlinkSync(manifestPath(candRoot));
+
+  const cleanVerify = verifyPostSwitchSelection({
+    home, monoRoot: root, root, mode: 'work', profiles: [{ name: 'claude', dir: claude }],
+    selection, publication: workPub, checkAlive: false,
+  });
+  assert.equal(cleanVerify.ok, true, JSON.stringify(cleanVerify));
+  assert.equal(cleanVerify.matched[0].claudeId, 'work-orch-1');
+  assert.equal(cleanVerify.matched[0].pid, 7777);
+  assert.ok(cleanVerify.exemptNew.some(x => x.claudeId === 'new-after'));
+  assert.ok(cleanVerify.excludedTest.includes('acc-chat-1'));
+  assert.ok(cleanVerify.excludedTest.includes('retired-chat-1'));
+
+  // Probe 25 — Chat opened AT EXACT selectedAt (===) with unreadable journal -> enters verification -> MISMATCH!
+  writeSessionFile(claude, 3002, { sessionId: 'at-equal', cwd: product, procStart: Date.parse(equalIso), version: '2.1.300' });
+  const eqVerify = verifyPostSwitchSelection({
+    home, monoRoot: root, root, mode: 'work', profiles: [{ name: 'claude', dir: claude }],
+    selection, publication: workPub, checkAlive: false,
+  });
+  assert.equal(eqVerify.ok, false);
+  assert.equal(eqVerify.mismatch, true);
+  assert.ok(eqVerify.unexpected.some(u => u.claudeId === 'at-equal'));
+  fs.unlinkSync(path.join(claude, 'sessions/3002.json'));
+
+  // Probe 25 — Chat opened STRICTLY BEFORE selectedAt with role (not selected) -> enters verification -> MISMATCH!
+  writeSessionFile(claude, 3001, { sessionId: 'opened-before', cwd: product, procStart: Date.parse(beforeIso), version: '2.1.300' });
+  writeJournal(claude, product, 'opened-before', [
+    { type: 'user', sessionId: 'opened-before', cwd: product, timestamp: beforeIso, message: { content: 'веди проекты Mono' } },
+  ]);
+  const beforeVerify = verifyPostSwitchSelection({
+    home, monoRoot: root, root, mode: 'work', profiles: [{ name: 'claude', dir: claude }],
+    selection, publication: workPub, checkAlive: false,
+  });
+  assert.equal(beforeVerify.ok, false);
+  assert.equal(beforeVerify.mismatch, true);
+  assert.ok(beforeVerify.unexpected.some(u => u.claudeId === 'opened-before'));
+
+  // U11 entry ban: open during waiting, blocked from first lock until readyAt, open after readyAt.
+  const op = createOperation(root, { id: 'op-ban-1', tag: 'v1.2.0', version: '1.2.0', sha: 'a'.repeat(40), isPidAlive: () => true }).operation;
+  assert.equal(checkOperationEntryBan(root).blocked, false, 'waiting phase must NOT block role entry');
+  updateOperation(root, op.id, d => { d.locksTaken = true; d.phase = 'locks'; });
+  assert.equal(checkOperationEntryBan(root).blocked, true, 'first lock before pause MUST block role entry');
+  updateOperation(root, op.id, d => { d.outcome = 'installed'; d.phase = 'ready'; });
+  assert.equal(checkOperationEntryBan(root).blocked, true, 'after pause release but before readyAt MUST still block role entry');
+  updateOperation(root, op.id, d => { d.readyAt = new Date().toISOString(); d.locksTaken = false; });
+  assert.equal(checkOperationEntryBan(root).blocked, false, 'after readyAt role entry opens');
+});
+
+test('T4.4: Probe 41 (pub 0 RENAME_SWAP intact reserve, missing/tampered fallback, foreign live pointer) and end-to-end work rollback as publication N+1', async t => {
+  const f = makeFakeEnv(t, 'mono-t4-e2e-');
+
+  // --- Probe 41: Pub 0 atomic RENAME_SWAP & fallback ---
+  const p41Root = path.join(f.tmp, 'pub0-root');
+  fs.mkdirSync(path.join(p41Root, 'workbench'), { recursive: true });
+  const readyFile = path.join(p41Root, 'workbench/ready.json');
+  const origReady = JSON.stringify({ mode: 'work', version: '0.75.1', packRoot: '/old' }, null, 2) + '\n';
+  fs.writeFileSync(readyFile, origReady);
+  const oldTime = new Date('2026-12-10T00:00:00.000Z');
+  fs.utimesSync(readyFile, oldTime, oldTime);
+  const origStat = fs.lstatSync(readyFile);
+  const nextReady = JSON.stringify({ mode: 'work', version: '1.2.0', packRoot: '/new' }, null, 2) + '\n';
+
+  // Forward RENAME_SWAP preserves original inode & mtime inside reserve with zero gap.
+  const reserve = swapReadyForwardFromPub0(p41Root, nextReady);
+  assert.equal(fs.readFileSync(readyFile, 'utf8'), nextReady);
+  const resStat = fs.lstatSync(pub0ReservePath(p41Root));
+  assert.equal(resStat.dev, origStat.dev);
+  assert.equal(resStat.ino, origStat.ino);
+  assert.equal(Math.trunc(resStat.mtimeMs), Math.trunc(origStat.mtimeMs));
+
+  // Case 41a: Intact reserve -> atomic restore preserves exact dev, ino, and mtimeMs!
+  const restoredIntact = restorePub0Pointer(p41Root, reserve);
+  assert.equal(restoredIntact.ok, true);
+  assert.equal(restoredIntact.mode, 'reserve-swap');
+  assert.equal(restoredIntact.preservedInode, true);
+  assert.equal(restoredIntact.preservedMtime, true);
+  assert.equal(restoredIntact.chatRollbackIncomplete, false);
+  const afterIntactStat = fs.lstatSync(readyFile);
+  assert.equal(afterIntactStat.ino, origStat.ino);
+  assert.equal(Math.trunc(afterIntactStat.mtimeMs), Math.trunc(origStat.mtimeMs));
+
+  // Case 41b: Reserve deleted while live pointer is ours -> fallback writes verified copy, records chatRollbackIncomplete!
+  const reserve2 = swapReadyForwardFromPub0(p41Root, nextReady);
+  fs.unlinkSync(pub0ReservePath(p41Root));
+  const restoredMissing = restorePub0Pointer(p41Root, reserve2);
+  assert.equal(restoredMissing.ok, true);
+  assert.equal(restoredMissing.mode, 'verified-copy-fallback');
+  assert.equal(restoredMissing.chatRollbackIncomplete, true);
+  assert.equal(fs.readFileSync(readyFile, 'utf8'), origReady);
+  assert.ok(fs.lstatSync(readyFile).mtimeMs > oldTime.getTime(), 'fallback file mtime is newer than old chats (0.75.1 before refusal)');
+
+  // Case 41c: Reserve tampered while live pointer is ours -> fallback writes verified copy!
+  fs.utimesSync(readyFile, oldTime, oldTime);
+  const reserve3 = swapReadyForwardFromPub0(p41Root, nextReady);
+  fs.writeFileSync(pub0ReservePath(p41Root), '{"tampered":true}\n');
+  const restoredTampered = restorePub0Pointer(p41Root, reserve3);
+  assert.equal(restoredTampered.ok, true);
+  assert.equal(restoredTampered.mode, 'verified-copy-fallback');
+  assert.equal(restoredTampered.chatRollbackIncomplete, true);
+  assert.equal(fs.readFileSync(readyFile, 'utf8'), origReady);
+
+  // Case 41d: Foreign live pointer -> refuses to touch ready.json, returns rollback-incomplete!
+  fs.utimesSync(readyFile, oldTime, oldTime);
+  const reserve4 = swapReadyForwardFromPub0(p41Root, nextReady);
+  const foreignBytes = '{"mode":"work","version":"9.9.9","foreign":true}\n';
+  fs.writeFileSync(readyFile, foreignBytes);
+  const foreignRes = restorePub0Pointer(p41Root, reserve4);
+  assert.equal(foreignRes.ok, false);
+  assert.equal(foreignRes.outcome, 'rollback-incomplete');
+  assert.equal(foreignRes.foreignLivePointer, true);
+  assert.equal(fs.readFileSync(readyFile, 'utf8'), foreignBytes, 'foreign live pointer must never be overwritten');
+
+  // --- End-to-end work install & rollback as publication N+1 across BOTH profiles ---
+  const r1 = await f.runInstall('v1.1.0');
+  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+  // Reserve a test session so we verify testIds carry over into rollback publication N+1.
+  reserveTestSession(f.root, { workbenchId: 'wb-keep-1', claudeId: 'cl-keep-1', profile: 'claude', purpose: 'acceptance', root: null });
+
+  const r2 = await f.runInstall('v1.2.0');
+  assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
+  const pub2 = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
+  assert.equal(pub2.number, 2);
+  assert.ok(pub2.testIds.includes('cl-keep-1'));
+
+  // Capture v1.2.0 role file mtimes in both profiles before failing v1.3.0 upgrade.
+  const v12ClaudeRole = path.join(f.claude, 'agents', fs.readdirSync(path.join(f.claude, 'agents'))[0]);
+  const v12RoleMtimeBefore = fs.lstatSync(v12ClaudeRole).mtimeMs;
+
+  // Fail ONLY the second profile (.claude-depot) on v1.3.0 -> triggers unified rollback of BOTH profiles to v1.2.0 under NEW publication #3!
+  atomicJson(path.join(f.tmp, 'fault.json'), { failRef: 'v1.3.0', failProfile: '.claude-depot' });
+  const r3 = await f.runInstall('v1.3.0');
+  assert.equal(r3.outcome, 'rolled-back', JSON.stringify(r3));
+  assert.ok(r3.places.every(p => p.actual === '1.2.0' && p.verified), 'both Claude profiles & Codex restored to 1.2.0');
+  const pub3 = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
+  assert.equal(pub3.number, 3, 'rollback must publish new publication N+1');
+  assert.equal(pub3.isRollback, true);
+  assert.equal(pub3.version, '1.2.0');
+  assert.equal(pub3.ready, true);
+  assert.ok(pub3.testIds.includes('cl-keep-1'), 'rollback publication N+1 must carry forward testIds');
+  assert.equal(fs.lstatSync(v12ClaudeRole).mtimeMs, v12RoleMtimeBefore, 'previous release role file mtime must stay unchanged');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.claude, 'settings.json'), 'utf8')).customForeignKey, 'keep-me');
+});
+
+test('T4.5: U6 in-chat adapter recovery (60s active time with sleep/unload rules, incomplete rollback & sha256 tampering, older chat, new PID, revoked right before write)', t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-t4-adapter-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const home = path.join(tmp, 'home');
+  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const claude = path.join(home, '.claude');
+  const product = path.join(home, 'Mono');
+  const packCopy = path.join(tmp, 'pack-copy');
+  for (const d of [home, root, claude, product, path.join(packCopy, 'scripts')]) fs.mkdirSync(d, { recursive: true });
+  for (const rel of ADAPTER_RELATIVE_FILES) {
+    fs.copyFileSync(path.join(REPO_ROOT, rel), path.join(packCopy, rel));
+  }
+  const adapterHashes = computeAdapterHashes(packCopy);
+
+  const readyObj = { mode: 'work', version: '1.2.0', packRoot: packCopy, packRoots: { claude: packCopy } };
+  const readyBytes = JSON.stringify(readyObj, null, 2) + '\n';
+  atomicJson(path.join(root, 'workbench/ready.json'), readyObj);
+  const workPub = {
+    schema: 1, root, mode: 'work', number: 3, previousNumber: 2, isRollback: true, rollbackOf: 2,
+    version: '1.2.0', readySha256: crypto.createHash('sha256').update(readyBytes).digest('hex'),
+    packRoots: { claude: packCopy }, profiles: ['claude'],
+    readyAt: '2026-12-20T12:00:00.000Z', previousReadyAt: '2026-12-20T11:00:00.000Z',
+    ready: true, testIds: [], testPairs: {}, conflictingTestIds: [],
+    profilePermissionsVerified: { claude: true },
+  };
+  atomicJson(publicationPath(root), workPub);
+
+  const chatStart = '2026-12-20T11:30:00.000Z';
+  const jFile = writeJournal(claude, product, 'work-chat-1', [
+    { type: 'user', sessionId: 'work-chat-1', cwd: product, timestamp: chatStart, message: { content: 'веди проекты Mono' } },
+  ]);
+  writeSessionFile(claude, 4001, { sessionId: 'work-chat-1', cwd: product, procStart: Date.parse(chatStart), version: '2.1.300' });
+
+  const baseOp = {
+    schema: 1, id: 'op-rb-1', root, mode: 'work', outcome: 'rolled-back',
+    readyAt: workPub.readyAt, readyClock: makeClock(100),
+    packRoots: { claude: packCopy }, adapterFiles: adapterHashes, open: true, collected: false,
+  };
+
+  // 1. Before 60 s active time -> NOT eligible for adapter yet.
+  const before60 = evaluateAdapterRecovery({
+    home, monoRoot: root, root, claudeId: 'work-chat-1', profile: 'claude', configDir: claude,
+    journalFile: jFile, publication: workPub, operation: baseOp, packRoot: packCopy,
+    currentClock: makeClock(150), checkAlive: false,
+  });
+  assert.equal(before60.eligible, false);
+
+  // 2. Unload WITH collector record before deadline pauses active time (180 - 100 - 40 = 40 s < 60 s -> still U4!).
+  const pausedUnload = evaluateActiveWindow({
+    baseClock: makeClock(100),
+    currentClock: makeClock(180),
+    unloadIntervals: [{ recordedByCollector: true, leftBeforeDeadline: true, leftClock: makeClock(120), returnedClock: makeClock(160) }],
+    limitSeconds: 60n,
+  });
+  assert.equal(pausedUnload.expired, false);
+  assert.equal(pausedUnload.activeSec, 40);
+
+  // 3. Unload WITHOUT collector record DOES consume active time (180 - 100 = 80 s >= 60 s -> adapter!).
+  const unrecordedUnload = evaluateAdapterRecovery({
+    home, monoRoot: root, root, claudeId: 'work-chat-1', profile: 'claude', configDir: claude,
+    journalFile: jFile, publication: workPub, operation: baseOp, packRoot: packCopy,
+    currentClock: makeClock(180),
+    unloadIntervals: [{ recordedByCollector: false, leftBeforeDeadline: true, leftClock: makeClock(120), returnedClock: makeClock(160) }],
+    checkAlive: false,
+  });
+  assert.equal(unrecordedUnload.eligible, true);
+  assert.equal(unrecordedUnload.trigger, 'rollback-timeout-60s');
+  assert.equal(unrecordedUnload.adapterVerified, true);
+
+  // 4. Dead operation WITH readyAt unclosed collection MUST NOT bypass via adapter («Возврат процесса» item 7).
+  const deadWithReady = evaluateAdapterRecovery({
+    home, monoRoot: root, root, claudeId: 'work-chat-1', profile: 'claude', configDir: claude,
+    journalFile: jFile, publication: workPub,
+    operation: { ...baseOp, deadWithReadyAt: true, collected: false },
+    packRoot: packCopy, currentClock: makeClock(500), checkAlive: false,
+  });
+  assert.equal(deadWithReady.eligible, false);
+  assert.match(deadWithReady.reason, /мёртвой операции с readyAt/u);
+
+  // 5. Chat older than baseline/previous release (e.g. 0.75.0 chat) continues via adapter!
+  const oldChat = writeJournal(claude, product, 'old-0750-chat', [
+    { type: 'user', sessionId: 'old-0750-chat', cwd: product, timestamp: '2026-12-20T09:00:00.000Z', message: { content: 'веди проекты Mono' } },
+  ]);
+  writeSessionFile(claude, 4002, { sessionId: 'old-0750-chat', cwd: product, procStart: Date.parse('2026-12-20T09:00:00.000Z'), version: '2.1.300' });
+  const olderRec = evaluateAdapterRecovery({
+    home, monoRoot: root, root, claudeId: 'old-0750-chat', profile: 'claude', configDir: claude,
+    journalFile: oldChat, publication: workPub, operation: baseOp, packRoot: packCopy,
+    currentClock: makeClock(110), baselineReadyAtMs: Date.parse('2026-12-20T10:00:00.000Z'), checkAlive: false,
+  });
+  assert.equal(olderRec.eligible, true);
+  assert.equal(olderRec.trigger, 'older-than-previous');
+
+  // 6. Returned from unload (new PID, same Claude ID): re-verifies Claude version (>= 2.1.295) before action!
+  writeSessionFile(claude, 4099, { sessionId: 'work-chat-1', cwd: product, procStart: Date.now(), version: '2.1.294' });
+  fs.unlinkSync(path.join(claude, 'sessions/4001.json'));
+  const lowVerReturn = evaluateAdapterRecovery({
+    home, monoRoot: root, root, claudeId: 'work-chat-1', profile: 'claude', configDir: claude,
+    journalFile: jFile, publication: workPub, operation: baseOp, packRoot: packCopy,
+    recordedPid: 4001, checkAlive: false,
+  });
+  assert.equal(lowVerReturn.eligible, false);
+  assert.match(lowVerReturn.reason, /ниже 2\.1\.295/u);
+  writeSessionFile(claude, 4099, { sessionId: 'work-chat-1', cwd: product, procStart: Date.now(), version: '2.1.300' });
+  const goodReturn = evaluateAdapterRecovery({
+    home, monoRoot: root, root, claudeId: 'work-chat-1', profile: 'claude', configDir: claude,
+    journalFile: jFile, publication: workPub, operation: baseOp, packRoot: packCopy,
+    recordedPid: 4001, checkAlive: false,
+  });
+  assert.equal(goodReturn.eligible, true);
+  assert.equal(goodReturn.trigger, 'returned-from-unload');
+  assert.equal(goodReturn.pidChanged, true);
+
+  // 7. Adapter action execution: revoked right rejected BEFORE write; action failure rejects ONLY that action (no lockout), retry succeeds!
+  let writeCalled = 0;
+  const revokedRes = executeThroughAdapter({
+    recovery: goodReturn,
+    toolName: 'mcp__linear__save_issue',
+    roleKey: 'handoff',
+    revokedRights: ['handoff:save_issue'],
+    isWriteAction: true,
+    runAction: () => { writeCalled++; return 'should-not-run'; },
+  });
+  assert.equal(revokedRes.ok, false);
+  assert.equal(revokedRes.blockedBeforeWrite, true);
+  assert.equal(revokedRes.writeAttempted, false);
+  assert.equal(writeCalled, 0);
+
+  const failedAction = executeThroughAdapter({
+    recovery: goodReturn,
+    toolName: 'mcp__linear__get_project',
+    allowedTools: ['mcp__linear__get_project'],
+    runAction: () => { throw new Error('временный сбой сети'); },
+  });
+  assert.equal(failedAction.ok, false);
+  assert.equal(failedAction.actionFailed, true);
+  assert.equal(failedAction.sessionLocked, false);
+  const retryOk = executeThroughAdapter({
+    recovery: goodReturn,
+    toolName: 'mcp__linear__get_project',
+    allowedTools: ['mcp__linear__get_project'],
+    runAction: () => ({ id: 'P-MONO-421' }),
+  });
+  assert.equal(retryOk.ok, true);
+  assert.deepEqual(retryOk.value, { id: 'P-MONO-421' });
+
+  // 8. Incomplete rollback («возврат не завершён»): continues via adapter while sha256 intact; tampering closes chat with reason (Н4)!
+  const incOp = { ...baseOp, outcome: 'rollback-incomplete', holdU3: true };
+  atomicJson(operationPath(root), incOp);
+  installBoundaryScript(root, path.join(REPO_ROOT, 'scripts'));
+  const incAllowed = evaluateBoundary({
+    root, monoRoot: root, profile: 'claude', configDir: claude, mode: 'work',
+    expectedSid: 'work-chat-1', home, checkAlive: false, packRoot: packCopy,
+  }, JSON.stringify({
+    hook_event_name: 'PreToolUse', session_id: 'work-chat-1', cwd: product,
+    transcript_path: jFile, tool_name: 'Bash', tool_use_id: 'tu-inc-1', tool_input: { command: 'ls' },
+  }));
+  assert.equal(incAllowed.allow, true);
+  assert.equal(incAllowed.adapterRecovery, true);
+  assert.equal(incAllowed.trigger, 'rollback-incomplete');
+
+  // Tamper one adapter file -> verifyAdapterIntegrity fails & boundary closes chat with explicit reason!
+  fs.appendFileSync(path.join(packCopy, ADAPTER_RELATIVE_FILES[0]), '\n// tampered\n');
+  assert.equal(verifyAdapterIntegrity(packCopy, adapterHashes).ok, false);
+  const incTampered = evaluateBoundary({
+    root, monoRoot: root, profile: 'claude', configDir: claude, mode: 'work',
+    expectedSid: 'work-chat-1', home, checkAlive: false, packRoot: packCopy,
+  }, JSON.stringify({
+    hook_event_name: 'PreToolUse', session_id: 'work-chat-1', cwd: product,
+    transcript_path: jFile, tool_name: 'Bash', tool_use_id: 'tu-inc-2', tool_input: { command: 'ls' },
+  }));
+  assert.equal(incTampered.allow, false);
+  assert.equal(incTampered.adapterCorrupt, true);
+  assert.match(incTampered.reason, /sha256/u);
+});
+
+test('T4.6: Probe-root baseline isolation, controlled fault U9 vs probe termination, and U25 handover failure without work rollback', async t => {
+  const f = makeFakeEnv(t, 'mono-t4-probe-');
+  const r1 = await f.runInstall('v1.1.0');
+  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+  const workReadyFile = path.join(f.root, 'workbench/ready.json');
+  const workPubFile = publicationPath(f.root);
+  const claudeSettingsFile = path.join(f.claude, 'settings.json');
+  const depotSettingsFile = path.join(f.depot, 'settings.json');
+
+  const workReadyShaBefore = shaFile(workReadyFile);
+  const workPubShaBefore = shaFile(workPubFile);
+  const workEntryBefore = JSON.stringify(JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks.PreToolUse.find(e => isTaggedU3Entry(e, 'work')));
+
+  // Reserve two probe chats (one per profile) and prepare a read-only baseline copy inside probe root `u9fault`.
+  const pRoot = probeRootFor(f.home, 'u9fault');
+  reserveTestSession(f.root, { workbenchId: 'wb-p1', claudeId: 'cl-p1', profile: 'claude', purpose: 'probe', root: pRoot });
+  reserveTestSession(f.root, { workbenchId: 'wb-p2', claudeId: 'cl-p2', profile: 'claude-depot', purpose: 'probe', root: pRoot });
+  const manifest = {
+    schema: 1,
+    label: 'u9fault',
+    product: 'mono-agent-workflow',
+    profiles: ['claude', 'claude-depot'],
+    target: { project: 'P-MONO-414', projectId: 'proj-414' },
+    sessions: [
+      { workbenchId: 'wb-p1', claudeId: 'cl-p1', profile: 'claude', purpose: 'probe' },
+      { workbenchId: 'wb-p2', claudeId: 'cl-p2', profile: 'claude-depot', purpose: 'probe' },
+    ],
+  };
+
+  const baseRes = prepareProbeBaseline({
+    home: f.home, workRoot: f.root, registry: registryPath(f.root),
+    label: 'u9fault', manifest, baselinePackRoot: f.releases['v1.1.0'].folder,
+    extraProfiles: [f.depot], env: f.env,
+  });
+  assert.equal(baseRes.publication.number, 1);
+  // Deploy candidate v1.2.0 as publication #2 inside the SAME probe root.
+  const candRes = prepareLabeledProbe({
+    home: f.home, workRoot: f.root, registry: registryPath(f.root),
+    label: 'u9fault', manifest, packRoot: f.releases['v1.2.0'].folder,
+    extraProfiles: [f.depot], env: f.env,
+  });
+  assert.equal(candRes.publication.number, 2);
+
+  // Record controlled U9 fault BEFORE fault damages probe settings entry!
+  recordControlledFault(pRoot, { type: 'pack-corrupt', note: 'simulated second-profile fault' });
+  // Simulate fault deleting the temporary `probe:u9fault` entry from claude settings.json.
+  const damaged = JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8'));
+  damaged.hooks.PreToolUse = damaged.hooks.PreToolUse.filter(e => !isTaggedU3Entry(e, 'probe:u9fault'));
+  atomicJson(claudeSettingsFile, damaged);
+
+  // Roll back ONLY probe root to baseline under NEW publication #3!
+  const rb = rollbackProbeToBaseline({
+    home: f.home, workRoot: f.root, registry: registryPath(f.root),
+    label: 'u9fault', reason: 'controlled U9 fault',
+    extraProfiles: [f.depot], env: f.env,
+  });
+  assert.equal(rb.publication.number, 3);
+  assert.equal(rb.publication.isRollback, true);
+  assert.equal(rb.publication.version, baseRes.publication.version);
+  assert.equal(rb.publication.packRoots.claude, baseRes.baseline.baselinePackRoot);
+  assert.equal(rb.workTouched, false);
+  // Temporary U3 entry MUST be restored before switching back, and addressed sessions MUST NOT be isolated!
+  const restoredHooks = JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks.PreToolUse;
+  assert.ok(restoredHooks.some(e => isTaggedU3Entry(e, 'probe:u9fault')), 'controlled fault must restore probe U3 entry');
+  const regAfterFault = readTestRegistry(f.root);
+  assert.equal(regAfterFault.entries.find(e => e.claudeId === 'cl-p1').isolated ?? false, false);
+  assert.equal(regAfterFault.entries.find(e => e.claudeId === 'cl-p2').isolated ?? false, false);
+
+  // Cleanup MUST keep temporary U3 entry until proven reading of both sessions!
+  const earlyClean = cleanupLabeledProbe({ home: f.home, workRoot: f.root, label: 'u9fault', extraProfiles: [f.depot], env: f.env });
+  assert.equal(earlyClean.keptForControlledFault, true);
+  assert.deepEqual(earlyClean.pendingProvenReads, ['cl-p1', 'cl-p2']);
+
+  recordControlledFaultProvenRead(pRoot, 'cl-p1');
+  recordControlledFaultProvenRead(pRoot, 'cl-p2');
+  const finalClean = cleanupLabeledProbe({ home: f.home, workRoot: f.root, label: 'u9fault', extraProfiles: [f.depot], env: f.env });
+  assert.equal(finalClean.keptForControlledFault, false);
+  assert.equal(finalClean.removedFrom.length, 2);
+
+  // Work installation artifacts MUST be byte-for-byte identical throughout!
+  assert.equal(shaFile(workReadyFile), workReadyShaBefore);
+  assert.equal(shaFile(workPubFile), workPubShaBefore);
+  assert.equal(
+    JSON.stringify(JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks.PreToolUse.find(e => isTaggedU3Entry(e, 'work'))),
+    workEntryBefore,
+  );
+  assert.equal(JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).customForeignKey, 'keep-me');
+  assert.equal(JSON.parse(fs.readFileSync(depotSettingsFile, 'utf8')).customForeignKey, 'keep-me');
+
+  // --- Probe termination (unrecorded fault / stop) isolates sessions & cleans ONLY its own entry ---
+  const termRoot = probeRootFor(f.home, 'termtest');
+  reserveTestSession(f.root, { workbenchId: 'wb-t1', claudeId: 'cl-t1', profile: 'claude', purpose: 'acceptance', root: termRoot });
+  prepareLabeledProbe({
+    home: f.home, workRoot: f.root, registry: registryPath(f.root),
+    label: 'termtest',
+    manifest: {
+      schema: 1, label: 'termtest', product: 'mono-agent-workflow', profiles: ['claude'],
+      target: { project: 'P-MONO-414', projectId: 'proj-414' },
+      sessions: [{ workbenchId: 'wb-t1', claudeId: 'cl-t1', profile: 'claude', purpose: 'acceptance' }],
+    },
+    packRoot: f.releases['v1.2.0'].folder, extraProfiles: [f.depot], env: f.env,
+  });
+  const term = terminateLabeledProbe({ home: f.home, workRoot: f.root, label: 'termtest', reason: 'незаписанный сбой', extraProfiles: [f.depot], env: f.env });
+  assert.equal(term.terminated, true);
+  assert.deepEqual(term.isolated, ['cl-t1']);
+  assert.equal(readTestRegistry(f.root).entries.find(e => e.claudeId === 'cl-t1').isolated, true);
+  // U12 delivery ban MUST stay because cl-t1 has no completion receipt yet, while probe:termtest entry is gone & work entry intact!
+  const hooksAfterTerm = JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks.PreToolUse;
+  assert.ok(!hooksAfterTerm.some(e => isTaggedU3Entry(e, 'probe:termtest')));
+  assert.ok(hooksAfterTerm.some(e => isTaggedU3Entry(e, 'work')));
+  assert.ok(hooksAfterTerm.some(e => isU12DeliveryBanEntry(e)));
+
+  // --- U25 handover error: broken manifest gives closed refusal without work rollback ---
+  const u25Root = probeRootFor(f.home, 'u25bad');
+  reserveTestSession(f.root, { workbenchId: 'wb-u25', claudeId: 'cl-u25', profile: 'claude', purpose: 'acceptance', root: u25Root });
+  prepareLabeledProbe({
+    home: f.home, workRoot: f.root, registry: registryPath(f.root),
+    label: 'u25bad',
+    manifest: {
+      schema: 1, label: 'u25bad', product: 'mono-agent-workflow', profiles: ['claude'],
+      target: { project: 'P-MONO-414', projectId: 'proj-414' },
+      sessions: [{ workbenchId: 'wb-u25', claudeId: 'cl-u25', profile: 'claude', purpose: 'acceptance' }],
+    },
+    packRoot: f.releases['v1.2.0'].folder, extraProfiles: [f.depot], env: f.env,
+  });
+  // Break candidate manifest -> session gets closed refusal (isolated), NO work rollback!
+  fs.writeFileSync(manifestPath(u25Root), '{corrupt');
+  const workPubNow = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
+  const clsBroken = classifySession({ home: f.home, claudeId: 'cl-u25', profile: 'claude', workPublication: workPubNow });
+  assert.equal(clsBroken.membership, 'isolated');
+  const resBroken = resolveSessionPublication({ home: f.home, classification: clsBroken, workPublication: workPubNow, requestedMode: 'work' });
+  assert.equal(resBroken.ok, false);
+  assert.equal(resBroken.isolated, true);
+  assert.equal(shaFile(workReadyFile), workReadyShaBefore, 'U25 failure must never trigger work rollback');
+  assert.equal(shaFile(workPubFile), workPubShaBefore);
+});

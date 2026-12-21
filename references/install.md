@@ -371,6 +371,13 @@ pass before release and again after installation. Open Workbench orchestrator
 chats adopt the new publication read-only via U4 before their next action and
 continue in the same conversation without visible transition notices; open a
 new chat only when Mono was not yet installed or the profile was unprepared.
+Work installations open a single machine operation record (`workbench/operation.json`
+via `linkSync`), wait for the U5 operation boundary (finished turn, no pending tool or
+helper calls, quiet subagent journals; dead sessions do not hold; 30-minute active-time
+holder report without force-killing) before taking locks or pause, and enforce U3 hold
+and U11 pre/post-switch selection while switching. Run `pack-install.mjs --detach` to
+start the isolated installer process and return the operation ID immediately, then read
+outcome after adoption with `--operation-status <id>`.
 
 From each new Workbench chat run the [session checks](workbench.md) with the
 profile-specific verified pack path returned by `scripts/workbench-install.mjs`. Keep
@@ -383,9 +390,18 @@ Even if the report is empty or the guard refused `SubagentHandback`, run
 repeat the assignment or action for diagnosis.
 
 After an interruption repeat the full command for the same tag. A rollback
-resumes first. If the restored caches and roles do not match the saved
-pointer, or there was no previous plugin, the installer reports `stopped`
-and keeps work blocked until a successful retry. On a name collision, changed
+resumes first using the recorded rollback intent and publication number `N+1`
+(restoring all places and fresh-session checks before switching `ready.json` last;
+returning to publication 0 restores the preserved `ready.json` via `RENAME_SWAP`
+or verified byte-copy fallback). Rollback carries forward `testIds` so probe and
+acceptance sessions stay excluded from work selection and rollback, and probe-root
+rollbacks return only their own root to its read-only baseline copy. Affected chats
+that do not adopt a rollback within 60 s active time on the U2 clock, wait on an
+incomplete rollback, predate the baseline, or return from unload continue in the same
+conversation through the sha256-verified previous-rules adapter (rejecting revoked
+rights before writes). If the restored caches and roles do not match the saved
+pointer, or there was no previous plugin, the installer keeps work blocked until a
+successful retry. On a name collision, changed
 file or link, preserve the user's version outside the agents or hooks directory
 and resolve the conflict explicitly before retrying. Never clear the journal
 or force a pointer change. A failed attempt removes only unchanged files it

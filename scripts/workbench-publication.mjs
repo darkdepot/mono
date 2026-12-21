@@ -1105,10 +1105,18 @@ export function markPublicationReady({ root, home = os.homedir(), mode = 'work',
   const pub = readPublication(realRoot, { home, mode, allowLegacyPub0: false });
   if (!pub) throw new Error('нет подготовленной записи публикации для отметки готовности');
   if (pub.mode === 'work') {
+    let activeOp = null;
+    try {
+      const opRaw = readRegularFile(operationPath(realRoot));
+      if (opRaw !== null) activeOp = JSON.parse(opRaw);
+    } catch { activeOp = null; }
     const installDir = path.join(realRoot, 'landing/install');
     if (stat(installDir)?.isDirectory()) {
       for (const name of fs.readdirSync(installDir).filter(f => f.endsWith('.progress.json'))) {
         const progress = JSON.parse(readRegularFile(path.join(installDir, name)));
+        const readyByOp = Boolean(activeOp && progress.operationId === activeOp.id &&
+          ['installed', 'rolled-back'].includes(activeOp.outcome) && !progress.pauseActive);
+        if (readyByOp) continue;
         if (!['installed', 'rolled-back'].includes(progress.outcome) || progress.pauseActive) {
           throw new Error('нельзя отметить готовность публикации при незавершённой установке или активной паузе');
         }
@@ -2224,6 +2232,7 @@ export function removeSettingsHook(settingsFile, tag, { removeEmptyFile = false,
 
 const BOUNDARY_FILES = [
   'workbench-boundary.mjs',
+  'workbench-operation.mjs',
   'workbench-publication.mjs',
   'workbench-transition-proof.mjs',
 ];

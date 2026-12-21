@@ -16,6 +16,7 @@ import { isWrite, linearScope, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { classifySession, hasValidAdoption, isSupportedClaudeVersion, MIN_CLAUDE_VERSION, probesBaseDir, readProbeManifest, readPublication, readSessionProcessRecord, resolveSessionPublication, validProbeLabel } from './workbench-publication.mjs';
+import { checkOperationEntryBan } from './workbench-operation.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { digest, isMain } from './runtime.mjs';
 
@@ -33,11 +34,19 @@ const json = (file, before) => JSON.parse(bytes(file, before));
 const journal = file => bytes(file).split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
 
 function closedInstall() {
+  // U11 new entry gate: block entering orchestrator role from first lock until readyAt.
+  const opBan = checkOperationEntryBan(root);
+  need(!opBan.blocked, opBan.reason ?? 'установка ещё не завершена');
   const dir = path.join(root, 'landing/install');
   if (!stat(dir)) return;
   need(fs.realpathSync(dir) === dir, 'неверная папка установки');
   for (const name of fs.readdirSync(dir).filter(file => file.endsWith('.progress.json'))) {
     const progress = json(path.join(dir, name));
+    // Recognize the micro-window between readyAt and progress.outcome write for our own ready operation.
+    if (opBan.operation?.readyAt && progress.operationId === opBan.operation.id &&
+        ['installed', 'rolled-back'].includes(opBan.operation.outcome) && !progress.pauseActive) {
+      continue;
+    }
     need(['installed', 'rolled-back'].includes(progress.outcome) && !progress.pauseActive, 'установка ещё не завершена');
   }
 }
