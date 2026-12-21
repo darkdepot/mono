@@ -7,7 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { test } from "./test-fixtures/shard.mjs";
 import { atomicJson, processStart, readJson, withLock } from "./runtime.mjs";
 import { retireState, retireFiles } from "./orchestrator/command-state.mjs";
-import { groupState, stopAttempt } from "./orchestrator/retire.mjs";
+import { checkStandaloneWorktree, groupState, isRepoWorktree, stopAttempt } from "./orchestrator/retire.mjs";
 import { guardScratch, processTableAvailable, reapScratch } from "./test-fixtures/fixture-processes.mjs";
 
 const script = path.resolve("scripts/orchestrator/retire.mjs");
@@ -384,4 +384,201 @@ test("collectorStop with a verified identity refuses a lock that names another p
   // The same identity passes and is signalled.
   collectorStop({ root: f.root, issue: ISSUE, attempt: 1 }, "SIGKILL", { reclaimStale: false, expect: { pid: planted.pid, procStart: planted.procStart } });
   assert.ok(await gone(planted.pid));
+});
+
+test("MONO-862 isRepoWorktree distinguishes own linked worktrees from foreign repos, plain dirs, symlinks and forged gitfiles", t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-retire-iswt-")));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const gitEnv = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_TEMPLATE_DIR: "" };
+  const git = (cwd, ...args) => {
+    const res = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], { env: gitEnv, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    return res.stdout.trim();
+  };
+  const initRepo = dir => {
+    fs.mkdirSync(dir, { recursive: true });
+    git(dir, "init", "-q");
+    git(dir, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "init");
+  };
+  const repoA = path.join(scratch, "repo-a"), repoB = path.join(scratch, "repo-b");
+  initRepo(repoA); initRepo(repoB);
+  const wt = path.join(repoA, ".worktrees", "Q-1");
+  const sibling = path.join(repoA, ".worktrees", "Q-2");
+  git(repoA, "worktree", "add", "-q", "-b", "mono/q-1", wt);
+  git(repoA, "worktree", "add", "-q", "-b", "mono/q-2", sibling);
+
+  assert.equal(isRepoWorktree(repoA, repoA), true);
+  assert.equal(isRepoWorktree(repoA, wt), true);
+  // Inherited GIT_DIR / GIT_COMMON_DIR must not spoof ownership.
+  const prevGitDir = process.env.GIT_DIR, prevCommon = process.env.GIT_COMMON_DIR;
+  t.after(() => {
+    if (prevGitDir === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = prevGitDir;
+    if (prevCommon === undefined) delete process.env.GIT_COMMON_DIR; else process.env.GIT_COMMON_DIR = prevCommon;
+  });
+  process.env.GIT_DIR = path.join(repoA, ".git");
+  process.env.GIT_COMMON_DIR = path.join(repoA, ".git");
+  assert.equal(isRepoWorktree(repoA, repoB), false);
+  delete process.env.GIT_DIR; delete process.env.GIT_COMMON_DIR;
+
+  // Linked worktree of repoB placed anywhere is rejected.
+  const wtB = path.join(scratch, "wt-b");
+  git(repoB, "worktree", "add", "-q", "-b", "mono/b", wtB);
+  assert.equal(isRepoWorktree(repoA, wtB), false);
+
+  // Symlink pointing to genuine worktree is rejected (even with a trailing slash).
+  const linkWt = path.join(repoA, ".worktrees", "Q-link");
+  fs.symlinkSync(wt, linkWt);
+  assert.equal(isRepoWorktree(repoA, linkWt), false);
+  assert.equal(isRepoWorktree(repoA, `${linkWt}/`), false);
+  // Dangling symlink and missing path are rejected.
+  const dangling = path.join(repoA, ".worktrees", "Q-dangling");
+  fs.symlinkSync(path.join(scratch, "missing"), dangling);
+  assert.equal(isRepoWorktree(repoA, dangling), false);
+  assert.equal(isRepoWorktree(repoA, path.join(repoA, ".worktrees", "Q-missing")), false);
+
+  // Plain subdir inside repoA is rejected.
+  const plain = path.join(repoA, ".worktrees", "Q-plain");
+  fs.mkdirSync(plain, { recursive: true });
+  assert.equal(isRepoWorktree(repoA, plain), false);
+
+  // Forged .git file pointing to repoA/.git or sibling's admin dir is rejected.
+  fs.writeFileSync(path.join(plain, ".git"), "gitdir: ../../.git\n");
+  assert.equal(isRepoWorktree(repoA, plain), false);
+  fs.writeFileSync(path.join(plain, ".git"), fs.readFileSync(path.join(sibling, ".git"), "utf8"));
+  assert.equal(isRepoWorktree(repoA, plain), false);
+
+  // Symlinked .git inside directory is rejected.
+  fs.rmSync(path.join(plain, ".git"));
+  fs.symlinkSync(path.join(wt, ".git"), path.join(plain, ".git"));
+  assert.equal(isRepoWorktree(repoA, plain), false);
+
+  // Independent repo B at exact .worktrees/Q-1 path after removing genuine worktree is rejected.
+  git(repoA, "worktree", "remove", "--force", wt);
+  initRepo(wt);
+  assert.equal(isRepoWorktree(repoA, wt), false);
+
+  // Legacy entry without config fails closed even when repoA/.git/config is damaged.
+  const savedGitConfig = fs.readFileSync(path.join(repoA, ".git", "config"), "utf8");
+  fs.writeFileSync(path.join(repoA, ".git", "config"), "[broken\n");
+  assert.throws(() => checkStandaloneWorktree({ worktree: wt }), /not a worktree/u);
+  assert.throws(() => checkStandaloneWorktree({ worktree: `${wt}/` }), /not a worktree/u);
+  // Missing worktree folder still passes without fallback reads.
+  fs.rmSync(wt, { recursive: true, force: true });
+  assert.doesNotThrow(() => checkStandaloneWorktree({ worktree: wt }));
+  fs.writeFileSync(path.join(repoA, ".git", "config"), savedGitConfig);
+  // Non-git fixture path (not under .worktrees and no .agents config) still passes.
+  const nonGit = path.join(scratch, "worktree");
+  fs.mkdirSync(nonGit, { recursive: true });
+  assert.doesNotThrow(() => checkStandaloneWorktree({ worktree: nonGit }));
+});
+
+test("MONO-862 standalone retire checks Git worktree ownership before using fallback reports", { skip }, async t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-retire-wt-")));
+  guardScratch(scratch);
+  t.after(async () => { await reapScratch(scratch, { graceMs: 0 }); fs.rmSync(scratch, { recursive: true, force: true }); });
+  const gitEnv = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_TEMPLATE_DIR: "" };
+  const git = (cwd, ...args) => {
+    const res = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], { env: gitEnv, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    return res.stdout.trim();
+  };
+  const initRepo = dir => {
+    fs.mkdirSync(dir, { recursive: true });
+    git(dir, "init", "-q");
+    git(dir, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "init");
+  };
+  const repoA = path.join(scratch, "repo-a"), root = path.join(scratch, "root");
+  const worktree = path.join(repoA, ".worktrees", ISSUE);
+  const config = path.join(repoA, ".agents", "mono-workflow.config.json");
+  initRepo(repoA);
+  atomicJson(config, { projectName: "demo" });
+  fs.mkdirSync(path.join(root, "reports"), { recursive: true });
+  fs.writeFileSync(path.join(scratch, "sleeper.mjs"), "setInterval(() => {}, 1000);\n");
+  const startWorker = () => {
+    const child = spawn(process.execPath, [path.join(scratch, "sleeper.mjs")], { detached: true, stdio: "ignore" });
+    child.unref();
+    return { pid: child.pid, procStart: processStart(child.pid), processGroup: child.pid };
+  };
+  const runRetire = attempt => spawnSync(process.execPath, [script, "--root", root, "--issue", ISSUE, "--attempt", String(attempt), "--mode", "retry"],
+    { encoding: "utf8", env: { ...process.env, MONO_RETIRE_WAIT_MS: "400" } });
+
+  const worker1 = startWorker();
+  const entry1 = { issue: ISSUE, attempt: 1, stage: "mono-deliver", config, worktree, pid: worker1.pid, procStart: worker1.procStart,
+    packVersion: "fixture", surfaceRevision: 4, spawned_at: "2026-12-01T00:00:00Z" };
+  atomicJson(path.join(root, "workers.json"), { [ISSUE]: entry1 });
+  atomicJson(path.join(root, "reports", `${ISSUE}-a1.json`), { issue: ISSUE, attempt: 1 });
+
+  // 1. Independent Git repository B at A's worktree path: refused before stopping worker or moving B's report.
+  initRepo(worktree);
+  const foreignReport = path.join(worktree, ".orchestrator", `${ISSUE}-phase-preflight.json`);
+  atomicJson(foreignReport, { issue: ISSUE, attempt: 1, phase: "preflight", foreign: true });
+  let res = runRetire(1);
+  assert.equal(res.status, 2, res.stdout + res.stderr);
+  assert.match(res.stdout, /not a worktree/u);
+  assert.ok(alive(worker1.pid), "worker must not be signalled on worktree mismatch");
+  assert.deepEqual(readJson(foreignReport), { issue: ISSUE, attempt: 1, phase: "preflight", foreign: true });
+  assert.equal(readJson(path.join(root, "workers.json"))[ISSUE]?.attempt, 1);
+
+  // Crash-recovery plan replay referencing the replaced worktree is also refused before touching B.
+  const planFile = retireFiles(root, ISSUE, 1).plan;
+  atomicJson(planFile, {
+    issue: ISSUE, attempt: 1, mode: "retry", entry: entry1, verdict: { head: null, run: null, rolledBack: [] },
+    stopped: [], left: [], moves: [
+      { from: foreignReport, to: path.join(retireFiles(root, ISSUE, 1).archive, "fallback", `${ISSUE}-phase-preflight.json`), digest: null },
+    ],
+  });
+  res = runRetire(1);
+  assert.equal(res.status, 2, res.stdout + res.stderr);
+  assert.match(res.stdout, /not a worktree/u);
+  assert.deepEqual(readJson(foreignReport), { issue: ISSUE, attempt: 1, phase: "preflight", foreign: true });
+  fs.rmSync(planFile, { force: true });
+
+  // 1b. Legacy entry without config when repoA/.git/config is damaged and repo B sits at .worktrees/<ISSUE>: also refused.
+  const savedGitConfig = fs.readFileSync(path.join(repoA, ".git", "config"), "utf8");
+  const { config: _omitConfig, ...legacyEntry } = entry1;
+  atomicJson(path.join(root, "workers.json"), { [ISSUE]: legacyEntry });
+  fs.writeFileSync(path.join(repoA, ".git", "config"), "[broken\n");
+  res = runRetire(1);
+  assert.equal(res.status, 2, res.stdout + res.stderr);
+  assert.match(res.stdout, /not a worktree/u);
+  assert.ok(alive(worker1.pid), "worker must not be signalled when legacy repo git config is damaged");
+  assert.deepEqual(readJson(foreignReport), { issue: ISSUE, attempt: 1, phase: "preflight", foreign: true });
+  assert.equal(readJson(path.join(root, "workers.json"))[ISSUE]?.attempt, 1);
+  fs.writeFileSync(path.join(repoA, ".git", "config"), savedGitConfig);
+  atomicJson(path.join(root, "workers.json"), { [ISSUE]: entry1 });
+
+  // 2. Forged .git file pointing to repo A's .git: refused, file untouched.
+  fs.rmSync(worktree, { recursive: true, force: true });
+  atomicJson(foreignReport, { issue: ISSUE, attempt: 1, phase: "preflight", forged: true });
+  fs.writeFileSync(path.join(worktree, ".git"), "gitdir: ../../.git\n");
+  res = runRetire(1);
+  assert.equal(res.status, 2, res.stdout + res.stderr);
+  assert.match(res.stdout, /not a worktree/u);
+  assert.ok(alive(worker1.pid));
+  assert.deepEqual(readJson(foreignReport), { issue: ISSUE, attempt: 1, phase: "preflight", forged: true });
+
+  // 3. Genuine linked worktree of repo A: stops worker and archives fallback report.
+  fs.rmSync(worktree, { recursive: true, force: true });
+  git(repoA, "worktree", "add", "-q", "-b", `mono/${ISSUE.toLowerCase()}`, worktree);
+  const ownReport = path.join(worktree, ".orchestrator", `${ISSUE}-phase-preflight.json`);
+  atomicJson(ownReport, { issue: ISSUE, attempt: 1, phase: "preflight", own: true });
+  res = runRetire(1);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.ok(await gone(worker1.pid));
+  assert.equal(fs.existsSync(ownReport), false);
+  assert.deepEqual(readJson(path.join(retireFiles(root, ISSUE, 1).archive, "fallback", `${ISSUE}-phase-preflight.json`)),
+    { issue: ISSUE, attempt: 1, phase: "preflight", own: true });
+  assert.equal(readJson(path.join(root, "workers.json"))[ISSUE], undefined);
+
+  // 4. Absent worktree folder: retirement succeeds cleanly.
+  git(repoA, "worktree", "remove", "--force", worktree);
+  assert.equal(fs.existsSync(worktree), false);
+  const worker2 = startWorker();
+  atomicJson(path.join(root, "workers.json"), { [ISSUE]: { ...entry1, attempt: 2, pid: worker2.pid, procStart: worker2.procStart } });
+  atomicJson(path.join(root, "reports", `${ISSUE}-a2.json`), { issue: ISSUE, attempt: 2 });
+  res = runRetire(2);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.ok(await gone(worker2.pid));
+  assert.ok(fs.existsSync(path.join(retireFiles(root, ISSUE, 2).archive, "reports", `${ISSUE}-a2.json`)));
+  assert.equal(readJson(path.join(root, "workers.json"))[ISSUE], undefined);
 });

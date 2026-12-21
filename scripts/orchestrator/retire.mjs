@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { atomicJson, canonical, readJson, reclaimLock, lockTreeDead, processTable, processStart, processStartEpoch, readProcessAttemptReference, syncDir, isMain } from "../runtime.mjs";
 import { commandFlags, allowedFlags, confirmedShip, retireFiles } from "./command-state.mjs";
@@ -230,6 +230,84 @@ function hostState(record, rows) {
   return leader && !sameStart(leader.procStart, record.procStart) ? "stopped" : "live";
 }
 
+// ---- worktree ownership (MONO-862) -----------------------------------------------------------------------
+const GIT_SAFE = ["--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
+const gitEnv = () => ({ PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "" });
+function gitRevParse(cwd, ...args) {
+  const result = spawnSync("git", [...GIT_SAFE, "-C", cwd, "rev-parse", "--path-format=absolute", ...args], {
+    encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "ignore"], timeout: 5000,
+  });
+  return result.status === 0 ? result.stdout.trimEnd().split("\n") : null;
+}
+function readGitFileLine(file) {
+  const before = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!before?.isFile() || before.nlink !== 1) return null;
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  const fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== before.dev || stat.ino !== before.ino ||
+        stat.size <= 0 || stat.size > 65536) return null;
+    const bytes = Buffer.alloc(stat.size + 1);
+    if (fs.readSync(fd, bytes) !== stat.size) return null;
+    const value = bytes.subarray(0, stat.size).toString("utf8").replace(/\r?\n$/u, "");
+    return value && !/[\0\r\n]/u.test(value) ? value : null;
+  } finally { fs.closeSync(fd); }
+}
+export function isRepoWorktree(repo, worktree) {
+  try {
+    repo = path.resolve(repo);
+    worktree = path.resolve(worktree);
+    if (!fs.lstatSync(repo).isDirectory() || !fs.lstatSync(worktree).isDirectory()) return false;
+    const realRepo = fs.realpathSync(repo), realWorktree = fs.realpathSync(worktree);
+    const repoInfo = gitRevParse(realRepo, "--show-toplevel", "--absolute-git-dir", "--git-common-dir");
+    const wtInfo = gitRevParse(realWorktree, "--show-toplevel", "--absolute-git-dir", "--git-common-dir");
+    if (!repoInfo || repoInfo.length !== 3 || !wtInfo || wtInfo.length !== 3) return false;
+    const [repoTop, repoGitDir, repoCommon] = repoInfo.map(p => fs.realpathSync(p));
+    const [wtTop, wtGitDir, wtCommon] = wtInfo.map(p => fs.realpathSync(p));
+    if (repoTop !== realRepo || wtTop !== realWorktree || wtCommon !== repoCommon) return false;
+    if (realWorktree === realRepo) return wtGitDir === repoGitDir;
+    const dotGit = path.join(realWorktree, ".git");
+    const link = readGitFileLine(dotGit);
+    if (!link?.startsWith("gitdir: ") || link.length <= 8) return false;
+    const adminDir = path.resolve(realWorktree, link.slice(8));
+    if (!fs.lstatSync(adminDir).isDirectory()) return false;
+    const realAdmin = fs.realpathSync(adminDir);
+    const worktreesDir = path.join(repoCommon, "worktrees");
+    if (realAdmin !== wtGitDir || !fs.lstatSync(worktreesDir).isDirectory() || path.dirname(realAdmin) !== worktreesDir) return false;
+    const commonLine = readGitFileLine(path.join(realAdmin, "commondir"));
+    const reverseLine = readGitFileLine(path.join(realAdmin, "gitdir"));
+    if (!commonLine || !reverseLine) return false;
+    const linkedCommon = fs.realpathSync(path.resolve(realAdmin, commonLine));
+    const reverseTarget = path.resolve(realAdmin, reverseLine);
+    return linkedCommon === repoCommon &&
+      path.basename(reverseTarget) === ".git" &&
+      fs.realpathSync(path.dirname(reverseTarget)) === realWorktree &&
+      fs.realpathSync(reverseTarget) === dotGit;
+  } catch { return false; }
+}
+function expectedRepo(entry) {
+  if (typeof entry?.config === "string" && path.isAbsolute(entry.config)) {
+    const cfg = path.resolve(entry.config);
+    if (path.basename(path.dirname(cfg)) === ".agents" && path.basename(cfg) === "mono-workflow.config.json")
+      return path.dirname(path.dirname(cfg));
+  }
+  if (typeof entry?.worktree === "string" && path.isAbsolute(entry.worktree)) {
+    const wt = path.resolve(entry.worktree);
+    if (path.basename(path.dirname(wt)) === ".worktrees") return path.dirname(path.dirname(wt));
+  }
+  return null;
+}
+export function checkStandaloneWorktree(entry) {
+  const repo = expectedRepo(entry);
+  if (!repo || !path.isAbsolute(entry?.worktree ?? "")) return;
+  const worktree = path.resolve(entry.worktree);
+  if (!present(worktree)) return;
+  if (!isRepoWorktree(repo, worktree)) refuse(`${worktree} exists but is not a worktree of ${repo}`);
+  const fallback = path.join(worktree, ".orchestrator");
+  if (present(fallback) && !fs.lstatSync(fallback).isDirectory()) refuse(`${fallback} is not a directory`);
+}
+
 // ---- moves -----------------------------------------------------------------------------------------------
 // Files and folders KEY-…: every attempt token (a word a<number>) equals N, or there is none and the report
 // inside names this issue and attempt. Anything else stays and is named.
@@ -387,7 +465,11 @@ function checkRetirement(owner, options, files, entry, plan) {
   };
   const physical = folder => {
     for (let p = folder; p !== path.dirname(p); p = path.dirname(p)) {
-      if (present(p)) { allowed(fs.realpathSync(p) === p); break; }
+      if (present(p)) {
+        let real; try { real = fs.realpathSync(p); } catch { allowed(false); }
+        allowed(real === p);
+        break;
+      }
     }
   };
   function check(row) {
@@ -404,6 +486,10 @@ function checkRetirement(owner, options, files, entry, plan) {
   }
   const sources = { reports: path.join(root, "reports"), fallback: path.join(worktree, ".orchestrator") };
   for (const folder of [...Object.values(sources), files.archive]) physical(folder);
+  if (present(worktree)) {
+    allowed(isRepoWorktree(owner.productRoot, worktree));
+    if (present(sources.fallback)) allowed(fs.lstatSync(sources.fallback).isDirectory());
+  }
   if (entry?.attempt === attempt) check(entry);
   if (!plan) return;
   allowed(plan.issue === issue && plan.attempt === attempt);
@@ -434,12 +520,17 @@ export async function retire(options) {
     if (fs.existsSync(files.receipt)) return finalize(options, readJson(files.receipt));
     if (plan && !plan.completedAt) {
       if (plan.issue !== issue || plan.attempt !== attempt) refuse("retire plan names another attempt");
+      if (!owner) checkStandaloneWorktree(plan.entry);
       return finish(options, plan); // The mode was checked before the plan; it is not checked again.
     }
     if (entry?.attempt !== attempt) return `retire: ${issue} a${attempt} is not in the registry; nothing changed`;
     if (entry.stage !== "mono-deliver") refuse(`registry entry of ${issue} is not a delivery attempt`);
+    if (!owner) checkStandaloneWorktree(entry);
     const verdict = checkMode(options, entry);
     const stopped = await stopAttempt(root, issue, attempt, entry);
+    // Re-check after stopping attempt processes in case the worktree changed during the stop wait.
+    if (owner) checkRetirement(owner, options, files, entry, plan);
+    else checkStandaloneWorktree(entry);
     const { moves, left } = composeMoves(root, issue, attempt, entry);
     const next = { issue, attempt, mode: options.mode, verdict, closeout: options.closeout, repair: options.repair, entry, stopped, moves, left, createdAt: new Date().toISOString() };
     atomicJson(files.plan, next);
