@@ -15,6 +15,7 @@ import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublicat
 import { isWrite, linearScope, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
+import { classifySession, hasValidAdoption, isSupportedClaudeVersion, MIN_CLAUDE_VERSION, probesBaseDir, readProbeManifest, readPublication, readSessionProcessRecord, resolveSessionPublication, validProbeLabel } from './workbench-publication.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { digest, isMain } from './runtime.mjs';
 
@@ -44,7 +45,7 @@ function closedInstall() {
 function uniqueDefinition(ctx, name) {
   const options = { home, allowedOwners: ctx.allowedOwners };
   const file = path.join(agentsDir(ctx.configDir, options), name + '.md');
-  const role = checkWorkbenchRole(ctx.bundle, name, bytes(file, ctx.started));
+  const role = checkWorkbenchRole(ctx.bundle, name, bytes(file, ctx.fileBefore ?? ctx.started));
   // Project definitions take precedence. Also catch an alias in a nested
   // agents folder with a different filename but the same frontmatter name.
   const dirs = [path.dirname(file), '/Library/Application Support/ClaudeCode/agents'];
@@ -182,14 +183,14 @@ export function readSessionTimeline(file, session, cwd, expectedStart, options =
           if (candidate.fromMemory && cp.main && verifyParentCheckedDirs(cwd, cp.state.checkedDirs)) {
             return assertParentLinearTools(cp.started, cp.main, expectedStart, options);
           }
-          const restored = createParentTimeline(session, cwd, cp.state);
+          const restored = createParentTimeline(session, cwd, cp.state, { allowAdoptedRoleDelta: Boolean(options.allowAdoptedRoleDelta) });
           if (restored) {
             const result = finishParentTimeline(restored, expectedStart, options);
             parentJournalMemory.set(file, { ...cp, started: result.started, main: result.main });
             return result;
           }
         } else {
-          const restored = createParentTimeline(session, cwd, cp.state);
+          const restored = createParentTimeline(session, cwd, cp.state, { allowAdoptedRoleDelta: Boolean(options.allowAdoptedRoleDelta) });
           if (restored) {
             const lastNl = tail.lastIndexOf(0x0a);
             let commitOffset = cp.offset;
@@ -227,7 +228,7 @@ export function readSessionTimeline(file, session, cwd, expectedStart, options =
 
     // Full streaming read fallback (cold start, replaced/truncated file, or tampered prefix).
     parentJournalMemory.delete(file);
-    const state = createParentTimeline(session, cwd);
+    const state = createParentTimeline(session, cwd, null, { allowAdoptedRoleDelta: Boolean(options.allowAdoptedRoleDelta) });
     const hash = crypto.createHash('sha256');
     const readBuf = Buffer.allocUnsafe(Math.min(JOURNAL_CHUNK_BYTES, Math.max(fdStat.size, 65536)));
     let pos = 0, committedOffset = 0, carryParts = [];
@@ -277,19 +278,29 @@ export function readSessionTimeline(file, session, cwd, expectedStart, options =
 
 function refreshContext(ctx) {
   if (ctx.client !== 'claude') return ctx;
-  return { ...ctx, main: readSessionTimeline(ctx.file, ctx.session, ctx.cwd, ctx.started).main };
+  return { ...ctx, main: readSessionTimeline(ctx.file, ctx.session, ctx.cwd, ctx.started, { allowAdoptedRoleDelta: Boolean(ctx.adopted) }).main };
 }
 
-function sessionContext(requested, probe = false, budget, { allowInitialLinear = false } = {}) {
+function resolvePointerProbeRoot(pointer) {
+  if (pointer === path.join(probeRoot, 'workbench/ready.json')) return probeRoot;
+  const base = probesBaseDir(home);
+  if (typeof pointer !== 'string' || !pointer.startsWith(base + path.sep) || !pointer.endsWith('/workbench/ready.json')) return null;
+  const rel = pointer.slice(base.length + 1, -'/workbench/ready.json'.length);
+  if (!validProbeLabel(rel)) return null;
+  const candidate = path.join(base, rel);
+  return readProbeManifest(candidate, { expectedLabel: rel }) ? candidate : null;
+}
+
+function sessionContext(requested, probe = false, budget, { allowInitialLinear = false, probeRootOverride = null } = {}) {
   const cwd = fs.realpathSync('.');
-  const readyFile = path.join(probe ? probeRoot : root, 'workbench/ready.json');
-  if (!probe) need(stat(readyFile), NOT_INSTALLED);
   const resolved = workbenchSession(cwd, budget, () => sessionDirectory(home), (id, client) => {
     need(validId(id) && (requested === undefined || requested === id) &&
       (client === 'antigravity' || !process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === id), 'другая сессия Workbench');
   });
   if (resolved.client === 'antigravity') {
     need(!probe, 'приватная проба Workbench доступна только для Claude');
+    const readyFile = path.join(root, 'workbench/ready.json');
+    need(stat(readyFile), NOT_INSTALLED);
     const { session, started } = resolved;
     closedInstall();
     const ready = json(readyFile, started);
@@ -305,30 +316,95 @@ function sessionContext(requested, probe = false, budget, { allowInitialLinear =
   const { session, configDir } = resolved;
   const file = sessionTranscript(session, cwd, { CLAUDE_CONFIG_DIR: configDir });
   need(file, 'нет журнала текущей сессии');
+
+  // U27: Classify session by Claude ID (never PID) to choose its root (work or probe)
+  // and enforce isolation before reading publication state.
+  const realHome = fs.realpathSync(home);
+  const proc = readSessionProcessRecord(configDir, session, { checkAlive: false });
+  const regMs = proc.record?.procStart ? (typeof proc.record.procStart === 'number'
+    ? (proc.record.procStart > 1e12 ? proc.record.procStart : proc.record.procStart * 1000)
+    : Date.parse(String(proc.record.procStart).endsWith('Z') ? proc.record.procStart : proc.record.procStart + ' UTC')) : NaN;
+  const workPub = (() => {
+    try { return readPublication(root, { home: realHome, mode: 'work', allowLegacyPub0: true }); }
+    catch { return null; }
+  })();
+  const cls = classifySession({
+    home: realHome,
+    claudeId: session,
+    authentic: true,
+    journalFile: file,
+    regMs,
+    workPublication: workPub,
+  });
+  need(cls.membership !== 'isolated', cls.isolatedReason ?? 'тестовая сессия изолирована');
+
+  // Resolve target root: explicit labeled probe override -> U27 probe root -> legacy probe -> work root.
+  let sessionRoot = root;
+  let effectiveProbe = Boolean(probe);
+  let activePublication = workPub;
+  if (probeRootOverride) {
+    sessionRoot = probeRootOverride;
+    effectiveProbe = true;
+    activePublication = readPublication(sessionRoot, { home: realHome, mode: 'probe', allowLegacyPub0: false });
+  } else if (cls.membership === 'probe') {
+    const resolvedPub = resolveSessionPublication({
+      home: realHome,
+      classification: cls,
+      workPublication: workPub,
+      requestedMode: !probe && cls.purpose === 'acceptance' && workPub?.ready && !workPub.legacyPub0 ? 'work' : 'probe',
+    });
+    need(resolvedPub.ok, resolvedPub.reason);
+    sessionRoot = resolvedPub.root;
+    effectiveProbe = resolvedPub.publication.mode === 'probe';
+    activePublication = resolvedPub.publication;
+  } else if (probe) {
+    sessionRoot = probeRoot;
+    effectiveProbe = true;
+    activePublication = null;
+  }
+
+  const readyFile = path.join(sessionRoot, 'workbench/ready.json');
+  if (!effectiveProbe) need(stat(readyFile), NOT_INSTALLED);
+  if (activePublication && !activePublication.legacyPub0) {
+    need(activePublication.ready && activePublication.readyAt, 'публикация ещё не готова');
+    if (proc.found && proc.record?.version !== undefined) {
+      need(isSupportedClaudeVersion(proc.record.version, MIN_CLAUDE_VERSION),
+        `версия процесса Claude (${proc.record.version}) ниже ${MIN_CLAUDE_VERSION}`);
+    }
+  }
+
+  // Determine adoption before reading timeline so post-compaction role deltas are accepted for adopted sessions.
+  const readyRaw = stat(readyFile) ? bytes(readyFile) : null;
+  need(readyRaw !== null, effectiveProbe ? 'нет обычного файла, подготовленного до старта сессии' : NOT_INSTALLED);
+  const readyPreview = JSON.parse(readyRaw);
+  const profile = sessionProfile(readyPreview, realHome, configDir);
+  const adopted = Boolean(activePublication && !activePublication.legacyPub0 &&
+    hasValidAdoption({ root: sessionRoot, publication: activePublication, profile, claudeId: session, journalFile: file }));
+
   let started, main;
   try {
-    ({ started, main } = readSessionTimeline(file, session, cwd, undefined, { allowInitialLinear }));
+    ({ started, main } = readSessionTimeline(file, session, cwd, undefined, { allowInitialLinear, allowAdoptedRoleDelta: adopted }));
   } catch (error) {
     if (error.initialLinearPending || (allowInitialLinear && error instanceof SyntaxError)) {
       error.pendingSession = { file, session, cwd, started: error.started };
     }
     throw error;
   }
-  if (!probe) closedInstall();
-  const ready = json(readyFile, started);
-  const realHome = fs.realpathSync(home);
-  const profile = sessionProfile(ready, realHome, configDir);
+  if (!effectiveProbe) closedInstall();
+  const fileBefore = adopted ? Infinity : started;
+  const ready = json(readyFile, fileBefore);
   const allowedOwners = readyProfiles(ready, realHome).map(p => p.dir);
-  need(ready.packRoots[profile] === pack && ready.mode === (probe ? 'probe' : 'work'), 'не совпадает пакет');
+  need(ready.packRoots[profile] === pack && ready.mode === (effectiveProbe ? 'probe' : 'work'), 'не совпадает пакет');
   need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
-  const bundle = verifyWorkPair(cwd, ready, profile);
+  const bundle = verifyWorkPair(cwd, ready, profile, fileBefore, { probeRoot: effectiveProbe ? sessionRoot : undefined });
   const { binding } = bundle;
-  need(bytes(bundle.hook.path, started) === bundle.hook.bytes, binding.product + ': устаревшая защита');
+  need(bytes(bundle.hook.path, fileBefore) === bundle.hook.bytes, binding.product + ': устаревшая защита');
   const state = path.join(path.dirname(root), binding.product);
   need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
   need(!process.env.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_SUBAGENT_MODEL,
     'переопределена модель или усилие');
-  return { client: 'claude', bundle, state, main, file, session, cwd, started, configDir, allowedOwners,
+  return { client: 'claude', bundle, state, main, file, session, cwd, started, fileBefore, adopted,
+    publication: activePublication, sessionRoot, configDir, allowedOwners,
     agents: path.join(path.dirname(file), session, 'subagents') };
 }
 
@@ -934,9 +1010,10 @@ export async function guard(name, input, pointer) {
       'нет идентификатора текущего вызова');
     for (;;) {
       try {
-        const probe = pointer === path.join(probeRoot, 'workbench/ready.json');
+        const probeDir = resolvePointerProbeRoot(pointer);
+        const probe = Boolean(probeDir);
         need(probe || pointer === path.join(root, 'workbench/ready.json'), 'неверное расположение защиты');
-        ctx = sessionContext(input.session_id, probe, budget);
+        ctx = sessionContext(input.session_id, probe, budget, { probeRootOverride: probeDir && probeDir !== probeRoot ? probeDir : null });
         need(ctx.client !== 'antigravity', 'защита PreToolUse требует сессию Claude Workbench');
         // Claude may report the configured spelling of HOME. Accept only
         // that exact second spelling of the already verified session log.
@@ -995,10 +1072,11 @@ export function checkLaunch(options, route, budget) {
     if (!route) {
       need(options.file && options.file === path.join(ctx.bundle.productRoot, CONFIG_FILE),
         'нужны настройки зарегистрированного продукта');
-      return;
+      return { adopted: Boolean(ctx.adopted), publication: ctx.publication ?? null };
     }
     need(ctx.client !== 'antigravity', 'проверка определения роли Claude требует сессию Claude Workbench');
     launch(ctx, { ...options, target: options.target && JSON.parse(options.target) }, route);
+    return { adopted: Boolean(ctx.adopted), publication: ctx.publication ?? null };
   } catch (error) { throw diagnostic(options.role, error, ctx?.bundle.product); }
 }
 

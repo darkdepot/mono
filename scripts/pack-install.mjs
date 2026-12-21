@@ -19,7 +19,8 @@ import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
-import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot } from './workbench-install.mjs';
+import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication } from './workbench-install.mjs';
+import { JQ_DEFAULT_BIN, buildU3HookEntry, checkLiveClaudeVersions, checkRegistryBeforeSelection, discoverKnownSessionIds, installBoundaryScript, removeSettingsHook, upsertSettingsHook, verifyJq } from './workbench-publication.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 import { parseGithubRepo, readAndValidateReleaseRecord, readCommitVerificationStatus, releaseVerificationRequired } from './pack-release.mjs';
 
@@ -1097,6 +1098,66 @@ async function installMultiPlace(input, overrides = {}) {
         if (scoped.sha !== project.sha) throw new Error('Workbench: изменился тег проекта');
         return { ...desired, project: { ...scoped, folder: project.folder } };
       };
+      const pubSupported = Boolean(wb && expected.tree.has('scripts/workbench-publication.mjs'));
+      let knownSessionIds = [];
+      let selectedAt = null;
+      const cleanupNewU3Settings = (onlyPlace = null) => {
+        if (!Array.isArray(progress.workbench?.u3Settings)) return;
+        const remaining = [];
+        for (const item of progress.workbench.u3Settings) {
+          if (onlyPlace && item.place !== onlyPlace) {
+            remaining.push(item);
+            continue;
+          }
+          if (item.hadEntry) continue;
+          try {
+            removeSettingsHook(path.join(item.place, 'settings.json'), 'work', {
+              removeEmptyFile: !item.existed,
+              preserveHooks: Boolean(item.hadHooks),
+              preservePreToolUse: Boolean(item.hadPreToolUse),
+            });
+          } catch { /* rollback continues to other places */ }
+        }
+        if (remaining.length) progress.workbench.u3Settings = remaining;
+        else delete progress.workbench.u3Settings;
+        persist();
+      };
+      if (pubSupported && !resumingRollback) {
+        verifyJq(options.jqBin ?? JQ_DEFAULT_BIN);
+        checkRegistryBeforeSelection(wb.root, options.home);
+        knownSessionIds = discoverKnownSessionIds({ profiles: wb.profiles, monoRoot: wb.root });
+        const unsupportedClaude = checkLiveClaudeVersions(wb.profiles, {
+          knownSessionIds: new Set(knownSessionIds),
+          checkAlive: options.checkLiveClaudeAlive ?? true,
+        });
+        if (unsupportedClaude.length) {
+          const desc = unsupportedClaude.map(u => `${u.profile}/${u.claudeId ?? 'pid:' + u.pid} (${u.reason})`).join('; ');
+          throw new Error('Workbench: неподдерживаемая версия процесса Claude: ' + desc);
+        }
+        selectedAt = new Date().toISOString();
+        const { script: boundaryScript } = installBoundaryScript(wb.root, path.dirname(fileURLToPath(import.meta.url)));
+        if (!Array.isArray(progress.workbench.u3Settings)) {
+          const u3Settings = [];
+          for (const prof of wb.profiles) {
+            const entry = buildU3HookEntry({
+              tag: 'work',
+              sessionIds: knownSessionIds,
+              root: wb.root,
+              monoRoot: wb.root,
+              profile: prof.name,
+              configDir: prof.dir,
+              mode: 'work',
+              boundaryScript,
+              nodeBin: options.boundaryNodeBin ?? process.execPath,
+              jqBin: options.jqBin ?? JQ_DEFAULT_BIN,
+            });
+            const meta = upsertSettingsHook(path.join(prof.dir, 'settings.json'), 'work', entry);
+            u3Settings.push({ place: prof.dir, profile: prof.name, ...meta });
+          }
+          progress.workbench.u3Settings = u3Settings;
+          persist();
+        }
+      }
       if (progress.outcome === 'rolled-back') { progress.phase = 'install'; delete progress.reason; }
       delete progress.outcome;
       progress.pauseControl = saved; progress.pauseActive = true; persist();
@@ -1188,6 +1249,7 @@ async function installMultiPlace(input, overrides = {}) {
                   persist();
                 }
               }
+              if (place.kind === 'claude') cleanupNewU3Settings(place.place);
               continue;
             }
             if (!desired) throw new Error(`no previous release to restore at ${place.place}`);
@@ -1228,6 +1290,7 @@ async function installMultiPlace(input, overrides = {}) {
               progress.workbench.restoredPins[place.place] = true;
               persist();
             }
+            if (rollback && place.kind === 'claude') cleanupNewU3Settings(place.place);
           } catch (error) { if (!rollback || error.waiting) throw error; errors.push(`${place.place}: ${error.message}`); }
         }
         result.places = plan.map(({ place, desired, inspected }) => desired ? observe(place, desired) : inspected);
@@ -1275,7 +1338,10 @@ async function installMultiPlace(input, overrides = {}) {
               // Synchronous replacements hold Deploy's QA and settings locks
               // until the final place has been verified.
               reconcile(false);
-              if (wb) verifyWorkbench = publishWorkbench(wb, progress.workbench, persist, result.places, expected);
+              if (wb) verifyWorkbench = publishWorkbench(wb, progress.workbench, persist, result.places, expected, {
+                knownOrchestrators: knownSessionIds,
+                selectedAt,
+              });
             }, inspections, current);
             if (expected.tree.has('scripts/qa-publication.mjs')) {
               const recorded = recordLegacyQaPublications(watcherConfigs.map(entry =>
@@ -1287,7 +1353,11 @@ async function installMultiPlace(input, overrides = {}) {
             if (wb) result.workbench = withInstallerSettings(options, installLock, verifyWorkbench);
           }
           catch (error) {
-            if (!admitted || admissionRefused) { admissionRefused = true; throw error; }
+            if (!admitted || admissionRefused) {
+              admissionRefused = true;
+              cleanupNewU3Settings();
+              throw error;
+            }
             if (error.waiting) throw error;
             progress.phase = 'rollback'; progress.reason = error.message; persist();
           }
@@ -1296,6 +1366,7 @@ async function installMultiPlace(input, overrides = {}) {
           if (wb) withInstallerSettings(options, installLock, () => {
             restoreWorkbench(wb, progress.workbench);
             reconcile(true);
+            cleanupNewU3Settings();
           });
           else reconcile(true);
           await installedWatchers(true);
@@ -1349,6 +1420,16 @@ async function installMultiPlace(input, overrides = {}) {
         delete progress.startedAt;
         Object.assign(progress, { outcome: result.outcome, places: result.places, wave: Boolean(options.wave) });
         persist();
+        atomicJson(control, saved); paused = false; progress.pauseActive = false; persist();
+        if (result.outcome === 'installed' && pubSupported) {
+          const finalized = finalizeWorkbenchPublication({
+            root: wb.root,
+            home: options.home,
+            mode: 'work',
+            sessionIds: knownSessionIds,
+          });
+          result.publication = finalized.publication;
+        }
         completed = true;
         return result;
       } finally {
@@ -1367,7 +1448,9 @@ async function installMultiPlace(input, overrides = {}) {
             break;
           }
         }
-        atomicJson(control, saved); paused = false; progress.pauseActive = false; persist();
+        if (paused || progress.pauseActive) {
+          atomicJson(control, saved); paused = false; progress.pauseActive = false; persist();
+        }
       }
     }), { reclaim: true });
   } catch (error) {

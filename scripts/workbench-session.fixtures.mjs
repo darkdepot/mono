@@ -282,7 +282,7 @@ test('any profile name: claude-work with agents linked to ~/.claude launches, a 
   ok(f.hookRun(own, { transcript_path: path.join(alias, path.relative(f.env.HOME, f.main)) }));
   const probe = fixture(t, 'claude', 'handoff', 'probe');
   fs.unlinkSync(probe.pointer);
-  refused(probe.hookRun(probe.call), /защита недоступна. Восстановите установку и откройте новый чат/);
+  refused(probe.hookRun(probe.call), /защита недоступна\. Восстановите установку и повторите проверку/);
   const neighbor = fs.readdirSync(path.dirname(f.definition('handoff')))
     .find(file => file.endsWith('-handoff.md') && file !== f.role.name + '.md').slice(0, -3);
   f.parent[0] = listing([f.role.name, neighbor]);

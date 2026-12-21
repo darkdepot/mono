@@ -175,7 +175,7 @@ function restoreParentCheckpoint(cwd, checkpoint) {
   };
 }
 
-function createTimelineState(session, cwd, agentId, role, { compactEvents = false, restoredState = null } = {}) {
+function createTimelineState(session, cwd, agentId, role, { compactEvents = false, restoredState = null, allowAdoptedRoleDelta = false } = {}) {
   const keepRows = !compactEvents;
   const tools = restoredState ? restoredState.tools : new Set();
   const agents = restoredState ? restoredState.agents : new Set();
@@ -290,8 +290,10 @@ function createTimelineState(session, cwd, agentId, role, { compactEvents = fals
       }
       let closing = false;
       if (compact && listing) {
-        need(compact.tools && !removed.some(wbName) &&
-          isDeepStrictEqual(new Set(added.filter(wbName)), compact.names), 'изменились роли после сжатия');
+        const addedWb = new Set(added.filter(wbName));
+        const rolesMatch = isDeepStrictEqual(addedWb, compact.names) ||
+          (!role && allowAdoptedRoleDelta && addedWb.size > 0);
+        need(compact.tools && !removed.some(wbName) && rolesMatch, 'изменились роли после сжатия');
         closing = true;
       }
       if (compact && catalog) {
@@ -420,17 +422,17 @@ function createTimelineState(session, cwd, agentId, role, { compactEvents = fals
   return { feed, canCheckpoint, snapshot, finish };
 }
 
-export function createParentTimeline(session, cwd, checkpoint = null) {
+export function createParentTimeline(session, cwd, checkpoint = null, { allowAdoptedRoleDelta = false } = {}) {
   if (checkpoint !== null) {
     const restored = restoreParentCheckpoint(cwd, checkpoint);
     if (!restored) return null;
-    return createTimelineState(session, cwd, undefined, undefined, { compactEvents: true, restoredState: restored });
+    return createTimelineState(session, cwd, undefined, undefined, { compactEvents: true, restoredState: restored, allowAdoptedRoleDelta });
   }
-  return createTimelineState(session, cwd, undefined, undefined, { compactEvents: true });
+  return createTimelineState(session, cwd, undefined, undefined, { compactEvents: true, allowAdoptedRoleDelta });
 }
 
-export function timeline(rows, session, cwd, agentId, role) {
-  const state = createTimelineState(session, cwd, agentId, role, { compactEvents: false });
+export function timeline(rows, session, cwd, agentId, role, options = {}) {
+  const state = createTimelineState(session, cwd, agentId, role, { compactEvents: false, ...options });
   for (const row of rows) state.feed(row);
   return state.finish().main;
 }

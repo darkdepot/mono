@@ -10,9 +10,10 @@ import { AGY_INSTALL_METADATA, agyTreeDigest, codexProof, codexRef, codexEntries
 import { verifyTree } from './pack-tree.mjs';
 import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
-import { currentAntigravitySession, probeRoot, processBudget, workbenchClient } from './workbench-host.mjs';
+import { currentAntigravitySession, currentSession, probeRoot, processBudget, workbenchClient } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
 import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, configuredProfiles, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
+import { atomicJson as atomicPubJson, claudeReadyDigest, classifyFreshness, classifySession, defaultTransitionRules, hasValidAdoption, isSupportedClaudeVersion, locateSessionJournal, markPublicationReady, MIN_CLAUDE_VERSION, monoStateRoot, preparePublication, prepareU4Bundle, publicationPath, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication } from './workbench-publication.mjs';
 
 const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -521,34 +522,89 @@ function writeBundles(bundles, journal, persist) {
 
 // Apply the installer's file, ownership and rollback checks to a separate
 // probe pointer. No access to the work installation or account files.
-export function publishProbe(location, bundles, target) {
+export function publishProbe(location, bundles, target, options = {}) {
   const file = path.join(location.root, 'workbench/probe.json');
   const prior = contents(file);
+  const labeled = Boolean(options?.label);
   if (!target) {
     if (prior === null) {
       requireState(contents(location.file) === null, 'нет журнала пробы');
       return;
     }
     const journal = JSON.parse(prior);
-    requireState(journal.target.mode === 'probe' && journal.target.packRoot === path.resolve(import.meta.dirname, '..') &&
+    requireState(journal.target.mode === 'probe' &&
+      (labeled ? journal.label === options.label : journal.target.packRoot === path.resolve(import.meta.dirname, '..')) &&
       journal.previous === null, 'изменён журнал пробы');
     restoreWorkbench(location, journal);
+    for (const prev of journal.previousJournals ?? []) {
+      const prevRows = creations(location, prev);
+      const dirs = new Set();
+      try {
+        for (const row of prevRows) {
+          if (removeOwned(row, row.temp, false)) dirs.add(path.dirname(row.temp));
+          if (removeOwned(row, row.file, false)) dirs.add(path.dirname(row.file));
+        }
+      } finally {
+        for (const dir of dirs) syncDir(dir);
+      }
+    }
+    const pubFile = publicationPath(location.root);
+    if (stat(pubFile)) {
+      fs.unlinkSync(pubFile);
+      syncDir(path.dirname(pubFile));
+    }
     fs.unlinkSync(file);
     syncDir(path.dirname(file));
     return;
   }
-  requireState(prior === null && contents(location.file) === null, 'сначала завершите прежнюю пробу командой cleanup');
+  const previousReady = contents(location.file);
+  if (!labeled) {
+    requireState(prior === null && previousReady === null, 'сначала завершите прежнюю пробу командой cleanup');
+  }
+  const previousPublication = labeled
+    ? readPublication(location.root, { home: location.home, mode: 'probe', allowLegacyPub0: false })
+    : null;
+  const previousJournals = [];
+  if (labeled && prior !== null) {
+    const prevJournal = JSON.parse(prior);
+    requireState(prevJournal.target?.mode === 'probe' && prevJournal.label === options.label, 'изменён журнал пробы');
+    if (Array.isArray(prevJournal.previousJournals)) previousJournals.push(...prevJournal.previousJournals);
+    previousJournals.push({ target: prevJournal.target, agents: prevJournal.agents, created: prevJournal.created ?? [] });
+  }
   const agents = location.profiles ?? [...new Map(bundles.map(ctx => [
     ctx.bundle.profile,
     ctx.pinned ?? { name: ctx.bundle.profile, dir: ctx.configDir, agents: ctx.agents, identity: agentIdentity(ctx.agents) },
   ])).values()];
-  const journal = { target, previous: null, agents, created: [] };
+  const journal = {
+    target,
+    previous: null,
+    agents,
+    created: [],
+    ...(labeled ? { label: options.label, ...(previousJournals.length ? { previousJournals } : {}) } : {}),
+  };
   const persist = () => atomicJson(file, journal);
   persist();
   writeBundles(bundles, journal, persist);
   verifyBundles(bundles);
   for (const ctx of bundles) sameAgents(ctx);
-  switchReady(location, null, text(target));
+  const nextBytes = text(target);
+  switchReady(location, previousReady, nextBytes);
+  if (labeled) {
+    const manifestInfo = readProbeManifest(location.root, { expectedLabel: options.label });
+    requireState(Boolean(manifestInfo), 'нет манифеста корня проб');
+    return preparePublication({
+      root: location.root,
+      home: location.home,
+      mode: 'probe',
+      probeLabel: options.label,
+      ready: target,
+      readyBytes: nextBytes,
+      manifestSha256: manifestInfo.sha256,
+      monoRoot: options.monoRoot ?? monoStateRoot(location.home),
+      previousPublication,
+      knownOrchestrators: options.knownOrchestrators ?? [],
+    });
+  }
 }
 
 function checkCaches(ready, expected, capture, home = '/') {
@@ -615,11 +671,13 @@ export async function registerAntigravityPackRoot({ root, home, expected, plugin
     if (next === before) return ready;
     atomicJson(readyFile, updated);
     requireState(contents(readyFile) === next, 'не удалось сверить ' + readyFile);
+    // publication.json hashes ready.json without the optional antigravity packRoot,
+    // so registering Antigravity never invalidates Claude U4 bundles or adoptions.
     return updated;
   }, { reclaim: true });
 }
 
-export function publishWorkbench(location, journal, persist, places, expected) {
+export function publishWorkbench(location, journal, persist, places, expected, pubOptions = {}) {
   const settings = () => {
     const entries = expected.tree.has('scripts/workbench-products.mjs')
       ? registrations(path.join(location.root, 'workbench/products.json')) : [];
@@ -662,18 +720,91 @@ export function publishWorkbench(location, journal, persist, places, expected) {
   if (owners.length && contents(file) !== text(owners)) atomicJson(file, owners);
   if (owners.length) requireState(contents(file) === text(owners), 'не сохранены владельцы состояния');
   for (const ctx of bundles) sameAgents(ctx);
-  switchReady(location, journal.previous, text(ready));
+  const nextBytes = text(ready);
+  const pubFile = publicationPath(location.root);
+  const currentReadyRaw = contents(location.file);
+  const alreadySwitched = nextBytes !== null && currentReadyRaw === nextBytes;
+  if (!Object.hasOwn(journal, 'previousPublicationRaw')) {
+    journal.previousPublicationRaw = readRegularFile(pubFile);
+    persist();
+  }
+  const previousPublication = ready && expected.tree.has('scripts/workbench-publication.mjs')
+    ? (journal.previousPublicationRaw !== null
+      ? (() => {
+        const parsed = JSON.parse(journal.previousPublicationRaw);
+        const expectedPrev = alreadySwitched ? journal.previous : undefined;
+        // If resuming after switchReady, verify against the saved pre-switch ready.json bytes.
+        if (parsed.ready && expectedPrev !== undefined && (expectedPrev === null || claudeReadyDigest(expectedPrev) !== parsed.readySha256)) {
+          throw new Error('указатель ready.json не совпадает с записью публикации');
+        }
+        return alreadySwitched ? parsed : readPublication(location.root, { home: location.home, mode: 'work', allowLegacyPub0: true, expectedReadyBytes: expectedPrev });
+      })()
+      : (alreadySwitched ? null : readPublication(location.root, { home: location.home, mode: 'work', allowLegacyPub0: true })))
+    : null;
+  switchReady(location, journal.previous, nextBytes);
+  if (!ready && stat(pubFile)) {
+    fs.unlinkSync(pubFile);
+    syncDir(path.dirname(pubFile));
+  }
+  if (ready && expected.tree.has('scripts/workbench-publication.mjs')) {
+    const pub = preparePublication({
+      root: location.root,
+      home: location.home,
+      mode: 'work',
+      ready,
+      readyBytes: nextBytes,
+      packSha256: expected.sha,
+      monoRoot: location.root,
+      previousPublication,
+      knownOrchestrators: pubOptions.knownOrchestrators ?? [],
+      selectedAt: pubOptions.selectedAt ?? null,
+    });
+    journal.publicationNumber = pub.number;
+    persist();
+  }
   return () => {
     verify(true);
-    requireState(contents(location.file) === text(ready), 'не совпадает указатель');
+    requireState(contents(location.file) === nextBytes, 'не совпадает указатель');
     journal.active = ready;
     return ready;
   };
 }
 
+export { defaultTransitionRules };
+
+export function finalizeWorkbenchPublication({
+  root,
+  home,
+  mode = 'work',
+  readyAt = new Date().toISOString(),
+  sessionIds = [],
+  ruleContentsFor = null,
+}) {
+  const pub = markPublicationReady({ root, home, mode, readyAt });
+  const bundles = [];
+  for (const profile of pub.profiles) {
+    for (const claudeId of sessionIds) {
+      const rules = ruleContentsFor ? ruleContentsFor(pub, profile, claudeId) : defaultTransitionRules(pub, profile);
+      bundles.push(prepareU4Bundle({ root, publication: pub, profile, claudeId, ruleContents: rules }));
+    }
+  }
+  return { publication: pub, u4Bundles: bundles };
+}
+
 export function restoreWorkbench(location, journal) {
   const rows = creations(location, journal);
   switchReady(location, text(journal.target), journal.previous);
+  const pubFile = publicationPath(location.root);
+  if (Object.hasOwn(journal, 'previousPublicationRaw')) {
+    if (journal.previousPublicationRaw === null) {
+      if (stat(pubFile)) {
+        fs.unlinkSync(pubFile);
+        syncDir(path.dirname(pubFile));
+      }
+    } else {
+      atomicPubJson(pubFile, JSON.parse(journal.previousPublicationRaw));
+    }
+  }
   const dirs = new Set();
   try {
     for (const row of rows) {
@@ -823,7 +954,7 @@ export function verifyWorkbenchRelease(options, installed, version, sha) {
   if (location) checkReady(location, { installed, version, sha });
 }
 
-function checkReady(location, release, cwd, { antigravity = false, before: sessionBefore = Infinity } = {}) {
+function checkReady(location, release, cwd, { antigravity = false, before: sessionBefore = Infinity, allowVersionSelection = false } = {}) {
   const { file, home, root, productRoot } = location;
   const before = contents(file);
   if (before === null) throw new Error(NOT_INSTALLED);
@@ -832,33 +963,38 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
   requireState(ready?.mode === 'work' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(ready.version) &&
     (ready.productRoot ?? null) === (productRoot ?? null) && ready.packRoot === firstPack(ready, home), 'не подтверждена полная установка');
   checkAntigravityPointer(ready, home);
+  const pub = readPublication(root, { home, mode: 'work', allowLegacyPub0: true });
+  requireState(Boolean(pub && pub.ready && pub.readySha256 === claudeReadyDigest(before)), 'публикация рабочего корня ещё не готова или повреждена');
   const dirs = readyProfiles(ready, home).map(p => p.dir);
   const base = path.join(root, 'landing/install', 'v' + ready.version);
-  const { sha, version } = readJson(base + '.json');
+  const { sha: expectedSha, version } = readJson(base + '.json');
   const progress = readJson(base + '.progress.json');
   requireState(ready.version === version && text(withoutAntigravity(progress.workbench?.active)) === text(withoutAntigravity(ready)),
     'не совпадают комплект и запись установки');
+  const currentPack = path.resolve(import.meta.dirname, '..');
+  let delegatedTarget = null;
   if (release) {
     const { installed } = release;
     const sites = rows => canonical(rows.map(({ kind, place }) => canonical([kind, place])).sort());
     requireState(sites(progress.places) === sites(progress.workbench.places), 'изменился состав мест установки');
     checkAntigravityPointer(installed.workbench, home);
-    requireState(sha === release.sha && version === release.version && progress.outcome === 'installed' &&
+    requireState(expectedSha === release.sha && version === release.version && progress.outcome === 'installed' &&
       canonical(progress.places) === canonical(installed.places) && installed.workbench &&
       canonical(withoutAntigravity(ready)) === canonical(withoutAntigravity(installed.workbench)),
       'не совпадают выпуск, отчёт и установленный комплект');
-  } else {
-    requireState(Object.values(ready.packRoots).includes(path.resolve(import.meta.dirname, '..')),
+  } else if (!Object.values(ready.packRoots).includes(currentPack)) {
+    requireState(allowVersionSelection && !process.env.MONO_WB_NO_REEXEC,
       'проверка запущена из другой версии плагина');
+    delegatedTarget = ready.packRoots;
   }
   if (antigravity) {
     const selected = selectProduct(ready, cwd);
     const released = progress.workbench.release;
     const expected = { tree: new Map(released.tree), algorithm: released.algorithm };
-    verifyAntigravityPack(home, ready, sha, expected, sessionBefore);
+    verifyAntigravityPack(home, ready, expectedSha, expected, sessionBefore);
     closedInstall(root);
     requireState(contents(file) === before, 'сменился комплект');
-    return { ready, selected };
+    return { ready, selected, publication: pub };
   }
   for (const { name: profile, dir } of readyProfiles(ready, home)) {
     const place = progress.places.find(p => p.kind === 'claude' && p.place === dir);
@@ -888,7 +1024,7 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
     }
   }
   const selected = release ? undefined : [selectProduct(ready, cwd)];
-  checkWorkbenchProfiles(ready, home, sha, progress.places, selected, cwd);
+  checkWorkbenchProfiles(ready, home, expectedSha, progress.places, selected, cwd);
   const released = progress.workbench.release;
   const expected = { tree: new Map(released.tree), algorithm: released.algorithm };
   for (const place of progress.places) {
@@ -900,7 +1036,7 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
         // Release acceptance ignores cached proof and hashes all files once more.
         verifyTree(folder, expected, place.kind, undefined,
           { verified: !release && released.stamps?.[folder] });
-        if (place.kind === 'codex' && codexProof(folder, process.env, progress.wave).gitCommitSha !== sha)
+        if (place.kind === 'codex' && codexProof(folder, process.env, progress.wave).gitCommitSha !== expectedSha)
           throw new Error('не подтверждён коммит Codex');
       } catch (error) {
         if (place.kind !== 'codex') throw error;
@@ -913,22 +1049,114 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
     const entries = registrations(path.join(root, 'workbench/products.json'));
     requireState(canonical(entries) === canonical(ready.products.map(p => p.binding)), 'изменилась регистрация');
     for (const product of ready.products) checkBundles(location, ready, product);
+  } else if (delegatedTarget) {
+    // Active publication's tree passed cryptographic verification above; delegate
+    // bundle & adoption checks to the verified target pack's own reader.
+    const activeProfile = sessionProfile(ready, home, sessionDirectory(home));
+    const verifiedPack = delegatedTarget[activeProfile];
+    requireState(Boolean(verifiedPack), 'не найден проверенный пакет профиля ' + activeProfile);
+    const out = execFileSync(process.execPath, [path.join(verifiedPack, 'scripts/workbench-install.mjs')], {
+      cwd,
+      env: { ...process.env, MONO_WB_NO_REEXEC: '1' },
+      encoding: 'utf8',
+      timeout: 30000,
+    }).trim();
+    requireState(out === verifiedPack, 'подтверждённый путь активной публикации не совпал');
+    return { ready, bundles: null, publication: pub };
   } else bundles = checkBundles(location, ready, selected[0], cwd);
   closedInstall(root);
   requireState(contents(file) === before, 'сменился комплект');
-  return { ready, bundles };
+  return { ready, bundles, publication: pub };
 }
 
 // Called by the session reader on every work path, including completion.
 // The pointer, journal and caches are shared. Settings and roles are local.
-export function verifyWorkPair(cwd, expected, profile, before = Infinity) {
+export function verifyWorkPair(cwd, expected, profile, before = Infinity, options = {}) {
   const home = fs.realpathSync(os.homedir());
-  const root = expected?.mode === 'probe' ? probeRoot : path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
-  const file = path.join(root, 'workbench/ready.json');
+  const defaultWorkRoot = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const activeProbeRoot = options.probeRoot ?? probeRoot;
   if (expected?.mode === 'probe') {
-    const bundles = checkBundles({ home, root }, expected, selectProduct(expected, cwd), cwd);
+    const file = path.join(activeProbeRoot, 'workbench/ready.json');
+    const bundles = checkBundles({ home, root: activeProbeRoot }, expected, selectProduct(expected, cwd), cwd);
     requireState(canonical(JSON.parse(contents(file))) === canonical(expected), 'сменилась проба');
     return bundles[profile];
+  }
+  // U10 + U27: When invoked as CLI version selector for a known Claude session,
+  // resolve the session's root (work or probe) and verify adoption if transitioning.
+  let root = defaultWorkRoot;
+  let sessionMode = 'work';
+  let claudeSid = options.sessionId ?? (process.env.CLAUDE_SESSION_ID || null);
+  let sessionCls = null;
+  let sessionRegMs = NaN;
+  let sessionJournalFile = null;
+  if (!expected && !profile && options.allowVersionSelection) {
+    try {
+      const budget = processBudget();
+      if (workbenchClient('оркестратор', budget) !== ANTIGRAVITY_PROFILE) {
+        const configDir = sessionDirectory(home);
+        const live = currentSession(configDir, cwd, budget);
+        if (typeof live === 'string' && live) {
+          if (claudeSid && claudeSid !== live) throw new Error('другая сессия Workbench');
+          claudeSid = live;
+        }
+      }
+    } catch (error) {
+      const msg = error?.message ?? '';
+      const absent = msg === 'не подтверждён процесс Linear Coding Worker' ||
+        msg === 'нет регистрации сессии процесса Claude';
+      if (!absent) throw error;
+    }
+  }
+  if (!expected && !profile && claudeSid) {
+    const configDir = sessionDirectory(home);
+    const workPub = readPublication(defaultWorkRoot, { home, mode: 'work', allowLegacyPub0: true });
+    const proc = readSessionProcessRecord(configDir, claudeSid, { checkAlive: false });
+    sessionJournalFile = locateSessionJournal(configDir, claudeSid, cwd);
+    sessionRegMs = proc.record?.procStart ? (typeof proc.record.procStart === 'number'
+      ? (proc.record.procStart > 1e12 ? proc.record.procStart : proc.record.procStart * 1000)
+      : Date.parse(String(proc.record.procStart).endsWith('Z') ? proc.record.procStart : proc.record.procStart + ' UTC')) : NaN;
+    sessionCls = classifySession({
+      home,
+      claudeId: claudeSid,
+      authentic: proc.found ? !proc.error && Boolean(proc.record) : true,
+      authReason: proc.error,
+      journalFile: sessionJournalFile,
+      regMs: sessionRegMs,
+      workPublication: workPub,
+    });
+    if (sessionCls.membership === 'isolated') throw new Error(sessionCls.isolatedReason);
+    if (sessionCls.membership === 'probe') {
+      const resolved = resolveSessionPublication({
+        home,
+        classification: sessionCls,
+        workPublication: workPub,
+        requestedMode: sessionCls.purpose === 'acceptance' && workPub?.ready && !workPub.legacyPub0 ? 'work' : 'probe',
+      });
+      if (!resolved.ok) throw new Error(resolved.reason);
+      root = resolved.root;
+      sessionMode = resolved.publication.mode;
+    }
+  }
+  const file = path.join(root, 'workbench/ready.json');
+  if (sessionMode === 'probe') {
+    const saved = contents(file);
+    if (saved === null) throw new Error(NOT_INSTALLED);
+    const pointer = JSON.parse(saved);
+    const pub = readPublication(root, { home, mode: 'probe', allowLegacyPub0: false });
+    requireState(Boolean(pub && pub.ready && pub.readySha256 === claudeReadyDigest(saved)), 'публикация корня проб ещё не готова или повреждена');
+    const selected = sessionProfile(pointer, home, sessionDirectory(home));
+    if (claudeSid) {
+      const probeFreshness = classifyFreshness({
+        firstRowMs: sessionCls?.firstRowMs ?? NaN,
+        regMs: sessionRegMs,
+        readyAtMs: Date.parse(pub.readyAt),
+      }).freshness;
+      if (probeFreshness !== 'fresh' && !hasValidAdoption({ root, publication: pub, profile: selected, claudeId: claudeSid, journalFile: sessionJournalFile })) {
+        throw new Error('требуется принятие публикации ' + pub.number + ' корня проб');
+      }
+    }
+    checkBundles({ home, root }, pointer, selectProduct(pointer, cwd), cwd);
+    return pointer.packRoots[selected];
   }
   const saved = expected ? undefined : contents(file);
   if (saved === null) throw new Error(NOT_INSTALLED);
@@ -945,8 +1173,37 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity) {
     }
   }
   const isAgy = selected === ANTIGRAVITY_PROFILE;
-  const { ready, bundles, selected: product } = checkReady({ home, root, file, productRoot }, null, cwd, { antigravity: isAgy, before });
+  const allowVersionSelection = Boolean(options.allowVersionSelection);
+  const { ready, bundles, selected: product, publication } = checkReady(
+    { home, root, file, productRoot }, null, cwd, { antigravity: isAgy, before, allowVersionSelection }
+  );
   requireState(!expected || canonical(ready) === canonical(expected), 'сменился комплект');
+  // When called from a different pack version (U10 version selection) by a known
+  // transitioning Claude session, require either fresh start or verified U4 adoption.
+  if (allowVersionSelection && !isAgy && claudeSid && publication && !publication.legacyPub0) {
+    const configDir = sessionDirectory(home);
+    const proc = readSessionProcessRecord(configDir, claudeSid, { checkAlive: false });
+    if (proc.found && proc.record?.version !== undefined && !isSupportedClaudeVersion(proc.record.version, MIN_CLAUDE_VERSION)) {
+      throw new Error(`версия процесса Claude (${proc.record.version}) ниже ${MIN_CLAUDE_VERSION}`);
+    }
+    const journalFile = locateSessionJournal(configDir, claudeSid, cwd);
+    const regMs = proc.record?.procStart ? (typeof proc.record.procStart === 'number'
+      ? (proc.record.procStart > 1e12 ? proc.record.procStart : proc.record.procStart * 1000)
+      : Date.parse(String(proc.record.procStart).endsWith('Z') ? proc.record.procStart : proc.record.procStart + ' UTC')) : NaN;
+    const cls = classifySession({ home, claudeId: claudeSid, profile: selected, journalFile, regMs, workPublication: publication });
+    if (cls.membership === 'isolated') throw new Error(cls.isolatedReason);
+    // Always evaluate freshness against the resolved work publication's readyAt
+    // (never reuse probe readyAt for a U25 acceptance session moving to work release).
+    const targetFreshness = classifyFreshness({
+      firstRowMs: cls.firstRowMs,
+      regMs,
+      readyAtMs: Date.parse(publication.readyAt),
+    }).freshness;
+    if (cls.role.inScope && targetFreshness !== 'fresh' &&
+        !hasValidAdoption({ root, publication, profile: selected, claudeId: claudeSid, journalFile })) {
+      throw new Error('нет подтверждённого принятия публикации ' + publication.number);
+    }
+  }
   if (isAgy && profile) {
     return { product: product.binding.product, productRoot: product.binding.productRoot,
       binding: product.binding, mode: ready.mode, profile: ANTIGRAVITY_PROFILE, version: ready.version };
@@ -974,10 +1231,10 @@ function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = b
 
 if (isMain(import.meta.url)) {
   try {
-    console.log(verifyWorkPair(fs.realpathSync('.')));
+    console.log(verifyWorkPair(fs.realpathSync('.'), undefined, undefined, Infinity, { allowVersionSelection: true }));
   } catch (error) {
     console.error(error.message?.startsWith('Workbench, ') ? error.message
-      : 'Workbench, оркестратор: ' + error.message + (error.message?.endsWith('.') ? '' : '.') + ' Сверьте установку и откройте новый чат.');
+      : 'Workbench, оркестратор: ' + error.message + (error.message?.endsWith('.') ? '' : '.') + ' Сверьте установку и примите актуальную публикацию.');
     process.exitCode = 1;
   }
 }
