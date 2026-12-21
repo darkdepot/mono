@@ -37,11 +37,18 @@ orchestrator in the test Linear workspace, `dispatch.mjs --live-run` lets review
 start with the host run pending. [Ship waits for the result on its head](references/orchestration-delivery.md#live-run).
 A task change («Изменение задачи»)
 keeps the strict path's count and gives the fast path one more round, even on an
-unchanged head. Only round 1 of the first attempt reads the whole change; every
-other round, after a task change or in a new attempt on the same branch (its record,
-last reviewed head and spent round count carry over), reads only the
-fixes since the last reviewed head and open findings, plus the files the task change
-names and any reviewed file rewritten by more than half. The worker fixes open findings and asks for the next round without
+unchanged head. Only round 1 of the first attempt reads the whole change and blocks only on real
+normal-operation defects (data loss/corruption, wrong result, security hole, or
+demonstrable gate bypass); rare/exotic edge cases pass a «точно ли нужно»
+self-check and leave non-blocking via «В отдельную задачу» (`separateIssues`
+with `whyNeeded`; filed in Triage with duplicate check, scenario, PR link and
+«Почему нужно», then decided again at Triage review), and «Можно проще»
+(`simplifications`) suggests non-blocking simplifications. Every other round,
+after a task change or in a new attempt on the same branch (its record, last
+reviewed head and spent round count carry over), verifies only prior blockers
+(never rechecking `separateIssues` or `simplifications`, and not searching for
+new topics), plus the files the task change names and any reviewed file
+rewritten by more than half. The worker fixes open findings and asks for the next round without
 waiting for anyone. The checker rechecks P0/P1 findings of a `risky` task and urgent
 managed on-demand bot remarks on either path.
 Elsewhere findings stand as the reviewer reported them, and a finding closes when
@@ -2646,7 +2653,7 @@ persistence. Technical failure returns no round and is retried once.
 Changed-file coverage gets one focused pass. Risky/1000-line first rounds add an
 ordinary second pass, combined by stable class/file/code-anchor key. The reviewer
 weighs each finding P0-P3 and marks its origin (task or preexisting; without a checker a
-preexisting one is a successor, never blocking); the checker runs for P0/P1 (unweighted counts as P1)
+preexisting one is a successor, never blocking); rare/exotic edge cases in `separateIssues` («В отдельную задачу», with `whyNeeded`, `danger: false`, P2/P3) and `simplifications` («Можно проще») never block (any dangerous, `data`/`security`/`gate-bypass`, P0/P1, or already-open blocker placed in `separateIssues` is promoted back to a blocking finding), and recheck rounds send only prior blockers in `openFindings` while preserving carried `separateIssues` as `must-file` successors; the checker runs for P0/P1 (unweighted counts as P1)
 of a risky task and urgent managed on-demand bot remarks on either path, and sees each such open finding (over 16, split into batches), original base content, current files and prior decisions;
 only its evidence closes or reopens a checked key. Checker wire IDs are F1..Fn; code maps
 them back to stable keys. Each failed answer is kept in the record, capped at 8 KiB. The checker assigns P0-P3, R7 danger/case,

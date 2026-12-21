@@ -581,7 +581,19 @@ its own controls, issue history and head receipt. Review roles share
 cores rounded down (at least one), in that order. The wait is
 outside the role timer and the gate's stuck ceiling and never yields `not-reviewed`.
 
-The worker fixes open findings and requests the next round. The strict path's
+The worker fixes open findings and requests the next round. Review blocks merge
+only on real defects that happen in normal operation (data loss or corruption,
+wrong result, security hole, or a demonstrable gate bypass). Rare and exotic
+edge cases never block: the reviewer first runs the «это точно нужно, это не
+усложнение ради гипотетики?» self-check; surviving items go to «В отдельную
+задачу» (with Linear access the reviewer checks duplicates and files Triage
+Issues directly with scenario, PR link, and «Почему нужно»; in the read-only
+collector sandbox, `separateIssues` with `whyNeeded` pass as non-blocking
+`must-file` successors for automatic Triage filing without manual work, while
+dangerous or P0/P1 items placed there are promoted back to blockers). At Triage
+review, the agent decides again whether each issue is needed. «Можно проще»
+(`simplifications`) notes noticeable simplifications without losing behavior and
+never blocks (the implementer decides). The strict path's
 `ROUND_LIMIT` warns after two rounds. The fast path spends one round per
 contract plus checked rounds for urgent managed on-demand bot remarks. It verifies
 subsequent fixes on the host when pinned. First `clean`/`clean-with-successors`
@@ -589,7 +601,9 @@ is final for its head on the current base and contract: a new round runs only fo
 a dangerous finding (`data`, `security`, or unsettled urgent remark), a red CI
 check, or an owner remark; anything else becomes a successor note. A task change
 permits a new fast-path round even on the same head. A blocking finding gets a
-checked fix. Each round after the first reads fixes and open findings, the
+checked fix. Recheck rounds (`fixes-and-open-findings`) check only prior blockers
+and whether fixes broke adjacent behavior (never rechecking `separateIssues` or
+`simplifications`, and not hunting for new topics), plus the
 files named in a task change and reviewed files rewritten by more than half.
 An unchanged head and contract reuse the round. `not-reviewed` spends nothing.
 A new attempt on the same branch and risk carries the findings, last reviewed
