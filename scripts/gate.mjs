@@ -357,19 +357,13 @@ const roundElapsed = review => Number.isFinite(timestamp(review.startedAt)) ? `;
 // MONO-512: also the way out after the last not-converged round, never another round.
 export const EXITS = "pick an exit yourself, record it with «Решил сам:» and tell the owner (no question): merge what is done (behind a flag if incomplete) " +
   "and file the rest as successor issues; move the open findings to successor issues; or park the task";
-const isCleanReceipt = (receipt, base, contractDigest, { pins = null, binding = null } = {}) =>
+const isCleanReceipt = (receipt, base, contractDigest) =>
   receipt?.producer === REVIEW_PRODUCER &&
   ACCEPTED.includes(receipt.review?.outcome) &&
   receipt.base === base &&
   (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest) &&
   receipt.consistency?.passed !== false &&
-  !leftover(receipt.review?.record).some(blocksReviewLanding) &&
-  judgeHeadVerification(receipt, {
-    head: receipt.head,
-    base,
-    pins,
-    binding: binding ?? receipt.pins ?? null,
-  }).ok;
+  !leftover(receipt.review?.record).some(blocksReviewLanding);
 function remarkSettled(remark, cleanReceipts, record, urgent = Boolean(remark.urgent)) {
   const [{ key }] = prRemarkFindings([remark]);
   const existing = record?.findings?.find(finding => finding.key === key);
@@ -422,7 +416,7 @@ export function postCleanReason({ receipts = [], base, contractDigest, prRemarks
   const sameScope = receipts.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.base === base &&
     (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest));
   const cleanReceipts = sameScope
-    .filter(receipt => isCleanReceipt(receipt, base, contractDigest, { pins, binding }))
+    .filter(receipt => isCleanReceipt(receipt, base, contractDigest))
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
   if (!cleanReceipts.length) return { cleanHead: null, reason: null, cleanReceipts: [], escalatedIds: new Set() };
   const latestClean = cleanReceipts.at(-1), cleanHead = latestClean.head;
@@ -994,14 +988,19 @@ export function releasePass(evidenceRoot, binding, head, base, pins = null) {
 }
 
 export function lateFixReceipt(pins, entries, head) {
-  if (!path.isAbsolute(pins.evidenceRoot ?? "")) return null;
-  const evidenceRoot = validateEvidenceGrants(pins.evidenceRoot, pins.workerWritableRoots ?? []);
+  let resolvedPins = pins;
+  if (entries?.file && entries?.digest && fs.existsSync(entries.file)) {
+    try { resolvedPins = effectivePins({ pins: entries }); }
+    catch { return null; }
+  }
+  if (!path.isAbsolute(resolvedPins?.evidenceRoot ?? "")) return null;
+  const evidenceRoot = validateEvidenceGrants(resolvedPins.evidenceRoot, resolvedPins.workerWritableRoots ?? []);
   const receipt = receiptHistory(evidenceRoot, entries.file).filter(candidate =>
     candidate.producer === REVIEW_PRODUCER && candidate.head === head && canonical(candidate.pins) === canonical(entries))
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1);
   if (!receipt || fs.existsSync(hostRunMarker(evidenceRoot, receipt.collectionId))) return null;
   try {
-    validatePreflight(receipt, head, receipt.base, { pins, binding: entries });
+    validatePreflight(receipt, head, receipt.base, { pins: resolvedPins, binding: entries });
     return receipt;
   } catch { return null; }
 }
@@ -1964,12 +1963,13 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
         ...(liveRun ? { liveRun } : {}) }, now),
         scope, preflightReceipt: proof.receipt, rules: snapshot.rules, bot, greptileWait, evidenceWarnAt: warnedAt + interval };
       atomicJson(request.stateFile, state); previous = state;
+      const attemptPins = launch ? effectivePins({ pins: request.preflight.pins }) : null;
       const verifiedBotFix = launch && decisionMode ? (id, body, at) => {
         const receipt = checked ?? readJson(proof.receipt.path).receipt;
         return digest(receipt) === proof.receipt.digest && verifiesGreptileFix(receipt,
           { id, source: 'bot', comment: { body }, at: Date.parse(at) }, head, fixed => {
             if (!/^[a-f0-9]{40}$/.test(fixed) || git(worktree, 'merge-base', fixed, head) !== fixed) return null;
-            return lateFixReceipt(request.preflight, request.preflight.pins, fixed);
+            return lateFixReceipt(attemptPins, request.preflight.pins, fixed);
           });
       } : null;
       evaluateShip(shipSnapshot, judgment, { ...policy, botOutcome: outcome }, verifiedBotFix);

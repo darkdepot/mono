@@ -1603,7 +1603,7 @@ result.
 
 A single judge (`judgeHeadVerification` in `scripts/gate.mjs`) decides head
 verification for every reader (`collector.mjs`, collection, fast path, gates,
-history helpers `releasePass`/`lateFixReceipt`/`postCleanReason`,
+history helpers `releasePass`/`lateFixReceipt`,
 `task-change.mjs`, and recovery). `verification` always carries `command` and
 `args`. In attempts with a `ciVerification` pin (`orchestration.delivery.ciVerification`),
 `verification` also records `source`: `host`, `ci` (with `ci: { check, head, runId }`),

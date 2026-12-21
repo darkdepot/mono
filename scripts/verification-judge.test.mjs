@@ -5,16 +5,18 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import test from "./test-fixtures/shard.mjs";
 import { atomicJson, digest, packLayout, REVIEW_PRODUCER } from "./runtime.mjs";
-import { sha256File } from "./orchestrator/command-state.mjs";
+import { effectivePins, sha256File } from "./orchestrator/command-state.mjs";
 import { admitRound, readCiFallback, recordResult, writeCiFallback } from "./review-rounds.mjs";
 import {
   judgeHeadVerification,
   lateFixReceipt,
-  postCleanReason,
+  postCleanFreeze,
   releasePass,
   validatePreflight,
   verifyPreflight,
 } from "./gate.mjs";
+import { verifiesGreptileFix } from "./late-pr-remarks.mjs";
+import { prRemarkFindings } from "./code-review.mjs";
 import { isCleanCollectedReceipt } from "./orchestrator/collector.mjs";
 import { acceptedReceipt } from "./orchestrator/task-change.mjs";
 import { renderDispatch } from "./orchestrator/dispatch.mjs";
@@ -189,10 +191,6 @@ async function readAllU10Verdicts(env, receipt, request) {
   env.writeReceipt(receipt);
   const lateFixOk = lateFixReceipt(pins, binding, head) !== null;
 
-  const historyCleanOk = postCleanReason({
-    receipts: [receipt], base, contractDigest, pins, binding,
-  }).cleanHead === head;
-
   let taskChangeOk = false;
   try {
     const pack = { validatePreflight, judgeHeadVerification };
@@ -200,7 +198,7 @@ async function readAllU10Verdicts(env, receipt, request) {
     taskChangeOk = true;
   } catch { taskChangeOk = false; }
 
-  return { judgeOk, gateValidateOk, collectorOk, lateFixOk, historyCleanOk, taskChangeOk };
+  return { judgeOk, gateValidateOk, collectorOk, lateFixOk, taskChangeOk };
 }
 
 test("MONO-884 U10: every reader agrees on CI-pinned receipts across source=ci, host, worker, and invalid cases", async t => {
@@ -520,4 +518,126 @@ test("MONO-884: dispatch template and worker instructions agree on CI-pinned ver
     assert.match(text, /fallback/, `${rel} must describe the CI fallback protocol`);
   }
   assert.match(dispatchTemplate, /<!-- ci-verification:start -->[\s\S]*\{\{ci_verification_check\}\}[\s\S]*<!-- ci-verification:end -->/);
+});
+
+test("MONO-884 regression(1): non-CI clean round without workerVerification still freezes new commits so fast path cannot skip review", async t => {
+  const env = makeAttemptEnv(t, { hostVerification: false, ciVerification: null, risk: "standard" });
+  const h1 = env.commit("step1.mjs", "export const a = 1;\n");
+
+  // Round 1 reached review clean on h1 without workerVerification (fails validatePreflight, but reviewed h1 cleanly).
+  const r1 = env.makeReceipt({
+    head: h1,
+    collectionId: `preflight-collect:${h1}:1`,
+    runId: "33333333-3333-4333-8333-333333333333",
+    outcome: "clean",
+    round: 1,
+    spent: true,
+    verification: { ...VERIFY_CMD, exitCode: null },
+    reviewExtra: { startedAt: "2026-12-21T00:00:00.000Z" },
+  });
+  env.writeReceipt(r1);
+
+  // h1 itself cannot pass without workerVerification, but re-requesting h1 with workerVerification is NOT frozen.
+  assert.equal(postCleanFreeze({ receipts: [r1], head: h1, base: env.base, contractDigest: env.contractDigest, pins: env.pins, binding: env.binding }), null);
+
+  // Committing new unreviewed code h2 with workerVerification MUST stay frozen and never pass via workerFixed.
+  const h2 = env.commit("step2.mjs", "export const unreviewed = 2;\n");
+  const freeze = postCleanFreeze({ receipts: [r1], head: h2, base: env.base, contractDigest: env.contractDigest, pins: env.pins, binding: env.binding });
+  assert.ok(freeze && freeze.cleanHead === h1, "new head after unverified clean round must stay frozen");
+
+  const reqH2 = env.makeRequest(h2, { n: 1, workerVerification: { head: h2, exitCode: 0 } });
+  await assert.rejects(() => verifyPreflight(reqH2, null, true), /clean head .* is final on this contract/);
+  admitRound(env.root, "MONO-884", 1, reqH2);
+  await assert.rejects(() => verifyPreflight({ ...reqH2, collect: true }), /clean head .* is final on this contract/);
+  const refused = JSON.parse(fs.readFileSync(path.join(env.evidenceRoot, `${h2}.json`), "utf8")).receipt;
+  assert.equal(refused.review.outcome, "refused");
+});
+
+test("MONO-884 regression(2): lateFixReceipt resolves immutable attempt pins so Ship accepts CI-verified Greptile P1 fix on ancestor head", t => {
+  const env = makeAttemptEnv(t, { hostVerification: true, ciVerification: CI_PIN, risk: "standard" });
+  const h1 = env.commit("fix-p1.mjs", "export const safe = true;\n");
+  const remark = {
+    id: "PRRT_ci_p1",
+    source: "bot",
+    file: "fix-p1.mjs",
+    line: 1,
+    title: "P1 null deref",
+    body: "P1: null deref on empty input",
+    urgent: true,
+    head: env.base,
+  };
+  const [{ key: remarkKey }] = prRemarkFindings([remark]);
+  const closedFinding = {
+    key: remarkKey,
+    class: "pr-remark",
+    source: "bot",
+    anchor: `bot ${remark.id}`,
+    weight: "P1",
+    gateWeight: "P1",
+    file: "fix-p1.mjs",
+    line: 1,
+    title: remark.title,
+    evidence: remark.body,
+    status: "closed",
+    unchecked: false,
+    firstSeenHead: env.base,
+    lastCheckedHead: h1,
+  };
+  const round1Entry = { number: 1, head: h1, findingKeys: [remarkKey] };
+  const r1 = env.makeReceipt({
+    head: h1,
+    collectionId: `preflight-collect:${h1}:1`,
+    runId: "44444444-4444-4444-8444-444444444444",
+    outcome: "clean",
+    round: 1,
+    spent: true,
+    verification: { ...VERIFY_CMD, source: "ci", exitCode: 0, ci: { check: "validate", head: h1, runId: 901 } },
+    reviewExtra: {
+      startedAt: "2026-12-21T00:00:00.000Z",
+      record: {
+        outcome: "clean",
+        findings: [closedFinding],
+        rounds: [round1Entry],
+      },
+    },
+  });
+  r1.prRemarks = [remark];
+  env.writeReceipt(r1);
+
+  // Follow-up CI fix commit h2 has its own CI-verified clean receipt, carrying the closed P1 record from h1.
+  const h2 = env.commit("fix-ci.mjs", "export const ciFix = true;\n");
+  const r2 = env.makeReceipt({
+    head: h2,
+    collectionId: `preflight-collect:${h2}:1`,
+    runId: "55555555-5555-4555-8555-555555555555",
+    outcome: "clean",
+    round: 2,
+    spent: true,
+    verification: { ...VERIFY_CMD, source: "ci", exitCode: 0, ci: { check: "validate", head: h2, runId: 902 } },
+    reviewExtra: {
+      startedAt: "2026-12-21T00:01:00.000Z",
+      record: {
+        outcome: "clean",
+        findings: [closedFinding],
+        rounds: [round1Entry, { number: 2, head: h2, findingKeys: [] }],
+      },
+    },
+  });
+  env.writeReceipt(r2);
+
+  // Simulate shipGate passing either request.preflight (no ciVerification field) or resolved effectivePins.
+  const preflightRequestWithoutCiPin = env.makeRequest(h2, { n: 1 });
+  assert.equal(preflightRequestWithoutCiPin.ciVerification, undefined);
+  assert.ok(lateFixReceipt(preflightRequestWithoutCiPin, env.binding, h1), "lateFixReceipt must resolve ciVerification from pins binding");
+  const resolved = effectivePins({ pins: env.binding });
+  assert.ok(lateFixReceipt(resolved, env.binding, h1));
+
+  // verifiesGreptileFix on h2 confirms the P1 fix from h1's CI-verified receipt.
+  const verified = verifiesGreptileFix(
+    r2,
+    { id: remark.id, source: "bot", comment: { body: remark.body }, at: Date.parse("2026-12-20T23:59:00.000Z") },
+    h2,
+    fixed => lateFixReceipt(preflightRequestWithoutCiPin, env.binding, fixed),
+  );
+  assert.equal(verified, true);
 });
