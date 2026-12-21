@@ -119,7 +119,35 @@ function checkPackReleaseVerification(options, expected, overrides = {}) {
   if (!status.ok) throw new Error(`отсутствует зелёный статус mono/release-verification у коммита ${expected.sha} (${expected.tag}): ${status.state ?? 'нет статуса'} (${req.reason})`);
 }
 
-function withPackAdmission(options, expected, before, inspections, installLock, action, overrides = {}) {
+function isRecordedDowngrade(expected, before, journal = {}) {
+  const { baseline = null, progress = null, wb = false } = journal;
+  if (!baseline || !progress || progress.outcome || progress.phase !== 'install' || !before.length) return false;
+  if (baseline.tag !== expected.tag || baseline.sha !== expected.sha) return false;
+  if (wb) {
+    const saved = progress.workbench;
+    if (!saved || saved.rolesOnly || !Array.isArray(saved.places) || !saved.places.length) return false;
+    if (saved.previous !== null) {
+      if (typeof saved.previous !== 'string') return false;
+      let priorReady;
+      try { priorReady = JSON.parse(saved.previous); }
+      catch { return false; }
+      if (!isOlderVersion(expected.version, priorReady?.version)) return false;
+    }
+    const olderPlace = row => Boolean(row?.previous?.version && isOlderVersion(expected.version, row.previous.version) &&
+      (!row.project || isOlderVersion(expected.version, row.project.version)));
+    if (!saved.places.every(olderPlace)) return false;
+    return before.every(place => {
+      const row = saved.places.find(item => item.place === place.place && item.kind === place.kind);
+      return Boolean(row && (!place.workbenchProject || row.project));
+    });
+  }
+  const savedPlaces = Array.isArray(progress.startedPlaces) && progress.startedPlaces.length ? progress.startedPlaces : baseline.places;
+  if (!Array.isArray(savedPlaces) || !savedPlaces.length) return false;
+  if (!savedPlaces.every(row => Boolean(row?.previous?.version && isOlderVersion(expected.version, row.previous.version)))) return false;
+  return before.every(place => savedPlaces.some(row => row.place === place.place && row.kind === place.kind));
+}
+
+function withPackAdmission(options, expected, before, inspections, installLock, action, overrides = {}, journal = {}) {
   const settingsLock = settingsLockFile(options.config);
   const underSettings = check => withInstallerSettings(options, installLock, check);
   const guardedAction = () => { checkPackReleaseVerification(options, expected, overrides); return action(); };
@@ -128,7 +156,18 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
     const config = readGateConfig(options.config);
     if (connected(config)) {
       const changing = before.filter((_, index) => !inspections[index].verified);
-      const downgrade = changing.length > 0 && changing.every(place => {
+      const recordedDown = isRecordedDowngrade(expected, before, journal);
+      const verifiedAtTarget = place => {
+        const project = place.workbenchProject ? claudeEntries(place).filter(row => row.projectPath === place.workbenchProject) : [];
+        if (!place.entries.length || place.workbenchProject && project.length !== 1) return false;
+        return [...place.entries, ...project].every(row => {
+          if (row.version !== expected.version || row.gitCommitSha !== expected.sha) return false;
+          try { verifyTree(row.installPath, expected, place.kind); return true; }
+          catch { return false; }
+        });
+      };
+      const downgrade = changing.length === 0 ? recordedDown : changing.every(place => {
+        if (recordedDown && verifiedAtTarget(place)) return true;
         const project = place.workbenchProject ? claudeEntries(place).filter(row => row.projectPath === place.workbenchProject) : [];
         if (!place.entries.length || place.workbenchProject && project.length !== 1) return false;
         // During a downgrade interrupted between the two scopes, one
@@ -750,7 +789,7 @@ async function installMultiPlace(input, overrides = {}) {
           throw new Error('Workbench: watcher config does not match product ' + dir);
       }
       const admit = (action, inspections = result.places, current = before) =>
-        resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action, overrides);
+        resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action, overrides, { baseline, progress, wb: Boolean(wb) });
       if (options.checkAdmission) {
         admit(() => {});
         return { ...result, code: 0, outcome: 'admitted' };
@@ -844,14 +883,15 @@ async function installMultiPlace(input, overrides = {}) {
         }
         return { ...projectScope, kind: place.kind, place: place.place, existed: fs.existsSync(place.place), previous: prior ? { tag: prior.tag, version: prior.version, sha: prior.sha, folders: place.entries.map(row => row.installPath) } : null, ...(profileRecords ? { profileRecords } : {}) };
       };
+      let priorStates = null;
       if (!baseline) {
         snapshot = path.join(root, `control.json.pre-update-${expected.version}`);
         const existed = fs.existsSync(snapshot);
         if (!existed) atomicJson(snapshot, saved);
         const snapshotControl = readJson(snapshot);
         if (!existed && canonical(snapshotControl) !== canonical(saved)) throw new Error('control snapshot read-back differs');
-        const previous = before.map(previousState);
-        baseline = { tag: expected.tag, sha: expected.sha, version: expected.version, createdAt: new Date().toISOString(), snapshot, places: previous };
+        priorStates = before.map(previousState);
+        baseline = { tag: expected.tag, sha: expected.sha, version: expected.version, createdAt: new Date().toISOString(), snapshot, places: priorStates };
         atomicJson(baselineFile, baseline);
         if (canonical(readJson(baselineFile)) !== canonical(baseline)) throw new Error('installation record read-back differs');
       }
@@ -866,7 +906,10 @@ async function installMultiPlace(input, overrides = {}) {
         baseline = installRecord(baselineFile);
       }
       if (wb && (!progress.workbench || progress.outcome)) {
-        progress.workbench = { ...beginWorkbench(wb, before.map(previousState)), rolesOnly, codex: activeCodex };
+        progress.workbench = { ...beginWorkbench(wb, priorStates ?? before.map(previousState)), rolesOnly, codex: activeCodex };
+      }
+      if (!wb && (!progress.startedPlaces || progress.outcome)) {
+        progress.startedPlaces = (priorStates ?? before.map(previousState)).map(({ kind, place, previous }) => ({ kind, place, previous }));
       }
       if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex))
         throw new Error('Workbench: resume the installation with the original product settings');

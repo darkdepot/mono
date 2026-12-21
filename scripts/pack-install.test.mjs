@@ -4440,3 +4440,73 @@ test('MONO-831 repeat Workbench install rejects symlinked CODEX_HOME before any 
   assert.equal(upgraded.outcome, 'installed', upgraded.reason ?? JSON.stringify(upgraded));
   assert.equal(releaseCheck(f, upgraded, '1.3.0').status, 0);
 });
+
+test('MONO-832 interrupted downgrade completes under QA gate while upgrades still require admission', async t => {
+  const f = workbenchFixture(t);
+  addRelease(f, '1.3.0');
+  // Install 1.2.0 first (creating an older v1.2.0.json baseline), then upgrade to 1.3.0.
+  assert.equal((await f.run({ tag: 'v1.2.0' })).outcome, 'installed');
+  const on130 = await f.run({ tag: 'v1.3.0' });
+  assert.equal(on130.outcome, 'installed', on130.reason ?? JSON.stringify(on130));
+  assert.equal(releaseCheck(f, on130, '1.3.0').status, 0);
+
+  // Enable QA gate in the product config without providing a release issue key.
+  const qaPass = writeQaFixtureInputs({ root: f.root, issue: 'TEST-832', head: 'a'.repeat(40), base: 'b'.repeat(40), kind: 'no-behavior' });
+  const baseConfig = read(f.options.config);
+  const qaConfig = { ...baseConfig, qa: qaPass.config.qa };
+  const disableQa = () => atomicJson(f.options.config, baseConfig);
+  const enableQa = () => atomicJson(f.options.config, qaConfig);
+
+  // Interrupt downgrade 1.3.0 -> 1.2.0 both between the two role publications and right after ready.json switch.
+  for (const point of ['between', 'switch']) {
+    enableQa();
+    const cls120 = releaseBundle(f, 'claude', '1.2.0');
+    const depot120 = releaseBundle(f, 'claude-depot', '1.2.0');
+    const betweenFiles = [
+      path.join(f.profiles[0], 'agents', cls120.roles.handoff.name + '.md'),
+      path.join(f.profiles[1], 'agents', depot120.roles.handoff.name + '.md'),
+    ];
+    const stopAt = interruptUpgrade(f, betweenFiles, fs.readFileSync(f.ready, 'utf8'), '1.2.0');
+    stopAt(point);
+    const unfinished = read(f.progress('1.2.0'));
+    assert.equal(unfinished.outcome, undefined, `expected unfinished journal at ${point}`);
+    assert.equal(unfinished.phase, 'install');
+    if (point === 'switch') assert.equal(read(f.ready).version, '1.2.0');
+    else assert.equal(read(f.ready).version, '1.3.0');
+
+    // Resume downgrade without --issue while QA gate is enabled: must complete both profiles and close the journal.
+    const resumed = await f.run({ tag: 'v1.2.0' });
+    assert.equal(resumed.outcome, 'installed', `${point}: ${resumed.reason ?? JSON.stringify(resumed)}`);
+    assert.equal(read(f.progress('1.2.0')).outcome, 'installed');
+    assert.equal(read(f.progress('1.2.0')).pauseActive, false);
+    assert.equal(releaseCheck(f, resumed, '1.2.0').status, 0);
+
+    // Repeating an already-completed install without --issue, or upgrading to 1.3.0 without --issue, stays refused.
+    const repeatDone = await f.run({ tag: 'v1.2.0' });
+    assert.equal(repeatDone.outcome, 'stopped', JSON.stringify(repeatDone));
+    assert.match(repeatDone.reason, /нужен ключ задачи выпуска/);
+    const upgradeDenied = await f.run({ tag: 'v1.3.0' });
+    assert.equal(upgradeDenied.outcome, 'stopped', JSON.stringify(upgradeDenied));
+    assert.match(upgradeDenied.reason, /нужен ключ задачи выпуска/);
+
+    // Restore to 1.3.0 with QA off for the second interruption point (and interrupted-upgrade check).
+    disableQa();
+    if (point === 'between') assert.equal((await f.run({ tag: 'v1.3.0' })).outcome, 'installed');
+  }
+
+  // An interrupted UPGRADE (1.2.0 -> 1.4.0) after all plugins reach 1.4.0 must NOT bypass QA admission on resume.
+  addRelease(f, '1.4.0');
+  const cls140 = releaseBundle(f, 'claude', '1.4.0');
+  const depot140 = releaseBundle(f, 'claude-depot', '1.4.0');
+  const upgradeFiles = [
+    path.join(f.profiles[0], 'agents', cls140.roles.handoff.name + '.md'),
+    path.join(f.profiles[1], 'agents', depot140.roles.handoff.name + '.md'),
+  ];
+  const stopUpgrade = interruptUpgrade(f, upgradeFiles, fs.readFileSync(f.ready, 'utf8'), '1.4.0');
+  stopUpgrade('between');
+  assert.equal(read(f.progress('1.4.0')).outcome, undefined);
+  enableQa();
+  const resumeUpgradeDenied = await f.run({ tag: 'v1.4.0' });
+  assert.equal(resumeUpgradeDenied.outcome, 'stopped', JSON.stringify(resumeUpgradeDenied));
+  assert.match(resumeUpgradeDenied.reason, /нужен ключ задачи выпуска/);
+});
