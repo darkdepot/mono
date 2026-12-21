@@ -1,10 +1,10 @@
 # Review Admission
 
-A collection is one read-only review round on the committed head (reviewer, and
-for P0/P1 of a `risky` task the configured checker). The gate line is
-the result; findings are in the receipt (`review.record.findings`).
-Behavior changes: a live main-scenario run before round 1. With `liveRun`,
-the orchestrator's run can be pending during review and Ship needs its result.
+A collection runs one read-only round on committed head (reviewer; checker on
+either path for `risky` P0/P1, urgent any-bot PR remarks in managed on-demand
+Greptile or `remark-check` escalation, and task-change P0/P1 remarks). Gate
+line is the result (`review.record.findings`). Behavior changes: live
+main-scenario run before round 1 (`liveRun`: host run may pend until Ship).
 
 Pinned `risky` work converges in at most two rounds across attempts of the issue;
 only a dangerous finding, owner instruction or failing CI check forces another round.
