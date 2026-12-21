@@ -94,7 +94,7 @@ function makeFakeInstallEnv(t, prefix = 'mono-t6-') {
     models: {
       roles: {
         'worker-default': { model: 'sonnet', effort: 'high' },
-        'code-review': { model: 'gpt-5.4', effort: 'high' },
+        'code-review': { model: 'test-model', effort: 'high' },
         'code-review-checker': { model: 'sonnet', effort: 'high' },
       },
     },
@@ -866,8 +866,8 @@ test('T6.5: Probes 37г & 38 — M1 direct launcher refusal across all 5 non-san
   // checkOwnerQaSession (covers qa open & check-owner), runCodexQa (second check right before codex), runCodexQaPublication!
   await assert.rejects(() => prepareAgentLaunch({ role: 'scout', kind: 'code', host: 'claude-code', file: f.config }), /установка ещё не завершена/u);
   assert.throws(() => checkOwnerQaSession({ file: f.config, family: 'claude', model: 'sonnet', effort: 'high' }), /установка ещё не завершена/u);
-  assert.throws(() => runCodexQa({ role: 'qa', model: 'gpt-5.4', effort: 'high' }, { env: {}, catalogFile: '/tmp/x', output: f.tmp, temp: f.tmp, log: '/tmp/l', prompt: 'x', timeout: 1000 }), /установка ещё не завершена/u);
-  await assert.rejects(() => runCodexQaPublication({ dir: f.tmp, launch: { model: 'gpt-5.4', effort: 'high' } }, f.tmp, 3), /установка ещё не завершена/u);
+  assert.throws(() => runCodexQa({ role: 'qa', model: 'test-model', effort: 'high' }, { env: {}, catalogFile: '/tmp/x', output: f.tmp, temp: f.tmp, log: '/tmp/l', prompt: 'x', timeout: 1000 }), /установка ещё не завершена/u);
+  await assert.rejects(() => runCodexQaPublication({ dir: f.tmp, launch: { model: 'test-model', effort: 'high' } }, f.tmp, 3), /установка ещё не завершена/u);
 
   // 3c. qa-gpt-launch.mjs: publishGptQa refuses with «установка ещё не завершена»!
   const pubGptRes = await publishGptQa({ root: f.root, issue: 'MONO-1', head: 'a'.repeat(40), scope: 'task', launchId: 'l1' });

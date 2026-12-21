@@ -2350,7 +2350,7 @@ function hashDirectoryTree(dir, base = dir, acc = {}) {
 }
 
 // Compute a deterministic read-only SHA-256 snapshot of a Claude or Codex place.
-export function computePlaceSnapshotSha256(placeDir, { kind = 'claude' } = {}) {
+export function computePlaceSnapshotSha256(placeDir, { kind = 'claude', workbenchProject = null } = {}) {
   try {
     const realPlace = fs.realpathSync(path.resolve(placeDir));
     const files = {};
@@ -2364,7 +2364,10 @@ export function computePlaceSnapshotSha256(placeDir, { kind = 'claude' } = {}) {
       if (mktRaw !== null) files['plugins/known_marketplaces.json'] = sha(mktRaw);
       const reg = JSON.parse(regRaw);
       const entries = (reg.plugins?.['mono@mono-marketplace'] ?? []).filter(Boolean);
-      const installPaths = [...new Set(entries.map(e => e.installPath).filter(p => typeof p === 'string' && path.isAbsolute(p)))].sort();
+      // Only hash trees owned by Mono (user scope or registered Workbench project scope);
+      // foreign projectPath entries remain integrity-checked via installed_plugins.json bytes above.
+      const ownedEntries = entries.filter(e => !e.projectPath || (workbenchProject && e.projectPath === workbenchProject));
+      const installPaths = [...new Set(ownedEntries.map(e => e.installPath).filter(p => typeof p === 'string' && path.isAbsolute(p)))].sort();
       for (const ip of installPaths) {
         if (!stat(ip)?.isDirectory()) return { ok: false, sha256: null, reason: 'отсутствует папка плагина ' + ip };
         files['tree:' + ip] = sha(canonical(hashDirectoryTree(ip)));

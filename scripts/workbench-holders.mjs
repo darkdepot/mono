@@ -35,6 +35,7 @@ import {
   updateOperation,
 } from './workbench-operation.mjs';
 import {
+  claudeReadyDigest,
   monoStateRoot,
   operationPath,
   publicationPath,
@@ -610,12 +611,12 @@ function collectExemptions({
   return byPid;
 }
 
-function resolveArgvForHolders(rows, { processes, readArgv }) {
+function resolveArgvForHolders(rows, { processes, readArgv, usingRealHost = false }) {
   if (typeof readArgv === 'function') {
     const loaded = readArgv(rows);
     return loaded instanceof Map ? loaded : new Map(Object.entries(loaded ?? {}).map(([k, v]) => [Number(k), v]));
   }
-  if (processes === processTable) return readSystemArgv(rows);
+  if (usingRealHost || processes === processTable) return readSystemArgv(rows);
   const map = new Map();
   for (const row of rows) {
     if (!Number.isSafeInteger(row?.pid) || row.pid <= 0) continue;
@@ -634,6 +635,7 @@ export function findPackDirectoryHolders({
   expectedInstallLockId = null,
   preLock = false,
   processes = processTable,
+  usingRealHost: usingRealHostOpt = undefined,
   readArgv = null,
   cwdOf = null,
   isLive = isProcessStillLive,
@@ -664,8 +666,12 @@ export function findPackDirectoryHolders({
     (uid === null || row.uid === undefined || row.uid === uid),
   );
 
+  const usingRealHost = usingRealHostOpt !== undefined
+    ? Boolean(usingRealHostOpt)
+    : (processes === processTable && !readArgv);
+
   let argvMap;
-  try { argvMap = resolveArgvForHolders(rows, { processes, readArgv }); }
+  try { argvMap = resolveArgvForHolders(rows, { processes, readArgv, usingRealHost }); }
   catch (error) {
     return [sanitizeHolder({
       pid: null, procStart: null, program: 'unknown', product: null,
@@ -673,7 +679,6 @@ export function findPackDirectoryHolders({
     })];
   }
 
-  const usingRealHost = processes === processTable && !readArgv;
   const readProcessTable = () => rows;
   const exemptions = collectExemptions({
     productsRoot,
@@ -805,16 +810,31 @@ export function findPackDirectoryHolders({
       continue;
     }
 
+    const requireCwd = usingRealHost || typeof cwdOf === 'function' || Object.hasOwn(row, 'cwd');
     if (!cwd) {
-      if (!usingRealHost || isLive(row)) {
+      if (requireCwd) {
+        if (!usingRealHost || isLive(row)) {
+          holders.push(sanitizeHolder({
+            pid: row.pid,
+            procStart: row.procStart,
+            program,
+            product: null,
+            source: 'pack-dir:unknown-cwd',
+            state: 'unknown',
+            reason: 'process working directory unavailable',
+          }));
+        }
+        continue;
+      }
+      if (processReferencesFolders('', argv, targets)) {
         holders.push(sanitizeHolder({
           pid: row.pid,
           procStart: row.procStart,
           program,
           product: null,
-          source: 'pack-dir:unknown-cwd',
-          state: 'unknown',
-          reason: 'process working directory unavailable',
+          source: 'pack-dir:process',
+          state: 'live',
+          reason: 'process working directory or argument references replaced pack folder',
         }));
       }
       continue;
@@ -938,9 +958,14 @@ function shaOfRegularFile(file) {
 export function computeExpectedPlacesSha(places = []) {
   const map = {};
   for (const place of places) {
-    const snap = computePlaceSnapshotSha256(place.place, { kind: place.kind });
+    const workbenchProject = place.workbenchProject ?? null;
+    const snap = computePlaceSnapshotSha256(place.place, { kind: place.kind, workbenchProject });
     if (!snap.ok) return { ok: false, place: place.place, reason: snap.reason };
-    map[place.place] = { kind: place.kind, sha256: snap.sha256 };
+    map[place.place] = {
+      kind: place.kind,
+      sha256: snap.sha256,
+      ...(workbenchProject ? { workbenchProject } : {}),
+    };
   }
   return { ok: true, placesSha256: map };
 }
@@ -1007,7 +1032,7 @@ export function verifyBeforeDecision({
     for (const [placeDir, spec] of Object.entries(expectedPlacesSha256)) {
       const snap = typeof verifyPlace === 'function'
         ? verifyPlace(placeDir, spec)
-        : computePlaceSnapshotSha256(placeDir, { kind: spec.kind ?? 'claude' });
+        : computePlaceSnapshotSha256(placeDir, { kind: spec.kind ?? 'claude', workbenchProject: spec.workbenchProject ?? null });
       if (!snap?.ok || snap.sha256 !== spec.sha256) {
         return {
           ok: false,
@@ -1016,15 +1041,22 @@ export function verifyBeforeDecision({
           reason: `не сошёлся sha256 места ${placeDir}`,
         };
       }
-      verifiedPlacesSha256[placeDir] = { kind: spec.kind ?? 'claude', sha256: snap.sha256 };
+      verifiedPlacesSha256[placeDir] = {
+        kind: spec.kind ?? 'claude',
+        sha256: snap.sha256,
+        ...(spec.workbenchProject ? { workbenchProject: spec.workbenchProject } : {}),
+      };
     }
   }
 
-  // 1b. Verify ready.json pointer SHA-256.
+  // 1b. Verify ready.json pointer digest (using claudeReadyDigest so it matches publication.readySha256 and Antigravity-enriched pointers).
   const readyFile = path.join(root, 'workbench/ready.json');
   let verifiedReadySha256 = null;
   if (expectedReadySha256 !== null) {
-    const actualReadySha = shaOfRegularFile(readyFile);
+    const actualReadyRaw = readRegularFile(readyFile);
+    const actualReadySha = actualReadyRaw !== null
+      ? (() => { try { return claudeReadyDigest(actualReadyRaw); } catch { return sha(actualReadyRaw); } })()
+      : null;
     if (!actualReadySha || actualReadySha !== expectedReadySha256) {
       return {
         ok: false,

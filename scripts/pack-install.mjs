@@ -601,11 +601,22 @@ async function locks(files, action, lockOpts = {}, index = 0) {
   if (lockOpts.adoptOperationLocks && lockOpts.operationId && fs.existsSync(file)) {
     try {
       const held = readJson(file);
-      // Only skip takeover if THIS exact live process already owns the lock;
+      const selfStart = processStart(process.pid);
+      // Only adopt directly if THIS exact live process already owns the lock (e.g. in-process rollback resume);
       // dead previous-process locks of this op are atomically replaced IN PLACE by withLock below.
-      if (held?.operationId === lockOpts.operationId && held?.pid === process.pid && held?.lockId) {
+      if (held?.operationId === lockOpts.operationId && held?.pid === process.pid &&
+          (!selfStart || !held.procStart || held.procStart === selfStart) && held?.lockId) {
         lockOpts.onAcquired?.(file, held);
-        return locks(files, action, lockOpts, index + 1);
+        try {
+          return await locks(files, action, lockOpts, index + 1);
+        } finally {
+          if (!(typeof lockOpts.keepOnExit === 'function' && lockOpts.keepOnExit())) {
+            try {
+              const cur = fs.existsSync(file) ? readJson(file) : null;
+              if (cur?.lockId === held.lockId) fs.unlinkSync(file);
+            } catch { /* ignore */ }
+          }
+        }
       }
     } catch { /* fall through to normal withLock */ }
   }
@@ -692,7 +703,7 @@ async function installMultiPlace(input, overrides = {}) {
   };
   const result = { code: 1, outcome: 'stopped', places: [], holders: [], restart: [], localCopies: [] };
   let saved, snapshot, baseline, places = [], expected, paused = false, root, progressFile, progress, releaseRepo = null;
-  let activeOp = null, activeOpRoot = null;
+  let activeOp = null, activeOpRoot = null, keepProductBansOnExit = false;
   const settleOpenOp = (exitKind, reason = null) => {
     if (!activeOp || !activeOpRoot) return;
     try {
@@ -1021,12 +1032,20 @@ async function installMultiPlace(input, overrides = {}) {
           op.replacedPackRoots = [...new Set([...(op.replacedPackRoots ?? []), ...preLockFolders])];
         });
         if (!resumedIncompleteRollback && !activeOp.rollbackIntent) {
+          let preProcs, hasPreProcs = false;
+          const readPreProcsOnce = () => {
+            if (!hasPreProcs) { preProcs = host.processes(); hasPreProcs = true; }
+            return preProcs;
+          };
+          const preBenchOptions = { ...benchOptions, processes: readPreProcsOnce };
+          const usingRealHost = host.processes === processTable && !benchOptions.readArgv;
+          const dirCwdOf = (usingRealHost || host.cwdOf !== cwdOf) ? host.cwdOf : null;
           const preReviewHolders = findReviewRoundHolders({
             productsRoot: products,
             replacedFolders: preLockFolders,
-            benchOptions,
+            benchOptions: preBenchOptions,
             isLockTreeDead: options.isLockTreeDead ?? lockTreeDead,
-            readProcessTable: () => host.processes(),
+            readProcessTable: readPreProcsOnce,
           });
           const preDirHolders = findPackDirectoryHolders({
             replacedFolders: preLockFolders,
@@ -1035,11 +1054,12 @@ async function installMultiPlace(input, overrides = {}) {
             op: activeOp,
             installLock,
             preLock: true,
-            processes: host.processes,
+            processes: readPreProcsOnce,
+            usingRealHost,
             readArgv: benchOptions.readArgv,
-            cwdOf: host.cwdOf,
+            cwdOf: dirCwdOf,
             isLockTreeDead: options.isLockTreeDead ?? lockTreeDead,
-            benchOptions,
+            benchOptions: preBenchOptions,
           });
           const preHolders = [...preReviewHolders, ...preDirHolders].filter(h => h && h.state !== 'dead');
           if (preHolders.length > 0) {
@@ -1074,12 +1094,12 @@ async function installMultiPlace(input, overrides = {}) {
           } : null,
         };
       }
-      let keepProductBansOnExit = false;
+      keepProductBansOnExit = false;
       const acquiredProductLocks = new Map();
       const opLockOpts = {
         operationId: activeOp?.id ?? null,
         bootUuid: activeOp?.bootUuid,
-        adoptOperationLocks: Boolean(adoptedLockSpec),
+        adoptOperationLocks: Boolean(adoptedLockSpec || resumedIncompleteRollback),
         reclaimOptions: activeOp ? { callerOperationId: activeOp.id, operation: activeOp } : null,
         onAcquired: (file, holder) => {
           acquiredProductLocks.set(file, {
@@ -1128,11 +1148,15 @@ async function installMultiPlace(input, overrides = {}) {
         snapshot = baseline.snapshot;
         if (progress.pauseActive && !options.checkAdmission) {
           saved = progress.pauseControl ?? readJson(snapshot);
-          atomicJson(control, saved); progress.pauseActive = false; persist();
+          if (!(activeOp && resumedIncompleteRollback)) {
+            atomicJson(control, saved); progress.pauseActive = false; persist();
+          }
         }
         readJson(snapshot);
       }
-      saved = readJson(control);
+      if (!(activeOp && resumedIncompleteRollback && progress.pauseActive && saved)) {
+        saved = readJson(control);
+      }
       if (baseline && baseline.sha !== expected.sha) throw new Error('installation tag changed since the immutable record');
       if (options.wave) await recoverInstallWave(root, expected.sha);
       for (const dir of roots) {
@@ -1292,32 +1316,41 @@ async function installMultiPlace(input, overrides = {}) {
         return [...place.entries.map(row => row.installPath), ...project.map(row => row.installPath), savedPlace?.project?.folder, ...(prior?.folders ?? []), ...(prior ? [path.join(cache, prior.version)] : []),
           place.kind === 'codex' ? cache : path.join(cache, expected.version)];
       }).filter(Boolean))];
-      function refreshHolders() {
+      function refreshHolders({ skipCodexHeuristic = false } = {}) {
         result.holders = [];
+        let cachedProcs, hasCachedProcs = false;
+        const readProcsOnce = () => {
+          if (!hasCachedProcs) { cachedProcs = host.processes(); hasCachedProcs = true; }
+          return cachedProcs;
+        };
+        const cachedHost = { ...host, processes: readProcsOnce };
+        const cachedBenchOptions = { ...benchOptions, processes: readProcsOnce };
+        const usingRealHost = host.processes === processTable && !benchOptions.readArgv;
+        const dirCwdOf = (usingRealHost || host.cwdOf !== cwdOf) ? host.cwdOf : null;
         for (const folder of folders) {
-          const found = updateBlockers(folder, products, benchOptions);
+          const found = updateBlockers(folder, products, cachedBenchOptions);
           for (const blocker of found.blockers) {
             const workers = readJson(path.join(products, blocker.product, 'workers.json'));
             const entry = Object.values(workers).find(row => row.issue === blocker.issue && row.attempt === blocker.attempt);
             const pid = entry?.pid;
-            const live = Number.isSafeInteger(pid) && pid > 0 ? host.processes().some(row => !row.state?.startsWith('Z') && (row.pid === pid && (!entry.procStart || row.procStart === entry.procStart) || row.ppid === pid || entry.processGroup && row.group === entry.processGroup && row.pid !== pid)) : null;
+            const live = Number.isSafeInteger(pid) && pid > 0 ? readProcsOnce().some(row => !row.state?.startsWith('Z') && (row.pid === pid && (!entry.procStart || row.procStart === entry.procStart) || row.ppid === pid || entry.processGroup && row.group === entry.processGroup && row.pid !== pid)) : null;
             result.holders.push({ ...blocker, state: live === true ? 'live' : live === false ? 'dead' : 'unknown' });
           }
           result.holders.push(...found.unknown.map(row => ({ ...row, issue: row.key, state: 'unknown' })));
         }
-        const sessions = processPlaces(host), codexFolders = before.filter(place => place.kind === 'codex').flatMap(place => place.entries.map(row => row.installPath));
+        const sessions = processPlaces(cachedHost), codexFolders = before.filter(place => place.kind === 'codex').flatMap(place => place.entries.map(row => row.installPath));
         if (wb) result.holders.push(...sessions.filter(row => row.command === 'claude' &&
           folders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder)))
           .map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'live' })));
         result.holders.push(...sessions.filter(row => codexFolders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder))).map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'live' })));
-        if (before.some(place => place.kind === 'codex')) result.holders.push(...sessions.filter(row => row.command === 'codex' && !codexFolders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder))).map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'unknown', reason: 'live Codex session may use the installed cache' })));
+        if (!skipCodexHeuristic && before.some(place => place.kind === 'codex')) result.holders.push(...sessions.filter(row => row.command === 'codex' && !codexFolders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder))).map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'unknown', reason: 'live Codex session may use the installed cache' })));
         // T6 (M3): In-flight review rounds (collection-running.json + collections/*.json), regardless of worker liveness.
         result.holders.push(...findReviewRoundHolders({
           productsRoot: products,
           replacedFolders: folders,
-          benchOptions,
+          benchOptions: cachedBenchOptions,
           isLockTreeDead: options.isLockTreeDead ?? lockTreeDead,
-          readProcessTable: () => host.processes(),
+          readProcessTable: readProcsOnce,
         }));
         // T6 (M2): Live node/claude/codex processes referencing replaced pack folders (cwd/relative/symlink/-e/--mcp-config)
         // plus strict PID+start exemptions and descendant/group model anti-hiding check.
@@ -1328,11 +1361,12 @@ async function installMultiPlace(input, overrides = {}) {
           op: activeOp,
           installLock,
           expectedInstallLockId: installLockId,
-          processes: host.processes,
+          processes: readProcsOnce,
+          usingRealHost,
           readArgv: benchOptions.readArgv,
-          cwdOf: host.cwdOf,
+          cwdOf: dirCwdOf,
           isLockTreeDead: options.isLockTreeDead ?? lockTreeDead,
-          benchOptions,
+          benchOptions: cachedBenchOptions,
         }));
         result.restart = sessions.map(({ argv, ...row }) => row);
         result.holders = [...new Map(result.holders.map(row => [canonical(row), row])).values()];
@@ -1350,7 +1384,7 @@ async function installMultiPlace(input, overrides = {}) {
       const rolesOnly = Boolean(wb && !options.breaking && !options.wave &&
         (progress.outcome || (progress.workbench ? progress.workbench.rolesOnly : !progress.intents.length)) &&
         result.places.every(place => place.verified));
-      if (!rolesOnly || activeOp) refreshHolders();
+      if (!rolesOnly) refreshHolders();
       // An interrupted rollback resumes directly. Retrying a completed
       // rollback starts a new forward installation and checks admission again.
       const resumingRollback = progress.phase === 'rollback' && progress.outcome !== 'rolled-back';
@@ -1551,9 +1585,13 @@ async function installMultiPlace(input, overrides = {}) {
         }
         const preOpPlacesMap = {};
         for (const place of before) {
-          const snap = computePlaceSnapshotSha256(place.place, { kind: place.kind });
+          const snap = computePlaceSnapshotSha256(place.place, { kind: place.kind, workbenchProject: place.workbenchProject ?? null });
           if (snap.ok) {
-            preOpPlacesMap[place.place] = { kind: place.kind, sha256: snap.sha256 };
+            preOpPlacesMap[place.place] = {
+              kind: place.kind,
+              sha256: snap.sha256,
+              ...(place.workbenchProject ? { workbenchProject: place.workbenchProject } : {}),
+            };
           }
         }
         const existingReadyRaw = readRegularFile(path.join(wb.root, 'workbench/ready.json'));
@@ -1991,7 +2029,7 @@ async function installMultiPlace(input, overrides = {}) {
             expectedLocks: [...acquiredProductLocks.values()],
             installLock,
             expectedInstallLockId: installLockId,
-            checkHolders: () => { refreshHolders(); return result.holders; },
+            checkHolders: () => { refreshHolders({ skipCodexHeuristic: Boolean(rolesOnly && !isRollback) }); return result.holders; },
             verifyPlace: options.verifyFinalPlace ?? null,
           });
           if (ver.generationChanged) {
@@ -1999,7 +2037,7 @@ async function installMultiPlace(input, overrides = {}) {
             return { aborted: true, result: { ...result, code: 1, outcome: 'stopped', generationChanged: true, reason: ver.reason } };
           }
           if (ver.lostLocks?.length) {
-            refreshHolders();
+            refreshHolders({ skipCodexHeuristic: Boolean(rolesOnly && !isRollback) });
             const liveAfterLoss = result.holders.filter(h => h && h.state !== 'dead').map(sanitizeHolder);
             if (!liveAfterLoss.length && lostLockRetries < maxLostLockRetries) {
               lostLockRetries++;
@@ -2091,12 +2129,12 @@ async function installMultiPlace(input, overrides = {}) {
               }
               await new Promise(resolve => setTimeout(resolve, pollMs));
               polls++;
-              refreshHolders();
+              refreshHolders({ skipCodexHeuristic: Boolean(rolesOnly && !isRollback) });
               const stillActive = result.holders.filter(h => h && h.state !== 'dead').map(sanitizeHolder);
               if (stillActive.length === 0) break;
               activeOp = updateOperation(wb.root, activeOp.id, op => { op.holders = stillActive; });
             }
-            refreshHolders();
+            refreshHolders({ skipCodexHeuristic: Boolean(rolesOnly && !isRollback) });
             const remaining = result.holders.filter(h => h && h.state !== 'dead').map(sanitizeHolder);
             if (remaining.length > 0) {
               keepProductBansOnExit = true;
@@ -2226,17 +2264,6 @@ async function installMultiPlace(input, overrides = {}) {
               setOpStepDeadline('profile-verify', 60);
               result.workbench = withInstallerSettings(options, installLock, verifyWorkbench);
             }
-            if (options.wave && !closedWave) {
-              setOpStepDeadline('close-drain', 60);
-              if ((await host.closeDrain({ ...drainArgs, evidence: JSON.stringify(result.places) }, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain close refused installation');
-            }
-            if (activeOp) {
-              const fwdDecision = await runFinalCheckAndDecide('installed');
-              if (fwdDecision.aborted) {
-                completed = true;
-                return fwdDecision.result;
-              }
-            }
           }
           catch (error) {
             if (!admitted || admissionRefused) {
@@ -2252,10 +2279,6 @@ async function installMultiPlace(input, overrides = {}) {
             // Record rollback intent in operation.json FIRST (sets holdU3=true & locks N+1),
             // THEN write phase='rollback' to <tag>.progress.json.
             if (activeOp) {
-              const priorPub = (() => {
-                try { return readPublication(wb.root, { home: options.home, mode: 'work', allowLegacyPub0: true }); }
-                catch { return null; }
-              })();
               const priorObj = progress.workbench?.previous ? JSON.parse(progress.workbench.previous) : null;
               const nextRollbackPubNum = activeOp.rollbackIntent?.publicationNumber
                 ?? Math.max(
@@ -2271,6 +2294,36 @@ async function installMultiPlace(input, overrides = {}) {
               });
             }
             progress.phase = 'rollback'; progress.reason = error.message; persist();
+          }
+          // Close the outgoing landing wave outside the rollback catch (an interrupted close stops
+          // without rolling back), and then run T6 final verification & atomic decision before rollback branch.
+          if (progress.phase !== 'rollback' && options.wave && !closedWave) {
+            setOpStepDeadline('close-drain', 60);
+            if ((await host.closeDrain({ ...drainArgs, evidence: JSON.stringify(result.places) }, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain close refused installation');
+          }
+          if (progress.phase !== 'rollback' && activeOp) {
+            try {
+              const fwdDecision = await runFinalCheckAndDecide('installed');
+              if (fwdDecision.aborted) {
+                completed = true;
+                return fwdDecision.result;
+              }
+            } catch (error) {
+              const priorObj = progress.workbench?.previous ? JSON.parse(progress.workbench.previous) : null;
+              const nextRollbackPubNum = activeOp.rollbackIntent?.publicationNumber
+                ?? Math.max(
+                  nextRollbackPublicationNumber(wb.root, activeOp, { home: options.home }),
+                  (progress.workbench?.publicationNumber ?? 0) + 1,
+                );
+              activeOp = recordRollbackIntent(wb.root, activeOp.id, {
+                reason: error.message,
+                publicationNumber: nextRollbackPubNum,
+                attempt: (activeOp.rollbackIntent?.attempt ?? 0) + 1,
+                priorVersion: priorObj?.version ?? null,
+                priorPackRoots: priorObj?.packRoots ?? null,
+              });
+              progress.phase = 'rollback'; progress.reason = error.message; persist();
+            }
           }
         }
         if (progress.phase === 'rollback') {
@@ -2376,10 +2429,6 @@ async function installMultiPlace(input, overrides = {}) {
               return rbDecision.result;
             }
           }
-        }
-        if (options.wave && !closedWave && progress.phase !== 'rollback' && !activeOp) {
-          setOpStepDeadline('close-drain', 60);
-          if ((await host.closeDrain({ ...drainArgs, evidence: JSON.stringify(result.places) }, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain close refused installation');
         }
         result.restart = rolesOnly ? [] : processPlaces(host).map(({ argv, ...row }) => row);
         result.localCopies = localCopies();
@@ -2570,7 +2619,7 @@ async function installMultiPlace(input, overrides = {}) {
     }
   } catch (error) {
     let restoreError;
-    if (paused && saved) {
+    if (!keepProductBansOnExit && paused && saved) {
       try { atomicJson(path.join(root, 'control.json'), saved); paused = false; }
       catch (cause) { restoreError = cause.message; }
     }
@@ -2583,6 +2632,9 @@ async function installMultiPlace(input, overrides = {}) {
     });
     if (error.waiting) result.holders.push({ product: null, issue: null, ...(error.pid ? { pid: error.pid } : {}), state: 'unknown', reason: error.message });
     if (typeof settleOpenOp === 'function') settleOpenOp(error.waiting ? 'waiting' : 'stopped', error.message);
+    if (error.rollbackIncomplete) {
+      return { ...result, code: 1, outcome: 'rollback-incomplete', ...(error.holders ? { holders: error.holders } : {}), reason: error.message, ...(restoreError ? { restoreError } : {}) };
+    }
     return { ...result, code: error.waiting ? 2 : 1, outcome: error.waiting ? 'waiting' : 'stopped', reason: error.message, ...(restoreError ? { restoreError } : {}) };
   } finally {
     releaseRepo?.cleanup();

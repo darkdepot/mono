@@ -3131,7 +3131,8 @@ test('MONO-874: Workbench rollback waiting before pinClaude does not treat unexe
     }
   };
   const waiting = await f.run();
-  assert.equal(waiting.outcome, 'waiting', waiting.reason ?? waiting.outcome);
+  // T6 contract: a holder appearing during Workbench rollback records rollback-incomplete without executing pinClaude.
+  assert.equal(waiting.outcome, 'rollback-incomplete', waiting.reason ?? waiting.outcome);
   // While rollback waited before touching settings.json, the owner manually pins mono-marketplace to v1.0.0.
   holderLive = false;
   const edited = read(settingsFile);
