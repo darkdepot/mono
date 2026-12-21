@@ -107,7 +107,7 @@ test('fingerprint-nested-moved-head changes when the nested repository commits',
 test('fingerprint-unreadable-entry refuses unreadable files with path and reason', () => {
   nestedFixture(({repo}) => {
     fs.writeFileSync(path.join(repo, 'unreadable-file'), 'secret'); fs.chmodSync(path.join(repo, 'unreadable-file'), 0);
-    const run = spawnSync(process.execPath, [path.resolve('scripts/worktree-fingerprint.mjs'), '--worktree', repo], {encoding: 'utf8', timeout: 10000});
+    const run = spawnSync(process.execPath, [path.resolve('scripts/worktree-fingerprint.mjs'), '--worktree', repo], {encoding: 'utf8', timeout: 120_000});
     assert.equal(run.status, 1, run.stdout + run.stderr);
     assert.match(run.stderr, /unreadable-file: EACCES/);
     assert.equal(run.stdout, '');

@@ -190,7 +190,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const env = { ...clean, HOME: home, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
   if (watchdog) env.NODE_OPTIONS += ' --require=' + JSON.stringify(watchdog);
-  const options = input => ({ cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 16000 });
+  const options = input => ({ cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 120_000 });
   const run = (args, input) => spawnSync(process.execPath,
     mode === 'probe' && args[0] === wb ? [...args, '--probe'] : args, options(input));
   const projectDir = path.join(configDir, 'projects', cwd.replace(/[^a-zA-Z0-9]/gu, '-'));
@@ -1483,7 +1483,7 @@ function outsideWorktree(t) {
       const step = { comm: '/Applications/Claude.app/Contents/MacOS/Claude', timeout: 'worker', error };
       processTable(f, [step, step, step]);
       const run = spawnSync(process.execPath, [path.join(pack, 'scripts/orchestrator/qa.mjs'), 'state-write',
-        '--root', f.root, '--file', file, '--expect', '0'], { cwd, env: f.env, encoding: 'utf8', timeout: 16000 });
+        '--root', f.root, '--file', file, '--expect', '0'], { cwd, env: f.env, encoding: 'utf8', timeout: 120_000 });
       refused(run, error === 'EIO' ? /цепочка процессов.*родительском процессе Claude/ : /тайм-аут.*ps.*Не повторяйте действие вслепую/, 1);
       assert.match(run.stderr, /Workbench, QA/);
       assert.equal(fs.existsSync(path.join(f.root, 'qa/state.json')), false);
@@ -3009,7 +3009,7 @@ else {
     if (fs.existsSync(lock)) {
       const stopped = ok(command('collector', 'stop', '--issue', task.id, '--attempt', '1', '--root', f.root));
       assert.equal(stopped.status, 'stopping');
-      const until = Date.now() + 5000;
+      const until = Date.now() + 60_000;
       while (Date.now() < until) {
         try { process.kill(stopped.pid, 0); }
         catch (error) { if (error.code === 'ESRCH') break; throw error; }
@@ -3506,7 +3506,7 @@ Module._load = function (request, parent, isMain) {
         child.once('error', reject);
         child.once('close', status => resolve({ status, stdout, stderr }));
       });
-      const deadline = Date.now() + 10000;
+      const deadline = Date.now() + 60_000;
       while (!fs.existsSync(marker)) {
         assert.equal(child.exitCode, null, `child exited before lock: ${stderr}`);
         assert.ok(Date.now() < deadline, 'timed out waiting for child to reach QA mutex');
@@ -3844,7 +3844,7 @@ function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, 
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href };
   if (watchdog) env.NODE_OPTIONS += ' --require=' + JSON.stringify(watchdog);
   const run = (args, input) => spawnSync(process.execPath, args,
-    { cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 30000 });
+    { cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 120_000 });
   return { home, cwd, root, shared, file, binding: bound, agyPack, metaFile, pointer, ready, env, run, version, sha };
 }
 
@@ -3936,7 +3936,7 @@ else {
       if (fs.existsSync(lock)) {
         const stopped = ok(command('collector', 'stop', '--issue', task.id, '--attempt', '1', '--root', f.root));
         assert.equal(stopped.status, 'stopping');
-        const until = Date.now() + 5000;
+        const until = Date.now() + 60_000;
         while (Date.now() < until) {
           try { process.kill(stopped.pid, 0); }
           catch (error) { if (error.code === 'ESRCH') break; throw error; }

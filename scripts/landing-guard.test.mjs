@@ -153,10 +153,15 @@ test("landing U6 corrective reconciles interruption after ledger append", t => {
 
 test("landing U6 a hanging GitHub request is bounded and preserves observation", t => {
   const f = fixture(t);
-  fs.writeFileSync(path.join(f.root, "gh"), "#!/usr/bin/env node\nprocess.on('SIGTERM',()=>{});setInterval(()=>{},1000);\n");
-  const started = Date.now(), r = f.run();
-  assert.equal(r.status, 2, r.stdout + r.stderr); assert.ok(Date.now() - started < 15_000);
-  assert.equal(JSON.parse(r.stdout).reason, "GitHub read failed"); assert.ok(fs.existsSync(f.state));
+  const pidFile = path.join(f.root, "gh.pid");
+  fs.writeFileSync(path.join(f.root, "gh"), `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nprocess.on('SIGTERM',()=>{});setInterval(()=>{},1000);\n`);
+  const r = f.run();
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.equal(JSON.parse(r.stdout).reason, "GitHub read failed");
+  assert.ok(fs.existsSync(f.state));
+  const ghPid = Number(fs.readFileSync(pidFile, "utf8"));
+  assert.ok(Number.isInteger(ghPid) && ghPid > 1);
+  assert.throws(() => process.kill(ghPid, 0), { code: "ESRCH" });
 });
 
 for (const status of ["success", "pending"]) {

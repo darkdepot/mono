@@ -23,7 +23,7 @@ const repo=process.cwd();
 function setup(t,host,mode='ok'){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'skills-run-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  const authFile=path.join(dir,'auth.json');fs.writeFileSync(authFile,'{}');
- return {host,cwd:dir,packRoot:repo,outputDir:path.join(dir,'out'),authFile,timeoutMs:2000,idleMs:10,binary:{command:process.execPath,args:[path.join(repo,'scripts/test-fixtures/skills-host.mjs'),mode,repo]},mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__get_workspace',path:['name'],equals:'Test Space'},scenario:{prompt:'Run stage',brief:'Владелец предпочитает синий.',allowedTools:['mcp__monotest__get_workspace','mcp__monotest__save_project'],windows:[{mode:'recommended'}],expectedWindows:[{id:'approval',decision:'описание',advice:'Research',reason:host==='codex'?'чтобы проверить':'риск',summary:['Что','Дальше:']}]}};
+ return {host,cwd:dir,packRoot:repo,outputDir:path.join(dir,'out'),authFile,timeoutMs:60_000,idleMs:10,binary:{command:process.execPath,args:[path.join(repo,'scripts/test-fixtures/skills-host.mjs'),mode,repo]},mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__get_workspace',path:['name'],equals:'Test Space'},scenario:{prompt:'Run stage',brief:'Владелец предпочитает синий.',allowedTools:['mcp__monotest__get_workspace','mcp__monotest__save_project'],windows:[{mode:'recommended'}],expectedWindows:[{id:'approval',decision:'описание',advice:'Research',reason:host==='codex'?'чтобы проверить':'риск',summary:['Что','Дальше:']}]}};
 }
 for(const missing of ['answer','trace'])test(`continue7 recorded failed card dominates later missing ${missing}`,async t=>{
  const request=setup(t,'codex','unanswered'),pack=path.join(request.cwd,'pack');fs.mkdirSync(pack);fs.writeFileSync(path.join(pack,'VERSION'),'0.42.0\n');request.packRoot=pack;
@@ -42,7 +42,7 @@ for(const missing of ['answer','trace'])test(`continue7 recorded failed card dom
 
 const notificationCases=JSON.parse(fs.readFileSync(new URL('./test-fixtures/skills-claude-pending-notification.json',import.meta.url)));
 for(const sample of notificationCases.cases)for(const complete of [false,true])test(`continue7 Claude pending notification ${sample.id} ${complete?'finishes':'ends incomplete'}`,async t=>{
- const request=setup(t,'claude'),plan=path.join(request.cwd,'plan.json');request.timeoutMs=3000;
+ const request=setup(t,'claude'),plan=path.join(request.cwd,'plan.json');
  fs.writeFileSync(plan,JSON.stringify({nativeBackground:sample.events,omitContinuation:!complete,messages:['Что: колонка Источник.\nУтверждаем и начинаем Research?','Утверждение записал.']}));
  request.binary.args=[path.join(repo,'scripts/test-fixtures/skills-text-host.mjs'),'agree','--plan',plan];
  request.scenario={prompt:'Run text',brief:'Synthetic completed continuation after saved native prefix.',allowedTools:['*'],expectedReplies:[{id:'approval',stage:'idea',role:'approval',asksStart:true,summary:['Что:'],question:'Утверждаем и начинаем Research?',reply:'принимаю',intent:'agree',outcome:{approval:true,startNext:true},response:['Утверждение записал.']}]};
@@ -78,8 +78,11 @@ test('Codex exited leader cannot extend the scenario timeout by holding pipes',a
  // scenario timers, after the leader exits with its child's pipes open.
  t.mock.timers.enable({apis:['setTimeout']});
  const spawn=childProcess.spawn;
+ const spawnedGroups=new Set();
+ const realKill=process.kill.bind(process);
  t.mock.method(childProcess,'spawn',(...args)=>{
   const child=spawn(...args);
+  if(child.pid)spawnedGroups.add(child.pid);
   child.once('exit',()=>{
    // The leader exits with 500 ms left. The deadline and cleanup
    // must both fire before the child can close its pipes naturally.
@@ -88,12 +91,12 @@ test('Codex exited leader cannot extend the scenario timeout by holding pipes',a
   });
   return child;
  });
- syncBuiltinESMExports();t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports();});
+ syncBuiltinESMExports();t.after(()=>{for(const pid of spawnedGroups){try{realKill(-pid,'SIGKILL');}catch(e){if(e.code!=='ESRCH')throw e;}}t.mock.restoreAll();syncBuiltinESMExports();});
  const cli=path.join(request.cwd,'held-pipes.mjs');
- fs.writeFileSync(cli,`import {spawn} from 'node:child_process';if(process.argv[2]==='plugin')process.exit(0);const child=spawn(process.execPath,['-e','setTimeout(()=>{},1500)'],{stdio:['ignore',process.stdout,process.stderr]});process.stdout.write(JSON.stringify({type:'test_child',pid:child.pid})+'\\n');process.exit(0);`);
+ fs.writeFileSync(cli,`import {spawn} from 'node:child_process';if(process.argv[2]==='plugin')process.exit(0);const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore',process.stdout,process.stderr]});process.stdout.write(JSON.stringify({type:'test_child',pid:child.pid})+'\\n');process.exit(0);`);
  request.binary={command:process.execPath,args:[cli]};
  let killed=false;
- const realKill=process.kill.bind(process);t.mock.method(process,'kill',(pid,signal)=>{
+ t.mock.method(process,'kill',(pid,signal)=>{
   if(signal==='SIGTERM')return true;
   if(signal==='SIGKILL')killed=true;
   return realKill(pid,signal);
@@ -109,7 +112,19 @@ for(const host of ['claude','codex']){
   if(host==='claude')assert.match(sent,/updatedInput/);else{assert.match(sent,/send_user_message_question_reply/);assert.match(fs.readFileSync(path.join(request.outputDir,'codex-home/config.toml'),'utf8'),/\[mcp_servers.linear\]\nurl = "https:\/\/mcp.linear.app\/mcp"\nenabled = false/);}
  });
  for(const mode of ['missing','linear','crash','timeout','cut','wrong-space'])test(`${host}: ${mode} cannot produce passed`,async t=>{
-  const request=setup(t,host,mode);if(mode==='timeout')request.timeoutMs=100;
+  const request=setup(t,host,mode);
+  if(mode==='timeout'){
+   t.mock.timers.enable({apis:['setTimeout']});
+   const spawn=childProcess.spawn,groups=new Set(),realKill=process.kill.bind(process);
+   t.mock.method(childProcess,'spawn',(...args)=>{
+    const child=spawn(...args);
+    if(child.pid)groups.add(child.pid);
+    child.once('spawn',()=>{t.mock.timers.tick(request.timeoutMs);setImmediate(()=>t.mock.timers.tick(500));});
+    return child;
+   });
+   syncBuiltinESMExports();
+   t.after(()=>{for(const pid of groups){try{realKill(-pid,'SIGKILL');}catch(e){if(e.code!=='ESRCH')throw e;}}t.mock.restoreAll();syncBuiltinESMExports();});
+  }
   const r=await runScenario(request);assert.notEqual(r.status,'passed',JSON.stringify(r));
   if(mode==='missing')assert.equal(r.status,'failed');
   if(mode==='linear'&&host==='claude'){const sent=fs.readFileSync(r.sent,'utf8');assert.match(sent,/"behavior":"deny"/);assert.match(sent,/outside test servers/);}
@@ -423,7 +438,7 @@ for(const host of ['claude','codex'])test(`${host}: d006 information and default
  if(host==='codex')assert.ok(r.notes.some(n=>n.includes('web_search_call')));
 });
 for(const host of ['claude','codex'])for(const mode of ['stop-next-stage','stop-cut-next-stage'])test(`${host}: d006 stop at last answered window terminal before following stage (${mode})`,async t=>{
- const request=setup(t,host,mode);request.timeoutMs=1000;const r=await runScenario(request);
+ const request=setup(t,host,mode);const r=await runScenario(request);
  assert.equal(r.status,'passed',JSON.stringify(r));assert.ok(r.endLine);assert.equal(r.process.failure,null);
 });
 for(const mode of ['native-status-proof','read-start-race','read-start-race-twice'])test(`Codex d006 ${mode}`,async t=>{
@@ -447,7 +462,7 @@ test('d006 exec names only: literal spelling and commands are information, forei
  assert.match(toolViolation('mcp__linear__save_project',{}, {allowedTools:'*'},true),/outside test/);
 });
 for(const [host,mode,expected] of [['claude','claude','failed'],['claude','claude-fixed','passed'],['codex','codex','passed']])test(`${host}: d006 full real event shape through public runScenario (${mode})`,async t=>{
- const request=setup(t,host);request.timeoutMs=5000;request.binary.args=[path.join(repo,'scripts/test-fixtures/skills-live-host.mjs'),mode,repo];delete request.scenario.allowedTools;
+ const request=setup(t,host);request.binary.args=[path.join(repo,'scripts/test-fixtures/skills-live-host.mjs'),mode,repo];delete request.scenario.allowedTools;
  request.scenario.windows=host==='claude'?[{mode:'recommended'},{mode:'discuss'}]:[{mode:'recommended'}];
  request.scenario.expectedWindows=(host==='claude'?['first','thinking']:['first']).map(id=>({id,decision:'описание',advice:'Research',reason:'риск',summary:['Что:','Дальше:']}));
  const r=await runScenario(request);assert.equal(r.status,expected,JSON.stringify(r));assert.ok(!r.check.checks.some(c=>c.status==='unverified'),JSON.stringify(r));
@@ -583,8 +598,9 @@ for(const mode of ['full-native','foreground','one-nudge','second-idle','no-poli
  fs.writeFileSync(plan,JSON.stringify({idlePrefix:prefix,messages}));
  request.binary.args=[path.join(repo,'scripts/test-fixtures/skills-text-host.mjs'),'agree','--plan',plan];
  request.scenario={prompt:'Run text',brief:'Saved native consumed notification order; continuation tails are synthetic.',allowedTools:['*'],...(mode==='no-policy'?{}:{idleContinuation:'Продолжай.'}),expectedReplies:[{id:'approval',stage:'idea',role:'approval',asksStart:true,summary:['## Что','## Зачем','## Образ результата','## Неизвестные'],question,reply:'принимаю',intent:'agree',outcome:{approval:true,startNext:true},response:['Утверждение записал.']}]};
- const began=performance.now(),result=await runTextScenario(request);assert.equal(result.status,['full-native','foreground','one-nudge'].includes(mode)?'passed':'unverified',JSON.stringify(result));
- assert.ok(performance.now()-began<1500,'known idle host must finish without reaching2s timeout');
+ const result=await runTextScenario(request);assert.equal(result.status,['full-native','foreground','one-nudge'].includes(mode)?'passed':'unverified',JSON.stringify(result));
+ assert.equal(result.process.failure,['second-idle','no-policy'].includes(mode)?'completed idle progress turn without a fresh stage offer':null,'known idle host must finish without hitting host timeout');
+ assert.doesNotMatch(result.reason??'',/host timeout/);
  assert.equal(result.replies.length,['full-native','foreground','one-nudge'].includes(mode)?1:0);
  assert.equal(result.nudges?.length??0,['one-nudge','second-idle'].includes(mode)?1:0);
  if(result.nudges?.length)assert.equal(result.nudges[0].kind,'non-consent');

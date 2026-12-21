@@ -203,7 +203,7 @@ export async function run({ input: inputFile, output, codex = "codex", auth, cre
   try {
     prepareHome(home, config, authFile, credentials);
     Object.assign(env, { CODEX_HOME: home });
-    const version = await runProcess(bin, ["--version"], { cwd: directory, env, timeout: 10_000 });
+    const version = await runProcess(bin, ["--version"], { cwd: directory, env, timeout: 30_000 });
     const codexVersion = /^codex-cli \d+\.\d+\.\d+(?:[-.\w]*)$/m.exec(version.stdout)?.[0];
     if (version.status !== 0 || !codexVersion) throw new Error("Не удалось получить версию Codex CLI");
     const report = { codexVersion, capturedAt: new Date().toISOString(), ...(only && { cases: selected }), runs: {}, verdicts: {} };

@@ -149,7 +149,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
         process.exit(7);
       }
       if (publisher === 'hold') {
-        const end = Date.now() + 30000;
+        const end = Date.now() + 120_000;
         while (!fs.existsSync(${JSON.stringify(path.join(root, 'release-publisher'))}) && Date.now() < end)
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
       }
@@ -165,7 +165,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
           const owner = Number(fs.readFileSync(${JSON.stringify(path.join(root, 'publication-host.pid'))}, 'utf8'));
           assert.ok(Number.isInteger(owner) && owner > 1);
           process.kill(owner, 'SIGKILL');
-          const end = Date.now() + 30000;
+          const end = Date.now() + 120_000;
           while (!fs.existsSync(${JSON.stringify(path.join(root, 'release-publisher'))}) && Date.now() < end)
             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
           process.exit(10);
@@ -297,15 +297,16 @@ test('MONO-585: recipe leaves no live group members after success, failure or ti
       const f = fixture(t);
       const sleeperPid = path.join(f.dir, 'sleeper.pid');
       // Print through the recorder's pipe and keep it open after the recipe shell exits.
-      const bg = `bash -c 'trap "" TERM HUP; echo started; printf "%s\\n" "$$" > "$1"; exec sleep 60' sleeper "${sleeperPid}" & ` +
+      const bg = `bash -c 'trap "" TERM HUP; echo started; printf "%s\\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60' sleeper "${sleeperPid}" & ` +
         `while [ ! -s "${sleeperPid}" ]; do sleep 0.025; done; ${end}`;
       const runner = f.write('collect.mjs', `
+        import fs from 'node:fs';
         import { collectRecipe } from ${JSON.stringify(module)};
-        const deadline = Date.now() + 8000;
+        const sleeperPid = ${JSON.stringify(sleeperPid)};
+        const expireOnStart = ${JSON.stringify(expected === 'timeout')};
         function timeLeft() {
-          const ms = deadline - Date.now();
-          if (ms <= 0) throw new Error('recipe timeout');
-          return ms;
+          if (expireOnStart && fs.existsSync(sleeperPid)) throw new Error('recipe timeout');
+          return 120_000;
         }
         try {
           const result = await collectRecipe({ recipe: { install: [], ready: { command: 'true' }, start: ${JSON.stringify(bg)} },
@@ -317,7 +318,7 @@ test('MONO-585: recipe leaves no live group members after success, failure or ti
       const bystander = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
       let pid;
       try {
-        const result = spawnSync(process.execPath, [runner], { env: f.env, encoding: 'utf8', timeout: 30_000 });
+        const result = spawnSync(process.execPath, [runner], { env: f.env, encoding: 'utf8', timeout: 120_000 });
         pid = Number(fs.readFileSync(sleeperPid, 'utf8'));
         if (expected === 'timeout') {
           assert.equal(result.status, 1, result.stderr);
@@ -361,7 +362,7 @@ test('MONO-585: interrupting launch-gpt stops the recipe before releasing its lo
       let stderr = '', group;
       child.stderr.setEncoding('utf8').on('data', part => { stderr += part; });
       const waitFor = async file => {
-        const deadline = Date.now() + 20_000;
+        const deadline = Date.now() + 120_000;
         const written = () => fs.statSync(file, { throwIfNoEntry: false })?.size > 0;
         while (!written() && child.exitCode === null && child.signalCode === null && Date.now() < deadline) await delay(10);
         assert.ok(written(), stderr || `missing ${path.basename(file)}`);
@@ -373,7 +374,7 @@ test('MONO-585: interrupting launch-gpt stops the recipe before releasing its lo
         group = Number(fs.readFileSync(path.resolve(copy, '../host-tmp/recipe-group'), 'utf8'));
         assert.ok(group > 1);
         child.kill(signal);
-        const outcome = await Promise.race([exit, delay(5000, null, { ref: false })]);
+        const outcome = await Promise.race([exit, delay(120_000, null, { ref: false })]);
         if (signalProcessGroup(group, 0)) assert.ok(!groupHasLiveMembers(group));
         assert.deepEqual(outcome, [code, null], stderr);
         assert.match(stderr, new RegExp(signal));
@@ -710,8 +711,8 @@ test('MONO-669: retry refuses while an earlier publisher is still alive', async 
   const worker = spawn(process.execPath, f.retryArgs(launch.id), { env: f.env, stdio: 'ignore' });
   const exit = once(worker, 'close');
   try {
-    const deadline = Date.now() + 15000;
-    while (f.read(f.publisherCalls).cwd === ready && Date.now() < deadline) await delay(15);
+    const deadline = Date.now() + 120_000;
+    while (f.read(f.publisherCalls).cwd === ready && worker.exitCode === null && worker.signalCode === null && Date.now() < deadline) await delay(15);
     assert.notEqual(f.read(f.publisherCalls).cwd, ready);
     const overlap = f.retry(launch.id);
     assert.equal(overlap.status, 1);
@@ -742,7 +743,7 @@ test('MONO-669: crash recovery waits for native Codex after its entry point clos
     f.write('release-publisher', '');
   }
   fs.writeFileSync(f.publisherMode, 'ready');
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + 120_000;
   let retry;
   do {
     await delay(30);

@@ -12,7 +12,7 @@ const isRead = (tool, data) => reads.has(tool) || (data.linear && tool === mcpTo
 
 function callJudge(configFile, data, input) {
   const result = spawnSync(process.execPath, [data.judge ?? localJudge, configFile], {
-    input: JSON.stringify(input), encoding: "utf8", timeout: 3000, maxBuffer: 128 * 1024,
+    input: JSON.stringify(input), encoding: "utf8", timeout: 30_000, maxBuffer: 128 * 1024,
   });
   if (result.status !== 0 || result.error) return null;
   try {

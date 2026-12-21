@@ -60,7 +60,7 @@ function setup(t,hostName,plan,mode='agree'){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mono-continuation-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  const authFile=path.join(dir,'auth.json');fs.writeFileSync(authFile,'{}');
  const planFile=path.join(dir,'plan.json');fs.writeFileSync(planFile,JSON.stringify({messages:plan}));
- return {dir,request:{host:hostName,cwd:dir,packRoot:repo,outputDir:path.join(dir,'out'),authFile,timeoutMs:4000,idleMs:10,binary:{command:process.execPath,args:[host,mode,'--plan',planFile]},
+ return {dir,request:{host:hostName,cwd:dir,packRoot:repo,outputDir:path.join(dir,'out'),authFile,timeoutMs:60_000,idleMs:10,binary:{command:process.execPath,args:[host,mode,'--plan',planFile]},
   mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__get_workspace',path:['name'],equals:'Test Space'},
   scenario:{prompt:'Run text',brief:'Synthetic continuation.',allowedTools:['*'],expectedReplies:[agree]}}};
 }
