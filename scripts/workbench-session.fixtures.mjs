@@ -6,7 +6,9 @@ import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { setTimeout as delay } from 'node:timers/promises';
 import { after, test } from './test-fixtures/shard.mjs';
 import { createHash } from 'node:crypto';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
@@ -3057,6 +3059,189 @@ test('MONO-860 Workbench rejects stale held member commit before state-write, pu
   assert.equal(fs.readFileSync(expectedPath, 'utf8'), staleExpectedBytes);
   ok(publish(makeBuild(newHead)));
   ok(launch());
+  assert.equal(fs.existsSync(launchPath), true);
+});
+
+test('MONO-861 Workbench rereads Linear transcript under QA mutex before publishing expectations and launching pass', async t => {
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
+  const f = fixture(t, 'claude', 'qa', 'work', false, 'demo',
+    { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
+  const head = '1'.repeat(40), secondHead = '2'.repeat(40);
+  const second = { ...task, id: 'Q-2', uuid: other };
+  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '3'.repeat(40) });
+  const workbench = ok(f.run([wb, 'product'])).workbench;
+  const build = [{ issue: task.id, head }, { issue: second.id, head: secondHead }];
+  const state = {
+    workbench,
+    tasks: {
+      [task.id]: { issueId: issue, head, project },
+      [second.id]: { issueId: other, head: secondHead, project },
+    },
+    projects: {
+      [project]: {
+        heldIssues: [second.id, task.id],
+        issues: build.map((item, i) => ({ ...item, labels: [], statusType: 'started', mergedAt: null,
+          issueId: i ? other : issue })),
+      },
+    },
+  };
+  const expected = { ...qa.expected, workbench, project, issueId: issue, projectId: project, scope: 'project', build };
+  const inputFile = write(path.join(f.root, 'input.json'), expected);
+  const expectedPath = path.join(qa.dir, 'project-expected.json');
+  const launchPath = path.join(qa.dir, 'project-launch.json');
+  const progressPath = path.join(qa.dir, 'project-progress.json');
+  const args = ['--root', f.root, '--scope', 'project', '--issue', task.id, '--head', head];
+  f.parent.push(use('closing', linear + 'get_issue', { id: task.id }), answer('closing', task),
+    use('member', linear + 'get_issue', { id: second.id }), answer('member', second));
+  f.sync();
+  ok(f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'state-write', '--root', f.root,
+    '--file', write(path.join(f.root, 'state.json'), state), '--expect', '0']));
+
+  // Test-only preload notifies the parent right before the child blocks on the target mutex.
+  const probe = write(path.join(f.env.HOME, 'mutex-probe.cjs'), `
+const fs = require('node:fs');
+const Module = require('node:module');
+const load = Module._load;
+Module._load = function (request, parent, isMain) {
+  const loaded = load.call(this, request, parent, isMain);
+  if (request === 'node:sqlite' && !loaded._wbWrapped) {
+    loaded._wbWrapped = true;
+    const Orig = loaded.DatabaseSync;
+    loaded.DatabaseSync = class extends Orig {
+      constructor(file, ...rest) { super(file, ...rest); this._wbFile = file; }
+      exec(sql) {
+        if (sql === 'BEGIN IMMEDIATE' && process.env.WB_PROBE_FILE &&
+            (!process.env.WB_PROBE_DB || this._wbFile === process.env.WB_PROBE_DB)) {
+          fs.appendFileSync(process.env.WB_PROBE_FILE, '1\\n');
+        }
+        return super.exec(sql);
+      }
+    };
+  }
+  return loaded;
+};
+`);
+  async function runWhileLocked(mutexFile, argv, mutateWhileWaiting) {
+    fs.mkdirSync(path.dirname(mutexFile), { recursive: true });
+    const marker = path.join(f.env.HOME, 'lock-' + Math.random().toString(16).slice(2) + '.txt');
+    const db = new DatabaseSync(mutexFile);
+    db.exec('BEGIN IMMEDIATE');
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      try { db.exec('ROLLBACK'); } catch {}
+      db.close();
+    };
+    try {
+      const env = { ...f.env, NODE_OPTIONS: f.env.NODE_OPTIONS + ' --require=' + JSON.stringify(probe),
+        WB_PROBE_FILE: marker, WB_PROBE_DB: mutexFile };
+      const child = spawn(process.execPath, [path.join(pack, 'scripts/orchestrator/qa.mjs'), ...argv],
+        { cwd: f.cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', chunk => { stdout += chunk; });
+      child.stderr.on('data', chunk => { stderr += chunk; });
+      const done = new Promise((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', status => resolve({ status, stdout, stderr }));
+      });
+      const deadline = Date.now() + 10000;
+      while (!fs.existsSync(marker)) {
+        assert.equal(child.exitCode, null, `child exited before lock: ${stderr}`);
+        assert.ok(Date.now() < deadline, 'timed out waiting for child to reach QA mutex');
+        await delay(15);
+      }
+      assert.equal(child.exitCode, null);
+      mutateWhileWaiting();
+      release();
+      return await done;
+    } finally {
+      release();
+    }
+  }
+
+  const stateMutex = path.join(f.root, 'qa/state-mutex.db');
+  const taskMutex = path.join(f.root, 'qa', task.id, 'host-mutex.db');
+  const publishArgs = ['publish', ...args, '--part', 'expected', '--file', inputFile];
+  const launchArgs = ['launch-claude', ...args, '--config', f.file, '--definition', f.definition('qa'),
+    '--name', f.role.name, '--session-started', f.started, '--recording', 'cast', ...f.before];
+  const stateWriteArgs = ['state-write', '--root', f.root, '--file', path.join(f.root, 'state.json'), '--expect', '1'];
+
+  // 1. Contradictory Linear response arriving while publish waits on state-mutex.db is rejected before writing.
+  const stalePublish = await runWhileLocked(stateMutex, publishArgs, () => {
+    f.parent.push(use('moved-1', linear + 'get_issue', { id: second.id }), answer('moved-1', { ...second, projectId: team }));
+    f.sync();
+  });
+  refused(stalePublish, /цель/, 1);
+  assert.equal(fs.existsSync(expectedPath), false);
+
+  // 2. Contradictory Linear response arriving while publish waits on host-mutex.db is also rejected before writing.
+  f.parent.splice(-2);
+  f.sync();
+  const staleTaskLockPublish = await runWhileLocked(taskMutex, publishArgs, () => {
+    f.parent.push(use('moved-task', linear + 'get_issue', { id: second.id }), answer('moved-task', { ...second, projectId: team }));
+    f.sync();
+  });
+  refused(staleTaskLockPublish, /цель/, 1);
+  assert.equal(fs.existsSync(expectedPath), false);
+
+  // 3. Contradictory Linear response arriving while state-write waits on state-mutex.db is rejected without changing state.
+  f.parent.splice(-2);
+  f.sync();
+  const statePath = path.join(f.root, 'qa/state.json');
+  const stateBefore = fs.readFileSync(statePath, 'utf8');
+  const staleStateWrite = await runWhileLocked(stateMutex, stateWriteArgs, () => {
+    f.parent.push(use('moved-state', linear + 'get_issue', { id: second.id }), answer('moved-state', { ...second, projectId: team }));
+    f.sync();
+  });
+  refused(staleStateWrite, /цель/, 1);
+  assert.equal(fs.readFileSync(statePath, 'utf8'), stateBefore);
+
+  // 3b. Overwriting the shared state input file while state-write waits on state-mutex.db keeps the snapshot bound to --expect.
+  f.parent.splice(-2);
+  f.sync();
+  const staleHead = '9'.repeat(40);
+  const replacedState = {
+    ...state,
+    tasks: { ...state.tasks, [second.id]: { issueId: other, head: staleHead, project } },
+    projects: {
+      [project]: {
+        ...state.projects[project],
+        issues: state.projects[project].issues.map(row => row.issue === second.id ? { ...row, head: staleHead } : row),
+      },
+    },
+  };
+  const keptStateWrite = ok(await runWhileLocked(stateMutex, stateWriteArgs, () => {
+    write(path.join(f.root, 'state.json'), replacedState);
+  }));
+  assert.equal(keptStateWrite.revision, 2);
+  assert.equal(JSON.parse(fs.readFileSync(statePath, 'utf8')).tasks[second.id].head, secondHead);
+
+  // 4. Consistent Linear response arriving while publish waits on state-mutex.db succeeds.
+  ok(await runWhileLocked(stateMutex, publishArgs, () => {
+    f.parent.push(use('fresh-1', linear + 'get_issue', { id: second.id }), answer('fresh-1', second));
+    f.sync();
+  }));
+  assert.equal(fs.existsSync(expectedPath), true);
+  const savedExpected = fs.readFileSync(expectedPath, 'utf8');
+
+  // 5. Contradictory Linear response arriving while launch-claude waits on state-mutex.db is rejected before launching.
+  const staleLaunch = await runWhileLocked(stateMutex, launchArgs, () => {
+    f.parent.push(use('moved-2', linear + 'get_issue', { id: second.id }), answer('moved-2', { ...second, projectId: team }));
+    f.sync();
+  });
+  refused(staleLaunch, /цель/, 1);
+  assert.equal(fs.existsSync(launchPath), false);
+  assert.equal(fs.existsSync(progressPath), false);
+  assert.equal(fs.readFileSync(expectedPath, 'utf8'), savedExpected);
+
+  // 6. Consistent Linear response arriving while launch-claude waits on state-mutex.db succeeds.
+  f.parent.splice(-2);
+  f.sync();
+  ok(await runWhileLocked(stateMutex, launchArgs, () => {
+    f.parent.push(use('fresh-2', linear + 'get_issue', { id: second.id }), answer('fresh-2', second));
+    f.sync();
+  }));
   assert.equal(fs.existsSync(launchPath), true);
 });
 

@@ -89,7 +89,7 @@ function passNumbers(dir, scope) {
 // under the task mutex of the build's task, with and without kind: Deploy holds the mutexes of every task its gate reads
 // from its last QA check through `gh pr merge`, so no report or expectation is replaced in between.
 const PARTS = ["expected", "report"];
-export function publishPassFile({ root, issue, head, scope, part, value, bytes, resumeLaunch }) {
+export function publishPassFile({ root, issue, head, scope, part, value, bytes, resumeLaunch, checkExpected }) {
   need(SCOPES.includes(scope) && PARTS.includes(part), "scope task|project and part expected|report required");
   if (bytes !== undefined) value = JSON.parse(bytes);
   need(value !== null && typeof value === "object" && !Array.isArray(value), `${part} must be a JSON object`);
@@ -100,6 +100,7 @@ export function publishPassFile({ root, issue, head, scope, part, value, bytes, 
   const screenLocks = part === "expected" && value.screenDesigns !== undefined
     ? screenPassIssues(issue, scope, value.build, value.screenDesigns) : [issue];
   return withTaskMutexes(root, screenLocks, () => {
+    if (part === "expected" && checkExpected) value = checkExpected(value);
     const dir = qaPassFolder(root, issue, head);
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `${scope}-${part}.json`);
