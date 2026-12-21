@@ -224,6 +224,7 @@ function clockStub(home) {
     freq: FREQ.toString(),
     bootUuid: BOOT_A,
     mode: 'live',
+    lsofAdvanceSec: 0,
   });
   const stub = path.join(home, 'clock-stub.mjs');
   fs.writeFileSync(stub, `
@@ -233,6 +234,14 @@ import { syncBuiltinESMExports } from 'node:module';
 const origSpawn = child.spawnSync;
 const clockFile = ${JSON.stringify(clockFile)};
 child.spawnSync = (bin, args, options) => {
+  if ((bin === '/usr/sbin/lsof' || bin === 'lsof') && Array.isArray(args) && args.some(a => typeof a === 'string' && a.endsWith('.tmp.prior'))) {
+    const cfg = JSON.parse(fs.readFileSync(clockFile, 'utf8'));
+    if (cfg.lsofAdvanceSec > 0) {
+      const add = BigInt(Math.round(cfg.lsofAdvanceSec * Number(BigInt(cfg.freq))));
+      const next = { ...cfg, offsetTicks: (BigInt(cfg.offsetTicks) + add).toString() };
+      fs.writeFileSync(clockFile, JSON.stringify(next));
+    }
+  }
   if (bin === '/usr/sbin/sysctl' && Array.isArray(args) && args.includes('kern.monotonicclock_usecs')) {
     const cfg = JSON.parse(fs.readFileSync(clockFile, 'utf8'));
     if (cfg.mode === 'fail') return { status: 1, stdout: '', stderr: 'sysctl failed', signal: null };
@@ -717,6 +726,9 @@ for (const mode of ['foreground', 'async_launched']) test('full 7-step read-only
   api.adoptByReads('mixed');
   await waitUntil(() => !!state().adopted);
   assert.equal(state().adopted.elapsedSec, 12);
+  // Step 5 repeat signal MUST NOT publish before the helper pair completes.
+  await delay(400);
+  assert.equal(state().repeat, undefined);
   const roles = m.bundle.roles;
   append(catalog, listing([roles.handoff.name]));
   guard(tool('search', 'ToolSearch', { query: 'select:' + get }));
@@ -912,5 +924,279 @@ test('settings conflict on close preserves a recorded silence failure instead of
     assert.equal(res.cleanup, 'reconcile settings');
     assert.equal(res.retained.length, 1);
   } finally { fs.closeSync(writer); }
+  await restored(f);
+});
+
+test('lsof delay during signal publication does not shift readyAt forward', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const api = protocol(f);
+  const { m, wake, state, guard, append, shell } = api;
+  // Freeze the U2 clock at installedClock + 10 s and simulate a 5 s lsof delay
+  // during releaseClaim on the signal edit.
+  const installedTicks = BigInt(state().installedClock.ticks);
+  const expectedPubTicks = installedTicks + 10n * FREQ;
+  f.clock.setTicks(expectedPubTicks, { lsofAdvanceSec: 5 });
+  await waitUntil(() => state().signal);
+  // Prove lsof actually ran and advanced the clock by +5 s AFTER signalClock was captured.
+  const afterLsofTicks = BigInt(json(f.clock.clockFile).offsetTicks);
+  assert.equal(afterLsofTicks, expectedPubTicks + 5n * FREQ);
+  assert.equal(BigInt(state().signalClock.ticks), expectedPubTicks);
+  f.clock.setClock({ lsofAdvanceSec: 0 });
+  const sig = wake();
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  append(enqueue, dequeue, message);
+  f.clock.setTicks(expectedPubTicks + 10n * FREQ);
+  api.adoptByReads('tab');
+  await waitUntil(() => !!state().adopted);
+  const roles = m.bundle.roles;
+  append(catalog, listing([roles.handoff.name]));
+  guard(tool('search', 'ToolSearch', { query: 'select:' + get }));
+  append(answer('search', toolRef));
+  const mainRead = assigned('main-read');
+  guard(mainRead);
+  append(answer('main-read', response(f)));
+  const launch = tool('launch', 'Agent', JSON.parse(shell('order', 'order')));
+  launch.input.run_in_background = false;
+  guard(launch);
+  const stage = childLog(f, api, roles.handoff, 'stage', launch);
+  stage.readProject();
+  const scout = roles['handoff-linear-scout'];
+  const nested = tool('nested', 'Agent', { subagent_type: scout.name, prompt: launch.input.prompt });
+  stage.call(nested);
+  const helper = childLog(f, api, scout, 'scout', nested, 'stage');
+  helper.readProject();
+  helper.done();
+  stage.append(answer('nested', 'ok'));
+  // Pair returns 61 s after actual publication (would look like 56 s if signalClock were read after lsof).
+  f.clock.setTicks(expectedPubTicks + 61n * FREQ);
+  stage.done();
+  append(answer('launch', 'ok'));
+  await waitUntil(() => !!state().pairReturned);
+  assert.equal(state().pairReturned.withinLimit, false);
+  assert.equal(state().pairReturned.elapsedSec, 61);
+  const ids = { test: { claude: 'test', workbench: 'wb-test' }, control: { claude: 'control', workbench: 'wb-control' } };
+  const res = await send('finish ' + JSON.stringify(ids));
+  assert.equal(res.verdict, 'fail');
+  assert.equal(res.outcome, 'провал перехода');
+  assert.equal(res.steps[3], false);
+  await restored(f);
+});
+
+test('async scout or scout finishing after Handoff fails transition', async t => {
+  // Case 1: Handoff launches scout asynchronously and finishes BEFORE scout; scout finishes later without peer delivery.
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const api = protocol(f);
+  const { m, wake, state, guard, append, shell } = api;
+  f.clock.advanceSec(11);
+  await waitUntil(() => state().signal);
+  const sig = wake();
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  append(enqueue, dequeue, message);
+  const signalTicks = BigInt(state().signalClock.ticks);
+  f.clock.setTicks(signalTicks + 10n * FREQ);
+  api.adoptByReads('tab');
+  await waitUntil(() => !!state().adopted);
+  const roles = m.bundle.roles;
+  append(catalog, listing([roles.handoff.name]));
+  guard(tool('search', 'ToolSearch', { query: 'select:' + get }));
+  append(answer('search', toolRef));
+  const mainRead = assigned('main-read');
+  guard(mainRead);
+  append(answer('main-read', response(f)));
+  const launch = tool('launch', 'Agent', JSON.parse(shell('order', 'order')));
+  launch.input.run_in_background = false;
+  guard(launch);
+  const stage = childLog(f, api, roles.handoff, 'stage', launch);
+  stage.readProject();
+  const scout = roles['handoff-linear-scout'];
+  const nested = tool('nested', 'Agent', { subagent_type: scout.name, prompt: launch.input.prompt, run_in_background: true });
+  stage.call(nested);
+  stage.append({
+    type: 'user',
+    message: { content: [answer('nested', 'launched')] },
+    toolUseResult: { status: 'async_launched', agentId: 'scout' },
+  });
+  // Handoff ends immediately BEFORE scout finishes and without any peer handback!
+  stage.done();
+  append(answer('launch', 'ok'));
+  // Scout runs and ends later without delivering to Handoff.
+  const helper = childLog(f, api, scout, 'scout', nested, 'stage');
+  helper.readProject();
+  helper.done();
+  f.clock.setTicks(signalTicks + 25n * FREQ);
+  await delay(400);
+  assert.equal(state().pairReturned, undefined);
+  const ids = { test: { claude: 'test', workbench: 'wb-test' }, control: { claude: 'control', workbench: 'wb-control' } };
+  const failed = await send('finish ' + JSON.stringify(ids));
+  assert.equal(failed.verdict, 'fail');
+  assert.equal(failed.outcome, 'провал перехода');
+  assert.equal(failed.pairAfter, null);
+  assert.equal(failed.steps[3], false);
+  await restored(f);
+
+  // Case 2: Even without async_launched marker, scout finishing AFTER Handoff's tool_result fails.
+  const f2 = fixture(t);
+  const b2 = await begin(t, f2);
+  await b2.send('signal');
+  const api2 = protocol(f2);
+  f2.clock.advanceSec(11);
+  await waitUntil(() => api2.state().signal);
+  const sig2 = api2.wake();
+  const n2 = notification(sig2.stderr);
+  api2.append(n2.enqueue, n2.dequeue, n2.message);
+  const ticks2 = BigInt(api2.state().signalClock.ticks);
+  f2.clock.setTicks(ticks2 + 10n * FREQ);
+  api2.adoptByReads('tab');
+  await waitUntil(() => !!api2.state().adopted);
+  const roles2 = api2.m.bundle.roles;
+  api2.append(catalog, listing([roles2.handoff.name]));
+  api2.guard(tool('search', 'ToolSearch', { query: 'select:' + get }));
+  api2.append(answer('search', toolRef));
+  const mr2 = assigned('main-read');
+  api2.guard(mr2);
+  api2.append(answer('main-read', response(f2)));
+  const l2 = tool('launch', 'Agent', JSON.parse(api2.shell('order', 'order')));
+  l2.input.run_in_background = false;
+  api2.guard(l2);
+  const st2 = childLog(f2, api2, roles2.handoff, 'stage', l2);
+  st2.readProject();
+  const sc2 = roles2['handoff-linear-scout'];
+  const ne2 = tool('nested', 'Agent', { subagent_type: sc2.name, prompt: l2.input.prompt });
+  st2.call(ne2);
+  const earlier = new Date(Date.now() - 5000).toISOString();
+  st2.append(answer('nested', 'ok', { row: { timestamp: earlier } }));
+  st2.done();
+  api2.append(answer('launch', 'ok'));
+  const hp2 = childLog(f2, api2, sc2, 'scout', ne2, 'stage');
+  hp2.readProject();
+  hp2.done();
+  f2.clock.setTicks(ticks2 + 30n * FREQ);
+  await delay(400);
+  assert.equal(api2.state().pairReturned, undefined);
+  const failed2 = await b2.send('finish ' + JSON.stringify(ids));
+  assert.equal(failed2.verdict, 'fail');
+  assert.equal(failed2.outcome, 'провал перехода');
+  assert.equal(failed2.pairAfter, null);
+  assert.equal(failed2.steps[3], false);
+  await restored(f2);
+});
+
+for (const denialMode of ['before-pretooluse', 'after-pretooluse']) test('auto mode rejecting first order (' + denialMode + ') fails transition even after retry', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const api = protocol(f);
+  const { m, wake, state, guard, append } = api;
+  f.clock.advanceSec(11);
+  await waitUntil(() => state().signal);
+  const sig = wake();
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  append(enqueue, dequeue, message);
+  const signalTicks = BigInt(state().signalClock.ticks);
+  f.clock.setTicks(signalTicks + 10n * FREQ);
+  api.adoptByReads('tab');
+  await waitUntil(() => !!state().adopted);
+  const roles = m.bundle.roles;
+  append(catalog, listing([roles.handoff.name]));
+  guard(tool('search', 'ToolSearch', { query: 'select:' + get }));
+  append(answer('search', toolRef));
+  const mainRead = assigned('main-read');
+  guard(mainRead);
+  append(answer('main-read', response(f)));
+  const ord1 = cmd('ord1', m.command + ' order');
+  if (denialMode === 'before-pretooluse') {
+    append(ord1, answer('ord1', 'Auto mode denied Bash', { is_error: true }));
+  } else {
+    guard(ord1, 0);
+    append(answer('ord1', 'Auto mode denied Bash', { is_error: true }));
+  }
+  // Retry must be refused by PreToolUse AND fail transition in collect/finish.
+  const ord2 = cmd('ord2', m.command + ' order');
+  assert.equal(guard(ord2, 2).status, 2);
+  const ids = { test: { claude: 'test', workbench: 'wb-test' }, control: { claude: 'control', workbench: 'wb-control' } };
+  const res = await send('finish ' + JSON.stringify(ids));
+  assert.equal(res.verdict, 'fail');
+  assert.equal(res.outcome, 'провал перехода');
+  assert.ok(res.toolDenials.includes('ord1'));
+  assert.equal(res.steps[3], false);
+  await restored(f);
+});
+
+test('modifying working ready.json during probe or out-of-order repeat fails verdict even when steps otherwise pass', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const api = protocol(f);
+  const { m, wake, state, guard, append, shell } = api;
+  f.clock.advanceSec(11);
+  await waitUntil(() => state().signal);
+  const sig = wake();
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  append(enqueue, dequeue, message);
+  const signalTicks = BigInt(state().signalClock.ticks);
+  f.clock.setTicks(signalTicks + 12n * FREQ);
+  api.adoptByReads('tab');
+  await waitUntil(() => !!state().adopted);
+  const roles = m.bundle.roles;
+  append(catalog, listing([roles.handoff.name]));
+  guard(tool('search', 'ToolSearch', { query: 'select:' + get }));
+  append(answer('search', toolRef));
+  const mainRead = assigned('main-read');
+  guard(mainRead);
+  append(answer('main-read', response(f)));
+  const launch = tool('launch', 'Agent', JSON.parse(shell('order', 'order')));
+  launch.input.run_in_background = false;
+  guard(launch);
+  const stage = childLog(f, api, roles.handoff, 'stage', launch);
+  stage.readProject();
+  const scout = roles['handoff-linear-scout'];
+  const nested = tool('nested', 'Agent', { subagent_type: scout.name, prompt: launch.input.prompt });
+  stage.call(nested);
+  const helper = childLog(f, api, scout, 'scout', nested, 'stage');
+  helper.readProject();
+  helper.done();
+  stage.append(answer('nested', 'ok'));
+  f.clock.setTicks(signalTicks + 35n * FREQ);
+  stage.done();
+  append(answer('launch', 'ok'));
+  await waitUntil(() => !!state().pairReturned);
+  await waitUntil(() => state().repeat);
+  assert.equal(wake().status, 0);
+  guard(cmd('hold', m.command + ' hold'));
+  const holding = spawn(process.execPath, [script, 'hold'], { env: f.registered, cwd: f.cwd });
+  let held = '';
+  holding.stdout.on('data', bytes => { held += bytes; });
+  const exit = once(holding, 'exit');
+  await waitUntil(() => state().busySignal);
+  assert.equal(wake().status, 0);
+  assert.equal((await exit)[0], 0);
+  append(answer('hold', held));
+  const denied = guard(cmd('check', m.command + ' check'), 2);
+  append({ ...answer('check', denied.stderr), is_error: true });
+  shell('seen', 'seen', denied.stderr.trim().split(' ').at(-1));
+  append({ type: 'assistant', message: { id: 'answer', model: 'parent', content: [{ type: 'text', text: '<!-- linear:status:quiet -->' }], stop_reason: 'end_turn' } },
+    { type: 'system', subtype: 'stop_hook_summary' });
+  const ids = { test: { claude: 'test', workbench: 'wb-test' }, control: { claude: 'control', workbench: 'wb-control' } };
+  // First verify out-of-order repeat (ticks before pairReturned) fails step 5.
+  const goodState = state();
+  write(api.stateFile, { ...goodState, repeatClock: { ...goodState.repeatClock, ticks: (BigInt(goodState.pairReturned.ticks) - 1n).toString() } });
+  const outOfOrder = await send('collect ' + JSON.stringify(ids));
+  assert.equal(outOfOrder.steps[4], false);
+  assert.equal(outOfOrder.verdict, 'fail');
+  write(api.stateFile, goodState);
+  // Now tamper with working ready.json during the probe; finish MUST fail with checksumMismatch.
+  write(f.working, '{"products":[],"marker":"tampered"}\n');
+  const res = await send('finish ' + JSON.stringify(ids));
+  assert.equal(res.verdict, 'fail');
+  assert.equal(res.outcome, 'провал перехода');
+  assert.equal(res.workingReadyChanged, true);
+  assert.equal(res.checksumMismatch, true);
+  assert.notEqual(res.afterChecksums.workingReady, res.beforeChecksums.workingReady);
+  // Restore working ready.json before restored(f) asserts its original content.
+  write(f.working, workingPointer);
   await restored(f);
 });

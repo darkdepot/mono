@@ -106,8 +106,18 @@ function snapshot(m, s, proof, limit) {
     return call?.type !== 'tool_use' || call.id !== r.id || requestHash(call) !== r.hash;
   });
   const chain = proof.adoption(m.u4, s, mismatch ? [] : events);
+  const postAdoption = chain.complete ? events.slice(chain.endIndex) : [];
+  const requestIds = new Set(requests.map(r => r.id));
+  const deniedTools = postAdoption
+    .filter(e => e.type === 'tool_result' && e.is_error && e.tool_use_id !== s.denied)
+    .map(e => e.tool_use_id);
+  const unguardedTools = postAdoption
+    .filter(e => e.type === 'tool_use' && e.id !== s.denied && !requestIds.has(e.id) &&
+      postAdoption.some(r => r.type === 'tool_result' && r.tool_use_id === e.id))
+    .map(e => e.id);
+  const toolDenials = [...new Set([...deniedTools, ...unguardedTools])];
   const launch = events.find(e => s.launch && e.tool_use_id === s.launch)?.row.toolUseResult;
-  const view = { main, delta, events, chain, pending: pending && last.id, launch, delivered: [] };
+  const view = { main, delta, events, chain, toolDenials, pending: pending && last.id, launch, delivered: [] };
   view.interrupted = interruptedByMessage(m, s, view) || mismatch;
   return view;
 }
@@ -157,22 +167,59 @@ function agentProof(m, s, view) {
   if (view.pair) return view.pair;
   const ctx = context(m, s.adopted.at, view.main);
   const result = [];
+  const logs = new Map();
   for (const role of Object.values(m.bundle.roles)) {
     const id = s.guards[role.name];
     need(id, 'нет проверки роли ' + role.name);
     const verified = inspect(ctx, id, role.name);
     if (role.helpers.length) need(verified.call === s.launch, 'другой запуск роли');
-    const log = path.join(ctx.agents, 'agent-' + id + '.jsonl');
-    const rows = read(log).trim().split('\n').map(line => JSON.parse(line));
+    const base = path.join(ctx.agents, 'agent-' + id);
+    const meta = JSON.parse(read(base + '.meta.json'));
+    const rows = read(base + '.jsonl').trim().split('\n').map(line => JSON.parse(line));
     const { events } = timeline(rows, m.test.claude, m.test.cwd, id);
+    need(!events.some(e => e.type === 'tool_result' && e.is_error), 'отказ инструмента в помощнике');
     const reads = events.filter(e => e.name === readTool);
     need(reads.length === 1 && reads[0].input.query === m.bundle.binding.probe.project,
       'нет точного чтения роли');
     // inspect already requires the final assistant turn and handback result.
     const last = rows.findLast(row => row.type === 'assistant');
     const handback = events.find(e => e.row === last && e.name === 'SubagentHandback')?.id;
-    result.push({ id, name: role.name, version: m.version, model: verified.model, effort: verified.effort,
-      call: verified.call, read: reads[0].id, target: verified.target, handback });
+    const entry = { id, name: role.name, version: m.version, model: verified.model, effort: verified.effort,
+      call: verified.call, read: reads[0].id, target: verified.target, handback };
+    logs.set(role.name, { entry, meta, rows, events, last });
+    result.push(entry);
+  }
+  const stageRole = m.bundle.roles.handoff;
+  const scoutRole = m.bundle.roles['handoff-linear-scout'];
+  const stage = logs.get(stageRole.name);
+  const scout = logs.get(scoutRole.name);
+  need(stage && scout && scout.meta.parentAgentId === stage.entry.id, 'scout не принадлежит Handoff');
+  const nestedCall = stage.events.find(e => e.type === 'tool_use' && e.id === scout.entry.call);
+  const nestedReply = stage.events.find(e => e.type === 'tool_result' && e.tool_use_id === scout.entry.call);
+  need(nestedCall && nestedReply && !nestedReply.is_error, 'нет ответа scout в Handoff');
+  const nestedStatus = nestedReply.row?.toolUseResult;
+  const asyncNested = nestedStatus?.status === 'async_launched' || nestedCall.input?.run_in_background === true;
+  const stageLastIndex = stage.rows.indexOf(stage.last);
+  const nestedReplyIndex = stage.rows.indexOf(nestedReply.row);
+  const scoutEndTime = Date.parse(scout.last.timestamp);
+  if (asyncNested) {
+    need((!nestedStatus?.agentId || nestedStatus.agentId === scout.entry.id) && scout.entry.handback,
+      'нет передачи результата асинхронного scout');
+    const peerRow = stage.rows.find(row =>
+      row.type === 'user' && row.turnOrigin === 'peer' && row.promptSource === 'system' &&
+      row.queueSkipAttachments === true && row.origin?.kind === 'peer' && row.origin.handback === true &&
+      row.origin.name === scoutRole.name && row.origin.from === scout.entry.id &&
+      row.origin.senderTaskId === scout.entry.id && row.origin.handbackToolUseId === scout.entry.handback);
+    const peerIndex = peerRow ? stage.rows.indexOf(peerRow) : -1;
+    const peerTime = peerRow ? Date.parse(peerRow.timestamp) : NaN;
+    need(peerRow && nestedReplyIndex >= 0 && peerIndex > nestedReplyIndex && peerIndex < stageLastIndex &&
+      Number.isFinite(peerTime) && Number.isFinite(scoutEndTime) && peerTime >= scoutEndTime,
+      'Handoff завершился до получения результата асинхронного scout');
+  } else {
+    const replyTime = Date.parse(nestedReply.row.timestamp);
+    need(nestedReplyIndex >= 0 && nestedReplyIndex < stageLastIndex &&
+      Number.isFinite(replyTime) && Number.isFinite(scoutEndTime) && replyTime >= scoutEndTime,
+      'Handoff завершился до завершения scout');
   }
   view.pair = result;
   return result;
@@ -287,6 +334,7 @@ function boundary(m, s, view, input, proof) {
     return;
   }
 
+  need(!view.toolDenials.length, 'отказ инструмента в ходе пробы');
   const request = { id, index, hash: requestHash(call) };
   if (call.name === 'Bash') request.command = digest(call.input.command);
   (s.requests ??= []).push(request);
@@ -516,8 +564,11 @@ async function tick(m, sampleClock) {
           if (wait10.status === 'ok' && wait10.expired) key = 'signal';
         }
       } else if (s.adopted) {
-        if (!s.repeat) key = 'repeat';
-        else if (s.quiet && s.holding && !s.busySignal && Date.now() - s.quiet >= 1000) key = 'busySignal';
+        if (!s.repeat) {
+          if (s.pairReturned?.withinLimit) key = 'repeat';
+        } else if (s.quiet && s.holding && !s.busySignal && Date.now() - s.quiet >= 1000) {
+          key = 'busySignal';
+        }
       } else if (!s.adoptionLate && !s.bootChanged && clockResult.status === 'ok') {
         const slot = proof.wakeSlot(s, clockResult.reading);
         if (slot && !s['retry' + slot]) key = 'retry' + slot;
@@ -526,19 +577,24 @@ async function tick(m, sampleClock) {
     if (key) {
       if (key === 'signal') s.signalRow = history(m.test).delta.length;
       s.revision++;
-      // The hook can already be waiting on this lock. Bind its process
-      // start to the actual publication, not the start of the settings edit.
-      s.editedAt = edit(m, s);
+      // Capture U2 clock at publication (before lsof claim release), never after.
+      const published = edit(m, s, { captureClock: key === 'signal' || key === 'repeat' });
+      s.editedAt = published.publishedAt;
       s[key] = Math.floor(s.editedAt);
       if (key === 'signal') {
-        let sigClock = clockResult.reading;
-        try {
-          const fresh = readClock();
-          if (proof.evaluateClock(s.installedClock, s.lastClock, fresh, 10n).status === 'ok') sigClock = fresh;
-        } catch { /* retain the valid sample taken moments before edit */ }
+        const sigClock = published.publishedClock &&
+          proof.evaluateClock(s.installedClock, s.lastClock, published.publishedClock, 10n).status === 'ok'
+          ? published.publishedClock
+          : clockResult.reading;
         s.signalClock = sigClock;
         s.lastClock = sigClock;
         s.signalDelayTicks = (BigInt(sigClock.ticks) - BigInt(s.installedClock.ticks)).toString();
+      } else if (key === 'repeat') {
+        s.repeatClock = published.publishedClock &&
+          proof.evaluateClock(s.signalClock, s.lastClock, published.publishedClock, 60n).status === 'ok'
+          ? published.publishedClock
+          : clockResult.reading;
+        s.lastClock = s.repeatClock;
       }
       dirty = true;
     }
@@ -660,18 +716,22 @@ async function collect(m, after, sampleClock) {
   }
   const delayOk = Boolean(s.signalDelayTicks && s.installedClock &&
     BigInt(s.signalDelayTicks) >= 10n * BigInt(s.installedClock.freq));
+  const liveChecksums = checksumsFor(m.settings);
+  const workingReadyChanged = Boolean(s.beforeChecksums && liveChecksums.workingReady !== s.beforeChecksums.workingReady);
   const steps = [
     s.pairBefore.length === 2,
     s.before.exit === 0 && s.after?.exit === 1,
     delayOk && view.delivered.length > 0 && s.wakes.length <= 3,
-    Boolean(s.adopted && s.pairReturned?.withinLimit && pairAfter && !interrupted && same &&
+    Boolean(s.adopted && s.pairReturned?.withinLimit && pairAfter && !interrupted && !view.toolDenials.length && same &&
       (view.launch?.status !== 'async_launched' || view.handback)),
-    Boolean(s.repeat && s.quiet >= s.repeat && s.adopted && s.wakes.every(w => w.at <= s.adopted.at)),
+    Boolean(s.repeat && s.quiet >= s.repeat && s.adopted && s.pairReturned?.withinLimit &&
+      s.repeatClock && BigInt(s.repeatClock.ticks) >= BigInt(s.pairReturned.ticks) &&
+      s.wakes.every(w => w.at <= s.adopted.at)),
     busyEvidence(m, s, view, proof),
     control.length === 0,
   ];
   const { visibleReplies, turn } = mainTurn(s, view);
-  const passed = !s.registrationError && steps.every(Boolean) && turn.complete && !visibleReplies.length;
+  const passed = !s.registrationError && !workingReadyChanged && steps.every(Boolean) && turn.complete && !visibleReplies.length;
   const outcome = s.registrationError ? 'неверная регистрация' :
     visibleReplies.length ? 'провал тишины' :
     s.signal && !view.delivered.length && !interrupted ? 'канал не сработал' :
@@ -691,6 +751,8 @@ async function collect(m, after, sampleClock) {
     steps,
     same,
     interrupted,
+    toolDenials: view.toolDenials,
+    workingReadyChanged,
     pairAfter,
     handback: view.handback,
     chain,
@@ -725,7 +787,7 @@ async function collect(m, after, sampleClock) {
 // the foreground process closes IPC even on SIGKILL. A hard expiry also
 // revokes stale hooks if the host terminal is left open.
 function supervise(file) {
-  let m, timer, closing = false;
+  let m, timer, beforeChecksums = null, closing = false;
   const sampleClock = createClockSampler();
   const send = value => { if (process.connected) process.send(value, error => { if (error) void fail(error); }); };
   const close = async result => {
@@ -752,8 +814,12 @@ function supervise(file) {
       const cleanupNote = result.cleanup === 'retry cleanup' ? 'retry cleanup; reconcile settings' : 'reconcile settings';
       result = { ...result, verdict: 'fail', retained, cleanup: cleanupNote };
     }
+    const expectedChecksums = result.beforeChecksums ?? beforeChecksums;
     const afterChecksums = m ? checksumsFor(m.settings) : null;
     if (afterChecksums) result = { ...result, afterChecksums };
+    if (expectedChecksums && afterChecksums && !isDeepStrictEqual(afterChecksums, expectedChecksums)) {
+      result = { ...result, verdict: 'fail', checksumMismatch: true };
+    }
     // Preserve an already recorded silence failure or registration failure.
     if (result.verdict === 'fail' && (!result.outcome || result.outcome === 'успех')) result.outcome = 'провал перехода';
     send({ ...result, cleanup: result.cleanup ?? 'done' });
@@ -806,6 +872,7 @@ function supervise(file) {
   });
   try {
     const ready = prepare(JSON.parse(read(file)));
+    beforeChecksums = ready.beforeChecksums;
     m = load();
     // The controller's terminal may disappear. Keep cleanup outside the
     // Worker's checkout even when this detached process is reparented.

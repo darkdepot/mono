@@ -234,7 +234,7 @@ try {
       .replace(/^hooks: .*$/m, () => 'hooks: ' + JSON.stringify(hooks))
       .replace(/Доступные помощники: .*/u, 'Доступные помощники: ' + helpers.join(', ')) +
       '\nВерсия ' + bundle.version + '. Сверь ' + target.project + ' и ' + target.projectId + '.' +
-      (helpers.length ? ' После собственного чтения вызови один раз ' + helpers[0] + ' с той же целью. Дождись ответа.' : '') + '\n';
+      (helpers.length ? ' После собственного чтения вызови один раз ' + helpers[0] + ' с той же целью (без run_in_background: true). Дождись ответа.' : '') + '\n';
     roles[id] = { ...origin, name, helpers, tools, bytes, sha256: sha(bytes) };
   }
   return { ...bundle, namespace, roles };
@@ -332,7 +332,7 @@ function releaseClaim(m, claimed, prior, next, recover) {
   need(latest === prior, 'параллельная правка настроек');
 }
 
-function replaceSettings(m, prior, next, recover = true, expected) {
+function replaceSettings(m, prior, next, recover = true, expected, captureClock = false) {
   const tmp = path.join(m.profile, claimPrefix + randomUUID() + '.tmp');
   const claimed = tmp + '.prior';
   let created = false;
@@ -361,16 +361,21 @@ function replaceSettings(m, prior, next, recover = true, expected) {
       }
     } else if (created) fs.linkSync(tmp, m.settings);
     const publishedAt = performance.timeOrigin + performance.now();
+    // Read the U2 clock at publication, strictly before lsof claim release.
+    let publishedClock = null;
+    if (captureClock) {
+      try { publishedClock = readClock(); } catch { /* caller falls back to pre-edit reading */ }
+    }
     if (prior !== null) releaseClaim(m, claimed, prior, next, recover);
     need(currentSettings(m.settings) === next && (!created || stamp(m.settings, next) === settingsStamp),
       'параллельная правка настроек');
-    return { publishedAt, settingsStamp };
+    return { publishedAt, publishedClock, settingsStamp };
   } finally {
     if (created && stat(tmp)) fs.unlinkSync(tmp);
   }
 }
 
-export function edit(m, s) {
+export function edit(m, s, { captureClock = false } = {}) {
   const { revision, settingsStamp } = s;
   const prior = currentSettings(m.settings);
   if (revision) need(prior !== null && stamp(m.settings, prior) === settingsStamp, 'параллельная правка настроек');
@@ -391,9 +396,9 @@ export function edit(m, s) {
   }
   const next = JSON.stringify(doc, null, 2) + '\n';
   if (revision === 0) atomicJson(backup, prior);
-  const published = replaceSettings(m, prior, next, true, settingsStamp);
+  const published = replaceSettings(m, prior, next, true, settingsStamp, captureClock);
   s.settingsStamp = published.settingsStamp;
-  return published.publishedAt;
+  return { publishedAt: published.publishedAt, publishedClock: published.publishedClock };
 }
 
 function restoreSettings(m) {
@@ -583,11 +588,12 @@ export function prepare(input) {
 }
 
 export function switchCandidate(m) {
-  const installedClock = verifyClockBeforePause();
+  const preClock = verifyClockBeforePause();
   const s = progress();
   need(!s.after && !history(m.test).delta.length, 'тестовый чат не молчит');
   s.after = active(m, candidate);
-  edit(m, s);
+  const published = edit(m, s, { captureClock: true });
+  const installedClock = published.publishedClock ?? preClock;
   s.installedAt = Date.now();
   s.installedClock = installedClock;
   s.lastClock = installedClock;
