@@ -3616,10 +3616,13 @@ test('Workbench reserves installer state and refuses rollback until the old inde
   const upgrade = () => f.run({ tag: 'v1.3.0' });
   const failed = await upgrade();
   assert.equal(failed.outcome, 'stopped', failed.reason);
-  assert.match(failed.reason, /after switch.*полную установку/);
+  assert.match(failed.reason, /after switch.*возврат не завершён/);
   assert.equal(read(f.progress('1.3.0')).outcome, undefined);
   fs.renameSync(clone + '-moved', clone);
   f.host.restartWatcher = restart;
+  // T4 contract: next launch finishes the incomplete rollback first, then a new install succeeds.
+  const finishedRollback = await upgrade();
+  assert.equal(finishedRollback.outcome, 'rolled-back', finishedRollback.reason);
   const repaired = await upgrade();
   assert.equal(repaired.outcome, 'installed', repaired.reason);
   assert.equal(releaseCheck(f, repaired, '1.3.0').status, 0);

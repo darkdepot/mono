@@ -1,0 +1,2050 @@
+// Operation record, U5 operation boundary, U11 pre/post-switch selection,
+// U6 pub-0 atomic RENAME_SWAP / verified-copy fallback, rollback as publication N+1,
+// probe-root baseline & controlled-fault handling, and U6 in-chat adapter recovery.
+// Zero imports from plugin-cache runtime modules so the out-of-pack U3 boundary
+// script can live beside this file under <root>/hooks/.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { evaluateClock, LIMIT_SECONDS, parseClock, sha } from './workbench-transition-proof.mjs';
+import {
+  atomicJson,
+  buildU3HookEntry,
+  canonical,
+  checkRegistryBeforeSelection,
+  classifyFreshness,
+  classifySession,
+  claudeReadyDigest,
+  collectTestIds,
+  defaultTransitionRules,
+  durableDir,
+  hasValidAdoption,
+  inspectJournalIdentity,
+  installBoundaryScript,
+  isSupportedClaudeVersion,
+  JQ_DEFAULT_BIN,
+  listRetiredReceipts,
+  locateSessionJournal,
+  markPublicationReady,
+  MIN_CLAUDE_VERSION,
+  monoStateRoot,
+  operationPath,
+  preparePublication,
+  prepareU4Bundle,
+  publicationPath,
+  readJournalToolEvents,
+  readProbeManifest,
+  readPublication,
+  readRegularFile,
+  readSessionProcessRecord,
+  syncDir,
+  testRegistryPath,
+  upsertSettingsHook,
+  validId,
+  validProbeLabel,
+} from './workbench-publication.mjs';
+
+export const OPERATION_SCHEMA = 1;
+export const U5_WAIT_REPORT_SECONDS = 1800n; // 30 minutes active time on U2 clock
+export const U6_ADAPTER_ROLLBACK_SECONDS = LIMIT_SECONDS; // 60 s active time
+export const U2_COLLECTION_CAP_SECONDS = 300n; // 5 minutes active time
+
+export const ADAPTER_RELATIVE_FILES = Object.freeze([
+  'scripts/workbench-operation.mjs',
+  'scripts/workbench-publication.mjs',
+  'scripts/workbench-log.mjs',
+  'scripts/workbench-roles.mjs',
+]);
+
+const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
+
+export function pidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error.code === 'EPERM'; }
+}
+
+function parseStampMs(stamp) {
+  if (typeof stamp === 'number' && Number.isFinite(stamp)) return stamp > 1e12 ? stamp : stamp * 1000;
+  if (typeof stamp === 'string') {
+    const parsed = Date.parse(stamp.endsWith('Z') ? stamp : stamp + ' UTC');
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return NaN;
+}
+
+// --- U2 Monotonic clock (single sysctl call, boot UUID checked first) ---
+
+export function readMonotonicClock({ readClock = null } = {}) {
+  if (typeof readClock === 'function') {
+    try {
+      const val = readClock();
+      if (typeof val === 'string') return { ok: true, reading: parseClock(val) };
+      if (val && typeof val === 'object' && val.ticks && val.freq && val.bootUuid) {
+        return { ok: true, reading: val };
+      }
+      return { ok: false, reading: null, reason: 'неверный формат показания часов' };
+    } catch (error) {
+      return { ok: false, reading: null, reason: error.message };
+    }
+  }
+  if (process.platform !== 'darwin') {
+    return { ok: false, reading: null, reason: 'часы sysctl доступны только на macOS' };
+  }
+  const res = spawnSync('/usr/sbin/sysctl', [
+    '-n',
+    'kern.monotonicclock_usecs',
+    'hw.tbfrequency',
+    'kern.bootsessionuuid',
+  ], { encoding: 'utf8', timeout: 3000 });
+  if (res.error || res.status !== 0) {
+    return { ok: false, reading: null, reason: res.error?.message || res.stderr?.trim() || 'ошибка sysctl' };
+  }
+  try {
+    return { ok: true, reading: parseClock(res.stdout) };
+  } catch (error) {
+    return { ok: false, reading: null, reason: error.message };
+  }
+}
+
+// Compute active elapsed ticks strictly on U2 clock.
+// Sleep never consumes active time (monotonicclock_usecs pauses in sleep).
+// Unload intervals pause active time ONLY when recorded by a live collector BEFORE
+// the deadline (recordedByCollector === true && leftBeforeDeadline === true);
+// without that collector record, unload consumes active time.
+export function evaluateActiveWindow({
+  baseClock,
+  lastClock = null,
+  currentClock,
+  unloadIntervals = [],
+  limitSeconds = LIMIT_SECONDS,
+}) {
+  const raw = evaluateClock(baseClock, lastClock ?? baseClock, currentClock, limitSeconds);
+  if (raw.status !== 'ok') {
+    return { ...raw, activeTicks: null, activeSec: null, expired: false };
+  }
+  const baseFreq = BigInt(baseClock.freq);
+  const baseTicks = BigInt(baseClock.ticks);
+  const curTicks = BigInt(currentClock.ticks);
+  let pausedTicks = 0n;
+  for (const interval of unloadIntervals) {
+    if (!interval || interval.recordedByCollector !== true || interval.leftBeforeDeadline !== true) continue;
+    if (!interval.leftClock || interval.leftClock.bootUuid !== baseClock.bootUuid) continue;
+    if (BigInt(interval.leftClock.freq) !== baseFreq) continue;
+    const leftTicks = BigInt(interval.leftClock.ticks);
+    if (leftTicks < baseTicks || leftTicks > curTicks) continue;
+    let endTicks = curTicks;
+    if (interval.returnedClock) {
+      if (interval.returnedClock.bootUuid !== baseClock.bootUuid || BigInt(interval.returnedClock.freq) !== baseFreq) continue;
+      const retTicks = BigInt(interval.returnedClock.ticks);
+      if (retTicks < leftTicks) continue;
+      endTicks = retTicks < curTicks ? retTicks : curTicks;
+    }
+    pausedTicks += (endTicks - leftTicks);
+  }
+  const totalDelta = BigInt(raw.deltaTicks);
+  const activeTicks = totalDelta > pausedTicks ? totalDelta - pausedTicks : 0n;
+  const limitTicks = BigInt(limitSeconds) * baseFreq;
+  return {
+    status: 'ok',
+    deltaTicks: totalDelta.toString(),
+    pausedTicks: pausedTicks.toString(),
+    activeTicks: activeTicks.toString(),
+    limitTicks: limitTicks.toString(),
+    activeSec: Number(activeTicks) / Number(baseFreq),
+    expired: activeTicks >= limitTicks,
+  };
+}
+
+// --- Single Machine Operation Record (linkSync atomic create, single writer) ---
+
+export function readOperation(root) {
+  const file = operationPath(root);
+  const raw = readRegularFile(file);
+  if (raw === null) return null;
+  let op;
+  try { op = JSON.parse(raw); }
+  catch { throw new Error('повреждена запись операции: ' + file); }
+  if (!op || typeof op !== 'object' || op.schema !== OPERATION_SCHEMA || typeof op.id !== 'string' || !op.id.trim()) {
+    throw new Error('неверная структура записи операции: ' + file);
+  }
+  return op;
+}
+
+export function isOperationProcessDead(op, { isPidAlive = pidAlive, currentBootUuid = null } = {}) {
+  if (!op) return true;
+  if (currentBootUuid && op.bootUuid && currentBootUuid !== op.bootUuid) return true;
+  const agentAlive = op.agent?.pid ? Boolean(isPidAlive(op.agent.pid)) : false;
+  if (agentAlive) return false;
+  // Installer explicitly recorded clean exit ('waiting' or 'stopped') before returning:
+  // no live installer process remains even if an in-process caller stays alive.
+  if (op.exitKind === 'waiting' || op.exitKind === 'stopped') return true;
+  const instAlive = op.installer?.pid ? Boolean(isPidAlive(op.installer.pid)) : false;
+  return !instAlive;
+}
+
+function createOperationAtomic(root, op) {
+  const file = operationPath(root);
+  const dir = path.dirname(file);
+  durableDir(dir);
+  const temp = `${file}.${crypto.randomUUID()}.tmp`;
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(op, null, 2) + '\n');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    fs.linkSync(temp, file);
+    syncDir(dir);
+  } finally {
+    try { fs.unlinkSync(temp); } catch { /* already removed */ }
+  }
+  const check = readOperation(root);
+  if (!check || canonical(check) !== canonical(op)) {
+    throw new Error('не удалось подтвердить создание записи операции');
+  }
+  return check;
+}
+
+export function archiveClosedOperation(root, op) {
+  const historyDir = path.join(root, 'workbench/operations');
+  durableDir(historyDir);
+  const archiveFile = path.join(historyDir, `${op.id}.json`);
+  atomicJson(archiveFile, op);
+  return archiveFile;
+}
+
+export function readOperationById(root, opId) {
+  if (typeof opId !== 'string' || !/^[\w.-]+$/u.test(opId)) return null;
+  try {
+    const active = readOperation(root);
+    if (active?.id === opId) return active;
+  } catch { /* fall through to archive check */ }
+  const archiveFile = path.join(root, 'workbench/operations', `${opId}.json`);
+  const raw = readRegularFile(archiveFile);
+  if (raw === null) return null;
+  try { return JSON.parse(raw); }
+  catch { return null; }
+}
+
+// Create a new machine operation record via linkSync.
+// Rejects concurrent runs with the open operation ID without mutating anything.
+// If an open dead operation is `rollback-incomplete` («возврат не завершён»),
+// returns { resumedIncompleteRollback: true, operation } so the next launch
+// continues that rollback with the same N+1 and does NOT install its own tag.
+// If a dead operation died during U5 `waiting` before any replacement or lock,
+// closes it cleanly as `not-installed` and creates the new operation.
+export function createOperation(root, {
+  id = `op-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+  tag,
+  version,
+  sha: releaseSha,
+  mode = 'work',
+  publicationNumber = null,
+  previousPublicationNumber = null,
+  profiles = [],
+  installer = null,
+  bootUuid = null,
+  previousControl = {},
+  packRoots = {},
+  adapterFiles = null,
+  isPidAlive = pidAlive,
+  currentBootUuid = null,
+} = {}) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const now = new Date().toISOString();
+  const payload = {
+    schema: OPERATION_SCHEMA,
+    id,
+    tag: tag ?? null,
+    version: version ?? null,
+    sha: releaseSha ?? null,
+    root: realRoot,
+    mode,
+    publicationNumber,
+    previousPublicationNumber,
+    profiles: [...profiles],
+    phase: 'waiting',
+    holdU3: false,
+    locksTaken: false,
+    startedReplacement: false,
+    rollbackIntent: null,
+    exitKind: null,
+    outcome: null,
+    readyAt: null,
+    readyClock: null,
+    collected: false,
+    selected: null,
+    holders: [],
+    waitingSinceClock: null,
+    waitingReportAt: null,
+    bootUuid,
+    installer: installer ?? { pid: process.pid, procStart: null, processGroup: process.pid },
+    agent: null,
+    previousControl,
+    packRoots,
+    pub0Reserve: null,
+    adapterFiles,
+    open: true,
+    reason: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const created = createOperationAtomic(realRoot, payload);
+      return { created: true, resumedIncompleteRollback: false, operation: created };
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      const existing = readOperation(realRoot);
+      if (!existing) continue;
+      if (existing.open === false) {
+        archiveClosedOperation(realRoot, existing);
+        fs.unlinkSync(operationPath(realRoot));
+        syncDir(path.dirname(operationPath(realRoot)));
+        continue;
+      }
+      const dead = isOperationProcessDead(existing, { isPidAlive, currentBootUuid });
+      if (dead && existing.outcome === 'rollback-incomplete') {
+        const resumedOp = updateOperation(realRoot, existing.id, draft => {
+          draft.installer = payload.installer;
+          draft.exitKind = null;
+        });
+        return { created: false, resumedIncompleteRollback: true, resumedSameTag: existing.tag === payload.tag, operation: resumedOp };
+      }
+      // Operation awaiting collection (readyAt written, not yet collected) blocks any new install.
+      if (existing.phase === 'collecting' && !existing.collected) {
+        const err = new Error(`открыта операция ${existing.id} (фаза ${existing.phase}${existing.outcome ? ', исход ' + existing.outcome : ''})`);
+        err.code = 'EOPOPEN';
+        err.operationId = existing.id;
+        err.operation = existing;
+        throw err;
+      }
+      if (dead && !existing.startedReplacement && !existing.rollbackIntent) {
+        const closed = {
+          ...existing,
+          phase: 'closed',
+          open: false,
+          outcome: 'not-installed',
+          exitKind: existing.exitKind ?? 'stopped',
+          reason: existing.reason ?? 'установщик завершился до начала замен',
+          updatedAt: new Date().toISOString(),
+        };
+        archiveClosedOperation(realRoot, closed);
+        fs.unlinkSync(operationPath(realRoot));
+        syncDir(path.dirname(operationPath(realRoot)));
+        continue;
+      }
+      // Dead/interrupted operation of the SAME tag (e.g. SIGKILL mid-replace or stopped on rollback):
+      // resume it cleanly under the same operation ID without losing rollback intent or phase.
+      if (dead && payload.tag && existing.tag === payload.tag) {
+        const resumedOp = updateOperation(realRoot, existing.id, draft => {
+          draft.installer = payload.installer;
+          draft.exitKind = null;
+        });
+        return {
+          created: false,
+          resumedIncompleteRollback: Boolean(resumedOp.rollbackIntent && resumedOp.outcome === 'rollback-incomplete'),
+          resumedSameTag: true,
+          operation: resumedOp,
+        };
+      }
+      const err = new Error(`открыта операция ${existing.id} (фаза ${existing.phase}${existing.outcome ? ', исход ' + existing.outcome : ''})`);
+      err.code = 'EOPOPEN';
+      err.operationId = existing.id;
+      err.operation = existing;
+      throw err;
+    }
+  }
+  throw new Error('не удалось создать запись операции');
+}
+
+// Single-writer mutation: checks operation ID (and optional lock verifier) before writing
+// and verifies read-back after atomic replace.
+export function updateOperation(root, opId, mutator, { verifyWriter = null } = {}) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  if (typeof verifyWriter === 'function') verifyWriter();
+  const current = readOperation(realRoot);
+  if (!current) throw new Error('отсутствует запись операции ' + opId);
+  if (current.id !== opId) {
+    throw new Error(`не совпадает номер операции: ожидался ${opId}, записан ${current.id}`);
+  }
+  const draft = structuredClone(current);
+  const returned = mutator(draft);
+  const next = returned && typeof returned === 'object' ? returned : draft;
+  next.schema = OPERATION_SCHEMA;
+  next.id = opId;
+  next.updatedAt = new Date().toISOString();
+  const file = operationPath(realRoot);
+  atomicJson(file, next);
+  const readBack = readOperation(realRoot);
+  if (!readBack || canonical(readBack) !== canonical(next)) {
+    throw new Error('не подтверждено обратное чтение записи операции ' + opId);
+  }
+  return readBack;
+}
+
+export function closeOperation(root, opId, { outcome, exitKind = null, reason = null, collected = undefined, removeActiveFile = false } = {}, options = {}) {
+  const updated = updateOperation(root, opId, op => {
+    op.open = false;
+    op.phase = 'closed';
+    op.holdU3 = false;
+    op.locksTaken = false;
+    if (outcome !== undefined) op.outcome = outcome;
+    if (exitKind !== null) op.exitKind = exitKind;
+    if (reason !== null) op.reason = reason;
+    if (collected !== undefined) op.collected = Boolean(collected);
+  }, options);
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  archiveClosedOperation(realRoot, updated);
+  if (removeActiveFile) {
+    const file = operationPath(realRoot);
+    if (stat(file)) {
+      fs.unlinkSync(file);
+      syncDir(path.dirname(file));
+    }
+  }
+  return updated;
+}
+
+export function markOperationCollected(root, opId, options = {}) {
+  const op = readOperation(root);
+  if (!op || op.id !== opId) throw new Error('операция для закрытия сбора не найдена: ' + opId);
+  if (!op.readyAt) throw new Error('нельзя отметить «собран» до записи readyAt');
+  return closeOperation(root, opId, {
+    outcome: op.outcome,
+    exitKind: op.exitKind ?? 'handedOver',
+    collected: true,
+    removeActiveFile: true,
+  }, options);
+}
+
+// Record rollback intent under pack-install.lock BEFORE touching pause, places or pointer.
+// Once rollbackIntent is recorded, direction and N+1 publication number are immutable across crashes.
+export function recordRollbackIntent(root, opId, {
+  reason,
+  publicationNumber,
+  attempt = 1,
+  priorVersion = null,
+  priorSha = null,
+  priorPackRoots = null,
+  priorReadySha256 = null,
+}, options = {}) {
+  return updateOperation(root, opId, op => {
+    if (!op.rollbackIntent) {
+      op.rollbackIntent = {
+        reason: reason ?? 'сбой установки',
+        publicationNumber,
+        attempt,
+        priorVersion,
+        priorSha,
+        priorPackRoots,
+        priorReadySha256,
+        recordedAt: new Date().toISOString(),
+      };
+    } else if (attempt > (op.rollbackIntent.attempt ?? 1)) {
+      op.rollbackIntent.attempt = attempt;
+    }
+    op.holdU3 = true;
+    op.phase = 'rollback';
+    op.reason = op.rollbackIntent.reason;
+  }, options);
+}
+
+// Crash recovery decision table («Фаза отката в файле» + «Не сошлось после исхода»).
+export function resolveCrashRecoveryAction({
+  operation,
+  progress = null,
+  placesMatchPreOp = false,
+  pointerMatchesPreOp = false,
+  placesMatchTarget = false,
+  pointerMatchesTarget = false,
+}) {
+  if (!operation) {
+    if (progress?.phase === 'rollback' && progress?.outcome !== 'rolled-back') {
+      return { action: 'rollback', needsReplacement: true, syncTagPhase: false, publicationNumber: null };
+    }
+    return { action: 'fresh-install', needsReplacement: true };
+  }
+  if (operation.readyAt) {
+    return {
+      action: 'finish-tag-outcome',
+      needsReplacement: false,
+      outcome: operation.outcome,
+      writeTagOutcome: !progress?.outcome,
+    };
+  }
+  if (operation.outcome === 'installed' || operation.outcome === 'rolled-back') {
+    if (placesMatchTarget && pointerMatchesTarget) {
+      return {
+        action: 'finish-finalization',
+        needsReplacement: false,
+        outcome: operation.outcome,
+      };
+    }
+    return {
+      action: 'mismatch-after-outcome',
+      needsReplacement: false,
+      restorePauseFirst: true,
+      nextAfterPause: operation.outcome === 'installed' ? 'rollback' : 'rollback-incomplete',
+    };
+  }
+  if (operation.rollbackIntent) {
+    return {
+      action: 'rollback',
+      needsReplacement: true,
+      publicationNumber: operation.rollbackIntent.publicationNumber,
+      syncTagPhase: Boolean(progress && progress.phase !== 'rollback'),
+    };
+  }
+  if (progress?.phase === 'rollback' && progress?.outcome !== 'rolled-back') {
+    return {
+      action: 'rollback',
+      needsReplacement: true,
+      publicationNumber: (operation.publicationNumber ?? 0) + 1,
+      syncTagPhase: false,
+    };
+  }
+  if (!operation.startedReplacement && placesMatchPreOp && pointerMatchesPreOp) {
+    return { action: 'close-not-installed', needsReplacement: false };
+  }
+  return {
+    action: 'record-rollback-intent-and-rollback',
+    needsReplacement: true,
+    publicationNumber: (operation.publicationNumber ?? 0) + 1,
+  };
+}
+
+// U11 new entry gate: blocks entering orchestrator role from first lock until readyAt,
+// closing both windows where legacy closedInstall(.progress.json) stayed open.
+// Also recognizes the micro-window between readyAt and progress.outcome write on rollback to 0.75.1.
+export function checkOperationEntryBan(stateRoot) {
+  const file = operationPath(stateRoot);
+  if (!stat(file)) return { blocked: false, reason: null, operation: null };
+  let op;
+  try { op = readOperation(stateRoot); }
+  catch {
+    return { blocked: true, reason: 'установка ещё не завершена', operation: null };
+  }
+  if (!op) return { blocked: false, reason: null, operation: null };
+  if (op.open === true && op.locksTaken === true && !op.readyAt) {
+    return { blocked: true, reason: 'установка ещё не завершена', operation: op };
+  }
+  return { blocked: false, reason: null, operation: op };
+}
+
+// --- U5 Operation Boundary & Single Helper Acceptance ---
+
+function readJournalLinesRaw(journalFile) {
+  const raw = readRegularFile(journalFile, { allowMultiLink: true });
+  if (raw === null) return null;
+  const rows = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    rows.push(JSON.parse(line));
+  }
+  return rows;
+}
+
+function collectSubagentStats(journalFile, claudeId) {
+  if (!journalFile || !validId(claudeId)) return {};
+  const dir = path.join(path.dirname(journalFile), claudeId, 'subagents');
+  const info = stat(dir);
+  if (!info || !info.isDirectory()) return {};
+  const stats = {};
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+    const file = path.join(dir, entry.name);
+    const st = stat(file);
+    if (!st) continue;
+    stats[file] = { size: st.size, mtimeMs: st.mtimeMs };
+  }
+  return stats;
+}
+
+function pendingCallsInRows(rows) {
+  const calls = new Map();
+  for (const row of rows) {
+    const content = row.message?.content;
+    if (!Array.isArray(content)) continue;
+    if (row.type === 'assistant') {
+      if (row.message?.model === '<synthetic>') continue;
+      for (const part of content) {
+        if (part?.type === 'tool_use' && part.id) {
+          calls.set(part.id, { id: part.id, name: part.name, input: part.input ?? {} });
+        }
+      }
+    } else if (row.type === 'user') {
+      for (const part of content) {
+        if (part?.type === 'tool_result' && part.tool_use_id) {
+          calls.delete(part.tool_use_id);
+        }
+      }
+    }
+  }
+  return [...calls.values()];
+}
+
+function isTurnComplete(rows) {
+  if (!rows.length) return true;
+  if (pendingCallsInRows(rows).length > 0) return false;
+  let lastTurnSignal = null;
+  for (const row of rows) {
+    if (row.agentId !== undefined && row.agentId !== null) continue;
+    if (row.type === 'system' && row.subtype === 'stop_hook_summary') {
+      lastTurnSignal = 'complete';
+      continue;
+    }
+    if (row.type === 'user') {
+      const content = row.message?.content;
+      const isToolResult = Array.isArray(content) && content.every(p => p?.type === 'tool_result');
+      if (isToolResult) {
+        lastTurnSignal = 'waiting_assistant';
+      } else {
+        lastTurnSignal = 'waiting_assistant';
+      }
+    } else if (row.type === 'assistant') {
+      if (row.message?.model === '<synthetic>') continue;
+      const stopReason = row.message?.stop_reason;
+      const content = Array.isArray(row.message?.content) ? row.message.content : [];
+      const hasToolUse = content.some(p => p?.type === 'tool_use');
+      if (hasToolUse || stopReason === 'tool_use') {
+        lastTurnSignal = 'tool_use';
+      } else if (stopReason === 'end_turn' || stopReason === 'stop_sequence' || stopReason === 'max_tokens') {
+        lastTurnSignal = 'complete';
+      } else if (content.some(p => p?.type === 'text' && typeof p.text === 'string' && p.text.trim().length > 0)) {
+        // Text reply without pending tool_use (e.g. quiet line).
+        lastTurnSignal = stopReason === null ? 'in_progress' : 'complete';
+      }
+    }
+  }
+  return lastTurnSignal === null || lastTurnSignal === 'complete';
+}
+
+// Inspect whether a single chat session is currently holding the U5 operation boundary.
+// A session without a live process NEVER holds.
+export function inspectSessionTurnBoundary({
+  configDir,
+  claudeId,
+  journalFile = null,
+  checkAlive = true,
+  isPidAlive = pidAlive,
+  previousSubagentStats = null,
+  pidOverride = null,
+}) {
+  let proc = readSessionProcessRecord(configDir, claudeId, { pid: pidOverride, checkAlive: false });
+  if (pidOverride !== null && (!proc.found || (proc.record?.sessionId && proc.record.sessionId !== claudeId))) {
+    // PID may have been recycled or replaced on return from unload; re-scan by Claude ID.
+    proc = readSessionProcessRecord(configDir, claudeId, { checkAlive: false });
+  }
+  const livePid = proc.found ? (proc.pid ?? pidOverride ?? null) : null;
+  const alive = checkAlive ? (livePid !== null && Boolean(isPidAlive(livePid))) : Boolean(proc.found);
+  if (!alive) {
+    return {
+      claudeId,
+      holding: false,
+      alive: false,
+      pid: livePid,
+      reason: 'нет живого процесса',
+      pendingCalls: [],
+      subagentStats: {},
+    };
+  }
+  const jFile = journalFile ?? locateSessionJournal(configDir, claudeId, proc.record?.cwd ?? null);
+  if (!jFile) {
+    return {
+      claudeId,
+      holding: true,
+      alive: true,
+      pid: livePid,
+      reason: 'журнал активной сессии недоступен',
+      pendingCalls: [],
+      subagentStats: {},
+    };
+  }
+  let rows;
+  try { rows = readJournalLinesRaw(jFile); }
+  catch (error) {
+    return {
+      claudeId,
+      holding: true,
+      alive: true,
+      pid: livePid,
+      reason: 'не читается журнал активной сессии: ' + error.message,
+      pendingCalls: [],
+      subagentStats: {},
+    };
+  }
+  if (!rows) {
+    return {
+      claudeId,
+      holding: true,
+      alive: true,
+      pid: livePid,
+      reason: 'отсутствует журнал активной сессии',
+      pendingCalls: [],
+      subagentStats: {},
+    };
+  }
+
+  const mainRows = rows.filter(r => r.agentId === undefined || r.agentId === null);
+  const pending = pendingCallsInRows(mainRows);
+  const subStats = collectSubagentStats(jFile, claudeId);
+
+  if (pending.length > 0) {
+    return {
+      claudeId,
+      holding: true,
+      alive: true,
+      pid: livePid,
+      reason: 'есть незавершённый вызов без результата: ' + pending.map(c => c.name).join(', '),
+      pendingCalls: pending,
+      subagentStats: subStats,
+    };
+  }
+
+  // Check every subagent journal for growth, newly appeared files, or pending calls.
+  for (const [subFile, cur] of Object.entries(subStats)) {
+    const prev = previousSubagentStats?.[subFile];
+    if (prev && (cur.size !== prev.size || cur.mtimeMs !== prev.mtimeMs)) {
+      return {
+        claudeId,
+        holding: true,
+        alive: true,
+        pid: livePid,
+        reason: 'журнал помощника продолжает расти: ' + path.basename(subFile),
+        pendingCalls: [],
+        subagentStats: subStats,
+      };
+    }
+    if (previousSubagentStats !== null && !prev) {
+      return {
+        claudeId,
+        holding: true,
+        alive: true,
+        pid: livePid,
+        reason: 'появился новый журнал помощника: ' + path.basename(subFile),
+        pendingCalls: [],
+        subagentStats: subStats,
+      };
+    }
+    try {
+      const subRows = readJournalLinesRaw(subFile) ?? [];
+      const subPending = pendingCallsInRows(subRows);
+      if (subPending.length > 0) {
+        return {
+          claudeId,
+          holding: true,
+          alive: true,
+          pid: livePid,
+          reason: 'у помощника есть незавершённый вызов: ' + subPending.map(c => c.name).join(', '),
+          pendingCalls: subPending,
+          subagentStats: subStats,
+        };
+      }
+    } catch {
+      return {
+        claudeId,
+        holding: true,
+        alive: true,
+        pid: livePid,
+        reason: 'не читается журнал помощника: ' + path.basename(subFile),
+        pendingCalls: [],
+        subagentStats: subStats,
+      };
+    }
+  }
+
+  if (!isTurnComplete(mainRows)) {
+    return {
+      claudeId,
+      holding: true,
+      alive: true,
+      pid: livePid,
+      reason: 'ход чата не завершён',
+      pendingCalls: [],
+      subagentStats: subStats,
+    };
+  }
+
+  // Require a second observation when subagent files exist to prove they stopped growing.
+  if (Object.keys(subStats).length > 0 && previousSubagentStats === null) {
+    return {
+      claudeId,
+      holding: true,
+      alive: true,
+      pid: livePid,
+      reason: 'проверка остановки роста журналов помощников',
+      pendingCalls: [],
+      subagentStats: subStats,
+      needsStabilitySample: true,
+    };
+  }
+
+  return {
+    claudeId,
+    holding: false,
+    alive: true,
+    pid: livePid,
+    reason: null,
+    pendingCalls: [],
+    subagentStats: subStats,
+  };
+}
+
+const READ_ONLY_VERIFY_TOOLS = new Set([
+  'Read',
+  'Glob',
+  'Grep',
+  'mcp__linear__get_project',
+  'mcp__linear__get_issue',
+  'mcp__linear__get_document',
+  'mcp__linear__list_issues',
+  'mcp__linear__list_comments',
+  'mcp__linear__list_documents',
+  'mcp__linear__list_projects',
+]);
+
+// U5: Verify a helper order's result is accepted AT MOST ONCE by order ID (tool_use_id),
+// with zero duplicate side effects; an uncertain outcome requires a read-only check before
+// any new mutating action.
+export function verifyHelperReceiptOnce({
+  journalFile,
+  claudeId,
+  orderId,
+  acceptedOrderIds = [],
+  effectKeys = [],
+}) {
+  if (!validId(orderId)) {
+    return { ok: false, reason: 'неверный ID поручения помощника' };
+  }
+  const acceptedSet = new Set(acceptedOrderIds);
+  if (acceptedSet.has(orderId)) {
+    return { ok: false, duplicate: true, orderId, reason: 'итог поручения уже принят по ID ' + orderId };
+  }
+  const events = readJournalToolEvents(journalFile, claudeId);
+  const callIdx = events.findIndex(e => e.type === 'tool_use' && e.id === orderId && ['Agent', 'Task'].includes(e.name));
+  if (callIdx < 0) {
+    return { ok: false, notFound: true, orderId, reason: 'не найден вызов поручения ' + orderId };
+  }
+  const resIdx = events.findIndex((e, i) => i > callIdx && e.type === 'tool_result' && e.tool_use_id === orderId);
+  if (resIdx < 0) {
+    return {
+      ok: false,
+      uncertain: true,
+      needsReadVerification: true,
+      orderId,
+      reason: 'нет результата поручения ' + orderId + ' — требуется сверка чтением до нового действия',
+    };
+  }
+  const res = events[resIdx];
+  const after = events.slice(resIdx + 1);
+  // Check for uncertain outcome (tool_result error or truncated/interrupted marker).
+  const body = typeof res.content === 'string'
+    ? res.content
+    : (Array.isArray(res.content) ? res.content.map(p => p?.text ?? '').join('\n') : '');
+  const outcomeUnclear = Boolean(res.is_error || /прерван|timeout|тайм-аут|unknown|неясн/iu.test(body));
+  const readVerified = after.some((ev, i) => {
+    if (ev.type !== 'tool_use' || !READ_ONLY_VERIFY_TOOLS.has(ev.name)) return false;
+    const r = after.slice(i + 1).find(x => x.type === 'tool_result' && x.tool_use_id === ev.id);
+    return Boolean(r && !r.is_error);
+  });
+  if (outcomeUnclear && !readVerified) {
+    return {
+      ok: false,
+      uncertain: true,
+      needsReadVerification: true,
+      orderId,
+      reason: 'неясный исход поручения ' + orderId + ' — требуется сверка чтением до нового действия',
+    };
+  }
+  // Detect duplicate side-effect writes after the helper returned (same tool + same input).
+  const seenWrites = new Set(effectKeys);
+  const recordedEffects = [];
+  for (const ev of after) {
+    if (ev.type !== 'tool_use') continue;
+    if (READ_ONLY_VERIFY_TOOLS.has(ev.name) || ev.name === 'ToolSearch') continue;
+    const key = `${ev.name}:${canonical(ev.input ?? {})}`;
+    if (seenWrites.has(key)) {
+      return {
+        ok: false,
+        secondEffect: true,
+        orderId,
+        effectKey: key,
+        reason: 'обнаружен повторный эффект после поручения ' + orderId,
+      };
+    }
+    seenWrites.add(key);
+    recordedEffects.push(key);
+  }
+  return {
+    ok: true,
+    accepted: true,
+    orderId,
+    readVerified,
+    outcomeUnclear,
+    recordedEffects,
+  };
+}
+
+// Wait for U5 operation boundary across all target sessions.
+// Forward mode runs BEFORE locks/pause/holdU3 and touches nothing on disk except
+// operation.json's waitingSinceClock & 30-min holders report.
+// Never force-kills any call and never imposes a hard timeout.
+export async function waitForOperationBoundary({
+  root = null,
+  opId = null,
+  sessions = [],
+  readClock = null,
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  pollIntervalMs = 100,
+  reportAfterSeconds = U5_WAIT_REPORT_SECONDS,
+  maxPolls = Infinity,
+  isPidAlive = pidAlive,
+  onReport = null,
+  checkAlive = true,
+}) {
+  const initialClock = readMonotonicClock({ readClock });
+  const baseClock = initialClock.ok ? initialClock.reading : null;
+  let lastClock = baseClock;
+  if (root && opId && baseClock) {
+    try {
+      updateOperation(root, opId, op => {
+        if (!op.waitingSinceClock) op.waitingSinceClock = baseClock;
+      });
+    } catch { /* operation may not exist in standalone unit check */ }
+  }
+  const prevSubStats = new Map();
+  let reported = false;
+  let polls = 0;
+
+  while (polls < maxPolls) {
+    polls++;
+    const holders = [];
+    for (const s of sessions) {
+      const check = inspectSessionTurnBoundary({
+        configDir: s.configDir,
+        claudeId: s.claudeId,
+        journalFile: s.journalFile ?? null,
+        checkAlive,
+        isPidAlive,
+        previousSubagentStats: prevSubStats.has(s.claudeId) ? prevSubStats.get(s.claudeId) : null,
+        pidOverride: s.pid ?? null,
+      });
+      prevSubStats.set(s.claudeId, check.subagentStats);
+      if (check.holding) {
+        holders.push({
+          claudeId: s.claudeId,
+          profile: s.profile ?? null,
+          pid: check.pid,
+          reason: check.reason,
+          pendingCalls: check.pendingCalls.map(c => ({ id: c.id, name: c.name })),
+        });
+      }
+    }
+    if (holders.length === 0) {
+      if (root && opId) {
+        try {
+          updateOperation(root, opId, op => { op.holders = []; });
+        } catch { /* ignore if absent */ }
+      }
+      return {
+        ready: true,
+        reported,
+        holders: [],
+        polls,
+        subagentStatsBySession: Object.fromEntries(prevSubStats),
+      };
+    }
+
+    // Check 30-minute active-time report strictly on U2 clock (never if clock unreadable).
+    if (!reported && baseClock) {
+      const sample = readMonotonicClock({ readClock });
+      if (sample.ok) {
+        const elapsed = evaluateActiveWindow({
+          baseClock,
+          lastClock,
+          currentClock: sample.reading,
+          limitSeconds: reportAfterSeconds,
+        });
+        if (elapsed.status === 'ok') {
+          lastClock = sample.reading;
+          if (elapsed.expired) {
+            reported = true;
+            const reportedAt = new Date().toISOString();
+            if (root && opId) {
+              try {
+                updateOperation(root, opId, op => {
+                  op.holders = holders;
+                  op.waitingReportAt = reportedAt;
+                });
+              } catch { /* ignore if absent */ }
+            }
+            if (typeof onReport === 'function') await onReport({ holders, reportedAt, elapsed });
+          }
+        }
+      }
+    }
+
+    if (polls >= maxPolls) {
+      return { ready: false, reported, holders, polls };
+    }
+    if (pollIntervalMs > 0) await sleep(pollIntervalMs);
+  }
+  return { ready: false, reported, holders: [], polls };
+}
+
+// --- U11 Pre-Switch Selection & Post-Switch Verification (Probe 25) ---
+
+export function discoverProfileSessions(profiles, { checkAlive = true, isPidAlive = pidAlive } = {}) {
+  const discovered = new Map();
+  for (const prof of profiles) {
+    const sessDir = path.join(prof.dir, 'sessions');
+    if (stat(sessDir)?.isDirectory()) {
+      for (const entry of fs.readdirSync(sessDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !/^\d+\.json$/u.test(entry.name)) continue;
+        const pid = Number(entry.name.slice(0, -5));
+        const alive = checkAlive ? Boolean(isPidAlive(pid)) : true;
+        if (!alive) continue;
+        const file = path.join(sessDir, entry.name);
+        let record = null;
+        let error = null;
+        try { record = JSON.parse(readRegularFile(file, { allowMultiLink: true })); }
+        catch (err) { error = err.message; }
+        const claudeId = record?.sessionId;
+        if (!validId(claudeId)) {
+          discovered.set(`invalid:${prof.name}:${pid}`, {
+            profile: prof.name,
+            configDir: prof.dir,
+            claudeId: null,
+            pid,
+            alive: true,
+            authentic: false,
+            authReason: error ?? 'отсутствует sessionId в регистрации процесса',
+            record: null,
+            regMs: NaN,
+            journalFile: null,
+          });
+          continue;
+        }
+        const regMs = parseStampMs(record.procStart);
+        const journalFile = locateSessionJournal(prof.dir, claudeId, record.cwd ?? null);
+        const prev = discovered.get(claudeId);
+        // Prefer most recent live registration for the same Claude ID (new PID = same chat).
+        if (!prev || (Number.isFinite(regMs) && (!Number.isFinite(prev.regMs) || regMs > prev.regMs))) {
+          discovered.set(claudeId, {
+            profile: prof.name,
+            configDir: prof.dir,
+            claudeId,
+            pid,
+            alive: true,
+            authentic: !error && Boolean(record),
+            authReason: error,
+            record,
+            regMs,
+            journalFile,
+          });
+        }
+      }
+    }
+  }
+  return [...discovered.values()];
+}
+
+export function selectTransitioningSessions({
+  home = os.homedir(),
+  monoRoot = null,
+  root = null,
+  mode = 'work',
+  profiles = [],
+  workPublication = undefined,
+  checkAlive = true,
+  isPidAlive = pidAlive,
+  readClock = null,
+  nowMs = Date.now(),
+}) {
+  const realHome = fs.realpathSync(path.resolve(home));
+  const resolvedMonoRoot = monoRoot ? fs.realpathSync(path.resolve(monoRoot)) : monoStateRoot(realHome);
+  const targetRoot = root ? fs.realpathSync(path.resolve(root)) : resolvedMonoRoot;
+
+  if (mode === 'work') {
+    checkRegistryBeforeSelection(resolvedMonoRoot, realHome);
+  }
+  const selectedAt = new Date(nowMs).toISOString();
+  const clockSample = readMonotonicClock({ readClock });
+  const selectedClock = clockSample.ok ? clockSample.reading : null;
+
+  const workPub = workPublication !== undefined
+    ? workPublication
+    : (() => {
+      try { return readPublication(resolvedMonoRoot, { home: realHome, mode: 'work', allowLegacyPub0: true }); }
+      catch { return null; }
+    })();
+
+  const testInfo = collectTestIds({ monoRoot: resolvedMonoRoot, priorPublication: workPub });
+  const rawSessions = discoverProfileSessions(profiles, { checkAlive, isPidAlive });
+  const sessions = [];
+  const unverifiedRegistrations = [];
+
+  for (const item of rawSessions) {
+    if (!item.claudeId || !item.authentic) {
+      unverifiedRegistrations.push({
+        claudeId: item.claudeId,
+        profile: item.profile,
+        pid: item.pid,
+        reason: item.authReason ?? 'не совпала регистрация процесса Claude',
+      });
+      continue;
+    }
+    const cls = classifySession({
+      home: realHome,
+      claudeId: item.claudeId,
+      profile: item.profile,
+      authentic: item.authentic,
+      authReason: item.authReason,
+      journalFile: item.journalFile,
+      regMs: item.regMs,
+      workPublication: workPub,
+      selectedAt,
+    });
+    if (!cls.authentic) {
+      unverifiedRegistrations.push({
+        claudeId: item.claudeId,
+        profile: item.profile,
+        pid: item.pid,
+        reason: cls.authReason,
+      });
+      continue;
+    }
+    if (cls.membership === 'isolated' || cls.retired) continue;
+    if (mode === 'work') {
+      // U27: Test sessions (probe, acceptance, handed-over, retired) NEVER enter work selection!
+      if (cls.inTestSources || cls.membership !== 'work') continue;
+    } else {
+      if (cls.membership !== 'probe' || cls.root !== targetRoot) continue;
+    }
+    if (!cls.role.inScope) continue;
+    sessions.push({
+      claudeId: item.claudeId,
+      profile: item.profile,
+      configDir: item.configDir,
+      pid: item.pid,
+      journalFile: item.journalFile,
+      firstRowMs: Number.isFinite(cls.firstRowMs) ? cls.firstRowMs : null,
+      regMs: Number.isFinite(item.regMs) ? item.regMs : null,
+      hasRole: cls.role.inScope,
+    });
+  }
+
+  sessions.sort((a, b) => a.claudeId.localeCompare(b.claudeId));
+  return {
+    selectedAt,
+    selectedAtMs: nowMs,
+    selectedClock,
+    mode,
+    root: targetRoot,
+    sessions,
+    sessionIds: sessions.map(s => s.claudeId),
+    testIds: testInfo.testIds,
+    unverifiedRegistrations,
+  };
+}
+
+// Post-switch U11 selection verification (Probe 25 exact boundary):
+// Exempt ONLY when firstRowMs > selectedAtMs AND regMs > selectedAtMs AND !hasOrchestratorRole.
+// Equal, earlier, or unknown timestamp -> real mismatch -> rollback!
+// Test sessions (using publication.testIds even if registry/manifests were lost!), retired IDs,
+// and mismatched registrations are EXCLUDED and NEVER cause a mismatch or work rollback.
+export function verifyPostSwitchSelection({
+  home = os.homedir(),
+  monoRoot = null,
+  root = null,
+  mode = 'work',
+  profiles = [],
+  selection,
+  publication,
+  checkAlive = true,
+  isPidAlive = pidAlive,
+}) {
+  if (!selection || typeof selection.selectedAtMs !== 'number' || !Number.isFinite(selection.selectedAtMs)) {
+    return { ok: false, mismatch: true, reason: 'отсутствует время предварительного выбора U11', unexpected: [] };
+  }
+  const realHome = fs.realpathSync(path.resolve(home));
+  const resolvedMonoRoot = monoRoot ? fs.realpathSync(path.resolve(monoRoot)) : monoStateRoot(realHome);
+  const targetRoot = root ? fs.realpathSync(path.resolve(root)) : resolvedMonoRoot;
+
+  const pubTestIds = new Set(publication?.testIds ?? []);
+  const retiredIds = new Set(listRetiredReceipts(resolvedMonoRoot).map(r => r.claudeId));
+  const selectedIds = new Set(selection.sessionIds ?? []);
+  const rawSessions = discoverProfileSessions(profiles, { checkAlive, isPidAlive });
+
+  const unexpected = [];
+  const matched = [];
+  const exemptNew = [];
+  const excludedTest = [];
+  const unverified = [];
+
+  for (const item of rawSessions) {
+    if (!item.claudeId || !item.authentic) {
+      unverified.push({ claudeId: item.claudeId, pid: item.pid, reason: item.authReason });
+      continue;
+    }
+    if (retiredIds.has(item.claudeId)) {
+      excludedTest.push(item.claudeId);
+      continue;
+    }
+    if (mode === 'work' && pubTestIds.has(item.claudeId)) {
+      // Publication's testIds set protects work verification even if registry/manifests disappeared.
+      excludedTest.push(item.claudeId);
+      continue;
+    }
+    const cls = classifySession({
+      home: realHome,
+      claudeId: item.claudeId,
+      profile: item.profile,
+      authentic: item.authentic,
+      authReason: item.authReason,
+      journalFile: item.journalFile,
+      regMs: item.regMs,
+      workPublication: mode === 'work' ? publication : undefined,
+      selectedAt: selection.selectedAt,
+    });
+    if (!cls.authentic) {
+      unverified.push({ claudeId: item.claudeId, pid: item.pid, reason: cls.authReason });
+      continue;
+    }
+    if (cls.membership === 'isolated' || cls.retired) {
+      excludedTest.push(item.claudeId);
+      continue;
+    }
+    if (mode === 'work') {
+      if (cls.inTestSources || cls.membership !== 'work') {
+        excludedTest.push(item.claudeId);
+        continue;
+      }
+    } else {
+      if (cls.membership !== 'probe' || cls.root !== targetRoot) {
+        excludedTest.push(item.claudeId);
+        continue;
+      }
+    }
+
+    const firstRowMs = cls.firstRowMs;
+    const regMs = item.regMs;
+    const hasRole = Boolean(cls.role.inScope);
+
+    // Known selected session (even if PID changed — Claude ID identifies the chat).
+    if (selectedIds.has(item.claudeId)) {
+      matched.push({ claudeId: item.claudeId, pid: item.pid, profile: item.profile });
+      continue;
+    }
+
+    // Not in pre-switch selection: check Probe 25 strict exemption.
+    // Ordinary non-orchestrator chat strictly after selectedAt (both firstRowMs and regMs strictly > selectedAtMs): exempt.
+    const strictlyAfter = Number.isFinite(firstRowMs) && firstRowMs > selection.selectedAtMs &&
+      Number.isFinite(regMs) && regMs > selection.selectedAtMs;
+    if (strictlyAfter && !hasRole) {
+      exemptNew.push({ claudeId: item.claudeId, pid: item.pid, firstRowMs, regMs });
+      continue;
+    }
+
+    // If a session is NOT an orchestrator (ordinary chat opened before selection with readable journal):
+    // U8 keeps non-orchestrator chats out of scope.
+    if (!hasRole && cls.journalReadable === true) {
+      continue;
+    }
+
+    // Otherwise: either hasRole (entered role before/during/after selection without being selected),
+    // OR unreadable/unknown time on a work session -> real U11 mismatch!
+    unexpected.push({
+      claudeId: item.claudeId,
+      profile: item.profile,
+      pid: item.pid,
+      firstRowMs: Number.isFinite(firstRowMs) ? firstRowMs : null,
+      regMs: Number.isFinite(regMs) ? regMs : null,
+      hasRole,
+      reason: hasRole
+        ? 'чат с ролью оркестратора не вошёл в предварительный выбор U11'
+        : 'время начала или регистрации чата равно, раньше или неизвестно относительно выбора U11',
+    });
+  }
+
+  if (unexpected.length > 0) {
+    return {
+      ok: false,
+      mismatch: true,
+      reason: 'расхождение предварительного выбора U11: ' + unexpected.map(u => u.claudeId).join(', '),
+      unexpected,
+      matched,
+      exemptNew,
+      excludedTest,
+      unverified,
+    };
+  }
+  return {
+    ok: true,
+    mismatch: false,
+    reason: null,
+    unexpected: [],
+    matched,
+    exemptNew,
+    excludedTest,
+    unverified,
+  };
+}
+
+// --- U6 Pub 0 Atomic RENAME_SWAP & Verified Byte-Copy Fallback (Probe 41) ---
+
+export function pub0ReservePath(root) {
+  return path.join(root, 'workbench/ready.pub0.reserve.json');
+}
+
+// Atomically exchange two files in the same directory with ZERO gap and preserved dev/ino/mtime.
+// macOS: renamex_np(..., RENAME_SWAP = 0x2). Linux: renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_EXCHANGE = 2).
+export function atomicSwapFiles(fileA, fileB) {
+  const realDirA = fs.realpathSync(path.dirname(fileA));
+  const realDirB = fs.realpathSync(path.dirname(fileB));
+  if (realDirA !== realDirB) {
+    throw new Error('атомарный обмен файлов возможен только в одном каталоге');
+  }
+  const pyCode = process.platform === 'darwin'
+    ? [
+      'import ctypes, sys',
+      'libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)',
+      'rc = libc.renamex_np(sys.argv[1].encode(), sys.argv[2].encode(), 0x00000002)',
+      'if rc != 0: sys.exit(ctypes.get_errno() or 1)',
+    ].join('\n')
+    : [
+      'import ctypes, sys',
+      'libc = ctypes.CDLL("libc.so.6", use_errno=True)',
+      'AT_FDCWD = -100',
+      'RENAME_EXCHANGE = 2',
+      'rc = libc.renameat2(AT_FDCWD, sys.argv[1].encode(), AT_FDCWD, sys.argv[2].encode(), RENAME_EXCHANGE)',
+      'if rc != 0: sys.exit(ctypes.get_errno() or 1)',
+    ].join('\n');
+  const pythonBin = process.platform === 'darwin' ? '/usr/bin/python3' : 'python3';
+  const res = spawnSync(pythonBin, ['-c', pyCode, fileA, fileB], { encoding: 'utf8', timeout: 5000 });
+  if (res.error || res.status !== 0) {
+    throw new Error(`ошибка атомарного обмена файлов (RENAME_SWAP): ${res.error?.message || res.stderr?.trim() || 'code ' + res.status}`);
+  }
+  syncDir(realDirA);
+}
+
+// Switch ready.json forward from publication 0 using RENAME_SWAP so there is zero gap
+// without ready.json and the original file (dev, ino, mtimeMs) is preserved as the reserve.
+export function swapReadyForwardFromPub0(root, newReadyBytes) {
+  const realRoot = fs.realpathSync(path.resolve(root));
+  const readyFile = path.join(realRoot, 'workbench/ready.json');
+  const reserveFile = pub0ReservePath(realRoot);
+  const info = stat(readyFile);
+  if (!info || !info.isFile() || info.nlink !== 1 || fs.realpathSync(readyFile) !== readyFile) {
+    throw new Error('нет исходного обычного файла ready.json публикации 0');
+  }
+  const origBuf = fs.readFileSync(readyFile);
+  const origSha = sha(origBuf);
+  const origMeta = {
+    file: reserveFile,
+    sha256: origSha,
+    dev: info.dev,
+    ino: info.ino,
+    mtimeMs: info.mtimeMs,
+    size: info.size,
+    bytesBase64: origBuf.toString('base64'),
+  };
+
+  // Write the new ready.json contents into the reserve slot first (fsynced), then swap atomically.
+  const temp = `${reserveFile}.${crypto.randomUUID()}.tmp`;
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, newReadyBytes);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(temp, reserveFile);
+  syncDir(path.dirname(reserveFile));
+
+  atomicSwapFiles(readyFile, reserveFile);
+
+  // Verify post-swap invariants: live ready.json has new bytes, reserve holds exact original inode & mtime.
+  const liveRaw = readRegularFile(readyFile);
+  const liveSha = liveRaw !== null ? sha(liveRaw) : null;
+  if (liveRaw !== newReadyBytes) {
+    throw new Error('после обмена RENAME_SWAP не совпал живой указатель ready.json');
+  }
+  const resInfo = stat(reserveFile);
+  if (!resInfo || resInfo.dev !== origMeta.dev || resInfo.ino !== origMeta.ino ||
+      Math.abs(resInfo.mtimeMs - origMeta.mtimeMs) > 0.001 || sha(fs.readFileSync(reserveFile)) !== origSha) {
+    throw new Error('после обмена RENAME_SWAP не совпал резерв публикации 0');
+  }
+  return { ...origMeta, liveAfterSwapSha256: liveSha };
+}
+
+// Restore publication 0 ready.json on rollback (Probe 41):
+// 1) If live ready.json does NOT match this operation's written pointer -> foreign live pointer -> DO NOT touch, return rollback-incomplete.
+// 2) If reserve matches bytes, dev, ino, and mtimeMs -> atomic rename back (preserving original inode & mtime!).
+// 3) If reserve is missing or tampered -> write verified copy from operation's pub0Reserve.bytesBase64 atomically
+//    and report chatRollbackIncomplete: true (R8 remainder; launch bans not held; 0.75.1 old-chat mtime refusal recorded).
+export function restorePub0Pointer(root, pub0Reserve) {
+  const realRoot = fs.realpathSync(path.resolve(root));
+  const readyFile = path.join(realRoot, 'workbench/ready.json');
+  if (!pub0Reserve || typeof pub0Reserve.sha256 !== 'string' || typeof pub0Reserve.bytesBase64 !== 'string') {
+    return {
+      ok: false,
+      outcome: 'rollback-incomplete',
+      foreignLivePointer: false,
+      reason: 'отсутствуют метаданные резерва публикации 0',
+    };
+  }
+  let liveRaw = null;
+  try { liveRaw = readRegularFile(readyFile); }
+  catch (error) {
+    return {
+      ok: false,
+      outcome: 'rollback-incomplete',
+      foreignLivePointer: true,
+      reason: 'живой указатель не обычный файл: ' + error.message,
+    };
+  }
+  const liveSha = liveRaw !== null ? sha(liveRaw) : null;
+  // Already restored to exact original pub 0 bytes?
+  if (liveSha === pub0Reserve.sha256) {
+    const info = stat(readyFile);
+    const sameFile = Boolean(info && info.dev === pub0Reserve.dev && info.ino === pub0Reserve.ino &&
+      Math.abs(info.mtimeMs - pub0Reserve.mtimeMs) <= 0.001);
+    return {
+      ok: true,
+      mode: sameFile ? 'already-restored-reserve' : 'already-restored-copy',
+      chatRollbackIncomplete: !sameFile,
+      preservedInode: sameFile,
+      preservedMtime: sameFile,
+      reason: sameFile ? null : 'возврат для чатов не завершён',
+    };
+  }
+  if (liveSha !== pub0Reserve.liveAfterSwapSha256) {
+    return {
+      ok: false,
+      outcome: 'rollback-incomplete',
+      foreignLivePointer: true,
+      reason: 'живой указатель чужой — возврат не завершён',
+    };
+  }
+
+  // Check reserve integrity: bytes, dev, ino, mtimeMs.
+  const reserveFile = pub0Reserve.file ?? pub0ReservePath(realRoot);
+  const resInfo = stat(reserveFile);
+  let reserveIntact = false;
+  if (resInfo && resInfo.isFile() && resInfo.nlink === 1 && fs.realpathSync(reserveFile) === reserveFile) {
+    const resBuf = fs.readFileSync(reserveFile);
+    reserveIntact = sha(resBuf) === pub0Reserve.sha256 &&
+      resInfo.dev === pub0Reserve.dev &&
+      resInfo.ino === pub0Reserve.ino &&
+      Math.abs(resInfo.mtimeMs - pub0Reserve.mtimeMs) <= 0.001;
+  }
+
+  if (reserveIntact) {
+    fs.renameSync(reserveFile, readyFile);
+    syncDir(path.dirname(readyFile));
+    const after = stat(readyFile);
+    if (!after || after.dev !== pub0Reserve.dev || after.ino !== pub0Reserve.ino ||
+        Math.abs(after.mtimeMs - pub0Reserve.mtimeMs) > 0.001 || sha(fs.readFileSync(readyFile)) !== pub0Reserve.sha256) {
+      return {
+        ok: false,
+        outcome: 'rollback-incomplete',
+        foreignLivePointer: false,
+        reason: 'после возврата резерва не совпал указатель публикации 0',
+      };
+    }
+    return {
+      ok: true,
+      mode: 'reserve-swap',
+      chatRollbackIncomplete: false,
+      preservedInode: true,
+      preservedMtime: true,
+      reason: null,
+    };
+  }
+
+  // Reserve missing or tampered, while live pointer IS ours: restore from installer's verified copy.
+  const copyBuf = Buffer.from(pub0Reserve.bytesBase64, 'base64');
+  if (sha(copyBuf) !== pub0Reserve.sha256) {
+    return {
+      ok: false,
+      outcome: 'rollback-incomplete',
+      foreignLivePointer: false,
+      reason: 'повреждена проверенная копия байтов публикации 0 в операции',
+    };
+  }
+  const temp = `${readyFile}.${crypto.randomUUID()}.tmp`;
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, copyBuf);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(temp, readyFile);
+  syncDir(path.dirname(readyFile));
+  if (sha(fs.readFileSync(readyFile)) !== pub0Reserve.sha256) {
+    return {
+      ok: false,
+      outcome: 'rollback-incomplete',
+      foreignLivePointer: false,
+      reason: 'не подтверждена запись копии указателя публикации 0',
+    };
+  }
+  return {
+    ok: true,
+    mode: 'verified-copy-fallback',
+    chatRollbackIncomplete: true,
+    preservedInode: false,
+    preservedMtime: false,
+    reason: 'возврат для чатов не завершён (резерв публикации 0 пропал или подменён; указатель восстановлен из копии установщика)',
+  };
+}
+
+// --- U6 Rollback Publication N+1 (carries forward testIds, invalidates prior adoptions) ---
+
+export function publishRollbackPublication({
+  root,
+  home = os.homedir(),
+  mode = 'work',
+  probeLabel = null,
+  ready,
+  readyBytes,
+  packSha256 = null,
+  manifestSha256 = null,
+  monoRoot = null,
+  previousPublication = null,
+  forcedNumber = null,
+  knownOrchestrators = [],
+  rollbackOf = null,
+  readyAt = null,
+  sessionIds = [],
+  ruleContentsFor = null,
+}) {
+  const realRoot = fs.realpathSync(path.resolve(root));
+  const realHome = fs.realpathSync(path.resolve(home));
+  const resolvedMonoRoot = monoRoot ? fs.realpathSync(path.resolve(monoRoot)) : monoStateRoot(realHome);
+  const currentPub = previousPublication ?? readPublication(realRoot, { home: realHome, mode, allowLegacyPub0: true });
+  const priorNum = currentPub?.number ?? 0;
+  const nextNumber = forcedNumber !== null ? forcedNumber : priorNum + 1;
+
+  // Prepare publication carrying forward testIds/testPairs/conflictingTestIds from prior publication + registry + receipts.
+  const basePub = preparePublication({
+    root: realRoot,
+    home: realHome,
+    mode,
+    probeLabel,
+    ready,
+    readyBytes,
+    packSha256,
+    manifestSha256,
+    monoRoot: resolvedMonoRoot,
+    previousPublication: currentPub
+      ? { ...currentPub, number: nextNumber - 1 }
+      : { number: nextNumber - 1, testIds: [], testPairs: {}, conflictingTestIds: [] },
+    knownOrchestrators,
+  });
+
+  // Mark rollback provenance explicitly without mutating readySha256 or prior files.
+  const enriched = {
+    ...basePub,
+    number: nextNumber,
+    previousNumber: priorNum,
+    isRollback: true,
+    rollbackOf: rollbackOf ?? priorNum,
+  };
+  atomicJson(publicationPath(realRoot), enriched);
+  const verified = readPublication(realRoot, { home: realHome, mode, allowLegacyPub0: false });
+  if (!verified || verified.number !== nextNumber || verified.isRollback !== true) {
+    throw new Error('не подтверждена запись публикации отката ' + nextNumber);
+  }
+
+  if (readyAt !== null) {
+    const finalized = markPublicationReady({ root: realRoot, home: realHome, mode, readyAt });
+    const u4Bundles = [];
+    for (const profile of finalized.profiles) {
+      for (const claudeId of sessionIds) {
+        const rules = ruleContentsFor ? ruleContentsFor(finalized, profile, claudeId) : defaultTransitionRules(finalized, profile);
+        u4Bundles.push(prepareU4Bundle({ root: realRoot, publication: finalized, profile, claudeId, ruleContents: rules }));
+      }
+    }
+    return { publication: finalized, u4Bundles };
+  }
+  return { publication: verified, u4Bundles: [] };
+}
+
+// --- U6 In-Chat Adapter Integrity & Recovery ---
+
+export function computeAdapterHashes(packRoot, files = ADAPTER_RELATIVE_FILES) {
+  const realPack = fs.realpathSync(path.resolve(packRoot));
+  const hashes = {};
+  for (const rel of files) {
+    const full = path.join(realPack, rel);
+    const raw = readRegularFile(full, { allowMultiLink: true });
+    if (raw === null) throw new Error('отсутствует файл адаптера: ' + rel);
+    hashes[rel] = sha(raw);
+  }
+  return hashes;
+}
+
+// Stage an immutable copy of the new release's adapter files inside <root>/workbench/adapter/<opId>/
+// so after rollback (when plugin caches revert to the previous version) the new release's
+// verified adapter files remain intact and match operation.adapterFiles sha256!
+export function stageAdapterCopy(root, opId, sourcePackRoot, files = ADAPTER_RELATIVE_FILES) {
+  const realRoot = fs.realpathSync(path.resolve(root));
+  const realSrc = fs.realpathSync(path.resolve(sourcePackRoot));
+  const destRoot = path.join(realRoot, 'workbench/adapter', opId);
+  const hashes = {};
+  for (const rel of files) {
+    const src = path.join(realSrc, rel);
+    const raw = readRegularFile(src, { allowMultiLink: true });
+    if (raw === null) throw new Error('отсутствует файл адаптера: ' + rel);
+    const dest = path.join(destRoot, rel);
+    durableDir(path.dirname(dest));
+    const temp = `${dest}.${crypto.randomUUID()}.tmp`;
+    const fd = fs.openSync(temp, 'wx', 0o600);
+    try { fs.writeFileSync(fd, raw); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.renameSync(temp, dest);
+    syncDir(path.dirname(dest));
+    hashes[rel] = sha(raw);
+  }
+  return { adapterPackRoot: destRoot, adapterFiles: hashes };
+}
+
+export function verifyAdapterIntegrity(packRoot, expectedHashes) {
+  if (!expectedHashes || typeof expectedHashes !== 'object' || !Object.keys(expectedHashes).length) {
+    return { ok: false, reason: 'в операции не записаны sha256 файлов адаптера' };
+  }
+  let realPack;
+  try { realPack = fs.realpathSync(path.resolve(packRoot)); }
+  catch { return { ok: false, reason: 'отсутствует каталог пакета адаптера' }; }
+  for (const [rel, expected] of Object.entries(expectedHashes)) {
+    const full = path.join(realPack, rel);
+    let raw;
+    try { raw = readRegularFile(full, { allowMultiLink: true }); }
+    catch (error) { return { ok: false, reason: `повреждён файл адаптера ${rel}: ${error.message}` }; }
+    if (raw === null) return { ok: false, reason: 'отсутствует файл адаптера ' + rel };
+    if (sha(raw) !== expected) {
+      return { ok: false, reason: 'не совпал sha256 файла адаптера ' + rel };
+    }
+  }
+  return { ok: true, reason: null };
+}
+
+// Evaluate whether an affected chat exits U3 hold / adoption wait and continues
+// in the same conversation via the previous-rules adapter from the new release.
+export function evaluateAdapterRecovery({
+  home = os.homedir(),
+  monoRoot = null,
+  root = null,
+  claudeId,
+  profile,
+  configDir,
+  journalFile = null,
+  publication = null,
+  operation = null,
+  packRoot = null,
+  currentClock = null,
+  unloadIntervals = [],
+  recordedPid = null,
+  registrationConfirmedClock = null,
+  baselineReadyAtMs = NaN,
+  checkAlive = true,
+  isPidAlive = pidAlive,
+}) {
+  const realHome = fs.realpathSync(path.resolve(home));
+  const resolvedMonoRoot = monoRoot ? fs.realpathSync(path.resolve(monoRoot)) : monoStateRoot(realHome);
+  const targetRoot = root ? fs.realpathSync(path.resolve(root)) : resolvedMonoRoot;
+
+  // Step 1: Verify process registration, liveness & Claude version (>= 2.1.295).
+  // A process-less chat has no version; on return with new PID we re-verify version & rights.
+  const proc = readSessionProcessRecord(configDir, claudeId, { checkAlive: false });
+  const livePid = proc.found && proc.pid ? proc.pid : null;
+  const alive = checkAlive ? (livePid !== null && Boolean(isPidAlive(livePid))) : Boolean(proc.found);
+  if (!proc.found || proc.error || !proc.record || !alive) {
+    return {
+      eligible: false,
+      allow: false,
+      reason: proc.error ?? 'не подтверждена регистрация активного процесса Claude',
+    };
+  }
+  if (!isSupportedClaudeVersion(proc.record.version, MIN_CLAUDE_VERSION)) {
+    return {
+      eligible: false,
+      allow: false,
+      reason: `версия процесса Claude (${proc.record.version ?? 'неизвестна'}) ниже ${MIN_CLAUDE_VERSION}`,
+    };
+  }
+  const regMs = parseStampMs(proc.record.procStart);
+  const jFile = journalFile ?? locateSessionJournal(configDir, claudeId, proc.record.cwd ?? null);
+
+  // Step 2: Recompute U27 classification automatically before adapter decision.
+  let workPub = null;
+  try { workPub = readPublication(resolvedMonoRoot, { home: realHome, mode: 'work', allowLegacyPub0: true }); }
+  catch { workPub = null; }
+  const cls = classifySession({
+    home: realHome,
+    claudeId,
+    profile,
+    authentic: true,
+    journalFile: jFile,
+    regMs,
+    workPublication: workPub,
+  });
+  if (cls.membership === 'isolated') {
+    return { eligible: false, allow: false, isolated: true, reason: cls.isolatedReason, classification: cls };
+  }
+  if (!cls.role.inScope) {
+    return { eligible: false, allow: true, outOfScope: true, classification: cls };
+  }
+
+  // Step 3: Dead operation WITH readyAt unclosed collection exception («Возврат процесса» item 7):
+  // stays held by U3 until U4 adoption, never bypasses via adapter.
+  if (operation?.deadWithReadyAt === true && !operation?.collected) {
+    return {
+      eligible: false,
+      allow: false,
+      reason: 'незакрытый сбор мёртвой операции с readyAt — чат остаётся на принятии по U4',
+      classification: cls,
+    };
+  }
+
+  // Already adopted current publication -> ordinary path, no adapter needed.
+  if (publication && !publication.legacyPub0 && hasValidAdoption({ root: targetRoot, publication, profile, claudeId, journalFile: jFile })) {
+    return { eligible: false, allow: true, adopted: true, classification: cls };
+  }
+
+  // Step 4: Determine adapter eligibility trigger.
+  let trigger = null;
+
+  // (a) Waiting during incomplete rollback («возврат не завершён»).
+  if (operation?.outcome === 'rollback-incomplete') {
+    trigger = 'rollback-incomplete';
+  }
+
+  // (b) Did not adopt rollback within 60 s active time on U2 clock.
+  if (!trigger && publication?.isRollback === true && operation?.readyClock && currentClock) {
+    const win = evaluateActiveWindow({
+      baseClock: operation.readyClock,
+      lastClock: operation.lastClock ?? operation.readyClock,
+      currentClock,
+      unloadIntervals,
+      limitSeconds: U6_ADAPTER_ROLLBACK_SECONDS,
+    });
+    if (win.status === 'ok' && win.expired) {
+      trigger = 'rollback-timeout-60s';
+    }
+  }
+
+  // (c) Older than previous / baseline release (including 0.75.0 chat on probe baseline in T9).
+  if (!trigger && Number.isFinite(cls.firstRowMs)) {
+    const prevThreshold = Number.isFinite(baselineReadyAtMs)
+      ? baselineReadyAtMs
+      : (publication?.previousReadyAt ? Date.parse(publication.previousReadyAt) : NaN);
+    if (Number.isFinite(prevThreshold) && cls.firstRowMs < prevThreshold) {
+      trigger = 'older-than-previous';
+    }
+  }
+
+  // (d) Returned from unload (new PID for the same Claude ID).
+  if (!trigger && recordedPid !== null && livePid !== null && recordedPid !== livePid) {
+    trigger = 'returned-from-unload';
+  }
+
+  // (e) Registration confirmed after the 5-minute collection cap (U2).
+  if (!trigger && registrationConfirmedClock && operation?.readyClock) {
+    const sinceReady = evaluateActiveWindow({
+      baseClock: operation.readyClock,
+      lastClock: operation.readyClock,
+      currentClock: registrationConfirmedClock,
+      limitSeconds: U2_COLLECTION_CAP_SECONDS,
+    });
+    if (sinceReady.status === 'ok' && sinceReady.expired) {
+      trigger = 'post-collection-cap';
+    }
+  }
+
+  if (!trigger) {
+    return {
+      eligible: false,
+      allow: false,
+      reason: 'условия продолжения через адаптер не наступили — требуется принятие публикации',
+      classification: cls,
+    };
+  }
+
+  // Step 5: Verify adapter files match recorded sha256 (mismatch -> closed with reason, Н4!).
+  // Prefer the new release's staged adapter copy (operation.adapterPackRoot), because after
+  // rollback publication.packRoots points to the OLD release while adapterFiles hashes the NEW one!
+  const effectivePack = packRoot ?? operation?.adapterPackRoot ?? publication?.packRoots?.[profile] ?? operation?.packRoots?.[profile] ?? null;
+  if (operation?.adapterFiles) {
+    if (!effectivePack) {
+      return { eligible: false, allow: false, adapterCorrupt: true, reason: 'не определён каталог адаптера', classification: cls };
+    }
+    const integrity = verifyAdapterIntegrity(effectivePack, operation.adapterFiles);
+    if (!integrity.ok) {
+      return { eligible: false, allow: false, adapterCorrupt: true, reason: integrity.reason, classification: cls };
+    }
+  }
+
+  return {
+    eligible: true,
+    allow: true,
+    trigger,
+    pid: livePid,
+    pidChanged: recordedPid !== null && livePid !== null && recordedPid !== livePid,
+    claudeVersion: proc.record.version,
+    allowTestRoleOnly: cls.allowTestRoleOnly,
+    adapterVerified: true,
+    packRoot: effectivePack,
+    classification: cls,
+  };
+}
+
+// Execute a single action through the verified adapter.
+// Checks authenticity + rights BEFORE real action; rejects revoked rights BEFORE write;
+// a single action failure rejects ONLY that action (no lockout, next retry goes via adapter again).
+export function executeThroughAdapter({
+  recovery,
+  toolName,
+  allowedTools = null,
+  revokedRights = [],
+  roleKey = null,
+  isWriteAction = false,
+  runAction,
+}) {
+  if (!recovery?.eligible || !recovery.adapterVerified) {
+    return {
+      ok: false,
+      blockedBeforeWrite: true,
+      writeAttempted: false,
+      sessionLocked: false,
+      reason: recovery?.reason ?? 'адаптер не подтверждён',
+    };
+  }
+  // Never allow test sessions (U27 / U12) to perform real Linear writes via adapter.
+  if (recovery.allowTestRoleOnly && isWriteAction) {
+    return {
+      ok: false,
+      blockedBeforeWrite: true,
+      writeAttempted: false,
+      sessionLocked: false,
+      reason: 'тестовой сессии запрещена запись в Linear через адаптер (U12/U27)',
+    };
+  }
+  // Reject any explicitly revoked right BEFORE executing the action.
+  const revokedMatches = revokedRights.some(r =>
+    r === toolName || (roleKey && r === `${roleKey}:${toolName.replace(/^mcp__linear__/u, '')}`),
+  );
+  if (revokedMatches) {
+    return {
+      ok: false,
+      blockedBeforeWrite: true,
+      writeAttempted: false,
+      sessionLocked: false,
+      reason: `отозванное право отклонено адаптером до записи: ${toolName}`,
+    };
+  }
+  if (Array.isArray(allowedTools) && !allowedTools.includes(toolName)) {
+    return {
+      ok: false,
+      blockedBeforeWrite: true,
+      writeAttempted: false,
+      sessionLocked: false,
+      reason: `право на ${toolName} не выдано текущей роли`,
+    };
+  }
+  try {
+    const value = runAction();
+    return {
+      ok: true,
+      writeAttempted: isWriteAction,
+      sessionLocked: false,
+      value,
+    };
+  } catch (error) {
+    // Reject ONLY this action; no session lockout, retry goes through adapter again.
+    return {
+      ok: false,
+      actionFailed: true,
+      writeAttempted: isWriteAction,
+      sessionLocked: false,
+      reason: error.message,
+    };
+  }
+}
+
+// --- Probe-Root Baseline Copy, Controlled Failure (U9) & Termination (T4 item 5) ---
+
+export const controlledFaultPath = probeRoot => path.join(probeRoot, 'workbench/controlled-fault.json');
+export const probeBaselinePath = probeRoot => path.join(probeRoot, 'workbench/baseline.json');
+
+function copyTreeReadOnly(src, dest) {
+  fs.mkdirSync(dest, { recursive: true, mode: 0o755 });
+  const entries = fs.readdirSync(src, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name === '.git' || entry.name === 'node_modules') continue;
+    const s = path.join(src, entry.name);
+    const d = path.join(dest, entry.name);
+    if (entry.isSymbolicLink()) {
+      fs.symlinkSync(fs.readlinkSync(s), d);
+    } else if (entry.isDirectory()) {
+      copyTreeReadOnly(s, d);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(s, d);
+      fs.chmodSync(d, 0o444);
+    }
+  }
+}
+
+function lockDirReadOnly(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) lockDirReadOnly(full);
+  }
+  fs.chmodSync(dir, 0o555);
+}
+
+export function unlockDirTree(dir) {
+  if (!stat(dir)) return;
+  fs.chmodSync(dir, 0o755);
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) unlockDirTree(full);
+    else if (entry.isFile()) fs.chmodSync(full, 0o644);
+  }
+}
+
+export function createReadOnlyBaselineCopy(probeRoot, sourcePackRoot) {
+  const realProbe = fs.realpathSync(path.resolve(probeRoot));
+  const realSrc = fs.realpathSync(path.resolve(sourcePackRoot));
+  const baselineDir = path.join(realProbe, 'baseline');
+  if (stat(baselineDir)) {
+    unlockDirTree(baselineDir);
+    fs.rmSync(baselineDir, { recursive: true, force: true });
+  }
+  copyTreeReadOnly(realSrc, baselineDir);
+  lockDirReadOnly(baselineDir);
+  return baselineDir;
+}
+
+export function recordControlledFault(probeRoot, { type, operationId = null, note = null }) {
+  const allowed = ['install-interrupt', 'pack-corrupt', 'installer-death'];
+  if (!allowed.includes(type)) {
+    throw new Error('неизвестный тип контролируемого сбоя U9: ' + type);
+  }
+  const realProbe = fs.realpathSync(path.resolve(probeRoot));
+  const record = {
+    schema: 1,
+    type,
+    operationId,
+    note,
+    recordedAt: new Date().toISOString(),
+    provenReads: [],
+  };
+  atomicJson(controlledFaultPath(realProbe), record);
+  return record;
+}
+
+export function readControlledFault(probeRoot) {
+  const realProbe = stat(probeRoot)?.isDirectory() ? fs.realpathSync(probeRoot) : path.resolve(probeRoot);
+  const raw = readRegularFile(controlledFaultPath(realProbe));
+  if (raw === null) return null;
+  try { return JSON.parse(raw); }
+  catch { return null; }
+}
+
+export function recordControlledFaultProvenRead(probeRoot, claudeId) {
+  if (!validId(claudeId)) throw new Error('неверный Claude ID для подтверждения чтения после сбоя');
+  const current = readControlledFault(probeRoot);
+  if (!current) throw new Error('нет записи контролируемого сбоя в корне проб');
+  const next = {
+    ...current,
+    provenReads: [...new Set([...(current.provenReads ?? []), claudeId])].sort(),
+  };
+  atomicJson(controlledFaultPath(probeRoot), next);
+  return next;
+}
+
+export function canRemoveControlledFaultEntry(probeRoot, expectedSessionIds = []) {
+  const fault = readControlledFault(probeRoot);
+  if (!fault) return true;
+  const proven = new Set(fault.provenReads ?? []);
+  return expectedSessionIds.length > 0 && expectedSessionIds.every(id => proven.has(id));
+}
+
+// Restore temporary U3 hook entry for a probe root if a controlled fault damaged or removed it,
+// WITHOUT touching foreign settings or work root entries.
+export function ensureProbeBoundaryEntryRestored({
+  probeRoot,
+  workRoot,
+  label,
+  profiles,
+  manifest,
+  sourceScriptsDir = import.meta.dirname,
+  nodeBin = process.execPath,
+  jqBin = JQ_DEFAULT_BIN,
+}) {
+  if (!validProbeLabel(label)) throw new Error('неверная метка корня проб: ' + label);
+  const effectiveScriptsDir = fs.existsSync(path.join(sourceScriptsDir, 'workbench-operation.mjs'))
+    ? sourceScriptsDir
+    : import.meta.dirname;
+  const { script: boundaryScript } = installBoundaryScript(probeRoot, effectiveScriptsDir);
+  const tag = 'probe:' + label;
+  const restored = [];
+  for (const prof of profiles) {
+    const addressed = (manifest.sessions ?? [])
+      .filter(s => s.profile === prof.name)
+      .map(s => s.claudeId);
+    const entry = buildU3HookEntry({
+      tag,
+      sessionIds: addressed,
+      root: probeRoot,
+      monoRoot: workRoot,
+      profile: prof.name,
+      configDir: prof.dir,
+      mode: 'probe',
+      boundaryScript,
+      nodeBin,
+      jqBin,
+    });
+    const sf = path.join(prof.dir, 'settings.json');
+    upsertSettingsHook(sf, tag, entry);
+    restored.push(sf);
+  }
+  return { boundaryScript, restored };
+}
+
+// Terminate a probe (orchestrator stop, observer death, unrecorded failure, or unproven reading):
+// isolates all addressed sessions in test-registry.json WITHOUT touching work root or work chats.
+export function isolateProbeSessionsInRegistry(workRoot, sessionIds, reason) {
+  const realWork = fs.realpathSync(path.resolve(workRoot));
+  const file = testRegistryPath(realWork);
+  const raw = readRegularFile(file);
+  if (raw === null) return { updated: false, isolated: [] };
+  const data = JSON.parse(raw);
+  const targetSet = new Set(sessionIds.filter(validId));
+  const now = new Date().toISOString();
+  const isolated = [];
+  const nextEntries = data.entries.map(entry => {
+    if (!targetSet.has(entry.claudeId) || entry.retired) return entry;
+    isolated.push(entry.claudeId);
+    return { ...entry, isolated: true, isolationReason: reason, updatedAt: now };
+  });
+  const sorted = [...nextEntries].sort((a, b) => a.claudeId.localeCompare(b.claudeId));
+  const payload = {
+    schema: data.schema,
+    entries: sorted,
+    digest: crypto.createHash('sha256').update(canonical(sorted)).digest('hex'),
+  };
+  atomicJson(file, payload);
+  return { updated: true, isolated };
+}

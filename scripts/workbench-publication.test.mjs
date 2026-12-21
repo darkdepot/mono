@@ -784,6 +784,7 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
   writeSessionFile(claude, process.pid, { sessionId: 'orch-e2e', cwd: product, procStart: Date.parse(beforeUpgrade), version: '2.1.300' });
   const orchJournal = writeJournal(claude, product, 'orch-e2e', [
     { type: 'user', sessionId: 'orch-e2e', cwd: product, timestamp: beforeUpgrade, message: { content: 'веди проекты Mono' } },
+    { type: 'assistant', sessionId: 'orch-e2e', cwd: product, timestamp: beforeUpgrade, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Готов.' }] } },
   ]);
 
   // 2. Upgrade to v1.2.0 -> publication 2 (ready: true, previousNumber: 1).
@@ -821,6 +822,9 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
     ]);
   }
   recordAdoption({ root, publication: pub2, profile: 'claude', claudeId: 'orch-e2e', journalFile: orchJournal });
+  appendJournal(orchJournal, [
+    { type: 'assistant', sessionId: 'orch-e2e', cwd: product, timestamp: new Date().toISOString(), message: { stop_reason: 'end_turn', content: [{ type: 'text', text: '<!-- linear:status:quiet -->' }] } },
+  ]);
 
   // After installer records adoption, real /bin/sh U3 hook allows Bash AND U10 CLI from OLD v1.1.0 pack resolves NEW v1.2.0 pack!
   assert.equal(runShellU3({ hook_event_name: 'PreToolUse', session_id: 'orch-e2e', cwd: product, transcript_path: orchJournal, tool_name: 'Bash', tool_use_id: 'tu-b1', tool_input: { command: 'ls' } }).status, 0);
@@ -835,14 +839,16 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
   }).trim();
   assert.equal(selectedFromOld, v12Pack);
 
-  // 3. Failing upgrade to v1.3.0 rolls back cleanly and restores publication 2 (v1.2.0) and foreign settings.
+  // 3. Failing upgrade to v1.3.0 rolls back cleanly as a NEW publication N+1 (number 3, v1.2.0) and preserves foreign settings.
   atomicJson(path.join(tmp, 'fault.json'), { failRef: 'v1.3.0' });
   const r3 = await runInstall('v1.3.0');
   assert.equal(r3.outcome, 'rolled-back', JSON.stringify(r3));
   const pubAfterRollback = readPublication(root, { home, mode: 'work', allowLegacyPub0: false });
-  assert.equal(pubAfterRollback.number, 2);
+  assert.equal(pubAfterRollback.number, 3);
+  assert.equal(pubAfterRollback.isRollback, true);
   assert.equal(pubAfterRollback.version, '1.2.0');
   assert.equal(pubAfterRollback.ready, true);
+  assert.equal(hasValidAdoption({ root, publication: pubAfterRollback, profile: 'claude', claudeId: 'orch-e2e', journalFile: orchJournal }), false, 'prior adoption for pub 2 must be invalidated after rollback pub 3');
   assert.equal(JSON.parse(fs.readFileSync(path.join(claude, 'settings.json'), 'utf8')).customKey, 'keep-foreign');
 
   // 4. Regression checks for Astra round-1 blockers #1, #2, #3, #7 on the live installed v1.2.0 tree:
@@ -941,7 +947,19 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
   assert.notEqual(u25U10.status, 0, 'U25 session fresh on candidate but older than work release must NOT bypass work U10');
   fs.rmSync(u25Root, { recursive: true, force: true });
 
-  // #7: Registering Antigravity after Claude publication & adoption keeps readySha256 and Claude adoption valid!
+  // #7: Adopt rollback pub #3, then register Antigravity — readySha256 and Claude adoption stay valid!
+  const u4Rb = readU4Bundle(root, pubAfterRollback.number, 'claude', 'orch-e2e');
+  assert.ok(u4Rb, 'U4 bundle must exist for rollback publication 3');
+  const rbReads = [u4Rb.list.file, ...u4Rb.rules.map(r => r.file), u4Rb.role.file];
+  for (let i = 0; i < rbReads.length; i++) {
+    const tid = `tu-rb3-${i}`;
+    appendJournal(orchJournal, [
+      { type: 'assistant', sessionId: 'orch-e2e', cwd: product, timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_use', id: tid, name: 'Read', input: { file_path: rbReads[i] } }] } },
+      { type: 'user', sessionId: 'orch-e2e', cwd: product, timestamp: new Date().toISOString(), toolUseResult: { file: { filePath: rbReads[i], content: fs.readFileSync(rbReads[i], 'utf8') } }, message: { content: [{ type: 'tool_result', tool_use_id: tid, content: 'ok' }] } },
+    ]);
+  }
+  recordAdoption({ root, publication: pubAfterRollback, profile: 'claude', claudeId: 'orch-e2e', journalFile: orchJournal });
+
   const agyDir = antigravityPackDir(home);
   fs.cpSync(releases['v1.2.0'].folder, agyDir, { recursive: true, verbatimSymlinks: true });
   const expectedTreeEntries = JSON.parse(fs.readFileSync(path.join(root, 'landing/install/v1.2.0.progress.json'), 'utf8')).workbench.release.tree;

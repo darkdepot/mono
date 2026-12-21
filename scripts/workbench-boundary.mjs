@@ -25,6 +25,10 @@ import {
   validId,
   verifyInstalledBoundaryScript,
 } from './workbench-publication.mjs';
+import {
+  evaluateAdapterRecovery,
+  readMonotonicClock,
+} from './workbench-operation.mjs';
 
 function deny(reason, listFile = null) {
   const prefix = 'Workbench, U3: ' + reason + '.';
@@ -39,15 +43,15 @@ function readActiveOperationHold(root) {
   const file = operationPath(root);
   let raw;
   try { raw = readRegularFile(file); }
-  catch { return { held: true, reason: 'не читается запись операции' }; }
-  if (raw === null) return { held: false, reason: null };
+  catch { return { held: true, reason: 'не читается запись операции', operation: null }; }
+  if (raw === null) return { held: false, reason: null, operation: null };
   let op;
   try { op = JSON.parse(raw); }
-  catch { return { held: true, reason: 'повреждена запись операции' }; }
+  catch { return { held: true, reason: 'повреждена запись операции', operation: null }; }
   if (op?.holdU3 === true && !op.deadWithoutReadyAt) {
-    return { held: true, reason: 'идёт переключение публикации' };
+    return { held: true, reason: 'идёт переключение публикации', operation: op };
   }
-  return { held: false, reason: null };
+  return { held: false, reason: null, operation: op };
 }
 
 function parseProcStart(stamp) {
@@ -167,10 +171,58 @@ export function evaluateBoundary(args, rawInput) {
 
   const { root: targetRoot, publication } = resolved;
   const opHold = readActiveOperationHold(targetRoot);
+  const activeOp = opHold.operation;
+
+  // U6 adapter recovery check helper (used on incomplete rollback, rollback >60s timeout,
+  // older-than-previous chat, or returned-from-unload chat; verifies adapter sha256 first).
+  const tryAdapter = () => {
+    const clock = args.currentClock
+      ?? (activeOp?.readyClock ? (readMonotonicClock({ readClock: args.readClock }).reading ?? null) : null);
+    return evaluateAdapterRecovery({
+      home,
+      monoRoot,
+      root: targetRoot,
+      claudeId: sid,
+      profile,
+      configDir,
+      journalFile,
+      publication,
+      operation: activeOp,
+      packRoot: args.packRoot ?? activeOp?.adapterPackRoot ?? publication?.packRoots?.[profile] ?? activeOp?.packRoots?.[profile] ?? null,
+      currentClock: clock,
+      unloadIntervals: args.unloadIntervals ?? [],
+      recordedPid: args.recordedPid ?? null,
+      registrationConfirmedClock: args.registrationConfirmedClock ?? null,
+      baselineReadyAtMs: args.baselineReadyAtMs ?? NaN,
+      checkAlive,
+      isPidAlive: args.isPidAlive,
+    });
+  };
+
   if (opHold.held) {
+    // Incomplete rollback («возврат не завершён»): affected chats continue via verified adapter (Н4).
+    if (activeOp?.outcome === 'rollback-incomplete') {
+      const adapter = tryAdapter();
+      if (adapter.eligible && adapter.allow) {
+        return { allow: true, adapterRecovery: true, trigger: adapter.trigger };
+      }
+      if (adapter.adapterCorrupt) {
+        return { allow: false, adapterCorrupt: true, reason: adapter.reason };
+      }
+    }
     return { allow: false, reason: opHold.reason };
   }
   if (!publication.ready || !publication.readyAt) {
+    // Incomplete rollback without holdU3 still allows continuation ONLY through verified adapter.
+    if (activeOp?.outcome === 'rollback-incomplete') {
+      const adapter = tryAdapter();
+      if (adapter.eligible && adapter.allow) {
+        return { allow: true, adapterRecovery: true, trigger: adapter.trigger };
+      }
+      if (adapter.adapterCorrupt) {
+        return { allow: false, adapterCorrupt: true, reason: adapter.reason };
+      }
+    }
     // Before readiness there is no U4 rules list; Read grants no adoption.
     return { allow: false, reason: 'публикация ещё не готова' };
   }
@@ -196,15 +248,22 @@ export function evaluateBoundary(args, rawInput) {
     return { allow: true, adopted: true };
   }
 
-  // Not yet adopted: allow ONLY the exact next read-only U4 Read call.
+  // Not yet adopted: allow ONLY the exact next read-only U4 Read call, OR verified U6 adapter recovery.
   let u4 = null;
   try { u4 = readU4Bundle(targetRoot, publication.number, profile, sid); }
   catch (error) { return { allow: false, reason: error.message }; }
+  if (u4 && journalFile && isNextAllowedU4Call(u4, journalFile, sid, input)) {
+    return { allow: true, u4Read: true };
+  }
+  const adapter = tryAdapter();
+  if (adapter.eligible && adapter.allow) {
+    return { allow: true, adapterRecovery: true, trigger: adapter.trigger };
+  }
+  if (adapter.adapterCorrupt) {
+    return { allow: false, adapterCorrupt: true, reason: adapter.reason };
+  }
   if (!u4) {
     return { allow: false, reason: 'список правил публикации для этой сессии ещё не подготовлен' };
-  }
-  if (journalFile && isNextAllowedU4Call(u4, journalFile, sid, input)) {
-    return { allow: true, u4Read: true };
   }
   return {
     allow: false,

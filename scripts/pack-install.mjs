@@ -20,7 +20,8 @@ import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication } from './workbench-install.mjs';
-import { JQ_DEFAULT_BIN, buildU3HookEntry, checkLiveClaudeVersions, checkRegistryBeforeSelection, discoverKnownSessionIds, installBoundaryScript, removeSettingsHook, upsertSettingsHook, verifyJq } from './workbench-publication.mjs';
+import { JQ_DEFAULT_BIN, buildU3HookEntry, checkLiveClaudeVersions, checkRegistryBeforeSelection, discoverKnownSessionIds, installBoundaryScript, readPublication, removeSettingsHook, upsertSettingsHook, verifyJq } from './workbench-publication.mjs';
+import { closeOperation, computeAdapterHashes, createOperation, inspectSessionTurnBoundary, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, selectTransitioningSessions, stageAdapterCopy, updateOperation, verifyPostSwitchSelection, waitForOperationBoundary } from './workbench-operation.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 import { parseGithubRepo, readAndValidateReleaseRecord, readCommitVerificationStatus, releaseVerificationRequired } from './pack-release.mjs';
 
@@ -648,6 +649,34 @@ async function installMultiPlace(input, overrides = {}) {
   };
   const result = { code: 1, outcome: 'stopped', places: [], holders: [], restart: [], localCopies: [] };
   let saved, snapshot, baseline, places = [], expected, paused = false, root, progressFile, progress, releaseRepo = null;
+  let activeOp = null, activeOpRoot = null;
+  const settleOpenOp = (exitKind, reason = null) => {
+    if (!activeOp || !activeOpRoot) return;
+    try {
+      const curOp = readOperation(activeOpRoot);
+      if (!curOp || curOp.id !== activeOp.id || !curOp.open) return;
+      if (curOp.outcome === 'rollback-incomplete') {
+        updateOperation(activeOpRoot, activeOp.id, op => {
+          op.exitKind = exitKind;
+          if (reason && !op.reason) op.reason = reason;
+        });
+        return;
+      }
+      if (!curOp.startedReplacement && !curOp.rollbackIntent) {
+        closeOperation(activeOpRoot, activeOp.id, {
+          outcome: 'not-installed',
+          exitKind,
+          reason,
+          removeActiveFile: true,
+        });
+      } else {
+        updateOperation(activeOpRoot, activeOp.id, op => {
+          op.exitKind = exitKind;
+          if (reason) op.reason = reason;
+        });
+      }
+    } catch { /* best effort */ }
+  };
   const releases = new Map();
   const target = tag => {
     if (!releases.has(tag)) {
@@ -657,6 +686,19 @@ async function installMultiPlace(input, overrides = {}) {
     return releases.get(tag);
   };
   try {
+    // Bind pre-opened detached operation BEFORE any tag/repo/config check so early failures
+    // record their reason and close the operation instead of leaving it stuck in `waiting`.
+    if (options.operationId) {
+      const earlyRoot = options.root
+        ? resolvedLocation(path.resolve(options.root))
+        : workbenchStateRoot(options.home);
+      const earlyOp = readOperation(earlyRoot);
+      if (earlyOp && earlyOp.id === options.operationId) {
+        activeOp = earlyOp;
+        activeOpRoot = earlyRoot;
+        result.operationId = activeOp.id;
+      }
+    }
     if (!options.config) {
       options.home = resolvedLocation(path.resolve(options.home));
       const wbRoot = workbenchStateRoot(options.home);
@@ -703,7 +745,102 @@ async function installMultiPlace(input, overrides = {}) {
     // Dispatch always precedes launch, matching orchestrator publication order.
     const lockFiles = ['dispatch.lock', 'launch.lock'].flatMap(name => roots.map(dir => path.join(dir, name)));
     const installLock = path.join(products, 'pack-install.lock');
-    return await withLock(installLock, () => locks(lockFiles, async () => {
+
+    // T4 (U5, item 9): Open operation record via linkSync and wait for U5 turn boundary
+    // BEFORE acquiring any lock, pause, or U3 hold.
+    const opSupported = Boolean(wb && !options.checkAdmission && expected.tree.has('scripts/workbench-publication.mjs'));
+    let resumedIncompleteRollback = false;
+    let u5Selection = null;
+    if (opSupported) {
+      activeOpRoot = wb.root;
+      const bootSample = readMonotonicClock({ readClock: options.readClock });
+      const bootUuid = bootSample.ok ? bootSample.reading.bootUuid : null;
+      if (options.operationId) {
+        activeOp = readOperation(wb.root);
+        if (!activeOp || activeOp.id !== options.operationId) {
+          throw new Error('не найдена открытая операция ' + options.operationId);
+        }
+        resumedIncompleteRollback = activeOp.outcome === 'rollback-incomplete';
+      } else {
+        let opened;
+        try {
+          opened = createOperation(wb.root, {
+            tag: expected.tag,
+            version: expected.version,
+            sha: expected.sha,
+            mode: 'work',
+            profiles: wb.profiles.map(p => p.name),
+            bootUuid,
+            installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: process.pid },
+            previousControl: {},
+            packRoots: {},
+            isPidAlive: options.isPidAlive,
+            currentBootUuid: bootUuid,
+          });
+        } catch (opErr) {
+          if (opErr.code === 'EOPOPEN') {
+            return { ...result, code: 1, outcome: 'stopped', openOperationId: opErr.operationId, reason: opErr.message };
+          }
+          throw opErr;
+        }
+        activeOp = opened.operation;
+        resumedIncompleteRollback = opened.resumedIncompleteRollback;
+      }
+      result.operationId = activeOp.id;
+    }
+
+    let u5PendingTargets = null;
+    let lastSubagentStats = {};
+    const maxU5WaitRounds = options.u5MaxRounds ?? 20;
+    for (let u5Round = 0; ; u5Round++) {
+      // Forward U5 operation-boundary wait BEFORE locks, pause, holdU3, or agent registration.
+      if (opSupported && !resumedIncompleteRollback && !activeOp.rollbackIntent) {
+        const preSel = selectTransitioningSessions({
+          home: options.home,
+          monoRoot: wb.root,
+          root: wb.root,
+          mode: 'work',
+          profiles: wb.profiles,
+          checkAlive: options.checkLiveClaudeAlive ?? true,
+          isPidAlive: options.isPidAlive,
+          readClock: options.readClock,
+        });
+        const mergedTargets = u5PendingTargets
+          ? [...new Map([...u5PendingTargets, ...preSel.sessions].map(s => [s.claudeId, s])).values()]
+          : (Array.isArray(options.u5Sessions) ? options.u5Sessions : preSel.sessions);
+        u5PendingTargets = null;
+        if (mergedTargets.length > 0) {
+          const waitRes = await waitForOperationBoundary({
+            root: wb.root,
+            opId: activeOp.id,
+            sessions: mergedTargets,
+            readClock: options.readClock,
+            pollIntervalMs: options.u5PollIntervalMs ?? 50,
+            reportAfterSeconds: options.u5ReportAfterSeconds,
+            maxPolls: options.u5MaxPolls ?? Infinity,
+            isPidAlive: options.isPidAlive,
+            onReport: options.onU5Report,
+            checkAlive: options.checkLiveClaudeAlive ?? true,
+          });
+          if (!waitRes.ready) {
+            settleOpenOp('waiting', 'ожидание границы операции U5');
+            return {
+              ...result,
+              code: 2,
+              outcome: 'waiting',
+              operationId: activeOp.id,
+              holders: waitRes.holders,
+              reported: waitRes.reported,
+              reason: 'ожидание границы операции U5',
+            };
+          }
+          lastSubagentStats = waitRes.subagentStatsBySession ?? {};
+        } else {
+          lastSubagentStats = {};
+        }
+      }
+
+      const lockOutcome = await withLock(installLock, () => locks(lockFiles, async () => {
       // Only the installing product may bootstrap. Other products remain strict.
       for (const [file, empty] of [[control, { state: 'idle' }], [path.join(root, 'workers.json'), {}]]) {
         if (!fs.existsSync(file)) {
@@ -950,7 +1087,10 @@ async function installMultiPlace(input, overrides = {}) {
         admit(() => {});
         return { ...result, code: 0, outcome: 'admitted' };
       }
-      if (result.holders.some(row => row.state !== 'dead')) return { ...result, code: 2, outcome: 'waiting' };
+      if (result.holders.some(row => row.state !== 'dead')) {
+        settleOpenOp('waiting', 'holders active');
+        return { ...result, code: 2, outcome: 'waiting' };
+      }
       // Refuse before creating install intent or replaying a closed wave. The
       // final check below also covers time spent verifying the wave.
       admit(() => {});
@@ -981,7 +1121,10 @@ async function installMultiPlace(input, overrides = {}) {
         if (reactivated) {
           if (!rolesOnly) {
             refreshHolders();
-            if (result.holders.some(row => row.state !== 'dead')) return { ...result, code: 2, outcome: 'waiting' };
+            if (result.holders.some(row => row.state !== 'dead')) {
+              settleOpenOp('waiting', 'holders active');
+              return { ...result, code: 2, outcome: 'waiting' };
+            }
           }
           if (options.breaking) quiescence();
         }
@@ -1099,8 +1242,33 @@ async function installMultiPlace(input, overrides = {}) {
         return { ...desired, project: { ...scoped, folder: project.folder } };
       };
       const pubSupported = Boolean(wb && expected.tree.has('scripts/workbench-publication.mjs'));
+      const hasWorkbenchPrevious = Boolean(wb && progress.workbench?.previous !== null && pubSupported);
       let knownSessionIds = [];
       let selectedAt = null;
+      if (activeOp) {
+        const prevControlMap = {};
+        for (const dir of roots) {
+          try { prevControlMap[dir] = readJson(path.join(dir, 'control.json')); } catch { /* ignore */ }
+        }
+        let stagedAdapter = null;
+        try { stagedAdapter = stageAdapterCopy(wb.root, activeOp.id, installerRoot); } catch { /* partial mock tree */ }
+        activeOp = updateOperation(wb.root, activeOp.id, op => {
+          op.locksTaken = true;
+          op.holdU3 = true;
+          op.phase = resumedIncompleteRollback || op.rollbackIntent ? 'rollback' : 'locks';
+          if (!Object.keys(op.previousControl ?? {}).length) op.previousControl = prevControlMap;
+          if (stagedAdapter) {
+            op.adapterPackRoot = stagedAdapter.adapterPackRoot;
+            op.adapterFiles = stagedAdapter.adapterFiles;
+          }
+        });
+        progress.operationId = activeOp.id;
+        if (resumedIncompleteRollback || activeOp.rollbackIntent) {
+          progress.phase = 'rollback';
+          if (activeOp.rollbackIntent?.reason) progress.reason = activeOp.rollbackIntent.reason;
+          persist();
+        }
+      }
       const cleanupNewU3Settings = (onlyPlace = null) => {
         if (!Array.isArray(progress.workbench?.u3Settings)) return;
         const remaining = [];
@@ -1122,10 +1290,49 @@ async function installMultiPlace(input, overrides = {}) {
         else delete progress.workbench.u3Settings;
         persist();
       };
-      if (pubSupported && !resumingRollback) {
+      if (pubSupported && !resumingRollback && !resumedIncompleteRollback) {
         verifyJq(options.jqBin ?? JQ_DEFAULT_BIN);
         checkRegistryBeforeSelection(wb.root, options.home);
-        knownSessionIds = discoverKnownSessionIds({ profiles: wb.profiles, monoRoot: wb.root });
+        u5Selection = selectTransitioningSessions({
+          home: options.home,
+          monoRoot: wb.root,
+          root: wb.root,
+          mode: 'work',
+          profiles: wb.profiles,
+          checkAlive: options.checkLiveClaudeAlive ?? true,
+          isPidAlive: options.isPidAlive,
+          readClock: options.readClock,
+        });
+        // U5 re-check under locks (T4 item 3): if any selected chat (including one that acquired
+        // an orchestrator role during U5 wait!) is currently busy, release locks/holdU3 and return
+        // to U5 waiting before touching pause or files!
+        if (activeOp && u5Selection.sessions.length > 0) {
+          const busyNow = u5Selection.sessions.filter(s => {
+            const hasPrior = Object.hasOwn(lastSubagentStats, s.claudeId);
+            const chk = inspectSessionTurnBoundary({
+              configDir: s.configDir,
+              claudeId: s.claudeId,
+              journalFile: s.journalFile ?? null,
+              checkAlive: options.checkLiveClaudeAlive ?? true,
+              isPidAlive: options.isPidAlive,
+              pidOverride: s.pid ?? null,
+              previousSubagentStats: hasPrior ? lastSubagentStats[s.claudeId] : null,
+            });
+            return chk.holding;
+          });
+          if (busyNow.length > 0) {
+            activeOp = updateOperation(wb.root, activeOp.id, op => {
+              op.locksTaken = false;
+              op.holdU3 = false;
+              op.phase = 'waiting';
+            });
+            return { __u5RetryWait: true, sessions: u5Selection.sessions, busy: busyNow };
+          }
+        }
+        knownSessionIds = [...new Set([
+          ...discoverKnownSessionIds({ profiles: wb.profiles, monoRoot: wb.root }),
+          ...u5Selection.sessionIds,
+        ])].sort();
         const unsupportedClaude = checkLiveClaudeVersions(wb.profiles, {
           knownSessionIds: new Set(knownSessionIds),
           checkAlive: options.checkLiveClaudeAlive ?? true,
@@ -1134,7 +1341,21 @@ async function installMultiPlace(input, overrides = {}) {
           const desc = unsupportedClaude.map(u => `${u.profile}/${u.claudeId ?? 'pid:' + u.pid} (${u.reason})`).join('; ');
           throw new Error('Workbench: неподдерживаемая версия процесса Claude: ' + desc);
         }
-        selectedAt = new Date().toISOString();
+        selectedAt = u5Selection.selectedAt;
+        if (activeOp) {
+          activeOp = updateOperation(wb.root, activeOp.id, op => {
+            op.selected = {
+              selectedAt: u5Selection.selectedAt,
+              selectedAtMs: u5Selection.selectedAtMs,
+              selectedClock: u5Selection.selectedClock,
+              sessions: u5Selection.sessions.map(s => ({ claudeId: s.claudeId, profile: s.profile })),
+              sessionIds: u5Selection.sessionIds,
+              testIds: u5Selection.testIds,
+              mode: 'work',
+              root: wb.root,
+            };
+          });
+        }
         const { script: boundaryScript } = installBoundaryScript(wb.root, path.dirname(fileURLToPath(import.meta.url)));
         if (!Array.isArray(progress.workbench.u3Settings)) {
           const u3Settings = [];
@@ -1290,7 +1511,7 @@ async function installMultiPlace(input, overrides = {}) {
               progress.workbench.restoredPins[place.place] = true;
               persist();
             }
-            if (rollback && place.kind === 'claude') cleanupNewU3Settings(place.place);
+            if (rollback && place.kind === 'claude' && !hasWorkbenchPrevious) cleanupNewU3Settings(place.place);
           } catch (error) { if (!rollback || error.waiting) throw error; errors.push(`${place.place}: ${error.message}`); }
         }
         result.places = plan.map(({ place, desired, inspected }) => desired ? observe(place, desired) : inspected);
@@ -1337,11 +1558,43 @@ async function installMultiPlace(input, overrides = {}) {
               }
               // Synchronous replacements hold Deploy's QA and settings locks
               // until the final place has been verified.
+              if (activeOp) {
+                activeOp = updateOperation(wb.root, activeOp.id, op => {
+                  op.startedReplacement = true;
+                  op.phase = 'replace';
+                });
+              }
               reconcile(false);
               if (wb) verifyWorkbench = publishWorkbench(wb, progress.workbench, persist, result.places, expected, {
                 knownOrchestrators: knownSessionIds,
                 selectedAt,
               });
+              if (activeOp) {
+                activeOp = updateOperation(wb.root, activeOp.id, op => {
+                  op.phase = 'pointer';
+                  op.publicationNumber = progress.workbench.publicationNumber ?? op.publicationNumber;
+                  op.packRoots = progress.workbench.target?.packRoots ?? op.packRoots;
+                  if (progress.workbench.pub0Reserve) op.pub0Reserve = progress.workbench.pub0Reserve;
+                });
+              }
+              // U11 post-switch selection verification: mismatch triggers automatic rollback.
+              if (pubSupported && u5Selection) {
+                const postPub = readPublication(wb.root, { home: options.home, mode: 'work', allowLegacyPub0: true });
+                const postCheck = verifyPostSwitchSelection({
+                  home: options.home,
+                  monoRoot: wb.root,
+                  root: wb.root,
+                  mode: 'work',
+                  profiles: wb.profiles,
+                  selection: u5Selection,
+                  publication: postPub,
+                  checkAlive: options.checkLiveClaudeAlive ?? true,
+                  isPidAlive: options.isPidAlive,
+                });
+                if (!postCheck.ok) {
+                  throw new Error(postCheck.reason);
+                }
+              }
             }, inspections, current);
             if (expected.tree.has('scripts/qa-publication.mjs')) {
               const recorded = recordLegacyQaPublications(watcherConfigs.map(entry =>
@@ -1356,17 +1609,67 @@ async function installMultiPlace(input, overrides = {}) {
             if (!admitted || admissionRefused) {
               admissionRefused = true;
               cleanupNewU3Settings();
+              if (activeOp) {
+                try { closeOperation(wb.root, activeOp.id, { outcome: 'not-installed', exitKind: 'stopped', reason: error.message, removeActiveFile: true }); }
+                catch { /* best effort on pre-admission refusal */ }
+              }
               throw error;
             }
             if (error.waiting) throw error;
+            // Record rollback intent in operation.json FIRST (sets holdU3=true & locks N+1),
+            // THEN write phase='rollback' to <tag>.progress.json.
+            if (activeOp) {
+              const priorPub = (() => {
+                try { return readPublication(wb.root, { home: options.home, mode: 'work', allowLegacyPub0: true }); }
+                catch { return null; }
+              })();
+              const priorObj = progress.workbench?.previous ? JSON.parse(progress.workbench.previous) : null;
+              const nextRollbackPubNum = activeOp.rollbackIntent?.publicationNumber
+                ?? (Math.max(priorPub?.number ?? 0, progress.workbench?.publicationNumber ?? 0) + 1);
+              activeOp = recordRollbackIntent(wb.root, activeOp.id, {
+                reason: error.message,
+                publicationNumber: nextRollbackPubNum,
+                attempt: (activeOp.rollbackIntent?.attempt ?? 0) + 1,
+                priorVersion: priorObj?.version ?? null,
+                priorPackRoots: priorObj?.packRoots ?? null,
+              });
+            }
             progress.phase = 'rollback'; progress.reason = error.message; persist();
           }
         }
         if (progress.phase === 'rollback') {
+          if (activeOp && u5Selection?.sessions?.length) {
+            // U5 reverse order: holdU3 is already active; wait only for already in-flight calls.
+            await waitForOperationBoundary({
+              root: wb.root,
+              opId: activeOp.id,
+              sessions: u5Selection.sessions,
+              readClock: options.readClock,
+              pollIntervalMs: options.u5PollIntervalMs ?? 50,
+              maxPolls: options.u5RollbackMaxPolls ?? 100,
+              isPidAlive: options.isPidAlive,
+              checkAlive: options.checkLiveClaudeAlive ?? true,
+            });
+          }
           if (wb) withInstallerSettings(options, installLock, () => {
-            restoreWorkbench(wb, progress.workbench);
-            reconcile(true);
-            cleanupNewU3Settings();
+            if (hasWorkbenchPrevious) {
+              // T4 U6 rollback order: restore & fresh-verify all places FIRST,
+              // then switch ready.json LAST and publish rollback publication N+1!
+              reconcile(true);
+              const priorObj = progress.workbench?.previous ? JSON.parse(progress.workbench.previous) : null;
+              const priorSha = priorObj?.version ? (() => { try { return target('v' + priorObj.version).sha; } catch { return null; } })() : null;
+              restoreWorkbench(wb, progress.workbench, {
+                publishRollbackPub: true,
+                forcedNumber: activeOp?.rollbackIntent?.publicationNumber ?? null,
+                knownOrchestrators: knownSessionIds,
+                rollbackOf: progress.workbench.publicationNumber ?? null,
+                packSha256: priorSha,
+              });
+            } else {
+              restoreWorkbench(wb, progress.workbench);
+              reconcile(true);
+              cleanupNewU3Settings();
+            }
           });
           else reconcile(true);
           await installedWatchers(true);
@@ -1379,8 +1682,24 @@ async function installMultiPlace(input, overrides = {}) {
               verifyRestoredWorkbench(wb, progress.workbench, result.places, target, progressFile);
             });
           } catch (error) {
+            const priorReadyObj = progress.workbench?.previous ? JSON.parse(progress.workbench.previous) : null;
+            const canRollbackToMatchingPrior = Boolean(
+              hasWorkbenchPrevious &&
+              priorReadyObj &&
+              priorReadyObj.version !== expected.version &&
+              recovery.every(place => place.previous?.version === priorReadyObj.version),
+            );
+            if (canRollbackToMatchingPrior && activeOp) {
+              const incReason = `${progress.reason ? progress.reason + '. ' : ''}возврат не завершён: ${error.message}`;
+              activeOp = updateOperation(wb.root, activeOp.id, op => {
+                op.outcome = 'rollback-incomplete';
+                op.exitKind = 'stopped';
+                op.reason = incReason;
+              });
+              throw new Error(incReason);
+            }
             // The pre-install state itself was incomplete (e.g. Plugin
-            // Updates). Keep launches blocked and allow a full repair.
+            // Updates or same-tag repair). Keep launches blocked and allow a full repair.
             const reason = progress.reason;
             progress.phase = 'install';
             delete progress.reason;
@@ -1402,6 +1721,11 @@ async function installMultiPlace(input, overrides = {}) {
             progress.workbench.repairReset = true;
             progress.workbench.created = [];
             persist();
+            if (activeOp) {
+              try {
+                closeOperation(wb.root, activeOp.id, { outcome: 'not-installed', exitKind: 'stopped', reason: error.message, removeActiveFile: true });
+              } catch { /* best effort */ }
+            }
             throw new Error(reason + '. Workbench: ' + error.message + '. Повторите полную установку.');
           }
         }
@@ -1418,10 +1742,24 @@ async function installMultiPlace(input, overrides = {}) {
         }
         delete progress.startedPlaces;
         delete progress.startedAt;
-        Object.assign(progress, { outcome: result.outcome, places: result.places, wave: Boolean(options.wave) });
-        persist();
+        // Finalization order («Вход при коде 0.75.1»):
+        // 1) record outcome in operation.json (keeping progress.outcome empty until after readyAt)
+        // 2) release pause & read back control.json
+        // 3) write readyAt & clear holdU3/locksTaken (and finalize publication U4 bundles)
+        // 4) write progress.outcome to <tag>.progress.json and read back.
+        if (activeOp) {
+          activeOp = updateOperation(wb.root, activeOp.id, op => {
+            op.outcome = result.outcome;
+            op.phase = 'ready';
+          });
+        }
         atomicJson(control, saved); paused = false; progress.pauseActive = false; persist();
-        if (result.outcome === 'installed' && pubSupported) {
+        if (canonical(readJson(control)) !== canonical(saved)) {
+          throw new Error('не подтверждено снятие паузы control.json');
+        }
+        const shouldFinalizePub = pubSupported && (result.outcome === 'installed' || (result.outcome === 'rolled-back' && hasWorkbenchPrevious));
+        let readyAtIso = new Date().toISOString();
+        if (shouldFinalizePub) {
           const finalized = finalizeWorkbenchPublication({
             root: wb.root,
             home: options.home,
@@ -1429,6 +1767,32 @@ async function installMultiPlace(input, overrides = {}) {
             sessionIds: knownSessionIds,
           });
           result.publication = finalized.publication;
+          readyAtIso = finalized.publication.readyAt;
+        }
+        if (activeOp) {
+          const readyClk = readMonotonicClock({ readClock: options.readClock });
+          activeOp = updateOperation(wb.root, activeOp.id, op => {
+            op.readyAt = readyAtIso;
+            op.readyClock = readyClk.ok ? readyClk.reading : null;
+            if (result.publication?.number !== undefined) op.publicationNumber = result.publication.number;
+            op.holdU3 = false;
+            op.locksTaken = false;
+            op.phase = 'collecting';
+            op.exitKind = 'handedOver';
+          });
+        }
+        Object.assign(progress, { outcome: result.outcome, places: result.places, wave: Boolean(options.wave) });
+        persist();
+        if (activeOp) {
+          const hasPendingSessions = Boolean(u5Selection?.sessions?.length) || Boolean(options.keepOpenForCollection);
+          if (!hasPendingSessions) {
+            closeOperation(wb.root, activeOp.id, {
+              outcome: result.outcome,
+              exitKind: 'handedOver',
+              collected: true,
+              removeActiveFile: true,
+            });
+          }
         }
         completed = true;
         return result;
@@ -1451,8 +1815,28 @@ async function installMultiPlace(input, overrides = {}) {
         if (paused || progress.pauseActive) {
           atomicJson(control, saved); paused = false; progress.pauseActive = false; persist();
         }
+        if (!completed && activeOp) {
+          settleOpenOp('stopped');
+        }
       }
-    }), { reclaim: true });
+      }), { reclaim: true });
+      if (lockOutcome?.__u5RetryWait) {
+        if (u5Round >= maxU5WaitRounds) {
+          settleOpenOp('waiting', 'ожидание границы операции U5');
+          return {
+            ...result,
+            code: 2,
+            outcome: 'waiting',
+            operationId: activeOp?.id ?? null,
+            holders: lockOutcome.busy.map(s => ({ claudeId: s.claudeId, profile: s.profile, pid: s.pid, reason: 'чат занят на перепроверке под замками' })),
+            reason: 'ожидание границы операции U5',
+          };
+        }
+        u5PendingTargets = lockOutcome.sessions;
+        continue;
+      }
+      return lockOutcome;
+    }
   } catch (error) {
     let restoreError;
     if (paused && saved) {
@@ -1467,6 +1851,7 @@ async function installMultiPlace(input, overrides = {}) {
         verified: previous.verified && observed.verified && previous.expected === observed.actual } : observed;
     });
     if (error.waiting) result.holders.push({ product: null, issue: null, ...(error.pid ? { pid: error.pid } : {}), state: 'unknown', reason: error.message });
+    if (typeof settleOpenOp === 'function') settleOpenOp(error.waiting ? 'waiting' : 'stopped', error.message);
     return { ...result, code: error.waiting ? 2 : 1, outcome: error.waiting ? 'waiting' : 'stopped', reason: error.message, ...(restoreError ? { restoreError } : {}) };
   } finally {
     releaseRepo?.cleanup();
@@ -2077,6 +2462,63 @@ export async function installPack(input, overrides = {}) {
   return outcomeResult;
 }
 
+export function startDetachedInstall(argv, { root, tag = null, version = null, sha = null, profiles = [], env = process.env, scriptPath = fileURLToPath(import.meta.url), readClock = null } = {}) {
+  const realRoot = resolvedLocation(path.resolve(root));
+  const bootSample = readMonotonicClock({ readClock });
+  const bootUuid = bootSample.ok ? bootSample.reading.bootUuid : null;
+  let opened;
+  try {
+    opened = createOperation(realRoot, {
+      tag,
+      version,
+      sha,
+      mode: 'work',
+      profiles,
+      bootUuid,
+      installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: process.pid },
+      currentBootUuid: bootUuid,
+    });
+  } catch (error) {
+    if (error.code === 'EOPOPEN') {
+      return { code: 1, started: false, outcome: 'stopped', openOperationId: error.operationId, reason: error.message };
+    }
+    throw error;
+  }
+  const op = opened.operation;
+  const childArgs = [
+    scriptPath,
+    ...argv.filter(arg => arg !== '--detach'),
+    '--operation-id',
+    op.id,
+  ];
+  const child = spawn(process.execPath, childArgs, {
+    detached: true,
+    env: { ...env, MONO_PACK_INSTALL_PARENT: String(process.pid) },
+    stdio: 'ignore',
+  });
+  child.on('error', () => {});
+  const childPid = child.pid;
+  child.unref();
+  if (Number.isSafeInteger(childPid) && childPid > 0) {
+    try {
+      const cur = readOperation(realRoot);
+      if (cur?.id === op.id && cur.open) {
+        updateOperation(realRoot, op.id, draft => {
+          draft.installer = { pid: childPid, procStart: processStart(childPid), processGroup: childPid };
+        });
+      }
+    } catch { /* child already settled and archived */ }
+  }
+  return {
+    code: 0,
+    started: true,
+    outcome: 'started',
+    operationId: op.id,
+    resumedIncompleteRollback: opened.resumedIncompleteRollback,
+    pid: childPid,
+  };
+}
+
 // Lock recovery must not mistake the still-running caller's process group for
 // installer descendants. The public CLI always waits on its own isolated group.
 async function isolated(argv) {
@@ -2097,24 +2539,24 @@ async function isolated(argv) {
         const result = JSON.parse(output);
         if (signal || code !== result.code) throw new Error('incomplete installer result');
         resolve(result);
-      } catch { resolve({ code: 1, outcome: 'stopped', reason: `installer interrupted (${signal ?? code}); rerun to recover its recorded pause`, places: [], holders: [], restart: [], localCopies: [] }); }
+      } catch { resolve({ code: 1, outcome: 'stopped', reason: `installer interrupted (${signal ?? code}); open operation remains recorded for recovery by the agent or next Deploy`, places: [], holders: [], restart: [], localCopies: [] }); }
     });
   });
 }
 
-if (isMain(import.meta.url) && !process.argv.includes('--help') && Number(process.env.MONO_PACK_INSTALL_PARENT) !== process.ppid) {
+if (isMain(import.meta.url) && !process.argv.includes('--help') && !process.argv.includes('--detach') && !process.argv.includes('--operation-status') && !process.argv.includes('--operation-id') && Number(process.env.MONO_PACK_INSTALL_PARENT) !== process.ppid) {
   const result = await isolated(process.argv.slice(2)); console.log(JSON.stringify(result)); process.exitCode = result.code;
 } else if (isMain(import.meta.url)) {
   const args = process.argv.slice(2), options = { profiles: [], removePlaces: [], watcherConfigs: {} };
   try {
-    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--config FILE] [--issue KEY] [--ship-certificate FILE] [--check-admission] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
+    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--config FILE] [--issue KEY] [--ship-certificate FILE] [--check-admission] [--detach] [--operation-id ID] [--operation-status ID] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
     else {
       for (let i = 0; i < args.length; i++) {
         const flag = args[i];
-        if (flag === '--breaking' || flag === '--wave' || flag === '--check-admission' || flag === '--antigravity' || flag === '--antigravity-only') {
+        if (flag === '--breaking' || flag === '--wave' || flag === '--check-admission' || flag === '--antigravity' || flag === '--antigravity-only' || flag === '--detach') {
           options[flag === '--check-admission' ? 'checkAdmission' : flag === '--antigravity-only' ? 'antigravityOnly' : flag.slice(2)] = true; continue;
         }
-        if (!['--root', '--repo', '--source', '--tag', '--config', '--issue', '--ship-certificate', '--profile', '--remove-place', '--products-root', '--watcher-config'].includes(flag) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error(`invalid argument ${flag}`);
+        if (!['--root', '--repo', '--source', '--tag', '--config', '--issue', '--ship-certificate', '--operation-id', '--operation-status', '--profile', '--remove-place', '--products-root', '--watcher-config'].includes(flag) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error(`invalid argument ${flag}`);
         const value = args[++i];
         if (flag === '--profile') options.profiles.push(value);
         else if (flag === '--remove-place') options.removePlaces.push(value);
@@ -2123,9 +2565,48 @@ if (isMain(import.meta.url) && !process.argv.includes('--help') && Number(proces
           if (separator < 0 || !path.isAbsolute(root) || !path.isAbsolute(config)) throw new Error('--watcher-config requires absolute ROOT=FILE');
           options.watcherConfigs[path.resolve(root)] = config;
         }
-        else options[{ '--products-root': 'productsRoot', '--ship-certificate': 'shipCertificate' }[flag] ?? flag.slice(2)] = value;
+        else options[{ '--products-root': 'productsRoot', '--ship-certificate': 'shipCertificate', '--operation-id': 'operationId', '--operation-status': 'operationStatus' }[flag] ?? flag.slice(2)] = value;
       }
-      const result = options.antigravityOnly ? await installAntigravity(options) : await installPack(options); console.log(JSON.stringify(result)); process.exitCode = result.code;
+      if (options.operationStatus) {
+        const opRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());
+        const op = readOperationById(opRoot, options.operationStatus);
+        if (!op) {
+          console.log(JSON.stringify({ code: 1, found: false, outcome: 'stopped', reason: 'операция не найдена: ' + options.operationStatus }));
+          process.exitCode = 1;
+        } else {
+          console.log(JSON.stringify({
+            code: 0,
+            found: true,
+            operationId: op.id,
+            open: op.open,
+            phase: op.phase,
+            outcome: op.outcome,
+            readyAt: op.readyAt,
+            collected: op.collected,
+            holders: op.holders ?? [],
+            reason: op.reason ?? null,
+          }));
+        }
+      } else if (options.detach) {
+        const opRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());
+        const started = startDetachedInstall(args, { root: opRoot, tag: options.tag ?? null, profiles: options.profiles });
+        console.log(JSON.stringify(started));
+        process.exitCode = started.code;
+      } else {
+        const result = options.antigravityOnly ? await installAntigravity(options) : await installPack(options); console.log(JSON.stringify(result)); process.exitCode = result.code;
+      }
     }
-  } catch (error) { console.log(JSON.stringify({ code: 1, outcome: 'stopped', reason: error.message, places: [], holders: [], restart: [], localCopies: [] })); process.exitCode = 1; }
+  } catch (error) {
+    if (options.operationId) {
+      try {
+        const opRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());
+        const cur = readOperation(opRoot);
+        if (cur?.id === options.operationId && cur.open && !cur.startedReplacement && !cur.rollbackIntent) {
+          closeOperation(opRoot, options.operationId, { outcome: 'not-installed', exitKind: 'stopped', reason: error.message, removeActiveFile: true });
+        }
+      } catch { /* best effort */ }
+    }
+    console.log(JSON.stringify({ code: 1, outcome: 'stopped', reason: error.message, places: [], holders: [], restart: [], localCopies: [] }));
+    process.exitCode = 1;
+  }
 }

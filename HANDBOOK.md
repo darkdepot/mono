@@ -3020,6 +3020,23 @@ only the assigned project and the roles themselves.
 Before release and after installation, use fresh private chats on every profile
 to confirm the loaded name changed, the actual model and effort match, parent,
 Handoff and its scout read the same project and foreign helpers are refused.
+
+### Operation boundary, rollback publication N+1, and adapter recovery (U5, U6, U11)
+
+`scripts/workbench-operation.mjs` (installed alongside `workbench-boundary.mjs`
+under `<root>/hooks/`) manages the single machine operation record
+(`<root>/workbench/operation.json`, created via `linkSync`, single-writer checked),
+U5 operation-boundary waiting before locks/pause (30-minute active-time holder
+report on the U2 clock, single helper receipt acceptance by order ID, dead sessions
+never hold), U11 pre/post-switch selection (Probe 25 strict `>` boundary and entry
+ban from first lock until `readyAt`), U6 rollback as a new publication `N+1` with
+`ready.json` switched last (pub-0 atomic `RENAME_SWAP` with verified byte-copy
+fallback, Probe 41), probe-root read-only baseline rollback with U9 controlled-fault
+restoration vs probe termination, and U6 in-chat adapter recovery verifying adapter
+SHA-256 hashes and rejecting revoked rights before writes. `pack-install.mjs --detach`
+starts the isolated installer process and returns the operation ID immediately;
+`--operation-status <id>` reads recorded outcome after adoption. Verified by
+`scripts/workbench-rollback.test.mjs`.
 Record for each product and profile the old and new names from the session listing,
 the Handoff and scout models and efforts from their actual calls, the project
 UUID and the rejection. Do not copy chats. Missing proof stops the release.

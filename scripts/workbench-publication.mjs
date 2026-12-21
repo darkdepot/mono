@@ -1105,10 +1105,18 @@ export function markPublicationReady({ root, home = os.homedir(), mode = 'work',
   const pub = readPublication(realRoot, { home, mode, allowLegacyPub0: false });
   if (!pub) throw new Error('нет подготовленной записи публикации для отметки готовности');
   if (pub.mode === 'work') {
+    let activeOp = null;
+    try {
+      const opRaw = readRegularFile(operationPath(realRoot));
+      if (opRaw !== null) activeOp = JSON.parse(opRaw);
+    } catch { activeOp = null; }
     const installDir = path.join(realRoot, 'landing/install');
     if (stat(installDir)?.isDirectory()) {
       for (const name of fs.readdirSync(installDir).filter(f => f.endsWith('.progress.json'))) {
         const progress = JSON.parse(readRegularFile(path.join(installDir, name)));
+        const readyByOp = Boolean(activeOp && progress.operationId === activeOp.id &&
+          ['installed', 'rolled-back'].includes(activeOp.outcome) && !progress.pauseActive);
+        if (readyByOp) continue;
         if (!['installed', 'rolled-back'].includes(progress.outcome) || progress.pauseActive) {
           throw new Error('нельзя отметить готовность публикации при незавершённой установке или активной паузе');
         }
@@ -1833,6 +1841,43 @@ export function recordAdoption({ root, publication, profile, claudeId, journalFi
   if (!check || canonical(check) !== canonical(record)) {
     throw new Error('не удалось подтвердить запись принятия');
   }
+  // If an open operation is collecting adoptions for this exact ready publication and EVERY
+  // selected transitioning session now has a valid adoption record, close collection automatically.
+  try {
+    const opFile = operationPath(root);
+    const opRaw = readRegularFile(opFile);
+    if (opRaw !== null) {
+      const op = JSON.parse(opRaw);
+      const pubMatches = op?.open === true && op.phase === 'collecting' && !op.collected &&
+        op.readyAt === publication.readyAt &&
+        (op.publicationNumber === publication.number || op.rollbackIntent?.publicationNumber === publication.number);
+      if (pubMatches) {
+        const expected = Array.isArray(op.selected?.sessions) && op.selected.sessions.length
+          ? op.selected.sessions
+          : (op.selected?.sessionIds ?? []).map(id => ({ claudeId: id, profile }));
+        const allAdopted = expected.every(s => {
+          const prof = s.profile ?? profile;
+          return hasValidAdoption({ root, publication, profile: prof, claudeId: s.claudeId });
+        });
+        if (allAdopted) {
+          const closed = {
+            ...op,
+            open: false,
+            phase: 'closed',
+            collected: true,
+            holdU3: false,
+            locksTaken: false,
+            updatedAt: new Date().toISOString(),
+          };
+          const historyDir = path.join(root, 'workbench/operations');
+          durableDir(historyDir);
+          atomicJson(path.join(historyDir, `${closed.id}.json`), closed);
+          fs.unlinkSync(opFile);
+          syncDir(path.dirname(opFile));
+        }
+      }
+    }
+  } catch { /* collection closeout stays fail-safe if operation file is absent or external */ }
   return record;
 }
 
@@ -1915,13 +1960,13 @@ export function readSessionProcessRecord(configDir, claudeId, { pid = null, chec
     const file = path.join(dir, `${pid}.json`);
     let raw;
     try { raw = readRegularFile(file, { allowMultiLink: true }); }
-    catch (error) { return { found: true, live: checkAlive ? pidAlive(pid) : true, record: null, error: error.message, file }; }
-    if (raw === null) return { found: false, live: false, record: null, error: null, file };
+    catch (error) { return { found: true, pid, live: checkAlive ? pidAlive(pid) : true, record: null, error: error.message, file }; }
+    if (raw === null) return { found: false, pid: null, live: false, record: null, error: null, file };
     try {
       const record = JSON.parse(raw);
-      return { found: true, live: checkAlive ? pidAlive(pid) : true, record, error: null, file };
+      return { found: true, pid, live: checkAlive ? pidAlive(pid) : true, record, error: null, file };
     } catch {
-      return { found: true, live: checkAlive ? pidAlive(pid) : true, record: null, error: 'повреждена запись sessions/' + pid + '.json', file };
+      return { found: true, pid, live: checkAlive ? pidAlive(pid) : true, record: null, error: 'повреждена запись sessions/' + pid + '.json', file };
     }
   }
   const matches = [];
@@ -2224,6 +2269,7 @@ export function removeSettingsHook(settingsFile, tag, { removeEmptyFile = false,
 
 const BOUNDARY_FILES = [
   'workbench-boundary.mjs',
+  'workbench-operation.mjs',
   'workbench-publication.mjs',
   'workbench-transition-proof.mjs',
 ];

@@ -14,6 +14,7 @@ import { currentAntigravitySession, currentSession, probeRoot, processBudget, wo
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
 import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, configuredProfiles, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { atomicJson as atomicPubJson, claudeReadyDigest, classifyFreshness, classifySession, defaultTransitionRules, hasValidAdoption, isSupportedClaudeVersion, locateSessionJournal, markPublicationReady, MIN_CLAUDE_VERSION, monoStateRoot, preparePublication, prepareU4Bundle, publicationPath, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication } from './workbench-publication.mjs';
+import { checkOperationEntryBan, publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
 
 const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -60,10 +61,17 @@ function contents(file) {
 }
 
 function closedInstall(state) {
+  // U11 new entry gate: block entering orchestrator role from first lock until readyAt.
+  const opBan = checkOperationEntryBan(state);
+  requireState(!opBan.blocked, opBan.reason ?? 'установка ещё не завершена');
   const dir = path.join(state, 'landing/install');
   directory(dir);
   for (const name of fs.readdirSync(dir).filter(file => file.endsWith('.progress.json'))) {
     const progress = JSON.parse(contents(path.join(dir, name)));
+    if (opBan.operation?.readyAt && progress.operationId === opBan.operation.id &&
+        ['installed', 'rolled-back'].includes(opBan.operation.outcome) && !progress.pauseActive) {
+      continue;
+    }
     requireState(['installed', 'rolled-back'].includes(progress.outcome) && !progress.pauseActive,
       'установка ещё не завершена');
   }
@@ -745,7 +753,14 @@ export function publishWorkbench(location, journal, persist, places, expected, p
       })()
       : (alreadySwitched ? null : readPublication(location.root, { home: location.home, mode: 'work', allowLegacyPub0: true })))
     : null;
-  switchReady(location, journal.previous, nextBytes);
+  if (previousPublication?.legacyPub0 && nextBytes !== null && !alreadySwitched) {
+    // U6 pub 0 forward switch: atomic RENAME_SWAP preserves original ready.json inode & mtime as reserve.
+    const reserve = swapReadyForwardFromPub0(location.root, nextBytes);
+    journal.pub0Reserve = reserve;
+    persist();
+  } else {
+    switchReady(location, journal.previous, nextBytes);
+  }
   if (!ready && stat(pubFile)) {
     fs.unlinkSync(pubFile);
     syncDir(path.dirname(pubFile));
@@ -795,11 +810,44 @@ export function finalizeWorkbenchPublication({
   return { publication: pub, u4Bundles: bundles };
 }
 
-export function restoreWorkbench(location, journal) {
+export function restoreWorkbench(location, journal, rollbackOptions = {}) {
   const rows = creations(location, journal);
-  switchReady(location, text(journal.target), journal.previous);
   const pubFile = publicationPath(location.root);
-  if (Object.hasOwn(journal, 'previousPublicationRaw')) {
+  const returningToPub0 = Boolean(journal.pub0Reserve && journal.previous !== null && journal.previousPublicationRaw === null);
+  if (returningToPub0) {
+    const restored = restorePub0Pointer(location.root, journal.pub0Reserve);
+    journal.pub0Restore = restored;
+    requireState(restored.ok, restored.reason ?? 'возврат не завершён');
+  } else {
+    switchReady(location, text(journal.target), journal.previous);
+  }
+  const priorReadyObj = journal.previous ? JSON.parse(journal.previous) : null;
+  if (rollbackOptions.publishRollbackPub && priorReadyObj) {
+    // U6: Rollback is a NEW publication N+1 carrying forward testIds & invalidating prior adoptions.
+    const currentPub = (() => {
+      try { return readPublication(location.root, { home: location.home, mode: 'work', allowLegacyPub0: true }); }
+      catch {
+        if (journal.previousPublicationRaw) {
+          try { return JSON.parse(journal.previousPublicationRaw); } catch { return null; }
+        }
+        return null;
+      }
+    })();
+    const rb = publishRollbackPublication({
+      root: location.root,
+      home: location.home,
+      mode: 'work',
+      ready: priorReadyObj,
+      readyBytes: journal.previous,
+      packSha256: rollbackOptions.packSha256 ?? null,
+      monoRoot: location.root,
+      previousPublication: currentPub,
+      forcedNumber: rollbackOptions.forcedNumber ?? null,
+      knownOrchestrators: rollbackOptions.knownOrchestrators ?? [],
+      rollbackOf: rollbackOptions.rollbackOf ?? currentPub?.number ?? null,
+    });
+    journal.rollbackPublicationNumber = rb.publication.number;
+  } else if (Object.hasOwn(journal, 'previousPublicationRaw')) {
     if (journal.previousPublicationRaw === null) {
       if (stat(pubFile)) {
         fs.unlinkSync(pubFile);
@@ -818,7 +866,7 @@ export function restoreWorkbench(location, journal) {
   } finally {
     for (const dir of dirs) syncDir(dir);
   }
-  journal.active = JSON.parse(journal.previous);
+  journal.active = priorReadyObj;
 }
 
 export function retireWorkbenchPlaces(location, journal, isRemoved, persist) {
@@ -1160,7 +1208,16 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
         throw new Error('требуется принятие публикации ' + pub.number + ' корня проб');
       }
     }
-    checkBundles({ home, root }, pointer, selectProduct(pointer, cwd), cwd);
+    const targetPack = pointer.packRoots?.[selected];
+    requireState(Boolean(targetPack) && targetPack === pub.packRoots?.[selected], 'не найден проверенный пакет профиля ' + selected);
+    requireState(Boolean(stat(targetPack)?.isDirectory()), 'отсутствует папка пакета ' + targetPack);
+    const currentPack = fs.realpathSync(path.resolve(import.meta.dirname, '..'));
+    const crossVersion = fs.realpathSync(path.resolve(targetPack)) !== currentPack;
+    if (crossVersion) {
+      requireState(Boolean(options.allowVersionSelection) && !process.env.MONO_WB_NO_REEXEC,
+        'проверка запущена из другой версии плагина');
+    }
+    checkBundles({ home, root }, pointer, selectProduct(pointer, cwd), cwd, { allowTargetPackRoles: crossVersion });
     return pointer.packRoots[selected];
   }
   const saved = expected ? undefined : contents(file);
@@ -1217,16 +1274,44 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
   return ready.packRoots[selected];
 }
 
-function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = binding.productRoot) {
+function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = binding.productRoot, { allowTargetPackRoles = false } = {}) {
   const bundles = {}, snapshots = new Map();
   const profiles = readyProfiles(ready, home);
   const allowedOwners = profiles.map(p => p.dir);
+  const currentPack = fs.realpathSync(path.resolve(import.meta.dirname, '..'));
   for (const { name: profile, dir } of profiles) {
     const connectors = ready.connectors?.[profile];
     requireState(connectors, 'нет подключений профиля ' + profile);
     const revokedRights = ready.mode === 'probe' ? (ready.revokedRights ?? []) : [];
-    const bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: ready.mode,
-      hookRoot: path.join(root, 'hooks'), connectors, revokedRights });
+    const targetPack = ready.packRoots?.[profile];
+    let bundle = null;
+    if (allowTargetPackRoles && targetPack) {
+      requireState(Boolean(stat(targetPack)?.isDirectory()), 'отсутствует папка пакета ' + targetPack);
+      const realTarget = fs.realpathSync(path.resolve(targetPack));
+      if (realTarget !== currentPack) {
+        const rolesScript = path.join(realTarget, 'scripts/workbench-roles.mjs');
+        requireState(Boolean(stat(rolesScript)?.isFile()), 'отсутствует сборщик ролей в ' + realTarget);
+        const args = [
+          rolesScript,
+          '--product', binding.productRoot,
+          '--profile', profile,
+          '--mode', ready.mode,
+          '--hooks', path.join(root, 'hooks'),
+          '--binding', JSON.stringify(binding),
+          '--connectors', JSON.stringify(connectors),
+        ];
+        if (revokedRights.length) args.push('--revoked-rights', JSON.stringify(revokedRights));
+        bundle = JSON.parse(execFileSync(process.execPath, args, {
+          encoding: 'utf8',
+          timeout: 30_000,
+          maxBuffer: 4 * 1024 * 1024,
+        }));
+      }
+    }
+    if (!bundle) {
+      bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: ready.mode,
+        hookRoot: path.join(root, 'hooks'), connectors, revokedRights });
+    }
     requireState(bundle.version === ready.version && bundle.fingerprint === ids[profile],
       'устаревшая сборка ' + binding.product + ' ' + profile);
     verifyWorkbenchBundle({ bundle, configDir: dir, cwd, agents: agentsDir(dir, { home, allowedOwners }), home, allowedOwners }, snapshots);
