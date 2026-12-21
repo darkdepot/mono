@@ -4683,7 +4683,18 @@ test('MONO-816 given-version QA isolates the helper from current Linear issue de
     f.sync();
     ok(command('publication-claude-end', '--token', turn1.token));
 
+    // A failed retry during a transient parent Linear outage overwrites claude-verification with verdict:'refused'.
+    // Once Linear recovers and parent re-reads the issue, publication-claude-begin must recover instead of wedging.
+    f.parent.push(use('outage-read', linear + 'get_issue', { id: task.id }), { ...answer('outage-read', {}), is_error: true });
+    f.sync();
+    refused(check('publication-claude-begin'), /отказ|Linear|чтени/, 1);
+    const verifyFile = path.join(qa.dir, `claude-verification-${started.id}.json`);
+    assert.equal(JSON.parse(fs.readFileSync(verifyFile, 'utf8')).verdict, 'refused');
+    f.parent.push(use('recovered-read', linear + 'get_issue', { id: task.id }), answer('recovered-read', currentIssue));
+    f.sync();
+
     const turn = ok(check('publication-claude-begin'));
+    assert.equal(JSON.parse(fs.readFileSync(verifyFile, 'utf8')).verdict, 'matched');
     send('publication-' + turn.turn, turn.prompt);
     f.action(use('pub-key', linear + 'get_issue', { id: task.id }), { ...currentIssue, attachments: [] });
     f.action(use('pub-uuid', linear + 'get_issue', { id: issue }), { ...currentIssue, attachments: [] });

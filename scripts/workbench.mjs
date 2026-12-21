@@ -645,7 +645,7 @@ function linked(ctx, entry, expected, complete = false) {
   return { target: assigned, call, parent: caller.log, observations };
 }
 
-function checkQa(ctx, entry, call, current, expectedLaunch, publication) {
+function checkQa(ctx, entry, call, current, expectedLaunch, publication, reconcile) {
   const [marker, binding] = call.input.prompt.split(/\r?\n/u);
   const id = /^mono-qa launch: ([\da-f-]+)$/.exec(marker)?.[1];
   const [, scope, head] = /^mono-qa scope: (task|project) ([a-f\d]{40})$/.exec(binding) ?? [];
@@ -672,7 +672,7 @@ function checkQa(ctx, entry, call, current, expectedLaunch, publication) {
   }
   let linearFromTurn = 0;
   if (launch.mode === 'given-version') {
-    const start = verifiedQaPublicationStart(identity, launch, entry.agent, instructions, matches, Boolean(current));
+    const start = verifiedQaPublicationStart(identity, launch, entry.agent, instructions, matches, { live: Boolean(current), reconcile: Boolean(reconcile) });
     linearFromTurn = start < Infinity &&
       !messages.slice(start).some(m => m.split(/\r?\n/u).some(line => line.startsWith('mono-qa check: ')))
       ? start : Infinity;
@@ -695,7 +695,7 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   const linearScout = id.endsWith('-linear-scout');
   const verified = linearScout ? null : proof(ctx, entry);
   const events = current ? [...current.prior, current.call] : log.events;
-  const qa = id === 'qa' && ctx.bundle.mode === 'work' && checkQa(ctx, entry, call, current, launch, publication);
+  const qa = id === 'qa' && ctx.bundle.mode === 'work' && checkQa(ctx, entry, call, current, launch, publication, reconcile);
   replay(events, { id, role, bundle: ctx.bundle, target, ...observations, complete: !current, reconcile, ...qa });
   const evidence = verified ?? proof(ctx, entry);
   if (ctx.bundle.mode === 'probe') {

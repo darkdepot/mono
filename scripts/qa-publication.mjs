@@ -240,7 +240,7 @@ function turnPrompt(launch, dir, turn) {
   return qaPublicationPrompt({ launch, bodyFile });
 }
 
-export function verifiedQaPublicationStart(identity, launch, agentId, instructions, matches, live) {
+export function verifiedQaPublicationStart(identity, launch, agentId, instructions, matches, { live = false, reconcile = false } = {}) {
   try {
     const paths = files(identity.root, launch.issue, launch.head, launch.scope);
     const turn = readOptional(publicationTurnFile(identity));
@@ -248,9 +248,17 @@ export function verifiedQaPublicationStart(identity, launch, agentId, instructio
         !Number.isSafeInteger(turn.turn) || turn.turn <= 0) return Infinity;
     if (live && (!text(turn.active) || !matches(turnPrompt(launch, paths.dir, turn)))) return Infinity;
     if (!fs.lstatSync(paths.report, { throwIfNoEntry: false })?.isFile()) return Infinity;
-    requireClaudeVerification(identity, launch, paths.dir, publicationDigest(fs.readFileSync(paths.report)));
+    if (live || !reconcile) {
+      requireClaudeVerification(identity, launch, paths.dir, publicationDigest(fs.readFileSync(paths.report)));
+    }
+    const expectedBody = formatQaPublication(identity);
     const prompts = [];
-    for (let k = 1; k <= turn.turn; k++) prompts.push(turnPrompt(launch, paths.dir, { turn: k }));
+    for (let k = 1; k <= turn.turn; k++) {
+      const bodyFile = path.join(paths.dir, `publish-${launch.id}-${k}`, 'body.md');
+      if (fs.lstatSync(bodyFile, { throwIfNoEntry: false })?.isFile() && readUtf8(bodyFile) === expectedBody) {
+        prompts.push(turnPrompt(launch, paths.dir, { turn: k }));
+      }
+    }
     const pubIndex = instructions.findIndex((row, idx) => idx >= 2 && prompts.some(p => matches(p, row)));
     return pubIndex >= 2 ? pubIndex : Infinity;
   } catch {
