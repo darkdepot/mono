@@ -269,7 +269,7 @@ if (isMain(import.meta.url)) {
       allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file', ...(checkedState ? ['launch-id'] : [])]);
       for (const key of ['root', 'issue', 'head', 'part', 'file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       const publish = () => publishPassFile({ root: path.resolve(args.root), issue: args.issue, head: args.head, scope: args.scope ?? 'task',
-        part: args.part, ...(checkedState && args.part === 'expected' ? { value: checkedState() }
+        part: args.part, ...(checkedState && args.part === 'expected' ? { value: checkedState(), checkExpected: checkedState }
           : { bytes: fs.readFileSync(args.file), resumeLaunch: checkedState }) });
       console.log(JSON.stringify(checkedState && args.part === 'expected' && args.scope === 'project'
         ? withStateMutex(args.root, publish) : publish()));
@@ -296,7 +296,9 @@ if (isMain(import.meta.url)) {
       allowedFlags(args, ['root', 'file', 'expect']);
       for (const key of ['root', 'file', 'expect']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if (!/^(0|[1-9][0-9]*)$/.test(args.expect)) throw new Error(`${usage}\n--expect must be the revision read before the refresh`);
-      try { console.log(JSON.stringify(writeHostState(path.resolve(args.root), checkedState ?? readJson(args.file), { expect: Number(args.expect) }))); }
+      const root = path.resolve(args.root);
+      const write = () => writeHostState(root, checkedState ? checkedState() : readJson(args.file), { expect: Number(args.expect) });
+      try { console.log(JSON.stringify(checkedState ? withStateMutex(root, write) : write())); }
       catch (error) {
         if (error.code !== 'QA_STATE_STALE') throw error;
         console.log(JSON.stringify({ state: 'stale', revision: error.revision })); console.error(error.message); process.exitCode = 2;

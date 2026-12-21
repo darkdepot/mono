@@ -73,6 +73,21 @@ function uniqueDefinition(ctx, name) {
   return { role, file };
 }
 
+function readSessionTimeline(file, session, cwd, expectedStart) {
+  const rows = journal(file);
+  const started = Date.parse(rows.find(row => row.timestamp)?.timestamp);
+  need(Number.isFinite(started) && started <= Date.now() &&
+    (expectedStart === undefined || started === expectedStart), 'не подтверждено начало сессии');
+  const main = timeline(rows, session, cwd);
+  need([...main.tools].some(name => name.startsWith('mcp__linear__')), 'пропали инструменты Workbench');
+  return { started, main };
+}
+
+function refreshContext(ctx) {
+  if (ctx.client !== 'claude') return ctx;
+  return { ...ctx, main: readSessionTimeline(ctx.file, ctx.session, ctx.cwd, ctx.started).main };
+}
+
 function sessionContext(requested, probe = false, budget) {
   const cwd = fs.realpathSync('.');
   const readyFile = path.join(probe ? probeRoot : root, 'workbench/ready.json');
@@ -98,11 +113,7 @@ function sessionContext(requested, probe = false, budget) {
   const { session, configDir } = resolved;
   const file = sessionTranscript(session, cwd, { CLAUDE_CONFIG_DIR: configDir });
   need(file, 'нет журнала текущей сессии');
-  const rows = journal(file);
-  const started = Date.parse(rows.find(row => row.timestamp)?.timestamp);
-  need(Number.isFinite(started) && started <= Date.now(), 'не подтверждено начало сессии');
-  const main = timeline(rows, session, cwd);
-  need([...main.tools].some(name => name.startsWith('mcp__linear__')), 'пропали инструменты Workbench');
+  const { started, main } = readSessionTimeline(file, session, cwd);
   if (!probe) closedInstall();
   const ready = json(readyFile, started);
   const profile = sessionProfile(ready, fs.realpathSync(home), configDir);
@@ -323,8 +334,13 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
       if (command === 'launch-claude' || command === 'publish' && args.part === 'expected') {
         return expected => {
           try {
-            const value = command === 'launch-claude' ? expected : json(args.file);
-            checkExpected(ctx, args, value, command === 'launch-claude' ? JSON.parse(args.target) : undefined);
+            const fresh = refreshContext(ctx);
+            const value = command === 'launch-claude' ? expected : (expected ?? json(args.file));
+            const target = command === 'launch-claude' ? JSON.parse(args.target) : undefined;
+            if (command === 'launch-claude') {
+              parentScope(fresh, fresh.main.events, { target, read: args.read }, undefined, true);
+            }
+            checkExpected(fresh, args, value, target);
             return value;
           } catch (error) {
             throw diagnostic('QA', new Error(error.message +
@@ -350,9 +366,15 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
         return launch.id;
       }
       if (command === 'state-write') {
-        const state = json(args.file);
-        verifyState(ctx, state);
-        return state;
+        verifyState(ctx, json(args.file));
+        return () => {
+          try {
+            const fresh = refreshContext(ctx);
+            const state = json(args.file);
+            verifyState(fresh, state);
+            return state;
+          } catch (error) { throw diagnostic('QA', error, current.product); }
+        };
       }
     }
     const worker = role === 'spawn' ? args : role === 'resume' ? command : null;
