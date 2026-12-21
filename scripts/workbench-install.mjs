@@ -612,6 +612,98 @@ export function restoreWorkbench(location, journal) {
   journal.active = JSON.parse(journal.previous);
 }
 
+export function retireWorkbenchPlaces(location, journal, isRemoved, persist) {
+  const droppedPlaces = (journal.places ?? []).filter(row => isRemoved(row.place));
+  const droppedAgents = (journal.agents ?? []).filter(row => isRemoved(row.dir));
+  if (!droppedPlaces.length && !droppedAgents.length) return false;
+  requireState(!droppedPlaces.some(row => row.kind === 'codex'), 'нельзя исключить обязательный профиль или Codex');
+  const droppedDirs = new Set([...droppedPlaces.map(row => row.place), ...droppedAgents.map(row => row.dir)]);
+  const droppedNames = new Set(droppedAgents.map(row => row.name));
+  for (const dir of droppedDirs) {
+    const name = profileName(location.home, dir);
+    if (name) droppedNames.add(name);
+  }
+  if (Object.hasOwn(journal, 'target')) {
+    const oldTarget = journal.target;
+    const targets = oldTarget?.products ?? (oldTarget ? [oldTarget] : []);
+    const removals = [];
+    for (const row of journal.created ?? []) {
+      requireState(row.temp.startsWith(row.file + '.') && /^[a-f\d-]{36}\.tmp$/.test(row.temp.slice(row.file.length + 1)),
+        'неизвестный файл в записи установки');
+      let matched = null;
+      for (const targetRow of targets) {
+        for (const [profile, id] of Object.entries(targetRow?.profiles ?? {})) {
+          if (!/^[a-f\d]{64}$/.test(id)) continue;
+          if (row.file === path.join(location.root, 'hooks', id, 'stage-helper-hook.mjs')) {
+            matched = { kind: 'hook', profile };
+            break;
+          }
+          const prefix = rolePrefix(targetRow.binding?.product ?? 'mono', id);
+          const base = path.basename(row.file);
+          if (base.startsWith(prefix) && /^[a-z-]+\.md$/.test(base.slice(prefix.length))) {
+            matched = { kind: 'role', profile };
+            break;
+          }
+        }
+        if (matched) break;
+      }
+      requireState(Boolean(matched), 'неизвестный файл в записи установки');
+      if (matched.kind === 'hook') {
+        removals.push(row);
+      } else {
+        const savedRow = (journal.agents ?? []).find(a => a?.name === matched.profile);
+        const expectedDir = savedRow?.agents ?? path.join(profileDir(location.home, matched.profile), 'agents');
+        if (droppedNames.has(matched.profile) && !stat(path.dirname(row.file))) {
+          requireState(
+            path.dirname(row.file) === expectedDir &&
+            path.basename(expectedDir) === 'agents' &&
+            path.join(path.dirname(expectedDir), 'agents') === expectedDir &&
+            droppedDirs.has(path.dirname(expectedDir)) &&
+            Boolean(profileName(location.home, path.dirname(expectedDir))),
+            'неизвестный файл в записи установки',
+          );
+        } else {
+          const agents = savedAgents(location, journal, matched.profile);
+          requireState(Boolean(agents) && path.dirname(row.file) === agents, 'неизвестный файл в записи установки');
+          removals.push(row);
+        }
+      }
+    }
+    const currentReady = contents(location.file);
+    requireState(currentReady === journal.previous || currentReady === text(oldTarget), 'изменён указатель ' + location.file);
+    if (currentReady === text(oldTarget)) {
+      switchReady(location, text(oldTarget), journal.previous);
+    }
+    for (const row of removals) {
+      removeOwned(row, row.temp);
+      removeOwned(row, row.file);
+    }
+    journal.created = [];
+    delete journal.target;
+    delete journal.release;
+  }
+  const prior = journal.previous ? JSON.parse(journal.previous) : null;
+  const priorDirs = prior ? readyProfiles(prior, location.home).map(p => p.dir) : [];
+  journal.retained ??= [];
+  for (const row of droppedPlaces) {
+    if (row.kind !== 'claude' || !priorDirs.includes(row.place)) continue;
+    if (!journal.retained.some(item => item.place === row.place)) {
+      journal.retained.push({ kind: 'claude', place: row.place, workbench: true,
+        ...(row.workbenchProject ? { workbenchProject: row.workbenchProject } : {}) });
+    }
+  }
+  journal.places = (journal.places ?? []).filter(row => !isRemoved(row.place));
+  if (Array.isArray(journal.agents)) journal.agents = journal.agents.filter(row => !isRemoved(row.dir));
+  if (journal.rollbackPins) {
+    for (const key of Object.keys(journal.rollbackPins)) {
+      if (isRemoved(key)) delete journal.rollbackPins[key];
+    }
+    if (!Object.keys(journal.rollbackPins).length) delete journal.rollbackPins;
+  }
+  persist();
+  return true;
+}
+
 // An old pointer is usable only if both caches and all definitions still
 // match it. This includes failed repairs of the very same version.
 export function verifyRestoredWorkbench(location, journal, places, target, progressFile) {
