@@ -2822,13 +2822,21 @@ Before the role is known the message starts with “Workbench.” A chain
 without a worker still uses the Desktop, terminal and unknown-origin checks.
 
 If macOS times out reading the process chain, executable, signature or
-start time, Mono can repeat the identity check once from the first parent. Each
-attempt must independently confirm the same process and registration.
-System commands share five seconds across both launch checks, excluding
-the model probe. A hook shares that budget across journal polls, within
-its eight-second deadline. Ordinary errors and changed identities stop
-the session check. A timeout names the slow utility. Check the session
-log and Linear before resuming. Mono never replays the action.
+start time under load, Mono treats the timeout as transient and repeats the
+identity check up to two times from the first parent within a 25-second process
+budget (4 s per command on pass 1, 6 s on retry 1, remaining budget on the final
+attempt; `guard` keeps an 8-second journal-wait budget outside process reads). Each attempt
+must independently confirm the same process and registration; ordinary errors
+and changed identities stop the check immediately. A confirmed
+`codesign --verify` result for an existing worker binary is reused for 60 s via
+a host-private cache (`~/.mono-agent-workflow/workbench-cache/worker-signature.json`,
+strictly owned and `0600`/`0700`, non-symlink) keyed on PID, start time,
+identifier, live `CDHash` from `codesign -dv`, and on-disk executable identity
+(`realpath`, `dev`, `ino`, `size`, `mtimeMs`, `ctimeMs`); any change or expiry
+forces a full `codesign --verify`. A host-fingerprinted `PreToolUse` load-timeout
+refusal never rolls back or poisons prior stage steps in append-only journal
+replay. A timeout names the slow utility. Check the session log and Linear
+before resuming. Mono never replays the action.
 
 Use [the parent and role commands](references/workbench.md). For isolated
 tests, the synthetic home mirrors the installer. The session only reads

@@ -8,7 +8,7 @@ import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { checkWorkbenchRole } from './workbench-roles.mjs';
-import { home, root, probeRoot, hostKind, workbenchSession, processBudget, diagnostic } from './workbench-host.mjs';
+import { home, root, probeRoot, hostKind, workbenchSession, processBudget, diagnostic, GUARD_JOURNAL_WAIT_MS, JOURNAL_TIMEOUT_REASON, PROCESS_BUDGET_MS } from './workbench-host.mjs';
 import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, qaHistory, requireTools, timeline } from './workbench-log.mjs';
 import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication, verifiedQaPublicationStart } from './qa-publication.mjs';
 import { isWrite, linearScope, uuid } from './workbench-linear.mjs';
@@ -728,8 +728,10 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
 export async function guard(name, input, pointer) {
   let ctx;
   try {
-    const deadline = performance.now() + 8000;
-    const budget = processBudget(deadline);
+    const startedAt = performance.now();
+    const totalDeadline = startedAt + PROCESS_BUDGET_MS + GUARD_JOURNAL_WAIT_MS;
+    const budget = processBudget(totalDeadline);
+    const journalLeft = () => GUARD_JOURNAL_WAIT_MS - ((performance.now() - startedAt) - Math.max(0, PROCESS_BUDGET_MS - budget.remaining));
     need(input.hook_event_name === 'PreToolUse' && validId(input.session_id) && validId(input.tool_use_id) && validId(input.agent_id),
       'нет идентификатора текущего вызова');
     for (;;) {
@@ -745,16 +747,16 @@ export async function guard(name, input, pointer) {
         need(input.cwd === ctx.cwd && (input.transcript_path === ctx.file || input.transcript_path === transcript) &&
           (!input.agent_type || input.agent_type === name), 'событие относится к другому журналу');
         inspect(ctx, input.agent_id, name, input);
-        need(performance.now() < deadline, 'истекло время проверки журнала Workbench');
+        need(journalLeft() > 0 && performance.now() < totalDeadline, JOURNAL_TIMEOUT_REASON);
         return;
       } catch (error) {
         if (!error.pending && !(error instanceof SyntaxError)) throw error;
         // Timers truncate fractional milliseconds. A final partial poll interval
         // cannot start another process read, so preserve the journal error.
         const pollMs = 80;
-        if (deadline - performance.now() < pollMs + 1) throw error;
+        if (journalLeft() < pollMs + 1) throw error;
         await delay(pollMs);
-        if (deadline - performance.now() < 1) throw error;
+        if (journalLeft() < 1) throw error;
       }
     }
   } catch (error) { throw diagnostic(name, error, ctx?.bundle.product); }

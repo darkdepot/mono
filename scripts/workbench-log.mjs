@@ -1,7 +1,7 @@
 // Native Claude evidence. Only assistant tool_use and its matching user
 // tool_result can change state. Never search in prompts or returned prose.
 import { localHistory } from './workbench-products.mjs';
-import { diagnostic, wbName } from './workbench-host.mjs';
+import { diagnostic, JOURNAL_TIMEOUT_REASON, ProcessTimeout, wbName } from './workbench-host.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { commentPages, failedResponse, isWrite, linearScope, listedResources, PERSISTED_COMMENTS_REASON, sameAsset, uuid } from './workbench-linear.mjs';
 
@@ -330,11 +330,39 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
   const hookDiagnostic = id === 'qa' && bundle?.product && role?.name
     ? diagnostic(role.name, new Error(PERSISTED_COMMENTS_REASON), bundle.product).message
     : null;
+  // Exact host-fingerprinted PreToolUse load-timeout refusals blocked the tool
+  // before execution. Excusing them in append-only replay preserves earlier
+  // stage steps without granting any new permissions or excusing real errors.
+  const loadTimeoutDiagnostics = !parent && role?.name ? new Set([
+    ...['ps', 'lsof', 'codesign'].flatMap(bin => [
+      diagnostic(role.name, new ProcessTimeout(bin)).message,
+      ...(bundle?.product ? [diagnostic(role.name, new ProcessTimeout(bin), bundle.product).message] : []),
+    ]),
+    diagnostic(role.name, new Error(JOURNAL_TIMEOUT_REASON)).message,
+    ...(bundle?.product ? [diagnostic(role.name, new Error(JOURNAL_TIMEOUT_REASON), bundle.product).message] : []),
+  ]) : null;
   const blockedCursorCall = (call, index) => {
     const entry = outcome.get(call.id);
     return !!entry && entry.event.is_error === true && entry.index > index &&
       !events.slice(index + 1, entry.index).some(e => e.type === 'instruction');
   };
+  const matchesPlainHookBlock = (call, index, candidates) => {
+    if (!candidates || !blockedCursorCall(call, index)) return false;
+    let text;
+    try { text = resultText(outcome.get(call.id).event.content); } catch { return false; }
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') return false;
+    } catch { /* plain text */ }
+    const prefixes = ['PreToolUse:' + call.name + ' hook error: ', 'PreToolUse hook error: '];
+    for (const msg of candidates) {
+      if (trimmed === msg || prefixes.some(prefix => trimmed === prefix + msg)) return true;
+    }
+    return false;
+  };
+  const blockedLoadTimeout = (call, index) => matchesPlainHookBlock(call, index, loadTimeoutDiagnostics);
   const blockedPersistedWrite = (call, index) => {
     if (!hookDiagnostic || !blockedCursorCall(call, index)) return false;
     let text;
@@ -484,16 +512,24 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       if (firstRead) need(input.query === 'select:' + linear + scope.initial(),
         'нет загрузки инструмента: нужна точная схема ' + linear + scope.initial());
       search(event, role, ready(), linked && scope.requiredRead());
+      if (blockedLoadTimeout(event, index)) {
+        skippedBlocked.add(event.id);
+        continue;
+      }
       if (!ready()) searches.set(event.id, input.query);
     } else if (name.startsWith(linear)) {
       need(!linearBlocked(), 'в режиме given-version чтение Linear запрещено до завершения проверки');
       need(event.tools.has(name), 'инструмент отсутствует в текущем подключении');
       const op = name.slice(linear.length);
+      if (bundle?.mode === 'probe') need(op === 'get_project', 'в пробе можно читать только проект');
+      if (blockedLoadTimeout(event, index) && (!isWrite(op) || (ready() && !pending.size && !uncertain.size))) {
+        skippedBlocked.add(event.id);
+        continue;
+      }
       if (firstRead && !isWrite(op)) {
         need(loaded === 'select:' + name, 'нет загрузки инструмента ' + name);
         firstRead = false;
       }
-      if (bundle?.mode === 'probe') need(op === 'get_project', 'в пробе можно читать только проект');
       if (parent && event.id && isWrite(op) && scope.unrelated(op, input)) continue;
       if (id === 'qa' && ['list_comments', 'get_issue'].includes(op)) {
         for (const [key, prior] of pending) if (recovery(prior)) {
@@ -537,8 +573,9 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       // Compare the entire command once, never parse shell syntax.
       if (id === 'qa' && name === 'Bash' && transfers.size) {
         need(put, 'повтор передачи PUT без новой подготовки');
-        if (!pending.size && !uncertain.size && blockedPersistedWrite(event, index) &&
-            input.command === put && !input.run_in_background && scope.canExcusePersistedWrite('Bash', prepared)) {
+        if (!pending.size && !uncertain.size && input.command === put && !input.run_in_background &&
+            (blockedLoadTimeout(event, index) ||
+              (blockedPersistedWrite(event, index) && scope.canExcusePersistedWrite('Bash', prepared)))) {
           skippedBlocked.add(event.id);
           continue;
         }

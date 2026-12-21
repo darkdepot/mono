@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,8 +13,20 @@ export const workerDir = path.join(home, '.linear/local-coding-worker');
 export const inside = (dir, cwd) => cwd === dir || cwd.startsWith(dir + path.sep);
 export const wbName = name => typeof name === 'string' && /^mono-[a-z0-9][a-z0-9-]*-wb-[a-f0-9]{20}-[a-z-]+$/.test(name);
 export const isAgyProcess = file => typeof file === 'string' && file.length > 0 && /^(?:agy|antigravity)(?:\.(?:js|mjs))?$/u.test(path.basename(file));
+export const PROCESS_COMMAND_TIMEOUT_MS = 4000;
+export const PROCESS_RETRY_TIMEOUT_MS = 6000;
+export const PROCESS_BUDGET_MS = 25000;
+export const GUARD_JOURNAL_WAIT_MS = 8000;
+export const MAX_PROCESS_RETRIES = 2;
+export const SIGNATURE_CACHE_TTL_MS = 60000;
+export const JOURNAL_TIMEOUT_REASON = 'истекло время проверки журнала Workbench';
 const ANTIGRAVITY_SENTINEL = Symbol('antigravity');
 const validSessionId = id => typeof id === 'string' && /^[\w-]+$/.test(id);
+const cacheRoot = path.join(home, '.mono-agent-workflow');
+const cacheDir = path.join(cacheRoot, 'workbench-cache');
+const cacheFile = path.join(cacheDir, 'worker-signature.json');
+const ownUid = typeof process.getuid === 'function' ? process.getuid() : null;
+const verifiedMemoryCache = new Map();
 
 class WorkerFailure extends Error {
   constructor(role) {
@@ -22,7 +35,7 @@ class WorkerFailure extends Error {
   }
 }
 
-class ProcessTimeout extends Error {
+export class ProcessTimeout extends Error {
   constructor(bin) {
     super('тайм-аут чтения процесса через ' + path.basename(bin) +
       '. Сверьте состояние Linear и журнал сессии, дождитесь снижения нагрузки. Не повторяйте действие вслепую.');
@@ -31,8 +44,8 @@ class ProcessTimeout extends Error {
 
 // One budget per operation. Remember observations only to reject changes:
 // every attempt must independently read the entire chain and registration.
-export function processBudget(deadline = Infinity, remaining = 5000) {
-  return { remaining, deadline, retried: false, observed: new Map() };
+export function processBudget(deadline = Infinity, remaining = PROCESS_BUDGET_MS) {
+  return { remaining, deadline, retries: 0, retried: false, observed: new Map() };
 }
 
 function observe(budget, key, value) {
@@ -45,7 +58,13 @@ function command(budget, bin, args, options) {
   const start = performance.now();
   const available = Math.floor(Math.min(budget.remaining, budget.deadline - start));
   if (available < 1) throw new ProcessTimeout(budget.lastCommand ?? bin);
-  const timeout = budget.retried ? available : Math.min(options.timeout ?? 1000, available);
+  const retries = budget.retries ?? (budget.retried ? MAX_PROCESS_RETRIES : 0);
+  const baseLimit = options.timeout ?? PROCESS_COMMAND_TIMEOUT_MS;
+  const timeout = retries >= MAX_PROCESS_RETRIES
+    ? available
+    : retries > 0
+      ? Math.min(Math.max(baseLimit, PROCESS_RETRY_TIMEOUT_MS), available)
+      : Math.min(baseLimit, available);
   budget.lastCommand = bin;
   let result;
   try {
@@ -82,7 +101,7 @@ export function executable(pid, comm, run = execFileSync) {
   let lines;
   try {
     lines = run('/usr/sbin/lsof', ['-a', '-p', String(pid), '-d', 'txt', '-Fn'],
-      { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }).split('\n');
+      { encoding: 'utf8', timeout: PROCESS_COMMAND_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'] }).split('\n');
   } catch (error) {
     if (error instanceof ProcessTimeout) throw error;
   }
@@ -114,6 +133,85 @@ function workerRead(read) {
   }
 }
 
+function executableIdentity(execPath) {
+  if (typeof execPath !== 'string' || !path.isAbsolute(execPath)) return null;
+  try {
+    const real = fs.realpathSync(execPath);
+    const st = fs.statSync(real);
+    if (!st.isFile()) return null;
+    return { real, dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
+  } catch {
+    return null;
+  }
+}
+
+function isTrustedDir(dir, strictMode = false) {
+  const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) return false;
+  if (ownUid !== null && st.uid !== ownUid) return false;
+  if (strictMode && (st.mode & 0o077) !== 0) return false;
+  return true;
+}
+
+function isTrustedCacheFile(file) {
+  const st = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) return false;
+  if (ownUid !== null && st.uid !== ownUid) return false;
+  if ((st.mode & 0o077) !== 0) return false;
+  return true;
+}
+
+function signatureCacheKey({ pid, started, id, hash, executable: execPath, execStat }) {
+  return JSON.stringify([pid, started, id, hash, execPath, execStat.real, execStat.dev, execStat.ino, execStat.size, execStat.mtimeMs, execStat.ctimeMs]);
+}
+
+function readDiskCache(now) {
+  try {
+    if (!isTrustedDir(cacheRoot) || !isTrustedDir(cacheDir, true) || !isTrustedCacheFile(cacheFile)) return [];
+    const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    if (parsed?.version !== 1 || !Array.isArray(parsed.entries)) return [];
+    return parsed.entries.filter(row =>
+      typeof row?.key === 'string' && Number.isFinite(row.verifiedAt) &&
+      now >= row.verifiedAt && (now - row.verifiedAt) < SIGNATURE_CACHE_TTL_MS);
+  } catch {
+    return [];
+  }
+}
+
+function hasFreshVerification(entry, now = Date.now()) {
+  if (!entry?.execStat) return false;
+  const key = signatureCacheKey(entry);
+  const memAt = verifiedMemoryCache.get(key);
+  if (Number.isFinite(memAt) && now >= memAt && (now - memAt) < SIGNATURE_CACHE_TTL_MS) return true;
+  if (memAt !== undefined) verifiedMemoryCache.delete(key);
+  const match = readDiskCache(now).find(row => row.key === key);
+  if (!match) return false;
+  verifiedMemoryCache.set(key, match.verifiedAt);
+  return true;
+}
+
+function recordVerification(entry, now = Date.now()) {
+  if (!entry?.execStat) return;
+  const key = signatureCacheKey(entry);
+  verifiedMemoryCache.set(key, now);
+  let temp;
+  try {
+    if (!isTrustedDir(cacheRoot)) return;
+    if (!fs.lstatSync(cacheDir, { throwIfNoEntry: false })) fs.mkdirSync(cacheDir, { mode: 0o700 });
+    if (!isTrustedDir(cacheDir, true)) return;
+    const existing = readDiskCache(now).filter(row => row.key !== key);
+    const entries = [...existing.slice(-15), { key, verifiedAt: now }];
+    temp = path.join(cacheDir, `worker-signature.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+    fs.writeFileSync(temp, JSON.stringify({ version: 1, entries }), { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temp, cacheFile);
+    temp = undefined;
+  } catch {
+    // Best-effort cache write; a read-only HOME or concurrent writer never breaks verification.
+  } finally {
+    if (temp) { try { fs.unlinkSync(temp); } catch {} }
+  }
+}
+
 function signature(target, id, budget) {
   const display = command(budget, '/usr/bin/codesign', ['-dv', '--verbose=4', target], readOptions);
   const lines = display.split('\n');
@@ -124,18 +222,25 @@ function signature(target, id, budget) {
   const hash = field('CDHash');
   if (field('Identifier') !== id || field('TeamIdentifier') !== '7VZ2S3V9RV' || !/^[0-9a-f]{40}$/.test(hash))
     throw new WorkerFailure();
-  return hash;
+  return { hash, executable: field('Executable') ?? null };
 }
 
-function checkInstance(worker, budget) {
-  if (worker.started !== startTime(worker.pid, budget) ||
-      signature(String(worker.pid), worker.id, budget) !== worker.hash) throw new WorkerFailure();
+function checkInstance(worker, budget, { checkSignature = true } = {}) {
+  if (worker.started !== startTime(worker.pid, budget)) throw new WorkerFailure();
+  if (checkSignature) {
+    const current = signature(String(worker.pid), worker.id, budget);
+    if (current.hash !== worker.hash || current.executable !== worker.executable) throw new WorkerFailure();
+  }
   let pid = process.ppid;
   for (const row of worker.chain) {
     if (pid !== row.pid || processLine(pid, budget) !== row.line) throw new WorkerFailure();
     pid = row.parent;
   }
   if (pid !== worker.pid || process.ppid !== (worker.chain[0]?.pid ?? worker.pid)) throw new WorkerFailure();
+  if (worker.pendingCache) {
+    recordVerification(worker.pendingCache);
+    worker.pendingCache = null;
+  }
 }
 
 function signedWorker(pid, name, chain, budget) {
@@ -145,12 +250,18 @@ function signedWorker(pid, name, chain, budget) {
   if (!started) throw new WorkerFailure();
   observe(budget, 'worker', JSON.stringify([pid, started, chain.at(-1)?.pid, id]));
   const target = String(pid);
-  const hash = signature(target, id, budget);
+  const { hash, executable: execPath } = signature(target, id, budget);
   observe(budget, 'signature', hash);
-  // Bind the dynamic requirement to the exact image described above, even across exec.
-  const requirement = developer + ' and identifier "' + id + '" and cdhash H"' + hash + '"';
-  command(budget, '/usr/bin/codesign', ['--verify', '-R=' + requirement, target], readOptions);
-  return { pid, started, chain, id, hash };
+  const execStat = executableIdentity(execPath);
+  const cacheEntry = execStat ? { pid, started, id, hash, executable: execPath, execStat } : null;
+  let verifiedFresh = false;
+  if (!cacheEntry || !hasFreshVerification(cacheEntry)) {
+    // Bind the dynamic requirement to the exact image described above, even across exec.
+    const requirement = developer + ' and identifier "' + id + '" and cdhash H"' + hash + '"';
+    command(budget, '/usr/bin/codesign', ['--verify', '-R=' + requirement, target], readOptions);
+    verifiedFresh = true;
+  }
+  return { pid, started, chain, id, hash, executable: execPath, verifiedFresh, pendingCache: verifiedFresh ? cacheEntry : null };
 }
 
 function requiresOrigin(cwd) {
@@ -218,7 +329,7 @@ function identify(cwd, budget, configDir, checkSession) {
       budget.selected = undefined;
       const worker = selected ?? ancestors(chain, budget, configDir !== undefined, cwd);
       if (configDir === undefined) {
-        if (worker) workerRead(() => checkInstance(worker, budget));
+        if (worker) workerRead(() => checkInstance(worker, budget, { checkSignature: worker.verifiedFresh }));
         budget.selected = worker;
         return { worker, chain };
       }
@@ -236,7 +347,9 @@ function identify(cwd, budget, configDir, checkSession) {
       return registration(worker, configDir, cwd, budget, checkSession);
     } catch (error) {
       if (!(error instanceof ProcessTimeout)) throw error;
-      if (!budget.retried && budget.remaining >= 1 && budget.deadline - performance.now() >= 1) {
+      const retries = budget.retries ?? (budget.retried ? MAX_PROCESS_RETRIES : 0);
+      if (retries < MAX_PROCESS_RETRIES && budget.remaining >= 1 && budget.deadline - performance.now() >= 1) {
+        budget.retries = retries + 1;
         budget.retried = true;
         continue;
       }
