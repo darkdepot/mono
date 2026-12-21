@@ -156,9 +156,12 @@ if(tool==='claude') {
   const listFault=process.env.PACK_CODEX_LIST_FAULT;
   if(listFault==='invalid-json'){console.log('{');process.exit(0)}
   if(listFault==='refused'){console.error('fixture Codex refusal');process.exit(19)}
+  if(listFault==='unsupported-marketplace'&&args.includes('--marketplace')){console.error("error: unexpected argument '--marketplace' found");process.exit(2)}
   let list=[];if(fs.existsSync(path.join(profile,'config.toml'))){const folder=installed();if(fs.existsSync(folder))list=[{pluginId:'mono@mono-marketplace',enabled:true,version:fs.readFileSync(path.join(folder,'VERSION'),'utf8').trim(),source:{source:'local',path:folder}}]}
   if(fault.extraCodex&&(!fault.extraHome||fault.extraHome===profile))list.push({...list[0],enabled:!fault.disabled,source:{source:'local',path:fault.extraCodex}});
   if(fault.codexLocal)list.push({pluginId:'mono@mono-dev',version:'0.0.0',source:{source:'local',path:'/local/codex-mono'}});
+  const mktIdx=args.indexOf('--marketplace');
+  if(mktIdx!==-1){const mkt=args[mktIdx+1];list=list.filter(row=>row.pluginId.endsWith('@'+mkt));}
   console.log(JSON.stringify({installed:list}));process.exit(0);
  }
  if(args[1]!=='add')process.exit(13);
@@ -498,25 +501,29 @@ test('an unreadable command of another user still counts toward holder liveness'
   assert.ok(!f.calls().some(row => ['update', 'install', 'add'].includes(row.args[1])));
 });
 
-test('Codex list retries a timeout once per read and inspect keeps the first error', async t => {
+test('Codex list scopes by marketplace with 300s timeout, retries a timeout once, falls back when --marketplace is unsupported, and inspect keeps the first error', async t => {
   for (const [scenario, faults, expectedCalls, expectedOutcome, reason] of [
-    ['first call times out', ['timeout'], 4, 'admitted', null],
-    ['timeout reported by signal', ['timeout-signal'], 4, 'admitted', null],
+    ['first call times out', ['timeout'], 5, 'admitted', null],
+    ['timeout reported by signal', ['timeout-signal'], 5, 'admitted', null],
     ['second timeout outside inspect', ['timeout', 'timeout'], 3, 'stopped', /ETIMEDOUT/],
-    ['first timeout inside inspect', [null, null, 'timeout'], 4, 'admitted', null],
-    ['second timeout inside inspect', [null, null, 'timeout', 'timeout'], 4, 'admitted', /ETIMEDOUT/],
-    ['parse error inside inspect', [null, null, 'invalid-json'], 3, 'admitted', /JSON|Unexpected/],
-    ['Codex refusal inside inspect', [null, null, 'refused'], 3, 'admitted', /fixture Codex refusal/],
+    ['first timeout inside inspect', [null, null, null, 'timeout'], 5, 'admitted', null],
+    ['second timeout inside inspect', [null, null, null, 'timeout', 'timeout'], 5, 'admitted', /ETIMEDOUT/],
+    ['parse error inside inspect', [null, null, null, 'invalid-json'], 4, 'admitted', /JSON|Unexpected/],
+    ['Codex refusal inside inspect', [null, null, null, 'refused'], 4, 'admitted', /fixture Codex refusal/],
+    ['older Codex without --marketplace falls back to unscoped list', ['unsupported-marketplace', null, 'unsupported-marketplace', null, 'unsupported-marketplace', null, 'unsupported-marketplace', null], 8, 'admitted', null],
   ]) await t.test(scenario, async t => {
     const f = fixture(t);
+    if (scenario.includes('older Codex')) f.fault({ codexLocal: true });
     fs.writeFileSync(path.join(f.env.CODEX_HOME, 'config.toml'),
       '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.0.0"\n');
-    const listArgs = ['plugin', 'list', '--json'];
+    const isListCall = args => args[0] === 'plugin' && args[1] === 'list' && args.at(-1) === '--json';
     const original = childProcess.execFileSync;
     let calls = 0;
+    const seenArgs = [];
     t.mock.method(childProcess, 'execFileSync', (file, args, options) => {
-      if (file !== 'codex' || args.join(' ') !== listArgs.join(' ')) return original(file, args, options);
-      assert.equal(options.timeout, 120_000);
+      if (file !== 'codex' || !isListCall(args)) return original(file, args, options);
+      assert.equal(options.timeout, 300_000);
+      seenArgs.push(args.join(' '));
       const fault = faults[calls++];
       if (fault === 'timeout') {
         throw Object.assign(new Error('spawnSync codex ETIMEDOUT'), { code: 'ETIMEDOUT', signal: 'SIGTERM', status: null });
@@ -543,7 +550,12 @@ test('Codex list retries a timeout once per read and inspect keeps the first err
     }
     const simulatedTimeouts = faults.filter(fault => fault?.startsWith('timeout')).length;
     assert.equal(calls, expectedCalls);
-    assert.equal(f.calls().filter(row => row.tool === 'codex' && row.args.join(' ') === listArgs.join(' ')).length, expectedCalls - simulatedTimeouts);
+    assert.ok(seenArgs.some(line => line === 'plugin list --marketplace mono-marketplace --json'), 'must query mono-marketplace directly');
+    if (scenario.includes('older Codex')) {
+      assert.ok(seenArgs.includes('plugin list --json'), 'must fall back to unscoped plugin list when --marketplace is rejected');
+      assert.equal(result.localCopies.filter(row => row.pluginId === 'mono@mono-dev').length, 1, 'fallback unscoped list must not duplicate mono@mono-dev');
+    }
+    assert.equal(f.calls().filter(row => row.tool === 'codex' && isListCall(row.args)).length, expectedCalls - simulatedTimeouts);
   });
 });
 

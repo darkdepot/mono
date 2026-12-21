@@ -171,7 +171,7 @@ function installedEntries(place, env, wave) {
   if (place.kind === 'agy') return agyEntries(place, env).filter(row => row.name === AGY_PLUGIN_NAME).map(row => ({
     version: row.version, enabled: row.enabled, installPath: row.path, ...agyProof(row.path),
   }));
-  return codexEntries(place, env).filter(row => row.pluginId === plugin).map(row => ({
+  return codexEntries(place, env, { marketplace }).filter(row => row.pluginId === plugin).map(row => ({
     version: row.version, enabled: row.enabled, installPath: row.source?.path, ...codexProof(row.source?.path, env, wave),
   }));
 }
@@ -324,7 +324,12 @@ export function pluginCopies(claudeDirs, codexPlaces, env) {
     const entries = optional(registryFile({ place: dir }), { plugins: {} }).plugins ?? {};
     for (const [id, rows] of Object.entries(entries)) for (const row of rows) if (id === 'mono@mono-dev' || id === plugin && row.projectPath) copies.push({ place: dir, plugin: id, ...row });
   }
-  for (const place of codexPlaces) for (const row of codexEntries(place, env)) if (row.pluginId === 'mono@mono-dev' || row.pluginId === plugin && row.projectPath) copies.push({ place: place.place, plugin: row.pluginId, ...row });
+  for (const place of codexPlaces) {
+    for (const row of codexEntries(place, env, { marketplace }))
+      if (row.pluginId === plugin && row.projectPath) copies.push({ place: place.place, plugin: row.pluginId, ...row });
+    for (const row of codexEntries(place, env, { marketplace: 'mono-dev' }))
+      if (row.pluginId === 'mono@mono-dev') copies.push({ place: place.place, plugin: row.pluginId, ...row });
+  }
   return copies;
 }
 // A fresh session is a model call; 0.75.0 ran it under a 360 s limit, keep that margin.
