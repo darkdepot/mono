@@ -1681,16 +1681,30 @@ export function collectorAlive(root, issue, attempt) {
   try { return fs.existsSync(file) && !lockTreeDead(readJson(file)); } catch { return true; } // Unknown telemetry is not death.
 }
 
-// Check only the collector holder itself (ignoring a detached gate child that cannot publish round results).
+// Check only whether the collector process itself (matching pid and procStart, non-zombie)
+// is still alive; neither detached gate children nor surviving children in its process group
+// (e.g. a lingering gh subprocess) can refresh the heartbeat or publish round results.
 function collectorProcessState(root, issue, attempt) {
   const file = collectorLock(root, issue, attempt);
   try {
     if (!fs.existsSync(file)) return "dead";
     const holder = readJson(file);
     if (!holder || typeof holder !== "object" || Array.isArray(holder)) return "unknown";
-    const { gate: _gate, ...collectorOnly } = holder;
-    return lockTreeDead(collectorOnly) ? "dead" : "alive";
+    if (!Number.isInteger(holder.pid) || holder.pid <= 0 || typeof holder.procStart !== "string" || !holder.procStart) return "unknown";
+    const processes = processTable().filter(row => !row.state.startsWith("Z"));
+    return processes.some(row => row.pid === holder.pid && row.procStart === holder.procStart) ? "alive" : "dead";
   } catch { return "unknown"; }
+}
+
+function hasOpenSleep(events, to) {
+  if (!Array.isArray(events)) return false;
+  let asleep = false;
+  for (const event of events) {
+    if (event.at > to) break;
+    if (event.type === "Sleep") asleep = true;
+    else if (event.type === "Wake") asleep = false;
+  }
+  return asleep;
 }
 
 // Worker side: wait until the collector records the result of exactly this request.
@@ -1717,7 +1731,7 @@ export async function waitForRound(roundFile, pollMs = 2000, options = {}) {
   const exceededAwake = (from, to, thresholdMs, strictGt) => {
     const wall = to - from;
     if (strictGt ? wall <= thresholdMs : wall < thresholdMs) return null;
-    if (hasCachedEvents) {
+    if (hasCachedEvents && !hasOpenSleep(cachedEvents, to)) {
       const prev = awakeWindow(from, to, cachedEvents);
       if (strictGt ? prev.ms <= thresholdMs : prev.ms < thresholdMs) return null;
     }

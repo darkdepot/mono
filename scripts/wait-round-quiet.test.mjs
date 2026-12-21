@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
-import { atomicJson, packLayout, processStart, resolveRole } from "./runtime.mjs";
+import { atomicJson, lockTreeDead, packLayout, processStart, resolveRole } from "./runtime.mjs";
 import { workerTransport } from "./worker-transport.mjs";
 import { codexCli, CODEX_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS } from "./transports/codex-cli.mjs";
 import { collectorStart, collectorStop } from "./orchestrator/collector.mjs";
@@ -239,15 +239,78 @@ test("MONO-888: wait-round fails when collector is dead >60s after last heartbea
     /collector not running.*heartbeat/i
   );
   assert.equal(sleepPolls, 1, "sleep pauses dead-collector 60s grace until 60s awake elapse");
+
+  // Regression (round 1): an open Sleep + DarkWake without Wake on first journal read must NOT
+  // freeze the cache forever; once Wake arrives in a later journal read, both dead-collector and
+  // total-timeout checks fail promptly.
+  let openClock = t0 + 150_000;
+  let openPolls = 0;
+  let woke = false;
+  const openJournal = () => woke
+    ? [
+        { at: t0, type: "Sleep" },
+        { at: t0 + 60_000, type: "DarkWake" },
+        { at: t0 + 120_000, type: "Wake" },
+      ]
+    : [
+        { at: t0, type: "Sleep" },
+        { at: t0 + 60_000, type: "DarkWake" },
+      ];
+  await assert.rejects(
+    waitForRound(roundFile, 1, {
+      collectorAlive: () => false,
+      now: () => openClock,
+      journal: openJournal,
+      sleep: async () => {
+        openPolls += 1;
+        woke = true;
+        openClock = t0 + 200_000; // 80s awake after Wake (total awake 100s > 60s dead grace, < 7200s limit)
+      },
+    }),
+    /collector not running.*heartbeat/i
+  );
+  assert.equal(openPolls, 1, "must wait while Sleep+DarkWake is open and fail immediately once Wake appears");
+
+  // Same open-sleep scenario across 24h after wake when collector is alive -> hits total timeout promptly.
+  let openTimeoutClock = t0 + 8_000_000;
+  let openTimeoutPolls = 0;
+  woke = false;
+  await assert.rejects(
+    waitForRound(roundFile, 1, {
+      collectorAlive: () => true,
+      now: () => openTimeoutClock,
+      journal: openJournal,
+      sleep: async () => {
+        openTimeoutPolls += 1;
+        woke = true;
+        openTimeoutClock = t0 + 24 * 3600_000;
+      },
+    }),
+    /timed-out:.*7200s/i
+  );
+  assert.equal(openTimeoutPolls, 1, "open Sleep+DarkWake must not freeze total-timeout check after Wake");
 });
 
-test("MONO-888: wait-round detects dead collector even if detached gate child in lock is still alive", async t => {
+test("MONO-888: wait-round detects dead collector even if detached gate child or same-group child is still alive", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-888-dead-collector-live-gate-"));
   const gateChild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
   const deadCollector = spawn(process.execPath, ["-e", "process.exit(0)"], { detached: true, stdio: "ignore" });
   await new Promise(resolve => deadCollector.once("exit", resolve));
+  // Regression (round 1): spawn a detached collector parent that leaves a non-detached child alive
+  // in its own process group (like a lingering `gh pr list`) and then exits.
+  const childPidFile = path.join(root, "same-group-child.pid");
+  const parentWithGroupChild = spawn(
+    process.execPath,
+    ["-e", `const fs=require("node:fs"),{spawn}=require("node:child_process");const c=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore"});fs.writeFileSync(${JSON.stringify(childPidFile)},String(c.pid));c.unref();process.exit(0);`],
+    { detached: true, stdio: "ignore" }
+  );
+  const parentStart = processStart(parentWithGroupChild.pid) || "dead-group-parent-start";
+  await new Promise(resolve => parentWithGroupChild.once("exit", resolve));
+  const sameGroupChildPid = Number(fs.readFileSync(childPidFile, "utf8").trim());
   t.after(() => {
     try { process.kill(-gateChild.pid, "SIGKILL"); } catch {}
+    try { process.kill(sameGroupChildPid, "SIGKILL"); } catch {}
+    try { process.kill(-parentWithGroupChild.pid, "SIGKILL"); } catch {}
     fs.rmSync(root, { recursive: true, force: true });
   });
   const roundFile = path.join(root, "reports", roundRequestName("MONO-888", 1));
@@ -259,8 +322,15 @@ test("MONO-888: wait-round detects dead collector even if detached gate child in
     processGroup: deadCollector.pid,
     gate: { pid: gateChild.pid, procStart: processStart(gateChild.pid), processGroup: gateChild.pid },
   });
-  const staleBeat = new Date(Date.now() - 65_000).toISOString();
+  const staleBeat = new Date(Date.now() - 90_000).toISOString();
   writeCollectorHeartbeat(root, "MONO-888", 1, { pid: deadCollector.pid, procStart: "dead-collector-start", now: staleBeat });
+  await assert.rejects(waitForRound(roundFile, 10, { journal: () => [] }), /collector not running.*heartbeat/i);
+
+  // Confirm the orphaned same-group child keeps lockTreeDead === false, yet waitForRound still detects the dead collector.
+  const sameGroupHolder = { pid: parentWithGroupChild.pid, procStart: parentStart, processGroup: parentWithGroupChild.pid };
+  assert.equal(lockTreeDead(sameGroupHolder), false, "fixture must have a live child in the dead collector's process group");
+  atomicJson(collectorLock(root, "MONO-888", 1), sameGroupHolder);
+  writeCollectorHeartbeat(root, "MONO-888", 1, { pid: parentWithGroupChild.pid, procStart: parentStart, now: staleBeat });
   await assert.rejects(waitForRound(roundFile, 10, { journal: () => [] }), /collector not running.*heartbeat/i);
 });
 

@@ -1686,8 +1686,9 @@ it exits when the attempt leaves the registry. It refreshes a host-owned pulse
 in `consumed/<KEY>-a<N>/collector-heartbeat.json` every 10 seconds while running.
 `waitForRound` (`delivery-state.mjs wait-round`) runs quietly until the round
 result is recorded, and exits non-zero with a reason if the collector is dead
-more than 60 seconds awake past its last heartbeat (ignoring detached `gate`
-children that cannot publish results) or once awake wait time reaches
+more than 60 seconds awake past its last heartbeat (checking the collector
+process itself and ignoring surviving child processes that cannot publish
+results) or once awake wait time reaches
 `waitRoundTimeoutSec` (`evidenceLimitSec` + pinned `ciVerification.waitSec`,
 with machine sleep excluded via `qa-sleep.mjs`). Draft exit (`ship-pr.mjs ready`)
 waits quietly inside `waitForReadyChecks` (up to 10 minutes) in one plain command
