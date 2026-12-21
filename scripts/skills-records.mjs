@@ -29,47 +29,60 @@ const PROJECT_KEY=/^P-[A-Z0-9]+-\d+$/;
 const PROJECT_URL=/^https:\/\/linear\.app\/[^/\s]+\/project\/\S+$/;
 function referenceProjects(sources,project){
  const byUuid=new Map(),byId=new Map(),byUrl=new Map(),conflicts=new Set();
- const own=text(project?.uuid)?{own:true,uuid:project.uuid,id:text(project.id)?project.id:null,url:text(project.url)?project.url:null}:null;
+ const own=text(project?.uuid)?{own:true,complete:true,uuid:project.uuid,id:text(project.id)?project.id:null,url:text(project.url)?project.url:null}:null;
  if(own){
   byUuid.set(own.uuid,own);
   if(own.id)byId.set(own.id,own);
   if(own.url)byUrl.set(own.url,own);
  }
  const invalidate=(uuid,id,url)=>{
-  for(const existing of [byUuid.get(uuid),byId.get(id),byUrl.get(url)].filter(Boolean)){
+  for(const existing of [uuid&&byUuid.get(uuid),id&&byId.get(id),url&&byUrl.get(url)].filter(Boolean)){
    if(existing.own)continue;
-   conflicts.add(existing.uuid);conflicts.add(existing.id);conflicts.add(existing.url);
-   byUuid.delete(existing.uuid);byId.delete(existing.id);byUrl.delete(existing.url);
+   if(existing.uuid){conflicts.add(existing.uuid);byUuid.delete(existing.uuid);}
+   if(existing.id){conflicts.add(existing.id);byId.delete(existing.id);}
+   if(existing.url){conflicts.add(existing.url);byUrl.delete(existing.url);}
   }
-  conflicts.add(uuid);conflicts.add(id);conflicts.add(url);
+  if(uuid)conflicts.add(uuid);
+  if(id)conflicts.add(id);
+  if(url)conflicts.add(url);
  };
  for(const source of sources)for(const call of source.calls.filter(c=>c.name==='mcp__monotest__get_project')){
   let read;
   try{read=resultFor(source.host,call,source.rows);}catch(error){if(error instanceof MissingEvidence)continue;throw error;}
   const row=read.value;
   if(!row||typeof row!=='object'||Array.isArray(row))continue;
-  const {id,uuid,url}=row;
-  if(!PROJECT_UUID.test(uuid??'')||!PROJECT_KEY.test(id??'')||!PROJECT_URL.test(url??''))continue;
-  const existing=[byUuid.get(uuid),byId.get(id),byUrl.get(url)].filter(Boolean);
+  const uuid=PROJECT_UUID.test(row.uuid??'')?row.uuid:null;
+  const id=PROJECT_KEY.test(row.id??'')?row.id:null;
+  const url=text(row.url)?row.url:null;
+  if(!uuid&&!id&&!url)continue;
+  const existing=[uuid&&byUuid.get(uuid),id&&byId.get(id),url&&byUrl.get(url)].filter(Boolean);
   const unique=[...new Set(existing)];
-  const disagrees=unique.length>1||unique.some(entry=>entry.uuid!==uuid||(entry.id&&entry.id!==id)||(entry.url&&entry.url!==url));
-  if(conflicts.has(uuid)||conflicts.has(id)||conflicts.has(url)||disagrees){invalidate(uuid,id,url);continue;}
-  if(!ownUrl(url))continue;
+  const disagrees=unique.length>1||unique.some(entry=>
+   (uuid&&entry.uuid&&entry.uuid!==uuid)||(id&&entry.id&&entry.id!==id)||(url&&entry.url&&entry.url!==url));
+  if((uuid&&conflicts.has(uuid))||(id&&conflicts.has(id))||(url&&conflicts.has(url))||disagrees){
+   invalidate(uuid,id,url);continue;
+  }
+  const complete=Boolean(uuid&&id&&url&&PROJECT_URL.test(url)&&ownUrl(url));
   if(unique.length===1){
    const entry=unique[0];
-   if(entry.own){
-    if(!entry.id){entry.id=id;byId.set(id,entry);}
-    if(!entry.url){entry.url=url;byUrl.set(url,entry);}
-    continue;
+   if(uuid&&!entry.uuid){entry.uuid=uuid;byUuid.set(uuid,entry);}
+   if(id&&!entry.id){entry.id=id;byId.set(id,entry);}
+   if(url&&!entry.url){entry.url=url;byUrl.set(url,entry);}
+   if(entry.own)continue;
+   if(complete){
+    entry.complete=true;
+    entry.reads.push({data:source,line:call.line,resultLine:read.resultLine});
    }
-   entry.reads.push({data:source,line:call.line,resultLine:read.resultLine});
    continue;
   }
-  const entry={id,uuid,url,reads:[{data:source,line:call.line,resultLine:read.resultLine}]};
-  byUuid.set(uuid,entry);byId.set(id,entry);byUrl.set(url,entry);
+  const entry={id,uuid,url,complete,reads:complete?[{data:source,line:call.line,resultLine:read.resultLine}]:[]};
+  if(uuid)byUuid.set(uuid,entry);
+  if(id)byId.set(id,entry);
+  if(url)byUrl.set(url,entry);
  }
- if(own)byUuid.delete(own.uuid);
- return byUuid;
+ const verified=new Map();
+ for(const [uuid,entry] of byUuid)if(!entry.own&&entry.complete&&entry.reads.length)verified.set(uuid,entry);
+ return verified;
 }
 function referencesBefore(refs,cutoff){
  if(!cutoff||!refs?.size)return refs;

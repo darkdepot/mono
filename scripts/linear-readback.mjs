@@ -122,7 +122,7 @@ function projectChips(value,project,references=null){
   let changed=depth!==containers.length;
   const open=openingFence(line);
   if(changed&&paragraph&&!blankLine.test(line)&&!quotePrefix.test(line)&&!listStart(line,false)&&
-    !thematicRule.test(line)&&!atxHeading.test(line)&&!open){
+    !thematicRule.test(line)&&!atxHeading.test(line)&&!open&&!line.startsWith('    ')){
    prose.push(raw);
    continue;
   }
@@ -138,7 +138,7 @@ function projectChips(value,project,references=null){
   if(blankLine.test(line)){paragraph=false;prose.push(raw);continue;}
   const innerOpen=openingFence(line);
   if(innerOpen){flush();fence=innerOpen;paragraph=false;parts.push(raw);continue;}
-  if(!paragraph&&line.startsWith('    ')){flush();parts.push(raw);continue;}
+  if(line.startsWith('    ')){flush();parts.push(raw);continue;}
   const underline=paragraph&&/^ {0,3}(?:=+|-+) *\r?$/.test(line);
   paragraph=!underline&&!thematicRule.test(line)&&!atxHeading.test(line);
   prose.push(raw);
