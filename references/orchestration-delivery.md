@@ -143,9 +143,12 @@ commands take `--root <state> --issue <KEY> --head <SHA> [--scope task|project]`
    removes any previous publication confirmation for that launch. In an owner session,
    the tester saves, publishes and reads back within that session. Use
    `publication-body --launch-id <id>` for the comment body.
-   It emits the saved report and certificate in two backtick fences, with each
-   fence longer than any backtick run inside. Preserve LF and every byte of
-   content, including trailing newlines. The main video goes into the checked
+   It emits a first summary line built from the saved certificate (Russian
+   verdict and non-excluded item counts, or all zeroes for `no-behavior`), a
+   blank line, `>>> **Для агента**`, a blank line, the saved report and
+   certificate in two backtick fences (each fence longer than any backtick run
+   inside), and a closing `>>>` line. Preserve LF and every byte of content,
+   including trailing newlines. The main video goes into the checked
    issue's resources as a file. For `terminal` attach the full check's `.cast`.
    The owner's 07.12.2026 approval covers this upload to the checked issue in
    the product's Linear in both workflows. [Owner approval](https://linear.app/darkdepot/project/svobodnyj-vybor-modelej-6c78c2949125#comment-46e8edaa-c4b7-4eb3-bd42-e5f389ef4960)

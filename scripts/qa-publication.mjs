@@ -169,6 +169,36 @@ function readUtf8(file) {
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(file));
 }
 
+const AGENT_FOLD = '>>> **Для агента**';
+const QA_VERDICT_LABELS = Object.freeze({
+  passed: 'пройдена',
+  failed: 'нашла ошибки',
+  unverified: 'не завершена',
+});
+
+function qaPublicationSummary(certificate) {
+  need(certificate.startsWith(QA_MARKER + '\n'), 'saved report certificate must start with QA marker');
+  const cert = reportCertificate({ certificate });
+  need(cert !== null && typeof cert === 'object' && !Array.isArray(cert), 'saved report certificate must be a JSON object');
+  need(Object.hasOwn(QA_VERDICT_LABELS, cert.verdict), 'saved report certificate verdict must be passed, failed or unverified');
+  let passed = 0, failed = 0, unverified = 0;
+  if (cert.kind === 'no-behavior') {
+    need(cert.items === undefined, 'no-behavior certificate must not carry items');
+  } else {
+    need(cert.kind === 'behavior' && Array.isArray(cert.items), 'behavior certificate requires an items array');
+    for (const item of cert.items) {
+      const outcome = item !== null && typeof item === 'object' && !Array.isArray(item) ? item.outcome : undefined;
+      if (outcome === 'excluded') continue;
+      if (outcome === 'passed') passed++;
+      else if (outcome === 'failed') failed++;
+      else if (outcome === 'unverified') unverified++;
+      else throw new Error('saved report certificate item has invalid outcome');
+    }
+  }
+  const total = passed + failed + unverified;
+  return `Проверка тестировщика ${QA_VERDICT_LABELS[cert.verdict]}: пунктов ${total}, прошло ${passed}, не прошло ${failed}, не проверено ${unverified}. От владельца ничего не нужно.`;
+}
+
 export function formatQaPublication({ root, issue, head, scope, launchId }) {
   const paths = files(root, issue, head, scope);
   const launch = readQaLaunch({ root, issue, head, scope, launchId });
@@ -177,7 +207,8 @@ export function formatQaPublication({ root, issue, head, scope, launchId }) {
   checkReportLaunch(report, launch);
   need(typeof report.certificate === 'string', 'saved report lacks its certificate string');
   need(!reportText.includes('\r') && !report.certificate.includes('\r'), 'saved report and certificate must use LF');
-  return `${fence(reportText)}\n\n${fence(report.certificate)}`;
+  const summary = qaPublicationSummary(report.certificate);
+  return `${summary}\n\n${AGENT_FOLD}\n\n${fence(reportText)}\n\n${fence(report.certificate)}\n>>>`;
 }
 
 function publicationTurnFile({ root, issue, head, launchId }) {
