@@ -264,10 +264,23 @@ function restorePins(records) {
     else atomicJson(prior.file, document);
   }
 }
-function installerMarketplaceEntry(entry, allowedTags) {
+function installerMarketplaceEntry(row, allowedTags) {
+  const entry = row.entry;
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
   const keys = Object.keys(entry);
-  if (keys.length !== 2 || !keys.includes('source') || !keys.includes('autoUpdate') || entry.autoUpdate !== false) return false;
+  const allowedKeys = row.settings ? ['source', 'autoUpdate'] : ['source', 'autoUpdate', 'installLocation', 'lastUpdated'];
+  if (!keys.includes('source') || !keys.includes('autoUpdate') || entry.autoUpdate !== false ||
+      keys.some(key => !allowedKeys.includes(key))) return false;
+  if (!row.settings && Object.hasOwn(entry, 'installLocation')) {
+    const expectedLocation = path.join(path.dirname(row.file), 'marketplaces', marketplace);
+    if (typeof entry.installLocation !== 'string' || !path.isAbsolute(entry.installLocation) ||
+        resolvedLocation(path.resolve(entry.installLocation)) !== resolvedLocation(expectedLocation)) return false;
+  }
+  if (!row.settings && Object.hasOwn(entry, 'lastUpdated')) {
+    if (typeof entry.lastUpdated !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(entry.lastUpdated) ||
+        Number.isNaN(Date.parse(entry.lastUpdated))) return false;
+  }
   const source = entry.source;
   if (!source || typeof source !== 'object' || Array.isArray(source)) return false;
   const sourceKeys = Object.keys(source);
@@ -280,7 +293,7 @@ function checkUpdateOptions(records, current, allowedTags) {
   for (const [index, row] of current.entries()) {
     const prior = records[index];
     if (!prior.hadEntry) {
-      if (row.hadEntry && !installerMarketplaceEntry(row.entry, allowedTags))
+      if (row.hadEntry && !installerMarketplaceEntry(row, allowedTags))
         throw conflict(row.file, 'обнаружены ручные изменения созданной записи каталога');
       continue;
     }
