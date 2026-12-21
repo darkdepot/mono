@@ -750,3 +750,106 @@ test("MONO-885 U9: ship-pr.mjs ready holds draft on red CI, waits up to 10m for 
   });
   assert.equal(greptileIgnored.ok, true);
 });
+
+test("MONO-885 round-1 regressions: collector restart recovery imports readCiVerified, deadline re-checks PR head, and ready enforces 10m ceiling", async t => {
+  // Regression 1: collector restarts after gate started (startedFile exists, no receipt yet) with ci-verified recorded.
+  const env = makeCollectorEnv(t, { hostVerification: true, ciVerification: CI_PIN, verification: FAIL_CMD });
+  const h1 = env.commit("r1.txt", "first\n");
+  env.seedPriorRound(h1, { outcome: "not-converged" });
+  const head = env.commit("r1.txt", "fixed\n");
+  const req = env.makeRequest(head, { n: 1 });
+  const adm = admitRound(env.root, "MONO-885", 1, req);
+  writeCiVerified(head, { check: "validate", runId: 999 }, env.binding);
+  const startedFile = path.join(env.root, "consumed", "MONO-885-a1", "collections", `${req.collectionId}.json`);
+  atomicJson(startedFile, {
+    collectionId: req.collectionId,
+    requestDigest: adm.requestDigest,
+    startedAt: "2026-12-21T00:00:00.000Z",
+    launches: 1,
+  });
+  await collectOnce(env.options);
+  const ledgerAfterRestart = readLedger(env.root, "MONO-885", 1);
+  assert.equal(ledgerAfterRestart.at(-1).result.status, "done", `expected done after restart recovery, got ${JSON.stringify(ledgerAfterRestart.at(-1).result)}`);
+  const recoveredReceipt = JSON.parse(fs.readFileSync(ledgerAfterRestart.at(-1).result.receipt, "utf8")).receipt;
+  assert.equal(recoveredReceipt.verification.source, "ci");
+  assert.equal(recoveredReceipt.verification.host, undefined);
+
+  // Regression 2: PR head moves during the final check-runs read right at the CI deadline -> refuse as head-changed, no host fallback.
+  const head2 = env.commit("r2.txt", "newer\n");
+  const reqStale = env.makeRequest(head, { n: 2 });
+  const admStale = { collectionId: reqStale.collectionId, request: reqStale };
+  const t0 = Date.parse("2026-12-21T07:00:00.000Z");
+  let prHeadReads = 0;
+  // Seed initial wait at t0, then move PR head during readChecks at t0 + 900s.
+  await assert.rejects(
+    () => waitCiBeforeCollection(env.options, env.entry, admStale, env.pins, {
+      now: () => t0,
+      readPrHead: () => head,
+      readChecks: () => [makeRun({ id: 950, name: "validate", head, status: "in_progress", conclusion: null })],
+      checkGitRemote: () => {},
+    }),
+    RoundWaiting,
+  );
+  const atDeadline = await waitCiBeforeCollection(env.options, env.entry, admStale, env.pins, {
+    now: () => t0 + 900_000,
+    readPrHead: () => (++prHeadReads === 1 ? head : head2),
+    readChecks: () => [makeRun({ id: 950, name: "validate", head, status: "in_progress", conclusion: null })],
+    checkGitRemote: () => {},
+  });
+  assert.equal(atDeadline.action, "refuse");
+  assert.match(atDeadline.reason, /PR head moved/);
+  assert.equal(prHeadReads, 2);
+  assert.match(env.readLog(), new RegExp(`ci wait end ${head} head-changed`));
+
+  // Regression 3: ship-pr.mjs ready rejects a required check that turns green after the 10m deadline (10m 5s),
+  // both when readSnapshot finishes after deadline and when sleep overshoots past deadline.
+  const checkRun = (name, { status = "COMPLETED", conclusion = "SUCCESS" } = {}) => ({
+    __typename: "CheckRun",
+    name,
+    status,
+    conclusion: status === "COMPLETED" ? conclusion : null,
+    head,
+    checkSuite: { commit: { oid: head }, app: { slug: "github-actions" } },
+  });
+  const pendingSnap = { snapshot: { head, checks: [checkRun("validate", { status: "IN_PROGRESS" })], requiredChecks: [], rules: { available: true } } };
+  const greenSnap = { snapshot: { head, checks: [checkRun("validate", { conclusion: "SUCCESS" })], requiredChecks: [], rules: { available: true } } };
+
+  // 3a. readSnapshot finishes at 10m 5s with green check -> still fails timeout and keeps PR draft.
+  let clockA = Date.parse("2026-12-21T08:00:00.000Z");
+  await assert.rejects(
+    () => waitForReadyChecks({
+      initial: pendingSnap,
+      readSnapshot: () => {
+        clockA += 5_000;
+        return clockA > Date.parse("2026-12-21T08:10:00.000Z") ? greenSnap : pendingSnap;
+      },
+      head,
+      policy: {},
+      ciCheck: "validate",
+      timeoutMs: READY_WAIT_MS,
+      pollMs: 600_000,
+      now: () => clockA,
+      sleep: ms => { clockA += ms; },
+    }),
+    /stays draft: required CI checks not green after 10m \(pending: validate\)/,
+  );
+
+  // 3b. sleep overshoots to 10m 5s -> refuses immediately without accepting post-deadline green snapshot.
+  let clockB = Date.parse("2026-12-21T09:00:00.000Z");
+  let readsAfterOvershoot = 0;
+  await assert.rejects(
+    () => waitForReadyChecks({
+      initial: pendingSnap,
+      readSnapshot: () => { readsAfterOvershoot += 1; return greenSnap; },
+      head,
+      policy: {},
+      ciCheck: "validate",
+      timeoutMs: READY_WAIT_MS,
+      pollMs: 600_000,
+      now: () => clockB,
+      sleep: ms => { clockB += ms + 5_000; },
+    }),
+    /stays draft: required CI checks not green after 10m \(pending: validate\)/,
+  );
+  assert.equal(readsAfterOvershoot, 0);
+});

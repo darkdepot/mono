@@ -370,8 +370,19 @@ export async function waitForReadyChecks({
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
 }) {
   const deadline = now() + timeoutMs;
-  let found = initial;
+  const timeoutError = (state) => {
+    const parts = [
+      state?.pending?.length ? `pending: ${state.pending.join(', ')}` : '',
+      state?.missing?.length ? `missing: ${state.missing.join(', ')}` : '',
+    ].filter(Boolean);
+    const span = timeoutMs >= 60_000 ? `${Math.round(timeoutMs / 60_000)}m` : `${Math.round(timeoutMs / 1000)}s`;
+    return new Error(`stays draft: required CI checks not green after ${span}${parts.length ? ` (${parts.join('; ')})` : ''}`);
+  };
+  let found = initial, lastUnready = null;
   for (;;) {
+    if (found === null && now() > deadline) {
+      throw timeoutError(lastUnready);
+    }
     found ??= await readSnapshot();
     const snapshot = found.snapshot ?? found;
     requireThat(snapshot.head === head, `PR head moved: ${snapshot.head}`);
@@ -379,15 +390,14 @@ export async function waitForReadyChecks({
     if (state.failed.length) {
       throw new Error(`stays draft: failed CI on head: ${state.failed.join(', ')}`);
     }
-    if (state.ok) return found;
     const current = now();
+    if (state.ok) {
+      if (current > deadline) throw timeoutError(lastUnready ?? state);
+      return found;
+    }
+    lastUnready = state;
     if (current >= deadline) {
-      const parts = [
-        state.pending.length ? `pending: ${state.pending.join(', ')}` : '',
-        state.missing.length ? `missing: ${state.missing.join(', ')}` : '',
-      ].filter(Boolean);
-      const span = timeoutMs >= 60_000 ? `${Math.round(timeoutMs / 60_000)}m` : `${Math.round(timeoutMs / 1000)}s`;
-      throw new Error(`stays draft: required CI checks not green after ${span} (${parts.join('; ')})`);
+      throw timeoutError(state);
     }
     await sleep(Math.min(pollMs, Math.max(0, deadline - current)));
     found = null;

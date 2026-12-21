@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { atomicJson, changedPaths, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
-import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, readCiFallback, writeCiFallback, writeCiVerified, clearCiVerified } from "../review-rounds.mjs";
+import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, readCiFallback, writeCiFallback, readCiVerified, writeCiVerified, clearCiVerified } from "../review-rounds.mjs";
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from "./landing-guard.mjs";
 
 import { readBaseConfig } from '../settings.mjs';
@@ -170,7 +170,28 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
     log(options, `ci wait end ${head} ${outcome}`);
   };
 
-  const handleFallback = (code, reason) => {
+  // Re-verify live PR head before every terminal CI/fallback outcome (U8).
+  const confirmPrHead = async () => {
+    try {
+      const liveHead = await readPrHead();
+      if (liveHead !== head) {
+        clearCiVerified(head, entry.pins);
+        if (liveHead) {
+          endWait("head-changed");
+          return { action: "refuse", reason: `PR head moved to ${liveHead}; request for ${head} is stale, request the new head` };
+        }
+        endWait("pr-closed");
+        return { action: "refuse", reason: `no open PR found for ${head}` };
+      }
+    } catch { /* keep already-confirmed head if second read blips */ }
+    return null;
+  };
+
+  const handleFallback = async (code, reason, { checkHead = true } = {}) => {
+    if (checkHead) {
+      const headMismatch = await confirmPrHead();
+      if (headMismatch) return headMismatch;
+    }
     clearCiVerified(head, entry.pins);
     if (pins.hostVerification === true) {
       if (io.hostAvailable && !io.hostAvailable()) {
@@ -212,6 +233,13 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
         return { action: "refuse", reason: `CI check ${ciPin.check} on ${head} concluded ${evaluated.conclusion}; fix or manually rerun CI and request again` };
       }
     } catch { /* API may still be unavailable; proceed with recorded fallback */ }
+    try {
+      const liveHead = await readPrHead();
+      if (liveHead && liveHead !== head) {
+        clearCiVerified(head, entry.pins);
+        return { action: "refuse", reason: `PR head moved to ${liveHead}; request for ${head} is stale, request the new head` };
+      }
+    } catch { /* API may still be unavailable; proceed with recorded fallback */ }
     clearCiVerified(head, entry.pins);
     return { action: "worker-fallback-ready", reason: "recorded CI fallback" };
   }
@@ -231,7 +259,7 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
   ciNextPoll.set(admission.collectionId, nowMs + pollIntervalMs);
 
   const deadlineMs = Date.parse(state.deadlineAt);
-  const recordApiSilence = (errMsg) => {
+  const recordApiSilence = async (errMsg, { checkHead = true } = {}) => {
     const checkNow = now();
     if (!state.apiSilentSince) {
       state.apiSilentSince = new Date(checkNow).toISOString();
@@ -239,10 +267,10 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
     }
     const silentFor = checkNow - Date.parse(state.apiSilentSince);
     if (silentFor >= apiSilenceMs) {
-      return handleFallback("api-silent", `check-runs API silent for ${Math.round(silentFor / 1000)}s: ${errMsg}`);
+      return handleFallback("api-silent", `check-runs API silent for ${Math.round(silentFor / 1000)}s: ${errMsg}`, { checkHead });
     }
     if (checkNow >= deadlineMs) {
-      return handleFallback("deadline", `CI check ${ciPin.check} unavailable at ${ciPin.waitSec}s deadline: ${errMsg}`);
+      return handleFallback("deadline", `CI check ${ciPin.check} unavailable at ${ciPin.waitSec}s deadline: ${errMsg}`, { checkHead });
     }
     throw new RoundWaiting(`waiting for CI check-runs API on ${head} (${errMsg})`);
   };
@@ -259,7 +287,7 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
       endWait("github-unreachable");
       return { action: "github-unreachable", reason: error.message };
     }
-    return recordApiSilence(error.message);
+    return recordApiSilence(error.message, { checkHead: false });
   }
 
   if (prHead && prHead !== head) {
@@ -269,7 +297,7 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
   }
   if (!prHead) {
     if (now() >= deadlineMs) {
-      return handleFallback("deadline", `no open PR found for ${head} at ${ciPin.waitSec}s deadline`);
+      return handleFallback("deadline", `no open PR found for ${head} at ${ciPin.waitSec}s deadline`, { checkHead: false });
     }
     throw new RoundWaiting(`waiting for open PR on ${head} for CI check ${ciPin.check}`);
   }
@@ -285,7 +313,7 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
       endWait("github-unreachable");
       return { action: "github-unreachable", reason: error.message };
     }
-    return recordApiSilence(error.message);
+    return recordApiSilence(error.message, { checkHead: true });
   }
   if (state.apiSilentSince !== null) {
     state.apiSilentSince = null;
@@ -294,19 +322,8 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
 
   const evaluated = evaluateNamedCheckRuns(runs, ciPin.check);
   if (evaluated.state === "completed") {
-    // Re-verify PR head on terminal CI outcome (U8: head checked on every outcome).
-    try {
-      const liveHead = await readPrHead();
-      if (liveHead !== head) {
-        clearCiVerified(head, entry.pins);
-        if (liveHead) {
-          endWait("head-changed");
-          return { action: "refuse", reason: `PR head moved to ${liveHead}; request for ${head} is stale, request the new head` };
-        }
-        endWait("pr-closed");
-        return { action: "refuse", reason: `no open PR found for ${head}` };
-      }
-    } catch { /* keep already-confirmed head if second read blips */ }
+    const headMismatch = await confirmPrHead();
+    if (headMismatch) return headMismatch;
 
     if (evaluated.conclusion === "success") {
       writeCiVerified(head, { check: ciPin.check, runId: evaluated.selected.id }, entry.pins);
@@ -314,7 +331,7 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
       return { action: "ci-verified", runId: evaluated.selected.id };
     }
     if (CI_FALLBACK_CONCLUSIONS.has(evaluated.conclusion)) {
-      return handleFallback(evaluated.conclusion, `CI check ${ciPin.check} concluded ${evaluated.conclusion} on ${head}`);
+      return handleFallback(evaluated.conclusion, `CI check ${ciPin.check} concluded ${evaluated.conclusion} on ${head}`, { checkHead: false });
     }
     clearCiVerified(head, entry.pins);
     fs.rmSync(file, { force: true });
@@ -323,7 +340,7 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
   }
 
   if (now() >= deadlineMs) {
-    return handleFallback("deadline", `CI check ${ciPin.check} ${evaluated.state} at ${ciPin.waitSec}s deadline on ${head}`);
+    return handleFallback("deadline", `CI check ${ciPin.check} ${evaluated.state} at ${ciPin.waitSec}s deadline on ${head}`, { checkHead: true });
   }
   throw new RoundWaiting(`waiting for CI check ${ciPin.check} (${evaluated.state}) on ${head}`);
 }
