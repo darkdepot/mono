@@ -22,6 +22,7 @@ import { greenShipHistory, recordGreenShip, lateRemarks, replyBody, replyJournal
 import { publishLateReply } from './pr-publications.mjs';
 import { openHostRun, settleHostRun } from './review-rounds.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
+import { checkMode } from './orchestrator/retire.mjs';
 import { publishPhase } from './delivery-state.mjs';
 import { releaseVerificationFile } from './pack-release.mjs';
 
@@ -1436,6 +1437,224 @@ test('AE4 closeout: only the closed run of the confirmed Ship head, with --close
   const receipt = readJson(path.join(f.root, 'consumed/MONO-423-a1/retired.json'));
   assert.equal(receipt.deployHead, H); assert.equal(receipt.links.closeout, 'https://linear.app/darkdepot/issue/MONO-423#comment-x');
   assert.ok(receipt.deployRun.closedAt);
+});
+
+const deployCliScript = fileURLToPath(new URL('./deploy.mjs', import.meta.url));
+const extractHintCommands = stdout => [...stdout.matchAll(/`([^`]+)`/gu)].map(match => match[1]);
+const runHintCommand = (f, command) => spawnSync('/bin/sh', ['-c', command], {
+  encoding: 'utf8',
+  env: { ...process.env, PATH: `${f.root}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}` },
+});
+
+test('MONO-603 direct merge outside mono:deploy with matching Ship head: retire hints ready backfill commands, backfill succeeds, closeout retires cleanly', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  const entry = manage(f, 1);
+  const workersFile = path.join(f.root, 'workers.json');
+  atomicJson(workersFile, { ...readJson(workersFile), 'MONO-423': { ...entry, config: f.config } });
+  f.mutate(s => { s.merged = true; s.head = H; s.merge = M; });
+
+  const refused = retire(f, 1, 'closeout');
+  assert.equal(refused.status, 2, refused.stdout + refused.stderr);
+  assert.match(refused.stdout, /the deploy run of the Ship head a{40} is absent/u);
+  assert.match(refused.stdout, /нет записи выкладки для коммита Ship/u);
+  assert.doesNotMatch(refused.stdout, /<config-file>|<owner\/repo>/u);
+  const commands = extractHintCommands(refused.stdout);
+  assert.equal(commands.length, 2, `expected merge + outcome commands in: ${refused.stdout}`);
+  assert.match(commands[0], /deploy\.mjs merge .*--already-merged$/u);
+  assert.match(commands[1], /deploy\.mjs outcome /u);
+  assert.equal(fs.existsSync(path.join(f.root, 'landing/deploy', `${H}.json`)), false);
+  assert.equal(readJson(workersFile)['MONO-423']?.attempt, 1);
+
+  const merged = runHintCommand(f, commands[0]);
+  assert.equal(merged.status, 0, merged.stdout + merged.stderr);
+  assert.equal(JSON.parse(merged.stdout).state, 'merged');
+  assert.equal(JSON.parse(merged.stdout).merge, M);
+  assert.equal(merges(f), 0, 'backfill must never call gh pr merge');
+  assert.equal(readJson(path.join(f.root, 'landing/deploy', `${H}.json`)).merge, M);
+
+  const closed = runHintCommand(f, commands[1]);
+  assert.equal(closed.status, 0, closed.stdout + closed.stderr);
+  const outcome = JSON.parse(closed.stdout);
+  assert.equal(outcome.state, 'closed');
+  assert.equal(outcome.outcome, 'влито, ждёт выпуска');
+
+  const done = retire(f, 1, 'closeout');
+  assert.equal(done.status, 0, done.stdout + done.stderr);
+  assert.match(done.stdout, /a1 retired \(closeout\)/u);
+  const receipt = readJson(path.join(f.root, 'consumed/MONO-423-a1/retired.json'));
+  assert.equal(receipt.deployHead, H);
+  assert.equal(receipt.deployRun.merge, M);
+  assert.ok(receipt.deployRun.closedAt);
+  assert.equal(readJson(workersFile)['MONO-423'], undefined);
+});
+
+test('MONO-603 direct merge with different head than Ship certificate: deploy refuses with reason and writes no deploy run', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  const entry = manage(f, 1);
+  const workersFile = path.join(f.root, 'workers.json');
+  atomicJson(workersFile, { ...readJson(workersFile), 'MONO-423': { ...entry, config: f.config } });
+  f.mutate(s => { s.merged = true; s.head = F; s.merge = M; });
+
+  const refused = retire(f, 1, 'closeout');
+  assert.equal(refused.status, 2, refused.stdout + refused.stderr);
+  const [mergeCmd, outcomeCmd] = extractHintCommands(refused.stdout);
+  assert.ok(mergeCmd && outcomeCmd);
+
+  const badMerge = runHintCommand(f, mergeCmd);
+  assert.equal(badMerge.status, 1, badMerge.stdout + badMerge.stderr);
+  assert.match(badMerge.stderr, new RegExp(`head changed: merged PR #1 has head ${F}, Ship certificate has ${H}`, 'u'));
+  assert.equal(merges(f), 0);
+  assert.equal(fs.existsSync(path.join(f.root, 'landing/deploy', `${H}.json`)), false);
+  assert.equal(fs.existsSync(path.join(f.root, 'landing/deploy', `${F}.json`)), false);
+
+  const badOutcome = runHintCommand(f, outcomeCmd);
+  assert.equal(badOutcome.status, 1);
+  assert.match(badOutcome.stderr, /merged run required/u);
+
+  const stillRefused = retire(f, 1, 'closeout');
+  assert.equal(stillRefused.status, 2);
+  assert.equal(readJson(workersFile)['MONO-423']?.attempt, 1);
+});
+
+test('MONO-603 backfill guards: open PR never merges, missing --already-merged refuses, unclosed run hints outcome only, legacy config placeholder and config mismatch guard', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  const entry = manage(f, 1);
+  const workersFile = path.join(f.root, 'workers.json');
+  const runCli = args => spawnSync(process.execPath, [deployCliScript, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${f.root}${path.delimiter}${process.env.PATH}` },
+  });
+
+  // Legacy entry without entry.config: hint shows --config placeholder, passing --config works.
+  let r = retire(f, 1, 'closeout');
+  assert.equal(r.status, 2);
+  assert.match(r.stdout, /--config <config-file>/u);
+
+  // Merge without --already-merged refuses before touching GitHub.
+  let res = runCli(['merge', '--root', f.root, '--issue', 'MONO-423', '--attempt', '1', '--config', f.config]);
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /requires --already-merged/u);
+  assert.equal(f.read().calls.length, 0);
+
+  // --already-merged on an open PR refuses without merging or writing a run.
+  res = runCli(['merge', '--root', f.root, '--issue', 'MONO-423', '--attempt', '1', '--config', f.config, '--already-merged']);
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /PR #1 is not merged yet/u);
+  assert.equal(merges(f), 0);
+  assert.equal(fs.existsSync(path.join(f.root, 'landing/deploy', `${H}.json`)), false);
+
+  // --already-merged is rejected on outcome.
+  res = runCli(['outcome', '--root', f.root, '--issue', 'MONO-423', '--attempt', '1', '--config', f.config, '--already-merged']);
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /--already-merged is valid only with merge/u);
+
+  // Recorded entry.config refuses a conflicting --config override.
+  atomicJson(workersFile, { ...readJson(workersFile), 'MONO-423': { ...entry, config: f.config } });
+  const otherConfig = path.join(f.root, 'other-config.json');
+  fs.writeFileSync(otherConfig, fs.readFileSync(f.config, 'utf8'));
+  res = runCli(['merge', '--root', f.root, '--issue', 'MONO-423', '--attempt', '1', '--config', otherConfig, '--already-merged']);
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /differs from recorded attempt config/u);
+
+  // Merged-but-unclosed run: retire hints only outcome, and running it unlocks closeout.
+  f.mutate(s => { s.merged = true; s.head = H; s.merge = M; });
+  res = runCli(['merge', '--root', f.root, '--issue', 'MONO-423', '--attempt', '1', '--already-merged']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  r = retire(f, 1, 'closeout');
+  assert.equal(r.status, 2);
+  assert.match(r.stdout, /not closed with an outcome/u);
+  const outcomeOnly = extractHintCommands(r.stdout);
+  assert.equal(outcomeOnly.length, 1);
+  assert.match(outcomeOnly[0], /deploy\.mjs outcome /u);
+  assert.doesNotMatch(outcomeOnly[0], /--already-merged/u);
+  const closed = runHintCommand(f, outcomeOnly[0]);
+  assert.equal(closed.status, 0, closed.stdout + closed.stderr);
+  assert.equal(retire(f, 1, 'closeout').status, 0);
+
+  // Retired attempt refuses backfill.
+  res = runCli(['merge', '--root', f.root, '--issue', 'MONO-423', '--attempt', '1', '--already-merged']);
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /attempt 1 is retired/u);
+});
+
+test('MONO-603 checkMode + deploy.mjs CLI end-to-end (including space in root path, head mismatch, and unclosed run)', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  const spacedRoot = path.join(f.root, 'state root');
+  fs.mkdirSync(spacedRoot, { recursive: true });
+  const spaced = { ...f, root: spacedRoot, request: { ...f.request, root: spacedRoot } };
+  const entry = manage(spaced, 1);
+  const workersFile = path.join(spacedRoot, 'workers.json');
+  const updatedEntry = { ...entry, config: f.config };
+  atomicJson(workersFile, { ...readJson(workersFile), 'MONO-423': updatedEntry });
+
+  // 1. Direct merge with different head -> checkMode hints ready commands, deploy refuses with reason and writes no run.
+  f.mutate(s => { s.merged = true; s.head = F; s.merge = M; });
+  const closeoutOpts = { root: spacedRoot, issue: 'MONO-423', attempt: 1, mode: 'closeout', closeout: 'https://linear.app/darkdepot/issue/MONO-423#comment-x', repair: null };
+  let hintError;
+  assert.throws(() => checkMode(closeoutOpts, updatedEntry), error => { hintError = error.message; return true; });
+  assert.match(hintError, /the deploy run of the Ship head a{40} is absent/u);
+  assert.match(hintError, /нет записи выкладки для коммита Ship/u);
+  const [mergeCmd, outcomeCmd] = extractHintCommands(hintError);
+  assert.ok(mergeCmd.includes(`'${spacedRoot}'`), `expected quoted spaced root in: ${mergeCmd}`);
+  assert.doesNotMatch(mergeCmd, /<config-file>|<owner\/repo>/u);
+
+  const badMerge = runHintCommand(f, mergeCmd);
+  assert.equal(badMerge.status, 1, badMerge.stdout + badMerge.stderr);
+  assert.match(badMerge.stderr, new RegExp(`head changed: merged PR #1 has head ${F}, Ship certificate has ${H}`, 'u'));
+  assert.equal(merges(f), 0);
+  assert.equal(fs.existsSync(path.join(spacedRoot, 'landing/deploy', `${H}.json`)), false);
+  assert.equal(fs.existsSync(path.join(spacedRoot, 'landing/deploy', `${F}.json`)), false);
+
+  // 2. Open PR -> --already-merged refuses without calling gh pr merge or creating a run.
+  f.mutate(s => { s.merged = false; s.head = H; });
+  const openMerge = runHintCommand(f, mergeCmd);
+  assert.equal(openMerge.status, 1, openMerge.stdout + openMerge.stderr);
+  assert.match(openMerge.stderr, /PR #1 is not merged yet/u);
+  assert.equal(merges(f), 0);
+  assert.equal(fs.existsSync(path.join(spacedRoot, 'landing/deploy', `${H}.json`)), false);
+
+  // 3. Direct merge with matching Ship head -> hinted merge records run, checkMode hints outcome only, hinted outcome closes run, checkMode passes.
+  f.mutate(s => { s.merged = true; s.head = H; s.merge = M; });
+  const goodMerge = runHintCommand(f, mergeCmd);
+  assert.equal(goodMerge.status, 0, goodMerge.stdout + goodMerge.stderr);
+  assert.equal(JSON.parse(goodMerge.stdout).state, 'merged');
+  assert.equal(merges(f), 0);
+
+  let unclosedError;
+  assert.throws(() => checkMode(closeoutOpts, updatedEntry), error => { unclosedError = error.message; return true; });
+  assert.match(unclosedError, /not closed with an outcome/u);
+  const outcomeOnly = extractHintCommands(unclosedError);
+  assert.equal(outcomeOnly.length, 1);
+  assert.equal(outcomeOnly[0], outcomeCmd);
+
+  const closed = runHintCommand(f, outcomeOnly[0]);
+  assert.equal(closed.status, 0, closed.stdout + closed.stderr);
+  assert.equal(JSON.parse(closed.stdout).outcome, 'влито, ждёт выпуска');
+
+  const verdict = checkMode(closeoutOpts, updatedEntry);
+  assert.equal(verdict.head, H);
+  assert.equal(verdict.run.merge, M);
+  assert.equal(verdict.run.outcome, 'влито, ждёт выпуска');
+  assert.ok(verdict.run.closedAt);
+
+  // 4. Conflicting --config and missing --already-merged refuse cleanly.
+  const runCli = args => spawnSync(process.execPath, [deployCliScript, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${f.root}${path.delimiter}${process.env.PATH}` },
+  });
+  const missingFlag = runCli(['merge', '--root', spacedRoot, '--issue', 'MONO-423', '--attempt', '1']);
+  assert.equal(missingFlag.status, 1);
+  assert.match(missingFlag.stderr, /requires --already-merged/u);
+
+  const otherConfig = path.join(f.root, 'other-config.json');
+  fs.writeFileSync(otherConfig, fs.readFileSync(f.config, 'utf8'));
+  const wrongConfig = runCli(['merge', '--root', spacedRoot, '--issue', 'MONO-423', '--attempt', '1', '--config', otherConfig, '--already-merged']);
+  assert.equal(wrongConfig.status, 1);
+  assert.match(wrongConfig.stderr, /differs from recorded attempt config/u);
+
+  const wrongRepo = runCli(['merge', '--root', spacedRoot, '--issue', 'MONO-423', '--attempt', '1', '--repo', 'other/repo', '--already-merged']);
+  assert.equal(wrongRepo.status, 1);
+  assert.match(wrongRepo.stderr, /differs from recorded attempt repo/u);
 });
 
 test('AE4 rolled back web target: no outcome refuses, closeout needs --repair matching the rollback record, record kept; no record refuses', async t => {

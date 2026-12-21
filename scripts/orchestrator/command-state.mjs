@@ -8,7 +8,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, syncDir, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, MODEL_CAUSE, INFRA_CAUSES } from "../runtime.mjs";
+import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, syncDir, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, MODEL_CAUSE, INFRA_CAUSES, resolvedLocation } from "../runtime.mjs";
 import { configParseDeath } from "../transports/codex-linear.mjs";
 import { workerDeaths } from "./worker-deaths.mjs";
 import { validatePhase, requirePredecessors } from "../delivery-state.mjs";
@@ -274,6 +274,53 @@ function qaConfig(root, entry, provided) {
   if (provided !== undefined && canonical(current) !== canonical(provided) && canonical(gate) !== canonical(provided))
     throw new Error('QA: host configuration mismatch');
   return gate;
+}
+
+export function attemptDeployContext(root, entry, report, overrides = {}) {
+  const { config: overrideConfig, repo: overrideRepo } = overrides;
+  const normalizedRoot = path.isAbsolute(root ?? "") ? path.resolve(root) : root;
+  let trustedConfig = null;
+  if (typeof entry?.config === "string" && path.isAbsolute(entry.config)) {
+    trustedConfig = entry.config;
+  } else if (entry?.pins && typeof entry.pins.file === "string" && path.isAbsolute(entry.pins.file)) {
+    const launchFile = path.join(path.dirname(entry.pins.file), "spawn.json");
+    if (fs.existsSync(launchFile)) {
+      const launch = readJson(launchFile);
+      const launchRoot = typeof launch.root === "string" && path.isAbsolute(launch.root) ? path.resolve(launch.root) : launch.root;
+      if (launchRoot !== normalizedRoot || launch.issue !== entry.issue || launch.attempt !== entry.attempt ||
+          launch.worktree !== entry.worktree || canonical(launch.pins) !== canonical(entry.pins))
+        throw new Error("deploy: host configuration launch identity mismatch");
+      if (typeof launch.config === "string" && path.isAbsolute(launch.config)) trustedConfig = launch.config;
+    }
+  }
+  let discoveredConfig = null;
+  if (!trustedConfig && typeof entry?.worktree === "string" && path.isAbsolute(entry.worktree)) {
+    const wt = path.resolve(entry.worktree);
+    if (path.basename(path.dirname(wt)) === ".worktrees") {
+      const candidate = path.join(path.dirname(path.dirname(wt)), ".agents", "mono-workflow.config.json");
+      if (fs.existsSync(candidate)) discoveredConfig = candidate;
+    }
+  }
+  let config = trustedConfig ?? discoveredConfig;
+  if (overrideConfig !== undefined) {
+    if (!path.isAbsolute(overrideConfig)) throw new Error("deploy: absolute --config path required");
+    if (config && resolvedLocation(overrideConfig) !== resolvedLocation(config))
+      throw new Error(`deploy: --config (${overrideConfig}) differs from recorded attempt config (${config})`);
+    config ??= overrideConfig;
+  }
+  const binding = validateShipCertificate(report);
+  let trustedRepo = binding.repo ?? null;
+  if (!trustedRepo && entry?.pins) {
+    const pins = effectivePins(entry);
+    if (typeof pins.shipRepo === "string" && /^[\w.-]+\/[\w.-]+$/u.test(pins.shipRepo)) trustedRepo = pins.shipRepo;
+  }
+  let repo = trustedRepo;
+  if (overrideRepo !== undefined) {
+    if (!/^[\w.-]+\/[\w.-]+$/u.test(overrideRepo)) throw new Error("deploy: --repo must be OWNER/REPO");
+    if (repo && overrideRepo !== repo) throw new Error(`deploy: --repo (${overrideRepo}) differs from recorded attempt repo (${repo})`);
+    repo ??= overrideRepo;
+  }
+  return { config, repo, pr: binding.pr };
 }
 
 export function landedShip(root, entry, repo, config) {

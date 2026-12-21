@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, canonical, digest, readJson, flags, isMain, withLock, withLockSync, shipBotChecks } from './runtime.mjs';
+import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync, shipBotChecks } from './runtime.mjs';
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
@@ -16,7 +16,8 @@ import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHo
 import { productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
-import { confirmedShip, retireState, effectivePins } from './orchestrator/command-state.mjs';
+import { commandFlags, allowedFlags, registryEntry, confirmedShip, retireState, effectivePins, attemptDeployContext } from './orchestrator/command-state.mjs';
+import { checkStandaloneWorktree } from './orchestrator/retire.mjs';
 import { measureChangeSize, measureChangeSizeFromPrFiles, formatSizeLine, attributePathsFor, exclusionCategory } from './change-size.mjs';
 
 // MONO-542: a managed Issue (its key in attempts.json) merges only the request of its registered attempt
@@ -285,6 +286,7 @@ export async function runDeploy(command, request, clock = {}) {
   if (typeof request.certificate === 'string') request = { ...request, certificate: shipCertificateCore(request.certificate) };
   need(path.isAbsolute(request.root ?? '') && path.isAbsolute(request.config ?? '') && path.isAbsolute(request.worktree ?? ''), 'absolute root/config/worktree required');
   need(/^[\w.-]+\/[\w.-]+$/.test(request.repo ?? '') && SHA.test(request.head ?? '') && /^[A-Z][A-Z0-9]*-\d+$/.test(request.issue ?? ''), 'repo, head and issue required');
+  need(request.alreadyMerged === undefined || typeof request.alreadyMerged === 'boolean', 'alreadyMerged must be boolean');
   // MONO-532 (U9): the tester switch and a recipe the pack wrote come from the choices file too; the rest is the main file's.
   let config = readGateConfig(request.config);
   const started = now(); // No block: merge after the same gates, honest «не проверено».
@@ -460,7 +462,10 @@ export async function runDeploy(command, request, clock = {}) {
     if (command === 'merge') {
       const binding = validateShipCertificate({ issue: request.issue, head: request.head, certificate: request.certificate }, request.repo);
       const pr = gh(`repos/${request.repo}/pulls/${binding.pr}`);
-      need(pr.head?.sha === request.head, 'head changed; back to Ship');
+      if (request.alreadyMerged) need(pr.merged === true, `PR #${binding.pr} is not merged yet; --already-merged only records an already-merged PR`);
+      need(pr.head?.sha === request.head, pr.merged
+        ? `head changed: merged PR #${binding.pr} has head ${pr.head?.sha ?? 'unknown'}, Ship certificate has ${request.head}; back to Ship`
+        : 'head changed; back to Ship');
       need(pr.state === 'open' || pr.merged === true, 'PR is not open');
       const entry = !pr.merged ? requireCurrentAttempt(request) : null;
       // A head superseded before it merged (MONO-529) that comes back as the PR head starts a fresh run.
@@ -1392,8 +1397,86 @@ export async function runDeploy(command, request, clock = {}) {
   return landing?.code === 2 ? { ...state, reason: 'проверка main ещё идёт, повтори merge' } : state;
 }
 
+export function requestFromAttempt({ root, issue, attempt, config, repo, alreadyMerged = false }) {
+  need(path.isAbsolute(root ?? ''), 'absolute --root required');
+  const normalizedRoot = path.resolve(root);
+  need(/^[A-Z][A-Z0-9]*-\d+$/.test(issue ?? ''), 'valid --issue KEY required');
+  need(Number.isSafeInteger(attempt) && attempt >= 1, 'positive integer --attempt required');
+  const retired = retireState(normalizedRoot, issue, attempt);
+  need(!retired.unfinished, `attempt ${attempt} has an unfinished retire plan`);
+  need(!retired.retired, `attempt ${attempt} is retired`);
+  let entry;
+  try { entry = registryEntry(normalizedRoot, issue, attempt); }
+  catch (error) { need(false, error.message); }
+  need(path.isAbsolute(entry.worktree ?? ''), 'attempt worktree path required');
+  try { checkStandaloneWorktree(entry); }
+  catch (error) { need(false, error.message); }
+  let report;
+  try { ({ report } = confirmedShip(normalizedRoot, entry)); }
+  catch (error) { need(false, `no confirmed green Ship of attempt ${attempt}: ${error.message}`); }
+  let resolved;
+  try { resolved = attemptDeployContext(normalizedRoot, entry, report, { config, repo }); }
+  catch (error) { need(false, error.message.replace(/^deploy:\s*/u, '')); }
+  need(resolved.config, 'attempt config unavailable; pass --config FILE');
+  need(resolved.repo, 'attempt repository unavailable; pass --repo OWNER/REPO');
+  return {
+    root: normalizedRoot,
+    config: resolved.config,
+    worktree: entry.worktree,
+    repo: resolved.repo,
+    issue,
+    head: report.head,
+    certificate: report.certificate,
+    workerAttempt: attempt,
+    ...(alreadyMerged ? { alreadyMerged: true } : {}),
+  };
+}
+
+export function parseDeployCli(argv) {
+  const [command, ...rest] = argv;
+  if (!command || command === '--help' || rest.includes('--help')) return { help: true };
+  need(['merge', 'prove', 'local', 'check', 'rollback', 'return', 'outcome'].includes(command), 'unknown command');
+  let args;
+  try {
+    args = commandFlags(rest, ['already-merged']);
+    allowedFlags(args, ['request', 'root', 'issue', 'attempt', 'config', 'repo', 'already-merged']);
+  } catch (error) {
+    need(false, error.message);
+  }
+  const attemptFlags = ['root', 'issue', 'attempt', 'config', 'repo'].filter(key => args[key] !== undefined);
+  if (args['already-merged'] && command !== 'merge') need(false, '--already-merged is valid only with merge');
+  if (args.request !== undefined) {
+    need(attemptFlags.length === 0, 'use either --request FILE or --root/--issue/--attempt, not both');
+    const request = readJson(args.request);
+    need(request && typeof request === 'object' && !Array.isArray(request), 'request JSON must be an object');
+    return { help: false, command, request: args['already-merged'] ? { ...request, alreadyMerged: true } : request };
+  }
+  need(attemptFlags.length > 0, '--request FILE (or --root --issue --attempt for merge --already-merged / outcome) required');
+  need(['merge', 'outcome'].includes(command), '--root/--issue/--attempt is supported only for merge --already-merged and outcome; use --request FILE');
+  if (command === 'merge') need(args['already-merged'] === true, 'merge without --request requires --already-merged; use --request FILE for a live merge');
+  need(/^[1-9]\d*$/u.test(args.attempt ?? ''), 'positive integer --attempt required');
+  const request = requestFromAttempt({
+    root: args.root,
+    issue: args.issue,
+    attempt: Number(args.attempt),
+    config: args.config,
+    repo: args.repo,
+    alreadyMerged: command === 'merge',
+  });
+  return { help: false, command, request };
+}
+
+const DEPLOY_USAGE = 'deploy.mjs merge|prove|local|check|rollback|return|outcome --request FILE (see skills/deploy/references/)\n' +
+  '  backfill already-merged PR: deploy.mjs merge --root DIR --issue KEY --attempt N [--config FILE] [--repo OWNER/REPO] --already-merged\n' +
+  '  close backfilled run:       deploy.mjs outcome --root DIR --issue KEY --attempt N [--config FILE] [--repo OWNER/REPO]';
+
 if (isMain(import.meta.url)) {
-  const [command, ...rest] = process.argv.slice(2), args = flags(rest);
-  if (command === '--help' || !command) console.log('deploy.mjs merge|prove|local|check|rollback|return|outcome --request FILE (see skills/deploy/references/)');
-  else runDeploy(command, readJson(args.request)).then(result => console.log(JSON.stringify(result))).catch(error => { console.error(error.message); process.exitCode = 1; });
+  try {
+    const parsed = parseDeployCli(process.argv.slice(2));
+    if (parsed.help) console.log(DEPLOY_USAGE);
+    else runDeploy(parsed.command, parsed.request).then(result => console.log(JSON.stringify(result))).catch(error => { console.error(error.message); process.exitCode = 1; });
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
 }
