@@ -19,7 +19,7 @@ import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
-import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot } from './workbench-install.mjs';
+import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot } from './workbench-install.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 import { parseGithubRepo, readAndValidateReleaseRecord, readCommitVerificationStatus, releaseVerificationRequired } from './pack-release.mjs';
 
@@ -140,7 +140,7 @@ function isRecordedDowngrade(expected, before, journal = {}) {
 function withPackAdmission(options, expected, before, inspections, installLock, action, overrides = {}, journal = {}) {
   const settingsLock = settingsLockFile(options.config);
   const underSettings = check => withInstallerSettings(options, installLock, check);
-  const guardedAction = () => { checkPackReleaseVerification(options, expected, overrides); return action(); };
+  const guardedAction = state => { checkPackReleaseVerification(options, expected, overrides); return action(state); };
   const connected = config => qaBeforeMerge(config) && qaRecipeSource(config);
   const record = underSettings(() => {
     const config = readGateConfig(options.config);
@@ -189,9 +189,9 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
       const certificate = saved ?? (options.shipCertificate ? fs.readFileSync(options.shipCertificate, 'utf8') : null);
       if (typeof certificate !== 'string' || !certificate.trim()) throw new Error(`${record.issue}: нужен сертификат Ship`);
       requireQaPassed({ root: options.root, config, issue: record.issue, head: record.head, shipCertificate: shipCertificateCore(certificate),
-        state, legacyPublications: legacyPublicationsAtAdmission(options.root, issues, recipeSource) });
+        state, legacyPublications: legacyPublicationsAtAdmission(options.root, issues, recipeSource, state) });
     }
-    return guardedAction();
+    return guardedAction(state);
   }));
 }
 
@@ -683,11 +683,15 @@ async function installMultiPlace(input, overrides = {}) {
         return true;
       };
       const retired = history.flatMap(record => optional(path.join(installDir, `${record.tag}.progress.json`), {}).removedPlaces ?? []);
+      const activeWorkbench = wb && !progress.outcome && progress.workbench ? progress.workbench.places.map(row => row.place) : [];
       const required = wb ? [...wb.dirs, activeCodex] : [];
       const exclude = options.removePlaces.map(wb ? profilePath : value => path.resolve(value));
       if (exclude.some(dir => required.some(req => samePathEntry(req, dir)) || wb && samePathEntry(profilePath(activeCodex), dir)))
         throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
-      const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].map(dir => path.resolve(dir)).filter(dir => !required.some(req => samePathEntry(req, dir))).concat(exclude))];
+      const removed = [...new Set([
+        ...retired.filter(dir => !activeWorkbench.some(active => samePathEntry(active, dir))),
+        ...(progress.removedPlaces ?? []),
+      ].map(dir => path.resolve(dir)).filter(dir => !required.some(req => samePathEntry(req, dir))).concat(exclude))];
       const commonPrefix = (left, right) => {
         const a = left.split(path.sep), b = right.split(path.sep);
         let i = 0;
@@ -735,7 +739,7 @@ async function installMultiPlace(input, overrides = {}) {
         places.push({ kind: 'codex', place: activeCodex });
         if (places.some(place => resolvedLocation(place.place) === resolvedLocation(places.at(-1).place) && place.kind !== places.at(-1).kind)) throw new Error('Claude and Codex places must be separate directories');
       }
-      const remembered = [...history.flatMap(record => record.places), ...(baseline?.places ?? [])];
+      const remembered = [...history.flatMap(record => record.places), ...(baseline?.places ?? []), ...(!progress.outcome && progress.workbench?.places ? progress.workbench.places : [])];
       for (const prior of remembered) {
         if (isRemoved(prior.place)) continue;
         const current = places.find(place => resolvedLocation(place.place) === resolvedLocation(prior.place) || samePathEntry(place.place, prior.place));
@@ -758,7 +762,7 @@ async function installMultiPlace(input, overrides = {}) {
         }
         checkInstallPaths(wb, expected, [...places, { kind: 'codex', place: activeCodex }]);
         if (!progress.outcome && progress.workbench?.agents) {
-          const pinned = progress.workbench.agents;
+          const pinned = progress.workbench.agents.filter(row => !isRemoved(row.dir));
           if (pinned.length !== wb.profiles.length || pinned.some(({ dir, agents, identity }, i) =>
               dir !== wb.profiles[i].dir || agents !== wb.profiles[i].agents ||
               identity && canonical(identity) !== canonical(wb.profiles[i].identity)))
@@ -978,6 +982,10 @@ async function installMultiPlace(input, overrides = {}) {
       }
       if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex))
         throw new Error('Workbench: resume the installation with the original product settings');
+      progress.removedPlaces = removed;
+      if (wb && !progress.outcome && progress.workbench) {
+        withInstallerSettings(options, installLock, () => retireWorkbenchPlaces(wb, progress.workbench, isRemoved, persist));
+      }
       const recovery = progress.workbench?.places ?? baseline.places;
       const rollbackRelease = place => {
         const { previous: prior, project } = recovery.find(row => row.place === place.place);
@@ -992,7 +1000,6 @@ async function installMultiPlace(input, overrides = {}) {
         if (scoped.sha !== project.sha) throw new Error('Workbench: изменился тег проекта');
         return { ...desired, project: { ...scoped, folder: project.folder } };
       };
-      progress.removedPlaces = removed;
       if (progress.outcome === 'rolled-back') { progress.phase = 'install'; delete progress.reason; }
       delete progress.outcome;
       progress.pauseControl = saved; progress.pauseActive = true; persist();
@@ -1130,11 +1137,11 @@ async function installMultiPlace(input, overrides = {}) {
       try {
         if (progress.phase !== 'rollback' && options.wave && !closedWave && (await host.verifyDrain(drainArgs, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain verify refused installation');
         if (progress.phase !== 'rollback') {
-          let admitted = false, verifyWorkbench;
+          let admitted = false, admittedState, verifyWorkbench;
           try {
             const current = places.map(place => ({ ...place, entries: installedEntries(place, options.env, options.wave) }));
             const inspections = places.map(place => inspect(place, expected, options));
-            admit(() => {
+            admit(state => {
               if (canonical(workbenchLocation(options)) !== canonical(wb))
                 throw new Error('Workbench: product changed during installation');
               if (wb) checkInstallPaths(wb, expected, [...places, { kind: 'codex', place: activeCodex }]);
@@ -1142,13 +1149,15 @@ async function installMultiPlace(input, overrides = {}) {
               // proves the copies that we are about to replace.
               for (const place of current) if (place.kind === 'codex') previousState(place);
               admitted = true;
+              admittedState = state;
               // Synchronous replacements hold Deploy's QA and settings locks
               // until the final place has been verified.
               reconcile(false);
               if (wb) verifyWorkbench = publishWorkbench(wb, progress.workbench, persist, result.places, expected);
             }, inspections, current);
             if (expected.tree.has('scripts/qa-publication.mjs')) {
-              const recorded = recordLegacyQaPublications(watcherConfigs);
+              const recorded = recordLegacyQaPublications(watcherConfigs.map(entry =>
+                entry.root === root && admittedState ? { ...entry, state: admittedState } : entry));
               result.legacyQaPublications = recorded.written;
               if (recorded.errors.length) throw new Error(`legacy QA snapshot: ${recorded.errors.join('; ')}`);
             }

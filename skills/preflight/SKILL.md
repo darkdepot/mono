@@ -35,10 +35,12 @@ comments/certificates, worker snapshot/Linear Writes rules.
    artifacts/risk escalation → drift-candidate/fallback; stale context blocks.
 2. Targeted checks; disclose unavailable/manual/browser/mobile/prod/acceptance.
    Final diff/approved risk: higher wins.
-3. `review round`: the orchestrator's collection runs it read-only on the
-   committed head with [role:code-review](references/model-policy.md#roles);
-   [role:code-review-checker](references/model-policy.md#roles) rechecks only
-   P0/P1 of a risky task. No in-worker review or substitute.
+3. `review round`: read-only collection on committed head with
+   [role:code-review](references/model-policy.md#roles);
+   [role:code-review-checker](references/model-policy.md#roles) checks
+   `risky` P0/P1, urgent any-bot PR remarks (managed on-demand Greptile or
+   `remark-check` escalation) and task-change P0/P1 remarks (either path).
+   No in-worker review/substitute.
 4. Commit, verify, send `workerVerification` (skip with `hostVerification`/`ciVerification`;
    `ciVerification` alone: only on fallback refusal, new request); first: `scripts/ship-pr.mjs open`
    (draft, once; templates/pr-body.md). Later: `push`, `remarks` (fixed in `prRemarks`).
