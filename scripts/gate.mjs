@@ -1675,14 +1675,28 @@ function expectedBotChecks(policy, snapshot = {}) {
   if (policy.shipBotMode === 'own' && !names.includes(GREPTILE_CHECK)) return [...names, GREPTILE_CHECK];
   return names;
 }
+function excludedGreptileChecks(policy, snapshot = {}) {
+  const names = policy.botChecks ?? BOTS.ship;
+  if (!['none', 'on-demand'].includes(policy.shipBotMode)) return [];
+  return names.filter(name => name !== GREPTILE_CHECK && solelyGreptileObserved(name, snapshot));
+}
 export function advanceBotWait(previous, snapshot, policy, now) {
   requireThat(!previous || ((previous.startedAt === null || (Number.isFinite(previous.startedAt) && previous.startedAt <= now)) &&
-    [null, 'ответил', 'молчал', 'нет'].includes(previous.outcome)), 'invalid bot clock');
+    [null, 'ответил', 'молчал', 'нет'].includes(previous.outcome) &&
+    (previous.skippedGreptile === undefined || (Array.isArray(previous.skippedGreptile) && previous.skippedGreptile.every(name => typeof name === 'string')))),
+    'invalid bot clock');
   const state = previous ? { ...previous } : { startedAt: null, outcome: null };
   const names = expectedBotChecks(policy, snapshot);
-  if (!names.length) return { ...state, outcome: 'нет' };
-  if (state.outcome === 'нет') state.outcome = null;
-  if (state.outcome) return state;
+  const skipped = excludedGreptileChecks(policy, snapshot);
+  const withSkipped = next => {
+    if (skipped.length) next.skippedGreptile = skipped;
+    else delete next.skippedGreptile;
+    return next;
+  };
+  if (!names.length) return withSkipped({ ...state, outcome: 'нет' });
+  const reopened = state.outcome === 'нет' || names.some(name => state.skippedGreptile?.includes(name));
+  if (reopened) state.outcome = null;
+  if (state.outcome) return withSkipped(state);
   const required = requiredShipChecks(snapshot, policy);
   const candidates = [snapshot, ...(snapshot.ciHistory ?? [])].filter(candidate => candidate === snapshot ||
     Date.parse(candidate.headStartedAt) >= (snapshot.botSince ?? 0) || candidate.checks.some(check =>
@@ -1719,7 +1733,7 @@ export function advanceBotWait(previous, snapshot, policy, now) {
       inWindow(Date.parse(item.submitted_at))));
   if (replied) state.outcome = 'ответил';
   else if (now >= deadline || policy.botUnavailable?.trim()) state.outcome = 'молчал';
-  return state;
+  return withSkipped(state);
 }
 export function botRemarkDigest(comment) { return digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }); }
 export function evaluateShip(snapshot, judgment, policy = {}, verifiedBotFix = null) {

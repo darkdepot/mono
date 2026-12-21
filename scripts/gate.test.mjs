@@ -3819,7 +3819,8 @@ test('MONO-633: Ship excludes all Greptile app checks from bot wait and evaluate
   for (const shipBotMode of ['on-demand', 'none']) {
     const policy = { shipBotMode, botChecks: ['Greptile Review', 'Greptile Security Review'] };
     const wait = advanceBotWait(null, s, policy, now);
-    assert.deepEqual(wait, { startedAt: null, outcome: 'нет' }, `${shipBotMode}: must not wait on Greptile Security Review`);
+    assert.deepEqual(wait, { startedAt: null, outcome: 'нет', skippedGreptile: ['Greptile Security Review'] },
+      `${shipBotMode}: must not wait on Greptile Security Review`);
     assert.equal(combinedBotOutcome(wait.outcome, 'нет'), 'нет');
     assert.equal(evaluateShip(s, judgment(), policy), 'all ship conditions satisfied',
       `${shipBotMode}: red Greptile Security Review must not block or pend evaluateShip`);
@@ -3828,13 +3829,13 @@ test('MONO-633: Ship excludes all Greptile app checks from bot wait and evaluate
   // 2. Also recognised by Greptile app id (867647) and across ciHistory when absent on the newer head.
   const byAppId = { ...s, checks: [ci, { ...greptileSecurity, name: 'Custom Greptile Check', checkSuite: { app: { id: 867647 } } }] };
   assert.deepEqual(advanceBotWait(null, byAppId, { shipBotMode: 'on-demand', botChecks: ['Custom Greptile Check'] }, now),
-    { startedAt: null, outcome: 'нет' });
+    { startedAt: null, outcome: 'нет', skippedGreptile: ['Custom Greptile Check'] });
   assert.equal(evaluateShip(byAppId, judgment(), { shipBotMode: 'on-demand', botChecks: ['Custom Greptile Check'] }),
     'all ship conditions satisfied');
 
   const fromHistory = { ...s, checks: [ci], mergeStateStatus: 'CLEAN', ciHistory: [{ head: 'b'.repeat(40), checks: [greptileSecurity] }] };
   assert.deepEqual(advanceBotWait(null, fromHistory, { shipBotMode: 'on-demand', botChecks: ['Greptile Security Review'] }, now),
-    { startedAt: null, outcome: 'нет' });
+    { startedAt: null, outcome: 'нет', skippedGreptile: ['Greptile Security Review'] });
   assert.equal(evaluateShip(fromHistory, judgment(), { shipBotMode: 'on-demand', botChecks: ['Greptile Security Review'] }),
     'all ship conditions satisfied');
 
@@ -3845,7 +3846,9 @@ test('MONO-633: Ship excludes all Greptile app checks from bot wait and evaluate
   const devinGreen = { __typename: 'CheckRun', name: 'Devin Review', head, status: 'COMPLETED', conclusion: 'SUCCESS',
     completedAt: new Date(now - 2_000).toISOString(), checkSuite: { app: { slug: 'devin-ai-integration' } } };
   const withDevin = { ...s, checks: [ci, greptileSecurity, devinGreen] };
-  assert.equal(advanceBotWait(null, withDevin, mixedPolicy, now).outcome, 'ответил');
+  const devinSettled = advanceBotWait(null, withDevin, mixedPolicy, now);
+  assert.equal(devinSettled.outcome, 'ответил');
+  assert.deepEqual(devinSettled.skippedGreptile, ['Greptile Security Review']);
   assert.equal(evaluateShip(withDevin, judgment(), mixedPolicy), 'all ship conditions satisfied');
 
   // 4. Same-named non-Greptile check is NOT skipped, and a green Greptile check does NOT satisfy a pending non-Greptile check.
@@ -3861,6 +3864,13 @@ test('MONO-633: Ship excludes all Greptile app checks from bot wait and evaluate
   const poll2State = advanceBotWait(poll1State, sameName, { shipBotMode: 'on-demand', botChecks: ['Greptile Security Review'] }, now + 1_000);
   assert.equal(poll2State.outcome, null);
   assert.equal(poll2State.startedAt, Date.parse(ci.completedAt));
+  // Poll 1 settled 'ответил' for Devin while skipping Greptile Security Review; poll 2 adds another bot's IN_PROGRESS check with that name -> must wait.
+  const withDevinAndOther = { ...s, checks: [ci, greptileSecurity, devinGreen, { ...pendingNonGreptile, checkSuite: { app: { slug: 'other-bot' } } }] };
+  const devinReopened = advanceBotWait(devinSettled, withDevinAndOther, mixedPolicy, now + 1_000);
+  assert.equal(devinReopened.outcome, null);
+  assert.equal(devinReopened.skippedGreptile, undefined);
+  const withDevinAndOtherGreen = { ...s, checks: [ci, greptileSecurity, devinGreen, { ...pendingNonGreptile, status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: new Date(now + 2_000).toISOString(), checkSuite: { app: { slug: 'other-bot' } } }] };
+  assert.equal(advanceBotWait(devinReopened, withDevinAndOtherGreen, mixedPolicy, now + 3_000).outcome, 'ответил');
 
   // 5. In automatic `own` mode, an explicitly configured Greptile Security Review still waits if not green.
   assert.equal(advanceBotWait(null, s, { shipBotMode: 'own', botChecks: ['Greptile Security Review'] }, now).outcome, null);
@@ -3894,4 +3904,25 @@ test('MONO-633: Ship excludes all Greptile app checks from bot wait and evaluate
   const outcome = await f.shipGate({ ...f.req, watch: true }, { journal: () => null });
   assert.match(outcome, /Бот: нет/);
   assert.match(outcome, /Простой Greptile: не звали/);
+
+  // Same Poll 1 -> Poll 2 check when Devin already settled 'ответил' on Poll 1.
+  const f2 = await greptileShipFixture(t);
+  const pinsFile2 = f2.preflight.pins.file;
+  const pins2 = JSON.parse(fs.readFileSync(pinsFile2, 'utf8'));
+  pins2.shipBotChecks = ['Devin Review', 'Greptile Security Review'];
+  f2.atomicJson(pinsFile2, pins2);
+  const nextDigest2 = crypto.createHash('sha256').update(fs.readFileSync(pinsFile2)).digest('hex');
+  f2.req.preflight.pins = { file: pinsFile2, digest: nextDigest2 };
+  const workersFile2 = path.join(pins2.root, 'workers.json');
+  const workers2 = JSON.parse(fs.readFileSync(workersFile2, 'utf8'));
+  workers2['MONO-596'].pins = f2.req.preflight.pins;
+  f2.atomicJson(workersFile2, workers2);
+  f2.current.isDraft = false;
+  f2.current.checks = [ci, greptileSecurity, devinGreen];
+  f2.current.requiredChecks = ['ci'];
+  f2.current.mergeStateStatus = 'UNSTABLE';
+  await f2.decide('skip', 'Только тексты');
+  await assert.rejects(f2.shipGate({ ...f2.req, watch: false, config: { orchestration: { delivery: { quietSec: 60, pollSec: 0.005, evidenceLimitSec: 60 } } } }, { journal: () => null }), /quiet period pending/);
+  f2.current.checks = [ci, greptileSecurity, devinGreen, { ...pendingNonGreptile, checkSuite: { app: { slug: 'other-bot' } } }];
+  await assert.rejects(f2.shipGate({ ...f2.req, watch: false }, { journal: () => null }), /pending/);
 });
