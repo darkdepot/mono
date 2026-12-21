@@ -9,7 +9,7 @@ import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { checkWorkbenchRole } from './workbench-roles.mjs';
-import { home, root, probeRoot, hostKind, workbenchSession, processBudget, diagnostic, GUARD_JOURNAL_WAIT_MS, JOURNAL_TIMEOUT_REASON, PROCESS_BUDGET_MS, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
+import { home, root, probeRoot, hostKind, workbenchSession, processBudget, diagnostic, GUARD_JOURNAL_WAIT_MS, INITIAL_LINEAR_WAIT_MS, JOURNAL_TIMEOUT_REASON, PROCESS_BUDGET_MS, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
 import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, qaHistory, requireTools, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
 import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication, verifiedQaPublicationStart } from './qa-publication.mjs';
 import { isWrite, linearScope, uuid } from './workbench-linear.mjs';
@@ -121,12 +121,31 @@ function readTail(fd, startPos, expectedSize) {
   return parts.length === 0 ? Buffer.alloc(0) : parts.length === 1 ? parts[0] : Buffer.concat(parts);
 }
 
-function finishParentTimeline(state, expectedStart) {
-  const { started, main } = state.finish();
+function isInitialLinearPending(main) {
+  return !main.seenLinear
+    && main.summaries.length === 0
+    && !main.events.some(e => e.type === 'disconnect'
+      || (e.type === 'tool_use' && (e.name.startsWith('mcp__linear__') || ['Agent', 'Task'].includes(e.name))));
+}
+
+function assertParentLinearTools(started, main, expectedStart, { allowInitialLinear = false } = {}) {
   need(Number.isFinite(started) && started <= Date.now() &&
     (expectedStart === undefined || started === expectedStart), 'не подтверждено начало сессии');
-  need([...main.tools].some(name => name.startsWith('mcp__linear__')), 'пропали инструменты Workbench');
+  if (![...main.tools].some(name => name.startsWith('mcp__linear__'))) {
+    if (allowInitialLinear && isInitialLinearPending(main)) {
+      throw Object.assign(new Error('не загрузились инструменты встроенного Linear'), {
+        initialLinearPending: true,
+        started,
+      });
+    }
+    need(false, 'пропали инструменты Workbench');
+  }
   return { started, main };
+}
+
+function finishParentTimeline(state, expectedStart, options) {
+  const { started, main } = state.finish();
+  return assertParentLinearTools(started, main, expectedStart, options);
 }
 
 function validJournalRecord(record, file, session, cwd, fdStat) {
@@ -138,7 +157,7 @@ function validJournalRecord(record, file, session, cwd, fdStat) {
     typeof record.prefixHash === 'string' && /^[0-9a-f]{64}$/.test(record.prefixHash);
 }
 
-export function readSessionTimeline(file, session, cwd, expectedStart) {
+export function readSessionTimeline(file, session, cwd, expectedStart, options = {}) {
   const info = stat(file);
   need(info?.isFile() && fs.realpathSync(file) === file,
     'нет обычного файла, подготовленного до старта сессии');
@@ -161,14 +180,11 @@ export function readSessionTimeline(file, session, cwd, expectedStart) {
         const tail = readTail(fd, cp.offset, fdStat.size);
         if (tail.length === 0) {
           if (candidate.fromMemory && cp.main && verifyParentCheckedDirs(cwd, cp.state.checkedDirs)) {
-            need(Number.isFinite(cp.started) && cp.started <= Date.now() &&
-              (expectedStart === undefined || cp.started === expectedStart), 'не подтверждено начало сессии');
-            need([...cp.main.tools].some(name => name.startsWith('mcp__linear__')), 'пропали инструменты Workbench');
-            return { started: cp.started, main: cp.main };
+            return assertParentLinearTools(cp.started, cp.main, expectedStart, options);
           }
           const restored = createParentTimeline(session, cwd, cp.state);
           if (restored) {
-            const result = finishParentTimeline(restored, expectedStart);
+            const result = finishParentTimeline(restored, expectedStart, options);
             parentJournalMemory.set(file, { ...cp, started: result.started, main: result.main });
             return result;
           }
@@ -190,7 +206,7 @@ export function readSessionTimeline(file, session, cwd, expectedStart) {
               }
             }
             if (lastNl + 1 < tail.length) feedChunkLines(tail.subarray(lastNl + 1), restored);
-            const result = finishParentTimeline(restored, expectedStart);
+            const result = finishParentTimeline(restored, expectedStart, options);
             if (commitOffset > cp.offset) {
               const snap = lastNl + 1 < tail.length
                 ? preTrailingSnap
@@ -241,7 +257,7 @@ export function readSessionTimeline(file, session, cwd, expectedStart) {
       }
       feedChunkLines(trailing, state);
     }
-    const result = finishParentTimeline(state, expectedStart);
+    const result = finishParentTimeline(state, expectedStart, options);
     if (committedOffset > 0) {
       const snap = trailing.length > 0 ? preTrailingSnap : (state.canCheckpoint() ? state.snapshot() : null);
       if (snap) {
@@ -264,7 +280,7 @@ function refreshContext(ctx) {
   return { ...ctx, main: readSessionTimeline(ctx.file, ctx.session, ctx.cwd, ctx.started).main };
 }
 
-function sessionContext(requested, probe = false, budget) {
+function sessionContext(requested, probe = false, budget, { allowInitialLinear = false } = {}) {
   const cwd = fs.realpathSync('.');
   const readyFile = path.join(probe ? probeRoot : root, 'workbench/ready.json');
   if (!probe) need(stat(readyFile), NOT_INSTALLED);
@@ -289,7 +305,15 @@ function sessionContext(requested, probe = false, budget) {
   const { session, configDir } = resolved;
   const file = sessionTranscript(session, cwd, { CLAUDE_CONFIG_DIR: configDir });
   need(file, 'нет журнала текущей сессии');
-  const { started, main } = readSessionTimeline(file, session, cwd);
+  let started, main;
+  try {
+    ({ started, main } = readSessionTimeline(file, session, cwd, undefined, { allowInitialLinear }));
+  } catch (error) {
+    if (error.initialLinearPending || (allowInitialLinear && error instanceof SyntaxError)) {
+      error.pendingSession = { file, session, cwd, started: error.started };
+    }
+    throw error;
+  }
   if (!probe) closedInstall();
   const ready = json(readyFile, started);
   const realHome = fs.realpathSync(home);
@@ -1027,6 +1051,45 @@ function before(ctx, args, input) {
     helpers: role.helpers, order: marker + JSON.stringify(order) };
 }
 
+export async function productContext(requested, probe = false, {
+  waitMs = INITIAL_LINEAR_WAIT_MS,
+  pollMs = 80,
+  budget,
+} = {}) {
+  const startedAt = performance.now();
+  const totalDeadline = startedAt + PROCESS_BUDGET_MS + waitMs;
+  const activeBudget = budget ?? processBudget(totalDeadline);
+  let pending, lastError;
+  try {
+    return sessionContext(requested, probe, activeBudget, { allowInitialLinear: true });
+  } catch (error) {
+    if ((!error.initialLinearPending && !(error instanceof SyntaxError)) || !error.pendingSession) throw error;
+    pending = error.pendingSession;
+    lastError = error;
+  }
+  const waitDeadline = performance.now() + waitMs;
+  for (;;) {
+    const remaining = waitDeadline - performance.now();
+    if (remaining < pollMs) throw lastError;
+    await delay(pollMs);
+    try {
+      readSessionTimeline(pending.file, pending.session, pending.cwd, pending.started, { allowInitialLinear: true });
+    } catch (error) {
+      if (error.initialLinearPending || error instanceof SyntaxError) {
+        if (pending.started === undefined && error.started !== undefined) pending.started = error.started;
+        lastError = error;
+        if (waitDeadline - performance.now() < pollMs) throw lastError;
+        continue;
+      }
+      throw error;
+    }
+    // Re-verify process chain, session registration, install state and bundle after the wait.
+    const verified = sessionContext(requested, probe, activeBudget);
+    if (pending.started !== undefined) need(verified.started === pending.started, 'не подтверждено начало сессии');
+    return verified;
+  }
+}
+
 if (isMain(import.meta.url)) {
   const [action, ...args] = process.argv.slice(2);
   const keys = ['session', 'target', 'read', 'role', 'tool', 'name', 'agent', 'call', 'caller'];
@@ -1035,7 +1098,7 @@ if (isMain(import.meta.url)) {
   let ctx;
   try {
     if (action === 'host') console.log(hostKind(values.role));
-    else if (action === 'product') console.log(JSON.stringify(assignment(sessionContext(values.session, values.probe))));
+    else if (action === 'product') console.log(JSON.stringify(assignment(await productContext(values.session, values.probe))));
     else if (action === 'after') console.log(JSON.stringify(after(values)));
     else {
       need(action === 'before', 'укажите host, before или after');
