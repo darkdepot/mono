@@ -612,6 +612,8 @@ const numberedProse = 'Данные для варианта\n2. Пример р�
 const openingItem = '-   ~~~js\n    total = a + b\n    ~~~';
 const positionDraft = 'Ссылка P-TEST-17, подпись P TEST 17';
 const emphasized = 'Ссылка _P-TEST-17_, подпись _P TEST 17_';
+const selfPositionDraft = 'Ссылка P-MONO-270, подпись P MONO 270';
+const selfEmphasized = 'Ссылка _P-MONO-270_, подпись _P MONO 270_';
 const zeroPadded = 'Данные\n01. Пример\n    ~~~js\n    total = a + b\n    ~~~';
 const indentedItem = '-     total = a + b';
 const emptyItem = 'Пример\n\n-   \n      total = a + b';
@@ -653,6 +655,8 @@ for (const [name, draft, read, references = [], project] of [
   ['marker on opening line', openingItem, openingItem.replace('-   ~~~', '*   ~~~')],
   ['card at the original position', positionDraft, 'Ссылка ' + relatedCard + ', подпись P TEST 17', [related]],
   ['emphasized card', emphasized, 'Ссылка _' + relatedCard + '_, подпись _P TEST 17_', [related]],
+  ['MONO-981: own card at original position without references', selfPositionDraft, 'Ссылка ' + selfCard + ', подпись P MONO 270', [], linkedTarget],
+  ['MONO-981: emphasized own card at original position without references', selfEmphasized, 'Ссылка _' + selfNoHref + '_, подпись _P MONO 270_'],
   ['zero-padded item', zeroPadded, zeroPadded],
   ['indented item bullet', indentedItem, '*     total = a + b'],
   ['empty item before code', emptyItem, 'Пример\n\n*\n      total = a + b'],
@@ -767,6 +771,16 @@ for (const [name, code, change] of [
     content: 'Ссылка P TEST 17, подпись ' + relatedCard + '\n\n' + briefMarker }],
   ['moved emphasized card', 'brief-mismatch', { draft: emphasized, reference: related,
     content: 'Ссылка _P TEST 17_, подпись _' + relatedCard + '_\n\n' + briefMarker }],
+  ['MONO-981 boundCardMoved with href', 'brief-mismatch', { project: linkedTarget, draft: selfPositionDraft,
+    content: 'Ссылка P MONO 270, подпись ' + selfCard + '\n\n' + briefMarker }],
+  ['MONO-981 boundCardMoved without href', 'brief-mismatch', { draft: selfPositionDraft,
+    content: 'Ссылка P MONO 270, подпись ' + selfNoHref + '\n\n' + briefMarker }],
+  ['MONO-981 boundCardMoved paired card', 'brief-mismatch', { project: linkedTarget, draft: selfPositionDraft,
+    content: 'Ссылка P MONO 270, подпись ' + selfPaired + '\n\n' + briefMarker }],
+  ['MONO-981 boundCardMoved emphasized', 'brief-mismatch', { project: linkedTarget, draft: selfEmphasized,
+    content: 'Ссылка _P MONO 270_, подпись _' + selfCard + '_\n\n' + briefMarker }],
+  ['MONO-981 own key split into words without references', 'brief-mismatch', { project: linkedTarget, draft: 'Ссылка P MONO 270',
+    content: 'Ссылка ' + selfCard + '\n\n' + briefMarker }],
   ['zero-padded item operator', 'brief-mismatch', { draft: zeroPadded, content: zeroPadded.replace('+', '-') + '\n\n' + briefMarker }],
   ['indented item operator', 'brief-mismatch', { draft: indentedItem, content: '*     total = a - b\n\n' + briefMarker }],
   ['missing final code line', 'brief-mismatch', { draft: lastCodeLine,
