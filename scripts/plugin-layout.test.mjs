@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
+import { guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
 import { packLayout, identity } from './runtime.mjs';
 import { checkPlugin } from './validate-plugin.mjs';
 import { spawnSync } from 'node:child_process';
@@ -131,6 +132,7 @@ test('plugin paths distinguish skill references from explicit pack-root referenc
 test('dispatch pins the plugin script folder and refuses resume when that folder disappears', async () => {
   const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-plugin-dispatch-')));
+  guardScratch(scratch);
   const pack = path.join(scratch, 'plugin'), repo = path.join(scratch, 'product'), root = path.join(scratch, 'state');
   const helper = path.join(scratch, 'external-skills'), bin = path.join(scratch, 'bin'), temp = path.join(scratch, 'temp');
   const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value)); };
@@ -141,7 +143,7 @@ test('dispatch pins the plugin script folder and refuses resume when that folder
     for (const folder of [pack, repo, root, helper, bin, temp]) fs.mkdirSync(folder, { recursive: true });
     for (const folder of ['scripts', 'references', 'templates', 'skills', 'evals/code-review']) fs.cpSync(path.join(checkout, folder), path.join(pack, folder), { recursive: true });
     fs.copyFileSync(path.join(checkout, 'VERSION'), path.join(pack, 'VERSION'));
-    write(path.join(bin, 'codex'), '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"fixture"}));setInterval(()=>{},1000);\n');
+    write(path.join(bin, 'codex'), `#!/usr/bin/env node\n${ownerWatchdog()}\nif (process.argv[2] === 'debug') process.exit(1);\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"fixture"}));setInterval(()=>{},1000);\n`);
     write(path.join(bin, 'ps'), '#!/usr/bin/env node\nconsole.log("fixture-start");\n');
     for (const tool of ['codex', 'ps']) fs.chmodSync(path.join(bin, tool), 0o700);
     run('git', ['init', '-b', 'main']); run('git', ['init', '--bare', path.join(scratch, 'origin.git')]); run('git', ['remote', 'add', 'origin', path.join(scratch, 'origin.git')]);
@@ -225,6 +227,7 @@ test('dispatch pins the plugin script folder and refuses resume when that folder
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'workers.json')))['MONO-999'], saved);
   } finally {
     if (pid) { try { process.kill(pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; } }
+    await reapScratch(scratch, { graceMs: 0 });
     fs.rmSync(scratch, { recursive: true, force: true });
   }
 });

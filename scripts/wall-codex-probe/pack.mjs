@@ -110,7 +110,7 @@ export async function finishWorker(entry, { readStart = processStart, stopGroup 
   }
   // The pack's group cleanup handles a departed leader, remaining children
   // and PID reuse, and verifies that SIGKILL left no live member.
-  const failure = await stopGroup(pid, entry.procStart);
+  const failure = await stopGroup(pid, entry.procStart, { procStartEpoch: entry.procStartEpoch ?? null, leaderConfirmed: Boolean(start) });
   if (failure) throw workerGroupUnconfirmed(failure);
 }
 

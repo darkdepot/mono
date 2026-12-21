@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from './test-fixtures/shard.mjs';
+import { guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
 import { copyPluginFixture } from './plugin-fixture.mjs';
 import { fixtureGitEnv } from './fixtures/workbench.mjs';
 import { ideaDispatchFixture } from './fixtures/idea-dispatch.mjs';
@@ -31,6 +32,7 @@ async function stopped(pid) {
 }
 function fixture({ mcpServers, mcpChoices } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-watcher-')));
+  guardScratch(scratch);
   const root = path.join(scratch, 'root'), pack = path.join(scratch, 'pack'), repo = path.join(scratch, 'repo');
   const bin = path.join(scratch, 'bin'), snapshot = path.join(scratch, 'snapshot'), issue = 'MONO-999';
   const evidence = path.join(scratch, 'evidence'), config = path.join(repo, '.agents/mono-workflow.config.json');
@@ -40,7 +42,7 @@ function fixture({ mcpServers, mcpChoices } = {}) {
   const call = (script, ...args) => run(process.execPath, [path.join(pack, 'scripts', script), ...args]);
   for (const dir of [repo, bin, path.join(root, 'reports')]) fs.mkdirSync(dir, { recursive: true });
   copyPluginFixture(pack);
-  put(path.join(bin, 'codex'), '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"watcher-fixture"}));setInterval(()=>{},1000);\n');
+  put(path.join(bin, 'codex'), `#!/usr/bin/env node\n${ownerWatchdog()}\nif (process.argv[2] === 'debug') process.exit(1);\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"watcher-fixture"}));setInterval(()=>{},1000);\n`);
   fs.chmodSync(path.join(bin, 'codex'), 0o700);
   put(path.join(bin, 'ps'), '#!/bin/sh\necho fixture-start\n'); fs.chmodSync(path.join(bin, 'ps'), 0o700);
   const policy = read(path.join(checkout, '.agents/mono-workflow.config.json'));
@@ -65,7 +67,7 @@ function fixture({ mcpServers, mcpChoices } = {}) {
   const dispatch = (...extra) => call('orchestrator/dispatch.mjs', ...args, ...extra);
   const entry = () => read(path.join(root, 'workers.json'))[issue];
   const retire = async () => { const e = entry(); if (e?.pid) await stopped(e.pid); atomicJson(path.join(root, 'workers.json'), {}); };
-  const cleanup = async () => { await retire(); fs.rmSync(scratch, { recursive: true, force: true }); };
+  const cleanup = async () => { await retire(); await reapScratch(scratch, { graceMs: 0 }); fs.rmSync(scratch, { recursive: true, force: true }); };
   return { scratch, root, pack, repo, evidence, config, choices, issue, run, call, dispatch, entry, retire, cleanup, env };
 }
 

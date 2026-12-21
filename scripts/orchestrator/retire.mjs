@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { atomicJson, canonical, readJson, reclaimLock, lockTreeDead, processTable, processStart, processStartEpoch, readProcessAttemptReference, syncDir, isMain } from "../runtime.mjs";
 import { commandFlags, allowedFlags, confirmedShip, retireFiles, attemptDeployContext } from "./command-state.mjs";
 import { collectorStop, CollectorChanged } from "./collector.mjs";
-import { collectorLock, hostRunsInProgress, stopHostGroup } from "../review-rounds.mjs";
+import { collectorLock, hostGroupState, hostRunsInProgress, stopHostGroup } from "../review-rounds.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/u;
 const LINEAR_URL = /^https:\/\/linear\.app\/\S+$/u;
@@ -199,7 +199,7 @@ function attemptProcesses(root, issue, attempt, entry) {
 function hostRuns(root, issue, attempt) {
   const pins = path.join(root, "dispatch", `${issue}-a${attempt}`, "pins.json");
   return hostRunsInProgress(root).map(marker => ({ marker, state: readJson(marker) })).filter(({ state }) => state.pinsFile === pins && state.group !== null)
-    .map(({ marker, state }) => ({ name: `host check ${path.basename(marker, ".running")}`, host: true, group: state.group, procStart: state.procStart ?? null }));
+    .map(({ marker, state }) => ({ name: `host check ${path.basename(marker, ".running")}`, host: true, group: state.group, procStart: state.procStart ?? null, procStartEpoch: state.procStartEpoch ?? null }));
 }
 function collectorHolder(root, issue, attempt) {
   const file = collectorLock(root, issue, attempt);
@@ -248,7 +248,7 @@ export async function stopAttempt(root, issue, attempt, entry, { readProcessTabl
     }
     for (const record of live) {
       let done;
-      if (record.host) done = !(await stopHostGroup(record.group, record.procStart));
+      if (record.host) done = !(await stopHostGroup(record.group, record.procStart, { procStartEpoch: record.procStartEpoch, leaderConfirmed: true, readProcessTable }));
       else {
         // A collector that died since the scan is stopped; its lock stays for the planned move (no reclaim).
         // collectorStop signals only the identity verified here: a lock replaced in reports/ since then refuses before
@@ -273,12 +273,9 @@ export async function stopAttempt(root, issue, attempt, entry, { readProcessTabl
   refuse(`attempt processes keep appearing after four passes${named()}`);
 }
 const rank = record => record.collector ? 0 : record.name.startsWith("gate") ? 1 : record.name.startsWith("reviewer") ? 2 : record.host ? 3 : 4;
-// Like stopHostGroup: no live member, or a live leader with another start identity, means the run's group ended.
+// Delegates to hostGroupState so retire and stopHostGroup share the same PGID reuse and epoch checks.
 function hostState(record, rows) {
-  const members = rows.filter(row => !row.state.startsWith("Z") && row.group === record.group), leader = members.find(row => row.pid === record.group);
-  if (!members.length) return "stopped";
-  if (!record.procStart) return "unconfirmed";
-  return leader && !sameStart(leader.procStart, record.procStart) ? "stopped" : "live";
+  return hostGroupState(rows, record.group, { procStart: record.procStart, procStartEpoch: record.procStartEpoch });
 }
 
 // ---- worktree ownership (MONO-862) -----------------------------------------------------------------------

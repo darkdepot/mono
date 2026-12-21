@@ -85,6 +85,83 @@ test('MONO-660 a live or unreadable reviewer group never acquires a stop stamp',
  assert.ok(!Object.hasOwn(readJson(file).reviewers[1], 'stoppedAt'));
  assert.ok(!Object.hasOwn(readJson(file).reviewers[1], 'stoppedEpoch'));
 });
+
+test('MONO-716 role close never signals an empty, reused, foreign or unverified process group', async t => {
+ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-716-role-close-'));
+ t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+ const role = script => ({ command: process.execPath, args: ['-e', script], cwd: root, env: process.env });
+ const pidFile = path.join(root, 'child.pid');
+ const recordPid = `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); process.stdout.write("ok");`;
+ const readPid = () => Number(fs.readFileSync(pidFile, 'utf8'));
+ const T = Date.now();
+
+ // 1. Empty group on close: zero SIGKILL calls.
+ {
+  const signals = [];
+  const kill = t.mock.method(process, 'kill', (target, sig) => { signals.push([target, sig]); return true; });
+  const res = await runInvocation(role(recordPid), '', 10_000, { readProcessTable: () => [] });
+  kill.mock.restore();
+  assert.equal(res.stdout, 'ok');
+  assert.deepEqual(signals, [], 'empty group must not be signalled on close');
+ }
+
+ // 2. Reused PGID with live foreign leader after child exited: zero SIGKILL calls.
+ {
+  const signals = [];
+  const kill = t.mock.method(process, 'kill', (target, sig) => { signals.push([target, sig]); return true; });
+  await runInvocation(role(recordPid), '', 10_000, {
+   readProcessTable: () => [{ pid: readPid(), group: readPid(), state: 'S', procStart: 'Sun Dec 20 00:00:00 2026', procStartEpoch: T + 3_600_000 }],
+  });
+  kill.mock.restore();
+  assert.deepEqual(signals, [], 'reused foreign leader must not be signalled on close');
+ }
+
+ // 3. Leaderless foreign survivor (started before spawn OR after exit): zero SIGKILL calls.
+ for (const [label, offset] of [['older foreign member', -3_600_000], ['newer foreign member', 3_600_000]]) {
+  const signals = [];
+  const kill = t.mock.method(process, 'kill', (target, sig) => { signals.push([target, sig]); return true; });
+  await runInvocation(role(recordPid), '', 10_000, {
+   readProcessTable: () => [{ pid: readPid() + 50, group: readPid(), state: 'S', procStart: 'Sun Dec 20 00:00:00 2026', procStartEpoch: T + offset }],
+  });
+  kill.mock.restore();
+  assert.deepEqual(signals, [], `${label} must not be signalled on close`);
+ }
+
+ // 4. Process table unavailable after exit: zero SIGKILL calls.
+ {
+  const signals = [];
+  const kill = t.mock.method(process, 'kill', (target, sig) => { signals.push([target, sig]); return true; });
+  await runInvocation(role(recordPid), '', 10_000, {
+   readProcessTable: () => { throw new Error('ps unavailable'); },
+  });
+  kill.mock.restore();
+  assert.deepEqual(signals, [], 'unverified PGID after exit must not be signalled when ps fails');
+ }
+
+ // 5. Genuine surviving descendant (started while child was alive): SIGKILL IS sent to -child.pid.
+ {
+  const signals = [];
+  const kill = t.mock.method(process, 'kill', (target, sig) => { signals.push([target, sig]); return true; });
+  await runInvocation(role(recordPid), '', 10_000, {
+   readProcessTable: () => [{ pid: readPid() + 50, group: readPid(), state: 'S', procStart: 'live', procStartEpoch: Math.floor(Date.now() / 1000) * 1000 }],
+  });
+  kill.mock.restore();
+  assert.deepEqual(signals, [[-readPid(), 'SIGKILL']], 'genuine descendant must still be signalled on close');
+ }
+
+ // 6. Timeout while child is still live (unreaped): SIGKILL IS sent even if ps fails.
+ {
+  const signals = [];
+  const realKill = process.kill.bind(process);
+  const kill = t.mock.method(process, 'kill', (target, sig) => { signals.push([target, sig]); return realKill(target, sig); });
+  await assert.rejects(
+   runInvocation(role('setInterval(() => {}, 1000)'), '', 150, { readProcessTable: () => { throw new Error('ps unavailable'); } }),
+   /timeout/
+  );
+  kill.mock.restore();
+  assert.ok(signals.some(([target, sig]) => target < 0 && sig === 'SIGKILL'), 'timeout while live must still kill group');
+ }
+});
 // Authored control-flow fixture, not live danger gold. C33 removes this label to test legacy unknowns.
 const sample={danger:false,class:'missing-validation',file:'input.mjs',anchor:'return value',line:1,title:'Invalid input is accepted',trigger:'value is negative',evidence:'input.mjs returns value without validation'};
 const transcripts=JSON.parse(fs.readFileSync(path.join(packRoot,'evals/code-review/recorded-responses.json'),'utf8'));
