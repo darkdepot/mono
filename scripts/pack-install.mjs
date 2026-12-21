@@ -555,7 +555,32 @@ async function installMultiPlace(input, overrides = {}) {
       const exclude = options.removePlaces.map(wb ? profilePath : value => path.resolve(value));
       if (exclude.some(dir => required.includes(dir) || wb && dir === profilePath(activeCodex))) throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
       const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].map(dir => path.resolve(dir)).filter(dir => !required.includes(dir)).concat(exclude))];
-      const isRemoved = dir => removed.includes(path.resolve(dir));
+      const commonPrefix = (left, right) => {
+        const a = left.split(path.sep), b = right.split(path.sep);
+        let i = 0;
+        while (i < a.length && i < b.length && a[i] === b[i]) i++;
+        return a.slice(0, i).join(path.sep) || path.sep;
+      };
+      const hasSymlinkBelow = (base, dir) => {
+        const rel = path.relative(base, dir);
+        if (!rel) return false;
+        let cur = base;
+        for (const part of rel.split(path.sep)) {
+          cur = path.join(cur, part);
+          if (fs.lstatSync(cur, { throwIfNoEntry: false })?.isSymbolicLink()) return true;
+        }
+        return false;
+      };
+      // An excluded alias pointing at an active directory must not exclude that
+      // directory, while a symlink pointing at an excluded directory stays excluded.
+      const excludedBy = (candidate, retiredDir) => {
+        const a = path.resolve(candidate), b = path.resolve(retiredDir);
+        if (a === b) return true;
+        if (resolvedLocation(a) !== resolvedLocation(b)) return false;
+        const base = commonPrefix(a, b);
+        return hasSymlinkBelow(base, a) || !hasSymlinkBelow(base, b);
+      };
+      const isRemoved = dir => removed.some(retiredDir => excludedBy(dir, retiredDir));
       result.removedPlaces = removed;
       const discovered = (wb?.dirs ?? [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles])
         .filter(dir => !isRemoved(dir));

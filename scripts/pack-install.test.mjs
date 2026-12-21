@@ -4064,3 +4064,34 @@ test('MONO-904 retired historical Claude or Codex alias never displaces active n
   assert.deepEqual(codexMoved.places.map(p => [p.place, p.actual, p.verified]),
     [[f.profiles[0], '1.3.0', true], [newCodex, '1.3.0', true]]);
 });
+
+test('MONO-904 symlink pointing at an excluded non-Workbench profile never updates it', async t => {
+  const f = fixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  const beforeSecond = read(path.join(f.profiles[1], 'plugins/installed_plugins.json'));
+  const claudeLink = path.join(f.home, '.claude-link');
+  fs.symlinkSync(f.profiles[1], claudeLink);
+  const homeLink = path.join(f.tmp, 'home-alias');
+  fs.symlinkSync(f.home, homeLink);
+
+  // Exclude .claude-second while .claude-link -> .claude-second and a parent-symlinked
+  // --profile alias both point to it; .claude-second must stay untouched at v1.1.0.
+  addRelease(f, '1.2.0');
+  const updated = await f.run({
+    tag: 'v1.2.0',
+    profiles: [path.join(homeLink, path.basename(f.profiles[1]))],
+    removePlaces: [f.profiles[1]],
+  });
+  assert.equal(updated.outcome, 'installed', updated.reason ?? JSON.stringify(updated));
+  assert.deepEqual(updated.places.map(p => [p.place, p.actual, p.verified]),
+    [[f.profiles[0], '1.2.0', true], [f.env.CODEX_HOME, '1.2.0', true]]);
+  assert.deepEqual(read(path.join(f.profiles[1], 'plugins/installed_plugins.json')), beforeSecond);
+
+  // Subsequent release without --remove-place still keeps .claude-second untouched through .claude-link.
+  addRelease(f, '1.3.0');
+  const next = await f.run({ tag: 'v1.3.0' });
+  assert.equal(next.outcome, 'installed', next.reason ?? JSON.stringify(next));
+  assert.deepEqual(next.places.map(p => [p.place, p.actual, p.verified]),
+    [[f.profiles[0], '1.3.0', true], [f.env.CODEX_HOME, '1.3.0', true]]);
+  assert.deepEqual(read(path.join(f.profiles[1], 'plugins/installed_plugins.json')), beforeSecond);
+});
