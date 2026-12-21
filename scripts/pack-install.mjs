@@ -1014,7 +1014,7 @@ async function installMultiPlace(input, overrides = {}) {
           try { previousState({ ...place, entries: installedEntries(place, options.env, options.wave) }); }
           catch (error) { admissionRefused = true; throw error; }
         }
-        const intent = { place: place.place, action: pinOnly ? 'pin' : progress.phase, tag: desired.tag, at: new Date().toISOString() };
+        const intent = { place: place.place, action: pinOnly ? 'pin' : progress.phase, phase: progress.phase, tag: desired.tag, pinning: false, at: new Date().toISOString() };
         progress.intents.push(intent); persist();
         try {
           const original = recovery.find(row => row.place === place.place).profileRecords;
@@ -1022,10 +1022,12 @@ async function installMultiPlace(input, overrides = {}) {
             refreshHolders();
             if (result.holders.some(row => row.state !== 'dead')) throw Object.assign(new Error('holders appeared before replacement'), { waiting: true });
             if (progress.phase === 'rollback' && options.breaking) quiescence();
+            intent.pinning = true; persist();
             put(place, desired, options.env, original);
           }
           else if (place.kind === 'claude') {
             const env = { ...options.env, CLAUDE_CONFIG_DIR: place.place };
+            intent.pinning = true; persist();
             pinClaude(place, desired.tag, env, original);
             run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
           } else pinCodex(place, desired.tag, options.env);
@@ -1056,9 +1058,10 @@ async function installMultiPlace(input, overrides = {}) {
             if (!desired) throw new Error(`no previous release to restore at ${place.place}`);
             const trackClaudeRollback = Boolean(wb && rollback && place.kind === 'claude');
             const records = trackClaudeRollback ? recovery.find(row => row.place === place.place).profileRecords : null;
+            const cycleIntents = () => progress.intents.slice(progress.workbench.intentOffset ?? 0)
+              .filter(row => row.place === place.place && (row.pinning === true || (row.pinning === undefined && row.error !== 'holders appeared before replacement')));
             const writtenTags = () => [...new Set(
-              progress.intents.slice(progress.workbench.intentOffset ?? 0)
-                .filter(row => row.place === place.place)
+              cycleIntents()
                 .flatMap(row => row.tag === desired.tag && desired.project?.tag ? [row.tag, desired.project.tag] : [row.tag])
                 .filter(Boolean)
             )];
@@ -1068,7 +1071,8 @@ async function installMultiPlace(input, overrides = {}) {
               checkUpdateOptions(records, liveBefore, writtenTags());
               progress.workbench.rollbackPins ??= {};
               const savedPre = progress.workbench.rollbackPins[place.place];
-              if (!savedPre) {
+              const hasRollbackPinning = cycleIntents().some(row => (row.phase ?? row.action) === 'rollback');
+              if (!savedPre || !hasRollbackPinning) {
                 progress.workbench.rollbackPins[place.place] = liveBefore;
                 persist();
               } else {

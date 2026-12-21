@@ -3000,6 +3000,36 @@ test('MONO-874: Workbench rollback resume retains owner autoUpdate edit after ma
   assert.equal(read(settingsFile).extraKnownMarketplaces['mono-marketplace'].source.ref, 'v1.0.0');
 });
 
+test('MONO-874: Workbench rollback waiting before pinClaude does not treat unexecuted tag as installer-written', async t => {
+  const f = workbenchFixture(t);
+  const personal = path.join(f.home, '.claude-personal');
+  addClaudeProfile(f, personal);
+  const settingsFile = path.join(personal, 'settings.json');
+  atomicJson(settingsFile, { custom: 'keep' });
+  let holderLive = false;
+  f.host.processes = () => holderLive ? [{ pid: 4567, command: `codex --cd ${f.product}`, state: 'S' }] : [];
+  f.host.cwdOf = () => f.product;
+  f.host.restartWatcher = async (_folder, _args, desired) => {
+    if (desired.version === '1.2.0') {
+      holderLive = true;
+      throw Error('watcher failed');
+    }
+  };
+  const waiting = await f.run();
+  assert.equal(waiting.outcome, 'waiting', waiting.reason ?? waiting.outcome);
+  // While rollback waited before touching settings.json, the owner manually pins mono-marketplace to v1.0.0.
+  holderLive = false;
+  const edited = read(settingsFile);
+  edited.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.0.0';
+  atomicJson(settingsFile, edited);
+  f.host.restartWatcher = async () => {};
+  const stopped = await f.run();
+  assert.equal(stopped.outcome, 'stopped', `expected stopped, got ${stopped.outcome}`);
+  assert.deepEqual(read(settingsFile), edited, 'manual ref edit after waiting must not be deleted');
+  assert.match(stopped.reason, /settings\.json/);
+  assert.match(stopped.reason, /mono-marketplace/);
+});
+
 test('Workbench additional profile must not redirect plugin writes', async t => {
   const f = workbenchFixture(t);
   const personal = path.join(f.home, '.claude-personal'), outside = path.join(f.tmp, 'other');
