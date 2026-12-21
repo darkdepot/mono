@@ -2170,6 +2170,125 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' parent and st
   refused(f.after(), /цель|противоречие/, 1);
 });
 
+test('MONO-828 parent save_document and save_project conflicts stop next write and completion while keeping consistent/unrelated writes working', t => {
+  const f = fixture(t, 'claude');
+  const docId = other;
+  const unreadDocId = '00000000-0000-4000-a000-000000000011';
+  const otherDocId = '00000000-0000-4000-a000-000000000012';
+  const otherProjectId = '00000000-0000-4000-a000-000000000013';
+  const doc = { id: docId, url: 'https://linear.app/test-space/document/doc', project: { id: project } };
+  const unreadDoc = { id: unreadDocId, url: 'https://linear.app/test-space/document/unread', project: { id: project } };
+  const otherDoc = { id: otherDocId, url: 'https://linear.app/test-space/document/other', project: { id: otherProjectId } };
+  const otherProject = { id: 'P-OTHER-1', uuid: otherProjectId, url: 'https://linear.app/test-space/project/other', teams: [{ id: team }] };
+  const projectNoTeams = { id: record.id, uuid: project, url: record.url };
+  f.parent.push(f.call);
+  f.action(use('project', linear + 'get_project', { query: project }), record);
+  f.action(use('doc', linear + 'get_document', { id: docId }), doc);
+  f.action(use('comments', linear + 'list_comments', { documentId: docId }), { comments: [{ id: team }] });
+
+  // Consistent saves and saves on other objects never block writes or completion, and never grant unread docs.
+  const cleanBaseline = f.parent.length;
+  f.parent.push(
+    use('p-ok-1', linear + 'save_project', { id: project, summary: 'updated' }), answer('p-ok-1', projectNoTeams),
+    use('p-ok-2', linear + 'save_project', { id: project, summary: 'updated-2' }), answer('p-ok-2', record),
+    use('p-other', linear + 'save_project', { id: otherProjectId, setTeams: [other] }), answer('p-other', { ...otherProject, teams: [{ id: other }] }),
+    use('d-ok', linear + 'save_document', { id: docId, title: 'updated' }), answer('d-ok', doc),
+    use('d-unread', linear + 'save_document', { id: unreadDocId, title: 'new' }), answer('d-unread', unreadDoc),
+    use('d-other', linear + 'save_document', { project: otherProjectId, title: 'other' }), answer('d-other', otherDoc),
+  );
+  f.sync();
+  for (const [op, input] of [
+    ['save_document', { id: docId }],
+    ['save_comment', { documentId: docId }],
+    ['save_comment', { projectId: project }],
+  ]) {
+    const call = use('ok-write', linear + op, input);
+    f.child.push(call);
+    f.sync();
+    ok(f.hookRun(call));
+    f.child.pop();
+  }
+  const unreadCall = use('unread-write', linear + 'save_document', { id: unreadDocId });
+  f.child.push(unreadCall);
+  f.sync();
+  refused(f.hookRun(unreadCall), /цель/);
+  f.child.pop();
+  f.parent.splice(cleanBaseline);
+  f.sync();
+
+  // Conflicting parent save_document / save_project blocks next write before completion AND blocks after().
+  const conflicts = [
+    ['save_document', { id: docId, project: otherProjectId }, { ...doc, project: { id: otherProjectId } }, 'save_document', { id: docId }],
+    ['save_document', { id: docId, project: otherProjectId }, { ...doc, project: null, projectId: otherProjectId }, 'save_comment', { documentId: docId }],
+    ['save_project', { id: project, summary: 'moved' }, { ...record, teams: [] }, 'save_comment', { projectId: project }],
+    ['save_project', { id: project, summary: 'moved' }, { ...record, teams: [{ id: other }] }, 'save_project', { id: project }],
+    ['save_project', { id: project, setTeams: [other] }, projectNoTeams, 'save_comment', { projectId: project }],
+    ['save_project', { id: project, removeTeams: [team] }, projectNoTeams, 'save_comment', { projectId: project }],
+  ];
+  for (const [op, args, data, writeOp, writeInput] of conflicts) {
+    const base = f.parent.length;
+    f.parent.push(use('conflict', linear + op, args), answer('conflict', data));
+    const call = use('blocked', linear + writeOp, writeInput);
+    f.child.push(call);
+    f.sync();
+    refused(f.hookRun(call), /цель|противоречие/);
+    f.child.pop();
+    f.parent.splice(base);
+    f.sync();
+  }
+
+  // Finish the child after editing doc, then verify after() passes for consistent/unrelated saves and fails for each conflict,
+  // including when a SendMessage continuation follows the parent's conflicting save_document.
+  f.action(use('edit-doc', linear + 'save_document', { id: docId, title: 'edited' }), doc);
+  f.finish();
+  const afterBase = f.parent.length;
+  f.parent.push(
+    use('after-ok-p', linear + 'save_project', { id: project, summary: 'ok' }), answer('after-ok-p', projectNoTeams),
+    use('after-ok-d', linear + 'save_document', { id: docId, title: 'ok' }), answer('after-ok-d', doc),
+    use('after-other-p', linear + 'save_project', { id: otherProjectId, setTeams: [other] }), answer('after-other-p', { ...otherProject, teams: [{ id: other }] }),
+    use('after-other-d', linear + 'save_document', { project: otherProjectId, title: 'other' }), answer('after-other-d', otherDoc),
+  );
+  f.sync();
+  ok(f.after());
+  f.parent.splice(afterBase);
+  for (const [op, args, data] of conflicts) {
+    f.parent.push(use('after-conflict', linear + op, args), answer('after-conflict', data));
+    f.sync();
+    refused(f.after(), /цель|противоречие/, 1);
+    f.parent.splice(afterBase);
+  }
+
+  // SendMessage continuation after parent moves the edited document must NOT bypass after().
+  const message = 'Повтори итог';
+  const childBase = f.child.length;
+  f.parent.push(
+    use('moved-before-resume', linear + 'save_document', { id: docId, project: otherProjectId }),
+    answer('moved-before-resume', { ...doc, project: { id: otherProjectId } }),
+    use('resume-after-move', 'SendMessage', { to: f.agent, message }),
+    answer('resume-after-move', { success: true, resumedAgentId: f.agent }),
+  );
+  f.child.push({ type: 'user', message: { content: message } },
+    use('done-2', 'SubagentHandback', { summary: 'ok' }), answer('done-2', { delivered: true }));
+  f.sync();
+  refused(f.after(), /цель|противоречие/, 1);
+  f.parent.splice(afterBase);
+  f.child.splice(childBase);
+
+  // SendMessage continuation after a consistent parent save_document + unrelated save still passes after().
+  f.parent.push(
+    use('ok-before-resume', linear + 'save_document', { id: docId, title: 'still-here' }),
+    answer('ok-before-resume', doc),
+    use('other-before-resume', linear + 'save_document', { project: otherProjectId, title: 'other' }),
+    answer('other-before-resume', otherDoc),
+    use('resume-ok', 'SendMessage', { to: f.agent, message }),
+    answer('resume-ok', { success: true, resumedAgentId: f.agent }),
+  );
+  f.child.push({ type: 'user', message: { content: message } },
+    use('done-3', 'SubagentHandback', { summary: 'ok' }), answer('done-3', { delivered: true }));
+  f.sync();
+  ok(f.after());
+});
+
 for (const profile of ['claude', 'claude-depot']) {
   test(profile + ' a created issue fixes both identifiers without granting an edit', t => {
     const f = fixture(t, profile);
