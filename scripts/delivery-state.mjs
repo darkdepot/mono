@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import { validateShipCertificate } from "./ship-certificate.mjs";
-import { requireObservedGreenShip } from "./late-pr-remarks.mjs";
+import { requireObservedGreenShip, resolveObservedGreenShipRoot } from "./late-pr-remarks.mjs";
 import { qaDeliveryState } from './qa-gate.mjs';
 import { readGateConfig } from './settings.mjs';
 export { qaDeliveryState } from './qa-gate.mjs';
@@ -94,7 +94,7 @@ export function requirePredecessors(report, root, reportsDir, action) {
 function phaseHistory(report, directory) {
   return path.join(directory, `${report.issue}-phase-${report.phase}-a${report.attempt}-s${report.sequence}.json`);
 }
-export function publishPhase(report, output, root = path.dirname(path.dirname(output))) {
+export function publishPhase(report, output, root) {
   validatePhase(report);
   if (report.phase === 'code' && report.pre_capture_stop?.kind === 'capture-refused') {
     const history = phaseHistory(report, path.dirname(output));
@@ -108,20 +108,42 @@ export function publishPhase(report, output, root = path.dirname(path.dirname(ou
       validatePhase(report);
     }
   }
-  if (implementationExit(report)) requireApprovedCriteria(report, root);
+  const explicitRoot = root !== undefined;
+  const defaultRoot = path.dirname(path.dirname(output));
+  const criteriaRoot = explicitRoot ? root : defaultRoot;
+  if (implementationExit(report)) requireApprovedCriteria(report, criteriaRoot);
   if (report.phase === "code" && report.phase_result !== undefined && report.phase_result !== "in-progress")
-    requireApprovedCriteria(report, root);
+    requireApprovedCriteria(report, criteriaRoot);
   const previous = fs.existsSync(output) ? validatePhase(readJson(output)) : null;
   if (report.phase === "ship" && report.kind === "phase" && report.status === "green") validateShipCertificate(report);
   const content = value => { const { publishedAt, ...rest } = value; return rest; };
   const identical = previous && canonical(content(previous)) === canonical(content(report));
   let published = { ...report, publishedAt: new Date().toISOString() };
-  requirePredecessors(report, root, path.dirname(output), "publishing");
+  const repeatOverGreenShip = Boolean(previous && !identical && previous.phase === "ship" && previous.status === "green");
+  let trusted = null, trustedError = null;
+  if (!explicitRoot && (report.phase === "ship" || previous?.phase === "ship")) {
+    try { trusted = resolveObservedGreenShipRoot(previous ?? report, report, output); }
+    catch (error) { trustedError = error; }
+  }
+  // On repeat publication over a green Ship without --root, surface the trusted-root refusal
+  // before requirePredecessors falls back to a worktree directory that lacks <root>/reports.
+  if (repeatOverGreenShip && !explicitRoot && trustedError &&
+      report.issue === previous.issue && report.attempt === previous.attempt && report.sequence > previous.sequence)
+    throw trustedError;
+  const predecessorRoot = explicitRoot ? root : (trusted?.root ?? defaultRoot);
+  requirePredecessors(report, predecessorRoot, path.dirname(output), "publishing");
   if (fs.existsSync(output)) {
     if (identical) return previous;
-    if (report.attempt !== previous.attempt || report.sequence <= previous.sequence) throw new Error("phase report sequence must advance in the same attempt; archive reconciled old attempts first");
+    if (report.issue !== previous.issue || report.attempt !== previous.attempt || report.sequence <= previous.sequence)
+      throw new Error("phase report sequence must advance in the same attempt; archive reconciled old attempts first");
     // Keep the visible publication until the host has preserved its timestamp for late remarks.
-    if (previous.phase === "ship" && previous.status === "green") requireObservedGreenShip(root, previous);
+    if (previous.phase === "ship" && previous.status === "green") {
+      if (explicitRoot) requireObservedGreenShip(root, previous, report.capsule.writable_roots);
+      else {
+        if (trustedError) throw trustedError;
+        requireObservedGreenShip(trusted.root, previous, trusted.writableRoots);
+      }
+    }
   }
   if (implementationExit(published) || (published.phase === "ship" && published.status === "green")) {
     const history = phaseHistory(published, path.dirname(output));

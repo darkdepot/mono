@@ -2055,9 +2055,12 @@ test('MONO-676: watcher delivers deferred Ship with its original boundary and De
   // Keep the earlier phase publications ordered before Ship, even on a coarse clock.
   const entry = manage(f, 1, { certificate, observed: false, publish: true, publishedAt: new Date(T).toISOString() });
   const pins = path.join(f.root, 'dispatch', `${issue}-a1`, 'pins.json');
-  atomicJson(pins, { baseRef: 'origin/main' });
+  atomicJson(pins, {
+    root: f.root, worktree: entry.worktree, packVersion: entry.packVersion, surfaceRevision: entry.surfaceRevision,
+    baseRef: 'origin/main', workerWritableRoots: [entry.worktree, path.join(f.root, 'reports')],
+  });
   atomicJson(path.join(f.root, 'workers.json'), {
-    [issue]: { ...entry, transport: 'codex-cli', log, pid: process.pid, pins: { file: pins, digest: sha256File(pins) } },
+    [issue]: { ...entry, transport: 'codex-cli', log, pid: process.pid, thread_id: 'fixture', pins: { file: pins, digest: sha256File(pins) } },
     [other]: { attempt: 1, transport: 'fallback', pins: { file: otherPins, digest: sha256File(otherPins) } },
   });
   const shipFile = path.join(f.root, 'reports', `${issue}-phase-ship.json`);

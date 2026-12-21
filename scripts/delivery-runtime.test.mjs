@@ -1534,10 +1534,14 @@ test('watcher wakes the orchestrator on a parked or green attempt and repeats wh
   const issue = 'MONO-994', log = path.join(root, 'logs', `${issue}-mono-deliver-a1.jsonl`), head = 'c'.repeat(40);
   const entry = { issue, stage: 'mono-deliver', transport: 'codex-cli', attempt: 1, packVersion: 'test', sourceCommit: 'a'.repeat(40), surfaceRevision: 4,
     pid: process.pid, procStart: 'fixture-start', thread_id: 'fixture-thread', worktree: path.join(root, 'repo'), log };
+  const attemptPins = path.join(root, 'dispatch', `${issue}-a1`, 'pins.json');
   const phase = (name, sequence, extra) => write(path.join(root, 'reports', `${issue}-phase-${name}.json`), { ...entry, head, phase: name, sequence, kind: 'phase',
     publishedAt: new Date().toISOString(), capsule: { phase: name, head, decisions: [], writable_roots: [entry.worktree] }, ...extra });
   const watch = () => pass(run(process.execPath, ['scripts/watch-workers.mjs', '--root', root, '--once'], checkout, env)).stdout;
   try {
+    write(attemptPins, { root, worktree: entry.worktree, packVersion: entry.packVersion, sourceCommit: entry.sourceCommit,
+      surfaceRevision: entry.surfaceRevision, workerWritableRoots: [entry.worktree, path.join(root, 'reports')] });
+    entry.pins = { file: attemptPins, digest: crypto.createHash('sha256').update(fs.readFileSync(attemptPins)).digest('hex') };
     write(log, JSON.stringify({ type: 'thread.started', thread_id: 'fixture-thread' }) + '\n');
     write(path.join(root, 'workers.json'), { [issue]: entry }); write(path.join(root, 'control.json'), { state: 'active' });
     phase('code', 1, { status: 'parked', reason: 'blocked', next: 'owner', phase_result: 'in-progress' });
