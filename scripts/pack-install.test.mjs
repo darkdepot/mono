@@ -4623,3 +4623,204 @@ test('MONO-831 repeat Workbench install rejects symlinked CODEX_HOME before any 
   assert.equal(upgraded.outcome, 'installed', upgraded.reason ?? JSON.stringify(upgraded));
   assert.equal(releaseCheck(f, upgraded, '1.3.0').status, 0);
 });
+
+test('MONO-832 interrupted downgrade completes under QA gate while upgrades still require admission', async t => {
+  const f = workbenchFixture(t);
+  addRelease(f, '1.3.0');
+  // Install 1.2.0 first (creating an older v1.2.0.json baseline), then upgrade to 1.3.0.
+  assert.equal((await f.run({ tag: 'v1.2.0' })).outcome, 'installed');
+  const on130 = await f.run({ tag: 'v1.3.0' });
+  assert.equal(on130.outcome, 'installed', on130.reason ?? JSON.stringify(on130));
+  assert.equal(releaseCheck(f, on130, '1.3.0').status, 0);
+
+  // Enable QA gate in the product config without providing a release issue key.
+  const qaPass = writeQaFixtureInputs({ root: f.root, issue: 'TEST-832', head: 'a'.repeat(40), base: 'b'.repeat(40), kind: 'no-behavior' });
+  const baseConfig = read(f.options.config);
+  const qaConfig = { ...baseConfig, qa: qaPass.config.qa };
+  const disableQa = () => atomicJson(f.options.config, baseConfig);
+  const enableQa = () => atomicJson(f.options.config, qaConfig);
+
+  // Interrupt downgrade 1.3.0 -> 1.2.0 both between the two role publications and right after ready.json switch.
+  for (const point of ['between', 'switch']) {
+    enableQa();
+    const cls120 = releaseBundle(f, 'claude', '1.2.0');
+    const depot120 = releaseBundle(f, 'claude-depot', '1.2.0');
+    const betweenFiles = [
+      path.join(f.profiles[0], 'agents', cls120.roles.handoff.name + '.md'),
+      path.join(f.profiles[1], 'agents', depot120.roles.handoff.name + '.md'),
+    ];
+    const stopAt = interruptUpgrade(f, betweenFiles, fs.readFileSync(f.ready, 'utf8'), '1.2.0');
+    stopAt(point);
+    const unfinished = read(f.progress('1.2.0'));
+    assert.equal(unfinished.outcome, undefined, `expected unfinished journal at ${point}`);
+    assert.equal(unfinished.phase, 'install');
+    if (point === 'switch') assert.equal(read(f.ready).version, '1.2.0');
+    else assert.equal(read(f.ready).version, '1.3.0');
+
+    // Resume downgrade without --issue while QA gate is enabled: must complete both profiles and close the journal.
+    const resumed = await f.run({ tag: 'v1.2.0' });
+    assert.equal(resumed.outcome, 'installed', `${point}: ${resumed.reason ?? JSON.stringify(resumed)}`);
+    assert.equal(read(f.progress('1.2.0')).outcome, 'installed');
+    assert.equal(read(f.progress('1.2.0')).pauseActive, false);
+    assert.equal(releaseCheck(f, resumed, '1.2.0').status, 0);
+
+    // Repeating an already-completed install without --issue, or upgrading to 1.3.0 without --issue, stays refused.
+    const repeatDone = await f.run({ tag: 'v1.2.0' });
+    assert.equal(repeatDone.outcome, 'stopped', JSON.stringify(repeatDone));
+    assert.match(repeatDone.reason, /нужен ключ задачи выпуска/);
+    const upgradeDenied = await f.run({ tag: 'v1.3.0' });
+    assert.equal(upgradeDenied.outcome, 'stopped', JSON.stringify(upgradeDenied));
+    assert.match(upgradeDenied.reason, /нужен ключ задачи выпуска/);
+
+    // Restore to 1.3.0 with QA off for the second interruption point (and interrupted-upgrade check).
+    disableQa();
+    if (point === 'between') assert.equal((await f.run({ tag: 'v1.3.0' })).outcome, 'installed');
+  }
+
+  // An interrupted UPGRADE (1.2.0 -> 1.4.0) after all plugins reach 1.4.0 must NOT bypass QA admission on resume.
+  addRelease(f, '1.4.0');
+  const cls140 = releaseBundle(f, 'claude', '1.4.0');
+  const depot140 = releaseBundle(f, 'claude-depot', '1.4.0');
+  const upgradeFiles = [
+    path.join(f.profiles[0], 'agents', cls140.roles.handoff.name + '.md'),
+    path.join(f.profiles[1], 'agents', depot140.roles.handoff.name + '.md'),
+  ];
+  const stopUpgrade = interruptUpgrade(f, upgradeFiles, fs.readFileSync(f.ready, 'utf8'), '1.4.0');
+  stopUpgrade('between');
+  assert.equal(read(f.progress('1.4.0')).outcome, undefined);
+  enableQa();
+  const resumeUpgradeDenied = await f.run({ tag: 'v1.4.0' });
+  assert.equal(resumeUpgradeDenied.outcome, 'stopped', JSON.stringify(resumeUpgradeDenied));
+  assert.match(resumeUpgradeDenied.reason, /нужен ключ задачи выпуска/);
+});
+
+test('MONO-832 Workbench partial downgrade resumes after ready.json switch when one profile was already on target', async t => {
+  const f = workbenchFixture(t);
+  addRelease(f, '1.3.0');
+  assert.equal((await f.run({ tag: 'v1.2.0' })).outcome, 'installed');
+  const profile0Files = [
+    path.join(f.profiles[0], 'settings.json'),
+    path.join(f.profiles[0], 'plugins/known_marketplaces.json'),
+    path.join(f.profiles[0], 'plugins/installed_plugins.json'),
+  ];
+  const profile0At120 = profile0Files.map(file => [file, fs.readFileSync(file, 'utf8')]);
+
+  assert.equal((await f.run({ tag: 'v1.3.0' })).outcome, 'installed');
+  // Leave profiles[0] already verified at 1.2.0 while profiles[1], Codex and ready.json remain on 1.3.0.
+  for (const [file, text] of profile0At120) fs.writeFileSync(file, text);
+
+  const qaPass = writeQaFixtureInputs({ root: f.root, issue: 'TEST-833', head: 'a'.repeat(40), base: 'b'.repeat(40), kind: 'no-behavior' });
+  const baseConfig = read(f.options.config);
+  atomicJson(f.options.config, { ...baseConfig, qa: qaPass.config.qa });
+
+  const check = await f.run({ tag: 'v1.2.0', checkAdmission: true });
+  assert.equal(check.outcome, 'admitted', JSON.stringify(check));
+
+  const cls120 = releaseBundle(f, 'claude', '1.2.0');
+  const depot120 = releaseBundle(f, 'claude-depot', '1.2.0');
+  const betweenFiles = [
+    path.join(f.profiles[0], 'agents', cls120.roles.handoff.name + '.md'),
+    path.join(f.profiles[1], 'agents', depot120.roles.handoff.name + '.md'),
+  ];
+  const stopAt = interruptUpgrade(f, betweenFiles, fs.readFileSync(f.ready, 'utf8'), '1.2.0');
+  stopAt('switch');
+  assert.equal(read(f.ready).version, '1.2.0');
+
+  const resumed = await f.run({ tag: 'v1.2.0' });
+  assert.equal(resumed.outcome, 'installed', resumed.reason ?? JSON.stringify(resumed));
+  assert.equal(read(f.progress('1.2.0')).outcome, 'installed');
+  assert.equal(releaseCheck(f, resumed, '1.2.0').status, 0);
+});
+
+test('MONO-832 non-Workbench legacy interrupted downgrade completes while reused legacy upgrade stays blocked', async t => {
+  const f = fixture(t);
+  addRelease(f, '1.2.0');
+  const qaPass = writeQaFixtureInputs({ root: f.root, issue: 'TEST-834', head: 'a'.repeat(40), base: 'b'.repeat(40), kind: 'no-behavior' });
+  const baseConfig = read(f.options.config);
+  const qaConfig = { ...baseConfig, qa: qaPass.config.qa };
+  const disableQa = () => atomicJson(f.options.config, baseConfig);
+  const enableQa = () => atomicJson(f.options.config, qaConfig);
+
+  // Start on 1.2.0 (v1.1.0 has never been installed yet).
+  assert.equal((await f.run({ tag: 'v1.2.0' })).outcome, 'installed');
+
+  // Simulate an older installer interrupting first-time downgrade 1.2.0 -> 1.1.0
+  // after replacing all plugins (baseline has previous=1.2.0, progress has no startedPlaces/places/outcome).
+  assert.equal((await f.run({ tag: 'v1.1.0' })).outcome, 'installed');
+  const p110 = path.join(f.root, 'landing/install/v1.1.0.progress.json');
+  const firstRun = read(p110);
+  delete firstRun.outcome;
+  delete firstRun.places;
+  delete firstRun.startedPlaces;
+  atomicJson(p110, firstRun);
+
+  enableQa();
+  const checkLegacy = await f.run({ tag: 'v1.1.0', checkAdmission: true });
+  assert.equal(checkLegacy.outcome, 'admitted', JSON.stringify(checkLegacy));
+  const resumedLegacy = await f.run({ tag: 'v1.1.0' });
+  assert.equal(resumedLegacy.outcome, 'installed', resumedLegacy.reason ?? JSON.stringify(resumedLegacy));
+  assert.equal(read(p110).outcome, 'installed');
+  assert.equal(read(p110).startedPlaces, undefined);
+
+  // Now complete 1.1.0 -> 1.0.0 -> 1.1.0 where the final 1.0.0 -> 1.1.0 upgrade is interrupted
+  // by an older installer (no startedPlaces, prior completed places still in progress.json).
+  disableQa();
+  assert.equal((await f.run({ tag: 'v1.0.0' })).outcome, 'installed');
+  assert.equal((await f.run({ tag: 'v1.1.0' })).outcome, 'installed');
+  const reused = read(p110);
+  delete reused.outcome;
+  delete reused.startedPlaces;
+  assert.ok(Array.isArray(reused.places) && reused.places.length > 0);
+  atomicJson(p110, reused);
+
+  enableQa();
+  const checkUpgrade = await f.run({ tag: 'v1.1.0', checkAdmission: true });
+  assert.equal(checkUpgrade.outcome, 'stopped', JSON.stringify(checkUpgrade));
+  assert.match(checkUpgrade.reason, /нужен ключ задачи выпуска/);
+  const resumeUpgrade = await f.run({ tag: 'v1.1.0' });
+  assert.equal(resumeUpgrade.outcome, 'stopped', JSON.stringify(resumeUpgrade));
+  assert.match(resumeUpgrade.reason, /нужен ключ задачи выпуска/);
+
+  // Complete the interrupted upgrade with QA disabled, go back to 1.2.0, then verify
+  // a repeat downgrade 1.2.0 -> 1.1.0 by the new installer persists startedPlaces across an interruption.
+  disableQa();
+  assert.equal((await f.run({ tag: 'v1.1.0' })).outcome, 'installed');
+  assert.equal((await f.run({ tag: 'v1.2.0' })).outcome, 'installed');
+
+  enableQa();
+  const prevRestart = f.host.restartWatcher;
+  f.host.restartWatcher = async () => { throw Object.assign(new Error('interrupted after replacement'), { waiting: true }); };
+  const interrupted = await f.run({ tag: 'v1.1.0' });
+  assert.equal(interrupted.outcome, 'waiting', JSON.stringify(interrupted));
+  assert.equal(read(p110).outcome, undefined);
+  assert.ok(Array.isArray(read(p110).startedPlaces) && read(p110).startedPlaces.every(row => row.previous?.version === '1.2.0'));
+
+  f.host.restartWatcher = prevRestart;
+  const checkRepeat = await f.run({ tag: 'v1.1.0', checkAdmission: true });
+  assert.equal(checkRepeat.outcome, 'admitted', JSON.stringify(checkRepeat));
+  const resumedRepeat = await f.run({ tag: 'v1.1.0' });
+  assert.equal(resumedRepeat.outcome, 'installed', resumedRepeat.reason ?? JSON.stringify(resumedRepeat));
+  assert.equal(read(p110).outcome, 'installed');
+  assert.equal(read(p110).startedPlaces, undefined);
+
+  // Installer-switch regression: if an older installer completed an earlier 1.2 -> 1.1 run
+  // without clearing startedPlaces (leaving stale startedPlaces alongside completed progress.places)
+  // and later interrupted 1.0 -> 1.1 after replacing plugins, admission must still refuse.
+  disableQa();
+  assert.equal((await f.run({ tag: 'v1.0.0' })).outcome, 'installed');
+  assert.equal((await f.run({ tag: 'v1.1.0' })).outcome, 'installed');
+  const staleSwitch = read(p110);
+  delete staleSwitch.outcome;
+  staleSwitch.startedPlaces = read(path.join(f.root, 'landing/install/v1.1.0.json')).places.map(({ kind, place, previous }) => ({ kind, place, previous }));
+  staleSwitch.startedAt = read(path.join(f.root, 'landing/install/v1.1.0.json')).createdAt;
+  assert.ok(Array.isArray(staleSwitch.places) && staleSwitch.places.length > 0);
+  atomicJson(p110, staleSwitch);
+
+  enableQa();
+  const checkSwitch = await f.run({ tag: 'v1.1.0', checkAdmission: true });
+  assert.equal(checkSwitch.outcome, 'stopped', JSON.stringify(checkSwitch));
+  assert.match(checkSwitch.reason, /нужен ключ задачи выпуска/);
+  const resumeSwitch = await f.run({ tag: 'v1.1.0' });
+  assert.equal(resumeSwitch.outcome, 'stopped', JSON.stringify(resumeSwitch));
+  assert.match(resumeSwitch.reason, /нужен ключ задачи выпуска/);
+});
