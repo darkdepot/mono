@@ -564,6 +564,7 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
 // The publication gate separately compares report and video bytes.
 export function verifyReadback(events, { commentId, attachmentId, body }, launch, independent, target) {
   let asset;
+  const matchesTarget = value => typeof value === 'string' && value.length > 0 && [target.issueId, target.issue].includes(value);
   function matchesResources(data) {
     if (!data || !listedResources(data)) return false;
     if (!launch.mainVideo) return true;
@@ -601,9 +602,9 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
         }
         if (!['list_comments', 'get_issue'].includes(op)) continue;
         if (parent) {
-          if (op === 'get_issue' && ![target.issueId, target.issue].includes(input.id)) continue;
+          if (op === 'get_issue' && !matchesTarget(input?.id)) continue;
           if (op === 'list_comments') {
-            if (input.issueId !== target.issueId) continue;
+            if (!matchesTarget(input?.issueId)) continue;
             need(Object.keys(input).every(k => ['issueId', 'limit', 'cursor', 'orderBy'].includes(k)),
               'неоднозначная цель списка комментариев QA');
           }

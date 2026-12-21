@@ -612,3 +612,62 @@ test('MONO-824: ToolSearch permits only get_issue schema while a newly created i
     call('gi', 'get_issue', { id: task.id }), okRes('gi', { ...task, uuid: otherTask.uuid }),
   ], { target, id: 'handoff', role, bundle }), /цель Linear не совпадает/);
 });
+
+test('MONO-827: verifyReadback accounts for parent list_comments re-reads by issue key and UUID in both orders', () => {
+  const linear = 'mcp__linear__';
+  const launch = { id: 'launch-827', mainVideo: null };
+  const body = 'report ' + launch.id;
+  const commentId = '00000000-0000-4000-a000-000000000827';
+  const extraId = '00000000-0000-4000-a000-000000000828';
+  const q2 = '00000000-0000-4000-a000-000000000829';
+  const tools = new Set([linear + 'list_comments', linear + 'get_issue']);
+  const call = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+  const errRes = id => ({ type: 'tool_result', tool_use_id: id, is_error: true, content: 'Linear error' });
+  const child = [
+    call('c-lc', 'list_comments', { issueId: issue }), okRes('c-lc', { comments: [{ id: commentId, body }], hasNextPage: false }),
+    call('c-gi', 'get_issue', { id: issue }), okRes('c-gi', { ...task, attachments: [] }),
+  ];
+  const parentIssue = [call('p-gi', 'get_issue', { id: issue }), okRes('p-gi', { ...task, attachments: [] })];
+  const validPage = { comments: [{ id: commentId, body }], hasNextPage: false };
+  const check = parentEvents => verifyReadback(child, { commentId, body }, launch, [...parentIssue, ...parentEvents], { issueId: issue, issue: task.id });
+
+  // Both orders: UUID -> key and key -> UUID.
+  for (const [firstRef, secondRef] of [[issue, task.id], [task.id, issue]]) {
+    const first = [call('lc-1', 'list_comments', { issueId: firstRef }), okRes('lc-1', validPage)];
+    // Consistent re-read passes.
+    assert.doesNotThrow(() => check([...first, call('lc-2', 'list_comments', { issueId: secondRef }), okRes('lc-2', validPage)]));
+    // Deleted, modified, duplicated, threaded, failed, incomplete, or pending re-read stops confirmation.
+    for (const bad of [
+      [call('lc-2', 'list_comments', { issueId: secondRef }), okRes('lc-2', { comments: [], hasNextPage: false })],
+      [call('lc-2', 'list_comments', { issueId: secondRef }), okRes('lc-2', { comments: [{ id: commentId, body: 'changed ' + launch.id }], hasNextPage: false })],
+      [call('lc-2', 'list_comments', { issueId: secondRef }), okRes('lc-2', { comments: [{ id: commentId, body }, { id: extraId, body }], hasNextPage: false })],
+      [call('lc-2', 'list_comments', { issueId: secondRef }), okRes('lc-2', { comments: [{ id: commentId, body, parentId: team }], hasNextPage: false })],
+      [call('lc-2', 'list_comments', { issueId: secondRef }), errRes('lc-2')],
+      [call('lc-2', 'list_comments', { issueId: secondRef }), okRes('lc-2', { comments: [{ id: commentId, body }], hasNextPage: true, cursor: commentId })],
+      [call('lc-2', 'list_comments', { issueId: secondRef })],
+    ]) {
+      assert.throws(() => check([...first, ...bad]), /независимое|другой родитель/, `${firstRef}->${secondRef}`);
+    }
+    // Mixing UUID and key mid-pagination is rejected.
+    assert.throws(() => check([
+      call('p1', 'list_comments', { issueId: firstRef, limit: 1 }), okRes('p1', { comments: [{ id: extraId, body: 'other' }], hasNextPage: true, cursor: extraId }),
+      call('p2', 'list_comments', { issueId: secondRef, limit: 1, cursor: extraId }), okRes('p2', validPage),
+    ]), /порядок страниц/);
+  }
+
+  // Extra target parameter alongside issue key is rejected.
+  assert.throws(() => check([
+    call('ambig', 'list_comments', { issueId: task.id, projectId: project }), okRes('ambig', validPage),
+  ]), /неоднозначная цель/);
+
+  // Other issue reads (by key or UUID) do not affect Q-1 confirmation and cannot confirm Q-1 alone.
+  assert.doesNotThrow(() => check([
+    call('q1', 'list_comments', { issueId: issue }), okRes('q1', validPage),
+    call('q2-key', 'list_comments', { issueId: 'Q-2' }), okRes('q2-key', { comments: [], hasNextPage: false }),
+    call('q2-uuid', 'list_comments', { issueId: q2 }), okRes('q2-uuid', { comments: [{ id: commentId, body: 'other' }], hasNextPage: false }),
+  ]));
+  assert.throws(() => check([
+    call('q2-key', 'list_comments', { issueId: 'Q-2' }), okRes('q2-key', validPage),
+  ]), /независимое/);
+});

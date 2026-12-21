@@ -54,13 +54,14 @@ function uploadDestination(asset, request) {
 // page replaces the previous snapshot, including its completion flag.
 export function commentPages() {
   const items = new Map(), cursors = new Set();
-  let next, complete = false, ordering;
-  const canContinue = args => !complete && nonempty(next) && args.cursor === next && args.orderBy === ordering;
+  let next, complete = false, ordering, ref;
+  const canContinue = args => !complete && nonempty(next) && args.cursor === next && args.orderBy === ordering && args.issueId === ref;
   function append(args, data) {
     if (!has(args, 'cursor')) {
       items.clear();
       cursors.clear();
       ordering = args.orderBy;
+      ref = args.issueId;
     } else need(canContinue(args), 'нарушен порядок страниц комментариев');
     complete = false;
     need(typeof data.hasNextPage === 'boolean' && Array.isArray(data.comments), 'неполная страница комментариев');

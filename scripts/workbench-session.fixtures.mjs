@@ -3654,3 +3654,80 @@ for (const [profile, stage, preload] of [
   f.finish();
   ok(f.after());
 });
+
+test('MONO-827: confirm-publication accounts for parent list_comments re-reads by issue key and UUID in both orders', t => {
+  const f = fixture(t, 'claude', 'qa');
+  const head = '1'.repeat(40);
+  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40), kind: 'no-behavior' });
+  const expected = { ...qa.expected, workbench: ok(f.run([wb, 'product'])).workbench,
+    project, issueId: issue, projectId: project, scope: 'task' };
+  const command = (name, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), name,
+    '--root', f.root, '--issue', task.id, '--head', head, ...args]);
+  f.parent.push(use('assigned-qa', linear + 'get_issue', { id: task.id }), answer('assigned-qa', task));
+  f.sync();
+  ok(command('publish', '--part', 'expected', '--file', write(path.join(f.root, 'expected.json'), expected)));
+  const start = ok(f.launch());
+  const opened = ok(f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'launch-claude', '--config', f.file,
+    '--root', f.root, '--issue', task.id, '--head', head, '--definition', start.definition, '--name', start.name,
+    '--session-started', start.started, '--video-omission-reason', 'Comments only', ...f.before]));
+  const started = opened.launch;
+  const check = cmd => command(cmd, '--launch-id', started.id, '--agent-id', f.agent, '--log', f.base(f.agent) + '.jsonl');
+  const user = content => ({ type: 'user', message: { content } });
+  const send = (id, message) => {
+    f.parent.push(use(id, 'SendMessage', { to: f.agent, message }), answer(id, { success: true, resumedAgentId: f.agent }));
+    f.child.push(user(message));
+  };
+  const reply = text => ({ type: 'assistant', effort: f.role.effort, message: { model: f.role.model,
+    stop_reason: 'end_turn', content: [{ type: 'text', text }] } });
+
+  f.call.input.prompt = 'mono-qa launch: ' + started.id + '\nmono-qa scope: task ' + head + '\n' + start.order;
+  f.parent.push(f.call, answer('launch', { agentId: f.agent }));
+  f.child.push(original(f.call.input.prompt), reply('Готов'));
+  send('assignment', 'mono-qa check: ' + started.id + '\nmono-qa video: ' + started.videoOmissionReason + '\nВыполни mono:qa');
+  f.action(use('r-key', linear + 'get_issue', { id: task.id }), task);
+  f.action(use('r-uuid', linear + 'get_issue', { id: issue }), task);
+  qa.config = readGateConfig(f.file);
+  const report = fixtureReport(qa, opened);
+  publishPassFile({ ...qa, part: 'report', value: report });
+  f.child.push(use('hb', 'SubagentHandback', { message: '\n`````json\n' + JSON.stringify(report) + '\n`````' }),
+    answer('hb', { success: true, message: 'ok' }));
+  f.sync();
+
+  const turn = ok(check('publication-claude-begin'));
+  send('pub-1', turn.prompt);
+  const body = formatQaPublication({ ...qa, launchId: started.id });
+  const saved = { id: other, body, parentId: null, attachments: [], createdAt: f.started, updatedAt: f.started,
+    resolvedAt: null, quotedText: null, author: { id: team }, onBehalfOf: null };
+  f.action(use('p-issue', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
+  f.action(use('p-list', linear + 'list_comments', { issueId: issue }), { comments: [], hasNextPage: false });
+  f.action(use('p-write', linear + 'save_comment', { issueId: issue, body }), saved);
+  f.action(use('rb-list', linear + 'list_comments', { issueId: issue }), { comments: [saved], hasNextPage: false });
+  f.action(use('rb-issue', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
+  f.child.push(reply(JSON.stringify({ launchId: started.id, commentId: other })));
+  f.sync();
+  ok(check('verify-claude'));
+  ok(command('publication-claude-end', '--launch-id', started.id, '--token', turn.token));
+
+  const later = (...args) => ({ ...use(...args), timestamp: new Date(Date.parse(f.started) + 20).toISOString() });
+  const bodyFile = write(path.join(f.root, 'readback.md'), body);
+  const confirm = () => command('confirm-publication', '--launch-id', started.id, '--body-file', bodyFile, '--comment-id', other);
+  const baseParent = f.parent.length;
+  const parentIssue = [later('p-gi', linear + 'get_issue', { id: issue }), answer('p-gi', { ...task, attachments: [] })];
+
+  for (const [firstRef, secondRef] of [[issue, task.id], [task.id, issue]]) {
+    const first = [later('lc-1', linear + 'list_comments', { issueId: firstRef }), answer('lc-1', { comments: [saved], hasNextPage: false })];
+    for (const badComments of [[], [{ ...saved, body: 'changed ' + started.id }], [saved, { ...saved, id: issue }]]) {
+      f.parent.push(...parentIssue, ...first,
+        later('lc-2', linear + 'list_comments', { issueId: secondRef }), answer('lc-2', { comments: badComments, hasNextPage: false }));
+      f.sync();
+      assert.notEqual(confirm().status, 0, `conflicting ${firstRef}->${secondRef} re-read must fail confirmation`);
+      f.parent.splice(baseParent);
+    }
+    f.parent.push(...parentIssue, ...first,
+      later('lc-2', linear + 'list_comments', { issueId: secondRef }), answer('lc-2', { comments: [saved], hasNextPage: false }),
+      later('lc-other', linear + 'list_comments', { issueId: 'Q-2' }), answer('lc-other', { comments: [], hasNextPage: false }));
+    f.sync();
+    ok(confirm());
+    f.parent.splice(baseParent);
+  }
+});
