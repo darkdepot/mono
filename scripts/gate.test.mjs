@@ -1903,6 +1903,23 @@ test('Greptile Apps security checks are bot checks even when their name is outsi
   const security = { __typename: 'CheckRun', name, checkSuite: { app: samples.mono.check.app } };
   assert.ok(isBotCheck(name, { checks: [security] }, { botChecks: [] }));
   assert.equal(isBotCheck(name, { checks: [{ ...security, checkSuite: { app: { slug: 'github-actions' } } }] }, { botChecks: [] }), false);
+  // MONO-634: when two apps emit checks with the same name, per-check evaluation waives only the Greptile app check.
+  const actions = { ...security, checkSuite: { app: { slug: 'github-actions' } } };
+  const colliding = { checks: [security, actions] };
+  assert.equal(isBotCheck(security, colliding, { botChecks: [] }), true);
+  assert.equal(isBotCheck(actions, colliding, { botChecks: [] }), false);
+  const { advanceBotWait } = await import('./gate.mjs');
+  const now = 1_000_000;
+  const botStart = advanceBotWait(null, {
+    head,
+    requiredChecks: [name],
+    checks: [
+      { ...security, head, status: 'COMPLETED', conclusion: 'FAILURE', completedAt: new Date(now - 5_000).toISOString() },
+      { ...actions, head, status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: new Date(now - 2_000).toISOString() },
+    ],
+  }, { shipBotMode: 'on-demand', botChecks: ['Devin Review'] }, now);
+  assert.equal(botStart.startedAt, now - 2_000);
+  assert.equal(botStart.outcome, null);
 });
 
 test('on-demand Greptile waits for an exact-head reply to the latest call and preserves earlier answers', async () => {

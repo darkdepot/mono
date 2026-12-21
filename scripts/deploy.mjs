@@ -676,7 +676,7 @@ export async function runDeploy(command, request, clock = {}) {
         const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, binding.bot ? 0 : null);
         need(snapshot.head === request.head && snapshot.state === 'OPEN', 'head changed; back to Ship');
         const bots = binding.bot ? shipBotChecks(config) : [];
-        const waived = check => !!binding.bot && isBotCheck(check.name ?? check.context, snapshot, { botChecks: bots });
+        const waived = check => !!binding.bot && isBotCheck(check, snapshot, { botChecks: bots });
         const excludedBot = snapshot.checks.some(check => waived(check) && (check.__typename === 'StatusContext' ? check.state !== 'SUCCESS' : check.status !== 'COMPLETED' || check.conclusion !== 'SUCCESS'));
         need((snapshot.mergeStateStatus === 'CLEAN' && pr.mergeable_state === 'clean') ||
           (excludedBot && snapshot.mergeable === 'MERGEABLE' && snapshot.mergeStateStatus === 'UNSTABLE' && pr.mergeable_state === 'unstable'), 'merge state is not clean');

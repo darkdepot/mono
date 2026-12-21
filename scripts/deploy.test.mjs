@@ -3592,3 +3592,106 @@ test('MONO-777 review: rerun-green never downgrades local, A->B->C shared local 
     assert.deepEqual(outA.correctedBy, { issue: 'MONO-424', head: F, pr: 2, merge: FM });
   }
 });
+
+test('MONO-634: Deploy waives red Greptile app check per check even when another app shares its name', async t => {
+  const name = 'Greptile Security Review';
+  const greptileRed = { __typename: 'CheckRun', name, status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { app: { slug: 'greptile-apps' }, commit: { oid: H } } };
+  const actionsGreen = { __typename: 'CheckRun', name, status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { slug: 'github-actions' }, commit: { oid: H } } };
+  const actionsRed = { ...actionsGreen, conclusion: 'FAILURE' };
+  const actionsPending = { ...actionsGreen, status: 'IN_PROGRESS', conclusion: null };
+  const actionsOldHead = { ...actionsGreen, checkSuite: { app: { slug: 'github-actions' }, commit: { oid: F } } };
+
+  // 1. Red Greptile check + green GitHub Actions check with the same name -> Deploy merges on UNSTABLE (matching Ship).
+  {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    f.request.certificate += '\nБот: нет';
+    f.mutate(s => {
+      s.mergeState = 'UNSTABLE';
+      s.checks.push(greptileRed, actionsGreen);
+    });
+    await f.call('merge');
+    assert.equal(f.read().merged, true);
+  }
+
+  // 2. Non-Greptile same-named check that is red, pending, or from an old head still blocks Deploy.
+  for (const [label, badActions] of [['red', actionsRed], ['pending', actionsPending], ['old head', actionsOldHead]]) {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    f.request.certificate += '\nБот: нет';
+    f.mutate(s => {
+      s.mergeState = 'UNSTABLE';
+      s.checks.push(greptileRed, badActions);
+    });
+    await assert.rejects(f.call('merge'), /checks unfinished or red/, `non-Greptile ${label} must block`);
+    assert.equal(f.read().merged, false);
+  }
+
+  // 3. Required rule on the colliding name: red Greptile + green GitHub Actions merges, while red GitHub Actions blocks even if listed in botChecks.
+  {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    f.request.certificate += '\nБот: нет';
+    f.mutate(s => {
+      s.mergeState = 'UNSTABLE';
+      s.requiredRules = [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: name }] } }];
+      s.checks.push(greptileRed, actionsGreen);
+    });
+    await f.call('merge');
+    assert.equal(f.read().merged, true);
+  }
+  {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    f.request.certificate += '\nБот: нет';
+    const config = readJson(f.config);
+    config.orchestration = { ship: { botChecks: [name] } };
+    fs.writeFileSync(f.config, JSON.stringify(config));
+    f.mutate(s => {
+      s.mergeState = 'UNSTABLE';
+      s.requiredRules = [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: name }] } }];
+      s.checks.push(greptileRed, actionsRed);
+    });
+    await assert.rejects(f.call('merge'), /checks unfinished or red/);
+    assert.equal(f.read().merged, false);
+  }
+
+  // 4. StatusContext with the same name: green StatusContext merges, red StatusContext blocks.
+  {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    f.request.certificate += '\nБот: нет';
+    f.mutate(s => {
+      s.mergeState = 'UNSTABLE';
+      s.checks.push(greptileRed, { __typename: 'StatusContext', context: name, state: 'SUCCESS', createdAt: new Date(T - 1000).toISOString() });
+    });
+    await f.call('merge');
+    assert.equal(f.read().merged, true);
+  }
+  {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    f.request.certificate += '\nБот: нет';
+    f.mutate(s => {
+      s.mergeState = 'UNSTABLE';
+      s.checks.push(greptileRed, { __typename: 'StatusContext', context: name, state: 'FAILURE', createdAt: new Date(T - 1000).toISOString() });
+    });
+    await assert.rejects(f.call('merge'), /checks unfinished or red/);
+    assert.equal(f.read().merged, false);
+  }
+
+  // 5. Legacy certificate without Бот: line still refuses red Greptile check, and green Greptile never excuses an unrelated UNSTABLE.
+  {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    f.mutate(s => {
+      s.mergeState = 'UNSTABLE';
+      s.checks.push(greptileRed, actionsGreen);
+    });
+    await assert.rejects(f.call('merge'), /merge state is not clean/);
+    assert.equal(f.read().merged, false);
+  }
+  {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    f.request.certificate += '\nБот: нет';
+    f.mutate(s => {
+      s.mergeState = 'UNSTABLE';
+      s.checks.push({ ...greptileRed, conclusion: 'SUCCESS' }, actionsGreen);
+    });
+    await assert.rejects(f.call('merge'), /merge state is not clean/);
+    assert.equal(f.read().merged, false);
+  }
+});
