@@ -1797,8 +1797,8 @@ test('PreToolUse arriving before Read tool_use flush to journal succeeds across 
   const stopRow = { type: 'system', subtype: 'stop_hook_summary', hookCount: 1, hookErrors: [], preventedContinuation: false };
   append(
     { type: 'last-prompt' },
-    { type: 'assistant', message: { id: 'm1', model: 'claude-opus-5-5', content: [{ type: 'thinking', thinking: '' }], stop_reason: 'end_turn' } },
-    { type: 'assistant', message: { id: 'm1', model: 'claude-opus-5-5', content: [{ type: 'text', text: '<!-- linear:status:quiet -->\n' }], stop_reason: 'end_turn' } },
+    { type: 'assistant', message: { id: 'm1', model: 'parent', content: [{ type: 'thinking', thinking: '' }], stop_reason: 'end_turn' } },
+    { type: 'assistant', message: { id: 'm1', model: 'parent', content: [{ type: 'text', text: '<!-- linear:status:quiet -->\n' }], stop_reason: 'end_turn' } },
     stopRow,
   );
   const ids = { test: { claude: 'test', workbench: 'wb-test' }, control: { claude: 'control', workbench: 'wb-control' } };
