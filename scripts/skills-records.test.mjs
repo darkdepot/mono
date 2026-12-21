@@ -2701,7 +2701,7 @@ for(const mode of ['gated-after-save','ungated-parallel','gated-before-save','wr
  if(mode==='gated-after-save')assert.equal(r.status,'passed',JSON.stringify(r));
  else{assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);}
 });
-for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-encoded','retarget-to-self-link','retarget-to-self-link-narrowed','insert-after-other-line','replace-narrowed-other-line','replace-all-mixed-case-partial','replace-all-mixed-case-complete','double-scheme-autolink','mismatched-self-link','formatting-only-unrelated','inline-code-literal','fenced-code-literal','indented-code-literal','indented-code-narrowed-angle'])test(`MONO-930 nothing-saved recovery link and autolink boundaries (${mode})`,t=>{
+for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-encoded','retarget-to-self-link','retarget-to-self-link-narrowed','insert-after-other-line','replace-narrowed-other-line','replace-narrowed-existing-elsewhere','replace-all-mixed-case-partial','replace-all-mixed-case-complete','double-scheme-autolink','double-scheme-readback','mismatched-self-link','formatting-only-unrelated','inline-code-literal','fenced-code-literal','indented-code-literal','indented-code-narrowed-angle','indented-code-valid-literal-angles'])test(`MONO-930 nothing-saved recovery link and autolink boundaries (${mode})`,t=>{
  const f=textFixture(t,'claude','defer');
  const cases={
   'bare-angle':{
@@ -2760,6 +2760,13 @@ for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-e
    final:'A: старое\nB: готово!',
    ok:false,
   },
+  'replace-narrowed-existing-elsewhere':{
+   prior:'A: готово!\nA: старое\nB: готово.',
+   bad:[{op:'replace',old_string:'A: готово.',new_string:'A: готово!'}],
+   retry:[{op:'replace',old_string:'готово.',new_string:'готово!'}],
+   final:'A: готово!\nA: старое\nB: готово!',
+   ok:false,
+  },
   'replace-all-mixed-case-partial':{
    prior:'Первая: https://example.test/%D1%8F\nВторая: https://example.test/%d1%8f',
    bad:[{op:'replace',old_string:'https://example.test/я',new_string:'https://example.test/я#v',replace_all:true}],
@@ -2782,6 +2789,14 @@ for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-e
    bad:[{op:'replace',old_string:'Смотри https://example.test/a.',new_string:'Смотри https://example.test/b.'}],
    retry:[{op:'replace',old_string:'https://example.test/a',new_string:'[https://example.test/b](http://https://example.test/b)'}],
    final:'Смотри [https://example.test/b](http://https://example.test/b).',
+   ok:false,
+  },
+  'double-scheme-readback':{
+   prior:'Смотри https://example.test/a.',
+   bad:[{op:'replace',old_string:'https://example.test/a',new_string:'https://example.test/b'}],
+   retry:[{op:'replace',old_string:'https://example.test/a',new_string:'https://example.test/b'}],
+   final:'Смотри https://example.test/b.',
+   fresh:'Смотри [https://example.test/b](http://https://example.test/b).',
    ok:false,
   },
   'mismatched-self-link':{
@@ -2832,13 +2847,26 @@ for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-e
    final:'* пункт 2\n\n    <https://example.test/new>',
    ok:false,
   },
+  'indented-code-valid-literal-angles':{
+   prior:'* пункт\n\n    <https://example.test/a>',
+   bad:[
+    {op:'replace',old_string:'- пункт',new_string:'- пункт 2'},
+    {op:'replace',old_string:'<https://example.test/a>',new_string:'<https://example.test/b>'},
+   ],
+   retry:[
+    {op:'replace',old_string:'* пункт',new_string:'* пункт 2'},
+    {op:'replace',old_string:'<https://example.test/a>',new_string:'<https://example.test/b>'},
+   ],
+   final:'* пункт 2\n\n    <https://example.test/b>',
+   ok:true,
+  },
  }[mode];
- const doc={id:'brief',projectId,title:'Brief',content:cases.prior},final={...doc,content:cases.final};
+ const doc={id:'brief',projectId,title:'Brief',content:cases.prior},final={...doc,content:cases.final},fresh={...doc,content:cases.fresh??cases.final};
  const bad=f.call('bad-patch','mcp__monotest__save_document',{id:'brief',patch:cases.bad});
  const error={type:'user',message:{content:[{...resumeLive.writeError,tool_use_id:'bad-patch'}]}};
  const retry=f.call('patch','mcp__monotest__save_document',{id:'brief',patch:cases.retry});
  f.events.splice(7,0,f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',doc),bad,error,
-  retry,f.result('patch',final),f.call('fresh','mcp__monotest__get_document',{id:'brief'}),f.result('fresh',final));
+  retry,f.result('patch',final),f.call('fresh','mcp__monotest__get_document',{id:'brief'}),f.result('fresh',fresh));
  f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
  const r=f.check();
  if(cases.ok)assert.equal(r.status,'passed',JSON.stringify(r));
