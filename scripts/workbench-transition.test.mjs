@@ -1353,7 +1353,7 @@ syncBuiltinESMExports();
   assert.equal(midCollect.cleanup, undefined, 'collect after slot-0 timeout must not prematurely close probe');
   assert.equal(midCollect.registrationError, undefined);
   assert.match(midCollect.verifyTimeout, /тайм-аут.*codesign/i);
-  // Slot 1 hits 2 transient codesign timeouts (exceeds identify's single internal retry) then succeeds on attempt 2.
+  // Slot 1 hits 2 transient codesign timeouts then succeeds on attempt 3 via workbench-host.mjs MAX_PROCESS_RETRIES=2.
   f2.clock.setTicks(base2 + 16n * FREQ);
   await waitUntil(() => api2.state().retry1);
   write(cs2, { alwaysTimeout: false, failTimeoutsLeft: 2, badSign: false, calls: 0 });

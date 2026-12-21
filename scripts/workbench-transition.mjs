@@ -7,7 +7,10 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { digest, isMain } from './runtime.mjs';
-import { currentSession, home, processBudget, ProcessTimeout } from './workbench-host.mjs';
+import {
+  currentSession, GUARD_JOURNAL_WAIT_MS, home, JOURNAL_TIMEOUT_REASON,
+  PROCESS_BUDGET_MS, processBudget, ProcessTimeout,
+} from './workbench-host.mjs';
 import { sessionDirectory } from './workbench-profiles.mjs';
 import { before, inspect } from './workbench.mjs';
 import { exactCall, hostNotice, need, timeline, userText } from './workbench-log.mjs';
@@ -122,10 +125,9 @@ function snapshot(m, s, proof, limit) {
   return view;
 }
 
-// Always run dynamic codesign + registration verification (C10), sharing ONE
-// processBudget (and its observed map) across bounded ProcessTimeout retries so
-// neither worker images nor registrations can switch between attempts.
-async function verifyChat(m, input, budget = processBudget(performance.now() + 15000, 15000)) {
+// Delegate dynamic codesign + registration verification, bounded ProcessTimeout
+// retries, shared budget.observed, and signature caching to workbench-host.mjs.
+function verifyChat(m, input, budget = processBudget()) {
   const { test } = m;
   need(Date.now() < m.expires && fs.realpathSync('.') === test.cwd &&
     (!process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === test.claude) &&
@@ -133,21 +135,9 @@ async function verifyChat(m, input, budget = processBudget(performance.now() + 1
       path.isAbsolute(input.transcript_path) && fs.realpathSync(input.transcript_path) === test.file),
   'не подтверждён тестовый чат');
   const checkSession = id => need(id === test.claude, 'регистрация Claude не совпадает с ID тестового чата');
-  const maxAttempts = 3;
-  for (let attempt = 1; ; attempt++) {
-    try {
-      need(currentSession(m.profile, test.cwd, budget, checkSession) === test.claude,
-        'регистрация Claude не совпадает с ID тестового чата');
-      clearVerifyTimeout(m);
-      return;
-    } catch (error) {
-      if (!(error instanceof ProcessTimeout) || attempt >= maxAttempts ||
-          budget.remaining <= 250 || budget.deadline - performance.now() <= 250) {
-        throw error;
-      }
-      await delay(150);
-    }
-  }
+  need(currentSession(m.profile, test.cwd, budget, checkSession) === test.claude,
+    'регистрация Claude не совпадает с ID тестового чата');
+  clearVerifyTimeout(m);
 }
 
 function order(m, s, view) {
@@ -244,9 +234,11 @@ function agentProof(m, s, view) {
 
 // Each generated definition calls this before its own first operation too.
 export async function roleGuard(name, input) {
-  const deadline = performance.now() + 15000;
+  const startedAt = performance.now();
+  const totalDeadline = startedAt + PROCESS_BUDGET_MS + GUARD_JOURNAL_WAIT_MS;
   const pollMs = 80;
-  const budget = processBudget(deadline, 15000);
+  const budget = processBudget(totalDeadline);
+  const journalLeft = () => GUARD_JOURNAL_WAIT_MS - ((performance.now() - startedAt) - Math.max(0, PROCESS_BUDGET_MS - budget.remaining));
   const m = load();
   need(input.hook_event_name === 'PreToolUse' && input.agent_id && (!input.agent_type || input.agent_type === name) &&
     typeof input.tool_use_id === 'string' && /^[\w-]+$/.test(input.tool_use_id),
@@ -254,7 +246,7 @@ export async function roleGuard(name, input) {
   // As in the Workbench guard, spend one budget across all observations.
   // Never hold the state lock while waiting or authorize from hook input alone.
   for (;;) {
-    await verifyChat(m, input, budget);
+    verifyChat(m, input, budget);
     const proof = await verifyCandidate(m);
     try {
       return locked(() => {
@@ -266,14 +258,14 @@ export async function roleGuard(name, input) {
           throw Object.assign(new Error('принятие не подтверждено'), { code: 'PROBE_ADOPTION' });
         const ctx = context(m, state.adopted.at, view.main);
         inspect(ctx, input.agent_id, name, input);
-        need(performance.now() < deadline && Date.now() < m.expires, 'истекло время проверки роли');
+        need(journalLeft() > 0 && performance.now() < totalDeadline && Date.now() < m.expires, JOURNAL_TIMEOUT_REASON);
         state.guards[name] = input.agent_id;
         save(state);
       });
     } catch (error) {
-      if (error.pending !== true || deadline - performance.now() < pollMs + 1) throw error;
+      if (error.pending !== true || journalLeft() < pollMs + 1) throw error;
       await delay(pollMs);
-      if (deadline - performance.now() < 1) throw error;
+      if (journalLeft() < 1) throw error;
     }
   }
 }
@@ -364,13 +356,15 @@ function boundary(m, s, view, input, proof) {
 
 // Only the read before authorization can request a retry. Release the
 // state lock, then verify the caller and candidate again on each attempt
-// using the same processBudget so observed process/registration data is kept.
+// using one processBudget (same budget/journal split as workbench.mjs guard).
 async function withSnapshot(m, verify, action) {
-  const budget = processBudget(performance.now() + 15000, 15000);
-  let deadline = null;
+  const snapshotWaitMs = 2500;
+  const startedAt = performance.now();
+  const totalDeadline = startedAt + PROCESS_BUDGET_MS + snapshotWaitMs;
+  const budget = processBudget(totalDeadline);
+  const journalLeft = () => snapshotWaitMs - ((performance.now() - startedAt) - Math.max(0, PROCESS_BUDGET_MS - budget.remaining));
   for (;;) {
-    if (!(await verify(budget))) return;
-    deadline ??= performance.now() + 2500;
+    if (!verify(budget)) return;
     const proof = await verifyCandidate(m);
     const result = locked(() => {
       const state = progress();
@@ -379,13 +373,13 @@ async function withSnapshot(m, verify, action) {
       let view;
       try { view = snapshot(m, state, proof); }
       catch (error) {
-        if (!error.pending || performance.now() + 80 >= deadline) throw error;
+        if (!error.pending || journalLeft() < 81) throw error;
         return { retry: true };
       }
       try {
         return { value: action(state, view, proof) };
       } catch (error) {
-        if (!error.pending || performance.now() + 80 >= deadline) throw error;
+        if (!error.pending || journalLeft() < 81) throw error;
         return { retry: true };
       }
     });
@@ -405,8 +399,8 @@ async function hook(installation, revision, input) {
       (!path.isAbsolute(input.file_path) || path.basename(input.file_path) !== path.basename(m.settings) ||
        sessionDirectory(home, path.dirname(input.file_path)) !== m.profile))) return;
   if (!wake && input.hook_event_name !== 'PreToolUse') return;
-  const verify = async budget => {
-    try { await verifyChat(m, input, budget); return true; }
+  const verify = budget => {
+    try { verifyChat(m, input, budget); return true; }
     catch (error) {
       if (!wake) throw error;
       // Record exhausted process-identity timeouts separately so later wake
@@ -451,7 +445,7 @@ async function hook(installation, revision, input) {
 
 async function command(verb, args) {
   const m = load();
-  const value = await withSnapshot(m, async budget => { await verifyChat(m, undefined, budget); return true; }, (s, view, proof) => {
+  const value = await withSnapshot(m, budget => { verifyChat(m, undefined, budget); return true; }, (s, view, proof) => {
     const request = s.requests?.at(-1);
     const tail = [verb, ...args].join(' ');
     const allowedCmds = commandForms(m.script, tail);
