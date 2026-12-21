@@ -25,7 +25,7 @@ import { linearScope } from './workbench-linear.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { customProfileName } from './workbench-profiles.mjs';
 import { definitionParts } from './agent-launch.mjs';
-import { executable } from './workbench-host.mjs';
+import { diagnostic, executable, JOURNAL_TIMEOUT_REASON, MAX_PROCESS_RETRIES, PROCESS_BUDGET_MS, PROCESS_COMMAND_TIMEOUT_MS, PROCESS_RETRY_TIMEOUT_MS, ProcessTimeout, SIGNATURE_CACHE_TTL_MS } from './workbench-host.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { publishPassFile, settlePass } from './qa-progress.mjs';
 import { formatQaPublication } from './qa-publication.mjs';
@@ -1223,7 +1223,7 @@ child.execFileSync = (bin, args, options) => {
   if (key === 'verify' || key === 'display') {
     const id = step.id || 'com.linear.local-coding-worker';
     const team = step.team || '7VZ2S3V9RV';
-    if (args.at(-1) !== '98765002' || step.invalid) throw new Error('not signed');
+    if (args.at(-1) !== '98765002' || step.invalid || (key === 'verify' && step.invalidVerify)) throw new Error('not signed');
     if (key === 'verify') {
       const expected = step.host?.endsWith('Linear Coding Worker') ? 'com.linear.coding-worker' : 'com.linear.local-coding-worker';
       const requirement = '-R=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists ' +
@@ -1233,7 +1233,8 @@ child.execFileSync = (bin, args, options) => {
       return '';
     }
     edge = births > 1;
-    return 'Identifier=' + id + '\\nTeamIdentifier=' + team + '\\nCDHash=' + ((++displays > 1 && step.changedHash) || step.hash || 'a'.repeat(40)) + '\\n';
+    return (step.executable ? 'Executable=' + step.executable + '\\n' : '') +
+      'Identifier=' + id + '\\nTeamIdentifier=' + team + '\\nCDHash=' + ((++displays > 1 && step.changedHash) || step.hash || 'a'.repeat(40)) + '\\n';
   }
   if (key === 'birth') return (++births > 1 && step.reused) || step.born || start;
   if (key === 'edge') return ((displays > 2 && step.detached) || step.parent || '98765001') + ' /bin/sh';
@@ -1290,11 +1291,11 @@ test('a worker change during signature verification or registration refuses the 
   processTable(f, [{ host: oldWorker, detached: '1' }]);
   refused(f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'digest', '--config', f.file]),
     /Workbench, QA\. Не удалось подтвердить подпись/, 1);
-  const trace = processTable(f, [{ timeout: 'display' }, { timeout: 'verify' }]);
+  const trace = processTable(f, [{ timeout: 'display' }, { timeout: 'verify' }, { timeout: 'verify' }]);
   const result = spawnSync(process.execPath, [wb, 'host'], { cwd: f.env.HOME, env: f.env, encoding: 'utf8' });
   refused(result, /тайм-аут.*codesign.*Не повторяйте действие вслепую/, 1);
-  assert.equal(trace().reduce((sum, row) => sum + row.duration, 0), 5000);
-  assert.equal(trace().at(-1).pass, 2);
+  assert.equal(trace().reduce((sum, row) => sum + row.duration, 0), PROCESS_BUDGET_MS);
+  assert.equal(trace().at(-1).pass, MAX_PROCESS_RETRIES + 1);
 });
 
 test('an unsigned worker stops every command before state writes, including calls without a role', t => {
@@ -1344,7 +1345,7 @@ for (const utility of ['claude', 'lsof', 'start', 'verify', 'display']) test('pr
   const rows = trace();
   assert.equal(rows.filter(r => r.key === 'shell').length, 2);
   assert.deepEqual(rows.filter(r => r.pass === 2).map(r => r.key), ['shell', 'claude', 'lsof', 'worker', 'birth', 'display', 'verify', 'start', 'birth', 'display', 'edge', 'claude']);
-  assert.ok(rows.every(r => r.limit > 0 && r.limit <= 5000));
+  assert.ok(rows.every(r => r.limit > 0 && r.limit <= PROCESS_BUDGET_MS));
 });
 
 test('one process budget for both launch checks and all journal polls', t => {
@@ -1354,17 +1355,22 @@ test('one process budget for both launch checks and all journal polls', t => {
   assert.equal(trace().at(-1).pass, 1);
   const check = () => f.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check', '--host', 'claude-code', '--role', 'stage-handoff',
     '--config', f.file, '--name', started.name, '--definition', started.definition, '--session-started', started.started, ...f.before]);
-  const plan = [{ timeout: 'lsof' }, { shell: 800, claude: 300, worker: 800, lsof: 800, verify: 200, start: 200 }, { timeout: 'shell' }];
+  const plan = [
+    { timeout: 'lsof' },
+    { timeout: 'lsof' },
+    { shell: 3000, claude: 2000, worker: 3000, lsof: 3000, verify: 1000, start: 900 },
+    { timeout: 'shell' },
+  ];
   trace = processTable(f, plan);
   refused(check(), /тайм-аут.*ps/i, 1);
   assert.equal(trace().at(-1).limit, 100);
-  assert.equal(trace().reduce((sum, r) => sum + r.duration, 0), 5000);
+  assert.equal(trace().reduce((sum, r) => sum + r.duration, 0), PROCESS_BUDGET_MS);
   f.parent.push(f.call);
   f.sync();
   const missing = use('missing', linear + 'get_project', { query: project });
   refused(f.hookRun(missing), /тайм-аут.*ps/i);
   assert.equal(trace().at(-1).limit, 100);
-  assert.equal(trace().at(-1).pass, 3);
+  assert.equal(trace().at(-1).pass, 4);
   trace = processTable(f, [{ pause: 7999.5 }]);
   refused(f.hookRun(missing), /не появился/);
   assert.equal(trace().at(-1).pass, 1);
@@ -1376,14 +1382,14 @@ test('one process budget for both launch checks and all journal polls', t => {
   }
 });
 
-test('GPT QA shares its only process retry and five seconds with the launch route', t => {
+test('GPT QA shares its bounded process retries and budget with the launch route', t => {
   const f = fixture(t, 'claude');
-  const trace = processTable(f, [{ timeout: 'shell' }, { timeout: 'shell' }]);
+  const trace = processTable(f, [{ timeout: 'shell' }, { timeout: 'shell' }, { timeout: 'shell' }]);
   const result = spawnSync(process.execPath, [path.join(pack, 'scripts/orchestrator/qa.mjs'), 'launch-gpt',
     '--config', f.file, '--repo', f.cwd, '--root', f.root, '--issue', task.id, '--head', '1'.repeat(40),
     '--expected', 'absent', '--issue-file', 'absent'], { cwd: f.env.HOME, env: f.env, encoding: 'utf8' });
   assert.equal(result.status, 1);
-  assert.deepEqual(trace().map(row => row.duration), [1000, 4000]);
+  assert.deepEqual(trace().map(row => row.duration), [PROCESS_COMMAND_TIMEOUT_MS, PROCESS_RETRY_TIMEOUT_MS, PROCESS_BUDGET_MS - PROCESS_COMMAND_TIMEOUT_MS - PROCESS_RETRY_TIMEOUT_MS]);
 });
 
 test('host selection retries a timeout but preserves legacy classification outside the Worker directory', t => {
@@ -1399,9 +1405,9 @@ test('host selection retries a timeout but preserves legacy classification outsi
     processTable(f, [{ comm: file, timeout: 'worker', error: 'EIO' }]);
     refused(host(), /цепочка процессов/, 1);
   }
-  trace = processTable(f, [{ timeout: 'claude' }, { timeout: 'claude' }]);
+  trace = processTable(f, [{ timeout: 'claude' }, { timeout: 'claude' }, { timeout: 'claude' }]);
   refused(host(), /тайм-аут.*ps/i, 1);
-  assert.equal(trace().at(-1).pass, 2);
+  assert.equal(trace().at(-1).pass, 3);
   const module = pathToFileURL(path.join(pack, 'scripts/workbench-host.mjs')).href;
   const direct = write(path.join(f.cwd, 'host.mjs'), `
 import { hostKind } from ${JSON.stringify(module)};
@@ -1410,12 +1416,12 @@ try { hostKind(); } catch (error) { console.error(error.message); process.exitCo
   refused(f.run([direct]), /тайм-аут.*ps.*Linear/i, 1);
   const outside = () => spawnSync(process.execPath, [wb, 'host'], { cwd: f.env.HOME, env: f.env, encoding: 'utf8' });
   assert.equal(outside().stdout.trim(), 'legacy');
-  assert.equal(trace().at(-1).pass, 2);
+  assert.equal(trace().at(-1).pass, 3);
   trace = processTable(f, [{ timeout: 'claude', error: 'EIO' }]);
   assert.equal(outside().stdout.trim(), 'legacy');
   assert.equal(trace().at(-1).pass, 1);
   const login = { comm: 'login', timeout: 'lsof', host: '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal' };
-  trace = processTable(f, [login, login]);
+  trace = processTable(f, [login, login, login]);
   assert.equal(outside().stdout.trim(), 'cli');
   assert.equal(trace().at(-1).pass, 1);
 });
@@ -1423,8 +1429,8 @@ try { hostKind(); } catch (error) { console.error(error.message); process.exitCo
 for (const [name, plan, reason, last, passes] of [
   ['unreadable Claude path', [{ comm: 'Claude', timeout: 'lsof', onlyPid: '98765001', error: 'EACCES' }], /процесс/, 'lsof', 1],
   ['another session', [{ timeout: 'start' }], /другая сессия/, 'verify', 1],
-  ['late journal entry', [{ pause: 8001 }], /журнал/, 'claude', 1],
-  ['budget spent by lsof', [{ timeout: 'lsof' }, { lsof: 3499.5 }], /тайм-аут.*lsof/i, 'lsof', 2],
+  ['late journal entry', [{ pause: 8000 }], /журнал/, 'claude', 1],
+  ['budget spent by lsof', [{ timeout: 'lsof' }, { timeout: 'lsof' }, { lsof: 14999.5 }], /тайм-аут.*lsof/i, 'lsof', 3],
 ]) test(name + ' stops before a write and reports the first refusal', t => {
   const f = fixture(t, 'claude');
   f.parent.push(f.call);
@@ -1441,21 +1447,21 @@ test('repeated timeout, ordinary errors and changed identity refuse the operatio
   const f = fixture(t, 'claude');
   f.parent.push(f.call);
   f.action(use('own', linear + 'get_project', { query: project }), record);
-  for (const [first, second, reason, passes] of [
-    [{ timeout: 'lsof' }, { timeout: 'lsof' }, /тайм-аут.*lsof/i, 2],
-    [{ timeout: 'claude', error: 'EINTR' }, {}, /процесс/, 1],
-    [{ timeout: 'lsof', error: 'EACCES' }, {}, /процесс/, 1],
-    [{ timeout: 'start', error: 'EIO' }, {}, /процесс/, 1],
-    [{ timeout: 'lsof' }, { parent: '98765002' }, /процесс/, 2],
-    [{ timeout: 'lsof' }, { host: oldWorker, invalid: true }, /подпись/, 2],
-    [{ timeout: 'start' }, { file: f.env.HOME + '/Applications/Claude.app/Contents/MacOS/Claude' }, /подпись/, 2],
-    [{ timeout: 'start' }, { stamp: 'Sun Dec 13 10:00:01 2026' }, /процесс/, 2],
-    [{ timeout: 'start', change: { cwd: '/different' } }, {}, /процесс|регистрац/, 2],
-    [{ timeout: 'start', change: { procStart: 'Sun Dec 13 10:00:01 2026' } }, { stamp: 'Sun Dec 13 10:00:01 2026' }, /процесс|регистрац/, 2],
-    [{ timeout: 'start', remove: true }, {}, /регистрац/, 2],
+  for (const [steps, reason, passes] of [
+    [[{ timeout: 'lsof' }, { timeout: 'lsof' }, { timeout: 'lsof' }], /тайм-аут.*lsof/i, 3],
+    [[{ timeout: 'claude', error: 'EINTR' }, {}], /процесс/, 1],
+    [[{ timeout: 'lsof', error: 'EACCES' }, {}], /процесс/, 1],
+    [[{ timeout: 'start', error: 'EIO' }, {}], /процесс/, 1],
+    [[{ timeout: 'lsof' }, { parent: '98765002' }], /процесс/, 2],
+    [[{ timeout: 'lsof' }, { host: oldWorker, invalid: true }], /подпись/, 2],
+    [[{ timeout: 'start' }, { file: f.env.HOME + '/Applications/Claude.app/Contents/MacOS/Claude' }], /подпись/, 2],
+    [[{ timeout: 'start' }, { stamp: 'Sun Dec 13 10:00:01 2026' }], /процесс/, 2],
+    [[{ timeout: 'start', change: { cwd: '/different' } }, {}], /процесс|регистрац/, 2],
+    [[{ timeout: 'start', change: { procStart: 'Sun Dec 13 10:00:01 2026' } }, { stamp: 'Sun Dec 13 10:00:01 2026' }], /процесс|регистрац/, 2],
+    [[{ timeout: 'start', remove: true }, {}], /регистрац/, 2],
   ]) {
     write(f.sessionFile, f.registration);
-    const trace = processTable(f, [first, second]);
+    const trace = processTable(f, steps);
     f.action(use('denied', linear + 'save_issue', { team, project, title: 'test' }), null, reason);
     assert.equal(trace().at(-1).pass, passes);
     assert.equal(f.stats.writes, 0);
@@ -1472,7 +1478,7 @@ function outsideWorktree(t) {
     fs.mkdirSync(cwd, { recursive: true });
     for (const error of ['EIO', 'ETIMEDOUT']) {
       const step = { comm: '/Applications/Claude.app/Contents/MacOS/Claude', timeout: 'worker', error };
-      processTable(f, [step, step]);
+      processTable(f, [step, step, step]);
       const run = spawnSync(process.execPath, [path.join(pack, 'scripts/orchestrator/qa.mjs'), 'state-write',
         '--root', f.root, '--file', file, '--expect', '0'], { cwd, env: f.env, encoding: 'utf8', timeout: 16000 });
       refused(run, error === 'EIO' ? /цепочка процессов.*родительском процессе Claude/ : /тайм-аут.*ps.*Не повторяйте действие вслепую/, 1);
@@ -1611,9 +1617,139 @@ test('short Desktop and terminal names retry lsof and preserve its timeout witho
     const trace = processTable(f, [slow, step]);
     assert.equal(f.run([wb, 'host']).stdout.trim(), kind);
     assert.equal(trace().at(-1).pass, 2);
-    processTable(f, [slow, slow]);
+    processTable(f, [slow, slow, slow]);
     refused(f.run([wb, 'host']), /тайм-аут.*lsof.*Не повторяйте действие вслепую/, 1);
   }
+});
+
+test('MONO-1032: injected 1.5-3 s ps and codesign delays pass without false refusal', t => {
+  const f = fixture(t, 'claude');
+  const slowLoad = { shell: 1500, claude: 1500, lsof: 1500, worker: 1500, birth: 1500, start: 1500, edge: 1500, display: 2000, verify: 3000 };
+  let trace = processTable(f, [slowLoad]);
+  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
+  assert.equal(trace().at(-1).pass, 1);
+
+  // Even a transient timeout on pass 1 followed by 1.5-3 s calls on pass 2 succeeds via bounded retry.
+  trace = processTable(f, [{ timeout: 'verify' }, slowLoad]);
+  ok(f.launch());
+  assert.equal(trace().at(-1).pass, 2);
+
+  // Hook action under 1.5-3 s load completes cleanly without false timeout refusal.
+  f.parent.push(f.call);
+  f.action(use('own', linear + 'get_project', { query: project }), record);
+  trace = processTable(f, [slowLoad]);
+  f.action(use('save', linear + 'save_issue', { team, project, title: 'loaded' }), task);
+  assert.equal(f.stats.writes, 1);
+  assert.equal(trace().at(-1).pass, 1);
+});
+
+test('MONO-1032: short-lived signature cache skips repeated codesign --verify and still refuses every spoof', t => {
+  const f = fixture(t, 'claude');
+  const workerBin = write(path.join(f.env.HOME, 'linear-local-coding-worker'), 'signed-worker-v1');
+  const cacheFile = path.join(f.env.HOME, '.mono-agent-workflow', 'workbench-cache', 'worker-signature.json');
+
+  // 1. Cold check verifies via codesign --verify and writes host-private 0600 cache.
+  let trace = processTable(f, [{ executable: workerBin }]);
+  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
+  assert.equal(trace().filter(r => r.key === 'verify').length, 1);
+  assert.equal(trace().filter(r => r.key === 'display').length, 2);
+  const st = fs.lstatSync(cacheFile);
+  assert.equal(st.isFile() && !st.isSymbolicLink(), true);
+  assert.equal(st.mode & 0o077, 0);
+
+  // 2. Warm check with same pid, start time, CDHash, and executable skips codesign --verify (0 verify, 1 display).
+  trace = processTable(f, [{ executable: workerBin, invalidVerify: true }]);
+  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
+  assert.equal(trace().filter(r => r.key === 'verify').length, 0);
+  assert.equal(trace().filter(r => r.key === 'display').length, 1);
+
+  // 3. Spoof: different PID forces full check and refuses.
+  processTable(f, [{ executable: workerBin, workerPid: '98765003' }]);
+  assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
+
+  // 4. Spoof: different start time forces full check and refuses when invalidVerify.
+  processTable(f, [{ executable: workerBin, born: 'Sun Dec 13 10:00:05 2026', invalidVerify: true }]);
+  assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
+
+  // 5. Spoof: different signature hash (CDHash) forces full check and refuses.
+  processTable(f, [{ executable: workerBin, hash: 'b'.repeat(40), invalidVerify: true }]);
+  assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
+
+  // 6. Spoof: modified executable file on disk invalidates cache and refuses.
+  fs.writeFileSync(workerBin, 'replaced-worker-binary-v2-different-size');
+  processTable(f, [{ executable: workerBin, invalidVerify: true }]);
+  assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
+
+  // Re-warm cache with updated valid binary.
+  trace = processTable(f, [{ executable: workerBin }]);
+  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
+  assert.equal(trace().filter(r => r.key === 'verify').length, 1);
+
+  // 7. Expired TTL forces full check and refuses when invalidVerify.
+  const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  for (const row of cached.entries) row.verifiedAt = Date.now() - SIGNATURE_CACHE_TTL_MS - 1000;
+  fs.writeFileSync(cacheFile, JSON.stringify(cached), { mode: 0o600 });
+  processTable(f, [{ executable: workerBin, invalidVerify: true }]);
+  assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
+
+  // 8. Re-warm, then weaken permissions (0644) -> untrusted cache ignored -> refuses when invalidVerify.
+  processTable(f, [{ executable: workerBin }]);
+  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
+  fs.chmodSync(cacheFile, 0o644);
+  processTable(f, [{ executable: workerBin, invalidVerify: true }]);
+  assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
+
+  // 9. Re-warm, then replace cache file with a symlink -> untrusted cache ignored -> refuses when invalidVerify.
+  processTable(f, [{ executable: workerBin }]);
+  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
+  const symlinkTarget = path.join(f.env.HOME, 'forged-cache.json');
+  fs.copyFileSync(cacheFile, symlinkTarget);
+  fs.chmodSync(symlinkTarget, 0o600);
+  fs.unlinkSync(cacheFile);
+  fs.symlinkSync(symlinkTarget, cacheFile);
+  processTable(f, [{ executable: workerBin, invalidVerify: true }]);
+  assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
+});
+
+test('MONO-1032: PreToolUse load-timeout refusal does not roll back completed stage steps', t => {
+  const f = fixture(t, 'claude');
+  f.parent.push(f.call);
+  f.action(use('own', linear + 'get_project', { query: project }), record);
+  const codesignTimeout = 'PreToolUse:mcp__linear__get_issue hook error: ' +
+    diagnostic(f.role.name, new ProcessTimeout('codesign'), 'demo').message;
+  const journalTimeout = 'PreToolUse:ToolSearch hook error: ' +
+    diagnostic(f.role.name, new Error(JOURNAL_TIMEOUT_REASON), 'demo').message;
+  const writeTimeout = 'PreToolUse:mcp__linear__save_issue hook error: ' +
+    diagnostic(f.role.name, new ProcessTimeout('ps')).message;
+
+  // Record load-blocked ToolSearch, Linear read, and Linear write in the append-only child journal.
+  f.child.push(
+    use('ts-slow', 'ToolSearch', { query: 'select:' + linear + 'get_issue' }),
+    { type: 'tool_result', tool_use_id: 'ts-slow', is_error: true, content: journalTimeout },
+    use('read-slow', linear + 'get_issue', { id: issue }),
+    { type: 'tool_result', tool_use_id: 'read-slow', is_error: true, content: codesignTimeout },
+    use('write-slow', linear + 'save_issue', { team, project, title: 'after-load' }),
+    { type: 'tool_result', tool_use_id: 'write-slow', is_error: true, content: writeTimeout },
+  );
+  f.sync();
+
+  // Retrying the write after load drops succeeds and preserves prior project binding + passes after().
+  f.action(use('write-ok', linear + 'save_issue', { team, project, title: 'after-load' }), task);
+  f.action(use('readback', linear + 'get_issue', { id: issue }), task);
+  assert.equal(f.stats.writes, 1);
+  f.finish();
+  ok(f.after());
+
+  // Security check: a genuine Linear MCP error is still NOT excused.
+  const g = fixture(t, 'claude');
+  g.parent.push(g.call);
+  g.action(use('own', linear + 'get_project', { query: project }), record);
+  g.child.push(
+    use('bad-read', linear + 'get_issue', { id: issue }),
+    { type: 'tool_result', tool_use_id: 'bad-read', is_error: true, content: JSON.stringify({ error: 'permission denied' }) },
+  );
+  g.sync();
+  g.action(use('write-after-err', linear + 'save_issue', { team, project, title: 'nope' }), null, /Linear отказал/);
 });
 
 test('origin distinguishes Desktop and terminal in the worker directory, and fails closed when unclear', t => {
