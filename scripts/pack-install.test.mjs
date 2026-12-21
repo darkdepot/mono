@@ -4619,4 +4619,25 @@ test('MONO-832 non-Workbench legacy interrupted downgrade completes while reused
   assert.equal(resumedRepeat.outcome, 'installed', resumedRepeat.reason ?? JSON.stringify(resumedRepeat));
   assert.equal(read(p110).outcome, 'installed');
   assert.equal(read(p110).startedPlaces, undefined);
+
+  // Installer-switch regression: if an older installer completed an earlier 1.2 -> 1.1 run
+  // without clearing startedPlaces (leaving stale startedPlaces alongside completed progress.places)
+  // and later interrupted 1.0 -> 1.1 after replacing plugins, admission must still refuse.
+  disableQa();
+  assert.equal((await f.run({ tag: 'v1.0.0' })).outcome, 'installed');
+  assert.equal((await f.run({ tag: 'v1.1.0' })).outcome, 'installed');
+  const staleSwitch = read(p110);
+  delete staleSwitch.outcome;
+  staleSwitch.startedPlaces = read(path.join(f.root, 'landing/install/v1.1.0.json')).places.map(({ kind, place, previous }) => ({ kind, place, previous }));
+  staleSwitch.startedAt = read(path.join(f.root, 'landing/install/v1.1.0.json')).createdAt;
+  assert.ok(Array.isArray(staleSwitch.places) && staleSwitch.places.length > 0);
+  atomicJson(p110, staleSwitch);
+
+  enableQa();
+  const checkSwitch = await f.run({ tag: 'v1.1.0', checkAdmission: true });
+  assert.equal(checkSwitch.outcome, 'stopped', JSON.stringify(checkSwitch));
+  assert.match(checkSwitch.reason, /нужен ключ задачи выпуска/);
+  const resumeSwitch = await f.run({ tag: 'v1.1.0' });
+  assert.equal(resumeSwitch.outcome, 'stopped', JSON.stringify(resumeSwitch));
+  assert.match(resumeSwitch.reason, /нужен ключ задачи выпуска/);
 });

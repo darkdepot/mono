@@ -137,10 +137,11 @@ function isRecordedDowngrade(expected, before, journal = {}) {
       return Boolean(row && (!place.workbenchProject || row.project));
     });
   }
+  if (Array.isArray(progress.places)) return false;
   const hasStarted = Array.isArray(progress.startedPlaces);
-  const legacyFirstRun = !hasStarted && !Array.isArray(progress.places) &&
-    !history.some(record => record.tag !== expected.tag && record.createdAt > baseline.createdAt);
-  const savedPlaces = hasStarted ? progress.startedPlaces : legacyFirstRun ? baseline.places : null;
+  const startedAt = hasStarted && typeof progress.startedAt === 'string' ? progress.startedAt : baseline.createdAt;
+  if (history.some(record => record.tag !== expected.tag && record.createdAt > startedAt)) return false;
+  const savedPlaces = hasStarted ? progress.startedPlaces : baseline.places;
   if (!Array.isArray(savedPlaces) || !savedPlaces.length) return false;
   if (!savedPlaces.every(validPlace) || !savedPlaces.some(downgradedPlace)) return false;
   return before.every(place => savedPlaces.some(row => row.place === place.place && row.kind === place.kind));
@@ -907,12 +908,14 @@ async function installMultiPlace(input, overrides = {}) {
       if (wb && (!progress.workbench || progress.outcome)) {
         progress.workbench = { ...beginWorkbench(wb, priorStates ?? before.map(previousState)), rolesOnly, codex: activeCodex };
       }
-      if (!wb && (priorStates || progress.outcome || progress.phase === 'install' && !progress.startedPlaces && Array.isArray(progress.places))) {
+      if (!wb && (priorStates || progress.outcome || progress.phase === 'install' && Array.isArray(progress.places))) {
+        delete progress.places;
         const started = priorStates ?? before.map(place => {
           try { return previousState(place); }
           catch { return { kind: place.kind, place: place.place, previous: null }; }
         });
         progress.startedPlaces = started.map(({ kind, place, previous }) => ({ kind, place, previous }));
+        progress.startedAt = new Date().toISOString();
       }
       if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex))
         throw new Error('Workbench: resume the installation with the original product settings');
@@ -1093,6 +1096,7 @@ async function installMultiPlace(input, overrides = {}) {
           if (recorded.errors.length) result.testerDefaultErrors = recorded.errors;
         }
         delete progress.startedPlaces;
+        delete progress.startedAt;
         Object.assign(progress, { outcome: result.outcome, places: result.places, wave: Boolean(options.wave) });
         persist();
         completed = true;
