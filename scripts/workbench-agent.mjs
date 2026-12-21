@@ -33,8 +33,10 @@ import {
   closeOperation,
   evaluateActiveWindow,
   isOperationDeadReadOnly,
+  nextRollbackPublicationNumber,
   readMonotonicClock,
   readOperation,
+  readOperationById,
   recordRollbackIntent,
   resolveCrashRecoveryAction,
   updateOperation,
@@ -230,8 +232,9 @@ function copyDirClean(src, dest, relBase, filesAcc) {
 }
 
 // Copy verified release agent + rollback installer code into persistent <opDir>/bundle/
-// with full SHA-256 manifest verified before first lock and on every agent start.
-export function stageAgentBundle({ root, opId, sourcePackRoot }) {
+// along with signed agent-context.json (repo, config, profiles, codexHome, productsRoot)
+// so readiness checks and rollback child always verify real environment access and logins.
+export function stageAgentBundle({ root, opId, sourcePackRoot, context = null }) {
   const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
   const realPack = fs.realpathSync(path.resolve(sourcePackRoot));
   const opDir = agentOpDir(realRoot, opId);
@@ -253,15 +256,33 @@ export function stageAgentBundle({ root, opId, sourcePackRoot }) {
       files[top] = sha(bytes);
     }
   }
+  const normalizedContext = {
+    schema: 1,
+    root: realRoot,
+    productsRoot: context?.productsRoot ? path.resolve(context.productsRoot) : path.dirname(realRoot),
+    repo: context?.repo ? path.resolve(context.repo) : null,
+    config: context?.config ? path.resolve(context.config) : null,
+    profiles: Array.isArray(context?.profiles)
+      ? context.profiles.map(p => (typeof p === 'string' ? { name: path.basename(p), dir: path.resolve(p) } : { name: p.name, dir: path.resolve(p.dir) }))
+      : [],
+    codexHome: context?.codexHome ? path.resolve(context.codexHome) : null,
+    binDirs: Array.isArray(context?.binDirs) ? context.binDirs.map(d => path.resolve(d)) : [],
+    tag: context?.tag ?? null,
+    home: context?.home ? path.resolve(context.home) : os.homedir(),
+  };
+  const contextFile = path.join(opDir, 'agent-context.json');
+  atomicJson(contextFile, normalizedContext);
+  const contextSha256 = sha(fs.readFileSync(contextFile));
   syncDir(bundleDir);
   const manifest = {
     schema: 1,
     opId,
     sourcePackRoot: realPack,
     files,
+    contextSha256,
     createdAt: new Date().toISOString(),
   };
-  const bundleSha256 = sha(canonical(files));
+  const bundleSha256 = sha(canonical({ files, contextSha256 }));
   manifest.bundleSha256 = bundleSha256;
   const manifestFile = path.join(opDir, 'bundle-manifest.json');
   atomicJson(manifestFile, manifest);
@@ -271,11 +292,19 @@ export function stageAgentBundle({ root, opId, sourcePackRoot }) {
     opDir,
     bundleDir,
     manifestFile,
+    contextFile,
+    context: normalizedContext,
     agentScript: path.join(bundleDir, 'scripts/workbench-agent.mjs'),
     installerScript: path.join(bundleDir, 'scripts/pack-install.mjs'),
     bundleSha256,
     files,
   };
+}
+
+export function readAgentContext(opDir) {
+  const raw = readRegularFile(path.join(opDir, 'agent-context.json'));
+  if (raw === null) return null;
+  try { return JSON.parse(raw); } catch { return null; }
 }
 
 function listRegularFilesRecursive(dir, base = dir, acc = []) {
@@ -301,7 +330,15 @@ export function verifyAgentBundleIntegrity(opDir, expectedBundleSha256) {
     if (!manifest || typeof manifest.files !== 'object' || Array.isArray(manifest.files)) {
       return { ok: false, reason: 'повреждён bundle-manifest.json' };
     }
-    const recomputedManifestSha = sha(canonical(manifest.files));
+    const contextRaw = readRegularFile(path.join(opDir, 'agent-context.json'));
+    if (manifest.contextSha256) {
+      if (contextRaw === null || sha(contextRaw) !== manifest.contextSha256) {
+        return { ok: false, reason: 'не совпадает sha256 контекста агента' };
+      }
+    }
+    const recomputedManifestSha = manifest.contextSha256
+      ? sha(canonical({ files: manifest.files, contextSha256: manifest.contextSha256 }))
+      : sha(canonical(manifest.files));
     if (expectedBundleSha256 && (manifest.bundleSha256 !== expectedBundleSha256 || recomputedManifestSha !== expectedBundleSha256)) {
       return { ok: false, reason: 'не совпадает sha256 программы агента' };
     }
@@ -360,10 +397,12 @@ export async function runAgentReadinessChecks({
   pubNumber,
   opDir,
   bundleSha256,
-  repo = null,
-  config = null,
-  profiles = [],
-  codexHome = null,
+  repo = undefined,
+  config = undefined,
+  profiles = undefined,
+  codexHome = undefined,
+  productsRoot = undefined,
+  allowEmptyProfiles = false,
   env = process.env,
   readClock = null,
   checkStaleLocks = null,
@@ -385,6 +424,13 @@ export async function runAgentReadinessChecks({
   if (!integrity.ok) {
     return { ok: false, reason: integrity.reason };
   }
+  const ctx = readAgentContext(opDir) ?? {};
+  const effectiveRepo = repo !== undefined ? repo : (ctx.repo ?? null);
+  const effectiveConfig = config !== undefined ? config : (ctx.config ?? null);
+  const effectiveProfiles = profiles !== undefined ? profiles : (ctx.profiles ?? []);
+  const effectiveCodexHome = codexHome !== undefined ? codexHome : (ctx.codexHome ?? null);
+  const effectiveProductsRoot = productsRoot !== undefined ? productsRoot : (ctx.productsRoot ?? op.productsRoot ?? path.dirname(realRoot));
+
   const clock = readMonotonicClock({ readClock });
   if (!clock.ok) {
     return { ok: false, reason: 'не читаются часы U2: ' + clock.reason };
@@ -393,6 +439,19 @@ export async function runAgentReadinessChecks({
     const lockRes = checkStaleLocks();
     if (!lockRes || lockRes.ok !== true) {
       return { ok: false, reason: lockRes?.reason ?? 'обнаружен неснятый старый замок' };
+    }
+  } else {
+    // Check pack-install.lock at productsRoot (dirname(root)) for live/unproven foreign holders.
+    const installLock = path.join(effectiveProductsRoot, 'pack-install.lock');
+    if (stat(installLock)) {
+      try {
+        const held = readJson(installLock);
+        if (held?.operationId !== opId && !lockTreeDead(held)) {
+          return { ok: false, reason: 'обнаружен живой или неснятый pack-install.lock' };
+        }
+      } catch {
+        return { ok: false, reason: 'не читается pack-install.lock' };
+      }
     }
   }
   // Verify opDir write access.
@@ -404,27 +463,31 @@ export async function runAgentReadinessChecks({
     return { ok: false, reason: 'нет записи в папку операции: ' + error.message };
   }
   // Verify repository and Mono config readability (catches ~/Documents TCC denials under launchd).
-  if (repo) {
+  if (effectiveRepo) {
     try {
-      if (!stat(repo)?.isDirectory()) throw new Error('папка репозитория недоступна');
-      fs.readdirSync(repo);
+      if (!stat(effectiveRepo)?.isDirectory()) throw new Error('папка репозитория недоступна');
+      fs.readdirSync(effectiveRepo);
     } catch (error) {
       return { ok: false, reason: 'нет доступа к репозиторию из среды агента: ' + error.message };
     }
   }
-  if (config) {
+  if (effectiveConfig) {
     try {
-      const raw = readRegularFile(config, { allowMultiLink: true });
+      const raw = readRegularFile(effectiveConfig, { allowMultiLink: true });
       if (raw === null) throw new Error('файл настроек Mono не читается');
       JSON.parse(raw);
     } catch (error) {
       return { ok: false, reason: 'нет доступа к настройкам Mono из среды агента: ' + error.message };
     }
   }
+  // Require at least one profile (or Codex) to be checked unless explicitly relaxed by a narrow test.
+  if (!allowEmptyProfiles && effectiveProfiles.length === 0 && !effectiveCodexHome) {
+    return { ok: false, reason: 'не переданы профили Claude/Codex для проверки входа агентом' };
+  }
   // Read-only login checks in parallel for every Claude profile and Codex; strict `=== true` required.
   const targets = [];
-  const defaultClaude = path.join(env.HOME || os.homedir(), '.claude');
-  for (const prof of profiles) {
+  const defaultClaude = path.join(env.HOME || ctx.home || os.homedir(), '.claude');
+  for (const prof of effectiveProfiles) {
     const dir = typeof prof === 'string' ? prof : prof.dir;
     const name = typeof prof === 'string' ? path.basename(prof) : (prof.name ?? path.basename(dir));
     const profEnv = { ...env };
@@ -432,8 +495,8 @@ export async function runAgentReadinessChecks({
     else profEnv.CLAUDE_CONFIG_DIR = dir;
     targets.push({ key: `claude:${name}`, engine: 'claude', env: profEnv });
   }
-  if (codexHome) {
-    targets.push({ key: 'codex', engine: 'codex', env: { ...env, CODEX_HOME: codexHome } });
+  if (effectiveCodexHome) {
+    targets.push({ key: 'codex', engine: 'codex', env: { ...env, CODEX_HOME: effectiveCodexHome } });
   }
   const logins = {};
   const loginErrors = [];
@@ -1001,7 +1064,9 @@ export async function runAgentRecoveryStep({
   bundleSha256,
   label = null,
   uid = process.getuid?.() ?? 0,
+  productsRoot = null,
   productRoots = [],
+  countRestart = true,
   readClock = null,
   launchctl = defaultLaunchctl,
   isLockTreeDead = lockTreeDead,
@@ -1038,9 +1103,31 @@ export async function runAgentRecoveryStep({
     return { mode: 'refused', reason: integrity.reason, exitCode: 0 };
   }
 
-  const op = (() => { try { return readOperation(realRoot); } catch { return null; } })();
-  if (!op || op.id !== opId || op.root !== realRoot) {
+  const activeOp = (() => { try { return readOperation(realRoot); } catch { return null; } })();
+  // Blocker #8 fix: if active operation.json was archived/removed (e.g. clean install with 0 waiting chats),
+  // look up workbench/operations/<opId>.json and run self-cleanup instead of exiting via noop!
+  if (!activeOp || activeOp.id !== opId) {
+    const archived = readOperationById(realRoot, opId);
+    if (archived && archived.id === opId && archived.root === realRoot && (archived.open === false || archived.collected === true)) {
+      const expectedControl = archived.previousControl?.[realRoot] ?? null;
+      const clean = cleanupAgent({
+        root: realRoot,
+        opId,
+        opDir,
+        label: label ?? archived.agent?.label ?? agentLabelFor(realRoot, pubNumber, opId),
+        uid,
+        expectedControl,
+        launchctl,
+        outcomeSummary: { outcome: archived.outcome, collected: archived.collected },
+      });
+      return { mode: 'cleanup', ...clean, exitCode: 0 };
+    }
     appendAgentLog(logFile, `foreign or absent operation ${opId}; exiting without changes`);
+    return { mode: 'noop', reason: 'чужой корень или номер операции', exitCode: 0 };
+  }
+  const op = activeOp;
+  if (op.root !== realRoot) {
+    appendAgentLog(logFile, `foreign root for operation ${opId}; exiting without changes`);
     return { mode: 'noop', reason: 'чужой корень или номер операции', exitCode: 0 };
   }
   if (Number.isInteger(pubNumber) && op.publicationNumber !== null &&
@@ -1088,19 +1175,36 @@ export async function runAgentRecoveryStep({
     return { mode: 'terminal', outcome: op.outcome, reason: chosen.reason, exitCode: 0 };
   }
 
-  const runCounter = recordAgentRunStart(opDir, `${chosen.mode}:${op.phase}:${op.rollbackIntent?.attempt ?? 0}`);
-  if (runCounter.exhausted) {
-    updateOperation(realRoot, opId, draft => {
-      draft.outcome = 'rollback-incomplete';
-      draft.reason = 'возврат не завершён: превышен предел неудач агента (3)';
-      draft.failures = runCounter.state.failures;
-      draft.agentTerminal = true;
-      draft.agentExitReason = draft.reason;
-    });
-    return { mode: 'terminal', outcome: 'rollback-incomplete', reason: 'превышен предел неудач агента (3)', exitCode: 0 };
+  // Blocker #5 fix: count ONLY actual process restarts (never normal polling ticks inside the same process,
+  // and never overwrite a ready publication's outcome after readyAt!).
+  const isNormalCollectPoll = chosen.mode === 'collect' && chosen.submode === 'collect-adoptions' && !countRestart;
+  if (countRestart && !isNormalCollectPoll) {
+    const runCounter = recordAgentRunStart(opDir, `${chosen.mode}:${op.phase}:${op.rollbackIntent?.attempt ?? 0}`);
+    if (runCounter.exhausted) {
+      if (op.readyAt) {
+        updateOperation(realRoot, opId, draft => {
+          draft.reason = 'сбор остановлен: превышен предел неудач агента (3)';
+          draft.failures = runCounter.state.failures;
+          draft.agentTerminal = true;
+          draft.agentExitReason = draft.reason;
+        });
+        return { mode: 'terminal', outcome: op.outcome, reason: 'превышен предел неудач агента (3) после готовности', exitCode: 0 };
+      }
+      updateOperation(realRoot, opId, draft => {
+        draft.outcome = 'rollback-incomplete';
+        draft.reason = 'возврат не завершён: превышен предел неудач агента (3)';
+        draft.failures = runCounter.state.failures;
+        draft.agentTerminal = true;
+        draft.agentExitReason = draft.reason;
+      });
+      return { mode: 'terminal', outcome: 'rollback-incomplete', reason: 'превышен предел неудач агента (3)', exitCode: 0 };
+    }
   }
 
-  const installLock = path.join(realRoot, 'pack-install.lock');
+  // Blocker #4 fix: pack-install.lock lives in productsRoot (dirname(root)), matching pack-install.mjs!
+  const ctx = readAgentContext(opDir) ?? {};
+  const resolvedProductsRoot = productsRoot ?? op.productsRoot ?? ctx.productsRoot ?? path.dirname(realRoot);
+  const installLock = path.join(resolvedProductsRoot, 'pack-install.lock');
 
   // --- Mode 1: CLOSE (installer died before first replacement) ---
   if (chosen.mode === 'close') {
@@ -1153,7 +1257,7 @@ export async function runAgentRecoveryStep({
 
   // --- Mode 2: ROLLBACK (after replacement started, no outcome recorded yet) ---
   if (chosen.mode === 'rollback') {
-    const targetPubNum = op.rollbackIntent?.publicationNumber ?? ((op.publicationNumber ?? 0) + 1);
+    const targetPubNum = op.rollbackIntent?.publicationNumber ?? nextRollbackPublicationNumber(realRoot, op);
     const currentOp = op.rollbackIntent
       ? op
       : recordRollbackIntent(realRoot, opId, {
@@ -1191,6 +1295,9 @@ export async function runAgentRecoveryStep({
       const childArgs = [
         installerScript,
         '--root', realRoot,
+        '--products-root', resolvedProductsRoot,
+        ...(ctx.repo ? ['--repo', ctx.repo] : []),
+        ...(ctx.config ? ['--config', ctx.config] : []),
         '--operation-id', opId,
         '--adopted-lock-id', childLockId,
         '--agent-pid', String(ah.pid),
@@ -1331,7 +1438,7 @@ export async function runAgentRecoveryStep({
           if (op.outcome === 'installed') {
             recordRollbackIntent(realRoot, opId, {
               reason: 'не сошлось после записи исхода',
-              publicationNumber: (op.publicationNumber ?? 0) + 1,
+              publicationNumber: nextRollbackPublicationNumber(realRoot, op),
             });
             return { mode: 'rollback', outcome: 'retry', reason: 'не сошлось после записи исхода', exitCode: 1 };
           }
@@ -1444,7 +1551,7 @@ if (isMain(import.meta.url)) {
         process.exit(0);
       }
     }, 1000);
-    loop.unref();
+    // Keep watchdog interval ref'd so the watchdog child stays alive until target exits or hangs!
   } else {
     // Normal launchd agent entry point.
     (async () => {
@@ -1455,12 +1562,24 @@ if (isMain(import.meta.url)) {
       const manifestRaw = values.manifest ? readRegularFile(values.manifest) : null;
       const bundleSha256 = manifestRaw ? JSON.parse(manifestRaw).bundleSha256 : null;
       if (!root || !opId || !opDir || !bundleSha256) process.exit(0);
+      const ctx = readAgentContext(opDir) ?? {};
       if (stat(agentOutcomePath(root, opId))) {
         cleanupAgent({ root, opId, opDir, label: agentLabelFor(root, pubNumber, opId) });
         process.exit(0);
       }
       if (!stat(path.join(opDir, 'ready-mark.json'))) {
-        const ready = await runAgentReadinessChecks({ root, opId, pubNumber, opDir, bundleSha256 });
+        const ready = await runAgentReadinessChecks({
+          root,
+          opId,
+          pubNumber,
+          opDir,
+          bundleSha256,
+          repo: ctx.repo ?? null,
+          config: ctx.config ?? null,
+          profiles: ctx.profiles ?? [],
+          codexHome: ctx.codexHome ?? null,
+          productsRoot: ctx.productsRoot ?? path.dirname(root),
+        });
         if (!ready.ok) process.exit(0);
       }
       writeAgentPulse(opDir);
@@ -1470,10 +1589,21 @@ if (isMain(import.meta.url)) {
           watchdog = spawnPulseWatchdogChild({ opDir });
         }
       };
+      let firstTick = true;
       for (;;) {
         writeAgentPulse(opDir);
         ensureWatchdog();
-        const step = await runAgentRecoveryStep({ root, opId, pubNumber, opDir, bundleSha256, label: agentLabelFor(root, pubNumber, opId) });
+        const step = await runAgentRecoveryStep({
+          root,
+          opId,
+          pubNumber,
+          opDir,
+          bundleSha256,
+          label: agentLabelFor(root, pubNumber, opId),
+          productsRoot: ctx.productsRoot ?? path.dirname(root),
+          countRestart: firstTick,
+        });
+        firstTick = false;
         if (step.mode === 'monitor' || (step.mode === 'collect' && !step.collected && step.outcome !== 'rollback-incomplete' && step.outcome !== 'pause-restore-failed')) {
           await new Promise(resolve => setTimeout(resolve, 500));
           continue;

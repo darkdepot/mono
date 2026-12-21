@@ -22,7 +22,7 @@ import {
 } from './runtime.mjs';
 import { probeLoginStatus } from './login-preflight.mjs';
 import { guard } from './orchestrator/launch.mjs';
-import { installPack } from './pack-install.mjs';
+import { installPack, startDetachedInstall } from './pack-install.mjs';
 import {
   checkOperationEntryBan,
   closeOperation,
@@ -31,7 +31,9 @@ import {
   evaluateProcessReturn,
   isOperationDeadReadOnly,
   isReleasingMonoRecoveryCall,
+  nextRollbackPublicationNumber,
   readOperation,
+  readOperationById,
   recordRollbackIntent,
   updateOperation,
 } from './workbench-operation.mjs';
@@ -680,7 +682,7 @@ test('T5.4: Probes 4, 5, 7, 10, 11, 12, 18 — Agent recovery modes, pulse watch
   assert.equal(rbRes.mode, 'rollback');
   assert.equal(rbRes.outcome, 'rolled-back');
   assert.equal(readOperation(root).rollbackIntent.publicationNumber, 3);
-  fs.rmSync(path.join(root, 'pack-install.lock'), { force: true });
+  fs.rmSync(path.join(path.dirname(root), 'pack-install.lock'), { force: true });
 
   // Probe 10/11: Cleanup MUST refuse while operation is open & !collected!
   const refuseClean = cleanupAgent({
@@ -700,7 +702,7 @@ test('T5.4: Probes 4, 5, 7, 10, 11, 12, 18 — Agent recovery modes, pulse watch
   assert.equal(holderRes.outcome, 'rollback-incomplete');
   assert.equal(holderRes.exitCode, 0);
   assert.equal(readOperation(root).agentTerminal, true);
-  fs.rmSync(path.join(root, 'pack-install.lock'), { force: true });
+  fs.rmSync(path.join(path.dirname(root), 'pack-install.lock'), { force: true });
 
   // Probe 12: Failed bootout stops after 3 attempts, records leftover, exits 0; next run removes leftover!
   closeOperation(root, op2.id, { outcome: 'rolled-back', collected: true, removeActiveFile: true });
@@ -964,4 +966,257 @@ test('T5.6: Probes 26 & 28 — Role entry blocked between first lock and pause (
   // U3 settings entry must now include the late 0.75.1 chat ID!
   const settingsRaw = fs.readFileSync(path.join(f.claude, 'settings.json'), 'utf8');
   assert.match(settingsRaw, /chat-0751-prepause/u, 'Probe 28: refreshed U3 hook must include newly discovered 0.75.1 chat');
+});
+
+test('T5.7: Astra round-1 regressions (#1-#8): default agent context/readiness, watchdog liveness & stepDeadline, productsRoot lock path, collect polling & post-readyAt outcome preservation, rollback pub N+1 > on-disk pub, --detach cross-tag rollback, and archived-op cleanup', async t => {
+  const f = makeFakeInstallEnv(t, 'mono-t5-r1-');
+  const r1 = await f.runInstall('v1.1.0');
+  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+  const pub1 = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
+  assert.equal(pub1.number, 1);
+
+  // #2: Empty profiles without allowEmptyProfiles MUST be rejected by runAgentReadinessChecks;
+  // staged agent-context.json is read automatically and cryptographically covered by bundleSha256!
+  const opCtx = createOperation(f.root, {
+    id: 'op-ctx-2', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
+    installer: { pid: 999701, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999701 },
+  }).operation;
+  assert.equal(opCtx.previousPublicationNumber, 1, '#6: createOperation must capture on-disk publication number 1');
+  const stagedNoProfiles = stageAgentBundle({ root: f.root, opId: opCtx.id, sourcePackRoot: REPO_ROOT });
+  const emptyProfRes = await runAgentReadinessChecks({
+    root: f.root, opId: opCtx.id, pubNumber: 2, opDir: stagedNoProfiles.opDir, bundleSha256: stagedNoProfiles.bundleSha256,
+    readClock: () => makeClock(100), throttleWaitMs: 10,
+  });
+  assert.equal(emptyProfRes.ok, false, '#2: readiness check without profiles must fail closed');
+
+  const stagedWithCtx = stageAgentBundle({
+    root: f.root, opId: opCtx.id, sourcePackRoot: REPO_ROOT,
+    context: {
+      root: f.root, productsRoot: path.dirname(f.root), repo: f.repo, config: f.config,
+      profiles: [{ name: 'claude', dir: f.claude }, { name: 'claude-depot', dir: f.depot }],
+      codexHome: f.codex, tag: 'v1.2.0', home: f.home,
+    },
+  });
+  // Tampering agent-context.json must fail bundle integrity verification!
+  const ctxPath = path.join(stagedWithCtx.opDir, 'agent-context.json');
+  const origCtx = fs.readFileSync(ctxPath, 'utf8');
+  fs.writeFileSync(ctxPath, origCtx.replace('v1.2.0', 'v9.9.9'));
+  assert.equal(verifyAgentBundleIntegrity(stagedWithCtx.opDir, stagedWithCtx.bundleSha256).ok, false, '#2: tampered agent-context.json must fail integrity');
+  fs.writeFileSync(ctxPath, origCtx);
+  const probedEngines = [];
+  const okCtxRes = await runAgentReadinessChecks({
+    root: f.root, opId: opCtx.id, pubNumber: 2, opDir: stagedWithCtx.opDir, bundleSha256: stagedWithCtx.bundleSha256,
+    readClock: () => makeClock(100), throttleWaitMs: 10,
+    loginProbe: async engine => { probedEngines.push(engine); return true; },
+  });
+  assert.equal(okCtxRes.ok, true, JSON.stringify(okCtxRes));
+  assert.deepEqual(probedEngines.sort(), ['claude', 'claude', 'codex'], '#2: readiness must probe both Claude profiles and Codex from agent-context.json');
+
+  // #4: Agent Mode `close` must reclaim pack-install.lock at dirname(root) (productsRoot), NOT root/pack-install.lock!
+  const realInstallLock = path.join(path.dirname(f.root), 'pack-install.lock');
+  atomicJson(realInstallLock, {
+    pid: 999701, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999701,
+    lockId: 'real-il-1', operationId: opCtx.id, bootUuid: BOOT_A,
+  });
+  const closeRes = await runAgentRecoveryStep({
+    root: f.root, opId: opCtx.id, pubNumber: 2, opDir: stagedWithCtx.opDir, bundleSha256: stagedWithCtx.bundleSha256,
+    label: agentLabelFor(f.root, 2, opCtx.id),
+    readClock: () => makeClock(110),
+    isLockTreeDead: () => true,
+    launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+  });
+  assert.equal(closeRes.mode, 'close');
+  assert.equal(fs.existsSync(realInstallLock), false, '#4: Mode close must reclaim dirname(root)/pack-install.lock so next Deploy is unblocked');
+
+  // #1 & #3: Real temporaryAgent wiring during installPack writes stepDeadline into operation.json and registers/verifies agent!
+  let observedStepDeadline = null;
+  let registeredLabel = null;
+  let fakeNow = Date.now();
+  const r2 = await f.runInstall('v1.2.0', {
+    onBeforePause: async () => {
+      observedStepDeadline = readOperation(f.root)?.stepDeadline ?? null;
+    },
+    temporaryAgent: {
+      launchctl: args => {
+        if (args[0] === 'bootstrap') registeredLabel = true;
+        return { ok: true, status: 0, stdout: '', stderr: '' };
+      },
+      throttleIntervalMs: 10,
+      now: () => fakeNow,
+      onBootstrapped: async ({ label, opDir }) => {
+        registeredLabel = label;
+        const manifest = readJson(path.join(opDir, 'bundle-manifest.json'));
+        const curOp = readOperation(f.root);
+        const res = await runAgentReadinessChecks({
+          root: f.root, opId: curOp.id, pubNumber: 2, opDir, bundleSha256: manifest.bundleSha256,
+          readClock: () => makeClock(100), throttleWaitMs: 20,
+          sleep: async ms => { fakeNow += ms; }, now: () => fakeNow,
+          loginProbe: async () => true,
+        });
+        assert.equal(res.ok, true, JSON.stringify(res));
+      },
+    },
+  });
+  assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
+  assert.ok(registeredLabel, '#1: temporary agent must register during installPack');
+  assert.ok(observedStepDeadline?.startedClock && observedStepDeadline.limitSeconds > 0, '#3: installer must record stepDeadline before timed steps');
+
+  // #8: After successful install with 0 waiting chats (active operation.json archived & removed),
+  // agent MUST look up archived operation and run self-cleanup (removing opDir & calling bootout) instead of noop!
+  const archivedR2 = readOperationById(f.root, r2.operationId);
+  assert.ok(archivedR2 && archivedR2.open === false);
+  const bootoutArchived = [];
+  const cleanupArchivedRes = await runAgentRecoveryStep({
+    root: f.root, opId: r2.operationId, pubNumber: 2,
+    opDir: archivedR2.agent.opDir, bundleSha256: archivedR2.agentBundleSha256,
+    label: archivedR2.agent.label,
+    readClock: () => makeClock(120),
+    isLockTreeDead: () => true,
+    launchctl: args => { bootoutArchived.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; },
+  });
+  assert.equal(cleanupArchivedRes.mode, 'cleanup', '#8: agent must clean up archived completed op instead of returning noop');
+  assert.equal(cleanupArchivedRes.cleaned, true);
+  assert.equal(fs.existsSync(archivedR2.agent.opDir), false, '#8: opDir must be removed');
+  assert.equal(bootoutArchived.length, 1, '#8: launchctl bootout must be called');
+
+  // #3: Real watchdog child process MUST stay alive (NOT exit immediately from unref())!
+  const wdDir = path.join(f.tmp, 'wd-live');
+  fs.mkdirSync(wdDir, { recursive: true });
+  writeAgentPulse(wdDir, { pid: process.pid, procStart: processStart(process.pid), readClock: () => makeClock(100) });
+  const wdChild = spawn(process.execPath, [
+    path.join(REPO_ROOT, 'scripts/workbench-agent.mjs'),
+    '--watchdog', '--op-dir', wdDir,
+    '--target-pid', String(process.pid),
+    '--target-start', String(processStart(process.pid) ?? ''),
+    '--timeout-s', '30',
+  ], { stdio: 'ignore' });
+  try {
+    await new Promise(resolve => setTimeout(resolve, 350));
+    assert.equal(wdChild.exitCode, null, '#3: watchdog child must stay alive instead of exiting immediately');
+  } finally {
+    try { wdChild.kill('SIGTERM'); } catch {}
+  }
+
+  // #5: 12 consecutive polling ticks during uncollected `installed` operation MUST NOT overwrite outcome with `rollback-incomplete`;
+  // and even 3 real restarts after readyAt MUST preserve `installed` outcome!
+  const opCol = createOperation(f.root, {
+    id: 'op-collect-5', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    publicationNumber: 2, productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
+    installer: { pid: 999702, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999702 },
+  }).operation;
+  updateOperation(f.root, opCol.id, d => {
+    d.phase = 'collecting';
+    d.outcome = 'installed';
+    d.readyAt = new Date().toISOString();
+    d.collected = false;
+    d.exitKind = 'handedOver';
+  });
+  const stagedCol = stageAgentBundle({ root: f.root, opId: opCol.id, sourcePackRoot: REPO_ROOT });
+  for (let i = 0; i < 12; i++) {
+    const tickRes = await runAgentRecoveryStep({
+      root: f.root, opId: opCol.id, pubNumber: 2, opDir: stagedCol.opDir, bundleSha256: stagedCol.bundleSha256,
+      countRestart: i === 0,
+      readClock: () => makeClock(120 + i),
+      isLockTreeDead: () => true,
+    });
+    assert.equal(tickRes.mode, 'collect', `#5: poll ${i} must stay in collect`);
+    assert.equal(readOperation(f.root).outcome, 'installed', `#5: poll ${i} must keep outcome=installed`);
+  }
+  // Even after 3 real restarts (9+ countRestart calls without step change), readyAt outcome stays 'installed'!
+  for (let i = 0; i < 12; i++) {
+    await runAgentRecoveryStep({
+      root: f.root, opId: opCol.id, pubNumber: 2, opDir: stagedCol.opDir, bundleSha256: stagedCol.bundleSha256,
+      countRestart: true,
+      readClock: () => makeClock(140 + i),
+      isLockTreeDead: () => true,
+    });
+  }
+  assert.equal(readOperation(f.root).outcome, 'installed', '#5: post-readyAt exhaustion must NEVER overwrite outcome with rollback-incomplete');
+  assert.equal(readOperation(f.root).agentTerminal, true);
+  closeOperation(f.root, opCol.id, { outcome: 'installed', collected: true, removeActiveFile: true });
+
+  // #6 & #7: Crash during replacement BEFORE publicationNumber is written (pub #2 is on disk!) ->
+  // nextRollbackPublicationNumber MUST assign 3 (> 2, never colliding with on-disk pub!), AND
+  // repeat --detach with a DIFFERENT tag (v1.3.0) MUST roll back the prior dead v1.2.0 op instead of returning `unfinished installation`!
+  const f7 = makeFakeInstallEnv(t, 'mono-t5-r1-detach-');
+  // Add v1.3.0 release into f7 repo
+  const git7 = (...args) => execFileSync('git', args, { cwd: f7.repo, env: f7.env, encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(f7.repo, 'VERSION'), '1.3.0\n');
+  git7('add', '.');
+  git7('commit', '-qm', '1.3.0');
+  git7('tag', 'v1.3.0');
+  const folder13 = path.join(f7.tmp, 'rel-1.3.0');
+  fs.mkdirSync(folder13);
+  execFileSync('tar', ['-xf', '-', '-C', folder13], {
+    input: execFileSync('git', ['archive', 'v1.3.0'], { cwd: f7.repo, env: f7.env, maxBuffer: 32 * 1024 * 1024 }),
+  });
+  const rels7 = readJson(path.join(f7.tmp, 'releases.json'));
+  rels7['v1.3.0'] = { folder: folder13, version: '1.3.0', sha: git7('rev-parse', 'HEAD') };
+  atomicJson(path.join(f7.tmp, 'releases.json'), rels7);
+
+  const b1 = await f7.runInstall('v1.1.0');
+  assert.equal(b1.outcome, 'installed', JSON.stringify(b1));
+  assert.equal(readPublication(f7.root, { home: f7.home, mode: 'work', allowLegacyPub0: false }).number, 1);
+
+  // Simulate dead v1.2.0 mid-replacement BEFORE publishWorkbench (op.publicationNumber is still null, v1.2.0.progress.json unfinished!).
+  const mkPins = dir => ['settings.json', 'plugins/known_marketplaces.json'].map(name => {
+    const file = path.join(dir, name);
+    const doc = fs.existsSync(file) ? readJson(file) : {};
+    const isSettings = name === 'settings.json';
+    const cont = isSettings ? (doc.extraKnownMarketplaces ?? {}) : doc;
+    return { file, exists: fs.existsSync(file), settings: isSettings, hadContainer: isSettings && Object.hasOwn(doc, 'extraKnownMarketplaces'), hadEntry: Object.hasOwn(cont, 'mono-marketplace'), entry: cont['mono-marketplace'] ?? null };
+  });
+  const basePlaces = [
+    { kind: 'claude', place: f7.claude, existed: true, profileRecords: mkPins(f7.claude), previous: { tag: 'v1.1.0', version: '1.1.0', sha: rels7['v1.1.0'].sha, folders: [path.join(f7.claude, 'plugins/cache/mono-marketplace/mono/1.1.0')] } },
+    { kind: 'claude', place: f7.depot, existed: true, profileRecords: mkPins(f7.depot), previous: { tag: 'v1.1.0', version: '1.1.0', sha: rels7['v1.1.0'].sha, folders: [path.join(f7.depot, 'plugins/cache/mono-marketplace/mono/1.1.0')] } },
+    { kind: 'codex', place: f7.codex, existed: true, previous: { tag: 'v1.1.0', version: '1.1.0', sha: rels7['v1.1.0'].sha, folders: [path.join(f7.codex, 'plugins/cache/mono-marketplace/mono/1.1.0')] } },
+  ];
+  atomicJson(path.join(f7.root, 'landing/install/v1.2.0.json'), {
+    tag: 'v1.2.0', sha: rels7['v1.2.0'].sha, version: '1.2.0', createdAt: new Date().toISOString(),
+    snapshot: path.join(f7.root, 'control.json.pre-update-1.2.0'),
+    places: basePlaces,
+  });
+  atomicJson(path.join(f7.root, 'control.json.pre-update-1.2.0'), { state: 'idle' });
+  const readyPrevRaw = fs.readFileSync(path.join(f7.root, 'workbench/ready.json'), 'utf8');
+  atomicJson(path.join(f7.root, 'landing/install/v1.2.0.progress.json'), {
+    phase: 'install', intents: [], pauseActive: true, pauseControl: { state: 'idle' },
+    workbench: {
+      productRoot: f7.product, rolesOnly: false, codex: f7.codex,
+      previous: readyPrevRaw,
+      active: JSON.parse(readyPrevRaw),
+      created: [],
+      places: basePlaces,
+    },
+  });
+  const opDeadMid = createOperation(f7.root, {
+    id: 'op-dead-mid-12', tag: 'v1.2.0', version: '1.2.0', sha: rels7['v1.2.0'].sha,
+    publicationNumber: null, productsRoot: path.dirname(f7.root), bootUuid: BOOT_A, home: f7.home,
+    installer: { pid: 999703, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999703 },
+  }).operation;
+  updateOperation(f7.root, opDeadMid.id, d => { d.startedReplacement = true; d.locksTaken = true; d.phase = 'replace'; });
+  assert.equal(nextRollbackPublicationNumber(f7.root, opDeadMid, { home: f7.home }), 2, '#6: rollback pub number must exceed on-disk pub 1 even when op.publicationNumber is null');
+
+  // Now run startDetachedInstall with a DIFFERENT tag (v1.3.0) -> must resume dead v1.2.0 op with rollbackIntent pub #2,
+  // and child installPack invoked with --operation-id + --tag v1.3.0 MUST roll back v1.2.0 instead of failing with `unfinished installation`!
+  const noopChild = path.join(f7.tmp, 'noop-child.mjs');
+  fs.writeFileSync(noopChild, 'process.exit(0);\n');
+  const detJson = startDetachedInstall(
+    ['--root', f7.root, '--repo', f7.repo, '--config', f7.config, '--tag', 'v1.3.0', '--profile', f7.depot],
+    { root: f7.root, tag: 'v1.3.0', profiles: [f7.depot], env: f7.env, scriptPath: noopChild, readClock: () => makeClock(100) },
+  );
+  assert.equal(detJson.started, true);
+  assert.equal(detJson.operationId, opDeadMid.id, '#7: --detach must resume dead prior operation');
+  assert.equal(detJson.resumedIncompleteRollback, true);
+  assert.equal(readOperation(f7.root).rollbackIntent.publicationNumber, 2, '#6/#7: resumed rollback intent must use pub #2');
+  // Execute the detached child's exact installPack call (--operation-id + --tag v1.3.0) with isolated host processes:
+  const rbChildRes = await f7.runInstall('v1.3.0', { operationId: detJson.operationId });
+  assert.equal(rbChildRes.outcome, 'rolled-back', '#7: must roll back prior v1.2.0 instead of failing with unfinished installation: ' + JSON.stringify(rbChildRes));
+  assert.equal(rbChildRes.finishedPriorOperation, opDeadMid.id);
+  const finalSt = readOperationById(f7.root, opDeadMid.id);
+  assert.equal(finalSt?.open, false, '#7: detached cross-tag recovery must complete cleanly: ' + JSON.stringify(finalSt));
+  assert.equal(finalSt?.outcome, 'rolled-back');
+  const pubAfterRb = readPublication(f7.root, { home: f7.home, mode: 'work', allowLegacyPub0: false });
+  assert.equal(pubAfterRb.number, 2, '#6/#7: rollback publication must be #2 (> previous #1)');
+  assert.equal(pubAfterRb.version, '1.1.0');
 });

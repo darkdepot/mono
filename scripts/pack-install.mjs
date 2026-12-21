@@ -21,8 +21,8 @@ import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication } from './workbench-install.mjs';
 import { JQ_DEFAULT_BIN, buildU3HookEntry, checkLiveClaudeVersions, checkRegistryBeforeSelection, claudeReadyDigest, discoverKnownSessionIds, installBoundaryScript, readPublication, readRegularFile, removeSettingsHook, upsertSettingsHook, verifyJq } from './workbench-publication.mjs';
-import { closeOperation, computeAdapterHashes, computePlaceSnapshotSha256, createOperation, inspectSessionTurnBoundary, isOperationDeadReadOnly, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, selectTransitioningSessions, stageAdapterCopy, updateOperation, verifyPostSwitchSelection, waitForOperationBoundary } from './workbench-operation.mjs';
-import { cleanupLeftoverAgents, defaultLaunchctl, registerTemporaryAgent, stageAgentBundle, verifyAgentReadyMark } from './workbench-agent.mjs';
+import { closeOperation, computeAdapterHashes, computePlaceSnapshotSha256, createOperation, inspectSessionTurnBoundary, isOperationDeadReadOnly, nextRollbackPublicationNumber, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, selectTransitioningSessions, stageAdapterCopy, updateOperation, verifyPostSwitchSelection, waitForOperationBoundary } from './workbench-operation.mjs';
+import { buildAgentEnv, cleanupLeftoverAgents, defaultLaunchctl, registerTemporaryAgent, stageAgentBundle, verifyAgentReadyMark } from './workbench-agent.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 import { parseGithubRepo, readAndValidateReleaseRecord, readCommitVerificationStatus, releaseVerificationRequired } from './pack-release.mjs';
 
@@ -787,7 +787,7 @@ async function installMultiPlace(input, overrides = {}) {
         if (!activeOp || activeOp.id !== options.operationId) {
           throw new Error('не найдена открытая операция ' + options.operationId);
         }
-        resumedIncompleteRollback = activeOp.outcome === 'rollback-incomplete' || options.mode === 'rollback';
+        resumedIncompleteRollback = activeOp.outcome === 'rollback-incomplete' || Boolean(activeOp.rollbackIntent) || options.mode === 'rollback';
       } else {
         let opened;
         try {
@@ -796,6 +796,7 @@ async function installMultiPlace(input, overrides = {}) {
             version: expected.version,
             sha: expected.sha,
             mode: 'work',
+            productsRoot: products,
             profiles: wb.profiles.map(p => p.name),
             bootUuid,
             installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: processGroupOf(process.pid) ?? process.pid },
@@ -803,6 +804,7 @@ async function installMultiPlace(input, overrides = {}) {
             packRoots: {},
             isPidAlive: options.isPidAlive,
             currentBootUuid: bootUuid,
+            home: options.home,
           });
         } catch (opErr) {
           if (opErr.code === 'EOPOPEN') {
@@ -812,15 +814,27 @@ async function installMultiPlace(input, overrides = {}) {
         }
         activeOp = opened.operation;
         resumedIncompleteRollback = opened.resumedIncompleteRollback;
-        // T5 «Возврат процесса» item 6: when resuming a dead prior operation of another tag,
-        // finish that dead operation's rollback first and do NOT install the new tag yet.
-        if (opened.resumedIncompleteRollback && activeOp.tag && activeOp.tag !== expected.tag) {
-          expected = target(activeOp.tag);
-          result.finishedPriorOperation = activeOp.id;
-        }
+      }
+      // Blocker #7 fix: applies identically to both direct installPack and --detach (which passes --operation-id):
+      // when resuming a dead prior operation of another tag, finish rolling back that prior tag FIRST!
+      if ((resumedIncompleteRollback || activeOp.rollbackIntent) && activeOp.tag && activeOp.tag !== expected.tag) {
+        expected = target(activeOp.tag);
+        result.finishedPriorOperation = activeOp.id;
       }
       result.operationId = activeOp.id;
     }
+
+    const setOpStepDeadline = (step, limitSeconds) => {
+      if (!activeOp) return;
+      try {
+        const sample = readMonotonicClock({ readClock: options.readClock });
+        activeOp = updateOperation(wb.root, activeOp.id, op => {
+          op.stepDeadline = sample.ok
+            ? { step, startedClock: sample.reading, limitSeconds }
+            : { step, startedClock: null, limitSeconds };
+        });
+      } catch { /* best effort */ }
+    };
 
     let u5PendingTargets = null;
     let lastSubagentStats = {};
@@ -873,24 +887,52 @@ async function installMultiPlace(input, overrides = {}) {
         }
       }
 
-      // T5 «Подготовка до первого замка»: register temporary launchd agent AFTER U5 wait (П2)
-      // and BEFORE taking the first lock; verify ready mark within 30 s before locks.
-      if (opSupported && options.temporaryAgent && activeOp && !activeOp.agent) {
+      // T5 «Подготовка до первого замка» (Blocker #1/#2 fix): register temporary launchd agent
+      // AFTER U5 wait (П2) and BEFORE taking the first lock. Enabled by default for real macOS runs
+      // (CLI, --detach, or real non-overridden installPack) unless explicitly disabled (temporaryAgent: false).
+      const enableTempAgent = Boolean(
+        opSupported &&
+        activeOp &&
+        !activeOp.agent &&
+        options.temporaryAgent !== false &&
+        !options.adoptedLockId &&
+        !options.adoptedLock &&
+        options.env?.MONO_DISABLE_TEMP_AGENT !== '1' &&
+        (Boolean(options.temporaryAgent) || options.useTemporaryAgent === true || (process.platform === 'darwin' && Object.keys(overrides).length === 0))
+      );
+      if (enableTempAgent) {
+        const tempOpts = (options.temporaryAgent && typeof options.temporaryAgent === 'object') ? options.temporaryAgent : {};
+        const binDirs = (options.env?.PATH ?? process.env.PATH ?? '')
+          .split(path.delimiter)
+          .filter(d => d && ['node', 'claude', 'codex'].some(bin => fs.existsSync(path.join(d, bin))));
         const staged = stageAgentBundle({
           root: wb.root,
           opId: activeOp.id,
-          sourcePackRoot: options.temporaryAgent.sourcePackRoot ?? installerRoot,
+          sourcePackRoot: tempOpts.sourcePackRoot ?? installerRoot,
+          context: {
+            root: wb.root,
+            productsRoot: products,
+            repo: options.repo ?? null,
+            config: options.config ?? null,
+            profiles: wb.profiles.map(p => ({ name: p.name, dir: p.dir })),
+            codexHome: activeCodex,
+            binDirs,
+            tag: expected.tag,
+            home: options.home,
+          },
         });
+        const pubForAgent = activeOp.publicationNumber ?? ((activeOp.previousPublicationNumber ?? 0) + 1);
         const reg = await registerTemporaryAgent({
           root: wb.root,
           opId: activeOp.id,
-          pubNumber: activeOp.publicationNumber ?? 0,
+          pubNumber: pubForAgent,
           opDir: staged.opDir,
           manifestFile: staged.manifestFile,
           agentScript: staged.agentScript,
           bundleSha256: staged.bundleSha256,
           expectedBootUuid: activeOp.bootUuid,
-          ...options.temporaryAgent,
+          env: tempOpts.env ?? buildAgentEnv({ home: options.home, binDirs }),
+          ...tempOpts,
         });
         if (!reg.ok) {
           closeOperation(wb.root, activeOp.id, { outcome: 'not-installed', exitKind: 'stopped', reason: reg.reason, removeActiveFile: true });
@@ -899,16 +941,16 @@ async function installMultiPlace(input, overrides = {}) {
         }
         const markFresh = verifyAgentReadyMark(staged.opDir, {
           opId: activeOp.id,
-          pubNumber: activeOp.publicationNumber ?? 0,
+          pubNumber: pubForAgent,
           expectedBundleSha256: staged.bundleSha256,
           expectedBootUuid: activeOp.bootUuid,
-          now: options.temporaryAgent.now ?? Date.now,
-          throttleIntervalMs: options.temporaryAgent.throttleIntervalMs,
+          now: tempOpts.now ?? Date.now,
+          throttleIntervalMs: tempOpts.throttleIntervalMs,
         });
         if (!markFresh.ok) {
           try {
-            const lc = options.temporaryAgent.launchctl ?? defaultLaunchctl;
-            const uid = options.temporaryAgent.uid ?? process.getuid?.() ?? 0;
+            const lc = tempOpts.launchctl ?? defaultLaunchctl;
+            const uid = tempOpts.uid ?? process.getuid?.() ?? 0;
             lc(['bootout', `gui/${uid}/${reg.label}`]);
           } catch { /* best effort */ }
           try { fs.rmSync(staged.opDir, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -929,6 +971,7 @@ async function installMultiPlace(input, overrides = {}) {
           };
         });
       }
+      setOpStepDeadline('locks', 10);
 
       // If spawned by the temporary agent with --adopted-lock-id, wait briefly for transferLock to land.
       let adoptedLockSpec = options.adoptedLock ?? null;
@@ -1514,6 +1557,7 @@ async function installMultiPlace(input, overrides = {}) {
       if (typeof options.onBeforePause === 'function') {
         await options.onBeforePause({ activeOp, u5Selection, control, root });
       }
+      setOpStepDeadline('pause', 5);
       progress.pauseControl = saved; progress.pauseActive = true; persist();
       if (readJson(progressFile)?.pauseActive !== true) throw new Error('pauseActive read-back mismatch');
       // Tag installer halt with operationId ONLY when setting halt ourselves; preserve owner's existing halt without operationId.
@@ -1591,6 +1635,7 @@ async function installMultiPlace(input, overrides = {}) {
                 op.phase = progress.phase === 'rollback' ? 'rollback' : 'replace';
               });
             }
+            setOpStepDeadline('replace:' + place.place, 120);
             put(place, desired, options.env, original, pinHooks);
           }
           else if (place.kind === 'claude') {
@@ -1752,6 +1797,7 @@ async function installMultiPlace(input, overrides = {}) {
                     op.phase = 'replace';
                   });
                 }
+                setOpStepDeadline('pointer', 10);
                 verifyWorkbench = publishWorkbench(wb, progress.workbench, persist, result.places, expected, {
                   knownOrchestrators: knownSessionIds,
                   selectedAt,
@@ -1813,7 +1859,10 @@ async function installMultiPlace(input, overrides = {}) {
               })();
               const priorObj = progress.workbench?.previous ? JSON.parse(progress.workbench.previous) : null;
               const nextRollbackPubNum = activeOp.rollbackIntent?.publicationNumber
-                ?? (Math.max(priorPub?.number ?? 0, progress.workbench?.publicationNumber ?? 0) + 1);
+                ?? Math.max(
+                  nextRollbackPublicationNumber(wb.root, activeOp, { home: options.home }),
+                  (progress.workbench?.publicationNumber ?? 0) + 1,
+                );
               activeOp = recordRollbackIntent(wb.root, activeOp.id, {
                 reason: error.message,
                 publicationNumber: nextRollbackPubNum,
@@ -2656,10 +2705,10 @@ export async function installPack(input, overrides = {}) {
   return outcomeResult;
 }
 
-export function startDetachedInstall(argv, { root, tag = null, version = null, sha = null, profiles = [], env = process.env, scriptPath = fileURLToPath(import.meta.url), readClock = null } = {}) {
+export function startDetachedInstall(argv, { root, productsRoot = null, tag = null, version = null, sha = null, profiles = [], env = process.env, scriptPath = fileURLToPath(import.meta.url), readClock = null } = {}) {
   const realRoot = resolvedLocation(path.resolve(root));
   const bootSample = readMonotonicClock({ readClock });
-  const bootUuid = bootSample.ok ? bootSample.reading.bootUuid : null;
+  const bootUuid = bootSample.ok ? bootSample.reading.bootUuid : currentBootUuid();
   let opened;
   try {
     opened = createOperation(realRoot, {
@@ -2667,10 +2716,12 @@ export function startDetachedInstall(argv, { root, tag = null, version = null, s
       version,
       sha,
       mode: 'work',
+      productsRoot: productsRoot ? path.resolve(productsRoot) : path.dirname(realRoot),
       profiles,
       bootUuid,
       installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: process.pid },
       currentBootUuid: bootUuid,
+      home: env.HOME || os.homedir(),
     });
   } catch (error) {
     if (error.code === 'EOPOPEN') {
@@ -2793,10 +2844,13 @@ if (isMain(import.meta.url) && !process.argv.includes('--help') && !process.argv
         }
       } else if (options.detach) {
         const opRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());
-        const started = startDetachedInstall(args, { root: opRoot, tag: options.tag ?? null, profiles: options.profiles });
+        const started = startDetachedInstall(args, { root: opRoot, productsRoot: options.productsRoot ?? null, tag: options.tag ?? null, profiles: options.profiles });
         console.log(JSON.stringify(started));
         process.exitCode = started.code;
       } else {
+        if (process.platform === 'darwin' && process.env.MONO_DISABLE_TEMP_AGENT !== '1' && !options.adoptedLockId) {
+          options.useTemporaryAgent = true;
+        }
         const result = options.antigravityOnly ? await installAntigravity(options) : await installPack(options); console.log(JSON.stringify(result)); process.exitCode = result.code;
       }
     }

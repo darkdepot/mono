@@ -238,12 +238,26 @@ export function readOperationById(root, opId) {
 // continues that rollback with the same N+1 and does NOT install its own tag.
 // If a dead operation died during U5 `waiting` before any replacement or lock,
 // closes it cleanly as `not-installed` and creates the new operation.
+export function nextRollbackPublicationNumber(root, op = null, { home = os.homedir() } = {}) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  let onDiskNum = 0;
+  try {
+    const pub = readPublication(realRoot, { home, mode: 'work', allowLegacyPub0: true });
+    if (pub && Number.isInteger(pub.number) && pub.number >= 0) onDiskNum = pub.number;
+  } catch { /* ignore unreadable publication */ }
+  const opPubNum = Number.isInteger(op?.publicationNumber) ? op.publicationNumber : 0;
+  const prevPubNum = Number.isInteger(op?.previousPublicationNumber) ? op.previousPublicationNumber : 0;
+  const intentPubNum = Number.isInteger(op?.rollbackIntent?.publicationNumber) ? op.rollbackIntent.publicationNumber : 0;
+  return Math.max(onDiskNum, opPubNum, prevPubNum, intentPubNum) + 1;
+}
+
 export function createOperation(root, {
   id = `op-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
   tag,
   version,
   sha: releaseSha,
   mode = 'work',
+  productsRoot = null,
   publicationNumber = null,
   previousPublicationNumber = null,
   profiles = [],
@@ -254,8 +268,19 @@ export function createOperation(root, {
   adapterFiles = null,
   isPidAlive = pidAlive,
   currentBootUuid = null,
+  home = os.homedir(),
 } = {}) {
   const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const resolvedProductsRoot = productsRoot
+    ? (stat(productsRoot)?.isDirectory() ? fs.realpathSync(productsRoot) : path.resolve(productsRoot))
+    : path.dirname(realRoot);
+  let resolvedPrevPubNum = previousPublicationNumber;
+  if (resolvedPrevPubNum === null) {
+    try {
+      const curPub = readPublication(realRoot, { home, mode, allowLegacyPub0: true });
+      if (curPub && Number.isInteger(curPub.number) && curPub.number >= 0) resolvedPrevPubNum = curPub.number;
+    } catch { /* no prior publication */ }
+  }
   const now = new Date().toISOString();
   const payload = {
     schema: OPERATION_SCHEMA,
@@ -264,9 +289,10 @@ export function createOperation(root, {
     version: version ?? null,
     sha: releaseSha ?? null,
     root: realRoot,
+    productsRoot: resolvedProductsRoot,
     mode,
     publicationNumber,
-    previousPublicationNumber,
+    previousPublicationNumber: resolvedPrevPubNum,
     profiles: [...profiles],
     phase: 'waiting',
     holdU3: false,
@@ -324,13 +350,14 @@ export function createOperation(root, {
         (!existing.readyAt && existing.startedReplacement && payload.tag && existing.tag && existing.tag !== payload.tag)
       );
       if (forceRollback) {
+        const rbPubNum = existing.rollbackIntent?.publicationNumber ?? nextRollbackPublicationNumber(realRoot, existing, { home });
         const resumedOp = updateOperation(realRoot, existing.id, draft => {
           draft.installer = payload.installer;
           draft.exitKind = null;
           if (!draft.rollbackIntent) {
             draft.rollbackIntent = {
               reason: draft.reason ?? 'возврат после гибели операции',
-              publicationNumber: (draft.publicationNumber ?? 0) + 1,
+              publicationNumber: rbPubNum,
               attempt: 1,
               recordedAt: new Date().toISOString(),
             };
