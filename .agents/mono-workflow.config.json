@@ -29,7 +29,11 @@
     "delivery": {
       "evidenceLimitSec": 5400,
       "hostVerification": true,
-      "releaseVerification": true
+      "releaseVerification": true,
+      "ciVerification": {
+        "check": "validate",
+        "waitSec": 900
+      }
     },
     "preapply": {
       "mandate": "https://linear.app/darkdepot/project/deshyovye-volny-melkaya-zadacha-prohodit-pak-bez-lishnih-krugov-7568245cece3#comment-bffb2598-8fc2-4c90-8ac7-51d61442efdb"
