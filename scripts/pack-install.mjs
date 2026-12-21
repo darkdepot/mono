@@ -120,30 +120,29 @@ function checkPackReleaseVerification(options, expected, overrides = {}) {
 }
 
 function isRecordedDowngrade(expected, before, journal = {}) {
-  const { baseline = null, progress = null, wb = false } = journal;
+  const { baseline = null, progress = null, history = [], wb = false } = journal;
   if (!baseline || !progress || progress.outcome || progress.phase !== 'install' || !before.length) return false;
   if (baseline.tag !== expected.tag || baseline.sha !== expected.sha) return false;
+  const wasDowngraded = entry => Boolean(entry?.version && isOlderVersion(expected.version, entry.version));
+  const wasSameOrDowngraded = entry => wasDowngraded(entry) ||
+    Boolean(entry?.version === expected.version && entry?.sha === expected.sha);
+  const validPlace = row => wasSameOrDowngraded(row?.previous) && (!row?.project || wasSameOrDowngraded(row.project));
+  const downgradedPlace = row => wasDowngraded(row?.previous) || wasDowngraded(row?.project);
   if (wb) {
     const saved = progress.workbench;
     if (!saved || saved.rolesOnly || !Array.isArray(saved.places) || !saved.places.length) return false;
-    if (saved.previous !== null) {
-      if (typeof saved.previous !== 'string') return false;
-      let priorReady;
-      try { priorReady = JSON.parse(saved.previous); }
-      catch { return false; }
-      if (!isOlderVersion(expected.version, priorReady?.version)) return false;
-    }
-    const olderPlace = row => Boolean(row?.previous?.version && isOlderVersion(expected.version, row.previous.version) &&
-      (!row.project || isOlderVersion(expected.version, row.project.version)));
-    if (!saved.places.every(olderPlace)) return false;
+    if (!saved.places.every(validPlace) || !saved.places.some(downgradedPlace)) return false;
     return before.every(place => {
       const row = saved.places.find(item => item.place === place.place && item.kind === place.kind);
       return Boolean(row && (!place.workbenchProject || row.project));
     });
   }
-  const savedPlaces = Array.isArray(progress.startedPlaces) && progress.startedPlaces.length ? progress.startedPlaces : baseline.places;
+  const hasStarted = Array.isArray(progress.startedPlaces);
+  const legacyFirstRun = !hasStarted && !Array.isArray(progress.places) &&
+    !history.some(record => record.tag !== expected.tag && record.createdAt > baseline.createdAt);
+  const savedPlaces = hasStarted ? progress.startedPlaces : legacyFirstRun ? baseline.places : null;
   if (!Array.isArray(savedPlaces) || !savedPlaces.length) return false;
-  if (!savedPlaces.every(row => Boolean(row?.previous?.version && isOlderVersion(expected.version, row.previous.version)))) return false;
+  if (!savedPlaces.every(validPlace) || !savedPlaces.some(downgradedPlace)) return false;
   return before.every(place => savedPlaces.some(row => row.place === place.place && row.kind === place.kind));
 }
 
@@ -789,7 +788,7 @@ async function installMultiPlace(input, overrides = {}) {
           throw new Error('Workbench: watcher config does not match product ' + dir);
       }
       const admit = (action, inspections = result.places, current = before) =>
-        resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action, overrides, { baseline, progress, wb: Boolean(wb) });
+        resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action, overrides, { baseline, progress, history, wb: Boolean(wb) });
       if (options.checkAdmission) {
         admit(() => {});
         return { ...result, code: 0, outcome: 'admitted' };
@@ -908,8 +907,12 @@ async function installMultiPlace(input, overrides = {}) {
       if (wb && (!progress.workbench || progress.outcome)) {
         progress.workbench = { ...beginWorkbench(wb, priorStates ?? before.map(previousState)), rolesOnly, codex: activeCodex };
       }
-      if (!wb && (!progress.startedPlaces || progress.outcome)) {
-        progress.startedPlaces = (priorStates ?? before.map(previousState)).map(({ kind, place, previous }) => ({ kind, place, previous }));
+      if (!wb && (priorStates || progress.outcome || progress.phase === 'install' && !progress.startedPlaces && Array.isArray(progress.places))) {
+        const started = priorStates ?? before.map(place => {
+          try { return previousState(place); }
+          catch { return { kind: place.kind, place: place.place, previous: null }; }
+        });
+        progress.startedPlaces = started.map(({ kind, place, previous }) => ({ kind, place, previous }));
       }
       if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex))
         throw new Error('Workbench: resume the installation with the original product settings');
@@ -1089,6 +1092,7 @@ async function installMultiPlace(input, overrides = {}) {
           result.testerDefault = recorded.written;
           if (recorded.errors.length) result.testerDefaultErrors = recorded.errors;
         }
+        delete progress.startedPlaces;
         Object.assign(progress, { outcome: result.outcome, places: result.places, wave: Boolean(options.wave) });
         persist();
         completed = true;
