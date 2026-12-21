@@ -150,9 +150,27 @@ export function verifyModelPins(request, base) {
         requireThat(canonical(route) === canonical(resolveWorkerRole(role, config, pins.workerTransport, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
         continue;
       }
-      const matches = host => canonical(route) === canonical(resolveRole(role, config, { ...options, host }));
+      const expected = canonical(route);
       // Second Voice can be pinned on either host. The legacy envelope does not carry the host.
-      requireThat(matches() || (role === 'second-voice' && matches('codex')), `model route fingerprint mismatch: ${role}`);
+      if (role === 'second-voice') {
+        const detail = error => error instanceof Error ? error.message : String(error);
+        const checkHost = host => {
+          try { return { matched: expected === canonical(resolveRole(role, config, { ...options, host })), error: null }; }
+          catch (error) { return { matched: false, error }; }
+        };
+        const first = checkHost();
+        if (first.matched) continue;
+        const second = checkHost('codex');
+        if (second.matched) continue;
+        if (first.error && second.error)
+          throw new Error(`model route verification failed: ${role} (host claude-code: ${detail(first.error)}; host codex: ${detail(second.error)})`, { cause: first.error });
+        if (first.error)
+          throw new Error(`model route fingerprint mismatch: ${role} (host claude-code: ${detail(first.error)})`, { cause: first.error });
+        if (second.error)
+          throw new Error(`model route fingerprint mismatch: ${role} (host codex: ${detail(second.error)})`, { cause: second.error });
+        requireThat(false, `model route fingerprint mismatch: ${role}`);
+      }
+      requireThat(expected === canonical(resolveRole(role, config, options)), `model route fingerprint mismatch: ${role}`);
     }
   } else requireThat(config.models === undefined, 'modelRoutes launch pins required for product model overrides');
   requireThat(['tiny', 'standard', 'deep', 'risky'].includes(request.risk) && (!request.critical || request.risk === 'risky'), 'unresolved final risk route');

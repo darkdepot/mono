@@ -2,6 +2,7 @@
 // The installer owns ready.json, both immutable bundles and the journal.
 // This consumer never writes transcripts, answers or session state.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -729,7 +730,7 @@ export async function guard(name, input, pointer) {
         need(ctx.client !== 'antigravity', 'защита PreToolUse требует сессию Claude Workbench');
         // Claude may report the configured spelling of HOME. Accept only
         // that exact second spelling of the already verified session log.
-        const configured = path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
+        const configured = path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'));
         const transcript = path.join(configured, path.relative(ctx.configDir, ctx.file));
         need(input.cwd === ctx.cwd && (input.transcript_path === ctx.file || input.transcript_path === transcript) &&
           (!input.agent_type || input.agent_type === name), 'событие относится к другому журналу');

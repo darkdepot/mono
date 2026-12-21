@@ -8,7 +8,7 @@ export { verifyTree };
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, readJson, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, isMain, resolvedLocation } from './runtime.mjs';
-import { updateBlockers, verifyQuiescence } from './verify-pack-state.mjs';
+import { updateBlockers, verifyQuiescence, isBenchRoot, inspectBenchRoot, cleanupAbandonedBenchRoot, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { readConfigFile, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
@@ -411,8 +411,9 @@ async function locks(files, action, index = 0) {
 // records, once per product state root, when it was installed (qa-setup.mjs recordTesterDefault).
 export const TESTER_DEFAULT_MARKER = 'scripts/qa-setup.mjs';
 
-export function verifyInstallQuiescence(root, roots, config, wave = false) {
+export function verifyInstallQuiescence(root, roots, config, wave = false, options = {}) {
   for (const dir of roots) {
+    if (dir !== root && isBenchRoot(dir) && !inspectBenchRoot(dir, options).active) continue;
     const workers = readJson(path.join(dir, 'workers.json'));
     // This wave must retain its landed/stopped provenance until close. These
     // records are history, not active attempts; an unproven/paused one still blocks.
@@ -488,12 +489,26 @@ async function installMultiPlace(input, overrides = {}) {
     const products = path.resolve(options.productsRoot ?? path.dirname(root));
     expected = target(options.tag);
     if (path.dirname(root) !== products) throw new Error('--root must be a product under --products-root');
+    const activeCodex = path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex'));
     let wb = workbenchLocation(options);
-    if (wb) checkInstallPaths(wb, expected);
+    if (wb) checkInstallPaths(wb, expected, [{ kind: 'codex', place: activeCodex }]);
     const control = path.join(root, 'control.json');
-    const roots = [...new Set([root, ...(fs.existsSync(products) ? fs.readdirSync(products, { withFileTypes: true }) : [])
+    const benchOptions = {
+      processes: host.processes,
+      ...(overrides.readArgv ? { readArgv: overrides.readArgv } : processes === processTable ? { readArgv: readSystemArgv } : {}),
+    };
+    const candidateRoots = [...new Set([root, ...(fs.existsSync(products) ? fs.readdirSync(products, { withFileTypes: true }) : [])
       .filter(row => row.isDirectory() && ['workers.json', 'control.json'].some(file => fs.existsSync(path.join(products, row.name, file))))
       .map(row => path.join(products, row.name))])].sort();
+    const abandonedBenchRoots = [];
+    const roots = candidateRoots.filter(dir => {
+      if (dir === root || !isBenchRoot(dir)) return true;
+      if (!inspectBenchRoot(dir, benchOptions).active) {
+        abandonedBenchRoots.push(dir);
+        return false;
+      }
+      return true;
+    });
     // Dispatch always precedes launch, matching orchestrator publication order.
     const lockFiles = ['dispatch.lock', 'launch.lock'].flatMap(name => roots.map(dir => path.join(dir, name)));
     const installLock = path.join(products, 'pack-install.lock');
@@ -554,7 +569,6 @@ async function installMultiPlace(input, overrides = {}) {
       }
       const history = fs.existsSync(installDir) ? fs.readdirSync(installDir).filter(file => /^v.*\.json$/.test(file) && !file.endsWith('.progress.json')).map(file => installRecord(path.join(installDir, file))).sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : [];
       const profiles = claudeProfiles(options.home);
-      const activeCodex = path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex'));
       const samePathEntry = (left, right) => {
         const a = path.resolve(left), b = path.resolve(right);
         if (a === b) return true;
@@ -627,7 +641,7 @@ async function installMultiPlace(input, overrides = {}) {
       const remembered = [...history.flatMap(record => record.places), ...(baseline?.places ?? [])];
       for (const prior of remembered) {
         if (isRemoved(prior.place)) continue;
-        const current = places.find(place => resolvedLocation(place.place) === resolvedLocation(prior.place));
+        const current = places.find(place => resolvedLocation(place.place) === resolvedLocation(prior.place) || samePathEntry(place.place, prior.place));
         if (current && current.kind !== prior.kind) throw new Error('Claude and Codex places must be separate directories');
         if (current) current.place = prior.place;
         if (!current) places.push({ kind: prior.kind, place: prior.place });
@@ -645,7 +659,7 @@ async function installMultiPlace(input, overrides = {}) {
           }
           wb = expanded;
         }
-        checkInstallPaths(wb, expected, places);
+        checkInstallPaths(wb, expected, [...places, { kind: 'codex', place: activeCodex }]);
         if (!progress.outcome && progress.workbench?.agents) {
           const pinned = progress.workbench.agents;
           if (pinned.length !== wb.profiles.length || pinned.some(({ dir, agents, identity }, i) =>
@@ -656,6 +670,8 @@ async function installMultiPlace(input, overrides = {}) {
       }
       if (wb && wb.dirs.some(dir => !places.some(place => place.kind === 'claude' && place.place === dir)))
         throw new Error('Workbench: every Claude profile of this machine is required');
+      if (wb && !places.some(place => place.kind === 'codex' && place.place === activeCodex))
+        throw new Error('Workbench: active Codex directory does not match installation record');
       if (wb) for (const place of places.filter(p => wb.dirs.includes(p.place))) {
         place.workbench = true;
         const project = claudeEntries(place).filter(row => row.projectPath === wb.productRoot);
@@ -692,7 +708,7 @@ async function installMultiPlace(input, overrides = {}) {
       function refreshHolders() {
         result.holders = [];
         for (const folder of folders) {
-          const found = updateBlockers(folder, products);
+          const found = updateBlockers(folder, products, benchOptions);
           for (const blocker of found.blockers) {
             const workers = readJson(path.join(products, blocker.product, 'workers.json'));
             const entry = Object.values(workers).find(row => row.issue === blocker.issue && row.attempt === blocker.attempt);
@@ -750,8 +766,30 @@ async function installMultiPlace(input, overrides = {}) {
       // reconciled below without asking an already closed wave to verify again.
       const wavePlaces = baseline ? result.places.filter(place => readJson(baselineFile).places.some(prior => prior.place === place.place)) : result.places;
       const closedWave = !resumingRollback && options.wave && await replayClosedWave(drainArgs, wavePlaces, host.closeDrain);
-      const quiescence = () => verifyInstallQuiescence(root, roots, options.config, options.wave);
+      const quiescence = () => verifyInstallQuiescence(root, roots, options.config, options.wave, benchOptions);
       if (options.breaking) quiescence();
+      // MONO-717: re-verify and remove abandoned mono-bench-* roots under installLock after admission and quiescence.
+      if (abandonedBenchRoots.length) {
+        let reactivated = false;
+        for (const benchDir of abandonedBenchRoots) {
+          const cleaned = await cleanupAbandonedBenchRoot(benchDir, benchOptions);
+          if (cleaned.cleaned) {
+            result.cleanedBenchRoots ??= [];
+            result.cleanedBenchRoots.push(benchDir);
+          } else if (cleaned.active) {
+            roots.push(benchDir);
+            roots.sort();
+            reactivated = true;
+          }
+        }
+        if (reactivated) {
+          if (!rolesOnly) {
+            refreshHolders();
+            if (result.holders.some(row => row.state !== 'dead')) return { ...result, code: 2, outcome: 'waiting' };
+          }
+          if (options.breaking) quiescence();
+        }
+      }
       const watcherConfigs = (rolesOnly ? [root] : roots).map(dir => {
         const configured = dir === root ? options.config : options.watcherConfigs[dir];
         const recorded = [...new Set(Object.values(readJson(path.join(dir, 'workers.json'))).map(row => row.config).filter(value => path.isAbsolute(value ?? '')))];
@@ -943,6 +981,7 @@ async function installMultiPlace(input, overrides = {}) {
             admit(() => {
               if (canonical(workbenchLocation(options)) !== canonical(wb))
                 throw new Error('Workbench: product changed during installation');
+              if (wb) checkInstallPaths(wb, expected, [...places, { kind: 'codex', place: activeCodex }]);
               // Neither the saved rollback plan nor a pre-drain snapshot
               // proves the copies that we are about to replace.
               for (const place of current) if (place.kind === 'codex') previousState(place);

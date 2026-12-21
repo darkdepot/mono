@@ -2033,6 +2033,67 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' a read starte
   }
 });
 
+test('MONO-829 delayed pre-order save_issue response revokes conflicting bindings without granting new permissions', t => {
+  const f = fixture(t, 'claude');
+  const before = (op, input) => f.run([wb, 'before', ...f.before, '--tool', linear + op], input);
+  const writes = [['save_issue', { id: issue }], ['save_comment', { issueId: issue }]];
+  const base = [...f.parent];
+  const otherTask = { id: 'Q-2', uuid: other, projectId: team, teamId: team, url: 'https://linear.app/test-space/issue/Q-2' };
+
+  // Pre-order save_issue (by UUID or key) whose reply arrives before or after fresh get_issue.
+  for (const ref of [issue, task.id]) {
+    f.parent.splice(0, f.parent.length, ...base);
+    f.parent.splice(-2, 0, use('prior-save', linear + 'save_issue', { id: ref, title: 'old' }));
+    f.parent.push(use('current', linear + 'get_issue', { id: task.id }));
+    const first = f.parent.length;
+    for (const reversed of [false, true]) for (const conflict of [false, true]) {
+      const reply = conflict ? { ...task, projectId: other } : task;
+      const pair = [answer('current', task), answer('prior-save', reply)];
+      f.parent.splice(first, 2, ...(reversed ? pair.reverse() : pair));
+      f.sync();
+      for (const [op, args] of writes) {
+        const result = before(op, args);
+        if (conflict) refused(result, /цель|противоречие/, 1);
+        else ok(result);
+      }
+    }
+    // Consistent delayed save_issue alone never grants permission without fresh get_issue.
+    f.parent.splice(first - 1, 3, answer('prior-save', task));
+    f.sync();
+    for (const [op, args] of writes) refused(before(op, args), /цель/, 1);
+  }
+
+  // Delayed save_issue for another issue (even moved to another project) does not block our task.
+  f.parent.splice(0, f.parent.length, ...base);
+  f.parent.splice(-2, 0, use('other-save', linear + 'save_issue', { id: other, project: team }));
+  f.parent.push(use('current', linear + 'get_issue', { id: task.id }), answer('current', task), answer('other-save', otherTask));
+  f.sync();
+  for (const [op, args] of writes) ok(before(op, args));
+
+  // Completed save_issue before order.read never poisons a fresh order.
+  f.parent.splice(0, f.parent.length, ...base);
+  f.parent.splice(-2, 0, use('settled-save', linear + 'save_issue', { id: issue, project: other }),
+    answer('settled-save', { ...task, projectId: other }));
+  f.parent.push(use('current', linear + 'get_issue', { id: task.id }), answer('current', task));
+  f.sync();
+  for (const [op, args] of writes) ok(before(op, args));
+
+  // Delayed pre-order save_document / save_project conflicts are also enforced.
+  const doc = { id: other, url: 'https://linear.app/test-space/document/doc', project: { id: project } };
+  f.parent.splice(0, f.parent.length, ...base);
+  f.parent.splice(-2, 0, use('prior-doc', linear + 'save_document', { id: other, project: team }));
+  f.parent.push(use('doc', linear + 'get_document', { id: other }), answer('doc', doc),
+    answer('prior-doc', { ...doc, project: { id: team } }));
+  f.sync();
+  refused(before('save_document', { id: other }), /цель/, 1);
+
+  f.parent.splice(0, f.parent.length, ...base);
+  f.parent.splice(-2, 0, use('prior-proj', linear + 'save_project', { id: project, summary: 'old' }));
+  f.parent.push(answer('prior-proj', { ...record, teams: [] }));
+  f.sync();
+  refused(before('save_comment', { projectId: project }), /цель|противоречие/, 1);
+});
+
 test('a delayed document slug revokes edits, completed reads before the order never do', t => {
   const f = fixture(t, 'claude');
   const before = (op, input) => f.run([wb, 'before', ...f.before, '--tool', linear + op], input);
@@ -2168,6 +2229,125 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' parent and st
   f.parent.push(use('moved', linear + 'get_project', { query: project }), answer('moved', { ...record, teams: [] }));
   f.sync();
   refused(f.after(), /цель|противоречие/, 1);
+});
+
+test('MONO-828 parent save_document and save_project conflicts stop next write and completion while keeping consistent/unrelated writes working', t => {
+  const f = fixture(t, 'claude');
+  const docId = other;
+  const unreadDocId = '00000000-0000-4000-a000-000000000011';
+  const otherDocId = '00000000-0000-4000-a000-000000000012';
+  const otherProjectId = '00000000-0000-4000-a000-000000000013';
+  const doc = { id: docId, url: 'https://linear.app/test-space/document/doc', project: { id: project } };
+  const unreadDoc = { id: unreadDocId, url: 'https://linear.app/test-space/document/unread', project: { id: project } };
+  const otherDoc = { id: otherDocId, url: 'https://linear.app/test-space/document/other', project: { id: otherProjectId } };
+  const otherProject = { id: 'P-OTHER-1', uuid: otherProjectId, url: 'https://linear.app/test-space/project/other', teams: [{ id: team }] };
+  const projectNoTeams = { id: record.id, uuid: project, url: record.url };
+  f.parent.push(f.call);
+  f.action(use('project', linear + 'get_project', { query: project }), record);
+  f.action(use('doc', linear + 'get_document', { id: docId }), doc);
+  f.action(use('comments', linear + 'list_comments', { documentId: docId }), { comments: [{ id: team }] });
+
+  // Consistent saves and saves on other objects never block writes or completion, and never grant unread docs.
+  const cleanBaseline = f.parent.length;
+  f.parent.push(
+    use('p-ok-1', linear + 'save_project', { id: project, summary: 'updated' }), answer('p-ok-1', projectNoTeams),
+    use('p-ok-2', linear + 'save_project', { id: project, summary: 'updated-2' }), answer('p-ok-2', record),
+    use('p-other', linear + 'save_project', { id: otherProjectId, setTeams: [other] }), answer('p-other', { ...otherProject, teams: [{ id: other }] }),
+    use('d-ok', linear + 'save_document', { id: docId, title: 'updated' }), answer('d-ok', doc),
+    use('d-unread', linear + 'save_document', { id: unreadDocId, title: 'new' }), answer('d-unread', unreadDoc),
+    use('d-other', linear + 'save_document', { project: otherProjectId, title: 'other' }), answer('d-other', otherDoc),
+  );
+  f.sync();
+  for (const [op, input] of [
+    ['save_document', { id: docId }],
+    ['save_comment', { documentId: docId }],
+    ['save_comment', { projectId: project }],
+  ]) {
+    const call = use('ok-write', linear + op, input);
+    f.child.push(call);
+    f.sync();
+    ok(f.hookRun(call));
+    f.child.pop();
+  }
+  const unreadCall = use('unread-write', linear + 'save_document', { id: unreadDocId });
+  f.child.push(unreadCall);
+  f.sync();
+  refused(f.hookRun(unreadCall), /цель/);
+  f.child.pop();
+  f.parent.splice(cleanBaseline);
+  f.sync();
+
+  // Conflicting parent save_document / save_project blocks next write before completion AND blocks after().
+  const conflicts = [
+    ['save_document', { id: docId, project: otherProjectId }, { ...doc, project: { id: otherProjectId } }, 'save_document', { id: docId }],
+    ['save_document', { id: docId, project: otherProjectId }, { ...doc, project: null, projectId: otherProjectId }, 'save_comment', { documentId: docId }],
+    ['save_project', { id: project, summary: 'moved' }, { ...record, teams: [] }, 'save_comment', { projectId: project }],
+    ['save_project', { id: project, summary: 'moved' }, { ...record, teams: [{ id: other }] }, 'save_project', { id: project }],
+    ['save_project', { id: project, setTeams: [other] }, projectNoTeams, 'save_comment', { projectId: project }],
+    ['save_project', { id: project, removeTeams: [team] }, projectNoTeams, 'save_comment', { projectId: project }],
+  ];
+  for (const [op, args, data, writeOp, writeInput] of conflicts) {
+    const base = f.parent.length;
+    f.parent.push(use('conflict', linear + op, args), answer('conflict', data));
+    const call = use('blocked', linear + writeOp, writeInput);
+    f.child.push(call);
+    f.sync();
+    refused(f.hookRun(call), /цель|противоречие/);
+    f.child.pop();
+    f.parent.splice(base);
+    f.sync();
+  }
+
+  // Finish the child after editing doc, then verify after() passes for consistent/unrelated saves and fails for each conflict,
+  // including when a SendMessage continuation follows the parent's conflicting save_document.
+  f.action(use('edit-doc', linear + 'save_document', { id: docId, title: 'edited' }), doc);
+  f.finish();
+  const afterBase = f.parent.length;
+  f.parent.push(
+    use('after-ok-p', linear + 'save_project', { id: project, summary: 'ok' }), answer('after-ok-p', projectNoTeams),
+    use('after-ok-d', linear + 'save_document', { id: docId, title: 'ok' }), answer('after-ok-d', doc),
+    use('after-other-p', linear + 'save_project', { id: otherProjectId, setTeams: [other] }), answer('after-other-p', { ...otherProject, teams: [{ id: other }] }),
+    use('after-other-d', linear + 'save_document', { project: otherProjectId, title: 'other' }), answer('after-other-d', otherDoc),
+  );
+  f.sync();
+  ok(f.after());
+  f.parent.splice(afterBase);
+  for (const [op, args, data] of conflicts) {
+    f.parent.push(use('after-conflict', linear + op, args), answer('after-conflict', data));
+    f.sync();
+    refused(f.after(), /цель|противоречие/, 1);
+    f.parent.splice(afterBase);
+  }
+
+  // SendMessage continuation after parent moves the edited document must NOT bypass after().
+  const message = 'Повтори итог';
+  const childBase = f.child.length;
+  f.parent.push(
+    use('moved-before-resume', linear + 'save_document', { id: docId, project: otherProjectId }),
+    answer('moved-before-resume', { ...doc, project: { id: otherProjectId } }),
+    use('resume-after-move', 'SendMessage', { to: f.agent, message }),
+    answer('resume-after-move', { success: true, resumedAgentId: f.agent }),
+  );
+  f.child.push({ type: 'user', message: { content: message } },
+    use('done-2', 'SubagentHandback', { summary: 'ok' }), answer('done-2', { delivered: true }));
+  f.sync();
+  refused(f.after(), /цель|противоречие/, 1);
+  f.parent.splice(afterBase);
+  f.child.splice(childBase);
+
+  // SendMessage continuation after a consistent parent save_document + unrelated save still passes after().
+  f.parent.push(
+    use('ok-before-resume', linear + 'save_document', { id: docId, title: 'still-here' }),
+    answer('ok-before-resume', doc),
+    use('other-before-resume', linear + 'save_document', { project: otherProjectId, title: 'other' }),
+    answer('other-before-resume', otherDoc),
+    use('resume-ok', 'SendMessage', { to: f.agent, message }),
+    answer('resume-ok', { success: true, resumedAgentId: f.agent }),
+  );
+  f.child.push({ type: 'user', message: { content: message } },
+    use('done-3', 'SubagentHandback', { summary: 'ok' }), answer('done-3', { delivered: true }));
+  f.sync();
+  ok(f.after());
 });
 
 for (const profile of ['claude', 'claude-depot']) {
@@ -4291,4 +4471,94 @@ test('MONO-826: hook blocks QA video prepare, PUT and attach when parent observe
   }
   f.action(use('attach-ok', linear + 'create_attachment_from_upload', { issue, title, assetUrl }),
     { id: server.resource.id, url: assetUrl, title });
+});
+
+test('MONO-906 Workbench session works when HOME itself is opened through a symlink alias', t => {
+  const linkDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wb-home-alias-')));
+  t.after(() => fs.rmSync(linkDir, { recursive: true, force: true }));
+  const resolver = path.join(pack, 'scripts/workbench-install.mjs');
+
+  // 1. Default ~/.claude profile with aliased HOME and unset CLAUDE_CONFIG_DIR.
+  const f = fixture(t, 'claude', 'handoff', 'work');
+  const realHome = f.env.HOME;
+  const alias = path.join(linkDir, 'home-default');
+  const otherAlias = path.join(linkDir, 'other-home');
+  fs.symlinkSync(realHome, alias);
+  fs.symlinkSync(realHome, otherAlias);
+  f.env.HOME = alias;
+  delete f.env.CLAUDE_CONFIG_DIR;
+  const started = ok(f.launch());
+  assert.equal(started.name, f.role.name);
+  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
+  assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
+  assert.equal(f.run([resolver]).stdout.trim(), pack);
+  f.parent.push(f.call);
+  const own = use('own', linear + 'get_project', { query: project });
+  f.child.push(own);
+  f.sync();
+  ok(f.hookRun(own));
+  ok(f.hookRun(own, { transcript_path: path.join(alias, path.relative(realHome, f.main)) }));
+  refused(f.hookRun(own, { transcript_path: path.join(otherAlias, path.relative(realHome, f.main)) }), /журнал/);
+
+  // 2. Named profile with linked agents, aliased HOME and aliased CLAUDE_CONFIG_DIR.
+  const named = fixture(t, 'claude-work', 'handoff', 'work', false, 'demo', undefined, { linkAgents: true });
+  const namedHome = named.env.HOME;
+  const namedAlias = path.join(linkDir, 'home-named');
+  fs.symlinkSync(namedHome, namedAlias);
+  named.env.HOME = namedAlias;
+  named.env.CLAUDE_CONFIG_DIR = path.join(namedAlias, '.claude-work');
+  assert.equal(ok(named.launch()).name, named.role.name);
+  assert.equal(named.run([wb, 'host']).stdout.trim(), 'workbench');
+  assert.equal(ok(named.run([wb, 'product'])).product, 'demo');
+  assert.equal(named.run([resolver]).stdout.trim(), pack);
+  named.parent.push(named.call);
+  named.child.push(own);
+  named.sync();
+  ok(named.hookRun(own));
+  ok(named.hookRun(own, { transcript_path: path.join(namedAlias, path.relative(namedHome, named.main)) }));
+
+  // 3. Probe mode with aliased HOME uses the canonical probeRoot.
+  const probe = fixture(t, 'claude', 'handoff', 'probe');
+  const probeHome = probe.env.HOME;
+  const probeAlias = path.join(linkDir, 'home-probe');
+  fs.symlinkSync(probeHome, probeAlias);
+  probe.env.HOME = probeAlias;
+  delete probe.env.CLAUDE_CONFIG_DIR;
+  assert.equal(ok(probe.launch()).name, probe.role.name);
+  probe.parent.push(probe.call);
+  probe.child.push(own);
+  probe.sync();
+  ok(probe.hookRun(own, { transcript_path: path.join(probeAlias, path.relative(probeHome, probe.main)) }));
+
+  // 4. Antigravity Workbench session with aliased HOME.
+  const agy = agyFixture(t);
+  const agyAlias = path.join(linkDir, 'home-agy');
+  fs.symlinkSync(agy.home, agyAlias);
+  agy.env.HOME = agyAlias;
+  const agyWb = path.join(agy.agyPack, 'scripts/workbench.mjs');
+  const agyInstall = path.join(agy.agyPack, 'scripts/workbench-install.mjs');
+  assert.equal(agy.run([agyWb, 'host']).stdout.trim(), 'workbench');
+  assert.equal(agy.run([agyInstall]).stdout.trim(), agy.agyPack);
+  assert.equal(ok(agy.run([agyWb, 'product'])).root, agy.root);
+
+  // 5. Unknown process inside ~/.linear/local-coding-worker cannot bypass workerDir via aliased HOME.
+  const linearWork = path.join(realHome, '.linear/local-coding-worker/worktrees/trial');
+  fs.mkdirSync(linearWork, { recursive: true });
+  const stub = write(path.join(linkDir, 'unknown-parent.mjs'), `
+import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const original = child.execFileSync;
+child.execFileSync = (file, args, options) => {
+  if (file === '/bin/ps' && args.includes('ppid=,comm=')) return '1 /usr/bin/env\\n';
+  return original(file, args, options);
+};
+syncBuiltinESMExports();
+`);
+  const outside = spawnSync(process.execPath, [wb, 'host'], {
+    cwd: linearWork,
+    env: { PATH: process.env.PATH, HOME: alias, NODE_OPTIONS: '--import=' + pathToFileURL(stub).href },
+    encoding: 'utf8',
+  });
+  assert.equal(outside.status, 1, outside.stdout + outside.stderr);
+  assert.match(outside.stderr, /рабочей папке Linear/);
 });

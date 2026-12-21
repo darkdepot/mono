@@ -1225,6 +1225,63 @@ test('launch pins resolve BASE config and refuse unsupported transport before la
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
 
+test('MONO-601: verifyModelPins handles first-host exception before checking second host for second-voice', async t => {
+  const { digest, resolveModelRoutes, resolveRole } = await import('./runtime.mjs');
+  const { verifyModelPins } = await import('./gate.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-host-err-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+  const git = (...args) => pass(run('git', args, root, env)).stdout.trim();
+  git('init', '-b', 'main');
+  const commitConfig = config => {
+    write(path.join(root, '.agents/mono-workflow.config.json'), config);
+    git('add', '.');
+    git('commit', '--allow-empty', '-m', 'host error fixture');
+    return git('rev-parse', 'HEAD');
+  };
+
+  // 1. First host (claude-code) throws while second host (codex) matches the pinned second-voice route.
+  const anthropic = { id: 'anthropic', endpoint: null, credentialEnv: null };
+  const openai = { id: 'openai', endpoint: null, credentialEnv: null };
+  const codexOnlyConfig = { models: { roles: { 'second-voice': { provider: anthropic } } } };
+  const codexOnlyBase = commitConfig(codexOnlyConfig);
+  const codexVoice = resolveModelRoutes(root, codexOnlyBase, 'second-voice', { host: 'codex' });
+  assert.doesNotThrow(() => verifyModelPins({ worktree: root, modelRoutes: codexVoice, risk: 'risky', critical: null }, codexOnlyBase));
+
+  // 2. First host throws and second host mismatches: first host name and reason stay visible.
+  const tamperedCodex = { ...codexVoice, roles: { ...codexVoice.roles, 'second-voice': { ...codexVoice.roles['second-voice'], effort: 'low' } } };
+  assert.throws(() => verifyModelPins({ worktree: root, modelRoutes: tamperedCodex, risk: 'risky', critical: null }, codexOnlyBase),
+    error => /claude-code/.test(error.message) && /external provider requires credentialEnv/.test(error.message) && /fingerprint mismatch/.test(error.message));
+
+  // 3. First host throws error A (idea-helper on claude-code) and second host throws error B (scout on codex):
+  //    second host must not mask the first host's name and reason.
+  const bothFailConfig = { models: { roles: { 'idea-helper': { provider: openai }, scout: { provider: anthropic } } } };
+  const bothFailBase = commitConfig(bothFailConfig);
+  const placeholder = resolveRole('second-voice', {});
+  const reviewPlaceholder = { 'code-review': resolveRole('code-review', {}), 'code-review-checker': resolveRole('code-review-checker', {}) };
+  const bothFailPins = { base: bothFailBase, configDigest: digest(bothFailConfig), choices: true,
+    roles: { 'second-voice': placeholder, ...reviewPlaceholder } };
+  assert.throws(() => verifyModelPins({ worktree: root, modelRoutes: bothFailPins, risk: 'risky', critical: null }, bothFailBase),
+    error => /claude-code/.test(error.message) && /idea-helper/.test(error.message) &&
+      /codex/.test(error.message) && /scout/.test(error.message));
+
+  // 4. First host mismatches without error while second host throws: second host name and reason stay visible.
+  const secondOnlyFailConfig = { models: { roles: { scout: { provider: anthropic } } } };
+  const secondOnlyFailBase = commitConfig(secondOnlyFailConfig);
+  const secondOnlyFailPins = { base: secondOnlyFailBase, configDigest: digest(secondOnlyFailConfig), choices: true,
+    roles: { 'second-voice': { ...placeholder, effort: 'low' }, ...reviewPlaceholder } };
+  assert.throws(() => verifyModelPins({ worktree: root, modelRoutes: secondOnlyFailPins, risk: 'risky', critical: null }, secondOnlyFailBase),
+    error => /codex/.test(error.message) && /scout/.test(error.message));
+
+  // 5. Both hosts mismatch with no exceptions: original mismatch error stays intact.
+  const cleanBase = commitConfig({});
+  const cleanPins = resolveModelRoutes(root, cleanBase, 'second-voice');
+  const badCleanPins = { ...cleanPins, roles: { ...cleanPins.roles, 'second-voice': { ...cleanPins.roles['second-voice'], effort: 'low' } } };
+  assert.throws(() => verifyModelPins({ worktree: root, modelRoutes: badCleanPins, risk: 'risky', critical: null }, cleanBase),
+    /^Error: model route fingerprint mismatch: second-voice$|model route fingerprint mismatch: second-voice$/);
+});
+
 test('MONO-646: new launches refuse conflicting routes and preexisting pins still resolve', async t => {
   const { resolveWorkerPins, spawnWorker } = await import('./orchestrator/launch.mjs');
   const { resolveModelRoutes, resolveRole } = await import('./runtime.mjs');

@@ -177,6 +177,71 @@ test('moved parents revoke comment edits, issue links, task and document changes
   assert.throws(() => s.result('create_attachment_from_upload', { issue, assetUrl: 'file' }, { id: doc, url: 'other' }));
 });
 
+test('MONO-828 parent save_document and save_project revoke conflicting targets without granting permissions', () => {
+  const doc = '00000000-0000-4000-a000-000000000004';
+  const otherDoc = '00000000-0000-4000-a000-000000000005';
+  const unreadDoc = '00000000-0000-4000-a000-000000000006';
+  const otherProject = '00000000-0000-4000-a000-000000000007';
+  const other = '00000000-0000-4000-a000-000000000008';
+  const docRecord = { id: doc, url: 'https://linear.app/test-space/document/doc', project: { id: project } };
+  const unreadRecord = { id: unreadDoc, url: 'https://linear.app/test-space/document/unread', project: { id: project } };
+  const otherDocRecord = { id: otherDoc, url: 'https://linear.app/test-space/document/other', project: { id: otherProject } };
+  const otherProjRecord = { id: 'P-OTHER-1', uuid: otherProject, url: 'https://linear.app/test-space/project/other', teams: [{ id: other }] };
+
+  // Parent save_project / save_document never grants confirmed or document edit rights on their own.
+  const fresh = linearScope(binding, target, 'handoff');
+  fresh.outside('save_project', { id: project, summary: 'ok' }, { id: record.id, uuid: project, url: record.url });
+  assert.equal(fresh.ready(), false);
+  readProject(fresh);
+  fresh.outside('save_document', { id: unreadDoc, title: 't' }, unreadRecord);
+  assert.throws(() => fresh.check('save_document', { id: unreadDoc }));
+
+  // Consistent parent writes and writes to unrelated objects keep existing grants intact.
+  const s = linearScope(binding, target, 'handoff');
+  readProject(s);
+  s.result('get_document', { id: doc }, docRecord);
+  s.result('list_comments', { documentId: doc }, { comments: [{ id: doc }] });
+  s.verifyParent('save_project', { id: project, summary: 'ok' }, { id: record.id, uuid: project, url: record.url });
+  s.verifyParent('save_project', { id: project, summary: 'ok' }, record);
+  s.verifyParent('save_project', { id: otherProject, setTeams: [other] }, otherProjRecord);
+  s.verifyParent('save_document', { id: doc, title: 'ok' }, docRecord);
+  s.verifyParent('save_document', { project: otherProject, title: 'other' }, otherDocRecord);
+  s.verifyParent('save_document', { id: otherDoc, title: 'other' }, otherDocRecord);
+  s.check('save_document', { id: doc });
+  s.check('save_comment', { documentId: doc });
+  s.check('save_comment', { id: doc });
+
+  // Conflicting save_project team changes fail outside and verifyParent.
+  for (const [args, data] of [
+    [{ id: project, summary: 'moved' }, { ...record, teams: [] }],
+    [{ id: project, summary: 'moved' }, { ...record, teams: [{ id: other }] }],
+    [{ id: project, setTeams: [other] }, { id: record.id, uuid: project, url: record.url }],
+    [{ id: project, removeTeams: [team] }, { id: record.id, uuid: project, url: record.url }],
+    [{ id: project }, { ...record, url: 'https://linear.app/other/project/demo' }],
+  ]) {
+    assert.throws(() => s.outside('save_project', args, data));
+    assert.throws(() => s.verifyParent('save_project', args, data));
+  }
+
+  // Conflicting save_document project move revokes document + comments and fails verifyParent.
+  assert.throws(() => s.verifyParent('save_document', { id: doc, project: otherProject },
+    { ...docRecord, project: { id: otherProject } }));
+  assert.throws(() => s.check('save_document', { id: doc }));
+  assert.throws(() => s.check('save_comment', { documentId: doc }));
+  assert.throws(() => s.check('save_comment', { id: doc }));
+  // Delayed read from the old project cannot restore the revoked document.
+  s.result('get_document', { id: doc }, docRecord);
+  assert.throws(() => s.check('save_document', { id: doc }));
+
+  // Moving a document created by the helper (even without get_document) also fails verifyParent.
+  const creator = linearScope(binding, target, 'handoff');
+  readProject(creator);
+  creator.check('save_document', { project, title: 'created' });
+  creator.result('save_document', { project, title: 'created' }, unreadRecord);
+  assert.throws(() => creator.verifyParent('save_document', { id: unreadDoc, project: otherProject },
+    { ...unreadRecord, project: { id: otherProject } }));
+});
+
 test('QA scans comments from the first page through each returned cursor before publishing', () => {
   const launch = { id: 'run-1' };
   const s = linearScope(binding, { ...target, issue: task.id, issueId: issue }, 'qa', launch);

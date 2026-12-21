@@ -569,6 +569,237 @@ test('breaking installation requires every product idle with an empty registry',
   assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
 });
 
+test('MONO-717: abandoned mono-bench-* roots do not block quiescence and are cleaned up on install, while active ones still block', async t => {
+  const { inspectBenchRoot, cleanupAbandonedBenchRoot, updateBlockers } = await import('./verify-pack-state.mjs');
+
+  // 1. Abandoned mono-bench-* root (active control + dead worker + leftover watcher) passes checkAdmission
+  // without mutating disk, then stops its watcher and removes the directory on breaking install.
+  const f = fixture(t);
+  const bench = path.join(f.tmp, 'products/mono-bench-050-r1');
+  const replacedCache = path.join(f.profiles[0], 'plugins/cache/mono-marketplace/mono/1.0.0');
+  atomicJson(path.join(bench, 'control.json'), { state: 'active', halt: false });
+  atomicJson(path.join(bench, 'workers.json'), {
+    'MONO-330': { issue: 'MONO-330', attempt: 1, pid: 999991, procStart: 'Sat Nov 21 16:20:58 2026', packRoot: replacedCache, worktree: '/tmp/dead-bench-wt' },
+  });
+  // Spawn a real disposable child acting as the leftover watch-workers.mjs process for this exact bench dir.
+  const watcher = childProcess.spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000)', 'scripts/watch-workers.mjs', '--root', bench], { stdio: 'ignore' });
+  const watcherClosed = new Promise(resolve => watcher.once('close', resolve));
+  t.after(() => { try { watcher.kill('SIGKILL'); } catch {} });
+  const watcherRow = () => watcher.exitCode === null && watcher.signalCode === null
+    ? [{ pid: watcher.pid, ppid: process.pid, group: process.pid, state: 'S', uid: process.getuid(), procStart: 'watcher-start',
+      command: `${process.execPath} /pack/scripts/watch-workers.mjs --root ${bench} --config /cfg.json` }]
+    : [];
+  f.host.processes = watcherRow;
+
+  // Read-only updateBlockers and checkAdmission skip abandoned bench without deleting it.
+  assert.deepEqual(updateBlockers(replacedCache, path.join(f.tmp, 'products'), { processes: watcherRow }).blockers, []);
+  const check = await installPack({ ...f.options, breaking: true, checkAdmission: true }, f.host);
+  assert.equal(check.outcome, 'admitted', JSON.stringify(check));
+  assert.equal(fs.existsSync(bench), true, 'checkAdmission must not delete abandoned bench root');
+
+  // Actual breaking install stops the bench watcher, deletes the abandoned bench root, and succeeds without requiring --watcher-config for it.
+  const installed = await installPack({ ...f.options, breaking: true }, f.host);
+  await watcherClosed;
+  assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
+  assert.equal(fs.existsSync(bench), false, 'abandoned mono-bench-* root must be removed on install');
+  assert.deepEqual(installed.cleanedBenchRoots, [bench]);
+
+  // 2. Active mono-bench-* root (live worker) is NOT deleted and still blocks breaking quiescence and updateBlockers.
+  const fActive = fixture(t);
+  const activeBench = path.join(fActive.tmp, 'products/mono-bench-052-r1');
+  const activeCache = path.join(fActive.profiles[0], 'plugins/cache/mono-marketplace/mono/1.0.0');
+  atomicJson(path.join(activeBench, 'control.json'), { state: 'active', halt: false });
+  atomicJson(path.join(activeBench, 'workers.json'), {
+    'MONO-434': { issue: 'MONO-434', attempt: 1, pid: 424242, procStart: 'live-bench-start', packRoot: activeCache },
+  });
+  const liveRows = () => [{ pid: 424242, ppid: 1, group: 424242, state: 'S', uid: process.getuid(), procStart: 'live-bench-start', command: 'node bench-worker.mjs' }];
+  fActive.host.processes = liveRows;
+  assert.equal(updateBlockers(activeCache, path.join(fActive.tmp, 'products'), { processes: liveRows }).blockers.length, 1);
+  const waiting = await installPack({ ...fActive.options, breaking: true, watcherConfigs: { [activeBench]: fActive.options.config } }, fActive.host);
+  assert.equal(waiting.outcome, 'waiting', JSON.stringify(waiting));
+  assert.equal(fs.existsSync(activeBench), true, 'active mono-bench-* root must never be deleted');
+
+  // Even when the active bench does not hold the replaced folder, breaking quiescence still refuses it.
+  atomicJson(path.join(activeBench, 'workers.json'), {
+    'MONO-434': { issue: 'MONO-434', attempt: 1, pid: 424242, procStart: 'live-bench-start', packRoot: '/other/pack' },
+  });
+  const stopped = await installPack({ ...fActive.options, breaking: true, watcherConfigs: { [activeBench]: fActive.options.config } }, fActive.host);
+  assert.equal(stopped.outcome, 'stopped', JSON.stringify(stopped));
+  assert.match(stopped.reason, /not quiescent/);
+  assert.equal(fs.existsSync(activeBench), true);
+
+  // 3. Fail-closed checks: unreadable workers.json, live non-watcher process referencing bench or worktree,
+  // process table error, and forged watcher.json never mark a bench abandoned or signal unrelated PIDs.
+  const probe = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-bench-probe-'));
+  t.after(() => fs.rmSync(probe, { recursive: true, force: true }));
+  const corruptBench = path.join(probe, 'mono-bench-corrupt');
+  fs.mkdirSync(corruptBench, { recursive: true });
+  fs.writeFileSync(path.join(corruptBench, 'workers.json'), '{broken');
+  assert.equal(inspectBenchRoot(corruptBench, { processes: () => [] }).active, true);
+  assert.equal(inspectBenchRoot(corruptBench, { processes: () => { throw new Error('ps failed'); } }).active, true);
+
+  const procBench = path.join(probe, 'mono-bench-live-cmd');
+  atomicJson(path.join(procBench, 'control.json'), { state: 'idle' });
+  atomicJson(path.join(procBench, 'workers.json'), {});
+  assert.equal(
+    inspectBenchRoot(procBench, {
+      processes: () => [{ pid: 5555, ppid: 1, group: 5555, state: 'S', procStart: 's', command: `node runner.mjs --root ${procBench}` }],
+    }).active,
+    true,
+  );
+  // A process referencing another bench with a longer prefix (mono-bench-live-cmd-2) must NOT keep mono-bench-live-cmd active.
+  assert.equal(
+    inspectBenchRoot(procBench, {
+      processes: () => [{ pid: 5555, ppid: 1, group: 5555, state: 'S', procStart: 's', command: `node runner.mjs --root ${procBench}-2` }],
+    }).active,
+    false,
+  );
+  // Forged watcher.json pointing to an unrelated PID must never be signalled during cleanup.
+  const signalled = [];
+  atomicJson(path.join(procBench, 'watcher.json'), { pid: 7777, procStart: 'unrelated' });
+  const cleanedProbe = await cleanupAbandonedBenchRoot(procBench, {
+    processes: () => [{ pid: 7777, ppid: 1, group: 7777, state: 'S', procStart: 'unrelated', command: 'vim notes.txt' }],
+    kill: (pid, sig) => signalled.push([pid, sig]),
+  });
+  assert.equal(cleanedProbe.cleaned, true);
+  assert.deepEqual(signalled, [], 'unrelated process from forged watcher.json must never be signalled');
+
+  // 4. Round-1 regressions (all 5 blockers):
+  // (a) Corrupt/missing control.json, missing workers.json, or non-boolean halt fail closed (never deleted).
+  const corruptControl = path.join(probe, 'mono-bench-corrupt-control');
+  atomicJson(path.join(corruptControl, 'workers.json'), {});
+  fs.writeFileSync(path.join(corruptControl, 'control.json'), '{broken');
+  assert.equal(inspectBenchRoot(corruptControl, { processes: () => [] }).active, true);
+  assert.equal((await cleanupAbandonedBenchRoot(corruptControl, { processes: () => [] })).cleaned, false);
+  assert.equal(fs.existsSync(corruptControl), true);
+
+  const missingControl = path.join(probe, 'mono-bench-missing-control');
+  atomicJson(path.join(missingControl, 'workers.json'), {});
+  assert.equal(inspectBenchRoot(missingControl, { processes: () => [] }).active, true);
+  assert.equal((await cleanupAbandonedBenchRoot(missingControl, { processes: () => [] })).cleaned, false);
+  assert.equal(fs.existsSync(missingControl), true);
+
+  const badHalt = path.join(probe, 'mono-bench-bad-halt');
+  atomicJson(path.join(badHalt, 'workers.json'), {});
+  atomicJson(path.join(badHalt, 'control.json'), { state: 'active', halt: 'yes' });
+  assert.equal(inspectBenchRoot(badHalt, { processes: () => [] }).active, true);
+  assert.equal((await cleanupAbandonedBenchRoot(badHalt, { processes: () => [] })).cleaned, false);
+  assert.equal(fs.existsSync(badHalt), true);
+
+  const missingWorkers = path.join(probe, 'mono-bench-missing-workers');
+  atomicJson(path.join(missingWorkers, 'control.json'), { state: 'active', halt: false });
+  assert.equal(inspectBenchRoot(missingWorkers, { processes: () => [] }).active, true);
+  assert.equal((await cleanupAbandonedBenchRoot(missingWorkers, { processes: () => [] })).cleaned, false);
+  assert.equal(fs.existsSync(missingWorkers), true);
+
+  // (b) A runner passing --watcher /pack/scripts/watch-workers.mjs is NOT misidentified as a watcher (never killed/deleted).
+  const spoofBench = path.join(probe, 'mono-bench-runner-arg');
+  atomicJson(path.join(spoofBench, 'control.json'), { state: 'active' });
+  atomicJson(path.join(spoofBench, 'workers.json'), {});
+  const runnerKills = [];
+  const runnerRows = () => [{
+    pid: 8888, ppid: 1, group: 8888, state: 'S', procStart: 'runner-start',
+    argv: [process.execPath, 'runner.mjs', '--root', spoofBench, '--watcher', '/pack/scripts/watch-workers.mjs'],
+    command: `${process.execPath} runner.mjs --root ${spoofBench} --watcher /pack/scripts/watch-workers.mjs`,
+  }];
+  assert.equal(inspectBenchRoot(spoofBench, { processes: runnerRows }).active, true);
+  const spoofRes = await cleanupAbandonedBenchRoot(spoofBench, { processes: runnerRows, kill: (pid, sig) => runnerKills.push([pid, sig]) });
+  assert.equal(spoofRes.cleaned, false);
+  assert.deepEqual(runnerKills, [], 'live runner with watch-workers.mjs in flag value must never be signalled');
+  assert.equal(fs.existsSync(spoofBench), true);
+
+  // (c) Process-table read failure while stopping a watcher returns unknown and NEVER sends a signal to a potentially reused PID.
+  const flakyBench = path.join(probe, 'mono-bench-flaky-ps');
+  atomicJson(path.join(flakyBench, 'control.json'), { state: 'active' });
+  atomicJson(path.join(flakyBench, 'workers.json'), {});
+  let psCalls = 0;
+  const flakyKills = [];
+  const flakyPs = () => {
+    psCalls += 1;
+    if (psCalls <= 2) {
+      return [{
+        pid: 9991, ppid: 1, group: 9991, state: 'S', procStart: 'w-start',
+        argv: [process.execPath, '/pack/scripts/watch-workers.mjs', '--root', flakyBench],
+        command: `${process.execPath} /pack/scripts/watch-workers.mjs --root ${flakyBench}`,
+      }];
+    }
+    throw new Error('ps failed mid-stop');
+  };
+  const flakyRes = await cleanupAbandonedBenchRoot(flakyBench, { processes: flakyPs, kill: (pid, sig) => flakyKills.push([pid, sig]) });
+  assert.equal(flakyRes.cleaned, false);
+  assert.equal(flakyRes.active, true);
+  assert.deepEqual(flakyKills, [], 'must not signal watcher PID when process table read fails');
+  assert.equal(fs.existsSync(flakyBench), true);
+
+  // (d) Concurrent dispatch holding benchDir/dispatch.lock prevents cleanup from removing its lock/directory.
+  const lockedBench = path.join(probe, 'mono-bench-locked');
+  atomicJson(path.join(lockedBench, 'control.json'), { state: 'active' });
+  atomicJson(path.join(lockedBench, 'workers.json'), {});
+  const { withLock } = await import('./runtime.mjs');
+  await withLock(path.join(lockedBench, 'dispatch.lock'), async () => {
+    const res = await cleanupAbandonedBenchRoot(lockedBench, { processes: () => [] });
+    assert.equal(res.cleaned, false);
+    assert.equal(res.active, true);
+    assert.equal(fs.existsSync(path.join(lockedBench, 'dispatch.lock')), true);
+    assert.equal(fs.existsSync(lockedBench), true);
+  });
+
+  // (e) Real OS argv detection on macOS/Linux (using real processTable + readSystemArgv):
+  // detects a live `node runner.mjs --root <bench>` child as active and detects a real `watch-workers.mjs` child as watcher.
+  const realBench = path.join(probe, 'mono-bench-real-os');
+  atomicJson(path.join(realBench, 'control.json'), { state: 'active' });
+  atomicJson(path.join(realBench, 'workers.json'), {});
+  const runnerScript = path.join(probe, 'runner.mjs');
+  const watcherScript = path.join(probe, 'watch-workers.mjs');
+  fs.writeFileSync(runnerScript, 'setInterval(() => {}, 1000);\n');
+  fs.writeFileSync(watcherScript, 'setInterval(() => {}, 1000);\n');
+  const realRunner = childProcess.spawn(process.execPath, [runnerScript, '--root', realBench], { stdio: 'ignore' });
+  const runnerEnded = new Promise(resolve => realRunner.once('close', resolve));
+  t.after(() => { try { realRunner.kill('SIGKILL'); } catch {} });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  const seenRunner = inspectBenchRoot(realBench);
+  assert.equal(seenRunner.active, true, `real OS runner must be detected via argv: ${JSON.stringify(seenRunner)}`);
+  realRunner.kill('SIGKILL');
+  await runnerEnded;
+
+  const realWatcher = childProcess.spawn(process.execPath, [watcherScript, '--root', realBench, '--config', path.join(probe, 'cfg.json')], { stdio: 'ignore' });
+  const watcherEnded = new Promise(resolve => realWatcher.once('close', resolve));
+  t.after(() => { try { realWatcher.kill('SIGKILL'); } catch {} });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  const seenWatcher = inspectBenchRoot(realBench);
+  assert.equal(seenWatcher.active, false, `real OS watch-workers.mjs must be classified as watcher, not active runner: ${JSON.stringify(seenWatcher)}`);
+  assert.ok(seenWatcher.watchers.some(w => w.pid === realWatcher.pid), `expected real watcher pid ${realWatcher.pid} in ${JSON.stringify(seenWatcher.watchers)}`);
+  const realClean = await cleanupAbandonedBenchRoot(realBench);
+  await watcherEnded;
+  assert.equal(realClean.cleaned, true, JSON.stringify(realClean));
+  assert.equal(fs.existsSync(realBench), false);
+
+  // (f) Round-2 regression: a late watcher appearing on finalCheck is never left behind after directory deletion.
+  const lateWatcherBench = path.join(probe, 'mono-bench-late-watcher');
+  atomicJson(path.join(lateWatcherBench, 'control.json'), { state: 'active', halt: false });
+  atomicJson(path.join(lateWatcherBench, 'workers.json'), {});
+  let lateCalls = 0;
+  const lateClean = await cleanupAbandonedBenchRoot(lateWatcherBench, {
+    processes: () => {
+      lateCalls += 1;
+      // First two checks (initial + lockedCheck) see 0 watchers; finalCheck right before delete sees a newly spawned watcher!
+      if (lateCalls >= 3) {
+        return [{
+          pid: 9992, ppid: 1, group: 9992, state: 'S', procStart: 'late-w',
+          argv: [process.execPath, '/pack/scripts/watch-workers.mjs', '--root', lateWatcherBench],
+          command: `${process.execPath} /pack/scripts/watch-workers.mjs --root ${lateWatcherBench}`,
+        }];
+      }
+      return [];
+    },
+    kill: () => {},
+  });
+  assert.equal(lateClean.cleaned, false, 'must not delete bench directory when a watcher appears on finalCheck');
+  assert.equal(lateClean.active, true);
+  assert.match(lateClean.reason, /watcher restarted/);
+  assert.equal(fs.existsSync(lateWatcherBench), true);
+});
+
 test('a disappeared remembered place stops until explicitly removed, retaining the first record', async t => {
   const f = fixture(t); assert.equal((await f.run()).outcome, 'installed');
   const baseline = path.join(f.root, 'landing/install/v1.1.0.json'), bytes = fs.readFileSync(baseline);
@@ -4298,4 +4529,66 @@ test('MONO-905: probe cleanup removes files from original physical agents dir af
   assert.equal(fs.existsSync(location.file), false);
   assert.deepEqual(fs.readdirSync(otherAgents), []);
   assert.deepEqual(fs.readdirSync(claudeAgents), ['custom-user-role.md']);
+});
+
+test('MONO-831 repeat Workbench install rejects symlinked CODEX_HOME before any write and succeeds with the real path', async t => {
+  const f = workbenchFixture(t);
+  const initial = await f.run();
+  assert.equal(initial.outcome, 'installed', initial.reason ?? JSON.stringify(initial));
+  assert.equal(releaseCheck(f, initial, '1.2.0').status, 0);
+
+  const realCodex = f.env.CODEX_HOME;
+  const tracked = [
+    f.ready,
+    path.join(f.root, 'control.json'),
+    path.join(f.root, 'landing/install/v1.2.0.json'),
+    f.progress('1.2.0'),
+    path.join(realCodex, 'config.toml'),
+    path.join(f.profiles[0], 'plugins/installed_plugins.json'),
+    path.join(f.profiles[1], 'plugins/installed_plugins.json'),
+  ];
+  const snapshot = () => Object.fromEntries(tracked.map(file => [file, fs.readFileSync(file, 'utf8')]));
+  const before = snapshot();
+
+  // Direct leaf symlink and parent-symlinked CODEX_HOME pointing to the same directory.
+  const codexLink = path.join(f.tmp, 'codex-link');
+  fs.symlinkSync(realCodex, codexLink);
+  const homeLink = path.join(f.tmp, 'home-alias');
+  fs.symlinkSync(f.home, homeLink);
+  const parentAliasedCodex = path.join(homeLink, path.basename(realCodex));
+  addRelease(f, '1.3.0');
+
+  for (const [aliasCodex, tag] of [
+    [codexLink, 'v1.2.0'],
+    [codexLink, 'v1.3.0'],
+    [parentAliasedCodex, 'v1.2.0'],
+    [parentAliasedCodex, 'v1.3.0'],
+  ]) {
+    f.env.CODEX_HOME = aliasCodex;
+    const refused = await f.run({ tag });
+    assert.equal(refused.outcome, 'stopped', JSON.stringify({ aliasCodex, tag, refused }));
+    assert.match(refused.reason, /неверная папка/);
+    assert.deepEqual(snapshot(), before);
+    assert.equal(fs.existsSync(path.join(f.root, 'landing/install/v1.3.0.json')), false);
+    assert.equal(fs.existsSync(f.progress('1.3.0')), false);
+  }
+
+  // On a case-insensitive filesystem, a case-mismatched CODEX_HOME is also refused before writing.
+  const upperCodex = path.join(f.home, '.CODEX');
+  if (fs.existsSync(upperCodex) && upperCodex !== realCodex) {
+    f.env.CODEX_HOME = upperCodex;
+    const refusedCase = await f.run({ tag: 'v1.2.0' });
+    assert.equal(refusedCase.outcome, 'stopped', JSON.stringify(refusedCase));
+    assert.match(refusedCase.reason, /active Codex directory/);
+    assert.deepEqual(snapshot(), before);
+  }
+
+  // Repeating with the canonical path succeeds and passes release verification.
+  f.env.CODEX_HOME = realCodex;
+  const repeated = await f.run({ tag: 'v1.2.0' });
+  assert.equal(repeated.outcome, 'installed', repeated.reason ?? JSON.stringify(repeated));
+  assert.equal(releaseCheck(f, repeated, '1.2.0').status, 0);
+  const upgraded = await f.run({ tag: 'v1.3.0' });
+  assert.equal(upgraded.outcome, 'installed', upgraded.reason ?? JSON.stringify(upgraded));
+  assert.equal(releaseCheck(f, upgraded, '1.3.0').status, 0);
 });
