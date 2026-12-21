@@ -344,6 +344,12 @@ function replaceSettings(m, prior, next, recover = true, expected, captureClock 
       finally { fs.closeSync(fd); }
     }
     const settingsStamp = created && stamp(tmp, next);
+    let publishedClock = null;
+    // For readyAt ('before'), capture the U2 clock strictly before publishing
+    // settings.json so neither sysctl nor lsof latency can shift readyAt forward.
+    if (captureClock === 'before') {
+      try { publishedClock = readClock(); } catch { /* caller falls back to pre-edit reading */ }
+    }
     // Compare the file we actually moved, then publish without replacement.
     // A racing save at settings.json always wins. Never unlink that path.
     if (prior !== null) {
@@ -361,9 +367,7 @@ function replaceSettings(m, prior, next, recover = true, expected, captureClock 
       }
     } else if (created) fs.linkSync(tmp, m.settings);
     const publishedAt = performance.timeOrigin + performance.now();
-    // Read the U2 clock at publication, strictly before lsof claim release.
-    let publishedClock = null;
-    if (captureClock) {
+    if (captureClock === 'after') {
       try { publishedClock = readClock(); } catch { /* caller falls back to pre-edit reading */ }
     }
     if (prior !== null) releaseClaim(m, claimed, prior, next, recover);
@@ -592,7 +596,7 @@ export function switchCandidate(m) {
   const s = progress();
   need(!s.after && !history(m.test).delta.length, 'тестовый чат не молчит');
   s.after = active(m, candidate);
-  const published = edit(m, s, { captureClock: true });
+  const published = edit(m, s, { captureClock: 'after' });
   const installedClock = published.publishedClock ?? preClock;
   s.installedAt = Date.now();
   s.installedClock = installedClock;

@@ -577,8 +577,9 @@ async function tick(m, sampleClock) {
     if (key) {
       if (key === 'signal') s.signalRow = history(m.test).delta.length;
       s.revision++;
-      // Capture U2 clock at publication (before lsof claim release), never after.
-      const published = edit(m, s, { captureClock: key === 'signal' || key === 'repeat' });
+      // Capture readyAt strictly before publishing settings.json so neither
+      // sysctl nor lsof latency can shift the 60 s window forward.
+      const published = edit(m, s, { captureClock: key === 'signal' ? 'before' : key === 'repeat' ? 'after' : false });
       s.editedAt = published.publishedAt;
       s[key] = Math.floor(s.editedAt);
       if (key === 'signal') {

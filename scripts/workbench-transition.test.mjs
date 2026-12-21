@@ -225,6 +225,9 @@ function clockStub(home) {
     bootUuid: BOOT_A,
     mode: 'live',
     lsofAdvanceSec: 0,
+    sysctlAdvanceSec: 0,
+    watchSettings: null,
+    sysctlLog: [],
   });
   const stub = path.join(home, 'clock-stub.mjs');
   fs.writeFileSync(stub, `
@@ -248,10 +251,23 @@ child.spawnSync = (bin, args, options) => {
     if (cfg.mode === 'timeout') return { status: null, stdout: '', stderr: '', signal: 'SIGKILL', error: Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }) };
     if (cfg.mode === 'malformed') return { status: 0, stdout: 'bad-output\\n', stderr: '', signal: null };
     const freq = BigInt(cfg.freq);
+    let offset = BigInt(cfg.offsetTicks);
+    let dirty = false;
+    if (cfg.sysctlAdvanceSec > 0) {
+      offset += BigInt(Math.round(cfg.sysctlAdvanceSec * Number(freq)));
+      cfg.offsetTicks = offset.toString();
+      dirty = true;
+    }
     const liveTicks = cfg.mode === 'fixed'
-      ? BigInt(cfg.offsetTicks)
-      : BigInt(cfg.offsetTicks) + BigInt(Math.max(0, Date.now() - cfg.baseRealMs)) * freq / 1000n;
+      ? offset
+      : offset + BigInt(Math.max(0, Date.now() - cfg.baseRealMs)) * freq / 1000n;
     const ticks = liveTicks < 0n ? 0n : liveTicks;
+    if (cfg.watchSettings && fs.existsSync(cfg.watchSettings) && (cfg.sysctlLog?.length ?? 0) < 10) {
+      const raw = fs.readFileSync(cfg.watchSettings, 'utf8');
+      cfg.sysctlLog = [...(cfg.sysctlLog ?? []), { ticks: ticks.toString(), hadRev1: raw.includes('"1"') }];
+      dirty = true;
+    }
+    if (dirty) fs.writeFileSync(clockFile, JSON.stringify(cfg));
     return { status: 0, stdout: '100 ' + ticks.toString() + '\\n' + cfg.freq + '\\n' + cfg.bootUuid + '\\n', stderr: '', signal: null };
   }
   return origSpawn(bin, args, options);
@@ -927,27 +943,37 @@ test('settings conflict on close preserves a recorded silence failure instead of
   await restored(f);
 });
 
-test('lsof delay during signal publication does not shift readyAt forward', async t => {
+test('sysctl and lsof delays during signal publication do not shift readyAt forward', async t => {
   const f = fixture(t);
   const { send } = await begin(t, f);
   await send('signal');
   const api = protocol(f);
   const { m, wake, state, guard, append, shell } = api;
-  // Freeze the U2 clock at installedClock + 10 s and simulate a 5 s lsof delay
-  // during releaseClaim on the signal edit.
+  // Simulate BOTH a 1.25 s sysctl delay AND a 5 s lsof delay during signal publication.
   const installedTicks = BigInt(state().installedClock.ticks);
-  const expectedPubTicks = installedTicks + 10n * FREQ;
-  f.clock.setTicks(expectedPubTicks, { lsofAdvanceSec: 5 });
+  const triggerTicks = installedTicks + 10n * FREQ;
+  const sysctlStep = BigInt(Math.round(1.25 * Number(FREQ)));
+  f.clock.setTicks(triggerTicks, {
+    sysctlAdvanceSec: 1.25,
+    lsofAdvanceSec: 5,
+    watchSettings: f.settings,
+    sysctlLog: [],
+  });
   await waitUntil(() => state().signal);
-  // Prove lsof actually ran and advanced the clock by +5 s AFTER signalClock was captured.
-  const afterLsofTicks = BigInt(json(f.clock.clockFile).offsetTicks);
-  assert.equal(afterLsofTicks, expectedPubTicks + 5n * FREQ);
-  assert.equal(BigInt(state().signalClock.ticks), expectedPubTicks);
-  f.clock.setClock({ lsofAdvanceSec: 0 });
+  // Stop advancing on subsequent ticks and verify the exact sysctl reading stored as signalClock
+  // completed BEFORE settings.json was published with revision 1, and before the +5 s lsof delay.
+  const snap = json(f.clock.clockFile);
+  f.clock.setClock({ sysctlAdvanceSec: 0, lsofAdvanceSec: 0, watchSettings: null });
+  const pubTicks = BigInt(state().signalClock.ticks);
+  assert.equal(pubTicks, triggerTicks + 2n * sysctlStep);
+  const sigLogEntry = snap.sysctlLog.find(entry => entry.ticks === pubTicks.toString());
+  assert.ok(sigLogEntry, JSON.stringify(snap.sysctlLog));
+  assert.equal(sigLogEntry.hadRev1, false);
+  assert.ok(BigInt(snap.offsetTicks) >= pubTicks + 5n * FREQ);
   const sig = wake();
   const { enqueue, dequeue, message } = notification(sig.stderr);
   append(enqueue, dequeue, message);
-  f.clock.setTicks(expectedPubTicks + 10n * FREQ);
+  f.clock.setTicks(pubTicks + 10n * FREQ);
   api.adoptByReads('tab');
   await waitUntil(() => !!state().adopted);
   const roles = m.bundle.roles;
@@ -969,8 +995,8 @@ test('lsof delay during signal publication does not shift readyAt forward', asyn
   helper.readProject();
   helper.done();
   stage.append(answer('nested', 'ok'));
-  // Pair returns 61 s after actual publication (would look like 56 s if signalClock were read after lsof).
-  f.clock.setTicks(expectedPubTicks + 61n * FREQ);
+  // Pair returns 61 s after actual publication (would look like < 60 s if sysctl/lsof after publish shifted readyAt).
+  f.clock.setTicks(pubTicks + 61n * FREQ);
   stage.done();
   append(answer('launch', 'ok'));
   await waitUntil(() => !!state().pairReturned);
