@@ -366,7 +366,9 @@ export function lateRemarks({ snapshot, issueComments = [], reviewComments = [],
     const textDigest = digest(comment.body);
     const last = replies.findLast(reply => reply.id === id && reply.textDigest === textDigest && reply.at >= at);
     const observed = urgentBot && snapshot.botComments?.find(item => item.id === id && item.body === comment.body && item.observedHeads?.length);
-    const sourceHead = (urgentBot ? origin : null) ?? classified?.onHead ?? observed?.head ?? (commitPublication ? onCommit : publications.findLast(item => item.at <= at)?.head);
+    const sameClassifiedText = (classified?.reply ?? classified)?.textDigest === textDigest;
+    const sourceHead = (urgentBot ? origin : null) ?? (sameClassifiedText ? classified?.onHead : null) ?? observed?.head ??
+      (commitPublication ? onCommit : publications.findLast(item => item.at <= at)?.head) ?? classified?.onHead;
     const remark = { id, textDigest, source: kind, comment, at, head: sourceHead, classified: !!classified };
     const verifiedFix = () => head !== sourceHead && fixed(remark);
     let closed = last?.kind === 'fixed' && last.head === head && verifiedFix() ||

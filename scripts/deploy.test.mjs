@@ -4072,8 +4072,9 @@ test('MONO-792: classified dangerous late bot remarks preserve sealed onHead ove
     let currentReceipt = null;
     const load = () => ({ ...f, grants: [path.join(root, 'reports')], receipt: currentReceipt });
     const json = (...args) => args[1] === 'user' ? lateOwner.user : [f.data.issueComments];
+    let replyAt = 2000;
     const post = (...args) => f.data.issueComments.push({ node_id: 'posted-p1-' + f.data.issueComments.length, user: lateOwner.user,
-      body: args.at(-1).slice('body='.length), created_at: isoLate(2000 + f.data.issueComments.length * 100) });
+      body: args.at(-1).slice('body='.length), created_at: isoLate(replyAt += 1000) });
     const dangerReply = await publishLateReply(binding, { id: p1.node_id, kind: 'dangerous', reason: 'Опасно.' }, { load, json, post });
     assert.equal(dangerReply.onHead, H);
     f.journal.push(dangerReply);
@@ -4093,6 +4094,44 @@ test('MONO-792: classified dangerous late bot remarks preserve sealed onHead ove
     const fixReply = await publishLateReply(binding, { id: p1.node_id, kind: 'fixed', head: F, reason: 'Исправлено.' }, { load, json, post });
     f.journal.push(fixReply);
     assert.deepEqual(f.open(currentReceipt), [], 'Deploy must see the classified late P1 remark as closed on F');
+
+    // 1b. If Greptile edits that P1 on F (new textDigest), observed.head=F must win over old sealed onHead=H:
+    //     fixed on F is rejected and Deploy keeps the edited remark open until fixed on a later head G.
+    const editedBody = 'P1\nNew data loss introduced on F';
+    f.data.issueComments[0] = { ...p1, body: editedBody, updated_at: isoLate(3500) };
+    f.data.snapshot.botComments[0] = {
+      id: p1.node_id, body: editedBody, user: p1.user, createdAt: p1.created_at, updatedAt: isoLate(3500),
+      head: F, observedHeads: [F],
+    };
+    const [editedRemark] = collectRemarks({ ...f.data, late: f }).map(requestRemark);
+    assert.equal(editedRemark.head, F, 'edited dangerous comment must use new observation head F, not stale onHead H');
+    const forgedOnF = { ...editedRemark, head: H };
+    const [{ key: editedKey }] = prRemarkFindings([forgedOnF]);
+    currentReceipt = { head: F, recordedAt: isoLate(3600), prRemarks: [forgedOnF], review: { round: 3, outcome: 'clean',
+      taskChanges: [{ text: `Исправить замечание ${p1.node_id}.` }],
+      record: { rounds: [{ head: F, number: 3, findingKeys: [editedKey] }],
+        findings: [{ key: editedKey, status: 'closed', unchecked: false, firstSeenHead: H, lastCheckedHead: F }] } } };
+    await assert.rejects(
+      publishLateReply(binding, { id: p1.node_id, kind: 'fixed', head: F, reason: 'Исправлено.' }, { load, json, post }),
+      /fix requires green Ship/,
+      'fixed on F must be rejected when P1 text was edited on F',
+    );
+    assert.deepEqual(f.open(currentReceipt), [p1.node_id], 'Deploy must keep the P1 edited on F open');
+
+    const G = '4'.repeat(40);
+    f.data.snapshot.head = G;
+    f.data.snapshot.botComments[0].observedHeads = [F, G];
+    f.publications.push(latePublication(G, 4000));
+    const [editedOnG] = collectRemarks({ ...f.data, late: f }).map(requestRemark);
+    assert.equal(editedOnG.head, F);
+    const [{ key: editedGKey }] = prRemarkFindings([editedOnG]);
+    currentReceipt = { head: G, recordedAt: isoLate(4100), prRemarks: [editedOnG], review: { round: 4, outcome: 'clean',
+      taskChanges: [{ text: `Исправить замечание ${p1.node_id}.` }],
+      record: { rounds: [{ head: G, number: 4, findingKeys: [editedGKey] }],
+        findings: [{ key: editedGKey, status: 'closed', unchecked: false, firstSeenHead: F, lastCheckedHead: G }] } } };
+    const fixOnG = await publishLateReply(binding, { id: p1.node_id, kind: 'fixed', head: G, reason: 'Исправлено на G.' }, { load, json, post });
+    f.journal.push(fixOnG);
+    assert.deepEqual(f.open(currentReceipt), [], 'Deploy closes the edited P1 once fixed and verified on later head G');
   }
 
   // 2. Live P2 bot comment > 4000 chars marked dangerous keeps full unclipped text in verifiesLateFix (fixed + Deploy).
