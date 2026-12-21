@@ -13,7 +13,7 @@ import { CODEX_REVIEW_TOOL_OVERRIDES, decodeChildBytes, seedCodexModelCache, wri
 
 import { namesRemark } from './pr-publications.mjs';
 import { ROUND_LIMIT, helperTiming } from './timing.mjs';
-import { hostGroupState } from './review-rounds.mjs';
+import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 
 export const DANGER_CASES = ['data', 'security', 'gate-bypass', 'gate-stall', 'silent-result', 'readiness', 'unknown'];
 const text = value => typeof value === 'string' && value.trim().length > 0;
@@ -608,7 +608,16 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
       child.stderr.on('data', data => { stderrBytes += data.length; if (stderrBytes > 1024 * 1024) { outputLimit = true; kill(); } else stderr.push(data); });
       child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(new Error('role process input failed')); });
       child.once('error', () => { cleanup(); reject(new Error('role process could not start')); });
-      child.once('close', async code => { cleanup(); kill();
+      child.once('close', async code => { cleanup();
+        if (Number.isSafeInteger(child.pid) && child.pid > 1 && !groupEmptied) {
+          const failure = await stopHostGroup(child.pid, reviewer?.procStart ?? null, {
+            procStartEpoch: Number.isFinite(reviewer?.procStartEpoch) ? reviewer.procStartEpoch : spawnedEpoch - 1000,
+            leaderExited: exited,
+            readProcessTable,
+            waitMs: 50,
+          });
+          if (!failure) groupEmptied = true;
+        }
         if (unregistered) { reject(new Error(`reviewer process registration failed: ${unregistered}; no response admitted`)); return; }
         // A missed observation or write leaves the original registration and role result intact.
         if (reviewer) await markReviewerStopped(processes, reviewer, readProcessTable).catch(() => {});

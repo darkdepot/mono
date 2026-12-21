@@ -168,6 +168,13 @@ export function processTable() {
   // records. Isolate the probe so group observers never see their own child.
   // Read commands separately so date parsing cannot consume argv.
   const output = execFileSync("ps", ["-axo", "pid=,ppid=,pgid=,stat=,uid=,lstart="], { detached: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const utcOutput = execFileSync("ps", ["-axo", "pid=,lstart="],
+    { encoding: "utf8", env: utcProcessEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
+  const epochs = new Map(utcOutput.split("\n").filter(line => line.trim()).map(line => {
+    const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+    if (!match) throw new Error("process start identities unavailable");
+    return [Number(match[1]), startEpoch(match[2])];
+  }));
   let commands;
   if (process.platform === "darwin") {
     const pids = output.trim().split("\n").filter(Boolean).map(line => Number(line.trim().split(/\s+/)[0]));
@@ -181,13 +188,6 @@ export function processTable() {
       return [Number(match[1]), match[2] ?? ""];
     }));
   }
-  const utcOutput = execFileSync("ps", ["-axo", "pid=,lstart="],
-    { encoding: "utf8", env: utcProcessEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
-  const epochs = new Map(utcOutput.split("\n").filter(line => line.trim()).map(line => {
-    const match = /^\s*(\d+)\s+(.+)$/.exec(line);
-    if (!match) throw new Error("process start identities unavailable");
-    return [Number(match[1]), startEpoch(match[2])];
-  }));
   return output.trim().split("\n").filter(Boolean).map(line => {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(-?\d+)\s+(.+)$/.exec(line);
     if (!match) throw new Error("process tree unavailable");

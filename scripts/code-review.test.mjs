@@ -155,43 +155,84 @@ test('MONO-716 role close never signals an empty, reused, foreign or unverified 
   const signals = [];
   const kill = t.mock.method(process, 'kill', (target, sig) => { signals.push([target, sig]); return true; });
   await runInvocation(role(recordPid), '', 10_000, {
-   readProcessTable: () => [{ pid: readPid() + 50, group: readPid(), state: 'S', procStart: 'live', procStartEpoch: Math.floor(Date.now() / 1000) * 1000 }],
+   readProcessTable: () => signals.length ? [] : [{ pid: readPid() + 50, group: readPid(), state: 'S', procStart: 'live', procStartEpoch: Math.floor(Date.now() / 1000) * 1000 }],
   });
   kill.mock.restore();
   assert.deepEqual(signals, [[-readPid(), 'SIGKILL']], 'genuine descendant must still be signalled on close');
  }
 
- // 5b. Real grandchild spawned in a later second by a surviving child AFTER leader exits (and child exits closing pipes):
- //     must STILL be killed on close rather than misclassified as foreign.
+ // 5b. Transient missing-epoch race (descendant closes stdio, spawns grandchild, and exits between the two `ps` calls):
+ //     close re-polls without signalling while unconfirmed, then kills the confirmed grandchild on the next poll.
+ {
+  const signals = [];
+  let polls = 0;
+  const kill = t.mock.method(process, 'kill', (target, sig) => { signals.push([target, sig]); return true; });
+  await runInvocation(role(recordPid), '', 10_000, {
+   readProcessTable: () => {
+    polls++;
+    if (signals.length) return [];
+    if (polls <= 3) return [{ pid: readPid() + 50, group: readPid(), state: 'S', procStart: 'dying-child', procStartEpoch: null }];
+    return [{ pid: readPid() + 51, group: readPid(), state: 'S', procStart: 'grandchild', procStartEpoch: Math.floor(Date.now() / 1000) * 1000 }];
+   },
+  });
+  kill.mock.restore();
+  assert.ok(polls >= 5, `expected retry polls across transient unconfirmed state, got ${polls}`);
+  assert.deepEqual(signals, [[-readPid(), 'SIGKILL']], 'must kill confirmed grandchild after transient unconfirmed polls');
+ }
+
+ // 5c. Real grandchild spawned in a later second (and right as stdio closes) by a surviving child AFTER leader exits:
+ //     must STILL be killed on close rather than misclassified as foreign or skipped on a ps race.
  if (!hostOnly) {
-  const grandFile = path.join(root, 'grandchild.pid');
-  const script = `
-   const { spawn } = require('node:child_process');
-   const child = spawn(process.execPath, ['-e', ${JSON.stringify(`
-    const { spawn } = require('node:child_process');
-    const fs = require('node:fs');
-    setTimeout(() => {
+  for (const [label, delayMs] of [['later second after leader exit', 1200], ['close-stdio handoff race', 0]]) {
+   const grandFile = path.join(root, `grandchild-${delayMs}.pid`);
+   const leaderFile = path.join(root, `leader-${delayMs}.pid`);
+   const childBody = delayMs > 0
+    ? `
+     const { spawn } = require('node:child_process');
+     const fs = require('node:fs');
+     setTimeout(() => {
+      const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      fs.writeFileSync(${JSON.stringify(grandFile)}, String(grand.pid));
+      grand.unref();
+      process.exit(0);
+     }, ${delayMs});
+    `
+    : `
+     const { spawn } = require('node:child_process');
+     const fs = require('node:fs');
+     try { fs.closeSync(1); } catch {}
+     try { fs.closeSync(2); } catch {}
      const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
      fs.writeFileSync(${JSON.stringify(grandFile)}, String(grand.pid));
      grand.unref();
      process.exit(0);
-    }, 1200);
-   `)}], { stdio: ['ignore', 'inherit', 'inherit'] });
-   process.stdout.write('ok');
-   child.unref();
-   process.exit(0);
-  `;
-  const res = await runInvocation(role(script), '', 10_000);
-  assert.equal(res.stdout, 'ok');
-  const grandPid = Number(fs.readFileSync(grandFile, 'utf8').trim());
-  assert.ok(Number.isSafeInteger(grandPid) && grandPid > 1);
-  t.after(() => { try { process.kill(grandPid, 'SIGKILL'); } catch {} });
-  let alive = true;
-  for (let i = 0; i < 40 && alive; i++) {
-   try { process.kill(grandPid, 0); await new Promise(resolve => setTimeout(resolve, 50)); }
-   catch (error) { if (error.code === 'ESRCH') alive = false; }
+    `;
+   const script = `
+    const { spawn } = require('node:child_process');
+    require('node:fs').writeFileSync(${JSON.stringify(leaderFile)}, String(process.pid));
+    const child = spawn(process.execPath, ['-e', ${JSON.stringify(childBody)}], { stdio: ['ignore', 'inherit', 'inherit'] });
+    process.stdout.write('ok');
+    child.unref();
+    process.exit(0);
+   `;
+   const res = await runInvocation(role(script), '', 10_000);
+   assert.equal(res.stdout, 'ok', label);
+   const leaderPid = Number(fs.readFileSync(leaderFile, 'utf8').trim());
+   t.after(() => { try { process.kill(-leaderPid, 'SIGKILL'); } catch {} });
+   if (delayMs > 0 || fs.existsSync(grandFile)) {
+    const grandPid = Number(fs.readFileSync(grandFile, 'utf8').trim());
+    assert.ok(Number.isSafeInteger(grandPid) && grandPid > 1, label);
+    t.after(() => { try { process.kill(grandPid, 'SIGKILL'); } catch {} });
+    let alive = true;
+    for (let i = 0; i < 40 && alive; i++) {
+     try { process.kill(grandPid, 0); await new Promise(resolve => setTimeout(resolve, 50)); }
+     catch (error) { if (error.code === 'ESRCH') alive = false; }
+    }
+    assert.equal(alive, false, `${label}: grandchild in the same PGID must be killed on close`);
+   }
+   assert.ok(!processTable().some(row => row.group === leaderPid && !row.state.startsWith('Z')),
+    `${label}: no live process may remain in the exited reviewer process group`);
   }
-  assert.equal(alive, false, 'grandchild spawned after leader exit in the same PGID must be killed on close');
  }
 
  // 6. Timeout while child is still live (unreaped): SIGKILL IS sent even if ps fails.

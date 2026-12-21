@@ -925,8 +925,8 @@ export async function stopHostGroup(group, procStart = null, {
     const disposition = hostGroupState(rows, group, { procStart, procStartEpoch, leaderExited, leaderConfirmed, stoppedEpoch });
     if (disposition === "stopped") return null;
     if (disposition !== "live") {
-      // A member that died between the two `ps` calls in processTable() temporarily lacks procStartEpoch; re-poll twice without signalling.
-      const transientUnknown = (leaderExited || leaderConfirmed) && unconfirmedRetries < 2 &&
+      // A member that died between the two `ps` calls in processTable() temporarily lacks procStartEpoch; re-poll without signalling.
+      const transientUnknown = (leaderExited || leaderConfirmed) && unconfirmedRetries < 5 &&
         rows.some(row => row.group === group && !row.state.startsWith("Z") && !Number.isFinite(row.procStartEpoch));
       if (transientUnknown) {
         unconfirmedRetries++;
