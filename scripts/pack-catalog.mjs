@@ -89,13 +89,30 @@ export function codexRef(place) {
   }
   return JSON.parse(refs[0][1]);
 }
-export function codexEntries(place, env) {
-  const list = () => run('codex', ['plugin', 'list', '--json'], { env: { ...env, CODEX_HOME: place.place } });
+export const CODEX_LIST_TIMEOUT_MS = 300_000;
+function isTimeoutError(error) {
+  return error?.code === 'ETIMEDOUT' || (!error?.code && error?.signal === 'SIGTERM');
+}
+function isUnsupportedMarketplaceFlag(error) {
+  const stderr = String(error?.stderr ?? error?.message ?? '');
+  return (error?.status === 1 || error?.status === 2) &&
+    /(?:unexpected|unknown|unrecognized)\s+(?:argument|option|flag)\s+['"`]?--marketplace\b/i.test(stderr);
+}
+export function codexEntries(place, env, { marketplace = null } = {}) {
+  const runList = args => {
+    const options = { env: { ...env, CODEX_HOME: place.place }, timeout: CODEX_LIST_TIMEOUT_MS };
+    try { return run('codex', args, options); }
+    catch (error) {
+      if (!isTimeoutError(error)) throw error;
+      return run('codex', args, options);
+    }
+  };
+  const scopedArgs = marketplace ? ['plugin', 'list', '--marketplace', marketplace, '--json'] : ['plugin', 'list', '--json'];
   let output;
-  try { output = list(); }
+  try { output = runList(scopedArgs); }
   catch (error) {
-    if (error.code !== 'ETIMEDOUT' && (error.code || error.signal !== 'SIGTERM')) throw error;
-    output = list();
+    if (!marketplace || !isUnsupportedMarketplaceFlag(error)) throw error;
+    output = runList(['plugin', 'list', '--json']);
   }
   const entries = JSON.parse(output).installed;
   if (!Array.isArray(entries)) throw new Error('Codex installed list unavailable');

@@ -674,7 +674,7 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
     for (const place of progress.places.filter(p => p.kind === 'codex')) {
       let found = 'неизвестна';
       try {
-        const entries = codexEntries(place, process.env).filter(row => row.pluginId === 'mono@mono-marketplace');
+        const entries = codexEntries(place, process.env, { marketplace: 'mono-marketplace' }).filter(row => row.pluginId === 'mono@mono-marketplace');
         found = entries.map(row => row.version).join(', ') || found;
         if (entries.some(row => row.enabled === false || row.version !== version) ||
             canonical(entries.map(row => row.source?.path).sort()) !== canonical([...place.folders].sort()) ||
