@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { atomicJson, digest, readJson, withLock } from './runtime.mjs';
+import { atomicJson, digest, readJson, validateEvidenceGrants, withLock } from './runtime.mjs';
 import { ghJson, readPrIssueComments, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
 import { HostRunBusy, hostRunsInProgress, withHostRunLock } from './review-rounds.mjs';
 
@@ -22,7 +22,22 @@ const need = (condition, message) => { if (!condition) throw new Error(message);
 export const checkName = check => check.name ?? check.context;
 export const greptileAuthor = user => AUTHOR.test(user?.login ?? '');
 const fromGreptile = comment => greptileAuthor(comment.author) || /^(greptile-apps|greptile)$/.test(comment.author?.login);
-export const urgentGreptileReply = comments => comments?.findLast(comment => fromGreptile(comment) && urgentRemark(comment.body));
+export const originHead = comment => [comment?.original_commit_id, comment?.commit_id].find(sha => SHA.test(sha ?? ''));
+// Keep the root finding's thread key; each urgent follow-up has its own stable GitHub id.
+export function urgentBotReplies(thread, byNode, isBot = fromGreptile) {
+  const rootId = thread.rootCommentId ?? thread.comments?.[0]?.id;
+  return (thread.comments ?? []).flatMap(comment => {
+    if (!isBot(comment) || !urgentRemark(comment.body)) return [];
+    const rest = byNode?.get(comment.id);
+    return [{
+      id: comment.id === rootId ? thread.id : comment.id,
+      comment,
+      rest,
+      head: originHead(rest),
+      at: rest?.updated_at ?? comment.publishedAt,
+    }];
+  });
+}
 export const threadEvidence = comments => comments.filter(comment => fromGreptile(comment) || !comment.body?.includes(SHIP_MARKER));
 export const greptileAppCheck = check => {
   const app = check.checkSuite?.app ?? check.app;
@@ -156,6 +171,83 @@ function api(repo, number, head, { json = ghJson, beforeWrite } = {}) {
 }
 
 const prKey = (repo, number) => digest({ repo: repo.toLowerCase(), number });
+
+// Ship and remarks can only ask the host to read GitHub. No worker-supplied
+// head, comment text or timestamp becomes evidence of a first observation.
+export const observationRequest = (root, attempt) => path.join(root, 'reports', `${attempt}-greptile-observe.json`);
+const commentKey = (id, body, at) => digest([id, body, at]);
+function observations(evidenceRoot, repo, number) {
+  const file = path.join(evidenceRoot, `greptile-observations-${prKey(repo, number)}.json`);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  need(!stat || stat.isFile(), 'invalid Greptile observation file');
+  if (!stat) return { file, seen: {} };
+  const seen = readJson(file);
+  need(seen && typeof seen === 'object' && !Array.isArray(seen) &&
+    Object.values(seen).every(heads => Array.isArray(heads) && heads.length > 0 && heads.every(sha => SHA.test(sha))),
+    'invalid Greptile observation file');
+  return { file, seen };
+}
+
+export function observeGreptileComments(pins, binding, number, head, json) {
+  const repo = pins.shipRepo;
+  return publicationLock(repo, number, () => withDecisionLock(binding, () => {
+    const evidenceRoot = validateEvidenceGrants(pins.evidenceRoot, [pins.worktree, pins.root, ...(pins.workerWritableRoots ?? [])]);
+    const comments = readPrIssueComments(repo, number, json);
+    const pr = json('api', `repos/${repo}/pulls/${number}`);
+    need(pr.state === 'open' && pr.head?.sha === head && pr.head.ref === pins.branch &&
+      pr.head.repo?.full_name?.toLowerCase() === repo.toLowerCase() && SHA.test(head), 'PR moved during Greptile observation');
+    const { file, seen } = observations(evidenceRoot, repo, number);
+    for (const comment of comments) {
+      if (!greptileAuthor(comment.user) || !comment.node_id || !comment.body?.trim()) continue;
+      const key = commentKey(comment.node_id, comment.body, comment.updated_at ?? comment.created_at);
+      const heads = seen[key] ??= [];
+      if (!heads.includes(head)) heads.push(head);
+    }
+    atomicJson(file, seen);
+  }));
+}
+
+export function bindGreptileComments(request, repo, number, snapshot) {
+  const comments = (snapshot.botComments ?? []).filter(c => !c.head && greptileAuthor(c.user));
+  if (!comments.length) return true;
+  return withDecisionLock(request.pins, () => {
+    const evidenceRoot = validateEvidenceGrants(request.evidenceRoot, [request.worktree, request.root, ...(request.workerWritableRoots ?? [])]);
+    const { seen } = observations(evidenceRoot, repo, number);
+    const resolved = [];
+    for (const comment of comments) {
+      const heads = seen[commentKey(comment.id, comment.body, comment.updatedAt ?? comment.createdAt)];
+      if (!heads?.includes(snapshot.head)) {
+        const signal = observationRequest(request.root, path.basename(path.dirname(request.pins.file)));
+        if (!fs.lstatSync(signal, { throwIfNoEntry: false })?.isFile()) atomicJson(signal, {});
+        return false;
+      }
+      resolved.push([comment, heads]);
+    }
+    for (const [comment, heads] of resolved) {
+      comment.head = heads[0];
+      comment.observedHeads = [...heads];
+    }
+    return true;
+  });
+}
+
+// Read-only binding for host callers (reply publication, deploy): applies already-recorded
+// collector observations without creating signal files or blocking when none exist yet.
+export function applyGreptileObservations(pins, binding, repo, number, snapshot) {
+  const comments = (snapshot?.botComments ?? []).filter(c => !c.head && greptileAuthor(c.user));
+  if (!comments.length || !pins?.evidenceRoot || !binding?.file) return;
+  withDecisionLock(binding, () => {
+    const evidenceRoot = validateEvidenceGrants(pins.evidenceRoot, [pins.worktree, pins.root, ...(pins.workerWritableRoots ?? [])]);
+    const { seen } = observations(evidenceRoot, repo, number);
+    for (const comment of comments) {
+      const heads = seen[commentKey(comment.id, comment.body, comment.updatedAt ?? comment.createdAt)];
+      if (heads?.length) {
+        comment.head = heads[0];
+        comment.observedHeads = [...heads];
+      }
+    }
+  });
+}
 
 // The worker signals readiness only. The collector reconstructs the binding and
 // the entire command from the admitted round, decision evidence and live PR.
@@ -325,7 +417,7 @@ function firstAnswer(call, snapshot, now) {
       consider(review.submitted_at);
   }
   for (const comment of snapshot.inlineComments ?? []) {
-    if (greptileAuthor(comment.user) && comment.commit_id === call.head && comment.body?.trim() && !DISABLED.test(comment.body))
+    if (greptileAuthor(comment.user) && [comment.commit_id, comment.original_commit_id].includes(call.head) && comment.body?.trim() && !DISABLED.test(comment.body))
       consider(comment.created_at);
   }
   return first;

@@ -3150,3 +3150,40 @@ test('MONO-780: release #514 skips, manifest skill, reference and #513 code coun
     }
   }
 });
+
+test('MONO-792: a commit made before a PR comment and pushed later is a later Ship observation', async t => {
+  const { collectOnce } = await import('./orchestrator/collector.mjs');
+  const { collectRemarks } = await import('./ship-pr.mjs');
+  const { bindGreptileComments } = await import('./greptile-ship.mjs');
+  const { verifiesGreptileFix } = await import('./late-pr-remarks.mjs');
+  const { prRemarkFindings } = await import('./code-review.mjs');
+  const { request, io, root, issue, attempt, repo, number, head, pr, comments } = decisionFixture(t);
+  const options = { root, issue, attempt }, next = 'e'.repeat(40);
+  const user = { login: 'greptile-apps[bot]' }, createdAt = '2026-12-12T10:00:00Z';
+  const comment = { id: 'IC', user, body: 'P1 lost records', createdAt, updatedAt: createdAt };
+  comments.push({ node_id: comment.id, user, body: comment.body, created_at: createdAt, updated_at: createdAt });
+  const read = async sha => {
+    const snapshot = { head: sha, headStartedAt: '2026-12-11T00:00:00Z', botComments: [{ ...comment }] };
+    pr.head.sha = sha;
+    const json = (...args) => args[0] === 'pr' ? [{ number, headRefOid: sha }] : io.json(...args);
+    const bind = () => bindGreptileComments({ ...request, head: sha }, repo, number, snapshot);
+    assert.equal(bind(), false);
+    await collectOnce(options, { json });
+    assert.equal(bind(), true);
+    const [remark] = collectRemarks({ snapshot });
+    return { remark, heads: snapshot.botComments[0].observedHeads };
+  };
+  const first = await read(head);
+  assert.equal(first.remark.head, head);
+  const later = await read(next);
+  assert.equal(later.remark.head, head);
+  assert.deepEqual(later.heads, [head, next]);
+  const input = { id: comment.id, source: 'bot', file: '(pr)', line: 1, title: 'P1 lost records', body: comment.body, urgent: true, head };
+  const [finding] = prRemarkFindings([input]);
+  const receiptFor = sha => ({ head: sha, recordedAt: '2026-12-12T11:00:00Z', prRemarks: [input], review: {
+    outcome: 'clean', spent: true, round: 1, record: { rounds: [{ number: 1, head: sha, findingKeys: [finding.key] }],
+      findings: [{ ...finding, lastCheckedHead: sha, status: 'closed', unchecked: false }] } } });
+  const remarkObj = { id: comment.id, source: 'bot', comment: { body: comment.body }, at: Date.parse(createdAt), head, observedHeads: later.heads };
+  assert.equal(verifiesGreptileFix(receiptFor(head), remarkObj, head), false, 'first observed head cannot verify its own fix');
+  assert.equal(verifiesGreptileFix(receiptFor(next), remarkObj, next), true, 'later observed head verifies fix even when commit date predated comment');
+});

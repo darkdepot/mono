@@ -2088,3 +2088,20 @@ test('MONO-736: binaryObjects trims to remaining prompt headroom so large single
  });
  assert.equal(remarkRes.verdicts[0].verdict, 'confirmed');
 });
+
+test('MONO-792: the checker receives the entire urgent bot message in ordinary and late review', async t => {
+  const { collectRemarks, requestRemark } = await import('./ship-pr.mjs');
+  const f = fixture(t), body = 'P1 ' + 'x'.repeat(5000) + ' data loss here';
+  const comment = { node_id: 'B', user: { type: 'Bot', login: 'greptile-apps[bot]' }, body, created_at: new Date(1000).toISOString() };
+  const snapshot = { head: f.request.base, botComments: [{ ...comment, id: 'B' }] };
+  for (const late of [null, { publications: [{ head: snapshot.head, at: 0 }], journal: [] }]) {
+    const remarks = collectRemarks({ snapshot, issueComments: [comment], late }).map(requestRemark);
+    const runner = responder({ verdicts: [verdict({ outcome: 'rejected', closed: true })] });
+    const result = await runReviewRound({ ...f.request, remarks }, runner);
+    const checker = runner.calls.find(call => call.role === 'code-review-checker');
+    assert.ok(checker?.prompt.includes(body), result.reason ?? 'urgent evidence was clipped');
+    assert.equal(result.findings[0].evidence, body);
+    for (const change of [{ urgent: false }, { source: 'owner' }])
+      assert.throws(() => prRemarkFindings([{ ...remarks[0], ...change }]), /invalid PR remark text/);
+  }
+});
