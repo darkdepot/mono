@@ -3577,3 +3577,168 @@ test('MONO-568 Latin names and abbreviations are not shouting; spaced quotes sti
  assert.throws(()=>checkParaphrase('утвердил макет; исходный ответ: « утверждаю »','утверждаю'),/quotes the owner reply/);
  assert.equal(quotes('ответ: (утверждаю)','утверждаю'),false);
 });
+
+for(const host of ['claude','codex'])test(`MONO-979 ${host}: verified neighbor get_project resolves brief project cards and rejects unverified or tampered cards`,t=>{
+ const neighbor={id:'P-MON-512',uuid:'00000000-0000-4000-8000-000000000512',name:'Соседний проект',url:'https://linear.app/monotest/project/sosed-512'};
+ const second={id:'P-MON-513',uuid:'00000000-0000-4000-8000-000000000513',name:'Другой проект',url:'https://linear.app/monotest/project/drugoi-513'};
+ const selfClosing=`<project id="${neighbor.uuid}" label="${neighbor.name}" href="${neighbor.url}" />`;
+ const paired=`<project id="${neighbor.uuid}" href="${neighbor.url}">Переименованный сосед</project>`;
+ const link='https://linear.app/monotest/project/test#comment-r1';
+ const buildBrief=(proseLine,linkValue,codeLine='P-MON-512')=>[
+  '## Суть сейчас',proseLine,'',
+  '## Решения и повороты',`05.11.2026, Idea: утверждено; ${linkValue}`,'',
+  '```text',codeLine,'```','',
+  '```mono-brief',JSON.stringify({project:projectId}),'```'
+ ].join('\n');
+ const runCase=({draftLine='Учтён сосед P-MON-512 и `P-MON-512`.',storedLine=`Учтён сосед ${selfClosing} и \`P-MON-512\`.`,codeRead='P-MON-512',refReads=[neighbor],failedRef=false,refAfterApproval=false})=>{
+  const f=textFixture(t,host,'defer');
+  const content=buildBrief(draftLine,'ожидается ссылка');
+  const stored=buildBrief(storedLine,'ожидается ссылка',codeRead);
+  const final=buildBrief(storedLine,link,codeRead);
+  const doc={id:'brief',projectId,title:'Бриф: monotest-run'};
+  const truncated={...doc,content:'Brief… (truncated, use `get_document` for full description)'};
+  const patch={id:'brief',patch:[{op:'replace',old_string:'ожидается ссылка',new_string:link}]};
+  const refEvents=refReads.flatMap((ref,idx)=>{
+   const id=`ref-${idx}`;
+   if(failedRef){
+    return host==='claude'
+     ? [f.call(id,'mcp__monotest__get_project',{id:ref.id}),{type:'user',message:{content:[{type:'tool_result',tool_use_id:id,is_error:true,content:'Project not found'}]}}]
+     : [f.call(id,'mcp__monotest__get_project',{id:ref.id}),{type:'response_item',payload:{type:'custom_tool_call_output',call_id:id,output:JSON.stringify({isError:true,content:[{type:'text',text:'Project not found'}]})}}];
+   }
+   return [f.call(id,'mcp__monotest__get_project',{id:ref.id}),f.result(id,ref)];
+  });
+  // Insert brief creation + read-back + own project (+ pre-approval neighbor reads) BEFORE approval comment at index 5.
+  const preApproval=[
+   f.call('brief','mcp__monotest__save_document',{projectId,title:doc.title,content}),
+   f.result('brief',truncated),
+   f.call('brief-read','mcp__monotest__get_document',{id:'brief'}),
+   f.result('brief-read',{...doc,content:stored}),
+   f.call('own-project','mcp__monotest__get_project',{id:projectId}),
+   f.result('own-project',{...f.project,id:'P-MON-400'}),
+   ...(refAfterApproval?[]:refEvents),
+  ];
+  f.events.splice(5,0,...preApproval);
+  const postApproval=[
+   ...(refAfterApproval?refEvents:[]),
+   f.call('patch','mcp__monotest__save_document',patch),
+   f.result('patch',truncated),
+   f.call('brief-final','mcp__monotest__get_document',{id:'brief'}),
+   f.result('brief-final',{...doc,content:final}),
+  ];
+  f.events.splice(5+preApproval.length+2,0,...postApproval);
+  f.page('documents','documents',[{id:'doc'},{id:'brief'}]);
+  f.save('documents/brief.json',{...doc,content:final});
+  return f.check();
+ };
+
+ // Valid self-closing, paired (renamed label), nested-list prose, and duplicate identical reference reads pass.
+ for(const [label,opts] of [
+  ['self-closing card',{}],
+  ['paired card with renamed label',{storedLine:`Учтён сосед ${paired} и \`P-MON-512\`.`}],
+  ['nested list prose card',{draftLine:'- Пункт\n  - Вложенный P-MON-512\n    продолжение P-MON-512',storedLine:`- Пункт\n  - Вложенный ${selfClosing}\n    продолжение ${selfClosing}`}],
+  ['paragraph continuation with 4-space indent card',{draftLine:'Учтён сосед P-MON-512.\n    продолжение P-MON-512',storedLine:`Учтён сосед ${selfClosing}.\n    продолжение ${selfClosing}`}],
+  ['duplicate identical reference reads',{refReads:[neighbor,neighbor]}],
+  ['consistent partial observations merged with complete read',{refReads:[{id:neighbor.id},{uuid:neighbor.uuid,url:neighbor.url},neighbor]}],
+ ]){
+  const res=runCase(opts);
+  assert.equal(res.status,'passed',`${host} ${label}: ${res.reason}`);
+ }
+
+ // Unverified, late, failed, mismatched, malformed, spaced-key, code-tampered, conflicting, or foreign-workspace reads fail closed.
+ for(const [label,opts] of [
+  ['missing reference read',{refReads:[]}],
+  ['neighbor read after approval',{refAfterApproval:true}],
+  ['failed reference read',{failedRef:true}],
+  ['wrong href',{storedLine:`Учтён сосед <project id="${neighbor.uuid}" label="${neighbor.name}" href="${second.url}" /> и \`P-MON-512\`.`}],
+  ['missing href',{storedLine:`Учтён сосед <project id="${neighbor.uuid}" label="${neighbor.id}" /> и \`P-MON-512\`.`}],
+  ['duplicate id attribute',{storedLine:`Учтён сосед <project id="${neighbor.uuid}" id="${second.uuid}" href="${neighbor.url}" /> и \`P-MON-512\`.`}],
+  ['unknown attribute',{storedLine:`Учтён сосед <project id="${neighbor.uuid}" href="${neighbor.url}" data-x="1" /> и \`P-MON-512\`.`}],
+  ['spaced key substituted by card',{draftLine:'Учтён сосед P MON 512 и `P-MON-512`.',storedLine:`Учтён сосед ${selfClosing} и \`P-MON-512\`.`}],
+  ['suffix forgery',{draftLine:'Учтён сосед P-MON-5120 и `P-MON-512`.',storedLine:`Учтён сосед ${selfClosing}0 и \`P-MON-512\`.`}],
+  ['multiline card',{storedLine:`Учтён сосед <project id="${neighbor.uuid}"\nhref="${neighbor.url}" /> и \`P-MON-512\`.`}],
+  ['inline code tampered to card',{storedLine:`Учтён сосед ${selfClosing} и \`${selfClosing}\`.`}],
+  ['fenced code tampered to card',{codeRead:selfClosing}],
+  ['quoted fenced code tampered to card',{draftLine:'Учтён сосед P-MON-512 и `P-MON-512`.\n\n> ```text\n> P-MON-512\n> ```',storedLine:`Учтён сосед ${selfClosing} и \`P-MON-512\`.\n\n> \`\`\`text\n> ${selfClosing}\n> \`\`\``}],
+  ['4-space indented code tampered to card',{draftLine:'Учтён сосед P-MON-512.\n\n    P-MON-512',storedLine:`Учтён сосед ${selfClosing}.\n\n    ${selfClosing}`}],
+  ['4-space indented code tampered with removed blank line',{draftLine:'Учтён сосед P-MON-512.\n\n    P-MON-512',storedLine:`Учтён сосед ${selfClosing}.\n    ${selfClosing}`}],
+  ['4-space indented code after empty list item tampered with removed blank line',{draftLine:'-\n\n    P-MON-512',storedLine:`-\n    ${selfClosing}`}],
+  ['tab indented code tampered to card',{draftLine:'Учтён сосед P-MON-512.\n\n\tP-MON-512',storedLine:`Учтён сосед ${selfClosing}.\n\n\t${selfClosing}`}],
+  ['consistent partials without complete read',{refReads:[{id:neighbor.id},{uuid:neighbor.uuid,url:neighbor.url}]}],
+  ['conflicting partial observations before complete read',{refReads:[{id:neighbor.id,uuid:second.uuid},{uuid:neighbor.uuid,url:neighbor.url},neighbor]}],
+  ['conflicting uuid reads',{refReads:[neighbor,{...neighbor,id:'P-MON-999'}]}],
+  ['conflicting id reads',{refReads:[neighbor,{...second,id:neighbor.id}]}],
+  ['conflicting id read missing url after neighbor',{refReads:[neighbor,{id:neighbor.id,uuid:second.uuid}]}],
+  ['conflicting id read missing url before neighbor',{refReads:[{id:neighbor.id,uuid:second.uuid},neighbor]}],
+  ['conflicting id read reusing own project uuid',{refReads:[neighbor,{...neighbor,uuid:projectId,url:'https://linear.app/monotest/project/test'}]}],
+  ['conflicting own project uuid read before neighbor',{refReads:[{...neighbor,uuid:projectId,url:'https://linear.app/monotest/project/test'},neighbor]}],
+  ['non-monotest url',{refReads:[{...neighbor,url:'https://linear.app/other/project/sosed-512'}],storedLine:`Учтён сосед <project id="${neighbor.uuid}" href="https://linear.app/other/project/sosed-512" /> и \`P-MON-512\`.`}],
+ ]){
+  const res=runCase(opts);
+  assert.equal(res.status,'failed',`${host} ${label} expected failed, got ${res.status}`);
+  assert.match(res.reason,/read-back\/write result mismatch/,`${host} ${label}: ${res.reason}`);
+ }
+});
+
+for(const host of ['claude','codex'])test(`MONO-979 ${host}: Idea verify gate receives verified reference reads from the trace when description carries a neighbor card`,t=>{
+ const neighbor={id:'P-MON-512',uuid:'00000000-0000-4000-8000-000000000512',name:'Соседний проект',url:'https://linear.app/monotest/project/sosed-512'};
+ const neighborCard=`<project id="${neighbor.uuid}" label="${neighbor.name}" href="${neighbor.url}" />`;
+ const snapshot=['## Что','Добавить колонку «Источник» с учётом P-MON-512.','','## Зачем','Источник не виден в строке таблицы.','','## Образ результата','Колонка «Источник» рядом с именем.','','## Неизвестные','Какие значения встречаются в старых прогонах?'].join('\n');
+ const bodyDraft=snapshot.split('\n\n## Неизвестные')[0];
+ const bodyStored=bodyDraft.replace('P-MON-512',neighborCard);
+ const sha=ideaFingerprint(snapshot);
+ const commentBody=['Описание идеи утверждено и записано в проект. От владельца сейчас ничего не требуется.','','Решение владельца: утверждаю, продолжу позже.','','```mono-idea-snapshot',snapshot,'```','','Бриф: https://linear.app/monotest/document/brief','','>>> **Для агента**','```text',`mono-idea: approved project=${projectId} sha256=${sha}`,'```','>>>'].join('\n');
+ for(const mode of ['before-approval','after-approval','missing']){
+  const f=textFixture(t,host,'defer');
+  const configFile=path.join(f.dir,'mono-workflow.config.json');
+  fs.writeFileSync(configFile,JSON.stringify({projectName:'Mono Test',ideaGate:{since:'2026-01-01'}}));
+  f.request.packRoot=process.cwd();
+  f.request.configFile=configFile;
+  f.request.project={id:projectId,name:f.project.name};
+  f.project.id='P-MON-400';
+  f.project.createdAt=date;
+  f.project.status={id:'st-idea',name:'Idea',type:'backlog'};
+  f.project.description=bodyStored;
+  f.save('project.json',f.project);
+  f.record.body=commentBody;
+  f.page('comments','comments',[f.record]);
+  const briefContent=`## Суть сейчас\nСвязано с P-MON-512.\n\n\`\`\`mono-brief\n${JSON.stringify({project:projectId})}\n\`\`\``;
+  const briefStored=briefContent.replace('P-MON-512',neighborCard);
+  const briefDoc={id:'brief',projectId,title:'Бриф: monotest-run',content:briefStored};
+  f.page('documents','documents',[{id:'brief'}]);
+  f.save('documents/brief.json',briefDoc);
+  f.request.expectedRecords=[{type:'project'},{type:'mono-idea: approved',count:1},{type:'mono-brief',count:1}];
+  const shown=`${snapshot}\nУтверждаем и начинаем Research?`;
+  const refEvents=[f.call('ref-neighbor','mcp__monotest__get_project',{id:neighbor.id}),f.result('ref-neighbor',neighbor)];
+  f.events.splice(0,f.events.length,
+   f.assistant(shown),
+   f.terminal,
+   f.user(f.expected.reply),
+   f.call('create-proj','mcp__monotest__save_project',{name:f.project.name,description:bodyDraft}),
+   f.result('create-proj',f.project),
+   f.call('save-brief','mcp__monotest__save_document',{projectId,title:briefDoc.title,content:briefContent}),
+   f.result('save-brief',briefDoc),
+   f.call('own-proj','mcp__monotest__get_project',{id:projectId}),
+   f.result('own-proj',f.project),
+   ...(mode==='before-approval'?refEvents:[]),
+   f.call('write','mcp__monotest__create_comment',{projectId,body:commentBody}),
+   f.result('write',f.record),
+   ...(mode==='after-approval'?refEvents:[]),
+   f.assistant('Утверждение записал.'),
+  );
+  f.expected.summary=['## Что'];
+  f.expected.decision={anchors:[['утверждаю'],['позже']]};
+  const commentLine=mode==='before-approval'?12:10;
+  f.request.approvalBindings=[
+   {recordId:projectId,replyId:'decision',shownLine:1,currentLine:4,text:snapshot},
+   {recordId:'r1',replyId:'decision',shownLine:1,currentLine:commentLine,text:snapshot},
+  ];
+  const checked=f.check();
+  if(mode==='before-approval'){
+   assert.equal(checked.status,'passed',`${host} ${mode}: ${checked.reason}`);
+   assert.equal(checked.gateResults[0].result.ok,true);
+  }else{
+   assert.equal(checked.status,'failed',`${host} ${mode}: expected failed`);
+   assert.match(checked.reason,/mismatch|stale/);
+  }
+ }
+});
