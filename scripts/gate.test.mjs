@@ -2363,7 +2363,12 @@ test('MONO-866: unpinned on-demand, own silence, and botChecks silence persist a
         }
         return comment;
       }
-      if (args.includes('--slurp')) return [comments];
+      if (args.includes('--slurp')) {
+        const endpoint = args.at(-1);
+        if (endpoint.includes('/check-runs')) return [{ total_count: 0, check_runs: [] }];
+        if (endpoint.endsWith('/statuses') || endpoint.endsWith('/reviews') || endpoint.includes('/pulls/')) return [[]];
+        return [comments];
+      }
       if (args.includes('user')) return { login: viewer, id: 42 };
       return { state: 'open', draft: current.isDraft, user: { login: viewer }, head: { sha: current.head } };
     };

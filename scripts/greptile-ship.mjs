@@ -171,6 +171,21 @@ function api(repo, number, head, { json = ghJson, beforeWrite } = {}) {
   return {
     pr, viewer,
     publications: (prAuthor, login = viewer().login, managed, accepted) => greptilePublications(readPrIssueComments(repo, number, json), login, prAuthor, managed, accepted),
+    activity: () => {
+      const checkPages = json('api', '--paginate', '--slurp', `repos/${repo}/commits/${head}/check-runs?filter=all`);
+      need(Array.isArray(checkPages) && checkPages.every(page => Array.isArray(page?.check_runs)), 'invalid GitHub check-runs response');
+      const statusPages = json('api', '--paginate', '--slurp', `repos/${repo}/commits/${head}/statuses`);
+      need(Array.isArray(statusPages) && statusPages.every(Array.isArray), 'invalid GitHub statuses response');
+      const reviewPages = json('api', '--paginate', '--slurp', `repos/${repo}/pulls/${number}/reviews`);
+      need(Array.isArray(reviewPages) && reviewPages.every(Array.isArray), 'invalid GitHub reviews response');
+      const inlinePages = json('api', '--paginate', '--slurp', `repos/${repo}/pulls/${number}/comments`);
+      need(Array.isArray(inlinePages) && inlinePages.every(Array.isArray), 'invalid GitHub inline comments response');
+      const checks = [
+        ...checkPages.flatMap(page => page.check_runs).map(run => ({ ...run, head: run.head_sha })),
+        ...statusPages.flat().map(status => ({ ...status, __typename: 'StatusContext', head })),
+      ];
+      return { head, checks, reviews: reviewPages.flat(), inlineComments: inlinePages.flat() };
+    },
     post: body => json('api', '--method', 'POST', `repos/${repo}/issues/${number}/comments`, '-f', `body=${body}`),
   };
 }
@@ -441,10 +456,10 @@ export function greptileCallReason({ snapshot, policy, decision, publications, s
 export function greptileActivity(snapshot) {
   return snapshot.checks.some(check => check.head === snapshot.head && checkName(check) === GREPTILE_CHECK) ||
     (snapshot.reviews ?? []).some(review => greptileAuthor(review.user) && review.commit_id === snapshot.head && review.state !== 'PENDING') ||
-    (snapshot.inlineComments ?? []).some(comment => greptileAuthor(comment.user) && comment.commit_id === snapshot.head);
+    (snapshot.inlineComments ?? []).some(comment => greptileAuthor(comment.user) && [comment.commit_id, comment.original_commit_id].includes(snapshot.head));
 }
 
-export async function publishGreptileCall({ repo, number, head, reason, oncePerPr = false, preflight = null, history: historySource = preflight, beforePost, onRefused }, io) {
+export async function publishGreptileCall({ repo, number, head, reason, oncePerPr = false, checkActivity = false, preflight = null, history: historySource = preflight, beforePost, onRefused }, io) {
   const github = api(repo, number, head, io);
   const binding = historySource && greptileDecisionBinding(historySource, repo, number);
   const scope = binding && digest(binding);
@@ -458,6 +473,7 @@ export async function publishGreptileCall({ repo, number, head, reason, oncePerP
       reconcile(history, publications);
       const existing = publications.calls.find(call => oncePerPr || call.head === head);
       if (existing) return { posted: false, at: existing.at };
+      if (checkActivity && greptileActivity(github.activity())) return { posted: false, active: true };
       need(github.pr().draft === false, 'Greptile call requires leaving draft first');
       const post = message => {
         const body = callBody(head, message, scope);

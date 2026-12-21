@@ -71,7 +71,7 @@ async function publishForCleanRound(options, { json = ghJson, verify } = {}, ope
   } };
   if (operation === 'publish') return publishGreptileCall({ repo, number, head, preflight: request }, io);
   if (operation === 'publish-silence')
-    return publishGreptileCall({ repo, number, head, reason: 'Greptile пока не начал ревью', oncePerPr: true, history: request }, io);
+    return publishGreptileCall({ repo, number, head, reason: 'Greptile пока не начал ревью', oncePerPr: true, checkActivity: true, history: request }, io);
   const releaseOnly = automatic && releaseTextOnly(entry.worktree, readJson(proof.receipt.path).receipt.base, head);
   return publishGreptileDecision({ root, repo, number, head, ...decision, evidenceRoot: pins.evidenceRoot,
     excluded: [pins.worktree, ...(pins.workerWritableRoots ?? [])],
@@ -701,7 +701,7 @@ export async function collectOnce(options, io = {}) {
       if (fs.lstatSync(signal, { throwIfNoEntry: false })?.isFile()) {
         const result = await publishForCleanRound({ root, issue, attempt, repo, number, head }, io, 'publish-silence');
         fs.unlinkSync(signal);
-        log(options, `Greptile #${number} ${head}: ${result.posted ? 'published' : 'already called'}`);
+        log(options, `Greptile #${number} ${head}: ${result.posted ? 'published' : result.active ? 'already active' : 'already called'}`);
       }
       decided.set(options, { file: null, signal, latest, until: Date.now() + 30_000 });
       return;

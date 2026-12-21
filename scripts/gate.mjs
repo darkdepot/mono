@@ -2065,10 +2065,10 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
           previous = { ...previous, greptilePublishingHead: null, pendingReason: null };
           atomicJson(request.stateFile, previous);
         };
-        const callArgs = { ...scope, head, reason, oncePerPr: !decisionMode, beforePost, onRefused,
+        const callArgs = { ...scope, head, reason, oncePerPr: !decisionMode, checkActivity: !decisionMode, beforePost, onRefused,
           ...(decisionMode ? { preflight: request.preflight } : { history: request.preflight }) };
         const call = delegateCall ? requestGreptileCall({ ...callArgs, preflight: request.preflight }) : await publishGreptileCall(callArgs);
-        if (call) {
+        if (call && !call.active) {
           previous = { ...previous, greptilePublishingHead: null, pendingReason: 'bot Greptile call awaiting read-back',
             ...(decisionMode ? { greptileWait: { deadline: call.at + GREPTILE_WINDOW_MS, outcome: null } } : {}) };
           atomicJson(request.stateFile, previous);

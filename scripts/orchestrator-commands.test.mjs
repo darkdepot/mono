@@ -3309,13 +3309,45 @@ test('MONO-866: pinned own and botChecks silence calls delegate through collecto
     atomicJson(path.join(evidenceRoot, 'history/clean.json'), { receipt: { head, base } });
     recordResult(root, issue, attempt, admitRound(root, issue, attempt, req),
       { status: 'done', gate: 'gate preflight: pass: reviewed', receipt: path.join(evidenceRoot, 'history/clean.json') });
-    const ioMode = { ...io, verify: () => ({ receipt: { path: path.join(evidenceRoot, 'history/clean.json') } }) };
+    let checkRuns = [], reviews = [], failGitHubOnce = false;
+    const ioMode = {
+      json: (...args) => {
+        if (failGitHubOnce) {
+          failGitHubOnce = false;
+          throw new Error('temporary GitHub read outage');
+        }
+        const endpoint = args.at(-1);
+        if (args.includes('--slurp') && endpoint.includes('/check-runs')) return [{ total_count: checkRuns.length, check_runs: checkRuns }];
+        if (args.includes('--slurp') && endpoint.endsWith('/statuses')) return [[]];
+        if (args.includes('--slurp') && endpoint.endsWith('/reviews')) return [reviews];
+        if (args.includes('--slurp') && endpoint.endsWith(`/pulls/${number}/comments`)) return [[]];
+        return io.json(...args);
+      },
+      verify: () => ({ receipt: { path: path.join(evidenceRoot, 'history/clean.json') } }),
+    };
 
     // Without a signal, collector does not post anything in own/botChecks mode.
     await collectOnce({ root, issue, attempt }, ioMode);
     assert.equal(comments.length, 0, `${mode.name}: no automatic comment without signal`);
 
-    // Worker signals silence call -> collector publishes once and writes history.
+    // If GitHub temporarily fails and Greptile reviews before the collector retries, collector must NOT post.
+    requestGreptileCall({ preflight: req, repo, number });
+    failGitHubOnce = true;
+    await collectOnce({ root, issue, attempt }, ioMode);
+    assert.equal(comments.length, 0, `${mode.name}: transient outage posts nothing`);
+    reviews = [{ user: { login: 'greptile-apps[bot]' }, commit_id: head, state: 'COMMENTED', submitted_at: new Date().toISOString() }];
+    await collectOnce({ root, issue, attempt }, ioMode);
+    assert.equal(comments.length, 0, `${mode.name}: collector skips silence call when Greptile already reviewed`);
+    assert.equal((await readAcceptedCalls(req, repo, number)).length, 0);
+    // Also verify a Greptile check run on head suppresses posting.
+    reviews = [];
+    checkRuns = [{ name: 'Greptile Review', head_sha: head, status: 'IN_PROGRESS', conclusion: null }];
+    requestGreptileCall({ preflight: req, repo, number });
+    await collectOnce({ root, issue, attempt }, ioMode);
+    assert.equal(comments.length, 0, `${mode.name}: collector skips silence call when Greptile check run exists`);
+
+    // With no Greptile activity on head, collector publishes once and writes history.
+    checkRuns = [];
     requestGreptileCall({ preflight: req, repo, number });
     await collectOnce({ root, issue, attempt }, ioMode);
     assert.equal(comments.length, 1, `${mode.name}: collector publishes silence call`);
