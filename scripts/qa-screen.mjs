@@ -82,6 +82,7 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
   assertComposition(actual, 'build composition');
   const differences = [];
   const observedAsValue = new Set();
+  const unconfirmedObjectTokens = new Set();
   function compare(point, want, got) {
     if (isDeepStrictEqual(want, got)) return;
     if (object(want) && object(got)) {
@@ -91,20 +92,31 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
     }
     differences.push({ point, description: `Ожидалось ${shown(want)}. Получено ${shown(got)}.`, kind: 'visible' });
   }
-  function tokenFields(want, got, point, layout, shared = false) {
+  function tokenFields(want, got, point, layout, shared = false, exact = false) {
     if (shared && (!object(want) || !object(got))) return;
-    if (paper && layout && want === undefined) return;
+    if (paper && layout && !exact && want === undefined) return;
     if (!object(want) || !object(got)) {
       compare(point, want, got);
       return;
     }
-    const keys = paper && layout ? Object.keys(want) : new Set([...Object.keys(want), ...Object.keys(got)]);
+    const keys = paper && layout && !exact ? Object.keys(want) : new Set([...Object.keys(want), ...Object.keys(got)]);
     for (const key of keys) {
       if (shared && !owns(got, key)) continue;
       if (layout && key.endsWith('_token') && (owns(want, key.slice(0, -6)) || owns(got, key.slice(0, -6)))) continue;
       const at = `${point}/${key}`, alias = `${key}_token`;
       if (object(want[key]) && object(got[key])) {
-        tokenFields(want[key], got[key], at, layout, shared);
+        const expectedRef = layout && owns(want, alias) ? want[alias] : undefined;
+        const actualRef = layout && owns(got, alias) ? got[alias] : undefined;
+        if (typeof expectedRef === 'string' && owns(expected.tokens, expectedRef)) {
+          if (!actualRef && isDeepStrictEqual(got[key], expected.tokens[expectedRef])) observedAsValue.add(expectedRef);
+          else unconfirmedObjectTokens.add(expectedRef);
+        }
+        if (expectedRef && actualRef && expectedRef !== actualRef) {
+          differences.push({ point: at, kind: 'visible',
+            description: `Ожидалось ${shown(expectedRef)} (${shown(want[key])}). Получено ${shown(actualRef)} (${shown(got[key])}).` });
+        } else {
+          tokenFields(want[key], got[key], at, layout, expectedRef ? false : shared, exact || Boolean(expectedRef));
+        }
         continue;
       }
       if (!layout && TEXT_PROPS.includes(key.toLowerCase())) {
@@ -153,6 +165,9 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
     const expectedLayout = node => visitLayoutFields(node.layout, expected.tokens, (ref, value) => {
       if (ref && (!object(value) || object(expected.tokens[ref])))
         (node.kind === 'group' ? groupTokens : otherTokens).add(ref);
+      if (node.kind !== 'group' && object(value) && typeof ref === 'string' &&
+          owns(expected.tokens, ref) && !isDeepStrictEqual(value, expected.tokens[ref]))
+        unconfirmedObjectTokens.add(ref);
     });
     const buildLayout = node => visitLayoutFields(node.layout, actual.tokens, (ref, value) => {
       if (!ref) buildLiterals.push(value);
@@ -181,6 +196,8 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
   } else {
     order(expected.children, actual.children, 'children');
   }
+  // A matching node cannot cover another node whose aliased object token stayed unconfirmed.
+  for (const ref of unconfirmedObjectTokens) observedAsValue.delete(ref);
   for (const [token, value] of Object.entries(expected.tokens)) {
     if (owns(actual.tokens, token) || !observedAsValue.has(token))
       compare(`tokens/${token}`, value, owns(actual.tokens, token) ? actual.tokens[token] : undefined);
