@@ -1,6 +1,29 @@
 const text=value=>typeof value==='string'&&value.trim().length>0;
 const elided=value=>typeof value==='string'&&/… \(truncated, use `get_(?:document|issue|project)` for full description\)$/.test(value);
 const PROJECT_CARD=/<project((?:[ \t]+[\w-]+="[^"<>\r\n]*")+)[ \t]*(?:\/[ \t]*>|>[^<>\r\n]*<\/project>)/y;
+const PROJECT_KEY=/^P-[A-Z0-9]+-\d+$/;
+const quotePrefix=/^ {0,3}> ?/;
+const listPrefix=/^( {0,3}(?:[*+-]|\d{1,9}[.)]))( +|\r?$)/;
+const blankLine=/^[ \t]*\r?$/;
+const thematicRule=/^ {0,3}([*_-])(?: *\1){2,} *\r?$/;
+const atxHeading=/^ {0,3}#{1,6}(?: |\r?$)/;
+
+function layoutLine(raw){
+ let extra=0;
+ return raw.replace(/\t/g,(_,offset)=>{const width=4-(offset+extra)%4;extra+=width-1;return ' '.repeat(width);});
+}
+function listStart(line,paragraph){
+ const list=line.match(listPrefix);
+ if(!list||thematicRule.test(line))return null;
+ const marker=list[1].trim(),empty=blankLine.test(line.slice(list[0].length));
+ if(paragraph&&(empty||(marker.length>1&&Number(marker.slice(0,-1))!==1)))return null;
+ const padding=!empty&&list[2].length<=4?list[2].length:1;
+ return {marker,indent:' '.repeat(list[1].length+padding),empty};
+}
+function openingFence(line){
+ const match=line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+ return match&&!(match[1][0]==='`'&&match[2].includes('`'))?match[1]:null;
+}
 
 function referenceMap(references,project){
  const map=new Map();
@@ -61,41 +84,64 @@ function replaceProjectCards(segment,project,refMap,ownOk){
 }
 
 // Only the bound project and verified reference reads can turn a rendered chip into a key.
+// Fenced, indented, and inline code stay literal.
 function projectChips(value,project,references=null){
  if(typeof value!=='string')return value;
  const ownOk=text(project?.uuid)&&text(project?.id)&&project.id!==project.uuid;
  const refMap=referenceMap(references,project);
  if(!ownOk&&!refMap.size)return value;
- const lines=value.split('\n'),parts=[];
- let fence=null,prose=[];
+ const parts=[],containers=[];
+ let fence=null,paragraph=false,prose=[];
  const flush=()=>{
   if(!prose.length)return;
   parts.push(replaceProjectCards(prose.join('\n'),project,refMap,ownOk));
   prose=[];
  };
- for(const line of lines){
-  const quoteMatch=line.match(/^((?: {0,3}> ?)*)/);
-  const quoteDepth=(quoteMatch[1].match(/>/g)??[]).length;
+ for(const raw of value.split('\n')){
+  let line=layoutLine(raw),depth=0;
+  for(const prefix of containers){
+   if(prefix===quotePrefix){
+    if(!quotePrefix.test(line))break;
+    line=line.replace(quotePrefix,'');
+   }else{
+    if(blankLine.test(line)?prefix.empty:!line.startsWith(prefix.indent))break;
+    prefix.empty=false;
+    line=line.slice(prefix.indent.length);
+   }
+   depth++;
+  }
   if(fence){
-   if(quoteDepth>=fence.quoteDepth){
-    let rest=line;
-    for(let q=0;q<fence.quoteDepth;q++)rest=rest.replace(/^ {0,3}> ?/,'');
-    const close=rest.match(/^ {0,3}(`{3,}|~{3,})[ \t]*\r?$/);
-    parts.push(line);
-    if(close&&close[1][0]===fence.mark[0]&&close[1].length>=fence.mark.length)fence=null;
+   if(depth===containers.length){
+    parts.push(raw);
+    const close=line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*\r?$/);
+    if(close&&close[1][0]===fence[0]&&close[1].length>=fence.length)fence=null;
     continue;
    }
    fence=null;
   }
-  const rest=line.slice(quoteMatch[1].length);
-  const marker=rest.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-  if(marker&&!(marker[1][0]==='`'&&marker[2].includes('`'))){
-   flush();
-   fence={mark:marker[1],quoteDepth};
-   parts.push(line);
+  let changed=depth!==containers.length;
+  const open=openingFence(line);
+  if(changed&&paragraph&&!blankLine.test(line)&&!quotePrefix.test(line)&&!listStart(line,false)&&
+    !thematicRule.test(line)&&!atxHeading.test(line)&&!open){
+   prose.push(raw);
    continue;
   }
-  prose.push(line);
+  containers.length=depth;
+  while(true){
+   const list=listStart(line,paragraph&&!changed);
+   if(list){containers.push(list);line=line.slice(list.indent.length);}
+   else if(quotePrefix.test(line)){containers.push(quotePrefix);line=line.replace(quotePrefix,'');}
+   else break;
+   changed=true;
+  }
+  if(changed)paragraph=false;
+  if(blankLine.test(line)){paragraph=false;prose.push(raw);continue;}
+  const innerOpen=openingFence(line);
+  if(innerOpen){flush();fence=innerOpen;paragraph=false;parts.push(raw);continue;}
+  if(!paragraph&&line.startsWith('    ')){flush();parts.push(raw);continue;}
+  const underline=paragraph&&/^ {0,3}(?:=+|-+) *\r?$/.test(line);
+  paragraph=!underline&&!thematicRule.test(line)&&!atxHeading.test(line);
+  prose.push(raw);
  }
  flush();
  return parts.join('\n');
@@ -112,6 +158,19 @@ const normalizedProse=(value,project,references=null)=>projectChips(value,projec
  .replace(/\[((?:[^\[\]\\\n]|\\.|\[[^\[\]\n]*\])*)\]\((<[^<>\n]*>|(?:[^\s<>()]|\([^\s<>()]*\))*)((?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?)\)/g,
   (all,label,dest,title)=>{const target=linkTarget(dest);return ` ${label} ${[label,`http://${label}`].includes(target)?'':Buffer.from(target).toString('hex')} ${title} `;});
 const wordTokens=value=>value.match(/[\p{L}\p{N}]+/gu)??[];
-const words=(value,project,references=null)=>wordTokens(normalizedProse(value,project,references));
+function words(value,project,references=null){
+ const normalized=normalizedProse(value,project,references);
+ const selfKey=text(project?.id)&&project.id!==project.uuid&&!PROJECT_KEY.test(project.id)
+  ?project.id.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'):null;
+ const keySplit=selfKey
+  ?new RegExp(`(?<![\\p{L}\\p{N}])(P-[A-Z0-9]+-\\d+|${selfKey})(?![\\p{L}\\p{N}])`,'gu')
+  :/(?<![\p{L}\p{N}])(P-[A-Z0-9]+-\d+)(?![\p{L}\p{N}])/gu;
+ const runs=normalized.split(keySplit),tokens=[];
+ for(let i=0;i<runs.length;i++){
+  if(i%2)tokens.push(runs[i]);
+  else tokens.push(...wordTokens(runs[i]));
+ }
+ return tokens;
+}
 
 export { text, elided, projectChips, normalizedProse, wordTokens, words };
