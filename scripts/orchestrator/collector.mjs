@@ -524,7 +524,20 @@ async function collection(options, entry, admission, pins, running, { useHost = 
   const previousGate = collectionStart(started)?.gate;
   if (previousGate) running.registerGate(previousGate);
   await settleHostRun(options, request, started);
+  const ensurePriorGateDead = async () => {
+    const prior = collectionStart(started);
+    if (prior && prior.requestDigest !== admission.requestDigest) throw new Error("collection retry admission mismatch");
+    if (prior?.gate) {
+      let dead;
+      try { dead = lockTreeDead(prior.gate); } catch (error) { throw new GateAlive(`previous gate telemetry unavailable; retry refused: ${error.message}`); }
+      // A gate left by a dead collector is stopped once it passes the same safety ceiling.
+      if (!dead && Date.now() - Date.parse(prior.startedAt) > (options.gateStuckMs ?? GATE_STUCK_MS)) { await stopGate(prior.gate); dead = true; }
+      if (!dead) throw new GateAlive('previous gate descendants live/unverified; retry refused');
+    }
+    return prior;
+  };
   let found = historyReceipt(request);
+  if (found) await ensurePriorGateDead();
   // MONO-481 pinned screenCheck: until the host has a result for this head the round stays in flight without a gate
   // launch (the worker keeps waiting on wait-round); mismatches go to the gate, which refuses them with a receipt.
   // While it waits, a note in the host-owned ledger makes the watcher report EVENT:screen-check to the orchestrator.
@@ -546,15 +559,7 @@ async function collection(options, entry, admission, pins, running, { useHost = 
   const changesBefore = contractChanges();
   let collectedGate = null;
   while (!found) {
-    const prior = collectionStart(started);
-    if (prior && prior.requestDigest !== admission.requestDigest) throw new Error("collection retry admission mismatch");
-    if (prior?.gate) {
-      let dead;
-      try { dead = lockTreeDead(prior.gate); } catch (error) { throw new GateAlive(`previous gate telemetry unavailable; retry refused: ${error.message}`); }
-      // A gate left by a dead collector is stopped once it passes the same safety ceiling.
-      if (!dead && Date.now() - Date.parse(prior.startedAt) > (options.gateStuckMs ?? GATE_STUCK_MS)) { await stopGate(prior.gate); dead = true; }
-      if (!dead) throw new GateAlive('previous gate descendants live/unverified; retry refused');
-    }
+    const prior = await ensurePriorGateDead();
     // Count before release so a collector crash cannot refill retries, even before gate registration.
     const launches = prior?.launches ?? (prior ? 1 : 0);
     if (launches >= retries + 1) throw new Error('collection retries exhausted without a receipt');

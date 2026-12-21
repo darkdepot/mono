@@ -2627,6 +2627,29 @@ test('retry-live-descendant: a live prior group keeps the round in flight and bl
     } finally { child.kill('SIGTERM'); await closed; }
   });
 });
+test('MONO-659: live prior gate group blocks reconciliation even after history receipt arrives, then recovers past ceiling', async () => {
+  await collectionRetryFixture('crash-once', async f => {
+    f.publish(); await f.started(1);
+    const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', detached: true });
+    const closed = new Promise(resolve => child.once('close', resolve));
+    try {
+      atomicJson(f.startFile, { ...readJson(f.startFile), gate: { pid: child.pid, procStart: 'fixture-start', processGroup: child.pid } });
+      await f.poll();
+      assert.equal(f.result(), null);
+      // Receipt appears in history while the old gate group is still alive.
+      await f.signedHistory(f.request);
+      await f.poll();
+      assert.equal(f.result(), null, 'collector must not reconcile while the prior gate group is still alive');
+      const hold = readJson(path.join(f.options.root, 'consumed/MONO-999-a1/collection-running.json'));
+      assert.deepEqual([hold.owner, hold.gate.pid], [null, child.pid]);
+      // Once past gateStuckMs, collector reclaims its own reservation (no self-deadlock), stops the stuck group, and reconciles.
+      atomicJson(f.startFile, { ...readJson(f.startFile), startedAt: '1970-01-01T00:00:00.000Z' });
+      await f.poll();
+      assert.equal(f.result()?.status, 'done', JSON.stringify(f.result()));
+      assert.equal(fs.existsSync(path.join(f.options.root, 'consumed/MONO-999-a1/collection-running.json')), false);
+    } finally { try { process.kill(-child.pid, 'SIGKILL'); } catch {} await closed; }
+  });
+});
 for (const probeError of ['EPERM', 'unavailable']) test(`retry-unverified-group: ${probeError} telemetry refuses a relaunch`, async () => {
   await collectionRetryFixture('crash-once', async f => {
     f.publish(); await f.started(1);

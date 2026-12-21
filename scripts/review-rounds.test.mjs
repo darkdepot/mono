@@ -1493,3 +1493,107 @@ test("pending task-changes.json settlement guards against tampering while accept
   f.put(f.activeFile, rawActive);
   await assert.rejects(markTaskChange(f.mark), /pending task change startup has not settled yet/);
 });
+
+test("MONO-659: beginCollection reclaims its own orphaned live-gate record instead of deadlocking while still blocking peers, live owners, and other collectionIds", async t => {
+  const { processStart } = await import("./runtime.mjs");
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-659-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const evidence = path.join(root, "evidence");
+  fs.mkdirSync(path.join(evidence, "history"), { recursive: true });
+  const pinsAFile = path.join(root, "dispatch", "MONO-659-a1", "pins.json");
+  const pinsBFile = path.join(root, "dispatch", "MONO-660-a1", "pins.json");
+  for (const file of [pinsAFile, pinsBFile]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ evidenceRoot: evidence, hostVerification: true }));
+  }
+  const head = "a".repeat(40);
+  const cid1 = `preflight-collect:${head}:1`;
+  const cid2 = `preflight-collect:${head}:2`;
+  const pinsA = { file: pinsAFile, digest: "1".repeat(64) };
+  const pinsB = { file: pinsBFile, digest: "2".repeat(64) };
+  const runFileA = path.join(root, "consumed", "MONO-659-a1", "collection-running.json");
+
+  // Spawn a detached process group where the leader exits while a descendant survives in the same pgid.
+  const readyFile = path.join(root, "descendant.pid");
+  const leader = spawn(process.execPath, ["-e", `
+    const { spawn } = require("node:child_process");
+    const fs = require("node:fs");
+    const child = spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)"], { stdio: "ignore" });
+    fs.writeFileSync(${JSON.stringify(readyFile)}, String(child.pid));
+    child.unref();
+    process.exit(0);
+  `], { detached: true, stdio: "ignore" });
+  const leaderStart = processStart(leader.pid) ?? "fixture-leader-start";
+  const pgid = leader.pid;
+  await new Promise(resolve => leader.once("exit", resolve));
+  let descendantPid = 0;
+  for (let i = 0; i < 100 && !descendantPid; i++) {
+    if (fs.existsSync(readyFile)) descendantPid = Number(fs.readFileSync(readyFile, "utf8").trim()) || 0;
+    if (!descendantPid) await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.ok(descendantPid > 0, "descendant process must start");
+  t.after(() => { try { process.kill(-pgid, "SIGKILL"); } catch {} });
+
+  // 1. Initial collection registers the gate group and ends with keepGate=true (GateAlive -> owner: null).
+  const first = beginCollection(pinsA, cid1, true);
+  first.registerGate({ pid: pgid, procStart: leaderStart, processGroup: pgid });
+  first.end(true);
+  const orphaned = JSON.parse(fs.readFileSync(runFileA, "utf8"));
+  assert.equal(orphaned.owner, null);
+  assert.equal(orphaned.gate.processGroup, pgid);
+
+  // 2. Same attempt and collectionId reclaims ownership instead of self-deadlocking, while preserving gate & hostVerification.
+  const reclaimed = beginCollection(pinsA, cid1, false);
+  const duringRecovery = JSON.parse(fs.readFileSync(runFileA, "utf8"));
+  assert.equal(duringRecovery.owner.pid, process.pid);
+  assert.equal(duringRecovery.gate.processGroup, pgid);
+  assert.equal(duringRecovery.hostVerification, true);
+
+  // 3. While owned by a live collector, even the same attempt+collectionId cannot double-enter.
+  assert.throws(() => beginCollection(pinsA, cid1, true), /waiting/);
+  // Conflicting peer on the same head stays blocked.
+  assert.throws(() => beginCollection(pinsB, cid1, true), /waiting/);
+
+  // 4. Even end(false) preserves owner:null while the gate group is still alive so peers stay protected.
+  reclaimed.end(false);
+  const stillHeld = JSON.parse(fs.readFileSync(runFileA, "utf8"));
+  assert.equal(stillHeld.owner, null);
+  assert.equal(stillHeld.gate.processGroup, pgid);
+
+  // 5. A different collectionId of the same attempt, a standalone gate call, and a conflicting peer stay blocked.
+  assert.throws(() => beginCollection(pinsA, cid2, true), /waiting/);
+  assert.throws(() => beginCollection(pinsA, cid1, true, { gate: true }), /waiting/);
+  assert.throws(() => beginCollection(pinsB, cid1, true), /waiting/);
+
+  // 5b. A malformed record with missing owner (not explicit null) fails closed; a proven-dead owner still reclaims.
+  const { owner: _omitted, ...missingOwner } = stillHeld;
+  fs.writeFileSync(runFileA, JSON.stringify(missingOwner));
+  assert.throws(() => beginCollection(pinsA, cid1, true), /waiting/);
+  const deadChild = spawn(process.execPath, ["-e", "process.exit(0)"], { detached: true, stdio: "ignore" });
+  const deadPid = deadChild.pid;
+  await new Promise(resolve => deadChild.once("exit", resolve));
+  fs.writeFileSync(runFileA, JSON.stringify({
+    ...stillHeld,
+    owner: { pid: deadPid, procStart: "dead-collector-start", processGroup: deadPid },
+  }));
+
+  // 5c. Round-1 P1 regression: registering a short-lived reconciliation gate while the prior gate group is still alive
+  // never drops the prior gate on end(false), so a conflicting peer remains blocked until the old group dies.
+  const reconcileHold = beginCollection(pinsA, cid1, true);
+  reconcileHold.registerGate({ pid: deadPid, procStart: "reconcile-gate-start", processGroup: deadPid });
+  reconcileHold.end(false);
+  const afterReconcile = JSON.parse(fs.readFileSync(runFileA, "utf8"));
+  assert.equal(afterReconcile.owner, null);
+  assert.equal(afterReconcile.gate.processGroup, pgid, "live prior gate group must survive registerGate + end(false)");
+  assert.throws(() => beginCollection(pinsB, cid1, true), /waiting/, "conflicting peer must stay blocked while prior gate group is still live");
+
+  // 6. Once the surviving descendant group stops, reclaiming and ending removes collection-running.json cleanly.
+  const finalRecovery = beginCollection(pinsA, cid1, true);
+  process.kill(-pgid, "SIGKILL");
+  for (let i = 0; i < 100; i++) {
+    try { process.kill(-pgid, 0); await new Promise(resolve => setTimeout(resolve, 20)); }
+    catch { break; }
+  }
+  finalRecovery.end(false);
+  assert.equal(fs.existsSync(runFileA), false, "collection-running.json removed once the gate group is confirmed dead");
+});
