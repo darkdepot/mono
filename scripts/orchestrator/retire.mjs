@@ -108,8 +108,17 @@ export function checkMode(options, entry) {
   }
   const run = headRun;
   if (!run?.merge || !run.closedAt || !run.outcome) refuse(missingDeployRunMessage(options, entry, report, run, context));
-  if ((context.release || run.release) && (run.targets ?? []).some(target => target.recipe?.kind === "pack") && run.outcome.outcome === "влито, ждёт выпуска") {
-    refuse(`closeout: pack release run of ${head} cannot close out with «влито, ждёт выпуска»; verified installation or rollback outcome required`);
+  if (context.release || run.release) {
+    for (const target of run.targets ?? []) {
+      if (target.recipe?.kind !== "pack") continue;
+      const row = (run.outcome.targets ?? []).find(item => item.target === target.index);
+      if (!row || !["выкатили и проверили", ROLLED_BACK].includes(row.outcome)) {
+        refuse(`closeout: pack release target ${target.index} of ${head} cannot close out with «${row?.outcome ?? "none"}»; verified installation or rollback outcome required`);
+      }
+    }
+    if (run.outcome.outcome === "влито, ждёт выпуска") {
+      refuse(`closeout: pack release run of ${head} cannot close out with «влито, ждёт выпуска»; verified installation or rollback outcome required`);
+    }
   }
   const rolledBack = [];
   for (const row of run.outcome.targets ?? []) {

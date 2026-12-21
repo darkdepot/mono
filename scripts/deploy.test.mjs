@@ -1746,6 +1746,31 @@ test('MONO-603 round-1 regressions: pins.shipRepo mismatch, foreign PR run on sa
     // Even if a release run was manually closed as «влито, ждёт выпуска», checkMode still refuses closeout.
     f.editRun(run => { run.closedAt = Date.now(); run.outcome = { outcome: 'влито, ждёт выпуска', targets: [{ target: 0, outcome: 'влито, ждёт выпуска' }] }; });
     assert.throws(() => checkMode(closeoutOpts, updatedEntry), /cannot close out with «влито, ждёт выпуска»/u);
+
+    // Multi-target legacy release run (pack + none): top-level «выкатили, не проверено» must not hide pack's «влито, ждёт выпуска».
+    f.editRun(run => {
+      run.targets = [
+        { key: 'pack0', index: 0, recipe: { kind: 'pack' }, checks: [] },
+        { key: 'none1', index: 1, recipe: { kind: 'none', paths: ['src/**'], reason: 'manual' }, checks: [] },
+      ];
+      run.outcome = {
+        outcome: 'выкатили, не проверено',
+        targets: [
+          { target: 1, outcome: 'выкатили, не проверено' },
+          { target: 0, outcome: 'влито, ждёт выпуска' },
+        ],
+      };
+    });
+    assert.throws(() => checkMode(closeoutOpts, updatedEntry), /pack release target 0 .*cannot close out with «влито, ждёт выпуска»/u);
+
+    // Once the pack target itself is verified installed, closeout passes even if a sibling none target is unverified.
+    f.editRun(run => {
+      run.outcome.targets = [
+        { target: 1, outcome: 'выкатили, не проверено' },
+        { target: 0, outcome: 'выкатили и проверили' },
+      ];
+    });
+    assert.equal(checkMode(closeoutOpts, updatedEntry).head, H);
   }
 });
 
