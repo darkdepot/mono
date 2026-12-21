@@ -4,29 +4,173 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import os from "node:os";
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { attemptState } from "./orchestrator/command-state.mjs";
-import { requireCompatiblePack, packLayout, isMain, resolvedLocation, processTable } from "./runtime.mjs";
+import { requireCompatiblePack, packLayout, isMain, resolvedLocation, processTable, withLock } from "./runtime.mjs";
 const CONTROL_STATES = new Set(["active", "draining", "idle"]);
 export const BENCH_ROOT_PREFIX = "mono-bench-";
+const WATCHER_VALUE_FLAGS = new Set(["--root", "--config", "--stall-sec", "--repeat-sec", "--interval-sec", "--idle-sec"]);
+const WATCHER_BOOL_FLAGS = new Set(["--once", "--help", "-h"]);
 
 export function isBenchRoot(dir) {
   return typeof dir === "string" && path.basename(dir).startsWith(BENCH_ROOT_PREFIX);
 }
 
-function commandReferencesPath(command, targetPath) {
-  if (typeof command !== "string" || !command || !targetPath) return false;
-  const escaped = targetPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?:^|[\\s="'])${escaped}(?:$|[\\s/"':])`).test(command);
+const darwinArgvProbe = String.raw`
+import ctypes, json, sys
+def decode(raw):
+    if len(raw) < 4:
+        return None
+    argc = int.from_bytes(raw[:4], sys.byteorder, signed=True)
+    if argc < 0 or argc > len(raw):
+        return None
+    end = raw.find(b"\0", 4)
+    if end < 0:
+        return None
+    pos = 4 + ((end + 1 - 4 + 7) // 8) * 8
+    if pos > len(raw) or any(raw[end + 1:pos]):
+        return None
+    argv = []
+    for _ in range(argc):
+        end = raw.find(b"\0", pos)
+        if end < 0:
+            return None
+        argv.append(raw[pos:end].decode("utf8", errors="replace"))
+        pos = end + 1
+    return argv
+libc = ctypes.CDLL(None, use_errno=True)
+argmax = ctypes.c_int()
+size_t = ctypes.c_size_t(ctypes.sizeof(argmax))
+if libc.sysctl((ctypes.c_int * 2)(1, 8), 2, ctypes.byref(argmax), ctypes.byref(size_t), None, 0) != 0 or argmax.value <= 4:
+    raise SystemExit(1)
+out = {}
+for pid in json.load(sys.stdin):
+    mib = (ctypes.c_int * 3)(1, 49, pid)
+    sz = ctypes.c_size_t(min(argmax.value, 1024 * 1024))
+    raw = ctypes.create_string_buffer(sz.value)
+    if libc.sysctl(mib, 3, raw, ctypes.byref(sz), None, 0) == 0:
+        argv = decode(raw.raw[:sz.value])
+        if argv is not None:
+            out[str(pid)] = argv
+print(json.dumps(out))
+`;
+
+export function readSystemArgv(rows) {
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const targetRows = rows.filter(row =>
+    Number.isSafeInteger(row?.pid) && row.pid > 0 && row.pid !== process.pid &&
+    !row.state?.startsWith("Z") && (uid === null || row.uid === undefined || row.uid === uid),
+  );
+  const result = new Map();
+  if (!targetRows.length) return result;
+  if (process.platform === "darwin") {
+    const raw = execFileSync("python3", ["-I", "-S", "-c", darwinArgvProbe], {
+      input: JSON.stringify(targetRows.map(row => row.pid)),
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const decoded = JSON.parse(raw);
+    for (const [pid, argv] of Object.entries(decoded)) {
+      if (Array.isArray(argv)) result.set(Number(pid), argv);
+    }
+    return result;
+  }
+  if (process.platform === "linux") {
+    for (const row of targetRows) {
+      try {
+        const raw = fs.readFileSync(`/proc/${row.pid}/cmdline`, "utf8");
+        const parts = raw.split("\0");
+        if (parts.length && parts.at(-1) === "") parts.pop();
+        if (parts.length) result.set(row.pid, parts);
+      } catch (error) {
+        if (error.code === "ENOENT" || error.code === "ESRCH") continue;
+        throw error;
+      }
+    }
+    return result;
+  }
+  throw new Error(`unsupported platform for process argv read: ${process.platform}`);
 }
 
-function isBenchWatcherCommand(command, targets) {
-  if (typeof command !== "string" || !/(?:^|[\s/"'])watch-workers\.mjs(?:$|[\s"'])/.test(command)) return false;
-  const match = /(?:^|\s)--root(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(command);
-  if (!match) return false;
-  const rootArg = path.resolve(match[1] ?? match[2] ?? match[3]);
-  let realRootArg = rootArg;
-  try { realRootArg = fs.realpathSync(rootArg); } catch {}
-  return targets.includes(rootArg) || targets.includes(realRootArg);
+function splitCommand(command) {
+  if (typeof command !== "string" || !command.trim()) return [];
+  const tokens = [];
+  let current = "", quote = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else current += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (current) { tokens.push(current); current = ""; }
+    } else {
+      current += ch;
+    }
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
+
+function resolveArgvMap(rows, { processes, readArgv }) {
+  if (readArgv) {
+    const loaded = readArgv(rows);
+    return loaded instanceof Map ? loaded : new Map(Object.entries(loaded).map(([k, v]) => [Number(k), v]));
+  }
+  if (processes === processTable) return readSystemArgv(rows);
+  const map = new Map();
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row?.pid) || row.pid <= 0 || row.pid === process.pid) continue;
+    if (Array.isArray(row.argv)) map.set(row.pid, row.argv);
+    else if (typeof row.command === "string" && row.command.trim()) map.set(row.pid, splitCommand(row.command));
+  }
+  return map;
+}
+
+function argReferencesPath(arg, targetPath) {
+  if (typeof arg !== "string" || !arg || !targetPath) return false;
+  const escaped = targetPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[\\s="'(,])${escaped}(?:$|[\\s/"':),])`).test(arg);
+}
+
+export function isBenchWatcherArgv(argv, targets) {
+  if (!Array.isArray(argv) || argv.length < 4) return false;
+  if (!/^node(?:\.exe)?$/i.test(path.basename(String(argv[0] ?? "")))) return false;
+  const script = String(argv[1] ?? "");
+  if (!script || script.startsWith("-") || path.basename(script) !== "watch-workers.mjs") return false;
+  let rootValue = null;
+  for (let i = 2; i < argv.length; i++) {
+    const token = String(argv[i] ?? "");
+    if (WATCHER_BOOL_FLAGS.has(token)) continue;
+    const eq = token.indexOf("=");
+    if (eq > 0 && WATCHER_VALUE_FLAGS.has(token.slice(0, eq))) {
+      const flag = token.slice(0, eq), value = token.slice(eq + 1);
+      if (!value) return false;
+      if (flag === "--root") {
+        if (rootValue !== null) return false;
+        rootValue = value;
+      }
+      continue;
+    }
+    if (WATCHER_VALUE_FLAGS.has(token)) {
+      const value = argv[++i];
+      if (typeof value !== "string" || !value) return false;
+      if (token === "--root") {
+        if (rootValue !== null) return false;
+        rootValue = value;
+      }
+      continue;
+    }
+    return false;
+  }
+  if (!rootValue) return false;
+  const resolvedRoot = path.resolve(rootValue);
+  let realRoot = resolvedRoot;
+  try { realRoot = fs.realpathSync(resolvedRoot); } catch {}
+  return targets.includes(resolvedRoot) || targets.includes(realRoot);
 }
 
 function identityLive(record, rows) {
@@ -43,8 +187,8 @@ function identityLive(record, rows) {
 }
 
 // MONO-717: benchmark roots (`mono-bench-*`) count as active only when backed by a live
-// non-watcher process, live worker/collector/gate/lock identity, or unreadable state (fail-closed).
-export function inspectBenchRoot(benchDir, { processes = processTable } = {}) {
+// non-watcher process, live worker/collector/gate/lock identity, or unreadable/corrupt state (fail-closed).
+export function inspectBenchRoot(benchDir, { processes = processTable, readArgv = null, ignoreLocks = null } = {}) {
   const stat = fs.lstatSync(benchDir, { throwIfNoEntry: false });
   if (!stat) return { active: false, reason: "absent", watchers: [] };
   if (stat.isSymbolicLink() || !stat.isDirectory()) return { active: true, reason: "non-directory", watchers: [] };
@@ -59,8 +203,26 @@ export function inspectBenchRoot(benchDir, { processes = processTable } = {}) {
   const targets = [...new Set([resolved, real])];
   const worktrees = [];
 
+  const controlFile = path.join(resolved, "control.json");
+  const controlStat = fs.lstatSync(controlFile, { throwIfNoEntry: false });
+  if (controlStat) {
+    if (controlStat.isSymbolicLink() || !controlStat.isFile()) {
+      return { active: true, reason: "invalid control.json", watchers: [] };
+    }
+    let control;
+    try { control = JSON.parse(fs.readFileSync(controlFile, "utf8")); }
+    catch { return { active: true, reason: "unreadable control.json", watchers: [] }; }
+    if (!control || typeof control !== "object" || Array.isArray(control) || !CONTROL_STATES.has(control.state)) {
+      return { active: true, reason: "invalid control.json", watchers: [] };
+    }
+  }
+
   const workersFile = path.join(resolved, "workers.json");
-  if (fs.existsSync(workersFile)) {
+  const workersStat = fs.lstatSync(workersFile, { throwIfNoEntry: false });
+  if (workersStat) {
+    if (workersStat.isSymbolicLink() || !workersStat.isFile()) {
+      return { active: true, reason: "invalid workers.json", watchers: [] };
+    }
     let workers;
     try { workers = JSON.parse(fs.readFileSync(workersFile, "utf8")); }
     catch { return { active: true, reason: "unreadable workers.json", watchers: [] }; }
@@ -81,6 +243,7 @@ export function inspectBenchRoot(benchDir, { processes = processTable } = {}) {
     if (!fs.existsSync(lockFile)) continue;
     try {
       const holder = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+      if (ignoreLocks?.has(lockFile) && holder?.pid === process.pid) continue;
       if (identityLive(holder, rows)) return { active: true, reason: `live lock ${name}`, watchers: [] };
     } catch {
       return { active: true, reason: `unreadable lock ${name}`, watchers: [] };
@@ -139,16 +302,39 @@ export function inspectBenchRoot(benchDir, { processes = processTable } = {}) {
     }
   }
 
+  let argvMap;
+  try { argvMap = resolveArgvMap(rows, { processes, readArgv }); }
+  catch (error) { return { active: true, reason: `process arguments unavailable: ${error.message}`, watchers: [] }; }
+
+  const usingRealArgv = readArgv === readSystemArgv || (!readArgv && processes === processTable);
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
   const watchers = [];
   for (const row of rows) {
     if (row.pid === process.pid) continue;
-    if (isBenchWatcherCommand(row.command, targets)) {
-      watchers.push({ pid: row.pid, procStart: row.procStart ?? null });
-      continue;
-    }
-    if (targets.some(target => commandReferencesPath(row.command, target)) ||
-        worktrees.some(wt => commandReferencesPath(row.command, wt))) {
-      return { active: true, reason: `live process ${row.pid}`, watchers: [] };
+    const argv = argvMap.get(row.pid);
+    if (Array.isArray(argv) && argv.length) {
+      if (isBenchWatcherArgv(argv, targets)) {
+        watchers.push({ pid: row.pid, procStart: row.procStart ?? null });
+        continue;
+      }
+      if (argv.some(arg =>
+        targets.some(target => argReferencesPath(arg, target)) ||
+        worktrees.some(wt => argReferencesPath(arg, wt)),
+      )) {
+        return { active: true, reason: `live process ${row.pid}`, watchers: [] };
+      }
+    } else if (uid === null || row.uid === undefined || row.uid === uid) {
+      // On real OS, a short-lived process can exit between ps and argv read; confirm if still alive.
+      if (usingRealArgv) {
+        let stillAlive = false;
+        try { process.kill(row.pid, 0); stillAlive = true; }
+        catch (error) { stillAlive = error.code === "EPERM"; }
+        if (stillAlive) return { active: true, reason: `process argv unavailable for live pid ${row.pid}`, watchers: [] };
+      }
+      if (targets.some(target => argReferencesPath(row.command, target)) ||
+          worktrees.some(wt => argReferencesPath(row.command, wt))) {
+        return { active: true, reason: `live process ${row.pid}`, watchers: [] };
+      }
     }
   }
   return { active: false, reason: null, watchers };
@@ -156,12 +342,17 @@ export function inspectBenchRoot(benchDir, { processes = processTable } = {}) {
 
 export async function cleanupAbandonedBenchRoot(benchDir, {
   processes = processTable,
+  readArgv = null,
   kill = (pid, sig) => process.kill(pid, sig),
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
   stopTimeoutMs = 5_000,
 } = {}) {
   if (!isBenchRoot(benchDir)) throw new Error(`not a mono-bench root: ${benchDir}`);
-  const initial = inspectBenchRoot(benchDir, { processes });
+  const stat = fs.lstatSync(benchDir, { throwIfNoEntry: false });
+  if (!stat) return { cleaned: false, active: false, reason: "absent", stoppedWatchers: [] };
+  if (stat.isSymbolicLink() || !stat.isDirectory()) return { cleaned: false, active: true, reason: "non-directory", stoppedWatchers: [] };
+
+  const initial = inspectBenchRoot(benchDir, { processes, readArgv });
   if (initial.active) return { cleaned: false, active: true, reason: initial.reason, stoppedWatchers: [] };
   if (initial.reason === "absent") return { cleaned: false, active: false, reason: "absent", stoppedWatchers: [] };
 
@@ -169,34 +360,76 @@ export async function cleanupAbandonedBenchRoot(benchDir, {
   let real = resolved;
   try { real = fs.realpathSync(resolved); } catch {}
   const targets = [...new Set([resolved, real])];
-  const watcherAlive = watcher => {
-    try {
-      const rows = processes().filter(row => !row.state?.startsWith("Z"));
-      return rows.some(row => row.pid === watcher.pid &&
-        (!watcher.procStart || row.procStart === watcher.procStart) &&
-        isBenchWatcherCommand(row.command, targets));
-    } catch { return true; }
-  };
-  const stoppedWatchers = [];
-  for (const watcher of initial.watchers) {
-    for (const sig of ["SIGTERM", "SIGKILL"]) {
-      if (!watcherAlive(watcher)) break;
-      try { kill(watcher.pid, sig); }
-      catch (error) { if (error.code !== "ESRCH") return { cleaned: false, active: true, reason: `cannot stop watcher ${watcher.pid}: ${error.message}`, stoppedWatchers }; }
-      const deadline = Date.now() + (sig === "SIGTERM" ? stopTimeoutMs : 2_000);
-      while (watcherAlive(watcher) && Date.now() < deadline) await sleep(50);
-    }
-    if (watcherAlive(watcher)) {
-      return { cleaned: false, active: true, reason: `bench watcher ${watcher.pid} did not stop`, stoppedWatchers };
-    }
-    stoppedWatchers.push(watcher.pid);
-  }
+  const dispatchLock = path.join(resolved, "dispatch.lock");
+  const launchLock = path.join(resolved, "launch.lock");
+  const ignoreLocks = new Set([dispatchLock, launchLock]);
 
-  // Re-verify before deleting in case a new benchmark started while stopping watchers.
-  const finalCheck = inspectBenchRoot(benchDir, { processes });
-  if (finalCheck.active) return { cleaned: false, active: true, reason: finalCheck.reason, stoppedWatchers };
-  fs.rmSync(benchDir, { recursive: true, force: true });
-  return { cleaned: true, active: false, reason: null, stoppedWatchers };
+  // Acquire the bench's own dispatch.lock and launch.lock (in canonical order) so no concurrent
+  // dispatch/launch can start between the final liveness verification and atomic removal.
+  try {
+    return await withLock(dispatchLock, () => withLock(launchLock, async () => {
+      const lockedCheck = inspectBenchRoot(resolved, { processes, readArgv, ignoreLocks });
+      if (lockedCheck.active) return { cleaned: false, active: true, reason: lockedCheck.reason, stoppedWatchers: [] };
+      if (lockedCheck.reason === "absent") return { cleaned: false, active: false, reason: "absent", stoppedWatchers: [] };
+
+      const watcherState = watcher => {
+        let rawRows;
+        try { rawRows = processes(); }
+        catch { return "unknown"; }
+        if (!Array.isArray(rawRows)) return "unknown";
+        const rows = rawRows.filter(row => !row.state?.startsWith("Z"));
+        const match = rows.find(row => row.pid === watcher.pid);
+        if (!match) return "dead";
+        if (watcher.procStart && match.procStart && match.procStart !== watcher.procStart) return "dead";
+        if (watcher.procStart && !match.procStart) return "unknown";
+        let argvMap;
+        try { argvMap = resolveArgvMap([match], { processes, readArgv }); }
+        catch { return "unknown"; }
+        const argv = argvMap.get(match.pid);
+        if (!Array.isArray(argv) || !argv.length) return "unknown";
+        return isBenchWatcherArgv(argv, targets) ? "alive" : "dead";
+      };
+
+      const stoppedWatchers = [];
+      for (const watcher of lockedCheck.watchers) {
+        for (const sig of ["SIGTERM", "SIGKILL"]) {
+          const state = watcherState(watcher);
+          if (state === "dead") break;
+          if (state !== "alive") {
+            return { cleaned: false, active: true, reason: `watcher ${watcher.pid} identity unavailable`, stoppedWatchers };
+          }
+          try { kill(watcher.pid, sig); }
+          catch (error) {
+            if (error.code === "ESRCH") break;
+            return { cleaned: false, active: true, reason: `cannot stop watcher ${watcher.pid}: ${error.message}`, stoppedWatchers };
+          }
+          const deadline = Date.now() + (sig === "SIGTERM" ? stopTimeoutMs : 2_000);
+          while (Date.now() < deadline) {
+            const after = watcherState(watcher);
+            if (after === "dead") break;
+            if (after === "unknown") {
+              return { cleaned: false, active: true, reason: `watcher ${watcher.pid} identity unavailable after ${sig}`, stoppedWatchers };
+            }
+            await sleep(50);
+          }
+        }
+        if (watcherState(watcher) !== "dead") {
+          return { cleaned: false, active: true, reason: `bench watcher ${watcher.pid} did not stop`, stoppedWatchers };
+        }
+        stoppedWatchers.push(watcher.pid);
+      }
+
+      // Final re-check under both locks right before atomic rename + delete.
+      const finalCheck = inspectBenchRoot(resolved, { processes, readArgv, ignoreLocks });
+      if (finalCheck.active) return { cleaned: false, active: true, reason: finalCheck.reason, stoppedWatchers };
+      const staging = path.join(path.dirname(resolved), `.${path.basename(resolved)}.removing-${process.pid}-${crypto.randomUUID().slice(0, 8)}`);
+      fs.renameSync(resolved, staging);
+      fs.rmSync(staging, { recursive: true, force: true });
+      return { cleaned: true, active: false, reason: null, stoppedWatchers };
+    }, { reclaim: true }), { reclaim: true });
+  } catch (error) {
+    return { cleaned: false, active: true, reason: `bench root locked: ${error.message}`, stoppedWatchers: [] };
+  }
 }
 
 function fail(message) {

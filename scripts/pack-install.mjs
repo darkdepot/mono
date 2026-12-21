@@ -8,7 +8,7 @@ export { verifyTree };
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, readJson, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, isMain, resolvedLocation } from './runtime.mjs';
-import { updateBlockers, verifyQuiescence, isBenchRoot, inspectBenchRoot, cleanupAbandonedBenchRoot } from './verify-pack-state.mjs';
+import { updateBlockers, verifyQuiescence, isBenchRoot, inspectBenchRoot, cleanupAbandonedBenchRoot, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { readConfigFile, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
@@ -492,13 +492,17 @@ async function installMultiPlace(input, overrides = {}) {
     let wb = workbenchLocation(options);
     if (wb) checkInstallPaths(wb, expected);
     const control = path.join(root, 'control.json');
+    const benchOptions = {
+      processes: host.processes,
+      ...(overrides.readArgv ? { readArgv: overrides.readArgv } : processes === processTable ? { readArgv: readSystemArgv } : {}),
+    };
     const candidateRoots = [...new Set([root, ...(fs.existsSync(products) ? fs.readdirSync(products, { withFileTypes: true }) : [])
       .filter(row => row.isDirectory() && ['workers.json', 'control.json'].some(file => fs.existsSync(path.join(products, row.name, file))))
       .map(row => path.join(products, row.name))])].sort();
     const abandonedBenchRoots = [];
     const roots = candidateRoots.filter(dir => {
       if (dir === root || !isBenchRoot(dir)) return true;
-      if (!inspectBenchRoot(dir, { processes: host.processes }).active) {
+      if (!inspectBenchRoot(dir, benchOptions).active) {
         abandonedBenchRoots.push(dir);
         return false;
       }
@@ -702,7 +706,7 @@ async function installMultiPlace(input, overrides = {}) {
       function refreshHolders() {
         result.holders = [];
         for (const folder of folders) {
-          const found = updateBlockers(folder, products, { processes: host.processes });
+          const found = updateBlockers(folder, products, benchOptions);
           for (const blocker of found.blockers) {
             const workers = readJson(path.join(products, blocker.product, 'workers.json'));
             const entry = Object.values(workers).find(row => row.issue === blocker.issue && row.attempt === blocker.attempt);
@@ -760,13 +764,13 @@ async function installMultiPlace(input, overrides = {}) {
       // reconciled below without asking an already closed wave to verify again.
       const wavePlaces = baseline ? result.places.filter(place => readJson(baselineFile).places.some(prior => prior.place === place.place)) : result.places;
       const closedWave = !resumingRollback && options.wave && await replayClosedWave(drainArgs, wavePlaces, host.closeDrain);
-      const quiescence = () => verifyInstallQuiescence(root, roots, options.config, options.wave, { processes: host.processes });
+      const quiescence = () => verifyInstallQuiescence(root, roots, options.config, options.wave, benchOptions);
       if (options.breaking) quiescence();
       // MONO-717: re-verify and remove abandoned mono-bench-* roots under installLock after admission and quiescence.
       if (abandonedBenchRoots.length) {
         let reactivated = false;
         for (const benchDir of abandonedBenchRoots) {
-          const cleaned = await cleanupAbandonedBenchRoot(benchDir, { processes: host.processes });
+          const cleaned = await cleanupAbandonedBenchRoot(benchDir, benchOptions);
           if (cleaned.cleaned) {
             result.cleanedBenchRoots ??= [];
             result.cleanedBenchRoots.push(benchDir);

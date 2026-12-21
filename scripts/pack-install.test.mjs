@@ -662,6 +662,97 @@ test('MONO-717: abandoned mono-bench-* roots do not block quiescence and are cle
   });
   assert.equal(cleanedProbe.cleaned, true);
   assert.deepEqual(signalled, [], 'unrelated process from forged watcher.json must never be signalled');
+
+  // 4. Round-1 regressions (all 5 blockers):
+  // (a) Corrupt control.json with empty workers.json fails closed (never deleted).
+  const corruptControl = path.join(probe, 'mono-bench-corrupt-control');
+  atomicJson(path.join(corruptControl, 'workers.json'), {});
+  fs.writeFileSync(path.join(corruptControl, 'control.json'), '{broken');
+  assert.equal(inspectBenchRoot(corruptControl, { processes: () => [] }).active, true);
+  assert.equal((await cleanupAbandonedBenchRoot(corruptControl, { processes: () => [] })).cleaned, false);
+  assert.equal(fs.existsSync(corruptControl), true);
+
+  // (b) A runner passing --watcher /pack/scripts/watch-workers.mjs is NOT misidentified as a watcher (never killed/deleted).
+  const spoofBench = path.join(probe, 'mono-bench-runner-arg');
+  atomicJson(path.join(spoofBench, 'control.json'), { state: 'active' });
+  atomicJson(path.join(spoofBench, 'workers.json'), {});
+  const runnerKills = [];
+  const runnerRows = () => [{
+    pid: 8888, ppid: 1, group: 8888, state: 'S', procStart: 'runner-start',
+    argv: [process.execPath, 'runner.mjs', '--root', spoofBench, '--watcher', '/pack/scripts/watch-workers.mjs'],
+    command: `${process.execPath} runner.mjs --root ${spoofBench} --watcher /pack/scripts/watch-workers.mjs`,
+  }];
+  assert.equal(inspectBenchRoot(spoofBench, { processes: runnerRows }).active, true);
+  const spoofRes = await cleanupAbandonedBenchRoot(spoofBench, { processes: runnerRows, kill: (pid, sig) => runnerKills.push([pid, sig]) });
+  assert.equal(spoofRes.cleaned, false);
+  assert.deepEqual(runnerKills, [], 'live runner with watch-workers.mjs in flag value must never be signalled');
+  assert.equal(fs.existsSync(spoofBench), true);
+
+  // (c) Process-table read failure while stopping a watcher returns unknown and NEVER sends a signal to a potentially reused PID.
+  const flakyBench = path.join(probe, 'mono-bench-flaky-ps');
+  atomicJson(path.join(flakyBench, 'control.json'), { state: 'active' });
+  atomicJson(path.join(flakyBench, 'workers.json'), {});
+  let psCalls = 0;
+  const flakyKills = [];
+  const flakyPs = () => {
+    psCalls += 1;
+    if (psCalls <= 2) {
+      return [{
+        pid: 9991, ppid: 1, group: 9991, state: 'S', procStart: 'w-start',
+        argv: [process.execPath, '/pack/scripts/watch-workers.mjs', '--root', flakyBench],
+        command: `${process.execPath} /pack/scripts/watch-workers.mjs --root ${flakyBench}`,
+      }];
+    }
+    throw new Error('ps failed mid-stop');
+  };
+  const flakyRes = await cleanupAbandonedBenchRoot(flakyBench, { processes: flakyPs, kill: (pid, sig) => flakyKills.push([pid, sig]) });
+  assert.equal(flakyRes.cleaned, false);
+  assert.equal(flakyRes.active, true);
+  assert.deepEqual(flakyKills, [], 'must not signal watcher PID when process table read fails');
+  assert.equal(fs.existsSync(flakyBench), true);
+
+  // (d) Concurrent dispatch holding benchDir/dispatch.lock prevents cleanup from removing its lock/directory.
+  const lockedBench = path.join(probe, 'mono-bench-locked');
+  atomicJson(path.join(lockedBench, 'control.json'), { state: 'active' });
+  atomicJson(path.join(lockedBench, 'workers.json'), {});
+  const { withLock } = await import('./runtime.mjs');
+  await withLock(path.join(lockedBench, 'dispatch.lock'), async () => {
+    const res = await cleanupAbandonedBenchRoot(lockedBench, { processes: () => [] });
+    assert.equal(res.cleaned, false);
+    assert.equal(res.active, true);
+    assert.equal(fs.existsSync(path.join(lockedBench, 'dispatch.lock')), true);
+    assert.equal(fs.existsSync(lockedBench), true);
+  });
+
+  // (e) Real OS argv detection on macOS/Linux (using real processTable + readSystemArgv):
+  // detects a live `node runner.mjs --root <bench>` child as active and detects a real `watch-workers.mjs` child as watcher.
+  const realBench = path.join(probe, 'mono-bench-real-os');
+  atomicJson(path.join(realBench, 'control.json'), { state: 'active' });
+  atomicJson(path.join(realBench, 'workers.json'), {});
+  const runnerScript = path.join(probe, 'runner.mjs');
+  const watcherScript = path.join(probe, 'watch-workers.mjs');
+  fs.writeFileSync(runnerScript, 'setInterval(() => {}, 1000);\n');
+  fs.writeFileSync(watcherScript, 'setInterval(() => {}, 1000);\n');
+  const realRunner = childProcess.spawn(process.execPath, [runnerScript, '--root', realBench], { stdio: 'ignore' });
+  const runnerEnded = new Promise(resolve => realRunner.once('close', resolve));
+  t.after(() => { try { realRunner.kill('SIGKILL'); } catch {} });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  const seenRunner = inspectBenchRoot(realBench);
+  assert.equal(seenRunner.active, true, `real OS runner must be detected via argv: ${JSON.stringify(seenRunner)}`);
+  realRunner.kill('SIGKILL');
+  await runnerEnded;
+
+  const realWatcher = childProcess.spawn(process.execPath, [watcherScript, '--root', realBench, '--config', path.join(probe, 'cfg.json')], { stdio: 'ignore' });
+  const watcherEnded = new Promise(resolve => realWatcher.once('close', resolve));
+  t.after(() => { try { realWatcher.kill('SIGKILL'); } catch {} });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  const seenWatcher = inspectBenchRoot(realBench);
+  assert.equal(seenWatcher.active, false, `real OS watch-workers.mjs must be classified as watcher, not active runner: ${JSON.stringify(seenWatcher)}`);
+  assert.ok(seenWatcher.watchers.some(w => w.pid === realWatcher.pid), `expected real watcher pid ${realWatcher.pid} in ${JSON.stringify(seenWatcher.watchers)}`);
+  const realClean = await cleanupAbandonedBenchRoot(realBench);
+  await watcherEnded;
+  assert.equal(realClean.cleaned, true, JSON.stringify(realClean));
+  assert.equal(fs.existsSync(realBench), false);
 });
 
 test('a disappeared remembered place stops until explicitly removed, retaining the first record', async t => {
