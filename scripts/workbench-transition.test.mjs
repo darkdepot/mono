@@ -1345,16 +1345,26 @@ syncBuiltinESMExports();
   const api2 = protocol(f2);
   await waitUntil(() => api2.state().signal);
   const base2 = BigInt(api2.state().signalClock.ticks);
-  // Slot 0 exhausts timeouts without aborting the probe.
+  // Slot 0 exhausts timeouts without aborting the probe, even if operator runs collect in between.
   write(cs2, { alwaysTimeout: true, failTimeoutsLeft: 0, badSign: false, calls: 0 });
   assert.equal(api2.wake().status, 0);
   assert.equal(fs.existsSync(path.join(f2.root, 'registration-error.json')), false);
+  const midCollect = await b2.send('collect');
+  assert.equal(midCollect.cleanup, undefined, 'collect after slot-0 timeout must not prematurely close probe');
+  assert.equal(midCollect.registrationError, undefined);
+  assert.match(midCollect.verifyTimeout, /тайм-аут.*codesign/i);
   // Slot 1 hits 2 transient codesign timeouts (exceeds identify's single internal retry) then succeeds on attempt 2.
   f2.clock.setTicks(base2 + 16n * FREQ);
   await waitUntil(() => api2.state().retry1);
   write(cs2, { alwaysTimeout: false, failTimeoutsLeft: 2, badSign: false, calls: 0 });
   const sig2 = api2.wake();
   assert.equal(sig2.status, 2, sig2.stderr);
+  assert.equal(fs.existsSync(path.join(f2.root, 'verify-timeout.json')), false);
+  // Verify that once slot 1 verification succeeds, an undelivered wake reports «канал не сработал» (NOT «неверная регистрация»).
+  const beforeDelivery = await b2.send('collect');
+  assert.equal(beforeDelivery.verifyTimeout, null);
+  assert.equal(beforeDelivery.registrationError, undefined);
+  assert.equal(beforeDelivery.outcome, 'канал не сработал');
   const n2 = notification(sig2.stderr);
   api2.append(n2.enqueue, n2.dequeue, n2.message);
   // Read(list), Read(rules), and Read(role) (with 2 transient codesign timeouts on Read(role)!) all pass and adopt cleanly.

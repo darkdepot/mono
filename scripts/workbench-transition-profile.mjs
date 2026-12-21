@@ -122,6 +122,10 @@ export function recordVerifyTimeout(m, reason) {
     finally { fs.rmSync(tmp, { force: true }); }
   });
 }
+export function clearVerifyTimeout(m) {
+  if (!stat(verifyTimeoutFile)) return;
+  whileRegistered(m, () => { fs.rmSync(verifyTimeoutFile, { force: true }); });
+}
 export function progress() {
   const s = json(state);
   const reason = registrationFailure(s.installation);

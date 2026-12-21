@@ -12,7 +12,7 @@ import { sessionDirectory } from './workbench-profiles.mjs';
 import { before, inspect } from './workbench.mjs';
 import { exactCall, hostNotice, need, timeline, userText } from './workbench-log.mjs';
 import {
-  checksumsFor, cleanup, commandForms, context, edit, exists, history, load, locked, prepare,
+  checksumsFor, cleanup, clearVerifyTimeout, commandForms, context, edit, exists, history, load, locked, prepare,
   pack, progress, read, readClock, recordVerifyTimeout, registrationFailure, resolveProfile, retainedSettings, save,
   script, stopRegistration, switchCandidate, unchangedSettings, verifyCandidate, verifyTimeoutReason, whileRegistered,
 } from './workbench-transition-profile.mjs';
@@ -138,6 +138,7 @@ async function verifyChat(m, input, budget = processBudget(performance.now() + 1
     try {
       need(currentSession(m.profile, test.cwd, budget, checkSession) === test.claude,
         'регистрация Claude не совпадает с ID тестового чата');
+      clearVerifyTimeout(m);
       return;
     } catch (error) {
       if (!(error instanceof ProcessTimeout) || attempt >= maxAttempts ||
@@ -705,7 +706,7 @@ function mainTurn(s, view) {
     endedAt: complete ? tail.at(-1).timestamp : null } };
 }
 
-async function collect(m, after, sampleClock) {
+async function collect(m, after, sampleClock, { final = false } = {}) {
   let proof, view, control, s;
   try {
     proof = await verifyCandidate(m);
@@ -763,10 +764,12 @@ async function collect(m, after, sampleClock) {
     control.length === 0,
   ];
   const { visibleReplies, turn } = mainTurn(s, view);
-  const unrecoveredTimeout = !view.delivered.length && !s.registrationError ? verifyTimeoutReason(m.installation) : null;
-  const registrationError = s.registrationError ?? unrecoveredTimeout;
-  const passed = !registrationError && !workingReadyChanged && steps.every(Boolean) && turn.complete && !visibleReplies.length;
+  const timeoutReason = !view.delivered.length && !s.wakes.length && !s.registrationError
+    ? verifyTimeoutReason(m.installation) : null;
+  const registrationError = s.registrationError ?? (final ? timeoutReason : undefined);
+  const passed = !registrationError && !timeoutReason && !workingReadyChanged && steps.every(Boolean) && turn.complete && !visibleReplies.length;
   const outcome = registrationError ? 'неверная регистрация' :
+    timeoutReason ? 'провал перехода' :
     visibleReplies.length ? 'провал тишины' :
     s.signal && !view.delivered.length && !interrupted ? 'канал не сработал' :
     passed ? 'успех' : 'провал перехода';
@@ -781,6 +784,7 @@ async function collect(m, after, sampleClock) {
     wakeCount: view.delivered.length,
     delivered: view.delivered,
     registrationError,
+    verifyTimeout: timeoutReason,
     u13: steps[1],
     steps,
     same,
@@ -891,7 +895,7 @@ function supervise(file) {
         let result;
         for (;;) {
           try {
-            result = await collect(m, after, sampleClock);
+            result = await collect(m, after, sampleClock, { final: finish });
             if (!after || result.registrationError || !result.turn.waiting || Date.now() >= m.expires) break;
           } catch (error) {
             if (!error.pending || Date.now() >= m.expires) throw error;
@@ -919,7 +923,7 @@ function supervise(file) {
         const s = progress();
         if (s.registrationError) return await close(await collect(m, null, null));
         if (Date.now() >= m.expires) {
-          const result = s.after ? await collect(m, null, sampleClock) : { verdict: 'fail' };
+          const result = s.after ? await collect(m, null, sampleClock, { final: true }) : { verdict: 'fail' };
           return await close({ ...result, error: 'истёк срок пробы' });
         }
         await tick(m, sampleClock);
