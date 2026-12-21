@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { runReviewRound, reviewGit, reviewContractDigest } from './code-review.mjs';
 import { digest, isMain, runtimePackRoot } from './runtime.mjs';
+import { assertDirectLaunchAllowed } from './workbench-holders.mjs';
 
 const need = (ok, reason) => { if (!ok) throw new Error(`review evaluation: ${reason}`); };
 const nonempty = value => typeof value === 'string' && value.trim();
@@ -70,6 +71,7 @@ export function pinnedReviewContract(worktree, task) {
   return source.toString('utf8');
 }
 export async function runReviewEvaluation({ dataset, bundle, config = {}, runId, packRoot = runtimePackRoot() }, dependencies = {}) {
+  assertDirectLaunchAllowed({ packRoot });
   verifyDatasetBundle(dataset, bundle);
   need(nonempty(runId), 'unique runId required');
   const runs = [];
@@ -89,6 +91,7 @@ export async function runReviewEvaluation({ dataset, bundle, config = {}, runId,
         const contract = task.file ? task.contract : pinnedReviewContract(scratch, task);
         row.contractDigest = reviewContractDigest(contract, { head: task.head, base: task.base, inputs: { dataset, task } });
         await progress({ type: 'started', ...row });
+        assertDirectLaunchAllowed({ packRoot });
         const record = await runReviewRound({ worktree: scratch, head: task.head, base: task.base, contract, risk: 'risky', config, packRoot }, dependencies);
         runs.push({ ...row, record });
       } catch (error) {

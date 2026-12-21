@@ -389,7 +389,18 @@ installer (`transferLock`). After reboot, logout or agent exit without `readyAt`
 returning processes decide read-only by SHA-256 against the active publication
 (bypassing installer-tagged `halt` while preserving owner `halt`); after `readyAt`,
 the releasing Mono orchestrator may invoke only the verified ready pack's
-`pack-install.mjs` or `deploy.mjs` to finish collection. Check
+`pack-install.mjs` or `deploy.mjs` to finish collection. Until the atomic
+decision (`installed` or `rolled-back`) is recorded in `operation.json` after
+final under-lock verification (files/records SHA-256 and exact lock IDs first,
+holders last — including M3 in-flight review rounds without a live worker and
+M2 pack-directory processes with strict PID+start exemptions and descendant
+model checks), product locks and Mono `halt` keep all launches closed, and
+non-sandbox direct model launchers refuse while `launchesClosed` is set (M1);
+found holders are never killed (forward waits with `ждёт держателя`, rollback
+records `rollback-incomplete`). After the decision, bans release in order
+(Mono `halt` first without clobbering owner edits, then per-product
+`launch.lock` -> `dispatch.lock`) with a generation check before every step,
+followed by `readyAt` and `progress.outcome`. Check
 outcome after adoption with `--operation-status <id>`.
 
 From each new Workbench chat run the [session checks](workbench.md) with the

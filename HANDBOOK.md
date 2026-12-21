@@ -3063,6 +3063,33 @@ process return («Возврат процесса») for dead operations (matchi
 releasing Mono orchestrator only the verified ready `pack-install.mjs`/`deploy.mjs` recovery call),
 plus post-pause selection re-check for 0.75.1 first transitions. Verified by
 `scripts/workbench-agent.test.mjs`.
+
+### Pre-outcome launch bans, holders (M2/M3) and direct launcher refusal (M1) (T6)
+
+`scripts/workbench-holders.mjs`, `scripts/pack-install.mjs`, and `scripts/workbench-agent.mjs`
+keep every product's `dispatch.lock` and `launch.lock` (plus Mono `control.json` `halt`)
+standing from first lock until the atomic decision (`installed` or `rolled-back`) is written
+in `operation.json`. Right before the decision, `verifyBeforeDecision` checks files/records
+SHA-256 and every product lock by exact `lockId` first (lost/foreign lock rechecks holders,
+re-locks, and restarts), then checks holders last: existing workers/sessions, M3 in-flight
+review rounds (`consumed/<KEY>-aN/collection-running.json` and `collections/*.json`,
+regardless of worker liveness, scoped by pinned `packRoot`), and M2 pack-directory
+`node`/`claude`/`codex` processes (by cwd, relative paths, symlinks, `-e`, and `--mcp-config`,
+with strict PID+start exemptions only for installer/child, temporary agent, product watcher
+`watch-workers.mjs`, and idle `collector.mjs` from `consumed/`, plus descendant/group model
+anti-hiding checks). Found holders are never killed: forward final-check holders record
+`«ждёт держателя»` (sanitized list without raw argv; agent does not roll back) and restart
+final verification after departure; rollback holders record `rollback-incomplete` keeping bans.
+After the atomic decision, `releaseBansInOrder` checks operation/publication/attempt/lock
+generation before every step and releases Mono `halt` first (never clobbering owner edits),
+then per-product `launch.lock` -> `dispatch.lock` (never touching foreign locks taken after
+release), then writes `readyAt` and `progress.outcome`. Post-decision crash/mismatch recovery
+in `finishPostDecisionFinalization` keeps standing bans, restores released bans first on
+mismatch (or records `pause-restore-failed` / `«паузу вернуть не удалось»`), and replaces dead
+operation locks atomically in place under `.reclaim`. Direct non-sandbox launchers
+(`agent-launch.mjs`, `orchestrator/qa.mjs`, `qa-gpt-launch.mjs`, `code-review.mjs --request`,
+`code-review-eval.mjs`; excluding sandboxed `ship-pr.mjs check`) enforce M1 `launchesClosed`.
+Verified by `scripts/workbench-holders.test.mjs`.
 Record for each product and profile the old and new names from the session listing,
 the Handoff and scout models and efforts from their actual calls, the project
 UUID and the rejection. Do not copy chats. Missing proof stops the release.

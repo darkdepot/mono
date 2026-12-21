@@ -21,6 +21,7 @@ import { QA_LINEAR_TOOLS, qaPublicationPrompt } from './qa-publication.mjs';
 import { readCodexMcpServers, requireCodexAppsDisabled, resolveLinearPath, restrictCodexMcp } from './transports/codex-linear.mjs';
 import { hostKind, wbName, processBudget } from './workbench-host.mjs';
 import { checkLaunch, after } from './workbench.mjs';
+import { assertDirectLaunchAllowed } from './workbench-holders.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
 const kinds = ['code', 'linear', 'web'];
@@ -155,6 +156,7 @@ function checkDefinition(options, route, workbench, { adopted = false } = {}) {
 }
 
 export async function prepareAgentLaunch(options, probes = {}, budget = processBudget()) {
+  assertDirectLaunchAllowed({ packRoot });
   let workbench = options.probe || wbName(options.name) || options.session !== undefined;
   if (!workbench) workbench = hostKind(options.role, budget) === 'workbench';
   // Never run a provider probe using a config from an untrusted branch.
@@ -187,6 +189,7 @@ function observedClaudeModel(observed, requested) {
 }
 
 export function checkOwnerQaSession({ file, family, model, effort, launch }) {
+  assertDirectLaunchAllowed({ packRoot });
   const host = family === 'gpt' ? 'codex' : 'claude-code';
   const route = agentRoute({ role: 'qa', host, file });
   const routeFamily = engineFamily(route.engine);
@@ -521,6 +524,7 @@ function claudePrintFailure(result, launchArgs) {
 }
 
 function runClaudePrint(route, options, args, prefix = '', permissions = null) {
+  assertDirectLaunchAllowed({ packRoot });
   const env = Object.fromEntries(subscriptionEnv.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
   if (permissions && options.kind === 'code' && process.env.GH_CONFIG_DIR) env.GH_CONFIG_DIR = process.env.GH_CONFIG_DIR;
   if (permissions?.server) {
@@ -654,6 +658,7 @@ function launchTiming(options, timeout) {
 }
 
 function runCodexVoice(route, options) {
+  assertDirectLaunchAllowed({ packRoot });
   const { cwd, log, grants = [] } = options;
   // The persisted copy of the rollout and the stream are evidence too.
   if (path.dirname(log) !== decisionRoots(grants).service)
@@ -724,6 +729,7 @@ export function prepareCodexQa(route, { workspace, temp }) {
 }
 
 export function runCodexQa(route, { env, catalogFile, output, temp, log, prompt, timeout }) {
+  assertDirectLaunchAllowed({ packRoot });
   const args = [...codexArguments(route, catalogFile, 'workspace-write'), '--cd', output,
     '-c', 'sandbox_workspace_write.network_access=false',
     '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true',
@@ -748,6 +754,7 @@ export function requireQaCodexLinear(cwd) {
 }
 
 export async function runCodexQaPublication(turn, temp, lockFd) {
+  assertDirectLaunchAllowed({ packRoot });
   const { dir, launch } = turn;
   const env = codexPublicationEnvironment(temp);
   const probe = { bin: 'codex', env, cwd: dir };

@@ -1159,7 +1159,8 @@ test('T4.7: Astra round-1 regressions (#1-#7): pidOverride liveness, chat B arri
   const preT4Pack = path.join(f.tmp, 'pre-t4-1.1.0');
   fs.cpSync(f.releases['v1.1.0'].folder, preT4Pack, { recursive: true, verbatimSymlinks: true });
   fs.rmSync(path.join(preT4Pack, 'scripts/workbench-operation.mjs'), { force: true });
-  // Match real pre-T4 origin/main where workbench.mjs / workbench-install.mjs do not import workbench-operation.mjs.
+  fs.rmSync(path.join(preT4Pack, 'scripts/workbench-holders.mjs'), { force: true });
+  // Match real pre-T4 origin/main where workbench.mjs / workbench-install.mjs / agent-launch.mjs do not import T4/T6 modules.
   const preWb = path.join(preT4Pack, 'scripts/workbench.mjs');
   fs.writeFileSync(preWb, fs.readFileSync(preWb, 'utf8')
     .replace(/import \{ checkOperationEntryBan \} from '\.\/workbench-operation\.mjs';\n/u, '')
@@ -1167,6 +1168,14 @@ test('T4.7: Astra round-1 regressions (#1-#7): pidOverride liveness, chat B arri
   const preWbi = path.join(preT4Pack, 'scripts/workbench-install.mjs');
   fs.writeFileSync(preWbi, fs.readFileSync(preWbi, 'utf8')
     .replace(/import \{[^\n]+workbench-operation\.mjs';\n/u, ''));
+  const preAl = path.join(preT4Pack, 'scripts/agent-launch.mjs');
+  fs.writeFileSync(preAl, fs.readFileSync(preAl, 'utf8')
+    .replace(/import \{ assertDirectLaunchAllowed \} from '\.\/workbench-holders\.mjs';\n/u, '')
+    .replace(/\s*assertDirectLaunchAllowed\(\{ packRoot \}\);\n/gu, '\n'));
+  const preCr = path.join(preT4Pack, 'scripts/code-review.mjs');
+  fs.writeFileSync(preCr, fs.readFileSync(preCr, 'utf8')
+    .replace(/import \{ assertDirectLaunchAllowed \} from '\.\/workbench-holders\.mjs';\n/u, '')
+    .replace(/\s*assertDirectLaunchAllowed\(\{ packRoot \}\);\n/gu, '\n'));
   const p5Root = probeRootFor(f.home, 'pret4base');
   reserveTestSession(f.root, { workbenchId: 'wb-pret4', claudeId: 'cl-pret4', profile: 'claude', purpose: 'probe', root: p5Root });
   const p5Base = prepareProbeBaseline({

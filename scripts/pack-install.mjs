@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,7 +9,7 @@ export { verifyTree };
 import { recordProductCatalog } from './decision-storage.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { atomicJson, canonical, currentBootUuid, readJson, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, resolvedLocation } from './runtime.mjs';
+import { atomicJson, canonical, createLockFileAtomically, currentBootUuid, readJson, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, resolvedLocation } from './runtime.mjs';
 import { updateBlockers, verifyQuiescence, isBenchRoot, inspectBenchRoot, cleanupAbandonedBenchRoot, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
@@ -23,6 +24,16 @@ import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, r
 import { JQ_DEFAULT_BIN, buildU3HookEntry, checkLiveClaudeVersions, checkRegistryBeforeSelection, claudeReadyDigest, discoverKnownSessionIds, installBoundaryScript, readPublication, readRegularFile, removeSettingsHook, upsertSettingsHook, verifyJq } from './workbench-publication.mjs';
 import { closeOperation, computeAdapterHashes, computePlaceSnapshotSha256, createOperation, inspectSessionTurnBoundary, isOperationDeadReadOnly, nextRollbackPublicationNumber, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, selectTransitioningSessions, stageAdapterCopy, updateOperation, verifyPostSwitchSelection, waitForOperationBoundary } from './workbench-operation.mjs';
 import { buildAgentEnv, cleanupLeftoverAgents, defaultLaunchctl, registerTemporaryAgent, stageAgentBundle, verifyAgentReadyMark } from './workbench-agent.mjs';
+import {
+  assertSameGeneration,
+  computeExpectedPlacesSha,
+  findPackDirectoryHolders,
+  findReviewRoundHolders,
+  recordOperationDecision,
+  releaseBansInOrder,
+  sanitizeHolder,
+  verifyBeforeDecision,
+} from './workbench-holders.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 import { parseGithubRepo, readAndValidateReleaseRecord, readCommitVerificationStatus, releaseVerificationRequired } from './pack-release.mjs';
 
@@ -590,16 +601,23 @@ async function locks(files, action, lockOpts = {}, index = 0) {
   if (lockOpts.adoptOperationLocks && lockOpts.operationId && fs.existsSync(file)) {
     try {
       const held = readJson(file);
-      if (held?.operationId === lockOpts.operationId) {
+      // Only skip takeover if THIS exact live process already owns the lock;
+      // dead previous-process locks of this op are atomically replaced IN PLACE by withLock below.
+      if (held?.operationId === lockOpts.operationId && held?.pid === process.pid && held?.lockId) {
+        lockOpts.onAcquired?.(file, held);
         return locks(files, action, lockOpts, index + 1);
       }
     } catch { /* fall through to normal withLock */ }
   }
-  return withLock(file, () => locks(files, action, lockOpts, index + 1), {
+  return withLock(file, holder => {
+    lockOpts.onAcquired?.(file, holder);
+    return locks(files, action, lockOpts, index + 1);
+  }, {
     reclaim: true,
     operationId: lockOpts.operationId ?? null,
     bootUuid: lockOpts.bootUuid,
     reclaimOptions: lockOpts.reclaimOptions ?? (lockOpts.operationId ? { callerOperationId: lockOpts.operationId } : null),
+    keepOnExit: lockOpts.keepOnExit ?? null,
   });
 }
 
@@ -987,6 +1005,52 @@ async function installMultiPlace(input, overrides = {}) {
       }
       setOpStepDeadline('locks', 10);
 
+      // T6 (M1): Write `launchesClosed: true` BEFORE searching pre-lock holders & taking the first lock!
+      // A direct launcher either becomes visible before reading operation.json, or reads launchesClosed and refuses.
+      if (activeOp) {
+        const preLockFolders = [
+          ...wb.profiles.map(p => p.dir),
+          ...wb.profiles.map(p => path.join(p.dir, 'plugins/cache/mono-marketplace/mono')),
+          activeCodex,
+          path.join(activeCodex, 'plugins/cache/mono-marketplace/mono'),
+        ];
+        activeOp = updateOperation(wb.root, activeOp.id, op => {
+          op.launchesClosed = true;
+          op.bansRestored = false;
+          op.productRoots = roots;
+          op.replacedPackRoots = [...new Set([...(op.replacedPackRoots ?? []), ...preLockFolders])];
+        });
+        if (!resumedIncompleteRollback && !activeOp.rollbackIntent) {
+          const preReviewHolders = findReviewRoundHolders({
+            productsRoot: products,
+            replacedFolders: preLockFolders,
+            benchOptions,
+            isLockTreeDead: options.isLockTreeDead ?? lockTreeDead,
+            readProcessTable: () => host.processes(),
+          });
+          const preDirHolders = findPackDirectoryHolders({
+            replacedFolders: preLockFolders,
+            productsRoot: products,
+            monoRoot: wb.root,
+            op: activeOp,
+            installLock,
+            preLock: true,
+            processes: host.processes,
+            readArgv: benchOptions.readArgv,
+            cwdOf: host.cwdOf,
+            isLockTreeDead: options.isLockTreeDead ?? lockTreeDead,
+            benchOptions,
+          });
+          const preHolders = [...preReviewHolders, ...preDirHolders].filter(h => h && h.state !== 'dead');
+          if (preHolders.length > 0) {
+            result.holders = [...new Map(preHolders.map(row => [canonical(row), row])).values()];
+            activeOp = updateOperation(wb.root, activeOp.id, op => { op.launchesClosed = false; });
+            settleOpenOp('waiting', 'holders active');
+            return { ...result, code: 2, outcome: 'waiting' };
+          }
+        }
+      }
+
       // If spawned by the temporary agent with --adopted-lock-id, wait briefly for transferLock to land.
       let adoptedLockSpec = options.adoptedLock ?? null;
       if (!adoptedLockSpec && options.adoptedLockId) {
@@ -1010,13 +1074,25 @@ async function installMultiPlace(input, overrides = {}) {
           } : null,
         };
       }
+      let keepProductBansOnExit = false;
+      const acquiredProductLocks = new Map();
       const opLockOpts = {
         operationId: activeOp?.id ?? null,
         bootUuid: activeOp?.bootUuid,
         adoptOperationLocks: Boolean(adoptedLockSpec),
         reclaimOptions: activeOp ? { callerOperationId: activeOp.id, operation: activeOp } : null,
+        onAcquired: (file, holder) => {
+          acquiredProductLocks.set(file, {
+            file,
+            kind: path.basename(file),
+            product: path.basename(path.dirname(file)),
+            lockId: holder.lockId,
+          });
+        },
+        keepOnExit: () => keepProductBansOnExit,
       };
-      const lockOutcome = await withLock(installLock, () => locks(lockFiles, async () => {
+      const lockOutcome = await withLock(installLock, installLockHolder => locks(lockFiles, async () => {
+      const installLockId = installLockHolder?.lockId ?? null;
       // Only the installing product may bootstrap. Other products remain strict.
       for (const [file, empty] of [[control, { state: 'idle' }], [path.join(root, 'workers.json'), {}]]) {
         if (!fs.existsSync(file)) {
@@ -1235,8 +1311,37 @@ async function installMultiPlace(input, overrides = {}) {
           .map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'live' })));
         result.holders.push(...sessions.filter(row => codexFolders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder))).map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'live' })));
         if (before.some(place => place.kind === 'codex')) result.holders.push(...sessions.filter(row => row.command === 'codex' && !codexFolders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder))).map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'unknown', reason: 'live Codex session may use the installed cache' })));
+        // T6 (M3): In-flight review rounds (collection-running.json + collections/*.json), regardless of worker liveness.
+        result.holders.push(...findReviewRoundHolders({
+          productsRoot: products,
+          replacedFolders: folders,
+          benchOptions,
+          isLockTreeDead: options.isLockTreeDead ?? lockTreeDead,
+          readProcessTable: () => host.processes(),
+        }));
+        // T6 (M2): Live node/claude/codex processes referencing replaced pack folders (cwd/relative/symlink/-e/--mcp-config)
+        // plus strict PID+start exemptions and descendant/group model anti-hiding check.
+        result.holders.push(...findPackDirectoryHolders({
+          replacedFolders: folders,
+          productsRoot: products,
+          monoRoot: wb?.root ?? root,
+          op: activeOp,
+          installLock,
+          expectedInstallLockId: installLockId,
+          processes: host.processes,
+          readArgv: benchOptions.readArgv,
+          cwdOf: host.cwdOf,
+          isLockTreeDead: options.isLockTreeDead ?? lockTreeDead,
+          benchOptions,
+        }));
         result.restart = sessions.map(({ argv, ...row }) => row);
         result.holders = [...new Map(result.holders.map(row => [canonical(row), row])).values()];
+      }
+      if (activeOp) {
+        activeOp = updateOperation(wb.root, activeOp.id, op => {
+          op.replacedPackRoots = [...new Set([...(op.replacedPackRoots ?? []), ...folders])];
+          op.productLocks = [...acquiredProductLocks.values()];
+        });
       }
       result.places = places.map(place => inspectPlace(place, expected));
       // Already updated through Plugin Updates: no cache or marketplace
@@ -1245,7 +1350,7 @@ async function installMultiPlace(input, overrides = {}) {
       const rolesOnly = Boolean(wb && !options.breaking && !options.wave &&
         (progress.outcome || (progress.workbench ? progress.workbench.rolesOnly : !progress.intents.length)) &&
         result.places.every(place => place.verified));
-      if (!rolesOnly) refreshHolders();
+      if (!rolesOnly || activeOp) refreshHolders();
       // An interrupted rollback resumes directly. Retrying a completed
       // rollback starts a new forward installation and checks admission again.
       const resumingRollback = progress.phase === 'rollback' && progress.outcome !== 'rolled-back';
@@ -1267,6 +1372,21 @@ async function installMultiPlace(input, overrides = {}) {
         return { ...result, code: 0, outcome: 'admitted' };
       }
       if (result.holders.some(row => row.state !== 'dead')) {
+        if (resumingRollback && activeOp) {
+          keepProductBansOnExit = true;
+          const sanitized = result.holders.filter(r => r.state !== 'dead').map(sanitizeHolder);
+          const incReason = 'возврат не завершён: активный держатель';
+          activeOp = updateOperation(wb.root, activeOp.id, op => {
+            op.outcome = 'rollback-incomplete';
+            op.exitKind = 'stopped';
+            op.holders = sanitized;
+            op.reason = incReason;
+          });
+          return { ...result, code: 1, outcome: 'rollback-incomplete', holders: sanitized, reason: incReason };
+        }
+        if (activeOp) {
+          activeOp = updateOperation(wb.root, activeOp.id, op => { op.launchesClosed = false; });
+        }
         settleOpenOp('waiting', 'holders active');
         return { ...result, code: 2, outcome: 'waiting' };
       }
@@ -1642,9 +1762,24 @@ async function installMultiPlace(input, overrides = {}) {
         };
         try {
           const original = recovery.find(row => row.place === place.place).profileRecords;
+          // T6: check holders before EVERY replacement AND pin-only step (forward and rollback).
+          refreshHolders();
+          if (result.holders.some(row => row.state !== 'dead')) {
+            if (progress.phase === 'rollback' && activeOp) {
+              keepProductBansOnExit = true;
+              const sanitized = result.holders.filter(r => r.state !== 'dead').map(sanitizeHolder);
+              const incReason = 'возврат не завершён: активный держатель';
+              activeOp = updateOperation(wb.root, activeOp.id, op => {
+                op.outcome = 'rollback-incomplete';
+                op.exitKind = 'stopped';
+                op.holders = sanitized;
+                op.reason = incReason;
+              });
+              throw Object.assign(new Error(incReason), { rollbackIncomplete: true, holders: sanitized });
+            }
+            throw Object.assign(new Error('holders appeared before replacement'), { waiting: true });
+          }
           if (!pinOnly) {
-            refreshHolders();
-            if (result.holders.some(row => row.state !== 'dead')) throw Object.assign(new Error('holders appeared before replacement'), { waiting: true });
             if (progress.phase === 'rollback' && options.breaking) quiescence();
             if (activeOp && !activeOp.startedReplacement) {
               activeOp = updateOperation(wb.root, activeOp.id, op => {
@@ -1762,7 +1897,7 @@ async function installMultiPlace(input, overrides = {}) {
               persist();
             }
             if (rollback && place.kind === 'claude' && !hasWorkbenchPrevious) cleanupNewU3Settings(place.place);
-          } catch (error) { if (!rollback || error.waiting) throw error; errors.push(`${place.place}: ${error.message}`); }
+          } catch (error) { if (!rollback || error.waiting || error.rollbackIncomplete) throw error; errors.push(`${place.place}: ${error.message}`); }
         }
         result.places = plan.map(({ place, desired, inspected }) => desired ? observe(place, desired) : inspected);
         if (errors.length) throw new Error(errors.join('; '));
@@ -1796,6 +1931,222 @@ async function installMultiPlace(input, overrides = {}) {
         const desired = rollback ? rollbackRelease(place) : expected;
         await watchers(place.folders[0], desired);
       }
+
+      // T6 helper: Final verification under locks (files/records FIRST, locks by lockId, holders LAST)
+      // followed by atomic decision in operation.json (still NOT readyAt).
+      let decidedFinalMeta = null;
+      async function runFinalCheckAndDecide(targetOutcome) {
+        if (!activeOp) return { aborted: false, decided: false };
+        const isRollback = targetOutcome === 'rolled-back';
+        const verifiedTargets = places.filter(p => result.places.some(r => r.place === p.place && r.verified));
+        const expectedSnap = computeExpectedPlacesSha(verifiedTargets.length ? verifiedTargets : places);
+        if (!expectedSnap.ok) {
+          if (!isRollback) throw new Error(expectedSnap.reason);
+          keepProductBansOnExit = true;
+          const incReason = 'возврат не завершён: ' + expectedSnap.reason;
+          activeOp = updateOperation(wb.root, activeOp.id, op => {
+            op.outcome = 'rollback-incomplete';
+            op.exitKind = 'stopped';
+            op.reason = incReason;
+          });
+          return { aborted: true, result: { ...result, code: 1, outcome: 'rollback-incomplete', reason: incReason } };
+        }
+        const readyFile = path.join(wb.root, 'workbench/ready.json');
+        const readyRaw = readRegularFile(readyFile);
+        const expectedReadySha256 = readyRaw !== null ? claudeReadyDigest(readyRaw) : null;
+        const hasPublication = Boolean(pubSupported && (!isRollback || hasWorkbenchPrevious));
+        const expectedPubNumber = isRollback
+          ? (activeOp.rollbackIntent?.publicationNumber ?? progress.workbench?.publicationNumber ?? activeOp.publicationNumber ?? null)
+          : (progress.workbench?.publicationNumber ?? activeOp.publicationNumber ?? null);
+        const expectedAttempt = activeOp.rollbackIntent?.attempt ?? 0;
+
+        let lostLockRetries = 0;
+        const maxLostLockRetries = options.maxLostLockRetries ?? 5;
+        for (let finalPass = 0; ; finalPass++) {
+          if (typeof options.onBeforeFinalCheck === 'function') {
+            await options.onBeforeFinalCheck({
+              outcome: targetOutcome,
+              op: activeOp,
+              places: result.places,
+              control,
+              locks: [...acquiredProductLocks.values()],
+              installLock,
+              pass: finalPass,
+            });
+          }
+          setOpStepDeadline('final-verify', 60);
+          const ver = verifyBeforeDecision({
+            root: wb.root,
+            opId: activeOp.id,
+            home: options.home,
+            expectedPubNumber,
+            expectedAttempt,
+            expectedPlacesSha256: expectedSnap.placesSha256,
+            expectedReadySha256,
+            hasPublication,
+            progressFile,
+            expectedProgressPhase: isRollback ? 'rollback' : 'install',
+            controlFile: control,
+            expectedControl: pausedControl,
+            expectedLocks: [...acquiredProductLocks.values()],
+            installLock,
+            expectedInstallLockId: installLockId,
+            checkHolders: () => { refreshHolders(); return result.holders; },
+            verifyPlace: options.verifyFinalPlace ?? null,
+          });
+          if (ver.generationChanged) {
+            keepProductBansOnExit = true;
+            return { aborted: true, result: { ...result, code: 1, outcome: 'stopped', generationChanged: true, reason: ver.reason } };
+          }
+          if (ver.lostLocks?.length) {
+            refreshHolders();
+            const liveAfterLoss = result.holders.filter(h => h && h.state !== 'dead').map(sanitizeHolder);
+            if (!liveAfterLoss.length && lostLockRetries < maxLostLockRetries) {
+              lostLockRetries++;
+              let reacquiredAll = true;
+              for (const lost of ver.lostLocks) {
+                const newHolder = {
+                  pid: process.pid,
+                  procStart: processStart(process.pid),
+                  processGroup: processGroupOf(process.pid),
+                  lockId: crypto.randomUUID(),
+                  operationId: activeOp.id,
+                  bootUuid: activeOp.bootUuid,
+                  createdAt: new Date().toISOString(),
+                };
+                try {
+                  if (fs.existsSync(lost.file)) {
+                    const taken = reclaimLock(lost.file, {
+                      callerOperationId: activeOp.id,
+                      operation: activeOp,
+                      isLockTreeDead: options.isLockTreeDead ?? lockTreeDead,
+                      replaceWith: newHolder,
+                    });
+                    if (taken?.fd !== undefined) { try { fs.closeSync(taken.fd); } catch {} }
+                    if (!taken?.replaced) {
+                      const created = createLockFileAtomically(lost.file, newHolder);
+                      try { fs.closeSync(created.fd); } catch {}
+                    }
+                  } else {
+                    const created = createLockFileAtomically(lost.file, newHolder);
+                    try { fs.closeSync(created.fd); } catch {}
+                  }
+                  acquiredProductLocks.set(lost.file, {
+                    file: lost.file,
+                    kind: lost.kind ?? path.basename(lost.file),
+                    product: lost.product ?? path.basename(path.dirname(lost.file)),
+                    lockId: newHolder.lockId,
+                  });
+                } catch {
+                  reacquiredAll = false;
+                  break;
+                }
+              }
+              if (reacquiredAll) {
+                activeOp = updateOperation(wb.root, activeOp.id, op => {
+                  op.productLocks = [...acquiredProductLocks.values()];
+                });
+                continue;
+              }
+            }
+            if (!isRollback) {
+              throw new Error(ver.reason);
+            }
+            keepProductBansOnExit = true;
+            const incReason = 'возврат не завершён: ' + ver.reason;
+            activeOp = updateOperation(wb.root, activeOp.id, op => {
+              op.outcome = 'rollback-incomplete';
+              op.exitKind = 'stopped';
+              op.holders = liveAfterLoss;
+              op.reason = incReason;
+            });
+            return { aborted: true, result: { ...result, code: 1, outcome: 'rollback-incomplete', holders: liveAfterLoss, reason: incReason } };
+          }
+          if (ver.holderBlocked) {
+            if (isRollback) {
+              keepProductBansOnExit = true;
+              const incReason = 'возврат не завершён: держатель на последней сверке';
+              activeOp = updateOperation(wb.root, activeOp.id, op => {
+                op.outcome = 'rollback-incomplete';
+                op.exitKind = 'stopped';
+                op.holders = ver.holders;
+                op.reason = incReason;
+              });
+              return { aborted: true, result: { ...result, code: 1, outcome: 'rollback-incomplete', holders: ver.holders, reason: incReason } };
+            }
+            // Forward: DO NOT record outcome, DO NOT start rollback, DO NOT release any ban!
+            // Mark waitingForHolder with sanitized list & clear stepDeadline so agent does not roll back.
+            activeOp = updateOperation(wb.root, activeOp.id, op => {
+              op.waitingForHolder = true;
+              op.holderWaitReason = 'ждёт держателя';
+              op.holders = ver.holders;
+              op.stepDeadline = null;
+            });
+            const pollMs = options.holderWaitPollMs ?? 150;
+            const maxPolls = options.holderWaitMaxPolls ?? Infinity;
+            let polls = 0;
+            while (polls < maxPolls) {
+              if (typeof options.onWaitingForHolder === 'function') {
+                await options.onWaitingForHolder({ op: activeOp, holders: ver.holders, poll: polls });
+              }
+              await new Promise(resolve => setTimeout(resolve, pollMs));
+              polls++;
+              refreshHolders();
+              const stillActive = result.holders.filter(h => h && h.state !== 'dead').map(sanitizeHolder);
+              if (stillActive.length === 0) break;
+              activeOp = updateOperation(wb.root, activeOp.id, op => { op.holders = stillActive; });
+            }
+            refreshHolders();
+            const remaining = result.holders.filter(h => h && h.state !== 'dead').map(sanitizeHolder);
+            if (remaining.length > 0) {
+              keepProductBansOnExit = true;
+              return { aborted: true, result: { ...result, code: 2, outcome: 'waiting', waitingForHolder: true, holders: remaining, reason: 'ждёт держателя' } };
+            }
+            activeOp = updateOperation(wb.root, activeOp.id, op => {
+              op.waitingForHolder = false;
+              op.holderWaitReason = null;
+              op.holders = [];
+            });
+            continue;
+          }
+          if (ver.mismatch) {
+            if (!isRollback) throw new Error(ver.reason);
+            keepProductBansOnExit = true;
+            const incReason = 'возврат не завершён: ' + ver.reason;
+            activeOp = updateOperation(wb.root, activeOp.id, op => {
+              op.outcome = 'rollback-incomplete';
+              op.exitKind = 'stopped';
+              op.reason = incReason;
+            });
+            return { aborted: true, result: { ...result, code: 1, outcome: 'rollback-incomplete', reason: incReason } };
+          }
+          // Final verification passed (files/records + locks + 0 holders) -> write atomic decision!
+          setOpStepDeadline('readiness', 10);
+          activeOp = recordOperationDecision({
+            root: wb.root,
+            opId: activeOp.id,
+            outcome: targetOutcome,
+            publicationNumber: expectedPubNumber,
+            attempt: expectedAttempt,
+            verifiedPlacesSha256: ver.verifiedPlacesSha256,
+            verifiedReadySha256: ver.verifiedReadySha256,
+            publicationSha256: ver.publicationSha256,
+            progressSha256: ver.progressSha256,
+            bans: {
+              monoControl: { file: control, operationId: activeOp.id, setByInstaller: saved.halt !== true },
+              locks: [...acquiredProductLocks.values()],
+            },
+            installLock,
+            expectedInstallLockId: installLockId,
+          });
+          if (typeof options.onAfterDecision === 'function') {
+            await options.onAfterDecision({ op: activeOp, outcome: targetOutcome });
+          }
+          decidedFinalMeta = { expectedPubNumber, expectedAttempt };
+          return { aborted: false, decided: true, expectedPubNumber, expectedAttempt };
+        }
+      }
+
       try {
         if (progress.phase !== 'rollback' && options.wave && !closedWave) {
           setOpStepDeadline('verify-drain', 60);
@@ -1874,6 +2225,17 @@ async function installMultiPlace(input, overrides = {}) {
             if (wb) {
               setOpStepDeadline('profile-verify', 60);
               result.workbench = withInstallerSettings(options, installLock, verifyWorkbench);
+            }
+            if (options.wave && !closedWave) {
+              setOpStepDeadline('close-drain', 60);
+              if ((await host.closeDrain({ ...drainArgs, evidence: JSON.stringify(result.places) }, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain close refused installation');
+            }
+            if (activeOp) {
+              const fwdDecision = await runFinalCheckAndDecide('installed');
+              if (fwdDecision.aborted) {
+                completed = true;
+                return fwdDecision.result;
+              }
             }
           }
           catch (error) {
@@ -1968,6 +2330,7 @@ async function installMultiPlace(input, overrides = {}) {
               recovery.every(place => place.previous?.version === priorReadyObj.version),
             );
             if (canRollbackToMatchingPrior && activeOp) {
+              keepProductBansOnExit = true;
               const incReason = `${progress.reason ? progress.reason + '. ' : ''}возврат не завершён: ${error.message}`;
               activeOp = updateOperation(wb.root, activeOp.id, op => {
                 op.outcome = 'rollback-incomplete';
@@ -2006,8 +2369,15 @@ async function installMultiPlace(input, overrides = {}) {
             }
             throw new Error(reason + '. Workbench: ' + error.message + '. Повторите полную установку.');
           }
+          if (activeOp && !decidedFinalMeta) {
+            const rbDecision = await runFinalCheckAndDecide('rolled-back');
+            if (rbDecision.aborted) {
+              completed = true;
+              return rbDecision.result;
+            }
+          }
         }
-        if (options.wave && !closedWave && progress.phase !== 'rollback') {
+        if (options.wave && !closedWave && progress.phase !== 'rollback' && !activeOp) {
           setOpStepDeadline('close-drain', 60);
           if ((await host.closeDrain({ ...drainArgs, evidence: JSON.stringify(result.places) }, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain close refused installation');
         }
@@ -2023,21 +2393,66 @@ async function installMultiPlace(input, overrides = {}) {
         }
         delete progress.startedPlaces;
         delete progress.startedAt;
-        // Finalization order («Вход при коде 0.75.1»):
-        // 1) record outcome in operation.json (keeping progress.outcome empty until after readyAt)
-        // 2) release pause & read back control.json
-        // 3) write readyAt & clear holdU3/locksTaken (and finalize publication U4 bundles)
+        // Finalization order (T6 «Запреты запуска и решение» + «Вход при коде 0.75.1»):
+        // 1) decision already recorded atomically in operation.json (keeping progress.outcome empty until after readyAt)
+        // 2) release bans in strict order with generation checks: Mono halt FIRST -> launch.lock -> dispatch.lock per product
+        // 3) write readyAt & clear holdU3/locksTaken/launchesClosed (and finalize publication U4 bundles)
         // 4) write progress.outcome to <tag>.progress.json and read back.
         if (activeOp) {
-          setOpStepDeadline('readiness', 5);
-          activeOp = updateOperation(wb.root, activeOp.id, op => {
-            op.outcome = result.outcome;
-            op.phase = 'ready';
+          const relRes = await releaseBansInOrder({
+            root: wb.root,
+            opId: activeOp.id,
+            expectedPubNumber: decidedFinalMeta?.expectedPubNumber ?? activeOp.publicationNumber ?? null,
+            expectedAttempt: decidedFinalMeta?.expectedAttempt ?? activeOp.rollbackIntent?.attempt ?? 0,
+            installLock,
+            expectedInstallLockId: installLockId,
+            controlFile: control,
+            savedControl: saved,
+            expectedPausedControl: pausedControl,
+            locksToRelease: [...acquiredProductLocks.values()],
+            onBeforeStep: options.onBeforeBanStep ?? null,
+            onAfterStep: options.onAfterBanStep ?? null,
           });
+          if (!relRes.ok) {
+            keepProductBansOnExit = true;
+            if (relRes.generationChanged) {
+              completed = true;
+              return { ...result, code: 1, outcome: 'stopped', generationChanged: true, reason: relRes.reason };
+            }
+            if (relRes.controlModified) {
+              activeOp = updateOperation(wb.root, activeOp.id, op => {
+                op.reason = relRes.reason;
+                op.exitKind = 'stopped';
+              });
+              completed = true;
+              return { ...result, code: 1, outcome: 'stopped', controlModified: true, reason: relRes.reason };
+            }
+            throw new Error(relRes.reason);
+          }
+          paused = false; progress.pauseActive = false; persist();
+        } else {
+          atomicJson(control, saved); paused = false; progress.pauseActive = false; persist();
+          if (canonical(readJson(control)) !== canonical(saved)) {
+            throw new Error('не подтверждено снятие паузы control.json');
+          }
         }
-        atomicJson(control, saved); paused = false; progress.pauseActive = false; persist();
-        if (canonical(readJson(control)) !== canonical(saved)) {
-          throw new Error('не подтверждено снятие паузы control.json');
+        if (activeOp) {
+          const genBeforeReady = assertSameGeneration({
+            root: wb.root,
+            opId: activeOp.id,
+            expectedPubNumber: decidedFinalMeta?.expectedPubNumber ?? activeOp.publicationNumber ?? null,
+            expectedAttempt: decidedFinalMeta?.expectedAttempt ?? activeOp.rollbackIntent?.attempt ?? 0,
+            installLock,
+            expectedInstallLockId: installLockId,
+          });
+          if (!genBeforeReady.ok) {
+            keepProductBansOnExit = true;
+            completed = true;
+            return { ...result, code: 1, outcome: 'stopped', generationChanged: true, reason: genBeforeReady.reason };
+          }
+          if (typeof options.onBeforeBanStep === 'function') {
+            await options.onBeforeBanStep({ step: 'write-readyAt' });
+          }
         }
         const shouldFinalizePub = pubSupported && (result.outcome === 'installed' || (result.outcome === 'rolled-back' && hasWorkbenchPrevious));
         let readyAtIso = new Date().toISOString();
@@ -2059,13 +2474,36 @@ async function installMultiPlace(input, overrides = {}) {
             if (result.publication?.number !== undefined) op.publicationNumber = result.publication.number;
             op.holdU3 = false;
             op.locksTaken = false;
+            op.launchesClosed = false;
+            op.bansRestored = false;
             op.stepDeadline = null;
             op.phase = 'collecting';
             op.exitKind = 'handedOver';
           });
+          if (typeof options.onAfterBanStep === 'function') {
+            await options.onAfterBanStep({ step: 'write-readyAt' });
+          }
+          const genBeforeOutcome = assertSameGeneration({
+            root: wb.root,
+            opId: activeOp.id,
+            expectedPubNumber: decidedFinalMeta?.expectedPubNumber ?? activeOp.publicationNumber ?? null,
+            expectedAttempt: decidedFinalMeta?.expectedAttempt ?? activeOp.rollbackIntent?.attempt ?? 0,
+            installLock,
+            expectedInstallLockId: installLockId,
+          });
+          if (!genBeforeOutcome.ok) {
+            completed = true;
+            return { ...result, code: 1, outcome: 'stopped', generationChanged: true, reason: genBeforeOutcome.reason };
+          }
+          if (typeof options.onBeforeBanStep === 'function') {
+            await options.onBeforeBanStep({ step: 'write-progress-outcome' });
+          }
         }
         Object.assign(progress, { outcome: result.outcome, places: result.places, wave: Boolean(options.wave) });
         persist();
+        if (activeOp && typeof options.onAfterBanStep === 'function') {
+          await options.onAfterBanStep({ step: 'write-progress-outcome' });
+        }
         if (activeOp) {
           const hasPendingSessions = Boolean(u5Selection?.sessions?.length) || Boolean(options.keepOpenForCollection);
           if (!hasPendingSessions) {
@@ -2080,7 +2518,7 @@ async function installMultiPlace(input, overrides = {}) {
         completed = true;
         return result;
       } finally {
-        if (!completed && !admissionRefused) {
+        if (!completed && !admissionRefused && !keepProductBansOnExit) {
           const candidates = before.filter(place => place.entries.length).sort((a, b) => Number(b.kind === 'codex') - Number(a.kind === 'codex'));
           for (const place of candidates) {
             const prior = recovery.find(row => row.place === place.place).previous;
@@ -2096,10 +2534,13 @@ async function installMultiPlace(input, overrides = {}) {
             break;
           }
         }
-        if (paused || progress.pauseActive) {
+        if (!keepProductBansOnExit && (paused || progress.pauseActive)) {
           atomicJson(control, saved); paused = false; progress.pauseActive = false; persist();
         }
-        if (!completed && activeOp) {
+        if (!completed && activeOp && !keepProductBansOnExit) {
+          if (!activeOp.startedReplacement) {
+            try { activeOp = updateOperation(wb.root, activeOp.id, op => { op.launchesClosed = false; }); } catch { /* ignore */ }
+          }
           settleOpenOp('stopped');
         }
       }
