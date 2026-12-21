@@ -1062,6 +1062,53 @@ test('T6.7: Astra round-1 regressions (#1-#4): real relative-path Node holder, m
   assert.equal(fs.existsSync(path.join(f.prodB, 'launch.lock')), false);
   assert.equal(fs.existsSync(path.join(f.prodB, 'dispatch.lock')), false);
 
+  // #2 (Astra round-2 edge case): Live Claude process with UNAVAILABLE cwd appears AFTER profile 1 is replaced
+  // (1.2.0) and BEFORE profile 2 (still 1.1.0). Unknown cwd is a holder (MONO-993) and MUST NOT throw `waiting`
+  // and release Mono halt or second product's launch.lock/dispatch.lock under mixed versions!
+  fs.rmSync(path.join(f.claude, 'plugins/cache/mono-marketplace/mono/1.2.0'), { recursive: true, force: true });
+  let unknownCwdActive = true;
+  f.setHostProcesses(() => {
+    const firstDone = fs.existsSync(path.join(f.claude, 'plugins/cache/mono-marketplace/mono/1.2.0'));
+    if (unknownCwdActive && firstDone) {
+      return [{
+        pid: 88222,
+        ppid: 1,
+        group: 88222,
+        uid: process.getuid(),
+        state: 'S',
+        procStart: 'Mon Jan 01 00:00:00 2026',
+        command: 'claude',
+        argv: ['claude'],
+      }];
+    }
+    return [];
+  });
+  f.setHostCwdOf(pid => {
+    if (pid === 88222) throw new Error('EPERM: process cwd unavailable');
+    return f.product;
+  });
+  const r2UnknownCwd = await f.runInstall('v1.2.0');
+  assert.equal(r2UnknownCwd.outcome, 'rollback-incomplete', 'Blocker #2 r2: Claude with unreadable cwd after first replacement must record rollback-incomplete, not waiting: ' + JSON.stringify(r2UnknownCwd));
+  assert.equal(readJson(path.join(f.root, 'control.json')).halt, true, 'Blocker #2 r2: Mono halt must stay active');
+  assert.equal(fs.existsSync(path.join(f.prodB, 'launch.lock')), true, 'Blocker #2 r2: second product launch.lock must stay standing');
+  assert.equal(fs.existsSync(path.join(f.prodB, 'dispatch.lock')), true, 'Blocker #2 r2: second product dispatch.lock must stay standing');
+  await assert.rejects(
+    () => withLock(path.join(f.prodB, 'launch.lock'), () => {}),
+    /operation locked/u,
+    'Blocker #2 r2: second product must remain blocked while places are mixed',
+  );
+  const opMid2 = readOperation(f.root);
+  assert.equal(opMid2?.outcome, 'rollback-incomplete');
+  assert.ok(opMid2?.rollbackIntent);
+  unknownCwdActive = false;
+  f.setHostProcesses(() => []);
+  f.setHostCwdOf(() => f.product);
+  const r2UnknownFinished = await f.runInstall('v1.2.0');
+  assert.equal(r2UnknownFinished.outcome, 'rolled-back', 'Blocker #2 r2: repeat install must finish rollback once unknown-cwd holder departs: ' + JSON.stringify(r2UnknownFinished));
+  assert.equal(readJson(path.join(f.root, 'control.json')).halt ?? false, false);
+  assert.equal(fs.existsSync(path.join(f.prodB, 'launch.lock')), false);
+  assert.equal(fs.existsSync(path.join(f.prodB, 'dispatch.lock')), false);
+
   // #3: Non-detached CLI run `node "$PACK/scripts/pack-install.mjs"` (isolated() spawns child with
   // MONO_PACK_INSTALL_PARENT + MONO_PACK_INSTALL_PARENT_START) must NOT flag its own parent wrapper as a holder!
   const packCopy = path.join(f.claude, 'plugins/cache/mono-marketplace/mono/1.1.0');
