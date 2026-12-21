@@ -6,6 +6,31 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.75.8] - 2026-12-21
+
+<!-- fragment: MONO-908 sha256:1cb21973c84e50ff6feef20ee12c2c8043e69d6c6c7c0b64bd71bd03e612232e -->
+Проверка на macOS поддерживает изолированный том APFS и `DARWIN_USER_TEMP_DIR` для Swift по опции `orchestration.delivery.hostVerificationDarwinUserTemp` (C11=A), хранит данные ревью и перечень каталогов продуктов отдельно (S9) и проверяет замечания PR без правки кода через сборщик на хосте с потоком признака жизни `collector-alive.json` (U16).
+
+<!-- fragment: MONO-923 sha256:1405eb18f734f0033e227769470671d51571a191e35ee60af5ce4d7a42334908 -->
+- Добавлена локальная проверка прав Handoff (U12) на каждой публикации корня проб и рабочего корня: проверочная роль `handoff-check` без инструментов записи Linear (с `disallowedTools`), отдельный нефоновый запрет доставки `PreToolUse` на `^mcp__` (`onFailure: "block"`, без чтения манифеста и без срока, снимается только после квитанций завершения всех его ID) и оценка описания `save_comment` через настоящий путь `inspect`/`replay` с правами рабочей роли проверяемого комплекта (и пометкой `недоказательство` при раннем отказе режима/подключения).
+- Подготовка корня проб принимает отзыв прав кандидата (`revokedRights`, запрещённый для рабочего корня), а передача по U25 переводит приёмочные сессии по одной только после принятия рабочей публикации, ожидаемого разрешения U12 и нуля доставок, изолируя провал без рабочего отката и удерживая корень кандидата 2 до передачи всех шести.
+
+<!-- fragment: MONO-924 sha256:552dc3a691519d91cef252712a4840daf2f7da5b9ba5d87154a4caf3c854befd -->
+### Workbench operation boundary (U5), unified rollback as publication N+1 (U6), U11 selection, and in-chat adapter recovery (MONO-924)
+
+- Added `scripts/workbench-operation.mjs` (also installed out-of-pack alongside `workbench-boundary.mjs`) providing the atomic `linkSync` machine operation record (`workbench/operation.json`), single-writer checks, concurrent-launch refusal with open operation ID, crash-recovery decision table, and detached installer launch (`pack-install.mjs --detach`, `--operation-status <id>`).
+- Implemented U5 operation-boundary waiting before locks/pause/hold (including 30-minute active-time holder reporting on the U2 `sysctl` monotonic clock without force-killing calls, process-less non-holding, and single helper receipt acceptance by order ID) and reverse U5 hold-first waiting on rollback.
+- Implemented U11 pre-switch selection and post-switch verification (Probe 25 strict `>` boundary, same-Claude-ID new-PID recognition, U27 test-ID exclusion via publication `testIds` even when registry/manifests are missing, and entry ban from first lock through `readyAt` with 0.75.1 `progress.outcome` ordering).
+- Implemented U6 unified rollback as new publication `N+1` (restoring all places and fresh-session checks before switching `ready.json` last, preserving previous files/mtimes, carrying forward `testIds`, atomic `RENAME_SWAP` + verified-copy fallback for publication 0 / Probe 41), probe-root read-only baseline rollback with U9 controlled-fault handling vs probe termination, and U6 in-chat adapter recovery verifying adapter SHA-256 and rejecting revoked rights before writes.
+- Added comprehensive test coverage in `scripts/workbench-rollback.test.mjs` and updated `references/install.md` and `HANDBOOK.md`.
+
+<!-- fragment: MONO-992 sha256:509529d1226e91a4ae59731f8232752e82bb037345f0ff3172b4504dab7120e6 -->
+- MONO-992: Add temporary user-domain `launchd` operation agent (`scripts/workbench-agent.mjs`), proven-death lock creation/reclaim and gapless `pack-install.lock` handoff (`scripts/runtime.mjs`), process-group login probe timeout (`scripts/login-preflight.mjs`), read-only dead-operation process return across U3/entry/guard/task-change (with narrow releasing Mono orchestrator recovery after `readyAt`), and post-pause 0.75.1 role-entry re-check (`scripts/pack-install.mjs`).
+
+<!-- fragment: MONO-993 sha256:24605cede71d9c1f761dcd314110db4bf292b9015f118e681b2dcc6c387d813c -->
+- **T6 (MONO-993):** Closed product launches until the atomic decision in `operation.json`, added final under-lock verification (files/records SHA-256 + lock IDs first, holders last) and ordered ban release (Mono `halt` then per-product `launch.lock` -> `dispatch.lock`) with generation verification and post-outcome crash/mismatch recovery (`scripts/workbench-holders.mjs`, `scripts/pack-install.mjs`, `scripts/workbench-agent.mjs`).
+- Added M3 in-flight review-round holder detection (independent of worker liveness), M2 pack-directory process detection (cwd, relative paths, symlinks, `-e`, `--mcp-config`) with strict PID+start exemptions and descendant/group model checks, and M1 direct-launcher refusal (`launchesClosed`) across `agent-launch.mjs`, `orchestrator/qa.mjs`, `qa-gpt-launch.mjs`, `code-review.mjs --request`, and `code-review-eval.mjs` (leaving sandboxed `ship-pr.mjs check` unchanged).
+
 ## [0.75.7] - 2026-12-21
 
 <!-- fragment: MONO-601 sha256:97247ad72389c909a9960285004a246f5139d67f76cfbe27c91eecbc4b32996c -->
