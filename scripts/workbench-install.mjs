@@ -867,9 +867,6 @@ export function restoreWorkbench(location, journal, rollbackOptions = {}) {
       rollbackOf: rollbackOptions.rollbackOf ?? currentPub?.number ?? null,
       codexIncompatibleWithPrior: preservePriorCodexIncompat,
       codexDeferred: preservePriorCodexDeferred,
-      codexMinCompatibleVersion: preservePriorCodexIncompat
-        ? (restoredPriorPub.codexMinCompatibleVersion ?? restoredPriorPub.version ?? null)
-        : null,
     });
     journal.rollbackPublicationNumber = rb.publication.number;
   } else if (Object.hasOwn(journal, 'previousPublicationRaw')) {

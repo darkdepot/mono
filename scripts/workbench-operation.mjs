@@ -1673,7 +1673,6 @@ export function publishRollbackPublication({
   ruleContentsFor = null,
   codexIncompatibleWithPrior = false,
   codexDeferred = false,
-  codexMinCompatibleVersion = null,
 }) {
   const realRoot = fs.realpathSync(path.resolve(root));
   const realHome = fs.realpathSync(path.resolve(home));
@@ -1699,7 +1698,7 @@ export function publishRollbackPublication({
     knownOrchestrators,
     codexIncompatibleWithPrior,
     codexDeferred,
-    codexMinCompatibleVersion,
+    inheritCodexIncompat: false,
   });
 
   // Mark rollback provenance explicitly without mutating readySha256 or prior files.

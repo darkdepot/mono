@@ -1332,7 +1332,7 @@ export async function runDeploy(command, request, clock = {}) {
         else if (t.failed) outcome = order[1];
         else if (t.recipe.kind === 'pack') {
           const installed = request.packResult;
-          const validOutcome = ['started', 'waiting', 'stopped', 'installed', 'rolled-back', 'rollback-incomplete', 'pause-restore-failed'].includes(installed?.outcome);
+          const validOutcome = ['started', 'waiting', 'stopped', 'installed', 'rolled-back', 'rollback-incomplete', 'pause-restore-failed', 'not-installed'].includes(installed?.outcome);
           need(!installed || validOutcome || (Boolean(installed.operationId) && installed.outcome == null), 'invalid pack install result');
           if (installed && !run.release) { run.release = true; persist(); }
           const verifyInstalledRelease = (rawResult, { opRec = null } = {}) => {
@@ -1395,7 +1395,7 @@ export async function runDeploy(command, request, clock = {}) {
             }
           } else {
             if (installed && ['started', 'waiting', 'rollback-incomplete', 'pause-restore-failed'].includes(installed.outcome)) return { state: 'waiting', outcome: null, open: true, detail: installed };
-            if (installed && installed.outcome === 'stopped') return { state: 'stopped', outcome: null, open: true, detail: installed };
+            if (installed && ['stopped', 'not-installed'].includes(installed.outcome)) return { state: 'stopped', outcome: null, open: true, detail: installed };
             if (!installed && isPackRelease()) return { state: 'stopped', outcome: null, open: true, reason: 'pack release requires packResult after verified installation or rollback; run stays open' };
             outcome = !installed ? order[3] : installed.outcome === 'installed' ? order[4] : order[0];
             if (installed?.outcome === 'installed') {

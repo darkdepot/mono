@@ -2948,20 +2948,20 @@ async function installMultiPlace(input, overrides = {}) {
                 for (const cp of deferredCodexPlaces) {
                   const priorTag = (() => { try { return codexRef(cp); } catch { return null; } })();
                   const priorTarget = priorTag ? (() => { try { return target(priorTag); } catch { return null; } })() : null;
-                  const priorVerifiedBefore = priorTarget ? inspectPlace(cp, priorTarget, true).verified : false;
                   const configPath = path.join(cp.place, 'config.toml');
                   const priorConfigRaw = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : null;
+                  const hadPriorRegistration = Boolean(priorTag || priorConfigRaw !== null);
                   let obs = inspectPlace(cp, expected, true);
                   let touched = false;
                   let failErr = null;
                   try {
-                    if (!obs.verified) {
-                      if (typeof deferredLoginChecker === 'function') {
-                        const lRes = deferredLoginChecker({ place: cp, kind: 'codex', env: options.env, home: options.home });
-                        if (lRes && lRes.ok === false) {
-                          throw new Error(lRes.reason || 'нужен вход Codex');
-                        }
+                    if (typeof deferredLoginChecker === 'function') {
+                      const lRes = deferredLoginChecker({ place: cp, kind: 'codex', env: options.env, home: options.home });
+                      if (lRes && lRes.ok === false) {
+                        throw new Error(lRes.reason || 'нужен вход Codex');
                       }
+                    }
+                    if (!obs.verified) {
                       touched = true;
                       put(cp, expected, options.env, null);
                       obs = inspectPlace(cp, expected, true);
@@ -2972,19 +2972,24 @@ async function installMultiPlace(input, overrides = {}) {
                   } catch (err) {
                     failErr = err;
                     allCodexUpdated = false;
-                    // Restore prior Codex registration/version if we mutated cp, and verify restoration!
-                    if (touched && priorVerifiedBefore && priorTarget) {
+                    // Restore prior Codex registration/version whenever we mutated an existing Codex setup,
+                    // even if an earlier `plugin list` check failed transiently, and verify restoration!
+                    if (touched && hadPriorRegistration) {
                       let restored = false;
-                      try {
-                        put(cp, priorTarget, options.env, null);
-                        restored = inspectPlace(cp, priorTarget, true).verified;
-                      } catch { restored = false; }
+                      if (priorTarget) {
+                        try {
+                          put(cp, priorTarget, options.env, null);
+                          restored = inspectPlace(cp, priorTarget, true).verified;
+                        } catch { restored = false; }
+                      }
                       if (!restored && priorConfigRaw !== null) {
                         try {
                           const tmpCfg = `${configPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
                           fs.writeFileSync(tmpCfg, priorConfigRaw, 'utf8');
                           fs.renameSync(tmpCfg, configPath);
-                          restored = inspectPlace(cp, priorTarget, true).verified;
+                          restored = priorTarget
+                            ? inspectPlace(cp, priorTarget, true).verified
+                            : (fs.existsSync(configPath) && fs.readFileSync(configPath, 'utf8') === priorConfigRaw);
                         } catch { restored = false; }
                       }
                       if (!restored) {

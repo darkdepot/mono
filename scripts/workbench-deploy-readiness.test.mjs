@@ -254,7 +254,7 @@ if(tool==='claude'){
  process.exit(0);
 }
 if(args[1]==='marketplace'){if(args[2]==='remove'){if(fs.existsSync(path.join(profile,'config.toml')))fs.unlinkSync(path.join(profile,'config.toml'));if(fault.codexWipeOnRemove){fs.rmSync(path.join(profile,'plugins/cache/mono-marketplace/mono'),{recursive:true,force:true})}process.exit(0)}const ref=args[args.indexOf('--ref')+1];if(fault.codexMarketplaceAddFail===true || fault.codexMarketplaceAddFail===ref){process.stderr.write('simulated codex marketplace add failure for '+ref+'\\n');process.exit(1)}fs.mkdirSync(profile,{recursive:true});fs.writeFileSync(path.join(profile,'config.toml'),'[marketplaces.mono-marketplace]\\nsource_type = "git"\\nsource = "https://github.com/darkdepot/mono.git"\\nref = "'+ref+'"\\n');process.exit(0)}
-if(args[1]==='list'){let list=[];if(fs.existsSync(path.join(profile,'config.toml'))){const f=installed();if(fs.existsSync(f))list=[{pluginId:'mono@mono-marketplace',enabled:true,version:fs.readFileSync(path.join(f,'VERSION'),'utf8').trim(),source:{source:'local',path:f}}]}console.log(JSON.stringify({installed:list}));process.exit(0)}
+if(args[1]==='list'){if(fault.codexListFail){process.stderr.write('simulated codex list error\\n');process.exit(1)}let list=[];if(fs.existsSync(path.join(profile,'config.toml'))){const f=installed();if(fs.existsSync(f))list=[{pluginId:'mono@mono-marketplace',enabled:true,version:fs.readFileSync(path.join(f,'VERSION'),'utf8').trim(),source:{source:'local',path:f}}]}console.log(JSON.stringify({installed:list}));process.exit(0)}
 const folder=installed(),v=path.basename(folder),r=releases['v'+v];
 fs.rmSync(path.join(profile,'plugins/cache/mono-marketplace/mono'),{recursive:true,force:true});fs.mkdirSync(path.dirname(folder),{recursive:true});fs.cpSync(r.folder,folder,{recursive:true,verbatimSymlinks:true});
 write(path.join(folder,'.codex-marketplace-install.json'),{revision:r.sha,ref_name:'v'+v});
@@ -918,7 +918,16 @@ test('T7.6: Astra round-1 regressions (#1-#6) — Codex restore/broken on post-c
   const op1b = readOperationById(f1.root, r1b.operationId);
   assert.equal(op1b?.codexStatus, 'broken');
 
-  // --- Blocker #2: Deploy accepts --detach (`outcome: 'started'`) and --operation-status (no `places`) ---
+  // Case 1c (round-2 #1): `plugin list` fails BEFORE remove + add fails -> MUST still restore config.toml and NEVER falsely claim installed/deferred when unverified!
+  const f1c = makeFakeWorkbenchEnv(t, 'mono-t7-b1c-');
+  assert.equal((await f1c.runInstall('v1.1.0')).outcome, 'installed');
+  f1c.setFault({ codexListFail: true, codexMarketplaceAddFail: 'v1.2.0' });
+  const r1c = await f1c.runInstall('v1.2.0', { codexOutsideWorkbench: true });
+  assert.equal(r1c.outcome, 'stopped', 'Round-2 #1: failed list + failed add must NOT return installed: ' + JSON.stringify(r1c));
+  assert.equal(r1c.codexStatus, 'broken');
+  assert.match(fs.readFileSync(path.join(f1c.codex, 'config.toml'), 'utf8'), /ref = "v1\.1\.0"/, 'Round-2 #1: prior config.toml registration MUST be restored even when initial list failed');
+
+  // --- Blocker #2: Deploy accepts --detach (`outcome: 'started'`) and --operation-status (no `places`, or `not-installed`) ---
   const d2 = makeDeployPackFixture(t);
   await d2.call('merge');
   const boot = currentBootUuid() ?? BOOT_A;
@@ -966,6 +975,19 @@ test('T7.6: Astra round-1 regressions (#1-#6) — Codex restore/broken on post-c
   });
   assert.equal(d1bOut.state, 'stopped', 'Blocker #1b: Deploy must reject codexStatus broken');
   assert.equal(d1bOut.open, true);
+
+  // Round-2 #2: Deploy accepts --operation-status with outcome: 'not-installed' -> returns stopped (not invalid pack install result)!
+  const d2ni = makeDeployPackFixture(t);
+  await d2ni.call('merge');
+  archiveClosedOperation(d2ni.root, {
+    schema: 1, id: 'op-b2-not-installed', tag: 'v1.2.0', version: '1.2.0', open: false, phase: 'closed',
+    outcome: 'not-installed', readyAt: null, collected: false, bootUuid: boot, reason: 'остановлено до замен',
+  });
+  const d2niOut = await d2ni.call('outcome', {
+    packResult: { code: 0, found: true, operationId: 'op-b2-not-installed', open: false, phase: 'closed', outcome: 'not-installed', collected: false },
+  });
+  assert.equal(d2niOut.state, 'stopped', 'Round-2 #2: Deploy must accept not-installed from --operation-status and return stopped: ' + JSON.stringify(d2niOut));
+  assert.equal(d2niOut.open, true);
 
   // --- Blocker #4: Agent/caller resuming П4 rollback via --operation-id WITHOUT repeating flag ---
   const f4 = makeFakeWorkbenchEnv(t, 'mono-t7-b4-');
@@ -1021,6 +1043,28 @@ test('T7.6: Astra round-1 regressions (#1-#6) — Codex restore/broken on post-c
     'Blocker #5 after rollback to 1.2: Codex 1.1 MUST STILL be blocked!',
   );
 
+  // Round-2 #5 reverse scenario: 1.1 -> 1.2 (COMPATIBLE, Codex stays 1.1) -> 1.3 (INCOMPATIBLE, fails -> rolls back to 1.2):
+  // rollback publication 1.2 must NOT inherit 1.3's ban, so Codex 1.1 stays ALLOWED!
+  const f5r = makeFakeWorkbenchEnv(t, 'mono-t7-b5r-');
+  assert.equal((await f5r.runInstall('v1.1.0')).outcome, 'installed');
+  f5r.setHostProcesses(() => [{ pid: 9501, command: 'codex', state: 'S', procStart: 's-codex-5r' }]);
+  const r5r_12 = await f5r.runInstall('v1.2.0', { codexOutsideWorkbench: true, codexIncompatibleWithPrior: false });
+  assert.equal(r5r_12.outcome, 'installed', JSON.stringify(r5r_12));
+  assert.equal(checkCodexCompatibility({ root: f5r.prodB, monoRoot: f5r.root, home: f5r.home, transport: 'codex-cli', packVersion: '1.1.0' }).allowed, true);
+  f5r.setRestartWatcher(async (folder, opts, desired) => {
+    if (desired.version === '1.3.0') throw new Error('fail incompatible 1.3 after switch');
+  });
+  const r5r_13rb = await f5r.runInstall('v1.3.0', { codexOutsideWorkbench: true, codexIncompatibleWithPrior: true });
+  assert.equal(r5r_13rb.outcome, 'rolled-back', 'Round-2 #5 reverse rollback: ' + JSON.stringify(r5r_13rb));
+  const pubAfter5r = readPublication(f5r.root, { home: f5r.home, mode: 'work', allowLegacyPub0: false });
+  assert.equal(pubAfter5r.version, '1.2.0');
+  assert.notEqual(pubAfter5r.codexIncompatibleWithPrior, true, 'Round-2 #5: rollback from incompatible 1.3 to compatible 1.2 must NOT inherit 1.3 ban');
+  assert.equal(
+    checkCodexCompatibility({ root: f5r.prodB, monoRoot: f5r.root, home: f5r.home, transport: 'codex-cli', packVersion: '1.1.0' }).allowed,
+    true,
+    'Round-2 #5: Codex 1.1 must be ALLOWED after rollback to compatible 1.2!',
+  );
+
   // --- Blocker #6: Default CLI checkLogin runs automatically without options.checkLogin ---
   const f6 = makeFakeWorkbenchEnv(t, 'mono-t7-b6-');
   assert.equal((await f6.runInstall('v1.1.0')).outcome, 'installed');
@@ -1039,4 +1083,19 @@ test('T7.6: Astra round-1 regressions (#1-#6) — Codex restore/broken on post-c
   const b6Calls = f6.readCalls().slice(callsBeforeB6);
   assert.ok(b6Calls.some(c => c.tool === 'claude' && c.args.includes('auth') && c.args.includes('status')), 'Blocker #6: real claude auth status --json must be called');
   assert.equal(b6Calls.filter(c => c.args[0] === '-p' || c.args[0] === 'exec').length, 0, 'Blocker #6: zero fresh sessions may run when defaultCheckLogin detects revoked login');
+
+  // Round-2 #6: Re-installing the SAME version with П4 when Codex login is revoked must check login BEFORE codex exec!
+  const f6c = makeFakeWorkbenchEnv(t, 'mono-t7-b6c-');
+  assert.equal((await f6c.runInstall('v1.1.0')).outcome, 'installed');
+  f6c.setFault({ codexLoggedOut: true });
+  const cliEnv6c = { ...f6c.env };
+  delete cliEnv6c.NODE_TEST_CONTEXT;
+  delete cliEnv6c.MONO_CLAUDE_LOGIN_CHECK;
+  const callsBefore6c = f6c.readCalls().length;
+  const r6c = await f6c.runInstall('v1.1.0', { codexOutsideWorkbench: true, env: cliEnv6c });
+  assert.equal(r6c.outcome, 'installed', 'Round-2 #6: Workbench installs while Codex stays deferred on revoked Codex login: ' + JSON.stringify(r6c));
+  assert.equal(r6c.codexDeferred, true);
+  const b6cCalls = f6c.readCalls().slice(callsBefore6c);
+  assert.ok(b6cCalls.some(c => c.tool === 'codex' && c.args[0] === 'login' && c.args[1] === 'status'), 'Round-2 #6: codex login status MUST run even on same-version П4 re-install');
+  assert.equal(b6cCalls.filter(c => c.tool === 'codex' && c.args[0] === 'exec').length, 0, 'Round-2 #6: zero codex exec fresh calls when Codex login is revoked');
 });
