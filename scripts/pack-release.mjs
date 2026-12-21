@@ -422,7 +422,7 @@ export function publishPackRelease({ root, repo, tag, commit = "HEAD", githubRep
     if (!verified.ok) throw new Error(`статус ${context} на ${sha} не подтверждён при чтении обратно`);
   }
   if (!existingTagCommit) git(repo, ["tag", tag, sha], env);
-  if (push) gitPush(repo, ["push", "origin", `refs/tags/${tag}`], env);
+  if (push) gitPush(repo, ["push", "--no-follow-tags", "origin", `refs/tags/${tag}`], env);
   return { ok: true, tag, commit: sha, tree, required: req.required, reason: req.reason, statusPosted: req.required, status, pushed: push };
 }
 

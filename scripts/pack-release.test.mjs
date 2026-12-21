@@ -639,3 +639,23 @@ if (process.argv[2] === "get") {
   assert.ok(seenWithHelper.includes(expectedAuth), `expected global credential.helper Basic auth, saw: ${JSON.stringify(seenWithHelper)}`);
   assert.match(fs.readFileSync(helperLog, "utf8"), /\bget\b/);
 });
+
+test("pack-release publish ignores global push.followTags=true and pushes only the requested tag", async t => {
+  const f = makeRepo(t);
+  const cmd = { command: process.execPath, args: ["check.mjs"] };
+  const extra = f.commitVersion("1.0.0-rc.1", { releaseVerification: true, verification: cmd, extraFiles: { "check.mjs": "console.log('ok');\n" } });
+  f.git(f.repo, "tag", "-a", "v1.0.0-rc.1", "-m", "unreleased rc", extra.sha);
+  const r101 = f.commitVersion("1.0.1", { releaseVerification: true, verification: cmd, extraFiles: { "check.mjs": "console.log('ok');\n" } });
+  await verifyPackRelease({ root: f.root, repo: f.repo, commit: r101.sha, runHost: localRunHost, env: f.env });
+
+  const tmpHome = path.join(f.tmp, "follow-home");
+  fs.mkdirSync(tmpHome, { recursive: true });
+  fs.writeFileSync(path.join(tmpHome, ".gitconfig"), "[push]\n\tfollowTags = true\n");
+  const env = { ...f.env, HOME: tmpHome, XDG_CONFIG_HOME: path.join(tmpHome, ".config"), GIT_CONFIG_NOSYSTEM: "1" };
+  delete env.GIT_CONFIG_GLOBAL;
+
+  const stub = fakeGh();
+  const pub = publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.0.1", commit: r101.sha, githubRepo: "example/mono", gh: stub.gh, env });
+  assert.equal(pub.ok, true);
+  assert.equal(f.git(f.bare, "tag", "-l"), "v1.0.1");
+});
