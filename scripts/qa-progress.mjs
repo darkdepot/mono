@@ -149,7 +149,8 @@ export function openQaPass(input) {
     const key = resumable ? progressKey({ config, issue, head, scope, expected }) : null;
     const mainVideo = input.recordingExtension === undefined ? input.mainVideo
       : path.join(path.dirname(file), `${scope}-${crypto.randomUUID()}.${input.recordingExtension}`);
-    const opened = recordQaLaunch({ ...input, mainVideo, kind: expected.kind ?? 'behavior' });
+    const opened = recordQaLaunch({ ...input, mainVideo, kind: expected.kind ?? 'behavior',
+      ...(expected.mode !== undefined ? { mode: expected.mode } : {}) });
     const progress = resumable ? startLocked({ file, expected, key, issue, head, scope, now, fresh: true, launchId: input.workbench && opened.launch.id }) : null;
     if (!resumable && archiveProgress(file, scope, now)) {
       fs.unlinkSync(file);
