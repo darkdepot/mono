@@ -116,19 +116,24 @@ function carriedPolish(root, project, issue) {
       && (mergedPolish(row) || kindedAt(row));
   });
 }
-function resolveLegacyPolish(root, issue, scope, expected, taskExpected, state) {
+function stateContext(state, issue, expected) {
   const task = object(state?.tasks?.[issue]) ? state.tasks[issue] : null;
   let project = null, row = null;
   if (typeof task?.project === 'string') {
     project = object(state?.projects?.[task.project]) ? state.projects[task.project] : null;
     row = project ? implementationRow(project, issue) : null;
-  } else if (task === null && scope === 'project' && typeof expected.project === 'string') {
+  } else if (task === null && typeof expected.project === 'string') {
     const candidate = object(state?.projects?.[expected.project]) ? state.projects[expected.project] : null;
     row = candidate ? implementationRow(candidate, issue) : null;
     if (row) project = candidate;
   }
-  const hasContext = task !== null || row !== null;
-  if (!hasContext) return { polish: expected.polish, allowMainFinal: false };
+  return task !== null || row !== null ? { task, project, row } : null;
+}
+function resolveLegacyPolish(root, issue, scope, expected, taskExpected, state, admissionState) {
+  const context = (admissionState && stateContext(admissionState, issue, expected))
+    ?? stateContext(state, issue, expected);
+  if (!context) return { polish: expected.polish, allowMainFinal: false };
+  const { task, project, row } = context;
   const targetPolish = task?.project === null ? task.polish === true : Boolean(row?.labels.includes(POLISH_LABEL));
   const taskPolish = Boolean(targetPolish && (scope === 'task'
     ? (kinded(expected.expectedItems) || expected.screenNoiseOnly === true)
@@ -140,7 +145,7 @@ function resolveLegacyPolish(root, issue, scope, expected, taskExpected, state) 
   return { polish, allowMainFinal: taskPolish };
 }
 
-function legacyPair(root, issue, head, scope, recipeSource, state) {
+function legacyPair(root, issue, head, scope, recipeSource, state, admissionState) {
   const dir = path.join(root, 'qa', issue, head);
   const reportFile = path.join(dir, `${scope}-report.json`), expectedFile = path.join(dir, `${scope}-expected.json`);
   if (fs.lstatSync(path.join(dir, `${scope}-launch.json`), { throwIfNoEntry: false })
@@ -151,7 +156,7 @@ function legacyPair(root, issue, head, scope, recipeSource, state) {
   const expected = readRegularJson(expectedFile);
   if (!expected) return null;
   const taskExpected = scope === 'project' ? readRegularJson(path.join(dir, 'task-expected.json')) : null;
-  const { polish, allowMainFinal } = resolveLegacyPolish(root, issue, scope, expected, taskExpected, state);
+  const { polish, allowMainFinal } = resolveLegacyPolish(root, issue, scope, expected, taskExpected, state, admissionState);
   const certMode = reportCertificate(report)?.mode;
   const mode = (expected.mode === undefined || expected.mode === 'ship') && allowMainFinal && certMode === 'main-final'
     ? 'main-final' : (expected.mode ?? 'ship');
@@ -163,7 +168,7 @@ function legacyPair(root, issue, head, scope, recipeSource, state) {
     ? reportPublicationDigests(report, bytes) : null;
 }
 
-function scanLegacyPublications(root, issues, recipeSource, state) {
+function scanLegacyPublications(root, issues, recipeSource, state, admissionState) {
   const passes = {};
   for (const issue of issues) {
     const issueDir = path.join(root, 'qa', issue);
@@ -172,7 +177,7 @@ function scanLegacyPublications(root, issues, recipeSource, state) {
       if (!row.isDirectory() || !QA_HEAD.test(row.name)) continue;
       for (const scope of ['task', 'project']) {
         try {
-          const pair = legacyPair(root, issue, row.name, scope, recipeSource, state);
+          const pair = legacyPair(root, issue, row.name, scope, recipeSource, state, admissionState);
           if (pair) passes[`${issue}/${row.name}/${scope}`] = pair;
         } catch { /* Missing or invalid evidence does not qualify for the exception. */ }
       }
@@ -191,7 +196,7 @@ export function legacyPublicationsAtAdmission(root, issues, recipeSource, state)
 
 export function recordLegacyQaPublications(entries) {
   const written = [], errors = [];
-  for (const { root, config } of entries) {
+  for (const { root, config, state: admissionState } of entries) {
     const file = path.join(root, LEGACY_PUBLICATIONS), boundary = `${file}.started`;
     try {
       if (fs.lstatSync(file, { throwIfNoEntry: false })) continue;
@@ -204,7 +209,7 @@ export function recordLegacyQaPublications(entries) {
         if (!writeInstallRecord(boundary, { version: 1 })) return writeInstallRecord(file, { version: 1, passes: {} });
         const qa = path.dirname(file);
         const issues = fs.readdirSync(qa, { withFileTypes: true }).filter(row => row.isDirectory() && QA_KEY.test(row.name)).map(row => row.name).sort();
-        return withTaskMutexes(root, issues, () => writeInstallRecord(file, scanLegacyPublications(root, issues, recipeSource, readQaState(root))));
+        return withTaskMutexes(root, issues, () => writeInstallRecord(file, scanLegacyPublications(root, issues, recipeSource, readQaState(root), admissionState)));
       });
       if (created) written.push(file);
     } catch (error) {

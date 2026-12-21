@@ -150,7 +150,7 @@ function isRecordedDowngrade(expected, before, journal = {}) {
 function withPackAdmission(options, expected, before, inspections, installLock, action, overrides = {}, journal = {}) {
   const settingsLock = settingsLockFile(options.config);
   const underSettings = check => withInstallerSettings(options, installLock, check);
-  const guardedAction = () => { checkPackReleaseVerification(options, expected, overrides); return action(); };
+  const guardedAction = state => { checkPackReleaseVerification(options, expected, overrides); return action(state); };
   const connected = config => qaBeforeMerge(config) && qaRecipeSource(config);
   const record = underSettings(() => {
     const config = readGateConfig(options.config);
@@ -201,7 +201,7 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
       requireQaPassed({ root: options.root, config, issue: record.issue, head: record.head, shipCertificate: shipCertificateCore(certificate),
         state, legacyPublications: legacyPublicationsAtAdmission(options.root, issues, recipeSource, state) });
     }
-    return guardedAction();
+    return guardedAction(state);
   }));
 }
 
@@ -1139,11 +1139,11 @@ async function installMultiPlace(input, overrides = {}) {
       try {
         if (progress.phase !== 'rollback' && options.wave && !closedWave && (await host.verifyDrain(drainArgs, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain verify refused installation');
         if (progress.phase !== 'rollback') {
-          let admitted = false, verifyWorkbench;
+          let admitted = false, admittedState, verifyWorkbench;
           try {
             const current = places.map(place => ({ ...place, entries: installedEntries(place, options.env, options.wave) }));
             const inspections = places.map(place => inspect(place, expected, options));
-            admit(() => {
+            admit(state => {
               if (canonical(workbenchLocation(options)) !== canonical(wb))
                 throw new Error('Workbench: product changed during installation');
               if (wb) checkInstallPaths(wb, expected, [...places, { kind: 'codex', place: activeCodex }]);
@@ -1151,13 +1151,15 @@ async function installMultiPlace(input, overrides = {}) {
               // proves the copies that we are about to replace.
               for (const place of current) if (place.kind === 'codex') previousState(place);
               admitted = true;
+              admittedState = state;
               // Synchronous replacements hold Deploy's QA and settings locks
               // until the final place has been verified.
               reconcile(false);
               if (wb) verifyWorkbench = publishWorkbench(wb, progress.workbench, persist, result.places, expected);
             }, inspections, current);
             if (expected.tree.has('scripts/qa-publication.mjs')) {
-              const recorded = recordLegacyQaPublications(watcherConfigs);
+              const recorded = recordLegacyQaPublications(watcherConfigs.map(entry =>
+                entry.root === root && admittedState ? { ...entry, state: admittedState } : entry));
               result.legacyQaPublications = recorded.written;
               if (recorded.errors.length) throw new Error(`legacy QA snapshot: ${recorded.errors.join('; ')}`);
             }
