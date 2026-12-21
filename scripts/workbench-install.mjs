@@ -839,6 +839,20 @@ export function restoreWorkbench(location, journal, rollbackOptions = {}) {
         return null;
       }
     })();
+    const restoredPriorPub = (() => {
+      if (journal.previousPublicationRaw) {
+        try { return JSON.parse(journal.previousPublicationRaw); }
+        catch { return null; }
+      }
+      return currentPub?.version === priorReadyObj.version ? currentPub : null;
+    })();
+    // T7 (П5): When rolling back to a prior publication that itself carried an unresolved
+    // Codex incompatibility (e.g. 1.1 Codex deferred -> 1.2 incompat -> 1.3 failed -> rollback to 1.2),
+    // preserve its codexIncompatibleWithPrior / codexDeferred / codexMinCompatibleVersion!
+    const preservePriorCodexIncompat = Boolean(
+      restoredPriorPub?.codexIncompatibleWithPrior === true && restoredPriorPub?.codexDeferred === true,
+    );
+    const preservePriorCodexDeferred = Boolean(restoredPriorPub?.codexDeferred === true);
     const rb = publishRollbackPublication({
       root: location.root,
       home: location.home,
@@ -851,6 +865,11 @@ export function restoreWorkbench(location, journal, rollbackOptions = {}) {
       forcedNumber: rollbackOptions.forcedNumber ?? null,
       knownOrchestrators: rollbackOptions.knownOrchestrators ?? [],
       rollbackOf: rollbackOptions.rollbackOf ?? currentPub?.number ?? null,
+      codexIncompatibleWithPrior: preservePriorCodexIncompat,
+      codexDeferred: preservePriorCodexDeferred,
+      codexMinCompatibleVersion: preservePriorCodexIncompat
+        ? (restoredPriorPub.codexMinCompatibleVersion ?? restoredPriorPub.version ?? null)
+        : null,
     });
     journal.rollbackPublicationNumber = rb.publication.number;
   } else if (Object.hasOwn(journal, 'previousPublicationRaw')) {

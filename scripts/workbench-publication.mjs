@@ -1040,6 +1040,7 @@ export function preparePublication({
   knownOrchestrators = [],
   codexIncompatibleWithPrior = false,
   codexDeferred = false,
+  codexMinCompatibleVersion = null,
 }) {
   const realRoot = fs.realpathSync(root);
   if (!['work', 'probe'].includes(mode)) throw new Error('неверный режим публикации: ' + mode);
@@ -1062,6 +1063,13 @@ export function preparePublication({
   }
   const profiles = Object.keys(packRoots).sort();
   if (!profiles.length) throw new Error('в публикации нет профилей Claude');
+  // T7 (П5): Carry forward unresolved Codex incompatibility across subsequent П4 upgrades
+  // while Codex remains deferred on an older version, and preserve explicit rollback compatibility bounds.
+  const inheritedIncompat = Boolean(codexDeferred && prior?.codexDeferred === true && prior?.codexIncompatibleWithPrior === true);
+  const effectiveCodexIncompat = Boolean(codexIncompatibleWithPrior || inheritedIncompat);
+  const effectiveMinCompat = effectiveCodexIncompat
+    ? (codexMinCompatibleVersion ?? (codexIncompatibleWithPrior ? ready.version : (prior?.codexMinCompatibleVersion ?? prior?.version ?? ready.version)))
+    : null;
   const pub = {
     schema: PUBLICATION_SCHEMA,
     root: realRoot,
@@ -1085,7 +1093,8 @@ export function preparePublication({
     testIds: collected.testIds,
     testPairs: collected.testPairs,
     conflictingTestIds: collected.conflictingTestIds,
-    ...(codexIncompatibleWithPrior ? { codexIncompatibleWithPrior: true } : {}),
+    ...(effectiveCodexIncompat ? { codexIncompatibleWithPrior: true } : {}),
+    ...(effectiveMinCompat ? { codexMinCompatibleVersion: effectiveMinCompat } : {}),
     ...(codexDeferred ? { codexDeferred: true } : {}),
     previous: prior ? {
       number: prior.number,
@@ -1109,8 +1118,13 @@ export function setPublicationCodexDeferred(root, deferred, { home = os.homedir(
   const pub = readPublication(realRoot, { home, mode, allowLegacyPub0: false });
   if (!pub) return null;
   const updated = { ...pub };
-  if (deferred) updated.codexDeferred = true;
-  else delete updated.codexDeferred;
+  if (deferred) {
+    updated.codexDeferred = true;
+  } else {
+    delete updated.codexDeferred;
+    delete updated.codexIncompatibleWithPrior;
+    delete updated.codexMinCompatibleVersion;
+  }
   const file = publicationPath(realRoot);
   atomicJson(file, updated);
   const check = readPublication(realRoot, { home, mode, allowLegacyPub0: false });

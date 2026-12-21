@@ -221,6 +221,15 @@ const fault=fs.existsSync(process.env.FAKE_FAULT)?read(process.env.FAKE_FAULT):{
 const profile=tool==='claude'?(process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude')):process.env.CODEX_HOME;
 fs.appendFileSync(process.env.FAKE_CALLS, JSON.stringify({ tool, args, profile }) + '\\n');
 const installed=()=>{if(tool==='claude')return read(path.join(profile,'plugins/installed_plugins.json')).plugins['mono@mono-marketplace'][0].installPath; const v=/ref = "([^"]+)"/.exec(fs.readFileSync(path.join(profile,'config.toml'),'utf8'))[1];return path.join(profile,'plugins/cache/mono-marketplace/mono',releases[v].version)};
+if(tool==='claude' && args.includes('auth') && args.includes('status')){
+  const outLoggedIn = !(fault.claudeLoggedOut === true || (typeof fault.claudeLoggedOut === 'string' && profile.endsWith(fault.claudeLoggedOut)));
+  console.log(JSON.stringify({ loggedIn: outLoggedIn, authMethod: outLoggedIn ? 'claude.ai' : 'none' }));
+  process.exit(outLoggedIn ? 0 : 1);
+}
+if(tool==='codex' && args[0]==='login' && args[1]==='status'){
+  if(fault.codexLoggedOut){console.log('Not logged in');process.exit(1)}
+  console.log('Logged in using ChatGPT');process.exit(0);
+}
 if(args[0]==='-p'&&tool==='claude'){
   if(fault.freshFailAt && (fault.freshFailAt===profile || profile.endsWith(fault.freshFailAt))){process.stderr.write('simulated fresh failure\\n');process.exit(1)}
   console.log(JSON.stringify({type:'system',subtype:'init',plugins:[{name:'mono',path:installed(),source:'mono@mono-marketplace'}],skills:['mono:ship']}));
@@ -244,7 +253,7 @@ if(tool==='claude'){
  write(path.join(profile,'plugins/installed_plugins.json'),{version:2,plugins:{...old,'mono@mono-marketplace':[{scope:'user',installPath:dest,version:r.version,gitCommitSha:r.sha}]}});
  process.exit(0);
 }
-if(args[1]==='marketplace'){if(args[2]==='remove'){if(fs.existsSync(path.join(profile,'config.toml')))fs.unlinkSync(path.join(profile,'config.toml'));process.exit(0)}const ref=args[args.indexOf('--ref')+1];fs.mkdirSync(profile,{recursive:true});fs.writeFileSync(path.join(profile,'config.toml'),'[marketplaces.mono-marketplace]\\nsource_type = "git"\\nsource = "https://github.com/darkdepot/mono.git"\\nref = "'+ref+'"\\n');process.exit(0)}
+if(args[1]==='marketplace'){if(args[2]==='remove'){if(fs.existsSync(path.join(profile,'config.toml')))fs.unlinkSync(path.join(profile,'config.toml'));if(fault.codexWipeOnRemove){fs.rmSync(path.join(profile,'plugins/cache/mono-marketplace/mono'),{recursive:true,force:true})}process.exit(0)}const ref=args[args.indexOf('--ref')+1];if(fault.codexMarketplaceAddFail===true || fault.codexMarketplaceAddFail===ref){process.stderr.write('simulated codex marketplace add failure for '+ref+'\\n');process.exit(1)}fs.mkdirSync(profile,{recursive:true});fs.writeFileSync(path.join(profile,'config.toml'),'[marketplaces.mono-marketplace]\\nsource_type = "git"\\nsource = "https://github.com/darkdepot/mono.git"\\nref = "'+ref+'"\\n');process.exit(0)}
 if(args[1]==='list'){let list=[];if(fs.existsSync(path.join(profile,'config.toml'))){const f=installed();if(fs.existsSync(f))list=[{pluginId:'mono@mono-marketplace',enabled:true,version:fs.readFileSync(path.join(f,'VERSION'),'utf8').trim(),source:{source:'local',path:f}}]}console.log(JSON.stringify({installed:list}));process.exit(0)}
 const folder=installed(),v=path.basename(folder),r=releases['v'+v];
 fs.rmSync(path.join(profile,'plugins/cache/mono-marketplace/mono'),{recursive:true,force:true});fs.mkdirSync(path.dirname(folder),{recursive:true});fs.cpSync(r.folder,folder,{recursive:true,verbatimSymlinks:true});
@@ -791,13 +800,21 @@ test('T7.5: Probes 19, 21, 27, 29 — Crash resume rows (intent-without-phase, p
   const rResumedPostDec = await f.runInstall('v1.2.0');
   assert.equal(rResumedPostDec.outcome, 'installed', 'Probe 19 row 4 resume: ' + JSON.stringify(rResumedPostDec));
   assert.equal(rResumedPostDec.finalizedWithoutReplacement, true);
+  assert.equal(rResumedPostDec.places.length, 3, 'Blocker #3 row 4: resumed post-decision MUST return verified places');
   assert.equal(
     f.readCalls().slice(callsBeforePostDec).filter(c => ['update', 'install', 'add', '-p', 'exec'].includes(c.args[1] ?? c.args[0])).length,
     0,
     'Probe 19 row 4: zero replacement or fresh commands when resuming after decision',
   );
   assert.equal(checkOperationEntryBan(f.root).blocked, false, 'Probe 27: role entry open after readyAt');
-  assert.equal(readJson(path.join(f.root, 'landing/install/v1.2.0.progress.json')).outcome, 'installed', 'Probe 29: progress.outcome written after readyAt');
+  const prog120AfterRow4 = readJson(path.join(f.root, 'landing/install/v1.2.0.progress.json'));
+  assert.equal(prog120AfterRow4.outcome, 'installed', 'Probe 29: progress.outcome written after readyAt');
+  assert.equal(prog120AfterRow4.places?.length, 3, 'Blocker #3 row 4: progress.places written on post-decision resume');
+  execFileSync(process.execPath, [
+    '-e',
+    `import { verifyWorkbenchRelease } from ${JSON.stringify(path.join(f.releases['v1.2.0'].folder, 'scripts/workbench-install.mjs'))};
+     verifyWorkbenchRelease(${JSON.stringify({ home: f.home, root: f.root, config: f.config, required: true })}, ${JSON.stringify(rResumedPostDec)}, '1.2.0', ${JSON.stringify(f.releases['v1.2.0'].sha)});`,
+  ], { env: f.env, stdio: 'pipe' });
 
   // --- Probe 19 row 5: crash between readyAt and writing progress.outcome -> finishes with 0 replacements! ---
   let crashBeforeOutcome = true;
@@ -822,9 +839,17 @@ test('T7.5: Probes 19, 21, 27, 29 — Crash resume rows (intent-without-phase, p
   const rResumedRow5 = await f.runInstall('v1.3.0');
   assert.equal(rResumedRow5.outcome, 'installed', 'Probe 19 row 5 resume: ' + JSON.stringify(rResumedRow5));
   assert.equal(rResumedRow5.finalizedWithoutReplacement, true);
+  assert.equal(rResumedRow5.places.length, 3, 'Blocker #3 row 5: resumed post-readyAt MUST return verified places');
   assert.equal(f.readCalls().slice(callsBeforeRow5).length, 0, 'Probe 19 row 5: zero CLI calls on post-readyAt outcome write');
-  assert.equal(readJson(path.join(f.root, 'landing/install/v1.3.0.progress.json')).outcome, 'installed');
+  const prog130AfterRow5 = readJson(path.join(f.root, 'landing/install/v1.3.0.progress.json'));
+  assert.equal(prog130AfterRow5.outcome, 'installed');
+  assert.equal(prog130AfterRow5.places?.length, 3, 'Blocker #3 row 5: progress.places written on post-readyAt resume');
   closeOperation(f.root, opRow5.id, { outcome: 'installed', collected: true, exitKind: 'handedOver', removeActiveFile: true });
+  execFileSync(process.execPath, [
+    '-e',
+    `import { verifyWorkbenchRelease } from ${JSON.stringify(path.join(f.releases['v1.3.0'].folder, 'scripts/workbench-install.mjs'))};
+     verifyWorkbenchRelease(${JSON.stringify({ home: f.home, root: f.root, config: f.config, required: true })}, ${JSON.stringify(rResumedRow5)}, '1.3.0', ${JSON.stringify(f.releases['v1.3.0'].sha)});`,
+  ], { env: f.env, stdio: 'pipe' });
 
   // --- Probe 19 row 2: rollbackIntent written in operation.json while progress.phase is still 'install' ---
   const opRow2 = createOperation(f.root, {
@@ -869,4 +894,149 @@ test('T7.5: Probes 19, 21, 27, 29 — Crash resume rows (intent-without-phase, p
   const pollCheck = inspectSessionTurnBoundary({ configDir: f.claude, claudeId: '33333333-3333-4333-8333-333333333333', journalFile: jPolling, checkAlive: false });
   assert.equal(pollCheck.alive, true);
   assert.equal(pollCheck.holding, true, 'Probe 21 negative: chat actively polling outcome holds U5');
+});
+
+test('T7.6: Astra round-1 regressions (#1-#6) — Codex restore/broken on post-collection add fail, Deploy --detach/--operation-status, П4 inherit on --operation-id rollback, П5 preserved across rollback, and default CLI checkLogin', async t => {
+  // --- Blocker #1: Post-collection Codex marketplace add failure after remove ---
+  const f1 = makeFakeWorkbenchEnv(t, 'mono-t7-b1-');
+  assert.equal((await f1.runInstall('v1.1.0')).outcome, 'installed');
+  // Case 1a: marketplace add fails for v1.2.0 ONLY -> installer restores v1.1.0 registration and honestly defers Codex!
+  f1.setFault({ codexMarketplaceAddFail: 'v1.2.0' });
+  const r1a = await f1.runInstall('v1.2.0', { codexOutsideWorkbench: true });
+  assert.equal(r1a.outcome, 'installed', 'Blocker #1a: restored prior Codex allows clean deferred install: ' + JSON.stringify(r1a));
+  assert.equal(r1a.codexDeferred, true);
+  assert.equal(r1a.codexStatus, 'deferred');
+  assert.match(fs.readFileSync(path.join(f1.codex, 'config.toml'), 'utf8'), /ref = "v1\.1\.0"/, 'Blocker #1a: prior Codex v1.1.0 registration MUST be restored on disk');
+
+  // Case 1b: marketplace remove wipes cache AND add fails for all refs -> restoration fails -> NOT installed / NOT «Codex отложен», Deploy returns stopped!
+  f1.setFault({ codexMarketplaceAddFail: true, codexWipeOnRemove: true });
+  const r1b = await f1.runInstall('v1.3.0', { codexOutsideWorkbench: true });
+  assert.equal(r1b.outcome, 'stopped', 'Blocker #1b: lost Codex registration MUST NOT return installed: ' + JSON.stringify(r1b));
+  assert.equal(r1b.codexStatus, 'broken');
+  assert.equal(r1b.codexRestoreFailed, true);
+  assert.notEqual(r1b.codexDeferredReason, 'Codex отложен');
+  const op1b = readOperationById(f1.root, r1b.operationId);
+  assert.equal(op1b?.codexStatus, 'broken');
+
+  // --- Blocker #2: Deploy accepts --detach (`outcome: 'started'`) and --operation-status (no `places`) ---
+  const d2 = makeDeployPackFixture(t);
+  await d2.call('merge');
+  const boot = currentBootUuid() ?? BOOT_A;
+  const op2Id = 'op-b2-detach';
+  const op2Places = [{ place: '/tmp/fake-p', kind: 'claude', verified: true, expected: '1.2.0', actual: '1.2.0' }];
+  atomicJson(operationPath(d2.root), {
+    schema: 1, id: op2Id, tag: 'v1.2.0', version: '1.2.0', open: true, phase: 'waiting',
+    outcome: null, readyAt: null, collected: false, bootUuid: boot,
+  });
+  const d2Started = await d2.call('outcome', {
+    packResult: { code: 0, started: true, outcome: 'started', operationId: op2Id, pid: 12345 },
+  });
+  assert.equal(d2Started.state, 'waiting', 'Blocker #2: Deploy must accept --detach outcome started: ' + JSON.stringify(d2Started));
+  assert.equal(d2Started.open, true);
+  // Also accept --operation-status with outcome: null while open!
+  const d2StatusOpen = await d2.call('outcome', {
+    packResult: { code: 0, found: true, operationId: op2Id, open: true, phase: 'waiting', outcome: null },
+  });
+  assert.equal(d2StatusOpen.state, 'waiting', 'Blocker #2: Deploy must accept --operation-status with outcome null');
+  // Archive closed op WITH op.places and verify Deploy closes release even when packResult omits places!
+  fs.unlinkSync(operationPath(d2.root));
+  archiveClosedOperation(d2.root, {
+    schema: 1, id: op2Id, tag: 'v1.2.0', version: '1.2.0', open: false, phase: 'closed',
+    outcome: 'installed', readyAt: new Date(T).toISOString(), collected: true, bootUuid: boot,
+    places: op2Places,
+  });
+  const d2Done = await d2.call('outcome', {
+    packResult: { code: 0, found: true, operationId: op2Id, open: false, phase: 'closed', outcome: 'installed', collected: true },
+  });
+  assert.equal(d2Done.state, 'closed', 'Blocker #2: Deploy must hydrate places from archived operation when --operation-status omits places: ' + JSON.stringify(d2Done));
+  assert.equal(d2Done.outcome, 'выкатили и проверили');
+
+  // Also verify Deploy rejects broken Codex operation (Blocker #1b) as stopped!
+  const d1b = makeDeployPackFixture(t);
+  await d1b.call('merge');
+  archiveClosedOperation(d1b.root, {
+    schema: 1, id: 'op-b1-broken', tag: 'v1.2.0', version: '1.2.0', open: false, phase: 'closed',
+    outcome: 'installed', readyAt: new Date(T).toISOString(), collected: true, bootUuid: boot,
+    codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'broken',
+    codexDeferredReason: 'обновление Codex не завершено, прежняя регистрация не восстановлена',
+    places: op2Places,
+  });
+  const d1bOut = await d1b.call('outcome', {
+    packResult: { outcome: 'installed', operationId: 'op-b1-broken', places: op2Places },
+  });
+  assert.equal(d1bOut.state, 'stopped', 'Blocker #1b: Deploy must reject codexStatus broken');
+  assert.equal(d1bOut.open, true);
+
+  // --- Blocker #4: Agent/caller resuming П4 rollback via --operation-id WITHOUT repeating flag ---
+  const f4 = makeFakeWorkbenchEnv(t, 'mono-t7-b4-');
+  assert.equal((await f4.runInstall('v1.1.0')).outcome, 'installed');
+  // Keep Codex LIVE and fail v1.2.0 with П4 + revoked login during rollback so op remains open in rollback-incomplete!
+  f4.setHostProcesses(() => [{ pid: 9400, command: 'codex', state: 'S', procStart: 's-codex-4' }]);
+  let f4Login = false;
+  f4.setRestartWatcher(async (folder, opts, desired) => {
+    if (desired.version === '1.2.0') throw new Error('trigger П4 rollback');
+  });
+  const r4Inc = await f4.runInstall('v1.2.0', {
+    codexOutsideWorkbench: true,
+    checkLogin: () => f4Login ? { ok: true } : { ok: false, reason: 'нужен вход' },
+  });
+  assert.equal(r4Inc.outcome, 'rollback-incomplete', 'Blocker #4 prep: ' + JSON.stringify(r4Inc));
+  assert.equal(readOperation(f4.root)?.codexOutsideWorkbench, true);
+  // Resume via --operation-id WITHOUT codexOutsideWorkbench flag while Codex is STILL live!
+  f4Login = true;
+  f4.setRestartWatcher(async () => {});
+  const r4Resume = await f4.runInstall('v1.2.0', {
+    operationId: r4Inc.operationId,
+    mode: 'rollback',
+    // intentionally omit codexOutsideWorkbench!
+    checkLogin: () => ({ ok: true }),
+  });
+  assert.equal(r4Resume.outcome, 'rolled-back', 'Blocker #4: --operation-id rollback must inherit П4 without re-adding Codex: ' + JSON.stringify(r4Resume));
+
+  // --- Blocker #5: Rollback 1.3 -> 1.2 preserves 1.2's П5 incompatibility against deferred Codex 1.1 ---
+  const f5 = makeFakeWorkbenchEnv(t, 'mono-t7-b5-');
+  assert.equal((await f5.runInstall('v1.1.0')).outcome, 'installed');
+  f5.setHostProcesses(() => [{ pid: 9500, command: 'codex', state: 'S', procStart: 's-codex-5' }]);
+  // Step 1: 1.1 -> 1.2 with П4 + П5 incompatible (Codex stays at 1.1.0).
+  const r5_12 = await f5.runInstall('v1.2.0', { codexOutsideWorkbench: true, codexIncompatibleWithPrior: true });
+  assert.equal(r5_12.outcome, 'installed', JSON.stringify(r5_12));
+  assert.throws(
+    () => checkCodexCompatibility({ root: f5.prodB, monoRoot: f5.root, home: f5.home, transport: 'codex-cli', packVersion: '1.1.0' }),
+    err => err.code === 'ECODEXINCOMPAT',
+    'Blocker #5 before 1.3: Codex 1.1 blocked on 1.2',
+  );
+  // Step 2: 1.2 -> 1.3 with П4 (compatible with 1.2, so codexIncompatibleWithPrior=false), fails after switch -> rolls back to 1.2!
+  f5.setRestartWatcher(async (folder, opts, desired) => {
+    if (desired.version === '1.3.0') throw new Error('fail 1.3 after switch');
+  });
+  const r5_13rb = await f5.runInstall('v1.3.0', { codexOutsideWorkbench: true, codexIncompatibleWithPrior: false });
+  assert.equal(r5_13rb.outcome, 'rolled-back', 'Blocker #5 rollback 1.3->1.2: ' + JSON.stringify(r5_13rb));
+  const pubAfter5 = readPublication(f5.root, { home: f5.home, mode: 'work', allowLegacyPub0: false });
+  assert.equal(pubAfter5.version, '1.2.0');
+  assert.equal(pubAfter5.codexIncompatibleWithPrior, true, 'Blocker #5: rollback to 1.2 MUST keep codexIncompatibleWithPrior=true');
+  assert.equal(pubAfter5.codexDeferred, true, 'Blocker #5: rollback to 1.2 MUST keep codexDeferred=true');
+  assert.throws(
+    () => checkCodexCompatibility({ root: f5.prodB, monoRoot: f5.root, home: f5.home, transport: 'codex-cli', packVersion: '1.1.0' }),
+    err => err.code === 'ECODEXINCOMPAT',
+    'Blocker #5 after rollback to 1.2: Codex 1.1 MUST STILL be blocked!',
+  );
+
+  // --- Blocker #6: Default CLI checkLogin runs automatically without options.checkLogin ---
+  const f6 = makeFakeWorkbenchEnv(t, 'mono-t7-b6-');
+  assert.equal((await f6.runInstall('v1.1.0')).outcome, 'installed');
+  f6.setFault({ claudeLoggedOut: true });
+  const cliEnv = { ...f6.env };
+  delete cliEnv.NODE_TEST_CONTEXT;
+  delete cliEnv.MONO_CLAUDE_LOGIN_CHECK;
+  // Run installer with cleaned env and NO checkLogin passed -> exercises defaultCheckLogin!
+  const callsBeforeB6 = f6.readCalls().length;
+  f6.setRestartWatcher(async (folder, opts, desired) => {
+    if (desired.version === '1.2.0') throw new Error('trigger rollback');
+  });
+  const r6 = await f6.runInstall('v1.2.0', { env: cliEnv });
+  assert.equal(r6.outcome, 'rollback-incomplete', 'Blocker #6: defaultCheckLogin stops rollback with rollback-incomplete when CLI auth status reports loggedIn=false: ' + JSON.stringify(r6));
+  assert.match(r6.reason, /нужен вход/u);
+  const b6Calls = f6.readCalls().slice(callsBeforeB6);
+  assert.ok(b6Calls.some(c => c.tool === 'claude' && c.args.includes('auth') && c.args.includes('status')), 'Blocker #6: real claude auth status --json must be called');
+  assert.equal(b6Calls.filter(c => c.args[0] === '-p' || c.args[0] === 'exec').length, 0, 'Blocker #6: zero fresh sessions may run when defaultCheckLogin detects revoked login');
 });

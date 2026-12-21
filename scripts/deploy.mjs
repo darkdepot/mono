@@ -1332,8 +1332,40 @@ export async function runDeploy(command, request, clock = {}) {
         else if (t.failed) outcome = order[1];
         else if (t.recipe.kind === 'pack') {
           const installed = request.packResult;
-          need(!installed || ['waiting', 'stopped', 'installed', 'rolled-back', 'rollback-incomplete', 'pause-restore-failed'].includes(installed.outcome), 'invalid pack install result');
+          const validOutcome = ['started', 'waiting', 'stopped', 'installed', 'rolled-back', 'rollback-incomplete', 'pause-restore-failed'].includes(installed?.outcome);
+          need(!installed || validOutcome || (Boolean(installed.operationId) && installed.outcome == null), 'invalid pack install result');
           if (installed && !run.release) { run.release = true; persist(); }
+          const verifyInstalledRelease = (rawResult, { opRec = null } = {}) => {
+            let effectivePlaces = Array.isArray(rawResult?.places) && rawResult.places.length ? rawResult.places : null;
+            let effectiveWorkbench = rawResult?.workbench ?? opRec?.workbench ?? null;
+            if (!effectivePlaces && Array.isArray(opRec?.places) && opRec.places.length) effectivePlaces = opRec.places;
+            if ((!effectivePlaces || !effectiveWorkbench) && opRec?.tag) {
+              const progFile = path.join(request.root, 'landing/install', `${opRec.tag}.progress.json`);
+              if (fs.existsSync(progFile)) {
+                try {
+                  const prog = readJson(progFile);
+                  if (!effectivePlaces && Array.isArray(prog?.places) && prog.places.length) effectivePlaces = prog.places;
+                  if (!effectiveWorkbench && prog?.workbench?.active) effectiveWorkbench = prog.workbench.active;
+                } catch { /* fall through to validation error */ }
+              }
+            }
+            effectivePlaces ??= [];
+            const placesForCheck = opRec?.codexOutsideWorkbench && opRec?.codexDeferred
+              ? effectivePlaces.filter(place => place.kind !== 'codex')
+              : effectivePlaces;
+            const version = placesForCheck[0]?.expected;
+            need(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version ?? '') && placesForCheck.length > 0 && placesForCheck.every(place => place.verified && place.expected === version && place.actual === version), 'release places must verify one installed version');
+            const sha = gh(`repos/${run.repo}/commits/v${version}`).sha;
+            need(follows(deploySha, sha), 'installed release does not contain this merge');
+            const checkPayload = { ...rawResult, places: effectivePlaces, ...(effectiveWorkbench ? { workbench: effectiveWorkbench } : {}) };
+            try {
+              underSettings(() => verifyWorkbenchRelease({ home: os.homedir(), root: request.root, config: request.config, required: run.workbenchRequired }, checkPayload, version, sha));
+            } catch (error) {
+              return { ok: false, stopped: { state: 'stopped', outcome: null, open: true, ...(opRec ? { operationId: opRec.id } : {}), reason: error.message } };
+            }
+            t.proof = { id: sha, places: effectivePlaces, ...(opRec ? { operationId: opRec.id } : {}) }; persist();
+            return { ok: true };
+          };
           // T7 («Deploy» table): when packResult carries operationId, operation.json (or its archived record)
           // is the sole source of truth for waiting / collecting / collected / rolled-back / stopped.
           if (installed?.operationId) {
@@ -1347,43 +1379,28 @@ export async function runDeploy(command, request, clock = {}) {
               }
               return { state: 'collecting', outcome: null, open: true, operationId: opRec.id, reason: opRec.reason ?? 'идёт сбор принятий публикации', detail: installed };
             }
+            if (opRec.codexStatus === 'broken') {
+              return { state: 'stopped', outcome: null, open: true, operationId: opRec.id, reason: opRec.codexDeferredReason ?? opRec.reason ?? 'регистрация Codex не восстановлена', detail: installed };
+            }
             if (opRec.outcome === 'rolled-back') {
               outcome = order[0];
-              t.proof = { id: installed.places?.map(place => place.actual).join(','), places: installed.places, operationId: opRec.id }; persist();
+              const rbPlaces = (Array.isArray(installed.places) && installed.places.length) ? installed.places : (opRec.places ?? installed.places);
+              t.proof = { id: rbPlaces?.map(place => place.actual).join(','), places: rbPlaces, operationId: opRec.id }; persist();
             } else if (opRec.outcome === 'installed' && opRec.collected === true) {
               outcome = order[4];
-              const placesForCheck = opRec.codexOutsideWorkbench && opRec.codexDeferred
-                ? (installed.places ?? []).filter(place => place.kind !== 'codex')
-                : (installed.places ?? []);
-              const version = placesForCheck[0]?.expected;
-              need(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version ?? '') && placesForCheck.length > 0 && placesForCheck.every(place => place.verified && place.expected === version && place.actual === version), 'release places must verify one installed version');
-              const sha = gh(`repos/${run.repo}/commits/v${version}`).sha;
-              need(follows(deploySha, sha), 'installed release does not contain this merge');
-              try {
-                underSettings(() => verifyWorkbenchRelease({ home: os.homedir(), root: request.root, config: request.config, required: run.workbenchRequired }, installed, version, sha));
-              } catch (error) {
-                return { state: 'stopped', outcome: null, open: true, operationId: opRec.id, reason: error.message };
-              }
-              t.proof = { id: sha, places: installed.places, operationId: opRec.id }; persist();
+              const check = verifyInstalledRelease(installed, { opRec });
+              if (!check.ok) return check.stopped;
             } else {
               return { state: 'stopped', outcome: null, open: true, operationId: opRec.id, reason: opRec.reason ?? installed.reason ?? `операция ${opRec.id} закрыта без установки (${opRec.outcome ?? 'unknown'})`, detail: installed };
             }
           } else {
-            if (installed && ['waiting', 'rollback-incomplete', 'pause-restore-failed'].includes(installed.outcome)) return { state: 'waiting', outcome: null, open: true, detail: installed };
+            if (installed && ['started', 'waiting', 'rollback-incomplete', 'pause-restore-failed'].includes(installed.outcome)) return { state: 'waiting', outcome: null, open: true, detail: installed };
             if (installed && installed.outcome === 'stopped') return { state: 'stopped', outcome: null, open: true, detail: installed };
             if (!installed && isPackRelease()) return { state: 'stopped', outcome: null, open: true, reason: 'pack release requires packResult after verified installation or rollback; run stays open' };
             outcome = !installed ? order[3] : installed.outcome === 'installed' ? order[4] : order[0];
             if (installed?.outcome === 'installed') {
-              const version = installed.places?.[0]?.expected;
-              need(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version ?? '') && installed.places.every(place => place.verified && place.expected === version && place.actual === version), 'release places must verify one installed version');
-              const sha = gh(`repos/${run.repo}/commits/v${version}`).sha;
-              need(follows(deploySha, sha), 'installed release does not contain this merge');
-              try {
-                underSettings(() => verifyWorkbenchRelease({ home: os.homedir(), root: request.root, config: request.config, required: run.workbenchRequired }, installed, version, sha));
-              } catch (error) {
-                return { state: 'stopped', outcome: null, open: true, reason: error.message };
-              }
-              t.proof = { id: sha, places: installed.places }; persist();
+              const check = verifyInstalledRelease(installed);
+              if (!check.ok) return check.stopped;
             } else if (installed) { t.proof = { id: installed.places?.map(place => place.actual).join(','), places: installed.places }; persist(); }
           }
         } else if (t.recipe.kind === 'none') { // Verified only when the observed version is the merge or its tagged release.
