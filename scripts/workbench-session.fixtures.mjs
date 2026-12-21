@@ -17,7 +17,7 @@ import { digest } from './runtime.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
 import { agyTreeDigest } from './pack-catalog.mjs';
 import { registeredCheckout, registrations, selectProduct } from './workbench-products.mjs';
-import { qaHistory, timeline } from './workbench-log.mjs';
+import { qaHistory, replay, timeline } from './workbench-log.mjs';
 import { linearScope } from './workbench-linear.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { definitionParts } from './agent-launch.mjs';
@@ -2870,13 +2870,30 @@ test('MONO-858: losing a Linear tool during auto-compaction stops a running help
   f.finish();
   ok(f.after());
 
-  // Unit check: no-helper role compaction losing an extra Linear tool emits disconnect; keeping all emits none.
+  // Unit check: no-helper role compaction waits for trailing deltas before checking missing Linear tools.
   const qa = fixture(t, 'claude', 'qa');
   const qaTools = qa.child[0].attachment.addedNames;
+  const qaSearch = { type: 'assistant', effort: qa.role.effort, message: { model: qa.role.model,
+    content: [use('qa-ts', 'ToolSearch', { query: 'select:' + linear + 'get_issue' })] } };
   const parseQa = (...rows) => timeline([delta([...qaTools, linear + 'get_project']), boundary, summary, ...rows]
     .map(row => ({ ...row, agentId: qa.agent, sessionId: session, cwd: qa.cwd })), session, qa.cwd, qa.agent, qa.role);
   assert.ok(parseQa(delta(qaTools)).events.some(e => e.type === 'disconnect'));
+  assert.ok(parseQa(delta(qaTools), listing([])).events.some(e => e.type === 'disconnect'));
+  assert.ok(parseQa(delta(qaTools), qaSearch, delta([linear + 'get_project'])).events.some(e => e.type === 'disconnect'));
   assert.equal(parseQa(delta([...qaTools, linear + 'get_project'])).events.some(e => e.type === 'disconnect'), false);
+  const qaTarget = { projectId: project, project: record.id, issue: task.id, issueId: issue };
+  // Restoring get_project in a second delta before listing or the next ToolSearch must NOT emit disconnect.
+  for (const restoredRows of [
+    [delta(qaTools), delta([linear + 'get_project']), listing([]), qaSearch],
+    [delta(qaTools), delta([linear + 'get_project']), qaSearch],
+  ]) {
+    const parsed = parseQa(...restoredRows);
+    assert.equal(parsed.events.some(e => e.type === 'disconnect'), false);
+    assert.doesNotThrow(() => replay(parsed.events, { target: qaTarget, id: 'qa', role: qa.role, bundle: { binding, mode: 'work' } }));
+  }
+  assert.throws(() => replay(parseQa(delta(qaTools), listing([]), qaSearch).events,
+    { target: qaTarget, id: 'qa', role: qa.role, bundle: { binding, mode: 'work' } }), /изменились инструменты Linear/);
+  assert.throws(() => parseQa(delta(qaTools), delta([linear + 'get_project']), listing([qa.roles.idea.name])), /роли/);
 });
 
 for (const profile of ['claude', 'claude-depot']) {

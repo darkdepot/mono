@@ -54,6 +54,13 @@ export function timeline(rows, session, cwd, agentId, role) {
   const events = [], instructions = [], summaries = [];
   const checkedDirs = new Set([cwd]);
   let compact, restored = false, lastDir = cwd;
+  function finishCompact() {
+    if (!compact.disconnected && [...compact.linearTools].some(name => !tools.has(name))) {
+      events.push({ type: 'disconnect' });
+    }
+    restored = Boolean(role);
+    compact = undefined;
+  }
   for (const row of rows) {
     const delta = row.type === 'attachment' ? row.attachment : row;
     const listing = delta?.type === 'agent_listing_delta', catalog = delta?.type === 'deferred_tools_delta';
@@ -70,6 +77,7 @@ export function timeline(rows, session, cwd, agentId, role) {
     // the host's own boundary, summary and fresh tools allow one identical
     // Workbench listing. Never reset calls, results or assignment history.
     if (boundary) {
+      if (compact?.optionalListing) finishCompact();
       need(!compact && row.level === 'info' && row.compactMetadata?.trigger === 'auto',
         'неподтверждённая граница сжатия');
       compact = {
@@ -88,6 +96,7 @@ export function timeline(rows, session, cwd, agentId, role) {
       continue;
     }
     if (compact && row.type === 'user' && hostNotice(row) && calls(row).every(part => part.type === 'text')) continue;
+    if (compact?.optionalListing && !catalog && !listing) finishCompact();
     if (compact) need(compact.summary && (catalog || listing), 'нет полного каталога после сжатия');
     if (listing || catalog) {
       const added = listing ? delta.addedTypes : delta.addedNames;
@@ -102,13 +111,11 @@ export function timeline(rows, session, cwd, agentId, role) {
         need(!removed.some(name => role.tools.includes(name) && !role.optionalTools.includes(name)),
           'удалён обязательный инструмент после сжатия');
       }
-      let finished;
+      let closing = false;
       if (compact && listing) {
         need(compact.tools && !removed.some(wbName) &&
           isDeepStrictEqual(new Set(added.filter(wbName)), compact.names), 'изменились роли после сжатия');
-        restored = Boolean(role);
-        finished = compact;
-        compact = undefined;
+        closing = true;
       }
       if (compact && catalog) {
         if (role && !compact.tools) {
@@ -118,21 +125,20 @@ export function timeline(rows, session, cwd, agentId, role) {
         compact.tools = true;
         // Claude may omit the listing only for a role with no helpers.
         if (role && !role.helpers.length && !compact.names.size) {
-          restored = true;
-          finished = compact;
-          compact = undefined;
+          compact.optionalListing = true;
         }
       }
       const removedLinear = catalog && removed.some(name => name.startsWith(linear));
-      if (removedLinear && compact) compact.disconnected = true;
+      if (removedLinear) {
+        if (compact) compact.disconnected = true;
+        events.push({ type: 'disconnect' });
+      }
       for (const name of removed) set.delete(name);
       for (const name of added) {
         need((!set.has(name) && !removed.includes(name)) || !wbName(name), 'неоднозначное определение роли');
         set.add(name);
       }
-      if (removedLinear || (finished && !finished.disconnected && [...finished.linearTools].some(name => !tools.has(name)))) {
-        events.push({ type: 'disconnect' });
-      }
+      if (closing) finishCompact();
       continue;
     }
     if (agentId && userText(row).trim()) {
@@ -151,6 +157,7 @@ export function timeline(rows, session, cwd, agentId, role) {
       }
     }
   }
+  if (compact?.optionalListing) finishCompact();
   need(lastDir === cwd, 'вернитесь в папку запуска Workbench');
   need(!compact, 'нет полного каталога после сжатия');
   return { rows, events, tools, agents, instructions, summaries };
