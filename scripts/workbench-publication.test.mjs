@@ -20,6 +20,7 @@ import {
   classifySession,
   collectTestIds,
   discoverKnownSessionIds,
+  explainMissingAdoption,
   hasValidAdoption,
   installBoundaryScript,
   inspectJournalIdentity,
@@ -839,6 +840,39 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
   }).trim();
   assert.equal(selectedFromOld, v12Pack);
 
+  // Also verify MONO-1056 end-to-end on real installed pub2: a chat started BEFORE v1.2.0 as an ordinary chat
+  // that invokes Skill(mono:orchestrate) AFTER install (no U4 bundle) gets a clear fresh-chat path in both
+  // workbench-install.mjs (U10) and workbench.mjs (instead of dead-end «нет обычного файла, подготовленного до старта сессии»).
+  const savedStubSession = fs.readFileSync(path.join(claude, 'sessions/98765001.json'), 'utf8');
+  writeSessionFile(claude, 98765001, { sessionId: 'late-orch-e2e', cwd: product, procStart: 'Sun Dec 13 10:00:00 2026', version: '2.1.300' });
+  writeJournal(claude, product, 'late-orch-e2e', [
+    { type: 'user', sessionId: 'late-orch-e2e', cwd: product, timestamp: beforeUpgrade, message: { content: 'сделай обычную задачу' } },
+    { type: 'assistant', sessionId: 'late-orch-e2e', cwd: product, timestamp: new Date().toISOString(), message: { model: 'parent', content: [{ type: 'tool_use', id: 'tu-late-sk', name: 'Skill', input: { skill: 'mono:orchestrate' } }] } },
+  ]);
+  try {
+    const lateInstallRes = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts/workbench-install.mjs')], {
+      cwd: product,
+      env: { ...env, CLAUDE_CONFIG_DIR: claude, CLAUDE_SESSION_ID: 'late-orch-e2e', NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(home)).href },
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
+    assert.notEqual(lateInstallRes.status, 0);
+    assert.match(lateInstallRes.stderr, /после публикации 2.*1\.2\.0/u);
+    assert.match(lateInstallRes.stderr, /откройте новый чат/u);
+    const lateWbRes = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts/workbench.mjs'), 'product'], {
+      cwd: product,
+      env: { ...env, CLAUDE_CONFIG_DIR: claude, CLAUDE_SESSION_ID: 'late-orch-e2e', NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(home)).href },
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
+    assert.notEqual(lateWbRes.status, 0);
+    assert.match(lateWbRes.stderr, /после публикации 2.*1\.2\.0/u);
+    assert.match(lateWbRes.stderr, /откройте новый чат/u);
+    assert.doesNotMatch(lateWbRes.stderr, /подготовленного до старта сессии/u);
+  } finally {
+    fs.writeFileSync(path.join(claude, 'sessions/98765001.json'), savedStubSession);
+  }
+
   // 3. Failing upgrade to v1.3.0 rolls back cleanly as a NEW publication N+1 (number 3, v1.2.0) and preserves foreign settings.
   atomicJson(path.join(tmp, 'fault.json'), { failRef: 'v1.3.0' });
   const r3 = await runInstall('v1.3.0');
@@ -1088,4 +1122,165 @@ test('Probe root isolation (blockers #4, #5, #6): work boundary untouched, re-pu
   cleanupLabeledProbe({ home, workRoot: monoRoot, label: 'c1' });
   cleanupLabeledProbe({ home, workRoot: monoRoot, label: 'c2' });
   assert.equal(fs.readdirSync(path.join(claude, 'agents')).length, 0, 'cleanup removes roles from all re-publications');
+});
+
+test('MONO-1056: post-install orchestrator without U4 bundle and broken/post-read U4 states give clear paths without weakening U3/U4', t => {
+  const { home, monoRoot, depot } = makeTempHome(t);
+  const packDepot = writeFakePack(path.join(depot, 'plugins/cache/mono-marketplace/mono/0.75.9'), '0.75.9');
+  const ready = {
+    version: '0.75.9',
+    mode: 'work',
+    packRoots: { 'claude-depot': packDepot },
+    connectors: { 'claude-depot': { linear: 'linear' } },
+  };
+  const readyFile = path.join(monoRoot, 'workbench/ready.json');
+  atomicJson(readyFile, ready);
+  installBoundaryScript(monoRoot, path.join(REPO_ROOT, 'scripts'));
+
+  const readyAt = '2026-12-21T10:00:00.000Z';
+  const beforeReadyIso = '2026-12-21T05:51:09.000Z';
+  const afterReadyIso = '2026-12-21T10:15:00.000Z';
+  preparePublication({
+    root: monoRoot,
+    home,
+    mode: 'work',
+    ready,
+    readyBytes: fs.readFileSync(readyFile, 'utf8'),
+    packSha256: 'e'.repeat(40),
+    monoRoot,
+    previousPublication: null,
+    knownOrchestrators: ['orch-with-u4'],
+    selectedAt: '2026-12-21T09:59:30.000Z',
+  });
+  const pub = markPublicationReady({ root: monoRoot, home, mode: 'work', readyAt });
+  const u4 = prepareU4Bundle({
+    root: monoRoot,
+    publication: pub,
+    profile: 'claude-depot',
+    claudeId: 'orch-with-u4',
+    ruleContents: ['# Правила 0.75.9\nИспользуй новую папку.\n'],
+  });
+
+  const cwd = path.join(home, 'Mono');
+  fs.mkdirSync(cwd, { recursive: true });
+
+  // 1. Chat that started BEFORE readyAt as non-orchestrator and invoked Skill(mono:orchestrate) AFTER readyAt (no U4 bundle!).
+  writeSessionFile(depot, process.pid, { sessionId: 'late-orch', cwd, procStart: Date.parse(beforeReadyIso), version: '2.1.300' });
+  const lateJournal = writeJournal(depot, cwd, 'late-orch', [
+    { type: 'user', sessionId: 'late-orch', cwd, timestamp: beforeReadyIso, message: { content: 'сделай обычную задачу' } },
+    { type: 'assistant', sessionId: 'late-orch', cwd, timestamp: afterReadyIso, message: { model: 'parent', content: [{ type: 'tool_use', id: 'tu-sk', name: 'Skill', input: { skill: 'mono:orchestrate' } }] } },
+  ]);
+
+  const lateVerdict = evaluateBoundary({
+    root: monoRoot, monoRoot, profile: 'claude-depot', configDir: depot, mode: 'work',
+    expectedSid: 'late-orch', home, checkAlive: false,
+  }, JSON.stringify({
+    hook_event_name: 'PreToolUse', session_id: 'late-orch', cwd, transcript_path: lateJournal,
+    tool_name: 'Bash', tool_use_id: 'tu-late-bash', tool_input: { command: 'ls' },
+  }));
+  assert.equal(lateVerdict.allow, false);
+  assert.equal(lateVerdict.noU4Bundle, true);
+  assert.equal(lateVerdict.listFile, undefined);
+  assert.match(lateVerdict.reason, /после публикации 1.*0\.75\.9/u);
+  assert.match(lateVerdict.reason, /откройте новый чат/u);
+  assert.ok(lateVerdict.guidance && !lateVerdict.guidance.includes('переход продолжится сам'));
+
+  // CLI boundary hook prints actionable fresh-chat guidance (not dead-end «ещё не подготовлен» / «переход продолжится сам»).
+  const cliNoBundle = spawnSync(process.execPath, [
+    path.join(monoRoot, 'hooks/workbench-boundary.mjs'),
+    '--root', monoRoot, '--mono-root', monoRoot, '--profile', 'claude-depot',
+    '--config-dir', depot, '--mode', 'work', '--expected-sid', 'late-orch',
+  ], {
+    input: JSON.stringify({
+      hook_event_name: 'PreToolUse', session_id: 'late-orch', cwd, transcript_path: lateJournal,
+      tool_name: 'Bash', tool_use_id: 'tu-late-cli', tool_input: { command: 'ls' },
+    }),
+    encoding: 'utf8',
+    env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: depot },
+  });
+  assert.equal(cliNoBundle.status, 2);
+  assert.match(cliNoBundle.stderr, /откройте новый чат/u);
+  assert.doesNotMatch(cliNoBundle.stderr, /переход продолжится сам|ещё не подготовлен/u);
+
+  // recordAdoption also explains the post-install orchestrator fresh-chat path when U4 is missing.
+  assert.throws(
+    () => recordAdoption({ root: monoRoot, publication: pub, profile: 'claude-depot', claudeId: 'late-orch', journalFile: lateJournal }),
+    /нет подготовленного списка U4.*откройте новый чат/u,
+  );
+
+  // 2. Broken U4 chain stays refused in evaluateBoundary and explains fresh-chat recovery instead of re-reading list.md.
+  writeSessionFile(depot, 77701, { sessionId: 'orch-with-u4', cwd, procStart: Date.parse(beforeReadyIso), version: '2.1.300' });
+  const u4Journal = writeJournal(depot, cwd, 'orch-with-u4', [
+    { type: 'user', sessionId: 'orch-with-u4', cwd, timestamp: beforeReadyIso, message: { content: 'веди проекты Mono' } },
+  ]);
+  const readAllClean = (jf, sid, bundle) => {
+    const files = [bundle.list.file, ...bundle.rules.map(r => r.file), bundle.role.file];
+    for (let i = 0; i < files.length; i++) {
+      const id = `tu-clean-${sid}-${i}`;
+      appendJournal(jf, [
+        { type: 'assistant', sessionId: sid, cwd, timestamp: '2026-12-21T10:01:00.000Z', message: { model: 'parent', content: [{ type: 'tool_use', id, name: 'Read', input: { file_path: files[i] } }] } },
+        { type: 'user', sessionId: sid, cwd, timestamp: '2026-12-21T10:01:01.000Z', toolUseResult: { file: { filePath: files[i], content: fs.readFileSync(files[i], 'utf8') } }, message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } },
+      ]);
+    }
+  };
+  readAllClean(u4Journal, 'orch-with-u4', u4);
+  // Clean 3 reads done, no active collecting op -> collectionClosed refusal (still allow: false!).
+  const closedVerdict = evaluateBoundary({
+    root: monoRoot, monoRoot, profile: 'claude-depot', configDir: depot, mode: 'work',
+    expectedSid: 'orch-with-u4', home, checkAlive: false,
+  }, JSON.stringify({
+    hook_event_name: 'PreToolUse', session_id: 'orch-with-u4', cwd, transcript_path: u4Journal,
+    tool_name: 'Bash', tool_use_id: 'tu-after-closed', tool_input: { command: 'ls' },
+  }));
+  assert.equal(closedVerdict.allow, false);
+  assert.equal(closedVerdict.collectionClosed, true);
+  assert.match(closedVerdict.reason, /откройте новый чат|снаружи/u);
+
+  // While operation.json is open in collecting -> awaitingRecord refusal with quiet-wait guidance.
+  atomicJson(path.join(monoRoot, 'workbench/operation.json'), {
+    id: 'op-col-1', open: true, phase: 'collecting', collected: false, holdU3: false,
+    readyAt, publicationNumber: pub.number,
+  });
+  const waitVerdict = evaluateBoundary({
+    root: monoRoot, monoRoot, profile: 'claude-depot', configDir: depot, mode: 'work',
+    expectedSid: 'orch-with-u4', home, checkAlive: false,
+  }, JSON.stringify({
+    hook_event_name: 'PreToolUse', session_id: 'orch-with-u4', cwd, transcript_path: u4Journal,
+    tool_name: 'Bash', tool_use_id: 'tu-after-open', tool_input: { command: 'ls' },
+  }));
+  assert.equal(waitVerdict.allow, false);
+  assert.equal(waitVerdict.awaitingRecord, true);
+  assert.equal(waitVerdict.guidance, undefined, 'awaitingRecord keeps default U3 quiet-wait guidance');
+
+  // Broken U4 chain -> chainFailed refusal directing fresh chat (no listFile loop).
+  const u4Broken = prepareU4Bundle({
+    root: monoRoot, publication: pub, profile: 'claude-depot', claudeId: 'orch-chain-broken',
+    ruleContents: ['# Правила 0.75.9\nИспользуй новую папку.\n'],
+  });
+  writeSessionFile(depot, 77702, { sessionId: 'orch-chain-broken', cwd, procStart: Date.parse(beforeReadyIso), version: '2.1.300' });
+  const brokenJournal = writeJournal(depot, cwd, 'orch-chain-broken', [
+    { type: 'user', sessionId: 'orch-chain-broken', cwd, timestamp: beforeReadyIso, message: { content: 'веди проекты Mono' } },
+    { type: 'assistant', sessionId: 'orch-chain-broken', cwd, timestamp: '2026-12-21T10:01:00.000Z', message: { model: 'parent', content: [
+      { type: 'tool_use', id: 'tu-b1', name: 'Read', input: { file_path: u4Broken.list.file } },
+      { type: 'tool_use', id: 'tu-b2', name: 'Bash', input: { command: 'ls' } },
+    ] } },
+    { type: 'user', sessionId: 'orch-chain-broken', cwd, timestamp: '2026-12-21T10:01:01.000Z', toolUseResult: { file: { filePath: u4Broken.list.file, content: fs.readFileSync(u4Broken.list.file, 'utf8') } }, message: { content: [{ type: 'tool_result', tool_use_id: 'tu-b1', content: 'ok' }] } },
+  ]);
+  const brokenVerdict = evaluateBoundary({
+    root: monoRoot, monoRoot, profile: 'claude-depot', configDir: depot, mode: 'work',
+    expectedSid: 'orch-chain-broken', home, checkAlive: false,
+  }, JSON.stringify({
+    hook_event_name: 'PreToolUse', session_id: 'orch-chain-broken', cwd, transcript_path: brokenJournal,
+    tool_name: 'Bash', tool_use_id: 'tu-b3', tool_input: { command: 'ls' },
+  }));
+  assert.equal(brokenVerdict.allow, false);
+  assert.equal(brokenVerdict.chainFailed, true);
+  assert.equal(brokenVerdict.listFile, undefined);
+  assert.match(brokenVerdict.reason, /нарушена.*откройте новый чат/u);
+  assert.ok(brokenVerdict.guidance && !brokenVerdict.guidance.includes('переход продолжится сам'));
+
+  // explainMissingAdoption directly covers no-u4-bundle and needs-reads consistently for install/workbench guards.
+  const diagNoU4 = explainMissingAdoption({ root: monoRoot, publication: pub, profile: 'claude-depot', claudeId: 'late-orch', journalFile: lateJournal });
+  assert.equal(diagNoU4.kind, 'no-u4-bundle');
+  assert.match(diagNoU4.reason, /откройте новый чат/u);
 });

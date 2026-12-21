@@ -15,7 +15,7 @@ import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublicat
 import { isWrite, linearScope, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
-import { classifySession, hasValidAdoption, isSupportedClaudeVersion, MIN_CLAUDE_VERSION, probesBaseDir, readProbeManifest, readPublication, readSessionProcessRecord, resolveSessionPublication, validProbeLabel } from './workbench-publication.mjs';
+import { classifyFreshness, classifySession, explainMissingAdoption, hasValidAdoption, isSupportedClaudeVersion, MIN_CLAUDE_VERSION, operationPath, probesBaseDir, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication, validProbeLabel } from './workbench-publication.mjs';
 import { checkOperationEntryBan } from './workbench-operation.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { digest, isMain } from './runtime.mjs';
@@ -393,6 +393,29 @@ function sessionContext(requested, probe = false, budget, { allowInitialLinear =
   const profile = sessionProfile(readyPreview, realHome, configDir);
   const adopted = Boolean(activePublication && !activePublication.legacyPub0 &&
     hasValidAdoption({ root: sessionRoot, publication: activePublication, profile, claudeId: session, journalFile: file }));
+  if (activePublication && !activePublication.legacyPub0 && !adopted && cls.role.inScope) {
+    const targetFreshness = classifyFreshness({
+      firstRowMs: cls.firstRowMs,
+      regMs,
+      readyAtMs: Date.parse(activePublication.readyAt),
+    }).freshness;
+    if (targetFreshness !== 'fresh') {
+      let activeOp = null;
+      try {
+        const rawOp = readRegularFile(operationPath(sessionRoot));
+        if (rawOp !== null) activeOp = JSON.parse(rawOp);
+      } catch { /* ignore unreadable operation for diagnostic */ }
+      const diag = explainMissingAdoption({
+        root: sessionRoot,
+        publication: activePublication,
+        profile,
+        claudeId: session,
+        journalFile: file,
+        activeOperation: activeOp,
+      });
+      need(false, diag.installReason ?? diag.reason);
+    }
+  }
 
   let started, main;
   try {

@@ -12,6 +12,7 @@ import {
   U3_REFUSAL_GUIDANCE,
   classifyFreshness,
   classifySession,
+  explainMissingAdoption,
   hasValidAdoption,
   isNextAllowedU4Call,
   isSupportedClaudeVersion,
@@ -32,11 +33,11 @@ import {
   readMonotonicClock,
 } from './workbench-operation.mjs';
 
-function deny(reason, listFile = null) {
+function deny(reason, listFile = null, guidance = U3_REFUSAL_GUIDANCE) {
   const prefix = 'Workbench, U3: ' + reason + '.';
   const body = listFile
-    ? `${prefix} Прочитай список правил: ${listFile}. ${U3_REFUSAL_GUIDANCE}`
-    : `${prefix} ${U3_REFUSAL_GUIDANCE}`;
+    ? `${prefix} Прочитай список правил: ${listFile}. ${guidance}`
+    : `${prefix} ${guidance}`;
   console.error(body);
   process.exit(2);
 }
@@ -298,13 +299,24 @@ export function evaluateBoundary(args, rawInput) {
   if (adapter.adapterCorrupt) {
     return { allow: false, adapterCorrupt: true, reason: adapter.reason };
   }
-  if (!u4) {
-    return { allow: false, reason: 'список правил публикации для этой сессии ещё не подготовлен' };
-  }
+  const diag = explainMissingAdoption({
+    root: targetRoot,
+    publication,
+    profile,
+    claudeId: sid,
+    journalFile,
+    activeOperation: activeOp,
+    u4,
+  });
   return {
     allow: false,
-    reason: 'требуется принятие публикации ' + publication.number,
-    listFile: u4.list.file,
+    reason: diag.reason,
+    ...(diag.listFile ? { listFile: diag.listFile } : {}),
+    ...(diag.guidance && diag.guidance !== U3_REFUSAL_GUIDANCE ? { guidance: diag.guidance } : {}),
+    ...(diag.noU4Bundle ? { noU4Bundle: true } : {}),
+    ...(diag.chainFailed ? { chainFailed: true } : {}),
+    ...(diag.awaitingRecord ? { awaitingRecord: true } : {}),
+    ...(diag.collectionClosed ? { collectionClosed: true } : {}),
   };
 }
 
@@ -336,7 +348,7 @@ if (import.meta.url === `file://${process.argv[1]}` || (process.argv[1] && fs.re
     }, raw);
     clearTimeout(timer);
     if (verdict.allow) process.exit(0);
-    deny(verdict.reason ?? 'действие запрещено границей U3', verdict.listFile ?? null);
+    deny(verdict.reason ?? 'действие запрещено границей U3', verdict.listFile ?? null, verdict.guidance ?? U3_REFUSAL_GUIDANCE);
   } catch (error) {
     clearTimeout(timer);
     deny(error?.message || 'ошибка обработчика границы U3');
