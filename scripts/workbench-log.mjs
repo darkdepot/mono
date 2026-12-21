@@ -312,12 +312,14 @@ export function parentReads(events, read, instructions) {
 
 // Replaying through the *current* call prevents a later response authorizing
 // an earlier action. The parent starts at the exact read named in its order.
-export function replay(events, { target, id, role, read, turns = [], concurrent = [], bundle, requireIssue = false, complete = false, mayGreet = false, launch, publicationBody, checkPut, reconcile = false }) {
+export function replay(events, { target, id, role, read, turns = [], concurrent = [], bundle, requireIssue = false, complete = false, mayGreet = false, launch, publicationBody, checkPut, reconcile = false, linearFromTurn = 0 }) {
   const parent = id === 'orchestrator';
   const linked = parent || role.tools.some(name => name.startsWith(linear));
   const scope = linked && linearScope(bundle.binding, target, id, launch, publicationBody);
   let put, prepared, transfer, uploaded = false;
-  const ready = () => !linked || scope.ready();
+  let started = !parent, used = false, turn = 0;
+  const linearBlocked = () => id === 'qa' && linearFromTurn > 0 && (turn - 1) < linearFromTurn;
+  const ready = () => !linked || linearBlocked() || scope.ready();
   const searches = new Map(), transfers = new Set(), failedReads = new Set(), skippedBlocked = new Set();
   const pending = new Map(), uncertain = new Map(), earlier = new Map(), writes = new Map();
   const outcome = new Map();
@@ -350,7 +352,6 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
     return id === 'qa' && ['save_comment', 'create_attachment_from_upload'].includes(op);
   };
   let firstRead = linked && !parent && id !== 'qa', loaded;
-  let started = !parent, used = false, turn = 0;
   for (let index = 0; index < events.length; index++) {
     const event = events[index];
     // The hook also sees reads completed since the latest instruction.
@@ -417,7 +418,7 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
           if (!call.observed) uncertain.set(call.id, call);
           continue;
         }
-        if (id === 'qa' && ready() && ['get_issue', 'list_comments'].includes(op)) {
+        if (id === 'qa' && (ready() || (linearFromTurn > 0 && !linearBlocked())) && ['get_issue', 'list_comments'].includes(op)) {
           scope.invalidateRead(op, persisted, Object.hasOwn(call.input ?? {}, 'cursor'));
           if (!persisted || op !== 'list_comments') failedReads.add(op);
           continue;
@@ -477,11 +478,15 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       requireTools(event, role);
     }
     if (name === 'ToolSearch') {
+      if (linearBlocked() && typeof input?.query === 'string' && input.query.includes(linear)) {
+        throw new Error('в режиме given-version чтение Linear запрещено до завершения проверки');
+      }
       if (firstRead) need(input.query === 'select:' + linear + scope.initial(),
         'нет загрузки инструмента: нужна точная схема ' + linear + scope.initial());
       search(event, role, ready(), linked && scope.requiredRead());
       if (!ready()) searches.set(event.id, input.query);
     } else if (name.startsWith(linear)) {
+      need(!linearBlocked(), 'в режиме given-version чтение Linear запрещено до завершения проверки');
       need(event.tools.has(name), 'инструмент отсутствует в текущем подключении');
       const op = name.slice(linear.length);
       if (firstRead && !isWrite(op)) {
@@ -556,7 +561,7 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
   if (linked && complete) for (const observation of concurrent) scope.verifyParent(...observation);
   if (complete && !(mayGreet && !used)) {
     need(!failedReads.size || reconcile, 'не удалось подтвердить чтение QA. Повторите сверку');
-    need(started && ready() && !pending.size && (!uncertain.size || reconcile && id === 'qa'), 'нет успешного чтения или завершения записи Linear. Сверьте состояние без повтора');
+    need(started && (ready() || (reconcile && id === 'qa' && linearFromTurn > 0)) && !pending.size && (!uncertain.size || reconcile && id === 'qa'), 'нет успешного чтения или завершения записи Linear. Сверьте состояние без повтора');
   }
   if (requireIssue) need(parent && scope.assignedIssue(), 'подтвердите задачу QA через get_issue до запуска');
   return linked ? scope.target() : target;
