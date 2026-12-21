@@ -7,7 +7,7 @@ import { readReleaseTree, verifyTree } from './pack-tree.mjs';
 export { verifyTree };
 import { recordProductCatalog } from './decision-storage.mjs';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicJson, canonical, readJson, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, isMain, resolvedLocation } from './runtime.mjs';
 import { updateBlockers, verifyQuiescence, isBenchRoot, inspectBenchRoot, cleanupAbandonedBenchRoot, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
@@ -24,14 +24,57 @@ import { shipCertificateCore } from './ship-certificate.mjs';
 import { parseGithubRepo, readAndValidateReleaseRecord, readCommitVerificationStatus, releaseVerificationRequired } from './pack-release.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
+const DEFAULT_PACK_SOURCE = 'https://github.com/darkdepot/mono.git';
+const GITHUB_REMOTE_RE = /^(?:https?:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)/;
 const optional = (file, fallback) => fs.existsSync(file) ? readJson(file) : fallback;
 const registryFile = place => path.join(place.place, 'plugins/installed_plugins.json');
 const claudeEntries = place => optional(registryFile(place), { plugins: {} }).plugins?.[plugin] ?? [];
 const inside = (file, dir) => file === dir || file?.startsWith(dir + path.sep);
 const installerRoot = fileURLToPath(new URL('../', import.meta.url));
+const workbenchStateRoot = home => path.join(resolvedLocation(path.resolve(home)), '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+
+function openReleaseRepo(options) {
+  if (options.repo) {
+    if (!path.isAbsolute(options.repo)) throw new Error('absolute --repo required');
+    return { repo: path.resolve(options.repo), temporary: false, ensureTag: () => {}, cleanup: () => {} };
+  }
+  if (options.config && !options.source) throw new Error('absolute --repo required');
+  const source = options.source ?? options.env.MONO_PACK_SOURCE ?? DEFAULT_PACK_SOURCE;
+  if (typeof source !== 'string' || /[\0\r\n]/u.test(source) || (!GITHUB_REMOTE_RE.test(source) && !path.isAbsolute(source)))
+    throw new Error('invalid --source: expected GitHub URL or absolute path');
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pack-repo-')));
+  const git = releaseGit(repo, options.env);
+  try {
+    git('init', '--bare', '-q');
+    if (GITHUB_REMOTE_RE.test(source)) git('remote', 'add', 'origin', source);
+  } catch (error) {
+    fs.rmSync(repo, { recursive: true, force: true });
+    throw error;
+  }
+  const fetchSource = path.isAbsolute(source) ? pathToFileURL(path.resolve(source)).href : source;
+  const fetchEnv = {
+    ...Object.fromEntries(Object.entries(options.env).filter(([key]) => !key.startsWith('GIT_'))),
+    GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0',
+  };
+  const fetched = new Set();
+  const ensureTag = tag => {
+    if (!/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(tag ?? '')) throw new Error('release tag v<VERSION> required');
+    if (fetched.has(tag)) return;
+    run('git', ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'advice.graftFileDeprecated=false',
+      'fetch', '--depth=1', '--no-tags', fetchSource, `refs/tags/${tag}:refs/tags/${tag}`], { env: fetchEnv });
+    fetched.add(tag);
+  };
+  return { repo, temporary: true, ensureTag, cleanup: () => fs.rmSync(repo, { recursive: true, force: true }) };
+}
 
 function release(repo, tag, env) {
-  return readReleaseTree(repo, tag, env);
+  const parsed = readReleaseTree(repo, tag, env);
+  let workbenchCustomProfiles = false;
+  if (parsed.tree.has('scripts/workbench-profiles.mjs')) {
+    const source = releaseGit(repo, env)('show', `${parsed.sha}:scripts/workbench-profiles.mjs`);
+    workbenchCustomProfiles = /\bexport\s+const\s+WORKBENCH_PROFILES_V2\s*=\s*true\b/u.test(source);
+  }
+  return { ...parsed, workbenchCustomProfiles };
 }
 
 function isOlderVersion(candidate, installed) {
@@ -78,7 +121,7 @@ function releaseRun({ root, issue, repo, env }, expected) {
 }
 
 function withInstallerSettings(options, installLock, check) {
-  const settingsLock = settingsLockFile(options.config);
+  const settingsLock = options.config ? settingsLockFile(options.config) : null;
   if (!settingsLock) return check();
   let previous;
   try { previous = readJson(settingsLock); } catch { /* A concurrent writer may still be creating or releasing it. */ }
@@ -92,16 +135,26 @@ function withInstallerSettings(options, installLock, check) {
   }, SETTINGS_LOCK_OPTIONS);
 }
 
-function checkPackReleaseVerification(options, expected, overrides = {}) {
-  const req = releaseVerificationRequired({
+function checkPackReleaseVerification(options, expected, overrides = {}, { ensureTag = () => {}, requireLocalRecord = true } = {}) {
+  const checkReq = () => releaseVerificationRequired({
     repo: options.repo, tag: expected.tag, commit: expected.sha, root: options.root,
     githubRepo: options.githubRepo, gh: overrides.gh, env: options.env, allowLocalWithoutGithub: true,
   });
+  let req;
+  try { req = checkReq(); }
+  catch (error) {
+    const missing = /коммит предыдущего выпуска (v[^\s]+) не найден/u.exec(error.message ?? '');
+    if (!missing) throw error;
+    ensureTag(missing[1]);
+    req = checkReq();
+  }
   if (!req.required) return;
-  try {
-    readAndValidateReleaseRecord({ root: options.root, repo: options.repo, commit: expected.sha, env: options.env });
-  } catch (error) {
-    throw new Error(`${error.message} (${req.reason})`);
+  if (requireLocalRecord) {
+    try {
+      readAndValidateReleaseRecord({ root: options.root, repo: options.repo, commit: expected.sha, env: options.env });
+    } catch (error) {
+      throw new Error(`${error.message} (${req.reason})`);
+    }
   }
   const ghRepo = parseGithubRepo(options.repo, { env: options.env, githubRepo: options.githubRepo });
   if (!ghRepo) throw new Error(`не удалось определить GitHub-репозиторий для проверки статуса выпуска (${req.reason})`);
@@ -138,13 +191,19 @@ function isRecordedDowngrade(expected, before, journal = {}) {
 }
 
 function withPackAdmission(options, expected, before, inspections, installLock, action, overrides = {}, journal = {}) {
-  const settingsLock = settingsLockFile(options.config);
+  const settingsLock = options.config ? settingsLockFile(options.config) : null;
   const underSettings = check => withInstallerSettings(options, installLock, check);
-  const guardedAction = state => { checkPackReleaseVerification(options, expected, overrides); return action(state); };
+  const guardedAction = state => {
+    checkPackReleaseVerification(options, expected, overrides, {
+      ensureTag: journal.ensureTag,
+      requireLocalRecord: journal.requireLocalRecord ?? true,
+    });
+    return action(state);
+  };
   const connected = config => qaBeforeMerge(config) && qaRecipeSource(config);
   const record = underSettings(() => {
-    const config = readGateConfig(options.config);
-    if (connected(config)) {
+    const config = options.config ? readGateConfig(options.config) : null;
+    if (config && connected(config)) {
       const changing = before.filter((_, index) => !inspections[index].verified);
       const recordedDown = isRecordedDowngrade(expected, before, journal);
       const verifiedAtTarget = place => {
@@ -587,14 +646,35 @@ async function installMultiPlace(input, overrides = {}) {
     } catch (error) { throw Object.assign(error, { waiting: true }); }
   };
   const result = { code: 1, outcome: 'stopped', places: [], holders: [], restart: [], localCopies: [] };
-  let saved, snapshot, baseline, places = [], expected, paused = false, root, progressFile, progress;
+  let saved, snapshot, baseline, places = [], expected, paused = false, root, progressFile, progress, releaseRepo = null;
   const releases = new Map();
-  const target = tag => { if (!releases.has(tag)) releases.set(tag, release(options.repo, tag, options.env)); return releases.get(tag); };
-  try {
-    for (const field of ['root', 'repo', 'config']) {
-      if (!path.isAbsolute(options[field] ?? '')) throw new Error(`absolute --${field} required`);
-      options[field] = path.resolve(options[field]);
+  const target = tag => {
+    if (!releases.has(tag)) {
+      releaseRepo.ensureTag(tag);
+      releases.set(tag, release(options.repo, tag, options.env));
     }
+    return releases.get(tag);
+  };
+  try {
+    if (!options.config) {
+      options.home = resolvedLocation(path.resolve(options.home));
+      const wbRoot = workbenchStateRoot(options.home);
+      if (options.root) {
+        if (!path.isAbsolute(options.root)) throw new Error('absolute --root required');
+        options.root = profilePath(options.root);
+      } else {
+        options.root = wbRoot;
+      }
+      if (options.root !== wbRoot) throw new Error('absolute --config required');
+      if (options.wave) throw new Error('--wave requires --config');
+    } else {
+      for (const field of ['root', 'config']) {
+        if (!path.isAbsolute(options[field] ?? '')) throw new Error(`absolute --${field} required`);
+        options[field] = path.resolve(options[field]);
+      }
+    }
+    releaseRepo = openReleaseRepo(options);
+    options.repo = releaseRepo.repo;
     root = options.root;
     const products = path.resolve(options.productsRoot ?? path.dirname(root));
     expected = target(options.tag);
@@ -788,7 +868,7 @@ async function installMultiPlace(input, overrides = {}) {
         throw new Error('Workbench: active Codex directory does not match installation record');
       if (wb) for (const place of places.filter(p => wb.dirs.includes(p.place))) {
         place.workbench = true;
-        const project = claudeEntries(place).filter(row => row.projectPath === wb.productRoot);
+        const project = wb.productRoot ? claudeEntries(place).filter(row => row.projectPath === wb.productRoot) : [];
         const previous = !progress.outcome && progress.workbench?.places.find(p => p.place === place.place);
         if (project.length > 1 || project.some(row => row.scope !== 'project') ||
             previous && Boolean(previous.workbenchProject) !== Boolean(project.length))
@@ -864,7 +944,7 @@ async function installMultiPlace(input, overrides = {}) {
           throw new Error('Workbench: watcher config does not match product ' + dir);
       }
       const admit = (action, inspections = result.places, current = before) =>
-        resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action, overrides, { baseline, progress, history, wb: Boolean(wb) });
+        resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action, overrides, { baseline, progress, history, wb: Boolean(wb), ensureTag: releaseRepo.ensureTag, requireLocalRecord: Boolean(options.config || !releaseRepo.temporary) });
       if (options.checkAdmission) {
         admit(() => {});
         return { ...result, code: 0, outcome: 'admitted' };
@@ -905,7 +985,11 @@ async function installMultiPlace(input, overrides = {}) {
           if (options.breaking) quiescence();
         }
       }
-      const watcherConfigs = (rolesOnly ? [root] : roots).map(dir => {
+      const standaloneRoot = Boolean(wb && !wb.productRoot && !options.config && !watcherPaths.has(root) &&
+        !options.watcherConfigs[root] && !Object.keys(readJson(path.join(root, 'workers.json'))).length &&
+        !fs.existsSync(path.join(root, 'watcher.json')));
+      const watcherTargets = (rolesOnly ? [root] : roots).filter(dir => !(standaloneRoot && dir === root));
+      const watcherConfigs = watcherTargets.map(dir => {
         const configured = dir === root ? options.config : options.watcherConfigs[dir];
         const recorded = [...new Set(Object.values(readJson(path.join(dir, 'workers.json'))).map(row => row.config).filter(value => path.isAbsolute(value ?? '')))];
         const registered = watcherPaths.get(dir);
@@ -1293,6 +1377,8 @@ async function installMultiPlace(input, overrides = {}) {
     });
     if (error.waiting) result.holders.push({ product: null, issue: null, ...(error.pid ? { pid: error.pid } : {}), state: 'unknown', reason: error.message });
     return { ...result, code: error.waiting ? 2 : 1, outcome: error.waiting ? 'waiting' : 'stopped', reason: error.message, ...(restoreError ? { restoreError } : {}) };
+  } finally {
+    releaseRepo?.cleanup();
   }
 }
 
@@ -1566,17 +1652,34 @@ export async function installAntigravity(input, overrides = {}) {
   const pluginDir = path.join(placeDir, 'plugins', AGY_PLUGIN_NAME);
   const base = fields => ({ kind: 'agy', place: placeDir, code: 1, outcome: 'stopped', expected: null, actual: null, folders: [], verified: false, ...fields });
   const releases = new Map();
-  const target = tag => { if (!releases.has(tag)) releases.set(tag, release(options.repo, tag, options.env)); return releases.get(tag); };
+  let releaseRepo = null;
+  const target = tag => {
+    if (!releases.has(tag)) {
+      releaseRepo.ensureTag(tag);
+      releases.set(tag, release(options.repo, tag, options.env));
+    }
+    return releases.get(tag);
+  };
   let expected = null;
   try {
-    for (const field of ['root', 'repo']) {
-      if (!path.isAbsolute(options[field] ?? '')) throw new Error(`absolute --${field} required`);
-      options[field] = path.resolve(options[field]);
+    if (!options.config) {
+      options.home = resolvedLocation(path.resolve(options.home));
+      if (options.root) {
+        if (!path.isAbsolute(options.root)) throw new Error('absolute --root required');
+        options.root = profilePath(options.root);
+      } else {
+        options.root = workbenchStateRoot(options.home);
+      }
+    } else {
+      if (!path.isAbsolute(options.root ?? '')) throw new Error('absolute --root required');
+      options.root = path.resolve(options.root);
     }
     if (options.productsRoot !== undefined && !path.isAbsolute(options.productsRoot))
       throw new Error('absolute --products-root required');
     const products = path.resolve(options.productsRoot ?? path.dirname(options.root));
     if (path.dirname(options.root) !== products) throw new Error('--root must be a product under --products-root');
+    releaseRepo = openReleaseRepo(options);
+    options.repo = releaseRepo.repo;
     expected = target(options.tag);
     const excluded = (options.removePlaces ?? []).some(dir => resolvedLocation(path.resolve(dir)) === resolvedLocation(placeDir));
     if (excluded) {
@@ -1622,7 +1725,10 @@ export async function installAntigravity(input, overrides = {}) {
           reason: ownership.reason,
         });
       }
-      checkPackReleaseVerification(options, expected, overrides);
+      checkPackReleaseVerification(options, expected, overrides, {
+        ensureTag: releaseRepo.ensureTag,
+        requireLocalRecord: Boolean(options.config || !releaseRepo.temporary),
+      });
       try {
         checkAgyLogin(bin, place, options.env, options.home, expected);
       } catch (error) {
@@ -1829,6 +1935,8 @@ export async function installAntigravity(input, overrides = {}) {
       });
     }
     return base({ expected: expected?.version ?? null, reason: error.message });
+  } finally {
+    releaseRepo?.cleanup();
   }
 }
 
@@ -1854,7 +1962,8 @@ export async function installPack(input, overrides = {}) {
       }
       outcomeResult.antigravity = agy;
       if (agy.outcome === 'installed' && outcomeResult.workbench) {
-        const readyFile = path.join(path.resolve(input.root), 'workbench/ready.json');
+        const readyRoot = input.root ? path.resolve(input.root) : workbenchStateRoot(input.home ?? os.homedir());
+        const readyFile = path.join(readyRoot, 'workbench/ready.json');
         if (fs.existsSync(readyFile)) outcomeResult.workbench = readJson(readyFile);
       }
       if (agy.outcome === 'skipped') {
@@ -1907,14 +2016,14 @@ if (isMain(import.meta.url) && !process.argv.includes('--help') && Number(proces
 } else if (isMain(import.meta.url)) {
   const args = process.argv.slice(2), options = { profiles: [], removePlaces: [], watcherConfigs: {} };
   try {
-    if (args.includes('--help')) console.log('pack-install.mjs --root STATE --repo CHECKOUT --tag v<VERSION> --config FILE [--issue KEY] [--ship-certificate FILE] [--check-admission] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
+    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--config FILE] [--issue KEY] [--ship-certificate FILE] [--check-admission] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
     else {
       for (let i = 0; i < args.length; i++) {
         const flag = args[i];
         if (flag === '--breaking' || flag === '--wave' || flag === '--check-admission' || flag === '--antigravity' || flag === '--antigravity-only') {
           options[flag === '--check-admission' ? 'checkAdmission' : flag === '--antigravity-only' ? 'antigravityOnly' : flag.slice(2)] = true; continue;
         }
-        if (!['--root', '--repo', '--tag', '--config', '--issue', '--ship-certificate', '--profile', '--remove-place', '--products-root', '--watcher-config'].includes(flag) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error(`invalid argument ${flag}`);
+        if (!['--root', '--repo', '--source', '--tag', '--config', '--issue', '--ship-certificate', '--profile', '--remove-place', '--products-root', '--watcher-config'].includes(flag) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error(`invalid argument ${flag}`);
         const value = args[++i];
         if (flag === '--profile') options.profiles.push(value);
         else if (flag === '--remove-place') options.removePlaces.push(value);

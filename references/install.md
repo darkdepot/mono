@@ -199,9 +199,12 @@ Run the following from the verified tag copy:
 ### Mono in Linear Workbench
 
 Use one installation for all connected products. Before upgrading from
-0.73.0, register the existing product and the others together. Keep the
-original pack checkout, all caches, journals and user definitions for recovery.
-The installer still runs from the Mono release and its permanent state root.
+0.73.0, register the existing product and the others together. Keep all
+caches, journals and user definitions for recovery. A machine with a
+permanent Mono checkout passes `--repo` and `--config`; a machine without a
+permanent Mono copy runs the same installer without `--config` (and
+optionally without `--repo`, fetching verified tags from `darkdepot/mono` or
+`--source` into a temporary bare repository that is removed on exit).
 
 #### Register products outside chats
 
@@ -304,7 +307,12 @@ updated manually, still run it. Do not edit agent files from a Claude session.
 
 Use a persistent physical Mono checkout for `PRODUCT_CONFIG`
 (`.agents/mono-workflow.config.json` in the product, including the current
-model choices). A disposable tag checkout is suitable for `TAG_COPY` only.
+model choices) when this machine owns a Mono checkout. A disposable tag
+checkout is suitable for `TAG_COPY` only. On a machine without a permanent
+Mono copy, omit `--config` (and optionally `--root` and `--repo`, using
+`--source` only when mirroring `darkdepot/mono`): readiness records
+`productRoot: null` and never requires a local Mono checkout for installation,
+verification or rollback.
 Use the same release inputs, profile flags, Ship certificate and breaking
 conditions as for admission. For actual replacements, supply
 `--watcher-config ROOT=FILE` for each neighbor whose config cannot be inferred.
@@ -336,14 +344,23 @@ PRODUCT_STATE="$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow"
 node "$TAG_COPY/scripts/pack-install.mjs" --repo "$TAG_COPY" \
   --tag "v$RELEASE_VERSION" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG" \
   --issue "$RELEASE_ISSUE"
+
+# Without a permanent Mono checkout on this machine:
+node "$PACK/scripts/pack-install.mjs" --tag "v$RELEASE_VERSION" [--profile DIR]
 ```
 
 Only a full `installed` result with `workbench.mode=work` can confirm this
 update. Check the version and all profile fingerprints for each entry in `products` against
 `$PRODUCT_STATE/workbench/ready.json`. The installer prepares every Claude
 profile of the machine: `~/.claude` and each `~/.claude-<name>` with a plugin
-registry, plus any `--profile` and its own `CLAUDE_CONFIG_DIR`. Exclude one with
-`--remove-place`. It reads each profile's connector names from its settings,
+registry, plus any directory passed via `--profile DIR`, listed in the optional
+machine file `$PRODUCT_STATE/workbench/profiles.json` (a regular owner-controlled
+JSON array of absolute directory paths, no symlinks), or set in the installer's
+`CLAUDE_CONFIG_DIR`. Exclude one with `--remove-place`. Profiles outside
+`~/.claude*` receive deterministic collision-free names
+(`claude-dir-<slug>-<sha256-12>`) recorded in `ready.json` `profileDirs` and
+follow the same real-directory, `agents`-link and three-tier connector rules as
+`~/.claude*`. It reads each profile's connector names from its settings,
 checks the exact roles and hooks and switches that file once. Its `packRoots`
 keys are the machine's profile list. A chat whose `CLAUDE_CONFIG_DIR` is not in
 it, or a machine without that file, gets a clear refusal; repeat the install. An open install or active pause still blocks
@@ -372,8 +389,10 @@ and resolve the conflict explicitly before retrying. Never clear the journal
 or force a pointer change. A failed attempt removes only unchanged files it
 created. For a deliberate downgrade use the Workbench-aware installer with
 the previous tag in the same verified Git repository. Versions 0.73.0 and
-0.74.0 require their original pair of profiles. An unknown profile stops
-the downgrade before any settings change. The installer restores that tag's
+0.74.0 require their original pair of profiles and a permanent Mono copy;
+0.75.x requires a permanent Mono copy and profiles under `~/.claude*`. An
+unsupported profile or missing Mono copy stops the downgrade before any
+settings change. The installer restores that tag's
 roles or removes readiness for a tag without support. Check the restored
 version in fresh sessions. On return to 0.73.0 verify its original single
 `profiles` map and `productRoot` with that version's reader. A failed upgrade

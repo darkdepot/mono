@@ -23,6 +23,7 @@ import { registeredCheckout, registrations, selectProduct } from './workbench-pr
 import { qaHistory, replay, timeline } from './workbench-log.mjs';
 import { linearScope } from './workbench-linear.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
+import { customProfileName } from './workbench-profiles.mjs';
 import { definitionParts } from './agent-launch.mjs';
 import { executable } from './workbench-host.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
@@ -89,7 +90,7 @@ const listing = addedTypes => ({ type: 'attachment', attachment: { type: 'agent_
 const original = content => ({ type: 'user', rowSource: 'recorded', message: { content } });
 const notice = content => ({ type: 'user', rowSource: 'harness', isMeta: true, message: { content } });
 
-function fixture(t, profile, id = 'handoff', mode = 'work', create = false, product = 'demo', targets, { linkAgents = false, dispatch = false, outside = false } = {}) {
+function fixture(t, profile, id = 'handoff', mode = 'work', create = false, product = 'demo', targets, { linkAgents = false, dispatch = false, outside = false, customDir = null, standalone = false } = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono809-')));
   if (dispatch) guardScratch(home);
   t.after(async () => {
@@ -103,9 +104,16 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const root = path.join(path.dirname(shared), product);
   fs.mkdirSync(root, { recursive: true });
   recordProductCatalog(path.dirname(shared), { home, env: {} });
-  const configDir = path.join(home, '.' + profile);
-  // Any profile name works; the machine here has ~/.claude plus this one.
-  const names = ['claude', 'claude-depot'].includes(profile) ? ['claude', 'claude-depot'] : ['claude', profile];
+  const customRoot = customDir && !customDir.startsWith('.') ? fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono901-prof-'))) : null;
+  if (customRoot) t.after(() => fs.rmSync(customRoot, { recursive: true, force: true }));
+  const customPath = customDir ? (customRoot ? path.join(customRoot, customDir) : path.join(home, customDir)) : null;
+  if (customPath) fs.mkdirSync(customPath, { recursive: true });
+  const effectiveProfile = customPath ? customProfileName(customPath) : profile;
+  const configDir = customPath ?? path.join(home, '.' + effectiveProfile);
+  // Any profile name works; standard runs use ~/.claude plus this one; custom runs can omit ~/.claude.
+  const names = customPath ? (standalone ? [effectiveProfile] : ['claude', effectiveProfile])
+    : ['claude', 'claude-depot'].includes(effectiveProfile) ? ['claude', 'claude-depot'] : ['claude', effectiveProfile];
+  const dirFor = name => (customPath && name === effectiveProfile ? customPath : path.join(home, '.' + name));
   if (linkAgents) {
     fs.mkdirSync(path.join(home, '.claude/agents'), { recursive: true });
     fs.mkdirSync(configDir, { recursive: true });
@@ -124,23 +132,25 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
     const build = buildWorkbenchRoles({ productRoot: cwd, binding, profile: p, hookRoot: path.join(shared, 'hooks'), mode });
     profiles[p] = build.fingerprint;
     connectors[p] = build.connectors;
-    if (p === profile) bundle = build;
+    if (p === effectiveProfile) bundle = build;
     else {
       installed(build.hook.path, build.hook.bytes);
       for (const role of Object.values(build.roles))
-        installed(path.join(home, '.' + p, 'agents', role.name + '.md'), role.bytes);
+        installed(path.join(dirFor(p), 'agents', role.name + '.md'), role.bytes);
     }
   }
   const { roles, hook, version } = bundle;
-  const ready = { productRoot: cwd, mode, connectors, products: [{ binding, profiles }], packRoot: pack, version };
+  const profileDirs = customPath ? { [effectiveProfile]: customPath } : undefined;
+  const ready = { productRoot: standalone ? null : cwd, mode, connectors, products: [{ binding, profiles }],
+    packRoot: pack, ...(profileDirs ? { profileDirs } : {}), version };
   // A probe lists the machine's profiles too; they all run the candidate copy.
   if (mode === 'probe') ready.packRoots = Object.fromEntries(names.map(name => [name, pack]));
   if (mode === 'work') {
     const sha = '1'.repeat(40), codex = path.join(home, '.codex');
-    ready.packRoots = Object.fromEntries(names.map(name => [name, name === profile ? pack : depot]));
-    ready.packRoot = ready.packRoots[names[0]];
+    ready.packRoots = Object.fromEntries(names.map(name => [name, name === effectiveProfile ? pack : depot]));
+    ready.packRoot = ready.packRoots[[...names].sort()[0]];
     const places = Object.entries(ready.packRoots).map(([name, folder]) => {
-      const place = path.join(home, '.' + name);
+      const place = dirFor(name);
       const source = { source: 'github', repo: 'darkdepot/mono', ref: 'v' + version };
       write(path.join(place, 'settings.json'), { extraKnownMarketplaces: { 'mono-marketplace': { source } } });
       write(path.join(place, 'plugins/known_marketplaces.json'), { 'mono-marketplace': { source } });
@@ -4768,4 +4778,73 @@ test('MONO-816 given-version QA isolates the helper from current Linear issue de
     f.action(use('read-uuid', linear + 'get_issue', { id: issue }), currentIssue);
     f.action(use('work-read', 'Read', { file_path: file }), { content: 'ordinary' });
   }
+});
+
+test('MONO-901 AE6 custom profile outside ~/.claude* without Mono checkout passes host, product, before, PreToolUse hook, scout and foreign-helper refusal', t => {
+  const f = fixture(t, 'custom', 'handoff', 'work', false, 'demo', undefined, { customDir: 'team-claude', standalone: true });
+  // Neither ~/.claude nor any Mono checkout exists in this temp HOME.
+  assert.equal(fs.existsSync(path.join(f.env.HOME, '.claude')), false);
+  assert.equal(JSON.parse(fs.readFileSync(f.pointer, 'utf8')).productRoot, null);
+
+  // host, workbench-install, product and before all pass for the custom profile path.
+  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
+  const resolver = path.join(pack, 'scripts/workbench-install.mjs');
+  assert.equal(f.run([resolver]).stdout.trim(), pack);
+  assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
+  const started = ok(f.launch());
+  assert.equal(started.name, f.role.name);
+  assert.equal(path.dirname(started.definition), path.join(f.env.CLAUDE_CONFIG_DIR, 'agents'));
+
+  // Handoff PreToolUse hook verifies the custom profile via ready.profileDirs, reads the assigned project,
+  // refuses foreign helpers, and delegates to its nested linear-scout with model, effort and Linear scope proof.
+  f.parent.push(f.call);
+  f.action(use('check', linear + 'get_project', { query: record.id }), record);
+  const scout = f.roles['handoff-linear-scout'];
+  f.action(use('foreign', 'Agent', { subagent_type: 'general-purpose' }), null, /чужой помощник/);
+  f.action(use('scout', 'Agent', { subagent_type: scout.name, prompt: 'Read P-Q-23' }), {});
+  const nested = [original('Read P-Q-23'), delta(scout.tools.filter(name => name.startsWith('mcp__'))),
+    ...loadLinear('get_project'), use('own', linear + 'get_project', { query: project })];
+  const meta = { parentAgentId: f.agent, spawnDepth: 2, toolUseId: 'scout', agentType: scout.name };
+  const log = f.base('b1') + '.jsonl';
+  write(f.base('b1') + '.meta.json', meta);
+  write(log, f.logs(nested, 'b1', scout));
+  ok(f.hookRun(nested.at(-1), {}, scout, 'b1'));
+  nested.push(answer('own', record), use('return', 'SubagentHandback', { summary: 'ok' }));
+  write(log, f.logs(nested, 'b1', scout));
+  ok(f.hookRun(nested.at(-1), {}, scout, 'b1'));
+  nested.push(answer('return', { delivered: true }));
+  write(log, f.logs(nested, 'b1', scout));
+  write(f.base('b1') + '.meta.json', { ...meta, finished: true });
+  ok(f.after(scout, 'b1', 'scout'));
+  f.finish();
+  ok(f.after());
+
+  // Unprepared custom directory and symlinked custom directory are refused.
+  const unprepared = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono901-unprep-')));
+  t.after(() => fs.rmSync(unprepared, { recursive: true, force: true }));
+  fs.cpSync(f.env.CLAUDE_CONFIG_DIR, unprepared, { recursive: true });
+  const origConfig = f.env.CLAUDE_CONFIG_DIR;
+  const own = use('check', linear + 'get_project', { query: record.id });
+  f.env.CLAUDE_CONFIG_DIR = unprepared;
+  refused(f.run([resolver]), /не подготовлен для Workbench/, 1);
+  refused(f.launch(), /не подготовлен для Workbench/, 1);
+  const unprepHook = f.hookRun(own);
+  assert.equal(unprepHook.status, 2, unprepHook.stderr);
+  assert.match(unprepHook.stderr, /профиль не подготовлен/);
+
+  const alias = path.join(f.env.HOME, 'profile-link');
+  fs.symlinkSync(origConfig, alias);
+  f.env.CLAUDE_CONFIG_DIR = alias;
+  refused(f.run([resolver]), /не ссылкой/, 1);
+  const aliasHook = f.hookRun(own);
+  assert.equal(aliasHook.status, 2, aliasHook.stderr);
+  assert.match(aliasHook.stderr, /профиль не подготовлен/);
+  f.env.CLAUDE_CONFIG_DIR = origConfig;
+
+  // A dot-directory directly under HOME outside ~/.claude* (e.g. ~/.my-claude) also works via profileDirs and hook.
+  const dot = fixture(t, 'custom', 'handoff', 'work', false, 'demo', undefined, { customDir: '.my-claude', standalone: true });
+  assert.equal(dot.run([resolver]).stdout.trim(), pack);
+  ok(dot.launch());
+  dot.parent.push(dot.call);
+  dot.action(use('check-dot', linear + 'get_project', { query: record.id }), record);
 });

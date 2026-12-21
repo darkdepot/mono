@@ -2721,11 +2721,17 @@ credential-read limitation and required live boundary tests.
 [Register the trusted products](references/install.md#register-products-outside-chats)
 outside Workbench. The installer calls `buildWorkbenchRoles` for every
 registered product and every Claude profile of the machine: `~/.claude` and
-each `~/.claude-<name>` with a plugin registry, plus `--profile` and the
-installer's `CLAUDE_CONFIG_DIR`. Their names are the `ready.json` `packRoots`
-keys. A session's profile is the realpath of its `CLAUDE_CONFIG_DIR`
-(default `~/.claude`); a profile missing from that list is refused with a
-request to reinstall. A profile may link its `agents` folder to another one.
+each `~/.claude-<name>` with a plugin registry, plus any explicit directory
+passed via `--profile`, listed in the optional machine file
+`workbench/profiles.json`, or set in the installer's `CLAUDE_CONFIG_DIR`.
+Installation works with a permanent Mono checkout (`--config`) or without one
+(`productRoot: null`, fetching verified release tags via `--repo` or
+`--source` / `darkdepot/mono`). Profile names are the `ready.json` `packRoots`
+keys, with deterministic `claude-dir-<slug>-<hash>` names and `profileDirs`
+entries for folders outside `~/.claude*`. A session's profile is the realpath
+of its `CLAUDE_CONFIG_DIR` (default `~/.claude`); a profile missing from that
+list is refused with a request to reinstall. A profile may link its `agents`
+folder to another Claude profile's real `agents` folder.
 Without `ready.json` the checks report that Mono for Workbench is not
 installed on this machine. The fingerprint covers the binding,
 physical copies, profile, connector names, roots, pack version, templates, policy, guard,

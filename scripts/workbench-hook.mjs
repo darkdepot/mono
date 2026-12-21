@@ -14,11 +14,19 @@ if (process.argv[2] === '--workbench') {
     if (missing && !lstatSync(pointer, { throwIfNoEntry: false })) throw new Error('Workbench, ' + name + ': ' + missing);
     const home = realpathSync(homedir());
     const dir = resolve(process.env.CLAUDE_CONFIG_DIR || resolve(home, '.claude'));
+    if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory())
+      throw new Error('Workbench, ' + name + ': профиль не подготовлен. Повторите установку Mono и откройте новый чат.');
     const config = realpathSync(dir);
-    const profile = basename(config).slice(1);
-    const { packRoots } = JSON.parse(readFileSync(pointer, 'utf8'));
-    const packRoot = packRoots[profile];
-    if (!packRoot || config !== resolve(home, '.' + profile) || !lstatSync(dir).isDirectory())
+    const { packRoots, profileDirs } = JSON.parse(readFileSync(pointer, 'utf8'));
+    const customMatches = profileDirs && typeof profileDirs === 'object' && !Array.isArray(profileDirs)
+      ? Object.entries(profileDirs).filter(([, saved]) => saved === config).map(([key]) => key) : [];
+    const base = basename(config);
+    const isStandard = /^\.claude(?:-[^/\0\r\n]+)?$/u.test(base) && config === resolve(home, base);
+    const custom = customMatches.length === 1 && !isStandard ? customMatches[0] : null;
+    const standard = customMatches.length === 0 && isStandard ? base.slice(1) : null;
+    const profile = custom || standard;
+    const packRoot = profile && profile !== 'antigravity' && Object.hasOwn(packRoots ?? {}, profile) ? packRoots[profile] : null;
+    if (!packRoot)
       throw new Error('Workbench, ' + name + ': профиль не подготовлен. Повторите установку Mono и откройте новый чат.');
     verifyPair(packRoot, name);
     const module = resolve(packRoot, 'scripts/workbench.mjs');

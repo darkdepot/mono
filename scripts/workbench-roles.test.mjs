@@ -10,7 +10,7 @@ import './workbench-session.fixtures.mjs';
 import { definitionParts } from './agent-launch.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
-import { agentsDir, antigravityPackDir, antigravityProfile, detectConnectors, discoverProfiles, readyProfiles, sessionProfile } from './workbench-profiles.mjs';
+import { agentsDir, antigravityPackDir, antigravityProfile, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 
 const stages = ['idea', 'research', 'discovery', 'design-paper', 'design-wonder', 'design-figma', 'tech-evaluation', 'handoff'];
 const kinds = ['linear', 'code', 'web'];
@@ -370,28 +370,81 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   fs.rmSync(twice, { recursive: true });
   assert.deepEqual(discoverProfiles(home).map(p => p.name), ['claude', 'claude-depot', 'claude-work']);
   assert.deepEqual(discoverProfiles(home, [], [depot]).map(p => p.name), ['claude', 'claude-work']);
-  assert.throws(() => discoverProfiles(home, [path.join(home, 'elsewhere')]), /~\/\.claude/);
-  const ready = { packRoots: { claude: '/p', 'claude-work': '/p2' } };
+  // Arbitrary folders outside ~/.claude* are accepted when explicitly supplied
+  // and receive deterministic collision-free names even when basenames match.
+  const elsewhere = path.join(home, 'elsewhere');
+  const teamA = path.join(home, 'workspaces/team-a/claude-profile');
+  const teamB = path.join(home, 'workspaces/team-b/claude-profile');
+  for (const dir of [teamA, teamB]) fs.mkdirSync(dir, { recursive: true });
+  const nameElsewhere = customProfileName(elsewhere);
+  const nameA = customProfileName(teamA);
+  const nameB = customProfileName(teamB);
+  assert.notEqual(nameA, nameB);
+  assert.match(nameA, /^claude-dir-claude-profile-[a-f0-9]{12}$/);
+  assert.deepEqual(discoverProfiles(home, [elsewhere, teamA, teamB], [depot]).map(p => p.name),
+    ['claude', nameA, nameB, nameElsewhere, 'claude-work'].sort());
+  // Machine-level workbench/profiles.json validation.
+  const listFile = path.join(home, 'profiles.json');
+  assert.deepEqual(configuredProfiles(listFile), []);
+  fs.writeFileSync(listFile, JSON.stringify([teamA, teamB]));
+  assert.deepEqual(configuredProfiles(listFile), [teamA, teamB]);
+  fs.writeFileSync(listFile, JSON.stringify(['relative/path']));
+  assert.throws(() => configuredProfiles(listFile), /массив абсолютных путей/);
+  const listLink = path.join(home, 'profiles-link.json');
+  fs.symlinkSync(listFile, listLink);
+  assert.throws(() => configuredProfiles(listLink), /не ссылка/);
+  const ready = { packRoots: { claude: '/p', 'claude-work': '/p2', [nameA]: '/p3' }, profileDirs: { [nameA]: teamA } };
   assert.equal(sessionProfile(ready, home, work), 'claude-work');
+  assert.equal(sessionProfile(ready, home, teamA), nameA);
+  assert.equal(sessionDirectory(home, teamA), teamA);
   assert.throws(() => sessionProfile(ready, home, depot), /не подготовлен/);
-  // A profile may link its agents folder to another profile.
+  assert.throws(() => sessionProfile(ready, home, teamB), /не подготовлен/);
+  // Three-tier connectors work identically for custom directories outside ~/.claude*.
+  fs.writeFileSync(path.join(teamA, '.claude.json'), JSON.stringify({ mcpServers: { wonder: {} }, claudeAiMcpEverConnected: ['claude.ai Figma'] }));
+  const customPlugin = path.join(teamA, 'plugins/cache/paper/paper-desktop/0.2.1');
+  fs.mkdirSync(path.join(customPlugin, '.claude-plugin'), { recursive: true });
+  fs.writeFileSync(path.join(customPlugin, '.claude-plugin/plugin.json'), JSON.stringify({ name: 'paper-desktop', mcpServers: './mcp.json' }));
+  fs.writeFileSync(path.join(customPlugin, 'mcp.json'), JSON.stringify({ mcpServers: { paper: { type: 'http' } } }));
+  fs.mkdirSync(path.join(teamA, 'plugins'), { recursive: true });
+  fs.writeFileSync(path.join(teamA, 'plugins/installed_plugins.json'), JSON.stringify({ version: 2, plugins: {
+    'paper-desktop@paper': [{ scope: 'user', installPath: customPlugin, version: '0.2.1' }] } }));
+  fs.writeFileSync(path.join(teamA, 'settings.json'), JSON.stringify({ enabledPlugins: { 'paper-desktop@paper': true } }));
+  assert.deepEqual(detectConnectors(home, teamA), { paper: 'plugin_paper-desktop_paper', figma: 'claude_ai_Figma', wonder: 'wonder', exa: 'claude_ai_Exa' });
+  // A profile may link its agents folder to another profile (~/.claude* or another prepared profile).
   fs.mkdirSync(path.join(main, 'agents'));
   fs.symlinkSync(path.join(main, 'agents'), path.join(work, 'agents'));
   assert.equal(agentsDir(work), path.join(main, 'agents'));
   assert.equal(agentsDir(main), path.join(main, 'agents'));
-  // A link anywhere else, or a linked profile itself, is refused.
-  fs.mkdirSync(path.join(home, 'elsewhere'));
+  fs.mkdirSync(path.join(teamA, 'agents'));
+  fs.symlinkSync(path.join(teamA, 'agents'), path.join(teamB, 'agents'));
+  assert.equal(agentsDir(teamB, { home, allowedOwners: [teamA, teamB] }), path.join(teamA, 'agents'));
+  assert.throws(() => agentsDir(teamB, { home }), /другого профиля/);
+  // A link anywhere else, or a linked profile itself, or HOME/root is refused.
+  fs.mkdirSync(elsewhere);
   fs.rmSync(path.join(depot, 'agents'), { force: true });
-  fs.symlinkSync(path.join(home, 'elsewhere'), path.join(depot, 'agents'));
+  fs.symlinkSync(elsewhere, path.join(depot, 'agents'));
   assert.throws(() => agentsDir(depot), /другого профиля/);
   fs.symlinkSync(main, path.join(home, '.claude-alias'));
   assert.throws(() => discoverProfiles(home), /не ссылкой/);
+  assert.throws(() => discoverProfiles(home, [home]), /не ссылкой/);
+  assert.throws(() => discoverProfiles(home, ['/']), /не ссылкой/);
   assert.throws(() => sessionProfile(ready, home, path.join(home, '.claude-alias')), /не ссылкой/);
-  assert.throws(() => sessionProfile(ready, home, path.join(home, 'elsewhere')), /~\/\.claude/);
-  // readyProfiles skips antigravity while still rejecting arbitrary profile names.
-  assert.deepEqual(readyProfiles({ packRoots: { claude: '/p', 'claude-work': '/p2', antigravity: '/a' } }, home).map(p => p.name),
-    ['claude', 'claude-work']);
+  assert.throws(() => sessionDirectory(home, path.join(home, '.claude-alias')), /не ссылкой/);
+  assert.throws(() => sessionProfile(ready, home, elsewhere), /не подготовлен/);
+  // readyProfiles skips antigravity, validates profileDirs integrity, and rejects arbitrary unmapped names.
+  assert.deepEqual(readyProfiles({ packRoots: { claude: '/p', 'claude-work': '/p2', [nameA]: '/p3', antigravity: '/a' }, profileDirs: { [nameA]: teamA } }, home).map(p => p.name),
+    ['claude', nameA, 'claude-work'].sort());
   assert.throws(() => readyProfiles({ packRoots: { claude: '/p', bogus: '/x' } }, home), /неверное имя профиля/);
+  assert.throws(() => readyProfiles({ packRoots: { [nameA]: '/p3' }, profileDirs: { [nameA]: teamB } }, home), /неверный путь профиля/);
+  assert.throws(() => readyProfiles({ packRoots: { claude: '/p' }, profileDirs: { [nameA]: teamA } }, home), /лишний профиль/);
+  const dotHome = path.join(home, '.my-claude');
+  fs.mkdirSync(dotHome);
+  const dotName = customProfileName(dotHome);
+  assert.deepEqual(readyProfiles({ packRoots: { [dotName]: '/p4' }, profileDirs: { [dotName]: dotHome } }, home), [{ name: dotName, dir: dotHome }]);
+  const aliasStandard = path.join(home, '.claude-alias');
+  assert.throws(() => readyProfiles({ packRoots: { [customProfileName(aliasStandard)]: '/p5' }, profileDirs: { [customProfileName(aliasStandard)]: aliasStandard } }, home), /неверный путь профиля/);
+  const unnormalized = teamA + '/';
+  assert.throws(() => readyProfiles({ packRoots: { [customProfileName(unnormalized)]: '/p6' }, profileDirs: { [customProfileName(unnormalized)]: unnormalized } }, home), /неверный путь профиля/);
   const agyDir = antigravityPackDir(home);
   assert.throws(() => antigravityProfile({ packRoots: { antigravity: agyDir } }, home), /нет установленного пакета Antigravity/);
   fs.mkdirSync(path.dirname(agyDir), { recursive: true });
