@@ -5819,7 +5819,7 @@ function checkModelPolicy(base) {
 
 // Split only the long file. Companion commands run whole and have their own
 // state roots. Wait for every child before scratch cleanup, even on failure.
-async function runFixtureShards(cwd, file, count, flags, companions) {
+async function runFixtureShards(cwd, file, count, flags, companions, subset = null) {
   const run = promisify(execFile);
   const start = async (args, shard) => {
     const dir = fs.mkdtempSync(path.join(validationStateRoot, "fixture-"));
@@ -5835,24 +5835,39 @@ async function runFixtureShards(cwd, file, count, flags, companions) {
       throw new Error(`${file} ${shard}: invalid shard report`);
     return report;
   };
-  const parts = Array.from({ length: count }, (_, index) => start([...flags, file], `${index + 1}/${count}`));
+  const indices = subset ?? Array.from({ length: count }, (_, index) => index + 1);
+  const parts = indices.map((shardIndex) => start([...flags, file], `${shardIndex}/${count}`));
   const results = await Promise.allSettled([...parts, ...companions.map(args => start(args))]);
   for (const result of results) if (result.status === "rejected") throw result.reason;
-  const reports = results.slice(0, count).map(result => result.value);
+  const reports = results.slice(0, indices.length).map(result => result.value);
   const total = reports[0].total;
-  if (reports.some((report, index) => report.total !== total || report.kept !== Math.ceil((total - index) / count)) ||
-      reports.reduce((sum, report) => sum + report.kept, 0) !== total)
+  if (reports.some((report, index) => report.total !== total || report.kept !== Math.ceil((total - (indices[index] - 1)) / count)) ||
+      (!subset && reports.reduce((sum, report) => sum + report.kept, 0) !== total))
     throw new Error(`${file}: inconsistent fixture counts`);
-  console.log(`PASS ${file}: ${total} registrations across ${count} shards`);
+  console.log(`PASS ${file}: ${total} registrations across ${subset ? `shards ${subset.join(",")}/${count}` : `${count} shards`}`);
 }
 
 // The model consumers run on a clean copy of the pack, independently of the
 // policy mutations. Keep the direct --model-policy-fixtures path whole.
-async function validateModelConsumers(scratch, split) {
+async function validateModelConsumers(scratch, mode) {
   const launch = ["--test-name-pattern=launch pins resolve BASE", "scripts/delivery-runtime.test.mjs"];
-  if (!split) {
+  if (!mode) {
     runNode(["--test", "scripts/project-config.test.mjs", "scripts/gate.test.mjs"], { cwd: scratch });
     runNode(["--test", ...launch], { cwd: scratch });
+  } else if (mode === "gate-1") {
+    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], [], [1, 2]);
+  } else if (mode === "gate-2") {
+    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], [], [3, 4]);
+  } else if (mode === "gate") {
+    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], []);
+  } else if (mode === "rest") {
+    const run = promisify(execFile);
+    const start = async (args) => {
+      const dir = fs.mkdtempSync(path.join(validationStateRoot, "fixture-"));
+      await run(process.execPath, ["--test", ...args], { cwd: scratch, env: { ...process.env, MONO_WORKFLOW_STATE_ROOT: dir } });
+    };
+    const results = await Promise.allSettled([start(["scripts/project-config.test.mjs"]), start(launch)]);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
   } else {
     await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], [["scripts/project-config.test.mjs"], launch]);
   }
@@ -5868,8 +5883,8 @@ async function validateModelPolicyFixtures(mode = "all") {
     const script = path.join(scratch, "scripts/validate-workflow.mjs");
     fs.mkdirSync(path.join(scratch, '.agents'), { recursive: true });
     fs.copyFileSync(path.join(root, '.agents/mono-workflow.config.json'), path.join(scratch, '.agents/mono-workflow.config.json'));
-    if (mode === "consumers") {
-      await validateModelConsumers(scratch, true);
+    if (["consumers", "consumers-gate", "consumers-gate-1", "consumers-gate-2", "consumers-rest"].includes(mode)) {
+      await validateModelConsumers(scratch, mode === "consumers" ? "split" : mode.slice("consumers-".length));
       return;
     }
     const check = () => runNode([script, "--model-policy-only"], { cwd: scratch });
@@ -7879,6 +7894,12 @@ if (process.argv.includes("--issue-recovery-only")) {
   console.log("Issue recovery validation passed."); process.exit(0);
 }
 
+if (process.argv.includes("--retired-adapters-only")) {
+  validateRetiredAdapterReferenceAllowlist();
+  if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
+  console.log("Retired adapter reference validation passed."); process.exit(0);
+}
+
 // Partial modes run their own subset in the original order and always exit.
 const PARTIAL_MODES = ["--ae6-fixtures", "--document-skeleton-only", "--model-policy-only", "--model-policy-fixtures"];
 if (PARTIAL_MODES.some((flag) => process.argv.includes(flag))) {
@@ -7960,47 +7981,49 @@ function validateRecordReadbackFixtures() {
 // records it, so the run can prove every section ran exactly once. Weights are
 // seconds on a GitHub runner; MONO_SECTION_TIMINGS=<file> records actual ones.
 const SECTIONS = [
-  ["read-budget", 2, () => { validateReadBudget(); validateReadBudgetFixtures(); }],
+  ["read-budget", 1, () => { validateReadBudget(); validateReadBudgetFixtures(); }],
   // Fixtures assume a policy that already passes its own check.
-  ["model-policy", 23, async () => { const before = failures.length; failures.push(...checkModelPolicy(root)); if (failures.length === before) await validateModelPolicyFixtures("mutations"); }],
-  ["model-consumers", 25, () => validateModelPolicyFixtures("consumers")],
-  ["plugin", 2, () => failures.push(...checkPlugin(root))],
-  ["plugin-agents", 2, validatePluginAgents],
-  ["stage-delegation", 2, validateStageDelegation],
-  ["stage-dialogue", 2, validateStageDialogueRules],
-  ["landing-surface", 2, validateLandingSurface],
-  ["document-skeleton", 2, () => { validateDocumentSkeleton(); validateChangeSizeSync(); }],
-  ["check-mode", 2, validateCheckModeDeclaration],
-  ["document-boundaries", 2, validateDocumentBoundaries],
-  ["cost-command", 2, validateCostCommandStructure],
-  ["machine-shapes", 2, validateMachineShapes],
+  ["model-policy", 24, async () => { const before = failures.length; failures.push(...checkModelPolicy(root)); if (failures.length === before) await validateModelPolicyFixtures("mutations"); }],
+  ["model-consumers-gate-1", 20, () => validateModelPolicyFixtures("consumers-gate-1")],
+  ["model-consumers-gate-2", 20, () => validateModelPolicyFixtures("consumers-gate-2")],
+  ["model-consumers-rest", 16, () => validateModelPolicyFixtures("consumers-rest")],
+  ["plugin", 1, () => failures.push(...checkPlugin(root))],
+  ["plugin-agents", 1, validatePluginAgents],
+  ["stage-delegation", 1, validateStageDelegation],
+  ["stage-dialogue", 1, validateStageDialogueRules],
+  ["landing-surface", 1, validateLandingSurface],
+  ["document-skeleton", 1, () => { validateDocumentSkeleton(); validateChangeSizeSync(); }],
+  ["check-mode", 1, validateCheckModeDeclaration],
+  ["document-boundaries", 1, validateDocumentBoundaries],
+  ["cost-command", 1, validateCostCommandStructure],
+  ["machine-shapes", 1, validateMachineShapes],
   // Partial modes above intentionally do not load the scenario corpus.
-  ["scenario-catalog", 2, () => { try { loadCatalog(path.join(root, "evals/scenarios/index.json")); } catch (error) { failures.push(error.message); } }],
-  ["record-readback", 5, validateRecordReadbackFixtures],
-  ["skills", 5, validateSkills],
-  ["read-first-tier", 2, validateReadFirstTierContract],
-  ["project-update", 2, validateProjectUpdateSurface],
-  ["retired-adapters", 2, validateRetiredAdapterReferenceAllowlist],
-  ["artifact-parity", 2, validateArtifactContractParity],
-  ["repair-routing", 2, validateRepairAndRoutingContract],
-  ["landing-behavior", 20, validateLandingBehavior],
-  ["project-config-behavior", 20, validateProjectConfigBehavior],
-  ["issue-only-lane", 10, validateIssueOnlyLaneBehavior],
-  ["issue-owner", 10, validateIssueOwnerFixtures],
-  ["issue-decision", 5, validateIssueDecisionSteps],
+  ["scenario-catalog", 1, () => { try { loadCatalog(path.join(root, "evals/scenarios/index.json")); } catch (error) { failures.push(error.message); } }],
+  ["record-readback", 1, validateRecordReadbackFixtures],
+  ["skills", 1, validateSkills],
+  ["read-first-tier", 1, validateReadFirstTierContract],
+  ["project-update", 1, validateProjectUpdateSurface],
+  ["retired-adapters", 1, validateRetiredAdapterReferenceAllowlist],
+  ["artifact-parity", 1, validateArtifactContractParity],
+  ["repair-routing", 1, validateRepairAndRoutingContract],
+  ["landing-behavior", 26, validateLandingBehavior],
+  ["project-config-behavior", 1, validateProjectConfigBehavior],
+  ["issue-only-lane", 12, validateIssueOnlyLaneBehavior],
+  ["issue-owner", 4, validateIssueOwnerFixtures],
+  ["issue-decision", 1, validateIssueDecisionSteps],
   ["issue-recovery", 5, validateIssueRecoveryStates],
-  ["watcher-contamination", 10, validateWatcherContaminationBehavior],
-  ["watcher-inactive-gate", 10, validateWatcherInactiveGateSpawnBehavior],
-  ["watcher-v3", 10, validateWatcherV3Behavior],
-  ["watcher-gate-ack", 10, validateWatcherGateAckBehavior],
-  ["gate-ack-suppression", 2, validateGateAckSuppressionPredicate],
-  ["compaction", 2, validateCompactionContract],
-  ["registry-gate", 2, validateRegistryGateContract],
-  ["cost-template", 2, validateCostTemplateFields],
-  ["wave-cost", 10, validateWaveCostBehavior],
-  ["ae6", 35, () => validateAe6Fixtures("source")],
-  ["ae6-reworded", 38, () => validateAe6Fixtures("reworded")],
-  ["status-template", 2, validateStatusTemplateFields],
+  ["watcher-contamination", 1, validateWatcherContaminationBehavior],
+  ["watcher-inactive-gate", 3, validateWatcherInactiveGateSpawnBehavior],
+  ["watcher-v3", 9, validateWatcherV3Behavior],
+  ["watcher-gate-ack", 1, validateWatcherGateAckBehavior],
+  ["gate-ack-suppression", 1, validateGateAckSuppressionPredicate],
+  ["compaction", 1, validateCompactionContract],
+  ["registry-gate", 1, validateRegistryGateContract],
+  ["cost-template", 1, validateCostTemplateFields],
+  ["wave-cost", 1, validateWaveCostBehavior],
+  ["ae6", 28, () => validateAe6Fixtures("source")],
+  ["ae6-reworded", 28, () => validateAe6Fixtures("reworded")],
+  ["status-template", 1, validateStatusTemplateFields],
 ];
 const sectionTimings = {};
 for (const { name, run } of shardSections(SECTIONS.map(([name, weight, run]) => ({ name, weight, run })))) {

@@ -216,5 +216,17 @@ test('a provider override, an invalid recipe and an invalid rule date are shown 
       const run = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', dir, ...args], { cwd: own, encoding: 'utf8' });
       assert.equal(run.status, 2, args.join(' '));
     }
+    // MONO-978: linearEstimates.scale defaults to tshirt (pack), shows product override, and fails on invalid scale.
+    const defText = show('--repo', dir);
+    assert.equal(defText.status, 0, defText.stderr);
+    assert.ok(defText.stdout.includes('Шкала оценок Linear: tshirt, следует за паком'), defText.stdout);
+    scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', linearEstimates: { scale: 'linear' } });
+    const customText = show('--repo', dir);
+    assert.equal(customText.status, 0, customText.stderr);
+    assert.ok(customText.stdout.includes('Шкала оценок Linear: linear, закреплено продуктом'), customText.stdout);
+    scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', linearEstimates: { scale: 'unknown' } });
+    const badScale = show('--repo', dir, '--json');
+    assert.equal(badScale.status, 1);
+    assert.ok(JSON.parse(badScale.stdout).errors.some(err => err.includes('linearEstimates.scale')));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

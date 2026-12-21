@@ -1,6 +1,6 @@
 {
   "name": "mono",
-  "version": "0.75.4",
+  "version": "0.75.5",
   "description": "Linear-backed delivery from an idea to a reviewed PR.",
   "author": {
     "name": "Mono"

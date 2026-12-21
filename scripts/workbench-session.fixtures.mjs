@@ -3431,3 +3431,148 @@ test('MONO-933: QA publication on >50KB comments recovers from persisted-output 
   f.sync();
   ok(confirm());
 });
+
+test('MONO-859: begin and end agree on neighboring Q-2 list_comments errors while still rejecting unrecovered Q-1 errors before opening a turn', t => {
+  const f = fixture(t, 'claude', 'qa');
+  const head = '1'.repeat(40);
+  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40), kind: 'no-behavior' });
+  f.parent.push(use('parent-issue', linear + 'get_issue', { id: task.id }), answer('parent-issue', task));
+  f.sync();
+  const expectation = { ...qa.expected, workbench: ok(f.run([wb, 'product'])).workbench, issueId: issue, projectId: project };
+  ok(f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'publish', '--root', f.root, '--issue', task.id,
+    '--head', head, '--part', 'expected', '--file', write(path.join(f.root, 'expected.json'), expectation)]));
+  const start = ok(f.launch());
+  const opened = ok(f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'launch-claude', '--config', f.file,
+    '--root', f.root, '--issue', task.id, '--head', head, '--definition', start.definition, '--name', start.name,
+    '--session-started', start.started, '--video-omission-reason', 'Comments only', ...f.before]));
+  const started = opened.launch;
+  const command = (cmd, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), cmd,
+    '--root', f.root, '--issue', task.id, '--head', head, '--launch-id', started.id, ...args]);
+  const check = cmd => command(cmd, '--agent-id', f.agent, '--log', f.base(f.agent) + '.jsonl');
+  const user = content => ({ type: 'user', message: { content } });
+  const send = (id, message) => {
+    f.parent.push(use(id, 'SendMessage', { to: f.agent, message }), answer(id, { success: true, resumedAgentId: f.agent }));
+    f.child.push(user(message));
+  };
+  const reply = text => ({ type: 'assistant', effort: f.role.effort, message: { model: f.role.model,
+    stop_reason: 'end_turn', content: [{ type: 'text', text }] } });
+
+  f.call.input.prompt = 'mono-qa launch: ' + started.id + '\nmono-qa scope: task ' + head + '\n' + start.order;
+  f.parent.push(f.call, answer('launch', { agentId: f.agent }));
+  f.child.push(original(f.call.input.prompt), reply('Готов'));
+  const assignment = 'mono-qa check: ' + started.id + '\nmono-qa video: ' + started.videoOmissionReason + '\nВыполни mono:qa';
+  send('assignment', assignment);
+  f.action(use('r-key', linear + 'get_issue', { id: task.id }), task);
+  f.action(use('r-uuid', linear + 'get_issue', { id: issue }), task);
+  qa.config = readGateConfig(f.file);
+  const report = fixtureReport(qa, opened);
+  publishPassFile({ ...qa, part: 'report', value: report });
+  f.child.push(use('hb', 'SubagentHandback', { message: '\n`````json\n' + JSON.stringify(report) + '\n`````' }),
+    answer('hb', { success: true, message: 'ok' }));
+
+  // 1. After QA launch for Q-1, parent reads neighboring Q-2 in the same project, hits an error on Q-2 list_comments, then re-reads Q-2 successfully.
+  const q2 = '00000000-0000-4000-a000-000000000302';
+  const q2Comment = '00000000-0000-4000-a000-000000000303';
+  const q2Task = { ...task, id: 'Q-2', uuid: q2, url: 'https://linear.app/test-space/issue/Q-2' };
+  f.parent.push(
+    use('q2-issue', linear + 'get_issue', { id: 'Q-2' }), answer('q2-issue', q2Task),
+    use('q2-fail', linear + 'list_comments', { issueId: q2 }), { ...answer('q2-fail', {}), is_error: true },
+    use('q2-ok', linear + 'list_comments', { issueId: q2 }), answer('q2-ok', { comments: [{ id: q2Comment, body: 'neighbor' }], hasNextPage: false }),
+  );
+  f.sync();
+
+  // 2. An unrecovered list_comments error on Q-1 itself must refuse begin WITHOUT opening an active turn;
+  // recovering Q-1 in the same turn allows begin and end again.
+  const turnFile = path.join(qa.dir, `publish-${started.id}.json`);
+  for (const ref of [issue, task.id]) {
+    f.parent.push(use('q1-fail-' + ref, linear + 'list_comments', { issueId: ref }),
+      { ...answer('q1-fail-' + ref, {}), is_error: true });
+    f.sync();
+    refused(check('publication-claude-begin'), /Linear отказал/, 1);
+    assert.equal(fs.existsSync(turnFile), false, 'begin must not open an active turn when Q-1 has an unrecovered error');
+    f.parent.splice(-2);
+    f.sync();
+  }
+  f.parent.push(
+    use('q1-transient', linear + 'list_comments', { issueId: issue }), { ...answer('q1-transient', {}), is_error: true },
+    use('q1-recovered', linear + 'list_comments', { issueId: issue }), answer('q1-recovered', { comments: [], hasNextPage: false }),
+  );
+  f.sync();
+
+  // 3. With only Q-2's failure (and retry) in parent history, Q-1 publication begin -> publish -> end -> confirm succeeds.
+  const turn = ok(check('publication-claude-begin'));
+  send('pub-1', turn.prompt);
+  const body = formatQaPublication({ ...qa, launchId: started.id });
+  const saved = { id: other, body, parentId: null, attachments: [], createdAt: f.started, updatedAt: f.started,
+    resolvedAt: null, quotedText: null, author: { id: team }, onBehalfOf: null };
+  f.action(use('p-issue', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
+  f.action(use('p-list', linear + 'list_comments', { issueId: issue }), { comments: [], hasNextPage: false });
+  f.action(use('p-write', linear + 'save_comment', { issueId: issue, body }), saved);
+  f.action(use('rb-list', linear + 'list_comments', { issueId: issue }), { comments: [saved], hasNextPage: false });
+  f.action(use('rb-issue', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
+  f.child.push(reply(JSON.stringify({ launchId: started.id, commentId: other })));
+  f.sync();
+
+  ok(check('verify-claude'));
+  ok(command('publication-claude-end', '--token', turn.token));
+
+  const later = (...args) => ({ ...use(...args), timestamp: new Date(Date.parse(f.started) + 20).toISOString() });
+  const bodyFile = write(path.join(f.root, 'readback.md'), body);
+  const confirm = () => command('confirm-publication', '--body-file', bodyFile, '--comment-id', other);
+  // After end, a failed list_comments by short key Q-1 blocks confirmation until a same-turn UUID retry succeeds.
+  f.parent.push(
+    later('par-key-fail', linear + 'list_comments', { issueId: task.id }), { ...answer('par-key-fail', {}), is_error: true },
+    later('par-issue', linear + 'get_issue', { id: issue }), answer('par-issue', { ...task, attachments: [] }),
+  );
+  f.sync();
+  refused(confirm(), /Linear отказал/, 1);
+  f.parent.push(
+    later('par-comments', linear + 'list_comments', { issueId: issue }), answer('par-comments', { comments: [saved], hasNextPage: false }),
+  );
+  f.sync();
+  ok(confirm());
+});
+
+for (const [profile, stage, preload] of [
+  ['claude', 'handoff', false],
+  ['claude-depot', 'research', false],
+  ['claude', 'discovery', true],
+  ['claude-depot', 'handoff', true],
+]) test(`MONO-824: ${profile} ${stage} ${preload ? 'with' : 'without'} preloaded get_issue confirms created issue and blocks spoofing or extra schemas`, t => {
+  const f = fixture(t, profile, stage);
+  f.parent.push(f.call);
+  f.action(use('own', linear + 'get_project', { query: record.id }), record);
+  if (preload) {
+    const loadBoth = use('load-both', 'ToolSearch', { query: 'select:' + linear + 'get_issue,' + linear + 'save_issue' });
+    f.action(loadBoth);
+    f.child.push({ type: 'tool_result', tool_use_id: loadBoth.id, content: [
+      { type: 'tool_reference', tool_name: linear + 'get_issue' },
+      { type: 'tool_reference', tool_name: linear + 'save_issue' },
+    ] });
+    f.sync();
+  } else {
+    f.action(use('load-save', 'ToolSearch', { query: 'select:' + linear + 'save_issue' }), {});
+  }
+  f.action(use('create', linear + 'save_issue', { project, team, title: 'created' }), task);
+  // Before confirming the created issue, premature writes, extra schemas and completion are refused.
+  f.action(use('early-write', linear + 'save_comment', { projectId: project, body: 'early' }), null, /Перечитайте созданную задачу/);
+  f.action(use('early-create', linear + 'save_issue', { project, team, title: 'second' }), null, /Перечитайте созданную задачу/);
+  f.action(use('bad-schema-project', 'ToolSearch', { query: 'select:' + linear + 'get_project' }), null, /схема/);
+  f.action(use('bad-schema-extra', 'ToolSearch', { query: 'select:' + linear + 'get_issue,' + linear + 'save_comment' }), null, /схема/);
+  f.action(use('bad-schema-foreign', 'ToolSearch', { query: 'select:mcp__claude_ai_Linear__get_issue' }), null, /схема/);
+  f.action(use('early-done', 'SubagentHandback', { summary: 'early' }), null, /подтверждения перед возвратом/);
+  if (!preload) {
+    f.action(use('load-read', 'ToolSearch', { query: 'select:' + linear + 'get_issue' }), {});
+  }
+  // Spoofing the returned issue number on get_issue is refused.
+  f.child.push(use('spoof', linear + 'get_issue', { id: issue }), answer('spoof', { ...task, id: 'Q-99' }));
+  f.sync();
+  f.action(use('after-spoof', linear + 'save_comment', { projectId: project, body: 'x' }), null, /цель Linear не совпадает/);
+  f.child.splice(-2);
+  f.sync();
+  // Confirming by UUID with matching key unlocks writes and completion.
+  f.action(use('confirm', linear + 'get_issue', { id: issue }), task);
+  f.action(use('comment', linear + 'save_comment', { issueId: issue, body: 'ok' }), { id: other, issueId: issue, parentId: null });
+  f.finish();
+  ok(f.after());
+});

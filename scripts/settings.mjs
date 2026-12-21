@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { validateModels, validateLanding, withLockSync, workerTransportConflict, WORKER_ROLES } from './runtime.mjs';
 import { qaRecipeSource } from './qa-recipe.mjs';
+import { validateLinearEstimatesConfig, resolveEstimateScale } from './linear-estimates.mjs';
 
 export const SETTINGS_DEFAULTS_FILE = 'scripts/settings-defaults.json';
 export const CONFIG_FILE = '.agents/mono-workflow.config.json';
@@ -250,7 +251,7 @@ export function deprecatedFields(config, defaults = packDefaults()) {
 // main one, so both share it). Deprecated fields stay known through their own list. A section not here is reported
 // as a warning with a close known name, never a failure; reading the settings ignores it as before.
 export const KNOWN_SECTIONS = Object.freeze(['schemaVersion', 'projectName', 'linearTeam', 'languages', 'artifactRoots',
-  'workflows', 'orchestration', 'models', 'qa', 'landing', 'deploy', 'design', 'issueOnlyLane', 'ideaGate', 'researchGate',
+  'workflows', 'orchestration', 'models', 'qa', 'landing', 'deploy', 'design', 'linearEstimates', 'issueOnlyLane', 'ideaGate', 'researchGate',
   'discoveryGate', 'polishGate', 'qaAuth', 'prerequisites', 'deployApproval', 'landWorkflow']);
 function editDistance(left, right) {
   let row = Array.from({ length: right.length + 1 }, (_, index) => index);
@@ -437,6 +438,11 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
     const parts = merged.design?.parts;
     return parts === undefined ? { tool } : { tool, parts };
   });
+  section('linearEstimates', () => {
+    const scale = resolveEstimateScale(merged, defaults);
+    sources['linearEstimates.scale'] = source('linearEstimates.scale');
+    return { scale };
+  });
   section('rules', () => {
     for (const [key, field] of [['ideaSince', 'ideaGate.since'], ['researchSince', 'researchGate.since'], ['polishSince', 'polishGate.since']])
       sources[`rules.${key}`] = source(field);
@@ -511,6 +517,10 @@ export function choicePlan(input, values, { unless, packRoot } = {}) {
   for (const [field, value] of Object.entries(values)) setPath(current, field, value);
   const after = intoChoices ? overlayChoices(main, current) : current;
   if (partChoice) validateDesignConfig(after.design);
+  if (Object.keys(values).some(field => field === 'linearEstimates' || field.startsWith('linearEstimates.'))) {
+    try { validateLinearEstimatesConfig(after.linearEstimates); }
+    catch (error) { throw Object.assign(new Error(`choice: ${error.message}`), { code: 'CHOICE_REFUSED' }); }
+  }
   return { file: intoChoices ? choicesFile : mainFile, current, before, after };
 }
 

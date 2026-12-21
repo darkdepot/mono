@@ -5,13 +5,51 @@
 установки в [инструкции](references/install.md), действующие правила в
 [справочнике](HANDBOOK.md). Версии CLI покажут команды `codex --version` и `agy --version`.
 
-## Обновление до следующей версии (проверка выпуска пака)
+## Обновление до 0.75.5
 
-Появилась опциональная настройка `orchestration.delivery.releaseVerification`
-(по умолчанию `false`). Пока ключ выключен, продукту ничего делать не нужно:
-выпуск и установка пака идут как раньше. При включении задайте команду полной
-проверки в `orchestration.dispatch.verification` и публикуйте теги через
-`scripts/pack-release.mjs`.
+Ломающих изменений нет. Обновитесь с 0.75.4 [полной установкой](references/install.md#mono-in-linear-workbench)
+и откройте новые чаты. Профиль Claude, который сейчас нельзя обновить, исключите
+через `--remove-place DIR`.
+
+- **Оркестратор в Antigravity.** Оркестратор Mono теперь может работать из сессии
+  Antigravity в Linear Workbench без обращения к `~/.claude`: проверки используют
+  процесс Antigravity, `ANTIGRAVITY_CONVERSATION_ID` и копию в
+  `~/.gemini/config/plugins/mono`. Чтобы зарегистрировать этот путь в
+  `workbench/ready.json` под ключом `packRoots.antigravity`, запускайте установку
+  с `--antigravity` (или выполните отдельно `--antigravity-only` для уже
+  установленного выпуска). Нужен авторизованный `agy`. При откате на `0.75.4`
+  установщик не добавляет `packRoots.antigravity`, чтобы прежний Claude Workbench
+  продолжил работать.
+- **Исполнитель Mono по умолчанию — Gemini Neon.** В собственных настройках Mono
+  (`.agents/mono-workflow.config.json`) ролям исполнителей (`worker-default` и
+  `worker-complex`) задан Gemini Neon в Antigravity (`engine: "antigravity"`,
+  модель `gemini-4-neon`, усилие `xhigh`). Для запуска задач в репозитории Mono
+  нужен установленный и авторизованный `agy`. Другие продукты сохраняют свои
+  настройки исполнителей.
+- **Проверка выпуска на машине (`orchestration.delivery.releaseVerification`).**
+  Появилась опциональная настройка `orchestration.delivery.releaseVerification`
+  (по умолчанию `false`). Пока ключ выключен, выпуск и установка пака и цели
+  `local` идут как раньше. При включении задайте команду полной проверки в
+  `orchestration.dispatch.verification`: для пака теги проверяются и публикуются
+  через `scripts/pack-release.mjs` (локальная запись и статус GitHub
+  `mono/release-verification`, которые `scripts/pack-install.mjs` требует даже
+  при выключенном `qa.beforeMerge`), а для цели `local` `deploy.mjs local`
+  требует зелёную запись полной проверки до шага `install`.
+- **Оценки Linear и размер задач.** Handoff режет задачи по независимым
+  проверяемым целям (потолок около 1000 строк, без прежнего лимита в три задачи)
+  и ставит каждой новой задаче пакета (кроме `доводка`) оценку Linear по её
+  футболке (`XS=1`, `S=2`, `M=3`, `L=5`, `XL=8`); для `доводка` оценку после QA
+  ставит оркестратор. Включите шкалу оценок «T-shirt» вручную в настройках команд
+  **Zeni** и **Whispr** в Linear (и в команде **Mono**, если нужна живая проверка
+  пробы): коннектор Linear MCP шкалу не включает и не читает. Настройка
+  `linearEstimates.scale` в `.agents/mono-workflow.config.json` нужна только
+  командам с другой шкалой (`fibonacci`, `exponential`, `linear`); без настройки
+  используется `tshirt`. Ограничение: живая проба оценки в команде Mono пропущена
+  21.12.2026 ([linear-estimate-probe/README.md](scripts/fixtures/linear-estimate-probe/README.md)),
+  поэтому таблица оценок опирается на схему API Linear без живого подтверждения
+  при включённой шкале.
+- **Откат:** установкой предыдущего выпуска пака (`v0.75.4`) через
+  `scripts/pack-install.mjs`.
 
 ## Обновление до 0.75.4
 

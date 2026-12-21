@@ -1234,3 +1234,25 @@ test('MONO-711: a local terminal recipe allows GPT selection before origin/main 
   assert.match(result.stderr, /в origin\/main нужен конфиг с qa.mode terminal/);
   assert.equal(fs.existsSync(path.join(f.options.root, 'qa', issue, head, 'task-launch.json')), false);
 });
+
+test('MONO-978: settingsCheck rejects unknown linearEstimates.scale and rewrite moves valid choice into main config', async t => {
+  const bad = fixture(t, { linearEstimates: { scale: 'points' } });
+  const badCheck = await settingsCheck(bad.options);
+  assert.ok(badCheck.errors.some(err => /linearEstimates\.scale/.test(err)), badCheck.errors.join('\n'));
+
+  const old = fixture(t, oldShape());
+  const beforeMain = old.bytes();
+  await assert.rejects(
+    settingsChoose({ ...old.options, values: { 'linearEstimates.scale': 'custom' } }),
+    /linearEstimates\.scale/,
+  );
+  assert.equal(old.bytes(), beforeMain);
+
+  const saved = await settingsChoose({ ...old.options, values: { 'linearEstimates.scale': 'fibonacci' } });
+  assert.equal(saved.file, path.join(old.repo, CHOICES_FILE));
+  const check = await settingsCheck(old.options);
+  assert.deepEqual(check.errors, []);
+  await settingsApply({ ...old.options, consent: check.consent, rewrite: true });
+  assert.deepEqual(old.read().linearEstimates, { scale: 'fibonacci' });
+  assert.equal(fs.existsSync(path.join(old.repo, CHOICES_FILE)), false);
+});

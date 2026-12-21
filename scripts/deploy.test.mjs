@@ -619,11 +619,11 @@ const guarded = (f, timeoutSec = 3600) => { const c = JSON.parse(fs.readFileSync
 test('merge waits for the main check inside one call, outside deploy.lock', async t => {
   const f = fixture(t, [{ kind: 'pack' }]); guarded(f); f.mutate(s => s.landingPending = 3); const pauses = [];
   const r = await runDeploy('merge', { ...f.request, target: 0 }, { now: () => f.read().clock, sleep: async ms => { assert.equal(fs.existsSync(path.join(f.root, 'deploy.lock')), false); pauses.push(ms); f.mutate(s => { s.clock += ms; }); } });
-  assert.equal(r.state, 'merged'); assert.deepEqual(pauses, [5_000, 5_000, 5_000]); assert.equal(f.savedRun().landing.code, 0);
+  assert.equal(r.state, 'merged'); assert.deepEqual(pauses, [3_000, 3_000, 3_000]); assert.equal(f.savedRun().landing.code, 0);
 });
-test('merge stops waiting after 8 minutes with waiting-validation and the repeat continues', async t => {
-  const f = fixture(t, [{ kind: 'pack' }]); guarded(f); f.mutate(s => s.landingPending = 100);
-  const r = await f.call('merge'); assert.equal(r.state, 'waiting-validation'); assert.match(r.reason, /ещё идёт, повтори merge/); assert.ok(f.read().clock - T <= 480_000 && f.read().clock - T >= 400_000);
+test('merge stops waiting after 4 minutes with waiting-validation and the repeat continues', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]); guarded(f); f.mutate(s => s.landingPending = 200);
+  const r = await f.call('merge'); assert.equal(r.state, 'waiting-validation'); assert.match(r.reason, /ещё идёт, повтори merge/); assert.ok(f.read().clock - T <= 240_000 && f.read().clock - T >= 180_000);
   f.mutate(s => s.landingPending = 0); assert.equal((await f.call('merge')).state, 'merged'); assert.equal(f.read().calls.filter(c => c[1] === 'pr' && c[2] === 'merge').length, 1);
 });
 test('repeated call without a run state change writes no ledger line', async t => {
@@ -647,9 +647,9 @@ test('a waiter never overwrites a newer persisted main check result', async t =>
   const r = await runDeploy('merge', { ...f.request, target: 0 }, { now: () => f.read().clock, sleep: async ms => { if (first) { first = false; f.editRun(run => { run.landing = { ...run.landing, code: 1, outcome: 'stop', reason: 'newer red' }; }); } f.mutate(s => { s.clock += ms; }); } });
   assert.equal(r.state, 'waiting-validation'); assert.equal(r.landing.reason, 'newer red'); assert.equal(f.savedRun().landing.reason, 'newer red');
 });
-test('slow main check reads still end the merge call within 8 minutes', async t => {
-  const f = fixture(t, [{ kind: 'pack' }]); guarded(f); f.mutate(s => { s.landingPending = 100; s.checkDelay = 5_000; });
-  const r = await f.call('merge'); assert.equal(r.state, 'waiting-validation'); assert.ok(f.read().clock - T <= 480_000, `${f.read().clock - T}`);
+test('slow main check reads still end the merge call within 4 minutes', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]); guarded(f); f.mutate(s => { s.landingPending = 200; s.checkDelay = 5_000; });
+  const r = await f.call('merge'); assert.equal(r.state, 'waiting-validation'); assert.ok(f.read().clock - T <= 240_000, `${f.read().clock - T}`);
 });
 test('ledger records a prove that becomes unverified and its recovery on the same build', async t => {
   const f = fixture(t); const lines = () => fs.readFileSync(path.join(f.root, 'ledger.md'), 'utf8').split('\n').filter(line => line.includes(' DEPLOY ')).length;

@@ -35,7 +35,7 @@ Read when:
    certificate (full text), workerAttempt (registry attempt number) for an Issue in
    attempts.json; root is existing product state root. Run
    `node <pack-root>/scripts/deploy.mjs merge --request <file>`; merge waits up to
-   8 min for the main check; `waiting-validation`: repeat the same call.
+   4 min for the main check; `waiting-validation`: repeat the same call.
    Night: afk:true; destructive
    migration or web without fresh signed-in browser mark waits, no outcome.
 3. Follow affected target references. Commands merge, prove, local, check, rollback,

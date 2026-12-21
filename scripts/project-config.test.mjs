@@ -547,3 +547,27 @@ test('project config validates the Greptile choice and its mode-specific fields'
     { mode: 'on-demand', audience: 'internal', securityReview: true },
   ]) assert.ok(check(value).length, JSON.stringify(value));
 });
+
+test('MONO-978: project config validates linearEstimates.scale without warning as unknown section', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-estimates-config-'));
+  try {
+    const base = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    fs.mkdirSync(path.join(root, '.agents'));
+    for (const [linearEstimates, valid] of [
+      [undefined, true], [{}, true],
+      [{ scale: 'tshirt' }, true], [{ scale: 'fibonacci' }, true],
+      [{ scale: 'exponential' }, true], [{ scale: 'linear' }, true],
+      [null, false], [[], false], ['tshirt', false],
+      [{ scale: null }, false], [{ scale: '' }, false], [{ scale: 'points' }, false],
+      [{ scale: 'tshirt', extra: true }, false],
+    ]) {
+      const cfg = { ...base };
+      if (linearEstimates === undefined) delete cfg.linearEstimates; else cfg.linearEstimates = linearEstimates;
+      fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(cfg));
+      const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+      assert.equal(result.status, valid ? 0 : 1, `${JSON.stringify(linearEstimates)}: ${result.stderr}`);
+      if (valid) assert.doesNotMatch(result.stdout, /unknown field linearEstimates/);
+      else assert.match(result.stderr, /linearEstimates:/);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

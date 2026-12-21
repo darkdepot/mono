@@ -1,0 +1,182 @@
+name: CodeQL Advanced
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**/*.js'
+      - '**/*.mjs'
+      - '**/*.cjs'
+      - '**/*.ts'
+      - '**/*.mts'
+      - '**/*.cts'
+      - '**/*.jsx'
+      - '**/*.tsx'
+      - '.github/workflows/**'
+      - '.github/actions/**'
+      - '.github/codeql/**'
+      - '!**/*.test.mjs'
+      - '!**/*.fixtures.mjs'
+      - '!scripts/fixtures/**'
+      - '!scripts/test-fixtures/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - '**/*.js'
+      - '**/*.mjs'
+      - '**/*.cjs'
+      - '**/*.ts'
+      - '**/*.mts'
+      - '**/*.cts'
+      - '**/*.jsx'
+      - '**/*.tsx'
+      - '.github/workflows/**'
+      - '.github/actions/**'
+      - '.github/codeql/**'
+      - '!**/*.test.mjs'
+      - '!**/*.fixtures.mjs'
+      - '!scripts/fixtures/**'
+      - '!scripts/test-fixtures/**'
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Run analysis without uploading SARIF (safe benchmark while Default Setup is enabled)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-advanced-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language:
+          - javascript-typescript
+          - actions
+    steps:
+      - name: Check Default Setup guard and language relevance
+        id: decide
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          TARGET_LANGUAGE: ${{ matrix.language }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        shell: bash
+        run: |
+          node - <<'EOF'
+          const fs = require("node:fs");
+          const api = process.env.GITHUB_API_URL || "https://api.github.com";
+          const repo = process.env.GITHUB_REPOSITORY;
+          const token = process.env.GITHUB_TOKEN;
+          const target = process.env.TARGET_LANGUAGE;
+          const headers = {
+            authorization: `Bearer ${token}`,
+            accept: "application/vnd.github+json",
+            "x-github-api-version": "2022-11-28",
+          };
+          const out = (k, v) => fs.appendFileSync(process.env.GITHUB_OUTPUT, `${k}=${v}\n`);
+
+          async function getJson(url) {
+            const res = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
+            if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+            return res.json();
+          }
+
+          async function main() {
+            const dryRun = process.env.DRY_RUN === "true";
+            // GitHub rejects SARIF uploads from advanced workflows while Default Setup is enabled.
+            // Detect the active dynamic CodeQL workflow via actions:read so switching off Default Setup
+            // in repo settings activates this workflow automatically with no extra PR.
+            const wf = await getJson(`${api}/repos/${repo}/actions/workflows?per_page=100`);
+            const defaultActive = Array.isArray(wf.workflows) && wf.workflows.some(
+              (w) => w.path === "dynamic/github-code-scanning/codeql" && w.state === "active"
+            );
+            if (defaultActive && !dryRun) {
+              console.log("CodeQL Default Setup is still active; skipping advanced scan to avoid SARIF conflict.");
+              console.log("To activate this faster setup, disable CodeQL Default Setup in repository Settings -> Code security.");
+              out("run", "false");
+              out("upload", "false");
+              return;
+            }
+            const eventName = process.env.EVENT_NAME;
+            let shouldRun = true;
+            if (eventName === "pull_request" || eventName === "push") {
+              try {
+                let files = [];
+                let truncated = false;
+                const namesOf = (list) => (list || []).flatMap((f) => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]);
+                if (eventName === "pull_request" && process.env.PR_NUMBER) {
+                  for (let page = 1; page <= 10; page++) {
+                    const batch = await getJson(`${api}/repos/${repo}/pulls/${process.env.PR_NUMBER}/files?per_page=100&page=${page}`);
+                    files.push(...namesOf(batch));
+                    if (batch.length < 100) break;
+                    if (page === 10) truncated = true;
+                  }
+                } else if (process.env.PUSH_BEFORE && !/^0+$/.test(process.env.PUSH_BEFORE) && process.env.GITHUB_SHA) {
+                  const cmp = await getJson(`${api}/repos/${repo}/compare/${process.env.PUSH_BEFORE}...${process.env.GITHUB_SHA}`);
+                  files = namesOf(cmp.files);
+                  if ((cmp.files || []).length >= 300) truncated = true;
+                } else if (process.env.GITHUB_SHA) {
+                  const commit = await getJson(`${api}/repos/${repo}/commits/${process.env.GITHUB_SHA}`);
+                  files = namesOf(commit.files);
+                  if ((commit.files || []).length >= 300) truncated = true;
+                }
+                if (files.length > 0 && !truncated) {
+                  const isIgnored = (p) => /^scripts\/(?:fixtures|test-fixtures)\/|\.(?:test|fixtures)\.mjs$/.test(p);
+                  if (target === "actions") {
+                    shouldRun = files.some((p) => p.startsWith(".github/workflows/") || p.startsWith(".github/actions/") || p.startsWith(".github/codeql/"));
+                  } else {
+                    shouldRun = files.some((p) => !isIgnored(p) && (/\.(?:[cm]?js|jsx|[cm]?ts|tsx)$/.test(p) || p.startsWith(".github/codeql/")));
+                  }
+                }
+              } catch (err) {
+                console.log(`Could not narrow ${target} (${err.message}); running scan.`);
+              }
+            }
+            if (!shouldRun) console.log(`No relevant files changed for ${target}; skipping scan.`);
+            out("run", shouldRun ? "true" : "false");
+            out("upload", dryRun ? "false" : "true");
+          }
+
+          main().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
+      - name: Checkout repository
+        if: steps.decide.outputs.run == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Initialize CodeQL
+        if: steps.decide.outputs.run == 'true'
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          config-file: ./.github/codeql/codeql-config.yml
+      - name: Perform CodeQL Analysis
+        if: steps.decide.outputs.run == 'true'
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          category: "/language:${{ matrix.language }}"
+          upload: ${{ steps.decide.outputs.upload }}
