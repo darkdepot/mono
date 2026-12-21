@@ -708,7 +708,7 @@ export function inspectSessionTurnBoundary({
     };
   }
 
-  // Check every subagent journal for growth or pending calls.
+  // Check every subagent journal for growth, newly appeared files, or pending calls.
   for (const [subFile, cur] of Object.entries(subStats)) {
     const prev = previousSubagentStats?.[subFile];
     if (prev && (cur.size !== prev.size || cur.mtimeMs !== prev.mtimeMs)) {
@@ -718,6 +718,17 @@ export function inspectSessionTurnBoundary({
         alive: true,
         pid: livePid,
         reason: 'журнал помощника продолжает расти: ' + path.basename(subFile),
+        pendingCalls: [],
+        subagentStats: subStats,
+      };
+    }
+    if (previousSubagentStats !== null && !prev) {
+      return {
+        claudeId,
+        holding: true,
+        alive: true,
+        pid: livePid,
+        reason: 'появился новый журнал помощника: ' + path.basename(subFile),
         pendingCalls: [],
         subagentStats: subStats,
       };
@@ -942,7 +953,13 @@ export async function waitForOperationBoundary({
           updateOperation(root, opId, op => { op.holders = []; });
         } catch { /* ignore if absent */ }
       }
-      return { ready: true, reported, holders: [], polls };
+      return {
+        ready: true,
+        reported,
+        holders: [],
+        polls,
+        subagentStatsBySession: Object.fromEntries(prevSubStats),
+      };
     }
 
     // Check 30-minute active-time report strictly on U2 clock (never if clock unreadable).

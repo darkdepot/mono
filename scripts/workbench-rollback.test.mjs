@@ -1186,6 +1186,70 @@ test('T4.7: Astra round-1 regressions (#1-#7): pidOverride liveness, chat B arri
   });
   assert.equal(p5Rb.publication.version, '1.1.0', '#6: probe rollback must build roles & version from baseline pack 1.1.0');
 
+  // r2 #2: After probe rollback from candidate 1.2.0 to baseline 1.1.0 and adoption of pub #N+1 (1.1.0),
+  // invoking candidate 1.2.0's workbench-install.mjs (U10 version selection) MUST succeed and return
+  // baselinePackRoot (1.1.0) instead of failing with «устаревшая сборка».
+  const r2ProbeRoot = probeRootFor(f.home, 'r2probe');
+  reserveTestSession(f.root, { workbenchId: 'wb-r2p', claudeId: 'cl-r2p', profile: 'claude', purpose: 'probe', root: r2ProbeRoot });
+  const r2Manifest = {
+    schema: 1, label: 'r2probe', product: 'mono-agent-workflow', profiles: ['claude'],
+    target: { project: 'P-MONO-414', projectId: 'proj-414' },
+    sessions: [{ workbenchId: 'wb-r2p', claudeId: 'cl-r2p', profile: 'claude', purpose: 'probe' }],
+  };
+  const r2Base = prepareProbeBaseline({
+    home: f.home, workRoot: f.root, registry: registryPath(f.root),
+    label: 'r2probe', manifest: r2Manifest, baselinePackRoot: f.releases['v1.1.0'].folder,
+    extraProfiles: [f.depot], env: f.env,
+  });
+  assert.equal(r2Base.publication.version, '1.1.0');
+  const r2Cand = prepareLabeledProbe({
+    home: f.home, workRoot: f.root, registry: registryPath(f.root),
+    label: 'r2probe', manifest: r2Manifest, packRoot: f.releases['v1.2.0'].folder,
+    extraProfiles: [f.depot], env: f.env,
+  });
+  assert.equal(r2Cand.publication.version, '1.2.0');
+  const r2Rb = rollbackProbeToBaseline({
+    home: f.home, workRoot: f.root, registry: registryPath(f.root),
+    label: 'r2probe', reason: 'r2 rollback verify', extraProfiles: [f.depot], env: f.env,
+  });
+  assert.equal(r2Rb.publication.version, '1.1.0');
+  // Create transitioning probe chat journal & adopt rollback publication N+1 (1.1.0).
+  const r2ProbeJournal = writeJournal(f.claude, f.product, 'cl-r2p', [
+    { type: 'user', sessionId: 'cl-r2p', cwd: f.product, timestamp: '2026-12-20T09:00:00.000Z', message: { content: 'веди проекты Mono' } },
+  ]);
+  writeSessionFile(f.claude, 61099, { sessionId: 'cl-r2p', cwd: f.product, procStart: Date.parse('2026-12-20T09:00:00.000Z'), version: '2.1.300' });
+  const r2U4 = readU4Bundle(r2ProbeRoot, r2Rb.publication.number, 'claude', 'cl-r2p');
+  assert.ok(r2U4, 'U4 bundle must exist for rollback publication');
+  const r2Files = [r2U4.list.file, ...r2U4.rules.map(r => r.file), r2U4.role.file];
+  for (let i = 0; i < r2Files.length; i++) {
+    const tid = `tu-r2p-${i}`;
+    appendJournal(r2ProbeJournal, [
+      { type: 'assistant', sessionId: 'cl-r2p', cwd: f.product, timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_use', id: tid, name: 'Read', input: { file_path: r2Files[i] } }] } },
+      { type: 'user', sessionId: 'cl-r2p', cwd: f.product, timestamp: new Date().toISOString(), toolUseResult: { file: { filePath: r2Files[i], content: fs.readFileSync(r2Files[i], 'utf8') } }, message: { content: [{ type: 'tool_result', tool_use_id: tid, content: 'ok' }] } },
+    ]);
+  }
+  recordAdoption({ root: r2ProbeRoot, publication: r2Rb.publication, profile: 'claude', claudeId: 'cl-r2p', journalFile: r2ProbeJournal });
+  const candCheck = spawnSync(process.execPath, [
+    path.join(f.releases['v1.2.0'].folder, 'scripts/workbench-install.mjs'),
+  ], {
+    cwd: f.product,
+    env: { ...f.env, CLAUDE_CONFIG_DIR: f.claude, CLAUDE_SESSION_ID: 'cl-r2p' },
+    encoding: 'utf8',
+    timeout: 20_000,
+  });
+  assert.equal(candCheck.status, 0, 'r2 #2: candidate 1.2.0 workbench-install.mjs must succeed after rollback & adoption: ' + candCheck.stderr);
+  assert.equal(candCheck.stdout.trim(), r2Base.baseline.baselinePackRoot, 'r2 #2: must return baseline 1.1.0 pack root');
+  // Without re-exec/version selection (MONO_WB_NO_REEXEC=1), candidate 1.2.0 MUST still refuse!
+  const candNoReexec = spawnSync(process.execPath, [
+    path.join(f.releases['v1.2.0'].folder, 'scripts/workbench-install.mjs'),
+  ], {
+    cwd: f.product,
+    env: { ...f.env, CLAUDE_CONFIG_DIR: f.claude, CLAUDE_SESSION_ID: 'cl-r2p', MONO_WB_NO_REEXEC: '1' },
+    encoding: 'utf8',
+    timeout: 20_000,
+  });
+  assert.notEqual(candNoReexec.status, 0, 'r2 #2: cross-version probe check without allowVersionSelection/reexec must refuse');
+
   // #7: --detach with an unavailable tag settles operation as closed not-installed with reason (never stuck in waiting)!
   const detachRes = spawnSync(process.execPath, [
     path.join(REPO_ROOT, 'scripts/pack-install.mjs'),
@@ -1215,4 +1279,79 @@ test('T4.7: Astra round-1 regressions (#1-#7): pidOverride liveness, chat B arri
   assert.equal(finalStatus.open, false, '#7: failed detached install must close operation instead of staying in waiting');
   assert.equal(finalStatus.outcome, 'not-installed');
   assert.ok(finalStatus.reason && finalStatus.reason.length > 0, '#7: failed detached install must record error reason');
+});
+
+test('T4.8: Astra round-2 regression (#1): late chat B with completed main turn and growing subagent log holds under-lock re-check until growth stops', async t => {
+  const f = makeFakeEnv(t, 'mono-t4-r2-sub-');
+  const r1 = await f.runInstall('v1.1.0');
+  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+
+  // Chat A is initially holding with an in-flight Agent call.
+  const chatAJournal = writeJournal(f.claude, f.product, 'chat-a-r2', [
+    { type: 'user', sessionId: 'chat-a-r2', cwd: f.product, timestamp: '2026-12-20T10:00:00.000Z', message: { content: 'веди проекты Mono' } },
+    { type: 'assistant', sessionId: 'chat-a-r2', cwd: f.product, timestamp: '2026-12-20T10:00:01.000Z', message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu-a1', name: 'Agent', input: { prompt: 'busy' } }] } },
+  ]);
+  writeSessionFile(f.claude, 62001, { sessionId: 'chat-a-r2', cwd: f.product, procStart: Date.now() - 30_000, version: '2.1.300' });
+
+  const livePids = new Set([62001, 62002]);
+  const r2Promise = f.runInstall('v1.2.0', {
+    checkLiveClaudeAlive: true,
+    isPidAlive: pid => livePids.has(pid),
+    u5PollIntervalMs: 30,
+  });
+
+  // Deterministically wait until installer has actually entered U5 wait on chat A.
+  for (let i = 0; i < 400; i++) {
+    if (readOperation(f.root)?.waitingSinceClock) break;
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  assert.ok(readOperation(f.root)?.waitingSinceClock, 'installer must enter U5 wait on chat A');
+
+  // Late chat B joins during chat A's wait: its MAIN turn is already COMPLETE (end_turn),
+  // AND its subagent journal has NO pending tool_use line — only growing text lines!
+  const chatBJournal = writeJournal(f.claude, f.product, 'chat-b-r2', [
+    { type: 'user', sessionId: 'chat-b-r2', cwd: f.product, timestamp: new Date().toISOString(), message: { content: 'веди проекты Mono' } },
+    { type: 'assistant', sessionId: 'chat-b-r2', cwd: f.product, timestamp: new Date().toISOString(), message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Готово' }] } },
+  ]);
+  const subDir = path.join(path.dirname(chatBJournal), 'chat-b-r2', 'subagents');
+  fs.mkdirSync(subDir, { recursive: true });
+  const subFile = path.join(subDir, 'agent-b1.jsonl');
+  fs.writeFileSync(subFile, JSON.stringify({ type: 'assistant', agentId: 'b1', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'step 0' }] } }) + '\n');
+  writeSessionFile(f.claude, 62002, { sessionId: 'chat-b-r2', cwd: f.product, procStart: Date.now(), version: '2.1.300' });
+
+  // Verify direct unit contract: newly appeared subagent file after an empty `{}` prior snapshot MUST hold!
+  const newSubChk = inspectSessionTurnBoundary({
+    configDir: f.claude, claudeId: 'chat-b-r2', journalFile: chatBJournal,
+    checkAlive: true, isPidAlive: pid => livePids.has(pid), pidOverride: 62002,
+    previousSubagentStats: {},
+  });
+  assert.equal(newSubChk.holding, true, 'newly appeared subagent file after empty prior stats must hold');
+
+  // Keep appending lines to chat B's subagent log every 15ms while releasing chat A!
+  let subStep = 1;
+  const growTimer = setInterval(() => {
+    fs.appendFileSync(subFile, JSON.stringify({ type: 'assistant', agentId: 'b1', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: `step ${subStep++}` }] } }) + '\n');
+  }, 15);
+
+  appendJournal(chatAJournal, [
+    { type: 'user', sessionId: 'chat-a-r2', cwd: f.product, timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_result', tool_use_id: 'tu-a1', content: 'done' }] } },
+    { type: 'assistant', sessionId: 'chat-a-r2', cwd: f.product, timestamp: new Date().toISOString(), message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done A' }] } },
+  ]);
+
+  try {
+    // Wait until chat B's subagent log has grown across multiple poll intervals (10+ appends, >= 250ms).
+    for (let i = 0; i < 200 && subStep < 12; i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.ok(subStep >= 12, 'subagent log must actually have grown across multiple polls');
+    const midPub = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
+    assert.equal(midPub.version, '1.1.0', 'r2 #1: must NOT switch to 1.2.0 while late chat B subagent log keeps growing');
+  } finally {
+    clearInterval(growTimer);
+  }
+
+  // Once subagent growth stops, installer must complete switch to 1.2.0 cleanly!
+  const r2 = await r2Promise;
+  assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
+  assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.2.0');
 });

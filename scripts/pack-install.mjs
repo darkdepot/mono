@@ -790,6 +790,7 @@ async function installMultiPlace(input, overrides = {}) {
     }
 
     let u5PendingTargets = null;
+    let lastSubagentStats = {};
     const maxU5WaitRounds = options.u5MaxRounds ?? 20;
     for (let u5Round = 0; ; u5Round++) {
       // Forward U5 operation-boundary wait BEFORE locks, pause, holdU3, or agent registration.
@@ -804,14 +805,15 @@ async function installMultiPlace(input, overrides = {}) {
           isPidAlive: options.isPidAlive,
           readClock: options.readClock,
         });
-        const u5Targets = u5PendingTargets
-          ?? (Array.isArray(options.u5Sessions) ? options.u5Sessions : preSel.sessions);
+        const mergedTargets = u5PendingTargets
+          ? [...new Map([...u5PendingTargets, ...preSel.sessions].map(s => [s.claudeId, s])).values()]
+          : (Array.isArray(options.u5Sessions) ? options.u5Sessions : preSel.sessions);
         u5PendingTargets = null;
-        if (u5Targets.length > 0) {
+        if (mergedTargets.length > 0) {
           const waitRes = await waitForOperationBoundary({
             root: wb.root,
             opId: activeOp.id,
-            sessions: u5Targets,
+            sessions: mergedTargets,
             readClock: options.readClock,
             pollIntervalMs: options.u5PollIntervalMs ?? 50,
             reportAfterSeconds: options.u5ReportAfterSeconds,
@@ -832,6 +834,9 @@ async function installMultiPlace(input, overrides = {}) {
               reason: 'ожидание границы операции U5',
             };
           }
+          lastSubagentStats = waitRes.subagentStatsBySession ?? {};
+        } else {
+          lastSubagentStats = {};
         }
       }
 
@@ -1303,6 +1308,7 @@ async function installMultiPlace(input, overrides = {}) {
         // to U5 waiting before touching pause or files!
         if (activeOp && u5Selection.sessions.length > 0) {
           const busyNow = u5Selection.sessions.filter(s => {
+            const hasPrior = Object.hasOwn(lastSubagentStats, s.claudeId);
             const chk = inspectSessionTurnBoundary({
               configDir: s.configDir,
               claudeId: s.claudeId,
@@ -1310,7 +1316,7 @@ async function installMultiPlace(input, overrides = {}) {
               checkAlive: options.checkLiveClaudeAlive ?? true,
               isPidAlive: options.isPidAlive,
               pidOverride: s.pid ?? null,
-              previousSubagentStats: {},
+              previousSubagentStats: hasPrior ? lastSubagentStats[s.claudeId] : null,
             });
             return chk.holding;
           });

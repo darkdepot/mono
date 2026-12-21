@@ -1208,7 +1208,16 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
         throw new Error('требуется принятие публикации ' + pub.number + ' корня проб');
       }
     }
-    checkBundles({ home, root }, pointer, selectProduct(pointer, cwd), cwd);
+    const targetPack = pointer.packRoots?.[selected];
+    requireState(Boolean(targetPack) && targetPack === pub.packRoots?.[selected], 'не найден проверенный пакет профиля ' + selected);
+    requireState(Boolean(stat(targetPack)?.isDirectory()), 'отсутствует папка пакета ' + targetPack);
+    const currentPack = fs.realpathSync(path.resolve(import.meta.dirname, '..'));
+    const crossVersion = fs.realpathSync(path.resolve(targetPack)) !== currentPack;
+    if (crossVersion) {
+      requireState(Boolean(options.allowVersionSelection) && !process.env.MONO_WB_NO_REEXEC,
+        'проверка запущена из другой версии плагина');
+    }
+    checkBundles({ home, root }, pointer, selectProduct(pointer, cwd), cwd, { allowTargetPackRoles: crossVersion });
     return pointer.packRoots[selected];
   }
   const saved = expected ? undefined : contents(file);
@@ -1265,16 +1274,44 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
   return ready.packRoots[selected];
 }
 
-function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = binding.productRoot) {
+function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = binding.productRoot, { allowTargetPackRoles = false } = {}) {
   const bundles = {}, snapshots = new Map();
   const profiles = readyProfiles(ready, home);
   const allowedOwners = profiles.map(p => p.dir);
+  const currentPack = fs.realpathSync(path.resolve(import.meta.dirname, '..'));
   for (const { name: profile, dir } of profiles) {
     const connectors = ready.connectors?.[profile];
     requireState(connectors, 'нет подключений профиля ' + profile);
     const revokedRights = ready.mode === 'probe' ? (ready.revokedRights ?? []) : [];
-    const bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: ready.mode,
-      hookRoot: path.join(root, 'hooks'), connectors, revokedRights });
+    const targetPack = ready.packRoots?.[profile];
+    let bundle = null;
+    if (allowTargetPackRoles && targetPack) {
+      requireState(Boolean(stat(targetPack)?.isDirectory()), 'отсутствует папка пакета ' + targetPack);
+      const realTarget = fs.realpathSync(path.resolve(targetPack));
+      if (realTarget !== currentPack) {
+        const rolesScript = path.join(realTarget, 'scripts/workbench-roles.mjs');
+        requireState(Boolean(stat(rolesScript)?.isFile()), 'отсутствует сборщик ролей в ' + realTarget);
+        const args = [
+          rolesScript,
+          '--product', binding.productRoot,
+          '--profile', profile,
+          '--mode', ready.mode,
+          '--hooks', path.join(root, 'hooks'),
+          '--binding', JSON.stringify(binding),
+          '--connectors', JSON.stringify(connectors),
+        ];
+        if (revokedRights.length) args.push('--revoked-rights', JSON.stringify(revokedRights));
+        bundle = JSON.parse(execFileSync(process.execPath, args, {
+          encoding: 'utf8',
+          timeout: 30_000,
+          maxBuffer: 4 * 1024 * 1024,
+        }));
+      }
+    }
+    if (!bundle) {
+      bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: ready.mode,
+        hookRoot: path.join(root, 'hooks'), connectors, revokedRights });
+    }
     requireState(bundle.version === ready.version && bundle.fingerprint === ids[profile],
       'устаревшая сборка ' + binding.product + ' ' + profile);
     verifyWorkbenchBundle({ bundle, configDir: dir, cwd, agents: agentsDir(dir, { home, allowedOwners }), home, allowedOwners }, snapshots);
