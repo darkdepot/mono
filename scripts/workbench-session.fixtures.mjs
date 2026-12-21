@@ -4292,3 +4292,93 @@ test('MONO-826: hook blocks QA video prepare, PUT and attach when parent observe
   f.action(use('attach-ok', linear + 'create_attachment_from_upload', { issue, title, assetUrl }),
     { id: server.resource.id, url: assetUrl, title });
 });
+
+test('MONO-906 Workbench session works when HOME itself is opened through a symlink alias', t => {
+  const linkDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wb-home-alias-')));
+  t.after(() => fs.rmSync(linkDir, { recursive: true, force: true }));
+  const resolver = path.join(pack, 'scripts/workbench-install.mjs');
+
+  // 1. Default ~/.claude profile with aliased HOME and unset CLAUDE_CONFIG_DIR.
+  const f = fixture(t, 'claude', 'handoff', 'work');
+  const realHome = f.env.HOME;
+  const alias = path.join(linkDir, 'home-default');
+  const otherAlias = path.join(linkDir, 'other-home');
+  fs.symlinkSync(realHome, alias);
+  fs.symlinkSync(realHome, otherAlias);
+  f.env.HOME = alias;
+  delete f.env.CLAUDE_CONFIG_DIR;
+  const started = ok(f.launch());
+  assert.equal(started.name, f.role.name);
+  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
+  assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
+  assert.equal(f.run([resolver]).stdout.trim(), pack);
+  f.parent.push(f.call);
+  const own = use('own', linear + 'get_project', { query: project });
+  f.child.push(own);
+  f.sync();
+  ok(f.hookRun(own));
+  ok(f.hookRun(own, { transcript_path: path.join(alias, path.relative(realHome, f.main)) }));
+  refused(f.hookRun(own, { transcript_path: path.join(otherAlias, path.relative(realHome, f.main)) }), /журнал/);
+
+  // 2. Named profile with linked agents, aliased HOME and aliased CLAUDE_CONFIG_DIR.
+  const named = fixture(t, 'claude-work', 'handoff', 'work', false, 'demo', undefined, { linkAgents: true });
+  const namedHome = named.env.HOME;
+  const namedAlias = path.join(linkDir, 'home-named');
+  fs.symlinkSync(namedHome, namedAlias);
+  named.env.HOME = namedAlias;
+  named.env.CLAUDE_CONFIG_DIR = path.join(namedAlias, '.claude-work');
+  assert.equal(ok(named.launch()).name, named.role.name);
+  assert.equal(named.run([wb, 'host']).stdout.trim(), 'workbench');
+  assert.equal(ok(named.run([wb, 'product'])).product, 'demo');
+  assert.equal(named.run([resolver]).stdout.trim(), pack);
+  named.parent.push(named.call);
+  named.child.push(own);
+  named.sync();
+  ok(named.hookRun(own));
+  ok(named.hookRun(own, { transcript_path: path.join(namedAlias, path.relative(namedHome, named.main)) }));
+
+  // 3. Probe mode with aliased HOME uses the canonical probeRoot.
+  const probe = fixture(t, 'claude', 'handoff', 'probe');
+  const probeHome = probe.env.HOME;
+  const probeAlias = path.join(linkDir, 'home-probe');
+  fs.symlinkSync(probeHome, probeAlias);
+  probe.env.HOME = probeAlias;
+  delete probe.env.CLAUDE_CONFIG_DIR;
+  assert.equal(ok(probe.launch()).name, probe.role.name);
+  probe.parent.push(probe.call);
+  probe.child.push(own);
+  probe.sync();
+  ok(probe.hookRun(own, { transcript_path: path.join(probeAlias, path.relative(probeHome, probe.main)) }));
+
+  // 4. Antigravity Workbench session with aliased HOME.
+  const agy = agyFixture(t);
+  const agyAlias = path.join(linkDir, 'home-agy');
+  fs.symlinkSync(agy.home, agyAlias);
+  agy.env.HOME = agyAlias;
+  const agyWb = path.join(agy.agyPack, 'scripts/workbench.mjs');
+  const agyInstall = path.join(agy.agyPack, 'scripts/workbench-install.mjs');
+  assert.equal(agy.run([agyWb, 'host']).stdout.trim(), 'workbench');
+  assert.equal(agy.run([agyInstall]).stdout.trim(), agy.agyPack);
+  assert.equal(ok(agy.run([agyWb, 'product'])).root, agy.root);
+
+  // 5. Unknown process inside ~/.linear/local-coding-worker cannot bypass workerDir via aliased HOME.
+  const linearWork = path.join(realHome, '.linear/local-coding-worker/worktrees/trial');
+  fs.mkdirSync(linearWork, { recursive: true });
+  const stub = write(path.join(linkDir, 'unknown-parent.mjs'), `
+import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const original = child.execFileSync;
+child.execFileSync = (file, args, options) => {
+  if (file === '/bin/ps' && args.includes('ppid=,comm=')) return '1 /usr/bin/env\\n';
+  return original(file, args, options);
+};
+syncBuiltinESMExports();
+`);
+  const outside = spawnSync(process.execPath, [wb, 'host'], {
+    cwd: linearWork,
+    env: { PATH: process.env.PATH, HOME: alias, NODE_OPTIONS: '--import=' + pathToFileURL(stub).href },
+    encoding: 'utf8',
+  });
+  assert.equal(outside.status, 1, outside.stdout + outside.stderr);
+  assert.match(outside.stderr, /рабочей папке Linear/);
+});
