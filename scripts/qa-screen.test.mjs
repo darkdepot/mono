@@ -220,10 +220,18 @@ test('MONO-731 Paper checks aliased object tokens strictly on matched instances 
     'children/1/layout/shadow/y',
     'children/1/layout/shadow/blur',
     'children/1/layout/shadow/color',
+    'tokens/shadow/md',
   ]);
 
   const omitted = screen([instance(1, 'Button', { label: 'Buy' }, undefined, { color: '#fff' })]);
   assert.deepEqual(comparePaper(approved, omitted), [missingShadow]);
+
+  // An inline object that disagrees with expected.tokens[alias] cannot confirm the token.
+  const driftedInline = screen([textNode(1, 'Buy', { shadow: { ...shadow, blur: 8 }, shadow_token: shadowToken })],
+    { [shadowToken]: shadow });
+  assert.deepEqual(comparePaper(driftedInline, screen([textNode(1, 'Buy', { shadow: { ...shadow, blur: 8 } })])), [
+    missingShadow,
+  ]);
 
   const nonObjectToken = screen([textNode(1, 'Buy', { shadow, shadow_token: shadowToken })],
     { [shadowToken]: '0 2px 4px #000' });
@@ -240,8 +248,9 @@ test('MONO-731 Paper checks aliased object tokens strictly on matched instances 
   const approvedNested = screen([textNode(1, 'Buy', { shadow: nestedShadow, shadow_token: shadowToken })],
     { [shadowToken]: nestedShadow });
   const buildNestedExtra = screen([textNode(1, 'Buy', { shadow: { offset: { x: 0, y: 2, z: 1 }, blur: 4 } })]);
-  assert.deepEqual(comparePaper(approvedNested, buildNestedExtra), [
-    { point: 'children/1/layout/shadow/offset/z', kind: 'visible', description: 'Ожидалось отсутствует. Получено 1.' },
+  assert.deepEqual(comparePaper(approvedNested, buildNestedExtra).map(row => row.point), [
+    'children/1/layout/shadow/offset/z',
+    'tokens/shadow/md',
   ]);
 });
 

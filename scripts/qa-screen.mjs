@@ -106,7 +106,8 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
       if (object(want[key]) && object(got[key])) {
         const expectedRef = layout && owns(want, alias) ? want[alias] : undefined;
         const actualRef = layout && owns(got, alias) ? got[alias] : undefined;
-        if (typeof expectedRef === 'string' && !actualRef && owns(expected.tokens, expectedRef) && object(expected.tokens[expectedRef]))
+        if (typeof expectedRef === 'string' && !actualRef && owns(expected.tokens, expectedRef) &&
+            isDeepStrictEqual(got[key], expected.tokens[expectedRef]))
           observedAsValue.add(expectedRef);
         if (expectedRef && actualRef && expectedRef !== actualRef) {
           differences.push({ point: at, kind: 'visible',
