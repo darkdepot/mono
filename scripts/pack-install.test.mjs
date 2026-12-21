@@ -4095,3 +4095,29 @@ test('MONO-904 symlink pointing at an excluded non-Workbench profile never updat
     [[f.profiles[0], '1.3.0', true], [f.env.CODEX_HOME, '1.3.0', true]]);
   assert.deepEqual(read(path.join(f.profiles[1], 'plugins/installed_plugins.json')), beforeSecond);
 });
+
+test('MONO-904 chained symlinks exclude only downstream aliases, never upstream active targets', async t => {
+  const f = fixture(t);
+  const storage = path.join(f.tmp, 'claude-second-storage');
+  fs.renameSync(f.profiles[1], storage);
+  fs.symlinkSync(storage, f.profiles[1]);
+  assert.equal((await f.run()).outcome, 'installed');
+
+  // .claude-link -> .claude-second -> storage: excluding .claude-link keeps .claude-second active.
+  const claudeLink = path.join(f.home, '.claude-link');
+  fs.symlinkSync(f.profiles[1], claudeLink);
+  addRelease(f, '1.2.0');
+  const keepSecond = await f.run({ tag: 'v1.2.0', removePlaces: [claudeLink] });
+  assert.equal(keepSecond.outcome, 'installed', keepSecond.reason ?? JSON.stringify(keepSecond));
+  assert.deepEqual(keepSecond.places.map(p => [p.place, p.actual, p.verified]),
+    [[f.profiles[0], '1.2.0', true], [f.profiles[1], '1.2.0', true], [f.env.CODEX_HOME, '1.2.0', true]]);
+
+  // Excluding .claude-second blocks updates through .claude-link as well.
+  const secondAt120 = read(path.join(storage, 'plugins/installed_plugins.json'));
+  addRelease(f, '1.3.0');
+  const excludeSecond = await f.run({ tag: 'v1.3.0', removePlaces: [f.profiles[1]] });
+  assert.equal(excludeSecond.outcome, 'installed', excludeSecond.reason ?? JSON.stringify(excludeSecond));
+  assert.deepEqual(excludeSecond.places.map(p => [p.place, p.actual, p.verified]),
+    [[f.profiles[0], '1.3.0', true], [f.env.CODEX_HOME, '1.3.0', true]]);
+  assert.deepEqual(read(path.join(storage, 'plugins/installed_plugins.json')), secondAt120);
+});

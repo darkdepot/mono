@@ -561,24 +561,37 @@ async function installMultiPlace(input, overrides = {}) {
         while (i < a.length && i < b.length && a[i] === b[i]) i++;
         return a.slice(0, i).join(path.sep) || path.sep;
       };
-      const hasSymlinkBelow = (base, dir) => {
-        const rel = path.relative(base, dir);
-        if (!rel) return false;
-        let cur = base;
-        for (const part of rel.split(path.sep)) {
-          cur = path.join(cur, part);
-          if (fs.lstatSync(cur, { throwIfNoEntry: false })?.isSymbolicLink()) return true;
+      const expandOneSymlink = dir => {
+        const parts = dir.split(path.sep).filter(Boolean);
+        let cur = path.sep;
+        for (let i = 0; i < parts.length; i++) {
+          cur = path.join(cur, parts[i]);
+          if (fs.lstatSync(cur, { throwIfNoEntry: false })?.isSymbolicLink()) {
+            const target = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
+            return path.resolve(path.join(target, ...parts.slice(i + 1)));
+          }
         }
-        return false;
+        return null;
       };
-      // An excluded alias pointing at an active directory must not exclude that
-      // directory, while a symlink pointing at an excluded directory stays excluded.
+      // A candidate is excluded by a retired entry only when resolving the
+      // candidate passes through that excluded path, never the reverse.
       const excludedBy = (candidate, retiredDir) => {
         const a = path.resolve(candidate), b = path.resolve(retiredDir);
         if (a === b) return true;
         if (resolvedLocation(a) !== resolvedLocation(b)) return false;
         const base = commonPrefix(a, b);
-        return hasSymlinkBelow(base, a) || !hasSymlinkBelow(base, b);
+        const realBase = resolvedLocation(base);
+        const targets = new Set([b, path.join(realBase, path.relative(base, b))]);
+        let cur = path.join(realBase, path.relative(base, a));
+        const seen = new Set([cur]);
+        for (let step = 0; step < 40; step++) {
+          if (targets.has(cur)) return true;
+          const next = expandOneSymlink(cur);
+          if (!next || seen.has(next)) break;
+          seen.add(next);
+          cur = next;
+        }
+        return targets.has(cur);
       };
       const isRemoved = dir => removed.some(retiredDir => excludedBy(dir, retiredDir));
       result.removedPlaces = removed;
