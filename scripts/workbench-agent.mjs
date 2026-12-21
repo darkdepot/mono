@@ -1383,8 +1383,11 @@ export async function runAgentRecoveryStep({
     appendAgentLog(logFile, `foreign root for operation ${opId}; exiting without changes`);
     return { mode: 'noop', reason: 'чужой корень или номер операции', exitCode: 0 };
   }
-  if (Number.isInteger(pubNumber) && op.publicationNumber !== null &&
-      op.publicationNumber !== pubNumber && op.rollbackIntent?.publicationNumber !== pubNumber) {
+  const pubMatches = op.publicationNumber === null ||
+    op.publicationNumber === pubNumber ||
+    op.rollbackIntent?.publicationNumber === pubNumber ||
+    (op.forwardPublicationNumber != null && op.forwardPublicationNumber === pubNumber);
+  if (Number.isInteger(pubNumber) && !pubMatches) {
     appendAgentLog(logFile, `foreign publication ${pubNumber}; exiting without changes`);
     return { mode: 'noop', reason: 'чужой номер публикации', exitCode: 0 };
   }

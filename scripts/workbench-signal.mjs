@@ -392,16 +392,48 @@ export function evaluateSignalHook(args, rawInput) {
     return { wake: false, exitCode: 0, reason: 'сессия уже отмечена как проваленная или изолированная' };
   }
   const currentClk = readMonotonicClock({ readClock });
+  let activeWin = null;
   if (sessTrack?.baseClock && currentClk.ok) {
-    const win = evaluateActiveWindow({
+    activeWin = evaluateActiveWindow({
       baseClock: sessTrack.baseClock,
       lastClock: activeOp.collection?.lastClock ?? sessTrack.baseClock,
       currentClock: currentClk.reading,
       unloadIntervals: sessTrack.unloadIntervals ?? [],
       limitSeconds: BigInt(activeOp.collection?.limitSeconds ?? Number(LIMIT_SECONDS)),
     });
-    if (win.status === 'boot-changed' || (win.status === 'ok' && win.expired)) {
+    if (activeWin.status === 'boot-changed' || (activeWin.status === 'ok' && activeWin.expired)) {
       return { wake: false, exitCode: 0, expired: true, reason: 'срок перехода по часам U2 истёк или сменилась загрузка Mac' };
+    }
+  }
+
+  // Per-session targeting in shared profiles: if the collector recorded explicit target sessions
+  // for this signalNumber, NEVER wake other sessions in the same profile (prevents burning their
+  // 3-wake budget early when another chat in the same profile unloaded and shifted its slots!).
+  const recordedSignals = activeOp?.collection?.signalsSent;
+  if (Array.isArray(recordedSignals)) {
+    const sigRec = recordedSignals.find(item => item && item.signalNumber === meta.signalNumber);
+    if (sigRec && Array.isArray(sigRec.slots) && sigRec.slots.length > 0 &&
+        !sigRec.slots.some(s => s && s.claudeId === sid)) {
+      return { wake: false, exitCode: 0, reason: 'сигнал адресован другим сессиям этого профиля' };
+    }
+  }
+
+  // Also enforce each session's own U2 active-time slot threshold (0, 15, 30 s) before consuming a wake!
+  const curWakeLog = readSessionWakeLog(targetRoot, publication.number, profile, sid);
+  if (curWakeLog.wakes.length >= MAX_WAKES_PER_SESSION) {
+    return {
+      wake: false,
+      exitCode: 0,
+      duplicateSignal: false,
+      maxWakesReached: true,
+      reason: 'достигнут предел трёх побудок',
+    };
+  }
+  if (activeWin?.status === 'ok' && sessTrack?.baseClock) {
+    const nextSlotSec = WAKE_SLOTS_SECONDS[curWakeLog.wakes.length] ?? WAKE_SLOTS_SECONDS[WAKE_SLOTS_SECONDS.length - 1];
+    const slotThresholdTicks = BigInt(nextSlotSec) * BigInt(sessTrack.baseClock.freq);
+    if (BigInt(activeWin.activeTicks) < slotThresholdTicks) {
+      return { wake: false, exitCode: 0, reason: 'срок следующей побудки для этой сессии ещё не наступил' };
     }
   }
 

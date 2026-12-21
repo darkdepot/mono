@@ -2642,14 +2642,16 @@ const BOUNDARY_FILES = [
 export function installBoundaryScript(monoRoot, sourceScriptsDir = import.meta.dirname) {
   const destDir = boundaryDir(monoRoot);
   durableDir(destDir);
+  // Never mix scripts from different pack versions: only install workbench-signal.mjs
+  // when sourceScriptsDir itself provides it coherently alongside workbench-publication.mjs.
+  const hasSignal = readRegularFile(path.join(sourceScriptsDir, 'workbench-signal.mjs'), { allowMultiLink: true }) !== null;
+  const filesToInstall = hasSignal
+    ? BOUNDARY_FILES
+    : BOUNDARY_FILES.filter(name => name !== 'workbench-signal.mjs');
   const hashes = {};
-  for (const name of BOUNDARY_FILES) {
-    let src = path.join(sourceScriptsDir, name);
-    let bytes = readRegularFile(src, { allowMultiLink: true });
-    if (bytes === null && name === 'workbench-signal.mjs') {
-      src = path.join(import.meta.dirname, name);
-      bytes = readRegularFile(src, { allowMultiLink: true });
-    }
+  for (const name of filesToInstall) {
+    const src = path.join(sourceScriptsDir, name);
+    const bytes = readRegularFile(src, { allowMultiLink: true });
     if (bytes === null) throw new Error('Workbench: отсутствует файл обработчика границы ' + src);
     const dest = path.join(destDir, name);
     const temp = `${dest}.${crypto.randomUUID()}.tmp`;
@@ -2657,6 +2659,12 @@ export function installBoundaryScript(monoRoot, sourceScriptsDir = import.meta.d
     try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     fs.renameSync(temp, dest);
     hashes[name] = sha(bytes);
+  }
+  if (!hasSignal) {
+    const staleSig = signalScriptPath(monoRoot);
+    if (stat(staleSig)) {
+      try { fs.unlinkSync(staleSig); } catch { /* ignore */ }
+    }
   }
   syncDir(destDir);
   const manifest = { schema: PUBLICATION_SCHEMA, files: hashes };
@@ -2667,7 +2675,11 @@ export function installBoundaryScript(monoRoot, sourceScriptsDir = import.meta.d
       throw new Error('Workbench: не совпал отпечаток установленного обработчика ' + name);
     }
   }
-  return { script: boundaryScriptPath(monoRoot), signalScript: signalScriptPath(monoRoot), manifest };
+  return {
+    script: boundaryScriptPath(monoRoot),
+    signalScript: hasSignal ? signalScriptPath(monoRoot) : null,
+    manifest,
+  };
 }
 
 export function verifyInstalledBoundaryScript(monoRoot, { requireSignal = false } = {}) {

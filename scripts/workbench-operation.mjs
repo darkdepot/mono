@@ -578,6 +578,10 @@ export function recordRollbackIntent(root, opId, {
     } else if (attempt > (op.rollbackIntent.attempt ?? 1)) {
       op.rollbackIntent.attempt = attempt;
     }
+    const inferredForwardPub = op.publicationNumber ?? (op.previousPublicationNumber != null ? op.previousPublicationNumber + 1 : null);
+    if (inferredForwardPub !== null && inferredForwardPub !== publicationNumber && op.forwardPublicationNumber == null) {
+      op.forwardPublicationNumber = inferredForwardPub;
+    }
     if (op.outcome === 'installed') {
       op.previousOutcome = op.outcome;
       op.outcome = null;

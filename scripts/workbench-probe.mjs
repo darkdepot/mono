@@ -121,10 +121,11 @@ export function prepareLabeledProbe({
       throw new Error('В профилях машины отсутствуют профили из манифеста корня проб');
     }
     const allowedOwners = profiles.map(p => p.dir);
-    // Isolate candidate boundary script inside the probe root so working hooks stay untouched.
-    // Older baseline packs (e.g. pre-T4 releases) lack workbench-operation.mjs; fall back to this installer's scripts.
+    // Isolate candidate boundary + signal scripts inside the probe root so working hooks stay untouched.
+    // Older baseline packs (e.g. pre-T8 releases like v0.75.8) lack workbench-signal.mjs / readSignalEntryMeta;
+    // fall back coherently to this installer's scripts dir so boundary + signal + publication always match versions.
     const packScriptsDir = path.join(packRoot, 'scripts');
-    const boundarySourceDir = fs.existsSync(path.join(packScriptsDir, 'workbench-operation.mjs'))
+    const boundarySourceDir = fs.existsSync(path.join(packScriptsDir, 'workbench-signal.mjs'))
       ? packScriptsDir
       : import.meta.dirname;
     const { script: boundaryScript, signalScript } = installBoundaryScript(root, boundarySourceDir);

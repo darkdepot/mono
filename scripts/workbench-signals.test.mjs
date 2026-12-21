@@ -16,7 +16,7 @@ import {
   processStart,
   readJson,
 } from './runtime.mjs';
-import { installPack } from './pack-install.mjs';
+import { installPack, startDetachedInstall } from './pack-install.mjs';
 import {
   buildConfigChangeSignalEntry,
   bumpSignalHookNumber,
@@ -1485,5 +1485,289 @@ test('T8.7: MONO-1056 regression — readJournalToolEvents & auto-adoption skip 
     assert.equal(tick.adopted[0].claudeId, workSid);
   } finally {
     f.cleanup();
+  }
+});
+
+test('T8.8: Astra round-1 regressions (#1-#5) — agent N->N+1 pubNumber, --detach dead-agent rollback/wait, shared-profile per-session wakes, isolated U25 confirm skip, and pre-T8 baseline probe coherence', async () => {
+  // --- Regression #3: Two chats in SAME profile (.claude), chat B unloads 5s -> A wakes at 0, 15, 30s (NOT 20s) and B wakes at 0, 20, 35s ---
+  {
+    const f = createReleaseFixture({ versions: ['1.0.0', '1.1.0'] });
+    try {
+      let clock = makeClock(100);
+      await f.runInstall('1.0.0', { readClock: makeFakeClockFn(() => clock) });
+      const sidA = '91111111-1111-4111-8111-111111111101';
+      const sidB = '91111111-1111-4111-8111-111111111102';
+      const fixA = writeSessionFixture({ configDir: f.claudeMain, claudeId: sidA, pid: 51001, cwd: f.productRoot });
+      const fixB = writeSessionFixture({ configDir: f.claudeMain, claudeId: sidB, pid: 51002, cwd: f.productRoot });
+
+      clock = makeClock(200);
+      await f.runInstall('1.1.0', { readClock: makeFakeClockFn(() => clock) });
+      const op = readOperation(f.root);
+      const profiles = [{ name: 'claude', dir: f.claudeMain }, { name: 'claude-depot', dir: f.claudeDepot }];
+      let livePids = new Set([51001, 51002]);
+      const isAlive = pid => livePids.has(pid);
+      const nowBase = Date.now() + 20_000;
+      const evalBoth = sec => {
+        const resA = evaluateSignalHook({
+          root: f.root, monoRoot: f.root, profile: 'claude', configDir: f.claudeMain,
+          mode: 'work', tag: 'work', home: f.home, checkAlive: false, readClock: makeFakeClockFn(() => clock),
+        }, JSON.stringify({ session_id: sidA, cwd: f.productRoot, transcript_path: fixA.journalFile }));
+        const resB = evaluateSignalHook({
+          root: f.root, monoRoot: f.root, profile: 'claude', configDir: f.claudeMain,
+          mode: 'work', tag: 'work', home: f.home, checkAlive: false, readClock: makeFakeClockFn(() => clock),
+        }, JSON.stringify({ session_id: sidB, cwd: f.productRoot, transcript_path: fixB.journalFile }));
+        return { sec, a: resA.wake, b: resB.wake };
+      };
+
+      // t=0s: both A and B due for slot 0 -> both wake (#1).
+      runCollectionTick({ root: f.root, home: f.home, profiles, mode: 'work', readClock: makeFakeClockFn(() => clock), checkAlive: true, isPidAlive: isAlive, now: () => nowBase });
+      assert.deepEqual(evalBoth(0), { sec: 0, a: true, b: true });
+
+      // t=5s: B unloads; t=10s: B returns (5s unload pause).
+      clock = makeClock(205);
+      livePids = new Set([51001]);
+      runCollectionTick({ root: f.root, home: f.home, profiles, mode: 'work', readClock: makeFakeClockFn(() => clock), checkAlive: true, isPidAlive: isAlive, now: () => nowBase + 5_000 });
+      clock = makeClock(210);
+      livePids = new Set([51001, 51002]);
+      runCollectionTick({ root: f.root, home: f.home, profiles, mode: 'work', readClock: makeFakeClockFn(() => clock), checkAlive: true, isPidAlive: isAlive, now: () => nowBase + 10_000 });
+
+      // t=15s: A hits 15s active (slot 1), B only at 10s active -> ONLY A wakes (#2), B stays silent!
+      clock = makeClock(215);
+      runCollectionTick({ root: f.root, home: f.home, profiles, mode: 'work', readClock: makeFakeClockFn(() => clock), checkAlive: true, isPidAlive: isAlive, now: () => nowBase + 15_000 });
+      assert.deepEqual(evalBoth(15), { sec: 15, a: true, b: false });
+
+      // t=20s: B hits 15s active (slot 1), A at 20s active -> ONLY B wakes (#2), A MUST NOT burn wake #3 at 20s!
+      clock = makeClock(220);
+      runCollectionTick({ root: f.root, home: f.home, profiles, mode: 'work', readClock: makeFakeClockFn(() => clock), checkAlive: true, isPidAlive: isAlive, now: () => nowBase + 20_000 });
+      assert.deepEqual(evalBoth(20), { sec: 20, a: false, b: true });
+
+      // t=30s: A hits 30s active (slot 2), B at 25s active -> ONLY A wakes (#3 at 30s!), B stays silent!
+      clock = makeClock(230);
+      runCollectionTick({ root: f.root, home: f.home, profiles, mode: 'work', readClock: makeFakeClockFn(() => clock), checkAlive: true, isPidAlive: isAlive, now: () => nowBase + 30_000 });
+      assert.deepEqual(evalBoth(30), { sec: 30, a: true, b: false });
+
+      // t=35s: B hits 30s active (slot 2) -> ONLY B wakes (#3 at 35s!), A already at max 3!
+      clock = makeClock(235);
+      runCollectionTick({ root: f.root, home: f.home, profiles, mode: 'work', readClock: makeFakeClockFn(() => clock), checkAlive: true, isPidAlive: isAlive, now: () => nowBase + 35_000 });
+      assert.deepEqual(evalBoth(35), { sec: 35, a: false, b: true });
+      assert.equal(readSessionWakeLog(f.root, op.publicationNumber, 'claude', sidA).wakes.length, 3);
+      assert.equal(readSessionWakeLog(f.root, op.publicationNumber, 'claude', sidB).wakes.length, 3);
+    } finally {
+      f.cleanup();
+    }
+  }
+
+  // --- Regressions #1 & #2: Agent keeps forward pubNumber N across N->N+1 rollback, and --detach handles dead-agent wait/rollback ---
+  {
+    const f = createReleaseFixture({ versions: ['1.0.0', '1.1.0', '1.2.0'] });
+    try {
+      let clock = makeClock(100);
+      await f.runInstall('1.0.0', { readClock: makeFakeClockFn(() => clock) });
+      const workSid = '92222222-2222-4222-8222-222222222201';
+      const workFix = writeSessionFixture({ configDir: f.claudeMain, claudeId: workSid, pid: 52001, cwd: f.productRoot });
+
+      clock = makeClock(200);
+      await f.runInstall('1.1.0', { readClock: makeFakeClockFn(() => clock) });
+      const op = readOperation(f.root);
+      const forwardPub = op.publicationNumber;
+      const deadLaunchctl = () => ({ ok: false, status: 113, stderr: 'Could not find service' });
+
+      // #2a: --detach with dead agent & unexpired timer returns waiting (not stopped)!
+      clock = makeClock(230);
+      const detWait = startDetachedInstall(['--root', f.root, '--tag', 'v1.2.0'], {
+        root: f.root,
+        productsRoot: f.products,
+        tag: 'v1.2.0',
+        env: f.baseEnv,
+        readClock: makeFakeClockFn(() => clock),
+        checkAlive: false,
+        isLockTreeDead: () => true,
+        launchctl: deadLaunchctl,
+      });
+      assert.equal(detWait.started, false);
+      assert.equal(detWait.outcome, 'waiting');
+      assert.ok(detWait.remainingSeconds >= 1 && detWait.remainingSeconds <= 359);
+
+      // #2b: --detach with dead agent & expired work session starts rollback instead of returning stopped!
+      clock = makeClock(265);
+      const noopChild = path.join(f.base, 'noop-child.mjs');
+      fs.writeFileSync(noopChild, 'process.exit(0);\n');
+      const detRb = startDetachedInstall(['--root', f.root, '--tag', 'v1.2.0'], {
+        root: f.root,
+        productsRoot: f.products,
+        tag: 'v1.2.0',
+        env: f.baseEnv,
+        scriptPath: noopChild,
+        readClock: makeFakeClockFn(() => clock),
+        checkAlive: false,
+        isLockTreeDead: () => true,
+        launchctl: deadLaunchctl,
+      });
+      assert.equal(detRb.started, true, 'dead-agent expired collection under --detach must trigger rollback, not stopped');
+      assert.equal(detRb.resumedIncompleteRollback, true);
+      assert.equal(detRb.operationId, op.id);
+      const opAfterDet = readOperation(f.root);
+      assert.ok(opAfterDet.rollbackIntent);
+      assert.equal(opAfterDet.forwardPublicationNumber, forwardPub);
+
+      // #1: Agent still passing ORIGINAL forwardPub (= N) runs rollback to N+1 AND THEN continues collecting N+1 cleanly!
+      const { opDir, bundleSha256 } = makeFakeAgentBundle(f.root, op.id, {
+        home: f.home,
+        productsRoot: f.products,
+        profiles: [{ name: 'claude', dir: f.claudeMain }, { name: 'claude-depot', dir: f.claudeDepot }],
+      });
+      const profiles = [{ name: 'claude', dir: f.claudeMain }, { name: 'claude-depot', dir: f.claudeDepot }];
+      const rbStep = await runAgentRecoveryStep({
+        root: f.root, opId: op.id, pubNumber: forwardPub, opDir, bundleSha256,
+        label: agentLabelFor(f.root, forwardPub, op.id),
+        productsRoot: f.products, home: f.home, profiles, countRestart: false, keepLockForCollect: true,
+        readClock: makeFakeClockFn(() => clock), isLockTreeDead: () => true, launchctl: () => ({ ok: true }),
+        spawnRollbackChild: async ({ op: targetOp, returnLockId, transferToChild }) => {
+          const childHolder = {
+            pid: process.pid, procStart: processStart(process.pid), processGroup: processGroupOf(process.pid) ?? process.pid,
+            lockId: crypto.randomUUID(), operationId: targetOp.id, bootUuid: clock.bootUuid,
+          };
+          transferToChild(childHolder);
+          const res = await f.runInstall('1.1.0', {
+            operationId: targetOp.id, mode: 'rollback', adoptedLockId: childHolder.lockId, returnLockId,
+            agentPid: process.pid, agentStart: processStart(process.pid), agentGroup: processGroupOf(process.pid) ?? process.pid,
+            readClock: makeFakeClockFn(() => clock),
+          });
+          return { ...res, childHolder };
+        },
+      });
+      assert.equal(rbStep.outcome, 'rolled-back');
+      const rbPub = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
+      assert.equal(rbPub.number, forwardPub + 1);
+
+      // Foreign pubNumber (99) is STILL refused!
+      const foreignTick = await runAgentRecoveryStep({
+        root: f.root, opId: op.id, pubNumber: 99, opDir, bundleSha256,
+        productsRoot: f.products, home: f.home, profiles, countRestart: false,
+        readClock: makeFakeClockFn(() => clock), launchctl: () => ({ ok: true }),
+      });
+      assert.equal(foreignTick.mode, 'noop');
+      assert.match(foreignTick.reason, /чужой номер публикации/);
+
+      // Original forwardPub (= N) is ACCEPTED on rollback pub N+1 -> collects adoption, closes op, cleans up!
+      const u4Rb = readU4Bundle(f.root, rbPub.number, 'claude', workSid);
+      appendCompleteU4ChainToJournal(workFix.journalFile, u4Rb, workSid);
+      clock = makeClock(275);
+      const collectWithOrigPub = await runAgentRecoveryStep({
+        root: f.root, opId: op.id, pubNumber: forwardPub, opDir, bundleSha256,
+        label: agentLabelFor(f.root, forwardPub, op.id),
+        productsRoot: f.products, home: f.home, profiles, countRestart: false,
+        readClock: makeFakeClockFn(() => clock), checkAlive: false, now: () => Date.now() + 20_000,
+        launchctl: () => ({ ok: true }),
+      });
+      assert.equal(collectWithOrigPub.mode, 'collect');
+      assert.equal(collectWithOrigPub.collected, true, 'agent passing original forward pubNumber N must collect & close N+1');
+      assert.equal(collectWithOrigPub.cleaned, true);
+      assert.equal(readOperation(f.root), null);
+    } finally {
+      f.cleanup();
+    }
+  }
+
+  // --- Regressions #4 & #5: Isolated U25 chat skipped in next install's confirmTargets; pre-T8 baseline probe coherent ---
+  {
+    const f = createReleaseFixture({ versions: ['1.0.0', '1.1.0', '1.2.0'] });
+    try {
+      let clock = makeClock(100);
+      await f.runInstall('1.0.0', { readClock: makeFakeClockFn(() => clock) });
+      const workPub1 = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: true });
+
+      // #5a: Pre-T8 pack (lacks workbench-signal.mjs & readSignalEntryMeta) — direct installBoundaryScript stays version-coherent!
+      const preT8Pack = path.join(f.base, 'pre-t8-pack');
+      fs.cpSync(workPub1.packRoots.claude, preT8Pack, { recursive: true });
+      fs.unlinkSync(path.join(preT8Pack, 'scripts/workbench-signal.mjs'));
+      const pubSrc = fs.readFileSync(path.join(preT8Pack, 'scripts/workbench-publication.mjs'), 'utf8');
+      fs.writeFileSync(
+        path.join(preT8Pack, 'scripts/workbench-publication.mjs'),
+        pubSrc.replaceAll('export function readSignalEntryMeta', 'function _oldReadSignalEntryMeta'),
+      );
+      const scratchRoot = path.join(f.base, 'scratch-pre-t8');
+      fs.mkdirSync(scratchRoot, { recursive: true });
+      const coherentOld = installBoundaryScript(scratchRoot, path.join(preT8Pack, 'scripts'));
+      assert.equal(coherentOld.signalScript, null, 'pre-T8 source dir must NOT mix new workbench-signal.mjs with old workbench-publication.mjs');
+
+      // #5b: prepareLabeledProbe on pre-T8 baseline pack falls back coherently -> real `node workbench-signal.mjs` runs with exit 0!
+      const accSid = '93333333-3333-4333-8333-333333333301';
+      const workSid = '93333333-3333-4333-8333-333333333302';
+      const candLabel = 'pre-t8-cand';
+      const candRoot = path.join(f.home, '.mono-agent-workflow/workbench-probes', candLabel);
+      reserveTestSession(f.root, { workbenchId: 'wb-iso-1', claudeId: accSid, profile: 'claude', purpose: 'acceptance', root: candRoot });
+      const accFix = writeSessionFixture({ configDir: f.claudeMain, claudeId: accSid, pid: 53001, cwd: f.productRoot });
+      const workFix = writeSessionFixture({ configDir: f.claudeMain, claudeId: workSid, pid: 53002, cwd: f.productRoot });
+      prepareLabeledProbe({
+        home: f.home,
+        workRoot: f.root,
+        registry: registryPath(f.root),
+        label: candLabel,
+        manifest: {
+          product: 'mono-agent-workflow',
+          target: { project: 'Mono', projectId: '3734cbdc-981f-41fa-be5c-94e772af7b46' },
+          profiles: ['claude'],
+          sessions: [{ workbenchId: 'wb-iso-1', claudeId: accSid, profile: 'claude', purpose: 'acceptance' }],
+        },
+        packRoot: preT8Pack,
+        markReady: true,
+      });
+      const probeSigScript = path.join(candRoot, 'hooks/workbench-signal.mjs');
+      assert.equal(fs.existsSync(probeSigScript), true);
+      // Execute the installed probe signal script in a real Node process (must NOT throw SyntaxError on import!).
+      execFileSync(process.execPath, [
+        probeSigScript,
+        '--root', candRoot,
+        '--mono-root', f.root,
+        '--profile', 'claude',
+        '--config-dir', f.claudeMain,
+        '--mode', 'probe',
+        '--tag', `probe:${candLabel}`,
+      ], {
+        input: JSON.stringify({ session_id: accSid, cwd: f.productRoot, transcript_path: accFix.journalFile }),
+        encoding: 'utf8',
+      });
+
+      // #4: Timeout isolates accSid in test-registry.json -> next work install with confirmSignals: true MUST NOT require confirmation from isolated accSid!
+      clock = makeClock(200);
+      await f.runInstall('1.1.0', { readClock: makeFakeClockFn(() => clock) });
+      const op1 = readOperation(f.root);
+      const u4Work1 = readU4Bundle(f.root, op1.publicationNumber, 'claude', workSid);
+      appendCompleteU4ChainToJournal(workFix.journalFile, u4Work1, workSid);
+      clock = makeClock(260);
+      const tClose = runCollectionTick({
+        root: f.root, home: f.home,
+        profiles: [{ name: 'claude', dir: f.claudeMain }, { name: 'claude-depot', dir: f.claudeDepot }],
+        mode: 'work', readClock: makeFakeClockFn(() => clock), checkAlive: false, now: () => Date.now() + 60_000,
+      });
+      assert.equal(tClose.collected, true);
+      assert.equal(readTestRegistry(f.root).entries.find(e => e.claudeId === accSid).isolated, true);
+
+      // Next work install (v1.2.0) with confirmSignals: true — ONLY workSid confirms; isolated accSid stays open & unconfirmed -> install SUCCEEDS!
+      clock = makeClock(300);
+      const confirmedBy = [];
+      const v3 = await f.runInstall('1.2.0', {
+        readClock: makeFakeClockFn(() => clock),
+        confirmSignals: true,
+        confirmTimeoutMs: 500,
+        confirmPollMs: 20,
+        onConfirmSignalEdit: ({ sessions }) => {
+          assert.equal(sessions.some(s => s.claudeId === accSid), false, 'isolated U25 chat must NOT be in confirmTargets');
+          for (const s of sessions) {
+            confirmedBy.push(s.claudeId);
+            const r = evaluateSignalHook({
+              root: f.root, monoRoot: f.root, profile: s.profile, configDir: f.claudeMain,
+              mode: 'work', tag: 'work', home: f.home, checkAlive: false, readClock: makeFakeClockFn(() => clock),
+            }, JSON.stringify({ session_id: s.claudeId, cwd: f.productRoot, transcript_path: workFix.journalFile }));
+            assert.equal(r.confirmed, true);
+          }
+        },
+      });
+      assert.equal(v3.outcome, 'installed', 'next work install must succeed without waiting on previously isolated U25 chat');
+      assert.deepEqual(confirmedBy, [workSid]);
+    } finally {
+      f.cleanup();
+    }
   }
 });

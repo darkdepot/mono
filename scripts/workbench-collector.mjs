@@ -146,7 +146,7 @@ export function discoverU25AcceptanceSessions({ home = os.homedir(), monoRoot })
     for (const row of manifestInfo.manifest.sessions) {
       if (row.purpose !== 'acceptance' || !validId(row.claudeId) || seen.has(row.claudeId)) continue;
       const regEntry = reg.entries.find(e => e.claudeId === row.claudeId);
-      if (!regEntry || regEntry.purpose !== 'acceptance' || regEntry.handedOver || regEntry.retired) continue;
+      if (!regEntry || regEntry.purpose !== 'acceptance' || regEntry.handedOver || regEntry.retired || regEntry.isolated) continue;
       if (regEntry.workbenchId !== row.workbenchId) continue;
       seen.add(row.claudeId);
       results.push({
@@ -935,6 +935,25 @@ export function runCollectionTick({
       const sigNum = col.nextSignalNumber ?? 2;
       col.nextSignalNumber = sigNum + 1;
       const targetProfiles = profileEntries.filter(p => dueProfiles.has(p.name));
+      const signalRecord = {
+        signalNumber: sigNum,
+        slots: dueSlots.map(d => ({ claudeId: d.sess.claudeId, profile: d.sess.profile, slot: d.slot })),
+        at: new Date(now()).toISOString(),
+        clock: currentClock,
+        edited: [],
+      };
+      col.signalsSent.push(signalRecord);
+      for (const { sess, slot } of dueSlots) {
+        sess.signalsSent.push(slot);
+      }
+      // Persist signal target list BEFORE editing settings.json so concurrent ConfigChange
+      // invocations immediately know which session(s) in a shared profile this signal targets!
+      if (persistOperation) {
+        updateOperation(realRoot, currentOp.id, draft => {
+          draft.collection = col;
+          if (handlerErrors.length) draft.handlerErrors = handlerErrors;
+        });
+      }
       const emitter = typeof emitSignal === 'function' ? emitSignal : defaultEmitSignal;
       const emitted = emitter({
         root: realRoot,
@@ -944,17 +963,7 @@ export function runCollectionTick({
         opId: currentOp.id,
         dueSessions: dueSlots.map(d => ({ claudeId: d.sess.claudeId, profile: d.sess.profile, slot: d.slot })),
       });
-      const signalRecord = {
-        signalNumber: sigNum,
-        slots: dueSlots.map(d => ({ claudeId: d.sess.claudeId, profile: d.sess.profile, slot: d.slot })),
-        at: new Date(now()).toISOString(),
-        clock: currentClock,
-        edited: emitted ?? [],
-      };
-      col.signalsSent.push(signalRecord);
-      for (const { sess, slot } of dueSlots) {
-        sess.signalsSent.push(slot);
-      }
+      signalRecord.edited = emitted ?? [];
       signalsEmitted.push(signalRecord);
     }
   }

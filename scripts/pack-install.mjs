@@ -21,7 +21,7 @@ import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication } from './workbench-install.mjs';
-import { JQ_DEFAULT_BIN, buildConfigChangeSignalEntry, buildU3HookEntry, checkLiveClaudeVersions, checkRegistryBeforeSelection, claudeReadyDigest, discoverKnownSessionIds, installBoundaryScript, readPublication, readRegularFile, readSessionProcessRecord, removeSettingsHook, removeSignalHook, setPublicationCodexDeferred, upsertSettingsHook, upsertSignalHook, verifyJq } from './workbench-publication.mjs';
+import { JQ_DEFAULT_BIN, buildConfigChangeSignalEntry, buildU3HookEntry, checkLiveClaudeVersions, checkRegistryBeforeSelection, classifySession, claudeReadyDigest, discoverKnownSessionIds, installBoundaryScript, locateSessionJournal, readPublication, readRegularFile, readSessionProcessRecord, removeSettingsHook, removeSignalHook, setPublicationCodexDeferred, upsertSettingsHook, upsertSignalHook, verifyJq } from './workbench-publication.mjs';
 import { classifyRollbackPlaceState, closeOperation, computeAdapterHashes, computePlaceSnapshotSha256, createOperation, inspectSessionTurnBoundary, isOperationDeadReadOnly, nextRollbackPublicationNumber, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, selectTransitioningSessions, stageAdapterCopy, updateOperation, verifyPostSwitchSelection, waitForOperationBoundary } from './workbench-operation.mjs';
 import { buildAgentEnv, cleanupLeftoverAgents, defaultLaunchctl, registerTemporaryAgent, stageAgentBundle, verifyAgentReadyMark } from './workbench-agent.mjs';
 import {
@@ -918,83 +918,37 @@ async function installMultiPlace(input, overrides = {}) {
           activeOp = updateOperation(wb.root, activeOp.id, op => { op.installerParent = verifiedInstallerParent; });
         }
       } else {
-        let opened = null;
-        for (let opAttempt = 0; opAttempt < 2; opAttempt++) {
-          try {
-            opened = createOperation(wb.root, {
-              tag: expected.tag,
-              version: expected.version,
-              sha: expected.sha,
-              mode: 'work',
-              productsRoot: products,
-              profiles: wb.profiles.map(p => p.name),
-              bootUuid,
-              installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: processGroupOf(process.pid) ?? process.pid },
-              installerParent: verifiedInstallerParent,
-              previousControl: {},
-              packRoots: {},
-              isPidAlive: options.isPidAlive,
-              currentBootUuid: bootUuid,
-              home: options.home,
-            });
-            break;
-          } catch (opErr) {
-            if (opErr.code !== 'EOPOPEN') throw opErr;
-            // T8 item 4 / Probe 13: When an open collecting operation's agent is provably dead,
-            // next Deploy closes collection by U2 rules (collected -> new tag, overdue -> rollback prior tag, running -> wait <= 359s).
-            if (opAttempt === 0 && opErr.operation?.phase === 'collecting' && !opErr.operation?.collected) {
-              const deadStatus = isOperationDeadReadOnly(wb.root, {
-                isLockTreeDead: options.isLockTreeDead ?? lockTreeDead,
-                currentBootUuid: bootUuid,
-                uid: options.uid,
-                checkLaunchdJob: options.checkLaunchdJob ?? (typeof options.launchctl === 'function'
-                  ? label => {
-                    const res = options.launchctl(['print', `gui/${options.uid ?? process.getuid?.() ?? 0}/${label}`]);
-                    if (res?.ok || res?.status === 0) return { ok: true, registered: true };
-                    const combined = `${res?.stdout ?? ''}\n${res?.stderr ?? ''}`;
-                    if (/Could not find service|service not found/i.test(combined) || res?.status === 113) {
-                      return { ok: true, registered: false };
-                    }
-                    return { ok: false, registered: true, reason: combined.trim() || `launchctl exit ${res?.status}` };
-                  }
-                  : null),
-              });
-              if (deadStatus.dead) {
-                const evalRes = evaluateDeadAgentCollection({
-                  root: wb.root,
-                  op: opErr.operation,
-                  home: options.home,
-                  profiles: wb.profiles,
-                  readClock: options.readClock,
-                  checkAlive: options.checkLiveClaudeAlive ?? true,
-                  isPidAlive: options.isPidAlive,
-                });
-                if (evalRes.action === 'collected' || evalRes.action === 'rollback') {
-                  continue;
-                }
-                if (evalRes.action === 'wait') {
-                  return {
-                    ...result,
-                    code: 2,
-                    outcome: 'waiting',
-                    openOperationId: opErr.operationId,
-                    remainingSeconds: evalRes.remainingSeconds,
-                    pendingSessions: evalRes.pendingSessions,
-                    reason: evalRes.reason,
-                  };
-                }
-                return {
-                  ...result,
-                  code: 1,
-                  outcome: 'stopped',
-                  openOperationId: opErr.operationId,
-                  reason: evalRes.reason,
-                };
-              }
-            }
-            return { ...result, code: 1, outcome: 'stopped', openOperationId: opErr.operationId, reason: opErr.message };
-          }
+        const openRes = openOperationOrCloseDeadCollection(wb.root, {
+          tag: expected.tag,
+          version: expected.version,
+          sha: expected.sha,
+          mode: 'work',
+          productsRoot: products,
+          profiles: wb.profiles.map(p => p.name),
+          bootUuid,
+          installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: processGroupOf(process.pid) ?? process.pid },
+          installerParent: verifiedInstallerParent,
+          previousControl: {},
+          packRoots: {},
+          isPidAlive: options.isPidAlive,
+          currentBootUuid: bootUuid,
+          home: options.home,
+        }, {
+          home: options.home,
+          profiles: wb.profiles,
+          bootUuid,
+          readClock: options.readClock,
+          checkAlive: options.checkLiveClaudeAlive ?? true,
+          isPidAlive: options.isPidAlive,
+          isLockTreeDead: options.isLockTreeDead ?? lockTreeDead,
+          checkLaunchdJob: options.checkLaunchdJob,
+          launchctl: options.launchctl,
+          uid: options.uid,
+        });
+        if (openRes.blocked) {
+          return { ...result, ...openRes.response };
         }
+        const opened = openRes.opened;
         activeOp = opened.operation;
         resumedIncompleteRollback = Boolean(opened.resumedIncompleteRollback);
         resumedPostDecision = Boolean(opened.resumedPostDecision);
@@ -2197,6 +2151,8 @@ async function installMultiPlace(input, overrides = {}) {
         if (shouldConfirmSignals) {
           const confirmTargets = [...(u5Selection?.sessions ?? [])];
           const seenConfirm = new Set(confirmTargets.map(s => s.claudeId));
+          let currentWorkPub = null;
+          try { currentWorkPub = readPublication(wb.root, { home: options.home, mode: 'work', allowLegacyPub0: true }); } catch { currentWorkPub = null; }
           for (const acc of u25AcceptanceSessions) {
             if (seenConfirm.has(acc.claudeId)) continue;
             const prof = wb.profiles.find(p => p.name === acc.profile);
@@ -2205,7 +2161,19 @@ async function installMultiPlace(input, overrides = {}) {
               checkAlive: options.checkLiveClaudeAlive ?? true,
               isPidAlive: options.isPidAlive,
             });
-            if (!proc.found || proc.error) continue;
+            if (!proc.found || proc.error || !proc.record) continue;
+            const jf = locateSessionJournal(prof.dir, acc.claudeId, proc.record.cwd ?? null);
+            const cls = classifySession({
+              home: options.home,
+              claudeId: acc.claudeId,
+              profile: acc.profile,
+              authentic: true,
+              journalFile: jf,
+              workPublication: currentWorkPub,
+            });
+            if (!cls.authentic || cls.membership !== 'probe' || cls.purpose !== 'acceptance' || cls.handedOver || cls.retired || !cls.role.inScope) {
+              continue;
+            }
             confirmTargets.push({ claudeId: acc.claudeId, profile: acc.profile, configDir: prof.dir });
             seenConfirm.add(acc.claudeId);
           }
@@ -3974,32 +3942,155 @@ export async function installPack(input, overrides = {}) {
   return outcomeResult;
 }
 
-export function startDetachedInstall(argv, { root, productsRoot = null, tag = null, version = null, sha = null, profiles = [], codexOutsideWorkbench = false, codexIncompatibleWithPrior = false, env = process.env, scriptPath = fileURLToPath(import.meta.url), readClock = null } = {}) {
+function buildLaunchdJobChecker(checkLaunchdJob, launchctl, uid) {
+  if (typeof checkLaunchdJob === 'function') return checkLaunchdJob;
+  if (typeof launchctl !== 'function') return null;
+  const resolvedUid = uid ?? process.getuid?.() ?? 0;
+  return label => {
+    const res = launchctl(['print', `gui/${resolvedUid}/${label}`]);
+    if (res?.ok || res?.status === 0) return { ok: true, registered: true };
+    const combined = `${res?.stdout ?? ''}\n${res?.stderr ?? ''}`;
+    if (/Could not find service|service not found/i.test(combined) || res?.status === 113) {
+      return { ok: true, registered: false };
+    }
+    return { ok: false, registered: true, reason: combined.trim() || `launchctl exit ${res?.status}` };
+  };
+}
+
+// Shared by both direct installPack and --detach (startDetachedInstall):
+// opens a new operation or closes/rolls back a provably dead collecting operation by U2 rules.
+function openOperationOrCloseDeadCollection(realRoot, payload, {
+  home = os.homedir(),
+  profiles = [],
+  bootUuid = null,
+  readClock = null,
+  checkAlive = true,
+  isPidAlive = undefined,
+  isLockTreeDead = lockTreeDead,
+  checkLaunchdJob = null,
+  launchctl = null,
+  uid = undefined,
+} = {}) {
+  for (let opAttempt = 0; opAttempt < 2; opAttempt++) {
+    try {
+      const opened = createOperation(realRoot, payload);
+      return { blocked: false, opened };
+    } catch (opErr) {
+      if (opErr.code !== 'EOPOPEN') throw opErr;
+      if (opAttempt === 0 && opErr.operation?.phase === 'collecting' && !opErr.operation?.collected) {
+        const deadStatus = isOperationDeadReadOnly(realRoot, {
+          isLockTreeDead,
+          currentBootUuid: bootUuid,
+          uid,
+          checkLaunchdJob: buildLaunchdJobChecker(checkLaunchdJob, launchctl, uid),
+        });
+        if (deadStatus.dead) {
+          const evalRes = evaluateDeadAgentCollection({
+            root: realRoot,
+            op: opErr.operation,
+            home,
+            profiles,
+            readClock,
+            checkAlive,
+            ...(isPidAlive ? { isPidAlive } : {}),
+          });
+          if (evalRes.action === 'collected' || evalRes.action === 'rollback') {
+            continue;
+          }
+          if (evalRes.action === 'wait') {
+            return {
+              blocked: true,
+              response: {
+                code: 2,
+                outcome: 'waiting',
+                openOperationId: opErr.operationId,
+                remainingSeconds: evalRes.remainingSeconds,
+                pendingSessions: evalRes.pendingSessions,
+                reason: evalRes.reason,
+              },
+            };
+          }
+          return {
+            blocked: true,
+            response: {
+              code: 1,
+              outcome: 'stopped',
+              openOperationId: opErr.operationId,
+              reason: evalRes.reason,
+            },
+          };
+        }
+      }
+      return {
+        blocked: true,
+        response: {
+          code: 1,
+          outcome: 'stopped',
+          openOperationId: opErr.operationId,
+          reason: opErr.message,
+        },
+      };
+    }
+  }
+  return {
+    blocked: true,
+    response: { code: 1, outcome: 'stopped', reason: 'не удалось открыть операцию' },
+  };
+}
+
+export function startDetachedInstall(argv, {
+  root,
+  productsRoot = null,
+  tag = null,
+  version = null,
+  sha = null,
+  profiles = [],
+  codexOutsideWorkbench = false,
+  codexIncompatibleWithPrior = false,
+  env = process.env,
+  scriptPath = fileURLToPath(import.meta.url),
+  readClock = null,
+  checkAlive = true,
+  isPidAlive = undefined,
+  isLockTreeDead = lockTreeDead,
+  checkLaunchdJob = null,
+  launchctl = null,
+  uid = undefined,
+} = {}) {
   const realRoot = resolvedLocation(path.resolve(root));
+  const resolvedHome = env.HOME || os.homedir();
   const bootSample = readMonotonicClock({ readClock });
   const bootUuid = bootSample.ok ? bootSample.reading.bootUuid : currentBootUuid();
-  let opened;
-  try {
-    opened = createOperation(realRoot, {
-      tag,
-      version,
-      sha,
-      mode: 'work',
-      productsRoot: productsRoot ? path.resolve(productsRoot) : path.dirname(realRoot),
-      profiles,
-      bootUuid,
-      installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: process.pid },
-      currentBootUuid: bootUuid,
-      home: env.HOME || os.homedir(),
-    });
-  } catch (error) {
-    if (error.code === 'EOPOPEN') {
-      return { code: 1, started: false, outcome: 'stopped', openOperationId: error.operationId, reason: error.message };
-    }
-    throw error;
+  const openRes = openOperationOrCloseDeadCollection(realRoot, {
+    tag,
+    version,
+    sha,
+    mode: 'work',
+    productsRoot: productsRoot ? path.resolve(productsRoot) : path.dirname(realRoot),
+    profiles,
+    bootUuid,
+    installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: process.pid },
+    currentBootUuid: bootUuid,
+    home: resolvedHome,
+    ...(isPidAlive ? { isPidAlive } : {}),
+  }, {
+    home: resolvedHome,
+    profiles: Array.isArray(profiles) ? profiles.filter(p => p && typeof p === 'object' && p.name && p.dir) : [],
+    bootUuid,
+    readClock,
+    checkAlive,
+    isPidAlive,
+    isLockTreeDead,
+    checkLaunchdJob,
+    launchctl,
+    uid,
+  });
+  if (openRes.blocked) {
+    return { started: false, ...openRes.response };
   }
+  const opened = openRes.opened;
   const op = opened.operation;
-  if (codexOutsideWorkbench || codexIncompatibleWithPrior) {
+  if (!opened.resumedIncompleteRollback && (codexOutsideWorkbench || codexIncompatibleWithPrior)) {
     try {
       updateOperation(realRoot, op.id, draft => {
         if (codexOutsideWorkbench) draft.codexOutsideWorkbench = true;
