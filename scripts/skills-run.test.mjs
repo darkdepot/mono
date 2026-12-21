@@ -80,18 +80,26 @@ test('Codex exited leader cannot extend the scenario timeout by holding pipes',a
  const spawn=childProcess.spawn;
  const spawnedGroups=new Set();
  const realKill=process.kill.bind(process);
+ let cleanupTick,done=false;
  t.mock.method(childProcess,'spawn',(...args)=>{
   const child=spawn(...args);
   if(child.pid)spawnedGroups.add(child.pid);
+  child.once('close',()=>{done=true;clearImmediate(cleanupTick);});
   child.once('exit',()=>{
+   if(done)return;
    // The leader exits with 500 ms left. The deadline and cleanup
    // must both fire before the child can close its pipes naturally.
    t.mock.timers.tick(request.timeoutMs-500);
-   setImmediate(()=>t.mock.timers.tick(500));
+   cleanupTick=setImmediate(()=>{if(!done)t.mock.timers.tick(500);});
   });
   return child;
  });
- syncBuiltinESMExports();t.after(()=>{for(const pid of spawnedGroups){try{realKill(-pid,'SIGKILL');}catch(e){if(e.code!=='ESRCH')throw e;}}t.mock.restoreAll();syncBuiltinESMExports();});
+ syncBuiltinESMExports();
+ t.after(()=>{
+  done=true;clearImmediate(cleanupTick);
+  try{t.mock.restoreAll();t.mock.timers.reset();syncBuiltinESMExports();}
+  finally{for(const pid of spawnedGroups){try{realKill(-pid,'SIGKILL');}catch(e){if(!['ESRCH','EPERM'].includes(e.code))throw e;}}}
+ });
  const cli=path.join(request.cwd,'held-pipes.mjs');
  fs.writeFileSync(cli,`import {spawn} from 'node:child_process';if(process.argv[2]==='plugin')process.exit(0);const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore',process.stdout,process.stderr]});process.stdout.write(JSON.stringify({type:'test_child',pid:child.pid})+'\\n');process.exit(0);`);
  request.binary={command:process.execPath,args:[cli]};
@@ -116,14 +124,26 @@ for(const host of ['claude','codex']){
   if(mode==='timeout'){
    t.mock.timers.enable({apis:['setTimeout']});
    const spawn=childProcess.spawn,groups=new Set(),realKill=process.kill.bind(process);
+   let timerTick,cleanupTick,done=false;
    t.mock.method(childProcess,'spawn',(...args)=>{
     const child=spawn(...args);
     if(child.pid)groups.add(child.pid);
-    child.once('spawn',()=>{t.mock.timers.tick(request.timeoutMs);setImmediate(()=>t.mock.timers.tick(500));});
+    child.once('close',()=>{done=true;clearImmediate(timerTick);clearImmediate(cleanupTick);});
+    child.once('spawn',()=>{
+     timerTick=setImmediate(()=>{
+      if(done)return;
+      t.mock.timers.tick(request.timeoutMs);
+      cleanupTick=setImmediate(()=>{if(!done)t.mock.timers.tick(500);});
+     });
+    });
     return child;
    });
    syncBuiltinESMExports();
-   t.after(()=>{for(const pid of groups){try{realKill(-pid,'SIGKILL');}catch(e){if(e.code!=='ESRCH')throw e;}}t.mock.restoreAll();syncBuiltinESMExports();});
+   t.after(()=>{
+    done=true;clearImmediate(timerTick);clearImmediate(cleanupTick);
+    try{t.mock.restoreAll();t.mock.timers.reset();syncBuiltinESMExports();}
+    finally{for(const pid of groups){try{realKill(-pid,'SIGKILL');}catch(e){if(!['ESRCH','EPERM'].includes(e.code))throw e;}}}
+   });
   }
   const r=await runScenario(request);assert.notEqual(r.status,'passed',JSON.stringify(r));
   if(mode==='missing')assert.equal(r.status,'failed');
