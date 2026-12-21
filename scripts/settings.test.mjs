@@ -174,6 +174,38 @@ test('legacy choices supply Claude models while Second Voice defaults to the opp
   assert.equal(voice('codex').engine, 'codex');
 });
 
+test('MONO-602 preserves Claude family for exact Claude model names on Second Voice on host Codex', () => {
+  const voice = (override, host = 'codex', extraRoles = {}) =>
+    runtime.resolveRole('second-voice', { models: { roles: { ...extraRoles, 'second-voice': override } } }, { host });
+  const claudeNames = [
+    model('second-voice', 'claude'),
+    defaults.models.legacyNames['second-voice-alt'].claude[0],
+    'sonnet',
+    'claude-sonnet-4-6',
+  ];
+  for (const name of claudeNames) {
+    const route = voice({ model: name }, 'codex');
+    assert.equal(route.engine, 'claude', name);
+    assert.equal(route.model, name);
+    assert.deepEqual(route.provider, { id: 'anthropic', endpoint: null });
+    assert.equal(route.credentialEnv, null);
+  }
+  const anthropic = { id: 'anthropic', endpoint: null, credentialEnv: null };
+  const openai = { id: 'openai', endpoint: null, credentialEnv: null };
+  assert.equal(voice({ model: claudeNames[0], provider: anthropic }, 'codex').engine, 'claude');
+  const providerOnly = voice({ provider: anthropic }, 'codex', { 'second-voice-alt': { model: claudeNames[1] } });
+  assert.deepEqual([providerOnly.engine, providerOnly.model], ['claude', claudeNames[1]]);
+  // Contradictory model/provider combinations fail instead of flipping engine.
+  assert.throws(() => voice({ model: claudeNames[0], provider: openai }, 'codex'), /second-voice/);
+  assert.throws(() => voice({ model: model('second-voice', 'gpt'), provider: anthropic }, 'codex'), /second-voice/);
+  // Legacy GPT overrides without engine still resolve to codex on both hosts.
+  assert.equal(voice({ model: model('second-voice', 'gpt') }, 'codex').engine, 'codex');
+  assert.equal(voice({ provider: openai }, 'codex').engine, 'codex');
+  // Explicit engine override still takes precedence, and claude-code keeps its codex default without engine.
+  assert.equal(voice({ engine: 'codex', model: claudeNames[0] }, 'codex').engine, 'codex');
+  assert.equal(voice({ model: claudeNames[0] }, 'claude-code').engine, 'codex');
+});
+
 test('the reader gives the four product shapes the same result as the existing exports', () => {
   for (const [name, config] of Object.entries(productShapes)) {
     const settings = readSettings({ config, overlay: false });
