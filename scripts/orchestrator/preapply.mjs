@@ -3,6 +3,9 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { parseDocument, extractSnapshot } from "./snapshot.mjs";
+import { CONFIG_FILE, deliveryConfig, readBaseConfig } from "../settings.mjs";
+import { ciVerificationTargetRefusal } from "../deploy-config.mjs";
+import { unfinishedCiPinnedAttempts } from "./command-state.mjs";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 function* walk(node) { yield node; for (const child of node.children ?? []) yield* walk(child); }
@@ -79,6 +82,50 @@ export function preapplyMandate(config) {
   try { url = new URL(mandate); } catch { throw new Error("orchestration.preapply.mandate must be a comment URL"); }
   if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || /\s/u.test(mandate)) throw new Error("orchestration.preapply.mandate must be a comment URL");
   return mandate;
+}
+
+// MONO-883 (U6, U15): pre-applied .agents/mono-workflow.config.json bytes must satisfy delivery rules and cannot
+// disable releaseVerification or switch away from Mono release-step targets while ciVerification is enabled
+// (in the new bytes or on BASE) or while unfinished attempts in root carry a ciVerification pin.
+export function validatePreapplyDelivery(manifest, { baseConfig = {}, root = null, packRoot } = {}) {
+  if (!manifest?.entries?.length) return;
+  const entry = manifest.entries.find(item => item.path === CONFIG_FILE);
+  if (!entry) return;
+  let nextConfig;
+  try { nextConfig = JSON.parse(entry.bytes); }
+  catch (error) { throw new Error(`preapply ${CONFIG_FILE} is not valid JSON: ${error.message}`); }
+  if (!nextConfig || typeof nextConfig !== "object" || Array.isArray(nextConfig)) {
+    throw new Error(`preapply ${CONFIG_FILE} must be a JSON object`);
+  }
+  const nextDelivery = deliveryConfig(nextConfig, packRoot);
+  const baseDelivery = deliveryConfig(baseConfig ?? {}, packRoot);
+  const activeCi = unfinishedCiPinnedAttempts(root);
+  if (!baseDelivery.ciVerification && !activeCi.length) return;
+  const why = baseDelivery.ciVerification
+    ? "при включённом ciVerification на BASE"
+    : `пока есть незавершённые попытки с пином CI (${activeCi.map(item => `${item.issue}${item.attempt ? ` a${item.attempt}` : ""}`).join(", ")})`;
+  if (!nextDelivery.releaseVerification) {
+    throw new Error(`preapply: нельзя выключать orchestration.delivery.releaseVerification ${why}`);
+  }
+  const targetRefusal = ciVerificationTargetRefusal(nextConfig.deploy);
+  if (targetRefusal) {
+    throw new Error(`preapply: нельзя менять deploy.targets на несовместимые с CI ${why}: ${targetRefusal}`);
+  }
+}
+
+// Re-check the worktree's .agents/mono-workflow.config.json against BASE and the live registry under launch.lock
+// so direct spawn.mjs --request retries cannot bypass delivery rollback guards after a concurrent CI-pinned launch.
+export function validateWorktreeDelivery(worktree, base, { root = null, packRoot } = {}) {
+  if (!worktree || !base) return;
+  const baseConfig = readBaseConfig(worktree, base, CONFIG_FILE, null);
+  const configFile = path.join(worktree, CONFIG_FILE);
+  if (!fs.existsSync(configFile)) {
+    if (!baseConfig) return;
+    validatePreapplyDelivery({ entries: [{ path: CONFIG_FILE, bytes: "{}\n" }] }, { baseConfig, root, packRoot });
+    return;
+  }
+  const bytes = fs.readFileSync(configFile, "utf8");
+  validatePreapplyDelivery({ entries: [{ path: CONFIG_FILE, bytes }] }, { baseConfig: baseConfig ?? {}, root, packRoot });
 }
 
 export function applyPreapply(worktree, issue, manifest, base) {

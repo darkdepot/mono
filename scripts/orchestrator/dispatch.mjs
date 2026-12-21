@@ -10,7 +10,7 @@ import { extractSnapshot, section, extractSizeForecast } from "./snapshot.mjs";
 import { TSHIRT_SIZES } from "../change-size.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
 import { copyChainSnapshot } from './chain-snapshot.mjs';
-import { preapplyManifest, preapplyMandate, applyPreapply } from "./preapply.mjs";
+import { preapplyManifest, preapplyMandate, applyPreapply, validatePreapplyDelivery } from "./preapply.mjs";
 import { githubRepo } from '../pr-publications.mjs';
 import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
@@ -57,6 +57,13 @@ export function screenCheckPinned(baseConfig, designSnapshot) {
   if (screenHostConflict(baseConfig)) throw new Error(SCREEN_HOST_CONFLICT);
   if (!designSnapshot || baseConfig?.qa?.screenCheck === false || baseConfig?.orchestration?.delivery?.hostVerification === true) return false;
   return qaRecipeSource(baseConfig ?? {}) !== null;
+}
+export function dispatchDeliveryPins(baseConfig, packRoot) {
+  const delivery = deliveryConfig(baseConfig, packRoot);
+  return {
+    ...(delivery.hostVerification ? { hostVerification: true } : {}),
+    ...(delivery.ciVerification ? { ciVerification: { ...delivery.ciVerification } } : {}),
+  };
 }
 export async function dispatch(args) {
   if (!path.isAbsolute(args.root ?? "")) throw new Error("absolute --root required");
@@ -160,6 +167,8 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const base = git(repo, "rev-parse", "origin/main");
   const baseConfig = baseModelConfig(repo, base);
   screenCheckPinned(baseConfig, null); // Refuse both switches on BASE before any worktree or snapshot work.
+  const deliveryPins = dispatchDeliveryPins(baseConfig, packRoot);
+  if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
   const landing = validateLanding(baseConfig);
   const baseChoices = readBaseConfig(repo, base, CHOICES_FILE, null);
   const { transport, role } = selectWorkerAttempt(overlayChoices(baseConfig, baseChoices), args.role,
@@ -207,8 +216,8 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
     ...(sizeForecast ? { sizeForecast } : {}),
     tools,
     ...(args["live-run"] === true ? { liveRun: true } : {}),
-    // From BASE, immutable for the attempt: the collection runs the full verification on the host.
-    ...(deliveryConfig(baseConfig).hostVerification ? { hostVerification: true } : {}) };
+    // From BASE, immutable for the attempt: hostVerification and ciVerification pins.
+    ...deliveryPins };
   atomicJson(gateFile, gate); atomicJson(movesFile, moves);
   const snapshot = path.join(output, "snapshot"), preparedSnapshot = fs.mkdtempSync(path.join(output, "snapshot-"));
   let designSnapshot, chainSnapshot;
@@ -243,6 +252,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
     settleRetiredHostRunsSync(args.root);
     if (hostRunsInProgress(args.root).length)
       throw new Error("идёт проверка на машине другой попытки, запусти позже");
+    if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
     atomicJson(pinsFile, pins);
     return sha256File(pinsFile);
   });
@@ -300,6 +310,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
     launchMerge = mergeBaseOnLaunch({ worktree, branch, base, issue, attempt });
     if (launchMerge.commit) appendDispatch(`\n## Влитый main\n\nЗапуск влил базу ${base} коммитом слияния ${launchMerge.commit}.\n`);
     originalHead = git(worktree, "rev-parse", "HEAD");
+    if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
     preapplied = manifest ? applyPreapply(worktree, issue, manifest, base) : null;
     preapplyLine = preapplied ? `PREAPPLY ${issue} ${preapplied.fromBase ? "base " : ""}${preapplied.commit} per mandate ${mandate}` : null;
     if (preapplied && (!fs.existsSync(ledgerFile) || !fs.readFileSync(ledgerFile, "utf8").split("\n").some(line => line.endsWith(` ${preapplyLine}`)))) {
