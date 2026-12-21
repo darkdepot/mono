@@ -362,6 +362,7 @@ export function checkDocs(root = DEFAULT_ROOT) {
       continue;
     }
     for (const key of ["title", "order", "summary"]) if (!meta[key] || Array.isArray(meta[key])) errors.push(`${page}: frontmatter needs ${key}`);
+    if (Object.hasOwn(meta, "tagline") && (!meta.tagline || Array.isArray(meta.tagline))) errors.push(`${page}: frontmatter needs tagline`);
     if (page !== "docs/README.md" && !SECTIONS.includes(meta.section)) errors.push(`${page}: section must be one of ${SECTIONS.join(", ")}`);
     if (meta.order && !Array.isArray(meta.order)) {
       if (!/^\d+$/.test(meta.order)) errors.push(`${page}: order must be a whole number`);

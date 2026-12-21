@@ -1,8 +1,9 @@
 ---
-title: Дискавери
+title: Discovery
 section: Этапы
 order: 5
 summary: Вы сравниваете варианты на одном примере и решаете, что именно должен получить пользователь.
+tagline: Выбираем решение
 sources:
   - skills/discovery/SKILL.md
   - references/lifecycle.md

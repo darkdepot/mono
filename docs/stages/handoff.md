@@ -1,8 +1,9 @@
 ---
-title: Задачи
+title: Handoff
 section: Этапы
 order: 8
 summary: Тимлид сверяет решения и готовит в Linear задачи, каждую из которых один исполнитель сможет закончить в одном PR.
+tagline: Делим проект на задачи
 sources:
   - skills/handoff/SKILL.md
   - references/lifecycle.md

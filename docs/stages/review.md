@@ -1,8 +1,9 @@
 ---
-title: Ревью
+title: Review
 section: Этапы
 order: 10
 summary: После разработки код проходит независимое ревью, а исполнитель устраняет замечания и доводит PR до готовности.
+tagline: Проверяем код и ждём итогов CI
 sources:
   - skills/preflight/SKILL.md
   - skills/ship/SKILL.md

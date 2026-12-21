@@ -54,12 +54,13 @@ async function convert(pages) {
   return Object.fromEntries(result.pages.map((entry) => [entry.page, entry]));
 }
 
-const page = ({ title = "Страница", section = "Начало", order = 6, summary = "Одно предложение.", body = "" }) => [
+const page = ({ title = "Страница", section = "Начало", order = 6, summary = "Одно предложение.", tagline, body = "" }) => [
   "---",
   `title: ${title}`,
   ...(section ? [`section: ${section}`] : []),
   `order: ${order}`,
   `summary: ${summary}`,
+  ...(tagline ? [`tagline: ${tagline}`] : []),
   "sources:",
   "  - README.md",
   "---",
@@ -173,6 +174,7 @@ test("all twenty wiki pages are carried without errors", async () => {
       section: file === "docs/README.md" ? "" : meta.section,
       order: Number(meta.order),
       summary: plain(meta.summary),
+      tagline: meta.tagline === undefined ? "" : plain(meta.tagline),
     }, file);
     assert.doesNotMatch(JSON.stringify(result), /count:|<!--/, file);
 
@@ -554,7 +556,7 @@ test("count marks are cut out of the summary, the title and the text, and stay i
     title: "Скиллы: <!-- count:skills -->2<!-- /count -->",
     summary: "В паке <!-- count:skills -->2<!-- /count --> скилла и <!-- count:stages -->11<!-- /count --> этапов.",
   });
-  assert.deepEqual(result.fields, { title: "Скиллы: 2", slug: "sample", section: "Начало", order: 6, summary: "В паке 2 скилла и 11 этапов." });
+  assert.deepEqual(result.fields, { title: "Скиллы: 2", slug: "sample", section: "Начало", order: 6, summary: "В паке 2 скилла и 11 этапов.", tagline: "" });
   assert.equal(result.html, "<h2>В паке 2 скилла</h2><p>Их <strong>2</strong>, а в коде <code>&lt;!-- count:skills --&gt;2&lt;!-- /count --&gt;</code>.</p>");
   assert.equal(result.counts.firstParagraph, "Их 2, а в коде <!-- count:skills -->2<!-- /count -->.");
   assert.match(await refused("Текст.", { summary: "В паке <!-- count:skills -->два<!-- /count --> скилла." }), /^docs\/sample\.md:5: summary holds a count mark that is not/);
@@ -654,15 +656,20 @@ test("frontmatter is read strictly and the fields follow the collection", async 
   const text = (lines) => ["---", ...lines, "---", "", "Текст.", ""].join("\n");
   const head = ["title: Страница", "section: Начало", "order: 6", "summary: Одно предложение.", "sources:", "  - README.md"];
   const run = async (lines, file = "docs/sample.md") => (await convert({ [file]: text(lines) }))[file];
-  assert.deepEqual((await run(head)).fields, { title: "Страница", slug: "sample", section: "Начало", order: 6, summary: "Одно предложение." });
+  assert.deepEqual((await run(head)).fields, { title: "Страница", slug: "sample", section: "Начало", order: 6, summary: "Одно предложение.", tagline: "" });
+  // The tagline is optional: a short line for the cards of the start page.
+  assert.equal((await run([...head.slice(0, 4), "tagline: Уточняем цель", ...head.slice(4)])).fields.tagline, "Уточняем цель");
   // The start page has no section and keeps its file name as the record address.
-  assert.deepEqual((await run(head.filter((line) => !line.startsWith("section")), "docs/README.md")).fields, { title: "Страница", slug: "README", section: "", order: 6, summary: "Одно предложение." });
+  assert.deepEqual((await run(head.filter((line) => !line.startsWith("section")), "docs/README.md")).fields, { title: "Страница", slug: "README", section: "", order: 6, summary: "Одно предложение.", tagline: "" });
   const without = (key) => head.filter((line) => !line.startsWith(key));
   const cases = [
     [without("title"), /docs\/sample\.md:1: frontmatter needs title/],
     [without("section"), /frontmatter needs section/],
     [without("order"), /frontmatter needs order/],
     [without("summary"), /frontmatter needs summary/],
+    [[...head.slice(0, 4), "tagline: Коротко *важно*", ...head.slice(4)], /docs\/sample\.md:6: tagline is plain text/],
+    [[...head.slice(0, 4), "tagline:", ...head.slice(4)], /frontmatter needs tagline/],
+    [[...head.slice(0, 4), "tagline: Раз", "tagline: Два", ...head.slice(4)], /frontmatter repeats tagline/],
     [without("  - "), /at least one entry in sources/],
     [head.map((line) => line.replace("order: 6", "order: шесть")), /order must be a whole number/],
     [head.map((line) => line.replace("title: Страница", "title: \"Страница\"")), /docs\/sample\.md:2: quoted value/],
@@ -821,7 +828,8 @@ test("an error names the line it is on: a later line of a paragraph, a later lis
 // addresses and section values are saved, how unpublished changes are counted.
 const RECORDED = JSON.parse(read("scripts/fixtures/wiki-sync/framer-readback.json"));
 const CODE_BLOCK = RECORDED.codeBlockComponent;
-const VARIABLES = RECORDED.collection.variables;
+// The Tagline field came after the recording; it is a plain text field like Summary.
+const VARIABLES = [...RECORDED.collection.variables, { type: "string", name: "Tagline", initialValue: "", id: "TgLn0Wiki" }];
 const VAR = Object.fromEntries(VARIABLES.map((variable) => [variable.name, variable]));
 const control = (name) => `$control__${VAR[name].id}`;
 const SECTION_ID = Object.fromEntries(VAR.Section.cases.map((entry) => [entry.name, entry.id]));
@@ -1146,10 +1154,10 @@ function world({ pages = {}, branch = "main", text = functionText, collection = 
     return { api, fetch };
   };
   // Seeds a record the way the documented calls would, outside any run and its log.
-  w.add = ({ slug, title = "Запись", section, order = 1, summary = "Описание.", html = "<p>Текст.</p>", codeBlocks = [], draft = false, publishedBefore = true }) => {
+  w.add = ({ slug, title = "Запись", section, order = 1, summary = "Описание.", tagline = "", html = "<p>Текст.</p>", codeBlocks = [], draft = false, publishedBefore = true }) => {
     const quiet = tree("seed");
     const made = quiet.insert("CollectionItemNode", "seed", {
-      parent: col().id, [control("Title")]: title, [control("Slug")]: slug, [control("Order")]: order, [control("Summary")]: summary, [control("Body")]: html,
+      parent: col().id, [control("Title")]: title, [control("Slug")]: slug, [control("Order")]: order, [control("Summary")]: summary, [control("Tagline")]: tagline, [control("Body")]: html,
       ...(section ? { [control("Section")]: SECTION_ID[section] ?? section } : {}), ...(draft ? { draft: true } : {}),
     });
     for (const blockOf of codeBlocks) quiet.insert("TextComponentInstance", "seed", { parent: `${made.id}/${VAR.Body.id}`, index: blockOf.index, component: CODE_BLOCK, $control__code: blockOf.code, $control__language: blockOf.language });
@@ -1164,7 +1172,7 @@ function world({ pages = {}, branch = "main", text = functionText, collection = 
   // A record without its ids: what a visitor would get from it.
   w.record = (id) => {
     const view = w.view(id);
-    return view && { id, slug: view[control("Slug")], title: view[control("Title")], section: view[control("Section")] ?? null, order: view[control("Order")], summary: view[control("Summary")], draft: view.draft === true, body: strip(view[control("Body")]) };
+    return view && { id, slug: view[control("Slug")], title: view[control("Title")], section: view[control("Section")] ?? null, order: view[control("Order")], summary: view[control("Summary")], tagline: view[control("Tagline")] ?? "", draft: view.draft === true, body: strip(view[control("Body")]) };
   };
   w.records = () => [...w.items.keys()].map(w.record);
   w.real = () => w.records().filter((record) => !WORK.test(record.slug));
@@ -1217,7 +1225,7 @@ const outcome = (report) => ({ created: report.created, updated: report.updated,
 const SITE = {
   "docs/README.md": page({ title: "Mono", section: "", order: 0, summary: "Стартовая.", body: "Начало вики. Дальше [этапы](workflow.md)." }),
   "docs/workflow.md": page({ title: "Этапы", section: "Этапы", order: 1, body: "## Подготовка\n\nТекст с **жирным** и `кодом`.\n\n- первый пункт\n- второй пункт\n\n```sh\nnode scripts/verify.mjs\n```\n\nПосле кода." }),
-  "docs/stages/alpha.md": page({ title: "Альфа", section: "Устройство", order: 2, body: "## Раздел\n\nАбзац альфы со [ссылкой](../workflow.md).\n\n| Этап | Кто |\n| --- | --- |\n| Идея | владелец |\n\n### Подраздел\n\n1. шаг один\n2. шаг два" }),
+  "docs/stages/alpha.md": page({ title: "Альфа", section: "Устройство", order: 2, tagline: "Коротко об альфе", body: "## Раздел\n\nАбзац альфы со [ссылкой](../workflow.md).\n\n| Этап | Кто |\n| --- | --- |\n| Идея | владелец |\n\n### Подраздел\n\n1. шаг один\n2. шаг два" }),
   "docs/reference/beta.md": page({ title: "Бета", section: "Справка", order: 3, body: "Абзац беты.\n\n```bash\necho one\n\n  echo two\n```" }),
 };
 const edit = (pages, file, from, to) => {
@@ -1405,6 +1413,9 @@ test("an edit that changes only the formatting is seen and written", async () =>
     ["a table cell became empty", "docs/stages/alpha.md", "| Идея | владелец |", "| Идея | |"],
     ["a code block moved", "docs/workflow.md", "```sh\nnode scripts/verify.mjs\n```\n\nПосле кода.", "После кода.\n\n```sh\nnode scripts/verify.mjs\n```"],
     ["a paragraph grew by a line", "docs/workflow.md", "`кодом`.\n\n", "`кодом`.\nЕщё строка.\n\n"],
+    ["a tagline changed", "docs/stages/alpha.md", "tagline: Коротко об альфе", "tagline: Альфа одной строкой"],
+    ["a tagline was added", "docs/reference/beta.md", "summary: Одно предложение.\n", "summary: Одно предложение.\ntagline: Бета коротко\n"],
+    ["a tagline was removed", "docs/stages/alpha.md", "tagline: Альфа одной строкой\n", ""],
     ["the order changed", "docs/reference/beta.md", "order: 3", "order: 9"],
     ["the section changed", "docs/reference/beta.md", "section: Справка", "section: Этапы"],
     ["the title changed", "docs/reference/beta.md", "title: Бета", "title: Бета два"],
@@ -1974,6 +1985,8 @@ test("a site the run cannot work with stops it before any write", async () => {
     ["no collection", (w) => { w.collections[0].name = "Wiki Trial"; }, /0 collections named Wiki/],
     ["two collections", (w) => { w.collections.push({ ...structuredClone(w.collections[0]), id: "colWiki02" }); }, /2 collections named Wiki/],
     ["no Summary field", (w) => { w.collections[0].variables = w.collections[0].variables.filter((variable) => variable.name !== "Summary"); }, /lacks the fields: summary/],
+    ["no Tagline field", (w) => { w.collections[0].variables = w.collections[0].variables.filter((variable) => variable.name !== "Tagline"); }, /lacks the fields: tagline/],
+    ["Tagline is not a text field", (w) => { w.collections[0].variables.find((variable) => variable.name === "Tagline").type = "number"; }, /lacks the fields: tagline/],
     ["Section is a text field", (w) => { w.collections[0].variables.find((variable) => variable.name === "Section").type = "string"; }, /lacks the fields: section/],
     ["the text field holds Markdown", (w) => { w.collections[0].variables.find((variable) => variable.name === "Body").contentType = "markdown"; }, /lacks the fields: body/],
     ["publishing is blocked", (w) => { w.publishing.status = "blocked"; }, /publishing is blocked/],
@@ -2753,8 +2766,8 @@ test("a section put on the start record by hand is cleared by the replacement", 
   await assertMatchesFiles(w, SITE);
 });
 
-test("a rehearsal whose section, order or summary reads back differently stops the page", async () => {
-  for (const [name, value, at] of [["Summary", "Другое описание.", "summary"], ["Order", 77, "order"], ["Section", SECTION_ID["Справка"], "section"]]) {
+test("a rehearsal whose section, order, summary or tagline reads back differently stops the page", async () => {
+  for (const [name, value, at] of [["Summary", "Другое описание.", "summary"], ["Tagline", "Другая подпись.", "tagline"], ["Order", 77, "order"], ["Section", SECTION_ID["Справка"], "section"]]) {
     const w = await synced();
     w.files = { ...w.files, ...NEW_ALPHA() };
     const before = w.bySlug("alpha");
