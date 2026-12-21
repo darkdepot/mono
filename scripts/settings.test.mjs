@@ -181,7 +181,7 @@ test('MONO-602 preserves Claude family for exact Claude model names on Second Vo
     model('second-voice', 'claude'),
     defaults.models.legacyNames['second-voice-alt'].claude[0],
     'sonnet',
-    'claude-sonnet-4-6',
+    'claude-fixture-custom',
   ];
   for (const name of claudeNames) {
     const route = voice({ model: name }, 'codex');
