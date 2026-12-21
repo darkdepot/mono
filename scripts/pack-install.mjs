@@ -702,6 +702,32 @@ async function installMultiPlace(input, overrides = {}) {
       }
     } catch { /* best effort */ }
   };
+  const setOpStepDeadline = (step, limitSeconds) => {
+    if (!activeOp || !activeOpRoot || activeOp.open === false) return;
+    try {
+      const sample = readMonotonicClock({ readClock: options.readClock });
+      activeOp = updateOperation(activeOpRoot, activeOp.id, op => {
+        op.stepDeadline = sample.ok
+          ? { step, startedClock: sample.reading, limitSeconds }
+          : { step, startedClock: null, limitSeconds };
+      });
+    } catch { /* best effort */ }
+  };
+  const inspectDeadlineSeconds = place => (place.kind === 'codex' ? 300 : 120);
+  const readPlaceEntries = place => {
+    setOpStepDeadline('inspect-entries:' + place.place, inspectDeadlineSeconds(place));
+    if (typeof options.onBeforeInspect === 'function') {
+      options.onBeforeInspect({ phase: 'entries', place, activeOp });
+    }
+    return installedEntries(place, options.env, options.wave);
+  };
+  const inspectPlace = (place, desired, pins = true) => {
+    setOpStepDeadline('inspect:' + place.place, inspectDeadlineSeconds(place));
+    if (typeof options.onBeforeInspect === 'function') {
+      options.onBeforeInspect({ phase: 'inspect', place, activeOp });
+    }
+    return inspect(place, desired, options, pins);
+  };
   const releases = new Map();
   const target = tag => {
     if (!releases.has(tag)) {
@@ -823,33 +849,6 @@ async function installMultiPlace(input, overrides = {}) {
       }
       result.operationId = activeOp.id;
     }
-
-    const setOpStepDeadline = (step, limitSeconds) => {
-      if (!activeOp || activeOp.open === false) return;
-      try {
-        const sample = readMonotonicClock({ readClock: options.readClock });
-        activeOp = updateOperation(wb.root, activeOp.id, op => {
-          op.stepDeadline = sample.ok
-            ? { step, startedClock: sample.reading, limitSeconds }
-            : { step, startedClock: null, limitSeconds };
-        });
-      } catch { /* best effort */ }
-    };
-    const inspectDeadlineSeconds = place => (place.kind === 'codex' ? 300 : 120);
-    const readPlaceEntries = place => {
-      setOpStepDeadline('inspect-entries:' + place.place, inspectDeadlineSeconds(place));
-      if (typeof options.onBeforeInspect === 'function') {
-        options.onBeforeInspect({ phase: 'entries', place, activeOp });
-      }
-      return installedEntries(place, options.env, options.wave);
-    };
-    const inspectPlace = (place, desired, pins = true) => {
-      setOpStepDeadline('inspect:' + place.place, inspectDeadlineSeconds(place));
-      if (typeof options.onBeforeInspect === 'function') {
-        options.onBeforeInspect({ phase: 'inspect', place, activeOp });
-      }
-      return inspect(place, desired, options, pins);
-    };
 
     let u5PendingTargets = null;
     let lastSubagentStats = {};
