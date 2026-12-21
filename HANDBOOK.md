@@ -2041,7 +2041,10 @@ from `scripts/settings-defaults.json` (`reviewBots`), none are listed in
 pre-merge rollback target and action intentions with read-backs, and uses raw PR
 publications after the latest Ship marker on the same head; a `Бот:` certificate
 waives bot waits. Managed attempts still check late PR remarks. QA beforeMerge and
-landing tip remain merge gates. After merging it waits up to 4 minutes outside
+landing tip remain merge gates; an open unvalidated run on a red main tip yields
+to the corrective Issue authorized by `landing-guard.mjs corrective` for that red
+SHA and closes via the green corrective merge commit (`correctedBy`) instead of
+hanging on its own red commit. After merging it waits up to 4 minutes outside
 the lock for the main check on the merge commit; `waiting-validation` means repeat
 the same call. The ledger gets a DEPLOY line only when run state changes. It never uses auto-merge. Manual pack PRs without
 registry attempts skip landing-drain record. CLI calls are bounded at 120 seconds.
@@ -2403,7 +2406,9 @@ See [assembly and recovery](references/landing.md#changelog-assembly) for the
 command, preview and retry behavior. Mono also enables `landing.validation` with
 `check: "validate"` and `timeoutSec: 1800`: merge and check the exact merge commit.
 Ordinary merges and installation wait
-for a green main tip; a repair uses the named corrective exception. See
+for a green main tip; a repair uses the named corrective exception, which also
+unblocks an open unvalidated run on that red tip so it closes once the corrective
+merge turns green. See
 [merge validation](references/landing.md#merge-validation) for commands, result
 codes and first-rollout qualification. Mono selects `landing.install: "wave-drain"`:
 Deploy records each registered task's merge in `pending-install.json`. The task

@@ -3170,3 +3170,425 @@ test('MONO-977: deploy merge and outcome carry Размер: sizeLine from host 
   const outGenerated = await g.call('outcome');
   assert.equal(outGenerated.sizeLine, 'Размер: прогноза нет, факт 1 строк (тесты 0%), XS');
 });
+
+const certPr = (head, issue, pr) => `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/test/product/pull/${pr}`;
+const landingGuardScript = path.resolve('scripts/orchestrator/landing-guard.mjs');
+function authorizeCorrective(root, issue, redSha, reason = 'repair red main') {
+  const res = spawnSync(process.execPath, [landingGuardScript, 'corrective', '--issue', issue, '--red-sha', redSha, '--reason', reason, '--root', root], { encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+}
+
+test('MONO-777: corrective merge passes open red run, closes predecessor after green main, and unblocks next ordinary merge', async t => {
+  const CH = '1'.repeat(40), CM = '2'.repeat(40);
+  const f = fixture(t, [{ kind: 'pack' }]);
+  const cfg = JSON.parse(fs.readFileSync(f.config));
+  cfg.landing = { validation: { check: 'validate', timeoutSec: 1800 } };
+  fs.writeFileSync(f.config, JSON.stringify(cfg));
+  f.mutate(s => {
+    s.main = OLD;
+    s.advanceMainOnMerge = true;
+    s.landingBySha = { [OLD]: 'green', [M]: 'red', [FM]: 'pending', [CM]: 'green' };
+    s.comparisons[`${M}...${FM}`] = { status: 'ahead', files: [] };
+    s.prs = {
+      1: { head: H, merge: M, merged: false },
+      2: { head: F, merge: FM, merged: false },
+      3: { head: CH, merge: CM, merged: false },
+    };
+  });
+  const reqA = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
+  const reqB = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
+  const reqC = { issue: 'MONO-425', head: CH, certificate: certPr(CH, 'MONO-425', 3) };
+  const setActive = (prNum, head, merge) => f.mutate(s => {
+    s.head = head; s.merge = merge; s.merged = s.prs[prNum].merged;
+    s.checks[0].checkSuite.commit.oid = head;
+    s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock - 1000).toISOString() }];
+  });
+
+  // 1. Task A merges to M; main check on M fails -> run A stays open in waiting-validation.
+  setActive(1, H, M);
+  const mergedA = await f.call('merge', reqA);
+  assert.equal(mergedA.state, 'waiting-validation');
+  assert.equal(f.read().main, M);
+  assert.equal((await f.call('outcome', reqA)).state, 'waiting-validation');
+
+  // 2. Ordinary Task C without corrective authorization is refused; nothing merges.
+  setActive(3, CH, CM);
+  await assert.rejects(f.call('merge', reqC), /landing tip is red; corrective authorization required/);
+  assert.equal(f.read().prs[3].merged, false);
+
+  // 3. Record corrective authorization for Task B on red SHA M via landing-guard.mjs.
+  authorizeCorrective(f.root, 'MONO-424', M, 'fix red main from MONO-423');
+  // Task C (not the authorized issue) is still refused.
+  await assert.rejects(f.call('merge', reqC), /landing tip is red; corrective authorization required/);
+  assert.equal(f.read().prs[3].merged, false);
+
+  // 4. Task B merges to FM; while FM is pending, run A still cannot close.
+  setActive(2, F, FM);
+  f.mutate(s => { s.checkDelay = 120_000; });
+  const mergedB1 = await f.call('merge', reqB);
+  f.mutate(s => { s.checkDelay = 0; });
+  assert.equal(mergedB1.state, 'waiting-validation');
+  assert.equal(f.read().prs[2].merged, true);
+  assert.equal(f.read().main, FM);
+  assert.equal((await f.call('outcome', reqA)).state, 'waiting-validation');
+
+  // 5. FM turns green while M stays red forever; repeating B merge succeeds and B closes.
+  f.mutate(s => { s.landingBySha[FM] = 'green'; });
+  const mergedB2 = await f.call('merge', reqB);
+  assert.equal(mergedB2.state, 'merged');
+  const outB = await f.call('outcome', reqB);
+  assert.equal(outB.state, 'closed');
+  assert.equal(outB.outcome, 'влито, ждёт выпуска');
+
+  // 6. Ordinary Task C still waits until run A closes.
+  setActive(3, CH, CM);
+  await assert.rejects(f.call('merge', reqC), /another deploy run is open/);
+
+  // 7. Task A resumes merge (fast, no 8-min wait on red M) and closes via corrective B.
+  setActive(1, H, M);
+  const clockBeforeA = f.read().clock;
+  const mergedA2 = await f.call('merge', reqA);
+  assert.equal(mergedA2.state, 'merged');
+  assert.deepEqual(mergedA2.correctedBy, { issue: 'MONO-424', head: F, pr: 2, merge: FM });
+  assert.equal(f.read().clock, clockBeforeA);
+  const outA = await f.call('outcome', reqA);
+  assert.equal(outA.state, 'closed');
+  assert.equal(outA.outcome, 'влито, ждёт выпуска');
+  assert.deepEqual(outA.correctedBy, { issue: 'MONO-424', head: F, pr: 2, merge: FM });
+
+  // 8. Ordinary Task C now merges and closes normally.
+  setActive(3, CH, CM);
+  const mergedC = await f.call('merge', reqC);
+  assert.equal(mergedC.state, 'merged');
+  assert.equal((await f.call('outcome', reqC)).state, 'closed');
+});
+
+test('MONO-777: local target uses green corrective commit without downgrading and guards concurrent target runs', async t => {
+  const f = fixture(t, [{ kind: 'local', command: 'node local.mjs', check: 'node health.mjs' }]);
+  const cfg = JSON.parse(fs.readFileSync(f.config));
+  cfg.landing = { validation: { check: 'validate', timeoutSec: 1800 } };
+  fs.writeFileSync(f.config, JSON.stringify(cfg));
+  f.mutate(s => {
+    s.main = OLD;
+    s.advanceMainOnMerge = true;
+    s.landingBySha = { [OLD]: 'green', [M]: 'red', [FM]: 'green' };
+    s.comparisons[`${M}...${FM}`] = { status: 'ahead', files: [] };
+    s.prs = {
+      1: { head: H, merge: M, merged: false },
+      2: { head: F, merge: FM, merged: false },
+    };
+  });
+  const reqA = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
+  const reqB = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
+  const setActive = (prNum, head, merge) => f.mutate(s => {
+    s.head = head; s.merge = merge; s.merged = s.prs[prNum].merged;
+    s.checks[0].checkSuite.commit.oid = head;
+    s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock - 1000).toISOString() }];
+  });
+
+  setActive(1, H, M);
+  assert.equal((await f.call('merge', reqA)).state, 'waiting-validation');
+  authorizeCorrective(f.root, 'MONO-424', M);
+
+  setActive(2, F, FM);
+  assert.equal((await f.call('merge', reqB)).state, 'merged');
+
+  // While corrective run B is still open on the same local target, run A cannot install concurrently.
+  await assert.rejects(f.call('local', reqA), /another deploy run is open/);
+
+  // B installs FM and closes.
+  assert.equal((await f.call('local', reqB)).state, 'proven');
+  await f.call('check', { ...reqB, kind: 'scenario', result: 'green', id: FM, surface: 'local', attempt: 1, url: '' });
+  assert.equal((await f.call('outcome', reqB)).outcome, 'выкатили и проверили');
+
+  // A now installs/proves green FM (never broken M) and closes with correctedBy.
+  assert.equal((await f.call('local', reqA)).state, 'proven');
+  assert.equal(f.read().local.processCommit, FM);
+  assert.equal(f.read().calls.some(c => c[0] === 'local' && c[1] === 'install' && c[2] === M), false);
+  await f.call('check', { ...reqA, kind: 'scenario', result: 'green', id: FM, surface: 'local', attempt: 1, url: '' });
+  const outA = await f.call('outcome', reqA);
+  assert.equal(outA.state, 'closed');
+  assert.equal(outA.outcome, 'выкатили и проверили');
+  assert.deepEqual(outA.correctedBy, { issue: 'MONO-424', head: F, pr: 2, merge: FM });
+});
+
+test('MONO-777: corrective merge refuses green/pending tip, validated open run, diverged history; handles A->B->C chain and mergeLost recovery', async t => {
+  const CH = '1'.repeat(40), CM = '2'.repeat(40);
+  // 1. Green or pending rerun on M refuses corrective merge while run A is open.
+  for (const status of ['green', 'pending']) {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    const cfg = JSON.parse(fs.readFileSync(f.config));
+    cfg.landing = { validation: { check: 'validate', timeoutSec: 1800 } };
+    fs.writeFileSync(f.config, JSON.stringify(cfg));
+    f.mutate(s => {
+      s.main = OLD; s.advanceMainOnMerge = true;
+      s.landingBySha = { [OLD]: 'green', [M]: 'red', [FM]: 'green' };
+      s.prs = { 1: { head: H, merge: M, merged: false }, 2: { head: F, merge: FM, merged: false } };
+    });
+    const reqA = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
+    const reqB = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
+    await f.call('merge', reqA);
+    authorizeCorrective(f.root, 'MONO-424', M);
+    f.mutate(s => {
+      s.landingBySha[M] = status; s.head = F; s.merge = FM; s.merged = false;
+      s.checks[0].checkSuite.commit.oid = F;
+      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock - 1000).toISOString() }];
+    });
+    await assert.rejects(f.call('merge', reqB), /another deploy run is open/);
+    assert.equal(f.read().prs[2].merged, false);
+  }
+
+  // 1b. An open run that already passed landing validation cannot be preempted even if main later turns red.
+  {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    const cfg = JSON.parse(fs.readFileSync(f.config));
+    cfg.landing = { validation: { check: 'validate', timeoutSec: 1800 } };
+    fs.writeFileSync(f.config, JSON.stringify(cfg));
+    f.mutate(s => {
+      s.main = OLD; s.advanceMainOnMerge = true;
+      s.landingBySha = { [OLD]: 'green', [M]: 'green', [FM]: 'green' };
+      s.prs = { 1: { head: H, merge: M, merged: false }, 2: { head: F, merge: FM, merged: false } };
+    });
+    const reqA = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
+    const reqB = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
+    assert.equal((await f.call('merge', reqA)).state, 'merged');
+    // Simulate a later failure on M and a corrective record: run A already recorded green landing on M.
+    f.mutate(s => { s.landingBySha[M] = 'red'; });
+    authorizeCorrective(f.root, 'MONO-424', M);
+    f.mutate(s => {
+      s.head = F; s.merge = FM; s.merged = false;
+      s.checks[0].checkSuite.commit.oid = F;
+      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock - 1000).toISOString() }];
+    });
+    await assert.rejects(f.call('merge', reqB), /another deploy run is open/);
+    assert.equal(f.read().prs[2].merged, false);
+  }
+
+  // 2. Two-step chain A (red M) -> B (red FM, mergeLost recovery) -> C (green CM); diverged history blocks closure.
+  const f = fixture(t, [{ kind: 'pack' }]);
+  const cfg = JSON.parse(fs.readFileSync(f.config));
+  cfg.landing = { validation: { check: 'validate', timeoutSec: 1800 } };
+  fs.writeFileSync(f.config, JSON.stringify(cfg));
+  f.mutate(s => {
+    s.main = OLD; s.advanceMainOnMerge = true;
+    s.landingBySha = { [OLD]: 'green', [M]: 'red', [FM]: 'red', [CM]: 'green' };
+    s.comparisons[`${M}...${FM}`] = { status: 'ahead', files: [] };
+    s.comparisons[`${FM}...${CM}`] = { status: 'ahead', files: [] };
+    s.prs = {
+      1: { head: H, merge: M, merged: false },
+      2: { head: F, merge: FM, merged: false },
+      3: { head: CH, merge: CM, merged: false },
+    };
+  });
+  const reqA = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
+  const reqB = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
+  const reqC = { issue: 'MONO-425', head: CH, certificate: certPr(CH, 'MONO-425', 3) };
+  const setActive = (prNum, head, merge) => f.mutate(s => {
+    s.head = head; s.merge = merge; s.merged = s.prs[prNum].merged;
+    s.checks[0].checkSuite.commit.oid = head;
+    s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock - 1000).toISOString() }];
+  });
+
+  setActive(1, H, M);
+  assert.equal((await f.call('merge', reqA)).state, 'waiting-validation');
+  authorizeCorrective(f.root, 'MONO-424', M);
+
+  // B hits mergeLost (connection reset after GitHub merged), then retries merge cleanly.
+  setActive(2, F, FM);
+  f.mutate(s => { s.mergeLost = true; });
+  await assert.rejects(f.call('merge', reqB), /connection reset/);
+  assert.equal(f.read().prs[2].merged, true);
+  assert.equal((await f.call('merge', reqB)).state, 'waiting-validation');
+  // While FM is still red, A cannot close.
+  assert.equal((await f.call('outcome', reqA)).state, 'waiting-validation');
+
+  // Authorize C for red FM; C merges CM (green).
+  authorizeCorrective(f.root, 'MONO-425', FM);
+  setActive(3, CH, CM);
+  assert.equal((await f.call('merge', reqC)).state, 'merged');
+  assert.equal((await f.call('outcome', reqC)).state, 'closed');
+
+  // If history diverged (M not ancestor of FM), A stays waiting-validation.
+  f.mutate(s => { s.comparisons[`${M}...${FM}`] = { status: 'diverged', files: [] }; });
+  assert.equal((await f.call('outcome', reqA)).state, 'waiting-validation');
+  f.mutate(s => { s.comparisons[`${M}...${FM}`] = { status: 'ahead', files: [] }; });
+
+  // Both B and A now close via green CM.
+  const outB = await f.call('outcome', reqB);
+  assert.equal(outB.state, 'closed');
+  assert.deepEqual(outB.correctedBy, { issue: 'MONO-425', head: CH, pr: 3, merge: CM });
+  const outA = await f.call('outcome', reqA);
+  assert.equal(outA.state, 'closed');
+  assert.deepEqual(outA.correctedBy, { issue: 'MONO-425', head: CH, pr: 3, merge: CM });
+});
+
+test('MONO-777 review: rerun-green never downgrades local, A->B->C shared local closes LIFO, and rollback repair unblocks open predecessor', async t => {
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+  const CH = '1'.repeat(40), CM = '2'.repeat(40), DH = '3'.repeat(40), DM = '4'.repeat(40);
+  const setup = (prs, landingBySha, comparisons) => {
+    const f = fixture(t, [local]);
+    const cfg = JSON.parse(fs.readFileSync(f.config));
+    cfg.landing = { validation: { check: 'validate', timeoutSec: 1800 } };
+    fs.writeFileSync(f.config, JSON.stringify(cfg));
+    f.mutate(s => {
+      s.main = OLD;
+      s.advanceMainOnMerge = true;
+      s.landingBySha = landingBySha;
+      Object.assign(s.comparisons, comparisons);
+      Object.assign(s.commitConfigs, { [CM]: {}, [DM]: {} });
+      s.prs = prs;
+    });
+    const setActive = (prNum, head, merge) => f.mutate(s => {
+      s.head = head; s.merge = merge; s.merged = s.prs[prNum].merged;
+      s.checks[0].checkSuite.commit.oid = head;
+      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock - 1000).toISOString() }];
+    });
+    return { f, setActive };
+  };
+
+  // 1. A red, B fixes and installs FM, then M rerun turns green -> A still uses FM and never downgrades to M.
+  {
+    const { f, setActive } = setup(
+      { 1: { head: H, merge: M, merged: false }, 2: { head: F, merge: FM, merged: false } },
+      { [OLD]: 'green', [M]: 'red', [FM]: 'green' },
+      { [`${M}...${FM}`]: { status: 'ahead', files: [] } },
+    );
+    const reqA = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
+    const reqB = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
+    setActive(1, H, M);
+    assert.equal((await f.call('merge', reqA)).state, 'waiting-validation');
+    authorizeCorrective(f.root, 'MONO-424', M);
+    setActive(2, F, FM);
+    assert.equal((await f.call('merge', reqB)).state, 'merged');
+    assert.equal((await f.call('local', reqB)).state, 'proven');
+    await f.call('check', { ...reqB, kind: 'scenario', result: 'green', id: FM, surface: 'local', attempt: 1, url: '' });
+    assert.equal((await f.call('outcome', reqB)).outcome, 'выкатили и проверили');
+    const installsBeforeA = f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length;
+
+    // Rerun turns M green; resuming A must keep corrective FM and never downgrade the host to M.
+    f.mutate(s => { s.landingBySha[M] = 'green'; });
+    setActive(1, H, M);
+    const resA = await f.call('merge', reqA);
+    assert.equal(resA.state, 'merged');
+    assert.deepEqual(resA.correctedBy, { issue: 'MONO-424', head: F, pr: 2, merge: FM });
+    assert.equal((await f.call('local', reqA)).state, 'proven');
+    assert.equal(f.read().local.processCommit, FM);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, installsBeforeA);
+    await f.call('check', { ...reqA, kind: 'scenario', result: 'green', id: FM, surface: 'local', attempt: 1, url: '' });
+    const outA = await f.call('outcome', reqA);
+    assert.equal(outA.state, 'closed');
+    assert.equal(outA.outcome, 'выкатили и проверили');
+    assert.deepEqual(outA.correctedBy, { issue: 'MONO-424', head: F, pr: 2, merge: FM });
+  }
+
+  // 2. A and B both red, C green and closed on shared local target -> B closes over predecessor A (LIFO), then A closes.
+  {
+    const { f, setActive } = setup(
+      { 1: { head: H, merge: M, merged: false }, 2: { head: F, merge: FM, merged: false }, 3: { head: CH, merge: CM, merged: false } },
+      { [OLD]: 'green', [M]: 'red', [FM]: 'red', [CM]: 'green' },
+      { [`${M}...${FM}`]: { status: 'ahead', files: [] }, [`${FM}...${CM}`]: { status: 'ahead', files: [] }, [`${M}...${CM}`]: { status: 'ahead', files: [] } },
+    );
+    const reqA = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
+    const reqB = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
+    const reqC = { issue: 'MONO-425', head: CH, certificate: certPr(CH, 'MONO-425', 3) };
+    setActive(1, H, M);
+    assert.equal((await f.call('merge', reqA)).state, 'waiting-validation');
+    authorizeCorrective(f.root, 'MONO-424', M);
+    setActive(2, F, FM);
+    assert.equal((await f.call('merge', reqB)).state, 'waiting-validation');
+    authorizeCorrective(f.root, 'MONO-425', FM);
+    setActive(3, CH, CM);
+    assert.equal((await f.call('merge', reqC)).state, 'merged');
+    // While C is open, neither B nor A may run local.
+    await assert.rejects(f.call('local', reqB), /another deploy run is open/);
+    await assert.rejects(f.call('local', reqA), /another deploy run is open/);
+    assert.equal((await f.call('local', reqC)).state, 'proven');
+    await f.call('check', { ...reqC, kind: 'scenario', result: 'green', id: CM, surface: 'local', attempt: 1, url: '' });
+    assert.equal((await f.call('outcome', reqC)).outcome, 'выкатили и проверили');
+
+    // Once C closes, A still waits for B (strict LIFO), while B proves CM and closes without deadlock.
+    await assert.rejects(f.call('local', reqA), /another deploy run is open/);
+    assert.equal((await f.call('local', reqB)).state, 'proven');
+    assert.equal(f.read().local.processCommit, CM);
+    await f.call('check', { ...reqB, kind: 'scenario', result: 'green', id: CM, surface: 'local', attempt: 1, url: '' });
+    const outB = await f.call('outcome', reqB);
+    assert.equal(outB.state, 'closed');
+    assert.equal(outB.outcome, 'выкатили и проверили');
+    assert.deepEqual(outB.correctedBy, { issue: 'MONO-425', head: CH, pr: 3, merge: CM });
+
+    // Now A proves CM and closes cleanly.
+    assert.equal((await f.call('local', reqA)).state, 'proven');
+    assert.equal(f.read().local.processCommit, CM);
+    await f.call('check', { ...reqA, kind: 'scenario', result: 'green', id: CM, surface: 'local', attempt: 1, url: '' });
+    const outA = await f.call('outcome', reqA);
+    assert.equal(outA.state, 'closed');
+    assert.equal(outA.outcome, 'выкатили и проверили');
+    assert.deepEqual(outA.correctedBy, { issue: 'MONO-425', head: CH, pr: 3, merge: CM });
+  }
+
+  // 3. B fixes red A, fails health and rolls back -> A stays blocked on rollback, repair PR merges over open A, restores service, and A then closes on the repaired commit without downgrading.
+  {
+    const { f, setActive } = setup(
+      {
+        1: { head: H, merge: M, merged: false },
+        2: { head: F, merge: FM, merged: false },
+        3: { head: CH, merge: CM, merged: false },
+        4: { head: DH, merge: DM, merged: false },
+      },
+      { [OLD]: 'green', [M]: 'red', [FM]: 'green', [CM]: 'green', [DM]: 'green' },
+      { [`${M}...${FM}`]: { status: 'ahead', files: [] }, [`${FM}...${CM}`]: { status: 'ahead', files: [] }, [`${M}...${CM}`]: { status: 'ahead', files: [] } },
+    );
+    const reqA = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
+    const reqB = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
+    const reqR = { issue: 'MONO-425', head: CH, certificate: certPr(CH, 'MONO-425', 3) };
+    const reqD = { issue: 'MONO-426', head: DH, certificate: certPr(DH, 'MONO-426', 4) };
+
+    setActive(1, H, M);
+    assert.equal((await f.call('merge', reqA)).state, 'waiting-validation');
+    authorizeCorrective(f.root, 'MONO-424', M);
+
+    setActive(2, F, FM);
+    assert.equal((await f.call('merge', reqB)).state, 'merged');
+    f.mutate(s => { s.healthByCommit = { [FM]: 1, [OLD]: 0, [CM]: 0 }; });
+    assert.equal((await f.call('local', { ...reqB, repairIssue: 'MONO-425' })).outcome, 'откатили');
+    assert.equal(f.read().local.processCommit, OLD);
+    assert.equal((await f.call('outcome', reqB)).outcome, 'откатили');
+    assert.equal(fs.existsSync(f.rbFile()), true);
+
+    // Predecessor A cannot install while target is on rollback, and an unrelated PR D cannot merge.
+    await assert.rejects(f.call('local', reqA), /product on rollback/);
+    setActive(4, DH, DM);
+    await assert.rejects(f.call('merge', reqD), /another deploy run is open/);
+
+    // Authorized rollback repair PR R merges over open predecessor A, installs CM, archives rollback, and closes.
+    setActive(3, CH, CM);
+    assert.equal((await f.call('merge', { ...reqR, fix: 'MONO-425' })).state, 'merged');
+    await assert.rejects(f.call('local', reqA), /another deploy run is open/);
+    assert.equal((await f.call('local', reqR)).state, 'awaiting-local-scenario');
+    await f.call('check', { ...reqR, kind: 'scenario', result: 'green', id: CM, surface: 'local', attempt: 1, url: '' });
+    assert.equal((await f.call('local', reqR)).state, 'proven');
+    assert.equal(fs.existsSync(f.rbFile()), false);
+    assert.equal((await f.call('outcome', reqR)).outcome, 'выкатили и проверили');
+
+    // Now predecessor A resumes: if GitHub Compare fails (HTTP 503), local A stops without installing broken FM over CM.
+    const installsBeforeA = f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length;
+    setActive(1, H, M);
+    assert.equal((await f.call('merge', reqA)).state, 'merged');
+    f.mutate(s => { s.comparisons[`${FM}...${CM}`] = { error: 'HTTP 503: compare unavailable' }; });
+    const stoppedA = await f.call('local', reqA);
+    assert.equal(stoppedA.state, 'stopped');
+    assert.match(stoppedA.reason, /HTTP 503/);
+    assert.equal(f.read().local.processCommit, CM);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, installsBeforeA);
+    // Once Compare recovers, local A clears the stop and proves CM without downgrading to FM or M.
+    f.mutate(s => { s.comparisons[`${FM}...${CM}`] = { status: 'ahead', files: [] }; });
+    assert.equal((await f.call('local', reqA)).state, 'proven');
+    assert.equal(f.read().local.processCommit, CM);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, installsBeforeA);
+    await f.call('check', { ...reqA, kind: 'scenario', result: 'green', id: CM, surface: 'local', attempt: 1, url: '' });
+    const outA = await f.call('outcome', reqA);
+    assert.equal(outA.state, 'closed');
+    assert.equal(outA.outcome, 'выкатили и проверили');
+    assert.deepEqual(outA.correctedBy, { issue: 'MONO-424', head: F, pr: 2, merge: FM });
+  }
+});
