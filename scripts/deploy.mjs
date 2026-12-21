@@ -287,7 +287,7 @@ export async function runDeploy(command, request, clock = {}) {
   need(path.isAbsolute(request.root ?? '') && path.isAbsolute(request.config ?? '') && path.isAbsolute(request.worktree ?? ''), 'absolute root/config/worktree required');
   need(/^[\w.-]+\/[\w.-]+$/.test(request.repo ?? '') && SHA.test(request.head ?? '') && /^[A-Z][A-Z0-9]*-\d+$/.test(request.issue ?? ''), 'repo, head and issue required');
   need(request.alreadyMerged === undefined || typeof request.alreadyMerged === 'boolean', 'alreadyMerged must be boolean');
-  need(request.release === undefined || typeof request.release === 'boolean', 'release must be boolean');
+  need(request.packRelease === undefined || typeof request.packRelease === 'boolean', 'packRelease must be boolean');
   // MONO-532 (U9): the tester switch and a recipe the pack wrote come from the choices file too; the rest is the main file's.
   let config = readGateConfig(request.config);
   const started = now(); // No block: merge after the same gates, honest «не проверено».
@@ -320,7 +320,7 @@ export async function runDeploy(command, request, clock = {}) {
       need(run.pr === certBinding.pr, `run belongs to another PR (#${run.pr}, Ship certificate is PR #${certBinding.pr})`);
     }
     const isPackRelease = () => {
-      if (request.release === true || run?.release === true) return true;
+      if (request.packRelease === true || run?.release === true) return true;
       const registryFile = path.join(request.root, 'workers.json');
       const worker = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
       if (worker?.pins && (request.workerAttempt === undefined || worker.attempt === request.workerAttempt)) {
@@ -1446,7 +1446,7 @@ export function requestFromAttempt({ root, issue, attempt, config, repo, already
     head: report.head,
     certificate: report.certificate,
     workerAttempt: attempt,
-    ...(resolved.release ? { release: true } : {}),
+    ...(resolved.release ? { packRelease: true } : {}),
     ...(alreadyMerged ? { alreadyMerged: true } : {}),
   };
 }
