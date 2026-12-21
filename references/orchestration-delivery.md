@@ -540,7 +540,20 @@ fast path accepts a fixed head on this run. No orchestrator step: the worker req
 `workerVerification` ([HANDBOOK](../HANDBOOK.md#host-verification)). For Mono on macOS, green merge validation tied to the exact PR head plus focused Mac tests
 covers ordinary rounds when the pinned verification files are unchanged.
 Missing evidence or changes to those files require the full command. A release
-requires a full host pass once per head and base in the attempt.
+requires a full host pass once per head and base in the attempt. When an attempt
+pins `ciVerification` (`orchestration.delivery.ciVerification`), `collector.mjs`
+waits before `beginCollection` for the pinned check on the exact head (persisted
+under `<evidenceRoot>/ci-wait/<head>.json`, logged as `ci wait start <sha>` /
+`ci wait end <sha> <outcome>`, keeping host slots free): `success` skips host
+verification with `verification.source: "ci"`; terminal non-`skipped`/`neutral`
+failures (including `cancelled`) refuse without spending a round; a moved PR head
+refuses the stale request; `skipped`, `neutral`, deadline expiry or 2 min of
+check-runs API silence (while Git remains reachable) takes host fallback (with
+red-CI recheck overriding local pass) or worker fallback via
+`ci-fallback/<head>.json` refusal and a follow-up `workerVerification` request.
+At draft exit under a `ciVerification` pin, `ship-pr.mjs ready` waits up to 10
+minutes for pending or missing required checks (pinned check plus Ship required
+checks) and refuses while keeping the PR draft on timeout or red check.
 The collector uses native subscriptions
 for the pinned review roles. The record marks «одна семья» if both roles share
 a family. A logged-out CLI whose role has to run gives `not-reviewed` (the checker

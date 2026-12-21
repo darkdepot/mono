@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode, shipBotChecks, stateRoot, resolvedLocation } from './runtime.mjs';
-import { ignoresGreptileCheck, lateFixReceipt, readShipSnapshot, shipPolicyAtBase } from './gate.mjs';
+import { ignoresGreptileCheck, lateFixReceipt, readShipSnapshot, requiredShipChecks, shipPolicyAtBase } from './gate.mjs';
 import { effectivePins, pinnedShipPolicy, deliveryTiming } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
@@ -314,6 +314,96 @@ export function requireGreptileDecision(request, repo, number, snapshot, policy,
   });
 }
 
+export const READY_WAIT_MS = 10 * 60_000;
+const READY_POLL_MS = 15_000;
+
+const checkIsPassing = check => check.__typename === 'StatusContext'
+  ? check.state === 'SUCCESS'
+  : check.status === 'COMPLETED' && ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(check.conclusion);
+const checkIsPending = check => check.__typename === 'StatusContext'
+  ? ['PENDING', 'EXPECTED'].includes(check.state)
+  : check.status !== 'COMPLETED';
+const checkIsFailed = check => check.__typename === 'StatusContext'
+  ? ['FAILURE', 'ERROR'].includes(check.state)
+  : check.status === 'COMPLETED' && FAILED_RUNS.includes(check.conclusion);
+
+// MONO-885 (U9): draft-exit check state under pinned ciVerification.
+// Any red check on head blocks immediately; pending or missing required checks (pinned check + requiredShipChecks)
+// wait up to 10 minutes before refusing; missing optional checks do not block; skipped and neutral still pass.
+export function requiredReadyState({ snapshot, head, policy = {}, ciCheck }) {
+  const required = [...new Set([ciCheck, ...requiredShipChecks(snapshot, policy)].filter(Boolean))];
+  const onHead = (snapshot.checks ?? []).filter(check => {
+    if (check.head !== head) return false;
+    const name = checkName(check);
+    return !greptileAppCheck(check) && !ignoresGreptileCheck(name, snapshot, policy);
+  });
+  const failed = new Set(), pending = new Set(), missing = new Set();
+  for (const check of onHead) {
+    const name = checkName(check);
+    if (checkIsFailed(check)) failed.add(name);
+  }
+  for (const name of required) {
+    const matches = onHead.filter(check => checkName(check) === name);
+    if (!matches.length) { missing.add(name); continue; }
+    if (matches.some(checkIsFailed)) { failed.add(name); continue; }
+    if (matches.some(checkIsPending)) { pending.add(name); continue; }
+    if (!matches.every(checkIsPassing)) failed.add(name);
+  }
+  return {
+    ok: failed.size === 0 && pending.size === 0 && missing.size === 0,
+    failed: [...failed],
+    pending: [...pending],
+    missing: [...missing],
+    required,
+  };
+}
+
+export async function waitForReadyChecks({
+  readSnapshot,
+  initial = null,
+  head,
+  policy = {},
+  ciCheck,
+  timeoutMs = READY_WAIT_MS,
+  pollMs = READY_POLL_MS,
+  now = Date.now,
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+}) {
+  const deadline = now() + timeoutMs;
+  const timeoutError = (state) => {
+    const parts = [
+      state?.pending?.length ? `pending: ${state.pending.join(', ')}` : '',
+      state?.missing?.length ? `missing: ${state.missing.join(', ')}` : '',
+    ].filter(Boolean);
+    const span = timeoutMs >= 60_000 ? `${Math.round(timeoutMs / 60_000)}m` : `${Math.round(timeoutMs / 1000)}s`;
+    return new Error(`stays draft: required CI checks not green after ${span}${parts.length ? ` (${parts.join('; ')})` : ''}`);
+  };
+  let found = initial, lastUnready = null;
+  for (;;) {
+    if (found === null && now() > deadline) {
+      throw timeoutError(lastUnready);
+    }
+    found ??= await readSnapshot();
+    const snapshot = found.snapshot ?? found;
+    requireThat(snapshot.head === head, `PR head moved: ${snapshot.head}`);
+    const state = requiredReadyState({ snapshot, head, policy, ciCheck });
+    if (state.failed.length) {
+      throw new Error(`stays draft: failed CI on head: ${state.failed.join(', ')}`);
+    }
+    const current = now();
+    if (state.ok) {
+      if (current > deadline) throw timeoutError(lastUnready ?? state);
+      return found;
+    }
+    lastUnready = state;
+    if (current >= deadline) {
+      throw timeoutError(state);
+    }
+    await sleep(Math.min(pollMs, Math.max(0, deadline - current)));
+    found = null;
+  }
+}
+
 export function leaveDraft({ repo, pr, head }) {
   const liveHead = ghJson('api', `repos/${repo}/pulls/${pr}`)?.head?.sha;
   requireThat(liveHead && liveHead === head, `stays draft: expected PR head ${head}, found ${liveHead ?? 'unavailable'}`);
@@ -405,7 +495,7 @@ async function main(argv) {
     requireThat(request.collect === false && request.head === args.head, 'preflight request must be collect:false for this head');
     const gate = spawnSync(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.url)), 'gate.mjs'), 'preflight', '--request', path.resolve(args.preflight)], { encoding: 'utf8' });
     requireThat(gate.status === 0, `stays draft: no clean review receipt on this head: ${String(gate.stdout || gate.stderr).trim().slice(0, 2000)}`);
-    const found = snapshotFor(request), { snapshot } = found;
+    let found = snapshotFor(request), { snapshot } = found;
     requireThat(snapshot.head === args.head, `PR head moved: ${snapshot.head}`);
     const file = u6File(path.resolve(args['state-file']), args.head);
     const check = fs.existsSync(file) ? readJson(file) : null;
@@ -414,9 +504,23 @@ async function main(argv) {
     if (check && pinnedChecker) requireThat(check.checker === pinnedChecker,
       'stays draft: the remark check ran another checker than this attempt pinned; rerun ship-pr.mjs check with --pins <this attempt pins>');
     const policy = policyForRemarks(request, snapshot.head);
+    const attemptPins = request.pins ? effectivePins({ pins: request.pins }) : null;
+    const ciPin = attemptPins?.ciVerification ?? null;
     requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy);
-    const blockers = readyBlockers({ head: args.head, remarks: collectRemarks({ ...found, policy }), sent: request.prRemarks ?? [], check });
-    requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
+    const initialBlockers = readyBlockers({ head: args.head, remarks: collectRemarks({ ...found, policy }), sent: request.prRemarks ?? [], check });
+    requireThat(!initialBlockers.length, `stays draft: ${initialBlockers.join('; ')}`);
+    if (ciPin) {
+      found = await waitForReadyChecks({
+        readSnapshot: () => snapshotFor(request),
+        initial: found,
+        head: args.head,
+        policy,
+        ciCheck: ciPin.check,
+      });
+      snapshot = found.snapshot;
+      const finalBlockers = readyBlockers({ head: args.head, remarks: collectRemarks({ ...found, policy }), sent: request.prRemarks ?? [], check });
+      requireThat(!finalBlockers.length, `stays draft: ${finalBlockers.join('; ')}`);
+    }
     requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy,
       () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }));
     return console.log(JSON.stringify({ ready: true, head: args.head }));

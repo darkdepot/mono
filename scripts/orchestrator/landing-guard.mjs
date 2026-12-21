@@ -7,8 +7,10 @@ import { commandFlags, allowedFlags } from "./command-state.mjs";
 import { readConfigFile } from "../settings.mjs";
 
 const SHA = /^[a-f0-9]{40}$/;
-const STATUSES = new Set(["queued", "in_progress", "completed", "waiting", "requested", "pending"]);
-const CONCLUSIONS = new Set(["success", "failure", "neutral", "cancelled", "skipped", "timed_out", "action_required", "stale"]);
+export const CI_CHECK_STATUSES = new Set(["queued", "in_progress", "completed", "waiting", "requested", "pending"]);
+export const CI_CHECK_CONCLUSIONS = new Set(["success", "failure", "neutral", "cancelled", "skipped", "timed_out", "action_required", "stale"]);
+const STATUSES = CI_CHECK_STATUSES;
+const CONCLUSIONS = CI_CHECK_CONCLUSIONS;
 const MAX_PAGES = 100, READ_TIMEOUT_MS = 30_000;
 
 function location(root, sha) {
@@ -19,28 +21,49 @@ function location(root, sha) {
 function repository(repo) {
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo ?? "")) throw new Error("--repo OWNER/NAME required");
 }
-function readChecks(repo, sha, found) {
-  const deadline = Date.now() + READ_TIMEOUT_MS;
+// Shared read-only check-runs reader for landing-guard, collector CI wait (U7/U8), and gate red-CI recheck.
+export function readCommitCheckRuns(repo, sha, { readPage, timeoutMs = READ_TIMEOUT_MS } = {}) {
+  repository(repo);
+  if (!SHA.test(sha ?? "")) throw new Error("full 40-character SHA required");
+  const found = [];
+  const deadline = Date.now() + timeoutMs;
   for (let page = 1; page <= MAX_PAGES; page++) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error("GitHub check-runs read timed out");
     const endpoint = `repos/${repo}/commits/${sha}/check-runs?filter=all&per_page=100&page=${page}`;
-    const data = JSON.parse(execFileSync("gh", ["api", endpoint], {
-      encoding: "utf8", timeout: Math.min(10_000, remaining), killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "pipe"],
-    }));
-    if (!Array.isArray(data.check_runs) || !Number.isInteger(data.total_count) || data.total_count < 0)
+    const data = readPage
+      ? readPage(endpoint, remaining)
+      : JSON.parse(execFileSync("gh", ["api", endpoint], {
+          encoding: "utf8", timeout: Math.min(10_000, remaining), killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024,
+          stdio: ["ignore", "pipe", "pipe"],
+        }));
+    if (!data || !Array.isArray(data.check_runs) || !Number.isInteger(data.total_count) || data.total_count < 0)
       throw new Error("invalid GitHub check-runs response");
     for (const run of data.check_runs) {
       if (!run || typeof run.name !== "string" || !SHA.test(run.head_sha ?? "")) throw new Error("invalid GitHub check run");
       if (run.head_sha === sha) found.push(run);
     }
-    if (data.check_runs.length < 100 || page * 100 >= data.total_count) return;
+    if (data.check_runs.length < 100 || page * 100 >= data.total_count) return found;
   }
   throw new Error(`GitHub check-runs pagination exceeds ${MAX_PAGES} pages`);
 }
+export function evaluateNamedCheckRuns(runs, checkName) {
+  const named = runs.filter(run => run.name === checkName);
+  for (const run of named) {
+    if (!Number.isSafeInteger(run.id) || run.id < 1 || !STATUSES.has(run.status) ||
+        (run.completed_at && !Number.isFinite(Date.parse(run.completed_at))) ||
+        (run.conclusion != null && !CONCLUSIONS.has(run.conclusion))) throw new Error("invalid named GitHub check run");
+  }
+  if (!named.length) return { state: "absent", conclusion: null, selected: null, runs: named };
+  if (named.some(run => run.status !== "completed" || !run.completed_at)) {
+    return { state: "pending", conclusion: null, selected: null, runs: named };
+  }
+  const selected = [...named].sort((a, b) => Date.parse(b.completed_at) - Date.parse(a.completed_at) || b.id - a.id)[0];
+  if (!selected.conclusion) throw new Error("completed check has no conclusion");
+  return { state: "completed", conclusion: selected.conclusion, selected, runs: named };
+}
 function decide(state) {
-  const checks = [];
+  let checks = [];
   const result = (code, reason, selected = null, error = null) => ({ code,
     outcome: code === 0 ? "pass" : code === 2 ? "pending" : "stop", reason,
     sha: state.sha, check: state.validation.check, firstObservedAt: state.firstObservedAt,
@@ -50,19 +73,11 @@ function decide(state) {
   });
   const expired = () => Date.now() >= Date.parse(state.firstObservedAt) + state.validation.timeoutSec * 1000;
   try {
-    readChecks(state.repo, state.sha, checks);
-    const named = checks.filter(run => run.name === state.validation.check);
-    for (const run of named) {
-      if (!Number.isSafeInteger(run.id) || run.id < 1 || !STATUSES.has(run.status) ||
-          (run.completed_at && !Number.isFinite(Date.parse(run.completed_at))) ||
-          (run.conclusion != null && !CONCLUSIONS.has(run.conclusion))) throw new Error("invalid named GitHub check run");
-    }
-    if (!named.length) return result(expired() ? 1 : 2, expired() ? "check absent at deadline" : "check absent");
-    if (named.some(run => run.status !== "completed" || !run.completed_at))
-      return result(expired() ? 1 : 2, expired() ? "check unfinished at deadline" : "check unfinished");
-    const selected = named.sort((a, b) => Date.parse(b.completed_at) - Date.parse(a.completed_at) || b.id - a.id)[0];
-    if (!selected.conclusion) throw new Error("completed check has no conclusion");
-    return result(selected.conclusion === "success" ? 0 : 1, `completed/${selected.conclusion}`, selected.id);
+    checks = readCommitCheckRuns(state.repo, state.sha);
+    const evaluated = evaluateNamedCheckRuns(checks, state.validation.check);
+    if (evaluated.state === "absent") return result(expired() ? 1 : 2, expired() ? "check absent at deadline" : "check absent");
+    if (evaluated.state === "pending") return result(expired() ? 1 : 2, expired() ? "check unfinished at deadline" : "check unfinished");
+    return result(evaluated.conclusion === "success" ? 0 : 1, `completed/${evaluated.conclusion}`, evaluated.selected.id);
   } catch (error) {
     return result(expired() ? 1 : 2, expired() ? "GitHub read failed at deadline" : "GitHub read failed", null, error.message);
   }

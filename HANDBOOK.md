@@ -1185,7 +1185,12 @@ code PR. Release text alone gets `skip`. Skills and references count as code.
 A call from any attempt makes later heads reuse its result. For a new risk,
 the orchestrator can use `collector.mjs decide` before the automatic decision
 on a new clean head. Each decision is final. Manual PRs without a collector
-still use `ship-pr.mjs decide`. Ready rechecks the decision at draft exit.
+still use `ship-pr.mjs decide`. Ready rechecks the decision at draft exit. When
+the attempt carries a `ciVerification` pin, `ship-pr.mjs ready` (`waitForReadyChecks`)
+holds the draft on any red head check and waits up to 10 minutes for pending or
+missing required checks (the pinned `check` plus `requiredShipChecks`), leaving
+the PR draft on timeout while ignoring missing optional checks and still
+accepting `skipped` and `neutral`.
 Ship rechecks it and prior calls under lock before posting, waits up to five
 minutes from the call (after which Greptile becomes advisory for that head and
 late comments go through late-PR-remarks / late-bot-feedback as successors),
@@ -1612,6 +1617,22 @@ pre-request full verification and sends `workerVerification` only after a
 collector fallback refusal records `consumed/<KEY>-a<N>/ci-fallback/<head>.json`
 for that exact head (via a new round request on the same head); without a
 `ciVerification` pin, receipts omit `source` and keep their prior verdicts.
+When `ciVerification` is pinned, `collector.mjs` waits before `beginCollection`
+for the pinned check name on the exact requested SHA (via the shared check-runs
+reader from `landing-guard.mjs`) and the live PR head, keeping the collection
+unregistered and host slots free; first-observation deadlines live in
+`<evidenceRoot>/ci-wait/<head>.json` and are not extended across restarts, and
+the collector log records `ci wait start <sha>` and `ci wait end <sha> <outcome>`.
+A moved PR head refuses the stale request and starts a fresh deadline for the new
+head; `success` writes host-owned `ci-verified/<head>.json` and enters review
+without host verification (`source: "ci"`); any other terminal conclusion except
+`skipped` and `neutral` (including `cancelled`) refuses as red without spending a
+round; `skipped`, `neutral`, deadline expiry, or 2 minutes of check-runs API
+silence while GitHub Git remains reachable enters fallback (host verification
+with its usual exclusivity/recovery and a final red-CI recheck before accepting a
+local pass, or worker fallback via `ci-fallback/<head>.json` and refusal until a
+new request carries `workerVerification`; when neither source is available the
+round stops with a reason). Whole-GitHub outage falls through to `git fetch`.
 
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.
