@@ -129,8 +129,10 @@ report/chat omit human lead.
 
 ## Linear Writes
 
-The worker is the sole writer of its own Issue reports/comments/statuses via Linear MCP `save_comment`/
-`save_issue` (codex-cli: MCP or app, claude-cli: user server or connector). For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication.
+Worker is sole writer of its Issue reports/comments/statuses via Linear MCP `save_comment`/
+`save_issue` (codex-cli: MCP/app; claude-cli: user server/connector). Orchestrator writes handshake
+start moves, «Изменение задачи» (incl. screen-check mismatches; no comment for `passed`),
+«Живой прогон: …», and tester report/certificate/main recording while it owns that publication.
 
 First after handshake: one
 Linear MCP read; failure/denial parks blocked before code. Before a write find the
@@ -155,7 +157,10 @@ orchestrator runs collect:true, worker collect:false.
 
 Commit; collect:false exit 2=pending. Write {issue,attempt,request:<publishRequest>}
 to reports/<ISSUE-KEY>-round-a<N>.json, collectionId=preflight-collect:<head>:<n>;
-run `delivery-state.mjs wait-round --request <file>` foreground (refused/failed: new n).
+run one plain foreground `delivery-state.mjs wait-round --request <file>` (same single-call
+rule for `ship-pr.mjs ready`): no wrappers/chains/status polling (Codex: empty stdin, 30m
+window; Claude: exact foreground Bash; agy: wait notification). Fails if collector dies
+>60s past heartbeat or `evidenceLimitSec+waitSec` expires (refused/failed: new n).
 Verify collect:false. Collection = review round; verify yourself unless hostVerification
 or ciVerification (ciVerification alone: workerVerification only on fallback refusal, new
 request). Gate line per review-admission; same head increments n/sequence.
@@ -165,13 +170,11 @@ head/merge-base receipt before judgment; no string substitutes.
 
 ## Implementation exit evidence
 
-Code exits (blocked/needs-human too): criteria, summary (2–3 product-language lines, prose-check
-before generation),
-not_built/not_verified arrays, even empty; phase_result string.
+Code exits (blocked/needs-human too): criteria, summary (2–3 product lines, prose-check first),
+not_built/not_verified arrays (even empty), phase_result string.
 After admission capture-criteria freezes «Готово, когда:» (snapshot/start-read) into
-<root>/reports/<KEY>-criteria-a<N>.json, never report fields.
-Immutable: compare items before writes; no omission/addition/rewording/reorder;
-whitespace normalization only. Standalone: uncommitted .orchestrator.
+<root>/reports/<KEY>-criteria-a<N>.json (standalone: uncommitted .orchestrator), never report
+fields. Immutable: compare before writes; no omit/add/reword/reorder (whitespace norm only).
 criteria: criterion, done:boolean, outcome:confirmed|unverified|broken,
 proof (before edits), result (observed), head (40 hex), worktree_fingerprint (64 hex):
 `node <pack-root>/scripts/worktree-fingerprint.mjs --worktree <worktree> --delivery-root <delivery-root>`,
@@ -184,22 +187,19 @@ broken never becomes unverified. Screen without browser: summary «экран в
 host report on the same head. Tiny text-only: exactly 3 summary lines (result /
 verbatim «поведение не меняется» with reason and check boundary / Preflight
 handoff), evidence excluded.
-Optional `environment_problems` entries have nonempty single-line strings
-`what`, `impact`, `workaround`. Each appears as «Среда: что случилось; чем
-мешало; как обошли». Invalid entries warn and are omitted from the comment.
-The report can still be published with its original verdict.
+Optional `environment_problems` items: nonempty single-line `what`/`impact`/`workaround`,
+shown as «Среда: что случилось; чем мешало; как обошли»; invalid entries warn, omit from
+comment, keep original verdict.
 Issue comment: summary → optional environment lines → «Не проверено» → «Найдена поломка» → evidence
 (criteria, significant-state table before edits, exclusions, decisions).
 implemented-needs-preflight: all done:true/no broken; otherwise or on no progress:
 blocked, save state.
 
-Empty criteria only for pre-capture refusals: capture refusal (missing/ambiguous/
-unsupported-language section): blocked; start refusal: blocked|needs-human.
-pre_capture_stop: kind=capture-refused|start-refused, command/exit/reason; capture
-also absolute issue_file, start also verdict. Exit 0/pass is no refusal. Comment:
-reason, expected format «# Критерии приемки» / «Готово, когда:», missing labels
-only when absent. Never invent criteria; other reports require capture/full ordered
-comparison; completed work without it is refused.
+Empty criteria only on pre-capture refusal: capture-refused (missing/ambiguous/unsupported
+section)→blocked; start-refused→blocked|needs-human. pre_capture_stop: kind, command/exit/reason
+(+absolute issue_file for capture; verdict for start). Exit 0/pass≠refusal. Comment: reason,
+expected «# Критерии приемки»/«Готово, когда:», absent labels only. Never invent criteria; other
+reports need capture+full ordered check.
 
 ## Worker Report
 

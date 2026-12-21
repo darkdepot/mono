@@ -197,7 +197,7 @@ const steps = [
   { id: "lint-artifacts", weight: 1, label: "node scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["scripts/lint-mono-artifacts.mjs"] },
   { id: "retired-adapters", weight: 1, label: "node scripts/validate-workflow.mjs --retired-adapters-only", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs", "--retired-adapters-only"] },
   { id: "release-notes", weight: 2, label: "node --test release notes fixtures", cmd: "node", cmdArgs: ["--test", "scripts/release-notes.test.mjs", "scripts/worktree-fingerprint.test.mjs"] },
-  { id: "pack-release", weight: 8, label: "node --test pack release and CI verification", cmd: "node", cmdArgs: ["--test", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "scripts/verification-judge.test.mjs", "scripts/ci-verification-collector.test.mjs"] },
+  { id: "pack-release", weight: 9, label: "node --test pack release and CI verification", cmd: "node", cmdArgs: ["--test", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "scripts/verification-judge.test.mjs", "scripts/ci-verification-collector.test.mjs", "scripts/wait-round-quiet.test.mjs"] },
   { id: "verify-plan", weight: 10, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
   // A green run still names the wiki pages whose sources changed since they were last read.
   { id: "docs-check", weight: 1, label: "node scripts/docs-check.mjs", cmd: "node", cmdArgs: ["scripts/docs-check.mjs"], echo: /^Docs:/ },

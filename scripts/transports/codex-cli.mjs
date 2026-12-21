@@ -78,6 +78,10 @@ function startIdentity(event) {
 // approving apps._default. No mcp_servers.linear grant keys, which would break config parsing without the server; an
 // existing server is turned off so the model cannot pick it.
 export const LINEAR_WRITE_TOOLS = Object.freeze(["save_comment", "save_issue"]);
+// MONO-888: raise Codex's background terminal window to 30m so wait-round and ship-pr.mjs ready
+// finish in one quiet wait instead of waking the model on short command timeouts. Applies to new
+// launches and resumes only; rollback removes this flag for future launches.
+export const CODEX_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS = 1800000;
 
 export function linearArgs(linearPath) {
   if (linearPath?.kind === "app") {
@@ -93,7 +97,8 @@ function workerFlags(entry, roots) {
   const linear = linearArgs(entry.linearPath), disable = linear[0] === "--disable" ? linear.splice(0, 2) : [];
   return [...disable, "-c", `model=${JSON.stringify(model)}`, "-c", `model_reasoning_effort=${JSON.stringify(effort)}`,
     "-c", 'sandbox_mode="workspace-write"', "-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(roots)}`,
-    "-c", `sandbox_workspace_write.network_access=${entry.network_access === true}`, ...linear];
+    "-c", `sandbox_workspace_write.network_access=${entry.network_access === true}`,
+    "-c", `background_terminal_max_timeout=${CODEX_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS}`, ...linear];
 }
 
 function invocation(entry, { reportsDir, roots, prompt, resume, flags = workerFlags(entry, roots) }) {

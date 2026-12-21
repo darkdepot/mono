@@ -5,7 +5,8 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processStart, processTable, resolvedLocation, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
-import { greptileModeAtBase, readBaseConfig } from "./settings.mjs";
+import { deliveryConfig, greptileModeAtBase, readBaseConfig } from "./settings.mjs";
+import { awakeWindow, powerEvents } from "./qa-sleep.mjs";
 import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
 import { compareScreens, readScreenDesign, screenCaptureDigest, screenHoldingDetails, screenRemarkIssues, selectedScreenFiles } from "./qa-screen.mjs";
 import { withTaskMutexes } from "./qa-mutex.mjs";
@@ -1617,27 +1618,164 @@ export function recordResult(root, issue, attempt, admission, outcome) {
   return result;
 }
 
+export const COLLECTOR_HEARTBEAT_MS = 10_000;
+export const COLLECTOR_DEAD_GRACE_MS = 60_000;
+export const collectorHeartbeatFile = (root, issue, attempt) =>
+  path.join(root, "consumed", `${issue}-a${attempt}`, "collector-heartbeat.json");
+
+export function writeCollectorHeartbeat(root, issue, attempt, { pid = process.pid, procStart = null, now = new Date().toISOString() } = {}) {
+  const record = { issue, attempt, pid, procStart, beatAt: now };
+  atomicJson(collectorHeartbeatFile(root, issue, attempt), record);
+  return record;
+}
+
+export function readCollectorHeartbeat(root, issue, attempt) {
+  const file = collectorHeartbeatFile(root, issue, attempt);
+  try {
+    const record = readJson(file);
+    if (!record || typeof record !== "object" || Array.isArray(record)) return null;
+    const beatMs = Date.parse(record.beatAt);
+    if (!Number.isFinite(beatMs)) return null;
+    return { ...record, beatMs };
+  } catch { return null; }
+}
+
+function readOptionalJson(file) {
+  if (typeof file !== "string" || !file) return null;
+  try {
+    const value = readJson(file);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  } catch { return null; }
+}
+
+// MONO-888: derive wait-round timeout from product evidenceLimitSec + pinned ciVerification.waitSec (when present).
+export function waitRoundTimeoutSec(request) {
+  const pins = readOptionalJson(request?.pins?.file);
+  const worktree = pins?.worktree ?? request?.worktree ?? null;
+  const packRoot = pins?.packRoot ?? request?.packRoot ?? undefined;
+  let configSource = null;
+  if (worktree && typeof pins?.base === "string" && pins.base) {
+    try { configSource = readBaseConfig(worktree, pins.base); } catch { configSource = null; }
+  }
+  if (!configSource && worktree) {
+    configSource = readOptionalJson(path.join(worktree, ".agents", "mono-workflow.config.json"));
+  }
+  let evidenceLimitSec;
+  try {
+    evidenceLimitSec = deliveryConfig(configSource ?? {}, packRoot).evidenceLimitSec;
+  } catch {
+    const rawLimit = configSource?.orchestration?.delivery?.evidenceLimitSec;
+    if (typeof rawLimit === "number" && Number.isFinite(rawLimit) && rawLimit > 0) evidenceLimitSec = rawLimit;
+    else {
+      try { evidenceLimitSec = deliveryConfig({}, packRoot).evidenceLimitSec; }
+      catch { evidenceLimitSec = 7200; }
+    }
+  }
+  const rawWaitSec = pins?.ciVerification?.waitSec;
+  const waitSec = typeof rawWaitSec === "number" && Number.isFinite(rawWaitSec) && rawWaitSec > 0 ? rawWaitSec : 0;
+  return { evidenceLimitSec, waitSec, totalSec: evidenceLimitSec + waitSec };
+}
+
 export function collectorAlive(root, issue, attempt) {
   const file = collectorLock(root, issue, attempt);
   try { return fs.existsSync(file) && !lockTreeDead(readJson(file)); } catch { return true; } // Unknown telemetry is not death.
 }
 
+// Check only whether the collector process itself (matching pid and procStart, non-zombie)
+// is still alive; neither detached gate children nor surviving children in its process group
+// (e.g. a lingering gh subprocess) can refresh the heartbeat or publish round results.
+function collectorProcessState(root, issue, attempt) {
+  const file = collectorLock(root, issue, attempt);
+  try {
+    if (!fs.existsSync(file)) return "dead";
+    const holder = readJson(file);
+    if (!holder || typeof holder !== "object" || Array.isArray(holder)) return "unknown";
+    if (!Number.isInteger(holder.pid) || holder.pid <= 0 || typeof holder.procStart !== "string" || !holder.procStart) return "unknown";
+    const processes = processTable().filter(row => !row.state.startsWith("Z"));
+    return processes.some(row => row.pid === holder.pid && row.procStart === holder.procStart) ? "alive" : "dead";
+  } catch { return "unknown"; }
+}
+
+function hasOpenSleep(events, to) {
+  if (!Array.isArray(events)) return false;
+  let asleep = false;
+  for (const event of events) {
+    if (event.at > to) break;
+    if (event.type === "Sleep") asleep = true;
+    else if (event.type === "Wake") asleep = false;
+  }
+  return asleep;
+}
+
 // Worker side: wait until the collector records the result of exactly this request.
-// The collector starts with the attempt just after the worker; a missing collector
-// stops the wait only once the request is older than the start grace.
-export const COLLECTOR_START_GRACE_MS = 60_000;
-export async function waitForRound(roundFile, pollMs = 2000) {
+// The collector starts with the attempt just after the worker and refreshes
+// consumed/<KEY>-a<N>/collector-heartbeat.json; waitForRound exits non-zero with reason
+// if the collector is dead >60s awake after its last heartbeat (or request start before
+// first heartbeat) or if awake wait time reaches evidenceLimitSec + ciVerification.waitSec.
+export const COLLECTOR_START_GRACE_MS = COLLECTOR_DEAD_GRACE_MS;
+export async function waitForRound(roundFile, pollMs = 2000, options = {}) {
   const round = validRoundRequest(readJson(roundFile)), request = round.request, hash = requestDigest(request);
   if (path.basename(roundFile) !== roundRequestName(round.issue, round.attempt)) throw new Error("round request file name must be KEY-round-aN.json");
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  const journal = options.journal ?? powerEvents;
+  const deadGraceMs = options.deadGraceMs ?? COLLECTOR_DEAD_GRACE_MS;
+  const timeout = waitRoundTimeoutSec(request);
+  const limitMs = timeout.totalSec * 1000;
+  let lastObservedAliveMs = null;
+  let cachedEvents;
+  let hasCachedEvents = false;
+  let fetchedTick = -1;
+  let tick = 0;
+
+  const exceededAwake = (from, to, thresholdMs, strictGt) => {
+    const wall = to - from;
+    if (strictGt ? wall <= thresholdMs : wall < thresholdMs) return null;
+    if (hasCachedEvents && !hasOpenSleep(cachedEvents, to)) {
+      const prev = awakeWindow(from, to, cachedEvents);
+      if (strictGt ? prev.ms <= thresholdMs : prev.ms < thresholdMs) return null;
+    }
+    if (fetchedTick !== tick) {
+      cachedEvents = journal();
+      hasCachedEvents = true;
+      fetchedTick = tick;
+    }
+    const fresh = awakeWindow(from, to, cachedEvents);
+    return (strictGt ? fresh.ms > thresholdMs : fresh.ms >= thresholdMs) ? fresh : null;
+  };
+
   while (true) {
+    tick += 1;
     const found = admissionFor(readLedger(request.root, round.issue, round.attempt), request.collectionId);
     if (found && found.admission.requestDigest !== hash) throw new Error(`collectionId ${request.collectionId} already admitted for another request; use a new collectionId`);
     if (found?.result) {
       if (canonical(readJson(roundFile)) !== canonical(round)) throw new Error("round request changed while waiting");
       return found.result;
     }
-    if (!collectorAlive(request.root, round.issue, round.attempt) && Date.now() - fs.statSync(roundFile).mtimeMs > COLLECTOR_START_GRACE_MS) throw new Error("blocked: collector not running for this attempt; the orchestrator restarts it with collector.mjs start");
-    await new Promise(resolve => setTimeout(resolve, pollMs));
+    const nowMs = now();
+    const startMs = fs.statSync(roundFile).mtimeMs;
+    const waitAwake = exceededAwake(startMs, nowMs, limitMs, false);
+    if (waitAwake) {
+      throw new Error(`timed-out: wait-round exceeded ${timeout.totalSec}s (evidenceLimitSec ${timeout.evidenceLimitSec}s + waitSec ${timeout.waitSec}s); ${waitAwake.text}`);
+    }
+    const state = options.collectorAlive
+      ? (options.collectorAlive(request.root, round.issue, round.attempt) ? "alive" : "dead")
+      : collectorProcessState(request.root, round.issue, round.attempt);
+    if (state === "alive") {
+      lastObservedAliveMs = nowMs;
+    } else {
+      const heartbeat = readCollectorHeartbeat(request.root, round.issue, round.attempt);
+      if (state === "dead" || heartbeat) {
+        const lastLiveMs = heartbeat ? heartbeat.beatMs : Math.max(startMs, lastObservedAliveMs ?? 0);
+        const deadAwake = exceededAwake(lastLiveMs, nowMs, deadGraceMs, true);
+        if (deadAwake) {
+          const graceSec = Math.round(deadGraceMs / 1000);
+          const since = heartbeat ? `after last heartbeat (${heartbeat.beatAt})` : "for this attempt";
+          throw new Error(`blocked: collector not running ${since} (>${graceSec}s); ${deadAwake.text}; the orchestrator restarts it with collector.mjs start`);
+        }
+      }
+    }
+    await sleep(pollMs);
   }
 }
 
