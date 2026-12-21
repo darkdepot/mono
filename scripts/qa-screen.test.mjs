@@ -247,6 +247,20 @@ test('MONO-731 Paper checks aliased object tokens strictly on matched instances 
       textNode(2, 'Details', { shadow: second }),
     ]);
     assert.deepEqual(comparePaper(mixedApproved, mixedBuild), [missingShadow]);
+
+    // Same even when the drifted text matches an instance whose layout omits shadow (or layout itself).
+    for (const instanceLayout of [{}, undefined]) {
+      const mixedInstanceBuild = first === shadow
+        ? screen([
+          textNode(1, 'Buy', { shadow }),
+          instance(2, 'Button', { label: 'Details' }, undefined, instanceLayout),
+        ])
+        : screen([
+          instance(1, 'Button', { label: 'Buy' }, undefined, instanceLayout),
+          textNode(2, 'Details', { shadow }),
+        ]);
+      assert.deepEqual(comparePaper(mixedApproved, mixedInstanceBuild), [missingShadow]);
+    }
   }
 
   const nonObjectToken = screen([textNode(1, 'Buy', { shadow, shadow_token: shadowToken })],

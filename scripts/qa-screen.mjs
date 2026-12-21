@@ -165,6 +165,9 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
     const expectedLayout = node => visitLayoutFields(node.layout, expected.tokens, (ref, value) => {
       if (ref && (!object(value) || object(expected.tokens[ref])))
         (node.kind === 'group' ? groupTokens : otherTokens).add(ref);
+      if (node.kind !== 'group' && object(value) && typeof ref === 'string' &&
+          owns(expected.tokens, ref) && !isDeepStrictEqual(value, expected.tokens[ref]))
+        unconfirmedObjectTokens.add(ref);
     });
     const buildLayout = node => visitLayoutFields(node.layout, actual.tokens, (ref, value) => {
       if (!ref) buildLiterals.push(value);
