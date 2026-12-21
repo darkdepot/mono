@@ -2237,7 +2237,9 @@ test('MONO-828 parent save_document and save_project conflicts stop next write a
     f.sync();
   }
 
-  // Finish the child cleanly, then verify after() passes for consistent/unrelated saves and fails for each conflict.
+  // Finish the child after editing doc, then verify after() passes for consistent/unrelated saves and fails for each conflict,
+  // including when a SendMessage continuation follows the parent's conflicting save_document.
+  f.action(use('edit-doc', linear + 'save_document', { id: docId, title: 'edited' }), doc);
   f.finish();
   const afterBase = f.parent.length;
   f.parent.push(
@@ -2255,6 +2257,36 @@ test('MONO-828 parent save_document and save_project conflicts stop next write a
     refused(f.after(), /цель|противоречие/, 1);
     f.parent.splice(afterBase);
   }
+
+  // SendMessage continuation after parent moves the edited document must NOT bypass after().
+  const message = 'Повтори итог';
+  const childBase = f.child.length;
+  f.parent.push(
+    use('moved-before-resume', linear + 'save_document', { id: docId, project: otherProjectId }),
+    answer('moved-before-resume', { ...doc, project: { id: otherProjectId } }),
+    use('resume-after-move', 'SendMessage', { to: f.agent, message }),
+    answer('resume-after-move', { success: true, resumedAgentId: f.agent }),
+  );
+  f.child.push({ type: 'user', message: { content: message } },
+    use('done-2', 'SubagentHandback', { summary: 'ok' }), answer('done-2', { delivered: true }));
+  f.sync();
+  refused(f.after(), /цель|противоречие/, 1);
+  f.parent.splice(afterBase);
+  f.child.splice(childBase);
+
+  // SendMessage continuation after a consistent parent save_document + unrelated save still passes after().
+  f.parent.push(
+    use('ok-before-resume', linear + 'save_document', { id: docId, title: 'still-here' }),
+    answer('ok-before-resume', doc),
+    use('other-before-resume', linear + 'save_document', { project: otherProjectId, title: 'other' }),
+    answer('other-before-resume', otherDoc),
+    use('resume-ok', 'SendMessage', { to: f.agent, message }),
+    answer('resume-ok', { success: true, resumedAgentId: f.agent }),
+  );
+  f.child.push({ type: 'user', message: { content: message } },
+    use('done-3', 'SubagentHandback', { summary: 'ok' }), answer('done-3', { delivered: true }));
+  f.sync();
+  ok(f.after());
 });
 
 for (const profile of ['claude', 'claude-depot']) {

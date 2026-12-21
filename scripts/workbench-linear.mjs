@@ -141,7 +141,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     if (op === 'get_issue') resourcesRead = false;
   }
   const otherComments = new Set(), otherProjects = new Set(), otherIssues = new Set(), otherDocuments = new Set();
-  const issues = new Map(), documents = new Set(), comments = new Map(), labels = new Set();
+  const issues = new Map(), documents = new Set(), writtenDocuments = new Set(), comments = new Map(), labels = new Set();
   const threads = new Map();
   // Keep even an early negative reply indexed by its short key. A
   // subsequent UUID read can be the first time that key becomes known.
@@ -408,7 +408,10 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         if (!has(a, 'id')) pendingIssues.add(data.uuid);
       } else if (op !== 'prepare_attachment_upload' && op !== 'save_project') {
         need(uuid(data.id) && (!has(a, 'id') || data.id === a.id));
-        if (op === 'save_document') need(local(data.url, 'document'));
+        if (op === 'save_document') {
+          need(local(data.url, 'document'));
+          writtenDocuments.add(data.id);
+        }
         if (op === 'create_attachment_from_upload') {
           need(nonempty(data.url ?? data.assetUrl));
         }
@@ -594,7 +597,9 @@ export function linearScope(binding, target, role, launch, publicationBody) {
   function verifyParent(op, a, data) {
     const count = issues.size + documents.size;
     outside(op, a, data);
-    need(issues.size + documents.size === count, 'цель Linear изменилась до итоговой сверки');
+    need(issues.size + documents.size === count &&
+      ![...writtenDocuments].some(id => movedDocuments.has(id)),
+      'цель Linear изменилась до итоговой сверки');
   }
   function unrelated(op, a) {
     return (op === 'save_comment' && !comments.has(a.id) && otherComments.has(a.id)) ||

@@ -232,6 +232,14 @@ test('MONO-828 parent save_document and save_project revoke conflicting targets 
   // Delayed read from the old project cannot restore the revoked document.
   s.result('get_document', { id: doc }, docRecord);
   assert.throws(() => s.check('save_document', { id: doc }));
+
+  // Moving a document created by the helper (even without get_document) also fails verifyParent.
+  const creator = linearScope(binding, target, 'handoff');
+  readProject(creator);
+  creator.check('save_document', { project, title: 'created' });
+  creator.result('save_document', { project, title: 'created' }, unreadRecord);
+  assert.throws(() => creator.verifyParent('save_document', { id: unreadDoc, project: otherProject },
+    { ...unreadRecord, project: { id: otherProject } }));
 });
 
 test('QA scans comments from the first page through each returned cursor before publishing', () => {

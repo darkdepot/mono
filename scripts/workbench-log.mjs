@@ -359,7 +359,10 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       for (const observation of concurrent) scope.outside(...observation);
     }
     if (event.type === 'instruction') {
-      if (linked) for (const observation of turns[turn++] ?? []) scope.outside(...observation);
+      if (linked) for (const observation of turns[turn++] ?? []) {
+        if (complete) scope.verifyParent(...observation);
+        else scope.outside(...observation);
+      }
       if (id === 'qa' && linked) {
         need(!pending.size && !transfer, 'нет ответа предыдущего поручения QA');
         scope.newTurn();
