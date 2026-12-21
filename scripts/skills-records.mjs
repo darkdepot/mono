@@ -27,7 +27,7 @@ const ownUrl=url=>typeof url==='string'&&url.startsWith('https://linear.app/mono
 const PROJECT_UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PROJECT_KEY=/^P-[A-Z0-9]+-\d+$/;
 const PROJECT_URL=/^https:\/\/linear\.app\/[^/\s]+\/project\/\S+$/;
-function referenceProjects(sources,project){
+function referenceProjects(sources,project,ownWrites=[],seedBoundary=null){
  const byUuid=new Map(),byId=new Map(),byUrl=new Map(),conflicts=new Set();
  const own=text(project?.uuid)?{own:true,complete:true,uuid:project.uuid,id:text(project.id)?project.id:null,url:text(project.url)?project.url:null,reads:[]}:null;
  if(own){
@@ -42,11 +42,12 @@ function referenceProjects(sources,project){
    if(existing.id){conflicts.add(existing.id);byId.delete(existing.id);}
    if(existing.url){conflicts.add(existing.url);byUrl.delete(existing.url);}
   }
-  if(uuid)conflicts.add(uuid);
-  if(id)conflicts.add(id);
-  if(url)conflicts.add(url);
+  if(uuid&&uuid!==own?.uuid)conflicts.add(uuid);
+  if(id&&id!==own?.id)conflicts.add(id);
+  if(url&&url!==own?.url)conflicts.add(url);
  };
  for(const source of sources)for(const call of source.calls.filter(c=>c.name==='mcp__monotest__get_project')){
+  if(seedBoundary&&source===seedBoundary.data&&call.line<=seedBoundary.line)continue;
   let read;
   try{read=resultFor(source.host,call,source.rows);}catch(error){if(error instanceof MissingEvidence)continue;throw error;}
   const row=read.value;
@@ -67,6 +68,16 @@ function referenceProjects(sources,project){
   const mergedUuid=[...uuids][0]??null,mergedId=[...ids][0]??null,mergedUrl=[...urls][0]??null;
   if(unique.length){
    const target=unique.find(e=>e.own)??unique[0];
+   if(target.own){
+    if(uuid===own.uuid&&(!url||(PROJECT_URL.test(url)&&ownUrl(url)))){
+     target.uuid=mergedUuid;target.id=mergedId;target.url=mergedUrl;
+     if(mergedUuid)byUuid.set(mergedUuid,target);
+     if(mergedId)byId.set(mergedId,target);
+     if(mergedUrl)byUrl.set(mergedUrl,target);
+     own.reads.push({data:source,call:read,line:call.line,resultLine:read.resultLine});
+    }
+    continue;
+   }
    for(const other of unique){
     if(other===target)continue;
     if(other.complete)target.complete=true;
@@ -76,20 +87,27 @@ function referenceProjects(sources,project){
    if(mergedUuid)byUuid.set(mergedUuid,target);
    if(mergedId)byId.set(mergedId,target);
    if(mergedUrl)byUrl.set(mergedUrl,target);
-   if(target.own)continue;
    if(complete){
     target.complete=true;
-    target.reads.push({data:source,line:call.line,resultLine:read.resultLine});
+    target.reads.push({data:source,call:read,line:call.line,resultLine:read.resultLine});
    }
    continue;
   }
-  const entry={id:mergedId,uuid:mergedUuid,url:mergedUrl,complete,reads:complete?[{data:source,line:call.line,resultLine:read.resultLine}]:[]};
+  const entry={id:mergedId,uuid:mergedUuid,url:mergedUrl,complete,reads:complete?[{data:source,call:read,line:call.line,resultLine:read.resultLine}]:[]};
   if(mergedUuid)byUuid.set(mergedUuid,entry);
   if(mergedId)byId.set(mergedId,entry);
   if(mergedUrl)byUrl.set(mergedUrl,entry);
  }
+ const confirmedBefore=r=>Boolean(own?.reads.some(o=>
+  before(o.data,o.resultLine,r.data,r.call)&&
+  ownWrites.every(w=>before(r.data,r.resultLine,w.data,w)||before(w.data,w.resultLine,o.data,o.call))
+ ));
  const verified=new Map();
- for(const [uuid,entry] of byUuid)if(!entry.own&&entry.complete&&entry.reads.length)verified.set(uuid,entry);
+ for(const [uuid,entry] of byUuid){
+  if(entry.own||!entry.complete||!entry.reads.length)continue;
+  const reads=entry.reads.filter(confirmedBefore);
+  if(reads.length)verified.set(uuid,{...entry,reads});
+ }
  return verified;
 }
 function referencesBefore(refs,cutoff){
@@ -1165,7 +1183,11 @@ function inheritedRecordCheck(request,write,data,dump,exchange,createProject){
   reply.expected.forward!==grant.scope||!grantBinds(granted,reply))throw new Error('consent not bound to the owner forward words');
  // A decision consent never carries the real forward words into Linear.
  if(granted.kind==='decision'&&[body,bodyOf(grantRow)].some(text=>quotes(proseLines(text).join('\n'),reply.reply.trim())))throw new Error('record quotes the owner reply outside fences');
- compareField('body',writeBody(found.write),bodyOf(grantRow),idOf(grantRow),dump.project,referencesBefore(referenceProjects(sources,dump.project),found.write));
+ const ownProjectWrites=dump.project?.uuid?sources.flatMap(source=>source.calls.filter(c=>/__(?:save|create)_project$/.test(c.name)).flatMap(c=>{
+  try{const w=resultFor(source.host,c,source.rows);return idOf(w.value)===dump.project.uuid||(text(dump.project.id)&&w.value?.id===dump.project.id)?[{...w,data:source}]:[];}
+  catch(error){if(error instanceof MissingEvidence)return [];throw error;}
+ })):[];
+ compareField('body',writeBody(found.write),bodyOf(grantRow),idOf(grantRow),dump.project,referencesBefore(referenceProjects(sources,dump.project,ownProjectWrites),found.write));
  // Between the forward words and this record only plain continuations may be owner replies.
  for(const [index,source] of sources.entries())for(const e of source.exchanges??[]){
   if(index<found.index||e.inherited||e===reply||(index===found.index&&e.replyLine<found.write.line)||(source===data&&e.replyLine>=write.line))continue;
@@ -1415,7 +1437,8 @@ export function verifyRecords(request){
    writes.push(write);
   }
   const dump=readRecordDump(request.dumpDir,request.project,request.projectName);
-  const refProjects=referenceProjects(scenarios,dump.project);
+  const ownProjectWrites=dump.project?.uuid?writes.filter(w=>!w.seed&&/__(?:save|create)_project$/.test(w.name)&&(idOf(w.value)===dump.project.uuid||(text(dump.project.id)&&w.value?.id===dump.project.id))):[];
+  const refProjects=referenceProjects(scenarios,dump.project,ownProjectWrites,seedEndLine>0?{data,line:seedEndLine}:null);
   dump.refProjects=refProjects;
   if(!request.dumpTrace)missing('fresh native dump trace required');
   if(request.dumpTrace){

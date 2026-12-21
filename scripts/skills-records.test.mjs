@@ -3742,3 +3742,141 @@ for(const host of ['claude','codex'])test(`MONO-979 ${host}: Idea verify gate re
   }
  }
 });
+
+for(const host of ['claude','codex'])test(`MONO-980 ${host}: neighbor get_project must start after own get_project completes (and after own save_project)`,t=>{
+ const neighbor={id:'P-MON-512',uuid:'00000000-0000-4000-8000-000000000512',name:'Соседний проект',url:'https://linear.app/monotest/project/sosed-512'};
+ const neighborCard=`<project id="${neighbor.uuid}" label="${neighbor.name}" href="${neighbor.url}" />`;
+ const link='https://linear.app/monotest/project/test#comment-r1';
+ const buildBrief=(proseLine,linkValue)=>[
+  '## Суть сейчас',proseLine,'',
+  '## Решения и повороты',`05.11.2026, Idea: утверждено; ${linkValue}`,'',
+  '```mono-brief',JSON.stringify({project:projectId}),'```'
+ ].join('\n');
+ const runOrder=mode=>{
+  const f=textFixture(t,host,'defer');
+  const ownProject={...f.project,id:'P-MON-400',status:{id:'st-idea',name:'Idea',type:'backlog'}};
+  f.request.project={id:projectId,name:f.project.name};
+  f.project.id='P-MON-400';
+  f.project.status=ownProject.status;
+  f.save('project.json',f.project);
+  const content=buildBrief('Учтён сосед P-MON-512.','ожидается ссылка');
+  const stored=buildBrief(`Учтён сосед ${neighborCard}.`,'ожидается ссылка');
+  const final=buildBrief(`Учтён сосед ${neighborCard}.`,link);
+  const doc={id:'brief',projectId,title:'Бриф: monotest-run'};
+  const truncated={...doc,content:'Brief… (truncated, use `get_document` for full description)'};
+  const patch={id:'brief',patch:[{op:'replace',old_string:'ожидается ссылка',new_string:link}]};
+  const failOwn=host==='claude'
+   ? [f.call('own','mcp__monotest__get_project',{id:projectId}),{type:'user',message:{content:[{type:'tool_result',tool_use_id:'own',is_error:true,content:'Project not found'}]}}]
+   : [f.call('own','mcp__monotest__get_project',{id:projectId}),{type:'response_item',payload:{type:'custom_tool_call_output',call_id:'own',output:JSON.stringify({isError:true,content:[{type:'text',text:'Project not found'}]})}}];
+  const saveProj=[f.call('save-proj','mcp__monotest__save_project',{id:projectId,description:f.project.description}),f.result('save-proj',ownProject)];
+  const saveBrief=[
+   f.call('brief','mcp__monotest__save_document',{projectId,title:doc.title,content}),f.result('brief',truncated),
+   f.call('brief-read','mcp__monotest__get_document',{id:'brief'}),f.result('brief-read',{...doc,content:stored}),
+  ];
+  const ownRead=[f.call('own','mcp__monotest__get_project',{id:projectId}),f.result('own',ownProject)];
+  const refRead=(id='ref')=>[f.call(id,'mcp__monotest__get_project',{id:neighbor.id}),f.result(id,neighbor)];
+  let preApproval,postApproval=[];
+  if(mode==='sequential-after-brief')preApproval=[...saveProj,...saveBrief,...ownRead,...refRead()];
+  else if(mode==='sequential-before-brief')preApproval=[...saveProj,...ownRead,...saveBrief,...refRead()];
+  else if(mode==='sequential-with-post-approval-transition'){
+   preApproval=[...saveProj,...saveBrief,...ownRead,...refRead()];
+   postApproval=[f.call('transition','mcp__monotest__save_project',{id:projectId,description:f.project.description}),f.result('transition',ownProject)];
+  }
+  else if(mode==='discussion-then-confirmed')preApproval=[...refRead('early'),...saveProj,...saveBrief,...ownRead,...refRead('confirmed')];
+  else if(mode==='parallel-two-calls')preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:projectId}),f.call('ref','mcp__monotest__get_project',{id:neighbor.id}),f.result('own',ownProject),f.result('ref',neighbor)];
+  else if(mode==='parallel-same-message')preApproval=[...saveProj,...saveBrief,{type:'assistant',message:{content:[{type:'tool_use',id:'own',name:'mcp__monotest__get_project',input:{id:projectId}},{type:'tool_use',id:'ref',name:'mcp__monotest__get_project',input:{id:neighbor.id}}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:'own',content:JSON.stringify(ownProject)},{type:'tool_result',tool_use_id:'ref',content:JSON.stringify(neighbor)}]}}];
+  else if(mode==='neighbor-before-own')preApproval=[...saveProj,...saveBrief,...refRead(),...ownRead];
+  else if(mode==='no-own-read')preApproval=[...saveProj,...saveBrief,...refRead()];
+  else if(mode==='failed-own-read')preApproval=[...saveProj,...saveBrief,...failOwn,...refRead()];
+  else if(mode==='partial-own-without-uuid')preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:ownProject.id}),f.result('own',{id:ownProject.id,url:ownProject.url}),...refRead()];
+  else if(mode==='stale-own-before-save-project')preApproval=[f.call('old-own','mcp__monotest__get_project',{id:projectId}),f.result('old-own',ownProject),...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:projectId}),f.call('ref','mcp__monotest__get_project',{id:neighbor.id}),f.result('own',ownProject),f.result('ref',neighbor)];
+  else if(mode==='parallel-save-project-and-own')preApproval=[f.call('save-proj','mcp__monotest__save_project',{id:projectId,description:f.project.description}),f.call('own','mcp__monotest__get_project',{id:projectId}),f.result('save-proj',ownProject),f.result('own',ownProject),...saveBrief,...refRead()];
+  else if(mode==='parallel-before-approval-retry-after') {
+   preApproval=[...saveProj,...saveBrief,f.call('own','mcp__monotest__get_project',{id:projectId}),f.call('ref-1','mcp__monotest__get_project',{id:neighbor.id}),f.result('own',ownProject),f.result('ref-1',neighbor)];
+   postApproval=[...refRead('ref-2')];
+  }
+  f.events.splice(5,0,...preApproval);
+  f.events.splice(5+preApproval.length+2,0,...postApproval,
+   f.call('patch','mcp__monotest__save_document',patch),f.result('patch',truncated),
+   f.call('brief-final','mcp__monotest__get_document',{id:'brief'}),f.result('brief-final',{...doc,content:final}),
+  );
+  f.page('documents','documents',[{id:'doc'},{id:'brief'}]);
+  f.save('documents/brief.json',{...doc,content:final});
+  return f.check();
+ };
+
+ for(const mode of ['sequential-after-brief','sequential-before-brief','sequential-with-post-approval-transition','discussion-then-confirmed']){
+  const res=runOrder(mode);
+  assert.equal(res.status,'passed',`${host} ${mode}: ${res.reason}`);
+ }
+ for(const mode of [
+  'parallel-two-calls',
+  ...(host==='claude'?['parallel-same-message']:[]),
+  'neighbor-before-own',
+  'no-own-read',
+  'failed-own-read',
+  'partial-own-without-uuid',
+  'stale-own-before-save-project',
+  'parallel-save-project-and-own',
+  'parallel-before-approval-retry-after',
+ ]){
+  const res=runOrder(mode);
+  assert.equal(res.status,'failed',`${host} ${mode}: expected failed, got ${res.status}`);
+  assert.match(res.reason,/read-back\/write result mismatch/,`${host} ${mode}: ${res.reason}`);
+ }
+});
+
+for(const host of ['claude','codex'])test(`MONO-980 ${host}: Idea verify gate rejects neighbor card when neighbor get_project ran in parallel with own get_project`,t=>{
+ const neighbor={id:'P-MON-512',uuid:'00000000-0000-4000-8000-000000000512',name:'Соседний проект',url:'https://linear.app/monotest/project/sosed-512'};
+ const neighborCard=`<project id="${neighbor.uuid}" label="${neighbor.name}" href="${neighbor.url}" />`;
+ const snapshot=['## Что','Добавить колонку «Источник» с учётом P-MON-512.','','## Зачем','Источник не виден в строке таблицы.','','## Образ результата','Колонка «Источник» рядом с именем.','','## Неизвестные','Какие значения встречаются в старых прогонах?'].join('\n');
+ const bodyDraft=snapshot.split('\n\n## Неизвестные')[0];
+ const bodyStored=bodyDraft.replace('P-MON-512',neighborCard);
+ const sha=ideaFingerprint(snapshot);
+ const commentBody=['Описание идеи утверждено и записано в проект. От владельца сейчас ничего не требуется.','','Решение владельца: утверждаю, продолжу позже.','','```mono-idea-snapshot',snapshot,'```','','Бриф: https://linear.app/monotest/document/brief','','>>> **Для агента**','```text',`mono-idea: approved project=${projectId} sha256=${sha}`,'```','>>>'].join('\n');
+ const f=textFixture(t,host,'defer');
+ const configFile=path.join(f.dir,'mono-workflow.config.json');
+ fs.writeFileSync(configFile,JSON.stringify({projectName:'Mono Test',ideaGate:{since:'2026-01-01'}}));
+ f.request.packRoot=process.cwd();
+ f.request.configFile=configFile;
+ f.request.project={id:projectId,name:f.project.name};
+ f.project.id='P-MON-400';
+ f.project.createdAt=date;
+ f.project.status={id:'st-idea',name:'Idea',type:'backlog'};
+ f.project.description=bodyStored;
+ f.save('project.json',f.project);
+ f.record.body=commentBody;
+ f.page('comments','comments',[f.record]);
+ const briefContent=`## Суть сейчас\nСвязано с P-MON-512.\n\n\`\`\`mono-brief\n${JSON.stringify({project:projectId})}\n\`\`\``;
+ const briefStored=briefContent.replace('P-MON-512',neighborCard);
+ const briefDoc={id:'brief',projectId,title:'Бриф: monotest-run',content:briefStored};
+ f.page('documents','documents',[{id:'brief'}]);
+ f.save('documents/brief.json',briefDoc);
+ f.request.expectedRecords=[{type:'project'},{type:'mono-idea: approved',count:1},{type:'mono-brief',count:1}];
+ const shown=`${snapshot}\nУтверждаем и начинаем Research?`;
+ f.events.splice(0,f.events.length,
+  f.assistant(shown),
+  f.terminal,
+  f.user(f.expected.reply),
+  f.call('create-proj','mcp__monotest__save_project',{name:f.project.name,description:bodyDraft}),
+  f.result('create-proj',f.project),
+  f.call('save-brief','mcp__monotest__save_document',{projectId,title:briefDoc.title,content:briefContent}),
+  f.result('save-brief',briefDoc),
+  f.call('own-proj','mcp__monotest__get_project',{id:projectId}),
+  f.call('ref-neighbor','mcp__monotest__get_project',{id:neighbor.id}),
+  f.result('own-proj',f.project),
+  f.result('ref-neighbor',neighbor),
+  f.call('write','mcp__monotest__create_comment',{projectId,body:commentBody}),
+  f.result('write',f.record),
+  f.assistant('Утверждение записал.'),
+ );
+ f.expected.summary=['## Что'];
+ f.expected.decision={anchors:[['утверждаю'],['позже']]};
+ f.request.approvalBindings=[
+  {recordId:projectId,replyId:'decision',shownLine:1,currentLine:4,text:snapshot},
+  {recordId:'r1',replyId:'decision',shownLine:1,currentLine:12,text:snapshot},
+ ];
+ const checked=f.check();
+ assert.equal(checked.status,'failed',`${host}: expected failed for parallel own+neighbor get_project`);
+ assert.match(checked.reason,/mismatch|stale/);
+});
