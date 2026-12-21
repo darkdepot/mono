@@ -1347,7 +1347,8 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     let freeze = cleanFreeze();
     const runAndSettleHost = async spec => {
       let state;
-      const result = await runHostVerification(spec, repo, head, evidenceRoot, request.collectionId, request.pins.file, value => { state = value; });
+      const runHost = io.runHostVerification ?? runHostVerification;
+      const result = await runHost(spec, repo, head, evidenceRoot, request.collectionId, request.pins.file, value => { state = value; });
       if (result.busy === undefined && result.host === true) {
         // Settled under launch.lock from the live snapshot: touched evidence is put back or quarantined, then the
         // contract and history are read again with the attempt reservation still held (MONO-482 review: no decision

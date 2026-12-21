@@ -2,14 +2,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import test from "./test-fixtures/shard.mjs";
 import { atomicJson, digest, REVIEW_PRODUCER } from "./runtime.mjs";
 import { effectivePins, sha256File } from "./orchestrator/command-state.mjs";
 import {
   admitRound,
+  hostRunMarker,
   hostRunsInProgress,
   inFlight,
+  openHostRun,
   readCiFallback,
   readCiVerified,
   readLedger,
@@ -592,6 +594,26 @@ test("MONO-885 U10 & R3: worker fallback without hostVerification records fallba
   assert.match(noHost.reason, /host verification unavailable and worker verification is not allowed/);
 });
 
+// Runs the configured command in a clean detached checkout while opening the
+// real host-run marker, so U8 keeps proving red-CI override even when verify.mjs
+// executes inside a macOS Seatbelt sandbox (where nested sandbox-exec is denied).
+async function localRunHost(expected, repo, head, evidenceRoot, collectionId, pinsFile, onMarker) {
+  openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
+  const checkout = fs.mkdtempSync(path.join(os.tmpdir(), "mono-ci-host-co-"));
+  const log = hostRunMarker(evidenceRoot, collectionId).replace(/\.running$/, ".log");
+  const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+  try {
+    execFileSync("git", ["clone", "-q", repo, checkout], { env: gitEnv, stdio: "ignore" });
+    execFileSync("git", ["checkout", "-q", "--detach", head], { cwd: checkout, env: gitEnv, stdio: "ignore" });
+    const res = spawnSync(expected.command, expected.args, { cwd: checkout, encoding: "utf8" });
+    const output = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+    fs.writeFileSync(log, output);
+    return { command: expected.command, args: expected.args, host: true, head, exitCode: res.status ?? 1, log, tail: output.slice(-4000) };
+  } finally {
+    fs.rmSync(checkout, { recursive: true, force: true });
+  }
+}
+
 test("MONO-885 U8: red CI during host verification fallback overrides local host pass in gate.mjs", async t => {
   const env = makeCollectorEnv(t, { hostVerification: true, ciVerification: CI_PIN, verification: PASS_CMD });
   const h1 = env.commit("a.txt", "round1\n");
@@ -604,6 +626,7 @@ test("MONO-885 U8: red CI during host verification fallback overrides local host
   await assert.rejects(
     () => verifyPreflight({ ...reqRed, collect: true }, null, false, {
       readCiChecks: () => [makeRun({ id: 920, name: "validate", head, conclusion: "failure" })],
+      runHostVerification: localRunHost,
     }),
     /red CI overrides local host pass/,
   );
@@ -620,6 +643,7 @@ test("MONO-885 U8: red CI during host verification fallback overrides local host
   await assert.rejects(
     () => verifyPreflight({ ...reqCancelled, collect: true }, null, false, {
       readCiChecks: () => [makeRun({ id: 921, name: "validate", head, conclusion: "cancelled" })],
+      runHostVerification: localRunHost,
     }),
     /concluded cancelled.*red CI overrides local host pass/,
   );
@@ -630,6 +654,7 @@ test("MONO-885 U8: red CI during host verification fallback overrides local host
   const admOk = admitRound(env.root, "MONO-885", 1, reqOk);
   const okResult = await verifyPreflight({ ...reqOk, collect: true }, null, false, {
     readCiChecks: () => [makeRun({ id: 922, name: "validate", head, status: "in_progress", conclusion: null })],
+    runHostVerification: localRunHost,
   });
   recordResult(env.root, "MONO-885", 1, admOk, { status: "done" });
   assert.match(okResult.reason, /review clean/);
