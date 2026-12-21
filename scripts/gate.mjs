@@ -603,11 +603,9 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       for (const key of GIT_ROUTING) delete env[key];
       Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
       preparing = "host verification sandbox";
-      const pins = pinsFile ? readJson(pinsFile) : null;
-      if (pins) {
-        const grants = [...(pins.workerWritableRoots ?? []), ...workerGrants(pins.root)];
-        decisionRoots(grants);
-      }
+      const pins = pinsFile && fs.lstatSync(pinsFile, { throwIfNoEntry: false }) ? readJson(pinsFile) : null;
+      const grants = [...(pins?.workerWritableRoots ?? []), ...workerGrants(pins?.root)];
+      decisionRoots(grants);
       sandbox = hostVerificationSandbox(checkout, tempRoot);
       probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
       if (macOnly || (mono && process.platform === "darwin")) {

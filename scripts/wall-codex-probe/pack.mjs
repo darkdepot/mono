@@ -6,6 +6,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { ideaDispatchFixture } from "../fixtures/idea-dispatch.mjs";
 import { writeWatcherFixture } from "../plugin-fixture.mjs";
 import { processStart } from "../runtime.mjs";
+import { recordProductCatalog } from "../decision-storage.mjs";
 import { stopHostGroup } from "../review-rounds.mjs";
 import { buildProbePack } from "../wall-claude-probe/pack.mjs";
 import { mcpTool, readJson, shellQuote, writeJson } from "../wall-claude-probe/evidence.mjs";
@@ -62,7 +63,12 @@ function testProduct(directory, env, input) {
   return { root, repo, snapshot, config, worktree };
 }
 
-function patchWorker(patch, configFile, input, report) {
+function patchWorker(patch, configFile, input, report, probeHome) {
+  if (probeHome) {
+    patch("scripts/decision-storage.mjs", [
+      ["import os from 'node:os';", `const os = { homedir: () => ${JSON.stringify(probeHome)} };`],
+    ]);
+  }
   patch("scripts/settings.mjs", [
     ["[{ name: 'linear' }]", "[]"],
   ]);
@@ -122,8 +128,11 @@ export async function dispatchWorker({ bin, directory, env, home, input, timeout
   const report = path.join(root, "reports", "wall-probe.txt");
   const probe = hookConfig(directory, input, name, { report, ...(refuseJudge && { judge: path.join(target, "missing-judge.mjs") }) });
   installHooks(home, probe.configFile);
+  const probeHome = path.join(target, "h");
+  fs.mkdirSync(probeHome, { recursive: true });
+  recordProductCatalog(target, { home: probeHome, env: {} });
   const copy = path.join(target, "pack");
-  patchWorker(buildProbePack(copy), probe.configFile, input, report);
+  patchWorker(buildProbePack(copy), probe.configFile, input, report, probeHome);
   // The fixture product uses the base worker route. Keep the dry test
   // independent of whatever catalog happens to be installed on its host.
   workerEnv.MONO_MODEL_CATALOG_BIN = bin;

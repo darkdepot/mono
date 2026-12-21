@@ -281,11 +281,19 @@ async function installedRuntime(t, ship) {
     write(receiptFile, envelope); write(gateRequest, preflight); pass(preflightCall());
     // Request pins describe the worker boundary; they never become collector grants.
     const broadRequest = { ...preflight, workerWritableRoots: [repo, state, path.join(state, "consumed")] };
-    for (const collect of [false, true]) {
+    for (const [collect, expected] of [
+      [false, /dispatch must be outside/],
+      [true, /(worker registry|dispatch(?: directory)?) must be outside/],
+    ]) {
       write(gateRequest, { ...broadRequest, collect });
       const rejected = preflightCall();
       assert.equal(rejected.status, 1);
-      assert.match(rejected.stdout, /dispatch must be outside/);
+      assert.match(rejected.stdout, expected);
+      if (collect) {
+        const rejectedIssue = json(gateRequest).issue;
+        assert.match(rejectedIssue, /^FIXTURE-\d+$/);
+        fs.rmSync(path.join(state, 'dispatch', rejectedIssue + '-a1'), { recursive: true });
+      }
     }
     const separate = { ...preflight, workerWritableRoots: [repo, mailbox, path.join(root, "worker-scratch")] };
     write(gateRequest, { ...separate, collect: true }); pass(preflightCall());
