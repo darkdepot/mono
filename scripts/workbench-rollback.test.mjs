@@ -1297,6 +1297,7 @@ test('T4.8: Astra round-2 regression (#1): late chat B with completed main turn 
   const r2Promise = f.runInstall('v1.2.0', {
     checkLiveClaudeAlive: true,
     isPidAlive: pid => livePids.has(pid),
+    readClock: () => makeClock(100),
     u5PollIntervalMs: 30,
   });
 
