@@ -549,25 +549,30 @@ async function installMultiPlace(input, overrides = {}) {
       }
       const history = fs.existsSync(installDir) ? fs.readdirSync(installDir).filter(file => /^v.*\.json$/.test(file) && !file.endsWith('.progress.json')).map(file => installRecord(path.join(installDir, file))).sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : [];
       const profiles = claudeProfiles(options.home);
-      const discovered = wb?.dirs ?? [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles];
+      const activeCodex = path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex'));
+      const retired = history.flatMap(record => optional(path.join(installDir, `${record.tag}.progress.json`), {}).removedPlaces ?? []);
+      const required = wb ? [...wb.dirs, activeCodex] : [];
+      const exclude = options.removePlaces.map(wb ? profilePath : value => path.resolve(value));
+      if (exclude.some(dir => required.includes(dir) || wb && dir === profilePath(activeCodex))) throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
+      const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].map(dir => path.resolve(dir)).filter(dir => !required.includes(dir)).concat(exclude))];
+      const isRemoved = dir => removed.includes(path.resolve(dir));
+      result.removedPlaces = removed;
+      const discovered = (wb?.dirs ?? [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles])
+        .filter(dir => !isRemoved(dir));
       places = [...new Map(discovered.map(place => [resolvedLocation(path.resolve(place)), { kind: 'claude', place: path.resolve(place) }])).values()];
-      places.push({ kind: 'codex', place: path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex')) });
-      if (places.some(place => resolvedLocation(place.place) === resolvedLocation(places.at(-1).place) && place.kind !== places.at(-1).kind)) throw new Error('Claude and Codex places must be separate directories');
-      const activeCodex = places.at(-1).place;
+      if (!isRemoved(activeCodex)) {
+        places.push({ kind: 'codex', place: activeCodex });
+        if (places.some(place => resolvedLocation(place.place) === resolvedLocation(places.at(-1).place) && place.kind !== places.at(-1).kind)) throw new Error('Claude and Codex places must be separate directories');
+      }
       const remembered = [...history.flatMap(record => record.places), ...(baseline?.places ?? [])];
       for (const prior of remembered) {
+        if (isRemoved(prior.place)) continue;
         const current = places.find(place => resolvedLocation(place.place) === resolvedLocation(prior.place));
         if (current && current.kind !== prior.kind) throw new Error('Claude and Codex places must be separate directories');
         if (current) current.place = prior.place;
         if (!current) places.push({ kind: prior.kind, place: prior.place });
       }
-      const retired = history.flatMap(record => optional(path.join(installDir, `${record.tag}.progress.json`), {}).removedPlaces ?? []);
-      const required = wb ? [...wb.dirs, activeCodex] : [];
-      const exclude = options.removePlaces.map(wb ? profilePath : value => path.resolve(value));
-      if (exclude.some(dir => required.includes(dir))) throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
-      const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].filter(dir => !required.includes(dir)).concat(exclude))];
-      result.removedPlaces = removed;
-      places = places.filter(place => !removed.includes(place.place));
+      places = places.filter(place => !isRemoved(place.place));
       if (wb) {
         const rememberedProfiles = places.filter(p => p.kind === 'claude' && !wb.dirs.includes(p.place));
         if (rememberedProfiles.length) {
@@ -602,7 +607,7 @@ async function installMultiPlace(input, overrides = {}) {
       }
       const additions = baseline ? places.filter(place => !baseline.places.some(prior => prior.place === place.place)) : [];
       if (additions.length && (!['installed', 'rolled-back'].includes(progress.outcome) ||
-          baseline.places.some(prior => !removed.includes(prior.place) && !progress.places?.some(place => place.place === prior.place))))
+          baseline.places.some(prior => !isRemoved(prior.place) && !progress.places?.some(place => place.place === prior.place))))
         throw new Error('finish the incomplete installation before adding places');
       for (const place of places) if (!fs.existsSync(place.place) && remembered.some(prior => prior.place === place.place)) {
         const pendingCreate = baseline?.places.some(prior => prior.place === place.place && prior.existed === false) &&
@@ -610,7 +615,7 @@ async function installMultiPlace(input, overrides = {}) {
           !progress.intents.some(intent => intent.place === place.place && intent.result) && !history.some(record => record.tag !== expected.tag && record.places.some(prior => prior.place === place.place));
         if (!pendingCreate) throw new Error(`remembered place disappeared: ${place.place}; requires --remove-place`);
       }
-      const localCopies = () => pluginCopies([...profiles.filter(dir => !removed.includes(dir)), ...places.filter(place => place.kind === 'claude').map(place => place.place)],
+      const localCopies = () => pluginCopies([...profiles.filter(dir => !isRemoved(dir)), ...places.filter(place => place.kind === 'claude').map(place => place.place)],
         places.filter(place => place.kind === 'codex'), options.env);
       result.localCopies = localCopies();
       const before = places.map(place => ({ ...place, entries: installedEntries(place, options.env, options.wave) }));

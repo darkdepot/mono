@@ -3978,3 +3978,89 @@ test('Antigravity Workbench downgrade to 0.75.4-like release never adds packRoot
       NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' });
   assert.equal(legacyLaunchAfterOnly.status, 0, legacyLaunchAfterOnly.stderr);
 });
+
+test('MONO-904 excluded historical Claude profile aliasing an active profile never displaces it (Workbench)', async t => {
+  const f = workbenchFixture(t);
+  const claudeOld = path.join(f.home, '.claude-old');
+  addClaudeProfile(f, claudeOld);
+  assert.equal((await f.run()).outcome, 'installed');
+  addRelease(f, '1.3.0');
+  // Replace the retired ~/.claude-old directory with a symlink pointing to active ~/.claude-depot.
+  fs.rmSync(claudeOld, { recursive: true, force: true });
+  fs.symlinkSync(f.profiles[1], claudeOld);
+  f.env.CLAUDE_CONFIG_DIR = f.profiles[1];
+  const result = await f.run({ tag: 'v1.3.0', removePlaces: [claudeOld] });
+  assert.equal(result.outcome, 'installed', result.reason ?? JSON.stringify(result));
+  assert.deepEqual(result.places.map(p => [p.place, p.actual, p.verified]),
+    [[f.profiles[0], '1.3.0', true], [f.profiles[1], '1.3.0', true], [f.env.CODEX_HOME, '1.3.0', true]]);
+  assert.deepEqual(Object.keys(read(f.ready).packRoots), ['claude', 'claude-depot']);
+  assert.equal(releaseCheck(f, result, '1.3.0').status, 0);
+
+  // Even when retired profiles live outside ~/.claude* (including via a leaf symlink,
+  // a parent symlink to HOME, or a cross-kind symlink to active Codex) and no --remove-place
+  // is passed for them on the next release, history retirement keeps them from displacing
+  // or colliding with active Workbench places.
+  const externalAlias = path.join(f.tmp, 'legacy-claude-alias');
+  fs.symlinkSync(f.profiles[1], externalAlias);
+  const oldHomeLink = path.join(f.tmp, 'old-home-link');
+  fs.symlinkSync(f.home, oldHomeLink);
+  const parentAliased = path.join(oldHomeLink, path.basename(f.profiles[1]));
+  const codexCrossAlias = path.join(f.tmp, 'legacy-claude-to-codex');
+  fs.symlinkSync(f.env.CODEX_HOME, codexCrossAlias);
+  const v120 = read(path.join(f.root, 'landing/install/v1.2.0.json'));
+  for (const place of [externalAlias, parentAliased, codexCrossAlias])
+    v120.places.push({ kind: 'claude', place, existed: true, previous: null });
+  atomicJson(path.join(f.root, 'landing/install/v1.2.0.json'), v120);
+  const v130Progress = read(f.progress('1.3.0'));
+  v130Progress.removedPlaces = [...new Set([...(v130Progress.removedPlaces ?? []), externalAlias, parentAliased, codexCrossAlias])];
+  atomicJson(f.progress('1.3.0'), v130Progress);
+  addRelease(f, '1.4.0');
+  const next = await f.run({ tag: 'v1.4.0', removePlaces: [path.join(oldHomeLink, path.basename(claudeOld))] });
+  assert.equal(next.outcome, 'installed', next.reason ?? JSON.stringify(next));
+  assert.deepEqual(next.places.map(p => [p.place, p.actual, p.verified]),
+    [[f.profiles[0], '1.4.0', true], [f.profiles[1], '1.4.0', true], [f.env.CODEX_HOME, '1.4.0', true]]);
+
+  // Excluding a required Codex place via a parent symlink alias is still refused.
+  const refused = await f.run({ tag: 'v1.4.0', removePlaces: [claudeOld, path.join(oldHomeLink, path.basename(f.env.CODEX_HOME))] });
+  assert.equal(refused.outcome, 'stopped', JSON.stringify(refused));
+  assert.match(refused.reason, /обязательный профиль или Codex/);
+});
+
+test('MONO-904 retired historical Claude or Codex alias never displaces active non-Workbench places', async t => {
+  const f = fixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+
+  // Retire profiles[1], then point it via symlink at active profiles[0] and install v1.2.0.
+  fs.rmSync(f.profiles[1], { recursive: true, force: true });
+  assert.equal((await f.run({ removePlaces: [f.profiles[1]] })).outcome, 'installed');
+  fs.symlinkSync(f.profiles[0], f.profiles[1]);
+  addRelease(f, '1.2.0');
+  const updated = await f.run({ tag: 'v1.2.0' });
+  assert.equal(updated.outcome, 'installed', updated.reason ?? JSON.stringify(updated));
+  assert.deepEqual(updated.places.map(p => [p.place, p.actual, p.verified]),
+    [[f.profiles[0], '1.2.0', true], [f.env.CODEX_HOME, '1.2.0', true]]);
+
+  // Retire an old Codex symlinked to active Codex AND a retired profile whose parent
+  // later becomes a symlink to HOME — neither displaces nor drops active places.
+  const oldCodex = f.env.CODEX_HOME;
+  const newCodex = path.join(f.home, '.codex-new');
+  fs.mkdirSync(newCodex, { recursive: true });
+  f.env.CODEX_HOME = newCodex;
+  const oldHomeLink = path.join(f.tmp, 'old-home-link');
+  fs.symlinkSync(f.home, oldHomeLink);
+  const retiredParentAlias = path.join(oldHomeLink, path.basename(f.profiles[0]));
+  const v110 = read(path.join(f.root, 'landing/install/v1.1.0.json'));
+  v110.places.push({ kind: 'claude', place: retiredParentAlias, existed: true, previous: null });
+  atomicJson(path.join(f.root, 'landing/install/v1.1.0.json'), v110);
+  const v120ProgressFile = path.join(f.root, 'landing/install/v1.2.0.progress.json');
+  const v120Progress = read(v120ProgressFile);
+  v120Progress.removedPlaces = [...new Set([...(v120Progress.removedPlaces ?? []), retiredParentAlias])];
+  atomicJson(v120ProgressFile, v120Progress);
+  addRelease(f, '1.3.0');
+  fs.rmSync(oldCodex, { recursive: true, force: true });
+  fs.symlinkSync(newCodex, oldCodex);
+  const codexMoved = await f.run({ tag: 'v1.3.0', removePlaces: [oldCodex] });
+  assert.equal(codexMoved.outcome, 'installed', codexMoved.reason ?? JSON.stringify(codexMoved));
+  assert.deepEqual(codexMoved.places.map(p => [p.place, p.actual, p.verified]),
+    [[f.profiles[0], '1.3.0', true], [newCodex, '1.3.0', true]]);
+});
