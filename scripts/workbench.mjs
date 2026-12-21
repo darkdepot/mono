@@ -1111,3 +1111,6 @@ if (isMain(import.meta.url)) {
     process.exitCode = 1;
   }
 }
+
+// The isolated transition probe supplies its own verified session context.
+export { before, inspect, uniqueDefinition };
