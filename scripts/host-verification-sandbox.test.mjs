@@ -843,29 +843,30 @@ test("release frees a device that stays busy for nine retries and is free on the
 test("release recognizes /var vs /private/var and /System/Volumes/Data image spellings and preserves files on detach failure", {
   skip: process.platform !== "darwin" && "macOS only",
 }, t => {
-  const { checkout } = layout(t);
+  const { root, checkout } = layout(t);
   const parent = path.dirname(checkout);
-  t.mock.method(os, "userInfo", () => ({ homedir: parent }));
-  const realImage = fs.realpathSync(path.dirname(checkout)) + "/" + path.basename(checkout) + ".sparseimage";
-  const spellings = [];
-  if (realImage.startsWith("/Users/")) spellings.push("/System/Volumes/Data" + realImage);
-  if (realImage.startsWith("/private/var/")) spellings.push(realImage.slice("/private".length));
-  // Also test /var -> /private/var explicitly through a symlinked directory when checkout is under /Users.
-  const varDir = fs.mkdtempSync("/var/tmp/mono-var-spell-");
-  t.after(() => fs.rmSync(varDir, { recursive: true, force: true }));
-  const varCheckout = path.join(varDir, "run.checkout");
-  const privateCheckout = "/private" + varCheckout;
+  const realDir = fs.realpathSync(parent);
+  const baseImage = path.basename(checkout) + ".sparseimage";
+  const realImage = path.join(realDir, baseImage);
+  const aliasDir = path.join(root, "var-alias");
+  fs.symlinkSync(parent, aliasDir);
   const cases = [
-    ...spellings.map(listed => ({ checkout, listed })),
-    { checkout: privateCheckout, listed: varCheckout + ".sparseimage" },
+    { listed: path.join(aliasDir, baseImage), mockVarDir: null },
+    { listed: path.join("/var/mono-spell", baseImage), mockVarDir: "/var/mono-spell" },
   ];
+  if (realImage.startsWith("/Users/")) cases.push({ listed: "/System/Volumes/Data" + realImage, mockVarDir: null });
+  if (/^\/private\/(?:var|tmp)\//.test(realImage)) cases.push({ listed: realImage.slice("/private".length), mockVarDir: null });
   for (const item of cases) {
     t.mock.method(os, "userInfo", () => ({ homedir: parent }));
     const mount = fs.mkdtempSync(path.join(parent, ".mv"));
-    const image = item.checkout + ".sparseimage", record = item.checkout + ".mount";
+    const image = checkout + ".sparseimage", record = checkout + ".mount";
     fs.writeFileSync(image, "fixture");
     fs.writeFileSync(record, mount, { mode: 0o600 });
     t.mock.method(Atomics, "wait", () => "timed-out");
+    if (item.mockVarDir) {
+      const originalRealpath = fs.realpathSync;
+      t.mock.method(fs, "realpathSync", (file, ...args) => file === item.mockVarDir ? realDir : originalRealpath(file, ...args));
+    }
     const original = childProcess.execFileSync;
     let detaches = 0;
     t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
@@ -878,7 +879,7 @@ test("release recognizes /var vs /private/var and /System/Volumes/Data image spe
     });
     syncBuiltinESMExports();
     try {
-      assert.throws(() => releaseVerificationVolume(item.checkout), /still attached as \/dev\/disk95, volume unmounted at its mount point/);
+      assert.throws(() => releaseVerificationVolume(checkout), /still attached as \/dev\/disk95, volume unmounted at its mount point/);
       assert.equal(detaches, 30);
       for (const file of [mount, image, record]) assert.equal(fs.existsSync(file), true, file);
     } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }

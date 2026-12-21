@@ -177,8 +177,6 @@ export function readAndValidateReleaseRecord({ root, repo, commit, env = process
   const config = readBaseConfig(repo, sha);
   const expected = dispatchVerification(config);
   if (!expected) throw new Error(`на коммите ${sha} не задана команда проверки orchestration.dispatch.verification`);
-  const delivery = deliveryConfig(config);
-  const hostSpec = delivery.hostVerificationDarwinUserTemp ? { ...expected, darwinUserTemp: true } : expected;
   const file = releaseVerificationFile(root, tree);
   let stat;
   try { stat = fs.lstatSync(file); }
