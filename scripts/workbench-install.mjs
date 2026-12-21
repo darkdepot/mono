@@ -13,7 +13,7 @@ import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench
 import { currentAntigravitySession, currentSession, probeRoot, processBudget, workbenchClient } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
 import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, configuredProfiles, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
-import { atomicJson as atomicPubJson, claudeReadyDigest, classifyFreshness, classifySession, defaultTransitionRules, hasValidAdoption, isSupportedClaudeVersion, locateSessionJournal, markPublicationReady, MIN_CLAUDE_VERSION, monoStateRoot, preparePublication, prepareU4Bundle, publicationPath, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication } from './workbench-publication.mjs';
+import { atomicJson as atomicPubJson, claudeReadyDigest, classifyFreshness, classifySession, defaultTransitionRules, explainMissingAdoption, hasValidAdoption, isSupportedClaudeVersion, locateSessionJournal, markPublicationReady, MIN_CLAUDE_VERSION, monoStateRoot, operationPath, preparePublication, prepareU4Bundle, publicationPath, readProbeManifest, readPublication, readRegularFile, readSessionProcessRecord, resolveSessionPublication } from './workbench-publication.mjs';
 import { checkOperationEntryBan, publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
 
 const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
@@ -1267,7 +1267,20 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
     }).freshness;
     if (cls.role.inScope && targetFreshness !== 'fresh' &&
         !hasValidAdoption({ root, publication, profile: selected, claudeId: claudeSid, journalFile })) {
-      throw new Error('нет подтверждённого принятия публикации ' + publication.number);
+      let activeOp = null;
+      try {
+        const rawOp = readRegularFile(operationPath(root));
+        if (rawOp !== null) activeOp = JSON.parse(rawOp);
+      } catch { /* ignore unreadable operation for diagnostic */ }
+      const diag = explainMissingAdoption({
+        root,
+        publication,
+        profile: selected,
+        claudeId: claudeSid,
+        journalFile,
+        activeOperation: activeOp,
+      });
+      throw new Error(diag.installReason ?? diag.reason);
     }
   }
   if (isAgy && profile) {

@@ -48,6 +48,7 @@ import {
   buildAgentPlist,
   cleanupAgent,
   cleanupLeftoverAgents,
+  collectPublicationAdoptions,
   evaluatePulseWatchdog,
   killVerifiedProcessGroup,
   reconcileTransferredLockOnChildExit,
@@ -64,9 +65,15 @@ import {
 } from './workbench-agent.mjs';
 import { evaluateBoundary } from './workbench-boundary.mjs';
 import {
+  hasValidAdoption,
   installBoundaryScript,
+  markPublicationReady,
   operationPath,
+  preparePublication,
+  prepareU4Bundle,
+  readAdoption,
   readPublication,
+  readU4Bundle,
 } from './workbench-publication.mjs';
 import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
 
@@ -1508,4 +1515,230 @@ test('T5.8: Astra r2/r3 regressions (#3 pre-fresh codex inspect + fresh stepDead
   const p3 = await spawnDetachedAgent('succeed');
   assert.equal(p3.status, 0, 'r4 #4: process 3 clean completion must exit 0: ' + p3.stderr);
   assert.equal(fs.existsSync(realInstallLock), false, 'r4 #4: terminal completion must release pack-install.lock');
+});
+
+test('MONO-1056: Mode 3 collect auto-adopts verified U4 chains, refuses broken chains, and closes operation.json', async t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1056-agent-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const home = path.join(tmp, 'home');
+  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const claude = path.join(home, '.claude');
+  const depot = path.join(home, '.claude-depot');
+  const cwd = path.join(home, 'Mono');
+  for (const dir of [
+    path.join(root, 'workbench'),
+    path.join(root, 'hooks'),
+    path.join(claude, 'sessions'),
+    path.join(claude, 'projects'),
+    path.join(depot, 'sessions'),
+    path.join(depot, 'projects'),
+    cwd,
+  ]) fs.mkdirSync(dir, { recursive: true });
+
+  const packClaude = path.join(claude, 'plugins/cache/mono-marketplace/mono/0.75.9');
+  const packDepot = path.join(depot, 'plugins/cache/mono-marketplace/mono/0.75.9');
+  for (const dir of [packClaude, packDepot]) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'VERSION'), '0.75.9\n');
+  }
+  const ready = {
+    version: '0.75.9',
+    mode: 'work',
+    packRoots: { claude: packClaude, 'claude-depot': packDepot },
+    connectors: { claude: { linear: 'linear' }, 'claude-depot': { linear: 'linear' } },
+  };
+  const readyFile = path.join(root, 'workbench/ready.json');
+  atomicJson(readyFile, ready);
+  const readyBytes = fs.readFileSync(readyFile, 'utf8');
+  installBoundaryScript(root, path.join(REPO_ROOT, 'scripts'));
+
+  const readyAt = '2026-12-21T10:00:00.000Z';
+  const beforeReadyIso = '2026-12-21T09:58:00.000Z';
+  preparePublication({
+    root,
+    home,
+    mode: 'work',
+    ready,
+    readyBytes,
+    packSha256: 'a'.repeat(40),
+    monoRoot: root,
+    previousPublication: null,
+    knownOrchestrators: ['orch-a', 'orch-b', 'orch-sleep', 'orch-broken', 'orch-wrong-order', 'orch-err'],
+    selectedAt: '2026-12-21T09:59:30.000Z',
+  });
+  const pub = markPublicationReady({ root, home, mode: 'work', readyAt });
+  const u4A = prepareU4Bundle({ root, publication: pub, profile: 'claude-depot', claudeId: 'orch-a', ruleContents: ['# Правила 0.75.9\nИспользуй новую папку.\n'] });
+  const u4B = prepareU4Bundle({ root, publication: pub, profile: 'claude', claudeId: 'orch-b', ruleContents: ['# Правила 0.75.9\nИспользуй новую папку.\n'] });
+  const u4Sleep = prepareU4Bundle({ root, publication: pub, profile: 'claude-depot', claudeId: 'orch-sleep', ruleContents: ['# Правила 0.75.9\nИспользуй новую папку.\n'] });
+  const u4Broken = prepareU4Bundle({ root, publication: pub, profile: 'claude-depot', claudeId: 'orch-broken', ruleContents: ['# Правила 0.75.9\nИспользуй новую папку.\n'] });
+  const u4WrongOrder = prepareU4Bundle({ root, publication: pub, profile: 'claude-depot', claudeId: 'orch-wrong-order', ruleContents: ['# Правила 0.75.9\nИспользуй новую папку.\n'] });
+  const u4Err = prepareU4Bundle({ root, publication: pub, profile: 'claude-depot', claudeId: 'orch-err', ruleContents: ['# Правила 0.75.9\nИспользуй новую папку.\n'] });
+
+  const mkOrch = (configDir, pid, sid) => {
+    writeSessionFile(configDir, pid, { sessionId: sid, cwd, procStart: Date.parse(beforeReadyIso), version: '2.1.300' });
+    return writeJournal(configDir, cwd, sid, [
+      { type: 'user', sessionId: sid, cwd, timestamp: beforeReadyIso, message: { content: 'веди проекты Mono' } },
+    ]);
+  };
+  const jA = mkOrch(depot, 70001, 'orch-a');
+  const jB = mkOrch(claude, 70002, 'orch-b');
+  const jSleep = mkOrch(depot, 70003, 'orch-sleep');
+  const jBroken = mkOrch(depot, 70004, 'orch-broken');
+  const jWrongOrder = mkOrch(depot, 70005, 'orch-wrong-order');
+  const jErr = mkOrch(depot, 70006, 'orch-err');
+
+  const appendRead = (jf, sid, id, file, { isError = false, extraCall = null } = {}) => {
+    const content = [{ type: 'tool_use', id, name: 'Read', input: { file_path: file } }];
+    if (extraCall) content.push(extraCall);
+    appendJournal(jf, [
+      { type: 'assistant', sessionId: sid, cwd, timestamp: '2026-12-21T10:01:00.000Z', message: { model: 'parent', content } },
+      {
+        type: 'user',
+        sessionId: sid,
+        cwd,
+        timestamp: '2026-12-21T10:01:01.000Z',
+        ...(isError ? {} : { toolUseResult: { file: { filePath: file, content: fs.readFileSync(file, 'utf8') } } }),
+        message: { content: [{ type: 'tool_result', tool_use_id: id, is_error: isError, content: isError ? 'denied' : 'ok' }] },
+      },
+    ]);
+  };
+  const callBoundary = (profile, configDir, sid, jf, toolName = 'Bash', toolInput = { command: 'ls' }, id = 'tu-chk') => evaluateBoundary({
+    root, monoRoot: root, profile, configDir, mode: 'work', expectedSid: sid, home, checkAlive: false,
+  }, JSON.stringify({
+    hook_event_name: 'PreToolUse', session_id: sid, cwd, transcript_path: jf,
+    tool_name: toolName, tool_use_id: id, tool_input: toolInput,
+  }));
+
+  const op = createOperation(root, {
+    id: 'op-auto-adopt-1', tag: 'v0.75.9', version: '0.75.9', sha: 'a'.repeat(40),
+    publicationNumber: pub.number, productsRoot: path.dirname(root), bootUuid: BOOT_A, home,
+    installer: { pid: 999801, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999801 },
+  }).operation;
+  updateOperation(root, op.id, d => {
+    d.phase = 'collecting';
+    d.outcome = 'installed';
+    d.readyAt = readyAt;
+    d.collected = false;
+    d.exitKind = 'handedOver';
+    d.selected = {
+      sessions: [
+        { claudeId: 'orch-a', profile: 'claude-depot' },
+        { claudeId: 'orch-b', profile: 'claude' },
+      ],
+      sessionIds: ['orch-a', 'orch-b'],
+      mode: 'work',
+      root,
+    };
+  });
+  const staged = stageAgentBundle({
+    root,
+    opId: op.id,
+    sourcePackRoot: REPO_ROOT,
+    context: {
+      root,
+      productsRoot: path.dirname(root),
+      profiles: [{ name: 'claude', dir: claude }, { name: 'claude-depot', dir: depot }],
+      home,
+    },
+  });
+  const bootouts = [];
+  const tick = (sec, countRestart = false) => runAgentRecoveryStep({
+    root,
+    opId: op.id,
+    pubNumber: pub.number,
+    opDir: staged.opDir,
+    bundleSha256: staged.bundleSha256,
+    label: agentLabelFor(root, pub.number, op.id),
+    countRestart,
+    readClock: () => makeClock(sec),
+    isLockTreeDead: () => true,
+    launchctl: args => { bootouts.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; },
+  });
+
+  // 1. Before reads: stays in collect, no adoptions written, U3 denies with listFile.
+  const t0 = await tick(100, true);
+  assert.equal(t0.mode, 'collect');
+  assert.equal(t0.collected, false);
+  assert.equal(readAdoption(root, pub.number, 'orch-a'), null);
+  assert.equal(callBoundary('claude-depot', depot, 'orch-a', jA).listFile, u4A.list.file);
+
+  // 2. Broken U4 chains (parallel call, wrong order, error) MUST stay refused.
+  appendRead(jBroken, 'orch-broken', 'tu-br-1', u4Broken.list.file, {
+    extraCall: { type: 'tool_use', id: 'tu-br-extra', name: 'Bash', input: { command: 'pwd' } },
+  });
+  appendRead(jWrongOrder, 'orch-wrong-order', 'tu-wo-1', u4WrongOrder.list.file);
+  appendRead(jWrongOrder, 'orch-wrong-order', 'tu-wo-2', u4WrongOrder.role.file);
+  appendRead(jErr, 'orch-err', 'tu-er-1', u4Err.list.file, { isError: true });
+
+  // 3. orch-a (claude-depot, selected) and orch-sleep (claude-depot, non-selected) complete all 3 reads;
+  //    orch-b (claude, selected) completes only 2/3 reads.
+  appendRead(jA, 'orch-a', 'tu-a-1', u4A.list.file);
+  appendRead(jA, 'orch-a', 'tu-a-2', u4A.rules[0].file);
+  appendRead(jA, 'orch-a', 'tu-a-3', u4A.role.file);
+  appendRead(jSleep, 'orch-sleep', 'tu-s-1', u4Sleep.list.file);
+  appendRead(jSleep, 'orch-sleep', 'tu-s-2', u4Sleep.rules[0].file);
+  appendRead(jSleep, 'orch-sleep', 'tu-s-3', u4Sleep.role.file);
+  appendRead(jB, 'orch-b', 'tu-b-1', u4B.list.file);
+  appendRead(jB, 'orch-b', 'tu-b-2', u4B.rules[0].file);
+
+  const t1 = await tick(105);
+  assert.equal(t1.mode, 'collect');
+  assert.equal(t1.collected, false, 'operation must stay open while orch-b still has only 2/3 reads');
+  assert.equal(hasValidAdoption({ root, publication: pub, profile: 'claude-depot', claudeId: 'orch-a', journalFile: jA }), true);
+  assert.equal(readAdoption(root, pub.number, 'orch-a')?.reads?.length, 3);
+  assert.equal(callBoundary('claude-depot', depot, 'orch-a', jA).allow, true, 'auto-adopted orch-a must unlock U3');
+  assert.equal(hasValidAdoption({ root, publication: pub, profile: 'claude-depot', claudeId: 'orch-sleep', journalFile: jSleep }), true, 'unloaded known orchestrator with clean reads also auto-adopts');
+  assert.equal(readAdoption(root, pub.number, 'orch-b'), null, 'incomplete 2/3 chain must NOT adopt');
+  for (const [sid, jf] of [['orch-broken', jBroken], ['orch-wrong-order', jWrongOrder], ['orch-err', jErr]]) {
+    assert.equal(readAdoption(root, pub.number, sid), null, `broken U4 chain (${sid}) must NOT adopt`);
+    const v = callBoundary('claude-depot', depot, sid, jf);
+    assert.equal(v.allow, false, `broken U4 chain (${sid}) must stay refused in U3`);
+    assert.equal(v.chainFailed, true);
+  }
+  assert.equal(readOperation(root)?.open, true);
+
+  // 4. orch-b completes 3rd read -> auto-adopts, closes & archives operation.json, cleans up agent!
+  appendRead(jB, 'orch-b', 'tu-b-3', u4B.role.file);
+  const t2 = await tick(110);
+  assert.equal(t2.mode, 'collect');
+  assert.equal(t2.collected, true);
+  assert.equal(t2.cleaned, true);
+  assert.equal(t2.exitCode, 0);
+  assert.equal(hasValidAdoption({ root, publication: pub, profile: 'claude', claudeId: 'orch-b', journalFile: jB }), true);
+  assert.equal(callBoundary('claude', claude, 'orch-b', jB).allow, true);
+  assert.equal(readOperation(root), null, 'active operation.json must be closed and removed once all selected sessions adopt');
+  const archived = readOperationById(root, op.id);
+  assert.equal(archived?.open, false);
+  assert.equal(archived?.phase, 'closed');
+  assert.equal(archived?.collected, true);
+  assert.equal(fs.existsSync(staged.opDir), false, 'agent opDir must be cleaned up after closeout');
+  assert.equal(bootouts.length, 1);
+
+  // 5. Selected session with broken U4 chain keeps operation.json open and never closes!
+  const opBroken = createOperation(root, {
+    id: 'op-broken-sel', tag: 'v0.75.9', version: '0.75.9', sha: 'a'.repeat(40),
+    publicationNumber: pub.number, productsRoot: path.dirname(root), bootUuid: BOOT_A, home,
+    installer: { pid: 999802, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999802 },
+  }).operation;
+  updateOperation(root, opBroken.id, d => {
+    d.phase = 'collecting';
+    d.outcome = 'installed';
+    d.readyAt = readyAt;
+    d.collected = false;
+    d.exitKind = 'handedOver';
+    d.selected = { sessions: [{ claudeId: 'orch-broken', profile: 'claude-depot' }], sessionIds: ['orch-broken'], mode: 'work', root };
+  });
+  const colBroken = collectPublicationAdoptions({
+    root,
+    op: readOperation(root),
+    home,
+    profiles: [{ name: 'claude', dir: claude }, { name: 'claude-depot', dir: depot }],
+    readClock: () => makeClock(120),
+  });
+  assert.equal(colBroken.collected, false);
+  assert.equal(colBroken.adopted.length, 0);
+  assert.ok(colBroken.failed.some(f => f.claudeId === 'orch-broken'));
+  assert.equal(readAdoption(root, pub.number, 'orch-broken'), null);
+  assert.equal(readOperation(root)?.open, true);
+  closeOperation(root, opBroken.id, { outcome: 'installed', collected: true, removeActiveFile: true });
 });

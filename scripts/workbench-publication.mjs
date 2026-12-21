@@ -1807,13 +1807,91 @@ export function isNextAllowedU4Call(u4, journalFile, claudeId, input) {
   return reading(provisional, expected[step]);
 }
 
+// Read-only diagnostic for an unadopted transitioning orchestrator so U3,
+// version selection, and Workbench checks all give a clear recovery path
+// (including post-install orchestrators with no U4 bundle and broken U4 chains)
+// without weakening U3/U4 enforcement.
+export function explainMissingAdoption({
+  root,
+  publication,
+  profile,
+  claudeId,
+  journalFile = null,
+  activeOperation = null,
+  u4 = undefined,
+}) {
+  let bundle = u4;
+  if (bundle === undefined) {
+    try { bundle = readU4Bundle(root, publication.number, profile, claudeId); }
+    catch (error) {
+      return {
+        kind: 'u4-corrupt',
+        reason: error.message,
+        guidance: 'Список правил U4 повреждён: откройте новый чат оркестратора.',
+      };
+    }
+  }
+  if (!bundle) {
+    return {
+      kind: 'no-u4-bundle',
+      noU4Bundle: true,
+      reason: `сессия стала оркестратором после публикации ${publication.number} (${publication.version}) и не имеет списка правил U4; откройте новый чат, чтобы продолжить работу`,
+      guidance: 'Переход в этом чате невозможен: откройте новый чат оркестратора после установки.',
+    };
+  }
+  if (journalFile) {
+    const chain = verifyU4Chain(bundle, journalFile, claudeId);
+    if (chain.failed) {
+      return {
+        kind: 'chain-failed',
+        chainFailed: true,
+        chainReason: chain.reason,
+        reason: `цепочка чтения U4 публикации ${publication.number} нарушена (${chain.reason}); откройте новый чат, чтобы продолжить работу`,
+        guidance: 'Принятие публикации в этом чате невозможно: откройте новый чат оркестратора.',
+      };
+    }
+    if (chain.complete) {
+      const opCollecting = Boolean(
+        activeOperation?.open === true &&
+        activeOperation.phase === 'collecting' &&
+        !activeOperation.collected &&
+        activeOperation.readyAt === publication.readyAt &&
+        (activeOperation.publicationNumber === publication.number || activeOperation.rollbackIntent?.publicationNumber === publication.number)
+      );
+      if (publication.mode === 'probe' || opCollecting) {
+        return {
+          kind: 'awaiting-record',
+          awaitingRecord: true,
+          reason: `нет подтверждённого принятия публикации ${publication.number}: чтение правил U4 завершено, ожидается запись принятия`,
+          guidance: U3_REFUSAL_GUIDANCE,
+        };
+      }
+      return {
+        kind: 'collection-closed',
+        collectionClosed: true,
+        reason: `нет подтверждённого принятия публикации ${publication.number}: чтение правил U4 завершено, но сбор операции уже закрыт; откройте новый чат или подтвердите принятие снаружи`,
+        guidance: 'Сбор этой публикации уже завершён: откройте новый чат оркестратора или подтвердите принятие снаружи.',
+      };
+    }
+  }
+  return {
+    kind: 'needs-reads',
+    reason: 'требуется принятие публикации ' + publication.number,
+    listFile: bundle.list.file,
+    guidance: U3_REFUSAL_GUIDANCE,
+    installReason: `нет подтверждённого принятия публикации ${publication.number}: прочитайте список правил ${bundle.list.file}`,
+  };
+}
+
 // Installer-only writer: verifies U4 chain and persists adoption record.
 export function recordAdoption({ root, publication, profile, claudeId, journalFile, clock = null }) {
   if (!publication?.ready || !publication.readyAt) {
     throw new Error('нельзя записать принятие до готовности публикации');
   }
   const u4 = readU4Bundle(root, publication.number, profile, claudeId);
-  if (!u4) throw new Error('нет подготовленного списка U4 для этой сессии и публикации');
+  if (!u4) {
+    throw new Error(`нет подготовленного списка U4 для этой сессии и публикации ${publication.number}; если чат стал оркестратором после установки, откройте новый чат`);
+  }
   if (u4.readySha256 !== publication.readySha256 || u4.packRoot !== publication.packRoots[profile]) {
     throw new Error('список U4 не соответствует текущей публикации');
   }
@@ -1854,10 +1932,12 @@ export function recordAdoption({ root, publication, profile, claudeId, journalFi
       if (pubMatches) {
         const expected = Array.isArray(op.selected?.sessions) && op.selected.sessions.length
           ? op.selected.sessions
-          : (op.selected?.sessionIds ?? []).map(id => ({ claudeId: id, profile }));
-        const allAdopted = expected.every(s => {
-          const prof = s.profile ?? profile;
-          return hasValidAdoption({ root, publication, profile: prof, claudeId: s.claudeId });
+          : (op.selected?.sessionIds ?? []).map(id => ({ claudeId: id, profile: null }));
+        const allAdopted = expected.length > 0 && expected.every(s => {
+          if (s.profile) return hasValidAdoption({ root, publication, profile: s.profile, claudeId: s.claudeId });
+          return (publication.profiles ?? [profile]).some(prof =>
+            hasValidAdoption({ root, publication, profile: prof, claudeId: s.claudeId })
+          );
         });
         if (allAdopted) {
           const closed = {

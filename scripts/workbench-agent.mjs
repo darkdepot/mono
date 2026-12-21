@@ -41,7 +41,18 @@ import {
   resolveCrashRecoveryAction,
   updateOperation,
 } from './workbench-operation.mjs';
-import { operationPath, readPublication, readRegularFile } from './workbench-publication.mjs';
+import {
+  hasValidAdoption,
+  locateSessionJournal,
+  operationPath,
+  readPublication,
+  readRegularFile,
+  readU4Bundle,
+  recordAdoption,
+  validId,
+  verifyU4Chain,
+} from './workbench-publication.mjs';
+import { profileDir, readyProfiles, validProfile } from './workbench-profiles.mjs';
 import { finishPostDecisionFinalization } from './workbench-holders.mjs';
 
 export const AGENT_THROTTLE_INTERVAL_S = 1;
@@ -105,6 +116,204 @@ function appendAgentLog(logFile, message) {
     durableDirectory(path.dirname(logFile));
     fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${message}\n`, { mode: 0o600 });
   } catch { /* logging must not crash agent */ }
+}
+
+function logCollectOnce(logFile, loggedKeys, key, message) {
+  if (!logFile) return;
+  if (loggedKeys) {
+    if (loggedKeys.has(key)) return;
+    loggedKeys.add(key);
+  }
+  appendAgentLog(logFile, message);
+}
+
+function resolveCollectProfileDirs(realRoot, home, profiles, publication) {
+  const dirs = new Map();
+  if (Array.isArray(profiles)) {
+    for (const entry of profiles) {
+      if (entry && typeof entry.name === 'string' && typeof entry.dir === 'string' && entry.dir) {
+        dirs.set(entry.name, entry.dir);
+      }
+    }
+  }
+  try {
+    const readyRaw = readRegularFile(path.join(realRoot, 'workbench/ready.json'));
+    if (readyRaw !== null) {
+      for (const entry of readyProfiles(JSON.parse(readyRaw), home)) {
+        if (!dirs.has(entry.name)) dirs.set(entry.name, entry.dir);
+      }
+    }
+  } catch { /* fallback to standard profile dirs below */ }
+  const realHome = (() => { try { return fs.realpathSync(path.resolve(home)); } catch { return path.resolve(home); } })();
+  for (const name of publication.profiles ?? []) {
+    if (!dirs.has(name) && validProfile(name)) {
+      try { dirs.set(name, profileDir(realHome, name)); } catch { /* ignore */ }
+    }
+  }
+  return dirs;
+}
+
+// Verify completed U4 read chains during Mode 3 (`collect`) and record verified adoptions
+// through the same `verifyU4Chain` + `recordAdoption` path as `workbench-probe.mjs adopt --work`.
+// Broken or incomplete chains stay refused; operation.json closes only once every selected
+// session holds a verified adoption record.
+export function collectPublicationAdoptions({
+  root,
+  op = null,
+  home = os.homedir(),
+  profiles = [],
+  readClock = null,
+  logFile = null,
+  loggedKeys = null,
+}) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const currentOp = op ?? (() => { try { return readOperation(realRoot); } catch { return null; } })();
+  if (!currentOp || currentOp.open !== true || currentOp.collected === true || !currentOp.readyAt) {
+    return { collected: !currentOp || currentOp.open === false || currentOp.collected === true, adopted: [], failed: [], pending: [] };
+  }
+  let publication = null;
+  try {
+    publication = readPublication(realRoot, { home, mode: 'work', allowLegacyPub0: false });
+  } catch {
+    return { collected: false, adopted: [], failed: [], pending: [] };
+  }
+  if (!publication?.ready || !publication.readyAt || publication.number < 1) {
+    return { collected: false, adopted: [], failed: [], pending: [] };
+  }
+  const pubMatches = (currentOp.publicationNumber === null && !currentOp.rollbackIntent?.publicationNumber) ||
+    currentOp.publicationNumber === publication.number ||
+    currentOp.rollbackIntent?.publicationNumber === publication.number;
+  if (currentOp.readyAt !== publication.readyAt || !pubMatches) {
+    return { collected: false, adopted: [], failed: [], pending: [] };
+  }
+
+  const profileDirs = resolveCollectProfileDirs(realRoot, home, profiles, publication);
+  const candidates = [];
+  const seen = new Set();
+  const addCandidate = (profile, claudeId, selected) => {
+    if (!profile || !validId(claudeId)) return;
+    const key = `${profile}:${claudeId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ profile, claudeId, selected });
+  };
+
+  if (Array.isArray(currentOp.selected?.sessions) && currentOp.selected.sessions.length) {
+    for (const s of currentOp.selected.sessions) {
+      if (s?.profile && s?.claudeId) addCandidate(s.profile, s.claudeId, true);
+    }
+  } else if (Array.isArray(currentOp.selected?.sessionIds) && currentOp.selected.sessionIds.length) {
+    for (const sid of currentOp.selected.sessionIds) {
+      for (const prof of publication.profiles ?? []) addCandidate(prof, sid, true);
+    }
+  }
+  // Also scan prepared U4 bundles for unloaded known orchestrators that wake up during collection.
+  for (const prof of publication.profiles ?? []) {
+    if (!validProfile(prof)) continue;
+    const profDir = path.join(realRoot, 'workbench/publications', String(publication.number), prof);
+    if (!stat(profDir)?.isDirectory()) continue;
+    for (const entry of fs.readdirSync(profDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || !validId(entry.name)) continue;
+      if (stat(path.join(profDir, entry.name, 'manifest.json'))?.isFile()) {
+        addCandidate(prof, entry.name, false);
+      }
+    }
+  }
+
+  const adopted = [];
+  const failed = [];
+  const pending = [];
+  const journalFor = (profile, claudeId) => {
+    const dir = profileDirs.get(profile);
+    return dir ? locateSessionJournal(dir, claudeId) : null;
+  };
+  for (const cand of candidates) {
+    const { profile, claudeId, selected } = cand;
+    const configDir = profileDirs.get(profile);
+    if (!configDir) {
+      if (hasValidAdoption({ root: realRoot, publication, profile, claudeId })) continue;
+      if (selected) pending.push({ profile, claudeId, reason: 'не найдена папка профиля' });
+      continue;
+    }
+    const journalFile = locateSessionJournal(configDir, claudeId);
+    if (!journalFile) {
+      if (hasValidAdoption({ root: realRoot, publication, profile, claudeId })) continue;
+      if (selected) pending.push({ profile, claudeId, reason: 'отсутствует журнал главного чата' });
+      continue;
+    }
+    if (hasValidAdoption({ root: realRoot, publication, profile, claudeId, journalFile })) continue;
+    let u4 = null;
+    try {
+      u4 = readU4Bundle(realRoot, publication.number, profile, claudeId);
+    } catch (error) {
+      failed.push({ profile, claudeId, reason: error.message });
+      logCollectOnce(logFile, loggedKeys, `u4-err:${profile}:${claudeId}:${error.message}`, `collect U4 error ${profile}/${claudeId}: ${error.message}`);
+      continue;
+    }
+    if (!u4) {
+      if (selected) {
+        const reason = 'нет подготовленного списка U4 для этой сессии и публикации';
+        failed.push({ profile, claudeId, reason });
+        logCollectOnce(logFile, loggedKeys, `u4-missing:${profile}:${claudeId}`, `collect missing U4 ${profile}/${claudeId}`);
+      }
+      continue;
+    }
+    const chain = verifyU4Chain(u4, journalFile, claudeId);
+    if (chain.complete) {
+      const clk = readMonotonicClock({ readClock });
+      try {
+        recordAdoption({
+          root: realRoot,
+          publication,
+          profile,
+          claudeId,
+          journalFile,
+          clock: clk.ok ? clk.reading : null,
+        });
+        adopted.push({ profile, claudeId });
+        if (logFile) appendAgentLog(logFile, `adopted ${profile}/${claudeId} for publication ${publication.number}`);
+      } catch (error) {
+        failed.push({ profile, claudeId, reason: error.message });
+        logCollectOnce(logFile, loggedKeys, `adopt-err:${profile}:${claudeId}:${error.message}`, `collect adopt error ${profile}/${claudeId}: ${error.message}`);
+      }
+    } else if (chain.failed) {
+      failed.push({ profile, claudeId, reason: chain.reason });
+      logCollectOnce(logFile, loggedKeys, `u4-fail:${profile}:${claudeId}:${chain.reason}`, `collect U4 refused ${profile}/${claudeId}: ${chain.reason}`);
+    } else {
+      pending.push({ profile, claudeId, next: chain.next, nextIndex: chain.nextIndex });
+    }
+  }
+
+  let latest = (() => { try { return readOperation(realRoot); } catch { return null; } })();
+  if (latest && latest.id === currentOp.id && latest.open === true && latest.phase === 'collecting' &&
+      !latest.collected && latest.readyAt === publication.readyAt) {
+    const selectedSessions = Array.isArray(latest.selected?.sessions) && latest.selected.sessions.length
+      ? latest.selected.sessions
+      : null;
+    const selectedIds = !selectedSessions && Array.isArray(latest.selected?.sessionIds) && latest.selected.sessionIds.length
+      ? latest.selected.sessionIds
+      : null;
+    const allAdopted = selectedSessions
+      ? selectedSessions.every(s => hasValidAdoption({ root: realRoot, publication, profile: s.profile, claudeId: s.claudeId, journalFile: journalFor(s.profile, s.claudeId) }))
+      : selectedIds
+        ? selectedIds.every(id => (publication.profiles ?? []).some(prof => hasValidAdoption({ root: realRoot, publication, profile: prof, claudeId: id, journalFile: journalFor(prof, id) })))
+        : false;
+    if (allAdopted) {
+      closeOperation(realRoot, latest.id, {
+        outcome: latest.outcome,
+        exitKind: latest.exitKind ?? 'handedOver',
+        collected: true,
+        removeActiveFile: true,
+      });
+      latest = (() => { try { return readOperation(realRoot); } catch { return null; } })();
+    }
+  }
+  return {
+    collected: !latest || latest.open === false || latest.collected === true,
+    adopted,
+    failed,
+    pending,
+  };
 }
 
 // Build strict minimal launchd environment: ONLY HOME, USER, LOGNAME, TMPDIR and PATH
@@ -1098,6 +1307,9 @@ export async function runAgentRecoveryStep({
   uid = process.getuid?.() ?? 0,
   productsRoot = null,
   productRoots = [],
+  home = null,
+  profiles = null,
+  loggedCollectKeys = null,
   countRestart = true,
   keepLockForCollect = false,
   readClock = null,
@@ -1237,6 +1449,8 @@ export async function runAgentRecoveryStep({
   // Blocker #4 fix: pack-install.lock lives in productsRoot (dirname(root)), matching pack-install.mjs!
   const ctx = readAgentContext(opDir) ?? {};
   const resolvedProductsRoot = productsRoot ?? op.productsRoot ?? ctx.productsRoot ?? path.dirname(realRoot);
+  const resolvedHome = home ?? ctx.home ?? op.home ?? os.homedir();
+  const resolvedProfiles = Array.isArray(profiles) ? profiles : (Array.isArray(ctx.profiles) ? ctx.profiles : []);
   const installLock = path.join(resolvedProductsRoot, 'pack-install.lock');
 
   // Shared gapless atomic pack-install.lock helper for Mode 2 (rollback) and Mode 3 (finish-finalization).
@@ -1658,7 +1872,19 @@ export async function runAgentRecoveryStep({
       }
       return { mode: 'collect', collected: false, tick, exitCode: 0 };
     }
-    const latest = readOperation(realRoot);
+    const currentOp = (() => { try { return readOperation(realRoot); } catch { return null; } })();
+    const collectRes = currentOp
+      ? collectPublicationAdoptions({
+        root: realRoot,
+        op: currentOp,
+        home: resolvedHome,
+        profiles: resolvedProfiles,
+        readClock,
+        logFile,
+        loggedKeys: loggedCollectKeys,
+      })
+      : { collected: true, adopted: [], failed: [], pending: [] };
+    const latest = (() => { try { return readOperation(realRoot); } catch { return null; } })();
     if (!latest || latest.open === false || latest.collected === true) {
       const expectedControl = op.previousControl?.[realRoot] ?? null;
       const clean = cleanupAgent({
@@ -1671,9 +1897,24 @@ export async function runAgentRecoveryStep({
         launchctl,
         outcomeSummary: { outcome: latest?.outcome ?? op.outcome, collected: true },
       });
-      return { mode: 'collect', collected: true, ...clean, exitCode: 0 };
+      return {
+        mode: 'collect',
+        collected: true,
+        adopted: collectRes.adopted,
+        failed: collectRes.failed,
+        pending: collectRes.pending,
+        ...clean,
+        exitCode: 0,
+      };
     }
-    return { mode: 'collect', collected: false, exitCode: 0 };
+    return {
+      mode: 'collect',
+      collected: false,
+      adopted: collectRes.adopted,
+      failed: collectRes.failed,
+      pending: collectRes.pending,
+      exitCode: 0,
+    };
   }
 
   return { mode: 'noop', exitCode: 0 };
@@ -1778,6 +2019,7 @@ if (isMain(import.meta.url)) {
       };
       let firstTick = true;
       let terminalExit = false;
+      const loggedCollectKeys = new Set();
       const resolvedProductsRoot = ctx.productsRoot ?? path.dirname(root);
       const daemonInstallLock = path.join(resolvedProductsRoot, 'pack-install.lock');
       try {
@@ -1792,6 +2034,9 @@ if (isMain(import.meta.url)) {
             bundleSha256,
             label: agentLabelFor(root, pubNumber, opId),
             productsRoot: resolvedProductsRoot,
+            home: ctx.home ?? os.homedir(),
+            profiles: ctx.profiles ?? [],
+            loggedCollectKeys,
             countRestart: firstTick,
             keepLockForCollect: true,
           });

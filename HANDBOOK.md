@@ -3048,7 +3048,12 @@ It stages a SHA-256-verified copy of the agent and rollback installer, validates
 stale locks, repo/config access and read-only `probeLoginStatus` (with process-group kill on
 30 s timeout in `scripts/login-preflight.mjs`), waits `> ThrottleInterval` before writing its
 ready mark, runs a 30 s U2-clock pulse watchdog child, supports only `close`, `rollback` and
-`collect` modes (no new tag, never calls a model directly), enforces max 3 failures (or active
+`collect` modes (no new tag, never calls a model directly; Mode 3 `collect` verifies completed
+sequential U4 chains via `verifyU4Chain` and records adoptions automatically through
+`recordAdoption`, keeping broken or incomplete chains refused and closing `operation.json` once
+every selected session holds a verified adoption; sessions without a U4 bundle that became
+orchestrators after install receive a clear fresh-chat refusal across U3, `workbench-install.mjs`,
+and `workbench.mjs`), enforces max 3 failures (or active
 holder -> `rollback-incomplete` + exit `0`), and cleans up only after `collected` or closed
 operation (persistent outcome outside opDir first, `launchctl bootout` last with max 3 attempts
 and leftover cleanup on next run). `scripts/runtime.mjs` creates lock files atomically with
