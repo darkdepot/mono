@@ -6,11 +6,11 @@ Greptile or `remark-check` escalation, and task-change P0/P1 remarks). Gate
 line is the result (`review.record.findings`). Behavior changes: live
 main-scenario run before round 1 (`liveRun`: host run may pend until Ship).
 
-Pinned `risky` work converges in at most two rounds across attempts of the issue;
-only a dangerous finding, owner instruction or failing CI check forces another round.
-The fast path spends one round per contract, then verifies its fixes.
-Round 1 reads the whole change. Later rounds read fixes and open findings.
-The same head reuses its round until the contract or remarks change.
+Pinned `risky` work converges in <=2 rounds across attempts; only a dangerous
+finding, owner instruction or red CI forces another round. Fast path spends one
+round per contract, then verifies fixes. Round 1 reviews the full diff; later
+rounds check only prior blockers (never `separateIssues` or `simplifications`).
+Same head reuses its round while contract and remarks hold.
 
 - `review clean` or `clean-with-successors` with verification: pass.
 - For a blocking finding, fix, verify, commit and run `gate.mjs preflight`
@@ -27,11 +27,11 @@ The same head reuses its round until the contract or remarks change.
   or binary files, a CLI that could not start; login only when a login failed),
   which needs a task change.
 
-Findings merged under one `mergeKey` count as one open finding at the heaviest
-weight, closed when every merged report closes. A fixed finding closes when the
-reviewer stops reporting it on a new head (a checked one also needs the
-checker's verified fix). Fixed PR remarks (bot, CI, owner) go in `prRemarks` as
-open findings; a P0/P1 one needs a fix.
+Merged `mergeKey` findings count once at heaviest weight and close when all
+members close. Real normal-operation defects block and close when omitted on a
+new head (checked ones need checker proof); `separateIssues` (rare edge cases)
+and `simplifications` («Можно проще») never block. Fixed PR remarks go in
+`prRemarks`; P0/P1 need a fix.
 
 On the strict path after round two (across attempts), open non-dangerous findings
 go to required successor Issues; green CI findings drop. Open `security`, `data`

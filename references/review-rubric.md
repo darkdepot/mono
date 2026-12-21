@@ -109,6 +109,15 @@ by their finder on that finding. Reject a blocker only with source refutation,
 never “it was so before”. Multiple Issues keep up to three rounds and tiny advisory
 with reason. Check every needed Spec decision is in U; do not duplicate it in the Issue.
 
+## Code Review Rubric
+
+For pre-PR code review rounds (`skills/code-review/reviewer.md`, collector and manual review):
+
+1. **Block only on real defects in normal operation:** data loss or corruption, wrong result, security hole, or a demonstrable gate bypass (with concrete breaking input/state -> wrong result, file, and line). No redesign, style, wishes, untouched legacy complaints, or defensive code for hypotheticals. Dangerous findings (P0/P1 with a real scenario, `data`, `security`, reproduced `gate-bypass`) always block.
+2. **Rare and exotic edge cases never block («В отдельную задачу»):** for each rare/exotic case, the reviewer first asks «это точно нужно, это не усложнение ради гипотетики?». Drop it if not genuinely needed. Surviving items go to Triage without blocking merge: with Linear access the reviewer itself checks duplicates and files a Triage Issue with the concrete scenario, PR link, and «Почему нужно» line; inside the read-only collector sandbox, the reviewer returns them in `separateIssues` (with `whyNeeded`) so the collector records non-blocking `must-file` successors for Triage without manual work. During Triage review, the agent decides again whether each issue is needed (owner decision 2026-12-21).
+3. **Simplification («Можно проще»):** answer «можно ли проще» in `simplifications` — places where the change (or a bloated fix) can be noticeably simplified without losing behavior. Non-blocking; the implementer decides.
+4. **Recheck rounds check only prior blockers:** later rounds verify whether each prior blocker is closed and whether the fix broke adjacent behavior. Do not recheck «В отдельную задачу» or «Можно проще», and do not hunt for new topics.
+
 ## Finding Format
 
 Each finding must include:

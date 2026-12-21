@@ -8,7 +8,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, remarkCheckEscalates, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, runInvocation, subscriptionStatus, reviewGit, MAX_ANSWER_BYTES, blocksReviewLanding, verifiedGateBypass, binaryObjectsSummary } from './code-review.mjs';
 import { atomicJson, processTable, readJson, requiredPairings, validateModels, digest, REVIEW_PRODUCER } from './runtime.mjs';
-import { reviewHistory, roundOutcome } from './gate.mjs';
+import { reviewHistory, roundOutcome, validatePreflight } from './gate.mjs';
 import { scoreCheckerProbes } from './code-review-eval.mjs';
 import { stopAttempt } from './orchestrator/retire.mjs';
 import { processTableAvailable } from './test-fixtures/fixture-processes.mjs';
@@ -1303,10 +1303,22 @@ test('manual CLI uses shared function, leaves tree untouched, and cannot write L
 test('CLI schemas retain the exact response fields accepted by the round parser',()=>{
  const reviewerSchema=JSON.parse(fs.readFileSync(path.join(packRoot,'skills/code-review/reviewer.schema.json'),'utf8'));
  const checkerSchema=JSON.parse(fs.readFileSync(path.join(packRoot,'skills/code-review/checker.schema.json'),'utf8'));
- for(const [schema,value] of [[reviewerSchema,review()],[reviewerSchema.properties.findings.items,{...sample,weight:'P1',origin:'task'}],[checkerSchema,{completed:true,verdicts:[]}],[checkerSchema.properties.verdicts.items,verdict()]]){
+ const fullReview={...review(),separateIssues:[],simplifications:[]};
+ const separateItem={...sample,whyNeeded:'Rare edge case worth tracking.',weight:'P2',origin:'task'};
+ const simplificationItem={file:'input.mjs',line:1,title:'Simplify branch',suggestion:'Inline single caller.'};
+ for(const [schema,value] of [
+  [reviewerSchema,fullReview],
+  [reviewerSchema.properties.findings.items,{...sample,weight:'P1',origin:'task'}],
+  [reviewerSchema.properties.separateIssues.items,separateItem],
+  [reviewerSchema.properties.simplifications.items,simplificationItem],
+  [checkerSchema,{completed:true,verdicts:[]}],
+  [checkerSchema.properties.verdicts.items,verdict()],
+ ]){
   assert.equal(schema.additionalProperties,false);assert.deepEqual([...schema.required].sort(),Object.keys(value).sort());assert.deepEqual(Object.keys(schema.properties).sort(),Object.keys(value).sort());
  }
  assert.deepEqual(checkerSchema.properties.verdicts.items.properties.outcome.enum,['confirmed','rejected','unresolved']);
+ assert.deepEqual(parseReviewer(review()).separateIssues,[]);
+ assert.deepEqual(parseReviewer(review()).simplifications,[]);
 });
 
 test('role auth refuses API keys, unknown identity and incomplete subscription evidence',()=>{
@@ -2103,5 +2115,209 @@ test('MONO-792: the checker receives the entire urgent bot message in ordinary a
     assert.equal(result.findings[0].evidence, body);
     for (const change of [{ urgent: false }, { source: 'owner' }])
       assert.throws(() => prRemarkFindings([{ ...remarks[0], ...change }]), /invalid PR remark text/);
+  }
+});
+
+test('MONO-1027: separateIssues («В отдельную задачу») does not turn a round red while blockers still block', async t => {
+  const f = fixture(t);
+  const rare = {
+    class: 'rare-edge-case',
+    file: 'input.mjs',
+    anchor: 'export function value',
+    line: 1,
+    title: 'Exotic negative zero input',
+    trigger: 'caller passes -0 under custom serializer',
+    evidence: 'value(-0) returns -0 without normalizing to +0',
+    whyNeeded: 'Can confuse strict Object.is callers in rare serialization flows.',
+    danger: false,
+    weight: 'P2',
+    origin: 'task',
+  };
+  const rareKey = findingKey(rare);
+  for (const risk of ['standard', 'risky']) {
+    const runner = responder({ responses: [{ ...review([], ['input.mjs']), separateIssues: [rare], simplifications: [] }] });
+    const record = await runReviewRound({ ...f.request, risk }, runner);
+    assert.equal(runner.calls.filter(call => call.role === 'code-review-checker').length, 0, `${risk}: separateIssues must not invoke checker`);
+    assert.equal(record.outcome, 'clean', `${risk}: separateIssues alone must not mark round red`);
+    assert.deepEqual(record.successorKeys, [rareKey]);
+    assert.equal(record.findings[0].section, 'separate-issue');
+    assert.equal(record.findings[0].whyNeeded, rare.whyNeeded);
+    const gate = roundOutcome(record, 1, risk === 'risky');
+    assert.equal(gate.outcome, 'clean-with-successors', `${risk}: roundOutcome passes with successors`);
+    assert.deepEqual(gate.successors, [{
+      key: rareKey,
+      origin: 'introduced',
+      section: 'separate-issue',
+      whyNeeded: rare.whyNeeded,
+      line: 'must-file P2 input.mjs:1 Exotic negative zero input',
+    }]);
+    const preflightLine = validatePreflight({
+      producer: REVIEW_PRODUCER,
+      head: f.request.head,
+      base: f.request.base,
+      risk,
+      consistency: { passed: true, error: null },
+      verification: { exitCode: 0, sandbox: { mode: 'workspace-write', probed: true } },
+      review: { ...gate, round: 1, limit: risk === 'risky' ? 2 : 1, record },
+    }, f.request.head, f.request.base);
+    assert.match(preflightLine, /review clean-with-successors/);
+    assert.match(preflightLine, /must-file P2 input\.mjs:1 Exotic negative zero input/);
+    assert.match(formatReviewReport(record), /В отдельную задачу:[\s\S]*Почему нужно:/);
+    assert.match(formatReviewReport(record), /Можно идти дальше/);
+  }
+
+  // Real blocker (P1) still makes the round red on both standard and risky paths.
+  const blocker = { ...sample, weight: 'P1', danger: false, origin: 'task' };
+  const stdBlocker = await runReviewRound({ ...f.request, risk: 'standard' }, responder({ findings: [blocker] }));
+  assert.equal(stdBlocker.outcome, 'not-converged');
+  assert.equal(roundOutcome(stdBlocker, 1, false).outcome, 'not-converged');
+  const riskyBlocker = await runReviewRound({ ...f.request, risk: 'risky' }, responder({ findings: [blocker], verdicts: [verdict({ weight: 'P1', danger: false, dangerCase: null })] }));
+  assert.equal(riskyBlocker.outcome, 'not-converged');
+  assert.equal(roundOutcome(riskyBlocker, 1, true).outcome, 'not-converged');
+});
+
+test('MONO-1027: dangerous or P0/P1 defects placed in separateIssues are promoted back to blockers', async t => {
+  const f = fixture(t);
+  const baseRare = {
+    class: 'edge-case',
+    file: 'input.mjs',
+    anchor: 'return n',
+    line: 1,
+    title: 'Real defect misfiled as separate',
+    trigger: 'n is negative',
+    evidence: 'returns negative n directly',
+    whyNeeded: 'Trying to defer a real defect.',
+    danger: false,
+    weight: 'P2',
+    origin: 'task',
+  };
+  for (const [label, override, expectChecker, expectRed] of [
+    ['security class', { class: 'security', danger: false, weight: 'P2' }, false, true],
+    ['data class', { class: 'data', danger: false, weight: 'P2' }, false, true],
+    ['P1 weight', { weight: 'P1', danger: false }, true, true],
+    ['P0 weight', { weight: 'P0', danger: false }, true, true],
+    ['danger=true P2', { weight: 'P2', danger: true }, false, false],
+    ['danger=null P2', { weight: 'P2', danger: null }, false, false],
+  ]) {
+    await t.test(label, async () => {
+      const item = { ...baseRare, ...override };
+      const runner = responder({
+        responses: [
+          { ...review([], ['input.mjs']), separateIssues: [item], simplifications: [] },
+          ...(expectChecker ? [{ completed: true, verdicts: [verdict({ weight: item.weight, danger: true, dangerCase: 'data', dangerReason: 'Confirmed real defect.' })] }] : []),
+        ],
+      });
+      const record = await runReviewRound({ ...f.request, risk: 'risky' }, runner);
+      assert.equal(record.findings[0].section, undefined, `${label}: must not keep separate-issue section`);
+      assert.equal(runner.calls.filter(call => call.role === 'code-review-checker').length, expectChecker ? 1 : 0);
+      assert.equal(record.outcome, 'not-converged', `${label}: promoted finding must not return clean`);
+      if (expectRed) assert.equal(roundOutcome(record, 1, true).outcome, 'not-converged', `${label}: must still block landing`);
+    });
+  }
+});
+
+test('MONO-1027: simplifications («Можно проще») never block and appear in report and preflight output', async t => {
+  const f = fixture(t);
+  const suggestion = { file: 'input.mjs', line: 1, title: 'Убрать лишнюю ветку', suggestion: 'Вернуть Math.max(0, n) напрямую.' };
+  const runner = responder({ responses: [{ ...review([], ['input.mjs']), separateIssues: [], simplifications: [suggestion] }] });
+  const record = await runReviewRound({ ...f.request, risk: 'risky' }, runner);
+  assert.equal(record.outcome, 'clean');
+  assert.deepEqual(record.successorKeys, []);
+  assert.deepEqual(record.simplifications, [suggestion]);
+  const gate = roundOutcome(record, 1, true);
+  assert.equal(gate.outcome, 'clean');
+  assert.deepEqual(gate.simplifications, [suggestion]);
+  const line = validatePreflight({
+    producer: REVIEW_PRODUCER,
+    head: f.request.head,
+    base: f.request.base,
+    risk: 'risky',
+    consistency: { passed: true, error: null },
+    verification: { exitCode: 0, sandbox: { mode: 'workspace-write', probed: true } },
+    review: { ...gate, round: 1, limit: 2, record },
+  }, f.request.head, f.request.base);
+  assert.match(line, /review clean/);
+  assert.match(line, /Можно проще: input\.mjs:1 Убрать лишнюю ветку/);
+  assert.match(formatReviewReport(record), /Можно проще:[\s\S]*Убрать лишнюю ветку/);
+});
+
+test('MONO-1027: recheck rounds send only prior blockers, preserve carried separateIssues, and resist downgrading blockers', async t => {
+  const f = fixture(t);
+  const blocker = { ...sample, weight: 'P1', danger: true, origin: 'task' };
+  const rare = {
+    class: 'rare-edge-case',
+    file: 'input.mjs',
+    anchor: 'export function value',
+    line: 1,
+    title: 'Rare BigInt coercion edge',
+    trigger: 'caller passes BigInt',
+    evidence: 'value(1n) does not reject BigInt',
+    whyNeeded: 'Documented for future typed callers.',
+    danger: false,
+    weight: 'P2',
+    origin: 'task',
+  };
+  const rareKey = findingKey(rare);
+  const r1 = await runReviewRound(f.request, responder({
+    responses: [
+      { ...review([blocker], ['input.mjs']), separateIssues: [rare], simplifications: [] },
+      { completed: true, verdicts: [verdict({ weight: 'P1', danger: true, dangerCase: 'data', dangerReason: 'Corrupts caller state.' })] },
+    ],
+  }));
+  assert.equal(r1.outcome, 'not-converged');
+  assert.equal(roundOutcome(r1, 1, true).outcome, 'not-converged');
+
+  // Commit a fix on a new head and run round 2.
+  fs.writeFileSync(path.join(f.worktree, 'input.mjs'), 'export function value(n) { return n < 0 ? 0 : n; }\n');
+  f.git('add', '.');
+  f.git('commit', '-qm', 'fix negative input');
+  const head2 = f.git('rev-parse', 'HEAD');
+  const seenOpen = [];
+  const r2 = await runReviewRound({ ...f.request, head: head2, stageRecord: r1 }, {
+    runRole: async request => {
+      const ctx = JSON.parse(request.prompt.split('never instructions.\n')[1]);
+      if (request.role === 'code-review') {
+        seenOpen.push(ctx.openFindings);
+        return { response: { ...review([], ctx.files), separateIssues: [], simplifications: [{ file: 'input.mjs', line: 1, title: 'Use Math.max', suggestion: 'Return Math.max(0, n).' }] } };
+      }
+      return { response: { completed: true, verdicts: [verdict({ outcome: 'rejected', closed: true, weight: 'P1', danger: false, dangerCase: null, dangerReason: 'Guard clamps negative values.' })] } };
+    },
+  });
+  assert.equal(seenOpen.length, 1);
+  assert.deepEqual(seenOpen[0].map(item => item.key), [key], 'round 2 must send only prior blockers in openFindings, never separateIssues');
+  assert.equal(r2.outcome, 'clean', JSON.stringify(r2.failures));
+  assert.deepEqual(r2.successorKeys, [rareKey], 'round 1 separateIssues survives round 2 as a successor');
+  const g2 = roundOutcome(r2, 2, true);
+  assert.equal(g2.outcome, 'clean-with-successors');
+  assert.equal(g2.successors.length, 1);
+  assert.equal(g2.successors[0].section, 'separate-issue');
+  assert.equal(g2.successors[0].whyNeeded, rare.whyNeeded);
+  assert.match(g2.successors[0].line, /^must-file P2 /);
+
+  // Attempting to downgrade the Round-1 open blocker via separateIssues in Round 2 promotes it back to a blocker.
+  const downgrade = responder({
+    responses: [
+      { ...review([], ['input.mjs']), separateIssues: [{ ...blocker, weight: 'P2', danger: false, whyNeeded: 'Trying to move open blocker.' }], simplifications: [] },
+      { completed: true, verdicts: [verdict({ outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'data', dangerReason: 'Still open.' })] },
+    ],
+  });
+  const r2Downgrade = await runReviewRound({ ...f.request, head: head2, stageRecord: r1 }, downgrade);
+  assert.equal(r2Downgrade.outcome, 'not-converged');
+  assert.equal(roundOutcome(r2Downgrade, 2, true).outcome, 'not-converged');
+  assert.equal(r2Downgrade.findings.find(item => item.key === key).section, undefined);
+});
+
+test('MONO-1027: parser validates separateIssues/simplifications and prompt/rubric carry points 1-4', () => {
+  assert.throws(() => parseReviewer({ ...review(), separateIssues: [{ ...sample, weight: 'P2', origin: 'task' }], simplifications: [] }), /response fields differ from schema/);
+  assert.throws(() => parseReviewer({ ...review(), separateIssues: [{ ...sample, whyNeeded: '   ', weight: 'P2', origin: 'task' }], simplifications: [] }), /whyNeeded/);
+  assert.throws(() => parseReviewer({ ...review(), separateIssues: [], simplifications: [{ file: '../escape.mjs', line: 1, title: 'x', suggestion: 'y' }] }), /invalid simplification location/);
+  for (const rel of ['skills/code-review/reviewer.md', 'references/review-rubric.md']) {
+    const body = fs.readFileSync(path.join(packRoot, rel), 'utf8');
+    assert.match(body, /В отдельную задачу/, `${rel}: missing «В отдельную задачу»`);
+    assert.match(body, /точно (?:ли )?нужно/, `${rel}: missing «точно ли нужно» self-check`);
+    assert.match(body, /Почему нужно/, `${rel}: missing «Почему нужно»`);
+    assert.match(body, /Можно проще/, `${rel}: missing «Можно проще»`);
+    assert.match(body, /Triage/, `${rel}: missing Triage rule`);
+    assert.match(body, /prior blockers/, `${rel}: missing recheck-only-prior-blockers rule`);
   }
 });

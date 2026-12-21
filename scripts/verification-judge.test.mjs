@@ -641,3 +641,98 @@ test("MONO-884 regression(2): lateFixReceipt resolves immutable attempt pins so 
   );
   assert.equal(verified, true);
 });
+
+test("MONO-1027: fast-path workerFixed preserves must-file separateIssues P2 after fixing a round-1 P1 blocker", async t => {
+  const env = makeAttemptEnv(t, { issue: "MONO-1027", hostVerification: false, ciVerification: null, risk: "standard" });
+  const h1 = env.commit("feature.mjs", "export const v = -1;\n");
+
+  const p1Blocker = {
+    key: "p1-blocker",
+    class: "wrong-result",
+    file: "feature.mjs",
+    anchor: "export const v",
+    line: 1,
+    title: "Returns negative value",
+    trigger: "normal call",
+    evidence: "v is -1",
+    weight: "P1",
+    gateWeight: "P1",
+    danger: false,
+    dangerMaximum: false,
+    origin: "introduced",
+    status: "confirmed",
+    outcome: "confirmed",
+    unchecked: true,
+    outOfContract: false,
+    riskRaised: false,
+    lastCheckedHead: h1,
+  };
+  const separateP2 = {
+    key: "sep-p2",
+    class: "rare-edge-case",
+    file: "feature.mjs",
+    anchor: "export const v",
+    line: 1,
+    title: "Exotic serializer edge",
+    trigger: "custom proxy serializer",
+    evidence: "non-plain object input",
+    section: "separate-issue",
+    whyNeeded: "Tracks rare custom serializer compatibility.",
+    weight: "P2",
+    gateWeight: "P2",
+    danger: false,
+    dangerMaximum: false,
+    origin: "introduced",
+    status: "confirmed",
+    outcome: "confirmed",
+    unchecked: true,
+    outOfContract: false,
+    riskRaised: false,
+    lastCheckedHead: h1,
+  };
+  const simplification = { file: "feature.mjs", line: 1, title: "Inline helper", suggestion: "Return constant directly." };
+
+  const r1 = env.makeReceipt({
+    head: h1,
+    collectionId: `preflight-collect:${h1}:1`,
+    runId: "66666666-6666-4666-8666-666666666666",
+    outcome: "not-converged",
+    round: 1,
+    spent: true,
+    verification: { ...VERIFY_CMD, exitCode: null },
+    workerVerification: { head: h1, exitCode: 0 },
+    reviewExtra: {
+      startedAt: "2026-12-21T00:00:00.000Z",
+      successors: [],
+      simplifications: [simplification],
+      record: {
+        outcome: "not-converged",
+        findings: [p1Blocker, separateP2],
+        successorKeys: [separateP2.key],
+        simplifications: [simplification],
+        rounds: [{ number: 1, head: h1, findingKeys: [p1Blocker.key, separateP2.key] }],
+      },
+    },
+  });
+  env.writeReceipt(r1);
+
+  // Worker fixes the P1 blocker on h2 and verifies the final head on the fast path.
+  const h2 = env.commit("feature.mjs", "export const v = 1;\n");
+  const req2 = env.makeRequest(h2, { n: 1, workerVerification: { head: h2, exitCode: 0 } });
+  admitRound(env.root, "MONO-1027", 1, req2);
+  const result = await verifyPreflight({ ...req2, collect: true });
+  assert.match(result.reason, /review clean-with-successors/);
+  assert.match(result.reason, /must-file P2 feature\.mjs:1 Exotic serializer edge/);
+  assert.match(result.reason, /Можно проще: feature\.mjs:1 Inline helper/);
+
+  const saved = JSON.parse(fs.readFileSync(result.receipt.path, "utf8")).receipt;
+  assert.equal(saved.review.outcome, "clean-with-successors");
+  assert.deepEqual(saved.review.successors, [{
+    key: separateP2.key,
+    origin: "introduced",
+    section: "separate-issue",
+    whyNeeded: separateP2.whyNeeded,
+    line: "must-file P2 feature.mjs:1 Exotic serializer edge",
+  }]);
+  assert.deepEqual(saved.review.simplifications, [simplification]);
+});
