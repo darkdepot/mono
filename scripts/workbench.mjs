@@ -13,7 +13,7 @@ import { userText, successfulHandback, verifyReadback, available, exactCall, hel
 import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication, verifiedQaPublicationStart } from './qa-publication.mjs';
 import { isWrite, linearScope, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
-import { agentsDir, antigravityProfile, NOT_INSTALLED, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
+import { agentsDir, antigravityProfile, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { digest, isMain } from './runtime.mjs';
 
@@ -41,13 +41,14 @@ function closedInstall() {
 }
 
 function uniqueDefinition(ctx, name) {
-  const file = path.join(agentsDir(ctx.configDir), name + '.md');
+  const options = { home, allowedOwners: ctx.allowedOwners };
+  const file = path.join(agentsDir(ctx.configDir, options), name + '.md');
   const role = checkWorkbenchRole(ctx.bundle, name, bytes(file, ctx.started));
   // Project definitions take precedence. Also catch an alias in a nested
   // agents folder with a different filename but the same frontmatter name.
   const dirs = [path.dirname(file), '/Library/Application Support/ClaudeCode/agents'];
   for (let dir = ctx.cwd; ; dir = path.dirname(dir)) {
-    dirs.push(dir === home ? agentsDir(path.join(home, '.claude')) : path.join(dir, '.claude/agents'));
+    dirs.push(dir === home ? agentsDir(path.join(home, '.claude'), options) : path.join(dir, '.claude/agents'));
     if (dir === home || dir === path.dirname(dir)) break;
   }
   for (const dir of new Set(dirs)) {
@@ -117,7 +118,9 @@ function sessionContext(requested, probe = false, budget) {
   const { started, main } = readSessionTimeline(file, session, cwd);
   if (!probe) closedInstall();
   const ready = json(readyFile, started);
-  const profile = sessionProfile(ready, fs.realpathSync(home), configDir);
+  const realHome = fs.realpathSync(home);
+  const profile = sessionProfile(ready, realHome, configDir);
+  const allowedOwners = readyProfiles(ready, realHome).map(p => p.dir);
   need(ready.packRoots[profile] === pack && ready.mode === (probe ? 'probe' : 'work'), 'не совпадает пакет');
   need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
   const bundle = verifyWorkPair(cwd, ready, profile);
@@ -127,7 +130,7 @@ function sessionContext(requested, probe = false, budget) {
   need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
   need(!process.env.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_SUBAGENT_MODEL,
     'переопределена модель или усилие');
-  return { client: 'claude', bundle, state, main, file, session, cwd, started, configDir,
+  return { client: 'claude', bundle, state, main, file, session, cwd, started, configDir, allowedOwners,
     agents: path.join(path.dirname(file), session, 'subagents') };
 }
 

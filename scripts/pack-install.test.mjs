@@ -15,6 +15,7 @@ import { installPack, installAntigravity } from './pack-install.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
 import { registrations } from './workbench-products.mjs';
 import { pinAgents, publishProbe, restoreWorkbench, workbenchLocation } from './workbench-install.mjs';
+import { customProfileName } from './workbench-profiles.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
 import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
@@ -110,7 +111,8 @@ if(args[0]==='exec') {
 if(args[0]!=='plugin')process.exit(11);
 if(tool==='claude') {
  if(args[1]==='marketplace'&&args[2]==='add') {
-  write(path.join(profile,'settings.json'),{extraKnownMarketplaces:{'mono-marketplace':{source:{source:'github',repo:'darkdepot/mono'}}}});
+  const sf=path.join(profile,'settings.json'),prev=fs.existsSync(sf)?read(sf):{};
+  write(sf,{...prev,extraKnownMarketplaces:{...prev.extraKnownMarketplaces,'mono-marketplace':{source:{source:'github',repo:'darkdepot/mono'}}}});
   write(path.join(profile,'plugins/known_marketplaces.json'),{'mono-marketplace':{source:{source:'github',repo:'darkdepot/mono'},...(fault.claudeMetadata?{installLocation:path.join(profile,'plugins/marketplaces/mono-marketplace'),lastUpdated:'2026-12-21T04:00:00.000Z'}:{})}});process.exit(0);
  }
  const settings=read(path.join(profile,'settings.json')),known=read(path.join(profile,'plugins/known_marketplaces.json'));
@@ -5345,4 +5347,183 @@ test('MONO-836 prior tag retirement does not silently exclude a profile active i
   assert.equal(resumed.outcome, 'installed', resumed.reason ?? JSON.stringify(resumed));
   const check = releaseCheck(f, resumed, '1.3.0');
   assert.equal(check.status, 0, check.stderr);
+});
+
+test('MONO-901 standalone Workbench install without Mono copy and with custom profiles outside ~/.claude*', async t => {
+  const f = workbenchFixture(t);
+  // Remove Mono checkout and all ~/.claude* profiles so this machine has NO Mono copy and NO ~/.claude.
+  fs.rmSync(f.product, { recursive: true, force: true });
+  for (const dir of [...f.profiles, f.env.CODEX_HOME]) fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(registryPath(f.root), { force: true });
+
+  // Register only an independent user product (never mono-agent-workflow).
+  const appRoot = path.join(f.home, 'projects/app');
+  atomicJson(path.join(appRoot, '.agents/mono-workflow.config.json'), { projectName: 'App', linearTeam: 'Cloud House' });
+  atomicJson(registryPath(f.root), [fixtureProduct(appRoot, 'app', 0, 'Cloud House', 'Q')]);
+
+  // Two custom Claude profiles outside HOME with identical basenames:
+  // team-a listed in workbench/profiles.json, team-b passed via --profile, with team-b/agents linked to team-a/agents.
+  const externalRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono901-ext-')));
+  t.after(() => fs.rmSync(externalRoot, { recursive: true, force: true }));
+  const teamA = path.join(externalRoot, 'team-a/claude-profile');
+  const teamB = path.join(externalRoot, 'team-b/claude-profile');
+  fs.mkdirSync(path.join(teamA, 'agents'), { recursive: true });
+  fs.mkdirSync(teamB, { recursive: true });
+  fs.symlinkSync(path.join(teamA, 'agents'), path.join(teamB, 'agents'));
+
+  // Configure all three connector tiers on teamA: own server (wonder), enabled plugin (paper), cloud (figma), default (exa).
+  atomicJson(path.join(teamA, '.claude.json'), { mcpServers: { wonder: {} }, claudeAiMcpEverConnected: ['claude.ai Figma'] });
+  const paperPlugin = path.join(teamA, 'plugins/cache/paper/paper-desktop/0.2.1');
+  fs.mkdirSync(path.join(paperPlugin, '.claude-plugin'), { recursive: true });
+  atomicJson(path.join(paperPlugin, '.claude-plugin/plugin.json'), { name: 'paper-desktop', mcpServers: './mcp.json' });
+  atomicJson(path.join(paperPlugin, 'mcp.json'), { mcpServers: { paper: { type: 'http' } } });
+  atomicJson(path.join(teamA, 'plugins/installed_plugins.json'), { version: 2, plugins: {
+    'paper-desktop@paper': [{ scope: 'user', installPath: paperPlugin, version: '0.2.1' }] } });
+  atomicJson(path.join(teamA, 'settings.json'), { enabledPlugins: { 'paper-desktop@paper': true } });
+
+  const profilesFile = path.join(f.root, 'workbench/profiles.json');
+  atomicJson(profilesFile, [teamA]);
+
+  // Run without --config, without --root and without --repo (fetching verified tag from source into temp bare repo).
+  const standaloneRun = (overrides = {}) => installPack({
+    home: f.home, env: f.env, tag: 'v1.2.0', source: f.repo,
+    profiles: [teamB], removePlaces: [path.join(f.home, '.claude')], ...overrides,
+  }, f.host);
+
+  const installed = await standaloneRun();
+  assert.equal(installed.outcome, 'installed', installed.reason ?? JSON.stringify(installed));
+  assert.equal(fs.existsSync(path.join(f.home, '.claude')), false, 'excluded ~/.claude must never be created');
+
+  const nameA = customProfileName(teamA), nameB = customProfileName(teamB);
+  assert.notEqual(nameA, nameB);
+  const ready = read(f.ready);
+  assert.equal(ready.mode, 'work');
+  assert.equal(ready.version, '1.2.0');
+  assert.equal(ready.productRoot, null);
+  assert.deepEqual(Object.keys(ready.packRoots).sort(), [nameA, nameB].sort());
+  assert.deepEqual(ready.profileDirs, { [nameA]: teamA, [nameB]: teamB });
+  assert.deepEqual(ready.connectors[nameA], { paper: 'plugin_paper-desktop_paper', figma: 'claude_ai_Figma', wonder: 'wonder', exa: 'claude_ai_Exa' });
+  assert.equal(ready.products.length, 1);
+  assert.equal(ready.products[0].binding.product, 'app');
+
+  // Release verification passes without any Mono checkout config.
+  const verify = spawnSync(process.execPath, ['-e',
+    `import fs from 'node:fs'; import { verifyWorkbenchRelease } from ${JSON.stringify(pathToFileURL(path.join(ready.packRoots[nameA], 'scripts/workbench-install.mjs')).href)};
+     verifyWorkbenchRelease(...JSON.parse(fs.readFileSync(0, 'utf8')));`],
+    { env: f.env, input: JSON.stringify([{ home: f.home, root: f.root, config: null, required: true }, installed, '1.2.0', f.releases['v1.2.0'].sha]), encoding: 'utf8' });
+  assert.equal(verify.status, 0, verify.stderr);
+
+  // Live host / workbench-install / product checks pass for both custom profiles from the installed pack.
+  const stub = workerProcessStub(f.home);
+  for (const [name, dir] of [[nameA, teamA], [nameB, teamB]]) {
+    const packDir = ready.packRoots[name];
+    const sessEnv = { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: dir, NODE_OPTIONS: '--import=' + pathToFileURL(stub).href };
+    const selected = spawnSync(process.execPath, [path.join(packDir, 'scripts/workbench-install.mjs')], { cwd: appRoot, env: sessEnv, encoding: 'utf8' });
+    assert.equal(selected.status, 0, selected.stderr);
+    assert.equal(selected.stdout.trim(), packDir);
+    const hostOut = spawnSync(process.execPath, [path.join(packDir, 'scripts/workbench.mjs'), 'host'], { cwd: appRoot, env: sessEnv, encoding: 'utf8' });
+    assert.equal(hostOut.status, 0, hostOut.stderr);
+    assert.equal(hostOut.stdout.trim(), 'workbench');
+  }
+
+  // Repeat standalone install preserves ready.json and role file inodes.
+  const roleFiles = fs.readdirSync(path.join(teamA, 'agents')).map(file => path.join(teamA, 'agents', file));
+  const inodes = roleFiles.map(file => fs.statSync(file).ino);
+  const repeated = await standaloneRun();
+  assert.equal(repeated.outcome, 'installed', repeated.reason ?? JSON.stringify(repeated));
+  assert.deepEqual(read(f.ready), ready);
+  assert.deepEqual(roleFiles.map(file => fs.statSync(file).ino), inodes);
+
+  // Upgrade 1.2.0 -> 1.3.0 without Mono copy or --repo, failing after switch, rolls back cleanly to 1.2.0.
+  addRelease(f, '1.3.0');
+  const priorBytes = fs.readFileSync(f.ready);
+  const appState = path.join(path.dirname(f.root), 'app');
+  atomicJson(path.join(appState, 'control.json'), { state: 'idle' });
+  atomicJson(path.join(appState, 'workers.json'), {});
+  const prevRestart = f.host.restartWatcher;
+  f.host.restartWatcher = async (_folder, _opts, release) => {
+    if (release.version === '1.3.0') throw new Error('stop after switch');
+  };
+  const rolledBack = await standaloneRun({ tag: 'v1.3.0' });
+  assert.equal(rolledBack.outcome, 'rolled-back', rolledBack.reason ?? JSON.stringify(rolledBack));
+  assert.deepEqual(fs.readFileSync(f.ready), priorBytes);
+  f.host.restartWatcher = prevRestart;
+  const upgraded = await standaloneRun({ tag: 'v1.3.0' });
+  assert.equal(upgraded.outcome, 'installed', upgraded.reason ?? JSON.stringify(upgraded));
+  assert.equal(read(f.ready).version, '1.3.0');
+});
+
+test('MONO-901 rollback and downgrade to 0.75.x and 0.74.0 preserve legacy format without false readiness', async t => {
+  const f = workbenchFixture(t);
+  // Create a v0.75.6 tag that has workbench-profiles.mjs WITHOUT WORKBENCH_PROFILES_V2 (pre-MONO-901).
+  const profilesFile = path.join(f.repo, 'scripts/workbench-profiles.mjs');
+  const currentProfilesSrc = fs.readFileSync(profilesFile, 'utf8');
+  fs.writeFileSync(profilesFile, currentProfilesSrc.replace(/export const WORKBENCH_PROFILES_V2 = true;\n/u, ''));
+  addRelease(f, '0.75.6');
+  fs.writeFileSync(profilesFile, currentProfilesSrc);
+
+  // 1. Machine WITH permanent Mono copy and standard ~/.claude* profiles installs 0.75.6 without profileDirs.
+  const on0756 = await f.run({ tag: 'v0.75.6' });
+  assert.equal(on0756.outcome, 'installed', on0756.reason ?? JSON.stringify(on0756));
+  const prior0756 = fs.readFileSync(f.ready);
+  assert.equal(read(f.ready).profileDirs, undefined);
+  assert.equal(read(f.ready).productRoot, f.product);
+  assert.ok(read(f.ready).connectors);
+
+  // Failed upgrade 0.75.6 -> 1.2.0 rolls back cleanly to exact 0.75.6 format.
+  const prevRestart = f.host.restartWatcher;
+  f.host.restartWatcher = async (_folder, _opts, release) => {
+    if (release.version === '1.2.0') throw new Error('stop after switch');
+  };
+  const failedUp = await f.run({ tag: 'v1.2.0' });
+  assert.equal(failedUp.outcome, 'rolled-back', failedUp.reason ?? JSON.stringify(failedUp));
+  assert.deepEqual(fs.readFileSync(f.ready), prior0756);
+  f.host.restartWatcher = prevRestart;
+
+  // Successful upgrade 0.75.6 -> 1.2.0 followed by deliberate downgrade 1.2.0 -> 0.75.6 restores exact 0.75.6 format.
+  assert.equal((await f.run({ tag: 'v1.2.0' })).outcome, 'installed');
+  assert.equal((await f.run({ tag: 'v0.75.6' })).outcome, 'installed');
+  assert.deepEqual(fs.readFileSync(f.ready), prior0756);
+
+  // 2. Adding a custom profile outside ~/.claude* on 1.2.0 blocks downgrade to 0.75.6 before any write.
+  const extDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono901-downgrade-')));
+  t.after(() => fs.rmSync(extDir, { recursive: true, force: true }));
+  const custom = path.join(extDir, 'custom-claude');
+  fs.mkdirSync(custom, { recursive: true });
+  const withCustom = await f.run({ tag: 'v1.2.0', profiles: [custom] });
+  assert.equal(withCustom.outcome, 'installed', withCustom.reason ?? JSON.stringify(withCustom));
+  const readyWithCustom = fs.readFileSync(f.ready);
+  const offset = f.calls().length;
+  const refusedCustom = await f.run({ tag: 'v0.75.6' });
+  assert.equal(refusedCustom.outcome, 'stopped', JSON.stringify(refusedCustom));
+  assert.match(refusedCustom.reason, /не поддерживает профиль вне ~\/\.claude\*/);
+  assert.deepEqual(fs.readFileSync(f.ready), readyWithCustom);
+  assert.ok(!f.calls().slice(offset).some(row => ['add', 'update', 'install', 'remove'].includes(row.args[1]) || row.args[1] === 'marketplace'),
+    'downgrade refusal must happen before any plugin write');
+
+  // Downgrade to 0.74.0 (no workbench-profiles.mjs) also refuses custom profile or missing Mono copy before any write.
+  fs.unlinkSync(profilesFile);
+  addRelease(f, '0.74.0');
+  fs.writeFileSync(profilesFile, currentProfilesSrc);
+  const offset074 = f.calls().length;
+  const refused074 = await f.run({ tag: 'v0.74.0' });
+  assert.equal(refused074.outcome, 'stopped', JSON.stringify(refused074));
+  assert.match(refused074.reason, /неизвестный профиль/);
+  assert.deepEqual(fs.readFileSync(f.ready), readyWithCustom);
+  assert.ok(!f.calls().slice(offset074).some(row => ['add', 'update', 'install', 'remove'].includes(row.args[1]) || row.args[1] === 'marketplace'));
+
+  // Excluding the custom profile allows downgrading the standard profiles cleanly to 0.75.6.
+  const downgraded = await f.run({ tag: 'v0.75.6', removePlaces: [custom] });
+  assert.equal(downgraded.outcome, 'installed', downgraded.reason ?? JSON.stringify(downgraded));
+  assert.equal(read(f.ready).profileDirs, undefined);
+
+  // 3. Machine WITHOUT permanent Mono copy refuses downgrade to 0.75.6 and 0.74.0 before any write.
+  for (const tag of ['v0.75.6', 'v0.74.0']) {
+    const refusedNoMono = await installPack({
+      home: f.home, env: f.env, tag, source: f.repo,
+      removePlaces: [custom],
+    }, f.host);
+    assert.equal(refusedNoMono.outcome, 'stopped', JSON.stringify(refusedNoMono));
+    assert.match(refusedNoMono.reason, /для прежнего выпуска нужна постоянная копия Mono/);
+  }
 });

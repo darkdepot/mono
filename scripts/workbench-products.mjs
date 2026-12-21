@@ -242,7 +242,7 @@ function linkedCheckout(copies, locations) {
 // A partial process table must not enable fallback from a registered checkout
 // or any directory below it. Membership here can only refuse, never grant access.
 export function registeredCheckout(ready, cwd) {
-  const copies = ready.products ? ready.products.flatMap(row => row.binding.checkouts) : [{ dir: ready.productRoot }];
+  const copies = ready.products ? ready.products.flatMap(row => row.binding.checkouts) : ready.productRoot ? [{ dir: ready.productRoot }] : [];
   const locations = [];
   for (let dir = cwd; ; dir = path.dirname(dir)) {
     const location = physical(dir);

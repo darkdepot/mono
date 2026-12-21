@@ -12,9 +12,9 @@ import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
 import { currentAntigravitySession, probeRoot, processBudget, workbenchClient } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
-import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
+import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, configuredProfiles, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, PROFILES_FILE, readyProfiles, resolveProfileName, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 
-const firstPack = ready => ready?.packRoots?.[readyProfiles(ready, '/')[0]?.name];
+const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const sha = data => createHash('sha256').update(data).digest('hex');
 const text = value => value == null ? null : JSON.stringify(value, null, 2) + '\n';
@@ -75,7 +75,7 @@ function checkWorkbenchProfiles(ready, home, sha, places, selected, active) {
     const registry = JSON.parse(contents(path.join(dir, 'plugins/installed_plugins.json')));
     const entries = registry.plugins?.['mono@mono-marketplace'] ?? [];
     const users = entries.filter(row => !row.projectPath);
-    const local = entries.filter(row => row.projectPath === ready.productRoot);
+    const local = ready.productRoot ? entries.filter(row => row.projectPath === ready.productRoot) : [];
     for (const { binding } of selected ?? ready.products ?? []) for (const cwd of new Set([...binding.checkouts.map(c => c.dir), ...(active ? [active] : [])])) {
       const scoped = entries.filter(row => row.projectPath === cwd);
       requireState(scoped.length <= 1 && scoped.every(row => row.scope === 'project' && row.version === ready.version &&
@@ -83,7 +83,7 @@ function checkWorkbenchProfiles(ready, home, sha, places, selected, active) {
         'другая версия плагина ' + profile + ' для ' + binding.product);
     }
     const project = places.find(p => p.place === dir)?.workbenchProject;
-    const checkInstaller = !selected || selected.some(p => p.binding.productRoot === ready.productRoot);
+    const checkInstaller = Boolean(ready.productRoot) && (!selected || selected.some(p => p.binding.productRoot === ready.productRoot));
     requireState(users.length === 1 && (!checkInstaller || local.length === (project ? 1 : 0)) &&
       [...users, ...(checkInstaller ? local : [])].every(row => row.version === ready.version && row.gitCommitSha === sha &&
         fs.realpathSync(row.installPath) === ready.packRoots[profile]), 'другая версия плагина ' + profile);
@@ -97,22 +97,23 @@ function agentIdentity(dir) {
   return info ? [info.dev, info.ino] : null;
 }
 
-export function pinAgents(profile) {
-  profile.agents = agentsDir(profile.dir);
+export function pinAgents(profile, options) {
+  profile.agents = agentsDir(profile.dir, options);
   directory(profile.agents);
   profile.identity = agentIdentity(profile.agents);
 }
 
-function sameAgents({ configDir, agents, pinned }) {
+function sameAgents({ configDir, agents, pinned, home, allowedOwners }) {
   const identity = pinned?.identity;
   if (identity) requireState(canonical(agentIdentity(agents)) === canonical(identity), 'изменилась папка агентов ' + configDir);
-  requireState(agentsDir(configDir) === agents, 'изменилась папка агентов ' + configDir);
+  requireState(agentsDir(configDir, { home, allowedOwners }) === agents, 'изменилась папка агентов ' + configDir);
   return agents;
 }
 
 function verifyWorkbenchBundle(ctx, snapshots = new Map()) {
-  const { bundle, configDir, cwd } = ctx;
+  const { bundle, configDir, cwd, home, allowedOwners } = ctx;
   const agents = sameAgents(ctx);
+  const ownerHome = home ? fs.realpathSync(home) : path.dirname(configDir);
   requireState(contents(bundle.hook.path) === bundle.hook.bytes, 'не совпадает защита ' + bundle.profile);
   const names = Object.values(bundle.roles).map(role => role.name);
   for (const name of names) {
@@ -126,8 +127,8 @@ function verifyWorkbenchBundle(ctx, snapshots = new Map()) {
   const dirs = new Set([agents, '/Library/Application Support/ClaudeCode/agents']);
   for (const copy of [cwd, ...(bundle.binding?.checkouts ?? []).map(item => item.dir)]) {
     for (let dir = copy; ; dir = path.dirname(dir)) {
-      dirs.add(dir === path.dirname(configDir) ? agentsDir(path.join(dir, '.claude')) : path.join(dir, '.claude/agents'));
-      if (dir === path.dirname(configDir) || dir === path.dirname(dir)) break;
+      dirs.add(dir === ownerHome ? agentsDir(path.join(dir, '.claude'), { home: ownerHome, allowedOwners }) : path.join(dir, '.claude/agents'));
+      if (dir === ownerHome || dir === path.dirname(dir)) break;
     }
   }
   for (const dir of dirs) {
@@ -163,29 +164,36 @@ function verifyBundles(bundles) {
   for (const ctx of bundles) verifyWorkbenchBundle(ctx, snapshots);
 }
 
-export function workbenchLocation({ home, root, config, profiles: extra = [], removePlaces = [], env = {} }, installedReady) {
-  const raw = readJson(config);
+export function workbenchLocation({ home, root, config = null, profiles: extra = [], removePlaces = [], env = {} }, installedReady) {
   const state = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
-  if (productId(raw) !== 'mono-agent-workflow') {
-    requireState(path.resolve(root) !== state && (!stat(root) || fs.realpathSync(root) !== state),
-      'изменён продукт в настройках Mono');
-    return null;
+  let productRoot = null;
+  if (config) {
+    const raw = readJson(config);
+    if (productId(raw) !== 'mono-agent-workflow') {
+      requireState(path.resolve(root) !== state && (!stat(root) || fs.realpathSync(root) !== state),
+        'изменён продукт в настройках Mono');
+      return null;
+    }
+    productRoot = fs.realpathSync(path.dirname(path.dirname(config)));
+    contents(config);
+    contents(path.join(productRoot, CHOICES_FILE));
+    requireState(root === state && config === path.join(productRoot, CONFIG_FILE),
+      'нужны постоянная папка Mono и настройки продукта');
+  } else {
+    requireState(root === state, 'нужна постоянная папка состояния Workbench');
   }
-  const productRoot = fs.realpathSync(path.dirname(path.dirname(config)));
-  contents(config);
-  contents(path.join(productRoot, CHOICES_FILE));
-  requireState(root === state && config === path.join(productRoot, CONFIG_FILE),
-    'нужны постоянная папка Mono и настройки продукта');
   // Every Claude profile of this machine with a plugin registry, plus the
-  // installer's own and explicitly named ones. Any number is supported.
-  const profiles = installedReady ? readyProfiles(installedReady, home) :
-    discoverProfiles(home, [...extra, ...(env.CLAUDE_CONFIG_DIR ? [env.CLAUDE_CONFIG_DIR] : [])], removePlaces);
-  requireState(profiles.length, 'нет ни одного профиля Claude в ' + home);
+  // installer's own, machine-listed (workbench/profiles.json) and --profile ones.
   directory(path.join(root, 'landing/install'));
   directory(path.join(root, 'workbench'));
   directory(path.join(root, 'hooks'));
+  const listed = installedReady ? [] : configuredProfiles(path.join(root, PROFILES_FILE));
+  const profiles = installedReady ? readyProfiles(installedReady, home) :
+    discoverProfiles(home, [...listed, ...extra, ...(env.CLAUDE_CONFIG_DIR ? [env.CLAUDE_CONFIG_DIR] : [])], removePlaces);
+  requireState(profiles.length, 'нет ни одного профиля Claude в ' + home);
+  const allowedOwners = profiles.map(p => p.dir);
   for (const profile of profiles) {
-    pinAgents(profile);
+    pinAgents(profile, { home, allowedOwners });
     checkClaudePaths(profile.dir);
   }
   return { home, root, productRoot, profiles, dirs: profiles.map(p => p.dir), file: path.join(root, 'workbench/ready.json') };
@@ -198,15 +206,24 @@ function checkClaudePaths(dir) {
 }
 
 export function checkInstallPaths(location, expected, places = []) {
-  // Legacy releases can only verify their original pair. Refuse before
-  // any marketplace or settings write, including remembered places.
-  if (expected.tree.has('scripts/workbench-install.mjs') && !expected.tree.has('scripts/workbench-profiles.mjs')) {
-    const legacy = ['claude', 'claude-depot'].map(name => profileDir(location.home, name));
-    const unknown = [...location.dirs, ...places.filter(p => p.kind === 'claude').map(p => p.place)]
-      .find(dir => !legacy.includes(dir));
-    requireState(!unknown, 'неизвестный профиль ' + unknown);
-    for (const dir of legacy) directory(path.join(dir, 'agents'));
-    requireState(legacy.every(dir => location.dirs.includes(dir)), 'для прежнего выпуска нужны оба прежних профиля');
+  // Legacy releases can only verify their original pair (<=0.74.0) or
+  // ~/.claude* with a permanent Mono copy (0.75.x). Refuse before any write.
+  if (expected.tree.has('scripts/workbench-install.mjs')) {
+    if (!expected.tree.has('scripts/workbench-profiles.mjs')) {
+      requireState(Boolean(location.productRoot), 'для прежнего выпуска нужна постоянная копия Mono и --config');
+      const legacy = ['claude', 'claude-depot'].map(name => profileDir(location.home, name));
+      const unknown = [...location.dirs, ...places.filter(p => p.kind === 'claude').map(p => p.place)]
+        .find(dir => !legacy.includes(dir));
+      requireState(!unknown, 'неизвестный профиль ' + unknown);
+      for (const dir of legacy) directory(path.join(dir, 'agents'));
+      requireState(legacy.every(dir => location.dirs.includes(dir)), 'для прежнего выпуска нужны оба прежних профиля');
+    } else if (!expected.workbenchCustomProfiles) {
+      requireState(Boolean(location.productRoot), 'для прежнего выпуска нужна постоянная копия Mono и --config');
+      const realHome = fs.realpathSync(location.home);
+      const custom = [...location.dirs, ...places.filter(p => p.kind === 'claude').map(p => p.place)]
+        .find(dir => profileName(realHome, dir) === null);
+      requireState(!custom, 'прежний выпуск не поддерживает профиль вне ~/.claude*: ' + custom);
+    }
   }
   for (const { kind, place: dir } of places) {
     if (kind === 'codex') contents(path.join(dir, 'config.toml'));
@@ -227,7 +244,10 @@ export function beginWorkbench(location, places) {
   let retained = [];
   if (previous !== null) {
     const prior = JSON.parse(previous);
-    requireState(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(prior?.version) && prior.productRoot === productRoot,
+    const priorRoot = prior?.productRoot ?? null;
+    requireState(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(prior?.version) &&
+      (priorRoot === null || typeof priorRoot === 'string' && path.isAbsolute(priorRoot)) &&
+      (!priorRoot || !productRoot || priorRoot === productRoot),
       'неизвестный указатель ' + file);
     checkAntigravityPointer(prior, location.home);
     const progress = readJson(path.join(root, 'landing/install', 'v' + prior.version + '.progress.json'));
@@ -261,8 +281,10 @@ function stateOwners(location, entries, prior) {
   const owners = new Map(prior?.owners ?? []);
   for (const binding of [...(prior?.products ?? []).map(row => row.binding), ...entries]) {
     const { product, repository, workspace, teamId, productRoot } = binding;
-    requireState((product === 'mono-agent-workflow') === (productRoot === location.productRoot),
-      'нельзя сменить владельца состояния установщика');
+    if (location.productRoot !== null) {
+      requireState((product === 'mono-agent-workflow') === (productRoot === location.productRoot),
+        'нельзя сменить владельца состояния установщика');
+    }
     const identity = { repository, workspace, teamId };
     requireState(!owners.has(product) || canonical(owners.get(product)) === canonical(identity),
       'у состояния ' + product + ' другой владелец');
@@ -274,6 +296,10 @@ function stateOwners(location, entries, prior) {
 // The legacy pointer cannot carry reservations. Keep only the durable
 // identity and watcher root here, never a second source of launch authority.
 function reservations(location, previous, entries) {
+  if (location.productRoot === null) {
+    requireState(!entries.some(row => row.product === 'mono-agent-workflow'),
+      'для продукта mono-agent-workflow передайте его --config');
+  }
   const file = path.join(location.root, 'workbench/owners.json');
   const saved = JSON.parse(contents(file) ?? '[]');
   const all = [...saved, ...(previous?.products ?? []).map(row => row.binding), ...entries];
@@ -304,13 +330,17 @@ export function installBindings(location, multi, previous = contents(location.fi
 // The release cache passed tag/tree verification. Use its renderer, including
 // its defaults and templates, even on a downgrade from a newer installer.
 function build(location, places, version, expected, restoring, previous) {
-  const { productRoot, root, home } = location;
-  const packRoots = {}, bundles = [], connectors = {};
+  const { root, home } = location;
+  const realHome = fs.realpathSync(home);
+  const ownerRoot = restoring ? (restoring.productRoot ?? null) : location.productRoot;
+  const packRoots = {}, bundles = [], connectors = {}, profileDirs = {};
   const multi = expected.tree.has('scripts/workbench-products.mjs');
-  // Releases with workbench-profiles.mjs accept any profile and read the
-  // connector names; older ones keep their own two-profile format.
+  // Releases with workbench-profiles.mjs accept any ~/.claude* profile and read
+  // connector names; releases with WORKBENCH_PROFILES_V2 also store profileDirs.
   const named = expected.tree.has('scripts/workbench-profiles.mjs');
+  const customSupported = Boolean(expected.workbenchCustomProfiles);
   const profiles = restoring ? readyProfiles(restoring, home) : location.profiles;
+  const allowedOwners = profiles.map(p => p.dir);
   // Use the saved registrations during rollback. A newly added, unavailable
   // product must not prevent recovery of the previous set.
   const entries = multi ? (restoring
@@ -319,17 +349,18 @@ function build(location, places, version, expected, restoring, previous) {
   const products = entries.map(binding => ({ binding, profiles: {} }));
   for (const { name: profile, dir } of profiles) {
     const pinned = location.profiles.find(p => p.dir === dir);
-    const agents = pinned?.agents ?? agentsDir(dir);
+    const agents = pinned?.agents ?? agentsDir(dir, { home, allowedOwners });
     if (!named) directory(path.join(dir, 'agents'));
     const place = places.find(p => p.kind === 'claude' && p.place === dir);
     requireState(place?.verified && place.actual === version && place.folders.length === 1, 'не подтверждён ' + dir);
     const pack = fs.realpathSync(place.folders[0]);
     packRoots[profile] = pack;
+    if (customSupported && profileName(realHome, dir) === null) profileDirs[profile] = dir;
     if (named) connectors[profile] = restoring?.connectors?.[profile] ?? detectConnectors(home, dir);
     const hookRoot = path.join(root, 'hooks');
     for (const row of products) {
       const { binding } = row;
-      const cwd = binding?.productRoot ?? productRoot;
+      const cwd = binding?.productRoot ?? ownerRoot;
       const args = ['--product', cwd, '--profile', profile, '--hooks', hookRoot];
       if (binding) args.push('--binding', JSON.stringify(binding));
       if (named) args.push('--connectors', JSON.stringify(connectors[profile]));
@@ -339,17 +370,20 @@ function build(location, places, version, expected, restoring, previous) {
         bundle.mode === 'work' && bundle.hook.path === path.join(hookRoot, bundle.fingerprint, 'stage-helper-hook.mjs') &&
         (!binding || canonical(bundle.binding) === canonical(binding)), 'не совпадает сборка ' + profile);
       row.profiles[profile] = bundle.fingerprint;
-      bundles.push({ bundle, configDir: dir, cwd, agents, pinned });
+      bundles.push({ bundle, configDir: dir, cwd, agents, pinned, home, allowedOwners });
     }
   }
-  const primaryPack = firstPack({ packRoots });
+  const hasCustomDirs = Object.keys(profileDirs).length > 0;
+  const readyBase = { packRoots, ...(hasCustomDirs ? { profileDirs } : {}) };
+  const primaryPack = firstPack(readyBase, home);
   if (named && restoring?.packRoots && Object.hasOwn(restoring.packRoots, ANTIGRAVITY_PROFILE) &&
       releaseSupportsAntigravity(primaryPack, expected)) {
     checkAntigravityPointer(restoring, home);
     packRoots[ANTIGRAVITY_PROFILE] = restoring.packRoots[ANTIGRAVITY_PROFILE];
   }
   const identity = multi ? { products, owners: stateOwners(location, entries, restoring ?? previous) } : { profiles: products[0].profiles };
-  return { bundles, ready: { productRoot, packRoot: firstPack({ packRoots }), packRoots, mode: 'work', version, ...identity,
+  return { bundles, ready: { productRoot: ownerRoot, packRoot: firstPack(readyBase, home), packRoots,
+    ...(hasCustomDirs ? { profileDirs } : {}), mode: 'work', version, ...identity,
     ...(named ? { connectors } : {}) } };
 }
 
@@ -389,10 +423,12 @@ function removeOwned(record, file) {
   syncDir(path.dirname(file));
 }
 
-function validSavedAgents(home, dir, identity, requireIdentity = false) {
+function validSavedAgents(home, dir, identity, requireIdentity = false, allowedOwners = []) {
   if (typeof dir !== 'string' || path.basename(dir) !== 'agents') return false;
   const owner = path.dirname(dir);
-  if (path.join(owner, 'agents') !== dir || !profileName(home, owner)) return false;
+  const realHome = fs.realpathSync(home);
+  const allowed = profileName(realHome, owner) !== null || allowedOwners.includes(owner);
+  if (path.join(owner, 'agents') !== dir || !allowed || !stat(owner)?.isDirectory() || fs.realpathSync(owner) !== owner) return false;
   const info = stat(dir);
   if (!info?.isDirectory() || fs.realpathSync(dir) !== dir) return false;
   if (!requireIdentity) return true;
@@ -400,16 +436,17 @@ function validSavedAgents(home, dir, identity, requireIdentity = false) {
   return canonical([info.dev, info.ino]) === canonical(identity);
 }
 
-function savedAgents(location, journal, profile) {
+function savedAgents(location, journal, profile, targetProfiles, allowedOwners) {
+  const expectedDir = targetProfiles.find(p => p.name === profile)?.dir ?? profileDir(location.home, profile);
   if (journal.agents !== undefined) {
     requireState(Array.isArray(journal.agents), 'неизвестный файл в записи установки');
     const rows = journal.agents.filter(p => p?.name === profile);
     if (rows.length !== 1) return null;
     const [row] = rows;
-    if (row.dir !== undefined && row.dir !== profileDir(location.home, profile)) return null;
-    return validSavedAgents(location.home, row.agents, row.identity, journal.target?.mode === 'probe') ? row.agents : null;
+    if (row.dir !== undefined && row.dir !== expectedDir) return null;
+    return validSavedAgents(location.home, row.agents, row.identity, journal.target?.mode === 'probe', allowedOwners) ? row.agents : null;
   }
-  return location.profiles?.find(p => p.name === profile)?.agents ?? agentsDir(profileDir(location.home, profile));
+  return location.profiles?.find(p => p.name === profile)?.agents ?? agentsDir(expectedDir, { home: location.home, allowedOwners });
 }
 
 // Recovery must never turn a saved absolute path into permission to
@@ -417,6 +454,8 @@ function savedAgents(location, journal, profile) {
 function creations(location, journal) {
   requireState(journal.agents === undefined || Array.isArray(journal.agents),
     'неизвестный файл в записи установки');
+  const targetProfiles = journal.target?.packRoots ? readyProfiles(journal.target, location.home) : [];
+  const allowedOwners = [...new Set([...targetProfiles.map(p => p.dir), ...(location.dirs ?? [])])];
   for (const { file, temp } of journal.created) {
     const targets = journal.target?.products ?? [journal.target];
     const owned = targets.some(row => Object.entries(row?.profiles ?? {}).some(([profile, id]) => {
@@ -424,7 +463,7 @@ function creations(location, journal) {
       const prefix = rolePrefix(row.binding?.product ?? 'mono', id);
       if (file === path.join(location.root, 'hooks', id, 'stage-helper-hook.mjs')) return true;
       if (!path.basename(file).startsWith(prefix) || !/^[a-z-]+\.md$/.test(path.basename(file).slice(prefix.length))) return false;
-      const agents = savedAgents(location, journal, profile);
+      const agents = savedAgents(location, journal, profile, targetProfiles, allowedOwners);
       return Boolean(agents) && path.dirname(file) === agents;
     }));
     requireState(owned && temp.startsWith(file + '.') && /^[a-f\d-]{36}\.tmp$/.test(temp.slice(file.length + 1)),
@@ -484,9 +523,9 @@ export function publishProbe(location, bundles, target) {
   switchReady(location, null, text(target));
 }
 
-function checkCaches(ready, expected, capture) {
+function checkCaches(ready, expected, capture, home = '/') {
   const stamps = Object.create(null);
-  for (const { name } of readyProfiles(ready, '/')) {
+  for (const { name } of readyProfiles(ready, home)) {
     const folder = ready.packRoots[name];
     if (capture) stamps[folder] = Object.create(null);
     verifyTree(folder, expected, 'claude', undefined, { capture: stamps[folder] });
@@ -556,7 +595,9 @@ export function publishWorkbench(location, journal, persist, places, expected) {
   const settings = () => {
     const entries = expected.tree.has('scripts/workbench-products.mjs')
       ? registrations(path.join(location.root, 'workbench/products.json')) : [];
-    return canonical([entries, ...[location.productRoot, ...entries.map(row => row.productRoot)].map(dir => {
+    const profileList = contents(path.join(location.root, PROFILES_FILE));
+    const roots = [...new Set([...(location.productRoot ? [location.productRoot] : []), ...entries.map(row => row.productRoot)])];
+    return canonical([entries, profileList, ...roots.map(dir => {
       const config = path.join(dir, CONFIG_FILE);
       return [readJson(config), choicesBeside(config)];
     })]);
@@ -580,7 +621,7 @@ export function publishWorkbench(location, journal, persist, places, expected) {
         requireState(canonical(detectConnectors(location.home, dir)) === canonical(ready.connectors[name]),
           'во время установки изменились подключения ' + name);
       checkWorkbenchProfiles(ready, location.home, expected.sha, places);
-      const release = checkCaches(ready, expected, capture);
+      const release = checkCaches(ready, expected, capture, location.home);
       if (capture) journal.release = release;
     }
     verifyBundles(bundles);
@@ -617,14 +658,17 @@ export function retireWorkbenchPlaces(location, journal, isRemoved, persist) {
   const droppedAgents = (journal.agents ?? []).filter(row => isRemoved(row.dir));
   if (!droppedPlaces.length && !droppedAgents.length) return false;
   requireState(!droppedPlaces.some(row => row.kind === 'codex'), 'нельзя исключить обязательный профиль или Codex');
+  const realHome = fs.realpathSync(location.home);
   const droppedDirs = new Set([...droppedPlaces.map(row => row.place), ...droppedAgents.map(row => row.dir)]);
   const droppedNames = new Set(droppedAgents.map(row => row.name));
   for (const dir of droppedDirs) {
-    const name = profileName(location.home, dir);
+    const name = resolveProfileName(realHome, dir, { allowCustom: true });
     if (name) droppedNames.add(name);
   }
   if (Object.hasOwn(journal, 'target')) {
     const oldTarget = journal.target;
+    const targetProfiles = oldTarget?.packRoots ? readyProfiles(oldTarget, location.home) : [];
+    const allowedOwners = [...new Set([...targetProfiles.map(p => p.dir), ...(location.dirs ?? []), ...droppedDirs])];
     const targets = oldTarget?.products ?? (oldTarget ? [oldTarget] : []);
     const removals = [];
     for (const row of journal.created ?? []) {
@@ -652,18 +696,19 @@ export function retireWorkbenchPlaces(location, journal, isRemoved, persist) {
         removals.push(row);
       } else {
         const savedRow = (journal.agents ?? []).find(a => a?.name === matched.profile);
-        const expectedDir = savedRow?.agents ?? path.join(profileDir(location.home, matched.profile), 'agents');
+        const expectedProfileDir = targetProfiles.find(p => p.name === matched.profile)?.dir ?? profileDir(location.home, matched.profile);
+        const expectedDir = savedRow?.agents ?? path.join(expectedProfileDir, 'agents');
         if (droppedNames.has(matched.profile) && !stat(path.dirname(row.file))) {
           requireState(
             path.dirname(row.file) === expectedDir &&
             path.basename(expectedDir) === 'agents' &&
             path.join(path.dirname(expectedDir), 'agents') === expectedDir &&
             droppedDirs.has(path.dirname(expectedDir)) &&
-            Boolean(profileName(location.home, path.dirname(expectedDir))),
+            Boolean(resolveProfileName(realHome, path.dirname(expectedDir), { allowCustom: true })),
             'неизвестный файл в записи установки',
           );
         } else {
-          const agents = savedAgents(location, journal, matched.profile);
+          const agents = savedAgents(location, journal, matched.profile, targetProfiles, allowedOwners);
           requireState(Boolean(agents) && path.dirname(row.file) === agents, 'неизвестный файл в записи установки');
           removals.push(row);
         }
@@ -714,7 +759,7 @@ export function verifyRestoredWorkbench(location, journal, places, target, progr
   requireState(codex?.verified && codex.actual === ready.version && codex.folders.length === 1,
     `${journal.codex}: не восстановлена единственная копия Codex, ожидалась ${ready.version}, найдена ${codex?.actual || 'неизвестная версия'}`);
   checkWorkbenchProfiles(ready, location.home, expected.sha, places);
-  const release = checkCaches(ready, expected, true);
+  const release = checkCaches(ready, expected, true, location.home);
   const rebuilt = build(location, places, ready.version, expected, ready);
   requireState(text(rebuilt.ready) === contents(location.file) && text(ready) === text(rebuilt.ready), 'комплект не восстановлен');
   for (const { binding } of ready.products ?? []) {
@@ -751,7 +796,7 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
   closedInstall(root);
   const ready = JSON.parse(before);
   requireState(ready?.mode === 'work' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(ready.version) &&
-    ready.productRoot === productRoot && ready.packRoot === firstPack(ready), 'не подтверждена полная установка');
+    (ready.productRoot ?? null) === (productRoot ?? null) && ready.packRoot === firstPack(ready, home), 'не подтверждена полная установка');
   checkAntigravityPointer(ready, home);
   const dirs = readyProfiles(ready, home).map(p => p.dir);
   const base = path.join(root, 'landing/install', 'v' + ready.version);
@@ -854,7 +899,7 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity) {
   const saved = expected ? undefined : contents(file);
   if (saved === null) throw new Error(NOT_INSTALLED);
   const pointer = expected ?? JSON.parse(saved);
-  const { productRoot } = pointer;
+  const { productRoot = null } = pointer;
   let selected = profile;
   if (!selected) {
     const budget = processBudget();
@@ -878,14 +923,16 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity) {
 
 function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = binding.productRoot) {
   const bundles = {}, snapshots = new Map();
-  for (const { name: profile, dir } of readyProfiles(ready, home)) {
+  const profiles = readyProfiles(ready, home);
+  const allowedOwners = profiles.map(p => p.dir);
+  for (const { name: profile, dir } of profiles) {
     const connectors = ready.connectors?.[profile];
     requireState(connectors, 'нет подключений профиля ' + profile);
     const bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: ready.mode,
       hookRoot: path.join(root, 'hooks'), connectors });
     requireState(bundle.version === ready.version && bundle.fingerprint === ids[profile],
       'устаревшая сборка ' + binding.product + ' ' + profile);
-    verifyWorkbenchBundle({ bundle, configDir: dir, cwd, agents: agentsDir(dir) }, snapshots);
+    verifyWorkbenchBundle({ bundle, configDir: dir, cwd, agents: agentsDir(dir, { home, allowedOwners }), home, allowedOwners }, snapshots);
     bundles[profile] = bundle;
   }
   return bundles;
