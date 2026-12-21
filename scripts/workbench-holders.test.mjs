@@ -943,3 +943,217 @@ test('T6.6: Probes 22 & 23 — Retained profile and revoked-login recovery under
   assert.equal(fs.existsSync(path.join(f.prodB, 'launch.lock')), false);
   assert.equal(fs.existsSync(path.join(f.prodB, 'dispatch.lock')), false);
 });
+
+test('T6.7: Astra round-1 regressions (#1-#4): real relative-path Node holder, mid-replacement holder keeps bans, non-detached CLI wrapper exemption, and foreign plugin server isolation', async t => {
+  const f = makeFakeInstallEnv(t, 'mono-t6-r1-');
+  const r1 = await f.runInstall('v1.1.0');
+  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+  const claude110 = path.join(f.claude, 'plugins/cache/mono-marketplace/mono/1.1.0');
+  const depot110 = path.join(f.depot, 'plugins/cache/mono-marketplace/mono/1.1.0');
+  assert.equal(fs.existsSync(claude110), true);
+
+  // #1: Real Node process launched inside the replaced pack with a relative path (`./rel-holder.mjs`),
+  // checked by installPack with NO processes/cwdOf overrides (real processTable + real OS cwdOf).
+  const relScript = path.join(claude110, 'rel-holder.mjs');
+  fs.writeFileSync(relScript, 'setInterval(() => {}, 60000);\n');
+  const relProc = spawn(process.execPath, ['./rel-holder.mjs'], { cwd: claude110, stdio: 'ignore' });
+  t.after(() => { try { relProc.kill('SIGKILL'); } catch {} });
+  await new Promise(resolve => setTimeout(resolve, 150));
+
+  const r1Blocked = await installPack({
+    root: f.root,
+    productsRoot: f.products,
+    repo: f.repo,
+    config: f.config,
+    tag: 'v1.2.0',
+    home: f.home,
+    env: f.env,
+    profiles: [f.depot],
+    checkLiveClaudeAlive: false,
+    temporaryAgent: false,
+    readClock: () => makeClock(100),
+  }, {
+    restartWatcher: async () => {},
+  });
+  assert.equal(r1Blocked.outcome, 'waiting', 'Blocker #1: relative-path Node inside replaced pack must block install: ' + JSON.stringify(r1Blocked));
+  assert.ok(
+    r1Blocked.holders.some(h => h.pid === relProc.pid && h.source === 'pack-dir:process'),
+    'Blocker #1: holder list must identify the relative-path Node PID via pack-dir:process: ' + JSON.stringify(r1Blocked.holders),
+  );
+  assert.equal(fs.existsSync(claude110), true, 'Blocker #1: replaced folder must remain intact while holder is live');
+  relProc.kill('SIGKILL');
+  await new Promise(resolve => relProc.once('close', resolve));
+  fs.unlinkSync(relScript);
+
+  // #4: A live Node server of ANOTHER plugin under ~/.claude/plugins/cache/other-plugin/ must NOT hold Mono!
+  const foreignPluginDir = path.join(f.claude, 'plugins/cache/other-plugin');
+  fs.mkdirSync(foreignPluginDir, { recursive: true });
+  const foreignScript = path.join(foreignPluginDir, 'server.mjs');
+  fs.writeFileSync(foreignScript, 'setInterval(() => {}, 60000);\n');
+  const foreignProc = spawn(process.execPath, [foreignScript], { cwd: foreignPluginDir, stdio: 'ignore' });
+  t.after(() => { try { foreignProc.kill('SIGKILL'); } catch {} });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  const foreignStart = processStart(foreignProc.pid);
+  f.setHostProcesses(() => [{
+    pid: foreignProc.pid,
+    ppid: process.pid,
+    group: processGroupOf(foreignProc.pid) ?? foreignProc.pid,
+    uid: process.getuid(),
+    state: 'S',
+    procStart: foreignStart,
+    command: `${process.execPath} ${foreignScript}`,
+    argv: [process.execPath, foreignScript],
+  }]);
+  f.setHostCwdOf(() => foreignPluginDir);
+  const r4Installed = await f.runInstall('v1.2.0');
+  assert.equal(r4Installed.outcome, 'installed', 'Blocker #4: unrelated plugin server in ~/.claude/plugins/cache must not block Mono: ' + JSON.stringify(r4Installed));
+  foreignProc.kill('SIGKILL');
+  await new Promise(resolve => foreignProc.once('close', resolve));
+  f.setHostProcesses(() => []);
+  f.setHostCwdOf(() => f.product);
+
+  // Prepare clean v1.1.0 baseline again for #2 (mid-replacement holder keeps bans).
+  const rBack = await f.runInstall('v1.1.0');
+  assert.equal(rBack.outcome, 'installed', JSON.stringify(rBack));
+  assert.equal(fs.existsSync(path.join(f.claude, 'plugins/cache/mono-marketplace/mono/1.2.0')), true);
+  // Remove leftover 1.2.0 folder so we can detect the exact moment profile 1 finishes installing 1.2.0.
+  fs.rmSync(path.join(f.claude, 'plugins/cache/mono-marketplace/mono/1.2.0'), { recursive: true, force: true });
+
+  // #2: Holder appears AFTER profile 1 is replaced (1.2.0) and BEFORE profile 2 (still 1.1.0).
+  // Installer MUST keep Mono halt AND both locks of prodB standing and record rollback-incomplete!
+  let holdAfterFirstProfile = true;
+  f.setHostProcesses(() => {
+    const firstDone = fs.existsSync(path.join(f.claude, 'plugins/cache/mono-marketplace/mono/1.2.0'));
+    if (holdAfterFirstProfile && firstDone) {
+      return [{
+        pid: 88221,
+        ppid: 1,
+        group: 88221,
+        uid: process.getuid(),
+        state: 'S',
+        procStart: 'Mon Jan 01 00:00:00 2026',
+        command: `node ${path.join(depot110, 'scripts/worker.mjs')}`,
+        argv: ['node', path.join(depot110, 'scripts/worker.mjs')],
+      }];
+    }
+    return [];
+  });
+  f.setHostCwdOf(() => f.product);
+  const r2Mid = await f.runInstall('v1.2.0');
+  assert.equal(r2Mid.outcome, 'rollback-incomplete', 'Blocker #2: holder after first profile replacement must record rollback-incomplete, not waiting: ' + JSON.stringify(r2Mid));
+  assert.equal(readJson(path.join(f.root, 'control.json')).halt, true, 'Blocker #2: Mono halt must stay active while places are mixed');
+  assert.equal(fs.existsSync(path.join(f.prodB, 'launch.lock')), true, 'Blocker #2: second product launch.lock must stay standing');
+  assert.equal(fs.existsSync(path.join(f.prodB, 'dispatch.lock')), true, 'Blocker #2: second product dispatch.lock must stay standing');
+  await assert.rejects(
+    () => withLock(path.join(f.prodB, 'launch.lock'), () => {}),
+    /operation locked/u,
+    'Blocker #2: second product must be blocked from starting while places are mixed',
+  );
+  const opMid = readOperation(f.root);
+  assert.equal(opMid?.outcome, 'rollback-incomplete');
+  assert.ok(opMid?.rollbackIntent, 'Blocker #2: rollbackIntent must be recorded when holder appears mid-replacement');
+  assert.equal(readJson(path.join(f.root, 'landing/install/v1.2.0.progress.json')).phase, 'rollback');
+
+  // Once the holder departs, repeat install finishes the rollback cleanly and releases all bans.
+  holdAfterFirstProfile = false;
+  const r2Finished = await f.runInstall('v1.2.0');
+  assert.equal(r2Finished.outcome, 'rolled-back', 'Blocker #2: repeat install must finish rollback once holder leaves: ' + JSON.stringify(r2Finished));
+  assert.equal(readJson(path.join(f.root, 'control.json')).halt ?? false, false);
+  assert.equal(fs.existsSync(path.join(f.prodB, 'launch.lock')), false);
+  assert.equal(fs.existsSync(path.join(f.prodB, 'dispatch.lock')), false);
+
+  // #3: Non-detached CLI run `node "$PACK/scripts/pack-install.mjs"` (isolated() spawns child with
+  // MONO_PACK_INSTALL_PARENT + MONO_PACK_INSTALL_PARENT_START) must NOT flag its own parent wrapper as a holder!
+  const packCopy = path.join(f.claude, 'plugins/cache/mono-marketplace/mono/1.1.0');
+  const copiedScripts = path.join(packCopy, 'scripts');
+  fs.cpSync(path.join(REPO_ROOT, 'scripts'), copiedScripts, { recursive: true, filter: src => !src.endsWith('.test.mjs') });
+  const cliPackScript = path.join(copiedScripts, 'pack-install.mjs');
+  const cliRun = spawnSync(process.execPath, [
+    cliPackScript,
+    '--root', f.root,
+    '--products-root', f.products,
+    '--repo', f.repo,
+    '--config', f.config,
+    '--tag', 'v1.2.0',
+    '--profile', f.depot,
+    '--check-admission',
+  ], {
+    env: { ...f.env, MONO_DISABLE_TEMP_AGENT: '1' },
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+  assert.equal(cliRun.status, 0, 'Blocker #3: non-detached CLI pack-install from replaced pack must not flag its own parent wrapper: ' + cliRun.stdout + cliRun.stderr);
+  const cliParsed = JSON.parse(cliRun.stdout.trim());
+  assert.equal(cliParsed.outcome, 'admitted', JSON.stringify(cliParsed));
+  assert.equal(
+    (cliParsed.holders ?? []).some(h => h.source === 'pack-dir:process'),
+    false,
+    'Blocker #3: parent wrapper pack-install.mjs must be exempted, never reported as pack-dir:process: ' + JSON.stringify(cliParsed.holders),
+  );
+
+  // Also verify Blocker #3 under an active operation (`if (op)` branch of collectExemptions, both preLock and locked):
+  // simulate isolated() child process whose kernel ppid matches op.installerParent running pack-install.mjs from $PACK.
+  const opCheckScript = `
+    import fs from 'node:fs';
+    import { createLockFileAtomically, processGroupOf, processStart } from ${JSON.stringify(path.join(REPO_ROOT, 'scripts/runtime.mjs'))};
+    import { findPackDirectoryHolders } from ${JSON.stringify(path.join(REPO_ROOT, 'scripts/workbench-holders.mjs'))};
+    const packDir = process.env.TEST_PACK_DIR;
+    const productsDir = process.env.TEST_PRODUCTS_DIR;
+    const rootDir = process.env.TEST_ROOT_DIR;
+    const installLock = productsDir + '/pack-install.lock';
+    const selfStart = processStart(process.pid);
+    const parentStart = processStart(process.ppid);
+    const op = {
+      id: 'op-cli-parent-test',
+      installer: { pid: process.pid, procStart: selfStart, processGroup: processGroupOf(process.pid) ?? process.pid },
+      installerParent: { pid: process.ppid, procStart: parentStart },
+    };
+    const fakeRows = [
+      { pid: process.pid, ppid: process.ppid, group: process.pid, uid: process.getuid(), state: 'S', procStart: selfStart, command: process.execPath + ' ' + packDir + '/scripts/pack-install.mjs --tag v1.2.0', argv: [process.execPath, packDir + '/scripts/pack-install.mjs', '--tag', 'v1.2.0'] },
+      { pid: process.ppid, ppid: 1, group: process.ppid, uid: process.getuid(), state: 'S', procStart: parentStart, command: process.execPath + ' ' + packDir + '/scripts/pack-install.mjs --tag v1.2.0', argv: [process.execPath, packDir + '/scripts/pack-install.mjs', '--tag', 'v1.2.0'] },
+    ];
+    const preHolders = findPackDirectoryHolders({ replacedFolders: [packDir], productsRoot: productsDir, monoRoot: rootDir, op, installLock, preLock: true, processes: () => fakeRows, cwdOf: () => packDir });
+    const lock = createLockFileAtomically(installLock, { pid: process.pid, procStart: selfStart, processGroup: process.pid, lockId: 'lock-parent-test', operationId: op.id, createdAt: new Date().toISOString() });
+    try { fs.closeSync(lock.fd); } catch {}
+    const lockedHolders = findPackDirectoryHolders({ replacedFolders: [packDir], productsRoot: productsDir, monoRoot: rootDir, op, installLock, expectedInstallLockId: 'lock-parent-test', preLock: false, processes: () => fakeRows, cwdOf: () => packDir });
+    try { fs.unlinkSync(installLock); } catch {}
+    console.log(JSON.stringify({ preHolders, lockedHolders }));
+  `;
+  const opParentCheck = spawnSync(process.execPath, ['--input-type=module', '-e', opCheckScript], {
+    env: {
+      ...f.env,
+      TEST_PACK_DIR: packCopy,
+      TEST_PRODUCTS_DIR: f.products,
+      TEST_ROOT_DIR: f.root,
+      MONO_PACK_INSTALL_PARENT: String(process.pid),
+      MONO_PACK_INSTALL_PARENT_START: String(processStart(process.pid) ?? ''),
+    },
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(opParentCheck.status, 0, 'Blocker #3 op-branch check failed: ' + opParentCheck.stdout + opParentCheck.stderr);
+  const opParentParsed = JSON.parse(opParentCheck.stdout.trim());
+  assert.deepEqual(opParentParsed.preHolders, [], 'Blocker #3: preLock scan with activeOp must exempt verified parent pack-install.mjs');
+  assert.deepEqual(opParentParsed.lockedHolders, [], 'Blocker #3: locked scan with activeOp must exempt verified parent pack-install.mjs');
+
+  // Negative check for #3: a DIFFERENT unrelated process running pack-install.mjs from $PACK IS still a holder!
+  const fakePeerHolders = findPackDirectoryHolders({
+    replacedFolders: [packCopy],
+    productsRoot: f.products,
+    monoRoot: f.root,
+    op: null,
+    processes: () => [{
+      pid: 99441,
+      ppid: 1,
+      group: 99441,
+      uid: process.getuid(),
+      state: 'S',
+      procStart: 'Mon Jan 01 00:00:00 2026',
+      command: `${process.execPath} ${cliPackScript} --tag v1.2.0`,
+      argv: [process.execPath, cliPackScript, '--tag', 'v1.2.0'],
+    }],
+    cwdOf: () => f.product,
+  });
+  assert.equal(fakePeerHolders.some(h => h.pid === 99441 && h.source === 'pack-dir:process'), true,
+    'Blocker #3 negative: unrelated PID running pack-install.mjs from $PACK must still be detected as a holder');
+});

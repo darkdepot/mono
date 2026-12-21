@@ -829,6 +829,14 @@ async function installMultiPlace(input, overrides = {}) {
     // T4 (U5, item 9): Open operation record via linkSync and wait for U5 turn boundary
     // BEFORE acquiring any lock, pause, or U3 hold.
     const opSupported = Boolean(wb && !options.checkAdmission && expected.tree.has('scripts/workbench-publication.mjs'));
+    const parentPidEnv = Number(options.env?.MONO_PACK_INSTALL_PARENT ?? process.env.MONO_PACK_INSTALL_PARENT);
+    const parentStartEnv = String(options.env?.MONO_PACK_INSTALL_PARENT_START ?? process.env.MONO_PACK_INSTALL_PARENT_START ?? '');
+    const actualParentStart = Number.isSafeInteger(parentPidEnv) && parentPidEnv > 0 && parentPidEnv === process.ppid
+      ? processStart(parentPidEnv)
+      : null;
+    const verifiedInstallerParent = actualParentStart && (!parentStartEnv || actualParentStart === parentStartEnv)
+      ? { pid: parentPidEnv, procStart: actualParentStart }
+      : null;
     let resumedIncompleteRollback = false;
     let u5Selection = null;
     if (opSupported) {
@@ -843,6 +851,9 @@ async function installMultiPlace(input, overrides = {}) {
           throw new Error('не найдена открытая операция ' + options.operationId);
         }
         resumedIncompleteRollback = activeOp.outcome === 'rollback-incomplete' || Boolean(activeOp.rollbackIntent) || options.mode === 'rollback';
+        if (verifiedInstallerParent && !activeOp.installerParent) {
+          activeOp = updateOperation(wb.root, activeOp.id, op => { op.installerParent = verifiedInstallerParent; });
+        }
       } else {
         let opened;
         try {
@@ -855,6 +866,7 @@ async function installMultiPlace(input, overrides = {}) {
             profiles: wb.profiles.map(p => p.name),
             bootUuid,
             installer: { pid: process.pid, procStart: processStart(process.pid), processGroup: processGroupOf(process.pid) ?? process.pid },
+            installerParent: verifiedInstallerParent,
             previousControl: {},
             packRoots: {},
             isPidAlive: options.isPidAlive,
@@ -1018,13 +1030,17 @@ async function installMultiPlace(input, overrides = {}) {
 
       // T6 (M1): Write `launchesClosed: true` BEFORE searching pre-lock holders & taking the first lock!
       // A direct launcher either becomes visible before reading operation.json, or reads launchesClosed and refuses.
+      // Only include Mono's own plugin cache paths (never entire profile dirs, so unrelated plugin servers don't hold Mono).
+      const usingRealHost = processes === processTable && !overrides.readArgv;
+      const dirCwdOf = (usingRealHost || Boolean(overrides.cwdOf)) ? host.cwdOf : null;
       if (activeOp) {
-        const preLockFolders = [
-          ...wb.profiles.map(p => p.dir),
-          ...wb.profiles.map(p => path.join(p.dir, 'plugins/cache/mono-marketplace/mono')),
-          activeCodex,
+        const preLockFolders = [...new Set([
+          ...wb.profiles.flatMap(p => [
+            path.join(p.dir, 'plugins/cache/mono-marketplace/mono'),
+            ...claudeEntries({ place: p.dir }).map(row => row.installPath),
+          ]),
           path.join(activeCodex, 'plugins/cache/mono-marketplace/mono'),
-        ];
+        ].filter(Boolean))];
         activeOp = updateOperation(wb.root, activeOp.id, op => {
           op.launchesClosed = true;
           op.bansRestored = false;
@@ -1038,8 +1054,6 @@ async function installMultiPlace(input, overrides = {}) {
             return preProcs;
           };
           const preBenchOptions = { ...benchOptions, processes: readPreProcsOnce };
-          const usingRealHost = host.processes === processTable && !benchOptions.readArgv;
-          const dirCwdOf = (usingRealHost || host.cwdOf !== cwdOf) ? host.cwdOf : null;
           const preReviewHolders = findReviewRoundHolders({
             productsRoot: products,
             replacedFolders: preLockFolders,
@@ -1325,8 +1339,6 @@ async function installMultiPlace(input, overrides = {}) {
         };
         const cachedHost = { ...host, processes: readProcsOnce };
         const cachedBenchOptions = { ...benchOptions, processes: readProcsOnce };
-        const usingRealHost = host.processes === processTable && !benchOptions.readArgv;
-        const dirCwdOf = (usingRealHost || host.cwdOf !== cwdOf) ? host.cwdOf : null;
         for (const folder of folders) {
           const found = updateBlockers(folder, products, cachedBenchOptions);
           for (const blocker of found.blockers) {
@@ -1405,18 +1417,44 @@ async function installMultiPlace(input, overrides = {}) {
         admit(() => {});
         return { ...result, code: 0, outcome: 'admitted' };
       }
-      if (result.holders.some(row => row.state !== 'dead')) {
-        if (resumingRollback && activeOp) {
-          keepProductBansOnExit = true;
-          const sanitized = result.holders.filter(r => r.state !== 'dead').map(sanitizeHolder);
-          const incReason = 'возврат не завершён: активный держатель';
+      const markRollbackIncomplete = (incReason, holders = null) => {
+        keepProductBansOnExit = true;
+        if (activeOp) {
           activeOp = updateOperation(wb.root, activeOp.id, op => {
             op.outcome = 'rollback-incomplete';
             op.exitKind = 'stopped';
-            op.holders = sanitized;
+            if (holders !== null) op.holders = holders;
             op.reason = incReason;
           });
-          return { ...result, code: 1, outcome: 'rollback-incomplete', holders: sanitized, reason: incReason };
+        }
+        return {
+          ...result,
+          code: 1,
+          outcome: 'rollback-incomplete',
+          ...(holders !== null ? { holders } : {}),
+          reason: incReason,
+        };
+      };
+      const recordOpRollbackIntent = intentReason => {
+        if (!activeOp) return;
+        const priorObj = progress.workbench?.previous ? JSON.parse(progress.workbench.previous) : null;
+        const nextRollbackPubNum = activeOp.rollbackIntent?.publicationNumber
+          ?? Math.max(
+            nextRollbackPublicationNumber(wb.root, activeOp, { home: options.home }),
+            (progress.workbench?.publicationNumber ?? 0) + 1,
+          );
+        activeOp = recordRollbackIntent(wb.root, activeOp.id, {
+          reason: intentReason,
+          publicationNumber: nextRollbackPubNum,
+          attempt: (activeOp.rollbackIntent?.attempt ?? 0) + 1,
+          priorVersion: priorObj?.version ?? null,
+          priorPackRoots: priorObj?.packRoots ?? null,
+        });
+      };
+      if (result.holders.some(row => row.state !== 'dead')) {
+        if (resumingRollback && activeOp) {
+          const sanitized = result.holders.filter(r => r.state !== 'dead').map(sanitizeHolder);
+          return markRollbackIncomplete('возврат не завершён: активный держатель', sanitized);
         }
         if (activeOp) {
           activeOp = updateOperation(wb.root, activeOp.id, op => { op.launchesClosed = false; });
@@ -1803,16 +1841,16 @@ async function installMultiPlace(input, overrides = {}) {
           // T6: check holders before EVERY replacement AND pin-only step (forward and rollback).
           refreshHolders();
           if (result.holders.some(row => row.state !== 'dead')) {
-            if (progress.phase === 'rollback' && activeOp) {
-              keepProductBansOnExit = true;
+            if (activeOp && (progress.phase === 'rollback' || activeOp.startedReplacement)) {
               const sanitized = result.holders.filter(r => r.state !== 'dead').map(sanitizeHolder);
               const incReason = 'возврат не завершён: активный держатель';
-              activeOp = updateOperation(wb.root, activeOp.id, op => {
-                op.outcome = 'rollback-incomplete';
-                op.exitKind = 'stopped';
-                op.holders = sanitized;
-                op.reason = incReason;
-              });
+              if (progress.phase !== 'rollback') {
+                recordOpRollbackIntent(incReason);
+                progress.phase = 'rollback';
+                progress.reason = incReason;
+                persist();
+              }
+              markRollbackIncomplete(incReason, sanitized);
               throw Object.assign(new Error(incReason), { rollbackIncomplete: true, holders: sanitized });
             }
             throw Object.assign(new Error('holders appeared before replacement'), { waiting: true });
@@ -1851,7 +1889,7 @@ async function installMultiPlace(input, overrides = {}) {
           }
         }
         catch (error) {
-          const failure = place.kind === 'codex' && !error.waiting
+          const failure = place.kind === 'codex' && !error.waiting && !error.rollbackIncomplete
             ? new Error(`${versionContext(place, desired, actual)}: ${error.message}`, { cause: error }) : error;
           intent.error = failure.message; persist(); throw failure;
         }
@@ -1980,14 +2018,7 @@ async function installMultiPlace(input, overrides = {}) {
         const expectedSnap = computeExpectedPlacesSha(verifiedTargets.length ? verifiedTargets : places);
         if (!expectedSnap.ok) {
           if (!isRollback) throw new Error(expectedSnap.reason);
-          keepProductBansOnExit = true;
-          const incReason = 'возврат не завершён: ' + expectedSnap.reason;
-          activeOp = updateOperation(wb.root, activeOp.id, op => {
-            op.outcome = 'rollback-incomplete';
-            op.exitKind = 'stopped';
-            op.reason = incReason;
-          });
-          return { aborted: true, result: { ...result, code: 1, outcome: 'rollback-incomplete', reason: incReason } };
+          return { aborted: true, result: markRollbackIncomplete('возврат не завершён: ' + expectedSnap.reason) };
         }
         const readyFile = path.join(wb.root, 'workbench/ready.json');
         const readyRaw = readRegularFile(readyFile);
@@ -2090,27 +2121,11 @@ async function installMultiPlace(input, overrides = {}) {
             if (!isRollback) {
               throw new Error(ver.reason);
             }
-            keepProductBansOnExit = true;
-            const incReason = 'возврат не завершён: ' + ver.reason;
-            activeOp = updateOperation(wb.root, activeOp.id, op => {
-              op.outcome = 'rollback-incomplete';
-              op.exitKind = 'stopped';
-              op.holders = liveAfterLoss;
-              op.reason = incReason;
-            });
-            return { aborted: true, result: { ...result, code: 1, outcome: 'rollback-incomplete', holders: liveAfterLoss, reason: incReason } };
+            return { aborted: true, result: markRollbackIncomplete('возврат не завершён: ' + ver.reason, liveAfterLoss) };
           }
           if (ver.holderBlocked) {
             if (isRollback) {
-              keepProductBansOnExit = true;
-              const incReason = 'возврат не завершён: держатель на последней сверке';
-              activeOp = updateOperation(wb.root, activeOp.id, op => {
-                op.outcome = 'rollback-incomplete';
-                op.exitKind = 'stopped';
-                op.holders = ver.holders;
-                op.reason = incReason;
-              });
-              return { aborted: true, result: { ...result, code: 1, outcome: 'rollback-incomplete', holders: ver.holders, reason: incReason } };
+              return { aborted: true, result: markRollbackIncomplete('возврат не завершён: держатель на последней сверке', ver.holders) };
             }
             // Forward: DO NOT record outcome, DO NOT start rollback, DO NOT release any ban!
             // Mark waitingForHolder with sanitized list & clear stepDeadline so agent does not roll back.
@@ -2149,14 +2164,7 @@ async function installMultiPlace(input, overrides = {}) {
           }
           if (ver.mismatch) {
             if (!isRollback) throw new Error(ver.reason);
-            keepProductBansOnExit = true;
-            const incReason = 'возврат не завершён: ' + ver.reason;
-            activeOp = updateOperation(wb.root, activeOp.id, op => {
-              op.outcome = 'rollback-incomplete';
-              op.exitKind = 'stopped';
-              op.reason = incReason;
-            });
-            return { aborted: true, result: { ...result, code: 1, outcome: 'rollback-incomplete', reason: incReason } };
+            return { aborted: true, result: markRollbackIncomplete('возврат не завершён: ' + ver.reason) };
           }
           // Final verification passed (files/records + locks + 0 holders) -> write atomic decision!
           setOpStepDeadline('readiness', 10);
@@ -2275,24 +2283,10 @@ async function installMultiPlace(input, overrides = {}) {
               }
               throw error;
             }
-            if (error.waiting) throw error;
+            if (error.waiting || error.rollbackIncomplete) throw error;
             // Record rollback intent in operation.json FIRST (sets holdU3=true & locks N+1),
             // THEN write phase='rollback' to <tag>.progress.json.
-            if (activeOp) {
-              const priorObj = progress.workbench?.previous ? JSON.parse(progress.workbench.previous) : null;
-              const nextRollbackPubNum = activeOp.rollbackIntent?.publicationNumber
-                ?? Math.max(
-                  nextRollbackPublicationNumber(wb.root, activeOp, { home: options.home }),
-                  (progress.workbench?.publicationNumber ?? 0) + 1,
-                );
-              activeOp = recordRollbackIntent(wb.root, activeOp.id, {
-                reason: error.message,
-                publicationNumber: nextRollbackPubNum,
-                attempt: (activeOp.rollbackIntent?.attempt ?? 0) + 1,
-                priorVersion: priorObj?.version ?? null,
-                priorPackRoots: priorObj?.packRoots ?? null,
-              });
-            }
+            recordOpRollbackIntent(error.message);
             progress.phase = 'rollback'; progress.reason = error.message; persist();
           }
           // Close the outgoing landing wave outside the rollback catch (an interrupted close stops
@@ -2309,19 +2303,7 @@ async function installMultiPlace(input, overrides = {}) {
                 return fwdDecision.result;
               }
             } catch (error) {
-              const priorObj = progress.workbench?.previous ? JSON.parse(progress.workbench.previous) : null;
-              const nextRollbackPubNum = activeOp.rollbackIntent?.publicationNumber
-                ?? Math.max(
-                  nextRollbackPublicationNumber(wb.root, activeOp, { home: options.home }),
-                  (progress.workbench?.publicationNumber ?? 0) + 1,
-                );
-              activeOp = recordRollbackIntent(wb.root, activeOp.id, {
-                reason: error.message,
-                publicationNumber: nextRollbackPubNum,
-                attempt: (activeOp.rollbackIntent?.attempt ?? 0) + 1,
-                priorVersion: priorObj?.version ?? null,
-                priorPackRoots: priorObj?.packRoots ?? null,
-              });
+              recordOpRollbackIntent(error.message);
               progress.phase = 'rollback'; progress.reason = error.message; persist();
             }
           }
@@ -2383,13 +2365,8 @@ async function installMultiPlace(input, overrides = {}) {
               recovery.every(place => place.previous?.version === priorReadyObj.version),
             );
             if (canRollbackToMatchingPrior && activeOp) {
-              keepProductBansOnExit = true;
               const incReason = `${progress.reason ? progress.reason + '. ' : ''}возврат не завершён: ${error.message}`;
-              activeOp = updateOperation(wb.root, activeOp.id, op => {
-                op.outcome = 'rollback-incomplete';
-                op.exitKind = 'stopped';
-                op.reason = incReason;
-              });
+              markRollbackIncomplete(incReason);
               throw new Error(incReason);
             }
             // The pre-install state itself was incomplete (e.g. Plugin
@@ -3309,7 +3286,13 @@ export function startDetachedInstall(argv, { root, productsRoot = null, tag = nu
 async function isolated(argv) {
   return new Promise(resolve => {
     const child = spawn(process.execPath, [path.resolve(process.argv[1]), ...argv], {
-      detached: true, env: { ...process.env, MONO_PACK_INSTALL_PARENT: String(process.pid) }, stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
+      env: {
+        ...process.env,
+        MONO_PACK_INSTALL_PARENT: String(process.pid),
+        MONO_PACK_INSTALL_PARENT_START: String(processStart(process.pid) ?? ''),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
     let output = '';
     child.stdout.on('data', chunk => { output += chunk; });

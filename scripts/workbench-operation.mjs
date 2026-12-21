@@ -262,6 +262,7 @@ export function createOperation(root, {
   previousPublicationNumber = null,
   profiles = [],
   installer = null,
+  installerParent = null,
   bootUuid = null,
   previousControl = {},
   packRoots = {},
@@ -310,6 +311,7 @@ export function createOperation(root, {
     waitingReportAt: null,
     bootUuid,
     installer: installer ?? { pid: process.pid, procStart: null, processGroup: process.pid },
+    installerParent: installerParent ?? null,
     agent: null,
     agentTerminal: false,
     agentExitReason: null,
@@ -353,6 +355,7 @@ export function createOperation(root, {
         const rbPubNum = existing.rollbackIntent?.publicationNumber ?? nextRollbackPublicationNumber(realRoot, existing, { home });
         const resumedOp = updateOperation(realRoot, existing.id, draft => {
           draft.installer = payload.installer;
+          draft.installerParent = payload.installerParent ?? null;
           draft.exitKind = null;
           if (!draft.rollbackIntent) {
             draft.rollbackIntent = {
@@ -417,6 +420,7 @@ export function createOperation(root, {
       if (dead && payload.tag && existing.tag === payload.tag) {
         const resumedOp = updateOperation(realRoot, existing.id, draft => {
           draft.installer = payload.installer;
+          draft.installerParent = payload.installerParent ?? null;
           draft.exitKind = null;
         });
         return {

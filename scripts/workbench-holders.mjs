@@ -523,12 +523,32 @@ function collectExemptions({
     // Also exempt the currently executing installer process when it holds expectedInstallLockId for op.id
     // (or during the pre-lock holder scan before pack-install.lock is acquired).
     const selfStart = processStart(process.pid);
-    if (selfStart && (
+    const selfExempted = Boolean(selfStart && (
       (preLock && op.installer?.pid === process.pid && op.installer?.procStart === selfStart) ||
       (lockHolder?.operationId === op.id && lockHolder?.pid === process.pid &&
         (!expectedInstallLockId || lockHolder.lockId === expectedInstallLockId))
-    )) {
+    ));
+    if (selfExempted) {
       add(process.pid, { kind: 'installer', procStart: selfStart, product: monoRoot ? path.basename(monoRoot) : null });
+      // Exempt the verified non-detached CLI wrapper parent (`isolated()` -> `pack-install.mjs`),
+      // strictly matched by kernel ppid + exact procStart + script basename `pack-install.mjs`.
+      const parentRec = op.installerParent;
+      const envParentPid = Number(process.env.MONO_PACK_INSTALL_PARENT);
+      const envParentStart = String(process.env.MONO_PACK_INSTALL_PARENT_START ?? '');
+      const candParentPid = parentRec?.pid ?? (Number.isSafeInteger(envParentPid) && envParentPid === process.ppid ? envParentPid : null);
+      if (Number.isSafeInteger(candParentPid) && candParentPid > 0 && candParentPid === process.ppid) {
+        const expectedStart = parentRec?.procStart ?? (envParentStart || null);
+        const actualParentStart = processStart(candParentPid);
+        if (actualParentStart && expectedStart && actualParentStart === expectedStart) {
+          add(candParentPid, {
+            kind: 'installer-parent',
+            procStart: actualParentStart,
+            script: 'pack-install.mjs',
+            product: monoRoot ? path.basename(monoRoot) : null,
+            skipForeignGroupCheck: true,
+          });
+        }
+      }
     }
 
     // 2. Temporary agent: from operation.json + its own mark/pulse (matching opId).
@@ -553,10 +573,24 @@ function collectExemptions({
       }
     }
   } else {
-    // Legacy non-operation install: only the running installer process itself.
+    // Legacy non-operation install: the running installer process itself and its verified `isolated()` CLI wrapper parent.
     const selfStart = processStart(process.pid);
     if (selfStart) {
       add(process.pid, { kind: 'installer', procStart: selfStart, product: monoRoot ? path.basename(monoRoot) : null });
+      const envParentPid = Number(process.env.MONO_PACK_INSTALL_PARENT);
+      const envParentStart = String(process.env.MONO_PACK_INSTALL_PARENT_START ?? '');
+      if (Number.isSafeInteger(envParentPid) && envParentPid > 0 && envParentPid === process.ppid && envParentStart) {
+        const actualParentStart = processStart(envParentPid);
+        if (actualParentStart && actualParentStart === envParentStart) {
+          add(envParentPid, {
+            kind: 'installer-parent',
+            procStart: actualParentStart,
+            script: 'pack-install.mjs',
+            product: monoRoot ? path.basename(monoRoot) : null,
+            skipForeignGroupCheck: true,
+          });
+        }
+      }
     }
   }
 
@@ -734,7 +768,8 @@ export function findPackDirectoryHolders({
         queue.push(child.pid);
       }
     }
-    if (Number.isInteger(exRow.group) && exRow.group > 0) {
+    const checkGroup = !meta.skipForeignGroupCheck || exRow.group === exRow.pid;
+    if (checkGroup && Number.isInteger(exRow.group) && exRow.group > 0) {
       for (const peer of rows) {
         if (peer.pid !== exRow.pid && peer.group === exRow.group) {
           related.set(peer.pid, peer);
