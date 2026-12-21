@@ -1528,7 +1528,7 @@ one slot per four available cores, rounded down with a minimum of one (4 on 18 c
 Both pools reclaim dead owners. In both, the wait is outside the role timer, the role's
 time and sleep check and the gate's stuck ceiling, never yields `not-reviewed`, and Ctrl-C
 ends it without launching; a stopped gate ends its host-verification group before releasing. The orchestrator approves nothing between rounds and after merge decides
-which candidates from the receipt's list become Issues (every `must-file` one does; the task's Linear writer files them): [review rounds](references/orchestration-delivery.md#review-rounds),
+which candidates from the receipt's list become Issues (every `must-file` one does; the task's Linear writer files them in Triage as at most two Issues per PR — money/security/data guards in one high-priority Issue and the rest as a list in a second, each row keeping its finding key and place): [review rounds](references/orchestration-delivery.md#review-rounds),
 worker [round rule](references/review-admission.md).
 
 ### Host verification

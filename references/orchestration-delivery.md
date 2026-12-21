@@ -624,8 +624,12 @@ Parks:
 attempts of the issue) every open non-dangerous finding is a required successor,
 including serious findings and ones outside the task. File serious findings of
 the task first. Open CI-sourced findings whose check is green on the current
-head are dropped before convergence is judged. A raised risk is a warning. The
-task's Linear writer files each `must-file` entry after merge and reads it back.
+head are dropped before convergence is judged. A raised risk is a warning. After
+merge the task's Linear writer files the `must-file` entries of one PR as at
+most two Triage Issues of the product's team, never one Issue per entry:
+findings that reopen a money, security or data guard in one Issue with high
+priority, the rest as a list in one Issue; each row names its finding key and
+place, and both Issues are read back.
 
 ### Live run
 
