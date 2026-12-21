@@ -1286,7 +1286,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
   // new remark on an already accepted tree into a verified code fix.
   const patchId = (from, to) => {
     const env = safeGitEnv(); rejectSubmodules(repo, env); rejectExecutableFilters(repo, env);
-    const diff = execFileSync("git", [...safeGitArgs, "diff", "--binary", "--no-ext-diff", "--no-textconv", from, to],
+    const diff = execFileSync("git", [...safeGitArgs, "diff", "-U0", "--binary", "--no-ext-diff", "--no-textconv", from, to],
       { cwd: repo, env, maxBuffer: 64 * 1024 * 1024 });
     if (!diff.length) return null;
     return execFileSync("git", [...safeGitArgs, "patch-id", "--stable"],

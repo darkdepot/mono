@@ -567,7 +567,7 @@ export async function remarkContext(request, repo, number) {
     const byNode = new Map((found.reviewComments ?? []).map(comment => [comment.node_id, comment]));
     const ancestor = (from, to) => { try { return git(request.worktree, 'merge-base', from, to) === from; } catch { return false; } };
     const follows = (from, to) => ancestor(from, to) || (!ancestor(from, snapshot.head) && !ancestor(to, from));
-    const previous = (sha, asOf = null) => /^[a-f0-9]{40}$/.test(sha) && ancestor(sha, snapshot.head)
+    const previous = (sha, asOf = null) => /^[a-f0-9]{40}$/.test(sha) && (asOf !== null ? follows(sha, snapshot.head) : ancestor(sha, snapshot.head))
       ? lateFixReceipt(request, request.pins, sha, asOf === null ? { historical: true } : { asOf }) : null;
     for (const item of remarks) if (!reviewedFix(item, request.prRemarks ?? []) && carriedFix(item, snapshot, receipt, previous, { byNode, follows }))
       carried.add(item);

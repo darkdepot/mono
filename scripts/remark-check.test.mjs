@@ -829,33 +829,33 @@ test('MONO-908 round 1: requireRemarkTreeChange accepts a rebased P1 fix with ch
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
   const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
   git('init', '-q', '-b', 'main');
-  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const a = 1;\n');
+  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const header = 0;\nexport const sep = 0;\nexport const a = 1;\nexport const footer = 0;\n');
   git('add', 'app.mjs');
   git(...author, 'commit', '-qm', 'base');
   const oldBase = git('rev-parse', 'HEAD');
 
-  // Pre-rebase PR commit with P1 bug.
+  // Pre-rebase PR commit with P1 bug on line 3 (within -U3 diff context of line 1 that main will modify).
   git('checkout', '-qb', 'feature');
-  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const a = -1;\n');
+  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const header = 0;\nexport const sep = 0;\nexport const a = -1;\nexport const footer = 0;\n');
   git('add', 'app.mjs');
   git(...author, 'commit', '-qm', 'feature bug');
   const oldPrHead = git('rev-parse', 'HEAD');
 
-  // Main advances independently.
+  // Main advances by editing line 1 (changes -U3 diff context, not PR's hunk).
   git('checkout', '-q', 'main');
-  fs.writeFileSync(path.join(repo, 'other.mjs'), 'export const other = true;\n');
-  git('add', 'other.mjs');
-  git(...author, 'commit', '-qm', 'main advance');
+  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const header = 1;\nexport const sep = 0;\nexport const a = 1;\nexport const footer = 0;\n');
+  git('add', 'app.mjs');
+  git(...author, 'commit', '-qm', 'main advance context line');
   const newBase = git('rev-parse', 'HEAD');
 
-  // Pure rebase (no fix): tree differs from oldPrHead only because main moved, patch-id is identical.
+  // Pure rebase (no fix): tree differs from oldPrHead AND -U3 context changed, but -U0 patch-id is identical.
   git('checkout', '-q', '-b', 'feature-pure-rebase', oldPrHead);
   git(...author, 'rebase', '-q', 'main');
   const pureRebaseHead = git('rev-parse', 'HEAD');
 
-  // Rebase + real P1 fix: patch-id changed.
+  // Rebase + real P1 fix: -U0 patch-id changed.
   git('checkout', '-q', '-b', 'feature-fixed-rebase', pureRebaseHead);
-  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const a = 2;\n');
+  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const header = 1;\nexport const sep = 0;\nexport const a = 2;\nexport const footer = 0;\n');
   git('add', 'app.mjs');
   git(...author, 'commit', '-qm', 'fix P1 after rebase');
   const fixedRebaseHead = git('rev-parse', 'HEAD');

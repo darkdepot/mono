@@ -556,4 +556,8 @@ test('MONO-908 round 1: carriedFix accepts reviewed SHA-less P1 comment from non
   const uncheckedReceipt = makeReceipt();
   uncheckedReceipt.review.record.findings[0].unchecked = true;
   assert.equal(carriedFix(item, devinSnap, uncheckedReceipt, previous), false, 'unchecked fix must be rejected');
+  // After rebase: follows(origin, fixedHead) is true while ancestor(origin, fixedHead) is false.
+  const follows = (from, to) => from === origin && to === fixedHead;
+  assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous, { follows }), true, 'rebased Devin SHA-less P1 fix must be accepted');
+  assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous, { follows: () => false }), false, 'non-following head must be rejected');
 });
