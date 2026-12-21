@@ -3432,7 +3432,7 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
   assert.deepEqual(read(paused), { state: 'idle', halt: true, reason: 'build' });
   for (const dir of f.profiles) {
     const names = fs.readdirSync(path.join(dir, 'agents'));
-    assert.equal(names.length, 136);
+    assert.equal(names.length, 140);
     for (const { product } of products)
       assert.equal(names.filter(n => n.startsWith('mono-' + product + '-wb-')).length, 35);
   }

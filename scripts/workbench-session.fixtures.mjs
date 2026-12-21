@@ -2945,7 +2945,7 @@ test('new private chats select the pinned clone, reject a neighboring project, a
     const configDir = path.join(isolated, '.' + profile);
     const agents = path.join(configDir, 'agents');
     const names = fs.readdirSync(agents);
-    assert.equal(names.length, 102);
+    assert.equal(names.length, 105);
     for (const name of names.filter(n => !n.startsWith('mono-demo-wb-'))) fs.utimesSync(path.join(agents, name), 1, 1);
     for (const { profiles } of ready.products)
       fs.utimesSync(path.join(path.dirname(pointer), '..', 'hooks', profiles[profile], 'stage-helper-hook.mjs'), 1, 1);
@@ -3975,7 +3975,7 @@ test('only the parent can return from a physical subdirectory between two automa
   const parse = list => timeline(list, session, f.cwd);
   const history = [...first, ...visit, ...returned];
   const log = parse(history);
-  assert.equal(log.agents.size, 34);
+  assert.equal(log.agents.size, 35);
   assert.deepEqual(log.events.map(e => e.id ?? e.tool_use_id), ['read', 'read', 'local', 'local']);
   assert.throws(() => parse([...first, ...visit]), /папку запуска/);
   assert.throws(() => timeline(history.map(row => ({ ...row, agentId: f.agent })), session, f.cwd, f.agent), /папка/);
