@@ -776,8 +776,11 @@ test('MONO-826: contradictory parent list_comments stops QA video upload prepara
     ['duplicate in one page', [[{ id: c1, body }, { id: c2, body }]], []],
     ['duplicate across two pages', [[{ id: c1, body }], [{ id: c2, body }]], []],
     ['modified report text', [[{ id: c1, body: 'edited ' + launch.id }]], []],
+    ['modified report text stripping launch.id', [[{ id: c1, body }], [{ id: c1, body: 'rewritten without launch id' }]], []],
+    ['deleted report on complete parent page', [[{ id: c1, body }], []], []],
     ['threaded report comment', [[{ id: c1, body, parentId: team }]], []],
     ['different comment id from tester snapshot', [[{ id: c2, body }]], [{ id: c1, body }]],
+    ['tester snapshot edited without launch.id in parent read', [[{ id: c1, body: 'rewritten without launch id' }]], [{ id: c1, body }]],
   ]) {
     // 1. Conflict observed before prepare_attachment_upload.
     const s1 = makeScope(testerComments);

@@ -121,8 +121,9 @@ export function linearScope(binding, target, role, launch, publicationBody) {
   let pages = commentPages();
   let persistedComments = false;
   let resourcesRead = false;
-  const seenBodies = new Set(), parentReports = new Map(), savedReportIds = new Set(), seenAssets = new Set(), foreignIssueRefs = new Set(), movedDocuments = new Set();
-  let parentReportConflict = false;
+  const seenBodies = new Set(), parentReports = new Map(), savedReportIds = new Set(), testerReportIds = new Set(), seenAssets = new Set(), foreignIssueRefs = new Set(), movedDocuments = new Set();
+  let parentReportConflict = false, parentScan;
+  const knownReport = id => uuid(id) && (parentReports.has(id) || savedReportIds.has(id) || testerReportIds.has(id));
   // New turns must read both lists for themselves. Keep previous attempts
   // and observations so a missing response never permits a duplicate.
   function newTurn() {
@@ -214,7 +215,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
   };
   function checkReport() {
     if (!launch) return;
-    const reports = [...pages.items].filter(([, body]) => body.includes(launch.id));
+    const reports = [...pages.items].filter(([id, body]) => body.includes(launch.id) || knownReport(id));
     const ids = new Set(parentReports.keys());
     for (const [id] of reports) ids.add(id);
     for (const id of savedReportIds) ids.add(id);
@@ -223,14 +224,16 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       [...parentReports.values()].every(body => publicationBody && body === publicationBody()),
       'неоднозначный или изменённый отчёт QA');
   }
-  function observeParentReports(items) {
+  function observeParentReports(a, data) {
     let count = 0;
-    for (const item of items) {
+    for (const item of data.comments) {
       need(typeof item?.body === 'string', 'неполный комментарий QA');
-      if (!launch || !item.body.includes(launch.id)) continue;
+      const matchesLaunch = Boolean(launch && item.body.includes(launch.id));
+      const known = Boolean(launch && knownReport(item.id));
+      if (!matchesLaunch && !known) continue;
       count++;
       seenBodies.add(item.body);
-      if (count > 1 || item.parentId != null || !publicationBody || item.body !== publicationBody()) {
+      if (count > 1 || !matchesLaunch || item.parentId != null || !publicationBody || item.body !== publicationBody()) {
         parentReportConflict = true;
       }
       if (uuid(item.id)) {
@@ -239,6 +242,16 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       } else {
         parentReportConflict = true;
       }
+    }
+    if (!launch || typeof data.hasNextPage !== 'boolean') return;
+    if (!has(a, 'cursor')) parentScan = { seen: count > 0, cursor: data.cursor, ref: a.issueId, orderBy: a.orderBy };
+    else if (parentScan && parentScan.cursor === a.cursor && parentScan.ref === a.issueId && parentScan.orderBy === a.orderBy) {
+      parentScan.seen ||= count > 0;
+      parentScan.cursor = data.cursor;
+    } else parentScan = undefined;
+    if (!data.hasNextPage && parentScan) {
+      if (!parentScan.seen && parentReports.size) parentReportConflict = true;
+      parentScan = undefined;
     }
   }
   // A parallel parent observation may prevent a duplicate. Only the
@@ -445,7 +458,10 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       for (const item of data.comments) {
         need(uuid(item.id) && (!comments.has(item.id) || comments.get(item.id) === ref));
         if (qa && nonempty(item.body)) {
-          if (launch && item.body.includes(launch.id)) need(item.parentId == null, 'у отчёта QA другой родитель');
+          if (launch && item.body.includes(launch.id)) {
+            need(item.parentId == null, 'у отчёта QA другой родитель');
+            testerReportIds.add(item.id);
+          }
           seenBodies.add(item.body);
         }
         const thread = item.parentId ?? null;
@@ -548,7 +564,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       } else documentIds.set(a.id, data.id);
     } else if (qa && current && op === 'list_comments' && [target.issueId, target.issue].includes(a.issueId)) {
       need(Array.isArray(data.comments), 'нет списка комментариев QA');
-      observeParentReports(data.comments);
+      observeParentReports(a, data);
     } else if (op === 'list_comments' && unrelated(op, a) && Array.isArray(data.comments)) {
       for (const item of data.comments) if (uuid(item.id) && !comments.has(item.id)) otherComments.add(item.id);
     }

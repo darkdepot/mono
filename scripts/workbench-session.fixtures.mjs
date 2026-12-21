@@ -3891,26 +3891,38 @@ test('MONO-826: hook blocks QA video prepare, PUT and attach when parent observe
   f.action(use('no-dup-comment', linear + 'save_comment', { issueId: issue, body }), null, /уже опубликован/);
   f.action(use('prep-ok', linear + 'prepare_attachment_upload', upload), prepared);
 
-  // If parent later sees a duplicate/modified report before PUT or attach, both PUT and attach are blocked.
+  // If parent later sees a duplicate, edited (even without launch.id), or deleted report before PUT or attach, both are blocked.
   const afterPrepParent = f.parent.length;
-  f.parent.push(use('p-dup-late', linear + 'list_comments', { issueId: issue }),
-    answer('p-dup-late', { comments: [{ id: other, body }, { id: issue, body }], hasNextPage: false }));
-  f.sync();
-  f.action(use('blocked-put', 'Bash', { command: put }), null, /неоднозначный или изменённый отчёт QA/);
-  f.parent.splice(afterPrepParent);
-  f.sync();
+  for (const lateComments of [
+    [{ id: other, body }, { id: issue, body }],
+    [{ id: other, body: 'rewritten without launch id' }],
+    [],
+  ]) {
+    f.parent.push(use('p-late', linear + 'list_comments', { issueId: issue }),
+      answer('p-late', { comments: lateComments, hasNextPage: false }));
+    f.sync();
+    f.action(use('blocked-put', 'Bash', { command: put }), null, /неоднозначный или изменённый отчёт QA/);
+    f.parent.splice(afterPrepParent);
+    f.sync();
+  }
 
   // With only the single valid report observed, PUT and create_attachment_from_upload succeed.
   f.action(use('put-ok', 'Bash', { command: put }));
   f.child.push({ ...answer('put-ok', {}), content: '201' });
   f.sync();
-  f.parent.push(use('p-mod-late', linear + 'list_comments', { issueId: issue }),
-    answer('p-mod-late', { comments: [{ id: other, body: 'changed ' + started.id }], hasNextPage: false }));
-  f.sync();
-  f.action(use('blocked-attach', linear + 'create_attachment_from_upload', { issue, title, assetUrl }),
-    null, /неоднозначный или изменённый отчёт QA/);
-  f.parent.splice(afterPrepParent);
-  f.sync();
+  for (const lateComments of [
+    [{ id: other, body: 'changed ' + started.id }],
+    [{ id: other, body: 'rewritten without launch id' }],
+    [],
+  ]) {
+    f.parent.push(use('p-mod-late', linear + 'list_comments', { issueId: issue }),
+      answer('p-mod-late', { comments: lateComments, hasNextPage: false }));
+    f.sync();
+    f.action(use('blocked-attach', linear + 'create_attachment_from_upload', { issue, title, assetUrl }),
+      null, /неоднозначный или изменённый отчёт QA/);
+    f.parent.splice(afterPrepParent);
+    f.sync();
+  }
   f.action(use('attach-ok', linear + 'create_attachment_from_upload', { issue, title, assetUrl }),
     { id: server.resource.id, url: assetUrl, title });
 });
