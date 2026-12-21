@@ -321,6 +321,11 @@ async function installedRuntime(t, ship) {
       for (const collect of [true, false]) {
         write(gateRequest, { ...preflight, collect, workerWritableRoots: [...preflight.workerWritableRoots, path.join(preflight.evidenceRoot, nested)] });
         assert.match(preflightCall().stdout, /evidenceRoot must be outside/);
+        if (collect) {
+          const rejectedIssue = json(gateRequest).issue;
+          assert.match(rejectedIssue, /^FIXTURE-\d+$/);
+          fs.rmSync(path.join(state, 'dispatch', rejectedIssue + '-a1'), { recursive: true });
+        }
       }
     }
     const filter = path.join(root, "clean-filter"), filterMarker = path.join(root, "filter-ran");
