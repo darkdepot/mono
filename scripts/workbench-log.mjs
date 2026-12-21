@@ -459,7 +459,7 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
         throw new Error('создание уже запрошено. Сначала сверьте состояние без повтора');
       }
       if (event.id !== read) {
-        if (name.startsWith(linear) && !isWrite(name.slice(linear.length))) earlier.set(event.id, event);
+        if (name.startsWith(linear)) earlier.set(event.id, event);
         continue;
       }
       need(name === linear + scope.initial(), 'нужно собственное чтение встроенного Linear');
