@@ -97,10 +97,28 @@ export function verifyClockBeforePause() {
   return c1;
 }
 
+function otherProfileSettings(selectedDir) {
+  const result = {};
+  let entries;
+  try { entries = fs.readdirSync(home); } catch { return result; }
+  for (const entry of entries.sort()) {
+    if (!entry.startsWith('.') || !validProfile(entry.slice(1))) continue;
+    const dir = path.join(home, entry);
+    if (dir === selectedDir) continue;
+    const info = stat(dir);
+    if (!info?.isDirectory() || info.isSymbolicLink()) continue;
+    const file = path.join(dir, 'settings.json');
+    const fileInfo = stat(file);
+    result[entry.slice(1)] = fileInfo?.isFile() && !fileInfo.isSymbolicLink() ? sha(read(file)) : null;
+  }
+  return result;
+}
+
 export function checksumsFor(settingsFile) {
   return {
     settings: stat(settingsFile) ? sha(read(settingsFile)) : null,
     workingReady: stat(workingReady) ? sha(read(workingReady)) : null,
+    otherProfiles: otherProfileSettings(path.dirname(settingsFile)),
   };
 }
 

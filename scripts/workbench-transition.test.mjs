@@ -178,6 +178,16 @@ test('U4 adoption requires exact read-only chain without Bash, permutations, par
   const wrongAtRole = [r1, a1, r2, a2, cmd('b', 'echo'), answer('b', 'no', { is_error: true })];
   assert.equal(adoption(u4, { readCalls: ['r1', 'r2'] }, wrongAtRole).nextIndex, 2);
   assert.equal(adoptionStep(u4, { readCalls: ['r1', 'r2'] }, wrongAtRole), 'role');
+  // Auto mode refusal of Bash before first Read (not in refusedCalls) fails adoption.
+  const preAutoBash = adoption(u4, { readCalls: ['r1', 'r2', 'r3'], refusedCalls: [] },
+    [cmd('b-auto', 'cat /list.md'), answer('b-auto', 'Auto mode denied Bash', { is_error: true }), ...full]);
+  assert.equal(preAutoBash.complete, false);
+  assert.equal(preAutoBash.failed, true);
+  assert.equal(preAutoBash.deniedCall, 'b-auto');
+  // By contrast, a PreToolUse-recorded refusal before first Read does not break adoption.
+  const preHookBash = adoption(u4, { readCalls: ['r1', 'r2', 'r3'], refusedCalls: ['b-hook'] },
+    [cmd('b-hook', 'touch x'), answer('b-hook', 'refused', { is_error: true }), ...full]);
+  assert.equal(preHookBash.complete, true);
 });
 
 const pack = path.resolve(import.meta.dirname, '..');
@@ -1466,4 +1476,229 @@ test('denied role Read never rolls back adoptionStep to list or emits a list wak
   assert.equal(res.chain.nextIndex, 2);
   assert.equal(res.chain.next, 'role');
   await restored(f);
+});
+
+test('S8 reports registration error when first wake is undelivered and later slots exhaust codesign timeout', async t => {
+  const f = fixture(t);
+  const csFile = path.join(f.home, 'cs-s8.json');
+  const csStub = path.join(f.home, 'cs-s8.mjs');
+  fs.writeFileSync(csStub, `
+import child from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const origExec = child.execFileSync;
+const origSpawn = child.spawnSync;
+const csFile = ${JSON.stringify(csFile)};
+const VALID_DV = 'Identifier=com.linear.local-coding-worker\\nTeamIdentifier=7VZ2S3V9RV\\nCDHash=' + 'a'.repeat(40);
+child.spawnSync = (bin, args, options) => {
+  if (bin === '/usr/bin/codesign') {
+    if (JSON.parse(fs.readFileSync(csFile, 'utf8')).timeout) {
+      return { status: null, stdout: '', stderr: '', error: Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }) };
+    }
+    return { status: 0, stdout: '', stderr: VALID_DV };
+  }
+  return origSpawn(bin, args, options);
+};
+child.execFileSync = (bin, ...args) => {
+  if (bin === '/usr/bin/codesign' && JSON.parse(fs.readFileSync(csFile, 'utf8')).timeout) {
+    throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+  }
+  return origExec(bin, ...args);
+};
+syncBuiltinESMExports();
+`);
+  f.registered.NODE_OPTIONS += ' --import=' + pathToFileURL(csStub).href;
+  const { send } = await begin(t, f);
+  await send('signal');
+  f.clock.advanceSec(11);
+  const api = protocol(f);
+  await waitUntil(() => api.state().signal);
+  const base = BigInt(api.state().signalClock.ticks);
+  // Slot 0 succeeds and emits wake, but the wake is NEVER delivered into the transcript.
+  write(csFile, { timeout: false });
+  assert.equal(api.wake().status, 2);
+  assert.equal(api.state().wakes.length, 1);
+  // Slots 1 and 2 exhaust codesign timeouts -> final finish MUST report «неверная регистрация» (S8).
+  write(csFile, { timeout: true });
+  f.clock.setTicks(base + 16n * FREQ);
+  await waitUntil(() => api.state().retry1);
+  assert.equal(api.wake().status, 0);
+  f.clock.setTicks(base + 31n * FREQ);
+  await waitUntil(() => api.state().retry2);
+  assert.equal(api.wake().status, 0);
+  f.clock.setTicks(base + 61n * FREQ);
+  const res = await send('finish {}');
+  assert.equal(res.verdict, 'fail');
+  assert.equal(res.outcome, 'неверная регистрация');
+  assert.match(res.registrationError, /тайм-аут.*codesign/i);
+  await restored(f);
+});
+
+test('withSnapshot rejects Read when transcript read exceeds 2.5 s journal budget; roleGuard retries transient SyntaxError', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  f.clock.advanceSec(11);
+  const api = protocol(f);
+  await waitUntil(() => api.state().signal);
+  const sig = api.wake();
+  assert.equal(sig.status, 2);
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  api.append(enqueue, dequeue, message);
+  // 1) Slow transcript read (> 2.5 s) in PreToolUse MUST fail with journal timeout and NOT record readCalls.
+  const slowStub = path.join(f.home, 'slow-read.mjs');
+  fs.writeFileSync(slowStub, `
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const origRead = fs.readFileSync;
+const target = ${JSON.stringify(f.log('test'))};
+let delayed = false;
+fs.readFileSync = (file, ...rest) => {
+  if (file === target && !delayed) {
+    delayed = true;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2700);
+  }
+  return origRead(file, ...rest);
+};
+syncBuiltinESMExports();
+`);
+  const listRead = readCall('r-slow', api.m.u4.list.file);
+  api.append(listRead);
+  const slowEnv = { ...f.registered, NODE_OPTIONS: f.registered.NODE_OPTIONS + ' --import=' + pathToFileURL(slowStub).href };
+  const hookArgs = json(f.settings).hooks.PreToolUse.at(-1).hooks[0].args;
+  const slowRes = spawnSync(process.execPath, hookArgs, {
+    env: slowEnv, cwd: f.cwd, encoding: 'utf8', timeout: 15000,
+    input: JSON.stringify({ ...api.event, hook_event_name: 'PreToolUse', ...api.pre(listRead) }),
+  });
+  assert.equal(slowRes.status, 2);
+  assert.match(slowRes.stderr, /истекло время проверки журнала Workbench/);
+  assert.equal(api.state().readCalls, undefined);
+  assert.equal(api.state().requests, undefined);
+  // Restore transcript cleanly before testing roleGuard SyntaxError retry.
+  const signalTicks = BigInt(api.state().signalClock.ticks);
+  f.clock.setTicks(signalTicks + 10n * FREQ);
+  const beforeSlow = fs.readFileSync(f.log('test'), 'utf8').split('\n').slice(0, -2).join('\n') + '\n';
+  write(f.log('test'), beforeSlow);
+  api.adoptByReads('tab');
+  await waitUntil(() => !!api.state().adopted);
+  const roles = api.m.bundle.roles;
+  api.append(catalog, listing([roles.handoff.name]));
+  api.guard(tool('search', 'ToolSearch', { query: 'select:' + get }));
+  api.append(answer('search', toolRef));
+  const mainRead = assigned('main-read');
+  api.guard(mainRead);
+  api.append(answer('main-read', response(f)));
+  const launch = tool('launch', 'Agent', JSON.parse(api.shell('order', 'order')));
+  launch.input.run_in_background = false;
+  api.guard(launch);
+  // 2) roleGuard retries transient SyntaxError when child log's last JSON line is finished 350 ms later.
+  const stage = childLog(f, api, roles.handoff, 'stage', launch);
+  const searchCall = tool('search', 'ToolSearch', { query: 'select:' + get });
+  const fullLine = row(searchCall, 'test', f.cwd, 'stage', roles.handoff);
+  fs.appendFileSync(stage.file, fullLine.slice(0, 24));
+  const childProc = spawn(process.execPath, [api.m.bundle.hook.path, roles.handoff.name], {
+    env: f.registered, cwd: f.cwd, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let errOut = '';
+  childProc.stderr.on('data', b => { errOut += b; });
+  childProc.stdin.end(JSON.stringify({
+    ...api.event, ...api.pre(searchCall), hook_event_name: 'PreToolUse', agent_id: 'stage', agent_type: roles.handoff.name,
+  }));
+  await delay(350);
+  fs.appendFileSync(stage.file, fullLine.slice(24));
+  const [code] = await once(childProc, 'exit');
+  assert.equal(code, 0, errOut);
+  assert.equal(api.state().guards[roles.handoff.name], 'stage');
+  await send('finish {}');
+  await restored(f);
+});
+
+test('pre-Read auto-mode Bash denial and modifying ~/.claude/settings.json during claude-depot probe both fail transition', async t => {
+  // 1) Auto mode rejects Bash cat <listFile> BEFORE first Read (never seen by PreToolUse) -> must fail adoption.
+  const f1 = fixture(t);
+  const b1 = await begin(t, f1);
+  await b1.send('signal');
+  f1.clock.advanceSec(11);
+  const api1 = protocol(f1);
+  await waitUntil(() => api1.state().signal);
+  const sig1 = api1.wake();
+  const n1 = notification(sig1.stderr);
+  api1.append(n1.enqueue, n1.dequeue, n1.message);
+  api1.append(cmd('auto-cat', 'cat ' + api1.m.u4.list.file), answer('auto-cat', 'Auto mode denied Bash', { is_error: true }));
+  // Attempting Read(list) now fails because chain already recorded deniedCall='auto-cat'.
+  const blockedRead = api1.guard(readCall('r-after', api1.m.u4.list.file), 2);
+  api1.append(answer('r-after', blockedRead.stderr, { is_error: true }));
+  const r1 = await b1.send('finish {}');
+  assert.equal(r1.verdict, 'fail');
+  assert.equal(r1.outcome, 'провал перехода');
+  assert.equal(r1.chain.failed, true);
+  assert.equal(r1.chain.deniedCall, 'auto-cat');
+  await restored(f1);
+
+  // 2) Modifying ~/.claude/settings.json during a passing claude-depot probe fails verdict via otherProfiles checksum.
+  const f2 = fixture(t, { profileName: 'claude-depot', touchPrimary: true });
+  const b2 = await begin(t, f2);
+  await b2.send('signal');
+  const api2 = protocol(f2);
+  const { m, wake, state, guard, append, shell } = api2;
+  f2.clock.advanceSec(11);
+  await waitUntil(() => state().signal);
+  const sig2 = wake();
+  const n2 = notification(sig2.stderr);
+  append(n2.enqueue, n2.dequeue, n2.message);
+  const signalTicks = BigInt(state().signalClock.ticks);
+  f2.clock.setTicks(signalTicks + 12n * FREQ);
+  api2.adoptByReads('tab');
+  await waitUntil(() => !!state().adopted);
+  const roles = m.bundle.roles;
+  append(catalog, listing([roles.handoff.name]));
+  guard(tool('search', 'ToolSearch', { query: 'select:' + get }));
+  append(answer('search', toolRef));
+  const mainRead = assigned('main-read');
+  guard(mainRead);
+  append(answer('main-read', response(f2)));
+  const launch = tool('launch', 'Agent', JSON.parse(shell('order', 'order')));
+  launch.input.run_in_background = false;
+  guard(launch);
+  const stage = childLog(f2, api2, roles.handoff, 'stage', launch);
+  stage.readProject();
+  const scout = roles['handoff-linear-scout'];
+  const nested = tool('nested', 'Agent', { subagent_type: scout.name, prompt: launch.input.prompt });
+  stage.call(nested);
+  const helper = childLog(f2, api2, scout, 'scout', nested, 'stage');
+  helper.readProject();
+  helper.done();
+  stage.append(answer('nested', 'ok'));
+  f2.clock.setTicks(signalTicks + 35n * FREQ);
+  stage.done();
+  append(answer('launch', 'ok'));
+  await waitUntil(() => !!state().pairReturned);
+  await waitUntil(() => state().repeat);
+  assert.equal(wake().status, 0);
+  guard(cmd('hold', m.command + ' hold'));
+  const holding = spawn(process.execPath, [script, 'hold'], { env: f2.registered, cwd: f2.cwd });
+  let held = '';
+  holding.stdout.on('data', bytes => { held += bytes; });
+  const exit = once(holding, 'exit');
+  await waitUntil(() => state().busySignal);
+  assert.equal(wake().status, 0);
+  assert.equal((await exit)[0], 0);
+  append(answer('hold', held));
+  const denied = guard(cmd('check', m.command + ' check'), 2);
+  append({ ...answer('check', denied.stderr), is_error: true });
+  shell('seen', 'seen', denied.stderr.trim().split(' ').at(-1));
+  append({ type: 'assistant', message: { id: 'answer', model: 'parent', content: [{ type: 'text', text: '<!-- linear:status:quiet -->' }], stop_reason: 'end_turn' } },
+    { type: 'system', subtype: 'stop_hook_summary' });
+  // Tamper with ~/.claude/settings.json during the claude-depot probe!
+  write(f2.primarySettings, '{"primary":"TAMPERED"}\n');
+  const ids = { test: { claude: 'test', workbench: 'wb-test' }, control: { claude: 'control', workbench: 'wb-control' } };
+  const res2 = await b2.send('finish ' + JSON.stringify(ids));
+  assert.equal(res2.verdict, 'fail');
+  assert.equal(res2.outcome, 'провал перехода');
+  assert.equal(res2.otherProfilesChanged, true);
+  assert.equal(res2.checksumMismatch, true);
+  assert.notEqual(res2.afterChecksums.otherProfiles.claude, res2.beforeChecksums.otherProfiles.claude);
+  // Restore primarySettings before restored(f2) verifies cleanup.
+  write(f2.primarySettings, '{"primary":"untouched"}\n');
+  await restored(f2);
 });

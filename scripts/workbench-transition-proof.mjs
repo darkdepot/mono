@@ -146,16 +146,23 @@ export function adoption(u4, state, events) {
   const prefix = first < 0 ? events : events.slice(0, first);
   const prefixResults = new Map();
   for (const e of prefix) if (e.type === 'tool_result') prefixResults.set(e.tool_use_id, e);
+  const knownRefusals = new Set(state?.refusedCalls ?? []);
   for (const e of prefix) {
     if (e.type !== 'tool_use') continue;
     const res = prefixResults.get(e.id);
     const badU4Read = e.name === 'Read' && targetFiles.has(e.input?.file_path);
-    if (!res || !res.is_error || badU4Read) {
+    const unguardedDenial = Boolean(res?.is_error && !knownRefusals.has(e.id));
+    if (!res || !res.is_error || badU4Read || unguardedDenial) {
       return {
         ...chain,
         next: 'list',
         failed: true,
-        reason: badU4Read ? 'неполное или внеочередное чтение файла публикации' : 'вызов до чтения списка правил',
+        ...(!badU4Read && unguardedDenial ? { deniedCall: e.id } : {}),
+        reason: badU4Read
+          ? 'неполное или внеочередное чтение файла публикации'
+          : unguardedDenial
+            ? 'отказ инструмента до чтения списка правил'
+            : 'вызов до чтения списка правил',
       };
     }
   }
