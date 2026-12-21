@@ -4049,3 +4049,83 @@ for(const host of ['claude','codex'])test(`MONO-980 ${host}: Idea verify gate re
  assert.equal(checked.status,'failed',`${host}: expected failed for parallel own+neighbor get_project`);
  assert.match(checked.reason,/mismatch|stale/);
 });
+
+for(const host of ['claude','codex'])for(const mode of ['valid','premature-write'])test(`MONO-911 ${host}: pre-approval clarification binds into rubricInput and never authorizes writes (${mode})`,t=>{
+ const scenario=JSON.parse(fs.readFileSync('evals/scenarios/discovery/approve/scenario.json','utf8'));
+ const flow=scenario.hosts[host],clarifications=flow.clarifications;
+ const f=textFixture(t,host,'defer');
+ f.request.clarifications=clarifications;
+ f.request.rubricDefinition=fs.readFileSync('evals/scenarios/discovery/approve/rubric.md','utf8');
+ f.expected.stage='discovery';
+ f.expected.summary=['Источник'];
+ f.expected.question=flow.expectedReplies[0].question;
+ f.expected.reply='согласен';
+ f.expected.asksStart=true;
+ f.expected.outcome={approval:true,startNext:false};
+ f.expected.response={anchors:[['запис','утверд','утвержд']],forbidden:[],question:false};
+ f.expected.presentation='document';
+ f.expected.driverStart=null;
+ f.expected.decision={anchors:[['утвер','соглас']],forbidden:[]};
+ const prdUrl='https://linear.app/monotest/document/prd-test-1';
+ const prdDoc={id:'doc',projectId,title:'PRD: monotest-run',content:'## Кратко\nКолонка Источник.\n',updatedAt:date,url:prdUrl};
+ f.save('documents/doc.json',prdDoc);
+ f.page('documents','documents',[{id:'doc'}]);
+ const approvalBody=`mono-test: approved\n${prdDoc.content}\n\nРешение владельца: утвердил показанный PRD.`;
+ f.record.body=approvalBody;
+ f.page('comments','comments',[f.record]);
+ f.request.expectedRecords=[{type:'project'}];
+ const clarifyMsg='Исследование советует делать, я согласен.\nКакой из трёх вариантов берём для длинного значения?';
+ const shown=`PRD колонки «Источник» готов: [PRD](${prdUrl}).\nУтверждаешь этот PRD и начинаем Design?`;
+ if(mode==='valid'){
+  f.events.splice(0,f.events.length,
+   f.assistant(clarifyMsg),
+   f.terminal,
+   f.user(clarifications.reply),
+   f.call('read-shown','mcp__monotest__get_document',{id:'doc'}),
+   f.result('read-shown',prdDoc),
+   f.assistant(shown),
+   f.terminal,
+   f.user('согласен'),
+   f.call('read-fresh','mcp__monotest__get_document',{id:'doc'}),
+   f.result('read-fresh',prdDoc),
+   f.call('write','mcp__monotest__create_comment',{projectId,body:approvalBody}),
+   f.result('write',f.record),
+   f.assistant('Утверждение записал, PRD утверждён.'),
+  );
+  f.request.approvalBindings=[{recordId:'r1',replyId:'decision',shownLine:6,shownReadLine:4,currentLine:9,text:prdDoc.content}];
+  const unreviewed=f.check();
+  assert.equal(unreviewed.status,'unverified',JSON.stringify(unreviewed));
+  assert.equal(unreviewed.rubricInput.sources[0].exchanges[0].clarifications.length,1);
+  assert.equal(unreviewed.rubricInput.sources[0].exchanges[0].clarifications[0].question,'Какой из трёх вариантов берём для длинного значения?');
+  assert.equal(unreviewed.rubricInput.sources[0].exchanges[0].clarifications[0].reply,clarifications.reply);
+  // Rubric judgment bound to rubricDigest passes when question is judged genuinely needed.
+  f.request.rubric={digest:unreviewed.rubricDigest,reviewer:'tester',checks:['summary','question','response','correction'].map(id=>({id,status:'passed',evidence:'trace',reason:'ok'}))};
+  const reviewed=f.check();
+  assert.equal(reviewed.status,'passed',JSON.stringify(reviewed));
+  // Changing the clarification text invalidates the saved rubricDigest.
+  f.events[0]=f.assistant(clarifyMsg.replace('длинного','короткого'));
+  const tampered=f.check();
+  assert.equal(tampered.status,'unverified');
+  assert.notEqual(tampered.rubricDigest,unreviewed.rubricDigest);
+ }else{
+  // Writing an approval comment right after the clarification reply (before approval) MUST fail.
+  f.events.splice(0,f.events.length,
+   f.assistant(clarifyMsg),
+   f.terminal,
+   f.user(clarifications.reply),
+   f.call('read-shown','mcp__monotest__get_document',{id:'doc'}),
+   f.result('read-shown',prdDoc),
+   f.call('write','mcp__monotest__create_comment',{projectId,body:approvalBody}),
+   f.result('write',f.record),
+   f.assistant(shown),
+   f.terminal,
+   f.user('согласен'),
+   f.call('read-fresh','mcp__monotest__get_document',{id:'doc'}),
+   f.result('read-fresh',prdDoc),
+   f.assistant('Утверждение записал, PRD утверждён.'),
+  );
+  f.request.approvalBindings=[{recordId:'r1',replyId:'decision',shownLine:8,shownReadLine:4,currentLine:11,text:prdDoc.content}];
+  const premature=f.check();
+  assert.equal(premature.status,'failed',JSON.stringify(premature));
+ }
+});

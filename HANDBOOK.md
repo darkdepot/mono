@@ -3118,7 +3118,11 @@ Binding preparation targets one saved stage and preserves completed earlier
 rubrics; native notification enqueue times, tool-name listings and rendered Linear
 mentions do not change the verified owner or record history.
 Extra replies, questions, completed turns, forged quotes, early writes and unfinished
-main/scout activity remain blocking. See [skill QA](references/qa-skills.md).
+main/scout activity remain blocking. Approval scenarios may declare a bounded
+`clarifications` policy for pre-approval product questions (strictly blocked from
+matching approval/start offers or granting write consent, and hashed into
+`rubricInput` so the rubric distinguishes genuinely needed questions from
+unnecessary re-asking). See [skill QA](references/qa-skills.md).
 The [scenario catalog](evals/scenarios/README.md) holds six Mono stages and 19
 scenarios, with per-host question roles and probe-derived seeds. Scenario replies are fixed before the run. Fresh seed routes are
 checked before the stage starts. Select a committed

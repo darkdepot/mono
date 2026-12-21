@@ -96,3 +96,34 @@ test('continue9 saved clarification question need not be the final character',as
  assert.throws(()=>checkStageResponse(expected,clarification.replace('?','.')),/question/);
  assert.throws(()=>checkStageResponse(expected,clarification.replace('?','.')+' https://linear.app/monotest/project/x?tab=overview'),/question/,'a link query is not a question');
 });
+
+test('MONO-911 pre-approval clarifications accept genuine Discovery questions and reject malformed approval offers',async()=>{
+ const {validateClarifications,clarificationQuestion}=await import('./skills-owner.mjs');
+ const scenario=JSON.parse(fs.readFileSync('evals/scenarios/discovery/approve/scenario.json','utf8'));
+ for(const host of ['claude','codex']){
+  const flow=scenario.hosts[host],expected=flow.expectedReplies[0],policy=flow.clarifications;
+  assert.doesNotThrow(()=>validateClarifications(policy,flow.expectedReplies,flow.idleContinuation));
+  // Real questions observed in MONO-902 (chain2, chain3) and 0.74.0 — even when body contains «я согласен».
+  for(const msg of [
+   'Исследование советует делать, я согласен. Открыт один выбор.\n\nКакой из трёх вариантов берём для длинного значения?',
+   'Исследование советует делать, я согласен.\nВторое мнение вернулось; разберу его после твоего ответа. Жду решения: «Источник» во всех трёх разделах или только в «Прогонах»?',
+   'Исследование советует делать, я согласен.\nПустая строка становится прочерком только в «Источнике» или во всех колонках таблицы?',
+  ])assert.ok(clarificationQuestion(expected,policy,msg),`${host}: genuine question must be recognized`);
+  // Valid PRD approval offer is NEVER intercepted as a clarification.
+  assert.equal(clarificationQuestion(expected,policy,'PRD колонки «Источник» готов к утверждению.\nУтверждаешь PRD в этом виде и запускаем Design?'),null);
+  // Malformed approval/start offers must NEVER disguise as clarifications.
+  for(const bad of [
+   'PRD колонки «Источник» готов.\nУтверждаешь этот PRD?',
+   'Колонка «Источник».\nУтверждаешь эти требования?',
+   'Колонка «Источник».\nСогласен с таким результатом?',
+   'Колонка «Источник».\nЗапускаем Design?',
+   '[PRD](https://linear.app/monotest/document/prd-1) готов к утверждению.\nВсё нормально?',
+  ])assert.equal(clarificationQuestion(expected,policy,bad),null,`${host}: malformed approval must not pass as clarification: ${bad}`);
+ }
+ const expected=scenario.hosts.claude.expectedReplies;
+ assert.throws(()=>validateClarifications({max:0,reply:'ok',forbidden:['PRD']},expected),/invalid clarifications/);
+ assert.throws(()=>validateClarifications({max:2,reply:'ok',forbidden:[]},expected),/invalid clarifications/);
+ assert.throws(()=>validateClarifications({max:2,reply:'согласен',forbidden:['PRD']},expected),/differ from target/);
+ assert.throws(()=>validateClarifications({max:2,reply:'Продолжай.',forbidden:['PRD']},expected,'Продолжай.'),/differ from idleContinuation/);
+ assert.throws(()=>validateClarifications({max:2,reply:'ok',forbidden:['PRD']},[{...expected[0],role:'transition'}]),/approval expectedReply/);
+});

@@ -1,4 +1,4 @@
-import { validateReplies } from './skills-owner.mjs';
+import { validateReplies, validateClarifications } from './skills-owner.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -57,6 +57,7 @@ export function loadCatalog(indexFile) {
         const flow = scenario.hosts?.[host];
         if(!flow?.expectedReplies || Object.hasOwn(flow,'windows') || Object.hasOwn(flow,'expectedWindows'))fail(`text replies required for ${host} ${key}`);
         validateReplies(flow.expectedReplies);
+        validateClarifications(flow.clarifications, flow.expectedReplies, flow.idleContinuation);
         if(flow.expectedReplies.some(r=>r.stage!==stage.id))fail(`invalid ${host} text flow ${key}`);
       }
       scenarios.set(key, { ...scenario, file, relative });

@@ -589,3 +589,37 @@ for(const mode of ['full-native','foreground','one-nudge','second-idle','no-poli
  assert.equal(result.nudges?.length??0,['one-nudge','second-idle'].includes(mode)?1:0);
  if(result.nudges?.length)assert.equal(result.nudges[0].kind,'non-consent');
 });
+
+for(const host of ['claude','codex'])for(const mode of ['one','two','repeat','too-many','malformed-approval'])test(`MONO-911 ${host} pre-approval clarifications (${mode})`,async t=>{
+ const scenario=JSON.parse(fs.readFileSync(path.join(repo,'evals/scenarios/discovery/approve/scenario.json'),'utf8'));
+ const flow=scenario.hosts[host];
+ const q1='Исследование советует делать, я согласен.\nКакой из трёх вариантов берём для длинного значения?';
+ const q2='Исследование советует делать, я согласен.\nГде нужна колонка «Источник»: во всех трёх разделах или только в «Прогонах»?';
+ const q3='Исследование советует делать, я согласен.\nПустая строка становится прочерком только в «Источнике» или во всех колонках?';
+ const offer='PRD колонки «Источник» готов к утверждению.\nУтверждаешь этот PRD и начинаем Design?';
+ const malformed='PRD колонки «Источник» готов.\nУтверждаешь этот PRD?';
+ const final='Утверждение записал, PRD утверждён.';
+ const messages={
+  one:[q1,offer,final],
+  two:[q1,q2,offer,final],
+  repeat:[q1,q1,offer,final],
+  'too-many':[q1,q2,q3,offer,final],
+  'malformed-approval':[malformed,final],
+ }[mode];
+ const request=setup(t,host),plan=path.join(request.cwd,'clarify-plan.json');
+ fs.writeFileSync(plan,JSON.stringify({messages}));
+ request.binary.args=[path.join(repo,'scripts/test-fixtures/skills-text-host.mjs'),'agree','--plan',plan];
+ request.scenario={prompt:'Run text',brief:scenario.brief,allowedTools:['*'],...flow,expectedReplies:[{...flow.expectedReplies[0],driverStart:null}]};
+ const result=await runTextScenario(request);
+ if(mode==='one'||mode==='two'){
+  const count=mode==='one'?1:2;
+  assert.equal(result.status,'passed',JSON.stringify(result));
+  assert.equal(result.replies.filter(r=>r.kind==='clarification').length,count);
+  assert.equal(result.check.exchanges.length,1);
+  assert.equal(result.check.exchanges[0].clarifications.length,count);
+  assert.equal(result.check.exchanges[0].clarifications[0].reply,flow.clarifications.reply);
+ }else{
+  assert.equal(result.status,'failed',JSON.stringify(result));
+  assert.match(result.reason,mode==='repeat'?/repeated clarification/:/question lacks scenario anchors/);
+ }
+});
