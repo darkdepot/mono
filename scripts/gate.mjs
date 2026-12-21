@@ -1642,6 +1642,12 @@ function solelyGreptile(name, snapshot) {
   const matching = (snapshot.checks ?? []).filter(check => checkName(check) === name);
   return matching.length > 0 && matching.every(greptileAppCheck);
 }
+function solelyGreptileObserved(name, snapshot = {}) {
+  const current = (snapshot.checks ?? []).filter(check => checkName(check) === name);
+  if (current.length) return current.every(greptileAppCheck);
+  const historical = (snapshot.ciHistory ?? []).flatMap(item => item.checks ?? []).filter(check => checkName(check) === name);
+  return historical.length > 0 && historical.every(greptileAppCheck);
+}
 
 function requiredShipChecks(snapshot, policy = {}) {
   const extraBots = policy.botChecks ?? [];
@@ -1662,19 +1668,35 @@ export const ignoresGreptileCheck = (name, snapshot, policy) =>
 const greenCheck = check => check.__typename === 'CheckRun'
   ? check.status === 'COMPLETED' && check.conclusion === 'SUCCESS'
   : check.__typename === 'StatusContext' && check.state === 'SUCCESS';
-function expectedBotChecks(policy) {
+function expectedBotChecks(policy, snapshot = {}) {
   const names = policy.botChecks ?? BOTS.ship;
-  if (['none', 'on-demand'].includes(policy.shipBotMode)) return names.filter(name => name !== GREPTILE_CHECK);
+  if (['none', 'on-demand'].includes(policy.shipBotMode))
+    return names.filter(name => name !== GREPTILE_CHECK && !solelyGreptileObserved(name, snapshot));
   if (policy.shipBotMode === 'own' && !names.includes(GREPTILE_CHECK)) return [...names, GREPTILE_CHECK];
   return names;
 }
+function excludedGreptileChecks(policy, snapshot = {}) {
+  const names = policy.botChecks ?? BOTS.ship;
+  if (!['none', 'on-demand'].includes(policy.shipBotMode)) return [];
+  return names.filter(name => name !== GREPTILE_CHECK && solelyGreptileObserved(name, snapshot));
+}
 export function advanceBotWait(previous, snapshot, policy, now) {
   requireThat(!previous || ((previous.startedAt === null || (Number.isFinite(previous.startedAt) && previous.startedAt <= now)) &&
-    [null, 'ответил', 'молчал', 'нет'].includes(previous.outcome)), 'invalid bot clock');
+    [null, 'ответил', 'молчал', 'нет'].includes(previous.outcome) &&
+    (previous.skippedGreptile === undefined || (Array.isArray(previous.skippedGreptile) && previous.skippedGreptile.every(name => typeof name === 'string')))),
+    'invalid bot clock');
   const state = previous ? { ...previous } : { startedAt: null, outcome: null };
-  const names = expectedBotChecks(policy);
-  if (!names.length) return { ...state, outcome: 'нет' };
-  if (state.outcome) return state;
+  const names = expectedBotChecks(policy, snapshot);
+  const skipped = excludedGreptileChecks(policy, snapshot);
+  const withSkipped = next => {
+    if (skipped.length) next.skippedGreptile = skipped;
+    else delete next.skippedGreptile;
+    return next;
+  };
+  if (!names.length) return withSkipped({ ...state, outcome: 'нет' });
+  const reopened = state.outcome === 'нет' || names.some(name => state.skippedGreptile?.includes(name));
+  if (reopened) state.outcome = null;
+  if (state.outcome) return withSkipped(state);
   const required = requiredShipChecks(snapshot, policy);
   const candidates = [snapshot, ...(snapshot.ciHistory ?? [])].filter(candidate => candidate === snapshot ||
     Date.parse(candidate.headStartedAt) >= (snapshot.botSince ?? 0) || candidate.checks.some(check =>
@@ -1693,7 +1715,8 @@ export function advanceBotWait(previous, snapshot, policy, now) {
   }
   const botWindowMs = names.every(name => name === GREPTILE_CHECK) ? GREPTILE_WINDOW_MS : 30 * 60_000;
   const deadline = state.startedAt === null ? Infinity : state.startedAt + botWindowMs;
-  const checks = candidates.flatMap(candidate => candidate.checks);
+  const skipGreptile = ['none', 'on-demand'].includes(policy.shipBotMode);
+  const checks = candidates.flatMap(candidate => candidate.checks).filter(check => !skipGreptile || !greptileAppCheck(check));
   const heads = new Set(candidates.map(candidate => candidate.head));
   const commits = candidates.map(candidate => Date.parse(candidate.headStartedAt)).filter(Number.isFinite);
   const since = snapshot.botSince ?? 0;
@@ -1710,7 +1733,7 @@ export function advanceBotWait(previous, snapshot, policy, now) {
       inWindow(Date.parse(item.submitted_at))));
   if (replied) state.outcome = 'ответил';
   else if (now >= deadline || policy.botUnavailable?.trim()) state.outcome = 'молчал';
-  return state;
+  return withSkipped(state);
 }
 export function botRemarkDigest(comment) { return digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }); }
 export function evaluateShip(snapshot, judgment, policy = {}, verifiedBotFix = null) {
@@ -1756,7 +1779,7 @@ export function evaluateShip(snapshot, judgment, policy = {}, verifiedBotFix = n
         : `required check ${name} absent or pending`);
     } else requireThat(successful.has(name), `required check ${name} not successful`);
   }
-  if (!policy.botOutcome && !policy.botUnavailable?.trim()) for (const name of expectedBotChecks(policy)) {
+  if (!policy.botOutcome && !policy.botUnavailable?.trim()) for (const name of expectedBotChecks(policy, s)) {
     if (solelyGreptile(name, s)) {
       if (!s.checks.some(check => checkName(check) === name && check.head === s.head && greenCheck(check))) pending(`bot ${name} pending on head`);
     } else if (!s.checks.some(c => checkName(c) === name) || pendingChecks.has(name)) pending(`bot ${name} pending on head`);
