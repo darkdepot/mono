@@ -36,7 +36,7 @@ if (process.argv[2] === '--workbench') {
     await guard(name, JSON.parse(readFileSync(0, 'utf8')), pointer);
   } catch (error) {
     console.error(error.message?.startsWith('Workbench, ') ? error.message :
-      `Workbench, ${name}: защита недоступна. Восстановите установку и откройте новый чат.`);
+      `Workbench, ${name}: защита недоступна. Восстановите установку и повторите проверку.`);
     process.exit(2);
   }
   process.exit(0);

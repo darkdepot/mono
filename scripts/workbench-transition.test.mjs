@@ -340,7 +340,12 @@ function fixture(t, { profileName = 'claude-depot', touchPrimary = true } = {}) 
     write(path.join(home, '.claude/agents/owner.md'), 'owner');
   }
   const old = path.join(home, 'installed');
-  write(path.join(old, 'references/workbench.md'), fs.readFileSync(path.join(pack, 'references/workbench.md'), 'utf8'));
+  write(path.join(old, 'references/workbench.md'), [
+    '```sh',
+    'current=$(node "$pack/scripts/workbench-install.mjs") || exit 1',
+    'test "$current" = "$pack" || exit 1',
+    '```',
+  ].join('\n') + '\n');
   const root = path.join(home, '.mono-agent-workflow/workbench-probes', digest(pack), 'transition');
   const working = write(path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow/workbench/ready.json'), workingPointer);
   write(path.join(agents, 'personal.md'), 'personal');

@@ -115,7 +115,7 @@ function launchMode({ role, kind, host, delegated }, route) {
   reject(role, route, 'для этого вида не установлен запуск GPT под Claude Code');
 }
 
-function checkDefinition(options, route, workbench) {
+function checkDefinition(options, route, workbench, { adopted = false } = {}) {
   if (!options.definition || !options.name) {
     reject(options.role, route, 'не передан файл определения: добавьте --definition <файл агента, загруженного в этой сессии> ' +
       '--name <его имя> --session-started <ISO-время старта сессии>');
@@ -143,11 +143,14 @@ function checkDefinition(options, route, workbench) {
       } else requireQaLinearTools(fields);
     }
     const started = Date.parse(options['session-started']);
-    if (!Number.isFinite(started) || stat.mtimeMs >= started) {
+    if (!Number.isFinite(started) || (!(workbench && adopted) && stat.mtimeMs >= started)) {
       throw new Error('нет подтверждения, что определение загружено в этой сессии');
     }
   } catch (error) {
-    reject(options.role, route, 'определение устарело (' + error.message + '). Пересоберите определение и начните новую сессию');
+    const recovery = workbench
+      ? 'Примите актуальную публикацию и повторите проверку'
+      : 'Пересоберите определение и начните новую сессию';
+    reject(options.role, route, 'определение устарело (' + error.message + '). ' + recovery);
   }
 }
 
@@ -172,8 +175,8 @@ export async function prepareAgentLaunch(options, probes = {}, budget = processB
   if (!isDeepStrictEqual(agentRoute(options), route)) reject(options.role, route, 'маршрут изменился во время проверки. Проверьте запуск заново');
   if (workbench && voice) checkLaunch(options, undefined, budget);
   if (mode === 'claude-agent') {
-    if (workbench) checkLaunch(options, route, budget);
-    checkDefinition(options, route, workbench);
+    const launchResult = workbench ? checkLaunch(options, route, budget) : null;
+    checkDefinition(options, route, workbench, { adopted: Boolean(launchResult?.adopted) });
   }
   return { role: options.role, ...route, mode };
 }

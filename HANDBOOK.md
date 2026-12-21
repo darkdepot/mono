@@ -2983,6 +2983,47 @@ The progress file saves the previous pointer
 and plugin versions for each scope before any replacement, even on repeats
 of a tag. The restored pointer requires matching caches and roles. Otherwise
 the journal remains open for a full retry.
+
+#### Publications, U3 boundary, U4 adoption and U27 session classification
+
+For releases carrying `scripts/workbench-publication.mjs`, the installer writes
+a single `workbench/publication.json` per root (`work` or each labeled isolated
+probe root under `~/.mono-agent-workflow/workbench-probes/<label>`) covering
+all verified profiles under one incrementing publication number. A pre-existing
+0.75.x installation without `publication.json` is recognized and verified as
+publication `0` by its `ready.json` and release checksums. Readiness (`ready: true`
+and `readyAt`) is recorded only after `installed`, lifted pause, closed install
+and profile verification; until then no U4 rules list exists and reads grant no
+adoption.
+
+Before pausing, the installer verifies `/usr/bin/jq`, checks the U27 test registry
+(failing before switch if corrupt while live probe roots exist), verifies that
+live orchestrator Claude processes report `version >= 2.1.295` in
+`sessions/<pid>.json`, installs the permanent out-of-pack boundary script under
+`<monoRoot>/hooks/workbench-boundary.mjs`, and upserts a non-background U3
+`PreToolUse` entry (`onFailure: "block"`, `timeout: 15`, inline `/bin/sh` using
+`/usr/bin/jq` on top-level `.session_id`) preserving all foreign `settings.json`
+entries. Listed transitioning orchestrators are refused everything except the
+ordered read-only U4 chain (rules list, each rule file whole within the single-Read
+size cap, and the publication's unique 128-bit-marked role record) until the
+installer verifies the transcript (in either `file.content` or line-numbered text,
+surviving auto-compaction) and writes the adoption record. Verified adoption
+replaces file-time checks in `workbench-install.mjs` (U10 version selection),
+`workbench.mjs` and `agent-launch.mjs`, while fresh chats (journal and
+registration strictly after `readyAt`), ordinary chats without orchestrator role
+(U8), CLI and Codex remain unaffected.
+
+Session membership (U27) is resolved fresh on every decision by Claude ID across
+the digest-checked test registry (`workbench/test-registry.json`), completion
+receipts (`workbench/retired-receipts/<workbenchId>__<claudeId>.receipt`, whose
+presence unconditionally isolates the ID even over `handedOver`), probe manifests
+and the monotonically growing `testIds` set carried in every publication record.
+Probe roots isolate their pointers, publications, hooks and temporary labeled U3
+entries (`# mono-workbench-u3:probe:<label>`) from the work root and from each
+other, and out-of-process cleanup removes only its labeled entry. Acceptance
+sessions linked to a candidate root (U25) keep their candidate manifest until
+handover and adopt a ready work publication directly without transferring
+candidate adoption or triggering work rollback on link errors.
 Installation and release verify all products. At runtime
 `scripts/workbench-install.mjs` verifies all caches and the selected
 product’s roles in each profile. A local failure leaves other products available. On entry or resume, run the latter from the current

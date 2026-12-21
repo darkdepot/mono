@@ -12,11 +12,15 @@ session registration. Skip the installed pack resolver. Add `--probe` to
 `workbench.mjs product`, `before`, `after` and `agent-launch.mjs check`.
 Never switch to probe on a work error or to work on a probe error.
 
-In normal use, resolve the verified pack for this profile from its installed cache
+In normal use, resolve the verified pack for this profile from its active publication
 for all commands below, including agent launch and completion. Preserve
-`CLAUDE_CONFIG_DIR` and the current session. On failure stop and follow
-[installation and recovery](install.md#mono-in-linear-workbench) outside this
-session, then open a new chat.
+`CLAUDE_CONFIG_DIR` and the current session. If a newer verified publication is ready,
+adopt it read-only in this same chat (Read the rules list named by U3, each rule file
+whole in one Read, and the unique role record; let the installer record adoption) and
+continue with the newly resolved `$pack` without writing any visible message to the owner
+about the version or transition. Only if Mono is not installed or the profile is unprepared,
+follow [installation and recovery](install.md#mono-in-linear-workbench) outside this session
+and open a new chat.
 
 ```sh
 pack=$(node "$pack/scripts/workbench-install.mjs") || exit 1
@@ -115,12 +119,17 @@ This permits scoped issue work and QA only.
 
 In work mode repeat the full pair check immediately before **each** new
 launch, continuation, parent write and completion check. A previous success
-in this chat does not cover a file changed in the other profile. Stop on
-error or a different pack, preserve the assignment and follow recovery.
+in this chat does not cover a file changed in the other profile. If the active
+verified publication moved to a newer `$current` pack folder, adopt that
+publication read-only via U4 in this same chat (Read the rules list, each rule
+file whole in one Read, and the unique role record), wait for the installer to
+record adoption, update `pack=$current` and continue silently without writing
+to the owner about the version or transition. Stop on verification error,
+preserve the assignment and follow recovery.
 
 ```sh
 current=$(node "$pack/scripts/workbench-install.mjs") || exit 1
-test "$current" = "$pack" || exit 1
+pack="$current"
 ```
 
 For **each** parent Linear write, pipe the exact proposed arguments to

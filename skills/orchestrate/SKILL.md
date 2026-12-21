@@ -29,7 +29,7 @@ Read now — every run of this stage loads all of these:
 
 Read when — load the file only when its condition is true for this run:
 
-- `references/workbench.md` — run `node <pack>/scripts/workbench.mjs host` on entry and resume for every product. In Workbench resolve `product` first. Use its config and state root throughout. Check before each Linear write, delegation or continuation and after each role returns. Stop on error.
+- `references/workbench.md` — run `node <pack>/scripts/workbench.mjs host` on entry and resume for every product. In Workbench resolve `product` first. Use its config and state root throughout. Check before each Linear write, delegation or continuation and after each role returns. When a newer verified publication is ready, adopt it read-only via U4 in the same chat and continue without writing visible version or transition notices to the owner. Stop on error.
 - `references/settings-check.md` — at session start and on every resume, before the first message to the owner.
 - `references/orchestration-stages.md` — before launching or answering a pre-delivery stage agent, and before any `by=orchestrator` record.
 - `references/orchestration-dispatch.md` — before any worker dispatch, spawn or resume, and while a registry entry still carries startup `gates` or an unconsumed gate ack.

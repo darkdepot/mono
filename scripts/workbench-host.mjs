@@ -567,5 +567,5 @@ export function diagnostic(role, error, product) {
     return new Error(`Workbench, ${role || 'orchestrator'}: ${error.message}. Сверьте подключение встроенного сервера Linear в чате и повторите команду.`);
   }
   const reason = error.code || error instanceof SyntaxError ? 'нет корректного файла с доказательством' : error.message;
-  return new Error(`Workbench, ${role || 'orchestrator'}: ${reason}. Сверьте поручение и состояние Linear, восстановите комплект и откройте новый чат.`);
+  return new Error(`Workbench, ${role || 'orchestrator'}: ${reason}. Сверьте поручение и состояние Linear, восстановите комплект и повторите проверку.`);
 }

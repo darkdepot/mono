@@ -367,8 +367,10 @@ it, or a machine without that file, gets a clear refusal; repeat the install. An
 use. Give Deploy the complete result as `packResult` and run its outcome check
 from the verified release with the same persistent config. Keep the release
 open until the [private checks](../HANDBOOK.md#workbench-role-validation)
-pass before release and again after installation. Open new chats to use
-the new roles. Leave existing work chats alone.
+pass before release and again after installation. Open Workbench orchestrator
+chats adopt the new publication read-only via U4 before their next action and
+continue in the same conversation without visible transition notices; open a
+new chat only when Mono was not yet installed or the profile was unprepared.
 
 From each new Workbench chat run the [session checks](workbench.md) with the
 profile-specific verified pack path returned by `scripts/workbench-install.mjs`. Keep

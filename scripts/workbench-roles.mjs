@@ -159,7 +159,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     routes[role] = route;
   }
   const identity = { product, productRoot, binding, profile, connectors: { ...connectors }, mode, version: read('VERSION').trim(), rulesVersion: 4 };
-  const checks = ['workbench-products', 'workbench-profiles', 'workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch', 'qa-publication', 'qa-claude-verification']
+  const checks = ['workbench-products', 'workbench-profiles', 'workbench-publication', 'workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch', 'qa-publication', 'qa-claude-verification']
     .map(name => sha256(read('scripts/' + name + '.mjs')));
   const fingerprint = digest({ ...identity, hookRoot, guard, checks, templates, policy, routes,
     settings: { raw, choices }, renderer: sha256(fs.readFileSync(import.meta.filename)) });
@@ -242,7 +242,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
 export function checkWorkbenchRole(bundle, name, bytes) {
   const expected = Object.values(bundle.roles).find(role => role.name === name);
   if (!expected || !Buffer.from(expected.bytes).equals(Buffer.from(bytes))) {
-    throw new Error(`Workbench: ${name} не совпадает со сборкой. Пересоберите роль и откройте новый чат.`);
+    throw new Error(`Workbench: ${name} не совпадает со сборкой. Пересоберите роль и примите актуальную публикацию.`);
   }
   return expected;
 }
