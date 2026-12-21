@@ -3030,6 +3030,50 @@ test('MONO-874: Workbench rollback waiting before pinClaude does not treat unexe
   assert.match(stopped.reason, /mono-marketplace/);
 });
 
+test('MONO-874: Workbench split rollback does not treat unexecuted project tag as installer-written', async t => {
+  const f = workbenchFixture(t);
+  const depot = f.profiles[1], file = path.join(depot, 'plugins/installed_plugins.json');
+  const settingsFile = path.join(depot, 'settings.json');
+  const data = read(file), project = { ...data.plugins['mono@mono-marketplace'][0], scope: 'project', projectPath: f.product };
+  addClaudeProfile(f, depot, 'v1.1.0');
+  const mixed = read(file);
+  mixed.plugins['mono@mono-marketplace'].push(project);
+  atomicJson(file, mixed);
+  atomicJson(settingsFile, { custom: 'keep' });
+  f.host.restartWatcher = async (_folder, _args, desired) => {
+    if (desired.version === '1.2.0') {
+      f.fault({ replace: true });
+      throw Error('watcher failed');
+    }
+  };
+  const firstStop = await f.run();
+  assert.equal(firstStop.outcome, 'stopped', firstStop.reason ?? firstStop.outcome);
+  // User-scope rollback failed on v1.1.0 before select(v1.0.0) ever ran; a manual ref: v1.0.0 must stop instead of being deleted.
+  assert.equal(read(settingsFile).extraKnownMarketplaces['mono-marketplace'].source.ref, 'v1.1.0');
+  const edited = read(settingsFile);
+  edited.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.0.0';
+  atomicJson(settingsFile, edited);
+  f.fault({});
+  f.host.restartWatcher = async () => {};
+  const secondStop = await f.run();
+  assert.equal(secondStop.outcome, 'stopped', `expected stopped, got ${secondStop.outcome}`);
+  assert.deepEqual(read(settingsFile), edited, 'manual project-tag edit must not be deleted');
+  assert.match(secondStop.reason, /settings\.json/);
+  // Once the owner restores the installer-written ref and project-scope rollback fails after pinning v1.0.0, resume succeeds cleanly.
+  const back = read(settingsFile);
+  back.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.1.0';
+  atomicJson(settingsFile, back);
+  f.fault({ marketplaceUpdate: 'v1.0.0' });
+  const thirdStop = await f.run();
+  assert.equal(thirdStop.outcome, 'stopped', thirdStop.reason ?? thirdStop.outcome);
+  assert.equal(read(settingsFile).extraKnownMarketplaces['mono-marketplace'].source.ref, 'v1.0.0');
+  f.fault({});
+  const resumed = await f.run();
+  assert.equal(resumed.outcome, 'rolled-back', resumed.reason ?? resumed.outcome);
+  assert.deepEqual(read(settingsFile), { custom: 'keep' });
+  assert.deepEqual(read(file).plugins, mixed.plugins);
+});
+
 test('Workbench additional profile must not redirect plugin writes', async t => {
   const f = workbenchFixture(t);
   const personal = path.join(f.home, '.claude-personal'), outside = path.join(f.tmp, 'other');
