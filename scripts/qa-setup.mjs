@@ -14,7 +14,8 @@ import { TESTER_LINES, TESTER_DEFAULT_FILE, SETUP_LOG } from './qa-gate.mjs';
 import { readConfigFile } from './settings.mjs';
 import { confirmedShip } from './orchestrator/command-state.mjs';
 import crypto from 'node:crypto';
-import { validateQaCertificateAtInstall, reportWithQaCaptures } from './qa-certificate.mjs';
+import { validateQaCertificateAtInstall, reportWithQaCaptures, reportCertificate } from './qa-certificate.mjs';
+import { POLISH_LABEL } from './polish-gate.mjs';
 import { LEGACY_PUBLICATIONS, QA_KEY, QA_HEAD, reportPublicationDigests, requiresLaunch } from './qa-publication.mjs';
 import { passClosedAtInstall } from './qa-progress.mjs';
 import { withStateMutex, withTaskMutexes } from './qa-mutex.mjs';
@@ -64,7 +65,82 @@ export function recordTesterDefault(entries, { version, at = new Date().toISOStr
   return { written, errors };
 }
 
-function legacyPair(root, issue, head, scope, recipeSource) {
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const kinded = items => Array.isArray(items) && items.some(item => item?.kind !== undefined);
+function readRegularJson(file) {
+  try {
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return null;
+    const value = readJson(file);
+    return object(value) ? value : null;
+  } catch { return null; }
+}
+function readQaState(root) {
+  const qa = path.join(root, 'qa');
+  if (!fs.lstatSync(qa, { throwIfNoEntry: false })?.isDirectory()) return null;
+  return readRegularJson(path.join(qa, 'state.json'));
+}
+function qaHeadDir(root, issue, head) {
+  if (!QA_KEY.test(issue ?? '') || !QA_HEAD.test(head ?? '')) return null;
+  const qa = path.join(root, 'qa');
+  const issueDir = path.join(qa, issue);
+  const headDir = path.join(issueDir, head);
+  return fs.lstatSync(qa, { throwIfNoEntry: false })?.isDirectory()
+    && fs.lstatSync(issueDir, { throwIfNoEntry: false })?.isDirectory()
+    && fs.lstatSync(headDir, { throwIfNoEntry: false })?.isDirectory() ? headDir : null;
+}
+function implementationRow(project, issue) {
+  if (!Array.isArray(project?.issues)) return null;
+  const rows = project.issues.filter(row => object(row) && row.issue === issue);
+  if (rows.length !== 1) return null;
+  const [row] = rows;
+  return Array.isArray(row.labels) && !row.labels.includes('Этап')
+    && !['canceled', 'duplicate'].includes(row.statusType) ? row : null;
+}
+function carriedPolish(root, project, issue) {
+  if (!Array.isArray(project?.issues)) return false;
+  const held = Array.isArray(project.heldIssues) ? project.heldIssues : [];
+  const kindedAt = row => {
+    const dir = qaHeadDir(root, row.issue, row.head);
+    return Boolean(dir && kinded(readRegularJson(path.join(dir, 'task-expected.json'))?.expectedItems));
+  };
+  const mergedPolish = row => {
+    const dir = qaHeadDir(root, row.issue, row.head);
+    return Boolean(dir && readRegularJson(path.join(dir, 'gate.json'))?.polish === 'project');
+  };
+  return project.issues.some(row => {
+    if (!object(row) || row.issue === issue || !Array.isArray(row.labels)
+      || !row.labels.includes(POLISH_LABEL) || row.labels.includes('Этап')
+      || ['canceled', 'duplicate'].includes(row.statusType) || !QA_HEAD.test(row.head ?? '')) return false;
+    if (row.mergedAt === null) return held.includes(row.issue) && kindedAt(row);
+    return typeof row.mergedAt === 'string' && Number.isFinite(Date.parse(row.mergedAt))
+      && (mergedPolish(row) || kindedAt(row));
+  });
+}
+function resolveLegacyPolish(root, issue, scope, expected, taskExpected, state) {
+  const task = object(state?.tasks?.[issue]) ? state.tasks[issue] : null;
+  let project = null, row = null;
+  if (typeof task?.project === 'string') {
+    project = object(state?.projects?.[task.project]) ? state.projects[task.project] : null;
+    row = project ? implementationRow(project, issue) : null;
+  } else if (task === null && scope === 'project' && typeof expected.project === 'string') {
+    const candidate = object(state?.projects?.[expected.project]) ? state.projects[expected.project] : null;
+    row = candidate ? implementationRow(candidate, issue) : null;
+    if (row) project = candidate;
+  }
+  const hasContext = task !== null || row !== null;
+  if (!hasContext) return { polish: expected.polish, allowMainFinal: false };
+  const targetPolish = task?.project === null ? task.polish === true : Boolean(row?.labels.includes(POLISH_LABEL));
+  const taskPolish = Boolean(targetPolish && (scope === 'task'
+    ? (kinded(expected.expectedItems) || expected.screenNoiseOnly === true)
+    : (kinded(taskExpected?.expectedItems) || taskExpected?.screenNoiseOnly === true)));
+  const polish = scope === 'task'
+    ? taskPolish
+    : Boolean(taskPolish || (targetPolish && expected.screenNoiseOnly === true)
+      || (row && carriedPolish(root, project, issue)) || expected.polish === true);
+  return { polish, allowMainFinal: taskPolish };
+}
+
+function legacyPair(root, issue, head, scope, recipeSource, state) {
   const dir = path.join(root, 'qa', issue, head);
   const reportFile = path.join(dir, `${scope}-report.json`), expectedFile = path.join(dir, `${scope}-expected.json`);
   if (fs.lstatSync(path.join(dir, `${scope}-launch.json`), { throwIfNoEntry: false })
@@ -72,27 +148,34 @@ function legacyPair(root, issue, head, scope, recipeSource) {
     || !fs.lstatSync(expectedFile, { throwIfNoEntry: false })?.isFile()) return null;
   const bytes = fs.readFileSync(reportFile), report = JSON.parse(bytes);
   if (requiresLaunch(report)) return null;
-  const expected = readJson(expectedFile);
-  if (scope === 'project' && (expected.mode ?? 'ship') === 'ship' && !expected.shipCertificate) {
-    const taskExpectedFile = path.join(dir, 'task-expected.json');
-    if (fs.lstatSync(taskExpectedFile, { throwIfNoEntry: false })?.isFile())
-      expected.shipCertificate = readJson(taskExpectedFile).shipCertificate;
-  }
+  const expected = readRegularJson(expectedFile);
+  if (!expected) return null;
+  const taskExpected = scope === 'project' ? readRegularJson(path.join(dir, 'task-expected.json')) : null;
+  const { polish, allowMainFinal } = resolveLegacyPolish(root, issue, scope, expected, taskExpected, state);
+  const certMode = reportCertificate(report)?.mode;
+  const mode = (expected.mode === undefined || expected.mode === 'ship') && allowMainFinal && certMode === 'main-final'
+    ? 'main-final' : (expected.mode ?? 'ship');
+  if (scope === 'project' && mode === 'ship' && !expected.shipCertificate && taskExpected)
+    expected.shipCertificate = taskExpected.shipCertificate;
   const cert = validateQaCertificateAtInstall(reportWithQaCaptures(report, reportFile),
-    { mode: 'ship', recipeSource, ...expected, issue, head, scope }, path.dirname(dir));
+    { recipeSource, ...expected, issue, head, scope, mode, ...(polish !== undefined ? { polish } : {}) }, path.dirname(dir));
   return passClosedAtInstall(root, issue, head, scope, bytes, cert)
     ? reportPublicationDigests(report, bytes) : null;
 }
 
-function scanLegacyPublications(root, issues, recipeSource) {
+function scanLegacyPublications(root, issues, recipeSource, state) {
   const passes = {};
-  for (const issue of issues) for (const row of fs.readdirSync(path.join(root, 'qa', issue), { withFileTypes: true })) {
-    if (!row.isDirectory() || !QA_HEAD.test(row.name)) continue;
-    for (const scope of ['task', 'project']) {
-      try {
-        const pair = legacyPair(root, issue, row.name, scope, recipeSource);
-        if (pair) passes[`${issue}/${row.name}/${scope}`] = pair;
-      } catch { /* Missing or invalid evidence does not qualify for the exception. */ }
+  for (const issue of issues) {
+    const issueDir = path.join(root, 'qa', issue);
+    if (!fs.lstatSync(issueDir, { throwIfNoEntry: false })?.isDirectory()) continue;
+    for (const row of fs.readdirSync(issueDir, { withFileTypes: true })) {
+      if (!row.isDirectory() || !QA_HEAD.test(row.name)) continue;
+      for (const scope of ['task', 'project']) {
+        try {
+          const pair = legacyPair(root, issue, row.name, scope, recipeSource, state);
+          if (pair) passes[`${issue}/${row.name}/${scope}`] = pair;
+        } catch { /* Missing or invalid evidence does not qualify for the exception. */ }
+      }
     }
   }
   return { version: 1, passes };
@@ -100,10 +183,10 @@ function scanLegacyPublications(root, issues, recipeSource) {
 
 // A first install can consult this view while holding the gate's state and task
 // mutexes. Only the successful install step records a snapshot on disk.
-export function legacyPublicationsAtAdmission(root, issues, recipeSource) {
+export function legacyPublicationsAtAdmission(root, issues, recipeSource, state) {
   const file = path.join(root, LEGACY_PUBLICATIONS);
   if (fs.lstatSync(file, { throwIfNoEntry: false }) || fs.lstatSync(`${file}.started`, { throwIfNoEntry: false })) return undefined;
-  return scanLegacyPublications(root, issues, recipeSource);
+  return scanLegacyPublications(root, issues, recipeSource, state ?? readQaState(root));
 }
 
 export function recordLegacyQaPublications(entries) {
@@ -121,7 +204,7 @@ export function recordLegacyQaPublications(entries) {
         if (!writeInstallRecord(boundary, { version: 1 })) return writeInstallRecord(file, { version: 1, passes: {} });
         const qa = path.dirname(file);
         const issues = fs.readdirSync(qa, { withFileTypes: true }).filter(row => row.isDirectory() && QA_KEY.test(row.name)).map(row => row.name).sort();
-        return withTaskMutexes(root, issues, () => writeInstallRecord(file, scanLegacyPublications(root, issues, recipeSource)));
+        return withTaskMutexes(root, issues, () => writeInstallRecord(file, scanLegacyPublications(root, issues, recipeSource, readQaState(root))));
       });
       if (created) written.push(file);
     } catch (error) {
@@ -133,8 +216,6 @@ export function recordLegacyQaPublications(entries) {
   }
   return { written, errors };
 }
-const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-
 // A set of skills (like Red or the pack itself): its recipe must carry the skills check (`qa.skills`).
 export function skillsProduct(repo) {
   const dir = path.join(repo, 'skills');

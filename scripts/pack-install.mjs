@@ -199,7 +199,7 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
       const certificate = saved ?? (options.shipCertificate ? fs.readFileSync(options.shipCertificate, 'utf8') : null);
       if (typeof certificate !== 'string' || !certificate.trim()) throw new Error(`${record.issue}: нужен сертификат Ship`);
       requireQaPassed({ root: options.root, config, issue: record.issue, head: record.head, shipCertificate: shipCertificateCore(certificate),
-        state, legacyPublications: legacyPublicationsAtAdmission(options.root, issues, recipeSource) });
+        state, legacyPublications: legacyPublicationsAtAdmission(options.root, issues, recipeSource, state) });
     }
     return guardedAction();
   }));
