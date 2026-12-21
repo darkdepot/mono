@@ -120,6 +120,7 @@ async function pinnedPack(pins) {
   requireThat(identity.packVersion === pins.packVersion && identity.surfaceRevision === pins.surfaceRevision,
     "pinned pack identity mismatch");
   return { reviewContext: gate.reviewContext, requireCleanTree: gate.requireCleanTree, validatePreflight: gate.validatePreflight,
+    judgeHeadVerification: gate.judgeHeadVerification,
     digest: runtime.digest, producer: runtime.REVIEW_PRODUCER, taskChanges: state.taskChanges, verifyIdeaArtifact: state.verifyIdeaArtifact };
 }
 
@@ -176,7 +177,7 @@ function readReceipts(pins, binding, digests, entry, producer) {
   return [...receipts.values()];
 }
 
-function acceptedReceipt(receipts, context, restoredDigest, pins, pack, previous) {
+export function acceptedReceipt(receipts, context, restoredDigest, pins, pack, previous, binding = null) {
   const { head, base } = context;
   const candidates = receipts.filter(receipt => receipt.head === head && receipt.base === base &&
     receipt.review.contractDigest === restoredDigest && receipt.risk === pins.risk &&
@@ -187,8 +188,12 @@ function acceptedReceipt(receipts, context, restoredDigest, pins, pack, previous
   for (const receipt of candidates) {
     const result = { head, base, contractDigest: restoredDigest, collectionId: receipt.collectionId, runId: receipt.runId };
     if (previous && !same(previous, result)) continue;
-    requireThat(!pins.hostVerification || receipt.verification?.host === true, "receipt is missing pinned host verification");
-    pack.validatePreflight(receipt, head, base);
+    if (typeof pack.judgeHeadVerification === "function") {
+      pack.validatePreflight(receipt, head, base, { pins, binding: binding ?? receipt.pins ?? null });
+    } else {
+      requireThat(!pins.hostVerification || receipt.verification?.host === true, "receipt is missing pinned host verification");
+      pack.validatePreflight(receipt, head, base);
+    }
     return result;
   }
   throw new Error("no clean receipt on the current head and pinned base for the restored contract");
@@ -292,7 +297,7 @@ export async function markTaskChange(request) {
       const restoredDigest = digests[entry - 1];
       requireThat(context.contractDigest === (alreadyRemoved ? restoredDigest : digests[entry]), "cannot reconstruct the current contract using the pinned pack");
       const receipts = readReceipts(pins, binding, digests, entry, pack.producer);
-      const receipt = acceptedReceipt(receipts, context, restoredDigest, pins, pack, mark?.receipt);
+      const receipt = acceptedReceipt(receipts, context, restoredDigest, pins, pack, mark?.receipt, binding);
       requireThat(bytes(activeFile, true) === activeBefore && bytes(journalFile, true) === journal.raw,
         "task change files changed during validation");
       if (!mark) {

@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { atomicJson, changedPaths, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
-import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting } from "../review-rounds.mjs";
+import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches } from "../review-rounds.mjs";
 
 import { readBaseConfig } from '../settings.mjs';
 import { decisionFile, greptileDecisionBinding, greptileDecisionInput, greptileRequestFile, publishGreptileCall, publishGreptileDecision } from '../greptile-ship.mjs';
@@ -97,8 +97,16 @@ function verifyReceipt(file, request) {
     risk: request.risk, critical: request.critical, workerWritableRoots: request.workerWritableRoots.map(resolvedLocation).sort(),
     modelRoutes: request.modelRoutes ?? null };
   for (const [name, value] of Object.entries(expected)) if (canonical(receipt[name] ?? null) !== canonical(value)) throw new Error(`receipt binding mismatch: ${name}`);
-  if (canonical({ command: receipt.verification?.command, args: receipt.verification?.args }) !== canonical(request.verification)) throw new Error("receipt binding mismatch: verification");
+  if (!verificationCommandMatches(receipt.verification, request.verification)) throw new Error("receipt binding mismatch: verification");
   return envelope;
+}
+// Shared collector verdict via the single verification judge in gate.mjs (MONO-884 U10).
+export async function isCleanCollectedReceipt(receipt, request, pins) {
+  try {
+    const { validatePreflight } = await import('../gate.mjs');
+    validatePreflight(receipt, request.head, receipt.base, { pins, binding: request.pins, expectedVerification: request.verification });
+    return true;
+  } catch { return false; }
 }
 // A gate that died during its host verification left the marker: what that run may have written is never a
 // receipt. Its group is stopped and the evidence settled before any receipt is read; while the group may
@@ -324,9 +332,7 @@ async function collection(options, entry, admission, pins, running) {
   // Before publication verifyPreflight still revalidates the full live binding.
   let cleanReceipt = false;
   if (needsGreptileDecision(pins) && !gate.startsWith('gate preflight: pass:')) {
-    const { validatePreflight } = await import('../gate.mjs');
-    const { receipt } = found.envelope;
-    try { validatePreflight(receipt, request.head, receipt.base); cleanReceipt = true; } catch { /* refused receipt */ }
+    cleanReceipt = await isCleanCollectedReceipt(found.envelope.receipt, request, pins);
   }
   return { receipt: found.file, receiptDigest: digest(found.envelope), gate, cleanReceipt };
 }

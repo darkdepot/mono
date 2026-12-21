@@ -1601,6 +1601,18 @@ that collection's receipt history. They can cite the mutable head copy when it
 matches the history receipt canonically. A head copy alone cannot establish a
 result.
 
+A single judge (`judgeHeadVerification` in `scripts/gate.mjs`) decides head
+verification for every reader (`collector.mjs`, collection, fast path, gates,
+history helpers `releasePass`/`lateFixReceipt`,
+`task-change.mjs`, and recovery). `verification` always carries `command` and
+`args`. In attempts with a `ciVerification` pin (`orchestration.delivery.ciVerification`),
+`verification` also records `source`: `host`, `ci` (with `ci: { check, head, runId }`),
+or `worker`. On a CI-pinned attempt without `hostVerification`, the worker skips
+pre-request full verification and sends `workerVerification` only after a
+collector fallback refusal records `consumed/<KEY>-a<N>/ci-fallback/<head>.json`
+for that exact head (via a new round request on the same head); without a
+`ciVerification` pin, receipts omit `source` and keep their prior verdicts.
+
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.
 

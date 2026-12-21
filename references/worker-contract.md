@@ -144,22 +144,21 @@ comment before stop. No other Linear tools/Issues; no write queue.
 Dispatch: green/parked terminal; ready/implemented-needs-preflight interim.
 reports/<ISSUE-KEY>-phase-<code|preflight|ship>.json or denied-write .orchestrator,
 never both. Final fields + phase/increasing positive sequence/kind:phase/head/
-phase_result; capsule phase/head match; reports never wait. Publish:
-delivery-state.mjs. Resume dispatch/capsule/branch; keep done/foreign changes; no
-reset/repeat applied moves/writes; a task change links an «Изменение
-задачи» comment: follow it, then request a round.
+phase_result; capsule phase/head match; reports never wait. Publish: delivery-state.mjs.
+Resume dispatch/capsule/branch; keep done/foreign changes; no reset/repeat moves/writes;
+task change links «Изменение задачи»: follow, then request round.
 Green needs all obligations: drift before ready, ready before review, In Review after ready.
 
 Pin product/evidenceRoot/packRoot/skillsRoot/risk/critical/verification/grants.
-Evidence root ~/.mono-agent-workflow/evidence/<product>/ is outside all grants;
-only the orchestrator runs collect:true, the worker collect:false.
+Evidence root ~/.mono-agent-workflow/evidence/<product>/ outside all grants;
+orchestrator runs collect:true, worker collect:false.
 
 Commit; collect:false exit 2=pending. Write {issue,attempt,request:<publishRequest>}
-to reports/<ISSUE-KEY>-round-a<N>.json, request.collectionId=preflight-collect:
-<head>:<n>; run `delivery-state.mjs wait-round --request <file>` in the foreground
-(result bound to that request; refused/failed: new n). Verify collect:false.
-Collection = review round; verification is yours, not with hostVerification. Gate line per
-review-admission. Same head: increment n/sequence.
+to reports/<ISSUE-KEY>-round-a<N>.json, collectionId=preflight-collect:<head>:<n>;
+run `delivery-state.mjs wait-round --request <file>` foreground (refused/failed: new n).
+Verify collect:false. Collection = review round; verify yourself unless hostVerification
+or ciVerification (ciVerification alone: workerVerification only on fallback refusal, new
+request). Gate line per review-admission; same head increments n/sequence.
 Ship: preflight={full collect:false request}; judgment={head,preShipReview,
 readinessCheck,documentation,documentationReason,closures,botRemarks}. Verify sealed
 head/merge-base receipt before judgment; no string substitutes.

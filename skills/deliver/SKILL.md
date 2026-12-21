@@ -33,9 +33,9 @@ Start: gate.mjs start --request <file>; implement handshake; wait mode runs wait
 Linear: worker-contract Linear Writes.
 
 1. Implement; publish the code report and post its comment. No broken/unfinished work advances.
-2. Preflight/commit; round request, wait-round, gate.mjs preflight collect:false
-   per worker-contract; gate line per review-admission. Pass: ready certificate
-   comment once, before formal review.
+2. Preflight/commit (no pre-request verify with hostVerification/ciVerification; workerVerification
+   only on CI fallback, new request); round request, wait-round, gate.mjs preflight collect:false
+   per worker-contract/review-admission; ready certificate once.
 3. Ship. First `clean`/`clean-with-successors` is final for its head: a new round
    runs only for a dangerous finding (`data`, `security`), red CI, or owner remark;
    anything else is a successor note, not another commit or round.
