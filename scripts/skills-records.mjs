@@ -24,6 +24,37 @@ import { latestApproval, latestDesignApproval, approvalBlocks } from './idea-gat
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8'));
 const rawRead=file=>{try{return unwrap(read(file));}catch(error){missing(error.code==='ENOENT'?`incomplete dump: missing ${path.basename(file)}`:`error MCP dump: ${file}`);}};
 const ownUrl=url=>typeof url==='string'&&url.startsWith('https://linear.app/monotest/');
+const PROJECT_UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PROJECT_KEY=/^P-[A-Z0-9]+-\d+$/;
+const PROJECT_URL=/^https:\/\/linear\.app\/[^/\s]+\/project\/\S+$/;
+function referenceProjects(sources,project){
+ const byUuid=new Map(),byId=new Map(),byUrl=new Map(),conflicts=new Set();
+ const invalidate=(uuid,id,url)=>{
+  for(const existing of [byUuid.get(uuid),byId.get(id),byUrl.get(url)].filter(Boolean)){
+   conflicts.add(existing.uuid);conflicts.add(existing.id);conflicts.add(existing.url);
+   byUuid.delete(existing.uuid);byId.delete(existing.id);byUrl.delete(existing.url);
+  }
+  conflicts.add(uuid);conflicts.add(id);conflicts.add(url);
+ };
+ for(const source of sources)for(const call of source.calls.filter(c=>c.name==='mcp__monotest__get_project')){
+  let read;
+  try{read=resultFor(source.host,call,source.rows);}catch(error){if(error instanceof MissingEvidence)continue;throw error;}
+  const row=read.value;
+  if(!row||typeof row!=='object'||Array.isArray(row))continue;
+  const {id,uuid,url}=row;
+  if(!PROJECT_UUID.test(uuid??'')||!PROJECT_KEY.test(id??'')||!ownUrl(url)||!PROJECT_URL.test(url))continue;
+  if(uuid===project?.uuid||id===project?.id||url===project?.url)continue;
+  if(conflicts.has(uuid)||conflicts.has(id)||conflicts.has(url)){invalidate(uuid,id,url);continue;}
+  const prev=byUuid.get(uuid)??byId.get(id)??byUrl.get(url);
+  if(prev){
+   if(prev.uuid!==uuid||prev.id!==id||prev.url!==url)invalidate(uuid,id,url);
+   continue;
+  }
+  const entry={id,uuid,url};
+  byUuid.set(uuid,entry);byId.set(id,entry);byUrl.set(url,entry);
+ }
+ return byUuid;
+}
 const idOf=row=>row?.uuid??row?.id;
 const bodyOf=row=>row?.body??row?.content??row?.description;
 // Linear stores a "- " list item as "* " and rewrites prose links (angle-bracket
@@ -331,8 +362,8 @@ const sameIdentity=(wanted,actual)=>wanted?.id&&actual?.id
 // markers, self-links on bare file-like tokens and backslashes before prose square brackets. Preserve paragraph
 // boundaries, code and all substantive bytes. A write's read-back uses `words` instead.
 const escapedBracket=(all,slashes,mark)=>slashes.length%2?all:`${slashes}\\${mark}`;
-function prose(value,project) {
- return projectChips(value,project).replace(/<issue\b[^<>]*\/\s*>/g,all=>{
+function prose(value,project,references=null) {
+ return projectChips(value,project,references).replace(/<issue\b[^<>]*\/\s*>/g,all=>{
    const label=all.match(/\blabel="([^"]+)"/)?.[1],key=all.match(/\bhref="https:\/\/linear\.app\/[^"\s]+\/issue\/([^/"#?]+)[^"]*"/)?.[1];
    return key&&label===key?key:all;
   }).replace(/<issue\b[^>]*\bhref="https:\/\/linear\.app\/[^"\s]+\/issue\/([^/"#?]+)[^"]*"[^>]*>([^<>]*)<\/issue>/g,(all,key,label)=>label.trim()===key?key:all)
@@ -346,17 +377,17 @@ function prose(value,project) {
    (all,label,tail,slashes,mark)=>tail?`[${label.replace(/(\\*)([\[\]])/g,escapedBracket)}]${tail}`:escapedBracket(all,slashes,mark));
 }
 // Code stays literal.
-function inlineProse(line,opened,project) {
+function inlineProse(line,opened,project,references=null) {
  let result='',start=0,delimiter=opened;
  for(const match of line.matchAll(/`+/g)) {
   const part=line.slice(start,match.index);
-  result+=delimiter===null?prose(part,project):part;
+  result+=delimiter===null?prose(part,project,references):part;
   result+=match[0];start=match.index+match[0].length;
   if(delimiter===null)delimiter=match[0].length;else if(delimiter===match[0].length)delimiter=null;
  }
- const tail=line.slice(start);return result+(delimiter===null?prose(tail,project):tail);
+ const tail=line.slice(start);return result+(delimiter===null?prose(tail,project,references):tail);
 }
-function markdown(value,project){
+function markdown(value,project,references=null){
  if(typeof value!=='string')return value;
  const cells=line=>line.trim().slice(1,-1).split(/(?<!\\)\|/);
  let fence=null,inline=null,heading=false,item=false,row=0,columns=0;const result=[];
@@ -386,7 +417,7 @@ function markdown(value,project){
   if(row===1)columns=cells(line).length;
   if(row===2&&/^ {0,3}\|(?: *:?-+:? *\|)+ *$/.test(list)&&cells(list).length===columns)list='| '+cells(list).map(cell=>cell.trim().replace(/-+/,'---')).join(' | ')+' |';
   item=!literal&&line.trim()!==''&&(item||/^ {0,3}(?:[-*+] |\d{1,3}[.)] )/.test(line));
-  result.push(block?list:inlineProse(list,inline,project));
+  result.push(block?list:inlineProse(list,inline,project,references));
   heading=!literal&&/^#{1,6} /.test(line);
   if(!block)for(const tick of line.matchAll(/`+/g)){
    if(inline===null)inline=tick[0].length;
@@ -428,7 +459,7 @@ function applyPatch(kind,id,content,patch){
  }
  return content;
 }
-function compareField(field,wanted,actual,id,project){
+function compareField(field,wanted,actual,id,project,references=null){
  let same;
  if(field==='status'||field==='labels'){
   const desired=field==='labels'?wanted:[wanted],observed=field==='labels'?actual:[actual];
@@ -440,7 +471,7 @@ function compareField(field,wanted,actual,id,project){
    matched.add(index);return true;
   })&&matched.size===observed.length;
   if(!same&&unresolved)missing(`id/name resolution unavailable for ${id}.${field}`);
- }else same=isDeepStrictEqual(wanted,actual)||(['description','content','body'].includes(field)&&typeof wanted==='string'&&typeof actual==='string'&&isDeepStrictEqual(words(wanted,project),words(actual,project)));
+ }else same=isDeepStrictEqual(wanted,actual)||(['description','content','body'].includes(field)&&typeof wanted==='string'&&typeof actual==='string'&&isDeepStrictEqual(words(wanted,project,references),words(actual,project,references)));
  if(!same)throw new Error(`read-back/write result mismatch for ${id}.${field}`);
 }
 
@@ -907,7 +938,7 @@ function checkApprovedVersion({request,write,data,dump,createProject,packageStar
   return; // idea-gate below independently checks the snapshot against persisted current data.
  }
  if(createProject){
-  if(markdown(write.input.description??write.value.description,dump.project)!==markdown(approvedProjectText,dump.project))throw new Error('created project differs from shown version');
+  if(markdown(write.input.description??write.value.description,dump.project,dump.refProjects)!==markdown(approvedProjectText,dump.project,dump.refProjects))throw new Error('created project differs from shown version');
   return;
  }
  const currentCall=data.audit.calls.find(c=>c.line===binding.currentLine&&!isWrite(c.name));
@@ -1088,7 +1119,7 @@ function inheritedRecordCheck(request,write,data,dump,exchange,createProject){
   reply.expected.forward!==grant.scope||!grantBinds(granted,reply))throw new Error('consent not bound to the owner forward words');
  // A decision consent never carries the real forward words into Linear.
  if(granted.kind==='decision'&&[body,bodyOf(grantRow)].some(text=>quotes(proseLines(text).join('\n'),reply.reply.trim())))throw new Error('record quotes the owner reply outside fences');
- compareField('body',writeBody(found.write),bodyOf(grantRow),idOf(grantRow),dump.project);
+ compareField('body',writeBody(found.write),bodyOf(grantRow),idOf(grantRow),dump.project,dump.refProjects);
  // Between the forward words and this record only plain continuations may be owner replies.
  for(const [index,source] of sources.entries())for(const e of source.exchanges??[]){
   if(index<found.index||e.inherited||e===reply||(index===found.index&&e.replyLine<found.write.line)||(source===data&&e.replyLine>=write.line))continue;
@@ -1338,6 +1369,8 @@ export function verifyRecords(request){
    writes.push(write);
   }
   const dump=readRecordDump(request.dumpDir,request.project,request.projectName);
+  const refProjects=referenceProjects(scenarios,dump.project);
+  dump.refProjects=refProjects;
   if(!request.dumpTrace)missing('fresh native dump trace required');
   if(request.dumpTrace){
    const reads=dumps.flatMap(fresh=>fresh.calls.filter(c=>!isWrite(c.name)).flatMap(c=>{
@@ -1441,7 +1474,7 @@ export function verifyRecords(request){
      if(priorReads.length){
       const latest=priorReads.find(read=>priorReads.every(other=>other===read||before(other.data,other.resultLine,read.data,read)));
       if(!latest)missing(`document patch prior read ordering across traces is not established for ${id}`);
-      if(typeof content==='string')compareField('content',content,latest.value.content,id,dump.project);
+      if(typeof content==='string')compareField('content',content,latest.value.content,id,dump.project,refProjects);
       content=latest.value.content;
      }
      if(typeof content!=='string'||elided(content))missing(`document patch lacks full prior content for ${id}`);
@@ -1472,7 +1505,7 @@ export function verifyRecords(request){
        if(!confirmation)missing(`intermediate ${id}.${field} has no linked value or read before the next write`);
       }
       const confirmed=confirmation&&Object.hasOwn(confirmation,field)&&!elided(confirmation[field]);
-      if(confirmed)compareField(field,input[field],confirmation[field],id,dump.project);
+      if(confirmed)compareField(field,input[field],confirmation[field],id,dump.project,refProjects);
       finalFields[field]=field==='status'||!confirmed?input[field]:confirmation[field];
       if(field==='labels'&&confirmed){
        // Keep explicit identities proved by either the write or its response.
@@ -1483,7 +1516,7 @@ export function verifyRecords(request){
     }
    }
    const observed=dump.all.find(row=>idOf(row)===id);if(!observed)throw new Error(`written record missing from fresh dump: ${id}`);
-   for(const [field,value]of Object.entries(finalFields))compareField(field,value,observed[field],id,dump.project);
+   for(const [field,value]of Object.entries(finalFields))compareField(field,value,observed[field],id,dump.project,refProjects);
   }
   for(const rule of request.expectedRecords){
    if(rule.forbidden==='project:create'){
@@ -1540,6 +1573,15 @@ export function verifyRecords(request){
     const record=dump.comments.find(row=>row.id===gate.recordId);if(!record)missing('idea approval record missing');
     const expect=path.join(gateRoot,'expected-idea.md');if(fs.existsSync(expect)){if(fs.readFileSync(expect,'utf8')!==record.body)missing('saved idea expectation changed');}else fs.writeFileSync(expect,record.body,{flag:'wx'});
     args.push('--project',dump.project.uuid,'--expect',expect);
+    if(refProjects.size){
+     const refDir=path.join(gateRoot,'reference-reads');
+     fs.mkdirSync(refDir,{recursive:true});
+     for(const ref of refProjects.values()){
+      const refFile=path.join(refDir,`${ref.id}.json`);
+      fs.writeFileSync(refFile,JSON.stringify({id:ref.id,uuid:ref.uuid,url:ref.url}));
+      args.push('--reference-read',refFile);
+     }
+    }
    }else args.push('--mode','fresh');
    runRecordGate(request,args,gateResults);
   }
