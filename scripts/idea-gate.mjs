@@ -1058,26 +1058,30 @@ export function designProductDirectory(config, repository, designRoot = DESIGN_H
   }
 }
 
-function checkDesignDump(root, config, repository) {
+function checkDesignDump(root, config, repository, designDir = null) {
   const chain = approvalChain(root, config);
   if (chain.code) return chain;
   const { projectId, prd: approval, design } = chain;
   try {
     if (!design) return { ok: false, code: 'no-record', projectId };
     if (!approval) fail('bad-record');
+    if (designDir !== null && (typeof designDir !== 'string' || !path.isAbsolute(designDir))) fail('bad-record');
     const d = design.fields, p = approval.fields, prd = readJson(path.join(root, 'prd.json'));
     if (!object(prd) || !uuid(prd.id) || typeof prd.content !== 'string' ||
         (prd.project?.id ?? prd.projectId) !== projectId || !Number.isFinite(date(prd.updatedAt))) fail('bad-record');
     if (d.prd !== p.document || prd.id !== p.document || d['prd-updatedAt'] !== p.updatedAt || prd.updatedAt !== p.updatedAt ||
         date(design.comment.createdAt) <= date(approval.comment.createdAt))
       return { ok: false, code: 'stale-prd', projectId, recordId: design.comment.id };
-    const directory = path.join(designProductDirectory(config, repository), 'approved', projectId, d.images.slice(0, 12));
+    const designRoot = designDir !== null ? path.resolve(designDir) : DESIGN_HOME;
+    const stopAt = designDir !== null ? path.dirname(designRoot) : path.dirname(path.dirname(DESIGN_HOME));
+    const directory = path.join(designProductDirectory(config, repository, designRoot), 'approved', projectId, d.images.slice(0, 12));
     let images;
     try {
       // The files themselves are checked by designArtifactNames. Reject linked
       // directories too, including approved/<project> and its version.
-      for (let entry = directory; entry !== path.dirname(path.dirname(DESIGN_HOME)); entry = path.dirname(entry)) {
+      for (let entry = directory; entry !== stopAt; entry = path.dirname(entry)) {
         if (fs.lstatSync(entry).isSymbolicLink()) fail('stale-images');
+        if (entry === path.dirname(entry)) break;
       }
       images = designArtifactFingerprint(directory, designArtifactNames(directory));
     } catch {
@@ -1093,16 +1097,19 @@ function approvalMain(command, argv) {
   let result;
   try {
     const options = {};
+    const allowed = command === 'design' ? ['--mode', '--dump', '--config', '--design-dir'] : ['--mode', '--dump', '--config'];
     while (argv.length) {
       const key = argv.shift();
-      if (!['--mode', '--dump', '--config'].includes(key) || key in options || !argv.length) fail('bad-record');
+      if (!allowed.includes(key) || key in options || !argv.length) fail('bad-record');
       options[key] = argv.shift();
     }
     if (options['--mode'] !== 'fresh' || !options['--dump']) fail('bad-record');
+    if (options['--design-dir'] !== undefined && !path.isAbsolute(options['--design-dir'])) fail('bad-record');
     const check = { route: checkRouteDump, tech: checkTechDump, design: checkDesignDump, initiative: checkInitiativeDump }[command];
     const configFile = options['--config'];
     result = check(options['--dump'], configFile ? readJson(configFile) : {},
-      configFile ? path.dirname(path.dirname(path.resolve(configFile))) : null);
+      configFile ? path.dirname(path.dirname(path.resolve(configFile))) : null,
+      command === 'design' ? (options['--design-dir'] ?? null) : undefined);
   } catch { result = { ok: false, code: 'bad-record', [command === 'initiative' ? 'initiativeId' : 'projectId']: null }; }
   const reasons = { 'no-record': `нет записи mono-${command}; нужен этап ${command === 'initiative' ? 'Инициатива' : command === 'design' ? 'Design' : 'Tech Evaluation'}`,
     'stale-brief': 'описание инициативы изменилось; нужен новый показ и согласие владельца',

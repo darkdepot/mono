@@ -4,17 +4,6 @@ import { execFileSync } from 'node:child_process';
 
 export const legacyImages = '0e66fc587d5356f31cdfea5131276c0d91a3fb207004689e65920d7c964e5b73';
 
-export function isolatedDesignGate(scratch, home) {
-  const directory = path.join(scratch, 'scripts');
-  fs.mkdirSync(directory, { recursive: true });
-  const script = path.join(directory, 'idea-gate.mjs');
-  fs.writeFileSync(script, fs.readFileSync(new URL('../idea-gate.mjs', import.meta.url), 'utf8')
-    .replace("const DESIGN_HOME = path.join(os.homedir(), '.mono-agent-workflow', 'design');", `const DESIGN_HOME = ${JSON.stringify(home)};`));
-  for (const name of ['runtime.mjs', 'settings.mjs', 'settings-defaults.json', 'deploy-config.mjs', 'qa-recipe.mjs', 'design-artifacts.mjs', 'linear-readback.mjs', 'linear-estimates.mjs', 'change-size.mjs'])
-    fs.copyFileSync(new URL(`../${name}`, import.meta.url), path.join(directory, name));
-  return script;
-}
-
 export function compositionFixture(approved, dump, {
   pngs = ['01-settings-default.png', '02-settings-empty.png'],
   compositions = pngs,
