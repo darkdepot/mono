@@ -9,6 +9,7 @@ import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck, lateFixReceipt } from './gate.mjs';
+import { applyGreptileObservations } from './greptile-ship.mjs';
 import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { urgentRemark } from './pr-publications.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
@@ -195,6 +196,7 @@ function mergeRemarkRefusal(prData, request, binding, entry, bots) {
   const journal = replyJournal(context, grants);
   const fixes = journal.some(row => row.reply.kind === 'fixed') && pins ? lateFixReceipt(pins, entry.pins, request.head) : null;
   const hasWrite = writeAccess(request.repo);
+  if (pins && entry.pins) applyGreptileObservations(pins, entry.pins, request.repo, binding.pr, prData.snapshot);
   const { remarks, danger } = lateRemarks(prData, { publications, journal, hasWrite,
     fixed: remark => verifiesLateFix(fixes, remark, request.head) });
   const { snapshot, reviewComments = [] } = prData;

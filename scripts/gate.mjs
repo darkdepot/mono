@@ -22,8 +22,8 @@ export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
 import { ghJson, githubRepo, readPrIssueComments, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
 import { greenShipHistory, lateRemarks, verifiesGreptileFix, commentId, isShipReply, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
-import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, urgentGreptileReply, threadEvidence, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
-  waitingForGreptile, readAcceptedCalls, readGreptileDecision, greptileCallReason, requestGreptileCall, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
+import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, urgentBotReplies, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
+  waitingForGreptile, bindGreptileComments, readAcceptedCalls, readGreptileDecision, greptileCallReason, requestGreptileCall, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
 import { measureChangeSize, sizeReasons, formatSizeLine, formatSizeWarningReasons, SIZE_THRESHOLDS } from './change-size.mjs';
 // MONO-548: the built-in review bots come from the pack's defaults file: required for Ship and recognized.
 const BOTS = packDefaults().reviewBots;
@@ -1010,7 +1010,7 @@ export function releasePass(evidenceRoot, binding, head, base, pins = null) {
     judgeHeadVerification(receipt, { head, base, pins, binding, requireFullHost: true }).ok);
 }
 
-export function lateFixReceipt(pins, entries, head) {
+export function lateFixReceipt(pins, entries, head, { historical = false } = {}) {
   let resolvedPins = pins;
   if (entries?.file && entries?.digest && fs.existsSync(entries.file)) {
     try { resolvedPins = effectivePins({ pins: entries }); }
@@ -1018,14 +1018,17 @@ export function lateFixReceipt(pins, entries, head) {
   }
   if (!path.isAbsolute(resolvedPins?.evidenceRoot ?? "")) return null;
   const evidenceRoot = validateEvidenceGrants(resolvedPins.evidenceRoot, resolvedPins.workerWritableRoots ?? []);
-  const receipt = receiptHistory(evidenceRoot, entries.file).filter(candidate =>
+  const receipts = receiptHistory(evidenceRoot, entries.file).filter(candidate =>
     candidate.producer === REVIEW_PRODUCER && candidate.head === head && canonical(candidate.pins) === canonical(entries))
-    .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1);
-  if (!receipt || fs.existsSync(hostRunMarker(evidenceRoot, receipt.collectionId))) return null;
-  try {
-    validatePreflight(receipt, head, receipt.base, { pins: resolvedPins, binding: entries });
-    return receipt;
-  } catch { return null; }
+    .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
+  // Admission of the current head (Deploy, fixed publication, current remarks) always uses only its latest collection.
+  return (historical ? receipts : receipts.slice(-1)).findLast(receipt => {
+    if (fs.existsSync(hostRunMarker(evidenceRoot, receipt.collectionId))) return false;
+    try {
+      validatePreflight(receipt, head, receipt.base, { pins: resolvedPins, binding: entries });
+      return true;
+    } catch { return false; }
+  }) ?? null;
 }
 
 function preflightEvidenceRoot(request) {
@@ -1807,7 +1810,7 @@ export function advanceBotWait(previous, snapshot, policy, now) {
   const replied = names.every(name => checks.some(check => (check.name ?? check.context) === name &&
     heads.has(check.head) && greenCheck(check) && inWindow(Date.parse(check.completedAt ?? check.createdAt) || now)) ||
     snapshot.botComments?.some(item => (item.user ? isReviewBot(item.user, [name], checks) : names.length === 1 && item.reviewBot !== false) &&
-      (heads.has(item.head) || (!item.head && Date.parse(item.createdAt) >= replySince)) &&
+      (heads.has(item.head) || item.observedHeads?.some(sha => heads.has(sha)) || (!item.head && Date.parse(item.createdAt) >= replySince)) &&
       inWindow(Date.parse(item.createdAt ?? item.updatedAt))) ||
     snapshot.reviews?.some(item => isReviewBot(item.user, [name], checks) &&
       ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED'].includes(item.state) && heads.has(item.commit_id) &&
@@ -1878,12 +1881,11 @@ export function evaluateShip(snapshot, judgment, policy = {}, verifiedBotFix = n
   }
   for (const [reviewer, decision] of decisions) requireThat(decision !== "CHANGES_REQUESTED", `outstanding changes requested by ${reviewer}`);
   requireThat(Array.isArray(s.threads) && Array.isArray(judgment.closures), "review thread/reply evidence missing");
+  const byNode = new Map(s.inlineComments?.map(comment => [comment.node_id, comment]));
   for (const thread of s.threads) {
     requireThat(thread.isResolved === true, `unresolved thread ${thread.id}`);
-    const urgent = verifiedBotFix && urgentGreptileReply(thread.comments);
-    if (urgent) {
-      const body = threadEvidence(thread.comments).map(comment => comment.body).join('\n\n');
-      requireThat(verifiedBotFix(thread.id, body, urgent.publishedAt), `urgent Greptile thread ${thread.id} needs a reviewed fix`);
+    if (verifiedBotFix) for (const { id, comment, head: origin, at } of urgentBotReplies(thread, byNode)) {
+      requireThat(verifiedBotFix(id, comment.body, at, origin), `urgent Greptile thread ${thread.id} needs a reviewed fix`);
     }
     const closure = judgment.closures.find(item => item.threadId === thread.id);
     const reply = thread.comments?.find(comment => comment.id === closure?.replyId);
@@ -1896,7 +1898,7 @@ export function evaluateShip(snapshot, judgment, policy = {}, verifiedBotFix = n
     requireThat(disposition && ["fixed", "rejected", "deferred", "informational"].includes(disposition.outcome) && disposition.evidence?.trim(), `unaddressed bot remark ${comment.id}`);
     requireThat(disposition.commentDigest === botRemarkDigest(comment), `bot remark ${comment.id} changed since disposition`);
     if (verifiedBotFix && greptileAuthor(comment.user) && urgentRemark(comment.body))
-      requireThat(disposition.outcome === 'fixed' && verifiedBotFix(comment.id, comment.body, comment.updatedAt ?? comment.createdAt),
+      requireThat(disposition.outcome === 'fixed' && verifiedBotFix(comment.id, comment.body, comment.updatedAt ?? comment.createdAt, comment.head, comment.observedHeads),
         `urgent Greptile remark ${comment.id} needs a reviewed fix`);
   }
   requireThat(s.mergeable !== "CONFLICTING" && !["DIRTY", "BEHIND", "DRAFT", "HAS_HOOKS"].includes(s.mergeStateStatus), "merge state is not clean");
@@ -1918,7 +1920,7 @@ export function lateShipSnapshot(snapshot, data, { publications, receipt, hasWri
   const replyIds = new Set(replies.map(reply => reply.commentId));
   const closed = new Set(remarks.filter(remark => remark.closed).map(remark => remark.id));
   const keep = comment => !late.has(commentId(comment)) && !replyIds.has(commentId(comment));
-  const threads = snapshot.threads.map(thread => ({ ...thread, comments: thread.comments.filter(keep) }))
+  const threads = snapshot.threads.map(thread => ({ ...thread, rootCommentId: thread.rootCommentId ?? thread.comments?.[0]?.id, comments: thread.comments.filter(keep) }))
     .filter(thread => thread.comments.some(comment => !isShipReply(comment, snapshot.viewer)));
   return { ...snapshot, threads, reviews: snapshot.reviews.filter(review => review.state === "PENDING" || !closed.has(commentId(review))), botComments: snapshot.botComments.filter(keep),
     lateOwners: remarks.filter(remark => remark.source === 'owner' && !remark.closed).map(remark => remark.id),
@@ -2017,6 +2019,10 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
       const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed, accepted, botChecks: policy.botChecks });
       requireThat(request.preflight?.collect === false, "ship requires preflight collect:false request");
       const proof = await verifyPreflight(request.preflight, snapshot);
+      const launch = request.preflight.pins?.file;
+      const attemptPins = launch ? effectivePins({ pins: request.preflight.pins }) : null;
+      if (managed && !bindGreptileComments({ ...attemptPins, pins: request.preflight.pins }, request.repo, request.number, snapshot))
+        throw new ShipPending('waiting for the collector to confirm Greptile comments on this PR head');
       const judgment = readJson(request.judgmentFile);
       const now = Date.now();
       const publications = snapshot.greptile ?? { decisions: [], calls: [], unmarked: 0 };
@@ -2054,7 +2060,6 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
       atomicJson(botFile, bot);
       const greptileWait = decisionMode ? greptileCallWait(publications, snapshot, now) : { deadline: null, outcome: 'нет' };
       const outcome = combinedBotOutcome(bot.outcome, greptileWait.outcome);
-      const launch = request.preflight.pins?.file;
       const shipPublications = launch ? greenShipHistory({ root: request.preflight.root, issue: path.basename(path.dirname(launch)).replace(/-a[1-9]\d*$/, ''),
         attempt: request.attempt, worktree: request.preflight.worktree, repo: request.repo, pr: request.number,
         grants: request.preflight.workerWritableRoots }) : [];
@@ -2067,14 +2072,14 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
         ...(liveRun ? { liveRun } : {}) }, now),
         scope, preflightReceipt: proof.receipt, rules: snapshot.rules, bot, greptileWait, evidenceWarnAt: warnedAt + interval };
       atomicJson(request.stateFile, state); previous = state;
-      const attemptPins = launch ? effectivePins({ pins: request.preflight.pins }) : null;
-      const verifiedBotFix = launch && decisionMode ? (id, body, at) => {
+      const ancestor = (from, to) => { try { return git(worktree, 'merge-base', from, to) === from; } catch { return false; } };
+      const verifiedBotFix = launch && decisionMode ? (id, body, at, origin, observedHeads) => {
         const receipt = checked ?? readJson(proof.receipt.path).receipt;
         return digest(receipt) === proof.receipt.digest && verifiesGreptileFix(receipt,
-          { id, source: 'bot', comment: { body }, at: Date.parse(at) }, head, fixed => {
-            if (!/^[a-f0-9]{40}$/.test(fixed) || git(worktree, 'merge-base', fixed, head) !== fixed) return null;
-            return lateFixReceipt(attemptPins, request.preflight.pins, fixed);
-          });
+          { id, source: 'bot', comment: { body }, at: Date.parse(at), head: origin, observedHeads }, head, fixed => {
+            if (!/^[a-f0-9]{40}$/.test(fixed) || !ancestor(fixed, head)) return null;
+            return lateFixReceipt(attemptPins, request.preflight.pins, fixed, { historical: true });
+          }, (from, to) => ancestor(from, to) || (!ancestor(from, head) && !ancestor(to, from)));
       } : null;
       evaluateShip(shipSnapshot, judgment, { ...policy, botOutcome: outcome }, verifiedBotFix);
       // A green bot check from before this attempt is not a reply: keep waiting until the window settles it.

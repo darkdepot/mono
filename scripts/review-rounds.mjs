@@ -89,7 +89,7 @@ const CONTROL_FILES = ["task-changes.json", "task-changes-editorial.json", "revi
 const HEAD_RECEIPT_FILE = /^[a-f0-9]{40}\.json$/i;
 const isForeignHead = record => record?.foreignHead === true || record?.foreignHistoryHashes !== undefined;
 // The filename reserves this host-owned record even if a run supplies invalid JSON or another binding.
-const GREPTILE_EVIDENCE_FILE = /^(?:[a-f0-9]{40}\.greptile-|greptile-calls-)[a-f0-9]{64}\.json$/;
+const GREPTILE_EVIDENCE_FILE = /^(?:[a-f0-9]{40}\.greptile-|greptile-(?:calls|observations)-)[a-f0-9]{64}\.json$/;
 const accessDenied = error => error.code === "EACCES" || error.code === "EPERM";
 // The caller supplies only readable history from this head file's evidence root.
 // Snapshot ownership is deliberately ignored: covered history is protected regardless of its pins.

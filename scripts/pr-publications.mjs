@@ -53,7 +53,7 @@ export function readPrPublications(repo, number, { includeReviews = false } = {}
 // as review retries. The protected intent makes a lost POST response recoverable.
 export async function publishLateReply(binding, input, { json = ghJson, post = gh, load } = {}) {
   const { hostRunsInProgress } = await import('./review-rounds.mjs');
-  const { REPLY_LABELS, clipRemark, commentId, lateRemarks, replyBody, replyJournalFile, replyJournal, verifiesLateFix } = await import('./late-pr-remarks.mjs');
+  const { REPLY_LABELS, remarkBody, commentId, lateRemarks, replyBody, replyJournalFile, replyJournal, verifiesLateFix } = await import('./late-pr-remarks.mjs');
   requireThat(path.isAbsolute(binding.root) && /^[A-Z][A-Z0-9]*-[1-9]\d*$/.test(binding.issue) &&
     /^[\w.-]+\/[\w.-]+$/.test(binding.repo) && [binding.attempt, binding.pr].every(n => Number.isSafeInteger(n) && n > 0), 'root, issue, attempt, repo and PR required');
   requireThat(/^[A-Za-z0-9_.:/-]{1,200}$/.test(input.id ?? '') && Object.hasOwn(REPLY_LABELS, input.kind) &&
@@ -111,7 +111,7 @@ export async function publishLateReply(binding, input, { json = ghJson, post = g
       if (!pending) {
         const target = remark.comment;
         pending = { reply, onHead: remark.head, reason, token: randomUUID(), authorId: viewer.id, sendState: 'not-started',
-          ...(input.kind === 'dangerous' ? { remark: { source: remark.source, at: remark.at, body: clipRemark(target.body, 4000),
+          ...(input.kind === 'dangerous' ? { remark: { source: remark.source, at: remark.at, body: remarkBody(target.body, remark.source, true),
             file: target.path, line: target.line ?? target.original_line } } : {}) };
         atomicJson(file, { ...state, pending });
       }
@@ -161,6 +161,7 @@ async function main() {
       requireThat(command === 'reply', usage);
       const { confirmedShip, effectivePins, retireState } = await import('./orchestrator/command-state.mjs');
       const { readShipSnapshot, lateFixReceipt } = await import('./gate.mjs');
+      const { applyGreptileObservations } = await import('./greptile-ship.mjs');
       const { validateShipCertificate } = await import('./ship-certificate.mjs');
       const { greenShipHistory, writeAccess } = await import('./late-pr-remarks.mjs');
       const binding = { root: args.root, issue: args.issue, attempt: Number(args.attempt), repo: args.repo, pr: Number(args.pr) };
@@ -184,6 +185,7 @@ async function main() {
             'reply requires a confirmed green Ship publication for this PR and attempt');
         }
         const snapshot = readShipSnapshot(binding.repo, binding.pr, Infinity, null);
+        applyGreptileObservations(pins, entry.pins, binding.repo, binding.pr, snapshot);
         const data = { snapshot, ...readPrPublications(binding.repo, binding.pr, { includeReviews: true }) };
         requireThat(data.pr.state === 'open' && data.pr.head?.sha === snapshot.head, 'PR moved; repeat pr-publications.mjs reply after checking the new head');
         return { data, grants, publications: greenShipHistory(shipBinding), hasWrite: writeAccess(binding.repo),

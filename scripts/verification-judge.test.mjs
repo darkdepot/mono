@@ -635,9 +635,9 @@ test("MONO-884 regression(2): lateFixReceipt resolves immutable attempt pins so 
   // verifiesGreptileFix on h2 confirms the P1 fix from h1's CI-verified receipt.
   const verified = verifiesGreptileFix(
     r2,
-    { id: remark.id, source: "bot", comment: { body: remark.body }, at: Date.parse("2026-12-20T23:59:00.000Z") },
+    { id: remark.id, source: "bot", head: remark.head, comment: { body: remark.body }, at: Date.parse("2026-12-20T23:59:00.000Z") },
     h2,
-    fixed => lateFixReceipt(preflightRequestWithoutCiPin, env.binding, fixed),
+    fixed => lateFixReceipt(preflightRequestWithoutCiPin, env.binding, fixed, { historical: true }),
   );
   assert.equal(verified, true);
 });
