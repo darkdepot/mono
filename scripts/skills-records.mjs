@@ -123,7 +123,7 @@ const bodyOf=row=>row?.body??row?.content??row?.description;
 // Linear stores a "- " list item as "* " and rewrites prose links (angle-bracket
 // destinations, bare <URL> autolinks, percent-encoded non-ASCII targets, and
 // self-links like [URL](URL) or bare-token [file:7](<http://file:7>)). Fenced
-// blocks, 4-space/tab indented code lines, inline code spans, images and escaped
+// blocks, 4-column (space/tab) indented code lines, inline code spans, images and escaped
 // delimiters stay literal.
 const listMarkers=(value,atLineStart=true)=>value.replace(/(^|\n)( {0,3})[-*+] /g,(all,lead,indent)=>lead||atLineStart?`${lead}${indent}* `:all);
 const decodeNonAsciiUri=dest=>dest.replace(/(?:%[89A-Fa-f][0-9A-Fa-f])+/g,raw=>{try{const decoded=decodeURI(raw);return /\s/.test(decoded)?raw:decoded;}catch{return raw;}});
@@ -170,18 +170,35 @@ function inlinePatchSpans(segment,collapseAutolinks){
  }
  return spans;
 }
+function indentColumns(line){
+ let columns=0;
+ for(let i=0;i<line.length;i++){
+  if(line[i]===' ')columns+=1;
+  else if(line[i]==='\t')columns+=4-(columns%4);
+  else break;
+ }
+ return columns;
+}
 function patchSpans(value,collapseAutolinks=true){
  const lines=value.split('\n'),spans=[];
- let fence=null,paragraph=[];
+ let fence=null,paragraph=[],indented=[];
  const pushLine=(line,kind,sep)=>{
   if(sep)spans.push({kind:'prose',raw:'\n',norm:'\n'});
   spans.push({kind,raw:line,norm:line});
  };
- const flush=(sepBefore)=>{
+ const flushParagraph=(sepBefore)=>{
   if(!paragraph.length)return false;
   if(sepBefore)spans.push({kind:'prose',raw:'\n',norm:'\n'});
   spans.push(...inlinePatchSpans(paragraph.join('\n'),collapseAutolinks));
   paragraph=[];
+  return true;
+ };
+ const flushIndented=(sepBefore)=>{
+  if(!indented.length)return false;
+  if(sepBefore)spans.push({kind:'prose',raw:'\n',norm:'\n'});
+  const raw=indented.join('\n');
+  spans.push({kind:'code',raw,norm:raw});
+  indented=[];
   return true;
  };
  let emitted=false;
@@ -193,20 +210,23 @@ function patchSpans(value,collapseAutolinks=true){
    continue;
   }
   if(marker&&!(marker[1][0]==='`'&&marker[2].includes('`'))){
-   if(flush(emitted))emitted=true;
+   if(flushParagraph(emitted))emitted=true;
+   if(flushIndented(emitted))emitted=true;
    fence=marker[1];pushLine(line,'code',emitted);emitted=true;continue;
   }
-  if(/^(?: {4}|\t)/.test(line)){
-   if(flush(emitted))emitted=true;
-   pushLine(line,'code',emitted);emitted=true;continue;
+  if(indentColumns(line)>=4){
+   if(flushParagraph(emitted))emitted=true;
+   indented.push(line);continue;
   }
+  if(flushIndented(emitted))emitted=true;
   if(line.trim()===''){
-   if(flush(emitted))emitted=true;
+   if(flushParagraph(emitted))emitted=true;
    pushLine(line,'prose',emitted);emitted=true;continue;
   }
   paragraph.push(line);
  }
- flush(emitted);
+ if(flushParagraph(emitted))emitted=true;
+ flushIndented(emitted);
  return spans;
 }
 const patchText=(value,collapseAutolinks=true)=>patchSpans(value,collapseAutolinks).map(s=>s.norm).join('');
@@ -217,11 +237,12 @@ const patchText=(value,collapseAutolinks=true)=>patchSpans(value,collapseAutolin
 // edits, but cannot shift an edit onto another line or leave stale links behind.
 const patchEdit=p=>{
  if((p?.op===undefined||p.op==='replace')&&typeof p?.old_string==='string'&&p.old_string.length&&typeof p.new_string==='string'){
+  const oldSpans1=patchSpans(p.old_string,false),oldSpans2=patchSpans(p.old_string,true);
   return {
    rawOld:p.old_string,rawNew:p.new_string,
-   old1:patchText(p.old_string,false),new1:patchText(p.new_string,false),
-   old2:patchText(p.old_string,true),new2:patchText(p.new_string,true),
-   hasCode:patchSpans(p.old_string,false).some(s=>s.kind==='code'),
+   old1:oldSpans1.map(s=>s.norm).join(''),new1:patchText(p.new_string,false),
+   old2:oldSpans2.map(s=>s.norm).join(''),new2:patchText(p.new_string,true),
+   oldSpans1,oldSpans2,
    all:p.replace_all===true,
   };
  }
@@ -259,6 +280,24 @@ function overlapsCode(spans,start,end){
  }
  return false;
 }
+function overlapsNormalizedSpan(spans,start,end){
+ let pos=0;
+ for(const span of spans){
+  const next=pos+span.norm.length;
+  if(span.raw!==span.norm&&pos<end&&next>start)return true;
+  pos=next;
+ }
+ return false;
+}
+function normalizedDiffOverlapsCode(docSpans,oldSpans,at){
+ let pos=at;
+ for(const span of oldSpans){
+  const next=pos+span.norm.length;
+  if(span.raw!==span.norm&&overlapsCode(docSpans,pos,next))return true;
+  pos=next;
+ }
+ return false;
+}
 function replaceNormRanges(spans,ranges,replacement){
  let out='',pos=0,ri=0;
  for(const span of spans){
@@ -277,36 +316,29 @@ function replaceNormRanges(spans,ranges,replacement){
  }
  return out;
 }
-function applyNormalizedEdit(rawDoc,edit,oldKey,newKey,collapse){
- const normOld=edit[oldKey],normNew=edit[newKey];
+function applyNormalizedEdit(rawDoc,edit,oldKey,collapse){
+ const normOld=edit[oldKey],oldSpans=collapse?edit.oldSpans2:edit.oldSpans1;
  if(edit.all){
-  const spans=patchSpans(rawDoc,collapse);
-  if(!edit.hasCode){
-   let changed=false;
-   const out=[];
-   let proseRun=[];
-   const flushProse=()=>{
-    if(!proseRun.length)return;
-    const norm=proseRun.map(s=>s.norm).join('');
-    const ranges=[];let at=0;
-    while((at=norm.indexOf(normOld,at))>=0){ranges.push({start:at,end:at+normOld.length});at+=normOld.length;}
-    if(ranges.length){changed=true;out.push(replaceNormRanges(proseRun,ranges,normNew));}
-    else out.push(proseRun.map(s=>s.raw).join(''));
-    proseRun=[];
-   };
-   for(const span of spans){
-    if(span.kind==='prose'){proseRun.push(span);continue;}
-    flushProse();
-    if(span.raw.includes(edit.rawOld)){changed=true;out.push(span.raw.split(edit.rawOld).join(edit.rawNew));}
-    else out.push(span.raw);
-   }
-   flushProse();
-   return changed?out.join(''):null;
-  }
-  const normDoc=spans.map(s=>s.norm).join('');
+  const spans=patchSpans(rawDoc,collapse),normDoc=spans.map(s=>s.norm).join('');
   const ranges=[];let at=0;
-  while((at=normDoc.indexOf(normOld,at))>=0){ranges.push({start:at,end:at+normOld.length});at+=normOld.length;}
-  return ranges.length?replaceNormRanges(spans,ranges,normNew):null;
+  while(at<normDoc.length){
+   const nextRaw=edit.rawOld!==normOld?normDoc.indexOf(edit.rawOld,at):-1;
+   const nextNorm=normDoc.indexOf(normOld,at);
+   if(nextRaw<0&&nextNorm<0)break;
+   const pos=nextRaw>=0&&(nextNorm<0||nextRaw<=nextNorm)?nextRaw:nextNorm;
+   if(pos===nextRaw&&!overlapsNormalizedSpan(spans,pos,pos+edit.rawOld.length)){
+    ranges.push({start:pos,end:pos+edit.rawOld.length});
+    at=pos+edit.rawOld.length;
+    continue;
+   }
+   if(pos===nextNorm&&!normalizedDiffOverlapsCode(spans,oldSpans,pos)){
+    ranges.push({start:pos,end:pos+normOld.length});
+    at=pos+normOld.length;
+    continue;
+   }
+   at=pos+1;
+  }
+  return ranges.length?replaceNormRanges(spans,ranges,edit.rawNew):null;
  }
  const rawStart=rawDoc.indexOf(edit.rawOld);
  if(rawStart>=0){
@@ -316,11 +348,11 @@ function applyNormalizedEdit(rawDoc,edit,oldKey,newKey,collapse){
  const spans=patchSpans(rawDoc,collapse),normDoc=spans.map(s=>s.norm).join('');
  const matches=[];let at=0;
  while((at=normDoc.indexOf(normOld,at))>=0){
-  if(edit.hasCode||!overlapsCode(spans,at,at+normOld.length))matches.push({start:at,end:at+normOld.length});
+  if(!normalizedDiffOverlapsCode(spans,oldSpans,at))matches.push({start:at,end:at+normOld.length});
   at+=1;
  }
  if(matches.length!==1)return null;
- return replaceNormRanges(spans,matches,normNew);
+ return replaceNormRanges(spans,matches,edit.rawNew);
 }
 function priorDocument(data,docId,beforeLine){
  const events=[];
@@ -354,12 +386,12 @@ function matchRecovery(priorContent,afterRetry,wanted,retried,collapse){
  for(const intended of wanted)if(!madeByLevel(intended,retried,oldKey,newKey,collapse,used))return false;
  let doc=priorContent;
  for(const edit of wanted){
-  doc=applyNormalizedEdit(doc,edit,oldKey,newKey,collapse);
+  doc=applyNormalizedEdit(doc,edit,oldKey,collapse);
   if(doc===null)return false;
  }
  for(const edit of retried){
   if(used.has(edit))continue;
-  doc=applyNormalizedEdit(doc,edit,oldKey,newKey,collapse);
+  doc=applyNormalizedEdit(doc,edit,oldKey,collapse);
   if(doc===null)return false;
  }
  const expected=patchText(afterRetry,collapse);

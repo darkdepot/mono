@@ -2898,6 +2898,168 @@ for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-e
  if(cases.ok)assert.equal(r.status,'passed',JSON.stringify(r));
  else{assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);}
 });
+// MONO-1021: indented code edge cases in unsaved-write patch recovery (CommonMark tab stops,
+// normalized differences overlapping code spans, and adjacent indented code lines as one span).
+for(const mode of [
+ 'space-tab-1-angle-mismatch-old',
+ 'space-tab-2-angle-mismatch-old',
+ 'space-tab-3-angle-mismatch-old',
+ 'space-tab-1-prior-angle',
+ 'space-tab-2-prior-angle',
+ 'space-tab-3-prior-angle',
+ 'three-spaces-no-tab-prose',
+ 'mid-indented-code-old-angle',
+ 'mid-indented-code-old-angle-replace-all',
+ 'prose-before-indented-code-angle-mismatch',
+ 'prose-link-before-literal-indented-code',
+ 'mid-indented-code-new-angle-replace-all',
+ 'indented-code-multiline-replace-all',
+ 'indented-code-multiline-replace-all-trailing-prose',
+ 'indented-code-literal-angle-multiline-replace-all',
+ 'mixed-prose-and-indented-code-replace-all-valid',
+ 'mixed-prose-and-indented-code-replace-all-overreplaces-code',
+])test(`MONO-1021 indented code unsaved-write recovery boundaries (${mode})`,t=>{
+ const f=textFixture(t,'claude','defer');
+ const a='https://example.test/a',b='https://example.test/b',c='https://example.test/c';
+ const cases={
+  'space-tab-1-angle-mismatch-old':{
+   prior:`* пункт\n\n \t${a}`,
+   bad:[{op:'replace',old_string:'- пункт',new_string:'- пункт 2'},{op:'replace',old_string:`<${a}>`,new_string:b}],
+   retry:[{op:'replace',old_string:'* пункт',new_string:'* пункт 2'},{op:'replace',old_string:a,new_string:b}],
+   final:`* пункт 2\n\n \t${b}`,
+   ok:false,
+  },
+  'space-tab-2-angle-mismatch-old':{
+   prior:`* пункт\n\n  \t${a}`,
+   bad:[{op:'replace',old_string:'- пункт',new_string:'- пункт 2'},{op:'replace',old_string:`<${a}>`,new_string:b}],
+   retry:[{op:'replace',old_string:'* пункт',new_string:'* пункт 2'},{op:'replace',old_string:a,new_string:b}],
+   final:`* пункт 2\n\n  \t${b}`,
+   ok:false,
+  },
+  'space-tab-3-angle-mismatch-old':{
+   prior:`* пункт\n\n   \t${a}`,
+   bad:[{op:'replace',old_string:'- пункт',new_string:'- пункт 2'},{op:'replace',old_string:`<${a}>`,new_string:b}],
+   retry:[{op:'replace',old_string:'* пункт',new_string:'* пункт 2'},{op:'replace',old_string:a,new_string:b}],
+   final:`* пункт 2\n\n   \t${b}`,
+   ok:false,
+  },
+  'space-tab-1-prior-angle':{
+   prior:`Пример:\n\n \t<${a}>`,
+   bad:[{op:'replace',old_string:` \t${a}`,new_string:` \t${b}`}],
+   retry:[{op:'replace',old_string:` \t<${a}>`,new_string:` \t${b}`}],
+   final:`Пример:\n\n \t${b}`,
+   ok:false,
+  },
+  'space-tab-2-prior-angle':{
+   prior:`Пример:\n\n  \t<${a}>`,
+   bad:[{op:'replace',old_string:`  \t${a}`,new_string:`  \t${b}`}],
+   retry:[{op:'replace',old_string:`  \t<${a}>`,new_string:`  \t${b}`}],
+   final:`Пример:\n\n  \t${b}`,
+   ok:false,
+  },
+  'space-tab-3-prior-angle':{
+   prior:`Пример:\n\n   \t<${a}>`,
+   bad:[{op:'replace',old_string:`   \t${a}`,new_string:`   \t${b}`}],
+   retry:[{op:'replace',old_string:`   \t<${a}>`,new_string:`   \t${b}`}],
+   final:`Пример:\n\n   \t${b}`,
+   ok:false,
+  },
+  'three-spaces-no-tab-prose':{
+   prior:`   <${a}>`,
+   bad:[{op:'replace',old_string:`   ${a}`,new_string:`   ${b}`}],
+   retry:[{op:'replace',old_string:`   <${a}>`,new_string:`   <${b}>`}],
+   final:`   <${b}>`,
+   ok:true,
+  },
+  'mid-indented-code-old-angle':{
+   prior:`    ${a}\n    end`,
+   bad:[{op:'replace',old_string:`<${a}>\n    end`,new_string:`${b}\n    end`}],
+   retry:[{op:'replace',old_string:a,new_string:b}],
+   final:`    ${b}\n    end`,
+   ok:false,
+  },
+  'mid-indented-code-old-angle-replace-all':{
+   prior:`    ${a}\n    end`,
+   bad:[{op:'replace',old_string:`<${a}>\n    end`,new_string:`${b}\n    end`,replace_all:true}],
+   retry:[{op:'replace',old_string:a,new_string:b,replace_all:true}],
+   final:`    ${b}\n    end`,
+   ok:false,
+  },
+  'prose-before-indented-code-angle-mismatch':{
+   prior:`Обычный текст\n    ${a}`,
+   bad:[{op:'replace',old_string:`Обычный текст\n    <${a}>`,new_string:`Обычный текст\n    ${b}`}],
+   retry:[{op:'replace',old_string:a,new_string:b}],
+   final:`Обычный текст\n    ${b}`,
+   ok:false,
+  },
+  'prose-link-before-literal-indented-code':{
+   prior:`Смотри ${a}\n    end`,
+   bad:[{op:'replace',old_string:`<${a}>\n    end`,new_string:`${b}\n    end`}],
+   retry:[{op:'replace',old_string:a,new_string:b}],
+   final:`Смотри ${b}\n    end`,
+   ok:true,
+  },
+  'mid-indented-code-new-angle-replace-all':{
+   prior:`    ${a}\n    end`,
+   bad:[{op:'replace',old_string:`${a}\n    end`,new_string:`<${b}>\n    end`,replace_all:true}],
+   retry:[{op:'replace',old_string:a,new_string:b,replace_all:true}],
+   final:`    ${b}\n    end`,
+   ok:false,
+  },
+  'indented-code-multiline-replace-all':{
+   prior:`* пункт\n\n    ${a}\n    ${b}`,
+   bad:[{op:'replace',old_string:'- пункт',new_string:'- пункт 2'},{op:'replace',old_string:`${a}\n`,new_string:`${c}\n`,replace_all:true}],
+   retry:[{op:'replace',old_string:'* пункт',new_string:'* пункт 2'},{op:'replace',old_string:`${a}\n`,new_string:`${c}\n`,replace_all:true}],
+   final:`* пункт 2\n\n    ${c}\n    ${b}`,
+   ok:true,
+  },
+  'indented-code-multiline-replace-all-trailing-prose':{
+   prior:`* пункт\n\n    ${a}\n    ${a}\n\nКонец`,
+   bad:[{op:'replace',old_string:'- пункт',new_string:'- пункт 2'},{op:'replace',old_string:`${a}\n`,new_string:`${c}\n`,replace_all:true}],
+   retry:[{op:'replace',old_string:'* пункт',new_string:'* пункт 2'},{op:'replace',old_string:`${a}\n`,new_string:`${c}\n`,replace_all:true}],
+   final:`* пункт 2\n\n    ${c}\n    ${c}\n\nКонец`,
+   ok:true,
+  },
+  'indented-code-literal-angle-multiline-replace-all':{
+   prior:`* пункт\n\n    <${a}>\n    <${a}>`,
+   bad:[{op:'replace',old_string:'- пункт',new_string:'- пункт 2'},{op:'replace',old_string:`<${a}>\n`,new_string:`<${b}>\n`,replace_all:true}],
+   retry:[{op:'replace',old_string:'* пункт',new_string:'* пункт 2'},{op:'replace',old_string:`<${a}>\n`,new_string:`<${b}>\n`,replace_all:true}],
+   final:`* пункт 2\n\n    <${b}>\n    <${a}>`,
+   ok:true,
+  },
+  'mixed-prose-and-indented-code-replace-all-valid':{
+   prior:`Смотри https://example.test/%D1%8F\n\n    <https://example.test/я>\n    https://example.test/я`,
+   bad:[{op:'replace',old_string:'<https://example.test/я>',new_string:b,replace_all:true}],
+   retry:[
+    {op:'replace',old_string:'https://example.test/%D1%8F',new_string:b},
+    {op:'replace',old_string:'<https://example.test/я>',new_string:b},
+   ],
+   final:`Смотри ${b}\n\n    ${b}\n    https://example.test/я`,
+   ok:true,
+  },
+  'mixed-prose-and-indented-code-replace-all-overreplaces-code':{
+   prior:`Смотри https://example.test/%D1%8F\n\n    <https://example.test/я>\n    https://example.test/я`,
+   bad:[{op:'replace',old_string:'<https://example.test/я>',new_string:b,replace_all:true}],
+   retry:[
+    {op:'replace',old_string:'https://example.test/%D1%8F',new_string:b},
+    {op:'replace',old_string:'<https://example.test/я>',new_string:b},
+    {op:'replace',old_string:'https://example.test/я',new_string:b},
+   ],
+   final:`Смотри ${b}\n\n    ${b}\n    ${b}`,
+   ok:false,
+  },
+ }[mode];
+ const doc={id:'brief',projectId,title:'Brief',content:cases.prior},final={...doc,content:cases.final};
+ const bad=f.call('bad-patch','mcp__monotest__save_document',{id:'brief',patch:cases.bad});
+ const error={type:'user',message:{content:[{...resumeLive.writeError,tool_use_id:'bad-patch'}]}};
+ const retry=f.call('patch','mcp__monotest__save_document',{id:'brief',patch:cases.retry});
+ f.events.splice(7,0,f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',doc),bad,error,
+  retry,f.result('patch',final),f.call('fresh','mcp__monotest__get_document',{id:'brief'}),f.result('fresh',final));
+ f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
+ const r=f.check();
+ if(cases.ok)assert.equal(r.status,'passed',JSON.stringify(r));
+ else{assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);}
+});
 test('continue9 missing saved rubric digest retains actual missing-binding reason on resume',async t=>{
  const f=u7DocumentFixture(t,'codex');f.check();
  const input={run:{trace:f.request.trace},runRequest:{host:'codex',cwd:f.dir,packRoot:process.cwd(),context:{skillPrefix:'mono',projectName:f.project.name},scenario:{expectedReplies:f.request.expectedReplies,rubricDefinition:f.request.rubricDefinition},mcpServers:{monotest:{url:'test'}}},scenario:{next:'handoff',expectedRecords:f.request.expectedRecords},project:f.project,outputDir:path.join(f.dir,'missing-binding')};
