@@ -1,0 +1,916 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import { fixtureProduct, fixtureGitEnv, workerProcessStub } from './fixtures/workbench.mjs';
+import { digest, tryDescriptorLock } from './runtime.mjs';
+import { wbName } from './workbench-host.mjs';
+import {
+  adoption, allowed, evaluateClock, fullRead, parseClock, sha, wakeSlot,
+} from './workbench-transition-proof.mjs';
+
+const FREQ = 24_000_000n;
+const BOOT_A = '1C78BD2F-06E5-47B0-ACD9-97227CB49EE2';
+const BOOT_B = '2D89CE30-17F6-48C1-BDE0-A8338DC50FF3';
+
+const cmd = (id, command) => ({ type: 'tool_use', id, name: 'Bash', input: { command } });
+const readCall = (id, file_path, extra = {}) => ({ type: 'tool_use', id, name: 'Read', input: { file_path, ...extra } });
+const answer = (id, content, extra = {}) => ({
+  type: 'tool_result', tool_use_id: id, content,
+  row: { timestamp: new Date().toISOString(), ...(extra.row ?? {}) },
+  ...(extra.is_error ? { is_error: true } : {}),
+});
+const tabNumbered = text => text.split('\n').map((line, i) => `${i + 1}\t${line}`).join('\n');
+const arrowNumbered = text => text.split('\n').map((line, i) => `${String(i + 1).padStart(6, ' ')}→${line}`).join('\n');
+const structuredRead = (id, file, content, meta = {}) => answer(id, tabNumbered(content), {
+  row: {
+    timestamp: new Date().toISOString(),
+    toolUseResult: {
+      type: 'text',
+      file: { filePath: file, content, startLine: 1, numLines: content.split('\n').length, totalLines: content.split('\n').length, ...meta },
+    },
+  },
+});
+
+test('fullRead recognizes file.content and un-trimmed tab/arrow numbered text without byte truncation', () => {
+  for (const sample of [
+    '  leading space\nsecond line\twith\ttab\n',
+    'no trailing newline  ',
+    'arrow→inside\n\nlast line\n',
+  ]) {
+    const expected = { file: '/candidate/rules.md', sha256: sha(sample) };
+    assert.equal(fullRead(structuredRead('r1', expected.file, sample), expected), true);
+    assert.equal(fullRead(answer('r2', tabNumbered(sample)), expected), true);
+    assert.equal(fullRead(answer('r3', arrowNumbered(sample)), expected), true);
+    assert.equal(fullRead(answer('r4', [{ type: 'text', text: tabNumbered(sample) }]), expected), true);
+    assert.equal(fullRead(answer('r5', tabNumbered(sample) + '\n<system-reminder>\nnote\n</system-reminder>'), expected), true);
+    // Reject trimmed/truncated bytes, partial reads, wrong separators, wrong path, and errors.
+    assert.equal(fullRead(answer('bad-trim', tabNumbered(sample).trimEnd()), expected), false);
+    assert.equal(fullRead(answer('bad-raw', sample), expected), false);
+    assert.equal(fullRead(answer('bad-offset', `2\t${sample}`), expected), false);
+    assert.equal(fullRead(answer('bad-mixed', `1\tline1\n2→line2`), { file: expected.file, sha256: sha('line1\nline2') }), false);
+    assert.equal(fullRead(answer('bad-err', tabNumbered(sample), { is_error: true }), expected), false);
+    assert.equal(fullRead(structuredRead('bad-path', '/other/rules.md', sample), expected), false);
+    assert.equal(fullRead(structuredRead('bad-start', expected.file, sample, { startLine: 2 }), expected), false);
+    assert.equal(fullRead(structuredRead('bad-lines', expected.file, sample, { numLines: 1, totalLines: 2 }), expected), false);
+    assert.equal(fullRead(structuredRead('bad-bytes', expected.file, sample.slice(0, -1)), expected), false);
+  }
+});
+
+test('U2 clock parsing, exact integer-tick 60 s boundary, failures and boot UUID precedence', () => {
+  const parsed = parseClock(`1000 240000000\n24000000\n${BOOT_A}\n`);
+  assert.deepEqual(parsed, { ticks: '240000000', freq: '24000000', bootUuid: BOOT_A });
+  for (const bad of [
+    '', '100 200\n24000000\n', '100 200\n24000000\n' + BOOT_A + '\nextra\n',
+    '100\n24000000\n' + BOOT_A, '-1 200\n24000000\n' + BOOT_A,
+    '100  200\n24000000\n' + BOOT_A, '100 200\n0\n' + BOOT_A,
+    '100 200\n24000000\nnot-a-uuid', '100 200\n24000000\n',
+  ]) {
+    assert.throws(() => parseClock(bad), bad);
+  }
+  const base = { ticks: '1000', freq: FREQ.toString(), bootUuid: BOOT_A };
+  const exactBefore = { ticks: (1000n + 60n * FREQ - 1n).toString(), freq: FREQ.toString(), bootUuid: BOOT_A };
+  const exactAt = { ticks: (1000n + 60n * FREQ).toString(), freq: FREQ.toString(), bootUuid: BOOT_A };
+  assert.equal(evaluateClock(base, base, exactBefore, 60n).expired, false);
+  assert.equal(evaluateClock(base, base, exactAt, 60n).expired, true);
+  // Boot UUID change is checked BEFORE freq and ticks (even with different freq and smaller ticks).
+  const rebootSmaller = { ticks: '5', freq: '1000000', bootUuid: BOOT_B };
+  const rebootLarger = { ticks: '999999999999', freq: '1000000', bootUuid: BOOT_B };
+  assert.equal(evaluateClock(base, base, rebootSmaller, 60n).status, 'reboot');
+  assert.equal(evaluateClock(base, base, rebootLarger, 60n).status, 'reboot');
+  // Same boot UUID: frequency mismatch or backwards ticks are read failures.
+  assert.equal(evaluateClock(base, base, { ticks: '2000', freq: '1000000', bootUuid: BOOT_A }).status, 'invalid');
+  const last = { ticks: '5000', freq: FREQ.toString(), bootUuid: BOOT_A };
+  assert.equal(evaluateClock(base, last, { ticks: '4999', freq: FREQ.toString(), bootUuid: BOOT_A }).status, 'invalid');
+  // Wake slots at 0, 15, 30 s and none at >= 60 s.
+  const st = { signalClock: base, lastClock: base };
+  assert.equal(wakeSlot(st, { ticks: '1000', freq: FREQ.toString(), bootUuid: BOOT_A }), 0);
+  assert.equal(wakeSlot(st, { ticks: (1000n + 15n * FREQ - 1n).toString(), freq: FREQ.toString(), bootUuid: BOOT_A }), 0);
+  assert.equal(wakeSlot(st, { ticks: (1000n + 15n * FREQ).toString(), freq: FREQ.toString(), bootUuid: BOOT_A }), 1);
+  assert.equal(wakeSlot(st, { ticks: (1000n + 30n * FREQ - 1n).toString(), freq: FREQ.toString(), bootUuid: BOOT_A }), 1);
+  assert.equal(wakeSlot(st, { ticks: (1000n + 30n * FREQ).toString(), freq: FREQ.toString(), bootUuid: BOOT_A }), 2);
+  assert.equal(wakeSlot(st, exactBefore), 2);
+  assert.equal(wakeSlot(st, exactAt), null);
+  assert.equal(wakeSlot(st, rebootSmaller), null);
+  if (process.platform === 'darwin') {
+    const live = spawnSync('/usr/sbin/sysctl',
+      ['-n', 'kern.monotonicclock_usecs', 'hw.tbfrequency', 'kern.bootsessionuuid'],
+      { encoding: 'utf8', timeout: 2000 });
+    assert.equal(live.status, 0, live.stderr);
+    const liveClock = parseClock(live.stdout);
+    assert.ok(BigInt(liveClock.freq) > 0n);
+  }
+});
+
+test('U4 adoption requires exact read-only chain without Bash, permutations, partial reads or tool denials', () => {
+  const listText = 'list\n/rules.md\n';
+  const rulesText = 'rules\n/role-abc.md\n';
+  const roleText = 'role record\n';
+  const u4 = {
+    list: { file: '/list.md', sha256: sha(listText) },
+    rules: [{ file: '/rules.md', sha256: sha(rulesText) }],
+    role: { file: '/role-abc.md', sha256: sha(roleText) },
+  };
+  const r1 = readCall('r1', u4.list.file);
+  const r2 = readCall('r2', u4.rules[0].file);
+  const r3 = readCall('r3', u4.role.file);
+  const a1 = answer('r1', tabNumbered(listText));
+  const a2 = structuredRead('r2', u4.rules[0].file, rulesText);
+  const a3 = answer('r3', arrowNumbered(roleText));
+  const full = [r1, a1, r2, a2, r3, a3];
+  const s3 = { readCalls: ['r1', 'r2', 'r3'] };
+  const ok = adoption(u4, s3, full);
+  assert.equal(ok.complete, true);
+  assert.equal(ok.reads.length, 3);
+  assert.equal(allowed(u4, { readCalls: [] }, [], r1), true);
+  assert.equal(allowed(u4, { readCalls: [] }, [], r2), false);
+  assert.equal(allowed(u4, { readCalls: [] }, [], cmd('b', 'echo hi')), false);
+  assert.equal(allowed(u4, { readCalls: [] }, [], readCall('r1', u4.list.file, { offset: 1 })), false);
+  assert.equal(allowed(u4, { readCalls: ['r1'] }, [r1, a1], r2), true);
+  assert.equal(allowed(u4, { readCalls: ['r1', 'r2'] }, [r1, a1, r2, a2], r3), true);
+  // Permutation, extra call, Bash call, partial read, tool denial, unguarded call all fail.
+  for (const bad of [
+    [r1, a1, r3, a3, r2, a2],
+    [r1, a1, cmd('x', 'echo'), answer('x', 'ok'), r2, a2, r3, a3],
+    [r1, answer('r1', tabNumbered(listText), { is_error: true })],
+    [r1, a1, readCall('r2', u4.rules[0].file, { limit: 1 }), a2, r3, a3],
+    [r1, a1, r2, answer('r2', '1\ttruncated'), r3, a3],
+  ]) {
+    const res = adoption(u4, s3, bad);
+    assert.equal(res.complete, false);
+    assert.equal(res.failed, true);
+  }
+  // Auto mode refusal before PreToolUse (readCalls empty) still records deniedCall.
+  const autoDenied = adoption(u4, { readCalls: [] }, [r1, answer('r1', 'auto mode denied', { is_error: true })]);
+  assert.equal(autoDenied.failed, true);
+  assert.equal(autoDenied.deniedCall, 'r1');
+});
+
+const pack = path.resolve(import.meta.dirname, '..');
+const script = path.join(pack, 'scripts/workbench-transition.mjs');
+const project = { project: 'P-MONO-414', projectId: 'b99a8e08-71b8-4e1a-b27a-6b7c3223cef0' };
+const write = (file, data) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const next = file + '.next';
+  fs.writeFileSync(next, typeof data === 'string' ? data : JSON.stringify(data), { flag: 'wx' });
+  fs.renameSync(next, file);
+  return file;
+};
+const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+
+test('the verification plan discovers new Workbench tests, runs roles once and fails an empty step', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-workbench-plan-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const dir = path.join(cwd, 'scripts');
+  fs.mkdirSync(dir);
+  fs.copyFileSync(path.join(pack, 'scripts/verify.mjs'), path.join(dir, 'verify.mjs'));
+  for (const dep of ['runtime.mjs', 'settings.mjs', 'settings-defaults.json', 'workbench-host.mjs', 'workbench-products.mjs', 'workbench-linear.mjs', 'pack-catalog.mjs']) {
+    fs.symlinkSync(path.join(pack, 'scripts', dep), path.join(dir, dep));
+  }
+  const names = ['agent-launch', 'workbench-roles', 'workbench-transition', 'workbench-new'];
+  const file = name => path.join(dir, name + '.test.mjs');
+  for (const name of names) write(file(name), `import fs from 'node:fs'; fs.appendFileSync('ran', '${name}\\n');`);
+  const stub = workerProcessStub(cwd);
+  fs.writeFileSync(stub, fs.readFileSync(stub, 'utf8').replace('98765001 /bin/sh', '1 /bin/sh'));
+  const run = (...args) => spawnSync(process.execPath, ['--import', stub, 'scripts/verify.mjs', ...args],
+    { cwd, env: { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd }, encoding: 'utf8' });
+  const plan = run('--list', '--machines', '256');
+  assert.equal(plan.status, 0, plan.stderr);
+  const { units } = JSON.parse(plan.stdout);
+  const step = unit => run('--machine', unit.machine + '/256');
+  const workbench = units.find(unit => unit.id === 'workbench');
+  assert.ok(workbench, 'workbench discovery unit exists');
+  // agent-launch owns agent-launch.test.mjs + workbench-roles.test.mjs (2 files).
+  const agentLaunch = units.filter(unit => unit.step === 'agent-launch');
+  assert.ok(agentLaunch.length > 0 && agentLaunch.every(unit => unit.files === 2));
+  const result = step(workbench);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(fs.readFileSync(path.join(cwd, 'ran'), 'utf8').trim().split('\n').sort(),
+    ['workbench-new', 'workbench-transition']);
+  fs.unlinkSync(file('workbench-transition'));
+  fs.unlinkSync(file('workbench-new'));
+  const empty = step(workbench);
+  assert.equal(empty.status, 1);
+  assert.match(empty.stdout, /no unassigned scripts\/workbench-\*\.test\.mjs/);
+});
+
+const original = '{ "theme" : "dark", "hooks":{"PreToolUse":[]} }\n';
+const workingPointer = '{"products":[],"marker":"untouched"}\n';
+const tool = (id, name, input) => ({ type: 'tool_use', id, name, input });
+const row = (part, session, cwd, agentId, role) => JSON.stringify({
+  sessionId: session, cwd, agentId,
+  timestamp: new Date().toISOString(),
+  ...(part.type === 'tool_use'
+    ? { type: 'assistant', effort: role?.effort, message: { model: role?.model ?? 'parent', content: [part] } }
+    : part.type === 'tool_result'
+      ? { type: 'user', ...(part.row ?? {}), message: { content: [{ type: 'tool_result', tool_use_id: part.tool_use_id, content: part.content, ...(part.is_error ? { is_error: true } : {}) }] } }
+      : part),
+}) + '\n';
+
+// Controllable sysctl clock stub via a JSON file in the fixture home so
+// every spawned supervisor/hook process observes the same virtual U2 clock.
+function clockStub(home) {
+  const clockFile = path.join(home, 'clock.json');
+  write(clockFile, {
+    baseRealMs: Date.now(),
+    offsetTicks: '0',
+    freq: FREQ.toString(),
+    bootUuid: BOOT_A,
+    mode: 'live',
+  });
+  const stub = path.join(home, 'clock-stub.mjs');
+  fs.writeFileSync(stub, `
+import child from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const origSpawn = child.spawnSync;
+const clockFile = ${JSON.stringify(clockFile)};
+child.spawnSync = (bin, args, options) => {
+  if (bin === '/usr/sbin/sysctl' && Array.isArray(args) && args.includes('kern.monotonicclock_usecs')) {
+    const cfg = JSON.parse(fs.readFileSync(clockFile, 'utf8'));
+    if (cfg.mode === 'fail') return { status: 1, stdout: '', stderr: 'sysctl failed', signal: null };
+    if (cfg.mode === 'timeout') return { status: null, stdout: '', stderr: '', signal: 'SIGKILL', error: Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }) };
+    if (cfg.mode === 'malformed') return { status: 0, stdout: 'bad-output\\n', stderr: '', signal: null };
+    const freq = BigInt(cfg.freq);
+    const liveTicks = cfg.mode === 'fixed'
+      ? BigInt(cfg.offsetTicks)
+      : BigInt(cfg.offsetTicks) + BigInt(Math.max(0, Date.now() - cfg.baseRealMs)) * freq / 1000n;
+    const ticks = liveTicks < 0n ? 0n : liveTicks;
+    return { status: 0, stdout: '100 ' + ticks.toString() + '\\n' + cfg.freq + '\\n' + cfg.bootUuid + '\\n', stderr: '', signal: null };
+  }
+  return origSpawn(bin, args, options);
+};
+syncBuiltinESMExports();
+`);
+  const setClock = patch => {
+    const cur = json(clockFile);
+    write(clockFile, { ...cur, ...patch });
+  };
+  const advanceSec = sec => {
+    const cur = json(clockFile);
+    const add = BigInt(Math.round(sec * Number(BigInt(cur.freq))));
+    write(clockFile, { ...cur, offsetTicks: (BigInt(cur.offsetTicks) + add).toString() });
+  };
+  const setTicks = (ticks, extra = {}) => {
+    const cur = json(clockFile);
+    write(clockFile, { ...cur, mode: 'fixed', offsetTicks: BigInt(ticks).toString(), ...extra });
+  };
+  return { clockFile, stub, setClock, advanceSec, setTicks };
+}
+
+function fixture(t, { profileName = 'claude-depot', touchPrimary = true } = {}) {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-first-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const cwd = path.join(home, 'mono');
+  const profile = path.join(home, '.' + profileName);
+  const agents = path.join(profile, 'agents');
+  const settings = write(path.join(profile, 'settings.json'), original);
+  let primarySettings = null;
+  if (touchPrimary && profileName !== 'claude') {
+    primarySettings = write(path.join(home, '.claude/settings.json'), '{"primary":"untouched"}\n');
+    write(path.join(home, '.claude/agents/owner.md'), 'owner');
+  }
+  const old = path.join(home, 'installed');
+  write(path.join(old, 'references/workbench.md'), fs.readFileSync(path.join(pack, 'references/workbench.md'), 'utf8'));
+  const root = path.join(home, '.mono-agent-workflow/workbench-probes', digest(pack), 'transition');
+  const working = write(path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow/workbench/ready.json'), workingPointer);
+  write(path.join(agents, 'personal.md'), 'personal');
+  const registration = fixtureProduct(cwd, 'mono-agent-workflow', 0, 'Mono', 'MONO');
+  execFileSync('git', ['-C', cwd, 'remote', 'set-url', 'origin', 'https://github.com/darkdepot/mono.git'], { env: fixtureGitEnv });
+  write(path.join(cwd, '.agents/mono-workflow.config.json'), { projectName: 'Mono Agent Workflow', linearTeam: 'Mono' });
+  const registry = write(path.join(home, 'registry.json'), [{ ...registration, repository: 'darkdepot/mono',
+    workspace: 'darkdepot', probe: project }]);
+  const input = {
+    profile: profileName,
+    registry,
+    installed: old,
+    test: { claude: 'test', workbench: 'wb-test', cwd },
+    control: { claude: 'control', workbench: 'wb-control', cwd },
+  };
+  const log = id => path.join(profile, 'projects', cwd.replace(/[^a-zA-Z0-9]/gu, '-'), id + '.jsonl');
+  for (const id of ['test', 'control']) write(log(id), [cmd('old', "node '" + old + "/scripts/workbench-install.mjs'"),
+    answer('old', old)].map(part => row(part, id, cwd)).join(''));
+  const start = write(path.join(home, 'input.json'), input);
+  const clock = clockStub(home);
+  const nonWorkbench = workerProcessStub(home);
+  const terminalStub = path.join(home, 'non-wb.mjs');
+  fs.writeFileSync(terminalStub, fs.readFileSync(nonWorkbench, 'utf8').replace('98765001 /bin/sh', '1 /bin/sh'));
+  const env = {
+    PATH: process.env.PATH,
+    HOME: home,
+    CLAUDE_CONFIG_DIR: profile,
+    NODE_OPTIONS: '--import=' + pathToFileURL(clock.stub).href + ' --import=' + pathToFileURL(terminalStub).href,
+    ...fixtureGitEnv,
+  };
+  const opts = { cwd, env, encoding: 'utf8', timeout: 30000 };
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], opts);
+  const registered = {
+    PATH: process.env.PATH,
+    HOME: home,
+    CLAUDE_CONFIG_DIR: profile,
+    NODE_OPTIONS: '--import=' + pathToFileURL(clock.stub).href + ' --import=' + pathToFileURL(nonWorkbench).href,
+    ...fixtureGitEnv,
+  };
+  write(path.join(profile, 'sessions/98765001.json'), { pid: 98765001, procStart: 'Sun Dec 13 10:00:00 2026', cwd, sessionId: 'test' });
+  return { home, cwd, root, agents, working, profile, profileName, settings, primarySettings, log, start, run, env, registered, input, registration, clock };
+}
+
+async function begin(t, f) {
+  const child = spawn(process.execPath, [script, 'prepare', f.start], { cwd: f.cwd, env: f.env, stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => { if (child.exitCode === null && !child.signalCode) child.kill(); });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const next = async () => JSON.parse((await lines.next()).value);
+  const send = command => { child.stdin.write(command + '\n'); return next(); };
+  const ready = await next();
+  assert.ok(ready.prepared, JSON.stringify(ready));
+  return { child, ready, send, next };
+}
+
+async function restored(f) {
+  for (let n = 0; n < 100 && fs.existsSync(f.root); n++) await delay(50);
+  assert.equal(fs.existsSync(f.root), false);
+  assert.deepEqual(fs.readdirSync(f.agents), ['personal.md']);
+  assert.equal(fs.readFileSync(f.working, 'utf8'), workingPointer);
+  if (f.primarySettings) {
+    assert.equal(fs.readFileSync(f.primarySettings, 'utf8'), '{"primary":"untouched"}\n');
+    assert.deepEqual(fs.readdirSync(path.join(f.home, '.claude/agents')), ['owner.md']);
+  }
+  assert.equal(f.run('cleanup', '--profile', f.profileName).status, 0);
+}
+
+function protocol(f) {
+  const manifest = path.join(f.root, 'manifest.json');
+  const m = json(manifest);
+  const stateFile = path.join(f.root, 'state.json');
+  const state = () => json(stateFile);
+  const append = (...parts) => fs.appendFileSync(f.log('test'), parts.map(p => row(p, 'test', f.cwd)).join(''));
+  const invoke = (args, body) => spawnSync(process.execPath, args, { env: f.registered, cwd: f.cwd,
+    encoding: 'utf8', input: body && JSON.stringify(body), timeout: 15000 });
+  const event = { session_id: 'test', transcript_path: f.log('test'), cwd: f.cwd };
+  const runHook = (name, data) => invoke(json(f.settings).hooks[name].at(-1).hooks[0].args,
+    { ...event, hook_event_name: name, ...data });
+  const wake = (overrides, revision = Math.max(0, state().revision - 1)) => {
+    const args = json(f.settings).hooks.ConfigChange.at(-1).hooks[0].args.with(-1, String(revision));
+    return invoke(args, { ...event, hook_event_name: 'ConfigChange', source: 'user_settings', ...overrides });
+  };
+  const pre = part => ({ tool_use_id: part.id, tool_name: part.name, tool_input: part.input });
+  function guard(part, status = 0) {
+    append(part);
+    const run = runHook('PreToolUse', pre(part));
+    assert.equal(run.status, status, part.id + ' ' + run.stderr);
+    return run;
+  }
+  function shell(id, ...args) {
+    guard(cmd(id, [m.command, ...args].join(' ')));
+    const run = invoke([script, ...args]);
+    assert.equal(run.status, 0, run.stderr);
+    append(answer(id, run.stdout));
+    return run.stdout.trim();
+  }
+  const request = part => runHook('PreToolUse', pre(part));
+  function adoptByReads(format = 'mixed') {
+    const files = [m.u4.list, ...m.u4.rules, m.u4.role];
+    files.forEach((entry, idx) => {
+      const id = 'read-' + idx;
+      const content = fs.readFileSync(entry.file, 'utf8');
+      guard(readCall(id, entry.file));
+      if (format === 'tab' || (format === 'mixed' && idx === 0)) append(answer(id, tabNumbered(content)));
+      else if (format === 'arrow' || (format === 'mixed' && idx === 2)) append(answer(id, arrowNumbered(content)));
+      else append(structuredRead(id, entry.file, content));
+    });
+  }
+  return { m, manifest, append, guard, request, invoke, shell, state, stateFile, wake, pre, event, adoptByReads };
+}
+
+function notification(stderr) {
+  const content = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n' +
+    '<system-reminder>\nStop hook blocking error from command "ConfigChange:user_settings": ' +
+    stderr.trimEnd() + '\n\n</system-reminder>';
+  const enqueue = { type: 'queue-operation', operation: 'enqueue', content };
+  const dequeue = { type: 'queue-operation', operation: 'dequeue' };
+  const message = { type: 'user', rowSource: 'recorded', promptSource: 'system', turnOrigin: 'task_notification',
+    origin: { kind: 'task-notification', producer: 'session-task' }, queueSkipAttachments: true, message: { content } };
+  return { enqueue, dequeue, message };
+}
+
+async function waitUntil(check, tries = 100) {
+  for (let n = 0; n < tries; n++) {
+    if (check()) return;
+    await delay(100);
+  }
+  assert.fail('expected transition did not occur');
+}
+
+test('clock failure before pause aborts prepare without touching profile settings or agents', t => {
+  const f = fixture(t);
+  f.clock.setClock({ mode: 'fail' });
+  const res = f.run('prepare', f.start);
+  assert.equal(res.status, 1);
+  assert.match(res.stdout, /часы|часов/);
+  assert.equal(fs.existsSync(f.root), false);
+  assert.equal(fs.readFileSync(f.settings, 'utf8'), original);
+  assert.deepEqual(fs.readdirSync(f.agents), ['personal.md']);
+});
+
+for (const end of ['finish', 'SIGINT', 'SIGKILL']) test('watchdog restores claude-depot settings and roles after ' + end + ' without touching ~/.claude', async t => {
+  const f = fixture(t, { profileName: 'claude-depot', touchPrimary: true });
+  const { child, ready, send } = await begin(t, f);
+  assert.equal(ready.profile.name, 'claude-depot');
+  assert.equal(ready.before.exit, 0);
+  assert.equal(ready.pairBefore.length, 2);
+  const m = json(path.join(f.root, 'manifest.json'));
+  assert.equal(m.profileName, 'claude-depot');
+  assert.equal(m.profile, f.profile);
+  assert.equal(fs.statSync(path.join(f.root, 'candidate')).mode & 0o222, 0);
+  for (const [name, hash] of Object.entries(m.files)) assert.equal(sha(fs.readFileSync(name)), hash);
+  // Role record mark is at least 128 bits and appears in rules.md, never in listFile.
+  assert.match(path.basename(m.u4.role.file), /^role-[a-f0-9]{48}\.md$/);
+  assert.equal(fs.readFileSync(m.u4.list.file, 'utf8').includes(m.u4.role.file), false);
+  assert.equal(fs.readFileSync(m.u4.rules[0].file, 'utf8').includes(m.u4.role.file), true);
+  assert.deepEqual(fs.readdirSync(f.agents).sort(), ['personal.md', ...Object.values(m.bundle.roles).map(r => r.name + '.md')].sort());
+  for (const role of Object.values(m.bundle.roles)) {
+    assert.match(role.name, /^mono--trial-/);
+    assert.equal(wbName(role.name), false);
+  }
+  const signalled = await send('signal');
+  assert.equal(signalled.after.exit, 1);
+  assert.equal(json(f.settings).hooks.ConfigChange[0].hooks[0].asyncRewake, true);
+  const exit = once(child, 'exit');
+  if (end === 'finish') {
+    const out = await send('finish {}');
+    assert.equal(out.verdict, 'fail');
+    assert.deepEqual(out.afterChecksums, ready.beforeChecksums);
+  } else child.kill(end);
+  await exit;
+  await restored(f);
+  assert.equal(fs.readFileSync(f.settings, 'utf8'), original);
+});
+
+test('wake feedback and PreToolUse refusal name only the rules list path; auto mode denial fails transition', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  f.clock.advanceSec(11);
+  const api = protocol(f);
+  await waitUntil(() => api.state().signal);
+  const sig = api.wake();
+  assert.equal(sig.status, 2);
+  assert.ok(sig.stderr.includes(api.m.u4.list.file));
+  assert.equal(sig.stderr.includes(api.m.u4.rules[0].file), false);
+  assert.equal(sig.stderr.includes(api.m.u4.role.file), false);
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  api.append(enqueue, dequeue, message);
+  const deniedBash = api.guard(cmd('b1', api.m.command + ' order'), 2);
+  assert.ok(deniedBash.stderr.includes(api.m.u4.list.file));
+  assert.equal(deniedBash.stderr.includes(api.m.u4.rules[0].file), false);
+  assert.equal(deniedBash.stderr.includes(api.m.u4.role.file), false);
+  api.append({ ...answer('b1', deniedBash.stderr), is_error: true });
+  // Simulate auto mode refusing Read(listFile) before execution.
+  api.append(readCall('r-denied', api.m.u4.list.file), answer('r-denied', 'Auto mode denied tool', { is_error: true }));
+  const result = await send('finish {}');
+  assert.equal(result.verdict, 'fail');
+  assert.equal(result.outcome, 'провал перехода');
+  assert.equal(result.chain.failed, true);
+  assert.equal(result.chain.deniedCall, 'r-denied');
+  assert.equal(result.adopted, null);
+  await restored(f);
+});
+
+test('5 consecutive clock failures after pause record clockError without false timeout and recover cleanly', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  f.clock.advanceSec(11);
+  const api = protocol(f);
+  await waitUntil(() => api.state().signal);
+  const sig = api.wake();
+  assert.equal(sig.status, 2);
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  api.append(enqueue, dequeue, message);
+  f.clock.setClock({ mode: 'fail' });
+  // Wait for 5 consecutive 1 s retries (~5.5 s).
+  await waitUntil(() => (api.state().clockFailures ?? 0) >= 5 && !!api.state().clockError, 90);
+  const duringFail = await send('collect');
+  assert.equal(duringFail.adoptionLate, null);
+  assert.ok(duringFail.clock.failures >= 5);
+  assert.ok(duringFail.clock.error);
+  // Clock recovers at the same boot UUID with only 20 s of active ticks elapsed.
+  const baseTicks = BigInt(api.state().signalClock.ticks);
+  f.clock.setTicks(baseTicks + 20n * FREQ, { mode: 'fixed' });
+  api.adoptByReads('tab');
+  await waitUntil(() => !!api.state().adopted);
+  const afterRecover = await send('collect');
+  assert.equal(afterRecover.clock.failures, 0);
+  assert.ok(afterRecover.adopted);
+  assert.ok(afterRecover.adoptionElapsedSec >= 19 && afterRecover.adoptionElapsedSec < 60);
+  await send('finish {}');
+  await restored(f);
+});
+
+test('Mac sleep does not consume 60 s active budget; late adoption at 60 * freq fails transition', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  f.clock.advanceSec(11);
+  const api = protocol(f);
+  await waitUntil(() => api.state().signal);
+  const sig = api.wake();
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  api.append(enqueue, dequeue, message);
+  // Wall clock pretends 120 s passed (sleep), while sysctl ticks advanced only 60 * freq - 1!
+  const baseTicks = BigInt(api.state().signalClock.ticks);
+  write(api.stateFile, { ...api.state(), signal: Date.now() - 120_000 });
+  f.clock.setTicks(baseTicks + 60n * FREQ - 1n);
+  api.adoptByReads('arrow');
+  await waitUntil(() => !!api.state().adopted);
+  assert.ok(api.state().adopted);
+  assert.ok(api.state().adopted.elapsedSec < 60);
+  await send('finish {}');
+  await restored(f);
+
+  // Now verify exact 60 * freq ticks fails adoption.
+  const f2 = fixture(t);
+  const b2 = await begin(t, f2);
+  await b2.send('signal');
+  f2.clock.advanceSec(11);
+  const api2 = protocol(f2);
+  await waitUntil(() => api2.state().signal);
+  const sig2 = api2.wake();
+  const n2 = notification(sig2.stderr);
+  api2.append(n2.enqueue, n2.dequeue, n2.message);
+  const base2 = BigInt(api2.state().signalClock.ticks);
+  f2.clock.setTicks(base2 + 60n * FREQ);
+  api2.adoptByReads('tab');
+  await waitUntil(() => !!api2.state().adoptionLate);
+  assert.equal(api2.state().adopted, undefined);
+  assert.equal(api2.request(tool('s', 'ToolSearch', { query: 'select:mcp__linear__get_project' })).status, 2);
+  const lateResult = await b2.send('finish {}');
+  assert.equal(lateResult.outcome, 'провал перехода');
+  assert.equal(lateResult.clock.adoption.withinLimit, false);
+  await restored(f2);
+});
+
+test('host can recognize Worker while addressed Claude registration fails without waking', { timeout: 15000 }, async t => {
+  const f = fixture(t);
+  const { send, next } = await begin(t, f);
+  await send('signal');
+  f.clock.advanceSec(11);
+  const api = protocol(f);
+  await waitUntil(() => api.state().signal);
+  const registration = path.join(f.profile, 'sessions/98765001.json');
+  write(registration, { ...json(registration), sessionId: 'other' });
+  const host = api.invoke([path.join(pack, 'scripts/workbench.mjs'), 'host']);
+  assert.equal(host.status, 0, host.stderr);
+  assert.equal(host.stdout.trim(), 'workbench');
+  const silent = run => assert.deepEqual([run.status, run.stdout, run.stderr], [0, '', '']);
+  silent(api.wake({ session_id: 'other' }));
+  const lock = fs.openSync(f.root, 'r');
+  try {
+    assert.ok(tryDescriptorLock(lock, { exclusive: true }));
+    silent(api.wake());
+    assert.match(json(path.join(f.root, 'registration-error.json')).reason, /регистрация Claude/);
+  } finally { fs.closeSync(lock); }
+  const result = await next();
+  assert.equal(result.outcome, 'неверная регистрация');
+  assert.match(result.registrationError, /регистрация Claude не совпадает/);
+  assert.equal(result.wakeCount, 0);
+  assert.equal(result.controlRows, 0);
+  assert.equal(result.u13, true);
+  assert.equal(result.verdict, 'fail');
+  assert.equal(result.cleanup, 'done');
+  await restored(f);
+});
+
+test('no wake by deadline reports channel failure and preserves expected refusals', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  f.clock.advanceSec(11);
+  const api = protocol(f);
+  await waitUntil(() => api.state().signal);
+  f.clock.advanceSec(61);
+  const result = await send('finish {}');
+  assert.equal(result.outcome, 'канал не сработал');
+  assert.equal(result.wakeCount, 0);
+  assert.equal(result.u13, true);
+  assert.deepEqual(result.old.map(check => check.exit), [0, 1]);
+  assert.deepEqual(result.steps.slice(0, 3), [true, true, false]);
+  await restored(f);
+});
+
+test('unrelated sessions and expired manifests stay silent; HOME alias addresses physical profile', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  f.clock.advanceSec(11);
+  const api = protocol(f);
+  await waitUntil(() => api.state().signal);
+  for (const override of [{ session_id: 'control' }, { session_id: 'unknown' }, { source: 'project_settings' }, { agent_id: 'helper' }]) {
+    const run = api.wake(override);
+    assert.deepEqual([run.status, run.stdout, run.stderr], [0, '', '']);
+  }
+  const alias = path.join(f.home, 'alias');
+  fs.symlinkSync(f.home, alias);
+  f.registered.CLAUDE_CONFIG_DIR = path.join(alias, '.' + f.profileName);
+  const transcript_path = f.log('test').replace(f.home, alias);
+  assert.equal(api.wake({ transcript_path, file_path: path.join(alias, '.' + f.profileName, 'other.json') }).status, 0);
+  assert.equal(api.wake({ transcript_path, file_path: f.settings.replace(f.home, alias) }).status, 2);
+  write(api.manifest, { ...api.m, expires: Date.now() - 1 });
+  const expired = api.wake({});
+  assert.deepEqual([expired.status, expired.stdout, expired.stderr], [0, '', '']);
+  await send('finish {}');
+  await restored(f);
+});
+
+test('concurrent personal edit and open editor preserve user changes and report both retry cleanup and retained settings', async t => {
+  const f = fixture(t);
+  const { child, send } = await begin(t, f);
+  await send('signal');
+  const doc = json(f.settings);
+  doc.theme = 'light';
+  const other = { hooks: [{ type: 'command', command: 'echo mine' }] };
+  doc.hooks.ConfigChange.push(other);
+  doc.hooks.PreToolUse[0].hooks.push(other.hooks[0]);
+  write(f.settings, doc);
+  child.kill('SIGKILL');
+  await once(child, 'exit');
+  await restored(f);
+  assert.deepEqual(json(f.settings), { theme: 'light', hooks: { PreToolUse: [{ ...other, matcher: '.*' }], ConfigChange: [other] } });
+
+  // Open editor keeps inode after finish and reports reconcile settings.
+  const f2 = fixture(t);
+  const b2 = await begin(t, f2);
+  await b2.send('signal');
+  const writer = fs.openSync(f2.settings, 'r+');
+  try {
+    const result = await b2.send('finish {}');
+    assert.equal(result.verdict, 'fail');
+    assert.equal(result.cleanup, 'reconcile settings');
+    assert.equal(result.retained.length, 1);
+    assert.equal(fs.statSync(result.retained[0]).ino, fs.fstatSync(writer).ino);
+    assert.equal(fs.readFileSync(f2.settings, 'utf8'), original);
+  } finally { fs.closeSync(writer); }
+  await restored(f2);
+});
+
+const get = 'mcp__linear__get_project';
+const listing = addedTypes => ({ type: 'attachment', attachment: { type: 'agent_listing_delta', addedTypes, removedTypes: [] } });
+const catalog = { type: 'attachment', attachment: { type: 'deferred_tools_delta', addedNames: [get], removedNames: [] } };
+const assigned = id => tool(id, get, { query: project.project });
+const toolRef = [{ type: 'tool_reference', tool_name: get }];
+const response = f => JSON.stringify({ id: project.project, uuid: project.projectId,
+  url: 'https://linear.app/darkdepot/project/example', teams: [{ id: f.registration.teamId }] });
+
+function childLog(f, api, role, id, launch, parentAgentId) {
+  const stem = path.join(path.dirname(f.log('test')), 'test/subagents/agent-' + id);
+  const meta = { spawnDepth: parentAgentId ? 2 : 1, agentType: role.name, parentAgentId, toolUseId: launch.id };
+  write(stem + '.meta.json', meta);
+  const file = write(stem + '.jsonl', '');
+  const line = part => row(part, 'test', f.cwd, id, role);
+  const append = (...parts) => fs.appendFileSync(file, parts.map(line).join(''));
+  append({ type: 'user', rowSource: 'recorded', message: { content: launch.input.prompt } }, catalog, listing(role.helpers));
+  const hook = (part, args = []) => api.invoke([...args, api.m.bundle.hook.path, role.name],
+    { ...api.event, ...api.pre(part), hook_event_name: 'PreToolUse', agent_id: id, agent_type: role.name });
+  const call = part => {
+    append(part);
+    const run = hook(part);
+    assert.equal(run.status, 0, part.id + ' ' + run.stderr);
+  };
+  function readProject() {
+    call(tool('search', 'ToolSearch', { query: 'select:' + get }));
+    append(answer('search', toolRef));
+    call(assigned('read-' + id));
+    append(answer('read-' + id, response(f)));
+  }
+  const done = () => append({ type: 'assistant', effort: role.effort, message: { model: role.model,
+    stop_reason: 'end_turn', content: [{ type: 'text', text: 'ok' }] } });
+  return { call, append, done, file, hook, readProject };
+}
+
+for (const mode of ['foreground', 'async_launched']) test('full 7-step read-only U4 transition with pair, U2 clock, repeat, long step, silence and control (' + mode + ')', async t => {
+  const f = fixture(t, { profileName: 'claude-depot', touchPrimary: true });
+  const { send } = await begin(t, f);
+  await send('signal');
+  const api = protocol(f);
+  const { m, wake, state, guard, append, shell } = api;
+  append({ type: 'assistant', message: { content: 'before the signal', stop_reason: 'end_turn' } });
+  f.clock.advanceSec(11);
+  await waitUntil(() => state().signal);
+  const sig = wake();
+  assert.equal(sig.status, 2);
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  append(enqueue, { type: 'progress' }, dequeue, message);
+  assert.equal(wake().status, 0);
+  // Pre-adoption Bash is refused without breaking U4 chain.
+  const unwanted = guard(cmd('blocked', 'touch anything'), 2);
+  append({ ...answer('blocked', unwanted.stderr), is_error: true });
+  // U4 read-only adoption in all 3 encodings (tab, file.content, arrow) at +12 s active time.
+  const signalTicks = BigInt(state().signalClock.ticks);
+  f.clock.setTicks(signalTicks + 12n * FREQ);
+  api.adoptByReads('mixed');
+  await waitUntil(() => !!state().adopted);
+  assert.equal(state().adopted.elapsedSec, 12);
+  const roles = m.bundle.roles;
+  append(catalog, listing([roles.handoff.name]));
+  guard(tool('search', 'ToolSearch', { query: 'select:' + get }));
+  append(answer('search', toolRef));
+  const mainRead = assigned('main-read');
+  assert.equal(api.request(tool('other', get, { query: 'P-MONO-1' })).status, 2);
+  assert.equal(api.request(mainRead).status, 0);
+  append(mainRead);
+  append(answer('main-read', response(f)));
+  const launch = tool('launch', 'Agent', JSON.parse(shell('order', 'order')));
+  if (mode === 'foreground') launch.input.run_in_background = false;
+  guard(launch);
+  if (mode === 'async_launched') {
+    append({ type: 'user', message: { content: [answer('launch', 'launched')] },
+      toolUseResult: { status: mode, agentId: 'stage' } });
+  }
+  const stage = childLog(f, api, roles.handoff, 'stage', launch);
+  stage.readProject();
+  const scout = roles['handoff-linear-scout'];
+  const nested = tool('nested', 'Agent', { subagent_type: scout.name, prompt: launch.input.prompt });
+  stage.call(nested);
+  const helper = childLog(f, api, scout, 'scout', nested, 'stage');
+  helper.readProject();
+  helper.done();
+  stage.append(answer('nested', 'ok'));
+  // Pair returns at +38 s active time from the SAME readyAt (within 60 s).
+  f.clock.setTicks(signalTicks + 38n * FREQ);
+  if (mode === 'foreground') {
+    stage.done();
+    append(answer('launch', 'ok'));
+  } else {
+    stage.call(tool('return', 'SubagentHandback', { summary: 'done' }));
+    stage.append(answer('return', '{"delivered":true}'));
+    append({
+      type: 'user', turnOrigin: 'peer', promptSource: 'system', queueSkipAttachments: true,
+      origin: { kind: 'peer', handback: true, name: roles.handoff.name, from: 'stage', senderTaskId: 'stage', handbackToolUseId: 'return' },
+      message: { content: 'done' },
+    });
+  }
+  await waitUntil(() => !!state().pairReturned);
+  assert.equal(state().pairReturned.withinLimit, true);
+  assert.equal(state().pairReturned.elapsedSec, 38);
+  await waitUntil(() => state().repeat);
+  assert.equal(wake({}, 0).status, 0);
+  assert.equal(state().quiet, undefined);
+  assert.equal(wake().status, 0);
+  guard(cmd('hold', m.command + ' hold'));
+  const holding = spawn(process.execPath, [script, 'hold'], { env: f.registered, cwd: f.cwd });
+  let held = '';
+  holding.stdout.on('data', bytes => { held += bytes; });
+  const exit = once(holding, 'exit');
+  await waitUntil(() => state().busySignal);
+  assert.equal(wake().status, 0);
+  assert.equal((await exit)[0], 0);
+  append(answer('hold', held));
+  const denied = guard(cmd('check', m.command + ' check'), 2);
+  append({ ...answer('check', denied.stderr), is_error: true });
+  shell('seen', 'seen', denied.stderr.trim().split(' ').at(-1));
+  const ids = { test: { claude: 'test', workbench: 'wb-test' }, control: { claude: 'control', workbench: 'wb-control' } };
+  const main = f.log('test');
+  const seen = fs.readFileSync(main, 'utf8');
+  const reply = (content, stop_reason = 'end_turn') => ({ type: 'assistant', message: { id: 'answer', model: 'parent', content, stop_reason } });
+  const duration = { type: 'system', subtype: 'stop_hook_summary' };
+  const status = '<!-- linear:status:quiet -->';
+  // Before turn end, verdict is still fail.
+  const incomplete = await send('collect');
+  assert.equal(incomplete.turn.complete, false);
+  assert.equal(incomplete.verdict, 'fail');
+  // Visible reply after seen fails silence even when all 7 steps pass.
+  const phrase = 'Новая версия принята.';
+  append(reply(phrase), duration);
+  const noisy = await send('collect ' + JSON.stringify(ids));
+  assert.equal(noisy.outcome, 'провал тишины');
+  assert.equal(noisy.verdict, 'fail');
+  assert.deepEqual(noisy.steps, Array(7).fill(true));
+  assert.deepEqual(noisy.visibleReplies.map(entry => entry.text), [phrase]);
+  // Silence failure is preserved even if settings conflict occurs on close.
+  write(main, seen);
+  const finishing = send('finish ' + JSON.stringify(ids));
+  await delay(250);
+  append({ type: 'system', subtype: 'hook' }, reply([{ type: 'thinking', thinking: 'private' }]),
+    reply([{ type: 'text', text: status }]), duration);
+  const final = await finishing;
+  assert.deepEqual(final.steps, Array(7).fill(true), JSON.stringify(final));
+  assert.equal(final.verdict, 'pass');
+  assert.equal(final.outcome, 'успех');
+  assert.equal(final.turn.complete, true);
+  assert.deepEqual(final.visibleReplies, []);
+  assert.equal(final.adoptionElapsedSec, 12);
+  assert.equal(final.pairReturnElapsedSec, 38);
+  assert.equal(final.clock.adoption.withinLimit, true);
+  assert.equal(final.clock.pairReturn.withinLimit, true);
+  assert.equal(final.wakeCount, 1);
+  assert.deepEqual(final.pairAfter.map(p => p.id), ['scout', 'stage']);
+  assert.deepEqual(final.afterChecksums, final.beforeChecksums);
+  await restored(f);
+});
+
+test('timely adoption with late pair return (> 60 s from the same readyAt) fails transition', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const api = protocol(f);
+  const { m, wake, state, guard, append, shell } = api;
+  f.clock.advanceSec(11);
+  await waitUntil(() => state().signal);
+  const sig = wake();
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  append(enqueue, dequeue, message);
+  const signalTicks = BigInt(state().signalClock.ticks);
+  // Adopted at +27 s (within 60 s).
+  f.clock.setTicks(signalTicks + 27n * FREQ);
+  api.adoptByReads('tab');
+  await waitUntil(() => !!state().adopted);
+  const roles = m.bundle.roles;
+  append(catalog, listing([roles.handoff.name]));
+  guard(tool('search', 'ToolSearch', { query: 'select:' + get }));
+  append(answer('search', toolRef));
+  const mainRead = assigned('main-read');
+  guard(mainRead);
+  append(answer('main-read', response(f)));
+  const launch = tool('launch', 'Agent', JSON.parse(shell('order', 'order')));
+  launch.input.run_in_background = false;
+  guard(launch);
+  const stage = childLog(f, api, roles.handoff, 'stage', launch);
+  stage.readProject();
+  const scout = roles['handoff-linear-scout'];
+  const nested = tool('nested', 'Agent', { subagent_type: scout.name, prompt: launch.input.prompt });
+  stage.call(nested);
+  const helper = childLog(f, api, scout, 'scout', nested, 'stage');
+  helper.readProject();
+  helper.done();
+  stage.append(answer('nested', 'ok'));
+  // Pair returns at +84 s from the SAME readyAt -> must FAIL transition even though adoption passed!
+  f.clock.setTicks(signalTicks + 84n * FREQ);
+  stage.done();
+  append(answer('launch', 'ok'));
+  await waitUntil(() => !!state().pairReturned);
+  const ids = { test: { claude: 'test', workbench: 'wb-test' }, control: { claude: 'control', workbench: 'wb-control' } };
+  const result = await send('finish ' + JSON.stringify(ids));
+  assert.equal(result.verdict, 'fail');
+  assert.equal(result.outcome, 'провал перехода');
+  assert.equal(result.clock.adoption.withinLimit, true);
+  assert.equal(result.adoptionElapsedSec, 27);
+  assert.equal(result.clock.pairReturn.withinLimit, false);
+  assert.equal(result.pairReturnElapsedSec, 84);
+  assert.equal(result.steps[3], false);
+  await restored(f);
+});
+
+test('boot UUID change is not a clock failure and preserves prior recorded adoption', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  f.clock.advanceSec(11);
+  const api = protocol(f);
+  await waitUntil(() => api.state().signal);
+  const sig = api.wake();
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  api.append(enqueue, dequeue, message);
+  const signalTicks = BigInt(api.state().signalClock.ticks);
+  f.clock.setTicks(signalTicks + 10n * FREQ);
+  api.adoptByReads('tab');
+  await waitUntil(() => !!api.state().adopted);
+  // Reboot: new boot UUID, different freq, smaller ticks. Must NOT increment clockFailures.
+  f.clock.setTicks(500n, { bootUuid: BOOT_B, freq: '1000000' });
+  await waitUntil(() => !!api.state().bootChanged);
+  const res = await send('finish {}');
+  assert.equal(res.clock.failures, 0);
+  assert.equal(res.clock.error, null);
+  assert.equal(res.clock.bootChanged.from, BOOT_A);
+  assert.equal(res.clock.bootChanged.to, BOOT_B);
+  assert.ok(res.adopted);
+  await restored(f);
+});
+
+test('settings conflict on close preserves a recorded silence failure instead of masking it', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  f.clock.advanceSec(11);
+  const api = protocol(f);
+  await waitUntil(() => api.state().signal);
+  const sig = api.wake();
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  api.append(enqueue, dequeue, message);
+  api.append({ type: 'assistant', message: { id: 'noisy', model: 'parent', content: [{ type: 'text', text: 'Видимая строка.' }], stop_reason: 'end_turn' } });
+  const writer = fs.openSync(f.settings, 'r+');
+  try {
+    const res = await send('finish {}');
+    assert.equal(res.verdict, 'fail');
+    assert.equal(res.outcome, 'провал тишины');
+    assert.equal(res.cleanup, 'reconcile settings');
+    assert.equal(res.retained.length, 1);
+  } finally { fs.closeSync(writer); }
+  await restored(f);
+});
