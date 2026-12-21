@@ -2806,6 +2806,8 @@ the Handoff and scout models and efforts from their actual calls, the project
 UUID and the rejection. Do not copy chats. Missing proof stops the release.
 Keep the previous complete bundle available for rollback. A rollback to a pack
 without Workbench support must revoke readiness and preserve personal edits.
+A repeat full install before publication keeps each profile's original `agents`
+target from the first attempt so rollback and retries never target a moved folder.
 ### Workbench session checks
 
 When Linear Coding Worker updates itself, the running process may remain

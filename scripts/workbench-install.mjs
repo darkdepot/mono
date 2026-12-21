@@ -260,7 +260,9 @@ export function beginWorkbench(location, places) {
       !places.some(now => now.place === p.place)).map(({ kind, place, workbench, workbenchProject }) =>
       ({ kind, place, workbench, ...(workbenchProject ? { workbenchProject } : {}) }));
   }
-  return { previous, productRoot, places, retained, agents: location.profiles, created: [] };
+  const agents = location.profiles.map(({ name, dir, agents: target, identity }) => ({ name, dir, agents: target, identity }));
+  const initialAgents = agents.map(({ name, dir, agents: target, identity }) => ({ name, dir, agents: target, identity }));
+  return { previous, productRoot, places, retained, agents, initialAgents, created: [] };
 }
 
 function switchReady(location, from, to) {
@@ -739,6 +741,7 @@ export function retireWorkbenchPlaces(location, journal, isRemoved, persist) {
   }
   journal.places = (journal.places ?? []).filter(row => !isRemoved(row.place));
   if (Array.isArray(journal.agents)) journal.agents = journal.agents.filter(row => !isRemoved(row.dir));
+  if (Array.isArray(journal.initialAgents)) journal.initialAgents = journal.initialAgents.filter(row => !isRemoved(row.dir));
   if (journal.rollbackPins) {
     for (const key of Object.keys(journal.rollbackPins)) {
       if (isRemoved(key)) delete journal.rollbackPins[key];

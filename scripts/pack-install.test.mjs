@@ -2489,6 +2489,115 @@ test('Workbench first failure with no rollback tag keeps readiness absent and a 
   checkInstalled(f, '1.2.0');
 });
 
+test('MONO-903: repeat full install before publication keeps original agents targets across repairReset and rollback', async t => {
+  // 1. Shared symlink profile + pre-existing agents dir: repairReset preserves original targets and identities.
+  {
+    const f = workbenchFixture(t);
+    for (const dir of [...f.profiles, f.env.CODEX_HOME]) fs.rmSync(dir, { recursive: true });
+    const sharedAgents = path.join(f.profiles[0], 'agents');
+    const depotLink = path.join(f.profiles[1], 'agents');
+    const otherAgents = path.join(f.home, '.claude-other/agents');
+    fs.mkdirSync(sharedAgents, { recursive: true });
+    fs.mkdirSync(f.profiles[1], { recursive: true });
+    fs.mkdirSync(otherAgents, { recursive: true });
+    fs.symlinkSync(sharedAgents, depotLink);
+    f.options.profiles = [f.profiles[1]];
+    f.host.restartWatcher = async () => { throw new Error('watcher offline'); };
+
+    const first = await f.run();
+    assert.equal(first.outcome, 'stopped');
+    assert.match(first.reason, /Повторите полную установку/);
+    assert.equal(fs.existsSync(f.ready), false);
+    const savedProgress = read(f.progress('1.2.0'));
+    assert.equal(savedProgress.workbench.agents.find(r => r.dir === f.profiles[1])?.agents, sharedAgents);
+    assert.equal(savedProgress.workbench.initialAgents.find(r => r.dir === f.profiles[1])?.agents, sharedAgents);
+
+    // 1a. Retargeting the symlink to another profile's agents folder must refuse before any write.
+    f.host.restartWatcher = async () => {};
+    fs.unlinkSync(depotLink);
+    fs.symlinkSync(otherAgents, depotLink);
+    const retargeted = await f.run();
+    assert.equal(retargeted.outcome, 'stopped');
+    assert.match(retargeted.reason, /изменилась папка агентов/);
+    assert.deepEqual(fs.readdirSync(otherAgents), []);
+
+    // 1b. Replacing the symlink with a local agents directory must also refuse.
+    fs.unlinkSync(depotLink);
+    fs.mkdirSync(depotLink);
+    const localReplaced = await f.run();
+    assert.equal(localReplaced.outcome, 'stopped');
+    assert.match(localReplaced.reason, /изменилась папка агентов/);
+    assert.deepEqual(fs.readdirSync(depotLink), []);
+    fs.rmdirSync(depotLink);
+    fs.symlinkSync(sharedAgents, depotLink);
+
+    // 1c. Swapping the pre-existing physical agents directory at the same path must refuse (different [dev, ino]).
+    fs.renameSync(sharedAgents, sharedAgents + '-saved');
+    fs.mkdirSync(sharedAgents);
+    const swappedDir = await f.run();
+    assert.equal(swappedDir.outcome, 'stopped');
+    assert.match(swappedDir.reason, /изменилась папка агентов/);
+    assert.deepEqual(fs.readdirSync(sharedAgents), []);
+    fs.rmdirSync(sharedAgents);
+    fs.renameSync(sharedAgents + '-saved', sharedAgents);
+
+    // 1d. A second failure still preserves original targets for rollback and the third attempt succeeds.
+    f.host.restartWatcher = async () => { throw new Error('watcher offline twice'); };
+    const secondFail = await f.run();
+    assert.equal(secondFail.outcome, 'stopped');
+    assert.deepEqual(fs.readdirSync(sharedAgents), []);
+    assert.equal(read(f.progress('1.2.0')).workbench.agents.find(r => r.dir === f.profiles[1])?.agents, sharedAgents);
+
+    f.host.restartWatcher = async () => {};
+    const finished = await f.run();
+    assert.equal(finished.outcome, 'installed', finished.reason ?? JSON.stringify(finished));
+    checkInstalled(f, '1.2.0');
+  }
+
+  // 2. Initially absent agents dir removed after repairReset: changing it to a symlink refuses, restoring path succeeds.
+  {
+    const f = workbenchFixture(t);
+    for (const dir of [...f.profiles, f.env.CODEX_HOME]) fs.rmSync(dir, { recursive: true });
+    f.options.profiles = [f.profiles[1]];
+    f.host.restartWatcher = async () => { throw new Error('watcher offline'); };
+    const failed = await f.run();
+    assert.equal(failed.outcome, 'stopped');
+    const mainAgents = path.join(f.profiles[0], 'agents');
+    const depotAgents = path.join(f.profiles[1], 'agents');
+    assert.deepEqual(fs.readdirSync(depotAgents), []);
+    fs.rmdirSync(depotAgents);
+
+    // Pointing the originally-local profile to the other profile's agents folder must be refused.
+    fs.symlinkSync(mainAgents, depotAgents);
+    f.host.restartWatcher = async () => {};
+    const switched = await f.run();
+    assert.equal(switched.outcome, 'stopped');
+    assert.match(switched.reason, /изменилась папка агентов/);
+
+    // Removing the symlink restores the original path target and lets full retry recreate the directory.
+    fs.unlinkSync(depotAgents);
+    const okRetry = await f.run();
+    assert.equal(okRetry.outcome, 'installed', okRetry.reason ?? JSON.stringify(okRetry));
+    checkInstalled(f, '1.2.0');
+  }
+
+  // 3. --remove-place on retry after repairReset prunes both agents and initialAgents cleanly.
+  {
+    const f = workbenchFixture(t);
+    for (const dir of [...f.profiles, f.env.CODEX_HOME]) fs.rmSync(dir, { recursive: true });
+    f.options.profiles = [f.profiles[1]];
+    f.host.restartWatcher = async () => { throw new Error('watcher offline'); };
+    const failed = await f.run();
+    assert.equal(failed.outcome, 'stopped');
+    f.host.restartWatcher = async () => {};
+    const trimmed = await f.run({ removePlaces: [f.profiles[1]] });
+    assert.equal(trimmed.outcome, 'installed', trimmed.reason ?? JSON.stringify(trimmed));
+    const finalProgress = read(f.progress('1.2.0'));
+    assert.deepEqual(finalProgress.workbench.agents.map(r => r.dir), [f.profiles[0]]);
+    assert.deepEqual(finalProgress.workbench.initialAgents.map(r => r.dir), [f.profiles[0]]);
+  }
+});
+
 test('Workbench rollback on a same-tag repeat refreshes the proof of both recovered caches', async t => {
   const f = workbenchFixture(t);
   const result = await f.run();

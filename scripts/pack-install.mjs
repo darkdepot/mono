@@ -1314,9 +1314,17 @@ async function installMultiPlace(input, overrides = {}) {
             progress.phase = 'install';
             delete progress.reason;
             delete progress.workbench.target;
-            // All owned files were handled. A full repair may have to
-            // recreate a now empty directory, unlike an interrupted write.
-            delete progress.workbench.agents;
+            // All owned files were handled. Restore each profile's initial agents
+            // target (and pre-install identity, or null if created during run 1)
+            // so a full repair can recreate a newly empty dir without losing
+            // where each profile's roles folder originally pointed.
+            if (Array.isArray(progress.workbench.initialAgents)) {
+              progress.workbench.agents = progress.workbench.initialAgents.map(({ name, dir, agents, identity }) =>
+                ({ name, dir, agents, identity }));
+            } else if (Array.isArray(progress.workbench.agents)) {
+              progress.workbench.agents = progress.workbench.agents.map(({ name, dir, agents }) =>
+                ({ name, dir, agents, identity: null }));
+            }
             delete progress.workbench.rollbackPins;
             delete progress.workbench.restoredPins;
             progress.workbench.intentOffset = progress.intents.length;
