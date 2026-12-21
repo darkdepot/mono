@@ -84,6 +84,56 @@ esac
   assert.equal(codex.status, 0, codex.stderr);
 });
 
+for (const origin of ["live", "exited", "unknown"]) test("MONO-932: direct skills-run.mjs Claude origin " + origin, t => {
+  const { scratch, env } = fixture(t);
+  const cwd = origin === "unknown" ? path.join(scratch, ".linear/local-coding-worker/worktrees/test") : scratch;
+  fs.mkdirSync(cwd, { recursive: true });
+  const stub = workerProcessStub(scratch);
+  if (origin !== "live") fs.writeFileSync(stub, fs.readFileSync(stub, "utf8").replace("98765001 /bin/sh", "1 /bin/sh"));
+  env.HOME = scratch;
+  const run = (...args) => spawnSync(process.execPath, ["--import", stub, ...args], { env, cwd, encoding: "utf8" });
+  const skillsRun = fileURLToPath(new URL("./skills-run.mjs", import.meta.url));
+  const outputDir = path.join(scratch, "run-out");
+  const reqFile = path.join(scratch, "single-request.json");
+  fs.writeFileSync(path.join(scratch, "VERSION"), "0.75.6\n");
+  const writeReq = host => fs.writeFileSync(reqFile, JSON.stringify({
+    host,
+    cwd,
+    packRoot: scratch,
+    outputDir,
+  }));
+
+  writeReq("claude");
+  const claudeRes = run(skillsRun, reqFile);
+  if (origin === "exited") {
+    // Passes the Workbench origin guard and reaches normal request validation (not refused as Workbench).
+    assert.equal(claudeRes.status, 2);
+    assert.doesNotMatch(claudeRes.stderr, /Workbench|источник.*Linear/);
+    const parsed = JSON.parse(claudeRes.stdout);
+    assert.equal(parsed.status, "unverified");
+    assert.match(parsed.reason, /scenario prompt/);
+    return;
+  }
+  assert.equal(claudeRes.status, 2, claudeRes.stderr);
+  assert.match(claudeRes.stderr, origin === "live" ? /чат.*Workbench/ : /источник.*Linear/);
+  assert.match(claudeRes.stderr, /запустите в терминале вне Workbench/);
+  assert.equal(claudeRes.stdout, "");
+  assert.equal(fs.existsSync(outputDir), false, "outputDir must not be created on Workbench origin refusal");
+
+  // Direct runClaude() export is also guarded when called programmatically.
+  const directRes = run("-e", `import(${JSON.stringify(new URL("./skills-run.mjs", import.meta.url).href)}).then(m => m.runClaude({ host: "claude", cwd: ${JSON.stringify(cwd)}, packRoot: ${JSON.stringify(scratch)}, outputDir: ${JSON.stringify(outputDir)} }))`);
+  assert.notEqual(directRes.status, 0);
+  assert.match(directRes.stderr, origin === "live" ? /чат.*Workbench/ : /источник.*Linear/);
+  assert.match(directRes.stderr, /запустите в терминале вне Workbench/);
+  assert.equal(fs.existsSync(outputDir), false);
+
+  // Codex-only single scenario is not blocked by the Claude Workbench guard.
+  writeReq("codex");
+  const codexRes = run(skillsRun, reqFile);
+  assert.doesNotMatch(codexRes.stderr, /Workbench|источник.*Linear/);
+  assert.equal(JSON.parse(codexRes.stdout).status, "unverified");
+});
+
 test("the plan puts every check on exactly one machine and is stable", (t) => {
   const { run } = fixture(t);
   const whole = listPlan(run, 1);

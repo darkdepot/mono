@@ -2921,7 +2921,8 @@ receipt before publication. A pause needs a separate continuation.
 
 ## Validation
 
-Run full verification and Claude scenario suites from a terminal outside Workbench.
+Run full verification and Claude scenario runs (`skills-suite.mjs`, `skills-run.mjs`)
+from a terminal outside Workbench.
 The host check runs before any checks or scenarios. A Codex-only suite may run
 inside Workbench. For Codex Design use a separate test home with memory at
 `<home>/.mono-agent-workflow/design/<product>/memory.md`. Design and subsequent

@@ -324,6 +324,13 @@ Suite выполняет следующий сценарий в том же пр
 `node scripts/skills-run.mjs <request.json>` запускает один сценарий;
 `node scripts/skills-trace.mjs <request.json>` и
 `node scripts/skills-probe.mjs <request.json>` проверяют нативный текстовый след.
+Сценарии на хосте `claude` (`skills-suite.mjs` и `skills-run.mjs`) нельзя
+запускать из чата Linear Workbench: в дереве процессов Worker проверка
+`agent-launch.mjs` принимает процесс этапа за сессию Workbench и не пускает
+разведчиков. Оба скрипта отказывают до создания `outputDir` и первого хода
+(«запустите в терминале вне Workbench»); в `mono:qa` запускай проверки скиллов
+на Claude только из терминала вне Workbench (чистые прогоны `codex` работают и
+из Workbench).
 Поля запроса: host, абсолютные cwd/packRoot/outputDir, authFile для Codex,
 mcpServers.monotest, workspaceProof и scenario={prompt,brief,expectedReplies,allowedTools}.
 Пример подключения: monotest={url:"https://example.test/mcp"}; proof задаёт

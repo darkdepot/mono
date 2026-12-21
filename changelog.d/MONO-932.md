@@ -1,0 +1,1 @@
+Прямой запуск сценария Claude через `scripts/skills-run.mjs` (`runScenario` и `runClaude`) отказывает из чата Workbench до создания `outputDir` и старта, как `scripts/skills-suite.mjs` и `scripts/verify.mjs`; правило запуска проверок скиллов Claude вне Workbench добавлено в `references/qa-skills.md`.
