@@ -3812,3 +3812,105 @@ test('MONO-830: confirm-publication passes after completed parallel QA reads in 
     }
   }
 });
+
+test('MONO-826: hook blocks QA video prepare, PUT and attach when parent observes duplicate or modified reports, but allows missing video on valid report', async t => {
+  const f = fixture(t, 'claude', 'qa');
+  const head = '1'.repeat(40);
+  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
+  const expected = { ...qa.expected, workbench: ok(f.run([wb, 'product'])).workbench,
+    project, issueId: issue, projectId: project, scope: 'task' };
+  const command = (name, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), name,
+    '--root', f.root, '--issue', task.id, '--head', head, ...args]);
+  f.parent.push(use('assigned-qa', linear + 'get_issue', { id: task.id }), answer('assigned-qa', task));
+  f.sync();
+  ok(command('publish', '--part', 'expected', '--file', write(path.join(f.root, 'expected.json'), expected)));
+  const start = ok(f.launch());
+  const opened = ok(f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'launch-claude', '--config', f.file,
+    '--root', f.root, '--issue', task.id, '--head', head, '--definition', start.definition, '--name', start.name,
+    '--session-started', start.started, '--recording', 'cast', ...f.before]));
+  const started = opened.launch;
+  const check = cmd => command(cmd, '--launch-id', started.id, '--agent-id', f.agent, '--log', f.base(f.agent) + '.jsonl');
+  const user = content => ({ type: 'user', message: { content } });
+  const send = (id, message) => {
+    f.parent.push(use(id, 'SendMessage', { to: f.agent, message }), answer(id, { success: true, resumedAgentId: f.agent }));
+    f.child.push(user(message));
+  };
+  const reply = text => ({ type: 'assistant', effort: f.role.effort, message: { model: f.role.model,
+    stop_reason: 'end_turn', content: [{ type: 'text', text }] } });
+
+  f.call.input.prompt = 'mono-qa launch: ' + started.id + '\nmono-qa scope: task ' + head + '\n' + start.order;
+  f.parent.push(f.call, answer('launch', { agentId: f.agent }));
+  f.child.push(original(f.call.input.prompt), reply('Готов'));
+  send('assignment', 'mono-qa check: ' + started.id + '\nmono-qa video: ' + started.mainVideo + '\nВыполни mono:qa');
+  f.action(use('r-key', linear + 'get_issue', { id: task.id }), task);
+  f.action(use('r-uuid', linear + 'get_issue', { id: issue }), task);
+  qa.config = readGateConfig(f.file);
+  qa.mainVideo = started.mainVideo;
+  writeFixtureVideo(qa.mainVideo);
+  const report = fixtureReport(qa, opened);
+  publishPassFile({ ...qa, part: 'report', value: report });
+  if (opened.progress) assert.equal(settlePass(qa).action, 'closed');
+  f.child.push(use('hb', 'SubagentHandback', { message: '\n`````json\n' + JSON.stringify(report) + '\n`````' }),
+    answer('hb', { success: true, message: 'ok' }));
+  f.sync();
+
+  const turn = ok(check('publication-claude-begin'));
+  send('pub-1', turn.prompt);
+  const body = formatQaPublication({ ...qa, launchId: started.id });
+  const title = path.basename(qa.mainVideo);
+  const upload = { issue, filename: title, contentType: 'application/x-asciicast', size: fs.statSync(qa.mainVideo).size };
+  const server = await attachmentService(t, upload);
+  const { prepared } = server;
+  const { assetUrl, uploadRequest } = prepared;
+  const headers = Object.entries(uploadRequest.headers).map(([k, v]) => '-H ' + shellWord(k + ': ' + v));
+  const put = ['curl -fsS -X PUT --data-binary', shellWord('@' + qa.mainVideo), ...headers,
+    "-o /dev/null -w '%{http_code}'", shellWord(uploadRequest.url)].join(' ');
+
+  // Tester sees empty comments and no attachments.
+  f.action(use('t-list', linear + 'list_comments', { issueId: issue }), { comments: [], hasNextPage: false });
+  f.action(use('t-issue', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
+  const baseParent = f.parent.length;
+
+  // Between tester's read and upload, parent observes duplicate or modified QA report -> prepare is blocked.
+  for (const bad of [
+    [{ id: other, body }, { id: issue, body }],
+    [{ id: other, body: 'changed ' + started.id }],
+  ]) {
+    f.parent.push(use('p-bad', linear + 'list_comments', { issueId: issue }), answer('p-bad', { comments: bad, hasNextPage: false }));
+    f.sync();
+    f.action(use('blocked-prep', linear + 'prepare_attachment_upload', upload), null, /неоднозначный или изменённый отчёт QA/);
+    f.parent.splice(baseParent);
+    f.sync();
+  }
+  assert.equal(f.stats.writes, 0);
+
+  // Control: parent observes the exact single valid report while video is missing -> prepare succeeds.
+  f.parent.push(use('p-ok', linear + 'list_comments', { issueId: issue }),
+    answer('p-ok', { comments: [{ id: other, body, parentId: null }], hasNextPage: false }));
+  f.sync();
+  f.action(use('no-dup-comment', linear + 'save_comment', { issueId: issue, body }), null, /уже опубликован/);
+  f.action(use('prep-ok', linear + 'prepare_attachment_upload', upload), prepared);
+
+  // If parent later sees a duplicate/modified report before PUT or attach, both PUT and attach are blocked.
+  const afterPrepParent = f.parent.length;
+  f.parent.push(use('p-dup-late', linear + 'list_comments', { issueId: issue }),
+    answer('p-dup-late', { comments: [{ id: other, body }, { id: issue, body }], hasNextPage: false }));
+  f.sync();
+  f.action(use('blocked-put', 'Bash', { command: put }), null, /неоднозначный или изменённый отчёт QA/);
+  f.parent.splice(afterPrepParent);
+  f.sync();
+
+  // With only the single valid report observed, PUT and create_attachment_from_upload succeed.
+  f.action(use('put-ok', 'Bash', { command: put }));
+  f.child.push({ ...answer('put-ok', {}), content: '201' });
+  f.sync();
+  f.parent.push(use('p-mod-late', linear + 'list_comments', { issueId: issue }),
+    answer('p-mod-late', { comments: [{ id: other, body: 'changed ' + started.id }], hasNextPage: false }));
+  f.sync();
+  f.action(use('blocked-attach', linear + 'create_attachment_from_upload', { issue, title, assetUrl }),
+    null, /неоднозначный или изменённый отчёт QA/);
+  f.parent.splice(afterPrepParent);
+  f.sync();
+  f.action(use('attach-ok', linear + 'create_attachment_from_upload', { issue, title, assetUrl }),
+    { id: server.resource.id, url: assetUrl, title });
+});

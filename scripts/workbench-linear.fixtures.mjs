@@ -750,3 +750,57 @@ test('MONO-830: completed parallel QA reads in an earlier turn do not block conf
     okRes('p1', validIssue), okRes('p2', validIssue),
   ]), /неоднозначный порядок чтения QA/);
 });
+
+test('MONO-826: contradictory parent list_comments stops QA video upload preparation, PUT and attach while allowing missing video on valid report', () => {
+  const launch = { id: 'launch-826', mainVideo: '/tmp/pass/recording.cast' };
+  const body = 'report ' + launch.id;
+  const c1 = '00000000-0000-4000-a000-000000000821';
+  const c2 = '00000000-0000-4000-a000-000000000822';
+  const assetUrl = 'https://uploads.linear.app/sample/recording.cast';
+  const uploadRequest = { method: 'PUT', url: 'https://storage.googleapis.com/uploads.linear.app/sample/recording.cast?sig=1', headers: { 'Content-Type': 'application/x-asciicast' } };
+  const prepared = { issueId: issue, assetUrl, uploadRequest, finalize: { tool: 'create_attachment_from_upload', input: { issue, assetUrl, title: 'recording.cast' } } };
+  const qaTarget = { ...target, issue: task.id, issueId: issue };
+  const prepArgs = { issue, filename: 'recording.cast', contentType: 'application/x-asciicast', size: 12 };
+  const attachArgs = { issue, assetUrl, title: 'recording.cast' };
+
+  function makeScope(testerComments = []) {
+    const s = linearScope(binding, qaTarget, 'qa', launch, () => body);
+    s.result('get_issue', { id: task.id }, { ...task, attachments: [] });
+    s.result('get_issue', { id: issue }, { ...task, attachments: [] });
+    s.result('list_comments', { issueId: issue }, { comments: testerComments, hasNextPage: false });
+    return s;
+  }
+
+  // Contradictory parent observations block prepare, PUT (checkUpload), and create_attachment_from_upload.
+  for (const [label, parentPages, testerComments] of [
+    ['duplicate in one page', [[{ id: c1, body }, { id: c2, body }]], []],
+    ['duplicate across two pages', [[{ id: c1, body }], [{ id: c2, body }]], []],
+    ['modified report text', [[{ id: c1, body: 'edited ' + launch.id }]], []],
+    ['threaded report comment', [[{ id: c1, body, parentId: team }]], []],
+    ['different comment id from tester snapshot', [[{ id: c2, body }]], [{ id: c1, body }]],
+  ]) {
+    // 1. Conflict observed before prepare_attachment_upload.
+    const s1 = makeScope(testerComments);
+    for (const comments of parentPages) s1.outside('list_comments', { issueId: issue }, { comments, hasNextPage: false });
+    assert.throws(() => s1.check('prepare_attachment_upload', prepArgs), /неоднозначный или изменённый отчёт QA/, label + ' (prepare)');
+
+    // 2. Conflict observed between prepare and Bash PUT / create_attachment_from_upload.
+    const s2 = makeScope(testerComments);
+    s2.check('prepare_attachment_upload', prepArgs);
+    s2.result('prepare_attachment_upload', prepArgs, prepared);
+    for (const comments of parentPages) s2.outside('list_comments', { issueId: task.id }, { comments, hasNextPage: false });
+    assert.throws(() => s2.checkUpload('recording.cast'), /неоднозначный или изменённый отчёт QA/, label + ' (put)');
+    assert.throws(() => s2.check('create_attachment_from_upload', attachArgs), /неоднозначный или изменённый отчёт QA/, label + ' (attach)');
+  }
+
+  // Control: parent sees the exact single valid report while video is still missing -> upload succeeds, duplicate comment still blocked.
+  for (const testerComments of [[], [{ id: c1, body }]]) {
+    const s = makeScope(testerComments);
+    s.outside('list_comments', { issueId: issue }, { comments: [{ id: c1, body, parentId: null }], hasNextPage: false });
+    assert.throws(() => s.check('save_comment', { issueId: issue, body }), /уже опубликован/);
+    assert.doesNotThrow(() => s.check('prepare_attachment_upload', prepArgs));
+    s.result('prepare_attachment_upload', prepArgs, prepared);
+    assert.doesNotThrow(() => s.checkUpload('recording.cast'));
+    assert.doesNotThrow(() => s.check('create_attachment_from_upload', attachArgs));
+  }
+});
