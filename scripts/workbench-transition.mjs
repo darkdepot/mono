@@ -866,7 +866,13 @@ function supervise(file) {
       result = { ...result, verdict: 'fail', retained, cleanup: cleanupNote };
     }
     const expectedChecksums = result.beforeChecksums ?? beforeChecksums;
-    const afterChecksums = m ? checksumsFor(m.settings) : null;
+    let afterChecksums = null;
+    if (m) {
+      try { afterChecksums = checksumsFor(m.settings); }
+      catch (error) {
+        result = { ...result, verdict: 'fail', checksumMismatch: true, error: result.error ?? error.message };
+      }
+    }
     if (afterChecksums) result = { ...result, afterChecksums };
     if (expectedChecksums && afterChecksums && !isDeepStrictEqual(afterChecksums, expectedChecksums)) {
       result = { ...result, verdict: 'fail', checksumMismatch: true };

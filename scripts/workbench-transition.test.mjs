@@ -1701,4 +1701,27 @@ test('pre-Read auto-mode Bash denial and modifying ~/.claude/settings.json durin
   // Restore primarySettings before restored(f2) verifies cleanup.
   write(f2.primarySettings, '{"primary":"untouched"}\n');
   await restored(f2);
+
+  // 3) Unreadable HOME (0300) prevents enumerating other profiles and must fail closed (never pass).
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const f3 = fixture(t, { profileName: 'claude-depot', touchPrimary: true });
+    fs.chmodSync(f3.home, 0o300);
+    try {
+      const prepFail = f3.run('prepare', f3.start);
+      assert.equal(prepFail.status, 1);
+    } finally {
+      fs.chmodSync(f3.home, 0o700);
+    }
+    const b3 = await begin(t, f3);
+    await b3.send('signal');
+    fs.chmodSync(f3.home, 0o300);
+    try {
+      const midFail = await b3.send('finish {}');
+      assert.equal(midFail.verdict, 'fail');
+      assert.equal(midFail.checksumMismatch, true);
+    } finally {
+      fs.chmodSync(f3.home, 0o700);
+    }
+    await restored(f3);
+  }
 });

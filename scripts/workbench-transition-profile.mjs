@@ -99,8 +99,7 @@ export function verifyClockBeforePause() {
 
 function otherProfileSettings(selectedDir) {
   const result = {};
-  let entries;
-  try { entries = fs.readdirSync(home); } catch { return result; }
+  const entries = fs.readdirSync(home);
   for (const entry of entries.sort()) {
     if (!entry.startsWith('.') || !validProfile(entry.slice(1))) continue;
     const dir = path.join(home, entry);
