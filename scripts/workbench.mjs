@@ -10,7 +10,7 @@ import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { checkWorkbenchRole } from './workbench-roles.mjs';
 import { home, root, probeRoot, hostKind, workbenchSession, processBudget, diagnostic } from './workbench-host.mjs';
 import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, qaHistory, requireTools, timeline } from './workbench-log.mjs';
-import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
+import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication, verifiedQaPublicationStart } from './qa-publication.mjs';
 import { isWrite, linearScope, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, NOT_INSTALLED, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
@@ -645,7 +645,7 @@ function linked(ctx, entry, expected, complete = false) {
   return { target: assigned, call, parent: caller.log, observations };
 }
 
-function checkQa(ctx, entry, call, current, expectedLaunch, publication) {
+function checkQa(ctx, entry, call, current, expectedLaunch, publication, reconcile) {
   const [marker, binding] = call.input.prompt.split(/\r?\n/u);
   const id = /^mono-qa launch: ([\da-f-]+)$/.exec(marker)?.[1];
   const [, scope, head] = /^mono-qa scope: (task|project) ([a-f\d]{40})$/.exec(binding) ?? [];
@@ -660,7 +660,7 @@ function checkQa(ctx, entry, call, current, expectedLaunch, publication) {
   const end = current ? rows.indexOf(current.call.row) : rows.length;
   const instructions = entry.log.instructions.filter(row => rows.indexOf(row) < end);
   const messages = instructions.map(userText);
-  const matches = prompt => exactMessage(instructions.at(-1), prompt);
+  const matches = (prompt, row = instructions.at(-1)) => exactMessage(row, prompt);
   if (publication) need(matches(publication.prompt), 'нет поручения подтверждаемого хода публикации QA');
   need(messages.some(m => m.split(/\r?\n/u)[0] === marker), 'нет запуска в журнале QA');
   const assigned = messages.slice(1).some(m => m.split(/\r?\n/u).includes('mono-qa check: ' + id) &&
@@ -670,10 +670,17 @@ function checkQa(ctx, entry, call, current, expectedLaunch, publication) {
     const op = current.call.name.slice('mcp__linear__'.length);
     if (isWrite(op) && entry.role.tools.includes(current.call.name)) checkWorkbenchPublication(identity, launch, entry.agent, op, current.call.input, matches);
   }
+  let linearFromTurn = 0;
+  if (launch.mode === 'given-version') {
+    const start = verifiedQaPublicationStart(identity, launch, entry.agent, instructions, matches, { live: Boolean(current), reconcile: Boolean(reconcile) });
+    linearFromTurn = start < Infinity &&
+      !messages.slice(start).some(m => m.split(/\r?\n/u).some(line => line.startsWith('mono-qa check: ')))
+      ? start : Infinity;
+  }
   function checkPut(event, prepared) {
     if (event === current?.call) checkWorkbenchPublication(identity, launch, entry.agent, 'prepare_attachment_upload', prepared, matches);
   }
-  return { launch, mayGreet: !assigned, publicationBody: () => formatQaPublication(identity), checkPut };
+  return { launch, mayGreet: !assigned, publicationBody: () => formatQaPublication(identity), checkPut, linearFromTurn };
 }
 
 function inspect(ctx, agent, name, input, expected, launch, publication, reconcile) {
@@ -688,7 +695,7 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   const linearScout = id.endsWith('-linear-scout');
   const verified = linearScout ? null : proof(ctx, entry);
   const events = current ? [...current.prior, current.call] : log.events;
-  const qa = id === 'qa' && ctx.bundle.mode === 'work' && checkQa(ctx, entry, call, current, launch, publication);
+  const qa = id === 'qa' && ctx.bundle.mode === 'work' && checkQa(ctx, entry, call, current, launch, publication, reconcile);
   replay(events, { id, role, bundle: ctx.bundle, target, ...observations, complete: !current, reconcile, ...qa });
   const evidence = verified ?? proof(ctx, entry);
   if (ctx.bundle.mode === 'probe') {

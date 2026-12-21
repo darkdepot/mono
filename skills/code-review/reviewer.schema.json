@@ -75,12 +75,111 @@
         ],
         "additionalProperties": false
       }
+    },
+    "separateIssues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "class": {
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          },
+          "anchor": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "title": {
+            "type": "string"
+          },
+          "trigger": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string"
+          },
+          "whyNeeded": {
+            "type": "string"
+          },
+          "danger": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "weight": {
+            "type": "string",
+            "enum": [
+              "P0",
+              "P1",
+              "P2",
+              "P3"
+            ]
+          },
+          "origin": {
+            "type": "string",
+            "enum": [
+              "task",
+              "preexisting"
+            ]
+          }
+        },
+        "required": [
+          "class",
+          "file",
+          "anchor",
+          "line",
+          "title",
+          "trigger",
+          "evidence",
+          "whyNeeded",
+          "danger",
+          "weight",
+          "origin"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "simplifications": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "title": {
+            "type": "string"
+          },
+          "suggestion": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "line",
+          "title",
+          "suggestion"
+        ],
+        "additionalProperties": false
+      }
     }
   },
   "required": [
     "completed",
     "reviewedFiles",
-    "findings"
+    "findings",
+    "separateIssues",
+    "simplifications"
   ],
   "additionalProperties": false
 }

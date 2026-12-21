@@ -327,12 +327,14 @@ export function readHeadChecks(repo, head, { timeoutMs = 15_000 } = {}) {
     .filter(check => check?.__typename === 'CheckRun' && check.checkSuite?.app?.slug === 'github-actions')
     .map(check => ({ ...check, head: check.checkSuite?.commit?.oid }));
 }
+const isSeparateIssue = finding => finding.section === 'separate-issue' && finding.unchecked === true &&
+  finding.danger === false && ['P2', 'P3'].includes(finding.gateWeight ?? finding.weight);
 // The first round keeps its normal fix pass. From the convergence limit onward,
 // every open non-dangerous finding becomes a required successor to file after merge.
 export function roundOutcome(record, round, strict = false) {
   const open = leftover(record);
   const threshold = strict && round >= ROUND_LIMIT;
-  const successor = finding => threshold || finding.outOfContract ||
+  const successor = finding => threshold || finding.outOfContract || isSeparateIssue(finding) ||
     (finding.origin === 'pre-existing' && finding.outcome !== 'unresolved') ||
     (finding.unchecked === true && ['P2', 'P3'].includes(finding.gateWeight ?? finding.weight));
   const blockers = open.some(finding => blocksReviewLanding(finding) || !successor(finding));
@@ -340,15 +342,24 @@ export function roundOutcome(record, round, strict = false) {
   const flags = raisedRisk || record.findings.some(finding => finding.outOfContract);
   const notes = [threshold && (open.length || flags) && `review has not converged after ${ROUND_LIMIT} rounds`, raisedRisk && 'review raised the risk'].filter(Boolean);
   const warning = notes.length ? { warning: `warning: ${notes.join('; ')}` } : {};
+  const simplifications = record.simplifications?.length ? { simplifications: record.simplifications } : {};
   if (!['clean', 'not-converged'].includes(record.outcome) || blockers)
-    return { outcome: blockers && record.outcome === 'clean' ? 'not-converged' : record.outcome, successors: [], ...warning };
-  if (!open.length) return { outcome: 'clean', successors: [], ...warning };
+    return { outcome: blockers && record.outcome === 'clean' ? 'not-converged' : record.outcome, successors: [], ...simplifications, ...warning };
+  if (!open.length) return { outcome: 'clean', successors: [], ...simplifications, ...warning };
   const priority = item => threshold && item.members.some(finding => finding.origin !== 'pre-existing' && !finding.outOfContract &&
     ['P0', 'P1'].includes(finding.gateWeight ?? finding.weight));
   const ordered = openItems(open).sort((a, b) => Number(priority(b)) - Number(priority(a)));
-  return { outcome: 'clean-with-successors', successors: ordered.map(item => ({ key: item.key, origin: item.origin,
-    ...(item.members.length > 1 ? { keys: item.members.map(finding => finding.key) } : {}),
-    line: `${threshold || item.members.some(finding => finding.outOfContract || (finding.danger !== false && finding.weight !== 'P3')) ? 'must-file ' : ''}${findingLine(item)}` })), ...warning };
+  return { outcome: 'clean-with-successors', successors: ordered.map(item => {
+    const separate = item.members.find(isSeparateIssue);
+    const mustFile = threshold || Boolean(separate) || item.members.some(finding => finding.outOfContract || (finding.danger !== false && finding.weight !== 'P3'));
+    return {
+      key: item.key,
+      origin: item.origin,
+      ...(item.members.length > 1 ? { keys: item.members.map(finding => finding.key) } : {}),
+      ...(separate ? { section: 'separate-issue', ...(separate.whyNeeded ? { whyNeeded: separate.whyNeeded } : {}) } : {}),
+      line: `${mustFile ? 'must-file ' : ''}${findingLine(item)}`,
+    };
+  }), ...simplifications, ...warning };
 }
 function reviewRefusal(review, host = false, risk = undefined, ciPinned = false) {
   if (review.outcome === 'refused') return /review round limit|extraRound|extra round/.test(review.reason ?? '')
@@ -855,6 +866,8 @@ export function validatePreflight(receipt, head, base, options = {}) {
   });
   requireThat(verdict.ok, verdict.reason);
   const successors = receipt.review.successors ?? [], worker = receipt.review.workerVerification;
+  const simplifications = receipt.review.simplifications ?? receipt.review.record?.simplifications ?? [];
+  const simplifyNote = simplifications.length ? `; Можно проще: ${simplifications.map(item => `${item.file}:${item.line} ${item.title}`).join('; ')}` : '';
   const host = verdict.host;
   const fixes = receipt.review.ciVerified ? ', fixes after it confirmed by CI verification,' :
     receipt.review.hostVerified && verdict.ci ? ', fixes after it confirmed by validate and macOS tests,' :
@@ -863,7 +876,7 @@ export function validatePreflight(receipt, head, base, options = {}) {
   const proofLabel = verdict.source === "ci" ? `CI (${verdict.ci.check} #${verdict.ci.runId}) ` :
     verdict.ci ? 'CI and macOS ' : host ? 'host ' : '';
   return `review ${receipt.review.outcome} (${roundText(receipt.review.round, receipt.review.startedAt ? limit : receipt.review.attemptLimit ?? limit, strictPath(receipt.risk, limit))})${fixes} and ${proofLabel}verification verified on head` +
-    (successors.length ? `; successor candidates: ${successors.map(item => item.line).join('; ')}` : '') + screen + sizeNote(receipt) + (receipt.review.warning ? `; ${receipt.review.warning}` : '') + roundElapsed(receipt.review);
+    (successors.length ? `; successor candidates: ${successors.map(item => item.line).join('; ')}` : '') + simplifyNote + screen + sizeNote(receipt) + (receipt.review.warning ? `; ${receipt.review.warning}` : '') + roundElapsed(receipt.review);
 }
 // Unified post-work size rule (P-MONO-425 U4, U6): counts lines with tests (excluding lockfiles,
 // snapshots, generated and binary files), reports forecast/actual/test share on every review line,
@@ -1306,12 +1319,13 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     const last = receiptHistory(request.evidenceRoot, request.pins.file).filter(receipt => receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true)
       .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1)?.review ?? null;
     const lastRecord = dropCi && hasOpenCi(last?.record) ? dropGreenCiFindings(last.record, loadHeadChecks(), head) : (last?.record ?? null);
-    const older = leftover(lastRecord).filter(finding => finding.origin === 'pre-existing' || finding.outOfContract);
+    const older = leftover(lastRecord).filter(finding => finding.origin === 'pre-existing' || finding.outOfContract || isSeparateIssue(finding));
     const successors = last?.successors?.length ? last.successors : roundOutcome({ outcome: 'clean', findings: older }, ROUND_LIMIT).successors;
     const proof = verdict?.source === "ci" ? { ciVerified: true }
       : (verdict ? verdict.host : hostVerify) ? { hostVerified: true }
       : { workerVerification: workerCheck };
     return { outcome: successors.length ? 'clean-with-successors' : 'clean', spent: false, round: prior.spent, successors,
+      ...(last?.simplifications?.length ? { simplifications: last.simplifications } : {}),
       ...(last?.startedAt ? { startedAt: last.startedAt } : {}),
       record: lastRecord, ...proof };
   }

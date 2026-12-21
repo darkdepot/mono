@@ -315,16 +315,24 @@ export function prRemarkFindings(remarks = []) {
       danger: remark.urgent ? null : false, dangerMaximum: remark.urgent ? null : false, firstSeenHead: remark.head, lastCheckedHead: remark.head, afterFirstRound: false };
   });
 }
-function validateFinding(finding) {
-  exact(finding, ['class', 'file', 'anchor', 'line', 'title', 'trigger', 'evidence', ...['danger', 'weight', 'origin'].filter(key => Object.hasOwn(finding, key))]);
+function validateFinding(finding, { requireWhyNeeded = false } = {}) {
+  const extra = [...(requireWhyNeeded ? ['whyNeeded'] : []), ...['danger', 'weight', 'origin'].filter(key => Object.hasOwn(finding, key))];
+  exact(finding, ['class', 'file', 'anchor', 'line', 'title', 'trigger', 'evidence', ...extra]);
   requireValue(!Object.hasOwn(finding, 'danger') || [true, false, null].includes(finding.danger), 'invalid reviewer danger');
   requireValue(!Object.hasOwn(finding, 'weight') || WEIGHTS.includes(finding.weight), 'invalid reviewer weight');
   requireValue(!Object.hasOwn(finding, 'origin') || ['task', 'preexisting'].includes(finding.origin), 'invalid reviewer origin');
   requireValue(['class', 'file', 'anchor', 'title', 'trigger', 'evidence'].every(key => text(finding[key])), 'finding needs code evidence and a breaking input');
+  if (requireWhyNeeded) requireValue(text(finding.whyNeeded), 'separate issue needs whyNeeded justification');
   requireValue(!path.isAbsolute(finding.file) && !finding.file.split('/').includes('..') && Number.isSafeInteger(finding.line) && finding.line > 0, 'invalid finding location');
   // MONO-512: the reviewer's own origin mark (default task) decides only where no checker runs.
   const { origin, ...rest } = finding;
   return { ...rest, ...(origin ? { reviewerOrigin: origin } : {}), danger: finding.danger ?? null, key: findingKey(finding) };
+}
+function validateSimplification(item) {
+  exact(item, ['file', 'line', 'title', 'suggestion']);
+  requireValue(!path.isAbsolute(item.file) && !item.file.split('/').includes('..') && Number.isSafeInteger(item.line) && item.line > 0, 'invalid simplification location');
+  requireValue(text(item.title) && text(item.suggestion), 'simplification needs title and suggestion');
+  return item;
 }
 // A role answer is one bounded JSON object; anything else is unreadable and retried once.
 function readRoleAnswer(value) {
@@ -340,9 +348,16 @@ function readRoleAnswer(value) {
 }
 export function parseReviewer(value) {
   value = readRoleAnswer(value);
-  exact(value, ['completed', 'reviewedFiles', 'findings']);
+  exact(value, ['completed', 'reviewedFiles', 'findings', ...['separateIssues', 'simplifications'].filter(key => Object.hasOwn(value, key))]);
   requireValue(value.completed === true && Array.isArray(value.reviewedFiles) && value.reviewedFiles.every(text) && Array.isArray(value.findings), 'review incomplete');
-  return { ...value, findings: value.findings.map(validateFinding) };
+  requireValue(value.separateIssues === undefined || Array.isArray(value.separateIssues), 'invalid separateIssues');
+  requireValue(value.simplifications === undefined || Array.isArray(value.simplifications), 'invalid simplifications');
+  return {
+    ...value,
+    findings: value.findings.map(item => validateFinding(item)),
+    separateIssues: (value.separateIssues ?? []).map(item => validateFinding(item, { requireWhyNeeded: true })),
+    simplifications: (value.simplifications ?? []).map(validateSimplification),
+  };
 }
 export function parseChecker(value, findings, { separateContradictoryMerges = false } = {}) {
   value = readRoleAnswer(value);
@@ -1305,7 +1320,10 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       }
     };
     const open = record.findings.filter(finding => !['closed', 'rejected'].includes(finding.status) || savedDanger(finding) !== false || finding.outOfContract || finding.riskRaised || rejudge.has(finding.key));
-    const found = [], covered = new Set();
+    // MONO-1027: recheck rounds verify only prior blockers, never rechecking non-blocking «В отдельную задачу» items.
+    const openBlockers = open.filter(finding => finding.section !== 'separate-issue');
+    const openBlockerKeys = new Set(openBlockers.map(finding => finding.key));
+    const found = [], covered = new Set(), simplifications = [], simplificationKeys = new Set();
     // Coverage is counted per diff piece: a file counts as reviewed only from answers that carried its diff,
     // and a file split by hunks only when every piece of it was reviewed.
     let units = scoped.parts.filter(part => !binary.has(part.file)).map(part => ({ file: part.file, diff: part.diff, part: 1, of: 1 }));
@@ -1313,11 +1331,27 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     // MONO-494 review: coverage is counted per pass: the pass must cover every changed file from its own answers,
     // otherwise it gets one focused pass on the missing files, then the round is not-reviewed.
     const passCovers = [];
+    // Never allow a dangerous, P0/P1, or previously open blocking finding to be downgraded via separateIssues.
+    const isSeparateIssueSafe = item =>
+      !ALWAYS_STRICT_DANGER.includes(item.class) &&
+      item.class !== 'gate-bypass' &&
+      item.class !== 'pr-remark' &&
+      item.danger === false &&
+      ['P2', 'P3'].includes(item.weight ?? 'P1') &&
+      !openBlockerKeys.has(item.key);
     const absorb = (result, sent, cover) => {
       const listed = new Set(result.reviewedFiles);
       result.reviewedFiles.forEach(file => { covered.add(file); cover.files.add(file); });
       sent.forEach(unit => { if (listed.has(unit.file)) { coveredUnits.add(unit); cover.units.add(unit); } });
       found.push(...result.findings);
+      for (const item of result.separateIssues ?? []) {
+        if (isSeparateIssueSafe(item)) found.push({ ...item, section: 'separate-issue' });
+        else { const { whyNeeded: _why, ...promoted } = item; found.push(promoted); }
+      }
+      for (const item of result.simplifications ?? []) {
+        const sKey = digest([item.file, item.line, item.title.trim(), item.suggestion.trim()]);
+        if (!simplificationKeys.has(sKey)) { simplificationKeys.add(sKey); simplifications.push(item); }
+      }
     };
     const missingFor = cover => files.filter(file => units.some(unit => unit.file === file) ? units.some(unit => unit.file === file && !cover.units.has(unit)) : !cover.files.has(file));
     // An oversize change goes to the reviewer in file groups, each under the engine limit, with the same contract,
@@ -1333,7 +1367,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     let split = false;
     const splitUnits = () => {
       if (split) return; split = true;
-      const limit = limitFor('code-review'), bareOverhead = overheadOf({ openFindings: open, pass: 'all-defects' }, true, {}), fullOverhead = overheadOf({ openFindings: open, pass: 'all-defects' }, true);
+      const limit = limitFor('code-review'), bareOverhead = overheadOf({ openFindings: openBlockers, pass: 'all-defects' }, true, {}), fullOverhead = overheadOf({ openFindings: openBlockers, pass: 'all-defects' }, true);
       const hard = limit - bareOverhead, budget = Math.min(limit - fullOverhead > 0 ? limit - fullOverhead : hard, GROUP_DIFF_BYTES);
       requireValue(hard > 0, `code-review input without any diff is ${bareOverhead} bytes, over the ${roles['code-review'].engine} input limit of ${limit} bytes (contract, rules and open findings)`);
       const where = `${roles['code-review'].engine} input limit of ${limit} bytes for code-review`;
@@ -1385,7 +1419,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       if (left.length) await reviewerPass({ ...extra, pass: 'coverage', focusFiles: left }, cover);
       requireValue(missingFor(cover).length === 0, 'incomplete changed-file coverage after focused pass');
     };
-    await runPass({ openFindings: open, pass: 'all-defects' });
+    await runPass({ openFindings: openBlockers, pass: 'all-defects' });
     const merged = new Map(record.findings.map(finding => [finding.key, finding])), byKey = new Map(), reported = new Set(found.map(finding => finding.key));
     // A reviewer report without an origin mark is the task's; task wins over preexisting within and across rounds.
     const reports = new Set(found), markOf = item => item?.reviewerOrigin ?? (reports.has(item) ? 'task' : undefined);
@@ -1402,7 +1436,15 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       const openPrior = prior && !['closed', 'rejected'].includes(prior.status) ? prior : null;
       const openSaved = saved && !['closed', 'rejected'].includes(saved.status) ? saved : null;
       const evidence = [finding, openPrior, openSaved].map(item => item?.evidence).find(reproText) ?? finding.evidence;
-      byKey.set(finding.key, { ...finding, evidence, ...(source ? { source } : {}), weight, gateWeight, ...(reviewerOrigin ? { reviewerOrigin } : {}), reviewerDanger: Object.hasOwn(finding, 'reviewerDanger') ? finding.reviewerDanger : finding.danger ?? null,
+      const allSeparate = present.every(item => item.section === 'separate-issue') &&
+        dangerMaximum === false &&
+        !ALWAYS_STRICT_DANGER.includes(finding.class) &&
+        finding.class !== 'gate-bypass' &&
+        finding.class !== 'pr-remark' &&
+        ['P2', 'P3'].includes(gateWeight);
+      const whyNeeded = allSeparate ? present.map(item => item.whyNeeded).find(text) : undefined;
+      const { section: _dropSection, whyNeeded: _dropWhy, ...cleanFinding } = finding;
+      byKey.set(finding.key, { ...cleanFinding, ...(allSeparate ? { section: 'separate-issue', ...(whyNeeded ? { whyNeeded } : {}) } : {}), evidence, ...(source ? { source } : {}), weight, gateWeight, ...(reviewerOrigin ? { reviewerOrigin } : {}), reviewerDanger: Object.hasOwn(finding, 'reviewerDanger') ? finding.reviewerDanger : finding.danger ?? null,
         dangerMaximum, danger: dangerMaximum !== false });
     }
     const findings = [...byKey.values()];
@@ -1465,7 +1507,10 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     }
     const verdictOf = new Map(checker.verdicts.map(verdict => [verdict.key, verdict]));
     const asReported = finding => {
-      const gone = !reported.has(finding.key), saved = merged.get(finding.key);
+      const saved = merged.get(finding.key);
+      // MONO-1027: «В отдельную задачу» items are not sent to recheck rounds; preserve them as open successors.
+      const carriedSeparate = finding.section === 'separate-issue' && !reported.has(finding.key) && saved?.section === 'separate-issue';
+      const gone = !reported.has(finding.key) && !carriedSeparate;
       const openSaved = saved && !['closed', 'rejected'].includes(saved.status) ? saved : null;
       // A serious task finding reported again reopens even without the checker.
       const reopen = !gone && serious(finding) && finding.reviewerOrigin !== 'preexisting';
@@ -1478,7 +1523,9 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
         dangerReason: 'Проверяющий не вызывался: опасность по отметке ревьюера.', mergeKey: finding.key,
         origin: finding.reviewerOrigin === 'preexisting' ? 'pre-existing' : finding.reviewerOrigin === 'task' ? 'introduced' : saved?.origin ?? 'introduced',
         outOfContract: false, riskRaised: false, closed: gone, newEvidence: reopen, codeQuote: '', bypassRepro: '', unchecked: true,
-        reason: gone ? 'Ревьюер больше не сообщает замечание; проверяющий не вызывался.' : 'Замечание ревьюера без перепроверки.' };
+        reason: gone ? 'Ревьюер больше не сообщает замечание; проверяющий не вызывался.'
+          : finding.section === 'separate-issue' ? `В отдельную задачу: ${finding.whyNeeded ?? 'редкий крайний случай.'}`
+          : 'Замечание ревьюера без перепроверки.' };
     };
     const roundBypassByMerge = new Map();
     for (const verdict of checker.verdicts) {
@@ -1558,11 +1605,13 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     // A round only lists successors; after merge the task's Linear writer files them (references/review-admission.md).
     const earlySuccessors = active.filter(finding => !blocksReviewLanding(finding) &&
       (minorUnchecked(finding) || (finding.origin === 'pre-existing' && finding.danger)));
+    const nonSeparateEarly = earlySuccessors.filter(finding => finding.section !== 'separate-issue');
     const successors = risk.startsWith('risky') && number >= ROUND_LIMIT ? active.filter(finding => !blocksReviewLanding(finding)) : earlySuccessors;
-    const outcome = unreviewedFiles.size ? 'not-reviewed' : blocking.length || current.some(finding => finding.outOfContract || finding.riskRaised) || earlySuccessors.length ? 'not-converged' : 'clean';
+    const outcome = unreviewedFiles.size ? 'not-reviewed' : blocking.length || current.some(finding => finding.outOfContract || finding.riskRaised) || nonSeparateEarly.length ? 'not-converged' : 'clean';
     const round = { number, head, base, scope: context.scope, checkerMergesSeparated: checker.mergesSeparated, binaryFiles, reviewedFiles: [...covered].filter(file => !unreviewedFiles.has(file)), findingKeys: checked.map(verdict => verdict.key), outcome, costs, ...(reviewPair ? { reviewPair } : {}), ...(reused.length ? { reusedGroups: reused } : {}) };
-    return { ...record, schemaVersion: 1, reviewPair, interrupted: false, base, contractDigest, rounds: [...record.rounds, round], findings: current, round, outcome,
-      successorKeys: successors.map(finding => finding.key), binaryFiles, unreviewedFiles: [...unreviewedFiles], costs, host: host(), ...(outcome === 'not-reviewed' ? { cause: 'review' } : {}) };
+    const { simplifications: _prevSimplifications, ...recordBase } = record;
+    return { ...recordBase, schemaVersion: 1, reviewPair, interrupted: false, base, contractDigest, rounds: [...record.rounds, round], findings: current, round, outcome,
+      successorKeys: successors.map(finding => finding.key), ...(simplifications.length ? { simplifications } : {}), binaryFiles, unreviewedFiles: [...unreviewedFiles], costs, host: host(), ...(outcome === 'not-reviewed' ? { cause: 'review' } : {}) };
   } catch (error) { return fail(clipped(String(error?.message ?? error)).text, !!error?.interrupted); }
   finally { if (exported) removeReviewTree(exported.root); }
 }
@@ -1715,6 +1764,9 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
 }
 export function formatReviewReport(record) {
   const open = record.findings.filter(finding => !['closed', 'rejected'].includes(finding.status));
+  const separate = record.findings.filter(finding => finding.section === 'separate-issue');
+  const regular = record.findings.filter(finding => finding.section !== 'separate-issue');
+  const simplifications = record.simplifications ?? [];
   const statuses = { confirmed: 'подтверждено', rejected: 'отклонено', unresolved: 'не решено', closed: 'исправлено' };
   const origins = { introduced: 'внесено задачей', contract: 'нарушает договор задачи', 'pre-existing': 'было раньше' };
   return [
@@ -1724,7 +1776,9 @@ export function formatReviewReport(record) {
     ...(record.binaryFiles ?? []).map(file => `Не проверено: ${file}; двоичный файл, не проверялся (не входит в текстовое ревью).`),
     ...((record.unreviewedFiles ?? []).length ? [`Не проверено: файлы ${record.unreviewedFiles.join(', ')}; на них есть замечания, но текст файла недоступен.`] : []),
     `Найдено: ${record.findings.length} замечаний.`,
-    ...record.findings.map(finding => `- ${finding.weight} ${finding.file}:${finding.line}: ${finding.title} (${statuses[finding.status]}; ${finding.danger ? 'опасность' : 'неопасное'}; ${origins[finding.origin]}). ${finding.reason}`),
+    ...regular.map(finding => `- ${finding.weight} ${finding.file}:${finding.line}: ${finding.title} (${statuses[finding.status]}; ${finding.danger ? 'опасность' : 'неопасное'}; ${origins[finding.origin]}). ${finding.reason}`),
+    ...(separate.length ? ['В отдельную задачу:', ...separate.map(finding => `- ${finding.weight} ${finding.file}:${finding.line}: ${finding.title}. Почему нужно: ${finding.whyNeeded ?? finding.reason}`)] : []),
+    ...(simplifications.length ? ['Можно проще:', ...simplifications.map(item => `- ${item.file}:${item.line}: ${item.title} — ${item.suggestion}`)] : []),
     `Осталось: ${open.length} открытых замечаний; ${record.failures.length} технических сбоев.`,
     ...record.failures.map(failure => `- ${failure.reason}`),
     record.outcome === 'clean' ? 'Можно идти дальше по обычным проверкам задачи.' : 'Идти дальше пока нельзя: нужны исправления или завершённая проверка.',
