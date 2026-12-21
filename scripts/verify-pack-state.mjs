@@ -7,8 +7,10 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { attemptState } from "./orchestrator/command-state.mjs";
+import { readReleaseTree, verifyTree } from "./pack-tree.mjs";
 import { requireCompatiblePack, packLayout, isMain, resolvedLocation, processTable, processStart, withLock } from "./runtime.mjs";
 const CONTROL_STATES = new Set(["active", "draining", "idle"]);
+const PACK_TREE_KINDS = new Set(["plain", "git", "claude", "codex", "agy"]);
 export const BENCH_ROOT_PREFIX = "mono-bench-";
 const WATCHER_VALUE_FLAGS = new Set(["--root", "--config", "--stall-sec", "--repeat-sec", "--interval-sec", "--idle-sec"]);
 const WATCHER_BOOL_FLAGS = new Set(["--once", "--help", "-h"]);
@@ -596,12 +598,40 @@ export function updateBlockers(folder, productsRoot = path.join(os.homedir(), '.
   return { blockers, unknown };
 }
 
+export function verifyPackTree({ packRoot, repo, tag, kind = "plain", env = process.env } = {}) {
+  if (typeof packRoot !== "string" || !packRoot.trim()) fail("verify-tree requires --pack-root");
+  if (typeof repo !== "string" || !repo.trim()) fail("verify-tree requires --repo");
+  if (typeof tag !== "string" || !tag.trim()) fail("verify-tree requires --tag");
+  if (!PACK_TREE_KINDS.has(kind)) fail(`invalid --kind ${kind}; expected one of ${[...PACK_TREE_KINDS].join(", ")}`);
+  const folder = path.resolve(packRoot);
+  const stat = fs.lstatSync(folder, { throwIfNoEntry: false });
+  if (!stat) fail(`pack folder missing: ${folder}`);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) fail(`pack folder must be a real directory: ${folder}`);
+  const repoDir = path.resolve(repo);
+  let expected;
+  try { expected = readReleaseTree(repoDir, tag, env); }
+  catch (error) { fail(error.message); }
+  try { verifyTree(folder, expected, kind); }
+  catch (error) { fail(error.message); }
+  return { packRoot: folder, tag: expected.tag, version: expected.version, sha: expected.sha, kind, files: expected.tree.size };
+}
+
 function run(argv) {
   const command = argv[0];
   const options = parseOptions(argv.slice(1));
   if (command === 'version') {
     const value = packLayout(options['pack-root'] ? path.resolve(options['pack-root']) : undefined).identity();
     validateIdentity(value, 'installed identity'); console.log(value.packVersion); return;
+  }
+  if (command === 'verify-tree') {
+    const verified = verifyPackTree({
+      packRoot: options['pack-root'],
+      repo: options.repo,
+      tag: options.tag,
+      kind: options.kind ?? 'plain',
+    });
+    console.log(`pack-state: tree verified (${verified.tag} ${verified.sha})`);
+    return;
   }
   if (command === 'before-update') {
     if (!options.folder) fail('before-update requires --folder');
@@ -631,7 +661,7 @@ function run(argv) {
     console.log("pack-state: quiescent");
     return;
   }
-  fail("usage: verify-pack-state.mjs <identity|version|before-update|quiescence> [options]");
+  fail("usage: verify-pack-state.mjs <identity|version|before-update|quiescence|verify-tree> [options]");
 }
 
 if (isMain(import.meta.url)) try {

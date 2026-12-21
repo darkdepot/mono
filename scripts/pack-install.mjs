@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { run, releaseGit, codexProof, codexRef, codexEntries, verifyClaudeMarketplace, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
-import { verifyTree } from './pack-tree.mjs';
+import { readReleaseTree, verifyTree } from './pack-tree.mjs';
 export { verifyTree };
+import { recordProductCatalog } from './decision-storage.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, readJson, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, isMain, resolvedLocation } from './runtime.mjs';
@@ -30,18 +31,7 @@ const inside = (file, dir) => file === dir || file?.startsWith(dir + path.sep);
 const installerRoot = fileURLToPath(new URL('../', import.meta.url));
 
 function release(repo, tag, env) {
-  const git = (...args) => run('git', ['-C', repo, ...args], { env }).trim();
-  if (!/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(tag ?? '')) throw new Error('release tag v<VERSION> required');
-  const sha = git('rev-parse', `${tag}^{commit}`), version = git('show', `${sha}:VERSION`);
-  if (tag !== `v${version}`) throw new Error(`tag and VERSION differ: ${tag}`);
-  const tree = new Map();
-  for (const row of run('git', ['-C', repo, 'ls-tree', '-rz', sha], { env }).split('\0').filter(Boolean)) {
-    const separator = row.indexOf('\t'), header = row.slice(0, separator), file = row.slice(separator + 1), [mode, type, hash] = header.split(' ');
-    if (type !== 'blob') throw new Error(`unsupported release object: ${file}`);
-    tree.set(file, { mode, hash });
-    for (let parent = path.posix.dirname(file); parent !== '.'; parent = path.posix.dirname(parent)) tree.set(parent, { mode: '040000' });
-  }
-  return { tag, sha, version, tree, algorithm: git('rev-parse', '--show-object-format') };
+  return readReleaseTree(repo, tag, env);
 }
 
 function isOlderVersion(candidate, installed) {
@@ -807,6 +797,7 @@ async function installMultiPlace(input, overrides = {}) {
       const closedWave = !resumingRollback && options.wave && await replayClosedWave(drainArgs, wavePlaces, host.closeDrain);
       const quiescence = () => verifyInstallQuiescence(root, roots, options.config, options.wave, benchOptions);
       if (options.breaking) quiescence();
+      recordProductCatalog(products, { home: options.home, env: options.env });
       // MONO-717: re-verify and remove abandoned mono-bench-* roots under installLock after admission and quiescence.
       if (abandonedBenchRoots.length) {
         let reactivated = false;
@@ -1490,6 +1481,7 @@ export async function installAntigravity(input, overrides = {}) {
           installed: { tag: expected.tag, version: expected.version, sha: expected.sha, digest: ownership.current.digest },
           completedAt: new Date().toISOString(),
         });
+        recordProductCatalog(path.resolve(options.productsRoot ?? path.dirname(options.root)), { home: options.home, env: options.env });
         try {
           await registerAntigravityPackRoot({ root: options.root, home: options.home, expected, pluginDir });
         } catch (error) {
@@ -1516,6 +1508,7 @@ export async function installAntigravity(input, overrides = {}) {
           reason: 'live Antigravity session may use the installed plugin',
         });
       }
+      recordProductCatalog(path.resolve(options.productsRoot ?? path.dirname(options.root)), { home: options.home, env: options.env });
       const previous = ownership.previous;
       let wrote = ownership.kind === 'interrupted' || ownership.kind === 'resuming-fresh';
       let written = ownership.kind === 'resuming-fresh' ? ownership.written : null;

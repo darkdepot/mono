@@ -1,6 +1,42 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+
+const RELEASE_TAG_RE = /^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/;
+
+export function readReleaseTree(repo, tag, env = process.env) {
+  if (!RELEASE_TAG_RE.test(tag ?? '')) throw new Error('release tag v<VERSION> required');
+  if (typeof repo !== 'string' || !repo || !fs.existsSync(repo) || !fs.statSync(repo).isDirectory())
+    throw new Error(`release repository missing: ${repo}`);
+  const gitEnv = Object.fromEntries(Object.entries(env ?? process.env).filter(([key]) => !key.startsWith('GIT_')));
+  Object.assign(gitEnv, {
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_GRAFT_FILE: '/dev/null',
+    GIT_NO_LAZY_FETCH: '1',
+  });
+  const gitRaw = (...args) => execFileSync(
+    'git',
+    ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', ...args],
+    { env: gitEnv, encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  const git = (...args) => gitRaw(...args).trim();
+  const sha = git('rev-parse', '--verify', `refs/tags/${tag}^{commit}`);
+  const version = git('show', `${sha}:VERSION`);
+  if (tag !== `v${version}`) throw new Error(`tag and VERSION differ: ${tag}`);
+  const tree = new Map();
+  for (const row of gitRaw('ls-tree', '-rz', sha).split('\0').filter(Boolean)) {
+    const separator = row.indexOf('\t'), header = row.slice(0, separator), file = row.slice(separator + 1);
+    const [mode, type, hash] = header.split(' ');
+    if (type !== 'blob') throw new Error(`unsupported release object: ${file}`);
+    tree.set(file, { mode, hash });
+    for (let parent = path.posix.dirname(file); parent !== '.'; parent = path.posix.dirname(parent))
+      tree.set(parent, { mode: '040000' });
+  }
+  return { tag, sha, version, tree, algorithm: git('rev-parse', '--show-object-format') };
+}
 
 // Only a previous full install can supply a hit. Include the expected
 // Git hash and the OS change time, so restoring mtime cannot restore proof.
