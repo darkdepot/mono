@@ -220,7 +220,8 @@ function inspect(place, expected, { env, wave }, pins = true) {
 function profilePins(place) {
   return ['settings.json', 'plugins/known_marketplaces.json'].map(name => {
     const file = path.join(place.place, name), document = optional(file, {}), settings = name === 'settings.json';
-    const container = settings ? document.extraKnownMarketplaces ?? {} : document;
+    const raw = settings ? document.extraKnownMarketplaces : document;
+    const container = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     return { file, exists: fs.existsSync(file), settings, hadContainer: settings && Object.hasOwn(document, 'extraKnownMarketplaces'),
       hadEntry: Object.hasOwn(container, marketplace), entry: container[marketplace] ?? null };
   });
@@ -235,10 +236,39 @@ function restorePins(records) {
     else atomicJson(prior.file, document);
   }
 }
+function isInstallerPin(entry, allowedTags) {
+  const ref = entry?.source?.ref;
+  return typeof ref === 'string' && allowedTags.includes(ref) &&
+    canonical(entry) === canonical({ source: { source: 'github', repo: 'darkdepot/mono', ref }, autoUpdate: false });
+}
+function verifyAddedPinsUnchanged(place, records, allowedTags) {
+  for (const [index, row] of profilePins(place).entries()) {
+    if (!records[index].hadEntry && row.hadEntry && !isInstallerPin(row.entry, allowedTags))
+      throw new Error('Workbench: изменены настройки обновления ' + place.place);
+  }
+}
 function restoreUpdateOptions(place, records, allowedTags) {
-  const current = profilePins(place);
+  const before = profilePins(place);
+  const current = structuredClone(before);
   for (const [index, row] of current.entries()) {
-    const saved = records[index].entry;
+    const prior = records[index];
+    if (!prior.hadEntry) {
+      if (!row.hadEntry) continue;
+      if (!isInstallerPin(row.entry, allowedTags))
+        throw new Error('Workbench: изменены настройки обновления ' + place.place);
+      const document = optional(row.file, {});
+      const raw = row.settings ? document.extraKnownMarketplaces : document;
+      const container = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+      const otherEntries = Object.keys(container).some(key => key !== marketplace);
+      const keepContainer = row.settings && (prior.hadContainer || otherEntries);
+      const otherDocKeys = Object.keys(document).some(key => row.settings ? key !== 'extraKnownMarketplaces' : key !== marketplace);
+      row.hadEntry = false;
+      row.entry = null;
+      row.hadContainer = keepContainer;
+      row.exists = prior.exists || keepContainer || otherDocKeys;
+      continue;
+    }
+    const saved = prior.entry;
     if (!saved?.source || !row.entry?.source) continue;
     const source = row.entry.source;
     if (source.ref !== saved.source.ref) {
@@ -251,7 +281,8 @@ function restoreUpdateOptions(place, records, allowedTags) {
       else delete row.entry.autoUpdate;
     }
   }
-  if (canonical(current) !== canonical(profilePins(place))) restorePins(current);
+  const dirty = current.filter((row, index) => canonical(row) !== canonical(before[index]));
+  if (dirty.length) restorePins(dirty);
   if (canonical(profilePins(place)) !== canonical(current)) throw new Error('Workbench: профиль не восстановлен');
 }
 function pinClaude(place, tag, env, original) {
@@ -939,16 +970,16 @@ async function installMultiPlace(input, overrides = {}) {
           try {
             if (!desired && wb && rollback) continue;
             if (!desired) throw new Error(`no previous release to restore at ${place.place}`);
+            const records = wb && rollback && place.kind === 'claude' ? recovery.find(row => row.place === place.place).profileRecords : null;
+            const allowedTags = records ? [expected.tag, desired.tag, desired.project?.tag].filter(Boolean) : null;
+            if (records) verifyAddedPinsUnchanged(place, records, allowedTags);
             for (let attempt = 0; !item.inspected.verified && attempt < 2; attempt++) {
               const intent = apply(place, desired, !rollback && attempt === 0);
               item.inspected = observe(place, desired);
               intent.result = item.inspected; persist();
             }
             if (!item.inspected.verified) throw new Error(item.inspected.error);
-            if (wb && rollback && place.kind === 'claude') {
-              const records = recovery.find(row => row.place === place.place).profileRecords;
-              restoreUpdateOptions(place, records, [expected.tag, desired.tag, desired.project?.tag].filter(Boolean));
-            }
+            if (records) restoreUpdateOptions(place, records, allowedTags);
           } catch (error) { if (!rollback || error.waiting) throw error; errors.push(`${place.place}: ${error.message}`); }
         }
         result.places = plan.map(({ place, desired, inspected }) => desired ? observe(place, desired) : inspected);

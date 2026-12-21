@@ -4592,3 +4592,121 @@ test('MONO-831 repeat Workbench install rejects symlinked CODEX_HOME before any 
   assert.equal(upgraded.outcome, 'installed', upgraded.reason ?? JSON.stringify(upgraded));
   assert.equal(releaseCheck(f, upgraded, '1.3.0').status, 0);
 });
+
+test('MONO-833 rollback removes only installer-added Claude marketplace entry and container while keeping existing entries and other sources', async t => {
+  const f = workbenchFixture(t);
+  const missingFile = path.join(f.home, '.claude-missing-file');
+  const emptyContainer = path.join(f.home, '.claude-empty-container');
+  const withOther = path.join(f.home, '.claude-with-other');
+  for (const dir of [missingFile, emptyContainer, withOther]) addClaudeProfile(f, dir);
+
+  // f.profiles[0]: settings.json exists without extraKnownMarketplaces; known_marketplaces.json has unpinned mono-marketplace.
+  const noContainerSettings = path.join(f.profiles[0], 'settings.json');
+  atomicJson(noContainerSettings, { custom: 'keep' });
+  const noContainerKnown = path.join(f.profiles[0], 'plugins/known_marketplaces.json');
+  const knownDoc = read(noContainerKnown);
+  delete knownDoc['mono-marketplace'].source.ref;
+  atomicJson(noContainerKnown, knownDoc);
+
+  // missingFile: settings.json did not exist at all before installation.
+  const missingSettings = path.join(missingFile, 'settings.json');
+  fs.rmSync(missingSettings, { force: true });
+
+  // emptyContainer: settings.json had an explicit empty extraKnownMarketplaces object.
+  const emptySettings = path.join(emptyContainer, 'settings.json');
+  atomicJson(emptySettings, { custom: 'keep', extraKnownMarketplaces: {} });
+
+  // withOther: settings.json had another marketplace without mono-marketplace.
+  const otherSource = { source: { source: 'github', repo: 'other/repo', ref: 'v2.0.0' }, autoUpdate: true };
+  const otherSettings = path.join(withOther, 'settings.json');
+  atomicJson(otherSettings, { custom: 'keep', extraKnownMarketplaces: { 'other-marketplace': otherSource } });
+
+  // f.profiles[1]: settings.json already had mono-marketplace (autoUpdate: true) alongside another marketplace.
+  const existingSettings = path.join(f.profiles[1], 'settings.json');
+  const existingDoc = read(existingSettings);
+  existingDoc.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
+  existingDoc.extraKnownMarketplaces['other-marketplace'] = otherSource;
+  atomicJson(existingSettings, existingDoc);
+
+  const savedNoContainer = read(noContainerSettings);
+  const savedNoContainerKnown = read(noContainerKnown);
+  const savedEmpty = read(emptySettings);
+  const savedOther = read(otherSettings);
+  const savedExisting = read(existingSettings);
+
+  f.host.restartWatcher = async (_folder, _args, desired) => {
+    if (desired.version === '1.2.0') throw Error('watcher failed');
+  };
+  const result = await f.run();
+  assert.equal(result.outcome, 'rolled-back', result.reason ?? JSON.stringify(result));
+  assert.deepEqual(read(noContainerSettings), savedNoContainer);
+  assert.equal(Object.hasOwn(read(noContainerSettings), 'extraKnownMarketplaces'), false);
+  assert.deepEqual(read(noContainerKnown), savedNoContainerKnown);
+  assert.equal(fs.existsSync(missingSettings), false);
+  assert.deepEqual(read(emptySettings), savedEmpty);
+  assert.equal(Object.hasOwn(read(emptySettings), 'extraKnownMarketplaces'), true);
+  assert.deepEqual(read(otherSettings), savedOther);
+  assert.deepEqual(read(existingSettings), savedExisting);
+});
+
+test('MONO-833 rollback refuses to delete installer-added Claude marketplace entry after personal edit, while keeping unrelated added sources', async t => {
+  const otherSource = { source: { source: 'github', repo: 'other/repo' }, autoUpdate: true };
+
+  // Case 1: personal edit changing autoUpdate on the installer-added entry before rollback stops without deleting it.
+  {
+    const f = workbenchFixture(t);
+    const settingsFile = path.join(f.profiles[0], 'settings.json');
+    atomicJson(settingsFile, { custom: 'keep' });
+    let edited;
+    f.host.restartWatcher = async (_folder, _args, desired) => {
+      if (desired.version === '1.2.0') {
+        edited = read(settingsFile);
+        edited.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
+        atomicJson(settingsFile, edited);
+        throw Error('watcher failed');
+      }
+    };
+    const result = await f.run();
+    assert.equal(result.outcome, 'stopped', result.reason ?? JSON.stringify(result));
+    assert.match(result.reason, /Workbench: изменены настройки обновления/);
+    assert.deepEqual(read(settingsFile), edited);
+  }
+
+  // Case 2: personal edit changing ref to a third tag on the installer-added entry stops without deleting it.
+  {
+    const f = workbenchFixture(t);
+    const settingsFile = path.join(f.profiles[0], 'settings.json');
+    atomicJson(settingsFile, { custom: 'keep' });
+    let edited;
+    f.host.restartWatcher = async (_folder, _args, desired) => {
+      if (desired.version === '1.2.0') {
+        edited = read(settingsFile);
+        edited.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v9.9.9';
+        atomicJson(settingsFile, edited);
+        throw Error('watcher failed');
+      }
+    };
+    const result = await f.run();
+    assert.equal(result.outcome, 'stopped', result.reason ?? JSON.stringify(result));
+    assert.match(result.reason, /Workbench: изменены настройки обновления/);
+    assert.deepEqual(read(settingsFile), edited);
+  }
+
+  // Case 3: personal edit adding another marketplace into the installer-created container keeps that source and removes only mono-marketplace.
+  {
+    const f = workbenchFixture(t);
+    const settingsFile = path.join(f.profiles[0], 'settings.json');
+    atomicJson(settingsFile, { custom: 'keep' });
+    f.host.restartWatcher = async (_folder, _args, desired) => {
+      if (desired.version === '1.2.0') {
+        const doc = read(settingsFile);
+        doc.extraKnownMarketplaces['other-marketplace'] = otherSource;
+        atomicJson(settingsFile, doc);
+        throw Error('watcher failed');
+      }
+    };
+    const result = await f.run();
+    assert.equal(result.outcome, 'rolled-back', result.reason ?? JSON.stringify(result));
+    assert.deepEqual(read(settingsFile), { custom: 'keep', extraKnownMarketplaces: { 'other-marketplace': otherSource } });
+  }
+});
