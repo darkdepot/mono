@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { atomicJson, canonical, isMain, readJson, withLock } from "./runtime.mjs";
+import { productCatalogsFile, recordProductCatalog } from "./decision-storage.mjs";
 import { deliveryConfig, dispatchVerification, readBaseConfig } from "./settings.mjs";
 import { runHostVerification } from "./gate.mjs";
 import { directoryEntries, recoverHostRun, settleHostRun } from "./review-rounds.mjs";
@@ -346,6 +348,10 @@ export async function verifyPackRelease({ root, repo, commit, runHost = runHostV
   const hostSpec = delivery.hostVerificationDarwinUserTemp ? { ...expected, darwinUserTemp: true } : expected;
   fs.mkdirSync(root, { recursive: true });
   const realRoot = fs.realpathSync(root);
+  const home = typeof env?.HOME === "string" && path.isAbsolute(env.HOME) ? env.HOME : os.homedir();
+  if (!fs.lstatSync(productCatalogsFile(home), { throwIfNoEntry: false })) {
+    recordProductCatalog(path.dirname(realRoot), { home, env });
+  }
   const evidenceRoot = path.join(realRoot, RELEASE_VERIFICATION_DIR);
   const pinsFile = path.join(evidenceRoot, "pins.json");
   fs.mkdirSync(evidenceRoot, { recursive: true });

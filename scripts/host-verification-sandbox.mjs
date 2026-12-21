@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { samePhysicalPath, tryDescriptorLock, validateEvidenceGrants } from "./runtime.mjs";
-import { decisionRoots, mountName, mountParent, protectedLocation, verificationMount } from "./decision-storage.mjs";
+import { decisionRoots, mountName, mountParent, protectedLocation, verificationMount, verificationTemp } from "./decision-storage.mjs";
 
 // /usr/bin/git's Xcode wrapper uses this cache even when a test changes HOME and TMPDIR.
 const XCRUN_CACHE = '^/private/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$';
@@ -42,28 +42,46 @@ export function createVerificationMount(grants) {
   catch (error) { fs.rmdirSync(mount); throw error; }
 }
 
+function reserveShortTempChild(parent) {
+  // Reserve a short child atomically, never reuse another probe's files.
+  for (let i = 0; i < 36 ** 2; i++) {
+    const dir = path.join(parent, i.toString(36));
+    try { fs.mkdirSync(dir, { mode: 0o700 }); return dir; }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+  }
+  throw new Error('no short verification temporary directory available');
+}
+
 export function createHostVerificationTemp() {
   const inherited = fs.realpathSync(os.tmpdir());
   const systemTemp = fs.realpathSync(process.platform === "darwin" ? "/private/tmp" : "/tmp");
 
-  // Claude's internal temp path has a 44-byte limit. Nested gate tests must
-  // create their own subtrees inside the outer verification's writable temp.
+  // Claude's internal temp path has a 44-byte limit, and fixture slugs under
+  // long host checkouts can exceed NAME_MAX. Nested runs allocate short
+  // subtrees inside the outer verification's writable temp.
   if (process.platform === 'darwin') {
     const mount = verificationMount(inherited);
-    const temp = mount && path.join(mount, 't');
-    if (temp && (inherited === temp || inherited.startsWith(temp + '/'))) {
-      // Reserve a short child atomically, never reuse another probe's files.
-      for (let i = 0; i < 36 ** 2; i++) {
-        const dir = path.join(temp, i.toString(36));
-        try { fs.mkdirSync(dir, { mode: 0o700 }); return dir; }
-        catch (error) { if (error.code !== 'EEXIST') throw error; }
-      }
-      throw new Error('no short verification temporary directory available');
-    }
+    const mountTemp = mount && path.join(mount, 't');
+    if (mountTemp && (inherited === mountTemp || inherited.startsWith(mountTemp + '/')))
+      return reserveShortTempChild(mountTemp);
+    const sharedTemp = verificationTemp(inherited);
+    if (sharedTemp && (inherited === sharedTemp || inherited.startsWith(sharedTemp + '/')))
+      return reserveShortTempChild(sharedTemp);
   }
   const privatePath = path.relative(systemTemp, inherited).match(/^(v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*)(?:\/|$)/)?.[1];
-  const parent = privatePath ? path.join(systemTemp, privatePath) : systemTemp;
-  return fs.realpathSync(fs.mkdtempSync(path.join(parent, "v")));
+  if (privatePath) return fs.realpathSync(fs.mkdtempSync(path.join(systemTemp, privatePath, "v")));
+  if (process.platform === 'darwin') {
+    // Keep default-mode macOS host verification temp short and outside both
+    // DARWIN_USER_TEMP_DIR and Codex-writable /private/tmp, without APFS mounts.
+    try {
+      const parent = fs.lstatSync(mountParent);
+      if (parent.isDirectory() && parent.uid === 0 && (parent.mode & 0o1000) && fs.realpathSync(mountParent) === mountParent)
+        return fs.realpathSync(fs.mkdtempSync(path.join(mountParent, '.mt')));
+    } catch (error) {
+      if (!['EPERM', 'EACCES', 'EROFS'].includes(error?.code)) throw error;
+    }
+  }
+  return fs.realpathSync(fs.mkdtempSync(path.join(systemTemp, "v")));
 }
 
 // Seatbelt checks the source of file-link. A destination can also arrive

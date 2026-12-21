@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -14,7 +15,7 @@ import { powerEvents, awakeWindow } from './qa-sleep.mjs';
 import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { hostRunPool, withHostSlot } from './host-slots.mjs';
-import { decisionRoots, evidenceStorage, outsideUserTemp, protectedInput, protectedLocation, validateVerificationGrants, workerGrants } from './decision-storage.mjs';
+import { decisionRoots, evidenceStorage, outsideUserTemp, productCatalogsFile, protectedInput, protectedLocation, recordProductCatalog, validateVerificationGrants, workerGrants } from './decision-storage.mjs';
 import { createVerificationMount, mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
 import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, readCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
@@ -613,6 +614,12 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
         requireThat(git(checkout, "rev-parse", "HEAD") === head && git(checkout, "status", "--porcelain", "--untracked-files=all") === "", "the checkout is not the clean head");
       };
       const pins = pinsFile && fs.lstatSync(pinsFile, { throwIfNoEntry: false }) ? readJson(pinsFile) : null;
+      if (!fs.lstatSync(productCatalogsFile(), { throwIfNoEntry: false })) {
+        const bootstrapCatalog = pins?.root
+          ? path.dirname(protectedLocation(pins.root, "product root", []))
+          : path.join(os.homedir(), ".mono-agent-workflow", "orchestrator");
+        recordProductCatalog(bootstrapCatalog);
+      }
       const grants = [...(pins?.workerWritableRoots ?? []), ...workerGrants(pins?.root)];
       const allowDarwinUserTemp = process.platform === "darwin" && (darwinUserTemp === true || pins?.hostVerificationDarwinUserTemp === true);
       env = verificationEnvironment();
@@ -650,6 +657,7 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
         Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
         preparing = "host verification sandbox";
         decisionRoots(grants);
+        protectedLocation(tempRoot, "private host verification temporary directory", grants);
         sandbox = hostVerificationSandbox(checkout, tempRoot);
         probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
       }
