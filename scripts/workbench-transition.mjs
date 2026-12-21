@@ -319,7 +319,7 @@ function boundary(m, s, view, input, proof) {
     need(index >= 0, 'вызов до переключения');
   } catch (error) {
     if (!error.pending) throw error;
-    call = { id, name: input.tool_name, input: input.tool_input };
+    call = { type: 'tool_use', id, name: input.tool_name, input: input.tool_input };
     index = view.events.length;
   }
   const prior = view.events.slice(0, index);
@@ -687,8 +687,12 @@ function mainTurn(s, view) {
   for (const row of rows) {
     if (row.type !== 'assistant') continue;
     const body = row.message?.content;
-    const only = Array.isArray(body) && body.length === 1 && body[0].type === 'text' ? body[0].text : body;
-    if (row.message?.stop_reason === 'end_turn' && only === '<!-- linear:status:quiet -->') continue;
+    const nonThinking = Array.isArray(body)
+      ? body.filter(part => part.type !== 'thinking' && part.type !== 'redacted_thinking') : null;
+    const only = nonThinking
+      ? (nonThinking.length === 1 && nonThinking[0].type === 'text' ? nonThinking[0].text : null)
+      : body;
+    if (row.message?.stop_reason === 'end_turn' && typeof only === 'string' && only.trim() === '<!-- linear:status:quiet -->') continue;
     if (Array.isArray(body)) for (const part of body) {
       if (part.type === 'server_tool_use') pending.add(part.id);
     }

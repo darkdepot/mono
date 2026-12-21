@@ -1725,3 +1725,89 @@ test('pre-Read auto-mode Bash denial and modifying ~/.claude/settings.json durin
     await restored(f3);
   }
 });
+
+test('PreToolUse arriving before Read tool_use flush to journal succeeds across U4 chain and quiet-only turn end completes', async t => {
+  const f = fixture(t, { profileName: 'claude-depot', touchPrimary: true });
+  const { send } = await begin(t, f);
+  await send('signal');
+  const api = protocol(f);
+  const { m, wake, state, guard, request, append, shell } = api;
+  f.clock.advanceSec(11);
+  await waitUntil(() => state().signal);
+  const sig = wake();
+  assert.equal(sig.status, 2);
+  const { enqueue, dequeue, message } = notification(sig.stderr);
+  append(enqueue, dequeue, message);
+  const signalTicks = BigInt(state().signalClock.ticks);
+  f.clock.setTicks(signalTicks + 6n * FREQ);
+  // Step 0: Read(list) flushed to journal before PreToolUse (exact live sequence from 039f8141).
+  const listCall = readCall('r-list', m.u4.list.file);
+  guard(listCall);
+  append(structuredRead('r-list', m.u4.list.file, fs.readFileSync(m.u4.list.file, 'utf8')));
+  // Step 1: PreToolUse for Read(rules.md) fires BEFORE the tool_use row is written to the .jsonl!
+  const rulesCall = readCall('r-rules', m.u4.rules[0].file);
+  const rulesHook = request(rulesCall);
+  assert.equal(rulesHook.status, 0, rulesHook.stderr);
+  append(rulesCall, structuredRead('r-rules', m.u4.rules[0].file, fs.readFileSync(m.u4.rules[0].file, 'utf8')));
+  // Step 2: PreToolUse for Read(role) also fires BEFORE the tool_use row is written to the .jsonl!
+  const roleCall = readCall('r-role', m.u4.role.file);
+  const roleHook = request(roleCall);
+  assert.equal(roleHook.status, 0, roleHook.stderr);
+  append(roleCall, structuredRead('r-role', m.u4.role.file, fs.readFileSync(m.u4.role.file, 'utf8')));
+  await waitUntil(() => !!state().adopted);
+  assert.equal(state().adopted.reads.length, 3);
+  // Complete steps 4-6 and end turn with real Claude Code quiet-only reply (thinking + trailing newline quiet marker + metadata + stop_hook_summary).
+  const roles = m.bundle.roles;
+  append(catalog, listing([roles.handoff.name]));
+  guard(tool('search', 'ToolSearch', { query: 'select:' + get }));
+  append(answer('search', toolRef));
+  const mainRead = assigned('main-read');
+  guard(mainRead);
+  append(answer('main-read', response(f)));
+  const launch = tool('launch', 'Agent', JSON.parse(shell('order', 'order')));
+  launch.input.run_in_background = false;
+  guard(launch);
+  const stage = childLog(f, api, roles.handoff, 'stage', launch);
+  stage.readProject();
+  const scout = roles['handoff-linear-scout'];
+  const nested = tool('nested', 'Agent', { subagent_type: scout.name, prompt: launch.input.prompt });
+  stage.call(nested);
+  const helper = childLog(f, api, scout, 'scout', nested, 'stage');
+  helper.readProject();
+  helper.done();
+  stage.append(answer('nested', 'ok'));
+  f.clock.setTicks(signalTicks + 30n * FREQ);
+  stage.done();
+  append(answer('launch', 'ok'));
+  await waitUntil(() => !!state().pairReturned);
+  await waitUntil(() => state().repeat);
+  assert.equal(wake().status, 0);
+  guard(cmd('hold', m.command + ' hold'));
+  const holding = spawn(process.execPath, [script, 'hold'], { env: f.registered, cwd: f.cwd });
+  let held = '';
+  holding.stdout.on('data', bytes => { held += bytes; });
+  const exit = once(holding, 'exit');
+  await waitUntil(() => state().busySignal);
+  assert.equal(wake().status, 0);
+  assert.equal((await exit)[0], 0);
+  append(answer('hold', held));
+  const denied = guard(cmd('check', m.command + ' check'), 2);
+  append({ ...answer('check', denied.stderr), is_error: true });
+  shell('seen', 'seen', denied.stderr.trim().split(' ').at(-1));
+  const stopRow = { type: 'system', subtype: 'stop_hook_summary', hookCount: 1, hookErrors: [], preventedContinuation: false };
+  append(
+    { type: 'last-prompt' },
+    { type: 'assistant', message: { id: 'm1', model: 'claude-opus-5-5', content: [{ type: 'thinking', thinking: '' }], stop_reason: 'end_turn' } },
+    { type: 'assistant', message: { id: 'm1', model: 'claude-opus-5-5', content: [{ type: 'text', text: '<!-- linear:status:quiet -->\n' }], stop_reason: 'end_turn' } },
+    stopRow,
+  );
+  const ids = { test: { claude: 'test', workbench: 'wb-test' }, control: { claude: 'control', workbench: 'wb-control' } };
+  const final = await send('finish ' + JSON.stringify(ids));
+  assert.deepEqual(final.steps, Array(7).fill(true), JSON.stringify(final));
+  assert.equal(final.verdict, 'pass');
+  assert.equal(final.outcome, 'успех');
+  assert.equal(final.turn.complete, true);
+  assert.ok(final.turn.endedAt);
+  assert.deepEqual(final.visibleReplies, []);
+  await restored(f);
+});
