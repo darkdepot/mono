@@ -2701,7 +2701,7 @@ for(const mode of ['gated-after-save','ungated-parallel','gated-before-save','wr
  if(mode==='gated-after-save')assert.equal(r.status,'passed',JSON.stringify(r));
  else{assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);}
 });
-for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-encoded','retarget-to-self-link','retarget-to-self-link-narrowed','insert-after-other-line','replace-narrowed-other-line','replace-narrowed-existing-elsewhere','replace-all-mixed-case-partial','replace-all-mixed-case-complete','double-scheme-autolink','double-scheme-readback','mismatched-self-link','formatting-only-unrelated','inline-code-literal','fenced-code-literal','indented-code-literal','indented-code-narrowed-angle','indented-code-valid-literal-angles'])test(`MONO-930 nothing-saved recovery link and autolink boundaries (${mode})`,t=>{
+for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-encoded','retarget-to-self-link','retarget-to-self-link-narrowed','insert-after-other-line','replace-narrowed-other-line','replace-narrowed-existing-elsewhere','replace-all-mixed-case-partial','replace-all-mixed-case-complete','double-scheme-autolink','double-scheme-readback','mismatched-self-link','formatting-only-unrelated','inline-code-literal','fenced-code-literal','indented-code-literal','indented-code-narrowed-angle','indented-code-valid-literal-angles','indented-code-angle-mismatch-old','indented-code-literal-with-encoded-prose'])test(`MONO-930 nothing-saved recovery link and autolink boundaries (${mode})`,t=>{
  const f=textFixture(t,'claude','defer');
  const cases={
   'bare-angle':{
@@ -2858,6 +2858,32 @@ for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-e
     {op:'replace',old_string:'<https://example.test/a>',new_string:'<https://example.test/b>'},
    ],
    final:'* пункт 2\n\n    <https://example.test/b>',
+   ok:true,
+  },
+  'indented-code-angle-mismatch-old':{
+   prior:'* пункт\n\n    https://example.test/a',
+   bad:[
+    {op:'replace',old_string:'- пункт',new_string:'- пункт 2'},
+    {op:'replace',old_string:'<https://example.test/a>',new_string:'https://example.test/b'},
+   ],
+   retry:[
+    {op:'replace',old_string:'* пункт',new_string:'* пункт 2'},
+    {op:'replace',old_string:'https://example.test/a',new_string:'https://example.test/b'},
+   ],
+   final:'* пункт 2\n\n    https://example.test/b',
+   ok:false,
+  },
+  'indented-code-literal-with-encoded-prose':{
+   prior:'* пункт\nТекст https://example.test/%D1%8F\n\n    https://example.test/я',
+   bad:[
+    {op:'replace',old_string:'- пункт',new_string:'- пункт 2'},
+    {op:'replace',old_string:'https://example.test/я',new_string:'https://example.test/b'},
+   ],
+   retry:[
+    {op:'replace',old_string:'* пункт',new_string:'* пункт 2'},
+    {op:'replace',old_string:'https://example.test/я',new_string:'https://example.test/b'},
+   ],
+   final:'* пункт 2\nТекст https://example.test/%D1%8F\n\n    https://example.test/b',
    ok:true,
   },
  }[mode];

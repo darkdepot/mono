@@ -45,11 +45,23 @@ const patchLinks=(value,collapseAutolinks=true)=>{
   .replace(/(\\*)(\[)(https?:\/\/[^\]\s]+)\]\(\3\)/g,(all,slashes,_,url,offset,source)=>slashes.length%2||(offset>0&&source[offset-1]==='!'&&!slashes)?all:`${slashes}${url}`)
   .replace(/(\\*)(\[)([^\[\]\s]+)\]\(http:\/\/\3\)/g,(all,slashes,_,label,offset,source)=>slashes.length%2||(offset>0&&source[offset-1]==='!'&&!slashes)||!bareTokenAutolink(label)?all:`${slashes}${label}`);
 };
-function normalizeInlinePatch(segment,collapseAutolinks){
- let result='',index=0;
+const PROSE_TOKEN=/(?:^|\n)(?: {0,3})[-*+] |\\*!?\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]\((?:<[^<>\s]+>|(?:[^\s<>()]|\([^\s<>()]*\))+)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\)|\]\((?:<[^<>\s]+>|(?:[^\s<>()]|\([^\s<>()]*\))+)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\)|\\*<https?:\/\/[^<>\s]+>|https?:\/\/(?:[^\s<>()\[\]]|\([^\s<>()\[\]]*\))+/g;
+function pushProseSpans(spans,chunk,atLineStart,collapseAutolinks){
+ if(!chunk)return;
+ let cursor=0;
+ for(const match of chunk.matchAll(PROSE_TOKEN)){
+  if(match.index>cursor){const lit=chunk.slice(cursor,match.index);spans.push({kind:'prose',raw:lit,norm:lit});}
+  const raw=match[0],norm=patchLinks(listMarkers(raw,atLineStart&&match.index===0),collapseAutolinks);
+  spans.push({kind:'prose',raw,norm});
+  cursor=match.index+raw.length;
+ }
+ if(cursor<chunk.length){const lit=chunk.slice(cursor);spans.push({kind:'prose',raw:lit,norm:lit});}
+}
+function inlinePatchSpans(segment,collapseAutolinks){
+ const spans=[];let index=0;
  while(index<segment.length){
   const open=segment.indexOf('`',index);
-  if(open<0){result+=patchLinks(listMarkers(segment.slice(index),index===0||segment[index-1]==='\n'),collapseAutolinks);break;}
+  if(open<0){pushProseSpans(spans,segment.slice(index),index===0||segment[index-1]==='\n',collapseAutolinks);break;}
   let end=open;while(end<segment.length&&segment[end]==='`')end++;
   const ticks=end-open;let close=-1,scan=end;
   while(scan<segment.length){
@@ -58,35 +70,52 @@ function normalizeInlinePatch(segment,collapseAutolinks){
    if(nextEnd-next===ticks){close=nextEnd;break;}
    scan=nextEnd;
   }
-  result+=patchLinks(listMarkers(segment.slice(index,open),index===0||segment[index-1]==='\n'),collapseAutolinks);
-  if(close<0){result+=segment.slice(open,end);index=end;}
-  else{result+=segment.slice(open,close);index=close;}
+  pushProseSpans(spans,segment.slice(index,open),index===0||segment[index-1]==='\n',collapseAutolinks);
+  if(close<0){const raw=segment.slice(open,end);spans.push({kind:'prose',raw,norm:raw});index=end;}
+  else{const raw=segment.slice(open,close);spans.push({kind:'code',raw,norm:raw});index=close;}
  }
- return result;
+ return spans;
 }
-function patchText(value,collapseAutolinks=true){
- const lines=value.split('\n'),result=[];
+function patchSpans(value,collapseAutolinks=true){
+ const lines=value.split('\n'),spans=[];
  let fence=null,paragraph=[];
- const flush=()=>{if(paragraph.length){result.push(...normalizeInlinePatch(paragraph.join('\n'),collapseAutolinks).split('\n'));paragraph=[];}};
+ const pushLine=(line,kind,sep)=>{
+  if(sep)spans.push({kind:'prose',raw:'\n',norm:'\n'});
+  spans.push({kind,raw:line,norm:line});
+ };
+ const flush=(sepBefore)=>{
+  if(!paragraph.length)return false;
+  if(sepBefore)spans.push({kind:'prose',raw:'\n',norm:'\n'});
+  spans.push(...inlinePatchSpans(paragraph.join('\n'),collapseAutolinks));
+  paragraph=[];
+  return true;
+ };
+ let emitted=false;
  for(const line of lines){
   const marker=line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
   if(fence){
-   result.push(line);
+   pushLine(line,'code',emitted);emitted=true;
    if(marker&&marker[1][0]===fence[0]&&marker[1].length>=fence.length&&!marker[2].trim())fence=null;
    continue;
   }
   if(marker&&!(marker[1][0]==='`'&&marker[2].includes('`'))){
-   flush();fence=marker[1];result.push(line);continue;
+   if(flush(emitted))emitted=true;
+   fence=marker[1];pushLine(line,'code',emitted);emitted=true;continue;
   }
   if(/^(?: {4}|\t)/.test(line)){
-   flush();result.push(line);continue;
+   if(flush(emitted))emitted=true;
+   pushLine(line,'code',emitted);emitted=true;continue;
   }
-  if(line.trim()===''){flush();result.push(line);continue;}
+  if(line.trim()===''){
+   if(flush(emitted))emitted=true;
+   pushLine(line,'prose',emitted);emitted=true;continue;
+  }
   paragraph.push(line);
  }
- flush();
- return result.join('\n');
+ flush(emitted);
+ return spans;
 }
+const patchText=(value,collapseAutolinks=true)=>patchSpans(value,collapseAutolinks).map(s=>s.norm).join('');
 // A nothing-saved patch is recovered by a later successful same-document write
 // that makes every intended edit on the actual prior document (modulo Linear's
 // list-marker and prose-link rewrites), plus a fresh read-back matching the
@@ -98,6 +127,7 @@ const patchEdit=p=>{
    rawOld:p.old_string,rawNew:p.new_string,
    old1:patchText(p.old_string,false),new1:patchText(p.new_string,false),
    old2:patchText(p.old_string,true),new2:patchText(p.new_string,true),
+   hasCode:patchSpans(p.old_string,false).some(s=>s.kind==='code'),
    all:p.replace_all===true,
   };
  }
@@ -126,25 +156,77 @@ const madeByLevel=(intended,retried,oldKey,newKey,collapse,used)=>{
  }
  return target===intended[newKey]||patchText(target,collapse)===intended[newKey];
 };
-function applyNormalizedEdit(doc,edit,oldKey,newKey){
- const normOld=edit[oldKey],normNew=edit[newKey];
- const hasRaw=doc.includes(edit.rawOld);
- if(edit.all){
-  let out=doc,changed=false;
-  if(hasRaw){out=out.split(edit.rawOld).join(edit.rawNew);changed=true;}
-  if(normOld!==edit.rawOld){
-   const pieces=hasRaw&&edit.rawNew.length?out.split(edit.rawNew):[out];
-   if(pieces.some(part=>part.includes(normOld))){
-    out=pieces.map(part=>part.split(normOld).join(normNew)).join(hasRaw&&edit.rawNew.length?edit.rawNew:'');
-    changed=true;
-   }
-  }
-  return changed?out:null;
+function overlapsCode(spans,start,end){
+ let pos=0;
+ for(const span of spans){
+  const next=pos+span.norm.length;
+  if(span.kind==='code'&&pos<end&&next>start)return true;
+  pos=next;
  }
- const oldText=hasRaw?edit.rawOld:normOld,newText=hasRaw?edit.rawNew:normNew;
- const start=doc.indexOf(oldText);
- if(start<0||doc.indexOf(oldText,start+1)>=0)return null;
- return doc.slice(0,start)+newText+doc.slice(start+oldText.length);
+ return false;
+}
+function replaceNormRanges(spans,ranges,replacement){
+ let out='',pos=0,ri=0;
+ for(const span of spans){
+  const next=pos+span.norm.length;
+  if(ri>=ranges.length||next<=ranges[ri].start){out+=span.raw;pos=next;continue;}
+  const base=span.raw===span.norm?span.raw:span.norm;
+  let local=0;
+  while(ri<ranges.length&&ranges[ri].start<next){
+   const r=ranges[ri];
+   if(r.start>=pos){out+=base.slice(local,r.start-pos)+replacement;}
+   if(r.end<=next){local=r.end-pos;ri++;}
+   else{local=span.norm.length;break;}
+  }
+  out+=base.slice(local);
+  pos=next;
+ }
+ return out;
+}
+function applyNormalizedEdit(rawDoc,edit,oldKey,newKey,collapse){
+ const normOld=edit[oldKey],normNew=edit[newKey];
+ if(edit.all){
+  const spans=patchSpans(rawDoc,collapse);
+  if(!edit.hasCode){
+   let changed=false;
+   const out=[];
+   let proseRun=[];
+   const flushProse=()=>{
+    if(!proseRun.length)return;
+    const norm=proseRun.map(s=>s.norm).join('');
+    const ranges=[];let at=0;
+    while((at=norm.indexOf(normOld,at))>=0){ranges.push({start:at,end:at+normOld.length});at+=normOld.length;}
+    if(ranges.length){changed=true;out.push(replaceNormRanges(proseRun,ranges,normNew));}
+    else out.push(proseRun.map(s=>s.raw).join(''));
+    proseRun=[];
+   };
+   for(const span of spans){
+    if(span.kind==='prose'){proseRun.push(span);continue;}
+    flushProse();
+    if(span.raw.includes(edit.rawOld)){changed=true;out.push(span.raw.split(edit.rawOld).join(edit.rawNew));}
+    else out.push(span.raw);
+   }
+   flushProse();
+   return changed?out.join(''):null;
+  }
+  const normDoc=spans.map(s=>s.norm).join('');
+  const ranges=[];let at=0;
+  while((at=normDoc.indexOf(normOld,at))>=0){ranges.push({start:at,end:at+normOld.length});at+=normOld.length;}
+  return ranges.length?replaceNormRanges(spans,ranges,normNew):null;
+ }
+ const rawStart=rawDoc.indexOf(edit.rawOld);
+ if(rawStart>=0){
+  if(rawDoc.indexOf(edit.rawOld,rawStart+1)>=0)return null;
+  return rawDoc.slice(0,rawStart)+edit.rawNew+rawDoc.slice(rawStart+edit.rawOld.length);
+ }
+ const spans=patchSpans(rawDoc,collapse),normDoc=spans.map(s=>s.norm).join('');
+ const matches=[];let at=0;
+ while((at=normDoc.indexOf(normOld,at))>=0){
+  if(edit.hasCode||!overlapsCode(spans,at,at+normOld.length))matches.push({start:at,end:at+normOld.length});
+  at+=1;
+ }
+ if(matches.length!==1)return null;
+ return replaceNormRanges(spans,matches,normNew);
 }
 function priorDocument(data,docId,beforeLine){
  const events=[];
@@ -176,14 +258,14 @@ function matchRecovery(priorContent,afterRetry,wanted,retried,collapse){
  const oldKey=collapse?'old2':'old1',newKey=collapse?'new2':'new1';
  const used=new Set();
  for(const intended of wanted)if(!madeByLevel(intended,retried,oldKey,newKey,collapse,used))return false;
- let doc=patchText(priorContent,collapse);
+ let doc=priorContent;
  for(const edit of wanted){
-  doc=applyNormalizedEdit(doc,edit,oldKey,newKey);
+  doc=applyNormalizedEdit(doc,edit,oldKey,newKey,collapse);
   if(doc===null)return false;
  }
  for(const edit of retried){
   if(used.has(edit))continue;
-  doc=applyNormalizedEdit(doc,edit,oldKey,newKey);
+  doc=applyNormalizedEdit(doc,edit,oldKey,newKey,collapse);
   if(doc===null)return false;
  }
  const expected=patchText(afterRetry,collapse);
