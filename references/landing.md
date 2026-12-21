@@ -226,7 +226,10 @@ until B's merge commit (or a chained corrective merge) passes `landing-guard` wi
 code 0 and descends from A's merge commit; once green, B finishes its deploy and
 closes, and A then resumes/closes via that green corrective commit (delivering
 affected targets on the green commit, never on the broken commit) with
-`correctedBy` recorded before the next ordinary merge starts. Check the
+`correctedBy` recorded before the next ordinary merge starts; multi-step chains
+close LIFO, and if a corrective deploy rolls back a target, the recorded
+rollback-repair Issue is admitted over the open unstarted predecessor runs so
+production returns before those predecessors close on the repaired commit. Check the
 corrective merge's new SHA under the same rule; normal delivery resumes only on
 its success.
 

@@ -335,12 +335,13 @@ export async function runDeploy(command, request, clock = {}) {
     const domain = target => api(target, `/v13/deployments/${target.recipe.domain}?teamId=${encodeURIComponent(target.recipe.team)}`);
     const project = target => api(target, `/v9/projects/${target.projectId}`);
     const follows = (base, actual) => SHA.test(actual ?? '') && (actual === base || ['identical', 'ahead'].includes(gh(`repos/${run?.repo ?? request.repo}/compare/${base}...${actual}`).status));
-    const isUnvalidatedMergedRun = (row, repo) => row.repo === repo
+    const isUnstartedMergedRun = (row, repo) => row.repo === repo
       && SHA.test(row.merge ?? '')
-      && !(row.landing?.code === 0 && row.landing.sha === row.merge)
       && !row.stop
       && Object.keys(row.intents ?? {}).length === 0
       && !(row.targets ?? []).some(target => target.proof || target.rolledBack || target.failed || target.unread);
+    const isUnvalidatedMergedRun = (row, repo) => isUnstartedMergedRun(row, repo)
+      && !(row.landing?.code === 0 && row.landing.sha === row.merge);
     const readGuardRecord = sha => {
       const file = path.join(request.root, 'landing/guard', `${sha}.json`);
       return fs.existsSync(file) ? readJson(file) : null;
@@ -350,11 +351,11 @@ export async function runDeploy(command, request, clock = {}) {
       && canonical(record.validation) === canonical(config.landing?.validation)
       && record.corrective?.redSha === sha
       && (issue ? record.corrective.issue === issue : /^[A-Z][A-Z0-9]*-\d+$/.test(record.corrective.issue ?? '')));
-    const redChainFrom = (startSha, candidates, repo) => {
+    const redChainFrom = (startSha, candidates, repo, allowSupersededTop = false) => {
       if (!SHA.test(startSha ?? '') || !candidates.length) return null;
       const byMerge = new Map();
       for (const entry of candidates) {
-        if (!isUnvalidatedMergedRun(entry.row, repo) || byMerge.has(entry.row.merge)) return null;
+        if (!isUnstartedMergedRun(entry.row, repo) || byMerge.has(entry.row.merge)) return null;
         byMerge.set(entry.row.merge, entry);
       }
       const chain = [], seen = new Set();
@@ -362,6 +363,7 @@ export async function runDeploy(command, request, clock = {}) {
       while (curSha && !seen.has(curSha)) {
         const entry = byMerge.get(curSha);
         if (!entry) break;
+        if (chain.length === 0 && !allowSupersededTop && !isUnvalidatedMergedRun(entry.row, repo)) return null;
         seen.add(curSha);
         chain.push(entry);
         const prevSha = entry.row.correctiveFor;
@@ -375,6 +377,7 @@ export async function runDeploy(command, request, clock = {}) {
       if (!config.landing?.validation || !SHA.test(subject?.merge ?? '')) return null;
       const allRuns = filesIn(path.dirname(runFile)).map(file => readJson(file));
       const seen = new Set([subject.head]);
+      const chainHeads = [];
       let cur = subject;
       while (true) {
         const guardRecord = readGuardRecord(cur.merge);
@@ -391,11 +394,28 @@ export async function runDeploy(command, request, clock = {}) {
         if (next.qaRevision === null && gated()) return null;
         if (!follows(cur.merge, next.merge)) return null;
         seen.add(next.head);
+        chainHeads.push(next.head);
         if (next.landing?.code === 0 && next.landing.sha === next.merge) {
-          return { issue: next.issue, head: next.head, pr: next.pr, merge: next.merge, sha: next.merge, redSha: subject.merge, landing: next.landing };
+          return { issue: next.issue, head: next.head, pr: next.pr, merge: next.merge, sha: next.merge, redSha: subject.merge, landing: next.landing, chainHeads };
         }
         cur = next;
       }
+    };
+    const rollbackHeldBy = (candidates, repo, { issue, head, fix, includeArchived = false }) => {
+      if (!config.landing?.validation || !candidates.length) return [];
+      const active = filesIn(path.join(request.root, 'landing/rollback')).map(file => readJson(file));
+      const archived = includeArchived ? filesIn(path.join(request.root, 'landing/rollback/archive')).map(file => readJson(file)) : [];
+      const matchingRbs = [
+        ...active.filter(rb => rb.issue && rb.issue === issue && (fix === rb.issue || (includeArchived && rb.fix?.head === head))),
+        ...archived.filter(rb => rb.issue && rb.issue === issue && rb.fix?.head === head),
+      ];
+      if (!matchingRbs.length) return [];
+      const rbHeads = new Set(matchingRbs.map(rb => rb.head));
+      return candidates.filter(({ row }) => {
+        if (!isUnstartedMergedRun(row, repo)) return false;
+        const corr = verifiedCorrectiveLanding(row);
+        return Boolean(corr && corr.chainHeads.some(chainHead => rbHeads.has(chainHead)));
+      });
     };
     const quick = (target, address) => {
       let result = 'green', reason = '';
@@ -478,7 +498,7 @@ export async function runDeploy(command, request, clock = {}) {
         let corrected = null;
         if (config.landing?.validation) {
           run.landing = await landingCheck({ root: request.root, repo: request.repo, sha: run.merge, config: request.config });
-          if (run.landing.code !== 0) corrected = verifiedCorrectiveLanding(run);
+          corrected = verifiedCorrectiveLanding(run);
           persist();
         }
         return { state: run.landing && run.landing.code !== 0 && !corrected ? 'waiting-validation' : 'merged', head: run.head, merge: run.merge, landing: run.landing,
@@ -559,13 +579,17 @@ export async function runDeploy(command, request, clock = {}) {
         row.closedAt = now(); row.supersededBy = request.head; save(file, row);
       }
       const openOthers = runs.filter(({ row }) => row.head !== request.head && !row.closedAt);
+      const heldSet = new Set(rollbackHeldBy(openOthers, request.repo, { issue: request.issue, head: request.head, fix: request.fix, includeArchived: Boolean(pr.merged) }));
+      const unheldOthers = openOthers.filter(entry => !heldSet.has(entry));
       let correctiveFor = run?.correctiveFor ?? null;
       let checkedLanding = null;
       if (openOthers.length) {
         need(config.landing?.validation, 'another deploy run is open');
+      }
+      if (unheldOthers.length) {
         if (!pr.merged) {
           const tip = gh(`repos/${request.repo}/commits/main`).sha;
-          const chain = redChainFrom(tip, openOthers, request.repo);
+          const chain = redChainFrom(tip, unheldOthers, request.repo);
           need(chain, 'another deploy run is open');
           const guard = await landingCheck({ root: request.root, config: request.config, repo: request.repo, sha: tip });
           const record = readGuardRecord(tip);
@@ -574,16 +598,16 @@ export async function runDeploy(command, request, clock = {}) {
           correctiveFor = tip;
           checkedLanding = { tip, guard, record };
         } else if (correctiveFor) {
-          const chain = redChainFrom(correctiveFor, openOthers, request.repo);
+          const chain = redChainFrom(correctiveFor, unheldOthers, request.repo, true);
           const record = readGuardRecord(correctiveFor);
           need(chain && validGuardAuth(record, correctiveFor, request.repo, request.issue), 'another deploy run is open');
         } else {
-          const candidateTips = openOthers.filter(({ row }) => isUnvalidatedMergedRun(row, request.repo))
+          const candidateTips = unheldOthers.filter(({ row }) => isUnvalidatedMergedRun(row, request.repo))
             .filter(({ row }) => {
               const rec = readGuardRecord(row.merge);
               return rec?.lastResult?.code === 1 && validGuardAuth(rec, row.merge, request.repo, request.issue);
             });
-          const tipEntry = candidateTips.length === 1 && redChainFrom(candidateTips[0].row.merge, openOthers, request.repo) ? candidateTips[0] : null;
+          const tipEntry = candidateTips.length === 1 && redChainFrom(candidateTips[0].row.merge, unheldOthers, request.repo, true) ? candidateTips[0] : null;
           need(tipEntry && SHA.test(pr.merge_commit_sha ?? '') && pr.merge_commit_sha !== tipEntry.row.merge && follows(tipEntry.row.merge, pr.merge_commit_sha), 'another deploy run is open');
           correctiveFor = tipEntry.row.merge;
         }
@@ -652,8 +676,8 @@ export async function runDeploy(command, request, clock = {}) {
           const reused = checkedLanding && checkedLanding.tip === tip;
           const guard = reused ? checkedLanding.guard : await landingCheck({ root: request.root, config: request.config, repo: request.repo, sha: tip });
           const record = reused ? checkedLanding.record : readGuardRecord(tip);
-          if (openOthers.length && !reused) {
-            need(redChainFrom(tip, openOthers, request.repo), 'another deploy run is open');
+          if (unheldOthers.length && !reused) {
+            need(redChainFrom(tip, unheldOthers, request.repo), 'another deploy run is open');
             need(guard.code === 1, 'another deploy run is open');
           }
           need(guard.code === 0 || (guard.code === 1 && validGuardAuth(record, tip, request.repo, request.issue)), 'landing tip is red; corrective authorization required');
@@ -742,7 +766,7 @@ export async function runDeploy(command, request, clock = {}) {
       return { state: 'closed', ...rest, ...qaOutcome(request.root, run) };
     }
     const directLandingGreen = !config.landing?.validation || (run.landing?.code === 0 && run.landing.sha === run.merge);
-    const corrected = directLandingGreen ? null : verifiedCorrectiveLanding(run);
+    const corrected = config.landing?.validation ? verifiedCorrectiveLanding(run) : null;
     if (config.landing?.validation && !directLandingGreen && !corrected && ['local', 'prove', 'return', 'outcome'].includes(command))
       return { state: 'waiting-validation', outcome: null, open: true, reason: 'green landing-guard check on merge commit not recorded; resume merge', landing: run.landing ?? null };
     const deploySha = corrected?.sha ?? run.merge;
@@ -765,12 +789,24 @@ export async function runDeploy(command, request, clock = {}) {
     const qaBlocked = ({ qa }) => ({ state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason, lists: qa.lists });
     const actionFailure = error => error.qa ? qaBlocked(error) : stopped(error.message, target);
     if (['prove', 'local', 'check', 'rollback', 'return'].includes(command)) need(target, 'affected target index required');
-    if (corrected && ['local', 'prove', 'return'].includes(command)) {
-      const activeOther = filesIn(path.dirname(runFile)).map(file => readJson(file))
-        .find(row => row.head !== run.head && !row.closedAt && row.targets?.some(t => t.key === target.key));
-      need(!activeOther, 'another deploy run is open');
-      const activeRollback = rollback(target);
-      need(!activeRollback || activeRollback.head === run.head || activeRollback.fix?.head === run.head, 'product on rollback; only recorded repair Issue allowed');
+    if (['local', 'prove', 'return'].includes(command)) {
+      const openOthers = filesIn(path.dirname(runFile))
+        .map(file => ({ file, row: readJson(file) }))
+        .filter(({ row }) => row.head !== run.head && !row.closedAt);
+      if (openOthers.length) {
+        const heldSet = new Set(rollbackHeldBy(openOthers, run.repo, { issue: run.issue, head: run.head, fix: request.fix, includeArchived: true }));
+        const unheldOthers = openOthers.filter(entry => !heldSet.has(entry));
+        if (unheldOthers.length) {
+          const predChain = run.correctiveFor
+            && validGuardAuth(readGuardRecord(run.correctiveFor), run.correctiveFor, run.repo, run.issue)
+            && redChainFrom(run.correctiveFor, unheldOthers, run.repo, true);
+          need(predChain, 'another deploy run is open');
+        }
+      }
+      const foreignRollback = filesIn(path.join(request.root, 'landing/rollback'))
+        .map(file => readJson(file))
+        .find(rb => rb.head !== run.head && rb.fix?.head !== run.head);
+      need(!foreignRollback, 'product on rollback; only recorded repair Issue allowed');
     }
     const currentChecks = t => t.recipe.kind === 'local' ? t.checks.slice(t.proof?.checksFrom ?? 0) : t.checks;
     const latest = (t, id, surface, kind) => currentChecks(t).filter(check => check.id === id && check.surface === surface && check.kind === kind).at(-1);
@@ -1109,24 +1145,35 @@ export async function runDeploy(command, request, clock = {}) {
         }
         const verifyRequired = releaseVerificationOn(desired) || releaseVerificationOn(run.merge);
         const pendingInstall = run.intents[`${target.key}:install`];
-        if (verifyRequired && !pendingInstall) {
-          const beforeVerify = current();
-          await ensureLocalReleaseRecord(desired);
-          const afterVerify = current();
-          if (!sameLiveState(afterVerify, beforeVerify) || !sameLiveState(afterVerify, target.baseline) || afterVerify.installing || afterVerify.restoring) {
-            return stopped('локальная версия изменилась во время проверки выпуска; установку не запускаю и чужую сборку не откатываю', target);
-          }
+        const liveBeforeInstall = current();
+        let alreadySatisfied = false;
+        if (!pendingInstall && !repairRun && !rb && !liveBeforeInstall.installing && !liveBeforeInstall.restoring && liveBeforeInstall.copyCommit === liveBeforeInstall.processCommit) {
+          if (liveBeforeInstall.copyCommit === desired) alreadySatisfied = Boolean(corrected);
+          else try { alreadySatisfied = follows(desired, liveBeforeInstall.copyCommit); } catch { alreadySatisfied = false; }
         }
-        const installed = await action('install', desired, 'install', target.baseline,
-          verifyRequired ? () => {
-            readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: desired });
-            const liveAtExec = current();
-            need(sameLiveState(liveAtExec, target.baseline) && !liveAtExec.installing && !liveAtExec.restoring,
-              'локальная версия изменилась до запуска установки; чужую установку не трогаю');
-          } : undefined,
-          verifyRequired);
+        let installed;
+        if (alreadySatisfied) {
+          installed = liveBeforeInstall;
+        } else {
+          if (verifyRequired && !pendingInstall) {
+            const beforeVerify = liveBeforeInstall;
+            await ensureLocalReleaseRecord(desired);
+            const afterVerify = current();
+            if (!sameLiveState(afterVerify, beforeVerify) || !sameLiveState(afterVerify, target.baseline) || afterVerify.installing || afterVerify.restoring) {
+              return stopped('локальная версия изменилась во время проверки выпуска; установку не запускаю и чужую сборку не откатываю', target);
+            }
+          }
+          installed = await action('install', desired, 'install', target.baseline,
+            verifyRequired ? () => {
+              readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: desired });
+              const liveAtExec = current();
+              need(sameLiveState(liveAtExec, target.baseline) && !liveAtExec.installing && !liveAtExec.restoring,
+                'локальная версия изменилась до запуска установки; чужую установку не трогаю');
+            } : undefined,
+            verifyRequired);
+        }
         const s = current();
-        const installedByThisRun = !target.proof && s.copyCommit === installed.copyCommit && s.processCommit === installed.processCommit;
+        const installedByThisRun = !alreadySatisfied && !target.proof && s.copyCommit === installed.copyCommit && s.processCommit === installed.processCommit;
         const splitBrain = s.copyCommit !== s.processCommit;
         let checkRelease = verifyRequired;
         let configReadError = null;
@@ -1164,14 +1211,15 @@ export async function runDeploy(command, request, clock = {}) {
           const scenario = latest(target, target.proof.id, 'local', 'scenario');
           if (scenario?.result === 'red') {
             const twice = [1, 2].every(attempt => currentChecks(target).some(c => c.id === target.proof.id && c.surface === 'local' && c.kind === 'scenario' && c.result === 'red' && c.attempt === attempt));
-            return twice ? await restore(s) : { state: 'awaiting-local-scenario-repeat', outcome: null };
+            if (twice) return alreadySatisfied ? stopped('сценарий на уже установленной локальной версии красный; чужую установку не откатываю', target) : await restore(s);
+            return { state: 'awaiting-local-scenario-repeat', outcome: null };
           }
           if (repairRun && scenario?.result !== 'green') return { state: 'awaiting-local-scenario', outcome: null };
           if (repairRun) archive(target); target.returned = !!repairRun;
           if (run.stop?.target === target.key) delete run.stop;
           persist(); return { state: 'proven' };
         }
-        return await restore(s);
+        return alreadySatisfied ? stopped('локальная версия уже установлена, но health-check красный; чужую установку не откатываю', target) : await restore(s);
       } catch (error) { return actionFailure(error); }
     }
     if (command === 'outcome') {
