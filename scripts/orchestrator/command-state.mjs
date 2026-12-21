@@ -308,19 +308,22 @@ export function attemptDeployContext(root, entry, report, overrides = {}) {
       throw new Error(`deploy: --config (${overrideConfig}) differs from recorded attempt config (${config})`);
     config ??= overrideConfig;
   }
-  const binding = validateShipCertificate(report);
-  let trustedRepo = binding.repo ?? null;
-  if (!trustedRepo && entry?.pins) {
-    const pins = effectivePins(entry);
-    if (typeof pins.shipRepo === "string" && /^[\w.-]+\/[\w.-]+$/u.test(pins.shipRepo)) trustedRepo = pins.shipRepo;
+  let pins = null;
+  if (entry?.pins) pins = effectivePins(entry);
+  let pinsRepo = null;
+  if (pins?.shipRepo !== undefined) {
+    if (typeof pins.shipRepo !== "string" || !/^[\w.-]+\/[\w.-]+$/u.test(pins.shipRepo))
+      throw new Error("deploy: invalid shipRepo in launch pins");
+    pinsRepo = pins.shipRepo;
   }
-  let repo = trustedRepo;
+  const binding = pinsRepo ? validateShipCertificate(report, pinsRepo) : validateShipCertificate(report);
+  let repo = pinsRepo ?? binding.repo ?? null;
   if (overrideRepo !== undefined) {
     if (!/^[\w.-]+\/[\w.-]+$/u.test(overrideRepo)) throw new Error("deploy: --repo must be OWNER/REPO");
     if (repo && overrideRepo !== repo) throw new Error(`deploy: --repo (${overrideRepo}) differs from recorded attempt repo (${repo})`);
     repo ??= overrideRepo;
   }
-  return { config, repo, pr: binding.pr };
+  return { config, repo, pr: binding.pr, release: pins?.release === true };
 }
 
 export function landedShip(root, entry, repo, config) {

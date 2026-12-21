@@ -287,6 +287,7 @@ export async function runDeploy(command, request, clock = {}) {
   need(path.isAbsolute(request.root ?? '') && path.isAbsolute(request.config ?? '') && path.isAbsolute(request.worktree ?? ''), 'absolute root/config/worktree required');
   need(/^[\w.-]+\/[\w.-]+$/.test(request.repo ?? '') && SHA.test(request.head ?? '') && /^[A-Z][A-Z0-9]*-\d+$/.test(request.issue ?? ''), 'repo, head and issue required');
   need(request.alreadyMerged === undefined || typeof request.alreadyMerged === 'boolean', 'alreadyMerged must be boolean');
+  need(request.release === undefined || typeof request.release === 'boolean', 'release must be boolean');
   // MONO-532 (U9): the tester switch and a recipe the pack wrote come from the choices file too; the rest is the main file's.
   let config = readGateConfig(request.config);
   const started = now(); // No block: merge after the same gates, honest «не проверено».
@@ -314,6 +315,19 @@ export async function runDeploy(command, request, clock = {}) {
     // MONO-529 (review 4): repaying an owed state advance accepts the recorded merge after a later change of the deploy block.
     const repaying = command === 'merge' && run?.merge && run.qaRevision === null;
     if (run) need(run.repo === request.repo && run.issue === request.issue && run.head === request.head && (repaying || canonical(run.config) === canonical(deploy)), 'run/config identity changed');
+    if (run && !(command === 'merge' && run.supersededBy && !run.merge) && request.certificate !== undefined) {
+      const certBinding = validateShipCertificate({ issue: request.issue, head: request.head, certificate: request.certificate }, request.repo);
+      need(run.pr === certBinding.pr, `run belongs to another PR (#${run.pr}, Ship certificate is PR #${certBinding.pr})`);
+    }
+    const isPackRelease = () => {
+      if (request.release === true || run?.release === true) return true;
+      const registryFile = path.join(request.root, 'workers.json');
+      const worker = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
+      if (worker?.pins && (request.workerAttempt === undefined || worker.attempt === request.workerAttempt)) {
+        return effectivePins(worker).release === true;
+      }
+      return false;
+    };
     // MONO-529 (review 4): only a connected product with the merge gate on owes a state advance; merge and closeout agree.
     const qaSource = () => { try { return qaRecipeSource(config); } catch { return null; } };
     const gated = () => Boolean(qaSource()) && tester() === 'gate';
@@ -643,12 +657,14 @@ export async function runDeploy(command, request, clock = {}) {
       if (!run) {
         run = { head: request.head, repo: request.repo, issue: request.issue, pr: binding.pr, config: deploy, createdAt: now(), intents: {}, targets: (deploy?.targets ?? []).map((recipe, index) => ({ key: digest(recipe).slice(0, 16), index, recipe, checks: [] })).filter(target => affected(target.recipe, files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean)))) };
         if (productId(config) === 'mono-agent-workflow') run.workbenchRequired = true;
+        if (isPackRelease()) run.release = true;
         for (const target of run.targets) if (target.recipe.kind === 'vercel') {
           target.baseline = domain(target); target.projectId = target.baseline.projectId;
           need(ready(target.baseline) && target.baseline.id && target.baseline.url && target.projectId, 'production rollback target unavailable');
         }
       }
       if (correctiveFor) run.correctiveFor = correctiveFor;
+      if (!run.release && isPackRelease()) run.release = true;
       const keepQaAdmission = snapshot => {
         run.qaAdmission = { shipCertificate: request.certificate, state: qaGateBasis(request.root, request.issue, snapshot) };
       };
@@ -1309,8 +1325,10 @@ export async function runDeploy(command, request, clock = {}) {
         else if (t.failed) outcome = order[1];
         else if (t.recipe.kind === 'pack') {
           const installed = request.packResult;
+          need(!installed || ['waiting', 'stopped', 'installed', 'rolled-back'].includes(installed.outcome), 'invalid pack install result');
+          if (installed && !run.release) { run.release = true; persist(); }
           if (installed && ['waiting', 'stopped'].includes(installed.outcome)) return { state: installed.outcome, outcome: null, open: true, detail: installed };
-          need(!installed || ['installed', 'rolled-back'].includes(installed.outcome), 'invalid pack install result');
+          if (!installed && isPackRelease()) return { state: 'stopped', outcome: null, open: true, reason: 'pack release requires packResult after verified installation or rollback; run stays open' };
           outcome = !installed ? order[3] : installed.outcome === 'installed' ? order[4] : order[0];
           if (installed?.outcome === 'installed') {
             const version = installed.places?.[0]?.expected;
@@ -1428,6 +1446,7 @@ export function requestFromAttempt({ root, issue, attempt, config, repo, already
     head: report.head,
     certificate: report.certificate,
     workerAttempt: attempt,
+    ...(resolved.release ? { release: true } : {}),
     ...(alreadyMerged ? { alreadyMerged: true } : {}),
   };
 }

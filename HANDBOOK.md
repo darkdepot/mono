@@ -1327,7 +1327,8 @@ refuses.
   outside `mono:deploy`), `retire.mjs` names the reason and prints ready `deploy.mjs merge --already-merged` and
   `deploy.mjs outcome` commands for the registered attempt so the missing deploy run can be backfilled before retrying
   `closeout`; if the merged PR's head differs from the Ship certificate, `deploy.mjs merge` refuses with both heads and
-  writes no deploy run. An outcome «откатили» needs `--repair`: a site or local target must have its rollback
+  writes no deploy run. Pack release runs (`release=true`) require `deploy.mjs outcome --request FILE` with verified
+  `packResult` (installation or rollback) and never close out via bare `outcome` as «влито, ждёт выпуска». An outcome «откатили» needs `--repair`: a site or local target must have its rollback
   record (`landing/rollback/` or its `archive/`) naming that repair for that head; a pack release rollback has no
   record. The caller checks in Linear that the original Issue is closed and linked to the repair; the receipt keeps
   the key; rollback records are never touched.

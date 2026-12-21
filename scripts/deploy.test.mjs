@@ -1657,6 +1657,98 @@ test('MONO-603 checkMode + deploy.mjs CLI end-to-end (including space in root pa
   assert.match(wrongRepo.stderr, /differs from recorded attempt repo/u);
 });
 
+test('MONO-603 round-1 regressions: pins.shipRepo mismatch, foreign PR run on same head, and release=true pack run cannot close without packResult', async t => {
+  // 1. pins.shipRepo points to upstream/product while Ship certificate names test/product -> both checkMode and deploy CLI refuse.
+  {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    const entry = manage(f, 1);
+    const pinsFile = path.join(f.root, 'dispatch/MONO-423-a1/pins.json');
+    atomicJson(pinsFile, { shipRepo: 'upstream/product', release: false });
+    const updatedEntry = { ...entry, config: f.config, pins: { file: pinsFile, digest: sha256File(pinsFile) } };
+    atomicJson(path.join(f.root, 'workers.json'), { 'MONO-423': updatedEntry });
+    f.mutate(s => { s.merged = true; s.head = H; s.merge = M; });
+
+    const closeoutOpts = { root: f.root, issue: 'MONO-423', attempt: 1, mode: 'closeout', closeout: 'https://linear.app/darkdepot/issue/MONO-423#comment-x', repair: null };
+    assert.throws(() => checkMode(closeoutOpts, updatedEntry), /ship certificate repository mismatch/u);
+    const res = spawnSync(process.execPath, [deployCliScript, 'merge', '--root', f.root, '--issue', 'MONO-423', '--attempt', '1', '--already-merged'], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${f.root}${path.delimiter}${process.env.PATH}` },
+    });
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /ship certificate repository mismatch/u);
+    assert.equal(fs.existsSync(path.join(f.root, 'landing/deploy', `${H}.json`)), false);
+  }
+
+  // 2. Ship certificate is for open PR #1, while an unclosed deploy run exists for PR #2 with the same SHA and Issue ->
+  //    checkMode refuses without hinting outcome, and deploy outcome refuses without closing PR #2.
+  {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    const entry = manage(f, 1);
+    const updatedEntry = { ...entry, config: f.config };
+    atomicJson(path.join(f.root, 'workers.json'), { 'MONO-423': updatedEntry });
+    const pr2Cert = cert(H).replace('/pull/1', '/pull/2');
+    f.mutate(s => { s.prs = { 1: { head: H, merged: false, merge: M }, 2: { head: H, merged: true, merge: M } }; });
+    await f.call('merge', { certificate: pr2Cert });
+    const runPath = path.join(f.root, 'landing/deploy', `${H}.json`);
+    assert.equal(readJson(runPath).pr, 2);
+    assert.equal(readJson(runPath).closedAt, undefined);
+
+    const closeoutOpts = { root: f.root, issue: 'MONO-423', attempt: 1, mode: 'closeout', closeout: 'https://linear.app/darkdepot/issue/MONO-423#comment-x', repair: null };
+    let mismatchMsg = '';
+    assert.throws(() => checkMode(closeoutOpts, updatedEntry), error => { mismatchMsg = error.message; return true; });
+    assert.match(mismatchMsg, /belongs to test\/product PR #2, not Ship certificate test\/product PR #1/u);
+    assert.equal(extractHintCommands(mismatchMsg).length, 0, 'must not hint outcome for a foreign PR run');
+
+    const res = spawnSync(process.execPath, [deployCliScript, 'outcome', '--root', f.root, '--issue', 'MONO-423', '--attempt', '1'], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${f.root}${path.delimiter}${process.env.PATH}` },
+    });
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /run belongs to another PR \(#2, Ship certificate is PR #1\)/u);
+    assert.equal(readJson(runPath).closedAt, undefined, 'PR #2 run must remain unclosed');
+  }
+
+  // 3. Release attempt (release=true) whose Workbench check stopped stays open: checkMode must not hint bare outcome,
+  //    and bare deploy outcome without packResult must stay stopped and never close as «влито, ждёт выпуска».
+  {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    atomicJson(f.config, { ...readJson(f.config), projectName: 'Mono Agent Workflow', linearTeam: 'Mono' });
+    const entry = manage(f, 1);
+    const pinsFile = path.join(f.root, 'dispatch/MONO-423-a1/pins.json');
+    atomicJson(pinsFile, { shipRepo: 'test/product', release: true });
+    const updatedEntry = { ...entry, config: f.config, pins: { file: pinsFile, digest: sha256File(pinsFile) } };
+    atomicJson(path.join(f.root, 'workers.json'), { 'MONO-423': updatedEntry });
+    f.mutate(s => { s.merged = true; s.head = H; s.merge = M; s.tags = { 'v0.2.0': M }; });
+
+    await f.call('merge', { workerAttempt: 1 });
+    const places = ['.claude', '.claude-depot', '.codex'].map(place => ({ place, expected: '0.2.0', actual: '0.2.0', verified: true }));
+    const stoppedWb = await f.call('outcome', { packResult: { outcome: 'installed', places } });
+    assert.equal(stoppedWb.state, 'stopped');
+    assert.equal(f.savedRun().closedAt, undefined);
+
+    const closeoutOpts = { root: f.root, issue: 'MONO-423', attempt: 1, mode: 'closeout', closeout: 'https://linear.app/darkdepot/issue/MONO-423#comment-x', repair: null };
+    let releaseMsg = '';
+    assert.throws(() => checkMode(closeoutOpts, updatedEntry), error => { releaseMsg = error.message; return true; });
+    assert.match(releaseMsg, /релизного PR/u);
+    assert.doesNotMatch(releaseMsg, /deploy\.mjs outcome --root/u, 'must not hint bare attempt outcome for release=true');
+
+    const bareOutcome = spawnSync(process.execPath, [deployCliScript, 'outcome', '--root', f.root, '--issue', 'MONO-423', '--attempt', '1'], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${f.root}${path.delimiter}${process.env.PATH}` },
+    });
+    assert.equal(bareOutcome.status, 0, bareOutcome.stdout + bareOutcome.stderr);
+    const parsed = JSON.parse(bareOutcome.stdout);
+    assert.equal(parsed.state, 'stopped');
+    assert.equal(parsed.open, true);
+    assert.equal(parsed.outcome, null);
+    assert.equal(f.savedRun().closedAt, undefined, 'release run must not close without packResult');
+
+    // Even if a release run was manually closed as «влито, ждёт выпуска», checkMode still refuses closeout.
+    f.editRun(run => { run.closedAt = Date.now(); run.outcome = { outcome: 'влито, ждёт выпуска', targets: [{ target: 0, outcome: 'влито, ждёт выпуска' }] }; });
+    assert.throws(() => checkMode(closeoutOpts, updatedEntry), /cannot close out with «влито, ждёт выпуска»/u);
+  }
+});
+
 test('AE4 rolled back web target: no outcome refuses, closeout needs --repair matching the rollback record, record kept; no record refuses', async t => {
   const f = fixture(t);
   manage(f, 1);
