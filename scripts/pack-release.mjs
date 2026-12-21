@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { atomicJson, canonical, isMain, readJson, withLock } from "./runtime.mjs";
 import { dispatchVerification, readBaseConfig } from "./settings.mjs";
 import { runHostVerification } from "./gate.mjs";
@@ -17,14 +17,59 @@ const TREE_PATTERN = /^[a-f0-9]{40,64}$/;
 const REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
+const PUSH_TIMEOUT_MS = 120_000;
+const PUSH_SAFE_GIT_ENV_KEEP = new Set([
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_SSH",
+  "GIT_SSH_COMMAND",
+  "GIT_SSL_CAINFO",
+  "GIT_SSL_CAPATH",
+  "GIT_EXEC_PATH",
+]);
+
 function cleanGitEnv(env = process.env) {
   const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("GIT_")));
   return { ...clean, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null", GIT_NO_LAZY_FETCH: "1" };
 }
 
+export function pushGitEnv(env = process.env) {
+  const clean = Object.fromEntries(
+    Object.entries(env).filter(([key]) => !key.startsWith("GIT_") || PUSH_SAFE_GIT_ENV_KEEP.has(key))
+  );
+  return {
+    ...clean,
+    GIT_NO_REPLACE_OBJECTS: "1",
+    GIT_GRAFT_FILE: "/dev/null",
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "never",
+    GIT_ASKPASS: "false",
+    SSH_ASKPASS_REQUIRE: "never",
+  };
+}
+
 function git(repo, args, env = process.env) {
   return execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", ...args],
     { cwd: repo, env: cleanGitEnv(env), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function gitPush(repo, args, env = process.env) {
+  const result = spawnSync(
+    "git",
+    ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", ...args],
+    { cwd: repo, env: pushGitEnv(env), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: PUSH_TIMEOUT_MS, detached: true }
+  );
+  if (result.error) {
+    if (result.error.code === "ETIMEDOUT") throw new Error(`git push timed out after ${PUSH_TIMEOUT_MS / 1000}s`);
+    throw new Error(`git push failed: ${result.error.message}`);
+  }
+  if (result.status !== 0) {
+    const detail = (result.stderr || result.stdout || `exit ${result.status ?? result.signal}`).trim();
+    throw new Error(`git push failed: ${detail}`);
+  }
+  return (result.stdout ?? "").trim();
 }
 
 export function resolveCommit(repo, ref, env = process.env) {
@@ -377,7 +422,7 @@ export function publishPackRelease({ root, repo, tag, commit = "HEAD", githubRep
     if (!verified.ok) throw new Error(`статус ${context} на ${sha} не подтверждён при чтении обратно`);
   }
   if (!existingTagCommit) git(repo, ["tag", tag, sha], env);
-  if (push) git(repo, ["push", "origin", `refs/tags/${tag}`], env);
+  if (push) gitPush(repo, ["push", "origin", `refs/tags/${tag}`], env);
   return { ok: true, tag, commit: sha, tree, required: req.required, reason: req.reason, statusPosted: req.required, status, pushed: push };
 }
 

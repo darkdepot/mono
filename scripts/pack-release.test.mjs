@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { test } from "./test-fixtures/shard.mjs";
 import { atomicJson, deliveryConfig, readJson } from "./runtime.mjs";
 import { settingsCheck } from "./settings-check.mjs";
@@ -16,6 +16,7 @@ import {
   compareSemver,
   parseFailedChecks,
   publishPackRelease,
+  pushGitEnv,
   readAndValidateReleaseRecord,
   releaseVerificationFile,
   releaseVerificationRequired,
@@ -512,4 +513,129 @@ test("MONO-881 helpers: compareSemver and parseFailedChecks", () => {
   assert.equal(compareSemver("v1.0.0", "v1.0.0"), 0);
   assert.deepEqual(parseFailedChecks("not ok 1 - alpha (12ms)\n✖ beta (4.5ms)\nFAIL gamma\nnot ok 2 - alpha"), ["alpha", "beta", "gamma"]);
   assert.deepEqual(parseFailedChecks("plain stderr", "exit 1"), ["exit 1"]);
+});
+
+test("pack-release publish pushGitEnv keeps credential config, strips repo-routing GIT_*, and disables prompts", () => {
+  const out = pushGitEnv({
+    PATH: "/usr/bin",
+    HOME: "/tmp/user-home",
+    GIT_DIR: "/tmp/hijack/.git",
+    GIT_WORK_TREE: "/tmp/hijack",
+    GIT_COMMON_DIR: "/tmp/hijack/common",
+    GIT_INDEX_FILE: "/tmp/hijack/index",
+    GIT_OBJECT_DIRECTORY: "/tmp/hijack/objects",
+    GIT_CONFIG_PARAMETERS: "'credential.helper=evil'",
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_GLOBAL: "/tmp/user-home/.gitconfig",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_SSH_COMMAND: "ssh -i /tmp/key",
+    GIT_ASKPASS: "/tmp/interactive-askpass",
+    GIT_TERMINAL_PROMPT: "1",
+    GCM_INTERACTIVE: "always",
+  });
+  assert.equal(out.HOME, "/tmp/user-home");
+  assert.equal(out.GIT_CONFIG_GLOBAL, "/tmp/user-home/.gitconfig");
+  assert.equal(out.GIT_CONFIG_NOSYSTEM, "1");
+  assert.equal(out.GIT_SSH_COMMAND, "ssh -i /tmp/key");
+  for (const dropped of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]) {
+    assert.equal(Object.hasOwn(out, dropped), false, `${dropped} must be stripped`);
+  }
+  assert.equal(out.GIT_TERMINAL_PROMPT, "0");
+  assert.equal(out.GCM_INTERACTIVE, "never");
+  assert.equal(out.GIT_ASKPASS, "false");
+  assert.equal(out.SSH_ASKPASS_REQUIRE, "never");
+  assert.equal(out.GIT_NO_REPLACE_OBJECTS, "1");
+  assert.equal(out.GIT_GRAFT_FILE, "/dev/null");
+  assert.equal(out.GIT_NO_LAZY_FETCH, "1");
+});
+
+test("pack-release publish uses global credential.helper on git push and fails fast without prompting when credentials are missing", async t => {
+  const f = makeRepo(t, { withRemote: false });
+  const cmd = { command: process.execPath, args: ["check.mjs"] };
+  const r1 = f.commitVersion("1.0.0", { releaseVerification: true, verification: cmd, extraFiles: { "check.mjs": "console.log('ok');\n" } });
+  await verifyPackRelease({ root: f.root, repo: f.repo, commit: r1.sha, runHost: localRunHost, env: f.env });
+
+  // Run the localhost HTTP server in a child process because publishPackRelease uses spawnSync.
+  const authLog = path.join(f.tmp, "auth-seen.jsonl");
+  const serverCode = `
+const fs = require("node:fs");
+const http = require("node:http");
+const logFile = process.argv[1];
+const server = http.createServer((req, res) => {
+  const auth = req.headers.authorization ?? null;
+  fs.appendFileSync(logFile, JSON.stringify(auth) + "\\n");
+  if (!auth) {
+    res.writeHead(401, { "WWW-Authenticate": 'Basic realm="mono-pack-release-test"' });
+    res.end("auth required\\n");
+    return;
+  }
+  res.writeHead(403, { "Content-Type": "text/plain" });
+  res.end("credential-helper-reached\\n");
+});
+server.listen(0, "127.0.0.1", () => {
+  process.stdout.write(String(server.address().port) + "\\n");
+});
+`;
+  const serverChild = spawn(process.execPath, ["-e", serverCode, authLog], { stdio: ["ignore", "pipe", "pipe"] });
+  t.after(() => { try { serverChild.kill("SIGKILL"); } catch {} });
+  const port = await new Promise((resolve, reject) => {
+    let out = "", err = "";
+    serverChild.stdout.on("data", chunk => {
+      out += chunk.toString("utf8");
+      if (!out.includes("\n")) return;
+      const line = out.split("\n")[0].trim();
+      if (/^\d+$/.test(line)) resolve(Number(line));
+    });
+    serverChild.stderr.on("data", chunk => { err += chunk.toString("utf8"); });
+    serverChild.once("exit", code => reject(new Error(`http server exited early (${code}): ${err}`)));
+  });
+  const readAuthSeen = () => fs.existsSync(authLog) ? fs.readFileSync(authLog, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
+
+  f.git(f.repo, "remote", "add", "origin", `http://127.0.0.1:${port}/example/mono.git`);
+
+  const tmpHome = path.join(f.tmp, "push-home");
+  fs.mkdirSync(tmpHome, { recursive: true });
+  // Empty global config with helper reset and system config disabled: no credentials available.
+  fs.writeFileSync(path.join(tmpHome, ".gitconfig"), "[credential]\n\thelper =\n");
+  const baseEnv = {
+    ...f.env,
+    HOME: tmpHome,
+    XDG_CONFIG_HOME: path.join(tmpHome, ".config"),
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  delete baseEnv.GIT_CONFIG_GLOBAL;
+
+  // 1. Missing credentials must fail fast (GIT_TERMINAL_PROMPT=0) instead of hanging on a prompt.
+  const stub = fakeGh();
+  const started = Date.now();
+  assert.throws(
+    () => publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.0.0", commit: r1.sha, githubRepo: "example/mono", gh: stub.gh, env: baseEnv }),
+    /git push failed:[\s\S]*(?:terminal prompts disabled|could not read Username|Authentication failed|401)/i
+  );
+  assert.ok(Date.now() - started < 15_000, "missing credentials must fail fast instead of hanging");
+  const seenNoHelper = readAuthSeen();
+  assert.ok(seenNoHelper.length >= 1 && seenNoHelper.every(value => value === null), `unexpected auth header without helper: ${JSON.stringify(seenNoHelper)}`);
+
+  // 2. Global ~/.gitconfig credential.helper must be preserved and invoked by git push (not wiped by GIT_CONFIG_GLOBAL=/dev/null).
+  const helperPath = path.join(tmpHome, "cred-helper.mjs");
+  const helperLog = path.join(tmpHome, "cred-helper.log");
+  fs.writeFileSync(helperPath, `#!${process.execPath}
+import fs from "node:fs";
+fs.appendFileSync(${JSON.stringify(helperLog)}, process.argv.slice(2).join(" ") + "\\n");
+if (process.argv[2] === "get") {
+  process.stdout.write("username=release-bot\\npassword=test-secret\\n");
+}
+`);
+  fs.chmodSync(helperPath, 0o755);
+  fs.writeFileSync(path.join(tmpHome, ".gitconfig"), `[credential]\n\thelper =\n\thelper = ${JSON.stringify(helperPath)}\n`);
+
+  fs.rmSync(authLog, { force: true });
+  assert.throws(
+    () => publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.0.0", commit: r1.sha, githubRepo: "example/mono", gh: stub.gh, env: baseEnv }),
+    /git push failed:[\s\S]*403/
+  );
+  const expectedAuth = `Basic ${Buffer.from("release-bot:test-secret").toString("base64")}`;
+  const seenWithHelper = readAuthSeen();
+  assert.ok(seenWithHelper.includes(expectedAuth), `expected global credential.helper Basic auth, saw: ${JSON.stringify(seenWithHelper)}`);
+  assert.match(fs.readFileSync(helperLog, "utf8"), /\bget\b/);
 });
