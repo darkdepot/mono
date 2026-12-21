@@ -36,7 +36,7 @@ const workbenchStateRoot = home => path.join(resolvedLocation(path.resolve(home)
 function openReleaseRepo(options) {
   if (options.repo) {
     if (!path.isAbsolute(options.repo)) throw new Error('absolute --repo required');
-    return { repo: path.resolve(options.repo), ensureTag: () => {}, cleanup: () => {} };
+    return { repo: path.resolve(options.repo), temporary: false, ensureTag: () => {}, cleanup: () => {} };
   }
   if (options.config && !options.source) throw new Error('absolute --repo required');
   const source = options.source ?? options.env.MONO_PACK_SOURCE ?? DEFAULT_PACK_SOURCE;
@@ -64,7 +64,7 @@ function openReleaseRepo(options) {
       'fetch', '--depth=1', '--no-tags', fetchSource, `refs/tags/${tag}:refs/tags/${tag}`], { env: fetchEnv });
     fetched.add(tag);
   };
-  return { repo, ensureTag, cleanup: () => fs.rmSync(repo, { recursive: true, force: true }) };
+  return { repo, temporary: true, ensureTag, cleanup: () => fs.rmSync(repo, { recursive: true, force: true }) };
 }
 
 function release(repo, tag, env) {
@@ -135,7 +135,7 @@ function withInstallerSettings(options, installLock, check) {
   }, SETTINGS_LOCK_OPTIONS);
 }
 
-function checkPackReleaseVerification(options, expected, overrides = {}, ensureTag = () => {}) {
+function checkPackReleaseVerification(options, expected, overrides = {}, { ensureTag = () => {}, requireLocalRecord = true } = {}) {
   const checkReq = () => releaseVerificationRequired({
     repo: options.repo, tag: expected.tag, commit: expected.sha, root: options.root,
     githubRepo: options.githubRepo, gh: overrides.gh, env: options.env, allowLocalWithoutGithub: true,
@@ -149,7 +149,7 @@ function checkPackReleaseVerification(options, expected, overrides = {}, ensureT
     req = checkReq();
   }
   if (!req.required) return;
-  if (options.config) {
+  if (requireLocalRecord) {
     try {
       readAndValidateReleaseRecord({ root: options.root, repo: options.repo, commit: expected.sha, env: options.env });
     } catch (error) {
@@ -193,7 +193,13 @@ function isRecordedDowngrade(expected, before, journal = {}) {
 function withPackAdmission(options, expected, before, inspections, installLock, action, overrides = {}, journal = {}) {
   const settingsLock = options.config ? settingsLockFile(options.config) : null;
   const underSettings = check => withInstallerSettings(options, installLock, check);
-  const guardedAction = state => { checkPackReleaseVerification(options, expected, overrides, journal.ensureTag); return action(state); };
+  const guardedAction = state => {
+    checkPackReleaseVerification(options, expected, overrides, {
+      ensureTag: journal.ensureTag,
+      requireLocalRecord: journal.requireLocalRecord ?? true,
+    });
+    return action(state);
+  };
   const connected = config => qaBeforeMerge(config) && qaRecipeSource(config);
   const record = underSettings(() => {
     const config = options.config ? readGateConfig(options.config) : null;
@@ -938,7 +944,7 @@ async function installMultiPlace(input, overrides = {}) {
           throw new Error('Workbench: watcher config does not match product ' + dir);
       }
       const admit = (action, inspections = result.places, current = before) =>
-        resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action, overrides, { baseline, progress, history, wb: Boolean(wb), ensureTag: releaseRepo.ensureTag });
+        resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action, overrides, { baseline, progress, history, wb: Boolean(wb), ensureTag: releaseRepo.ensureTag, requireLocalRecord: Boolean(options.config || !releaseRepo.temporary) });
       if (options.checkAdmission) {
         admit(() => {});
         return { ...result, code: 0, outcome: 'admitted' };
@@ -1719,7 +1725,10 @@ export async function installAntigravity(input, overrides = {}) {
           reason: ownership.reason,
         });
       }
-      checkPackReleaseVerification(options, expected, overrides, releaseRepo.ensureTag);
+      checkPackReleaseVerification(options, expected, overrides, {
+        ensureTag: releaseRepo.ensureTag,
+        requireLocalRecord: Boolean(options.config || !releaseRepo.temporary),
+      });
       try {
         checkAgyLogin(bin, place, options.env, options.home, expected);
       } catch (error) {

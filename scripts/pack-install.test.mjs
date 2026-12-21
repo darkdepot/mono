@@ -4626,7 +4626,7 @@ test('Antigravity Workbench downgrade to 0.75.4-like release never adds packRoot
   const installFile = path.join(f.repo, 'scripts/workbench-install.mjs');
   const profiles0754 = fs.readFileSync(profilesFile, 'utf8')
     .replace("export const ANTIGRAVITY_PROFILE = 'antigravity';\n", '')
-    .replace("  .filter(name => name !== ANTIGRAVITY_PROFILE)\n", '');
+    .replace(/\.filter\(name => name !== ANTIGRAVITY_PROFILE\)/, '');
   const install0754 = fs.readFileSync(installFile, 'utf8')
     .replace(/\bANTIGRAVITY_PROFILE\b/g, 'LEGACY_UNUSED_TOKEN')
     .replace(
