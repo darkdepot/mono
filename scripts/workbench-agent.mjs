@@ -889,11 +889,8 @@ function releaseAgentLockIfOwned(installLock, opId, allowedLockIds = null) {
   try {
     const held = readJson(installLock);
     if (!held || held.operationId !== opId) return false;
-    if (Array.isArray(allowedLockIds)) {
-      if (!allowedLockIds.includes(held.lockId)) return false;
-    } else if (held.pid !== process.pid) {
-      return false;
-    }
+    if (held.pid !== process.pid) return false;
+    if (Array.isArray(allowedLockIds) && !allowedLockIds.includes(held.lockId)) return false;
     fs.unlinkSync(installLock);
     syncDir(path.dirname(installLock));
     return true;
@@ -1288,19 +1285,35 @@ export async function runAgentRecoveryStep({
         attempt: 1,
       });
 
-    // Acquire pack-install.lock for agent atomically (reclaiming dead installer/child lock of this op).
+    // Acquire pack-install.lock for agent atomically (reusing own continuous lock if already held by this process,
+    // otherwise reclaiming dead installer/child lock of this op).
     let agentLockFd = null;
-    const acquireAgentLock = () => {
+    const closeAgentLockFd = () => {
       if (agentLockFd !== null) {
         try { fs.closeSync(agentLockFd); } catch {}
         agentLockFd = null;
       }
+    };
+    const acquireAgentLock = () => {
+      closeAgentLockFd();
+      const myStart = processStart(process.pid);
       if (stat(installLock)) {
+        const existing = (() => { try { return readJson(installLock); } catch { return null; } })();
+        if (
+          existing &&
+          existing.operationId === opId &&
+          existing.pid === process.pid &&
+          existing.lockId &&
+          (!existing.procStart || !myStart || existing.procStart === myStart)
+        ) {
+          try { agentLockFd = fs.openSync(installLock, 'r'); } catch { /* ignore */ }
+          return existing;
+        }
         reclaimLock(installLock, { ...reclaimOptions, callerOperationId: opId, operation: currentOp, isLockTreeDead });
       }
       const holder = {
         pid: process.pid,
-        procStart: processStart(process.pid),
+        procStart: myStart,
         processGroup: processGroupOf(process.pid),
         lockId: crypto.randomUUID(),
         operationId: opId,
@@ -1365,23 +1378,23 @@ export async function runAgentRecoveryStep({
 
     const agentHolder = acquireAgentLock();
     const returnLockId = crypto.randomUUID();
-    let childRes;
     try {
-      const runner = typeof spawnRollbackChild === 'function' ? spawnRollbackChild : defaultSpawnRollbackChild;
-      childRes = await runner({
-        op: currentOp,
-        installLock,
-        agentHolder,
-        returnLockId,
-        installerScript: path.join(opDir, 'bundle/scripts/pack-install.mjs'),
-        env: { ...buildAgentEnv(), MONO_PACK_INSTALL_PARENT: String(process.pid) },
-        transferToChild: childHolder => transferLock(installLock, { expectedLockId: agentHolder.lockId, targetHolder: childHolder }),
-      });
+      let childRes;
+      try {
+        const runner = typeof spawnRollbackChild === 'function' ? spawnRollbackChild : defaultSpawnRollbackChild;
+        childRes = await runner({
+          op: currentOp,
+          installLock,
+          agentHolder,
+          returnLockId,
+          installerScript: path.join(opDir, 'bundle/scripts/pack-install.mjs'),
+          env: { ...buildAgentEnv(), MONO_PACK_INSTALL_PARENT: String(process.pid) },
+          transferToChild: childHolder => transferLock(installLock, { expectedLockId: agentHolder.lockId, targetHolder: childHolder }),
+        });
       } catch (error) {
-        if (agentLockFd !== null) { try { fs.closeSync(agentLockFd); } catch {} agentLockFd = null; }
-        releaseAgentLockIfOwned(installLock, opId, [agentHolder.lockId, returnLockId]);
         const fail = recordAgentFailure(opDir, { kind: 'rollback-error', reason: error.message, step: 'rollback' });
         if (fail.exhausted) {
+          releaseAgentLockIfOwned(installLock, opId, [agentHolder.lockId, returnLockId]);
           updateOperation(realRoot, opId, draft => {
             draft.outcome = 'rollback-incomplete';
             draft.reason = 'возврат не завершён: ' + error.message;
@@ -1391,9 +1404,8 @@ export async function runAgentRecoveryStep({
           });
           return { mode: 'rollback', outcome: 'rollback-incomplete', reason: error.message, exitCode: 0 };
         }
+        // Keep agent's own lock continuously intact across non-terminal retry (never create a lockless gap!).
         return { mode: 'rollback', outcome: 'retry', failures: fail.state.failures, reason: error.message, exitCode: 1 };
-      } finally {
-        if (agentLockFd !== null) { try { fs.closeSync(agentLockFd); } catch {} agentLockFd = null; }
       }
 
       // Active holder on rollback -> NOT a failure, agent does NOT wait: releases its own pack-install.lock,
@@ -1423,11 +1435,20 @@ export async function runAgentRecoveryStep({
         reclaimOptions,
       });
 
-      const ownedLockIds = [agentHolder.lockId, returnLockId, reconciled.holder?.lockId].filter(Boolean);
+      // ONLY include lockIds actually owned by THIS live agent process (NEVER a live child's lockId!).
+      const agentOwnedLockIds = [
+        agentHolder.lockId,
+        returnLockId,
+        ...(reconciled.lockHeldByAgent && reconciled.holder?.pid === process.pid ? [reconciled.holder.lockId] : []),
+      ].filter(Boolean);
+
       if (reconciled.countFailure) {
-        releaseAgentLockIfOwned(installLock, opId, ownedLockIds);
         const fail = recordAgentFailure(opDir, { kind: reconciled.case, reason: childRes?.reason ?? reconciled.case, step: 'rollback' });
         if (fail.exhausted) {
+          // Terminal exit 0: release ONLY if THIS agent holds the lock (never touch a live child's or foreign lock!).
+          if (reconciled.lockHeldByAgent) {
+            releaseAgentLockIfOwned(installLock, opId, agentOwnedLockIds);
+          }
           updateOperation(realRoot, opId, draft => {
             draft.outcome = 'rollback-incomplete';
             draft.reason = 'возврат не завершён: 3 неудачи подряд';
@@ -1435,17 +1456,24 @@ export async function runAgentRecoveryStep({
             draft.agentTerminal = true;
             draft.agentExitReason = draft.reason;
           });
-          return { mode: 'rollback', outcome: 'rollback-incomplete', failures: fail.state.failures, exitCode: 0 };
+          return { mode: 'rollback', outcome: 'rollback-incomplete', case: reconciled.case, failures: fail.state.failures, exitCode: 0 };
         }
+        // Non-terminal retry: NEVER unlink the lock!
+        // - child-still-live: child still holds it;
+        // - child-died-before-transfer / child-died-after-transfer / child-returned-no-outcome: agent keeps continuous ownership!
         return { mode: 'rollback', outcome: 'retry', case: reconciled.case, failures: fail.state.failures, exitCode: 1 };
       }
 
-      // Blocker #4 (r2): never exit holding pack-install.lock after child returns it!
+      if (reconciled.retryLater) {
+        return { mode: 'rollback', outcome: 'retry', case: reconciled.case, retryLater: true, exitCode: 1 };
+      }
+
+      // Blocker #4 (r2): never exit holding pack-install.lock after child returns it on terminal completion!
       // If rollback already closed/collected the operation (e.g. 0 waiting chats), release lock and clean up now.
       const afterRbActive = (() => { try { return readOperation(realRoot); } catch { return null; } })();
       const afterRbClosed = !afterRbActive || afterRbActive.id !== opId || afterRbActive.open === false || afterRbActive.collected === true;
       if (afterRbClosed) {
-        releaseAgentLockIfOwned(installLock, opId, ownedLockIds);
+        if (reconciled.lockHeldByAgent) releaseAgentLockIfOwned(installLock, opId, agentOwnedLockIds);
         const archivedAfter = readOperationById(realRoot, opId);
         const expectedControl = (archivedAfter ?? op).previousControl?.[realRoot] ?? null;
         const clean = cleanupAgent({
@@ -1465,8 +1493,11 @@ export async function runAgentRecoveryStep({
       if (keepLockForCollect) {
         return { mode: 'collect', collected: false, outcome: childRes?.outcome ?? 'rolled-back', case: reconciled.case, exitCode: 0 };
       }
-      releaseAgentLockIfOwned(installLock, opId, ownedLockIds);
+      if (reconciled.lockHeldByAgent) releaseAgentLockIfOwned(installLock, opId, agentOwnedLockIds);
       return { mode: 'rollback', outcome: childRes?.outcome ?? 'rolled-back', case: reconciled.case, exitCode: 0 };
+    } finally {
+      closeAgentLockFd();
+    }
   }
 
   // --- Mode 3: COLLECT (finish interrupted finalization after outcome, then collect adoptions) ---
@@ -1643,6 +1674,7 @@ if (isMain(import.meta.url)) {
         }
       };
       let firstTick = true;
+      let terminalExit = false;
       const resolvedProductsRoot = ctx.productsRoot ?? path.dirname(root);
       const daemonInstallLock = path.join(resolvedProductsRoot, 'pack-install.lock');
       try {
@@ -1666,12 +1698,18 @@ if (isMain(import.meta.url)) {
             continue;
           }
           try { watchdog?.kill('SIGTERM'); } catch { /* ignore */ }
-          releaseAgentLockIfOwned(daemonInstallLock, opId);
-          process.exit(step.exitCode ?? 0);
+          const exitCode = step.exitCode ?? 0;
+          if (exitCode === 0) {
+            terminalExit = true;
+            releaseAgentLockIfOwned(daemonInstallLock, opId);
+          }
+          process.exit(exitCode);
         }
       } finally {
         try { watchdog?.kill('SIGTERM'); } catch { /* ignore */ }
-        releaseAgentLockIfOwned(daemonInstallLock, opId);
+        // Only release lock on terminal exit 0; on crash/retry exit 1, keep dead agent's lock on disk
+        // so launchd's restarted agent reclaims it via lockTreeDead with zero lockless gap!
+        if (terminalExit) releaseAgentLockIfOwned(daemonInstallLock, opId);
       }
     })().catch(() => process.exit(1));
   }

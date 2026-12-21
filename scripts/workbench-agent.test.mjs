@@ -1221,26 +1221,143 @@ test('T5.7: Astra round-1 regressions (#1-#8): default agent context/readiness, 
   assert.equal(pubAfterRb.version, '1.1.0');
 });
 
-test('T5.8: Astra round-2 regressions (#3 fresh stepDeadline on repeat install, #4 agent releases pack-install.lock after child returns it)', async t => {
+test('T5.8: Astra r2/r3 regressions (#3 pre-fresh codex inspect + fresh stepDeadline on repeat install, #4 continuous lock ownership on child-still-live & child-died-before-transfer + release on terminal completion)', async t => {
   const f = makeFakeInstallEnv(t, 'mono-t5-r2-');
   const r1 = await f.runInstall('v1.1.0');
   assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
 
-  // r2 #3: Repeat install of already-installed v1.1.0 (skips apply(), runs fresh() directly) ->
-  // stepDeadline during fresh() MUST be updated to 120 s (NOT inherited 5 s pause deadline)!
+  // r2/r3 #3: Repeat install of already-installed v1.1.0 (skips apply(), runs 4 codex plugin list calls before fresh()):
+  // EVERY inspect/entries call after pause MUST get its own deadline (300 s for codex, >= 120 s for claude),
+  // NEVER inheriting pause's 5 s deadline, and fresh() MUST get 120 s!
+  let pausedPassed = false;
+  const postPauseInspects = [];
   const freshDeadlines = [];
   const rRepeat = await f.runInstall('v1.1.0', {
+    onBeforePause: async () => { pausedPassed = true; },
+    onBeforeInspect: ({ phase, place }) => {
+      if (pausedPassed) {
+        postPauseInspects.push({ phase, kind: place.kind, place: place.place, stepDeadline: readOperation(f.root)?.stepDeadline ?? null });
+      }
+    },
     onBeforeFresh: ({ place }) => {
       freshDeadlines.push({ place: place.place, stepDeadline: readOperation(f.root)?.stepDeadline ?? null });
     },
   });
   assert.equal(rRepeat.outcome, 'installed', JSON.stringify(rRepeat));
+  const codexPostPause = postPauseInspects.filter(item => item.kind === 'codex');
+  assert.ok(codexPostPause.length >= 4, `expected >= 4 codex inspect/entries calls after pause, got ${codexPostPause.length}`);
+  for (const item of postPauseInspects) {
+    assert.ok(item.stepDeadline, 'stepDeadline must be set during inspect/entries');
+    assert.notEqual(item.stepDeadline.step, 'pause', 'inspect/entries must NEVER inherit pause stepDeadline');
+    if (item.kind === 'codex') {
+      assert.equal(item.stepDeadline.limitSeconds, 300, 'codex plugin list must have 300 s stepDeadline, never 5 s');
+    } else {
+      assert.ok(item.stepDeadline.limitSeconds >= 120, 'claude inspect must have >= 120 s stepDeadline');
+    }
+  }
   assert.ok(freshDeadlines.length >= 2, 'fresh() must run for verified places on repeat install');
   for (const item of freshDeadlines) {
     assert.ok(item.stepDeadline, 'stepDeadline must be set during fresh()');
     assert.match(item.stepDeadline.step, /^fresh:/u, 'fresh() must NOT inherit pause stepDeadline');
     assert.equal(item.stepDeadline.limitSeconds, 120, 'fresh() must have 120 s stepDeadline, never 5 s');
   }
+
+  // r3 #4a: child-still-live -> agent MUST NEVER unlink the still-live child's pack-install.lock
+  // (neither on non-exhausted retry NOR even on exhausted failure 3/3)!
+  const realInstallLock = path.join(path.dirname(f.root), 'pack-install.lock');
+  const opLiveChild = createOperation(f.root, {
+    id: 'op-r3-child-live', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
+    installer: { pid: 999610, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999610 },
+  }).operation;
+  updateOperation(f.root, opLiveChild.id, d => { d.startedReplacement = true; d.locksTaken = true; d.phase = 'replace'; });
+  const stagedLive = stageAgentBundle({ root: f.root, opId: opLiveChild.id, sourcePackRoot: REPO_ROOT });
+  const liveChildHolder = { pid: 88890, procStart: 'T89', processGroup: 88890, lockId: 'ch-still-live-1', operationId: opLiveChild.id };
+  const liveStep1 = await runAgentRecoveryStep({
+    root: f.root, opId: opLiveChild.id, pubNumber: 2, opDir: stagedLive.opDir, bundleSha256: stagedLive.bundleSha256,
+    label: agentLabelFor(f.root, 2, opLiveChild.id),
+    readClock: () => makeClock(180),
+    // Installer is dead (999610), live child (88890) is ALIVE!
+    isLockTreeDead: holder => holder?.pid !== liveChildHolder.pid,
+    launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+    spawnRollbackChild: async ({ transferToChild }) => {
+      transferToChild(liveChildHolder);
+      return { outcome: 'stopped', reason: 'lost contact while child still live', childHolder: liveChildHolder };
+    },
+  });
+  assert.equal(liveStep1.outcome, 'retry');
+  assert.equal(liveStep1.case, 'child-still-live');
+  assert.equal(fs.existsSync(realInstallLock), true, 'r3 #4a: live child lock MUST NOT be deleted on retry');
+  assert.equal(readJson(realInstallLock).lockId, liveChildHolder.lockId, 'r3 #4a: live child lockId must remain intact');
+  // Even if failure count hits 3/3 (exhausted) while child is still live -> MUST STILL NOT delete live child's lock!
+  recordAgentFailure(stagedLive.opDir, { kind: 'child-still-live', reason: '2', step: 'rollback' });
+  // Simulate pre-existing lock owned by agent only for acquisition, then transferred to live child on attempt 3:
+  fs.unlinkSync(realInstallLock);
+  const liveStep3 = await runAgentRecoveryStep({
+    root: f.root, opId: opLiveChild.id, pubNumber: 2, opDir: stagedLive.opDir, bundleSha256: stagedLive.bundleSha256,
+    label: agentLabelFor(f.root, 2, opLiveChild.id),
+    countRestart: false,
+    readClock: () => makeClock(185),
+    isLockTreeDead: holder => holder?.pid !== liveChildHolder.pid,
+    launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+    spawnRollbackChild: async ({ transferToChild }) => {
+      transferToChild(liveChildHolder);
+      return { outcome: 'stopped', reason: 'still live at cap', childHolder: liveChildHolder };
+    },
+  });
+  assert.equal(liveStep3.outcome, 'rollback-incomplete');
+  assert.equal(fs.existsSync(realInstallLock), true, 'r3 #4a: live child lock MUST NOT be deleted even when exhausted');
+  assert.equal(readJson(realInstallLock).lockId, liveChildHolder.lockId);
+  fs.unlinkSync(realInstallLock);
+  closeOperation(f.root, opLiveChild.id, { outcome: 'rollback-incomplete', collected: false, removeActiveFile: true });
+
+  // r3 #4b: child-died-before-transfer -> agent MUST keep its own pack-install.lock intact across non-terminal retries
+  // (continuous lock ownership, same lockId reused on retry!) and release ONLY on terminal exit 0 (exhausted 3/3)!
+  const opBeforeXfer = createOperation(f.root, {
+    id: 'op-r3-before-xfer', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
+    installer: { pid: 999611, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999611 },
+  }).operation;
+  updateOperation(f.root, opBeforeXfer.id, d => { d.startedReplacement = true; d.locksTaken = true; d.phase = 'replace'; });
+  const stagedBx = stageAgentBundle({ root: f.root, opId: opBeforeXfer.id, sourcePackRoot: REPO_ROOT });
+  const observedAgentLockIds = [];
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const bxStep = await runAgentRecoveryStep({
+      root: f.root, opId: opBeforeXfer.id, pubNumber: 2, opDir: stagedBx.opDir, bundleSha256: stagedBx.bundleSha256,
+      label: agentLabelFor(f.root, 2, opBeforeXfer.id),
+      countRestart: false,
+      readClock: () => makeClock(190 + attempt),
+      isLockTreeDead: () => true,
+      launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+      spawnRollbackChild: async ({ agentHolder }) => {
+        observedAgentLockIds.push(agentHolder.lockId);
+        // Child dies BEFORE transferToChild is called -> lock still belongs to agent!
+        return { outcome: 'stopped', reason: 'child died before transfer', childHolder: { pid: 88891, lockId: 'ch-never-xfer', operationId: opBeforeXfer.id } };
+      },
+    });
+    assert.equal(bxStep.outcome, 'retry');
+    assert.equal(bxStep.case, 'child-died-before-transfer');
+    assert.equal(fs.existsSync(realInstallLock), true, `r3 #4b attempt ${attempt}: agent lock MUST stay intact on retry`);
+    assert.equal(readJson(realInstallLock).lockId, observedAgentLockIds[0], `r3 #4b attempt ${attempt}: continuous lock ownership must keep same agent lockId`);
+  }
+  assert.equal(observedAgentLockIds[1], observedAgentLockIds[0], 'r3 #4b: retry must seamlessly reuse own held lock without gap');
+  // Attempt 3 hits cap (3/3) -> terminal exit 0 -> agent releases its OWN lock cleanly!
+  const bxStep3 = await runAgentRecoveryStep({
+    root: f.root, opId: opBeforeXfer.id, pubNumber: 2, opDir: stagedBx.opDir, bundleSha256: stagedBx.bundleSha256,
+    label: agentLabelFor(f.root, 2, opBeforeXfer.id),
+    countRestart: false,
+    readClock: () => makeClock(195),
+    isLockTreeDead: () => true,
+    launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+    spawnRollbackChild: async ({ agentHolder }) => {
+      observedAgentLockIds.push(agentHolder.lockId);
+      return { outcome: 'stopped', reason: 'child died before transfer #3', childHolder: { pid: 88892, lockId: 'ch-never-xfer-3', operationId: opBeforeXfer.id } };
+    },
+  });
+  assert.equal(bxStep3.outcome, 'rollback-incomplete');
+  assert.equal(bxStep3.exitCode, 0);
+  assert.equal(fs.existsSync(realInstallLock), false, 'r3 #4b: terminal exit 0 (3/3) must release agent own lock');
+  closeOperation(f.root, opBeforeXfer.id, { outcome: 'rollback-incomplete', collected: false, removeActiveFile: true });
 
   // r2 #4: After rollback child succeeds and atomically returns pack-install.lock to the agent,
   // agent MUST release pack-install.lock before exiting so the next Deploy succeeds without `belongs to operation`!
@@ -1251,7 +1368,6 @@ test('T5.8: Astra round-2 regressions (#3 fresh stepDeadline on repeat install, 
   }).operation;
   updateOperation(f.root, opRb.id, d => { d.startedReplacement = true; d.locksTaken = true; d.phase = 'replace'; });
   const staged = stageAgentBundle({ root: f.root, opId: opRb.id, sourcePackRoot: REPO_ROOT });
-  const realInstallLock = path.join(path.dirname(f.root), 'pack-install.lock');
 
   const rbStep = await runAgentRecoveryStep({
     root: f.root, opId: opRb.id, pubNumber: 2, opDir: staged.opDir, bundleSha256: staged.bundleSha256,

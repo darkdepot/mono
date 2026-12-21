@@ -825,7 +825,7 @@ async function installMultiPlace(input, overrides = {}) {
     }
 
     const setOpStepDeadline = (step, limitSeconds) => {
-      if (!activeOp) return;
+      if (!activeOp || activeOp.open === false) return;
       try {
         const sample = readMonotonicClock({ readClock: options.readClock });
         activeOp = updateOperation(wb.root, activeOp.id, op => {
@@ -834,6 +834,21 @@ async function installMultiPlace(input, overrides = {}) {
             : { step, startedClock: null, limitSeconds };
         });
       } catch { /* best effort */ }
+    };
+    const inspectDeadlineSeconds = place => (place.kind === 'codex' ? 300 : 120);
+    const readPlaceEntries = place => {
+      setOpStepDeadline('inspect-entries:' + place.place, inspectDeadlineSeconds(place));
+      if (typeof options.onBeforeInspect === 'function') {
+        options.onBeforeInspect({ phase: 'entries', place, activeOp });
+      }
+      return installedEntries(place, options.env, options.wave);
+    };
+    const inspectPlace = (place, desired, pins = true) => {
+      setOpStepDeadline('inspect:' + place.place, inspectDeadlineSeconds(place));
+      if (typeof options.onBeforeInspect === 'function') {
+        options.onBeforeInspect({ phase: 'inspect', place, activeOp });
+      }
+      return inspect(place, desired, options, pins);
     };
 
     let u5PendingTargets = null;
@@ -1026,7 +1041,7 @@ async function installMultiPlace(input, overrides = {}) {
         }
         places = installRecord(recordFile).places.filter(place => !unfinished.removedPlaces?.includes(place.place))
           .map(({ kind, place }) => ({ kind, place }));
-        result.places = places.map(place => ({ ...inspect(place, expected, options), expected: record.version,
+        result.places = places.map(place => ({ ...inspectPlace(place, expected), expected: record.version,
           verified: false, error: `unfinished installation ${tag}` }));
         throw new Error(`unfinished installation ${tag}; resume that tag before installing ${expected.tag}`);
       }
@@ -1185,10 +1200,13 @@ async function installMultiPlace(input, overrides = {}) {
           !progress.intents.some(intent => intent.place === place.place && intent.result) && !history.some(record => record.tag !== expected.tag && record.places.some(prior => prior.place === place.place));
         if (!pendingCreate) throw new Error(`remembered place disappeared: ${place.place}; requires --remove-place`);
       }
-      const localCopies = () => pluginCopies([...profiles.filter(dir => !isRemoved(dir)), ...places.filter(place => place.kind === 'claude').map(place => place.place)],
-        places.filter(place => place.kind === 'codex'), options.env);
+      const localCopies = () => {
+        setOpStepDeadline('inspect:local-copies', 300);
+        return pluginCopies([...profiles.filter(dir => !isRemoved(dir)), ...places.filter(place => place.kind === 'claude').map(place => place.place)],
+          places.filter(place => place.kind === 'codex'), options.env);
+      };
       result.localCopies = localCopies();
-      const before = places.map(place => ({ ...place, entries: installedEntries(place, options.env, options.wave) }));
+      const before = places.map(place => ({ ...place, entries: readPlaceEntries(place) }));
       // Protect the rollback targets too, including after a partial installation
       // has already moved the current registry to the new version.
       const folders = [...new Set(before.flatMap(place => {
@@ -1221,7 +1239,7 @@ async function installMultiPlace(input, overrides = {}) {
         result.restart = sessions.map(({ argv, ...row }) => row);
         result.holders = [...new Map(result.holders.map(row => [canonical(row), row])).values()];
       }
-      result.places = places.map(place => inspect(place, expected, options));
+      result.places = places.map(place => inspectPlace(place, expected));
       // Already updated through Plugin Updates: no cache or marketplace
       // writes, no cross-product watcher changes. Never promote a resumed
       // replacement into this path just because it passed the last copy.
@@ -1394,7 +1412,7 @@ async function installMultiPlace(input, overrides = {}) {
         const { previous: prior, project } = recovery.find(row => row.place === place.place);
         // A new user copy may share the project's cache. Keep it at the
         // original project version until a full retry, never uninstall it.
-        if (!prior && (!project || !installedEntries(place, options.env, options.wave).length)) return null;
+        if (!prior && (!project || !readPlaceEntries(place).length)) return null;
         const original = prior ?? project;
         const desired = target(original.tag);
         if (desired.sha !== original.sha) throw new Error(`previous release commit changed: ${place.place}`);
@@ -1596,11 +1614,11 @@ async function installMultiPlace(input, overrides = {}) {
       let completed = false, admissionRefused = false;
       const apply = (place, desired, firstReplacement) => {
         if (rolesOnly) throw new Error('Workbench: plugin changed during role preparation');
-        const { verified: pinOnly, actual } = inspect(place, desired, options, false);
+        const { verified: pinOnly, actual } = inspectPlace(place, desired, false);
         if (firstReplacement && place.kind === 'codex') {
           // Earlier profiles may have taken time. A changed proof stops
           // before either installation or rollback can overwrite this copy.
-          try { previousState({ ...place, entries: installedEntries(place, options.env, options.wave) }); }
+          try { previousState({ ...place, entries: readPlaceEntries(place) }); }
           catch (error) { admissionRefused = true; throw error; }
         }
         const intent = { place: place.place, action: pinOnly ? 'pin' : progress.phase, phase: progress.phase, tag: desired.tag, pinning: false, pinnedTags: [], at: new Date().toISOString() };
@@ -1673,10 +1691,10 @@ async function installMultiPlace(input, overrides = {}) {
         if (rollback && options.breaking) quiescence();
         // Restoring the installed copy and the user's update preference
         // are separate checks: a saved ref can point to a future release.
-        const observe = (place, desired) => inspect(place, desired, options, !(rollback && wb && place.kind === 'claude'));
+        const observe = (place, desired) => inspectPlace(place, desired, !(rollback && wb && place.kind === 'claude'));
         const plan = places.map(place => {
           const desired = rollback ? rollbackRelease(place) : expected;
-          return { place, desired, inspected: desired ? observe(place, desired) : { ...inspect(place, expected, options), expected: null, verified: false, error: 'no previous release to restore' } };
+          return { place, desired, inspected: desired ? observe(place, desired) : { ...inspectPlace(place, expected), expected: null, verified: false, error: 'no previous release to restore' } };
         });
         const errors = [];
         for (const item of plan) {
@@ -1780,12 +1798,15 @@ async function installMultiPlace(input, overrides = {}) {
         await watchers(place.folders[0], desired);
       }
       try {
-        if (progress.phase !== 'rollback' && options.wave && !closedWave && (await host.verifyDrain(drainArgs, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain verify refused installation');
+        if (progress.phase !== 'rollback' && options.wave && !closedWave) {
+          setOpStepDeadline('verify-drain', 60);
+          if ((await host.verifyDrain(drainArgs, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain verify refused installation');
+        }
         if (progress.phase !== 'rollback') {
           let admitted = false, admittedState, verifyWorkbench;
           try {
-            const current = places.map(place => ({ ...place, entries: installedEntries(place, options.env, options.wave) }));
-            const inspections = places.map(place => inspect(place, expected, options));
+            const current = places.map(place => ({ ...place, entries: readPlaceEntries(place) }));
+            const inspections = places.map(place => inspectPlace(place, expected));
             admit(state => {
               if (canonical(workbenchLocation(options)) !== canonical(wb))
                 throw new Error('Workbench: product changed during installation');
@@ -1851,7 +1872,10 @@ async function installMultiPlace(input, overrides = {}) {
               if (recorded.errors.length) throw new Error(`legacy QA snapshot: ${recorded.errors.join('; ')}`);
             }
             await installedWatchers(false);
-            if (wb) result.workbench = withInstallerSettings(options, installLock, verifyWorkbench);
+            if (wb) {
+              setOpStepDeadline('profile-verify', 60);
+              result.workbench = withInstallerSettings(options, installLock, verifyWorkbench);
+            }
           }
           catch (error) {
             if (!admitted || admissionRefused) {
@@ -1891,6 +1915,7 @@ async function installMultiPlace(input, overrides = {}) {
         if (progress.phase === 'rollback') {
           if (activeOp && u5Selection?.sessions?.length) {
             // U5 reverse order: holdU3 is already active; wait only for already in-flight calls.
+            setOpStepDeadline('u5-rollback-wait', 300);
             await waitForOperationBoundary({
               root: wb.root,
               opId: activeOp.id,
@@ -1909,6 +1934,7 @@ async function installMultiPlace(input, overrides = {}) {
               reconcile(true);
               const priorObj = progress.workbench?.previous ? JSON.parse(progress.workbench.previous) : null;
               const priorSha = priorObj?.version ? (() => { try { return target('v' + priorObj.version).sha; } catch { return null; } })() : null;
+              setOpStepDeadline('pointer', 10);
               restoreWorkbench(wb, progress.workbench, {
                 publishRollbackPub: true,
                 forcedNumber: activeOp?.rollbackIntent?.publicationNumber ?? null,
@@ -1917,6 +1943,7 @@ async function installMultiPlace(input, overrides = {}) {
                 packSha256: priorSha,
               });
             } else {
+              setOpStepDeadline('pointer', 10);
               restoreWorkbench(wb, progress.workbench);
               reconcile(true);
               cleanupNewU3Settings();
@@ -1929,7 +1956,8 @@ async function installMultiPlace(input, overrides = {}) {
             withInstallerSettings(options, installLock, () => {
               const { retained = [], active } = progress.workbench;
               if (active) for (const place of retained)
-                result.places.push(inspect(place, target('v' + active.version), options));
+                result.places.push(inspectPlace(place, target('v' + active.version)));
+              setOpStepDeadline('profile-verify', 60);
               verifyRestoredWorkbench(wb, progress.workbench, result.places, target, progressFile);
             });
           } catch (error) {
@@ -1980,7 +2008,10 @@ async function installMultiPlace(input, overrides = {}) {
             throw new Error(reason + '. Workbench: ' + error.message + '. Повторите полную установку.');
           }
         }
-        if (options.wave && !closedWave && progress.phase !== 'rollback' && (await host.closeDrain({ ...drainArgs, evidence: JSON.stringify(result.places) }, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain close refused installation');
+        if (options.wave && !closedWave && progress.phase !== 'rollback') {
+          setOpStepDeadline('close-drain', 60);
+          if ((await host.closeDrain({ ...drainArgs, evidence: JSON.stringify(result.places) }, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain close refused installation');
+        }
         result.restart = rolesOnly ? [] : processPlaces(host).map(({ argv, ...row }) => row);
         result.localCopies = localCopies();
         Object.assign(result, { code: progress.phase === 'rollback' ? 1 : 0, outcome: progress.phase === 'rollback' ? 'rolled-back' : 'installed', ...(progress.reason ? { reason: progress.reason } : {}) });
@@ -2057,9 +2088,10 @@ async function installMultiPlace(input, overrides = {}) {
             if (!prior) continue;
             let desired;
             try { desired = rollbackRelease(place); } catch { desired = expected; }
-            let check = inspect(place, desired, options);
-            if (!check.verified) { desired = expected; check = inspect(place, desired, options); }
+            let check = inspectPlace(place, desired);
+            if (!check.verified) { desired = expected; check = inspectPlace(place, desired); }
             if (!check.verified) continue;
+            setOpStepDeadline('watchers', Math.max(25, watcherConfigs.length * 25));
             try { await watchers(check.folders[0], desired, true); }
             catch (error) { result.watcherError = error.message; }
             break;
@@ -2104,7 +2136,7 @@ async function installMultiPlace(input, overrides = {}) {
     }
     if (expected) result.places = places.map(place => {
       const previous = result.places.find(row => row.place === place.place);
-      const observed = inspect(place, releases.get('v' + previous?.expected) ?? expected, options);
+      const observed = inspectPlace(place, releases.get('v' + previous?.expected) ?? expected);
       return previous ? { ...previous, actual: observed.actual, folders: observed.folders,
         ...(!observed.verified && { error: observed.error }),
         verified: previous.verified && observed.verified && previous.expected === observed.actual } : observed;
