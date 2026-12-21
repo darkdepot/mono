@@ -267,7 +267,7 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
           if(prepareTarget&&result.status==='passed')result={...result,status:'unverified',reason:'review preparation requires ordinary resume before certification'};
         }catch(error){result={...result,status:result.status==='failed'||prior?.records?.status==='failed'?'failed':'unverified',records:{...prior?.records,status:prior?.records?.status==='failed'?'failed':'unverified',reason:error.message}};}
       }
-      if(result?.status==='passed'&&result.trace&&runRequest?.scenario.expectedReplies)forwardEvidence.push({host,trace:result.trace,stageStartLine:result.stageStartLine,idleContinuation:runRequest.scenario.idleContinuation,expectedReplies:runRequest.scenario.expectedReplies});
+      if(result?.status==='passed'&&result.trace&&runRequest?.scenario.expectedReplies)forwardEvidence.push({host,trace:result.trace,stageStartLine:result.stageStartLine,idleContinuation:runRequest.scenario.idleContinuation,clarifications:runRequest.scenario.clarifications,expectedReplies:runRequest.scenario.expectedReplies});
       previousResult={...result,stage:scenario?.stage,continuation:scenario?.continuation,anchored:runRequest?.scenario.expectedReplies?.some(anchored)};
       sessions.push({stage:scenario?.stage,session:result?.session,continuation:scenario?.continuation});
       const item={durationMs:Date.now()-stageStart,monotestTasks:result.records?.monotestTasks??null,unit:unit.id,scenario:key,host,status:result.status,outputDir,result};results.push(item);

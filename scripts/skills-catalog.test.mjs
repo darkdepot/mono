@@ -1084,6 +1084,16 @@ test('a neighbor scenario with an explicit chain is selected with its prerequisi
  assert.deepEqual(selection.affected,['design']);
  const units=selection.units.filter(u=>u.scenarios.at(-1)==='handoff/approve');
  assert.ok(units.length);
- for(const unit of units)if(unit.scenarios.length===1||unit.target==='handoff/approve')assert.deepEqual(unit.scenarios,['discovery/approve','design/approve','tech-evaluation/approve','handoff/approve']);
- assert.ok(!selection.units.some(u=>u.scenarios.length===1&&u.scenarios[0]==='handoff/approve'),'never the chained scenario alone');
+  for(const unit of units)if(unit.scenarios.length===1||unit.target==='handoff/approve')assert.deepEqual(unit.scenarios,['discovery/approve','design/approve','tech-evaluation/approve','handoff/approve']);
+  assert.ok(!selection.units.some(u=>u.scenarios.length===1&&u.scenarios[0]==='handoff/approve'),'never the chained scenario alone');
+});
+test('MONO-911 catalog validates clarifications policy and release brief closes recurring Discovery ambiguities',t=>{
+  const prod=loadCatalog(path.join(root,'evals/scenarios/index.json'));
+  assert.match(prod.index.release.brief,/всех разделах таблицы/);
+  assert.match(prod.index.release.brief,/остальных колонок не меняются/);
+  assert.match(prod.index.release.brief,/выбирает Design/);
+  for(const host of ['claude','codex'])assert.ok(prod.scenarios.get('discovery/approve').hosts[host].clarifications?.max>=1);
+  const f=fixture(t),file=path.join(f.catalogDir,'discovery/approve/scenario.json'),saved=json(file);
+  write(file,JSON.stringify({...saved,hosts:{...saved.hosts,claude:{...saved.hosts.claude,clarifications:{max:2,reply:'согласен',forbidden:['PRD']}}}}));
+  assert.throws(()=>loadCatalog(path.join(f.catalogDir,'index.json')),/differ from target/);
 });

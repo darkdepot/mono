@@ -239,3 +239,41 @@ export function personaPrompt(brief, lastMessage) {
 // A message with a question or any summary section is never a progress-only
 // yield. A malformed consent offer must still fail its normal checks.
 export const progressOnly=(expected,message)=>typeof message==='string'&&Boolean(message.trim())&&!message.includes('?')&&!expected.summary.some(anchor=>message.includes(anchor));
+
+export function validateClarifications(policy, expectedReplies, idleContinuation) {
+  if (policy === undefined) return null;
+  if (!policy || typeof policy !== 'object' || Array.isArray(policy) ||
+      !Number.isInteger(policy.max) || policy.max < 1 || policy.max > 3 ||
+      typeof policy.reply !== 'string' || !policy.reply.trim() ||
+      !Array.isArray(policy.forbidden) || !policy.forbidden.length || !strings(policy.forbidden) ||
+      (policy.forbiddenBody !== undefined && (!Array.isArray(policy.forbiddenBody) || !strings(policy.forbiddenBody)))) {
+    throw new Error('invalid clarifications policy: max (1-3), reply and forbidden anchors required');
+  }
+  if (idleContinuation !== undefined && policy.reply === idleContinuation)
+    throw new Error('clarifications reply must differ from idleContinuation');
+  if (Array.isArray(expectedReplies)) {
+    if (!expectedReplies.some(r => r?.role === 'approval' && !['inherited', 'interject'].includes(r.intent)))
+      throw new Error('clarifications policy requires an approval expectedReply');
+    if (expectedReplies.some(r => r?.reply === policy.reply))
+      throw new Error('clarifications reply must differ from target expectedReplies');
+  }
+  return policy;
+}
+
+// A pre-approval clarifying question is distinct from both a valid target offer
+// and a malformed approval/start offer (blocked by policy.forbidden / forbiddenBody).
+export function clarificationQuestion(expected, clarifications, message) {
+  if (!clarifications || !expected || expected.role !== 'approval' || ['inherited', 'interject'].includes(expected.intent) ||
+      typeof message !== 'string' || !message.trim()) return null;
+  try {
+    stageQuestion(expected, message);
+    return null;
+  } catch { /* Not the target approval turn; evaluate whether it is a permitted clarification. */ }
+  const question = message.trimEnd().split('\n').findLast(line => line.includes('?'))?.trim();
+  if (!question || (question.match(/\?/g) ?? []).length !== 1 || !/\?(?![\p{L}\p{N}=&%#/])/u.test(question)) return null;
+  const loweredQuestion = question.toLocaleLowerCase();
+  if (clarifications.forbidden.some(token => loweredQuestion.includes(token.toLocaleLowerCase()))) return null;
+  const loweredBody = message.toLocaleLowerCase();
+  if ((clarifications.forbiddenBody ?? []).some(token => loweredBody.includes(token.toLocaleLowerCase()))) return null;
+  return question;
+}

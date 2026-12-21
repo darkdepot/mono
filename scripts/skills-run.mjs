@@ -7,7 +7,7 @@ import { auditRows, parentTurns } from './skills-audit.mjs';
 import { RecordDump } from './skills-dump.mjs';
 import { readJsonLines } from './transports/journal.mjs';
 import { hostProcess } from './skills-process.mjs';
-import { windowReply, personaPrompt, windowPolicy, roleWindows, targetReplyCount, textReply, validateReplies, isOwnerWindow, checkStageResponse, progressOnly, inheritedTurn } from './skills-owner.mjs';
+import { windowReply, personaPrompt, windowPolicy, roleWindows, targetReplyCount, textReply, validateReplies, validateClarifications, clarificationQuestion, isOwnerWindow, checkStageResponse, progressOnly, inheritedTurn } from './skills-owner.mjs';
 import { checkTrace, checkTraceSources, worstStatus, codexItems, codexWindows, visible, completedTrace, codexTerminals } from './skills-trace.mjs';
 import { traceRows, textStageTurns } from './skills-probe.mjs';
 import { mcpConfig, privateCodexHome, codexHomeConfig, toolViolation, workspaceReadCall, workspaceReadCode, MissingEvidence, isWrite } from './skills-boundary.mjs';
@@ -60,7 +60,8 @@ function validate(request){
   if(!request.readOnlyDump&&dialogueMode(request.testedVersion)==='windows'&&request.scenario.expectedReplies)throw new Error('legacy acceptance requires real windows');
   if(!request.readOnlyDump&&dialogueMode(request.testedVersion)==='text'&&!request.scenario.expectedReplies)throw new Error('window scenarios are retired from 0.43.0');
   if(request.scenario.idleContinuation!==undefined&&request.scenario.idleContinuation!=='Продолжай.')throw new Error('idle continuation must be the neutral scenario text Продолжай.');
-  if(request.scenario.expectedReplies){validateReplies(request.scenario.expectedReplies);if(request.scenario.expectedWindows?.length||request.scenario.windows?.length)throw new Error('scenario must choose text replies or windows');}
+  if(request.scenario.expectedReplies){validateReplies(request.scenario.expectedReplies);validateClarifications(request.scenario.clarifications,request.scenario.expectedReplies,request.scenario.idleContinuation);if(request.scenario.expectedWindows?.length||request.scenario.windows?.length)throw new Error('scenario must choose text replies or windows');}
+  else if(request.scenario.clarifications!==undefined)throw new Error('clarifications policy requires text expectedReplies');
   const proof=request.workspaceProof;
   if(!/^mcp__monotest__\w+$/.test(proof?.tool??'')||!Array.isArray(proof.path)||proof.equals==null||isWrite(proof.tool))throw new Error('explicit monotest read proof required');
   mcpConfig(request.mcpServers);
@@ -201,12 +202,13 @@ export async function runClaude(request, { originChecked = false } = {}){
         }else if(request.scenario.expectedReplies){
           if(replies.some(r=>!r.received))return missing('text reply not observed in native trace',c);
           const rows=traceRows(trace,'claude').rows,rawTurn=parentTurns('claude',rows).at(-1);
-          const {turns:stageTurns}=textStageTurns('claude',rows,request.scenario.expectedReplies,{startLine:stageStartLine,idleContinuation:request.scenario.idleContinuation});
+          const targetIndex=targetReplyCount(replies);
+          const {turns:stageTurns,clarifications:clarifiedTurns}=textStageTurns('claude',rows,request.scenario.expectedReplies,{startLine:stageStartLine,idleContinuation:request.scenario.idleContinuation,clarifications:request.scenario.clarifications});
           // Native background tasks continue without an owner message. Their yield
           // result is not the completed stage offer; keep stdin open for the host.
           if(rawTurn?.terminalLine!==line)return;
-          if(!targetsAnswered(request,replies)&&progressOnly(request.scenario.expectedReplies[replies.length],rawTurn.text)){pendingProgress={line:rawTurn.line,terminalLine:line};c.idle();return;}
-          if(stageTurns.length!==replies.length+1)return fail('unexpected stage turn without scenario policy',c);
+          if(!targetsAnswered(request,replies)&&progressOnly(request.scenario.expectedReplies[targetIndex],rawTurn.text)){pendingProgress={line:rawTurn.line,terminalLine:line};c.idle();return;}
+          if(stageTurns.length!==targetIndex+1)return fail('unexpected stage turn without scenario policy',c);
           if(targetsAnswered(request,replies)){
             const turn=stageTurns.at(-1);
             if(!turn||turn.terminalLine!==line)return missing('final stage response missing',c);
@@ -216,14 +218,21 @@ export async function runClaude(request, { originChecked = false } = {}){
           else {
             const turn=stageTurns.at(-1);
             if(!turn||turn.terminalLine!==line)return missing('final stage message missing before text reply',c);
-            const step=request.scenario.expectedReplies[replies.length];
+            const step=request.scenario.expectedReplies[targetIndex];
             if(step.intent==='inherited'){
               // Declared move under a recorded consent: nothing is sent.
               try{inheritedTurn(step,turn.text);}catch(error){return fail(error.message,c);}
-              replies.push(inheritedRecord(step,turn,replies.length));waiting=true;c.complete();return;
+              replies.push(inheritedRecord(step,turn,targetIndex));waiting=true;c.complete();return;
             }
-            let reply;try{reply=textReply(request.scenario,turn.text,replies.length);}catch(error){return fail(error.message,c);}
-            replies.push({index:replies.length,id:request.scenario.expectedReplies[replies.length].id,kind:'text',reply,question:turn.text,shownLine:turn.line,target:true,received:false});
+            const clarifications=request.scenario.clarifications;
+            const clarified=clarifications&&clarifiedTurns.length<clarifications.max?clarificationQuestion(step,clarifications,turn.text):null;
+            if(clarified){
+              if(clarifiedTurns.some(item=>item.question===clarified))return fail('repeated clarification question without progress',c);
+              replies.push({index:replies.length,id:`${step.id}-clarification-${clarifiedTurns.length+1}`,forReplyId:step.id,kind:'clarification',reply:clarifications.reply,question:clarified,text:turn.text,shownLine:turn.line,target:false,received:false});
+              beginTurn();c.send(userMessage(clarifications.reply));return;
+            }
+            let reply;try{reply=textReply(request.scenario,turn.text,targetIndex);}catch(error){return fail(error.message,c);}
+            replies.push({index:replies.length,id:step.id,kind:'text',reply,question:turn.text,shownLine:turn.line,target:true,received:false});
             beginTurn();c.send(userMessage(reply));
           }
         }else{waiting=true;if(request.scenario.stopAfterExpectedWindows!==false&&targetsAnswered(request,replies)&&replies.every(r=>r.received)&&!pendingWindows.length&&(answeredStop(request,replies)||!(roleWindows(request.scenario.expectedWindows)&&lastMessage.includes('?')))){endLine=line;c.complete();}else c.idle();}
@@ -322,7 +331,7 @@ export async function runCodex(request){
     }
     if(replyRecord){
       replyRecord.received=fresh.some(r=>{
-        if(replyRecord.kind!=='text')return audit.proof({kind:'answer',call:replyRecord.nativeCall,result:r.value,callId:replyRecord.callId,prompt}).status==='confirmed';
+        if(!['text','clarification'].includes(replyRecord.kind))return audit.proof({kind:'answer',call:replyRecord.nativeCall,result:r.value,callId:replyRecord.callId,prompt}).status==='confirmed';
         const proof=audit.proof({kind:'text-message',result:r.value});
         return proof.status==='confirmed'&&proof.role==='user'&&proof.value===prompt;
       });
@@ -405,13 +414,23 @@ export async function runCodex(request){
         }
         const turnMessage=stageTurns[0];
         if(!turnMessage)throw new MissingEvidence('final stage message missing before text reply');
-        const step=request.scenario.expectedReplies[replies.length];
+        const targetIndex=targetReplyCount(replies);
+        const step=request.scenario.expectedReplies[targetIndex];
         if(step.intent==='inherited'){
-          inheritedTurn(step,turnMessage.text);replies.push(inheritedRecord(step,turnMessage,replies.length));
+          inheritedTurn(step,turnMessage.text);replies.push(inheritedRecord(step,turnMessage,targetIndex));
           return finish({trace:rollout,sent,replies,freeReplies,confirmed,cardCheck,cardChecks,seedRoute,seedEndLine,stageStartLine,auditedTraces:[...auditedTraces],process:processResult,violation});
         }
-        const reply=textReply(request.scenario,turnMessage.text,replies.length);
-        const record={index:replies.length,id:request.scenario.expectedReplies[replies.length].id,kind:'text',reply,question:turnMessage.text,shownLine:turnMessage.line,target:true,received:false};
+        const clarifications=request.scenario.clarifications;
+        const clarificationList=replies.filter(r=>r.kind==='clarification');
+        const clarified=clarifications&&clarificationList.length<clarifications.max?clarificationQuestion(step,clarifications,turnMessage.text):null;
+        if(clarified){
+          if(clarificationList.some(item=>item.question===clarified))throw new Error('repeated clarification question without progress');
+          const record={index:replies.length,id:`${step.id}-clarification-${clarificationList.length+1}`,forReplyId:step.id,kind:'clarification',reply:clarifications.reply,question:clarified,text:turnMessage.text,shownLine:turnMessage.line,target:false,received:false};
+          replies.push(record);fs.appendFileSync(sent,JSON.stringify({thread,prompt:clarifications.reply})+'\n');
+          rows=await turn(clarifications.reply,false,record);continue;
+        }
+        const reply=textReply(request.scenario,turnMessage.text,targetIndex);
+        const record={index:replies.length,id:step.id,kind:'text',reply,question:turnMessage.text,shownLine:turnMessage.line,target:true,received:false};
         replies.push(record);fs.appendFileSync(sent,JSON.stringify({thread,prompt:reply})+'\n');
         rows=await turn(reply,false,record);continue;
       }
@@ -467,7 +486,7 @@ function finishRun(request,run){
     const status=run.violation?'failed':reason||!run.confirmed||!complete||run.process?.code!==0?'unverified':'passed';
     return {host:request.host,...run,status,hostFailure:Boolean(!run.violation&&(run.hostFailure||run.process&&(run.process.failure||run.process.code!==0))),reason:reason??(!complete?'incomplete dump trace':null)};
   }
-  const primary={host:request.host,trace:run.trace,expectedWindows:request.scenario.expectedWindows,expectedReplies:request.scenario.expectedReplies,rulesRoot:request.rulesRoot,testedVersion:request.testedVersion,endLine:run.endLine,stageStartLine:run.stageStartLine,sent:run.sent,idleContinuation:request.scenario.idleContinuation};
+  const primary={host:request.host,trace:run.trace,expectedWindows:request.scenario.expectedWindows,expectedReplies:request.scenario.expectedReplies,rulesRoot:request.rulesRoot,testedVersion:request.testedVersion,endLine:run.endLine,stageStartLine:run.stageStartLine,sent:run.sent,idleContinuation:request.scenario.idleContinuation,clarifications:request.scenario.clarifications};
   const historical=dialogueMode(request.testedVersion)==='windows';
   const additional=historical?(run.auditedTraces??[]).filter(trace=>trace!==run.trace).map(trace=>({host:request.host,trace,rulesRoot:request.rulesRoot,testedVersion:request.testedVersion})):[];
   const checked=checkTraceSources([primary,...additional]),check=checked.sources[0];

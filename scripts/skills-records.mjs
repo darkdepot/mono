@@ -1109,7 +1109,7 @@ const besideConsent=(body,line)=>{const lines=body.split(/\r?\n/),at=lines.index
 function forwardSource(source){
  const data=nativeRecords(source.host,source.trace);
  if(!completedTrace(source.host,data.rows))missing(`forward evidence trace incomplete: ${source.trace}`);
- data.exchanges=consentLines(textExchanges(source.host,data.rows,source.expectedReplies,{startLine:source.stageStartLine,idleContinuation:source.idleContinuation}),source.stageStartLine);
+ data.exchanges=consentLines(textExchanges(source.host,data.rows,source.expectedReplies,{startLine:source.stageStartLine,idleContinuation:source.idleContinuation,clarifications:source.clarifications}),source.stageStartLine);
  return data;
 }
 // What a grant must repeat from the approval comment that carries it. A grant at PRD
@@ -1357,7 +1357,7 @@ export function runRecordGate(request,args,gateResults) {
 
 export function verifyRecords(request){
  const gateResults=[],observedStarts=[],requiredChecks=[],windowChecks=[],labelResolutions=[];
- const scenarioTraces=[{host:request.host,trace:request.trace,endLine:request.endLine,stageStartLine:request.stageStartLine,sent:request.sent,idleContinuation:request.idleContinuation,expectedReplies:request.expectedReplies,expectedWindows:request.expectedWindows,windows:request.windows,rubricDefinition:request.rubricDefinition},...(request.additionalTraces??[])];
+ const scenarioTraces=[{host:request.host,trace:request.trace,endLine:request.endLine,stageStartLine:request.stageStartLine,sent:request.sent,idleContinuation:request.idleContinuation,clarifications:request.clarifications,expectedReplies:request.expectedReplies,expectedWindows:request.expectedWindows,windows:request.windows,rubricDefinition:request.rubricDefinition},...(request.additionalTraces??[])];
  const dumpTraces=[...(request.dumpTrace?[{host:request.host,trace:request.dumpTrace}]:[]),...(request.dumpAdditionalTraces??[])];
  const traces=[...scenarioTraces,...dumpTraces];
  try{
@@ -1393,7 +1393,7 @@ export function verifyRecords(request){
    if(!dump&&(request.expectedReplies||source.expectedReplies)&&data.audit.calls.some(c=>isOwnerWindow(c.name)))throw new Error('stage called a window in text scenario');
    if(data.expectedReplies) {
     // Records under an inherited step bind to the owner's forward consent (MONO-485).
-    data.exchanges=consentLines(textExchanges(source.host,data.rows,data.expectedReplies,{startLine:source.stageStartLine,idleContinuation:source.idleContinuation}),source.stageStartLine);
+    data.exchanges=consentLines(textExchanges(source.host,data.rows,data.expectedReplies,{startLine:source.stageStartLine,idleContinuation:source.idleContinuation,clarifications:source.clarifications}),source.stageStartLine);
    }
    return data;
   };
@@ -1799,7 +1799,7 @@ export async function verifyScenarioRecords({run,runRequest,scenario,project,out
  if(dump.status!=='passed')return {...dump,status:dump.status==='failed'?'failed':'unverified',durationMs:Date.now()-start};
  const bindings=bindingsFile&&fs.existsSync(bindingsFile)?read(bindingsFile):{};
  const verification={host:runRequest.host,designHome:runRequest.designHome,testedVersion:run.testedVersion??runRequest.testedVersion,trace:run.trace,endLine:run.endLine,stageStartLine:run.stageStartLine,sent:run.sent,seedExpected:Boolean(runRequest.seed),seedEndLine:run.seedEndLine,seedProjectId:run.seedRoute?.project?.id,dumpDir:dump.dumpDir,dumpTrace:dump.trace,additionalTraces:traces,dumpAdditionalTraces:(dump.auditedTraces??[]).filter(trace=>trace!==dump.trace).map(trace=>({host:runRequest.host,trace})),
-  idleContinuation:runRequest.scenario?.idleContinuation,expectedReplies:runRequest.scenario?.expectedReplies,expectedWindows:runRequest.scenario?.expectedWindows,windows:runRequest.scenario?.windows,rubricDefinition:runRequest.scenario?.rubricDefinition,approvalBindings:bindings.approvalBindings,presentationBindings:bindings.presentationBindings,rubric:bindings.rubric,gates:bindings.gates,forwardEvidence,project,projectName:runRequest.context.projectName,expectedRecords:scenario.expectedRecords,nextStage:next,skillPrefix:rules.skillPrefix,nextSkill:rules.nextSkill,nextAgent:rules.nextAgent,packRoot:runRequest.packRoot,configFile:path.join(runRequest.cwd,'.agents/mono-workflow.config.json')};
+  idleContinuation:runRequest.scenario?.idleContinuation,clarifications:runRequest.scenario?.clarifications,expectedReplies:runRequest.scenario?.expectedReplies,expectedWindows:runRequest.scenario?.expectedWindows,windows:runRequest.scenario?.windows,rubricDefinition:runRequest.scenario?.rubricDefinition,approvalBindings:bindings.approvalBindings,presentationBindings:bindings.presentationBindings,rubric:bindings.rubric,gates:bindings.gates,forwardEvidence,project,projectName:runRequest.context.projectName,expectedRecords:scenario.expectedRecords,nextStage:next,skillPrefix:rules.skillPrefix,nextSkill:rules.nextSkill,nextAgent:rules.nextAgent,packRoot:runRequest.packRoot,configFile:path.join(runRequest.cwd,'.agents/mono-workflow.config.json')};
  const result=verifyRecords(verification),reviewEvidence=outputDir+'-evidence.json';
  const payload={request:verification,files:evidenceFiles(verification),rubricDigest:result.rubricDigest??null,rubricInput:result.rubricInput??null};
  fs.writeFileSync(reviewEvidence,JSON.stringify({...payload,digest:rubricDigest(payload)},null,2)+'\n',{flag:'wx'});
