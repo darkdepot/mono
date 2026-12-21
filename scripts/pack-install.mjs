@@ -21,7 +21,7 @@ import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication } from './workbench-install.mjs';
 import { JQ_DEFAULT_BIN, buildU3HookEntry, checkLiveClaudeVersions, checkRegistryBeforeSelection, discoverKnownSessionIds, installBoundaryScript, readPublication, removeSettingsHook, upsertSettingsHook, verifyJq } from './workbench-publication.mjs';
-import { closeOperation, computeAdapterHashes, createOperation, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, selectTransitioningSessions, updateOperation, verifyPostSwitchSelection, waitForOperationBoundary } from './workbench-operation.mjs';
+import { closeOperation, computeAdapterHashes, createOperation, inspectSessionTurnBoundary, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, selectTransitioningSessions, stageAdapterCopy, updateOperation, verifyPostSwitchSelection, waitForOperationBoundary } from './workbench-operation.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 import { parseGithubRepo, readAndValidateReleaseRecord, readCommitVerificationStatus, releaseVerificationRequired } from './pack-release.mjs';
 
@@ -649,7 +649,34 @@ async function installMultiPlace(input, overrides = {}) {
   };
   const result = { code: 1, outcome: 'stopped', places: [], holders: [], restart: [], localCopies: [] };
   let saved, snapshot, baseline, places = [], expected, paused = false, root, progressFile, progress, releaseRepo = null;
-  let activeOp = null, activeOpRoot = null, settleOpenOp = null;
+  let activeOp = null, activeOpRoot = null;
+  const settleOpenOp = (exitKind, reason = null) => {
+    if (!activeOp || !activeOpRoot) return;
+    try {
+      const curOp = readOperation(activeOpRoot);
+      if (!curOp || curOp.id !== activeOp.id || !curOp.open) return;
+      if (curOp.outcome === 'rollback-incomplete') {
+        updateOperation(activeOpRoot, activeOp.id, op => {
+          op.exitKind = exitKind;
+          if (reason && !op.reason) op.reason = reason;
+        });
+        return;
+      }
+      if (!curOp.startedReplacement && !curOp.rollbackIntent) {
+        closeOperation(activeOpRoot, activeOp.id, {
+          outcome: 'not-installed',
+          exitKind,
+          reason,
+          removeActiveFile: true,
+        });
+      } else {
+        updateOperation(activeOpRoot, activeOp.id, op => {
+          op.exitKind = exitKind;
+          if (reason) op.reason = reason;
+        });
+      }
+    } catch { /* best effort */ }
+  };
   const releases = new Map();
   const target = tag => {
     if (!releases.has(tag)) {
@@ -659,6 +686,19 @@ async function installMultiPlace(input, overrides = {}) {
     return releases.get(tag);
   };
   try {
+    // Bind pre-opened detached operation BEFORE any tag/repo/config check so early failures
+    // record their reason and close the operation instead of leaving it stuck in `waiting`.
+    if (options.operationId) {
+      const earlyRoot = options.root
+        ? resolvedLocation(path.resolve(options.root))
+        : workbenchStateRoot(options.home);
+      const earlyOp = readOperation(earlyRoot);
+      if (earlyOp && earlyOp.id === options.operationId) {
+        activeOp = earlyOp;
+        activeOpRoot = earlyRoot;
+        result.operationId = activeOp.id;
+      }
+    }
     if (!options.config) {
       options.home = resolvedLocation(path.resolve(options.home));
       const wbRoot = workbenchStateRoot(options.home);
@@ -711,33 +751,6 @@ async function installMultiPlace(input, overrides = {}) {
     const opSupported = Boolean(wb && !options.checkAdmission && expected.tree.has('scripts/workbench-publication.mjs'));
     let resumedIncompleteRollback = false;
     let u5Selection = null;
-    settleOpenOp = (exitKind, reason = null) => {
-      if (!activeOp || !activeOpRoot) return;
-      try {
-        const curOp = readOperation(activeOpRoot);
-        if (!curOp || curOp.id !== activeOp.id || !curOp.open) return;
-        if (curOp.outcome === 'rollback-incomplete') {
-          updateOperation(activeOpRoot, activeOp.id, op => {
-            op.exitKind = exitKind;
-            if (reason && !op.reason) op.reason = reason;
-          });
-          return;
-        }
-        if (!curOp.startedReplacement && !curOp.rollbackIntent) {
-          closeOperation(activeOpRoot, activeOp.id, {
-            outcome: 'not-installed',
-            exitKind,
-            reason,
-            removeActiveFile: true,
-          });
-        } else {
-          updateOperation(activeOpRoot, activeOp.id, op => {
-            op.exitKind = exitKind;
-            if (reason) op.reason = reason;
-          });
-        }
-      } catch { /* best effort */ }
-    };
     if (opSupported) {
       activeOpRoot = wb.root;
       const bootSample = readMonotonicClock({ readClock: options.readClock });
@@ -774,9 +787,13 @@ async function installMultiPlace(input, overrides = {}) {
         resumedIncompleteRollback = opened.resumedIncompleteRollback;
       }
       result.operationId = activeOp.id;
+    }
 
+    let u5PendingTargets = null;
+    const maxU5WaitRounds = options.u5MaxRounds ?? 20;
+    for (let u5Round = 0; ; u5Round++) {
       // Forward U5 operation-boundary wait BEFORE locks, pause, holdU3, or agent registration.
-      if (!resumedIncompleteRollback && !activeOp.rollbackIntent) {
+      if (opSupported && !resumedIncompleteRollback && !activeOp.rollbackIntent) {
         const preSel = selectTransitioningSessions({
           home: options.home,
           monoRoot: wb.root,
@@ -787,7 +804,9 @@ async function installMultiPlace(input, overrides = {}) {
           isPidAlive: options.isPidAlive,
           readClock: options.readClock,
         });
-        const u5Targets = Array.isArray(options.u5Sessions) ? options.u5Sessions : preSel.sessions;
+        const u5Targets = u5PendingTargets
+          ?? (Array.isArray(options.u5Sessions) ? options.u5Sessions : preSel.sessions);
+        u5PendingTargets = null;
         if (u5Targets.length > 0) {
           const waitRes = await waitForOperationBoundary({
             root: wb.root,
@@ -815,9 +834,8 @@ async function installMultiPlace(input, overrides = {}) {
           }
         }
       }
-    }
 
-    return await withLock(installLock, () => locks(lockFiles, async () => {
+      const lockOutcome = await withLock(installLock, () => locks(lockFiles, async () => {
       // Only the installing product may bootstrap. Other products remain strict.
       for (const [file, empty] of [[control, { state: 'idle' }], [path.join(root, 'workers.json'), {}]]) {
         if (!fs.existsSync(file)) {
@@ -1227,14 +1245,17 @@ async function installMultiPlace(input, overrides = {}) {
         for (const dir of roots) {
           try { prevControlMap[dir] = readJson(path.join(dir, 'control.json')); } catch { /* ignore */ }
         }
-        let adapterFiles = null;
-        try { adapterFiles = computeAdapterHashes(installerRoot); } catch { /* partial mock tree */ }
+        let stagedAdapter = null;
+        try { stagedAdapter = stageAdapterCopy(wb.root, activeOp.id, installerRoot); } catch { /* partial mock tree */ }
         activeOp = updateOperation(wb.root, activeOp.id, op => {
           op.locksTaken = true;
           op.holdU3 = true;
           op.phase = resumedIncompleteRollback || op.rollbackIntent ? 'rollback' : 'locks';
           if (!Object.keys(op.previousControl ?? {}).length) op.previousControl = prevControlMap;
-          if (adapterFiles) op.adapterFiles = adapterFiles;
+          if (stagedAdapter) {
+            op.adapterPackRoot = stagedAdapter.adapterPackRoot;
+            op.adapterFiles = stagedAdapter.adapterFiles;
+          }
         });
         progress.operationId = activeOp.id;
         if (resumedIncompleteRollback || activeOp.rollbackIntent) {
@@ -1277,6 +1298,31 @@ async function installMultiPlace(input, overrides = {}) {
           isPidAlive: options.isPidAlive,
           readClock: options.readClock,
         });
+        // U5 re-check under locks (T4 item 3): if any selected chat (including one that acquired
+        // an orchestrator role during U5 wait!) is currently busy, release locks/holdU3 and return
+        // to U5 waiting before touching pause or files!
+        if (activeOp && u5Selection.sessions.length > 0) {
+          const busyNow = u5Selection.sessions.filter(s => {
+            const chk = inspectSessionTurnBoundary({
+              configDir: s.configDir,
+              claudeId: s.claudeId,
+              journalFile: s.journalFile ?? null,
+              checkAlive: options.checkLiveClaudeAlive ?? true,
+              isPidAlive: options.isPidAlive,
+              pidOverride: s.pid ?? null,
+              previousSubagentStats: {},
+            });
+            return chk.holding;
+          });
+          if (busyNow.length > 0) {
+            activeOp = updateOperation(wb.root, activeOp.id, op => {
+              op.locksTaken = false;
+              op.holdU3 = false;
+              op.phase = 'waiting';
+            });
+            return { __u5RetryWait: true, sessions: u5Selection.sessions, busy: busyNow };
+          }
+        }
         knownSessionIds = [...new Set([
           ...discoverKnownSessionIds({ profiles: wb.profiles, monoRoot: wb.root }),
           ...u5Selection.sessionIds,
@@ -1296,6 +1342,7 @@ async function installMultiPlace(input, overrides = {}) {
               selectedAt: u5Selection.selectedAt,
               selectedAtMs: u5Selection.selectedAtMs,
               selectedClock: u5Selection.selectedClock,
+              sessions: u5Selection.sessions.map(s => ({ claudeId: s.claudeId, profile: s.profile })),
               sessionIds: u5Selection.sessionIds,
               testIds: u5Selection.testIds,
               mode: 'work',
@@ -1721,6 +1768,7 @@ async function installMultiPlace(input, overrides = {}) {
           activeOp = updateOperation(wb.root, activeOp.id, op => {
             op.readyAt = readyAtIso;
             op.readyClock = readyClk.ok ? readyClk.reading : null;
+            if (result.publication?.number !== undefined) op.publicationNumber = result.publication.number;
             op.holdU3 = false;
             op.locksTaken = false;
             op.phase = 'collecting';
@@ -1765,7 +1813,24 @@ async function installMultiPlace(input, overrides = {}) {
           settleOpenOp('stopped');
         }
       }
-    }), { reclaim: true });
+      }), { reclaim: true });
+      if (lockOutcome?.__u5RetryWait) {
+        if (u5Round >= maxU5WaitRounds) {
+          settleOpenOp('waiting', 'ожидание границы операции U5');
+          return {
+            ...result,
+            code: 2,
+            outcome: 'waiting',
+            operationId: activeOp?.id ?? null,
+            holders: lockOutcome.busy.map(s => ({ claudeId: s.claudeId, profile: s.profile, pid: s.pid, reason: 'чат занят на перепроверке под замками' })),
+            reason: 'ожидание границы операции U5',
+          };
+        }
+        u5PendingTargets = lockOutcome.sessions;
+        continue;
+      }
+      return lockOutcome;
+    }
   } catch (error) {
     let restoreError;
     if (paused && saved) {
@@ -2429,9 +2494,14 @@ export function startDetachedInstall(argv, { root, tag = null, version = null, s
   const childPid = child.pid;
   child.unref();
   if (Number.isSafeInteger(childPid) && childPid > 0) {
-    updateOperation(realRoot, op.id, draft => {
-      draft.installer = { pid: childPid, procStart: processStart(childPid), processGroup: childPid };
-    });
+    try {
+      const cur = readOperation(realRoot);
+      if (cur?.id === op.id && cur.open) {
+        updateOperation(realRoot, op.id, draft => {
+          draft.installer = { pid: childPid, procStart: processStart(childPid), processGroup: childPid };
+        });
+      }
+    } catch { /* child already settled and archived */ }
   }
   return {
     code: 0,
@@ -2468,7 +2538,7 @@ async function isolated(argv) {
   });
 }
 
-if (isMain(import.meta.url) && !process.argv.includes('--help') && !process.argv.includes('--detach') && !process.argv.includes('--operation-status') && Number(process.env.MONO_PACK_INSTALL_PARENT) !== process.ppid) {
+if (isMain(import.meta.url) && !process.argv.includes('--help') && !process.argv.includes('--detach') && !process.argv.includes('--operation-status') && !process.argv.includes('--operation-id') && Number(process.env.MONO_PACK_INSTALL_PARENT) !== process.ppid) {
   const result = await isolated(process.argv.slice(2)); console.log(JSON.stringify(result)); process.exitCode = result.code;
 } else if (isMain(import.meta.url)) {
   const args = process.argv.slice(2), options = { profiles: [], removePlaces: [], watcherConfigs: {} };
@@ -2520,5 +2590,17 @@ if (isMain(import.meta.url) && !process.argv.includes('--help') && !process.argv
         const result = options.antigravityOnly ? await installAntigravity(options) : await installPack(options); console.log(JSON.stringify(result)); process.exitCode = result.code;
       }
     }
-  } catch (error) { console.log(JSON.stringify({ code: 1, outcome: 'stopped', reason: error.message, places: [], holders: [], restart: [], localCopies: [] })); process.exitCode = 1; }
+  } catch (error) {
+    if (options.operationId) {
+      try {
+        const opRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());
+        const cur = readOperation(opRoot);
+        if (cur?.id === options.operationId && cur.open && !cur.startedReplacement && !cur.rollbackIntent) {
+          closeOperation(opRoot, options.operationId, { outcome: 'not-installed', exitKind: 'stopped', reason: error.message, removeActiveFile: true });
+        }
+      } catch { /* best effort */ }
+    }
+    console.log(JSON.stringify({ code: 1, outcome: 'stopped', reason: error.message, places: [], holders: [], restart: [], localCopies: [] }));
+    process.exitCode = 1;
+  }
 }

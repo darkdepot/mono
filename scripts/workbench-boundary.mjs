@@ -188,7 +188,7 @@ export function evaluateBoundary(args, rawInput) {
       journalFile,
       publication,
       operation: activeOp,
-      packRoot: args.packRoot ?? publication?.packRoots?.[profile] ?? activeOp?.packRoots?.[profile] ?? null,
+      packRoot: args.packRoot ?? activeOp?.adapterPackRoot ?? publication?.packRoots?.[profile] ?? activeOp?.packRoots?.[profile] ?? null,
       currentClock: clock,
       unloadIntervals: args.unloadIntervals ?? [],
       recordedPid: args.recordedPid ?? null,

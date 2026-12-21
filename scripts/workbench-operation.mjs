@@ -637,8 +637,12 @@ export function inspectSessionTurnBoundary({
   previousSubagentStats = null,
   pidOverride = null,
 }) {
-  const proc = readSessionProcessRecord(configDir, claudeId, { pid: pidOverride, checkAlive: false });
-  const livePid = proc.found && proc.pid ? proc.pid : null;
+  let proc = readSessionProcessRecord(configDir, claudeId, { pid: pidOverride, checkAlive: false });
+  if (pidOverride !== null && (!proc.found || (proc.record?.sessionId && proc.record.sessionId !== claudeId))) {
+    // PID may have been recycled or replaced on return from unload; re-scan by Claude ID.
+    proc = readSessionProcessRecord(configDir, claudeId, { checkAlive: false });
+  }
+  const livePid = proc.found ? (proc.pid ?? pidOverride ?? null) : null;
   const alive = checkAlive ? (livePid !== null && Boolean(isPidAlive(livePid))) : Boolean(proc.found);
   if (!alive) {
     return {
@@ -1573,6 +1577,30 @@ export function computeAdapterHashes(packRoot, files = ADAPTER_RELATIVE_FILES) {
   return hashes;
 }
 
+// Stage an immutable copy of the new release's adapter files inside <root>/workbench/adapter/<opId>/
+// so after rollback (when plugin caches revert to the previous version) the new release's
+// verified adapter files remain intact and match operation.adapterFiles sha256!
+export function stageAdapterCopy(root, opId, sourcePackRoot, files = ADAPTER_RELATIVE_FILES) {
+  const realRoot = fs.realpathSync(path.resolve(root));
+  const realSrc = fs.realpathSync(path.resolve(sourcePackRoot));
+  const destRoot = path.join(realRoot, 'workbench/adapter', opId);
+  const hashes = {};
+  for (const rel of files) {
+    const src = path.join(realSrc, rel);
+    const raw = readRegularFile(src, { allowMultiLink: true });
+    if (raw === null) throw new Error('отсутствует файл адаптера: ' + rel);
+    const dest = path.join(destRoot, rel);
+    durableDir(path.dirname(dest));
+    const temp = `${dest}.${crypto.randomUUID()}.tmp`;
+    const fd = fs.openSync(temp, 'wx', 0o600);
+    try { fs.writeFileSync(fd, raw); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.renameSync(temp, dest);
+    syncDir(path.dirname(dest));
+    hashes[rel] = sha(raw);
+  }
+  return { adapterPackRoot: destRoot, adapterFiles: hashes };
+}
+
 export function verifyAdapterIntegrity(packRoot, expectedHashes) {
   if (!expectedHashes || typeof expectedHashes !== 'object' || !Object.keys(expectedHashes).length) {
     return { ok: false, reason: 'в операции не записаны sha256 файлов адаптера' };
@@ -1736,7 +1764,9 @@ export function evaluateAdapterRecovery({
   }
 
   // Step 5: Verify adapter files match recorded sha256 (mismatch -> closed with reason, Н4!).
-  const effectivePack = packRoot ?? publication?.packRoots?.[profile] ?? operation?.packRoots?.[profile] ?? null;
+  // Prefer the new release's staged adapter copy (operation.adapterPackRoot), because after
+  // rollback publication.packRoots points to the OLD release while adapterFiles hashes the NEW one!
+  const effectivePack = packRoot ?? operation?.adapterPackRoot ?? publication?.packRoots?.[profile] ?? operation?.packRoots?.[profile] ?? null;
   if (operation?.adapterFiles) {
     if (!effectivePack) {
       return { eligible: false, allow: false, adapterCorrupt: true, reason: 'не определён каталог адаптера', classification: cls };
@@ -1947,7 +1977,10 @@ export function ensureProbeBoundaryEntryRestored({
   jqBin = JQ_DEFAULT_BIN,
 }) {
   if (!validProbeLabel(label)) throw new Error('неверная метка корня проб: ' + label);
-  const { script: boundaryScript } = installBoundaryScript(probeRoot, sourceScriptsDir);
+  const effectiveScriptsDir = fs.existsSync(path.join(sourceScriptsDir, 'workbench-operation.mjs'))
+    ? sourceScriptsDir
+    : import.meta.dirname;
+  const { script: boundaryScript } = installBoundaryScript(probeRoot, effectiveScriptsDir);
   const tag = 'probe:' + label;
   const restored = [];
   for (const prof of profiles) {

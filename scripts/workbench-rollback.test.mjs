@@ -945,7 +945,7 @@ test('T4.6: Probe-root baseline isolation, controlled fault U9 vs probe terminat
   });
   assert.equal(rb.publication.number, 3);
   assert.equal(rb.publication.isRollback, true);
-  assert.equal(rb.publication.version, baseRes.publication.version);
+  assert.equal(rb.publication.version, '1.1.0');
   assert.equal(rb.publication.packRoots.claude, baseRes.baseline.baselinePackRoot);
   assert.equal(rb.workTouched, false);
   // Temporary U3 entry MUST be restored before switching back, and addressed sessions MUST NOT be isolated!
@@ -1022,4 +1022,197 @@ test('T4.6: Probe-root baseline isolation, controlled fault U9 vs probe terminat
   assert.equal(resBroken.isolated, true);
   assert.equal(shaFile(workReadyFile), workReadyShaBefore, 'U25 failure must never trigger work rollback');
   assert.equal(shaFile(workPubFile), workPubShaBefore);
+});
+
+test('T4.7: Astra round-1 regressions (#1-#7): pidOverride liveness, chat B arriving during U5 wait, automatic collecting closeout, cross-version rollback adapter, pre-T4 probe baseline, target pack roles version, and detached missing-tag error', async t => {
+  const f = makeFakeEnv(t, 'mono-t4-r1-');
+
+  // Install v1.1.0 first so we have a working base.
+  const r1 = await f.runInstall('v1.1.0');
+  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+
+  // #1: Live chat executing Agent with pidOverride from selectTransitioningSessions MUST be seen as alive & holding!
+  const chatAJournal = writeJournal(f.claude, f.product, 'chat-a-live', [
+    { type: 'user', sessionId: 'chat-a-live', cwd: f.product, timestamp: '2026-12-20T10:00:00.000Z', message: { content: 'веди проекты Mono' } },
+    { type: 'assistant', sessionId: 'chat-a-live', cwd: f.product, timestamp: '2026-12-20T10:00:01.000Z', message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu-a1', name: 'Agent', input: { prompt: 'busy' } }] } },
+  ]);
+  writeSessionFile(f.claude, 61001, { sessionId: 'chat-a-live', cwd: f.product, procStart: Date.now() - 30_000, version: '2.1.300' });
+  const selA = selectTransitioningSessions({
+    home: f.home, monoRoot: f.root, root: f.root, mode: 'work',
+    profiles: [{ name: 'claude', dir: f.claude }],
+    checkAlive: true, isPidAlive: pid => pid === 61001 || pid === 61002,
+  });
+  assert.equal(selA.sessions.length, 1);
+  assert.equal(selA.sessions[0].pid, 61001);
+  const chkWithPid = inspectSessionTurnBoundary({
+    configDir: f.claude, claudeId: 'chat-a-live', journalFile: chatAJournal,
+    checkAlive: true, isPidAlive: pid => pid === 61001, pidOverride: selA.sessions[0].pid,
+  });
+  assert.equal(chkWithPid.alive, true, '#1: pidOverride must not mark live process as dead');
+  assert.equal(chkWithPid.holding, true, '#1: live chat running Agent must hold U5');
+
+  // #2: While installer waits for chat A, chat B acquires orchestrator role & starts an Agent call ->
+  // re-check under locks catches chat B, releases locks/holdU3, and waits for B to finish before installing!
+  let chatBFinishedBeforeInstall = false;
+  let chatBCreated = false;
+  let chatBJournal = null;
+  const livePids = new Set([61001, 61002]);
+  const r2Promise = f.runInstall('v1.2.0', {
+    checkLiveClaudeAlive: true,
+    isPidAlive: pid => livePids.has(pid),
+    u5PollIntervalMs: 25,
+    onU5Report: null,
+  });
+  // Let poll 1 run on chat A, then finish chat A AND simultaneously spawn busy chat B!
+  await new Promise(resolve => setTimeout(resolve, 60));
+  chatBJournal = writeJournal(f.claude, f.product, 'chat-b-late', [
+    { type: 'user', sessionId: 'chat-b-late', cwd: f.product, timestamp: new Date().toISOString(), message: { content: 'веди проекты Mono' } },
+    { type: 'assistant', sessionId: 'chat-b-late', cwd: f.product, timestamp: new Date().toISOString(), message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu-b1', name: 'Agent', input: { prompt: 'late-busy' } }] } },
+  ]);
+  writeSessionFile(f.claude, 61002, { sessionId: 'chat-b-late', cwd: f.product, procStart: Date.now(), version: '2.1.300' });
+  chatBCreated = true;
+  appendJournal(chatAJournal, [
+    { type: 'user', sessionId: 'chat-a-live', cwd: f.product, timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_result', tool_use_id: 'tu-a1', content: 'done' }] } },
+    { type: 'assistant', sessionId: 'chat-a-live', cwd: f.product, timestamp: new Date().toISOString(), message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done A' }] } },
+  ]);
+  // Wait 120ms while chat B is still busy -> install MUST NOT finish yet!
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.1.0', '#2: install must NOT switch while late chat B is busy');
+  // Now finish chat B's turn -> install completes!
+  chatBFinishedBeforeInstall = true;
+  appendJournal(chatBJournal, [
+    { type: 'user', sessionId: 'chat-b-late', cwd: f.product, timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_result', tool_use_id: 'tu-b1', content: 'done B' }] } },
+    { type: 'assistant', sessionId: 'chat-b-late', cwd: f.product, timestamp: new Date().toISOString(), message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done B' }] } },
+  ]);
+  const r2 = await r2Promise;
+  assert.equal(chatBCreated && chatBFinishedBeforeInstall, true);
+  assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
+
+  // #3: Before all open chats adopt, operation stays in `collecting` and blocks next install;
+  // once both chat A and chat B complete recordAdoption (NO manual markOperationCollected!),
+  // collecting closes automatically and the next install succeeds!
+  const blockedWhileCollecting = await f.runInstall('v1.3.0', { checkLiveClaudeAlive: true, isPidAlive: pid => livePids.has(pid) });
+  assert.equal(blockedWhileCollecting.outcome, 'stopped');
+  assert.match(blockedWhileCollecting.reason, /фаза collecting/u);
+
+  const pub2 = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
+  for (const [cid, jf] of [['chat-a-live', chatAJournal], ['chat-b-late', chatBJournal]]) {
+    const u4 = readU4Bundle(f.root, pub2.number, 'claude', cid);
+    assert.ok(u4, 'U4 bundle must exist for ' + cid);
+    const files = [u4.list.file, ...u4.rules.map(r => r.file), u4.role.file];
+    for (let i = 0; i < files.length; i++) {
+      const tid = `tu-adopt-${cid}-${i}`;
+      appendJournal(jf, [
+        { type: 'assistant', sessionId: cid, cwd: f.product, timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_use', id: tid, name: 'Read', input: { file_path: files[i] } }] } },
+        { type: 'user', sessionId: cid, cwd: f.product, timestamp: new Date().toISOString(), toolUseResult: { file: { filePath: files[i], content: fs.readFileSync(files[i], 'utf8') } }, message: { content: [{ type: 'tool_result', tool_use_id: tid, content: 'ok' }] } },
+      ]);
+    }
+    recordAdoption({ root: f.root, publication: pub2, profile: 'claude', claudeId: cid, journalFile: jf });
+    appendJournal(jf, [
+      { type: 'assistant', sessionId: cid, cwd: f.product, timestamp: new Date().toISOString(), message: { stop_reason: 'end_turn', content: [{ type: 'text', text: '<!-- linear:status:quiet -->' }] } },
+    ]);
+  }
+  assert.equal(readOperation(f.root), null, '#3: completing all adoptions must automatically close collecting operation');
+
+  // #4: Cross-version rollback adapter verification: modify old v1.2.0 pack copy so its adapter file differs from
+  // the new installer's staged adapter; rollback pub #3 -> evaluateBoundary after 60s MUST verify staged adapter
+  // (NOT old publication.packRoots) and allow intact adapter, then deny when staged adapter is tampered!
+  atomicJson(path.join(f.tmp, 'fault.json'), { failRef: 'v1.3.0', failProfile: '.claude-depot' });
+  const r3 = await f.runInstall('v1.3.0', {
+    checkLiveClaudeAlive: true,
+    isPidAlive: pid => livePids.has(pid),
+    readClock: () => makeClock(100),
+    keepOpenForCollection: true,
+  });
+  assert.equal(r3.outcome, 'rolled-back', JSON.stringify(r3));
+  const opRb = readOperation(f.root);
+  assert.ok(opRb?.adapterPackRoot, '#4: operation must record staged adapterPackRoot');
+  // Simulate old version's pack having different script bytes than the new release's adapter!
+  const oldPackDir = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).packRoots.claude;
+  fs.appendFileSync(path.join(oldPackDir, ADAPTER_RELATIVE_FILES[0]), '\n// old-version-diff\n');
+  const adapterOkAfterRollback = evaluateBoundary({
+    root: f.root, monoRoot: f.root, profile: 'claude', configDir: f.claude, mode: 'work',
+    expectedSid: 'chat-a-live', home: f.home, checkAlive: false,
+    currentClock: makeClock(200),
+  }, JSON.stringify({
+    hook_event_name: 'PreToolUse', session_id: 'chat-a-live', cwd: f.product,
+    transcript_path: chatAJournal, tool_name: 'Bash', tool_use_id: 'tu-adp-ok', tool_input: { command: 'ls' },
+  }));
+  assert.equal(adapterOkAfterRollback.allow, true, '#4: intact staged adapter must pass even when rolled-back pack differs: ' + JSON.stringify(adapterOkAfterRollback));
+  assert.equal(adapterOkAfterRollback.adapterRecovery, true);
+  // Tamper the staged adapter -> must deny with adapterCorrupt!
+  fs.appendFileSync(path.join(opRb.adapterPackRoot, ADAPTER_RELATIVE_FILES[0]), '\n// tampered-staged\n');
+  const adapterTampered = evaluateBoundary({
+    root: f.root, monoRoot: f.root, profile: 'claude', configDir: f.claude, mode: 'work',
+    expectedSid: 'chat-a-live', home: f.home, checkAlive: false,
+    currentClock: makeClock(200),
+  }, JSON.stringify({
+    hook_event_name: 'PreToolUse', session_id: 'chat-a-live', cwd: f.product,
+    transcript_path: chatAJournal, tool_name: 'Bash', tool_use_id: 'tu-adp-bad', tool_input: { command: 'ls' },
+  }));
+  assert.equal(adapterTampered.allow, false);
+  assert.equal(adapterTampered.adapterCorrupt, true);
+  closeOperation(f.root, opRb.id, { outcome: 'rolled-back', collected: true, removeActiveFile: true });
+
+  // #5 & #6: prepareProbeBaseline on an older pre-T4 release (WITHOUT workbench-operation.mjs AND with version 1.1.0)
+  // succeeds cleanly AND builds roles/version 1.1.0 from the target baseline pack (NOT running installer's version)!
+  const preT4Pack = path.join(f.tmp, 'pre-t4-1.1.0');
+  fs.cpSync(f.releases['v1.1.0'].folder, preT4Pack, { recursive: true, verbatimSymlinks: true });
+  fs.rmSync(path.join(preT4Pack, 'scripts/workbench-operation.mjs'), { force: true });
+  // Match real pre-T4 origin/main where workbench.mjs / workbench-install.mjs do not import workbench-operation.mjs.
+  const preWb = path.join(preT4Pack, 'scripts/workbench.mjs');
+  fs.writeFileSync(preWb, fs.readFileSync(preWb, 'utf8')
+    .replace(/import \{ checkOperationEntryBan \} from '\.\/workbench-operation\.mjs';\n/u, '')
+    .replace(/const opBan = checkOperationEntryBan\(root\);\n\s*need\(!opBan\.blocked[^\n]+\n/u, ''));
+  const preWbi = path.join(preT4Pack, 'scripts/workbench-install.mjs');
+  fs.writeFileSync(preWbi, fs.readFileSync(preWbi, 'utf8')
+    .replace(/import \{[^\n]+workbench-operation\.mjs';\n/u, ''));
+  const p5Root = probeRootFor(f.home, 'pret4base');
+  reserveTestSession(f.root, { workbenchId: 'wb-pret4', claudeId: 'cl-pret4', profile: 'claude', purpose: 'probe', root: p5Root });
+  const p5Base = prepareProbeBaseline({
+    home: f.home, workRoot: f.root, registry: registryPath(f.root),
+    label: 'pret4base',
+    manifest: {
+      schema: 1, label: 'pret4base', product: 'mono-agent-workflow', profiles: ['claude'],
+      target: { project: 'P-MONO-414', projectId: 'proj-414' },
+      sessions: [{ workbenchId: 'wb-pret4', claudeId: 'cl-pret4', profile: 'claude', purpose: 'probe' }],
+    },
+    baselinePackRoot: preT4Pack, extraProfiles: [f.depot], env: f.env,
+  });
+  assert.equal(p5Base.publication.version, '1.1.0', '#5/#6: baseline publication must use target pack version 1.1.0 even without workbench-operation.mjs');
+  const p5Rb = rollbackProbeToBaseline({
+    home: f.home, workRoot: f.root, registry: registryPath(f.root),
+    label: 'pret4base', reason: 'test version', extraProfiles: [f.depot], env: f.env,
+  });
+  assert.equal(p5Rb.publication.version, '1.1.0', '#6: probe rollback must build roles & version from baseline pack 1.1.0');
+
+  // #7: --detach with an unavailable tag settles operation as closed not-installed with reason (never stuck in waiting)!
+  const detachRes = spawnSync(process.execPath, [
+    path.join(REPO_ROOT, 'scripts/pack-install.mjs'),
+    '--detach',
+    '--root', f.root,
+    '--repo', f.repo,
+    '--config', f.config,
+    '--tag', 'v9.9.9-missing',
+  ], { env: f.env, encoding: 'utf8', timeout: 15_000 });
+  assert.equal(detachRes.status, 0, detachRes.stdout + detachRes.stderr);
+  const detachJson = JSON.parse(detachRes.stdout);
+  assert.equal(detachJson.started, true);
+  assert.ok(detachJson.operationId);
+  // Wait briefly for the detached child to fail on the missing tag and settle the operation record.
+  let finalStatus = null;
+  for (let i = 0; i < 40; i++) {
+    const st = spawnSync(process.execPath, [
+      path.join(REPO_ROOT, 'scripts/pack-install.mjs'),
+      '--root', f.root,
+      '--operation-status', detachJson.operationId,
+    ], { env: f.env, encoding: 'utf8', timeout: 10_000 });
+    finalStatus = JSON.parse(st.stdout);
+    if (finalStatus.open === false) break;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.equal(finalStatus.found, true);
+  assert.equal(finalStatus.open, false, '#7: failed detached install must close operation instead of staying in waiting');
+  assert.equal(finalStatus.outcome, 'not-installed');
+  assert.ok(finalStatus.reason && finalStatus.reason.length > 0, '#7: failed detached install must record error reason');
 });

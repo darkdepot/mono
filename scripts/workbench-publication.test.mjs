@@ -50,7 +50,6 @@ import {
   writeProbeManifest,
 } from './workbench-publication.mjs';
 import { evaluateBoundary } from './workbench-boundary.mjs';
-import { markOperationCollected } from './workbench-operation.mjs';
 import { cleanupLabeledProbe, prepareLabeledProbe } from './workbench-probe.mjs';
 import { diagnostic } from './workbench-host.mjs';
 import { checkWorkbenchRole } from './workbench-roles.mjs';
@@ -785,6 +784,7 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
   writeSessionFile(claude, process.pid, { sessionId: 'orch-e2e', cwd: product, procStart: Date.parse(beforeUpgrade), version: '2.1.300' });
   const orchJournal = writeJournal(claude, product, 'orch-e2e', [
     { type: 'user', sessionId: 'orch-e2e', cwd: product, timestamp: beforeUpgrade, message: { content: 'веди проекты Mono' } },
+    { type: 'assistant', sessionId: 'orch-e2e', cwd: product, timestamp: beforeUpgrade, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Готов.' }] } },
   ]);
 
   // 2. Upgrade to v1.2.0 -> publication 2 (ready: true, previousNumber: 1).
@@ -822,7 +822,9 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
     ]);
   }
   recordAdoption({ root, publication: pub2, profile: 'claude', claudeId: 'orch-e2e', journalFile: orchJournal });
-  if (r2.operationId) markOperationCollected(root, r2.operationId);
+  appendJournal(orchJournal, [
+    { type: 'assistant', sessionId: 'orch-e2e', cwd: product, timestamp: new Date().toISOString(), message: { stop_reason: 'end_turn', content: [{ type: 'text', text: '<!-- linear:status:quiet -->' }] } },
+  ]);
 
   // After installer records adoption, real /bin/sh U3 hook allows Bash AND U10 CLI from OLD v1.1.0 pack resolves NEW v1.2.0 pack!
   assert.equal(runShellU3({ hook_event_name: 'PreToolUse', session_id: 'orch-e2e', cwd: product, transcript_path: orchJournal, tool_name: 'Bash', tool_use_id: 'tu-b1', tool_input: { command: 'ls' } }).status, 0);
@@ -957,7 +959,6 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
     ]);
   }
   recordAdoption({ root, publication: pubAfterRollback, profile: 'claude', claudeId: 'orch-e2e', journalFile: orchJournal });
-  if (r3.operationId) markOperationCollected(root, r3.operationId);
 
   const agyDir = antigravityPackDir(home);
   fs.cpSync(releases['v1.2.0'].folder, agyDir, { recursive: true, verbatimSymlinks: true });

@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { durableDirectory, isMain, tryDescriptorLock } from './runtime.mjs';
 import { home as defaultHome, hostKind, root as defaultWorkRoot, probeRoot as defaultLegacyProbeRoot } from './workbench-host.mjs';
 import { registrations } from './workbench-products.mjs';
@@ -44,6 +45,33 @@ import {
   recordControlledFaultProvenRead,
   unlockDirTree,
 } from './workbench-operation.mjs';
+
+// Build a probe role bundle using the TARGET packRoot's own workbench-roles.mjs
+// so bundle version and role definitions match packRoot rather than the running installer.
+function buildProbeBundleForPack(packRoot, { productRoot, binding, profile, hookRoot, connectors, revokedRights = [] }) {
+  const realPack = fs.realpathSync(path.resolve(packRoot));
+  const rolesScript = path.join(realPack, 'scripts/workbench-roles.mjs');
+  if (realPack === path.resolve(import.meta.dirname, '..') || !fs.lstatSync(rolesScript, { throwIfNoEntry: false })?.isFile()) {
+    return buildWorkbenchRoles({ productRoot, binding, profile, mode: 'probe', hookRoot, connectors, revokedRights });
+  }
+  const args = [
+    rolesScript,
+    '--product', productRoot,
+    '--profile', profile,
+    '--mode', 'probe',
+    '--hooks', hookRoot,
+    '--binding', JSON.stringify(binding),
+    '--connectors', JSON.stringify(connectors),
+  ];
+  if (revokedRights.length) {
+    args.push('--revoked-rights', JSON.stringify(revokedRights));
+  }
+  return JSON.parse(execFileSync(process.execPath, args, {
+    encoding: 'utf8',
+    timeout: 30_000,
+    maxBuffer: 4 * 1024 * 1024,
+  }));
+}
 
 export function prepareLabeledProbe({
   home = defaultHome,
@@ -90,7 +118,12 @@ export function prepareLabeledProbe({
     }
     const allowedOwners = profiles.map(p => p.dir);
     // Isolate candidate boundary script inside the probe root so working hooks stay untouched.
-    const { script: boundaryScript } = installBoundaryScript(root, path.join(packRoot, 'scripts'));
+    // Older baseline packs (e.g. pre-T4 releases) lack workbench-operation.mjs; fall back to this installer's scripts.
+    const packScriptsDir = path.join(packRoot, 'scripts');
+    const boundarySourceDir = fs.existsSync(path.join(packScriptsDir, 'workbench-operation.mjs'))
+      ? packScriptsDir
+      : import.meta.dirname;
+    const { script: boundaryScript } = installBoundaryScript(root, boundarySourceDir);
     const tag = 'probe:' + label;
 
     // Order per U27 + U12: registry & manifest -> temporary U3 entry + U12 delivery ban -> publication -> readiness.
@@ -130,11 +163,10 @@ export function prepareLabeledProbe({
       const { binding } = entry;
       for (const pinned of profiles) {
         const { name: profile, dir, agents } = pinned;
-        const bundle = buildWorkbenchRoles({
+        const bundle = buildProbeBundleForPack(packRoot, {
           productRoot: binding.productRoot,
           binding,
           profile,
-          mode: 'probe',
           hookRoot: path.join(root, 'hooks'),
           connectors: connectors[profile],
           revokedRights: revoked,
@@ -357,11 +389,10 @@ export function rollbackProbeToBaseline({
     const { binding } = entry;
     for (const pinned of profiles) {
       const { name: profile, dir, agents } = pinned;
-      const bundle = buildWorkbenchRoles({
+      const bundle = buildProbeBundleForPack(baselinePackRoot, {
         productRoot: binding.productRoot,
         binding,
         profile,
-        mode: 'probe',
         hookRoot: path.join(root, 'hooks'),
         connectors: connectors[profile],
       });

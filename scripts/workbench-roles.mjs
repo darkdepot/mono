@@ -350,9 +350,10 @@ description: Проверяет переданный текст PRD для Disco
 if (isMain(import.meta.url)) {
   const { values } = parseArgs({ options: {
     binding: { type: 'string' }, product: { type: 'string' }, profile: { type: 'string' }, hooks: { type: 'string' }, mode: { type: 'string' },
-    connectors: { type: 'string' },
+    connectors: { type: 'string' }, 'revoked-rights': { type: 'string' },
   } });
   const bundle = buildWorkbenchRoles({ binding: JSON.parse(values.binding), productRoot: values.product, profile: values.profile, hookRoot: values.hooks, mode: values.mode,
-    ...(values.connectors ? { connectors: JSON.parse(values.connectors) } : {}) });
+    ...(values.connectors ? { connectors: JSON.parse(values.connectors) } : {}),
+    ...(values['revoked-rights'] ? { revokedRights: JSON.parse(values['revoked-rights']) } : {}) });
   console.log(JSON.stringify(bundle));
 }
