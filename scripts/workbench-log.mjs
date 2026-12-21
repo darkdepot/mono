@@ -578,7 +578,24 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
   function verify(log, parent) {
     let resources = false, pages = commentPages(), persistedComments = false;
     const pending = new Map();
-    for (const event of log) {
+    const turnStart = parent ? -1 : log.findLastIndex(event => event.type === 'instruction');
+    if (turnStart >= 0) {
+      const priorPending = new Set();
+      for (let i = 0; i < turnStart; i++) {
+        const event = log[i];
+        if (event.type === 'instruction') need(!priorPending.size, 'неоднозначный порядок чтения QA');
+        else if (event.type === 'tool_use' && event.name.startsWith(linear)) {
+          const op = event.name.slice(linear.length);
+          if (op === 'create_attachment_from_upload') asset = event.input.assetUrl;
+          else if (['list_comments', 'get_issue'].includes(op)) priorPending.add(event.id);
+        } else if (event.type === 'tool_result') {
+          priorPending.delete(event.tool_use_id);
+        }
+      }
+      need(!priorPending.size, 'неоднозначный порядок чтения QA');
+    }
+    for (let i = turnStart + 1; i < log.length; i++) {
+      const event = log[i];
       if (event.type === 'instruction') {
         pages = commentPages();
         resources = false;

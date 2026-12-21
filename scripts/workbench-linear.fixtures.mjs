@@ -671,3 +671,82 @@ test('MONO-827: verifyReadback accounts for parent list_comments re-reads by iss
     call('q2-key', 'list_comments', { issueId: 'Q-2' }), okRes('q2-key', validPage),
   ]), /независимое/);
 });
+
+test('MONO-830: completed parallel QA reads in an earlier turn do not block confirmation of a clean current turn', () => {
+  const linear = 'mcp__linear__';
+  const launch = { id: 'launch-830', mainVideo: '/tmp/pass/main.mp4' };
+  const body = 'report ' + launch.id;
+  const commentId = '00000000-0000-4000-a000-000000000830';
+  const attachmentId = '00000000-0000-4000-a000-000000000831';
+  const assetUrl = 'https://uploads.linear.app/workspace/main.mp4';
+  const attachment = { id: attachmentId, title: 'main.mp4', url: assetUrl + '?sig=1' };
+  const tools = new Set([linear + 'list_comments', linear + 'get_issue', linear + 'create_attachment_from_upload']);
+  const call = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+  const validComments = { comments: [{ id: commentId, body }], hasNextPage: false };
+  const validIssue = { ...task, attachments: [attachment] };
+  const parent = [
+    call('p-lc', 'list_comments', { issueId: issue }), okRes('p-lc', validComments),
+    call('p-gi', 'get_issue', { id: issue }), okRes('p-gi', validIssue),
+  ];
+  const currentTurn = [
+    { type: 'instruction' },
+    call('c-lc', 'list_comments', { issueId: issue }), okRes('c-lc', validComments),
+    call('c-gi', 'get_issue', { id: issue }), okRes('c-gi', validIssue),
+  ];
+  const verify = (events, independent = parent) => verifyReadback(events, { commentId, attachmentId, body },
+    launch, independent, { issueId: issue, issue: task.id });
+
+  // Two parallel get_issue and two parallel list_comments in the previous turn completing in either order pass.
+  for (const reverse of [false, true]) {
+    const r1 = call('r1', 'get_issue', { id: task.id }), r2 = call('r2', 'get_issue', { id: issue });
+    const a1 = okRes('r1', task), a2 = okRes('r2', task);
+    const l1 = call('l1', 'list_comments', { issueId: issue }), l2 = call('l2', 'list_comments', { issueId: issue });
+    const la1 = okRes('l1', { comments: [], hasNextPage: false }), la2 = okRes('l2', { comments: [], hasNextPage: false });
+    const prior = [
+      { type: 'instruction' },
+      r1, r2, ...(reverse ? [a2, a1] : [a1, a2]),
+      l1, l2, ...(reverse ? [la2, la1] : [la1, la2]),
+      call('up', 'create_attachment_from_upload', { issue, assetUrl, title: 'main.mp4' }),
+      okRes('up', { id: attachmentId, url: assetUrl }),
+    ];
+    assert.doesNotThrow(() => verify([...prior, ...currentTurn]));
+    // Asset binding from the earlier turn is still enforced on current-turn read-back.
+    assert.throws(() => verify([
+      ...prior,
+      { type: 'instruction' },
+      call('c-lc', 'list_comments', { issueId: issue }), okRes('c-lc', validComments),
+      call('c-gi', 'get_issue', { id: issue }), okRes('c-gi', { ...task, attachments: [{ ...attachment, url: 'https://uploads.linear.app/workspace/other.mp4' }] }),
+    ]), /нет однозначного обратного чтения/);
+    // Earlier-turn reads cannot confirm the current turn when the current turn lacks its own reads.
+    assert.throws(() => verify([...prior, { type: 'instruction' }]), /нет однозначного обратного чтения/);
+  }
+
+  // An unfinished read from the previous turn (or answered after the turn boundary) still fails.
+  assert.throws(() => verify([
+    { type: 'instruction' },
+    call('r1', 'get_issue', { id: task.id }), call('r2', 'get_issue', { id: issue }), okRes('r1', task),
+    ...currentTurn,
+  ]), /неоднозначный порядок чтения QA/);
+  assert.throws(() => verify([
+    { type: 'instruction' },
+    call('r1', 'get_issue', { id: task.id }),
+    { type: 'instruction' },
+    okRes('r1', task),
+    call('c-lc', 'list_comments', { issueId: issue }), okRes('c-lc', validComments),
+    call('c-gi', 'get_issue', { id: issue }), okRes('c-gi', validIssue),
+  ]), /неоднозначный порядок чтения QA/);
+
+  // Parallel reads in the current turn (tester or parent) still fail.
+  assert.throws(() => verify([
+    { type: 'instruction' },
+    call('c-lc', 'list_comments', { issueId: issue }), okRes('c-lc', validComments),
+    call('g1', 'get_issue', { id: issue }), call('g2', 'get_issue', { id: issue }),
+    okRes('g1', validIssue), okRes('g2', validIssue),
+  ]), /неоднозначный порядок чтения QA/);
+  assert.throws(() => verify(currentTurn, [
+    call('p-lc', 'list_comments', { issueId: issue }), okRes('p-lc', validComments),
+    call('p1', 'get_issue', { id: issue }), call('p2', 'get_issue', { id: task.id }),
+    okRes('p1', validIssue), okRes('p2', validIssue),
+  ]), /неоднозначный порядок чтения QA/);
+});
