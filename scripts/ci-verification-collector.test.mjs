@@ -26,6 +26,8 @@ import {
 } from "./orchestrator/landing-guard.mjs";
 import {
   CI_API_SILENCE_MS,
+  CI_APPEAR_WAIT_MS,
+  CI_MAX_WAIT_SEC,
   collectOnce,
   waitCiBeforeCollection,
 } from "./orchestrator/collector.mjs";
@@ -34,6 +36,7 @@ import {
   verifyPreflight,
 } from "./gate.mjs";
 import {
+  READY_APPEAR_MS,
   READY_WAIT_MS,
   requiredReadyState,
   waitForReadyChecks,
@@ -667,7 +670,7 @@ test("MONO-885 U8: red CI during host verification fallback overrides local host
   assert.match(validatePreflight(okReceipt, head, env.base, { pins: env.pins, binding: env.binding, expectedVerification: PASS_CMD }), /review clean/);
 });
 
-test("MONO-885 U9: ship-pr.mjs ready holds draft on red CI, waits up to 10m for pending/missing required checks, allows missing optional checks and skipped/neutral", async () => {
+test("MONO-885 U9: ship-pr.mjs ready holds draft on red CI, waits while pending up to 60m, refuses missing required checks at 10m, allows missing optional checks and skipped/neutral", async () => {
   const head = "c".repeat(40);
   const older = "d".repeat(40);
   const checkRun = (name, { status = "COMPLETED", conclusion = "SUCCESS", sha = head, appSlug = "github-actions" } = {}) => ({
@@ -717,7 +720,7 @@ test("MONO-885 U9: ship-pr.mjs ready holds draft on red CI, waits up to 10m for 
   assert.equal(polls, 2);
   assert.equal(readyOk.snapshot.head, head);
 
-  // 3. Missing required check (only present on older head) waits 10 minutes then refuses, keeping PR draft.
+  // 3. Missing required check (only present on older head) stops after appear window (10m) with a distinct never-appeared refusal, keeping PR draft.
   clock = Date.parse("2026-12-21T06:00:00.000Z");
   const startClock = clock;
   await assert.rejects(
@@ -738,9 +741,9 @@ test("MONO-885 U9: ship-pr.mjs ready holds draft on red CI, waits up to 10m for 
       now: () => clock,
       sleep: ms => { clock += ms; },
     }),
-    /stays draft: required CI checks not green after 10m \(missing: validate\)/,
+    /stays draft: required CI checks never appeared after 10m \(missing: validate\)/,
   );
-  assert.equal(clock - startClock, READY_WAIT_MS, "must wait the full 10-minute window before refusing");
+  assert.equal(clock - startClock, READY_APPEAR_MS, "must stop after the 10-minute appear window instead of waiting the full 60m ceiling");
 
   // 4. Red check on head (even optional) refuses immediately without sleeping.
   let slept = 0;
@@ -778,7 +781,7 @@ test("MONO-885 U9: ship-pr.mjs ready holds draft on red CI, waits up to 10m for 
   assert.equal(greptileIgnored.ok, true);
 });
 
-test("MONO-885 round-1 regressions: collector restart recovery imports readCiVerified, deadline re-checks PR head, and ready enforces 10m ceiling", async t => {
+test("MONO-885 round-1 regressions: collector restart recovery imports readCiVerified, deadline re-checks PR head, and ready enforces 60m ceiling", async t => {
   // Regression 1: collector restarts after gate started (startedFile exists, no receipt yet) with ci-verified recorded.
   const env = makeCollectorEnv(t, { hostVerification: true, ciVerification: CI_PIN, verification: FAIL_CMD });
   const h1 = env.commit("r1.txt", "first\n");
@@ -841,14 +844,14 @@ test("MONO-885 round-1 regressions: collector restart recovery imports readCiVer
   const pendingSnap = { snapshot: { head, checks: [checkRun("validate", { status: "IN_PROGRESS" })], requiredChecks: [], rules: { available: true } } };
   const greenSnap = { snapshot: { head, checks: [checkRun("validate", { conclusion: "SUCCESS" })], requiredChecks: [], rules: { available: true } } };
 
-  // 3a. readSnapshot finishes at 10m 5s with green check -> still fails timeout and keeps PR draft.
+  // 3a. readSnapshot finishes at 60m 5s with green check -> still fails ceiling timeout and keeps PR draft.
   let clockA = Date.parse("2026-12-21T08:00:00.000Z");
   await assert.rejects(
     () => waitForReadyChecks({
       initial: pendingSnap,
       readSnapshot: () => {
         clockA += 5_000;
-        return clockA > Date.parse("2026-12-21T08:10:00.000Z") ? greenSnap : pendingSnap;
+        return clockA > Date.parse("2026-12-21T09:00:00.000Z") ? greenSnap : pendingSnap;
       },
       head,
       policy: {},
@@ -858,10 +861,10 @@ test("MONO-885 round-1 regressions: collector restart recovery imports readCiVer
       now: () => clockA,
       sleep: ms => { clockA += ms; },
     }),
-    /stays draft: required CI checks not green after 10m \(pending: validate\)/,
+    /stays draft: required CI checks not green after 60m \(pending: validate\)/,
   );
 
-  // 3b. sleep overshoots to 10m 5s -> refuses immediately without accepting post-deadline green snapshot.
+  // 3b. sleep overshoots to 60m 5s -> refuses immediately without accepting post-ceiling green snapshot.
   let clockB = Date.parse("2026-12-21T09:00:00.000Z");
   let readsAfterOvershoot = 0;
   await assert.rejects(
@@ -872,11 +875,248 @@ test("MONO-885 round-1 regressions: collector restart recovery imports readCiVer
       policy: {},
       ciCheck: "validate",
       timeoutMs: READY_WAIT_MS,
-      pollMs: 600_000,
+      pollMs: READY_WAIT_MS,
       now: () => clockB,
       sleep: ms => { clockB += ms + 5_000; },
     }),
-    /stays draft: required CI checks not green after 10m \(pending: validate\)/,
+    /stays draft: required CI checks not green after 60m \(pending: validate\)/,
   );
   assert.equal(readsAfterOvershoot, 0);
+});
+
+test("MONO-1037: ship-pr.mjs ready waits while checks are queued/running up to 60m ceiling, stops immediately on red, and refuses distinctly when checks never appear", async () => {
+  assert.equal(READY_WAIT_MS, 60 * 60_000);
+  assert.equal(READY_APPEAR_MS, 10 * 60_000);
+  const head = "e".repeat(40);
+  const checkRun = (name, { status = "COMPLETED", conclusion = "SUCCESS" } = {}) => ({
+    __typename: "CheckRun",
+    name,
+    status,
+    conclusion: status === "COMPLETED" ? conclusion : null,
+    head,
+    checkSuite: { commit: { oid: head }, app: { slug: "github-actions" } },
+  });
+  const snap = (checks, requiredChecks = []) => ({
+    snapshot: { head, checks, requiredChecks, rules: { available: true } },
+  });
+
+  // 1. CI missing for 2m, queued for 8m, in-progress for 15m (25m total), then green -> succeeds.
+  let clock = Date.parse("2026-12-21T10:00:00.000Z");
+  const start = clock;
+  const readyPassed = await waitForReadyChecks({
+    head,
+    policy: {},
+    ciCheck: "validate",
+    pollMs: 60_000,
+    now: () => clock,
+    sleep: ms => { clock += ms; },
+    readSnapshot: () => {
+      const elapsedMin = (clock - start) / 60_000;
+      if (elapsedMin < 2) return snap([]);
+      if (elapsedMin < 10) return snap([checkRun("validate", { status: "QUEUED" })]);
+      if (elapsedMin < 25) return snap([checkRun("validate", { status: "IN_PROGRESS" })]);
+      return snap([checkRun("validate", { conclusion: "SUCCESS" })]);
+    },
+  });
+  assert.equal(readyPassed.snapshot.head, head);
+  assert.equal(clock - start, 25 * 60_000);
+
+  // 2. Red CI terminates immediately without sleeping.
+  let redSlept = 0;
+  await assert.rejects(
+    () => waitForReadyChecks({
+      head,
+      policy: {},
+      ciCheck: "validate",
+      pollMs: 60_000,
+      now: () => clock,
+      sleep: ms => { redSlept += ms; },
+      readSnapshot: () => snap([checkRun("validate", { conclusion: "FAILURE" })]),
+    }),
+    /stays draft: failed CI on head: validate/,
+  );
+  assert.equal(redSlept, 0);
+
+  // 3. Checks never appeared -> distinct refusal after 10m (even if another required check is IN_PROGRESS).
+  let missingClock = Date.parse("2026-12-21T11:00:00.000Z");
+  const missingStart = missingClock;
+  await assert.rejects(
+    () => waitForReadyChecks({
+      head,
+      policy: {},
+      ciCheck: "validate",
+      pollMs: 60_000,
+      now: () => missingClock,
+      sleep: ms => { missingClock += ms; },
+      readSnapshot: () => snap([checkRun("ship-req", { status: "IN_PROGRESS" })], ["ship-req"]),
+    }),
+    /stays draft: required CI checks never appeared after 10m \(missing: validate\)/,
+  );
+  assert.equal(missingClock - missingStart, READY_APPEAR_MS);
+
+  // 4. 60-minute safety ceiling triggers cleanly while check stays IN_PROGRESS.
+  let ceilingClock = Date.parse("2026-12-21T12:00:00.000Z");
+  const ceilingStart = ceilingClock;
+  await assert.rejects(
+    () => waitForReadyChecks({
+      head,
+      policy: {},
+      ciCheck: "validate",
+      pollMs: 5 * 60_000,
+      now: () => ceilingClock,
+      sleep: ms => { ceilingClock += ms; },
+      readSnapshot: () => snap([checkRun("validate", { status: "IN_PROGRESS" })]),
+    }),
+    /stays draft: required CI checks not green after 60m \(pending: validate\)/,
+  );
+  assert.equal(ceilingClock - ceilingStart, READY_WAIT_MS);
+});
+
+test("MONO-1037: collector waits 25m while CI is queued/running, stops immediately on red, reports distinct never-appeared refusal, and enforces 60m ceiling", async t => {
+  assert.equal(CI_MAX_WAIT_SEC, 3600);
+  assert.equal(CI_APPEAR_WAIT_MS, 10 * 60_000);
+  const monoCfg = JSON.parse(fs.readFileSync(new URL("../.agents/mono-workflow.config.json", import.meta.url), "utf8"));
+  assert.equal(monoCfg.orchestration.delivery.ciVerification.waitSec, 3600);
+
+  const ciPin60m = { check: "validate", waitSec: 3600 };
+  const hostEnv = makeCollectorEnv(t, { issue: "MONO-1037", hostVerification: true, ciVerification: ciPin60m });
+  const workerEnv = makeCollectorEnv(t, { issue: "MONO-1037", hostVerification: false, ciVerification: ciPin60m });
+  const t0 = Date.parse("2026-12-21T13:00:00.000Z");
+
+  // 1. CI absent at 0m, queued at 2m, in_progress at 15m and 24m, then green at 25m -> succeeds.
+  const hLong = hostEnv.commit("long.txt", "1\n");
+  const admLong = { collectionId: `preflight-collect:${hLong}:1`, request: hostEnv.makeRequest(hLong) };
+  for (const [offsetMin, runs] of [
+    [0, []],
+    [2, [makeRun({ id: 1001, name: "validate", head: hLong, status: "queued", conclusion: null })]],
+    [15, [makeRun({ id: 1001, name: "validate", head: hLong, status: "in_progress", conclusion: null })]],
+    [24, [makeRun({ id: 1001, name: "validate", head: hLong, status: "in_progress", conclusion: null })]],
+  ]) {
+    await assert.rejects(
+      () => waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admLong, hostEnv.pins, {
+        now: () => t0 + offsetMin * 60_000,
+        readPrHead: () => hLong,
+        readChecks: () => runs,
+        checkGitRemote: () => {},
+      }),
+      RoundWaiting,
+      `expected RoundWaiting at ${offsetMin}m`,
+    );
+  }
+  const longGreen = await waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admLong, hostEnv.pins, {
+    now: () => t0 + 25 * 60_000,
+    readPrHead: () => hLong,
+    readChecks: () => [makeRun({ id: 1001, name: "validate", head: hLong, conclusion: "success" })],
+    checkGitRemote: () => {},
+  });
+  assert.equal(longGreen.action, "ci-verified");
+  assert.equal(longGreen.runId, 1001);
+
+  // 2. Red CI refuses immediately on the first poll without waiting.
+  const hRed = hostEnv.commit("red.txt", "2\n");
+  const admRed = { collectionId: `preflight-collect:${hRed}:1`, request: hostEnv.makeRequest(hRed) };
+  const redRes = await waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admRed, hostEnv.pins, {
+    now: () => t0,
+    readPrHead: () => hRed,
+    readChecks: () => [makeRun({ id: 1002, name: "validate", head: hRed, conclusion: "failure" })],
+    checkGitRemote: () => {},
+  });
+  assert.equal(redRes.action, "refuse");
+  assert.match(redRes.reason, /concluded failure/);
+
+  // 3a. Checks never appeared (hostVerification=true) -> distinct never-appeared fallback at 10m (preserved across restart), not 60m ceiling.
+  const hAbsentHost = hostEnv.commit("absent-host.txt", "3\n");
+  const admAbsentHost = { collectionId: `preflight-collect:${hAbsentHost}:1`, request: hostEnv.makeRequest(hAbsentHost) };
+  for (const offsetSec of [0, 300, 599]) {
+    await assert.rejects(
+      () => waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admAbsentHost, hostEnv.pins, {
+        now: () => t0 + offsetSec * 1000,
+        readPrHead: () => hAbsentHost,
+        readChecks: () => [],
+        checkGitRemote: () => {},
+      }),
+      RoundWaiting,
+    );
+  }
+  const absentHostRes = await waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admAbsentHost, hostEnv.pins, {
+    now: () => t0 + 600_000,
+    readPrHead: () => hAbsentHost,
+    readChecks: () => [],
+    checkGitRemote: () => {},
+  });
+  assert.equal(absentHostRes.action, "host-fallback");
+  assert.match(absentHostRes.reason, /never appeared.*after 600s/);
+
+  // 3b. Checks never appeared (hostVerification=false) -> distinct never-appeared refusal at 10m.
+  const hAbsentWorker = workerEnv.commit("absent-worker.txt", "4\n");
+  const admAbsentWorker = { collectionId: `preflight-collect:${hAbsentWorker}:1`, request: workerEnv.makeRequest(hAbsentWorker) };
+  await assert.rejects(
+    () => waitCiBeforeCollection(workerEnv.options, workerEnv.entry, admAbsentWorker, workerEnv.pins, {
+      now: () => t0,
+      readPrHead: () => hAbsentWorker,
+      readChecks: () => [],
+      checkGitRemote: () => {},
+    }),
+    RoundWaiting,
+  );
+  const absentWorkerRes = await waitCiBeforeCollection(workerEnv.options, workerEnv.entry, admAbsentWorker, workerEnv.pins, {
+    now: () => t0 + 600_000,
+    readPrHead: () => hAbsentWorker,
+    readChecks: () => [],
+    checkGitRemote: () => {},
+  });
+  assert.equal(absentWorkerRes.action, "refuse");
+  assert.match(absentWorkerRes.reason, /never appeared.*after 600s/);
+
+  // 3c. No open PR found -> distinct never-appeared outcome at 10m instead of waiting 60m.
+  const hNoPr = hostEnv.commit("no-pr.txt", "5\n");
+  const admNoPr = { collectionId: `preflight-collect:${hNoPr}:1`, request: hostEnv.makeRequest(hNoPr) };
+  await assert.rejects(
+    () => waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admNoPr, hostEnv.pins, {
+      now: () => t0,
+      readPrHead: () => null,
+      readChecks: () => [],
+      checkGitRemote: () => {},
+    }),
+    RoundWaiting,
+  );
+  const noPrRes = await waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admNoPr, hostEnv.pins, {
+    now: () => t0 + 600_000,
+    readPrHead: () => null,
+    readChecks: () => [],
+    checkGitRemote: () => {},
+  });
+  assert.equal(noPrRes.action, "host-fallback");
+  assert.match(noPrRes.reason, /no open PR found.*never appeared after 600s/);
+
+  // 4. 60-minute safety ceiling triggers cleanly while check stays in_progress (and is not extended across polls/restarts).
+  const hCeiling = hostEnv.commit("ceiling.txt", "6\n");
+  const admCeiling = { collectionId: `preflight-collect:${hCeiling}:1`, request: hostEnv.makeRequest(hCeiling) };
+  for (const offsetSec of [0, 1500, 3599]) {
+    await assert.rejects(
+      () => waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admCeiling, hostEnv.pins, {
+        now: () => t0 + offsetSec * 1000,
+        readPrHead: () => hCeiling,
+        readChecks: () => [makeRun({ id: 1003, name: "validate", head: hCeiling, status: "in_progress", conclusion: null })],
+        checkGitRemote: () => {},
+      }),
+      RoundWaiting,
+    );
+  }
+  const ceilingRes = await waitCiBeforeCollection(hostEnv.options, hostEnv.entry, admCeiling, hostEnv.pins, {
+    now: () => t0 + 3600_000,
+    readPrHead: () => hCeiling,
+    readChecks: () => [makeRun({ id: 1003, name: "validate", head: hCeiling, status: "in_progress", conclusion: null })],
+    checkGitRemote: () => {},
+  });
+  assert.equal(ceilingRes.action, "host-fallback");
+  assert.match(ceilingRes.reason, /still pending at 3600s ceiling/);
+
+  const hostLog = hostEnv.readLog();
+  assert.match(hostLog, new RegExp(`ci wait end ${hLong} success`));
+  assert.match(hostLog, new RegExp(`ci wait end ${hRed} red-failure`));
+  assert.match(hostLog, new RegExp(`ci wait end ${hAbsentHost} fallback-host-never-appeared`));
+  assert.match(hostLog, new RegExp(`ci wait end ${hNoPr} fallback-host-never-appeared`));
+  assert.match(hostLog, new RegExp(`ci wait end ${hCeiling} fallback-host-deadline`));
+  assert.match(workerEnv.readLog(), new RegExp(`ci wait end ${hAbsentWorker} fallback-worker-never-appeared`));
 });

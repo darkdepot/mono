@@ -1200,10 +1200,11 @@ the orchestrator can use `collector.mjs decide` before the automatic decision
 on a new clean head. Each decision is final. Manual PRs without a collector
 still use `ship-pr.mjs decide`. Ready rechecks the decision at draft exit. When
 the attempt carries a `ciVerification` pin, `ship-pr.mjs ready` (`waitForReadyChecks`)
-holds the draft on any red head check and waits up to 10 minutes for pending or
-missing required checks (the pinned `check` plus `requiredShipChecks`), leaving
-the PR draft on timeout while ignoring missing optional checks and still
-accepting `skipped` and `neutral`.
+holds the draft on any red head check, waits up to 60 minutes while required
+checks (the pinned `check` plus `requiredShipChecks`) are queued or running, and
+stops after 10 minutes with a distinct `never appeared` refusal if a required
+check never appears, leaving the PR draft on timeout while ignoring missing
+optional checks and still accepting `skipped` and `neutral`.
 Ship rechecks it and prior calls under lock before posting, waits up to five
 minutes from the call (after which Greptile becomes advisory for that head and
 late comments go through late-PR-remarks / late-bot-feedback as successors),
@@ -1645,8 +1646,9 @@ A moved PR head refuses the stale request and starts a fresh deadline for the ne
 head; `success` writes host-owned `ci-verified/<head>.json` and enters review
 without host verification (`source: "ci"`); any other terminal conclusion except
 `skipped` and `neutral` (including `cancelled`) refuses as red without spending a
-round; `skipped`, `neutral`, deadline expiry, or 2 minutes of check-runs API
-silence while GitHub Git remains reachable enters fallback (host verification
+round; `skipped`, `neutral`, 10 minutes without the check appearing
+(`never-appeared`), ceiling expiry (`waitSec`, 60 minutes on Mono), or 2 minutes
+of check-runs API silence while GitHub Git remains reachable enters fallback (host verification
 with its usual exclusivity/recovery and a final red-CI recheck before accepting a
 local pass, or worker fallback via `ci-fallback/<head>.json` and refusal until a
 new request carries `workerVerification`; when neither source is available the
@@ -1709,7 +1711,8 @@ process itself and ignoring surviving child processes that cannot publish
 results) or once awake wait time reaches
 `waitRoundTimeoutSec` (`evidenceLimitSec` + pinned `ciVerification.waitSec`,
 with machine sleep excluded via `qa-sleep.mjs`). Draft exit (`ship-pr.mjs ready`)
-waits quietly inside `waitForReadyChecks` (up to 10 minutes) in one plain command
+waits quietly inside `waitForReadyChecks` (up to 60 minutes while checks run,
+10 minutes if required checks never appear) in one plain command
 without polling loops. It admits the worker's round
 request, runs the round and records its result; a request off the launch pins or
 before the code report gets a `refused` result, a replaced request under an

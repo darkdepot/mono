@@ -477,7 +477,7 @@ test("MONO-888: draft-exit wait (waitForReadyChecks) ends with result or refusal
     /stays draft: failed CI on head: validate/
   );
 
-  // Timeout at 10m stops with reason
+  // Checks that never appear stop after 10m with a distinct never-appeared refusal
   let tClock = 0;
   await assert.rejects(
     waitForReadyChecks({
@@ -490,7 +490,7 @@ test("MONO-888: draft-exit wait (waitForReadyChecks) ends with result or refusal
       sleep: async (ms) => { tClock += ms; },
       readSnapshot: async () => ({ snapshot: { head, checks: [] } }),
     }),
-    /stays draft: required CI checks not green after 10m \(missing: validate\)/
+    /stays draft: required CI checks never appeared after 10m \(missing: validate\)/
   );
 });
 
