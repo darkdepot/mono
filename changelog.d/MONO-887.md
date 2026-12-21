@@ -1,0 +1,1 @@
+Mono включил у себя проверку круга через CI той же версии (`orchestration.delivery.ciVerification: {"check": "validate", "waitSec": 900}`) при включённых `hostVerification: true` и `releaseVerification: true`.
