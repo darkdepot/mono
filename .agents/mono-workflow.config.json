@@ -18,9 +18,18 @@
   },
   "orchestration": {
     "maxParallelWorkers": 3,
+    "dispatch": {
+      "verification": {
+        "command": "node",
+        "args": [
+          "scripts/verify.mjs"
+        ]
+      }
+    },
     "delivery": {
       "evidenceLimitSec": 5400,
-      "hostVerification": true
+      "hostVerification": true,
+      "releaseVerification": true
     },
     "preapply": {
       "mandate": "https://linear.app/darkdepot/project/deshyovye-volny-melkaya-zadacha-prohodit-pak-bez-lishnih-krugov-7568245cece3#comment-bffb2598-8fc2-4c90-8ac7-51d61442efdb"
