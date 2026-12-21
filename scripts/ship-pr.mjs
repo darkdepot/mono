@@ -517,7 +517,7 @@ export function carriedFix(item, snapshot, receipt, previous, { byNode = null, f
     if (found) { replyMatch = found; break; }
   }
   const comment = !replyMatch
-    ? (snapshot.botComments ?? []).find(row => remarkId(row.id) === item.id && greptileAuthor(row.user))
+    ? (snapshot.botComments ?? []).find(row => remarkId(row.id) === item.id && (greptileAuthor(row.user) || row.reviewBot))
     : null;
   const at = replyMatch?.at ?? comment?.updatedAt ?? comment?.createdAt;
   if (!at) return false;

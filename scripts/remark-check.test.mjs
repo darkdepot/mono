@@ -817,3 +817,78 @@ console.log('ALL_DENIED');
     }
   });
 });
+
+test('MONO-908 round 1: requireRemarkTreeChange accepts a rebased P1 fix with changed patch and refuses a pure rebase with identical patch', t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-rebase-remark-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = path.join(dir, 'repo'), root = path.join(dir, 'orchestrator'), evidence = path.join(dir, 'evidence');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  fs.mkdirSync(evidence, { recursive: true });
+  recordProductCatalog(dir, { home: process.env.HOME, env: {} });
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  git('init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const a = 1;\n');
+  git('add', 'app.mjs');
+  git(...author, 'commit', '-qm', 'base');
+  const oldBase = git('rev-parse', 'HEAD');
+
+  // Pre-rebase PR commit with P1 bug.
+  git('checkout', '-qb', 'feature');
+  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const a = -1;\n');
+  git('add', 'app.mjs');
+  git(...author, 'commit', '-qm', 'feature bug');
+  const oldPrHead = git('rev-parse', 'HEAD');
+
+  // Main advances independently.
+  git('checkout', '-q', 'main');
+  fs.writeFileSync(path.join(repo, 'other.mjs'), 'export const other = true;\n');
+  git('add', 'other.mjs');
+  git(...author, 'commit', '-qm', 'main advance');
+  const newBase = git('rev-parse', 'HEAD');
+
+  // Pure rebase (no fix): tree differs from oldPrHead only because main moved, patch-id is identical.
+  git('checkout', '-q', '-b', 'feature-pure-rebase', oldPrHead);
+  git(...author, 'rebase', '-q', 'main');
+  const pureRebaseHead = git('rev-parse', 'HEAD');
+
+  // Rebase + real P1 fix: patch-id changed.
+  git('checkout', '-q', '-b', 'feature-fixed-rebase', pureRebaseHead);
+  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const a = 2;\n');
+  git('add', 'app.mjs');
+  git(...author, 'commit', '-qm', 'fix P1 after rebase');
+  const fixedRebaseHead = git('rev-parse', 'HEAD');
+
+  const pinsFile = path.join(root, 'dispatch', 'RB-1-a1', 'pins.json');
+  const snapshotDir = path.join(path.dirname(pinsFile), 'snapshot');
+  fs.mkdirSync(snapshotDir, { recursive: true });
+  fs.writeFileSync(path.join(snapshotDir, 'issue-RB-1.md'), '# RB-1\nFixture.\n');
+  const pins = {
+    product: 'fixture', root, packRoot: fixturePack(), skillsRoot: fixturePack(), evidenceRoot: evidence,
+    worktree: repo, workerWritableRoots: [repo, path.join(root, 'reports')],
+    baseRef: 'main', risk: 'standard', critical: null, branch: 'feature', base: oldBase,
+    verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, 'workers.json'), {
+    'RB-1': { issue: 'RB-1', attempt: 1, stage: 'mono-deliver', worktree: repo, packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 6, pins: binding, pinsVersion: 0 },
+  });
+  const prRemarks = [{ id: 'bot-p1', source: 'bot', file: 'app.mjs', line: 1, title: 'P1 negative value', body: 'a is -1', urgent: true, head: oldPrHead }];
+  const callPreflight = tip => {
+    git('checkout', '-q', tip);
+    const reqFile = path.join(dir, `req-${tip.slice(0, 7)}.json`);
+    atomicJson(reqFile, { ...pins, pins: binding, head: tip, collect: false, collectionId: `preflight-collect:${tip}:1`, workerVerification: { head: tip, exitCode: 0 }, prRemarks });
+    return spawnSync(process.execPath, [path.resolve('scripts/gate.mjs'), 'preflight', '--request', reqFile], { encoding: 'utf8' });
+  };
+  assert.notEqual(git('merge-base', oldPrHead, fixedRebaseHead), oldPrHead, 'oldPrHead must not be an ancestor after rebase');
+  assert.notEqual(git('rev-parse', oldPrHead + '^{tree}'), git('rev-parse', pureRebaseHead + '^{tree}'));
+  const refusedPure = callPreflight(pureRebaseHead);
+  assert.equal(refusedPure.status, 1, refusedPure.stdout + refusedPure.stderr);
+  assert.match(refusedPure.stdout, /a fixed PR remark requires a changed tree/);
+  const acceptedFixed = callPreflight(fixedRebaseHead);
+  assert.equal(acceptedFixed.status, 2, acceptedFixed.stdout + acceptedFixed.stderr);
+  assert.match(acceptedFixed.stdout, /gate preflight: pending:/);
+  assert.ok(newBase);
+});

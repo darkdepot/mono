@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requireGreptileDecision, leaveDraft, u6File, verdictFor, matchesThreadReply } from './ship-pr.mjs';
+import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requireGreptileDecision, leaveDraft, u6File, verdictFor, matchesThreadReply, carriedFix } from './ship-pr.mjs';
 import { prRemarkFindings, remarkDigest } from './code-review.mjs';
 import { greptilePublications } from './greptile-ship.mjs';
 
@@ -521,4 +521,39 @@ test('pinned check and ready bind the protected collector verdict to the current
     '--state-file', path.join(dir, 'manual'), '--remarks', input], { encoding: 'utf8' });
   assert.equal(manual.status, 1);
   assert.match(manual.stdout, /overlapping grants/);
+});
+
+test('MONO-908 round 1: carriedFix accepts reviewed SHA-less P1 comment from non-Greptile review bots (e.g. Devin) and rejects unreviewed/non-bot ones', () => {
+  const origin = '1'.repeat(40);
+  const fixedHead = '2'.repeat(40);
+  const commentAt = '2026-12-21T08:00:00Z';
+  const body = '**P1** Missing null guard in handler.';
+  const commentId = 'IC_devin_p1';
+  const item = { id: commentId, source: 'bot', file: '(pr)', line: 1, title: 'P1 Missing null guard', body, urgent: true, head: fixedHead, headless: true };
+  const input = { id: commentId, source: 'bot', file: '(pr)', line: 1, title: 'P1 Missing null guard', body, urgent: true, head: origin };
+  const [finding] = prRemarkFindings([input]);
+  const makeReceipt = (overrides = {}) => ({
+    head: fixedHead,
+    recordedAt: '2026-12-21T08:05:00Z',
+    prRemarks: [input],
+    review: {
+      outcome: 'clean',
+      spent: true,
+      round: 2,
+      contractDigest: 'c-digest',
+      record: {
+        findings: [{ ...finding, status: 'closed', unchecked: false, firstSeenHead: origin, lastCheckedHead: fixedHead }],
+        rounds: [{ head: fixedHead, number: 2, findingKeys: [finding.key] }],
+      },
+    },
+    ...overrides,
+  });
+  const previous = sha => sha === origin ? { head: origin, recordedAt: '2026-12-21T07:55:00Z', review: { contractDigest: 'c-digest' } } : null;
+  const devinSnap = { head: fixedHead, threads: [], botComments: [{ id: commentId, user: { login: 'devin-ai-integration[bot]', type: 'Bot' }, reviewBot: true, body, createdAt: commentAt, updatedAt: commentAt }] };
+  assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous), true, 'reviewed Devin SHA-less P1 fix must be accepted');
+  const nonBotSnap = { head: fixedHead, threads: [], botComments: [{ id: commentId, user: { login: 'random[bot]', type: 'Bot' }, reviewBot: false, body, createdAt: commentAt, updatedAt: commentAt }] };
+  assert.equal(carriedFix(item, nonBotSnap, makeReceipt(), previous), false, 'non-review bot must be rejected');
+  const uncheckedReceipt = makeReceipt();
+  uncheckedReceipt.review.record.findings[0].unchecked = true;
+  assert.equal(carriedFix(item, devinSnap, uncheckedReceipt, previous), false, 'unchecked fix must be rejected');
 });

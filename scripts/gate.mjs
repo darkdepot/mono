@@ -1284,6 +1284,14 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
   requireThat(head === request.head, "head differs from collection/verification request");
   // The worker supplies item.head. A substituted ancestor must not turn a
   // new remark on an already accepted tree into a verified code fix.
+  const patchId = (from, to) => {
+    const env = safeGitEnv(); rejectSubmodules(repo, env); rejectExecutableFilters(repo, env);
+    const diff = execFileSync("git", [...safeGitArgs, "diff", "--binary", "--no-ext-diff", "--no-textconv", from, to],
+      { cwd: repo, env, maxBuffer: 64 * 1024 * 1024 });
+    if (!diff.length) return null;
+    return execFileSync("git", [...safeGitArgs, "patch-id", "--stable"],
+      { cwd: repo, env, input: diff, encoding: "utf8" }).trim().split(/\s+/)[0] || null;
+  };
   const requireRemarkTreeChange = () => {
     const cleanReceipts = request.pins
       ? receiptHistory(evidenceRoot, request.pins.file).filter(r => r.producer === REVIEW_PRODUCER && ACCEPTED.includes(r.review?.outcome))
@@ -1299,8 +1307,20 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       let changed = false;
       if (item.head !== head) {
         try {
-          changed = git(repo, "merge-base", item.head, head) === item.head &&
-            git(repo, "rev-parse", item.head + "^{tree}") !== git(repo, "rev-parse", head + "^{tree}");
+          const itemTree = git(repo, "rev-parse", item.head + "^{tree}");
+          const headTree = git(repo, "rev-parse", head + "^{tree}");
+          if (itemTree !== headTree) {
+            if (git(repo, "merge-base", item.head, head) === item.head) {
+              changed = true;
+            } else {
+              // After a rebase onto updated base, item.head is no longer an ancestor
+              // of head; accept only when the PR's own patch actually changed.
+              const oldBase = git(repo, "merge-base", item.head, base);
+              const oldPatch = oldBase && oldBase !== item.head ? patchId(oldBase, item.head) : null;
+              const newPatch = patchId(base, head);
+              changed = Boolean(oldPatch && newPatch !== oldPatch);
+            }
+          }
         } catch { changed = false; }
       }
       requireThat(changed, "a fixed PR remark requires a changed tree after its original commit");
