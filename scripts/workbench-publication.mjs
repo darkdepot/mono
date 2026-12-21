@@ -569,7 +569,7 @@ function verifyLegacyPub0(root, home) {
   };
 }
 
-export function readPublication(root, { home = os.homedir(), mode = null, allowLegacyPub0 = true } = {}) {
+export function readPublication(root, { home = os.homedir(), mode = null, allowLegacyPub0 = true, expectedReadyBytes = undefined } = {}) {
   const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
   const file = publicationPath(realRoot);
   const raw = readRegularFile(file);
@@ -599,7 +599,9 @@ export function readPublication(root, { home = os.homedir(), mode = null, allowL
     }
   }
   if (pub.ready) {
-    const readyRaw = readRegularFile(path.join(realRoot, 'workbench/ready.json'));
+    const readyRaw = expectedReadyBytes !== undefined
+      ? expectedReadyBytes
+      : readRegularFile(path.join(realRoot, 'workbench/ready.json'));
     if (readyRaw === null || sha(readyRaw) !== pub.readySha256) {
       throw new Error('указатель ready.json не совпадает с записью публикации');
     }

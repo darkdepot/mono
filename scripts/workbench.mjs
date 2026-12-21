@@ -375,7 +375,7 @@ function sessionContext(requested, probe = false, budget, { allowInitialLinear =
 
   // Determine adoption before reading timeline so post-compaction role deltas are accepted for adopted sessions.
   const readyRaw = stat(readyFile) ? bytes(readyFile) : null;
-  need(readyRaw !== null, effectiveProbe ? 'нет указателя пробы' : NOT_INSTALLED);
+  need(readyRaw !== null, effectiveProbe ? 'нет обычного файла, подготовленного до старта сессии' : NOT_INSTALLED);
   const readyPreview = JSON.parse(readyRaw);
   const profile = sessionProfile(readyPreview, realHome, configDir);
   const adopted = Boolean(activePublication && !activePublication.legacyPub0 &&

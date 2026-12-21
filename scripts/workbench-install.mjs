@@ -694,15 +694,30 @@ export function publishWorkbench(location, journal, persist, places, expected, p
   for (const ctx of bundles) sameAgents(ctx);
   const nextBytes = text(ready);
   const pubFile = publicationPath(location.root);
-  const previousPublicationRaw = readRegularFile(pubFile);
-  const previousPublication = ready && expected.tree.has('scripts/workbench-publication.mjs')
-    ? readPublication(location.root, { home: location.home, mode: 'work', allowLegacyPub0: true })
-    : null;
+  const currentReadyRaw = contents(location.file);
+  const alreadySwitched = nextBytes !== null && currentReadyRaw === nextBytes;
   if (!Object.hasOwn(journal, 'previousPublicationRaw')) {
-    journal.previousPublicationRaw = previousPublicationRaw;
+    journal.previousPublicationRaw = readRegularFile(pubFile);
     persist();
   }
+  const previousPublication = ready && expected.tree.has('scripts/workbench-publication.mjs')
+    ? (journal.previousPublicationRaw !== null
+      ? (() => {
+        const parsed = JSON.parse(journal.previousPublicationRaw);
+        const expectedPrev = alreadySwitched ? journal.previous : undefined;
+        // If resuming after switchReady, verify against the saved pre-switch ready.json bytes.
+        if (parsed.ready && expectedPrev !== undefined && (expectedPrev === null || sha(expectedPrev) !== parsed.readySha256)) {
+          throw new Error('указатель ready.json не совпадает с записью публикации');
+        }
+        return alreadySwitched ? parsed : readPublication(location.root, { home: location.home, mode: 'work', allowLegacyPub0: true, expectedReadyBytes: expectedPrev });
+      })()
+      : (alreadySwitched ? null : readPublication(location.root, { home: location.home, mode: 'work', allowLegacyPub0: true })))
+    : null;
   switchReady(location, journal.previous, nextBytes);
+  if (!ready && stat(pubFile)) {
+    fs.unlinkSync(pubFile);
+    syncDir(path.dirname(pubFile));
+  }
   if (ready && expected.tree.has('scripts/workbench-publication.mjs')) {
     const pub = preparePublication({
       root: location.root,

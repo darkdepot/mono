@@ -1356,9 +1356,9 @@ async function installMultiPlace(input, overrides = {}) {
         }
         if (progress.phase === 'rollback') {
           if (wb) withInstallerSettings(options, installLock, () => {
-            cleanupNewU3Settings();
             restoreWorkbench(wb, progress.workbench);
             reconcile(true);
+            cleanupNewU3Settings();
           });
           else reconcile(true);
           await installedWatchers(true);
