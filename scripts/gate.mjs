@@ -1681,6 +1681,7 @@ export function advanceBotWait(previous, snapshot, policy, now) {
   const state = previous ? { ...previous } : { startedAt: null, outcome: null };
   const names = expectedBotChecks(policy, snapshot);
   if (!names.length) return { ...state, outcome: 'нет' };
+  if (state.outcome === 'нет') state.outcome = null;
   if (state.outcome) return state;
   const required = requiredShipChecks(snapshot, policy);
   const candidates = [snapshot, ...(snapshot.ciHistory ?? [])].filter(candidate => candidate === snapshot ||

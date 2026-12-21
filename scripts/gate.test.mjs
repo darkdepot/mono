@@ -3855,12 +3855,19 @@ test('MONO-633: Ship excludes all Greptile app checks from bot wait and evaluate
   const sameName = { ...s, checks: [ci, greenGreptile, pendingNonGreptile], mergeStateStatus: 'CLEAN' };
   assert.equal(advanceBotWait(null, sameName, { shipBotMode: 'on-demand', botChecks: ['Greptile Security Review'] }, now).outcome, null);
   assert.throws(() => evaluateShip(sameName, judgment(), { shipBotMode: 'on-demand', botChecks: ['Greptile Security Review'] }), /pending/);
+  // Poll 1 saved outcome 'нет' when only Greptile was visible; poll 2 adds a same-named IN_PROGRESS check from another app -> must wait again.
+  const poll1State = advanceBotWait(null, s, { shipBotMode: 'on-demand', botChecks: ['Greptile Security Review'] }, now);
+  assert.equal(poll1State.outcome, 'нет');
+  const poll2State = advanceBotWait(poll1State, sameName, { shipBotMode: 'on-demand', botChecks: ['Greptile Security Review'] }, now + 1_000);
+  assert.equal(poll2State.outcome, null);
+  assert.equal(poll2State.startedAt, Date.parse(ci.completedAt));
 
   // 5. In automatic `own` mode, an explicitly configured Greptile Security Review still waits if not green.
   assert.equal(advanceBotWait(null, s, { shipBotMode: 'own', botChecks: ['Greptile Security Review'] }, now).outcome, null);
   assert.throws(() => evaluateShip(s, judgment(), { shipBotMode: 'own', botChecks: ['Greptile Security Review'] }), /pending/);
 
-  // 6. End-to-end shipGate: on-demand skip + green required CI + red Greptile Security Review passes immediately with Бот: нет.
+  // 6. End-to-end shipGate: on-demand skip + green required CI + red Greptile Security Review passes immediately with Бот: нет,
+  //    and if a same-named IN_PROGRESS check from another bot appears on the next poll before merge, shipGate waits instead of reusing saved 'нет'.
   const f = await greptileShipFixture(t);
   const pinsFile = f.preflight.pins.file;
   const pins = JSON.parse(fs.readFileSync(pinsFile, 'utf8'));
@@ -3878,6 +3885,12 @@ test('MONO-633: Ship excludes all Greptile app checks from bot wait and evaluate
   f.current.requiredChecks = ['ci'];
   f.current.mergeStateStatus = 'UNSTABLE';
   await f.decide('skip', 'Только тексты');
+  // Poll 1 (non-watch, quiet period pending) persists bot.outcome='нет'; poll 2 adds another bot's IN_PROGRESS check with the same name -> must stay pending.
+  await assert.rejects(f.shipGate({ ...f.req, watch: false, config: { orchestration: { delivery: { quietSec: 60, pollSec: 0.005, evidenceLimitSec: 60 } } } }, { journal: () => null }), /quiet period pending/);
+  f.current.checks = [ci, greptileSecurity, { ...pendingNonGreptile, checkSuite: { app: { slug: 'other-bot' } } }];
+  await assert.rejects(f.shipGate({ ...f.req, watch: false }, { journal: () => null }), /pending/);
+  // Once only Greptile Security Review remains (no competing check), watch passes immediately with Бот: нет.
+  f.current.checks = [ci, greptileSecurity];
   const outcome = await f.shipGate({ ...f.req, watch: true }, { journal: () => null });
   assert.match(outcome, /Бот: нет/);
   assert.match(outcome, /Простой Greptile: не звали/);
