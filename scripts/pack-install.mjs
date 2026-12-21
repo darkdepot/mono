@@ -1406,6 +1406,10 @@ export async function installAntigravity(input, overrides = {}) {
       if (!path.isAbsolute(options[field] ?? '')) throw new Error(`absolute --${field} required`);
       options[field] = path.resolve(options[field]);
     }
+    if (options.productsRoot !== undefined && !path.isAbsolute(options.productsRoot))
+      throw new Error('absolute --products-root required');
+    const products = path.resolve(options.productsRoot ?? path.dirname(options.root));
+    if (path.dirname(options.root) !== products) throw new Error('--root must be a product under --products-root');
     expected = target(options.tag);
     const excluded = (options.removePlaces ?? []).some(dir => resolvedLocation(path.resolve(dir)) === resolvedLocation(placeDir));
     if (excluded) {
@@ -1463,6 +1467,15 @@ export async function installAntigravity(input, overrides = {}) {
           reason: error.message,
         });
       }
+      if (options.checkAdmission) {
+        return base({
+          code: 0,
+          outcome: 'admitted',
+          expected: expected.version,
+          actual: ownership.current?.version ?? null,
+          folders: ownership.current ? [pluginDir] : [],
+        });
+      }
       if (ownership.kind === 'owned' && ownership.current.tag === expected.tag && ownership.current.sha === expected.sha && ownership.enabled) {
         try {
           freshAgy(bin, place, pluginDir, expected, options.env, options.home, ownership.current.digest);
@@ -1475,13 +1488,13 @@ export async function installAntigravity(input, overrides = {}) {
             reason: error.message,
           });
         }
+        recordProductCatalog(products, { home: options.home, env: options.env });
         persistState({
           status: 'completed',
           place: placeDir,
           installed: { tag: expected.tag, version: expected.version, sha: expected.sha, digest: ownership.current.digest },
           completedAt: new Date().toISOString(),
         });
-        recordProductCatalog(path.resolve(options.productsRoot ?? path.dirname(options.root)), { home: options.home, env: options.env });
         try {
           await registerAntigravityPackRoot({ root: options.root, home: options.home, expected, pluginDir });
         } catch (error) {
@@ -1508,7 +1521,7 @@ export async function installAntigravity(input, overrides = {}) {
           reason: 'live Antigravity session may use the installed plugin',
         });
       }
-      recordProductCatalog(path.resolve(options.productsRoot ?? path.dirname(options.root)), { home: options.home, env: options.env });
+      recordProductCatalog(products, { home: options.home, env: options.env });
       const previous = ownership.previous;
       let wrote = ownership.kind === 'interrupted' || ownership.kind === 'resuming-fresh';
       let written = ownership.kind === 'resuming-fresh' ? ownership.written : null;

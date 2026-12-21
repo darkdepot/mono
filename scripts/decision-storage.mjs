@@ -169,72 +169,8 @@ export function readProductCatalogs(grants = [], { home = os.homedir(), platform
   return { version: 1, catalogs };
 }
 
-export function recordProductCatalog(productsRoot, { home = os.homedir(), env = process.env, extra = [], platform = process.platform } = {}) {
-  if (typeof productsRoot !== 'string' || !path.isAbsolute(productsRoot) || productsRoot.includes('\0'))
-    throw new Error('absolute products root required');
-  if (typeof home !== 'string' || !path.isAbsolute(home) || home.includes('\0'))
-    throw new Error('absolute home directory required');
-  const file = productCatalogsFile(home);
-  protectedLocation(file, 'product catalogs', [], { platform });
-  const homeCatalog = path.join(path.resolve(home), '.mono-agent-workflow', 'orchestrator');
-  const candidates = [
-    ...(env?.MONO_WORKFLOW_STATE_ROOT ? [path.join(path.resolve(env.MONO_WORKFLOW_STATE_ROOT), 'orchestrator')] : []),
-    homeCatalog,
-    path.resolve(productsRoot),
-    ...extra.map(dir => {
-      if (typeof dir !== 'string' || !path.isAbsolute(dir) || dir.includes('\0'))
-        throw new Error('absolute product catalog required');
-      return path.resolve(dir);
-    }),
-  ].map(dir => protectedLocation(dir, 'product catalog', [], { platform }));
-  const lock = file + '.lock';
-  protectedLocation(lock, 'product catalogs lock', [], { platform });
-  return withLockSync(lock, () => {
-    const existing = fs.lstatSync(file, { throwIfNoEntry: false })
-      ? readProductCatalogs([], { home, platform }).catalogs
-      : [];
-    const catalogs = [...existing];
-    for (const dir of candidates) {
-      if (!catalogs.some(prior => samePhysicalPath(prior, dir, platform))) catalogs.push(dir);
-    }
-    const next = { version: 1, catalogs };
-    atomicJson(file, next);
-    const reread = readProductCatalogs([], { home, platform });
-    if (canonical(reread) !== canonical(next)) throw new Error('product catalogs read-back differs');
-    return reread;
-  });
-}
-
-// Called on the host. Reads every product catalog registered by pack-install,
-// including both active workers.json and saved/retired dispatch/*/pins.json.
-export function workerGrants(root, { productsRoot, deliveryRoot, proposed = [], transport, home = os.homedir(), env = process.env, platform = process.platform } = {}) {
-  const grantOpts = { home, env, platform };
-  const proposedImplicit = proposed.length ? implicitWorkerGrants(transport, grantOpts) : [];
-  validateVerificationGrants([...proposed, ...proposedImplicit], { platform });
-  const catalogFile = productCatalogsFile(home);
-  const { catalogs } = readProductCatalogs([], { home, platform });
-  const inCatalogs = dir => catalogs.some(catalog => samePhysicalPath(dir, catalog, platform));
-  const roots = new Set();
-
-  if (productsRoot !== undefined) {
-    if (typeof productsRoot !== 'string' || !path.isAbsolute(productsRoot) ||
-        (root !== undefined && (!path.isAbsolute(root) || !samePhysicalPath(path.dirname(path.resolve(root)), productsRoot, platform))))
-      throw new Error('--root must be a product under absolute --products-root');
-    const realProducts = protectedLocation(productsRoot, '--products-root', [], { platform });
-    if (!inCatalogs(realProducts))
-      throw new Error('--products-root is not in product catalog list: ' + productsRoot);
-    if (!fs.statSync(realProducts).isDirectory()) throw new Error('--products-root requires a directory');
-  }
-
-  for (const [label, dir] of [['--root', root], ['--delivery-root', deliveryRoot]]) {
-    if (dir === undefined) continue;
-    if (typeof dir !== 'string' || !path.isAbsolute(dir)) throw new Error('absolute product root required');
-    const realDir = protectedLocation(dir, 'product root', [], { platform });
-    if (!inCatalogs(path.dirname(realDir)))
-      throw new Error(`${label} is not in product catalog list: ${dir}`);
-    roots.add(realDir);
-  }
-
+function collectCatalogGrants(catalogs, extraRoots, { home = os.homedir(), env = process.env, platform = process.platform } = {}) {
+  const roots = new Set(extraRoots);
   for (const parent of catalogs) {
     let entries;
     try { entries = fs.readdirSync(parent, { withFileTypes: true }); }
@@ -249,6 +185,7 @@ export function workerGrants(root, { productsRoot, deliveryRoot, proposed = [], 
   }
 
   const grants = [], registries = [], dispatchDirs = [], pinsFiles = [], evidence = new Set(), attemptRecords = [];
+  const grantOpts = { home, env, platform };
 
   for (const dir of roots) {
     const product = path.basename(dir);
@@ -311,6 +248,88 @@ export function workerGrants(root, { productsRoot, deliveryRoot, proposed = [], 
       }
     }
   }
+  return { grants, registries, dispatchDirs, pinsFiles, evidence, attemptRecords };
+}
+
+export function recordProductCatalog(productsRoot, { home = os.homedir(), env = process.env, extra = [], platform = process.platform } = {}) {
+  if (typeof productsRoot !== 'string' || !path.isAbsolute(productsRoot) || productsRoot.includes('\0'))
+    throw new Error('absolute products root required');
+  if (typeof home !== 'string' || !path.isAbsolute(home) || home.includes('\0'))
+    throw new Error('absolute home directory required');
+  const file = productCatalogsFile(home);
+  protectedLocation(file, 'product catalogs', [], { platform });
+  const homeCatalog = path.join(path.resolve(home), '.mono-agent-workflow', 'orchestrator');
+  const candidates = [
+    ...(env?.MONO_WORKFLOW_STATE_ROOT ? [path.join(path.resolve(env.MONO_WORKFLOW_STATE_ROOT), 'orchestrator')] : []),
+    homeCatalog,
+    path.resolve(productsRoot),
+    ...extra.map(dir => {
+      if (typeof dir !== 'string' || !path.isAbsolute(dir) || dir.includes('\0'))
+        throw new Error('absolute product catalog required');
+      return path.resolve(dir);
+    }),
+  ].map(dir => protectedLocation(dir, 'product catalog', [], { platform }));
+  const lock = file + '.lock';
+  protectedLocation(lock, 'product catalogs lock', [], { platform });
+  return withLockSync(lock, () => {
+    const existing = fs.lstatSync(file, { throwIfNoEntry: false })
+      ? readProductCatalogs([], { home, platform }).catalogs
+      : [];
+    const catalogs = [...existing];
+    for (const dir of candidates) {
+      if (!catalogs.some(prior => samePhysicalPath(prior, dir, platform))) catalogs.push(dir);
+    }
+    const collected = collectCatalogGrants(catalogs, [], { home, env, platform });
+    const grants = [...new Set(collected.grants)];
+    validateEvidenceGrants(file, grants, 'product catalogs', { platform });
+    validateEvidenceGrants(lock, grants, 'product catalogs lock', { platform });
+    for (const catalog of catalogs) {
+      if (grants.some(grant => isSameOrAncestorPath(grant, catalog, platform)))
+        throw new Error('product catalog overlaps worker write grant: ' + catalog);
+    }
+    for (const registry of collected.registries) validateEvidenceGrants(registry, grants, 'worker registry', { platform });
+    for (const dispatch of collected.dispatchDirs) validateEvidenceGrants(dispatch, grants, 'dispatch directory', { platform });
+    for (const pinsFile of collected.pinsFiles) validateEvidenceGrants(pinsFile, grants, 'saved pins', { platform });
+    const next = { version: 1, catalogs };
+    atomicJson(file, next);
+    const reread = readProductCatalogs(grants, { home, platform });
+    if (canonical(reread) !== canonical(next)) throw new Error('product catalogs read-back differs');
+    return reread;
+  });
+}
+
+// Called on the host. Reads every product catalog registered by pack-install,
+// including both active workers.json and saved/retired dispatch/*/pins.json.
+export function workerGrants(root, { productsRoot, deliveryRoot, proposed = [], transport, home = os.homedir(), env = process.env, platform = process.platform } = {}) {
+  const grantOpts = { home, env, platform };
+  const proposedImplicit = proposed.length ? implicitWorkerGrants(transport, grantOpts) : [];
+  validateVerificationGrants([...proposed, ...proposedImplicit], { platform });
+  const catalogFile = productCatalogsFile(home);
+  const { catalogs } = readProductCatalogs([], { home, platform });
+  const inCatalogs = dir => catalogs.some(catalog => samePhysicalPath(dir, catalog, platform));
+  const extraRoots = [];
+
+  if (productsRoot !== undefined) {
+    if (typeof productsRoot !== 'string' || !path.isAbsolute(productsRoot) ||
+        (root !== undefined && (!path.isAbsolute(root) || !samePhysicalPath(path.dirname(path.resolve(root)), productsRoot, platform))))
+      throw new Error('--root must be a product under absolute --products-root');
+    const realProducts = protectedLocation(productsRoot, '--products-root', [], { platform });
+    if (!inCatalogs(realProducts))
+      throw new Error('--products-root is not in product catalog list: ' + productsRoot);
+    if (!fs.statSync(realProducts).isDirectory()) throw new Error('--products-root requires a directory');
+  }
+
+  for (const [label, dir] of [['--root', root], ['--delivery-root', deliveryRoot]]) {
+    if (dir === undefined) continue;
+    if (typeof dir !== 'string' || !path.isAbsolute(dir)) throw new Error('absolute product root required');
+    const realDir = protectedLocation(dir, 'product root', [], { platform });
+    if (!inCatalogs(path.dirname(realDir)))
+      throw new Error(`${label} is not in product catalog list: ${dir}`);
+    extraRoots.push(realDir);
+  }
+
+  const { grants, registries, dispatchDirs, pinsFiles, evidence, attemptRecords } =
+    collectCatalogGrants(catalogs, extraRoots, grantOpts);
 
   for (const attempt of attemptRecords) {
     try {

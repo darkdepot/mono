@@ -31,7 +31,7 @@ import {
   workerGrants,
 } from './decision-storage.mjs';
 import { verifyPackTree } from './verify-pack-state.mjs';
-import { installPack } from './pack-install.mjs';
+import { installAntigravity, installPack } from './pack-install.mjs';
 import { fixtureGitEnv } from './fixtures/workbench.mjs';
 
 function makeScratch(t, prefix = 'mono-ds-') {
@@ -437,6 +437,70 @@ process.exit(12);`;
     path.join(home, '.mono-agent-workflow', 'orchestrator'),
     products,
   ]);
+
+  // Round-1 regression #2: saved attempt granting write to ~/.mono-agent-workflow refuses install before writing product-catalogs.json.
+  const homePoison = path.join(tmp, 'home-poison');
+  const productsPoison = path.join(tmp, 'products-poison');
+  const rootPoison = path.join(productsPoison, 'mono');
+  fs.mkdirSync(homePoison, { recursive: true });
+  fs.mkdirSync(rootPoison, { recursive: true });
+  atomicJson(path.join(rootPoison, 'control.json'), { state: 'idle' });
+  atomicJson(path.join(rootPoison, 'workers.json'), {});
+  atomicJson(path.join(rootPoison, 'dispatch', 'POISON-1-a1', 'pins.json'), {
+    worktree: path.join(tmp, 'wt-poison'),
+    workerWritableRoots: [path.join(homePoison, '.mono-agent-workflow')],
+  });
+  const poisonRes = await installPack({
+    ...baseOptions,
+    home: homePoison,
+    env: { ...env, HOME: homePoison, CODEX_HOME: path.join(homePoison, '.codex'), MONO_WORKFLOW_STATE_ROOT: '' },
+    productsRoot: productsPoison,
+    root: rootPoison,
+    tag: 'v1.0.0',
+  }, host);
+  assert.equal(poisonRes.outcome, 'stopped');
+  assert.match(poisonRes.reason, /product catalogs must be outside/);
+  assert.equal(fs.existsSync(productCatalogsFile(homePoison)), false);
+
+  // Round-1 regressions #3 and #4: installAntigravity rejects foreign --products-root and skips catalog write on --check-admission.
+  const agyHome = path.join(tmp, 'agy-home');
+  const agyProducts = path.join(tmp, 'agy-products');
+  const agyForeign = path.join(tmp, 'agy-foreign');
+  const agyRoot = path.join(agyProducts, 'mono');
+  for (const d of [agyHome, agyRoot, agyForeign]) fs.mkdirSync(d, { recursive: true });
+  const agyBin = path.join(bin, 'agy');
+  fs.writeFileSync(agyBin, `#!${process.execPath}
+const fs=require('fs'),path=require('path'),args=process.argv.slice(2);
+const home=process.env.HOME,pluginDir=path.join(home,'.gemini/config/plugins/mono');
+if(args[0]==='login'&&args[1]==='--status'){console.log('signed in');process.exit(0)}
+if(args[0]==='plugin'&&args[1]==='list'){
+  const list=fs.existsSync(pluginDir)?[{name:'mono',version:fs.readFileSync(path.join(pluginDir,'VERSION'),'utf8').trim(),enabled:true,path:pluginDir}]:[];
+  console.log(JSON.stringify(list));process.exit(0);
+}
+if(args[0]==='plugin'&&args[1]==='install'){
+  fs.rmSync(pluginDir,{recursive:true,force:true});fs.mkdirSync(path.dirname(pluginDir),{recursive:true});
+  fs.cpSync(args[2],pluginDir,{recursive:true,verbatimSymlinks:true});process.exit(0);
+}
+if(args[0]==='-p'){console.log(JSON.stringify({status:'SUCCESS',structured_output:{skill:'ship',path:path.join(pluginDir,'skills/ship/SKILL.md')}}));process.exit(0)}
+process.exit(15);`);
+  fs.chmodSync(agyBin, 0o755);
+  const agyEnvOpts = { ...env, HOME: agyHome, MONO_WORKFLOW_STATE_ROOT: '' };
+
+  const foreignRes = await installAntigravity({ root: agyRoot, repo, tag: 'v1.0.0', home: agyHome, env: agyEnvOpts, productsRoot: agyForeign }, host);
+  assert.equal(foreignRes.outcome, 'stopped');
+  assert.match(foreignRes.reason, /--root must be a product under --products-root/);
+  assert.equal(fs.existsSync(productCatalogsFile(agyHome)), false);
+
+  const admitRes = await installAntigravity({ root: agyRoot, repo, tag: 'v1.0.0', home: agyHome, env: agyEnvOpts, checkAdmission: true }, host);
+  assert.equal(admitRes.outcome, 'admitted', admitRes.reason);
+  assert.equal(fs.existsSync(productCatalogsFile(agyHome)), false);
+
+  const agyInstall = await installAntigravity({ root: agyRoot, repo, tag: 'v1.0.0', home: agyHome, env: agyEnvOpts, productsRoot: agyProducts }, host);
+  assert.equal(agyInstall.outcome, 'installed', agyInstall.reason);
+  assert.deepEqual(readProductCatalogs([], { home: agyHome }).catalogs, [
+    path.join(agyHome, '.mono-agent-workflow', 'orchestrator'),
+    agyProducts,
+  ]);
 });
 
 test('verify-pack-state verify-tree validates release contents for plain/claude/codex/agy/git and refuses tampering', t => {
@@ -511,4 +575,18 @@ test('verify-pack-state verify-tree validates release contents for plain/claude/
 
   // Invalid kind refused.
   assert.throws(() => verifyPackTree({ packRoot: pack, repo, tag: 'v1.2.3', kind: 'bogus', env }), /invalid --kind/);
+
+  // Round-1 regression #1: --repo pointing to an empty subdirectory of the git repo must be refused (never verify an empty pack).
+  const emptySub = path.join(repo, 'empty-sub');
+  const emptyPack = path.join(tmp, 'empty-pack');
+  fs.mkdirSync(emptySub);
+  fs.mkdirSync(emptyPack);
+  assert.throws(
+    () => verifyPackTree({ packRoot: emptyPack, repo: emptySub, tag: 'v1.2.3', env }),
+    /must be the repository root/,
+  );
+  assert.throws(
+    () => verifyPackTree({ packRoot: pack, repo: path.join(repo, 'scripts'), tag: 'v1.2.3', env }),
+    /must be the repository root/,
+  );
 });

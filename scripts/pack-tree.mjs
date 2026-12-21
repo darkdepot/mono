@@ -23,11 +23,14 @@ export function readReleaseTree(repo, tag, env = process.env) {
     { env: gitEnv, encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
   );
   const git = (...args) => gitRaw(...args).trim();
+  const isBare = git('rev-parse', '--is-bare-repository');
+  const prefix = gitRaw('rev-parse', '--show-prefix').replace(/\r?\n$/, '');
+  if (isBare !== 'true' && prefix !== '') throw new Error(`release repository must be the repository root: ${repo}`);
   const sha = git('rev-parse', '--verify', `refs/tags/${tag}^{commit}`);
   const version = git('show', `${sha}:VERSION`);
   if (tag !== `v${version}`) throw new Error(`tag and VERSION differ: ${tag}`);
   const tree = new Map();
-  for (const row of gitRaw('ls-tree', '-rz', sha).split('\0').filter(Boolean)) {
+  for (const row of gitRaw('ls-tree', '-rz', '--full-tree', sha).split('\0').filter(Boolean)) {
     const separator = row.indexOf('\t'), header = row.slice(0, separator), file = row.slice(separator + 1);
     const [mode, type, hash] = header.split(' ');
     if (type !== 'blob') throw new Error(`unsupported release object: ${file}`);
@@ -35,6 +38,7 @@ export function readReleaseTree(repo, tag, env = process.env) {
     for (let parent = path.posix.dirname(file); parent !== '.'; parent = path.posix.dirname(parent))
       tree.set(parent, { mode: '040000' });
   }
+  if (!tree.has('VERSION')) throw new Error(`release tree missing VERSION: ${tag}`);
   return { tag, sha, version, tree, algorithm: git('rev-parse', '--show-object-format') };
 }
 
