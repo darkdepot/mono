@@ -2,6 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { hostRunsInProgress } from '../review-rounds.mjs';
+import {
+  entityTypeOf,
+  extractCommentsPayload,
+  extractEntities,
+  normalizeIssueEntity,
+  stripLinearPrefix,
+  unwrapSingleEntity,
+} from '../linear-tools.mjs';
 import { atomicJson, digest, readJson, workerDeathCause, withLockSync } from '../runtime.mjs';
 
 export const RETRY_MINUTES = [1, 5, 15];
@@ -23,30 +31,66 @@ function toolData(content) {
   return parse(typeof content === 'string' ? content : Array.isArray(content) ? content.find(block => block?.type === 'text')?.text : content);
 }
 
+const TRACKED_WORKER_TOOLS = new Set([
+  'save_issue', 'save_comment', 'get_issue', 'list_comments',
+  'UpdateIssue', 'PostComment', 'EditComment', 'RetrieveEntities',
+]);
+
 // Transport results are progress only after a matching read-back. Store
 // fingerprints of observed writes, never tool arguments, tokens or bodies.
 export function confirmedLinearWrites(log, issue) {
   const writes = new Map(), confirmed = new Set(), claudeCalls = new Map();
-  function observe(tool, result) {
-    const key = tool.toLowerCase().split(/[._]/).slice(-2).join('_');
-    if (!result) return;
-    if (key === 'save_comment' && result.id && typeof result.body === 'string') {
-      writes.set(result.id, { body: result.body });
-    } else if (key === 'save_issue' && (result.identifier ?? result.id) === issue && result.status) {
-      writes.set(issue, { id: result.id, status: result.status, updatedAt: result.updatedAt ?? null });
-    } else if (key === 'list_comments') {
-      for (const item of result.comments ?? (Array.isArray(result) ? result : [])) {
-        if (typeof item.body === 'string' && writes.get(item.id)?.body === item.body)
-          confirmed.add(digest([item.id, item.body]));
-      }
-    } else if (key === 'get_issue' && (result.identifier ?? result.id) === issue) {
-      const write = writes.get(issue);
-      if (write?.id && result.id && write.status === result.status &&
-          (write.id === result.id || write.id === issue || result.id === issue) &&
-          (!result.updatedAt || result.updatedAt === write.updatedAt))
-        confirmed.add(digest([issue, write.status, write.updatedAt]));
+  function observeComments(list) {
+    for (const item of list ?? []) {
+      if (item && typeof item.body === 'string' && writes.get(item.id)?.body === item.body)
+        confirmed.add(digest([item.id, item.body]));
     }
   }
+  function observeIssueRead(entity) {
+    const iss = normalizeIssueEntity(entity);
+    if (!iss || (iss.key ?? iss.uuid) !== issue) return;
+    const write = writes.get(issue);
+    const id = iss.uuid ?? iss.key;
+    const status = iss.statusName ?? iss.status;
+    if (write?.id && id && write.status === status &&
+        (write.id === id || write.id === issue || id === issue) &&
+        (!iss.updatedAt || !write.updatedAt || iss.updatedAt === write.updatedAt))
+      confirmed.add(digest([issue, write.status, write.updatedAt]));
+  }
+  function observe(tool, result) {
+    const bare = stripLinearPrefix(tool);
+    if (!result) return;
+    if (bare === 'save_comment' || bare === 'PostComment' || bare === 'EditComment') {
+      const ent = bare === 'save_comment' ? result : (unwrapSingleEntity(result, 'Comment') ?? result);
+      if (ent?.id && typeof ent.body === 'string') writes.set(ent.id, { body: ent.body });
+    } else if (bare === 'save_issue' || bare === 'UpdateIssue') {
+      const ent = bare === 'save_issue' ? result : (unwrapSingleEntity(result, 'Issue') ?? result);
+      const iss = normalizeIssueEntity(ent);
+      const status = iss?.statusName ?? iss?.status;
+      if (iss && (iss.key ?? iss.uuid) === issue && status) {
+        writes.set(issue, { id: iss.uuid ?? iss.key, status, updatedAt: iss.updatedAt ?? null });
+      }
+    } else if (bare === 'list_comments') {
+      const extracted = extractCommentsPayload(result);
+      observeComments(extracted?.comments ?? (Array.isArray(result) ? result : []));
+    } else if (bare === 'get_issue') {
+      observeIssueRead(result);
+    } else if (bare === 'RetrieveEntities') {
+      for (const entity of extractEntities(result)) {
+        const type = entityTypeOf(entity);
+        if (type === 'Issue' || (!type && (entity.identifier === issue || entity.id === issue))) {
+          observeIssueRead(entity);
+          if (Object.hasOwn(entity, 'comments')) {
+            const extracted = extractCommentsPayload(entity.comments);
+            if (extracted) observeComments(extracted.comments);
+          }
+        } else if (type === 'Comment') {
+          observeComments([entity]);
+        }
+      }
+    }
+  }
+  const isTrackedTool = name => TRACKED_WORKER_TOOLS.has(stripLinearPrefix(name));
   for (const line of log.split('\n')) {
     const event = parse(line), item = event?.item;
     if (event?.type === 'item.completed' && item?.type === 'mcp_tool_call' && item.status === 'completed' &&
@@ -54,7 +98,7 @@ export function confirmedLinearWrites(log, issue) {
       observe(item.tool, item.result?.structured_content ?? toolData(item.result?.content));
     } else if (event?.type === 'assistant') {
       for (const call of event.message?.content ?? []) {
-        if (call.type === 'tool_use' && /^mcp__[^ ]*linear[^ ]*__(?:save_(?:issue|comment)|get_issue|list_comments)$/i.test(call.name))
+        if (call.type === 'tool_use' && /^mcp__[^ ]*linear[^ ]*__/i.test(call.name) && isTrackedTool(call.name))
           claudeCalls.set(call.id, call);
       }
     } else if (event?.type === 'user') {
@@ -74,10 +118,10 @@ export function confirmedLinearWrites(log, issue) {
           const server = params?.ServerName ?? params?.server_name;
           const target = params?.ToolName ?? params?.tool_name;
           if (typeof server === 'string' && server.toLowerCase() === 'linear' &&
-              typeof target === 'string' && /^(?:save_(?:issue|comment)|get_issue|list_comments)$/i.test(target)) {
+              typeof target === 'string' && TRACKED_WORKER_TOOLS.has(target)) {
             tool = target;
           }
-        } else if (/^(?:mcp__[^ ]*linear[^ ]*__|linear[._])(?:save_(?:issue|comment)|get_issue|list_comments)$/i.test(name)) {
+        } else if (/^(?:mcp__[^ ]*linear[^ ]*__|linear[._])/i.test(name) && isTrackedTool(name)) {
           tool = name;
         }
         if (tool) {

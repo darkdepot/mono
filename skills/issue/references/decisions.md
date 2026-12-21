@@ -29,7 +29,7 @@ Owner principal: <ID владельца>
 Слова должны отвечать на показанный итог и вопрос о согласии/старте, а не на
 уточнение. Владелец — стабильный ID пользователя Linear: заданный
 `issueOnlyLane.ownerPrincipal`, иначе пользователь сессии, где владелец отвечает
-(`id` ответа `get_user` с `me`). Строку `Owner principal:` даёт только команда,
+(`id` ответа `get_user` с `me` или `GetCurrentUser`). Строку `Owner principal:` даёт только команда,
 вне блока маркера:
 
 ```bash
@@ -64,11 +64,11 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --owner-principal --session
 наследника укажи заголовок и файл самой находки.
 Пройди те же шаги записи и обратного чтения.
 Для `--verify-owner` добавь `--risk <класс задачи> --root <корень оркестратора>`.
-Для источника из отчёта тестировщика также передай `--source-comments <файл свежего list_comments исходной задачи>`.
+Для источника из отчёта тестировщика также передай `--source-comments <файл свежего чтения комментариев исходной задачи: list_comments или RetrieveEntities>`.
 Сверь более поздний стоп или отзыв владельца.
 
 Автора проверяет любая сессия, включая `mono:check issue` и `mono:implement`,
-сохранив комментарий одобрения из `list_comments` целиком (`body`, `author.id`):
+сохранив комментарий одобрения из `list_comments` / `RetrieveEntities` целиком (`body`, `author.id`):
 
 ```bash
 node '<pack-root>/scripts/resolve-issue-context.mjs' --verify-owner <approval-comment.json> --config <project-config>
@@ -114,7 +114,7 @@ PASS этого решения не проверяет. Подтверждённ
    `Owner principal:` из `--owner-principal`.
 3. `issue-start:linear-readback` — после записи комментария заново получи из
    Linear задачу с полным живым телом и комментарии с авторами и временем записи,
-   включая только что записанное одобрение. Выполни `get_issue` для этой задачи
+   включая только что записанное одобрение. Выполни `get_issue` (или `RetrieveEntities` с `description`) для этой задачи
    и сохрани полный JSON-объект ответа с полем description в
    `<start-issue-response.json>`; файл заполняется только результатом этого
    свежего чтения, не вручную. Если инструмент оборачивает JSON в content,
@@ -156,7 +156,7 @@ PASS этого решения не проверяет. Подтверждённ
 После запрещающей записи и снятия метки по правилам ответа ниже:
 
 1. `issue-edit:body-write` — запиши изменённое тело в Linear.
-2. `issue-edit:linear-readback` — после записи заново выполни `get_issue` для
+2. `issue-edit:linear-readback` — после записи заново выполни `get_issue` (или `RetrieveEntities` с `description`) для
    этой задачи и сохрани полный JSON-объект ответа с description в
    `<edit-issue-response.json>`, тем же способом, что выше. Локальная заготовка,
    старый JSON и ответ операции записи не заменяют новое чтение.

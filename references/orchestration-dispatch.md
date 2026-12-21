@@ -118,7 +118,7 @@ legacy-before-cutoff. `checkIdea` approved runs before attempt registration;
 refusal names code/project and consumes no attempt. Issue-only keeps its existing
 `issue-only.json` envelope (marker,label,fingerprint,config,ownerApproval,seam),
 passes seam to checkIdea and needs no Project files. Right before dispatch, read the
-Issue's comments again (`list_comments`, authors and times) into a file and pass it
+Issue's comments again (`list_comments` or `RetrieveEntities` selecting `comments`, authors and times) into a file and pass it
 as `--owner-comments`. Text in fences and quotes does not count. The saved approval
 (`ownerApproval.id`) must still be there; every decision comment (a line starting
 `Решение владельца:` or the older «Владелец: ответил «…»», `Owner principal:` or
@@ -714,7 +714,7 @@ separate from the policy target:
   seconds. A foreign server, a disconnected match or a broken Linear tool set
   refuses a new launch before registration and names the server or tool.
   For Linear the worker can read its Issue, comments and statuses and call
-  `save_comment` and `save_issue`. A resume retains its agreed Linear path.
+  `save_comment`/`save_issue` (or `PostComment`/`EditComment`/`UpdateIssue` in the new Linear MCP tool set). A resume retains its agreed Linear path.
   Record requested effort separately from observed model and subscription login.
   Generate managed-settings/<KEY>-a<N>.json inside orchestrator control from the
   same canonical grants check used at launch/resume. File-tool Edit permissions

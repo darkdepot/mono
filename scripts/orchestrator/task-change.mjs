@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { atomicJson, canonical, isMain, readJson, reclaimLock, validateEvidenceGrants, withLock } from "../runtime.mjs";
+import { extractCommentsPayload } from "../linear-tools.mjs";
 import { evaluateProcessReturn } from "../workbench-operation.mjs";
 import { foreignHeadSources, hostRunsInProgress, inFlight, readLedger } from "../review-rounds.mjs";
 import { allowedFlags, commandFlags, effectivePins, registryEntry, requireControlDirectory } from "./command-state.mjs";
@@ -39,18 +40,22 @@ function decision(request, change, snapshot) {
   const link = commentLink(decisionUrl, issue);
   requireThat(commentLink(change.url, issue).workspace === link.workspace && decisionUrl !== change.url,
     "decision must be a separate comment on the same Linear Issue");
-  const read = JSON.parse(bytes(commentsFile)), comments = Array.isArray(read) ? read : read?.comments;
+  const read = JSON.parse(bytes(commentsFile));
+  const extracted = extractCommentsPayload(read);
+  const comments = extracted?.complete ? extracted.comments : null;
   requireThat(Array.isArray(comments), "commentsFile must hold a fresh list_comments read of the Issue");
+  const readIssueId = read?.issueId ?? extracted?.entityId ?? null;
+  const readIssueKey = read?.issueKey ?? extracted?.entityKey ?? null;
   const matches = comments.filter(comment => comment?.url === decisionUrl || comment?.id === link.id);
   const comment = matches[0];
-  // Linear list_comments is scoped by issueId and may return an id without a URL.
+  // Linear list_comments / RetrieveEntities is scoped by issueId and may return an id without a URL.
   // The supplied decision URL locates the comment, but only the export can
   // establish that the comment was read from this Issue.
   requireThat(matches.length === 1 && comment.id === link.id && (comment.url == null || comment.url === decisionUrl) &&
     typeof comment.body === "string" && (comment.issueKey == null || comment.issueKey === issue) &&
-    (read.issueKey == null || read.issueKey === issue), "decision comment missing or ambiguous in the fresh Issue comments");
-  const issueIds = [read.issueId, comment.issueId].filter(value => value != null);
-  const issueScope = read.issueKey === issue || comment.issueKey === issue || comment.url === decisionUrl;
+    (readIssueKey == null || readIssueKey === issue), "decision comment missing or ambiguous in the fresh Issue comments");
+  const issueIds = [readIssueId, comment.issueId].filter(value => value != null);
+  const issueScope = readIssueKey === issue || comment.issueKey === issue || comment.url === decisionUrl;
   requireThat(issueScope || issueIds.length, "decision comment missing or ambiguous in the fresh Issue comments: Issue binding required");
   const mismatch = "decision comment missing or ambiguous in the fresh Issue comments: Issue ID differs";
   if (bytes(path.join(snapshot, "issue-only.json"), true) !== null) {

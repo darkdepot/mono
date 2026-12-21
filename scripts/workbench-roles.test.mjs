@@ -59,10 +59,10 @@ const design = {
   'design-figma': mcp('claude_ai_Figma', 'whoami create_new_file create_session get_libraries search_design_system use_figma get_metadata get_design_context get_screenshot get_figma_skill'),
 };
 const local = ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'Bash', 'ToolSearch'];
-const stage = [...local, 'Agent', 'Task', ...linear('get_project list_projects get_document list_documents list_comments save_comment save_document')];
-const issues = linear('get_issue list_issues list_issue_statuses get_issue_status list_issue_labels create_issue_label save_issue');
+const stage = [...local, 'Agent', 'Task', ...linear('get_project list_projects get_document list_documents list_comments save_comment save_document RetrieveEntities ListProjects SearchEntities ListDocuments DescribeEntityTypes CreateDocument UpdateDocument PostComment EditComment')];
+const issues = linear('get_issue list_issues list_issue_statuses get_issue_status list_issue_labels create_issue_label save_issue RetrieveEntities ListIssues SearchEntities ListIssueLabels CreateIssueLabel CreateIssue UpdateIssue');
 const scouts = {
-  linear: ['ToolSearch', ...linear('get_issue list_issues list_comments get_project list_projects get_document list_documents list_issue_statuses get_issue_status get_initiative list_initiatives get_status_updates')],
+  linear: ['ToolSearch', ...linear('get_issue list_issues list_comments get_project list_projects get_document list_documents list_issue_statuses get_issue_status get_initiative list_initiatives get_status_updates RetrieveEntities ListIssues SearchEntities ListProjects ListDocuments ListInitiativesInView ListProjectUpdates DescribeEntityTypes')],
   code: ['Read', 'Glob', 'Grep'],
   web: ['ToolSearch', 'WebSearch', 'WebFetch', ...mcp('claude_ai_Exa', 'web_search_exa web_fetch_exa')],
 };
@@ -117,19 +117,25 @@ for (const [profile, connectors] of profileCases) test(profile + ' pins model, e
     assert.equal(checkWorkbenchRole(bundle, item.name, Buffer.from(item.bytes)), item);
   };
   for (const id of stages) {
-    const allowed = id === 'idea' ? linear('get_team get_initiative list_initiatives list_issues get_issue') : issues;
-    const project = ['idea', 'research', 'discovery', 'handoff'].includes(id) ? linear('save_project') : [];
-    if (id === 'research') project.push(...linear('get_status_updates'));
+    const allowed = id === 'idea'
+      ? linear('get_team get_initiative list_initiatives list_issues get_issue RetrieveEntities ListTeams ListInitiativesInView SearchEntities ListIssues')
+      : issues;
+    const project = id === 'idea'
+      ? linear('save_project CreateProject UpdateProject')
+      : ['research', 'discovery', 'handoff'].includes(id)
+        ? linear('save_project UpdateProject')
+        : [];
+    if (id === 'research') project.push(...linear('get_status_updates ListProjectUpdates RetrieveEntities'));
     const web = ['idea', 'research'].includes(id) ? scouts.web.filter(name => name !== 'ToolSearch').map(rename) : [];
     const connector = (design[id] ?? []).map(rename);
-    check(id, design[id] ? 'stage-design' : 'stage-' + id, [...stage, ...allowed, ...project, ...web, ...connector]);
+    check(id, design[id] ? 'stage-design' : 'stage-' + id, [...new Set([...stage, ...allowed, ...project, ...web, ...connector])]);
     for (const kind of kinds) {
-      const team = kind === 'linear' && id === 'idea' ? linear('get_team') : [];
-      check(id + '-' + kind + '-scout', 'scout', [...scouts[kind].map(rename), ...team]);
+      const team = kind === 'linear' && id === 'idea' ? linear('get_team RetrieveEntities ListTeams') : [];
+      check(id + '-' + kind + '-scout', 'scout', [...new Set([...scouts[kind].map(rename), ...team])]);
     }
   }
   check('discovery-builder', 'stage-discovery', ['Read']);
-  check('qa', 'qa', [...local, ...linear('get_issue list_comments save_comment prepare_attachment_upload create_attachment_from_upload')]);
+  check('qa', 'qa', [...local, ...linear('get_issue list_comments save_comment prepare_attachment_upload create_attachment_from_upload PostComment RetrieveEntities PrepareFileUpload CreateAttachmentFromUpload DescribeEntityTypes')]);
   assert.deepEqual(bundle.roles['design-figma'].optionalTools, ['mcp__claude_ai_Figma__get_figma_skill']);
   assert.deepEqual(bundle.roles.handoff.optionalTools, []);
 });
@@ -237,8 +243,8 @@ test('both private probes keep the routes and scoped names without commands, wri
       assert.deepEqual(tools, item.tools);
       assert.ok(tools.length > 0 && tools.every(name => current.tools.includes(name)));
       const reads = id === 'handoff-check'
-        ? ['ToolSearch', 'Read', 'Write', 'Agent', 'Task', ...linear('get_project')]
-        : ['ToolSearch', ...scouts.code, 'Agent', 'Task', ...linear('get_project')];
+        ? ['ToolSearch', 'Read', 'Write', 'Agent', 'Task', ...linear('get_project RetrieveEntities')]
+        : ['ToolSearch', ...scouts.code, 'Agent', 'Task', ...linear('get_project RetrieveEntities')];
       assert.ok(tools.every(name => reads.includes(name)), id);
       if (stages.includes(id) || id.endsWith('linear-scout')) assert.ok(tools.includes('mcp__linear__get_project'));
       if (id === 'qa') {

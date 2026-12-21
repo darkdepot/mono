@@ -1,0 +1,1391 @@
+// Single source of truth for Linear's old (snake_case) and new (PascalCase) MCP
+// tool sets, plus normalizers for transcript calls and payloads.
+// Zero internal repo imports so this module can be copied alongside out-of-pack
+// boundary hooks under <monoRoot>/hooks/.
+
+export const LINEAR_PREFIX = 'mcp__linear__';
+const LOWER_UUID_RE = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
+const ANY_UUID_RE = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+const MCP_TOOL_RE = /^mcp__([\w-]+)__([A-Za-z_][A-Za-z0-9_]*)$/u;
+
+export const isUuid = value => typeof value === 'string' && LOWER_UUID_RE.test(value);
+export const isAnyUuid = value => typeof value === 'string' && ANY_UUID_RE.test(value);
+const isObj = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const has = (obj, key) => isObj(obj) && Object.hasOwn(obj, key);
+const nonempty = value => typeof value === 'string' && value.trim().length > 0;
+
+export function splitMcpTool(name) {
+  if (typeof name !== 'string') return null;
+  const match = MCP_TOOL_RE.exec(name);
+  return match ? { server: match[1], tool: match[2] } : null;
+}
+
+export function stripLinearPrefix(name) {
+  if (typeof name !== 'string') return '';
+  const mcp = splitMcpTool(name);
+  if (mcp) return mcp.tool;
+  const dotted = /^linear[._]([A-Za-z_][A-Za-z0-9_]*)$/u.exec(name);
+  if (dotted) return dotted[1];
+  return name;
+}
+
+export function isLinearServerName(server) {
+  return typeof server === 'string' && /linear/i.test(server);
+}
+
+// Logical Linear operations mapped to both MCP tool generations.
+export const LINEAR_OPS = Object.freeze({
+  // Reads
+  read_project: Object.freeze({ kind: 'read', entityType: 'Project', old: Object.freeze(['get_project']), new: Object.freeze(['RetrieveEntities']) }),
+  list_projects: Object.freeze({ kind: 'read', entityType: 'Project', old: Object.freeze(['list_projects']), new: Object.freeze(['ListProjects', 'SearchEntities']) }),
+  read_issue: Object.freeze({ kind: 'read', entityType: 'Issue', old: Object.freeze(['get_issue']), new: Object.freeze(['RetrieveEntities']) }),
+  list_issues: Object.freeze({ kind: 'read', entityType: 'Issue', old: Object.freeze(['list_issues']), new: Object.freeze(['ListIssues', 'SearchEntities']) }),
+  read_document: Object.freeze({ kind: 'read', entityType: 'Document', old: Object.freeze(['get_document']), new: Object.freeze(['RetrieveEntities']) }),
+  list_documents: Object.freeze({ kind: 'read', entityType: 'Document', old: Object.freeze(['list_documents']), new: Object.freeze(['ListDocuments', 'SearchEntities']) }),
+  read_team: Object.freeze({ kind: 'read', entityType: 'Team', old: Object.freeze(['get_team']), new: Object.freeze(['RetrieveEntities', 'ListTeams']) }),
+  list_teams: Object.freeze({ kind: 'read', entityType: 'Team', old: Object.freeze(['list_teams']), new: Object.freeze(['ListTeams', 'SearchEntities']) }),
+  list_comments: Object.freeze({ kind: 'read', entityType: 'Comment', old: Object.freeze(['list_comments']), new: Object.freeze(['RetrieveEntities']) }),
+  read_issue_status: Object.freeze({ kind: 'read', entityType: 'WorkflowState', old: Object.freeze(['get_issue_status']), new: Object.freeze(['RetrieveEntities']) }),
+  list_issue_statuses: Object.freeze({ kind: 'read', entityType: 'WorkflowState', old: Object.freeze(['list_issue_statuses']), new: Object.freeze(['RetrieveEntities']) }),
+  list_issue_labels: Object.freeze({ kind: 'read', entityType: 'IssueLabel', old: Object.freeze(['list_issue_labels']), new: Object.freeze(['ListIssueLabels', 'SearchEntities']) }),
+  read_initiative: Object.freeze({ kind: 'read', entityType: 'Initiative', old: Object.freeze(['get_initiative']), new: Object.freeze(['RetrieveEntities']) }),
+  list_initiatives: Object.freeze({ kind: 'read', entityType: 'Initiative', old: Object.freeze(['list_initiatives']), new: Object.freeze(['ListInitiativesInView', 'SearchEntities']) }),
+  list_status_updates: Object.freeze({ kind: 'read', entityType: 'ProjectUpdate', old: Object.freeze(['get_status_updates']), new: Object.freeze(['ListProjectUpdates', 'RetrieveEntities']) }),
+  read_user: Object.freeze({ kind: 'read', entityType: 'User', old: Object.freeze(['get_user']), new: Object.freeze(['GetCurrentUser', 'RetrieveEntities']) }),
+  list_users: Object.freeze({ kind: 'read', entityType: 'User', old: Object.freeze(['list_users']), new: Object.freeze(['ListUsers', 'SearchEntities']) }),
+  extract_images: Object.freeze({ kind: 'read', entityType: null, old: Object.freeze(['extract_images']), new: Object.freeze(['ExtractImages']) }),
+  describe_entity_types: Object.freeze({ kind: 'read', entityType: null, old: Object.freeze([]), new: Object.freeze(['DescribeEntityTypes']) }),
+
+  // Writes
+  post_comment: Object.freeze({ kind: 'write', entityType: 'Comment', old: Object.freeze(['save_comment']), new: Object.freeze(['PostComment']) }),
+  edit_comment: Object.freeze({ kind: 'write', entityType: 'Comment', old: Object.freeze(['save_comment']), new: Object.freeze(['EditComment']) }),
+  write_comment: Object.freeze({ kind: 'write', entityType: 'Comment', old: Object.freeze(['save_comment']), new: Object.freeze(['PostComment', 'EditComment']) }),
+  create_issue: Object.freeze({ kind: 'write', entityType: 'Issue', old: Object.freeze(['save_issue']), new: Object.freeze(['CreateIssue']) }),
+  update_issue: Object.freeze({ kind: 'write', entityType: 'Issue', old: Object.freeze(['save_issue']), new: Object.freeze(['UpdateIssue']) }),
+  write_issue: Object.freeze({ kind: 'write', entityType: 'Issue', old: Object.freeze(['save_issue']), new: Object.freeze(['CreateIssue', 'UpdateIssue']) }),
+  create_project: Object.freeze({ kind: 'write', entityType: 'Project', old: Object.freeze(['save_project']), new: Object.freeze(['CreateProject']) }),
+  update_project: Object.freeze({ kind: 'write', entityType: 'Project', old: Object.freeze(['save_project']), new: Object.freeze(['UpdateProject']) }),
+  write_project: Object.freeze({ kind: 'write', entityType: 'Project', old: Object.freeze(['save_project']), new: Object.freeze(['CreateProject', 'UpdateProject']) }),
+  create_document: Object.freeze({ kind: 'write', entityType: 'Document', old: Object.freeze(['save_document']), new: Object.freeze(['CreateDocument']) }),
+  update_document: Object.freeze({ kind: 'write', entityType: 'Document', old: Object.freeze(['save_document']), new: Object.freeze(['UpdateDocument']) }),
+  write_document: Object.freeze({ kind: 'write', entityType: 'Document', old: Object.freeze(['save_document']), new: Object.freeze(['CreateDocument', 'UpdateDocument']) }),
+  create_issue_label: Object.freeze({ kind: 'write', entityType: 'IssueLabel', old: Object.freeze(['create_issue_label']), new: Object.freeze(['CreateIssueLabel']) }),
+  prepare_attachment_upload: Object.freeze({ kind: 'write', entityType: 'Attachment', old: Object.freeze(['prepare_attachment_upload']), new: Object.freeze(['PrepareFileUpload']) }),
+  create_attachment_from_upload: Object.freeze({ kind: 'write', entityType: 'Attachment', old: Object.freeze(['create_attachment_from_upload']), new: Object.freeze(['CreateAttachmentFromUpload']) }),
+  write_status_update: Object.freeze({ kind: 'write', entityType: 'ProjectUpdate', old: Object.freeze(['save_status_update']), new: Object.freeze(['CreateProjectUpdate', 'UpdateProjectUpdate']) }),
+  write_milestone: Object.freeze({ kind: 'write', entityType: 'ProjectMilestone', old: Object.freeze(['save_milestone']), new: Object.freeze(['CreateProjectMilestone', 'UpdateProjectMilestone']) }),
+  write_initiative: Object.freeze({ kind: 'write', entityType: 'Initiative', old: Object.freeze(['save_initiative']), new: Object.freeze(['CreateInitiative', 'UpdateInitiative']) }),
+});
+
+// Complete inventories of read-only and mutating Linear MCP tools across both
+// tool sets. Anything outside LINEAR_READ_TOOL_SET fails closed as non-read.
+export const OLD_LINEAR_READ_TOOLS = Object.freeze([
+  'extract_images',
+  'get_agent_skill',
+  'get_attachment',
+  'get_diff',
+  'get_diff_threads',
+  'get_document',
+  'get_initiative',
+  'get_issue',
+  'get_issue_status',
+  'get_milestone',
+  'get_notifications',
+  'get_project',
+  'get_release',
+  'get_release_note',
+  'get_status_updates',
+  'get_team',
+  'get_template',
+  'get_triage_responsibility',
+  'get_user',
+  'get_workspace',
+  'list_agent_skills',
+  'list_comments',
+  'list_custom_views',
+  'list_cycles',
+  'list_diffs',
+  'list_documents',
+  'list_home_resources',
+  'list_initiative_labels',
+  'list_initiatives',
+  'list_issue_labels',
+  'list_issue_statuses',
+  'list_issues',
+  'list_milestones',
+  'list_project_labels',
+  'list_projects',
+  'list_release_notes',
+  'list_release_pipelines',
+  'list_releases',
+  'list_teams',
+  'list_templates',
+  'list_users',
+  'search_documentation',
+  'whoami',
+]);
+
+export const NEW_LINEAR_READ_TOOLS = Object.freeze([
+  'AggregateInitiatives',
+  'AggregateProjects',
+  'CheckTriageResponsibility',
+  'DescribeEntityTypes',
+  'ExtractImages',
+  'GenerateReleaseNoteContent',
+  'GetCurrentUser',
+  'GetProjectUpdateDraft',
+  'GetPullRequestCheckLogs',
+  'GetPullRequestDiff',
+  'GetPullRequestFile',
+  'GetRiskAssessment',
+  'ListAutomationRepositories',
+  'ListAutomations',
+  'ListCycles',
+  'ListDocumentTemplates',
+  'ListDocuments',
+  'ListEligibleTeamsForSkillSharing',
+  'ListInboxNotifications',
+  'ListInitiativeLabels',
+  'ListInitiativeUpdates',
+  'ListInitiativeViews',
+  'ListInitiativesInView',
+  'ListIssueLabels',
+  'ListIssueTemplates',
+  'ListIssueViews',
+  'ListIssues',
+  'ListProjectLabels',
+  'ListProjectTemplates',
+  'ListProjectUpdates',
+  'ListProjectViews',
+  'ListProjects',
+  'ListPullRequests',
+  'ListReleaseNotes',
+  'ListReleasePipelines',
+  'ListReleases',
+  'ListReviewCriteria',
+  'ListTeamMembers',
+  'ListTeamResources',
+  'ListTeams',
+  'ListUserSkills',
+  'ListUsers',
+  'ListWorkspaceResources',
+  'QueryInitiativeActivity',
+  'QueryIssueActivity',
+  'QueryProjectActivity',
+  'ReadFile',
+  'ReadSkillGuide',
+  'RetrieveEntities',
+  'SearchDocumentation',
+  'SearchEntities',
+  'SuggestDocumentProperties',
+  'SuggestIconProperties',
+  'SuggestInitiativeProperties',
+  'SuggestIssueProperties',
+  'SuggestProjectProperties',
+  'SuggestReleaseProperties',
+  'ViewImage',
+]);
+
+export const OLD_LINEAR_WRITE_TOOLS = Object.freeze([
+  'create_attachment',
+  'create_attachment_from_upload',
+  'create_initiative_label',
+  'create_issue_label',
+  'delete_attachment',
+  'delete_comment',
+  'delete_diff_comment',
+  'delete_home_resource',
+  'delete_status_update',
+  'mark_notification',
+  'merge_diff',
+  'prepare_attachment_upload',
+  'prepare_file_upload',
+  'resolve_diff_thread',
+  'restore_initiative_label',
+  'restore_issue_label',
+  'restore_project_label',
+  'retire_initiative_label',
+  'retire_issue_label',
+  'retire_project_label',
+  'save_comment',
+  'save_diff_comment',
+  'save_document',
+  'save_home_pin',
+  'save_home_section',
+  'save_initiative',
+  'save_initiative_label',
+  'save_issue',
+  'save_issue_label',
+  'save_milestone',
+  'save_project',
+  'save_project_label',
+  'save_release',
+  'save_release_note',
+  'save_status_update',
+  'share_document',
+  'share_issue',
+  'submit_diff_review',
+  'unshare_document',
+  'unshare_issue',
+  'update_diff',
+  'update_issue_status',
+]);
+
+export const NEW_LINEAR_WRITE_TOOLS = Object.freeze([
+  'AddTeamMember',
+  'BulkAddTeamMember',
+  'BulkUpdateIssue',
+  'CreateAttachmentFromUpload',
+  'CreateAutomation',
+  'CreateDocument',
+  'CreateDocumentTemplate',
+  'CreateFile',
+  'CreateInitiative',
+  'CreateInitiativeLabel',
+  'CreateInitiativeUpdate',
+  'CreateInitiativeView',
+  'CreateIssue',
+  'CreateIssueLabel',
+  'CreateIssueTemplate',
+  'CreateIssueView',
+  'CreateProject',
+  'CreateProjectLabel',
+  'CreateProjectMilestone',
+  'CreateProjectSlackChannel',
+  'CreateProjectTemplate',
+  'CreateProjectUpdate',
+  'CreateProjectView',
+  'CreateRelease',
+  'CreateReleaseNote',
+  'CreateTeam',
+  'CreateTeamResource',
+  'CreateUserSkill',
+  'CreateWorkspaceResource',
+  'DeleteAttachment',
+  'DeleteAutomation',
+  'DeleteComment',
+  'DeleteDocument',
+  'DeleteDocumentTemplate',
+  'DeleteInitiative',
+  'DeleteInitiativeLabel',
+  'DeleteInitiativeUpdate',
+  'DeleteInitiativeUpdateDraft',
+  'DeleteInitiativeView',
+  'DeleteIssue',
+  'DeleteIssueLabel',
+  'DeleteIssueView',
+  'DeleteProject',
+  'DeleteProjectLabel',
+  'DeleteProjectMilestone',
+  'DeleteProjectUpdate',
+  'DeleteProjectUpdateDraft',
+  'DeleteProjectView',
+  'DeletePullRequestComment',
+  'DeleteReviewCriterion',
+  'DeleteTeamResource',
+  'DeleteUserSkill',
+  'DeleteWorkspaceResource',
+  'EditAutomation',
+  'EditComment',
+  'EditPullRequestComment',
+  'EnablePullRequestAutoMerge',
+  'MergeInitiativeLabels',
+  'MergeIssueLabels',
+  'MergeProjectLabels',
+  'MergePullRequest',
+  'PinDocument',
+  'PostComment',
+  'PrepareFileUpload',
+  'RemoveTeamMember',
+  'RerunPullRequestReview',
+  'ResolveComment',
+  'RestoreDocument',
+  'RestoreInitiative',
+  'RestoreInitiativeLabel',
+  'RestoreIssue',
+  'RestoreIssueLabel',
+  'RestoreProject',
+  'RestoreProjectLabel',
+  'RetireInitiativeLabel',
+  'RetireIssueLabel',
+  'RetireProjectLabel',
+  'RetryPullRequestCheck',
+  'RunAutomation',
+  'SaveReviewCriterion',
+  'SetReminder',
+  'ShareDocument',
+  'SubmitPullRequestReview',
+  'UpdateAutomation',
+  'UpdateCycle',
+  'UpdateDocument',
+  'UpdateDocumentTemplate',
+  'UpdateInboxNotification',
+  'UpdateInitiative',
+  'UpdateInitiativeLabel',
+  'UpdateInitiativeUpdate',
+  'UpdateInitiativeView',
+  'UpdateIssue',
+  'UpdateIssueLabel',
+  'UpdateIssueTemplate',
+  'UpdateIssueView',
+  'UpdateProject',
+  'UpdateProjectLabel',
+  'UpdateProjectMilestone',
+  'UpdateProjectTemplate',
+  'UpdateProjectUpdate',
+  'UpdateProjectView',
+  'UpdatePullRequest',
+  'UpdatePullRequestReviewFinding',
+  'UpdateRelease',
+  'UpdateReleaseNote',
+  'UpdateRiskAssessment',
+  'UpdateTeam',
+  'UpdateTeamMemberRole',
+  'UpdateTeamResource',
+  'UpdateUserSkill',
+  'UpdateWorkspaceResource',
+  'UpsertInitiativeUpdateDraft',
+  'UpsertProjectUpdateDraft',
+]);
+
+export const ALL_LINEAR_READ_TOOLS = Object.freeze([...OLD_LINEAR_READ_TOOLS, ...NEW_LINEAR_READ_TOOLS]);
+export const ALL_LINEAR_WRITE_TOOLS = Object.freeze([...OLD_LINEAR_WRITE_TOOLS, ...NEW_LINEAR_WRITE_TOOLS]);
+export const ALL_LINEAR_TOOLS = Object.freeze([...ALL_LINEAR_READ_TOOLS, ...ALL_LINEAR_WRITE_TOOLS].sort());
+
+const OLD_READ_SET = new Set(OLD_LINEAR_READ_TOOLS);
+const NEW_READ_SET = new Set(NEW_LINEAR_READ_TOOLS);
+const OLD_WRITE_SET = new Set(OLD_LINEAR_WRITE_TOOLS);
+const NEW_WRITE_SET = new Set(NEW_LINEAR_WRITE_TOOLS);
+const READ_SET = new Set(ALL_LINEAR_READ_TOOLS);
+const WRITE_SET = new Set(ALL_LINEAR_WRITE_TOOLS);
+
+// Auxiliary read-only schema-discovery tools present only in the new set.
+// Allowed in role/worker lists, never blocking when absent from a catalog.
+export const AUXILIARY_LINEAR_TOOLS = Object.freeze(new Set(['DescribeEntityTypes']));
+
+export function linearToolSet(name) {
+  const bare = stripLinearPrefix(name);
+  if (OLD_READ_SET.has(bare) || OLD_WRITE_SET.has(bare)) return 'old';
+  if (NEW_READ_SET.has(bare) || NEW_WRITE_SET.has(bare)) return 'new';
+  return 'unknown';
+}
+
+export function isLinearReadTool(name) {
+  return READ_SET.has(stripLinearPrefix(name));
+}
+
+export function isLinearWriteTool(name) {
+  return WRITE_SET.has(stripLinearPrefix(name));
+}
+
+export function isOldLinearTool(name) {
+  const bare = stripLinearPrefix(name);
+  return OLD_READ_SET.has(bare) || OLD_WRITE_SET.has(bare);
+}
+
+export function isNewLinearTool(name) {
+  const bare = stripLinearPrefix(name);
+  return NEW_READ_SET.has(bare) || NEW_WRITE_SET.has(bare);
+}
+
+export function toolsForOps(ops, { set = 'both', prefix = '' } = {}) {
+  const out = [];
+  const seen = new Set();
+  const push = name => {
+    const full = prefix + name;
+    if (!seen.has(full)) {
+      seen.add(full);
+      out.push(full);
+    }
+  };
+  if (set === 'old' || set === 'both') {
+    for (const op of ops) {
+      const def = LINEAR_OPS[op];
+      if (!def) throw new Error(`unknown Linear op: ${op}`);
+      for (const name of def.old) push(name);
+    }
+  }
+  if (set === 'new' || set === 'both') {
+    for (const op of ops) {
+      const def = LINEAR_OPS[op];
+      if (!def) throw new Error(`unknown Linear op: ${op}`);
+      for (const name of def.new) push(name);
+    }
+  }
+  return Object.freeze(out);
+}
+
+// Role & transport logical operation sets (single source of truth).
+export const WORKBENCH_PROBE_OPS = Object.freeze(['read_project']);
+export const WORKBENCH_PROJECT_READ_OPS = Object.freeze([
+  'read_project', 'list_projects', 'read_document', 'list_documents', 'list_comments', 'describe_entity_types',
+]);
+export const WORKBENCH_RECORD_OPS = Object.freeze([
+  'create_document', 'update_document', 'post_comment', 'edit_comment',
+]);
+export const WORKBENCH_TASK_OPS = Object.freeze([
+  'read_issue', 'list_issues', 'list_issue_statuses', 'read_issue_status',
+  'list_issue_labels', 'create_issue_label', 'create_issue', 'update_issue',
+]);
+export const WORKBENCH_STAGE_EXTRA_OPS = Object.freeze({
+  idea: Object.freeze(['read_team', 'read_initiative', 'list_initiatives', 'read_issue', 'list_issues', 'create_project', 'update_project']),
+  research: Object.freeze([...WORKBENCH_TASK_OPS, 'list_status_updates', 'update_project']),
+  discovery: Object.freeze([...WORKBENCH_TASK_OPS, 'update_project']),
+  design: WORKBENCH_TASK_OPS,
+  'tech-evaluation': WORKBENCH_TASK_OPS,
+  handoff: Object.freeze([...WORKBENCH_TASK_OPS, 'update_project']),
+});
+export const SCOUT_LINEAR_READ_OPS = Object.freeze([
+  'read_issue', 'list_issues', 'list_comments', 'read_project', 'list_projects',
+  'read_document', 'list_documents', 'list_issue_statuses', 'read_issue_status',
+  'read_initiative', 'list_initiatives', 'list_status_updates', 'describe_entity_types',
+]);
+export const QA_LINEAR_OPS = Object.freeze([
+  'post_comment', 'list_comments', 'read_issue', 'prepare_attachment_upload', 'create_attachment_from_upload', 'describe_entity_types',
+]);
+export const WORKER_LINEAR_OPS = Object.freeze([
+  'read_issue', 'list_comments', 'read_issue_status', 'list_issue_statuses',
+  'post_comment', 'edit_comment', 'update_issue', 'describe_entity_types',
+]);
+export const WORKER_WRITE_OPS = Object.freeze(['post_comment', 'edit_comment', 'update_issue']);
+export const CODEX_REQUIRED_WORKER_OPS = Object.freeze(['read_issue', 'list_comments', 'post_comment', 'update_issue']);
+
+export const WORKBENCH_LINEAR_WRITE_TOOLS = Object.freeze(
+  ALL_LINEAR_WRITE_TOOLS.map(name => LINEAR_PREFIX + name)
+);
+export const QA_LINEAR_TOOL_NAMES = toolsForOps(QA_LINEAR_OPS);
+export const SCOUT_LINEAR_READ_NAMES = toolsForOps(SCOUT_LINEAR_READ_OPS);
+export const WORKER_LINEAR_TOOL_NAMES = toolsForOps(WORKER_LINEAR_OPS);
+export const WORKER_WRITE_TOOL_NAMES = toolsForOps(WORKER_WRITE_OPS);
+export const WORKER_OTHER_LINEAR_TOOL_NAMES = Object.freeze(
+  ALL_LINEAR_TOOLS.filter(name => !WORKER_LINEAR_TOOL_NAMES.includes(name))
+);
+
+// Equivalent tool names across old and new sets (used for revocation checks so
+// revoking save_comment also revokes PostComment/EditComment and vice versa).
+const EQUIVALENCE_GROUPS = Object.freeze([
+  ['get_project', 'RetrieveEntities'],
+  ['get_issue', 'RetrieveEntities'],
+  ['get_document', 'RetrieveEntities'],
+  ['get_team', 'RetrieveEntities', 'ListTeams'],
+  ['list_teams', 'ListTeams'],
+  ['list_projects', 'ListProjects'],
+  ['list_issues', 'ListIssues'],
+  ['list_documents', 'ListDocuments'],
+  ['list_comments', 'RetrieveEntities'],
+  ['get_issue_status', 'RetrieveEntities'],
+  ['list_issue_statuses', 'RetrieveEntities'],
+  ['list_issue_labels', 'ListIssueLabels'],
+  ['get_initiative', 'RetrieveEntities'],
+  ['list_initiatives', 'ListInitiativesInView'],
+  ['get_status_updates', 'ListProjectUpdates'],
+  ['get_user', 'GetCurrentUser'],
+  ['list_users', 'ListUsers'],
+  ['extract_images', 'ExtractImages'],
+  ['save_comment', 'PostComment', 'EditComment'],
+  ['save_issue', 'CreateIssue', 'UpdateIssue'],
+  ['save_project', 'CreateProject', 'UpdateProject'],
+  ['save_document', 'CreateDocument', 'UpdateDocument'],
+  ['create_issue_label', 'CreateIssueLabel'],
+  ['prepare_attachment_upload', 'PrepareFileUpload'],
+  ['create_attachment_from_upload', 'CreateAttachmentFromUpload'],
+  ['save_status_update', 'CreateProjectUpdate', 'UpdateProjectUpdate'],
+  ['save_milestone', 'CreateProjectMilestone', 'UpdateProjectMilestone'],
+  ['save_initiative', 'CreateInitiative', 'UpdateInitiative'],
+  ['delete_comment', 'DeleteComment'],
+  ['delete_attachment', 'DeleteAttachment'],
+]);
+
+export function equivalentLinearTools(name) {
+  const bare = stripLinearPrefix(name);
+  const result = new Set([bare]);
+  if (bare === 'RetrieveEntities') return [...result];
+  for (const group of EQUIVALENCE_GROUPS) {
+    if (!group.includes(bare)) continue;
+    if (bare === 'save_comment' || bare === 'save_issue' || bare === 'save_project' || bare === 'save_document' || bare === 'save_status_update' || bare === 'save_milestone' || bare === 'save_initiative') {
+      for (const item of group) result.add(item);
+    } else if (group[0].startsWith('save_')) {
+      result.add(group[0]);
+      result.add(bare);
+    } else {
+      for (const item of group) result.add(item);
+    }
+  }
+  return [...result];
+}
+
+// Counterpart requirements for verifying whether a live catalog (old-only,
+// new-only, or mixed) satisfies a role's or worker's required Linear tools.
+// Each rule specifies what tools in the OTHER generation can replace `tool`
+// (filtered to those actually permitted in `allowedSet`).
+const OLD_TO_NEW_ALTERNATIVES = Object.freeze({
+  get_project: [['RetrieveEntities']],
+  list_projects: [['ListProjects'], ['SearchEntities']],
+  get_issue: [['RetrieveEntities']],
+  list_issues: [['ListIssues'], ['SearchEntities']],
+  get_document: [['RetrieveEntities']],
+  list_documents: [['ListDocuments'], ['SearchEntities']],
+  get_team: [['RetrieveEntities'], ['ListTeams']],
+  list_teams: [['ListTeams'], ['SearchEntities']],
+  list_comments: [['RetrieveEntities']],
+  get_issue_status: [['RetrieveEntities']],
+  list_issue_statuses: [['RetrieveEntities']],
+  list_issue_labels: [['ListIssueLabels'], ['SearchEntities']],
+  get_initiative: [['RetrieveEntities']],
+  list_initiatives: [['ListInitiativesInView'], ['SearchEntities']],
+  get_status_updates: [['ListProjectUpdates'], ['RetrieveEntities']],
+  get_user: [['GetCurrentUser'], ['RetrieveEntities']],
+  list_users: [['ListUsers'], ['SearchEntities']],
+  extract_images: [['ExtractImages']],
+  save_comment: [['PostComment', 'EditComment']],
+  save_issue: [['CreateIssue', 'UpdateIssue']],
+  save_project: [['CreateProject', 'UpdateProject']],
+  save_document: [['CreateDocument', 'UpdateDocument']],
+  create_issue_label: [['CreateIssueLabel']],
+  prepare_attachment_upload: [['PrepareFileUpload']],
+  create_attachment_from_upload: [['CreateAttachmentFromUpload']],
+  save_status_update: [['CreateProjectUpdate', 'UpdateProjectUpdate']],
+  save_milestone: [['CreateProjectMilestone', 'UpdateProjectMilestone']],
+  save_initiative: [['CreateInitiative', 'UpdateInitiative']],
+});
+
+const NEW_TO_OLD_ALTERNATIVES = Object.freeze({
+  RetrieveEntities: ['get_project', 'get_issue', 'get_document', 'get_team', 'list_comments', 'get_issue_status', 'list_issue_statuses', 'get_initiative', 'get_user'],
+  SearchEntities: ['list_projects', 'list_issues', 'list_documents', 'list_teams', 'list_issue_labels', 'list_initiatives', 'list_users'],
+  ListProjects: ['list_projects'],
+  ListIssues: ['list_issues'],
+  ListDocuments: ['list_documents'],
+  ListTeams: ['get_team', 'list_teams'],
+  ListIssueLabels: ['list_issue_labels'],
+  ListInitiativesInView: ['list_initiatives'],
+  ListProjectUpdates: ['get_status_updates'],
+  GetCurrentUser: ['get_user'],
+  ListUsers: ['list_users'],
+  ExtractImages: ['extract_images'],
+  PostComment: ['save_comment'],
+  EditComment: ['save_comment'],
+  CreateIssue: ['save_issue'],
+  UpdateIssue: ['save_issue'],
+  CreateProject: ['save_project'],
+  UpdateProject: ['save_project'],
+  CreateDocument: ['save_document'],
+  UpdateDocument: ['save_document'],
+  CreateIssueLabel: ['create_issue_label'],
+  PrepareFileUpload: ['prepare_attachment_upload'],
+  CreateAttachmentFromUpload: ['create_attachment_from_upload'],
+  CreateProjectUpdate: ['save_status_update'],
+  UpdateProjectUpdate: ['save_status_update'],
+  CreateProjectMilestone: ['save_milestone'],
+  UpdateProjectMilestone: ['save_milestone'],
+  CreateInitiative: ['save_initiative'],
+  UpdateInitiative: ['save_initiative'],
+});
+
+// Return missing Linear tool names (with the same prefix as `requiredTools`) when
+// `availableTools` does not satisfy every required logical Linear operation in
+// `requiredTools`. Accepts old-only, new-only, and complete dual catalogs, while
+// refusing partial catalogs that drop a required tool from an active generation.
+export function missingLinearTools(requiredTools, availableTools, { optionalTools = [] } = {}) {
+  const availSet = availableTools instanceof Set ? availableTools : new Set(availableTools ?? []);
+  const optSet = optionalTools instanceof Set ? optionalTools : new Set(optionalTools ?? []);
+
+  // Split by MCP prefix (or bare names when unprefixed).
+  const groups = new Map();
+  for (const name of requiredTools) {
+    if (optSet.has(name)) continue;
+    const parts = splitMcpTool(name);
+    const prefix = parts ? `mcp__${parts.server}__` : '';
+    const bare = parts ? parts.tool : name;
+    if (AUXILIARY_LINEAR_TOOLS.has(bare)) continue;
+    if (!groups.has(prefix)) groups.set(prefix, []);
+    groups.get(prefix).push({ full: name, bare });
+  }
+
+  const missing = [];
+  for (const [prefix, entries] of groups) {
+    const allowedBare = new Set(entries.map(e => e.bare));
+    const oldEntries = entries.filter(e => isOldLinearTool(e.bare));
+    const newEntries = entries.filter(e => isNewLinearTool(e.bare));
+    const otherEntries = entries.filter(e => !isOldLinearTool(e.bare) && !isNewLinearTool(e.bare));
+    const availBare = new Set();
+    for (const tool of availSet) {
+      if (prefix) {
+        if (tool.startsWith(prefix)) availBare.add(tool.slice(prefix.length));
+      } else {
+        availBare.add(stripLinearPrefix(tool));
+      }
+    }
+
+    const hasOld = [...availBare].some(isOldLinearTool);
+    const hasNew = [...availBare].some(isNewLinearTool);
+    const seenMissing = new Set();
+    const recordMissing = full => {
+      if (!seenMissing.has(full)) {
+        seenMissing.add(full);
+        missing.push(full);
+      }
+    };
+
+    const satisfiedByNew = bare => {
+      if (!Object.hasOwn(OLD_TO_NEW_ALTERNATIVES, bare)) return false;
+      for (const group of OLD_TO_NEW_ALTERNATIVES[bare]) {
+        // Only require the members of the replacement group that this role allows.
+        const needed = group.filter(alt => allowedBare.has(alt));
+        if (needed.length > 0 && needed.every(alt => availBare.has(alt))) return true;
+      }
+      return false;
+    };
+
+    const missingNewForOld = entry => {
+      const alts = OLD_TO_NEW_ALTERNATIVES[entry.bare] ?? [];
+      for (const group of alts) {
+        const needed = group.filter(alt => allowedBare.has(alt));
+        if (needed.length > 0) {
+          for (const alt of needed) {
+            if (!availBare.has(alt)) recordMissing(prefix + alt);
+          }
+          return;
+        }
+      }
+      recordMissing(entry.full);
+    };
+
+    const satisfiedByOld = bare => {
+      if (!Object.hasOwn(NEW_TO_OLD_ALTERNATIVES, bare)) return false;
+      const oldCandidates = NEW_TO_OLD_ALTERNATIVES[bare].filter(alt => allowedBare.has(alt));
+      return oldCandidates.length > 0 && oldCandidates.every(alt => availBare.has(alt));
+    };
+
+    const checkOldSide = () => {
+      if (oldEntries.length > 0) {
+        for (const entry of oldEntries) {
+          if (!availBare.has(entry.bare)) recordMissing(entry.full);
+        }
+      } else {
+        for (const entry of newEntries) {
+          if (!availBare.has(entry.bare) && !satisfiedByOld(entry.bare)) recordMissing(entry.full);
+        }
+      }
+    };
+
+    const checkNewSide = () => {
+      if (oldEntries.length > 0) {
+        for (const entry of oldEntries) {
+          if (!satisfiedByNew(entry.bare)) missingNewForOld(entry);
+        }
+        // Also ensure any new-only required op without an old counterpart is present.
+        for (const entry of newEntries) {
+          if (!Object.hasOwn(NEW_TO_OLD_ALTERNATIVES, entry.bare) && !availBare.has(entry.bare)) {
+            recordMissing(entry.full);
+          }
+        }
+      } else {
+        for (const entry of newEntries) {
+          if (!availBare.has(entry.bare)) recordMissing(entry.full);
+        }
+      }
+    };
+
+    if (hasOld && !hasNew) {
+      checkOldSide();
+    } else if (!hasOld && hasNew) {
+      checkNewSide();
+    } else if (hasOld && hasNew) {
+      checkOldSide();
+      checkNewSide();
+    } else {
+      for (const entry of (oldEntries.length > 0 ? oldEntries : newEntries)) {
+        recordMissing(entry.full);
+      }
+    }
+    for (const entry of otherEntries) {
+      if (!availBare.has(entry.bare)) recordMissing(entry.full);
+    }
+  }
+  return missing;
+}
+
+// Initial / required read tool names for a given logical read operation.
+export function readToolsForInitial(initialOp) {
+  if (initialOp === 'get_project' || initialOp === 'read_project') return Object.freeze(['get_project', 'RetrieveEntities']);
+  if (initialOp === 'get_issue' || initialOp === 'read_issue') return Object.freeze(['get_issue', 'RetrieveEntities']);
+  if (initialOp === 'get_team' || initialOp === 'read_team') return Object.freeze(['get_team', 'RetrieveEntities', 'ListTeams']);
+  return Object.freeze([initialOp]);
+}
+
+// --- Payload & entity normalizers ---
+
+export function unwrapMcpPayload(value) {
+  if (value == null) return null;
+  if (typeof value === 'string') {
+    try { return JSON.parse(value); } catch { return null; }
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 1 && isObj(value[0]) && value[0].type === 'text' && typeof value[0].text === 'string') {
+      if (value[0].isError || value[0].is_error) return null;
+      try { return JSON.parse(value[0].text); } catch { return null; }
+    }
+    return value;
+  }
+  if (!isObj(value)) return value;
+  if (value.isError || value.is_error) return null;
+  if (Array.isArray(value.content)) {
+    if (value.content.some(block => block?.isError || block?.is_error)) return null;
+    if (value.structuredContent != null) return value.structuredContent;
+    if (value.content.length === 1 && value.content[0]?.type === 'text' && typeof value.content[0].text === 'string') {
+      try { return JSON.parse(value.content[0].text); } catch { return null; }
+    }
+    return null;
+  }
+  if (value.structuredContent != null) return value.structuredContent;
+  return value;
+}
+
+export function entityTypeOf(entity) {
+  if (!isObj(entity)) return null;
+  if (typeof entity.entityName === 'string' && entity.entityName) return entity.entityName;
+  if (typeof entity.type === 'string' && /^[A-Z]/.test(entity.type)) return entity.type;
+  return null;
+}
+
+export function isNewEntityShape(entity) {
+  if (!isObj(entity)) return false;
+  if (typeof entity.entityName === 'string') return true;
+  if (typeof entity.type === 'string' && /^[A-Z]/.test(entity.type) && !has(entity, 'uuid')) return true;
+  return isAnyUuid(entity.id) && !has(entity, 'uuid') && (has(entity, 'identifier') || has(entity, 'leadTeam') || has(entity, 'parent') || has(entity, 'body'));
+}
+
+const WRAPPER_KEYS = Object.freeze({
+  Project: 'project',
+  Issue: 'issue',
+  Document: 'document',
+  Comment: 'comment',
+  Team: 'team',
+  Initiative: 'initiative',
+  Attachment: 'attachment',
+  IssueLabel: 'label',
+  ProjectUpdate: 'projectUpdate',
+  ProjectMilestone: 'milestone',
+});
+
+export function extractEntities(data, expectedType = null) {
+  const payload = unwrapMcpPayload(data);
+  if (!payload) return [];
+  if (Array.isArray(payload)) return payload.filter(isObj);
+  if (!isObj(payload)) return [];
+  if (Array.isArray(payload.entities)) {
+    const list = payload.entities.filter(isObj);
+    return expectedType ? list.filter(e => !entityTypeOf(e) || entityTypeOf(e) === expectedType) : list;
+  }
+  if (Array.isArray(payload.results)) return payload.results.filter(isObj);
+  if (Array.isArray(payload.items)) return payload.items.filter(isObj);
+  if (isObj(payload.entity)) return [payload.entity];
+  // Only unwrap wrapper keys like `{ document: { ... }, success: true }` when the
+  // outer payload is NOT already an entity itself (otherwise nested relations like
+  // `document.project` would be mistaken for a wrapped entity).
+  const alreadyEntity = isAnyUuid(payload.id) || isAnyUuid(payload.uuid) ||
+    has(payload, 'entityName') || has(payload, '__typename');
+  if (!alreadyEntity) {
+    if (expectedType && WRAPPER_KEYS[expectedType] && isObj(payload[WRAPPER_KEYS[expectedType]])) {
+      return [payload[WRAPPER_KEYS[expectedType]]];
+    }
+    for (const key of Object.values(WRAPPER_KEYS)) {
+      if (isObj(payload[key]) && (isAnyUuid(payload[key].id) || isAnyUuid(payload[key].uuid))) {
+        return [payload[key]];
+      }
+    }
+  }
+  return [payload];
+}
+
+export function unwrapSingleEntity(data, expectedType = null) {
+  const list = extractEntities(data, expectedType);
+  return list.length === 1 ? list[0] : null;
+}
+
+export function normalizeProjectEntity(raw) {
+  if (!isObj(raw)) return null;
+  const isNew = isNewEntityShape(raw) || (isAnyUuid(raw.id) && !has(raw, 'uuid')) ||
+    (typeof raw.identifier === 'string' && !has(raw, 'uuid'));
+  const uuid = isNew ? raw.id : raw.uuid;
+  const key = isNew ? (raw.identifier ?? null) : (raw.id ?? null);
+  const teams = Array.isArray(raw.teams)
+    ? raw.teams
+    : (isObj(raw.leadTeam) && nonempty(raw.leadTeam.id) ? [raw.leadTeam] : null);
+  const hasTeams = Array.isArray(raw.teams) || (isObj(raw.leadTeam) && nonempty(raw.leadTeam.id));
+  const body = isNew
+    ? (typeof raw.content === 'string' ? raw.content : (typeof raw.description === 'string' ? raw.description : undefined))
+    : raw.description;
+  return {
+    raw,
+    isNew,
+    type: entityTypeOf(raw) ?? 'Project',
+    uuid: typeof uuid === 'string' ? uuid : null,
+    key: typeof key === 'string' ? key : null,
+    name: raw.name,
+    url: raw.url,
+    teams,
+    hasTeams,
+    leadTeam: raw.leadTeam ?? null,
+    status: raw.status,
+    statusName: typeof raw.status === 'string' ? raw.status : raw.status?.name,
+    body,
+    description: raw.description,
+    content: raw.content,
+    createdAt: raw.createdAt,
+    updatedAt: raw.updatedAt,
+    trashed: raw.trashed === true,
+    comments: raw.comments,
+  };
+}
+
+export function normalizeIssueEntity(raw) {
+  if (!isObj(raw)) return null;
+  const isNew = isNewEntityShape(raw) || (isAnyUuid(raw.id) && !has(raw, 'uuid')) ||
+    (typeof raw.identifier === 'string' && !has(raw, 'uuid'));
+  const uuid = isNew ? raw.id : raw.uuid;
+  const key = isNew ? (raw.identifier ?? null) : (raw.id ?? null);
+  const hasProject = has(raw, 'projectId') || has(raw, 'project');
+  const projectId = has(raw, 'projectId')
+    ? raw.projectId
+    : (has(raw, 'project') ? (raw.project?.id ?? null) : undefined);
+  const teamId = raw.teamId ?? raw.team?.id ?? null;
+  const statusName = typeof raw.status === 'string' ? raw.status : raw.status?.name;
+  return {
+    raw,
+    isNew,
+    type: entityTypeOf(raw) ?? 'Issue',
+    uuid: typeof uuid === 'string' ? uuid : null,
+    key: typeof key === 'string' ? key : null,
+    title: raw.title,
+    url: raw.url,
+    projectId,
+    hasProject,
+    teamId,
+    team: raw.team ?? null,
+    description: raw.description,
+    status: raw.status,
+    statusName,
+    statusType: raw.statusType,
+    labels: raw.labels,
+    attachments: raw.attachments,
+    comments: raw.comments,
+    updatedAt: raw.updatedAt,
+    createdAt: raw.createdAt,
+    trashed: raw.trashed === true,
+  };
+}
+
+export function normalizeDocumentEntity(raw) {
+  if (!isObj(raw)) return null;
+  const isNew = isNewEntityShape(raw) || has(raw, 'parent') || has(raw, 'body');
+  const parentType = isObj(raw.parent)
+    ? (entityTypeOf(raw.parent) ?? null)
+    : (has(raw, 'projectId') || isObj(raw.project) ? 'Project'
+      : has(raw, 'initiativeId') || isObj(raw.initiative) ? 'Initiative'
+      : has(raw, 'issueId') || isObj(raw.issue) ? 'Issue'
+      : null);
+  const projectId = isObj(raw.parent)
+    ? (parentType === 'Project' ? (raw.parent.id ?? null) : null)
+    : (raw.projectId ?? raw.project?.id ?? null);
+  const initiativeId = isObj(raw.parent)
+    ? (parentType === 'Initiative' ? (raw.parent.id ?? null) : null)
+    : (raw.initiativeId ?? raw.initiative?.id ?? null);
+  const issueId = isObj(raw.parent)
+    ? (parentType === 'Issue' ? (raw.parent.id ?? null) : null)
+    : (raw.issueId ?? raw.issue?.id ?? null);
+  const body = has(raw, 'body') ? raw.body : raw.content;
+  return {
+    raw,
+    isNew,
+    type: entityTypeOf(raw) ?? 'Document',
+    id: typeof raw.id === 'string' ? raw.id : null,
+    title: raw.title,
+    body,
+    content: body,
+    url: raw.url,
+    parentType,
+    projectId,
+    initiativeId,
+    issueId,
+    parentDocumentId: raw.parentDocument?.id ?? raw.parentDocumentId ?? null,
+    workspaceLevel: raw.workspaceLevel === true,
+    updatedAt: raw.updatedAt,
+    createdAt: raw.createdAt,
+    trashed: raw.trashed === true,
+    comments: raw.comments,
+  };
+}
+
+export function normalizeTeamEntity(raw) {
+  if (!isObj(raw)) return null;
+  return {
+    raw,
+    type: entityTypeOf(raw) ?? 'Team',
+    id: typeof raw.id === 'string' ? raw.id : null,
+    key: typeof raw.key === 'string' ? raw.key : null,
+    name: raw.name,
+    url: raw.url,
+    retired: raw.retired === true,
+    issueStates: raw.issueStates,
+  };
+}
+
+export function normalizeInitiativeEntity(raw) {
+  if (!isObj(raw)) return null;
+  const id = raw.uuid ?? raw.id ?? null;
+  const body = has(raw, 'content') ? raw.content : raw.description;
+  const status = typeof raw.status === 'string' ? raw.status : raw.status?.name ?? null;
+  return {
+    raw,
+    type: entityTypeOf(raw) ?? 'Initiative',
+    id: typeof id === 'string' ? id : null,
+    key: raw.identifier ?? null,
+    name: raw.name,
+    body,
+    status,
+    url: raw.url,
+    trashed: raw.trashed === true,
+    comments: raw.comments,
+  };
+}
+
+// Extract attachments from either an old Issue object or a new RetrieveEntities Issue.
+// Supports both plain arrays and windowed { page, items } lists.
+export function extractAttachmentsField(entity) {
+  if (!isObj(entity) || !has(entity, 'attachments')) return { present: false, complete: false, items: null };
+  const field = entity.attachments;
+  if (Array.isArray(field)) return { present: true, complete: true, items: field };
+  if (isObj(field) && Array.isArray(field.items) && isObj(field.page) && typeof field.page.hasMore === 'boolean') {
+    const offset = field.page.offset ?? 0;
+    const total = field.page.totalCount;
+    const complete = offset === 0 && field.page.hasMore === false &&
+      (total === undefined || field.items.length === total);
+    return { present: true, complete, items: field.items, page: field.page };
+  }
+  return { present: true, complete: false, items: null };
+}
+
+function flattenCommentItems(list, flattenReplies) {
+  const out = [];
+  let incompleteReplies = false;
+  for (const item of list) {
+    if (!isObj(item)) {
+      out.push(item);
+      continue;
+    }
+    out.push(item);
+    if (!flattenReplies || !has(item, 'replies') || item.replies == null) continue;
+    let replies = null;
+    if (Array.isArray(item.replies)) {
+      replies = item.replies;
+    } else if (isObj(item.replies) && Array.isArray(item.replies.items) && isObj(item.replies.page)) {
+      const offset = item.replies.page.offset ?? 0;
+      const total = item.replies.page.totalCount;
+      if (offset !== 0 || item.replies.page.hasMore !== false ||
+          (total !== undefined && item.replies.items.length !== total)) {
+        incompleteReplies = true;
+      }
+      replies = item.replies.items;
+    } else {
+      incompleteReplies = true;
+    }
+    if (replies) {
+      for (const reply of replies) {
+        if (isObj(reply)) {
+          out.push(has(reply, 'parentId') ? reply : { ...reply, parentId: item.id });
+        } else {
+          out.push(reply);
+        }
+      }
+    }
+  }
+  return { items: out, incompleteReplies };
+}
+
+// Extract comments from any Linear representation:
+// - old list_comments: { comments: [...], hasNextPage?, cursor? }
+// - plain comment array: [...]
+// - new RetrieveEntities entity wrapper: { entities: [{ id, identifier, comments: [...] | { page, items } }] }
+// - single entity object with `comments`
+// - bare windowed list: { page: { offset, count, totalCount, hasMore }, items: [...] }
+export function extractCommentsPayload(raw, { flattenReplies = true } = {}) {
+  const value = unwrapMcpPayload(raw);
+  if (!value) return null;
+  if (Array.isArray(value)) {
+    const { items, incompleteReplies } = flattenCommentItems(value, flattenReplies);
+    return { mode: 'array', comments: items, complete: !incompleteReplies, incompleteReplies, rawCount: value.length };
+  }
+  if (!isObj(value)) return null;
+  // RetrieveEntities wrapper: require exactly one entity so a multi-entity call is never ambiguous.
+  if (Array.isArray(value.entities)) {
+    if (value.entities.length !== 1 || !isObj(value.entities[0])) return null;
+    const entity = value.entities[0];
+    if (!has(entity, 'comments')) return null;
+    const inner = extractCommentsPayload(entity.comments, { flattenReplies });
+    if (!inner) return null;
+    return {
+      ...inner,
+      entity,
+      entityId: typeof entity.id === 'string' ? entity.id : null,
+      entityKey: typeof entity.identifier === 'string' ? entity.identifier : null,
+      entityType: entityTypeOf(entity),
+    };
+  }
+  // Windowed EntityList: { page: { offset, count, totalCount, hasMore }, items: [...] }
+  if (isObj(value.page) && Array.isArray(value.items) && typeof value.page.hasMore === 'boolean') {
+    const offset = value.page.offset ?? 0;
+    const total = value.page.totalCount;
+    const count = value.page.count;
+    const validWindow = Number.isInteger(offset) && offset >= 0 &&
+      (count === undefined || count === value.items.length) &&
+      (total === undefined || (Number.isInteger(total) && offset + value.items.length <= total));
+    const { items, incompleteReplies } = flattenCommentItems(value.items, flattenReplies);
+    const complete = validWindow && offset === 0 && value.page.hasMore === false &&
+      (total === undefined || value.items.length === total) && !incompleteReplies;
+    return {
+      mode: 'window',
+      comments: items,
+      page: value.page,
+      rawCount: value.items.length,
+      validWindow,
+      complete,
+      incompleteReplies,
+    };
+  }
+  // Old list_comments object or entity carrying `comments`
+  if (has(value, 'comments')) {
+    if (Array.isArray(value.comments)) {
+      const { items, incompleteReplies } = flattenCommentItems(value.comments, flattenReplies);
+      const isCursor = typeof value.hasNextPage === 'boolean';
+      return {
+        mode: isCursor ? 'cursor' : 'array',
+        comments: items,
+        rawCount: value.comments.length,
+        ...(isCursor ? { hasNextPage: value.hasNextPage, cursor: value.cursor } : {}),
+        complete: (isCursor ? !value.hasNextPage : true) && !incompleteReplies,
+        incompleteReplies,
+        ...(typeof value.issueId === 'string' ? { issueId: value.issueId } : {}),
+        ...(typeof value.issueKey === 'string' ? { issueKey: value.issueKey } : {}),
+        ...(typeof value.id === 'string' && !has(value, 'hasNextPage') ? { entityId: value.id, entityKey: value.identifier ?? null, entityType: entityTypeOf(value) } : {}),
+      };
+    }
+    if (isObj(value.comments)) {
+      const inner = extractCommentsPayload(value.comments, { flattenReplies });
+      if (!inner) return null;
+      return {
+        ...inner,
+        entity: value,
+        entityId: typeof value.id === 'string' ? value.id : null,
+        entityKey: typeof value.identifier === 'string' ? value.identifier : null,
+        entityType: entityTypeOf(value),
+      };
+    }
+  }
+  return null;
+}
+
+// Classify rich-text write inputs (old string vs new Update* patch/replace ops).
+// A patch op does NOT prove the final document/description body; body-equality
+// verifiers must require a RetrieveEntities read-back for `kind === 'patch'`.
+export function extractRichTextWrite(value) {
+  if (typeof value === 'string') return { kind: 'full', text: value };
+  if (Array.isArray(value) && value.length > 0) {
+    for (const op of value) {
+      if (!isObj(op) || !['patch', 'replace'].includes(op.type) || typeof op.value !== 'string') {
+        return { kind: 'invalid', text: null };
+      }
+    }
+    const last = value.at(-1);
+    if (last.type === 'replace') return { kind: 'replace', text: last.value, ops: value };
+    return { kind: 'patch', text: null, ops: value };
+  }
+  return { kind: 'invalid', text: null };
+}
+
+// Check whether a RetrieveEntities selectByType selection filters or slices a field.
+export function fieldSelection(selectByType, entityType, field) {
+  if (!isObj(selectByType) || !isObj(selectByType[entityType])) return undefined;
+  return selectByType[entityType][field];
+}
+
+export function selectionTruncatesField(selection, { allowWindow = false } = {}) {
+  if (selection === undefined || selection === true) return false;
+  if (!isObj(selection)) return true;
+  if (has(selection, 'grep')) return true;
+  if (!allowWindow && (has(selection, 'offset') || has(selection, 'limit'))) return true;
+  return false;
+}
+
+export function selectionRequestsComments(selectByType, entityType) {
+  const sel = fieldSelection(selectByType, entityType, 'comments');
+  return sel !== undefined;
+}
+
+// Normalize a single transcript tool call (name + input + optional result) of
+// either tool set into a canonical logical operation descriptor.
+export function normalizeLinearCall(toolName, input = {}, result = undefined) {
+  const rawName = stripLinearPrefix(toolName);
+  const set = linearToolSet(rawName);
+  const kind = isLinearReadTool(rawName) ? 'read' : isLinearWriteTool(rawName) ? 'write' : 'unknown';
+  const args = isObj(input) ? input : {};
+  const base = {
+    rawName,
+    set,
+    kind,
+    logicalOp: null,
+    entityType: null,
+    targets: [],
+    parent: null,
+    body: null,
+    bodyKind: 'none',
+    entities: result !== undefined ? extractEntities(result) : [],
+  };
+
+  if (rawName === 'RetrieveEntities') {
+    const reqs = Array.isArray(args.entities)
+      ? args.entities.filter(e => isObj(e) && nonempty(e.type) && nonempty(e.id)).map(e => ({ type: e.type, id: e.id }))
+      : [];
+    const types = [...new Set(reqs.map(r => r.type))];
+    const entityType = types.length === 1 ? types[0] : null;
+    const logicalOp = entityType === 'Project' ? 'read_project'
+      : entityType === 'Issue' ? 'read_issue'
+      : entityType === 'Document' ? 'read_document'
+      : entityType === 'Team' ? 'read_team'
+      : entityType === 'Initiative' ? 'read_initiative'
+      : entityType === 'User' ? 'read_user'
+      : entityType === 'WorkflowState' ? 'read_issue_status'
+      : 'retrieve_entities';
+    return { ...base, logicalOp, entityType, targets: reqs };
+  }
+  if (rawName === 'SearchEntities') {
+    const entityType = typeof args.entityType === 'string' ? args.entityType : null;
+    const logicalOp = entityType === 'Project' ? 'list_projects'
+      : entityType === 'Issue' ? 'list_issues'
+      : entityType === 'Document' ? 'list_documents'
+      : entityType === 'Team' ? 'list_teams'
+      : entityType === 'IssueLabel' ? 'list_issue_labels'
+      : entityType === 'Initiative' ? 'list_initiatives'
+      : entityType === 'User' ? 'list_users'
+      : 'search_entities';
+    return { ...base, logicalOp, entityType };
+  }
+  if (rawName === 'DescribeEntityTypes') return { ...base, logicalOp: 'describe_entity_types' };
+  if (rawName === 'get_project') {
+    return { ...base, logicalOp: 'read_project', entityType: 'Project', targets: nonempty(args.query) ? [{ type: 'Project', id: args.query }] : [] };
+  }
+  if (rawName === 'get_issue') {
+    return { ...base, logicalOp: 'read_issue', entityType: 'Issue', targets: nonempty(args.id) ? [{ type: 'Issue', id: args.id }] : [] };
+  }
+  if (rawName === 'get_document') {
+    return { ...base, logicalOp: 'read_document', entityType: 'Document', targets: nonempty(args.id) ? [{ type: 'Document', id: args.id }] : [] };
+  }
+  if (rawName === 'get_team') {
+    return { ...base, logicalOp: 'read_team', entityType: 'Team', targets: nonempty(args.query) ? [{ type: 'Team', id: args.query }] : [] };
+  }
+  if (rawName === 'ListTeams' || rawName === 'list_teams') {
+    return { ...base, logicalOp: 'list_teams', entityType: 'Team', targets: nonempty(args.query) ? [{ type: 'Team', id: args.query }] : [] };
+  }
+  if (rawName === 'list_comments') {
+    const parent = nonempty(args.projectId) ? { field: 'projectId', type: 'Project', id: args.projectId }
+      : nonempty(args.issueId) ? { field: 'issueId', type: 'Issue', id: args.issueId }
+      : nonempty(args.documentId) ? { field: 'documentId', type: 'Document', id: args.documentId }
+      : null;
+    return { ...base, logicalOp: 'list_comments', entityType: 'Comment', parent };
+  }
+  if (rawName === 'list_projects' || rawName === 'ListProjects') return { ...base, logicalOp: 'list_projects', entityType: 'Project' };
+  if (rawName === 'list_issues' || rawName === 'ListIssues') return { ...base, logicalOp: 'list_issues', entityType: 'Issue' };
+  if (rawName === 'list_documents' || rawName === 'ListDocuments') return { ...base, logicalOp: 'list_documents', entityType: 'Document' };
+  if (rawName === 'list_issue_labels' || rawName === 'ListIssueLabels') return { ...base, logicalOp: 'list_issue_labels', entityType: 'IssueLabel' };
+  if (rawName === 'list_issue_statuses' || rawName === 'get_issue_status') return { ...base, logicalOp: rawName === 'get_issue_status' ? 'read_issue_status' : 'list_issue_statuses', entityType: 'WorkflowState' };
+  if (rawName === 'get_initiative') return { ...base, logicalOp: 'read_initiative', entityType: 'Initiative' };
+  if (rawName === 'list_initiatives' || rawName === 'ListInitiativesInView') return { ...base, logicalOp: 'list_initiatives', entityType: 'Initiative' };
+  if (rawName === 'get_status_updates' || rawName === 'ListProjectUpdates') return { ...base, logicalOp: 'list_status_updates', entityType: 'ProjectUpdate' };
+  if (rawName === 'get_user' || rawName === 'GetCurrentUser') return { ...base, logicalOp: 'read_user', entityType: 'User' };
+  if (rawName === 'list_users' || rawName === 'ListUsers') return { ...base, logicalOp: 'list_users', entityType: 'User' };
+
+  // Writes
+  if (rawName === 'save_comment') {
+    const parent = nonempty(args.projectId) ? { field: 'projectId', type: 'Project', id: args.projectId }
+      : nonempty(args.issueId) ? { field: 'issueId', type: 'Issue', id: args.issueId }
+      : nonempty(args.documentId) ? { field: 'documentId', type: 'Document', id: args.documentId }
+      : null;
+    return {
+      ...base,
+      logicalOp: has(args, 'id') ? 'edit_comment' : 'post_comment',
+      entityType: 'Comment',
+      targets: nonempty(args.id) ? [{ type: 'Comment', id: args.id }] : [],
+      parent,
+      body: typeof args.body === 'string' ? args.body : null,
+      bodyKind: typeof args.body === 'string' ? 'full' : 'none',
+    };
+  }
+  if (rawName === 'PostComment') {
+    const target = isObj(args.target) && nonempty(args.target.type) && nonempty(args.target.id) ? args.target : null;
+    const fieldMap = { Project: 'projectId', Issue: 'issueId', Document: 'documentId', Initiative: 'initiativeId', Comment: 'parentId' };
+    const parent = target && fieldMap[target.type] ? { field: fieldMap[target.type], type: target.type, id: target.id } : null;
+    return {
+      ...base,
+      logicalOp: 'post_comment',
+      entityType: 'Comment',
+      targets: target ? [{ type: target.type, id: target.id }] : [],
+      parent,
+      body: typeof args.body === 'string' ? args.body : null,
+      bodyKind: typeof args.body === 'string' ? 'full' : 'none',
+    };
+  }
+  if (rawName === 'EditComment') {
+    const id = isObj(args.comment) && nonempty(args.comment.id) ? args.comment.id : null;
+    return {
+      ...base,
+      logicalOp: 'edit_comment',
+      entityType: 'Comment',
+      targets: id ? [{ type: 'Comment', id }] : [],
+      body: typeof args.body === 'string' ? args.body : null,
+      bodyKind: typeof args.body === 'string' ? 'full' : 'none',
+    };
+  }
+  if (rawName === 'save_issue') {
+    const isUpdate = has(args, 'id');
+    const bodyInfo = has(args, 'patch') ? { kind: 'patch', text: null }
+      : has(args, 'description') ? extractRichTextWrite(args.description) : { kind: 'none', text: null };
+    return {
+      ...base,
+      logicalOp: isUpdate ? 'update_issue' : 'create_issue',
+      entityType: 'Issue',
+      targets: nonempty(args.id) ? [{ type: 'Issue', id: args.id }] : [],
+      parent: nonempty(args.project) ? { field: 'projectId', type: 'Project', id: args.project } : null,
+      body: bodyInfo.text,
+      bodyKind: bodyInfo.kind,
+    };
+  }
+  if (rawName === 'CreateIssue') {
+    const bodyInfo = has(args, 'description') && args.description !== null
+      ? extractRichTextWrite(args.description) : { kind: 'none', text: null };
+    return {
+      ...base,
+      logicalOp: 'create_issue',
+      entityType: 'Issue',
+      parent: isObj(args.project) && nonempty(args.project.id) ? { field: 'projectId', type: 'Project', id: args.project.id } : null,
+      body: bodyInfo.text,
+      bodyKind: bodyInfo.kind,
+    };
+  }
+  if (rawName === 'UpdateIssue') {
+    const id = isObj(args.issue) && nonempty(args.issue.id) ? args.issue.id : null;
+    const bodyInfo = has(args, 'description') ? extractRichTextWrite(args.description) : { kind: 'none', text: null };
+    return {
+      ...base,
+      logicalOp: 'update_issue',
+      entityType: 'Issue',
+      targets: id ? [{ type: 'Issue', id }] : [],
+      parent: isObj(args.project) && nonempty(args.project.id) ? { field: 'projectId', type: 'Project', id: args.project.id } : null,
+      body: bodyInfo.text,
+      bodyKind: bodyInfo.kind,
+    };
+  }
+  if (rawName === 'save_project') {
+    const isUpdate = has(args, 'id');
+    const bodyInfo = has(args, 'patch') ? { kind: 'patch', text: null }
+      : has(args, 'description') ? extractRichTextWrite(args.description) : { kind: 'none', text: null };
+    return {
+      ...base,
+      logicalOp: isUpdate ? 'update_project' : 'create_project',
+      entityType: 'Project',
+      targets: nonempty(args.id) ? [{ type: 'Project', id: args.id }] : [],
+      body: bodyInfo.text,
+      bodyKind: bodyInfo.kind,
+    };
+  }
+  if (rawName === 'CreateProject') {
+    const bodyInfo = has(args, 'content') ? extractRichTextWrite(args.content)
+      : has(args, 'description') ? extractRichTextWrite(args.description) : { kind: 'none', text: null };
+    return { ...base, logicalOp: 'create_project', entityType: 'Project', body: bodyInfo.text, bodyKind: bodyInfo.kind };
+  }
+  if (rawName === 'UpdateProject') {
+    const id = isObj(args.project) && nonempty(args.project.id) ? args.project.id : null;
+    const bodyInfo = has(args, 'content') ? extractRichTextWrite(args.content)
+      : has(args, 'description') ? extractRichTextWrite(args.description) : { kind: 'none', text: null };
+    return {
+      ...base,
+      logicalOp: 'update_project',
+      entityType: 'Project',
+      targets: id ? [{ type: 'Project', id }] : [],
+      body: bodyInfo.text,
+      bodyKind: bodyInfo.kind,
+    };
+  }
+  if (rawName === 'save_document') {
+    const isUpdate = has(args, 'id');
+    const bodyInfo = has(args, 'patch') ? { kind: 'patch', text: null }
+      : has(args, 'content') ? extractRichTextWrite(args.content) : { kind: 'none', text: null };
+    const parent = nonempty(args.project) ? { field: 'projectId', type: 'Project', id: args.project }
+      : nonempty(args.issue) ? { field: 'issueId', type: 'Issue', id: args.issue }
+      : null;
+    return {
+      ...base,
+      logicalOp: isUpdate ? 'update_document' : 'create_document',
+      entityType: 'Document',
+      targets: nonempty(args.id) ? [{ type: 'Document', id: args.id }] : [],
+      parent,
+      body: bodyInfo.text,
+      bodyKind: bodyInfo.kind,
+    };
+  }
+  if (rawName === 'CreateDocument') {
+    const bodyInfo = has(args, 'content') ? extractRichTextWrite(args.content) : { kind: 'none', text: null };
+    const parent = isObj(args.parent) && nonempty(args.parent.type) && nonempty(args.parent.id)
+      ? { field: args.parent.type === 'Project' ? 'projectId' : args.parent.type === 'Issue' ? 'issueId' : 'parentId', type: args.parent.type, id: args.parent.id }
+      : null;
+    return { ...base, logicalOp: 'create_document', entityType: 'Document', parent, body: bodyInfo.text, bodyKind: bodyInfo.kind };
+  }
+  if (rawName === 'UpdateDocument') {
+    const id = isObj(args.document) && nonempty(args.document.id) ? args.document.id : null;
+    const bodyInfo = has(args, 'content') ? extractRichTextWrite(args.content) : { kind: 'none', text: null };
+    const parent = isObj(args.parent) && nonempty(args.parent.type) && nonempty(args.parent.id)
+      ? { field: args.parent.type === 'Project' ? 'projectId' : args.parent.type === 'Issue' ? 'issueId' : 'parentId', type: args.parent.type, id: args.parent.id }
+      : null;
+    return {
+      ...base,
+      logicalOp: 'update_document',
+      entityType: 'Document',
+      targets: id ? [{ type: 'Document', id }] : [],
+      parent,
+      body: bodyInfo.text,
+      bodyKind: bodyInfo.kind,
+    };
+  }
+  if (rawName === 'create_issue_label' || rawName === 'CreateIssueLabel') {
+    return { ...base, logicalOp: 'create_issue_label', entityType: 'IssueLabel' };
+  }
+  if (rawName === 'prepare_attachment_upload' || rawName === 'PrepareFileUpload') {
+    const issueId = rawName === 'PrepareFileUpload' ? (args.issue?.id ?? null) : (args.issue ?? null);
+    return {
+      ...base,
+      logicalOp: 'prepare_attachment_upload',
+      entityType: 'Attachment',
+      parent: nonempty(issueId) ? { field: 'issueId', type: 'Issue', id: issueId } : null,
+    };
+  }
+  if (rawName === 'create_attachment_from_upload' || rawName === 'CreateAttachmentFromUpload') {
+    const issueId = rawName === 'CreateAttachmentFromUpload' ? (args.issue?.id ?? null) : (args.issue ?? null);
+    return {
+      ...base,
+      logicalOp: 'create_attachment_from_upload',
+      entityType: 'Attachment',
+      parent: nonempty(issueId) ? { field: 'issueId', type: 'Issue', id: issueId } : null,
+    };
+  }
+  if (rawName === 'save_status_update' || rawName === 'CreateProjectUpdate' || rawName === 'UpdateProjectUpdate') {
+    const projectId = rawName === 'save_status_update' ? args.project : args.projectId;
+    return {
+      ...base,
+      logicalOp: 'write_status_update',
+      entityType: 'ProjectUpdate',
+      parent: nonempty(projectId) ? { field: 'projectId', type: 'Project', id: projectId } : null,
+      body: typeof args.body === 'string' ? args.body : null,
+      bodyKind: typeof args.body === 'string' ? 'full' : 'none',
+    };
+  }
+  return base;
+}

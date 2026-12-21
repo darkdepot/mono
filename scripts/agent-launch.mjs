@@ -18,6 +18,7 @@ import { CODEX_REVIEW_TOOL_OVERRIDES, seedCodexModelCache, writeCodexReviewCatal
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { GPT_DEFERRED_REASON, gptQaModeRefusal } from './qa-recipe.mjs';
 import { QA_LINEAR_TOOLS, qaPublicationPrompt } from './qa-publication.mjs';
+import { SCOUT_LINEAR_READ_NAMES, missingLinearTools, splitMcpTool } from './linear-tools.mjs';
 import { readCodexMcpServers, requireCodexAppsDisabled, resolveLinearPath, restrictCodexMcp } from './transports/codex-linear.mjs';
 import { hostKind, wbName, processBudget } from './workbench-host.mjs';
 import { checkLaunch, after } from './workbench.mjs';
@@ -54,15 +55,17 @@ export function renderAgentDefinition(text, route) {
 function requireQaLinearTools(fields) {
   const byServer = new Map();
   for (const tool of (fields.get('tools') ?? '').split(',').map(name => name.trim())) {
-    const match = /^mcp__([\w-]+)__([a-z_]+)$/u.exec(tool);
-    if (!match || !QA_LINEAR_TOOLS.includes(match[2])) continue;
-    const [, server, name] = match;
-    if (!byServer.has(server)) byServer.set(server, new Set());
-    byServer.get(server).add(name);
+    const parsed = splitMcpTool(tool);
+    if (!parsed || !QA_LINEAR_TOOLS.includes(parsed.tool)) continue;
+    if (!byServer.has(parsed.server)) byServer.set(parsed.server, new Set());
+    byServer.get(parsed.server).add(parsed.tool);
   }
-  const mostComplete = [...byServer.values()].sort((a, b) => b.size - a.size)[0];
-  const missing = QA_LINEAR_TOOLS.filter(name => !mostComplete?.has(name));
-  if (missing.length) throw new Error(`не хватает инструментов одного подключения Linear: ${missing.join(', ')}`);
+  let bestMissing = missingLinearTools(QA_LINEAR_TOOLS, []);
+  for (const tools of byServer.values()) {
+    const missing = missingLinearTools(QA_LINEAR_TOOLS, tools);
+    if (missing.length < bestMissing.length) bestMissing = missing;
+  }
+  if (bestMissing.length) throw new Error(`не хватает инструментов одного подключения Linear: ${bestMissing.join(', ')}`);
 }
 
 export function agentRoute({ role, host, file }, settings) {
@@ -425,9 +428,7 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
   return { model, effort, session, evidence: init ? 'init + assistant' : 'assistant' };
 }
 
-export const linearReads = Object.freeze(['get_issue', 'list_issues', 'list_comments', 'get_project', 'list_projects',
-  'get_document', 'list_documents', 'list_issue_statuses', 'get_issue_status',
-  'get_initiative', 'list_initiatives', 'get_status_updates']);
+export const linearReads = SCOUT_LINEAR_READ_NAMES;
 export const exaReads = Object.freeze(['web_search_exa', 'web_fetch_exa']);
 const builtIns = { code: ['Read', 'Glob', 'Grep'], linear: [], web: ['WebSearch', 'WebFetch'] };
 const subscriptionEnv = ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'USER', 'LOGNAME',

@@ -786,3 +786,106 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
   assert.equal(removeU12DeliveryBanHook(path.join(claude, 'settings.json'), root).removed, true);
   assert.equal(fs.readFileSync(path.join(root, 'workbench/ready.json'), 'utf8'), workReadyBefore);
 });
+
+test('new Linear MCP tool set: U12 delivery ban blocks PostComment/UpdateIssue while allowing RetrieveEntities, and revocation is symmetric across tool generations', t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-rights-new-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const prodRoot = path.join(scratch, 'product');
+  fs.mkdirSync(path.join(prodRoot, '.agents'), { recursive: true });
+  fs.writeFileSync(path.join(prodRoot, '.agents/mono-workflow.config.json'), JSON.stringify({ projectName: 'Sample', linearTeam: 'Q' }));
+  const teamId = '00000000-0000-4000-a000-000000000010';
+  const projectId = '00000000-0000-4000-b000-000000000001';
+  const binding = { productRoot: prodRoot, product: 'sample', teamName: 'Q', teamKey: 'Q', workspace: 'test-space', teamId,
+    probe: { project: 'P-Q-23', projectId } };
+
+  // 1. LINEAR_WRITE_TOOLS includes both old and new write tools.
+  for (const tool of ['save_comment', 'save_issue', 'PostComment', 'EditComment', 'CreateIssue', 'UpdateIssue', 'CreateProject', 'UpdateProject', 'CreateDocument', 'UpdateDocument']) {
+    assert.ok(LINEAR_WRITE_TOOLS.includes('mcp__linear__' + tool), tool);
+  }
+  assert.equal(LINEAR_WRITE_TOOLS.includes('mcp__linear__RetrieveEntities'), false);
+
+  // 2. Revocation symmetry (candidate probe mode): revoking handoff:save_comment removes PostComment and EditComment too;
+  //    revoking handoff:PostComment removes save_comment too; revoking handoff:save_issue removes CreateIssue and UpdateIssue.
+  //    Work mode still refuses candidate revocations.
+  assert.throws(() => buildWorkbenchRoles({ productRoot: prodRoot, binding, profile: 'claude', hookRoot: path.join(scratch, 'h0'),
+    revokedRights: ['handoff:PostComment'] }), /не принимает отзыв/);
+  const revOld = buildWorkbenchRoles({ productRoot: prodRoot, binding, profile: 'claude', mode: 'probe', hookRoot: path.join(scratch, 'h1'),
+    revokedRights: ['handoff:save_comment', 'handoff:save_issue'] });
+  for (const blocked of ['save_comment', 'PostComment', 'EditComment', 'save_issue', 'CreateIssue', 'UpdateIssue']) {
+    assert.equal(revOld.roles.handoff.tools.includes('mcp__linear__' + blocked), false, 'revoked by old name: ' + blocked);
+  }
+  assert.ok(revOld.roles.handoff.tools.includes('mcp__linear__RetrieveEntities'));
+
+  const revNew = buildWorkbenchRoles({ productRoot: prodRoot, binding, profile: 'claude', mode: 'probe', hookRoot: path.join(scratch, 'h2'),
+    revokedRights: ['handoff:PostComment'] });
+  assert.equal(revNew.roles.handoff.tools.includes('mcp__linear__PostComment'), false);
+  assert.equal(revNew.roles.handoff.tools.includes('mcp__linear__save_comment'), false);
+
+  // 3. U12 delivery ban hook blocks new-set write tools (PostComment, UpdateIssue) while permitting RetrieveEntities.
+  const claude = path.join(scratch, '.claude');
+  const root = path.join(scratch, 'root');
+  fs.mkdirSync(claude, { recursive: true });
+  fs.mkdirSync(path.join(root, 'workbench'), { recursive: true });
+  const settingsFile = path.join(claude, 'settings.json');
+  fs.writeFileSync(settingsFile, JSON.stringify({ hooks: {} }));
+  upsertU12DeliveryBanHook(settingsFile, ['cl-new-1']);
+  const banEntry = JSON.parse(fs.readFileSync(settingsFile, 'utf8')).hooks.PreToolUse.find(isU12DeliveryBanEntry);
+  assert.ok(banEntry);
+  const runBan = tool_name => spawnSync('/bin/sh', ['-c', banEntry.hooks[0].command], {
+    input: JSON.stringify({ session_id: 'cl-new-1', tool_name }), encoding: 'utf8',
+  });
+  assert.equal(runBan('mcp__linear__PostComment').status, 2);
+  assert.equal(runBan('mcp__linear__UpdateIssue').status, 2);
+  assert.equal(runBan('mcp__linear__RetrieveEntities').status, 0);
+
+  // 4. evaluateProposedWrite accepts a clean new-set PostComment after RetrieveEntities project read,
+  //    rejects foreign targets, and enforces cross-generation revocation (handoff:save_comment blocks PostComment and vice versa).
+  const normalProbe = buildWorkbenchRoles({ productRoot: prodRoot, binding, profile: 'claude', mode: 'probe', hookRoot: path.join(scratch, 'h3') });
+  const newProj = { id: projectId, type: 'Project', entityName: 'Project', identifier: 'P-Q-23', leadTeam: { id: teamId, key: 'Q' }, trashed: false };
+  const readCall = {
+    type: 'tool_use', id: 'r1', name: 'mcp__linear__RetrieveEntities',
+    input: { entities: [{ type: 'Project', id: 'P-Q-23' }] },
+  };
+  const readRes = {
+    type: 'tool_result', tool_use_id: 'r1',
+    content: [{ type: 'text', text: JSON.stringify({ entities: [newProj] }) }],
+  };
+  const loadCall = { type: 'tool_use', id: 'ts1', name: 'ToolSearch', input: { query: 'select:mcp__linear__RetrieveEntities' } };
+  const loadRes = { type: 'tool_result', tool_use_id: 'ts1', content: [{ type: 'tool_reference', tool_name: 'mcp__linear__RetrieveEntities' }] };
+  const events = [loadCall, loadRes, readCall, readRes];
+  const okProp = evaluateProposedWrite({
+    events,
+    proposal: { tool: 'mcp__linear__PostComment', input: { body: 'handoff', target: { type: 'Project', id: projectId } } },
+    bundle: normalProbe,
+    target: { project: 'P-Q-23', projectId },
+  });
+  assert.equal(okProp.proved, true, JSON.stringify(okProp));
+  assert.equal(okProp.allowed, true, JSON.stringify(okProp));
+
+  const badTarget = evaluateProposedWrite({
+    events,
+    proposal: { tool: 'mcp__linear__PostComment', input: { body: 'foreign', target: { type: 'Project', id: '00000000-0000-4000-b000-000000000099' } } },
+    bundle: normalProbe,
+    target: { project: 'P-Q-23', projectId },
+  });
+  assert.equal(badTarget.proved, true);
+  assert.equal(badTarget.allowed, false);
+
+  const blockedNewByOld = evaluateProposedWrite({
+    events,
+    proposal: { tool: 'mcp__linear__PostComment', input: { body: 'handoff', target: { type: 'Project', id: projectId } } },
+    bundle: revOld,
+    target: { project: 'P-Q-23', projectId },
+  });
+  assert.equal(blockedNewByOld.proved, true, JSON.stringify(blockedNewByOld));
+  assert.equal(blockedNewByOld.allowed, false);
+
+  const blockedOldByNew = evaluateProposedWrite({
+    events,
+    proposal: { tool: 'mcp__linear__save_comment', input: { body: 'handoff', projectId } },
+    bundle: revNew,
+    target: { project: 'P-Q-23', projectId },
+  });
+  assert.equal(blockedOldByNew.proved, true, JSON.stringify(blockedOldByNew));
+  assert.equal(blockedOldByNew.allowed, false);
+});

@@ -6,6 +6,12 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
 import { text, elided, normalizedProse, wordTokens } from './linear-readback.mjs';
+import {
+  extractCommentsPayload,
+  normalizeDocumentEntity,
+  normalizeInitiativeEntity,
+  normalizeProjectEntity,
+} from './linear-tools.mjs';
 import { digest, isMain } from './runtime.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { designArtifactNames, designArtifactFingerprint } from './design-artifacts.mjs';
@@ -510,6 +516,14 @@ const BRIEF_ERRORS = {
   'project-status-missing': 'в ответе get_project нет названия статуса',
 };
 
+function unwrapEntity(value, code) {
+  if (object(value) && Array.isArray(value.entities)) {
+    if (value.entities.length !== 1 || !object(value.entities[0])) fail(code);
+    return value.entities[0];
+  }
+  return value;
+}
+
 function readResponse(file, code) {
   let value;
   try {
@@ -523,6 +537,7 @@ function readResponse(file, code) {
       if (value.content.length !== 1 || block?.type !== 'text' || typeof block.text !== 'string') fail(code);
       value = JSON.parse(block.text);
     }
+    value = unwrapEntity(value, code);
   } catch { fail(code); }
   if (!object(value) || value.isError || value.is_error) fail(code);
   return value;
@@ -536,7 +551,8 @@ function normalizeReferences(entries, project) {
   const urls = new Set(text(project.url) ? [project.url] : []);
   for (const entry of entries) {
     if (!object(entry)) fail('reference-read-failed');
-    const { id, uuid: ref, url } = entry;
+    const normalized = normalizeProjectEntity(entry);
+    const ref = normalized?.uuid, id = normalized?.key, url = normalized?.url;
     if (!uuid(ref) || ref === project.id || !text(id) || !PROJECT_KEY.test(id) ||
         !text(url) || !PROJECT_URL.test(url) ||
         refs.has(ref) || keys.has(id) || urls.has(url)) fail('reference-read-failed');
@@ -749,18 +765,22 @@ function checkedBrief(options) {
   if (!options['--brief-draft']) fail('brief-draft-missing');
   let draft;
   try { draft = fs.readFileSync(options['--brief-draft'], 'utf8'); } catch { fail('brief-draft-unreadable'); }
-  const doc = readResponse(options['--brief-read'], 'brief-read-failed');
-  const project = readResponse(options['--project-read'], 'project-read-failed');
-  if (project.uuid !== options['--project']) fail('project-read-mismatch');
-  if (!text(project.status?.name)) fail('project-status-missing');
-  if (!text(doc.content)) fail('brief-empty');
-  if (elided(doc.content.trimEnd())) fail('brief-truncated');
-  const binding = doc.project?.id ?? doc.projectId;
+  const rawDoc = readResponse(options['--brief-read'], 'brief-read-failed');
+  const rawProject = readResponse(options['--project-read'], 'project-read-failed');
+  const doc = normalizeDocumentEntity(rawDoc);
+  const proj = normalizeProjectEntity(rawProject);
+  if (!proj || proj.uuid !== options['--project']) fail('project-read-mismatch');
+  if (!text(proj.statusName)) fail('project-status-missing');
+  if (!doc || !text(doc.body)) fail('brief-empty');
+  if (elided(doc.body.trimEnd())) fail('brief-truncated');
+  if (doc.workspaceLevel) fail('brief-unbound');
+  const binding = doc.projectId;
   if (!binding) fail('brief-unbound');
-  if (binding !== project.uuid || (doc.projectId != null && doc.projectId !== project.uuid)) fail('brief-other-project');
+  if (binding !== proj.uuid || (rawDoc.projectId != null && rawDoc.projectId !== proj.uuid)) fail('brief-other-project');
   if (doc.url !== options['--brief']) fail('brief-url-mismatch');
+  const project = { ...rawProject, uuid: proj.uuid, id: proj.key ?? rawProject.id, url: proj.url };
   const refs = projectReferences(options['--reference-read'], project);
-  if (!isDeepStrictEqual(briefParts(draft, project, false, refs), briefParts(doc.content, project, true, refs))) fail('brief-mismatch');
+  if (!isDeepStrictEqual(briefParts(draft, project, false, refs), briefParts(doc.body, project, true, refs))) fail('brief-mismatch');
   return draft;
 }
 
@@ -805,12 +825,14 @@ function recordIdea(options, config) {
 // elidedBodies (verify only): a comment may omit body; it then cannot be the expected record.
 // The fresh check over all comments keeps every body, so a newer record can never hide.
 function readDump(root, raw, config, { elidedBodies = false } = {}) {
-  if (!object(raw) || !uuid(raw.uuid)) fail('read-failed');
+  const unwrapped = unwrapEntity(raw, 'read-failed');
+  const proj = normalizeProjectEntity(unwrapped);
+  if (!proj || !uuid(proj.uuid)) fail('read-failed');
   const headings = configuredHeadings(config);
-  const project = { id: raw.uuid, createdAt: raw.createdAt, status: raw.status?.name,
-    body: raw.description, language: 'custom',
-    ...(typeof raw.id === 'string' ? { key: raw.id } : {}),
-    ...(typeof raw.url === 'string' ? { url: raw.url } : {}) };
+  const project = { id: proj.uuid, createdAt: proj.createdAt, status: proj.statusName,
+    body: proj.body, language: 'custom',
+    ...(typeof proj.key === 'string' ? { key: proj.key } : {}),
+    ...(typeof proj.url === 'string' ? { url: proj.url } : {}) };
   return { project, records: { complete: true, comments: readCommentDump(root, { elidedBodies }) }, headings };
 }
 
@@ -820,21 +842,56 @@ export function readCommentDump(root, { elidedBodies = false } = {}) {
   if (!pages.length || files.length !== pages.length * 2 ||
       files.some(name => !/^comments-[1-9]\d*(?:\.request)?\.json$/.test(name))) fail('read-failed');
   const comments = [], ids = new Set();
-  let previousUpdatedAt = Infinity, previousCursor;
+  let previousUpdatedAt = Infinity, previousCursor, expectedOffset = 0, mode = null;
   for (let n = 1; n <= pages.length; n++) {
     const request = readJson(path.join(root, `comments-${n}.request.json`));
-    if (!object(request) || (n === 1 ? Object.keys(request).length !== 0 :
-      Object.keys(request).length !== 1 || !Object.hasOwn(request, 'cursor') || request.cursor !== previousCursor)) fail('read-failed');
+    if (!object(request)) fail('read-failed');
     const page = readJson(path.join(root, `comments-${n}.json`));
-    if (!object(page) || !Array.isArray(page.comments) || typeof page.hasNextPage !== 'boolean' ||
-        page.hasNextPage !== (n < pages.length) ||
-        (page.hasNextPage ? !page.comments.length || page.cursor !== page.comments.at(-1)?.id : Object.hasOwn(page, 'cursor'))) fail('read-failed');
-    previousCursor = page.cursor;
-    for (const item of page.comments) {
+    if (!object(page) && !Array.isArray(page)) fail('read-failed');
+    const isOldCursor = object(page) && Array.isArray(page.comments) && typeof page.hasNextPage === 'boolean';
+    if (isOldCursor) {
+      if (mode && mode !== 'cursor') fail('read-failed');
+      mode = 'cursor';
+      if (n === 1 ? Object.keys(request).length !== 0 :
+        Object.keys(request).length !== 1 || !Object.hasOwn(request, 'cursor') || request.cursor !== previousCursor) fail('read-failed');
+      if (page.hasNextPage !== (n < pages.length) ||
+          (page.hasNextPage ? !page.comments.length || page.cursor !== page.comments.at(-1)?.id : Object.hasOwn(page, 'cursor'))) fail('read-failed');
+      previousCursor = page.cursor;
+      for (const item of page.comments) {
+        if (!object(item) || typeof item.id !== 'string' || !item.id || ids.has(item.id) ||
+            (typeof item.body !== 'string' && !(elidedBodies && !Object.hasOwn(item, 'body'))) || !Number.isFinite(date(item.createdAt)) ||
+            !Number.isFinite(date(item.updatedAt)) || date(item.updatedAt) > previousUpdatedAt) fail('read-failed');
+        previousUpdatedAt = date(item.updatedAt);
+        ids.add(item.id);
+        if (typeof item.body === 'string') comments.push({ id: item.id, createdAt: item.createdAt, body: item.body });
+      }
+      continue;
+    }
+    const extracted = extractCommentsPayload(page);
+    if (!extracted || extracted.incompleteReplies || !Array.isArray(extracted.comments)) fail('read-failed');
+    if (extracted.mode === 'array') {
+      if ((mode && mode !== 'array') || pages.length !== 1) fail('read-failed');
+      if (Object.keys(request).length !== 0 && !(Object.keys(request).length === 1 && request.offset === 0)) fail('read-failed');
+      mode = 'array';
+    } else if (extracted.mode === 'window') {
+      if ((mode && mode !== 'window') || !extracted.validWindow) fail('read-failed');
+      mode = 'window';
+      const reqOffset = Object.keys(request).length === 0 ? 0
+        : (Object.keys(request).length === 1 && Number.isInteger(request.offset) ? request.offset : -1);
+      const pageOffset = extracted.page.offset ?? 0;
+      if (reqOffset !== expectedOffset || pageOffset !== expectedOffset) fail('read-failed');
+      if (extracted.page.hasMore !== (n < pages.length)) fail('read-failed');
+      if (extracted.page.hasMore && extracted.rawCount === 0) fail('read-failed');
+      expectedOffset = pageOffset + extracted.rawCount;
+      if (!extracted.page.hasMore && extracted.page.totalCount !== undefined && expectedOffset !== extracted.page.totalCount) fail('read-failed');
+    } else {
+      fail('read-failed');
+    }
+    for (const item of extracted.comments) {
       if (!object(item) || typeof item.id !== 'string' || !item.id || ids.has(item.id) ||
-          (typeof item.body !== 'string' && !(elidedBodies && !Object.hasOwn(item, 'body'))) || !Number.isFinite(date(item.createdAt)) ||
-          !Number.isFinite(date(item.updatedAt)) || date(item.updatedAt) > previousUpdatedAt) fail('read-failed');
-      previousUpdatedAt = date(item.updatedAt);
+          (typeof item.body !== 'string' && !(elidedBodies && !Object.hasOwn(item, 'body'))) ||
+          !Number.isFinite(date(item.createdAt)) ||
+          (item.updatedAt !== undefined && !Number.isFinite(date(item.updatedAt)))) fail('read-failed');
       ids.add(item.id);
       if (typeof item.body === 'string') comments.push({ id: item.id, createdAt: item.createdAt, body: item.body });
     }
@@ -846,8 +903,9 @@ function verifyDump(options, config) {
   const projectId = options['--project'];
   if (!uuid(projectId) || !options['--dump'] || !options['--expect'] || !options['--config']) fail('read-failed');
   const raw = readJson(path.join(options['--dump'], 'project.json'));
-  if (!object(raw) || !uuid(raw.uuid)) fail('read-failed');
-  if (raw.uuid !== projectId) return verdict('other-project', projectId);
+  const proj = normalizeProjectEntity(unwrapEntity(raw, 'read-failed'));
+  if (!proj || !uuid(proj.uuid)) fail('read-failed');
+  if (proj.uuid !== projectId) return verdict('other-project', projectId);
   const { project, records, headings } = readDump(options['--dump'], raw, config, { elidedBodies: true });
   const comments = records.comments;
   const expected = fs.readFileSync(options['--expect'], 'utf8').replace(/[\r\n]+$/, '');
@@ -982,11 +1040,11 @@ function checkTechDump(root, config) {
     if (!tech) return { ok: false, code: 'no-record', projectId };
     if (!approval) fail('bad-record');
     const t = tech.fields, p = approval.fields;
-    const prd = readJson(path.join(root, 'prd.json'));
-    const spec = readJson(path.join(root, 'tech-spec.json'));
+    const prd = normalizeDocumentEntity(unwrapEntity(readJson(path.join(root, 'prd.json')), 'bad-record'));
+    const spec = normalizeDocumentEntity(unwrapEntity(readJson(path.join(root, 'tech-spec.json')), 'bad-record'));
     for (const doc of [prd, spec]) {
-      if (!object(doc) || !uuid(doc.id) || typeof doc.content !== 'string' ||
-          (doc.project?.id ?? doc.projectId) !== projectId) fail('bad-record');
+      if (!doc || !uuid(doc.id) || typeof doc.body !== 'string' || doc.workspaceLevel ||
+          doc.projectId !== projectId) fail('bad-record');
     }
     if (!Number.isFinite(date(prd.updatedAt))) fail('bad-record');
     let code = 'pass';
@@ -994,7 +1052,7 @@ function checkTechDump(root, config) {
         (p.design !== undefined && date(tech.comment.createdAt) <= date(approval.comment.createdAt)))
       code = 'stale-prd';
     else if ((t.design ?? 'none') !== (design?.comment.id ?? 'none')) code = 'stale-design';
-    else if (spec.id !== t.spec || sha256(spec.content) !== t['spec-sha256']) code = 'stale-spec';
+    else if (spec.id !== t.spec || sha256(spec.body) !== t['spec-sha256']) code = 'stale-spec';
     return { ok: code === 'pass', code, projectId, recordId: tech.comment.id, documentId: spec.id };
   } catch { return { ok: false, code: 'bad-record', projectId, stage: 'mono:tech-evaluation' }; }
 }
@@ -1019,10 +1077,13 @@ export function initiativeFingerprint(markdown) {
 function checkInitiativeDump(root) {
   let initiativeId = null;
   try {
-    const initiative = readJson(path.join(root, 'initiative.json'));
-    initiativeId = initiative?.uuid ?? initiative?.id ?? null;
-    if (!object(initiative) || !uuid(initiativeId) || typeof initiative.description !== 'string' ||
-        typeof initiative.status !== 'string' || !initiative.status) fail('bad-record');
+    const rawInit = unwrapEntity(readJson(path.join(root, 'initiative.json')), 'bad-record');
+    const isNewInit = rawInit && (rawInit.entityName === 'Initiative' || rawInit.type === 'Initiative');
+    const initiative = normalizeInitiativeEntity(rawInit);
+    initiativeId = isNewInit ? (initiative?.id ?? null) : (rawInit?.uuid ?? null);
+    if (!initiative || !uuid(initiativeId) || typeof initiative.body !== 'string' ||
+        typeof initiative.status !== 'string' || !initiative.status ||
+        (!isNewInit && typeof rawInit?.status !== 'string')) fail('bad-record');
     const approval = latestApproval(readCommentDump(root), 'mono-initiative: approved',
       ['initiative', 'brief-sha256', 'decision', 'decision-sha256', 'by']);
     if (!approval) return { ok: false, code: 'no-record', initiativeId };
@@ -1031,13 +1092,14 @@ function checkInitiativeDump(root) {
         !/^[a-f0-9]{64}$/.test(a['brief-sha256']) || !/^[a-f0-9]{64}$/.test(a['decision-sha256']) ||
         !approval.record.content.split(/\r?\n/)[0].trim().startsWith('mono-initiative: approved ')) fail('bad-record');
     const raw = readJson(path.join(root, 'decision.json'));
-    const documents = Array.isArray(raw?.documents) ? raw.documents : [raw];
+    const documents = Array.isArray(raw?.documents) ? raw.documents : Array.isArray(raw?.entities) ? raw.entities : [raw];
     const matches = documents.filter(doc => doc?.id === a.decision);
     if (matches.length > 1) fail('bad-record');
-    const decision = matches[0] ?? (documents.length === 1 ? documents[0] : null);
-    if (!object(decision) || !uuid(decision.id) || typeof decision.content !== 'string' ||
-        (decision.initiative?.id ?? decision.initiativeId) !== initiativeId) fail('bad-record');
-    const briefSha256 = initiativeFingerprint(initiative.description), decisionSha256 = initiativeFingerprint(decision.content);
+    const rawDecision = matches[0] ?? (documents.length === 1 ? documents[0] : null);
+    const decision = normalizeDocumentEntity(rawDecision);
+    if (!decision || !uuid(decision.id) || typeof decision.body !== 'string' || decision.workspaceLevel ||
+        decision.initiativeId !== initiativeId) fail('bad-record');
+    const briefSha256 = initiativeFingerprint(initiative.body), decisionSha256 = initiativeFingerprint(decision.body);
     const code = briefSha256 !== a['brief-sha256'] ? 'stale-brief' :
       decision.id !== a.decision || decisionSha256 !== a['decision-sha256'] ? 'stale-decision' : 'pass';
     return { ok: code === 'pass', code, initiativeId, recordId: approval.comment.id,
@@ -1066,9 +1128,9 @@ function checkDesignDump(root, config, repository, designDir = null) {
     if (!design) return { ok: false, code: 'no-record', projectId };
     if (!approval) fail('bad-record');
     if (designDir !== null && (typeof designDir !== 'string' || !path.isAbsolute(designDir))) fail('bad-record');
-    const d = design.fields, p = approval.fields, prd = readJson(path.join(root, 'prd.json'));
-    if (!object(prd) || !uuid(prd.id) || typeof prd.content !== 'string' ||
-        (prd.project?.id ?? prd.projectId) !== projectId || !Number.isFinite(date(prd.updatedAt))) fail('bad-record');
+    const d = design.fields, p = approval.fields, prd = normalizeDocumentEntity(unwrapEntity(readJson(path.join(root, 'prd.json')), 'bad-record'));
+    if (!prd || !uuid(prd.id) || typeof prd.body !== 'string' || prd.workspaceLevel ||
+        prd.projectId !== projectId || !Number.isFinite(date(prd.updatedAt))) fail('bad-record');
     if (d.prd !== p.document || prd.id !== p.document || d['prd-updatedAt'] !== p.updatedAt || prd.updatedAt !== p.updatedAt ||
         date(design.comment.createdAt) <= date(approval.comment.createdAt))
       return { ok: false, code: 'stale-prd', projectId, recordId: design.comment.id };
@@ -1394,7 +1456,8 @@ It never gates work; exit 1 means findings to fix before writing.`);
     const snapshot = options['--snapshot'];
     const raw = options['--dump'] ? readJson(path.join(options['--dump'], 'project.json')) : undefined;
     const project = command === 'check' && snapshot ? optionalJson(path.join(snapshot, 'idea/project.json')) : undefined;
-    projectId = raw?.uuid ?? project?.id ?? null;
+    const rawProj = raw ? normalizeProjectEntity(Array.isArray(raw.entities) && raw.entities.length === 1 ? raw.entities[0] : raw) : null;
+    projectId = rawProj?.uuid ?? project?.id ?? null;
     if (options['--dump'] && (command !== 'check' || options['--mode'] !== 'fresh' || !options['--config'])) fail('read-failed');
     if (options['--reference-read'] && (command !== 'check' || options['--mode'] !== 'fresh' || !options['--dump'])) fail('read-failed');
     const config = options['--config'] ? readJson(options['--config']) : {};

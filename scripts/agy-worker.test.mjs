@@ -1722,3 +1722,68 @@ test("regression(13): spawnWorker and resumeWorker run read-only workerGrants ou
   assert.equal(readsUnderLock, 0, "resumeWorker must NOT re-run workerGrants under launch.lock when local grants did not drift");
   assert.equal(await waitForExit(resumed.pid), true);
 });
+
+test("worker-deaths confirmedLinearWrites handles new Linear MCP tool set and mixed old/new writes across agy, Claude, and Codex", () => {
+  const issue = "AGY-22";
+  const issueUuid = "00000000-0000-4000-a000-000000000022";
+  const commentUuid = "00000000-0000-4000-a000-000000000099";
+  const updatedAt = "2026-12-22T01:00:00Z";
+  const newIssue = {
+    id: issueUuid, identifier: issue, entityName: "Issue",
+    status: { id: "s1", name: "In Progress" }, updatedAt,
+  };
+  const newComment = { id: commentUuid, body: "New progress comment", entityName: "Comment" };
+
+  // 1. Antigravity step_update events with new-set UpdateIssue + RetrieveEntities and PostComment + RetrieveEntities(comments).
+  const agyCall = (idx, toolName, output) => JSON.stringify({
+    event: "step_update",
+    step_update: {
+      conversation_id: "cid-22", step_index: idx, state: "DONE", step_type: "tool", tool_name: "call_mcp_tool",
+      tool_info: { name: "call_mcp_tool", parameters: { ServerName: "linear", ToolName: toolName, Arguments: {} }, output: JSON.stringify(output) },
+    },
+  });
+  const agyUpdate = agyCall(1, "UpdateIssue", newIssue);
+  const agyRead = agyCall(2, "RetrieveEntities", { entities: [newIssue] });
+  const agyMismatch = agyCall(2, "RetrieveEntities", { entities: [{ ...newIssue, status: { id: "s2", name: "Todo" } }] });
+  assert.deepEqual(confirmedLinearWrites(agyUpdate, issue), []);
+  assert.deepEqual(confirmedLinearWrites(`${agyUpdate}\n${agyMismatch}`, issue), []);
+  assert.equal(confirmedLinearWrites(`${agyUpdate}\n${agyRead}`, issue).length, 1);
+
+  const agyPost = agyCall(3, "PostComment", newComment);
+  const agyReadComments = agyCall(4, "RetrieveEntities", {
+    entities: [{ ...newIssue, comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [newComment] } }],
+  });
+  assert.equal(confirmedLinearWrites(`${agyPost}\n${agyReadComments}`, issue).length, 1);
+
+  // 2. Mixed-set: old save_issue confirmed by new RetrieveEntities, and new PostComment confirmed by old list_comments.
+  const oldSave = agyCall(5, "save_issue", { id: issue, uuid: issueUuid, status: "In Progress", updatedAt });
+  const oldList = agyCall(6, "list_comments", { comments: [newComment], hasNextPage: false });
+  assert.equal(confirmedLinearWrites(`${oldSave}\n${agyRead}`, issue).length, 1);
+  assert.equal(confirmedLinearWrites(`${agyPost}\n${oldList}`, issue).length, 1);
+
+  // 3. Claude assistant/user events with new-set tools.
+  const claudePair = (id, tool, out) => [
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name: `mcp__linear__${tool}`, input: {} }] } }),
+    JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: JSON.stringify(out) }] } }),
+  ].join("\n");
+  const claudeLog = [
+    claudePair("u1", "UpdateIssue", newIssue),
+    claudePair("r1", "RetrieveEntities", { entities: [newIssue] }),
+    claudePair("c1", "PostComment", newComment),
+    claudePair("r2", "RetrieveEntities", { entities: [{ ...newIssue, comments: [newComment] }] }),
+  ].join("\n");
+  assert.equal(confirmedLinearWrites(claudeLog, issue).length, 2);
+
+  // 4. Codex mcp_tool_call events with new-set tools.
+  const codexCall = (tool, out) => JSON.stringify({
+    type: "item.completed",
+    item: { type: "mcp_tool_call", status: "completed", server: "linear", tool, result: { structured_content: out } },
+  });
+  const codexLog = [
+    codexCall("UpdateIssue", newIssue),
+    codexCall("RetrieveEntities", { entities: [newIssue] }),
+    codexCall("PostComment", newComment),
+    codexCall("RetrieveEntities", { entities: [newComment] }),
+  ].join("\n");
+  assert.equal(confirmedLinearWrites(codexLog, issue).length, 2);
+});

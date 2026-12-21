@@ -7,6 +7,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { commentsPath, decisionScratch, protectedInput, workerGrants } from "../decision-storage.mjs";
 import { execFileSync } from "node:child_process";
+import { extractCommentsPayload } from "../linear-tools.mjs";
 import { fileURLToPath } from "node:url";
 import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, syncDir, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, MODEL_CAUSE, INFRA_CAUSES, resolvedLocation } from "../runtime.mjs";
 import { configParseDeath } from "../transports/codex-linear.mjs";
@@ -99,7 +100,9 @@ export function verifyIssueOnlyOwner(lane, commentsFile, configFile, { root, sou
   if (!path.isAbsolute(commentsFile ?? "")) throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh list_comments read of the Issue");
   workerWritableRoots = [...workerWritableRoots, ...workerGrants(root)];
   if (sourceComments !== undefined) commentsPath(sourceComments, "--source-comments", workerWritableRoots);
-  const read = readJson(commentsPath(commentsFile, "--owner-comments", workerWritableRoots)), comments = Array.isArray(read) ? read : read?.comments;
+  const read = readJson(commentsPath(commentsFile, "--owner-comments", workerWritableRoots));
+  const extracted = extractCommentsPayload(read);
+  const comments = extracted?.complete ? extracted.comments : null;
   if (!Array.isArray(comments)) throw new Error("owner approval: --owner-comments must hold the Issue's comments");
   protectedInput(configFile, "--config", workerWritableRoots);
   const fingerprint = typeof lane?.fingerprint === "string" ? lane.fingerprint.trim() : "";

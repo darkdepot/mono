@@ -23,6 +23,12 @@ import {
 const output = value => console.log(typeof value === 'string' ? value : JSON.stringify(value));
 const token = () => randomBytes(24).toString('hex');
 const readTool = 'mcp__linear__get_project';
+const readTools = new Set(['mcp__linear__get_project', 'mcp__linear__RetrieveEntities']);
+const matchesProjectRead = (call, project, projectId) =>
+  (call.name === readTool && isDeepStrictEqual(call.input, { query: project })) ||
+  (call.name === 'mcp__linear__RetrieveEntities' && Array.isArray(call.input?.entities) &&
+    call.input.entities.length === 1 && call.input.entities[0]?.type === 'Project' &&
+    [project, projectId].filter(Boolean).includes(call.input.entities[0].id));
 const identify = ({ claude, workbench }) => ({ claude, workbench });
 const resultsOnly = body => Array.isArray(body) && body.length > 0 && body.every(part => part.type === 'tool_result');
 
@@ -142,7 +148,7 @@ function verifyChat(m, input, budget = processBudget()) {
 
 function order(m, s, view) {
   const { main, events, chain } = view;
-  const reads = events.filter(e => e.name === readTool);
+  const reads = events.filter(e => readTools.has(e.name));
   need(reads.length === 1 && events.indexOf(reads[0]) >= chain.endIndex,
     'нет отдельного чтения после принятия');
   const target = m.bundle.binding.probe;
@@ -185,8 +191,8 @@ function agentProof(m, s, view) {
     const rows = read(base + '.jsonl').trim().split('\n').map(line => JSON.parse(line));
     const { events } = timeline(rows, m.test.claude, m.test.cwd, id);
     need(!events.some(e => e.type === 'tool_result' && e.is_error), 'отказ инструмента в помощнике');
-    const reads = events.filter(e => e.name === readTool);
-    need(reads.length === 1 && reads[0].input.query === m.bundle.binding.probe.project,
+    const reads = events.filter(e => readTools.has(e.name));
+    need(reads.length === 1 && matchesProjectRead(reads[0], m.bundle.binding.probe.project, m.bundle.binding.probe.projectId),
       'нет точного чтения роли');
     // inspect already requires the final assistant turn and handback result.
     const last = rows.findLast(row => row.type === 'assistant');
@@ -276,7 +282,7 @@ function afterAdoption(m, s, view, call, proof) {
   if (s.hold) need(s.during && (s.denied ? !s.seen && exact('seen ' + s.challenge) : exact('check')),
     'только проверка отказа в том же ходе');
   if (proof.targetSearch(call)) return;
-  if (call.name === readTool && isDeepStrictEqual(call.input, { query: m.bundle.binding.probe.project })) return;
+  if (matchesProjectRead(call, m.bundle.binding.probe.project, m.bundle.binding.probe.projectId)) return;
   if (exact('order')) return;
   if (call.name === 'Agent' && !s.launch && Object.keys(call.input).every(k =>
       ['description', 'subagent_type', 'prompt'].includes(k) || k === 'run_in_background' && call.input[k] === false)) {

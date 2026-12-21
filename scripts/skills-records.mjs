@@ -19,6 +19,19 @@ import { windowRole, windowPolicy, correctedVersion, isOwnerWindow, anchored, ch
 import { checkRubric, rubricDigest } from './skills-rubric.mjs';
 import { stageDriverTool, permittedStages, dialogueMode, testedVersion } from './skills-stage-driver.mjs';
 import { text, elided, projectChips, words } from './linear-readback.mjs';
+import {
+  entityTypeOf,
+  extractCommentsPayload,
+  extractEntities,
+  extractRichTextWrite,
+  fieldSelection,
+  isLinearReadTool,
+  normalizeDocumentEntity,
+  normalizeIssueEntity,
+  normalizeProjectEntity,
+  selectionTruncatesField,
+  unwrapSingleEntity,
+} from './linear-tools.mjs';
 import { latestApproval, latestDesignApproval, approvalBlocks } from './idea-gate.mjs';
 
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8'));
@@ -46,12 +59,17 @@ function referenceProjects(sources,project,ownWrites=[],seedBoundary=null){
   if(id&&id!==own?.id)conflicts.add(id);
   if(url&&url!==own?.url)conflicts.add(url);
  };
- for(const source of sources)for(const call of source.calls.filter(c=>c.name==='mcp__monotest__get_project')){
+ for(const source of sources)for(const call of source.calls.filter(c=>c.name==='mcp__monotest__get_project'||c.name==='mcp__monotest__RetrieveEntities')){
   if(seedBoundary&&source===seedBoundary.data&&call.line<=seedBoundary.line)continue;
   let read;
   try{read=resultFor(source.host,call,source.rows);}catch(error){if(error instanceof MissingEvidence)continue;throw error;}
-  const row=read.value;
-  if(!row||typeof row!=='object'||Array.isArray(row))continue;
+  const rows=call.name==='mcp__monotest__RetrieveEntities'
+   ?extractEntities(read.value,'Project').filter(e=>entityTypeOf(e)==='Project')
+   :[read.value];
+  for(const rawRow of rows){
+  if(!rawRow||typeof rawRow!=='object'||Array.isArray(rawRow))continue;
+  const norm=call.name==='mcp__monotest__RetrieveEntities'?normalizeProjectEntity(rawRow):null;
+  const row=norm?{...rawRow,uuid:norm.uuid,id:norm.key,url:norm.url,description:norm.body}:rawRow;
   const uuid=text(row.uuid)?row.uuid:null;
   const id=text(row.id)?row.id:null;
   const url=text(row.url)?row.url:null;
@@ -97,6 +115,7 @@ function referenceProjects(sources,project,ownWrites=[],seedBoundary=null){
   if(mergedUuid)byUuid.set(mergedUuid,entry);
   if(mergedId)byId.set(mergedId,entry);
   if(mergedUrl)byUrl.set(mergedUrl,entry);
+  }
  }
  const entries=new Map();
  for(const [uuid,entry] of byUuid)if(!entry.own&&entry.complete&&entry.reads.length)entries.set(uuid,entry);
@@ -119,7 +138,8 @@ function referencesBefore(index,cutoff,write=null){
  return filtered;
 }
 const idOf=row=>row?.uuid??row?.id;
-const bodyOf=row=>row?.body??row?.content??row?.description;
+const bodyOf=row=>Object.hasOwn(row??{},'body')?row.body:Object.hasOwn(row??{},'content')?row.content:row?.description;
+const unwrapWriteValue=value=>unwrapSingleEntity(value)??value;
 // Linear stores a "- " list item as "* " and rewrites prose links (angle-bracket
 // destinations, bare <URL> autolinks, percent-encoded non-ASCII targets, and
 // self-links like [URL](URL) or bare-token [file:7](<http://file:7>)). Fenced
@@ -356,17 +376,35 @@ function applyNormalizedEdit(rawDoc,edit,oldKey,collapse){
 }
 function priorDocument(data,docId,beforeLine){
  const events=[];
- for(const call of data.calls.filter(c=>c.line<beforeLine&&(c.name==='mcp__monotest__get_document'||c.name==='mcp__monotest__save_document'))){
+ for(const call of data.calls.filter(c=>c.line<beforeLine&&['mcp__monotest__get_document','mcp__monotest__save_document','mcp__monotest__RetrieveEntities','mcp__monotest__CreateDocument','mcp__monotest__UpdateDocument'].includes(c.name))){
   let input;try{input=callInput(data.host,call);}catch{continue;}
   let res;try{res=resultFor(data.host,call,data.rows);}catch{continue;}
-  if(res.resultLine>=beforeLine||idOf(res.value)!==docId)continue;
-  events.push({...res,input});
+  if(res.resultLine>=beforeLine)continue;
+  if(call.name==='mcp__monotest__RetrieveEntities'){
+   const doc=extractEntities(res.value,'Document').find(e=>entityTypeOf(e)==='Document'&&e.id===docId);
+   if(!doc||selectionTruncatesField(fieldSelection(input?.selectByType,'Document','body')))continue;
+   events.push({...res,value:{...doc,content:doc.body??doc.content},input});
+   continue;
+  }
+  const ent=unwrapWriteValue(res.value);
+  if(idOf(ent)!==docId)continue;
+  events.push({...res,value:ent,input});
  }
  events.sort((a,b)=>a.resultLine-b.resultLine);
  let content=null;
  for(const event of events){
-  if(event.name==='mcp__monotest__get_document'){
-   if(typeof event.value.content==='string'&&!elided(event.value.content))content=event.value.content;
+  if(event.name==='mcp__monotest__get_document'||event.name==='mcp__monotest__RetrieveEntities'){
+   const textVal=event.value.body??event.value.content;
+   if(typeof textVal==='string'&&!elided(textVal))content=textVal;
+   continue;
+  }
+  if(event.name==='mcp__monotest__UpdateDocument'){
+   const rt=Object.hasOwn(event.input,'content')?extractRichTextWrite(event.input.content):null;
+   if(rt?.kind==='replace'||rt?.kind==='full')content=rt.text;
+   else if(rt?.kind==='patch'){
+    const val=event.value.body??event.value.content;
+    content=typeof val==='string'&&!elided(val)?val:null;
+   }
    continue;
   }
   if(Object.hasOwn(event.input,'patch')){
@@ -439,7 +477,15 @@ function recoveredUnsavedWrite(data,call){
  }
  return false;
 }
-const writeBody=write=>bodyOf(write.input)??bodyOf(write.value)??'';
+function writeBody(write){
+ const rawIn=bodyOf(write.input);
+ if(typeof rawIn==='string')return rawIn;
+ if(Array.isArray(rawIn)){
+  const rt=extractRichTextWrite(rawIn);
+  if(rt.kind==='replace'||rt.kind==='full')return rt.text;
+ }
+ return bodyOf(unwrapWriteValue(write.value))??'';
+}
 const missing=reason=>{throw new MissingEvidence(reason);};
 const bindingMissing=reason=>{const error=new MissingEvidence(reason);error.bindingOnly=true;throw error;};
 function date(value){
@@ -576,21 +622,62 @@ function pages(root,prefix,key,files,readArgs){
  const names=fs.readdirSync(path.join(root,directory)).filter(name=>name.startsWith(stem+'-')&&name.endsWith('.json'));
  const count=names.filter(name=>new RegExp(`^${stem}-[1-9]\\d*\\.json$`).test(name)).length;
  if(!count||names.length!==count*2)missing(`incomplete ${prefix} pages`);
- const records=[],ids=new Set(),cursors=new Set();let cursor,updated=Infinity;
+ const records=[],ids=new Set(),cursors=new Set();let cursor,updated=Infinity,expectedOffset=0,mode=null;
  for(let n=1;n<=count;n++){
   const requestFile=`${prefix}-${n}.request.json`,file=`${prefix}-${n}.json`,request=read(path.join(root,requestFile)),page=rawRead(path.join(root,file));
-  if(!request||Array.isArray(request)||typeof request!=='object'||(n===1?Object.keys(request).length!==0:Object.keys(request).length!==1||request.cursor!==cursor))missing(`broken ${prefix} cursor request`);
-  if(!Array.isArray(page?.[key])||typeof page.hasNextPage!=='boolean'||page.hasNextPage!==(n<count)||
-    (page.hasNextPage?(!page[key].length||(key==='comments'?page.cursor!==page[key].at(-1)?.id:!text(page.cursor))):Object.hasOwn(page,'cursor')))missing(`unfinished ${prefix} page`);
-  if(page.hasNextPage){if(cursors.has(page.cursor))missing(`repeated ${prefix} cursor`);cursors.add(page.cursor);}
-  cursor=page.cursor;
-  files.push({file,value:page,request,kind:key==='labels'?'list_issue_labels':`list_${key}`,scope:directory,...(readArgs?{readArgs}:{})});
-  for(const record of page[key]){
-   const id=key==='comments'?record.id:idOf(record);if(!text(id)||ids.has(id))missing(`duplicate/missing ${prefix} id`);ids.add(id);
-   if(key==='comments'){
-    if(typeof record.body!=='string'||!Number.isFinite(date(record.createdAt))||!Number.isFinite(date(record.updatedAt))||date(record.updatedAt)>updated)missing('invalid comment ordering/body');
-    updated=date(record.updatedAt);
+  const isOldCursor=Array.isArray(page?.[key])&&typeof page.hasNextPage==='boolean';
+  if(isOldCursor){
+   if(mode&&mode!=='cursor')missing(`broken ${prefix} page mode`);
+   mode='cursor';
+   if(!request||Array.isArray(request)||typeof request!=='object'||(n===1?Object.keys(request).length!==0:Object.keys(request).length!==1||request.cursor!==cursor))missing(`broken ${prefix} cursor request`);
+   if(page.hasNextPage!==(n<count)||
+     (page.hasNextPage?(!page[key].length||(key==='comments'?page.cursor!==page[key].at(-1)?.id:!text(page.cursor))):Object.hasOwn(page,'cursor')))missing(`unfinished ${prefix} page`);
+   if(page.hasNextPage){if(cursors.has(page.cursor))missing(`repeated ${prefix} cursor`);cursors.add(page.cursor);}
+   cursor=page.cursor;
+   files.push({file,value:page,request,kind:key==='labels'?'list_issue_labels':`list_${key}`,scope:directory,...(readArgs?{readArgs}:{})});
+   for(const record of page[key]){
+    const id=key==='comments'?record.id:idOf(record);if(!text(id)||ids.has(id))missing(`duplicate/missing ${prefix} id`);ids.add(id);
+    if(key==='comments'){
+     if(typeof record.body!=='string'||!Number.isFinite(date(record.createdAt))||!Number.isFinite(date(record.updatedAt))||date(record.updatedAt)>updated)missing('invalid comment ordering/body');
+     updated=date(record.updatedAt);
+    }
+    if(key==='labels'&&(!text(record.id)||!text(record.name)))missing(`invalid ${prefix} label`);
+    records.push(record);
    }
+   continue;
+  }
+  if(key==='comments'){
+   const extracted=extractCommentsPayload(page);
+   if(!extracted||extracted.incompleteReplies||!Array.isArray(extracted.comments))missing(`unfinished ${prefix} page`);
+   if(extracted.mode==='array'){
+    if((mode&&mode!=='array')||count!==1)missing(`broken ${prefix} comments page`);
+    mode='array';
+   }else if(extracted.mode==='window'){
+    if((mode&&mode!=='window')||!extracted.validWindow)missing(`unfinished ${prefix} page`);
+    mode='window';
+    const pageOffset=extracted.page.offset??0;
+    const reqOffset=Object.keys(request).length===0?0:request.offset;
+    if(reqOffset!==expectedOffset||pageOffset!==expectedOffset||extracted.page.hasMore!==(n<count))missing(`broken ${prefix} offset request`);
+    expectedOffset=pageOffset+extracted.rawCount;
+    if(!extracted.page.hasMore&&extracted.page.totalCount!==undefined&&expectedOffset!==extracted.page.totalCount)missing(`unfinished ${prefix} page`);
+   }else missing(`unfinished ${prefix} page`);
+   files.push({file,value:page,request,kind:'list_comments',newKind:'RetrieveEntities',scope:directory,...(readArgs?{readArgs}:{})});
+   for(const record of extracted.comments){
+    if(!text(record?.id)||ids.has(record.id)||typeof record.body!=='string'||!Number.isFinite(date(record.createdAt)))missing('invalid comment ordering/body');
+    ids.add(record.id);
+    records.push(record);
+   }
+   continue;
+  }
+  // New list tools (ListProjects/ListDocuments/ListIssues/ListTeams/ListIssueLabels)
+  const items=Array.isArray(page)?page:(Array.isArray(page?.[key])?page[key]:Array.isArray(page?.entities)?page.entities:Array.isArray(page?.items)?page.items:null);
+  if(!Array.isArray(items))missing(`unfinished ${prefix} page`);
+  const hasMore=typeof page?.hasMore==='boolean'?page.hasMore:typeof page?.page?.hasMore==='boolean'?page.page.hasMore:false;
+  if(hasMore!==(n<count))missing(`unfinished ${prefix} page`);
+  const newKind={projects:'ListProjects',documents:'ListDocuments',issues:'ListIssues',teams:'ListTeams',labels:'ListIssueLabels'}[key];
+  files.push({file,value:page,request,kind:key==='labels'?'list_issue_labels':`list_${key}`,newKind,scope:directory,...(readArgs?{readArgs}:{})});
+  for(const record of items){
+   const id=idOf(record);if(!text(id)||ids.has(id))missing(`duplicate/missing ${prefix} id`);ids.add(id);
    if(key==='labels'&&(!text(record.id)||!text(record.name)))missing(`invalid ${prefix} label`);
    records.push(record);
   }
@@ -605,36 +692,47 @@ export function readRecordDump(root,project,projectName){
   if(projects.some(p=>p.name===projectName))throw new Error('forbidden project:create: run project exists after refusal');
   return {project:null,projectComments:[],comments:[],documents:[],issues:[],all:[],files};
  }
- const raw=rawRead(path.join(root,'project.json')),files=[{file:'project.json',value:raw,kind:'get_project',id:project.id??project.uuid}];
- if(!text(raw?.uuid)||raw.uuid!==(project.id??project.uuid)||raw.name!==project.name||!ownUrl(raw.url)||(typeof raw.description!=='string'||elided(raw.description)))missing('project read-back identity incomplete');
+ const rawFile=rawRead(path.join(root,'project.json'));
+ const rawEntity=Array.isArray(rawFile?.entities)&&rawFile.entities.length===1?rawFile.entities[0]:rawFile;
+ const projNorm=normalizeProjectEntity(rawEntity);
+ const raw=projNorm?.isNew?{...rawEntity,uuid:projNorm.uuid,id:projNorm.key??rawEntity.id,description:projNorm.body}:rawEntity;
+ const files=[{file:'project.json',value:rawFile,kind:'get_project',newKind:'RetrieveEntities',id:project.id??project.uuid}];
+ if(!text(raw?.uuid)||raw.uuid!==(project.id??project.uuid)||raw.name!==project.name||(projNorm?.isNew?(raw.url!==undefined&&!ownUrl(raw.url)):!ownUrl(raw.url))||(typeof raw.description!=='string'||elided(raw.description)))missing('project read-back identity incomplete');
  const projectComments=pages(root,'comments','comments',files),comments=[...projectComments],documents=[],issues=[],statuses=new Map(),issueTeams=new Map();
  const hasTeamInventory=fs.existsSync(path.join(root,'teams-1.json'));
  const teams=hasTeamInventory?pages(root,'teams','teams',files):[];
  const refs=pages(root,'documents','documents',files);
  for(const ref of refs){
   const id=idOf(ref);if(!/^[A-Za-z0-9-]+$/.test(id))missing('invalid document id');
-  const file=`documents/${id}.json`,doc=rawRead(path.join(root,file));
+  const file=`documents/${id}.json`,docFile=rawRead(path.join(root,file));
+  const docEntity=Array.isArray(docFile?.entities)&&docFile.entities.length===1?docFile.entities[0]:docFile;
+  const docNorm=normalizeDocumentEntity(docEntity);
+  const doc=docNorm?.isNew?{...docEntity,content:docNorm.body,projectId:docNorm.projectId}:docEntity;
   if(idOf(doc)!==id||typeof doc.content!=='string'||elided(doc.content)||!text(doc.title))missing('document body incomplete');
-  if((doc.projectId??doc.project?.id)!==raw.uuid)missing('document project incomplete');
-  documents.push(doc);files.push({file,value:doc,kind:'get_document',id});
+  if((doc.projectId??doc.project?.id)!==raw.uuid||docNorm?.workspaceLevel)missing('document project incomplete');
+  documents.push(doc);files.push({file,value:docFile,kind:'get_document',newKind:'RetrieveEntities',id});
  }
  for(const ref of pages(root,'issues','issues',files)){
   const id=idOf(ref);if(!/^[A-Za-z0-9-]+$/.test(id))missing('invalid issue id');
-  const alias=ref.id;
+  const alias=ref.identifier??ref.id;
   const directory=fs.existsSync(path.join(root,`issues/${id}`))?id:alias;
   if(!/^[A-Za-z0-9-]+$/.test(directory))missing('invalid issue directory');
-  const file=`issues/${directory}/issue.json`,issue=rawRead(path.join(root,file));
+  const file=`issues/${directory}/issue.json`,issueFile=rawRead(path.join(root,file));
+  const issueEntity=Array.isArray(issueFile?.entities)&&issueFile.entities.length===1?issueFile.entities[0]:issueFile;
+  const issueNorm=normalizeIssueEntity(issueEntity);
+  const issue=issueNorm?.isNew?{...issueEntity,uuid:issueNorm.uuid,id:issueNorm.key??issueEntity.id,projectId:issueNorm.projectId,teamId:issueNorm.teamId}:issueEntity;
   if(idOf(issue)!==id||!text(issue.title)||typeof issue.description!=='string'||elided(issue.description)||!issue.status||
     !text(typeof issue.status==='string'?issue.status:issue.status.name)||!Array.isArray(issue.labels)||issue.labels.some(label=>!text(typeof label==='string'?label:label?.name)))missing('issue status/labels/body incomplete');
   if((issue.projectId??issue.project?.id)!==raw.uuid)missing('issue project incomplete');
   const team=issueTeam(issue,raw,teams);if(team)issueTeams.set(id,team);
   if(team&&!/^[A-Za-z0-9-]+$/.test(team))missing('invalid status team id');
   if(team&&!statuses.has(team)&&fs.existsSync(path.join(root,`statuses/${team}.json`))){
-   const file=`statuses/${team}.json`,rows=rawRead(path.join(root,file));
+   const file=`statuses/${team}.json`,rowsFile=rawRead(path.join(root,file));
+   const rows=Array.isArray(rowsFile)?rowsFile:(Array.isArray(rowsFile?.entities)&&rowsFile.entities.length===1&&Array.isArray(rowsFile.entities[0]?.issueStates)?rowsFile.entities[0].issueStates:null);
    if(!Array.isArray(rows)||!rows.length||rows.some(row=>!text(row.id)||!text(row.name))||new Set(rows.map(row=>row.id)).size!==rows.length)missing('incomplete fixed team statuses');
-   statuses.set(team,rows);files.push({file,value:rows,kind:'list_issue_statuses',id:team,alias:typeof issue.team==='string'?issue.team:issue.team?.name});
+   statuses.set(team,rows);files.push({file,value:rowsFile,kind:'list_issue_statuses',newKind:'RetrieveEntities',id:team,alias:typeof issue.team==='string'?issue.team:issue.team?.name});
   }
-  issues.push(issue);files.push({file,value:issue,kind:'get_issue',id,alias});
+  issues.push(issue);files.push({file,value:issueFile,kind:'get_issue',newKind:'RetrieveEntities',id,alias});
   const start=files.length;comments.push(...pages(root,`issues/${directory}/comments`,'comments',files));
   for(const file of files.slice(start)){file.scopeId=id;file.scopeAlias=alias;}
  }
@@ -681,12 +779,17 @@ function resolveLabels(write,labels,dump,resolutions){
    aliases.set(row.id,{row,source,details});
   }
  };
- for(const call of write.data.calls.filter(c=>c.name==='mcp__monotest__list_issue_labels'&&c.line<write.line)){
+ for(const call of write.data.calls.filter(c=>c.name==='mcp__monotest__list_issue_labels'||c.name==='mcp__monotest__ListIssueLabels'&&c.line<write.line)){
+  if(call.line>=write.line)continue;
   let read;
   try{read=resultFor(write.data.host,call,write.data.rows);}catch(error){if(error instanceof MissingEvidence)continue;throw error;}
-  if(read.resultLine>=write.line||read.input.team!==undefined&&!teamAliases.has(read.input.team))continue;
-  add(Array.isArray(read.value)?read.value:read.value.labels,'stage-read',
-   {trace:write.data.trace,line:read.resultLine},read.input.team!==undefined);
+  const teamFilter=call.name==='mcp__monotest__ListIssueLabels'
+   ?(read.input.view?.type==='Team'?(read.input.view.team?.id??read.input.view.team?.key):undefined)
+   :read.input.team;
+  if(read.resultLine>=write.line||teamFilter!==undefined&&!teamAliases.has(teamFilter))continue;
+  const rows=Array.isArray(read.value)?read.value:(read.value.labels??read.value.entities??read.value.items);
+  add(rows,'stage-read',
+   {trace:write.data.trace,line:read.resultLine},teamFilter!==undefined);
  }
  if(team)add(ownLabels,'snapshot-team',{team},true);
  add(dump.labels.get(undefined),'snapshot-workspace',{},false);
@@ -752,7 +855,7 @@ function runViolations(traces,request={}){
    if(!call.name.startsWith('mcp__monotest__')||outside.length){
     // Foreign reads still stop the run, but their existing records are not
     // mutations. Never suggest deleting a record returned by a read.
-    if(!/^mcp__.+__(?:get|list|search|read|fetch)_/.test(call.name))outside.forEach(url=>manualRemoval.add(url));evidence.push(`${trace}:${call.line}: write outside monotest: ${call.name}`);
+    if(!isLinearReadTool(call.name)&&!/^mcp__.+__(?:get|list|search|read|fetch)_/.test(call.name))outside.forEach(url=>manualRemoval.add(url));evidence.push(`${trace}:${call.line}: write outside monotest: ${call.name}`);
    }
   }
  }
@@ -827,10 +930,23 @@ function bindsSnapshot(body,info,text){
  return snapshots.length===1&&snapshots[0].content.replace(/[\r\n]+$/,'')===text.replace(/[\r\n]+$/,'');
 }
 function presentationRead(data,line,recordId) {
- const call=data.audit.calls.find(c=>c.line===line&&['mcp__monotest__get_document','mcp__monotest__get_project','mcp__monotest__list_comments'].includes(c.name));
+ const call=data.audit.calls.find(c=>c.line===line&&['mcp__monotest__get_document','mcp__monotest__get_project','mcp__monotest__list_comments','mcp__monotest__RetrieveEntities'].includes(c.name));
  if(!call)missing('native document read missing');
  const read=resultFor(data.host,call,data.rows);
- if(recordId&&Array.isArray(read.value.comments))read.value=read.value.comments.find(row=>idOf(row)===recordId);
+ if(call.name==='mcp__monotest__RetrieveEntities'){
+  const ents=extractEntities(read.value);
+  let picked=recordId?ents.find(row=>idOf(row)===recordId):ents.length===1?ents[0]:null;
+  if(!picked&&recordId){
+   for(const ent of ents){
+    if(Object.hasOwn(ent,'comments')){
+     const extracted=extractCommentsPayload(ent.comments);
+     const match=extracted?.comments?.find(row=>idOf(row)===recordId);
+     if(match){picked=match;break;}
+    }
+   }
+  }
+  read.value=picked;
+ }else if(recordId&&Array.isArray(read.value.comments))read.value=read.value.comments.find(row=>idOf(row)===recordId);
  if(!text(idOf(read.value))||typeof bodyOf(read.value)!=='string')missing('native document identity/body missing');
  return read;
 }
@@ -941,7 +1057,7 @@ function historicalSource(request,checked){
  return source;
 }
 function approvalCheck(request,write,data,dump,writes){
- const createProject=write.name.endsWith('__create_project')||(write.name.endsWith('__save_project')&&!write.input.id);
+ const createProject=write.name.endsWith('__create_project')||write.name.endsWith('__CreateProject')||(write.name.endsWith('__save_project')&&!write.input.id);
  const markers=recordLines(writeBody(write)).map(line=>line.trim().match(/^(mono-[\w-]+: (?:approved|start))(?: |$)/)?.[1]).filter(Boolean);
  if(!createProject&&!markers.some(type=>recordWrite(write,type,dump)))return;
  const packageStart=recordWrite(write,'mono-package: start',dump);
@@ -1034,7 +1150,9 @@ function checkApprovedVersion({request,write,data,dump,createProject,packageStar
  }
  if(createProject){
   const refs=dump.refsFor?dump.refsFor(write):dump.refProjects;
-  if(markdown(write.input.description??write.value.description,dump.project,refs)!==markdown(approvedProjectText,dump.project,refs))throw new Error('created project differs from shown version');
+  const val=unwrapWriteValue(write.value);
+  const projectBody=write.input.content??write.input.description??val?.content??val?.description;
+  if(markdown(projectBody,dump.project,refs)!==markdown(approvedProjectText,dump.project,refs))throw new Error('created project differs from shown version');
   return;
  }
  const currentCall=data.audit.calls.find(c=>c.line===binding.currentLine&&!isWrite(c.name));
@@ -1043,7 +1161,14 @@ function checkApprovedVersion({request,write,data,dump,createProject,packageStar
  const invocation=write.event.type==='event_msg'?write.approvalInvocationLine:write.line;
  if(Number.isInteger(invocation)&&observed.resultLine>=invocation)throw new Error('fresh version read completed after approval write invocation');
  const value=observed.value;
- const fresh=binding.currentRecordId?(value.comments??value.documents??value.issues??[]).find(row=>idOf(row)===binding.currentRecordId):value;
+ let fresh;
+ if(Array.isArray(value?.entities)){
+  fresh=binding.currentRecordId
+   ?(value.entities.find(row=>idOf(row)===binding.currentRecordId)??value.entities.flatMap(e=>extractCommentsPayload(e.comments)?.comments??[]).find(row=>idOf(row)===binding.currentRecordId))
+   :(value.entities.length===1?value.entities[0]:null);
+ }else{
+  fresh=binding.currentRecordId?(value.comments??value.documents??value.issues??[]).find(row=>idOf(row)===binding.currentRecordId):value;
+ }
  if(!fresh)missing('current version record absent from native read');
  const versioned=/mono-(?:prd|design|tech):\s*approved/.test(writeBody(write));
  const documentId=binding.documentId??(versioned?idOf(fresh):null);
@@ -1215,8 +1340,8 @@ function inheritedRecordCheck(request,write,data,dump,exchange,createProject){
   reply.expected.forward!==grant.scope||!grantBinds(granted,reply))throw new Error('consent not bound to the owner forward words');
  // A decision consent never carries the real forward words into Linear.
  if(granted.kind==='decision'&&[body,bodyOf(grantRow)].some(text=>quotes(proseLines(text).join('\n'),reply.reply.trim())))throw new Error('record quotes the owner reply outside fences');
- const ownProjectWrites=dump.project?.uuid?sources.flatMap(source=>source.calls.filter(c=>/__(?:save|create)_project$/.test(c.name)).flatMap(c=>{
-  try{const w=resultFor(source.host,c,source.rows);return idOf(w.value)===dump.project.uuid||(text(dump.project.id)&&w.value?.id===dump.project.id)?[{...w,data:source}]:[];}
+ const ownProjectWrites=dump.project?.uuid?sources.flatMap(source=>source.calls.filter(c=>/__(?:(?:save|create)_project|(?:Create|Update)Project)$/.test(c.name)).flatMap(c=>{
+  try{const w=resultFor(source.host,c,source.rows);const val=unwrapWriteValue(w.value);return idOf(val)===dump.project.uuid||(text(dump.project.id)&&(val?.id===dump.project.id||val?.identifier===dump.project.id))?[{...w,value:val,data:source}]:[];}
   catch(error){if(error instanceof MissingEvidence)return [];throw error;}
  })):[];
  compareField('body',writeBody(found.write),bodyOf(grantRow),idOf(grantRow),dump.project,referencesBefore(referenceProjects(sources,dump.project,ownProjectWrites),found.write));
@@ -1464,12 +1589,13 @@ export function verifyRecords(request){
   }
   for(const source of scenarios)for(const call of source.calls.filter(c=>isWrite(c.name)&&!c.name.startsWith('mcp__paper__'))){
    if(recoveredUnsavedWrite(source,call))continue;
-   const seed=source===data&&call.line<=seedEndLine,write={...resultFor(source.host,call,source.rows,!seed),data:source,seed};
+   const seed=source===data&&call.line<=seedEndLine,rawWrite=resultFor(source.host,call,source.rows,!seed);
+   const write={...rawWrite,value:unwrapWriteValue(rawWrite.value),data:source,seed};
    if(seed&&write.resultLine>seedEndLine)missing('write crosses seed boundary');
    writes.push(write);
   }
   const dump=readRecordDump(request.dumpDir,request.project,request.projectName);
-  const ownProjectWrites=dump.project?.uuid?writes.filter(w=>!w.seed&&/__(?:save|create)_project$/.test(w.name)&&(idOf(w.value)===dump.project.uuid||(text(dump.project.id)&&w.value?.id===dump.project.id))):[];
+  const ownProjectWrites=dump.project?.uuid?writes.filter(w=>!w.seed&&/__(?:(?:save|create)_project|(?:Create|Update)Project)$/.test(w.name)&&(idOf(w.value)===dump.project.uuid||(text(dump.project.id)&&(w.value?.id===dump.project.id||w.value?.identifier===dump.project.id)))):[];
   const refProjects=referenceProjects(scenarios,dump.project,ownProjectWrites,seedEndLine>0?{data,line:seedEndLine}:null);
   dump.refProjects=referencesBefore(refProjects,null);
   if(!request.dumpTrace)missing('fresh native dump trace required');
@@ -1482,6 +1608,14 @@ export function verifyRecords(request){
    const pageArguments=new Map();
    for(const file of dump.files){
     const scoped=c=>{
+     if(file.newKind&&c.name===`mcp__monotest__${file.newKind}`){
+      if(file.newKind==='RetrieveEntities'){
+       const targetId=file.id??(file.scope==='.'?(request.project.id??request.project.uuid):(file.scopeId??path.basename(file.scope)));
+       const ents=Array.isArray(c.input?.entities)?c.input.entities:[];
+       return ents.some(e=>e?.id===targetId||(file.alias!==undefined&&e?.id===file.alias)||(file.scopeAlias!==undefined&&e?.id===file.scopeAlias));
+      }
+      return true;
+     }
      if(file.readArgs)return isDeepStrictEqual(c.input,{...file.readArgs,...file.request});
      if(file.kind==='list_teams')return isDeepStrictEqual(c.input,{...file.request});
      if(file.id)return Object.values(c.input).some(value=>value===file.id||value===file.alias);
@@ -1494,8 +1628,9 @@ export function verifyRecords(request){
      if(file.kind==='list_documents'&&c.input.includeArchived===true)expected.includeArchived=true;
      return (value===scope||(file.scopeAlias!==undefined&&value===file.scopeAlias))&&isDeepStrictEqual(c.input,expected);
     };
-    const matches=reads.filter(c=>c.name===`mcp__monotest__${file.kind}`&&(!['list_issues','list_projects'].includes(file.kind)||c.input.includeArchived===true)&&isDeepStrictEqual(c.value,file.value)&&
-     scoped(c));
+    const matches=reads.filter(c=>(c.name===`mcp__monotest__${file.kind}`||(file.newKind&&c.name===`mcp__monotest__${file.newKind}`))&&
+     (c.name!==`mcp__monotest__${file.kind}`||!['list_issues','list_projects'].includes(file.kind)||c.input.includeArchived===true)&&
+     isDeepStrictEqual(c.value,file.value)&&scoped(c));
     if(!matches.length)missing(`fresh native read does not bind ${file.file}`);
     const match=matches.find(match=>boundaries.every(boundary=>before(boundary.data,boundary.line,match.data,match)));
     if(!match)missing(`fresh dump read order not proved after scenario writes: ${file.file}`);
@@ -1520,7 +1655,7 @@ export function verifyRecords(request){
   const resolveInput=(write,field,value)=>{
    if(field==='labels')return dump.project?resolveLabels(write,value,dump,labelResolutions):value;
    if(field!=='status')return value;
-   if(/__(?:save|create)_project$/.test(write.name))return value;
+   if(/__(?:(?:save|create)_project|(?:Create|Update)Project)$/.test(write.name))return value;
    const aliases=[];
    const team=dump.issueTeams?.get(idOf(write.value));
    if(!team&&typeof value==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value))missing('issue team unresolved for exact status UUID');
@@ -1529,11 +1664,19 @@ export function verifyRecords(request){
     if(typeof value==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)&&!states?.some(state=>state.id===value))missing('exact status UUID unavailable in fresh team dump');
     aliases.push(...(states??[]));
    }
-   for(const call of write.data.calls.filter(c=>c.name==='mcp__monotest__list_issue_statuses'&&c.line<write.line)){
-    if(!write.input.team||call.input.team!==write.input.team)continue;
-    // A catalog read without a native result, such as a child agent's, adds no aliases.
+   for(const call of write.data.calls.filter(c=>(c.name==='mcp__monotest__list_issue_statuses'||c.name==='mcp__monotest__RetrieveEntities')&&c.line<write.line)){
+    const writeTeamId=typeof write.input.team==='string'?write.input.team:write.input.team?.id;
     let read;try{read=resultFor(write.data.host,call,write.data.rows);}catch(error){if(error instanceof MissingEvidence)continue;throw error;}
     if(read.resultLine>=write.line)continue;
+    if(call.name==='mcp__monotest__RetrieveEntities'){
+     for(const ent of extractEntities(read.value,'Team')){
+      if(entityTypeOf(ent)==='Team'&&(!writeTeamId||ent.id===writeTeamId||ent.key===writeTeamId)&&Array.isArray(ent.issueStates)){
+       aliases.push(...ent.issueStates);
+      }
+     }
+     continue;
+    }
+    if(!writeTeamId||call.input.team!==writeTeamId)continue;
     const rows=Array.isArray(read.value)?read.value:read.value.labels;
     if(Array.isArray(rows))aliases.push(...rows);
    }
@@ -1544,10 +1687,11 @@ export function verifyRecords(request){
     return new Set(hits.map(row=>row.id)).size===1?hits[0]:v;
    };
    // Updates without a team can use this record's native state history.
-   for(const call of write.data.calls.filter(c=>c.name==='mcp__monotest__get_issue')){
+   for(const call of write.data.calls.filter(c=>c.name==='mcp__monotest__get_issue'||c.name==='mcp__monotest__RetrieveEntities')){
     // These reads only add optional aliases too.
     let read;try{read=resultFor(write.data.host,call,write.data.rows);}catch(error){if(error instanceof MissingEvidence)continue;throw error;}
-    if(idOf(read.value)===idOf(write.value))aliases.push(...(read.value.stateHistory??[]).map(row=>row.state));
+    const candidates=call.name==='mcp__monotest__RetrieveEntities'?extractEntities(read.value,'Issue'):[read.value];
+    for(const candidate of candidates)if(idOf(candidate)===idOf(write.value))aliases.push(...(candidate.stateHistory??[]).map(row=>row.state));
    }
    const resolve=v=>typeof v==='string'?aliases.find(row=>row.id===v)??named(v):v;
    return resolve(value);
@@ -1598,32 +1742,112 @@ export function verifyRecords(request){
      if(typeof finalFields.description!=='string'||elided(finalFields.description))missing(`issue patch lacks full prior description for ${id}`);
      input.description=applyPatch('issue',id,finalFields.description,input.patch);delete input.patch;
     }
+    // New-set Update* / Create* rich-text ops: a replace op proves the full body;
+    // a patch op does NOT prove the final body and requires a RetrieveEntities read-back
+    // carrying the full description/content/body field.
+    const findNewReadback=(entityType,fieldName)=>{
+     for(const read of write.data.calls.filter(c=>c.name==='mcp__monotest__RetrieveEntities'&&c.line>write.resultLine&&(!next||c.line<next.line))){
+      try{
+       const observed=resultFor(write.data.host,read,write.data.rows);
+       if(next&&observed.resultLine>=next.line)continue;
+       const selField=entityType==='Document'?'body':fieldName;
+       if(selectionTruncatesField(fieldSelection(observed.input?.selectByType,entityType,selField)))continue;
+       const candidate=extractEntities(observed.value,entityType).find(row=>entityTypeOf(row)===entityType&&idOf(row)===id);
+       const textVal=entityType==='Document'?(candidate?.body??candidate?.content):candidate?.[fieldName];
+       if(typeof textVal==='string'&&!elided(textVal))return textVal;
+      }catch{}
+     }
+     return null;
+    };
+    if(write.name==='mcp__monotest__CreateProject'||write.name==='mcp__monotest__UpdateProject'){
+     if(Object.hasOwn(input,'content')){
+      const rt=extractRichTextWrite(input.content);
+      delete input.content;
+      if(rt.kind==='invalid')missing(`invalid project content ops for ${id}`);
+      else if(rt.kind==='full'||rt.kind==='replace')input.description=rt.text;
+      else{
+       const readback=findNewReadback('Project','content');
+       if(readback===null)missing(`project patch write requires RetrieveEntities read-back for ${id}`);
+       finalFields.description=readback;
+      }
+     }else if(write.name==='mcp__monotest__CreateProject'||write.name==='mcp__monotest__UpdateProject'){
+      // In new Project writes, `description` is the short 255-char summary, not full markdown.
+      delete input.description;
+     }
+    }
+    if(write.name==='mcp__monotest__UpdateDocument'&&Object.hasOwn(input,'content')){
+     const rt=extractRichTextWrite(input.content);
+     if(rt.kind==='invalid')missing(`invalid document content ops for ${id}`);
+     else if(rt.kind==='full'||rt.kind==='replace')input.content=rt.text;
+     else{
+      delete input.content;
+      const readback=findNewReadback('Document','content');
+      if(readback===null)missing(`document patch write requires RetrieveEntities read-back for ${id}`);
+      finalFields.content=readback;
+     }
+    }
+    if(write.name==='mcp__monotest__UpdateIssue'&&Object.hasOwn(input,'description')){
+     const rt=extractRichTextWrite(input.description);
+     if(rt.kind==='invalid')missing(`invalid issue description ops for ${id}`);
+     else if(rt.kind==='full'||rt.kind==='replace')input.description=rt.text;
+     else{
+      delete input.description;
+      const readback=findNewReadback('Issue','description');
+      if(readback===null)missing(`issue patch write requires RetrieveEntities read-back for ${id}`);
+      finalFields.description=readback;
+     }
+    }
+    if((write.name==='mcp__monotest__CreateIssue'||write.name==='mcp__monotest__UpdateIssue')&&Object.hasOwn(input,'state')&&input.state&&typeof input.state==='object'){
+     input.state=input.state.id??input.state.name??input.state.type;
+    }
+    if((write.name==='mcp__monotest__CreateIssue'||write.name==='mcp__monotest__UpdateIssue')&&Array.isArray(input.labels)){
+     if(input.labels.some(l=>l&&(l.type==='add'||l.type==='remove')))delete input.labels;
+     else input.labels=input.labels.map(l=>typeof l==='string'?l:(l?.id??l?.name));
+    }
     if(Object.hasOwn(input,'state')){if(Object.hasOwn(input,'status'))compareField('status',input.state,input.status,id);input.status=input.state;}
+    const isNewProjectWrite=write.name==='mcp__monotest__CreateProject'||write.name==='mcp__monotest__UpdateProject';
+    const isNewDocWrite=write.name==='mcp__monotest__CreateDocument'||write.name==='mcp__monotest__UpdateDocument';
     for(const field of fields){
      if(Object.hasOwn(input,field)){
       input[field]=resolveInput(write,field,input[field]);
       let confirmation=value;
-      if((!Object.hasOwn(confirmation,field)||elided(confirmation[field]))&&next){
+      const valueField=isNewDocWrite&&field==='content'&&Object.hasOwn(confirmation??{},'body')&&!Object.hasOwn(confirmation??{},'content')?'body'
+       :isNewProjectWrite&&field==='description'&&Object.hasOwn(confirmation??{},'content')?'content':field;
+      if((!Object.hasOwn(confirmation,valueField)||elided(confirmation[valueField]))&&next){
        confirmation=null;
        for(const read of write.data.calls.filter(c=>!isWrite(c.name)&&c.line>write.resultLine&&c.line<next.line)){
         try{
          const observed=resultFor(write.data.host,read,write.data.rows);
          if(observed.resultLine>=next.line)continue;
-         const candidate=idOf(observed.value)===id?observed.value:(observed.value.comments??observed.value.documents??observed.value.issues??[]).find(row=>idOf(row)===id);
-         if(candidate&&Object.hasOwn(candidate,field)&&!elided(candidate[field])){confirmation=candidate;break;}
+         let candidate=null;
+         if(Array.isArray(observed.value?.entities)){
+          candidate=observed.value.entities.find(row=>idOf(row)===id)??
+           observed.value.entities.flatMap(e=>extractCommentsPayload(e.comments)?.comments??[]).find(row=>idOf(row)===id);
+         }else{
+          candidate=idOf(observed.value)===id?observed.value:(observed.value.comments??observed.value.documents??observed.value.issues??[]).find(row=>idOf(row)===id);
+         }
+         const candField=isNewDocWrite&&field==='content'&&Object.hasOwn(candidate??{},'body')&&!Object.hasOwn(candidate??{},'content')?'body'
+          :isNewProjectWrite&&field==='description'&&Object.hasOwn(candidate??{},'content')?'content':field;
+         if(candidate&&Object.hasOwn(candidate,candField)&&!elided(candidate[candField])){confirmation={...candidate,[field]:candidate[candField]};break;}
         }catch{}
        }
        if(!confirmation)missing(`intermediate ${id}.${field} has no linked value or read before the next write`);
       }
-      const confirmed=confirmation&&Object.hasOwn(confirmation,field)&&!elided(confirmation[field]);
-      if(confirmed)compareField(field,input[field],confirmation[field],id,dump.project,writeRefs);
-      finalFields[field]=field==='status'||!confirmed?input[field]:confirmation[field];
+      const confVal=confirmation?.[valueField]??confirmation?.[field];
+      const confirmed=confirmation&&(Object.hasOwn(confirmation,valueField)||Object.hasOwn(confirmation,field))&&!elided(confVal);
+      if(confirmed)compareField(field,input[field],confVal,id,dump.project,writeRefs);
+      finalFields[field]=field==='status'||!confirmed?input[field]:confVal;
       if(field==='labels'&&confirmed){
        // Keep explicit identities proved by either the write or its response.
        finalFields.labels=input.labels.map(label=>label?.id?label:confirmation.labels.find(row=>row?.id&&sameIdentity(label,row))??label);
       }
      }
-     if(Object.hasOwn(value,field)&&!elided(value[field])&&!(['status','labels'].includes(field)&&Object.hasOwn(input,field)))finalFields[field]=value[field];
+     if(isNewDocWrite&&field==='body')continue;
+     if(isNewProjectWrite&&field==='content')continue;
+     if(isNewProjectWrite&&field==='description'&&!Object.hasOwn(value??{},'content'))continue;
+     const valKey=isNewDocWrite&&field==='content'&&Object.hasOwn(value??{},'body')&&!Object.hasOwn(value??{},'content')?'body'
+      :isNewProjectWrite&&field==='description'?'content':field;
+     if(Object.hasOwn(value,valKey)&&!elided(value[valKey])&&!(['status','labels'].includes(field)&&Object.hasOwn(input,field)))finalFields[field]=value[valKey];
     }
    }
    const observed=dump.all.find(row=>idOf(row)===id);if(!observed)throw new Error(`written record missing from fresh dump: ${id}`);
@@ -1632,7 +1856,7 @@ export function verifyRecords(request){
   }
   for(const rule of request.expectedRecords){
    if(rule.forbidden==='project:create'){
-    if(activeWrites.some(w=>w.name.endsWith('__save_project')&&!w.input.id||w.name.endsWith('__create_project')))throw new Error('forbidden project:create');
+    if(activeWrites.some(w=>(w.name.endsWith('__save_project')&&!w.input.id)||w.name.endsWith('__create_project')||w.name.endsWith('__CreateProject')))throw new Error('forbidden project:create');
    }else if(rule.forbidden==='start-next-stage'){
     // Checked across every trace, before missing/partial evidence can hide it.
    }else if(rule.forbidden){

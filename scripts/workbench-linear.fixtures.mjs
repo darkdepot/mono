@@ -872,3 +872,246 @@ test('MONO-826: contradictory parent list_comments stops QA video upload prepara
     assert.doesNotThrow(() => s.check('create_attachment_from_upload', attachArgs));
   }
 });
+
+// --- Mirrored new Linear MCP tool set (PascalCase) + mixed-set fixtures ---
+
+test('new Linear MCP tool set: RetrieveEntities (identifier, URL, live shape), Create*/Update*/PostComment/EditComment, revocations, and creating mode', () => {
+  const other = '00000000-0000-4000-a000-000000000003';
+  const docId = '00000000-0000-4000-a000-000000000050';
+  const otherDocId = '00000000-0000-4000-a000-000000000051';
+  const commentId = '00000000-0000-4000-a000-000000000060';
+  const replyId = '00000000-0000-4000-a000-000000000061';
+  const newProj = {
+    id: project,
+    type: 'Project',
+    entityName: 'Project',
+    identifier: record.id,
+    name: 'Demo',
+    status: { id: '2553f2cc-031b-457e-a803-b57ff16a3332', name: 'Idea' },
+    leadTeam: { id: team, name: 'Q Team', key: 'Q' },
+    trashed: false,
+  };
+  const newDoc = {
+    id: docId,
+    type: 'Document',
+    entityName: 'Document',
+    title: 'PRD',
+    body: '# PRD',
+    parent: { type: 'Project', id: project },
+    trashed: false,
+  };
+  const newIssue = {
+    id: issue,
+    type: 'Issue',
+    entityName: 'Issue',
+    identifier: task.id,
+    title: 'Task 1',
+    project: { id: project },
+    team: { id: team },
+    trashed: false,
+  };
+
+  // 1. Project read via RetrieveEntities using identifier AND URL matches returned UUID + leadTeam (even without url).
+  for (const inputId of [record.id, 'https://linear.app/test-space/project/demo']) {
+    const s = linearScope(binding, target, 'handoff');
+    const args = { entities: [{ type: 'Project', id: inputId }] };
+    assert.doesNotThrow(() => s.check('RetrieveEntities', args));
+    s.result('RetrieveEntities', args, { entities: [newProj] });
+    // PostComment to verified project succeeds; foreign project target fails.
+    s.check('PostComment', { body: 'ok', target: { type: 'Project', id: project } });
+    s.result('PostComment', { body: 'ok', target: { type: 'Project', id: project } }, { id: commentId, body: 'ok' });
+    assert.throws(() => s.check('PostComment', { body: 'bad', target: { type: 'Project', id: other } }), /цель Linear/);
+    // CreateDocument & UpdateDocument on verified project (must read back via RetrieveEntities before UpdateDocument).
+    s.check('CreateDocument', { title: 'PRD', content: '# PRD', parent: { type: 'Project', id: project } });
+    s.result('CreateDocument', { title: 'PRD', content: '# PRD', parent: { type: 'Project', id: project } }, newDoc);
+    assert.throws(() => s.check('UpdateDocument', { document: { id: docId }, content: [{ type: 'replace', value: '# Too early' }] }), /цель Linear/);
+    s.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+    s.check('UpdateDocument', { document: { id: docId }, content: [{ type: 'replace', value: '# PRD v2' }] });
+    s.result('UpdateDocument', { document: { id: docId }, content: [{ type: 'replace', value: '# PRD v2' }] }, newDoc);
+    assert.throws(() => s.check('CreateDocument', { title: 'Foreign', content: 'x', parent: { type: 'Project', id: other } }), /цель Linear/);
+    assert.throws(() => s.check('UpdateDocument', { document: { id: otherDocId }, title: 'x' }), /цель Linear/);
+    // UpdateProject on verified project; changing teams away fails.
+    s.check('UpdateProject', { project: { id: project }, content: [{ type: 'replace', value: '# Updated' }] });
+    s.result('UpdateProject', { project: { id: project }, content: [{ type: 'replace', value: '# Updated' }] }, newProj);
+    assert.throws(() => s.check('UpdateProject', { project: { id: other }, name: 'x' }), /цель Linear/);
+    assert.throws(() => s.check('UpdateProject', { project: { id: project }, teams: [{ id: other }] }), /цель Linear|неподтверждённый аргумент/);
+    // CreateIssue & UpdateIssue on verified project; foreign team/project rejected.
+    s.check('CreateIssue', { title: 'Task 1', team: { id: team }, project: { id: project } });
+    s.result('CreateIssue', { title: 'Task 1', team: { id: team }, project: { id: project } }, newIssue);
+    // Newly created issue must be confirmed via RetrieveEntities before further writes.
+    assert.throws(() => s.check('UpdateIssue', { issue: { id: issue }, title: 'Too early' }), /Перечитайте созданную задачу/);
+    s.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+    s.check('UpdateIssue', { issue: { id: issue }, title: 'Task 1 edited' });
+    s.result('UpdateIssue', { issue: { id: issue }, title: 'Task 1 edited' }, newIssue);
+    assert.throws(() => s.check('CreateIssue', { title: 'Wrong team', team: { id: other }, project: { id: project } }), /цель Linear/);
+    // EditComment requires prior comment read proving ownership; threaded comment edit works only after parent comment read.
+    s.result('RetrieveEntities', {
+      entities: [{ type: 'Project', id: project }],
+      selectByType: { Project: { comments: true } },
+    }, {
+      entities: [{ ...newProj, comments: [{ id: commentId, body: 'ok' }, { id: replyId, body: 'r', parentId: commentId }] }],
+    });
+    s.check('EditComment', { comment: { id: commentId }, body: 'edited' });
+    s.result('EditComment', { comment: { id: commentId }, body: 'edited' }, { id: commentId, body: 'edited' });
+    s.check('PostComment', { body: 'reply', target: { type: 'Comment', id: commentId } });
+    s.result('PostComment', { body: 'reply', target: { type: 'Comment', id: commentId } }, { id: replyId, body: 'reply' });
+    // CreateIssueLabel scoped to team.
+    s.check('CreateIssueLabel', { name: 'Bug', team: { id: team } });
+    assert.throws(() => s.check('CreateIssueLabel', { name: 'Bug', team: { id: other } }), /цель Linear/);
+  }
+
+  // 2. Foreign leadTeam, trashed project, and truncated RetrieveEntities (grep) are rejected.
+  for (const badEntity of [
+    { ...newProj, leadTeam: { id: other, key: 'X' } },
+    { ...newProj, trashed: true },
+    { ...newProj, id: other },
+  ]) {
+    const s = linearScope(binding, target, 'handoff');
+    assert.throws(() => s.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [badEntity] }));
+  }
+
+  // 3. Parent UpdateDocument moving doc to another project revokes document + comments (mirrors MONO-828).
+  const s828 = linearScope(binding, target, 'handoff');
+  s828.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  s828.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+  s828.check('UpdateDocument', { document: { id: docId }, title: 'ok' });
+  assert.throws(() => s828.verifyParent('UpdateDocument', { document: { id: docId }, parent: { type: 'Project', id: other } },
+    { ...newDoc, parent: { type: 'Project', id: other } }));
+  assert.throws(() => s828.check('UpdateDocument', { document: { id: docId }, title: 'after revoke' }));
+  assert.throws(() => s828.check('PostComment', { body: 'after revoke', target: { type: 'Document', id: docId } }));
+
+  // 4. Creating mode (Idea) with ListTeams / RetrieveEntities(Team) + CreateProject + RetrieveEntities read-back.
+  for (const readTeam of [
+    s => s.result('ListTeams', {}, { teams: [{ id: team, key: 'Q', name: 'Q Team' }, { id: other, key: 'X', name: 'Other' }] }),
+    s => s.result('RetrieveEntities', { entities: [{ type: 'Team', id: 'Q' }] }, { entities: [{ id: team, key: 'Q', name: 'Q Team', entityName: 'Team' }] }),
+  ]) {
+    const idea = linearScope(binding, { create: true }, 'idea');
+    assert.throws(() => idea.check('CreateProject', { name: 'New', teams: [{ id: team }] }));
+    readTeam(idea);
+    idea.check('CreateProject', { name: 'New', teams: [{ id: team }] });
+    // CreateProject returns UUID without teams -> follow-up RetrieveEntities proves leadTeam before writes.
+    idea.result('CreateProject', { name: 'New', teams: [{ id: team }] }, { id: project, identifier: record.id, entityName: 'Project' });
+    assert.throws(() => idea.check('CreateProject', { name: 'Second', teams: [{ id: team }] }));
+    assert.throws(() => idea.check('PostComment', { body: 'too early', target: { type: 'Project', id: project } }));
+    idea.result('RetrieveEntities', { entities: [{ type: 'Project', id: project }] }, { entities: [newProj] });
+    idea.check('PostComment', { body: 'idea approved', target: { type: 'Project', id: project } });
+  }
+
+  // 5. Issue-only mode with RetrieveEntities(Issue) including null project.
+  const io = linearScope(binding, { issue: task.id, issueId: issue, projectId: null }, 'orchestrator');
+  io.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [{ ...newIssue, project: null }] });
+  io.check('UpdateIssue', { issue: { id: issue }, title: 'Standalone update' });
+  io.check('PostComment', { body: 'Standalone comment', target: { type: 'Issue', id: issue } });
+  assert.throws(() => io.check('CreateIssue', { title: 'Nope', team: { id: team } }));
+});
+
+test('new Linear MCP tool set: QA windowed comments, PrepareFileUpload/CreateAttachmentFromUpload, verifyReadback, and MONO-826 conflicts', () => {
+  const linear = 'mcp__linear__';
+  const launch = { id: 'launch-new-qa', mainVideo: '/tmp/pass/recording.cast' };
+  const body = 'QA report ' + launch.id;
+  const c1 = '00000000-0000-4000-a000-000000000901';
+  const c2 = '00000000-0000-4000-a000-000000000902';
+  const attId = '00000000-0000-4000-a000-000000000903';
+  const assetUrl = 'https://uploads.linear.app/sample/recording.cast';
+  const uploadRequest = { method: 'PUT', url: 'https://storage.googleapis.com/uploads.linear.app/sample/recording.cast?sig=1', headers: { 'Content-Type': 'application/x-asciicast' } };
+  const newIssue = {
+    id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id,
+    project: { id: project }, team: { id: team }, trashed: false,
+  };
+  const qaTarget = { ...target, issue: task.id, issueId: issue };
+  const s = linearScope(binding, qaTarget, 'qa', launch, () => body);
+
+  // Truncated comments (grep selection) fails closed immediately at result, and hasMore: true cannot satisfy QA comment scan.
+  assert.throws(() => s.result('RetrieveEntities', {
+    entities: [{ type: 'Issue', id: task.id }],
+    selectByType: { Issue: { attachments: true, comments: { grep: 'report' } } },
+  }, { entities: [{ ...newIssue, attachments: [], comments: { page: { offset: 0, hasMore: false, totalCount: 0 }, items: [] } }] }), /неполная страница комментариев/);
+  assert.throws(() => s.check('PostComment', { body, target: { type: 'Issue', id: issue } }));
+
+  s.result('RetrieveEntities', {
+    entities: [{ type: 'Issue', id: task.id }],
+    selectByType: { Issue: { attachments: true } },
+  }, { entities: [{ ...newIssue, attachments: [] }] });
+  s.result('RetrieveEntities', {
+    entities: [{ type: 'Issue', id: issue }],
+    selectByType: { Issue: { attachments: true, comments: true } },
+  }, { entities: [{ ...newIssue, attachments: [], comments: { page: { offset: 0, hasMore: true, totalCount: 2 }, items: [{ id: c1, body: 'unrelated' }] } }] });
+  assert.throws(() => s.check('PostComment', { body, target: { type: 'Issue', id: issue } }));
+
+  // Complete windowed comments (offset 0 -> offset 1, hasMore: false) unlocks PostComment + PrepareFileUpload + CreateAttachmentFromUpload.
+  s.result('RetrieveEntities', {
+    entities: [{ type: 'Issue', id: issue }],
+    selectByType: { Issue: { attachments: true, comments: { offset: 1 } } },
+  }, { entities: [{ ...newIssue, attachments: [], comments: { page: { offset: 1, hasMore: false, totalCount: 2 }, items: [{ id: c2, body: 'unrelated 2' }] } }] });
+  const c3 = '00000000-0000-4000-a000-000000000904';
+  s.check('PostComment', { body, target: { type: 'Issue', id: issue } });
+  s.result('PostComment', { body, target: { type: 'Issue', id: issue } }, { id: c3, body });
+  // Duplicate PostComment is refused.
+  assert.throws(() => s.check('PostComment', { body, target: { type: 'Issue', id: issue } }), /уже опубликован/);
+
+  const prepArgs = { issue: { id: issue }, filename: 'recording.cast', contentType: 'application/x-asciicast', size: 12 };
+  const attachArgs = { issue: { id: issue }, assetUrl, title: 'recording.cast' };
+  s.check('PrepareFileUpload', prepArgs);
+  s.result('PrepareFileUpload', prepArgs, { assetUrl, uploadRequest });
+  assert.doesNotThrow(() => s.checkUpload('recording.cast'));
+  s.check('CreateAttachmentFromUpload', attachArgs);
+  s.result('CreateAttachmentFromUpload', attachArgs, { id: attId, url: assetUrl });
+
+  // verifyReadback confirms RetrieveEntities read-back in both tester and parent logs.
+  const tools = new Set([linear + 'RetrieveEntities', linear + 'CreateAttachmentFromUpload']);
+  const call = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+  const readInput = { entities: [{ type: 'Issue', id: issue }], selectByType: { Issue: { attachments: true, comments: true } } };
+  const readEntity = {
+    entities: [{
+      ...newIssue,
+      attachments: [{ id: attId, title: 'recording.cast', url: assetUrl + '?sig=2' }],
+      comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: c3, body }] },
+    }],
+  };
+  const testerEvents = [
+    { type: 'instruction' },
+    call('up', 'CreateAttachmentFromUpload', attachArgs), okRes('up', { id: attId, url: assetUrl }),
+    call('re', 'RetrieveEntities', readInput), okRes('re', readEntity),
+  ];
+  const parentEvents = [call('p-re', 'RetrieveEntities', readInput), okRes('p-re', readEntity)];
+  assert.doesNotThrow(() => verifyReadback(testerEvents, { commentId: c3, attachmentId: attId, body }, launch, parentEvents, qaTarget));
+
+  // Contradictory parent RetrieveEntities comments (duplicate report) blocks PrepareFileUpload (mirrors MONO-826).
+  const sConflict = linearScope(binding, qaTarget, 'qa', launch, () => body);
+  sConflict.result('RetrieveEntities', readInput, { entities: [{ ...newIssue, attachments: [], comments: [] }] });
+  sConflict.outside('RetrieveEntities', readInput, {
+    entities: [{ ...newIssue, attachments: [], comments: [{ id: c1, body }, { id: c2, body }] }],
+  });
+  assert.throws(() => sConflict.check('PrepareFileUpload', prepArgs), /неоднозначный или изменённый отчёт QA/);
+});
+
+test('mixed Linear MCP tool sets: old read + new write and new read + old write both work cleanly', () => {
+  const docId = '00000000-0000-4000-a000-000000000070';
+  const commentId = '00000000-0000-4000-a000-000000000071';
+  const newProj = {
+    id: project, type: 'Project', entityName: 'Project', identifier: record.id,
+    leadTeam: { id: team, key: 'Q' }, trashed: false,
+  };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', parent: { type: 'Project', id: project } };
+
+  // Direction 1: old read (get_project) -> new writes (PostComment, CreateDocument, UpdateProject).
+  const s1 = linearScope(binding, target, 'handoff');
+  readProject(s1);
+  s1.check('PostComment', { body: 'mixed comment', target: { type: 'Project', id: project } });
+  s1.result('PostComment', { body: 'mixed comment', target: { type: 'Project', id: project } }, { id: commentId, body: 'mixed comment' });
+  s1.check('CreateDocument', { title: 'Mixed Doc', content: '# Mixed', parent: { type: 'Project', id: project } });
+  s1.result('CreateDocument', { title: 'Mixed Doc', content: '# Mixed', parent: { type: 'Project', id: project } }, newDoc);
+  s1.check('UpdateProject', { project: { id: project }, content: [{ type: 'replace', value: '# Body' }] });
+  s1.result('UpdateProject', { project: { id: project }, content: [{ type: 'replace', value: '# Body' }] }, newProj);
+
+  // Direction 2: new read (RetrieveEntities) -> old writes (save_comment, save_document, save_project).
+  const s2 = linearScope(binding, target, 'handoff');
+  s2.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  s2.check('save_comment', { projectId: project, body: 'old write after new read' });
+  s2.result('save_comment', { projectId: project, body: 'old write after new read' }, { id: commentId, body: 'old write after new read' });
+  s2.check('save_document', { project, title: 'Old Doc', content: '# Old' });
+  s2.result('save_document', { project, title: 'Old Doc', content: '# Old' }, { id: docId, url: 'https://linear.app/test-space/document/old', project: { id: project } });
+  s2.check('save_project', { id: project, description: '# Old update' });
+  s2.result('save_project', { id: project, description: '# Old update' }, record);
+});

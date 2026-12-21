@@ -518,3 +518,71 @@ test('MONO-983: fresh rejects unverified, forged, boundary-violating, multiline 
     expectCode(options, 'reference-read-failed');
   }
 });
+
+test('idea-gate CLI accepts RetrieveEntities project/comments dumps and rejects truncated windowed comments', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-idea-new-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dumpDir = path.join(dir, 'dump');
+  fs.mkdirSync(dumpDir, { recursive: true });
+  const configFile = path.join(dir, 'config.json');
+  const body = idea('Описание через RetrieveEntities');
+  const approvalComment = record(body, 'c1', '2026-12-22T01:00:00Z', projectId);
+  const approvalBody = approvalComment.body;
+  const projectFile = path.join(dumpDir, 'project.json');
+  const commentsReq = path.join(dumpDir, 'comments-1.request.json');
+  const commentsFile = path.join(dumpDir, 'comments-1.json');
+  const write = (file, value) => fs.writeFileSync(file, JSON.stringify(value));
+  write(configFile, { projectName: 'Новый проект', linearTeam: 'Mono Dev' });
+  write(commentsReq, {});
+
+  // New RetrieveEntities envelope for Project (with `content` as full body and `description` as short summary).
+  write(projectFile, {
+    entities: [{
+      id: projectId,
+      type: 'Project',
+      entityName: 'Project',
+      identifier: 'P-MDEV-428',
+      name: 'Новый проект',
+      createdAt: '2026-12-21T15:56:09.617Z',
+      description: 'Короткое описание',
+      content: body,
+      status: { id: '2553f2cc-031b-457e-a803-b57ff16a3332', name: 'Idea' },
+      leadTeam: { id: '801d9954-5226-41a1-af36-0f0969eef1dd', key: 'MDEV', name: 'Mono Dev' },
+      trashed: false,
+    }],
+  });
+  // Complete windowed comments payload -> passes.
+  write(commentsFile, {
+    page: { offset: 0, hasMore: false, totalCount: 1 },
+    items: [{ id: 'c1', body: approvalBody, createdAt: '2026-12-22T01:00:00Z', updatedAt: '2026-12-22T01:00:00Z' }],
+  });
+  const cli = new URL('./idea-gate.mjs', import.meta.url).pathname;
+  const run = () => spawnSync(process.execPath, [cli, 'check', '--mode', 'fresh', '--dump', dumpDir, '--config', configFile], { encoding: 'utf8' });
+  const okRes = run();
+  assert.equal(okRes.status, 0, okRes.stderr + okRes.stdout);
+  assert.match(okRes.stdout, /idea-gate: pass:/);
+
+  // Plain array comments payload -> passes.
+  write(commentsFile, [{ id: 'c1', body: approvalBody, createdAt: '2026-12-22T01:00:00Z', updatedAt: '2026-12-22T01:00:00Z' }]);
+  const arrRes = run();
+  assert.equal(arrRes.status, 0, arrRes.stderr + arrRes.stdout);
+  assert.match(arrRes.stdout, /idea-gate: pass:/);
+
+  // Truncated windowed comments (hasMore: true) -> fails closed (read-failed).
+  write(commentsFile, {
+    page: { offset: 0, hasMore: true, totalCount: 2 },
+    items: [{ id: 'c1', body: approvalBody, createdAt: '2026-12-22T01:00:00Z', updatedAt: '2026-12-22T01:00:00Z' }],
+  });
+  const truncRes = run();
+  assert.notEqual(truncRes.status, 0);
+  assert.match(truncRes.stdout + truncRes.stderr, /read-failed/);
+
+  // Non-zero offset window -> fails closed.
+  write(commentsFile, {
+    page: { offset: 1, hasMore: false, totalCount: 2 },
+    items: [{ id: 'c1', body: approvalBody, createdAt: '2026-12-22T01:00:00Z', updatedAt: '2026-12-22T01:00:00Z' }],
+  });
+  const offRes = run();
+  assert.notEqual(offRes.status, 0);
+  assert.match(offRes.stdout + offRes.stderr, /read-failed/);
+});

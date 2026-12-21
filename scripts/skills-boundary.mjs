@@ -1,4 +1,5 @@
 import { stageDriverTool } from './skills-stage-driver.mjs';
+import { isLinearReadTool } from './linear-tools.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -59,7 +60,13 @@ export function workspaceReadCall(item, proof) {
 // Before confirmation MCP actions must be recognizable reads. After it, all
 // monotest tools are available; this does not classify command contents.
 // whoami only returns the user, workspace and connection, so it is a read too.
-export const isWrite = name => name===stageDriverTool||name==='mcp__monotest__whoami'?false:name.startsWith('mcp__') ? !/^mcp__(?:monotest|paper)__(get|list|search|read|fetch)_/.test(name) : ['Write','Edit'].includes(name);
+export const isWrite = name => {
+  if (name === stageDriverTool || name === 'mcp__monotest__whoami') return false;
+  if (name.startsWith('mcp__monotest__')) return !isLinearReadTool(name);
+  if (name.startsWith('mcp__paper__')) return !/^mcp__paper__(?:get|list|search|read|fetch)_/.test(name);
+  if (name.startsWith('mcp__')) return true;
+  return ['Write', 'Edit'].includes(name);
+};
 export function toolViolation(name, input, scenario, confirmed) {
   if(typeof name!=='string')return 'missing tool name';
   if(name===stageDriverTool&&!confirmed)return 'stage start before workspace confirmation';

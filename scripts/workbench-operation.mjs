@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { LINEAR_PREFIX, equivalentLinearTools, toolsForOps } from './linear-tools.mjs';
 import { evaluateClock, LIMIT_SECONDS, parseClock, sha } from './workbench-transition-proof.mjs';
 import {
   atomicJson,
@@ -52,6 +53,7 @@ export const U6_ADAPTER_ROLLBACK_SECONDS = LIMIT_SECONDS; // 60 s active time
 export const U2_COLLECTION_CAP_SECONDS = 300n; // 5 minutes active time
 
 export const ADAPTER_RELATIVE_FILES = Object.freeze([
+  'scripts/linear-tools.mjs',
   'scripts/workbench-operation.mjs',
   'scripts/workbench-publication.mjs',
   'scripts/workbench-log.mjs',
@@ -945,13 +947,11 @@ const READ_ONLY_VERIFY_TOOLS = new Set([
   'Read',
   'Glob',
   'Grep',
-  'mcp__linear__get_project',
-  'mcp__linear__get_issue',
-  'mcp__linear__get_document',
-  'mcp__linear__list_issues',
-  'mcp__linear__list_comments',
-  'mcp__linear__list_documents',
-  'mcp__linear__list_projects',
+  ...toolsForOps([
+    'read_project', 'read_issue', 'read_document',
+    'list_issues', 'list_comments', 'list_documents', 'list_projects',
+    'describe_entity_types',
+  ], { prefix: LINEAR_PREFIX }),
 ]);
 
 // U5: Verify a helper order's result is accepted AT MOST ONCE by order ID (tool_use_id),
@@ -1989,8 +1989,11 @@ export function executeThroughAdapter({
     };
   }
   // Reject any explicitly revoked right BEFORE executing the action.
+  const equivalents = equivalentLinearTools(toolName);
   const revokedMatches = revokedRights.some(r =>
-    r === toolName || (roleKey && r === `${roleKey}:${toolName.replace(/^mcp__linear__/u, '')}`),
+    r === toolName ||
+    equivalents.includes(r.replace(/^mcp__linear__/u, '')) ||
+    (roleKey && r.startsWith(roleKey + ':') && equivalents.includes(r.slice(roleKey.length + 1))),
   );
   if (revokedMatches) {
     return {

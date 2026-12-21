@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { LINEAR_PREFIX, WORKBENCH_PROBE_OPS, toolsForOps } from './linear-tools.mjs';
 import { expectedReads, fullRead, reading, sha } from './workbench-transition-proof.mjs';
 
 export const PUBLICATION_SCHEMA = 1;
@@ -22,7 +23,7 @@ export const BOUNDARY_DECISION_TIMEOUT_MS = 8000;
 export const JQ_DEFAULT_BIN = '/usr/bin/jq';
 export const U3_MARKER_PREFIX = '# mono-workbench-u3:';
 export const U12_DELIVERY_BAN_MARKER = '# mono-workbench-u12:delivery-ban';
-export const DEFAULT_U12_ALLOWED_READS = Object.freeze(['mcp__linear__get_project']);
+export const DEFAULT_U12_ALLOWED_READS = toolsForOps(WORKBENCH_PROBE_OPS, { prefix: LINEAR_PREFIX });
 export const U3_REFUSAL_GUIDANCE = 'Закончи ход, переход продолжится сам, владельцу ничего не пересказывай.';
 
 const VALID_ID_RE = /^[\w-]+$/u;
@@ -2378,6 +2379,7 @@ export function removeSettingsHook(settingsFile, tag, { removeEmptyFile = false,
 }
 
 const BOUNDARY_FILES = [
+  'linear-tools.mjs',
   'workbench-boundary.mjs',
   'workbench-operation.mjs',
   'workbench-publication.mjs',

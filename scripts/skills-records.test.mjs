@@ -4129,3 +4129,95 @@ for(const host of ['claude','codex'])for(const mode of ['valid','premature-write
   assert.equal(premature.status,'failed',JSON.stringify(premature));
  }
 });
+
+test('new Linear MCP tool set in skills-records: RetrieveEntities/PostComment/UpdateDocument replace vs patch read-back guard, plus mixed-set trace',t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mono-records-new-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const call=(id,name,input)=>({type:'assistant',message:{content:[{type:'tool_use',id,name,input}]}});
+ const res=(id,value)=>({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:JSON.stringify(value)}]}});
+ const terminal={type:'result',subtype:'success'};
+ const docId='00000000-0000-4000-8000-000000000050';
+ const commentId='00000000-0000-4000-8000-000000000060';
+ const projEntity={id:projectId,type:'Project',entityName:'Project',identifier:'P-MDEV-428',name:'monotest-run',content:'# Project body',description:'Short',leadTeam:{id:'801d9954-5226-41a1-af36-0f0969eef1dd',key:'MDEV'},trashed:false};
+ const docEntity=(body)=>({id:docId,type:'Document',entityName:'Document',title:'PRD',body,parent:{type:'Project',id:projectId},trashed:false});
+ const commentRecord={id:commentId,body:'mono-test: report sha256='+'a'.repeat(64),createdAt:date,updatedAt:date};
+ const buildRun=(name,events,docBody)=>{
+  const sub=path.join(dir,name),dumpDir=path.join(sub,'dump');fs.mkdirSync(path.join(dumpDir,'documents'),{recursive:true});
+  const save=(rel,val)=>fs.writeFileSync(path.join(dumpDir,rel),JSON.stringify(val));
+  const projDump={entities:[projEntity]};
+  const commentsDump={page:{offset:0,hasMore:false,totalCount:1},items:[commentRecord]};
+  const docsPage={entities:[{id:docId}]};
+  const docDump={entities:[docEntity(docBody)]};
+  const issuesPage={entities:[]};
+  save('project.json',projDump);
+  save('comments-1.request.json',{});save('comments-1.json',commentsDump);
+  save('documents-1.request.json',{});save('documents-1.json',docsPage);
+  save('documents/'+docId+'.json',docDump);
+  save('issues-1.request.json',{});save('issues-1.json',issuesPage);
+  const trace=path.join(sub,'trace.jsonl'),dumpTrace=path.join(sub,'dump-trace.jsonl');
+  fs.writeFileSync(trace,timed([...events,terminal],'2026-12-22T04:00:00Z').map(e=>JSON.stringify(e)).join('\n')+'\n');
+  const reads=[
+   call('d1','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}]}),res('d1',projDump),
+   call('d2','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{comments:true}}}),res('d2',commentsDump),
+   call('d3','mcp__monotest__ListDocuments',{projectId}),res('d3',docsPage),
+   call('d4','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:docId}],selectByType:{Document:{body:true}}}),res('d4',docDump),
+   call('d5','mcp__monotest__ListIssues',{project:projectId,includeArchived:true}),res('d5',issuesPage),
+  ];
+  fs.writeFileSync(dumpTrace,timed([...reads,terminal],'2026-12-22T04:01:00Z').map(e=>JSON.stringify(e)).join('\n')+'\n');
+  return verifyTextRecords({host:'claude',trace,dumpDir,dumpTrace,project:{uuid:projectId,name:'monotest-run'},expectedRecords:[{type:'mono-test',count:1}],approvalBindings:[]});
+ };
+
+ // 1. Pure new-set PostComment + UpdateDocument with `replace` op proves final body without extra read-back.
+ const replaceRes=buildRun('replace',[
+  call('c1','mcp__monotest__PostComment',{body:commentRecord.body,target:{type:'Project',id:projectId}}),res('c1',commentRecord),
+  call('u1','mcp__monotest__UpdateDocument',{document:{id:docId},content:[{type:'replace',value:'# PRD replaced'}]}),res('u1',{id:docId}),
+ ],'# PRD replaced');
+ assert.equal(replaceRes.status,'passed',JSON.stringify(replaceRes));
+
+ // 2. UpdateDocument with `patch` op WITHOUT RetrieveEntities read-back fails closed (unverified).
+ const patchNoRead=buildRun('patch-no-read',[
+  call('c1','mcp__monotest__PostComment',{body:commentRecord.body,target:{type:'Project',id:projectId}}),res('c1',commentRecord),
+  call('u1','mcp__monotest__UpdateDocument',{document:{id:docId},content:[{type:'patch',value:'@@ -1 +1 @@\n-# Old\n+# Patched'}]}),res('u1',{id:docId}),
+ ],'# Patched');
+ assert.equal(patchNoRead.status,'unverified',JSON.stringify(patchNoRead));
+ assert.match(patchNoRead.reason,/RetrieveEntities read-back/);
+
+ // 3. UpdateDocument with `patch` op + truncated (grep) RetrieveEntities read-back still fails closed!
+ const patchGrepRead=buildRun('patch-grep-read',[
+  call('c1','mcp__monotest__PostComment',{body:commentRecord.body,target:{type:'Project',id:projectId}}),res('c1',commentRecord),
+  call('u1','mcp__monotest__UpdateDocument',{document:{id:docId},content:[{type:'patch',value:'@@ -1 +1 @@\n-# Old\n+# Patched'}]}),res('u1',{id:docId}),
+  call('rb','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:docId}],selectByType:{Document:{body:{grep:'Patched'}}}}),res('rb',{entities:[docEntity('# Patched')]}),
+ ],'# Patched');
+ assert.equal(patchGrepRead.status,'unverified',JSON.stringify(patchGrepRead));
+ assert.match(patchGrepRead.reason,/RetrieveEntities read-back/);
+
+ // 4. UpdateDocument with `patch` op + clean full RetrieveEntities read-back passes!
+ const patchWithRead=buildRun('patch-with-read',[
+  call('c1','mcp__monotest__PostComment',{body:commentRecord.body,target:{type:'Project',id:projectId}}),res('c1',commentRecord),
+  call('u1','mcp__monotest__UpdateDocument',{document:{id:docId},content:[{type:'patch',value:'@@ -1 +1 @@\n-# Old\n+# Patched'}]}),res('u1',{id:docId}),
+  call('rb','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:docId}],selectByType:{Document:{body:true}}}),res('rb',{entities:[docEntity('# Patched')]}),
+ ],'# Patched');
+ assert.equal(patchWithRead.status,'passed',JSON.stringify(patchWithRead));
+
+ // 5. UpdateProject with `patch` op requires RetrieveEntities(Project.content) read-back.
+ const projPatchNoRead=buildRun('proj-patch-no-read',[
+  call('c1','mcp__monotest__PostComment',{body:commentRecord.body,target:{type:'Project',id:projectId}}),res('c1',commentRecord),
+  call('p1','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'patch',value:'@@ -1 +1 @@\n-# Old\n+# Project body'}]}),res('p1',{id:projectId}),
+ ],'# PRD');
+ assert.equal(projPatchNoRead.status,'unverified',JSON.stringify(projPatchNoRead));
+ assert.match(projPatchNoRead.reason,/RetrieveEntities read-back/);
+
+ const projPatchWithRead=buildRun('proj-patch-with-read',[
+  call('c1','mcp__monotest__PostComment',{body:commentRecord.body,target:{type:'Project',id:projectId}}),res('c1',commentRecord),
+  call('p1','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'patch',value:'@@ -1 +1 @@\n-# Old\n+# Project body'}]}),res('p1',{id:projectId}),
+  call('rb','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{content:true}}}),res('rb',{entities:[projEntity]}),
+ ],'# PRD');
+ assert.equal(projPatchWithRead.status,'passed',JSON.stringify(projPatchWithRead));
+
+ // 6. Mixed-set trace: old get_document read + new PostComment and UpdateDocument write.
+ const mixedRes=buildRun('mixed',[
+  call('r0','mcp__monotest__get_document',{id:docId}),res('r0',{id:docId,projectId,title:'PRD',content:'# Old'}),
+  call('c1','mcp__monotest__PostComment',{body:commentRecord.body,target:{type:'Project',id:projectId}}),res('c1',commentRecord),
+  call('u1','mcp__monotest__UpdateDocument',{document:{id:docId},content:[{type:'replace',value:'# Mixed final'}]}),res('u1',{id:docId}),
+ ],'# Mixed final');
+ assert.equal(mixedRes.status,'passed',JSON.stringify(mixedRes));
+});

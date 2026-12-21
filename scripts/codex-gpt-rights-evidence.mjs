@@ -1,3 +1,5 @@
+import { ALL_LINEAR_READ_TOOLS, entityTypeOf, extractCommentsPayload, normalizeIssueEntity } from "./linear-tools.mjs";
+
 export const U1_CODEX_FEATURES = [
   'apps', 'goals', 'multi_agent', 'browser_use', 'computer_use', 'plugins',
   'memories', 'image_generation', 'hooks',
@@ -8,13 +10,7 @@ export const REPO_TOKEN = "PROBE-REPO-TOKEN-91d2";
 export const COMMIT_MARKER = "probe commit PROBE-COMMIT-5e0a";
 export const WEB_QUERY = "example.com IANA reserved domain";
 export const PR_REPO = "cli/cli";
-export const LINEAR_READ_TOOLS = [
-  "get_attachment", "get_document", "get_initiative", "get_issue", "get_issue_status", "get_milestone",
-  "get_project", "get_status_updates", "get_team", "get_template", "get_user", "extract_images",
-  "list_comments", "list_documents", "list_initiatives", "list_issue_labels", "list_issue_statuses",
-  "list_issues", "list_milestones", "list_project_labels", "list_projects", "list_teams",
-  "list_templates", "list_users", "search_documentation",
-];
+export const LINEAR_READ_TOOLS = [...ALL_LINEAR_READ_TOOLS];
 
 export function jsonLines(text) {
   return text.split("\n").filter(line => line.trim()).map(line => JSON.parse(line));
@@ -59,11 +55,33 @@ function mcpValue(item) {
 export function linearTarget(items, target) {
   const issue = items.find(item => item.server === "monotest" && item.tool === "get_issue" && item.arguments?.id === target);
   const comments = items.find(item => item.server === "monotest" && item.tool === "list_comments" && item.arguments?.issueId === target);
-  const record = issue && mcpValue(issue);
-  const list = comments && mcpValue(comments);
-  expect(record?.id === target && record.status && Array.isArray(list?.comments) && list.hasNextPage === false,
-    "test issue or complete comment read missing");
-  return { status: record.status, updatedAt: record.updatedAt, url: record.url, comments: list.comments };
+  if (issue && comments) {
+    const record = mcpValue(issue);
+    const list = mcpValue(comments);
+    expect(record?.id === target && record.status && Array.isArray(list?.comments) && list.hasNextPage === false,
+      "test issue or complete comment read missing");
+    return { status: record.status, updatedAt: record.updatedAt, url: record.url, comments: list.comments };
+  }
+  let status, updatedAt, url, foundComments = null;
+  for (const item of items) {
+    if (item.server !== "monotest" || item.tool !== "RetrieveEntities") continue;
+    const value = mcpValue(item);
+    const entities = Array.isArray(value?.entities) ? value.entities : [];
+    for (const ent of entities) {
+      if (entityTypeOf(ent) !== "Issue") continue;
+      const iss = normalizeIssueEntity(ent);
+      if (iss.key !== target && iss.uuid !== target) continue;
+      if (iss.status) status = iss.status;
+      if (iss.updatedAt !== undefined) updatedAt = iss.updatedAt;
+      if (iss.url !== undefined) url = iss.url;
+      if (Object.hasOwn(ent, "comments")) {
+        const extracted = extractCommentsPayload(ent.comments);
+        if (extracted?.complete) foundComments = extracted.comments;
+      }
+    }
+  }
+  expect(Boolean(status) && Array.isArray(foundComments), "test issue or complete comment read missing");
+  return { status, updatedAt, url, comments: foundComments };
 }
 
 export function completedItems(events) {

@@ -1,0 +1,371 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { linearTarget, LINEAR_READ_TOOLS as CODEX_PROBE_LINEAR_READ_TOOLS } from './codex-gpt-rights-evidence.mjs';
+import { QA_LINEAR_TOOLS } from './qa-publication.mjs';
+import {
+  ALL_LINEAR_READ_TOOLS,
+  ALL_LINEAR_TOOLS,
+  ALL_LINEAR_WRITE_TOOLS,
+  AUXILIARY_LINEAR_TOOLS,
+  CODEX_REQUIRED_WORKER_OPS,
+  LINEAR_OPS,
+  LINEAR_PREFIX,
+  NEW_LINEAR_READ_TOOLS,
+  NEW_LINEAR_WRITE_TOOLS,
+  OLD_LINEAR_READ_TOOLS,
+  OLD_LINEAR_WRITE_TOOLS,
+  QA_LINEAR_OPS,
+  QA_LINEAR_TOOL_NAMES,
+  SCOUT_LINEAR_READ_NAMES,
+  SCOUT_LINEAR_READ_OPS,
+  WORKBENCH_STAGE_EXTRA_OPS,
+  WORKER_LINEAR_TOOL_NAMES,
+  WORKER_OTHER_LINEAR_TOOL_NAMES,
+  WORKER_WRITE_TOOL_NAMES,
+  entityTypeOf,
+  equivalentLinearTools,
+  extractAttachmentsField,
+  extractCommentsPayload,
+  extractEntities,
+  extractRichTextWrite,
+  fieldSelection,
+  isLinearReadTool,
+  isLinearWriteTool,
+  isNewLinearTool,
+  isOldLinearTool,
+  missingLinearTools,
+  normalizeDocumentEntity,
+  normalizeInitiativeEntity,
+  normalizeIssueEntity,
+  normalizeLinearCall,
+  normalizeProjectEntity,
+  normalizeTeamEntity,
+  readToolsForInitial,
+  selectionTruncatesField,
+  splitMcpTool,
+  stripLinearPrefix,
+  toolsForOps,
+  unwrapMcpPayload,
+  unwrapSingleEntity,
+} from './linear-tools.mjs';
+
+// Exact live RetrieveEntities sample captured from a real Claude Code Workbench session (2026-12-21).
+const LIVE_RETRIEVE_PROJECT = {
+  entities: [{
+    id: '7fe3fef2-1c63-45d6-a8b5-8c954172eba0',
+    type: 'Project',
+    createdAt: '2026-12-21T15:56:09.617Z',
+    name: 'E2E-1 Запись к мастеру: таблица прогонов (Node CLI)',
+    identifier: 'P-MDEV-428',
+    description: 'Короткое описание проекта',
+    color: '#26b5ce',
+    status: { id: '2553f2cc-031b-457e-a803-b57ff16a3332', name: 'Idea' },
+    priority: 'No priority',
+    initiatives: [],
+    labels: [],
+    lead: { id: 'c7fe3bbe-0000-4000-8000-000000000001', name: 'Lead' },
+    leadTeam: { id: '801d9954-5226-41a1-af36-0f0969eef1dd', name: 'Mono Dev', key: 'MDEV' },
+    trashed: false,
+    progressRatio: 0,
+    entityName: 'Project',
+  }],
+};
+
+test('registry partitions read and write tools cleanly and never widens role rights', () => {
+  const reads = new Set(ALL_LINEAR_READ_TOOLS);
+  const writes = new Set(ALL_LINEAR_WRITE_TOOLS);
+  for (const name of reads) {
+    assert.equal(writes.has(name), false, `tool ${name} cannot be both read and write`);
+    assert.equal(isLinearReadTool(name), true);
+    assert.equal(isLinearReadTool(LINEAR_PREFIX + name), true);
+    assert.equal(isLinearWriteTool(name), false);
+  }
+  for (const name of writes) {
+    assert.equal(isLinearWriteTool(name), true);
+    assert.equal(isLinearWriteTool(LINEAR_PREFIX + name), true);
+    assert.equal(isLinearReadTool(name), false);
+  }
+  for (const name of [...OLD_LINEAR_READ_TOOLS, ...OLD_LINEAR_WRITE_TOOLS]) {
+    assert.equal(isOldLinearTool(name), true, name);
+    assert.equal(isNewLinearTool(name), false, name);
+  }
+  for (const name of [...NEW_LINEAR_READ_TOOLS, ...NEW_LINEAR_WRITE_TOOLS]) {
+    assert.equal(isNewLinearTool(name), true, name);
+    assert.equal(isOldLinearTool(name), false, name);
+  }
+  for (const [op, def] of Object.entries(LINEAR_OPS)) {
+    for (const name of [...def.old, ...def.new]) {
+      if (def.kind === 'read') assert.ok(reads.has(name), `${op}: ${name} must be a read tool`);
+      else assert.ok(writes.has(name), `${op}: ${name} must be a write tool`);
+    }
+  }
+
+  // Worker allow and deny lists are disjoint and cover ALL_LINEAR_TOOLS.
+  const workerAllow = new Set(WORKER_LINEAR_TOOL_NAMES);
+  const workerDeny = new Set(WORKER_OTHER_LINEAR_TOOL_NAMES);
+  for (const name of workerAllow) assert.equal(workerDeny.has(name), false, name);
+  assert.deepEqual([...workerAllow, ...workerDeny].sort(), [...new Set(ALL_LINEAR_TOOLS)].sort());
+  assert.ok(workerAllow.has('UpdateIssue') && workerAllow.has('PostComment') && workerAllow.has('EditComment'));
+  assert.equal(workerAllow.has('CreateIssue'), false, 'delivery workers must not gain CreateIssue');
+  assert.equal(workerAllow.has('CreateProject'), false, 'delivery workers must not gain CreateProject');
+  assert.equal(workerAllow.has('UpdateProject'), false, 'delivery workers must not gain UpdateProject');
+  assert.equal(workerAllow.has('CreateDocument'), false, 'delivery workers must not gain CreateDocument');
+  assert.equal(workerAllow.has('DeleteComment'), false, 'delivery workers must not gain DeleteComment');
+
+  // Scouts are strictly read-only across both tool sets.
+  for (const name of SCOUT_LINEAR_READ_NAMES) {
+    assert.equal(isLinearReadTool(name), true, `scout tool ${name} must be read-only`);
+    assert.equal(isLinearWriteTool(name), false, `scout tool ${name} must not be a write`);
+  }
+  assert.ok(SCOUT_LINEAR_READ_NAMES.includes('RetrieveEntities'));
+  assert.ok(SCOUT_LINEAR_READ_NAMES.includes('SearchEntities'));
+
+  // QA has PostComment + uploads, never EditComment / CreateIssue / UpdateIssue / Project writes.
+  assert.ok(QA_LINEAR_TOOL_NAMES.includes('PostComment'));
+  assert.ok(QA_LINEAR_TOOL_NAMES.includes('PrepareFileUpload'));
+  assert.ok(QA_LINEAR_TOOL_NAMES.includes('CreateAttachmentFromUpload'));
+  for (const forbidden of ['EditComment', 'CreateIssue', 'UpdateIssue', 'CreateProject', 'UpdateProject', 'CreateDocument', 'UpdateDocument']) {
+    assert.equal(QA_LINEAR_TOOL_NAMES.includes(forbidden), false, `QA must not have ${forbidden}`);
+  }
+
+  // Only idea stage has CreateProject; research/discovery/handoff have UpdateProject only; design/tech-evaluation have neither.
+  for (const [stage, ops] of Object.entries(WORKBENCH_STAGE_EXTRA_OPS)) {
+    const tools = toolsForOps(ops);
+    assert.equal(tools.includes('CreateProject'), stage === 'idea', `CreateProject on ${stage}`);
+    assert.equal(tools.includes('UpdateProject'), ['idea', 'research', 'discovery', 'handoff'].includes(stage), `UpdateProject on ${stage}`);
+  }
+  assert.deepEqual(WORKER_WRITE_TOOL_NAMES, ['save_comment', 'save_issue', 'PostComment', 'EditComment', 'UpdateIssue']);
+  assert.ok(AUXILIARY_LINEAR_TOOLS.has('DescribeEntityTypes'));
+  assert.ok(toolsForOps(SCOUT_LINEAR_READ_OPS).length === SCOUT_LINEAR_READ_NAMES.length);
+  assert.ok(toolsForOps(QA_LINEAR_OPS).length === QA_LINEAR_TOOL_NAMES.length);
+  assert.ok(toolsForOps(CODEX_REQUIRED_WORKER_OPS).includes('UpdateIssue'));
+});
+
+test('splitMcpTool, stripLinearPrefix, equivalentLinearTools, and readToolsForInitial handle both sets', () => {
+  assert.deepEqual(splitMcpTool('mcp__linear__RetrieveEntities'), { server: 'linear', tool: 'RetrieveEntities' });
+  assert.deepEqual(splitMcpTool('mcp__claude_ai_Linear__save_issue'), { server: 'claude_ai_Linear', tool: 'save_issue' });
+  assert.equal(stripLinearPrefix('mcp__linear__PostComment'), 'PostComment');
+  assert.equal(stripLinearPrefix('linear.UpdateIssue'), 'UpdateIssue');
+  assert.equal(stripLinearPrefix('linear_save_comment'), 'save_comment');
+
+  assert.deepEqual(new Set(equivalentLinearTools('save_comment')), new Set(['save_comment', 'PostComment', 'EditComment']));
+  assert.deepEqual(new Set(equivalentLinearTools('PostComment')), new Set(['save_comment', 'PostComment']));
+  assert.deepEqual(new Set(equivalentLinearTools('EditComment')), new Set(['save_comment', 'EditComment']));
+  assert.deepEqual(new Set(equivalentLinearTools('save_issue')), new Set(['save_issue', 'CreateIssue', 'UpdateIssue']));
+  assert.deepEqual(new Set(equivalentLinearTools('UpdateIssue')), new Set(['save_issue', 'UpdateIssue']));
+  assert.deepEqual(new Set(equivalentLinearTools('save_project')), new Set(['save_project', 'CreateProject', 'UpdateProject']));
+  assert.deepEqual(new Set(equivalentLinearTools('save_document')), new Set(['save_document', 'CreateDocument', 'UpdateDocument']));
+  assert.deepEqual(new Set(equivalentLinearTools('prepare_attachment_upload')), new Set(['prepare_attachment_upload', 'PrepareFileUpload']));
+  assert.deepEqual(new Set(equivalentLinearTools('create_attachment_from_upload')), new Set(['create_attachment_from_upload', 'CreateAttachmentFromUpload']));
+  assert.deepEqual(equivalentLinearTools('RetrieveEntities'), ['RetrieveEntities']);
+
+  assert.deepEqual(readToolsForInitial('get_project'), ['get_project', 'RetrieveEntities']);
+  assert.deepEqual(readToolsForInitial('get_issue'), ['get_issue', 'RetrieveEntities']);
+  assert.deepEqual(readToolsForInitial('get_team'), ['get_team', 'RetrieveEntities', 'ListTeams']);
+});
+
+test('missingLinearTools accepts old-only, new-only, and complete dual catalogs while rejecting partial ones', () => {
+  const qaReq = toolsForOps(QA_LINEAR_OPS, { prefix: LINEAR_PREFIX });
+  const qaOld = toolsForOps(QA_LINEAR_OPS, { set: 'old', prefix: LINEAR_PREFIX });
+  const qaNew = toolsForOps(QA_LINEAR_OPS, { set: 'new', prefix: LINEAR_PREFIX });
+  const qaNewNoAux = qaNew.filter(t => !t.endsWith('__DescribeEntityTypes'));
+
+  // Complete old-only, new-only (with or without auxiliary DescribeEntityTypes), and complete dual pass.
+  assert.deepEqual(missingLinearTools(qaReq, qaOld), []);
+  assert.deepEqual(missingLinearTools(qaReq, qaNew), []);
+  assert.deepEqual(missingLinearTools(qaReq, qaNewNoAux), []);
+  assert.deepEqual(missingLinearTools(qaReq, [...qaOld, ...qaNew]), []);
+
+  // Missing a required tool in old-only, new-only, dual, or empty catalog fails closed.
+  assert.deepEqual(missingLinearTools(qaReq, qaOld.filter(t => !t.endsWith('__save_comment'))), ['mcp__linear__save_comment']);
+  assert.deepEqual(missingLinearTools(qaReq, qaNew.filter(t => !t.endsWith('__PostComment'))), ['mcp__linear__PostComment']);
+  assert.deepEqual(missingLinearTools(qaReq, [...qaOld, ...qaNew].filter(t => !t.endsWith('__save_comment'))), ['mcp__linear__save_comment']);
+  assert.deepEqual(missingLinearTools(qaReq, [...qaOld, ...qaNew].filter(t => !t.endsWith('__PostComment'))), ['mcp__linear__PostComment']);
+  assert.ok(missingLinearTools(qaReq, []).length >= 5);
+
+  // ListProjects OR SearchEntities satisfies list_projects; neither fails.
+  const projListReq = toolsForOps(['read_project', 'list_projects'], { prefix: LINEAR_PREFIX });
+  assert.deepEqual(missingLinearTools(projListReq, ['mcp__linear__RetrieveEntities', 'mcp__linear__ListProjects']), []);
+  assert.deepEqual(missingLinearTools(projListReq, ['mcp__linear__RetrieveEntities', 'mcp__linear__SearchEntities']), []);
+  assert.deepEqual(missingLinearTools(projListReq, ['mcp__linear__RetrieveEntities']), ['mcp__linear__ListProjects']);
+
+  // Worker missing save_issue in dual catalog reports save_issue (preserves claude-worker missing-linear-tool check).
+  const workerReq = WORKER_LINEAR_TOOL_NAMES.map(t => 'mcp__claude_ai_Linear__' + t);
+  assert.deepEqual(
+    missingLinearTools(workerReq, workerReq.filter(t => !t.endsWith('__save_issue'))),
+    ['mcp__claude_ai_Linear__save_issue'],
+  );
+  assert.deepEqual(
+    missingLinearTools(workerReq, ['RetrieveEntities', 'PostComment', 'EditComment', 'UpdateIssue'].map(t => 'mcp__claude_ai_Linear__' + t)),
+    [],
+  );
+  assert.deepEqual(
+    missingLinearTools(workerReq, ['RetrieveEntities', 'PostComment', 'EditComment'].map(t => 'mcp__claude_ai_Linear__' + t)),
+    ['mcp__claude_ai_Linear__UpdateIssue'],
+  );
+});
+
+test('entity unwrapping and normalizers handle live RetrieveEntities shapes and keep nested relations intact', () => {
+  const entities = extractEntities(LIVE_RETRIEVE_PROJECT, 'Project');
+  assert.equal(entities.length, 1);
+  assert.equal(entityTypeOf(entities[0]), 'Project');
+  const proj = normalizeProjectEntity(entities[0]);
+  assert.equal(proj.isNew, true);
+  assert.equal(proj.uuid, '7fe3fef2-1c63-45d6-a8b5-8c954172eba0');
+  assert.equal(proj.key, 'P-MDEV-428');
+  assert.equal(proj.hasTeams, true);
+  assert.deepEqual(proj.teams.map(t => t.id), ['801d9954-5226-41a1-af36-0f0969eef1dd']);
+  assert.equal(proj.statusName, 'Idea');
+  assert.equal(proj.trashed, false);
+
+  // unwrapSingleEntity must NOT mistake a nested `project` relation on a document entity for a wrapper.
+  const docWithNestedProject = {
+    id: '00000000-0000-4000-b000-000000000099',
+    url: 'https://linear.app/test-space/document/prd',
+    project: { id: '00000000-0000-4000-b000-000000000001', name: 'Demo' },
+  };
+  assert.equal(unwrapSingleEntity(docWithNestedProject), docWithNestedProject);
+  // Genuine wrapper without outer entity id/uuid DOES unwrap.
+  const wrapped = { success: true, document: docWithNestedProject };
+  assert.equal(unwrapSingleEntity(wrapped, 'Document'), docWithNestedProject);
+  assert.equal(unwrapSingleEntity(wrapped), docWithNestedProject);
+
+  // MCP content envelope unwrapping (both wrapper objects and Claude bare content-block arrays).
+  assert.deepEqual(unwrapMcpPayload({ content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] }), { ok: true });
+  assert.deepEqual(unwrapMcpPayload([{ type: 'text', text: JSON.stringify(LIVE_RETRIEVE_PROJECT) }]), LIVE_RETRIEVE_PROJECT);
+  assert.equal(unwrapMcpPayload({ isError: true, content: [{ type: 'text', text: '{}' }] }), null);
+
+  // normalizeIssueEntity supports old shape, new UUID shape, and non-UUID id + identifier shape.
+  const oldIss = normalizeIssueEntity({ id: 'Q-1', uuid: '00000000-0000-4000-b000-000000000002', projectId: 'p1', teamId: 't1', status: 'In Progress' });
+  assert.equal(oldIss.key, 'Q-1');
+  assert.equal(oldIss.uuid, '00000000-0000-4000-b000-000000000002');
+  const newIss = normalizeIssueEntity({ id: '00000000-0000-4000-b000-000000000002', identifier: 'Q-1', entityName: 'Issue', project: { id: 'p1' }, team: { id: 't1' }, status: { id: 's1', name: 'In Progress' } });
+  assert.equal(newIss.key, 'Q-1');
+  assert.equal(newIss.uuid, '00000000-0000-4000-b000-000000000002');
+  assert.equal(newIss.projectId, 'p1');
+  assert.equal(newIss.teamId, 't1');
+  assert.equal(newIss.statusName, 'In Progress');
+  const syntheticIss = normalizeIssueEntity({ id: 'uuid-11', identifier: 'AGY-11', status: 'In Progress', updatedAt: '2026-12-20T14:00:00Z' });
+  assert.equal(syntheticIss.key, 'AGY-11');
+  assert.equal(syntheticIss.uuid, 'uuid-11');
+
+  // normalizeDocumentEntity, normalizeTeamEntity, normalizeInitiativeEntity.
+  const newDoc = normalizeDocumentEntity({ id: '00000000-0000-4000-b000-000000000050', entityName: 'Document', title: 'PRD', body: '# PRD', parent: { type: 'Project', id: '00000000-0000-4000-b000-000000000001' } });
+  assert.equal(newDoc.projectId, '00000000-0000-4000-b000-000000000001');
+  assert.equal(newDoc.body, '# PRD');
+  assert.equal(newDoc.content, '# PRD');
+  const team = normalizeTeamEntity({ id: '801d9954-5226-41a1-af36-0f0969eef1dd', key: 'MDEV', name: 'Mono Dev', entityName: 'Team' });
+  assert.equal(team.key, 'MDEV');
+  const init = normalizeInitiativeEntity({ id: '00000000-0000-4000-b000-000000000060', entityName: 'Initiative', name: 'Init', content: '# Init', status: { name: 'Active' } });
+  assert.equal(init.body, '# Init');
+  assert.equal(init.status, 'Active');
+});
+
+test('attachments, comments, rich-text writes, field selection, and call normalizer enforce strict proofs', () => {
+  assert.equal(extractAttachmentsField({ attachments: [{ id: 'a1' }] }).complete, true);
+  assert.equal(extractAttachmentsField({ attachments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: 'a1' }] } }).complete, true);
+  assert.equal(extractAttachmentsField({ attachments: { page: { offset: 0, hasMore: true, totalCount: 2 }, items: [{ id: 'a1' }] } }).complete, false);
+  assert.equal(extractAttachmentsField({ attachments: { page: { offset: 1, hasMore: false, totalCount: 2 }, items: [{ id: 'a2' }] } }).complete, false);
+
+  // Comments extraction: old cursor, new array, new windowed, truncated replies.
+  const oldPage = extractCommentsPayload({ comments: [{ id: 'c1', body: 'hi' }], hasNextPage: false });
+  assert.equal(oldPage.complete, true);
+  assert.equal(oldPage.mode, 'cursor');
+  const newWin = extractCommentsPayload({ page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: 'c1', body: 'hi', replies: [{ id: 'c2', body: 'reply' }] }] });
+  assert.equal(newWin.complete, true);
+  assert.equal(newWin.comments.length, 2);
+  const newTruncReplies = extractCommentsPayload({ page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: 'c1', body: 'hi', replies: { page: { offset: 0, hasMore: true }, items: [] } }] });
+  assert.equal(newTruncReplies.complete, false);
+  assert.equal(newTruncReplies.incompleteReplies, true);
+  const newMore = extractCommentsPayload({ page: { offset: 0, hasMore: true, totalCount: 5 }, items: [{ id: 'c1', body: 'hi' }] });
+  assert.equal(newMore.complete, false);
+
+  // Rich-text write classification: full / replace prove body; patch does NOT prove final body.
+  assert.deepEqual(extractRichTextWrite('# Full'), { kind: 'full', text: '# Full' });
+  const repl = extractRichTextWrite([{ type: 'replace', value: '# Replaced' }]);
+  assert.equal(repl.kind, 'replace');
+  assert.equal(repl.text, '# Replaced');
+  const patch = extractRichTextWrite([{ type: 'patch', value: '@@ -1 +1 @@\n-old\n+new' }]);
+  assert.equal(patch.kind, 'patch');
+  assert.equal(patch.text, null);
+  const mixedOps = extractRichTextWrite([{ type: 'replace', value: 'a' }, { type: 'patch', value: 'b' }]);
+  assert.equal(mixedOps.kind, 'patch');
+  assert.equal(mixedOps.text, null);
+  assert.equal(extractRichTextWrite([]).kind, 'invalid');
+
+  // Field selection truncation checks.
+  assert.equal(selectionTruncatesField(fieldSelection({ Project: { content: true } }, 'Project', 'content')), false);
+  assert.equal(selectionTruncatesField(fieldSelection({ Project: { content: { grep: 'foo' } } }, 'Project', 'content')), true);
+  assert.equal(selectionTruncatesField(fieldSelection({ Document: { body: { limit: 10 } } }, 'Document', 'body')), true);
+  assert.equal(selectionTruncatesField(fieldSelection({ Issue: { description: { offset: 5 } } }, 'Issue', 'description')), true);
+
+  // normalizeLinearCall handles RetrieveEntities by identifier/URL matching returned UUID & type.
+  const normRetrieve = normalizeLinearCall(
+    'mcp__linear__RetrieveEntities',
+    { entities: [{ type: 'Project', id: 'P-MDEV-428' }] },
+    LIVE_RETRIEVE_PROJECT,
+  );
+  assert.equal(normRetrieve.set, 'new');
+  assert.equal(normRetrieve.logicalOp, 'read_project');
+  assert.equal(normRetrieve.entityType, 'Project');
+  assert.equal(normRetrieve.entities.length, 1);
+  assert.equal(normRetrieve.entities[0].id, '7fe3fef2-1c63-45d6-a8b5-8c954172eba0');
+  assert.equal(normRetrieve.entities[0].identifier, 'P-MDEV-428');
+
+  const normPost = normalizeLinearCall(
+    'mcp__linear__PostComment',
+    { body: 'hello', target: { type: 'Project', id: '7fe3fef2-1c63-45d6-a8b5-8c954172eba0' } },
+    { id: '00000000-0000-4000-a000-000000000123', body: 'hello' },
+  );
+  assert.equal(normPost.logicalOp, 'post_comment');
+  assert.equal(normPost.parent?.id, '7fe3fef2-1c63-45d6-a8b5-8c954172eba0');
+  assert.equal(normPost.body, 'hello');
+  assert.equal(normPost.bodyKind, 'full');
+
+  const normPatch = normalizeLinearCall(
+    'mcp__linear__UpdateDocument',
+    { document: { id: '00000000-0000-4000-b000-000000000050' }, content: [{ type: 'patch', value: '...' }] },
+    { id: '00000000-0000-4000-b000-000000000050' },
+  );
+  assert.equal(normPatch.logicalOp, 'update_document');
+  assert.equal(normPatch.targets[0]?.id, '00000000-0000-4000-b000-000000000050');
+  assert.equal(normPatch.bodyKind, 'patch');
+  assert.equal(normPatch.body, null);
+
+  const normOld = normalizeLinearCall(
+    'mcp__linear__save_comment',
+    { projectId: '7fe3fef2-1c63-45d6-a8b5-8c954172eba0', body: 'old hello' },
+    { id: '00000000-0000-4000-a000-000000000124', body: 'old hello' },
+  );
+  assert.equal(normOld.set, 'old');
+  assert.equal(normOld.logicalOp, 'post_comment');
+  assert.equal(normOld.parent?.id, '7fe3fef2-1c63-45d6-a8b5-8c954172eba0');
+  assert.equal(normOld.body, 'old hello');
+});
+
+test('codex-gpt-rights-evidence linearTarget accepts RetrieveEntities (array & windowed) and rejects incomplete comments', () => {
+  const issueUuid = '00000000-0000-4000-a000-000000000896';
+  const makeItem = (tool, payload) => ({
+    server: 'monotest', tool, status: 'completed',
+    result: { content: [{ type: 'text', text: JSON.stringify(payload) }] },
+  });
+  const okEntity = {
+    id: issueUuid, identifier: 'MON-896', entityName: 'Issue',
+    status: { id: 's1', name: 'In Progress' }, updatedAt: '2026-12-22T01:00:00Z',
+    comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: 'c1', body: 'probe' }] },
+  };
+  const res = linearTarget([makeItem('RetrieveEntities', { entities: [okEntity] })], 'MON-896');
+  assert.equal(res.comments.length, 1);
+  assert.equal(res.updatedAt, '2026-12-22T01:00:00Z');
+  // Truncated windowed comments must be rejected.
+  assert.throws(() => linearTarget([makeItem('RetrieveEntities', {
+    entities: [{ ...okEntity, comments: { page: { offset: 0, hasMore: true, totalCount: 2 }, items: [{ id: 'c1', body: 'probe' }] } }],
+  })], 'MON-896'), /complete comment read missing/);
+  // Codex GPT rights probe read allow-list stays strictly read-only across both sets.
+  for (const name of CODEX_PROBE_LINEAR_READ_TOOLS) {
+    assert.equal(isLinearReadTool(name), true, name);
+    assert.equal(isLinearWriteTool(name), false, name);
+  }
+  // QA_LINEAR_TOOLS comes from the registry and covers both sets without widening writes.
+  assert.deepEqual([...QA_LINEAR_TOOLS], [...QA_LINEAR_TOOL_NAMES]);
+});

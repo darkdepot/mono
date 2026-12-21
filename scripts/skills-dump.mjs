@@ -8,13 +8,13 @@ const idOf=row=>row?.uuid??row?.id;
 const missing=reason=>{throw new MissingEvidence(reason);};
 const safeId=id=>{if(typeof id!=='string'||!/^[A-Za-z0-9-]+$/.test(id))missing('invalid dump record id');return id;};
 export const labelPages=team=>team?`labels/teams/${safeId(team)}/labels`:'labels/workspace/labels';
-export const projectTeamIds=project=>[project.teamId??project.team?.id,...(Array.isArray(project.teams)?project.teams.map(team=>team.id):[])].filter(Boolean);
+export const projectTeamIds=project=>[project.teamId??project.team?.id??project.leadTeam?.id,...(Array.isArray(project.teams)?project.teams.map(team=>team.id):[])].filter(Boolean);
 export function labelOwner(row){
  return row?.teamId??row?.team?.id??row?.team?.name??row?.team??
   (row?.teamId===null||row?.team===null?null:undefined);
 }
 export function issueTeam(issue,project,teams=[]){
- const direct=issue.teamId??issue.team?.id??project?.teamId??project?.team?.id;
+ const direct=issue.teamId??issue.team?.id??project?.teamId??project?.team?.id??project?.leadTeam?.id;
  if(direct)return safeId(direct);
  const candidates=Array.isArray(project?.teams)&&project.teams.length?project.teams:teams;
  const matching=typeof issue.team==='string'?candidates.filter(t=>t.id===issue.team||t.name===issue.team):candidates;
