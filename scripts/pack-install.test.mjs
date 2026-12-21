@@ -814,12 +814,17 @@ test('MONO-717: abandoned mono-bench-* roots do not block quiescence and are cle
   assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) X 1 4702 4702' }), false);
   assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => 'Mon Dec 21 02:28:00 2026' }), false);
   assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => 'Mon Dec 21 02:27:00 2026' }), true);
+  assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => '-' }), true);
   assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => { throw eacces; } }), true);
   assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => null, kill: () => { throw esrch; } }), false);
   assert.equal(isProcessStillLive(row, { platform: 'linux', readFileSync: () => '4702 (node) S 1 4702 4702', readStart: () => null, kill: () => { throw eperm; } }), true);
 
-  // macOS: exited (ps status 1 + ESRCH), zombie (Z+), or reused PID -> false; live same PID or ps error -> true.
+  // macOS: exited (ps status 1 + ESRCH, or empty output + ESRCH), zombie (Z+), or reused PID -> false;
+  //        live same PID, empty output with live kill(0), unparseable lstart ("S -"), or ps error -> true.
   assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => { throw Object.assign(new Error('gone'), { status: 1, stderr: '' }); }, kill: () => { throw esrch; } }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => '', kill: () => { throw esrch; } }), false);
+  assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => '', kill: () => true }), true);
+  assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => 'S    -\n' }), true);
   assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => 'Z+   Mon Dec 21 02:27:00 2026\n' }), false);
   assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => 'S    Mon Dec 21 02:28:00 2026\n' }), false);
   assert.equal(isProcessStillLive(row, { platform: 'darwin', execFile: () => 'S    Mon Dec 21 02:27:00 2026\n' }), true);

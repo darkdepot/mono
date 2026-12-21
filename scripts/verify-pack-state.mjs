@@ -95,6 +95,11 @@ export function readSystemArgv(rows) {
 }
 
 const normalizeStart = value => typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+const LSTART_RE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}$/u;
+const provenDifferentStart = (recorded, current) => {
+  const a = normalizeStart(recorded), b = normalizeStart(current);
+  return LSTART_RE.test(a) && LSTART_RE.test(b) && a !== b;
+};
 
 export function isProcessStillLive(row, {
   platform = process.platform,
@@ -122,7 +127,7 @@ export function isProcessStillLive(row, {
         try { kill(pid, 0); return true; }
         catch (error) { return error?.code !== "ESRCH"; }
       }
-      if (normalizeStart(currentStart) !== normalizeStart(row.procStart)) return false;
+      if (provenDifferentStart(row.procStart, currentStart)) return false;
     }
     return true;
   }
@@ -131,11 +136,14 @@ export function isProcessStillLive(row, {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     }).trim();
-    if (!out) return false;
+    if (!out) {
+      try { kill(pid, 0); return true; }
+      catch (killError) { return killError?.code !== "ESRCH"; }
+    }
     const match = /^(\S+)\s+(.+)$/u.exec(out);
     if (!match) return true;
     if (match[1].startsWith("Z")) return false;
-    if (row.procStart && normalizeStart(match[2]) !== normalizeStart(row.procStart)) return false;
+    if (row.procStart && provenDifferentStart(row.procStart, match[2])) return false;
     return true;
   } catch (error) {
     // ps exits with status 1 and empty stderr when the PID no longer exists; confirm via kill(pid, 0).
