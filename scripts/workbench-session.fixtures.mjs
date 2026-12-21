@@ -2033,6 +2033,67 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' a read starte
   }
 });
 
+test('MONO-829 delayed pre-order save_issue response revokes conflicting bindings without granting new permissions', t => {
+  const f = fixture(t, 'claude');
+  const before = (op, input) => f.run([wb, 'before', ...f.before, '--tool', linear + op], input);
+  const writes = [['save_issue', { id: issue }], ['save_comment', { issueId: issue }]];
+  const base = [...f.parent];
+  const otherTask = { id: 'Q-2', uuid: other, projectId: team, teamId: team, url: 'https://linear.app/test-space/issue/Q-2' };
+
+  // Pre-order save_issue (by UUID or key) whose reply arrives before or after fresh get_issue.
+  for (const ref of [issue, task.id]) {
+    f.parent.splice(0, f.parent.length, ...base);
+    f.parent.splice(-2, 0, use('prior-save', linear + 'save_issue', { id: ref, title: 'old' }));
+    f.parent.push(use('current', linear + 'get_issue', { id: task.id }));
+    const first = f.parent.length;
+    for (const reversed of [false, true]) for (const conflict of [false, true]) {
+      const reply = conflict ? { ...task, projectId: other } : task;
+      const pair = [answer('current', task), answer('prior-save', reply)];
+      f.parent.splice(first, 2, ...(reversed ? pair.reverse() : pair));
+      f.sync();
+      for (const [op, args] of writes) {
+        const result = before(op, args);
+        if (conflict) refused(result, /цель|противоречие/, 1);
+        else ok(result);
+      }
+    }
+    // Consistent delayed save_issue alone never grants permission without fresh get_issue.
+    f.parent.splice(first - 1, 3, answer('prior-save', task));
+    f.sync();
+    for (const [op, args] of writes) refused(before(op, args), /цель/, 1);
+  }
+
+  // Delayed save_issue for another issue (even moved to another project) does not block our task.
+  f.parent.splice(0, f.parent.length, ...base);
+  f.parent.splice(-2, 0, use('other-save', linear + 'save_issue', { id: other, project: team }));
+  f.parent.push(use('current', linear + 'get_issue', { id: task.id }), answer('current', task), answer('other-save', otherTask));
+  f.sync();
+  for (const [op, args] of writes) ok(before(op, args));
+
+  // Completed save_issue before order.read never poisons a fresh order.
+  f.parent.splice(0, f.parent.length, ...base);
+  f.parent.splice(-2, 0, use('settled-save', linear + 'save_issue', { id: issue, project: other }),
+    answer('settled-save', { ...task, projectId: other }));
+  f.parent.push(use('current', linear + 'get_issue', { id: task.id }), answer('current', task));
+  f.sync();
+  for (const [op, args] of writes) ok(before(op, args));
+
+  // Delayed pre-order save_document / save_project conflicts are also enforced.
+  const doc = { id: other, url: 'https://linear.app/test-space/document/doc', project: { id: project } };
+  f.parent.splice(0, f.parent.length, ...base);
+  f.parent.splice(-2, 0, use('prior-doc', linear + 'save_document', { id: other, project: team }));
+  f.parent.push(use('doc', linear + 'get_document', { id: other }), answer('doc', doc),
+    answer('prior-doc', { ...doc, project: { id: team } }));
+  f.sync();
+  refused(before('save_document', { id: other }), /цель/, 1);
+
+  f.parent.splice(0, f.parent.length, ...base);
+  f.parent.splice(-2, 0, use('prior-proj', linear + 'save_project', { id: project, summary: 'old' }));
+  f.parent.push(answer('prior-proj', { ...record, teams: [] }));
+  f.sync();
+  refused(before('save_comment', { projectId: project }), /цель|противоречие/, 1);
+});
+
 test('a delayed document slug revokes edits, completed reads before the order never do', t => {
   const f = fixture(t, 'claude');
   const before = (op, input) => f.run([wb, 'before', ...f.before, '--tool', linear + op], input);

@@ -560,7 +560,8 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       }
     } else if (op === 'save_issue' && current) {
       if (data.projectId !== project || !local(data.url, 'issue') ||
-          (has(a, 'id') && a.id !== data.uuid) || (has(data, 'teamId') && data.teamId !== team) ||
+          (has(a, 'id') && ![data.id, data.uuid].includes(a.id)) ||
+          (has(data, 'teamId') && data.teamId !== team) || (data.team?.id && data.team.id !== team) ||
           (data.project?.id && data.project.id !== project) || !bindIssue(data)) {
         foreignIssue(a, data);
         need(!target.issueId || !(foreignIssueRefs.has(target.issueId) || foreignIssueRefs.has(target.issue)));
