@@ -699,7 +699,7 @@ export function reclaimLock(file, options = {}) {
     const checkTreeDead = holder => options.isLockTreeDead
       ? Boolean(options.isLockTreeDead(holder))
       : lockTreeDead(holder, options.processes ? { processes: options.processes() } : undefined);
-    const verifyUnchangedAndUnlink = () => {
+    const finishReclaim = () => {
       const st2 = fs.lstatSync(file, { throwIfNoEntry: false });
       if (!st2 || st2.dev !== st1.dev || st2.ino !== st1.ino) {
         throw new Error(`operation locked: ${file}; lock inode changed during reclaim`);
@@ -708,8 +708,25 @@ export function reclaimLock(file, options = {}) {
       if (raw2 !== raw1) {
         throw new Error(`operation locked: ${file}; lock content changed during reclaim`);
       }
+      // Gapless atomic in-place takeover under .reclaim: write + fsync + renameSync (never unlink-then-create).
+      if (options.replaceWith && typeof options.replaceWith === "object") {
+        const temp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+        const fd = fs.openSync(temp, "wx+", 0o600);
+        try {
+          fs.writeFileSync(fd, JSON.stringify(options.replaceWith));
+          fs.fsyncSync(fd);
+          fs.renameSync(temp, file);
+          syncDir(path.dirname(file));
+          return { replaced: true, fd, holder: options.replaceWith };
+        } catch (error) {
+          try { fs.closeSync(fd); } catch {}
+          try { fs.unlinkSync(temp); } catch {}
+          throw error;
+        }
+      }
       fs.unlinkSync(file);
       syncDir(path.dirname(file));
+      return null;
     };
 
     // Row 2: Empty lock file (including from crashed withLock / withLockSync / launch.lock / settings lock).
@@ -718,8 +735,7 @@ export function reclaimLock(file, options = {}) {
       if (!openRes.ok || openRes.open) {
         throw new Error(`operation locked: ${file}; empty lock file still open or descriptor check unproven`);
       }
-      verifyUnchangedAndUnlink();
-      return { reclaimed: true, reason: "empty-no-descriptors" };
+      return { reclaimed: true, reason: "empty-no-descriptors", ...(finishReclaim() ?? {}) };
     }
 
     let holder;
@@ -749,8 +765,7 @@ export function reclaimLock(file, options = {}) {
       if (!hasFullIdentity || !checkTreeDead(holder)) {
         throw new Error(`operation locked: ${file}; holder or descendants live/unverified`);
       }
-      verifyUnchangedAndUnlink();
-      return { reclaimed: true, reason: "settings-pack-install-dead" };
+      return { reclaimed: true, reason: "settings-pack-install-dead", ...(finishReclaim() ?? {}) };
     }
 
     // Row 8: Settings lock WITHOUT packInstall (crash between withLockSync and atomicJson, or regular settings writer).
@@ -759,8 +774,7 @@ export function reclaimLock(file, options = {}) {
       if (!openRes.ok || openRes.open) {
         throw new Error(`operation locked: ${file}; settings lock still held open or unproven`);
       }
-      verifyUnchangedAndUnlink();
-      return { reclaimed: true, reason: "settings-no-descriptors" };
+      return { reclaimed: true, reason: "settings-no-descriptors", ...(finishReclaim() ?? {}) };
     }
 
     // Row 1: Full holder record (pid, procStart, processGroup) -> lockTreeDead.
@@ -768,8 +782,7 @@ export function reclaimLock(file, options = {}) {
       if (!checkTreeDead(holder)) {
         throw new Error(`operation locked: ${file}; holder or descendants live/unverified`);
       }
-      verifyUnchangedAndUnlink();
-      return { reclaimed: true, reason: "lock-tree-dead" };
+      return { reclaimed: true, reason: "lock-tree-dead", ...(finishReclaim() ?? {}) };
     }
 
     // Row 9: launch.lock without procStart/processGroup (e.g. legacy 0.75.1 deploy.mjs:460):
@@ -778,8 +791,7 @@ export function reclaimLock(file, options = {}) {
       if (!holderCreatedBeforeCurrentBoot(holder, { bootUuid, bootEpochMs })) {
         throw new Error(`operation locked: ${file}; launch.lock lacks start/group and is not from a prior boot`);
       }
-      verifyUnchangedAndUnlink();
-      return { reclaimed: true, reason: "launch-lock-prior-boot" };
+      return { reclaimed: true, reason: "launch-lock-prior-boot", ...(finishReclaim() ?? {}) };
     }
 
     // Rows 5 & 6: Holder without processGroup (including withLockSync { pid, lockId } without start/group):
@@ -787,12 +799,10 @@ export function reclaimLock(file, options = {}) {
     // OR lock was created before current Mac boot.
     const enriched = enrichHolderFromOperation(holder, options.operation ?? null);
     if (enriched && checkTreeDead(enriched)) {
-      verifyUnchangedAndUnlink();
-      return { reclaimed: true, reason: "operation-group-dead" };
+      return { reclaimed: true, reason: "operation-group-dead", ...(finishReclaim() ?? {}) };
     }
     if (holderCreatedBeforeCurrentBoot(holder, { bootUuid, bootEpochMs })) {
-      verifyUnchangedAndUnlink();
-      return { reclaimed: true, reason: "prior-boot" };
+      return { reclaimed: true, reason: "prior-boot", ...(finishReclaim() ?? {}) };
     }
     throw new Error(`operation locked: ${file}; holder lacks processGroup and is not proven dead`);
   } finally {

@@ -817,6 +817,7 @@ export function reconcileTransferredLockOnChildExit({
   isLockTreeDead = lockTreeDead,
   reclaimFn = reclaimLock,
   reacquireFn = null,
+  takeoverFn = null,
   verifyPlacesFn = () => ({ ok: true }),
   reclaimOptions = {},
 }) {
@@ -845,8 +846,14 @@ export function reconcileTransferredLockOnChildExit({
     if (!isLockTreeDead(holder)) {
       return { case: 'child-still-live', lockHeldByAgent: false, holder, countFailure: true, retryLater: true };
     }
-    reclaimFn(installLock, { ...reclaimOptions, callerOperationId: opId, isLockTreeDead });
-    const newHolder = typeof reacquireFn === 'function' ? reacquireFn() : null;
+    let newHolder = null;
+    if (typeof takeoverFn === 'function') {
+      // Gapless atomic in-place takeover under .reclaim (never unlink-then-create).
+      newHolder = takeoverFn();
+    } else {
+      reclaimFn(installLock, { ...reclaimOptions, callerOperationId: opId, isLockTreeDead });
+      newHolder = typeof reacquireFn === 'function' ? reacquireFn() : null;
+    }
     const places = verifyPlacesFn();
     return {
       case: 'child-died-after-transfer',
@@ -863,8 +870,13 @@ export function reconcileTransferredLockOnChildExit({
     if (!isLockTreeDead(holder)) {
       return { case: 'prev-agent-live', lockHeldByAgent: false, holder, countFailure: false, retryLater: true };
     }
-    reclaimFn(installLock, { ...reclaimOptions, callerOperationId: opId, isLockTreeDead });
-    const newHolder = typeof reacquireFn === 'function' ? reacquireFn() : null;
+    let newHolder = null;
+    if (typeof takeoverFn === 'function') {
+      newHolder = takeoverFn();
+    } else {
+      reclaimFn(installLock, { ...reclaimOptions, callerOperationId: opId, isLockTreeDead });
+      newHolder = typeof reacquireFn === 'function' ? reacquireFn() : null;
+    }
     return { case: 'reclaimed-dead-op-lock', lockHeldByAgent: Boolean(newHolder), holder: newHolder, countFailure: false };
   }
 
@@ -1297,6 +1309,15 @@ export async function runAgentRecoveryStep({
     const acquireAgentLock = () => {
       closeAgentLockFd();
       const myStart = processStart(process.pid);
+      const holder = {
+        pid: process.pid,
+        procStart: myStart,
+        processGroup: processGroupOf(process.pid),
+        lockId: crypto.randomUUID(),
+        operationId: opId,
+        bootUuid,
+        createdAt: new Date().toISOString(),
+      };
       if (stat(installLock)) {
         const existing = (() => { try { return readJson(installLock); } catch { return null; } })();
         if (
@@ -1309,17 +1330,29 @@ export async function runAgentRecoveryStep({
           try { agentLockFd = fs.openSync(installLock, 'r'); } catch { /* ignore */ }
           return existing;
         }
-        reclaimLock(installLock, { ...reclaimOptions, callerOperationId: opId, operation: currentOp, isLockTreeDead });
+        // Gapless atomic in-place takeover under .reclaim: NEVER unlink-then-create!
+        // Briefly retry only if a competing caller transiently holds the .reclaim marker.
+        let taken;
+        for (let tries = 0; ; tries++) {
+          try {
+            taken = reclaimLock(installLock, {
+              ...reclaimOptions,
+              callerOperationId: opId,
+              operation: currentOp,
+              isLockTreeDead,
+              replaceWith: holder,
+            });
+            break;
+          } catch (error) {
+            if (!error.message.includes('.reclaim') || tries >= 25) throw error;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+          }
+        }
+        if (taken?.replaced) {
+          agentLockFd = taken.fd;
+          return taken.holder;
+        }
       }
-      const holder = {
-        pid: process.pid,
-        procStart: myStart,
-        processGroup: processGroupOf(process.pid),
-        lockId: crypto.randomUUID(),
-        operationId: opId,
-        bootUuid,
-        createdAt: new Date().toISOString(),
-      };
       const created = createLockFileAtomically(installLock, holder);
       agentLockFd = created.fd;
       return created.holder;
@@ -1432,6 +1465,7 @@ export async function runAgentRecoveryStep({
         killChildGroup: () => childRes?.childHolder && killGroupFn({ ...childRes.childHolder, bootUuid }, bootUuid),
         isLockTreeDead,
         reacquireFn: acquireAgentLock,
+        takeoverFn: acquireAgentLock,
         reclaimOptions,
       });
 

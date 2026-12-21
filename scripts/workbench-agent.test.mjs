@@ -1390,4 +1390,122 @@ test('T5.8: Astra r2/r3 regressions (#3 pre-fresh codex inspect + fresh stepDead
   // Next Deploy MUST succeed without hitting `belongs to operation`!
   const nextDeploy = await f.runInstall('v1.2.0');
   assert.equal(nextDeploy.outcome, 'installed', 'r2 #4: next Deploy after agent rollback must succeed: ' + JSON.stringify(nextDeploy));
+
+  // r4 #4: Real two-process restart after child-died-before-transfer ->
+  // Process 1 exits 1 leaving lock owned by dead PID1; Process 2 (different PID!) takes over
+  // pack-install.lock atomically IN PLACE (renameSync under .reclaim, never unlink-then-create)
+  // while a competing third process hammers withLock() concurrently — competitor MUST NEVER grab the lock!
+  const opTwoPid = createOperation(f.root, {
+    id: 'op-r4-two-pid', tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha,
+    productsRoot: path.dirname(f.root), bootUuid: BOOT_A, home: f.home,
+    installer: { pid: 999620, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999620 },
+  }).operation;
+  updateOperation(f.root, opTwoPid.id, d => { d.startedReplacement = true; d.locksTaken = true; d.phase = 'replace'; });
+  const stagedTwo = stageAgentBundle({ root: f.root, opId: opTwoPid.id, sourcePackRoot: REPO_ROOT });
+  const agentModuleUrl = new URL('./workbench-agent.mjs', import.meta.url).href;
+  const runtimeModuleUrl = new URL('./runtime.mjs', import.meta.url).href;
+  const opModuleUrl = new URL('./workbench-operation.mjs', import.meta.url).href;
+
+  const runAgentPidScript = (extraMode) => `
+    import { runAgentRecoveryStep, agentLabelFor } from ${JSON.stringify(agentModuleUrl)};
+    import { lockTreeDead, transferLock } from ${JSON.stringify(runtimeModuleUrl)};
+    import { closeOperation } from ${JSON.stringify(opModuleUrl)};
+    const root = ${JSON.stringify(f.root)};
+    const opId = ${JSON.stringify(opTwoPid.id)};
+    const opDir = ${JSON.stringify(stagedTwo.opDir)};
+    const bundleSha256 = ${JSON.stringify(stagedTwo.bundleSha256)};
+    const mode = ${JSON.stringify(extraMode)};
+    const step = await runAgentRecoveryStep({
+      root, opId, pubNumber: 2, opDir, bundleSha256,
+      label: agentLabelFor(root, 2, opId),
+      readClock: () => ({ ok: true, reading: { ticks: 210n, freq: 1n, bootUuid: ${JSON.stringify(BOOT_A)}, source: 'test' } }),
+      isLockTreeDead: holder => holder?.pid === 999620 ? true : lockTreeDead(holder),
+      launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }),
+      spawnRollbackChild: async ({ installLock, agentHolder, returnLockId, transferToChild }) => {
+        if (mode === 'die-before-transfer') {
+          return { outcome: 'stopped', reason: 'child died before transfer in pid1', childHolder: { pid: 999621, lockId: 'ch-pid1-never', operationId: opId } };
+        }
+        // Process 2 succeeds and returns lock cleanly after atomic takeover!
+        const ch = { pid: 999622, procStart: 'T99', processGroup: 999622, lockId: 'ch-pid2-ok', operationId: opId };
+        transferToChild(ch);
+        closeOperation(root, opId, { outcome: 'rolled-back', collected: true, removeActiveFile: true });
+        transferLock(installLock, { expectedLockId: ch.lockId, targetHolder: { ...agentHolder, lockId: returnLockId } });
+        return { outcome: 'rolled-back', childHolder: ch };
+      },
+    });
+    process.stdout.write(JSON.stringify({ pid: process.pid, step }) + '\\n');
+    process.exit(step.exitCode ?? 0);
+  `;
+
+  const spawnDetachedAgent = (mode) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', runAgentPidScript(mode)], {
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', d => { stdout += d; });
+    child.stderr.on('data', d => { stderr += d; });
+    child.once('error', reject);
+    child.once('close', status => resolve({ status, stdout, stderr }));
+  });
+
+  // Process 1 (own process group, like launchd): hits child-died-before-transfer -> exits 1 keeping pack-install.lock on disk with pid1!
+  const p1 = await spawnDetachedAgent('die-before-transfer');
+  assert.equal(p1.status, 1, 'r4 #4: process 1 must exit 1 on retry: ' + p1.stderr);
+  assert.ok(p1.stdout.trim(), 'r4 #4: process 1 must output JSON, stderr: ' + p1.stderr);
+  const p1Out = JSON.parse(p1.stdout.trim());
+  assert.equal(p1Out.step.case, 'child-died-before-transfer');
+  assert.equal(fs.existsSync(realInstallLock), true, 'r4 #4: dead process 1 lock must remain on disk');
+  const lockAfterP1 = readJson(realInstallLock);
+  assert.equal(lockAfterP1.pid, p1Out.pid, 'r4 #4: lock must hold dead process 1 PID');
+  assert.equal(lockAfterP1.operationId, opTwoPid.id);
+
+  // Start Process C (competing withLock racer) BEFORE Process 2 takes over from dead Process 1!
+  const stopFlag = path.join(f.tmp, 'stop-racer');
+  const racerScript = `
+    import fs from 'node:fs';
+    import { withLock } from ${JSON.stringify(runtimeModuleUrl)};
+    const lockFile = ${JSON.stringify(realInstallLock)};
+    const stopFlag = ${JSON.stringify(stopFlag)};
+    let attempts = 0, stolen = 0, sawMissing = 0;
+    while (!fs.existsSync(stopFlag)) {
+      attempts++;
+      if (!fs.existsSync(lockFile)) sawMissing++;
+      for (const reclaim of [false, true]) {
+        try {
+          await withLock(lockFile, async () => { stolen++; }, { tries: 1, delayMs: 1, reclaim });
+        } catch { /* expected: held or belongs to op */ }
+      }
+    }
+    process.stdout.write(JSON.stringify({ attempts, stolen, sawMissing }) + '\\n');
+  `;
+  const racer = spawn(process.execPath, ['--input-type=module', '-e', racerScript], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let racerStdout = '';
+  racer.stdout.on('data', d => { racerStdout += d; });
+  await new Promise(resolve => setTimeout(resolve, 40));
+
+  // Process 2 (different PID, own process group!): atomically replaces dead Process 1's lock IN PLACE and stays in retry!
+  const p2Res = await spawnDetachedAgent('die-before-transfer');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  fs.writeFileSync(stopFlag, 'stop');
+  await new Promise(resolve => racer.once('close', resolve));
+
+  assert.equal(p2Res.status, 1, 'r4 #4: process 2 retry must exit 1: ' + p2Res.stderr);
+  assert.ok(p2Res.stdout.trim(), 'r4 #4: process 2 must output JSON, stderr: ' + p2Res.stderr);
+  const p2Out = JSON.parse(p2Res.stdout.trim());
+  assert.notEqual(p2Out.pid, p1Out.pid, 'r4 #4: restart must run in a distinct PID');
+  assert.equal(p2Out.step.case, 'child-died-before-transfer');
+  assert.equal(fs.existsSync(realInstallLock), true, 'r4 #4: lock must remain on disk after process 2');
+  const lockAfterP2 = readJson(realInstallLock);
+  assert.equal(lockAfterP2.pid, p2Out.pid, 'r4 #4: lock must be atomically taken over by process 2 PID');
+  assert.notEqual(lockAfterP2.lockId, lockAfterP1.lockId, 'r4 #4: process 2 must have its own lockId');
+  const racerStats = JSON.parse(racerStdout.trim());
+  assert.ok(racerStats.attempts > 0, 'r4 #4: competitor must have probed the lock');
+  assert.equal(racerStats.sawMissing, 0, 'r4 #4: pack-install.lock must NEVER disappear during restart takeover: ' + JSON.stringify(racerStats));
+  assert.equal(racerStats.stolen, 0, 'r4 #4: competing withLock must NEVER grab pack-install.lock during restart takeover: ' + JSON.stringify(racerStats));
+
+  // Process 3 (clean completion): takes over dead Process 2's lock in place, finishes rollback, releases lock cleanly!
+  const p3 = await spawnDetachedAgent('succeed');
+  assert.equal(p3.status, 0, 'r4 #4: process 3 clean completion must exit 0: ' + p3.stderr);
+  assert.equal(fs.existsSync(realInstallLock), false, 'r4 #4: terminal completion must release pack-install.lock');
 });
