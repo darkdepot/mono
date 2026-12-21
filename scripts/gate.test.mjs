@@ -3798,3 +3798,87 @@ send({ data: { repository: { pullRequest: s.pr } } });
   const overlapWithHint = readShipSnapshot('darkdepot/zeni', 1109, Infinity, null, { botChecks: ['Custom Review'] });
   assert.deepEqual(overlapWithHint.requiredChecks, ['Verify']);
 });
+
+test('MONO-633: Ship excludes all Greptile app checks from bot wait and evaluateShip when Greptile is skipped or none', async t => {
+  const { advanceBotWait } = await import('./gate.mjs');
+  const { combinedBotOutcome } = await import('./greptile-ship.mjs');
+  const now = 1_000_000;
+  const ci = { __typename: 'CheckRun', name: 'ci', head, status: 'COMPLETED', conclusion: 'SUCCESS',
+    completedAt: new Date(now - 10_000).toISOString(), checkSuite: { app: { slug: 'github-actions' } } };
+  const greptileSecurity = {
+    __typename: 'CheckRun', name: 'Greptile Security Review', head, status: 'COMPLETED',
+    conclusion: 'FAILURE', completedAt: new Date(now - 5_000).toISOString(),
+    checkSuite: { app: { slug: 'greptile-apps' } },
+  };
+  const s = sample();
+  s.checks = [ci, greptileSecurity];
+  s.requiredChecks = ['ci'];
+  s.mergeStateStatus = 'UNSTABLE';
+
+  // 1. Both on-demand (skip) and none exclude Greptile Security Review by app, not just literal "Greptile Review".
+  for (const shipBotMode of ['on-demand', 'none']) {
+    const policy = { shipBotMode, botChecks: ['Greptile Review', 'Greptile Security Review'] };
+    const wait = advanceBotWait(null, s, policy, now);
+    assert.deepEqual(wait, { startedAt: null, outcome: 'нет' }, `${shipBotMode}: must not wait on Greptile Security Review`);
+    assert.equal(combinedBotOutcome(wait.outcome, 'нет'), 'нет');
+    assert.equal(evaluateShip(s, judgment(), policy), 'all ship conditions satisfied',
+      `${shipBotMode}: red Greptile Security Review must not block or pend evaluateShip`);
+  }
+
+  // 2. Also recognised by Greptile app id (867647) and across ciHistory when absent on the newer head.
+  const byAppId = { ...s, checks: [ci, { ...greptileSecurity, name: 'Custom Greptile Check', checkSuite: { app: { id: 867647 } } }] };
+  assert.deepEqual(advanceBotWait(null, byAppId, { shipBotMode: 'on-demand', botChecks: ['Custom Greptile Check'] }, now),
+    { startedAt: null, outcome: 'нет' });
+  assert.equal(evaluateShip(byAppId, judgment(), { shipBotMode: 'on-demand', botChecks: ['Custom Greptile Check'] }),
+    'all ship conditions satisfied');
+
+  const fromHistory = { ...s, checks: [ci], mergeStateStatus: 'CLEAN', ciHistory: [{ head: 'b'.repeat(40), checks: [greptileSecurity] }] };
+  assert.deepEqual(advanceBotWait(null, fromHistory, { shipBotMode: 'on-demand', botChecks: ['Greptile Security Review'] }, now),
+    { startedAt: null, outcome: 'нет' });
+  assert.equal(evaluateShip(fromHistory, judgment(), { shipBotMode: 'on-demand', botChecks: ['Greptile Security Review'] }),
+    'all ship conditions satisfied');
+
+  // 3. Another configured bot (Devin Review) is still waited on while Greptile Security Review is skipped.
+  const mixedPolicy = { shipBotMode: 'on-demand', botChecks: ['Devin Review', 'Greptile Security Review'] };
+  assert.equal(advanceBotWait(null, s, mixedPolicy, now).outcome, null);
+  assert.throws(() => evaluateShip(s, judgment(), mixedPolicy), /bot Devin Review pending/);
+  const devinGreen = { __typename: 'CheckRun', name: 'Devin Review', head, status: 'COMPLETED', conclusion: 'SUCCESS',
+    completedAt: new Date(now - 2_000).toISOString(), checkSuite: { app: { slug: 'devin-ai-integration' } } };
+  const withDevin = { ...s, checks: [ci, greptileSecurity, devinGreen] };
+  assert.equal(advanceBotWait(null, withDevin, mixedPolicy, now).outcome, 'ответил');
+  assert.equal(evaluateShip(withDevin, judgment(), mixedPolicy), 'all ship conditions satisfied');
+
+  // 4. Same-named non-Greptile check is NOT skipped, and a green Greptile check does NOT satisfy a pending non-Greptile check.
+  const pendingNonGreptile = { __typename: 'CheckRun', name: 'Greptile Security Review', head, status: 'IN_PROGRESS',
+    conclusion: null, checkSuite: { app: { slug: 'github-actions' } } };
+  const greenGreptile = { ...greptileSecurity, conclusion: 'SUCCESS' };
+  const sameName = { ...s, checks: [ci, greenGreptile, pendingNonGreptile], mergeStateStatus: 'CLEAN' };
+  assert.equal(advanceBotWait(null, sameName, { shipBotMode: 'on-demand', botChecks: ['Greptile Security Review'] }, now).outcome, null);
+  assert.throws(() => evaluateShip(sameName, judgment(), { shipBotMode: 'on-demand', botChecks: ['Greptile Security Review'] }), /pending/);
+
+  // 5. In automatic `own` mode, an explicitly configured Greptile Security Review still waits if not green.
+  assert.equal(advanceBotWait(null, s, { shipBotMode: 'own', botChecks: ['Greptile Security Review'] }, now).outcome, null);
+  assert.throws(() => evaluateShip(s, judgment(), { shipBotMode: 'own', botChecks: ['Greptile Security Review'] }), /pending/);
+
+  // 6. End-to-end shipGate: on-demand skip + green required CI + red Greptile Security Review passes immediately with Бот: нет.
+  const f = await greptileShipFixture(t);
+  const pinsFile = f.preflight.pins.file;
+  const pins = JSON.parse(fs.readFileSync(pinsFile, 'utf8'));
+  pins.shipBotChecks = ['Greptile Review', 'Greptile Security Review'];
+  f.atomicJson(pinsFile, pins);
+  const crypto = await import('node:crypto');
+  const nextDigest = crypto.createHash('sha256').update(fs.readFileSync(pinsFile)).digest('hex');
+  f.req.preflight.pins = { file: pinsFile, digest: nextDigest };
+  const workersFile = path.join(pins.root, 'workers.json');
+  const workers = JSON.parse(fs.readFileSync(workersFile, 'utf8'));
+  workers['MONO-596'].pins = f.req.preflight.pins;
+  f.atomicJson(workersFile, workers);
+  f.current.isDraft = false;
+  f.current.checks = [ci, greptileSecurity];
+  f.current.requiredChecks = ['ci'];
+  f.current.mergeStateStatus = 'UNSTABLE';
+  await f.decide('skip', 'Только тексты');
+  const outcome = await f.shipGate({ ...f.req, watch: true }, { journal: () => null });
+  assert.match(outcome, /Бот: нет/);
+  assert.match(outcome, /Простой Greptile: не звали/);
+});
