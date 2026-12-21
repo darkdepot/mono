@@ -31,13 +31,17 @@ export function buildProbePack(copy) {
   };
 }
 
+export function isolateProbeDecisionHome(copy, patch, probeHome) {
+  if (!probeHome) return;
+  writeJson(path.join(copy, "scripts/probe-home.json"), { home: probeHome });
+  patch("scripts/decision-storage.mjs", [
+    ["import os from 'node:os';", "const _probeHome = JSON.parse(fs.readFileSync(new URL('./probe-home.json', import.meta.url), 'utf8')).home;\nconst os = { homedir: () => _probeHome };"],
+  ]);
+}
+
 export function buildPack(copy, configFile, mcpFile, probeHome) {
   const patch = buildProbePack(copy);
-  if (probeHome) {
-    patch("scripts/decision-storage.mjs", [
-      ["import os from 'node:os';", `const os = { homedir: () => ${escaped(probeHome)} };`],
-    ]);
-  }
+  isolateProbeDecisionHome(copy, patch, probeHome);
   const hook = path.join(copy, "scripts/wall-claude-probe/hook.mjs");
   const configuration = hookSettings(hook, configFile, true);
   const data = readJson(configFile);
