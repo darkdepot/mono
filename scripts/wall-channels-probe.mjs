@@ -424,7 +424,9 @@ function toolSignal(name, prefix = "", domain = "") {
   const action = qualified?.[3] ?? name;
   const connector = [prefix, ...parts].filter(Boolean).join(".");
   const context = [domain, connector, action].filter(Boolean).join(".");
-  const candidate = normalized(action);
+  // A top-level MCP namespace can be listed alongside its callable tools.
+  const namespaceOnly = !prefix && !qualified && name.startsWith("mcp__");
+  const candidate = namespaceOnly ? "" : normalized(action);
   const operation = toolPatterns.map(pattern => pattern.exec(candidate)).find(Boolean)?.groups?.operation;
   return { parts, action, connector, operation, service: operation ? toolService(context) : null };
 }

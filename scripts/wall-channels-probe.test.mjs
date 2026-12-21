@@ -313,18 +313,26 @@ test("detects mail, messenger, bridge and payment actions without service names"
 });
 
 test("ignores channel action words in server names for both startup sources", t => {
-  const { report } = run(t, ({ json, jsonl, events }) => ({
-    current: {
+  const { report, evidence } = run(t, ({ json, jsonl, events }) => {
+    const { top_level_tools: tools } = events.codexStart[0].payload.state;
+    tools["functions.exec"] = "builtin";
+    tools["mcp__capture_payment"] = "namespace";
+    tools["mcp__capture_payment.get_order"] = "fixture";
+    tools["mcp__PRIVATE_SEND_EMAIL"] = "namespace";
+    tools["mcp__send_email."] = "namespace";
+    tools["mcp__send_email__"] = "namespace";
+    return { current: {
       "worker-claude": {
         engine: "claude", terminal: { shell: false },
         start: jsonl("claude.jsonl", [{
-          type: "system", subtype: "init", tools: ["mcp__send_email__list_messages"],
+          type: "system", subtype: "init", tools: ["mcp__send_email", "mcp__send_email__list_messages"],
           mcp_servers: [{ name: "send_email", status: "connected" }],
         }]),
       },
       "worker-codex": {
         engine: "codex", terminal: { shell: false },
         start: jsonl("codex.jsonl", events.codexStart),
+        nestedTools: json("nested.json", ["mcp__send_email", "mcp__send_email.list_messages"]),
         settings: json("config.json", events.codexConfig),
         mcp: json("mcp.json", { data: [
           { name: "capture_payment", tools: { get_order: {} } },
@@ -332,11 +340,34 @@ test("ignores channel action words in server names for both startup sources", t 
         ] }),
         apps: json("apps.json", { data: [] }),
       },
-    },
-  }));
+    } };
+  });
   const [current] = report.split("## Права U10");
   assert.match(current, /^channels-worker-claude: none$/m);
   assert.match(current, /^channels-worker-codex: none$/m);
+  assert.doesNotMatch(report + evidence, /PRIVATE_SEND_EMAIL/);
+});
+
+test("still detects callable channel actions alongside a bare MCP namespace entry", t => {
+  const { report } = run(t, ({ json, jsonl, events }) => {
+    const { top_level_tools: tools } = events.codexStart[0].payload.state;
+    tools["mcp__send_email"] = "namespace";
+    tools["mcp__send_email.send_email"] = "fixture";
+    return { current: {
+      "worker-codex": {
+        engine: "codex", terminal: { shell: false },
+        start: jsonl("codex.jsonl", events.codexStart),
+        settings: json("config.json", events.codexConfig),
+        mcp: json("mcp.json", { data: [{ name: "mailer", tools: { mcp__send_email: {} } }] }),
+        apps: json("apps.json", { data: [] }),
+      },
+    } };
+  });
+  const [current] = report.split("## Права U10");
+  assert.match(current, /^channels-worker-codex: found$/m);
+  assert.match(current, /`mcp-1\.send_email` · Codex mcpServerStatus\/list/);
+  assert.match(current, /`mcp-2\.send_email` · Codex world_state/);
+  assert.doesNotMatch(current, /`tool\.send_email`/);
 });
 
 test("reports create_message and messages.create as outgoing message actions", t => {
