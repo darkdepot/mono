@@ -7,7 +7,7 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { attemptState } from "./orchestrator/command-state.mjs";
-import { requireCompatiblePack, packLayout, isMain, resolvedLocation, processTable, withLock } from "./runtime.mjs";
+import { requireCompatiblePack, packLayout, isMain, resolvedLocation, processTable, processStart, withLock } from "./runtime.mjs";
 const CONTROL_STATES = new Set(["active", "draining", "idle"]);
 export const BENCH_ROOT_PREFIX = "mono-bench-";
 const WATCHER_VALUE_FLAGS = new Set(["--root", "--config", "--stall-sec", "--repeat-sec", "--interval-sec", "--idle-sec"]);
@@ -92,6 +92,59 @@ export function readSystemArgv(rows) {
     return result;
   }
   throw new Error(`unsupported platform for process argv read: ${process.platform}`);
+}
+
+const normalizeStart = value => typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+
+export function isProcessStillLive(row, {
+  platform = process.platform,
+  readFileSync = fs.readFileSync,
+  execFile = execFileSync,
+  kill = (pid, sig) => process.kill(pid, sig),
+  readStart = processStart,
+} = {}) {
+  const pid = row?.pid;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+  if (platform === "linux") {
+    let statText;
+    try { statText = readFileSync(`/proc/${pid}/stat`, "utf8"); }
+    catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ESRCH") return false;
+      return true;
+    }
+    const close = statText.lastIndexOf(")");
+    const state = close >= 0 ? statText.slice(close + 1).trimStart()[0] : "";
+    if (!state) return true;
+    if (state === "Z" || state === "X" || state === "x") return false;
+    if (row.procStart) {
+      const currentStart = readStart(pid);
+      if (!currentStart) {
+        try { kill(pid, 0); return true; }
+        catch (error) { return error?.code !== "ESRCH"; }
+      }
+      if (normalizeStart(currentStart) !== normalizeStart(row.procStart)) return false;
+    }
+    return true;
+  }
+  try {
+    const out = execFile("ps", ["-p", String(pid), "-o", "stat=,lstart="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    if (!out) return false;
+    const match = /^(\S+)\s+(.+)$/u.exec(out);
+    if (!match) return true;
+    if (match[1].startsWith("Z")) return false;
+    if (row.procStart && normalizeStart(match[2]) !== normalizeStart(row.procStart)) return false;
+    return true;
+  } catch (error) {
+    // ps exits with status 1 and empty stderr when the PID no longer exists; confirm via kill(pid, 0).
+    if (error?.status === 1 && !String(error.stderr ?? "").trim()) {
+      try { kill(pid, 0); return true; }
+      catch (killError) { return killError?.code !== "ESRCH"; }
+    }
+    return true;
+  }
 }
 
 function splitCommand(command) {
@@ -188,7 +241,7 @@ function identityLive(record, rows) {
 
 // MONO-717: benchmark roots (`mono-bench-*`) count as active only when backed by a live
 // non-watcher process, live worker/collector/gate/lock identity, or unreadable/corrupt state (fail-closed).
-export function inspectBenchRoot(benchDir, { processes = processTable, readArgv = null, ignoreLocks = null } = {}) {
+export function inspectBenchRoot(benchDir, { processes = processTable, readArgv = null, ignoreLocks = null, isLive = isProcessStillLive } = {}) {
   const stat = fs.lstatSync(benchDir, { throwIfNoEntry: false });
   if (!stat) return { active: false, reason: "absent", watchers: [] };
   if (stat.isSymbolicLink() || !stat.isDirectory()) return { active: true, reason: "non-directory", watchers: [] };
@@ -321,12 +374,10 @@ export function inspectBenchRoot(benchDir, { processes = processTable, readArgv 
         return { active: true, reason: `live process ${row.pid}`, watchers: [] };
       }
     } else if (uid === null || row.uid === undefined || row.uid === uid) {
-      // On real OS, a short-lived process can exit between ps and argv read; confirm if still alive.
+      // On real OS, a short-lived process can exit or turn zombie between ps and argv read; confirm if still live.
       if (usingRealArgv) {
-        let stillAlive = false;
-        try { process.kill(row.pid, 0); stillAlive = true; }
-        catch (error) { stillAlive = error.code === "EPERM"; }
-        if (stillAlive) return { active: true, reason: `process argv unavailable for live pid ${row.pid}`, watchers: [] };
+        if (isLive(row)) return { active: true, reason: `process argv unavailable for live pid ${row.pid}`, watchers: [] };
+        continue;
       }
       if (targets.some(target => argReferencesPath(row.command, target)) ||
           worktrees.some(wt => argReferencesPath(row.command, wt))) {
