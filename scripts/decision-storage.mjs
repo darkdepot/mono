@@ -32,24 +32,35 @@ function statToken(file) {
   return stat ? `${stat.dev}:${stat.ino}:${stat.mode}:${stat.nlink}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : 'missing';
 }
 
+// Directories only track identity (dev:ino:mode) so creating lock files, reports,
+// spawn.json, git commits or evidence receipts does not invalidate the stamp,
+// while symlink/directory swaps and all file content/link edits still do.
+function pathIdentityToken(file) {
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return 'missing';
+  return stat.isDirectory()
+    ? `d:${stat.dev}:${stat.ino}:${stat.mode}`
+    : `${stat.dev}:${stat.ino}:${stat.mode}:${stat.nlink}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
 export function localGrantStamp(root, { home = os.homedir(), extraFiles = [] } = {}) {
   const parts = [
     `cat:${statToken(productCatalogsFile(home))}`,
-    `parent:${statToken(path.dirname(root))}`,
-    `root:${statToken(root)}`,
+    `parent:${pathIdentityToken(path.dirname(root))}`,
+    `root:${pathIdentityToken(root)}`,
     `reg:${statToken(path.join(root, 'workers.json'))}`,
   ];
   for (const extra of extraFiles) {
-    if (typeof extra === 'string' && path.isAbsolute(extra)) parts.push(`extra:${extra}:${statToken(extra)}`);
+    if (typeof extra === 'string' && path.isAbsolute(extra)) parts.push(`extra:${extra}:${pathIdentityToken(extra)}`);
   }
   const dispatch = path.join(root, 'dispatch');
-  parts.push(`disp:${statToken(dispatch)}`);
+  parts.push(`disp:${pathIdentityToken(dispatch)}`);
   let names = [];
   try { names = fs.readdirSync(dispatch).sort(); } catch {}
   for (const name of names) {
     if (!ATTEMPT_DIR_RE.test(name)) continue;
     const attemptDir = path.join(dispatch, name);
-    parts.push(`${name}:${statToken(attemptDir)}:${statToken(path.join(attemptDir, 'pins.json'))}`);
+    parts.push(`${name}:${pathIdentityToken(attemptDir)}:${statToken(path.join(attemptDir, 'pins.json'))}`);
   }
   return parts.join('|');
 }

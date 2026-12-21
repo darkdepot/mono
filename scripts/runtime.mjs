@@ -374,46 +374,8 @@ export function pathsOverlap(left, right, platform = process.platform) {
 export function validateEvidenceGrants(evidencePath, roots, label = "evidenceRoot", { platform = process.platform, cache, grantIndex } = {}) {
   if (grantIndex) return grantIndex.validateTarget(evidencePath, label);
   const pathCache = cache ?? createPathCache(platform);
-  const evidenceRoot = pathCache.resolve(evidencePath);
-  const resolvedRoots = roots.map(pathCache.resolve);
-  if (resolvedRoots.length === 0) return evidenceRoot;
-  const uniqueRoots = [...new Set(resolvedRoots)];
-  const tKeySet = new Set();
-  const tAncKeys = new Set();
-  for (const spelling of darwinSpellingsOfResolved(evidenceRoot, platform)) {
-    const key = normalizePathKey(spelling, platform);
-    tKeySet.add(key);
-    for (const ancestor of pathAncestorsAndSelf(key)) tAncKeys.add(ancestor);
-  }
-  const t = pathCache.anchor(evidenceRoot);
-  const tAncInodes = t.inodeKey !== null ? new Set(pathCache.ancestorInodeKeys(t.anchor)) : null;
-
-  for (const root of uniqueRoots) {
-    let overlaps = false;
-    for (const spelling of darwinSpellingsOfResolved(root, platform)) {
-      const key = normalizePathKey(spelling, platform);
-      if (tAncKeys.has(key)) { overlaps = true; break; }
-      for (const ancestor of pathAncestorsAndSelf(key)) {
-        if (tKeySet.has(ancestor)) { overlaps = true; break; }
-      }
-      if (overlaps) break;
-    }
-    if (!overlaps && t.inodeKey !== null) {
-      const r = pathCache.anchor(root);
-      if (r.inodeKey !== null) {
-        if (r.tail.length === 0 ? tAncInodes.has(r.inodeKey)
-          : (r.inodeKey === t.inodeKey && tailIsPrefix(r.tail, t.tail))) {
-          overlaps = true;
-        } else if (t.tail.length === 0 ? pathCache.ancestorInodeKeys(r.anchor).includes(t.inodeKey)
-          : (t.inodeKey === r.inodeKey && tailIsPrefix(t.tail, r.tail))) {
-          overlaps = true;
-        }
-      }
-    }
-    if (overlaps)
-      throw new Error(`${label} must be outside worktree, orchestrator root and worker-writable roots (no overlapping grants)`);
-  }
-  return evidenceRoot;
+  if (roots.length === 0) return pathCache.resolve(evidencePath);
+  return createGrantIndex(roots, { platform, cache: pathCache }).validateTarget(evidencePath, label);
 }
 export function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
