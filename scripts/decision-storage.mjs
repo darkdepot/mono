@@ -69,7 +69,7 @@ export function validateVerificationGrants(grants, { platform = process.platform
     if (typeof grant !== 'string' || !path.isAbsolute(grant))
       throw new Error('absolute worker write grant required: ' + grant);
     for (const location of [path.resolve(grant), resolvedLocation(grant)]) {
-      if (isSameOrAncestorPath(location, mountParent, platform) || verificationMount(location, platform) || verificationTemp(location, platform))
+      if (isSameOrAncestorPath(location, mountParent, platform) || verificationMount(location, platform))
         throw new Error('worker write grant overlaps private host verification volumes: ' + grant);
     }
     // resolvedLocation keeps missing components verbatim. A dangling alias

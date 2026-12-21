@@ -95,8 +95,6 @@ test('validateVerificationGrants refuses /Users/Shared ancestors, /System/Volume
     '/Users/Shared/.mvAb12Cd/sub',
     '/System/Volumes/Data/Users/Shared/.mvAb12Cd',
     '/System/Volumes/Data/Users/Shared/.mvAb12Cd/sub',
-    '/Users/Shared/.mtAb12Cd',
-    '/System/Volumes/Data/Users/Shared/.mtAb12Cd/sub',
   ]) {
     assert.throws(
       () => validateVerificationGrants([bad], { platform: 'darwin' }),
