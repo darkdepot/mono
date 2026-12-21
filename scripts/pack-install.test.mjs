@@ -5095,3 +5095,111 @@ test('MONO-832 non-Workbench legacy interrupted downgrade completes while reused
   assert.equal(resumeSwitch.outcome, 'stopped', JSON.stringify(resumeSwitch));
   assert.match(resumeSwitch.reason, /нужен ключ задачи выпуска/);
 });
+
+test('MONO-836 resuming interrupted Workbench install with --remove-place aligns places and Workbench manifest, while refusing silent or mandatory removal', async t => {
+  const f = workbenchFixture(t);
+  const personal = path.join(f.home, '.claude-personal');
+  addClaudeProfile(f, personal);
+
+  // Interrupt right after progress.json is created (holding a live process before plugin replacement).
+  let hold = true;
+  f.host.processes = () => hold && fs.existsSync(f.progress('1.2.0')) ? [{ pid: 982, command: 'claude', state: 'S' }] : [];
+  f.host.cwdOf = () => path.join(f.profiles[0], 'plugins/cache/mono-marketplace/mono/1.0.0/scripts');
+  const paused = await f.run();
+  assert.equal(paused.outcome, 'waiting', paused.reason ?? JSON.stringify(paused));
+  hold = false;
+  const beforeProgress = read(f.progress('1.2.0'));
+  assert.equal(beforeProgress.outcome, undefined);
+  assert.ok(beforeProgress.workbench.places.some(p => p.place === personal));
+
+  // Optional profile disappears before resume.
+  fs.rmSync(personal, { recursive: true, force: true });
+
+  // Without --remove-place: must refuse (no silent exclusion).
+  const withoutFlag = await f.run();
+  assert.equal(withoutFlag.outcome, 'stopped', JSON.stringify(withoutFlag));
+  assert.match(withoutFlag.reason, /remembered place disappeared|изменилась папка агентов/);
+
+  // Mandatory places: excluding active Codex or all Claude profiles must refuse.
+  const removeCodex = await f.run({ removePlaces: [personal, f.env.CODEX_HOME] });
+  assert.equal(removeCodex.outcome, 'stopped', JSON.stringify(removeCodex));
+  assert.match(removeCodex.reason, /обязательный профиль или Codex/);
+
+  const removeAllClaude = await f.run({ removePlaces: [personal, f.profiles[0], f.profiles[1]] });
+  assert.equal(removeAllClaude.outcome, 'stopped', JSON.stringify(removeAllClaude));
+  assert.match(removeAllClaude.reason, /нет ни одного профиля Claude/);
+
+  // Explicit --remove-place for the disappeared optional profile aligns both lists and passes release check.
+  const resumed = await f.run({ removePlaces: [personal] });
+  assert.equal(resumed.outcome, 'installed', resumed.reason ?? JSON.stringify(resumed));
+  const afterProgress = read(f.progress('1.2.0'));
+  const expectedPlaces = [f.profiles[0], f.profiles[1], f.env.CODEX_HOME].sort();
+  assert.deepEqual(resumed.places.map(p => p.place).sort(), expectedPlaces);
+  assert.deepEqual(afterProgress.places.map(p => p.place).sort(), expectedPlaces);
+  assert.deepEqual(afterProgress.workbench.places.map(p => p.place).sort(), expectedPlaces);
+  assert.deepEqual(Object.keys(read(f.ready).packRoots).sort(), ['claude', 'claude-depot']);
+  const check = releaseCheck(f, resumed, '1.2.0');
+  assert.equal(check.status, 0, check.stderr);
+});
+
+test('MONO-836 resuming Workbench install interrupted after publishing roles cleans dropped profile artifacts and passes release check', async t => {
+  const f = workbenchFixture(t);
+  const personal = path.join(f.home, '.claude-personal');
+  addClaudeProfile(f, personal);
+
+  const personalBundle = releaseBundle(f, 'claude-personal', '1.2.0');
+  const personalRole = path.join(personal, 'agents', personalBundle.roles.handoff.name + '.md');
+  const stopAt = interruptUpgrade(f, [personalRole], null, '1.2.0');
+  stopAt('switch');
+  assert.ok(fs.existsSync(f.ready));
+  assert.ok(fs.existsSync(personalBundle.hook.path));
+  assert.equal(read(f.progress('1.2.0')).outcome, undefined);
+
+  // Disappear the optional profile after ready.json and hook were already published.
+  fs.rmSync(personal, { recursive: true, force: true });
+
+  // Without --remove-place: still refuses.
+  const refused = await f.run();
+  assert.equal(refused.outcome, 'stopped', JSON.stringify(refused));
+
+  // With --remove-place: cleans dropped hook, rebuilds ready.json without dropped profile, aligns lists, passes release check.
+  const resumed = await f.run({ removePlaces: [personal] });
+  assert.equal(resumed.outcome, 'installed', resumed.reason ?? JSON.stringify(resumed));
+  assert.equal(fs.existsSync(personalBundle.hook.path), false, 'orphaned hook for dropped profile must be cleaned up');
+  const afterProgress = read(f.progress('1.2.0'));
+  const expectedPlaces = [f.profiles[0], f.profiles[1], f.env.CODEX_HOME].sort();
+  assert.deepEqual(afterProgress.places.map(p => p.place).sort(), expectedPlaces);
+  assert.deepEqual(afterProgress.workbench.places.map(p => p.place).sort(), expectedPlaces);
+  assert.deepEqual(Object.keys(read(f.ready).packRoots).sort(), ['claude', 'claude-depot']);
+  const check = releaseCheck(f, resumed, '1.2.0');
+  assert.equal(check.status, 0, check.stderr);
+});
+
+test('MONO-836 prior tag retirement does not silently exclude a profile active in an interrupted later release', async t => {
+  const f = workbenchFixture(t);
+  const personal = path.join(f.home, '.claude-personal');
+  addClaudeProfile(f, personal);
+  // First release explicitly excluded personal.
+  assert.equal((await f.run({ removePlaces: [personal] })).outcome, 'installed');
+
+  // Next release includes personal and is interrupted mid-install.
+  addRelease(f, '1.3.0');
+  const personalBundle = releaseBundle(f, 'claude-personal', '1.3.0');
+  const personalRole = path.join(personal, 'agents', personalBundle.roles.handoff.name + '.md');
+  const stopAt = interruptUpgrade(f, [personalRole], fs.readFileSync(f.ready, 'utf8'), '1.3.0');
+  stopAt('between');
+  assert.equal(read(f.progress('1.3.0')).outcome, undefined);
+
+  // Personal disappears before resume.
+  fs.rmSync(personal, { recursive: true, force: true });
+
+  // Without --remove-place: must NOT silently exclude personal using v1.2.0's retired list.
+  const refused = await f.run({ tag: 'v1.3.0' });
+  assert.equal(refused.outcome, 'stopped', JSON.stringify(refused));
+
+  // With explicit --remove-place: completes and passes release check.
+  const resumed = await f.run({ tag: 'v1.3.0', removePlaces: [personal] });
+  assert.equal(resumed.outcome, 'installed', resumed.reason ?? JSON.stringify(resumed));
+  const check = releaseCheck(f, resumed, '1.3.0');
+  assert.equal(check.status, 0, check.stderr);
+});

@@ -19,7 +19,7 @@ import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
-import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot } from './workbench-install.mjs';
+import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot } from './workbench-install.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 import { parseGithubRepo, readAndValidateReleaseRecord, readCommitVerificationStatus, releaseVerificationRequired } from './pack-release.mjs';
 
@@ -683,11 +683,15 @@ async function installMultiPlace(input, overrides = {}) {
         return true;
       };
       const retired = history.flatMap(record => optional(path.join(installDir, `${record.tag}.progress.json`), {}).removedPlaces ?? []);
+      const activeWorkbench = wb && !progress.outcome && progress.workbench ? progress.workbench.places.map(row => row.place) : [];
       const required = wb ? [...wb.dirs, activeCodex] : [];
       const exclude = options.removePlaces.map(wb ? profilePath : value => path.resolve(value));
       if (exclude.some(dir => required.some(req => samePathEntry(req, dir)) || wb && samePathEntry(profilePath(activeCodex), dir)))
         throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
-      const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].map(dir => path.resolve(dir)).filter(dir => !required.some(req => samePathEntry(req, dir))).concat(exclude))];
+      const removed = [...new Set([
+        ...retired.filter(dir => !activeWorkbench.some(active => samePathEntry(active, dir))),
+        ...(progress.removedPlaces ?? []),
+      ].map(dir => path.resolve(dir)).filter(dir => !required.some(req => samePathEntry(req, dir))).concat(exclude))];
       const commonPrefix = (left, right) => {
         const a = left.split(path.sep), b = right.split(path.sep);
         let i = 0;
@@ -735,7 +739,7 @@ async function installMultiPlace(input, overrides = {}) {
         places.push({ kind: 'codex', place: activeCodex });
         if (places.some(place => resolvedLocation(place.place) === resolvedLocation(places.at(-1).place) && place.kind !== places.at(-1).kind)) throw new Error('Claude and Codex places must be separate directories');
       }
-      const remembered = [...history.flatMap(record => record.places), ...(baseline?.places ?? [])];
+      const remembered = [...history.flatMap(record => record.places), ...(baseline?.places ?? []), ...(!progress.outcome && progress.workbench?.places ? progress.workbench.places : [])];
       for (const prior of remembered) {
         if (isRemoved(prior.place)) continue;
         const current = places.find(place => resolvedLocation(place.place) === resolvedLocation(prior.place) || samePathEntry(place.place, prior.place));
@@ -758,7 +762,7 @@ async function installMultiPlace(input, overrides = {}) {
         }
         checkInstallPaths(wb, expected, [...places, { kind: 'codex', place: activeCodex }]);
         if (!progress.outcome && progress.workbench?.agents) {
-          const pinned = progress.workbench.agents;
+          const pinned = progress.workbench.agents.filter(row => !isRemoved(row.dir));
           if (pinned.length !== wb.profiles.length || pinned.some(({ dir, agents, identity }, i) =>
               dir !== wb.profiles[i].dir || agents !== wb.profiles[i].agents ||
               identity && canonical(identity) !== canonical(wb.profiles[i].identity)))
@@ -978,6 +982,10 @@ async function installMultiPlace(input, overrides = {}) {
       }
       if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex))
         throw new Error('Workbench: resume the installation with the original product settings');
+      progress.removedPlaces = removed;
+      if (wb && !progress.outcome && progress.workbench) {
+        withInstallerSettings(options, installLock, () => retireWorkbenchPlaces(wb, progress.workbench, isRemoved, persist));
+      }
       const recovery = progress.workbench?.places ?? baseline.places;
       const rollbackRelease = place => {
         const { previous: prior, project } = recovery.find(row => row.place === place.place);
@@ -992,7 +1000,6 @@ async function installMultiPlace(input, overrides = {}) {
         if (scoped.sha !== project.sha) throw new Error('Workbench: изменился тег проекта');
         return { ...desired, project: { ...scoped, folder: project.folder } };
       };
-      progress.removedPlaces = removed;
       if (progress.outcome === 'rolled-back') { progress.phase = 'install'; delete progress.reason; }
       delete progress.outcome;
       progress.pauseControl = saved; progress.pauseActive = true; persist();
