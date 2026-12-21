@@ -25,6 +25,7 @@ const pointer = path.join(root, 'active.json');
 const manifest = path.join(root, 'manifest.json');
 const state = path.join(root, 'state.json');
 const failure = path.join(root, 'registration-error.json');
+const verifyTimeoutFile = path.join(root, 'verify-timeout.json');
 const condition = path.join(root, 'installed-check.sh');
 const candidate = path.join(root, 'candidate');
 const rules = path.join(candidate, 'rules.md');
@@ -107,6 +108,19 @@ export function registrationFailure(installation) {
   if (!stat(failure)) return;
   const error = json(failure);
   if (error.installation === installation) return error.reason;
+}
+export function verifyTimeoutReason(installation) {
+  if (!stat(verifyTimeoutFile)) return;
+  const error = json(verifyTimeoutFile);
+  if (error.installation === installation) return error.reason;
+}
+export function recordVerifyTimeout(m, reason) {
+  whileRegistered(m, () => {
+    const tmp = verifyTimeoutFile + '.' + randomUUID();
+    fs.writeFileSync(tmp, JSON.stringify({ installation: m.installation, reason }), { flag: 'wx', mode: 0o600 });
+    try { fs.renameSync(tmp, verifyTimeoutFile); }
+    finally { fs.rmSync(tmp, { force: true }); }
+  });
 }
 export function progress() {
   const s = json(state);
@@ -637,8 +651,7 @@ export function cleanup(installation, profileHint) {
     locked(() => {
       registrationError = registrationFailure(m.installation);
       restoreSettings(m);
-      fs.rmSync(failure, { force: true });
-      for (const file of [state, backup]) fs.rmSync(file, { force: true });
+      for (const file of [failure, verifyTimeoutFile, state, backup]) fs.rmSync(file, { force: true });
       fs.unlinkSync(manifest);
     }, manifest);
   });

@@ -625,7 +625,7 @@ test('host can recognize Worker while addressed Claude registration fails withou
   silent(api.wake({ session_id: 'other' }));
   const lock = fs.openSync(f.root, 'r');
   try {
-    assert.ok(tryDescriptorLock(lock, { exclusive: true }));
+    await waitUntil(() => tryDescriptorLock(lock, { exclusive: true }));
     silent(api.wake());
     assert.match(json(path.join(f.root, 'registration-error.json')).reason, /регистрация Claude/);
   } finally { fs.closeSync(lock); }
@@ -1254,49 +1254,50 @@ test('modifying working ready.json during probe or out-of-order repeat fails ver
   await restored(f);
 });
 
-test('transient codesign timeout retries cleanly, caches verified host for probe window, and still rejects registration tamper', async t => {
-  const f = fixture(t);
-  const { send } = await begin(t, f);
-  await send('signal');
-  f.clock.advanceSec(11);
-  const api = protocol(f);
-  await waitUntil(() => api.state().signal);
-  // Wrap workerProcessStub with a controllable codesign/lstart interceptor.
-  const csFile = path.join(f.home, 'codesign-ctrl.json');
-  write(csFile, { failTimeoutsLeft: 4, alwaysTimeout: false, badSign: false, workerStart: null, calls: 0 });
-  const csStub = path.join(f.home, 'codesign-ctrl.mjs');
-  fs.writeFileSync(csStub, `
+test('transient codesign timeout retries within one budget, preserves S8 on exhaustion, blocks mid-retry registration switch and keeps C10 exec signature check', async t => {
+  const makeCtrl = home => {
+    const csFile = path.join(home, 'codesign-ctrl.json');
+    const csStub = path.join(home, 'codesign-ctrl.mjs');
+    fs.writeFileSync(csStub, `
 import child from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 const origExec = child.execFileSync;
 const origSpawn = child.spawnSync;
 const csFile = ${JSON.stringify(csFile)};
-function nextCodesign() {
+function nextCodesign(args) {
   const cfg = JSON.parse(fs.readFileSync(csFile, 'utf8'));
   cfg.calls = (cfg.calls ?? 0) + 1;
   let action = 'ok';
   if (cfg.alwaysTimeout) action = 'timeout';
-  else if (cfg.failTimeoutsLeft > 0) { cfg.failTimeoutsLeft--; action = 'timeout'; }
-  else if (cfg.badSign) action = 'badSign';
+  else if (cfg.failOnVerify && Array.isArray(args) && args.includes('--verify') && cfg.failTimeoutsLeft > 0) {
+    cfg.failTimeoutsLeft--;
+    action = 'timeout';
+  } else if (!cfg.failOnVerify && cfg.failTimeoutsLeft > 0) {
+    cfg.failTimeoutsLeft--;
+    action = 'timeout';
+  } else if (cfg.badSign) action = 'badSign';
+  if (action === 'timeout' && cfg.switchRegOnCall && cfg.calls === cfg.switchRegOnCall && cfg.regFile) {
+    const reg = JSON.parse(fs.readFileSync(cfg.regFile, 'utf8'));
+    fs.writeFileSync(cfg.regFile, JSON.stringify({ ...reg, ...cfg.switchRegPatch }));
+    cfg.switchRegOnCall = 0;
+  }
   fs.writeFileSync(csFile, JSON.stringify(cfg));
   return action;
 }
+const VALID_DV = 'Identifier=com.linear.local-coding-worker\\nTeamIdentifier=7VZ2S3V9RV\\nCDHash=' + 'a'.repeat(40);
 child.spawnSync = (bin, args, options) => {
   if (bin === '/usr/bin/codesign') {
-    const act = nextCodesign();
+    const act = nextCodesign(args);
     if (act === 'timeout') return { status: null, stdout: '', stderr: '', error: Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }) };
     if (act === 'badSign') return { status: 1, stdout: '', stderr: 'invalid signature' };
+    return { status: 0, stdout: '', stderr: VALID_DV };
   }
   return origSpawn(bin, args, options);
 };
 child.execFileSync = (bin, ...args) => {
-  if ((bin === 'ps' || bin === '/bin/ps') && args[0]?.includes('lstart=') && args[0]?.includes('98765002')) {
-    const cfg = JSON.parse(fs.readFileSync(csFile, 'utf8'));
-    if (cfg.workerStart) return cfg.workerStart;
-  }
   if (bin === '/usr/bin/codesign') {
-    const act = nextCodesign();
+    const act = nextCodesign(args[0]);
     if (act === 'timeout') throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
     if (act === 'badSign') throw new Error('invalid signature');
   }
@@ -1304,51 +1305,106 @@ child.execFileSync = (bin, ...args) => {
 };
 syncBuiltinESMExports();
 `);
-  f.registered.NODE_OPTIONS += ' --import=' + pathToFileURL(csStub).href;
+    return { csFile, csStub };
+  };
 
-  // 1) Persistent codesign timeout on ConfigChange before cache must NOT poison registration-error.json.
-  write(csFile, { failTimeoutsLeft: 0, alwaysTimeout: true, badSign: false, workerStart: null, calls: 0 });
-  const timedOutWake = api.wake();
-  assert.equal(timedOutWake.status, 0);
-  assert.equal(fs.existsSync(path.join(f.root, 'registration-error.json')), false);
-  assert.equal(api.state().wakes.length, 0);
+  // 1) S8: Exhausting codesign retries across all 3 wake slots reports «неверная регистрация», NOT «канал не сработал».
+  const f1 = fixture(t);
+  const { csFile: cs1, csStub: stub1 } = makeCtrl(f1.home);
+  f1.registered.NODE_OPTIONS += ' --import=' + pathToFileURL(stub1).href;
+  const b1 = await begin(t, f1);
+  await b1.send('signal');
+  f1.clock.advanceSec(11);
+  const api1 = protocol(f1);
+  await waitUntil(() => api1.state().signal);
+  write(cs1, { alwaysTimeout: true, failTimeoutsLeft: 0, badSign: false, calls: 0 });
+  const base1 = BigInt(api1.state().signalClock.ticks);
+  assert.equal(api1.wake().status, 0);
+  f1.clock.setTicks(base1 + 16n * FREQ);
+  await waitUntil(() => api1.state().retry1);
+  assert.equal(api1.wake().status, 0);
+  f1.clock.setTicks(base1 + 31n * FREQ);
+  await waitUntil(() => api1.state().retry2);
+  assert.equal(api1.wake().status, 0);
+  f1.clock.setTicks(base1 + 61n * FREQ);
+  const exhausted = await b1.send('finish {}');
+  assert.equal(exhausted.verdict, 'fail');
+  assert.equal(exhausted.outcome, 'неверная регистрация');
+  assert.match(exhausted.registrationError, /тайм-аут.*codesign/i);
+  assert.equal(exhausted.wakeCount, 0);
+  await restored(f1);
 
-  // 2) Transient codesign timeouts (2 full identify rounds = 2 internal tries * 2 = 4 timeouts? No, 2 timeouts fail round 1, round 2 succeeds!).
-  write(csFile, { failTimeoutsLeft: 2, alwaysTimeout: false, badSign: false, workerStart: null, calls: 0 });
-  const sig = api.wake();
-  assert.equal(sig.status, 2, sig.stderr);
-  assert.ok(api.state().verifiedHost, 'verifiedHost cached after full currentSession');
-  assert.equal(api.state().verifiedHost.workerPid, 98765002);
-  assert.equal(api.state().verifiedHost.claudePid, 98765001);
-  const { enqueue, dequeue, message } = notification(sig.stderr);
-  api.append(enqueue, dequeue, message);
+  // 2) Slot 0 times out -> Slot 1 recovers with transient codesign timeouts -> Read(role) also recovers from
+  //    transient codesign timeout -> then Worker exec() keeping same PID/lstart/comm with bad signature MUST fail (C10).
+  const f2 = fixture(t);
+  const { csFile: cs2, csStub: stub2 } = makeCtrl(f2.home);
+  f2.registered.NODE_OPTIONS += ' --import=' + pathToFileURL(stub2).href;
+  const b2 = await begin(t, f2);
+  await b2.send('signal');
+  f2.clock.advanceSec(11);
+  const api2 = protocol(f2);
+  await waitUntil(() => api2.state().signal);
+  const base2 = BigInt(api2.state().signalClock.ticks);
+  // Slot 0 exhausts timeouts without aborting the probe.
+  write(cs2, { alwaysTimeout: true, failTimeoutsLeft: 0, badSign: false, calls: 0 });
+  assert.equal(api2.wake().status, 0);
+  assert.equal(fs.existsSync(path.join(f2.root, 'registration-error.json')), false);
+  // Slot 1 hits 2 transient codesign timeouts (exceeds identify's single internal retry) then succeeds on attempt 2.
+  f2.clock.setTicks(base2 + 16n * FREQ);
+  await waitUntil(() => api2.state().retry1);
+  write(cs2, { alwaysTimeout: false, failTimeoutsLeft: 2, badSign: false, calls: 0 });
+  const sig2 = api2.wake();
+  assert.equal(sig2.status, 2, sig2.stderr);
+  const n2 = notification(sig2.stderr);
+  api2.append(n2.enqueue, n2.dequeue, n2.message);
+  // Read(list), Read(rules), and Read(role) (with 2 transient codesign timeouts on Read(role)!) all pass and adopt cleanly.
+  const entries = [api2.m.u4.list, ...api2.m.u4.rules, api2.m.u4.role];
+  entries.forEach((entry, idx) => {
+    write(cs2, { alwaysTimeout: false, failTimeoutsLeft: idx === 2 ? 2 : 0, badSign: false, calls: 0 });
+    const id = 'r-' + idx;
+    const content = fs.readFileSync(entry.file, 'utf8');
+    api2.guard(readCall(id, entry.file));
+    api2.append(answer(id, tabNumbered(content)));
+  });
+  await waitUntil(() => !!api2.state().adopted);
+  // C10: Worker exec()s an unsigned binary keeping the EXACT SAME PID, start time, and comm -> PreToolUse MUST reject!
+  write(cs2, { alwaysTimeout: false, failTimeoutsLeft: 0, badSign: true, calls: 0 });
+  const execUnsigned = api2.request(tool('s-exec', 'ToolSearch', { query: 'select:' + get }));
+  assert.equal(execUnsigned.status, 2);
+  assert.ok(json(cs2).calls > 0, 'C10 requires dynamic codesign check on every hook');
+  await b2.send('finish {}');
+  await restored(f2);
 
-  // 3) Even if codesign hangs continuously afterward, all 3 U4 Reads (list, rules, role) succeed via verifiedHost with ZERO codesign calls!
-  write(csFile, { failTimeoutsLeft: 0, alwaysTimeout: true, badSign: false, workerStart: null, calls: 0 });
-  const signalTicks = BigInt(api.state().signalClock.ticks);
-  f.clock.setTicks(signalTicks + 10n * FREQ);
-  api.adoptByReads('tab');
-  assert.equal(json(csFile).calls, 0, 'cached verifiedHost should bypass codesign');
-  await waitUntil(() => !!api.state().adopted);
-
-  // 4) Registration tamper (sessions/98765001.json -> 'other') AFTER caching MUST still fail!
-  write(csFile, { failTimeoutsLeft: 0, alwaysTimeout: false, badSign: false, workerStart: null, calls: 0 });
-  const regFile = path.join(f.profile, 'sessions/98765001.json');
-  const origReg = json(regFile);
-  write(regFile, { ...origReg, sessionId: 'other' });
-  const tampered = api.request(tool('s-bad', 'ToolSearch', { query: 'select:' + get }));
-  assert.equal(tampered.status, 2);
-  assert.match(tampered.stderr, /регистрация Claude/);
-  write(regFile, origReg);
-
-  // 5) Worker restart (new start epoch + bad signature) AFTER caching MUST fall back to codesign and fail!
-  write(csFile, { failTimeoutsLeft: 0, alwaysTimeout: false, badSign: true, workerStart: 'Sun Dec 13 11:00:00 2026', calls: 0 });
-  const restarted = api.request(tool('s-restart', 'ToolSearch', { query: 'select:' + get }));
-  assert.equal(restarted.status, 2);
-  assert.ok(json(csFile).calls > 0, 'worker start-time change must trigger full codesign re-check');
-
-  await send('finish {}');
-  await restored(f);
+  // 3) Shared budget.observed: changing registration between retry attempts (even with
+  //    equivalent epoch timestamp after checkInstance codesign timeout) MUST fail without waking.
+  const f3 = fixture(t);
+  const { csFile: cs3, csStub: stub3 } = makeCtrl(f3.home);
+  f3.registered.NODE_OPTIONS += ' --import=' + pathToFileURL(stub3).href;
+  const b3 = await begin(t, f3);
+  await b3.send('signal');
+  f3.clock.advanceSec(11);
+  const api3 = protocol(f3);
+  await waitUntil(() => api3.state().signal);
+  const regFile3 = path.join(f3.profile, 'sessions/98765001.json');
+  // codesign call #1 = signedWorker -dv, #2 = signedWorker --verify, #3 = checkInstance -dv (AFTER registration observed!).
+  // Time out on call #3 AND #4 (forcing verifyChat retry) while switching procStart to ISO form of the same epoch:
+  // a fresh budget would pass, only a shared budget.observed rejects with 'изменились данные процесса Workbench'.
+  fs.writeFileSync(stub3, fs.readFileSync(stub3, 'utf8').replace(
+    'else if (!cfg.failOnVerify && cfg.failTimeoutsLeft > 0) {',
+    'else if (Array.isArray(cfg.timeoutCalls) && cfg.timeoutCalls.includes(cfg.calls)) { action = "timeout"; } else if (!cfg.failOnVerify && cfg.failTimeoutsLeft > 0) {'
+  ));
+  write(cs3, {
+    alwaysTimeout: false, failTimeoutsLeft: 0, badSign: false, calls: 0,
+    timeoutCalls: [3, 4],
+    regFile: regFile3, switchRegOnCall: 3, switchRegPatch: { procStart: '2026-12-13T10:00:00.000Z' },
+  });
+  const wake3 = api3.wake();
+  assert.equal(wake3.status, 0);
+  const res3 = await b3.next();
+  assert.equal(res3.outcome, 'неверная регистрация');
+  assert.match(res3.registrationError, /изменились данные процесса Workbench/);
+  assert.equal(res3.wakeCount, 0);
+  await restored(f3);
 });
 
 test('denied role Read never rolls back adoptionStep to list or emits a list wake', async t => {

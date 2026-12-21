@@ -1,20 +1,20 @@
 // One supervised transition, never installed by pack-install.
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync, fork } from 'node:child_process';
+import { fork } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { digest, isMain, readStartEpoch } from './runtime.mjs';
+import { digest, isMain } from './runtime.mjs';
 import { currentSession, home, processBudget, ProcessTimeout } from './workbench-host.mjs';
 import { sessionDirectory } from './workbench-profiles.mjs';
 import { before, inspect } from './workbench.mjs';
 import { exactCall, hostNotice, need, timeline, userText } from './workbench-log.mjs';
 import {
   checksumsFor, cleanup, commandForms, context, edit, exists, history, load, locked, prepare,
-  pack, progress, read, readClock, registrationFailure, resolveProfile, retainedSettings, save,
-  script, stopRegistration, switchCandidate, unchangedSettings, verifyCandidate, whileRegistered,
+  pack, progress, read, readClock, recordVerifyTimeout, registrationFailure, resolveProfile, retainedSettings, save,
+  script, stopRegistration, switchCandidate, unchangedSettings, verifyCandidate, verifyTimeoutReason, whileRegistered,
 } from './workbench-transition-profile.mjs';
 
 const output = value => console.log(typeof value === 'string' ? value : JSON.stringify(value));
@@ -122,107 +122,26 @@ function snapshot(m, s, proof, limit) {
   return view;
 }
 
-const WORKER_IDENTIFIERS = new Map([
-  ['linear-local-coding-worker', 'com.linear.local-coding-worker'],
-  ['Linear Coding Worker', 'com.linear.coding-worker'],
-]);
-const psRun = (_, args, options) => execFileSync('/bin/ps', args, { ...options, timeout: 1500, killSignal: 'SIGKILL' });
-const psLine = pid => execFileSync('/bin/ps', ['-p', String(pid), '-o', 'ppid=,comm='],
-  { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 1500, killSignal: 'SIGKILL' }).trim();
-
-function parseRegistrationStart(stamp) {
-  if (typeof stamp === 'number') return stamp;
-  if (typeof stamp === 'string' && /^\w{3} \w{3} +\d{1,2} \d\d:\d\d:\d\d \d{4}$/.test(stamp)) {
-    return Date.parse(stamp + ' UTC');
-  }
-  if (typeof stamp === 'string' && stamp.endsWith('Z')) return Date.parse(stamp);
-  return NaN;
-}
-
-// Fast-path verification for an already codesign-verified (workerPid, workerStarted)
-// tuple within the same probe window. Always re-checks live ancestor PIDs, start
-// epochs, worker comm and the on-disk sessions/<claudePid>.json registration.
-function verifyCachedHost(m, cached) {
-  if (!cached || cached.configDir !== m.profile || cached.cwd !== m.test.cwd || cached.sessionId !== m.test.claude ||
-      !Number.isInteger(cached.workerPid) || !Number.isInteger(cached.claudePid) ||
-      !Number.isFinite(cached.workerStarted) || !Number.isFinite(cached.claudeStarted)) return false;
-  try {
-    let pid = process.ppid;
-    let foundClaude = false;
-    for (let i = 0; pid > 1 && i < 32; i++) {
-      const match = /^(\d+)\s+(.+)$/.exec(psLine(pid));
-      if (!match || Number(match[1]) === pid) return false;
-      const ppid = Number(match[1]);
-      if (pid === cached.claudePid) {
-        if (ppid !== cached.workerPid) return false;
-        foundClaude = true;
-        break;
-      }
-      pid = ppid;
-    }
-    if (!foundClaude) return false;
-    const workerMatch = /^(\d+)\s+(.+)$/.exec(psLine(cached.workerPid));
-    if (!workerMatch || WORKER_IDENTIFIERS.get(path.basename(workerMatch[2])) !== cached.workerId) return false;
-    if (readStartEpoch(cached.claudePid, psRun) !== cached.claudeStarted) return false;
-    if (readStartEpoch(cached.workerPid, psRun) !== cached.workerStarted) return false;
-    const regFile = path.join(m.profile, 'sessions', cached.claudePid + '.json');
-    const info = fs.lstatSync(regFile, { throwIfNoEntry: false });
-    if (!info?.isFile() || fs.realpathSync(regFile) !== regFile) return false;
-    const record = JSON.parse(fs.readFileSync(regFile, 'utf8'));
-    const started = parseRegistrationStart(record?.procStart);
-    if (record?.pid !== cached.claudePid || record.cwd !== m.test.cwd || record.sessionId !== m.test.claude ||
-        !Number.isFinite(started) || (started !== cached.claudeStarted && started !== cached.claudeStarted / 1000)) {
-      return false;
-    }
-    return true;
-  } catch { return false; }
-}
-
-function readCachedHost(m) {
-  try {
-    const s = JSON.parse(read(m.state));
-    if (s?.installation === m.installation) return s.verifiedHost ?? null;
-  } catch { /* ignore unreadable/absent state during bootstrap */ }
-  return null;
-}
-
-function buildVerifiedHost(m, budget) {
-  try {
-    const rawWorker = budget.observed?.get('worker');
-    if (!rawWorker) return null;
-    const [workerPid, workerStarted, claudePid, workerId] = JSON.parse(rawWorker);
-    if (!Number.isInteger(workerPid) || !Number.isInteger(claudePid) || !Number.isFinite(workerStarted) ||
-        typeof workerId !== 'string') return null;
-    const claudeStarted = readStartEpoch(claudePid, psRun);
-    if (!Number.isFinite(claudeStarted)) return null;
-    return {
-      workerPid, workerStarted, workerId, claudePid, claudeStarted,
-      cwd: m.test.cwd, configDir: m.profile, sessionId: m.test.claude,
-    };
-  } catch { return null; }
-}
-
-async function verifyChat(m, input, deadline = performance.now() + 12000) {
+// Always run dynamic codesign + registration verification (C10), sharing ONE
+// processBudget (and its observed map) across bounded ProcessTimeout retries so
+// neither worker images nor registrations can switch between attempts.
+async function verifyChat(m, input, budget = processBudget(performance.now() + 15000, 15000)) {
   const { test } = m;
   need(Date.now() < m.expires && fs.realpathSync('.') === test.cwd &&
     (!process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === test.claude) &&
     (!input || input.session_id === test.claude && input.cwd === test.cwd &&
       path.isAbsolute(input.transcript_path) && fs.realpathSync(input.transcript_path) === test.file),
   'не подтверждён тестовый чат');
-  const cached = readCachedHost(m);
-  if (cached && verifyCachedHost(m, cached)) return cached;
+  const checkSession = id => need(id === test.claude, 'регистрация Claude не совпадает с ID тестового чата');
   const maxAttempts = 3;
   for (let attempt = 1; ; attempt++) {
-    const left = Math.floor(deadline - performance.now());
-    if (left < 1) throw new ProcessTimeout('codesign');
-    const remaining = Math.min(5000, left);
-    const attemptBudget = processBudget(deadline, remaining);
     try {
-      need(currentSession(m.profile, test.cwd, attemptBudget) === test.claude,
+      need(currentSession(m.profile, test.cwd, budget, checkSession) === test.claude,
         'регистрация Claude не совпадает с ID тестового чата');
-      return buildVerifiedHost(m, attemptBudget);
+      return;
     } catch (error) {
-      if (!(error instanceof ProcessTimeout) || attempt >= maxAttempts || deadline - performance.now() <= 250) {
+      if (!(error instanceof ProcessTimeout) || attempt >= maxAttempts ||
+          budget.remaining <= 250 || budget.deadline - performance.now() <= 250) {
         throw error;
       }
       await delay(150);
@@ -324,8 +243,9 @@ function agentProof(m, s, view) {
 
 // Each generated definition calls this before its own first operation too.
 export async function roleGuard(name, input) {
-  const deadline = performance.now() + 12000;
+  const deadline = performance.now() + 15000;
   const pollMs = 80;
+  const budget = processBudget(deadline, 15000);
   const m = load();
   need(input.hook_event_name === 'PreToolUse' && input.agent_id && (!input.agent_type || input.agent_type === name) &&
     typeof input.tool_use_id === 'string' && /^[\w-]+$/.test(input.tool_use_id),
@@ -333,13 +253,12 @@ export async function roleGuard(name, input) {
   // As in the Workbench guard, spend one budget across all observations.
   // Never hold the state lock while waiting or authorize from hook input alone.
   for (;;) {
-    const verifiedHost = await verifyChat(m, input, deadline);
+    await verifyChat(m, input, budget);
     const proof = await verifyCandidate(m);
     try {
       return locked(() => {
         const state = progress();
         need(!state.registrationError, 'неверная регистрация');
-        if (verifiedHost && !isDeepStrictEqual(state.verifiedHost, verifiedHost)) state.verifiedHost = verifiedHost;
         need(!state.guards[name] || state.guards[name] === input.agent_id, 'повтор запуска роли');
         const view = snapshot(m, state, proof);
         if (!state.adopted || !view.chain.complete || view.interrupted)
@@ -443,23 +362,19 @@ function boundary(m, s, view, input, proof) {
 }
 
 // Only the read before authorization can request a retry. Release the
-// state lock, then verify the caller and candidate again on each attempt.
+// state lock, then verify the caller and candidate again on each attempt
+// using the same processBudget so observed process/registration data is kept.
 async function withSnapshot(m, verify, action) {
+  const budget = processBudget(performance.now() + 15000, 15000);
   let deadline = null;
   for (;;) {
-    const verification = await verify();
-    if (!verification) return;
+    if (!(await verify(budget))) return;
     deadline ??= performance.now() + 2500;
-    const verifiedHost = typeof verification === 'object' ? verification : null;
     const proof = await verifyCandidate(m);
     const result = locked(() => {
       const state = progress();
       need(state.installation === m.installation, 'другая проба');
       need(!state.registrationError, 'неверная регистрация');
-      if (verifiedHost && !isDeepStrictEqual(state.verifiedHost, verifiedHost)) {
-        state.verifiedHost = verifiedHost;
-        save(state);
-      }
       let view;
       try { view = snapshot(m, state, proof); }
       catch (error) {
@@ -489,13 +404,17 @@ async function hook(installation, revision, input) {
       (!path.isAbsolute(input.file_path) || path.basename(input.file_path) !== path.basename(m.settings) ||
        sessionDirectory(home, path.dirname(input.file_path)) !== m.profile))) return;
   if (!wake && input.hook_event_name !== 'PreToolUse') return;
-  const verify = async () => {
-    try { return (await verifyChat(m, input)) ?? true; }
+  const verify = async budget => {
+    try { await verifyChat(m, input, budget); return true; }
     catch (error) {
       if (!wake) throw error;
-      // Treat a process-identity timeout as transient; never poison the probe
-      // as a permanent registration error. The next wake slot will retry.
-      if (error instanceof ProcessTimeout) return false;
+      // Record exhausted process-identity timeouts separately so later wake
+      // slots can still recover, while an unrecovered timeout reports
+      // «неверная регистрация» instead of «канал не сработал» (S8).
+      if (error instanceof ProcessTimeout) {
+        recordVerifyTimeout(m, error.message);
+        return false;
+      }
       // ConfigChange exit 2 wakes the chat. Report only to the local supervisor.
       stopRegistration(m, error.message);
       return false;
@@ -531,7 +450,7 @@ async function hook(installation, revision, input) {
 
 async function command(verb, args) {
   const m = load();
-  const value = await withSnapshot(m, async () => (await verifyChat(m)) ?? true, (s, view, proof) => {
+  const value = await withSnapshot(m, async budget => { await verifyChat(m, undefined, budget); return true; }, (s, view, proof) => {
     const request = s.requests?.at(-1);
     const tail = [verb, ...args].join(' ');
     const allowedCmds = commandForms(m.script, tail);
@@ -844,8 +763,10 @@ async function collect(m, after, sampleClock) {
     control.length === 0,
   ];
   const { visibleReplies, turn } = mainTurn(s, view);
-  const passed = !s.registrationError && !workingReadyChanged && steps.every(Boolean) && turn.complete && !visibleReplies.length;
-  const outcome = s.registrationError ? 'неверная регистрация' :
+  const unrecoveredTimeout = !view.delivered.length && !s.registrationError ? verifyTimeoutReason(m.installation) : null;
+  const registrationError = s.registrationError ?? unrecoveredTimeout;
+  const passed = !registrationError && !workingReadyChanged && steps.every(Boolean) && turn.complete && !visibleReplies.length;
+  const outcome = registrationError ? 'неверная регистрация' :
     visibleReplies.length ? 'провал тишины' :
     s.signal && !view.delivered.length && !interrupted ? 'канал не сработал' :
     passed ? 'успех' : 'провал перехода';
@@ -859,7 +780,7 @@ async function collect(m, after, sampleClock) {
     visibleReplies,
     wakeCount: view.delivered.length,
     delivered: view.delivered,
-    registrationError: s.registrationError,
+    registrationError,
     u13: steps[1],
     steps,
     same,
