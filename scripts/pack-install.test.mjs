@@ -4719,6 +4719,33 @@ test('MONO-833 rollback refuses to delete installer-added Claude marketplace ent
     assert.deepEqual(read(settingsFile), edited);
   }
 
+  // Case 2c: rollback paused in waiting (holders appeared before pinClaude ran) does not make v1.0.0 allowed;
+  // editing ref to v1.0.0 while waiting still stops on resume without deleting the user's entry.
+  {
+    const f = workbenchFixture(t);
+    const settingsFile = path.join(f.profiles[0], 'settings.json');
+    atomicJson(settingsFile, { custom: 'keep' });
+    let hold = false;
+    f.host.processes = () => hold ? [{ pid: 982, command: 'claude', state: 'S' }] : [];
+    f.host.cwdOf = () => path.join(f.profiles[0], 'plugins/cache/mono-marketplace/mono/1.2.0/scripts');
+    f.host.restartWatcher = async (_folder, _args, desired) => {
+      if (desired.version === '1.2.0') {
+        hold = true;
+        throw Error('watcher failed');
+      }
+    };
+    const waiting = await f.run();
+    assert.equal(waiting.outcome, 'waiting', waiting.reason ?? JSON.stringify(waiting));
+    const edited = read(settingsFile);
+    edited.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.0.0';
+    atomicJson(settingsFile, edited);
+    hold = false;
+    const resumed = await f.run();
+    assert.equal(resumed.outcome, 'stopped', resumed.reason ?? JSON.stringify(resumed));
+    assert.match(resumed.reason, /Workbench: изменены настройки обновления/);
+    assert.deepEqual(read(settingsFile), edited);
+  }
+
   // Case 3: personal edit adding another marketplace into the installer-created container keeps that source and removes only mono-marketplace.
   {
     const f = workbenchFixture(t);

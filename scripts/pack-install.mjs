@@ -285,7 +285,7 @@ function restoreUpdateOptions(place, records, allowedTags, addedTags = allowedTa
   if (dirty.length) restorePins(dirty);
   if (canonical(profilePins(place)) !== canonical(current)) throw new Error('Workbench: профиль не восстановлен');
 }
-function pinClaude(place, tag, env, original) {
+function pinClaude(place, tag, env, original, onPin) {
   const settingsFile = path.join(place.place, 'settings.json'), knownFile = path.join(place.place, 'plugins/known_marketplaces.json');
   const settings = optional(settingsFile, {}), known = optional(knownFile, {});
   const old = original ?? profilePins(place);
@@ -298,13 +298,16 @@ function pinClaude(place, tag, env, original) {
     entry.autoUpdate = false;
   }
   try {
+    onPin?.('start', tag);
     atomicJson(settingsFile, settings); atomicJson(knownFile, known);
     for (const [file, value] of [[settingsFile, settings], [knownFile, known]]) if (canonical(readJson(file)) !== canonical(value)) throw new Error('profile pin read-back differs');
     const output = run('claude', ['plugin', 'list', '--json'], { env });
     JSON.parse(output);
     if (/failed to load|source doesn't match|"errors"\s*:\s*\[[^\]]*\S[^\]]*\]/i.test(output)) throw new Error('Claude catalog cannot be read');
+    onPin?.('done', tag);
   } catch (error) {
     restorePins(old);
+    onPin?.('reverted', tag);
     throw new Error(`Claude pin/catalog refused at ${place.place}: ${error.message}`);
   }
 }
@@ -318,12 +321,12 @@ function pinCodex(place, tag, env) {
   }
   run('codex', ['plugin', 'marketplace', 'add', 'darkdepot/mono', '--ref', tag], options);
 }
-function put(place, expected, env, original) {
+function put(place, expected, env, original, onPin) {
   if (place.kind === 'claude') {
     env = { ...env, CLAUDE_CONFIG_DIR: place.place };
     // Register clean profiles before the dual-file pin; registration never installs.
     if (!fs.existsSync(path.join(place.place, 'plugins/known_marketplaces.json'))) run('claude', ['plugin', 'marketplace', 'add', 'darkdepot/mono'], { env });
-    pinClaude(place, expected.tag, env, original);
+    pinClaude(place, expected.tag, env, original, onPin);
     run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
     const user = installed(place, env).length ? 'update' : 'install';
     run('claude', ['plugin', user, plugin, ...(place.workbenchProject ? ['--scope', 'user'] : [])], { env });
@@ -332,7 +335,7 @@ function put(place, expected, env, original) {
       // the registry command for each scope and restore the user pin last.
       const split = expected.project && expected.project.tag !== expected.tag;
       const select = tag => {
-        pinClaude(place, tag, env, original);
+        pinClaude(place, tag, env, original, onPin);
         run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
       };
       if (split) select(expected.project.tag);
@@ -897,7 +900,7 @@ async function installMultiPlace(input, overrides = {}) {
         baseline = installRecord(baselineFile);
       }
       if (wb && (!progress.workbench || progress.outcome)) {
-        progress.workbench = { ...beginWorkbench(wb, before.map(previousState)), rolesOnly, codex: activeCodex, intentOffset: progress.intents.length };
+        progress.workbench = { ...beginWorkbench(wb, before.map(previousState)), rolesOnly, codex: activeCodex, pins: {} };
       }
       if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex))
         throw new Error('Workbench: resume the installation with the original product settings');
@@ -921,6 +924,15 @@ async function installMultiPlace(input, overrides = {}) {
       progress.pauseControl = saved; progress.pauseActive = true; persist();
       atomicJson(control, { ...saved, halt: true }); paused = true;
       let completed = false, admissionRefused = false;
+      const recordPin = place => (phase, tag) => {
+        if (!progress.workbench) return;
+        const pins = progress.workbench.pins ??= {};
+        const state = pins[place.place] ??= { written: null, writing: null };
+        if (phase === 'start') state.writing = tag;
+        else if (phase === 'done') { state.written = tag; state.writing = null; }
+        else { state.written = null; state.writing = null; }
+        persist();
+      };
       const apply = (place, desired, firstReplacement) => {
         if (rolesOnly) throw new Error('Workbench: plugin changed during role preparation');
         const { verified: pinOnly, actual } = inspect(place, desired, options, false);
@@ -934,15 +946,16 @@ async function installMultiPlace(input, overrides = {}) {
         progress.intents.push(intent); persist();
         try {
           const original = recovery.find(row => row.place === place.place).profileRecords;
+          const onPin = place.kind === 'claude' ? recordPin(place) : undefined;
           if (!pinOnly) {
             refreshHolders();
             if (result.holders.some(row => row.state !== 'dead')) throw Object.assign(new Error('holders appeared before replacement'), { waiting: true });
             if (progress.phase === 'rollback' && options.breaking) quiescence();
-            put(place, desired, options.env, original);
+            put(place, desired, options.env, original, onPin);
           }
           else if (place.kind === 'claude') {
             const env = { ...options.env, CLAUDE_CONFIG_DIR: place.place };
-            pinClaude(place, desired.tag, env, original);
+            pinClaude(place, desired.tag, env, original, onPin);
             run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
           } else pinCodex(place, desired.tag, options.env);
         }
@@ -964,13 +977,9 @@ async function installMultiPlace(input, overrides = {}) {
           const desired = rollback ? rollbackRelease(place) : expected;
           return { place, desired, inspected: desired ? observe(place, desired) : { ...inspect(place, expected, options), expected: null, verified: false, error: 'no previous release to restore' } };
         });
-        const addedPinTags = (place, desired) => {
-          const seen = progress.intents.slice(progress.workbench?.intentOffset ?? 0).filter(row => row.place === place.place);
-          if (!seen.length) return [];
-          const last = seen.at(-1);
-          if (last.result) return [last.tag];
-          const prev = [...seen].reverse().find(row => row.result);
-          return [...new Set([prev?.tag, last.tag, ...(last.action === 'rollback' && desired.project ? [desired.project.tag] : [])].filter(Boolean))];
+        const addedPinTags = place => {
+          const state = progress.workbench?.pins?.[place.place];
+          return state ? [...new Set([state.written, state.writing].filter(Boolean))] : [];
         };
         const errors = [];
         for (const item of plan) {
@@ -980,14 +989,17 @@ async function installMultiPlace(input, overrides = {}) {
             if (!desired) throw new Error(`no previous release to restore at ${place.place}`);
             const records = wb && rollback && place.kind === 'claude' ? recovery.find(row => row.place === place.place).profileRecords : null;
             const allowedTags = records ? [expected.tag, desired.tag, desired.project?.tag].filter(Boolean) : null;
-            if (records) verifyAddedPinsUnchanged(place, records, addedPinTags(place, desired));
+            if (records) verifyAddedPinsUnchanged(place, records, addedPinTags(place));
             for (let attempt = 0; !item.inspected.verified && attempt < 2; attempt++) {
               const intent = apply(place, desired, !rollback && attempt === 0);
               item.inspected = observe(place, desired);
               intent.result = item.inspected; persist();
             }
             if (!item.inspected.verified) throw new Error(item.inspected.error);
-            if (records) restoreUpdateOptions(place, records, allowedTags, addedPinTags(place, desired));
+            if (records) {
+              restoreUpdateOptions(place, records, allowedTags, addedPinTags(place));
+              recordPin(place)('reverted');
+            }
           } catch (error) { if (!rollback || error.waiting) throw error; errors.push(`${place.place}: ${error.message}`); }
         }
         result.places = plan.map(({ place, desired, inspected }) => desired ? observe(place, desired) : inspected);
