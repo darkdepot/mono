@@ -232,8 +232,8 @@ function readExportBatch(worktree, policy, batch, write) {
 // Binary blobs (NUL or non-UTF-8) are not role inputs and are left out, as are
 // changed paths that are binary on either side of the diff (skipped); their pinned
 // ls-tree metadata (path, mode, type, size, oid) is returned so roles can verify presence.
-function exportReviewTree(worktree, head, skipped = new Set(), grants = []) {
-  const root = decisionScratch('mono-review-tree-', grants);
+function exportReviewTree(worktree, head, skipped = new Set(), grants = [], makeScratch = prefix => decisionScratch(prefix, grants)) {
+  const root = makeScratch('mono-review-tree-');
   const symlinks = [], binaryObjects = [], directories = new Set([root]);
   try {
     const policy = gitReadPolicy(worktree);
@@ -649,11 +649,11 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
       child.stdin.end(prompt);
     });
 }
-async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs = ROLE_TIMEOUT_SEC * 1000, limitSec = timeoutMs / 1000, ensureLogin = ensureClaudeLogin, login: checked = null, grants = [] }) {
+async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs = ROLE_TIMEOUT_SEC * 1000, limitSec = timeoutMs / 1000, ensureLogin = ensureClaudeLogin, login: checked = null, grants = [], makeScratch = prefix => decisionScratch(prefix, grants) }) {
   // A Claude role first gets a fresh login: on the host an expiring one is refreshed, in the worker sandbox it is only read.
   // A relaunch after a forced refresh reuses that refresh's result instead of checking again.
   const login = route.engine === 'claude' ? checked ?? await ensureLogin() : null;
-  const scratch = decisionScratch('mono-review-role-', grants);
+  const scratch = makeScratch('mono-review-role-');
   let captured = '', capturedErr = '', boundary = null;
   try {
     const schemaFile = path.join(packRoot, 'skills/code-review', `${ROLE_FILES[role]}.schema.json`);
@@ -752,8 +752,8 @@ function promptFor(packRoot, role, context) {
 
 // Build each file's diff from its two pinned blobs, so repository attributes
 // cannot hide a change. Binary blobs (NUL or non-UTF-8) are listed, not diffed.
-function pinnedDiff(worktree, base, head, files, grants = []) {
-  const scratch = decisionScratch('mono-review-diff-', grants);
+function pinnedDiff(worktree, base, head, files, grants = [], makeScratch = prefix => decisionScratch(prefix, grants)) {
+  const scratch = makeScratch('mono-review-diff-');
   const binary = [], parts = [];
   try {
     const policy = gitReadPolicy(worktree);
@@ -1284,7 +1284,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
         try {
           result = await inHostSlot(role, secondMs, () => {
             started = Date.now(); wall = clock.wall(); mono = clock.mono();
-            return runRole({ role, route: roles[role], worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...timeout, ...(login ? { login } : {}) });
+            return runRole({ role, route: roles[role], worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...timeout, ...(login ? { login } : {}), grants });
           });
           answered = true;
           costs.push({ ...cost, attempt, elapsedMs: result?.elapsedMs ?? null, usage: result?.usage ?? null, boundary: result?.boundary ?? null });
@@ -1631,10 +1631,13 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
   const files = git(worktree, ['diff', '--name-only', '--no-renames', '-z', base, head, '--']).split('\0').filter(Boolean);
   const grants = [worktree, ...workerGrants(input.root), ...(input.workerWritableRoots ?? [])];
   decisionRoots(grants);
-  const changed = pinnedDiff(worktree, base, head, files, grants), binary = new Set(changed.binary);
+  // Until U16 moves remark-check to the host collector, workers still invoke
+  // ship-pr.mjs check inside their sandbox where protected decision roots are read-only.
+  const workerScratch = prefix => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const changed = pinnedDiff(worktree, base, head, files, grants, workerScratch), binary = new Set(changed.binary);
   let exported;
   try {
-    exported = exportReviewTree(worktree, head, binary, grants);
+    exported = exportReviewTree(worktree, head, binary, grants, workerScratch);
     assertReadableWorktree(exported.root);
     const hasBinaryContext = exported.binaryObjects.length > 0 || binary.size > 0;
     const defaultBinary = hasBinaryContext ? { binaryObjects: binaryObjectsSummary(exported.binaryObjects, binary) } : {};
@@ -1649,7 +1652,7 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
       const fitted = fitBinaryObjects(exported.binaryObjects, binary, limit - promptSize(bare));
       return buildRemark(payload, fitted ? { binaryObjects: fitted } : {});
     };
-    const launch = (prompt, login) => inHostSlot('remark-check', secondMs, () => runRole({ role: 'remark-check', route, worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...timeout, ...(login ? { login } : {}) }));
+    const launch = (prompt, login) => inHostSlot('remark-check', secondMs, () => runRole({ role: 'remark-check', route, worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...timeout, ...(login ? { login } : {}), grants, makeScratch: workerScratch }));
     const run = async prompt => {
       requireValue(promptSize(prompt) <= limit, `remark-check input of ${promptSize(prompt)} bytes is over the ${route.engine} input limit of ${limit} bytes`);
       // Only a login failure is retried here: one login refresh, one relaunch.

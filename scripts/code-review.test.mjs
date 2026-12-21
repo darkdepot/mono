@@ -2157,3 +2157,55 @@ test('Claude checker can open the pinned export while service data stays under i
     /Mono decision storage must be outside/,
   );
 });
+
+test('ship-pr check --pins succeeds when protected decision roots are read-only for the worker', t => {
+  const f = fixture(t);
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-remark-ro-')));
+  const home = path.join(scratch, 'home');
+  const workflowDir = path.join(home, '.mono-agent-workflow');
+  const decisionsDir = path.join(workflowDir, 'decisions');
+  const treesDir = path.join(home, '.mono-review-trees');
+  const catalog = path.join(scratch, 'catalog');
+  const productRoot = path.join(catalog, 'product');
+  const bin = path.join(scratch, 'bin');
+  fs.mkdirSync(workflowDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(productRoot, 'reports'), { recursive: true });
+  fs.mkdirSync(bin, { recursive: true });
+  recordProductCatalog(catalog, { home, env: {} });
+  t.after(() => {
+    for (const dir of [home, workflowDir]) {
+      try { fs.chmodSync(dir, 0o700); } catch {}
+    }
+    fs.rmSync(scratch, { recursive: true, force: true });
+  });
+  const roles = resolveReviewRoles({}, packRoot);
+  const answer = { completed: true, verdicts: [{ id: 'B1', verdict: 'confirmed', weight: 'P3', harm: false, reason: 'already guarded' }] };
+  const codex = `#!/usr/bin/env node
+if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:${JSON.stringify(roles['code-review-checker'].model)},supported_reasoning_levels:[{effort:${JSON.stringify(roles['code-review-checker'].effort)}}],tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
+if(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}
+process.stdin.resume();process.stdin.on('end',()=>{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:${JSON.stringify(JSON.stringify(answer))}}}));console.log(JSON.stringify({type:'turn.completed'}));});`;
+  fs.writeFileSync(path.join(bin, 'codex'), codex, { mode: 0o700 });
+  const pinsFile = path.join(productRoot, 'dispatch/TEST-1-a1/pins.json');
+  atomicJson(pinsFile, {
+    root: productRoot, worktree: f.worktree, packRoot,
+    workerWritableRoots: [f.worktree, path.join(productRoot, 'reports')],
+    modelRoutes: { base: f.request.base, choices: true, roles },
+  });
+  const remarksFile = path.join(productRoot, 'reports/remarks.json');
+  const stateFile = path.join(productRoot, 'reports/ship-state.json');
+  atomicJson(remarksFile, [{ id: 'B1', source: 'bot', title: 'Bot note', body: 'Check null case', urgent: false, head: f.request.head, decision: 'rejected', evidence: 'guarded in input.mjs' }]);
+  // Simulate a worker sandbox where HOME and protected decision roots are read-only.
+  fs.chmodSync(workflowDir, 0o500);
+  fs.chmodSync(home, 0o500);
+  const result = spawnSync(process.execPath, [
+    path.join(packRoot, 'scripts/ship-pr.mjs'), 'check',
+    '--worktree', f.worktree, '--base', f.request.base, '--head', f.request.head,
+    '--remarks', remarksFile, '--state-file', stateFile, '--pins', pinsFile,
+  ], { env: { ...process.env, HOME: home, PATH: bin + path.delimiter + process.env.PATH }, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const parsed = JSON.parse(result.stdout);
+  assert.deepEqual(parsed.needsFix, []);
+  assert.equal(JSON.parse(fs.readFileSync(parsed.file, 'utf8')).verdicts[0].verdict, 'confirmed');
+  assert.equal(fs.existsSync(decisionsDir), false);
+  assert.equal(fs.existsSync(treesDir), false);
+});
