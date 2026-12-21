@@ -1,3 +1,4 @@
+import { registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import './fixtures/terminal-ancestry.mjs';
@@ -910,10 +911,12 @@ if (args.includes('auth')) {
       f.write(CHOICES_FILE, config({ 'second-voice': { engine, model, effort: 'low' } }));
       const auth = f.write('codex-home/auth.json', {});
       for (const [promptText, reason] of [['stop with SIGTERM', 'остановлен сигналом SIGTERM'], ['exit with code 1', 'вернул код 1']]) {
-        const prompt = f.write('prompt.md', promptText);
+        const prompt = path.join(os.homedir(), '.mono-agent-workflow/decisions/prompt.md');
+        fs.mkdirSync(path.dirname(prompt), { recursive: true });
+        fs.writeFileSync(prompt, promptText);
         const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'second-voice', '--host', host,
           '--author-family', engine === 'claude' ? 'gpt' : 'claude', '--config', file, '--prompt', prompt,
-          '--log', path.join(f.dir, promptText + '.jsonl')], {
+          '--log', path.join(os.homedir(), '.mono-agent-workflow/decisions', engine + promptText + '.jsonl')], {
           cwd: f.dir, encoding: 'utf8', timeout: 10_000,
           env: { ...process.env, PATH: path.dirname(binary) + path.delimiter + process.env.PATH,
             CODEX_HOME: path.dirname(auth), CLAUDE_CONFIG_DIR: f.dir, MONO_LOGIN_PROBE_BIN: '', MONO_MODEL_CATALOG_BIN: '' },
@@ -975,7 +978,7 @@ const requested = args[args.indexOf('--model') + 1];
 const session = engine === 'claude' ? args[args.indexOf('--session-id') + 1] : require('node:crypto').randomUUID();
 const catalogArg = args.find(arg => arg.startsWith('model_catalog_json='));
 const catalog = catalogArg && JSON.parse(fs.readFileSync(JSON.parse(catalogArg.slice('model_catalog_json='.length)), 'utf8'));
-fs.appendFileSync(${JSON.stringify(launches)}, JSON.stringify({engine,args,session,catalog}) + '\\n');
+fs.appendFileSync(${JSON.stringify(launches)}, JSON.stringify({engine,args,session,catalog,home:process.env.CODEX_HOME}) + '\\n');
 if (mode === 'model-unavailable') {
   emit({type:'turn.failed',error:{message:'The selected model does not exist or you do not have access'}});
   process.exit(0);
@@ -1030,14 +1033,16 @@ if (engine === 'claude') {
 }
 `;
   for (const engine of ['claude', 'codex']) fs.chmodSync(f.write('bin/' + engine, fake(engine)), 0o700);
-  const prompt = f.write('prompt.md', 'Сверь договор и черновик.');
+  const prompt = path.join(os.homedir(), '.mono-agent-workflow/decisions/prompt.md');
+  fs.mkdirSync(path.dirname(prompt), { recursive: true });
+  fs.writeFileSync(prompt, 'Сверь договор и черновик.');
   const file = f.write(CONFIG_FILE, config({}));
   const choose = route => f.write(CHOICES_FILE, config({ 'second-voice': route }));
   let runs = 0;
-  const run = (host, family, state) => {
+  const run = (host, family, state, dir = path.join(os.homedir(), '.mono-agent-workflow/decisions'), draft = prompt, roots = []) => {
     f.write('mode', state);
     return spawnSync(process.execPath, ['--import', observeTimeout, launcher, 'second-voice', '--host', host,
-      '--author-family', family, '--config', file, '--prompt', prompt, '--log', path.join(f.dir, `run-${++runs}.jsonl`),
+      '--author-family', family, '--config', file, '--prompt', draft, '--log', path.join(dir, `run-${++runs}.jsonl`), ...roots,
       ...(runs === 1 ? ['--work-started', '2026-01-01T00:00:00Z', '--round', '2', '--round-limit', '3'] : [])], {
       cwd: f.dir, encoding: 'utf8', env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
         CODEX_HOME: path.dirname(auth), CLAUDE_CONFIG_DIR: f.dir, MONO_LOGIN_PROBE_BIN: '', MONO_MODEL_CATALOG_BIN: '' },
@@ -1075,6 +1080,29 @@ if (engine === 'claude') {
   }
 
   choose({ engine: 'codex', model, effort: 'low' });
+  const tempDraft = run('codex', 'gpt', 'approve', undefined, f.write('untrusted.md', 'draft'));
+  assert.equal(tempDraft.status, 1);
+  assert.match(tempDraft.stderr, /--prompt.*decisions/);
+  const unsafe = run('codex', 'gpt', 'approve', os.tmpdir());
+  assert.equal(unsafe.status, 1);
+  assert.match(unsafe.stderr, /--log.*decisions/);
+  // S9 #3: unregistered --root / --products-root rejected immediately.
+  const unregRoot = run('codex', 'gpt', 'approve', undefined, undefined, ['--root', path.join(f.dir, 'unregistered/prod')]);
+  assert.equal(unregRoot.status, 1);
+  assert.match(unregRoot.stderr, /--root is not in product catalog list/);
+  // S9 #1: peer catalog with a grant overlapping decisions is rejected even without passing --root or --products-root.
+  const peerCatalog = path.join(f.dir, 'peer-catalog');
+  const peerProd = path.join(peerCatalog, 'peer-prod');
+  fs.mkdirSync(peerProd, { recursive: true });
+  const peerReg = registerFixtureCatalog(peerCatalog, { t });
+  fs.writeFileSync(path.join(peerProd, 'workers.json'), JSON.stringify({
+    'PEER-1': { issue: 'PEER-1', attempt: 1, transport: 'codex-cli', workerWritableRoots: [path.dirname(prompt)] },
+  }));
+  const peerBlocked = run('codex', 'gpt', 'approve');
+  assert.equal(peerBlocked.status, 1);
+  assert.match(peerBlocked.stderr, /no overlapping grants/);
+  peerReg.unregister();
+  fs.rmSync(peerCatalog, { recursive: true, force: true });
   const gptBlock = run('codex', 'gpt', 'block');
   assert.equal(gptBlock.status, 1, gptBlock.stderr);
   assert.match(gptBlock.stderr, /second-voice.*блокер/u);

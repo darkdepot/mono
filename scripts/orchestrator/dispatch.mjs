@@ -4,7 +4,8 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { atomicJson, canonical, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, validateEvidenceGrants, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, canonical, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { commentsPath, decisionRoots, evidenceStorage, outsideUserTemp, protectedInput, protectedLocation, workerGrants } from "../decision-storage.mjs";
 import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { extractSnapshot, section, extractSizeForecast } from "./snapshot.mjs";
 import { TSHIRT_SIZES } from "../change-size.mjs";
@@ -14,7 +15,7 @@ import { preapplyManifest, preapplyMandate, applyPreapply, validatePreapplyDeliv
 import { githubRepo } from '../pr-publications.mjs';
 import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
-import { spawnWorker, approachChange, recordLaunchRefusal, unresolvedStartup } from "./launch.mjs";
+import { spawnWorker, approachChange, checkWorkerVolumes, recordLaunchRefusal, unresolvedStartup } from "./launch.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync } from "../review-rounds.mjs";
 import { enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs';
@@ -74,14 +75,6 @@ export async function dispatch(args) {
     const { checkWorkbenchState } = await import('../workbench.mjs');
     checkSnapshot = checkWorkbenchState(args, 'dispatch', undefined, budget);
   }
-  const cleanup = {};
-  return withLock(path.join(args.root, "dispatch.lock"), async () => {
-    try { return await prepareDispatch(args, cleanup, checkSnapshot, budget); }
-    catch (error) { try { if (!error.startupUnstopped) cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ } throw error; }
-  });
-}
-
-async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   allowedFlags(args, [...(checkSnapshot ? ["session", "target", "read"] : []), "issue", "root", "config", "snapshot", "risk", "critical", "profile", "handshake", "role", "reason", "full-snapshot", "preapply",
     "skills-root", "moves", "gates", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run", "size-forecast"]);
   // MONO-505: a new attempt after a stalled pass names what changes in the approach.
@@ -98,11 +91,42 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const issue = args.issue;
   if (!/^[A-Z][A-Z0-9]*-\d+$/.test(issue)) throw new Error("valid --issue required");
   for (const key of ["root", "config", "snapshot"]) if (!path.isAbsolute(args[key] ?? "")) throw new Error(`absolute --${key} required`);
-  const config = readJson(args.config), settings = config.orchestration?.dispatch ?? {};
+  // An invalid grant or unregistered root must not even create dispatch.lock.
+  // Re-read the inputs under the lock as usual before materializing the attempt.
+  dispatchGrants(args);
+  const cleanup = {};
+  return withLock(path.join(args.root, "dispatch.lock"), async () => {
+    try { return await prepareDispatch(args, cleanup, checkSnapshot, budget, { approach, release, explicitForecast }); }
+    catch (error) { try { if (!error.startupUnstopped) cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ } throw error; }
+  });
+}
+
+function dispatchGrants(args) {
   const repo = path.dirname(path.dirname(args.config));
+  outsideUserTemp(args.root, "orchestrator root");
+  const worktree = path.join(repo, ".worktrees", args.issue);
+  const common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir");
+  const inputGrants = [...workerGrants(args.root), path.join(args.root, "reports"), worktree, common];
+  const control = key => readJson(protectedInput(args[key], "--" + key, inputGrants));
+  const extras = args["worker-writable-roots"] ? control("worker-writable-roots") : [fs.realpathSync(os.tmpdir())];
+  if (!Array.isArray(extras) || extras.some(root => !path.isAbsolute(root))) throw new Error("absolute worker writable roots required");
+  checkWorkerVolumes({ worktree, writable_roots: [common, ...extras] }, args.root);
+  inputGrants.push(...extras);
+  return { repo, worktree, inputGrants, control, extras };
+}
+
+async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach, release, explicitForecast }) {
+  const issue = args.issue;
   const layout = packLayout(runtimePackRoot()), packRoot = layout.root;
   const skillsRoot = args["skills-root"] ?? path.join(os.homedir(), '.codex/skills');
   const installed = layout.identity();
+  const { repo, worktree, inputGrants, control, extras } = dispatchGrants(args);
+  const controls = ["config", "worker-writable-roots", "moves", "gates", "verification"].filter(key => args[key]);
+  for (const key of controls) protectedInput(args[key], "--" + key, inputGrants);
+  const config = control("config"), settings = config.orchestration?.dispatch ?? {};
+  protectedLocation(path.join(args.root, 'dispatch'), 'dispatch', inputGrants);
+  protectedLocation(path.join(args.root, 'consumed'), 'consumed', inputGrants);
+  protectedInput(args.snapshot, "--snapshot", inputGrants, true);
   let body = read(args.snapshot, `issue-${issue}.md`), approval = read(args.snapshot, "approval.md");
   const issueOnly = fs.existsSync(path.join(args.snapshot, "issue-only.json"));
   const lane = issueOnly ? readJson(path.join(args.snapshot, "issue-only.json")) : null;
@@ -110,7 +134,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   if (checkSnapshot) {
     if (issueOnly && !path.isAbsolute(args["owner-comments"] ?? ""))
       throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh list_comments read of the Issue");
-    const context = readJson(issueOnly ? args["owner-comments"] : path.join(args.snapshot, "issue-context.json"));
+    const context = readJson(issueOnly ? commentsPath(args["owner-comments"], "--owner-comments", inputGrants) : path.join(args.snapshot, "issue-context.json"));
     workbench = checkSnapshot(body, context?.issueId, issueOnly ? null : context?.projectId, context);
   }
   const brief = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "project-brief.md");
@@ -138,12 +162,12 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   if (profile === "short" && (!["tiny", "standard"].includes(risk) || critical !== null || !afk || openDecisions !== 0)) throw new Error("short requires tiny/standard, critical null, afk true, openDecisions 0");
   const extracts = !issueOnly && profile === "short" && !args["full-snapshot"] ? extractSnapshot(body, prd, spec) : { full: profile === "full", prd, spec, note: issueOnly ? "Issue-only snapshot: Issue, approval, marker and label." : "Full snapshot requested." };
   if (args["full-snapshot"] || extracts.full) profile = "full";
-  const moves = args.moves ? readJson(args.moves) : settings.lifecycle_moves;
+  const moves = args.moves ? control("moves") : settings.lifecycle_moves;
   if (!Array.isArray(moves)) throw new Error("--moves or orchestration.dispatch.lifecycle_moves required (empty array for no moves)");
   const defaultGates = ["pack identity gate", "snapshot package context", "approval plus mono:review handoff findings", "5-field context seam"];
-  const gates = args.gates ? readJson(args.gates) : moves.length ? [...defaultGates, ...(issueOnly ? ["delivery check"] : [])] : [];
+  const gates = args.gates ? control("gates") : moves.length ? [...defaultGates, ...(issueOnly ? ["delivery check"] : [])] : [];
   if (!Array.isArray(gates) || new Set(gates).size !== gates.length || gates.some(gate => typeof gate !== "string" || !gate.trim())) throw new Error("invalid gates");
-  const verification = args.verification ? readJson(args.verification) : settings.verification;
+  const verification = args.verification ? control("verification") : settings.verification;
   if (typeof verification?.command !== "string" || !verification.command.trim() || !Array.isArray(verification.args) || verification.args.some(arg => typeof arg !== "string")) throw new Error("explicit verification command/args required");
   if (args.verification && settings.verification && canonical(verification) !== canonical(settings.verification)) {
     console.error(`Warning: --verification (${verification.command} ${verification.args.join(" ")}) differs from orchestration.dispatch.verification (${settings.verification.command} ${settings.verification.args.join(" ")}); release verification uses orchestration.dispatch.verification`);
@@ -156,13 +180,18 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const ideaResult = dispatchIdea(args.snapshot, config, issue, lane);
   const researchResult = checkResearchSnapshot(args.snapshot, config, ideaResult);
   if (!researchResult.ok) throw new Error(`research-gate: fail: ${researchResult.code} project=${researchResult.projectId}`);
+  if (issueOnly && run("../resolve-issue-context.mjs", ["--emit-fingerprint", "--issue",
+    path.join(args.snapshot, "issue-" + issue + ".md")]).trim() !== lane.fingerprint)
+    throw new Error("issue-only snapshot body differs from the approval fingerprint");
   // MONO-548: the owner's approval is verified again on a fresh comment read, not taken from the saved snapshot.
-  if (issueOnly) verifyIssueOnlyOwner(lane, args["owner-comments"], args.config, { root: args.root, sourceComments: args["source-comments"], risk });
+  if (issueOnly) verifyIssueOnlyOwner(lane, args["owner-comments"], args.config, { root: args.root, sourceComments: args["source-comments"], risk, workerWritableRoots: inputGrants });
   else if (args["owner-comments"] !== undefined || args["source-comments"] !== undefined)
     throw new Error("--owner-comments and --source-comments are for an issue-only start");
   const attemptsFile = path.join(args.root, "attempts.json"), attempt = (fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0) + 1;
+  const consumed = path.join(args.root, "consumed", `${issue}-a${attempt}`);
+  for (const child of ["rounds", "collections"]) protectedLocation(path.join(consumed, child), "consumed/" + child, inputGrants);
   if (unresolvedStartup(args.root, issue, attempt)) throw new Error("a refused Claude startup group is unverified; reconcile its process group and retained log before retry");
-  const worktree = path.join(repo, ".worktrees", issue), branch = `mono/${issue.toLowerCase()}`;
+  const branch = `mono/${issue.toLowerCase()}`;
   const origin = beforeStateChange('dispatch', checkSnapshot ? (workbench?.client === 'antigravity' ? 'antigravity' : sessionDirectory(home)) : false, budget);
   fetchMain(repo);
   const base = git(repo, "rev-parse", "origin/main");
@@ -198,13 +227,16 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const product = productId(config); // MONO-528: the same id as `sim-seats.mjs hold --config`
   if (!product) throw new Error("product slug required");
   const evidenceRoot = settings.evidenceRoot ?? path.join(os.homedir(), ".mono-agent-workflow/evidence", product);
-  const extras = args["worker-writable-roots"] ? readJson(args["worker-writable-roots"]) : [fs.realpathSync(os.tmpdir())];
-  if (!Array.isArray(extras) || extras.some(root => !path.isAbsolute(root))) throw new Error("absolute worker writable roots required");
   fs.mkdirSync(path.join(args.root, "reports"), { recursive: true });
   const roots = [...new Set([path.join(args.root, "reports"), worktree, git(worktree, "rev-parse", "--absolute-git-dir"), git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"), ...extras].map(value => fs.realpathSync(value)))].sort();
-  validateEvidenceGrants(evidenceRoot, [args.root, ...roots]);
+  evidenceStorage(evidenceRoot, [args.root, ...inputGrants, ...roots], transport.transport);
+  for (const key of controls) protectedInput(args[key], "--" + key, roots);
+  protectedInput(args.snapshot, "--snapshot", roots, true);
+  workerGrants(args.root, { proposed: roots, transport: transport.transport });
+  decisionRoots([...inputGrants, ...roots]);
   fs.mkdirSync(evidenceRoot, { recursive: true });
   const output = path.join(args.root, "dispatch", `${issue}-a${attempt}`);
+  protectedLocation(output, "dispatch attempt", [...inputGrants, ...roots]);
   fs.mkdirSync(output, { recursive: true });
   const gateFile = path.join(output, "start-gate.json"), spawnFile = path.join(output, "spawn.json"), pinsFile = path.join(output, "pins.json"), dispatchFile = path.join(output, "dispatch.md"), movesFile = path.join(output, "moves.json");
   const gate = { worktree, branch, base, packRoot, skillsRoot, packVersion: installed.packVersion, sourceCommit: installed.sourceCommit, surfaceRevision: installed.surfaceRevision };

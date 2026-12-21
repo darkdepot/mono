@@ -1,3 +1,4 @@
+import { registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
 import assert from "node:assert/strict";
 import { ideaDispatchFixture, ideaAttemptFixture } from './fixtures/idea-dispatch.mjs';
 import fs from "node:fs";
@@ -223,6 +224,7 @@ process.stdin.on("end", () => {
 
 async function fixture(run, { auth, config, missingTool = false, shortWindow = false, linear, shared = false, base = os.tmpdir() } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(base, "cw-")));
+  const reg = registerFixtureCatalog(scratch);
   const repo = path.join(scratch, "repo"), root = path.join(scratch, "control"), pack = path.join(scratch, "pack"),
     skills = path.join(scratch, "skills"), bin = path.join(scratch, "bin"), temp = path.join(scratch, "temp");
   const savedEnv = { ...process.env };
@@ -294,6 +296,7 @@ echo 'fixture-start-${process.execPath.replaceAll("'", "'\\''")}'
     }
     for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
     Object.assign(process.env, savedEnv);
+    reg.unregister();
     fs.rmSync(scratch, { recursive: true, force: true });
   }
 }

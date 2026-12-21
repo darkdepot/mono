@@ -1,3 +1,4 @@
+import { registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import { copyPluginFixture, writeWatcherFixture } from './plugin-fixture.mjs';
 import assert from "node:assert/strict";
@@ -107,6 +108,7 @@ function copyRepository(repo, env) {
 function fixture(t, commandScript = script) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-drain-"));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
   const root = path.join(scratch, "root"), repo = path.join(scratch, "repo"), bin = path.join(scratch, "bin");
   for (const dir of [root, repo, bin]) fs.mkdirSync(dir);
   const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, DRAIN_MOCK: path.join(scratch, "github.json"),

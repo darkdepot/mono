@@ -13,8 +13,9 @@ and any remaining disagreement with the approval.
 
 Write the task and exact draft to a prompt file. Include needed source text or
 absolute paths into the product repo. Pass Linear material as text because the
-review process has no connectors. Use a new log file per call and keep it
-alongside the draft in the stage scratch directory.
+review process has no connectors. Save the prompt, a new log and the result of each call directly in
+`~/.mono-agent-workflow/decisions` (create the directory with mode 0700).
+Codex requires this location for the stream and the matching rollout.
 
 ```bash
 node "<pack>/scripts/agent-launch.mjs" second-voice --host "<claude-code|codex>" \
@@ -39,6 +40,8 @@ the approval for its countercheck. Keep it across rounds. Pass
 --round-limit 2` for counterchecks. The task shows the helper's UTC start and
 600-second limit, time since the case started and «попытки нет». For a delivery
 helper pass its context using `--delivery-root` and `--delivery-issue` as well.
+For a custom catalog pass the installer's registered absolute `--products-root DIR` or
+`--root PRODUCT` even without a delivery. All catalogs in `~/.mono-agent-workflow/product-catalogs.json` apply.
 Without a case start the prompt reports elapsed time from helper launch.
 
 Keep the exit status and read the result file, including exit 1 with a blocker.

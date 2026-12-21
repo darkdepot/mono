@@ -1,3 +1,4 @@
+import { registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
 import assert from 'node:assert/strict';
 import { ideaDispatchFixture } from './fixtures/idea-dispatch.mjs';
 import fs from 'node:fs';
@@ -133,6 +134,7 @@ test('dispatch pins the plugin script folder and refuses resume when that folder
   const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-plugin-dispatch-')));
   guardScratch(scratch);
+  const catalog = registerFixtureCatalog(scratch);
   const pack = path.join(scratch, 'plugin'), repo = path.join(scratch, 'product'), root = path.join(scratch, 'state');
   const helper = path.join(scratch, 'external-skills'), bin = path.join(scratch, 'bin'), temp = path.join(scratch, 'temp');
   const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value)); };
@@ -228,6 +230,7 @@ test('dispatch pins the plugin script folder and refuses resume when that folder
   } finally {
     if (pid) { try { process.kill(pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; } }
     await reapScratch(scratch, { graceMs: 0 });
+    catalog.unregister();
     fs.rmSync(scratch, { recursive: true, force: true });
   }
 });

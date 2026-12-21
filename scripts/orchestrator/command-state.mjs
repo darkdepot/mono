@@ -5,7 +5,7 @@ import { validateShipCertificate } from "../ship-certificate.mjs";
 import { qaDeliveryState, requireQaPassed } from '../qa-gate.mjs';
 import path from "node:path";
 import crypto from "node:crypto";
-import os from "node:os";
+import { commentsPath, decisionScratch, protectedInput, workerGrants } from "../decision-storage.mjs";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, syncDir, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, MODEL_CAUSE, INFRA_CAUSES, resolvedLocation } from "../runtime.mjs";
@@ -95,10 +95,13 @@ function markerOf(body, directory) {
   catch { return { marker: true, approval: "" }; }
   finally { fs.rmSync(file, { force: true }); }
 }
-export function verifyIssueOnlyOwner(lane, commentsFile, configFile, { root, sourceComments, risk } = {}) {
+export function verifyIssueOnlyOwner(lane, commentsFile, configFile, { root, sourceComments, risk, workerWritableRoots = [] } = {}) {
   if (!path.isAbsolute(commentsFile ?? "")) throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh list_comments read of the Issue");
-  const read = readJson(commentsFile), comments = Array.isArray(read) ? read : read?.comments;
+  workerWritableRoots = [...workerWritableRoots, ...workerGrants(root)];
+  if (sourceComments !== undefined) commentsPath(sourceComments, "--source-comments", workerWritableRoots);
+  const read = readJson(commentsPath(commentsFile, "--owner-comments", workerWritableRoots)), comments = Array.isArray(read) ? read : read?.comments;
   if (!Array.isArray(comments)) throw new Error("owner approval: --owner-comments must hold the Issue's comments");
+  protectedInput(configFile, "--config", workerWritableRoots);
   const fingerprint = typeof lane?.fingerprint === "string" ? lane.fingerprint.trim() : "";
   const savedId = typeof lane?.ownerApproval?.id === "string" ? lane.ownerApproval.id : null;
   const deny = reason => new Error(`owner approval: ${reason}; the task does not start`);
@@ -106,7 +109,7 @@ export function verifyIssueOnlyOwner(lane, commentsFile, configFile, { root, sou
   if (!comments.some(comment => comment?.id === savedId)) throw deny(`the saved approval ${savedId} is not in the fresh Issue comments`);
   const time = comment => { const value = Date.parse(comment.createdAt); return Number.isFinite(value) ? value : Infinity; };
   const texts = comments.filter(comment => typeof comment?.body === "string").sort((a, b) => time(a) - time(b));
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mono-owner-")), file = path.join(directory, "approval-comment.json");
+  const directory = decisionScratch("mono-owner-", workerWritableRoots), file = path.join(directory, "approval-comment.json");
   try {
     const markers = new Map(texts.map(comment => [comment, markerOf(comment.body, directory)]));
     const decisions = texts.filter(comment => !markers.get(comment).marker &&
@@ -137,7 +140,7 @@ export function verifyIssueOnlyOwner(lane, commentsFile, configFile, { root, sou
       let verified;
       try {
         // Older decisions establish the principal. Only the active approval needs current delegation proof.
-        const mode = comment === latest ? ["--verify-owner", file, ...sourceArgs] : ["--verify-owner-identity", file];
+        const mode = comment === latest ? ["--verify-owner", file, ...sourceArgs] : ["--verify-owner-identity", file, ...(root ? ["--root", root] : [])];
         verified = JSON.parse(execFileSync(process.execPath, [RESOLVER(), ...mode, "--config", configFile],
           { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })).owner;
       } catch (error) { throw refuse(String(error.stderr || error.message).trim()); }

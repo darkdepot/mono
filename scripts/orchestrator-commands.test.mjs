@@ -1,4 +1,5 @@
 import "./test-fixtures/host-slots-isolation.mjs";
+import { registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
 import { copyPluginFixture, writeWatcherFixture } from './plugin-fixture.mjs';
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -33,6 +34,7 @@ const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: t
 // MONO-548: an issue-only start re-verifies the owner on a fresh comment read (list_comments shape).
 const ownerApprovalComment = (author = "owner-fixture", at = "2026-12-02T10:00:00.000Z", id = "approval-fixture", fingerprint = "", start = "сейчас") => ({ id, createdAt: at, author: { id: author },
   body: `Одобрено, отпечаток ${fingerprint}.\nВладелец: ответил «да»\nСтарт: ${start}\nOwner principal: ${author}` });
+const protectedComment = name => path.join(os.homedir(), ".mono-agent-workflow", "decisions", name);
 const ownerComments = (file, comments) => { write(file, { comments }); return file; };
 const pass = result => { assert.equal(result.status, 0, result.stderr + result.stdout); return result.stdout.trim(); };
 const issueFor = ids => `# Покрытие PRD/Spec\n${ids}\n`;
@@ -58,18 +60,62 @@ function smallFixFixture(root, fingerprint) {
     "Причина: восстановить утверждённый вывод",
   ];
   const approval = { ...approved, body: approved.body.replace("Владелец: ответил «да»", fields.join("\n")) + "\n\n```text\nmono-issue: approve by=orchestrator\n```" };
-  const sourceComments = path.join(root, "source.json");
+  const sourceComments = protectedComment("source.json");
   const refresh = (value = body, id = commentId) => ownerComments(sourceComments, [{ id, body: value }]);
   const confirm = () => confirmQaPublication({ ...qa, launchId: launch.id, commentId, bodyFile, attachmentId: "fixture-video", downloadedFile });
   return { permission, body, sourceComments, fields, approval, commentId, refresh, confirm };
 }
 
+test("owner and QA source reads reject worker grants, symlinks, shared inodes and unregistered roots before parsing", t => {
+  const good = ownerComments(protectedComment("safe.json"), []);
+  const unsafe = ownerComments(path.join(os.tmpdir(), "unsafe.json"), []);
+  const config = path.join(os.tmpdir(), "owner-check-config.json");
+  write(config, { schemaVersion: 1 });
+  assert.throws(() => verifyIssueOnlyOwner({}, good, config, { workerWritableRoots: [config] }), /--config must be outside/);
+  const configAlias = path.join(os.tmpdir(), 'owner-check-alias.json');
+  fs.symlinkSync(config, configAlias);
+  t.after(() => fs.rmSync(configAlias, { force: true }));
+  assert.throws(() => verifyIssueOnlyOwner({}, good, configAlias), /--config must have a real path/);
+  const direct = spawnSync(process.execPath, [path.join(checkout, "scripts/resolve-issue-context.mjs"),
+    "--verify-owner", unsafe, "--config", config], { encoding: "utf8" });
+  assert.notEqual(direct.status, 0);
+  assert.match(direct.stderr, /--verify-owner.*decisions/);
+  const owner = protectedComment('owner.json');
+  write(owner, ownerApprovalComment());
+  const indirect = spawnSync(process.execPath, [path.join(checkout, "scripts/resolve-issue-context.mjs"),
+    "--verify-owner", owner, "--config", configAlias], { encoding: "utf8" });
+  assert.notEqual(indirect.status, 0);
+  assert.match(indirect.stderr, /--config must have a real path/);
+  const unregistered = fs.mkdtempSync(path.join(os.tmpdir(), "mono-unreg-owner-"));
+  t.after(() => fs.rmSync(unregistered, { recursive: true, force: true }));
+  const unregRoot = path.join(unregistered, "product");
+  fs.mkdirSync(unregRoot);
+  const unregCheck = spawnSync(process.execPath, [path.join(checkout, "scripts/resolve-issue-context.mjs"),
+    "--verify-owner", owner, "--config", config, "--root", unregRoot], { encoding: "utf8" });
+  assert.notEqual(unregCheck.status, 0);
+  assert.match(unregCheck.stderr, /--root is not in product catalog list/);
+  const alias = protectedComment("alias.json"), hard = protectedComment("shared.json");
+  fs.symlinkSync(unsafe, alias);
+  fs.linkSync(unsafe, hard);
+  t.after(() => { for (const f of [alias, hard]) fs.rmSync(f, { force: true }); });
+  for (const [file, workerWritableRoots] of [[good, [path.dirname(good)]], [unsafe, []], [alias, []], [hard, []]]) {
+    for (const source of [false, true]) {
+      assert.throws(() => verifyIssueOnlyOwner({}, source ? good : file, null,
+        { workerWritableRoots, sourceComments: source ? file : undefined }),
+        source ? /--source-comments.*decisions/ : /--owner-comments.*decisions/);
+    }
+  }
+});
+
 test("small fix start binds the latest approval to permission, risk and the confirmed QA comment", t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-small-fix-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-small-fix-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
+  const root = path.join(scratch, "delivery");
+  fs.mkdirSync(root);
   const fingerprint = "b".repeat(64);
   const { permission, body, sourceComments, fields, approval, commentId, refresh, confirm } = smallFixFixture(root, fingerprint);
-  const config = path.join(root, "config.json"), comments = path.join(root, "comments.json");
+  const config = path.join(root, "config.json"), comments = protectedComment("comments.json");
   const writeConfig = value => write(config, { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: "owner-fixture" },
     orchestration: { smallFixes: value === undefined ? {} : { permission: value } } });
   writeConfig(permission);
@@ -167,10 +213,11 @@ function useReviewSource(approval, receipt, finding) {
 test("small fix start trusts only safe findings from the named host review receipt", async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-small-review-"));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
   const root = path.join(scratch, "delivery"), fingerprint = "b".repeat(64);
   fs.mkdirSync(root);
   const { permission, approval } = smallFixFixture(root, fingerprint);
-  const config = path.join(root, "config.json"), comments = path.join(root, "comments.json"), comment = path.join(root, "approval.json");
+  const config = path.join(root, "config.json"), comments = protectedComment("comments.json"), comment = protectedComment("approval.json");
   write(config, { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: "owner-fixture" }, orchestration: { smallFixes: { permission } } });
   const { receipt, historyFile, worktree } = await reviewSmallFixFixture(root, scratch);
   const { review } = receipt;
@@ -687,6 +734,7 @@ const codexFixtureStub = threadId => `#!/usr/bin/env node\n${ownerWatchdog()}\ni
 test("installed command workflow on scratch: refusals, dispatch, ack, sessions, round admission and task change", async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-command-fixture-"));
   guardScratch(scratch);
+  const catalog = registerFixtureCatalog(scratch);
   const skills = path.join(scratch, "skills"), root = path.join(scratch, "orchestrator"), repo = path.join(scratch, "repo"), bin = path.join(scratch, "bin"), temp = path.join(scratch, "worker-temp");
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
   const processes = fixtureProcesses();
@@ -718,6 +766,17 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     write(path.join(snapshot, "issue-MONO-999.md"), body); write(path.join(snapshot, "approval.md"), "Approved package and start; current project Delivery.");
     write(path.join(snapshot, "project-brief.md"), "# Fixture\nBrief\n"); write(path.join(snapshot, "prd.md"), fixture("cheap-waves-prd.md")); write(path.join(snapshot, "tech-spec.md"), fixture("cheap-waves-spec.md"));
     const command = path.join(runtime, "orchestrator/dispatch.mjs"), options = ["--issue", "MONO-999", "--root", root, "--config", config, "--snapshot", snapshot, "--handshake", "wait", "--worker-writable-roots", writable];
+    await t.test('dispatch rejects control inputs from worker grants before registering attempts', () => {
+      const denied = path.join(temp, 'control.json');
+      write(denied, [temp]);
+      for (const flag of ['--worker-writable-roots', '--moves', '--gates', '--verification']) {
+        const args = flag === '--worker-writable-roots' ? [...options.slice(0, -1), denied] : [...options, flag, denied];
+        const result = run(process.execPath, [command, ...args]);
+        assert.notEqual(result.status, 0);
+        assert.ok(result.stderr.includes(flag + ' must be outside'), result.stderr);
+      }
+      assert.equal(fs.existsSync(path.join(root, 'attempts.json')), false);
+    });
     await t.test('idea dispatch refuses missing records before registering attempts', () => {
       ideaDispatchFixture(snapshot, 'MONO-999', input => { input.records.comments = input.records.comments.filter(c => c.id !== 'idea-1'); });
       const result = run(process.execPath, [command, ...options]);
@@ -891,11 +950,11 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       assert.equal(fs.existsSync(path.join(preparedSnapshot, 'predecessors')), false);
       const laneSource = path.join(scratch, "refused-lane-snapshot");
       write(path.join(laneSource, "issue-MONO-999.md"), body); write(path.join(laneSource, "approval.md"), "Approved lane fixture.");
-      write(path.join(laneSource, "issue-only.json"), { marker: "fixture marker", label: "issue-only", fingerprint: createHash("sha256").update(body).digest("hex"),
+      write(path.join(laneSource, "issue-only.json"), { marker: "fixture marker", label: "issue-only", fingerprint: createHash("sha256").update(body.trimEnd()).digest("hex"),
         config: "enabled=true; ownerPrincipal=fixture", ownerApproval: { id: "approval-fixture", body: "approved fixture fingerprint" },
         seam: { package_kind: "issue-only", lifecycle_state_entity: "issue", behavioral_oracle: "fixture oracle", risk_class: "standard", approval_status: "approved-fresh" } });
-      retry(laneSource, "short", ["--owner-comments", ownerComments(path.join(scratch, "refused-lane-comments.json"),
-        [ownerApprovalComment("owner-fixture", undefined, undefined, createHash("sha256").update(body).digest("hex"))])]);
+      retry(laneSource, "short", ["--owner-comments", ownerComments(protectedComment("refused-lane-comments.json"),
+        [ownerApprovalComment("owner-fixture", undefined, undefined, createHash("sha256").update(body.trimEnd()).digest("hex"))])]);
       assert.deepEqual(names(), ["approval.md", "idea", "issue-MONO-999.md", "issue-only.json"]);
       retry(snapshot, "short");
       assert.deepEqual(names(), ["approval.json", "approval.md", "idea", "issue-MONO-999.md", "issue-context.json", "prd-extract.md", "project-brief.md", "spec-extract.md"]);
@@ -923,7 +982,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     const laneRoot = path.join(scratch, "lane-orchestrator"), laneSnapshot = path.join(scratch, "lane-snapshot");
     fs.mkdirSync(path.join(laneRoot, "reports"), { recursive: true });
     writeWatcherFixture(laneRoot, env); atomicJson(path.join(laneRoot, "control.json"), { state: "active", halt: false }); atomicJson(path.join(laneRoot, "workers.json"), {});
-    const laneBody = body.replaceAll("MONO-999", "MONO-998"), fingerprint = createHash("sha256").update(laneBody).digest("hex");
+    const laneBody = body.replaceAll("MONO-999", "MONO-998"), fingerprint = createHash("sha256").update(laneBody.trimEnd()).digest("hex");
     write(path.join(laneSnapshot, "issue-MONO-998.md"), laneBody); write(path.join(laneSnapshot, "approval.md"), "Approved issue-only fixture.");
     const lane = { marker: "fixture marker", label: "issue-only", fingerprint, config: "enabled=true; ownerPrincipal=fixture", ownerApproval: { id: "approval-fixture", body: "approved fixture fingerprint" },
       seam: { package_kind: "issue-only", lifecycle_state_entity: "issue", behavioral_oracle: "fixture oracle", risk_class: "standard", approval_status: "approved-fresh" } };
@@ -939,9 +998,12 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       assert.equal(fs.existsSync(path.join(repo, ".worktrees/MONO-998")), false, "incomplete lane refuses before worktree preparation");
     }
     write(path.join(laneSnapshot, "issue-only.json"), lane);
+    write(path.join(laneSnapshot, "issue-MONO-998.md"), laneBody + "edited");
+    assert.match(run(process.execPath, [command, ...laneOptions]).stderr, /differs from the approval fingerprint/);
+    write(path.join(laneSnapshot, "issue-MONO-998.md"), laneBody);
     // MONO-548: the owner is verified again on a fresh comment read before anything of the attempt exists. Without the
     // read, or with a later approval by another author planted after the snapshot was saved, the task does not start.
-    const laneComments = name => path.join(scratch, `lane-comments-${name}.json`), later = "2026-12-02T11:00:00.000Z";
+    const laneComments = name => protectedComment(`lane-comments-${name}.json`), later = "2026-12-02T11:00:00.000Z";
     const approved = ownerApprovalComment("owner-fixture", undefined, undefined, fingerprint);
     for (const [label, extra, reason] of [
       ["no fresh read", [], /--owner-comments/u],
@@ -1028,6 +1090,16 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     const retrySmall = (...extra) => run(process.execPath, [spawnScript, "--request", saved, ...smallOwner, ...extra]).stderr;
     assert.equal(Object.hasOwn(readJson(laneLaunch.spawnFile), "sourceComments"), false);
     write(saved, { ...readJson(laneLaunch.spawnFile), sourceComments: small.sourceComments });
+    for (const [flag, original] of [smallOwner, smallSource]) {
+      const unsafe = path.join(temp, flag + ".json");
+      fs.copyFileSync(original, unsafe);
+      const extra = flag === "--owner-comments" ? [flag, unsafe] : [...smallOwner, flag, unsafe];
+      for (const args of [[spawnScript, "--request", saved], [command, ...laneOptions.slice(0, -2)]]) {
+        const refused = run(process.execPath, [...args, ...extra]);
+        assert.notEqual(refused.status, 0);
+        assert.ok(refused.stderr.includes(flag) && refused.stderr.includes(".mono-agent-workflow/decisions"), refused.stderr);
+      }
+    }
     assert.match(retrySmall(), /Источник requires absolute --source-comments/u);
     atomicJson(laneConfigFile, laneConfig);
     assert.match(retrySmall(...smallSource), /orchestration\.smallFixes\.permission/u);
@@ -1048,7 +1120,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     ]) {
       const [decision, sourceArgs] = source;
       const dir = path.join(scratch, `lane-snapshot-${key}`), body = laneBody.replaceAll("MONO-998", key);
-      const scope = createHash("sha256").update(body).digest("hex");
+      const scope = createHash("sha256").update(body.trimEnd()).digest("hex");
       write(path.join(dir, `issue-${key}.md`), body);
       write(path.join(dir, "approval.md"), "Approved issue-only fixture.");
       write(path.join(dir, "issue-only.json"), { ...lane, fingerprint: scope });
@@ -1206,6 +1278,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       try { await processes.cleanup(); }
       finally { await reapScratch(scratch, { graceMs: 0 }); }
     }
+    catalog.unregister();
     fs.rmSync(scratch, { recursive: true, force: true });
   }
 });
@@ -1861,6 +1934,7 @@ test("preapply AE12 named contracts on installed scratch", { concurrency: 2 }, a
 async function runPreapplyAE12(t, { refusalsOnly }) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-preapply-ae12-"));
   guardScratch(scratch);
+  const catalog = registerFixtureCatalog(scratch);
   const skills = path.join(scratch, "skills"), repo = path.join(scratch, "repo"), root = path.join(scratch, "orchestrator"), bin = path.join(scratch, "bin");
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`,
     GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
@@ -2059,13 +2133,15 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
       const laneSnapshot = path.join(scratch, "issue-only-snapshot");
       write(path.join(laneSnapshot, "approval.md"), "Approved issue-only AE12.");
       write(path.join(laneSnapshot, "issue-MONO-996.md"), laneBody);
-      write(path.join(laneSnapshot, "issue-only.json"), { marker: "fixture", label: "issue-only", fingerprint: hash(laneBody), config: "fixture enabled", ownerApproval: { id: "approval-fixture", body: "approved" },
+      const approvedScope = execFileSync(process.execPath, [path.join(runtime, 'resolve-issue-context.mjs'),
+        '--issue', path.join(laneSnapshot, 'issue-MONO-996.md'), '--emit-fingerprint'], { encoding: 'utf8' }).trim();
+      write(path.join(laneSnapshot, "issue-only.json"), { marker: "fixture", label: "issue-only", fingerprint: approvedScope, config: "fixture enabled", ownerApproval: { id: "approval-fixture", body: "approved" },
         seam: { package_kind: "issue-only", lifecycle_state_entity: "issue", behavioral_oracle: "AE12", risk_class: "standard", approval_status: "approved-fresh" } });
       atomicJson(path.join(root, "control.json"), { state: "active", halt: false });
       const laneOptions = [...options]; laneOptions[laneOptions.indexOf("--issue") + 1] = "MONO-996";
       laneOptions[laneOptions.indexOf("--snapshot") + 1] = laneSnapshot;
       const principal = readJson(laneOptions[laneOptions.indexOf("--config") + 1]).issueOnlyLane?.ownerPrincipal ?? "owner-fixture";
-      laneOptions.push("--owner-comments", ownerComments(path.join(scratch, "issue-only-comments.json"), [ownerApprovalComment(principal, undefined, undefined, hash(laneBody))]));
+      laneOptions.push("--owner-comments", ownerComments(protectedComment("issue-only-comments.json"), [ownerApprovalComment(principal, undefined, undefined, approvedScope)]));
       const launched = JSON.parse(pass(await cli([...laneOptions, "--preapply"]))); pid = processes.track(launched.pid);
       assert.equal(fs.readFileSync(path.join(launched.snapshot, "issue-MONO-996.md"), "utf8"), laneBody);
       assert.equal(fs.readFileSync(path.join(repo, ".worktrees/MONO-996", target), "utf8"), bytes);
@@ -2154,7 +2230,7 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
     });
   } finally {
     processes.track(pid); processes.registry(path.join(root, "workers.json"));
-    try { await processes.cleanup(); } finally { await reapScratch(scratch, { graceMs: 0 }); fs.rmSync(scratch, { recursive: true, force: true }); }
+    try { await processes.cleanup(); } finally { await reapScratch(scratch, { graceMs: 0 }); catalog.unregister(); fs.rmSync(scratch, { recursive: true, force: true }); }
   }
 }
 
@@ -2162,6 +2238,7 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
 test("MONO-543 AE1 AE2: launch merge of fresh main on real git with a bare remote", async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-launch-merge-"));
   guardScratch(scratch);
+  const catalog = registerFixtureCatalog(scratch);
   const skills = path.join(scratch, "skills"), repo = path.join(scratch, "repo"), root = path.join(scratch, "orchestrator"), bin = path.join(scratch, "bin");
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`,
     GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
@@ -2377,7 +2454,7 @@ if(isMain(import.meta.url)){ fs.writeFileSync(${JSON.stringify(log)},"local log\
     });
   } finally {
     processes.registry(path.join(root, "workers.json"));
-    try { await processes.cleanup(); } finally { await reapScratch(scratch, { graceMs: 0 }); fs.rmSync(scratch, { recursive: true, force: true }); }
+    try { await processes.cleanup(); } finally { await reapScratch(scratch, { graceMs: 0 }); catalog.unregister(); fs.rmSync(scratch, { recursive: true, force: true }); }
   }
 });
 
@@ -2796,7 +2873,7 @@ test("issue-only start reads the owner decision line beside the owner words line
     const approval = (decision, { tail = "Owner principal: owner-fixture", start = "сейчас" } = {}) =>
       `Задача без проекта утверждена.\nОтпечаток: ${fingerprint}\n${decision}\nСтарт: ${start}${tail ? `\n${tail}` : ""}`;
     let files = 0;
-    const check = comments => verifyIssueOnlyOwner(lane, ownerComments(path.join(scratch, `comments-${files++}.json`), comments), config);
+    const check = comments => verifyIssueOnlyOwner(lane, ownerComments(protectedComment(`comments-${files++}.json`), comments), config);
     const decided = approval("Решение владельца: согласен запустить сейчас.");
     const allowed = [
       ["decision line", [comment(decided)]],
@@ -2858,6 +2935,7 @@ test("issue-only start reads the owner decision line beside the owner words line
 function decisionFixture(t, number = 596, setup = () => ({ head: 'a'.repeat(40), base: 'b'.repeat(40) })) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-decide-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
   const root = path.join(scratch, 'root'), evidenceRoot = path.join(scratch, 'evidence'), worktree = path.join(scratch, 'work');
   const issue = 'MONO-596', attempt = 1, repo = 'test/product';
   const branch = 'mono/mono-596', file = path.join(root, 'dispatch', `${issue}-a1/pins.json`);

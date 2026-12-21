@@ -1,3 +1,4 @@
+import './test-fixtures/decision-home.mjs';
 import test from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

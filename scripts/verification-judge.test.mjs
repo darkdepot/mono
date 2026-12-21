@@ -1,3 +1,4 @@
+import { fixturePack, registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -21,7 +22,7 @@ import { isCleanCollectedReceipt } from "./orchestrator/collector.mjs";
 import { acceptedReceipt } from "./orchestrator/task-change.mjs";
 import { renderDispatch } from "./orchestrator/dispatch.mjs";
 
-const PACK_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const PACK_ROOT = fixturePack();
 const FIXTURE_IDENTITY = { packVersion: "fixture", sourceCommit: "b".repeat(40), surfaceRevision: 6 };
 const VERIFY_CMD = { command: process.execPath, args: ["-e", "process.exit(0)"] };
 const CI_PIN = { check: "validate", waitSec: 900 };
@@ -29,6 +30,7 @@ const CI_PIN = { check: "validate", waitSec: 900 };
 function makeAttemptEnv(t, { issue = "MONO-884", hostVerification = false, ciVerification = null, risk = "standard" } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-verify-judge-")));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
   const repo = path.join(scratch, "repo");
   const root = path.join(scratch, "orchestrator");
   const evidenceRoot = path.join(scratch, "evidence");

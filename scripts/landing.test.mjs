@@ -1,3 +1,4 @@
+import { registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
 import { copyPluginFixture, writeWatcherFixture } from './plugin-fixture.mjs';
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -18,6 +19,7 @@ const scenarios = ["clean-branch", "file-edit", "prefix-edit", "rename", "releas
 test("landing U2 named gate fixtures", async t => {
   for (const scenario of scenarios) await t.test(scenario, async () => {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-landing-gate-"));
+    const catalog = registerFixtureCatalog(scratch);
     try {
       const repo = path.join(scratch, "repo"), root = path.join(scratch, "root"), evidence = path.join(scratch, "evidence"), skills = path.join(scratch, "skills");
       for (const dir of [repo, root, evidence, skills]) fs.mkdirSync(dir);
@@ -70,7 +72,7 @@ test("landing U2 named gate fixtures", async t => {
         }
         assert.equal(fs.existsSync(path.join(evidence, `${head}.json`)), false, "no review receipt processed or collected");
       }
-    } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+    } finally { catalog.unregister(); fs.rmSync(scratch, { recursive: true, force: true }); }
   });
 });
 
@@ -112,6 +114,7 @@ test("landing U2 dispatch renders landing block only with BASE policy", () => {
 test("landing U2 installed dispatch validates release and reserves a single release for direct spawn", async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-landing-dispatch-"));
   guardScratch(scratch);
+  const catalog = registerFixtureCatalog(scratch);
   const skills = path.join(scratch, "skills"), repo = path.join(scratch, "repo"), root = path.join(scratch, "root"), bin = path.join(scratch, "bin");
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`,
     GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
@@ -170,6 +173,7 @@ test("landing U2 installed dispatch validates release and reserves a single rele
     passed = true;
   } finally {
     if (pid) { try { process.kill(pid, "SIGTERM"); } catch { /* already exited */ } }
+    catalog.unregister();
     fs.rmSync(scratch, { recursive: true, force: true });
     // MONO-463: detached worker and collector children never outlive the test.
     const leaked = await reapScratch(scratch, { graceMs: 20_000 });

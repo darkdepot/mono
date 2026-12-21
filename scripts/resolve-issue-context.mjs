@@ -21,11 +21,12 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { commentsPath, evidenceStorage, protectedInput, workerGrants } from "./decision-storage.mjs";
 import path from "node:path";
 import process from "node:process";
 import { readConfigFile, smallFixPermission } from "./settings.mjs";
 import { verifyQaCommentPublication } from "./qa-publication.mjs";
-import { readJson, REVIEW_PRODUCER, validateEvidenceGrants } from "./runtime.mjs";
+import { readJson, REVIEW_PRODUCER } from "./runtime.mjs";
 
 const MARKER_LINE = "mono-issue-only marker";
 // A real marker line stands alone with 0-3 spaces of indentation. A 4+-space (or
@@ -701,19 +702,21 @@ function ownerPrincipal(args) {
 
 function reviewSmallFixFinding(root, [, issue, attempt, runId, key]) {
   if (!path.isAbsolute(root ?? "")) throw new Error("review source requires an absolute --root");
+  const hostGrants = workerGrants(root);
   const pinsFile = path.join(root, "dispatch", `${issue}-a${attempt}`, "pins.json");
   let pins;
-  try { pins = readJson(pinsFile); }
+  try { pins = readJson(protectedInput(pinsFile, "saved pins", hostGrants)); }
   catch (error) { throw new Error(`pins.json for ${issue} a${attempt}: ${error.code ?? error.message}`); }
   if (typeof pins?.evidenceRoot !== "string" || !path.isAbsolute(pins.evidenceRoot))
     throw new Error("pins.evidenceRoot must be an absolute path");
-  const evidenceRoot = validateEvidenceGrants(pins?.evidenceRoot,
-    [root, ...(pins?.worktree ? [pins.worktree] : []), ...(pins?.workerWritableRoots ?? [])], "pins.evidenceRoot");
+  const grants = [root, ...hostGrants, ...(pins.worktree ? [pins.worktree] : []), ...(pins.workerWritableRoots ?? [])];
+  const transport = pins.modelRoutes?.workerTransport ?? pins.workerTransport ?? pins.transport;
+  const evidenceRoot = evidenceStorage(pins.evidenceRoot, grants, transport);
   const historyFile = path.join(evidenceRoot, "history", `${runId}.json`);
   let receipt;
   try {
     if (fs.realpathSync(historyFile) !== historyFile) throw new Error("path resolves outside its named history entry");
-    ({ receipt } = readJson(historyFile));
+    ({ receipt } = readJson(protectedInput(historyFile, "review history", grants)));
   } catch (error) {
     throw new Error(`history/${runId}.json in pins.evidenceRoot: ${error.code ?? error.message}`);
   }
@@ -770,7 +773,7 @@ function verifySmallFix(args, lines) {
   if (!path.isAbsolute(args["source-comments"] ?? "") || !path.isAbsolute(args.root ?? ""))
     violation("small fix: Источник requires absolute --source-comments and --root paths");
   try {
-    const read = JSON.parse(fs.readFileSync(args["source-comments"], "utf8"));
+    const read = JSON.parse(fs.readFileSync(commentsPath(args["source-comments"], "--source-comments", workerGrants(args.root)), "utf8"));
     const comments = Array.isArray(read) ? read : read?.comments;
     const matching = Array.isArray(comments) ? comments.filter(comment => comment?.id === id) : [];
     if (matching.length !== 1) throw new Error(`comment ${id} is missing or ambiguous in the fresh ${issue} comments`);
@@ -784,8 +787,9 @@ function verifySmallFix(args, lines) {
 // configured owner. Delegated decisions also require current small-fix proof.
 function verifyOwner(args) {
   let comment;
+  const grants = workerGrants(args.root || undefined);
   try {
-    comment = JSON.parse(readFileOrFail(args.verifyOwner, "approval comment"));
+    comment = JSON.parse(readFileOrFail(commentsPath(args.verifyOwner, "--verify-owner", grants, { ownerCopy: true }), "approval comment"));
   } catch (error) {
     violation(`owner mismatch: approval comment is not JSON (${error.message})`);
   }
@@ -819,6 +823,7 @@ function verifyOwner(args) {
   }
   if (markerLineIndices(body).length) violation("owner mismatch: the approval comment must not carry the marker");
   if (lines.length > 1) violation("owner mismatch: more than one Owner principal line");
+  if (args.config) protectedInput(path.resolve(args.config), "--config", grants);
   const configured = configuredOwner(args.config);
   const recorded = lines[0];
   if (orchestrator) {

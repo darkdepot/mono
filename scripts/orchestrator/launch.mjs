@@ -3,7 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
-import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, deliveryConfig, canonical, resolvedLocation, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { decisionRoots, evidenceStorage, implicitWorkerGrants, productCatalogsFile, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
 import { startGate, issuePasses, progressStop } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
@@ -109,21 +110,41 @@ function appendLog(file, event) {
   try { fs.writeSync(fd, JSON.stringify(event) + "\n"); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   syncDir(path.dirname(file));
 }
-function effectiveGrants(entry, root, extraWritable = [], pins = entry.workerWritableRoots) {
-  if (!Array.isArray(extraWritable) || !Array.isArray(pins)) throw new Error("complete dispatch workerWritableRoots required");
-  const gitDirs = [["--absolute-git-dir"], ["--path-format=absolute", "--git-common-dir"]].map(args => {
-    const directory = worktreeGit(entry.worktree, args);
+function gitGrants(worktree) {
+  return [["--absolute-git-dir"], ["--path-format=absolute", "--git-common-dir"]].map(args => {
+    const directory = worktreeGit(worktree, args);
     if (!path.isAbsolute(directory)) throw new Error("Git directory must be absolute");
     return fs.realpathSync(directory);
   });
+}
+// Before login probes, locks or preparation. workerGrants checks the complete
+// effective set again under the launch lock, including newly created Git dirs.
+export function checkWorkerVolumes(entry, root) {
+  if (process.platform !== 'darwin') return;
+  const grants = [
+    entry.worktree,
+    path.join(root, 'reports'),
+    entry.writable_roots,
+    entry.workerWritableRoots,
+    implicitWorkerGrants(entry.transport),
+  ].flat();
+  validateVerificationGrants(grants.filter(value => typeof value === 'string' && path.isAbsolute(value)));
+  if (entry.worktree && fs.existsSync(path.join(entry.worktree, '.git')))
+    validateVerificationGrants(gitGrants(entry.worktree));
+}
+function effectiveGrants(entry, root, extraWritable = [], pins = entry.workerWritableRoots) {
+  if (!Array.isArray(extraWritable) || !Array.isArray(pins)) throw new Error("complete dispatch workerWritableRoots required");
+  const gitDirs = gitGrants(entry.worktree);
   const normalize = values => [...new Set(values.map(resolvedLocation))].sort();
   const roots = normalize([entry.worktree, path.join(root, "reports"), ...gitDirs, ...entry.writable_roots, ...extraWritable]);
-  validateEvidenceGrants(entry.evidenceRoot, roots);
+  evidenceStorage(entry.evidenceRoot, roots, entry.transport);
+  decisionRoots(roots);
   const controlRoot = resolvedLocation(root), mailbox = resolvedLocation(path.join(root, "reports"));
   for (const grant of roots) {
-    const overlaps = grant === controlRoot || controlRoot.startsWith(grant + path.sep) || grant.startsWith(controlRoot + path.sep);
-    if (overlaps && grant !== mailbox && !grant.startsWith(mailbox + path.sep)) throw new Error("only reports may be worker-writable within orchestrator root");
+    if (pathsOverlap(grant, controlRoot) && !isSameOrAncestorPath(mailbox, grant))
+      throw new Error("only reports may be worker-writable within orchestrator root");
   }
+  workerGrants(root, { proposed: roots, transport: entry.transport });
   const packRoot = entry.packRoot;
   const skills = entry.skillsRoot;
   validateEvidenceGrants(packRoot, roots, packRoot !== skills ? "packRoot" : "installed skillsRoot");
@@ -149,7 +170,9 @@ function managedSettings(entry, root, roots, transport, shared) {
   const directory = path.join(root, "managed-settings");
   validateEvidenceGrants(directory, roots, "managed settings");
   entry.settingsFile = path.join(directory, entry.issue + "-a" + entry.attempt + ".json");
+  const { service, trees } = decisionRoots(roots);
   const protectedPaths = [entry.packRoot, entry.skillsRoot, entry.evidenceRoot,
+    service, trees, productCatalogsFile(),
     path.join(os.homedir(), ".claude"), path.join(os.homedir(), ".claude.json"),
     ...fs.readdirSync(root).filter(name => name !== "reports").map(name => path.join(root, name)), directory];
   // MONO-572: the user's Linear server definition reaches the worker as a private file beside its settings, never argv;
@@ -480,8 +503,10 @@ export function recordLaunchRefusal(root, issue, attempt, error, startupGroup) {
 
 export async function spawnWorker(request, preparation = {}) {
   await checkWorkerRequest(request, 'spawn', preparation.budget);
+  checkWorkerVolumes(request, request.root);
   const attemptRoute = selectedTransport(request), { transport, role } = attemptRoute;
   request = { ...request, role };
+  checkWorkerVolumes({ ...request, transport: transport.transport }, request.root);
   if (role === transport.complexRole && !request.modelReason?.trim()) throw new Error("complex worker selection requires a recorded reason");
   const launch = deliveryLaunch(request, transport);
   const modelRoutes = workerPins(request, attemptRoute);
@@ -491,7 +516,7 @@ export async function spawnWorker(request, preparation = {}) {
   if (pinned) {
     if (pinned.packageKind === "issue-only")
       verifyIssueOnlyOwner(readJson(path.join(pinned.idea?.path ?? "", "issue-only.json")), request.ownerComments, request.config,
-        { root: request.root, sourceComments: request.sourceComments, risk: pinned.risk });
+        { root: request.root, sourceComments: request.sourceComments, risk: pinned.risk, workerWritableRoots: pinned.workerWritableRoots });
   } else {
     // A request without pins cannot step around an issue-only dispatch prepared for this issue's next attempt.
     const attemptsFile = path.join(request.root, "attempts.json");
@@ -651,6 +676,7 @@ export async function resumeWorker(request) {
   // MONO-516: logins are checked before the shared launch lock against the registered pins; under it the pins must be unchanged.
   const pinned = readJson(path.join(request.root, "workers.json"))[request.issue];
   if (pinned) checkEntry?.(pinned);
+  if (pinned) checkWorkerVolumes(pinned, request.root);
   const logins = await checkLogins(pinned?.modelRoutes, pinned?.model_policy?.role, { transport: pinned?.transport });
   const extra = Object.keys(request).filter(key => !["root", "issue", "resumeFile", "taskChange", "reviewRetry", "addTool"].includes(key));
   const addition = request.addTool;

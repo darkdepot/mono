@@ -1,4 +1,6 @@
 import './test-fixtures/host-slots-isolation.mjs';
+import { registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
+import { recordProductCatalog } from './decision-storage.mjs';
 import test, { before, after } from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -1406,7 +1408,7 @@ test('D7: denied Claude worktrees are refused before any model call, including s
  // HOME is fixture-local: exercise the actual deny roots without touching the real registry.
  const home=fs.mkdtempSync(path.join(os.tmpdir(),'mono-denied-home-'));t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
  const prior=process.env.HOME;process.env.HOME=home;
- try {fs.mkdirSync(path.join(home,'.mono-agent-workflow'));const denied=path.join(home,'.mono-agent-workflow','tree');fs.renameSync(f.worktree,denied);
+ try {fs.mkdirSync(path.join(home,'.mono-agent-workflow'));recordProductCatalog(path.join(home,'.mono-agent-workflow','orchestrator'),{home,env:{}});const denied=path.join(home,'.mono-agent-workflow','tree');fs.renameSync(f.worktree,denied);
  const alias=path.join(home,'alias');fs.symlinkSync(denied,alias);
  for(const worktree of [denied,alias]){const record=await runReviewRound({...f.request,worktree},runner);assert.equal(record.outcome,'not-reviewed');assert.match(record.failures.at(-1).reason,/Claude.*denied.*worktree/i);}
  assert.equal(runner.calls.length,0);
@@ -2104,4 +2106,54 @@ test('MONO-792: the checker receives the entire urgent bot message in ordinary a
     for (const change of [{ urgent: false }, { source: 'owner' }])
       assert.throws(() => prRemarkFindings([{ ...remarks[0], ...change }]), /invalid PR remark text/);
   }
+});
+
+test('Claude checker can open the pinned export while service data stays under its Read deny rule and S9 peer grants block review', async t => {
+  const f = fixture(t), runner = responder({ findings: [sample] });
+  const service = path.join(os.homedir(), '.mono-agent-workflow', 'decisions');
+  const trees = path.join(os.homedir(), '.mono-review-trees');
+  for (const grant of [service, path.join(trees, 'nested')]) {
+    const refused = await runReviewRound({ ...f.request, workerWritableRoots: [grant] }, runner);
+    assert.equal(refused.outcome, 'not-reviewed');
+    assert.match(refused.failures.at(-1).reason, /overlapping grants/);
+    assert.equal(runner.calls.length, 0);
+  }
+  let checked = false;
+  const record = await runReviewRound(f.request, { runRole: async call => {
+    if (call.role === 'code-review') {
+      const argsFor = worktree => roleInvocation(call.role, call.route, {
+        scratch: service, worktree, schemaFile: path.join(packRoot, 'skills/code-review/reviewer.schema.json'),
+      }).args;
+      const args = argsFor(call.worktree);
+      fs.mkdirSync(service, { recursive: true, mode: 0o700 });
+      const allowed = args[args.indexOf('--add-dir') + 1];
+      assert.equal(path.dirname(allowed), trees);
+      assert.match(fs.readFileSync(path.join(allowed, 'input.mjs'), 'utf8'), /return n;/);
+      const { permissions } = JSON.parse(args[args.indexOf('--settings') + 1]);
+      assert.ok(permissions.allow.includes('Read'));
+      assert.ok(permissions.deny.includes(`Read(/${os.homedir()}/.mono-agent-workflow/**)`));
+      assert.throws(() => argsFor(service), /Claude denied directory/);
+      checked = true;
+    }
+    return runner.runRole(call);
+  } });
+  assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures));
+  assert.equal(checked, true);
+
+  // S9: retired pins.json in a peer registered catalog overlapping decision storage blocks both runReviewRound and runRemarkCheck.
+  const peerCatalog = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-s9-review-peer-')));
+  t.after(() => fs.rmSync(peerCatalog, { recursive: true, force: true }));
+  registerFixtureCatalog(peerCatalog, { t });
+  const peerRoot = path.join(peerCatalog, 'peer-product');
+  atomicJson(path.join(peerRoot, 'dispatch/PEER-1-a1/pins.json'), {
+    root: peerRoot, worktree: f.worktree, workerWritableRoots: [service],
+  });
+  const peerBlocked = await runReviewRound(f.request, runner);
+  assert.equal(peerBlocked.outcome, 'not-reviewed');
+  assert.match(peerBlocked.failures.at(-1).reason, /Mono decision storage must be outside/);
+  const remark = { id: 'r-s9', source: 'bot', title: 'S9 check', body: 'Check S9', urgent: false, head: f.request.head, decision: 'rejected', evidence: 'fixture' };
+  await assert.rejects(
+    runRemarkCheck({ worktree: f.worktree, base: f.request.base, head: f.request.head, remarks: [remark], config: {} }, runner),
+    /Mono decision storage must be outside/,
+  );
 });

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { decisionRoots, decisionScratch, workerGrants } from './decision-storage.mjs';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -231,8 +232,8 @@ function readExportBatch(worktree, policy, batch, write) {
 // Binary blobs (NUL or non-UTF-8) are not role inputs and are left out, as are
 // changed paths that are binary on either side of the diff (skipped); their pinned
 // ls-tree metadata (path, mode, type, size, oid) is returned so roles can verify presence.
-function exportReviewTree(worktree, head, skipped = new Set()) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-tree-'));
+function exportReviewTree(worktree, head, skipped = new Set(), grants = []) {
+  const root = decisionScratch('mono-review-tree-', grants);
   const symlinks = [], binaryObjects = [], directories = new Set([root]);
   try {
     const policy = gitReadPolicy(worktree);
@@ -648,11 +649,11 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
       child.stdin.end(prompt);
     });
 }
-async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs = ROLE_TIMEOUT_SEC * 1000, limitSec = timeoutMs / 1000, ensureLogin = ensureClaudeLogin, login: checked = null }) {
+async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs = ROLE_TIMEOUT_SEC * 1000, limitSec = timeoutMs / 1000, ensureLogin = ensureClaudeLogin, login: checked = null, grants = [] }) {
   // A Claude role first gets a fresh login: on the host an expiring one is refreshed, in the worker sandbox it is only read.
   // A relaunch after a forced refresh reuses that refresh's result instead of checking again.
   const login = route.engine === 'claude' ? checked ?? await ensureLogin() : null;
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-role-'));
+  const scratch = decisionScratch('mono-review-role-', grants);
   let captured = '', capturedErr = '', boundary = null;
   try {
     const schemaFile = path.join(packRoot, 'skills/code-review', `${ROLE_FILES[role]}.schema.json`);
@@ -751,8 +752,8 @@ function promptFor(packRoot, role, context) {
 
 // Build each file's diff from its two pinned blobs, so repository attributes
 // cannot hide a change. Binary blobs (NUL or non-UTF-8) are listed, not diffed.
-function pinnedDiff(worktree, base, head, files) {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-diff-'));
+function pinnedDiff(worktree, base, head, files, grants = []) {
+  const scratch = decisionScratch('mono-review-diff-', grants);
   const binary = [], parts = [];
   try {
     const policy = gitReadPolicy(worktree);
@@ -1141,7 +1142,9 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     // (the gate carries its record with the round count started afresh).
     const previous = record.rounds.at(-1)?.head ?? record.carried?.head;
     const baseFiles = changedFiles(base, head);
-    const full = pinnedDiff(worktree, base, head, baseFiles);
+    const grants = [worktree, ...workerGrants(input.root), ...(input.workerWritableRoots ?? [])];
+    decisionRoots(grants);
+    const full = pinnedDiff(worktree, base, head, baseFiles, grants);
     // Only a round without a reviewed head reads the whole change (round 1 of the first attempt, or a branch rewritten
     // under the record). Every other round, a task change's and a new attempt's first included, reads the fixes since
     // the last reviewed head and the open findings. A file leaves the delta only when the branch never changed it: it held
@@ -1180,7 +1183,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       // By place: what the merge alone gives (git merge-file of the earlier task head and main over the earlier base),
       // against the head; a line gone that the task had added, or back that it had removed, undoes its edit.
       const added = new Set([...t.keys()].filter(line => t.get(line) > (o.get(line) ?? 0))), removed = new Set([...o.keys()].filter(line => o.get(line) > (t.get(line) ?? 0)));
-      const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-undone-'));
+      const scratch = decisionScratch('mono-review-undone-', grants);
       try {
         const policy = gitReadPolicy(worktree);
         const [fo, ft, fm, fn, fe] = ['old', 'task', 'main', 'now', 'expected'].map(name => path.join(scratch, name));
@@ -1220,11 +1223,11 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     // the undoing of its earlier edits (added lines gone, removed lines back); main's own change is not the task's.
     const shared = new Set(narrow && previousBase && previousBase !== base ? delta.filter(file => blob(previousBase, file) !== blob(base, file) &&
       (baseFiles.includes(file) || blob(previous, file) !== blob(previousBase, file))) : []);
-    const fixes = narrow ? pinnedDiff(worktree, previous, head, delta.filter(file => !whole.has(file) && !shared.has(file))) : full;
+    const fixes = narrow ? pinnedDiff(worktree, previous, head, delta.filter(file => !whole.has(file) && !shared.has(file)), grants) : full;
     // A shared file back on the new base's content: line counts can miss a moved line the task undid, so it reads the
     // whole difference from the last reviewed head instead.
     const backOnBase = [...shared].filter(file => blob(head, file) === blob(base, file));
-    const sinceReviewed = pinnedDiff(worktree, previous, head, backOnBase);
+    const sinceReviewed = pinnedDiff(worktree, previous, head, backOnBase, grants);
     const sharedParts = [...shared].map(file => backOnBase.includes(file) ? sinceReviewed.parts.find(part => part.file === file) ?? null
       : sharedPart(file, full.parts.find(part => part.file === file), undoneEdits(file))).filter(Boolean);
     const scoped = narrow ? { parts: scopeFiles.flatMap(file => [...fixes.parts, ...sharedParts, ...full.parts.filter(part => whole.has(part.file) && !shared.has(part.file))].filter(part => part.file === file)),
@@ -1233,7 +1236,8 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     const binary = new Set(binaryFiles), files = scopeFiles.filter(file => !binary.has(file));
     const view = result => result.parts.filter(part => !binary.has(part.file)).map(part => part.diff).join('');
     const diff = view(full);
-    exported = exportReviewTree(worktree, head, binary);
+    exported = exportReviewTree(worktree, head, binary, grants);
+    assertReadableWorktree(exported.root);
     const rulesFile = path.join(exported.root, 'AGENTS.md');
     const rules = fs.existsSync(rulesFile) ? fs.readFileSync(rulesFile, 'utf8') : '';
     const hasBinaryContext = exported.binaryObjects.length > 0 || binary.size > 0;
@@ -1625,10 +1629,13 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
   const route = resolveReviewRoles(config, packRoot, input.roles)['code-review-checker'];
   const timeout = roleTimeout(secondMs);
   const files = git(worktree, ['diff', '--name-only', '--no-renames', '-z', base, head, '--']).split('\0').filter(Boolean);
-  const changed = pinnedDiff(worktree, base, head, files), binary = new Set(changed.binary);
+  const grants = [worktree, ...workerGrants(input.root), ...(input.workerWritableRoots ?? [])];
+  decisionRoots(grants);
+  const changed = pinnedDiff(worktree, base, head, files, grants), binary = new Set(changed.binary);
   let exported;
   try {
-    exported = exportReviewTree(worktree, head, binary);
+    exported = exportReviewTree(worktree, head, binary, grants);
+    assertReadableWorktree(exported.root);
     const hasBinaryContext = exported.binaryObjects.length > 0 || binary.size > 0;
     const defaultBinary = hasBinaryContext ? { binaryObjects: binaryObjectsSummary(exported.binaryObjects, binary) } : {};
     const context = { worktree: exported.root, head, base, diff: changed.parts.map(part => part.diff).join(''), binaryFiles: [...binary], remarks };

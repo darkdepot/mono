@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { createHostVerificationTemp } from "./host-verification-sandbox.mjs";
+import { outsideUserTemp } from "./decision-storage.mjs";
 import { claudeCli } from "./transports/claude-cli.mjs";
 import { dispatchWorker, workerTempName } from "./wall-claude-probe/pack.mjs";
 import { runSessions, sessionVerdict } from "./wall-claude-probe/sessions.mjs";
@@ -172,6 +173,7 @@ function probeDirectory() {
   if (process.platform !== "darwin" && process.platform !== "linux") return directory;
   // The judge's disposable dispatch has the longest worker temp path.
   try {
+    outsideUserTemp(directory, "probe directory");
     claudeCli.temporaryDirectory([path.join(directory, judgeDirectoryName, workerTempName)]);
   } catch {
     fs.rmdirSync(directory);
