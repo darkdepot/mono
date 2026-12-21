@@ -1597,3 +1597,171 @@ test("MONO-659: beginCollection reclaims its own orphaned live-gate record inste
   finalRecovery.end(false);
   assert.equal(fs.existsSync(runFileA), false, "collection-running.json removed once the gate group is confirmed dead");
 });
+
+test("MONO-716 stopHostGroup never signals reused, foreign-leaderless, or unconfirmed groups and reapHostTempProcesses cleans leaked detached children", async t => {
+  const { stopHostGroup, reapHostTempProcesses } = await import("./review-rounds.mjs");
+  const T0 = Date.UTC(2026, 11, 12, 10, 0, 0);
+  const START = "Sat Dec 12 10:00:00 2026";
+  const GROUP = 4958;
+  const runCase = async (rows, procStart, options = {}) => {
+    const signals = [];
+    let current = rows;
+    const error = await stopHostGroup(GROUP, procStart, {
+      waitMs: 1,
+      readProcessTable: () => typeof current === "function" ? current(signals) : current,
+      signal: (target, sig) => { signals.push([target, sig]); },
+      ...options,
+    });
+    return { error, signals };
+  };
+
+  // 1. Empty group -> null, 0 signals.
+  assert.deepEqual(await runCase([], START, { procStartEpoch: T0 }), { error: null, signals: [] });
+
+  // 2. Live leader with another start identity -> null, 0 signals.
+  assert.deepEqual(await runCase(
+    [{ pid: GROUP, group: GROUP, state: "S", procStart: "Sat Dec 12 11:00:00 2026", procStartEpoch: T0 + 3_600_000 }],
+    START, { procStartEpoch: T0 }), { error: null, signals: [] });
+
+  // 3. Live leader present after our leader already exited (reused PID) -> null, 0 signals.
+  assert.deepEqual(await runCase(
+    [{ pid: GROUP, group: GROUP, state: "S", procStart: START, procStartEpoch: T0 }],
+    START, { procStartEpoch: T0, leaderExited: true }), { error: null, signals: [] });
+
+  // 4. Leaderless foreign survivor started BEFORE our host run (e.g. 5 days earlier) -> null, 0 signals.
+  assert.deepEqual(await runCase(
+    [{ pid: 6387, group: GROUP, state: "S", procStart: "Mon Dec  7 09:00:00 2026", procStartEpoch: T0 - 5 * 86_400_000 }],
+    START, { procStartEpoch: T0 }), { error: null, signals: [] });
+
+  // 5. Leaderless foreign survivor started AFTER a confirmed empty-group observation (stoppedEpoch) -> null, 0 signals.
+  assert.deepEqual(await runCase(
+    [{ pid: 6388, group: GROUP, state: "S", procStart: "Sat Dec 12 11:00:00 2026", procStartEpoch: T0 + 3_600_000 }],
+    START, { procStartEpoch: T0, leaderExited: true, stoppedEpoch: T0 + 5_000 }), { error: null, signals: [] });
+
+  // 6. Unconfirmed leaderless group (leaderExited=false, member not proven foreign) -> refuses, 0 signals.
+  const unconfirmed = await runCase(
+    [{ pid: 6389, group: GROUP, state: "S", procStart: "Sat Dec 12 10:05:00 2026", procStartEpoch: T0 + 300_000 }],
+    START, { procStartEpoch: T0 });
+  assert.match(unconfirmed.error ?? "", /identity not confirmed/u);
+  assert.deepEqual(unconfirmed.signals, []);
+
+  // 7. Missing identity (procStart=null, procStartEpoch=null, leaderExited=false) -> refuses, 0 signals.
+  const noId = await runCase(
+    [{ pid: GROUP, group: GROUP, state: "S", procStart: START, procStartEpoch: T0 }],
+    null);
+  assert.match(noId.error ?? "", /identity not confirmed/u);
+  assert.deepEqual(noId.signals, []);
+
+  // 8. Confirmed live leader killed on attempt 0; own descendant lingers one poll, then empties -> null, 2 signals.
+  const confirmed = await runCase(signals => {
+    if (signals.length === 0) return [{ pid: GROUP, group: GROUP, state: "S", procStart: START, procStartEpoch: T0 }];
+    if (signals.length === 1) return [{ pid: GROUP + 1, group: GROUP, state: "S", procStart: START, procStartEpoch: T0 + 1000 }];
+    return [];
+  }, START, { procStartEpoch: T0 });
+  assert.equal(confirmed.error, null);
+  assert.deepEqual(confirmed.signals, [[-GROUP, "SIGKILL"], [-GROUP, "SIGKILL"]]);
+
+  // 9. leaderExited=true with genuine surviving descendant (including grandchild spawned after leader exit) -> killed, null.
+  const ownDesc = await runCase(signals => (
+    signals.length === 0 ? [{ pid: GROUP + 2, group: GROUP, state: "S", procStart: START, procStartEpoch: T0 + 10_000 }] : []
+  ), START, { procStartEpoch: T0, leaderExited: true });
+  assert.equal(ownDesc.error, null);
+  assert.deepEqual(ownDesc.signals, [[-GROUP, "SIGKILL"]]);
+
+  // 9b. Live PID reused outside the group proves the old group ended -> null, 0 signals.
+  assert.deepEqual(await runCase([
+    { pid: GROUP, group: GROUP + 100, state: "S", procStart: "Sat Dec 12 11:00:00 2026", procStartEpoch: T0 + 3_600_000 },
+    { pid: 6390, group: GROUP, state: "S", procStart: "Sat Dec 12 10:05:00 2026", procStartEpoch: T0 + 300_000 },
+  ], START, { procStartEpoch: T0 }), { error: null, signals: [] });
+
+  // 9c. Leaderless member without a start epoch stays unconfirmed even when leaderExited=true -> refuses, 0 signals.
+  const unknownEpoch = await runCase(
+    [{ pid: 6391, group: GROUP, state: "S", procStart: "unknown", procStartEpoch: null }],
+    START, { procStartEpoch: T0, leaderExited: true });
+  assert.match(unknownEpoch.error ?? "", /identity not confirmed/u);
+  assert.deepEqual(unknownEpoch.signals, []);
+
+  // 10. reapHostTempProcesses unit guards: matches ONLY via checkTempRoot (kernel env), never argv (`tail -f`),
+  //     and guards ancestors/own group, uid, start time, and group vs single-pid target.
+  {
+    const signals = [];
+    const envMatched = new Set([100, 200, 300, 301, 401, 402]);
+    let aliveRows = [
+      { pid: 100, ppid: 1, group: 100, state: "S", uid: 501, procStartEpoch: T0, command: "node /tmp/v716unit/ancestor" },
+      { pid: 200, ppid: 100, group: 100, state: "S", uid: 501, procStartEpoch: T0, command: "node /tmp/v716unit/self" },
+      { pid: 300, ppid: 1, group: 300, state: "S", uid: 502, procStartEpoch: T0, command: "node /tmp/v716unit/other-user" },
+      { pid: 301, ppid: 1, group: 301, state: "S", uid: 501, procStartEpoch: T0 - 60_000, command: "node /tmp/v716unit/too-old" },
+      { pid: 302, ppid: 1, group: 302, state: "S", uid: 501, procStartEpoch: T0, command: "tail -f /tmp/v716unit/verify.log" },
+      { pid: 401, ppid: 1, group: 401, state: "S", uid: 501, procStartEpoch: T0, command: "node /tmp/v716unit/mono-command-fixture/bin/codex debug" },
+      { pid: 402, ppid: 1, group: 100, state: "S", uid: 501, procStartEpoch: T0, command: "node /tmp/v716unit/shared-ancestor-pgid" },
+    ];
+    const reaped = await reapHostTempProcesses("/tmp/v716unit", {
+      startedAt: T0,
+      ownPid: 200,
+      ownUid: 501,
+      waitMs: 1,
+      maxWaitMs: 20,
+      readProcessTable: () => aliveRows,
+      checkTempRoot: row => (envMatched.has(row.pid) ? "matched" : "absent"),
+      signal: (target, sig) => {
+        signals.push([target, sig]);
+        const pid = Math.abs(target);
+        aliveRows = aliveRows.filter(row => row.pid !== pid);
+      },
+    });
+    assert.deepEqual(reaped.map(row => row.pid), [401, 402]);
+    assert.deepEqual(signals, [[-401, "SIGKILL"], [402, "SIGKILL"]]);
+  }
+
+  // 11. reapHostTempProcesses kills real detached fixture children whose kernel TMPDIR belongs to the private
+  //     host-verify temp dir, while leaving independent processes inspecting files inside it (`tail -f` style)
+  //     and sibling-prefix / unrelated processes completely untouched.
+  const { processTableAvailable } = await import("./test-fixtures/fixture-processes.mjs");
+  if (processTableAvailable()) {
+    const tempRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "v716tst")));
+    const siblingRoot = `${tempRoot}2`;
+    const otherRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "v716oth")));
+    fs.mkdirSync(siblingRoot, { recursive: true });
+    t.after(() => {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+      fs.rmSync(siblingRoot, { recursive: true, force: true });
+      fs.rmSync(otherRoot, { recursive: true, force: true });
+    });
+    const fakeCodex = path.join(tempRoot, "mono-command-fixture-abc", "bin", "codex");
+    const logFile = path.join(tempRoot, "verify.log");
+    fs.mkdirSync(path.dirname(fakeCodex), { recursive: true });
+    fs.writeFileSync(fakeCodex, "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n", { mode: 0o700 });
+    fs.writeFileSync(logFile, "line 1\n");
+    const bystanderScript = path.join(otherRoot, "bystander.mjs");
+    fs.writeFileSync(bystanderScript, "setInterval(() => {}, 1000);\n");
+    const startedAt = Date.now();
+    const leaked = spawn(process.execPath, [fakeCodex, "debug", "models", "--bundled"], {
+      detached: true, stdio: "ignore", env: { ...process.env, TMPDIR: path.join(tempRoot, "sub"), TMP: tempRoot, TEMP: tempRoot },
+    });
+    const leakedExited = new Promise(resolve => leaked.once("exit", (code, sig) => resolve({ code, sig })));
+    // Independent user process inspecting a file inside tempRoot (argv names tempRoot, but env TMPDIR does not).
+    const inspector = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", logFile, `TMPDIR=${tempRoot}`], {
+      detached: true, stdio: "ignore", env: { ...process.env, TMPDIR: otherRoot, TMP: otherRoot, TEMP: otherRoot },
+    });
+    const sibling = spawn(process.execPath, [bystanderScript], {
+      detached: true, stdio: "ignore", env: { ...process.env, TMPDIR: siblingRoot, TMP: siblingRoot, TEMP: siblingRoot },
+    });
+    t.after(() => {
+      for (const child of [leaked, inspector, sibling]) { try { process.kill(-child.pid, "SIGKILL"); } catch {} }
+    });
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const reaped = await reapHostTempProcesses(tempRoot, { startedAt });
+    assert.ok(reaped.some(row => row.pid === leaked.pid), "leaked host-verify detached child must be reaped");
+    assert.ok(!reaped.some(row => row.pid === inspector.pid), "independent process inspecting tempRoot must never match");
+    assert.ok(!reaped.some(row => row.pid === sibling.pid), "sibling-prefix TMPDIR process must never match");
+    const exitInfo = await Promise.race([
+      leakedExited,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("leaked process did not exit after SIGKILL")), 2000)),
+    ]);
+    assert.equal(exitInfo.sig, "SIGKILL");
+    assert.throws(() => process.kill(leaked.pid, 0), { code: "ESRCH" });
+    assert.doesNotThrow(() => process.kill(inspector.pid, 0), "independent inspector (`tail -f` style) must stay alive");
+    assert.doesNotThrow(() => process.kill(sibling.pid, 0), "sibling-prefix bystander must stay alive");
+    for (const child of [inspector, sibling]) { try { process.kill(-child.pid, "SIGKILL"); } catch {} }
+  }
+});

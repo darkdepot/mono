@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
 import { after, test } from "./test-fixtures/shard.mjs";
+import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import { atomicJson, digest, processStart, withLock } from "./runtime.mjs";
 import * as state from "./orchestrator/command-state.mjs";
 import { checkSpawnAvailability, resumeWorker } from "./orchestrator/launch.mjs";
@@ -684,7 +685,7 @@ test("landing U7 resuming a landed release cannot bypass another active release"
   assert.equal(state.attemptState(f.root, f.entry).state, "landed");
   f.workers["MONO-902"] = { ...f.entry, issue: "MONO-902", pid: process.pid, procStart: "fixture start" }; f.registry();
   const prompt = path.join(f.scratch, "resume.md"); fs.writeFileSync(prompt, "fixture resume");
-  const bin = path.join(f.scratch, "bin/codex"); fs.writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(()=>{},1000);\n'); fs.chmodSync(bin, 0o755);
+  const bin = path.join(f.scratch, "bin/codex"); fs.writeFileSync(bin, `#!/usr/bin/env node\n${ownerWatchdog()}\nif (process.argv[2] === 'debug') process.exit(1);\nsetInterval(()=>{},1000);\n`); fs.chmodSync(bin, 0o755);
   let launched; t.after(() => { if (launched?.pid) process.kill(launched.pid, "SIGTERM"); });
   await assert.rejects(async () => { launched = await resumeWorker({ root: f.root, issue: f.issue, resumeFile: prompt }); }, /release.*MONO-902/);
   delete f.workers["MONO-902"]; f.registry();

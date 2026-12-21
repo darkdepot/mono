@@ -168,6 +168,13 @@ export function processTable() {
   // records. Isolate the probe so group observers never see their own child.
   // Read commands separately so date parsing cannot consume argv.
   const output = execFileSync("ps", ["-axo", "pid=,ppid=,pgid=,stat=,uid=,lstart="], { detached: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const utcOutput = execFileSync("ps", ["-axo", "pid=,lstart="],
+    { encoding: "utf8", env: utcProcessEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
+  const epochs = new Map(utcOutput.split("\n").filter(line => line.trim()).map(line => {
+    const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+    if (!match) throw new Error("process start identities unavailable");
+    return [Number(match[1]), startEpoch(match[2])];
+  }));
   let commands;
   if (process.platform === "darwin") {
     const pids = output.trim().split("\n").filter(Boolean).map(line => Number(line.trim().split(/\s+/)[0]));
@@ -181,13 +188,6 @@ export function processTable() {
       return [Number(match[1]), match[2] ?? ""];
     }));
   }
-  const utcOutput = execFileSync("ps", ["-axo", "pid=,lstart="],
-    { encoding: "utf8", env: utcProcessEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
-  const epochs = new Map(utcOutput.split("\n").filter(line => line.trim()).map(line => {
-    const match = /^\s*(\d+)\s+(.+)$/.exec(line);
-    if (!match) throw new Error("process start identities unavailable");
-    return [Number(match[1]), startEpoch(match[2])];
-  }));
   return output.trim().split("\n").filter(Boolean).map(line => {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(-?\d+)\s+(.+)$/.exec(line);
     if (!match) throw new Error("process tree unavailable");
@@ -198,7 +198,7 @@ export function processTable() {
 // Darwin ps can consume environment entries when initial arguments are empty.
 // Decode the kernel buffer once, retaining argv/environment boundaries.
 const darwinProcessProbe = String.raw`
-import ctypes, json, sys
+import ctypes, json, posixpath, sys
 def decode(raw):
     if len(raw) < 4:
         return None
@@ -264,6 +264,22 @@ try:
                             matched = True
                             break
                         start = end
+            print("matched" if matched else "absent")
+        elif "envRoots" in request:
+            roots = [posixpath.normpath(path.encode("utf8")).rstrip(b"/") for path in request["envRoots"]]
+            keys = (b"TMPDIR=", b"TMP=", b"TEMP=", b"CLAUDE_CODE_TMPDIR=")
+            matched = False
+            for entry in parts[2]:
+                for key in keys:
+                    if entry.startswith(key):
+                        raw = entry[len(key):]
+                        if raw.startswith(b"/"):
+                            value = posixpath.normpath(raw).rstrip(b"/")
+                            if any(value == root or value.startswith(root + b"/") for root in roots):
+                                matched = True
+                                break
+                if matched:
+                    break
             print("matched" if matched else "absent")
         else:
             marker = b"MONO_ATTEMPT=" + request["marker"].encode()
@@ -332,6 +348,38 @@ export function readProcessAttemptReference(row, references) {
     } else if (process.platform === "darwin") {
       verdict = execFileSync("python3", ["-I", "-S", "-c", darwinProcessProbe], {
         input: JSON.stringify({ pid: row.pid, references }), encoding: "utf8", stdio: ["pipe", "pipe", "pipe"]
+      }).trim();
+    } else return "unavailable";
+    return ["matched", "absent", "unavailable"].includes(verdict) && sameStart() ? verdict : "unavailable";
+  } catch { return "unavailable"; }
+}
+// Keep environment bytes private. Callers receive only a verdict proving that the process's kernel
+// temp-directory environment (TMPDIR/TMP/TEMP/CLAUDE_CODE_TMPDIR) points inside one of `references`.
+// Never inspects argv so unrelated commands inspecting files under a temp dir (e.g. `tail -f`) never match.
+export function readProcessTempRootMarker(row, references) {
+  if (!Number.isSafeInteger(row?.pid) || row.pid <= 0 || !row.procStart) return "unavailable";
+  references = [...new Set(references.filter(value => typeof value === "string" && path.isAbsolute(value))
+    .map(value => path.posix.normalize(value).replace(/\/+$/u, "")).filter(Boolean))];
+  if (!references.length) return "absent";
+  const sameStart = () => processStart(row.pid)?.replace(/\s+/g, " ") === row.procStart.replace(/\s+/g, " ");
+  try {
+    if (!sameStart()) return "unavailable";
+    let verdict;
+    if (process.platform === "linux") {
+      const keys = ["TMPDIR=", "TMP=", "TEMP=", "CLAUDE_CODE_TMPDIR="];
+      const variables = fs.readFileSync(`/proc/${row.pid}/environ`, "utf8").split("\0");
+      const matched = variables.some(entry => {
+        const key = keys.find(prefix => entry.startsWith(prefix));
+        if (!key) return false;
+        const raw = entry.slice(key.length);
+        if (!raw.startsWith("/")) return false;
+        const value = path.posix.normalize(raw).replace(/\/+$/u, "");
+        return references.some(root => value === root || value.startsWith(`${root}/`));
+      });
+      verdict = matched ? "matched" : "absent";
+    } else if (process.platform === "darwin") {
+      verdict = execFileSync("python3", ["-I", "-S", "-c", darwinProcessProbe], {
+        input: JSON.stringify({ pid: row.pid, envRoots: references }), encoding: "utf8", stdio: ["pipe", "pipe", "pipe"]
       }).trim();
     } else return "unavailable";
     return ["matched", "absent", "unavailable"].includes(verdict) && sameStart() ? verdict : "unavailable";

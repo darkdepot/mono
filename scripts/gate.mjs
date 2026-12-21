@@ -4,7 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFile, execFileSync, spawnSync, spawn } from "node:child_process";
-import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, verificationEnvironment, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
+import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, processStartEpoch, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, verificationEnvironment, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
 import { selectWorkerAttempt } from "./worker-transport.mjs";
 import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries, deliveryTiming } from "./orchestrator/command-state.mjs";
 
@@ -15,7 +15,7 @@ import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { hostRunPool, withHostSlot } from './host-slots.mjs';
 import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
-import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, readCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, readCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
@@ -628,19 +628,20 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       removeHostCheckout(evidenceRoot, collectionId);
       return { command, args, host: true, head, exitCode: 1, error, durationMs: Date.now() - startedAt, log, tail: error };
     }
-    let group = null, registered = null;
+    let group = null, procStart = null, procStartEpoch = null, exited = false, registered = null;
     const { exitCode, error } = await new Promise(resolve => {
       const launch = [sandbox.command, ...sandbox.args, command, ...(macOnly ? MAC_TESTS : args)];
       const child = spawn(process.execPath, ["--input-type=commonjs", "-e", wrapper, JSON.stringify(launch)],
         { cwd: checkout, detached: true, stdio: ["pipe", fd, fd], env });
       child.stdin.on("error", () => {});
       child.once("error", cause => resolve({ exitCode: null, error: cause.message }));
-      child.once("exit", (code, signal) => resolve({ exitCode: code ?? (signal ? 128 : null), error: signal ? `signal ${signal}` : null }));
+      child.once("exit", (code, signal) => { exited = true; resolve({ exitCode: code ?? (signal ? 128 : null), error: signal ? `signal ${signal}` : null }); });
       try {
-        group = child.pid; slot.setStop(() => { try { process.kill(-group, "SIGKILL"); } catch {} });
-        const procStart = processStart(group);
+        group = child.pid; slot.setStop(() => { if (!exited && group) try { process.kill(-group, "SIGKILL"); } catch {} });
+        procStart = processStart(group);
+        procStartEpoch = processStartEpoch(group);
         if (!procStart) throw new Error("verification group incarnation unavailable");
-        const state = { ...opened, group, procStart };
+        const state = { ...opened, group, procStart, ...(Number.isFinite(procStartEpoch) ? { procStartEpoch } : {}) };
         atomicJson(marker, state);
         onMarker?.(state);
         const release = () => { registered = true; child.stdin.end("go\n"); };
@@ -652,7 +653,7 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
     });
     fs.closeSync(fd);
     // Descendants left by the command could still write evidence: the whole group ends before the evidence check.
-    const descendants = group ? await stopHostGroup(group) : null;
+    const descendants = group ? await stopHostGroup(group, procStart, { procStartEpoch, leaderExited: exited }) : null;
     slot.setStop(null);
     let text, logError;
     try { text = fs.readFileSync(log, "utf8"); }
@@ -667,7 +668,10 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       durationMs: Date.now() - startedAt, log, tail: (failureLines(text) || text).slice(-4000) };
   } finally {
     try { fs.closeSync(fd); } catch {}
-    if (tempRoot) fs.rmSync(tempRoot, { recursive: true, force: true });
+    if (tempRoot) {
+      await reapHostTempProcesses(tempRoot, { startedAt }).catch(() => {});
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
   }
 }
 export const VERIFICATION_SOURCES = ["host", "ci", "worker"];

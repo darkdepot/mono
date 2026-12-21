@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processStart, processTable, resolvedLocation, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
+import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processStart, processTable, readProcessTempRootMarker, resolvedLocation, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
 import { deliveryConfig, greptileModeAtBase, readBaseConfig } from "./settings.mjs";
 import { awakeWindow, powerEvents } from "./qa-sleep.mjs";
 import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
@@ -841,13 +841,11 @@ export function settleRetiredHostRunsSync(root) {
     let state; try { state = readJson(marker); } catch { continue; }
     if (!retiredHostRun(root, registry, state.pinsFile)) continue;
     if (state.group !== null) {
-      // Like stopHostGroup: a live leader with another start identity means the run's group ended and its id was reused.
-      let live = true;
+      let disposition = "unconfirmed";
       try {
-        const members = processTable().filter(row => row.group === state.group && !row.state.startsWith("Z")), leader = members.find(row => row.pid === state.group);
-        live = members.length > 0 && !(state.procStart && leader && leader.procStart !== state.procStart);
+        disposition = hostGroupState(processTable(), state.group, { procStart: state.procStart ?? null, procStartEpoch: state.procStartEpoch ?? null });
       } catch { continue; }
-      if (live) continue;
+      if (disposition !== "stopped") continue;
     }
     const evidenceRoot = path.dirname(path.dirname(marker));
     const checkout = hostRunCheckout(evidenceRoot, state.collectionId);
@@ -869,20 +867,144 @@ export function hostRunsInProgress(root) {
   }
   return markers;
 }
-// Kills the run's group until telemetry shows no live member; returns an error text otherwise. A group id can
-// be reused only after the group is gone: a live leader with another start identity means ours already ended,
-// and members whose original leader exited still carry our id and are ours.
-export async function stopHostGroup(group, procStart = null) {
+const sameStart = (a, b) => typeof a === "string" && typeof b === "string" && a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
+const sameLeader = (leader, procStart, procStartEpoch) => Number.isFinite(procStartEpoch) && Number.isFinite(leader.procStartEpoch)
+  ? leader.procStartEpoch === procStartEpoch : sameStart(leader.procStart, procStart);
+
+// Classifies a recorded process group against live process rows without sending a signal:
+// - "stopped": no live member, a live process reusing `group` as its PID (another start identity or after our
+//   leader exited), or every leaderless member is proven foreign by start epoch (predates our leader or
+//   postdates a confirmed empty-group observation `stoppedEpoch`).
+// - "live": our confirmed leader is alive in `group`, or at least one leaderless member has a finite in-window
+//   start epoch after a witnessed exit or earlier leader confirmation in this stop loop (including grandchildren
+//   spawned by surviving descendants after the leader exited).
+// - "unconfirmed": live members remain without a verified leader identity or confirmed in-window start epoch.
+export function hostGroupState(rows, group, { procStart = null, procStartEpoch = null, leaderExited = false, leaderConfirmed = false, stoppedEpoch = null } = {}) {
+  if (!Number.isSafeInteger(group) || group <= 1) return "unconfirmed";
+  const live = rows.filter(row => !row.state.startsWith("Z"));
+  const members = live.filter(row => row.group === group);
+  if (!members.length) return "stopped";
+  const leader = live.find(row => row.pid === group);
+  if (leader) {
+    if (leaderExited) return "stopped";
+    if (!procStart && !Number.isFinite(procStartEpoch)) return "unconfirmed";
+    if (!sameLeader(leader, procStart, procStartEpoch)) return "stopped";
+    return leader.group === group ? "live" : "unconfirmed";
+  }
+  if (!procStart && !Number.isFinite(procStartEpoch) && !leaderExited && !leaderConfirmed) return "unconfirmed";
+  const startSecond = Number.isFinite(procStartEpoch) ? Math.floor(procStartEpoch / 1000) * 1000 : null;
+  const stoppedSecond = Number.isFinite(stoppedEpoch) ? Math.floor(stoppedEpoch / 1000) * 1000 : null;
+  const confirmed = [];
+  let hasUnknownEpoch = false;
+  for (const row of members) {
+    if (!Number.isFinite(row.procStartEpoch)) { hasUnknownEpoch = true; continue; }
+    if ((startSecond !== null && row.procStartEpoch < startSecond) || (stoppedSecond !== null && row.procStartEpoch > stoppedSecond)) continue;
+    confirmed.push(row);
+  }
+  if (!confirmed.length && !hasUnknownEpoch) return "stopped";
+  return confirmed.length && (leaderExited || leaderConfirmed) ? "live" : "unconfirmed";
+}
+
+// Kills a verified group until telemetry shows no live member of ours; never signals a reused, proven-foreign,
+// or unconfirmed group. Returns null on stop/reuse, or an error string otherwise.
+export async function stopHostGroup(group, procStart = null, {
+  procStartEpoch = null,
+  leaderExited = false,
+  leaderConfirmed: initialConfirmed = false,
+  stoppedEpoch = null,
+  readProcessTable = processTable,
+  signal = (target, sig) => process.kill(target, sig),
+  waitMs = 100,
+} = {}) {
+  let leaderConfirmed = initialConfirmed;
+  let unconfirmedRetries = 0;
   for (let attempt = 0; attempt < 40; attempt++) {
-    let members;
-    try { members = processTable().filter(row => row.group === group && !row.state.startsWith("Z")); }
+    let rows;
+    try { rows = readProcessTable(); }
     catch (error) { return `verification descendants unverified: ${error.message}`; }
-    const leader = members.find(row => row.pid === group);
-    if (!members.length || (procStart && leader && leader.procStart !== procStart)) return null;
-    try { process.kill(-group, "SIGKILL"); } catch (error) { if (!["ESRCH", "EPERM"].includes(error.code)) return `verification group not stopped: ${error.message}`; }
-    await new Promise(resolve => setTimeout(resolve, 100));
+    const disposition = hostGroupState(rows, group, { procStart, procStartEpoch, leaderExited, leaderConfirmed, stoppedEpoch });
+    if (disposition === "stopped") return null;
+    if (disposition !== "live") {
+      // A member that died between the two `ps` calls in processTable() temporarily lacks procStartEpoch; re-poll without signalling.
+      const transientUnknown = (leaderExited || leaderConfirmed) && unconfirmedRetries < 5 &&
+        rows.some(row => row.group === group && !row.state.startsWith("Z") && !Number.isFinite(row.procStartEpoch));
+      if (transientUnknown) {
+        unconfirmedRetries++;
+        await new Promise(resolve => setTimeout(resolve, waitMs));
+        continue;
+      }
+      return "verification group identity not confirmed";
+    }
+    unconfirmedRetries = 0;
+    if (!leaderExited && rows.some(row => row.group === group && row.pid === group && !row.state.startsWith("Z"))) leaderConfirmed = true;
+    try { signal(-group, "SIGKILL"); } catch (error) { if (!["ESRCH", "EPERM"].includes(error?.code)) return `verification group not stopped: ${error.message}`; }
+    await new Promise(resolve => setTimeout(resolve, waitMs));
   }
   return "verification descendants still live after SIGKILL";
+}
+
+// Cleans up detached child processes spawned inside a private host-verification temp directory
+// (e.g. hanging test stubs that created their own process group). Matches ONLY by the process's kernel
+// temp-directory environment (TMPDIR/TMP/TEMP/CLAUDE_CODE_TMPDIR inside tempRoot), never by argv, so an
+// independent user process inspecting files under tempRoot (e.g. `tail -f`) is never signalled. Never touches
+// ownPid, its ancestors, their process groups, other users' processes, or processes started before the run.
+export async function reapHostTempProcesses(tempRoot, {
+  startedAt = null,
+  readProcessTable = processTable,
+  checkTempRoot = readProcessTempRootMarker,
+  signal = (target, sig) => process.kill(target, sig),
+  ownPid = process.pid,
+  ownUid = process.getuid?.() ?? null,
+  waitMs = 50,
+  maxWaitMs = 1000,
+} = {}) {
+  if (typeof tempRoot !== "string" || !path.isAbsolute(tempRoot) || path.basename(tempRoot).length < 7) return [];
+  const baseNames = new Set([path.resolve(tempRoot)]);
+  try { baseNames.add(fs.realpathSync(tempRoot)); } catch {}
+  for (const name of [...baseNames]) {
+    if (name.startsWith("/private/")) baseNames.add(name.slice("/private".length));
+    else if (name.startsWith("/var/") || name.startsWith("/tmp/")) baseNames.add("/private" + name);
+  }
+  const references = [...baseNames].map(name => name.replace(/\/+$/u, "")).filter(Boolean);
+  let effectiveStart = Number.isFinite(startedAt) ? startedAt : null;
+  if (effectiveStart === null && readProcessTable === processTable) {
+    try {
+      const stat = fs.statSync(tempRoot);
+      const created = Math.min(stat.birthtimeMs || Infinity, stat.ctimeMs || Infinity, stat.mtimeMs || Infinity);
+      if (Number.isFinite(created)) effectiveStart = created;
+    } catch {}
+  }
+  const startSecond = effectiveStart !== null ? Math.floor(effectiveStart / 1000) * 1000 - 1000 : null;
+  const find = () => {
+    let rows;
+    try { rows = readProcessTable(); } catch { return null; }
+    const byPid = new Map(rows.map(row => [row.pid, row]));
+    const ancestors = new Set([ownPid]);
+    for (let cursor = byPid.get(ownPid); cursor && cursor.ppid > 1 && !ancestors.has(cursor.ppid); cursor = byPid.get(cursor.ppid)) {
+      ancestors.add(cursor.ppid);
+    }
+    const ancestorGroups = new Set([...ancestors].map(pid => byPid.get(pid)?.group).filter(Boolean));
+    const matches = rows.filter(row => {
+      if (row.state.startsWith("Z") || !Number.isSafeInteger(row.pid) || row.pid <= 1 || ancestors.has(row.pid)) return false;
+      if (ownUid !== null && Number.isInteger(row.uid) && row.uid !== ownUid) return false;
+      if (startSecond !== null && Number.isFinite(row.procStartEpoch) && row.procStartEpoch < startSecond) return false;
+      return checkTempRoot(row, references) === "matched";
+    });
+    return { matches, ancestorGroups };
+  };
+  const found = find();
+  if (!found || !found.matches.length) return [];
+  for (const row of found.matches) {
+    const target = row.group === row.pid && !found.ancestorGroups.has(row.group) ? -row.pid : row.pid;
+    try { signal(target, "SIGKILL"); } catch (error) { if (!["ESRCH", "EPERM"].includes(error?.code)) throw error; }
+  }
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    const remaining = find();
+    if (!remaining || !remaining.matches.length) break;
+    await new Promise(resolve => setTimeout(resolve, waitMs));
+  }
+  return found.matches;
 }
 // Collector recovery after a gate that died during its host run: stop the group (or refuse while it may live),
 // remove the head checkout, settle the evidence against the stored snapshot, quarantine anything left for this
@@ -896,7 +1018,9 @@ export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { aft
   // A marker without a group was written before the run was released: nothing ran.
   if (state.group !== null) {
     // The gate registers a group only with its start identity; without one no group is ever signalled.
-    const failure = Number.isInteger(state.group) && state.group > 0 && state.procStart ? await stopHostGroup(state.group, state.procStart) : "verification group without a start identity";
+    const failure = Number.isInteger(state.group) && state.group > 0 && state.procStart
+      ? await stopHostGroup(state.group, state.procStart, { procStartEpoch: state.procStartEpoch ?? null })
+      : "verification group without a start identity";
     if (failure) throw new Error(`host verification group of ${collectionId} not confirmed stopped: ${failure}`);
   }
   afterStop?.();

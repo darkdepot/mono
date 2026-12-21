@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn, spawnSync, execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { test } from "./test-fixtures/shard.mjs";
+import { guardScratch, ownerWatchdog, reapScratch } from "./test-fixtures/fixture-processes.mjs";
 import { screenDesignFixture } from "./test-fixtures/qa-screen.mjs";
 import { extractSnapshot, references, section } from "./orchestrator/snapshot.mjs";
 import { renderDispatch } from "./orchestrator/dispatch.mjs";
@@ -681,8 +682,11 @@ done
 echo fixture-start
 `;
 
+const codexFixtureStub = threadId => `#!/usr/bin/env node\n${ownerWatchdog()}\nif (process.argv[2] === "debug") process.exit(1);\nconsole.log(JSON.stringify({type:"thread.started",thread_id:${JSON.stringify(threadId)}}));setInterval(()=>{},1000);\n`;
+
 test("installed command workflow on scratch: refusals, dispatch, ack, sessions, round admission and task change", async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-command-fixture-"));
+  guardScratch(scratch);
   const skills = path.join(scratch, "skills"), root = path.join(scratch, "orchestrator"), repo = path.join(scratch, "repo"), bin = path.join(scratch, "bin"), temp = path.join(scratch, "worker-temp");
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
   const processes = fixtureProcesses();
@@ -699,7 +703,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     copyPluginFixture(skills);
     const runtime = path.join(skills, "scripts");
     for (const script of ["dispatch", "accept", "collector"]) pass(run(process.execPath, [path.join(runtime, `orchestrator/${script}.mjs`), "--help"]));
-    write(path.join(bin, "codex"), '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"fixture-thread"}));setInterval(()=>{},1000);\n'); fs.chmodSync(path.join(bin, "codex"), 0o700);
+    write(path.join(bin, "codex"), codexFixtureStub("fixture-thread")); fs.chmodSync(path.join(bin, "codex"), 0o700);
     // The collector started with the attempt reads its own process group from the table.
     write(path.join(bin, "ps"), callerPs); fs.chmodSync(path.join(bin, "ps"), 0o700);
     atomicJson(path.join(root, "control.json"), { state: "active", halt: false }); atomicJson(path.join(root, "workers.json"), {}); writeWatcherFixture(root, env);
@@ -1198,7 +1202,10 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
         stopFixtureCollection(root, "MONO-999", 1),
         stopFixtureCollection(path.join(scratch, "lane-orchestrator"), "MONO-998", 1),
       ]);
-    } finally { await processes.cleanup(); }
+    } finally {
+      try { await processes.cleanup(); }
+      finally { await reapScratch(scratch, { graceMs: 0 }); }
+    }
     fs.rmSync(scratch, { recursive: true, force: true });
   }
 });
@@ -1853,6 +1860,7 @@ test("preapply AE12 named contracts on installed scratch", { concurrency: 2 }, a
 
 async function runPreapplyAE12(t, { refusalsOnly }) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-preapply-ae12-"));
+  guardScratch(scratch);
   const skills = path.join(scratch, "skills"), repo = path.join(scratch, "repo"), root = path.join(scratch, "orchestrator"), bin = path.join(scratch, "bin");
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`,
     GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
@@ -1883,7 +1891,7 @@ async function runPreapplyAE12(t, { refusalsOnly }) {
     for (const dir of [repo, bin, path.join(root, "reports")]) fs.mkdirSync(dir, { recursive: true });
     copyPluginFixture(skills);
     const runtime = path.join(skills, "scripts");
-    write(path.join(bin, "codex"), '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"ae12"}));setInterval(()=>{},1000);\n'); fs.chmodSync(path.join(bin, "codex"), 0o700);
+    write(path.join(bin, "codex"), codexFixtureStub("ae12")); fs.chmodSync(path.join(bin, "codex"), 0o700);
     atomicJson(path.join(root, "control.json"), { state: "active", halt: false }); atomicJson(path.join(root, "workers.json"), {}); writeWatcherFixture(root, env);
     git(repo, "init", "-b", "main"); const origin = path.join(scratch, "origin.git"); git(scratch, "init", "--bare", origin); git(repo, "remote", "add", "origin", origin);
     const config = path.join(repo, ".agents/mono-workflow.config.json"), policy = readJson(path.join(checkout, ".agents/mono-workflow.config.json"));
@@ -2146,13 +2154,14 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
     });
   } finally {
     processes.track(pid); processes.registry(path.join(root, "workers.json"));
-    try { await processes.cleanup(); } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+    try { await processes.cleanup(); } finally { await reapScratch(scratch, { graceMs: 0 }); fs.rmSync(scratch, { recursive: true, force: true }); }
   }
 }
 
 // MONO-543 (U1, U2): a new attempt on an existing task branch merges the pinned base itself, or refuses and changes nothing.
 test("MONO-543 AE1 AE2: launch merge of fresh main on real git with a bare remote", async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-launch-merge-"));
+  guardScratch(scratch);
   const skills = path.join(scratch, "skills"), repo = path.join(scratch, "repo"), root = path.join(scratch, "orchestrator"), bin = path.join(scratch, "bin");
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`,
     GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
@@ -2169,7 +2178,7 @@ test("MONO-543 AE1 AE2: launch merge of fresh main on real git with a bare remot
     for (const dir of [repo, bin, path.join(root, "reports")]) fs.mkdirSync(dir, { recursive: true });
     copyPluginFixture(skills);
     const runtime = path.join(skills, "scripts");
-    write(path.join(bin, "codex"), '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"ae543"}));setInterval(()=>{},1000);\n'); fs.chmodSync(path.join(bin, "codex"), 0o700);
+    write(path.join(bin, "codex"), codexFixtureStub("ae543")); fs.chmodSync(path.join(bin, "codex"), 0o700);
     atomicJson(path.join(root, "control.json"), { state: "active", halt: false }); atomicJson(path.join(root, "workers.json"), {}); writeWatcherFixture(root, env);
     git(repo, "init", "-b", "main"); const origin = path.join(scratch, "origin.git"); git(scratch, "init", "--bare", origin); git(repo, "remote", "add", "origin", origin);
     const config = path.join(repo, ".agents/mono-workflow.config.json"), policy = readJson(path.join(checkout, ".agents/mono-workflow.config.json"));
@@ -2368,7 +2377,7 @@ if(isMain(import.meta.url)){ fs.writeFileSync(${JSON.stringify(log)},"local log\
     });
   } finally {
     processes.registry(path.join(root, "workers.json"));
-    try { await processes.cleanup(); } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+    try { await processes.cleanup(); } finally { await reapScratch(scratch, { graceMs: 0 }); fs.rmSync(scratch, { recursive: true, force: true }); }
   }
 });
 

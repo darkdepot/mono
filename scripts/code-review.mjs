@@ -13,6 +13,7 @@ import { CODEX_REVIEW_TOOL_OVERRIDES, decodeChildBytes, seedCodexModelCache, wri
 
 import { namesRemark } from './pr-publications.mjs';
 import { ROUND_LIMIT, helperTiming } from './timing.mjs';
+import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 
 export const DANGER_CASES = ['data', 'security', 'gate-bypass', 'gate-stall', 'silent-result', 'readiness', 'unknown'];
 const text = value => typeof value === 'string' && value.trim().length > 0;
@@ -563,6 +564,7 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
       // MONO-542: under a collector's check the role starts behind a release token, like the gate itself: the group
       // leader waits for "go" and only then starts the role executable, so a reviewer runs only once it is recorded.
       const processes = process.env.MONO_REVIEW_PROCESSES_FILE;
+      const spawnedEpoch = Date.now();
       const child = processes
         ? spawn(process.execPath, ['-e', RELEASED_ROLE, JSON.stringify([invocation.command, ...invocation.args])], { cwd: invocation.cwd, env: invocation.env, stdio: ['pipe', 'pipe', 'pipe'], detached: true })
         : spawn(invocation.command, invocation.args, { cwd: invocation.cwd, env: invocation.env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
@@ -570,19 +572,52 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
       let reviewer;
       // timedOut: the role timer fired; outputLimit: the role wrote more than its output bounds. Both kill the role.
       let stdoutBytes = 0, stderrBytes = 0, timedOut = false, outputLimit = false, interrupted = false, unregistered = null;
-      const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
+      let exited = false, groupEmptied = false;
+      const groupDisposition = () => {
+        let rows;
+        try { rows = readProcessTable(); } catch { return 'unconfirmed'; }
+        return hostGroupState(rows, child.pid, {
+          procStart: reviewer?.procStart ?? null,
+          procStartEpoch: Number.isFinite(reviewer?.procStartEpoch) ? reviewer.procStartEpoch : spawnedEpoch - 1000,
+          leaderExited: true,
+        });
+      };
+      const kill = () => {
+        if (!Number.isSafeInteger(child.pid) || child.pid <= 1 || groupEmptied) return;
+        // Before Node reaps the child ('exit'), the kernel cannot reuse child.pid as a PID/PGID.
+        if (!exited) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} return; }
+        const state = groupDisposition();
+        if (state === 'stopped') { groupEmptied = true; return; }
+        if (state !== 'live') return;
+        try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+      };
       const interrupt = () => { interrupted = true; kill(); };
       process.once('SIGINT', interrupt); process.once('SIGTERM', interrupt);
       let drain;
       const cleanup = () => { clearTimeout(timer); clearTimeout(drain); process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt); };
       const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
       // A helper outside the role's group may keep its pipes open after it exits: close them shortly after exit.
-      child.once('exit', () => { drain = setTimeout(() => { kill(); child.stdout.destroy(); child.stderr.destroy(); }, 5000); });
+      // Check once on exit whether the group is already empty/reused so a later drain never touches a reused PGID,
+      // while surviving descendants (and grandchildren they spawn after leader exit) are still killed on drain/close.
+      child.once('exit', () => {
+        exited = true;
+        if (Number.isSafeInteger(child.pid) && child.pid > 1 && groupDisposition() === 'stopped') groupEmptied = true;
+        drain = setTimeout(() => { kill(); child.stdout.destroy(); child.stderr.destroy(); }, 5000);
+      });
       child.stdout.on('data', data => { stdoutBytes += data.length; if (stdoutBytes > 16 * 1024 * 1024) { outputLimit = true; kill(); } else stdout.push(data); });
       child.stderr.on('data', data => { stderrBytes += data.length; if (stderrBytes > 1024 * 1024) { outputLimit = true; kill(); } else stderr.push(data); });
       child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(new Error('role process input failed')); });
       child.once('error', () => { cleanup(); reject(new Error('role process could not start')); });
-      child.once('close', async code => { cleanup(); kill();
+      child.once('close', async code => { cleanup();
+        if (Number.isSafeInteger(child.pid) && child.pid > 1 && !groupEmptied) {
+          const failure = await stopHostGroup(child.pid, reviewer?.procStart ?? null, {
+            procStartEpoch: Number.isFinite(reviewer?.procStartEpoch) ? reviewer.procStartEpoch : spawnedEpoch - 1000,
+            leaderExited: exited,
+            readProcessTable,
+            waitMs: 50,
+          });
+          if (!failure) groupEmptied = true;
+        }
         if (unregistered) { reject(new Error(`reviewer process registration failed: ${unregistered}; no response admitted`)); return; }
         // A missed observation or write leaves the original registration and role result intact.
         if (reviewer) await markReviewerStopped(processes, reviewer, readProcessTable).catch(() => {});
