@@ -1,17 +1,23 @@
 // The same PR objects feed Ship and Deploy. Deploy additionally authenticates
 // orchestrator replies against the attempt journal.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { atomicJson, canonical, digest, readJson, validateEvidenceGrants, withLockSync } from './runtime.mjs';
+import { atomicJson, canonical, digest, identity, IDENTITY_FIELDS, readJson, resolvedLocation, validateEvidenceGrants, withLockSync } from './runtime.mjs';
 import { SHIP_MARKER, ghJson, namesRemark } from './pr-publications.mjs';
 import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
 import { blocksReviewLanding, prRemarkFindings } from './code-review.mjs';
 import { hostRunsInProgress } from './review-rounds.mjs';
 
 const SHA = /^[a-f0-9]{40}$/;
+const SHA256 = /^[a-f0-9]{64}$/;
 const REPLY = /^<!-- mono:ship-reply id=([A-Za-z0-9_.:/-]{1,200}) digest=([a-f0-9]{64}) class=(safe|dangerous|fixed)(?: head=([a-f0-9]{40}))? -->\r?\n/;
 export const REPLY_LABELS = { safe: 'неопасное', dangerous: 'опасное', fixed: 'исправлено' };
 const need = (ok, message) => { if (!ok) throw new Error(message); };
+const plainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const pathPrefix = value => value.endsWith(path.sep) ? value : value + path.sep;
+const pathInside = (parent, child) => child === parent || child.startsWith(pathPrefix(parent));
+const sha256File = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 export const commentId = comment => comment?.node_id ?? comment?.id;
 const login = comment => (comment?.user ?? comment?.author)?.login;
 export const isShipReply = (comment, viewer) => !!viewer && login(comment) === viewer && comment.body?.includes(SHIP_MARKER);
@@ -21,8 +27,9 @@ const updated = comment => Date.parse(comment.updated_at ?? comment.updatedAt ??
 const greenShipFile = (root, issue, attempt) => path.join(root, 'dispatch', `${issue}-a${attempt}`, 'green-ship.json');
 const shipGrants = (root, worktree, grants) => grants ?? [worktree, path.join(root, 'reports')];
 function readGreenShip(file) {
-  if (!fs.existsSync(file)) return [];
-  need(fs.lstatSync(file).isFile(), 'green Ship history must be a regular file');
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return [];
+  need(stat.isFile(), 'green Ship history must be a regular file');
   return readJson(file);
 }
 
@@ -51,9 +58,207 @@ export function recordGreenShip({ root, worktree, grants }, report) {
   }, { tries: 1 });
 }
 
-export function requireObservedGreenShip(root, report) {
+function assertOutsideGrants(candidateRoot, paths, grants) {
+  const resolvedGrants = [...new Set(grants.map(resolvedLocation))];
+  for (const grant of resolvedGrants) {
+    need(!pathInside(grant, candidateRoot),
+      `orchestrator root ${candidateRoot} is inside or equal to worker-writable root ${grant}`);
+  }
+  validateEvidenceGrants(paths.workersFile, resolvedGrants, 'orchestrator registry (workers.json)');
+  validateEvidenceGrants(paths.dispatchDir, resolvedGrants, 'orchestrator dispatch directory');
+  validateEvidenceGrants(paths.attemptDir, resolvedGrants, 'attempt dispatch directory');
+  validateEvidenceGrants(paths.pinsFile, resolvedGrants, 'attempt pins');
+  validateEvidenceGrants(paths.greenFile, resolvedGrants, 'green Ship history');
+  return resolvedGrants;
+}
+
+function reportsCandidateRoots(previous, report) {
+  const extract = value => {
+    const candidates = new Map();
+    for (const grant of value.capsule.writable_roots) {
+      const normalized = path.resolve(grant);
+      const resolved = resolvedLocation(grant);
+      if (path.basename(normalized) !== 'reports' || path.basename(resolved) !== 'reports') continue;
+      const rawParent = path.dirname(normalized);
+      const resolvedRawParent = resolvedLocation(rawParent);
+      const resolvedParent = path.dirname(resolved);
+      if (resolvedParent === path.parse(resolvedParent).root) continue;
+      const rawParentStat = fs.lstatSync(rawParent, { throwIfNoEntry: false });
+      const info = {
+        candidateRoot: resolvedParent,
+        rawParentStat,
+        reportsSymlink: resolvedRawParent !== resolvedParent,
+      };
+      const existing = candidates.get(resolvedParent);
+      if (!existing || (!existing.rawParentStat?.isDirectory() && info.rawParentStat?.isDirectory()) ||
+          (existing.reportsSymlink && !info.reportsSymlink)) {
+        candidates.set(resolvedParent, info);
+      }
+    }
+    return candidates;
+  };
+  const fromPrevious = extract(previous);
+  const fromReport = extract(report);
+  const common = [];
+  for (const [resolvedParent, prevInfo] of fromPrevious) {
+    const nextInfo = fromReport.get(resolvedParent);
+    if (!nextInfo) continue;
+    common.push({
+      candidateRoot: resolvedParent,
+      rawParentStat: prevInfo.rawParentStat?.isDirectory() && nextInfo.rawParentStat?.isDirectory()
+        ? prevInfo.rawParentStat : null,
+      reportsSymlink: prevInfo.reportsSymlink || nextInfo.reportsSymlink,
+    });
+  }
+  return { common, previousCount: fromPrevious.size, reportCount: fromReport.size };
+}
+
+function verifyTrustedRoot(info, previous, report, output, baseGrants) {
+  const { candidateRoot, rawParentStat, reportsSymlink } = info;
+  const { issue, attempt } = previous;
+  need(rawParentStat?.isDirectory(), 'orchestrator root missing or not a real directory');
+  const rootStat = fs.lstatSync(candidateRoot, { throwIfNoEntry: false });
+  need(rootStat?.isDirectory(), 'orchestrator root missing or not a real directory');
+  need(!reportsSymlink, 'reports path must not be a symlink');
+
+  const reportsDir = path.join(candidateRoot, 'reports');
+  const reportsStat = fs.lstatSync(reportsDir, { throwIfNoEntry: false });
+  need(!reportsStat || reportsStat.isDirectory(), 'reports path must be a real directory');
+
+  const workersFile = path.join(candidateRoot, 'workers.json');
+  const dispatchDir = path.join(candidateRoot, 'dispatch');
+  const attemptDir = path.join(dispatchDir, `${issue}-a${attempt}`);
+  const pinsFile = path.join(attemptDir, 'pins.json');
+  const greenFile = greenShipFile(candidateRoot, issue, attempt);
+  const paths = { workersFile, dispatchDir, attemptDir, pinsFile, greenFile };
+
+  assertOutsideGrants(candidateRoot, paths, baseGrants);
+
+  const workersStat = fs.lstatSync(workersFile, { throwIfNoEntry: false });
+  need(workersStat?.isFile(), 'workers.json missing or not a regular file');
+  const dispatchStat = fs.lstatSync(dispatchDir, { throwIfNoEntry: false });
+  need(dispatchStat?.isDirectory(), 'dispatch directory missing or not a real directory');
+  const attemptStat = fs.lstatSync(attemptDir, { throwIfNoEntry: false });
+  need(attemptStat?.isDirectory(), `dispatch/${issue}-a${attempt} missing or not a real directory`);
+  const pinsStat = fs.lstatSync(pinsFile, { throwIfNoEntry: false });
+  need(pinsStat?.isFile(), 'attempt pins.json missing or not a regular file');
+  const greenStat = fs.lstatSync(greenFile, { throwIfNoEntry: false });
+  need(!greenStat || greenStat.isFile(), 'green Ship history must be a regular file');
+
+  const workers = readJson(workersFile);
+  need(plainObject(workers), 'workers.json must be an object');
+  const entry = workers[issue];
+  need(plainObject(entry) && entry.issue === issue && entry.attempt === attempt && entry.stage === 'mono-deliver',
+    `workers.json has no matching mono-deliver entry for ${issue} attempt ${attempt}`);
+  need(identity(entry) && IDENTITY_FIELDS.every(field => entry[field] === previous[field] && entry[field] === report[field]),
+    'workers.json entry pack identity mismatch');
+  need(typeof entry.worktree === 'string' && path.isAbsolute(entry.worktree),
+    'workers.json entry requires an absolute worktree');
+  need(typeof entry.thread_id === 'string' && entry.thread_id.trim().length > 0,
+    'workers.json entry requires a nonempty thread_id');
+  need(Number.isSafeInteger(entry.pid) && entry.pid > 0,
+    'workers.json entry requires a positive integer pid');
+  need((entry.pinsVersion ?? 0) === 0,
+    'workers.json entry has unsupported pinsVersion');
+
+  const resolvedWorktree = resolvedLocation(entry.worktree);
+  for (const source of [previous, report]) {
+    if (source.worktree !== undefined)
+      need(typeof source.worktree === 'string' && path.isAbsolute(source.worktree) && resolvedLocation(source.worktree) === resolvedWorktree,
+        'report worktree does not match workers.json entry');
+    if (source.thread_id !== undefined)
+      need(source.thread_id === entry.thread_id, 'report thread_id does not match workers.json entry');
+  }
+  // A resume in the same attempt updates workers.json pid while keeping the prior report on disk.
+  if (report.pid !== undefined)
+    need(report.pid === entry.pid, 'report pid does not match workers.json entry');
+  const previousGrants = new Set(previous.capsule.writable_roots.map(resolvedLocation));
+  const reportGrants = new Set(report.capsule.writable_roots.map(resolvedLocation));
+  need(previousGrants.has(resolvedWorktree) && reportGrants.has(resolvedWorktree),
+    'workers.json entry worktree is not present in capsule.writable_roots');
+
+  need(plainObject(entry.pins) && typeof entry.pins.file === 'string' && path.isAbsolute(entry.pins.file) &&
+    typeof entry.pins.digest === 'string' && SHA256.test(entry.pins.digest),
+    'workers.json entry pins must provide an absolute file path and 64-hex sha256 digest');
+  const entryPinsStat = fs.lstatSync(entry.pins.file, { throwIfNoEntry: false });
+  need(entryPinsStat?.isFile(), 'workers.json entry pins.file missing or not a regular file');
+  need(resolvedLocation(entry.pins.file) === resolvedLocation(pinsFile),
+    `workers.json entry pins.file must point to ${pinsFile}`);
+  need(sha256File(pinsFile) === entry.pins.digest,
+    'attempt pins.json sha256 digest mismatch');
+
+  const pins = readJson(pinsFile);
+  need(plainObject(pins), 'attempt pins.json must be an object');
+  need(typeof pins.root === 'string' && path.isAbsolute(pins.root) && resolvedLocation(pins.root) === candidateRoot,
+    'attempt pins.json root does not match candidate orchestrator root');
+  need(typeof pins.worktree === 'string' && path.isAbsolute(pins.worktree) && resolvedLocation(pins.worktree) === resolvedWorktree,
+    'attempt pins.json worktree does not match workers.json entry');
+  if (pins.issue !== undefined) need(pins.issue === issue, 'attempt pins.json issue mismatch');
+  if (pins.attempt !== undefined) need(pins.attempt === attempt, 'attempt pins.json attempt mismatch');
+  need(IDENTITY_FIELDS.every(field => pins[field] === entry[field]),
+    'attempt pins.json pack identity mismatch');
+  if (pins.thread_id !== undefined) need(pins.thread_id === entry.thread_id, 'attempt pins.json thread_id mismatch');
+  if (pins.pid !== undefined) need(pins.pid === entry.pid, 'attempt pins.json pid mismatch');
+
+  need(Array.isArray(pins.workerWritableRoots) && pins.workerWritableRoots.length > 0 &&
+    pins.workerWritableRoots.every(grant => typeof grant === 'string' && path.isAbsolute(grant)),
+    'attempt pins.json requires absolute workerWritableRoots');
+  const resolvedPinsGrants = pins.workerWritableRoots.map(resolvedLocation);
+  need(resolvedPinsGrants.includes(reportsDir) && resolvedPinsGrants.includes(resolvedWorktree),
+    'attempt pins.json workerWritableRoots must include reports and worktree');
+
+  const entryExtraGrants = [];
+  for (const list of [entry.workerWritableRoots, entry.writable_roots]) {
+    if (list === undefined) continue;
+    need(Array.isArray(list) && list.every(grant => typeof grant === 'string' && path.isAbsolute(grant)),
+      'workers.json writable roots must be absolute paths');
+    entryExtraGrants.push(...list);
+  }
+  const combinedGrants = assertOutsideGrants(candidateRoot, paths,
+    [...baseGrants, ...pins.workerWritableRoots, ...entryExtraGrants, entry.worktree]);
+
+  if (output !== undefined) {
+    const resolvedOutputDir = path.dirname(resolvedLocation(path.resolve(output)));
+    const resolvedFallback = path.join(resolvedWorktree, '.orchestrator');
+    need(resolvedOutputDir === reportsDir || resolvedOutputDir === resolvedFallback,
+      'output path is outside attempt reports and worktree .orchestrator');
+  }
+
+  return { root: candidateRoot, writableRoots: combinedGrants };
+}
+
+// Without --root, resolve a candidate root only from <root>/reports grants in
+// capsule.writable_roots and accept it only when isolated from writable roots
+// and correlated with workers.json and the pinned dispatch/<ISSUE>-a<N>/pins.json.
+export function resolveObservedGreenShipRoot(previous, report = previous, output) {
+  need(previous?.stage === 'mono-deliver' && report?.stage === 'mono-deliver',
+    'phase report stage must be mono-deliver');
+  need(previous.issue === report.issue && previous.attempt === report.attempt,
+    'phase report issue and attempt must match prior green Ship');
+  need(IDENTITY_FIELDS.every(field => previous[field] === report[field]),
+    'phase report pack identity must match prior green Ship');
+  const { common, previousCount, reportCount } = reportsCandidateRoots(previous, report);
+  if (!common.length) {
+    const detail = previousCount || reportCount
+      ? 'previous and incoming capsule.writable_roots disagree on <root>/reports grants'
+      : 'capsule.writable_roots has no <root>/reports grant';
+    throw new Error(`trusted orchestrator root not found (${detail}); pass --root explicitly`);
+  }
+  const baseGrants = [...previous.capsule.writable_roots, ...report.capsule.writable_roots];
+  const valid = [], reasons = [];
+  for (const candidate of common) {
+    try { valid.push(verifyTrustedRoot(candidate, previous, report, output, baseGrants)); }
+    catch (error) { reasons.push(`${candidate.candidateRoot}: ${error.message}`); }
+  }
+  if (valid.length === 1) return valid[0];
+  if (valid.length > 1)
+    throw new Error(`ambiguous trusted orchestrator root (${valid.map(item => item.root).join(', ')}); pass --root explicitly`);
+  throw new Error(`trusted orchestrator root not found (${reasons.join('; ')}); pass --root explicitly`);
+}
+
+export function requireObservedGreenShip(root, report, extraGrants = []) {
   const file = greenShipFile(root, report.issue, report.attempt);
-  validateEvidenceGrants(file, report.capsule.writable_roots, 'green Ship history');
+  validateEvidenceGrants(file, [...report.capsule.writable_roots, ...extraGrants], 'green Ship history');
   const { head, at, repo, pr, sequence } = greenShipPublication(report);
   need(readGreenShip(file).some(item => item.sequence === sequence && item.head === head && item.at === at && item.repo === repo && item.pr === pr),
     'green Ship publication unconfirmed; run watch-workers.mjs --root ROOT --once on the host, then retry delivery-state.mjs publish');

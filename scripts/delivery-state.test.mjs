@@ -315,3 +315,286 @@ test('ship certificate reads the same fields in the folded two-zone record and t
   assert.equal(shipCertificateCore(`${folded}\n${block}`), `${folded}\n${block}`, 'two markers stay whole for the ambiguity refusal');
   assert.equal(shipCertificateCore(`${block}\n`), `${block}\n`, 'an unfolded certificate stays byte for byte');
 });
+
+test('MONO-725: repeat Ship publication via fallback .orchestrator without --root reads host green Ship history', async () => {
+  const { recordGreenShip } = await import('./late-pr-remarks.mjs');
+  const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const put = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n'); };
+  const sha = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const head = 'a'.repeat(40);
+  const id = { packVersion: 'test', sourceCommit: 'b'.repeat(40), surfaceRevision: 6 };
+  const certFor = (issue, pr = 725) => `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/owner/repo/pull/${pr}\n`;
+
+  function setup({ issue = 'MONO-725', attempt = 1, parentDir = null, rootInParent = false, predecessorsInFallback = false } = {}) {
+    const base = parentDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'mono-725-'));
+    const root = rootInParent ? path.join(base, 'orchestrator') : fs.mkdtempSync(path.join(os.tmpdir(), 'mono-725-root-'));
+    const worktree = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-725-worktree-'));
+    const reports = path.join(root, 'reports'), fallback = path.join(worktree, '.orchestrator');
+    const writableRoots = [worktree, reports];
+    fs.mkdirSync(reports, { recursive: true });
+    fs.mkdirSync(fallback, { recursive: true });
+    const pinsFile = path.join(root, 'dispatch', `${issue}-a${attempt}`, 'pins.json');
+    const writePins = (overrides = {}) => {
+      put(pinsFile, { root, worktree, ...id, baseRef: 'origin/main', workerWritableRoots: writableRoots, ...overrides });
+      return sha(pinsFile);
+    };
+    const writeWorker = (overrides = {}, pinsDigest = writePins()) => {
+      const entry = {
+        issue, stage: 'mono-deliver', attempt, ...id, worktree, thread_id: 'thread-725', pid: process.pid,
+        pins: { file: pinsFile, digest: pinsDigest }, ...overrides,
+      };
+      put(path.join(root, 'workers.json'), { [issue]: entry });
+      return entry;
+    };
+    const phase = (name, sequence, extra = {}, roots = writableRoots) => ({
+      issue, stage: 'mono-deliver', attempt, ...id, phase: name, sequence, kind: 'phase', head,
+      capsule: { phase: name, head, decisions: [], writable_roots: roots }, ...extra,
+    });
+    const entry = writeWorker();
+    const predDir = predecessorsInFallback ? fallback : reports;
+    publishPhase(phase('code', 1), path.join(predDir, `${issue}-phase-code.json`));
+    publishPhase(phase('preflight', 1), path.join(predDir, `${issue}-phase-preflight.json`));
+    const fallbackShip = path.join(fallback, `${issue}-phase-ship.json`);
+    const cleanup = () => {
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(worktree, { recursive: true, force: true });
+      if (!parentDir) fs.rmSync(base, { recursive: true, force: true });
+    };
+    return { base, root, worktree, reports, fallback, writableRoots, pinsFile, fallbackShip, entry, writePins, writeWorker, phase, cleanup };
+  }
+
+  // 1. Both fallback-only predecessors and mailbox predecessors work for repeat green/parked Ship without --root.
+  for (const predecessorsInFallback of [true, false]) {
+    const f = setup({ predecessorsInFallback });
+    try {
+      const cert = certFor('MONO-725');
+      const first = publishPhase(f.phase('ship', 1, { status: 'green', certificate: cert }), f.fallbackShip);
+      assert.deepEqual(publishPhase(f.phase('ship', 1, { status: 'green', certificate: cert }), f.fallbackShip), first, 'identical replay preserves timestamp');
+      // Fake green-ship.json copy in worktree is never accepted before host records confirmation.
+      const fakeCopy = path.join(f.worktree, 'dispatch', 'MONO-725-a1', 'green-ship.json');
+      put(fakeCopy, [{ head, at: Date.parse(first.publishedAt), repo: 'owner/repo', pr: 725, sequence: 1 }]);
+      assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }), f.fallbackShip), /green Ship publication unconfirmed/);
+      if (predecessorsInFallback) {
+        assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }), f.fallbackShip, f.worktree), /green Ship history must be outside/);
+      }
+      recordGreenShip({ root: f.root, worktree: f.worktree }, first);
+      const second = publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }), f.fallbackShip);
+      assert.equal(second.sequence, 2);
+      assert.equal(second.status, 'green');
+      recordGreenShip({ root: f.root, worktree: f.worktree }, second);
+      const parked = publishPhase(f.phase('ship', 3, { status: 'parked', reason: 'needs-decision', text: 'late remark', certificate: null }), f.fallbackShip);
+      assert.equal(parked.sequence, 3);
+      assert.equal(parked.status, 'parked');
+    } finally { f.cleanup(); }
+  }
+
+  // 1b. Repeat Ship after resume in the same attempt (registry pid changes from 111 to 222) passes via both .orchestrator and reports/.
+  for (const useFallback of [true, false]) {
+    const f = setup({ predecessorsInFallback: useFallback });
+    try {
+      const cert = certFor('MONO-725');
+      const shipOut = useFallback ? f.fallbackShip : path.join(f.reports, 'MONO-725-phase-ship.json');
+      f.writeWorker({ pid: 111 });
+      const first = publishPhase(f.phase('ship', 1, { status: 'green', certificate: cert, pid: 111 }), shipOut);
+      recordGreenShip({ root: f.root, worktree: f.worktree }, first);
+      f.writeWorker({ pid: 222 });
+      const second = publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert, pid: 222 }), shipOut);
+      assert.equal(second.sequence, 2);
+      recordGreenShip({ root: f.root, worktree: f.worktree }, second);
+      const third = publishPhase(f.phase('ship', 3, { status: 'parked', reason: 'needs-decision', text: 'after resume', certificate: null }), shipOut);
+      assert.equal(third.sequence, 3);
+      assert.equal(third.status, 'parked');
+    } finally { f.cleanup(); }
+  }
+
+  // 2. Explicit --root keeps working as before; foreign explicit root refuses.
+  {
+    const f = setup({ predecessorsInFallback: true });
+    const foreign = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-725-foreign-'));
+    try {
+      const cert = certFor('MONO-725');
+      fs.rmSync(path.join(f.root, 'workers.json'));
+      const first = publishPhase(f.phase('ship', 1, { status: 'green', certificate: cert }), f.fallbackShip, f.root);
+      recordGreenShip({ root: f.root, worktree: f.worktree }, first);
+      assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }), f.fallbackShip, foreign), /green Ship publication unconfirmed/);
+      const second = publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }), f.fallbackShip, f.root);
+      assert.equal(second.sequence, 2);
+    } finally {
+      f.cleanup();
+      fs.rmSync(foreign, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Condition 1: root equal to or inside writable_roots, overlapping workers.json/dispatch, hidden pins grant, symlinks, output-only path.
+  {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-725-parent-'));
+    const f = setup({ parentDir: parent, rootInParent: true, predecessorsInFallback: true });
+    try {
+      const cert = certFor('MONO-725');
+      // Output path <root>/reports/... is NOT trusted if capsule.writable_roots omits <root>/reports.
+      const mailboxShip = path.join(f.reports, 'MONO-725-phase-ship.json');
+      const onlyWorktreeFirst = publishPhase(f.phase('ship', 1, { status: 'green', certificate: cert }, [f.worktree]), mailboxShip);
+      recordGreenShip({ root: f.root, worktree: f.worktree }, onlyWorktreeFirst);
+      assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }, [f.worktree]), mailboxShip), /no <root>\/reports grant/);
+      fs.rmSync(mailboxShip);
+
+      const badGrantSets = [
+        { label: 'root equals writable root', roots: [f.worktree, f.root, f.reports], pattern: /inside or equal to worker-writable root/ },
+        { label: 'root inside writable root', roots: [f.worktree, parent, f.reports], pattern: /inside or equal to worker-writable root/ },
+        { label: 'workers.json writable', roots: [f.worktree, f.reports, path.join(f.root, 'workers.json')], pattern: /orchestrator registry/ },
+        { label: 'dispatch writable', roots: [f.worktree, f.reports, path.join(f.root, 'dispatch')], pattern: /orchestrator dispatch directory/ },
+        { label: 'attempt dispatch writable', roots: [f.worktree, f.reports, path.join(f.root, 'dispatch', 'MONO-725-a1')], pattern: /dispatch/ },
+      ];
+      for (const { label, roots, pattern } of badGrantSets) {
+        fs.rmSync(f.fallbackShip, { force: true });
+        fs.rmSync(path.join(f.fallback, 'MONO-725-phase-ship-a1-s1.json'), { force: true });
+        const first = publishPhase(f.phase('ship', 1, { status: 'green', certificate: cert }, roots), f.fallbackShip);
+        if (label !== 'root equals writable root' && label !== 'root inside writable root') {
+          recordGreenShip({ root: f.root, worktree: f.worktree }, first);
+        }
+        assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }, roots), f.fallbackShip), pattern, label);
+      }
+
+      // Hidden grant in pins.workerWritableRoots (parent of root omitted from report capsule) is still refused.
+      fs.rmSync(f.fallbackShip, { force: true });
+      fs.rmSync(path.join(f.fallback, 'MONO-725-phase-ship-a1-s1.json'), { force: true });
+      const first = publishPhase(f.phase('ship', 1, { status: 'green', certificate: cert }), f.fallbackShip);
+      recordGreenShip({ root: f.root, worktree: f.worktree }, first);
+      const widePinsDigest = f.writePins({ workerWritableRoots: [parent, f.worktree, f.reports] });
+      f.writeWorker({}, widePinsDigest);
+      assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }), f.fallbackShip), /inside or equal to worker-writable root/);
+      f.writeWorker({}, f.writePins());
+
+      // Symlinked workers.json and symlinked pins.json are refused.
+      const realWorkers = path.join(f.root, 'workers.json');
+      const movedWorkers = path.join(parent, 'workers-real.json');
+      fs.renameSync(realWorkers, movedWorkers);
+      fs.symlinkSync(movedWorkers, realWorkers);
+      assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }), f.fallbackShip), /workers\.json missing or not a regular file/);
+      fs.unlinkSync(realWorkers);
+      fs.renameSync(movedWorkers, realWorkers);
+
+      const movedPins = path.join(parent, 'pins-real.json');
+      fs.renameSync(f.pinsFile, movedPins);
+      fs.symlinkSync(movedPins, f.pinsFile);
+      assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }), f.fallbackShip), /pins\.json missing or not a regular file/);
+      fs.unlinkSync(f.pinsFile);
+      fs.renameSync(movedPins, f.pinsFile);
+
+      // Symlinked reports directory is refused.
+      const movedReports = path.join(parent, 'reports-real');
+      fs.renameSync(f.reports, movedReports);
+      fs.symlinkSync(movedReports, f.reports);
+      assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }), f.fallbackShip), /reports/);
+      fs.unlinkSync(f.reports);
+      fs.renameSync(movedReports, f.reports);
+    } finally {
+      f.cleanup();
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  }
+
+  // 4. Condition 2: registry & pins mismatches, foreign issue/attempt/worktree, ambiguous roots.
+  {
+    const f = setup({ predecessorsInFallback: false });
+    const otherRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-725-other-root-'));
+    const otherWorktree = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-725-other-wt-'));
+    try {
+      const cert = certFor('MONO-725');
+      const first = publishPhase(f.phase('ship', 1, { status: 'green', certificate: cert }), f.fallbackShip);
+      recordGreenShip({ root: f.root, worktree: f.worktree }, first);
+
+      // Foreign output directory outside attempt reports and worktree .orchestrator is refused.
+      const foreignFallback = path.join(otherWorktree, '.orchestrator', 'MONO-725-phase-ship.json');
+      put(foreignFallback, first);
+      assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }), foreignFallback), /output path is outside/);
+
+      // Previous vs incoming capsule disagreement on <root>/reports is refused.
+      fs.mkdirSync(path.join(otherRoot, 'reports'), { recursive: true });
+      assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }, [f.worktree, path.join(otherRoot, 'reports')]), f.fallbackShip), /disagree on <root>\/reports/);
+
+      const corruptions = [
+        { label: 'missing workers.json', run: () => fs.rmSync(path.join(f.root, 'workers.json')), pattern: /workers\.json missing/ },
+        { label: 'foreign issue in workers.json', run: () => put(path.join(f.root, 'workers.json'), { 'MONO-999': { ...f.entry, issue: 'MONO-999' } }), pattern: /no matching mono-deliver entry/ },
+        { label: 'wrong attempt in workers.json', run: () => f.writeWorker({ attempt: 2 }), pattern: /no matching mono-deliver entry/ },
+        { label: 'wrong stage in workers.json', run: () => f.writeWorker({ stage: 'mono-ship' }), pattern: /no matching mono-deliver entry/ },
+        { label: 'wrong packVersion in workers.json', run: () => f.writeWorker({ packVersion: 'foreign' }), pattern: /pack identity mismatch/ },
+        { label: 'blank thread_id', run: () => f.writeWorker({ thread_id: '   ' }), pattern: /nonempty thread_id/ },
+        { label: 'invalid pid', run: () => f.writeWorker({ pid: 0 }), pattern: /positive integer pid/ },
+        { label: 'foreign worktree in workers.json', run: () => f.writeWorker({ worktree: otherWorktree }), pattern: /worktree is not present/ },
+        { label: 'missing pins on entry', run: () => f.writeWorker({ pins: null }), pattern: /entry pins must provide/ },
+        {
+          label: 'pins.file points to another attempt',
+          run: () => {
+            const otherPins = path.join(f.root, 'dispatch', 'MONO-725-a2', 'pins.json');
+            put(otherPins, { root: f.root, worktree: f.worktree, ...id, workerWritableRoots: f.writableRoots });
+            f.writeWorker({ pins: { file: otherPins, digest: sha(otherPins) } });
+          },
+          pattern: /pins\.file must point to/,
+        },
+        { label: 'pins.json digest mismatch', run: () => { const d = f.writePins(); f.writeWorker({}, d); put(f.pinsFile, { root: f.root, worktree: f.worktree, ...id, workerWritableRoots: f.writableRoots, tampered: true }); }, pattern: /sha256 digest mismatch/ },
+        { label: 'pins.json wrong root', run: () => f.writeWorker({}, f.writePins({ root: otherRoot })), pattern: /pins\.json root does not match/ },
+        { label: 'pins.json wrong worktree', run: () => f.writeWorker({}, f.writePins({ worktree: otherWorktree })), pattern: /pins\.json worktree does not match/ },
+        { label: 'pins.json wrong packVersion', run: () => f.writeWorker({}, f.writePins({ packVersion: 'other' })), pattern: /pins\.json pack identity mismatch/ },
+        { label: 'pins.json missing workerWritableRoots', run: () => f.writeWorker({}, f.writePins({ workerWritableRoots: [] })), pattern: /requires absolute workerWritableRoots/ },
+      ];
+      for (const { label, run, pattern } of corruptions) {
+        f.writeWorker({}, f.writePins());
+        run();
+        assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }), f.fallbackShip), pattern, label);
+      }
+
+      // Restore valid root, then test report thread_id/pid mismatch against workers.json.
+      f.writeWorker({}, f.writePins());
+      assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert, thread_id: 'other-thread' }), f.fallbackShip), /report thread_id does not match/);
+      assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert, pid: process.pid + 1 }), f.fallbackShip), /report pid does not match/);
+
+      // Ambiguous roots: two separate valid orchestrator roots both match the attempt -> refuse.
+      const secondReports = path.join(otherRoot, 'reports');
+      const dualRoots = [f.worktree, f.reports, secondReports];
+      const secondPins = path.join(otherRoot, 'dispatch', 'MONO-725-a1', 'pins.json');
+      put(secondPins, { root: otherRoot, worktree: f.worktree, ...id, baseRef: 'origin/main', workerWritableRoots: dualRoots });
+      put(path.join(otherRoot, 'workers.json'), {
+        'MONO-725': { issue: 'MONO-725', stage: 'mono-deliver', attempt: 1, ...id, worktree: f.worktree, thread_id: 'thread-725', pid: process.pid, pins: { file: secondPins, digest: sha(secondPins) } },
+      });
+      f.writeWorker({}, f.writePins({ workerWritableRoots: dualRoots }));
+      fs.rmSync(f.fallbackShip, { force: true });
+      fs.rmSync(path.join(f.fallback, 'MONO-725-phase-ship-a1-s1.json'), { force: true });
+      put(f.fallbackShip, { ...f.phase('ship', 1, { status: 'green', certificate: cert }, dualRoots), publishedAt: first.publishedAt });
+      assert.throws(() => publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert }, dualRoots), f.fallbackShip), /ambiguous trusted orchestrator root/);
+    } finally {
+      f.cleanup();
+      fs.rmSync(otherRoot, { recursive: true, force: true });
+      fs.rmSync(otherWorktree, { recursive: true, force: true });
+    }
+  }
+
+  // 5. Live CLI run: standard `delivery-state.mjs publish --report ... --output <worktree>/.orchestrator/...` without --root.
+  {
+    const f = setup({ predecessorsInFallback: false });
+    try {
+      const cert = certFor('MONO-725');
+      const cli = path.join(checkout, 'scripts/delivery-state.mjs');
+      const runPublish = (name, payload) => {
+        const candidateFile = path.join(f.worktree, `${name}.json`);
+        put(candidateFile, payload);
+        return spawnSync(process.execPath, [cli, 'publish', '--report', candidateFile, '--output', f.fallbackShip], { encoding: 'utf8' });
+      };
+      const firstRun = runPublish('ship-1', f.phase('ship', 1, { status: 'green', certificate: cert }));
+      assert.equal(firstRun.status, 0, firstRun.stderr);
+      assert.match(firstRun.stdout, /delivery-state publish: pass/);
+      const first = JSON.parse(fs.readFileSync(f.fallbackShip, 'utf8'));
+      recordGreenShip({ root: f.root, worktree: f.worktree }, first);
+      const secondRun = runPublish('ship-2', f.phase('ship', 2, { status: 'green', certificate: cert }));
+      assert.equal(secondRun.status, 0, secondRun.stderr);
+      assert.match(secondRun.stdout, /delivery-state publish: pass/);
+      const second = JSON.parse(fs.readFileSync(f.fallbackShip, 'utf8'));
+      assert.equal(second.sequence, 2);
+      recordGreenShip({ root: f.root, worktree: f.worktree }, second);
+      const parkedRun = runPublish('ship-3', f.phase('ship', 3, { status: 'parked', reason: 'needs-decision', text: 'owner question', certificate: null }));
+      assert.equal(parkedRun.status, 0, parkedRun.stderr);
+      assert.match(parkedRun.stdout, /delivery-state publish: pass/);
+      assert.equal(JSON.parse(fs.readFileSync(f.fallbackShip, 'utf8')).status, 'parked');
+    } finally { f.cleanup(); }
+  }
+});
