@@ -60,14 +60,18 @@ function contents(file) {
   return fs.readFileSync(file, 'utf8');
 }
 
-function closedInstall(state) {
+function closedInstall(state, { allowProcessReturn = true } = {}) {
   // U11 new entry gate: block entering orchestrator role from first lock until readyAt.
-  const opBan = checkOperationEntryBan(state);
+  const opBan = checkOperationEntryBan(state, { allowProcessReturn });
   requireState(!opBan.blocked, opBan.reason ?? 'установка ещё не завершена');
   const dir = path.join(state, 'landing/install');
   directory(dir);
   for (const name of fs.readdirSync(dir).filter(file => file.endsWith('.progress.json'))) {
     const progress = JSON.parse(contents(path.join(dir, name)));
+    // «Возврат процесса» (T5): dead operation without readyAt with verified places lifts entry ban read-only.
+    if (opBan.processReturn?.bypassEntryBan && progress.operationId === opBan.operation?.id) {
+      continue;
+    }
     if (opBan.operation?.readyAt && progress.operationId === opBan.operation.id &&
         ['installed', 'rolled-back'].includes(opBan.operation.outcome) && !progress.pauseActive) {
       continue;
@@ -1010,7 +1014,7 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
   const { file, home, root, productRoot } = location;
   const before = contents(file);
   if (before === null) throw new Error(NOT_INSTALLED);
-  closedInstall(root);
+  closedInstall(root, { allowProcessReturn: !release });
   const ready = JSON.parse(before);
   requireState(ready?.mode === 'work' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(ready.version) &&
     !(ready.revokedRights?.length) &&
@@ -1117,7 +1121,7 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
     requireState(out === verifiedPack, 'подтверждённый путь активной публикации не совпал');
     return { ready, bundles: null, publication: pub };
   } else bundles = checkBundles(location, ready, selected[0], cwd);
-  closedInstall(root);
+  closedInstall(root, { allowProcessReturn: !release });
   requireState(contents(file) === before, 'сменился комплект');
   return { ready, bundles, publication: pub };
 }

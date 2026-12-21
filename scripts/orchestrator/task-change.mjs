@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { atomicJson, canonical, isMain, readJson, reclaimLock, validateEvidenceGrants, withLock } from "../runtime.mjs";
+import { evaluateProcessReturn } from "../workbench-operation.mjs";
 import { foreignHeadSources, hostRunsInProgress, inFlight, readLedger } from "../review-rounds.mjs";
 import { allowedFlags, commandFlags, effectivePins, registryEntry, requireControlDirectory } from "./command-state.mjs";
 
@@ -206,10 +207,21 @@ export async function markTaskChange(request) {
   "mark requires {root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile} with absolute paths");
   commentLink(decisionUrl, issue);
   const lock = path.join(root, "launch.lock");
-  // A killed mark can leave the lock file. Reclaim only with the runtime's
-  // proof that the holder and its process group are gone.
+  // A killed mark (or dead installer operation under «Возврат процесса» item 4) can leave
+  // launch.lock. Reclaim only with runtime proof that the holder and its process group are gone.
   if (fs.existsSync(lock)) {
-    try { reclaimLock(lock); }
+    let reclaimOpts = {};
+    try {
+      const held = readJson(lock);
+      if (held?.operationId) {
+        const monoRoot = request.monoRoot ?? path.join(path.dirname(root), "mono-agent-workflow");
+        const pr = evaluateProcessReturn(monoRoot, { expectedOperationId: held.operationId });
+        if (pr.applies && pr.dead && !pr.hasReadyAt && pr.allowLockReclaim) {
+          reclaimOpts = { allowDeadOperationReclaim: true, operation: pr.operation };
+        }
+      }
+    } catch { /* fall through to strict reclaimLock */ }
+    try { reclaimLock(lock, reclaimOpts); }
     catch (error) { throw new Error(`operation locked: ${lock}; ${error.message}`); }
   }
   return withLock(lock, async () => {

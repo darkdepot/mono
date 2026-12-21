@@ -83,9 +83,17 @@ export function probeLoginStatus(engine, source, { timeoutMs = PROBE_TIMEOUT_MS 
     let child, stdout = '', stderr = '', done = false;
     const finish = value => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };
     const bin = source.MONO_LOGIN_PROBE_BIN || (engine === 'antigravity' ? 'agy' : engine);
-    try { child = spawn(bin, PROBE_ARGS[engine], { cwd: os.tmpdir(), env, stdio: ['ignore', 'pipe', 'pipe'] }); }
+    const detached = process.platform !== 'win32';
+    try { child = spawn(bin, PROBE_ARGS[engine], { cwd: os.tmpdir(), env, detached, stdio: ['ignore', 'pipe', 'pipe'] }); }
     catch (error) { resolve(error.code === 'ENOENT' ? 'missing' : null); return; }
-    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} finish(null); }, timeoutMs);
+    const timer = setTimeout(() => {
+      if (detached && Number.isSafeInteger(child.pid) && child.pid > 0) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
+      } else {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+      finish(null);
+    }, timeoutMs);
     child.stdout.on('data', data => { if (stdout.length < 64 * 1024) stdout += data; });
     child.stderr.on('data', data => { if (stderr.length < 64 * 1024) stderr += data; });
     child.once('error', error => finish(error.code === 'ENOENT' ? 'missing' : null));

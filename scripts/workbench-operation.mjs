@@ -98,7 +98,7 @@ export function readMonotonicClock({ readClock = null } = {}) {
     'kern.monotonicclock_usecs',
     'hw.tbfrequency',
     'kern.bootsessionuuid',
-  ], { encoding: 'utf8', timeout: 3000 });
+  ], { encoding: 'utf8', timeout: 2000 });
   if (res.error || res.status !== 0) {
     return { ok: false, reading: null, reason: res.error?.message || res.stderr?.trim() || 'ошибка sysctl' };
   }
@@ -238,12 +238,26 @@ export function readOperationById(root, opId) {
 // continues that rollback with the same N+1 and does NOT install its own tag.
 // If a dead operation died during U5 `waiting` before any replacement or lock,
 // closes it cleanly as `not-installed` and creates the new operation.
+export function nextRollbackPublicationNumber(root, op = null, { home = os.homedir() } = {}) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  let onDiskNum = 0;
+  try {
+    const pub = readPublication(realRoot, { home, mode: 'work', allowLegacyPub0: true });
+    if (pub && Number.isInteger(pub.number) && pub.number >= 0) onDiskNum = pub.number;
+  } catch { /* ignore unreadable publication */ }
+  const opPubNum = Number.isInteger(op?.publicationNumber) ? op.publicationNumber : 0;
+  const prevPubNum = Number.isInteger(op?.previousPublicationNumber) ? op.previousPublicationNumber : 0;
+  const intentPubNum = Number.isInteger(op?.rollbackIntent?.publicationNumber) ? op.rollbackIntent.publicationNumber : 0;
+  return Math.max(onDiskNum, opPubNum, prevPubNum, intentPubNum) + 1;
+}
+
 export function createOperation(root, {
   id = `op-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
   tag,
   version,
   sha: releaseSha,
   mode = 'work',
+  productsRoot = null,
   publicationNumber = null,
   previousPublicationNumber = null,
   profiles = [],
@@ -254,8 +268,19 @@ export function createOperation(root, {
   adapterFiles = null,
   isPidAlive = pidAlive,
   currentBootUuid = null,
+  home = os.homedir(),
 } = {}) {
   const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const resolvedProductsRoot = productsRoot
+    ? (stat(productsRoot)?.isDirectory() ? fs.realpathSync(productsRoot) : path.resolve(productsRoot))
+    : path.dirname(realRoot);
+  let resolvedPrevPubNum = previousPublicationNumber;
+  if (resolvedPrevPubNum === null) {
+    try {
+      const curPub = readPublication(realRoot, { home, mode, allowLegacyPub0: true });
+      if (curPub && Number.isInteger(curPub.number) && curPub.number >= 0) resolvedPrevPubNum = curPub.number;
+    } catch { /* no prior publication */ }
+  }
   const now = new Date().toISOString();
   const payload = {
     schema: OPERATION_SCHEMA,
@@ -264,9 +289,10 @@ export function createOperation(root, {
     version: version ?? null,
     sha: releaseSha ?? null,
     root: realRoot,
+    productsRoot: resolvedProductsRoot,
     mode,
     publicationNumber,
-    previousPublicationNumber,
+    previousPublicationNumber: resolvedPrevPubNum,
     profiles: [...profiles],
     phase: 'waiting',
     holdU3: false,
@@ -285,8 +311,16 @@ export function createOperation(root, {
     bootUuid,
     installer: installer ?? { pid: process.pid, procStart: null, processGroup: process.pid },
     agent: null,
+    agentTerminal: false,
+    agentExitReason: null,
+    agentBundleSha256: null,
+    launchesClosed: false,
+    failures: 0,
+    stepDeadline: null,
     previousControl,
     packRoots,
+    preOpPlacesSha256: null,
+    preOpReadySha256: null,
     pub0Reserve: null,
     adapterFiles,
     open: true,
@@ -310,15 +344,53 @@ export function createOperation(root, {
         continue;
       }
       const dead = isOperationProcessDead(existing, { isPidAlive, currentBootUuid });
-      if (dead && existing.outcome === 'rollback-incomplete') {
+      const forceRollback = dead && (
+        existing.outcome === 'rollback-incomplete' ||
+        Boolean(existing.rollbackIntent) ||
+        (!existing.readyAt && existing.startedReplacement && payload.tag && existing.tag && existing.tag !== payload.tag)
+      );
+      if (forceRollback) {
+        const rbPubNum = existing.rollbackIntent?.publicationNumber ?? nextRollbackPublicationNumber(realRoot, existing, { home });
         const resumedOp = updateOperation(realRoot, existing.id, draft => {
           draft.installer = payload.installer;
           draft.exitKind = null;
+          if (!draft.rollbackIntent) {
+            draft.rollbackIntent = {
+              reason: draft.reason ?? 'возврат после гибели операции',
+              publicationNumber: rbPubNum,
+              attempt: 1,
+              recordedAt: new Date().toISOString(),
+            };
+          }
+          draft.phase = 'rollback';
         });
-        return { created: false, resumedIncompleteRollback: true, resumedSameTag: existing.tag === payload.tag, operation: resumedOp };
+        return {
+          created: false,
+          resumedIncompleteRollback: true,
+          resumedDeadOperation: true,
+          resumedSameTag: existing.tag === payload.tag,
+          operation: resumedOp,
+        };
       }
-      // Operation awaiting collection (readyAt written, not yet collected) blocks any new install.
+      // Operation awaiting collection (readyAt written, not yet collected):
+      // on a Mac reboot (boot UUID changed), next Deploy closes prior collection and proceeds with its own tag.
       if (existing.phase === 'collecting' && !existing.collected) {
+        if (currentBootUuid && existing.bootUuid && currentBootUuid !== existing.bootUuid) {
+          const closed = {
+            ...existing,
+            phase: 'closed',
+            open: false,
+            collected: true,
+            holdU3: false,
+            locksTaken: false,
+            reason: 'сбор закрыт по смене загрузки Mac',
+            updatedAt: new Date().toISOString(),
+          };
+          archiveClosedOperation(realRoot, closed);
+          fs.unlinkSync(operationPath(realRoot));
+          syncDir(path.dirname(operationPath(realRoot)));
+          continue;
+        }
         const err = new Error(`открыта операция ${existing.id} (фаза ${existing.phase}${existing.outcome ? ', исход ' + existing.outcome : ''})`);
         err.code = 'EOPOPEN';
         err.operationId = existing.id;
@@ -522,8 +594,9 @@ export function resolveCrashRecoveryAction({
 
 // U11 new entry gate: blocks entering orchestrator role from first lock until readyAt,
 // closing both windows where legacy closedInstall(.progress.json) stayed open.
-// Also recognizes the micro-window between readyAt and progress.outcome write on rollback to 0.75.1.
-export function checkOperationEntryBan(stateRoot) {
+// Under «Возврат процесса» (T5), a proven-dead operation without readyAt whose active
+// places match the active publication by SHA-256 lifts the entry ban read-only.
+export function checkOperationEntryBan(stateRoot, options = {}) {
   const file = operationPath(stateRoot);
   if (!stat(file)) return { blocked: false, reason: null, operation: null };
   let op;
@@ -533,6 +606,21 @@ export function checkOperationEntryBan(stateRoot) {
   }
   if (!op) return { blocked: false, reason: null, operation: null };
   if (op.open === true && op.locksTaken === true && !op.readyAt) {
+    if (options.allowProcessReturn === false) {
+      return { blocked: true, reason: 'установка ещё не завершена', operation: op };
+    }
+    const pr = evaluateProcessReturn(stateRoot, options);
+    if (pr.applies && pr.dead && !pr.hasReadyAt) {
+      if (pr.allowAction) {
+        return { blocked: false, reason: null, operation: op, processReturn: pr };
+      }
+      return {
+        blocked: true,
+        reason: 'установка ещё не завершена: ' + (pr.reason ?? 'место не сверено, нужен Deploy'),
+        operation: op,
+        processReturn: pr,
+      };
+    }
     return { blocked: true, reason: 'установка ещё не завершена', operation: op };
   }
   return { blocked: false, reason: null, operation: op };
@@ -2047,4 +2135,485 @@ export function isolateProbeSessionsInRegistry(workRoot, sessionIds, reason) {
   };
   atomicJson(file, payload);
   return { updated: true, isolated };
+}
+
+// --- «Возврат процесса» (T5 read-only dead-operation recovery & U6 releasing Mono exception) ---
+
+const BOOT_UUID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
+const SHELL_META_RE = /[;&|`$<>()\\\r\n]/u;
+
+export function currentBootUuidReadOnly({ readClock = null } = {}) {
+  if (typeof readClock === 'function') {
+    const sample = readMonotonicClock({ readClock });
+    return sample.ok ? sample.reading.bootUuid : null;
+  }
+  try {
+    if (process.platform === 'darwin') {
+      const res = spawnSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
+        encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const out = res.stdout?.trim() ?? '';
+      return res.status === 0 && BOOT_UUID_RE.test(out) ? out : null;
+    }
+    if (process.platform === 'linux') {
+      const out = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      return BOOT_UUID_RE.test(out) ? out : null;
+    }
+  } catch { /* fail closed */ }
+  return null;
+}
+
+// Read-only lockTreeDead check self-contained in workbench-operation.mjs so hooks/ needs no runtime.mjs.
+export function isProcessTreeDeadReadOnly(holder, { processes = null } = {}) {
+  if (!holder || !Number.isInteger(holder.pid) || holder.pid <= 0 ||
+      typeof holder.procStart !== 'string' || !holder.procStart.trim() ||
+      !Number.isInteger(holder.processGroup) || holder.processGroup <= 0) {
+    return false;
+  }
+  let rows = processes;
+  if (!rows) {
+    const res = spawnSync('ps', ['-axo', 'pid=,ppid=,pgid=,stat=,uid=,lstart='], {
+      encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (res.error || res.status !== 0) return false;
+    rows = [];
+    for (const line of (res.stdout ?? '').split('\n')) {
+      if (!line.trim()) continue;
+      const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(-?\d+)\s+(.+)$/.exec(line);
+      if (!m) return false;
+      rows.push({ pid: Number(m[1]), ppid: Number(m[2]), group: Number(m[3]), state: m[4], uid: Number(m[5]), procStart: m[6].trim() });
+    }
+  }
+  const active = rows.filter(r => !String(r.state ?? '').startsWith('Z'));
+  return !active.some(r =>
+    (r.pid === holder.pid && r.procStart === holder.procStart) ||
+    (r.group === holder.processGroup && r.pid !== holder.pid));
+}
+
+// Read-only `launchctl print gui/<uid>/<label>`: returns { ok, registered }.
+// Only explicit non-existence ("Could not find service") proves absence; errors fail closed (ok: false).
+export function checkLaunchdJobReadOnly(label, { uid = process.getuid?.() ?? 0 } = {}) {
+  if (typeof label !== 'string' || !/^[\w.-]+$/u.test(label)) {
+    return { ok: false, registered: true, reason: 'неверное имя задания агента' };
+  }
+  if (process.platform !== 'darwin') {
+    return { ok: false, registered: true, reason: 'launchctl доступен только на macOS' };
+  }
+  const target = `gui/${uid}/${label}`;
+  const res = spawnSync('/bin/launchctl', ['print', target], {
+    encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (res.error) return { ok: false, registered: true, reason: res.error.message };
+  if (res.status === 0) return { ok: true, registered: true };
+  const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+  if (/Could not find service|service not found/i.test(combined) || res.status === 113) {
+    return { ok: true, registered: false };
+  }
+  return { ok: false, registered: true, reason: combined.trim() || `launchctl exit ${res.status}` };
+}
+
+// Read-only dead-operation predicate per T5 «Возврат процесса»:
+// - Unreadable/corrupt operation.json => NOT dead (fail closed).
+// - Boot UUID changed => dead.
+// - Same boot => installer & agent trees dead by lockTreeDead AND
+//   (no agent registered OR agent wrote terminal exit OR launchctl print confirms job absent).
+// - Registered launchd job without terminal exit => NOT dead (launchd will restart it).
+export function isOperationDeadReadOnly(root, {
+  currentBootUuid = undefined,
+  readClock = null,
+  isLockTreeDead = null,
+  checkLaunchdJob = null,
+  processes = null,
+  uid = process.getuid?.() ?? 0,
+} = {}) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const file = operationPath(realRoot);
+  if (!stat(file)) return { exists: false, dead: false, hasReadyAt: false, operation: null };
+  let op;
+  try { op = readOperation(realRoot); }
+  catch (error) {
+    return { exists: true, dead: false, unreadable: true, hasReadyAt: false, reason: error.message, operation: null };
+  }
+  if (!op) return { exists: false, dead: false, hasReadyAt: false, operation: null };
+  if (op.open === false) {
+    return { exists: true, dead: false, closed: true, hasReadyAt: Boolean(op.readyAt), operation: op };
+  }
+
+  const curBoot = currentBootUuid !== undefined ? currentBootUuid : currentBootUuidReadOnly({ readClock });
+  if (op.bootUuid && curBoot && op.bootUuid !== curBoot) {
+    return {
+      exists: true,
+      dead: true,
+      bootChanged: true,
+      hasReadyAt: Boolean(op.readyAt),
+      reason: 'загрузка Mac изменилась',
+      operation: op,
+    };
+  }
+
+  const treeDead = holder => typeof isLockTreeDead === 'function'
+    ? Boolean(isLockTreeDead(holder))
+    : isProcessTreeDeadReadOnly(holder, { processes });
+
+  const installerCleanExited = op.exitKind === 'handedOver' || op.exitKind === 'stopped' || op.exitKind === 'waiting';
+  const installerDead = !op.installer || (installerCleanExited
+    ? (!op.installer.procStart || !op.installer.processGroup || treeDead(op.installer))
+    : treeDead(op.installer));
+  if (!installerDead) {
+    return {
+      exists: true,
+      dead: false,
+      bootChanged: false,
+      hasReadyAt: Boolean(op.readyAt),
+      reason: 'процесс установщика или его группа живы',
+      operation: op,
+    };
+  }
+
+  if (!op.agent) {
+    return {
+      exists: true,
+      dead: true,
+      bootChanged: false,
+      hasReadyAt: Boolean(op.readyAt),
+      reason: 'установщик погиб до регистрации агента',
+      operation: op,
+    };
+  }
+
+  const agentTreeDead = treeDead(op.agent);
+  if (!agentTreeDead) {
+    return {
+      exists: true,
+      dead: false,
+      bootChanged: false,
+      hasReadyAt: Boolean(op.readyAt),
+      reason: 'процесс агента или его группа живы',
+      operation: op,
+    };
+  }
+
+  const terminal = op.agentTerminal === true ||
+    op.outcome === 'rollback-incomplete' ||
+    (Number.isInteger(op.failures) && op.failures >= 3);
+  if (terminal) {
+    return {
+      exists: true,
+      dead: true,
+      bootChanged: false,
+      hasReadyAt: Boolean(op.readyAt),
+      reason: op.agentExitReason ?? op.reason ?? 'агент записал конечный выход',
+      operation: op,
+    };
+  }
+
+  const checkJob = typeof checkLaunchdJob === 'function'
+    ? checkLaunchdJob
+    : (label => checkLaunchdJobReadOnly(label, { uid }));
+  const job = op.agent.label ? checkJob(op.agent.label) : { ok: false, registered: true };
+  if (job?.ok === true && job.registered === false) {
+    return {
+      exists: true,
+      dead: true,
+      bootChanged: false,
+      hasReadyAt: Boolean(op.readyAt),
+      reason: 'задания агента нет в gui/<uid>',
+      operation: op,
+    };
+  }
+
+  return {
+    exists: true,
+    dead: false,
+    bootChanged: false,
+    hasReadyAt: Boolean(op.readyAt),
+    reason: 'задание агента ещё зарегистрировано в launchd',
+    operation: op,
+  };
+}
+
+function hashDirectoryTree(dir, base = dir, acc = {}) {
+  const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.name === '.git' || entry.name === 'node_modules') continue;
+    const full = path.join(dir, entry.name);
+    const rel = path.relative(base, full);
+    if (entry.isSymbolicLink()) {
+      acc[rel] = 'symlink:' + fs.readlinkSync(full);
+    } else if (entry.isDirectory()) {
+      hashDirectoryTree(full, base, acc);
+    } else if (entry.isFile()) {
+      acc[rel] = sha(fs.readFileSync(full));
+    }
+  }
+  return acc;
+}
+
+// Compute a deterministic read-only SHA-256 snapshot of a Claude or Codex place.
+export function computePlaceSnapshotSha256(placeDir, { kind = 'claude' } = {}) {
+  try {
+    const realPlace = fs.realpathSync(path.resolve(placeDir));
+    const files = {};
+    if (kind === 'claude') {
+      const regFile = path.join(realPlace, 'plugins/installed_plugins.json');
+      const mktFile = path.join(realPlace, 'plugins/known_marketplaces.json');
+      const regRaw = readRegularFile(regFile);
+      const mktRaw = readRegularFile(mktFile);
+      if (regRaw === null) return { ok: false, sha256: null, reason: 'отсутствует installed_plugins.json' };
+      files['plugins/installed_plugins.json'] = sha(regRaw);
+      if (mktRaw !== null) files['plugins/known_marketplaces.json'] = sha(mktRaw);
+      const reg = JSON.parse(regRaw);
+      const entries = (reg.plugins?.['mono@mono-marketplace'] ?? []).filter(Boolean);
+      const installPaths = [...new Set(entries.map(e => e.installPath).filter(p => typeof p === 'string' && path.isAbsolute(p)))].sort();
+      for (const ip of installPaths) {
+        if (!stat(ip)?.isDirectory()) return { ok: false, sha256: null, reason: 'отсутствует папка плагина ' + ip };
+        files['tree:' + ip] = sha(canonical(hashDirectoryTree(ip)));
+      }
+    } else {
+      const cacheDir = path.join(realPlace, 'plugins/cache/mono-marketplace/mono');
+      if (!stat(cacheDir)?.isDirectory()) return { ok: false, sha256: null, reason: 'отсутствует кэш Codex ' + cacheDir };
+      files['codex:cache'] = sha(canonical(hashDirectoryTree(cacheDir)));
+    }
+    return { ok: true, sha256: sha(canonical(files)), place: realPlace, kind };
+  } catch (error) {
+    return { ok: false, sha256: null, reason: error.message };
+  }
+}
+
+export function resolveActivePublicationForDeadOp(root, op, { home = os.homedir() } = {}) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  let onDiskPub = null;
+  try {
+    onDiskPub = readPublication(realRoot, { home, mode: 'work', allowLegacyPub0: true });
+    if (onDiskPub && onDiskPub.ready === false) {
+      return null;
+    }
+  } catch { return null; }
+  if (op?.rollbackIntent?.priorReadySha256 || op?.rollbackIntent?.priorVersion) {
+    return {
+      source: 'rollback-target',
+      version: op.rollbackIntent.priorVersion ?? null,
+      sha: op.rollbackIntent.priorSha ?? null,
+      packRoots: op.rollbackIntent.priorPackRoots ?? op.packRoots ?? {},
+      readySha256: op.rollbackIntent.priorReadySha256 ?? op.preOpReadySha256 ?? null,
+    };
+  }
+  if (onDiskPub && onDiskPub.ready) {
+    return {
+      source: onDiskPub.legacyPub0 ? 'pub0' : `pub-${onDiskPub.number}`,
+      version: onDiskPub.version,
+      packRoots: onDiskPub.packRoots ?? op?.packRoots ?? {},
+      readySha256: onDiskPub.readySha256 ?? op?.preOpReadySha256 ?? null,
+      publication: onDiskPub,
+    };
+  }
+  if (op?.preOpReadySha256) {
+    return {
+      source: 'pre-op',
+      version: null,
+      packRoots: op.packRoots ?? {},
+      readySha256: op.preOpReadySha256,
+    };
+  }
+  return null;
+}
+
+export function verifyPlacesAgainstActivePublication(root, op, {
+  home = os.homedir(),
+  places = null,
+  verifyPlace = null,
+} = {}) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const activePub = resolveActivePublicationForDeadOp(realRoot, op, { home });
+  if (!activePub) {
+    return { ok: false, reason: 'место не сверено, нужен Deploy', mismatches: ['отсутствует действующая публикация'], activePublication: null };
+  }
+  // Verify ready.json against active publication if a readySha256 expectation exists.
+  const expectedReadySha = op?.preOpReadySha256 ?? activePub.readySha256 ?? null;
+  if (expectedReadySha) {
+    const readyRaw = readRegularFile(path.join(realRoot, 'workbench/ready.json'));
+    if (readyRaw === null || claudeReadyDigest(readyRaw) !== expectedReadySha) {
+      return {
+        ok: false,
+        reason: 'место не сверено, нужен Deploy',
+        mismatches: ['ready.json не совпадает с действующей публикацией'],
+        activePublication: activePub,
+      };
+    }
+  }
+  const recordedPlaces = op?.preOpPlacesSha256 && typeof op.preOpPlacesSha256 === 'object'
+    ? op.preOpPlacesSha256
+    : null;
+  const targetPlaces = Array.isArray(places) && places.length
+    ? places
+    : (recordedPlaces ? Object.keys(recordedPlaces) : []);
+  if (targetPlaces.length === 0) {
+    if (op?.startedReplacement) {
+      return {
+        ok: false,
+        reason: 'место не сверено, нужен Deploy',
+        mismatches: ['отсутствуют sha256 мест до начала замен'],
+        activePublication: activePub,
+      };
+    }
+    return { ok: true, reason: null, mismatches: [], activePublication: activePub };
+  }
+  const mismatches = [];
+  for (const placeDir of targetPlaces) {
+    const rec = recordedPlaces?.[placeDir] ?? recordedPlaces?.[path.resolve(placeDir)] ?? null;
+    if (typeof verifyPlace === 'function') {
+      const v = verifyPlace(placeDir, rec, activePub);
+      if (!v || v.ok !== true) mismatches.push(v?.reason ?? placeDir);
+      continue;
+    }
+    if (!rec || typeof rec.sha256 !== 'string') {
+      mismatches.push(`нет эталонного sha256 для ${placeDir}`);
+      continue;
+    }
+    const snap = computePlaceSnapshotSha256(placeDir, { kind: rec.kind ?? 'claude' });
+    if (!snap.ok || snap.sha256 !== rec.sha256) {
+      mismatches.push(snap.ok ? `изменился sha256 места ${placeDir}` : `${placeDir}: ${snap.reason}`);
+    }
+  }
+  if (mismatches.length > 0) {
+    return { ok: false, reason: 'место не сверено, нужен Deploy', mismatches, activePublication: activePub };
+  }
+  return { ok: true, reason: null, mismatches: [], activePublication: activePub };
+}
+
+// Unified read-only «Возврат процесса» decision for U3, role entry, U10, launch guard, M1, and Deploy.
+// Never writes to disk and never invokes a model.
+export function evaluateProcessReturn(root, options = {}) {
+  const status = isOperationDeadReadOnly(root, options);
+  if (!status.exists) {
+    return { applies: false, dead: false, hasReadyAt: false, allowAction: true, operation: null };
+  }
+  if (status.unreadable) {
+    return { applies: false, dead: false, unreadable: true, hasReadyAt: false, allowAction: false, reason: status.reason, operation: null };
+  }
+  if (options.expectedOperationId && status.operation?.id !== options.expectedOperationId) {
+    return { applies: false, dead: false, hasReadyAt: status.hasReadyAt, allowAction: false, reason: 'номер операции не совпадает', operation: status.operation };
+  }
+  if (!status.dead) {
+    return { applies: false, dead: false, hasReadyAt: status.hasReadyAt, allowAction: false, reason: status.reason, operation: status.operation };
+  }
+  const op = status.operation;
+  if (!status.hasReadyAt) {
+    const check = verifyPlacesAgainstActivePublication(root, op, options);
+    if (check.ok) {
+      return {
+        applies: true,
+        dead: true,
+        bootChanged: Boolean(status.bootChanged),
+        hasReadyAt: false,
+        allowAction: true,
+        bypassHoldU3: true,
+        bypassEntryBan: true,
+        bypassOpHalt: true,
+        bypassM1: true,
+        allowLockReclaim: true,
+        activePublication: check.activePublication,
+        reason: null,
+        operation: op,
+      };
+    }
+    return {
+      applies: true,
+      dead: true,
+      bootChanged: Boolean(status.bootChanged),
+      hasReadyAt: false,
+      allowAction: false,
+      bypassHoldU3: false,
+      bypassEntryBan: false,
+      bypassOpHalt: false,
+      bypassM1: false,
+      allowLockReclaim: false,
+      mismatches: check.mismatches,
+      reason: 'место не сверено, нужен Deploy',
+      operation: op,
+    };
+  }
+  // Dead operation WITH readyAt: release is active; next Deploy completes collection/rollback.
+  return {
+    applies: true,
+    dead: true,
+    bootChanged: Boolean(status.bootChanged),
+    hasReadyAt: true,
+    releaseActive: true,
+    awaitingNextDeploy: !op.collected,
+    allowAction: false,
+    reason: 'операция мертва после готовности; сбор закончит следующий Deploy',
+    operation: op,
+  };
+}
+
+// Narrow U3 recovery exception resolving the U6 «Открыто» deadlock for the releasing Mono orchestrator:
+// ONLY when an operation is proven dead WITH readyAt (not yet collected), ONLY for Mono's own
+// releasing orchestrator in work mode, and ONLY for a direct non-chained `node` invocation of
+// `scripts/pack-install.mjs` or `scripts/deploy.mjs` inside the verified ready publication's pack.
+export function isReleasingMonoRecoveryCall({
+  mode,
+  cls,
+  cwd,
+  monoRoot,
+  publication,
+  profile,
+  input,
+}) {
+  if (mode !== 'work' || !cls?.role?.inScope) {
+    return { allow: false, reason: 'не рабочий оркестратор' };
+  }
+  if (input?.tool_name !== 'Bash') {
+    return { allow: false, reason: 'разрешён только запуск восстановления Deploy или установщика' };
+  }
+  const cmd = input?.tool_input?.command;
+  if (typeof cmd !== 'string' || !cmd.trim() || SHELL_META_RE.test(cmd)) {
+    return { allow: false, reason: 'недопустимая команда восстановления' };
+  }
+  const verifiedPack = publication?.packRoots?.[profile];
+  if (typeof verifiedPack !== 'string' || !path.isAbsolute(verifiedPack)) {
+    return { allow: false, reason: 'нет проверенного пакета публикации' };
+  }
+  let realPack;
+  try { realPack = fs.realpathSync(verifiedPack); }
+  catch { return { allow: false, reason: 'недоступен пакет публикации' }; }
+  let ready = null;
+  try {
+    const raw = readRegularFile(path.join(monoRoot, 'workbench/ready.json'));
+    if (!raw || (publication?.readySha256 && claudeReadyDigest(raw) !== publication.readySha256)) {
+      return { allow: false, reason: 'ready.json не совпадает с проверенной публикацией' };
+    }
+    ready = JSON.parse(raw);
+  } catch { return { allow: false, reason: 'не читается ready.json' }; }
+  const monoProduct = (ready?.products ?? []).find(p => p?.binding?.product === 'mono-agent-workflow');
+  const allowedRoots = [
+    ...(monoProduct?.binding?.productRoot ? [monoProduct.binding.productRoot] : []),
+    ...((monoProduct?.binding?.checkouts ?? []).map(c => c.dir)),
+  ].filter(Boolean).map(d => { try { return fs.realpathSync(d); } catch { return path.resolve(d); } });
+  let realCwd = null;
+  try { realCwd = cwd ? fs.realpathSync(cwd) : null; }
+  catch { realCwd = cwd ? path.resolve(cwd) : null; }
+  if (!realCwd || !allowedRoots.some(r => realCwd === r || realCwd.startsWith(r + path.sep))) {
+    return { allow: false, reason: 'исключение восстановления доступно только выпускающему оркестратору Mono' };
+  }
+  const tokens = [];
+  const tokenRe = /'([^']*)'|"([^"]*)"|(\S+)/gu;
+  let m;
+  while ((m = tokenRe.exec(cmd.trim())) !== null) {
+    tokens.push(m[1] ?? m[2] ?? m[3]);
+  }
+  if (tokens.length < 2 || (tokens[0] !== 'node' && !(path.isAbsolute(tokens[0]) && path.basename(tokens[0]) === 'node'))) {
+    return { allow: false, reason: 'команда восстановления должна запускаться напрямую через node' };
+  }
+  let scriptPath;
+  try { scriptPath = fs.realpathSync(path.resolve(realCwd, tokens[1])); }
+  catch { return { allow: false, reason: 'скрипт восстановления не найден' }; }
+  const allowedScripts = [
+    path.join(realPack, 'scripts/pack-install.mjs'),
+    path.join(realPack, 'scripts/deploy.mjs'),
+  ].map(s => { try { return fs.realpathSync(s); } catch { return s; } });
+  if (!allowedScripts.includes(scriptPath)) {
+    return { allow: false, reason: 'разрешён только проверенный pack-install.mjs или deploy.mjs активной публикации' };
+  }
+  return { allow: true, script: scriptPath, packRoot: realPack };
 }

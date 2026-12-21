@@ -3037,6 +3037,32 @@ SHA-256 hashes and rejecting revoked rights before writes. `pack-install.mjs --d
 starts the isolated installer process and returns the operation ID immediately;
 `--operation-status <id>` reads recorded outcome after adoption. Verified by
 `scripts/workbench-rollback.test.mjs`.
+
+### Temporary launchd agent, proven-death locks, and read-only process return (T5)
+
+`scripts/workbench-agent.mjs` runs a temporary user-domain `launchd` agent (`gui/<uid>`,
+plist in `<root>/workbench/op/<opId>/agent.plist` mode `0600`, `KeepAlive: { SuccessfulExit: false }`,
+`ThrottleInterval: 1`, `ProcessType: Interactive`, `LegacyTimers: true`, clean minimal env
+without test hooks or provider keys, no `~/Library/LaunchAgents` and no login autostart).
+It stages a SHA-256-verified copy of the agent and rollback installer, validates U2 clock,
+stale locks, repo/config access and read-only `probeLoginStatus` (with process-group kill on
+30 s timeout in `scripts/login-preflight.mjs`), waits `> ThrottleInterval` before writing its
+ready mark, runs a 30 s U2-clock pulse watchdog child, supports only `close`, `rollback` and
+`collect` modes (no new tag, never calls a model directly), enforces max 3 failures (or active
+holder -> `rollback-incomplete` + exit `0`), and cleans up only after `collected` or closed
+operation (persistent outcome outside opDir first, `launchctl bootout` last with max 3 attempts
+and leftover cleanup on next run). `scripts/runtime.mjs` creates lock files atomically with
+`linkSync` and continuous open descriptors, implements proven-death `reclaimLock` (positive-control
+`lsof` for empty locks/settings locks without `packInstall`/empty `.reclaim` markers, `lockTreeDead`
+for full holders and `packInstall` settings locks, prior boot for group-less `launch.lock`), and
+adds gapless `transferLock` + adopted-lock handoff in `withLock`. `scripts/workbench-operation.mjs`,
+`scripts/workbench-boundary.mjs`, `scripts/workbench.mjs`, `scripts/workbench-install.mjs`,
+`scripts/orchestrator/launch.mjs` and `scripts/orchestrator/task-change.mjs` implement read-only
+process return («Возврат процесса») for dead operations (matching SHA-256 places bypass installer
+`halt`/U3 hold/entry ban without touching owner `halt`; dead operations with `readyAt` allow the
+releasing Mono orchestrator only the verified ready `pack-install.mjs`/`deploy.mjs` recovery call),
+plus post-pause selection re-check for 0.75.1 first transitions. Verified by
+`scripts/workbench-agent.test.mjs`.
 Record for each product and profile the old and new names from the session listing,
 the Handoff and scout models and efforts from their actual calls, the project
 UUID and the rejection. Do not copy chats. Missing proof stops the release.
