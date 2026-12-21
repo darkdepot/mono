@@ -695,9 +695,22 @@ function modelState(config, skillsRoot, host = 'codex') {
   }
   for (const [role, spec] of Object.entries(models.roles)) {
     const override = overrides[role] ?? {};
-    // A named Second Voice without an engine was historically a GPT override on either host.
-    const implicitEngine = spec.hostFamily === 'other' && (override.model !== undefined || override.provider !== undefined)
-      ? models.families[spec.defaultFamily] : defaults[role].engine;
+    // A named Second Voice without an engine was historically a GPT override on either host,
+    // except when the host already defaults to Claude and the override names a Claude model or native provider.
+    const defaultEngine = defaults[role].engine;
+    const isClaudeModel = name => typeof name === 'string' && (
+      /^claude-/u.test(name) ||
+      Object.hasOwn(models.claudeModels ?? {}, name) ||
+      spec.claude?.model === name ||
+      (models.legacyNames?.[role]?.claude ?? []).includes(name)
+    );
+    const keepsClaude = defaultEngine === models.families.claude && (
+      override.model !== undefined
+        ? isClaudeModel(override.model)
+        : override.provider?.id === NATIVE_PROVIDERS[defaultEngine]
+    );
+    const implicitEngine = spec.hostFamily === 'other' && (override.model !== undefined || override.provider !== undefined) && !keepsClaude
+      ? models.families[spec.defaultFamily] : defaultEngine;
     const engine = override.transport === undefined ? override.engine ?? implicitEngine : TRANSPORT_ENGINES[override.transport];
     const family = Object.keys(models.families).find(name => models.families[name] === engine);
     const pack = spec[family];
