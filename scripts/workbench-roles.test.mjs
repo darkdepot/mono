@@ -403,3 +403,25 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   assert.throws(() => antigravityProfile({ packRoots: { antigravity: '/other' } }, home), /не совпадает/);
   assert.equal(antigravityProfile({ packRoots: { claude: '/p', antigravity: agyDir } }, home), 'antigravity');
 });
+
+test('MONO-817 Handoff role allows documented advisory tiny skip while preserving mandatory reviews', t => {
+  const options = fixture(t);
+  const work = buildWorkbenchRoles(options);
+  const text = definitionParts(work.roles.handoff.bytes).body.replace(/\s+/g, ' ');
+  assert.match(text, /skills\/handoff\/references\/review\.md/);
+  assert.match(text, /references\/readiness-gates\.md/);
+  // Mandatory cases remain required and stop before writing if unavailable.
+  assert.match(text, /одна задача любого риска, включая tiny/);
+  assert.match(text, /standard, deep или risky/);
+  assert.match(text, /обеих обязательных проверок того же черновика/);
+  assert.match(text, /если обязательное заключение недоступно, остановись до записи/);
+  assert.match(text, /Разведчики проверяющего не заменяют/);
+  // Advisory skip is restricted to multi-task tiny packages with a recorded reason.
+  assert.match(text, /Пропуск рекомендательной проверки допустим только для пакета из нескольких задач tiny/);
+  assert.match(text, /с зафиксированной причиной пропуска в заметках пакета и «Ревью-гейт» задач/);
+  assert.match(text, /без записанной причины продолжать нельзя/);
+  // Probe mode and other stages do not receive the working Handoff review instructions.
+  const probe = buildWorkbenchRoles({ ...options, mode: 'probe' });
+  assert.doesNotMatch(definitionParts(probe.roles.handoff.bytes).body, /mono:review handoff|рекомендательной проверки/);
+  assert.doesNotMatch(definitionParts(work.roles.discovery.bytes).body, /mono:review handoff|рекомендательной проверки/);
+});
