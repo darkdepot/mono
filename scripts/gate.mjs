@@ -1294,8 +1294,8 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       if (clean) requireThat(request.prRemarks.every(item => clean.prRemarks?.some(old => canonical(old) === canonical(item))),
         "new PR remarks on an accepted head require a code change or a second-model check");
     }
-    if (!cleanReceipts.length) return;
     for (const item of request.prRemarks ?? []) {
+      if (!cleanReceipts.length && item.source === 'ci') continue;
       let changed = false;
       if (item.head !== head) {
         try {

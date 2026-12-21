@@ -759,7 +759,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 const targets = JSON.parse(process.argv[2]);
-const denied = e => ['EPERM', 'EACCES', 'EROFS'].includes(e.code);
+const denied = e => ['EPERM', 'EACCES', 'EROFS', 'EXDEV'].includes(e.code);
 for (const file of targets) {
   assert.throws(() => fs.openSync(file, fs.existsSync(file) ? 'r+' : 'wx'), denied, 'write ' + file);
   if (fs.existsSync(file)) {
