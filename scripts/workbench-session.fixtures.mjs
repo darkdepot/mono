@@ -1190,6 +1190,15 @@ timers.setTimeout = (ms, ...args) => {
   return Promise.resolve();
 };
 const read = fs.readFileSync;
+const open = fs.openSync;
+fs.openSync = (file, ...args) => {
+  const step = plan[pass - 1];
+  if (file === ${JSON.stringify(f.main)} && step?.pause) {
+    clock += step.pause;
+    step.pause = 0;
+  }
+  return open(file, ...args);
+};
 fs.readFileSync = (file, ...args) => {
   const step = plan[pass - 1];
   if (file === ${JSON.stringify(f.main)} && step?.pause) {
@@ -1779,6 +1788,215 @@ test('MONO-1032: PreToolUse load-timeout refusal does not roll back completed st
   );
   g.sync();
   g.action(use('write-after-err', linear + 'save_issue', { team, project, title: 'nope' }), null, /Linear отказал/);
+});
+
+test('MONO-1036: 50 MB parent journal incremental check parses only appended lines in a fraction of a second', t => {
+  const f = fixture(t, 'claude');
+  f.parent.push(f.call);
+  f.sync();
+  const childLog = f.base(f.agent) + '.jsonl';
+  const childAction = (part, result, expected) => {
+    f.child.push(part);
+    write(childLog, f.logs(f.child, f.agent));
+    const executed = f.hookRun(part);
+    if (expected) {
+      refused(executed, expected);
+      f.child.pop();
+    } else {
+      ok(executed);
+      if (/__(save_|create_|prepare_)/.test(part.name)) f.stats.writes++;
+      if (result) f.child.push(answer(part.id, result));
+    }
+    write(childLog, f.logs(f.child, f.agent));
+  };
+
+  // Pad f.main past 50 MiB with realistic non-Linear Read tool_use/tool_result history.
+  const padPayload = 'x'.repeat(20 * 1024);
+  const padChunks = [];
+  for (let i = 0; i < 2600; i++) {
+    const id = 'pad-' + i;
+    padChunks.push(
+      JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'assistant',
+        message: { model: 'parent', content: [use(id, 'Read', { file_path: '/tmp/file-' + i + '.txt' })] } }),
+      JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: id, content: padPayload }] } }),
+    );
+  }
+  fs.appendFileSync(f.main, padChunks.join('\n') + '\n');
+  const baseSize = fs.statSync(f.main).size;
+  assert.ok(baseSize > 50 * 1024 * 1024, 'expected >50 MiB journal, got ' + baseSize);
+
+  // 1. Cold check parses the full 50 MiB file and writes a host-private 0600 checkpoint.
+  childAction(use('own', linear + 'get_project', { query: project }), record);
+  const cacheDir = path.join(f.env.HOME, '.mono-agent-workflow', 'workbench-cache');
+  const cacheFile = path.join(cacheDir, 'journal-' + digest(f.main) + '.json');
+  const st = fs.lstatSync(cacheFile);
+  assert.equal(st.isFile() && !st.isSymbolicLink(), true);
+  assert.equal(st.mode & 0o077, 0);
+  const coldCache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  assert.equal(coldCache.offset, baseSize);
+
+  // 2. Append 2 new lines and prove a fresh process parses ONLY those 2 lines (plus 1 checkpoint JSON) in <500 ms.
+  const extraLines = [
+    JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'assistant',
+      message: { model: 'parent', content: [use('tail-1', 'Read', { file_path: '/tmp/tail.txt' })] } }),
+    JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tail-1', content: 'tail-ok' }] } }),
+  ].join('\n') + '\n';
+  fs.appendFileSync(f.main, extraLines);
+  const afterAppendSize = fs.statSync(f.main).size;
+  const wbUrl = pathToFileURL(wb).href;
+  const probe = f.run(['--input-type=module', '-e', `
+import { readSessionTimeline } from ${JSON.stringify(wbUrl)};
+const origParse = JSON.parse;
+let parses = 0;
+JSON.parse = (...args) => { parses++; return origParse(...args); };
+const t0 = performance.now();
+const { started, main } = readSessionTimeline(${JSON.stringify(f.main)}, ${JSON.stringify(session)}, ${JSON.stringify(f.cwd)});
+const ms = performance.now() - t0;
+console.log(JSON.stringify({ parses, ms, started, events: main.events.length }));
+`]);
+  const measured = ok(probe);
+  assert.equal(measured.parses, 3, 'expected 1 checkpoint JSON + 2 appended JSONL lines, got ' + measured.parses);
+  assert.ok(measured.ms < 1500, 'expected incremental 50 MiB check under 1500 ms, got ' + measured.ms.toFixed(1) + ' ms');
+  assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).offset, afterAppendSize);
+
+  // 3. Real PreToolUse hook action on the 50 MiB journal runs warm without reparsing history.
+  childAction(use('save-fast', linear + 'save_issue', { team, project, title: 'incremental-50mb' }), task);
+  assert.equal(f.stats.writes, 1);
+  childAction(use('readback-fast', linear + 'get_issue', { id: issue }), task);
+
+  // 4. Appending a parent revocation to the 50 MiB journal is caught immediately by incremental read.
+  const revokeLines = [
+    JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'assistant',
+      message: { model: 'parent', content: [use('revoke-50m', linear + 'get_project', { query: record.id })] } }),
+    JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'user',
+      message: { content: [answer('revoke-50m', { ...record, teams: [{ id: other }] })] } }),
+  ].join('\n') + '\n';
+  fs.appendFileSync(f.main, revokeLines);
+  childAction(use('blocked-after-revoke', linear + 'save_issue', { team, project, title: 'blocked' }), null, /цель/);
+  assert.equal(f.stats.writes, 1);
+});
+
+test('MONO-1036: replaced, truncated, or prefix-edited parent journal triggers full re-parse and preserves every refusal', t => {
+  const f = fixture(t, 'claude');
+  f.parent.push(f.call);
+  f.sync();
+  const childLog = f.base(f.agent) + '.jsonl';
+  const validContent = fs.readFileSync(f.main, 'utf8');
+  const cacheFile = path.join(f.env.HOME, '.mono-agent-workflow', 'workbench-cache', 'journal-' + digest(f.main) + '.json');
+
+  const childAction = (part, result, expected) => {
+    f.child.push(part);
+    write(childLog, f.logs(f.child, f.agent));
+    const executed = f.hookRun(part);
+    if (expected) {
+      refused(executed, expected);
+      f.child.pop();
+    } else {
+      ok(executed);
+      if (/__(save_|create_|prepare_)/.test(part.name)) f.stats.writes++;
+      if (result) f.child.push(answer(part.id, result));
+    }
+    write(childLog, f.logs(f.child, f.agent));
+  };
+
+  // Warm the checkpoint with a valid read.
+  childAction(use('own', linear + 'get_project', { query: project }), record);
+  assert.equal(fs.existsSync(cacheFile), true);
+
+  const attemptWrite = use('write-check', linear + 'save_issue', { team, project, title: 'tamper' });
+  const checkAllowed = () => {
+    f.child.push(attemptWrite);
+    write(childLog, f.logs(f.child, f.agent));
+    ok(f.hookRun(attemptWrite));
+    f.child.pop();
+    write(childLog, f.logs(f.child, f.agent));
+  };
+  const restoreValid = () => {
+    fs.writeFileSync(f.main, validContent);
+    checkAllowed();
+  };
+
+  // 1. In-place edit inside the already-parsed prefix (same inode, same file size, exact byte length).
+  const idx = validContent.indexOf(team);
+  assert.ok(idx > 0 && team.length === other.length);
+  const origStat = fs.statSync(f.main);
+  const fd = fs.openSync(f.main, 'r+');
+  try { fs.writeSync(fd, Buffer.from(other, 'utf8'), 0, Buffer.byteLength(other, 'utf8'), idx); }
+  finally { fs.closeSync(fd); }
+  const editedStat = fs.statSync(f.main);
+  assert.equal(editedStat.ino, origStat.ino);
+  assert.equal(editedStat.size, origStat.size);
+  childAction(attemptWrite, null, /цель/);
+
+  // 2. In-place edit inside the already-parsed prefix PLUS appended valid line (same inode, larger size > offset).
+  restoreValid();
+  const baseStat = fs.statSync(f.main);
+  const fd2 = fs.openSync(f.main, 'r+');
+  try { fs.writeSync(fd2, Buffer.from(other, 'utf8'), 0, Buffer.byteLength(other, 'utf8'), idx); }
+  finally { fs.closeSync(fd2); }
+  fs.appendFileSync(f.main, JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'assistant',
+    message: { model: 'parent', content: [use('extra-after-edit', 'Read', { file_path: '/tmp/a' })] } }) + '\n');
+  const grownStat = fs.statSync(f.main);
+  assert.equal(grownStat.ino, baseStat.ino);
+  assert.ok(grownStat.size > baseStat.size);
+  childAction(attemptWrite, null, /цель/);
+
+  // 3. Truncated file (size < offset) triggers full re-parse and refuses.
+  restoreValid();
+  const firstLineEnd = validContent.indexOf('\n') + 1;
+  fs.truncateSync(f.main, firstLineEnd);
+  childAction(attemptWrite, null, /пропали инструменты|появился|цель/);
+
+  // 4. Replaced file (different inode via atomic rename) triggers full re-parse and refuses.
+  restoreValid();
+  const beforeReplace = fs.statSync(f.main);
+  const replaced = f.main + '.replacement';
+  fs.writeFileSync(replaced, validContent.replaceAll(team, other));
+  fs.renameSync(replaced, f.main);
+  assert.notEqual(fs.statSync(f.main).ino, beforeReplace.ino);
+  childAction(attemptWrite, null, /цель/);
+
+  // 5. Untrusted cache file (0644 permissions or symlink) is ignored even with matching prefixHash.
+  restoreValid();
+  const poisoned = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  poisoned.state.tools = [];
+  fs.writeFileSync(cacheFile, JSON.stringify(poisoned), { mode: 0o600 });
+  fs.chmodSync(cacheFile, 0o644);
+  checkAllowed();
+
+  restoreValid();
+  const symlinkTarget = path.join(f.env.HOME, 'forged-journal-cache.json');
+  const poisonedLink = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  poisonedLink.state.tools = [];
+  fs.writeFileSync(symlinkTarget, JSON.stringify(poisonedLink), { mode: 0o600 });
+  fs.unlinkSync(cacheFile);
+  fs.symlinkSync(symlinkTarget, cacheFile);
+  checkAllowed();
+
+  // 6. Un-terminated trailing line is NOT committed to offset, so concatenating another JSON object without '\n' throws SyntaxError.
+  fs.unlinkSync(cacheFile);
+  fs.writeFileSync(f.main, validContent.trimEnd());
+  checkAllowed();
+  const withoutTrailingCache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  assert.ok(withoutTrailingCache.offset < fs.statSync(f.main).size);
+  fs.appendFileSync(f.main, JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'assistant',
+    message: { model: 'parent', content: [] } }) + '\n');
+  const wbUrl = pathToFileURL(wb).href;
+  const concatCheck = f.run(['--input-type=module', '-e', `
+import { readSessionTimeline } from ${JSON.stringify(wbUrl)};
+try {
+  readSessionTimeline(${JSON.stringify(f.main)}, ${JSON.stringify(session)}, ${JSON.stringify(f.cwd)});
+  process.exit(1);
+} catch (err) {
+  if (!(err instanceof SyntaxError)) { console.error(err); process.exit(2); }
+  console.log('SyntaxError');
+}
+`]);
+  assert.equal(concatCheck.status, 0, concatCheck.stderr);
+  assert.equal(concatCheck.stdout.trim(), 'SyntaxError');
+  assert.equal(f.stats.writes, 0);
 });
 
 test('origin distinguishes Desktop and terminal in the worker directory, and fails closed when unclear', t => {

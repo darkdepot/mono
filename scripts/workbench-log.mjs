@@ -49,23 +49,196 @@ export function successfulHandback(reply, requireDelivery = false) {
   } catch { return !requireDelivery; }
 }
 
-export function timeline(rows, session, cwd, agentId, role) {
-  const tools = new Set(), agents = new Set(), ids = new Set(), results = new Set();
-  const events = [], instructions = [], summaries = [];
-  const checkedDirs = new Set([cwd]);
-  let compact, restored = false, lastDir = cwd;
+const PARENT_TIMELINE_VERSION = 1;
+const parentCallKind = name => typeof name !== 'string' ? null
+  : name.startsWith(linear) ? 'linear'
+  : ['Agent', 'Task'].includes(name) ? 'agent'
+  : name === 'SendMessage' ? 'send'
+  : null;
+
+const isStringArray = value => Array.isArray(value) && value.every(item => typeof item === 'string');
+
+export function verifyParentCheckedDirs(cwd, checkedDirs) {
+  if (!isStringArray(checkedDirs)) return false;
+  for (const dir of checkedDirs) {
+    if (dir !== cwd && !localHistory(cwd, dir)) return false;
+  }
+  return true;
+}
+
+function restoreParentCheckpoint(cwd, checkpoint) {
+  if (!checkpoint || typeof checkpoint !== 'object' || checkpoint.version !== PARENT_TIMELINE_VERSION) return null;
+  if (typeof checkpoint.hasTimestamp !== 'boolean' || typeof checkpoint.lastDir !== 'string') return null;
+  if (!Number.isSafeInteger(checkpoint.rowCount) || checkpoint.rowCount < 0) return null;
+  if (!isStringArray(checkpoint.checkedDirs) || !isStringArray(checkpoint.tools) ||
+      !isStringArray(checkpoint.agents) || !isStringArray(checkpoint.results)) return null;
+  if (!Array.isArray(checkpoint.summaries) || !checkpoint.summaries.every(i => Number.isSafeInteger(i) && i >= 0)) return null;
+  if (!Array.isArray(checkpoint.catalogs) || !Array.isArray(checkpoint.events) || !Array.isArray(checkpoint.keptCalls)) return null;
+  if (!verifyParentCheckedDirs(cwd, checkpoint.checkedDirs)) return null;
+
+  const catalogs = [];
+  for (let i = 0; i < checkpoint.catalogs.length; i++) {
+    const entry = checkpoint.catalogs[i];
+    if (!entry || typeof entry !== 'object') return null;
+    if (i === 0) {
+      if (!isStringArray(entry.tools) || !isStringArray(entry.agents)) return null;
+      catalogs.push({ tools: new Set(entry.tools), agents: new Set(entry.agents), index: 0 });
+    } else {
+      if (!isStringArray(entry.addTools) || !isStringArray(entry.delTools) ||
+          !isStringArray(entry.addAgents) || !isStringArray(entry.delAgents)) return null;
+      const prev = catalogs[i - 1];
+      const nextTools = new Set(prev.tools);
+      for (const name of entry.delTools) nextTools.delete(name);
+      for (const name of entry.addTools) nextTools.add(name);
+      const nextAgents = new Set(prev.agents);
+      for (const name of entry.delAgents) nextAgents.delete(name);
+      for (const name of entry.addAgents) nextAgents.add(name);
+      catalogs.push({ tools: nextTools, agents: nextAgents, index: i });
+    }
+  }
+  const keptCalls = new Map();
+  for (const pair of checkpoint.keptCalls) {
+    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' ||
+        !['linear', 'agent', 'send'].includes(pair[1])) return null;
+    keptCalls.set(pair[0], pair[1]);
+  }
+  const ids = new Set();
+  const results = new Set(checkpoint.results);
+  const events = [];
+  const serializedEvents = [];
+  for (const entry of checkpoint.events) {
+    if (!entry || typeof entry !== 'object') return null;
+    if (entry.type === 'disconnect') {
+      const ev = { type: 'disconnect' };
+      events.push(ev);
+      serializedEvents.push(ev);
+      continue;
+    }
+    if (entry.type === 'tool_use') {
+      if (typeof entry.id !== 'string' || !entry.id || typeof entry.name !== 'string' ||
+          !entry.row || typeof entry.row !== 'object') return null;
+      if (ids.has(entry.id)) return null;
+      ids.add(entry.id);
+      const kind = parentCallKind(entry.name);
+      if (kind) {
+        if (keptCalls.get(entry.id) !== kind || !Number.isInteger(entry.catalog) ||
+            entry.catalog < 0 || entry.catalog >= catalogs.length) return null;
+        const snap = catalogs[entry.catalog];
+        events.push({ type: 'tool_use', id: entry.id, name: entry.name, input: entry.input,
+          tools: snap.tools, agents: snap.agents, row: entry.row });
+        serializedEvents.push(entry);
+      } else {
+        if (entry.catalog !== undefined || keptCalls.has(entry.id)) return null;
+        const stub = { type: 'tool_use', id: entry.id, name: entry.name, input: {}, row: entry.row };
+        events.push(stub);
+        serializedEvents.push(stub);
+      }
+      continue;
+    }
+    if (entry.type === 'tool_result') {
+      if (typeof entry.tool_use_id !== 'string' || !entry.tool_use_id ||
+          !results.has(entry.tool_use_id) || !entry.row || typeof entry.row !== 'object') return null;
+      events.push(entry);
+      serializedEvents.push(entry);
+      continue;
+    }
+    return null;
+  }
+  const tools = new Set(checkpoint.tools);
+  const agents = new Set(checkpoint.agents);
+  let currentCatalogIndex = Number.isInteger(checkpoint.currentCatalog) &&
+    checkpoint.currentCatalog >= 0 && checkpoint.currentCatalog < catalogs.length
+    ? checkpoint.currentCatalog : -1;
+  if (currentCatalogIndex >= 0 &&
+      (!isDeepStrictEqual(catalogs[currentCatalogIndex].tools, tools) ||
+       !isDeepStrictEqual(catalogs[currentCatalogIndex].agents, agents))) {
+    currentCatalogIndex = -1;
+  }
+  return {
+    hasTimestamp: checkpoint.hasTimestamp,
+    firstTimestamp: checkpoint.firstTimestamp,
+    lastDir: checkpoint.lastDir,
+    checkedDirs: new Set([cwd, ...checkpoint.checkedDirs]),
+    tools,
+    agents,
+    catalogs,
+    currentCatalogIndex,
+    ids,
+    results,
+    keptCalls,
+    events,
+    serializedEvents,
+    rowCount: checkpoint.rowCount,
+    summaries: [...checkpoint.summaries],
+  };
+}
+
+function createTimelineState(session, cwd, agentId, role, { compactEvents = false, restoredState = null } = {}) {
+  const keepRows = !compactEvents;
+  const tools = restoredState ? restoredState.tools : new Set();
+  const agents = restoredState ? restoredState.agents : new Set();
+  const ids = restoredState ? restoredState.ids : new Set();
+  const results = restoredState ? restoredState.results : new Set();
+  const keptCalls = restoredState ? restoredState.keptCalls : new Map();
+  const catalogs = restoredState ? restoredState.catalogs : [];
+  let currentCatalogIndex = restoredState ? restoredState.currentCatalogIndex : -1;
+  let toolsSnap = null, agentsSnap = null;
+  const rows = keepRows ? [] : null;
+  const events = restoredState ? restoredState.events : [];
+  const serializedEvents = compactEvents ? (restoredState ? restoredState.serializedEvents : []) : null;
+  const instructions = [];
+  const summaries = restoredState ? restoredState.summaries : [];
+  const checkedDirs = restoredState ? restoredState.checkedDirs : new Set([cwd]);
+  let compact, restored = false;
+  let lastDir = restoredState ? restoredState.lastDir : cwd;
+  let rowCount = restoredState ? restoredState.rowCount : 0;
+  let hasTimestamp = restoredState ? restoredState.hasTimestamp : false;
+  let firstTimestamp = restoredState ? restoredState.firstTimestamp : undefined;
+
+  function invalidateCatalog() {
+    currentCatalogIndex = -1;
+    toolsSnap = null;
+    agentsSnap = null;
+  }
+
+  function currentCatalog() {
+    if (compactEvents) {
+      if (currentCatalogIndex === -1) {
+        currentCatalogIndex = catalogs.length;
+        catalogs.push({ tools: new Set(tools), agents: new Set(agents), index: currentCatalogIndex });
+      }
+      return catalogs[currentCatalogIndex];
+    }
+    if (!toolsSnap) toolsSnap = new Set(tools);
+    if (!agentsSnap) agentsSnap = new Set(agents);
+    return { tools: toolsSnap, agents: agentsSnap };
+  }
+
+  function pushDisconnect() {
+    const ev = { type: 'disconnect' };
+    events.push(ev);
+    if (compactEvents) serializedEvents.push(ev);
+  }
+
   function finishCompact() {
     if (!compact.disconnected && [...compact.linearTools].some(name => !tools.has(name))) {
-      events.push({ type: 'disconnect' });
+      pushDisconnect();
     }
     restored = Boolean(role);
     compact = undefined;
   }
-  for (const row of rows) {
+
+  function feed(row) {
+    const rowIndex = rowCount++;
+    if (!hasTimestamp && row.timestamp) {
+      hasTimestamp = true;
+      firstTimestamp = row.timestamp;
+    }
+    if (keepRows) rows.push(row);
     const delta = row.type === 'attachment' ? row.attachment : row;
     const listing = delta?.type === 'agent_listing_delta', catalog = delta?.type === 'deferred_tools_delta';
     const boundary = row.type === 'system' && row.subtype === 'compact_boundary';
-    if (!boundary && !listing && !catalog && !['assistant', 'user'].includes(row.type)) continue;
+    if (!boundary && !listing && !catalog && !['assistant', 'user'].includes(row.type)) return;
     need((row.sessionId ?? row.session_id) === session && (row.agentId ?? undefined) === agentId,
       'другая сессия, папка или помощник в журнале');
     if (!checkedDirs.has(row.cwd)) {
@@ -87,15 +260,16 @@ export function timeline(rows, session, cwd, agentId, role) {
       restored = false;
       tools.clear();
       agents.clear();
-      continue;
+      invalidateCatalog();
+      return;
     }
     if (compact && !compact.summary && row.type === 'user' && row.isCompactSummary === true &&
         calls(row).every(part => part.type === 'text')) {
       compact.summary = true;
-      summaries.push(rows.indexOf(row));
-      continue;
+      summaries.push(rowIndex);
+      return;
     }
-    if (compact && row.type === 'user' && hostNotice(row) && calls(row).every(part => part.type === 'text')) continue;
+    if (compact && row.type === 'user' && hostNotice(row) && calls(row).every(part => part.type === 'text')) return;
     if (compact?.optionalListing && !catalog && !listing) finishCompact();
     if (compact) need(compact.summary && (catalog || listing), 'нет полного каталога после сжатия');
     if (listing || catalog) {
@@ -131,15 +305,16 @@ export function timeline(rows, session, cwd, agentId, role) {
       const removedLinear = catalog && removed.some(name => name.startsWith(linear));
       if (removedLinear) {
         if (compact) compact.disconnected = true;
-        events.push({ type: 'disconnect' });
+        pushDisconnect();
       }
       for (const name of removed) set.delete(name);
       for (const name of added) {
         need((!set.has(name) && !removed.includes(name)) || !wbName(name), 'неоднозначное определение роли');
         set.add(name);
       }
+      if (added.length || removed.length) invalidateCatalog();
       if (closing) finishCompact();
-      continue;
+      return;
     }
     if (agentId && userText(row).trim()) {
       instructions.push(row);
@@ -149,18 +324,110 @@ export function timeline(rows, session, cwd, agentId, role) {
       if (row.type === 'assistant' && part.type === 'tool_use') {
         need(part.id && !ids.has(part.id) && row.message.model !== '<synthetic>', 'неоднозначный вызов');
         ids.add(part.id);
-        events.push({ ...part, tools: new Set(tools), agents: new Set(agents), row });
+        if (compactEvents) {
+          const kind = parentCallKind(part.name);
+          if (kind) {
+            const snap = currentCatalog();
+            keptCalls.set(part.id, kind);
+            const rowMeta = { cwd: row.cwd, timestamp: row.timestamp };
+            events.push({ type: 'tool_use', id: part.id, name: part.name, input: part.input,
+              tools: snap.tools, agents: snap.agents, row: rowMeta });
+            serializedEvents.push({ type: 'tool_use', id: part.id, name: part.name, input: part.input,
+              catalog: snap.index, row: rowMeta });
+          } else {
+            const stub = { type: 'tool_use', id: part.id, name: part.name, input: {}, row: { timestamp: row.timestamp } };
+            events.push(stub);
+            serializedEvents.push(stub);
+          }
+        } else {
+          const snap = currentCatalog();
+          events.push({ ...part, tools: snap.tools, agents: snap.agents, row });
+        }
       } else if (row.type === 'user' && part.type === 'tool_result') {
         need(part.tool_use_id && !results.has(part.tool_use_id), 'неоднозначный результат вызова');
         results.add(part.tool_use_id);
-        events.push({ ...part, row });
+        if (compactEvents) {
+          const kind = keptCalls.get(part.tool_use_id);
+          if (kind === 'linear' || kind === 'send' || !ids.has(part.tool_use_id)) {
+            const item = { type: 'tool_result', tool_use_id: part.tool_use_id,
+              ...(part.is_error !== undefined ? { is_error: part.is_error } : {}),
+              ...(part.content !== undefined ? { content: part.content } : {}),
+              row: { cwd: row.cwd, timestamp: row.timestamp } };
+            events.push(item);
+            serializedEvents.push(item);
+          } else if (kind === 'agent') {
+            const item = { type: 'tool_result', tool_use_id: part.tool_use_id,
+              ...(part.is_error !== undefined ? { is_error: part.is_error } : {}),
+              row: { cwd: row.cwd, timestamp: row.timestamp } };
+            events.push(item);
+            serializedEvents.push(item);
+          }
+        } else {
+          events.push({ ...part, row });
+        }
       }
     }
   }
-  if (compact?.optionalListing) finishCompact();
-  need(lastDir === cwd, 'вернитесь в папку запуска Workbench');
-  need(!compact, 'нет полного каталога после сжатия');
-  return { rows, events, tools, agents, instructions, summaries };
+
+  function canCheckpoint() {
+    return compactEvents && !compact && hasTimestamp;
+  }
+
+  function snapshot() {
+    const encodedCatalogs = catalogs.map((entry, idx) => {
+      if (idx === 0) return { tools: [...entry.tools], agents: [...entry.agents] };
+      const prev = catalogs[idx - 1];
+      return {
+        addTools: [...entry.tools].filter(name => !prev.tools.has(name)),
+        delTools: [...prev.tools].filter(name => !entry.tools.has(name)),
+        addAgents: [...entry.agents].filter(name => !prev.agents.has(name)),
+        delAgents: [...prev.agents].filter(name => !entry.agents.has(name)),
+      };
+    });
+    return {
+      version: PARENT_TIMELINE_VERSION,
+      hasTimestamp,
+      firstTimestamp: firstTimestamp ?? null,
+      lastDir,
+      checkedDirs: [...checkedDirs],
+      tools: [...tools],
+      agents: [...agents],
+      catalogs: encodedCatalogs,
+      currentCatalog: currentCatalogIndex,
+      results: [...results],
+      keptCalls: [...keptCalls.entries()],
+      events: [...serializedEvents],
+      rowCount,
+      summaries: [...summaries],
+    };
+  }
+
+  function finish() {
+    if (compact?.optionalListing) finishCompact();
+    need(lastDir === cwd, 'вернитесь в папку запуска Workbench');
+    need(!compact, 'нет полного каталога после сжатия');
+    const main = keepRows
+      ? { rows, events, tools, agents, instructions, summaries }
+      : { events, tools, agents, instructions, summaries };
+    return { started: hasTimestamp ? Date.parse(firstTimestamp) : NaN, main };
+  }
+
+  return { feed, canCheckpoint, snapshot, finish };
+}
+
+export function createParentTimeline(session, cwd, checkpoint = null) {
+  if (checkpoint !== null) {
+    const restored = restoreParentCheckpoint(cwd, checkpoint);
+    if (!restored) return null;
+    return createTimelineState(session, cwd, undefined, undefined, { compactEvents: true, restoredState: restored });
+  }
+  return createTimelineState(session, cwd, undefined, undefined, { compactEvents: true });
+}
+
+export function timeline(rows, session, cwd, agentId, role) {
+  const state = createTimelineState(session, cwd, agentId, role, { compactEvents: false });
+  for (const row of rows) state.feed(row);
+  return state.finish().main;
 }
 
 export function exactCall(log, id, input) {

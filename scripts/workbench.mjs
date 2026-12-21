@@ -1,6 +1,7 @@
 // Workbench launch, PreToolUse and completion share one session check.
 // The installer owns ready.json, both immutable bundles and the journal.
 // This consumer never writes transcripts, answers or session state.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,8 +9,8 @@ import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { checkWorkbenchRole } from './workbench-roles.mjs';
-import { home, root, probeRoot, hostKind, workbenchSession, processBudget, diagnostic, GUARD_JOURNAL_WAIT_MS, JOURNAL_TIMEOUT_REASON, PROCESS_BUDGET_MS } from './workbench-host.mjs';
-import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, qaHistory, requireTools, timeline } from './workbench-log.mjs';
+import { home, root, probeRoot, hostKind, workbenchSession, processBudget, diagnostic, GUARD_JOURNAL_WAIT_MS, JOURNAL_TIMEOUT_REASON, PROCESS_BUDGET_MS, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
+import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, qaHistory, requireTools, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
 import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication, verifiedQaPublicationStart } from './qa-publication.mjs';
 import { isWrite, linearScope, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
@@ -75,14 +76,187 @@ function uniqueDefinition(ctx, name) {
   return { role, file };
 }
 
-function readSessionTimeline(file, session, cwd, expectedStart) {
-  const rows = journal(file);
-  const started = Date.parse(rows.find(row => row.timestamp)?.timestamp);
+const JOURNAL_CACHE_VERSION = 1;
+const JOURNAL_CHUNK_BYTES = 1024 * 1024;
+const JOURNAL_MAX_CACHE_FILES = 32;
+const parentJournalMemory = new Map();
+
+function feedChunkLines(buf, state) {
+  let pos = 0;
+  while (pos < buf.length) {
+    const nl = buf.indexOf(0x0a, pos);
+    const end = nl === -1 ? buf.length : nl;
+    const line = buf.toString('utf8', pos, end);
+    if (line.trim()) state.feed(JSON.parse(line));
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+}
+
+function hashPrefix(fd, offset) {
+  const hash = crypto.createHash('sha256');
+  const buf = Buffer.allocUnsafe(Math.min(JOURNAL_CHUNK_BYTES, Math.max(offset, 1)));
+  let pos = 0;
+  while (pos < offset) {
+    const want = Math.min(buf.length, offset - pos);
+    const n = fs.readSync(fd, buf, 0, want, pos);
+    if (n <= 0) return null;
+    hash.update(buf.subarray(0, n));
+    pos += n;
+  }
+  return hash;
+}
+
+function readTail(fd, startPos, expectedSize) {
+  const parts = [];
+  let pos = startPos;
+  const chunkSize = Math.min(JOURNAL_CHUNK_BYTES, Math.max(expectedSize - startPos, 65536));
+  for (;;) {
+    const buf = Buffer.allocUnsafe(chunkSize);
+    const n = fs.readSync(fd, buf, 0, buf.length, pos);
+    if (n <= 0) break;
+    parts.push(n === buf.length ? buf : buf.subarray(0, n));
+    pos += n;
+  }
+  return parts.length === 0 ? Buffer.alloc(0) : parts.length === 1 ? parts[0] : Buffer.concat(parts);
+}
+
+function finishParentTimeline(state, expectedStart) {
+  const { started, main } = state.finish();
   need(Number.isFinite(started) && started <= Date.now() &&
     (expectedStart === undefined || started === expectedStart), 'не подтверждено начало сессии');
-  const main = timeline(rows, session, cwd);
   need([...main.tools].some(name => name.startsWith('mcp__linear__')), 'пропали инструменты Workbench');
   return { started, main };
+}
+
+function validJournalRecord(record, file, session, cwd, fdStat) {
+  return !!record && typeof record === 'object' &&
+    record.version === JOURNAL_CACHE_VERSION &&
+    record.file === file && record.session === session && record.cwd === cwd &&
+    record.dev === fdStat.dev && record.ino === fdStat.ino &&
+    Number.isSafeInteger(record.offset) && record.offset > 0 && record.offset <= fdStat.size &&
+    typeof record.prefixHash === 'string' && /^[0-9a-f]{64}$/.test(record.prefixHash);
+}
+
+export function readSessionTimeline(file, session, cwd, expectedStart) {
+  const info = stat(file);
+  need(info?.isFile() && fs.realpathSync(file) === file,
+    'нет обычного файла, подготовленного до старта сессии');
+  const cacheName = 'journal-' + digest(file) + '.json';
+  const fd = fs.openSync(file, 'r');
+  try {
+    const fdStat = fs.fstatSync(fd);
+    need(fdStat.isFile() && fdStat.dev === info.dev && fdStat.ino === info.ino,
+      'нет обычного файла, подготовленного до старта сессии');
+
+    const mem = parentJournalMemory.get(file);
+    const candidate = validJournalRecord(mem, file, session, cwd, fdStat)
+      ? { record: mem, fromMemory: true }
+      : { record: readTrustedCache(cacheName), fromMemory: false };
+
+    if (validJournalRecord(candidate.record, file, session, cwd, fdStat)) {
+      const cp = candidate.record;
+      const hash = hashPrefix(fd, cp.offset);
+      if (hash && hash.copy().digest('hex') === cp.prefixHash) {
+        const tail = readTail(fd, cp.offset, fdStat.size);
+        if (tail.length === 0) {
+          if (candidate.fromMemory && cp.main && verifyParentCheckedDirs(cwd, cp.state.checkedDirs)) {
+            need(Number.isFinite(cp.started) && cp.started <= Date.now() &&
+              (expectedStart === undefined || cp.started === expectedStart), 'не подтверждено начало сессии');
+            need([...cp.main.tools].some(name => name.startsWith('mcp__linear__')), 'пропали инструменты Workbench');
+            return { started: cp.started, main: cp.main };
+          }
+          const restored = createParentTimeline(session, cwd, cp.state);
+          if (restored) {
+            const result = finishParentTimeline(restored, expectedStart);
+            parentJournalMemory.set(file, { ...cp, started: result.started, main: result.main });
+            return result;
+          }
+        } else {
+          const restored = createParentTimeline(session, cwd, cp.state);
+          if (restored) {
+            const lastNl = tail.lastIndexOf(0x0a);
+            let commitOffset = cp.offset;
+            let commitHash = cp.prefixHash;
+            let preTrailingSnap = null;
+            if (lastNl >= 0) {
+              const committed = tail.subarray(0, lastNl + 1);
+              feedChunkLines(committed, restored);
+              if (restored.canCheckpoint()) {
+                commitOffset = cp.offset + lastNl + 1;
+                hash.update(committed);
+                commitHash = hash.digest('hex');
+                if (lastNl + 1 < tail.length) preTrailingSnap = restored.snapshot();
+              }
+            }
+            if (lastNl + 1 < tail.length) feedChunkLines(tail.subarray(lastNl + 1), restored);
+            const result = finishParentTimeline(restored, expectedStart);
+            if (commitOffset > cp.offset) {
+              const snap = lastNl + 1 < tail.length
+                ? preTrailingSnap
+                : (restored.canCheckpoint() ? restored.snapshot() : null);
+              if (snap) {
+                const record = { version: JOURNAL_CACHE_VERSION, file, session, cwd,
+                  dev: fdStat.dev, ino: fdStat.ino, offset: commitOffset, prefixHash: commitHash, state: snap };
+                parentJournalMemory.set(file, { ...record, started: result.started,
+                  main: lastNl + 1 === tail.length ? result.main : null });
+                writeTrustedCache(cacheName, record, { prunePrefix: 'journal-', maxFiles: JOURNAL_MAX_CACHE_FILES });
+              }
+            }
+            return result;
+          }
+        }
+      }
+    }
+
+    // Full streaming read fallback (cold start, replaced/truncated file, or tampered prefix).
+    parentJournalMemory.delete(file);
+    const state = createParentTimeline(session, cwd);
+    const hash = crypto.createHash('sha256');
+    const readBuf = Buffer.allocUnsafe(Math.min(JOURNAL_CHUNK_BYTES, Math.max(fdStat.size, 65536)));
+    let pos = 0, committedOffset = 0, carryParts = [];
+    for (;;) {
+      const n = fs.readSync(fd, readBuf, 0, readBuf.length, pos);
+      if (n <= 0) break;
+      pos += n;
+      const chunk = readBuf.subarray(0, n);
+      const lastNl = chunk.lastIndexOf(0x0a);
+      if (lastNl === -1) {
+        carryParts.push(Buffer.from(chunk));
+        continue;
+      }
+      const head = chunk.subarray(0, lastNl + 1);
+      const complete = carryParts.length ? Buffer.concat([...carryParts, head]) : head;
+      carryParts = lastNl + 1 < n ? [Buffer.from(chunk.subarray(lastNl + 1))] : [];
+      hash.update(complete);
+      committedOffset += complete.length;
+      feedChunkLines(complete, state);
+    }
+    const trailing = carryParts.length ? Buffer.concat(carryParts) : Buffer.alloc(0);
+    let preTrailingSnap = null, preTrailingHash = null;
+    if (trailing.length > 0) {
+      if (committedOffset > 0 && state.canCheckpoint()) {
+        preTrailingSnap = state.snapshot();
+        preTrailingHash = hash.digest('hex');
+      }
+      feedChunkLines(trailing, state);
+    }
+    const result = finishParentTimeline(state, expectedStart);
+    if (committedOffset > 0) {
+      const snap = trailing.length > 0 ? preTrailingSnap : (state.canCheckpoint() ? state.snapshot() : null);
+      if (snap) {
+        const prefixHash = trailing.length > 0 ? preTrailingHash : hash.digest('hex');
+        const record = { version: JOURNAL_CACHE_VERSION, file, session, cwd,
+          dev: fdStat.dev, ino: fdStat.ino, offset: committedOffset, prefixHash, state: snap };
+        parentJournalMemory.set(file, { ...record, started: result.started,
+          main: trailing.length === 0 ? result.main : null });
+        writeTrustedCache(cacheName, record, { prunePrefix: 'journal-', maxFiles: JOURNAL_MAX_CACHE_FILES });
+      }
+    }
+    return result;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function refreshContext(ctx) {

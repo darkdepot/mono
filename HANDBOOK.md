@@ -2838,7 +2838,11 @@ identifier, live `CDHash` from `codesign -dv`, and on-disk executable identity
 (`realpath`, `dev`, `ino`, `size`, `mtimeMs`, `ctimeMs`); any change or expiry
 forces a full `codesign --verify`. A host-fingerprinted `PreToolUse` load-timeout
 refusal never rolls back or poisons prior stage steps in append-only journal
-replay. A timeout names the slow utility. Check the session log and Linear
+replay. The parent session journal is parsed incrementally from the last
+committed newline via a host-private checkpoint (`~/.mono-agent-workflow/workbench-cache/journal-*.json`,
+`0600`/`0700`, non-symlink) bound to file path, session, working directory,
+`dev`/`ino`, byte offset, and full-prefix SHA-256; replacing, truncating, or
+editing any already-parsed bytes falls back to a full re-parse from byte 0. A timeout names the slow utility. Check the session log and Linear
 before resuming. Mono never replays the action.
 
 Use [the parent and role commands](references/workbench.md). For isolated

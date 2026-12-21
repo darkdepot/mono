@@ -161,6 +161,55 @@ function isTrustedCacheFile(file) {
   return true;
 }
 
+const validCacheName = name => typeof name === 'string' && name.length > 0 &&
+  !/[/\\]/.test(name) && name !== '.' && name !== '..';
+
+export function readTrustedCache(name) {
+  if (!validCacheName(name)) return null;
+  try {
+    const file = path.join(cacheDir, name);
+    if (!isTrustedDir(cacheRoot) || !isTrustedDir(cacheDir, true) || !isTrustedCacheFile(file)) return null;
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function writeTrustedCache(name, payload, { prunePrefix, maxFiles } = {}) {
+  if (!validCacheName(name)) return;
+  let temp;
+  try {
+    if (!isTrustedDir(cacheRoot)) return;
+    if (!fs.lstatSync(cacheDir, { throwIfNoEntry: false })) fs.mkdirSync(cacheDir, { mode: 0o700 });
+    if (!isTrustedDir(cacheDir, true)) return;
+    const file = path.join(cacheDir, name);
+    temp = path.join(cacheDir, `${name}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+    fs.writeFileSync(temp, JSON.stringify(payload), { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temp, file);
+    temp = undefined;
+    if (prunePrefix && Number.isInteger(maxFiles) && maxFiles > 0) {
+      const siblings = fs.readdirSync(cacheDir)
+        .filter(entry => entry.startsWith(prunePrefix) && entry.endsWith('.json') && entry !== name)
+        .map(entry => {
+          const full = path.join(cacheDir, entry);
+          const st = fs.lstatSync(full, { throwIfNoEntry: false });
+          return st && !st.isSymbolicLink() && st.isFile() ? { full, mtimeMs: st.mtimeMs } : null;
+        })
+        .filter(Boolean);
+      if (siblings.length >= maxFiles) {
+        siblings.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        for (const old of siblings.slice(0, siblings.length - maxFiles + 1)) {
+          try { fs.unlinkSync(old.full); } catch {}
+        }
+      }
+    }
+  } catch {
+    // Best-effort cache write; a read-only HOME or concurrent writer never breaks verification.
+  } finally {
+    if (temp) { try { fs.unlinkSync(temp); } catch {} }
+  }
+}
+
 function signatureCacheKey({ pid, started, id, hash, executable: execPath, execStat }) {
   return JSON.stringify([pid, started, id, hash, execPath, execStat.real, execStat.dev, execStat.ino, execStat.size, execStat.mtimeMs, execStat.ctimeMs]);
 }
