@@ -407,7 +407,7 @@ Include paused attempts: retain their branches, pending writes and evidence, the
 retire them through their product orchestrator; continue only with a new attempt.
 Each product confirms its own quiescence; never edit another product state.
 Rollback installs the previous version under this same incompatible-update rule.
-Missing/corrupt state, active/draining control or any attempt blocks. Restart
+Missing/corrupt state, active/draining control or any attempt blocks. Model-benchmark roots (`mono-bench-*` under the products directory) count as active only when backed by a live non-watcher process, lock, or unreadable state; `pack-install.mjs` stops leftover watchers and removes abandoned `mono-bench-*` directories during installation. Restart
 sessions after cut-over. Ordinary compatible updates use the folder condition
 in [Plugin Updates](#plugin-updates); they do not require machine-wide quiescence.
 
