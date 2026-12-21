@@ -8,7 +8,7 @@ import { qaDeliveryState } from './qa-gate.mjs';
 import { openQaPass, publishPassFile, settlePass, startPass } from './qa-progress.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, publicationDigest, verifyQaCommentPublication } from './qa-publication.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
-import { atomicJson } from './runtime.mjs';
+import { atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { legacyPublicationsAtAdmission, recordLegacyQaPublications } from './qa-setup.mjs';
 import { QA_MARKER, reportCertificate } from './qa-certificate.mjs';
 import { packDefaults } from './settings.mjs';

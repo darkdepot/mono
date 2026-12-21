@@ -8,10 +8,97 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { hostKind, processBudget } from "./workbench-host.mjs";
-import { verificationEnvironment } from "./runtime.mjs";
+import { isMain, verificationEnvironment } from "./runtime.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const DEFAULT_JOBS = 4;
+const MAX_LOCAL_JOBS = 12;
+const GIB = 1024 ** 3;
+// macOS APFS fsync and subprocess overhead make these suites run much longer than their
+// Ubuntu CI weights. Lift only their low-weight tail shards on local Darwin runs so they
+// finish in the middle without bunching up at t=0 (CI plan and digest stay unchanged).
+const DARWIN_LOCAL_WEIGHT_FLOOR = new Map([
+  ["pack-install", 14], ["delivery-runtime", 14], ["code-review", 14],
+  ["deploy", 14], ["agent-launch", 14], ["validate-workflow", 14],
+  ["claude-worker", 14], ["skills", 14], ["wall-codex", 14],
+]);
+
+function macPerfCores() {
+  try {
+    const value = Number(execFileSync("/usr/sbin/sysctl", ["-n", "hw.perflevel0.logicalcpu"], { encoding: "utf8" }).trim());
+    return Number.isInteger(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// On macOS, /usr/bin/git and /usr/bin/python3 are xcrun shims that add an extra
+// exec and contend on xcrun_db. Insert Xcode's direct usr/bin right before
+// /usr/bin so fixture stubs and Homebrew binaries earlier in PATH still win.
+export function directToolPath(currentPath, { platform = process.platform, resolveGit } = {}) {
+  if (platform !== "darwin" || !currentPath) return currentPath;
+  try {
+    const gitPath = (resolveGit
+      ? resolveGit()
+      : execFileSync("/usr/bin/xcrun", ["-f", "git"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })).trim();
+    const binDir = gitPath ? path.dirname(gitPath) : "";
+    if (!binDir || binDir === "/usr/bin") return currentPath;
+    const parts = currentPath.split(path.delimiter);
+    const usrBin = parts.indexOf("/usr/bin");
+    if (usrBin === -1 || parts.slice(0, usrBin).includes(binDir)) return currentPath;
+    parts.splice(usrBin, 0, binDir);
+    return parts.join(path.delimiter);
+  } catch {
+    return currentPath;
+  }
+}
+
+// Scale local parallelism with hardware: count performance cores at full weight
+// and remaining cores at half, bounded by memory (4 GiB per job) and MAX_LOCAL_JOBS.
+// MONO_VERIFY_JOBS always overrides; MONO_VERIFY_JOBS=1 runs one check at a time.
+export function localJobs({
+  env = process.env,
+  cores = os.availableParallelism(),
+  memBytes = os.totalmem(),
+  platform = process.platform,
+  perfCores,
+} = {}) {
+  const requested = Number(env.MONO_VERIFY_JOBS);
+  if (Number.isInteger(requested) && requested > 0) return requested;
+  const perf = perfCores ?? (platform === "darwin" ? macPerfCores() : 0);
+  const cpuCap = perf > 0 && perf <= cores
+    ? perf + Math.floor((cores - perf) / 2)
+    : Math.floor(cores / 2);
+  const memCap = Math.floor(memBytes / (4 * GIB));
+  return Math.max(1, Math.min(MAX_LOCAL_JOBS, cores, cpuCap, memCap));
+}
+
+// Cap nested `node --test` file concurrency on local runs so unsharded and
+// large multi-file suites stay concurrent without letting sharded 2-4 file
+// steps double total process count past the host core budget.
+export function localFileConcurrency(cores, jobs, testFiles = 2, sharded = true) {
+  const base = Math.max(1, Math.min(4, Math.floor(cores / jobs)));
+  return (!sharded || testFiles >= 5) && cores >= 8 ? Math.max(2, base) : base;
+}
+
+// --timings adds a JUnit reporter next to the usual one; node --test options
+// must come before the test files.
+export function stepCommandArgs(step, { machine, timings, cores, jobs, fileConcurrency } = {}) {
+  if (step.cmd !== "node" || step.cmdArgs[0] !== "--test") return step.cmdArgs;
+  let args = step.cmdArgs;
+  if (machine === undefined) {
+    const testFiles = args.filter((arg) => !arg.startsWith("-") && arg.endsWith(".mjs")).length;
+    const cap = fileConcurrency > 0 ? fileConcurrency : (cores > 0 && jobs > 0 ? localFileConcurrency(cores, jobs, testFiles, Boolean(step.shard)) : 0);
+    if (testFiles > 1 && cap > 0) {
+      const explicitArg = args.find((arg) => arg.startsWith("--test-concurrency="));
+      const explicit = explicitArg ? Number(explicitArg.slice("--test-concurrency=".length)) : Infinity;
+      const limit = Number.isInteger(explicit) && explicit > 0 ? Math.min(explicit, cap) : cap;
+      args = ["--test", `--test-concurrency=${limit}`, ...args.slice(1).filter((arg) => !arg.startsWith("--test-concurrency="))];
+    }
+  }
+  if (!timings) return args;
+  return ["--test", "--test-reporter=spec", "--test-reporter-destination=stdout",
+    "--test-reporter=junit", `--test-reporter-destination=${path.join(timings, `${step.id}.xml`)}`, ...args.slice(1)];
+}
 
 function usage(exitCode = 2) {
   console.error("Usage: node scripts/verify.mjs [--machine <i>/<n> [--report <file>]] [--timings <dir>] [--pr-scope]");
@@ -86,15 +173,6 @@ function parseArgs(argv) {
   return options;
 }
 
-const options = parseArgs(process.argv.slice(2));
-if (!options.list && !options.collect) {
-  try {
-    if (hostKind("verify", processBudget(Infinity, 20_000)) === "workbench") throw new Error("Полная проверка недоступна из чата Workbench");
-  } catch (error) {
-    console.error(`${error.message} — запустите в терминале вне Workbench`);
-    process.exit(1);
-  }
-}
 const verificationEnv = verificationEnvironment();
 
 // In CI (GITHUB_BASE_REF set, base ref fetched) the working tree is clean, so a
@@ -212,7 +290,7 @@ const steps = [
   // Node queued this file behind shorter files even on an otherwise idle host.
   { id: "orchestrator-commands", weight: [10, 6, 6, 44, 3, 12, 6, 2, 38, 29], shards: 10, label: "node --test orchestrator commands", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-commands.test.mjs"] },
   { id: "delivery-runtime", weight: [15, 26, 23, 19, 14, 13, 14, 16], shards: 8, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
-  { id: "claude-worker", weight: [6, 17, 13, 15], shards: 4, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=1", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
+  { id: "claude-worker", weight: [6, 17, 13, 15], shards: 4, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
   { id: "agy-worker", weight: 14, label: "node --test Antigravity worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/agy-worker.test.mjs"] },
   { id: "validate-workflow", weight: [28, 30, 31, 24, 38, 24, 15, 16, 15, 10], shards: 10, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
   ...sessionAuditTestSteps(),
@@ -359,6 +437,17 @@ function headSha() {
   }
 }
 
+async function main() {
+const options = parseArgs(process.argv.slice(2));
+if (!options.list && !options.collect) {
+  try {
+    if (hostKind("verify", processBudget(Infinity, 20_000)) === "workbench") throw new Error("Полная проверка недоступна из чата Workbench");
+  } catch (error) {
+    console.error(`${error.message} — запустите в терминале вне Workbench`);
+    process.exit(1);
+  }
+}
+
 const runScope = resolveScope(options.prScope);
 
 if (options.list) {
@@ -454,13 +543,21 @@ const byId = new Map(units.map((unit) => [unit.id, unit]));
 // MONO-507: test steps use their own host slots, never the real ones live reviews hold.
 const hostSlotsDir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-verify-host-slots-"));
 process.on("exit", () => fs.rmSync(hostSlotsDir, { recursive: true, force: true }));
+const cores = os.availableParallelism();
 const requestedJobs = Number(verificationEnv.MONO_VERIFY_JOBS);
 const jobs = Number.isInteger(requestedJobs) && requestedJobs > 0
   ? requestedJobs
-  : options.machine !== undefined ? Math.min(currentPlan.parallelism[options.machine - 1], os.availableParallelism())
-  : Math.max(1, Math.min(DEFAULT_JOBS, Math.floor(os.availableParallelism() / 2)));
+  : options.machine !== undefined ? Math.min(currentPlan.parallelism[options.machine - 1], cores)
+  : localJobs({ env: verificationEnv, cores });
 // Checks use isolated slots and never run the real Claude login probe.
-const stepEnv = { ...verificationEnv, MONO_CLAUDE_LOGIN_CHECK: "off", MONO_HOST_SLOTS_DIR: hostSlotsDir, MONO_HOST_SLOTS: verificationEnv.MONO_HOST_SLOTS ?? "64" };
+const stepPath = directToolPath(verificationEnv.PATH);
+const stepEnv = {
+  ...verificationEnv,
+  ...(stepPath ? { PATH: stepPath } : {}),
+  MONO_CLAUDE_LOGIN_CHECK: "off",
+  MONO_HOST_SLOTS_DIR: hostSlotsDir,
+  MONO_HOST_SLOTS: verificationEnv.MONO_HOST_SLOTS ?? "64",
+};
 if (options.timings) fs.mkdirSync(options.timings, { recursive: true });
 const shardReports = fs.mkdtempSync(path.join(os.tmpdir(), "mono-verify-shards-"));
 process.on("exit", () => fs.rmSync(shardReports, { recursive: true, force: true }));
@@ -478,20 +575,6 @@ function readShardReports(dir) {
   });
 }
 
-// --timings adds a JUnit reporter next to the usual one; node --test options
-// must come before the test files.
-function commandArgs(step) {
-  if (step.cmd !== "node" || step.cmdArgs[0] !== "--test") return step.cmdArgs;
-  // Four checks per run already fill the share of an 18-core Mac. Avoid
-  // multiplying each one by another cores-1 simultaneous test files.
-  const args = process.platform === "darwin" && !options.machine
-    ? ["--test", "--test-concurrency=1", ...step.cmdArgs.slice(1).filter(arg => !arg.startsWith("--test-concurrency="))]
-    : step.cmdArgs;
-  if (!options.timings) return args;
-  return ["--test", "--test-reporter=spec", "--test-reporter-destination=stdout",
-    "--test-reporter=junit", `--test-reporter-destination=${path.join(options.timings, `${step.id}.xml`)}`, ...args.slice(1)];
-}
-
 function runStep(step) {
   return new Promise((resolve) => {
     const out = [], err = [];
@@ -500,7 +583,7 @@ function runStep(step) {
     const env = step.shard ? { ...stepEnv, MONO_TEST_SHARD: `${step.shard.k}/${step.shard.n}`, MONO_TEST_SHARD_REPORT: reportDir } : { ...stepEnv };
     // A script that splits into named sections records their seconds next to the test timings.
     if (options.timings) env.MONO_SECTION_TIMINGS = path.join(options.timings, `${step.id}.sections.json`);
-    const child = spawn(step.cmd, commandArgs(step), { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(step.cmd, stepCommandArgs(step, { machine: options.machine, timings: options.timings, cores, jobs }), { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
     child.stdout.on("data", (chunk) => out.push(chunk));
     child.stderr.on("data", (chunk) => err.push(chunk));
     const finish = (ok, extra = "") => resolve({
@@ -516,6 +599,10 @@ function runStep(step) {
 
 const failures = [];
 const queue = selected.map((unit) => byId.get(unit.id));
+if (options.machine === undefined && process.platform === "darwin") {
+  const rank = (step) => Math.max(step.weight, DARWIN_LOCAL_WEIGHT_FLOOR.get(step.step) ?? 0);
+  queue.sort((left, right) => rank(right) - rank(left));
+}
 
 // Each result prints as soon as its step ends, so a long step never hides a
 // finished one or delays a failure message.
@@ -559,3 +646,6 @@ if (failures.length === 0) {
   console.log(`Verification failed: ${failures.length} of ${total} checks failed${where}.`);
   process.exit(1);
 }
+}
+
+if (isMain(import.meta.url)) await main();

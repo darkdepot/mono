@@ -8,6 +8,7 @@ import { loadCatalog } from "./skills-catalog.mjs";
 import { workerProcessStub } from "./fixtures/workbench.mjs";
 import { fileURLToPath } from "node:url";
 import { decide, nextPoll, partNames } from "./ci-wait-parts.mjs";
+import { directToolPath, localJobs, localFileConcurrency, stepCommandArgs } from "./verify.mjs";
 
 const verify = fileURLToPath(new URL("./verify.mjs", import.meta.url));
 const SHA = "0123456789abcdef0123456789abcdef01234567";
@@ -425,4 +426,77 @@ test("local retry runs only failed checks and rejects stale or incomplete report
   assert.equal(updated.units.length, original.units.length);
   assert.ok(updated.units.every(unit => unit.ok));
   assert.match(retry("--rerun-failed", report).stderr, /no failed checks/);
+});
+
+test("local verification scales jobs with performance cores and memory and bounds nested test-file concurrency", (t) => {
+  const GiB = 1024 ** 3;
+  assert.equal(localJobs({ env: {}, platform: "darwin", cores: 18, perfCores: 6, memBytes: 128 * GiB }), 12);
+  assert.equal(localJobs({ env: {}, platform: "darwin", cores: 16, perfCores: 12, memBytes: 64 * GiB }), 12);
+  assert.equal(localJobs({ env: {}, platform: "darwin", cores: 14, perfCores: 10, memBytes: 36 * GiB }), 9);
+  assert.equal(localJobs({ env: {}, platform: "darwin", cores: 8, perfCores: 4, memBytes: 16 * GiB }), 4);
+  assert.equal(localJobs({ env: {}, platform: "darwin", cores: 8, perfCores: 4, memBytes: 8 * GiB }), 2);
+  assert.equal(localJobs({ env: {}, platform: "darwin", cores: 28, perfCores: 20, memBytes: 192 * GiB }), 12);
+  assert.equal(localJobs({ env: {}, platform: "linux", cores: 16, memBytes: 64 * GiB }), 8);
+  assert.equal(localJobs({ env: {}, platform: "linux", cores: 4, memBytes: 16 * GiB }), 2);
+  assert.equal(localJobs({ env: {}, platform: "linux", cores: 4, memBytes: 2 * GiB }), 1);
+  assert.equal(localJobs({ env: { MONO_VERIFY_JOBS: "7" }, platform: "darwin", cores: 18, perfCores: 6, memBytes: 128 * GiB }), 7);
+  assert.equal(localJobs({ env: { MONO_VERIFY_JOBS: "0" }, platform: "darwin", cores: 18, perfCores: 6, memBytes: 128 * GiB }), 12);
+
+  assert.equal(localFileConcurrency(18, 12, 2), 1);
+  assert.equal(localFileConcurrency(18, 12, 4, true), 1);
+  assert.equal(localFileConcurrency(18, 12, 4, false), 2);
+  assert.equal(localFileConcurrency(18, 12, 5), 2);
+  assert.equal(localFileConcurrency(18, 9, 2), 2);
+  assert.equal(localFileConcurrency(18, 4, 2), 4);
+  assert.equal(localFileConcurrency(18, 18, 2), 1);
+  assert.equal(localFileConcurrency(8, 4, 2), 2);
+  assert.equal(localFileConcurrency(4, 4, 8), 1);
+
+  assert.equal(
+    directToolPath("/fixture/bin:/opt/homebrew/bin:/usr/bin:/bin", {
+      platform: "darwin",
+      resolveGit: () => "/Applications/Xcode.app/Contents/Developer/usr/bin/git\n",
+    }),
+    "/fixture/bin:/opt/homebrew/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin",
+  );
+  assert.equal(
+    directToolPath("/usr/bin:/bin", { platform: "linux", resolveGit: () => "/xcode/bin/git" }),
+    "/usr/bin:/bin",
+  );
+
+  const multi = { id: "skills-1", cmd: "node", cmdArgs: ["--test", "scripts/a.test.mjs", "scripts/b.test.mjs", "scripts/c.test.mjs"] };
+  const explicit4 = { id: "delivery-1", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/a.test.mjs", "scripts/b.test.mjs"] };
+  const serial = { id: "serial-1", cmd: "node", cmdArgs: ["--test", "--test-concurrency=1", "scripts/a.test.mjs", "scripts/b.test.mjs"] };
+  const single = { id: "pack-1", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] };
+  const script = { id: "validate-1", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] };
+
+  assert.deepEqual(stepCommandArgs(multi, { fileConcurrency: 2 }), ["--test", "--test-concurrency=2", "scripts/a.test.mjs", "scripts/b.test.mjs", "scripts/c.test.mjs"]);
+  assert.deepEqual(stepCommandArgs(explicit4, { fileConcurrency: 2 }), ["--test", "--test-concurrency=2", "scripts/a.test.mjs", "scripts/b.test.mjs"]);
+  assert.deepEqual(stepCommandArgs(explicit4, { fileConcurrency: 4 }), ["--test", "--test-concurrency=4", "scripts/a.test.mjs", "scripts/b.test.mjs"]);
+  assert.deepEqual(stepCommandArgs(serial, { fileConcurrency: 2 }), ["--test", "--test-concurrency=1", "scripts/a.test.mjs", "scripts/b.test.mjs"]);
+  assert.deepEqual(stepCommandArgs(single, { fileConcurrency: 2 }), single.cmdArgs);
+  assert.deepEqual(stepCommandArgs(script, { fileConcurrency: 2 }), script.cmdArgs);
+  assert.deepEqual(stepCommandArgs(multi, { machine: 1, fileConcurrency: 2 }), multi.cmdArgs);
+  assert.deepEqual(stepCommandArgs(multi, { timings: "/tmp/t", fileConcurrency: 2 }), [
+    "--test", "--test-reporter=spec", "--test-reporter-destination=stdout",
+    "--test-reporter=junit", "--test-reporter-destination=/tmp/t/skills-1.xml",
+    "--test-concurrency=2", "scripts/a.test.mjs", "scripts/b.test.mjs", "scripts/c.test.mjs",
+  ]);
+
+  // End-to-end check on a local run: multi-file steps use bounded file concurrency, never forced to 1.
+  const { scratch, env, run } = fixture(t);
+  const log = path.join(scratch, "invocations.log");
+  const nodeBin = path.join(scratch, "bin", "node");
+  fs.writeFileSync(nodeBin, fs.readFileSync(nodeBin, "utf8").replace("exit 0", `printf '%s\\n' "$*" >> ${JSON.stringify(log)}\nexit 0`), { mode: 0o700 });
+  const expectedClaude = localFileConcurrency(os.availableParallelism(), Number(env.MONO_VERIFY_JOBS), 3);
+  const expectedDelivery = localFileConcurrency(os.availableParallelism(), Number(env.MONO_VERIFY_JOBS), 21);
+  const result = run();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const calls = fs.readFileSync(log, "utf8").trim().split("\n");
+  const claudeCall = calls.find((line) => line.includes("scripts/claude-worker.test.mjs"));
+  const deliveryCall = calls.find((line) => line.includes("scripts/delivery-runtime.test.mjs"));
+  const packCall = calls.find((line) => line.includes("scripts/pack-install.test.mjs"));
+  assert.ok(claudeCall?.includes(`--test-concurrency=${expectedClaude}`), claudeCall);
+  assert.ok(deliveryCall?.includes(`--test-concurrency=${expectedDelivery}`), deliveryCall);
+  assert.ok(packCall && !packCall.includes("--test-concurrency="), packCall);
 });

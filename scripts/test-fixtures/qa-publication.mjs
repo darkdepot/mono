@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { atomicJson } from '../runtime.mjs';
+import { atomicFixtureJson as atomicJson } from './shard.mjs';
 
 // Transport older tests to the post-install gate so they can keep exercising
 // certificate, progress and build behavior with their existing synthetic reports.

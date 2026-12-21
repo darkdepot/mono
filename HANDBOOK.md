@@ -3122,8 +3122,12 @@ result. GitHub runs the parts as `verify <i>/<n>` jobs side by side. The final `
 waits for every part and passes only when `--collect` finds one green report per machine for this exact commit
 and plan, covering every check once. A red, cancelled, skipped or missing part fails `validate`, the only check
 merge and release read. Without options the same checks run on the local machine.
-On macOS the local runner schedules up to four checks by default, with one
-test file at a time per check. For local diagnostics on a clean checkout, use
+On a local run the runner scales outer jobs with CPU cores (counting macOS
+performance cores first) and memory up to 12 (12 on an 18-core, 128 GiB Mac;
+override with `MONO_VERIFY_JOBS`), and caps multi-file `node --test` steps to
+`floor(cores / jobs)` files at a time (at least 2 on 8+ core hosts for suites
+with 5+ test files, up to 4) so large suites stay concurrent without
+oversubscribing the host. For local diagnostics on a clean checkout, use
 `--report /tmp/verify.json` and then `--rerun-failed /tmp/verify.json` on the
 same commit and plan. The retry updates that report and checks combined shard
 coverage. CI and the review gate do not import local reports.

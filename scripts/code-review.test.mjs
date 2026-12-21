@@ -1,7 +1,7 @@
 import './test-fixtures/host-slots-isolation.mjs';
 import { guardVerificationRoot, registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
-import test, { before, after } from './test-fixtures/shard.mjs';
+import test, { before, after, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,7 +9,7 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, remarkCheckEscalates, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, runInvocation, subscriptionStatus, reviewGit, MAX_ANSWER_BYTES, blocksReviewLanding, verifiedGateBypass, binaryObjectsSummary } from './code-review.mjs';
-import { atomicJson, processTable, readJson, requiredPairings, validateModels, digest, REVIEW_PRODUCER } from './runtime.mjs';
+import { processTable, readJson, requiredPairings, validateModels, digest, REVIEW_PRODUCER } from './runtime.mjs';
 import { reviewHistory, roundOutcome, validatePreflight } from './gate.mjs';
 import { scoreCheckerProbes } from './code-review-eval.mjs';
 import { stopAttempt } from './orchestrator/retire.mjs';
@@ -1339,12 +1339,12 @@ test('manual requests cannot silently use the caller repository when worktree is
 test('interrupting manual review kills the running role and never retries it as a fresh paid call',async t=>{
  const f=fixture(t),bin=fs.mkdtempSync(path.join(os.tmpdir(),'mono-role-interrupt-'));t.after(()=>fs.rmSync(bin,{recursive:true,force:true}));
  const requestFile=path.join(bin,'request.json'),pidFile=path.join(bin,'role.pid');fs.writeFileSync(requestFile,JSON.stringify(f.request));
- fs.writeFileSync(path.join(bin,'claude'),`#!/usr/bin/env node\nif(process.argv.includes('auth')){console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'}));process.exit(0);}\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000);\n`,{mode:0o700});
+ fs.writeFileSync(path.join(bin,'claude'),`#!/usr/bin/env node\nif(process.argv.includes('auth')){console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'}));process.exit(0);}\nconst fs=require('node:fs'),f=${JSON.stringify(pidFile)},t=f+'.tmp';fs.writeFileSync(t,String(process.pid));fs.renameSync(t,f);setInterval(()=>{},1000);\n`,{mode:0o700});
  const child=spawn(process.execPath,[path.join(packRoot,'scripts/code-review.mjs'),'--request',requestFile,'--json'],{cwd:bin,env:{...process.env,PATH:bin+path.delimiter+process.env.PATH},stdio:['ignore','pipe','pipe']});
  let stdout='';child.stdout.on('data',chunk=>stdout+=chunk);const finished=new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',code=>resolve(code));});
  t.after(()=>{try{child.kill('SIGKILL');}catch{}if(fs.existsSync(pidFile)){try{process.kill(Number(fs.readFileSync(pidFile,'utf8')),'SIGKILL');}catch{}}});
  const deadline=Date.now()+10000;while(!fs.existsSync(pidFile)&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,20));assert.ok(fs.existsSync(pidFile),'role must launch before interruption');
- const pid=Number(fs.readFileSync(pidFile,'utf8'));child.kill('SIGINT');assert.equal(await finished,2);const record=JSON.parse(stdout);assert.equal(record.outcome,'not-reviewed');assert.equal(record.rounds.length,0);assert.equal(record.costs.length,1);assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
+ const pid=Number(fs.readFileSync(pidFile,'utf8'));child.kill('SIGINT');assert.equal(await finished,2);const record=JSON.parse(stdout);assert.equal(record.outcome,'not-reviewed');assert.equal(record.rounds.length,0);assert.equal(record.costs.length,1);for(const until=Date.now()+2000;Date.now()<until;){try{process.kill(pid,0);}catch{break;}await new Promise(resolve=>setTimeout(resolve,20));}assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
 });
 
 test('the role environment prevents an automatic project fsmonitor hook, with a live negative control',t=>{

@@ -3,9 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { test } from './test-fixtures/shard.mjs';
+import { test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { startGate } from './gate.mjs';
-import { atomicJson, packLayout } from './runtime.mjs';
+import { packLayout } from './runtime.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
 
 test('startup refuses a stale attempt even with identical branch/base/pack, and rejects amended pins', () => {

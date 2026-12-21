@@ -6,8 +6,9 @@ import path from 'node:path';
 import childProcess, { execFileSync, spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { pathToFileURL } from 'node:url';
-import { test } from './test-fixtures/shard.mjs';
-import { atomicJson, processTable } from './runtime.mjs';
+import { before, after, test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
+import { startPackCli } from './test-fixtures/cli-worker.mjs';
+import { processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { agyTreeDigest } from './pack-catalog.mjs';
@@ -21,6 +22,18 @@ import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from '
 import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
 import { fixtureReport, writeFixtureVideo, writeQaFixtureInputs } from './fixtures/qa-publication.mjs';
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
+let cli;
+let templateRoot;
+const repoTemplates = new Map();
+before(async () => {
+  cli = await startPackCli();
+  templateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pack-tpl-'));
+});
+after(async () => {
+  await cli?.close();
+  repoTemplates.clear();
+  if (templateRoot) fs.rmSync(templateRoot, { recursive: true, force: true });
+});
 
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 function pathWithoutAgy(bin) {
@@ -46,7 +59,56 @@ function pathWithoutAgy(bin) {
   }
   return [bin, ...kept].join(path.delimiter);
 }
-function fixture(t, { qaPublication = false, tagInstaller = false } = {}) {
+function getRepoTemplate({ qaPublication = false, tagInstaller = false, workbench = false }, env) {
+  const key = `${Number(qaPublication)}-${Number(tagInstaller)}-${Number(workbench)}`;
+  if (repoTemplates.has(key)) return repoTemplates.get(key);
+  const base = path.join(templateRoot, key);
+  const repo = path.join(base, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '-q');
+  fs.mkdirSync(path.join(repo, 'skills/ship'), { recursive: true });
+  fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'scripts/watch-workers.mjs'), `import fs from 'node:fs'; import path from 'node:path'; import {execFileSync} from 'node:child_process';
+const root=process.argv[process.argv.indexOf('--root')+1],startedAt=new Date().toISOString(),version=fs.readFileSync(new URL('../VERSION',import.meta.url),'utf8').trim();
+const pulse=()=>{const f=path.join(root,'watcher.json'),tmpFile=f+'.'+process.pid+'.tmp';fs.writeFileSync(tmpFile,JSON.stringify({pid:process.pid,procStart:execFileSync('ps',['-p',String(process.pid),'-o','lstart='],{encoding:'utf8'}).trim(),packVersion:version,startedAt,beatAt:new Date().toISOString(),intervalSec:1}));fs.renameSync(tmpFile,f);};pulse();setInterval(pulse,1000);
+`);
+  fs.writeFileSync(path.join(repo, 'skills/ship/SKILL.md'), '# Ship\n');
+  fs.writeFileSync(path.join(repo, 'executable'), '#!/bin/sh\n'); fs.chmodSync(path.join(repo, 'executable'), 0o755);
+  fs.symlinkSync('VERSION', path.join(repo, 'version-link'));
+  const releases = {};
+  const snapshot = (version, suffix = '') => {
+    fs.writeFileSync(path.join(repo, 'VERSION'), `${version}\n`);
+    git('add', '.'); git('commit', '-qm', version); git('tag', `v${version}`);
+    const folder = path.join(base, version + suffix); fs.mkdirSync(folder);
+    const archive = path.join(base, `v${version}${suffix}.tar`);
+    git('archive', '--output', archive, `v${version}`);
+    try { execFileSync('tar', ['-xf', archive, '-C', folder], { env }); }
+    finally { fs.rmSync(archive, { force: true }); }
+    releases[`v${version}`] = { folder, version, sha: git('rev-parse', 'HEAD') };
+  };
+  snapshot('1.0.0');
+  if (tagInstaller) {
+    fs.cpSync(new URL('./', import.meta.url), path.join(repo, 'scripts'), { recursive: true, verbatimSymlinks: true,
+      filter: source => !source.split(path.sep).some(part => ['fixtures', 'test-fixtures'].includes(part)) && !source.endsWith('.test.mjs') });
+    fs.mkdirSync(path.join(repo, 'references'));
+    fs.copyFileSync(new URL('../references/qa-recipes.md', import.meta.url), path.join(repo, 'references/qa-recipes.md'));
+  } else if (qaPublication) {
+    fs.writeFileSync(path.join(repo, 'scripts/qa-publication.mjs'), '// Release marker\n');
+  }
+  snapshot('1.1.0');
+  if (workbench) {
+    for (const name of ['templates', 'agents']) {
+      fs.cpSync(new URL('../' + name, import.meta.url), path.join(repo, name), { recursive: true });
+    }
+    snapshot('1.2.0', '-extra');
+  }
+  git('repack', '-adq');
+  const entry = { repo, releases };
+  repoTemplates.set(key, entry);
+  return entry;
+}
+function fixture(t, { qaPublication = false, tagInstaller = false, workbench = false } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pack-install-'));
   t.after(() => {
     const pulse = path.join(tmp, 'products/mono/watcher.json');
@@ -57,127 +119,22 @@ function fixture(t, { qaPublication = false, tagInstaller = false } = {}) {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
   const home = path.join(tmp, 'home'), repo = path.join(tmp, 'repo'), root = path.join(tmp, 'products/mono'), bin = path.join(tmp, 'bin');
-  for (const dir of [home, repo, root, bin]) fs.mkdirSync(dir, { recursive: true });
+  for (const dir of [home, root, bin]) fs.mkdirSync(dir, { recursive: true });
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   const env = { ...clean, ...fixtureGitEnv, HOME: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: path.join(home, '.codex'), PATH: pathWithoutAgy(bin),
     PACK_FIXTURE: tmp, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+  const tpl = getRepoTemplate({ qaPublication, tagInstaller, workbench }, env);
+  execFileSync('git', ['clone', '--local', '-q', tpl.repo, repo], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-  git('init', '-q');
-  fs.mkdirSync(path.join(repo, 'skills/ship'), { recursive: true });
-  fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
-  fs.writeFileSync(path.join(repo, 'scripts/watch-workers.mjs'), `import fs from 'node:fs'; import path from 'node:path'; import {execFileSync} from 'node:child_process';
-const root=process.argv[process.argv.indexOf('--root')+1],startedAt=new Date().toISOString(),version=fs.readFileSync(new URL('../VERSION',import.meta.url),'utf8').trim();
-const pulse=()=>fs.writeFileSync(path.join(root,'watcher.json'),JSON.stringify({pid:process.pid,procStart:execFileSync('ps',['-p',String(process.pid),'-o','lstart='],{encoding:'utf8'}).trim(),packVersion:version,startedAt,beatAt:new Date().toISOString(),intervalSec:1}));pulse();setInterval(pulse,1000);
-`);
-  fs.writeFileSync(path.join(repo, 'skills/ship/SKILL.md'), '# Ship\n');
-  fs.writeFileSync(path.join(repo, 'executable'), '#!/bin/sh\n'); fs.chmodSync(path.join(repo, 'executable'), 0o755);
-  fs.symlinkSync('VERSION', path.join(repo, 'version-link'));
-  const releases = {};
-  for (const version of ['1.0.0', '1.1.0']) {
-    if (version === '1.1.0' && tagInstaller) {
-      fs.cpSync(new URL('./', import.meta.url), path.join(repo, 'scripts'), { recursive: true, verbatimSymlinks: true,
-        filter: source => !source.split(path.sep).some(part => ['fixtures', 'test-fixtures'].includes(part)) && !source.endsWith('.test.mjs') });
-      fs.mkdirSync(path.join(repo, 'references'));
-      fs.copyFileSync(new URL('../references/qa-recipes.md', import.meta.url), path.join(repo, 'references/qa-recipes.md'));
-    } else if (qaPublication && version === '1.1.0') fs.writeFileSync(path.join(repo, 'scripts/qa-publication.mjs'), '// Release marker\n');
-    fs.writeFileSync(path.join(repo, 'VERSION'), `${version}\n`);
-    git('add', '.'); git('commit', '-qm', version); git('tag', `v${version}`);
-    const folder = path.join(tmp, version); fs.mkdirSync(folder);
-    execFileSync('tar', ['-xf', '-','-C', folder], { input: execFileSync('git', ['archive', `v${version}`], { cwd: repo, env, maxBuffer: 16 * 1024 * 1024 }) });
-    releases[`v${version}`] = { folder, version, sha: git('rev-parse', 'HEAD') };
-  }
+  git('remote', 'remove', 'origin');
+  const releases = { ...tpl.releases };
   atomicJson(path.join(tmp, 'releases.json'), releases);
   atomicJson(path.join(tmp, 'fault.json'), {});
   atomicJson(path.join(root, 'control.json'), { state: 'idle', custom: 'preserve' });
   atomicJson(path.join(root, 'workers.json'), {});
   const config = path.join(tmp, 'product.json'); atomicJson(config, {});
-  const fake = `#!${process.execPath}
-const fs=require('fs'),path=require('path');
-const tmp=process.env.PACK_FIXTURE,args=process.argv.slice(2),tool=path.basename(process.argv[1]);
-const read=p=>JSON.parse(fs.readFileSync(p,'utf8')),write=(p,v)=>{fs.mkdirSync(path.dirname(p),{recursive:true,verbatimSymlinks:true});fs.writeFileSync(p,JSON.stringify(v))};
-const profile=tool==='claude'?process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude'):process.env.CODEX_HOME;
-const releases=read(path.join(tmp,'releases.json')),fault=read(path.join(tmp,'fault.json'));
-fs.appendFileSync(path.join(tmp,'calls.jsonl'),JSON.stringify({tool,args,profile})+'\\n');
-const installed=()=>{if(tool==='claude')return read(path.join(profile,'plugins/installed_plugins.json')).plugins['mono@mono-marketplace'][0].installPath; const v=/ref = "([^"]+)"/.exec(fs.readFileSync(path.join(profile,'config.toml'),'utf8'))[1];return path.join(profile,'plugins/cache/mono-marketplace/mono',releases[v].version)};
-if(args[0]==='-p'&&tool==='claude') {
- const folder=fault.skill&&installed().endsWith('1.1.0')?'wrong':installed();
- console.log(JSON.stringify({type:'system',subtype:'init',plugins:[{name:'mono',path:folder,source:'mono@mono-marketplace'}],skills:['mono:ship']}));
- console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,result:'OK'}));process.exit(0);
-}
-if(args[0]==='exec') {
- const text=JSON.stringify({skill:'mono:ship',path:fault.skill&&installed().endsWith('1.1.0')?'wrong':path.join(installed(),'skills/ship/SKILL.md')});
- console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));process.exit(0);
-}
-if(args[0]!=='plugin')process.exit(11);
-if(tool==='claude') {
- if(args[1]==='marketplace'&&args[2]==='add') {
-  const sf=path.join(profile,'settings.json'),prev=fs.existsSync(sf)?read(sf):{};
-  write(sf,{...prev,extraKnownMarketplaces:{...prev.extraKnownMarketplaces,'mono-marketplace':{source:{source:'github',repo:'darkdepot/mono'}}}});
-  write(path.join(profile,'plugins/known_marketplaces.json'),{'mono-marketplace':{source:{source:'github',repo:'darkdepot/mono'},...(fault.claudeMetadata?{installLocation:path.join(profile,'plugins/marketplaces/mono-marketplace'),lastUpdated:'2026-12-21T04:00:00.000Z'}:{})}});process.exit(0);
- }
- const settings=read(path.join(profile,'settings.json')),known=read(path.join(profile,'plugins/known_marketplaces.json'));
- const a=settings.extraKnownMarketplaces['mono-marketplace'].source.ref,b=known['mono-marketplace'].source.ref;
- if(a!==b||fault.catalog&&a==='v1.1.0'){console.error("source doesn't match its extraKnownMarketplaces entry");process.exit(1)}
- if(args[1]==='list'){console.log('{}');process.exit(0)}
- if(args[1]==='marketplace'){if(fault.marketplaceUpdate&&a===fault.marketplaceUpdate&&(!fault.marketplaceProfile||profile===fault.marketplaceProfile))process.exit(16);process.exit(0)}
- if(!['update','install'].includes(args[1]))process.exit(12);
- if(fault.installUser&&args[1]==='install'&&(!fault.installProfile||profile===fault.installProfile))process.exit(21);
- if(fault.changeProofDuringClaude)write(fault.changeProofDuringClaude,{revision:'0'.repeat(40)});
- const priorPlugins=fs.existsSync(path.join(profile,'plugins/installed_plugins.json'))?read(path.join(profile,'plugins/installed_plugins.json')).plugins:{};
- if(args[1]==='update'&&!(priorPlugins['mono@mono-marketplace']||[]).some(row=>!row.projectPath))process.exit(18);
- const r=releases[a],dest=path.join(profile,'plugins/cache/mono-marketplace/mono',r.version);
- if(args.includes('--scope')&&args.at(-1)==='project'){
-  const rows=priorPlugins['mono@mono-marketplace'],project=rows.find(row=>row.projectPath===process.cwd());
-  if(!project)process.exit(20);
-  if(!fault.ignoreProject)Object.assign(project,{version:r.version,installPath:dest,gitCommitSha:r.sha});
-  write(path.join(profile,'plugins/installed_plugins.json'),{version:2,plugins:priorPlugins});process.exit(0);
- }
- if(args[1]==='update'&&(priorPlugins['mono@mono-marketplace']||[]).some(row=>!row.projectPath&&row.version===r.version)){console.log('Already at version '+r.version);process.exit(0)}
- if(fault.revokeScript&&!fs.existsSync(path.join(tmp,'revocation-started'))) {
-  const child=require('node:child_process').spawn(process.execPath,[fault.revokeScript],{stdio:'ignore'});
-  child.unref();
-  const until=Date.now()+3000, wait=new Int32Array(new SharedArrayBuffer(4));
-  while(!fs.existsSync(path.join(tmp,'revocation-started'))&&Date.now()<until)Atomics.wait(wait,0,0,10);
-  Atomics.wait(wait,0,0,200);
-  write(path.join(tmp,'replacement-observed.json'),{started:fs.existsSync(path.join(tmp,'revocation-started')),
-   settled:fs.existsSync(path.join(tmp,'revocation-result.json')),settingsLocked:fs.existsSync(fault.settingsLock)});
- }
- fs.rmSync(dest,{recursive:true,force:true});fs.mkdirSync(path.dirname(dest),{recursive:true,verbatimSymlinks:true});fs.cpSync(r.folder,dest,{recursive:true,verbatimSymlinks:true});
- if(fault.tree&&a==='v1.1.0'&&profile.endsWith('.claude-second'))fs.writeFileSync(path.join(dest,'VERSION'),'broken');
- const old=fs.existsSync(path.join(profile,'plugins/installed_plugins.json'))?read(path.join(profile,'plugins/installed_plugins.json')).plugins:{};
- write(path.join(profile,'plugins/installed_plugins.json'),{version:2,plugins:{...old,'mono@mono-marketplace':[{scope:'user',installPath:dest,version:r.version,gitCommitSha:fault.commit&&a==='v1.1.0'?'0'.repeat(40):r.sha},...(old['mono@mono-marketplace']||[]).filter(row=>row.projectPath)],...(fault.local?{'mono@mono-dev':[{installPath:'/local/mono',projectPath:'/product'}]}:{})}});
- if(fault.crash){write(path.join(tmp,'fault.json'),{});process.kill(process.ppid,'SIGKILL')}
- if(fault.replace&&a==='v1.1.0')process.exit(17);
-} else {
- if(args[1]==='marketplace'){
-  if(args[2]==='remove'){
-   if(fault.refuseRemove){console.error('remove refused');process.exit(19)}
-   if(!fs.existsSync(path.join(profile,'config.toml'))){console.error('Error: marketplace \`mono-marketplace\` is not configured or installed');process.exit(1)}
-   fs.unlinkSync(path.join(profile,'config.toml'));process.exit(0)
-  }
-  const ref=args[args.indexOf('--ref')+1];fs.mkdirSync(profile,{recursive:true,verbatimSymlinks:true});fs.writeFileSync(path.join(profile,'config.toml'),'[marketplaces.mono-marketplace]\\nsource_type = "git"\\nsource = "https://github.com/darkdepot/mono.git"\\nref = "'+ref+'"\\n');process.exit(0);
- }
- if(args[1]==='list'){
-  const listFault=process.env.PACK_CODEX_LIST_FAULT;
-  if(listFault==='invalid-json'){console.log('{');process.exit(0)}
-  if(listFault==='refused'){console.error('fixture Codex refusal');process.exit(19)}
-  if(listFault==='unsupported-marketplace'&&args.includes('--marketplace')){console.error("error: unexpected argument '--marketplace' found");process.exit(2)}
-  let list=[];if(fs.existsSync(path.join(profile,'config.toml'))){const folder=installed();if(fs.existsSync(folder))list=[{pluginId:'mono@mono-marketplace',enabled:true,version:fs.readFileSync(path.join(folder,'VERSION'),'utf8').trim(),source:{source:'local',path:folder}}]}
-  if(fault.extraCodex&&(!fault.extraHome||fault.extraHome===profile))list.push({...list[0],enabled:!fault.disabled,source:{source:'local',path:fault.extraCodex}});
-  if(fault.codexLocal)list.push({pluginId:'mono@mono-dev',version:'0.0.0',source:{source:'local',path:'/local/codex-mono'}});
-  const mktIdx=args.indexOf('--marketplace');
-  if(mktIdx!==-1){const mkt=args[mktIdx+1];list=list.filter(row=>row.pluginId.endsWith('@'+mkt));}
-  console.log(JSON.stringify({installed:list}));process.exit(0);
- }
- if(args[1]!=='add')process.exit(13);
- const folder=installed(),v=path.basename(folder),r=releases['v'+v];
- fs.rmSync(path.join(profile,'plugins/cache/mono-marketplace/mono'),{recursive:true,force:true});fs.mkdirSync(path.dirname(folder),{recursive:true,verbatimSymlinks:true});fs.cpSync(r.folder,folder,{recursive:true,verbatimSymlinks:true});
- write(path.join(folder,'.codex-marketplace-install.json'),{revision:fault.codexRevision&&v==='1.1.0'?'0'.repeat(40):r.sha,ref_name:'v'+v});
- if(fault.editDuringCodex)fs.appendFileSync(fault.editDuringCodex,'changed');
- console.log(JSON.stringify({plugin:{installPath:folder}}));
-}
-`;
-  for (const tool of ['claude', 'codex']) { fs.writeFileSync(path.join(bin, tool), fake); fs.chmodSync(path.join(bin, tool), 0o755); }
+  cli.register(tmp);
+  for (const tool of ['claude', 'codex']) { fs.writeFileSync(path.join(bin, tool), cli.script); fs.chmodSync(path.join(bin, tool), 0o755); }
   const profiles = ['.claude', '.claude-second'].map(name => path.join(home, name));
   for (const profile of profiles) {
     atomicJson(path.join(profile, 'settings.json'), { custom: 'keep', extraKnownMarketplaces: { 'mono-marketplace': { autoUpdate: false, source: { source: 'github', repo: 'darkdepot/mono', ref: 'v1.0.0' } } } });
@@ -193,23 +150,26 @@ if(tool==='claude') {
   const options = { root, repo, tag: 'v1.1.0', config, home, env, profiles: [], removePlaces: [] };
   const events = [];
   const host = { processes: () => [], restartWatcher: async folder => { events.push(folder); assert.equal(read(path.join(root, 'control.json')).halt, true); } };
-  const ps = `#!/bin/bash
+  const ps = `#!/bin/sh
 stamp='Mon Jan  1 00:00:00 2024'
 group=$PPID
-if [[ -n "$PACK_REAL_GROUPS" ]]; then
+if [ -n "$PACK_REAL_GROUPS" ]; then
   group=$(/usr/bin/python3 -I -S -c 'import os,sys; print(os.getpgid(int(sys.argv[1])))' "$PPID") || exit 1
 fi
 args="$*"
-while (( $# )); do
-  if [[ "$1" == -p ]]; then
+while [ $# -gt 0 ]; do
+  if [ "$1" = -p ]; then
     kill -0 "$2" 2>/dev/null || exit 1
-    echo "$stamp"
+    case "$args" in
+      *pgid=*) echo "$group" ;;
+      *) echo "$stamp" ;;
+    esac
     exit 0
   fi
   shift
 done
 case "$args" in
-  *ppid=*) echo "$PPID 1 $group S $UID $stamp" ;;
+  *ppid=*) echo "$PPID 1 $group S ${process.getuid()} $stamp" ;;
   *lstart=*) echo "$PPID $stamp" ;;
   *) echo "$PPID node" ;;
 esac
@@ -1342,7 +1302,10 @@ function addRelease(f, version) {
   const git = (...args) => execFileSync('git', ['-C', f.repo, ...args], { env: f.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   fs.writeFileSync(path.join(f.repo, 'VERSION'), version + '\n'); git('add', '.'); git('commit', '-qm', version); git('tag', '-f', 'v' + version);
   const folder = path.join(f.tmp, version + '-extra'); fs.mkdirSync(folder);
-  execFileSync('tar', ['-xf', '-', '-C', folder], { input: execFileSync('git', ['-C', f.repo, 'archive', 'v' + version], { env: f.env, maxBuffer: 16 * 1024 * 1024 }) });
+  const archive = path.join(f.tmp, `v${version}-extra.tar`);
+  git('archive', '--output', archive, 'v' + version);
+  try { execFileSync('tar', ['-xf', archive, '-C', folder], { env: f.env }); }
+  finally { fs.rmSync(archive, { force: true }); }
   f.releases['v' + version] = { version, folder, sha: git('rev-parse', 'HEAD') }; atomicJson(path.join(f.tmp, 'releases.json'), f.releases);
 }
 
@@ -1935,11 +1898,7 @@ test('round 3: archived outgoing wave does not block a partly completed rollback
 });
 
 function workbenchFixture(t) {
-  const f = fixture(t, { tagInstaller: true });
-  for (const name of ['templates', 'agents']) {
-    fs.cpSync(new URL('../' + name, import.meta.url), path.join(f.repo, name), { recursive: true });
-  }
-  addRelease(f, '1.2.0');
+  const f = fixture(t, { tagInstaller: true, workbench: true });
   const home = fs.realpathSync(f.home);
   Object.assign(f.env, { HOME: home, CODEX_HOME: path.join(home, '.codex') });
   const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');

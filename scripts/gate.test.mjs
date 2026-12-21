@@ -2,7 +2,7 @@ import './test-fixtures/host-slots-isolation.mjs';
 import { fixturePack, registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
 import assert from "node:assert/strict";
-import { test } from "./test-fixtures/shard.mjs";
+import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -374,7 +374,6 @@ test("MONO-491 findings the checker merged count once; distinct ones, old receip
 });
 test('shared review context refreshes the remote base, uses HEAD while dirty, and reads this attempt\'s current-contract rounds with delivered task changes', async () => {
   const { execFileSync } = await import('node:child_process');
-  const { atomicJson } = await import('./runtime.mjs');
   const { recordTaskChange, dropTaskChange, taskChanges } = await import('./orchestrator/command-state.mjs');
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-context-'));
   try {
@@ -421,7 +420,6 @@ test('shared review context refreshes the remote base, uses HEAD while dirty, an
 // branch, another branch, another risk or an unfinished host run carry nothing.
 test('MONO-502 a new attempt on the same branch carries the record, never an earlier round', async () => {
   const { execFileSync } = await import('node:child_process');
-  const { atomicJson } = await import('./runtime.mjs');
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-carry-'));
   try {
     const repo = path.join(scratch, 'repo'), origin = path.join(scratch, 'origin.git');
@@ -567,7 +565,7 @@ test('review environment is built from the route', async () => {
   for (const name of files) test(name, async t => {
     const crypto = await import("node:crypto");
     const { spawn } = await import("node:child_process");
-    const { atomicJson, canonical } = await import("./runtime.mjs");
+    const { canonical } = await import("./runtime.mjs");
     const { sha256File, recordTaskChange, recordReviewRetry } = await import("./orchestrator/command-state.mjs");
     const fixture = JSON.parse(fs.readFileSync(path.join("scripts/fixtures", name), "utf8"));
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-u13-cli-"));
@@ -1517,8 +1515,7 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     fs.writeFileSync(gate, source);
     const { shipGate: gateShip } = await import(pathToFileURL(gate));
     const shipGate = (request, options = { journal: () => null }) => gateShip(request, options);
-    const { atomicJson } = await import('./runtime.mjs');
-    const root = path.join(scratch, 'root'), worktree = path.join(scratch, 'worktree'), issue = 'MONO-162';
+      const root = path.join(scratch, 'root'), worktree = path.join(scratch, 'worktree'), issue = 'MONO-162';
     const file = path.join(root, 'dispatch', `${issue}-a1`, 'pins.json');
     const pins = { root, worktree, workerWritableRoots: [worktree] };
     const crypto = await import('node:crypto');
@@ -2017,8 +2014,8 @@ async function greptileShipFixture(t, postTime) {
   assert.ok(source.includes(callSource), 'fixture must replace Greptile GitHub I/O before loading the gate');
   source = source.replace(callSource, 'request.host === false ? requestGreptileCall({ ...callArgs, preflight: request.preflight }) : await publishGreptileCall(callArgs, { json: request.github })');
   fs.writeFileSync(gate, source);
-  const { shipGate } = await import(pathToFileURL(gate));
-  const { atomicJson } = await import('./runtime.mjs');
+  const { shipGate: gateShip } = await import(pathToFileURL(gate));
+  const shipGate = (request, options = { journal: () => null }) => gateShip(request, options);
   const { greptileDecisionBinding, publishGreptileDecision, greptilePublications } = await import('./greptile-ship.mjs');
   const { openHostRun, settleHostRun } = await import('./review-rounds.mjs');
   const crypto = await import('node:crypto');
@@ -2320,7 +2317,8 @@ test('MONO-866: unpinned on-demand, own silence, and botChecks silence persist a
   source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
   source = source.replace('await publishGreptileCall(callArgs)', 'await publishGreptileCall(callArgs, { json: request.github })');
   fs.writeFileSync(gate, source);
-  const { shipGate } = await import(pathToFileURL(gate));
+  const { shipGate: gateShip } = await import(pathToFileURL(gate));
+  const shipGate = (request, options = { journal: () => null }) => gateShip(request, options);
   const { atomicJson } = await import('./runtime.mjs');
   const { publishGreptileDecision, greptilePublications, publishGreptileCall } = await import('./greptile-ship.mjs');
   const crypto = await import('node:crypto');
@@ -2505,7 +2503,7 @@ test("Mono review accepts only the validate workflow for this head and unchanged
 
 test("Mono review runs CI wait, focused macOS tests and model review concurrently and fails closed", async t => {
   if (process.platform !== "darwin") { t.skip("macOS CI+host parallel path"); return; }
-  const { atomicJson, resolveModelRoutes } = await import("./runtime.mjs");
+  const { resolveModelRoutes } = await import("./runtime.mjs");
   const { admitRound, inFlight, readLedger, recordResult } = await import("./review-rounds.mjs");
   const { sha256File } = await import("./orchestrator/command-state.mjs");
   const { preflightGate } = await import("./gate.mjs");
@@ -2725,7 +2723,7 @@ console.log(JSON.stringify({ workflow_runs: [run] }));
 });
 
 test("preflight refuses before writing a passing receipt when a task change arrives mid-review", async t => {
-  const { atomicJson, resolveModelRoutes } = await import("./runtime.mjs");
+  const { resolveModelRoutes } = await import("./runtime.mjs");
   const { admitRound } = await import("./review-rounds.mjs");
   const { sha256File } = await import("./orchestrator/command-state.mjs");
   const { preflightGate } = await import("./gate.mjs");
@@ -2882,7 +2880,7 @@ test('stale CI findings are dropped when their check is green on the current hea
 });
 
 test('end-to-end preflight: strict review converges in two rounds across attempts, drops green CI findings, and still blocks on dangerous findings', async t => {
-  const { atomicJson, packLayout, resolveModelRoutes } = await import('./runtime.mjs');
+  const { packLayout, resolveModelRoutes } = await import('./runtime.mjs');
   const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
   const { sha256File } = await import('./orchestrator/command-state.mjs');
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-converge-e2e-')));
@@ -3030,7 +3028,6 @@ test('Greptile-silent head ships after 5 minutes using a fake clock while urgent
 
 test('MONO-931 replay: clean is final for its head; only dangerous findings, red CI, or owner remarks open another round', async t => {
   const { postCleanReason, postCleanFreeze } = await import('./gate.mjs');
-  const { atomicJson } = await import('./runtime.mjs');
   const { sha256File } = await import('./orchestrator/command-state.mjs');
   const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-931-freeze-')));
@@ -3162,7 +3159,6 @@ test('MONO-931 replay: clean is final for its head; only dangerous findings, red
 });
 
 test('PR 591 regression 1: post-clean open CI turning green never lets unreviewed code get clean via workerFixed', async t => {
-  const { atomicJson } = await import('./runtime.mjs');
   const { sha256File } = await import('./orchestrator/command-state.mjs');
   const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pr591-unreviewed-')));
@@ -3263,7 +3259,6 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
 });
 
 test('PR 591 regression 3: reverted owner requirement on a later CI commit is not hidden by settled filter and blocks', async t => {
-  const { atomicJson } = await import('./runtime.mjs');
   const { sha256File } = await import('./orchestrator/command-state.mjs');
   const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pr591-owner-revert-')));
@@ -3355,7 +3350,6 @@ test('PR 591 regression 3: reverted owner requirement on a later CI commit is no
 });
 
 test('PR 591 regression 4: verified Greptile P1 fix stays checked (unchecked: false) across subsequent CI commits and passes Ship', async t => {
-  const { atomicJson } = await import('./runtime.mjs');
   const { sha256File } = await import('./orchestrator/command-state.mjs');
   const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
   const { verifiesGreptileFix } = await import('./late-pr-remarks.mjs');
@@ -3461,7 +3455,6 @@ test('PR 591 regression 4: verified Greptile P1 fix stays checked (unchecked: fa
 
 test('MONO-889: failed liveRun on clean head lifts postCleanFreeze so fix head runs a full round and re-freezes once clean', async t => {
   const { postCleanReason, postCleanFreeze } = await import('./gate.mjs');
-  const { atomicJson } = await import('./runtime.mjs');
   const { sha256File } = await import('./orchestrator/command-state.mjs');
   const { admitRound, recordResult, readLedger, inFlight, writeLiveRun } = await import('./review-rounds.mjs');
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-889-live-run-')));
@@ -3559,7 +3552,6 @@ test('MONO-889 round 1 regression: P2 bot remark escalated to P1/harm=true by re
   const { postCleanReason, postCleanFreeze } = await import('./gate.mjs');
   const { remarkDigest } = await import('./code-review.mjs');
   const { readyBlockers, requestRemark } = await import('./ship-pr.mjs');
-  const { atomicJson } = await import('./runtime.mjs');
   const { sha256File } = await import('./orchestrator/command-state.mjs');
   const { admitRound, recordResult, readLedger, inFlight } = await import('./review-rounds.mjs');
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-889-escalated-p2-')));

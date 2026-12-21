@@ -66,11 +66,11 @@ function changedQaBlock(repo, head, recipe) {
   }
 }
 
-export function groupHasLiveMembers(group, readProcessTable = processTable) {
+export function groupHasLiveMembers(group, readProcessTable = () => processTable({ commands: false, epochs: false })) {
   return readProcessTable().some(row => row.group === group && !row.state.startsWith('Z'));
 }
 
-export function signalProcessGroup(group, signal, { kill = process.kill, readProcessTable = processTable } = {}) {
+export function signalProcessGroup(group, signal, { kill = process.kill, readProcessTable = () => processTable({ commands: false, epochs: false }) } = {}) {
   try {
     return kill(-group, signal);
   } catch (error) {

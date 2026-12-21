@@ -230,7 +230,7 @@ export async function run({ input, output, command = "claude", selected, startup
     }
     return publish(output, directory, base, version.stdout.trim(), verdicts);
   } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
+    fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 

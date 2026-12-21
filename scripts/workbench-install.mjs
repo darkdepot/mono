@@ -389,40 +389,64 @@ function build(location, places, version, expected, restoring, previous) {
     ...(named ? { connectors } : {}) } };
 }
 
-function materialize(file, bytes, journal, persist) {
-  const current = contents(file);
-  if (current !== null) {
-    requireState(current === bytes, 'изменён файл ' + file);
-    return;
+function materializeBatch(items, journal, persist) {
+  const missing = [];
+  for (const item of items) {
+    item.check?.();
+    const current = contents(item.file);
+    if (current !== null) {
+      requireState(current === item.bytes, 'изменён файл ' + item.file);
+      continue;
+    }
+    missing.push(item);
   }
-  const dir = path.dirname(file);
-  durableDirectory(dir);
-  // Publish only complete bytes and never replace a concurrent creator.
-  // Record the inode first so a crash on either side of link is recoverable.
-  const temp = file + '.' + randomUUID() + '.tmp';
-  const fd = fs.openSync(temp, 'wx', 0o600);
-  const { dev, ino } = fs.fstatSync(fd);
-  const record = { file, temp, sha256: sha(bytes), dev, ino };
+  if (!missing.length) return;
+  const pending = [];
+  const dirs = new Set();
   try {
-    fs.writeFileSync(fd, bytes);
-    fs.fsyncSync(fd);
-    journal.created.push(record);
+    for (const { file, bytes, check } of missing) {
+      const dir = path.dirname(file);
+      durableDirectory(dir);
+      // Publish only complete bytes and never replace a concurrent creator.
+      // Record the inodes before linking so a crash on either side of link is recoverable.
+      const temp = file + '.' + randomUUID() + '.tmp';
+      const fd = fs.openSync(temp, 'wx', 0o600);
+      let recorded = false;
+      try {
+        const { dev, ino } = fs.fstatSync(fd);
+        fs.writeFileSync(fd, bytes);
+        fs.fsyncSync(fd);
+        pending.push({ file, temp, sha256: sha(bytes), dev, ino, check });
+        recorded = true;
+        dirs.add(dir);
+      } finally {
+        fs.closeSync(fd);
+        if (!recorded) { try { fs.unlinkSync(temp); } catch {} }
+      }
+    }
+    for (const { file, temp, sha256, dev, ino } of pending) journal.created.push({ file, temp, sha256, dev, ino });
     persist();
-    fs.linkSync(temp, file);
-    syncDir(dir);
+    for (const record of pending) {
+      record.check?.();
+      fs.linkSync(record.temp, record.file);
+    }
   } finally {
-    fs.closeSync(fd);
-    removeOwned(record, temp);
+    try {
+      for (const record of pending) removeOwned(record, record.temp, false);
+    } finally {
+      for (const dir of dirs) syncDir(dir);
+    }
   }
 }
 
-function removeOwned(record, file) {
+function removeOwned(record, file, sync = true) {
   directory(path.dirname(file));
   const info = stat(file);
   if (!info?.isFile() || info.dev !== record.dev || info.ino !== record.ino ||
-      sha(fs.readFileSync(file)) !== record.sha256) return;
+      sha(fs.readFileSync(file)) !== record.sha256) return false;
   fs.unlinkSync(file);
-  syncDir(path.dirname(file));
+  if (sync) syncDir(path.dirname(file));
+  return true;
 }
 
 function validSavedAgents(home, dir, identity, requireIdentity = false, allowedOwners = []) {
@@ -486,10 +510,12 @@ function writeBundles(bundles, journal, persist) {
       pinned.identity = agentIdentity(agents);
       persist();
     }
-    materialize(bundle.hook.path, bundle.hook.bytes, journal, persist);
-    for (const role of Object.values(bundle.roles)) {
-      materialize(path.join(sameAgents(ctx), role.name + '.md'), role.bytes, journal, persist);
-    }
+    const check = () => sameAgents(ctx);
+    const agents = check();
+    materializeBatch([
+      { file: bundle.hook.path, bytes: bundle.hook.bytes },
+      ...Object.values(bundle.roles).map(role => ({ file: path.join(agents, role.name + '.md'), bytes: role.bytes, check })),
+    ], journal, persist);
   }
 }
 
@@ -648,9 +674,14 @@ export function publishWorkbench(location, journal, persist, places, expected) {
 export function restoreWorkbench(location, journal) {
   const rows = creations(location, journal);
   switchReady(location, text(journal.target), journal.previous);
-  for (const row of rows) {
-    removeOwned(row, row.temp);
-    removeOwned(row, row.file);
+  const dirs = new Set();
+  try {
+    for (const row of rows) {
+      if (removeOwned(row, row.temp, false)) dirs.add(path.dirname(row.temp));
+      if (removeOwned(row, row.file, false)) dirs.add(path.dirname(row.file));
+    }
+  } finally {
+    for (const dir of dirs) syncDir(dir);
   }
   journal.active = JSON.parse(journal.previous);
 }

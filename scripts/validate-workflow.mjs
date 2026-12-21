@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHostVerificationTemp } from "./host-verification-sandbox.mjs";
-import { recordProductCatalog } from "./decision-storage.mjs";
+import { recordProductCatalog, verificationMount } from "./decision-storage.mjs";
 import { resolveRole, roleDefaults, requiredPairings } from "./runtime.mjs";
 import { GREPTILE_MODES, packDefaults } from "./settings.mjs";
 import { checkPlugin, resolveSkillPath } from "./validate-plugin.mjs";
@@ -28,8 +28,16 @@ process.env.MONO_CLAUDE_LOGIN_CHECK = "off";
 // Only this process records section timings; nested validator runs must not overwrite them.
 const SECTION_TIMINGS = process.env.MONO_SECTION_TIMINGS;
 delete process.env.MONO_SECTION_TIMINGS;
+function fixtureScratchParent() {
+  if (process.platform === "darwin" && !verificationMount(fs.realpathSync(process.env.TMPDIR || os.tmpdir()))) {
+    const dir = path.join(root, ".worktrees");
+    fs.mkdirSync(dir, { recursive: true });
+    return fs.realpathSync(dir);
+  }
+  return os.tmpdir();
+}
 const validationStateRoot = fs.mkdtempSync(
-  path.join(os.tmpdir(), "mono-workflow-validator-state-")
+  path.join(fixtureScratchParent(), "mono-workflow-validator-state-")
 );
 process.on("exit", () => {
   fs.rmSync(validationStateRoot, { recursive: true, force: true });
@@ -5880,7 +5888,7 @@ async function validateModelConsumers(scratch, mode) {
 }
 
 async function validateModelPolicyFixtures(mode = "all") {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-model-policy-"));
+  const scratch = fs.mkdtempSync(path.join(fixtureScratchParent(), "mono-model-policy-"));
   try {
     for (const name of ["skills", "agents", "references", "templates", "scripts", "evals/code-review", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "VERSION"]) {
       fs.cpSync(path.join(root, name), path.join(scratch, name), { recursive: true });

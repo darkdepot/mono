@@ -212,19 +212,23 @@ export function agyEntries(place, env, home, bin) {
 
 export function stageRelease(repo, sha, env) {
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-agy-stage-'));
+  const archiveDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-agy-tar-'));
+  const archive = path.join(archiveDir, 'release.tar');
   try {
     const gitEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('GIT_')));
     Object.assign(gitEnv, { GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' });
-    const archive = execFileSync('git', ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', 'archive', sha], {
-      env: gitEnv, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+    execFileSync('git', ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', 'archive', '--output', archive, sha], {
+      env: gitEnv, stdio: ['ignore', 'pipe', 'pipe'],
     });
-    execFileSync('tar', ['-xf', '-', '-C', stage], {
-      input: archive, env, maxBuffer: 64 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'],
+    execFileSync('tar', ['-xf', archive, '-C', stage], {
+      env, stdio: ['ignore', 'pipe', 'pipe'],
     });
     return stage;
   } catch (error) {
     fs.rmSync(stage, { recursive: true, force: true });
     throw error;
+  } finally {
+    fs.rmSync(archiveDir, { recursive: true, force: true });
   }
 }
 

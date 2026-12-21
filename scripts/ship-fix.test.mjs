@@ -3,12 +3,11 @@ import './test-fixtures/host-slots-isolation.mjs';
 // fix, round per path, reply/resolve, next ship-gate attempt. No undo, park, task change or orchestrator turn.
 // Drives the real preflight and ship gates through their CLI; GitHub is a fake `gh` reading gh-state.json.
 import assert from 'node:assert/strict';
-import { test } from './test-fixtures/shard.mjs';
+import { test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { atomicJson } from './runtime.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
 import { admitRound, recordResult, readLedger, inFlight } from './review-rounds.mjs';
