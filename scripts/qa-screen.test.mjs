@@ -161,6 +161,90 @@ test('Paper keeps a token finding when only one of two texts sharing the token m
   assert.deepEqual(comparePaper(approved, build), []);
 });
 
+test('MONO-731 Paper confirms an object token alias when all texts and shadows match, and keeps real divergences', () => {
+  const approved = screen([group(1, [
+    textNode(1, 'Buy', { shadow, shadow_token: shadowToken }),
+    textNode(2, 'Details', { shadow, shadow_token: shadowToken }),
+  ], { shadow: shadowToken })], { [shadowToken]: shadow });
+  const build = screen([group(1, [
+    textNode(1, 'Buy', { shadow }),
+    textNode(2, 'Sell', { shadow }),
+  ], { shadow })]);
+
+  assert.deepEqual(comparePaper(approved, build), [
+    { point: 'texts/2', kind: 'visible', description: 'Ожидалось "Details". Получено "Sell".' },
+    missingShadow,
+  ]);
+
+  build.children[0].children[1].text = 'Details';
+  assert.deepEqual(comparePaper(approved, build), []);
+
+  // Changed or extended build shadow object still produces a visible finding.
+  const changed = structuredClone(build);
+  changed.children[0].children[1].layout.shadow = { ...shadow, blur: 8 };
+  assert.deepEqual(comparePaper(approved, changed), [
+    { point: 'children/1/2/layout/shadow/blur', kind: 'visible', description: 'Ожидалось 4. Получено 8.' },
+  ]);
+
+  const extended = structuredClone(build);
+  extended.children[0].children[1].layout.shadow = { ...shadow, inset: false };
+  assert.deepEqual(comparePaper(approved, extended), [
+    { point: 'children/1/2/layout/shadow/inset', kind: 'visible', description: 'Ожидалось отсутствует. Получено false.' },
+  ]);
+
+  // Mismatched build alias still reports the token divergence.
+  const wrongAlias = structuredClone(build);
+  wrongAlias.children[0].children[0].layout = { shadow, shadow_token: 'shadow/other' };
+  wrongAlias.children[0].children[1].layout = { shadow, shadow_token: 'shadow/other' };
+  assert.deepEqual(comparePaper(approved, wrongAlias).map(row => row.point), [
+    'children/1/1/layout/shadow',
+    'children/1/2/layout/shadow',
+    'tokens/shadow/md',
+  ]);
+
+  // Declared build token dictionary mismatch still reports the token diff.
+  const wrongDict = structuredClone(build);
+  wrongDict.tokens = { [shadowToken]: { ...shadow, blur: 8 } };
+  assert.deepEqual(comparePaper(approved, wrongDict), [
+    { point: 'tokens/shadow/md/blur', kind: 'visible', description: 'Ожидалось 4. Получено 8.' },
+  ]);
+});
+
+test('MONO-731 Paper checks aliased object tokens strictly on matched instances and non-object token definitions', () => {
+  const approved = screen([textNode(1, 'Buy', { shadow, shadow_token: shadowToken })], { [shadowToken]: shadow });
+  const matched = screen([instance(1, 'Button', { label: 'Buy' }, undefined, { shadow })]);
+  assert.deepEqual(comparePaper(approved, matched), []);
+
+  const partial = screen([instance(1, 'Button', { label: 'Buy' }, undefined, { shadow: { x: 0 } })]);
+  assert.deepEqual(comparePaper(approved, partial).map(row => row.point), [
+    'children/1/layout/shadow/y',
+    'children/1/layout/shadow/blur',
+    'children/1/layout/shadow/color',
+  ]);
+
+  const omitted = screen([instance(1, 'Button', { label: 'Buy' }, undefined, { color: '#fff' })]);
+  assert.deepEqual(comparePaper(approved, omitted), [missingShadow]);
+
+  const nonObjectToken = screen([textNode(1, 'Buy', { shadow, shadow_token: shadowToken })],
+    { [shadowToken]: '0 2px 4px #000' });
+  assert.deepEqual(comparePaper(nonObjectToken, screen([textNode(1, 'Buy', { shadow })])).map(row => row.point), [
+    'tokens/shadow/md',
+  ]);
+
+  // Same alias on build still requires the token in build.tokens.
+  const sameAliasWithoutDict = screen([textNode(1, 'Buy', { shadow, shadow_token: shadowToken })]);
+  assert.deepEqual(comparePaper(approved, sameAliasWithoutDict), [missingShadow]);
+
+  // Nested extra keys inside an aliased object token are still caught in Paper mode.
+  const nestedShadow = { offset: { x: 0, y: 2 }, blur: 4 };
+  const approvedNested = screen([textNode(1, 'Buy', { shadow: nestedShadow, shadow_token: shadowToken })],
+    { [shadowToken]: nestedShadow });
+  const buildNestedExtra = screen([textNode(1, 'Buy', { shadow: { offset: { x: 0, y: 2, z: 1 }, blur: 4 } })]);
+  assert.deepEqual(comparePaper(approvedNested, buildNestedExtra), [
+    { point: 'children/1/layout/shadow/offset/z', kind: 'visible', description: 'Ожидалось отсутствует. Получено 1.' },
+  ]);
+});
+
 test('Paper reports extra or missing texts without comparing a missing text to another node', () => {
   const approved = screen([textNode(1, 'Buy', { color: '#fff' })]);
   assert.deepEqual(comparePaper(approved, screen([])).map(row => row.point), ['texts/count']);

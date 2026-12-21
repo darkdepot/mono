@@ -91,20 +91,29 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
     }
     differences.push({ point, description: `Ожидалось ${shown(want)}. Получено ${shown(got)}.`, kind: 'visible' });
   }
-  function tokenFields(want, got, point, layout, shared = false) {
+  function tokenFields(want, got, point, layout, shared = false, exact = false) {
     if (shared && (!object(want) || !object(got))) return;
-    if (paper && layout && want === undefined) return;
+    if (paper && layout && !exact && want === undefined) return;
     if (!object(want) || !object(got)) {
       compare(point, want, got);
       return;
     }
-    const keys = paper && layout ? Object.keys(want) : new Set([...Object.keys(want), ...Object.keys(got)]);
+    const keys = paper && layout && !exact ? Object.keys(want) : new Set([...Object.keys(want), ...Object.keys(got)]);
     for (const key of keys) {
       if (shared && !owns(got, key)) continue;
       if (layout && key.endsWith('_token') && (owns(want, key.slice(0, -6)) || owns(got, key.slice(0, -6)))) continue;
       const at = `${point}/${key}`, alias = `${key}_token`;
       if (object(want[key]) && object(got[key])) {
-        tokenFields(want[key], got[key], at, layout, shared);
+        const expectedRef = layout && owns(want, alias) ? want[alias] : undefined;
+        const actualRef = layout && owns(got, alias) ? got[alias] : undefined;
+        if (typeof expectedRef === 'string' && !actualRef && owns(expected.tokens, expectedRef) && object(expected.tokens[expectedRef]))
+          observedAsValue.add(expectedRef);
+        if (expectedRef && actualRef && expectedRef !== actualRef) {
+          differences.push({ point: at, kind: 'visible',
+            description: `Ожидалось ${shown(expectedRef)} (${shown(want[key])}). Получено ${shown(actualRef)} (${shown(got[key])}).` });
+        } else {
+          tokenFields(want[key], got[key], at, layout, expectedRef ? false : shared, exact || Boolean(expectedRef));
+        }
         continue;
       }
       if (!layout && TEXT_PROPS.includes(key.toLowerCase())) {
