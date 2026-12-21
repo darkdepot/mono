@@ -111,14 +111,15 @@ if(args[0]!=='plugin')process.exit(11);
 if(tool==='claude') {
  if(args[1]==='marketplace'&&args[2]==='add') {
   write(path.join(profile,'settings.json'),{extraKnownMarketplaces:{'mono-marketplace':{source:{source:'github',repo:'darkdepot/mono'}}}});
-  write(path.join(profile,'plugins/known_marketplaces.json'),{'mono-marketplace':{source:{source:'github',repo:'darkdepot/mono'}}});process.exit(0);
+  write(path.join(profile,'plugins/known_marketplaces.json'),{'mono-marketplace':{source:{source:'github',repo:'darkdepot/mono'},...(fault.claudeMetadata?{installLocation:path.join(profile,'plugins/marketplaces/mono-marketplace'),lastUpdated:'2026-12-21T04:00:00.000Z'}:{})}});process.exit(0);
  }
  const settings=read(path.join(profile,'settings.json')),known=read(path.join(profile,'plugins/known_marketplaces.json'));
  const a=settings.extraKnownMarketplaces['mono-marketplace'].source.ref,b=known['mono-marketplace'].source.ref;
  if(a!==b||fault.catalog&&a==='v1.1.0'){console.error("source doesn't match its extraKnownMarketplaces entry");process.exit(1)}
  if(args[1]==='list'){console.log('{}');process.exit(0)}
- if(args[1]==='marketplace'){if(fault.marketplaceUpdate&&a===fault.marketplaceUpdate)process.exit(16);process.exit(0)}
+ if(args[1]==='marketplace'){if(fault.marketplaceUpdate&&a===fault.marketplaceUpdate&&(!fault.marketplaceProfile||profile===fault.marketplaceProfile))process.exit(16);process.exit(0)}
  if(!['update','install'].includes(args[1]))process.exit(12);
+ if(fault.installUser&&args[1]==='install'&&(!fault.installProfile||profile===fault.installProfile))process.exit(21);
  if(fault.changeProofDuringClaude)write(fault.changeProofDuringClaude,{revision:'0'.repeat(40)});
  const priorPlugins=fs.existsSync(path.join(profile,'plugins/installed_plugins.json'))?read(path.join(profile,'plugins/installed_plugins.json')).plugins:{};
  if(args[1]==='update'&&!(priorPlugins['mono@mono-marketplace']||[]).some(row=>!row.projectPath))process.exit(18);
@@ -3178,6 +3179,148 @@ test('Workbench project-only rollback restores the original project before retry
   assert.ok(!fs.existsSync(f.ready));
   f.host.restartWatcher = async () => {};
   assert.equal((await f.run()).outcome, 'installed');
+});
+
+for (const [scenario, buildFault] of [
+  ['marketplace update failure', depot => ({ marketplaceUpdate: 'v1.2.0', marketplaceProfile: depot })],
+  ['user-scope install failure', depot => ({ installUser: true, installProfile: depot })],
+]) {
+  test(`MONO-834: Workbench project-only profile restores Claude settings on ${scenario}`, async t => {
+    const f = workbenchFixture(t), neighbor = f.profiles[0], depot = f.profiles[1];
+    const depotInstalled = path.join(depot, 'plugins/installed_plugins.json'), data = read(depotInstalled);
+    const project = Object.assign(data.plugins['mono@mono-marketplace'][0], { scope: 'project', projectPath: f.product });
+    atomicJson(depotInstalled, data);
+    const depotFiles = ['settings.json', 'plugins/known_marketplaces.json'].map(name => path.join(depot, name));
+    const neighborFiles = ['settings.json', 'plugins/known_marketplaces.json'].map(name => path.join(neighbor, name));
+    for (const file of depotFiles) {
+      const doc = read(file);
+      const entry = (doc.extraKnownMarketplaces ?? doc)['mono-marketplace'];
+      delete entry.source.ref;
+      entry.autoUpdate = true;
+      atomicJson(file, doc);
+    }
+    const neighborBefore = neighborFiles.map(read);
+    const neighborInstalledBefore = read(path.join(neighbor, 'plugins/installed_plugins.json'));
+    const depotBefore = depotFiles.map(read);
+    f.fault(buildFault(depot));
+    const failed = await f.run();
+    assert.equal(failed.outcome, 'stopped', failed.reason ?? failed.outcome);
+    assert.deepEqual(depotFiles.map(read), depotBefore, 'project-only depot ref and autoUpdate must be restored');
+    assert.deepEqual(read(depotInstalled).plugins['mono@mono-marketplace'], [project]);
+    assert.deepEqual(neighborFiles.map(read), neighborBefore, 'neighbor profile settings must be restored');
+    assert.deepEqual(read(path.join(neighbor, 'plugins/installed_plugins.json')), neighborInstalledBefore);
+    // Subsequent owner edit before full-repair retry becomes the new baseline if retry fails again.
+    const edited = read(depotFiles[0]);
+    edited.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.1.0';
+    edited.extraKnownMarketplaces['mono-marketplace'].autoUpdate = false;
+    atomicJson(depotFiles[0], edited);
+    const failedAgain = await f.run();
+    assert.equal(failedAgain.outcome, 'stopped', failedAgain.reason ?? failedAgain.outcome);
+    assert.deepEqual(read(depotFiles[0]), edited, 'full-repair rollback must preserve owner edit made before retry');
+    // Clearing the fault lets full installation succeed cleanly.
+    f.fault({});
+    const repaired = await f.run();
+    assert.equal(repaired.outcome, 'installed', repaired.reason ?? repaired.outcome);
+  });
+}
+
+test('MONO-834: Workbench project-only rollback respects ownership, absent entries and later manual edits', async t => {
+  const f = workbenchFixture(t), neighbor = f.profiles[0], depot = f.profiles[1];
+  const depotInstalled = path.join(depot, 'plugins/installed_plugins.json'), data = read(depotInstalled);
+  Object.assign(data.plugins['mono@mono-marketplace'][0], { scope: 'project', projectPath: f.product });
+  atomicJson(depotInstalled, data);
+  const depotSettings = path.join(depot, 'settings.json');
+  const depotKnown = path.join(depot, 'plugins/known_marketplaces.json');
+  // 1) Initially absent settings entry is removed again when user-scope install fails.
+  atomicJson(depotSettings, { custom: 'keep' });
+  const origKnown = read(depotKnown);
+  origKnown['mono-marketplace'].source.ref = 'v1.0.0';
+  origKnown['mono-marketplace'].autoUpdate = true;
+  atomicJson(depotKnown, origKnown);
+  // Interrupt rollback on neighbor while depot fails user-scope install; rollback restores depot and stops on neighbor.
+  f.fault({ installUser: true, installProfile: depot, marketplaceUpdate: 'v1.0.0', marketplaceProfile: neighbor });
+  const firstStop = await f.run();
+  assert.equal(firstStop.outcome, 'stopped', firstStop.reason ?? firstStop.outcome);
+  assert.deepEqual(read(depotSettings), { custom: 'keep' });
+  assert.deepEqual(read(depotKnown), origKnown);
+  // 2) After depot was already restored on attempt 1, owner edits depot; rollback retry for neighbor leaves depot untouched.
+  const ownerAfterRestore = read(depotKnown);
+  ownerAfterRestore['mono-marketplace'].autoUpdate = false;
+  ownerAfterRestore['mono-marketplace'].source.ref = 'v1.1.0';
+  atomicJson(depotKnown, ownerAfterRestore);
+  f.fault({});
+  const secondStop = await f.run();
+  assert.equal(secondStop.outcome, 'stopped', secondStop.reason ?? secondStop.outcome);
+  assert.deepEqual(read(depotKnown), ownerAfterRestore, 'post-restore manual edit on depot must survive rollback retry');
+  // 3) Install fails on neighbor before depot is ever touched: manual edit on untouched depot stays intact.
+  const untouchedSettings = { extraKnownMarketplaces: { 'mono-marketplace': { source: { source: 'github', repo: 'darkdepot/mono', ref: 'v9.9.9' }, autoUpdate: false } } };
+  atomicJson(depotSettings, untouchedSettings);
+  f.fault({ marketplaceUpdate: 'v1.2.0', marketplaceProfile: neighbor });
+  const neighborFailed = await f.run();
+  assert.equal(neighborFailed.outcome, 'stopped', neighborFailed.reason ?? neighborFailed.outcome);
+  assert.deepEqual(read(depotSettings), untouchedSettings, 'untouched project-only depot must not be modified or rejected');
+  // 4) Third-tag owner edit after depot was pinned during install stops without clobbering; non-conflicting autoUpdate edit is preserved.
+  const pinnedBaseline = { extraKnownMarketplaces: { 'mono-marketplace': { source: { source: 'github', repo: 'darkdepot/mono', ref: 'v1.0.0' }, autoUpdate: false } } };
+  atomicJson(depotSettings, pinnedBaseline);
+  f.fault({ installUser: true, installProfile: depot, marketplaceUpdate: 'v1.0.0', marketplaceProfile: neighbor });
+  const beforeConflict = await f.run();
+  assert.equal(beforeConflict.outcome, 'stopped', beforeConflict.reason ?? beforeConflict.outcome);
+  const progFile = f.progress('1.2.0'), prog = read(progFile);
+  delete prog.workbench.restoredPins;
+  atomicJson(progFile, prog);
+  const conflictDoc = structuredClone(pinnedBaseline);
+  conflictDoc.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v9.9.9';
+  atomicJson(depotSettings, conflictDoc);
+  f.fault({});
+  const conflictStop = await f.run();
+  assert.equal(conflictStop.outcome, 'stopped', conflictStop.reason ?? conflictStop.outcome);
+  assert.match(conflictStop.reason, /settings\.json/);
+  assert.deepEqual(read(depotSettings), conflictDoc, 'irreconcilable owner tag change on depot must not be clobbered');
+  const autoDoc = structuredClone(pinnedBaseline);
+  autoDoc.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.2.0';
+  autoDoc.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
+  atomicJson(depotSettings, autoDoc);
+  const autoResumed = await f.run();
+  assert.equal(autoResumed.outcome, 'stopped', autoResumed.reason ?? autoResumed.outcome);
+  assert.equal(read(depotSettings).extraKnownMarketplaces['mono-marketplace'].source.ref, 'v1.0.0');
+  assert.equal(read(depotSettings).extraKnownMarketplaces['mono-marketplace'].autoUpdate, true);
+});
+
+test('MONO-834: clean Claude profile rollback accepts Claude installLocation and lastUpdated metadata and allows reinstall', async t => {
+  const f = workbenchFixture(t), clean = path.join(f.home, '.claude-clean');
+  fs.mkdirSync(path.join(clean, 'plugins'), { recursive: true });
+  atomicJson(path.join(clean, 'plugins/installed_plugins.json'), { version: 2, plugins: {} });
+  const cleanSettings = path.join(clean, 'settings.json');
+  const cleanKnown = path.join(clean, 'plugins/known_marketplaces.json');
+  assert.equal(fs.existsSync(cleanSettings), false);
+  assert.equal(fs.existsSync(cleanKnown), false);
+  f.fault({ claudeMetadata: true, installUser: true, installProfile: clean });
+  const failed = await f.run({ profiles: [clean] });
+  assert.equal(failed.outcome, 'stopped', failed.reason ?? failed.outcome);
+  assert.equal(fs.existsSync(cleanSettings), false, 'clean settings.json must be removed on rollback');
+  assert.equal(fs.existsSync(cleanKnown), false, 'clean known_marketplaces.json with installLocation/lastUpdated must be removed on rollback');
+  assert.equal(read(f.progress('1.2.0')).phase, 'install', 'clean profile rollback must return to install phase for full repair');
+  // Clearing the install fault lets full installation succeed cleanly instead of getting stuck in rollback.
+  f.fault({ claudeMetadata: true });
+  const repaired = await f.run({ profiles: [clean] });
+  assert.equal(repaired.outcome, 'installed', repaired.reason ?? repaired.outcome);
+  assert.equal(read(cleanKnown)['mono-marketplace'].installLocation, path.join(clean, 'plugins/marketplaces/mono-marketplace'));
+  // A foreign installLocation on a newly created known_marketplaces.json entry is still rejected as a manual edit.
+  const f2 = workbenchFixture(t), clean2 = path.join(f2.home, '.claude-clean');
+  fs.mkdirSync(path.join(clean2, 'plugins'), { recursive: true });
+  atomicJson(path.join(clean2, 'plugins/installed_plugins.json'), { version: 2, plugins: {} });
+  f2.fault({ claudeMetadata: true, installUser: true, installProfile: clean2, marketplaceUpdate: 'v1.0.0', marketplaceProfile: f2.profiles[0] });
+  assert.equal((await f2.run({ profiles: [clean2] })).outcome, 'stopped');
+  const progFile = f2.progress('1.2.0'), prog = read(progFile);
+  delete prog.workbench.restoredPins;
+  atomicJson(progFile, prog);
+  const foreignKnown = { 'mono-marketplace': { source: { source: 'github', repo: 'darkdepot/mono', ref: 'v1.2.0' }, autoUpdate: false, installLocation: '/tmp/foreign-marketplace', lastUpdated: '2026-12-21T04:00:00.000Z' } };
+  atomicJson(path.join(clean2, 'plugins/known_marketplaces.json'), foreignKnown);
+  f2.fault({});
+  const rejected = await f2.run({ profiles: [clean2] });
+  assert.equal(rejected.outcome, 'stopped');
+  assert.match(rejected.reason, /known_marketplaces\.json/);
+  assert.deepEqual(read(path.join(clean2, 'plugins/known_marketplaces.json')), foreignKnown);
 });
 
 test('Workbench installs three products together, adds a fourth on repeat and checks only the selected pair at launch', async t => {

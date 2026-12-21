@@ -264,10 +264,23 @@ function restorePins(records) {
     else atomicJson(prior.file, document);
   }
 }
-function installerMarketplaceEntry(entry, allowedTags) {
+function installerMarketplaceEntry(row, allowedTags) {
+  const entry = row.entry;
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
   const keys = Object.keys(entry);
-  if (keys.length !== 2 || !keys.includes('source') || !keys.includes('autoUpdate') || entry.autoUpdate !== false) return false;
+  const allowedKeys = row.settings ? ['source', 'autoUpdate'] : ['source', 'autoUpdate', 'installLocation', 'lastUpdated'];
+  if (!keys.includes('source') || !keys.includes('autoUpdate') || entry.autoUpdate !== false ||
+      keys.some(key => !allowedKeys.includes(key))) return false;
+  if (!row.settings && Object.hasOwn(entry, 'installLocation')) {
+    const expectedLocation = path.join(path.dirname(row.file), 'marketplaces', marketplace);
+    if (typeof entry.installLocation !== 'string' || !path.isAbsolute(entry.installLocation) ||
+        resolvedLocation(path.resolve(entry.installLocation)) !== resolvedLocation(expectedLocation)) return false;
+  }
+  if (!row.settings && Object.hasOwn(entry, 'lastUpdated')) {
+    if (typeof entry.lastUpdated !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(entry.lastUpdated) ||
+        Number.isNaN(Date.parse(entry.lastUpdated))) return false;
+  }
   const source = entry.source;
   if (!source || typeof source !== 'object' || Array.isArray(source)) return false;
   const sourceKeys = Object.keys(source);
@@ -280,7 +293,7 @@ function checkUpdateOptions(records, current, allowedTags) {
   for (const [index, row] of current.entries()) {
     const prior = records[index];
     if (!prior.hadEntry) {
-      if (row.hadEntry && !installerMarketplaceEntry(row.entry, allowedTags))
+      if (row.hadEntry && !installerMarketplaceEntry(row, allowedTags))
         throw conflict(row.file, 'обнаружены ручные изменения созданной записи каталога');
       continue;
     }
@@ -1021,6 +1034,11 @@ async function installMultiPlace(input, overrides = {}) {
             intent.pinning = true;
             const added = !intent.pinnedTags.includes(tag);
             if (added) intent.pinnedTags.push(tag);
+            if (progress.workbench?.restoredPins?.[place.place]) {
+              delete progress.workbench.restoredPins[place.place];
+              if (!Object.keys(progress.workbench.restoredPins).length) delete progress.workbench.restoredPins;
+            }
+            if (progress.workbench?.repairReset) delete progress.workbench.repairReset;
             persist();
             return added;
           },
@@ -1065,8 +1083,6 @@ async function installMultiPlace(input, overrides = {}) {
         for (const item of plan) {
           const { place, desired } = item;
           try {
-            if (!desired && wb && rollback) continue;
-            if (!desired) throw new Error(`no previous release to restore at ${place.place}`);
             const trackClaudeRollback = Boolean(wb && rollback && place.kind === 'claude');
             const records = trackClaudeRollback ? recovery.find(row => row.place === place.place).profileRecords : null;
             const cycleIntents = () => progress.intents.slice(progress.workbench.intentOffset ?? 0)
@@ -1075,11 +1091,25 @@ async function installMultiPlace(input, overrides = {}) {
               cycleIntents()
                 .flatMap(row => Array.isArray(row.pinnedTags)
                   ? row.pinnedTags
-                  : (row.tag === desired.tag && desired.project?.tag ? [row.tag, desired.project.tag] : [row.tag]))
+                  : (desired && row.tag === desired.tag && desired.project?.tag ? [row.tag, desired.project.tag] : [row.tag]))
                 .filter(Boolean)
             )];
+            if (!desired && wb && rollback) {
+              if (trackClaudeRollback && !progress.workbench.restoredPins?.[place.place]) {
+                const tags = writtenTags();
+                if (tags.length) {
+                  restoreUpdateOptions(place, records, tags, profilePins(place));
+                  progress.workbench.restoredPins ??= {};
+                  progress.workbench.restoredPins[place.place] = true;
+                  persist();
+                }
+              }
+              continue;
+            }
+            if (!desired) throw new Error(`no previous release to restore at ${place.place}`);
+            const pinsAlreadyRestored = trackClaudeRollback && item.inspected.verified && Boolean(progress.workbench.restoredPins?.[place.place]);
             let preRollback = null;
-            if (trackClaudeRollback) {
+            if (trackClaudeRollback && !pinsAlreadyRestored) {
               const liveBefore = profilePins(place);
               checkUpdateOptions(records, liveBefore, writtenTags());
               progress.workbench.rollbackPins ??= {};
@@ -1106,10 +1136,12 @@ async function installMultiPlace(input, overrides = {}) {
               intent.result = item.inspected; persist();
             }
             if (!item.inspected.verified) throw new Error(item.inspected.error);
-            if (trackClaudeRollback) {
+            if (trackClaudeRollback && !pinsAlreadyRestored) {
               restoreUpdateOptions(place, records, writtenTags(), preRollback);
               delete progress.workbench.rollbackPins[place.place];
               if (!Object.keys(progress.workbench.rollbackPins).length) delete progress.workbench.rollbackPins;
+              progress.workbench.restoredPins ??= {};
+              progress.workbench.restoredPins[place.place] = true;
               persist();
             }
           } catch (error) { if (!rollback || error.waiting) throw error; errors.push(`${place.place}: ${error.message}`); }
@@ -1150,6 +1182,12 @@ async function installMultiPlace(input, overrides = {}) {
               for (const place of current) if (place.kind === 'codex') previousState(place);
               admitted = true;
               admittedState = state;
+              if (wb && progress.workbench.repairReset) {
+                for (const row of progress.workbench.places) {
+                  if (row.kind === 'claude') row.profileRecords = profilePins(row);
+                }
+                persist();
+              }
               // Synchronous replacements hold Deploy's QA and settings locks
               // until the final place has been verified.
               reconcile(false);
@@ -1195,6 +1233,10 @@ async function installMultiPlace(input, overrides = {}) {
             // All owned files were handled. A full repair may have to
             // recreate a now empty directory, unlike an interrupted write.
             delete progress.workbench.agents;
+            delete progress.workbench.rollbackPins;
+            delete progress.workbench.restoredPins;
+            progress.workbench.intentOffset = progress.intents.length;
+            progress.workbench.repairReset = true;
             progress.workbench.created = [];
             persist();
             throw new Error(reason + '. Workbench: ' + error.message + '. Повторите полную установку.');
