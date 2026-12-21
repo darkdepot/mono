@@ -119,7 +119,7 @@ export function protectedLocation(file, label, grants, { platform = process.plat
   if (typeof file !== 'string' || !path.isAbsolute(file) || file.includes('\0'))
     throw new Error(label + ' requires an absolute path');
   const absolute = path.resolve(file);
-  const name = platform === 'darwin' ? absolute.replace(/^\/(tmp|var)(?=\/|$)/, '/private/$1') : absolute;
+  const name = process.platform === 'darwin' ? absolute.replace(/^\/(tmp|var)(?=\/|$)/, '/private/$1') : absolute;
   const real = validateEvidenceGrants(outsideUserTemp(file, label, { platform }), grants, label, { platform });
   if (name !== real || fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink())
     throw new Error(label + ' must have a real path without symlinks: ' + file);
