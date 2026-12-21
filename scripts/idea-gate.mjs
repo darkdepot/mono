@@ -5,7 +5,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
-import { text, elided, normalizedProse, wordTokens, words } from './linear-readback.mjs';
+import { text, elided, normalizedProse, wordTokens } from './linear-readback.mjs';
 import { digest, isMain } from './runtime.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { designArtifactNames, designArtifactFingerprint } from './design-artifacts.mjs';
@@ -585,10 +585,16 @@ function briefWords(prose, project, refs) {
         [...fields.keys()].some(key => !['id', 'href', 'label'].includes(key))) fail('brief-mismatch');
     return ref.id;
   });
-  if (!refs.size) return [words(prose, project), literalCards];
-  // Preserve each key between its neighboring runs of words after link normalization.
+  // Preserve each key between its neighboring runs of words after link normalization,
+  // including the bound project's own key even when no reference reads are present.
   const normalized = normalizedProse(prose, project);
-  const runs = normalized.split(/(?<![\p{L}\p{N}])(P-[A-Z0-9]+-\d+)(?![\p{L}\p{N}])/gu);
+  const selfKey = text(project.id) && project.id !== project.uuid && !PROJECT_KEY.test(project.id)
+    ? project.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    : null;
+  const keySplit = selfKey
+    ? new RegExp(`(?<![\\p{L}\\p{N}])(P-[A-Z0-9]+-\\d+|${selfKey})(?![\\p{L}\\p{N}])`, 'gu')
+    : /(?<![\p{L}\p{N}])(P-[A-Z0-9]+-\d+)(?![\p{L}\p{N}])/gu;
+  const runs = normalized.split(keySplit);
   const positions = runs.map((run, i) => i % 2 ? run : wordTokens(run).length);
   return [wordTokens(normalized), positions, literalCards];
 }
