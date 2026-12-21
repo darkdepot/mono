@@ -4147,3 +4147,65 @@ test('MONO-904 chained symlinks exclude only downstream aliases, never upstream 
     assert.deepEqual(read(path.join(storage, 'plugins/installed_plugins.json')), secondAt120);
   }
 });
+
+test('MONO-831 repeat Workbench install rejects symlinked CODEX_HOME before any write and succeeds with the real path', async t => {
+  const f = workbenchFixture(t);
+  const initial = await f.run();
+  assert.equal(initial.outcome, 'installed', initial.reason ?? JSON.stringify(initial));
+  assert.equal(releaseCheck(f, initial, '1.2.0').status, 0);
+
+  const realCodex = f.env.CODEX_HOME;
+  const tracked = [
+    f.ready,
+    path.join(f.root, 'control.json'),
+    path.join(f.root, 'landing/install/v1.2.0.json'),
+    f.progress('1.2.0'),
+    path.join(realCodex, 'config.toml'),
+    path.join(f.profiles[0], 'plugins/installed_plugins.json'),
+    path.join(f.profiles[1], 'plugins/installed_plugins.json'),
+  ];
+  const snapshot = () => Object.fromEntries(tracked.map(file => [file, fs.readFileSync(file, 'utf8')]));
+  const before = snapshot();
+
+  // Direct leaf symlink and parent-symlinked CODEX_HOME pointing to the same directory.
+  const codexLink = path.join(f.tmp, 'codex-link');
+  fs.symlinkSync(realCodex, codexLink);
+  const homeLink = path.join(f.tmp, 'home-alias');
+  fs.symlinkSync(f.home, homeLink);
+  const parentAliasedCodex = path.join(homeLink, path.basename(realCodex));
+  addRelease(f, '1.3.0');
+
+  for (const [aliasCodex, tag] of [
+    [codexLink, 'v1.2.0'],
+    [codexLink, 'v1.3.0'],
+    [parentAliasedCodex, 'v1.2.0'],
+    [parentAliasedCodex, 'v1.3.0'],
+  ]) {
+    f.env.CODEX_HOME = aliasCodex;
+    const refused = await f.run({ tag });
+    assert.equal(refused.outcome, 'stopped', JSON.stringify({ aliasCodex, tag, refused }));
+    assert.match(refused.reason, /неверная папка/);
+    assert.deepEqual(snapshot(), before);
+    assert.equal(fs.existsSync(path.join(f.root, 'landing/install/v1.3.0.json')), false);
+    assert.equal(fs.existsSync(f.progress('1.3.0')), false);
+  }
+
+  // On a case-insensitive filesystem, a case-mismatched CODEX_HOME is also refused before writing.
+  const upperCodex = path.join(f.home, '.CODEX');
+  if (fs.existsSync(upperCodex) && upperCodex !== realCodex) {
+    f.env.CODEX_HOME = upperCodex;
+    const refusedCase = await f.run({ tag: 'v1.2.0' });
+    assert.equal(refusedCase.outcome, 'stopped', JSON.stringify(refusedCase));
+    assert.match(refusedCase.reason, /active Codex directory/);
+    assert.deepEqual(snapshot(), before);
+  }
+
+  // Repeating with the canonical path succeeds and passes release verification.
+  f.env.CODEX_HOME = realCodex;
+  const repeated = await f.run({ tag: 'v1.2.0' });
+  assert.equal(repeated.outcome, 'installed', repeated.reason ?? JSON.stringify(repeated));
+  assert.equal(releaseCheck(f, repeated, '1.2.0').status, 0);
+  const upgraded = await f.run({ tag: 'v1.3.0' });
+  assert.equal(upgraded.outcome, 'installed', upgraded.reason ?? JSON.stringify(upgraded));
+  assert.equal(releaseCheck(f, upgraded, '1.3.0').status, 0);
+});
