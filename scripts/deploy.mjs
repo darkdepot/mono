@@ -1147,9 +1147,8 @@ export async function runDeploy(command, request, clock = {}) {
         const pendingInstall = run.intents[`${target.key}:install`];
         const liveBeforeInstall = current();
         let alreadySatisfied = false;
-        if (!pendingInstall && !repairRun && !rb && !liveBeforeInstall.installing && !liveBeforeInstall.restoring && liveBeforeInstall.copyCommit === liveBeforeInstall.processCommit) {
-          if (liveBeforeInstall.copyCommit === desired) alreadySatisfied = Boolean(corrected);
-          else try { alreadySatisfied = follows(desired, liveBeforeInstall.copyCommit); } catch { alreadySatisfied = false; }
+        if (corrected && !pendingInstall && !repairRun && !rb && !liveBeforeInstall.installing && !liveBeforeInstall.restoring && liveBeforeInstall.copyCommit === liveBeforeInstall.processCommit) {
+          try { alreadySatisfied = follows(desired, liveBeforeInstall.copyCommit); } catch { alreadySatisfied = false; }
         }
         let installed;
         if (alreadySatisfied) {
