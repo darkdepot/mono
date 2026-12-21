@@ -1524,6 +1524,49 @@ test('MONO-650 installs from the merged Deploy run after an unmerged run was sup
   assert.deepEqual(read(file), superseded);
 });
 
+test('MONO-655 install preserves legacy polish pass from qaAdmission.state when removed from qa/state.json', async t => {
+  const f = await releaseQa(t, { legacy: true });
+  const look = { id: 'L1', source: 'design', expectation: 'Artboard 01 1 to 1', kind: 'look', artboard: 'artboard-01', mode: 'light' };
+  const evidence = path.join(f.pass.dir, 'fixture.cast');
+  writeFixtureVideo(evidence);
+  const expected = {
+    ...f.pass.expected, kind: 'behavior', expectedItems: [f.pass.item, look], taskCriteria: ['C1', 'L1'],
+  };
+  delete expected.polish;
+  const cert = {
+    issue: f.issue, head: f.pass.head, base: expected.base, scope: 'task', kind: 'behavior', mode: 'ship',
+    recipeSource: 'config', verdict: 'passed', gateEligible: true,
+    items: expected.expectedItems.map(item => ({ ...item, outcome: 'passed', evidence: [evidence] })),
+  };
+  publishPassFile({ ...f.pass, part: 'expected', value: expected });
+  publishPassFile({ ...f.pass, part: 'report', value: { certificate: 'mono-qa certificate\n' + JSON.stringify(cert) } });
+  const admissionState = { tasks: { [f.issue]: { head: f.pass.head, project: null, polish: true } } };
+  atomicJson(f.recordFile, { ...f.record, qaAdmission: { ...f.record.qaAdmission, state: admissionState } });
+  // Live qa/state.json no longer lists the polish task, while another legacy polish task still lives there.
+  const otherIssue = 'TEST-655', otherHead = 'd'.repeat(40);
+  const other = writeQaFixtureInputs({ root: f.root, issue: otherIssue, head: otherHead, base: expected.base });
+  writeFixtureVideo(other.mainVideo);
+  const otherExpected = { ...other.expected, expectedItems: [other.item, look], taskCriteria: ['C1', 'L1'] };
+  const otherCert = {
+    issue: otherIssue, head: otherHead, base: expected.base, scope: 'task', kind: 'behavior', mode: 'ship',
+    recipeSource: 'config', verdict: 'passed', gateEligible: true,
+    items: otherExpected.expectedItems.map(item => ({ ...item, outcome: 'passed', evidence: [other.mainVideo] })),
+  };
+  publishPassFile({ ...other, part: 'expected', value: otherExpected });
+  publishPassFile({ ...other, part: 'report', value: { certificate: 'mono-qa certificate\n' + JSON.stringify(otherCert) } });
+  atomicJson(path.join(f.root, 'qa/state.json'), { tasks: { [otherIssue]: { head: otherHead, project: null, polish: true } } });
+
+  const installed = await f.runRelease();
+  assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
+  const savedPasses = Object.keys(read(f.snapshotFile).passes).sort();
+  assert.deepEqual(savedPasses, [
+    `${f.issue}/${f.pass.head}/task`,
+    `${otherIssue}/${otherHead}/task`,
+  ].sort());
+  // Repeat admission of the same release reads the permanent snapshot and still passes.
+  assert.equal(f.manual().outcome, 'admitted');
+});
+
 test('MONO-650 release lookup binds the unique deploy run to the last first-parent VERSION change', async t => {
   const f = await releaseQa(t);
   f.confirm();

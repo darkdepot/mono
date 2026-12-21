@@ -9,7 +9,7 @@ import { openQaPass, publishPassFile, settlePass, startPass } from './qa-progres
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, publicationDigest, verifyQaCommentPublication } from './qa-publication.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { atomicJson } from './runtime.mjs';
-import { recordLegacyQaPublications } from './qa-setup.mjs';
+import { legacyPublicationsAtAdmission, recordLegacyQaPublications } from './qa-setup.mjs';
 import { QA_MARKER, reportCertificate } from './qa-certificate.mjs';
 import { packDefaults } from './settings.mjs';
 
@@ -542,4 +542,204 @@ test('main-final and project scopes use the same publication gate', t => {
   assert.match(gate().reason, /не опубликовано/);
   confirmQaPublication({ ...input, ...readback(input, run.launch) });
   assert.equal(gate().state, 'passed');
+});
+
+test('MONO-655 legacy snapshot honors issue, project and carried polish context without explicit expected.polish', t => {
+  const f = fixture(t);
+  const look = { id: 'L1', source: 'design', expectation: 'Artboard 01 1 to 1', kind: 'look', artboard: 'artboard-01', mode: 'light' };
+  const writeLegacy = ({ issue, head, scope, expected, certOverrides = {} }) => {
+    const dir = path.join(f.root, 'qa', issue, head);
+    fs.mkdirSync(dir, { recursive: true });
+    const evidence = path.join(dir, 'fixture.cast');
+    writeFixtureVideo(evidence);
+    const fullExpected = {
+      issue, head, base: BASE, scope, kind: 'behavior', mode: 'ship', recipeSource: 'config',
+      evidenceRoot: dir, expectedItems: [f.item, look], taskCriteria: ['C1', 'L1'],
+      shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: #1`,
+      ...expected,
+    };
+    const cert = {
+      issue, head, base: BASE, scope, kind: fullExpected.kind, mode: fullExpected.mode,
+      recipeSource: 'config', verdict: 'passed', gateEligible: true,
+      ...(scope === 'project' ? { project: fullExpected.project, build: fullExpected.build } : {}),
+      items: fullExpected.expectedItems.map(item => ({ ...item, outcome: 'passed', evidence: [evidence] })),
+      ...certOverrides,
+    };
+    publishPassFile({ root: f.root, issue, head, scope, part: 'expected', value: fullExpected });
+    publishPassFile({ root: f.root, issue, head, scope, part: 'report',
+      value: { certificate: 'mono-qa certificate\n' + JSON.stringify(cert) } });
+  };
+
+  // 1. Issue-only polish tasks (ship + main-final with expected.mode left at ship + screenNoiseOnly without polish field).
+  const mainFinalIssue = 'TEST-6', headMainFinal = 'c'.repeat(40);
+  const noiseIssue = 'TEST-7', headNoise = 'd'.repeat(40);
+  writeLegacy({ issue: ISSUE, head: HEAD, scope: 'task', expected: {} });
+  writeLegacy({ issue: mainFinalIssue, head: headMainFinal, scope: 'task', expected: {}, certOverrides: { mode: 'main-final' } });
+  writeLegacy({ issue: noiseIssue, head: headNoise, scope: 'task', expected: {
+    expectedItems: [f.item], taskCriteria: ['C1'], screenNoiseOnly: true,
+  } });
+
+  // 2. Project polish task (task + project scopes, neither carrying expected.polish) and a later fix PR with carried polish.
+  const polishIssue = 'TEST-2', polishHead = 'e'.repeat(40);
+  const fixIssue = 'TEST-3', fixHead = 'f'.repeat(40);
+  const project = 'fixture-project';
+  const polishBuild = [{ issue: polishIssue, head: polishHead }];
+  const fixBuild = [{ issue: polishIssue, head: polishHead }, { issue: fixIssue, head: fixHead }];
+  writeLegacy({ issue: polishIssue, head: polishHead, scope: 'task', expected: { project } });
+  writeLegacy({ issue: polishIssue, head: polishHead, scope: 'project', expected: { project, build: polishBuild } });
+  writeLegacy({ issue: fixIssue, head: fixHead, scope: 'task', expected: { project, expectedItems: [f.item], taskCriteria: ['C1'] } });
+  writeLegacy({ issue: fixIssue, head: fixHead, scope: 'project', expected: { project, build: fixBuild } });
+
+  // 3. Negative cases: non-polish task with look in taskCriteria or spoofed expected.polish, and carried-polish main-final.
+  const ordinaryIssue = 'TEST-4', ordinaryHead = '1'.repeat(40);
+  writeLegacy({ issue: ordinaryIssue, head: ordinaryHead, scope: 'task', expected: { polish: true } });
+  const badMainFinalHead = '2'.repeat(40);
+  writeLegacy({ issue: fixIssue, head: badMainFinalHead, scope: 'project',
+    expected: { project, build: fixBuild }, certOverrides: { mode: 'main-final' } });
+  // 4. Legacy 0.58 polish task without kind cannot qualify for main-final.
+  const legacyNoKindIssue = 'TEST-5', legacyNoKindHead = '3'.repeat(40);
+  writeLegacy({ issue: legacyNoKindIssue, head: legacyNoKindHead, scope: 'task',
+    expected: { expectedItems: [{ id: 'C1', source: 'task', expectation: 'Plain check' }], taskCriteria: ['C1'] },
+    certOverrides: { mode: 'main-final' } });
+  // 5. Foreign issue outside state cannot inherit carried polish by naming an existing project.
+  const foreignIssue = 'TEST-8', foreignHead = '4'.repeat(40);
+  writeLegacy({ issue: foreignIssue, head: foreignHead, scope: 'project',
+    expected: { project, build: [{ issue: polishIssue, head: polishHead }, { issue: foreignIssue, head: foreignHead }] } });
+
+  const state = {
+    tasks: {
+      [ISSUE]: { head: HEAD, project: null, polish: true },
+      [mainFinalIssue]: { head: headMainFinal, project: null, polish: true },
+      [noiseIssue]: { head: headNoise, project: null, polish: true },
+      [polishIssue]: { head: polishHead, project },
+      [fixIssue]: { head: fixHead, project },
+      [ordinaryIssue]: { head: ordinaryHead, project: null },
+      [legacyNoKindIssue]: { head: legacyNoKindHead, project: null, polish: true },
+    },
+    projects: {
+      [project]: {
+        heldIssues: [],
+        issues: [
+          { issue: 'TEST-99', head: null, statusType: 'started', mergedAt: null, labels: [] },
+          { issue: polishIssue, head: polishHead, statusType: 'completed', mergedAt: '2026-12-06T00:00:00Z', labels: ['Доводка'] },
+          { issue: fixIssue, head: fixHead, statusType: 'started', mergedAt: null, labels: [] },
+        ],
+      },
+    },
+  };
+
+  // Admission view works from in-memory state even before qa/state.json has it and skips missing qa/<member> folders.
+  fs.unlinkSync(path.join(f.root, 'qa/state.json'));
+  const admission = legacyPublicationsAtAdmission(f.root, ['TEST-99', polishIssue, fixIssue], 'config', state);
+  assert.deepEqual(Object.keys(admission.passes).sort(), [
+    `${polishIssue}/${polishHead}/project`,
+    `${polishIssue}/${polishHead}/task`,
+    `${fixIssue}/${fixHead}/project`,
+    `${fixIssue}/${fixHead}/task`,
+  ].sort());
+
+  // Install snapshot uses qa/state.json.
+  atomicJson(path.join(f.root, 'qa/state.json'), state);
+  const recorded = recordLegacyQaPublications([{ root: f.root, config: f.configFile }]);
+  assert.deepEqual(recorded.errors, []);
+  const passes = Object.keys(JSON.parse(fs.readFileSync(f.snapshot, 'utf8')).passes).sort();
+  assert.deepEqual(passes, [
+    `${ISSUE}/${HEAD}/task`,
+    `${mainFinalIssue}/${headMainFinal}/task`,
+    `${noiseIssue}/${headNoise}/task`,
+    `${polishIssue}/${polishHead}/project`,
+    `${polishIssue}/${polishHead}/task`,
+    `${fixIssue}/${fixHead}/project`,
+    `${fixIssue}/${fixHead}/task`,
+  ].sort());
+
+  // Every valid legacy polish pass opens qaDeliveryState without "не опубликовано".
+  assert.equal(qaDeliveryState({ root: f.root, config: f.config, issue: ISSUE, head: HEAD, shipCertificate: f.shipCertificate, state }).state, 'passed');
+  assert.equal(qaDeliveryState({ root: f.root, config: f.config, issue: mainFinalIssue, head: headMainFinal, mode: 'main-final', state }).state, 'passed');
+  assert.equal(qaDeliveryState({ root: f.root, config: f.config, issue: noiseIssue, head: headNoise,
+    shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${noiseIssue}\nHead SHA: ${headNoise}\nPR: #1`, state }).state, 'passed');
+  assert.equal(qaDeliveryState({ root: f.root, config: f.config, issue: fixIssue, head: fixHead,
+    shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${fixIssue}\nHead SHA: ${fixHead}\nPR: #1`, state }).state, 'passed');
+  // Rejected non-polish spoofed pass stays ungrandfathered.
+  assert.match(qaDeliveryState({ root: f.root, config: f.config, issue: ordinaryIssue, head: ordinaryHead,
+    shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${ordinaryIssue}\nHead SHA: ${ordinaryHead}\nPR: #1`, state }).reason, /не опубликовано/);
+});
+
+test('MONO-655 stale admission state cannot shadow live carried polish of a neighbor project task', t => {
+  const f = fixture(t);
+  const look = { id: 'L1', source: 'design', expectation: 'Artboard 01 1 to 1', kind: 'look', artboard: 'artboard-01', mode: 'light' };
+  const project = 'fixture-project';
+  const polishIssue = 'TEST-2', polishHead = 'e'.repeat(40);
+  const fixIssue = 'TEST-3', fixHead = 'f'.repeat(40);
+  const build = [{ issue: polishIssue, head: polishHead }, { issue: fixIssue, head: fixHead }];
+  const writeLegacy = ({ issue, head, scope, expected }) => {
+    const dir = path.join(f.root, 'qa', issue, head);
+    fs.mkdirSync(dir, { recursive: true });
+    const evidence = path.join(dir, 'fixture.cast');
+    writeFixtureVideo(evidence);
+    const fullExpected = {
+      issue, head, base: BASE, scope, kind: 'behavior', mode: 'ship', recipeSource: 'config',
+      evidenceRoot: dir, expectedItems: [f.item, look], taskCriteria: ['C1', 'L1'],
+      shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: #1`,
+      ...expected,
+    };
+    const cert = {
+      issue, head, base: BASE, scope, kind: 'behavior', mode: 'ship', recipeSource: 'config',
+      verdict: 'passed', gateEligible: true,
+      ...(scope === 'project' ? { project, build: fullExpected.build } : {}),
+      items: fullExpected.expectedItems.map(item => ({ ...item, outcome: 'passed', evidence: [evidence] })),
+    };
+    publishPassFile({ root: f.root, issue, head, scope, part: 'expected', value: fullExpected });
+    publishPassFile({ root: f.root, issue, head, scope, part: 'report',
+      value: { certificate: 'mono-qa certificate\n' + JSON.stringify(cert) } });
+  };
+  writeLegacy({ issue: polishIssue, head: polishHead, scope: 'task', expected: { project } });
+  writeLegacy({ issue: fixIssue, head: fixHead, scope: 'task', expected: { project, expectedItems: [f.item], taskCriteria: ['C1'] } });
+  writeLegacy({ issue: fixIssue, head: fixHead, scope: 'project', expected: { project, build } });
+
+  // Saved qaAdmission.state from before polishIssue merged and before fixIssue had a HEAD.
+  const staleAdmission = {
+    tasks: { [polishIssue]: { head: polishHead, project } },
+    projects: {
+      [project]: {
+        heldIssues: [],
+        issues: [
+          { issue: polishIssue, head: polishHead, statusType: 'started', mergedAt: null, labels: ['Доводка'] },
+          { issue: fixIssue, head: null, statusType: 'started', mergedAt: null, labels: [] },
+        ],
+      },
+    },
+  };
+  // Live qa/state.json now has polishIssue merged and fixIssue at fixHead carrying polish duty.
+  const liveState = {
+    tasks: {
+      [polishIssue]: { head: polishHead, project },
+      [fixIssue]: { head: fixHead, project },
+    },
+    projects: {
+      [project]: {
+        heldIssues: [],
+        issues: [
+          { issue: polishIssue, head: polishHead, statusType: 'completed', mergedAt: '2026-12-06T00:00:00Z', labels: ['Доводка'] },
+          { issue: fixIssue, head: fixHead, statusType: 'started', mergedAt: null, labels: [] },
+        ],
+      },
+    },
+  };
+  atomicJson(path.join(f.root, 'qa/state.json'), liveState);
+
+  const recorded = recordLegacyQaPublications([{ root: f.root, config: f.configFile, state: staleAdmission }]);
+  assert.deepEqual(recorded.errors, []);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(f.snapshot, 'utf8')).passes).sort(), [
+    `${polishIssue}/${polishHead}/task`,
+    `${fixIssue}/${fixHead}/project`,
+    `${fixIssue}/${fixHead}/task`,
+  ].sort());
+  // Both tasks pass qaDeliveryState against the permanent snapshot.
+  assert.equal(qaDeliveryState({ root: f.root, config: f.config, issue: polishIssue, head: polishHead,
+    shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${polishIssue}\nHead SHA: ${polishHead}\nPR: #1`,
+    state: staleAdmission }).state, 'passed');
+  assert.equal(qaDeliveryState({ root: f.root, config: f.config, issue: fixIssue, head: fixHead,
+    shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${fixIssue}\nHead SHA: ${fixHead}\nPR: #1`,
+    state: liveState }).state, 'passed');
 });
