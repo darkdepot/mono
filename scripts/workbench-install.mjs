@@ -12,7 +12,7 @@ import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
 import { currentAntigravitySession, probeRoot, processBudget, workbenchClient } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
-import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
+import { agentsDir, ANTIGRAVITY_PROFILE, antigravityPackDir, antigravityProfile, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, profileName, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 
 const firstPack = ready => ready?.packRoots?.[readyProfiles(ready, '/')[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -389,17 +389,40 @@ function removeOwned(record, file) {
   syncDir(path.dirname(file));
 }
 
+function validSavedAgents(home, dir) {
+  if (typeof dir !== 'string' || path.basename(dir) !== 'agents') return false;
+  const owner = path.dirname(dir);
+  if (path.join(owner, 'agents') !== dir || !profileName(home, owner)) return false;
+  const info = stat(dir);
+  return !info || (info.isDirectory() && fs.realpathSync(dir) === dir);
+}
+
+function savedAgents(location, journal, profile) {
+  if (journal.agents !== undefined) {
+    requireState(Array.isArray(journal.agents), 'неизвестный файл в записи установки');
+    const rows = journal.agents.filter(p => p?.name === profile);
+    if (rows.length !== 1) return null;
+    const [row] = rows;
+    if (row.dir !== undefined && row.dir !== profileDir(location.home, profile)) return null;
+    return validSavedAgents(location.home, row.agents) ? row.agents : null;
+  }
+  return location.profiles?.find(p => p.name === profile)?.agents ?? agentsDir(profileDir(location.home, profile));
+}
+
 // Recovery must never turn a saved absolute path into permission to
 // remove an unrelated file, even when its content happens to match.
 function creations(location, journal) {
+  requireState(journal.agents === undefined || Array.isArray(journal.agents),
+    'неизвестный файл в записи установки');
   for (const { file, temp } of journal.created) {
     const targets = journal.target?.products ?? [journal.target];
     const owned = targets.some(row => Object.entries(row?.profiles ?? {}).some(([profile, id]) => {
       if (!/^[a-f\d]{64}$/.test(id)) return false;
       const prefix = rolePrefix(row.binding?.product ?? 'mono', id);
-      return file === path.join(location.root, 'hooks', id, 'stage-helper-hook.mjs') ||
-        path.dirname(file) === (location.profiles?.find(p => p.name === profile)?.agents ?? agentsDir(profileDir(location.home, profile))) && path.basename(file).startsWith(prefix) &&
-        /^[a-z-]+\.md$/.test(path.basename(file).slice(prefix.length));
+      if (file === path.join(location.root, 'hooks', id, 'stage-helper-hook.mjs')) return true;
+      if (!path.basename(file).startsWith(prefix) || !/^[a-z-]+\.md$/.test(path.basename(file).slice(prefix.length))) return false;
+      const agents = savedAgents(location, journal, profile);
+      return Boolean(agents) && path.dirname(file) === agents;
     }));
     requireState(owned && temp.startsWith(file + '.') && /^[a-f\d-]{36}\.tmp$/.test(temp.slice(file.length + 1)),
       'неизвестный файл в записи установки');
@@ -445,7 +468,11 @@ export function publishProbe(location, bundles, target) {
     return;
   }
   requireState(prior === null && contents(location.file) === null, 'сначала завершите прежнюю пробу командой cleanup');
-  const journal = { target, previous: null, created: [] };
+  const agents = location.profiles ?? [...new Map(bundles.map(ctx => [
+    ctx.bundle.profile,
+    ctx.pinned ?? { name: ctx.bundle.profile, dir: ctx.configDir, agents: ctx.agents },
+  ])).values()];
+  const journal = { target, previous: null, agents, created: [] };
   const persist = () => atomicJson(file, journal);
   persist();
   writeBundles(bundles, journal, persist);
@@ -573,8 +600,9 @@ export function publishWorkbench(location, journal, persist, places, expected) {
 }
 
 export function restoreWorkbench(location, journal) {
+  const rows = creations(location, journal);
   switchReady(location, text(journal.target), journal.previous);
-  for (const row of creations(location, journal)) {
+  for (const row of rows) {
     removeOwned(row, row.temp);
     removeOwned(row, row.file);
   }
