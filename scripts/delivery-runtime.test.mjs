@@ -125,7 +125,7 @@ async function installedRuntime(t, ship) {
     fs.mkdirSync(repo); pass(run("git", ["init", "-b", "delivery"], repo, env));
     write(path.join(repo, "tracked.txt"), "tracked\n");
     const fixtureSettings = ".agents/mono-workflow.config.json";
-    write(path.join(repo, fixtureSettings), { orchestration: { codex: { mcpServers: { mode: "replace", allow: ["product-docs"] } } } });
+    write(path.join(repo, fixtureSettings), { orchestration: { codex: { mcpServers: { mode: "replace", allow: ["product-docs"] } }, ...(ship ? { delivery: { quietSec: 0.01, pollSec: 0.01, evidenceLimitSec: 30 } } : {}) } });
     pass(run("git", ["add", "tracked.txt", fixtureSettings], repo, env));
     pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "fixture"], repo, env));
     const head = pass(run("git", ["rev-parse", "HEAD"], repo, env)).stdout.trim();
@@ -710,14 +710,10 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
     write(githubFile, { github, checks, rulesStatus: status, rulesFailuresLeft: 1 });
     assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
   }
-  const errorConfig = path.join(root, "rules-timeout-config.json");
-  // Preserve the first HTTP failure until expiry, rather than race another
-  // process startup in the final millisecond of this deliberately short window.
-  write(errorConfig, { orchestration: { delivery: { quietSec: 0.01, pollSec: 1, evidenceLimitSec: 1 } } });
   const errorState = path.join(root, "rules-timeout.json");
   const { evidenceWarnAt: _, ...lastEvidence } = json(shipRequest.stateFile);
   write(errorState, { ...lastEvidence, startedAt: Date.now() - 7201_000 });
-  write(gateRequest, { ...shipRequest, config: errorConfig, stateFile: errorState, watch: false });
+  write(gateRequest, { ...shipRequest, stateFile: errorState, watch: false });
   write(githubFile, { github, checks, rulesStatus: 500 });
   const failedRead = shipCall();
   assert.match(failedRead.stdout, /GitHub read unavailable/);
@@ -752,7 +748,7 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
   const failedFetch = { ...shipRequest, preflight: remotePreflight, stateFile: path.join(root, "fetch-refusal.json"), watch: false };
   write(gateRequest, failedFetch);
   assert.match(shipCall().stdout, /gate ship: fail: base fetch failed/);
-  const fetchWait = { ...failedFetch, config: errorConfig, stateFile: path.join(root, "fetch-pending.json"), watch: false };
+  const fetchWait = { ...failedFetch, config, stateFile: path.join(root, "fetch-pending.json"), watch: false };
   write(gateRequest, fetchWait);
   assert.match(shipCall().stdout, /gate ship: fail: base fetch failed/);
   assert.match(json(fetchWait.stateFile).pendingReason, /base fetch failed/);
@@ -819,7 +815,6 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
     assert.equal(json(githubFile).pendingReads, 0);
   }
   // An expired evidence window warns and remains pending until the required evidence arrives.
-  write(config, { orchestration: { delivery: { quietSec: 0.01, pollSec: 0.01, evidenceLimitSec: 5 } } });
   for (const state of ["BLOCKED", "UNKNOWN"]) {
     const pendingChecks = state === "UNKNOWN" ? [] : checks.map(c => c.name === "validate" ? { ...c, status: "IN_PROGRESS", conclusion: null } : c);
     write(githubFile, { github: { ...github, mergeStateStatus: state, mergeable: state === "UNKNOWN" ? "UNKNOWN" : "MERGEABLE" }, checks: pendingChecks });

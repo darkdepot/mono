@@ -1,0 +1,1 @@
+Проверка на macOS поддерживает изолированный том APFS и `DARWIN_USER_TEMP_DIR` для Swift по опции `orchestration.delivery.hostVerificationDarwinUserTemp` (C11=A), хранит данные ревью и перечень каталогов продуктов отдельно (S9) и проверяет замечания PR без правки кода через сборщик на хосте с потоком признака жизни `collector-alive.json` (U16).

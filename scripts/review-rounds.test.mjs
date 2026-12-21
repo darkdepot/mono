@@ -943,7 +943,9 @@ function editorialAttempt(t, { withEarlier = true, issueOnly = false } = {}) {
   };
   fs.mkdirSync(worktree);
   git("init", "-q", "-b", "main");
-  git("commit", "-qm", "base", "--allow-empty");
+  put(path.join(worktree, ".agents/mono-workflow.config.json"), { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005 } } });
+  git("add", ".agents/mono-workflow.config.json");
+  git("commit", "-qm", "base");
   const base = git("rev-parse", "HEAD");
   git("checkout", "-qb", branch);
   fs.writeFileSync(path.join(worktree, "input"), "reviewed change\n");
@@ -1003,19 +1005,21 @@ function editorialShip(f) {
   fs.writeFileSync(gh, `
 const cp = require("node:child_process"), run = cp.execFileSync;
 const fixture = require(${JSON.stringify(state)});
+const repliedAt = new Date().toISOString();
 cp.execFileSync = (command, bits, options) => {
   if (command !== "gh") return run(command, bits, options);
   const page = nodes => ({ nodes, pageInfo: { hasNextPage: false } });
   const query = bits.find(value => value.startsWith("query=")) ?? "";
   const pr = { baseRefName: "main", baseRefOid: fixture.base, headRefOid: fixture.head,
     state: "OPEN", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
-    reviewThreads: page(fixture.reply ? [{ id: "thread", isResolved: true }] : []) };
+    timelineItems: page([]), reviewThreads: page(fixture.reply ? [{ id: "thread", isResolved: true }] : []) };
   let data;
   if (query.includes("on PullRequestReviewThread")) {
     data = { node: { comments: page([{ id: "question" }, fixture.reply]) } };
   } else if (query.includes("object(oid:")) {
     data = { repository: { object: { statusCheckRollup: { contexts: page([
-      { __typename: "StatusContext", context: "CI", state: "SUCCESS" }
+      { __typename: "StatusContext", context: "CI", state: "SUCCESS" },
+      { __typename: "StatusContext", context: "Greptile Review", state: "SUCCESS", createdAt: repliedAt }
     ]) } } } };
   } else if (query) data = { repository: { pullRequest: pr } };
   return JSON.stringify(data ? { data } : bits.includes("user") ? { login: "fixture" } : []);
@@ -1026,7 +1030,6 @@ require("node:module").syncBuiltinESMExports();
   const judgmentFile = path.join(f.scratch, "judgment.json"), stateFile = path.join(f.scratch, "ship-state.json");
   const repo = "fixture/repo", number = 1;
   f.put(config, { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005 } } });
-  f.put(path.join(f.root, "reports", "MONO-615-a3-ship-bot.json"), { scope: { repo, number }, startedAt: null, outcome: "молчал" });
   const ship = ({ preflight = f.preflight, base = f.base, reply = null } = {}) => {
     f.put(state, { head: preflight.head, base, reply });
     f.put(judgmentFile, { head: preflight.head, preShipReview: "выполнено", readinessCheck: "пройдена",

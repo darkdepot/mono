@@ -29,6 +29,7 @@ export function deployReply(file, cwd, name, a) {
     if(s.advanceOnSnapshot&&!s.advanced){s.clock+=s.advanceOnSnapshot===true?600001:s.advanceOnSnapshot;s.advanced=true;}
     if(s.writeOnSnapshot&&!s.wroteOnSnapshot){fs.writeFileSync(s.writeOnSnapshot.file,s.writeOnSnapshot.body);s.wroteOnSnapshot=true;}
     const q=a.find(x=>x.startsWith('query='));
+    if(q.includes('timelineItems')) return send({data:{repository:{pullRequest:{timelineItems:conn(s.rewrites||[])}}}});
     if(q.includes('reviewThreads')) return send({data:{repository:{pullRequest:{reviewThreads:conn(s.threads)}}}});
     if(q.includes('reviews(')) return send({data:{repository:{pullRequest:{reviews:s.reviewPages?s.reviewPages[a.some(v=>v.startsWith('after='))?1:0]:conn(s.reviewBodies||s.reviews.map(r=>({...r,commit:{oid:r.commit_id},submittedAt:r.submitted_at,updatedAt:r.updated_at||r.submitted_at})))}}}});
     if(q.includes('node(id:')) {const id=a.find(x=>x.startsWith('id=')).slice(3); return send({data:{node:{comments:conn(s.threads.find(t=>t.id===id).comments)}}});}

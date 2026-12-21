@@ -1,10 +1,15 @@
+import './test-fixtures/decision-home.mjs';
+import { atomicJson, readJson, runtimePackRoot } from './runtime.mjs';
+import { promisify } from 'node:util';
+import { channel, checkedRemarks, collectRemarksOnce, submitRemarks, withRemarkLock, aliveFile } from './remark-check.mjs';
+import { sha256File } from './orchestrator/command-state.mjs';
 import test from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requireGreptileDecision, leaveDraft, u6File } from './ship-pr.mjs';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requireGreptileDecision, leaveDraft, u6File, verdictFor, matchesThreadReply, carriedFix } from './ship-pr.mjs';
 import { prRemarkFindings, remarkDigest } from './code-review.mjs';
 import { greptilePublications } from './greptile-ship.mjs';
 
@@ -313,7 +318,7 @@ const comments = () => fs.existsSync('published.json') ? JSON.parse(fs.readFileS
 if (args[1] === 'graphql') send({ data: { repository: {
   object: { committedDate: '2026-12-05T00:00:00Z', statusCheckRollup: { contexts: empty } },
   pullRequest: { headRefOid: head, baseRefOid, baseRefName: 'main', state: 'OPEN',
-    mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE', baseRef: { branchProtectionRule: null }, reviewThreads: empty },
+    mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE', baseRef: { branchProtectionRule: null }, timelineItems: empty, reviewThreads: empty },
 } } });
 else if (args.includes('user')) send({ login: 'tester' });
 else if (args.includes('repos/test/product/compare/' + baseRefOid + '...' + head + '?per_page=1')) send({ merge_base_commit: { sha: base } });
@@ -397,4 +402,162 @@ test('MONO-792: late bot remarks keep the original inline and observed issue hea
   const remarks = collectRemarks({ snapshot: snapshot({ botComments }), reviewComments, issueComments: [issue],
     late: { publications: [{ head: 'c'.repeat(40), at: 0 }], journal: [] } });
   assert.deepEqual(remarks.map(r => [r.id, r.head]), [['IC', older], ['RC', older]]);
+});
+
+test('a marked reply must publish the confirmed decision and rationale together', () => {
+  const row = { decision: 'rejected', evidence: 'Already guarded.' };
+  const reply = { body: [SHIP_MARKER, row.decision, row.evidence].join('\r\n') };
+  assert.ok(matchesThreadReply(reply, row));
+  assert.equal(matchesThreadReply(reply, { ...row, decision: 'deferred' }), false);
+  assert.equal(matchesThreadReply(reply, { ...row, evidence: 'Another reason.' }), false);
+  assert.equal(matchesThreadReply(undefined, row), false);
+});
+
+test('pinned check and ready bind the protected collector verdict to the current PR, reasoning and attempt', async t => {
+  const { recordProductCatalog } = await import('./decision-storage.mjs');
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-remark-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  recordProductCatalog(dir, { home: process.env.HOME, env: {} });
+  const root = path.join(dir, 'control'), worktree = path.join(dir, 'work');
+  const pinsFile = path.join(root, 'dispatch', 'TEST-1-a2', 'pins.json');
+  const input = path.join(worktree, 'proposal.json'), state = u6File(path.join(worktree, 'state'), head);
+  const checker = { model: 'fixture', engine: 'claude', fingerprint: 'f'.repeat(64) };
+  const pins = { root, packRoot: runtimePackRoot(), evidenceRoot: path.join(dir, 'evidence'), worktree,
+    workerWritableRoots: [worktree, path.join(root, 'reports')], modelRoutes: { roles: { 'code-review-checker': checker } } };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) }, box = channel(binding);
+  const request = { ...pins, pins: binding, head, collectionId: 'preflight-collect:' + head + ':3' };
+  const remark = { id: 'bot-1', source: 'bot', title: 'remark', body: 'old text', urgent: false, head };
+  const live = [{ ...remark, digest: remarkDigest(remark) }];
+  const remarks = [{ ...remark, decision: 'rejected', evidence: 'line 1' }];
+  atomicJson(input, remarks);
+  const context = { request, proof: { receipt: { digest: 'review' } }, repo: 'o/r', number: 1, base: older, live, snapshot: { baseRefOid: older } };
+  let calls = 0;
+  const collect = verdict => collectRemarksOnce(binding, () => context, async options => {
+    calls++;
+    assert.deepEqual(options.roles['code-review-checker'], checker);
+    assert.equal(options.worktree, worktree);
+    return { head, base: older, model: checker.model, engine: checker.engine,
+      remarks: [{ id: remark.id, digest: live[0].digest, decision: remarks[0].decision }],
+      verdicts: [{ id: remark.id, verdict, weight: 'P3', harm: false, reason: 'checked' }] };
+  });
+  const run = (verdict, extra = {}) => submitRemarks({ pinsFile, worktree, base: older, head, input, state, remarks, ...extra }, () => collect(verdict));
+  const ready = (extra = {}) => checkedRemarks({ ...context, ...extra }, state);
+  const hostFile = path.join(root, 'consumed', 'TEST-1-a2', 'collector.json');
+  const lockId = '00000000-0000-4000-8000-000000000002';
+  const holder = { pid: process.pid, procStart: 'fixture', lockId, ready: true };
+  atomicJson(path.join(root, 'reports', 'TEST-1-collector-a2.lock'), holder);
+  atomicJson(hostFile, holder); // 0.75.0 advertises no remark protocol
+  await assert.rejects(run('confirmed'), /incompatible.*collector.mjs start/);
+  assert.equal(fs.existsSync(box.signal), false);
+  atomicJson(hostFile, { ...holder, remarkProtocol: 1, packRoot: pins.packRoot });
+  atomicJson(aliveFile(root, 'TEST-1', 2), { pid: process.pid, procStart: 'fixture', lockId, issue: 'TEST-1', attempt: 2, packRoot: pins.packRoot, requestId: null, counter: 1 });
+  const command = promisify(execFile)(process.execPath, [path.join(runtimePackRoot(), 'scripts/ship-pr.mjs'),
+    'check', '--pins', pinsFile, '--worktree', worktree, '--head', head, '--base', older,
+    '--state-file', path.join(worktree, 'state'), '--remarks', input],
+    { cwd: worktree, env: { ...process.env, PATH: worktree + ':/usr/bin:/bin' }, timeout: 15000 });
+  const poll = setInterval(() => {
+    if (!fs.existsSync(box.signal)) return;
+    clearInterval(poll);
+    collect('confirmed').catch(error => assert.fail(error.message));
+  }, 20);
+  try { assert.deepEqual(JSON.parse((await command).stdout), { file: state, needsFix: [] }); }
+  finally { clearInterval(poll); }
+  withRemarkLock(binding, () => assert.throws(() => withRemarkLock(binding, () => {}), /in progress/));
+  const good = ready();
+  assert.deepEqual(ready({ repo: 'O/R' }), good);
+  assert.deepEqual(ready(), good);
+  assert.deepEqual(readyBlockers({ head, remarks: live, check: ready() }), []);
+  assert.ok(!JSON.stringify(readJson(state)).includes('confirmed'));
+  await collect('needs-fix');
+  assert.equal(calls, 1, 'a polled request never spends a second call');
+  for (const change of [{ live: [] }, { live: [...live, live[0]] }, { live: [{ ...live[0], body: 'edited' }] },
+    { base: head }, { number: 2 }, { snapshot: { baseRefOid: head } }, { proof: { receipt: { digest: 'later' } } },
+    ...[{ head: older }, { packRoot: dir }, { modelRoutes: {} }, { collectionId: 'another' },
+      { pins: { ...binding, digest: '0'.repeat(64) } }].map(changes => ({ request: { ...request, ...changes } }))])
+    assert.throws(() => ready(change));
+  for (const change of [{ evidence: 'different' }, { decision: 'deferred' }, { body: 'new text' }]) {
+    atomicJson(input, [{ ...remarks[0], ...change }]);
+    assert.throws(() => ready(), /changed decisions/);
+  }
+  atomicJson(input, remarks);
+  const marker = readJson(state), sealed = readJson(box.file);
+  atomicJson(state, { ...marker, verdicts: good.verdicts });
+  assert.throws(() => ready(), /worker verdict/);
+  atomicJson(state, marker);
+  fs.unlinkSync(box.file);
+  assert.throws(() => ready(), /missing/);
+  const edited = structuredClone(sealed);
+  edited.receipt.result.verdicts[0].verdict = 'needs-fix';
+  atomicJson(box.file, edited);
+  assert.throws(() => ready(), /damaged/);
+  atomicJson(box.file, sealed);
+  await run('needs-fix');
+  assert.equal(readyBlockers({ head, remarks: live, check: ready() }).length, 1);
+  atomicJson(state, marker);
+  assert.throws(() => ready(), /stale/);
+  await assert.rejects(run('confirmed', { head: older }), /stale attempt/);
+  const changedInput = path.join(worktree, 'changed-proposal.json');
+  const changedRemarks = [{ ...remarks[0], body: 'changed' }];
+  atomicJson(changedInput, changedRemarks);
+  await assert.rejects(run('confirmed', { input: changedInput, remarks: changedRemarks }), /PR remarks changed/);
+  assert.equal(calls, 2);
+  const peer = path.join(dir, 'other-product', 'workers.json');
+  atomicJson(peer, { legacy: { workerWritableRoots: [path.dirname(box.file)] } });
+  assert.throws(() => channel(binding), /overlapping grants/);
+  assert.throws(() => ready(), /overlapping grants/);
+  fs.unlinkSync(peer);
+  atomicJson(path.join(root, 'workers.json'), { peer: { workerWritableRoots: [pins.evidenceRoot] } });
+  assert.throws(() => channel(binding), /overlapping grants/);
+  fs.unlinkSync(path.join(root, 'workers.json'));
+  const manualRequest = { ...request, pins: undefined, workerWritableRoots: [path.join(dir, 'manual-grant')] };
+  for (const folder of [worktree, pins.evidenceRoot, ...manualRequest.workerWritableRoots]) {
+    const file = path.join(folder, 'verdict.json');
+    atomicJson(file, {});
+    assert.throws(() => verdictFor({ ...context, request: manualRequest }, file), /manual remark verdict must be outside/);
+  }
+  const manual = spawnSync(process.execPath, [path.join(runtimePackRoot(), 'scripts/ship-pr.mjs'),
+    'check', '--worktree', worktree, '--head', head, '--base', older,
+    '--state-file', path.join(dir, 'manual'), '--remarks', input], { encoding: 'utf8' });
+  assert.equal(manual.status, 1);
+  assert.match(manual.stdout, /overlapping grants/);
+});
+
+test('MONO-908 round 1: carriedFix accepts reviewed SHA-less P1 comment from non-Greptile review bots (e.g. Devin) and rejects unreviewed/non-bot ones', () => {
+  const origin = '1'.repeat(40);
+  const fixedHead = '2'.repeat(40);
+  const commentAt = '2026-12-21T08:00:00Z';
+  const body = '**P1** Missing null guard in handler.';
+  const commentId = 'IC_devin_p1';
+  const item = { id: commentId, source: 'bot', file: '(pr)', line: 1, title: 'P1 Missing null guard', body, urgent: true, head: fixedHead, headless: true };
+  const input = { id: commentId, source: 'bot', file: '(pr)', line: 1, title: 'P1 Missing null guard', body, urgent: true, head: origin };
+  const [finding] = prRemarkFindings([input]);
+  const makeReceipt = (overrides = {}) => ({
+    head: fixedHead,
+    recordedAt: '2026-12-21T08:05:00Z',
+    prRemarks: [input],
+    review: {
+      outcome: 'clean',
+      spent: true,
+      round: 2,
+      contractDigest: 'c-digest',
+      record: {
+        findings: [{ ...finding, status: 'closed', unchecked: false, firstSeenHead: origin, lastCheckedHead: fixedHead }],
+        rounds: [{ head: fixedHead, number: 2, findingKeys: [finding.key] }],
+      },
+    },
+    ...overrides,
+  });
+  const previous = sha => sha === origin ? { head: origin, recordedAt: '2026-12-21T07:55:00Z', review: { contractDigest: 'c-digest' } } : null;
+  const devinSnap = { head: fixedHead, threads: [], botComments: [{ id: commentId, user: { login: 'devin-ai-integration[bot]', type: 'Bot' }, reviewBot: true, body, createdAt: commentAt, updatedAt: commentAt }] };
+  assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous), true, 'reviewed Devin SHA-less P1 fix must be accepted');
+  const nonBotSnap = { head: fixedHead, threads: [], botComments: [{ id: commentId, user: { login: 'random[bot]', type: 'Bot' }, reviewBot: false, body, createdAt: commentAt, updatedAt: commentAt }] };
+  assert.equal(carriedFix(item, nonBotSnap, makeReceipt(), previous), false, 'non-review bot must be rejected');
+  const uncheckedReceipt = makeReceipt();
+  uncheckedReceipt.review.record.findings[0].unchecked = true;
+  assert.equal(carriedFix(item, devinSnap, uncheckedReceipt, previous), false, 'unchecked fix must be rejected');
+  // After rebase: follows(origin, fixedHead) is true while ancestor(origin, fixedHead) is false.
+  const follows = (from, to) => from === origin && to === fixedHead;
+  assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous, { follows }), true, 'rebased Devin SHA-less P1 fix must be accepted');
+  assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous, { follows: () => false }), false, 'non-following head must be rejected');
 });

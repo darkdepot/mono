@@ -730,7 +730,7 @@ const code=Number(read('verify-exit')??0);if(code)console.log('FAIL fixture step
           const gh = path.join(bin, 'gh');
           write(gh, `#!/usr/bin/env node
 const a=process.argv.slice(2),empty={nodes:[],pageInfo:{hasNextPage:false}};
-const pr={headRefOid:${JSON.stringify(head)},baseRefOid:${JSON.stringify(head)},baseRefName:'delivery',state:'OPEN',mergeStateStatus:'CLEAN',mergeable:'MERGEABLE',reviewThreads:empty};
+const pr={headRefOid:${JSON.stringify(head)},baseRefOid:${JSON.stringify(head)},baseRefName:'delivery',state:'OPEN',mergeStateStatus:'CLEAN',mergeable:'MERGEABLE',timelineItems:empty,reviewThreads:empty};
 console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:pr,object:{statusCheckRollup:{contexts:empty}}}}}:a.includes('user')?{login:'fixture'}:[]));
 `);
           fs.chmodSync(gh, 0o700);
@@ -777,6 +777,8 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         const second = commit('export const two = 2;\n');
         // A bot remark from the draft PR, fixed on this head: it enters the round and is signed with the receipt.
         const prRemarks = [{ id: 'PRRT_1', source: 'bot', file: 'input.mjs', line: 1, title: 'Remark from the PR bot', body: 'one is not validated', urgent: false, head: offline }];
+        const unchanged = call({ ...at(second), prRemarks: [{ ...prRemarks[0], head: second }] });
+        assert.match(unchanged.stdout, /requires a changed tree/);
         const withRemarks = (value, extra = {}) => ({ ...value, prRemarks, ...extra });
         receipt = await round(withRemarks(at(second)), 0, /pass: review clean \(round 2 of 2\) and verification verified on head/);
         assert.deepEqual(receipt.prRemarks, prRemarks, 'the remarks are bound in the signed receipt');
@@ -789,7 +791,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         const gh = path.join(bin, 'gh');
         write(gh, `#!/usr/bin/env node
 const a=process.argv.slice(2),empty={nodes:[],pageInfo:{hasNextPage:false}};
-const pr={headRefOid:${JSON.stringify(second)},baseRefOid:${JSON.stringify(base)},baseRefName:'delivery',state:'OPEN',mergeStateStatus:'CLEAN',mergeable:'MERGEABLE',reviewThreads:empty};
+const pr={headRefOid:${JSON.stringify(second)},baseRefOid:${JSON.stringify(base)},baseRefName:'delivery',state:'OPEN',mergeStateStatus:'CLEAN',mergeable:'MERGEABLE',timelineItems:empty,reviewThreads:empty};
 console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:pr,object:{statusCheckRollup:{contexts:empty}}}}}:a.includes('user')?{login:'fixture'}:[]));
 `); fs.chmodSync(gh, 0o700);
         const judgmentFile = path.join(scratch, 'judgment.json'), stateFile = path.join(scratch, 'ship.json'); atomicJson(judgmentFile, { ...judgment(), head: second });
@@ -924,7 +926,8 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         for (const pattern of ['gitdir:**/worktrees/**', 'gitdir:**/*.checkout/**']) git('config', `includeIf.${pattern}.path`, included);
         write(path.join(repo, '.gitattributes'), 'input.mjs filter=probe\n'); git('add', '.gitattributes');
         const first = commit('export const one = 1;\n');
-        assert.equal(call(at(first)).status, 2, 'pending without workerVerification: the round verifies');
+        const pendingFirst = call(at(first));
+        assert.equal(pendingFirst.status, 2, 'pending without workerVerification: the round verifies: ' + pendingFirst.stdout + pendingFirst.stderr);
         // A red head: no review call, no round spent, the line names the log and its tail.
         write(path.join(scratch, 'verify-exit'), '1');
         let receipt = await round(at(first), 1, /fail: verification failed on this head on the host \(exit 1\); fix and request again, the same head too for a flaky run; log .*preflight-collect-[a-f0-9]{40}-1\.log; tail: FAIL fixture step; Размер: прогноза нет, факт \d+ строк \(тесты (?:\d+%|нет строк)\), XS$/m);
@@ -936,7 +939,9 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.deepEqual([ran.head, receipt.verification.head, fs.existsSync(ran.cwd), ran.gitDir], [first, first, false, null]);
         assert.equal(git('worktree', 'list', '--porcelain').split('\n').filter(line => line.startsWith('worktree ')).length, 1, 'no checkout left registered');
         const systemTemp = fs.realpathSync(process.platform === 'darwin' ? '/private/tmp' : '/tmp');
-        assert.match(path.relative(systemTemp, ran.tmp), /^v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*$/);
+        if (process.platform === 'darwin' && !ran.tmp.startsWith(systemTemp + '/'))
+          assert.match(ran.tmp, /^\/Users\/Shared\/\.mt[A-Za-z0-9]{6}(?:\/[a-z0-9]{1,2})?$/);
+        else assert.match(path.relative(systemTemp, ran.tmp), /^v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*$/);
         assert.equal(fs.existsSync(smudged), false, 'no worker filter ran for the checkout');
         assert.equal(fs.existsSync(ran.tmp), false, 'the private temporary directory is removed');
         // The verification cannot even write the uncommitted fix into the worker's copy.
@@ -1500,7 +1505,8 @@ test('ship-bot-policy: worker fields cannot remove or replace trusted bot requir
 });
 
 test('ship-next-attempt-after-fix: new gate window retains task bot outcome across heads and restart', async t => {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-next-'));
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-next-')));
+  registerFixtureCatalog(scratch, { t });
   try {
     const scripts = path.join(scratch, 'scripts');
     fs.cpSync(path.dirname(fileURLToPath(import.meta.url)), scripts, { recursive: true });
@@ -1509,6 +1515,8 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     let source = fs.readFileSync(gate, 'utf8');
     source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed, accepted, botChecks: policy.botChecks });', 'const snapshot = readJson(request.fixtureSnapshot);');
     source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
+    // Exercise protected clock recovery, then the real worker-writable reports path.
+    source = source.replace('const botFile = request.preflight.pins?.file', 'const botFile = request.preflight.workerWritableRoots.length > 1 && request.preflight.pins?.file');
     const call = 'await publishGreptileCall(callArgs)';
     assert.ok(source.includes(call), 'fixture must replace Greptile publication before loading the gate');
     source = source.replace(call, 'await request.fixtureCall({ head, reason, oncePerPr: !decisionMode })');
@@ -1572,7 +1580,7 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     // The limit leaves room for at least one poll on a loaded host before it parks.
     const waiting = { ...next, attempt: 3, stateFile: path.join(scratch, 'ship-3.json') };
     assert.match(await shipGate(waiting), /Бот: ответил/);
-    const botFile = path.join(root, 'reports', `${issue}-a1-ship-bot.json`);
+    const botFile = path.join(scratch, 'ship-bot-owner-repo-162.json');
     assert.equal(JSON.parse(fs.readFileSync(botFile)).outcome, 'ответил');
     // A separate synthetic task clock: silent bot, first green already thirty minutes ago.
     atomicJson(botFile, { scope: { repo: request.repo, number: request.number }, startedAt: Date.now() - 1_800_001, outcome: null });
@@ -1646,7 +1654,15 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     snapshot.botSince = 0;
     snapshot.checks.at(-1).completedAt = new Date().toISOString();
     atomicJson(request.fixtureSnapshot, snapshot);
-    atomicJson(botFile, { scope: { repo: request.repo, number: 162 }, startedAt: Date.now() - 1_000, outcome: 'ответил' });
+    // An older forged clock cannot skip either the bot or the quiet period.
+    const forged = path.join(root, 'reports', issue + '-a1-ship-bot.json');
+    atomicJson(forged, { scope: { repo: request.repo, number: 162 }, startedAt: 1, outcome: 'молчал' });
+    atomicJson(config, { orchestration: { delivery: { quietSec: 120 } } });
+    const writable = path.join(worktree, 'fake-clock.json');
+    atomicJson(writable, { ...answered, scope: { ...answered.scope, attempt: live.attempt }, lastEventAt: 1 });
+    await assert.rejects(shipGate({ ...live, stateFile: writable, watch: false }), /quiet period pending/);
+    assert.equal(JSON.parse(fs.readFileSync(forged)).outcome, 'ответил');
+    atomicJson(config, { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005 } } });
     assert.match(await shipGate(live), /evidence complete and quiet period passed/u);
     assert.equal(fs.existsSync(waitFile), false);
 
@@ -2003,6 +2019,7 @@ test('Ship combines on-demand Greptile and Devin independently, and treats a red
 async function greptileShipFixture(t, postTime) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-greptile-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
   const scripts = path.join(scratch, 'scripts');
   fs.cpSync(path.dirname(fileURLToPath(import.meta.url)), scripts, { recursive: true });
   const gate = path.join(scripts, 'gate.mjs');
@@ -2333,6 +2350,7 @@ test('MONO-866: unpinned on-demand, own silence, and botChecks silence persist a
     fs.mkdirSync(worktree, { recursive: true });
     fs.mkdirSync(evidenceRoot, { recursive: true });
     fs.mkdirSync(root, { recursive: true });
+    registerFixtureCatalog(dir, { t });
     const git = (...args) => execFileSync('git', args, { cwd: worktree, encoding: 'utf8' }).trim();
     git('init', '-q');
     atomicJson(path.join(worktree, '.agents/mono-workflow.config.json'), { orchestration: { ship: scenario.shipConfig } });
@@ -3849,6 +3867,7 @@ if (rulesetArg) {
 }
 if (args.some(a => a.includes('/rules/branches/'))) send(s.rules || []);
 if (query.includes('statusCheckRollup')) send({ data: { repository: { object: { committedDate: '2026-12-12T00:00:00Z', statusCheckRollup: { contexts: { nodes: s.checks || [], pageInfo: { hasNextPage: false, endCursor: null } } } } } } });
+if (query.includes('timelineItems')) send({ data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
 if (query.includes('reviewThreads')) send({ data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
 send({ data: { repository: { pullRequest: s.pr } } });
 `, { mode: 0o755 });
