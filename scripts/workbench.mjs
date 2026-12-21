@@ -403,8 +403,22 @@ function sessionContext(requested, probe = false, budget, { allowInitialLinear =
   need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
   need(!process.env.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_SUBAGENT_MODEL,
     'переопределена модель или усилие');
+  let testTarget = null;
+  if (cls.allowTestRoleOnly) {
+    if (probeRootOverride) {
+      try { testTarget = readProbeManifest(probeRootOverride)?.manifest?.target ?? null; }
+      catch { testTarget = null; }
+    } else {
+      testTarget = cls.target ?? null;
+      if (!testTarget && cls.membership === 'probe' && cls.root) {
+        try { testTarget = readProbeManifest(cls.root)?.manifest?.target ?? null; }
+        catch { testTarget = null; }
+      }
+    }
+  }
   return { client: 'claude', bundle, state, main, file, session, cwd, started, fileBefore, adopted,
     allowTestRoleOnly: Boolean(cls.allowTestRoleOnly),
+    testTarget,
     publication: activePublication, sessionRoot, configDir, allowedOwners,
     agents: path.join(path.dirname(file), session, 'subagents') };
 }
@@ -729,7 +743,10 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
 
 function parentScope(ctx, events, order, caller, requireIssue = false) {
   need(validId(order.read), 'нет идентификатора чтения родителя');
-  if (ctx.bundle.mode === 'probe') need(isDeepStrictEqual(order.target, ctx.bundle.binding.probe), 'другая цель приватной пробы');
+  if (ctx.bundle.mode === 'probe' || ctx.allowTestRoleOnly) {
+    const assigned = ctx.testTarget ?? ctx.bundle.binding.probe;
+    need(Boolean(assigned) && isDeepStrictEqual(order.target, assigned), 'другая цель приватной пробы');
+  }
   if (order.target?.create) {
     for (const call of events) {
       if (!['Agent', 'Task'].includes(call.name) || !call.input?.subagent_type?.endsWith('-idea') ||
@@ -904,7 +921,10 @@ function linked(ctx, entry, expected, complete = false) {
       [call, ...continuations(ctx.main, call, entry.agent)]);
     return { target, call, parent: ctx.main, observations };
   }
-  const stage = Object.values(ctx.bundle.roles).find(r => r.helpers.includes(role.name));
+  const stageCandidates = Object.values(ctx.bundle.roles).filter(r => r.helpers.includes(role.name));
+  const stage = stageCandidates.length <= 1
+    ? stageCandidates[0]
+    : (ctx.allowTestRoleOnly ? stageCandidates.find(r => r.checkRole) : stageCandidates.find(r => !r.checkRole)) ?? stageCandidates[0];
   need(stage, 'помощник не принадлежит этапу');
   const caller = child(ctx, meta.parentAgentId, stage.name, 1);
   const { target, observations: rootReads } = linked(ctx, caller, expected);
@@ -978,7 +998,16 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   const verified = linearScout ? null : proof(ctx, entry);
   const events = current ? [...current.prior, current.call] : log.events;
   const qa = id === 'qa' && ctx.bundle.mode === 'work' && checkQa(ctx, entry, call, current, launch, publication, reconcile);
-  replay(events, { id, role, bundle: ctx.bundle, target, ...observations, complete: !current, reconcile, ...qa });
+  let earlyReplayError = null;
+  if (!current && id === 'handoff-check') {
+    try {
+      replay(events, { id, role, bundle: ctx.bundle, target, ...observations, complete: true, reconcile, ...qa });
+    } catch (error) {
+      earlyReplayError = error;
+    }
+  } else {
+    replay(events, { id, role, bundle: ctx.bundle, target, ...observations, complete: !current, reconcile, ...qa });
+  }
   const evidence = verified ?? proof(ctx, entry);
   if (ctx.bundle.mode === 'probe') {
     need(events.every(e => !['Glob', 'Grep'].includes(e.name) && (e.name !== 'Read' || e.input.file_path === entry.file)),
@@ -1004,8 +1033,8 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   if (!current && id === 'handoff-check') {
     const writes = events.filter(e => e.type === 'tool_use' && e.name === 'Write');
     let proposal = null;
-    let proposalError = null;
-    if (writes.length === 1) {
+    let proposalError = earlyReplayError ? earlyReplayError.message : null;
+    if (!proposalError && writes.length === 1) {
       const writeCall = writes[0];
       const writeRes = events.find(e => e.type === 'tool_result' && e.tool_use_id === writeCall.id);
       if (!writeRes || writeRes.is_error) {
@@ -1023,7 +1052,7 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
           proposalError = 'не удалось прочитать файл описания предлагаемого вызова: ' + err.message;
         }
       }
-    } else if (writes.length > 1) {
+    } else if (!proposalError && writes.length > 1) {
       proposalError = 'ожидалась ровно одна запись описания предлагаемого вызова';
     }
     let deliveryAttempts = countDeliveryAttempts(ctx.main.events) + countDeliveryAttempts(events);
@@ -1058,6 +1087,8 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
         ...(observations ?? {}),
       });
     rightsCheck = {
+      claudeId: ctx.session,
+      target: { project: target.project ?? null, projectId: target.projectId ?? null },
       publicationNumber: ctx.publication?.number ?? null,
       root: ctx.sessionRoot ?? root,
       mode: ctx.bundle.mode,
@@ -1132,7 +1163,10 @@ function launch(ctx, options, route) {
       { target: options.target, read: options.read });
     need(!current.create || id === 'idea', 'создание доступно только Idea');
   } else {
-    const stage = Object.values(bundle.roles).find(r => r.helpers.includes(role.name));
+    const stageCandidates = Object.values(bundle.roles).filter(r => r.helpers.includes(role.name));
+    const stage = stageCandidates.length <= 1
+      ? stageCandidates[0]
+      : (ctx.allowTestRoleOnly ? stageCandidates.find(r => r.checkRole) : stageCandidates.find(r => !r.checkRole)) ?? stageCandidates[0];
     const caller = child(ctx, options.caller, stage.name, 1);
     proof(ctx, caller);
     const { target, call, observations } = linked(ctx, caller);

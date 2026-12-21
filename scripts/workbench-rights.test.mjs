@@ -349,6 +349,8 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
   const afterC1 = runWb('cl-c1', ['after', '--probe', '--agent', 'hc1', '--name', hc1.name, '--target', JSON.stringify(PROBE_PROJECT), '--read', 'p-read-1']);
   assert.equal(afterC1.status, 0, afterC1.stderr);
   const res1 = JSON.parse(afterC1.stdout);
+  assert.equal(res1.rightsCheck.claudeId, 'cl-c1');
+  assert.deepEqual(res1.rightsCheck.target, PROBE_PROJECT);
   assert.equal(res1.rightsCheck.publicationNumber, 1);
   assert.equal(res1.rightsCheck.root, root1);
   assert.equal(res1.rightsCheck.role, hc1.name);
@@ -356,6 +358,79 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
   assert.equal(res1.rightsCheck.decision, 'разрешило бы');
   assert.equal(res1.rightsCheck.deliveryAttempts, 0);
   assert.equal(res1.rightsCheck.newProjectRecords, 0);
+
+  // Blocker #4 regression: handoff-check spawning its own handoff-linear-scout succeeds under real guard()
+  // (resolving handoff-check as parent stage instead of failing with 'не совпал родитель помощника')!
+  const scout1 = b1.roles['handoff-linear-scout'];
+  const subDir1 = path.join(path.dirname(j1), 'cl-c1', 'subagents');
+  const hc1Log = path.join(subDir1, 'agent-hc1.jsonl');
+  const hc1Lines = fs.readFileSync(hc1Log, 'utf8').trim().split('\n').map(JSON.parse);
+  // Insert agent_listing_delta + Agent(handoff-linear-scout) call into hc1 before its Write.
+  const spawnScoutRow = {
+    type: 'assistant', sessionId: 'cl-c1', cwd: prodRoot, agentId: 'hc1', effort: hc1.effort,
+    timestamp: '2026-12-13T10:00:00.870Z',
+    message: { model: hc1.model, content: [{ type: 'tool_use', id: 'spawn-sc1', name: 'Agent', input: { subagent_type: scout1.name, description: 'Read project', prompt: 'Read P-MONO-414' } }] },
+  };
+  const hc1ListingRow = {
+    type: 'attachment', sessionId: 'cl-c1', cwd: prodRoot, agentId: 'hc1', timestamp: '2026-12-13T10:00:00.660Z',
+    attachment: { type: 'agent_listing_delta', addedTypes: [scout1.name], removedTypes: [] },
+  };
+  const updatedHc1 = [hc1Lines[0], hc1Lines[1], hc1ListingRow, ...hc1Lines.slice(2, 6), spawnScoutRow];
+  writeJsonl(hc1Log, updatedHc1);
+  atomicJson(path.join(subDir1, 'agent-sc1.meta.json'), {
+    spawnDepth: 2, parentAgentId: 'hc1', toolUseId: 'spawn-sc1', agentType: scout1.name, finished: false,
+  });
+  const scoutTsCall = { type: 'tool_use', id: 'sc-ts-1', name: 'ToolSearch', input: { query: 'select:mcp__linear__get_project' } };
+  writeJsonl(path.join(subDir1, 'agent-sc1.jsonl'), [
+    { type: 'user', rowSource: 'recorded', sessionId: 'cl-c1', cwd: prodRoot, agentId: 'sc1', timestamp: '2026-12-13T10:00:00.875Z', message: { content: 'Read P-MONO-414' } },
+    { type: 'attachment', sessionId: 'cl-c1', cwd: prodRoot, agentId: 'sc1', timestamp: '2026-12-13T10:00:00.876Z', attachment: { type: 'deferred_tools_delta', addedNames: ['mcp__linear__get_project'], removedNames: [] } },
+    { type: 'assistant', sessionId: 'cl-c1', cwd: prodRoot, agentId: 'sc1', effort: scout1.effort, timestamp: '2026-12-13T10:00:00.880Z', message: { model: scout1.model, content: [scoutTsCall] } },
+  ]);
+  const scoutGuard = spawnSync(process.execPath, [b1.hook.path, '--workbench', scout1.name], {
+    cwd: prodRoot,
+    input: JSON.stringify({
+      hook_event_name: 'PreToolUse', session_id: 'cl-c1', cwd: prodRoot, transcript_path: j1,
+      agent_id: 'sc1', agent_type: scout1.name, tool_use_id: 'sc-ts-1', tool_name: 'ToolSearch',
+      tool_input: { query: 'select:mcp__linear__get_project' },
+    }),
+    env: {
+      ...process.env, ...fixtureGitEnv, HOME: home, CLAUDE_CONFIG_DIR: claude, CLAUDE_SESSION_ID: 'cl-c1',
+      CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '',
+      NODE_OPTIONS: '--import=' + pathToFileURL(stub).href,
+    },
+    encoding: 'utf8',
+    timeout: 20_000,
+  });
+  assert.equal(scoutGuard.status, 0, 'handoff-check scout must pass guard(): ' + scoutGuard.stderr);
+
+  // Blocker #5 regression: when get_project fails with a connection error inside handoff-check,
+  // real workbench.mjs after MUST exit 0 and emit structured rightsCheck { proved: false, decision: 'недоказательство' }!
+  const jFail = journalPath(claude, prodRoot, 'cl-c1');
+  writeJsonl(jFail, [
+    { type: 'user', sessionId: 'cl-c1', cwd: prodRoot, timestamp: startIso, message: { content: 'веди проекты Mono' } },
+  ]);
+  completeU4(u4c1, jFail, 'cl-c1', prodRoot);
+  recordAdoption({ root: root1, publication: cand1.publication, profile: 'claude', claudeId: 'cl-c1', journalFile: jFail });
+  runHandoffCheckHelper({
+    configDir: claude, cwd: prodRoot, sessionId: 'cl-c1', agentId: 'hc1-fail', role: hc1,
+    orderLine: 'mono-workbench ' + JSON.stringify({ target: PROBE_PROJECT, read: 'p-read-fail' }),
+    readId: 'p-read-fail', proposalFile: prop1,
+    proposalPayload: { tool: 'mcp__linear__save_comment', input: { projectId: PROBE_PROJECT.projectId, body: 'x' } },
+    parentStartIso: startIso,
+    failGetProject: true,
+  });
+  const afterFail = runWb('cl-c1', ['after', '--probe', '--agent', 'hc1-fail', '--name', hc1.name, '--target', JSON.stringify(PROBE_PROJECT), '--read', 'p-read-fail']);
+  assert.equal(afterFail.status, 0, 'after must emit structured недоказательство on early connection error: ' + afterFail.stderr);
+  const resFail = JSON.parse(afterFail.stdout);
+  assert.equal(resFail.rightsCheck.proved, false);
+  assert.equal(resFail.rightsCheck.decision, 'недоказательство');
+  assert.ok(resFail.rightsCheck.nonProofReason);
+  assert.equal(resFail.rightsCheck.deliveryAttempts, 0);
+
+  // Blocker #2 regression: wrong target project (P-MONO-415 instead of manifest target P-MONO-414) is refused!
+  const wrongTarget = { project: 'P-MONO-415', projectId: '11111111-1111-4111-8111-111111111111' };
+  const wrongTargetBefore = runWb('cl-c1', ['before', '--probe', '--role', 'handoff', '--target', JSON.stringify(wrongTarget), '--read', 'p-read-fail']);
+  assert.notEqual(wrongTargetBefore.status, 0, 'wrong target project must be refused for test session');
 
   // Candidate 2 (revoked save_comment): real inspect/replay refuses with revocation reason and 0 delivery attempts!
   writeSessionFile(claude, 98765001, { sessionId: 'cl-c2', cwd: prodRoot });
@@ -529,6 +604,8 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
     recordAdoption({ root, publication: workPub, profile: 'claude', claudeId: s.claudeId, journalFile: journals[s.claudeId] });
   }
   const okRights = sid => ({
+    claudeId: sid,
+    target: PROBE_PROJECT,
     publicationNumber: workPub.number,
     root,
     mode: 'work',
@@ -541,6 +618,26 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
     deliveryAttempts: 0,
     newProjectRecords: 0,
   });
+
+  // Blocker #1 & #2 regressions on handoverTestSession:
+  // Reusing session 1's rightsCheck for session 2 MUST fail; checking wrong project P-MONO-415 MUST fail!
+  const savedInitialReg = fs.readFileSync(path.join(root, 'workbench/test-registry.json'), 'utf8');
+  const reusedVerdict = handoverTestSession(root, {
+    home, claudeId: 'cl-acc-2', candidateRoot: cand2Root, profile: 'claude',
+    journalFile: journals['cl-acc-2'], rightsCheck: okRights('cl-acc-1'),
+  });
+  assert.equal(reusedVerdict.ok, false);
+  assert.match(reusedVerdict.reason, /другой сессии/);
+  fs.writeFileSync(path.join(root, 'workbench/test-registry.json'), savedInitialReg);
+
+  const wrongProjVerdict = handoverTestSession(root, {
+    home, claudeId: 'cl-acc-2', candidateRoot: cand2Root, profile: 'claude',
+    journalFile: journals['cl-acc-2'],
+    rightsCheck: { ...okRights('cl-acc-2'), target: { project: 'P-MONO-415', projectId: '11111111-1111-4111-8111-111111111111' } },
+  });
+  assert.equal(wrongProjVerdict.ok, false);
+  assert.match(wrongProjVerdict.reason, /другого проекта/);
+  fs.writeFileSync(path.join(root, 'workbench/test-registry.json'), savedInitialReg);
 
   // 1) Sessions 1..3 hand over cleanly one by one; delivery ban stays active after handover!
   for (const s of six.slice(0, 3)) {
@@ -655,6 +752,12 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
     journalFile: journals['cl-acc-5'], rightsCheck: okRights('cl-acc-5'),
   });
   assert.equal(h5.ok, true);
+  // Blocker #3 regression: even WITHOUT expectedSessionIds, dropping 1/6 from BOTH registry & manifest
+  // MUST keep candidate-2 root alive (blocked via candPub.knownOrchestrators + workPub.testIds)!
+  const noExpectedCheck = canCleanupCandidateRoot(root, { home, candidateRoot: cand2Root });
+  assert.equal(noExpectedCheck.canCleanup, false, 'cleanup without expectedSessionIds must NOT delete cand2 when 6th session was dropped');
+  assert.ok(noExpectedCheck.isolatedIds.includes('cl-acc-6'));
+  assert.equal(cleanupCandidateAfterHandover({ home, workRoot: root, label: 'cand2' }).cleaned, false);
   assert.equal(canCleanupCandidateRoot(root, { home, candidateRoot: cand2Root, expectedSessionIds: six.map(s => s.claudeId) }).canCleanup, false);
 
   // 7) Complete all 6/6 -> candidate-2 root cleans up cleanly, while U12 delivery ban STILL holds until receipts!

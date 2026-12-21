@@ -684,9 +684,20 @@ export function handoverTestSession(monoRoot, {
     return fail('истёк срок принятия рабочей публикации (60 с активного времени)', { reg });
   }
 
-  // Condition 2: expected U12 rights decision ON THE WORK PUBLICATION (never confuse probe pub number!).
+  // Condition 2: expected U12 rights decision ON THE WORK PUBLICATION for THIS EXACT session & target
+  // (never reuse another session's check, another project target, or another root's publication number!).
   if (!rightsCheck || typeof rightsCheck !== 'object') {
     return fail('отсутствует итог проверки прав U12 на рабочей публикации', { reg });
+  }
+  if (rightsCheck.claudeId !== claudeId) {
+    return fail('проверка прав U12 относится к другой сессии', { reg });
+  }
+  const candManifestInfo = readProbeManifest(realCandidateRoot);
+  const expectedTarget = candManifestInfo?.manifest?.target;
+  if (!expectedTarget || !rightsCheck.target ||
+      rightsCheck.target.project !== expectedTarget.project ||
+      rightsCheck.target.projectId !== expectedTarget.projectId) {
+    return fail('проверка прав U12 выполнена для другого проекта, не из манифеста', { reg });
   }
   if (!rightsCheck.root || fs.realpathSync(rightsCheck.root) !== realMonoRoot || rightsCheck.publicationNumber !== workPub.number) {
     return fail('проверка прав U12 относится к другому корню или номеру публикации', { reg });
@@ -706,7 +717,7 @@ export function handoverTestSession(monoRoot, {
   const now = new Date().toISOString();
   const nextEntries = reg.entries.map(item =>
     item.claudeId === claudeId
-      ? { ...item, handedOver: true, handedOverAt: now, handedOverPubNumber: workPub.number, updatedAt: now }
+      ? { ...item, handedOver: true, handedOverAt: now, handedOverPubNumber: workPub.number, target: expectedTarget, updatedAt: now }
       : item);
   writeTestRegistry(realMonoRoot, nextEntries);
 
@@ -730,6 +741,7 @@ export function handoverTestSession(monoRoot, {
 // allowed ONLY when ALL acceptance sessions have handedOver === true and none are pending/isolated/dropped.
 export function canCleanupCandidateRoot(monoRoot, { home = null, candidateRoot, expectedSessionIds = null } = {}) {
   const realMonoRoot = fs.realpathSync(monoRoot);
+  const inferredHome = home ? fs.realpathSync(path.resolve(home)) : path.resolve(realMonoRoot, '../../..');
   const realCandidateRoot = candidateRoot && stat(candidateRoot)?.isDirectory() ? fs.realpathSync(candidateRoot) : candidateRoot;
   const reg = readTestRegistry(realMonoRoot);
   if (reg.status !== 'ok') {
@@ -737,6 +749,14 @@ export function canCleanupCandidateRoot(monoRoot, { home = null, candidateRoot, 
   }
   const manifestInfo = realCandidateRoot ? readProbeManifest(realCandidateRoot) : null;
   const manifestPending = (manifestInfo?.manifest?.sessions ?? []).map(s => s.claudeId);
+  let candPub = null;
+  if (realCandidateRoot) {
+    try { candPub = readPublication(realCandidateRoot, { home: inferredHome, mode: 'probe', allowLegacyPub0: false }); }
+    catch { candPub = null; }
+  }
+  let workPub = null;
+  try { workPub = readPublication(realMonoRoot, { home: inferredHome, mode: 'work', allowLegacyPub0: true }); }
+  catch { workPub = null; }
   const tracked = reg.entries.filter(e =>
     e.purpose === 'acceptance' && (!realCandidateRoot || (e.root && stat(e.root)?.isDirectory() && fs.realpathSync(e.root) === realCandidateRoot)));
   const pendingIds = new Set(manifestPending);
@@ -745,16 +765,27 @@ export function canCleanupCandidateRoot(monoRoot, { home = null, candidateRoot, 
     if (e.isolated) isolatedIds.add(e.claudeId);
     else if (!e.handedOver && !e.retired) pendingIds.add(e.claudeId);
   }
-  if (Array.isArray(expectedSessionIds)) {
-    for (const sid of expectedSessionIds) {
-      const row = reg.entries.find(e => e.claudeId === sid);
-      if (!row) {
-        isolatedIds.add(sid);
-      } else if (row.isolated) {
-        isolatedIds.add(sid);
-      } else if (!row.handedOver) {
-        pendingIds.add(sid);
-      }
+  // Automatically check every ID originally published in candidateRoot (knownOrchestrators)
+  // AND any dropped ID present in workPub.testIds without a registry row or completion receipt,
+  // even when expectedSessionIds is not supplied by the caller.
+  const retiredSet = new Set(listRetiredReceipts(realMonoRoot).map(r => r.claudeId));
+  const checkIds = new Set([
+    ...(Array.isArray(expectedSessionIds) ? expectedSessionIds : []),
+    ...(Array.isArray(candPub?.knownOrchestrators) ? candPub.knownOrchestrators : []),
+  ]);
+  for (const sid of workPub?.testIds ?? []) {
+    if (!reg.entries.some(e => e.claudeId === sid) && !retiredSet.has(sid)) {
+      checkIds.add(sid);
+    }
+  }
+  for (const sid of checkIds) {
+    const row = reg.entries.find(e => e.claudeId === sid);
+    if (!row) {
+      if (!retiredSet.has(sid)) isolatedIds.add(sid);
+    } else if (row.isolated) {
+      isolatedIds.add(sid);
+    } else if (row.purpose === 'acceptance' && !row.handedOver && !row.retired) {
+      pendingIds.add(sid);
     }
   }
   const canCleanup = pendingIds.size === 0 && isolatedIds.size === 0;
@@ -1414,6 +1445,9 @@ export function classifySession({
     timeInfo.outsideSelection = false;
   }
 
+  const testTarget = regEntry?.target
+    ?? (root ? matchingManifests.find(m => m.probe.root === root)?.probe?.manifest?.target ?? null : null);
+
   return {
     claudeId: validId(claudeId) ? claudeId : null,
     authentic: Boolean(authentic),
@@ -1426,6 +1460,7 @@ export function classifySession({
     retired,
     isolatedReason,
     root,
+    target: testTarget,
     workbenchId: resolvedWbId,
     registryStatus: reg.status,
     registryError: reg.error,
