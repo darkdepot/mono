@@ -116,7 +116,7 @@ if(tool==='claude') {
  const a=settings.extraKnownMarketplaces['mono-marketplace'].source.ref,b=known['mono-marketplace'].source.ref;
  if(a!==b||fault.catalog&&a==='v1.1.0'){console.error("source doesn't match its extraKnownMarketplaces entry");process.exit(1)}
  if(args[1]==='list'){console.log('{}');process.exit(0)}
- if(args[1]==='marketplace'){process.exit(0)}
+ if(args[1]==='marketplace'){if(fault.marketplaceUpdate&&a===fault.marketplaceUpdate)process.exit(16);process.exit(0)}
  if(!['update','install'].includes(args[1]))process.exit(12);
  if(fault.changeProofDuringClaude)write(fault.changeProofDuringClaude,{revision:'0'.repeat(40)});
  const priorPlugins=fs.existsSync(path.join(profile,'plugins/installed_plugins.json'))?read(path.join(profile,'plugins/installed_plugins.json')).plugins:{};
@@ -2929,7 +2929,7 @@ test('MONO-874: Workbench rollback preserves non-conflicting owner edits on pinn
   });
 });
 
-for (const mode of ['absent-edited-ref', 'absent-edited-autoUpdate', 'absent-extra-key', 'pinned-edited-ref', 'pinned-deleted-entry']) {
+for (const mode of ['absent-edited-ref', 'absent-edited-to-previous-ref', 'absent-edited-autoUpdate', 'absent-extra-key', 'pinned-edited-ref', 'pinned-deleted-entry']) {
   test(`MONO-874: Workbench rollback stops on irreconcilable owner edit without clobbering (${mode})`, async t => {
     const f = workbenchFixture(t);
     const personal = path.join(f.home, '.claude-personal');
@@ -2942,6 +2942,7 @@ for (const mode of ['absent-edited-ref', 'absent-edited-autoUpdate', 'absent-ext
       if (desired.version === '1.2.0') {
         const live = read(settingsFile);
         if (mode === 'absent-edited-ref') live.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v9.9.9';
+        else if (mode === 'absent-edited-to-previous-ref') live.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.0.0';
         else if (mode === 'absent-edited-autoUpdate') live.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
         else if (mode === 'absent-extra-key') live.extraKnownMarketplaces['mono-marketplace'].customFlag = true;
         else if (mode === 'pinned-edited-ref') live.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v9.9.9';
@@ -2968,6 +2969,36 @@ for (const mode of ['absent-edited-ref', 'absent-edited-autoUpdate', 'absent-ext
     else assert.equal(read(settingsFile).extraKnownMarketplaces['mono-marketplace'].source.ref, 'v1.0.0');
   });
 }
+
+test('MONO-874: Workbench rollback resume retains owner autoUpdate edit after marketplace update failure', async t => {
+  const f = workbenchFixture(t);
+  const personal = path.join(f.home, '.claude-personal');
+  addClaudeProfile(f, personal);
+  const settingsFile = path.join(personal, 'settings.json');
+  const doc = read(settingsFile);
+  doc.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.0.0';
+  doc.extraKnownMarketplaces['mono-marketplace'].autoUpdate = false;
+  atomicJson(settingsFile, doc);
+  f.host.restartWatcher = async (_folder, _args, desired) => {
+    if (desired.version === '1.2.0') {
+      const live = read(settingsFile);
+      live.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
+      atomicJson(settingsFile, live);
+      f.fault({ marketplaceUpdate: 'v1.0.0' });
+      throw Error('watcher failed');
+    }
+  };
+  const stopped = await f.run();
+  assert.equal(stopped.outcome, 'stopped', stopped.reason ?? stopped.outcome);
+  // pinClaude overwrote autoUpdate to false before marketplace update failed; the journal keeps the owner's edit.
+  assert.equal(read(settingsFile).extraKnownMarketplaces['mono-marketplace'].autoUpdate, false);
+  f.fault({});
+  f.host.restartWatcher = async () => {};
+  const resumed = await f.run();
+  assert.equal(resumed.outcome, 'rolled-back', resumed.reason ?? resumed.outcome);
+  assert.equal(read(settingsFile).extraKnownMarketplaces['mono-marketplace'].autoUpdate, true);
+  assert.equal(read(settingsFile).extraKnownMarketplaces['mono-marketplace'].source.ref, 'v1.0.0');
+});
 
 test('Workbench additional profile must not redirect plugin writes', async t => {
   const f = workbenchFixture(t);

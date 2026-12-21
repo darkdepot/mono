@@ -309,6 +309,15 @@ function checkUpdateOptions(records, current, allowedTags) {
       throw conflict(row.file, 'изменён тег каталога');
   }
 }
+function ownerAutoEdit(saved, live) {
+  if (!saved?.source || !live?.hadEntry || !live.entry || typeof live.entry !== 'object') return null;
+  const savedHas = Object.hasOwn(saved, 'autoUpdate');
+  const liveHas = Object.hasOwn(live.entry, 'autoUpdate');
+  if (liveHas ? live.entry.autoUpdate !== false && (!savedHas || live.entry.autoUpdate !== saved.autoUpdate) : savedHas) {
+    return { has: liveHas, value: liveHas ? live.entry.autoUpdate : undefined };
+  }
+  return null;
+}
 function restoreUpdateOptions(place, records, allowedTags, preRollback = null) {
   const before = profilePins(place);
   checkUpdateOptions(records, before, allowedTags);
@@ -336,18 +345,12 @@ function restoreUpdateOptions(place, records, allowedTags, preRollback = null) {
       if (Object.hasOwn(saved.source, 'ref')) source.ref = saved.source.ref;
       else delete source.ref;
     }
-    const pre = preRollback?.[index];
-    const hadPre = Boolean(pre?.hadEntry && pre.entry && typeof pre.entry === 'object');
-    const preHasAuto = hadPre && Object.hasOwn(pre.entry, 'autoUpdate');
-    const savedHasAuto = Object.hasOwn(saved, 'autoUpdate');
-    const ownerEditedAuto = hadPre && (preHasAuto
-      ? pre.entry.autoUpdate !== false && (!savedHasAuto || pre.entry.autoUpdate !== saved.autoUpdate)
-      : savedHasAuto);
-    if (ownerEditedAuto) {
-      if (preHasAuto) row.entry.autoUpdate = pre.entry.autoUpdate;
+    const ownerAuto = ownerAutoEdit(saved, preRollback?.[index]);
+    if (ownerAuto) {
+      if (ownerAuto.has) row.entry.autoUpdate = ownerAuto.value;
       else delete row.entry.autoUpdate;
     } else if (row.entry.autoUpdate === false) {
-      if (savedHasAuto) row.entry.autoUpdate = saved.autoUpdate;
+      if (Object.hasOwn(saved, 'autoUpdate')) row.entry.autoUpdate = saved.autoUpdate;
       else delete row.entry.autoUpdate;
     }
   }
@@ -969,7 +972,7 @@ async function installMultiPlace(input, overrides = {}) {
         baseline = installRecord(baselineFile);
       }
       if (wb && (!progress.workbench || progress.outcome)) {
-        progress.workbench = { ...beginWorkbench(wb, priorStates ?? before.map(previousState)), rolesOnly, codex: activeCodex };
+        progress.workbench = { ...beginWorkbench(wb, priorStates ?? before.map(previousState)), rolesOnly, codex: activeCodex, intentOffset: progress.intents.length };
       }
       if (!wb && (priorStates || progress.outcome || progress.phase === 'install' && Array.isArray(progress.places))) {
         delete progress.places;
@@ -1051,13 +1054,34 @@ async function installMultiPlace(input, overrides = {}) {
           try {
             if (!desired && wb && rollback) continue;
             if (!desired) throw new Error(`no previous release to restore at ${place.place}`);
+            const trackClaudeRollback = Boolean(wb && rollback && place.kind === 'claude');
+            const records = trackClaudeRollback ? recovery.find(row => row.place === place.place).profileRecords : null;
+            const writtenTags = () => [...new Set(
+              progress.intents.slice(progress.workbench.intentOffset ?? 0)
+                .filter(row => row.place === place.place)
+                .flatMap(row => row.tag === desired.tag && desired.project?.tag ? [row.tag, desired.project.tag] : [row.tag])
+                .filter(Boolean)
+            )];
             let preRollback = null;
-            const rollbackTags = wb && rollback && place.kind === 'claude'
-              ? [expected.tag, desired.tag, desired.project?.tag].filter(Boolean) : null;
-            const records = rollbackTags ? recovery.find(row => row.place === place.place).profileRecords : null;
-            if (rollbackTags) {
-              preRollback = profilePins(place);
-              checkUpdateOptions(records, preRollback, rollbackTags);
+            if (trackClaudeRollback) {
+              const liveBefore = profilePins(place);
+              checkUpdateOptions(records, liveBefore, writtenTags());
+              progress.workbench.rollbackPins ??= {};
+              const savedPre = progress.workbench.rollbackPins[place.place];
+              if (!savedPre) {
+                progress.workbench.rollbackPins[place.place] = liveBefore;
+                persist();
+              } else {
+                let updated = false;
+                for (const [index, liveRow] of liveBefore.entries()) {
+                  if (records[index].hadEntry && ownerAutoEdit(records[index].entry, liveRow)) {
+                    savedPre[index] = liveRow;
+                    updated = true;
+                  }
+                }
+                if (updated) persist();
+              }
+              preRollback = progress.workbench.rollbackPins[place.place];
             }
             for (let attempt = 0; !item.inspected.verified && attempt < 2; attempt++) {
               const intent = apply(place, desired, !rollback && attempt === 0);
@@ -1065,7 +1089,12 @@ async function installMultiPlace(input, overrides = {}) {
               intent.result = item.inspected; persist();
             }
             if (!item.inspected.verified) throw new Error(item.inspected.error);
-            if (rollbackTags) restoreUpdateOptions(place, records, rollbackTags, preRollback);
+            if (trackClaudeRollback) {
+              restoreUpdateOptions(place, records, writtenTags(), preRollback);
+              delete progress.workbench.rollbackPins[place.place];
+              if (!Object.keys(progress.workbench.rollbackPins).length) delete progress.workbench.rollbackPins;
+              persist();
+            }
           } catch (error) { if (!rollback || error.waiting) throw error; errors.push(`${place.place}: ${error.message}`); }
         }
         result.places = plan.map(({ place, desired, inspected }) => desired ? observe(place, desired) : inspected);
