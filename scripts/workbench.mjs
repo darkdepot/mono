@@ -756,9 +756,7 @@ export async function guard(name, input, pointer) {
         const pollMs = 80;
         if (journalLeft() < pollMs + 1) throw error;
         await delay(pollMs);
-        const left = journalLeft();
-        if (left < 1) throw error;
-        budget.deadline = Math.min(totalDeadline, performance.now() + left);
+        if (journalLeft() < 1) throw error;
       }
     }
   } catch (error) { throw diagnostic(name, error, ctx?.bundle.product); }

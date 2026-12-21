@@ -1196,7 +1196,12 @@ fs.readFileSync = (file, ...args) => {
     clock += step.pause;
     step.pause = 0;
   }
-  return read(file, ...args);
+  const value = read(file, ...args);
+  if (file === ${JSON.stringify(f.base(f.agent) + '.jsonl')} && step?.hideChild && typeof value === 'string') {
+    const lines = value.trimEnd().split('\\n');
+    return lines.slice(0, -1).join('\\n') + '\\n';
+  }
+  return value;
 };
 fs.writeFileSync(trace, '');
 Object.defineProperty(performance, 'now', { value: () => clock });
@@ -1374,12 +1379,10 @@ test('one process budget for both launch checks and all journal polls', t => {
   trace = processTable(f, [{ pause: 7999.5 }]);
   refused(f.hookRun(missing), /не появился/);
   assert.equal(trace().at(-1).pass, 1);
-  for (const [pause, limit] of [[7770, 150], [7850, 70]]) {
-    trace = processTable(f, [{ pause }, { timeout: 'shell' }]);
-    refused(f.hookRun(missing), /тайм-аут.*ps/i);
-    assert.equal(trace().at(-1).limit, limit);
-    assert.equal(trace().at(-1).pass, 2);
-  }
+  trace = processTable(f, [{ pause: 7850 }, {}]);
+  refused(f.hookRun(missing), /не появился/);
+  assert.equal(trace().at(-1).pass, 2);
+  assert.equal(trace().at(-1).limit, PROCESS_COMMAND_TIMEOUT_MS);
 });
 
 test('GPT QA shares its bounded process retries and budget with the launch route', t => {
@@ -1641,6 +1644,32 @@ test('MONO-1032: injected 1.5-3 s ps and codesign delays pass without false refu
   f.action(use('save', linear + 'save_issue', { team, project, title: 'loaded' }), task);
   assert.equal(f.stats.writes, 1);
   assert.equal(trace().at(-1).pass, 1);
+  processTable(f, [{}]);
+  f.action(use('readback-loaded', linear + 'get_issue', { id: issue }), task);
+
+  // When a journal entry appears on poll 2 under 1.5 s ps + 3 s codesign load (>7.92 s),
+  // the 8 s journal-wait budget must NOT clip poll-2 process reads (both warm and cold cache).
+  const workerBin = write(path.join(f.env.HOME, 'linear-local-coding-worker'), 'signed-worker-poll2');
+  processTable(f, [{ executable: workerBin }]);
+  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
+  trace = processTable(f, [
+    { executable: workerBin, hideChild: true },
+    { executable: workerBin, shell: 1500, worker: 1500, display: 3000 },
+  ]);
+  f.action(use('save-poll2-warm', linear + 'save_issue', { team, project, title: 'poll2-warm' }), task);
+  assert.equal(f.stats.writes, 2);
+  assert.equal(trace().at(-1).pass, 2);
+  assert.equal(trace().filter(r => r.pass === 2 && r.key === 'verify').length, 0);
+  processTable(f, [{}]);
+  f.action(use('readback-poll2-warm', linear + 'get_issue', { id: issue }), task);
+
+  trace = processTable(f, [
+    { hideChild: true },
+    { shell: 1500, worker: 1500, display: 3000, verify: 3000 },
+  ]);
+  f.action(use('save-poll2-cold', linear + 'save_issue', { team, project, title: 'poll2-cold' }), task);
+  assert.equal(f.stats.writes, 3);
+  assert.equal(trace().at(-1).pass, 2);
 });
 
 test('MONO-1032: short-lived signature cache skips repeated codesign --verify and still refuses every spoof', t => {
