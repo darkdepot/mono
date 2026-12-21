@@ -1615,3 +1615,110 @@ test("regression(12): refused agy-cli startup cleans up pending taskChange durin
   assert.match(settledD2.touched ?? "", /task-changes\.json/, "deleting task-changes.json after confirm + plain resume must fail consistency");
   assert.deepEqual(taskChanges(attemptDir).map(c => [c.number, c.url]), [[1, url1], [2, url2], [3, url3]]);
 });
+
+test("regression(13): spawnWorker and resumeWorker run read-only workerGrants outside launch.lock and re-check on stamp drift", async t => {
+  const { scratch, root, bin, evidence, request, spawnWorker, resumeWorker } = await setupLaunchFixture(t, "AGY-14", { withPins: true });
+  const linearMcp = "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n";
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-14" } });
+  const launchLock = path.join(root, "launch.lock");
+  const poisonFile = path.join(root, "dispatch", "POISON-1-a1", "pins.json");
+
+  // Seed retired attempts to prove workerGrants reads them before launch.lock and NEVER re-reads them under launch.lock.
+  const retiredPins = new Set();
+  for (let i = 1; i <= 5; i++) {
+    const file = path.join(root, "dispatch", `OLD-${i}-a1`, "pins.json");
+    write(file, {
+      worktree: path.join(scratch, `wt-old-${i}`),
+      workerWritableRoots: [path.join(root, "reports"), path.join(scratch, `wt-old-${i}`)],
+      modelRoutes: { workerTransport: "codex-cli" },
+    });
+    retiredPins.add(fs.realpathSync(file));
+  }
+
+  let readsOutsideLock = 0;
+  let readsUnderLock = 0;
+  const origReadFileSync = fs.readFileSync;
+  fs.readFileSync = function wrappedReadFileSync(file, ...rest) {
+    if (typeof file === "string" && retiredPins.has(file)) {
+      if (fs.existsSync(launchLock)) readsUnderLock++;
+      else readsOutsideLock++;
+    }
+    return origReadFileSync.call(this, file, ...rest);
+  };
+  t.after(() => { fs.readFileSync = origReadFileSync; });
+
+  // 1. Hold launch.lock externally (simulating a concurrent review round) and plant a poisoned retired pin.
+  // spawnWorker must fail with the grant refusal BEFORE touching or waiting on launch.lock.
+  write(poisonFile, {
+    worktree: path.join(scratch, "wt-poison"),
+    workerWritableRoots: [path.join(root, "dispatch")],
+  });
+  write(launchLock, { pid: process.pid, startedAt: new Date().toISOString() });
+  t.after(() => fs.rmSync(launchLock, { force: true }));
+  await assert.rejects(
+    () => spawnWorker(request),
+    /dispatch directory must be outside/,
+    "spawnWorker must run read-only workerGrants before acquiring launch.lock",
+  );
+  assert.equal(fs.existsSync(launchLock), true, "external launch.lock must stay untouched");
+
+  // 2. Remove poisoned pin and release launch.lock. Simulate a concurrent writer mutating dispatch/*/pins.json
+  // between pre-lock effectiveGrants and under-lock registration (beforeStart runs under launch.lock):
+  // localGrantStamp drift must force a fresh effectiveGrants re-check and refuse before spawning.
+  fs.rmSync(path.dirname(poisonFile), { recursive: true, force: true });
+  fs.rmSync(launchLock, { force: true });
+  await assert.rejects(
+    () => spawnWorker(request, {
+      beforeStart() {
+        write(poisonFile, {
+          worktree: path.join(scratch, "wt-toctou"),
+          workerWritableRoots: [path.join(root, "dispatch")],
+        });
+      },
+    }),
+    /dispatch directory must be outside/,
+    "spawnWorker must detect localGrantStamp drift under launch.lock and re-run effectiveGrants",
+  );
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-14"], undefined);
+
+  // 3. Clean spawn succeeds with ZERO retired-pin reads under launch.lock — even when launch.lock creation,
+  // beforeStart (writing spawn.json beside pins.json, touching evidenceRoot) mutate directory mtimes.
+  fs.rmSync(path.dirname(poisonFile), { recursive: true, force: true });
+  readsOutsideLock = 0;
+  readsUnderLock = 0;
+  const spawned = await spawnWorker(request, {
+    beforeStart() {
+      assert.equal(fs.existsSync(launchLock), true, "beforeStart must run under launch.lock");
+      write(path.join(path.dirname(request.pins.file), "spawn.json"), { ok: true });
+      write(path.join(evidence, "note.txt"), "receipt\n");
+    },
+  });
+  assert.equal(readsOutsideLock, retiredPins.size, "spawnWorker must read retired pins once before launch.lock");
+  assert.equal(readsUnderLock, 0, "spawnWorker must NOT re-run workerGrants under launch.lock when local grants did not drift");
+  assert.equal(await waitForExit(spawned.pid), true);
+  const resumeFile = path.join(scratch, "resume-14.md");
+  write(resumeFile, "Continue.\n");
+
+  // 4. resumeWorker also runs read-only workerGrants before launch.lock when poisoned and launch.lock is held.
+  write(poisonFile, {
+    worktree: path.join(scratch, "wt-poison-resume"),
+    workerWritableRoots: [path.join(root, "dispatch")],
+  });
+  write(launchLock, { pid: process.pid, startedAt: new Date().toISOString() });
+  await assert.rejects(
+    () => resumeWorker({ root, issue: "AGY-14", resumeFile }),
+    /dispatch directory must be outside/,
+    "resumeWorker must run read-only workerGrants before acquiring launch.lock",
+  );
+  assert.equal(fs.existsSync(launchLock), true, "external launch.lock must stay untouched on resume refusal");
+  fs.rmSync(launchLock, { force: true });
+  fs.rmSync(path.dirname(poisonFile), { recursive: true, force: true });
+
+  // 5. Clean resume succeeds with ZERO retired-pin reads under launch.lock.
+  readsOutsideLock = 0;
+  readsUnderLock = 0;
+  const resumed = await resumeWorker({ root, issue: "AGY-14", resumeFile });
+  assert.equal(readsOutsideLock, retiredPins.size, "resumeWorker must read retired pins once before launch.lock");
+  assert.equal(readsUnderLock, 0, "resumeWorker must NOT re-run workerGrants under launch.lock when local grants did not drift");
+  assert.equal(await waitForExit(resumed.pid), true);
+});

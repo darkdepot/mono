@@ -4,8 +4,8 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { atomicJson, canonical, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, packLayout, runtimePackRoot } from "../runtime.mjs";
-import { commentsPath, decisionRoots, evidenceStorage, outsideUserTemp, protectedInput, protectedLocation, workerGrants } from "../decision-storage.mjs";
+import { atomicJson, canonical, createGrantIndex, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { commentsPath, decisionRoots, evidenceStorage, localGrantStamp, outsideUserTemp, protectedInput, protectedLocation, workerGrants } from "../decision-storage.mjs";
 import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { extractSnapshot, section, extractSizeForecast } from "./snapshot.mjs";
 import { TSHIRT_SIZES } from "../change-size.mjs";
@@ -94,40 +94,49 @@ export async function dispatch(args) {
   for (const key of ["root", "config", "snapshot"]) if (!path.isAbsolute(args[key] ?? "")) throw new Error(`absolute --${key} required`);
   // An invalid grant or unregistered root must not even create dispatch.lock.
   // Re-read the inputs under the lock as usual before materializing the attempt.
-  dispatchGrants(args);
+  const preGrants = dispatchGrants(args);
   const cleanup = {};
   return withLock(path.join(args.root, "dispatch.lock"), async () => {
-    try { return await prepareDispatch(args, cleanup, checkSnapshot, budget, { approach, release, explicitForecast }); }
+    try { return await prepareDispatch(args, cleanup, checkSnapshot, budget, { approach, release, explicitForecast, preGrants }); }
     catch (error) { try { if (!error.startupUnstopped) cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ } throw error; }
   });
 }
 
-function dispatchGrants(args) {
+function dispatchGrants(args, prior = null) {
   const repo = path.dirname(path.dirname(args.config));
   outsideUserTemp(args.root, "orchestrator root");
   const worktree = path.join(repo, ".worktrees", args.issue);
   const common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir");
-  const inputGrants = [...workerGrants(args.root), path.join(args.root, "reports"), worktree, common];
-  const control = key => readJson(protectedInput(args[key], "--" + key, inputGrants));
-  const extras = args["worker-writable-roots"] ? control("worker-writable-roots") : [fs.realpathSync(os.tmpdir())];
+  let stamp = prior?.stamp ?? null;
+  let hostGrants = prior?.hostGrants ?? null;
+  if (!hostGrants || localGrantStamp(args.root) !== stamp) {
+    stamp = localGrantStamp(args.root);
+    hostGrants = workerGrants(args.root);
+  }
+  const inputGrants = [...hostGrants, path.join(args.root, "reports"), worktree, common];
+  const extras = args["worker-writable-roots"]
+    ? readJson(protectedInput(args["worker-writable-roots"], "--worker-writable-roots", inputGrants))
+    : [fs.realpathSync(os.tmpdir())];
   if (!Array.isArray(extras) || extras.some(root => !path.isAbsolute(root))) throw new Error("absolute worker writable roots required");
   checkWorkerVolumes({ worktree, writable_roots: [common, ...extras] }, args.root);
   inputGrants.push(...extras);
-  return { repo, worktree, inputGrants, control, extras };
+  const grantIndex = createGrantIndex(inputGrants);
+  const control = key => readJson(protectedInput(args[key], "--" + key, inputGrants, false, { grantIndex }));
+  return { repo, worktree, inputGrants, grantIndex, control, extras, stamp, hostGrants };
 }
 
-async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach, release, explicitForecast }) {
+async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach, release, explicitForecast, preGrants }) {
   const issue = args.issue;
   const layout = packLayout(runtimePackRoot()), packRoot = layout.root;
   const skillsRoot = args["skills-root"] ?? path.join(os.homedir(), '.codex/skills');
   const installed = layout.identity();
-  const { repo, worktree, inputGrants, control, extras } = dispatchGrants(args);
+  const { repo, worktree, inputGrants, grantIndex, control, extras } = dispatchGrants(args, preGrants);
   const controls = ["config", "worker-writable-roots", "moves", "gates", "verification"].filter(key => args[key]);
-  for (const key of controls) protectedInput(args[key], "--" + key, inputGrants);
+  for (const key of controls) protectedInput(args[key], "--" + key, inputGrants, false, { grantIndex });
   const config = control("config"), settings = config.orchestration?.dispatch ?? {};
-  protectedLocation(path.join(args.root, 'dispatch'), 'dispatch', inputGrants);
-  protectedLocation(path.join(args.root, 'consumed'), 'consumed', inputGrants);
-  protectedInput(args.snapshot, "--snapshot", inputGrants, true);
+  protectedLocation(path.join(args.root, 'dispatch'), 'dispatch', inputGrants, { grantIndex });
+  protectedLocation(path.join(args.root, 'consumed'), 'consumed', inputGrants, { grantIndex });
+  protectedInput(args.snapshot, "--snapshot", inputGrants, true, { grantIndex });
   let body = read(args.snapshot, `issue-${issue}.md`), approval = read(args.snapshot, "approval.md");
   const issueOnly = fs.existsSync(path.join(args.snapshot, "issue-only.json"));
   const lane = issueOnly ? readJson(path.join(args.snapshot, "issue-only.json")) : null;
@@ -190,7 +199,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
     throw new Error("--owner-comments and --source-comments are for an issue-only start");
   const attemptsFile = path.join(args.root, "attempts.json"), attempt = (fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0) + 1;
   const consumed = path.join(args.root, "consumed", `${issue}-a${attempt}`);
-  for (const child of ["rounds", "collections"]) protectedLocation(path.join(consumed, child), "consumed/" + child, inputGrants);
+  for (const child of ["rounds", "collections"]) protectedLocation(path.join(consumed, child), "consumed/" + child, inputGrants, { grantIndex });
   if (unresolvedStartup(args.root, issue, attempt)) throw new Error("a refused Claude startup group is unverified; reconcile its process group and retained log before retry");
   const branch = `mono/${issue.toLowerCase()}`;
   const origin = beforeStateChange('dispatch', checkSnapshot ? (workbench?.client === 'antigravity' ? 'antigravity' : sessionDirectory(home)) : false, budget);
