@@ -7,15 +7,17 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode, shipBotChecks, stateRoot, resolvedLocation } from './runtime.mjs';
-import { ignoresGreptileCheck, lateFixReceipt, readShipSnapshot, requiredShipChecks, shipPolicyAtBase } from './gate.mjs';
-import { effectivePins, pinnedShipPolicy, deliveryTiming } from './orchestrator/command-state.mjs';
+import { protectedInput, protectedLocation, workerGrants } from './decision-storage.mjs';
+import { submitRemarks, checkedRemarks, decisions, withRemarkLock, readRegularJson } from './remark-check.mjs';
+import { verifyPreflight, ignoresGreptileCheck, lateFixReceipt, readShipSnapshot, requiredShipChecks, shipPolicyAtBase } from './gate.mjs';
+import { effectivePins, pinnedShipPolicy } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
-import { runRemarkCheck, remarkDigest } from './code-review.mjs';
+import { runRemarkCheck, remarkDigest, prRemarkFindings } from './code-review.mjs';
 
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
-import { remarkBody, clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
+import { remarkBody, clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, verifiesGreptileFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
-  urgentBotReplies, bindGreptileComments, threadEvidence, waitingForGreptile, withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
+  greptileAuthor, urgentBotReplies, bindGreptileComments, threadEvidence, waitingForGreptile, withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
 
 export { pushesTo, readPrPublications, SHIP_MARKER };
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
@@ -205,7 +207,7 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
         line: reply.rest?.line ?? reply.rest?.original_line ?? rest?.line ?? rest?.original_line ?? 1,
         title: firstLine(body), body, urgent: true, head: reply.head ?? head });
     }
-    if (urgent.length || !BOT(first.author?.login)) continue;
+    if (urgent.length || !comments.some(comment => BOT(comment.author?.login))) continue;
     const source = 'bot';
     const original = [rest?.original_commit_id, rest?.commit_id].find(sha => /^[a-f0-9]{40}$/.test(sha ?? ''));
     const evidence = threadEvidence(comments);
@@ -216,7 +218,8 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
       digest: digest(evidence.map(comment => [comment.id, comment.body])) });
   }
   for (const comment of (snapshot.botComments ?? []).filter(comment => !skipped.has(commentId(comment)))) remarks.push({ id: remarkId(comment.id), source: 'bot', file: '(pr)', line: 1, title: firstLine(comment.body),
-    body: remarkBody(comment.body, 'bot'), urgent: urgentRemark(comment.body), head: /^[a-f0-9]{40}$/.test(comment.head ?? '') ? comment.head : head, digest: digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }) });
+    body: remarkBody(comment.body, 'bot'), urgent: urgentRemark(comment.body), head: /^[a-f0-9]{40}$/.test(comment.head ?? '') ? comment.head : head,
+    headless: !/^[a-f0-9]{40}$/.test(comment.head ?? ''), digest: digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }) });
   for (const comment of issueComments.filter(owner)) remarks.push({ id: remarkId(comment.node_id), source: 'owner', file: '(pr)', line: 1, title: firstLine(comment.body),
     body: clip(comment.body, 4000), urgent: false, head, digest: digest({ body: comment.body, updatedAt: comment.updated_at ?? null }) });
   for (const check of snapshot.checks ?? []) {
@@ -230,22 +233,27 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
   return remarks.map(remark => ({ ...remark, digest: remarkDigest(remark) }));
 }
 // The form a remark takes in the collection request (gate.mjs preflight prRemarks).
-export const requestRemark = ({ digest: _, ...remark }) => remark;
+export const requestRemark = ({ digest: _, headless, ...remark }) => remark;
 
 // U4: the draft leaves only with no failed CI on the head and every remark settled: carried in the
 // prRemarks of the clean collection on this head (fixed and verified in the round), or confirmed by the
 // read-only pass on this head for exactly this text. An owner instruction is never settled by the pass.
-// A comment outside a thread has no head of its own: it was collected on the head before the fix.
-const settled = remark => ({ ...requestRemark(remark), head: null });
+// A SHA-less bot comment needs a checked disposition. A worker-provided
+// older SHA cannot establish when the comment first appeared.
+const reviewedFix = (item, sent) => !item.headless && sent.some(prior => canonical(prior) === canonical({
+  ...requestRemark(item), head: item.source === 'bot' ? item.head : prior.head,
+  // A thread's current line moves with subsequent commits.
+  line: item.source === 'bot' ? prior.line : item.line,
+}));
 export function readyBlockers({ head, remarks, sent = [], check = null }) {
-  const blockers = [], fixed = new Set(sent.map(item => canonical(settled(item))));
+  const blockers = [];
   const confirmed = check?.head === head ? new Set(check.remarks.filter(item => check.verdicts.some(verdict =>
     verdict.id === item.id && verdict.verdict === 'confirmed' && verdict.harm !== true &&
     !(item.decision === 'deferred' && ['P0', 'P1'].includes(verdict.weight))))
     .map(item => `${item.id}\0${item.digest}`)) : new Set();
   for (const remark of remarks) {
     if (remark.source === 'ci') { blockers.push(`failed CI on head: ${remark.title}`); continue; }
-    if (fixed.has(canonical(settled(remark)))) continue;
+    if (reviewedFix(remark, sent)) continue;
     if (remark.source === 'owner') { blockers.push(`owner instruction not done; ask the owner one question: ${remark.title}`); continue; }
     if (confirmed.has(`${remark.id}\0${remark.digest}`)) continue;
     blockers.push(`remark not settled on this head: ${remark.title} (${remark.id})`);
@@ -443,9 +451,10 @@ export async function waitForReadyChecks({
   }
 }
 
-export function leaveDraft({ repo, pr, head }) {
+export function leaveDraft({ repo, pr, head }, beforeReady = () => {}) {
   const liveHead = ghJson('api', `repos/${repo}/pulls/${pr}`)?.head?.sha;
   requireThat(liveHead && liveHead === head, `stays draft: expected PR head ${head}, found ${liveHead ?? 'unavailable'}`);
+  beforeReady();
   gh('pr', 'ready', String(pr), '--repo', repo);
 }
 
@@ -460,32 +469,185 @@ const usage = `Usage: ship-pr.mjs <command> [flags]
   decide  --worktree W --repo R --pr N --head SHA --decision call|skip --reason TEXT                       manual leader decision
   mention --worktree W --repo R --pr N [--preflight REQUEST]                                               manual legacy fallback
 Every published body carries ${SHIP_MARKER}. Exit 1 prints the reason; nothing is merged.`;
+
+function readRemarksFromSnapshot(repo, pr, request, snapshot) {
+  const attemptName = request?.pins?.file && /^(.+)-a([1-9]\d*)$/.exec(path.basename(path.dirname(request.pins.file)));
+  const publications = attemptName ? greenShipHistory({ root: request.root, issue: attemptName[1], attempt: Number(attemptName[2]),
+    worktree: request.worktree, repo, pr, grants: request.workerWritableRoots }) : [];
+  if (!publications.length) return { snapshot, ...readPrPublications(repo, pr) };
+  const pinned = effectivePins({ pins: request.pins });
+  const receipt = lateFixReceipt(pinned, request.pins, snapshot.head);
+  const journal = replyJournal({ root: request.root, issue: attemptName[1], attempt: Number(attemptName[2]), repo, pr },
+    pinned.workerWritableRoots ?? [request.worktree, path.join(request.root, 'reports')]);
+  return { snapshot, ...readPrPublications(repo, pr, { includeReviews: true }), late: {
+    publications, journal, hasWrite: writeAccess(repo), fixed: remark => verifiesLateFix(receipt, remark, snapshot.head)
+  } };
+}
+
+async function readRemarks(repo, pr, request) {
+  const snapshot = readShipSnapshot(repo, pr);
+  if (request?.pins && policyForRemarks(request, snapshot.head).shipBotMode === 'on-demand') {
+    const pinned = effectivePins({ pins: request.pins });
+    const until = Date.now() + 30_000;
+    while (!bindGreptileComments({ ...pinned, pins: request.pins }, repo, pr, snapshot)) {
+      requireThat(Date.now() < until, 'waiting for Greptile comment observations from the collector; retry on the current head');
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+  }
+  return readRemarksFromSnapshot(repo, pr, request, snapshot);
+}
+
+function readRemarksSync(repo, pr, request) {
+  const snapshot = readShipSnapshot(repo, pr);
+  if (request?.pins && policyForRemarks(request, snapshot.head).shipBotMode === 'on-demand') {
+    const pinned = effectivePins({ pins: request.pins });
+    requireThat(bindGreptileComments({ ...pinned, pins: request.pins }, repo, pr, snapshot),
+      'waiting for Greptile comment observations from the collector; retry on the current head');
+  }
+  return readRemarksFromSnapshot(repo, pr, request, snapshot);
+}
+
+// The final gate also accepts a verified urgent fix carried through a
+// later CI change. Require the original PR input on the ancestor as well.
+export function carriedFix(item, snapshot, receipt, previous, { byNode = null, follows = () => true } = {}) {
+  if (item.source !== 'bot' || !item.urgent) return false;
+  let replyMatch = null;
+  for (const thread of snapshot.threads ?? []) {
+    const found = urgentBotReplies(thread, byNode).find(row => remarkId(row.id) === item.id);
+    if (found) { replyMatch = found; break; }
+  }
+  const comment = !replyMatch
+    ? (snapshot.botComments ?? []).find(row => remarkId(row.id) === item.id && greptileAuthor(row.user))
+    : null;
+  const at = replyMatch?.at ?? comment?.updatedAt ?? comment?.createdAt;
+  if (!at) return false;
+  const matches = proof => {
+    if (!item.headless) return reviewedFix(item, proof?.prRemarks ?? []);
+    // A PR comment without an observed head or original_commit_id. Require the
+    // original accepted collection, followed by a checked fix for this comment.
+    const input = proof?.prRemarks?.find(row => row.id === item.id);
+    if (!input || input.head === proof.head || !reviewedFix({ ...item, headless: false, head: input.head }, [input])) return false;
+    const [remark] = prRemarkFindings([input]);
+    if (!proof.review.record.findings.some(row => row.key === remark.key && row.firstSeenHead === input.head)) return false;
+    const source = previous(input.head, Date.parse(at));
+    return source?.head === input.head && Date.parse(source.recordedAt) <= Date.parse(at) &&
+      source.review.contractDigest === proof.review.contractDigest;
+  };
+  if (receipt.prRemarks?.some(row => row.id === item.id) && !matches(receipt)) return false;
+  let origin = replyMatch?.head ?? comment?.head ?? item.head;
+  if (item.headless) {
+    const expectedBody = remarkBody(item.body, 'bot', true);
+    const finding = receipt.review?.record?.findings?.find(row =>
+      row.class === 'pr-remark' && row.anchor === `bot ${item.id}` && row.evidence === expectedBody &&
+      row.status === 'closed' && row.unchecked === false);
+    if (!finding?.firstSeenHead || finding.firstSeenHead === snapshot.head) return false;
+    origin = finding.firstSeenHead;
+  }
+  return verifiesGreptileFix(receipt, {
+    id: item.id, source: 'bot', comment: item, at: Date.parse(at), head: origin,
+    ...(comment?.observedHeads ? { observedHeads: comment.observedHeads } : {}),
+  }, snapshot.head, sha => {
+    const proof = previous(sha);
+    return matches(proof) ? proof : null;
+  }, follows);
+}
+
+// Both ends independently reconstruct the set from GitHub and the admitted
+// collection. No PR number, path or URL from the worker signal is used here.
+export async function remarkContext(request, repo, number) {
+  const found = await readRemarks(repo, number, request);
+  const { snapshot } = found;
+  const proof = await verifyPreflight(request, snapshot);
+  const { receipt } = readJson(proof.receipt.path);
+  requireThat(digest(receipt) === proof.receipt.digest, 'review receipt changed');
+  const policy = policyForRemarks(request, snapshot.head);
+  const remarks = collectRemarks({ ...found, policy });
+  const carried = new Set();
+  if (request.pins) {
+    const byNode = new Map((found.reviewComments ?? []).map(comment => [comment.node_id, comment]));
+    const ancestor = (from, to) => { try { return git(request.worktree, 'merge-base', from, to) === from; } catch { return false; } };
+    const follows = (from, to) => ancestor(from, to) || (!ancestor(from, snapshot.head) && !ancestor(to, from));
+    const previous = (sha, asOf = null) => /^[a-f0-9]{40}$/.test(sha) && ancestor(sha, snapshot.head)
+      ? lateFixReceipt(request, request.pins, sha, asOf === null ? { historical: true } : { asOf }) : null;
+    for (const item of remarks) if (!reviewedFix(item, request.prRemarks ?? []) && carriedFix(item, snapshot, receipt, previous, { byNode, follows }))
+      carried.add(item);
+  }
+  const live = remarks.filter(item => ['bot', 'ci'].includes(item.source) && !carried.has(item) && !reviewedFix(item, request.prRemarks ?? []));
+  return { request, proof, repo, number, base: receipt.base, live, snapshot, policy, remarks, carried };
+}
+
+function manualVerdict(file, request, base, live) {
+  const { worktree, head, root, workerWritableRoots, evidenceRoot } = request;
+  const grants = [worktree, ...(workerWritableRoots ?? []), ...workerGrants(root)];
+  const verdictGrants = evidenceRoot ? [...grants, evidenceRoot] : grants;
+  const answer = readJson(protectedInput(file, 'manual remark verdict', verdictGrants));
+  const proposal = decisions(readJson(protectedInput(answer.input, 'manual remark input', grants)));
+  requireThat(answer.head === head && answer.base === base && digest(proposal) === answer.proposal &&
+    proposal.length === live.length && proposal.every(item => live.some(row => row.digest === remarkDigest(item))),
+    'stale manual remark verdict');
+  return { ...answer, decisions: proposal };
+}
+
+export function verdictFor(context, file) {
+  const { request, live, base } = context;
+  if (!live.length && !fs.existsSync(file)) return null;
+  return request.pins ? checkedRemarks(context, file) :
+    manualVerdict(file, request, base, live);
+}
+
+export function matchesThreadReply(reply, row) {
+  return reply?.body?.replaceAll('\r\n', '\n').trim() ===
+    [SHIP_MARKER, row.decision, row.evidence.trim()].join('\n').replaceAll('\r\n', '\n');
+}
+
+// Draft exit is not the last decision. A bot can still post or edit a
+// comment on the open PR, and the Ship judgment can change its rationale.
+export async function verifyBotDecisions(request, snapshot, judgment) {
+  const fresh = collectRemarks({ snapshot }).filter(item => item.source === 'bot');
+  if (!fresh.length) return;
+  const { preflight, repo, number } = request;
+  const context = await remarkContext(preflight, repo, number);
+  const file = u6File(request.stateFile, preflight.head);
+  let result;
+  // The gate handles late remarks separately, before the reply is published.
+  const late = new Set(snapshot.lateEvidence?.map(row => remarkId(row.id)));
+  requireThat(fresh.length === context.remarks.filter(row => row.source === 'bot' && !late.has(row.id)).length,
+    'bot remarks changed during Ship');
+  for (const observed of fresh) {
+    // Thread locations and original commits come from the REST read in
+    // remarkContext. Match the thread's text against the final gate snapshot.
+    const item = context.remarks.find(row => row.source === 'bot' && row.id === observed.id);
+    const thread = snapshot.threads.find(row =>
+      remarkId(row.id) === observed.id || (row.comments ?? []).some(comment => remarkId(comment.id) === observed.id));
+    const comment = snapshot.botComments.find(row => remarkId(row.id) === observed.id);
+    requireThat(item && item.digest === remarkDigest(thread ? { ...observed, head: item.head } : observed),
+      'bot remark changed during Ship');
+    const disposition = comment && judgment.botRemarks.find(row => row.id === comment.id);
+    if (thread || disposition?.outcome === 'fixed') {
+      // An urgent fix from an earlier head counts only when evaluateShip
+      // checked its ancestor receipt for this exact comment or thread.
+      if (reviewedFix(item, preflight.prRemarks ?? []) || context.carried.has(item)) continue;
+      requireThat(thread, 'bot fix needs a reviewed change');
+    }
+    if (!result) {
+      result = verdictFor(context, file);
+      requireThat(result, 'bot decision needs a second model');
+    }
+    const replyId = thread && judgment.closures.find(row => row.threadId === thread.id)?.replyId;
+    const reply = thread?.comments.find(row => row.id === replyId);
+    const matchedDecision = result.decisions.find(row => remarkDigest(row) === item.digest &&
+      (thread ? matchesThreadReply(reply, row) : row.decision === disposition?.outcome && row.evidence === disposition.evidence));
+    requireThat(matchedDecision &&
+      result.verdicts.some(row => row.id === item.id && row.verdict === 'confirmed' && row.harm !== true &&
+        !(matchedDecision.decision === 'deferred' && ['P0', 'P1'].includes(row.weight))),
+      'bot disposition needs a matching second-model confirmation');
+  }
+}
+
 async function main(argv) {
   const [command, ...rest] = argv, args = flags(rest);
   if (!command || command === '--help') { console.log(usage); return; }
-  const snapshotFor = async (request = null) => {
-    const pr = Number(args.pr), repo = args.repo;
-    const snapshot = readShipSnapshot(repo, pr);
-    if (request?.pins && policyForRemarks(request, snapshot.head).shipBotMode === 'on-demand') {
-      const pinned = effectivePins({ pins: request.pins });
-      const until = Date.now() + 30_000;
-      while (!bindGreptileComments({ ...pinned, pins: request.pins }, repo, pr, snapshot)) {
-        requireThat(Date.now() < until, 'waiting for Greptile comment observations from the collector; retry on the current head');
-        await new Promise(resolve => setTimeout(resolve, 500));
-      }
-    }
-    const attemptName = request?.pins?.file && /^(.+)-a([1-9]\d*)$/.exec(path.basename(path.dirname(request.pins.file)));
-    const publications = attemptName ? greenShipHistory({ root: request.root, issue: attemptName[1], attempt: Number(attemptName[2]),
-      worktree: request.worktree, repo, pr, grants: request.workerWritableRoots }) : [];
-    if (!publications.length) return { snapshot, ...readPrPublications(repo, pr) };
-    const pinned = effectivePins({ pins: request.pins });
-    const receipt = lateFixReceipt(pinned, request.pins, snapshot.head);
-    const journal = replyJournal({ root: request.root, issue: attemptName[1], attempt: Number(attemptName[2]), repo, pr },
-      pinned.workerWritableRoots ?? [request.worktree, path.join(request.root, 'reports')]);
-    return { snapshot, ...readPrPublications(repo, pr, { includeReviews: true }), late: {
-      publications, journal, hasWrite: writeAccess(repo), fixed: remark => verifiesLateFix(receipt, remark, snapshot.head)
-    } };
-  };
+  const snapshotFor = (request = null) => readRemarks(args.repo, Number(args.pr), request);
   if (command === 'open') return console.log(JSON.stringify(openDraft({ worktree: args.worktree, repo: args.repo, remote: args.remote ?? 'origin', branch: args.branch,
     base: args.base ?? 'main', title: args.title, issue: args.issue, issueUrl: args['issue-url'] })));
   if (command === 'push') return console.log(JSON.stringify(push({ worktree: args.worktree, repo: args.repo, remote: args.remote ?? 'origin', branch: args.branch, protection: null })));
@@ -493,7 +655,7 @@ async function main(argv) {
     const request = args.preflight ? readJson(args.preflight) : null;
     const found = await snapshotFor(request);
     const policy = request ? policyForRemarks(request, found.snapshot.head) : {};
-    const remarks = collectRemarks({ ...found, policy });
+    const remarks = collectRemarks({ ...found, policy }).map(({ headless, ...row }) => row);
     if (args.out) atomicJson(args.out, remarks);
     return console.log(JSON.stringify(remarks, null, 2));
   }
@@ -509,27 +671,23 @@ async function main(argv) {
     return console.log(JSON.stringify({ updated: true, head: args.head, checks: line }));
   }
   if (command === 'check') {
-    const remarks = (args.remarks ? readJson(args.remarks) : []).map(({ id, source, title, body, urgent, head, decision, evidence }) => ({ id, source, title, body, urgent, head, decision, evidence }));
+    const remarks = args.remarks ? decisions(readRegularJson(path.resolve(args.remarks), 'remarks input')) : [];
     if (!remarks.length) return console.log(JSON.stringify({ needsFix: [] }));
     const worktree = path.resolve(args.worktree), file = u6File(path.resolve(args['state-file']), args.head);
-    // MONO-548: in a delivery the checker is the one the attempt pinned, run by the attempt's pack; by hand, the base's.
-    const pinned = args.pins ? readJson(path.resolve(args.pins)) : null, routes = pinned?.modelRoutes;
-    const issue = args.pins && path.basename(path.dirname(args.pins)).replace(/-a[1-9]\d*$/u, '');
-    const result = await runRemarkCheck({ worktree, base: args.base, head: args.head, remarks,
-      delivery: issue && pinned?.root ? deliveryTiming(pinned.root, issue) : undefined,
-      config: attemptModelConfig(worktree, routes?.base ?? args.base, { choices: !routes || routes.choices === true }).config,
-      ...(routes?.roles?.['code-review'] && routes.roles['code-review-checker'] ? { roles: routes.roles } : {}),
-      ...(pinned?.packRoot ? { packRoot: pinned.packRoot } : {}) });
-    const payload = { ...result, checker: routes?.roles?.['code-review-checker']?.fingerprint ?? null, recordedAt: new Date().toISOString() };
-    atomicJson(file, payload);
-    if (pinned?.root) {
-      const reportsDir = path.resolve(pinned.root, 'reports');
-      if (path.dirname(file) !== reportsDir) {
-        try {
-          fs.mkdirSync(reportsDir, { recursive: true });
-          atomicJson(path.join(reportsDir, `remark-check-${path.basename(file)}`), payload);
-        } catch { /* stay within worker sandbox when reports dir is not writable */ }
-      }
+    let result;
+    if (args.pins) {
+      result = await submitRemarks({
+        pinsFile: path.resolve(args.pins), worktree, base: args.base, head: args.head,
+        input: path.resolve(args.remarks), state: file, remarks,
+      });
+    } else {
+      const grants = [worktree, ...workerGrants(args.root, { productsRoot: args['products-root'], deliveryRoot: args['delivery-root'] })];
+      const input = protectedInput(path.resolve(args.remarks), 'manual remark input', grants);
+      protectedLocation(file, 'manual remark verdict', grants);
+      requireThat(digest(decisions(readRegularJson(input, 'manual remark input'))) === digest(remarks), 'manual input changed');
+      result = await runRemarkCheck({ worktree, base: args.base, head: args.head, remarks, workerWritableRoots: grants,
+        config: attemptModelConfig(worktree, args.base, { choices: true }).config });
+      atomicJson(file, { ...result, input, proposal: digest(remarks), recordedAt: new Date().toISOString() });
     }
     const needs = result.verdicts.filter(verdict => verdict.verdict !== 'confirmed');
     console.log(JSON.stringify({ file, needsFix: needs }));
@@ -542,34 +700,34 @@ async function main(argv) {
     requireThat(request.collect === false && request.head === args.head, 'preflight request must be collect:false for this head');
     const gate = spawnSync(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.url)), 'gate.mjs'), 'preflight', '--request', path.resolve(args.preflight)], { encoding: 'utf8' });
     requireThat(gate.status === 0, `stays draft: no clean review receipt on this head: ${String(gate.stdout || gate.stderr).trim().slice(0, 2000)}`);
-    let found = await snapshotFor(request), { snapshot } = found;
-    requireThat(snapshot.head === args.head, `PR head moved: ${snapshot.head}`);
+    let context = await remarkContext(request, args.repo, Number(args.pr));
     const file = u6File(path.resolve(args['state-file']), args.head);
-    const check = fs.existsSync(file) ? readJson(file) : null;
-    // MONO-548: a remark verdict counts only from the checker this attempt pinned (check --pins with this attempt's pins).
-    const pinnedChecker = request.modelRoutes?.roles?.['code-review-checker']?.fingerprint;
-    if (check && pinnedChecker) requireThat(check.checker === pinnedChecker,
-      'stays draft: the remark check ran another checker than this attempt pinned; rerun ship-pr.mjs check with --pins <this attempt pins>');
-    const policy = policyForRemarks(request, snapshot.head);
+    let check = verdictFor(context, file);
     const attemptPins = request.pins ? effectivePins({ pins: request.pins }) : null;
     const ciPin = attemptPins?.ciVerification ?? null;
-    requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy);
-    const initialBlockers = readyBlockers({ head: args.head, remarks: collectRemarks({ ...found, policy }), sent: request.prRemarks ?? [], check });
+    requireGreptileDecision(request, args.repo, Number(args.pr), context.snapshot, context.policy);
+    const initialBlockers = readyBlockers({ head: args.head, remarks: context.remarks.filter(item => !context.carried.has(item)), sent: request.prRemarks ?? [], check });
     requireThat(!initialBlockers.length, `stays draft: ${initialBlockers.join('; ')}`);
     if (ciPin) {
-      found = await waitForReadyChecks({
+      await waitForReadyChecks({
         readSnapshot: () => snapshotFor(request),
-        initial: found,
+        initial: { snapshot: context.snapshot },
         head: args.head,
-        policy,
+        policy: context.policy,
         ciCheck: ciPin.check,
       });
-      snapshot = found.snapshot;
-      const finalBlockers = readyBlockers({ head: args.head, remarks: collectRemarks({ ...found, policy }), sent: request.prRemarks ?? [], check });
+      context = await remarkContext(request, args.repo, Number(args.pr));
+      check = verdictFor(context, file);
+      const finalBlockers = readyBlockers({ head: args.head, remarks: context.remarks.filter(item => !context.carried.has(item)), sent: request.prRemarks ?? [], check });
       requireThat(!finalBlockers.length, `stays draft: ${finalBlockers.join('; ')}`);
     }
-    requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy,
-      () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }));
+    requireGreptileDecision(request, args.repo, Number(args.pr), context.snapshot, context.policy,
+      () => withRemarkLock(request.pins, () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }, () => {
+        const latest = readRemarksSync(args.repo, Number(args.pr), request);
+        requireThat(latest.snapshot.head === context.snapshot.head && latest.snapshot.baseRefOid === context.snapshot.baseRefOid &&
+          digest(collectRemarks({ ...latest, policy: context.policy })) === digest(context.remarks), 'PR remarks changed before ready');
+        requireThat(digest(verdictFor(context, file)) === digest(check), 'remark check changed before ready');
+      })));
     return console.log(JSON.stringify({ ready: true, head: args.head }));
   }
   if (command === 'undo') { gh('pr', 'ready', String(args.pr), '--repo', args.repo, '--undo'); return console.log(JSON.stringify({ draft: true })); }

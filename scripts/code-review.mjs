@@ -1690,13 +1690,10 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
   const files = remarkGit(['diff', '--name-only', '--no-renames', '-z', base, head, '--'], { checkIndex: false }).split('\0').filter(Boolean);
   const grants = [worktree, ...workerGrants(input.root), ...(input.workerWritableRoots ?? [])];
   decisionRoots(grants);
-  // Until U16 moves remark-check to the host collector, workers still invoke
-  // ship-pr.mjs check inside their sandbox where protected decision roots are read-only.
-  const workerScratch = prefix => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  const changed = pinnedDiff(worktree, base, head, files, grants, workerScratch), binary = new Set(changed.binary);
+  const changed = pinnedDiff(worktree, base, head, files, grants), binary = new Set(changed.binary);
   let exported;
   try {
-    exported = exportReviewTree(worktree, head, binary, grants, workerScratch);
+    exported = exportReviewTree(worktree, head, binary, grants);
     assertReadableWorktree(exported.root);
     const hasBinaryContext = exported.binaryObjects.length > 0 || binary.size > 0;
     const defaultBinary = hasBinaryContext ? { binaryObjects: binaryObjectsSummary(exported.binaryObjects, binary) } : {};
@@ -1711,7 +1708,7 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
       const fitted = fitBinaryObjects(exported.binaryObjects, binary, limit - promptSize(bare));
       return buildRemark(payload, fitted ? { binaryObjects: fitted } : {});
     };
-    const launch = (prompt, login) => inHostSlot('remark-check', secondMs, () => runRole({ role: 'remark-check', route, worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...timeout, ...(login ? { login } : {}), grants, makeScratch: workerScratch }));
+    const launch = (prompt, login) => inHostSlot('remark-check', secondMs, () => runRole({ role: 'remark-check', route, worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...timeout, ...(login ? { login } : {}), grants }));
     const run = async prompt => {
       requireValue(promptSize(prompt) <= limit, `remark-check input of ${promptSize(prompt)} bytes is over the ${route.engine} input limit of ${limit} bytes`);
       // Only a login failure is retried here: one login refresh, one relaunch.

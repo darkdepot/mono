@@ -2170,20 +2170,29 @@ test('Claude checker can open the pinned export while service data stays under i
   );
 });
 
-test('ship-pr check --pins succeeds when protected decision roots are read-only for the worker', t => {
+test('ship-pr check --pins succeeds when protected decision roots are read-only for the worker', async t => {
+  const { promisify } = await import('node:util');
+  const { execFile } = await import('node:child_process');
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  const { aliveFile, channel, collectRemarksOnce } = await import('./remark-check.mjs');
   const f = fixture(t);
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-remark-ro-')));
-  const home = path.join(scratch, 'home');
+  const home = path.join(scratch, 'worker-home');
+  const hostHome = path.join(scratch, 'host-home');
   const workflowDir = path.join(home, '.mono-agent-workflow');
   const decisionsDir = path.join(workflowDir, 'decisions');
   const treesDir = path.join(home, '.mono-review-trees');
   const catalog = path.join(scratch, 'catalog');
   const productRoot = path.join(catalog, 'product');
+  const evidenceRoot = path.join(scratch, 'evidence');
   const bin = path.join(scratch, 'bin');
   fs.mkdirSync(workflowDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(hostHome, { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(productRoot, 'reports'), { recursive: true });
+  fs.mkdirSync(evidenceRoot, { recursive: true });
   fs.mkdirSync(bin, { recursive: true });
   recordProductCatalog(catalog, { home, env: {} });
+  recordProductCatalog(catalog, { home: hostHome, env: {} });
   t.after(() => {
     for (const dir of [home, workflowDir]) {
       try { fs.chmodSync(dir, 0o700); } catch {}
@@ -2198,28 +2207,60 @@ if(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.e
 process.stdin.resume();process.stdin.on('end',()=>{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:${JSON.stringify(JSON.stringify(answer))}}}));console.log(JSON.stringify({type:'turn.completed'}));});`;
   fs.writeFileSync(path.join(bin, 'codex'), codex, { mode: 0o700 });
   const pinsFile = path.join(productRoot, 'dispatch/TEST-1-a1/pins.json');
-  atomicJson(pinsFile, {
-    root: productRoot, worktree: f.worktree, packRoot,
+  const pins = {
+    root: productRoot, worktree: f.worktree, packRoot, evidenceRoot,
     workerWritableRoots: [f.worktree, path.join(productRoot, 'reports')],
     modelRoutes: { base: f.request.base, choices: true, roles },
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  const lockId = '00000000-0000-4000-8000-000000000099';
+  const holder = { pid: process.pid, procStart: 'fixture', lockId, ready: true, remarkProtocol: 1, packRoot };
+  atomicJson(path.join(productRoot, 'consumed/TEST-1-a1/collector.json'), holder);
+  atomicJson(path.join(productRoot, 'reports/TEST-1-collector-a1.lock'), holder);
+  atomicJson(aliveFile(productRoot, 'TEST-1', 1), {
+    pid: process.pid, procStart: 'fixture', lockId, issue: 'TEST-1', attempt: 1, packRoot, requestId: null, counter: 1,
   });
+  const remark = { id: 'B1', source: 'bot', title: 'Bot note', body: 'Check null case', urgent: false, head: f.request.head };
   const remarksFile = path.join(productRoot, 'reports/remarks.json');
   const stateFile = path.join(productRoot, 'reports/ship-state.json');
-  atomicJson(remarksFile, [{ id: 'B1', source: 'bot', title: 'Bot note', body: 'Check null case', urgent: false, head: f.request.head, decision: 'rejected', evidence: 'guarded in input.mjs' }]);
+  atomicJson(remarksFile, [{ ...remark, decision: 'rejected', evidence: 'guarded in input.mjs' }]);
+  const context = {
+    request: { ...pins, pins: binding, head: f.request.head, collectionId: `preflight-collect:${f.request.head}:1` },
+    proof: { receipt: { digest: 'review-digest' } },
+    repo: 'owner/repo', number: 1, base: f.request.base,
+    live: [{ ...remark, digest: remarkDigest(remark) }],
+    snapshot: { baseRefOid: f.request.base },
+  };
   // Simulate a worker sandbox where HOME and protected decision roots are read-only.
   fs.chmodSync(workflowDir, 0o500);
   fs.chmodSync(home, 0o500);
-  const result = spawnSync(process.execPath, [
+  const child = promisify(execFile)(process.execPath, [
     path.join(packRoot, 'scripts/ship-pr.mjs'), 'check',
     '--worktree', f.worktree, '--base', f.request.base, '--head', f.request.head,
     '--remarks', remarksFile, '--state-file', stateFile, '--pins', pinsFile,
-  ], { env: { ...process.env, HOME: home, PATH: bin + path.delimiter + process.env.PATH }, encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr + result.stdout);
+  ], { env: { ...process.env, HOME: home, PATH: bin + path.delimiter + process.env.PATH }, timeout: 30_000 });
+  // Host collector runs with writable host HOME and protected decision scratch.
+  const prevHome = process.env.HOME, prevPath = process.env.PATH;
+  process.env.HOME = hostHome;
+  process.env.PATH = bin + path.delimiter + process.env.PATH;
+  try {
+    const box = channel(binding);
+    const deadline = Date.now() + 10_000;
+    while (!fs.existsSync(box.signal) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+    await collectRemarksOnce(binding, () => context);
+  } finally {
+    process.env.HOME = prevHome;
+    process.env.PATH = prevPath;
+  }
+  const result = await child;
   const parsed = JSON.parse(result.stdout);
   assert.deepEqual(parsed.needsFix, []);
-  assert.equal(JSON.parse(fs.readFileSync(parsed.file, 'utf8')).verdicts[0].verdict, 'confirmed');
-  assert.equal(fs.existsSync(decisionsDir), false);
-  assert.equal(fs.existsSync(treesDir), false);
+  const marker = JSON.parse(fs.readFileSync(parsed.file, 'utf8'));
+  assert.deepEqual(Object.keys(marker).sort(), ['input', 'token'], 'worker state holds only correlation token, never verdicts');
+  assert.equal(fs.existsSync(decisionsDir), false, 'worker never wrote to read-only decisions dir');
+  assert.equal(fs.existsSync(treesDir), false, 'worker never wrote to read-only review-trees dir');
+  assert.equal(fs.existsSync(path.join(hostHome, '.mono-agent-workflow/decisions')), true, 'host collector used protected decisions dir');
 });
 
 test('MONO-1027: separateIssues («В отдельную задачу») does not turn a round red while blockers still block', async t => {

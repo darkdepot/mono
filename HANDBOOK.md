@@ -1175,6 +1175,9 @@ Ship also requires recorded valid outcomes for pre-ship review, readiness, and d
 
 Ship clocks come from `orchestration.delivery`: `pollSec` 10, `quietSec` 120 and
 `evidenceLimitSec` 7200 by default, all positive seconds.
+Ship checks both inline and file-based timings against the base commit.
+Single polls recover quiet time from GitHub activity and protected evidence.
+After a force push, the PR timeline supplies earlier tips for the bot deadline.
 The evidence and acknowledgment limits warn while the wait continues. Those
 windows and the Ship quiet interval count awake time using the power log, with
 a wall-time fallback when the log is unavailable. The worker and helper
@@ -1670,13 +1673,76 @@ directory and honors the configured parallelism.
 
 The command and its descendants can write to the checkout, the run's private
 temporary directory (`TMPDIR`, `TMP`, `TEMP`), `/dev/null` and `/dev/tty`.
-The gate creates a short private subtree of `/private/tmp` on macOS or `/tmp`
-on Linux so the Claude probe fits the transport's path limit. Nested gate tests
-create their temporary directories inside that subtree.
-On macOS, `sandbox-exec` also allows the Xcode Git wrapper's cache files matching
+By default (`orchestration.delivery.hostVerificationDarwinUserTemp: false`, C11=A),
+the gate creates a short private subtree of `/private/tmp` on macOS or `/tmp`
+on Linux so Mono self-verification stays on the working Mac outside APFS volumes
+and the Claude probe fits the transport's path limit. Nested gate tests create
+their temporary directories inside that subtree. On macOS in this mode,
+`sandbox-exec` also allows the Xcode Git wrapper's cache files matching
 `^/private/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$` and limits hard-link
-sources to the writable directories. The system `/bin/ps`
-is trusted to run outside this sandbox. On Linux, `bwrap` uses a read-only root
+sources to the writable directories.
+
+Products that build Swift or Xcode artifacts on macOS opt into user temp isolation
+via `orchestration.delivery.hostVerificationDarwinUserTemp: true` on BASE (pinned
+at dispatch and carried on release checks). In that mode, the gate mounts a fresh
+sparse APFS image with `/usr/bin/hdiutil` under a random `.mvXXXXXX` mount in the
+root-owned sticky directory `/Users/Shared`, serialized per user by a descriptor
+lock on `~/.mono-agent-workflow/verification-disk-queue` (15-minute wait) after
+verifying free space (`MIN_VOLUME_FREE_BYTES`), and links `.TemporaryItems` to
+`t/.ti` inside the writable temp subtree. Dispatch, launch and resume reject worker
+write grants overlapping any `.mvXXXXXX` mount, its descendants or its ancestors,
+including `/System/Volumes/Data` spellings. Before launch, the gate reads
+`/usr/bin/getconf DARWIN_USER_TEMP_DIR`, requires a directory owned by the current
+user at `/private/var/folders/<id>/<id>/T` disjoint from every protected root,
+source repository, Git directory and evidence root, and allows writes there while
+confining hard links to the checkout and private `t` subtree on the APFS volume.
+Normal cleanup and interrupted-run recovery detach the matching image by resolved
+image path (with 30×2s retries on busy devices) before deleting it. The system
+`/bin/ps` is trusted to run outside Seatbelt.
+
+Treat the user temporary directory as untrusted even after verification exits.
+Review scratch, owner checks and the Codex second voice use
+`~/.mono-agent-workflow/decisions`; save fresh `--owner-comments` and
+`--source-comments` files there on each start or retry. The pinned source export
+uses `~/.mono-review-trees` so Claude can read it with its existing deny rules.
+Keep both directories and permanent evidence outside every worker grant, including
+implicit Codex `/private/tmp` grants on macOS and `agy-cli` grants (`~/.gemini`
+and `ANTIGRAVITY_CLI_HOME`). `pack-install.mjs` maintains
+`~/.mono-agent-workflow/product-catalogs.json` (and `pack-release.mjs verify` /
+`runHostVerification` bootstrap a missing catalog with the same validation on
+verification-only hosts); missing or damaged catalogs elsewhere fail
+closed, `--root`/`--delivery-root`/`--products-root` outside the registered list
+are rejected, and `workerGrants` reads active registries and all saved/retired
+`dispatch/*/pins.json` across every catalog using macOS `/System/Volumes/Data`
+device/inode path matching. The verification profile denies writes and hard links
+under legacy `mono-review-`, `mono-owner-` and `mono-second-voice-` prefixes in
+user temp and protects parent directories from rename so concurrent attempts from
+earlier versions stay isolated.
+
+For a PR remark resolved without a code change (U16), `ship-pr.mjs check --pins`
+submits the proposal to the attempt's running collector rather than running the
+checker inside the worker sandbox. The collector reads the PR and clean review
+receipt, runs the pinned checker on the host with protected scratch and publishes
+the current result in `evidenceRoot/remark-checks/<digest>.json`. Keep the
+proposal and state file through Ship; both `ready` and `gate.mjs ship` verify
+every bot disposition against the protected receipt and reject forged, stale or
+changed inputs. Each new proposal supersedes the previous verdict immediately,
+while pre-admission refusals preserve an earlier verdict. The collector runs a
+separate Node worker thread (`collector-alive-worker.mjs`, `unref()`'d and
+respawned on exit) that atomically updates `consumed/<KEY>-a<N>/collector-alive.json`
+every 10 seconds (first write completed before `ready: true` in the lock) with
+`pid`, `procStart`, `lockId`, `issue`, `attempt`, `packRoot`, `requestId`
+(cleared only after the final receipt is published) and a monotonic `counter`.
+`submitRemarks` waits using only `collector-alive.json` counter changes and
+accumulated poll pauses (`COLLECTOR_START_GRACE_MS` = 60,000 ms, never `ps` or
+wall clocks) and stops with `сборщик перестал подавать признак жизни` if the
+counter stalls past the threshold; `waitForRound` and `watch-workers.mjs` keep
+their existing checks unchanged.
+
+On a macOS host outside the worker, run the pinned check and ready fixture with
+`MONO_REQUIRE_WORKER_SANDBOX=1 node --test --test-name-pattern='bot P2.*\(standard\)' scripts/ship-fix.test.mjs`.
+
+On Linux, `bwrap` uses a read-only root
 and a read-only `/proc` in its PID namespace. The Linux path has yet to be verified
 in a live delivery. Both tools use resolved paths. The gate probes the tool and
 profile before releasing the command. An unavailable tool or rejected profile
@@ -1690,8 +1756,44 @@ as do signal controls and filesystem read restrictions. Host verification is off
 by default because the command still has access to other host state.
 
 Install a release with this sandbox in a product only after its full
-verification passes inside the sandbox. For SwiftPM use `swift --disable-sandbox`
-inside the gate sandbox and give `mktemp` a template under `TMPDIR`.
+verification passes inside the sandbox. On macOS, a nested SwiftPM sandbox
+can fail at `sandbox_apply` even during manifest loading. Inside the gate's
+sandbox, pass `--disable-sandbox` to each SwiftPM invocation, including
+`swift package --disable-sandbox dump-package`, `swift run --disable-sandbox`,
+`swift build --disable-sandbox` and `swift test --disable-sandbox`. The gate
+runs the configured command unchanged. Keep SwiftPM's defaults outside the gate.
+
+Give `mktemp` a template under `TMPDIR`. Swift tests that create hard links
+should read `ProcessInfo.processInfo.environment["TMPDIR"]` and put both files
+in a fresh directory there. On macOS, `NSTemporaryDirectory()` and
+`FileManager.default.temporaryDirectory` can return the shared user directory
+even when the test process receives the gate's private `TMPDIR`.
+
+#### Откат
+
+Попытки двух видов ведут по-разному. Попытка, созданная выпуском MONO-926, требует сборщика из своего пакета, с поддержкой U16 и обновляемым признаком жизни. У попытки 0.75.x остаётся прежняя проверка замечаний, этих полей от неё не требуют. Сборщики 0.75.0 и кандидата 0.75.1 одинаковы: запрос U16 не обслужат и том U14 не снимут.
+
+До отката проверки на машине этого выпуска останавливают, новых не начинают. Тома убирает только его код. Ворота снимают свой том при любом итоге. После гибели ворот это делает сборщик той же попытки по сохранённой записи. Том списанной попытки убирает следующая проверка на машине, поручение или запуск того же корня. Поэтому выпуск MONO-926 остаётся установленным, пока состояние не станет «чисто».
+
+При продолжении попытки прежняя версия поднимает остановленный сборщик своим кодом. Нужный порядок код не гарантирует, его держит оркестратор. Продолжить попытку командой из её сохранённого пакета в Workbench нельзя: проверка сессии требует установленный пакет.
+
+До отката оркестратор записывает папку пакета каждой незавершённой попытки и сверяет её фактическую версию и содержимое. После отката сверка повторяется. Установщик ждёт живых и неопределённых держателей, включая учитываемые сеансы Claude и Codex. Подтверждённо мёртвый исполнитель и его сборщик папку не удерживают. Папки нет: продолжать нельзя, нужна новая попытка. Папка попытки MONO-926 цела: сначала запускают сборщик из неё и сверяют в `collector.json` поддержку U16, папку пакета, pid и время старта. Признак жизни рядом с ним должен обновляться. Затем продолжают попытку и проверяют, что сборщик тот же.
+
+Если поднялся прежний сборщик, запрос замечания получает отказ. Оркестратор убеждается, что круг ревью и проверка на машине не идут, и сверяет процесс с `collector.json`. Потом останавливает именно его, ждёт выхода и запускает нужный. Чужие сборщики не трогает.
+
+Чисто, когда в `evidenceRoot` всех попыток нет незакрытых отметок проверки, образов и записей `.mount`, среди подключённых образов нет образов Mono, а в `/Users/Shared` нет папок `.mvXXXXXX` текущего пользователя. Пустую неподключённую папку без записи оркестратор снимает через `rmdir`, непустую или подключённую не трогает. Иначе откат не начинается. Одной команды для этого нет, установщик этого не проверяет: состояние сверяет оркестратор по всем продуктам, порядок записывается в HANDBOOK. После отката попытка выпуска MONO-926 снова может создать том, поэтому перед её закрытием сверка повторяется. Откат общий: остаток любого продукта его задерживает.
+
+Шаги к этому тексту:
+
+1. Папка пакета. До отката и после него для каждой незавершённой попытки:
+   * Фактическая версия: `verify-pack-state.mjs version --pack-root …` печатает `VERSION` из папки. Она равна версии, записанной до отката. Команда `identity` для этого не годится: она сравнивает только `surfaceRevision` (`requireCompatiblePack` в `runtime.mjs`).
+   * Содержимое: `verify-pack-state.mjs verify-tree --pack-root … --repo … --tag <тег>` вызывает `verifyTree` (`pack-tree.mjs`) и сверяет все файлы папки попытки с деревом её выпуска.
+   * Держатели: `before-update --folder DIR` показывает незавершённые попытки, включая мёртвых исполнителей. Установщик сам ждёт живых и неопределённых (`refreshHolders` и проверка держателей в `pack-install.mjs`).
+2. Сборщик, только для попыток MONO-926. До продолжения попытки: `node <пакет попытки>/scripts/orchestrator/collector.mjs start --root … --issue … --attempt …`. Затем `status` даёт `running-or-unverified`. В `consumed/<KEY>-a<N>/collector.json` стоят `remarkProtocol: 1`, папка пакета и те же `pid` и `procStart`. В `collector-alive.json` те же значения, счётчик меняется. После продолжения `collector.pid` тот же.
+   Для попыток 0.75.x этот шаг не применяется: поля `remarkProtocol` их сборщик не пишет (в 0.75.0 запись `collector.json` при готовности сборщика, `orchestrator/collector.mjs`), проверка замечаний прежняя (команда `check` в `ship-pr.mjs` там же).
+3. У попытки MONO-926 поднялся прежний сборщик: убедиться, что круг ревью и проверка на машине не идут, сверить pid, выполнить `collector.mjs stop`, дождаться `stopped`, повторить шаг 2.
+4. «Чисто». Собрать `evidenceRoot` из `pins.json` всех попыток всех продуктов, включая списанные. В каждом `verification` нет `*.running`, `*.mount`, `*.sparseimage`, `*.checkout`. `hdiutil info -plist` не показывает образов из этих папок и точек `/Users/Shared/.mvXXXXXX`. В `/Users/Shared` нет `.mv??????` текущего пользователя.
+5. Повторить шаг 4 прямо перед откатом и перед закрытием каждой попытки MONO-926 после отката. Остаток убирает код MONO-926: ворота (`runHostVerificationInSlot` в `gate.mjs`), сборщик той же попытки (`settleHostRun` в `orchestrator/collector.mjs`, `recoverHostRun` и `removeHostCheckout` в `review-rounds.mjs`), для списанной попытки следующая проверка, поручение или запуск (`settleRetiredHostRunsSync` в `review-rounds.mjs` и её вызовы в `prepareDispatch` из `orchestrator/dispatch.mjs` и `resumeWorker` из `orchestrator/launch.mjs`). `rm` и `detach` руками не делать.
 
 Receipts keep the raw usage of every review call: Claude input excludes both cache counters, whereas Codex input includes cached input and has no cache-write counter. A call without usage stays null and counts as unmeasured, never as zero. Old receipts remain valid without usage metadata; those inputs remain unavailable for reproduction.
 
