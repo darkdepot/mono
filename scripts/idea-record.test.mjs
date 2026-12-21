@@ -712,6 +712,31 @@ for (const [kind, code] of terminalCode) {
   }));
 }
 
+for (const [kind, code, directProse] of [
+  ...terminalCode.map(([kind, code]) => [kind, code, kind !== 'Indented']),
+  ['ListFenced', openingItem.replaceAll('\n', '\r\n'), false],
+]) {
+  for (const [name, draftTail, readTail] of [
+    ['BlankAndProseCrlfToLf', '\r\n\r\nТекст дальше', '\n\nТекст дальше'],
+    ['BlankAndProseLfToCrlf', '\n\nТекст дальше', '\r\n\r\nТекст дальше'],
+    ...(directProse ? [['DirectProseCrlfToLf', '\r\nТекст дальше', '\nТекст дальше']] : []),
+  ]) test('MONO-982: CRLF after ' + kind + ' ' + name, () => sandbox(root => {
+    const result = cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
+      '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl,
+      ...briefInputs(root, code + draftTail, code + readTail + '\n\n' + briefMarker)]);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  }));
+}
+
+test('MONO-982: CRLF separator between adjacent fenced blocks followed by prose', () => sandbox(root => {
+  const first = '~~~js\r\na = 1\r\n~~~', second = '~~~js\r\nb = 2\r\n~~~';
+  const result = cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
+    '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl,
+    ...briefInputs(root, first + '\r\n' + second + '\r\n\r\nТекст дальше',
+      first + '\n' + second + '\n\nТекст дальше\n\n' + briefMarker)]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+}));
+
 test('MONO-931: whitespace after the binding is outside code on either side', () => sandbox(root => {
   const bound = lastCodeLine + '\n\n' + briefMarker;
   const result = cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
@@ -802,6 +827,13 @@ for (const [name, code, change] of [
   ['archive line endings', 'brief-mismatch', { content: storedBrief.replace('текст.\n', 'текст.\r\n') }],
   ...terminalCode.map(([kind, draft]) => ['internal CR removed from ' + kind, 'brief-mismatch',
     { draft, content: draft.replace('\r\n', '\n') + crlfBinding }]),
+  ...terminalCode.map(([kind, draft]) => ['MONO-982 internal CR removed before prose in ' + kind, 'brief-mismatch',
+    { draft: draft + '\r\n\r\nТекст дальше', content: draft.replace('\r\n', '\n') + '\n\nТекст дальше\n\n' + briefMarker }]),
+  ...terminalCode.map(([kind, draft]) => ['MONO-982 bare trailing CR at EOF in ' + kind, 'brief-mismatch',
+    { draft: draft + '\r', content: draft + crlfBinding }]),
+  ['MONO-982 literal CR before CRLF in indented code followed by prose', 'brief-mismatch', {
+    draft: '    const a = 1\r\n    total = a + b\r\r\n\r\nТекст дальше',
+    content: '    const a = 1\r\n    total = a + b\n\nТекст дальше\n\n' + briefMarker }],
   ['indented nonbreaking space before CRLF binding', 'brief-mismatch', {
     draft: lastCodeLine, content: lastCodeLine.replace('    \u00a0', '\u00a0') + crlfBinding }],
   ['truncated document', 'brief-truncated', { content: '… (truncated, use `get_document` for full description)' }],
