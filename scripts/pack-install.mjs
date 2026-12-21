@@ -1101,9 +1101,14 @@ async function installMultiPlace(input, overrides = {}) {
       const pubSupported = Boolean(wb && expected.tree.has('scripts/workbench-publication.mjs'));
       let knownSessionIds = [];
       let selectedAt = null;
-      const cleanupNewU3Settings = () => {
+      const cleanupNewU3Settings = (onlyPlace = null) => {
         if (!Array.isArray(progress.workbench?.u3Settings)) return;
+        const remaining = [];
         for (const item of progress.workbench.u3Settings) {
+          if (onlyPlace && item.place !== onlyPlace) {
+            remaining.push(item);
+            continue;
+          }
           if (item.hadEntry) continue;
           try {
             removeSettingsHook(path.join(item.place, 'settings.json'), 'work', {
@@ -1113,7 +1118,8 @@ async function installMultiPlace(input, overrides = {}) {
             });
           } catch { /* rollback continues to other places */ }
         }
-        delete progress.workbench.u3Settings;
+        if (remaining.length) progress.workbench.u3Settings = remaining;
+        else delete progress.workbench.u3Settings;
         persist();
       };
       if (pubSupported && !resumingRollback) {
@@ -1243,6 +1249,7 @@ async function installMultiPlace(input, overrides = {}) {
                   persist();
                 }
               }
+              if (place.kind === 'claude') cleanupNewU3Settings(place.place);
               continue;
             }
             if (!desired) throw new Error(`no previous release to restore at ${place.place}`);
@@ -1283,6 +1290,7 @@ async function installMultiPlace(input, overrides = {}) {
               progress.workbench.restoredPins[place.place] = true;
               persist();
             }
+            if (rollback && place.kind === 'claude') cleanupNewU3Settings(place.place);
           } catch (error) { if (!rollback || error.waiting) throw error; errors.push(`${place.place}: ${error.message}`); }
         }
         result.places = plan.map(({ place, desired, inspected }) => desired ? observe(place, desired) : inspected);
