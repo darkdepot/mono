@@ -781,6 +781,8 @@ export function publishWorkbench(location, journal, persist, places, expected, p
       previousPublication,
       knownOrchestrators: pubOptions.knownOrchestrators ?? [],
       selectedAt: pubOptions.selectedAt ?? null,
+      codexIncompatibleWithPrior: Boolean(pubOptions.codexIncompatibleWithPrior),
+      codexDeferred: Boolean(pubOptions.codexDeferred),
     });
     journal.publicationNumber = pub.number;
     persist();
@@ -976,9 +978,12 @@ export function verifyRestoredWorkbench(location, journal, places, target, progr
   const ready = journal.active;
   if (!ready) return;
   const expected = target('v' + ready.version);
-  const codex = places.find(p => p.kind === 'codex' && p.place === journal.codex);
-  requireState(codex?.verified && codex.actual === ready.version && codex.folders.length === 1,
-    `${journal.codex}: не восстановлена единственная копия Codex, ожидалась ${ready.version}, найдена ${codex?.actual || 'неизвестная версия'}`);
+  // T7 (П4 = «да»): when Codex is outside the Workbench update/rollback set, do not require Codex on ready.version.
+  if (!journal.codexOutsideWorkbench) {
+    const codex = places.find(p => p.kind === 'codex' && p.place === journal.codex);
+    requireState(codex?.verified && codex.actual === ready.version && codex.folders.length === 1,
+      `${journal.codex}: не восстановлена единственная копия Codex, ожидалась ${ready.version}, найдена ${codex?.actual || 'неизвестная версия'}`);
+  }
   checkWorkbenchProfiles(ready, location.home, expected.sha, places);
   const release = checkCaches(ready, expected, true, location.home);
   const rebuilt = build(location, places, ready.version, expected, ready);
@@ -1030,13 +1035,18 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
     'не совпадают комплект и запись установки');
   const currentPack = path.resolve(import.meta.dirname, '..');
   let delegatedTarget = null;
+  const codexOutside = Boolean(progress.workbench?.codexOutsideWorkbench);
+  const codexDeferred = Boolean(codexOutside && progress.workbench?.codexDeferred);
   if (release) {
     const { installed } = release;
-    const sites = rows => canonical(rows.map(({ kind, place }) => canonical([kind, place])).sort());
+    const sites = rows => canonical(rows
+      .filter(row => !(codexOutside && row.kind === 'codex'))
+      .map(({ kind, place }) => canonical([kind, place])).sort());
     requireState(sites(progress.places) === sites(progress.workbench.places), 'изменился состав мест установки');
     checkAntigravityPointer(installed.workbench, home);
+    const comparePlaces = rows => codexOutside ? rows.filter(row => row.kind !== 'codex') : rows;
     requireState(expectedSha === release.sha && version === release.version && progress.outcome === 'installed' &&
-      canonical(progress.places) === canonical(installed.places) && installed.workbench &&
+      canonical(comparePlaces(progress.places)) === canonical(comparePlaces(installed.places)) && installed.workbench &&
       canonical(withoutAntigravity(ready)) === canonical(withoutAntigravity(installed.workbench)),
       'не совпадают выпуск, отчёт и установленный комплект');
   } else if (!Object.values(ready.packRoots).includes(currentPack)) {
@@ -1058,25 +1068,27 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
     requireState(place?.verified && place.folders.length === 1 && fs.realpathSync(place.folders[0]) === ready.packRoots[profile],
       'не подтверждён профиль ' + profile);
   }
-  const codex = progress.places.find(p => p.kind === 'codex' && p.place === progress.workbench.codex);
-  requireState(codex?.verified && codex.actual === version && codex.folders.length === 1,
-    `нет подтверждения Codex в ${progress.workbench.codex}, ожидалась версия ${version}, найдена ${codex?.actual ?? 'неизвестна'}`);
-  if (release) {
-    const active = path.resolve(process.env.CODEX_HOME || path.join(home, '.codex'));
-    requireState(codex.place === active,
-      `другая активная установка Codex в ${active}, ожидалась версия ${version} в ${codex.place}, найденная версия неизвестна`);
-    // A remembered home can still contain the old cache after it switches source.
-    for (const place of progress.places.filter(p => p.kind === 'codex')) {
-      let found = 'неизвестна';
-      try {
-        const entries = codexEntries(place, process.env, { marketplace: 'mono-marketplace' }).filter(row => row.pluginId === 'mono@mono-marketplace');
-        found = entries.map(row => row.version).join(', ') || found;
-        if (entries.some(row => row.enabled === false || row.version !== version) ||
-            canonical(entries.map(row => row.source?.path).sort()) !== canonical([...place.folders].sort()) ||
-            codexRef(place) !== 'v' + version)
-          throw new Error('не совпадают версия, папка или источник');
-      } catch (error) {
-        requireState(false, `не подтверждена регистрация Codex в ${place.place}, ожидалась версия ${version}, найдена ${found}. ${error.message}`);
+  if (!codexOutside || !codexDeferred) {
+    const codex = progress.places.find(p => p.kind === 'codex' && p.place === progress.workbench.codex);
+    requireState(codex?.verified && codex.actual === version && codex.folders.length === 1,
+      `нет подтверждения Codex в ${progress.workbench.codex}, ожидалась версия ${version}, найдена ${codex?.actual ?? 'неизвестна'}`);
+    if (release) {
+      const active = path.resolve(process.env.CODEX_HOME || path.join(home, '.codex'));
+      requireState(codex.place === active,
+        `другая активная установка Codex в ${active}, ожидалась версия ${version} в ${codex.place}, найденная версия неизвестна`);
+      // A remembered home can still contain the old cache after it switches source.
+      for (const place of progress.places.filter(p => p.kind === 'codex')) {
+        let found = 'неизвестна';
+        try {
+          const entries = codexEntries(place, process.env, { marketplace: 'mono-marketplace' }).filter(row => row.pluginId === 'mono@mono-marketplace');
+          found = entries.map(row => row.version).join(', ') || found;
+          if (entries.some(row => row.enabled === false || row.version !== version) ||
+              canonical(entries.map(row => row.source?.path).sort()) !== canonical([...place.folders].sort()) ||
+              codexRef(place) !== 'v' + version)
+            throw new Error('не совпадают версия, папка или источник');
+        } catch (error) {
+          requireState(false, `не подтверждена регистрация Codex в ${place.place}, ожидалась версия ${version}, найдена ${found}. ${error.message}`);
+        }
       }
     }
   }
@@ -1085,6 +1097,7 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
   const released = progress.workbench.release;
   const expected = { tree: new Map(released.tree), algorithm: released.algorithm };
   for (const place of progress.places) {
+    if (codexOutside && codexDeferred && place.kind === 'codex') continue;
     if (!release && !dirs.includes(place.place)) continue;
     requireState(place.verified && place.actual === version && place.folders.length > 0, 'изменился состав установки');
     for (const folder of place.folders) {

@@ -400,7 +400,22 @@ found holders are never killed (forward waits with `ждёт держателя`
 records `rollback-incomplete`). After the decision, bans release in order
 (Mono `halt` first without clobbering owner edits, then per-product
 `launch.lock` -> `dispatch.lock`) with a generation check before every step,
-followed by `readyAt` and `progress.outcome`. Check
+followed by `readyAt` and `progress.outcome`. Forward and rollback share this
+order: place reconciliation (recording `returned` / `still-new` / `mixed`
+states on rollback), login check before fresh-session calls (finishing mixed
+places first without login and stopping with `«нужен вход»` before any fresh
+call), mandatory fresh-session checks including retained profiles on rollback,
+final under-lock verification, atomic decision, ordered ban release, `readyAt`,
+and `progress.outcome`. Crash resume after the decision completes finalization
+with zero replacement commands; incomplete rollbacks never clear pause or
+product locks in `finally` or on repeat runs. Under П4 (`--codex-outside-workbench`),
+Codex stays outside Workbench updates and rollbacks, watchers launch from the
+verified Claude Mono tree (`watcherPackRoot`), Codex upgrades only after
+`collected === true` with zero live Codex processes (otherwise `«Codex отложен»`),
+and П5 (`--codex-incompatible-with-prior`) blocks incompatible deferred Codex
+worker launches. `scripts/deploy.mjs` reads the operation record by `operationId`
+(`waiting`, `collecting`, closed `collected` -> «выкатили и проверили», closed
+`rolled-back` -> «откатили», closed `not-installed`/missing -> `stopped`). Check
 outcome after adoption with `--operation-status <id>`.
 
 From each new Workbench chat run the [session checks](workbench.md) with the

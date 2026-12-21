@@ -1038,6 +1038,8 @@ export function preparePublication({
   previousPublication = undefined,
   selectedAt = null,
   knownOrchestrators = [],
+  codexIncompatibleWithPrior = false,
+  codexDeferred = false,
 }) {
   const realRoot = fs.realpathSync(root);
   if (!['work', 'probe'].includes(mode)) throw new Error('неверный режим публикации: ' + mode);
@@ -1083,6 +1085,8 @@ export function preparePublication({
     testIds: collected.testIds,
     testPairs: collected.testPairs,
     conflictingTestIds: collected.conflictingTestIds,
+    ...(codexIncompatibleWithPrior ? { codexIncompatibleWithPrior: true } : {}),
+    ...(codexDeferred ? { codexDeferred: true } : {}),
     previous: prior ? {
       number: prior.number,
       version: prior.version,
@@ -1098,6 +1102,22 @@ export function preparePublication({
     throw new Error('не удалось подтвердить запись публикации');
   }
   return pub;
+}
+
+export function setPublicationCodexDeferred(root, deferred, { home = os.homedir(), mode = 'work' } = {}) {
+  const realRoot = fs.realpathSync(root);
+  const pub = readPublication(realRoot, { home, mode, allowLegacyPub0: false });
+  if (!pub) return null;
+  const updated = { ...pub };
+  if (deferred) updated.codexDeferred = true;
+  else delete updated.codexDeferred;
+  const file = publicationPath(realRoot);
+  atomicJson(file, updated);
+  const check = readPublication(realRoot, { home, mode, allowLegacyPub0: false });
+  if (!check || canonical(check) !== canonical(updated)) {
+    throw new Error('не удалось подтвердить обновление статуса Codex в публикации');
+  }
+  return updated;
 }
 
 export function markPublicationReady({ root, home = os.homedir(), mode = 'work', readyAt = new Date().toISOString() }) {

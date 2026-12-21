@@ -19,6 +19,7 @@ import { codexFoundTools, sharedToolUrls } from "../transports/codex-cli.mjs";
 import { deliveryTiming } from "./command-state.mjs";
 import { roundLimit, workerTiming } from "../timing.mjs";
 import { evaluateProcessReturn } from "../workbench-operation.mjs";
+import { readPublication } from "../workbench-publication.mjs";
 
 function releasePin(request) {
   if (!request.pins) return false;
@@ -27,6 +28,24 @@ function releasePin(request) {
   const release = JSON.parse(bytes).release;
   if (release !== undefined && typeof release !== "boolean") throw new Error("release pin must be boolean");
   return release ?? false;
+}
+
+// T7 (П5): When a Workbench publication marks shared files incompatible with the prior Codex version
+// and Codex upgrade was deferred (П4 = «да»), refuse Codex worker launch until Codex is upgraded via Deploy.
+export function checkCodexCompatibility({ root, monoRoot = null, home = os.homedir(), transport = null, packVersion = null } = {}) {
+  if (transport !== "codex-cli") return { allowed: true };
+  const resolvedMonoRoot = monoRoot ?? (root ? path.join(path.dirname(path.resolve(root)), "mono-agent-workflow") : null);
+  if (!resolvedMonoRoot) return { allowed: true };
+  let pub = null;
+  try { pub = readPublication(resolvedMonoRoot, { home, mode: "work", allowLegacyPub0: true }); }
+  catch { return { allowed: true }; }
+  if (!pub || pub.legacyPub0 || pub.codexIncompatibleWithPrior !== true) return { allowed: true };
+  const mismatchByVersion = Boolean(packVersion && pub.version && packVersion !== pub.version);
+  if (pub.codexDeferred === true || mismatchByVersion) {
+    const reason = `Codex отложен: общие файлы публикации ${pub.version} несовместимы с прежней версией Codex${packVersion ? ` (${packVersion})` : ""}; обновите Codex через Deploy`;
+    throw Object.assign(new Error(reason), { code: "ECODEXINCOMPAT" });
+  }
+  return { allowed: true };
 }
 
 export function guard(root, resume = false, options = {}) {
@@ -569,6 +588,7 @@ export async function spawnWorker(request, preparation = {}) {
   }
   const launched = await withLock(path.join(request.root, "launch.lock"), async () => {
     guard(request.root);
+    checkCodexCompatibility({ root: request.root, transport: transport.transport, packVersion: request.packVersion });
     requireWatcher(request.root);
     const { file, registry, attemptsFile, attempts, used, cap, uncounted, warnings } = checkSpawnAvailability(request);
       for (const warning of warnings) console.error(warning);
@@ -751,6 +771,7 @@ export async function resumeWorker(request) {
     if (!entry || !identity(entry) || entry.stage !== "mono-deliver") throw new Error("no resumable delivery thread");
     checkEntry?.(entry);
     const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
+    checkCodexCompatibility({ root: request.root, transport: transport.transport, packVersion: entry.packVersion });
     if (!entry.thread_id && transport.transport !== "codex-cli" && transport.transport !== "agy-cli") throw new Error("no resumable delivery thread");
     // MONO-542: an attempt whose retire plan is unfinished is finished by retire.mjs, never resumed.
     const retiring = retireState(request.root, entry.issue, entry.attempt);

@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync, shipBotChecks } from './runtime.mjs';
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
+import { readOperationById } from './workbench-operation.mjs';
 import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck, lateFixReceipt } from './gate.mjs';
@@ -1289,7 +1290,11 @@ export async function runDeploy(command, request, clock = {}) {
       need(run.qaRevision !== null || !gated(), 'merge not recorded in qa/state.json; repeat merge');
       refreshUngated();
       if (run.stop) return stopped(run.stop.reason, run.targets.find(t => t.key === run.stop.target), run.stop.browser);
-      if (!run.targets.some(t => t.rolledBack || (t.recipe.kind === 'pack' && request.packResult?.outcome === 'rolled-back'))) {
+      const packOpForAdmit = request.packResult?.operationId
+        ? readOperationById(request.root, request.packResult.operationId)
+        : null;
+      const packOpClosedRollback = Boolean(packOpForAdmit && packOpForAdmit.open === false && packOpForAdmit.outcome === 'rolled-back');
+      if (!run.targets.some(t => t.rolledBack || (t.recipe.kind === 'pack' && (request.packResult?.outcome === 'rolled-back' || packOpClosedRollback)))) {
         try { underSettings(() => admitRelease(run.qaAdmission?.state)); }
         catch (error) { if (error.qa) return qaBlocked(error); throw error; }
       }
@@ -1327,23 +1332,60 @@ export async function runDeploy(command, request, clock = {}) {
         else if (t.failed) outcome = order[1];
         else if (t.recipe.kind === 'pack') {
           const installed = request.packResult;
-          need(!installed || ['waiting', 'stopped', 'installed', 'rolled-back'].includes(installed.outcome), 'invalid pack install result');
+          need(!installed || ['waiting', 'stopped', 'installed', 'rolled-back', 'rollback-incomplete', 'pause-restore-failed'].includes(installed.outcome), 'invalid pack install result');
           if (installed && !run.release) { run.release = true; persist(); }
-          if (installed && ['waiting', 'stopped'].includes(installed.outcome)) return { state: installed.outcome, outcome: null, open: true, detail: installed };
-          if (!installed && isPackRelease()) return { state: 'stopped', outcome: null, open: true, reason: 'pack release requires packResult after verified installation or rollback; run stays open' };
-          outcome = !installed ? order[3] : installed.outcome === 'installed' ? order[4] : order[0];
-          if (installed?.outcome === 'installed') {
-            const version = installed.places?.[0]?.expected;
-            need(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version ?? '') && installed.places.every(place => place.verified && place.expected === version && place.actual === version), 'release places must verify one installed version');
-            const sha = gh(`repos/${run.repo}/commits/v${version}`).sha;
-            need(follows(deploySha, sha), 'installed release does not contain this merge');
-            try {
-              underSettings(() => verifyWorkbenchRelease({ home: os.homedir(), root: request.root, config: request.config, required: run.workbenchRequired }, installed, version, sha));
-            } catch (error) {
-              return { state: 'stopped', outcome: null, open: true, reason: error.message };
+          // T7 («Deploy» table): when packResult carries operationId, operation.json (or its archived record)
+          // is the sole source of truth for waiting / collecting / collected / rolled-back / stopped.
+          if (installed?.operationId) {
+            const opRec = readOperationById(request.root, installed.operationId);
+            if (!opRec) {
+              return { state: 'stopped', outcome: null, open: true, operationId: installed.operationId, reason: `запись операции ${installed.operationId} не найдена`, detail: installed };
             }
-            t.proof = { id: sha, places: installed.places }; persist();
-          } else if (installed) { t.proof = { id: installed.places?.map(place => place.actual).join(','), places: installed.places }; persist(); }
+            if (opRec.open === true) {
+              if (!opRec.readyAt) {
+                return { state: 'waiting', outcome: null, open: true, operationId: opRec.id, reason: opRec.reason ?? installed.reason ?? 'операция установки ещё не готова', detail: installed };
+              }
+              return { state: 'collecting', outcome: null, open: true, operationId: opRec.id, reason: opRec.reason ?? 'идёт сбор принятий публикации', detail: installed };
+            }
+            if (opRec.outcome === 'rolled-back') {
+              outcome = order[0];
+              t.proof = { id: installed.places?.map(place => place.actual).join(','), places: installed.places, operationId: opRec.id }; persist();
+            } else if (opRec.outcome === 'installed' && opRec.collected === true) {
+              outcome = order[4];
+              const placesForCheck = opRec.codexOutsideWorkbench && opRec.codexDeferred
+                ? (installed.places ?? []).filter(place => place.kind !== 'codex')
+                : (installed.places ?? []);
+              const version = placesForCheck[0]?.expected;
+              need(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version ?? '') && placesForCheck.length > 0 && placesForCheck.every(place => place.verified && place.expected === version && place.actual === version), 'release places must verify one installed version');
+              const sha = gh(`repos/${run.repo}/commits/v${version}`).sha;
+              need(follows(deploySha, sha), 'installed release does not contain this merge');
+              try {
+                underSettings(() => verifyWorkbenchRelease({ home: os.homedir(), root: request.root, config: request.config, required: run.workbenchRequired }, installed, version, sha));
+              } catch (error) {
+                return { state: 'stopped', outcome: null, open: true, operationId: opRec.id, reason: error.message };
+              }
+              t.proof = { id: sha, places: installed.places, operationId: opRec.id }; persist();
+            } else {
+              return { state: 'stopped', outcome: null, open: true, operationId: opRec.id, reason: opRec.reason ?? installed.reason ?? `операция ${opRec.id} закрыта без установки (${opRec.outcome ?? 'unknown'})`, detail: installed };
+            }
+          } else {
+            if (installed && ['waiting', 'rollback-incomplete', 'pause-restore-failed'].includes(installed.outcome)) return { state: 'waiting', outcome: null, open: true, detail: installed };
+            if (installed && installed.outcome === 'stopped') return { state: 'stopped', outcome: null, open: true, detail: installed };
+            if (!installed && isPackRelease()) return { state: 'stopped', outcome: null, open: true, reason: 'pack release requires packResult after verified installation or rollback; run stays open' };
+            outcome = !installed ? order[3] : installed.outcome === 'installed' ? order[4] : order[0];
+            if (installed?.outcome === 'installed') {
+              const version = installed.places?.[0]?.expected;
+              need(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version ?? '') && installed.places.every(place => place.verified && place.expected === version && place.actual === version), 'release places must verify one installed version');
+              const sha = gh(`repos/${run.repo}/commits/v${version}`).sha;
+              need(follows(deploySha, sha), 'installed release does not contain this merge');
+              try {
+                underSettings(() => verifyWorkbenchRelease({ home: os.homedir(), root: request.root, config: request.config, required: run.workbenchRequired }, installed, version, sha));
+              } catch (error) {
+                return { state: 'stopped', outcome: null, open: true, reason: error.message };
+              }
+              t.proof = { id: sha, places: installed.places }; persist();
+            } else if (installed) { t.proof = { id: installed.places?.map(place => place.actual).join(','), places: installed.places }; persist(); }
+          }
         } else if (t.recipe.kind === 'none') { // Verified only when the observed version is the merge or its tagged release.
           const s = latest(t, deploySha, 'none', 'scenario'), green = s?.result === 'green';
           let tagged = false; // Only refs/tags/v<release>, peeled to its commit; a same-named branch never counts.
