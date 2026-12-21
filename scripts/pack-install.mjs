@@ -274,26 +274,92 @@ function restorePins(records) {
     else atomicJson(prior.file, document);
   }
 }
-function restoreUpdateOptions(place, records, allowedTags) {
-  const current = profilePins(place);
+function installerMarketplaceEntry(entry, allowedTags) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  const keys = Object.keys(entry);
+  if (keys.length !== 2 || !keys.includes('source') || !keys.includes('autoUpdate') || entry.autoUpdate !== false) return false;
+  const source = entry.source;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return false;
+  const sourceKeys = Object.keys(source);
+  return sourceKeys.length === 3 && sourceKeys.every(key => ['source', 'repo', 'ref'].includes(key)) &&
+    source.source === 'github' && source.repo === 'darkdepot/mono' && allowedTags.includes(source.ref);
+}
+function checkUpdateOptions(records, current, allowedTags) {
+  const conflict = (file, detail) => new Error(
+    `Workbench: ${detail} для записи ${marketplace} в ${file}; проверьте файл вручную, сверьте его с исходными настройками и повторите команду с тем же тегом`);
   for (const [index, row] of current.entries()) {
-    const saved = records[index].entry;
+    const prior = records[index];
+    if (!prior.hadEntry) {
+      if (row.hadEntry && !installerMarketplaceEntry(row.entry, allowedTags))
+        throw conflict(row.file, 'обнаружены ручные изменения созданной записи каталога');
+      continue;
+    }
+    const saved = prior.entry;
+    if (!saved?.source) {
+      if (!row.hadEntry || canonical(row.entry) !== canonical(saved))
+        throw conflict(row.file, 'изменена исходная запись каталога');
+      continue;
+    }
+    if (!row.hadEntry || !row.entry?.source || typeof row.entry.source !== 'object' || Array.isArray(row.entry.source))
+      throw conflict(row.file, 'удалена или повреждена запись каталога');
+    const source = row.entry.source;
+    if (source.source !== saved.source.source || source.repo !== saved.source.repo)
+      throw conflict(row.file, 'изменён источник каталога');
+    if (source.ref !== saved.source.ref && !allowedTags.includes(source.ref))
+      throw conflict(row.file, 'изменён тег каталога');
+  }
+}
+function ownerAutoEdit(saved, live) {
+  if (!saved?.source || !live?.hadEntry || !live.entry || typeof live.entry !== 'object') return null;
+  const savedHas = Object.hasOwn(saved, 'autoUpdate');
+  const liveHas = Object.hasOwn(live.entry, 'autoUpdate');
+  if (liveHas ? live.entry.autoUpdate !== false && (!savedHas || live.entry.autoUpdate !== saved.autoUpdate) : savedHas) {
+    return { has: liveHas, value: liveHas ? live.entry.autoUpdate : undefined };
+  }
+  return null;
+}
+function restoreUpdateOptions(place, records, allowedTags, preRollback = null) {
+  const before = profilePins(place);
+  checkUpdateOptions(records, before, allowedTags);
+  const current = structuredClone(before);
+  for (const [index, row] of current.entries()) {
+    const prior = records[index];
+    if (!prior.hadEntry) {
+      if (!row.hadEntry) continue;
+      const doc = optional(row.file, {});
+      const otherMarkets = row.settings
+        ? Object.keys(doc.extraKnownMarketplaces ?? {}).filter(key => key !== marketplace)
+        : Object.keys(doc).filter(key => key !== marketplace);
+      const keepContainer = row.settings && (prior.hadContainer || otherMarkets.length > 0);
+      const otherTopKeys = Object.keys(doc).filter(key => key !== (row.settings ? 'extraKnownMarketplaces' : marketplace));
+      row.hadEntry = false;
+      row.entry = null;
+      row.hadContainer = keepContainer;
+      row.exists = prior.exists || keepContainer || otherTopKeys.length > 0;
+      continue;
+    }
+    const saved = prior.entry;
     if (!saved?.source || !row.entry?.source) continue;
     const source = row.entry.source;
     if (source.ref !== saved.source.ref) {
-      if (!allowedTags.includes(source.ref)) throw new Error('Workbench: изменены настройки обновления ' + place.place);
       if (Object.hasOwn(saved.source, 'ref')) source.ref = saved.source.ref;
       else delete source.ref;
     }
-    if (row.entry.autoUpdate === false) {
+    const ownerAuto = ownerAutoEdit(saved, preRollback?.[index]);
+    if (ownerAuto) {
+      if (ownerAuto.has) row.entry.autoUpdate = ownerAuto.value;
+      else delete row.entry.autoUpdate;
+    } else if (row.entry.autoUpdate === false) {
       if (Object.hasOwn(saved, 'autoUpdate')) row.entry.autoUpdate = saved.autoUpdate;
       else delete row.entry.autoUpdate;
     }
   }
-  if (canonical(current) !== canonical(profilePins(place))) restorePins(current);
-  if (canonical(profilePins(place)) !== canonical(current)) throw new Error('Workbench: профиль не восстановлен');
+  const changed = current.filter((row, index) => canonical(row) !== canonical(before[index]));
+  if (changed.length) restorePins(changed);
+  if (canonical(profilePins(place)) !== canonical(current))
+    throw new Error(`Workbench: профиль не восстановлен в ${place.place}; проверьте settings.json и plugins/known_marketplaces.json вручную и повторите команду с тем же тегом`);
 }
-function pinClaude(place, tag, env, original) {
+function pinClaude(place, tag, env, original, hooks) {
   const settingsFile = path.join(place.place, 'settings.json'), knownFile = path.join(place.place, 'plugins/known_marketplaces.json');
   const settings = optional(settingsFile, {}), known = optional(knownFile, {});
   const old = original ?? profilePins(place);
@@ -305,6 +371,7 @@ function pinClaude(place, tag, env, original) {
     entry.source.ref = tag;
     entry.autoUpdate = false;
   }
+  const added = hooks?.onPin?.(tag);
   try {
     atomicJson(settingsFile, settings); atomicJson(knownFile, known);
     for (const [file, value] of [[settingsFile, settings], [knownFile, known]]) if (canonical(readJson(file)) !== canonical(value)) throw new Error('profile pin read-back differs');
@@ -313,6 +380,7 @@ function pinClaude(place, tag, env, original) {
     if (/failed to load|source doesn't match|"errors"\s*:\s*\[[^\]]*\S[^\]]*\]/i.test(output)) throw new Error('Claude catalog cannot be read');
   } catch (error) {
     restorePins(old);
+    if (added && canonical(profilePins(place)) === canonical(old)) hooks?.onRevert?.(tag);
     throw new Error(`Claude pin/catalog refused at ${place.place}: ${error.message}`);
   }
 }
@@ -326,12 +394,12 @@ function pinCodex(place, tag, env) {
   }
   run('codex', ['plugin', 'marketplace', 'add', 'darkdepot/mono', '--ref', tag], options);
 }
-function put(place, expected, env, original) {
+function put(place, expected, env, original, pinHooks) {
   if (place.kind === 'claude') {
     env = { ...env, CLAUDE_CONFIG_DIR: place.place };
     // Register clean profiles before the dual-file pin; registration never installs.
     if (!fs.existsSync(path.join(place.place, 'plugins/known_marketplaces.json'))) run('claude', ['plugin', 'marketplace', 'add', 'darkdepot/mono'], { env });
-    pinClaude(place, expected.tag, env, original);
+    pinClaude(place, expected.tag, env, original, pinHooks);
     run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
     const user = installed(place, env).length ? 'update' : 'install';
     run('claude', ['plugin', user, plugin, ...(place.workbenchProject ? ['--scope', 'user'] : [])], { env });
@@ -340,7 +408,7 @@ function put(place, expected, env, original) {
       // the registry command for each scope and restore the user pin last.
       const split = expected.project && expected.project.tag !== expected.tag;
       const select = tag => {
-        pinClaude(place, tag, env, original);
+        pinClaude(place, tag, env, original, pinHooks);
         run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
       };
       if (split) select(expected.project.tag);
@@ -906,7 +974,7 @@ async function installMultiPlace(input, overrides = {}) {
         baseline = installRecord(baselineFile);
       }
       if (wb && (!progress.workbench || progress.outcome)) {
-        progress.workbench = { ...beginWorkbench(wb, priorStates ?? before.map(previousState)), rolesOnly, codex: activeCodex };
+        progress.workbench = { ...beginWorkbench(wb, priorStates ?? before.map(previousState)), rolesOnly, codex: activeCodex, intentOffset: progress.intents.length };
       }
       if (!wb && (priorStates || progress.outcome || progress.phase === 'install' && Array.isArray(progress.places))) {
         delete progress.places;
@@ -948,19 +1016,32 @@ async function installMultiPlace(input, overrides = {}) {
           try { previousState({ ...place, entries: installedEntries(place, options.env, options.wave) }); }
           catch (error) { admissionRefused = true; throw error; }
         }
-        const intent = { place: place.place, action: pinOnly ? 'pin' : progress.phase, tag: desired.tag, at: new Date().toISOString() };
+        const intent = { place: place.place, action: pinOnly ? 'pin' : progress.phase, phase: progress.phase, tag: desired.tag, pinning: false, pinnedTags: [], at: new Date().toISOString() };
         progress.intents.push(intent); persist();
+        const pinHooks = {
+          onPin: tag => {
+            intent.pinning = true;
+            const added = !intent.pinnedTags.includes(tag);
+            if (added) intent.pinnedTags.push(tag);
+            persist();
+            return added;
+          },
+          onRevert: tag => {
+            intent.pinnedTags = intent.pinnedTags.filter(item => item !== tag);
+            persist();
+          },
+        };
         try {
           const original = recovery.find(row => row.place === place.place).profileRecords;
           if (!pinOnly) {
             refreshHolders();
             if (result.holders.some(row => row.state !== 'dead')) throw Object.assign(new Error('holders appeared before replacement'), { waiting: true });
             if (progress.phase === 'rollback' && options.breaking) quiescence();
-            put(place, desired, options.env, original);
+            put(place, desired, options.env, original, pinHooks);
           }
           else if (place.kind === 'claude') {
             const env = { ...options.env, CLAUDE_CONFIG_DIR: place.place };
-            pinClaude(place, desired.tag, env, original);
+            pinClaude(place, desired.tag, env, original, pinHooks);
             run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
           } else pinCodex(place, desired.tag, options.env);
         }
@@ -988,15 +1069,50 @@ async function installMultiPlace(input, overrides = {}) {
           try {
             if (!desired && wb && rollback) continue;
             if (!desired) throw new Error(`no previous release to restore at ${place.place}`);
+            const trackClaudeRollback = Boolean(wb && rollback && place.kind === 'claude');
+            const records = trackClaudeRollback ? recovery.find(row => row.place === place.place).profileRecords : null;
+            const cycleIntents = () => progress.intents.slice(progress.workbench.intentOffset ?? 0)
+              .filter(row => row.place === place.place && (row.pinning === true || (row.pinning === undefined && row.error !== 'holders appeared before replacement')));
+            const writtenTags = () => [...new Set(
+              cycleIntents()
+                .flatMap(row => Array.isArray(row.pinnedTags)
+                  ? row.pinnedTags
+                  : (row.tag === desired.tag && desired.project?.tag ? [row.tag, desired.project.tag] : [row.tag]))
+                .filter(Boolean)
+            )];
+            let preRollback = null;
+            if (trackClaudeRollback) {
+              const liveBefore = profilePins(place);
+              checkUpdateOptions(records, liveBefore, writtenTags());
+              progress.workbench.rollbackPins ??= {};
+              const savedPre = progress.workbench.rollbackPins[place.place];
+              const hasRollbackPinning = cycleIntents().some(row => (row.phase ?? row.action) === 'rollback');
+              if (!savedPre || !hasRollbackPinning) {
+                progress.workbench.rollbackPins[place.place] = liveBefore;
+                persist();
+              } else {
+                let updated = false;
+                for (const [index, liveRow] of liveBefore.entries()) {
+                  if (records[index].hadEntry && ownerAutoEdit(records[index].entry, liveRow)) {
+                    savedPre[index] = liveRow;
+                    updated = true;
+                  }
+                }
+                if (updated) persist();
+              }
+              preRollback = progress.workbench.rollbackPins[place.place];
+            }
             for (let attempt = 0; !item.inspected.verified && attempt < 2; attempt++) {
               const intent = apply(place, desired, !rollback && attempt === 0);
               item.inspected = observe(place, desired);
               intent.result = item.inspected; persist();
             }
             if (!item.inspected.verified) throw new Error(item.inspected.error);
-            if (wb && rollback && place.kind === 'claude') {
-              const records = recovery.find(row => row.place === place.place).profileRecords;
-              restoreUpdateOptions(place, records, [expected.tag, desired.tag, desired.project?.tag].filter(Boolean));
+            if (trackClaudeRollback) {
+              restoreUpdateOptions(place, records, writtenTags(), preRollback);
+              delete progress.workbench.rollbackPins[place.place];
+              if (!Object.keys(progress.workbench.rollbackPins).length) delete progress.workbench.rollbackPins;
+              persist();
             }
           } catch (error) { if (!rollback || error.waiting) throw error; errors.push(`${place.place}: ${error.message}`); }
         }
