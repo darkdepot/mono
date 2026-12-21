@@ -3187,3 +3187,145 @@ test('MONO-792: a commit made before a PR comment and pushed later is a later Sh
   assert.equal(verifiesGreptileFix(receiptFor(head), remarkObj, head), false, 'first observed head cannot verify its own fix');
   assert.equal(verifiesGreptileFix(receiptFor(next), remarkObj, next), true, 'later observed head verifies fix even when commit date predated comment');
 });
+
+test('MONO-866: a new attempt with a different evidenceRoot sees earlier accepted and pending Greptile calls', async t => {
+  const { collectOnce, decideGreptile } = await import('./orchestrator/collector.mjs');
+  const { admitRound } = await import('./review-rounds.mjs');
+  const { greptileDecisionBinding, publishGreptileCall, readAcceptedCalls, requestGreptileCall } = await import('./greptile-ship.mjs');
+  const { request, io, comments, root, issue, attempt, head, base, repo, number, evidenceRoot, pr, pins } =
+    decisionFixture(t, 866, worktree => {
+      write(path.join(worktree, 'VERSION'), '0.75.0');
+      const b = commitChange(worktree);
+      write(path.join(worktree, 'scripts/gate.mjs'), 'change 1');
+      return { base: b, head: commitChange(worktree) };
+    });
+  pr.draft = false;
+  atomicJson(path.join(evidenceRoot, 'history/clean.json'), { receipt: { head, base } });
+  recordResult(root, issue, attempt, admitRound(root, issue, attempt, request),
+    { status: 'done', gate: 'gate preflight: pass: reviewed', receipt: path.join(evidenceRoot, 'history/clean.json') });
+
+  // Attempt 1 decides call and publishes call #1 into evidenceRoot (evidence-1).
+  await collectOnce({ root, issue, attempt }, io);
+  assert.equal(comments.length, 1);
+  assert.match(comments[0].body, /action=call/);
+  requestGreptileCall({ preflight: request, repo, number });
+  await collectOnce({ root, issue, attempt }, io);
+  assert.equal(comments.length, 2);
+  assert.match(comments[1].body, /mono:greptile call/);
+  // Delete the call comment on GitHub.
+  comments.pop();
+  assert.equal(comments.length, 1);
+
+  // Attempt 2 runs on the same PR and orchestrator root, but with a DIFFERENT evidenceRoot!
+  write(path.join(request.worktree, 'scripts/gate.mjs'), 'change 2');
+  const head2 = commitChange(request.worktree);
+  pr.head.sha = head2;
+  const evidenceRoot2 = path.join(path.dirname(evidenceRoot), 'evidence-2');
+  fs.mkdirSync(evidenceRoot2, { recursive: true });
+  const pins2File = path.join(root, 'dispatch', `${issue}-a2/pins.json`);
+  const pins2 = { ...pins, evidenceRoot: evidenceRoot2 };
+  atomicJson(pins2File, pins2);
+  const binding2 = { file: pins2File, digest: createHash('sha256').update(fs.readFileSync(pins2File)).digest('hex') };
+  atomicJson(path.join(root, 'workers.json'), { [issue]: {
+    issue, attempt: 2, worktree: pins.worktree, branch: pins.branch, stage: 'mono-deliver',
+    packVersion: 'test', surfaceRevision: 6, pins: binding2,
+  } });
+  const request2 = { ...pins2, pins: binding2, head: head2, collect: false, collectionId: `preflight-collect:${head2}:1` };
+  atomicJson(path.join(evidenceRoot2, 'history/clean.json'), { receipt: { head: head2, base } });
+  recordResult(root, issue, 2, admitRound(root, issue, 2, request2),
+    { status: 'done', gate: 'gate preflight: pass: reviewed', receipt: path.join(evidenceRoot2, 'history/clean.json') });
+  const io2 = {
+    json: (...args) => args[0] === 'pr' ? [{ number, headRefOid: head2, isCrossRepository: false }] : io.json(...args),
+    verify: () => ({ receipt: { path: path.join(evidenceRoot2, 'history/clean.json') } }),
+  };
+
+  // Attempt 2 reads accepted calls from Attempt 1's evidenceRoot.
+  assert.equal((await readAcceptedCalls(request2, repo, number)).length, 1);
+  // Automatic decision in Attempt 2 must choose skip (not call) because Attempt 1 already paid.
+  const decision2 = await decideGreptile({ root, issue, attempt: 2, repo, number, head: head2 }, io2, true);
+  assert.equal(decision2.action, 'skip');
+  assert.equal(decision2.reason, 'ответ на прежней версии сохраняется');
+  // Even a direct publishGreptileCall with oncePerPr on Attempt 2 must not POST.
+  assert.equal((await publishGreptileCall({ repo, number, head: head2, reason: 'retry', oncePerPr: true, history: request2 }, io2)).posted, false);
+
+  // Unreconciled pending call in Attempt 1's evidenceRoot blocks Attempt 3 in evidence-3 until reconciled.
+  const evidenceRoot3 = path.join(path.dirname(evidenceRoot), 'evidence-3');
+  fs.mkdirSync(evidenceRoot3, { recursive: true });
+  const pins3File = path.join(root, 'dispatch', `${issue}-a3/pins.json`);
+  const pins3 = { ...pins, evidenceRoot: evidenceRoot3 };
+  atomicJson(pins3File, pins3);
+  const binding3 = { file: pins3File, digest: createHash('sha256').update(fs.readFileSync(pins3File)).digest('hex') };
+  atomicJson(path.join(root, 'workers.json'), { [issue]: {
+    issue, attempt: 3, worktree: pins.worktree, branch: pins.branch, stage: 'mono-deliver',
+    packVersion: 'test', surfaceRevision: 6, pins: binding3,
+  } });
+  const request3 = { ...pins3, pins: binding3, head: head2, collect: false, collectionId: `preflight-collect:${head2}:2` };
+  atomicJson(path.join(evidenceRoot3, 'history/clean.json'), { receipt: { head: head2, base } });
+  recordResult(root, issue, 3, admitRound(root, issue, 3, request3),
+    { status: 'done', gate: 'gate preflight: pass: reviewed', receipt: path.join(evidenceRoot3, 'history/clean.json') });
+  const callsFile1 = path.join(evidenceRoot, `greptile-calls-${digest({ repo: repo.toLowerCase(), number })}.json`);
+  const pendingScope = digest(greptileDecisionBinding(request, repo, number));
+  atomicJson(callsFile1, { calls: [], pending: { head, scope: pendingScope } });
+  // Without the comment on GitHub, Attempt 3 must refuse instead of paying again.
+  await assert.rejects(decideGreptile({ root, issue, attempt: 3, repo, number, head: head2 }, io2, true), /awaiting read-back/);
+  // Once the comment is visible on GitHub, Attempt 3 reconciles evidence-1 and skips cleanly.
+  comments.push({
+    id: 99, created_at: new Date().toISOString(), user: { login: 'leader', id: 42 },
+    body: `<!-- mono:ship -->\n<!-- mono:greptile call head=${head} -->\n@greptileai review ${head}\n\nПричина: Первый чистый круг ревью PR с кодом\n\n<!-- mono:greptile scope=${pendingScope} -->`,
+  });
+  const decision3 = await decideGreptile({ root, issue, attempt: 3, repo, number, head: head2 }, io2, true);
+  assert.equal(decision3.action, 'skip');
+  const reconciled = readJson(callsFile1);
+  assert.equal(reconciled.pending, undefined);
+  assert.equal(reconciled.calls[0].commentId, 99);
+});
+
+test('MONO-866: pinned own and botChecks silence calls delegate through collector and persist across deletion', async t => {
+  const { collectOnce } = await import('./orchestrator/collector.mjs');
+  const { admitRound } = await import('./review-rounds.mjs');
+  const { requestGreptileCall, readAcceptedCalls } = await import('./greptile-ship.mjs');
+  for (const mode of [
+    { name: 'own', pinsPatch: { shipBotMode: 'own', shipBotChecks: [] }, greptileJson: { autoReview: ['opened'] } },
+    { name: 'botChecks', pinsPatch: { shipBotMode: undefined, shipBotChecks: ['Greptile Review'] } },
+  ]) {
+    const { request, io, comments, root, issue, attempt, head, base, repo, number, evidenceRoot, pr, pins } =
+      decisionFixture(t, 867, worktree => {
+        write(path.join(worktree, 'VERSION'), '0.75.0');
+        if (mode.greptileJson) write(path.join(worktree, '.greptile/config.json'), mode.greptileJson);
+        const b = commitChange(worktree);
+        write(path.join(worktree, 'scripts/gate.mjs'), `change ${mode.name}`);
+        return { base: b, head: commitChange(worktree) };
+      });
+    const updatedPins = { ...pins, ...mode.pinsPatch };
+    if (updatedPins.shipBotMode === undefined) delete updatedPins.shipBotMode;
+    atomicJson(request.pins.file, updatedPins);
+    const updatedBinding = { file: request.pins.file, digest: createHash('sha256').update(fs.readFileSync(request.pins.file)).digest('hex') };
+    atomicJson(path.join(root, 'workers.json'), { [issue]: {
+      issue, attempt, worktree: pins.worktree, branch: pins.branch, stage: 'mono-deliver',
+      packVersion: 'test', surfaceRevision: 6, pins: updatedBinding,
+    } });
+    const req = { ...updatedPins, pins: updatedBinding, head, collect: false, collectionId: `preflight-collect:${head}:1` };
+    pr.draft = false;
+    atomicJson(path.join(evidenceRoot, 'history/clean.json'), { receipt: { head, base } });
+    recordResult(root, issue, attempt, admitRound(root, issue, attempt, req),
+      { status: 'done', gate: 'gate preflight: pass: reviewed', receipt: path.join(evidenceRoot, 'history/clean.json') });
+    const ioMode = { ...io, verify: () => ({ receipt: { path: path.join(evidenceRoot, 'history/clean.json') } }) };
+
+    // Without a signal, collector does not post anything in own/botChecks mode.
+    await collectOnce({ root, issue, attempt }, ioMode);
+    assert.equal(comments.length, 0, `${mode.name}: no automatic comment without signal`);
+
+    // Worker signals silence call -> collector publishes once and writes history.
+    requestGreptileCall({ preflight: req, repo, number });
+    await collectOnce({ root, issue, attempt }, ioMode);
+    assert.equal(comments.length, 1, `${mode.name}: collector publishes silence call`);
+    assert.match(comments[0].body, /@greptileai review /);
+    assert.equal((await readAcceptedCalls(req, repo, number)).length, 1);
+
+    // Delete the comment and replay the signal -> collector sees accepted call and does NOT re-post.
+    comments.pop();
+    requestGreptileCall({ preflight: req, repo, number });
+    await collectOnce({ root, issue, attempt }, ioMode);
+    assert.equal(comments.length, 0, `${mode.name}: replayed signal after deletion must not re-post`);
+  }
+});

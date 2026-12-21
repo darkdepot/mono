@@ -2007,9 +2007,9 @@ async function greptileShipFixture(t, postTime) {
   source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed, accepted, botChecks: policy.botChecks });',
     'const snapshot = request.snapshot(accepted);');
   source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
-  const callSource = 'managed ? requestGreptileCall(callArgs) : await publishGreptileCall(callArgs)';
+  const callSource = 'delegateCall ? requestGreptileCall({ ...callArgs, preflight: request.preflight }) : await publishGreptileCall(callArgs)';
   assert.ok(source.includes(callSource), 'fixture must replace Greptile GitHub I/O before loading the gate');
-  source = source.replace(callSource, 'request.host === false ? requestGreptileCall(callArgs) : await publishGreptileCall(callArgs, { json: request.github })');
+  source = source.replace(callSource, 'request.host === false ? requestGreptileCall({ ...callArgs, preflight: request.preflight }) : await publishGreptileCall(callArgs, { json: request.github })');
   fs.writeFileSync(gate, source);
   const { shipGate } = await import(pathToFileURL(gate));
   const { atomicJson } = await import('./runtime.mjs');
@@ -2073,13 +2073,22 @@ async function greptileShipFixture(t, postTime) {
         attempt: 2, packVersion: 'test', surfaceRevision: 6, pins: req.preflight.pins } });
     }
   }
-  return { moveTo, shipGate, atomicJson, openHost: () => { openHostDuringPublish = true; },
+  const callsFile = path.join(evidenceRoot, `greptile-calls-${crypto.createHash('sha256').update(JSON.stringify({ number, repo: repo.toLowerCase() })).digest('hex')}.json`);
+  const retimeCall = (comment, iso) => {
+    comment.created_at = iso;
+    const saved = JSON.parse(fs.readFileSync(callsFile, 'utf8'));
+    const entry = saved.calls.find(item => item.commentId === comment.id);
+    assert.ok(entry, 'recovered call must be persisted in greptile-calls history');
+    entry.at = Date.parse(iso);
+    atomicJson(callsFile, saved);
+  };
+  return { moveTo, shipGate, atomicJson, retimeCall, openHost: () => { openHostDuringPublish = true; },
     loseResponse: () => { loseCallResponse = true; }, settle: () => settleHostRun(evidenceRoot, otherRun, otherAttempt),
     req, current, comments, decide, firstCleanAt, preflight, stateFile };
 }
 
 test('Ship gate publishes call only after decision and draft exit and reuses it after restart', async t => {
-  const { moveTo, shipGate, atomicJson, openHost, loseResponse, settle, req, current, comments, decide, firstCleanAt,
+  const { moveTo, shipGate, atomicJson, retimeCall, openHost, loseResponse, settle, req, current, comments, decide, firstCleanAt,
     preflight, stateFile } = await greptileShipFixture(t);
   await assert.rejects(shipGate(req), /ждёт решения сбора ревью/);
   await decide('call', 'Изменение ворот');
@@ -2121,7 +2130,7 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   const pending = readState();
   assert.match(pending.pendingReason, /^bot /, 'even a poll without watch records bot waiting');
   comments[0].created_at = firstCleanAt;
-  call.created_at = new Date(Date.parse(firstCleanAt) + 5 * 60_000).toISOString();
+  retimeCall(call, new Date(Date.parse(firstCleanAt) + 5 * 60_000).toISOString());
   const { GREPTILE_WINDOW_MS } = await import('./greptile-ship.mjs');
   const deadline = Date.parse(call.created_at) + GREPTILE_WINDOW_MS;
   atomicJson(stateFile, { ...pending, botDeadline: deadline + 1000, greptileWait: { deadline, outcome: null } });
@@ -2137,7 +2146,7 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   const realNow = Date.now;
   t.mock.method(Date, 'now', () => realNow() + GREPTILE_WINDOW_MS + 60_000);
   // Recreate the earlier call with an earlier response to preserve ordering in the expired retry.
-  comments[1].created_at = new Date(Date.parse(firstCleanAt) + 9 * 60_000).toISOString();
+  retimeCall(comments[1], new Date(Date.parse(firstCleanAt) + 9 * 60_000).toISOString());
   current.inlineComments[0].created_at = comments[1].created_at;
   assert.match(await shipGate({ ...req, watch: true }), /Бот: ответил.*Вызовов Greptile: 2/);
   const lastHead = 'c'.repeat(40);
@@ -2198,7 +2207,7 @@ test('MONO-791: the accepted comment ID wins over an edited head without hiding 
   const edited = { id: 17, created_at: new Date(at).toISOString(), body: `<!-- mono:ship -->\n@greptileai review ${next}` };
   const other = { ...edited, id: 18, created_at: new Date(at + 1000).toISOString() };
   const publications = greptilePublications([edited, other], 'worker', null, true, [accepted]);
-  assert.deepEqual(publications.calls, [accepted, { head: next, at: at + 1000 }]);
+  assert.deepEqual(publications.calls, [accepted, { head: next, at: at + 1000, commentId: 18 }]);
 });
 
 for (const edit of ['deleted', 'edited']) test(`MONO-791: accepted call is not repeated when ${edit}`, async t => {
@@ -2252,6 +2261,163 @@ test('MONO-791: an expired deleted call keeps its idle time and permits a manual
   await assert.rejects(shipGate(req), /call awaiting read-back/);
   assert.match(comments.at(-1).body, /@greptileai review b{40}.*\n\nПричина: Риск двойного списания/);
   assert.match(await shipGate({ ...req, watch: true }), /Бот: молчал.*Вызовов Greptile: 2.*Простой Greptile: 45 мин/);
+});
+
+test('MONO-866: lost POST response recovery persists the call before clearing greptilePublishingHead', async t => {
+  for (const edit of ['deleted', 'edited']) {
+    const { shipGate, req, current, comments, decide } =
+      await greptileShipFixture(t, new Date().toISOString());
+    current.isDraft = false;
+    current.mergeStateStatus = 'CLEAN';
+    await decide(null, null, true);
+    const { loseResponse } = (() => {
+      // Trigger a lost POST response on the first call by wrapping github.
+      let lost = true;
+      const base = req.github;
+      req.github = (...args) => {
+        const result = base(...args);
+        if (lost && args.includes('POST') && result?.body?.includes('mono:greptile call')) {
+          lost = false;
+          throw new Error('lost GitHub POST response');
+        }
+        return result;
+      };
+      return { loseResponse: () => {} };
+    })();
+    loseResponse();
+    await assert.rejects(shipGate(req), /lost GitHub POST response/);
+    assert.equal(comments.length, 2);
+    assert.equal(JSON.parse(fs.readFileSync(req.stateFile, 'utf8')).greptilePublishingHead, head);
+    // Recovery pass observes the posted comment and clears greptilePublishingHead.
+    await assert.rejects(shipGate(req), /bot reply not seen/);
+    assert.ok(!JSON.parse(fs.readFileSync(req.stateFile, 'utf8')).greptilePublishingHead);
+    // Removing or erasing the comment after recovery must never trigger a second paid POST.
+    if (edit === 'deleted') comments.pop();
+    else comments[1].body = 'marker erased';
+    const countAfterEdit = comments.length;
+    await assert.rejects(shipGate(req), /bot reply not seen/);
+    assert.equal(comments.length, countAfterEdit, `lost-response recovery must persist accepted call when ${edit}`);
+    const { readAcceptedCalls } = await import('./greptile-ship.mjs');
+    assert.equal((await readAcceptedCalls(req.preflight, req.repo, req.number)).length, 1);
+  }
+});
+
+test('MONO-866: unpinned on-demand, own silence, and botChecks silence persist accepted calls after comment deletion', async t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-unpinned-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const scripts = path.join(scratch, 'scripts');
+  fs.cpSync(path.dirname(fileURLToPath(import.meta.url)), scripts, { recursive: true });
+  const gate = path.join(scripts, 'gate.mjs');
+  let source = fs.readFileSync(gate, 'utf8');
+  source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed, accepted, botChecks: policy.botChecks });',
+    'const snapshot = request.snapshot(accepted);');
+  source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
+  source = source.replace('await publishGreptileCall(callArgs)', 'await publishGreptileCall(callArgs, { json: request.github })');
+  fs.writeFileSync(gate, source);
+  const { shipGate } = await import(pathToFileURL(gate));
+  const { atomicJson } = await import('./runtime.mjs');
+  const { publishGreptileDecision, greptilePublications, publishGreptileCall } = await import('./greptile-ship.mjs');
+  const crypto = await import('node:crypto');
+
+  for (const scenario of [
+    { name: 'unpinned on-demand', shipConfig: { greptile: { mode: 'on-demand', audience: 'internal', securityReview: 'on' }, botChecks: [] }, decisionMode: true },
+    { name: 'unpinned own auto-review', shipConfig: { greptile: { mode: 'own', audience: 'internal', securityReview: 'on' }, botChecks: [] }, greptileJson: { autoReview: ['opened'] }, decisionMode: false },
+    { name: 'unpinned legacy botChecks', shipConfig: { botChecks: ['Greptile Review'] }, decisionMode: false },
+  ]) {
+    const dir = path.join(scratch, scenario.name.replace(/\W+/g, '-'));
+    const worktree = path.join(dir, 'work'), evidenceRoot = path.join(dir, 'evidence'), root = path.join(dir, 'host');
+    fs.mkdirSync(worktree, { recursive: true });
+    fs.mkdirSync(evidenceRoot, { recursive: true });
+    fs.mkdirSync(root, { recursive: true });
+    const git = (...args) => execFileSync('git', args, { cwd: worktree, encoding: 'utf8' }).trim();
+    git('init', '-q');
+    atomicJson(path.join(worktree, '.agents/mono-workflow.config.json'), { orchestration: { ship: scenario.shipConfig } });
+    if (scenario.greptileJson) atomicJson(path.join(worktree, '.greptile/config.json'), scenario.greptileJson);
+    git('add', '.');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'base');
+    const baseSha = git('rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(worktree, 'change.txt'), 'v1\n');
+    git('add', '.');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'head1');
+    const head1 = git('rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(worktree, 'change.txt'), 'v2\n');
+    git('add', '.');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'head2');
+    const head2 = git('rev-parse', 'HEAD');
+
+    const repo = `test/unpinned-${crypto.randomUUID()}`, number = 866, viewer = 'leader';
+    const comments = [], current = sample();
+    current.head = head1;
+    current.checks = current.checks.slice(0, 1).map(check => ({ ...check, head: head1 }));
+    current.isDraft = false;
+    current.mergeStateStatus = 'CLEAN';
+    let postId = 0, loseNextCall = true;
+    const github = (...args) => {
+      if (args.includes('POST')) {
+        const comment = { id: ++postId, user: { login: viewer, id: 42 }, body: args.at(-1).slice('body='.length),
+          created_at: new Date().toISOString() };
+        comments.push(comment);
+        if (loseNextCall && comment.body.includes('mono:greptile call')) {
+          loseNextCall = false;
+          throw new Error('lost GitHub POST response');
+        }
+        return comment;
+      }
+      if (args.includes('--slurp')) return [comments];
+      if (args.includes('user')) return { login: viewer, id: 42 };
+      return { state: 'open', draft: current.isDraft, user: { login: viewer }, head: { sha: current.head } };
+    };
+    const judgmentFile = path.join(dir, 'judgment.json');
+    atomicJson(judgmentFile, { ...judgment(), head: head1 });
+    const preflight = { worktree, root, evidenceRoot, head: head1, baseRef: baseSha, modelRoutes: { base: baseSha },
+      workerWritableRoots: [worktree], collect: false, collectionId: `preflight-collect:${head1}:1` };
+    const req = {
+      preflight, repo, number, attempt: 1,
+      stateFile: path.join(dir, 'ship-state.json'), judgmentFile, github,
+      config: { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005, evidenceLimitSec: 60 } } },
+      snapshot: accepted => ({ ...current, greptile: greptilePublications(comments, viewer, viewer, false, accepted) }),
+    };
+
+    if (scenario.decisionMode) {
+      await publishGreptileDecision({ repo, number, head: head1, action: 'call', reason: 'Ручной вызов без pins', evidenceRoot, root }, { json: github });
+      assert.equal(comments.length, 1);
+    }
+    // First Ship pass posts one Greptile call and loses the POST response.
+    await assert.rejects(shipGate(req), /lost GitHub POST response/);
+    const expectedAfterPost = scenario.decisionMode ? 2 : 1;
+    assert.equal(comments.length, expectedAfterPost, `${scenario.name}: first call should post`);
+    assert.equal(JSON.parse(fs.readFileSync(req.stateFile, 'utf8')).greptilePublishingHead, head1);
+    // Recovery pass confirms the comment and persists it into history before clearing greptilePublishingHead.
+    await assert.rejects(shipGate(req), /bot /, `${scenario.name}: recovery pass confirms comment`);
+    assert.ok(!JSON.parse(fs.readFileSync(req.stateFile, 'utf8')).greptilePublishingHead);
+    // Delete the call comment (keeping the manual decision comment if any).
+    comments.pop();
+    const afterDelete = comments.length;
+    // Re-running Ship on the same head must NOT make a second paid POST.
+    await assert.rejects(shipGate(req), /bot /, `${scenario.name}: waits without re-posting after call deletion`);
+    assert.equal(comments.length, afterDelete, `${scenario.name}: must not re-post on same head after call deletion`);
+    // Direct publishGreptileCall with stale snapshot must also refuse to re-post.
+    const direct = await publishGreptileCall({
+      repo, number, head: head1, reason: scenario.decisionMode ? 'Ручной вызов без pins' : 'Greptile пока не начал ревью',
+      oncePerPr: !scenario.decisionMode,
+      ...(scenario.decisionMode ? { preflight } : { history: preflight }),
+    }, { json: github });
+    assert.equal(direct.posted, false, `${scenario.name}: direct publish must see accepted history`);
+    assert.equal(comments.length, afterDelete);
+
+    if (!scenario.decisionMode) {
+      // On a new head in own/botChecks mode (oncePerPr), deleting the call must also prevent re-posting.
+      current.head = head2;
+      current.checks = current.checks.map(check => ({ ...check, head: head2 }));
+      atomicJson(judgmentFile, { ...judgment(), head: head2 });
+      const nextReq = {
+        ...req, attempt: 2, stateFile: path.join(dir, 'ship-state-2.json'),
+        preflight: { ...preflight, head: head2, collectionId: `preflight-collect:${head2}:1` },
+      };
+      await assert.rejects(shipGate(nextReq), /bot /);
+      assert.equal(comments.length, afterDelete, `${scenario.name}: must not re-post on a new head after call deletion`);
+    }
+  }
 });
 
 test("Mono review accepts only the validate workflow for this head and unchanged validation files", async t => {

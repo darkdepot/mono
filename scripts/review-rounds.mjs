@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processStart, processTable, readProcessTempRootMarker, resolvedLocation, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
+import { atomicJson, baseModelConfig, canonical, digest, readJson, lockTreeDead, syncDir, processStart, processTable, readProcessTempRootMarker, resolvedLocation, shipBotChecks, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
 import { deliveryConfig, greptileModeAtBase, readBaseConfig } from "./settings.mjs";
 import { awakeWindow, powerEvents } from "./qa-sleep.mjs";
 import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
@@ -654,12 +654,17 @@ function dispatchPinPaths(root) {
   return directoryEntries(dispatch).map(name => path.join(dispatch, name, "pins.json")).filter(issueOf);
 }
 
-function evidenceRoots(root) {
+export function dispatchEvidenceRoots(root) {
   const roots = new Set();
   for (const pinsFile of dispatchPinPaths(root)) {
     const evidenceRoot = readRunRecord(pinsFile)?.evidenceRoot;
     if (typeof evidenceRoot === "string" && path.isAbsolute(evidenceRoot)) roots.add(evidenceRoot);
   }
+  return roots;
+}
+
+function evidenceRoots(root) {
+  const roots = dispatchEvidenceRoots(root);
   const releaseVerification = path.join(root, "landing", "release-verification");
   if (fs.existsSync(path.join(releaseVerification, "verification"))) roots.add(releaseVerification);
   return roots;
@@ -776,11 +781,21 @@ export function beginCollection(pins, collectionId, hostVerification, { gate = f
 export const needsGreptileDecision = pins => greptileModeAtBase(pins.shipBotMode,
   () => readBaseConfig(pins.worktree, pins.base, ".greptile/config.json")) === "on-demand";
 
+export function needsGreptileCalls(pins) {
+  if (!pins) return false;
+  const mode = greptileModeAtBase(pins.shipBotMode, () => readBaseConfig(pins.worktree, pins.base, ".greptile/config.json"));
+  if (mode === "on-demand" || mode === "own") return true;
+  if (mode === "none") return false;
+  if (Array.isArray(pins.shipBotChecks)) return pins.shipBotChecks.includes("Greptile Review");
+  if (!pins.base || !pins.worktree) return true;
+  return shipBotChecks(baseModelConfig(pins.worktree, pins.base)).includes("Greptile Review");
+}
+
 function hostRunNeedsShipLock(root) {
   try {
     return dispatchPinPaths(root).some(file => {
       const pins = readRunRecord(file);
-      return pins && needsGreptileDecision(pins);
+      return pins && needsGreptileCalls(pins);
     });
   } catch { return true; }
 }

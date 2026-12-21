@@ -23,7 +23,7 @@ import { packDefaults, readBaseConfig } from './settings.mjs';
 import { ghJson, githubRepo, readPrIssueComments, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
 import { greenShipHistory, lateRemarks, verifiesGreptileFix, commentId, isShipReply, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, urgentBotReplies, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
-  waitingForGreptile, bindGreptileComments, readAcceptedCalls, readGreptileDecision, greptileCallReason, requestGreptileCall, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
+  greptileDecisionBinding, waitingForGreptile, bindGreptileComments, readAcceptedCalls, recordAcceptedCall, readGreptileDecision, greptileCallReason, requestGreptileCall, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
 import { measureChangeSize, sizeReasons, formatSizeLine, formatSizeWarningReasons, SIZE_THRESHOLDS } from './change-size.mjs';
 // MONO-548: the built-in review bots come from the pack's defaults file: required for Ship and recognized.
 const BOTS = packDefaults().reviewBots;
@@ -2008,8 +2008,9 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
       const since = request.preflight.pins?.file
         ? fs.statSync(path.join(path.dirname(request.preflight.pins.file), 'pins.json')).mtimeMs : 0;
       const managed = decisionMode && !!request.preflight.pins;
+      const delegateCall = managed || Boolean(request.preflight.pins && request.preflight.evidenceRoot);
       let accepted = [];
-      if (managed) {
+      if (request.preflight.evidenceRoot) {
         try { accepted = await readAcceptedCalls(request.preflight, request.repo, request.number); }
         catch (error) {
           if (error.message.startsWith('operation locked:')) throw new ShipPending('Greptile publication in progress');
@@ -2028,10 +2029,28 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
       const publications = snapshot.greptile ?? { decisions: [], calls: [], unmarked: 0 };
       const decision = decisionMode ? readGreptileDecision(request.preflight, request.repo, request.number, publications) : null;
       if (previous.greptilePublishingHead === head) {
-        const observed = publications.calls.some(call => decision?.origin === 'auto' || call.head === head);
-        if (!observed || decision?.action !== 'call')
+        if (decisionMode && decision?.action !== 'call')
           throw Object.assign(new ShipPending('bot Greptile call awaiting read-back'), { botWaiting: true });
+        const expectedBinding = greptileDecisionBinding(request.preflight, request.repo, request.number);
+        const expectedScope = expectedBinding ? digest(expectedBinding) : null;
+        const observed = publications.calls.find(call => call.head === head && (expectedScope ? call.scope === expectedScope : !call.scope) && Number.isSafeInteger(call.commentId))
+          ?? publications.calls.find(call => call.head === head && Number.isSafeInteger(call.commentId))
+          ?? publications.calls.find(call => call.head === head)
+          ?? (decisionMode && decision?.origin === 'auto'
+            ? (publications.calls.find(call => Number.isSafeInteger(call.commentId)) ?? publications.calls[0]) : null);
+        if (!observed)
+          throw Object.assign(new ShipPending('bot Greptile call awaiting read-back'), { botWaiting: true });
+        if (request.preflight.evidenceRoot) {
+          try { await recordAcceptedCall(request.preflight, request.repo, request.number, publications, observed); }
+          catch (error) {
+            if (error.message.startsWith('operation locked:')) throw new ShipPending('Greptile publication in progress');
+            if (error.message === 'Greptile call awaiting read-back')
+              throw Object.assign(new ShipPending('bot Greptile call awaiting read-back'), { botWaiting: true });
+            throw error;
+          }
+        }
         previous = { ...previous, greptilePublishingHead: null };
+        atomicJson(request.stateFile, previous);
       }
       if (decisionMode && !decision) throw new ShipPending(waitingForGreptile(request.preflight));
       const reason = greptileCallReason({ snapshot, policy, decision, publications, settled: bot?.outcome });
@@ -2046,12 +2065,12 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
           previous = { ...previous, greptilePublishingHead: null, pendingReason: null };
           atomicJson(request.stateFile, previous);
         };
-        const callArgs = { ...scope, head, reason, oncePerPr: !decisionMode,
-          ...(decisionMode ? { preflight: request.preflight, beforePost, onRefused } : {}) };
-        const call = managed ? requestGreptileCall(callArgs) : await publishGreptileCall(callArgs);
-        if (decisionMode && call) {
+        const callArgs = { ...scope, head, reason, oncePerPr: !decisionMode, beforePost, onRefused,
+          ...(decisionMode ? { preflight: request.preflight } : { history: request.preflight }) };
+        const call = delegateCall ? requestGreptileCall({ ...callArgs, preflight: request.preflight }) : await publishGreptileCall(callArgs);
+        if (call) {
           previous = { ...previous, greptilePublishingHead: null, pendingReason: 'bot Greptile call awaiting read-back',
-            greptileWait: { deadline: call.at + GREPTILE_WINDOW_MS, outcome: null } };
+            ...(decisionMode ? { greptileWait: { deadline: call.at + GREPTILE_WINDOW_MS, outcome: null } } : {}) };
           atomicJson(request.stateFile, previous);
         }
         throw Object.assign(new ShipPending('bot Greptile call awaiting read-back'), { botWaiting: true });
