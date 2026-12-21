@@ -35,8 +35,10 @@ function suiteRequest(f,selection,extra={}) {
  const selectionFile=path.join(f.dir,'selection.json');saveSelection(selectionFile,selection);
  return {selectionFile,indexFile:path.join(f.catalogDir,'index.json'),runId:'revision',outputDir:path.join(f.dir,'run'),cwd:f.dir,packRoot:f.dir,mcpServers:{monotest:{url:'https://example.test/mcp'}},...extra};
 }
-function fixture(t) {
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mono-catalog-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+function fixture(t, subdir = '') {
+  const baseDir=fs.mkdtempSync(path.join(os.tmpdir(),'mono-catalog-'));t.after(()=>fs.rmSync(baseDir,{recursive:true,force:true}));
+  const dir=subdir?path.join(baseDir,subdir):baseDir;
+  fs.mkdirSync(dir,{recursive:true});
   const catalogDir=path.join(dir,'custom-catalog');fs.cpSync(source,catalogDir,{recursive:true});
   // Preserve every T1 orchestration input/outcome. Current U7 catalog and native
   // transition/rubric consumers have separate tests below and in dialogue/records.
@@ -503,7 +505,7 @@ test('bad manifests and host errors fail only their chain and always persist the
 });
 
 test('stage and seed prompts request get_project.uuid and seed only its available recipe',async t=>{
-  const f=fixture(t);write(path.join(f.dir,'skills/tech-evaluation/SKILL.md'),'changed\n');f.commit();
+  const f=fixture(t,'path-with-PRD');write(path.join(f.dir,'skills/tech-evaluation/SKILL.md'),'changed\n');f.commit();
   const selectionFile=path.join(f.dir,'selection.json');saveSelection(selectionFile,f.select());const calls=[];
   const result=await runSuite({selectionFile,indexFile:path.join(f.catalogDir,'index.json'),runId:'seed-data',outputDir:path.join(f.dir,'run'),cwd:f.dir,packRoot:f.dir,mcpServers:{monotest:{url:'https://example.test/mcp'}},paper:{fileIds:['fixture'],command:'paper',args:['mcp']},designMemoryFile:f.memory},async request=>{
     calls.push(request);write(request.context.projectFile,JSON.stringify(request.context.project??{id:'00000000-0000-4000-8000-000000000001',name:request.context.projectName,url:'https://linear.app/monotest/project/fixture'}));return passedStage(request);
@@ -517,7 +519,11 @@ test('stage and seed prompts request get_project.uuid and seed only its availabl
     }
   });
   await t.test('seed without PRD',()=>{
-    for(const call of calls)if(call.seed&&!call.seed.expectedStage)assert(!/prdApprovalTemplate|PRD|prd\.json/.test(call.seed.prompt),'a seed without PRD does not request one');
+    const roots=[...new Set([f.dir,fs.realpathSync(f.dir)])];
+    for(const call of calls)if(call.seed&&!call.seed.expectedStage){
+      const prompt=roots.reduce((text,prefix)=>text.replaceAll(prefix,'<root>'),call.seed.prompt);
+      assert(!/prdApprovalTemplate|PRD|prd\.json/.test(prompt),'a seed without PRD does not request one');
+    }
   });
   assert(calls.some(c=>c.context.projectName.endsWith('tech-evaluation-approve')&&c.context.entryStage==='discovery'&&c.seed&&!c.seed.expectedStage),'exercise research-only seed before Discovery in Tech Evaluation chain');
   assert(calls.some(c=>c.seed?.expectedStage&&c.seed.prompt.includes('prdApprovalTemplate')),'PRD seeds retain verbatim route instructions');
