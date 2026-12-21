@@ -3952,8 +3952,8 @@ test('Antigravity Workbench downgrade to 0.75.4-like release never adds packRoot
   const install0754 = fs.readFileSync(installFile, 'utf8')
     .replace(/\bANTIGRAVITY_PROFILE\b/g, 'LEGACY_UNUSED_TOKEN')
     .replace(
-      "import { agentsDir, LEGACY_UNUSED_TOKEN, antigravityPackDir, antigravityProfile, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';",
-      "import { agentsDir, antigravityPackDir, antigravityProfile, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';\nconst LEGACY_UNUSED_TOKEN = '__legacy_disabled__';",
+      /(import \{[^}]*?),\s*LEGACY_UNUSED_TOKEN([^}]*\} from '\.\/workbench-profiles\.mjs';)/,
+      "$1$2\nconst LEGACY_UNUSED_TOKEN = '__legacy_disabled__';",
     );
   fs.writeFileSync(profilesFile, profiles0754);
   fs.writeFileSync(installFile, install0754);
