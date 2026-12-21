@@ -1189,7 +1189,7 @@ export async function runDeploy(command, request, clock = {}) {
         const liveBeforeInstall = current();
         let alreadySatisfied = false;
         if (corrected && !pendingInstall && !repairRun && !rb && !liveBeforeInstall.installing && !liveBeforeInstall.restoring && liveBeforeInstall.copyCommit === liveBeforeInstall.processCommit) {
-          try { alreadySatisfied = follows(desired, liveBeforeInstall.copyCommit); } catch { alreadySatisfied = false; }
+          alreadySatisfied = follows(desired, liveBeforeInstall.copyCommit);
         }
         let installed;
         if (alreadySatisfied) {

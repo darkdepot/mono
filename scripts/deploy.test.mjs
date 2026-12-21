@@ -3567,10 +3567,18 @@ test('MONO-777 review: rerun-green never downgrades local, A->B->C shared local 
     assert.equal(fs.existsSync(f.rbFile()), false);
     assert.equal((await f.call('outcome', reqR)).outcome, 'выкатили и проверили');
 
-    // Now predecessor A resumes and proves CM without downgrading to FM or M.
+    // Now predecessor A resumes: if GitHub Compare fails (HTTP 503), local A stops without installing broken FM over CM.
     const installsBeforeA = f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length;
     setActive(1, H, M);
     assert.equal((await f.call('merge', reqA)).state, 'merged');
+    f.mutate(s => { s.comparisons[`${FM}...${CM}`] = { error: 'HTTP 503: compare unavailable' }; });
+    const stoppedA = await f.call('local', reqA);
+    assert.equal(stoppedA.state, 'stopped');
+    assert.match(stoppedA.reason, /HTTP 503/);
+    assert.equal(f.read().local.processCommit, CM);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, installsBeforeA);
+    // Once Compare recovers, local A clears the stop and proves CM without downgrading to FM or M.
+    f.mutate(s => { s.comparisons[`${FM}...${CM}`] = { status: 'ahead', files: [] }; });
     assert.equal((await f.call('local', reqA)).state, 'proven');
     assert.equal(f.read().local.processCommit, CM);
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, installsBeforeA);

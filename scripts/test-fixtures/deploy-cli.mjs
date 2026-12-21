@@ -80,7 +80,7 @@ export function deployReply(file, cwd, name, a) {
    if(endpoint?.includes('/commits/v')) return send({sha:s.tags?.[endpoint.split('/').at(-1)]||s.branches?.[endpoint.split('/').at(-1)]||'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'});
    if(endpoint?.includes('/git/ref/tags/')) { const v=s.tags?.[endpoint.split('/').at(-1)]; if(!v) return fail('HTTP 404: Not Found'); return send({ref:'refs/tags/'+endpoint.split('/').at(-1),object:typeof v==='string'?{type:'commit',sha:v}:{type:'tag',sha:v.tag}}); }
    if(endpoint?.includes('/git/tags/')) return send({object:{type:'commit',sha:s.tagObjects[endpoint.split('/').at(-1)]}});
-   if(endpoint?.includes('/compare/')) { if(s.compareError) return fail(s.compareError); const pair=endpoint.split('/compare/')[1]; return send(s.comparisons[pair]||{status:pair.split('...')[0]===pair.split('...')[1]?'identical':'behind',files:[]}); }
+   if(endpoint?.includes('/compare/')) { if(s.compareError) return fail(s.compareError); const pair=endpoint.split('/compare/')[1]; if(s.comparisons[pair]?.error) return fail(s.comparisons[pair].error); return send(s.comparisons[pair]||{status:pair.split('...')[0]===pair.split('...')[1]?'identical':'behind',files:[]}); }
    if(endpoint?.includes('/check-runs')) {
     if(s.checkDelay) s.clock+=s.checkDelay;
     const sha=/\/commits\/([a-f0-9]{40})\/check-runs/.exec(endpoint)?.[1];
