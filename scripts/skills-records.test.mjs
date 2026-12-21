@@ -3636,7 +3636,9 @@ for(const host of ['claude','codex'])test(`MONO-979 ${host}: verified neighbor g
   ['self-closing card',{}],
   ['paired card with renamed label',{storedLine:`Учтён сосед ${paired} и \`P-MON-512\`.`}],
   ['nested list prose card',{draftLine:'- Пункт\n  - Вложенный P-MON-512\n    продолжение P-MON-512',storedLine:`- Пункт\n  - Вложенный ${selfClosing}\n    продолжение ${selfClosing}`}],
+  ['paragraph continuation with 4-space indent card',{draftLine:'Учтён сосед P-MON-512.\n    продолжение P-MON-512',storedLine:`Учтён сосед ${selfClosing}.\n    продолжение ${selfClosing}`}],
   ['duplicate identical reference reads',{refReads:[neighbor,neighbor]}],
+  ['consistent partial observations merged with complete read',{refReads:[{id:neighbor.id},{uuid:neighbor.uuid,url:neighbor.url},neighbor]}],
  ]){
   const res=runCase(opts);
   assert.equal(res.status,'passed',`${host} ${label}: ${res.reason}`);
@@ -3659,7 +3661,10 @@ for(const host of ['claude','codex'])test(`MONO-979 ${host}: verified neighbor g
   ['quoted fenced code tampered to card',{draftLine:'Учтён сосед P-MON-512 и `P-MON-512`.\n\n> ```text\n> P-MON-512\n> ```',storedLine:`Учтён сосед ${selfClosing} и \`P-MON-512\`.\n\n> \`\`\`text\n> ${selfClosing}\n> \`\`\``}],
   ['4-space indented code tampered to card',{draftLine:'Учтён сосед P-MON-512.\n\n    P-MON-512',storedLine:`Учтён сосед ${selfClosing}.\n\n    ${selfClosing}`}],
   ['4-space indented code tampered with removed blank line',{draftLine:'Учтён сосед P-MON-512.\n\n    P-MON-512',storedLine:`Учтён сосед ${selfClosing}.\n    ${selfClosing}`}],
+  ['4-space indented code after empty list item tampered with removed blank line',{draftLine:'-\n\n    P-MON-512',storedLine:`-\n    ${selfClosing}`}],
   ['tab indented code tampered to card',{draftLine:'Учтён сосед P-MON-512.\n\n\tP-MON-512',storedLine:`Учтён сосед ${selfClosing}.\n\n\t${selfClosing}`}],
+  ['consistent partials without complete read',{refReads:[{id:neighbor.id},{uuid:neighbor.uuid,url:neighbor.url}]}],
+  ['conflicting partial observations before complete read',{refReads:[{id:neighbor.id,uuid:second.uuid},{uuid:neighbor.uuid,url:neighbor.url},neighbor]}],
   ['conflicting uuid reads',{refReads:[neighbor,{...neighbor,id:'P-MON-999'}]}],
   ['conflicting id reads',{refReads:[neighbor,{...second,id:neighbor.id}]}],
   ['conflicting id read missing url after neighbor',{refReads:[neighbor,{id:neighbor.id,uuid:second.uuid}]}],

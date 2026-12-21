@@ -29,7 +29,7 @@ const PROJECT_KEY=/^P-[A-Z0-9]+-\d+$/;
 const PROJECT_URL=/^https:\/\/linear\.app\/[^/\s]+\/project\/\S+$/;
 function referenceProjects(sources,project){
  const byUuid=new Map(),byId=new Map(),byUrl=new Map(),conflicts=new Set();
- const own=text(project?.uuid)?{own:true,complete:true,uuid:project.uuid,id:text(project.id)?project.id:null,url:text(project.url)?project.url:null}:null;
+ const own=text(project?.uuid)?{own:true,complete:true,uuid:project.uuid,id:text(project.id)?project.id:null,url:text(project.url)?project.url:null,reads:[]}:null;
  if(own){
   byUuid.set(own.uuid,own);
   if(own.id)byId.set(own.id,own);
@@ -51,34 +51,42 @@ function referenceProjects(sources,project){
   try{read=resultFor(source.host,call,source.rows);}catch(error){if(error instanceof MissingEvidence)continue;throw error;}
   const row=read.value;
   if(!row||typeof row!=='object'||Array.isArray(row))continue;
-  const uuid=PROJECT_UUID.test(row.uuid??'')?row.uuid:null;
-  const id=PROJECT_KEY.test(row.id??'')?row.id:null;
+  const uuid=text(row.uuid)?row.uuid:null;
+  const id=text(row.id)?row.id:null;
   const url=text(row.url)?row.url:null;
   if(!uuid&&!id&&!url)continue;
-  const existing=[uuid&&byUuid.get(uuid),id&&byId.get(id),url&&byUrl.get(url)].filter(Boolean);
-  const unique=[...new Set(existing)];
-  const disagrees=unique.length>1||unique.some(entry=>
-   (uuid&&entry.uuid&&entry.uuid!==uuid)||(id&&entry.id&&entry.id!==id)||(url&&entry.url&&entry.url!==url));
+  const unique=[...new Set([uuid&&byUuid.get(uuid),id&&byId.get(id),url&&byUrl.get(url)].filter(Boolean))];
+  const uuids=new Set([uuid,...unique.map(e=>e.uuid)].filter(Boolean));
+  const ids=new Set([id,...unique.map(e=>e.id)].filter(Boolean));
+  const urls=new Set([url,...unique.map(e=>e.url)].filter(Boolean));
+  const disagrees=uuids.size>1||ids.size>1||urls.size>1;
   if((uuid&&conflicts.has(uuid))||(id&&conflicts.has(id))||(url&&conflicts.has(url))||disagrees){
    invalidate(uuid,id,url);continue;
   }
-  const complete=Boolean(uuid&&id&&url&&PROJECT_URL.test(url)&&ownUrl(url));
-  if(unique.length===1){
-   const entry=unique[0];
-   if(uuid&&!entry.uuid){entry.uuid=uuid;byUuid.set(uuid,entry);}
-   if(id&&!entry.id){entry.id=id;byId.set(id,entry);}
-   if(url&&!entry.url){entry.url=url;byUrl.set(url,entry);}
-   if(entry.own)continue;
+  const complete=Boolean(uuid&&PROJECT_UUID.test(uuid)&&id&&PROJECT_KEY.test(id)&&url&&PROJECT_URL.test(url)&&ownUrl(url));
+  const mergedUuid=[...uuids][0]??null,mergedId=[...ids][0]??null,mergedUrl=[...urls][0]??null;
+  if(unique.length){
+   const target=unique.find(e=>e.own)??unique[0];
+   for(const other of unique){
+    if(other===target)continue;
+    if(other.complete)target.complete=true;
+    target.reads.push(...other.reads);
+   }
+   target.uuid=mergedUuid;target.id=mergedId;target.url=mergedUrl;
+   if(mergedUuid)byUuid.set(mergedUuid,target);
+   if(mergedId)byId.set(mergedId,target);
+   if(mergedUrl)byUrl.set(mergedUrl,target);
+   if(target.own)continue;
    if(complete){
-    entry.complete=true;
-    entry.reads.push({data:source,line:call.line,resultLine:read.resultLine});
+    target.complete=true;
+    target.reads.push({data:source,line:call.line,resultLine:read.resultLine});
    }
    continue;
   }
-  const entry={id,uuid,url,complete,reads:complete?[{data:source,line:call.line,resultLine:read.resultLine}]:[]};
-  if(uuid)byUuid.set(uuid,entry);
-  if(id)byId.set(id,entry);
-  if(url)byUrl.set(url,entry);
+  const entry={id:mergedId,uuid:mergedUuid,url:mergedUrl,complete,reads:complete?[{data:source,line:call.line,resultLine:read.resultLine}]:[]};
+  if(mergedUuid)byUuid.set(mergedUuid,entry);
+  if(mergedId)byId.set(mergedId,entry);
+  if(mergedUrl)byUrl.set(mergedUrl,entry);
  }
  const verified=new Map();
  for(const [uuid,entry] of byUuid)if(!entry.own&&entry.complete&&entry.reads.length)verified.set(uuid,entry);

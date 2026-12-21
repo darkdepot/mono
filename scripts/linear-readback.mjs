@@ -83,19 +83,18 @@ function replaceProjectCards(segment,project,refMap,ownOk){
  return out;
 }
 
-// Only the bound project and verified reference reads can turn a rendered chip into a key.
-// Fenced, indented, and inline code stay literal.
-function projectChips(value,project,references=null){
- if(typeof value!=='string')return value;
- const ownOk=text(project?.uuid)&&text(project?.id)&&project.id!==project.uuid;
- const refMap=referenceMap(references,project);
- if(!ownOk&&!refMap.size)return value;
+function markdownParts(value){
  const parts=[],containers=[];
- let fence=null,paragraph=false,prose=[];
- const flush=()=>{
+ let fence=null,paragraph=false,indented=null,prose=[];
+ const flushProse=()=>{
   if(!prose.length)return;
-  parts.push(replaceProjectCards(prose.join('\n'),project,refMap,ownOk));
+  parts.push({code:false,text:prose.join('\n')});
   prose=[];
+ };
+ const closeIndented=()=>{
+  if(!indented)return;
+  prose.push(...indented.blanks);
+  indented=null;
  };
  for(const raw of value.split('\n')){
   let line=layoutLine(raw),depth=0;
@@ -112,17 +111,21 @@ function projectChips(value,project,references=null){
   }
   if(fence){
    if(depth===containers.length){
-    parts.push(raw);
+    fence.lines.push(raw);
     const close=line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*\r?$/);
-    if(close&&close[1][0]===fence[0]&&close[1].length>=fence.length)fence=null;
+    if(close&&close[1][0]===fence.mark[0]&&close[1].length>=fence.mark.length){
+     parts.push({code:true,text:fence.lines.join('\n')});
+     fence=null;
+    }
     continue;
    }
+   parts.push({code:true,text:fence.lines.join('\n')});
    fence=null;
   }
   let changed=depth!==containers.length;
   const open=openingFence(line);
   if(changed&&paragraph&&!blankLine.test(line)&&!quotePrefix.test(line)&&!listStart(line,false)&&
-    !thematicRule.test(line)&&!atxHeading.test(line)&&!open&&!line.startsWith('    ')){
+    !thematicRule.test(line)&&!atxHeading.test(line)&&!open){
    prose.push(raw);
    continue;
   }
@@ -134,17 +137,52 @@ function projectChips(value,project,references=null){
    else break;
    changed=true;
   }
-  if(changed)paragraph=false;
-  if(blankLine.test(line)){paragraph=false;prose.push(raw);continue;}
+  if(changed){paragraph=false;closeIndented();}
+  if(blankLine.test(line)){
+   paragraph=false;
+   if(indented)indented.blanks.push(raw);
+   else prose.push(raw);
+   continue;
+  }
   const innerOpen=openingFence(line);
-  if(innerOpen){flush();fence=innerOpen;paragraph=false;parts.push(raw);continue;}
-  if(line.startsWith('    ')){flush();parts.push(raw);continue;}
+  if(innerOpen){
+   closeIndented();
+   flushProse();
+   fence={mark:innerOpen,lines:[raw]};
+   paragraph=false;
+   continue;
+  }
+  if(!paragraph&&line.startsWith('    ')){
+   if(indented){
+    indented.part.text+='\n'+[...indented.blanks,raw].join('\n');
+    indented.blanks=[];
+   }else{
+    flushProse();
+    const part={code:true,text:raw};
+    parts.push(part);
+    indented={part,blanks:[]};
+   }
+   continue;
+  }
+  closeIndented();
   const underline=paragraph&&/^ {0,3}(?:=+|-+) *\r?$/.test(line);
   paragraph=!underline&&!thematicRule.test(line)&&!atxHeading.test(line);
   prose.push(raw);
  }
- flush();
- return parts.join('\n');
+ if(fence)parts.push({code:true,text:fence.lines.join('\n')});
+ closeIndented();
+ flushProse();
+ return parts;
+}
+
+// Only the bound project and verified reference reads can turn a rendered chip into a key.
+// Fenced, indented, and inline code stay literal.
+function projectChips(value,project,references=null){
+ if(typeof value!=='string')return value;
+ const ownOk=text(project?.uuid)&&text(project?.id)&&project.id!==project.uuid;
+ const refMap=referenceMap(references,project);
+ if(!ownOk&&!refMap.size)return value;
+ return markdownParts(value).map(part=>part.code?part.text:replaceProjectCards(part.text,project,refMap,ownOk)).join('\n');
 }
 
 // A write and its read-back are compared by their words and numbers in order. Linear reformats a text on save
@@ -153,22 +191,37 @@ function projectChips(value,project,references=null){
 // wrapper and percent-encoding; a link to its own label (README.md:7 stored as [README.md:7](<http://README.md:7>))
 // counts once, and an issue chip counts as its label.
 const linkTarget=dest=>{dest=dest.replace(/^<|>$/g,'');try{return decodeURI(dest);}catch{return dest;}};
-const normalizedProse=(value,project,references=null)=>projectChips(value,project,references).normalize('NFC')
+const normalizeProseText=value=>value.normalize('NFC')
  .replace(/<issue\b[^<>]*\blabel="([^"]*)"[^<>]*\/\s*>|<issue\b[^<>]*>([^<>]*)<\/issue>/g,(all,label,inner)=>` ${label??inner} `)
  .replace(/\[((?:[^\[\]\\\n]|\\.|\[[^\[\]\n]*\])*)\]\((<[^<>\n]*>|(?:[^\s<>()]|\([^\s<>()]*\))*)((?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?)\)/g,
   (all,label,dest,title)=>{const target=linkTarget(dest);return ` ${label} ${[label,`http://${label}`].includes(target)?'':Buffer.from(target).toString('hex')} ${title} `;});
+const normalizedProse=(value,project,references=null)=>normalizeProseText(projectChips(value,project,references));
 const wordTokens=value=>value.match(/[\p{L}\p{N}]+/gu)??[];
+const tokenize=(value,keySplit)=>{
+ const runs=value.split(keySplit),tokens=[];
+ for(let i=0;i<runs.length;i++){
+  if(i%2)tokens.push(runs[i]);
+  else tokens.push(...wordTokens(runs[i]));
+ }
+ return tokens;
+};
 function words(value,project,references=null){
- const normalized=normalizedProse(value,project,references);
+ if(typeof value!=='string')return [];
+ const ownOk=text(project?.uuid)&&text(project?.id)&&project.id!==project.uuid;
+ const refMap=referenceMap(references,project);
  const selfKey=text(project?.id)&&project.id!==project.uuid&&!PROJECT_KEY.test(project.id)
   ?project.id.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'):null;
  const keySplit=selfKey
   ?new RegExp(`(?<![\\p{L}\\p{N}])(P-[A-Z0-9]+-\\d+|${selfKey})(?![\\p{L}\\p{N}])`,'gu')
   :/(?<![\p{L}\p{N}])(P-[A-Z0-9]+-\d+)(?![\p{L}\p{N}])/gu;
- const runs=normalized.split(keySplit),tokens=[];
- for(let i=0;i<runs.length;i++){
-  if(i%2)tokens.push(runs[i]);
-  else tokens.push(...wordTokens(runs[i]));
+ const tokens=[];
+ for(const part of markdownParts(value)){
+  if(part.code){
+   tokens.push('\0code',...tokenize(part.text.normalize('NFC'),keySplit),'\0/code');
+   continue;
+  }
+  const prose=ownOk||refMap.size?replaceProjectCards(part.text,project,refMap,ownOk):part.text;
+  tokens.push(...tokenize(normalizeProseText(prose),keySplit));
  }
  return tokens;
 }
