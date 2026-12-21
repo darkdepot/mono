@@ -2172,7 +2172,7 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
       if (!outcome) throw Object.assign(new ShipPending('bot reply not seen in this attempt'), { botWaiting: true });
       const quietMs = config.quietSec * 1000;
       const quiet = awakeWindow(state.lastEventAt, now,
-        request.watch !== true || now - state.lastEventAt >= quietMs ? journal() : null);
+        request.watch !== true || now - state.lastEventAt >= quietMs ? (events ?? journal()) : null);
       if (quiet.ms >= quietMs) {
         if (liveRun && canonical(readLiveRun(head, request.preflight.pins)) !== canonical(liveRun)) continue;
         if (waitFile) fs.rmSync(waitFile, { force: true });

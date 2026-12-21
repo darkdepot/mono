@@ -145,9 +145,9 @@ function claudeQaPublication(identity, { agentId, log }, { active, budget }) {
   });
 }
 
-if (isMain(import.meta.url)) {
+export async function runQaCli(argvInput = process.argv.slice(2)) {
   try {
-    const [command, ...argv] = process.argv.slice(2);
+    const [command, ...argv] = argvInput;
     const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, command === 'live-run' ? ['replace'] : []);
     const budget = processBudget();
     const workbench = wbName(args.name) || (args.root || args.config || args.pins) && hostKind('QA', budget) === 'workbench';
@@ -336,3 +336,5 @@ if (isMain(import.meta.url)) {
     process.exitCode = interruption ? (interruption === 'SIGINT' ? 130 : 143) : 1;
   }
 }
+
+if (isMain(import.meta.url)) await runQaCli();
