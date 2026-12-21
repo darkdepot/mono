@@ -3,9 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { registeredCheckout } from './workbench-products.mjs';
-import { digest, readStartEpoch } from './runtime.mjs';
+import { digest, readStartEpoch, resolvedLocation } from './runtime.mjs';
 
-export const home = os.homedir();
+export const home = resolvedLocation(path.resolve(os.homedir()));
 export const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
 export const probeRoot = path.join(home, '.mono-agent-workflow/workbench-probes', digest(path.resolve(import.meta.dirname, '..')));
 export const workerDir = path.join(home, '.linear/local-coding-worker');
