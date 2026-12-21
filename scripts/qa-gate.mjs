@@ -162,6 +162,13 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       need(eligible.some(row => row.issue === issue), 'current implementation is canceled or duplicate');
       need(eligible.every(row => row.mergedAt === null || (typeof row.mergedAt === 'string'
         && Number.isFinite(Date.parse(row.mergedAt)))), 'current project merge progress required');
+      for (const row of eligible) {
+        const member = state.tasks?.[row.issue];
+        const sameHead = member && (sha(row.head) ? member.head === row.head
+          : row.mergedAt === null && row.head == null && member.head == null);
+        need(!member || (member.project === task.project && sameHead),
+          `project member ${row.issue} state mismatch`);
+      }
       build = eligible.map(({ issue, head }) => ({ issue, head }));
       const unmerged = eligible.filter(row => row.mergedAt === null);
       const held = project.heldIssues ?? [];

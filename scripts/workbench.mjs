@@ -162,16 +162,25 @@ function requireIssueEvidence(ctx, target) {
   issueRead(ctx, target);
 }
 
+const ignoredProjectRow = row => (Array.isArray(row.labels) && row.labels.includes('Этап')) ||
+  ['canceled', 'duplicate'].includes(row.statusType);
+
 function verifyState(ctx, state) {
   need(isDeepStrictEqual(state.workbench, assignment(ctx).workbench), 'другое состояние QA');
   need(Object.keys(state.tasks).length, 'нет задач QA');
   const members = new Set();
   for (const [projectId, project] of Object.entries(state.projects ?? {})) {
     need(project.issues?.length, 'пустой проект QA');
-    for (const { issue, issueId } of project.issues) {
+    for (const row of project.issues) {
+      const { issue, issueId } = row;
       const task = state.tasks?.[issue];
       need(!members.has(issue) && (!task || task.project === projectId && (!issueId || issueId === task.issueId)),
         'другое назначение проекта QA');
+      if (task && !ignoredProjectRow(row)) {
+        need((/^[a-f0-9]{40}$/.test(row.head) && task.head === row.head) ||
+          (row.mergedAt == null && row.head == null && task.head == null),
+          'не совпадает коммит участника проекта QA');
+      }
       members.add(issue);
       requireIssueEvidence(ctx, { issue, issueId: task?.issueId ?? issueId, projectId });
     }
@@ -199,16 +208,22 @@ function checkExpected(ctx, args, expected, target) {
   need(isDeepStrictEqual(state.workbench, current.workbench) && task?.project === projectId &&
     task.issueId === issueId && task.head === args.head && Array.isArray(members) && Array.isArray(expected.build),
     'сверьте состояние проекта QA перед публикацией ожиданий');
-  const build = new Map();
+  const build = new Map(), seen = new Set();
   for (const row of members) {
     need(Array.isArray(row.labels) && typeof row.statusType === 'string', 'нет статуса участника сборки QA');
-    if (row.labels.includes('Этап') || ['canceled', 'duplicate'].includes(row.statusType)) continue;
+    need(!seen.has(row.issue), 'другая задача в составе сборки QA');
+    seen.add(row.issue);
+    if (ignoredProjectRow(row)) continue;
     const member = state.tasks[row.issue];
-    need(!build.has(row.issue) && /^[a-f0-9]{40}$/.test(row.head) &&
+    need(/^[a-f0-9]{40}$/.test(row.head) &&
       (!member || member.project === projectId && (!row.issueId || row.issueId === member.issueId)),
       'другая задача в составе сборки QA');
+    need(!member || member.head === row.head, 'не совпадает коммит участника сборки QA');
     requireIssueEvidence(ctx, { issue: row.issue, issueId: member?.issueId ?? row.issueId, projectId });
     build.set(row.issue, row.head);
+  }
+  for (const [key, member] of Object.entries(state.tasks ?? {})) {
+    if (member?.project === projectId) need(seen.has(key), 'нет задачи в составе проекта QA');
   }
   need(build.get(issue) === args.head && expected.build.length === build.size &&
     expected.build.every(row => build.has(row.issue) && build.get(row.issue) === row.head && build.delete(row.issue)),

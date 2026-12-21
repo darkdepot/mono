@@ -2980,6 +2980,86 @@ test('Workbench validates the complete QA project build before saving expectatio
   ok(launch());
 });
 
+test('MONO-860 Workbench rejects stale held member commit before state-write, publish and launch-claude', t => {
+  const f = fixture(t, 'claude', 'qa', 'work', false, 'demo',
+    { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
+  const head = '1'.repeat(40), oldHead = '2'.repeat(40), newHead = '3'.repeat(40);
+  const second = { ...task, id: 'Q-2', uuid: other };
+  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '4'.repeat(40) });
+  const workbench = ok(f.run([wb, 'product'])).workbench;
+  const makeState = (taskHead, rowHead) => ({
+    workbench,
+    tasks: {
+      [task.id]: { issueId: issue, head, project },
+      [second.id]: { issueId: other, head: taskHead, project },
+    },
+    projects: {
+      [project]: {
+        heldIssues: [second.id, task.id],
+        issues: [
+          { issue: task.id, issueId: issue, head, labels: [], statusType: 'started', mergedAt: null },
+          { issue: second.id, issueId: other, head: rowHead, labels: [], statusType: 'started', mergedAt: null },
+        ],
+      },
+    },
+  });
+  const makeBuild = memberHead => [{ issue: task.id, head }, { issue: second.id, head: memberHead }];
+  const cmd = (name, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), name, '--root', f.root, ...args]);
+  const args = ['--scope', 'project', '--issue', task.id, '--head', head];
+  const statePath = path.join(f.root, 'qa/state.json');
+  const expectedPath = path.join(qa.dir, 'project-expected.json');
+  const launchPath = path.join(qa.dir, 'project-launch.json');
+  const progressPath = path.join(qa.dir, 'project-progress.json');
+  const publish = build => cmd('publish', ...args, '--part', 'expected', '--file',
+    write(path.join(f.root, 'input.json'), { ...qa.expected, workbench, project, issueId: issue, projectId: project, scope: 'project', build }));
+  const launch = () => cmd('launch-claude', ...args, '--config', f.file, '--definition', f.definition('qa'),
+    '--name', f.role.name, '--session-started', f.started, '--recording', 'cast', ...f.before);
+  f.parent.push(use('closing', linear + 'get_issue', { id: task.id }), answer('closing', task),
+    use('member', linear + 'get_issue', { id: second.id }), answer('member', second));
+  f.sync();
+
+  // Initial synchronized state with an unstarted peer (head: null in both tasks and project rows) succeeds.
+  ok(cmd('state-write', '--file', write(path.join(f.root, 'state-unstarted.json'), makeState(null, null)), '--expect', '0'));
+  refused(cmd('state-write', '--file', write(path.join(f.root, 'state-null-mismatch.json'), makeState(newHead, null)), '--expect', '1'),
+    /коммит/, 1);
+
+  // Synchronized state with both commits set succeeds.
+  ok(cmd('state-write', '--file', write(path.join(f.root, 'state.json'), makeState(oldHead, oldHead)), '--expect', '1'));
+  const savedBefore = fs.readFileSync(statePath, 'utf8');
+
+  // state-write refuses mismatched held member head without changing qa/state.json.
+  refused(cmd('state-write', '--file', write(path.join(f.root, 'state-stale.json'), makeState(newHead, oldHead)), '--expect', '2'),
+    /коммит/, 1);
+  assert.equal(fs.readFileSync(statePath, 'utf8'), savedBefore);
+
+  // If qa/state.json already holds a newer tasks['Q-2'].head than projects[project].issues,
+  // publish refuses both the stale and the new build without writing project-expected.json.
+  const staleState = write(statePath, { ...makeState(newHead, oldHead), revision: 2 });
+  const staleStateBytes = fs.readFileSync(staleState, 'utf8');
+  refused(publish(makeBuild(oldHead)), /коммит/, 1);
+  refused(publish(makeBuild(newHead)), /коммит/, 1);
+  assert.equal(fs.existsSync(expectedPath), false);
+  assert.equal(fs.readFileSync(statePath, 'utf8'), staleStateBytes);
+
+  // launch-claude also refuses a previously saved stale expected.build without writing launch or progress files.
+  const staleExpectedBytes = fs.readFileSync(
+    write(expectedPath, { ...qa.expected, workbench, project, issueId: issue, projectId: project, scope: 'project', build: makeBuild(oldHead) }),
+    'utf8');
+  refused(launch(), /коммит/, 1);
+  assert.equal(fs.existsSync(launchPath), false);
+  assert.equal(fs.existsSync(progressPath), false);
+  assert.equal(fs.readFileSync(expectedPath, 'utf8'), staleExpectedBytes);
+  assert.equal(fs.readFileSync(statePath, 'utf8'), staleStateBytes);
+
+  // Synchronizing both state entries and expected.build allows state-write, publish and launch-claude to pass.
+  ok(cmd('state-write', '--file', write(path.join(f.root, 'state-synced.json'), makeState(newHead, newHead)), '--expect', '2'));
+  refused(publish(makeBuild(oldHead)), /состав/, 1);
+  assert.equal(fs.readFileSync(expectedPath, 'utf8'), staleExpectedBytes);
+  ok(publish(makeBuild(newHead)));
+  ok(launch());
+  assert.equal(fs.existsSync(launchPath), true);
+});
+
 test('Workbench retirement checks the actual legacy worker, saved plan and fallback paths under lock', t => {
   const f = fixture(t, 'claude');
   const dir = path.join(f.root, 'dispatch/Q-1-a1');
