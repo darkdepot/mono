@@ -168,9 +168,10 @@ function verifyTrustedRoot(info, previous, report, output, baseGrants) {
         'report worktree does not match workers.json entry');
     if (source.thread_id !== undefined)
       need(source.thread_id === entry.thread_id, 'report thread_id does not match workers.json entry');
-    if (source.pid !== undefined)
-      need(source.pid === entry.pid, 'report pid does not match workers.json entry');
   }
+  // A resume in the same attempt updates workers.json pid while keeping the prior report on disk.
+  if (report.pid !== undefined)
+    need(report.pid === entry.pid, 'report pid does not match workers.json entry');
   const previousGrants = new Set(previous.capsule.writable_roots.map(resolvedLocation));
   const reportGrants = new Set(report.capsule.writable_roots.map(resolvedLocation));
   need(previousGrants.has(resolvedWorktree) && reportGrants.has(resolvedWorktree),

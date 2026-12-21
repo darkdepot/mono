@@ -388,6 +388,25 @@ test('MONO-725: repeat Ship publication via fallback .orchestrator without --roo
     } finally { f.cleanup(); }
   }
 
+  // 1b. Repeat Ship after resume in the same attempt (registry pid changes from 111 to 222) passes via both .orchestrator and reports/.
+  for (const useFallback of [true, false]) {
+    const f = setup({ predecessorsInFallback: useFallback });
+    try {
+      const cert = certFor('MONO-725');
+      const shipOut = useFallback ? f.fallbackShip : path.join(f.reports, 'MONO-725-phase-ship.json');
+      f.writeWorker({ pid: 111 });
+      const first = publishPhase(f.phase('ship', 1, { status: 'green', certificate: cert, pid: 111 }), shipOut);
+      recordGreenShip({ root: f.root, worktree: f.worktree }, first);
+      f.writeWorker({ pid: 222 });
+      const second = publishPhase(f.phase('ship', 2, { status: 'green', certificate: cert, pid: 222 }), shipOut);
+      assert.equal(second.sequence, 2);
+      recordGreenShip({ root: f.root, worktree: f.worktree }, second);
+      const third = publishPhase(f.phase('ship', 3, { status: 'parked', reason: 'needs-decision', text: 'after resume', certificate: null }), shipOut);
+      assert.equal(third.sequence, 3);
+      assert.equal(third.status, 'parked');
+    } finally { f.cleanup(); }
+  }
+
   // 2. Explicit --root keeps working as before; foreign explicit root refuses.
   {
     const f = setup({ predecessorsInFallback: true });
