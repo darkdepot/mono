@@ -26,24 +26,266 @@ const rawRead=file=>{try{return unwrap(read(file));}catch(error){missing(error.c
 const ownUrl=url=>typeof url==='string'&&url.startsWith('https://linear.app/monotest/');
 const idOf=row=>row?.uuid??row?.id;
 const bodyOf=row=>row?.body??row?.content??row?.description;
-// Linear stores a "- " list item as "* "; a retry copies the stored marker.
-const listMarkers=value=>value.replace(/^( {0,3})[-*+] /gm,'$1* ');
-// A nothing-saved patch is recovered by a later successful same-document write
-// that makes every intended edit, plus a fresh read-back. An edit is its
-// (old_string, new_string) pair, compared modulo Linear's list-marker rewrite:
-// the retry's pairs applied to an intended target must give exactly its
-// replacement, so a retry may narrow the context but not change target or text.
-// The read-back must no longer hold any replaced old text, and must hold every
-// retry replacement, which confirms pairs the retry added. Replacement text
-// found somewhere in the document proves nothing on its own.
-const edits=patch=>Array.isArray(patch)&&patch.length&&patch.every(p=>typeof p?.old_string==='string'&&p.old_string.length&&typeof p.new_string==='string')
- ?patch.map(p=>({old:listMarkers(p.old_string),new:listMarkers(p.new_string)})):null;
-const madeBy=(intended,retried)=>{
- let target=intended.old;
- for(const edit of retried)if(target.includes(edit.old))target=target.replace(edit.old,()=>edit.new);
- return target===intended.new;
+// Linear stores a "- " list item as "* " and rewrites prose links (angle-bracket
+// destinations, bare <URL> autolinks, percent-encoded non-ASCII targets, and
+// self-links like [URL](URL) or bare-token [file:7](<http://file:7>)). Fenced
+// blocks, 4-space/tab indented code lines, inline code spans, images and escaped
+// delimiters stay literal.
+const listMarkers=(value,atLineStart=true)=>value.replace(/(^|\n)( {0,3})[-*+] /g,(all,lead,indent)=>lead||atLineStart?`${lead}${indent}* `:all);
+const decodeNonAsciiUri=dest=>dest.replace(/(?:%[89A-Fa-f][0-9A-Fa-f])+/g,raw=>{try{const decoded=decodeURI(raw);return /\s/.test(decoded)?raw:decoded;}catch{return raw;}});
+const bareTokenAutolink=label=>!label.includes('://')&&!/^tel:/i.test(label)&&!/^[a-z][a-z0-9+.-]*:(?!\d)/i.test(label);
+const patchLinks=(value,collapseAutolinks=true)=>{
+ const out=value
+  .replace(/(\]\()<([^<>\s]+)>((?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\))/g,(_,open,dest,close)=>`${open}${decodeNonAsciiUri(dest)}${close}`)
+  .replace(/(\]\()((?:[^\s<>()]|\([^\s<>()]*\))+)((?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\))/g,(_,open,dest,close)=>`${open}${decodeNonAsciiUri(dest)}${close}`)
+  .replace(/(\\*)<(https?:\/\/[^<>\s]+)>/g,(all,slashes,url)=>slashes.length%2||url.endsWith('\\')?all:`${slashes}${decodeNonAsciiUri(url)}`)
+  .replace(/(https?:\/\/(?:[^\s<>()\[\]]|\([^\s<>()\[\]]*\))+)/g,(_,url)=>decodeNonAsciiUri(url));
+ if(!collapseAutolinks)return out;
+ return out
+  .replace(/(\\*)(\[)(https?:\/\/[^\]\s]+)\]\(\3\)/g,(all,slashes,_,url,offset,source)=>slashes.length%2||(offset>0&&source[offset-1]==='!'&&!slashes)?all:`${slashes}${url}`)
+  .replace(/(\\*)(\[)([^\[\]\s]+)\]\(http:\/\/\3\)/g,(all,slashes,_,label,offset,source)=>slashes.length%2||(offset>0&&source[offset-1]==='!'&&!slashes)||!bareTokenAutolink(label)?all:`${slashes}${label}`);
 };
-const gone=(edit,content)=>edit.new.includes(edit.old)||!content.includes(edit.old);
+const PROSE_TOKEN=/(?:^|\n)(?: {0,3})[-*+] |\\*!?\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]\((?:<[^<>\s]+>|(?:[^\s<>()]|\([^\s<>()]*\))+)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\)|\]\((?:<[^<>\s]+>|(?:[^\s<>()]|\([^\s<>()]*\))+)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\)|\\*<https?:\/\/[^<>\s]+>|https?:\/\/(?:[^\s<>()\[\]]|\([^\s<>()\[\]]*\))+/g;
+function pushProseSpans(spans,chunk,atLineStart,collapseAutolinks){
+ if(!chunk)return;
+ let cursor=0;
+ for(const match of chunk.matchAll(PROSE_TOKEN)){
+  if(match.index>cursor){const lit=chunk.slice(cursor,match.index);spans.push({kind:'prose',raw:lit,norm:lit});}
+  const raw=match[0],norm=patchLinks(listMarkers(raw,atLineStart&&match.index===0),collapseAutolinks);
+  spans.push({kind:'prose',raw,norm});
+  cursor=match.index+raw.length;
+ }
+ if(cursor<chunk.length){const lit=chunk.slice(cursor);spans.push({kind:'prose',raw:lit,norm:lit});}
+}
+function inlinePatchSpans(segment,collapseAutolinks){
+ const spans=[];let index=0;
+ while(index<segment.length){
+  const open=segment.indexOf('`',index);
+  if(open<0){pushProseSpans(spans,segment.slice(index),index===0||segment[index-1]==='\n',collapseAutolinks);break;}
+  let end=open;while(end<segment.length&&segment[end]==='`')end++;
+  const ticks=end-open;let close=-1,scan=end;
+  while(scan<segment.length){
+   const next=segment.indexOf('`',scan);if(next<0)break;
+   let nextEnd=next;while(nextEnd<segment.length&&segment[nextEnd]==='`')nextEnd++;
+   if(nextEnd-next===ticks){close=nextEnd;break;}
+   scan=nextEnd;
+  }
+  pushProseSpans(spans,segment.slice(index,open),index===0||segment[index-1]==='\n',collapseAutolinks);
+  if(close<0){const raw=segment.slice(open,end);spans.push({kind:'prose',raw,norm:raw});index=end;}
+  else{const raw=segment.slice(open,close);spans.push({kind:'code',raw,norm:raw});index=close;}
+ }
+ return spans;
+}
+function patchSpans(value,collapseAutolinks=true){
+ const lines=value.split('\n'),spans=[];
+ let fence=null,paragraph=[];
+ const pushLine=(line,kind,sep)=>{
+  if(sep)spans.push({kind:'prose',raw:'\n',norm:'\n'});
+  spans.push({kind,raw:line,norm:line});
+ };
+ const flush=(sepBefore)=>{
+  if(!paragraph.length)return false;
+  if(sepBefore)spans.push({kind:'prose',raw:'\n',norm:'\n'});
+  spans.push(...inlinePatchSpans(paragraph.join('\n'),collapseAutolinks));
+  paragraph=[];
+  return true;
+ };
+ let emitted=false;
+ for(const line of lines){
+  const marker=line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+  if(fence){
+   pushLine(line,'code',emitted);emitted=true;
+   if(marker&&marker[1][0]===fence[0]&&marker[1].length>=fence.length&&!marker[2].trim())fence=null;
+   continue;
+  }
+  if(marker&&!(marker[1][0]==='`'&&marker[2].includes('`'))){
+   if(flush(emitted))emitted=true;
+   fence=marker[1];pushLine(line,'code',emitted);emitted=true;continue;
+  }
+  if(/^(?: {4}|\t)/.test(line)){
+   if(flush(emitted))emitted=true;
+   pushLine(line,'code',emitted);emitted=true;continue;
+  }
+  if(line.trim()===''){
+   if(flush(emitted))emitted=true;
+   pushLine(line,'prose',emitted);emitted=true;continue;
+  }
+  paragraph.push(line);
+ }
+ flush(emitted);
+ return spans;
+}
+const patchText=(value,collapseAutolinks=true)=>patchSpans(value,collapseAutolinks).map(s=>s.norm).join('');
+// A nothing-saved patch is recovered by a later successful same-document write
+// that makes every intended edit on the actual prior document (modulo Linear's
+// list-marker and prose-link rewrites), plus a fresh read-back matching the
+// resulting document. A retry may narrow context or add extra non-conflicting
+// edits, but cannot shift an edit onto another line or leave stale links behind.
+const patchEdit=p=>{
+ if((p?.op===undefined||p.op==='replace')&&typeof p?.old_string==='string'&&p.old_string.length&&typeof p.new_string==='string'){
+  return {
+   rawOld:p.old_string,rawNew:p.new_string,
+   old1:patchText(p.old_string,false),new1:patchText(p.new_string,false),
+   old2:patchText(p.old_string,true),new2:patchText(p.new_string,true),
+   hasCode:patchSpans(p.old_string,false).some(s=>s.kind==='code'),
+   all:p.replace_all===true,
+  };
+ }
+ return null;
+};
+const edits=patch=>{
+ if(!Array.isArray(patch)||!patch.length)return null;
+ const list=patch.map(patchEdit);
+ return list.every(Boolean)?list:null;
+};
+const applyEdit=(target,edit,oldKey,newKey)=>edit.all?target.replaceAll(edit[oldKey],()=>edit[newKey]):target.replace(edit[oldKey],()=>edit[newKey]);
+const madeByLevel=(intended,retried,oldKey,newKey,collapse,used)=>{
+ if(intended[oldKey]===intended[newKey]){
+  let raw=intended.rawOld;
+  for(const edit of retried)if(raw.includes(edit.rawOld)){raw=applyEdit(raw,edit,'rawOld','rawNew');used?.add(edit);}
+  return raw===intended.rawNew&&intended.rawOld!==intended.rawNew;
+ }
+ let target=intended[oldKey];
+ const seen=new Map();
+ for(const edit of retried){
+  const oldText=edit[oldKey],newText=edit[newKey],key=`${oldText}\0${newText}`;
+  if(seen.has(key)&&seen.get(key)!==edit.rawOld&&!(newText.length?target.split(newText).some(part=>part.includes(oldText)):target.includes(oldText))){used?.add(edit);continue;}
+  if(target.includes(edit.rawOld)){target=applyEdit(target,edit,'rawOld','rawNew');used?.add(edit);}
+  else if(target.includes(oldText)){target=applyEdit(target,edit,oldKey,newKey);used?.add(edit);}
+  if(!seen.has(key))seen.set(key,edit.rawOld);
+ }
+ return target===intended[newKey]||patchText(target,collapse)===intended[newKey];
+};
+function overlapsCode(spans,start,end){
+ let pos=0;
+ for(const span of spans){
+  const next=pos+span.norm.length;
+  if(span.kind==='code'&&pos<end&&next>start)return true;
+  pos=next;
+ }
+ return false;
+}
+function replaceNormRanges(spans,ranges,replacement){
+ let out='',pos=0,ri=0;
+ for(const span of spans){
+  const next=pos+span.norm.length;
+  if(ri>=ranges.length||next<=ranges[ri].start){out+=span.raw;pos=next;continue;}
+  const base=span.raw===span.norm?span.raw:span.norm;
+  let local=0;
+  while(ri<ranges.length&&ranges[ri].start<next){
+   const r=ranges[ri];
+   if(r.start>=pos){out+=base.slice(local,r.start-pos)+replacement;}
+   if(r.end<=next){local=r.end-pos;ri++;}
+   else{local=span.norm.length;break;}
+  }
+  out+=base.slice(local);
+  pos=next;
+ }
+ return out;
+}
+function applyNormalizedEdit(rawDoc,edit,oldKey,newKey,collapse){
+ const normOld=edit[oldKey],normNew=edit[newKey];
+ if(edit.all){
+  const spans=patchSpans(rawDoc,collapse);
+  if(!edit.hasCode){
+   let changed=false;
+   const out=[];
+   let proseRun=[];
+   const flushProse=()=>{
+    if(!proseRun.length)return;
+    const norm=proseRun.map(s=>s.norm).join('');
+    const ranges=[];let at=0;
+    while((at=norm.indexOf(normOld,at))>=0){ranges.push({start:at,end:at+normOld.length});at+=normOld.length;}
+    if(ranges.length){changed=true;out.push(replaceNormRanges(proseRun,ranges,normNew));}
+    else out.push(proseRun.map(s=>s.raw).join(''));
+    proseRun=[];
+   };
+   for(const span of spans){
+    if(span.kind==='prose'){proseRun.push(span);continue;}
+    flushProse();
+    if(span.raw.includes(edit.rawOld)){changed=true;out.push(span.raw.split(edit.rawOld).join(edit.rawNew));}
+    else out.push(span.raw);
+   }
+   flushProse();
+   return changed?out.join(''):null;
+  }
+  const normDoc=spans.map(s=>s.norm).join('');
+  const ranges=[];let at=0;
+  while((at=normDoc.indexOf(normOld,at))>=0){ranges.push({start:at,end:at+normOld.length});at+=normOld.length;}
+  return ranges.length?replaceNormRanges(spans,ranges,normNew):null;
+ }
+ const rawStart=rawDoc.indexOf(edit.rawOld);
+ if(rawStart>=0){
+  if(rawDoc.indexOf(edit.rawOld,rawStart+1)>=0)return null;
+  return rawDoc.slice(0,rawStart)+edit.rawNew+rawDoc.slice(rawStart+edit.rawOld.length);
+ }
+ const spans=patchSpans(rawDoc,collapse),normDoc=spans.map(s=>s.norm).join('');
+ const matches=[];let at=0;
+ while((at=normDoc.indexOf(normOld,at))>=0){
+  if(edit.hasCode||!overlapsCode(spans,at,at+normOld.length))matches.push({start:at,end:at+normOld.length});
+  at+=1;
+ }
+ if(matches.length!==1)return null;
+ return replaceNormRanges(spans,matches,normNew);
+}
+function priorDocument(data,docId,beforeLine){
+ const events=[];
+ for(const call of data.calls.filter(c=>c.line<beforeLine&&(c.name==='mcp__monotest__get_document'||c.name==='mcp__monotest__save_document'))){
+  let input;try{input=callInput(data.host,call);}catch{continue;}
+  let res;try{res=resultFor(data.host,call,data.rows);}catch{continue;}
+  if(res.resultLine>=beforeLine||idOf(res.value)!==docId)continue;
+  events.push({...res,input});
+ }
+ events.sort((a,b)=>a.resultLine-b.resultLine);
+ let content=null;
+ for(const event of events){
+  if(event.name==='mcp__monotest__get_document'){
+   if(typeof event.value.content==='string'&&!elided(event.value.content))content=event.value.content;
+   continue;
+  }
+  if(Object.hasOwn(event.input,'patch')){
+   if(typeof content!=='string'||!Array.isArray(event.input.patch)||!event.input.patch.length)return null;
+   try{content=applyPatch('document',docId,content,event.input.patch);}catch{return null;}
+  }else if(typeof event.value.content==='string'&&!elided(event.value.content)){
+   content=event.value.content;
+  }else if(typeof event.input?.content==='string'&&!elided(event.input.content)){
+   content=event.input.content;
+  }
+ }
+ return content;
+}
+function matchRecovery(priorContent,afterRetry,wanted,retried,collapse){
+ const oldKey=collapse?'old2':'old1',newKey=collapse?'new2':'new1';
+ const used=new Set();
+ for(const intended of wanted)if(!madeByLevel(intended,retried,oldKey,newKey,collapse,used))return false;
+ let doc=priorContent;
+ for(const edit of wanted){
+  doc=applyNormalizedEdit(doc,edit,oldKey,newKey,collapse);
+  if(doc===null)return false;
+ }
+ for(const edit of retried){
+  if(used.has(edit))continue;
+  doc=applyNormalizedEdit(doc,edit,oldKey,newKey,collapse);
+  if(doc===null)return false;
+ }
+ const expected=patchText(afterRetry,collapse);
+ return doc===expected||patchText(doc,collapse)===expected;
+}
+const docsEquivalent=(expected,actual)=>
+ expected===actual||
+ patchText(expected,false)===patchText(actual,false)||
+ patchText(expected,true)===patchText(actual,true);
+function readStartedAfter(data,read,readInput,retryLine,savedResultLine,readResultLine){
+ if(read.line>savedResultLine)return true;
+ // Claude can stream a follow-up get_document tool_use before save_document's
+ // tool_result arrives, then gate execution with can_use_tool after the save.
+ if(data.host!=='claude'||read.line<=retryLine||readResultLine<=savedResultLine||!text(read.callId))return false;
+ const requests=data.rows.filter(r=>r.value.type==='control_request'&&r.value.request?.tool_use_id===read.callId);
+ return requests.length===1&&requests[0].line>read.line&&requests[0].line>savedResultLine&&requests[0].line<readResultLine&&
+  requests[0].value.request?.subtype==='can_use_tool'&&
+  requests[0].value.request?.tool_name===read.name&&
+  isDeepStrictEqual(requests[0].value.request?.input,readInput);
+}
 function recoveredUnsavedWrite(data,call){
  const error=unsavedResult(data.host,call,data.rows);
  if(!error||call.name!=='mcp__monotest__save_document')return false;
@@ -52,15 +294,21 @@ function recoveredUnsavedWrite(data,call){
  if(!text(input?.id)||!wanted)return false;
  for(const retry of data.calls.filter(c=>c.line>error.line&&c.name===call.name)){
   const again=callInput(data.host,retry),retried=edits(again?.patch);
-  if(again?.id!==input.id||!retried||!wanted.every(edit=>madeBy(edit,retried)))continue;
+  if(again?.id!==input.id||!retried)continue;
+  const priorContent=priorDocument(data,input.id,retry.line);
+  if(typeof priorContent!=='string')continue;
+  let afterRetry;try{afterRetry=applyPatch('document',input.id,priorContent,again.patch);}catch{continue;}
+  if(!matchRecovery(priorContent,afterRetry,wanted,retried,false)&&!matchRecovery(priorContent,afterRetry,wanted,retried,true))continue;
   let saved;try{saved=resultFor(data.host,retry,data.rows);}catch{continue;}
   if(idOf(saved.value)!==input.id)continue;
-  for(const read of data.calls.filter(c=>c.line>saved.resultLine&&c.name==='mcp__monotest__get_document')){
-   if(callInput(data.host,read)?.id!==input.id)continue;
-   let fresh;try{fresh=resultFor(data.host,read,data.rows).value;}catch{continue;}
+  for(const read of data.calls.filter(c=>c.line>retry.line&&c.name==='mcp__monotest__get_document')){
+   const readInput=callInput(data.host,read);
+   if(readInput?.id!==input.id)continue;
+   let freshResult;try{freshResult=resultFor(data.host,read,data.rows);}catch{continue;}
+   if(!readStartedAfter(data,read,readInput,retry.line,saved.resultLine,freshResult.resultLine))continue;
+   const fresh=freshResult.value;
    if(idOf(fresh)!==input.id||typeof fresh.content!=='string'||elided(fresh.content))continue;
-   const content=listMarkers(fresh.content);
-   if(wanted.every(edit=>gone(edit,content))&&retried.every(edit=>gone(edit,content)&&content.includes(edit.new)))return true;
+   if(docsEquivalent(afterRetry,fresh.content))return true;
   }
  }
  return false;

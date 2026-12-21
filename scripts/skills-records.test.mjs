@@ -2661,6 +2661,243 @@ test('MONO-493 nothing-saved recovery is not proved by replacement text that alr
  f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
  const r=f.check();assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);
 });
+// MONO-930: Linear wraps link destinations in <URL> and rewrites bare URLs/tokens into autolinks.
+// A failed patch without <URL> recovers when a retry with the stored link form succeeds and reads back cleanly.
+for(const mode of ['recovered','no-retry','wrong-url','no-fresh-read','partial-readback'])test(`MONO-930 nothing-saved recovery accepts Linear angle-bracket links (${mode})`,t=>{
+ const base='https://linear.app/monotest/project/demo-1234',next=`${base}#comment-1`,other=`${base}#comment-2`;
+ const f=textFixture(t,'claude','defer');
+ const doc={id:'brief',projectId,title:'Brief',content:`Источник: [запись](<${base}>).\nПовтор: [запись](<${base}>).`};
+ const savedUrl=mode==='wrong-url'?other:next;
+ const final={...doc,content:`Источник: [запись](<${savedUrl}>).\nПовтор: [запись](<${savedUrl}>).`};
+ const fresh=mode==='partial-readback'?{...doc,content:`Источник: [запись](<${next}>).\nПовтор: [запись](<${base}>).`}:final;
+ const bad=f.call('bad-patch','mcp__monotest__save_document',{id:'brief',patch:[{op:'replace',old_string:`(${base})`,new_string:`(${next})`,replace_all:true}]});
+ const error={type:'user',message:{content:[{...resumeLive.writeError,tool_use_id:'bad-patch'}]}};
+ const retry=f.call('patch','mcp__monotest__save_document',{id:'brief',patch:[{op:'replace',old_string:`(<${base}>)`,new_string:`(${savedUrl})`,replace_all:true}]});
+ const events=[f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',doc),bad,error];
+ if(mode!=='no-retry')events.push(retry,f.result('patch',final));
+ if(mode!=='no-fresh-read')events.push(f.call('fresh','mcp__monotest__get_document',{id:'brief'}),f.result('fresh',fresh));
+ f.events.splice(7,0,...events);f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
+ const r=f.check();
+ if(mode==='recovered')assert.equal(r.status,'passed',JSON.stringify(r));
+ else{assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);}
+});
+for(const mode of ['gated-after-save','ungated-parallel','gated-before-save','wrong-control-input'])test(`MONO-930 streamed same-turn get_document requires post-save can_use_tool (${mode})`,t=>{
+ const base='https://linear.app/monotest/project/demo-1234',next=`${base}#comment-1`;
+ const f=textFixture(t,'claude','defer');
+ const doc={id:'brief',projectId,title:'Brief',content:`Источник: [запись](<${base}>).`};
+ const final={...doc,content:`Источник: [запись](<${next}>).`};
+ const bad=f.call('bad-patch','mcp__monotest__save_document',{id:'brief',patch:[{op:'replace',old_string:`(${base})`,new_string:`(${next})`,replace_all:true}]});
+ const error={type:'user',message:{content:[{...resumeLive.writeError,tool_use_id:'bad-patch'}]}};
+ const retry=f.call('patch','mcp__monotest__save_document',{id:'brief',patch:[{op:'replace',old_string:`(<${base}>)`,new_string:`(${next})`,replace_all:true}]});
+ const freshCall=f.call('fresh','mcp__monotest__get_document',{id:'brief'});
+ const permission={type:'control_request',request_id:'perm-fresh',request:{subtype:'can_use_tool',tool_name:'mcp__monotest__get_document',tool_use_id:'fresh',input:{id:mode==='wrong-control-input'?'other':'brief'}}};
+ const events=[f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',doc),bad,error,retry,freshCall];
+ if(mode==='gated-before-save')events.push(permission);
+ events.push(f.result('patch',final));
+ if(mode==='gated-after-save'||mode==='wrong-control-input')events.push(permission);
+ events.push(f.result('fresh',final));
+ f.events.splice(7,0,...events);f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
+ const r=f.check();
+ if(mode==='gated-after-save')assert.equal(r.status,'passed',JSON.stringify(r));
+ else{assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);}
+});
+for(const mode of ['bare-angle','url-self-link','bare-token-autolink','percent-encoded','retarget-to-self-link','retarget-to-self-link-narrowed','insert-after-other-line','replace-narrowed-other-line','replace-narrowed-existing-elsewhere','replace-all-mixed-case-partial','replace-all-mixed-case-complete','double-scheme-autolink','double-scheme-readback','mismatched-self-link','formatting-only-unrelated','inline-code-literal','fenced-code-literal','indented-code-literal','indented-code-narrowed-angle','indented-code-valid-literal-angles','indented-code-angle-mismatch-old','indented-code-literal-with-encoded-prose'])test(`MONO-930 nothing-saved recovery link and autolink boundaries (${mode})`,t=>{
+ const f=textFixture(t,'claude','defer');
+ const cases={
+  'bare-angle':{
+   prior:'Смотри <https://example.test/old>.',
+   bad:[{op:'replace',old_string:'Смотри https://example.test/old.',new_string:'Смотри https://example.test/new.'}],
+   retry:[{op:'replace',old_string:'<https://example.test/old>',new_string:'<https://example.test/new>'}],
+   final:'Смотри <https://example.test/new>.',
+   ok:true,
+  },
+  'url-self-link':{
+   prior:'Смотри [https://example.test/old](<https://example.test/old>).',
+   bad:[{op:'replace',old_string:'Смотри https://example.test/old.',new_string:'Смотри https://example.test/new.'}],
+   retry:[{op:'replace',old_string:'[https://example.test/old](<https://example.test/old>)',new_string:'https://example.test/new'}],
+   final:'Смотри [https://example.test/new](<https://example.test/new>).',
+   ok:true,
+  },
+  'bare-token-autolink':{
+   prior:'Смотри [GUIDE.md:3](<http://GUIDE.md:3>).',
+   bad:[{op:'replace',old_string:'Смотри GUIDE.md:3.',new_string:'Смотри GUIDE.md:4.'}],
+   retry:[{op:'replace',old_string:'[GUIDE.md:3](<http://GUIDE.md:3>)',new_string:'GUIDE.md:4'}],
+   final:'Смотри [GUIDE.md:4](<http://GUIDE.md:4>).',
+   ok:true,
+  },
+  'percent-encoded':{
+   prior:'Источник: [запись](<https://example.test/%D1%81%D1%82%D0%B0%D1%80%D0%B0%D1%8F>).',
+   bad:[{op:'replace',old_string:'(https://example.test/старая)',new_string:'(https://example.test/новая)'}],
+   retry:[{op:'replace',old_string:'(<https://example.test/%D1%81%D1%82%D0%B0%D1%80%D0%B0%D1%8F>)',new_string:'(https://example.test/новая)'}],
+   final:'Источник: [запись](<https://example.test/%D0%BD%D0%BE%D0%B2%D0%B0%D1%8F>).',
+   ok:true,
+  },
+  'retarget-to-self-link':{
+   prior:'* [https://example.test/b](<https://example.test/a>)',
+   bad:[{op:'replace',old_string:'- [https://example.test/b](https://example.test/a)',new_string:'- [https://example.test/b](https://example.test/b)'}],
+   retry:[{op:'replace',old_string:'* [https://example.test/b](<https://example.test/a>)',new_string:'* [https://example.test/b](<https://example.test/b>)'}],
+   final:'* [https://example.test/b](<https://example.test/b>)',
+   ok:true,
+  },
+  'retarget-to-self-link-narrowed':{
+   prior:'* [https://example.test/b](<https://example.test/a>)',
+   bad:[{op:'replace',old_string:'- [https://example.test/b](https://example.test/a)',new_string:'- [https://example.test/b](https://example.test/b)'}],
+   retry:[{op:'replace',old_string:'(<https://example.test/a>)',new_string:'(<https://example.test/b>)'}],
+   final:'* [https://example.test/b](<https://example.test/b>)',
+   ok:true,
+  },
+  'insert-after-other-line':{
+   prior:'A: старое\nB: готово',
+   bad:[{op:'insert_after',anchor:'A: готово',text:'!'}],
+   retry:[{op:'insert_after',anchor:'готово',text:'!'}],
+   final:'A: старое\nB: готово!',
+   ok:false,
+  },
+  'replace-narrowed-other-line':{
+   prior:'A: старое\nB: готово',
+   bad:[{op:'replace',old_string:'A: готово',new_string:'A: готово!'}],
+   retry:[{op:'replace',old_string:'готово',new_string:'готово!'}],
+   final:'A: старое\nB: готово!',
+   ok:false,
+  },
+  'replace-narrowed-existing-elsewhere':{
+   prior:'A: готово!\nA: старое\nB: готово.',
+   bad:[{op:'replace',old_string:'A: готово.',new_string:'A: готово!'}],
+   retry:[{op:'replace',old_string:'готово.',new_string:'готово!'}],
+   final:'A: готово!\nA: старое\nB: готово!',
+   ok:false,
+  },
+  'replace-all-mixed-case-partial':{
+   prior:'Первая: https://example.test/%D1%8F\nВторая: https://example.test/%d1%8f',
+   bad:[{op:'replace',old_string:'https://example.test/я',new_string:'https://example.test/я#v',replace_all:true}],
+   retry:[{op:'replace',old_string:'https://example.test/%D1%8F',new_string:'https://example.test/%D1%8F#v',replace_all:true}],
+   final:'Первая: https://example.test/%D1%8F#v\nВторая: https://example.test/%d1%8f',
+   ok:false,
+  },
+  'replace-all-mixed-case-complete':{
+   prior:'Первая: https://example.test/%D1%8F\nВторая: https://example.test/%d1%8f',
+   bad:[{op:'replace',old_string:'https://example.test/я',new_string:'https://example.test/я#v',replace_all:true}],
+   retry:[
+    {op:'replace',old_string:'https://example.test/%D1%8F',new_string:'https://example.test/%D1%8F#v',replace_all:true},
+    {op:'replace',old_string:'https://example.test/%d1%8f',new_string:'https://example.test/%d1%8f#v',replace_all:true},
+   ],
+   final:'Первая: https://example.test/%D1%8F#v\nВторая: https://example.test/%d1%8f#v',
+   ok:true,
+  },
+  'double-scheme-autolink':{
+   prior:'Смотри https://example.test/a.',
+   bad:[{op:'replace',old_string:'Смотри https://example.test/a.',new_string:'Смотри https://example.test/b.'}],
+   retry:[{op:'replace',old_string:'https://example.test/a',new_string:'[https://example.test/b](http://https://example.test/b)'}],
+   final:'Смотри [https://example.test/b](http://https://example.test/b).',
+   ok:false,
+  },
+  'double-scheme-readback':{
+   prior:'Смотри https://example.test/a.',
+   bad:[{op:'replace',old_string:'https://example.test/a',new_string:'https://example.test/b'}],
+   retry:[{op:'replace',old_string:'https://example.test/a',new_string:'https://example.test/b'}],
+   final:'Смотри https://example.test/b.',
+   fresh:'Смотри [https://example.test/b](http://https://example.test/b).',
+   ok:false,
+  },
+  'mismatched-self-link':{
+   prior:'Смотри [https://example.test/old](<https://example.test/other>).',
+   bad:[{op:'replace',old_string:'Смотри https://example.test/old.',new_string:'Смотри https://example.test/new.'}],
+   retry:[{op:'replace',old_string:'[https://example.test/old](<https://example.test/other>)',new_string:'https://example.test/new'}],
+   final:'Смотри [https://example.test/new](<https://example.test/new>).',
+   ok:false,
+  },
+  'formatting-only-unrelated':{
+   prior:'Ссылка: [запись](<https://example.test/a>). Хвост.',
+   bad:[{op:'replace',old_string:'(https://example.test/a)',new_string:'(<https://example.test/a>)'}],
+   retry:[{op:'replace',old_string:'Хвост.',new_string:'Хвост!'}],
+   final:'Ссылка: [запись](<https://example.test/a>). Хвост!',
+   ok:false,
+  },
+  'inline-code-literal':{
+   prior:'Код: `(<https://example.test/old>)`.',
+   bad:[{op:'replace',old_string:'`(https://example.test/old)`',new_string:'`(https://example.test/new)`'}],
+   retry:[{op:'replace',old_string:'`(<https://example.test/old>)`',new_string:'`(https://example.test/new)`'}],
+   final:'Код: `(https://example.test/new)`.',
+   ok:false,
+  },
+  'fenced-code-literal':{
+   prior:'```md\n[запись](<https://example.test/old>)\n```',
+   bad:[{op:'replace',old_string:'```md\n[запись](https://example.test/old)\n```',new_string:'```md\n[запись](https://example.test/new)\n```'}],
+   retry:[{op:'replace',old_string:'```md\n[запись](<https://example.test/old>)\n```',new_string:'```md\n[запись](https://example.test/new)\n```'}],
+   final:'```md\n[запись](https://example.test/new)\n```',
+   ok:false,
+  },
+  'indented-code-literal':{
+   prior:'Пример:\n\n    https://example.test/old',
+   bad:[{op:'replace',old_string:'    https://example.test/old',new_string:'    https://example.test/new'}],
+   retry:[{op:'replace',old_string:'    https://example.test/old',new_string:'    <https://example.test/new>'}],
+   final:'Пример:\n\n    <https://example.test/new>',
+   ok:false,
+  },
+  'indented-code-narrowed-angle':{
+   prior:'* пункт\n\n    https://example.test/old',
+   bad:[
+    {op:'replace',old_string:'- пункт',new_string:'- пункт 2'},
+    {op:'replace',old_string:'https://example.test/old',new_string:'https://example.test/new'},
+   ],
+   retry:[
+    {op:'replace',old_string:'* пункт',new_string:'* пункт 2'},
+    {op:'replace',old_string:'https://example.test/old',new_string:'<https://example.test/new>'},
+   ],
+   final:'* пункт 2\n\n    <https://example.test/new>',
+   ok:false,
+  },
+  'indented-code-valid-literal-angles':{
+   prior:'* пункт\n\n    <https://example.test/a>',
+   bad:[
+    {op:'replace',old_string:'- пункт',new_string:'- пункт 2'},
+    {op:'replace',old_string:'<https://example.test/a>',new_string:'<https://example.test/b>'},
+   ],
+   retry:[
+    {op:'replace',old_string:'* пункт',new_string:'* пункт 2'},
+    {op:'replace',old_string:'<https://example.test/a>',new_string:'<https://example.test/b>'},
+   ],
+   final:'* пункт 2\n\n    <https://example.test/b>',
+   ok:true,
+  },
+  'indented-code-angle-mismatch-old':{
+   prior:'* пункт\n\n    https://example.test/a',
+   bad:[
+    {op:'replace',old_string:'- пункт',new_string:'- пункт 2'},
+    {op:'replace',old_string:'<https://example.test/a>',new_string:'https://example.test/b'},
+   ],
+   retry:[
+    {op:'replace',old_string:'* пункт',new_string:'* пункт 2'},
+    {op:'replace',old_string:'https://example.test/a',new_string:'https://example.test/b'},
+   ],
+   final:'* пункт 2\n\n    https://example.test/b',
+   ok:false,
+  },
+  'indented-code-literal-with-encoded-prose':{
+   prior:'* пункт\nТекст https://example.test/%D1%8F\n\n    https://example.test/я',
+   bad:[
+    {op:'replace',old_string:'- пункт',new_string:'- пункт 2'},
+    {op:'replace',old_string:'https://example.test/я',new_string:'https://example.test/b'},
+   ],
+   retry:[
+    {op:'replace',old_string:'* пункт',new_string:'* пункт 2'},
+    {op:'replace',old_string:'https://example.test/я',new_string:'https://example.test/b'},
+   ],
+   final:'* пункт 2\nТекст https://example.test/%D1%8F\n\n    https://example.test/b',
+   ok:true,
+  },
+ }[mode];
+ const doc={id:'brief',projectId,title:'Brief',content:cases.prior},final={...doc,content:cases.final},fresh={...doc,content:cases.fresh??cases.final};
+ const bad=f.call('bad-patch','mcp__monotest__save_document',{id:'brief',patch:cases.bad});
+ const error={type:'user',message:{content:[{...resumeLive.writeError,tool_use_id:'bad-patch'}]}};
+ const retry=f.call('patch','mcp__monotest__save_document',{id:'brief',patch:cases.retry});
+ f.events.splice(7,0,f.call('prior','mcp__monotest__get_document',{id:'brief'}),f.result('prior',doc),bad,error,
+  retry,f.result('patch',final),f.call('fresh','mcp__monotest__get_document',{id:'brief'}),f.result('fresh',fresh));
+ f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
+ const r=f.check();
+ if(cases.ok)assert.equal(r.status,'passed',JSON.stringify(r));
+ else{assert.equal(r.status,'unverified',JSON.stringify(r));assert.match(r.reason,/successful record result missing/);}
+});
 test('continue9 missing saved rubric digest retains actual missing-binding reason on resume',async t=>{
  const f=u7DocumentFixture(t,'codex');f.check();
  const input={run:{trace:f.request.trace},runRequest:{host:'codex',cwd:f.dir,packRoot:process.cwd(),context:{skillPrefix:'mono',projectName:f.project.name},scenario:{expectedReplies:f.request.expectedReplies,rubricDefinition:f.request.rubricDefinition},mcpServers:{monotest:{url:'test'}}},scenario:{next:'handoff',expectedRecords:f.request.expectedRecords},project:f.project,outputDir:path.join(f.dir,'missing-binding')};
