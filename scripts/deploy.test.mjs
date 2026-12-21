@@ -3076,6 +3076,25 @@ test('MONO-1017: failed local install never polls into or rolls back a foreign b
     assert.equal(retry.state, 'proven', retry.reason);
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1, 'retry must not replay install');
   }
+
+  // 6. GitHub Compare 503 during descendant restart with releaseVerification=false stays unknown (never returns not-executed or replays install on retry).
+  {
+    const f = fixture(t, [local]);
+    const g = setupLocalReleaseGit(f, { releaseVerification: false });
+    f.mutate(s => {
+      s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: T - 10_000, installing: false, restoring: false };
+      s.saved = g.later.sha;
+      s.compareError = 'HTTP 503: compare unavailable';
+    });
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{const target=verb==='install'?${JSON.stringify(g.later.sha)}:sha;if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:target,processCommit:target,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
+    await f.call('merge');
+    const first = await f.call('local');
+    assert.equal(first.state, 'stopped');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+    const retry = await f.call('local');
+    assert.equal(retry.state, 'stopped');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1, 'Compare error must stay unknown and never replay install');
+  }
 });
 
 test('MONO-977: deploy merge and outcome carry Размер: sizeLine from host receipt and from PR files fallback', async t => {

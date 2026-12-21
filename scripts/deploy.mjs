@@ -941,7 +941,7 @@ export async function runDeploy(command, request, clock = {}) {
           }
           try {
             if (confirmedTime && follows(sha, s.copyCommit) && follows(sha, s.processCommit)) return { state: 'occurred', value: s };
-          } catch {}
+          } catch { return { state: 'unknown' }; }
           if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit) return { state: 'not-executed' };
           return { state: 'unknown' };
         }, () => cli('sh', ['-c', `${target.recipe.command} ${verb} "$1"`, 'deploy-local', sha], { cwd: request.worktree }), now() + 600_000, guard);
