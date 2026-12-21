@@ -2014,7 +2014,8 @@ async function greptileShipFixture(t, postTime) {
   assert.ok(source.includes(callSource), 'fixture must replace Greptile GitHub I/O before loading the gate');
   source = source.replace(callSource, 'request.host === false ? requestGreptileCall({ ...callArgs, preflight: request.preflight }) : await publishGreptileCall(callArgs, { json: request.github })');
   fs.writeFileSync(gate, source);
-  const { shipGate } = await import(pathToFileURL(gate));
+  const { shipGate: gateShip } = await import(pathToFileURL(gate));
+  const shipGate = (request, options = { journal: () => null }) => gateShip(request, options);
   const { greptileDecisionBinding, publishGreptileDecision, greptilePublications } = await import('./greptile-ship.mjs');
   const { openHostRun, settleHostRun } = await import('./review-rounds.mjs');
   const crypto = await import('node:crypto');
@@ -2316,7 +2317,8 @@ test('MONO-866: unpinned on-demand, own silence, and botChecks silence persist a
   source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
   source = source.replace('await publishGreptileCall(callArgs)', 'await publishGreptileCall(callArgs, { json: request.github })');
   fs.writeFileSync(gate, source);
-  const { shipGate } = await import(pathToFileURL(gate));
+  const { shipGate: gateShip } = await import(pathToFileURL(gate));
+  const shipGate = (request, options = { journal: () => null }) => gateShip(request, options);
   const { atomicJson } = await import('./runtime.mjs');
   const { publishGreptileDecision, greptilePublications, publishGreptileCall } = await import('./greptile-ship.mjs');
   const crypto = await import('node:crypto');
