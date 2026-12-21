@@ -7,35 +7,107 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "./test-fixtures/shard.mjs";
 import { runHostVerification } from "./gate.mjs";
-import { createHostVerificationTemp, hostVerificationSandbox } from "./host-verification-sandbox.mjs";
-import { hostRunCheckout, settleHostRun } from "./review-rounds.mjs";
-import { usableHostVerificationSandbox } from "./test-fixtures/host-verification-sandbox.mjs";
+import {
+  MIN_VOLUME_FREE_BYTES,
+  createVerificationMount,
+  mountVerificationVolume,
+  releaseVerificationVolume,
+  createHostVerificationTemp,
+  darwinUserTemp,
+  hostVerificationSandbox,
+} from "./host-verification-sandbox.mjs";
+import { guardVerificationRoot, registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
+import { hostRunCheckout, removeHostCheckout, settleHostRun } from "./review-rounds.mjs";
+import { tryDescriptorLock } from "./runtime.mjs";
+import { checkVolumeProbe, usableHostVerificationSandbox, verifyFixture } from "./test-fixtures/host-verification-sandbox.mjs";
 
-function layout(t) {
+function layout(t, ownVolume = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-host-sandbox-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cleanup = guardVerificationRoot(root);
+  let mount;
+  t.after(() => {
+    if (ownVolume) {
+      releaseVerificationVolume(checkout);
+      for (const file of [mount, checkout + ".sparseimage", checkout + ".mount"].filter(Boolean))
+        assert.equal(fs.lstatSync(file, { throwIfNoEntry: false }), undefined, "volume cleanup incomplete: " + file);
+    }
+    cleanup();
+  });
   const verification = path.join(root, "evidence", "verification");
   const checkout = path.join(verification, 'test"\\.checkout');
   const tempRoot = path.join(root, "mono-host-verify-test");
   fs.mkdirSync(checkout, { recursive: true });
   fs.mkdirSync(tempRoot);
-  return { root, verification, checkout, tempRoot };
+  return {
+    root, verification, checkout, tempRoot,
+    mountPoint: (live = false) => (mount = live ? createVerificationMount([]) : fs.mkdtempSync(path.join(os.userInfo().homedir, ".mv"))),
+  };
 }
 
-test("macOS writes are limited to the five U10 locations, with real paths and escaped profile strings", t => {
+function mockTemp(t, real, uid = process.getuid()) {
+  const stat = fs.statSync, resolve = fs.realpathSync, exec = childProcess.execFileSync;
+  t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+    if (bin !== "/usr/bin/getconf") return exec(bin, args, options);
+    assert.deepEqual(args, ["DARWIN_USER_TEMP_DIR"]);
+    if (real instanceof Error) throw real;
+    return "/var/alias/T/\n";
+  });
+  syncBuiltinESMExports();
+  t.mock.method(fs, "realpathSync", file => file === "/var/alias/T/" ? real : resolve(file));
+  t.mock.method(fs, "statSync", (file, ...args) => file === real ? { isDirectory: () => true, uid } : stat(file, ...args));
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+}
+
+const userTemp = "/private/var/folders/aa/b123/T";
+for (const [label, value, uid, roots, error] of [
+  ["getconf error", new Error("getconf failed"), undefined, [], /getconf failed/],
+  ["unexpected shape", "/private/var/folders/aa/b123/C", undefined, [], /DARWIN_USER_TEMP_DIR/],
+  ["wrong uid", userTemp, process.getuid() + 1, [], /owner/],
+  ["nested registry", userTemp, undefined, [userTemp + "/registry"], /overlapping grants/],
+  ["protected ancestor", userTemp, undefined, ["/private/var/folders"], /overlapping grants/],
+]) test("macOS refuses before probing or launching: " + label, t => {
+  const { checkout, tempRoot } = layout(t);
+  mockTemp(t, value, uid);
+  assert.throws(() => hostVerificationSandbox(checkout, tempRoot, "darwin", roots, { darwinUserTemp: true }), error);
+});
+
+test("macOS rejects a protected alias to the system temp before creating a profile", { skip: process.platform !== "darwin" }, t => {
+  const { root, checkout, tempRoot } = layout(t);
+  const shared = darwinUserTemp([root]);
+  const alias = path.join(root, "registry");
+  fs.symlinkSync(shared, alias);
+  assert.throws(() => hostVerificationSandbox(checkout, tempRoot, "darwin", [alias], { darwinUserTemp: true }), /overlapping grants/);
+});
+
+test("macOS default profile stays tight without DARWIN_USER_TEMP_DIR (C11=A) and opt-in adds only validated user temp", t => {
   const { root, checkout, tempRoot } = layout(t);
   const alias = path.join(root, "temp-alias");
   fs.symlinkSync(tempRoot, alias);
-  const { command, args } = hostVerificationSandbox(checkout, alias, "darwin");
-  assert.equal(command, "/usr/bin/sandbox-exec");
   const realCheckout = JSON.stringify(fs.realpathSync(checkout));
   const realTemp = JSON.stringify(fs.realpathSync(tempRoot));
-  assert.deepEqual(args, ["-p", [
+
+  const tight = hostVerificationSandbox(checkout, alias, "darwin");
+  assert.equal(tight.command, "/usr/bin/sandbox-exec");
+  assert.deepEqual(tight.args, ["-p", [
     "(version 1)",
     "(allow default)",
     "(deny file-write* file-link)",
     `(allow file-write* (subpath ${realCheckout}) (subpath ${realTemp}) (literal "/dev/null") (literal "/dev/tty") (regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$"))`,
     `(allow file-link (subpath ${realCheckout}) (subpath ${realTemp}))`,
+    '(allow process-exec (literal "/bin/ps") (with no-sandbox))',
+  ].join("\n")]);
+
+  mockTemp(t, userTemp);
+  const optIn = hostVerificationSandbox(checkout, alias, "darwin", [], { darwinUserTemp: true });
+  assert.equal(optIn.command, "/usr/bin/sandbox-exec");
+  assert.deepEqual(optIn.args, ["-p", [
+    "(version 1)",
+    "(allow default)",
+    "(deny file-write* file-link)",
+    `(allow file-write* (subpath ${realCheckout}) (subpath ${realTemp}) (literal "/dev/null") (literal "/dev/tty") (subpath "${userTemp}"))`,
+    `(deny file-write-unlink (require-all (subpath "${userTemp}") (vnode-type DIRECTORY)))`,
+    `(allow file-link (subpath ${realCheckout}) (subpath ${realTemp}))`,
+    '(deny file-write* file-link (regex #"^/private/var/folders/[^/]+/[^/]+/T/(.*/)?(mono-review-|mono-owner-|mono-second-voice-|owner-comments|source-comments|approval-comment|mono-qa-|mono-record-gates-|mono-shown-idea-|mono-claude-mcp-|mono-codex-mcp-|mono-deploy-|mono-pr-|ship-pr-body-)"))',
     '(allow process-exec (literal "/bin/ps") (with no-sandbox))',
   ].join("\n")]);
 });
@@ -116,6 +188,36 @@ test("host verification fails before running its command when the sandbox tool i
   }
 });
 
+test("macOS default host verification stays outside APFS volumes (C11=A)", { skip: process.platform !== "darwin" }, async t => {
+  const { root, checkout, tempRoot } = layout(t);
+  if (!usableHostVerificationSandbox(t, checkout, tempRoot)) return;
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(repo);
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "--quiet");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture");
+  const originalExec = childProcess.execFileSync;
+  let hdiutilCalled = false;
+  t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+    if (bin === "/usr/bin/hdiutil") hdiutilCalled = true;
+    return originalExec(bin, args, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    const log = await verifyFixture(root, repo, {
+      command: process.execPath,
+      args: ["-e", "console.log(JSON.stringify({ cwd: process.cwd(), tmp: process.env.TMPDIR }))"],
+    }, { darwinUserTemp: false });
+    assert.equal(hdiutilCalled, false, "default C11=A verification must not invoke hdiutil");
+    const info = JSON.parse(log.trim());
+    assert.ok(!info.cwd.startsWith("/Users/Shared/.mv"), info.cwd);
+    assert.ok(!info.tmp.startsWith("/Users/Shared/.mv"), info.tmp);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 test("Linux bwrap allows the checkout and private temp, and denies a neighboring write", { skip: process.platform !== "linux" && "Linux required for real bwrap" }, t => {
   const { verification, checkout, tempRoot } = layout(t);
   const sandbox = usableHostVerificationSandbox(t, checkout, tempRoot);
@@ -133,11 +235,13 @@ test("Linux bwrap allows the checkout and private temp, and denies a neighboring
 });
 
 test("host verification creates a fresh private temp subtree and grants only that subtree", t => {
-  const { checkout } = layout(t);
+  layout(t);
   const tempRoot = createHostVerificationTemp();
   t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
   const systemTemp = fs.realpathSync(process.platform === "darwin" ? "/private/tmp" : "/tmp");
-  assert.match(path.relative(systemTemp, tempRoot), /^v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*$/);
+  if (process.platform === "darwin" && !tempRoot.startsWith(systemTemp + "/"))
+    assert.match(tempRoot, /^\/Users\/Shared\/\.mv[A-Za-z0-9]{6}\/t\/[a-z0-9]{1,2}$/);
+  else assert.match(path.relative(systemTemp, tempRoot), /^v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*$/);
   assert.equal(tempRoot, fs.realpathSync(tempRoot));
   assert.equal(fs.statSync(tempRoot).mode & 0o777, 0o700);
   assert.deepEqual(fs.readdirSync(tempRoot), []);
@@ -147,31 +251,79 @@ test("host verification creates a fresh private temp subtree and grants only tha
   const nested = execFileSync(process.execPath, ["--input-type=module", "-e",
     `import { createHostVerificationTemp } from ${JSON.stringify(module)}; console.log(createHostVerificationTemp());`],
   { env: { ...process.env, TMPDIR: longTmp }, encoding: "utf8" }).trim();
-  assert.equal(path.dirname(nested), tempRoot, "a long nested TMPDIR keeps the new directory in the private run");
+  t.after(() => fs.rmSync(nested, { recursive: true, force: true }));
+  assert.notEqual(nested, tempRoot);
+  assert.equal(path.dirname(nested), tempRoot.startsWith("/Users/Shared/.mv") ? path.dirname(tempRoot) : tempRoot,
+    "a long nested TMPDIR keeps the new directory in the private run");
 });
 
 test("macOS sandbox permits checkout, temp and system ps but denies other writes by the command and its child", { skip: process.platform !== "darwin" && "macOS required for real sandbox-exec" }, t => {
-  const { root, verification, checkout } = layout(t);
-  const tempRoot = createHostVerificationTemp();
-  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
-  const siblingTemp = fs.mkdtempSync(tempRoot + "-sibling-");
-  t.after(() => fs.rmSync(siblingTemp, { recursive: true, force: true }));
-  const sandbox = usableHostVerificationSandbox(t, checkout, tempRoot);
+  const { root, verification, checkout: staging, tempRoot: probe, mountPoint } = layout(t, true);
+  const tight = usableHostVerificationSandbox(t, staging, probe, undefined, { darwinUserTemp: false });
+  if (!tight) return;
+  const localOptIn = usableHostVerificationSandbox(t, staging, probe, undefined, { darwinUserTemp: true });
+  if (!localOptIn) return;
+  const mount = mountPoint(true);
+  const { checkout, tempRoot } = mountVerificationVolume(staging, mount);
+  const siblingTemp = fs.mkdtempSync(path.join(root, "sibling-"));
+
+  const sandbox = usableHostVerificationSandbox(t, checkout, tempRoot, undefined, { darwinUserTemp: true });
   if (!sandbox) return;
+  const shared = darwinUserTemp([root, siblingTemp]);
+  const temporary = prefix => {
+    const dir = fs.mkdtempSync(path.join(shared, prefix));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+  const writable = temporary("swift-probe-");
+  const legacy = ["mono-review-tree-", "mono-review-role-", "mono-review-diff-", "mono-review-undone-",
+    "mono-owner-", "mono-second-voice-", "owner-comments", "source-comments", "approval-comment"].map(prefix => path.join(temporary(prefix), "verdict"));
+  const nested = path.join(writable, "mono-owner-legacy");
+  fs.mkdirSync(nested);
+  legacy.push(path.join(nested, "verdict"));
+  const cache = fs.realpathSync(execFileSync("/usr/bin/getconf", ["DARWIN_USER_CACHE_DIR"], { encoding: "utf8" }).trimEnd());
+  assert.equal(path.dirname(cache), path.dirname(shared));
+  assert.notEqual(cache, shared);
+  const neighbor = path.join(cache, path.basename(writable));
+  const parent = path.join(shared, "..", path.basename(writable));
+  for (const file of [parent, neighbor]) assert.equal(fs.existsSync(file), false);
   const sibling = path.join(verification, "another.log");
   const workers = path.join(root, "workers.json"), pkg = path.join(root, "pinned-package.json");
   const otherEvidence = path.join(root, "attempt-b-evidence");
   fs.writeFileSync(workers, "registry bytes");
   fs.writeFileSync(pkg, "package bytes");
   fs.symlinkSync(path.dirname(verification), otherEvidence);
+  const protectedFiles = [...legacy, path.join(otherEvidence, "other.json")];
+  for (const file of protectedFiles) fs.writeFileSync(file, "block");
+  const sentinel = path.join(siblingTemp, "sentinel");
+  fs.writeFileSync(sentinel, "original sentinel");
+
+  // Default tight profile (C11=A) must deny writing into DARWIN_USER_TEMP_DIR while permitting checkout/temp/ps.
+  const tightDeny = spawnSync(tight.command, [...tight.args, process.execPath, "-e", `
+    const assert = require("node:assert/strict"), fs = require("node:fs"), path = require("node:path");
+    const [writable] = process.argv.slice(1);
+    assert.throws(() => fs.writeFileSync(path.join(writable, "tight-denied"), "no"), { code: /^(EPERM|EACCES)$/ });
+  `, writable], { cwd: staging, env: { ...process.env, TMPDIR: probe }, encoding: "utf8" });
+  assert.equal(tightDeny.status, 0, tightDeny.stderr);
+  assert.equal(fs.existsSync(path.join(writable, "tight-denied")), false);
+
+  // Prepare an outside host directory to verify .TemporaryItems symlink redirection cannot escape the volume.
+  const outsideTarget = path.join(root, "outside-ti-target");
+  fs.mkdirSync(outsideTarget);
+  const outsideFile = path.join(outsideTarget, "sentinel.txt");
+  fs.writeFileSync(outsideFile, "host-untouched");
+
   const code = `
 const assert = require("node:assert/strict"), fs = require("node:fs"), path = require("node:path");
 const { execFileSync, spawnSync } = require("node:child_process");
-const [sibling, workers, pkg, otherEvidence, siblingTemp] = process.argv.slice(1);
+const [sibling, workers, pkg, otherEvidence, siblingTemp, writable, parent, neighbor, mount, outsideTarget, ...protectedFiles] = process.argv.slice(1);
 fs.writeFileSync("allowed", "checkout");
 fs.writeFileSync(path.join(process.env.TMPDIR, "allowed"), "temp");
-fs.linkSync("allowed", "allowed-link");
-assert.equal(fs.readFileSync("allowed-link", "utf8"), "checkout");
+const isolated = fs.statSync(".").dev !== fs.statSync(writable).dev;
+if (isolated) {
+  fs.linkSync("allowed", "allowed-link");
+  assert.equal(fs.readFileSync("allowed-link", "utf8"), "checkout");
+}
 assert.ok(execFileSync("/bin/ps", ["-p", String(process.pid), "-o", "lstart="], { encoding: "utf8" }).trim());
 const child = spawnSync("/bin/sh", ["-c", 'printf refused > "$1"', "sh", sibling], { encoding: "utf8" });
 assert.notEqual(child.status, 0);
@@ -179,20 +331,70 @@ assert.ok(child.stderr.includes(sibling), child.stderr);
 assert.match(child.stderr, /Operation not permitted|Permission denied/);
 fs.symlinkSync(process.cwd(), "replacement");
 const denied = action => assert.throws(action, { code: /^(EPERM|EACCES)$/ });
-denied(() => fs.renameSync("replacement", otherEvidence));
+const crossDevice = isolated ? action => assert.throws(action, { code: /^(EPERM|EACCES|EXDEV)$/ }) : denied;
+denied(() => fs.renameSync(writable, writable + "-moved"));
+if (isolated) {
+  // Volume root and /Users/Shared stay closed; .TemporaryItems symlink cannot be modified, replaced, renamed or unlinked.
+  denied(() => fs.writeFileSync(path.join(mount, "root-escape"), "no"));
+  denied(() => fs.writeFileSync(path.join(path.dirname(mount), "shared-escape"), "no"));
+  denied(() => fs.unlinkSync(path.join(mount, ".TemporaryItems")));
+  denied(() => fs.renameSync(path.join(mount, ".TemporaryItems"), path.join(mount, ".TemporaryItems.bak")));
+  denied(() => fs.renameSync("replacement", path.join(mount, ".TemporaryItems")));
+  // Writing inside t/.ti through .TemporaryItems works normally, while redirecting t/.ti outside the volume is blocked by Seatbelt.
+  fs.writeFileSync(path.join(mount, ".TemporaryItems", "ok"), "inside-volume");
+  fs.unlinkSync(path.join(mount, ".TemporaryItems", "ok"));
+  fs.rmSync(path.join(process.env.TMPDIR, ".ti"), { recursive: true });
+  fs.symlinkSync(outsideTarget, path.join(process.env.TMPDIR, ".ti"));
+  denied(() => fs.writeFileSync(path.join(mount, ".TemporaryItems", "escaped"), "no"));
+  for (const dir of [process.cwd(), process.env.TMPDIR]) {
+    const source = path.join(dir, "allowed"), alias = path.join(dir, "second-name");
+    fs.linkSync(source, alias);
+    const count = fs.statSync(source).nlink;
+    crossDevice(() => fs.linkSync(source, path.join(writable, "new-link")));
+    crossDevice(() => fs.renameSync(alias, path.join(writable, "moved-link")));
+    assert.equal(fs.statSync(source).nlink, count);
+    fs.unlinkSync(alias);
+  }
+}
+const userFile = path.join(writable, "system");
+fs.writeFileSync(userFile, "swift");
+crossDevice(() => fs.linkSync(userFile, "user-temp-link"));
+denied(() => fs.linkSync(userFile, path.join(writable, "linked-in-system-temp")));
+for (const file of [parent, neighbor]) denied(() => fs.writeFileSync(file, "escape", { flag: "wx" }));
+for (const file of protectedFiles) {
+  denied(() => fs.writeFileSync(file, "approve"));
+  crossDevice(() => fs.linkSync(file, "legacy-link"));
+  crossDevice(() => fs.linkSync("allowed", file + ".link"));
+}
+crossDevice(() => fs.renameSync("replacement", otherEvidence));
 denied(() => fs.writeFileSync(workers, "replacement registry"));
 denied(() => fs.writeFileSync(pkg, "replacement package"));
 denied(() => fs.writeFileSync(path.join(siblingTemp, "denied"), "sibling write"));
-denied(() => fs.linkSync(workers, "protected-link"));
-denied(() => fs.linkSync(path.join(siblingTemp, "sentinel"), path.join(process.env.TMPDIR, "protected-link")));
+crossDevice(() => fs.linkSync(workers, "protected-link"));
+crossDevice(() => fs.linkSync(path.join(siblingTemp, "sentinel"), path.join(process.env.TMPDIR, "protected-link")));
 `;
-  const sentinel = path.join(siblingTemp, "sentinel");
-  fs.writeFileSync(sentinel, "original sentinel");
-  const result = spawnSync(sandbox.command, [...sandbox.args, process.execPath, "-e", code, sibling, workers, pkg, otherEvidence, siblingTemp],
-    { cwd: checkout, env: { ...process.env, TMPDIR: tempRoot }, encoding: "utf8" });
-  assert.equal(result.status, 0, result.stderr);
+  // Still require EPERM/EACCES on the same device for every old denial.
+  // Repeat on the isolated volume, where the kernel may return EXDEV first.
+  for (const [profile, cwd, tmp] of [[localOptIn, staging, probe], [sandbox, checkout, tempRoot]]) {
+    const result = spawnSync(profile.command, [...profile.args, process.execPath, "-e", code, sibling, workers, pkg, otherEvidence, siblingTemp,
+      writable, parent, neighbor, mount, outsideTarget, ...protectedFiles], { cwd, env: { ...process.env, TMPDIR: tmp }, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  }
   assert.equal(fs.readFileSync(path.join(checkout, "allowed"), "utf8"), "checkout");
   assert.equal(fs.readFileSync(path.join(tempRoot, "allowed"), "utf8"), "temp");
+  assert.equal(fs.readFileSync(path.join(writable, "system"), "utf8"), "swift");
+  assert.equal(fs.statSync(path.join(writable, "system")).nlink, 1);
+  assert.equal(fs.existsSync(path.join(writable, "linked-in-system-temp")), false);
+  for (const name of ["new-link", "moved-link"]) assert.equal(fs.existsSync(path.join(writable, name)), false);
+  assert.equal(fs.statSync(path.join(checkout, "allowed")).nlink, 2);
+  assert.equal(fs.statSync(path.join(tempRoot, "allowed")).nlink, 1);
+  for (const file of [parent, neighbor]) assert.equal(fs.existsSync(file), false);
+  for (const file of protectedFiles) {
+    assert.equal(fs.readFileSync(file, "utf8"), "block");
+    assert.equal(fs.statSync(file).nlink, 1);
+    assert.equal(fs.existsSync(file + ".link"), false);
+  }
+  assert.equal(fs.statSync(pkg).nlink, 1);
   assert.equal(fs.existsSync(sibling), false);
   assert.deepEqual(fs.readdirSync(siblingTemp), ["sentinel"]);
   assert.equal(fs.readFileSync(sentinel, "utf8"), "original sentinel");
@@ -201,4 +403,611 @@ denied(() => fs.linkSync(path.join(siblingTemp, "sentinel"), path.join(process.e
   assert.equal(fs.readlinkSync(otherEvidence), path.dirname(verification));
   assert.equal(fs.readFileSync(workers, "utf8"), "registry bytes");
   assert.equal(fs.readFileSync(pkg, "utf8"), "package bytes");
+  assert.equal(fs.readlinkSync(path.join(mount, ".TemporaryItems")), "t/.ti");
+  assert.equal(fs.existsSync(path.join(outsideTarget, "escaped")), false);
+  // Release the volume while t/.ti is a symlink to outsideTarget and verify cleanup does not follow symlinks.
+  releaseVerificationVolume(staging);
+  assert.equal(fs.readFileSync(outsideFile, "utf8"), "host-untouched");
+  assert.equal(fs.statSync(outsideFile).nlink, 1);
 });
+
+test("SwiftPM builds and runs XCTest through the macOS host gate", { skip: process.platform !== "darwin" }, async t => {
+  const { root, checkout, tempRoot } = layout(t);
+  if (!usableHostVerificationSandbox(t, checkout, tempRoot, undefined, { darwinUserTemp: true })) return;
+  const repo = path.join(root, "swift");
+  for (const folder of ["Sources/Example", "Tests/ExampleTests"]) fs.mkdirSync(path.join(repo, folder), { recursive: true });
+  fs.writeFileSync(path.join(repo, "Package.swift"), `// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(name: "Example", targets: [
+  .target(name: "Example"), .testTarget(name: "ExampleTests", dependencies: ["Example"])
+])
+`);
+  fs.writeFileSync(path.join(repo, "Sources/Example/Value.swift"), "public let value = 42\n");
+  fs.writeFileSync(path.join(repo, "Tests/ExampleTests/ValueTests.swift"), `import Foundation
+import XCTest
+import Example
+final class ValueTests: XCTestCase {
+  func testValue() { XCTAssertEqual(Example.value, 42) }
+
+  func testPrivateTempLink() throws {
+    let manager = FileManager.default
+    let tmp = try XCTUnwrap(ProcessInfo.processInfo.environment["TMPDIR"])
+    print("Swift TMPDIR", tmp, "Foundation", manager.temporaryDirectory.path)
+    let root = URL(fileURLWithPath: tmp).appendingPathComponent(UUID().uuidString)
+    try manager.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: root) }
+    let source = root.appendingPathComponent("clip")
+    let link = root.appendingPathComponent("weight.bin.part")
+    let bytes = Data([2, 7, 9])
+    try bytes.write(to: source)
+    try manager.linkItem(at: source, to: link)
+    XCTAssertEqual(try Data(contentsOf: link), bytes)
+    let attributes = try manager.attributesOfItem(atPath: source.path)
+    XCTAssertEqual(attributes[.referenceCount] as? Int, 2)
+  }
+}
+`);
+  const git = (...args) => execFileSync("git", args, { cwd: repo });
+  git("init", "-q");
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Swift package");
+  const log = await verifyFixture(root, repo, {
+    command: "/bin/sh",
+    args: [
+      "-ec",
+      'unset NODE_TEST_CONTEXT; "$0" --input-type=module -e "$1"; ' +
+      'export HOME="$TMPDIR" CLANG_MODULE_CACHE_PATH="$TMPDIR/modules"; ' +
+      '/usr/bin/swift package --disable-sandbox dump-package >/dev/null; /usr/bin/swift test --disable-sandbox',
+      process.execPath,
+      `import { checkVolumeProbe } from ${JSON.stringify(new URL("./test-fixtures/host-verification-sandbox.mjs", import.meta.url))};
+        console.log('checked private Claude paths', await checkVolumeProbe());`,
+    ],
+  }, { darwinUserTemp: true });
+  assert.match(log, /checked private Claude paths .*\/t\/[a-z0-9]{1,2}\b/, log);
+  assert.match(log, /testValue.*passed/);
+  assert.match(log, /testPrivateTempLink.*passed/);
+  const paths = log.match(/Swift TMPDIR (.+\/\.mv[A-Za-z0-9]{6}\/t)\/? Foundation .+/);
+  assert.equal(path.dirname(path.dirname(paths?.[1] ?? "")), "/Users/Shared", log);
+  assert.ok(paths, log);
+  t.diagnostic(paths[0]);
+});
+
+test("macOS opt-in verification runs in parallel outside the verification disk queue", { skip: process.platform !== "darwin" }, async t => {
+  const { root, checkout, tempRoot } = layout(t);
+  if (!usableHostVerificationSandbox(t, checkout, tempRoot, undefined, { darwinUserTemp: true })) return;
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(repo);
+  const git = (...args) => execFileSync("git", args, { cwd: repo });
+  git("init", "-q");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "queue check");
+  const queue = path.join(fs.realpathSync(os.userInfo().homedir), ".mono-agent-workflow", "verification-disk-queue");
+  const runtime = new URL("./runtime.mjs", import.meta.url).href;
+  const log = await verifyFixture(root, repo, {
+    command: process.execPath,
+    args: [
+      "--input-type=module",
+      "-e",
+      `import fs from "node:fs"; import { tryDescriptorLock } from ${JSON.stringify(runtime)};
+       const fd = fs.openSync(${JSON.stringify(queue)}, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+       try { if (!tryDescriptorLock(fd, { exclusive: true })) throw new Error("queue held during verification"); console.log("queue-free-during-verification"); }
+       finally { fs.closeSync(fd); }`,
+    ],
+  }, { darwinUserTemp: true });
+  assert.match(log, /queue-free-during-verification/);
+});
+
+test("protected files reject snapshot links, peer grants and macOS case aliases", async t => {
+  const { protectedInput, protectedLocation, evidenceStorage, decisionRoots, workerGrants } = await import("./decision-storage.mjs");
+  const { root, checkout, tempRoot } = layout(t);
+  const grant = path.join(root, "Grant");
+  fs.mkdirSync(grant);
+  assert.throws(() => protectedLocation(tempRoot, "private host verification volume", [root]), /overlapping grants/);
+  for (const name of ["history", "dispatch"]) fs.symlinkSync(checkout, path.join(root, name));
+  assert.throws(() => evidenceStorage(root, []), /history.*without symlinks/);
+  assert.throws(() => protectedLocation(path.join(root, "dispatch", "next"), "snapshot", []), /without symlinks/);
+  const approval = path.join(checkout, "approval.md");
+  fs.writeFileSync(approval, "fixture");
+  assert.equal(protectedInput(checkout, "snapshot", [grant], true), checkout);
+  fs.linkSync(approval, path.join(grant, "other"));
+  assert.throws(() => protectedInput(checkout, "snapshot", [grant], true), /single-link/);
+  fs.unlinkSync(approval);
+  fs.symlinkSync(path.join(grant, "other"), approval);
+  assert.throws(() => protectedInput(checkout, "snapshot", [grant], true), /overlapping grants|single-link|without symlinks/);
+  const { service, trees } = decisionRoots();
+  const products = path.join(root, "products"), own = path.join(products, "own");
+  fs.mkdirSync(products, { recursive: true });
+  registerFixtureCatalog(products, { t });
+  for (const product of [path.join(os.homedir(), ".mono-agent-workflow/orchestrator/peer"), path.join(products, "legacy")]) {
+    fs.mkdirSync(product, { recursive: true });
+    try {
+      const otherEvidence = path.join(root, "other-evidence");
+      fs.writeFileSync(path.join(product, "workers.json"), JSON.stringify({
+        peer: { workerWritableRoots: [trees, tempRoot, path.join(otherEvidence, "remark-checks")] },
+      }), { flag: "wx" });
+      const grants = workerGrants(own);
+      assert.throws(() => decisionRoots(grants), /overlapping grants/);
+      assert.throws(() => protectedLocation(tempRoot, "private host verification volume", grants), /overlapping grants/);
+      assert.throws(() => evidenceStorage(otherEvidence, grants), /overlapping grants/);
+    } finally { fs.rmSync(product, { recursive: true }); }
+  }
+  const registry = path.join(own, "workers.json");
+  fs.mkdirSync(own);
+  const otherFile = path.join(root, "other-file");
+  fs.writeFileSync(otherFile, "unrelated");
+  fs.symlinkSync(otherFile, path.join(products, "non-product"));
+  assert.doesNotThrow(() => workerGrants(own));
+  fs.symlinkSync(approval, registry);
+  assert.throws(() => workerGrants(own), /symlink/);
+  fs.unlinkSync(registry);
+  const evidence = path.join(root, "peer-evidence");
+  fs.writeFileSync(registry, JSON.stringify({ active: { evidenceRoot: evidence } }));
+  assert.throws(() => workerGrants(path.join(products, "new"), { proposed: [path.join(evidence, "remark-checks")] }), /evidenceRoot.*overlapping grants/);
+  fs.writeFileSync(registry, "{}");
+  const archive = path.join(own, "dispatch", "MONO-99-a1");
+  fs.mkdirSync(archive, { recursive: true });
+  fs.writeFileSync(path.join(archive, "pins.json"), JSON.stringify({ evidenceRoot: evidence }));
+  const admit = g => workerGrants(path.join(products, "new"), { proposed: [g] });
+  assert.throws(() => admit(path.join(evidence, "history")), /evidenceRoot.*overlapping grants/);
+  assert.doesNotThrow(() => admit(otherFile));
+  fs.writeFileSync(registry, "[]");
+  assert.throws(() => workerGrants(own), /invalid registry/);
+  fs.writeFileSync(registry, "{}");
+  fs.symlinkSync(own, path.join(products, "alias"));
+  assert.throws(() => workerGrants(own), /worker registry.*without symlinks/);
+  fs.unlinkSync(path.join(products, "alias"));
+  fs.unlinkSync(registry);
+  assert.throws(() => workerGrants(own, { productsRoot: root }), /under absolute --products-root/);
+  registerFixtureCatalog(path.dirname(tempRoot), { t });
+  fs.writeFileSync(path.join(tempRoot, "workers.json"), JSON.stringify({ fixture: { workerWritableRoots: [service] } }));
+  assert.throws(() => decisionRoots(workerGrants(tempRoot)), /overlapping grants/);
+  if (process.platform !== "darwin") return;
+  for (const dir of ["/private/tmp", "/tmp"]) assert.throws(() =>
+    evidenceStorage(path.join(dir, "mono-evidence"), []), /overlapping grants/);
+  fs.writeFileSync(path.join(archive, "pins.json"), JSON.stringify({ evidenceRoot: "/private/tmp/retired" }));
+  assert.throws(() => admit(otherFile), /evidenceRoot.*overlapping grants/);
+  const file = path.join(grant, "judgment.json");
+  fs.writeFileSync(file, "{}");
+  assert.throws(() => protectedInput(file, "judgmentFile", [path.join(root, "gRANT")]), /overlapping grants/);
+  // The pinned 0.75.0 outer sandbox cannot write here. The real directory
+  // and a prospective child must both be rejected before any creation.
+  const shared = darwinUserTemp();
+  for (const label of ["--snapshot", "judgmentFile", "evidenceRoot", "orchestrator root"])
+    for (const target of [shared, path.join(shared, "mono-storage-test")])
+      assert.throws(() => protectedInput(target, label, [], true), /DARWIN_USER_TEMP_DIR/);
+});
+
+test("nested Claude probes fit the private mount regardless of account length", { skip: process.platform !== "darwin" }, async t => {
+  const home = "/Users/" + "long-account-name".repeat(5);
+  t.mock.method(os, "userInfo", () => ({ homedir: home }));
+  const temp = "/Users/Shared/.mvABC123/t";
+  const resolve = fs.realpathSync;
+  t.mock.method(fs, "realpathSync", file => file === os.tmpdir() ? temp + "/long/nested" : resolve(file));
+  let collisions = 36;
+  t.mock.method(fs, "mkdirSync", (dir, options) => {
+    assert.equal(path.dirname(dir), temp);
+    assert.equal(options.mode, 0o700);
+    if (collisions-- > 0) throw Object.assign(new Error("busy"), { code: "EEXIST" });
+  });
+  const root = createHostVerificationTemp();
+  t.mock.restoreAll();
+  await checkVolumeProbe(root);
+});
+
+test("macOS shared filesystem never allows file-link before the private volume has been isolated", {
+  skip: process.platform !== "darwin" && "macOS only",
+}, t => {
+  const { checkout, tempRoot } = layout(t);
+  const shared = darwinUserTemp();
+  if (fs.statSync(shared).dev === fs.statSync(checkout).dev)
+    assert.doesNotMatch(hostVerificationSandbox(checkout, tempRoot, "darwin", [], { darwinUserTemp: true }).args[1], /\(allow file-link /);
+  const parent = path.dirname(checkout);
+  assert.throws(() => createVerificationMount(["/Users/Shared"]), /overlapping grants/);
+  // workspace-write includes /tmp even when no explicit grant names it.
+  const resolve = fs.realpathSync;
+  const alias = t.mock.method(fs, "realpathSync", file => file === "/Users/Shared" ? "/private/tmp" : resolve(file));
+  const mkdir = t.mock.method(fs, "mkdtempSync", () => assert.fail("attempted to create a mount under /tmp"));
+  assert.throws(() => createVerificationMount([]), /private host verification volume.*overlapping grants/);
+  mkdir.mock.restore();
+  alias.mock.restore();
+  t.mock.method(os, "userInfo", () => ({ homedir: parent }));
+  assert.throws(() => createVerificationMount(["/private/tmp", "/Users"]), /overlapping grants/);
+  const mount = fs.mkdtempSync(path.join(parent, ".mv"));
+  const original = childProcess.execFileSync, image = checkout + ".sparseimage", seen = [];
+  // As on GitHub macOS: the first create fails busy and leaves its image attached.
+  let listed = false;
+  t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+    if (bin !== "/usr/bin/hdiutil") return original(bin, args, options);
+    seen.push(args[0] === "detach" ? args.at(-1) : args[0]);
+    if (args[0] === "create") {
+      fs.writeFileSync(args.at(-1), "empty fixture");
+      if (seen.filter(step => step === "create").length === 1) { listed = true; throw new Error("hdiutil: create failed - Resource busy"); }
+    } else if (args[0] === "info") return '<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array>' + (listed ?
+      `<dict><key>image-path</key><string>${image}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk96</string></dict></array></dict>` : "") +
+      "</array></dict></plist>";
+    else if (args[0] === "detach") { assert.equal(args.at(-1), "/dev/disk96"); listed = false; }
+    else assert.equal(args[0], "attach");
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => mountVerificationVolume(checkout, mount), /not isolated/);
+    // The busy create's image is detached by its listed device, then created again.
+    assert.deepEqual(seen.filter(step => step !== "info"), ["create", "/dev/disk96", "create", "attach"]);
+    for (const file of [mount, image, checkout + ".mount"]) assert.equal(fs.existsSync(file), false);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
+test("mountVerificationVolume refuses low disk space before touching disk queue or hdiutil", {
+  skip: process.platform !== "darwin" && "macOS only",
+}, t => {
+  const { checkout } = layout(t);
+  const parent = path.dirname(checkout);
+  t.mock.method(os, "userInfo", () => ({ homedir: parent }));
+  const mount = fs.mkdtempSync(path.join(parent, ".mv")), image = checkout + ".sparseimage", record = checkout + ".mount";
+  t.mock.method(fs, "statfsSync", () => ({ bavail: 100, bsize: 4096 }));
+  const original = childProcess.execFileSync;
+  t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+    assert.notEqual(bin, "/usr/bin/hdiutil", "hdiutil must not run when disk space is insufficient");
+    return original(bin, args, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => mountVerificationVolume(checkout, mount), /insufficient disk space for host verification volume/);
+    assert.ok(MIN_VOLUME_FREE_BYTES >= 1024 * 1024 * 1024);
+    for (const file of [mount, image, record]) assert.equal(fs.existsSync(file), false, file);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
+test("a second busy create keeps both causes and waits for the disk queue holder", {
+  skip: process.platform !== "darwin" && "macOS only",
+}, async t => {
+  const { checkout } = layout(t);
+  const parent = path.dirname(checkout);
+  t.mock.method(os, "userInfo", () => ({ homedir: parent }));
+  const mount = fs.mkdtempSync(path.join(parent, ".mv")), image = checkout + ".sparseimage";
+  const queue = path.join(fs.realpathSync(parent), ".mono-agent-workflow", "verification-disk-queue");
+  fs.mkdirSync(queue, { recursive: true });
+  const released = path.join(parent, "holder-released");
+  // Another Mono process holds the queue and exits without closing it.
+  const runtime = new URL("./runtime.mjs", import.meta.url).href;
+  const holder = childProcess.spawn(process.execPath, ["--input-type=module", "-e",
+    `import fs from 'node:fs'; import { tryDescriptorLock } from ${JSON.stringify(runtime)};
+     const fd = fs.openSync(${JSON.stringify(queue)}, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+     if (!tryDescriptorLock(fd, { exclusive: true })) process.exit(3);
+     process.stdout.write('held');
+     setTimeout(() => { fs.writeFileSync(${JSON.stringify(released)}, ''); process.exit(0); }, 700);`], { stdio: ["ignore", "pipe", "inherit"] });
+  const exited = new Promise(resolve => holder.on("exit", resolve));
+  await new Promise((resolve, reject) => { holder.stdout.once("data", resolve); holder.once("exit", reject); });
+  const original = childProcess.execFileSync, seen = [];
+  let listed = false, waited = false;
+  const held = () => {
+    const fd = fs.openSync(queue, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try { return !tryDescriptorLock(fd, { exclusive: true }); } finally { fs.closeSync(fd); }
+  };
+  t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+    if (bin !== "/usr/bin/hdiutil") return original(bin, args, options);
+    // The holder only marks its release right before it exits.
+    if (!waited) { assert.ok(fs.existsSync(released), "a disk step ran while another process held the queue"); waited = true; }
+    // The queue stays held by this process for the whole disk step.
+    assert.equal(held(), true, "disk step ran outside the queue");
+    // hdiutil inherits the queue descriptor while it runs.
+    assert.equal(options.stdio.length, 4);
+    seen.push(args[0] === "detach" ? args.at(-1) : args[0]);
+    if (args[0] === "create") {
+      fs.writeFileSync(args.at(-1), "empty fixture");
+      if (seen.filter(step => step === "create").length === 1) { listed = true; throw new Error("hdiutil: create failed - Resource busy"); }
+      throw new Error("second failure");
+    }
+    if (args[0] === "info") return '<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array>' + (listed ?
+      `<dict><key>image-path</key><string>${image}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk96</string></dict></array></dict>` : "") +
+      "</array></dict></plist>";
+    assert.equal(args[0], "detach");
+    listed = false;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => mountVerificationVolume(checkout, mount), /create failed - Resource busy[^]*second failure/);
+    assert.equal(await exited, 0);
+    assert.equal(waited, true);
+    assert.deepEqual(seen.filter(step => step !== "info"), ["create", "/dev/disk96", "create"]);
+    for (const file of [mount, image, checkout + ".mount"]) assert.equal(fs.existsSync(file), false, file);
+    // The queue folder stays and is free again.
+    const fd = fs.openSync(queue, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try { assert.equal(tryDescriptorLock(fd, { exclusive: true }), true); } finally { fs.closeSync(fd); }
+  } finally { holder.kill(); t.mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
+test("a busy create whose stuck image cannot detach keeps image and recovery record intact", {
+  skip: process.platform !== "darwin" && "macOS only",
+}, t => {
+  const { checkout } = layout(t);
+  const parent = path.dirname(checkout);
+  t.mock.method(os, "userInfo", () => ({ homedir: parent }));
+  const mount = fs.mkdtempSync(path.join(parent, ".mv")), image = checkout + ".sparseimage", record = checkout + ".mount";
+  t.mock.method(Atomics, "wait", () => "timed-out");
+  const original = childProcess.execFileSync;
+  let detaches = 0;
+  t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+    if (bin !== "/usr/bin/hdiutil") return original(bin, args, options);
+    if (args[0] === "create") {
+      fs.writeFileSync(args.at(-1), "stuck fixture");
+      throw new Error("hdiutil: create failed - Resource busy");
+    }
+    if (args[0] === "info") return '<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array>' +
+      `<dict><key>image-path</key><string>${image}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk96</string></dict></array></dict>` +
+      "</array></dict></plist>";
+    assert.equal(args[0], "detach");
+    detaches++;
+    throw new Error("detach permanently busy");
+  });
+  syncBuiltinESMExports();
+  try {
+    let failure;
+    try { mountVerificationVolume(checkout, mount); } catch (error) { failure = error; }
+    assert.equal(detaches, 30, "detach must not run a second 30-retry loop in cleanup");
+    assert.match(failure?.message ?? "", /create failed - Resource busy[^]*detach permanently busy[^]*still attached as \/dev\/disk96/);
+    assert.equal(failure?.volumeCleanupFailed, true);
+    for (const file of [mount, image, record]) assert.equal(fs.existsSync(file), true, file);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+  fs.rmSync(image); fs.unlinkSync(record); fs.rmdirSync(mount);
+});
+
+test("disk queue is freed immediately after holder process crashes with SIGKILL", {
+  skip: process.platform !== "darwin" && "macOS only",
+}, async t => {
+  const { checkout } = layout(t);
+  const parent = path.dirname(checkout);
+  const queue = path.join(fs.realpathSync(parent), ".mono-agent-workflow", "verification-disk-queue");
+  fs.mkdirSync(queue, { recursive: true });
+  const runtime = new URL("./runtime.mjs", import.meta.url).href;
+  const holder = childProcess.spawn(process.execPath, ["--input-type=module", "-e",
+    `import fs from 'node:fs'; import { tryDescriptorLock } from ${JSON.stringify(runtime)};
+     const fd = fs.openSync(${JSON.stringify(queue)}, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+     if (!tryDescriptorLock(fd, { exclusive: true })) process.exit(3);
+     process.stdout.write('held'); setInterval(() => {}, 1000);`], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((resolve, reject) => { holder.stdout.once("data", resolve); holder.once("exit", reject); });
+  const exited = new Promise(resolve => holder.once("exit", resolve));
+  holder.kill("SIGKILL");
+  await exited;
+  const fd = fs.openSync(queue, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+  try { assert.equal(tryDescriptorLock(fd, { exclusive: true }), true); }
+  finally { fs.closeSync(fd); }
+});
+
+test("a disk queue timeout before create waits once and leaves no recovery record", {
+  skip: process.platform !== "darwin" && "macOS only",
+}, async t => {
+  const { checkout } = layout(t);
+  const parent = path.dirname(checkout);
+  t.mock.method(os, "userInfo", () => ({ homedir: parent }));
+  const mount = fs.mkdtempSync(path.join(parent, ".mv")), image = checkout + ".sparseimage";
+  const queue = path.join(fs.realpathSync(parent), ".mono-agent-workflow", "verification-disk-queue");
+  fs.mkdirSync(queue, { recursive: true });
+  // Another Mono process holds the queue for the whole test.
+  const runtime = new URL("./runtime.mjs", import.meta.url).href;
+  const holder = childProcess.spawn(process.execPath, ["--input-type=module", "-e",
+    `import fs from 'node:fs'; import { tryDescriptorLock } from ${JSON.stringify(runtime)};
+     const fd = fs.openSync(${JSON.stringify(queue)}, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+     if (!tryDescriptorLock(fd, { exclusive: true })) process.exit(3);
+     process.stdout.write('held'); setInterval(() => {}, 1000);`], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((resolve, reject) => { holder.stdout.once("data", resolve); holder.once("exit", reject); });
+  const original = childProcess.execFileSync;
+  t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+    assert.notEqual(bin, "/usr/bin/hdiutil", "a disk step ran outside the queue");
+    return original(bin, args, options);
+  });
+  syncBuiltinESMExports();
+  // Each clock read is 16 minutes after the previous one: every queue entry times out at once.
+  let clock = 0, failure;
+  const now = t.mock.method(Date, "now", () => (clock++) * 16 * 60 * 1000);
+  try {
+    try { mountVerificationVolume(checkout, mount); } catch (error) { failure = error; }
+    now.mock.restore();
+    assert.match(failure?.message ?? "", /still held after 15 minutes/);
+    // Cleanup does not wait for the queue a second time: no image was created.
+    assert.equal(failure.message.match(/still held/g).length, 1, failure.message);
+    for (const file of [mount, image, checkout + ".mount"]) assert.equal(fs.existsSync(file), false, file);
+  } finally { holder.kill(); t.mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
+test("release frees a device that stays busy for nine retries and is free on the tenth", {
+  skip: process.platform !== "darwin" && "macOS only",
+}, t => {
+  const { checkout } = layout(t);
+  const parent = path.dirname(checkout);
+  t.mock.method(os, "userInfo", () => ({ homedir: parent }));
+  const mount = fs.mkdtempSync(path.join(parent, ".mv")), image = checkout + ".sparseimage", record = checkout + ".mount";
+  fs.writeFileSync(image, "empty fixture");
+  fs.writeFileSync(record, mount, { mode: 0o600 });
+  // As in MONO-908 on GitHub macOS: the volume is already unmounted, the device stays busy and frees
+  // 17.6 s later after nine refusals. The pauses themselves are skipped here.
+  t.mock.method(Atomics, "wait", () => "timed-out");
+  let attached = true, detaches = 0;
+  const original = childProcess.execFileSync;
+  t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+    if (bin !== "/usr/bin/hdiutil") return original(bin, args, options);
+    if (args[0] === "info") return '<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array>' +
+      (attached ? `<dict><key>image-path</key><string>${image}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk96</string></dict></array></dict>` : "") +
+      "</array></dict></plist>";
+    assert.deepEqual(args, ["detach", "-force", "/dev/disk96"]);
+    if (++detaches < 10) throw new Error('hdiutil: couldn\'t eject "disk96" - Resource busy');
+    attached = false;
+  });
+  syncBuiltinESMExports();
+  try {
+    releaseVerificationVolume(checkout);
+    assert.equal(detaches, 10);
+    for (const file of [mount, image, record]) assert.equal(fs.existsSync(file), false, file);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
+test("release recognizes /var vs /private/var and /System/Volumes/Data image spellings and preserves files on detach failure", {
+  skip: process.platform !== "darwin" && "macOS only",
+}, t => {
+  const { checkout } = layout(t);
+  const parent = path.dirname(checkout);
+  t.mock.method(os, "userInfo", () => ({ homedir: parent }));
+  const realImage = fs.realpathSync(path.dirname(checkout)) + "/" + path.basename(checkout) + ".sparseimage";
+  const spellings = [];
+  if (realImage.startsWith("/Users/")) spellings.push("/System/Volumes/Data" + realImage);
+  if (realImage.startsWith("/private/var/")) spellings.push(realImage.slice("/private".length));
+  // Also test /var -> /private/var explicitly through a symlinked directory when checkout is under /Users.
+  const varDir = fs.mkdtempSync("/var/tmp/mono-var-spell-");
+  t.after(() => fs.rmSync(varDir, { recursive: true, force: true }));
+  const varCheckout = path.join(varDir, "run.checkout");
+  const privateCheckout = "/private" + varCheckout;
+  const cases = [
+    ...spellings.map(listed => ({ checkout, listed })),
+    { checkout: privateCheckout, listed: varCheckout + ".sparseimage" },
+  ];
+  for (const item of cases) {
+    t.mock.method(os, "userInfo", () => ({ homedir: parent }));
+    const mount = fs.mkdtempSync(path.join(parent, ".mv"));
+    const image = item.checkout + ".sparseimage", record = item.checkout + ".mount";
+    fs.writeFileSync(image, "fixture");
+    fs.writeFileSync(record, mount, { mode: 0o600 });
+    t.mock.method(Atomics, "wait", () => "timed-out");
+    const original = childProcess.execFileSync;
+    let detaches = 0;
+    t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+      if (bin !== "/usr/bin/hdiutil") return original(bin, args, options);
+      if (args[0] === "info") return '<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array>' +
+        `<dict><key>image-path</key><string>${item.listed}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk95</string></dict></array></dict>` +
+        "</array></dict></plist>";
+      detaches++;
+      throw new Error("still busy");
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => releaseVerificationVolume(item.checkout), /still attached as \/dev\/disk95, volume unmounted at its mount point/);
+      assert.equal(detaches, 30);
+      for (const file of [mount, image, record]) assert.equal(fs.existsSync(file), true, file);
+    } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+    fs.rmSync(image); fs.unlinkSync(record); fs.rmdirSync(mount);
+  }
+});
+
+test("release keeps the image and its record when hdiutil lists an unresolvable spelling or invalid device", {
+  skip: process.platform !== "darwin" && "macOS only",
+}, t => {
+  const { checkout } = layout(t);
+  const parent = path.dirname(checkout);
+  t.mock.method(os, "userInfo", () => ({ homedir: parent }));
+  const mount = fs.mkdtempSync(path.join(parent, ".mv")), image = checkout + ".sparseimage", record = checkout + ".mount";
+  fs.writeFileSync(image, "empty fixture");
+  fs.writeFileSync(record, mount, { mode: 0o600 });
+  // hdiutil names a file of this name through a folder that no longer resolves.
+  const listed = path.join(parent, "gone", path.basename(image));
+  const original = childProcess.execFileSync, seen = [];
+  let mode = "unresolvable";
+  t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+    if (bin !== "/usr/bin/hdiutil") return original(bin, args, options);
+    seen.push(args[0]);
+    assert.equal(args[0], "info", "a disk step ran for an image of unknown identity or invalid device");
+    const entry = mode === "unresolvable"
+      ? `<dict><key>image-path</key><string>${listed}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk96</string></dict></array></dict>`
+      : `<dict><key>image-path</key><string>${image}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/rdisk-bad</string></dict></array></dict>`;
+    return `<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array>${entry}</array></dict></plist>`;
+  });
+  t.mock.method(Atomics, "wait", () => "timed-out");
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => releaseVerificationVolume(checkout), /identity unknown/);
+    assert.deepEqual(seen, ["info"]);
+    for (const file of [mount, image, record]) assert.equal(fs.existsSync(file), true, file);
+    mode = "bad-device";
+    assert.throws(() => releaseVerificationVolume(checkout), /still attached as \/dev\/rdisk-bad, volume unmounted at its mount point/);
+    for (const file of [mount, image, record]) assert.equal(fs.existsSync(file), true, file);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+  fs.rmSync(image); fs.unlinkSync(record); fs.rmdirSync(mount);
+});
+
+// Exercise node:test teardown and the independent decision-home exit hook
+// in a child. Only disk commands and the device number are simulated.
+for (const ownVolume of [true, false]) for (const outcome of ["success", "early exit", "foreign volume", "detach error", "stuck image", "freed in pause", "two listings", "other spelling"]) {
+  const name = "AE8 teardown " + (ownVolume ? "owned" : "gate") + " volume " + outcome;
+  test(name, { skip: process.platform !== "darwin" && "Darwin volume lifecycle" }, t => {
+    if (!process.env.MONO_VOLUME_WITNESS) {
+      const witness = path.join(os.tmpdir(), name + ".json");
+      const env = { ...process.env, MONO_VOLUME_WITNESS: witness };
+      delete env.NODE_TEST_CONTEXT;
+      const run = spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-name-pattern=^" + name + "$",
+        import.meta.filename], { env, encoding: "utf8" });
+      const output = run.stdout + run.stderr;
+      assert.equal(run.status, ["success", "stuck image", "freed in pause", "other spelling"].includes(outcome) ? 0 : 1, output);
+      // The refusal says whether the volume is still mounted on its mount point.
+      if (outcome === "detach error") assert.match(output, /volume still mounted at its mount point/);
+      if (outcome === "two listings") assert.match(output, /volume unmounted at its mount point/);
+      if (!["success", "stuck image", "freed in pause", "other spelling"].includes(outcome)) assert.match(output,
+        outcome === "early exit" ? /early failure/ : outcome === "foreign volume" ? /identity changed/
+          : outcome === "two listings" ? /Resource busy[^]*still attached as \/dev\/disk97, \/dev\/disk98/ : /mock busy/);
+      const { paths, calls } = JSON.parse(fs.readFileSync(witness, "utf8"));
+      // A busy eject is retried only on the device listed for this image after the pause: 30 times, then it is kept.
+      // A device freed during the pause is not touched.
+      // hdiutil may list the image through another spelling of its folder: it is still this image.
+      assert.equal(calls, { "foreign volume": 0, "detach error": 31, "stuck image": 2, "other spelling": 2 }[outcome] ?? 1);
+      // An image listed twice is ambiguous: nothing is detached and the image and record are kept.
+      const retained = ["foreign volume", "detach error", "two listings"].includes(outcome);
+      for (const file of paths) assert.equal(fs.existsSync(file), retained && !(outcome === "two listings" && file === paths.at(-1)), file);
+      if (retained) {
+        if (outcome !== "two listings") assert.equal(fs.readFileSync(paths.at(-1), "utf8"), "untouched");
+        // No real mount was made. Clean only this child's private fixture.
+        const parent = path.dirname(os.tmpdir());
+        if (parent.startsWith("/Users/Shared/.mv"))
+          assert.match(path.relative(path.dirname(parent), paths[0]), /^[a-z0-9]{1,2}$/);
+        else assert.match(path.relative(path.dirname(parent), paths[0]), /^v[A-Za-z0-9]{6}$/);
+        assert.notEqual(paths[0], parent);
+        fs.rmSync(paths[0], { recursive: true });
+      }
+      return;
+    }
+    const { root, checkout: staging, mountPoint } = layout(t, ownVolume);
+    const evidence = path.join(root, "evidence"), id = "preflight-collect:" + "f".repeat(40) + ":1";
+    const checkout = ownVolume ? staging : hostRunCheckout(evidence, id);
+    fs.mkdirSync(checkout, { recursive: true });
+    t.mock.method(os, "userInfo", () => ({ homedir: path.dirname(os.tmpdir()) }));
+    const mount = mountPoint(), image = checkout + ".sparseimage", marker = checkout + ".mount";
+    const sample = path.join(mount, "sample");
+    fs.writeFileSync(sample, "untouched");
+    fs.writeFileSync(marker, mount);
+    fs.writeFileSync(image, "fixture");
+    let attached = true, listed = true, calls = 0;
+    const paths = [path.dirname(os.tmpdir()), root, checkout, image, marker, mount, sample];
+    const alias = path.join(root, "alias");
+    fs.symlinkSync(path.dirname(image), alias);
+    const listedImage = outcome === "other spelling" ? path.join(alias, path.basename(image)) : image;
+    process.once("exit", () => fs.writeFileSync(process.env.MONO_VOLUME_WITNESS, JSON.stringify({ paths, calls })));
+    // 30 pauses of 2 s would only slow the test: the count of detach calls is what is checked.
+    if (outcome === "detach error") t.mock.method(Atomics, "wait", () => "timed-out");
+    const stat = fs.statSync;
+    t.mock.method(fs, "statSync", (file, ...args) => {
+      const result = stat(file, ...args);
+      if (file === mount && attached) result.dev += 1;
+      return result;
+    });
+    t.mock.method(childProcess, "execFileSync", (bin, args) => {
+      if (bin === "/usr/bin/plutil") {
+        const images = listed ? [{
+          "image-path": outcome === "foreign volume" ? image + "-other" : listedImage,
+          "system-entities": [{ "dev-entry": "/dev/disk97", "mount-point": attached ? mount : undefined }],
+        }, ...outcome === "two listings" ? [{ "image-path": image, "system-entities": [{ "dev-entry": "/dev/disk98" }] }] : []] : [];
+        // The system frees the stuck device during the pause, after this read.
+        if (outcome === "freed in pause" && !attached) listed = false;
+        return JSON.stringify({ images });
+      }
+      assert.equal(bin, "/usr/bin/hdiutil");
+      if (args[0] === "info") return "";
+      calls++;
+      if (outcome === "detach error") throw new Error("mock busy");
+      if (args.at(-1) === "/dev/disk97") { assert.equal(attached, false); listed = false; return; }
+      assert.deepEqual(args, ["detach", "-force", mount]);
+      fs.unlinkSync(sample);
+      attached = false;
+      // As on GitHub macOS: unmounted, but the image keeps its device.
+      if (["stuck image", "freed in pause", "two listings", "other spelling"].includes(outcome)) throw new Error('couldn\'t eject "disk97" - Resource busy');
+      listed = false;
+    });
+    syncBuiltinESMExports();
+    try { if (outcome === "early exit") throw new Error("early failure"); }
+    finally { if (!ownVolume) removeHostCheckout(evidence, id); }
+  });
+}

@@ -1,10 +1,46 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { samePhysicalPath, tryDescriptorLock, validateEvidenceGrants } from "./runtime.mjs";
+import { decisionRoots, mountName, mountParent, protectedLocation, verificationMount } from "./decision-storage.mjs";
 
 // /usr/bin/git's Xcode wrapper uses this cache even when a test changes HOME and TMPDIR.
 const XCRUN_CACHE = '^/private/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$';
+
+// Old attempts can still be using these directories when a newer collector runs.
+// Match nested TMPDIRs as well. This is a deny rule, never a wildcard grant.
+const LEGACY_TEMP = "^/private/var/folders/[^/]+/[^/]+/T/(.*/)?(" +
+  "mono-review-|mono-owner-|mono-second-voice-|owner-comments|source-comments|approval-comment|mono-qa-|mono-record-gates-|mono-shown-idea-|" +
+  "mono-claude-mcp-|mono-codex-mcp-|mono-deploy-|mono-pr-|ship-pr-body-)";
+
+export const MIN_VOLUME_FREE_BYTES = 2 * 1024 * 1024 * 1024;
+
+export function darwinUserTemp(protectedRoots = []) {
+  const name = 'DARWIN_USER_TEMP_DIR';
+  const raw = execFileSync('/usr/bin/getconf', [name], { encoding: 'utf8', timeout: 5000 }).trimEnd();
+  if (!path.isAbsolute(raw)) throw new Error(`getconf returned an invalid ${name}`);
+  const real = fs.realpathSync(raw);
+  const stat = fs.statSync(real);
+  if (!/^\/private\/var\/folders\/[^/]+\/[^/]+\/T$/.test(real) || !stat.isDirectory() || stat.uid !== process.getuid())
+    throw new Error(`unexpected ${name} path or owner: ${real}`);
+  return validateEvidenceGrants(real, protectedRoots, name);
+}
+
+// Keep the private mount short even for a long account name. The root-owned
+// sticky parent prevents other users from replacing the 0700 mount point.
+const privateMount = mount => [mountParent, fs.realpathSync(os.userInfo().homedir)].includes(path.dirname(mount)) &&
+  mountName.test(path.basename(mount));
+export function createVerificationMount(grants) {
+  const blocked = ['/private/tmp', ...grants];
+  const prefix = protectedLocation(path.join(mountParent, '.mv'), 'private host verification volume', blocked);
+  const parent = fs.lstatSync(mountParent);
+  if (!parent.isDirectory() || parent.uid !== 0 || !(parent.mode & 0o1000))
+    throw new Error('unsafe verification mount parent');
+  const mount = fs.mkdtempSync(prefix);
+  try { return protectedLocation(mount, 'private host verification volume', blocked); }
+  catch (error) { fs.rmdirSync(mount); throw error; }
+}
 
 export function createHostVerificationTemp() {
   const inherited = fs.realpathSync(os.tmpdir());
@@ -12,9 +48,210 @@ export function createHostVerificationTemp() {
 
   // Claude's internal temp path has a 44-byte limit. Nested gate tests must
   // create their own subtrees inside the outer verification's writable temp.
+  if (process.platform === 'darwin') {
+    const mount = verificationMount(inherited);
+    const temp = mount && path.join(mount, 't');
+    if (temp && (inherited === temp || inherited.startsWith(temp + '/'))) {
+      // Reserve a short child atomically, never reuse another probe's files.
+      for (let i = 0; i < 36 ** 2; i++) {
+        const dir = path.join(temp, i.toString(36));
+        try { fs.mkdirSync(dir, { mode: 0o700 }); return dir; }
+        catch (error) { if (error.code !== 'EEXIST') throw error; }
+      }
+      throw new Error('no short verification temporary directory available');
+    }
+  }
   const privatePath = path.relative(systemTemp, inherited).match(/^(v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*)(?:\/|$)/)?.[1];
   const parent = privatePath ? path.join(systemTemp, privatePath) : systemTemp;
   return fs.realpathSync(fs.mkdtempSync(path.join(parent, "v")));
+}
+
+// Seatbelt checks the source of file-link. A destination can also arrive
+// via rename(2). Keep both private directories on one throwaway filesystem:
+// link and rename across the user-temp boundary then fail with EXDEV.
+// The image and recovery record live beside the checkout, never in shared T.
+function disk(...args) {
+  // Inside the disk queue hdiutil inherits the lock descriptor, so the lock
+  // stays held while hdiutil runs even if this process is killed first.
+  const stdio = ['ignore', 'pipe', 'pipe', ...(queueFd === null ? [] : [queueFd])];
+  try { return execFileSync('/usr/bin/hdiutil', args, { encoding: 'utf8', stdio }); }
+  catch (error) {
+    // Node already appends stderr to the message. Keep the exit status too.
+    error.message += `\nhdiutil ${args[0]}: exit ${error.status ?? 'none'}, signal ${error.signal ?? 'none'}`;
+    throw error;
+  }
+}
+
+function assertVerificationDiskSpace(directory, minFreeBytes = MIN_VOLUME_FREE_BYTES) {
+  const stats = fs.statfsSync(directory);
+  const available = Number(stats.bavail) * Number(stats.bsize);
+  if (!Number.isFinite(available) || available < minFreeBytes) {
+    const haveMiB = Number.isFinite(available) ? Math.floor(available / (1024 * 1024)) : 0;
+    const needMiB = Math.ceil(minFreeBytes / (1024 * 1024));
+    throw new Error(`insufficient disk space for host verification volume: ${haveMiB} MiB available, need at least ${needMiB} MiB`);
+  }
+}
+
+// Concurrent hdiutil create, attach and detach on one Mac leave images busy and
+// stuck. Mono processes of this user take these disk steps one at a time; the
+// verification itself runs outside the queue. The queue is an exclusive flock
+// on one permanent folder in the account's own Mono home, the same for every
+// state root and closed to the verification sandbox. It is never renamed or
+// removed: the lock ends when the last descriptor closes, also on exit.
+const QUEUE_WAIT_MS = 15 * 60 * 1000;
+const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+let queueFd = null;
+function inDiskQueue(action) {
+  const queue = path.join(fs.realpathSync(os.userInfo().homedir), '.mono-agent-workflow', 'verification-disk-queue');
+  fs.mkdirSync(queue, { recursive: true, mode: 0o700 });
+  const fd = fs.openSync(queue, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+  try {
+    for (const started = Date.now(); !tryDescriptorLock(fd, { exclusive: true, label: 'verification disk queue' });) {
+      if (Date.now() - started > QUEUE_WAIT_MS) throw new Error('verification disk queue is still held after 15 minutes: ' + queue);
+      pause(50);
+    }
+    queueFd = fd;
+    return action();
+  } finally { queueFd = null; fs.closeSync(fd); }
+}
+
+export function mountVerificationVolume(checkout, mount, { minFreeBytes = MIN_VOLUME_FREE_BYTES } = {}) {
+  const image = checkout + '.sparseimage';
+  const record = checkout + '.mount';
+  if (!privateMount(mount) || fs.realpathSync(mount) !== mount)
+    throw new Error('expected a fresh short private mount directory');
+  if (fs.lstatSync(image, { throwIfNoEntry: false }))
+    throw new Error('verification image already exists');
+  fs.writeFileSync(record, mount, { flag: 'wx', mode: 0o600 });
+  const create = () => disk('create', '-type', 'SPARSE', '-fs', 'APFS', '-size', '128g', '-volname', path.basename(mount), image);
+  let queued = false;
+  try {
+    assertVerificationDiskSpace(path.dirname(image), minFreeBytes);
+    inDiskQueue(() => {
+      queued = true;
+      try { create(); }
+      catch (error) {
+        // A busy create can leave this image attached. Free it by its path and
+        // try once more; a still attached image keeps the recovery data.
+        if (!/Resource busy/.test(error.message)) throw error;
+        detachImage(image, mount, error);
+        fs.rmSync(image, { force: true });
+        // Keep both causes when the second create fails too.
+        try { create(); } catch (again) { again.message = error.message + '\n' + again.message; throw again; }
+      }
+      disk('attach', '-nobrowse', '-noautoopen', '-mountpoint', mount, image);
+    });
+    if (fs.statSync(mount).dev === fs.statSync(path.dirname(mount)).dev ||
+        fs.statSync(mount).dev === fs.statSync(darwinUserTemp()).dev)
+      throw new Error('verification volume is not isolated');
+    if (fs.statSync(mount).uid === process.getuid()) fs.chmodSync(mount, 0o700);
+    const work = path.join(mount, 'checkout');
+    fs.mkdirSync(work, { mode: 0o700 });
+    const tempRoot = path.join(mount, 't');
+    fs.mkdirSync(tempRoot, { mode: 0o700 });
+    // macOS keeps .TemporaryItems at the volume root, which the sandbox cannot
+    // write, and SwiftPM then fails with an I/O error. Point it into t before
+    // the sandbox starts; the root itself stays closed.
+    fs.mkdirSync(path.join(tempRoot, '.ti'), { mode: 0o700 });
+    fs.symlinkSync('t/.ti', path.join(mount, '.TemporaryItems'));
+    return { checkout: work, tempRoot };
+  } catch (error) {
+    // Keep the first cause visible when cleanup fails too. Without the queue
+    // no disk step ran and there is no image: do not wait for the queue again.
+    // If detachImage already exhausted its retries for this image, keep the
+    // image and recovery record without running a second 60s detach loop.
+    if (error?.detachFailed) {
+      error.volumeCleanupFailed = true;
+      throw error;
+    }
+    try {
+      if (queued || fs.lstatSync(image, { throwIfNoEntry: false })) releaseVerificationVolume(checkout);
+      else { if (fs.existsSync(mount)) fs.rmdirSync(mount); fs.unlinkSync(record); }
+    }
+    catch (cleanup) {
+      cleanup.message = error.message + '\n' + cleanup.message;
+      cleanup.volumeCleanupFailed = true;
+      throw cleanup;
+    }
+    throw error;
+  }
+}
+
+// hdiutil info entries of this exact image file. A device listed there is
+// attached even when its mount point is already gone.
+// hdiutil may name the file through another spelling of the same folder
+// (/private/var, /var, or /System/Volumes/Data): compare physical folders.
+// A file of the same name whose folder cannot be resolved may still be this
+// image: refuse, so the caller keeps the image and its recovery record.
+function samePath(listed, image) {
+  if (listed === image) return true;
+  if (typeof listed !== 'string' || path.basename(listed).toLowerCase() !== path.basename(image).toLowerCase()) return false;
+  const realDir = file => { try { return fs.realpathSync(path.dirname(file)); } catch { return null; } };
+  const left = realDir(listed), right = realDir(image);
+  if (!left || !right) throw new Error('verification image identity unknown: ' + listed);
+  return samePhysicalPath(left, right, 'darwin');
+}
+function attachedImage(image) {
+  const info = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], { input: disk('info', '-plist') });
+  return JSON.parse(info).images.filter(item => samePath(item['image-path'], image));
+}
+
+// A busy eject can unmount the volume and leave this image attached. Follow
+// the image itself and detach only the device hdiutil lists for this file.
+// Throws, keeping every file, while the image stays attached.
+// A busy device has been seen to free 9.3 s and 17.6 s after its first refusal on
+// GitHub macOS (MONO-908). Retry every 2 s for at most 30 pauses, about a minute,
+// then refuse and keep the image and its record.
+const DETACH_RETRIES = 30;
+
+function detachImage(image, mount, failure = null) {
+  const initial = failure;
+  let lastError = null;
+  for (let attempt = 1; ; attempt++) {
+    if (!attachedImage(image).length) break;
+    if (attempt <= DETACH_RETRIES) pause(2000);
+    // Take the device only from a fresh read after the pause: the number
+    // seen before it may already be freed and given to another image.
+    const left = attachedImage(image);
+    if (!left.length) break;
+    const devices = left.map(item => item['system-entities'][0]?.['dev-entry']);
+    // The empty mount directory stays after an unmount: report whether a volume is still mounted on it.
+    let mounted = false;
+    try { mounted = fs.statSync(mount).dev !== fs.statSync(path.dirname(mount)).dev; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const report = `verification image still attached as ${devices.join(', ')}, volume ${mounted ? 'still mounted' : 'unmounted'} at its mount point`;
+    // A failed detach, a busy mount or more than one listing for this file
+    // must leave all recovery data intact.
+    if (attempt > DETACH_RETRIES || devices.length !== 1 || !/^\/dev\/disk[0-9]+$/.test(devices[0] ?? '')) {
+      const parts = [initial?.message, lastError && lastError !== initial ? lastError.message : null, report].filter(Boolean);
+      const err = lastError ?? initial ?? new Error(report);
+      err.message = parts.join('\n');
+      err.detachFailed = true;
+      throw err;
+    }
+    try { disk('detach', '-force', devices[0]); } catch (error) { lastError = error; }
+  }
+}
+
+export function releaseVerificationVolume(checkout) {
+  const record = checkout + '.mount', image = checkout + '.sparseimage';
+  if (process.platform !== 'darwin' || !fs.existsSync(record)) return;
+  const mount = fs.readFileSync(record, 'utf8');
+  if ((!privateMount(mount) && !/^\/private\/tmp(?:\/v[A-Za-z0-9]{6})+$/.test(mount)) || (fs.existsSync(mount) && fs.realpathSync(mount) !== mount))
+    throw new Error('invalid verification mount');
+  inDiskQueue(() => {
+    let failure = null;
+    if (fs.existsSync(mount) && fs.statSync(mount).dev !== fs.statSync(path.dirname(mount)).dev) {
+      // Never detach a different volume at a reused name, even on recovery.
+      if (!attachedImage(image).some(item => item['system-entities'].some(entity =>
+        typeof entity['mount-point'] === 'string' && samePhysicalPath(entity['mount-point'], mount, 'darwin'))))
+        throw new Error('verification volume identity changed');
+      try { disk('detach', '-force', mount); } catch (error) { failure = error; }
+    }
+    detachImage(image, mount, failure);
+  });
+  if (fs.existsSync(mount)) fs.rmdirSync(mount);
+  fs.rmSync(image, { force: true });
+  fs.unlinkSync(record);
 }
 
 function bwrapCommand() {
@@ -31,23 +268,48 @@ function bwrapCommand() {
   return "/usr/bin/bwrap"; // The probe reports ENOENT if Bubblewrap is absent.
 }
 
-export function hostVerificationSandbox(checkout, tempRoot, platform = process.platform) {
+export function hostVerificationSandbox(checkout, tempRoot, platform = process.platform, protectedRoots = [], { darwinUserTemp: allowUserTemp = false } = {}) {
   const directories = [checkout, tempRoot].map(directory => fs.realpathSync(directory));
   const devices = ["/dev/null", "/dev/tty"].map(device => fs.realpathSync(device));
   if (platform === "darwin") {
     const subpaths = directories.map(directory => `(subpath ${JSON.stringify(directory)})`);
+    if (!allowUserTemp) {
+      const writes = [
+        ...subpaths,
+        ...devices.map(device => `(literal ${JSON.stringify(device)})`),
+        `(regex #"${XCRUN_CACHE}")`,
+      ];
+      const profile = [
+        "(version 1)",
+        "(allow default)",
+        "(deny file-write* file-link)",
+        `(allow file-write* ${writes.join(" ")})`,
+        // Hard-link sources are restricted to the writable directories.
+        `(allow file-link ${subpaths.join(" ")})`,
+        // macOS refuses setuid ps inside Seatbelt. Trust just the system ps binary.
+        '(allow process-exec (literal "/bin/ps") (with no-sandbox))',
+      ].join("\n");
+      return { command: "/usr/bin/sandbox-exec", args: ["-p", profile] };
+    }
+    const storage = decisionRoots(directories);
+    const userTemp = darwinUserTemp([...directories, ...Object.values(storage), ...protectedRoots]);
+    const sharedDevice = fs.statSync(userTemp).dev;
     const writes = [
       ...subpaths,
       ...devices.map(device => `(literal ${JSON.stringify(device)})`),
-      `(regex #"${XCRUN_CACHE}")`,
+      `(subpath ${JSON.stringify(userTemp)})`,
     ];
     const profile = [
       "(version 1)",
       "(allow default)",
       "(deny file-write* file-link)",
       `(allow file-write* ${writes.join(" ")})`,
+      // Deny moving or replacing an ancestor of a legacy nested TMPDIR.
+      `(deny file-write-unlink (require-all (subpath ${JSON.stringify(userTemp)}) (vnode-type DIRECTORY)))`,
       // Hard-link sources are restricted to the writable directories.
-      `(allow file-link ${subpaths.join(" ")})`,
+      ...(!directories.some(dir => fs.statSync(dir).dev === sharedDevice)
+        ? [`(allow file-link ${subpaths.join(" ")})`] : []),
+      `(deny file-write* file-link (regex #"${LEGACY_TEMP}"))`,
       // macOS refuses setuid ps inside Seatbelt. Trust just the system ps binary.
       '(allow process-exec (literal "/bin/ps") (with no-sandbox))',
     ].join("\n");

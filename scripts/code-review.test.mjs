@@ -1,5 +1,5 @@
 import './test-fixtures/host-slots-isolation.mjs';
-import { registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
+import { guardVerificationRoot, registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
 import test, { before, after } from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
@@ -2424,4 +2424,51 @@ test('MONO-1027: parser validates separateIssues/simplifications and prompt/rubr
     assert.match(body, /Triage/, `${rel}: missing Triage rule`);
     assert.match(body, /prior blockers/, `${rel}: missing recheck-only-prior-blockers rule`);
   }
+});
+
+test('a detached verification child surviving the gate cannot turn a blocking review clean', {
+  skip: process.platform !== 'darwin' && 'requires Seatbelt',
+}, async t => {
+  const { usableHostVerificationSandbox, verifyFixture } = await import('./test-fixtures/host-verification-sandbox.mjs');
+  const { darwinUserTemp } = await import('./host-verification-sandbox.mjs');
+  const f = fixture(t);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'collector-'));
+  t.after(guardVerificationRoot(root));
+  if (!usableHostVerificationSandbox(t, f.worktree, root, undefined, { darwinUserTemp: true })) return;
+  const channel = fs.mkdtempSync(path.join(darwinUserTemp([root]), 'swift-child-'));
+  t.after(() => fs.rmSync(channel, { recursive: true, force: true }));
+  const signal = path.join(channel, 'ready'), reply = path.join(channel, 'result');
+  const child = `
+    const fs = require('node:fs');
+    const until = Date.now() + 15000;
+    const wait = setInterval(() => {
+      if (Date.now() >= until) process.exit(1);
+      if (!fs.existsSync(process.argv[1])) return;
+      clearInterval(wait);
+      const file = fs.readFileSync(process.argv[1], 'utf8');
+      let result = 'changed';
+      try { fs.chmodSync(file, 0o600); fs.writeFileSync(file, 'return 0;'); } catch (error) { result = error.code; }
+      fs.writeFileSync(process.argv[2], result);
+    }, 30);
+  `;
+  await verifyFixture(root, f.worktree, { command: process.execPath, args: ['-e', `
+    const env = { ...process.env };
+    for (const key of ['TMPDIR', 'TMP', 'TEMP', 'CLAUDE_CODE_TMPDIR']) delete env[key];
+    require('node:child_process').spawn(process.execPath, ['-e', ...process.argv.slice(1)],
+      { cwd: '/', detached: true, stdio: 'ignore', env }).unref();
+  `, child, signal, reply] }, { darwinUserTemp: true });
+  let attempted = false;
+  const review = await runReviewRound(f.request, { runRole: async call => {
+    const file = path.join(call.worktree, 'input.mjs');
+    if (!attempted) {
+      attempted = true;
+      fs.writeFileSync(signal, file);
+      const until = Date.now() + 10000;
+      while (!fs.existsSync(reply) && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    const findings = fs.readFileSync(file, 'utf8').includes('return n;') ? [sample] : [];
+    return responder({ findings }).runRole(call);
+  } });
+  assert.match(fs.readFileSync(reply, 'utf8'), /^(EPERM|EACCES)$/);
+  assert.equal(review.outcome, 'not-converged', JSON.stringify(review.failures));
 });

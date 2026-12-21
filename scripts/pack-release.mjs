@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { atomicJson, canonical, isMain, readJson, withLock } from "./runtime.mjs";
-import { dispatchVerification, readBaseConfig } from "./settings.mjs";
+import { deliveryConfig, dispatchVerification, readBaseConfig } from "./settings.mjs";
 import { runHostVerification } from "./gate.mjs";
 import { directoryEntries, recoverHostRun, settleHostRun } from "./review-rounds.mjs";
 import { unfinishedCiPinnedAttempts } from "./orchestrator/command-state.mjs";
@@ -177,6 +177,8 @@ export function readAndValidateReleaseRecord({ root, repo, commit, env = process
   const config = readBaseConfig(repo, sha);
   const expected = dispatchVerification(config);
   if (!expected) throw new Error(`на коммите ${sha} не задана команда проверки orchestration.dispatch.verification`);
+  const delivery = deliveryConfig(config);
+  const hostSpec = delivery.hostVerificationDarwinUserTemp ? { ...expected, darwinUserTemp: true } : expected;
   const file = releaseVerificationFile(root, tree);
   let stat;
   try { stat = fs.lstatSync(file); }
@@ -342,6 +344,8 @@ export async function verifyPackRelease({ root, repo, commit, runHost = runHostV
   const config = readBaseConfig(repo, sha);
   const expected = dispatchVerification(config);
   if (!expected) throw new Error(`на коммите ${sha} не задана команда проверки orchestration.dispatch.verification`);
+  const delivery = deliveryConfig(config);
+  const hostSpec = delivery.hostVerificationDarwinUserTemp ? { ...expected, darwinUserTemp: true } : expected;
   fs.mkdirSync(root, { recursive: true });
   const realRoot = fs.realpathSync(root);
   const evidenceRoot = path.join(realRoot, RELEASE_VERIFICATION_DIR);
@@ -352,7 +356,7 @@ export async function verifyPackRelease({ root, repo, commit, runHost = runHostV
     const collectionId = `release-verify:${tree}:${Date.now()}-${process.pid}`;
     const startedAt = new Date().toISOString();
     let markerState = null;
-    const verification = await runHost(expected, repo, sha, evidenceRoot, collectionId, pinsFile, state => { markerState = state; });
+    const verification = await runHost(hostSpec, repo, sha, evidenceRoot, collectionId, pinsFile, state => { markerState = state; });
     if (verification.busy !== undefined) throw new Error(`проверка выпуска не запущена: ${verification.busy}`);
     const settled = settleHostRun(evidenceRoot, collectionId, pinsFile, { markerState, keepMarker: !!verification.descendants });
     if (!settled || settled.gone || settled.pending || settled.touched || verification.descendants) {

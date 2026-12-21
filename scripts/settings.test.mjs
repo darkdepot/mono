@@ -1061,3 +1061,22 @@ test('MONO-978: Linear estimate write/read-back protocol covers creation, S1 fai
     assert.equal(failedPolish.commentLine, 'Прогноз доводки: M, оценка Linear: без оценки');
   }
 });
+
+test('MONO-908 C11=A: orchestration.delivery.hostVerificationDarwinUserTemp defaults to false, validates boolean, and pins on dispatch', async () => {
+  const { dispatchDeliveryPins } = await import('./orchestrator/dispatch.mjs');
+  assert.equal(defaults.delivery.hostVerificationDarwinUserTemp, false);
+  assert.equal(runtime.deliveryConfig().hostVerificationDarwinUserTemp, false);
+  assert.equal(runtime.deliveryConfig({ orchestration: { delivery: { hostVerificationDarwinUserTemp: true } } }).hostVerificationDarwinUserTemp, true);
+  assert.equal(runtime.deliveryConfig({ orchestration: { delivery: { hostVerificationDarwinUserTemp: null } } }).hostVerificationDarwinUserTemp, false);
+  for (const bad of ['yes', 1, 'false', {}]) {
+    assert.throws(
+      () => runtime.deliveryConfig({ orchestration: { delivery: { hostVerificationDarwinUserTemp: bad } } }),
+      /orchestration\.delivery\.hostVerificationDarwinUserTemp must be true or false/,
+    );
+  }
+  assert.deepEqual(dispatchDeliveryPins({ orchestration: { delivery: { hostVerification: true } } }), { hostVerification: true });
+  assert.deepEqual(
+    dispatchDeliveryPins({ orchestration: { delivery: { hostVerification: true, hostVerificationDarwinUserTemp: true } } }),
+    { hostVerification: true, hostVerificationDarwinUserTemp: true },
+  );
+});

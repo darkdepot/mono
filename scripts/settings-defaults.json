@@ -134,6 +134,7 @@
     "stallSec": 120,
     "ackWaitSec": 420,
     "hostVerification": false,
+    "hostVerificationDarwinUserTemp": false,
     "releaseVerification": false,
     "ciVerification": null
   },
