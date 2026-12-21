@@ -97,8 +97,12 @@ registry/dispatch are allowed. Worker reads there are limited to its pinned
 snapshot/design.json and snapshot/design/*.{png,json}; other dispatch state stays closed.
 Run preflight with collect:false. Exit 2 is pending, not pass: write
 `{"issue","attempt","request":<returned publishRequest>}` to the round request
-file, run `{{wait_round}}` in the foreground, then rerun collect:false. Never
-construct a replacement request from the error text.
+file, run `{{wait_round}}` once plainly in the foreground (no wrappers, chains,
+or extra status polling; Codex uses empty stdin with the 30m window, Claude uses
+the exact plain foreground Bash call, Antigravity waits for the completion
+notification without polling), then rerun collect:false. Use the same single
+plain wait without extra status checks for `ship-pr.mjs ready`. Never construct
+a replacement request from the error text.
 
 ```json
 {{collection_request}}

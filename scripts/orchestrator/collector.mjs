@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { atomicJson, changedPaths, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
-import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, readCiFallback, writeCiFallback, readCiVerified, writeCiVerified, clearCiVerified } from "../review-rounds.mjs";
+import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, readCiFallback, writeCiFallback, readCiVerified, writeCiVerified, clearCiVerified, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from "./landing-guard.mjs";
 
 import { readBaseConfig } from '../settings.mjs';
@@ -813,6 +813,15 @@ if (isMain(import.meta.url)) {
         await withLock(lockPath(options), async () => {
           const holder = readJson(lockPath(options));
           if (!holder.procStart || holder.processGroup !== process.pid) throw new Error("collector isolated process incarnation unavailable");
+          let lastBeatMs = 0;
+          const beat = (force = false) => {
+            const nowMs = Date.now();
+            if (!force && nowMs - lastBeatMs < COLLECTOR_HEARTBEAT_MS) return;
+            try {
+              writeCollectorHeartbeat(options.root, options.issue, options.attempt, { pid: holder.pid, procStart: holder.procStart });
+              lastBeatMs = nowMs;
+            } catch (error) { attention(options, "heartbeat", error.message); }
+          };
           // MONO-542: readiness is published under launch.lock, which retire holds from its scan to the entry removal:
           // a collector is either seen and stopped by retire, or starts after it and finds no entry or a retire plan.
           withLockSync(path.join(options.root, "launch.lock"), () => {
@@ -821,17 +830,26 @@ if (isMain(import.meta.url)) {
             // The host-owned copy of this identity is what retire trusts; the lock in reports/ is the worker mailbox.
             atomicJson(path.join(options.root, "consumed", `${options.issue}-a${options.attempt}`, "collector.json"),
               { pid: holder.pid, procStart: holder.procStart, procStartEpoch: holder.procStartEpoch ?? null, processGroup: holder.processGroup });
+            writeCollectorHeartbeat(options.root, options.issue, options.attempt, { pid: holder.pid, procStart: holder.procStart });
+            lastBeatMs = Date.now();
             atomicJson(lockPath(options), { ...holder, ready: true });
           }, { tries: 10, delayMs: 50 });
+          const beatTimer = setInterval(() => beat(true), COLLECTOR_HEARTBEAT_MS);
+          beatTimer.unref?.();
           log(options, "started");
-          while (!stopping) {
-            try { await collectOnce(options); }
-            catch (error) {
-              // A retired or replaced attempt ends this collector.
-              if (/request not registry-correlated|no such file.*workers\.json/.test(error.message)) break;
-              attention(options, "loop", error.message);
+          try {
+            while (!stopping) {
+              beat();
+              try { await collectOnce(options); }
+              catch (error) {
+                // A retired or replaced attempt ends this collector.
+                if (/request not registry-correlated|no such file.*workers\.json/.test(error.message)) break;
+                attention(options, "loop", error.message);
+              }
+              if (!stopping) await new Promise(resolve => setTimeout(resolve, 1000));
             }
-            if (!stopping) await new Promise(resolve => setTimeout(resolve, 1000));
+          } finally {
+            clearInterval(beatTimer);
           }
           log(options, "stopped");
         });

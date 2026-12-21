@@ -44,6 +44,6 @@ Linear: worker-contract Linear Writes.
 
 Keep context/dispatch between phases.
 Publish: delivery-state.mjs publish --report <candidate> --output <own phase path>.
-Round wait: foreground; re-read capsule; progress only on exit 0.
+Round/ready wait: one plain foreground wait-round or ship-pr.mjs ready, no wrappers/polling; re-read capsule; advance on exit 0.
 
 Final: worker Report green/parked, every verification item.
