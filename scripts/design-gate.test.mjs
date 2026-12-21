@@ -4,8 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { compositionFixture, isolatedDesignGate, legacyImages } from './test-fixtures/design-gate.mjs';
+import { fileURLToPath } from 'node:url';
+import { compositionFixture, legacyImages } from './test-fixtures/design-gate.mjs';
 
+const IDEA_GATE = fileURLToPath(new URL('./idea-gate.mjs', import.meta.url));
 const project = '11111111-1111-1111-1111-111111111111';
 function fixture(run) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-design-gate-'));
@@ -18,13 +20,15 @@ function fixture(run) {
   fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
   const config = path.join(repo, '.agents', 'mono-workflow.config.json');
   fs.writeFileSync(config, JSON.stringify({ projectName:'Demo Product' }));
-  const script = isolatedDesignGate(root, home);
   const change = (name, mutate) => {
     const file = path.join(dump, name), value = JSON.parse(fs.readFileSync(file));
     mutate(value); fs.writeFileSync(file, JSON.stringify(value));
   };
-  const check = (command, code) => {
-    const r = spawnSync(process.execPath, [script, command, '--mode','fresh','--dump',dump,'--config',config], { encoding:'utf8' });
+  const check = (command, code, extraArgs = []) => {
+    const commandArgs = command === 'design' && !extraArgs.includes('--design-dir')
+      ? ['--design-dir', home, ...extraArgs]
+      : extraArgs;
+    const r = spawnSync(process.execPath, [IDEA_GATE, command, '--mode','fresh','--dump',dump,'--config',config, ...commandArgs], { encoding:'utf8' });
     const lines = r.stdout.trim().split('\n');
     assert.equal(lines.length, 2, r.stdout + r.stderr);
     assert.equal(r.status, code === 'pass' ? 0 : 1, r.stdout + r.stderr);
@@ -33,7 +37,7 @@ function fixture(run) {
     assert.match(lines[0], code === 'pass' ? /^Готово$/ : /^Стоп: /);
     return result;
   };
-  try { run({ root, dump, home, repo, product, change, check }); }
+  try { run({ root, dump, home, repo, product, change, check, config }); }
   finally { fs.rmSync(root, { recursive:true, force:true }); }
 }
 
@@ -118,9 +122,31 @@ for (const action of ['change', 'remove', 'extra']) test(`design detects ${actio
   check('design','stale-images');
 }));
 
-test('a missing Design archive is distinct from an incomplete one', () => fixture(({ product, check }) => {
+test('a missing Design archive is distinct from an incomplete one', () => fixture(({ product, dump, home, config, check }) => {
   fs.renameSync(path.join(product, 'approved'), path.join(product, 'archive'));
+  const run = spawnSync(process.execPath, [IDEA_GATE, 'design', '--mode', 'fresh', '--dump', dump, '--config', config, '--design-dir', home], { encoding: 'utf8' });
+  assert.equal(run.status, 1);
+  const [line, raw] = run.stdout.trim().split('\n');
+  assert.equal(line, 'Стоп: архива нет. Нужен Design');
+  assert.equal(JSON.parse(raw).detail, 'архива нет');
   assert.equal(check('design', 'stale-images').detail, 'архива нет');
+}));
+
+test('design --design-dir validates arguments and rejects symlinked archive roots or directories', () => fixture(({ root, home, product, check }) => {
+  check('design', 'bad-record', ['--design-dir', 'relative/design']);
+  check('design', 'bad-record', ['--design-dir', '']);
+  check('design', 'bad-record', ['--design-dir', home, '--design-dir', home]);
+  check('route', 'bad-record', ['--design-dir', home]);
+  check('tech', 'bad-record', ['--design-dir', home]);
+
+  const linkedHome = path.join(root, 'design-link');
+  fs.symlinkSync(home, linkedHome);
+  assert.equal(check('design', 'stale-images', ['--design-dir', linkedHome]).detail, 'архив изменился');
+
+  const outside = path.join(root, 'outside-approved');
+  fs.renameSync(path.join(product, 'approved', project), outside);
+  fs.symlinkSync(outside, path.join(product, 'approved', project));
+  assert.equal(check('design', 'stale-images').detail, 'архив изменился');
 }));
 
 test('design resolves slug collisions by repository identity', () => fixture(({ product, repo, check }) => {
