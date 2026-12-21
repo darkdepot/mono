@@ -687,11 +687,29 @@ export function beginCollection(pins, collectionId, hostVerification, { gate = f
   const procStart = processStart(process.pid);
   if (!procStart) throw new Error("collection process incarnation unavailable");
   const scopedHead = collectionHead(collectionId);
-  const run = { pins, collectionId, scopedHead, hostVerification, owner: { pid: process.pid, procStart, processGroup: process.pid }, gate: null };
   return withLockSync(path.join(root, "launch.lock"), () => {
     const previous = readRunRecord(file);
     if (gate && previous?.gate?.pid === process.pid && previous.gate.procStart === procStart &&
         previous.collectionId === collectionId && canonical(previous.pins) === canonical(pins)) return null;
+    // MONO-659: after GateAlive (owner: null) or a crashed collector (owner dead), the same
+    // attempt/collectionId can reclaim its own reservation to recover or stop the surviving gate,
+    // keeping previous.gate and hostVerification active so peers stay blocked until it settles.
+    const ownerDead = record => {
+      if (record?.owner === null) return true;
+      try { return lockTreeDead(record?.owner); } catch { return false; }
+    };
+    const reclaimOwn = !gate && Boolean(previous) && previous.pins?.file === pinsFile &&
+      previous.collectionId === collectionId && canonical(previous.pins) === canonical(pins) &&
+      ownerDead(previous);
+    const effectiveHost = Boolean(hostVerification || (reclaimOwn && previous.hostVerification));
+    const run = {
+      pins,
+      collectionId,
+      scopedHead,
+      hostVerification: effectiveHost,
+      owner: { pid: process.pid, procStart, processGroup: process.pid },
+      gate: reclaimOwn ? (previous.gate ?? null) : null,
+    };
     let markers;
     try {
       settleRetiredHostRunsSync(root);
@@ -707,14 +725,17 @@ export function beginCollection(pins, collectionId, hostVerification, { gate = f
       } catch { return true; }
     });
     if (foreign) throw new RoundWaiting(`host verification ${path.basename(foreign, ".running")} waiting for another attempt to settle`);
-    const active = runningCollection(root, other => other.pins.file === pinsFile ||
-      ((hostVerification || other.hostVerification) && conflictsWith(pinsFile, scopedHead, other.pins.file, other.scopedHead)));
+    const active = runningCollection(root, other => {
+      if (other.pins.file === pinsFile) return !reclaimOwn;
+      return (effectiveHost || other.hostVerification) && conflictsWith(pinsFile, scopedHead, other.pins.file, other.scopedHead);
+    });
     if (active) throw new RoundWaiting(`collection ${active.collectionId} waiting for ${path.basename(path.dirname(active.pins.file))} to finish`);
     atomicJson(file, run);
+    const gateDead = identity => { try { return lockTreeDead(identity); } catch { return false; } };
     return {
       registerGate(identity) { run.gate = identity; atomicJson(file, run); },
       end(keepGate) {
-        if (keepGate && run.gate) atomicJson(file, { ...run, owner: null });
+        if (run.gate && (keepGate || !gateDead(run.gate))) atomicJson(file, { ...run, owner: null });
         else fs.rmSync(file, { force: true });
       },
     };
