@@ -42,6 +42,10 @@ function closedInstall() {
   need(fs.realpathSync(dir) === dir, 'неверная папка установки');
   for (const name of fs.readdirSync(dir).filter(file => file.endsWith('.progress.json'))) {
     const progress = json(path.join(dir, name));
+    // «Возврат процесса» (T5): dead operation without readyAt with verified places lifts entry ban read-only.
+    if (opBan.processReturn?.bypassEntryBan && progress.operationId === opBan.operation?.id) {
+      continue;
+    }
     // Recognize the micro-window between readyAt and progress.outcome write for our own ready operation.
     if (opBan.operation?.readyAt && progress.operationId === opBan.operation.id &&
         ['installed', 'rolled-back'].includes(opBan.operation.outcome) && !progress.pauseActive) {

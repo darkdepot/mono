@@ -18,6 +18,7 @@ import { validateWorktreeDelivery } from "./preapply.mjs";
 import { codexFoundTools, sharedToolUrls } from "../transports/codex-cli.mjs";
 import { deliveryTiming } from "./command-state.mjs";
 import { roundLimit, workerTiming } from "../timing.mjs";
+import { evaluateProcessReturn } from "../workbench-operation.mjs";
 
 function releasePin(request) {
   if (!request.pins) return false;
@@ -28,10 +29,25 @@ function releasePin(request) {
   return release ?? false;
 }
 
-export function guard(root, resume = false) {
+export function guard(root, resume = false, options = {}) {
   const control = readJson(path.join(root, "control.json"));
   if (control.halt !== undefined && typeof control.halt !== "boolean") throw new Error("control.halt must be boolean");
-  if (control.halt === true) throw new Error("halt: new spawns and resumes are disabled; running workers are untouched");
+  if (control.halt === true) {
+    // «Возврат процесса» (T5): installer-tagged halt (control.operationId) is bypassed read-only
+    // ONLY when the operation is proven dead without readyAt AND places match active publication.
+    // Owner halt (no operationId) ALWAYS remains enforced.
+    if (control.operationId) {
+      const monoRoot = options.monoRoot ?? path.join(path.dirname(root), "mono-agent-workflow");
+      const pr = evaluateProcessReturn(monoRoot, { ...options, expectedOperationId: control.operationId });
+      if (pr.applies && pr.dead && !pr.hasReadyAt) {
+        if (!pr.allowAction) throw new Error(pr.reason ?? "место не сверено, нужен Deploy");
+      } else {
+        throw new Error("halt: new spawns and resumes are disabled; running workers are untouched");
+      }
+    } else {
+      throw new Error("halt: new spawns and resumes are disabled; running workers are untouched");
+    }
+  }
   if (control.state !== "active" && !(resume && control.state === "draining")) throw new Error(`control state ${control.state} refuses ${resume ? "resume" : "spawn"}`);
 }
 export function requireWatcher(root) {

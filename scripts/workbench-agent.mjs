@@ -1,0 +1,1486 @@
+#!/usr/bin/env node
+// Temporary macOS user-domain (gui/<uid>) launchd operation agent (T5 / MONO-992).
+// Lives ONLY for the duration of an update/rollback (from first lock until `collected`,
+// closed operation, or `rollback-incomplete`). Never uses ~/Library/LaunchAgents, sudo,
+// or login autostart. Accepts NO new tag and NEVER calls a model directly — only spawns
+// the copied verified installer in its own process group with gapless pack-install.lock handoff.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  atomicJson,
+  canonical,
+  createLockFileAtomically,
+  currentBootUuid,
+  durableDirectory,
+  isMain,
+  lockTreeDead,
+  processGroupOf,
+  processStart,
+  processTable,
+  readJson,
+  reclaimLock,
+  syncDir,
+  transferLock,
+  verifyOwnedLock,
+  withLock,
+} from './runtime.mjs';
+import { probeLoginStatus } from './login-preflight.mjs';
+import {
+  closeOperation,
+  evaluateActiveWindow,
+  isOperationDeadReadOnly,
+  readMonotonicClock,
+  readOperation,
+  recordRollbackIntent,
+  resolveCrashRecoveryAction,
+  updateOperation,
+} from './workbench-operation.mjs';
+import { operationPath, readPublication, readRegularFile } from './workbench-publication.mjs';
+
+export const AGENT_THROTTLE_INTERVAL_S = 1;
+export const AGENT_READY_TIMEOUT_MS = 60_000;
+export const AGENT_FIRST_LOCK_WINDOW_MS = 30_000;
+export const AGENT_PULSE_TIMEOUT_S = 30n;
+export const AGENT_COMMAND_TIMEOUT_S = 120n;
+export const AGENT_MAX_FAILURES = 3;
+export const AGENT_MAX_RESTARTS_WITHOUT_STEP = 3;
+export const AGENT_MAX_BOOTOUT_ATTEMPTS = 3;
+export const AGENT_MODES = Object.freeze(['close', 'rollback', 'collect']);
+
+const FORBIDDEN_ENV_KEYS = new Set([
+  'MONO_LOGIN_PROBE_BIN',
+  'MONO_FAKE_LOGIN',
+  'ANTHROPIC_API_KEY',
+  'OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'LINEAR_API_KEY',
+  'GITHUB_TOKEN',
+  'GH_TOKEN',
+]);
+
+const sha = data => crypto.createHash('sha256').update(data).digest('hex');
+const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
+
+export function agentLabelFor(root, publicationNumber, opId) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const rootDigest = sha(realRoot).slice(0, 8);
+  const pubNum = Number.isInteger(publicationNumber) && publicationNumber >= 0 ? publicationNumber : 0;
+  const opShort = String(opId ?? 'op').replace(/[^A-Za-z0-9_-]/gu, '').slice(0, 24) || 'op';
+  return `com.darkdepot.mono.op.${rootDigest}.p${pubNum}.${opShort}`;
+}
+
+export function agentOpDir(root, opId) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  if (typeof opId !== 'string' || !/^[\w.-]+$/u.test(opId)) throw new Error('неверный номер операции: ' + opId);
+  return path.join(realRoot, 'workbench/op', opId);
+}
+
+export function agentOutcomePath(root, opId) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  if (typeof opId !== 'string' || !/^[\w.-]+$/u.test(opId)) throw new Error('неверный номер операции: ' + opId);
+  return path.join(realRoot, 'workbench/agent-outcomes', `${opId}.json`);
+}
+
+export function agentLogPath(root, opId) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  if (typeof opId !== 'string' || !/^[\w.-]+$/u.test(opId)) throw new Error('неверный номер операции: ' + opId);
+  return path.join(realRoot, 'workbench/agent-logs', `${opId}.log`);
+}
+
+export function agentLeftoversPath(root) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  return path.join(realRoot, 'workbench/agent-leftovers.json');
+}
+
+function appendAgentLog(logFile, message) {
+  try {
+    durableDirectory(path.dirname(logFile));
+    fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${message}\n`, { mode: 0o600 });
+  } catch { /* logging must not crash agent */ }
+}
+
+// Build strict minimal launchd environment: ONLY HOME, USER, LOGNAME, TMPDIR and PATH
+// assembled from verified Node, Claude and Codex binary directories. No test hooks or API keys.
+export function buildAgentEnv({
+  home = os.homedir(),
+  user = process.env.USER || os.userInfo().username,
+  logname = process.env.LOGNAME || process.env.USER || os.userInfo().username,
+  tmpdir = os.tmpdir(),
+  binDirs = [],
+  basePath = '/usr/bin:/bin:/usr/sbin:/sbin',
+} = {}) {
+  const dirs = [];
+  for (const dir of [...binDirs, path.dirname(process.execPath), ...String(basePath).split(':')]) {
+    if (typeof dir !== 'string' || !dir.trim()) continue;
+    const resolved = path.resolve(dir);
+    if (!dirs.includes(resolved)) dirs.push(resolved);
+  }
+  const env = {
+    HOME: path.resolve(home),
+    USER: String(user),
+    LOGNAME: String(logname),
+    TMPDIR: path.resolve(tmpdir),
+    PATH: dirs.join(':'),
+  };
+  for (const forbidden of FORBIDDEN_ENV_KEYS) delete env[forbidden];
+  return env;
+}
+
+function escapeXml(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
+
+// Build Apple launchd XML plist stored ONLY in opDir (mode 0o600, NEVER ~/Library/LaunchAgents).
+// KeepAlive.SuccessfulExit=false, ThrottleInterval=1, ProcessType=Interactive, LegacyTimers=true,
+// RunAtLoad=true, NO AbandonProcessGroup.
+export function buildAgentPlist({
+  label,
+  nodeBin = process.execPath,
+  agentScript,
+  root,
+  opId,
+  pubNumber,
+  opDir,
+  manifestFile,
+  env,
+  logFile,
+}) {
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(env ?? buildAgentEnv())) {
+    if (FORBIDDEN_ENV_KEYS.has(k)) continue;
+    if (!['HOME', 'USER', 'LOGNAME', 'TMPDIR', 'PATH'].includes(k)) continue;
+    cleanEnv[k] = String(v);
+  }
+  const args = [
+    nodeBin,
+    agentScript,
+    '--root', root,
+    '--op-id', opId,
+    '--pub', String(pubNumber),
+    '--op-dir', opDir,
+    '--manifest', manifestFile,
+  ];
+  const argsXml = args.map(a => `    <string>${escapeXml(a)}</string>`).join('\n');
+  const envXml = Object.entries(cleanEnv)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `    <key>${escapeXml(k)}</key>\n    <string>${escapeXml(v)}</string>`)
+    .join('\n');
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    '<dict>',
+    `  <key>Label</key>`,
+    `  <string>${escapeXml(label)}</string>`,
+    `  <key>ProgramArguments</key>`,
+    `  <array>`,
+    argsXml,
+    `  </array>`,
+    `  <key>KeepAlive</key>`,
+    `  <dict>`,
+    `    <key>SuccessfulExit</key>`,
+    `    <false/>`,
+    `  </dict>`,
+    `  <key>ThrottleInterval</key>`,
+    `  <integer>${AGENT_THROTTLE_INTERVAL_S}</integer>`,
+    `  <key>ProcessType</key>`,
+    `  <string>Interactive</string>`,
+    `  <key>LegacyTimers</key>`,
+    `  <true/>`,
+    `  <key>RunAtLoad</key>`,
+    `  <true/>`,
+    `  <key>EnvironmentVariables</key>`,
+    `  <dict>`,
+    envXml,
+    `  </dict>`,
+    `  <key>StandardOutPath</key>`,
+    `  <string>${escapeXml(logFile)}</string>`,
+    `  <key>StandardErrorPath</key>`,
+    `  <string>${escapeXml(logFile)}</string>`,
+    '</dict>',
+    '</plist>',
+    '',
+  ].join('\n');
+}
+
+function copyDirClean(src, dest, relBase, filesAcc) {
+  durableDirectory(dest);
+  for (const entry of fs.readdirSync(src, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (entry.name === '.git' || entry.name === 'node_modules' || entry.name.endsWith('.test.mjs')) continue;
+    const s = path.join(src, entry.name);
+    const d = path.join(dest, entry.name);
+    if (entry.isDirectory()) {
+      copyDirClean(s, d, relBase, filesAcc);
+    } else if (entry.isFile()) {
+      const bytes = fs.readFileSync(s);
+      fs.writeFileSync(d, bytes, { mode: 0o600 });
+      filesAcc[path.relative(relBase, d)] = sha(bytes);
+    }
+  }
+}
+
+// Copy verified release agent + rollback installer code into persistent <opDir>/bundle/
+// with full SHA-256 manifest verified before first lock and on every agent start.
+export function stageAgentBundle({ root, opId, sourcePackRoot }) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const realPack = fs.realpathSync(path.resolve(sourcePackRoot));
+  const opDir = agentOpDir(realRoot, opId);
+  const bundleDir = path.join(opDir, 'bundle');
+  durableDirectory(opDir);
+  if (stat(bundleDir)) fs.rmSync(bundleDir, { recursive: true, force: true });
+  durableDirectory(bundleDir);
+
+  const files = {};
+  const scriptsSrc = path.join(realPack, 'scripts');
+  if (!stat(scriptsSrc)?.isDirectory()) throw new Error('отсутствует scripts/ в проверенном пакете ' + realPack);
+  copyDirClean(scriptsSrc, path.join(bundleDir, 'scripts'), bundleDir, files);
+  for (const top of ['VERSION', 'package.json']) {
+    const srcFile = path.join(realPack, top);
+    if (stat(srcFile)?.isFile()) {
+      const bytes = fs.readFileSync(srcFile);
+      const destFile = path.join(bundleDir, top);
+      fs.writeFileSync(destFile, bytes, { mode: 0o600 });
+      files[top] = sha(bytes);
+    }
+  }
+  syncDir(bundleDir);
+  const manifest = {
+    schema: 1,
+    opId,
+    sourcePackRoot: realPack,
+    files,
+    createdAt: new Date().toISOString(),
+  };
+  const bundleSha256 = sha(canonical(files));
+  manifest.bundleSha256 = bundleSha256;
+  const manifestFile = path.join(opDir, 'bundle-manifest.json');
+  atomicJson(manifestFile, manifest);
+  const verified = verifyAgentBundleIntegrity(opDir, bundleSha256);
+  if (!verified.ok) throw new Error('не подтверждена целостность копии агента: ' + verified.reason);
+  return {
+    opDir,
+    bundleDir,
+    manifestFile,
+    agentScript: path.join(bundleDir, 'scripts/workbench-agent.mjs'),
+    installerScript: path.join(bundleDir, 'scripts/pack-install.mjs'),
+    bundleSha256,
+    files,
+  };
+}
+
+function listRegularFilesRecursive(dir, base = dir, acc = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      acc.push({ rel: path.relative(base, full), symlink: true });
+    } else if (entry.isDirectory()) {
+      listRegularFilesRecursive(full, base, acc);
+    } else if (entry.isFile()) {
+      acc.push({ rel: path.relative(base, full), full, symlink: false });
+    }
+  }
+  return acc;
+}
+
+export function verifyAgentBundleIntegrity(opDir, expectedBundleSha256) {
+  try {
+    const manifestFile = path.join(opDir, 'bundle-manifest.json');
+    const raw = readRegularFile(manifestFile);
+    if (raw === null) return { ok: false, reason: 'отсутствует bundle-manifest.json' };
+    const manifest = JSON.parse(raw);
+    if (!manifest || typeof manifest.files !== 'object' || Array.isArray(manifest.files)) {
+      return { ok: false, reason: 'повреждён bundle-manifest.json' };
+    }
+    const recomputedManifestSha = sha(canonical(manifest.files));
+    if (expectedBundleSha256 && (manifest.bundleSha256 !== expectedBundleSha256 || recomputedManifestSha !== expectedBundleSha256)) {
+      return { ok: false, reason: 'не совпадает sha256 программы агента' };
+    }
+    const bundleDir = path.join(opDir, 'bundle');
+    if (!stat(bundleDir)?.isDirectory()) return { ok: false, reason: 'отсутствует папка bundle' };
+    const actualList = listRegularFilesRecursive(bundleDir);
+    if (actualList.some(item => item.symlink)) {
+      return { ok: false, reason: 'обнаружена символическая ссылка в папке bundle' };
+    }
+    const actualRels = new Set(actualList.map(i => i.rel));
+    const expectedRels = Object.keys(manifest.files);
+    if (actualRels.size !== expectedRels.length) {
+      return { ok: false, reason: 'изменился состав файлов в папке bundle' };
+    }
+    for (const rel of expectedRels) {
+      const full = path.join(bundleDir, rel);
+      const info = stat(full);
+      if (!info || !info.isFile() || info.isSymbolicLink()) {
+        return { ok: false, reason: 'отсутствует файл bundle: ' + rel };
+      }
+      const actualSha = sha(fs.readFileSync(full));
+      if (actualSha !== manifest.files[rel]) {
+        return { ok: false, reason: 'не совпадает sha256 файла ' + rel };
+      }
+    }
+    return { ok: true, bundleSha256: recomputedManifestSha, manifest };
+  } catch (error) {
+    return { ok: false, reason: error.message };
+  }
+}
+
+// Default launchctl runner (macOS gui/<uid>). Injectable in tests.
+export function defaultLaunchctl(args, { timeoutMs = 10_000 } = {}) {
+  if (process.platform !== 'darwin') {
+    return { ok: false, status: 1, stdout: '', stderr: 'launchctl доступен только на macOS' };
+  }
+  const res = spawnSync('/bin/launchctl', args, {
+    encoding: 'utf8', timeout: timeoutMs, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return {
+    ok: !res.error && res.status === 0,
+    status: res.status ?? 1,
+    stdout: res.stdout ?? '',
+    stderr: res.error?.message || (res.stderr ?? ''),
+  };
+}
+
+// Pre-first-lock readiness checks inside agent environment:
+// 1) U2 monotonic clock, 2) bundle SHA-256, 3) stale locks, 4) opDir write,
+// 5) repo & Mono config readability (Documents/TCC), 6) read-only probeLoginStatus
+// (no refresh, no model call) for every Claude profile & Codex requiring strict `true`,
+// 7) wait > ThrottleInterval (1 s) before writing ready-mark.json.
+export async function runAgentReadinessChecks({
+  root,
+  opId,
+  pubNumber,
+  opDir,
+  bundleSha256,
+  repo = null,
+  config = null,
+  profiles = [],
+  codexHome = null,
+  env = process.env,
+  readClock = null,
+  checkStaleLocks = null,
+  loginProbe = probeLoginStatus,
+  throttleWaitMs = AGENT_THROTTLE_INTERVAL_S * 1000 + 50,
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  now = Date.now,
+}) {
+  const startedMs = now();
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const op = readOperation(realRoot);
+  if (!op || op.id !== opId || op.root !== realRoot) {
+    return { ok: false, reason: 'чужой корень или номер операции' };
+  }
+  if (Number.isInteger(pubNumber) && op.publicationNumber !== null && op.publicationNumber !== pubNumber) {
+    return { ok: false, reason: 'чужой номер публикации' };
+  }
+  const integrity = verifyAgentBundleIntegrity(opDir, bundleSha256);
+  if (!integrity.ok) {
+    return { ok: false, reason: integrity.reason };
+  }
+  const clock = readMonotonicClock({ readClock });
+  if (!clock.ok) {
+    return { ok: false, reason: 'не читаются часы U2: ' + clock.reason };
+  }
+  if (typeof checkStaleLocks === 'function') {
+    const lockRes = checkStaleLocks();
+    if (!lockRes || lockRes.ok !== true) {
+      return { ok: false, reason: lockRes?.reason ?? 'обнаружен неснятый старый замок' };
+    }
+  }
+  // Verify opDir write access.
+  try {
+    const probeFile = path.join(opDir, `.write-probe-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+    fs.writeFileSync(probeFile, 'ok\n', { mode: 0o600 });
+    fs.unlinkSync(probeFile);
+  } catch (error) {
+    return { ok: false, reason: 'нет записи в папку операции: ' + error.message };
+  }
+  // Verify repository and Mono config readability (catches ~/Documents TCC denials under launchd).
+  if (repo) {
+    try {
+      if (!stat(repo)?.isDirectory()) throw new Error('папка репозитория недоступна');
+      fs.readdirSync(repo);
+    } catch (error) {
+      return { ok: false, reason: 'нет доступа к репозиторию из среды агента: ' + error.message };
+    }
+  }
+  if (config) {
+    try {
+      const raw = readRegularFile(config, { allowMultiLink: true });
+      if (raw === null) throw new Error('файл настроек Mono не читается');
+      JSON.parse(raw);
+    } catch (error) {
+      return { ok: false, reason: 'нет доступа к настройкам Mono из среды агента: ' + error.message };
+    }
+  }
+  // Read-only login checks in parallel for every Claude profile and Codex; strict `=== true` required.
+  const targets = [];
+  const defaultClaude = path.join(env.HOME || os.homedir(), '.claude');
+  for (const prof of profiles) {
+    const dir = typeof prof === 'string' ? prof : prof.dir;
+    const name = typeof prof === 'string' ? path.basename(prof) : (prof.name ?? path.basename(dir));
+    const profEnv = { ...env };
+    if (path.resolve(dir) === path.resolve(defaultClaude)) delete profEnv.CLAUDE_CONFIG_DIR;
+    else profEnv.CLAUDE_CONFIG_DIR = dir;
+    targets.push({ key: `claude:${name}`, engine: 'claude', env: profEnv });
+  }
+  if (codexHome) {
+    targets.push({ key: 'codex', engine: 'codex', env: { ...env, CODEX_HOME: codexHome } });
+  }
+  const logins = {};
+  const loginErrors = [];
+  await Promise.all(targets.map(async t => {
+    let status = null;
+    try { status = await loginProbe(t.engine, t.env); }
+    catch { status = null; }
+    // Store ONLY safe boolean/enum verdict (never account details or secrets).
+    const safeStatus = status === true ? true : (status === false || status === 'api-key' || status === 'missing' ? status : 'unknown');
+    logins[t.key] = safeStatus;
+    if (safeStatus !== true) {
+      loginErrors.push(`${t.key}=${safeStatus}`);
+    }
+  }));
+  if (loginErrors.length > 0) {
+    return { ok: false, logins, reason: 'не подтверждён вход: ' + loginErrors.join(', ') };
+  }
+
+  // Must run longer than ThrottleInterval (1 s) before writing ready-mark.json
+  // so launchd does not throttle the first crash restart.
+  const elapsed = now() - startedMs;
+  if (elapsed < throttleWaitMs) {
+    await sleep(throttleWaitMs - elapsed);
+  }
+  const uptimeMs = now() - startedMs;
+  const mark = {
+    schema: 1,
+    opId,
+    publicationNumber: pubNumber,
+    agentSha256: bundleSha256,
+    pid: process.pid,
+    procStart: processStart(process.pid),
+    processGroup: processGroupOf(process.pid),
+    bootUuid: clock.reading.bootUuid,
+    logins,
+    uptimeMs,
+    createdAt: new Date(now()).toISOString(),
+  };
+  const markFile = path.join(opDir, 'ready-mark.json');
+  atomicJson(markFile, mark);
+  return { ok: true, mark, markFile };
+}
+
+export function verifyAgentReadyMark(opDir, {
+  opId,
+  pubNumber,
+  expectedBundleSha256,
+  expectedBootUuid = null,
+  maxAgeMs = AGENT_FIRST_LOCK_WINDOW_MS,
+  throttleIntervalMs = AGENT_THROTTLE_INTERVAL_S * 1000,
+  now = Date.now,
+} = {}) {
+  const markFile = path.join(opDir, 'ready-mark.json');
+  const raw = readRegularFile(markFile);
+  if (raw === null) return { ok: false, missing: true, reason: 'отметка агента ещё не записана' };
+  let mark;
+  try { mark = JSON.parse(raw); }
+  catch { return { ok: false, reason: 'повреждена отметка агента' }; }
+  if (!mark || mark.schema !== 1) return { ok: false, reason: 'неверная схема отметки агента' };
+  if (mark.opId !== opId) return { ok: false, reason: 'не совпадает номер операции в отметке агента' };
+  if (Number.isInteger(pubNumber) && mark.publicationNumber !== pubNumber) {
+    return { ok: false, reason: 'не совпадает номер публикации в отметке агента' };
+  }
+  if (expectedBundleSha256 && mark.agentSha256 !== expectedBundleSha256) {
+    return { ok: false, reason: 'не совпадает sha256 программы в отметке агента' };
+  }
+  if (expectedBootUuid && mark.bootUuid !== expectedBootUuid) {
+    return { ok: false, reason: 'не совпадает загрузка Mac в отметке агента' };
+  }
+  if (!Number.isInteger(mark.pid) || mark.pid <= 0 || !mark.procStart || !Number.isInteger(mark.processGroup) || mark.processGroup <= 0) {
+    return { ok: false, reason: 'неполные данные процесса в отметке агента' };
+  }
+  if (typeof mark.uptimeMs !== 'number' || mark.uptimeMs <= throttleIntervalMs) {
+    return { ok: false, reason: 'агент записал отметку раньше интервала перезапуска' };
+  }
+  const logins = mark.logins && typeof mark.logins === 'object' ? mark.logins : null;
+  if (!logins || Object.values(logins).some(v => v !== true)) {
+    return { ok: false, reason: 'не все входы подтверждены в отметке агента' };
+  }
+  const createdMs = Date.parse(mark.createdAt);
+  if (!Number.isFinite(createdMs) || now() - createdMs > maxAgeMs) {
+    return { ok: false, expired: true, reason: 'просрочена отметка агента (> 30 с до первого замка)' };
+  }
+  return { ok: true, mark };
+}
+
+// Register temporary launchd agent in gui/<uid> using plist in opDir (NEVER ~/Library/LaunchAgents),
+// wait up to 60 s for valid ready-mark.json, and roll back registration cleanly on any failure.
+export async function registerTemporaryAgent({
+  root,
+  opId,
+  pubNumber,
+  opDir,
+  manifestFile,
+  agentScript,
+  bundleSha256,
+  env = null,
+  nodeBin = process.execPath,
+  uid = process.getuid?.() ?? 0,
+  launchctl = defaultLaunchctl,
+  waitTimeoutMs = AGENT_READY_TIMEOUT_MS,
+  throttleIntervalMs = AGENT_THROTTLE_INTERVAL_S * 1000,
+  pollIntervalMs = 100,
+  expectedBootUuid = null,
+  now = Date.now,
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  onBootstrapped = null,
+}) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const expectedOpDir = agentOpDir(realRoot, opId);
+  const resolvedOpDir = path.resolve(opDir);
+  if (resolvedOpDir !== expectedOpDir) {
+    return { ok: false, reason: 'папка задания агента должна лежать в папке операции' };
+  }
+  if (resolvedOpDir.includes(`${path.sep}Library${path.sep}LaunchAgents`)) {
+    return { ok: false, reason: 'запрещено размещать задание агента в ~/Library/LaunchAgents' };
+  }
+  const label = agentLabelFor(realRoot, pubNumber, opId);
+  const logFile = agentLogPath(realRoot, opId);
+  durableDirectory(path.dirname(logFile));
+  const plistPath = path.join(resolvedOpDir, 'agent.plist');
+  const plistXml = buildAgentPlist({
+    label,
+    nodeBin,
+    agentScript,
+    root: realRoot,
+    opId,
+    pubNumber,
+    opDir: resolvedOpDir,
+    manifestFile,
+    env: env ?? buildAgentEnv(),
+    logFile,
+  });
+  fs.writeFileSync(plistPath, plistXml, { mode: 0o600 });
+  syncDir(resolvedOpDir);
+
+  const rollbackReg = reason => {
+    try { launchctl(['bootout', `gui/${uid}/${label}`]); } catch { /* best-effort */ }
+    try { if (stat(plistPath)) fs.unlinkSync(plistPath); } catch { /* ignore */ }
+    return { ok: false, label, plistPath, reason };
+  };
+
+  const boot = launchctl(['bootstrap', `gui/${uid}`, plistPath]);
+  if (!boot?.ok) {
+    return rollbackReg('отказ регистрации временного агента: ' + (boot?.stderr || `exit ${boot?.status}`));
+  }
+  if (typeof onBootstrapped === 'function') {
+    await onBootstrapped({ label, plistPath, opDir: resolvedOpDir });
+  }
+
+  const deadline = now() + waitTimeoutMs;
+  let lastReason = 'нет отметки агента за 60 с';
+  while (now() <= deadline) {
+    const check = verifyAgentReadyMark(resolvedOpDir, {
+      opId,
+      pubNumber,
+      expectedBundleSha256: bundleSha256,
+      expectedBootUuid,
+      maxAgeMs: waitTimeoutMs,
+      throttleIntervalMs,
+      now,
+    });
+    if (check.ok) {
+      return { ok: true, label, plistPath, mark: check.mark, logFile };
+    }
+    if (!check.missing) lastReason = check.reason;
+    if (now() >= deadline) break;
+    await sleep(pollIntervalMs);
+  }
+  return rollbackReg(lastReason);
+}
+
+// --- Pulse Watchdog (30 s active time on U2 clock, sleep-invariant, no false kill on unreadable clock) ---
+
+export function writeAgentPulse(opDir, { pid = process.pid, procStart = processStart(process.pid), readClock = null } = {}) {
+  const clock = readMonotonicClock({ readClock });
+  const payload = {
+    schema: 1,
+    pid,
+    procStart,
+    clock: clock.ok ? clock.reading : null,
+    updatedAt: new Date().toISOString(),
+  };
+  atomicJson(path.join(opDir, 'pulse.json'), payload);
+  return payload;
+}
+
+export function evaluatePulseWatchdog({
+  opDir,
+  targetPid,
+  targetProcStart,
+  readClock = null,
+  lastClock = null,
+  timeoutSeconds = AGENT_PULSE_TIMEOUT_S,
+}) {
+  const raw = readRegularFile(path.join(opDir, 'pulse.json'));
+  if (raw === null) return { action: 'wait', reason: 'пульс ещё не записан', clock: lastClock };
+  let pulse;
+  try { pulse = JSON.parse(raw); }
+  catch { return { action: 'wait', reason: 'повреждён pulse.json', clock: lastClock }; }
+  if (pulse.pid !== targetPid || (targetProcStart && pulse.procStart !== targetProcStart)) {
+    return { action: 'exit', reason: 'сменился целевой процесс агента', clock: lastClock };
+  }
+  if (!pulse.clock) {
+    return { action: 'wait', clockUnreadable: true, reason: 'в пульсе нет показания часов U2', clock: lastClock };
+  }
+  const cur = readMonotonicClock({ readClock });
+  if (!cur.ok) {
+    // T5 contract: unreadable U2 clock NEVER triggers timeout kill!
+    return { action: 'wait', clockUnreadable: true, reason: 'часы U2 не читаются', clock: lastClock };
+  }
+  const ev = evaluateActiveWindow({
+    baseClock: pulse.clock,
+    lastClock: lastClock ?? pulse.clock,
+    currentClock: cur.reading,
+    limitSeconds: timeoutSeconds,
+  });
+  if (ev.status !== 'ok') {
+    return { action: 'wait', reason: ev.reason ?? ev.status, clock: cur.reading };
+  }
+  if (ev.expired) {
+    return { action: 'kill', reason: `нет пульса агента >= ${timeoutSeconds} с активного времени`, clock: cur.reading, activeSec: ev.activeSec };
+  }
+  return { action: 'ok', clock: cur.reading, activeSec: ev.activeSec };
+}
+
+// --- Safe Verified Process Group Termination ---
+
+export function killVerifiedProcessGroup(record, bootUuid, {
+  killFn = (pid, sig) => process.kill(pid, sig),
+  processes = null,
+  signal = 'SIGKILL',
+} = {}) {
+  if (!record || !Number.isInteger(record.pid) || record.pid <= 0 ||
+      !record.procStart || !Number.isInteger(record.processGroup) || record.processGroup <= 0) {
+    return { killed: false, reason: 'неполная запись группы процессов' };
+  }
+  if (record.bootUuid && bootUuid && record.bootUuid !== bootUuid) {
+    return { killed: false, reason: 'другая загрузка Mac; группу не трогаю' };
+  }
+  const rows = (processes ? processes() : processTable({ commands: false, epochs: false }))
+    .filter(r => !String(r.state ?? '').startsWith('Z'));
+  const leaderAlive = rows.some(r => r.pid === record.pid && r.procStart === record.procStart);
+  const members = rows.filter(r => r.group === record.processGroup);
+  if (!leaderAlive && members.length === 0) {
+    return { killed: false, alreadyDead: true };
+  }
+  // Never kill our own process group!
+  if (record.processGroup === processGroupOf(process.pid)) {
+    return { killed: false, reason: 'отказ завершать собственную группу процессов' };
+  }
+  // Only signal the group if leader matches procStart OR leader already exited and descendants remain in recorded group.
+  const foreignLeader = rows.some(r => r.pid === record.pid && r.procStart !== record.procStart);
+  if (foreignLeader) {
+    return { killed: false, reason: 'PID переиспользован другим процессом' };
+  }
+  try {
+    killFn(-record.processGroup, signal);
+    return { killed: true, processGroup: record.processGroup };
+  } catch (error) {
+    if (error.code === 'ESRCH') return { killed: false, alreadyDead: true };
+    return { killed: false, reason: error.message };
+  }
+}
+
+// --- Failure & Restart Journal (max 3 failures; 3 restarts without new step = 1 failure) ---
+
+export function recordAgentRunStart(opDir, currentStep) {
+  const file = path.join(opDir, 'failures.json');
+  let state = { schema: 1, runs: 0, failures: 0, restartsWithoutStep: 0, lastStep: null, history: [] };
+  const raw = readRegularFile(file);
+  if (raw !== null) {
+    try { state = { ...state, ...JSON.parse(raw) }; } catch { /* reset on corrupt */ }
+  }
+  state.runs += 1;
+  let countedFailure = false;
+  if (state.lastStep !== null && state.lastStep === currentStep) {
+    state.restartsWithoutStep += 1;
+    if (state.restartsWithoutStep >= AGENT_MAX_RESTARTS_WITHOUT_STEP) {
+      state.failures += 1;
+      state.restartsWithoutStep = 0;
+      countedFailure = true;
+      state.history.push({ at: new Date().toISOString(), kind: 'restarts-without-step', step: currentStep });
+    }
+  } else {
+    state.lastStep = currentStep;
+    state.restartsWithoutStep = 0;
+  }
+  atomicJson(file, state);
+  return { state, countedFailure, exhausted: state.failures >= AGENT_MAX_FAILURES };
+}
+
+export function recordAgentFailure(opDir, { kind = 'command-error', reason = '', step = null } = {}) {
+  const file = path.join(opDir, 'failures.json');
+  let state = { schema: 1, runs: 0, failures: 0, restartsWithoutStep: 0, lastStep: step, history: [] };
+  const raw = readRegularFile(file);
+  if (raw !== null) {
+    try { state = { ...state, ...JSON.parse(raw) }; } catch { /* ignore */ }
+  }
+  state.failures += 1;
+  state.restartsWithoutStep = 0;
+  if (step !== null) state.lastStep = step;
+  state.history.push({ at: new Date().toISOString(), kind, reason, step });
+  atomicJson(file, state);
+  return { state, exhausted: state.failures >= AGENT_MAX_FAILURES };
+}
+
+// --- Gapless Lock Transfer Reconciliation (ALL 7 rows of T5 «Передача замка») ---
+
+export function reconcileTransferredLockOnChildExit({
+  installLock,
+  opId,
+  agentHolder,
+  childHolder,
+  returnLockId,
+  childOutcome = null,
+  killChildGroup = () => ({ killed: false, alreadyDead: true }),
+  isLockTreeDead = lockTreeDead,
+  reclaimFn = reclaimLock,
+  reacquireFn = null,
+  verifyPlacesFn = () => ({ ok: true }),
+  reclaimOptions = {},
+}) {
+  // Always re-read holder right from disk — never decide from memory!
+  const exists = Boolean(stat(installLock));
+  const holder = exists ? (() => { try { return readJson(installLock); } catch { return null; } })() : null;
+
+  // Case 5: Child returned lock to live agent (`returnLockId`).
+  if (holder && holder.lockId === returnLockId && holder.pid === agentHolder.pid) {
+    if (childOutcome === 'rolled-back' || childOutcome === 'installed') {
+      return { case: 'child-returned-success', lockHeldByAgent: true, holder, countFailure: false };
+    }
+    return { case: 'child-returned-no-outcome', lockHeldByAgent: true, holder, countFailure: true };
+  }
+
+  // Case 3: Child died BEFORE transfer while agent stayed alive -> holder is STILL agentHolder!
+  // Do NOT unlink agent's own lock; kill child group, count failure, retry same attempt.
+  if (holder && holder.lockId === agentHolder.lockId && holder.pid === agentHolder.pid) {
+    killChildGroup();
+    return { case: 'child-died-before-transfer', lockHeldByAgent: true, holder, countFailure: true };
+  }
+
+  // Case 4 (or Case 2/7 after restart): Holder is childHolder (child died AFTER transfer or agent restarted).
+  if (holder && holder.lockId === childHolder.lockId) {
+    killChildGroup();
+    if (!isLockTreeDead(holder)) {
+      return { case: 'child-still-live', lockHeldByAgent: false, holder, countFailure: true, retryLater: true };
+    }
+    reclaimFn(installLock, { ...reclaimOptions, callerOperationId: opId, isLockTreeDead });
+    const newHolder = typeof reacquireFn === 'function' ? reacquireFn() : null;
+    const places = verifyPlacesFn();
+    return {
+      case: 'child-died-after-transfer',
+      lockHeldByAgent: Boolean(newHolder),
+      holder: newHolder,
+      placesOk: Boolean(places?.ok),
+      countFailure: true,
+    };
+  }
+
+  // Case 1 or 6 (agent restarted after dying before transfer; lock still held by dead previous agent).
+  if (holder && holder.operationId === opId) {
+    killChildGroup();
+    if (!isLockTreeDead(holder)) {
+      return { case: 'prev-agent-live', lockHeldByAgent: false, holder, countFailure: false, retryLater: true };
+    }
+    reclaimFn(installLock, { ...reclaimOptions, callerOperationId: opId, isLockTreeDead });
+    const newHolder = typeof reacquireFn === 'function' ? reacquireFn() : null;
+    return { case: 'reclaimed-dead-op-lock', lockHeldByAgent: Boolean(newHolder), holder: newHolder, countFailure: false };
+  }
+
+  // Lock already gone (e.g. child exited after agent died and released it cleanly).
+  if (!exists) {
+    const newHolder = typeof reacquireFn === 'function' ? reacquireFn() : null;
+    const places = verifyPlacesFn();
+    return {
+      case: 'lock-absent-reacquired',
+      lockHeldByAgent: Boolean(newHolder),
+      holder: newHolder,
+      placesOk: Boolean(places?.ok),
+      countFailure: childOutcome !== 'rolled-back',
+    };
+  }
+
+  return { case: 'foreign-lock', lockHeldByAgent: false, holder, countFailure: true, refuse: true };
+}
+
+// --- Self-Cleanup (ONLY after `collected` or closed operation; bootout LAST, max 3 attempts) ---
+
+export function cleanupAgent({
+  root,
+  opId,
+  opDir = agentOpDir(root, opId),
+  label,
+  uid = process.getuid?.() ?? 0,
+  expectedControl = null,
+  launchctl = defaultLaunchctl,
+  maxBootoutAttempts = AGENT_MAX_BOOTOUT_ATTEMPTS,
+  outcomeSummary = null,
+}) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const outcomeFile = agentOutcomePath(realRoot, opId);
+  const existingOutcome = (() => {
+    const raw = readRegularFile(outcomeFile);
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch { return null; }
+  })();
+
+  // Refuse cleanup if operation is still open and not collected (and no prior completed outcome exists).
+  const activeOp = (() => { try { return readOperation(realRoot); } catch { return null; } })();
+  if (!existingOutcome && activeOp && activeOp.id === opId && activeOp.open === true && !activeOp.collected) {
+    return {
+      cleaned: false,
+      refused: true,
+      reason: 'уборка запрещена: операция открыта и сбор не завершён',
+      exitCode: 0,
+    };
+  }
+
+  // Verify control.json matches pre-op (preserving owner halt) before removing agent artifacts.
+  const controlFile = path.join(realRoot, 'control.json');
+  if (expectedControl && stat(controlFile)) {
+    try {
+      const currentControl = readJson(controlFile);
+      if (currentControl.operationId === opId) {
+        return {
+          cleaned: false,
+          refused: true,
+          reason: 'control.json всё ещё содержит паузу этой операции',
+          exitCode: 0,
+        };
+      }
+      if (expectedControl.halt === true && currentControl.halt !== true) {
+        return {
+          cleaned: false,
+          refused: true,
+          reason: 'не сохранён прежний halt владельца в control.json',
+          exitCode: 0,
+        };
+      }
+    } catch (error) {
+      return { cleaned: false, refused: true, reason: 'не читается control.json: ' + error.message, exitCode: 0 };
+    }
+  }
+
+  // Step 1: Write outcome OUTSIDE opDir FIRST so a restart during cleanup sees it and only finishes bootout.
+  const outcomeRecord = existingOutcome ?? {
+    schema: 1,
+    opId,
+    label,
+    outcome: outcomeSummary?.outcome ?? activeOp?.outcome ?? 'closed',
+    collected: Boolean(outcomeSummary?.collected ?? activeOp?.collected ?? false),
+    reason: outcomeSummary?.reason ?? activeOp?.reason ?? null,
+    finishedAt: new Date().toISOString(),
+  };
+  durableDirectory(path.dirname(outcomeFile));
+  atomicJson(outcomeFile, outcomeRecord);
+
+  // Step 2: Delete plist and opDir.
+  const plistPath = path.join(opDir, 'agent.plist');
+  try { if (stat(plistPath)) fs.unlinkSync(plistPath); } catch { /* ignore */ }
+  try { if (stat(opDir)) fs.rmSync(opDir, { recursive: true, force: true }); } catch { /* ignore */ }
+
+  // Step 3 (LAST): launchctl bootout gui/<uid>/<label> — max 3 attempts, never infinite loop.
+  let bootoutOk = false;
+  let attempts = 0;
+  let lastError = null;
+  if (label) {
+    for (let i = 1; i <= maxBootoutAttempts; i++) {
+      attempts = i;
+      const res = launchctl(['bootout', `gui/${uid}/${label}`]);
+      const notFound = /Could not find service|No such process/i.test(`${res?.stdout ?? ''}\n${res?.stderr ?? ''}`);
+      if (res?.ok || notFound) {
+        bootoutOk = true;
+        break;
+      }
+      lastError = res?.stderr || `launchctl bootout exit ${res?.status}`;
+    }
+  } else {
+    bootoutOk = true;
+  }
+
+  if (!bootoutOk) {
+    const updatedOutcome = {
+      ...outcomeRecord,
+      bootoutFailed: true,
+      bootoutAttempts: attempts,
+      bootoutError: lastError,
+    };
+    atomicJson(outcomeFile, updatedOutcome);
+    // Record leftover label so next installer run cleans it before its own preparation.
+    const leftoversFile = agentLeftoversPath(realRoot);
+    let leftovers = [];
+    const rawLeft = readRegularFile(leftoversFile);
+    if (rawLeft) {
+      try { const parsed = JSON.parse(rawLeft); if (Array.isArray(parsed)) leftovers = parsed; } catch { /* ignore */ }
+    }
+    if (!leftovers.some(item => item.label === label)) {
+      leftovers.push({ label, opId, uid, recordedAt: new Date().toISOString(), reason: lastError });
+      atomicJson(leftoversFile, leftovers);
+    }
+    return {
+      cleaned: false,
+      bootoutFailed: true,
+      attempts,
+      reason: lastError,
+      outcomeFile,
+      exitCode: 0,
+    };
+  }
+
+  return {
+    cleaned: true,
+    bootoutFailed: false,
+    attempts,
+    outcomeFile,
+    exitCode: 0,
+  };
+}
+
+// Clean any leftover agent registrations from prior failed bootout before next installer prep.
+export function cleanupLeftoverAgents(root, { uid = process.getuid?.() ?? 0, launchctl = defaultLaunchctl } = {}) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const leftoversFile = agentLeftoversPath(realRoot);
+  const raw = readRegularFile(leftoversFile);
+  if (raw === null) return { cleaned: [], remaining: [] };
+  let items;
+  try { items = JSON.parse(raw); } catch { return { cleaned: [], remaining: [] }; }
+  if (!Array.isArray(items) || items.length === 0) return { cleaned: [], remaining: [] };
+  const cleaned = [];
+  const remaining = [];
+  for (const item of items) {
+    const res = launchctl(['bootout', `gui/${item.uid ?? uid}/${item.label}`]);
+    const notFound = /Could not find service|No such process/i.test(`${res?.stdout ?? ''}\n${res?.stderr ?? ''}`);
+    if (res?.ok || notFound) cleaned.push(item.label);
+    else remaining.push(item);
+  }
+  if (remaining.length === 0) {
+    try { fs.unlinkSync(leftoversFile); syncDir(path.dirname(leftoversFile)); } catch { /* ignore */ }
+  } else {
+    atomicJson(leftoversFile, remaining);
+  }
+  return { cleaned, remaining };
+}
+
+// --- Core Agent Mode Dispatcher (`close`, `rollback`, `collect`; never accepts a new tag) ---
+
+export function selectAgentMode(op) {
+  if (!op) return { mode: 'noop', reason: 'операция отсутствует' };
+  if (op.open === false || op.collected === true) return { mode: 'cleanup', reason: 'операция закрыта или собрана' };
+  if (op.outcome === 'rollback-incomplete') return { mode: 'terminal', reason: op.reason ?? 'возврат не завершён' };
+  if (op.readyAt) return { mode: 'collect', submode: 'collect-adoptions' };
+  if (op.outcome === 'installed' || op.outcome === 'rolled-back') return { mode: 'collect', submode: 'finish-finalization' };
+  if (op.rollbackIntent || op.startedReplacement) return { mode: 'rollback' };
+  return { mode: 'close' };
+}
+
+// Execute one recovery step for the agent according to the T5 «Фазы» table.
+// Strictly uses only modes `close`, `rollback`, `collect`; never takes a new tag and never calls a model directly.
+export async function runAgentRecoveryStep({
+  root,
+  opId,
+  pubNumber,
+  opDir = agentOpDir(root, opId),
+  bundleSha256,
+  label = null,
+  uid = process.getuid?.() ?? 0,
+  productRoots = [],
+  readClock = null,
+  launchctl = defaultLaunchctl,
+  isLockTreeDead = lockTreeDead,
+  killGroupFn = killVerifiedProcessGroup,
+  spawnRollbackChild = null,
+  finishFinalizationFn = null,
+  verifyMismatchRestoreFn = null,
+  collectTickFn = null,
+  reclaimOptions = {},
+}) {
+  const realRoot = stat(root)?.isDirectory() ? fs.realpathSync(root) : path.resolve(root);
+  const logFile = agentLogPath(realRoot, opId);
+
+  // If persistent outcome already exists outside opDir, finish leftover cleanup only.
+  if (stat(agentOutcomePath(realRoot, opId))) {
+    const clean = cleanupAgent({ root: realRoot, opId, opDir, label, uid, launchctl });
+    return { mode: 'cleanup', ...clean, exitCode: 0 };
+  }
+
+  // Verify bundle SHA-256 on every start BEFORE touching anything.
+  const integrity = verifyAgentBundleIntegrity(opDir, bundleSha256);
+  if (!integrity.ok) {
+    appendAgentLog(logFile, `integrity mismatch: ${integrity.reason}`);
+    try {
+      const op = readOperation(realRoot);
+      if (op && op.id === opId && op.open) {
+        updateOperation(realRoot, opId, draft => {
+          draft.reason = integrity.reason;
+          draft.agentTerminal = true;
+          draft.agentExitReason = integrity.reason;
+        });
+      }
+    } catch { /* keep operation open */ }
+    return { mode: 'refused', reason: integrity.reason, exitCode: 0 };
+  }
+
+  const op = (() => { try { return readOperation(realRoot); } catch { return null; } })();
+  if (!op || op.id !== opId || op.root !== realRoot) {
+    appendAgentLog(logFile, `foreign or absent operation ${opId}; exiting without changes`);
+    return { mode: 'noop', reason: 'чужой корень или номер операции', exitCode: 0 };
+  }
+  if (Number.isInteger(pubNumber) && op.publicationNumber !== null &&
+      op.publicationNumber !== pubNumber && op.rollbackIntent?.publicationNumber !== pubNumber) {
+    appendAgentLog(logFile, `foreign publication ${pubNumber}; exiting without changes`);
+    return { mode: 'noop', reason: 'чужой номер публикации', exitCode: 0 };
+  }
+
+  const clock = readMonotonicClock({ readClock });
+  const bootUuid = clock.ok ? clock.reading.bootUuid : currentBootUuid();
+
+  // Check if installer is still alive and within recorded step deadline.
+  const installerDead = !op.installer ||
+    ['handedOver', 'stopped', 'waiting'].includes(op.exitKind) ||
+    isLockTreeDead(op.installer);
+
+  let stepTimedOut = false;
+  if (!installerDead && op.stepDeadline?.startedClock && clock.ok) {
+    const limitS = BigInt(op.stepDeadline.limitSeconds ?? Number(AGENT_COMMAND_TIMEOUT_S));
+    const ev = evaluateActiveWindow({
+      baseClock: op.stepDeadline.startedClock,
+      lastClock: op.stepDeadline.startedClock,
+      currentClock: clock.reading,
+      limitSeconds: limitS,
+    });
+    if (ev.status === 'ok' && ev.expired) stepTimedOut = true;
+  }
+
+  if (!installerDead && !stepTimedOut) {
+    return { mode: 'monitor', reason: 'установщик ещё работает', exitCode: 0 };
+  }
+
+  // Installer died or exceeded recorded command deadline -> kill verified installer process group first.
+  if (op.installer && (!installerDead || stepTimedOut)) {
+    killGroupFn({ ...op.installer, bootUuid: op.bootUuid }, bootUuid);
+  }
+
+  const chosen = selectAgentMode(op);
+  if (chosen.mode === 'cleanup') {
+    const expectedControl = op.previousControl?.[realRoot] ?? null;
+    const clean = cleanupAgent({ root: realRoot, opId, opDir, label: label ?? op.agent?.label, uid, expectedControl, launchctl });
+    return { mode: 'cleanup', ...clean, exitCode: 0 };
+  }
+  if (chosen.mode === 'terminal') {
+    return { mode: 'terminal', outcome: op.outcome, reason: chosen.reason, exitCode: 0 };
+  }
+
+  const runCounter = recordAgentRunStart(opDir, `${chosen.mode}:${op.phase}:${op.rollbackIntent?.attempt ?? 0}`);
+  if (runCounter.exhausted) {
+    updateOperation(realRoot, opId, draft => {
+      draft.outcome = 'rollback-incomplete';
+      draft.reason = 'возврат не завершён: превышен предел неудач агента (3)';
+      draft.failures = runCounter.state.failures;
+      draft.agentTerminal = true;
+      draft.agentExitReason = draft.reason;
+    });
+    return { mode: 'terminal', outcome: 'rollback-incomplete', reason: 'превышен предел неудач агента (3)', exitCode: 0 };
+  }
+
+  const installLock = path.join(realRoot, 'pack-install.lock');
+
+  // --- Mode 1: CLOSE (installer died before first replacement) ---
+  if (chosen.mode === 'close') {
+    const lockFiles = [...new Set([
+      installLock,
+      ...productRoots.flatMap(dir => [path.join(dir, 'dispatch.lock'), path.join(dir, 'launch.lock')]),
+      path.join(realRoot, 'dispatch.lock'),
+      path.join(realRoot, 'launch.lock'),
+    ])];
+    // Restore control.json ONLY for roots whose halt carries our operationId (preserving owner halt).
+    for (const [dir, prevControl] of Object.entries(op.previousControl ?? {})) {
+      const cf = path.join(dir, 'control.json');
+      if (!stat(cf)) continue;
+      try {
+        const cur = readJson(cf);
+        if (cur?.operationId === opId) {
+          atomicJson(cf, prevControl);
+        }
+      } catch { /* leave unreadable control untouched */ }
+    }
+    // Remove ONLY locks carrying our operationId via proven-death reclaimLock.
+    for (const lf of lockFiles) {
+      if (!stat(lf)) continue;
+      try {
+        const held = readJson(lf);
+        if (held?.operationId === opId) {
+          reclaimLock(lf, { ...reclaimOptions, callerOperationId: opId, operation: op, isLockTreeDead });
+        }
+      } catch { /* never remove foreign or live lock */ }
+    }
+    closeOperation(realRoot, opId, {
+      outcome: 'not-installed',
+      exitKind: 'stopped',
+      reason: stepTimedOut ? 'установщик завис до начала замен' : 'установщик погиб до начала замен',
+      removeActiveFile: true,
+    });
+    const expectedControl = op.previousControl?.[realRoot] ?? null;
+    const clean = cleanupAgent({
+      root: realRoot,
+      opId,
+      opDir,
+      label: label ?? op.agent?.label,
+      uid,
+      expectedControl,
+      launchctl,
+      outcomeSummary: { outcome: 'not-installed', collected: false },
+    });
+    return { mode: 'close', outcome: 'not-installed', ...clean, exitCode: 0 };
+  }
+
+  // --- Mode 2: ROLLBACK (after replacement started, no outcome recorded yet) ---
+  if (chosen.mode === 'rollback') {
+    const targetPubNum = op.rollbackIntent?.publicationNumber ?? ((op.publicationNumber ?? 0) + 1);
+    const currentOp = op.rollbackIntent
+      ? op
+      : recordRollbackIntent(realRoot, opId, {
+        reason: stepTimedOut ? 'просрочен шаг установщика' : 'гибель установщика во время замены',
+        publicationNumber: targetPubNum,
+        attempt: 1,
+      });
+
+    // Acquire pack-install.lock for agent atomically (reclaiming dead installer/child lock of this op).
+    let agentLockFd = null;
+    const acquireAgentLock = () => {
+      if (agentLockFd !== null) {
+        try { fs.closeSync(agentLockFd); } catch {}
+        agentLockFd = null;
+      }
+      if (stat(installLock)) {
+        reclaimLock(installLock, { ...reclaimOptions, callerOperationId: opId, operation: currentOp, isLockTreeDead });
+      }
+      const holder = {
+        pid: process.pid,
+        procStart: processStart(process.pid),
+        processGroup: processGroupOf(process.pid),
+        lockId: crypto.randomUUID(),
+        operationId: opId,
+        bootUuid,
+        createdAt: new Date().toISOString(),
+      };
+      const created = createLockFileAtomically(installLock, holder);
+      agentLockFd = created.fd;
+      return created.holder;
+    };
+
+    const defaultSpawnRollbackChild = async ({ op: targetOp, agentHolder: ah, returnLockId: retId, installerScript, env: childEnv, transferToChild }) => {
+      const childLockId = crypto.randomUUID();
+      const childArgs = [
+        installerScript,
+        '--root', realRoot,
+        '--operation-id', opId,
+        '--adopted-lock-id', childLockId,
+        '--agent-pid', String(ah.pid),
+        '--agent-start', String(ah.procStart ?? ''),
+        '--agent-group', String(ah.processGroup ?? ah.pid),
+        '--return-lock-id', retId,
+        '--mode', 'rollback',
+        ...(targetOp.tag ? ['--tag', targetOp.tag] : []),
+      ];
+      const child = spawn(process.execPath, childArgs, {
+        detached: true,
+        env: childEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout?.on('data', d => { stdout += d; });
+      child.stderr?.on('data', d => { stderr += d; });
+      const childHolder = {
+        pid: child.pid,
+        procStart: processStart(child.pid),
+        processGroup: child.pid,
+        lockId: childLockId,
+        operationId: opId,
+        bootUuid,
+      };
+      try {
+        updateOperation(realRoot, opId, draft => { draft.child = childHolder; });
+      } catch { /* ignore if op already updated */ }
+      transferToChild(childHolder);
+      return await new Promise(resolve => {
+        child.once('error', err => resolve({ outcome: 'stopped', reason: err.message, childHolder }));
+        child.once('close', code => {
+          try {
+            const parsed = JSON.parse(stdout.trim());
+            resolve({ ...parsed, exitCode: code, childHolder });
+          } catch {
+            resolve({ outcome: code === 0 ? 'rolled-back' : 'stopped', exitCode: code, reason: stderr.trim() || `child exit ${code}`, childHolder });
+          }
+        });
+      });
+    };
+
+    const agentHolder = acquireAgentLock();
+    const returnLockId = crypto.randomUUID();
+    let childRes;
+    try {
+      const runner = typeof spawnRollbackChild === 'function' ? spawnRollbackChild : defaultSpawnRollbackChild;
+      childRes = await runner({
+        op: currentOp,
+        installLock,
+        agentHolder,
+        returnLockId,
+        installerScript: path.join(opDir, 'bundle/scripts/pack-install.mjs'),
+        env: { ...buildAgentEnv(), MONO_PACK_INSTALL_PARENT: String(process.pid) },
+        transferToChild: childHolder => transferLock(installLock, { expectedLockId: agentHolder.lockId, targetHolder: childHolder }),
+      });
+    } catch (error) {
+      if (agentLockFd !== null) { try { fs.closeSync(agentLockFd); } catch {} agentLockFd = null; }
+      const fail = recordAgentFailure(opDir, { kind: 'rollback-error', reason: error.message, step: 'rollback' });
+      if (fail.exhausted) {
+        updateOperation(realRoot, opId, draft => {
+          draft.outcome = 'rollback-incomplete';
+          draft.reason = 'возврат не завершён: ' + error.message;
+          draft.failures = fail.state.failures;
+          draft.agentTerminal = true;
+          draft.agentExitReason = draft.reason;
+        });
+        return { mode: 'rollback', outcome: 'rollback-incomplete', reason: error.message, exitCode: 0 };
+      }
+      return { mode: 'rollback', outcome: 'retry', failures: fail.state.failures, reason: error.message, exitCode: 1 };
+    } finally {
+      if (agentLockFd !== null) { try { fs.closeSync(agentLockFd); } catch {} agentLockFd = null; }
+    }
+
+    // Active holder on rollback -> NOT a failure, agent does NOT wait: writes rollback-incomplete and exits 0.
+    if (childRes?.outcome === 'waiting' || childRes?.holderActive) {
+      const reason = childRes.reason ?? 'возврат не завершён: активный держатель';
+      updateOperation(realRoot, opId, draft => {
+        draft.outcome = 'rollback-incomplete';
+        draft.reason = reason;
+        draft.agentTerminal = true;
+        draft.agentExitReason = reason;
+      });
+      return { mode: 'rollback', outcome: 'rollback-incomplete', holderActive: true, reason, exitCode: 0 };
+    }
+
+    const reconciled = reconcileTransferredLockOnChildExit({
+      installLock,
+      opId,
+      agentHolder,
+      childHolder: childRes?.childHolder ?? { lockId: '__none__' },
+      returnLockId,
+      childOutcome: childRes?.outcome ?? null,
+      killChildGroup: () => childRes?.childHolder && killGroupFn({ ...childRes.childHolder, bootUuid }, bootUuid),
+      isLockTreeDead,
+      reacquireFn: acquireAgentLock,
+      reclaimOptions,
+    });
+
+    if (reconciled.countFailure) {
+      const fail = recordAgentFailure(opDir, { kind: reconciled.case, reason: childRes?.reason ?? reconciled.case, step: 'rollback' });
+      if (fail.exhausted) {
+        updateOperation(realRoot, opId, draft => {
+          draft.outcome = 'rollback-incomplete';
+          draft.reason = 'возврат не завершён: 3 неудачи подряд';
+          draft.failures = fail.state.failures;
+          draft.agentTerminal = true;
+          draft.agentExitReason = draft.reason;
+        });
+        return { mode: 'rollback', outcome: 'rollback-incomplete', failures: fail.state.failures, exitCode: 0 };
+      }
+      return { mode: 'rollback', outcome: 'retry', case: reconciled.case, failures: fail.state.failures, exitCode: 1 };
+    }
+
+    return { mode: 'rollback', outcome: childRes?.outcome ?? 'rolled-back', case: reconciled.case, exitCode: 0 };
+  }
+
+  // --- Mode 3: COLLECT (finish interrupted finalization after outcome, then collect adoptions) ---
+  if (chosen.mode === 'collect') {
+    if (chosen.submode === 'finish-finalization') {
+      if (typeof finishFinalizationFn === 'function') {
+        const fin = await finishFinalizationFn({ op, root: realRoot });
+        if (fin?.mismatch) {
+          // Restore any released bans first (T5 «Фазы» / «Готовность»).
+          if (typeof verifyMismatchRestoreFn === 'function') {
+            const restored = await verifyMismatchRestoreFn({ op, root: realRoot });
+            if (!restored?.ok) {
+              updateOperation(realRoot, opId, draft => {
+                draft.outcome = 'pause-restore-failed';
+                draft.reason = 'паузу вернуть не удалось: ' + (restored?.reason ?? '');
+                draft.agentTerminal = true;
+                draft.agentExitReason = draft.reason;
+              });
+              return { mode: 'collect', outcome: 'pause-restore-failed', exitCode: 0 };
+            }
+          }
+          if (op.outcome === 'installed') {
+            recordRollbackIntent(realRoot, opId, {
+              reason: 'не сошлось после записи исхода',
+              publicationNumber: (op.publicationNumber ?? 0) + 1,
+            });
+            return { mode: 'rollback', outcome: 'retry', reason: 'не сошлось после записи исхода', exitCode: 1 };
+          }
+          updateOperation(realRoot, opId, draft => {
+            draft.outcome = 'rollback-incomplete';
+            draft.reason = 'возврат не завершён: не сошлось после записи исхода';
+            draft.agentTerminal = true;
+            draft.agentExitReason = draft.reason;
+          });
+          return { mode: 'collect', outcome: 'rollback-incomplete', exitCode: 0 };
+        }
+      }
+    }
+    if (typeof collectTickFn === 'function') {
+      const tick = await collectTickFn({ op: readOperation(realRoot), root: realRoot });
+      if (tick?.collected) {
+        const latest = readOperation(realRoot);
+        const expectedControl = op.previousControl?.[realRoot] ?? null;
+        const clean = cleanupAgent({
+          root: realRoot,
+          opId,
+          opDir,
+          label: label ?? op.agent?.label,
+          uid,
+          expectedControl,
+          launchctl,
+          outcomeSummary: { outcome: latest?.outcome ?? op.outcome, collected: true },
+        });
+        return { mode: 'collect', collected: true, ...clean, exitCode: 0 };
+      }
+      return { mode: 'collect', collected: false, tick, exitCode: 0 };
+    }
+    const latest = readOperation(realRoot);
+    if (!latest || latest.open === false || latest.collected === true) {
+      const expectedControl = op.previousControl?.[realRoot] ?? null;
+      const clean = cleanupAgent({
+        root: realRoot,
+        opId,
+        opDir,
+        label: label ?? op.agent?.label,
+        uid,
+        expectedControl,
+        launchctl,
+        outcomeSummary: { outcome: latest?.outcome ?? op.outcome, collected: true },
+      });
+      return { mode: 'collect', collected: true, ...clean, exitCode: 0 };
+    }
+    return { mode: 'collect', collected: false, exitCode: 0 };
+  }
+
+  return { mode: 'noop', exitCode: 0 };
+}
+
+// Spawn pulse watchdog child inside same launchd job (not a separate service).
+export function spawnPulseWatchdogChild({ opDir, targetPid = process.pid, targetProcStart = processStart(process.pid), timeoutSeconds = Number(AGENT_PULSE_TIMEOUT_S) }) {
+  const child = spawn(process.execPath, [
+    new URL(import.meta.url).pathname,
+    '--watchdog',
+    '--op-dir', opDir,
+    '--target-pid', String(targetPid),
+    '--target-start', String(targetProcStart ?? ''),
+    '--timeout-s', String(timeoutSeconds),
+  ], {
+    stdio: 'ignore',
+    detached: false,
+  });
+  return child;
+}
+
+if (isMain(import.meta.url)) {
+  const { values } = parseArgs({
+    options: {
+      watchdog: { type: 'boolean', default: false },
+      root: { type: 'string' },
+      'op-id': { type: 'string' },
+      pub: { type: 'string' },
+      'op-dir': { type: 'string' },
+      manifest: { type: 'string' },
+      'target-pid': { type: 'string' },
+      'target-start': { type: 'string' },
+      'timeout-s': { type: 'string' },
+    },
+  });
+
+  if (values.watchdog) {
+    const targetPid = Number(values['target-pid']);
+    const targetProcStart = values['target-start'] || null;
+    const timeoutSeconds = BigInt(Number(values['timeout-s'] || Number(AGENT_PULSE_TIMEOUT_S)));
+    let lastClock = null;
+    const loop = setInterval(() => {
+      const res = evaluatePulseWatchdog({
+        opDir: values['op-dir'],
+        targetPid,
+        targetProcStart,
+        lastClock,
+        timeoutSeconds,
+      });
+      if (res.clock) lastClock = res.clock;
+      if (res.action === 'exit') {
+        clearInterval(loop);
+        process.exit(0);
+      }
+      if (res.action === 'kill') {
+        clearInterval(loop);
+        try {
+          if (!targetProcStart || processStart(targetPid) === targetProcStart) {
+            process.kill(targetPid, 'SIGKILL');
+          }
+        } catch { /* target already gone */ }
+        process.exit(0);
+      }
+    }, 1000);
+    loop.unref();
+  } else {
+    // Normal launchd agent entry point.
+    (async () => {
+      const root = values.root;
+      const opId = values['op-id'];
+      const pubNumber = Number(values.pub ?? 0);
+      const opDir = values['op-dir'];
+      const manifestRaw = values.manifest ? readRegularFile(values.manifest) : null;
+      const bundleSha256 = manifestRaw ? JSON.parse(manifestRaw).bundleSha256 : null;
+      if (!root || !opId || !opDir || !bundleSha256) process.exit(0);
+      if (stat(agentOutcomePath(root, opId))) {
+        cleanupAgent({ root, opId, opDir, label: agentLabelFor(root, pubNumber, opId) });
+        process.exit(0);
+      }
+      if (!stat(path.join(opDir, 'ready-mark.json'))) {
+        const ready = await runAgentReadinessChecks({ root, opId, pubNumber, opDir, bundleSha256 });
+        if (!ready.ok) process.exit(0);
+      }
+      writeAgentPulse(opDir);
+      let watchdog = spawnPulseWatchdogChild({ opDir });
+      const ensureWatchdog = () => {
+        if (!watchdog || watchdog.exitCode !== null || watchdog.signalCode !== null) {
+          watchdog = spawnPulseWatchdogChild({ opDir });
+        }
+      };
+      for (;;) {
+        writeAgentPulse(opDir);
+        ensureWatchdog();
+        const step = await runAgentRecoveryStep({ root, opId, pubNumber, opDir, bundleSha256, label: agentLabelFor(root, pubNumber, opId) });
+        if (step.mode === 'monitor' || (step.mode === 'collect' && !step.collected && step.outcome !== 'rollback-incomplete' && step.outcome !== 'pause-restore-failed')) {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          continue;
+        }
+        try { watchdog?.kill('SIGTERM'); } catch { /* ignore */ }
+        process.exit(step.exitCode ?? 0);
+      }
+    })().catch(() => process.exit(1));
+  }
+}

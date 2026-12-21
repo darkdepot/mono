@@ -486,37 +486,384 @@ export function readProcessTempRootMarker(row, references) {
     return ["matched", "absent", "unavailable"].includes(verdict) && sameStart() ? verdict : "unavailable";
   } catch { return "unavailable"; }
 }
-export function lockTreeDead(holder) {
-  const processes = processTable({ commands: false, epochs: false }).filter(row => !row.state.startsWith("Z"));
+const BOOT_UUID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
+const RECLAIM_CREATOR_RE = /(?:^|[\s/])(?:pack-install|task-change|retire)(?:\.mjs)?(?:\s|$)/u;
+
+export function currentBootUuid() {
+  try {
+    if (process.platform === "darwin") {
+      const out = execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], {
+        encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+      return BOOT_UUID_RE.test(out) ? out : null;
+    }
+    if (process.platform === "linux") {
+      const out = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      return BOOT_UUID_RE.test(out) ? out : null;
+    }
+  } catch {}
+  return null;
+}
+
+export function currentBootEpochMs() {
+  try {
+    if (process.platform === "darwin") {
+      const out = execFileSync("/usr/sbin/sysctl", ["-n", "kern.boottime"], {
+        encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "pipe"],
+      });
+      const m = /sec\s*=\s*(\d+)/u.exec(out);
+      if (m) return Number(m[1]) * 1000;
+    }
+    if (process.platform === "linux") {
+      const stat = fs.readFileSync("/proc/stat", "utf8");
+      const m = /^btime\s+(\d+)/m.exec(stat);
+      if (m) return Number(m[1]) * 1000;
+    }
+  } catch {}
+  return null;
+}
+
+// Positive-control lsof probe: opens its own read descriptor on `file` and requires lsof
+// to report that exact (pid, fd). Any error or missing self-control returns { ok: false }
+// so callers fail closed ("lsof error means unproven").
+export function hasOpenDescriptors(file, { lsofBin = process.platform === "darwin" ? "/usr/sbin/lsof" : "lsof", timeoutMs = 15000 } = {}) {
+  let fd;
+  try { fd = fs.openSync(file, "r"); }
+  catch (error) {
+    if (error.code === "ENOENT") return { ok: true, open: false, missing: true, pids: [] };
+    return { ok: false, open: true, error: error.message, pids: [] };
+  }
+  try {
+    const scan = spawnSync(lsofBin, ["-nP", "-Fpf", "--", file], {
+      encoding: "utf8", timeout: timeoutMs, stdio: ["ignore", "pipe", "pipe"],
+    });
+    const descriptors = [];
+    let curPid = null;
+    for (const line of (scan.stdout ?? "").split("\n")) {
+      if (line.startsWith("p")) curPid = Number(line.slice(1));
+      else if (line.startsWith("f") && curPid !== null) descriptors.push({ pid: curPid, fd: line.slice(1) });
+    }
+    const sawSelf = descriptors.some(d => d.pid === process.pid && d.fd === String(fd));
+    if (scan.error || scan.status !== 0 || !sawSelf) {
+      return {
+        ok: false,
+        open: true,
+        error: scan.error?.message || scan.stderr?.trim() || "lsof did not confirm own read descriptor",
+        pids: [],
+      };
+    }
+    const others = descriptors.filter(d => !(d.pid === process.pid && d.fd === String(fd)));
+    return { ok: true, open: others.length > 0, pids: [...new Set(others.map(d => d.pid))] };
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
+}
+
+// Atomic lock creation with zero empty-file window AND continuous open descriptor:
+// writes full JSON into a unique temp file, fsyncs, hard-links to `file`, and unlinks temp
+// while keeping `fd` open on the linked inode until the caller closes it.
+export function createLockFileAtomically(file, payload) {
+  durableDirectory(path.dirname(file));
+  const temp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  const fd = fs.openSync(temp, "wx+", 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(payload));
+    fs.fsyncSync(fd);
+    fs.linkSync(temp, file);
+    fs.unlinkSync(temp);
+    syncDir(path.dirname(file));
+    return { fd, holder: payload };
+  } catch (error) {
+    try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(temp); } catch {}
+    throw error;
+  }
+}
+
+export function lockTreeDead(holder, { processes = null } = {}) {
+  const rows = (processes ?? processTable({ commands: false, epochs: false })).filter(row => !row.state.startsWith("Z"));
   const dead = record => Number.isInteger(record?.pid) && record.pid > 0 && record.procStart &&
     Number.isInteger(record.processGroup) && record.processGroup > 0 &&
-    !processes.some(row => (row.pid === record.pid && row.procStart === record.procStart) ||
+    !rows.some(row => (row.pid === record.pid && row.procStart === record.procStart) ||
       (row.group === record.processGroup && row.pid !== record.pid)) &&
     (!record.gate || dead(record.gate));
   return Boolean(dead(holder));
 }
-export function reclaimLock(file) {
+
+function holderCreatedBeforeCurrentBoot(holder, { bootUuid = null, bootEpochMs = null } = {}) {
+  if (!holder || typeof holder !== "object") return false;
+  if (typeof holder.bootUuid === "string" && BOOT_UUID_RE.test(holder.bootUuid) && bootUuid && BOOT_UUID_RE.test(bootUuid)) {
+    return holder.bootUuid !== bootUuid;
+  }
+  if (typeof holder.createdAt === "string" && Number.isFinite(bootEpochMs)) {
+    const createdMs = Date.parse(holder.createdAt);
+    if (Number.isFinite(createdMs) && createdMs < bootEpochMs) return true;
+  }
+  return false;
+}
+
+function enrichHolderFromOperation(holder, operation) {
+  if (!holder || !operation || typeof operation !== "object") return null;
+  const candidates = [operation.installer, operation.agent, operation.child].filter(Boolean);
+  for (const cand of candidates) {
+    if (cand.pid !== holder.pid) continue;
+    if (holder.procStart && cand.procStart && cand.procStart !== holder.procStart) continue;
+    if (!Number.isInteger(cand.processGroup) || cand.processGroup <= 0 || !cand.procStart) continue;
+    return { ...holder, procStart: holder.procStart ?? cand.procStart, processGroup: cand.processGroup };
+  }
+  return null;
+}
+
+function recoverStaleReclaimMarker(marker, options = {}) {
+  const st1 = fs.lstatSync(marker, { throwIfNoEntry: false });
+  if (!st1) return true;
+  if (!st1.isFile() || st1.isSymbolicLink()) return false;
+  let raw1;
+  try { raw1 = fs.readFileSync(marker, "utf8"); } catch { return false; }
+
+  const getProcesses = () => options.processes ? options.processes() : processTable({ commands: true, epochs: false });
+  const checkOpen = options.hasOpenDescriptors ?? (f => hasOpenDescriptors(f));
+
+  if (raw1.trim() === "") {
+    // Empty .reclaim marker: reclaim ONLY when nobody holds it open AND no live
+    // process capable of creating .reclaim (pack-install, task-change, retire) is running.
+    const openCheck = checkOpen(marker);
+    if (!openCheck.ok || openCheck.open) return false;
+    let procs;
+    try { procs = getProcesses(); } catch { return false; }
+    const liveCreator = procs.some(row =>
+      !row.state?.startsWith("Z") && row.pid !== process.pid && RECLAIM_CREATOR_RE.test(row.command ?? ""));
+    if (liveCreator) return false;
+    const st2 = fs.lstatSync(marker, { throwIfNoEntry: false });
+    if (!st2 || st2.dev !== st1.dev || st2.ino !== st1.ino) return false;
+    let raw2;
+    try { raw2 = fs.readFileSync(marker, "utf8"); } catch { return false; }
+    if (raw2 !== raw1) return false;
+    fs.unlinkSync(marker);
+    syncDir(path.dirname(marker));
+    return true;
+  }
+
+  let rec;
+  try { rec = JSON.parse(raw1); } catch { return false; }
+  if (!Number.isInteger(rec?.pid) || rec.pid <= 0 || typeof rec.procStart !== "string" || !rec.procStart.trim()) {
+    return false;
+  }
+  let procs;
+  try { procs = options.processes ? options.processes() : processTable({ commands: false, epochs: false }); }
+  catch { return false; }
+  const alive = procs.some(row => !row.state?.startsWith("Z") && row.pid === rec.pid && row.procStart === rec.procStart);
+  if (alive) return false;
+  const st2 = fs.lstatSync(marker, { throwIfNoEntry: false });
+  if (!st2 || st2.dev !== st1.dev || st2.ino !== st1.ino) return false;
+  let raw2;
+  try { raw2 = fs.readFileSync(marker, "utf8"); } catch { return false; }
+  if (raw2 !== raw1) return false;
+  fs.unlinkSync(marker);
+  syncDir(path.dirname(marker));
+  return true;
+}
+
+export function reclaimLock(file, options = {}) {
   const marker = file + ".reclaim";
   durableDirectory(path.dirname(file));
-  let fd;
-  try { fd = fs.openSync(marker, "wx", 0o600); }
-  catch (error) { if (error.code !== "EEXIST") throw error; throw new Error(`operation locked: ${marker}`); }
+  const bootUuid = options.currentBootUuid !== undefined ? options.currentBootUuid : currentBootUuid();
+  const bootEpochMs = options.currentBootEpochMs !== undefined ? options.currentBootEpochMs : currentBootEpochMs();
+  const markerPayload = {
+    pid: process.pid,
+    procStart: processStart(process.pid),
+    processGroup: processGroupOf(process.pid),
+    bootUuid,
+    createdAt: new Date().toISOString(),
+  };
+
+  let markerFd;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      ({ fd: markerFd } = createLockFileAtomically(marker, markerPayload));
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      if (attempt === 0 && recoverStaleReclaimMarker(marker, options)) continue;
+      throw new Error(`operation locked: ${marker}`);
+    }
+  }
   try {
-    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, procStart: processStart(process.pid) })); fs.fsyncSync(fd); syncDir(path.dirname(file));
-    if (!fs.existsSync(file)) return;
-    const holder = readJson(file), hash = digest(holder);
-    if (!lockTreeDead(holder) || digest(readJson(file)) !== hash) throw new Error(`operation locked: ${file}; holder or descendants live/unverified`);
-    fs.unlinkSync(file); syncDir(path.dirname(file));
-  } finally { fs.closeSync(fd); fs.unlinkSync(marker); syncDir(path.dirname(file)); }
+    const st1 = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!st1) return { reclaimed: false, missing: true };
+    if (!st1.isFile() || st1.isSymbolicLink()) {
+      throw new Error(`operation locked: ${file}; lock path is not a regular file`);
+    }
+    const raw1 = fs.readFileSync(file, "utf8");
+    const checkOpen = options.hasOpenDescriptors ?? (f => hasOpenDescriptors(f));
+    const checkTreeDead = holder => options.isLockTreeDead
+      ? Boolean(options.isLockTreeDead(holder))
+      : lockTreeDead(holder, options.processes ? { processes: options.processes() } : undefined);
+    const verifyUnchangedAndUnlink = () => {
+      const st2 = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!st2 || st2.dev !== st1.dev || st2.ino !== st1.ino) {
+        throw new Error(`operation locked: ${file}; lock inode changed during reclaim`);
+      }
+      const raw2 = fs.readFileSync(file, "utf8");
+      if (raw2 !== raw1) {
+        throw new Error(`operation locked: ${file}; lock content changed during reclaim`);
+      }
+      fs.unlinkSync(file);
+      syncDir(path.dirname(file));
+    };
+
+    // Row 2: Empty lock file (including from crashed withLock / withLockSync / launch.lock / settings lock).
+    if (raw1.trim() === "") {
+      const openRes = checkOpen(file);
+      if (!openRes.ok || openRes.open) {
+        throw new Error(`operation locked: ${file}; empty lock file still open or descriptor check unproven`);
+      }
+      verifyUnchangedAndUnlink();
+      return { reclaimed: true, reason: "empty-no-descriptors" };
+    }
+
+    let holder;
+    try { holder = JSON.parse(raw1); }
+    catch { throw new Error(`operation locked: ${file}; corrupt lock record`); }
+    if (!holder || typeof holder !== "object" || Array.isArray(holder)) {
+      throw new Error(`operation locked: ${file}; invalid lock record`);
+    }
+
+    // Operation-tagged lock protection: foreign callers cannot reclaim unless proven-dead
+    // operation recovery explicitly authorizes it (Возврат процесса item 4).
+    const callerOpId = options.callerOperationId ?? null;
+    if (holder.operationId && callerOpId !== holder.operationId && !options.allowDeadOperationReclaim) {
+      throw new Error(`operation locked: ${file}; belongs to operation ${holder.operationId}`);
+    }
+
+    const isSettingsLock = Boolean(options.settingsLock);
+    const isLaunchLock = options.isLaunchLock !== undefined
+      ? Boolean(options.isLaunchLock)
+      : path.basename(file) === "launch.lock";
+    const hasFullIdentity = Number.isInteger(holder.pid) && holder.pid > 0 &&
+      typeof holder.procStart === "string" && holder.procStart.trim().length > 0 &&
+      Number.isInteger(holder.processGroup) && holder.processGroup > 0;
+
+    // Row 7: Settings lock with packInstall: true -> lockTreeDead (atomicJson replaces inode, so lsof does not apply).
+    if (isSettingsLock && holder.packInstall === true) {
+      if (!hasFullIdentity || !checkTreeDead(holder)) {
+        throw new Error(`operation locked: ${file}; holder or descendants live/unverified`);
+      }
+      verifyUnchangedAndUnlink();
+      return { reclaimed: true, reason: "settings-pack-install-dead" };
+    }
+
+    // Row 8: Settings lock WITHOUT packInstall (crash between withLockSync and atomicJson, or regular settings writer).
+    if (isSettingsLock && holder.packInstall !== true) {
+      const openRes = checkOpen(file);
+      if (!openRes.ok || openRes.open) {
+        throw new Error(`operation locked: ${file}; settings lock still held open or unproven`);
+      }
+      verifyUnchangedAndUnlink();
+      return { reclaimed: true, reason: "settings-no-descriptors" };
+    }
+
+    // Row 1: Full holder record (pid, procStart, processGroup) -> lockTreeDead.
+    if (hasFullIdentity) {
+      if (!checkTreeDead(holder)) {
+        throw new Error(`operation locked: ${file}; holder or descendants live/unverified`);
+      }
+      verifyUnchangedAndUnlink();
+      return { reclaimed: true, reason: "lock-tree-dead" };
+    }
+
+    // Row 9: launch.lock without procStart/processGroup (e.g. legacy 0.75.1 deploy.mjs:460):
+    // child `gh` may outlive holder -> reclaim ONLY if created before current Mac boot.
+    if (isLaunchLock) {
+      if (!holderCreatedBeforeCurrentBoot(holder, { bootUuid, bootEpochMs })) {
+        throw new Error(`operation locked: ${file}; launch.lock lacks start/group and is not from a prior boot`);
+      }
+      verifyUnchangedAndUnlink();
+      return { reclaimed: true, reason: "launch-lock-prior-boot" };
+    }
+
+    // Rows 5 & 6: Holder without processGroup (including withLockSync { pid, lockId } without start/group):
+    // reclaim ONLY if operation supplies matching group (+ start) and lockTreeDead is true,
+    // OR lock was created before current Mac boot.
+    const enriched = enrichHolderFromOperation(holder, options.operation ?? null);
+    if (enriched && checkTreeDead(enriched)) {
+      verifyUnchangedAndUnlink();
+      return { reclaimed: true, reason: "operation-group-dead" };
+    }
+    if (holderCreatedBeforeCurrentBoot(holder, { bootUuid, bootEpochMs })) {
+      verifyUnchangedAndUnlink();
+      return { reclaimed: true, reason: "prior-boot" };
+    }
+    throw new Error(`operation locked: ${file}; holder lacks processGroup and is not proven dead`);
+  } finally {
+    try { fs.closeSync(markerFd); } catch {}
+    try { fs.unlinkSync(marker); syncDir(path.dirname(file)); } catch {}
+  }
 }
+
+// Gapless atomic lock transfer (T5 «Передача замка»): verifies expectedLockId on disk
+// and atomically replaces the lock record via temp + rename with zero lockless gap.
+export function transferLock(file, { expectedLockId, targetHolder } = {}) {
+  if (!expectedLockId || !targetHolder || !Number.isInteger(targetHolder.pid) || targetHolder.pid <= 0) {
+    throw new Error("transferLock requires expectedLockId and valid targetHolder");
+  }
+  const current = readJson(file);
+  if (current?.lockId !== expectedLockId) {
+    throw new Error(`lock transfer refused for ${file}: lockId mismatch`);
+  }
+  const nextHolder = {
+    pid: targetHolder.pid,
+    procStart: targetHolder.procStart ?? processStart(targetHolder.pid),
+    procStartEpoch: targetHolder.procStartEpoch ?? processStartEpoch(targetHolder.pid),
+    processGroup: targetHolder.processGroup ?? processGroupOf(targetHolder.pid),
+    lockId: targetHolder.lockId ?? crypto.randomUUID(),
+    operationId: targetHolder.operationId ?? current.operationId ?? null,
+    bootUuid: targetHolder.bootUuid ?? current.bootUuid ?? currentBootUuid(),
+    transferredFrom: expectedLockId,
+    createdAt: new Date().toISOString(),
+  };
+  const temp = `${file}.xfer.${process.pid}.${crypto.randomUUID()}.tmp`;
+  const fd = fs.openSync(temp, "wx", 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(nextHolder));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(temp, file);
+  syncDir(path.dirname(file));
+  const readBack = readJson(file);
+  if (readBack?.lockId !== nextHolder.lockId || readBack?.pid !== nextHolder.pid) {
+    throw new Error(`lock transfer read-back mismatch for ${file}`);
+  }
+  return readBack;
+}
+
+export function verifyOwnedLock(file, { expectedLockId, operationId = null, pid = process.pid } = {}) {
+  const current = readJson(file);
+  if (!current || current.lockId !== expectedLockId) return { ok: false, holder: current, reason: "lockId mismatch" };
+  if (pid !== null && current.pid !== pid) return { ok: false, holder: current, reason: "pid mismatch" };
+  if (operationId !== null && current.operationId !== operationId) return { ok: false, holder: current, reason: "operationId mismatch" };
+  return { ok: true, holder: current };
+}
+
 // A short synchronous critical section on a lock file of the same shape as withLock, retried with a bounded backoff
 // while another holder has it (MONO-483: every read-modify-write of review-retries.json). Throws ELOCKED after the bound.
-export function withLockSync(file, action, { tries = 50, delayMs = 100 } = {}) {
+export function withLockSync(file, action, { tries = 50, delayMs = 100, operationId = null, bootUuid = undefined } = {}) {
   durableDirectory(path.dirname(file));
-  const holder = { pid: process.pid, lockId: crypto.randomUUID(), createdAt: new Date().toISOString() };
+  const holder = {
+    pid: process.pid,
+    procStart: processStart(process.pid),
+    procStartEpoch: processStartEpoch(process.pid),
+    processGroup: processGroupOf(process.pid),
+    lockId: crypto.randomUUID(),
+    bootUuid: bootUuid !== undefined ? bootUuid : currentBootUuid(),
+    ...(operationId ? { operationId } : {}),
+    createdAt: new Date().toISOString(),
+  };
   let fd;
   for (let attempt = 1; ; attempt++) {
-    try { fd = fs.openSync(file, "wx", 0o600); break; }
+    try { ({ fd } = createLockFileAtomically(file, holder)); break; }
     catch (error) {
       if (error.code !== "EEXIST") throw error;
       if (attempt >= tries) { const locked = new Error(`operation locked: ${file}; retry after the holder completes`); locked.code = "ELOCKED"; throw locked; }
@@ -524,11 +871,10 @@ export function withLockSync(file, action, { tries = 50, delayMs = 100 } = {}) {
     }
   }
   try {
-    fs.writeFileSync(fd, JSON.stringify(holder)); fs.fsyncSync(fd);
-    return action();
+    return action(holder);
   } finally {
-    fs.closeSync(fd);
-    try { if (readJson(file).lockId === holder.lockId) fs.unlinkSync(file); } catch {}
+    try { fs.closeSync(fd); } catch {}
+    try { if (readJson(file).lockId === holder.lockId) { fs.unlinkSync(file); syncDir(path.dirname(file)); } } catch {}
   }
 }
 
@@ -553,14 +899,67 @@ export function tryDescriptorLock(fd, { exclusive = false, label = "file lock" }
   return true;
 }
 
-export async function withLock(file, action, { reclaim = false } = {}) {
+export async function withLock(file, action, { reclaim = false, reclaimOptions = null, operationId = null, bootUuid = undefined, adoptedLock = null } = {}) {
   durableDirectory(path.dirname(file));
-  if (reclaim && fs.existsSync(file)) reclaimLock(file);
-  if (fs.existsSync(file + ".reclaim")) throw new Error(`operation locked: ${file}.reclaim`);
+  // Gapless adopted lock path (T5 «Передача замка»): child installer verifies transfer
+  // instead of creating a new lock, and atomically returns it to live agent on exit.
+  if (adoptedLock) {
+    const check = verifyOwnedLock(file, {
+      expectedLockId: adoptedLock.lockId,
+      operationId: adoptedLock.operationId ?? operationId ?? null,
+      pid: process.pid,
+    });
+    if (!check.ok) {
+      const err = new Error(`operation locked: ${file}; adopted lock verification failed (${check.reason})`);
+      err.code = "ELOCKED";
+      throw err;
+    }
+    try {
+      return await action(check.holder);
+    } finally {
+      let cur = null;
+      try { cur = readJson(file); } catch {}
+      if (cur?.lockId === adoptedLock.lockId) {
+        const ret = adoptedLock.returnTo ?? null;
+        let retAlive = false;
+        if (ret && Number.isInteger(ret.pid) && ret.pid > 0 && ret.procStart) {
+          retAlive = typeof adoptedLock.isTargetAlive === "function"
+            ? Boolean(adoptedLock.isTargetAlive(ret))
+            : processStart(ret.pid) === ret.procStart;
+        }
+        if (retAlive) {
+          try {
+            transferLock(file, { expectedLockId: adoptedLock.lockId, targetHolder: ret });
+          } catch {
+            // Re-check ownership before any fallback removal; never delete a foreign lock.
+            try { if (readJson(file)?.lockId === adoptedLock.lockId) { fs.unlinkSync(file); syncDir(path.dirname(file)); } } catch {}
+          }
+        } else {
+          try { fs.unlinkSync(file); syncDir(path.dirname(file)); } catch {}
+        }
+      }
+    }
+  }
+
+  if (reclaim && fs.existsSync(file)) reclaimLock(file, reclaimOptions ?? (operationId ? { callerOperationId: operationId } : {}));
+  if (fs.existsSync(file + ".reclaim")) {
+    if (!(reclaim && recoverStaleReclaimMarker(file + ".reclaim", reclaimOptions ?? {}))) {
+      throw new Error(`operation locked: ${file}.reclaim`);
+    }
+  }
   const processGroup = processGroupOf(process.pid);
-  const holder = { pid: process.pid, procStart: processStart(process.pid), procStartEpoch: processStartEpoch(process.pid), processGroup, lockId: crypto.randomUUID(), createdAt: new Date().toISOString() };
+  const holder = {
+    pid: process.pid,
+    procStart: processStart(process.pid),
+    procStartEpoch: processStartEpoch(process.pid),
+    processGroup,
+    lockId: crypto.randomUUID(),
+    bootUuid: bootUuid !== undefined ? bootUuid : currentBootUuid(),
+    ...(operationId ? { operationId } : {}),
+    createdAt: new Date().toISOString(),
+  };
   let fd;
-  try { fd = fs.openSync(file, "wx", 0o600); }
+  try { ({ fd } = createLockFileAtomically(file, holder)); }
   catch (error) {
     if (error.code !== "EEXIST") throw error;
     let heldPid, live = false;
@@ -573,13 +972,12 @@ export async function withLock(file, action, { reclaim = false } = {}) {
     const locked = new Error(`operation locked: ${file}; ${live ? `live holder ${heldPid}, retry after completion; do not remove its lock` : "holder not confirmed live; establish process state and reconcile before any lock removal"}`);
     locked.code = "ELOCKED"; throw locked;
   }
-  fs.writeFileSync(fd, JSON.stringify(holder)); fs.fsyncSync(fd); syncDir(path.dirname(file));
   try {
     if (fs.existsSync(file + ".reclaim")) throw new Error(`operation locked: ${file}.reclaim`);
-    return await action();
+    return await action(holder);
   } finally {
-    fs.closeSync(fd);
-    if (fs.existsSync(file) && readJson(file).lockId === holder.lockId) { fs.unlinkSync(file); syncDir(path.dirname(file)); }
+    try { fs.closeSync(fd); } catch {}
+    try { if (fs.existsSync(file) && readJson(file).lockId === holder.lockId) { fs.unlinkSync(file); syncDir(path.dirname(file)); } } catch {}
   }
 }
 export function flags(args) {

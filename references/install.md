@@ -376,7 +376,20 @@ via `linkSync`), wait for the U5 operation boundary (finished turn, no pending t
 helper calls, quiet subagent journals; dead sessions do not hold; 30-minute active-time
 holder report without force-killing) before taking locks or pause, and enforce U3 hold
 and U11 pre/post-switch selection while switching. Run `pack-install.mjs --detach` to
-start the isolated installer process and return the operation ID immediately, then read
+start the isolated installer process and return the operation ID immediately.
+A temporary user-domain `launchd` agent (`scripts/workbench-agent.mjs`, `gui/<uid>`,
+plist in the operation folder with mode `0600`, never in `~/Library/LaunchAgents`, no
+sudo or login autostart) registers after U5 turn-boundary waiting and before the first
+lock, verifies U2 clock, stale locks, repo/config access and read-only CLI logins, and
+finishes close/rollback/collection if the installer dies or hangs. Locks are created
+atomically via `linkSync` with continuous open descriptors, reclaimed only on proven
+death (full `lockTreeDead`, positive-control `lsof` for empty locks/markers, prior boot
+for group-less legacy `launch.lock`), and handed off gaplessly between agent and child
+installer (`transferLock`). After reboot, logout or agent exit without `readyAt`,
+returning processes decide read-only by SHA-256 against the active publication
+(bypassing installer-tagged `halt` while preserving owner `halt`); after `readyAt`,
+the releasing Mono orchestrator may invoke only the verified ready pack's
+`pack-install.mjs` or `deploy.mjs` to finish collection. Check
 outcome after adoption with `--operation-status <id>`.
 
 From each new Workbench chat run the [session checks](workbench.md) with the

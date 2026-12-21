@@ -27,6 +27,8 @@ import {
 } from './workbench-publication.mjs';
 import {
   evaluateAdapterRecovery,
+  evaluateProcessReturn,
+  isReleasingMonoRecoveryCall,
   readMonotonicClock,
 } from './workbench-operation.mjs';
 
@@ -39,19 +41,26 @@ function deny(reason, listFile = null) {
   process.exit(2);
 }
 
-function readActiveOperationHold(root) {
+function readActiveOperationHold(root, processReturnOptions = {}) {
   const file = operationPath(root);
   let raw;
   try { raw = readRegularFile(file); }
-  catch { return { held: true, reason: 'не читается запись операции', operation: null }; }
-  if (raw === null) return { held: false, reason: null, operation: null };
+  catch { return { held: true, reason: 'не читается запись операции', operation: null, processReturn: null }; }
+  if (raw === null) return { held: false, reason: null, operation: null, processReturn: null };
   let op;
   try { op = JSON.parse(raw); }
-  catch { return { held: true, reason: 'повреждена запись операции', operation: null }; }
-  if (op?.holdU3 === true && !op.deadWithoutReadyAt) {
-    return { held: true, reason: 'идёт переключение публикации', operation: op };
+  catch { return { held: true, reason: 'повреждена запись операции', operation: null, processReturn: null }; }
+  const pr = evaluateProcessReturn(root, processReturnOptions);
+  if (op?.holdU3 === true) {
+    if (pr.applies && pr.dead && !pr.hasReadyAt) {
+      if (pr.bypassHoldU3 && pr.allowAction) {
+        return { held: false, reason: null, operation: op, processReturn: pr };
+      }
+      return { held: true, reason: pr.reason ?? 'место не сверено, нужен Deploy', operation: op, processReturn: pr };
+    }
+    return { held: true, reason: 'идёт переключение публикации', operation: op, processReturn: pr };
   }
-  return { held: false, reason: null, operation: op };
+  return { held: false, reason: null, operation: op, processReturn: pr };
 }
 
 function parseProcStart(stamp) {
@@ -170,8 +179,19 @@ export function evaluateBoundary(args, rawInput) {
   }
 
   const { root: targetRoot, publication } = resolved;
-  const opHold = readActiveOperationHold(targetRoot);
+  const prOptions = {
+    home,
+    places: args.places ?? (configDir ? [configDir] : null),
+    currentBootUuid: args.currentBootUuid,
+    readClock: args.readClock,
+    isLockTreeDead: args.isLockTreeDead,
+    checkLaunchdJob: args.checkLaunchdJob,
+    processes: args.processes,
+    verifyPlace: args.verifyPlace,
+  };
+  const opHold = readActiveOperationHold(targetRoot, prOptions);
   const activeOp = opHold.operation;
+  const processReturn = opHold.processReturn;
 
   // U6 adapter recovery check helper (used on incomplete rollback, rollback >60s timeout,
   // older-than-previous chat, or returned-from-unload chat; verifies adapter sha256 first).
@@ -248,12 +268,28 @@ export function evaluateBoundary(args, rawInput) {
     return { allow: true, adopted: true };
   }
 
-  // Not yet adopted: allow ONLY the exact next read-only U4 Read call, OR verified U6 adapter recovery.
+  // Not yet adopted: allow ONLY the exact next read-only U4 Read call,
+  // narrow U6 releasing Mono orchestrator recovery when operation died WITH readyAt,
+  // or verified U6 adapter recovery.
   let u4 = null;
   try { u4 = readU4Bundle(targetRoot, publication.number, profile, sid); }
   catch (error) { return { allow: false, reason: error.message }; }
   if (u4 && journalFile && isNextAllowedU4Call(u4, journalFile, sid, input)) {
     return { allow: true, u4Read: true };
+  }
+  if (processReturn?.applies && processReturn.dead && processReturn.hasReadyAt && !activeOp?.collected) {
+    const recovery = isReleasingMonoRecoveryCall({
+      mode,
+      cls,
+      cwd: input.cwd ?? proc.record?.cwd ?? null,
+      monoRoot,
+      publication,
+      profile,
+      input,
+    });
+    if (recovery.allow) {
+      return { allow: true, deadReadyAtRecovery: true, script: recovery.script };
+    }
   }
   const adapter = tryAdapter();
   if (adapter.eligible && adapter.allow) {
