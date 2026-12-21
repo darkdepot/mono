@@ -554,7 +554,9 @@ async function main(argv) {
     if (decision) {
       requireThat(policy.shipBotMode === 'on-demand', 'decide requires Greptile on-demand');
       requireThat(args.head === snapshot.head, 'decision must name the current PR head');
-      return console.log(JSON.stringify(await publishGreptileDecision({ ...decision, repo, number, head: args.head }, { beforeWrite })));
+      return console.log(JSON.stringify(await publishGreptileDecision({ ...decision, repo, number, head: args.head,
+        ...(request?.evidenceRoot ? { evidenceRoot: request.evidenceRoot, root: request.root,
+          excluded: [request.worktree, ...(request.workerWritableRoots ?? [])].filter(Boolean) } : {}) }, { beforeWrite })));
     }
     requireThat(policy.shipBotMode !== 'on-demand', 'manual mention refused in Greptile on-demand; use decide and Ship');
     if (args.mention && !mentionsGreptile(args.mention)) {
@@ -570,7 +572,8 @@ async function main(argv) {
     if (policy.shipBotMode === 'none' ||
       (policy.shipBotMode !== 'own' && !policy.botChecks.includes(GREPTILE_CHECK)) || greptileActivity(snapshot))
       return console.log(JSON.stringify({ mentioned: false }));
-    const call = await publishGreptileCall({ repo, number, head: snapshot.head, reason: 'Ручной вызов при молчании Greptile' }, { beforeWrite });
+    const call = await publishGreptileCall({ repo, number, head: snapshot.head, reason: 'Ручной вызов при молчании Greptile',
+      ...(request?.evidenceRoot ? { history: request } : {}) }, { beforeWrite });
     requireThat(call.posted, 'Greptile already called on this head');
     return console.log(JSON.stringify({ mentioned: true, head: snapshot.head }));
   }

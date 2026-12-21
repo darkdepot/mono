@@ -5,11 +5,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { atomicJson, changedPaths, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
-import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, readCiFallback, writeCiFallback, readCiVerified, writeCiVerified, clearCiVerified, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
+import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, readCiFallback, writeCiFallback, readCiVerified, writeCiVerified, clearCiVerified, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from "./landing-guard.mjs";
 
 import { readBaseConfig } from '../settings.mjs';
-import { observationRequest, observeGreptileComments, decisionFile, greptileDecisionBinding, greptileDecisionInput, greptileRequestFile, publishGreptileCall, publishGreptileDecision } from '../greptile-ship.mjs';
+import { GREPTILE_CHECK, observationRequest, observeGreptileComments, decisionFile, greptileDecisionBinding, greptileDecisionInput, greptileRequestFile, publishGreptileCall, publishGreptileDecision } from '../greptile-ship.mjs';
 import { ghJson, githubRepo, pushesTo } from '../pr-publications.mjs';
 
 export function releaseTextOnly(worktree, base, head) {
@@ -48,7 +48,11 @@ async function publishForCleanRound(options, { json = ghJson, verify } = {}, ope
   const request = clean.findLast(({ admission }) => admission.request.head === head)?.admission.request;
   if (!request) throw new Error('no clean review receipt for this PR head in this attempt');
   const policy = pinnedShipPolicy(request);
-  if ((policy.effectiveGreptileMode ?? policy.shipBotMode) !== 'on-demand') throw new Error('decide requires Greptile on-demand');
+  const mode = policy.effectiveGreptileMode ?? policy.shipBotMode;
+  if (operation === 'publish-silence') {
+    if (mode === 'on-demand' || mode === 'none' || (mode !== 'own' && !policy.botChecks.includes(GREPTILE_CHECK)))
+      throw new Error('silence call requires Greptile own or botChecks mode');
+  } else if (mode !== 'on-demand') throw new Error('decide requires Greptile on-demand');
   const checkPr = (pr, base = pr.base?.sha) => {
     if (pr.state !== 'open' || pr.head?.sha !== head || pr.head.ref !== pins.branch ||
         pr.head.repo?.full_name?.toLowerCase() !== repo.toLowerCase() || pr.base?.sha !== base)
@@ -66,8 +70,11 @@ async function publishForCleanRound(options, { json = ghJson, verify } = {}, ope
       throw new Error('attempt changed before Greptile publication');
   } };
   if (operation === 'publish') return publishGreptileCall({ repo, number, head, preflight: request }, io);
+  if (operation === 'publish-silence')
+    return publishGreptileCall({ repo, number, head, reason: 'Greptile пока не начал ревью', oncePerPr: true, checkActivity: true, history: request }, io);
   const releaseOnly = automatic && releaseTextOnly(entry.worktree, readJson(proof.receipt.path).receipt.base, head);
-  return publishGreptileDecision({ repo, number, head, ...decision, evidenceRoot: pins.evidenceRoot,
+  return publishGreptileDecision({ root, repo, number, head, ...decision, evidenceRoot: pins.evidenceRoot,
+    excluded: [pins.worktree, ...(pins.workerWritableRoots ?? [])],
     firstCleanAt: clean[0].result.recordedAt, automatic, releaseOnly, binding: greptileDecisionBinding(request, repo, number) },
   { ...io, guard: publish => withHostRunLock(root, () => {
     if (hostRunsInProgress(root).length) throw new Error('Greptile decision waits for host verification to settle');
@@ -649,6 +656,10 @@ async function runRound(options, entry, admission, io = {}) {
     log(options, `round ${admission.ordinal} ${admission.collectionId}: failed: ${error.message}`);
   }
 }
+function hasGreptileRequests(root) {
+  try { return fs.readdirSync(path.join(root, 'reports')).some(name => /^greptile-request-[a-f0-9]{64}\.json$/.test(name)); }
+  catch { return false; }
+}
 // Avoid polling GitHub every second for an already decided round. A new clean
 // collection, missing evidence or restart bypasses this hint immediately.
 const decided = new WeakMap();
@@ -666,7 +677,8 @@ export async function collectOnce(options, io = {}) {
   const entry = registryEntry(root, issue, attempt);
   if (!entry.pins) return;
   const pins = effectivePins(entry);
-  if (!needsGreptileDecision(pins)) return;
+  const decisionMode = needsGreptileDecision(pins);
+  if (!decisionMode && (!needsGreptileCalls(pins) || !hasGreptileRequests(root))) return;
   try {
     const repo = pins.shipRepo;
     if (!repo || !pushesTo(originUrl(entry.worktree), repo)) throw new Error('GitHub origin differs from dispatch');
@@ -676,7 +688,7 @@ export async function collectOnce(options, io = {}) {
     if (!prs.length) return idle();
     if (prs.length !== 1) throw new Error('ambiguous open PR for attempt branch');
     const [{ number, headRefOid: head }] = prs;
-    if (requested) {
+    if (decisionMode && requested) {
       validateEvidenceGrants(pins.evidenceRoot, [pins.worktree, pins.root, ...pins.workerWritableRoots]);
       await observeGreptileComments(pins, entry.pins, number, head, io.json ?? ghJson);
       fs.rmSync(observe, { force: true });
@@ -684,12 +696,21 @@ export async function collectOnce(options, io = {}) {
     const request = clean.findLast(({ admission }) => admission.request.head === head)?.admission.request;
     if (!request) return idle();
     const binding = greptileDecisionBinding(request, repo, number);
+    const signal = greptileRequestFile(root, binding);
+    if (!decisionMode) {
+      if (fs.lstatSync(signal, { throwIfNoEntry: false })?.isFile()) {
+        const result = await publishForCleanRound({ root, issue, attempt, repo, number, head }, io, 'publish-silence');
+        fs.unlinkSync(signal);
+        log(options, `Greptile #${number} ${head}: ${result.posted ? 'published' : result.active ? 'already active' : 'already called'}`);
+      }
+      decided.set(options, { file: null, signal, latest, until: Date.now() + 30_000 });
+      return;
+    }
     const file = decisionFile(pins.evidenceRoot, binding);
     if (!fs.existsSync(file) || readJson(file).pending) {
       const result = await decideGreptile({ root, issue, attempt, repo, number, head }, io, true);
       log(options, `Greptile #${number} ${head}: ${result.action}`);
     }
-    const signal = greptileRequestFile(root, binding);
     if (fs.lstatSync(signal, { throwIfNoEntry: false })?.isFile() && readJson(file).action === 'call') {
       const result = await publishForCleanRound({ root, issue, attempt, repo, number, head }, io, 'publish');
       fs.unlinkSync(signal);
