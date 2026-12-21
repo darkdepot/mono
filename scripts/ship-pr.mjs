@@ -321,7 +321,8 @@ export function requireGreptileDecision(request, repo, number, snapshot, policy,
   });
 }
 
-export const READY_WAIT_MS = 10 * 60_000;
+export const READY_WAIT_MS = 60 * 60_000;
+export const READY_APPEAR_MS = 10 * 60_000;
 const READY_POLL_MS = 15_000;
 
 const checkIsPassing = check => check.__typename === 'StatusContext'
@@ -334,9 +335,10 @@ const checkIsFailed = check => check.__typename === 'StatusContext'
   ? ['FAILURE', 'ERROR'].includes(check.state)
   : check.status === 'COMPLETED' && FAILED_RUNS.includes(check.conclusion);
 
-// MONO-885 (U9): draft-exit check state under pinned ciVerification.
-// Any red check on head blocks immediately; pending or missing required checks (pinned check + requiredShipChecks)
-// wait up to 10 minutes before refusing; missing optional checks do not block; skipped and neutral still pass.
+// MONO-885 (U9) & MONO-1037: draft-exit check state under pinned ciVerification.
+// Any red check on head blocks immediately; queued/running required checks (pinned check + requiredShipChecks)
+// wait up to READY_WAIT_MS (60m ceiling), while checks that never appear stop after READY_APPEAR_MS (10m)
+// with a distinct refusal; missing optional checks do not block; skipped and neutral still pass.
 export function requiredReadyState({ snapshot, head, policy = {}, ciCheck }) {
   const required = [...new Set([ciCheck, ...requiredShipChecks(snapshot, policy)].filter(Boolean))];
   const onHead = (snapshot.checks ?? []).filter(check => {
@@ -372,23 +374,38 @@ export async function waitForReadyChecks({
   policy = {},
   ciCheck,
   timeoutMs = READY_WAIT_MS,
+  appearTimeoutMs = READY_APPEAR_MS,
   pollMs = READY_POLL_MS,
   now = Date.now,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
 }) {
-  const deadline = now() + timeoutMs;
+  const startMs = now();
+  const deadline = startMs + timeoutMs;
+  const effectiveAppearMs = Math.min(appearTimeoutMs, timeoutMs);
+  const formatSpan = ms => (ms >= 60_000 ? `${Math.round(ms / 60_000)}m` : `${Math.round(ms / 1000)}s`);
+  const appearError = names =>
+    new Error(`stays draft: required CI checks never appeared after ${formatSpan(effectiveAppearMs)} (missing: ${names.join(', ')})`);
   const timeoutError = (state) => {
     const parts = [
       state?.pending?.length ? `pending: ${state.pending.join(', ')}` : '',
       state?.missing?.length ? `missing: ${state.missing.join(', ')}` : '',
     ].filter(Boolean);
-    const span = timeoutMs >= 60_000 ? `${Math.round(timeoutMs / 60_000)}m` : `${Math.round(timeoutMs / 1000)}s`;
-    return new Error(`stays draft: required CI checks not green after ${span}${parts.length ? ` (${parts.join('; ')})` : ''}`);
+    return new Error(`stays draft: required CI checks not green after ${formatSpan(timeoutMs)}${parts.length ? ` (${parts.join('; ')})` : ''}`);
   };
   let found = initial, lastUnready = null;
+  const missingSince = new Map();
+  const expiredMissingAt = ts => [...missingSince.entries()]
+    .filter(([, since]) => ts - since >= effectiveAppearMs)
+    .map(([name]) => name);
+
   for (;;) {
-    if (found === null && now() > deadline) {
-      throw timeoutError(lastUnready);
+    if (found === null) {
+      const beforeRead = now();
+      if (beforeRead > deadline) {
+        const expired = expiredMissingAt(beforeRead);
+        if (expired.length) throw appearError(expired);
+        throw timeoutError(lastUnready);
+      }
     }
     found ??= await readSnapshot();
     const snapshot = found.snapshot ?? found;
@@ -402,11 +419,26 @@ export async function waitForReadyChecks({
       if (current > deadline) throw timeoutError(lastUnready ?? state);
       return found;
     }
+    const missingSet = new Set(state.missing);
+    for (const name of [...missingSince.keys()]) {
+      if (!missingSet.has(name)) missingSince.delete(name);
+    }
+    for (const name of state.missing) {
+      if (!missingSince.has(name)) missingSince.set(name, lastUnready === null ? startMs : current);
+    }
+    const expiredMissing = state.missing.filter(name => current - missingSince.get(name) >= effectiveAppearMs);
+    if (expiredMissing.length) {
+      throw appearError(expiredMissing);
+    }
     lastUnready = state;
     if (current >= deadline) {
       throw timeoutError(state);
     }
-    await sleep(Math.min(pollMs, Math.max(0, deadline - current)));
+    const earliestAppear = missingSince.size
+      ? Math.min(...[...missingSince.values()].map(since => since + effectiveAppearMs))
+      : deadline;
+    const nextStop = Math.min(deadline, earliestAppear);
+    await sleep(Math.min(pollMs, Math.max(0, nextStop - current)));
     found = null;
   }
 }

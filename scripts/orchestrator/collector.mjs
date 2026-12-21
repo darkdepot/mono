@@ -88,6 +88,8 @@ const noted = new Map();
 const hostCheckpoints = new WeakMap();
 const ciNextPoll = new Map();
 export const CI_API_SILENCE_MS = 2 * 60_000;
+export const CI_MAX_WAIT_SEC = 60 * 60;
+export const CI_APPEAR_WAIT_MS = 10 * 60_000;
 const CI_POLL_INTERVAL_MS = 15_000;
 const CI_FALLBACK_CONCLUSIONS = new Set(["skipped", "neutral"]);
 function log(options, text) { fs.appendFileSync(logPath(options), `${new Date().toISOString()} ${text}\n`); }
@@ -136,9 +138,22 @@ function loadOrInitCiWait(evidenceRoot, { head, repo, check, waitSec, nowMs }) {
     const saved = readJson(file);
     if (saved?.head === head && saved.repo === repo && saved.check === check &&
         Number.isFinite(Date.parse(saved.firstObservedAt))) {
-      // Preserve firstObservedAt across restarts; compute deadline from first observation (never extended).
+      // Preserve firstObservedAt and absentSince across restarts; ceiling is never extended.
       const deadlineAt = new Date(Date.parse(saved.firstObservedAt) + waitSec * 1000).toISOString();
-      return { file, state: { ...saved, waitSec, deadlineAt, startedCollections: Array.isArray(saved.startedCollections) ? saved.startedCollections : [] } };
+      const absentSince = typeof saved.absentSince === "string" && Number.isFinite(Date.parse(saved.absentSince))
+        ? saved.absentSince
+        : null;
+      return {
+        file,
+        state: {
+          ...saved,
+          waitSec,
+          deadlineAt,
+          absentSince,
+          everAppeared: Boolean(saved.everAppeared),
+          startedCollections: Array.isArray(saved.startedCollections) ? saved.startedCollections : [],
+        },
+      };
     }
   }
   const firstObservedAt = new Date(nowMs).toISOString();
@@ -150,22 +165,27 @@ function loadOrInitCiWait(evidenceRoot, { head, repo, check, waitSec, nowMs }) {
     firstObservedAt,
     deadlineAt: new Date(nowMs + waitSec * 1000).toISOString(),
     apiSilentSince: null,
+    absentSince: null,
+    everAppeared: false,
     startedCollections: [],
   };
   atomicJson(file, state);
   return { file, state };
 }
 
-// MONO-885 (U7, U8, U10): wait for pinned CI check on the exact requested head BEFORE beginCollection,
+// MONO-885 (U7, U8, U10) & MONO-1037: wait for pinned CI check on the exact requested head BEFORE beginCollection,
 // keeping the collection unregistered and host verification slots free while CI runs.
 export async function waitCiBeforeCollection(options, entry, admission, pins, io = {}) {
   const request = admission.request;
   const head = request.head;
   const ciPin = pins.ciVerification;
+  const waitSec = ciPin.waitSec ?? CI_MAX_WAIT_SEC;
   const evidenceRoot = validateEvidenceGrants(request.evidenceRoot, [request.root, request.worktree, ...request.workerWritableRoots, ...entry.workerWritableRoots]);
   fs.mkdirSync(evidenceRoot, { recursive: true, mode: 0o700 });
   const now = () => (io.now ? io.now() : Date.now());
   const apiSilenceMs = io.apiSilenceMs ?? options.ciApiSilenceMs ?? CI_API_SILENCE_MS;
+  const appearWaitMs = io.appearWaitMs ?? options.ciAppearWaitMs ?? CI_APPEAR_WAIT_MS;
+  const effectiveAppearMs = Math.min(appearWaitMs, waitSec * 1000);
   const pollIntervalMs = io.pollIntervalMs ?? options.ciPollMs ?? CI_POLL_INTERVAL_MS;
   const repo = io.repo ?? ciRepoFor(entry, pins);
   const readPrHead = io.readPrHead ?? (() => defaultReadPrHead(repo, pins.branch, io.json));
@@ -252,7 +272,7 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
   }
 
   const nowMs = now();
-  const { file, state } = loadOrInitCiWait(evidenceRoot, { head, repo, check: ciPin.check, waitSec: ciPin.waitSec, nowMs });
+  const { file, state } = loadOrInitCiWait(evidenceRoot, { head, repo, check: ciPin.check, waitSec, nowMs });
   if (!state.startedCollections.includes(admission.collectionId)) {
     state.startedCollections = [...state.startedCollections, admission.collectionId];
     atomicJson(file, state);
@@ -266,6 +286,7 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
   ciNextPoll.set(admission.collectionId, nowMs + pollIntervalMs);
 
   const deadlineMs = Date.parse(state.deadlineAt);
+  const appearSec = Math.round(effectiveAppearMs / 1000);
   const recordApiSilence = async (errMsg, { checkHead = true } = {}) => {
     const checkNow = now();
     if (!state.apiSilentSince) {
@@ -277,7 +298,7 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
       return handleFallback("api-silent", `check-runs API silent for ${Math.round(silentFor / 1000)}s: ${errMsg}`, { checkHead });
     }
     if (checkNow >= deadlineMs) {
-      return handleFallback("deadline", `CI check ${ciPin.check} unavailable at ${ciPin.waitSec}s deadline: ${errMsg}`, { checkHead });
+      return handleFallback("deadline", `CI check ${ciPin.check} unavailable at ${waitSec}s ceiling: ${errMsg}`, { checkHead });
     }
     throw new RoundWaiting(`waiting for CI check-runs API on ${head} (${errMsg})`);
   };
@@ -303,8 +324,35 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
     return { action: "refuse", reason: `PR head moved to ${prHead}; request for ${head} is stale, request the new head` };
   }
   if (!prHead) {
-    if (now() >= deadlineMs) {
-      return handleFallback("deadline", `no open PR found for ${head} at ${ciPin.waitSec}s deadline`, { checkHead: false });
+    const checkNow = now();
+    let prDirty = false;
+    if (state.apiSilentSince !== null) {
+      state.apiSilentSince = null;
+      prDirty = true;
+    }
+    if (!state.absentSince) {
+      state.absentSince = new Date(checkNow).toISOString();
+      prDirty = true;
+    }
+    if (prDirty) atomicJson(file, state);
+    const absentFor = checkNow - Date.parse(state.absentSince);
+    if (absentFor >= effectiveAppearMs) {
+      return handleFallback(
+        state.everAppeared ? "deadline" : "never-appeared",
+        state.everAppeared
+          ? `no open PR found for ${head} for ${appearSec}s`
+          : `no open PR found for ${head}; CI check ${ciPin.check} never appeared after ${appearSec}s`,
+        { checkHead: false },
+      );
+    }
+    if (checkNow >= deadlineMs) {
+      return handleFallback(
+        state.everAppeared ? "deadline" : "never-appeared",
+        state.everAppeared
+          ? `no open PR found for ${head} at ${waitSec}s ceiling`
+          : `no open PR found for ${head}; CI check ${ciPin.check} never appeared by ${waitSec}s ceiling`,
+        { checkHead: false },
+      );
     }
     throw new RoundWaiting(`waiting for open PR on ${head} for CI check ${ciPin.check}`);
   }
@@ -322,13 +370,20 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
     }
     return recordApiSilence(error.message, { checkHead: true });
   }
+  let stateDirty = false;
   if (state.apiSilentSince !== null) {
     state.apiSilentSince = null;
-    atomicJson(file, state);
+    stateDirty = true;
   }
 
   const evaluated = evaluateNamedCheckRuns(runs, ciPin.check);
   if (evaluated.state === "completed") {
+    if (!state.everAppeared || state.absentSince !== null) {
+      state.everAppeared = true;
+      state.absentSince = null;
+      stateDirty = true;
+    }
+    if (stateDirty) atomicJson(file, state);
     const headMismatch = await confirmPrHead();
     if (headMismatch) return headMismatch;
 
@@ -346,8 +401,43 @@ export async function waitCiBeforeCollection(options, entry, admission, pins, io
     return { action: "refuse", reason: `CI check ${ciPin.check} on ${head} concluded ${evaluated.conclusion}; fix or manually rerun CI and request again` };
   }
 
-  if (now() >= deadlineMs) {
-    return handleFallback("deadline", `CI check ${ciPin.check} ${evaluated.state} at ${ciPin.waitSec}s deadline on ${head}`, { checkHead: true });
+  const checkNow = now();
+  if (evaluated.state === "absent") {
+    if (!state.absentSince) {
+      state.absentSince = new Date(checkNow).toISOString();
+      stateDirty = true;
+    }
+    if (stateDirty) atomicJson(file, state);
+    const absentFor = checkNow - Date.parse(state.absentSince);
+    if (absentFor >= effectiveAppearMs) {
+      return handleFallback(
+        state.everAppeared ? "deadline" : "never-appeared",
+        state.everAppeared
+          ? `CI check ${ciPin.check} absent on ${head} for ${appearSec}s`
+          : `CI check ${ciPin.check} never appeared on ${head} after ${appearSec}s`,
+        { checkHead: true },
+      );
+    }
+    if (checkNow >= deadlineMs) {
+      return handleFallback(
+        state.everAppeared ? "deadline" : "never-appeared",
+        state.everAppeared
+          ? `CI check ${ciPin.check} absent at ${waitSec}s ceiling on ${head}`
+          : `CI check ${ciPin.check} never appeared on ${head} by ${waitSec}s ceiling`,
+        { checkHead: true },
+      );
+    }
+    throw new RoundWaiting(`waiting for CI check ${ciPin.check} (absent) on ${head}`);
+  }
+
+  if (!state.everAppeared || state.absentSince !== null) {
+    state.everAppeared = true;
+    state.absentSince = null;
+    stateDirty = true;
+  }
+  if (stateDirty) atomicJson(file, state);
+  if (checkNow >= deadlineMs) {
+    return handleFallback("deadline", `CI check ${ciPin.check} still pending at ${waitSec}s ceiling on ${head}`, { checkHead: true });
   }
   throw new RoundWaiting(`waiting for CI check ${ciPin.check} (${evaluated.state}) on ${head}`);
 }

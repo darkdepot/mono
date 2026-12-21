@@ -32,7 +32,7 @@
       "releaseVerification": true,
       "ciVerification": {
         "check": "validate",
-        "waitSec": 900
+        "waitSec": 3600
       }
     },
     "preapply": {
