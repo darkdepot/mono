@@ -43,7 +43,7 @@ test('Handoff selects only built-in Linear and refuses empty, stale Desktop, dup
 test('each stage and Design variant gets private scouts, only Discovery gets its builder', t => {
   const { roles } = buildWorkbenchRoles(fixture(t));
   const expected = stages.flatMap(id => [id, ...kinds.map(kind => id + '-' + kind + '-scout')]);
-  assert.deepEqual(Object.keys(roles).sort(), [...expected, 'discovery-builder', 'qa'].sort());
+  assert.deepEqual(Object.keys(roles).sort(), [...expected, 'discovery-builder', 'handoff-check', 'qa'].sort());
   for (const id of stages) {
     const names = kinds.map(kind => roles[id + '-' + kind + '-scout'].name);
     if (id === 'discovery') names.push(roles['discovery-builder'].name);
@@ -236,7 +236,9 @@ test('both private probes keep the routes and scoped names without commands, wri
       const tools = fields.get('tools').split(', ');
       assert.deepEqual(tools, item.tools);
       assert.ok(tools.length > 0 && tools.every(name => current.tools.includes(name)));
-      const reads = ['ToolSearch', ...scouts.code, 'Agent', 'Task', ...linear('get_project')];
+      const reads = id === 'handoff-check'
+        ? ['ToolSearch', 'Read', 'Write', 'Agent', 'Task', ...linear('get_project')]
+        : ['ToolSearch', ...scouts.code, 'Agent', 'Task', ...linear('get_project')];
       assert.ok(tools.every(name => reads.includes(name)), id);
       if (stages.includes(id) || id.endsWith('linear-scout')) assert.ok(tools.includes('mcp__linear__get_project'));
       if (id === 'qa') {

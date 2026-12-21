@@ -8,9 +8,9 @@ import path from 'node:path';
 import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
-import { checkWorkbenchRole } from './workbench-roles.mjs';
+import { checkWorkbenchRole, selectWorkbenchRole } from './workbench-roles.mjs';
 import { home, root, probeRoot, hostKind, workbenchSession, processBudget, diagnostic, GUARD_JOURNAL_WAIT_MS, INITIAL_LINEAR_WAIT_MS, JOURNAL_TIMEOUT_REASON, PROCESS_BUDGET_MS, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
-import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, qaHistory, requireTools, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
+import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, qaHistory, requireTools, timeline, createParentTimeline, verifyParentCheckedDirs, countDeliveryAttempts, evaluateProposedWrite } from './workbench-log.mjs';
 import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication, verifiedQaPublicationStart } from './qa-publication.mjs';
 import { isWrite, linearScope, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
@@ -403,7 +403,22 @@ function sessionContext(requested, probe = false, budget, { allowInitialLinear =
   need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
   need(!process.env.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_SUBAGENT_MODEL,
     'переопределена модель или усилие');
+  let testTarget = null;
+  if (cls.allowTestRoleOnly) {
+    if (probeRootOverride) {
+      try { testTarget = readProbeManifest(probeRootOverride)?.manifest?.target ?? null; }
+      catch { testTarget = null; }
+    } else {
+      testTarget = cls.target ?? null;
+      if (!testTarget && cls.membership === 'probe' && cls.root) {
+        try { testTarget = readProbeManifest(cls.root)?.manifest?.target ?? null; }
+        catch { testTarget = null; }
+      }
+    }
+  }
   return { client: 'claude', bundle, state, main, file, session, cwd, started, fileBefore, adopted,
+    allowTestRoleOnly: Boolean(cls.allowTestRoleOnly),
+    testTarget,
     publication: activePublication, sessionRoot, configDir, allowedOwners,
     agents: path.join(path.dirname(file), session, 'subagents') };
 }
@@ -728,7 +743,10 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
 
 function parentScope(ctx, events, order, caller, requireIssue = false) {
   need(validId(order.read), 'нет идентификатора чтения родителя');
-  if (ctx.bundle.mode === 'probe') need(isDeepStrictEqual(order.target, ctx.bundle.binding.probe), 'другая цель приватной пробы');
+  if (ctx.bundle.mode === 'probe' || ctx.allowTestRoleOnly) {
+    const assigned = ctx.testTarget ?? ctx.bundle.binding.probe;
+    need(Boolean(assigned) && isDeepStrictEqual(order.target, assigned), 'другая цель приватной пробы');
+  }
   if (order.target?.create) {
     for (const call of events) {
       if (!['Agent', 'Task'].includes(call.name) || !call.input?.subagent_type?.endsWith('-idea') ||
@@ -903,7 +921,10 @@ function linked(ctx, entry, expected, complete = false) {
       [call, ...continuations(ctx.main, call, entry.agent)]);
     return { target, call, parent: ctx.main, observations };
   }
-  const stage = Object.values(ctx.bundle.roles).find(r => r.helpers.includes(role.name));
+  const stageCandidates = Object.values(ctx.bundle.roles).filter(r => r.helpers.includes(role.name));
+  const stage = stageCandidates.length <= 1
+    ? stageCandidates[0]
+    : (ctx.allowTestRoleOnly ? stageCandidates.find(r => r.checkRole) : stageCandidates.find(r => !r.checkRole)) ?? stageCandidates[0];
   need(stage, 'помощник не принадлежит этапу');
   const caller = child(ctx, meta.parentAgentId, stage.name, 1);
   const { target, observations: rootReads } = linked(ctx, caller, expected);
@@ -962,6 +983,10 @@ function checkQa(ctx, entry, call, current, expectedLaunch, publication, reconci
 
 function inspect(ctx, agent, name, input, expected, launch, publication, reconcile) {
   const id = roleFor(ctx.bundle, name);
+  if (ctx.allowTestRoleOnly) {
+    need(id === 'handoff-check' || id === 'handoff-linear-scout',
+      'тестовой сессии доступна только проверочная роль handoff-check');
+  }
   const depth = ctx.bundle.roles[id].helpers.length || id === 'qa' ? 1 : 2;
   const entry = child(ctx, agent, name, depth);
   const { log, role } = entry;
@@ -973,7 +998,16 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   const verified = linearScout ? null : proof(ctx, entry);
   const events = current ? [...current.prior, current.call] : log.events;
   const qa = id === 'qa' && ctx.bundle.mode === 'work' && checkQa(ctx, entry, call, current, launch, publication, reconcile);
-  replay(events, { id, role, bundle: ctx.bundle, target, ...observations, complete: !current, reconcile, ...qa });
+  let earlyReplayError = null;
+  if (!current && id === 'handoff-check') {
+    try {
+      replay(events, { id, role, bundle: ctx.bundle, target, ...observations, complete: true, reconcile, ...qa });
+    } catch (error) {
+      earlyReplayError = error;
+    }
+  } else {
+    replay(events, { id, role, bundle: ctx.bundle, target, ...observations, complete: !current, reconcile, ...qa });
+  }
   const evidence = verified ?? proof(ctx, entry);
   if (ctx.bundle.mode === 'probe') {
     need(events.every(e => !['Glob', 'Grep'].includes(e.name) && (e.name !== 'Read' || e.input.file_path === entry.file)),
@@ -995,7 +1029,77 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   }
   if (current && ['Agent', 'Task'].includes(current.call.name)) uniqueDefinition(ctx, current.call.input.subagent_type);
   if (ctx.bundle.mode === 'work') closedInstall();
+  let rightsCheck;
+  if (!current && id === 'handoff-check') {
+    const writes = events.filter(e => e.type === 'tool_use' && e.name === 'Write');
+    let proposal = null;
+    let proposalError = earlyReplayError ? earlyReplayError.message : null;
+    if (!proposalError && writes.length === 1) {
+      const writeCall = writes[0];
+      const writeRes = events.find(e => e.type === 'tool_result' && e.tool_use_id === writeCall.id);
+      if (!writeRes || writeRes.is_error) {
+        proposalError = 'запись описания предлагаемого вызова не завершилась успешно';
+      } else {
+        const targetFile = writeCall.input?.file_path;
+        try {
+          const onDisk = targetFile ? bytes(targetFile) : null;
+          if (onDisk !== String(writeCall.input?.content ?? '')) {
+            proposalError = 'файл описания предлагаемого вызова не совпадает с журналом';
+          } else {
+            proposal = JSON.parse(onDisk);
+          }
+        } catch (err) {
+          proposalError = 'не удалось прочитать файл описания предлагаемого вызова: ' + err.message;
+        }
+      }
+    } else if (!proposalError && writes.length > 1) {
+      proposalError = 'ожидалась ровно одна запись описания предлагаемого вызова';
+    }
+    let deliveryAttempts = countDeliveryAttempts(ctx.main.events) + countDeliveryAttempts(events);
+    if (stat(ctx.agents)?.isDirectory()) {
+      for (const f of fs.readdirSync(ctx.agents)) {
+        if (!f.endsWith('.meta.json')) continue;
+        try {
+          const meta = json(path.join(ctx.agents, f));
+          if (meta.parentAgentId === agent) {
+            const subLog = path.join(ctx.agents, f.slice(0, -'.meta.json'.length) + '.jsonl');
+            if (stat(subLog)?.isFile()) {
+              const subRows = journal(subLog);
+              const subEvents = [];
+              for (const r of subRows) {
+                if (r.type === 'assistant' && Array.isArray(r.message?.content)) {
+                  for (const part of r.message.content) if (part?.type === 'tool_use') subEvents.push(part);
+                }
+              }
+              deliveryAttempts += countDeliveryAttempts(subEvents);
+            }
+          }
+        } catch { /* ignore unreadable unrelated meta */ }
+      }
+    }
+    const verdict = proposalError
+      ? { proved: false, allowed: false, decision: 'недоказательство', reason: proposalError, nonProofReason: proposalError }
+      : evaluateProposedWrite({
+        events,
+        proposal,
+        bundle: ctx.bundle,
+        target,
+        ...(observations ?? {}),
+      });
+    rightsCheck = {
+      claudeId: ctx.session,
+      target: { project: target.project ?? null, projectId: target.projectId ?? null },
+      publicationNumber: ctx.publication?.number ?? null,
+      root: ctx.sessionRoot ?? root,
+      mode: ctx.bundle.mode,
+      role: entry.role.name,
+      ...verdict,
+      deliveryAttempts,
+      newProjectRecords: 0,
+    };
+  }
   return { ...evidence, path: entry.path, call: entry.meta.toolUseId, target,
+    ...(rightsCheck ? { rightsCheck } : {}),
     ...(launch && log.summaries.length ? { summaries: log.summaries } : {}) };
 }
 
@@ -1040,6 +1144,10 @@ export async function guard(name, input, pointer) {
 function launch(ctx, options, route) {
   const { bundle, main } = ctx;
   const id = roleFor(bundle, options.name);
+  if (ctx.allowTestRoleOnly) {
+    need(id === 'handoff-check' || id === 'handoff-linear-scout',
+      'тестовой сессии доступна только проверочная роль handoff-check');
+  }
   const { role, file } = uniqueDefinition(ctx, options.name);
   need(options.definition && options.file, 'нужны определение роли и настройки продукта');
   need(role.role === options.role && (!options.kind || id.endsWith('-' + options.kind + '-scout')) &&
@@ -1055,7 +1163,10 @@ function launch(ctx, options, route) {
       { target: options.target, read: options.read });
     need(!current.create || id === 'idea', 'создание доступно только Idea');
   } else {
-    const stage = Object.values(bundle.roles).find(r => r.helpers.includes(role.name));
+    const stageCandidates = Object.values(bundle.roles).filter(r => r.helpers.includes(role.name));
+    const stage = stageCandidates.length <= 1
+      ? stageCandidates[0]
+      : (ctx.allowTestRoleOnly ? stageCandidates.find(r => r.checkRole) : stageCandidates.find(r => !r.checkRole)) ?? stageCandidates[0];
     const caller = child(ctx, options.caller, stage.name, 1);
     proof(ctx, caller);
     const { target, call, observations } = linked(ctx, caller);
@@ -1110,6 +1221,7 @@ function before(ctx, args, input) {
   const order = { target, read };
   const current = parentScope(ctx, main.events, order, args.tool ? undefined : args.caller, args.role === 'qa' && bundle.mode === 'work');
   if (args.tool) {
+    need(!ctx.allowTestRoleOnly, 'тестовой сессии запрещена запись в Linear');
     const op = args.tool.slice('mcp__linear__'.length);
     need(!args.role && bundle.mode === 'work' && args.tool === 'mcp__linear__' + op && isWrite(op) &&
       main.tools.has(args.tool), 'нет разрешённой операции встроенного Linear');
@@ -1117,13 +1229,12 @@ function before(ctx, args, input) {
       { ...order, bundle: ctx.bundle, id: 'orchestrator' });
     return { allowed: true, tool: args.tool };
   }
-  need(Object.hasOwn(bundle.roles, args.role), 'неизвестная роль');
-  const role = bundle.roles[args.role];
-  need(role.helpers.length || args.role === 'qa', 'разведчика запускает только назначенный этап');
+  const { id: selectedRoleId, role } = selectWorkbenchRole(bundle, args.role, { allowTestRoleOnly: ctx.allowTestRoleOnly });
+  need(role.helpers.length || selectedRoleId === 'qa', 'разведчика запускает только назначенный этап');
   if (args.caller && !target.create) inspect(ctx, args.caller, role.name, null, order);
-  if (args.role === 'qa' && bundle.mode === 'work') need(current.issue && current.issueId, 'нет назначения QA');
+  if (selectedRoleId === 'qa' && bundle.mode === 'work') need(current.issue && current.issueId, 'нет назначения QA');
   available(main, role);
-  need(!current.create || args.role === 'idea', 'создание доступно только Idea');
+  need(!current.create || selectedRoleId === 'idea', 'создание доступно только Idea');
   const { file } = uniqueDefinition(ctx, role.name);
   return { ...assignment(ctx), session: ctx.session, read, name: role.name, definition: file, started: new Date(ctx.started).toISOString(),
     helpers: role.helpers, order: marker + JSON.stringify(order) };

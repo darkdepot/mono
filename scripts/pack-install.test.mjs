@@ -1935,7 +1935,7 @@ test('Workbench clean install discovers Claude and Depot, admission alone leaves
   assert.equal(ready.productRoot, f.product);
   assert.notEqual(ready.products[0].profiles.claude, ready.products[0].profiles['claude-depot']);
   const files = f.profiles.flatMap(dir => fs.readdirSync(path.join(dir, 'agents')).map(name => path.join(dir, 'agents', name)));
-  assert.equal(files.length, 68);
+  assert.equal(files.length, 70);
   const journal = read(f.progress('1.2.0')).workbench;
   const outside = path.join(f.home, 'unrelated.md');
   fs.linkSync(journal.created[0].file, outside);
@@ -1982,11 +1982,11 @@ test('Workbench installs ten profiles: any names, ~/.claude-work with agents lin
   for (const { name, own } of extra) {
     assert.deepEqual(ready.connectors[name], Object.fromEntries(kinds.map(kind => [kind, own.includes(kind) ? kind : fallback[kind]])));
     // Each profile has its own role set under its own fingerprint.
-    assert.equal(fs.readdirSync(path.join(f.home, '.' + name, 'agents')).length, 34);
+    assert.equal(fs.readdirSync(path.join(f.home, '.' + name, 'agents')).length, 35);
   }
   assert.equal(new Set(Object.values(ready.products[0].profiles)).size, 10);
   // Both linked profiles write into the one physical folder under their own names.
-  assert.equal(fs.readdirSync(path.join(f.profiles[0], 'agents')).length, 68);
+  assert.equal(fs.readdirSync(path.join(f.profiles[0], 'agents')).length, 70);
   const selected = execFileSync(process.execPath, [path.join(ready.packRoots['claude-work'], 'scripts/workbench-install.mjs')],
     { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: work, NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' }).trim();
   assert.equal(selected, ready.packRoots['claude-work']);
@@ -3432,9 +3432,9 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
   assert.deepEqual(read(paused), { state: 'idle', halt: true, reason: 'build' });
   for (const dir of f.profiles) {
     const names = fs.readdirSync(path.join(dir, 'agents'));
-    assert.equal(names.length, 136);
+    assert.equal(names.length, 140);
     for (const { product } of products)
-      assert.equal(names.filter(n => n.startsWith('mono-' + product + '-wb-')).length, 34);
+      assert.equal(names.filter(n => n.startsWith('mono-' + product + '-wb-')).length, 35);
   }
   const select = cwd => spawnSync(process.execPath, [path.join(ready.packRoot, 'scripts/workbench-install.mjs')],
     { cwd, env: { ...f.env, NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' });

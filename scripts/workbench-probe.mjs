@@ -7,12 +7,14 @@ import path from 'node:path';
 import { durableDirectory, isMain, tryDescriptorLock } from './runtime.mjs';
 import { home as defaultHome, hostKind, root as defaultWorkRoot, probeRoot as defaultLegacyProbeRoot } from './workbench-host.mjs';
 import { registrations } from './workbench-products.mjs';
-import { buildWorkbenchRoles } from './workbench-roles.mjs';
+import { buildWorkbenchRoles, normalizeRevokedRights } from './workbench-roles.mjs';
 import { defaultTransitionRules, finalizeWorkbenchPublication, pinAgents, publishProbe } from './workbench-install.mjs';
 import { configuredProfiles, detectConnectors, discoverProfiles, profileName, PROFILES_FILE } from './workbench-profiles.mjs';
 import {
   JQ_DEFAULT_BIN,
   buildU3HookEntry,
+  canCleanupCandidateRoot,
+  handoverTestSession,
   installBoundaryScript,
   monoStateRoot,
   probeRootFor,
@@ -20,10 +22,12 @@ import {
   readPublication,
   recordAdoption,
   removeSettingsHook,
+  removeU12DeliveryBanHook,
   reserveTestSession,
   retargetTestSession,
   retireTestSession,
   upsertSettingsHook,
+  upsertU12DeliveryBanHook,
   validProbeLabel,
   verifyJq,
   writeProbeManifest,
@@ -35,6 +39,7 @@ export function prepareLabeledProbe({
   registry,
   label,
   manifest,
+  revokedRights = null,
   extraProfiles = [],
   packRoot = path.resolve(import.meta.dirname, '..'),
   markReady = true,
@@ -44,6 +49,7 @@ export function prepareLabeledProbe({
 }) {
   if (!validProbeLabel(label)) throw new Error('Неверная метка корня проб: ' + label);
   verifyJq(jqBin);
+  const revoked = normalizeRevokedRights(revokedRights ?? manifest?.revokedRights ?? []);
   const realHome = fs.realpathSync(path.resolve(home));
   const root = probeRootFor(realHome, label);
   const location = { home: realHome, root, file: path.join(root, 'workbench/ready.json') };
@@ -55,7 +61,13 @@ export function prepareLabeledProbe({
   const fd = fs.openSync(root, 'r');
   try {
     if (!tryDescriptorLock(fd, { exclusive: true })) throw new Error('Проба уже обновляется');
-    const normalizedManifest = { ...manifest, schema: 1, label, packRoot };
+    const normalizedManifest = {
+      ...manifest,
+      schema: 1,
+      label,
+      packRoot,
+      ...(revoked.length ? { revokedRights: revoked } : {}),
+    };
     const savedManifest = writeProbeManifest(root, normalizedManifest);
 
     const listed = configuredProfiles(path.join(workRoot, PROFILES_FILE));
@@ -69,7 +81,7 @@ export function prepareLabeledProbe({
     const { script: boundaryScript } = installBoundaryScript(root, path.join(packRoot, 'scripts'));
     const tag = 'probe:' + label;
 
-    // Order per U27: registry & manifest -> temporary U3 entry before pause -> publication -> readiness.
+    // Order per U27 + U12: registry & manifest -> temporary U3 entry + U12 delivery ban -> publication -> readiness.
     for (const prof of profiles) {
       const addressed = savedManifest.manifest.sessions
         .filter(s => s.profile === prof.name)
@@ -86,7 +98,11 @@ export function prepareLabeledProbe({
         nodeBin,
         jqBin,
       });
-      upsertSettingsHook(path.join(prof.dir, 'settings.json'), tag, entry);
+      const sf = path.join(prof.dir, 'settings.json');
+      upsertSettingsHook(sf, tag, entry);
+      if (addressed.length) {
+        upsertU12DeliveryBanHook(sf, addressed, { jqBin });
+      }
     }
 
     const products = registrations(registry, 'probe').map(binding => ({ binding, profiles: {} }));
@@ -109,6 +125,7 @@ export function prepareLabeledProbe({
           mode: 'probe',
           hookRoot: path.join(root, 'hooks'),
           connectors: connectors[profile],
+          revokedRights: revoked,
         });
         bundles.push({ bundle, configDir: dir, cwd: binding.productRoot, agents, pinned, home: realHome, allowedOwners });
         entry.profiles[profile] = bundle.fingerprint;
@@ -122,6 +139,7 @@ export function prepareLabeledProbe({
       packRoot,
       packRoots,
       ...(hasCustomDirs ? { profileDirs } : {}),
+      ...(revoked.length ? { revokedRights: revoked } : {}),
       connectors,
       version: bundles[0].bundle.version,
     };
@@ -170,11 +188,14 @@ export function cleanupLabeledProbe({
   const listed = configuredProfiles(path.join(workRoot, PROFILES_FILE));
   const profiles = discoverProfiles(realHome, [...listed, ...extraProfiles, ...(env.CLAUDE_CONFIG_DIR ? [env.CLAUDE_CONFIG_DIR] : [])]);
   const removedFrom = [];
+  const deliveryBanStatus = [];
   for (const prof of profiles) {
     const sf = path.join(prof.dir, 'settings.json');
     if (removeSettingsHook(sf, tag, { removeEmptyFile: false })) {
       removedFrom.push(sf);
     }
+    // U12 delivery ban is removed ONLY when ALL listed IDs have completion receipts.
+    deliveryBanStatus.push({ settingsFile: sf, ...removeU12DeliveryBanHook(sf, workRoot, { removeEmptyFile: false }) });
   }
   if (!keepRoot && fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) {
     const location = { home: realHome, root, file: path.join(root, 'workbench/ready.json') };
@@ -188,7 +209,29 @@ export function cleanupLabeledProbe({
       fs.closeSync(fd);
     }
   }
-  return { label, root, removedFrom, keptRoot: keepRoot };
+  return { label, root, removedFrom, deliveryBanStatus, keptRoot: keepRoot };
+}
+
+// U25 candidate-2 cleanup: allowed ONLY after ALL acceptance sessions have handedOver === true
+// and none are pending/isolated/dropped. Never wakes any chat; never removes U12 delivery ban
+// while any listed ID lacks a completion receipt.
+export function cleanupCandidateAfterHandover({
+  home = defaultHome,
+  workRoot = monoStateRoot(home),
+  label,
+  expectedSessionIds = null,
+  extraProfiles = [],
+  env = process.env,
+}) {
+  if (!validProbeLabel(label)) throw new Error('Неверная метка корня проб: ' + label);
+  const realHome = fs.realpathSync(path.resolve(home));
+  const candidateRoot = probeRootFor(realHome, label);
+  const check = canCleanupCandidateRoot(workRoot, { home: realHome, candidateRoot, expectedSessionIds });
+  if (!check.canCleanup) {
+    return { cleaned: false, keptRoot: true, ...check };
+  }
+  const cleaned = cleanupLabeledProbe({ home: realHome, workRoot, label, extraProfiles, keepRoot: false, env });
+  return { cleaned: true, ...cleaned, ...check };
 }
 
 function usageError() {
@@ -246,6 +289,49 @@ function manage(action, ...rest) {
       purpose: opts.purpose ?? 'probe',
     });
     console.log(JSON.stringify(res));
+    return;
+  }
+
+  if (action === 'handover') {
+    const opts = {};
+    for (let i = 0; i < rest.length; i += 2) {
+      if (!rest[i]?.startsWith('--') || rest[i + 1] === undefined) usageError();
+      opts[rest[i].slice(2)] = rest[i + 1];
+    }
+    const rightsCheck = opts['rights-file']
+      ? JSON.parse(fs.readFileSync(opts['rights-file'], 'utf8'))
+      : opts['rights-json'] ? JSON.parse(opts['rights-json']) : null;
+    const candidateRoot = opts['candidate-root'] ?? (opts.label ? probeRootFor(home, opts.label) : null);
+    const res = handoverTestSession(workRoot, {
+      home,
+      claudeId: opts['claude-id'],
+      candidateRoot,
+      profile: opts.profile ?? null,
+      journalFile: opts.journal ?? null,
+      rightsCheck,
+      deliveryAttempts: opts['delivery-attempts'] !== undefined ? Number(opts['delivery-attempts']) : 0,
+      newProjectRecords: opts['new-records'] !== undefined ? Number(opts['new-records']) : 0,
+      activeElapsedMs: opts['elapsed-ms'] !== undefined ? Number(opts['elapsed-ms']) : undefined,
+    });
+    console.log(JSON.stringify(res));
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (action === 'cleanup-delivery-ban') {
+    const extraProfiles = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--profile' && rest[i + 1]) extraProfiles.push(rest[++i]);
+      else usageError();
+    }
+    const realHome = fs.realpathSync(path.resolve(home));
+    const listed = configuredProfiles(path.join(workRoot, PROFILES_FILE));
+    const profiles = discoverProfiles(realHome, [...listed, ...extraProfiles, ...(process.env.CLAUDE_CONFIG_DIR ? [process.env.CLAUDE_CONFIG_DIR] : [])]);
+    const results = profiles.map(prof => {
+      const sf = path.join(prof.dir, 'settings.json');
+      return { settingsFile: sf, ...removeU12DeliveryBanHook(sf, workRoot, { removeEmptyFile: false }) };
+    });
+    console.log(JSON.stringify(results));
     return;
   }
 
