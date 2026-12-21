@@ -42,6 +42,7 @@ import {
   updateOperation,
 } from './workbench-operation.mjs';
 import { operationPath, readPublication, readRegularFile } from './workbench-publication.mjs';
+import { finishPostDecisionFinalization } from './workbench-holders.mjs';
 
 export const AGENT_THROTTLE_INTERVAL_S = 1;
 export const AGENT_READY_TIMEOUT_MS = 60_000;
@@ -1177,7 +1178,8 @@ export async function runAgentRecoveryStep({
     isLockTreeDead(op.installer);
 
   let stepTimedOut = false;
-  if (!installerDead && op.stepDeadline?.startedClock && clock.ok) {
+  // T6: «ждёт держателя» is never an expired step; agent must not start rollback while installer waits.
+  if (!installerDead && op.waitingForHolder !== true && op.stepDeadline?.startedClock && clock.ok) {
     const limitS = BigInt(op.stepDeadline.limitSeconds ?? Number(AGENT_COMMAND_TIMEOUT_S));
     const ev = evaluateActiveWindow({
       baseClock: op.stepDeadline.startedClock,
@@ -1236,6 +1238,65 @@ export async function runAgentRecoveryStep({
   const ctx = readAgentContext(opDir) ?? {};
   const resolvedProductsRoot = productsRoot ?? op.productsRoot ?? ctx.productsRoot ?? path.dirname(realRoot);
   const installLock = path.join(resolvedProductsRoot, 'pack-install.lock');
+
+  // Shared gapless atomic pack-install.lock helper for Mode 2 (rollback) and Mode 3 (finish-finalization).
+  let agentLockFd = null;
+  const closeAgentLockFd = () => {
+    if (agentLockFd !== null) {
+      try { fs.closeSync(agentLockFd); } catch {}
+      agentLockFd = null;
+    }
+  };
+  const acquireAgentLock = (opForLock = op) => {
+    closeAgentLockFd();
+    const myStart = processStart(process.pid);
+    const holder = {
+      pid: process.pid,
+      procStart: myStart,
+      processGroup: processGroupOf(process.pid),
+      lockId: crypto.randomUUID(),
+      operationId: opId,
+      bootUuid,
+      createdAt: new Date().toISOString(),
+    };
+    if (stat(installLock)) {
+      const existing = (() => { try { return readJson(installLock); } catch { return null; } })();
+      if (
+        existing &&
+        existing.operationId === opId &&
+        existing.pid === process.pid &&
+        existing.lockId &&
+        (!existing.procStart || !myStart || existing.procStart === myStart)
+      ) {
+        try { agentLockFd = fs.openSync(installLock, 'r'); } catch { /* ignore */ }
+        return existing;
+      }
+      // Gapless atomic in-place takeover under .reclaim: NEVER unlink-then-create!
+      let taken;
+      for (let tries = 0; ; tries++) {
+        try {
+          taken = reclaimLock(installLock, {
+            ...reclaimOptions,
+            callerOperationId: opId,
+            operation: opForLock,
+            isLockTreeDead,
+            replaceWith: holder,
+          });
+          break;
+        } catch (error) {
+          if (!error.message.includes('.reclaim') || tries >= 25) throw error;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        }
+      }
+      if (taken?.replaced) {
+        agentLockFd = taken.fd;
+        return taken.holder;
+      }
+    }
+    const created = createLockFileAtomically(installLock, holder);
+    agentLockFd = created.fd;
+    return created.holder;
+  };
 
   // --- Mode 1: CLOSE (installer died before first replacement) ---
   if (chosen.mode === 'close') {
@@ -1297,66 +1358,7 @@ export async function runAgentRecoveryStep({
         attempt: 1,
       });
 
-    // Acquire pack-install.lock for agent atomically (reusing own continuous lock if already held by this process,
-    // otherwise reclaiming dead installer/child lock of this op).
-    let agentLockFd = null;
-    const closeAgentLockFd = () => {
-      if (agentLockFd !== null) {
-        try { fs.closeSync(agentLockFd); } catch {}
-        agentLockFd = null;
-      }
-    };
-    const acquireAgentLock = () => {
-      closeAgentLockFd();
-      const myStart = processStart(process.pid);
-      const holder = {
-        pid: process.pid,
-        procStart: myStart,
-        processGroup: processGroupOf(process.pid),
-        lockId: crypto.randomUUID(),
-        operationId: opId,
-        bootUuid,
-        createdAt: new Date().toISOString(),
-      };
-      if (stat(installLock)) {
-        const existing = (() => { try { return readJson(installLock); } catch { return null; } })();
-        if (
-          existing &&
-          existing.operationId === opId &&
-          existing.pid === process.pid &&
-          existing.lockId &&
-          (!existing.procStart || !myStart || existing.procStart === myStart)
-        ) {
-          try { agentLockFd = fs.openSync(installLock, 'r'); } catch { /* ignore */ }
-          return existing;
-        }
-        // Gapless atomic in-place takeover under .reclaim: NEVER unlink-then-create!
-        // Briefly retry only if a competing caller transiently holds the .reclaim marker.
-        let taken;
-        for (let tries = 0; ; tries++) {
-          try {
-            taken = reclaimLock(installLock, {
-              ...reclaimOptions,
-              callerOperationId: opId,
-              operation: currentOp,
-              isLockTreeDead,
-              replaceWith: holder,
-            });
-            break;
-          } catch (error) {
-            if (!error.message.includes('.reclaim') || tries >= 25) throw error;
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-          }
-        }
-        if (taken?.replaced) {
-          agentLockFd = taken.fd;
-          return taken.holder;
-        }
-      }
-      const created = createLockFileAtomically(installLock, holder);
-      agentLockFd = created.fd;
-      return created.holder;
-    };
+    const acquireRollbackLock = () => acquireAgentLock(currentOp);
 
     const defaultSpawnRollbackChild = async ({ op: targetOp, agentHolder: ah, returnLockId: retId, installerScript, env: childEnv, transferToChild }) => {
       const childLockId = crypto.randomUUID();
@@ -1409,7 +1411,7 @@ export async function runAgentRecoveryStep({
       });
     };
 
-    const agentHolder = acquireAgentLock();
+    const agentHolder = acquireRollbackLock();
     const returnLockId = crypto.randomUUID();
     try {
       let childRes;
@@ -1464,8 +1466,8 @@ export async function runAgentRecoveryStep({
         childOutcome: childRes?.outcome ?? null,
         killChildGroup: () => childRes?.childHolder && killGroupFn({ ...childRes.childHolder, bootUuid }, bootUuid),
         isLockTreeDead,
-        reacquireFn: acquireAgentLock,
-        takeoverFn: acquireAgentLock,
+        reacquireFn: acquireRollbackLock,
+        takeoverFn: acquireRollbackLock,
         reclaimOptions,
       });
 
@@ -1537,37 +1539,104 @@ export async function runAgentRecoveryStep({
   // --- Mode 3: COLLECT (finish interrupted finalization after outcome, then collect adoptions) ---
   if (chosen.mode === 'collect') {
     if (chosen.submode === 'finish-finalization') {
-      if (typeof finishFinalizationFn === 'function') {
-        const fin = await finishFinalizationFn({ op, root: realRoot });
-        if (fin?.mismatch) {
-          // Restore any released bans first (T5 «Фазы» / «Готовность»).
-          if (typeof verifyMismatchRestoreFn === 'function') {
-            const restored = await verifyMismatchRestoreFn({ op, root: realRoot });
-            if (!restored?.ok) {
-              updateOperation(realRoot, opId, draft => {
-                draft.outcome = 'pause-restore-failed';
-                draft.reason = 'паузу вернуть не удалось: ' + (restored?.reason ?? '');
-                draft.agentTerminal = true;
-                draft.agentExitReason = draft.reason;
-              });
-              return { mode: 'collect', outcome: 'pause-restore-failed', exitCode: 0 };
-            }
-          }
-          if (op.outcome === 'installed') {
-            recordRollbackIntent(realRoot, opId, {
-              reason: 'не сошлось после записи исхода',
-              publicationNumber: nextRollbackPublicationNumber(realRoot, op),
-            });
-            return { mode: 'rollback', outcome: 'retry', reason: 'не сошлось после записи исхода', exitCode: 1 };
-          }
-          updateOperation(realRoot, opId, draft => {
-            draft.outcome = 'rollback-incomplete';
-            draft.reason = 'возврат не завершён: не сошлось после записи исхода';
-            draft.agentTerminal = true;
-            draft.agentExitReason = draft.reason;
+      let fin;
+      let finHolder = null;
+      try {
+        if (typeof finishFinalizationFn === 'function') {
+          fin = await finishFinalizationFn({ op, root: realRoot });
+        } else {
+          finHolder = acquireAgentLock(op);
+          fin = await finishPostDecisionFinalization({
+            root: realRoot,
+            opId,
+            home: ctx.home ?? os.homedir(),
+            installLock,
+            expectedInstallLockId: finHolder.lockId,
+            isLockTreeDead,
+            readClock,
+            reclaimOptions,
           });
-          return { mode: 'collect', outcome: 'rollback-incomplete', exitCode: 0 };
         }
+      } finally {
+        closeAgentLockFd();
+      }
+      if (fin?.generationChanged) {
+        return { mode: 'noop', generationChanged: true, reason: fin.reason, exitCode: 0 };
+      }
+      if (fin?.controlModified) {
+        if (finHolder) releaseAgentLockIfOwned(installLock, opId, [finHolder.lockId]);
+        updateOperation(realRoot, opId, draft => {
+          draft.reason = fin.reason;
+          draft.agentTerminal = true;
+          draft.agentExitReason = fin.reason;
+        });
+        return { mode: 'collect', outcome: op.outcome, controlModified: true, reason: fin.reason, exitCode: 0 };
+      }
+      if (fin?.pauseRestoreFailed) {
+        if (finHolder) releaseAgentLockIfOwned(installLock, opId, [finHolder.lockId]);
+        updateOperation(realRoot, opId, draft => {
+          draft.outcome = 'pause-restore-failed';
+          draft.reason = fin.reason ?? 'паузу вернуть не удалось';
+          draft.agentTerminal = true;
+          draft.agentExitReason = draft.reason;
+        });
+        return { mode: 'collect', outcome: 'pause-restore-failed', reason: fin.reason, exitCode: 0 };
+      }
+      if (fin?.mismatch) {
+        // Restore any released bans first (T5/T6 «Сбой после решения»).
+        if (typeof verifyMismatchRestoreFn === 'function') {
+          const restored = await verifyMismatchRestoreFn({ op, root: realRoot });
+          if (!restored?.ok) {
+            if (finHolder) releaseAgentLockIfOwned(installLock, opId, [finHolder.lockId]);
+            updateOperation(realRoot, opId, draft => {
+              draft.outcome = 'pause-restore-failed';
+              draft.reason = 'паузу вернуть не удалось: ' + (restored?.reason ?? '');
+              draft.agentTerminal = true;
+              draft.agentExitReason = draft.reason;
+            });
+            return { mode: 'collect', outcome: 'pause-restore-failed', exitCode: 0 };
+          }
+        }
+        if (op.outcome === 'installed') {
+          if (Array.isArray(fin.holders) && fin.holders.length > 0) {
+            if (finHolder) releaseAgentLockIfOwned(installLock, opId, [finHolder.lockId]);
+            updateOperation(realRoot, opId, draft => {
+              draft.outcome = 'rollback-incomplete';
+              draft.reason = 'возврат не завершён: держатель после восстановления запретов';
+              draft.holders = fin.holders;
+              draft.agentTerminal = true;
+              draft.agentExitReason = draft.reason;
+            });
+            return { mode: 'collect', outcome: 'rollback-incomplete', holders: fin.holders, exitCode: 0 };
+          }
+          recordRollbackIntent(realRoot, opId, {
+            reason: fin.reason ?? 'не сошлось после записи исхода',
+            publicationNumber: nextRollbackPublicationNumber(realRoot, op),
+          });
+          // Keep finHolder continuously intact across retry (zero gap!).
+          return { mode: 'rollback', outcome: 'retry', reason: fin.reason ?? 'не сошлось после записи исхода', exitCode: 1 };
+        }
+        if (finHolder) releaseAgentLockIfOwned(installLock, opId, [finHolder.lockId]);
+        updateOperation(realRoot, opId, draft => {
+          draft.outcome = 'rollback-incomplete';
+          draft.reason = 'возврат не завершён: не сошлось после записи исхода';
+          draft.agentTerminal = true;
+          draft.agentExitReason = draft.reason;
+        });
+        return { mode: 'collect', outcome: 'rollback-incomplete', exitCode: 0 };
+      }
+      if (finHolder && !keepLockForCollect) {
+        releaseAgentLockIfOwned(installLock, opId, [finHolder.lockId]);
+      }
+      // If 0 waiting chats after finishing finalization, close and clean up right away!
+      const afterFin = (() => { try { return readOperation(realRoot); } catch { return null; } })();
+      if (afterFin && afterFin.id === opId && afterFin.readyAt && !(afterFin.selected?.sessionIds?.length)) {
+        closeOperation(realRoot, opId, {
+          outcome: afterFin.outcome,
+          exitKind: 'handedOver',
+          collected: true,
+          removeActiveFile: true,
+        });
       }
     }
     if (typeof collectTickFn === 'function') {

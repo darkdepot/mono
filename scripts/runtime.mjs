@@ -1110,7 +1110,7 @@ export function tryDescriptorLock(fd, { exclusive = false, label = "file lock" }
   return true;
 }
 
-export async function withLock(file, action, { reclaim = false, reclaimOptions = null, operationId = null, bootUuid = undefined, adoptedLock = null } = {}) {
+export async function withLock(file, action, { reclaim = false, reclaimOptions = null, operationId = null, bootUuid = undefined, adoptedLock = null, keepOnExit = null } = {}) {
   durableDirectory(path.dirname(file));
   // Gapless adopted lock path (T5 «Передача замка»): child installer verifies transfer
   // instead of creating a new lock, and atomically returns it to live agent on exit.
@@ -1152,12 +1152,6 @@ export async function withLock(file, action, { reclaim = false, reclaimOptions =
     }
   }
 
-  if (reclaim && fs.existsSync(file)) reclaimLock(file, reclaimOptions ?? (operationId ? { callerOperationId: operationId } : {}));
-  if (fs.existsSync(file + ".reclaim")) {
-    if (!(reclaim && recoverStaleReclaimMarker(file + ".reclaim", reclaimOptions ?? {}))) {
-      throw new Error(`operation locked: ${file}.reclaim`);
-    }
-  }
   const processGroup = processGroupOf(process.pid);
   const holder = {
     pid: process.pid,
@@ -1169,26 +1163,46 @@ export async function withLock(file, action, { reclaim = false, reclaimOptions =
     ...(operationId ? { operationId } : {}),
     createdAt: new Date().toISOString(),
   };
-  let fd;
-  try { ({ fd } = createLockFileAtomically(file, holder)); }
-  catch (error) {
-    if (error.code !== "EEXIST") throw error;
-    let heldPid, live = false;
-    try {
-      heldPid = readJson(file).pid;
-      if (Number.isInteger(heldPid) && heldPid > 0) {
-        try { process.kill(heldPid, 0); live = true; } catch (cause) { live = cause.code === "EPERM"; }
-      }
-    } catch {}
-    const locked = new Error(`operation locked: ${file}; ${live ? `live holder ${heldPid}, retry after completion; do not remove its lock` : "holder not confirmed live; establish process state and reconcile before any lock removal"}`);
-    locked.code = "ELOCKED"; throw locked;
+  let fd = null;
+  if (reclaim && fs.existsSync(file)) {
+    // Gapless atomic in-place takeover under .reclaim when replacing a dead lock (T6 «Гибель»):
+    // zero window where the lock file disappears from disk!
+    const taken = reclaimLock(file, {
+      ...(reclaimOptions ?? (operationId ? { callerOperationId: operationId } : {})),
+      replaceWith: holder,
+    });
+    if (taken?.replaced) {
+      fd = taken.fd;
+    }
+  }
+  if (fd === null && fs.existsSync(file + ".reclaim")) {
+    if (!(reclaim && recoverStaleReclaimMarker(file + ".reclaim", reclaimOptions ?? {}))) {
+      throw new Error(`operation locked: ${file}.reclaim`);
+    }
+  }
+  if (fd === null) {
+    try { ({ fd } = createLockFileAtomically(file, holder)); }
+    catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      let heldPid, live = false;
+      try {
+        heldPid = readJson(file).pid;
+        if (Number.isInteger(heldPid) && heldPid > 0) {
+          try { process.kill(heldPid, 0); live = true; } catch (cause) { live = cause.code === "EPERM"; }
+        }
+      } catch {}
+      const locked = new Error(`operation locked: ${file}; ${live ? `live holder ${heldPid}, retry after completion; do not remove its lock` : "holder not confirmed live; establish process state and reconcile before any lock removal"}`);
+      locked.code = "ELOCKED"; throw locked;
+    }
   }
   try {
     if (fs.existsSync(file + ".reclaim")) throw new Error(`operation locked: ${file}.reclaim`);
     return await action(holder);
   } finally {
     try { fs.closeSync(fd); } catch {}
-    try { if (fs.existsSync(file) && readJson(file).lockId === holder.lockId) { fs.unlinkSync(file); syncDir(path.dirname(file)); } } catch {}
+    if (!(typeof keepOnExit === "function" && keepOnExit(file, holder))) {
+      try { if (fs.existsSync(file) && readJson(file).lockId === holder.lockId) { fs.unlinkSync(file); syncDir(path.dirname(file)); } } catch {}
+    }
   }
 }
 export function flags(args) {

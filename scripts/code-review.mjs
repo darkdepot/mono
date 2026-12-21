@@ -15,6 +15,7 @@ import { CODEX_REVIEW_TOOL_OVERRIDES, decodeChildBytes, seedCodexModelCache, wri
 import { namesRemark } from './pr-publications.mjs';
 import { ROUND_LIMIT, helperTiming } from './timing.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
+import { assertDirectLaunchAllowed } from './workbench-holders.mjs';
 
 export const DANGER_CASES = ['data', 'security', 'gate-bypass', 'gate-stall', 'silent-result', 'readiness', 'unknown'];
 const text = value => typeof value === 'string' && value.trim().length > 0;
@@ -1805,8 +1806,12 @@ export async function main(argv) {
   let request;
   try { request = JSON.parse(fs.readFileSync(argv[1], 'utf8')); }
   catch { throw new Error('review request JSON unreadable'); }
+  // M1: direct manual `--request` entry point checks closed-launches mark before starting a model
+  // (never inside collector-driven runReviewRound so in-flight rounds tracked by M3 finish cleanly).
+  const packRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  assertDirectLaunchAllowed({ packRoot });
   // The executable pack, never repository/request code, owns prompts and transports.
-  const record = await runReviewRound({ ...manualReviewInput(request), packRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..') });
+  const record = await runReviewRound({ ...manualReviewInput(request), packRoot });
   console.log(argv.includes('--json') ? JSON.stringify(record, null, 2) : formatReviewReport(record));
   process.exitCode = record.outcome === 'clean' ? 0 : record.outcome === 'not-reviewed' ? 2 : 1;
 }
