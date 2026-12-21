@@ -6847,7 +6847,7 @@ const MACHINE_TOKENS = new Set([
   // MONO-422: installer command/flags; installation behavior lives in its CLI fixtures.
   "scripts/pack-install.mjs", "scripts/pack-install.test.mjs", "--tag", "--profile", "--remove-place", "--watcher-config", "--breaking", "--wave",
   // MONO-881/883/884: pack release verification, CI verification pin, and unified head verification judge.
-  "releaseVerification", "\"releaseVerification\": false", "\"ciVerification\": null", "orchestration.delivery.ciVerification", "scripts/pack-release.mjs", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "scripts/verification-judge.test.mjs", "judgeHeadVerification", "<!-- ci-verification:start -->", "<!-- ci-verification:end -->", "{{ci_verification_check}}", "mono/release-verification", "landing/release-verification/<tree>.json",
+  "releaseVerification", "\"releaseVerification\": false", "\"ciVerification\": null", "orchestration.delivery.ciVerification", "scripts/pack-release.mjs", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "scripts/verification-judge.test.mjs", "scripts/ci-verification-collector.test.mjs", "judgeHeadVerification", "ci wait start", "ci wait end", "waitForReadyChecks", "<!-- ci-verification:start -->", "<!-- ci-verification:end -->", "{{ci_verification_check}}", "mono/release-verification", "landing/release-verification/<tree>.json",
   ...Object.values(ISSUE_STEP_INPUTS).flat(),
   ...Object.values(ISSUE_STEP_COMMANDS).flat(),
   ...Object.entries(ISSUE_DECISION_STEPS).flatMap(([lane, names]) => names.map(name => `issue-${lane}:${name}`)),
@@ -7474,7 +7474,11 @@ function validateLandingSurface() {
   assertIncludes("scripts/verify.mjs", "scripts/pack-release.test.mjs");
   assertIncludes("scripts/verify.mjs", "scripts/ci-verification-pin.test.mjs");
   assertIncludes("scripts/verify.mjs", "scripts/verification-judge.test.mjs");
+  assertIncludes("scripts/verify.mjs", "scripts/ci-verification-collector.test.mjs");
   assertIncludes("HANDBOOK.md", "judgeHeadVerification");
+  assertIncludes("HANDBOOK.md", "ci wait start");
+  assertIncludes("HANDBOOK.md", "ci wait end");
+  assertIncludes("HANDBOOK.md", "waitForReadyChecks");
   for (const token of ["<!-- ci-verification:start -->", "<!-- ci-verification:end -->", "{{ci_verification_check}}"])
     assertIncludes("templates/orchestrator-dispatch.md", token);
   assertIncludes("scripts/settings-defaults.json", "\"releaseVerification\": false");

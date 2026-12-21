@@ -15,7 +15,8 @@ import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { hostRunPool, withHostSlot } from './host-slots.mjs';
 import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
-import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, readCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
+import { readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
@@ -1069,20 +1070,42 @@ function attemptContext(request, pins, head, base) {
   const history = reviewHistory(receipts, { pins: request.pins, head, base, contractDigest, retries: reviewRetries(path.dirname(request.pins.file)), now, sources, ancestor });
   return { contract, contractDigest, history, taskChangeRecords, receipts };
 }
-export async function verifyPreflight(request, live = null, allowPending = false) {
+export async function verifyPreflight(request, live = null, allowPending = false, io = {}) {
   requireThat(!Object.hasOwn(request, 'greptileDecision'), 'worker Greptile decision requires collector decide');
   const pins = checkCollectionRequest(request, { checkHistory: false });
-  if (request.collect !== true) return verifyPreflightBound(request, pins, live, allowPending);
-  const running = beginCollection(request.pins, request.collectionId, pins.hostVerification === true, { gate: true });
+  if (request.collect !== true) return verifyPreflightBound(request, pins, live, allowPending, io);
+  const ciVerified = pins?.ciVerification ? readCiVerified(request.head, pins.ciVerification.check, request.pins) : null;
+  const running = beginCollection(request.pins, request.collectionId, pins.hostVerification === true && !ciVerified, { gate: true });
   try {
     if (running && ownsHostRun(request.evidenceRoot, request.collectionId, request.pins.file))
       throw new RoundWaiting("the collector must recover this collection's interrupted host verification before a gate can resume it");
     assertCollectionNotExecuted(request);
-    return await verifyPreflightBound(request, pins, live, allowPending);
+    return await verifyPreflightBound(request, pins, live, allowPending, io);
   } finally { running?.end(false); }
 }
 
-async function verifyPreflightBound(request, pins, live, allowPending) {
+function recheckRedCiAfterHost(pins, repo, head, io = {}) {
+  if (!pins?.ciVerification) return null;
+  let slug = typeof pins.shipRepo === "string" && pins.shipRepo.trim() ? pins.shipRepo.trim() : null;
+  if (!slug) {
+    try { slug = githubRepo(git(repo, "remote", "get-url", "origin")); } catch { slug = null; }
+  }
+  if (!slug) return null;
+  try {
+    const runs = io.readCiChecks ? io.readCiChecks(slug, head) : readCommitCheckRuns(slug, head);
+    const evaluated = evaluateNamedCheckRuns(runs, pins.ciVerification.check);
+    if (evaluated.state === "completed" && !["success", "skipped", "neutral"].includes(evaluated.conclusion)) {
+      return {
+        conclusion: evaluated.conclusion,
+        runId: evaluated.selected.id,
+        reason: `CI check ${pins.ciVerification.check} on ${head} concluded ${evaluated.conclusion} during host verification; red CI overrides local host pass, fix or manually rerun CI and request again`,
+      };
+    }
+  } catch { /* CI API may be unavailable (the very reason host fallback ran); keep host result */ }
+  return null;
+}
+
+async function verifyPreflightBound(request, pins, live, allowPending, io = {}) {
   if (live) {
     requireThat(request.head === live.head, "preflight request does not match live PR head");
     requireThat(/^[a-f0-9]{40}$/.test(live.baseRefOid ?? ""), "live PR base unavailable");
@@ -1284,12 +1307,21 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       pins, binding: request.pins, remarkChecks: request.remarkChecks, remarkCheck: request.remarkCheck, root: request.root, worktree: repo,
     });
     remarkReuse();
-    let verification = {
-      command: request.verification.command,
-      args: request.verification.args,
-      ...(ciPinned ? { source: hostVerify ? "host" : "worker" } : {}),
-      exitCode: null,
-    };
+    const ciVerified = ciPinned ? readCiVerified(head, pins.ciVerification.check, request.pins) : null;
+    let verification = ciVerified
+      ? {
+          command: request.verification.command,
+          args: request.verification.args,
+          source: "ci",
+          exitCode: 0,
+          ci: { check: ciVerified.check, head: ciVerified.head, runId: ciVerified.runId },
+        }
+      : {
+          command: request.verification.command,
+          args: request.verification.args,
+          ...(ciPinned ? { source: hostVerify ? "host" : "worker" } : {}),
+          exitCode: null,
+        };
     // MONO-481 pinned screenCheck: until the attempt's first spent round the round waits for the host's screen check of
     // this head. Waiting and mismatches are refusals: no round, no reviewer, no host run, never a not-reviewed.
     const hold = () => screenCheckHold({ pins, binding: request.pins, spent: prior.attemptSpent, head });
@@ -1357,8 +1389,8 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     const reviewContextDigest = () => canonical({ contractDigest, spent: prior.spent, notReviewed: prior.notReviewed,
       record: prior.record ?? null, taskChanges: taskChangeRecords ?? [], cleanHead: postCleanOf(prior, attemptReceipts).cleanHead });
     let parallelReview = null, parallelReviewDigest = null;
-    // Skipped only where the answer is the blocked refusal anyway (not-reviewed twice, no stored round to reuse).
-    if (hostVerify && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
+    // Skipped when CI verification already proved this exact head (U7/U8) or where the answer is blocked anyway.
+    if (hostVerify && !ciVerified && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
       const mono = standardMono(pins);
       const passed = mono && pins.release && releasePass(evidenceRoot, request.pins, head, base, pins);
       if (passed) verification = { ...passed.verification, ...(ciPinned ? { source: "host" } : {}), reusedFrom: passed.runId };
@@ -1403,12 +1435,22 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       { head, base, pins: request.pins, verification, ...(workerCheck ? { workerVerification: workerCheck } : {}) },
       { head, base, pins, binding: request.pins, expectedVerification: request.verification },
     );
+    // MONO-885 (U8): when host verification ran as fallback on a CI-pinned attempt, re-read CI before accepting it;
+    // a red CI check on the same head wins over the local host pass.
+    const redCiAfterHost = ciPinned && verification.source === "host" && verificationVerdict.ok
+      ? recheckRedCiAfterHost(pins, repo, head, io)
+      : null;
     if (verification.busy !== undefined) review = refuse(verification.busy);
     else if (!consistency.passed) review = refuse(`collection consistency failed: ${consistency.error}`);
     else if (screen) review = refuse(screen.reason);
     else if (freeze) review = refuse(freeze.reason);
     else if (hostVerify && verification.host !== true && verification.source !== "ci") review = refuse(blockedTwice(prior));
-    else if (verification.host && !verificationVerdict.ok) review = refuse(verificationVerdict.reason);
+    else if (verification.host && !verificationVerdict.ok) {
+      review = refuse(ciPinned && verification.error
+        ? `host verification unavailable and worker verification is not allowed: ${verification.error}`
+        : verificationVerdict.reason);
+    }
+    else if (redCiAfterHost) review = refuse(redCiAfterHost.reason);
     else if (ciPinned && !hostVerify && !verificationVerdict.ok) review = refuse(verificationVerdict.reason);
     else if (prior.reuse) {
       const reusedRecord = hasOpenCi(prior.reuse.review.record) ? dropGreenCiFindings(prior.reuse.review.record, loadHeadChecks(), head) : prior.reuse.review.record;
@@ -1437,6 +1479,13 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       }
       if (latestDigest && latestDigest !== contractDigest) {
         review = refuse("the task changed after this review round («Изменение задачи»); request a new round on this head");
+        spentGroups = null;
+      }
+    }
+    if (ciPinned && (verification.source === "host" || verification.source === "worker") && review.outcome !== "refused" && review.outcome !== "not-reviewed") {
+      const lateRedCi = recheckRedCiAfterHost(pins, repo, head, io);
+      if (lateRedCi) {
+        review = refuse(lateRedCi.reason);
         spentGroups = null;
       }
     }
@@ -1643,7 +1692,7 @@ function solelyGreptile(name, snapshot) {
   return matching.length > 0 && matching.every(greptileAppCheck);
 }
 
-function requiredShipChecks(snapshot, policy = {}) {
+export function requiredShipChecks(snapshot, policy = {}) {
   const extraBots = policy.botChecks ?? [];
   const restored = [];
   if (extraBots.length && Array.isArray(snapshot.rules?.unenforcedChecks) && Array.isArray(snapshot.checks) &&

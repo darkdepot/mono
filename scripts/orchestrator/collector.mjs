@@ -5,11 +5,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { atomicJson, changedPaths, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
-import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches } from "../review-rounds.mjs";
+import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, readCiFallback, writeCiFallback, writeCiVerified, clearCiVerified } from "../review-rounds.mjs";
+import { readCommitCheckRuns, evaluateNamedCheckRuns } from "./landing-guard.mjs";
 
 import { readBaseConfig } from '../settings.mjs';
 import { decisionFile, greptileDecisionBinding, greptileDecisionInput, greptileRequestFile, publishGreptileCall, publishGreptileDecision } from '../greptile-ship.mjs';
-import { ghJson, pushesTo } from '../pr-publications.mjs';
+import { ghJson, githubRepo, pushesTo } from '../pr-publications.mjs';
 
 export function releaseTextOnly(worktree, base, head) {
   return changedPaths(worktree, base, head).every(file => {
@@ -78,7 +79,254 @@ const lockPath = ({ root, issue, attempt }) => collectorLock(root, issue, attemp
 const logPath = ({ root, issue, attempt }) => path.join(root, "reports", `${issue}-collector-a${attempt}.log`);
 const noted = new Map();
 const hostCheckpoints = new WeakMap();
+const ciNextPoll = new Map();
+export const CI_API_SILENCE_MS = 2 * 60_000;
+const CI_POLL_INTERVAL_MS = 15_000;
+const CI_FALLBACK_CONCLUSIONS = new Set(["skipped", "neutral"]);
 function log(options, text) { fs.appendFileSync(logPath(options), `${new Date().toISOString()} ${text}\n`); }
+
+function ciRepoFor(entry, pins) {
+  const origin = originUrl(entry.worktree);
+  const repo = typeof pins.shipRepo === "string" && pins.shipRepo.trim() ? pins.shipRepo.trim() : githubRepo(origin);
+  if (!repo || !pushesTo(origin, repo)) throw new Error("CI wait: PR repository differs from attempt origin");
+  return repo;
+}
+
+function defaultReadPrHead(repo, branch, json = ghJson) {
+  const prs = json("pr", "list", "--repo", repo, "--head", branch, "--state", "open",
+    "--json", "number,headRefOid,isCrossRepository").filter(pr => !pr.isCrossRepository);
+  if (!prs.length) return null;
+  if (prs.length !== 1) throw new Error("ambiguous open PR for attempt branch");
+  return prs[0].headRefOid;
+}
+
+function defaultCheckGitRemote(worktree, baseRef) {
+  const ref = execFileSync("git", ["rev-parse", "--symbolic-full-name", baseRef], { cwd: worktree, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const remote = ref.startsWith("refs/remotes/")
+    ? execFileSync("git", ["remote"], { cwd: worktree, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim().split("\n")
+        .sort((a, b) => b.length - a.length).find(name => name && ref.startsWith(`refs/remotes/${name}/`)) ?? "origin"
+    : "origin";
+  execFileSync("git", ["ls-remote", "--exit-code", remote, "HEAD"], {
+    cwd: worktree, encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function ciWaitFile(evidenceRoot, head) {
+  const root = fs.realpathSync(evidenceRoot);
+  const dir = path.join(root, "ci-wait");
+  const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (stat && (stat.isSymbolicLink() || !stat.isDirectory())) throw new Error(`ci-wait: symlink or non-directory: ${dir}`);
+  if (!stat) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, `${head}.json`);
+  const fstat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (fstat && (fstat.isSymbolicLink() || !fstat.isFile())) throw new Error(`ci-wait: symlink or non-file: ${file}`);
+  return file;
+}
+
+function loadOrInitCiWait(evidenceRoot, { head, repo, check, waitSec, nowMs }) {
+  const file = ciWaitFile(evidenceRoot, head);
+  if (fs.existsSync(file)) {
+    const saved = readJson(file);
+    if (saved?.head === head && saved.repo === repo && saved.check === check &&
+        Number.isFinite(Date.parse(saved.firstObservedAt))) {
+      // Preserve firstObservedAt across restarts; compute deadline from first observation (never extended).
+      const deadlineAt = new Date(Date.parse(saved.firstObservedAt) + waitSec * 1000).toISOString();
+      return { file, state: { ...saved, waitSec, deadlineAt, startedCollections: Array.isArray(saved.startedCollections) ? saved.startedCollections : [] } };
+    }
+  }
+  const firstObservedAt = new Date(nowMs).toISOString();
+  const state = {
+    head,
+    repo,
+    check,
+    waitSec,
+    firstObservedAt,
+    deadlineAt: new Date(nowMs + waitSec * 1000).toISOString(),
+    apiSilentSince: null,
+    startedCollections: [],
+  };
+  atomicJson(file, state);
+  return { file, state };
+}
+
+// MONO-885 (U7, U8, U10): wait for pinned CI check on the exact requested head BEFORE beginCollection,
+// keeping the collection unregistered and host verification slots free while CI runs.
+export async function waitCiBeforeCollection(options, entry, admission, pins, io = {}) {
+  const request = admission.request;
+  const head = request.head;
+  const ciPin = pins.ciVerification;
+  const evidenceRoot = validateEvidenceGrants(request.evidenceRoot, [request.root, request.worktree, ...request.workerWritableRoots, ...entry.workerWritableRoots]);
+  fs.mkdirSync(evidenceRoot, { recursive: true, mode: 0o700 });
+  const now = () => (io.now ? io.now() : Date.now());
+  const apiSilenceMs = io.apiSilenceMs ?? options.ciApiSilenceMs ?? CI_API_SILENCE_MS;
+  const pollIntervalMs = io.pollIntervalMs ?? options.ciPollMs ?? CI_POLL_INTERVAL_MS;
+  const repo = io.repo ?? ciRepoFor(entry, pins);
+  const readPrHead = io.readPrHead ?? (() => defaultReadPrHead(repo, pins.branch, io.json));
+  const readChecks = io.readChecks ?? (() => readCommitCheckRuns(repo, head, io.readPage ? { readPage: io.readPage } : {}));
+  const checkGitRemote = io.checkGitRemote ?? (() => defaultCheckGitRemote(entry.worktree, pins.baseRef));
+
+  const endWait = (outcome) => {
+    ciNextPoll.delete(admission.collectionId);
+    log(options, `ci wait end ${head} ${outcome}`);
+  };
+
+  const handleFallback = (code, reason) => {
+    clearCiVerified(head, entry.pins);
+    if (pins.hostVerification === true) {
+      if (io.hostAvailable && !io.hostAvailable()) {
+        endWait("fallback-unavailable");
+        return { action: "refuse", reason: `CI fallback (${reason}): host verification unavailable and worker verification is not allowed` };
+      }
+      endWait(`fallback-host-${code}`);
+      return { action: "host-fallback", reason };
+    }
+    const existing = readCiFallback(head, entry.pins);
+    if (existing && request.workerVerification) {
+      endWait(`fallback-worker-ready-${code}`);
+      return { action: "worker-fallback-ready", reason };
+    }
+    if (existing && !request.workerVerification) {
+      endWait("fallback-unavailable");
+      return { action: "refuse", reason: `CI fallback (${reason}): host verification is disabled and workerVerification is missing; run full verification and request ${head} with workerVerification {head, exitCode: 0}` };
+    }
+    writeCiFallback(head, reason, entry.pins);
+    endWait(`fallback-worker-${code}`);
+    return { action: "refuse", reason: `CI fallback (${reason}): run full verification on ${head} and send a new round request with workerVerification {head, exitCode: 0}` };
+  };
+
+  // Worker fallback retry: this attempt has no hostVerification, fallback was already recorded for this exact head,
+  // and the worker sent its new request with workerVerification. Do not re-wait waitSec; only verify head/red CI.
+  if (!pins.hostVerification && request.workerVerification && readCiFallback(head, entry.pins)) {
+    try {
+      const liveHead = await readPrHead();
+      if (liveHead && liveHead !== head) {
+        clearCiVerified(head, entry.pins);
+        return { action: "refuse", reason: `PR head moved to ${liveHead}; request for ${head} is stale, request the new head` };
+      }
+    } catch { /* API may still be unavailable; proceed with recorded fallback */ }
+    try {
+      const runs = await readChecks();
+      const evaluated = evaluateNamedCheckRuns(runs, ciPin.check);
+      if (evaluated.state === "completed" && evaluated.conclusion !== "success" && !CI_FALLBACK_CONCLUSIONS.has(evaluated.conclusion)) {
+        clearCiVerified(head, entry.pins);
+        return { action: "refuse", reason: `CI check ${ciPin.check} on ${head} concluded ${evaluated.conclusion}; fix or manually rerun CI and request again` };
+      }
+    } catch { /* API may still be unavailable; proceed with recorded fallback */ }
+    clearCiVerified(head, entry.pins);
+    return { action: "worker-fallback-ready", reason: "recorded CI fallback" };
+  }
+
+  const nowMs = now();
+  const { file, state } = loadOrInitCiWait(evidenceRoot, { head, repo, check: ciPin.check, waitSec: ciPin.waitSec, nowMs });
+  if (!state.startedCollections.includes(admission.collectionId)) {
+    state.startedCollections = [...state.startedCollections, admission.collectionId];
+    atomicJson(file, state);
+    log(options, `ci wait start ${head}`);
+  }
+
+  const nextAt = ciNextPoll.get(admission.collectionId) ?? 0;
+  if (pollIntervalMs > 0 && nowMs < nextAt) {
+    throw new RoundWaiting(`waiting for CI check ${ciPin.check} on ${head}`);
+  }
+  ciNextPoll.set(admission.collectionId, nowMs + pollIntervalMs);
+
+  const deadlineMs = Date.parse(state.deadlineAt);
+  const recordApiSilence = (errMsg) => {
+    const checkNow = now();
+    if (!state.apiSilentSince) {
+      state.apiSilentSince = new Date(checkNow).toISOString();
+      atomicJson(file, state);
+    }
+    const silentFor = checkNow - Date.parse(state.apiSilentSince);
+    if (silentFor >= apiSilenceMs) {
+      return handleFallback("api-silent", `check-runs API silent for ${Math.round(silentFor / 1000)}s: ${errMsg}`);
+    }
+    if (checkNow >= deadlineMs) {
+      return handleFallback("deadline", `CI check ${ciPin.check} unavailable at ${ciPin.waitSec}s deadline: ${errMsg}`);
+    }
+    throw new RoundWaiting(`waiting for CI check-runs API on ${head} (${errMsg})`);
+  };
+
+  let prHead;
+  try {
+    prHead = await readPrHead();
+  } catch (error) {
+    // Distinguish whole GitHub unreachable (fail on git fetch as before, U8) from API-only silence.
+    try {
+      await checkGitRemote();
+    } catch {
+      clearCiVerified(head, entry.pins);
+      endWait("github-unreachable");
+      return { action: "github-unreachable", reason: error.message };
+    }
+    return recordApiSilence(error.message);
+  }
+
+  if (prHead && prHead !== head) {
+    clearCiVerified(head, entry.pins);
+    endWait("head-changed");
+    return { action: "refuse", reason: `PR head moved to ${prHead}; request for ${head} is stale, request the new head` };
+  }
+  if (!prHead) {
+    if (now() >= deadlineMs) {
+      return handleFallback("deadline", `no open PR found for ${head} at ${ciPin.waitSec}s deadline`);
+    }
+    throw new RoundWaiting(`waiting for open PR on ${head} for CI check ${ciPin.check}`);
+  }
+
+  let runs;
+  try {
+    runs = await readChecks();
+  } catch (error) {
+    try {
+      await checkGitRemote();
+    } catch {
+      clearCiVerified(head, entry.pins);
+      endWait("github-unreachable");
+      return { action: "github-unreachable", reason: error.message };
+    }
+    return recordApiSilence(error.message);
+  }
+  if (state.apiSilentSince !== null) {
+    state.apiSilentSince = null;
+    atomicJson(file, state);
+  }
+
+  const evaluated = evaluateNamedCheckRuns(runs, ciPin.check);
+  if (evaluated.state === "completed") {
+    // Re-verify PR head on terminal CI outcome (U8: head checked on every outcome).
+    try {
+      const liveHead = await readPrHead();
+      if (liveHead !== head) {
+        clearCiVerified(head, entry.pins);
+        if (liveHead) {
+          endWait("head-changed");
+          return { action: "refuse", reason: `PR head moved to ${liveHead}; request for ${head} is stale, request the new head` };
+        }
+        endWait("pr-closed");
+        return { action: "refuse", reason: `no open PR found for ${head}` };
+      }
+    } catch { /* keep already-confirmed head if second read blips */ }
+
+    if (evaluated.conclusion === "success") {
+      writeCiVerified(head, { check: ciPin.check, runId: evaluated.selected.id }, entry.pins);
+      endWait("success");
+      return { action: "ci-verified", runId: evaluated.selected.id };
+    }
+    if (CI_FALLBACK_CONCLUSIONS.has(evaluated.conclusion)) {
+      return handleFallback(evaluated.conclusion, `CI check ${ciPin.check} concluded ${evaluated.conclusion} on ${head}`);
+    }
+    clearCiVerified(head, entry.pins);
+    fs.rmSync(file, { force: true });
+    endWait(`red-${evaluated.conclusion}`);
+    return { action: "refuse", reason: `CI check ${ciPin.check} on ${head} concluded ${evaluated.conclusion}; fix or manually rerun CI and request again` };
+  }
+
+  if (now() >= deadlineMs) {
+    return handleFallback("deadline", `CI check ${ciPin.check} ${evaluated.state} at ${ciPin.waitSec}s deadline on ${head}`);
+  }
+  throw new RoundWaiting(`waiting for CI check ${ciPin.check} (${evaluated.state}) on ${head}`);
+}
 // Repeated attention for the same subject is logged once per collector process.
 function attention(options, subject, text) {
   if (noted.get(subject) === text) return;
@@ -249,7 +497,7 @@ catch (error) { console.error(error); process.exitCode = 1; }`;
   if (!answer) throw new Error("gate terminated without an answer; retain history for reconciliation");
   return answer;
 }
-async function collection(options, entry, admission, pins, running) {
+async function collection(options, entry, admission, pins, running, { useHost = pins.hostVerification === true } = {}) {
   const request = admission.request;
   const evidenceRoot = validateEvidenceGrants(request.evidenceRoot, [request.root, request.worktree, ...request.workerWritableRoots, ...entry.workerWritableRoots]);
   const headLock = path.join(evidenceRoot, `${request.head}.collect.lock`);
@@ -299,7 +547,7 @@ async function collection(options, entry, admission, pins, running) {
       ...(prior?.reviewers ? { reviewers: prior.reviewers } : {}) });
     log(options, `collection ${admission.collectionId} launch ${launches + 1}`);
     let gate;
-    const observed = pins.hostVerification === true ? {} : null;
+    const observed = useHost ? {} : null;
     if (observed) hostCheckpoints.set(options, { observed, admission, started });
     try { gate = await runGate(options, { ...request, collect: true }, running, null, started, observed); }
     catch (error) {
@@ -336,7 +584,7 @@ async function collection(options, entry, admission, pins, running) {
   }
   return { receipt: found.file, receiptDigest: digest(found.envelope), gate, cleanReceipt };
 }
-async function runRound(options, entry, admission) {
+async function runRound(options, entry, admission, io = {}) {
   if (admission.refusal !== null && admission.refusal !== undefined) {
     recordResult(options.root, options.issue, options.attempt, admission, { status: "refused", reason: admission.refusal });
     log(options, `round ${admission.ordinal} ${admission.collectionId}: refused: ${admission.refusal}`);
@@ -346,9 +594,26 @@ async function runRound(options, entry, admission) {
   try {
     const pins = effectivePins(entry);
     if (pins.liveRun === true) writeLiveRunRequest(admission.request.head, entry.pins, admission.collectionId);
-    running = beginCollection(admission.request.pins, admission.collectionId, pins.hostVerification === true);
+    let useHost = pins.hostVerification === true;
+    const startedFile = path.join(options.root, "consumed", `${options.issue}-a${options.attempt}`, "collections", `${admission.collectionId}.json`);
+    const alreadyEnteredCollection = fs.existsSync(startedFile) ||
+      ownsHostRun(admission.request.evidenceRoot, admission.collectionId, admission.request.pins?.file);
+    if (pins.ciVerification && !historyReceipt(admission.request)) {
+      if (alreadyEnteredCollection) {
+        if (readCiVerified(admission.request.head, pins.ciVerification.check, entry.pins)) useHost = false;
+      } else {
+        const ci = await waitCiBeforeCollection(options, entry, admission, pins, io);
+        if (ci.action === "refuse") {
+          recordResult(options.root, options.issue, options.attempt, admission, { status: "refused", reason: ci.reason });
+          log(options, `round ${admission.ordinal} ${admission.collectionId}: refused: ${ci.reason}`);
+          return;
+        }
+        if (ci.action === "ci-verified") useHost = false;
+      }
+    }
+    running = beginCollection(admission.request.pins, admission.collectionId, useHost);
     let evidence, keepGate = false;
-    try { evidence = await collection(options, entry, admission, pins, running); }
+    try { evidence = await collection(options, entry, admission, pins, running, { useHost }); }
     catch (error) { keepGate = error instanceof GateAlive; throw error; }
     finally { running.end(keepGate); }
     recordResult(options.root, options.issue, options.attempt, admission, { status: "done", ...evidence });
@@ -366,7 +631,7 @@ async function runRound(options, entry, admission) {
 // collection, missing evidence or restart bypasses this hint immediately.
 const decided = new WeakMap();
 export async function collectOnce(options, io = {}) {
-  await collectRound(options);
+  await collectRound(options, io);
   const { root, issue, attempt } = options;
   const clean = cleanRounds(readLedger(root, issue, attempt));
   if (!clean.length) return;
@@ -407,7 +672,7 @@ export async function collectOnce(options, io = {}) {
   }
 }
 
-async function collectRound(options) {
+async function collectRound(options, io = {}) {
   // A prior pass can leave a gate or its host group alive. Retry its checkpoint before
   // reading the registry, which is not a witness to whether that host run finished.
   const checkpoint = hostCheckpoints.get(options);
@@ -424,7 +689,7 @@ async function collectRound(options) {
   }
   const entry = registryEntry(options.root, options.issue, options.attempt);
   const open = inFlight(readLedger(options.root, options.issue, options.attempt));
-  if (open.length) return runRound(options, entry, open[0].admission);
+  if (open.length) return runRound(options, entry, open[0].admission, io);
   const name = roundRequestName(options.issue, options.attempt);
   const files = [path.join(options.root, "reports", name), path.join(entry.worktree, ".orchestrator", name)].filter(file => fs.existsSync(file));
   if (!files.length) return;
@@ -447,7 +712,7 @@ async function collectRound(options) {
     attention(options, "request", error.message); return;
   }
   log(options, `admitted round ${admitted.admission.ordinal} ${admitted.admission.collectionId}`);
-  return runRound(options, entry, admitted.admission);
+  return runRound(options, entry, admitted.admission, io);
 }
 export async function collectorStart(options) {
   registryEntry(options.root, options.issue, options.attempt);

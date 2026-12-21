@@ -1391,6 +1391,51 @@ export function readCiFallback(head, binding) {
   } catch { return null; }
 }
 
+function ciVerifiedFile(binding, head, create = false) {
+  if (!liveRunSha.test(head ?? "")) throw new Error("ci-verified: head must be a full commit SHA");
+  if (!path.isAbsolute(binding?.file ?? "") || !/^[a-f0-9]{64}$/.test(binding?.digest ?? ""))
+    throw new Error("ci-verified: launch pins binding {file, digest} required");
+  const dir = attemptLedgerDir(binding.file, "ci-verified", create, "ci-verified");
+  return dir && path.join(dir, `${head}.json`);
+}
+
+// MONO-885 (U7/U8): host-owned record carrying the collector's confirmed green CI proof for one head
+// into gate.mjs without altering the admitted round request digest.
+export function writeCiVerified(head, { check, runId }, binding) {
+  if (!nonEmpty(check)) throw new Error("ci-verified: non-empty check name required");
+  if (!Number.isSafeInteger(runId) || runId <= 0) throw new Error("ci-verified: positive integer runId required");
+  const file = ciVerifiedFile(binding, head, true);
+  noSymlink(file);
+  atomicJson(file, {
+    head,
+    check: check.trim(),
+    runId,
+    pins: { file: binding.file, digest: binding.digest },
+    recordedAt: new Date().toISOString(),
+  });
+  return file;
+}
+
+export function readCiVerified(head, check, binding) {
+  try {
+    if (!nonEmpty(check) || !binding?.file || !binding?.digest) return null;
+    const result = readRegular(ciVerifiedFile(binding, head));
+    return result?.head === head && result.check === check &&
+      Number.isSafeInteger(result.runId) && result.runId > 0 &&
+      canonical(result.pins) === canonical(binding) &&
+      Number.isFinite(Date.parse(result.recordedAt))
+      ? result
+      : null;
+  } catch { return null; }
+}
+
+export function clearCiVerified(head, binding) {
+  try {
+    const file = ciVerifiedFile(binding, head, false);
+    if (file) fs.rmSync(file, { force: true });
+  } catch { /* ignore absent ledger */ }
+}
+
 // Completed (spent) review rounds of this attempt in the receipt history; unreadable files are not rounds.
 export function spentRounds(evidenceRoot, pinsFile) {
   const history = path.join(evidenceRoot, "history");
