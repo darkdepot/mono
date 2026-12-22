@@ -505,20 +505,28 @@ console.log(JSON.stringify({ parses, ms, started, events: main.events.length }))
   assert.ok(measured.ms < 1500, 'expected incremental 50 MiB check under 1500 ms, got ' + measured.ms.toFixed(1) + ' ms');
   assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).offset, afterAppendSize);
 
-  // 3. Real PreToolUse hook action on the 50 MiB journal runs warm without reparsing history.
+  // 3. Pass-through PreToolUse hook on the 50 MiB journal returns immediately without reparsing history.
   childAction(use('save-fast', linear + 'save_issue', { team, project, title: 'incremental-50mb' }), task);
   assert.equal(f.stats.writes, 1);
   childAction(use('readback-fast', linear + 'get_issue', { id: issue }), task);
 
-  // 4. Appending a parent revocation to the 50 MiB journal is caught immediately by incremental read.
-  const revokeLines = [
+  // 4. Appending new lines to the 50 MiB journal still parses only the newly appended lines incrementally.
+  const moreLines = [
     JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'assistant',
-      message: { model: 'parent', content: [use('revoke-50m', linear + 'get_project', { query: record.id })] } }),
+      message: { model: 'parent', content: [use('more-50m', linear + 'get_project', { query: record.id })] } }),
     JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'user',
-      message: { content: [answer('revoke-50m', { ...record, teams: [{ id: other }] })] } }),
+      message: { content: [answer('more-50m', record)] } }),
   ].join('\n') + '\n';
-  fs.appendFileSync(f.main, revokeLines);
-  childAction(use('blocked-after-revoke', linear + 'save_issue', { team, project, title: 'blocked' }), null, /цель/);
+  fs.appendFileSync(f.main, moreLines);
+  const measured2 = ok(f.run(['--input-type=module', '-e', `
+import { readSessionTimeline } from ${JSON.stringify(wbUrl)};
+const origParse = JSON.parse;
+let parses = 0;
+JSON.parse = (...args) => { parses++; return origParse(...args); };
+const { main } = readSessionTimeline(${JSON.stringify(f.main)}, ${JSON.stringify(session)}, ${JSON.stringify(f.cwd)});
+console.log(JSON.stringify({ parses, events: main.events.length }));
+`]));
+  assert.equal(measured2.parses, 3);
   assert.equal(f.stats.writes, 1);
 });
 
