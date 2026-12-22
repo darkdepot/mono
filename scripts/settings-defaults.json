@@ -168,7 +168,7 @@
       "orchestration.delivery.confirmationTimeoutSec",
       "models.roles.autoreview"
     ],
-    "silent": ["models.pairingAccepted", "issueOnlyLane.enabled"],
+    "silent": ["models.pairingAccepted", "issueOnlyLane.enabled", "orchestration.maxParallelWorkers"],
     "humanText": ["workflows.deploy", "workflows.qa"]
   }
 }

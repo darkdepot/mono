@@ -5,14 +5,13 @@
 
 До capture-criteria и любой записи кода — одна проверка старта:
 без диспатча `node <pack-root>/scripts/idea-gate.mjs check --mode approved --snapshot <dir> --config <path>`;
-с диспатчем handshake при переходах, иначе start gate. Установленный пак,
+с диспатчем — start gate и сразу к работе (двухфазный handshake только если диспатч явно передал `gates`). Установленный пак,
 свежий снимок. Отказ/ненулевой код/не `pass`: нет входа `blocked`, целостность
 `needs-human`. Утверждение из контекста/фикстуры отказ не заменяет; legacy-migrate
 не допуск. Отчёт остановки в файл и сессию, публикация по worker-contract.
 Чужая задача/проект в снимке или утверждении — `needs-human` до кода/захвата.
 
-Диспатч: Two-Phase Dispatch Handshake/Resume по worker-contract; после переходов
-Delivery/read-back без повтора identity, иначе текущее состояние. Самостоятельно:
+Диспатч: прямой старт по `worker-contract` (без паузы на подтверждение; при явных legacy `gates` — ack/read-back). Самостоятельно:
 утверждённый пакет/старт, Ready (старый Discovery без Ready) → Delivery,
 mono:check delivery/read-back; issue-only-lane: только Issue → started/read-back.
 

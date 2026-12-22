@@ -100,9 +100,11 @@ export function startGate(request, { beforeSpawn = false } = {}) {
       Number.isInteger(request.attempt) && request.attempt > 0, 'invalid startup dispatch binding');
     const file = path.join(request.root, 'dispatch', `${request.issue}-a${request.attempt}`, 'pins.json');
     requireThat(request.pins?.file === file && sha256File(file) === request.pins.digest, 'stale dispatch pins');
-    const registry = readJson(path.join(request.root, 'workers.json')), entry = registry[request.issue];
+    const workersFile = path.join(request.root, 'workers.json');
+    const registry = fs.existsSync(workersFile) ? readJson(workersFile) : {}, entry = registry[request.issue];
     const attemptsFile = path.join(request.root, 'attempts.json');
-    const used = fs.existsSync(attemptsFile) ? readJson(attemptsFile)[request.issue] ?? 0 : 0;
+    const attemptsUsed = fs.existsSync(attemptsFile) ? readJson(attemptsFile)[request.issue] ?? 0 : 0;
+    const used = Math.max(attemptsUsed, Number.isInteger(entry?.attempt) ? entry.attempt : 0);
     if (beforeSpawn) {
       requireThat(used + 1 === request.attempt && (!entry || entry.attempt < request.attempt), 'stale dispatch attempt');
       pins = readJson(file);

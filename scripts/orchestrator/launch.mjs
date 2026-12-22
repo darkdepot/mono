@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
-import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { decisionRoots, evidenceStorage, implicitWorkerGrants, localGrantStamp, productCatalogsFile, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
 import { startGate, issuePasses, progressStop } from "../gate.mjs";
 import crypto from "node:crypto";
@@ -48,8 +48,30 @@ export function checkCodexCompatibility({ root, monoRoot = null, home = os.homed
   return { allowed: true };
 }
 
+export const attemptLockFile = (root, issue) => path.join(root, "locks", `${issue}.lock`);
+export const workersLockFile = root => path.join(root, "workers.lock");
+export function readRegistrySafe(root) {
+  const file = path.join(root, "workers.json");
+  return fs.existsSync(file) ? readJson(file) : {};
+}
+export function updateRegistryFiles(root, action) {
+  return withLockSync(workersLockFile(root), action);
+}
+export function isLiveRegisteredWorker(entry) {
+  if (!entry || !Number.isInteger(entry.pid) || entry.pid <= 0) return false;
+  try { process.kill(entry.pid, 0); }
+  catch (error) { if (error.code !== "EPERM") return false; }
+  if (entry.procStart) {
+    const currentStart = processStart(entry.pid);
+    if (currentStart && currentStart !== entry.procStart) return false;
+  }
+  return true;
+}
+
 export function guard(root, resume = false, options = {}) {
-  const control = readJson(path.join(root, "control.json"));
+  const controlFile = path.join(root, "control.json");
+  if (!fs.existsSync(controlFile)) return;
+  const control = readJson(controlFile);
   if (control.halt !== undefined && typeof control.halt !== "boolean") throw new Error("control.halt must be boolean");
   if (control.halt === true) {
     // «Возврат процесса» (T5): installer-tagged halt (control.operationId) is bypassed read-only
@@ -67,21 +89,6 @@ export function guard(root, resume = false, options = {}) {
       throw new Error("halt: new spawns and resumes are disabled; running workers are untouched");
     }
   }
-  if (control.state !== "active" && !(resume && control.state === "draining")) throw new Error(`control state ${control.state} refuses ${resume ? "resume" : "spawn"}`);
-}
-export function requireWatcher(root) {
-  try {
-    const pulse = readJson(path.join(root, "watcher.json")), beat = Date.parse(pulse.beatAt), now = Date.now();
-    if (!Number.isSafeInteger(pulse.pid) || pulse.pid <= 0 || typeof pulse.procStart !== "string" || !pulse.procStart.trim() ||
-        typeof pulse.packVersion !== "string" || !pulse.packVersion.trim() || !Number.isFinite(Date.parse(pulse.startedAt)) ||
-        !Number.isFinite(pulse.intervalSec) || pulse.intervalSec <= 0 || !Number.isFinite(beat) ||
-        beat > now + 1000 || now - beat > 3 * pulse.intervalSec * 1000) throw new Error("missing or stale pulse");
-    process.kill(pulse.pid, 0);
-    if (processStart(pulse.pid) !== pulse.procStart) throw new Error("watcher process changed");
-  } catch {
-    const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
-    throw new Error(`watcher-required: start node ${quote(path.join(runtimePackRoot(), "scripts/watch-workers.mjs"))} --root ${quote(root)}`);
-  }
 }
 export async function checkWorkerRequest(request, role, budget) {
   if (!path.isAbsolute(request.root ?? "") || !/^[A-Z][A-Z0-9]*-\d+$/.test(request.issue)) throw new Error("root/issue required");
@@ -94,7 +101,7 @@ export async function checkWorkerRequest(request, role, budget) {
   }
 }
 function deliveryLaunch(request, transport) {
-  const handshake = request.handshake ?? "resume", profile = request.profile ?? "full";
+  const handshake = request.handshake ?? "direct", profile = request.profile ?? "full";
   if (!transport.handshakeModes.includes(handshake)) throw new Error(transport.transport + " requires handshake " + transport.handshakeModes.join(" or "));
   if (!["short", "full"].includes(profile)) throw new Error("invalid profile");
   if (profile === "short" && (!["tiny", "standard"].includes(request.risk) || request.critical !== null ||
@@ -271,7 +278,7 @@ async function stopClaudeStartup(group, procStart) {
 }
 async function launchTransport(root, entry, prompt, resume, prepared, lifecycle = {}) {
   const registryPath = path.join(root, "workers.json");
-  const readRegistry = () => readJson(registryPath);
+  const readRegistry = () => readRegistrySafe(root);
   const roots = lifecycle.validatedRoots ?? effectiveGrants(entry, root);
   let gateAckDigest = null;
   if (resume && entry.thread_id && entry.gates?.length) {
@@ -320,7 +327,6 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
         ...(entry.packRoot ? { MONO_BOUND_PACK_ROOT: entry.packRoot } : {}),
         ...(piped ? { MONO_WORKER_JOURNAL_IDENTITY: JSON.stringify({ issue: entry.issue, attempt: entry.attempt, thread_id: entry.thread_id }) } : {}) } };
     guard(root, resume);
-    requireWatcher(root);
     if (!stageStartup) lifecycle.beforeSpawn?.();
     child = spawn(command, args, options);
     await new Promise((resolve, reject) => { child.once("spawn", () => { spawned = true; resolve(); }); child.once("error", reject); });
@@ -351,22 +357,26 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
       throw error;
     }
   }
-  const registry = readRegistry();
-  registry[entry.issue].pid = child.pid; registry[entry.issue].last_activity_at = new Date().toISOString();
-  if (transport.assertStopped) registry[entry.issue].processGroup = child.pid;
   const procStart = processStart(child.pid);
-  registry[entry.issue].procStart = procStart;
-  registry[entry.issue].procStartEpoch = processStartEpoch(child.pid);
-  Object.assign(registry[entry.issue], { logOffset, stderrOffset });
-  const pendingResume = resume && entry.thread_id
-    ? { pid: child.pid, thread_id: entry.thread_id, registeredAt: registry[entry.issue].last_activity_at, gateAckDigest, logOffset }
-    : null;
-  if (pendingResume && !transport.verifyIdentity) registry[entry.issue].last_resume = pendingResume;
-  if (resume && entry.thread_id && !transport.startupEvent && !transport.verifyIdentity &&
-      registry[entry.issue].startup?.status === "refused") {
-    delete registry[entry.issue].startup;
-  }
-  atomicJson(registryPath, registry);
+  const procStartEpoch = processStartEpoch(child.pid);
+  const pendingResume = updateRegistryFiles(root, () => {
+    const registry = readRegistry();
+    registry[entry.issue].pid = child.pid; registry[entry.issue].last_activity_at = new Date().toISOString();
+    if (transport.assertStopped) registry[entry.issue].processGroup = child.pid;
+    registry[entry.issue].procStart = procStart;
+    registry[entry.issue].procStartEpoch = procStartEpoch;
+    Object.assign(registry[entry.issue], { logOffset, stderrOffset });
+    const pending = resume && entry.thread_id
+      ? { pid: child.pid, thread_id: entry.thread_id, registeredAt: registry[entry.issue].last_activity_at, gateAckDigest, logOffset }
+      : null;
+    if (pending && !transport.verifyIdentity) registry[entry.issue].last_resume = pending;
+    if (resume && entry.thread_id && !transport.startupEvent && !transport.verifyIdentity &&
+        registry[entry.issue].startup?.status === "refused") {
+      delete registry[entry.issue].startup;
+    }
+    atomicJson(registryPath, registry);
+    return pending;
+  });
   return { pid: child.pid, thread_id: entry.thread_id, procStart, logOffset, stderrOffset,
     ...(pendingResume && transport.verifyIdentity ? { pendingResume } : {}) };
 }
@@ -415,8 +425,8 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
         return { procStart: state.procStart };
       }
       try {
-        return await withLock(path.join(root, "launch.lock"), () => {
-          const current = readJson(registryPath), writer = current[entry.issue];
+        return await withLock(attemptLockFile(root, entry.issue), () => updateRegistryFiles(root, () => {
+          const current = readRegistrySafe(root), writer = current[entry.issue];
           if (!writer || writer.attempt !== entry.attempt || writer.pid !== pid ||
               (writer.thread_id && writer.thread_id !== threadId)) throw new Error("startup writer changed before thread registration");
           const currentStart = processStart(pid);
@@ -439,7 +449,7 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
           onConfirmed?.();
           atomicJson(registryPath, current);
           return { pid, thread_id: threadId };
-        });
+        }));
       } catch (error) { if (error.code !== "ELOCKED") throw error; }
     } else {
       if (exited) {
@@ -467,8 +477,8 @@ async function confirmStartup(root, entry, launched, options) {
     const transport = workerTransport(entry.transport);
     if (transport?.startupEvent || transport?.verifyIdentity) {
       try { process.kill(launched.pid, "SIGTERM"); } catch (cause) { if (cause.code !== "ESRCH") throw cause; }
-      const recordRefusal = () => withLock(path.join(root, "launch.lock"), () => {
-        const file = path.join(root, "workers.json"), registry = readJson(file);
+      const recordRefusal = () => withLock(attemptLockFile(root, entry.issue), () => updateRegistryFiles(root, () => {
+        const file = path.join(root, "workers.json"), registry = readRegistrySafe(root);
         if (registry[entry.issue]?.attempt === entry.attempt && registry[entry.issue].pid === launched.pid) {
           registry[entry.issue].startup = {
             status: "refused",
@@ -485,7 +495,7 @@ async function confirmStartup(root, entry, launched, options) {
             throw wrapped;
           }
         }
-      });
+      }));
       if (transport.verifyIdentity) {
         for (let attempt = 1; ; attempt++) {
           try { await recordRefusal(); break; }
@@ -513,15 +523,20 @@ export function approachChange(value) {
 }
 export function checkSpawnAvailability(request) {
   guard(request.root);
-  const file = path.join(request.root, "workers.json"), registry = readJson(file);
-  if (registry[request.issue]) throw new Error("Issue already registered; reconcile and retire before another attempt");
+  const file = path.join(request.root, "workers.json"), registry = readRegistrySafe(request.root);
+  const existing = registry[request.issue];
+  if (isLiveRegisteredWorker(existing))
+    throw new Error("Issue already registered; live worker is still running");
   if (releasePin(request)) checkReleaseAvailability(request.root, registry, request.issue);
   const attemptsFile = path.join(request.root, "attempts.json");
   const attempts = fs.existsSync(attemptsFile) ? readJson(attemptsFile) : {};
-  const used = attempts[request.issue] ?? 0;
-  if (!Number.isInteger(used) || used < 0) throw new Error("invalid attempt registry");
+  const attemptsUsed = attempts[request.issue] ?? 0;
+  if (!Number.isInteger(attemptsUsed) || attemptsUsed < 0) throw new Error("invalid attempt registry");
+  const used = Math.max(attemptsUsed, Number.isInteger(existing?.attempt) ? existing.attempt : 0);
   if (unresolvedStartup(request.root, request.issue, used + 1)) throw new Error("a refused Claude startup group is unverified; reconcile its process group and retained log before retry");
   if (request.attempt !== undefined && request.attempt !== used + 1) throw new Error('stale dispatch attempt');
+  if (existing?.pins?.digest && request.pins?.digest && existing.pins.digest === request.pins.digest)
+    throw new Error('duplicate dispatch request: already launched');
   const cap = attemptCapState(request.root, request.issue);
   approachChange(request.approach);
   const uncounted = uncountedReason(request.root, request.issue, used, request.approach);
@@ -564,23 +579,22 @@ export async function spawnWorker(request, preparation = {}) {
   } else {
     // A request without pins cannot step around an issue-only dispatch prepared for this issue's next attempt.
     const attemptsFile = path.join(request.root, "attempts.json");
-    const next = ((fs.existsSync(attemptsFile) ? readJson(attemptsFile)[request.issue] : 0) ?? 0) + 1;
+    const existingEntry = readRegistrySafe(request.root)[request.issue];
+    const next = Math.max((fs.existsSync(attemptsFile) ? readJson(attemptsFile)[request.issue] : 0) ?? 0,
+      Number.isInteger(existingEntry?.attempt) ? existingEntry.attempt : 0) + 1;
     const prepared = path.join(request.root, "dispatch", `${request.issue}-a${next}`, "pins.json");
     if (fs.existsSync(prepared) && readJson(prepared).packageKind === "issue-only")
       throw new Error("issue-only start requires its dispatch pins and a fresh --owner-comments read; retry the saved spawn.json");
   }
   guard(request.root);
-  // MONO-516: the CLI login probes and refreshes (up to a minute) run before the shared launch lock; the result
-  // is applied under it, with no second refresh.
-  const logins = await checkLogins(modelRoutes, request.role, { transport: transport.transport });
+  // MONO-516: CLI login probes and refreshes run outside any lock; the result is applied locally under the per-attempt lock.
+  const logins = preparation.precheckedLogins ?? await checkLogins(modelRoutes, request.role, { transport: transport.transport });
   // MONO-548 (U5): the pinned models exist where they will run (the Codex catalog, the pack's Claude list); applied with the logins.
-  const models = checkModels(modelRoutes, { packRoot: request.packRoot, transport: transport.transport });
+  const models = preparation.precheckedModels ?? checkModels(modelRoutes, { packRoot: request.packRoot, transport: transport.transport });
   // U4: a worker and its code reviewer of one family are allowed and named in the launch record.
   const family = engineFamily(modelRoutes.roles[request.role]?.engine);
   const sameFamily = family && family === engineFamily(modelRoutes.roles["code-review"]?.engine) ? family : null;
-  // Read-only grant verification (including the cross-catalog workerGrants scan) runs before launch.lock
-  // so other attempts' review rounds do not wait on it; under launch.lock we verify the local stamp and
-  // reports path are unchanged, re-running effectiveGrants only if state changed while waiting for the lock.
+  // Read-only grant verification runs outside the per-attempt lock; under the lock we re-check only on stamp drift.
   const grantRequest = { ...request, transport: transport.transport };
   const stampFiles = [grantRequest.worktree, grantRequest.worktree && path.join(grantRequest.worktree, ".git"),
     grantRequest.evidenceRoot, grantRequest.packRoot, grantRequest.skillsRoot, grantRequest.pins?.file].filter(Boolean);
@@ -592,11 +606,11 @@ export async function spawnWorker(request, preparation = {}) {
     const roots = effectiveGrants(grantRequest, request.root);
     precheckedGrants = { stamp, roots, resolvedRoot: resolvedLocation(request.root) };
   }
-  const launched = await withLock(path.join(request.root, "launch.lock"), async () => {
+  const runUnderLock = fn => preparation.holdsAttemptLock ? fn() : withLock(attemptLockFile(request.root, request.issue), fn);
+  const launched = await runUnderLock(async () => {
     guard(request.root);
     checkCodexCompatibility({ root: request.root, transport: transport.transport, packVersion: request.packVersion });
-    requireWatcher(request.root);
-    const { file, registry, attemptsFile, attempts, used, cap, uncounted, warnings } = checkSpawnAvailability(request);
+    const { file, attemptsFile, used, cap, uncounted, warnings } = checkSpawnAvailability(request);
       for (const warning of warnings) console.error(warning);
     try {
       // A refused dispatch can undo the merge or pre-application named
@@ -660,7 +674,8 @@ export async function spawnWorker(request, preparation = {}) {
       }
       const gates = request.gates ?? [];
       if (!Array.isArray(gates) || gates.some(g => typeof g !== "string" || !g.trim()) || new Set(gates).size !== gates.length) throw new Error("invalid dispatched gate list");
-      if (!Array.isArray(request.lifecycle_moves) || (request.lifecycle_moves.length > 0 && gates.length === 0)) throw new Error("lifecycle moves require startup gates");
+      const lifecycleMoves = request.lifecycle_moves ?? [];
+      if (!Array.isArray(lifecycleMoves)) throw new Error("invalid lifecycle_moves");
       const attempt = used + 1;
       const log = path.join(request.root, "logs", `${request.issue}-mono-deliver-a${attempt}.jsonl`);
       fs.mkdirSync(path.dirname(log), { recursive: true });
@@ -678,7 +693,7 @@ export async function spawnWorker(request, preparation = {}) {
         skillsRoot: request.skillsRoot, spawned_at: new Date().toISOString(), risk: pinned?.risk ?? request.risk,
         last_activity_at: null, log, dispatchFile: request.dispatchFile,
         modelRoutes, model_policy, model_launch, model: model_policy.model, effort: model_policy.effort,
-        writable_roots: roots, workerWritableRoots: roots, evidenceRoot: resolvedLocation(request.evidenceRoot), network_access: true, lifecycle_moves: request.lifecycle_moves,
+        writable_roots: roots, workerWritableRoots: roots, evidenceRoot: resolvedLocation(request.evidenceRoot), network_access: true, lifecycle_moves: lifecycleMoves,
         collectionRetries: deliveryConfig(request.config).collectionRetries,
         capsule: { phase: "code", head: worktreeGit(request.worktree, ["HEAD"]),
           open_queue: [], decisions: [], writable_roots: roots } };
@@ -693,22 +708,30 @@ export async function spawnWorker(request, preparation = {}) {
       const timing = workerTiming({ start: entry.spawned_at, counted: cap.counted + Number(!uncounted),
         cap: cap.limit, round: 1, limit: roundLimit(entry.risk) });
       try { return { entry, ...await launchTransport(request.root, entry, `${timing}\n\n${dispatch}`, false, prepared, { validatedRoots: roots, beforeSpawn() {
-        attempts[request.issue] = attempt; atomicJson(attemptsFile, attempts);
-        if (uncounted) { const { all, list } = uncountedAttempts(request.root, request.issue);
-          atomicJson(uncountedFile(request.root), { ...all, [request.issue]: [...list, { attempt, reason: uncounted, recordedAt: entry.spawned_at }] }); }
-        registry[request.issue] = entry; atomicJson(file, registry);
+        updateRegistryFiles(request.root, () => {
+          const curAttempts = fs.existsSync(attemptsFile) ? readJson(attemptsFile) : {};
+          curAttempts[request.issue] = attempt; atomicJson(attemptsFile, curAttempts);
+          if (uncounted) { const { all, list } = uncountedAttempts(request.root, request.issue);
+            atomicJson(uncountedFile(request.root), { ...all, [request.issue]: [...list, { attempt, reason: uncounted, recordedAt: entry.spawned_at }] }); }
+          const curRegistry = readRegistrySafe(request.root);
+          curRegistry[request.issue] = entry; atomicJson(file, curRegistry);
+        });
         appendLog(log, { type: "mono.launch", timestamp: entry.spawned_at, issue: entry.issue, attempt, modelRoutes, model_policy, model_launch,
           model: entry.model, effort: entry.effort, ...(uncounted ? { uncounted } : {}), ...(request.approach ? { approach: request.approach } : {}),
           ...(entry.mcpServers ? { mcpServers: entry.mcpServers, missingMcpServers: entry.missingMcpServers, disabledMcpServers: entry.disabledMcpServers } : {}),
           ...(entry.mcpToolHint ? { mcpToolHint: entry.mcpToolHint } : {}),
           ...(sameFamily ? { sameFamilyReview: sameFamily } : {}) });
       } }) }; }
-      catch (error) { if (!registry[request.issue] && !error.startupUnstopped) fs.unlinkSync(log); throw error; }
+      catch (error) { if (readRegistrySafe(request.root)[request.issue]?.attempt !== attempt && !error.startupUnstopped && fs.existsSync(log)) fs.unlinkSync(log); throw error; }
     } catch (error) {
       if (!error.startupUnstopped) await preparation.onRefusal?.();
       throw error;
     }
   });
+  if (preparation.deferConfirm) return { launched, sameFamily };
+  return finishSpawn(request, launched, sameFamily);
+}
+export async function finishSpawn(request, launched, sameFamily = null) {
   const started = await confirmStartup(request.root, launched.entry, launched);
   return { attempt: launched.entry.attempt, ...started, ...(sameFamily ? { sameFamilyReview: sameFamily } : {}), collector: await startCollector(request.root, launched.entry) };
 }
@@ -737,8 +760,8 @@ async function readCodexThread(entry, transport) {
 export async function resumeWorker(request) {
   const checkEntry = await checkWorkerRequest(request, 'resume');
   guard(request.root, true);
-  // MONO-516: logins are checked before the shared launch lock against the registered pins; under it the pins must be unchanged.
-  const pinned = readJson(path.join(request.root, "workers.json"))[request.issue];
+  // MONO-516: logins are checked before the per-attempt lock against the registered pins; under it the pins must be unchanged.
+  const pinned = readRegistrySafe(request.root)[request.issue];
   if (pinned) checkEntry?.(pinned);
   if (pinned) checkWorkerVolumes(pinned, request.root);
   const logins = await checkLogins(pinned?.modelRoutes, pinned?.model_policy?.role, { transport: pinned?.transport });
@@ -770,10 +793,9 @@ export async function resumeWorker(request) {
     const roots = effectiveGrants(pinned, request.root);
     precheckedGrants = { stamp, roots, key: grantKeyOf(pinned), resolvedRoot: resolvedLocation(request.root) };
   }
-  const launched = await withLock(path.join(request.root, "launch.lock"), async () => {
+  const launched = await withLock(attemptLockFile(request.root, request.issue), async () => {
     guard(request.root, true);
-    requireWatcher(request.root);
-    const entry = readJson(path.join(request.root, "workers.json"))[request.issue];
+    const entry = readRegistrySafe(request.root)[request.issue];
     if (!entry || !identity(entry) || entry.stage !== "mono-deliver") throw new Error("no resumable delivery thread");
     checkEntry?.(entry);
     const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
@@ -782,13 +804,10 @@ export async function resumeWorker(request) {
     // MONO-542: an attempt whose retire plan is unfinished is finished by retire.mjs, never resumed.
     const retiring = retireState(request.root, entry.issue, entry.attempt);
     if (retiring.unfinished || retiring.retired) throw new Error(`retire plan of ${entry.issue} a${entry.attempt} is unfinished; run the same retire.mjs command to finish it`);
-    if (entry.pid) {
-      try { process.kill(entry.pid, 0); throw new Error("worker process is still live; resume refused"); }
-      catch (error) { if (error.code !== "ESRCH") throw error; }
-    }
+    if (isLiveRegisteredWorker(entry)) throw new Error("worker process is still live; resume refused");
     const pins = entry.pins ? effectivePins(entry) : null;
     if (pins?.release === true)
-      checkReleaseAvailability(request.root, readJson(path.join(request.root, "workers.json")), entry.issue);
+      checkReleaseAvailability(request.root, readRegistrySafe(request.root), entry.issue);
     if (!entry.model_launch?.model_parameter || !entry.model_launch?.effort_parameter) throw new Error("missing launch pins; never backfill a resume from current policy");
     packLayout(entry.packRoot);
     const installed = packLayout(runtimePackRoot()).identity();
@@ -863,8 +882,10 @@ export async function resumeWorker(request) {
       // A review retry is recorded at delivery too; the gate reads it only against an environmental streak.
       if (request.reviewRetry) retry = recordReviewRetry(path.dirname(entry.pins.file));
       const registryFile = path.join(request.root, "workers.json");
-      const registry = readJson(registryFile); registry[request.issue] = updated;
-      atomicJson(registryFile, registry);
+      updateRegistryFiles(request.root, () => {
+        const registry = readRegistrySafe(request.root); registry[request.issue] = updated;
+        atomicJson(registryFile, registry);
+      });
       if (updated.tools && (transport.prepareInvocation || entry.claudeSharedTools))
         appendLog(entry.log, { type: "mono.tools", attempt: entry.attempt, mcpServers: updated.mcpServers,
           missingMcpServers: updated.missingMcpServers, disabledMcpServers: updated.disabledMcpServers,
@@ -873,11 +894,14 @@ export async function resumeWorker(request) {
       if (change) dropTaskChange(path.dirname(entry.pins.file), change);
       if (retry) dropReviewRetry(path.dirname(entry.pins.file), retry);
       if (newTool) {
-        const file = path.join(request.root, "workers.json"), registry = readJson(file);
-        registry[entry.issue] = entry; atomicJson(file, registry);
+        const file = path.join(request.root, "workers.json");
+        updateRegistryFiles(request.root, () => {
+          const registry = readRegistrySafe(request.root);
+          registry[entry.issue] = entry; atomicJson(file, registry);
+        });
       }
     } });
-    // Record pending task change while still holding launch.lock so concurrent host checks snapshot it
+    // Record pending task change while still holding the per-attempt lock so concurrent host checks snapshot it
     // instead of flagging the later confirmation as a foreign write.
     if (request.taskChange !== undefined && transport.verifyIdentity) {
       try {
@@ -890,11 +914,14 @@ export async function resumeWorker(request) {
         });
       } catch (error) {
         try { process.kill(spawned.pid, "SIGTERM"); } catch {}
-        const registryFile = path.join(request.root, "workers.json"), registry = readJson(registryFile);
-        if (registry[request.issue]?.attempt === updated.attempt && registry[request.issue].pid === spawned.pid) {
-          registry[request.issue].startup = { status: "refused", pid: spawned.pid, logOffset: spawned.logOffset, reason: error.message, identity: null };
-          atomicJson(registryFile, registry);
-        }
+        const registryFile = path.join(request.root, "workers.json");
+        updateRegistryFiles(request.root, () => {
+          const registry = readRegistrySafe(request.root);
+          if (registry[request.issue]?.attempt === updated.attempt && registry[request.issue].pid === spawned.pid) {
+            registry[request.issue].startup = { status: "refused", pid: spawned.pid, logOffset: spawned.logOffset, reason: error.message, identity: null };
+            atomicJson(registryFile, registry);
+          }
+        });
         throw error;
       }
     }

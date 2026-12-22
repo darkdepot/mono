@@ -2,15 +2,14 @@
 
 Part of the `mono:orchestrate` control-plane policy. `references/orchestration.md`
 holds the always-read part and the map of parts. Read this part before any worker
-dispatch, spawn or resume, and while a registry entry still carries startup
-`gates` or an unconsumed gate ack.
+dispatch, spawn or resume.
 
 ## Orchestration Mode Precedence
 
 Apply the Orchestration Mode Precedence section of `references/worker-contract.md`.
 Apply Delivery Write Barriers in `references/orchestration-delivery.md`: the worker writes and reads back its own Issue records; consume final green/parked separately. The resume sweep is crash recovery,
-never the normal application path. Dispatch lifecycle moves use the handshake
-below: gates precede application and the worker resumes only on verified state.
+never the normal application path. Direct start is the default: workers begin
+implementation immediately without a two-phase ACK pause.
 Never describe pending state as applied.
 
 ### Generated dispatch as audience adapter
@@ -55,14 +54,13 @@ For [execution Issues](lifecycle.md#задачи-этапов), installed comman
 --config FILE --snapshot DIR`. Keep the source snapshot and control JSON files outside worker grants
 and macOS user temp, for example under `~/.mono-agent-workflow/decisions`.
 Use real directories and single-link files; `--root` must belong to a catalog registered in `~/.mono-agent-workflow/product-catalogs.json`. Optional risk/critical, profile, handshake and
-role/reason pin the attempt. --moves JSON, --open-decisions N, --verification JSON
-or `orchestration.dispatch` defaults are required; defaults also cover product,
-evidenceRoot, budget. When `orchestration.dispatch.verification` is set, worker
+role/reason pin the attempt. --open-decisions N, --verification JSON or `orchestration.dispatch` defaults are
+required (defaults also cover product, evidenceRoot, budget); `--moves JSON` and
+`--gates JSON` are optional and default to `[]`. When `orchestration.dispatch.verification` is set, worker
 dispatch without `--verification` uses it as default; passing an explicit
 `--verification` that differs from `orchestration.dispatch.verification` prints
 a warning, and release verification (`scripts/pack-release.mjs`) always uses
-only `orchestration.dispatch.verification` from the released commit. --gates JSON overrides
-the four startup gates (issue-only adds delivery check). --worker-writable-roots
+only `orchestration.dispatch.verification` from the released commit. --worker-writable-roots
 JSON adds roots including temp; worktree/Git/mailbox roots are derived.
 --skills-root overrides the installed root for scratch tests.
 
@@ -263,309 +261,15 @@ nested items. Template and MONO-92 fixtures remain supported. The package-byte
 fixture records pre-change extracts; scratch dispatch compares its output bytes
 against that baseline. The delivery reading corpus does not grow.
 
-## Two-Phase Dispatch Handshake
+## Direct Start and Optional Handshake
 
-The one startup confirmation binds the active registry attempt and current pins,
-including no-move starts, and preserves approved package/risk coherence. The existing
-start gate checks root/Issue/attempt/pins against the registry before code; only its
-internal pre-spawn call may admit the next unregistered attempt. Stale dispatches
-refuse even when branch, base and pack coincide. No start-comment queue.
-Reconcile consumed moves before resume; never apply a present move again.
+Direct start (`handshake: direct`, default across `codex-cli`, `claude-cli`, `agy-cli`) launches the worker straight into `mono:deliver` with `gates: []` and no two-phase ACK pause, no mandatory watcher PID/pulse check, no `control.state` admission check, and no artificial worker cap.
 
-**No dispatch-moment lifecycle move is applied before the worker's gate-ack.**
-This section owns the protocol referenced by dispatch, `mono:implement` and
-`mono:orchestrate`. Only an explicit owner mandate naming the move permits a
-deviation; quote it in `ledger.md`. «Решил сам:» cannot authorize one.
-
-Only dispatch-carried moves need the handshake: Project → Delivery, issue-only
-Issue activation, or Project-first Issue activation while its Project is Delivery.
-The startup dispatch is mono:deliver; preflight/ship stay internal, without new
-dispatches or lifecycle gate pauses.
-
-Protocol:
-
-1. Gate-phase dispatch. The orchestrator emits the dispatch with the pre-move
-   snapshot — Project not yet in Delivery, or Issue not yet started — and the
-   dispatch template's Gate Phase block filled in. It applies no lifecycle
-   move yet, and the pre-move snapshot is correct, not stale.
-   Before the worker process starts, atomically pre-register an inactive
-   current-attempt entry
-   with the empty attempt-numbered `log`, exact dispatched
-   `registryEntry.gates`, pack identity, `thread_id: null`, and `pid: null`.
-   Start the worker only after that durable write succeeds; after
-   `thread.started`, update the same entry with verified live identity while
-   preserving `log` and `gates`.
-2. Worker gate phase. The worker runs steps 1-4 of the orchestration branch of
-   `start-checkpoint` in `skills/implement/SKILL.md`: pack identity gate,
-   snapshot package context, approval plus `mono:review handoff` findings, and
-   the 5-field context seam. On the issue-only lane it also evaluates the
-   delivery check there, because that check gates the move this dispatch
-   carries. This is the stage's own opening, not a separate pre-stage: the
-   same session, worktree, dispatch, and stage continue into execution.
-3. Gate-ack, then wait or stop. The worker writes
-   `reports/<ISSUE-KEY>-gate-ack-a<N>.json` under the orchestrator root, where
-   `<N>` is the attempt number this dispatch's log carries. On `gates-passed`
-   it waits in codex-cli `handshake: wait`, or stops in `resume` mode, without
-   queuing/applying moves, code or phase reports yet. Wait uses installed
-   `delivery-state.mjs wait-ack --root <root> --issue <KEY> --attempt <N>
-   --ack <path> --moves <json-file> --config <cfg>`: deadline is ack mtime +
-   `ackWaitSec`. It warns at expiry and continues waiting for verified consumption.
-   Validate own issue/attempt, ackDigest and each dispatched moveDigest/read-back.
-   Applied read-backs update the snapshot; run the post-move delivery check,
-   without rerunning identity in the same process. On `blocked`, write ack then
-   the Blocked-path stage report before stopping; ack alone strands the Issue
-   until the watcher expires and enters liveness healing:
-
-   ```json
-   {
-     "issue": "<ISSUE-KEY>",
-     "phase": "gate",
-     "gates": [
-       { "gate": "<gate name>", "status": "pass | blocked", "evidence": "<one line>" }
-     ],
-     "status": "gates-passed | blocked"
-   }
-   ```
-
-   `gates` is nonempty with unique names from the dispatched list.
-   `gates-passed` needs the exact full set, all `pass`; `blocked` permits a
-   subset but requires a blocked entry. A contradictory ack counts as no ack.
-
-   The gate-ack is not a stage report: it has its own path, its own two-value
-   `status`, and it neither uses nor extends the `verification_items` enum.
-   Worker Report and gate-ack machine shapes stay unchanged; launch/registry
-   fields additionally pin `handshake` (`wait|resume`, default `resume`),
-   `profile` (`short|full`, default `full`), `pins {file, digest}` (SHA-256 of
-   dispatch pins bytes, immutable for the attempt), and `procStart` at `thread.started`
-   registration (`ps -p <pid> -o lstart=`, trimmed). Short requires tiny/standard,
-   `critical: null`, orchestrator-supplied `afk: true` and `openDecisions: 0`.
-   Legacy full/resume launches may omit pins; wait/short requires them. Ack delivery follows the same sandbox
-   rule as a report: if the mailbox write is denied, write the same JSON to
-   `<worktree>/.orchestrator/<ISSUE-KEY>-gate-ack-a<N>.json` (never committed). Both
-   the orchestrator and the watcher read the fallback path as well as the
-   mailbox one, because an ack the watcher cannot see reads as a dead worker
-   and would send the healing ladder against a worker that is merely waiting.
-
-   An attempt has exactly ONE ack. Files in both locations contradict each
-   other and count as no ack; never rank them by freshness or parseability.
-   Choosing a preferred artifact could admit a stale, partial or future-dated file
-   to authorize a lifecycle move. Reading nothing costs a stall event that
-   reconciles; reading the wrong one costs the gate.
-   Consumption is per ATTEMPT, not per file: consuming an ack renames every
-   file for that attempt in BOTH locations, and a consumed marker in either
-   location is a tombstone — while one exists, no remaining file for that
-   attempt is an ack. That tombstone is a delivery/suppression marker only; it
-   is never authority to clear durable registry state.
-
-   Before any candidate rename, the orchestrator writes its trusted
-   consumption record in the same consumption step:
-
-   ```json
-   {
-     "issue": "<ISSUE-KEY>",
-     "attempt": 1,
-     "outcome": "applied | rejected | blocked"
-   }
-   ```
-
-   Its path is
-   `<orchestrator-root>/consumed/<ISSUE-KEY>-gate-ack-a<N>.json`. The
-   `consumed/` namespace is private orchestrator state: only the orchestrator
-   writes it, dispatches never expose it as a worker output path, and workers
-   are forbidden to touch it. It is not a new gate-ack field or Worker Registry
-   field. Before publishing or trusting any record, fsync the orchestrator-root
-   directory that contains `consumed/`, even when `consumed/` already exists;
-   this completes a namespace creation whose earlier parent sync failed or was
-   interrupted. No record may be published until that directory entry is
-   durable. The record is
-   atomically published before any in-place ack rename and
-   before the separate write that removes `registryEntry.gates`. Publish it
-   with a same-directory temporary file and atomic rename after the file is
-   durable, then fsync the containing `consumed/` directory after the rename.
-   Publication is complete only after that directory sync; if it is unsupported
-   or fails, stop before any ack rename or registry cleanup. A visible final
-   name after a failed sync is not yet authority. Resume must successfully
-   fsync `consumed/` before treating any visible final-name record as cleanup
-   authority; only then is it the journaled intent Resume may trust. The
-   example's `1` stands for the positive integer
-   `<N>` from the attempt-numbered filename. Missing record fails safely:
-   the ack and `gates` stay until the same outcome is retried or a verified new
-   attempt overwrites the field at spawn. Once the record exists, finish every
-   candidate rename selected by its `outcome` before removing `gates`.
-   An ack delivered or polled while that matching CURRENT-attempt record exists
-   is consumption recovery, never a new lifecycle signal: do not apply moves
-   again; finish the journaled rename and registry cleanup.
-
-   A future-dated ack is not read at all, so it is neither delivered nor able
-   to suppress. The
-   `gate-ack` watcher event names the FULL path it validated, and
-   the coverage check in step 4 is performed on that exact artifact — never on
-   "the ack" resolved a second time, which is how an orchestrator ends up
-   authorizing a move against gate evidence nobody validated. A transport with
-   no watcher event applies the same rule when it polls.
-
-   A stage report beside an unconsumed ack means different things depending on
-   the ack, so the consumer reads the ack's `status` first and never the report
-   on its own.
-
-   A `blocked` ack beside a stage report is the ordinary non-green outcome, not
-   a crash. A `blocked` ack alone is not yet consumable: the worker writes the
-   ack before its report, so consuming during that interval would discard the
-   only durable recovery evidence if the worker died. Preserve the ack and
-   `registryEntry.gates` while polling for the correlated ordinary stage report.
-   Shape and freshness do not correlate a blocked report to an attempt until its attempt and transport/worktree provenance are verified. Before consumption,
-   reconcile the transport thread and worktree exactly as for the
-   `gates-passed`-plus-report ambiguity below; if current-attempt authorship is
-   not proven, keep the ack and field and resolve the ambiguity.
-   Only after that report exists and validates, atomically publish the private
-   consumption record with `outcome: blocked`, rename the ack as
-   `<ISSUE-KEY>-gate-ack-a<N>.blocked.json`, remove `registryEntry.gates`, and
-   route the report through the ordinary non-green path. That is the third
-   consumption state, beside `.applied` after a resume and `.rejected` for a
-   coverage failure: an ack whose gates honestly did not pass is spent too, and
-   without a state of its own it would be redelivered on every watcher restart.
-   The record binds the ack outcome, not a report version. After a crash with a
-   private `outcome: blocked` record, Resume may finish the journaled ack rename
-   and registry cleanup, but it re-runs transport/worktree reconciliation before
-   routing any shared-path report; the record alone never authenticates that
-   report or authorizes routing it twice.
-
-   A `gates-passed` ack beside a stage report is the genuinely ambiguous one.
-   It is what the crash window above looks like — the resume succeeded, the
-   worker ran and reported, and the orchestrator died before consuming the ack
-   — and it is equally what a superseded worker leaves behind, because a stale report may belong to an earlier attempt rather than
-   to this ack. Either reading is wrong in one direction: consuming the ack
-   strands a current dispatch that never ran, resuming again replays one that
-   did. Reconcile before acting — establish from the transport thread and the
-   worktree whether THIS attempt executed — and never silently consume the ack
-   or resume on it twice. The same reconciliation covers the crash window
-   between a resume and its rename: an unconsumed ack alone never authorizes a
-   second resume.
-
-   The watcher does not resolve it, and deliberately so. A report carries an attempt number, but a superseded worker still alive can write one after
-   its successor's log was born and after that successor's ack; no ordering
-   rule distinguishes the two. A watcher that suppressed the ack on that
-   evidence would discard the CURRENT attempt's gate-ack and strand its
-   dispatch — a worse failure than the duplicate the suppression was meant to
-   prevent, and one the consumer rule above already prevents. Fence a replay
-   where the binding exists, not where only a timestamp does.
-4. Lifecycle application. On `status: gates-passed` the orchestrator first
-   reads `registryEntry.gates` from the registry entry whose `log` identifies
-   this current attempt, validates its complete shape, and checks the exact
-   ack artifact against that durable list — set equality on the gate names,
-   not a count, and every one `pass`. Process memory and the watcher event are
-   not evidence those gates ran. When an ack exists, absent or malformed
-   `registryEntry.gates` makes it unusable; there is no form-only legacy branch.
-   A foreign or duplicate ack name, or an incomplete `gates-passed` set, also
-   makes the ack unusable. The producer-contract recovery is a verified respawn
-   of a NEW gate attempt that writes its own correct list. A non-empty subset is
-   valid only for `blocked`, which never authorizes lifecycle moves. Entries
-   without an ack do not evaluate this gate-list consumer rule, so absent
-   `gates` leaves their watcher liveness signals unchanged.
-   Rejecting an ack has its own consumption step, because a rejected ack that
-   stays in place goes on suppressing liveness for a worker nobody is about to
-   resume: atomically publish the private consumption record with
-   `outcome: rejected`, then rename it to
-   `<ISSUE-KEY>-gate-ack-a<N>.rejected.json`, which re-arms the ladder
-   immediately, and remove `registryEntry.gates`. Rejection is
-   TERMINAL for this attempt: recovery is a verified respawn of a NEW gate
-   attempt with its own list, never a same-attempt nudge after consumption.
-   It then applies every lifecycle move this dispatch carries and
-   confirms each with read-back per Linear Write Verification. A move whose
-   read-back still shows the old state is pending, never applied, and the
-   worker is not resumed for execution while it is pending.
-5. Continue for execution. In wait mode, consume the live waiting writer:
-   pid alive, matching procStart and thread_id; after that thread.started in
-   the attempt jsonl, an item.started command_execution contains
-   delivery-state.mjs wait-ack with this issue/attempt and has no item.completed
-   with the same item.id. Intervening status/agent messages do not end the wait.
-   Refusal: `waiting writer not verified`. Before the private record/tombstone,
-   persist last_wait {pid, procStart, thread_id, gateAckDigest, consumedAt}; write
-   consumedAt once, never renew it on recovery. Identical prior consumption
-   completes cleanup without re-verifying the writer. If waiting verification
-   fails, use the ordinary registered-resume recovery below.
-
-   In legacy resume mode, the orchestrator resumes the same worker with a
-   resume signal that names each applied move together with its read-back
-   result, explicitly as an update of the dispatch snapshot. Every
-   post-resume check — including `mono:check delivery` — is evaluated against
-   that post-move state. The pack identity gate runs again after the
-   resume, unchanged: resuming is a stage resume, so the gate is mandatory.
-
-   First, the immediate post-resume registry update that records the new
-   writer per Worker Transports preserves `registryEntry.gates`. The runtime records last_resume with the new pid, thread, registration time and exact gate-ack digest; consumption requires this marker, not the stale gate-phase pid. A subsequently exited resumed writer can still be consumed so the watcher re-arms and detects the real failure. After that
-   writer registration is confirmed, the orchestrator atomically publishes
-   the private consumption record with `outcome: applied`, then renames every
-   candidate for the attempt to `<ISSUE-KEY>-gate-ack-a<N>.applied.json` in
-   place. Only after the trusted record and every rename succeed does a separate
-   registry write remove `gates`. All four parts of that order matter.
-   Consuming it is not bookkeeping: a gate-ack suppresses liveness events, and
-   the resumed worker writes to the same stage log, so an ack left in place
-   would go on suppressing `stall` and `dead` for a worker that has crashed
-   after its resume; the rename re-arms the liveness ladder for the execution
-   phase and keeps the ack on disk as history. Renaming the ack or removing
-   `gates` before the record would discard trusted recovery evidence, while a
-   missing record leaves both ack and field safely in place. Starting the
-   record-and-rename sequence any earlier is equally wrong: if the rename
-   completes before the resumed writer is registered, the gate-phase pid is
-   already gone and nothing suppresses liveness, so a watcher scan in that
-   window reports `dead` for a healthy resume and sends the healing ladder
-   against it. A resuming orchestrator that finds an unconsumed ack beside an
-   already-resumed worker consumes it then.
-
-### Registry gate-list lifecycle
-
-This table owns the producer transitions for the optional
-`registryEntry.gates` field. It defines registry state changes; the
-stage-aware recovery decision for malformed and forbidden-presence branches
-lives on both monitor surfaces under Monitoring Protocol, not inside the
-handshake.
-
-| Transition | Required registry action |
-| --- | --- |
-| Verified gate-carrying spawn, respawn, or session rotation | Write the exact non-empty unique gate-name list for the NEW current attempt together with its attempt-numbered `log`. |
-| Same-attempt no-ack nudge or resume | Preserve `gates`; this is still the same attempt. |
-| `gates-passed` received, resumed writer not yet confirmed | Preserve `gates`; the durable consumer contract is still live. |
-| Consume `.applied` in resume mode | Register the resumed writer while preserving `gates`, atomically publish the private consumption record with `outcome: applied`, rename every ack candidate, then remove `gates` separately. |
-| Consume `.applied` in wait mode | Verify the live waiting writer, persist `last_wait` once, publish private consumption, rename ack candidates, then remove `gates`; no resume. |
-| Consume `.rejected` | The attempt is TERMINAL: atomically publish the private consumption record with `outcome: rejected`, rename every ack candidate, then remove `gates`. Recovery is an immediate verified respawn of a NEW gate attempt with its own list; never same-attempt nudge after consumption. |
-| Consume `.blocked` | Only after the correlated stage report is present and valid: atomically publish the private consumption record with `outcome: blocked`, rename every ack candidate, then remove `gates` and route the report. |
-| Malformed `gates` on a gate-carrying entry | Treat it as a producer contract error and terminate the attempt; verified-respawn a NEW gate attempt with a correct list. |
-| `gates` retained after startup consumption | Reconcile the private consumption record and finish cleanup before processing phase reports. |
-| Phase advance | Reconcile startup ack first; preserve delivery stage/log; a round request goes to the attempt's collector. Never dispatch a new stage. |
-| Crash after consumption-record publication | Resume treats the well-formed private CURRENT-attempt record as intent: finish renaming every remaining ack candidate to the suffix selected by `outcome`, then remove stale `gates`. Tombstones and mailbox files never authorize either action. |
-
-Blocked path: a gate that fails makes the ack `status: blocked`, and the worker
-then also writes the normal stage report at the mailbox report path, so watcher
-report correlation is preserved exactly as it is today. That report carries the
-stage's OWN exit status for the failure it hit:
-`needs-human` when a gate returned a real adverse verdict, `blocked` when the
-snapshot cannot supply a required input. Mode precedence never rewrites a
-stage's exit statuses, so the ack's `blocked` says only "gates not passed,
-apply nothing" while the report says what happened and routes through the
-ordinary non-green path, unchanged. The orchestrator applies no lifecycle move
-on a blocked ack. Keep the ack and `registryEntry.gates` until the correlated
-report is present and valid; only then consume the ack as `.blocked`, remove
-the field, and route the report. The attempt is terminal after consumption and
-has no resume.
-
-No-ack path: an ack that never arrives is not a new signal. It is the existing
-liveness ladder — `stall`/`dead`, then nudge → respawn → session rotation —
-because a worker that never acked never reached the contracted wait.
-
-Both transports, because the pause and the resume differ in mechanism only:
-
-- `codex-cli`: `handshake: wait` keeps the process blocked in wait-ack within
-  ackWaitSec; expiry warns and waiting continues. Verified consumption releases it.
-  `resume` (default) retains exit/same-thread `codex exec resume` with the
-  read-back prompt. No user interaction.
-- `claude-code-desktop` and `fallback`: the worker writes the ack and ends its
-  turn; the session stays open and is continued with a session message
-  carrying the resume signal. Transport price, named plainly: in
-  `claude-code-desktop` a resume message needs the user's confirmation, so the
-  handshake costs one user click per gate-ack there. That click is a transport
-  cost, not a checkpoint — it carries no decision, is never dressed up as a
-  decision brief, and never becomes a place to re-open scope.
+- **Explicit owner stop stays:** `control.halt: true` (without installer `operationId`) still refuses new spawns and resumes without stopping live workers. Missing `control.json` or non-active `control.state` never blocks start.
+- **Per-attempt locking only, zero network under lock:** `dispatch.mjs` runs `git fetch origin/main` and CLI login probes before locking, then holds only `<root>/locks/<ISSUE>.lock` while preparing that single attempt's worktree, snapshot, pins and spawn (`workers.json`/`attempts.json` updates take a brief `workers.lock`). Concurrent launches of different Issues do not block each other.
+- **Stale PIDs never block, duplicates stay blocked:** `checkSpawnAvailability` checks live PID + `procStart` (`isLiveRegisteredWorker`); a dead or reused PID in `workers.json` does not block starting the next attempt, while a live worker or repeated delivery of the same `spawn.json` / pins digest refuses without double-launching.
+- **Immutable launch pins:** launch/registry entries pin `handshake` (`direct|wait|resume`, default `direct`), `profile` (`short|full`, default `full`), `pins {file, digest}`, and `procStart`. Short requires tiny/standard, `critical: null`, `afk: true`, `openDecisions: 0`.
+- **Optional legacy gate-ack:** if a caller explicitly passes `--gates` and `handshake: wait|resume`, `scripts/orchestrator/accept.mjs ack` and `consume-gate-ack.mjs` still consume `reports/<ISSUE-KEY>-gate-ack-a<N>.json` (writing private `consumed/<ISSUE-KEY>-gate-ack-a<N>.json`, renaming ack files, then clearing `gates`).
 
 ## Worker Transports
 
@@ -634,7 +338,7 @@ recorded launch pins; do not resolve new policy values for an existing thread.
 - `codex-cli`: use node '<pack-root>/scripts/orchestrator/spawn.mjs' --request <json>
   and node '<pack-root>/scripts/orchestrator/resume.mjs' --request <json>,
   never a product checkout or session helper.
-  Run --help for request fields. Spawn enforces start gate, control halt/state,
+  Run --help for request fields. Spawn enforces start gate, explicit owner `control.halt`,
   [attempt limit and progress](orchestration-delivery.md#monitoring-protocol), durable
   empty-log pre-registration and explicit model/effort.
   It persists launch metadata in the attempt log before execution, preserving
@@ -662,7 +366,7 @@ recorded launch pins; do not resolve new policy values for an existing thread.
   Resume preserves launch pins and appends the same log, refuses a live writer
   and incompatible surface revisions, uses cwd plus sandbox/network writable-root overrides (sandbox_workspace_write.network_access).
   Reconcile a crash before another resume; never silently retry a possibly live
-  detached process. A launch.lock left by a crashed caller requires process and
+  detached process. A per-attempt lock (`<root>/locks/<ISSUE>.lock`) left by a crashed caller requires process and
   registry reconciliation before removal. No phase dispatches/resume templates.
   Use consume-gate-ack.mjs only after handshake read-back/resume registration;
   its durable private record precedes ack rename and gates cleanup. At deploy,
@@ -738,10 +442,8 @@ separate from the policy target:
   denied. Grant a separate short path for Claude's internal temporary files.
   The worker starts with user, project and local setting sources disabled.
   Resume regenerates settings from attempt pins, keeps the same session/model and
-  refuses a live writer. Never adopt current project settings. Startup uses stop/resume:
-  the worker writes its gate acknowledgement and stops; the orchestrator applies
-  and reads back every move before resuming the same session. Start handshake
-  wait is refused. Pre-PR review uses external committed-head collection only,
+  refuses a live writer. Never adopt current project settings. Startup defaults to direct start
+  (optional stop/resume if explicit legacy `gates` are supplied; `wait` is unsupported). Pre-PR review uses external committed-head collection only,
   without an in-worker pass because nested sandboxes cannot run. Dispatch,
   model_launch.delivery_differences and the ready certificate disclose both facts.
   Never print credentials: native session transcripts retain command output
@@ -827,7 +529,7 @@ that disagree, paths outside `.agents/`, `..`, symbolic links (including parents
 and nonregular targets before application. A section without mandate or without
 --preapply refuses before spawn, without registering an attempt.
 
-Hold `launch.lock` from spawn availability through application, start gates and
+Hold the per-attempt lock (`<root>/locks/<ISSUE>.lock`) from spawn availability through application, start gates and
 attempt registration; refused pre-registration launches restore the owned commit
 and ledger entry under that lock. Stage approved ignored targets
 explicitly; transformed staged blobs refuse and restore files/index before commit.

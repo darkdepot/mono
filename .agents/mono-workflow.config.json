@@ -17,7 +17,6 @@
     ]
   },
   "orchestration": {
-    "maxParallelWorkers": 3,
     "dispatch": {
       "verification": {
         "command": "node",

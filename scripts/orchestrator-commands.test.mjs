@@ -765,7 +765,9 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     const body = "# MONO-999 — fixture\n# Что сделать\nImplement commands. Keep {{field_name}} literal.\n# Готовность агента\nAFK\n# Покрытие PRD/Spec\nR4, U5\n# Как проверить\n1. node scripts/verify.mjs\n# Ключевые контракты\nNo direct writes.\n# Что не входит\nDeploy.\nРиск: standard\n";
     write(path.join(snapshot, "issue-MONO-999.md"), body); write(path.join(snapshot, "approval.md"), "Approved package and start; current project Delivery.");
     write(path.join(snapshot, "project-brief.md"), "# Fixture\nBrief\n"); write(path.join(snapshot, "prd.md"), fixture("cheap-waves-prd.md")); write(path.join(snapshot, "tech-spec.md"), fixture("cheap-waves-spec.md"));
-    const command = path.join(runtime, "orchestrator/dispatch.mjs"), options = ["--issue", "MONO-999", "--root", root, "--config", config, "--snapshot", snapshot, "--handshake", "wait", "--worker-writable-roots", writable];
+    const legacyGates = path.join(scratch, "legacy-gates.json");
+    write(legacyGates, ["pack identity gate", "snapshot package context", "approval plus mono:review handoff findings", "5-field context seam"]);
+    const command = path.join(runtime, "orchestrator/dispatch.mjs"), options = ["--issue", "MONO-999", "--root", root, "--config", config, "--snapshot", snapshot, "--handshake", "wait", "--gates", legacyGates, "--worker-writable-roots", writable];
     await t.test('dispatch rejects control inputs from worker grants before registering attempts', () => {
       const denied = path.join(temp, 'control.json');
       write(denied, [temp]);
@@ -1112,7 +1114,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     small.refresh(small.body.slice(0, certificate) + small.body.slice(certificate).replace("ready", "updated"));
     assert.match(retrySmall(...smallSource), /Linear certificate digest differs/u);
     small.refresh(small.body + "\n\nОбновлено пояснение.");
-    assert.match(retrySmall(...smallSource), /Issue already registered/u);
+    assert.match(retrySmall(...smallSource), /Issue already registered|stale dispatch attempt|duplicate dispatch/u);
     const { receipt: sourceReceipt } = await reviewSmallFixFixture(laneRoot, scratch);
     for (const [key, source] of [
       ["MONO-996", [small.approval, smallSource]],

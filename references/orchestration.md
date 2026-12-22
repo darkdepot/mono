@@ -16,8 +16,8 @@ left context after compaction is read again when its condition holds.
 | Part | Read when | Sections |
 | --- | --- | --- |
 | `references/orchestration-stages.md` | before launching or answering a pre-delivery stage agent, and before any `by=orchestrator` record | Director Discovery; Stage agent permissions and visible dialogue; Approval countercheck with Second Voice and Pre-write package review |
-| `references/orchestration-dispatch.md` | before any worker dispatch, spawn or resume, and while a registry entry still carries startup `gates` or an unconsumed gate ack | Orchestration Mode Precedence with the dispatch command; Snapshot Markup Contract (U12); Two-Phase Dispatch Handshake; Worker Transports; Pre-application by mandate |
-| `references/orchestration-delivery.md` | before the watcher starts, while `workers.json` holds an entry or a worker report or capsule is unreconciled, and before QA, merge or deploy of a shipped Issue | Independent QA before merge; Deploy and closeout; Monitoring Protocol; Review rounds; Delivery Write Barriers; Heartbeat |
+| `references/orchestration-dispatch.md` | before any worker dispatch, spawn or resume | Orchestration Mode Precedence with the dispatch command; Snapshot Markup Contract (U12); Direct Start and Optional Handshake; Worker Transports; Pre-application by mandate |
+| `references/orchestration-delivery.md` | while `workers.json` holds an entry or a worker report or capsule is unreconciled, and before QA, merge or deploy of a shipped Issue | Independent QA before merge; Deploy and closeout; Monitoring Protocol; Review rounds; Delivery Write Barriers; Heartbeat |
 
 ## Roles
 

@@ -181,8 +181,6 @@ function parseArgs(argv) {
   try {
     const config = deliveryConfig(args.config ? path.resolve(expandHome(args.config)) : undefined);
     args.stallSec ??= config.stallSec;
-    if (config.ackWaitSec > args.stallSec * 4 - config.pollSec)
-      throw new Error("ackWaitSec exceeds effective stallSec * 4 - pollSec");
   } catch (error) { console.error(`watch-workers: ${error.message}`); process.exit(2); }
   if (args.stallSec < MIN_STALL_SEC) {
     console.error(`--stall-sec must be at least ${MIN_STALL_SEC} (got ${args.stallSec}); lower values misread normal turn gaps as stalls.`);

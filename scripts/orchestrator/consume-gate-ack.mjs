@@ -4,6 +4,7 @@ import path from "node:path";
 import { flags, readJson, atomicJson, withLock, digest, syncDir, durableDirectory, isMain, processStart, deliveryConfig } from "../runtime.mjs";
 import { workerTransport } from "../worker-transport.mjs";
 import { correlatedDeliveryReport } from "../delivery-state.mjs";
+import { attemptLockFile, updateRegistryFiles } from "./launch.mjs";
 
 function waitingWriter(entry, issue, attempt) {
   if (entry.handshake !== "wait" || entry.startup?.status === "refused" || !entry.thread_id || !entry.procStart || !Number.isInteger(entry.pid) || entry.pid <= 0) return false;
@@ -15,7 +16,7 @@ function waitingWriter(entry, issue, attempt) {
 
 export async function consumeAck({ root, issue, attempt, outcome, readback, stallSec = deliveryConfig({}).stallSec }) {
   if (!/^[A-Z][A-Z0-9]*-\d+$/.test(issue) || !Number.isInteger(attempt) || attempt < 1 || !["applied", "blocked", "rejected"].includes(outcome)) throw new Error("invalid consumption request");
-  return withLock(path.join(root, "launch.lock"), async () => {
+  return withLock(attemptLockFile(root, issue), async () => {
     const registryFile = path.join(root, "workers.json"), registry = readJson(registryFile), entry = registry[issue];
     if (!entry || entry.stage !== "mono-deliver" || entry.attempt !== attempt || path.basename(entry.log) !== `${issue}-mono-deliver-a${attempt}.jsonl`) throw new Error("ack attempt not registry-correlated");
     const recordFile = path.join(root, "consumed", `${issue}-gate-ack-a${attempt}.json`);
@@ -71,7 +72,11 @@ export async function consumeAck({ root, issue, attempt, outcome, readback, stal
     const record = prior ?? { issue, attempt, outcome, gates, ack, ackDigest: digest(ack), readback };
     atomicJson(recordFile, record);
     for (const file of present) { fs.renameSync(file, file.replace(/\.json$/, `.${outcome}.json`)); syncDir(path.dirname(file)); }
-    delete entry.gates; atomicJson(registryFile, registry);
+    updateRegistryFiles(root, () => {
+      const latest = readJson(registryFile);
+      if (latest[issue]) delete latest[issue].gates;
+      atomicJson(registryFile, latest);
+    });
     return { issue, attempt, outcome };
   });
 }

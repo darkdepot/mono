@@ -27,8 +27,8 @@ Read when — load the file only when its condition is true for this run:
 - `references/workbench.md` — run `node <pack>/scripts/workbench.mjs host` on entry and resume for every product. In Workbench resolve `product` first. Use its config and state root throughout. Check before each Linear write, delegation or continuation and after each role returns. When a newer verified publication is ready, adopt it read-only via U4 in the same chat and continue without writing visible version or transition notices to the owner. Stop on error.
 - `references/settings-check.md` — at session start and on every resume, before the first message to the owner.
 - `references/orchestration-stages.md` — before launching or answering a pre-delivery stage agent, and before any `by=orchestrator` record.
-- `references/orchestration-dispatch.md` — before any worker dispatch, spawn or resume, and while a registry entry still carries startup `gates` or an unconsumed gate ack.
-- `references/orchestration-delivery.md` — before the watcher starts, while `workers.json` holds an entry or a worker report or capsule is unreconciled, and before QA, merge or deploy of a shipped Issue.
+- `references/orchestration-dispatch.md` — before any worker dispatch, spawn or resume.
+- `references/orchestration-delivery.md` — while `workers.json` holds an entry or a worker report or capsule is unreconciled, and before QA, merge or deploy of a shipped Issue.
 - `templates/orchestrator-dispatch.md` — when a worker dispatch is prepared.
 - `templates/orchestrator-brief.md` — before writing a status, wave report or decision brief.
 - `references/writing.md` — before writing text for people in Linear or on GitHub: a comment, record, Issue body or update.
@@ -59,7 +59,7 @@ Inputs to gather:
 
 - Project config `.agents/mono-workflow.config.json`: product name,
   configured workflows, the `deploy` targets, and the optional `orchestration`
-  block (`orchestration.transport`, `orchestration.maxParallelWorkers`).
+  block (`orchestration.transport`; no artificial parallel-worker cap).
 - Fresh Linear state: projects in flight, Issue statuses, latest comments and
   certificates.
 - Orchestrator state on disk under
@@ -143,51 +143,12 @@ Workflow states:
    - Apply [landing launch scheduling](references/landing.md#scheduling) before adding work to a running wave.
    - Before incompatible plugin updates require machine-wide quiescence per
      `references/install.md`; each product owns its launch halt and read-back.
-   - Start the heartbeat watcher before the first spawn of a wave:
-     `node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono-agent-workflow/orchestrator/<product>`
-     via continuous runtime monitoring (`persistent: true` or equivalent) for
-     the whole wave (Heartbeat in
-     `references/orchestration-delivery.md`); no worker spawns until it is running.
-     Substitute `<pack-root>` with the loaded pack root;
-     never use the product/worktree current directory.
-     The upstream pack source remains `scripts/watch-workers.mjs` for
-     development and fixtures.
+   - `scripts/watch-workers.mjs` is optional background monitoring (`--root ~/.mono-agent-workflow/orchestrator/<product>`); never block dispatch, spawn or resume on watcher PID/pulse.
    - Select [execution Issues](references/lifecycle.md#задачи-этапов) only; never pass a task labelled `Этап` to `dispatch.mjs` (the script cannot inspect labels).
    - One of the [execution Issues](references/lifecycle.md#задачи-этапов) per worker. Use `scripts/orchestrator/dispatch.mjs`
-     with Issue, root, config, snapshot bodies and the explicit lifecycle moves,
-     open-decision count and verification command. It builds pins/digest, extracts,
-     start-gate and spawn requests, renders the single dispatch template, passes
-     start, launches through spawn.mjs and appends the UTC ledger event. Refusals
-     before spawn register no attempt; --preapply requires the approved manifest and mandate.
-     Spawn through the runtime transport with
-     `templates/orchestrator-dispatch.md`: one delivery, full context snapshot, AFK
-     contract, engine block, mailbox path, authorization. Include the
-     no-sub-delegation rule in every dispatch prompt.
-   - Dispatch mono:deliver once per approved [execution Issues](references/lifecycle.md#задачи-этапов) with the full snapshot,
-     exact identity command, start-gate request and required phase capabilities.
-     Pin request handshake=wait|resume (default resume), profile=short|full
-     (default full), immutable pins {file,digest}; short only tiny/standard,
-     critical null, afk true, openDecisions 0 (last two supplied by orchestrator).
-     Use installed scripts/orchestrator/spawn.mjs; never session-local helpers.
-     Select worker role by the model policy and recorded technical judgment;
-     preserve launch pins on resume. The tool enforces halt and durable registration before execution.
-     Attempt and progress thresholds warn. Keep worktree, attempt log and
-     context across phases. Respect dependencies/concurrency configuration.
-   - For lifecycle-carrying startup follow Two-Phase Dispatch Handshake in
-     references/orchestration-dispatch.md exactly: pre-move snapshot, validated ack,
-     read-back of every move, verified writer, private record, ack rename,
-     gates removal. Wait: consume live waiting writer without resume; resume:
-     same-thread registered writer. Use `scripts/orchestrator/accept.mjs ack`
-     to validate before printing a digest-bound move plan; apply via the connector
-     and supply --readback with planDigest and fresh observations. Identical
-     consumption completes recovery without another plan; conflicting records
-     refuse. It delegates to installed consume-gate-ack.mjs and,
-     only for exit/resume recovery, resume.mjs. Missing/contradictory evidence never
-     permits lifecycle replay; poll both mailbox and fallback.
-   - Use active control for dispatch, draining for existing work only, idle only
-     with empty registry. halt refuses spawn/resume without stopping workers.
-     Keep attempts.json when an entry retires. Only `dispatch.mjs --approach-changed`
-     counts a new attempt. At 3 counted attempts the pack warns.
+     with Issue, root, config, snapshot bodies, open-decision count and verification command (defaults from `orchestration.dispatch` when set). It fetches `origin/main` and checks logins outside locks, locks only per-attempt local writes (`locks/<ISSUE>.lock`), builds pins/digest, extracts, start-gate and spawn requests, renders `templates/orchestrator-dispatch.md`, launches through `spawn.mjs` and appends the UTC ledger event. Refusals before spawn register no attempt; `--preapply` requires the approved manifest and mandate. Include the no-sub-delegation rule in every dispatch prompt.
+   - Direct start (`handshake=direct`, default) launches the worker straight into `mono:deliver` with no two-phase ACK pause, no `control.state` admission check, and no blocking on dead/stale PIDs in `workers.json`; optional `handshake=wait|resume` with explicit `--gates` remains supported only when requested. Pin `profile=short|full` (default `full`), immutable `pins {file,digest}`; `short` requires tiny/standard, `critical: null`, `afk: true`, `openDecisions: 0`. Use installed `scripts/orchestrator/spawn.mjs`; never session-local helpers. Select worker role by model policy and technical judgment; preserve launch pins on resume.
+   - Explicit owner `control.halt: true` stops new spawns/resumes without touching running workers; `control.json` and `control.state` are otherwise not required to start work. Keep `attempts.json` when an entry retires. Only `dispatch.mjs --approach-changed` counts a new attempt. At 3 counted attempts the pack warns.
 5. `monitor`
    - Apply the durable late-bot-feedback cursor
      in references/orchestration-delivery.md on restore and each deploy; P1/P2

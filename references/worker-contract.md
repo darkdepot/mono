@@ -38,24 +38,9 @@ as dispatched. Findings: `blocked`, exact replacement bytes; artifact owner
 (handoff: Spec/record; mono:issue renews issue-only) repairs, then NEW dispatch;
 never a repaired manifest via resume.
 
-## Two-Phase Dispatch Handshake
+## Direct Start
 
-Initial moves only (also Issue activation in Delivery Project); pre-move snapshot valid.
-Before ack: implement entry/approval/seam/lane pre-start delivery check.
-Gate completion/blocker/stop: reports/<ISSUE-KEY>-gate-ack-a<N>.json;
-denied: <worktree>/.orchestrator, same name, never both.
-
-```json
-{"issue":"<ISSUE-KEY>","phase":"gate","status":"gates-passed | blocked",
- "gates":[{"gate":"<gate name>","status":"pass | blocked","evidence":"<one line>"}]}
-```
-
-Unique/nonempty gate names. gates-passed: exact set/all pass; blocked: nonempty
-subset/one blocked. Blocked ack precedes report (missing blocked; adverse needs-human),
-no move. Passed: no code/move/write/report. Codex wait-ack warns after ackWaitSec and waits for consumption read-back. Applied read-backs update state; delivery check,
-no identity rerun. Resume: Codex exits; desktop/fallback retains session; all move
-read-backs and identity/check rerun. Never repeat moves. No-move retry: current
-snapshot, no ack/update. Consumption is not approval.
+Default dispatch (`handshake: direct`) starts implementation immediately after the pack identity gate and `gate.mjs start`, with no gate-ack pause or two-phase confirmation. If an explicit legacy dispatch supplies non-empty `gates`, write `reports/<ISSUE-KEY>-gate-ack-a<N>.json` (fallback `<worktree>/.orchestrator/`, never both) and follow the dispatched `wait`/`resume` instruction.
 
 ## Sandbox ladder
 
