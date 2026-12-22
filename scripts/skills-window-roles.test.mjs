@@ -5,7 +5,7 @@ const repo=process.cwd();
 function setup(t,host,mode){
  const cwd=fs.mkdtempSync(path.join(os.tmpdir(),'mono-roles-'));t.after(()=>fs.rmSync(cwd,{recursive:true,force:true}));
  const authFile=path.join(cwd,'auth.json');fs.writeFileSync(authFile,'{}');
- return {host,cwd,packRoot:repo,authFile,outputDir:path.join(cwd,'out'),timeoutMs:10000,idleMs:10,maxTurns:64,binary:{command:process.execPath,args:[path.join(repo,'scripts/test-fixtures/skills-role-host.mjs'),mode,repo]},mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__get_workspace',path:['name'],equals:'Test Space'},scenario:{prompt:'Run roles',brief:'Колонка Источник из source; пусто — прочерк.',allowedTools:['*'],windows:[{mode:'label',label:'Утвердить, продолжу позже'}],expectedWindows:[{id:'approve',role:'approval',decision:'Утвержд',advice:'Совет',reason:'Research',summary:['Что']}]}};
+ return {host,cwd,packRoot:repo,authFile,outputDir:path.join(cwd,'out'),timeoutMs:10000,idleMs:10,maxTurns:64,binary:{command:process.execPath,args:[path.join(repo,'scripts/test-fixtures/skills-role-host.mjs'),mode,repo]},mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'},scenario:{prompt:'Run roles',brief:'Колонка Источник из source; пусто — прочерк.',allowedTools:['*'],windows:[{mode:'label',label:'Утвердить, продолжу позже'}],expectedWindows:[{id:'approve',role:'approval',decision:'Утвержд',advice:'Совет',reason:'Research',summary:['Что']}]}};
 }
 for(const host of ['claude','codex']){
  for(const mode of ['roles','roles-many','roles-tail'])test(`${host}: ${mode} defaults precede/follow the target without consuming its policy`,async t=>{

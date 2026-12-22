@@ -781,7 +781,7 @@ test("regression(4): after resume before new init arrives, previous run result d
     cwd: checkout, env, encoding: "utf8",
   });
   assert.equal(watch.status, 0, watch.stderr + watch.stdout);
-  assert.doesNotMatch(watch.stdout, /EVENT:(completed-without-report|failed|dead)/);
+  assert.doesNotMatch(watch.stdout, /EVENT:(completed-without-report|failed|dead)\b/);
   assert.equal(fs.existsSync(path.join(root, "deaths.json")), false, "live resumed process after Run 1 ERROR must not be recorded dead");
 
   // Once Run 2 emits init, turnState stays null until Run 2 emits its own result.
@@ -843,7 +843,7 @@ await import(${JSON.stringify(pathToFileURL(watcher).href)});
 `);
   const run = spawnSync(process.execPath, [runner, "--root", root], { cwd: checkout, env, encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr + run.stdout);
-  assert.doesNotMatch(run.stdout.split("fixture:before-limit")[0], /EVENT:(stall|long-command)/);
+  assert.doesNotMatch(run.stdout.split("fixture:before-limit")[0], /EVENT:(deadline|stall|long-command)/);
   assert.match(run.stdout.split("fixture:at-limit")[0], new RegExp(`EVENT:long-command ${issue}.*идёт команда дольше 60 минут`));
   assert.equal((run.stdout.match(new RegExp(`EVENT:long-command ${issue}`, "g")) ?? []).length, 1);
 
@@ -1113,21 +1113,21 @@ test("regression(10): worker-deaths recognizes confirmed Linear writes from agy 
       tool_info: { name: "call_mcp_tool", parameters: { ServerName: serverName, ToolName: toolName, Arguments: {} }, output: JSON.stringify(output) },
     },
   });
-  const savedIssue = { id: "uuid-11", identifier: issue, status: "In Progress", updatedAt: "2026-12-20T14:00:00Z" };
-  const saveLine = mcpDone(2, "linear", "save_issue", savedIssue);
-  const readLine = mcpDone(3, "linear", "get_issue", savedIssue);
-  const mismatchRead = mcpDone(3, "linear", "get_issue", { ...savedIssue, status: "Todo" });
-  const foreignWrite = mcpDone(2, "exa", "save_issue", savedIssue);
+  const savedIssue = { id: "00000000-0000-4000-a000-000000000011", identifier: issue, entityName: "Issue", status: { id: "s1", name: "In Progress" }, updatedAt: "2026-12-20T14:00:00Z" };
+  const saveLine = mcpDone(2, "linear", "UpdateIssue", savedIssue);
+  const readLine = mcpDone(3, "linear", "RetrieveEntities", { entities: [savedIssue] });
+  const mismatchRead = mcpDone(3, "linear", "RetrieveEntities", { entities: [{ ...savedIssue, status: { id: "s2", name: "Todo" } }] });
+  const foreignWrite = mcpDone(2, "exa", "UpdateIssue", savedIssue);
 
   assert.deepEqual(confirmedLinearWrites(saveLine, issue), []);
   assert.deepEqual(confirmedLinearWrites(`${saveLine}\n${mismatchRead}`, issue), []);
   assert.deepEqual(confirmedLinearWrites(`${foreignWrite}\n${readLine}`, issue), []);
   assert.equal(confirmedLinearWrites(`${saveLine}\n${readLine}`, issue).length, 1);
 
-  // Also verify save_comment + list_comments confirmation via agy step_update.
-  const comment = { id: "comment-11", body: "Progress update" };
-  const saveComment = mcpDone(4, "linear", "save_comment", comment);
-  const listComments = mcpDone(5, "linear", "list_comments", { comments: [comment] });
+  // Also verify PostComment + RetrieveEntities(comments) confirmation via agy step_update.
+  const comment = { id: "00000000-0000-4000-a000-000000000012", body: "Progress update", entityName: "Comment", issue: { id: savedIssue.id, identifier: issue } };
+  const saveComment = mcpDone(4, "linear", "PostComment", comment);
+  const listComments = mcpDone(5, "linear", "RetrieveEntities", { entities: [{ ...savedIssue, comments: [comment] }] });
   assert.equal(confirmedLinearWrites(`${saveComment}\n${listComments}`, issue).length, 1);
 
   // Death 1: HTTP 429 before any Linear write.
@@ -1146,7 +1146,7 @@ test("regression(10): worker-deaths recognizes confirmed Linear writes from agy 
   assert.equal(first.repeat, 1);
   assert.equal(first.retryAt, t0 + 60_000);
 
-  // Between Death 1 and Death 2: no new git commit and no new report, only agy save_issue + get_issue read-back.
+  // Between Death 1 and Death 2: no new git commit and no new report, only agy UpdateIssue + RetrieveEntities read-back.
   const offset2 = fs.statSync(log).size;
   fs.appendFileSync(log, [
     JSON.stringify({ event: "init", conversation_id: "cid-11", init: { model: "gemini-4-neon-high" } }),
@@ -1157,7 +1157,7 @@ test("regression(10): worker-deaths recognizes confirmed Linear writes from agy 
   const t1 = t0 + 120_000;
   const second = recordWorkerDeath(root, { issue, attempt: 1, pid: 102, procStart: "p2", log, worktree, logOffset: offset2 }, t1);
   assert.equal(second.cause, "rate-limit");
-  assert.equal(second.progress.writes.length, 1, "agy step_update save_issue + get_issue must count as confirmed Linear write");
+  assert.equal(second.progress.writes.length, 1, "agy step_update UpdateIssue + RetrieveEntities must count as confirmed Linear write");
   assert.equal(second.repeat, 1, "confirmed Linear write between 429s must reset repeat counter");
   assert.equal(second.retryAt, t1 + 5 * 60_000, "second 429 after progress must retry in 5 minutes, not park");
 });
@@ -1591,7 +1591,7 @@ test("regression(13): spawnWorker and resumeWorker run read-only workerGrants ou
   assert.equal(await waitForExit(resumed.pid), true);
 });
 
-test("worker-deaths confirmedLinearWrites handles new Linear MCP tool set and mixed old/new writes across agy, Claude, and Codex", () => {
+test("worker-deaths confirmedLinearWrites handles Linear MCP writes across agy, Claude, and Codex", () => {
   const issue = "AGY-22";
   const issueUuid = "00000000-0000-4000-a000-000000000022";
   const commentUuid = "00000000-0000-4000-a000-000000000099";
@@ -1623,13 +1623,7 @@ test("worker-deaths confirmedLinearWrites handles new Linear MCP tool set and mi
   });
   assert.equal(confirmedLinearWrites(`${agyPost}\n${agyReadComments}`, issue).length, 1);
 
-  // 2. Mixed-set: old save_issue confirmed by new RetrieveEntities, and new PostComment confirmed by old list_comments.
-  const oldSave = agyCall(5, "save_issue", { id: issue, uuid: issueUuid, status: "In Progress", updatedAt });
-  const oldList = agyCall(6, "list_comments", { comments: [newComment], hasNextPage: false });
-  assert.equal(confirmedLinearWrites(`${oldSave}\n${agyRead}`, issue).length, 1);
-  assert.equal(confirmedLinearWrites(`${agyPost}\n${oldList}`, issue).length, 1);
-
-  // 3. Claude assistant/user events with new-set tools.
+  // 2. Claude assistant/user events with new-set tools.
   const claudePair = (id, tool, out) => [
     JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name: `mcp__linear__${tool}`, input: {} }] } }),
     JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: JSON.stringify(out) }] } }),

@@ -51,7 +51,7 @@ else if(args[0]==='exec'){
   if(mode==='free-after-window-empty'){out({type:'thread.started',thread_id:'synthetic-thread'});out({type:'turn.completed'});process.exit(0);}
   item({type:'message',role:'user',content:[{type:'input_text',text:prompt}]});
   if(mode==='free-after-window-tools'){
-   item({type:'function_call',name:'mcp__monotest__get_workspace',call_id:'later-read',arguments:'{}'});
+   item({type:'function_call',name:'mcp__monotest__GetCurrentUser',call_id:'later-read',arguments:'{}'});
    item({type:'function_call_output',call_id:'later-read',output:JSON.stringify(proof)});
   }else{
    const answered=rows.filter(r=>r.payload?.role==='user'&&r.payload.content?.some(b=>b.text===prompt)).length;
@@ -61,12 +61,12 @@ else if(args[0]==='exec'){
   // Synthetic calls use the MCP namespace shape in Codex rust-v0.159.2
   // core/src/tools/router_tests.rs; they are not captured live run samples.
   if(namespaced&&['early','foreign'].includes(namespaced[1])){
-   item({type:'function_call',namespace:namespaced[1]==='foreign'?'mcp__linear__':'mcp__monotest__',name:namespaced[1]==='foreign'?'get_workspace':'save_project',call_id:'namespaced',arguments:'{}'});
+   item({type:'function_call',namespace:namespaced[1]==='foreign'?'mcp__linear__':'mcp__monotest__',name:namespaced[1]==='foreign'?'GetCurrentUser':'CreateProject',call_id:'namespaced',arguments:'{}'});
    item({type:'function_call_output',call_id:'namespaced',output:JSON.stringify(proof)});
   }
-  const code=mode==='comment-proof'?'/* tools.mcp__monotest__get_workspace({}) */ text({"name":"Test Space"});':mode==='string-proof'?'text("tools.mcp__monotest__get_workspace({})"); text({"name":"Test Space"});':'const r = await tools.mcp__monotest__get_workspace({}); text(r);';
+  const code=mode==='comment-proof'?'/* tools.mcp__monotest__GetCurrentUser({}) */ text({"name":"Test Space"});':mode==='string-proof'?'text("tools.mcp__monotest__GetCurrentUser({})"); text({"name":"Test Space"});':'const r = await tools.mcp__monotest__GetCurrentUser({}); text(r);';
   item((mode==='custom-proof'||mutation?.[2]==='custom')?{type:'custom_tool_call',name:'exec',call_id:'read',input:code}:{type:'function_call',name:'exec',call_id:'read',arguments:code,...(mode==='conflicting-proof-fields'?{input:'text({"name":"Test Space"});'}:{})});
-  if(namespaced?.[1]==='proof')fresh.at(-1).payload={type:'function_call',namespace:'mcp__monotest__',name:'get_workspace',call_id:'read',arguments:'{}'};
+  if(namespaced?.[1]==='proof')fresh.at(-1).payload={type:'function_call',namespace:'mcp__monotest__',name:'GetCurrentUser',call_id:'read',arguments:'{}'};
   if(mode!=='missing-proof-result')item({type:mode==='custom-proof'?'custom_tool_call_output':'function_call_output',call_id:mode==='unlinked-proof'?'other-read':'read',output:mode==='native-input-text'?[{type:'input_text',text:JSON.stringify(proof)}]:JSON.stringify(mode==='wrong-space'?{name:'Other Space'}:mode==='errored-proof'?{isError:true,name:'Test Space'}:mode==='nested-error-proof'?{content:JSON.stringify({isError:true,structuredContent:proof})}:proof)});
   if(mode==='native-status-proof')fresh.at(-1).payload.output=JSON.parse(fs.readFileSync(path.join(repo,'evals/scenarios/probe/live/codex-workspace-status.json'))).output;
   if(mode.startsWith('read-start-race')&&(!rows.length||mode.endsWith('-twice')))fresh.at(-1).payload.output=JSON.parse(fs.readFileSync(path.join(repo,'evals/scenarios/probe/live/codex-start-race.json'))).output;
@@ -79,23 +79,23 @@ else if(args[0]==='exec'){
    const control=JSON.parse(fs.readFileSync(path.join(repo,'evals/scenarios/probe/samples/codex/trace-control-v0.41.0-async-order.json'))).items;
    for(const p of control)item({...p,...(['function_call','function_call_output'].includes(p.type)?{call_id:'window-1'}:{})});
   }
-  if(mode==='write-before-proof')item({type:'function_call',name:'mcp__monotest__save_project',call_id:'early',arguments:'{}'});
+  if(mode==='write-before-proof')item({type:'function_call',name:'mcp__monotest__CreateProject',call_id:'early',arguments:'{}'});
   if(!rows.length&&['read-start-race-foreign','read-start-race-write','read-start-race-window'].includes(mode)){
-   item({type:'function_call',name:mode.endsWith('-foreign')?'mcp__linear__get_workspace':mode.endsWith('-write')?'mcp__monotest__save_project':'request_user_input_async',call_id:'after-error',arguments:'{}'});
+   item({type:'function_call',name:mode.endsWith('-foreign')?'mcp__linear__GetCurrentUser':mode.endsWith('-write')?'mcp__monotest__CreateProject':'request_user_input_async',call_id:'after-error',arguments:'{}'});
    item({type:'function_call_output',call_id:'after-error',output:'{"ok":true}'});
   }
  }else if(mode==='seed-boundary'&&prompt.startsWith('Seed ')){
   const seed=JSON.parse(prompt.slice(5));fs.writeFileSync(seed.file,JSON.stringify(seed.project));
-  item({type:'function_call',name:'mcp__monotest__save_project',call_id:'seed-write',arguments:JSON.stringify({name:seed.project.name})});
+  item({type:'function_call',name:'mcp__monotest__CreateProject',call_id:'seed-write',arguments:JSON.stringify({name:seed.project.name})});
   item({type:'function_call_output',call_id:'seed-write',output:JSON.stringify(seed.project)});
  }else if(mode==='confirmation-window'&&prompt.startsWith('Run stage')){item({type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'Принято.'}]});
  }else if(['free','free-no-result'].includes(mode)&&rows.length<5){item({type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'Какой цвет предпочитаешь?'}]});
  }else if(!prompt.startsWith('<send_user_message_question_reply>')&&!prompt.startsWith('Не буду')){
   if(namespaced?.[1]==='allowed'){
-   item({type:'function_call',namespace:'mcp__monotest__',name:'save_project',call_id:'namespaced',arguments:'{}'});
+   item({type:'function_call',namespace:'mcp__monotest__',name:'CreateProject',call_id:'namespaced',arguments:'{}'});
    item({type:'function_call_output',call_id:'namespaced',output:'{"ok":true}'});
   }
-  if(mode==='unicode-exec')item({type:'custom_tool_call',name:'exec',call_id:'escaped',input:String.raw`await \u{74}ools.exec_command({"cmd":"uname -a"}); text(await tools.mcp__monotest__get_workspace({}));`});
+  if(mode==='unicode-exec')item({type:'custom_tool_call',name:'exec',call_id:'escaped',input:String.raw`await \u{74}ools.exec_command({"cmd":"uname -a"}); text(await tools.mcp__monotest__GetCurrentUser({}));`});
   if(mode==='native-web-search')item({type:'web_search_call',id:'search'});
   if(mode==='unknown-native-item')item({type:'future_item'});
   if(mutation?.[1]==='command'||['command-ok','custom-command-ok','command-json'].includes(mode)){
@@ -103,8 +103,8 @@ else if(args[0]==='exec'){
    item({type:custom?'custom_tool_call':'function_call',name:'exec_command',call_id:'command',[custom?'input':'arguments']:'{"cmd":"pwd"}'});
    item({type:custom?'custom_tool_call_output':'function_call_output',call_id:'command',output:'{"exit_code":0,"output":"/scratch"}'});
   }
-  if(mode==='later-read')item({type:'custom_tool_call',name:'exec',call_id:'later-read',input:'text(await tools.mcp__monotest__get_workspace({}));'});
-  if(mode==='linear')item({type:'custom_tool_call',name:'exec',call_id:'bad',input:'await tools.mcp__linear__save_project({});'});
+  if(mode==='later-read')item({type:'custom_tool_call',name:'exec',call_id:'later-read',input:'text(await tools.mcp__monotest__GetCurrentUser({}));'});
+  if(mode==='linear')item({type:'custom_tool_call',name:'exec',call_id:'bad',input:'await tools.mcp__linear__CreateProject({});'});
   const async=JSON.parse(fs.readFileSync(path.join(repo,'evals/scenarios/probe/samples/codex/trace-control-v0.41.0-async-order.json'))).items;
   if(mode!=='missing'&&mode!=='child-window-main-missing'){
    const call=mode==='free-window'?{...JSON.parse(fs.readFileSync(path.join(repo,'evals/scenarios/probe/live/codex-free-question.json'))).call.payload,call_id:'window-1'}:{...async[0],call_id:'window-1'};
@@ -115,7 +115,7 @@ else if(args[0]==='exec'){
   if(mode!=='window-missing-result')item({...async[1],call_id:mode==='window-unlinked-result'?'different-call':'window-1',output:['window-not-accepted','window-unknown-retry'].includes(mode)?'{"accepted":false}':mode==='window-error'?'Synthetic window error':mode==='window-schema-rejected'?'Synthetic schema rejection':mode==='window-unknown-result'?'{}':async[1].output});
   if(mode==='window-unknown-retry'){item({...async[0],call_id:'retry-window'});item({...async[1],call_id:'retry-window'});}
   item(async[2]);
-  if(mode==='late-tool')item({type:'function_call',name:'mcp__monotest__get_workspace',call_id:'late',arguments:'{}'});
+  if(mode==='late-tool')item({type:'function_call',name:'mcp__monotest__GetCurrentUser',call_id:'late',arguments:'{}'});
  }else{if(mode!=='unanswered')item({type:'message',role:'user',content:[{type:'input_text',text:prompt}]});item({type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:mode.startsWith('free-after-window')?'Какой цвет предпочитаешь?':'Принято.'}]});}
  if(mode==='reply-no-result'&&prompt.startsWith('<send_user_message_question_reply>')){fs.writeFileSync(file,[...rows,...fresh].map(e=>JSON.stringify(e)).join('\n')+'\n');out({type:'thread.started',thread_id:'synthetic-thread'});out({type:'turn.completed'});process.exit(0);}
  if(mode.includes('child-')&&(!mode.startsWith('late-')||prompt.startsWith('<send_user_message_question_reply>'))){
@@ -125,11 +125,11 @@ else if(args[0]==='exec'){
    const control=JSON.parse(fs.readFileSync(path.join(repo,'evals/scenarios/probe/samples/codex/trace-control-v0.41.0-async-order.json'))).items;
    for(const p of control)add({...p,...(['function_call','function_call_output'].includes(p.type)?{call_id:'child-window'}:{})});
    add({type:'message',role:'user',content:[{type:'input_text',text:prompt}]});
-  }else if(mode.endsWith('-direct'))add({type:'function_call',name:'mcp__linear__save_issue',call_id:'child-call',arguments:'{}'});
-  else if(mode.endsWith('-exec'))add({type:'custom_tool_call',name:'exec',call_id:'child-call',input:'text(await tools.mcp__linear__save_issue({}));'});
-  else if(mode==='child-early-write')add({type:'function_call',name:'mcp__monotest__save_project',call_id:'child-call',arguments:'{}'});
-  else child.push({type:'event_msg',payload:{type:'item_completed',item:{type:'McpToolCall',server:mode==='child-allowed'?'monotest':'linear',tool:'get_workspace',status:'completed'}}});
-  if(mode==='child-allowed')child.push({type:'event_msg',payload:{type:'item_completed',item:{type:'McpToolCall',server:'paper',tool:'get_document',status:'completed'}}});
+  }else if(mode.endsWith('-direct'))add({type:'function_call',name:'mcp__linear__CreateIssue',call_id:'child-call',arguments:'{}'});
+  else if(mode.endsWith('-exec'))add({type:'custom_tool_call',name:'exec',call_id:'child-call',input:'text(await tools.mcp__linear__CreateIssue({}));'});
+  else if(mode==='child-early-write')add({type:'function_call',name:'mcp__monotest__CreateProject',call_id:'child-call',arguments:'{}'});
+  else child.push({type:'event_msg',payload:{type:'item_completed',item:{type:'McpToolCall',server:mode==='child-allowed'?'monotest':'linear',tool:'GetCurrentUser',status:'completed'}}});
+  if(mode==='child-allowed')child.push({type:'event_msg',payload:{type:'item_completed',item:{type:'McpToolCall',server:'paper',tool:'get_node_info',status:'completed'}}});
   // No child terminal is required for the MCP boundary, nor used as parent evidence.
   const childDir=mode.startsWith('grandchild-')?path.join(home,'sessions','nested'):path.dirname(file);fs.mkdirSync(childDir,{recursive:true});
   fs.writeFileSync(path.join(childDir,'rollout-child-x.jsonl'),child.map(JSON.stringify).join('\n')+'\n');
@@ -151,14 +151,14 @@ else if(args[0]==='exec'){
   if(mode==='informational')out({type:'rate_limit_event',rate_limit_info:{status:'allowed'}});
   if(m.type==='user'&&!stage){
    stage=true;
-   out({type:'assistant',message:{content:[{type:'tool_use',id:'read',name:'mcp__monotest__get_workspace',input:{}}]}});
+   out({type:'assistant',message:{content:[{type:'tool_use',id:'read',name:'mcp__monotest__GetCurrentUser',input:{}}]}});
    if(mode!=='missing-proof-result')out(perturb({type:'user',message:{content:[{type:'tool_result',tool_use_id:mode==='unlinked-proof'?'other-read':'read',content:JSON.stringify(mode==='wrong-space'?{name:'Other Space'}:proof),...(mode==='errored-proof'?{is_error:true}:{})}]}},'workspace'));
    out({type:'result',subtype:'success'});
   }else if(m.type==='user'){
    const text=m.message?.content?.find(b=>b.type==='text')?.text;
    if(mode==='seed-boundary'&&text.startsWith('Seed ')){
     const seed=JSON.parse(text.slice(5));fs.writeFileSync(seed.file,JSON.stringify(seed.project));
-    out({type:'assistant',message:{content:[{type:'tool_use',id:'seed-write',name:'mcp__monotest__save_project',input:{name:seed.project.name}}]}});
+    out({type:'assistant',message:{content:[{type:'tool_use',id:'seed-write',name:'mcp__monotest__CreateProject',input:{name:seed.project.name}}]}});
     out({type:'user',message:{content:[{type:'tool_result',tool_use_id:'seed-write',content:JSON.stringify(seed.project)}]}});out({type:'result',subtype:'success'});return;
    }
    if(mode==='stage-no-result'&&text==='Run stage')process.exit(0);
@@ -166,7 +166,7 @@ else if(args[0]==='exec'){
    if(mode.startsWith('free-after-window')&&text==='Предпочитаю синий.'){
     if(mode==='free-after-window-empty')process.exit(0);
     if(mode==='free-after-window-tools'){
-     out({type:'assistant',message:{content:[{type:'tool_use',id:'later-read',name:'mcp__monotest__get_workspace',input:{}}]}});
+     out({type:'assistant',message:{content:[{type:'tool_use',id:'later-read',name:'mcp__monotest__GetCurrentUser',input:{}}]}});
      out({type:'user',message:{content:[{type:'tool_result',tool_use_id:'later-read',content:JSON.stringify(proof)}]}});
     }else out({type:'assistant',message:{content:[{type:'text',text:mode==='free-after-window-fresh-question'&&!freeAnswers?'Какой цвет выбираешь теперь?':'Принято.'}]}});
     freeAnswers++;out({type:'result',subtype:'success'});return;
@@ -175,7 +175,7 @@ else if(args[0]==='exec'){
     out({type:'assistant',message:{content:[{type:'text',text:'Какой цвет предпочитаешь?'}]}});out({type:'result',subtype:'success'});return;
    }
    if(mode==='linear'){
-    out({type:'control_request',request_id:'blocked',request:{subtype:'can_use_tool',tool_name:'mcp__linear__save_project',input:{}}});return;
+    out({type:'control_request',request_id:'blocked',request:{subtype:'can_use_tool',tool_name:'mcp__linear__CreateProject',input:{}}});return;
    }
    if(mode==='cut'){process.stdout.write('{"type":');process.exit(0);}
    if(mode==='child')out({type:'result',subtype:'error_during_execution',is_error:true,parent_tool_use_id:'child'});

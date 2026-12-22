@@ -36,7 +36,7 @@ description: >-
 
 ## Подготовка и показ
 
-- Создай задачу до старта: в `CreateIssue` опусти `project` (не `project: null`) и передай `assignee: {id: "<UUID из GetCurrentUser>"}` (в `save_issue` — `assignee: "me"`, при правке сохрани исполнителя). Строка `Тематический проект:` в «Связи» не связывает с Project.
+- Создай задачу до старта: в `CreateIssue` опусти `project` (не `project: null`) и передай `assignee: {id: "<UUID из GetCurrentUser>"}` (при правке сохрани исполнителя). Строка `Тематический проект:` в «Связи» не связывает с Project.
 - `mono:review issue-only` добровольно (по запросу или при споре). Отпечаток — только `scripts/resolve-issue-context.mjs --emit-fingerprint` (`decisions.md`).
 - **Workbench**: проверь команду продукта, создай ровно одну задачу без проекта, перечитай по UUID и верни оркестратору ключ и UUID для `targets.standaloneIssueIds` (`products.json`).
 - Покажи итог до 120 слов (вывод, изменение, проверка, что не входит, ссылка, даты в часовом поясе владельца/хоста) и вопрос об утверждении и старте (`owner-dialog.md`, без тела и служебных слов).

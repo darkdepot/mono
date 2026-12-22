@@ -279,6 +279,7 @@ const steps = [
   { id: "pack-releases", weight: 5, label: "node --test side-by-side pack releases", cmd: "node", cmdArgs: ["--test", "scripts/pack-releases.test.mjs"] },
   { id: "decision-storage", weight: 3, label: "node --test decision storage and pack tree", cmd: "node", cmdArgs: ["--test", "scripts/decision-storage.test.mjs"] },
   { id: "rounds", weight: 1, label: "node --test countercheck rounds", cmd: "node", cmdArgs: ["--test", "scripts/rounds.test.mjs"] },
+  { id: "speed-report", weight: 1, label: "node --test speed report", cmd: "node", cmdArgs: ["--test", "scripts/speed-report.test.mjs"] },
   { id: "remark-check", weight: 8, label: "node --test remark check and collector alive", cmd: "node", cmdArgs: ["--test", "scripts/remark-check.test.mjs"] },
   { id: "verify-plan", weight: 10, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
   // A green run still names the wiki pages whose sources changed since they were last read.
@@ -291,13 +292,15 @@ const steps = [
   { id: "watcher-launch", weight: [12, 21, 6, 9, 9], shards: 5, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
   { id: "orchestrator-control", weight: 1, label: "node --test orchestrator control", cmd: "node", cmdArgs: ["--test", "scripts/control.test.mjs"] },
   { id: "orchestrator-stop", weight: 2, label: "node --test watcher crash vs finished turn and stop", cmd: "node", cmdArgs: ["--test", "scripts/watcher-stop.test.mjs"] },
+  { id: "orchestrator-wait", weight: 2, label: "node --test orchestrator waits with deadline", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-wait.test.mjs"] },
+  { id: "watcher-sleep", weight: 1, label: "node --test sleep and battery handling", cmd: "node", cmdArgs: ["--test", "scripts/watcher-sleep.test.mjs"] },
   // Run the installed command scenarios immediately. In the delivery group
   // Node queued this file behind shorter files even on an otherwise idle host.
   { id: "orchestrator-commands", weight: [10, 6, 6, 44, 3, 12, 6, 2, 38, 29], shards: 10, label: "node --test orchestrator commands", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-commands.test.mjs"] },
   { id: "delivery-runtime", weight: [15, 26, 23, 19, 14, 13, 14, 16], shards: 8, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
   { id: "claude-worker", weight: [6, 17, 13, 15], shards: 4, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs"] },
   { id: "agy-worker", weight: 14, label: "node --test Antigravity worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/agy-worker.test.mjs"] },
-  { id: "linear-tools", weight: 3, label: "node --test Linear tool registry and main parity", cmd: "node", cmdArgs: ["--test", "scripts/linear-tools.test.mjs", "scripts/linear-parity.test.mjs"] },
+  { id: "linear-tools", weight: 3, label: "node --test Linear tool registry", cmd: "node", cmdArgs: ["--test", "scripts/linear-tools.test.mjs"] },
   { id: "workbench-deploy-readiness", weight: [15, 28, 36, 30, 26], shards: 5, label: "node --test Workbench deploy readiness", cmd: "node", cmdArgs: ["--test", "scripts/workbench-deploy-readiness.test.mjs"] },
   { id: "workbench-holders", weight: [22, 26, 23, 15], shards: 4, label: "node --test Workbench holders", cmd: "node", cmdArgs: ["--test", "scripts/workbench-holders.test.mjs"] },
   { id: "workbench-agent", weight: [28, 26], shards: 2, label: "node --test Workbench agent", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent.test.mjs"] },

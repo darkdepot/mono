@@ -1,0 +1,283 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { atomicJson, processStart } from "./runtime.mjs";
+import {
+  parsePmsetLog,
+  parsePmsetBatt,
+  sleepDuration,
+  awakeWindow,
+  sleepEpisodes,
+  detectSleep,
+  powerEvents,
+  batteryStatus,
+} from "./qa-sleep.mjs";
+import { openWait, readEvents, readWaits } from "./orchestrator/wait.mjs";
+
+const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const watchScript = path.join(checkout, "scripts", "watch-workers.mjs");
+
+function makeRoot(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-849-"));
+  fs.mkdirSync(path.join(root, "logs"), { recursive: true });
+  fs.mkdirSync(path.join(root, "reports"), { recursive: true });
+  atomicJson(path.join(root, "control.json"), { state: "active" });
+  atomicJson(path.join(root, "workers.json"), {});
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+function pmsetTimestampUtc(ms) {
+  const d = new Date(ms);
+  const pad = n => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())} +0000`;
+}
+
+function writeJsonl(file, events, mtimeMs) {
+  fs.writeFileSync(file, events.map(e => JSON.stringify(e)).join("\n") + "\n");
+  const date = new Date(mtimeMs);
+  fs.utimesSync(file, date, date);
+}
+
+function watchOnce(root, envExtra = {}) {
+  const res = spawnSync(process.execPath, [watchScript, "--root", root, "--once"], {
+    cwd: checkout,
+    encoding: "utf8",
+    timeout: 30_000,
+    env: { ...process.env, ...envExtra },
+  });
+  assert.equal(res.status, 0, `watch-workers failed:\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);
+  return res.stdout;
+}
+
+test("MONO-849: parsePmsetBatt, sleepEpisodes, and backward-compatible qa-sleep exports", () => {
+  assert.deepEqual(
+    parsePmsetBatt("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t100%; charged; 0:00 remaining present: true\n"),
+    { source: "AC Power", percent: 100, state: "charged", onAc: true, charging: true, text: "100%, AC Power, charged" },
+  );
+  assert.deepEqual(
+    parsePmsetBatt("Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t72%; discharging; 4:10 remaining present: true\n"),
+    { source: "Battery Power", percent: 72, state: "discharging", onAc: false, charging: false, text: "72%, Battery Power, discharging" },
+  );
+  assert.deepEqual(
+    parsePmsetBatt("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t45%; charging; 1:10 remaining present: true\n"),
+    { source: "AC Power", percent: 45, state: "charging", onAc: true, charging: true, text: "45%, AC Power, charging" },
+  );
+  assert.deepEqual(
+    parsePmsetBatt("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t80%; AC attached; not charging present: true\n"),
+    { source: "AC Power", percent: 80, state: "AC attached; not charging", onAc: true, charging: false, text: "80%, AC Power, AC attached; not charging" },
+  );
+  assert.deepEqual(
+    parsePmsetBatt("Now drawing from 'AC Power'\n"),
+    { source: "AC Power", percent: null, state: null, onAc: true, charging: true, text: "AC Power" },
+  );
+  assert.equal(parsePmsetBatt(""), null);
+
+  // DarkWake inside an 8-hour sleep stays one episode; existing qa-sleep APIs preserve behavior.
+  const journal = [
+    "2026-12-01 10:00:00 +0000 Sleep               \tEntering Sleep state due to 'Clamshell Sleep':TCPKeepAlive=active Using AC (Charge:100%)",
+    "2026-12-01 13:00:00 +0000 DarkWake            \tDarkWake from Deep Idle [CDNP] : due to rtc/Maintenance Using AC (Charge:100%)",
+    "2026-12-01 13:01:00 +0000 Sleep               \tEntering Sleep state due to 'Maintenance Sleep':TCPKeepAlive=active Using AC (Charge:100%)",
+    "2026-12-01 18:00:00 +0000 Wake                \tWake from Deep Idle [CDNVA] : due to UserActivity Using AC (Charge:100%)",
+  ].join("\n");
+  const events = parsePmsetLog(journal);
+  const episodes = sleepEpisodes(events);
+  assert.equal(episodes.length, 1);
+  assert.equal(episodes[0].durationMs, 8 * 3600 * 1000);
+  assert.equal(episodes[0].reason, "Clamshell Sleep");
+  assert.equal(episodes[0].darkWakes, 1);
+  assert.equal(episodes[0].wakeType, "Wake");
+
+  const start = Date.parse("2026-12-01T09:59:00Z");
+  const end = Date.parse("2026-12-01T18:01:00Z");
+  assert.equal(sleepDuration(events, start, end), 8 * 3600 * 1000);
+  assert.equal(awakeWindow(start, end, events).ms, 120_000);
+  assert.deepEqual(detectSleep({ journal, from: start, to: end }), {
+    sleep: true,
+    source: "pmset",
+    at: "2026-12-01T10:00:00.000Z",
+    reason: "Clamshell Sleep",
+  });
+});
+
+test("MONO-849: 8-hour sleep with DarkWake, one crashed worker, one finished worker, and one live worker emits one EVENT:wake without shifting deadlines or burning attempts", t => {
+  const root = makeRoot(t);
+  const now = Date.now();
+  const wakeAt = now - 10_000;
+  const sleepAt = wakeAt - 8 * 3600 * 1000;
+  const darkWakeAt = sleepAt + 3 * 3600 * 1000;
+  const darkSleepAt = darkWakeAt + 60_000;
+  const beforeSleep = sleepAt - 30_000;
+
+  const powerLog = path.join(root, "pmset.log");
+  fs.writeFileSync(powerLog, [
+    `${pmsetTimestampUtc(sleepAt)} Sleep               \tEntering Sleep state due to 'Clamshell Sleep':TCPKeepAlive=active Using Batt (Charge:80%)`,
+    `${pmsetTimestampUtc(darkWakeAt)} DarkWake            \tDarkWake from Deep Idle [CDNP] : due to rtc/Maintenance Using Batt (Charge:76%)`,
+    `${pmsetTimestampUtc(darkSleepAt)} Sleep               \tEntering Sleep state due to 'Maintenance Sleep':TCPKeepAlive=active Using Batt (Charge:76%)`,
+    `${pmsetTimestampUtc(wakeAt)} Wake                \tWake from Deep Idle [CDNVA] : due to UserActivity Using Batt (Charge:72%)`,
+  ].join("\n") + "\n");
+  const battFile = path.join(root, "batt.txt");
+  fs.writeFileSync(battFile, "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t72%; discharging; 4:10 remaining present: true\n");
+
+  const identity = { packVersion: "test", sourceCommit: "a".repeat(40), surfaceRevision: 4 };
+  const worktree = path.join(root, "repo");
+  fs.mkdirSync(worktree, { recursive: true });
+
+  // 1. Crashed worker: dead PID, truncated turn, no report.
+  const crashLog = path.join(root, "logs", "MONO-901-mono-deliver-a1.jsonl");
+  writeJsonl(crashLog, [
+    { type: "thread.started", thread_id: "t-crash" },
+    { type: "turn.started" },
+  ], beforeSleep);
+
+  // 2. Finished worker: completed turn + fresh report (must NOT appear in failed).
+  const doneLog = path.join(root, "logs", "MONO-902-mono-deliver-a1.jsonl");
+  writeJsonl(doneLog, [
+    { type: "thread.started", thread_id: "t-done" },
+    { type: "turn.started" },
+    { type: "turn.completed", usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 5 } },
+  ], beforeSleep);
+  const doneReport = path.join(root, "reports", "MONO-902-mono-deliver.json");
+  atomicJson(doneReport, {
+    ...identity, issue: "MONO-902", stage: "mono-deliver", attempt: 1,
+    status: "green", phase_result: "green", head: "b".repeat(40),
+  });
+  const freshReportTime = new Date(Math.ceil(fs.statSync(doneLog).birthtimeMs) + 5);
+  fs.utimesSync(doneReport, freshReportTime, freshReportTime);
+
+  // 3. Alive worker: live PID, last activity 30s before 8h sleep -> awake age is 40s < stallSec (120s).
+  const aliveLog = path.join(root, "logs", "MONO-903-mono-deliver-a1.jsonl");
+  writeJsonl(aliveLog, [
+    { type: "thread.started", thread_id: "t-alive" },
+    { type: "turn.started" },
+  ], beforeSleep);
+
+  atomicJson(path.join(root, "workers.json"), {
+    "MONO-901": {
+      issue: "MONO-901", stage: "mono-deliver", transport: "codex-cli", attempt: 1,
+      ...identity, pid: 999_999_981, procStart: "dead-start", thread_id: "t-crash",
+      worktree, log: crashLog, spawned_at: new Date(beforeSleep - 30_000).toISOString(),
+    },
+    "MONO-902": {
+      issue: "MONO-902", stage: "mono-deliver", transport: "codex-cli", attempt: 1,
+      ...identity, pid: 999_999_982, procStart: "done-start", thread_id: "t-done",
+      worktree, log: doneLog, spawned_at: new Date(beforeSleep - 30_000).toISOString(),
+    },
+    "MONO-903": {
+      issue: "MONO-903", stage: "mono-deliver", transport: "codex-cli", attempt: 1,
+      ...identity, pid: process.pid, procStart: processStart(process.pid), thread_id: "t-alive",
+      worktree, log: aliveLog, spawned_at: new Date(beforeSleep - 30_000).toISOString(),
+    },
+  });
+
+  const env = { MONO_POWER_LOG_FILE: powerLog, MONO_BATTERY_FILE: battFile };
+  const out = watchOnce(root, env);
+  const wakeLines = out.split("\n").filter(line => line.includes("EVENT:wake "));
+  assert.equal(wakeLines.length, 1, `expected exactly one EVENT:wake:\n${out}`);
+  assert.match(wakeLines[0], /8h0m, darkWake=1/);
+  assert.match(wakeLines[0], /reason=Clamshell Sleep/);
+  assert.match(wakeLines[0], /battery=72%, Battery Power, discharging/);
+  assert.match(wakeLines[0], /failed=MONO-901\b/);
+  assert.doesNotMatch(wakeLines[0], /MONO-902|MONO-903/);
+  // Deadlines and progress are not shifted by sleep, and no duplicate EVENT:dead or death attempt is recorded.
+  assert.doesNotMatch(out, /EVENT:deadline MONO-903\b/, `sleep must not trigger deadline on live worker:\n${out}`);
+  assert.doesNotMatch(out, /EVENT:long-command MONO-903\b/, `sleep must not count as 60m hang:\n${out}`);
+  assert.doesNotMatch(out, /EVENT:dead MONO-90[123]\b/, `no duplicate dead event alongside wake:\n${out}`);
+  assert.equal(fs.existsSync(path.join(root, "worker-deaths.json")), false, "sleep crash summary must not spend death attempts");
+
+  // Second scan after restart must NOT emit a duplicate EVENT:wake for the same sleep episode.
+  const out2 = watchOnce(root, env);
+  assert.doesNotMatch(out2, /EVENT:wake\b/, `wake must not duplicate across watcher restarts:\n${out2}`);
+  assert.equal(readEvents(root, { since: 0 }).events.filter(e => e.event === "wake").length, 1);
+});
+
+test("MONO-849: 01.12.2026 case (lid closed at 100% AC Power, nothing crashed) emits one EVENT:wake with failed=none", t => {
+  const root = makeRoot(t);
+  const now = Date.now();
+  const wakeAt = now - 5_000;
+  const sleepAt = wakeAt - 45 * 60 * 1000;
+  const beforeSleep = sleepAt - 20_000;
+
+  const powerLog = path.join(root, "pmset-0112.log");
+  fs.writeFileSync(powerLog, [
+    `${pmsetTimestampUtc(sleepAt)} Sleep               \tEntering Sleep state due to 'Clamshell Sleep':TCPKeepAlive=active Using AC (Charge:100%)`,
+    `${pmsetTimestampUtc(wakeAt)} Wake                \tWake from Deep Idle [CDNVA] : due to UserActivity Using AC (Charge:100%)`,
+  ].join("\n") + "\n");
+  const battFile = path.join(root, "batt-100.txt");
+  fs.writeFileSync(battFile, "Now drawing from 'AC Power'\n -InternalBattery-0 (id=23265379)\t100%; charged; 0:00 remaining present: true\n");
+
+  const log = path.join(root, "logs", "ZENI-1-mono-deliver-a1.jsonl");
+  writeJsonl(log, [
+    { type: "thread.started", thread_id: "t-zeni" },
+    { type: "turn.started" },
+  ], beforeSleep);
+  atomicJson(path.join(root, "workers.json"), {
+    "ZENI-1": {
+      issue: "ZENI-1", stage: "mono-deliver", transport: "codex-cli", attempt: 1,
+      pid: process.pid, procStart: processStart(process.pid), thread_id: "t-zeni",
+      log, spawned_at: new Date(beforeSleep - 10_000).toISOString(),
+    },
+  });
+
+  const out = watchOnce(root, { MONO_POWER_LOG_FILE: powerLog, MONO_BATTERY_FILE: battFile });
+  const wakeLines = out.split("\n").filter(line => line.includes("EVENT:wake "));
+  assert.equal(wakeLines.length, 1, out);
+  assert.match(wakeLines[0], /45m/);
+  assert.match(wakeLines[0], /reason=Clamshell Sleep/);
+  assert.match(wakeLines[0], /battery=100%, AC Power, charged/);
+  assert.match(wakeLines[0], /failed=none\b/);
+  assert.doesNotMatch(out, /EVENT:(deadline|dead|long-command)/, out);
+});
+
+test("MONO-849: sleep mid-wait does not advance wait deadline, emits one EVENT:wake for open wait, and sleep without work emits nothing", t => {
+  const root = makeRoot(t);
+  const now = Date.now();
+  const wakeAt = now - 10_000;
+  const sleepAt = wakeAt - 2 * 3600 * 1000;
+  const openedAt = sleepAt - 300_000; // 5m awake before 2h sleep -> 5m10s awake total < 10m timeoutSec
+
+  const powerLog = path.join(root, "pmset-wait.log");
+  fs.writeFileSync(powerLog, [
+    `${pmsetTimestampUtc(sleepAt)} Sleep               \tEntering Sleep state due to 'Idle Sleep':TCPKeepAlive=active Using AC (Charge:100%)`,
+    `${pmsetTimestampUtc(wakeAt)} Wake                \tWake from Deep Idle [CDNVA] : due to UserActivity Using AC (Charge:100%)`,
+  ].join("\n") + "\n");
+  const battFile = path.join(root, "batt.txt");
+  fs.writeFileSync(battFile, "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t100%; charged; 0:00 remaining present: true\n");
+  const env = { MONO_POWER_LOG_FILE: powerLog, MONO_BATTERY_FILE: battFile };
+
+  // 1. No work in flight (empty workers.json and no open waits) -> NO EVENT:wake.
+  const emptyOut = watchOnce(root, env);
+  assert.doesNotMatch(emptyOut, /EVENT:wake\b/, `sleep without work in flight must not emit wake:\n${emptyOut}`);
+
+  // 2. Open wait spanning the 2-hour sleep -> wait stays open without deadline, emits one EVENT:wake.
+  openWait({ root, kind: "ci", id: "ci-sleep", timeoutSec: 600, nowMs: openedAt });
+  const out = watchOnce(root, env);
+  assert.match(out, /EVENT:wake - .*2h0m.*reason=Idle Sleep.*failed=none/, out);
+  assert.doesNotMatch(out, /EVENT:deadline ci-sleep\b/, `2h sleep must not advance 10m wait deadline:\n${out}`);
+  assert.equal(readWaits(root)["ci-sleep"]?.status, "open");
+  assert.equal(readWaits(root)["ci-sleep"]?.deadlineEmittedAt, null);
+
+  // 3. Sleep that ended BEFORE work started must NOT emit EVENT:wake.
+  const root2 = makeRoot(t);
+  openWait({ root: root2, kind: "ci", id: "ci-after-wake", timeoutSec: 600, nowMs: now - 1_000 });
+  const afterOut = watchOnce(root2, env);
+  assert.doesNotMatch(afterOut, /EVENT:wake\b/, `sleep prior to work start must not emit wake:\n${afterOut}`);
+});
+
+test("MONO-849: live macOS pmset -g log and pmset -g batt smoke check", { skip: process.platform !== "darwin" }, () => {
+  const events = powerEvents();
+  assert.ok(Array.isArray(events), "darwin powerEvents() must parse pmset -g log");
+  const now = Date.now();
+  const weekAgo = now - 7 * 24 * 3600 * 1000;
+  const episodes = sleepEpisodes(events, weekAgo, now);
+  for (const ep of episodes) {
+    assert.ok(ep.wakeAt >= ep.sleepAt, "wakeAt must be >= sleepAt");
+    assert.ok(ep.wakeAt >= weekAgo && ep.wakeAt <= now);
+  }
+  const batt = batteryStatus();
+  assert.ok(batt !== null && typeof batt.text === "string" && batt.text.length > 0, "darwin batteryStatus() must parse pmset -g batt");
+});

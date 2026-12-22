@@ -20,20 +20,24 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --issue <live-issue-body> -
 владельца в нём деловым пересказом по `owner-dialog.md` «Ответ владельца в Linear»:
 
 ```text
+Отпечаток: <полный отпечаток показанного тела>
 Решение владельца: <пересказ: согласие, объём, условия>
 Старт: сейчас
 Owner principal: <ID владельца>
 ```
 
+Строки отпечатка, решения, старта и `Owner principal:` пишутся в комментарии вне
+блоков кода и не цитатой: проверка запуска читает только такие строки, а копия
+внутри блока кода не считается (свёрнутый раздел `>>>` допустим, блок кода в нём нет).
 Для отложенного вместо строки старта `Старт: по слову «запускай»`.
 Слова должны отвечать на показанный итог и вопрос о согласии/старте, а не на
 уточнение. Владелец — стабильный ID пользователя Linear: заданный
 `issueOnlyLane.ownerPrincipal`, иначе пользователь сессии, где владелец отвечает
-(`id` ответа `get_user` с `me` или `GetCurrentUser`). Строку `Owner principal:` даёт только команда,
+(`id` ответа `GetCurrentUser`). Строку `Owner principal:` даёт только команда,
 вне блока маркера:
 
 ```bash
-node '<pack-root>/scripts/resolve-issue-context.mjs' --owner-principal --session-user <id из get_user me> --config <project-config>
+node '<pack-root>/scripts/resolve-issue-context.mjs' --owner-principal --session-user <id из GetCurrentUser> --config <project-config>
 ```
 
 Комментарий пишет сессия владельца, поэтому его автор и есть этот ID.
@@ -77,7 +81,7 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --owner-principal --session
 Сверь более поздний стоп или отзыв владельца. Мелкие починки входят в выпуск по постоянному разрешению только при `orchestration.releases.includeSmallFixes: true`; без этого смешанный выпуск идёт обычным запросом согласия владельцу. Ворота `releaseVerification` остаются без изменений.
 
 Автора проверяет любая сессия, включая `mono:check issue` и `mono:implement`,
-сохранив комментарий одобрения из `list_comments` / `RetrieveEntities` целиком (`body`, `author.id`):
+сохранив комментарий одобрения из `RetrieveEntities` целиком (`body`, `author.id`):
 
 ```bash
 node '<pack-root>/scripts/resolve-issue-context.mjs' --verify-owner <approval-comment.json> --config <project-config>
@@ -114,12 +118,12 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --issue <live-issue-body> -
 Метки шагов машинные; порядок шагов сохраняй.
 
 1. `issue-start:label` — поставь метку `issue-only`, перечитай её.
-2. `issue-start:approval-comment` — запиши отдельный комментарий одобрения с
-   отпечатком показанного тела, строкой решения владельца или полями мелкой починки, «Старт: сейчас» и строкой
-   `Owner principal:` из `--owner-principal`.
+2. `issue-start:approval-comment` — запиши отдельный комментарий одобрения со
+   строкой `Отпечаток:` (полный отпечаток показанного тела), строкой решения владельца или полями мелкой починки, «Старт: сейчас» и строкой
+   `Owner principal:` из `--owner-principal` (все эти строки вне блоков кода и не цитатой).
 3. `issue-start:linear-readback` — после записи комментария заново получи из
    Linear задачу с полным живым телом и комментарии с авторами и временем записи,
-   включая только что записанное одобрение. Выполни `get_issue` (или `RetrieveEntities` с `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"description":true,"comments":{"select":{"body":true,"author":true,"createdAt":true}}}}`) для этой задачи
+   включая только что записанное одобрение. Выполни `RetrieveEntities` (с `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"description":true,"comments":{"select":{"body":true,"author":true,"createdAt":true}}}}`) для этой задачи
    и сохрани полный JSON-объект ответа с полем description в
    `<start-issue-response.json>`; файл заполняется только результатом этого
    свежего чтения, не вручную. Если инструмент оборачивает JSON в content,
@@ -137,7 +141,7 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --issue <live-issue-body> -
    команды по порядку, продолжай только при коде 0 каждой:
 
    ```bash
-   node -e 'const fs=require("node:fs"); const issue=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(typeof issue.description!=="string") throw new Error("get_issue description missing"); fs.writeFileSync(process.argv[2],issue.description);' '<start-issue-response.json>' '<start-live-issue.md>'
+   node -e 'const fs=require("node:fs"); const raw=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); const issue=raw.entities?.[0]??raw; if(typeof issue.description!=="string") throw new Error("Issue description missing"); fs.writeFileSync(process.argv[2],issue.description);' '<start-issue-response.json>' '<start-live-issue.md>'
    node '<pack-root>/scripts/resolve-issue-context.mjs' --issue '<start-live-issue.md>' --emit-fingerprint
    ```
 
@@ -157,7 +161,7 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --issue <live-issue-body> -
 После запрещающей записи и снятия метки по правилам ответа ниже:
 
 1. `issue-edit:body-write` — запиши изменённое тело в Linear.
-2. `issue-edit:linear-readback` — после записи заново выполни `get_issue` (или `RetrieveEntities` с `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"description":true}}`) для
+2. `issue-edit:linear-readback` — после записи заново выполни `RetrieveEntities` (с `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"description":true}}`) для
    этой задачи и сохрани полный JSON-объект ответа с description в
    `<edit-issue-response.json>`, тем же способом, что выше. Локальная заготовка,
    старый JSON и ответ операции записи не заменяют новое чтение.
@@ -167,7 +171,7 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --issue <live-issue-body> -
    команды по порядку; ненулевой код любой команды блокирует продолжение:
 
    ```bash
-   node -e 'const fs=require("node:fs"); const issue=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(typeof issue.description!=="string") throw new Error("get_issue description missing"); fs.writeFileSync(process.argv[2],issue.description);' '<edit-issue-response.json>' '<edit-live-issue.md>'
+   node -e 'const fs=require("node:fs"); const raw=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); const issue=raw.entities?.[0]??raw; if(typeof issue.description!=="string") throw new Error("Issue description missing"); fs.writeFileSync(process.argv[2],issue.description);' '<edit-issue-response.json>' '<edit-live-issue.md>'
    node '<pack-root>/scripts/resolve-issue-context.mjs' --issue '<edit-live-issue.md>' --emit-fingerprint
    ```
 

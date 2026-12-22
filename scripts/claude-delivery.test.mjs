@@ -70,7 +70,7 @@ test('watch-phase-regress keeps a round wait while later phase reports arrive', 
     put(shipFile, { ...code, phase: 'ship', sequence: 2, publishedAt, capsule: { ...code.capsule, phase: 'ship' } });
     const stale = new Date(Date.now() - 181_000); fs.utimesSync(f.entry.log, stale, stale);
     const result = f.watch();
-    assert.ok(!result.includes('EVENT:stall') && !result.includes('EVENT:dead'), result);
+    assert.ok(!result.includes('EVENT:deadline') && !result.includes('EVENT:dead'), result);
     assert.ok(result.includes('phase preflight sequence 3') && result.includes('phase ship sequence 2'), result);
   }
 }));
@@ -106,16 +106,16 @@ test("Claude watcher recognizes foreground round waits, a stopped collector, pro
   put(path.join(f.root, "workers.json"), { [f.entry.issue]: f.entry });
   const silence = () => { const past = new Date(Date.now() - 150_000); fs.utimesSync(f.entry.log, past, past); };
   silence();
-  assert.doesNotMatch(f.watch(), /EVENT:(stall|dead)/);
+  assert.doesNotMatch(f.watch(), /EVENT:(deadline|dead)/);
   f.journal([...f.events, { ...f.instance, pid: 42 }]); silence();
-  assert.match(f.watch(), /EVENT:stall/);
+  assert.match(f.watch(), /EVENT:deadline/);
   f.journal(f.events); silence();
   const lock = path.join(f.root, "reports", `${f.entry.issue}-collector-a1.lock`), holder = fs.readFileSync(lock);
   fs.unlinkSync(lock);
-  assert.match(f.watch(), /EVENT:stall/, "a wait without a live collector is a stall");
+  assert.match(f.watch(), /EVENT:deadline/, "a wait without a live collector is a deadline");
   fs.writeFileSync(lock, holder);
   f.journal([...f.events, { type: "tool_progress", session_id: f.entry.thread_id, tool_use_id: "fixture-call", elapsed_time_seconds: 30 }]);
-  assert.doesNotMatch(f.watch(), /EVENT:(stall|dead)/);
+  assert.doesNotMatch(f.watch(), /EVENT:(deadline|dead)/);
   fs.unlinkSync(f.reportFile);
   f.journal([...f.events, { type: "result", session_id: f.entry.thread_id, is_error: false }]);
   assert.match(f.watch(), /EVENT:completed-without-report/);
@@ -243,11 +243,11 @@ test('Claude silent Bash calls defer stalls until every matching result arrives'
     const quiet = new Date(Date.now() - 400_000); fs.utimesSync(f.entry.log, quiet, quiet);
     return f.watch();
   };
-  assert.doesNotMatch(watch([command('one')]), /EVENT:(stall|dead)/);
-  assert.doesNotMatch(watch([command('one'), command('two'), result('one')]), /EVENT:(stall|dead)/);
-  assert.match(watch([command('one'), result('one')]), /EVENT:stall/);
-  assert.match(watch([command('one'), { ...f.instance, pid: 42 }]), /EVENT:stall/);
-  assert.match(watch([]), /EVENT:stall/);
+  assert.doesNotMatch(watch([command('one')]), /EVENT:(deadline|dead)/);
+  assert.doesNotMatch(watch([command('one'), command('two'), result('one')]), /EVENT:(deadline|dead)/);
+  assert.match(watch([command('one'), result('one')]), /EVENT:deadline/);
+  assert.match(watch([command('one'), { ...f.instance, pid: 42 }]), /EVENT:deadline/);
+  assert.match(watch([]), /EVENT:deadline/);
 }));
 
 const probeRoot = new URL("./fixtures/claude-pr-replies/", import.meta.url);

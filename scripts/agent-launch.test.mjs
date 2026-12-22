@@ -275,7 +275,7 @@ test('MONO-669: Claude publication serializes continuation and never confirms an
   const first = success(begin('agent-a'));
   assert.equal(first.agentId, 'agent-a');
   assert.equal(first.launchId, launch.id);
-  assert.match(first.prompt, /До записи прочитай все страницы list_comments и ресурсы get_issue/);
+  assert.match(first.prompt, /До записи прочитай все страницы комментариев и вложения задачи через RetrieveEntities/);
   assert.ok(first.prompt.includes(path.basename(launch.mainVideo)));
   assert.ok(!first.prompt.includes(first.token));
   const bodyAt = turn => fs.readFileSync(path.join(pass.dir, 'publish-' + launch.id + '-' + turn, 'body.md'), 'utf8');
@@ -452,7 +452,7 @@ if (!input.includes('missing effort')) {
 }
 const mcp_servers = [{ name: input.includes('alt server') ? 'linear_alt' : 'linear', status: 'connected' }];
 const tools = input.includes('only ListTeams') ? ['mcp__linear__ListTeams']
-  : input.includes('only get_team') ? ['mcp__linear__get_team']
+  : input.includes('only RetrieveEntities') ? ['mcp__linear__RetrieveEntities']
   : ['Read', 'Glob', 'Grep'];
 console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, cwd, mcp_servers, tools }));
 console.log(JSON.stringify({ ...assistant, session_id: session }));
@@ -496,7 +496,7 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   // Regression (MONO-1080 / MONO-720): any Linear MCP server name or tool-name shape succeeds when the scout answers.
   for (const [label, promptText] of [
     ['list-teams', 'only ListTeams'],
-    ['get-team', 'only get_team'],
+    ['retrieve-entities', 'only RetrieveEntities'],
     ['alt-list-teams', 'alt server only ListTeams'],
   ]) {
     f.write('prompt.md', promptText);

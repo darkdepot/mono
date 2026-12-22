@@ -170,7 +170,7 @@ process.stdin.on("end", () => {
   const run = () => {
   const init = { type: "system", subtype: "init", session_id: session, model: value("--model"),
     mcp_servers: [{ name: "linear", status: "connected" }],
-    tools: ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "mcp__linear__get_issue", "mcp__linear__brand_new_tool"] };
+    tools: ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "mcp__linear__RetrieveEntities", "mcp__linear__brand_new_tool"] };
   if (mode === "wrong-session") init.session_id = "other-session";
   if (mode !== "no-identity") emit(init);
   if (mode === "login-error") {

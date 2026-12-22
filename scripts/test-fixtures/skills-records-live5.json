@@ -25,5 +25,5 @@
     ],
     "exitCode": 1
   },
-  "provenance": "Trimmed native live5 save_project input/result and dump stdout; neutral run name/thread id; no invented event order."
+  "provenance": "Trimmed native live5 CreateProject input/result and dump stdout; neutral run name/thread id; no invented event order."
 }

@@ -143,9 +143,12 @@ commands take `--root <state> --issue <KEY> --head <SHA> [--scope task|project]`
    removes any previous publication confirmation for that launch. In an owner session,
    the tester saves, publishes and reads back within that session. Use
    `publication-body --launch-id <id>` for the comment body.
-   It emits the saved report and certificate in two backtick fences, with each
-   fence longer than any backtick run inside. Preserve LF and every byte of
-   content, including trailing newlines. The main video goes into the checked
+   It emits a first summary line built from the saved certificate (Russian
+   verdict and non-excluded item counts, or all zeroes for `no-behavior`), a
+   blank line, `>>> **Для агента**`, a blank line, the saved report and
+   certificate in two backtick fences (each fence longer than any backtick run
+   inside), and a closing `>>>` line. Preserve LF and every byte of content,
+   including trailing newlines. The main video goes into the checked
    issue's resources as a file. For `terminal` attach the full check's `.cast`.
    The owner's 07.12.2026 approval covers this upload to the checked issue in
    the product's Linear in both workflows. [Owner approval](https://linear.app/darkdepot/project/svobodnyj-vybor-modelej-6c78c2949125#comment-46e8edaa-c4b7-4eb3-bd42-e5f389ef4960)
@@ -484,6 +487,7 @@ backdates this allowance; watcher restart starts it again. At the limit emit one
 `EVENT:long-command` marked «идёт команда дольше 60 минут» (without killing the running command), then inspect progress as usual.
 A live writer with no real progress (reconnection/retry errors are not progress) for 60 awake minutes (`hangSec`, default 3600) emits one advisory `EVENT:long-command` for inspection without sending any signal (the watcher never kills live work on a timer).
 Before `EVENT:dead`, the watcher distinguishes a real crash from a finished turn (`turn.completed` / Claude `result` / Agy `SUCCESS`, emitting `EVENT:completed-without-report` when no report or decision wait exists), a correlated report, a decision wait, or a process-bound intentional stop (`stopRequested` stamped and read back by `scripts/orchestrator/stop.mjs` or `retire.mjs`, cleared on resume); it never restarts workers itself and does not repeat unchanged states.
+Host sleep (via `scripts/qa-sleep.mjs`, where `DarkWake` does not restore full wake) is excluded from watcher deadlines, progress checks, idle windows, and waits; after wake with work in flight (`workers.json` or open `waits.json`), the watcher emits one `EVENT:wake` with sleep interval, reason, `pmset -g batt` battery/charging status, and any crashed workers without spending attempts or restarting anything.
 
 A `dead` or `failed` event records its cause beside the attempt pins in
 `worker-deaths.json`. Resume all causes in the same attempt. The watcher names
@@ -1029,7 +1033,7 @@ and the review round reads it with the Issue; a refused resume records nothing.
   mono-task-change: editorial issue=<KEY> attempt=<n> entry=<номер> url=<ссылка изменения> sha256=<sha256 текста записи>
   ```
 
-  Read the Issue's comments (`list_comments` or `RetrieveEntities` with `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":{"select":{"body":true,"author":true,"createdAt":true}}}}`) and save the fresh response
+  Read the Issue's comments (`RetrieveEntities` with `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":{"select":{"body":true,"author":true,"createdAt":true}}}}`) and save the fresh response
   as `{issueId, issueKey, comments}` using the ID and key of the Issue you read.
   The comment ID must match the decision link. The export must bind the comment
   to the pinned Issue. A project attempt can use a matching Issue key, a
@@ -1093,7 +1097,7 @@ state and, in persistent mode, atomically writes its own `watcher.json` each tic
 procStart, packVersion, startedAt, beatAt, intervalSec; while `workers.json` names a
 worker it also keeps the Claude login fresh every five minutes (stderr only). It emits one stable
 line per watcher event to stdout —
-`<ISO time> EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>`.
+`<ISO time> EVENT:<deadline|wait-done|wake|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>`.
 `phase-rejected` names the task and mismatched identity fields when a phase
 report fails strict report-to-task correlation. It never accepts the report or
 suppresses liveness on its strength.

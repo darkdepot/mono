@@ -2155,8 +2155,8 @@ test('Workbench installs only the installer profile when the default is excluded
   const cwd = f.product;
   const { binding } = ready.products[0];
   const target = { project: 'P-Q-23', projectId: '00000000-0000-4000-b000-000000000001' };
-  const project = { id: target.project, uuid: target.projectId, teams: [{ id: binding.teamId }],
-    url: 'https://linear.app/test-space/project/demo' };
+  const project = { entities: [{ id: target.projectId, type: 'Project', entityName: 'Project', identifier: target.project,
+    teams: [{ id: binding.teamId }], url: 'https://linear.app/test-space/project/demo', trashed: false }] };
   const role = releaseBundle(f, 'claude-work', ready.version).roles.handoff;
   atomicJson(path.join(work, 'sessions/98765001.json'), {
     pid: 98765001, procStart: 'Sun Dec 13 10:00:00 2026', cwd, sessionId });
@@ -2165,9 +2165,10 @@ test('Workbench installs only the installer profile when the default is excluded
   const timestamp = new Date().toISOString();
   const events = [
     { type: 'agent_listing_delta', addedTypes: [role.name], removedTypes: [] },
-    { type: 'deferred_tools_delta', addedNames: ['mcp__linear__get_project', 'mcp__linear__RetrieveEntities'], removedNames: [] },
+    { type: 'deferred_tools_delta', addedNames: ['mcp__linear__RetrieveEntities'], removedNames: [] },
     { type: 'assistant', message: { model: 'parent', content: [{ type: 'tool_use', id: 'read',
-      name: 'mcp__linear__get_project', input: { query: target.project } }] } },
+      name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'Project', id: target.project }],
+        selectByType: { Project: { identifier: true, url: true, teams: true } } } }] } },
     { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'read', content: JSON.stringify(project) }] } },
   ];
   fs.writeFileSync(path.join(dir, sessionId + '.jsonl'), events.map(row => JSON.stringify({ ...row, sessionId, cwd, timestamp })).join('\n'));

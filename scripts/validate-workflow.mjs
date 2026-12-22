@@ -1241,16 +1241,16 @@ const ISSUE_DECISION_STEPS = {
 };
 const ISSUE_STEP_INPUTS = {
   "issue-start:label": ["issue-only"],
-  "issue-start:linear-readback": ["get_issue", "<start-issue-response.json>"],
-  "issue-start:approval-comment": ["Owner principal:", "--owner-principal"],
+  "issue-start:linear-readback": ["RetrieveEntities", "<start-issue-response.json>"],
+  "issue-start:approval-comment": ["Отпечаток:", "Owner principal:", "--owner-principal"],
   "issue-start:owner-author": ["--verify-owner"],
   "issue-start:live-fingerprint": ["--emit-fingerprint"],
-  "issue-edit:linear-readback": ["get_issue", "<edit-issue-response.json>"],
+  "issue-edit:linear-readback": ["RetrieveEntities", "<edit-issue-response.json>"],
   "issue-edit:live-fingerprint": ["--emit-fingerprint"],
 };
 
 
-const ISSUE_DESCRIPTION_EXTRACTOR = 'const fs=require("node:fs"); const issue=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(typeof issue.description!=="string") throw new Error("get_issue description missing"); fs.writeFileSync(process.argv[2],issue.description);';
+const ISSUE_DESCRIPTION_EXTRACTOR = 'const fs=require("node:fs"); const raw=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); const issue=raw.entities?.[0]??raw; if(typeof issue.description!=="string") throw new Error("Issue description missing"); fs.writeFileSync(process.argv[2],issue.description);';
 const ISSUE_STEP_COMMANDS = Object.fromEntries(["start", "edit"].map(lane => [
   `issue-${lane}:live-fingerprint`, [
     `node -e '${ISSUE_DESCRIPTION_EXTRACTOR}' '<${lane}-issue-response.json>' '<${lane}-live-issue.md>'`,
@@ -1329,7 +1329,7 @@ function validateIssueDecisionSteps() {
     for (const invalid of [{}, { description: null }]) {
       fs.writeFileSync(response, JSON.stringify(invalid));
       const rejected = spawnSync(process.execPath, ["-e", ISSUE_DESCRIPTION_EXTRACTOR, response, bodyFile], { encoding: "utf8" });
-      if (rejected.status !== 1 || !rejected.stderr.includes("get_issue description missing")) fail("issue live description extractor: missing body accepted");
+      if (rejected.status !== 1 || !rejected.stderr.includes("Issue description missing")) fail("issue live description extractor: missing body accepted");
     }
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
   // Semantic wording remains review-owned, not a literal pin.
@@ -3263,8 +3263,8 @@ function validateWatcherContaminationBehavior() {
       return;
     }
 
-    if (!stdout.includes("EVENT:stall MONO-101")) {
-      fail("contaminated watcher log with a live writer must still emit stall");
+    if (!stdout.includes("EVENT:deadline MONO-101")) {
+      fail("contaminated watcher log with a live writer must still emit deadline");
     }
     if (!stdout.includes("EVENT:dead MONO-102")) {
       fail("contaminated watcher log with a gone writer must still emit dead");
@@ -3484,7 +3484,7 @@ async function validateWatcherInactiveGateSpawnBehavior() {
       fail(`inactive gate-spawn watcher fixture failed to run: ${result.stderr || result.error?.message || `exit ${result.status}`}`);
       return;
     }
-    if (/EVENT:(stall|dead|spawn-fail) MONO-361\b/.test(stdout)) {
+    if (/EVENT:(deadline|dead|spawn-fail) MONO-361\b/.test(stdout)) {
       fail("fresh inactive gate-spawn registration must stay quiet during its bounded startup window");
     }
     if (!stdout.includes("EVENT:spawn-fail MONO-362")) {
@@ -3500,12 +3500,12 @@ async function validateWatcherInactiveGateSpawnBehavior() {
       fail("inactive gate-spawn registration without a readable log must emit spawn-fail");
     }
     for (const issue of ["MONO-375", "MONO-376"]) {
-      if (new RegExp(`EVENT:(stall|dead|spawn-fail) ${issue}\\b`).test(stdout)) {
+      if (new RegExp(`EVENT:(deadline|dead|spawn-fail) ${issue}\\b`).test(stdout)) {
         fail(`bounded startup must not fail before its threshold or before one-shot rescan (${issue})`);
       }
     }
     for (const issue of ["MONO-366", "MONO-367", "MONO-371"]) {
-      if (new RegExp(`EVENT:(stall|dead|spawn-fail) ${issue}\\b`).test(stdout)) {
+      if (new RegExp(`EVENT:(deadline|dead|spawn-fail) ${issue}\\b`).test(stdout)) {
         fail(`startup without thread.started must remain bounded during its window (${issue})`);
       }
     }
@@ -3570,7 +3570,7 @@ async function validateWatcherInactiveGateSpawnBehavior() {
     if (!sentinelObserved) {
       fail("incremental startup fixture did not observe the post-update sentinel scan");
     }
-    if (/EVENT:(stall|dead|spawn-fail) MONO-372\b/.test(incrementalOutput)) {
+    if (/EVENT:(deadline|dead|spawn-fail) MONO-372\b/.test(incrementalOutput)) {
       fail("bounded incremental log scanning must still discover a later thread.started event");
     }
   } finally {
@@ -3867,11 +3867,11 @@ async function validateWatcherV3Behavior() {
       fail(`watcher report suppression fixtures failed to run: ${result.stderr || `exit ${result.status}`}`);
     } else {
       for (const issue of ["MONO-210", "MONO-211", "MONO-212"]) {
-        if (new RegExp(`EVENT:(stall|dead) ${issue}\\b`).test(result.stdout)) {
+        if (new RegExp(`EVENT:(deadline|dead) ${issue}\\b`).test(result.stdout)) {
           fail(`watcher correlated fresh report must suppress every liveness branch (${issue})`);
         }
       }
-      if (!result.stdout.includes("EVENT:stall MONO-213")) {
+      if (!result.stdout.includes("EVENT:deadline MONO-213")) {
         fail("watcher wrong issue/stage report must not suppress the named stall event");
       }
       if (!/EVENT:dead MONO-214\b.*writer pid .* is gone/.test(result.stdout)) {
@@ -4814,7 +4814,7 @@ function validateWatcherGateAckBehavior() {
       ["MONO-302", "valid blocked ack awaiting its stage report"],
       ["MONO-348", "valid blocked-subset ack awaiting its stage report"],
     ]) {
-      if (new RegExp(`EVENT:(stall|dead) ${issue}\\b`).test(stdout)) {
+      if (new RegExp(`EVENT:(deadline|dead) ${issue}\\b`).test(stdout)) {
         fail(`a fresh usable gate-ack in the ${label} must suppress stall and dead for that worker`);
       }
     }
@@ -5662,10 +5662,9 @@ function modelActiveFiles(base) {
     for (const entry of fs.readdirSync(path.join(base, relative), { withFileTypes: true })) {
       const child = path.posix.join(relative, entry.name);
       if (entry.isDirectory()) walk(child);
-      else if (entry.isFile() && !/^scripts\/fixtures\/idea-gate\/probe\/(?:claude-code|codex)\/(?:get_project\.json|list_comments(?:\.limit4)?\.page-[1-3]\.json|calls\.json|README\.md|MANIFEST\.sha256)$/.test(child) &&
+      else if (entry.isFile() && !/^scripts\/fixtures\/idea-gate\/probe\/(?:claude-code|codex)\/(?:project\.json|comments(?:\.limit4)?\.page-[1-3]\.json|calls\.json|README\.md|MANIFEST\.sha256)$/.test(child) &&
         !/^scripts\/fixtures\/claude-pr-replies\/(?:attempt-1\/MONO-322-mono-deliver-a1\.jsonl|attempt-2\/MONO-322-mono-deliver-a2\.jsonl|attempt-[12]\/launch\/(?:entry|invocation|settings|startup-check)\.json)$/.test(child) &&
         !/^scripts\/fixtures\/codex-gpt-scout-live\/(?:README\.md|scout-(?:code|web|linear(?:-missing)?)\.jsonl)$/.test(child) &&
-        !/^scripts\/fixtures\/codex-linear-mcp-probe\/attempt-[12]\/invocation\.json$/.test(child) &&
         !/^scripts\/test-fixtures\/mono-580-source-(?:config|settings-defaults)\.json$/.test(child)) files.push(child);
     }
   }
@@ -6474,7 +6473,7 @@ const STRING_PINS = [
   ["references/review-rubric.md","`advisory-ready`"],
   ["references/review-rubric.md","`needs-fixes`"],
   ["references/review-rubric.md","`blocked`"],
-  ["references/orchestration-delivery.md","EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>"],
+  ["references/orchestration-delivery.md","EVENT:<deadline|wait-done|wake|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>"],
   ["references/orchestration.md","`recorded-late`"],
   ["skills/design/references/approval.md", "mono-design: approved"],
   ["skills/design/references/drawing.md", "«Утверждено»"],
@@ -7013,7 +7012,7 @@ const MACHINE_TOKENS = new Set([
   "Documentation workflow",
   "Drift candidate:",
   "EVENT:",
-  "EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>",
+  "EVENT:<deadline|wait-done|wake|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>",
   "Exit disposition:",
   "Expansion destination:",
   "Frozen slice disposition:",

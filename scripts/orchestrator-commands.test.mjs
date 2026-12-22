@@ -32,7 +32,7 @@ process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.m
 const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const fixture = name => fs.readFileSync(path.join(checkout, "scripts/fixtures", name), "utf8");
 const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value, null, 2)); };
-// MONO-548: an issue-only start re-verifies the owner on a fresh comment read (list_comments shape).
+// MONO-548: an issue-only start re-verifies the owner on a fresh comment read (RetrieveEntities shape).
 const ownerApprovalComment = (author = "owner-fixture", at = "2026-12-02T10:00:00.000Z", id = "approval-fixture", fingerprint = "", start = "сейчас") => ({ id, createdAt: at, author: { id: author },
   body: `Одобрено, отпечаток ${fingerprint}.\nВладелец: ответил «да»\nСтарт: ${start}\nOwner principal: ${author}` });
 const protectedComment = name => path.join(os.homedir(), ".mono-agent-workflow", "decisions", name);
@@ -152,6 +152,12 @@ test("small fix start binds the latest approval to permission, risk and the conf
   assert.throws(() => check(), /Linear certificate digest differs/u);
   assert.equal(check('standard', approval, [owner]).approval, owner.id);
   refresh("Новая вводная\n\n" + body + "\n\n```text\nПояснение изменилось.\n```");
+  assert.equal(check().approval, approval.id);
+  const foldMarker = "\n\n>>> **Для агента**\n\n";
+  const legacyFencesStart = body.indexOf(foldMarker);
+  assert.ok(legacyFencesStart > 0 && body.endsWith("\n>>>"), "expected folded QA publication body");
+  const legacyBody = body.slice(legacyFencesStart + foldMarker.length, -"\n>>>".length);
+  refresh(legacyBody);
   assert.equal(check().approval, approval.id);
   const stop = { ...approval, id: "stop", createdAt: "2026-12-02T11:00:00.000Z", body: "Решение владельца: остановить." };
   assert.throws(() => check("standard", approval, [stop]), /latest decision \(comment stop\)/u);
@@ -3014,6 +3020,35 @@ test("issue-only start reads the owner decision line beside the owner words line
         /latest decision \(comment approval-fixture\) is not one «Старт: сейчас»/u],
     ];
     for (const [label, comments, reason] of refused) assert.throws(() => check(comments), reason, label);
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+});
+
+test("issue-only start rejects a fingerprint only inside a code fence or quote and accepts a plain line", () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-fingerprint-line-"));
+  try {
+    const fingerprint = "b".repeat(64), at = "2026-12-21T10:00:00.000Z";
+    const config = path.join(scratch, "config.json");
+    write(config, { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: "owner-fixture" } });
+    const lane = { fingerprint, ownerApproval: { id: "approval-fixture" } };
+    const base = "Задача без проекта утверждена.\nРешение владельца: согласен запустить сейчас.\nСтарт: сейчас\nOwner principal: owner-fixture";
+    let files = 0;
+    const check = body => verifyIssueOnlyOwner(lane, ownerComments(protectedComment(`fingerprint-line-${files++}.json`), [
+      { id: "approval-fixture", createdAt: at, author: { id: "owner-fixture" }, body },
+    ]), config);
+    const refused = new RegExp(`latest decision \\(comment approval-fixture\\) is not one «Старт: сейчас» for fingerprint ${fingerprint}`, "u");
+    for (const [label, body] of [
+      ["fingerprint only in a text fence", `${base}\n\n\`\`\`text\nОтпечаток: ${fingerprint}\n\`\`\``],
+      ["fingerprint only in a text fence inside a collapsible section", `${base}\n\n>>> **Для агента**\n\n\`\`\`text\nОтпечаток: ${fingerprint}\n\`\`\`\n\n>>>`],
+      ["fingerprint only in a blockquote", `Задача без проекта утверждена.\n> Отпечаток: ${fingerprint}\nРешение владельца: согласен запустить сейчас.\nСтарт: сейчас\nOwner principal: owner-fixture`],
+    ]) {
+      assert.throws(() => check(body), refused, label);
+    }
+    for (const [label, body] of [
+      ["fingerprint on a plain line", `Задача без проекта утверждена.\nОтпечаток: ${fingerprint}\nРешение владельца: согласен запустить сейчас.\nСтарт: сейчас\nOwner principal: owner-fixture`],
+      ["fingerprint on a plain line inside a collapsible section", `${base}\n\n>>> **Для агента**\n\nОтпечаток: ${fingerprint}\n\n>>>`],
+    ]) {
+      assert.deepEqual(check(body), { owner: "owner-fixture", approval: "approval-fixture" }, label);
+    }
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 

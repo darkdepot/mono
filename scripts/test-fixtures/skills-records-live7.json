@@ -68,7 +68,7 @@
         "status": "completed",
         "call_id": "call_b153c28f79574bd8b779376b926f6677",
         "name": "exec",
-        "input": "const r = await tools.mcp__monotest__get_project({\"query\":\"00000000-0000-4000-8000-000000000005\",\"includeResources\":true}); text(r);\n",
+        "input": "const r = await tools.mcp__monotest__RetrieveEntities({\"entities\":[{\"type\":\"Project\",\"id\":\"00000000-0000-4000-8000-000000000005\"}]}); text(r);\n",
         "internal_chat_message_metadata_passthrough": {
           "turn_id": "00000000-0000-4000-8000-000000000003",
           "create_time": 1793609830.3566685
@@ -90,7 +90,7 @@
           },
           {
             "type": "input_text",
-            "text": "Script error:\nTypeError: tools.mcp__monotest__get_project is not a function\n    at exec_main.mjs:1:23"
+            "text": "Script error:\nTypeError: tools.mcp__monotest__RetrieveEntities is not a function\n    at exec_main.mjs:1:23"
           }
         ],
         "internal_chat_message_metadata_passthrough": {

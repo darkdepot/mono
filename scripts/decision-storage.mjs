@@ -468,7 +468,7 @@ export function decisionScratch(prefix, grants = [], options = {}) {
 // Require a fresh, direct, single-link file. The same boundary applies to the
 // standalone resolver, initial Workbench identity read and saved spawn retry.
 export function commentsPath(file, flag, grants = [], { ownerCopy = false, home = os.homedir(), platform = process.platform } = {}) {
-  const hint = `${flag}: save a fresh list_comments JSON directly in ~/.mono-agent-workflow/decisions outside worker and verification writes`;
+  const hint = `${flag}: save a fresh RetrieveEntities comments JSON directly in ~/.mono-agent-workflow/decisions outside worker and verification writes`;
   try {
     const { service } = decisionRoots(grants, { home, platform });
     const parent = path.dirname(file);

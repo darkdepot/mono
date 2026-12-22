@@ -554,10 +554,10 @@ const BRIEF_ERRORS = {
   'brief-draft-missing': 'нужен исходный черновик --brief-draft',
   'brief-draft-unreadable': 'не удалось прочитать --brief-draft',
   'brief-draft-empty': 'в brief.md нет текста брифа',
-  'brief-read-failed': 'нет полного ответа get_document в --brief-read или файл не читается',
-  'project-read-failed': 'нет полного ответа get_project в --project-read или файл не читается',
-  'reference-read-failed': 'проверьте отдельные ответы get_project по номерам упомянутых проектов в --reference-read',
-  'brief-empty': 'в ответе get_document нет текста брифа',
+  'brief-read-failed': 'нет полного ответа RetrieveEntities для документа в --brief-read или файл не читается',
+  'project-read-failed': 'нет полного ответа RetrieveEntities для проекта в --project-read или файл не читается',
+  'reference-read-failed': 'проверьте отдельные ответы RetrieveEntities по номерам упомянутых проектов в --reference-read',
+  'brief-empty': 'в ответе RetrieveEntities нет текста брифа',
   'brief-truncated': 'Linear вернул сокращённый текст брифа',
   'brief-block-invalid': 'нужен единственный блок mono-brief в конце брифа',
   'brief-block-project': 'UUID в блоке mono-brief не совпадает с --project',
@@ -565,8 +565,8 @@ const BRIEF_ERRORS = {
   'brief-other-project': 'документ привязан к другому проекту',
   'brief-url-mismatch': 'ссылка на документ не совпадает с --brief',
   'brief-mismatch': 'текст или блок кода отличается от brief.md',
-  'project-read-mismatch': 'UUID из get_project не совпадает с --project',
-  'project-status-missing': 'в ответе get_project нет названия статуса',
+  'project-read-mismatch': 'UUID из RetrieveEntities не совпадает с --project',
+  'project-status-missing': 'в ответе RetrieveEntities нет названия статуса',
 };
 
 function unwrapEntity(value, code, expectedType = null) {
@@ -1505,16 +1505,16 @@ design reads raw prd.json and the immutable PNG and composition files under ~/.m
 --config supplies projectName and its repository location.
 tech also reads raw prd.json and tech-spec.json: id, content, project.id (or projectId),
 and PRD updatedAt. It hashes the exact spec content and mono-tech-page lines with final LF.
-initiative reads initiative.json (get_initiative with includeProjects, status is a string),
-decision.json (get_document or list_documents) and the complete comments-N pages/requests.
+initiative reads initiative.json (RetrieveEntities for Initiative with projects, status),
+decision.json (RetrieveEntities for Document or ListDocuments) and the complete comments-N pages/requests.
 It binds the latest owner mono-initiative record by createdAt to normalized read-back bodies:
 drop Заведён lines, replace project/issue tags by id, unify link angles/list markers,
 strip trailing whitespace and collapse blank runs. Entity updatedAt is not a version.
-Only the fields the script reads are needed: project uuid, createdAt, status.name, description;
-per page comments, hasNextPage, cursor; per comment id, createdAt, updatedAt and body.
+Only the fields the script reads are needed: project id, createdAt, status.name, content;
+per page comments window/items; per comment id, createdAt, updatedAt and body.
 verify accepts comments without body (they cannot match --expect); check --dump needs every body.
 record refuses unrecognized sections or text outside the four sections before writing files.
-With --project, supply the HTTPS Brief URL, original draft and full get_document and get_project JSON responses.
+With --project, supply the HTTPS Brief URL, original draft and full RetrieveEntities Document and Project JSON responses.
 The comment links the Brief instead of notes.
 record --brief-draft (with or without --project) adds advisory "warnings" for long dashes and
 repository paths that do not exist: blob/tree links on the branch they name (local or origin/),

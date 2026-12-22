@@ -113,7 +113,7 @@ test('changed initiative description and changed decision stop independently', (
   check('stale-decision');
 }));
 
-test('appending Заведён preserves approval, for get_document and list_documents responses', () => fixture(({ write, check }) => {
+test('appending Заведён preserves approval, for RetrieveEntities and ListDocuments responses', () => fixture(({ write, check }) => {
   write('decision.json', raw('probe-u1/16-readback-document-after-patch.json'));
   check('pass');
   write('decision.json', raw('probe-u1/18-list-documents-initiative.json'));

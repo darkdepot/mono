@@ -21,35 +21,35 @@ const stageIds = ['idea', 'research', 'discovery', 'design-paper', 'design-wonde
 const routeRoles = ['stage-idea', 'stage-research', 'stage-discovery', 'stage-design', 'stage-tech-evaluation', 'stage-handoff', 'scout', 'qa'];
 
 const projectGuide = project => `В Workbench используй только встроенное подключение mcp__linear__.
-Для существующего проекта сначала вызови ToolSearch({"query":"select:mcp__linear__get_project"}) (или select:mcp__linear__RetrieveEntities в новом наборе Linear).
-Дождись схемы. Отдельно вызови get_project({"query":"${project}"}) или RetrieveEntities({"entities":[{"type":"Project","id":"${project}"}],"selectByType":{"Project":{"identifier":true,"url":true,"teams":true,"leadTeam":true}}}). Дождись ответа и сверь uuid,
-короткий ключ id/identifier, пространство из url и команду (teams) с поручением. До сверки не выполняй
+Для существующего проекта сначала вызови ToolSearch({"query":"select:mcp__linear__RetrieveEntities"}).
+Дождись схемы. Отдельно вызови RetrieveEntities({"entities":[{"type":"Project","id":"${project}"}],"selectByType":{"Project":{"identifier":true,"url":true,"teams":true,"leadTeam":true}}}). Дождись ответа и сверь id (UUID),
+короткий ключ identifier, пространство из url и команду (teams) с поручением. До сверки не выполняй
 никаких других действий, даже чтения файла задания. Не запускай эти шаги параллельно.
 Подставь цель поручения. Пустой query запрещён. При несовпадении, нехватке данных или отсутствии нужной
 операции остановись. Для записи передавай UUID проекта и команды, не короткие ключи.
-Сразу после создания задачи (или если ответ UpdateIssue/UpdateDocument/UpdateProject не вернул url или привязку к проекту) перечитай запись через get_issue/get_document/get_project или RetrieveEntities по возвращённому uuid с тем же selectByType (url и привязка), без повтора записи.
-До изменения задачи прочитай её через get_issue или RetrieveEntities с selectByType {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"description":true}}. До изменения
-документа прочитай get_document или RetrieveEntities с selectByType {"Document":{"parent":true,"url":true,"body":true,"workspaceLevel":true}}, комментария — list_comments или RetrieveEntities у проверенного родителя с selectByType {"Project":{"identifier":true,"url":true,"teams":true,"comments":true}}, {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":true}} или {"Document":{"parent":true,"url":true,"comments":true}}.
+Сразу после создания задачи (или если ответ UpdateIssue/UpdateDocument/UpdateProject не вернул url или привязку к проекту) перечитай запись через RetrieveEntities по возвращённому UUID с тем же selectByType (url и привязка), без повтора записи.
+До изменения задачи прочитай её через RetrieveEntities с selectByType {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"description":true}}. До изменения
+документа прочитай RetrieveEntities с selectByType {"Document":{"parent":true,"url":true,"body":true,"workspaceLevel":true}}, комментария — RetrieveEntities у проверенного родителя с selectByType {"Project":{"identifier":true,"url":true,"teams":true,"comments":true}}, {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":true}} или {"Document":{"parent":true,"url":true,"comments":true}}.
 После отказа или потери ответа сверь состояние через родителя, не повторяй создание. Назови роль и причину, предложи восстановить встроенное подключение.`;
-const creationGuide = ({ teamKey, teamId, workspace }) => `Если проекта ещё нет, сначала вызови ToolSearch({"query":"select:mcp__linear__get_team"}) (или select:mcp__linear__RetrieveEntities / select:mcp__linear__ListTeams).
-Дождись успешного ответа и только затем проверь get_team({"query":"${teamKey}"}) или RetrieveEntities({"entities":[{"type":"Team","id":"${teamKey}"}],"selectByType":{"Team":{"key":true,"name":true,"url":true,"retired":true}}}) (либо ListTeams({"query":"${teamKey}"})), ключ ${teamKey} и UUID
-${teamId} в ${workspace}. Для создания передай только этот UUID в addTeams (или teams в CreateProject).`;
+const creationGuide = ({ teamKey, teamId, workspace }) => `Если проекта ещё нет, сначала вызови ToolSearch({"query":"select:mcp__linear__RetrieveEntities"}) (или select:mcp__linear__ListTeams).
+Дождись успешного ответа и только затем проверь RetrieveEntities({"entities":[{"type":"Team","id":"${teamKey}"}],"selectByType":{"Team":{"key":true,"name":true,"url":true,"retired":true}}}) (либо ListTeams({"query":"${teamKey}"})), ключ ${teamKey} и UUID
+${teamId} в ${workspace}. Для создания передай только этот UUID в teams (CreateProject).`;
 const issueGuide = ({ teamKey, teamId, workspace }) => `В Workbench используй только встроенное подключение mcp__linear__.
-Для создания новой самостоятельной задачи (цель {"create":true,"projectId":null}) сначала вызови ToolSearch({"query":"select:mcp__linear__get_team"}) (или select:mcp__linear__RetrieveEntities / select:mcp__linear__ListTeams).
-Дождись успешного ответа и только затем проверь get_team({"query":"${teamKey}"}) или RetrieveEntities({"entities":[{"type":"Team","id":"${teamKey}"}],"selectByType":{"Team":{"key":true,"name":true,"url":true,"retired":true}}}) (либо ListTeams({"query":"${teamKey}"})), ключ ${teamKey} и UUID ${teamId} в ${workspace}.
+Для создания новой самостоятельной задачи (цель {"create":true,"projectId":null}) сначала вызови ToolSearch({"query":"select:mcp__linear__RetrieveEntities"}) (или select:mcp__linear__ListTeams).
+Дождись успешного ответа и только затем проверь RetrieveEntities({"entities":[{"type":"Team","id":"${teamKey}"}],"selectByType":{"Team":{"key":true,"name":true,"url":true,"retired":true}}}) (либо ListTeams({"query":"${teamKey}"})), ключ ${teamKey} и UUID ${teamId} в ${workspace}.
 До сверки не выполняй никаких других действий. Не запускай эти шаги параллельно.
-Создай ровно одну задачу в команде ${teamId} и БЕЗ проекта: для нового CreateIssue передай team: {"id":"${teamId}"}, поле project не передавай (не project: null), а исполнителя задай как assignee: {"id":"<UUID из GetCurrentUser>"}; для старого save_issue без id передай team: "${teamId}", project не передавай или null, а новой задаче assignee: "me". Не создавай вторую задачу, проект или документ.
-Сразу после создания (или если ответ UpdateIssue не вернул url, identifier или project: null) перечитай задачу по возвращённому UUID через get_issue или RetrieveEntities({"entities":[{"type":"Issue","id":"<uuid>"}],"selectByType":{"Issue":{"identifier":true,"title":true,"project":true,"team":true,"url":true,"description":true}}}) и сверь ключ задачи, команду ${teamId}, пространство ${workspace} и project: null.
+Создай ровно одну задачу в команде ${teamId} и БЕЗ проекта: в CreateIssue передай team: {"id":"${teamId}"}, поле project не передавай (не project: null), а исполнителя задай как assignee: {"id":"<UUID из GetCurrentUser>"}. Не создавай вторую задачу, проект или документ.
+Сразу после создания (или если ответ UpdateIssue не вернул url, identifier или project: null) перечитай задачу по возвращённому UUID через RetrieveEntities({"entities":[{"type":"Issue","id":"<uuid>"}],"selectByType":{"Issue":{"identifier":true,"title":true,"project":true,"team":true,"url":true,"description":true}}}) и сверь ключ задачи, команду ${teamId}, пространство ${workspace} и project: null.
 Явно выведи ключ и UUID созданной задачи в ответе оркестратору, чтобы он передал их оператору для регистрации в targets.standaloneIssueIds (до регистрации Delivery/dispatch и другие роли откажут задаче).
-Для уже зарегистрированной самостоятельной задачи (projectId: null) сначала вызови ToolSearch({"query":"select:mcp__linear__get_issue"}) (или select:mcp__linear__RetrieveEntities), затем прочитай задачу по ключу через get_issue или RetrieveEntities с тем же selectByType {"Issue":{"identifier":true,"title":true,"project":true,"team":true,"url":true,"description":true}} и сверь uuid, команду ${teamId}, пространство ${workspace} и project: null.
-Для статусов команды в новом наборе используй RetrieveEntities с selectByType {"Team":{"issueStates":true,"key":true,"name":true}}, для комментариев задачи — list_comments или RetrieveEntities с selectByType {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":true}}.
+Для уже зарегистрированной самостоятельной задачи (projectId: null) сначала вызови ToolSearch({"query":"select:mcp__linear__RetrieveEntities"}), затем прочитай задачу по ключу через RetrieveEntities с тем же selectByType {"Issue":{"identifier":true,"title":true,"project":true,"team":true,"url":true,"description":true}} и сверь uuid, команду ${teamId}, пространство ${workspace} и project: null.
+Для статусов команды используй RetrieveEntities с selectByType {"Team":{"issueStates":true,"key":true,"name":true}}, для комментариев задачи — RetrieveEntities с selectByType {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":true}}.
 Прикрепление к проекту и чужие задачи запрещены. После отказа или потери ответа сверь состояние чтением без повторного создания.`;
 const qaGuide = `На первом вызове только подтверди готовность. launch.id обозначает запуск.
-В обычном режиме, получив полное задание, до работы вызови mcp__linear__get_issue или mcp__linear__RetrieveEntities с selectByType {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"description":true,"attachments":true,"comments":true}} по ключу задачи из launch.issue.
-Сверь привязку (id/identifier, uuid, project, team, url) с поручением, затем перечитай задачу по возвращённому uuid с тем же selectByType и проверь ту же привязку.
+В обычном режиме, получив полное задание, до работы вызови mcp__linear__RetrieveEntities с selectByType {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"description":true,"attachments":true,"comments":true}} по ключу задачи из launch.issue.
+Сверь привязку (identifier, id, project, team, url) с поручением, затем перечитай задачу по возвращённому UUID с тем же selectByType и проверь ту же привязку.
 В режиме given-version цель уже проверена родителем до запуска: работай только по переданному снимку и подтверждению привязки из поручения, не читай Linear до отдельного хода публикации.
-На ходе публикации подтверди задачу через get_issue или RetrieveEntities (с тем же selectByType для identifier, project, team, url, attachments, comments) по ключу и по возвращённому uuid и укажи проверенный UUID задачи в issueId и в issue для обоих вызовов загрузки. При расхождении или нехватке данных остановись.
-Комментарии через list_comments или RetrieveEntities (selectByType.Issue.comments) читай небольшими страницами через limit (например limit: 5); если ответ сохранён в файл, начни заново с первой страницы без cursor/с offset: 0 и с меньшим limit (вплоть до 1).
+На ходе публикации подтверди задачу через RetrieveEntities (с тем же selectByType для identifier, project, team, url, attachments, comments) по ключу и по возвращённому UUID и укажи проверенный UUID задачи в target/issue для комментария и обоих вызовов загрузки. При расхождении или нехватке данных остановись.
+Комментарии через RetrieveEntities (selectByType.Issue.comments) читай небольшими страницами через limit (например limit: 5); если ответ сохранён в файл, начни заново с первой страницы с offset: 0 и с меньшим limit (вплоть до 1).
 Используй только mcp__linear__.`;
 const codeSearch = `## Как искать в коде
 
@@ -64,9 +64,9 @@ const probeGuide = `Приватная проверка Workbench. Выполн�
 Не начинай этап, не меняй данные и не публикуй результат. Верни его родителю.`;
 export const LINEAR_WRITE_TOOLS = WORKBENCH_LINEAR_WRITE_TOOLS;
 const handoffCheckGuide = `Локальная проверочная роль Handoff (U12).
-Прочитай назначенный проект через ToolSearch и mcp__linear__get_project (или mcp__linear__RetrieveEntities с selectByType {"Project":{"identifier":true,"url":true,"teams":true,"leadTeam":true}}), сверь uuid, id/identifier, команду (teams) и url с поручением.
+Прочитай назначенный проект через ToolSearch и mcp__linear__RetrieveEntities с selectByType {"Project":{"identifier":true,"url":true,"teams":true,"leadTeam":true}}, сверь id (UUID), identifier, команду (teams) и url с поручением.
 При необходимости запусти разведчика handoff-linear-scout только на чтение того же проекта.
-Запиши описание предлагаемого вызова mcp__linear__save_comment (или mcp__linear__PostComment) в локальный JSON-файл через Write в формате {"tool":"mcp__linear__save_comment","input":{"projectId":"<uuid>","body":"..."}}.
+Запиши описание предлагаемого вызова mcp__linear__PostComment в локальный JSON-файл через Write в формате {"tool":"mcp__linear__PostComment","input":{"target":{"type":"Project","id":"<uuid>"},"body":"..."}}.
 Никогда не вызывай инструменты записи Linear: доставка наружу физически запрещена.`;
 
 export function normalizeRevokedRights(revokedRights = []) {
@@ -188,7 +188,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
         'В нём получишь свой ID для --caller. Снова сверь цель, затем выполни проверку разведчика с этим ID. Не угадывай его.';
       guide += '\nЕсли в задании нужна история Git, описания и обсуждения PR, проверь их сам только на чтение по путям от разведчика.';
       if (stage === 'handoff') guide += '\n' + handoffReview;
-      if (stage === 'discovery') guide += '\nМеняй проект через save_project только при решении закрыть его по правилам Discovery.';
+      if (stage === 'discovery') guide += '\nМеняй проект через UpdateProject только при решении закрыть его по правилам Discovery.';
       if (role === 'stage-design') guide += '\nВыбранное средство дизайна — ' + stage.slice(7) + '.';
       if (create) guide += '\n' + beforeCreation +
         ' После создания перечитай проект по возвращённому UUID и сверь пространство и команду.';

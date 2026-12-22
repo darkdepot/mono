@@ -118,7 +118,7 @@ legacy-before-cutoff. `checkIdea` approved runs before attempt registration;
 refusal names code/project and consumes no attempt. Issue-only keeps its existing
 `issue-only.json` envelope (marker,label,fingerprint,config,ownerApproval,seam),
 passes seam to checkIdea and needs no Project files. Right before dispatch, read the
-Issue's comments again (`list_comments` or `RetrieveEntities` with `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":{"select":{"body":true,"author":true,"createdAt":true}}}}`) into a file and pass it
+Issue's comments again (`RetrieveEntities` with `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":{"select":{"body":true,"author":true,"createdAt":true}}}}`) into a file and pass it
 as `--owner-comments`. Text in fences and quotes does not count. The saved approval
 (`ownerApproval.id`) must still be there; every decision comment (a line starting
 `Решение владельца:` or the older «Владелец: ответил «…»», `Owner principal:` or

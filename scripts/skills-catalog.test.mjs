@@ -95,7 +95,7 @@ test('Mono catalog has exactly six stage contracts, all host text replies and no
       const index=seed.steps.findIndex(step=>step.includes('idea-gate.mjs record '));
       assert(index>0,file);
       const before=seed.steps.slice(0,index).join(' '),command=seed.steps[index];
-      assert.match(before,/documents.*<brief-draft>.*save_document.*<brief-draft>.*get_document.*<brief-read>.*get_project.*<project-read>/,file);
+      assert.match(before,/documents.*<brief-draft>.*CreateDocument.*<brief-draft>.*RetrieveEntities.*<brief-read>.*RetrieveEntities.*<project-read>/,file);
       for(const argument of ['--project <fresh-project-id>','--brief <read-back-brief-url>','--brief-draft <brief-draft>',
         '--brief-read <brief-read>','--project-read <project-read>'])assert(command.includes(argument),file+' '+argument);
     }
@@ -467,7 +467,7 @@ test('suite rejects changed catalog and missing Paper file list before the first
   const request={selectionFile,indexFile:path.join(f.catalogDir,'index.json'),runId:'reject',outputDir:path.join(f.dir,'run'),cwd:f.dir,packRoot:f.dir};
   const missing=await runSuite(request,async r=>{assert.notEqual(r.context.entryStage,'design');write(r.context.projectFile,JSON.stringify(runProject(r)));return passedStage(r);});
   assert.equal(missing.status,'failed');assert(missing.results.some(r=>/fileId/.test(r.result.reason??'')));assert.deepEqual(json(path.join(request.outputDir,'suite-result.json')),missing);
-  await assert.rejects(()=>runSuite({...request,workspaceProof:{tool:'mcp__monotest__get_workspace',path:['name'],equals:'Wrong Space'}},()=>{throw new Error('must not run');}),/workspace proof/);
+  await assert.rejects(()=>runSuite({...request,workspaceProof:{tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Wrong Space'}},()=>{throw new Error('must not run');}),/workspace proof/);
   fs.appendFileSync(path.join(f.catalogDir,'design/approve/rubric.md'),'changed\n');
   await assert.rejects(()=>runSuite(request),/catalog changed/);
 });
@@ -529,7 +529,7 @@ test('bad manifests and host errors fail only their chain and always persist the
   }
 });
 
-test('stage and seed prompts request get_project.uuid and seed only its available recipe',async t=>{
+test('stage and seed prompts request RetrieveEntities project UUID and seed only its available recipe',async t=>{
   const f=fixture(t,'path-with-PRD');write(path.join(f.dir,'skills/tech-evaluation/SKILL.md'),'changed\n');f.commit();
   const selectionFile=path.join(f.dir,'selection.json');saveSelection(selectionFile,f.select());const calls=[];
   const result=await runSuite({selectionFile,indexFile:path.join(f.catalogDir,'index.json'),runId:'seed-data',outputDir:path.join(f.dir,'run'),cwd:f.dir,packRoot:f.dir,mcpServers:{monotest:{url:'https://example.test/mcp'}},paper:{fileIds:['fixture'],command:'paper',args:['mcp']},designMemoryFile:f.memory},async request=>{
@@ -539,8 +539,8 @@ test('stage and seed prompts request get_project.uuid and seed only its availabl
   await t.test('manifest UUID',()=>{
     for(const call of calls){
       assert(!/\bundefined\b/.test(call.scenario.prompt));if(call.seed)assert(!/\bundefined\b/.test(call.seed.prompt));
-      assert.match(call.scenario.prompt,/get_project\.uuid/,'manifest id comes from the UUID field');
-      if(call.seed)assert.match(call.seed.prompt,/get_project\.uuid/,'seed manifest uses the UUID too');
+      assert.match(call.scenario.prompt,/полный UUID проекта из RetrieveEntities/,'manifest id comes from the UUID field');
+      if(call.seed)assert.match(call.seed.prompt,/полный UUID проекта из RetrieveEntities/,'seed manifest uses the UUID too');
     }
   });
   await t.test('seed without PRD',()=>{
@@ -780,33 +780,6 @@ test('failed seeded stage still verifies its existing seed project rather than I
  const selection=f.select(),unit=selection.units.find(u=>u.id==='research-discuss');selection.units=[unit];selection.hosts=['codex'];selection.expectedItems=selection.expectedItems.filter(i=>i.unit===unit.id&&i.host==='codex');let observed;
  await runSuiteWithRecords(suiteRequest(f,selection),async r=>({status:'failed',reason:'later window',seedRoute:{project:runProject(r)},seedEndLine:82}),async({project})=>{observed=project;return {status:'unverified',reason:'incomplete fresh dump'};});
  assert.equal(observed.id,'00000000-0000-4000-8000-000000000001');
-});
-
-for(const mode of ['binding-only','bad-write','missing-page'])test(`live3 actual Discovery records control the suite's next Design invocation: ${mode}`,async t=>{
- const {verifyRecords}=await import('./test-fixtures/legacy-window-records.mjs');
- const f=fixture(t);write(path.join(f.dir,'skills/design/SKILL.md'),'changed\n');f.commit();
- const selection=f.select(),unit=selection.units.find(u=>u.id==='design-approve');selection.units=[unit];selection.hosts=['codex'];selection.expectedItems=selection.expectedItems.filter(i=>i.unit===unit.id&&i.host==='codex');
- const live=path.join(f.dir,'receipts');fs.cpSync(path.join(root,'scripts/test-fixtures/skills-records-live3'),live,{recursive:true});
- const base=path.join(live,'discovery-approve'),recordRequest=json(path.join(base,'request.json'));
- for(const key of ['trace','dumpTrace','dumpDir','configFile','sent'])recordRequest[key]=path.resolve(base,recordRequest[key]);recordRequest.packRoot=root;
- if(mode==='bad-write'){
-  const trace=json(recordRequest.trace),item=trace.events.filter(r=>r.line>recordRequest.seedEndLine).map(r=>r.event.payload?.item).find(i=>i?.tool==='save_document');assert(item);item.arguments.content+='\nsubstantive tampering';write(recordRequest.trace,JSON.stringify(trace));
- }
- if(mode==='missing-page')fs.unlinkSync(path.join(recordRequest.dumpDir,'comments-1.json'));
- const calls=[];let checked;
- const result=await runSuiteWithRecords(suiteRequest(f,selection,{runId:'m290c-a',paper:{fileIds:['offline-boundary'],command:'never-spawn',args:[]},designMemoryFile:f.memory}),async r=>{
-  calls.push(r.context.entryStage);
-  if(r.context.entryStage==='design')return {status:'unverified',reason:'Offline boundary: real Design evidence does not exist yet'};
-  assert.equal(r.context.projectName,recordRequest.project.name);write(r.context.projectFile,JSON.stringify(recordRequest.project));
-  const check=checkTrace({host:'codex',trace:recordRequest.trace,endLine:recordRequest.endLine,expectedWindows:[{id:'discovery-approval',role:'approval',decision:'Утвержд',advice:'Совет',reason:'Design',summary:[]}]});assert.equal(check.status,'passed',JSON.stringify(check));
-  return {status:'passed',seedRoute:{project:recordRequest.project},seedEndLine:recordRequest.seedEndLine,trace:recordRequest.trace,sent:recordRequest.sent};
- },async({scenario})=>{
-  if(scenario.stage==='design')return {status:'unverified',reason:'No Design records supplied'};
-  checked=verifyRecords(recordRequest);return checked;
- });
- assert.deepEqual(calls,mode==='bad-write'?['discovery']:['discovery','design','handoff']);
- if(mode==='binding-only'){assert.equal(checked.bindingOnly,true);assert.equal(checked.gateResults[0].result.next,'design');assert.equal(result.results[0].status,'unverified');}
- else{assert.notEqual(checked.bindingOnly,true);assert.equal(checked.status,mode==='bad-write'?'failed':'unverified');}
 });
 
 for(const repeated of [false,true])test(`text catalog and suite preserve predetermined replies; repeated endings=${repeated}`,async t=>{
@@ -1123,7 +1096,7 @@ test('MONO-911 catalog validates clarifications policy and release brief closes 
   assert.throws(()=>loadCatalog(path.join(f.catalogDir,'index.json')),/differ from target/);
 });
 
-test('regression(astra-r2 #10): runSuite defaults to pinned auto workspace proof supporting both Linear generations',async t=>{
+test('regression(astra-r2 #10): runSuite defaults to pinned GetCurrentUser workspace proof',async t=>{
   const f=fixture(t);write(path.join(f.dir,'skills/idea/SKILL.md'),'changed\n');f.commit();
   const baseSel=f.select();
   const selection={
@@ -1140,8 +1113,9 @@ test('regression(astra-r2 #10): runSuite defaults to pinned auto workspace proof
   assert.equal(result.status,'passed',JSON.stringify(result));
   assert.equal(seen.length,1);
   for(const proof of seen){
-    assert.equal(proof.mode,'auto');
+    assert.equal(proof.tool,'mcp__monotest__GetCurrentUser');
+    assert.deepEqual(proof.input,{select:{organization:true}});
+    assert.deepEqual(proof.path,['organization','name']);
     assert.equal(proof.equals,'Mono Test');
-    assert.deepEqual(proof.candidates.map(c=>c.tool),['mcp__monotest__GetCurrentUser','mcp__monotest__get_workspace']);
   }
 });
