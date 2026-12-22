@@ -18,7 +18,11 @@
 `prepare_attachment_upload`, `create_attachment_from_upload`) или новый (`PostComment`,
 `RetrieveEntities`, `PrepareFileUpload`, `CreateAttachmentFromUpload`). Указывай полные
 имена с префиксом сервера, например `mcp__linear__save_comment` или
-`mcp__linear__PostComment`. `render` называет недостающие инструменты.
+`mcp__linear__PostComment`. `render` называет недостающие инструменты и сам
+переводит имя сервера Linear между приложением и CLI (например,
+`mcp__<uuid>__`, `mcp__linear__`, `mcp__claude_ai_Linear__`) в сервер текущего
+профиля Claude (или указанный через `--linear-server`), оставляя список без
+отказа, если сервер не найден в локальном конфиге.
 Сохрани существующие подключения и разрешения сессии. Если нужного инструмента
 нет, останови проход с причиной.
 

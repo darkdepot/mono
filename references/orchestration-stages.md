@@ -104,6 +104,10 @@ Fill the product, stage, scout names, tool list and hook placeholders. For each
 definition, render the model and effort from current product settings:
 `node <pack-root>/scripts/agent-launch.mjs render --host claude-code --role <role> --config <config> --definition <draft>`.
 Use `stage-<stage>` for the stage and `scout` for each scout built from `agents/`.
+`render` maps Linear MCP server names between app and CLI (e.g. `mcp__<uuid>__`,
+`mcp__linear__`, `mcp__claude_ai_Linear__`) to the active Claude profile's
+Linear server (or `--linear-server`) without adding a refusal when absent from
+local config.
 Write the rendered bytes to the selected user definition only when they differ.
 
 Before every stage launch run:

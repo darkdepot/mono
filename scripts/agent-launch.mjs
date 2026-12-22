@@ -18,7 +18,7 @@ import { CODEX_REVIEW_TOOL_OVERRIDES, seedCodexModelCache, writeCodexReviewCatal
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { GPT_DEFERRED_REASON, gptQaModeRefusal } from './qa-recipe.mjs';
 import { QA_LINEAR_TOOLS, qaPublicationPrompt } from './qa-publication.mjs';
-import { SCOUT_LINEAR_READ_NAMES, missingLinearTools, splitMcpTool } from './linear-tools.mjs';
+import { SCOUT_LINEAR_READ_NAMES, isLinearServerName, linearToolSet, missingLinearTools, splitMcpTool } from './linear-tools.mjs';
 import { readCodexMcpServers, requireCodexAppsDisabled, resolveLinearPath, restrictCodexMcp } from './transports/codex-linear.mjs';
 import { hostKind, wbName, processBudget } from './workbench-host.mjs';
 import { checkLaunch, after } from './workbench.mjs';
@@ -45,10 +45,161 @@ export function definitionParts(text) {
   return { lines, fields, body: match[2] };
 }
 
-export function renderAgentDefinition(text, route) {
+const MCP_SERVER_TOKEN = name => String(name).replace(/[^\w-]/gu, '_');
+const LINEAR_URL_RE = /^https?:\/\/mcp\.linear\.app(?:\/|$)/iu;
+const LINEAR_UUID_SERVER_RE = /^[a-f\d]{8}(?:[-_][a-f\d]{4}){3}[-_][a-f\d]{12}$/iu;
+const GENERIC_MCP_TOOLS = new Set(['whoami', 'search_documentation']);
+
+function safeRealpath(file) {
+  try { return fs.realpathSync(file); }
+  catch { return null; }
+}
+
+function safeReadJson(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch { return null; }
+}
+
+function normalizeLinearServer(value) {
+  if (typeof value !== 'string') return null;
+  let name = value.trim();
+  if (!name) return null;
+  if (name.startsWith('mcp__')) name = name.slice('mcp__'.length);
+  if (name.endsWith('__')) name = name.slice(0, -2);
+  name = MCP_SERVER_TOKEN(name);
+  return /^[\w-]+$/u.test(name) ? name : null;
+}
+
+function pickLinearServer(servers) {
+  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return null;
+  const entries = Object.entries(servers).filter(([, def]) => def && typeof def === 'object' && def.disabled !== true);
+  const exact = entries.find(([name]) => name.toLowerCase() === 'linear');
+  if (exact) return MCP_SERVER_TOKEN(exact[0]);
+  const byUrl = entries.find(([, def]) => typeof def.url === 'string' && LINEAR_URL_RE.test(def.url));
+  if (byUrl) return MCP_SERVER_TOKEN(byUrl[0]);
+  const byName = entries.find(([name]) => isLinearServerName(name));
+  if (byName) return MCP_SERVER_TOKEN(byName[0]);
+  return null;
+}
+
+function detectPluginLinearServer(configDir) {
+  const enabled = safeReadJson(path.join(configDir, 'settings.json'))?.enabledPlugins;
+  const registry = safeReadJson(path.join(configDir, 'plugins/installed_plugins.json'))?.plugins;
+  if (!enabled || !registry) return null;
+  const candidates = [];
+  for (const [id, on] of Object.entries(enabled)) {
+    if (on !== true) continue;
+    const row = (Array.isArray(registry[id]) ? registry[id] : []).find(entry => entry?.scope === 'user' && entry.installPath);
+    if (!row?.installPath) continue;
+    const manifest = safeReadJson(path.join(row.installPath, '.claude-plugin/plugin.json')) ?? {};
+    const config = manifest.mcpServers ?? '.mcp.json';
+    const plugin = id.split('@')[0];
+    for (const source of Array.isArray(config) ? config : [config]) {
+      const parsed = typeof source === 'string' ? safeReadJson(path.join(row.installPath, source)) : source;
+      const servers = parsed?.mcpServers ?? parsed;
+      if (!servers || typeof servers !== 'object' || Array.isArray(servers)) continue;
+      for (const [name, def] of Object.entries(servers)) {
+        if (!def || typeof def !== 'object' || def.disabled === true) continue;
+        candidates.push({ name, def, token: MCP_SERVER_TOKEN(`plugin_${plugin}_${name}`) });
+      }
+    }
+  }
+  const exact = candidates.find(item => item.name.toLowerCase() === 'linear');
+  if (exact) return exact.token;
+  const byUrl = candidates.find(item => typeof item.def.url === 'string' && LINEAR_URL_RE.test(item.def.url));
+  if (byUrl) return byUrl.token;
+  const byName = candidates.find(item => isLinearServerName(item.name));
+  if (byName) return byName.token;
+  return null;
+}
+
+export function detectClaudeLinearServer({ env = process.env, cwd = process.cwd(), configFile } = {}) {
+  const home = env.HOME || os.homedir();
+  const defaultDir = path.join(home, '.claude');
+  const configDir = env.CLAUDE_CONFIG_DIR ? path.resolve(env.CLAUDE_CONFIG_DIR) : defaultDir;
+  const sameDefault = path.resolve(configDir) === path.resolve(defaultDir) ||
+    (safeRealpath(configDir) !== null && safeRealpath(configDir) === safeRealpath(defaultDir));
+  const settings = safeReadJson(sameDefault ? path.join(home, '.claude.json') : path.join(configDir, '.claude.json')) ?? {};
+
+  const places = new Set();
+  const addPlace = dir => {
+    if (!dir) return;
+    const resolved = path.resolve(dir);
+    places.add(resolved);
+    const real = safeRealpath(resolved);
+    if (real) places.add(real);
+    if (path.basename(path.dirname(resolved)) === '.worktrees') {
+      const mainRepo = path.dirname(path.dirname(resolved));
+      places.add(mainRepo);
+      const realRepo = safeRealpath(mainRepo);
+      if (realRepo) places.add(realRepo);
+    }
+  };
+  addPlace(cwd);
+  if (configFile) addPlace(path.dirname(path.dirname(path.resolve(configFile))));
+  for (const place of places) {
+    const local = pickLinearServer(settings?.projects?.[place]?.mcpServers);
+    if (local) return local;
+  }
+
+  const user = pickLinearServer(settings?.mcpServers);
+  if (user) return user;
+
+  const plugin = detectPluginLinearServer(configDir);
+  if (plugin) return plugin;
+
+  const cloud = Array.isArray(settings?.claudeAiMcpEverConnected) ? settings.claudeAiMcpEverConnected : [];
+  const connected = cloud.find(name => typeof name === 'string' && /^claude\.ai\s+linear$/iu.test(name.trim()));
+  if (connected) return MCP_SERVER_TOKEN(connected.trim());
+
+  return null;
+}
+
+export function mapLinearTools(toolsValue, linearServer) {
+  const target = normalizeLinearServer(linearServer);
+  if (!target || typeof toolsValue !== 'string' || !toolsValue.trim()) return toolsValue;
+  const entries = toolsValue.split(',').map(name => name.trim()).filter(Boolean);
+  const byServer = new Map();
+  for (const entry of entries) {
+    const parsed = splitMcpTool(entry);
+    if (!parsed) continue;
+    if (!byServer.has(parsed.server)) byServer.set(parsed.server, []);
+    byServer.get(parsed.server).push(parsed.tool);
+  }
+  const linearServers = new Set();
+  for (const [server, tools] of byServer) {
+    if (isLinearServerName(server)) {
+      linearServers.add(server);
+    } else if (LINEAR_UUID_SERVER_RE.test(server) &&
+        tools.every(tool => linearToolSet(tool) !== 'unknown') &&
+        tools.some(tool => !GENERIC_MCP_TOOLS.has(tool))) {
+      linearServers.add(server);
+    }
+  }
+  if (!linearServers.size) return toolsValue;
+  const mapped = [];
+  const seen = new Set();
+  for (const entry of entries) {
+    const parsed = splitMcpTool(entry);
+    const next = parsed && linearServers.has(parsed.server) ? `mcp__${target}__${parsed.tool}` : entry;
+    if (!seen.has(next)) {
+      seen.add(next);
+      mapped.push(next);
+    }
+  }
+  return mapped.join(', ');
+}
+
+export function renderAgentDefinition(text, route, { linearServer } = {}) {
   const { lines, body } = definitionParts(text);
-  // Leave permissions and body alone.
-  const other = lines.filter(line => !/^(model|effort):/u.test(line));
+  // Leave permissions and body alone, except mapping Linear MCP server names when resolved.
+  const other = lines
+    .filter(line => !/^(model|effort):/u.test(line))
+    .map(line => {
+      if (!linearServer) return line;
+      const match = /^(tools:[ \t]+)(.+)$/u.exec(line);
+      return match ? match[1] + mapLinearTools(match[2], linearServer) : line;
+    });
   return ['---', ...other, 'model: ' + route.model, 'effort: ' + route.effort, '---', body].join('\n');
 }
 
@@ -845,7 +996,7 @@ async function runSecondVoice(options) {
 async function main(argv) {
   const [command, ...args] = argv;
   const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'mcp-config', 'author-family'];
-  flags.push('session', 'target', 'read', 'caller', 'work-started', 'round', 'round-limit', 'delivery-root', 'delivery-issue');
+  flags.push('session', 'target', 'read', 'caller', 'work-started', 'round', 'round-limit', 'delivery-root', 'delivery-issue', 'linear-server');
   if (command === 'second-voice') flags.push('root', 'products-root');
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
     probe: { type: 'boolean' }, delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
@@ -855,8 +1006,15 @@ async function main(argv) {
       const route = agentRoute(options);
       if (route.engine !== 'claude') reject(options.role, route, 'определения Claude требуют модель Claude');
       const source = fs.readFileSync(options.definition, 'utf8');
-      if (options.role === 'qa') requireQaLinearTools(definitionParts(source).fields);
-      process.stdout.write(renderAgentDefinition(source, route));
+      let linearServer = normalizeLinearServer(options['linear-server']);
+      if (!linearServer) {
+        let inWorkbench = false;
+        try { inWorkbench = hostKind('render', processBudget()) === 'workbench'; } catch {}
+        linearServer = inWorkbench ? 'linear' : detectClaudeLinearServer({ cwd: process.cwd(), configFile: options.file });
+      }
+      const rendered = renderAgentDefinition(source, route, { linearServer });
+      if (options.role === 'qa') requireQaLinearTools(definitionParts(rendered).fields);
+      process.stdout.write(rendered);
       break;
     }
     case 'check':

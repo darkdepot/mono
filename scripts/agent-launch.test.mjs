@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
-import { agentRoute, prepareAgentLaunch, renderAgentDefinition, verifyAgentModel } from './agent-launch.mjs';
+import { agentRoute, detectClaudeLinearServer, mapLinearTools, prepareAgentLaunch, renderAgentDefinition, verifyAgentModel } from './agent-launch.mjs';
 import { lintResearchDraft } from './idea-gate.mjs';
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
@@ -256,6 +256,111 @@ test('MONO-669: QA render names each missing Linear publication tool and accepts
     assert.equal(result.status, 0, result.stderr);
     assert.ok(result.stdout.includes(source.split('\n').find(line => line.startsWith('tools: '))));
   }
+});
+
+test('MONO-720: render maps Linear MCP server names between app and CLI without adding refusals', t => {
+  const f = qaCommands(t);
+  const appUuid = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
+  const figmaUuid = '11111111-2222-3333-4444-555555555555';
+  const newQaLinear = ['PostComment', 'RetrieveEntities', 'PrepareFileUpload', 'CreateAttachmentFromUpload'];
+  const renderWithEnv = (source, role, extraEnv = {}, extraArgs = []) => spawnSync(process.execPath, [
+    '--import', terminal, launcher, 'render', '--role', role, '--host', claudeHost,
+    '--config', f.file, '--definition', f.write('draft-' + Math.random().toString(36).slice(2) + '.md', source),
+    ...extraArgs,
+  ], { encoding: 'utf8', env: { ...process.env, MONO_LOGIN_PROBE_BIN: f.login, CLAUDE_CODE_EFFORT_LEVEL: '', ...extraEnv } });
+
+  // 1. CLI profile with claude.ai Linear connector: maps mcp__linear__ and Desktop UUID (both old & new tool sets)
+  //    to mcp__claude_ai_Linear__, leaving Paper and a Desktop Figma UUID untouched.
+  const connectorHome = path.join(f.dir, 'home-connector');
+  fs.mkdirSync(connectorHome, { recursive: true });
+  fs.writeFileSync(path.join(connectorHome, '.claude.json'), JSON.stringify({
+    mcpServers: { paper: { url: 'https://paper.example/mcp' } },
+    claudeAiMcpEverConnected: ['claude.ai Figma', 'claude.ai Linear'],
+  }));
+  assert.equal(detectClaudeLinearServer({ env: { HOME: connectorHome }, cwd: f.dir }), 'claude_ai_Linear');
+  const fromLinear = renderWithEnv(qaSource, 'qa', { HOME: connectorHome, CLAUDE_CONFIG_DIR: '' });
+  assert.equal(fromLinear.status, 0, fromLinear.stderr);
+  assert.ok(fromLinear.stdout.includes('mcp__paper__get_basic_info'));
+  for (const tool of qaLinearTools) {
+    assert.ok(fromLinear.stdout.includes('mcp__claude_ai_Linear__' + tool), tool);
+    assert.ok(!fromLinear.stdout.includes('mcp__linear__' + tool), tool);
+  }
+  const appQaNewSource = fs.readFileSync(path.join(root, 'templates/qa-agent.md'), 'utf8')
+    .replace('{{product}}', 'fixture')
+    .replace('{{tools}}', [
+      'Read', 'Bash',
+      `mcp__${figmaUuid}__whoami`, `mcp__${figmaUuid}__use_figma`,
+      ...newQaLinear.map(tool => `mcp__${appUuid}__${tool}`),
+    ].join(', '));
+  const fromAppUuid = renderWithEnv(appQaNewSource, 'qa', { HOME: connectorHome, CLAUDE_CONFIG_DIR: '' });
+  assert.equal(fromAppUuid.status, 0, fromAppUuid.stderr);
+  assert.ok(fromAppUuid.stdout.includes(`mcp__${figmaUuid}__whoami`));
+  assert.ok(fromAppUuid.stdout.includes(`mcp__${figmaUuid}__use_figma`));
+  for (const tool of newQaLinear) {
+    assert.ok(fromAppUuid.stdout.includes('mcp__claude_ai_Linear__' + tool), tool);
+    assert.ok(!fromAppUuid.stdout.includes(`mcp__${appUuid}__${tool}`), tool);
+  }
+  // launch-claude accepts the mapped definition cleanly without any new refusal.
+  const mappedQaFile = f.write('mapped-qa.md', fromLinear.stdout);
+  f.expected('task', 'no-behavior');
+  const launched = spawnSync(process.execPath, [
+    '--import', terminal, qa, 'launch-claude', ...f.common, '--config', f.file,
+    '--definition', mappedQaFile, '--name', qaAgent,
+    '--session-started', new Date(Math.ceil(fs.statSync(mappedQaFile).mtimeMs) + 1000).toISOString(),
+    '--video-omission-reason', 'Mapped Linear server check',
+  ], { encoding: 'utf8', env: { ...process.env, HOME: connectorHome, CLAUDE_CONFIG_DIR: '', MONO_LOGIN_PROBE_BIN: f.login, CLAUDE_CODE_EFFORT_LEVEL: '' } });
+  assert.equal(launched.status, 0, launched.stderr);
+
+  // 2. User MCP server `linear` takes precedence over claude.ai Linear (also tested via custom CLAUDE_CONFIG_DIR).
+  const userHome = path.join(f.dir, 'home-user');
+  const customProfile = path.join(userHome, '.claude-work');
+  fs.mkdirSync(customProfile, { recursive: true });
+  fs.writeFileSync(path.join(userHome, '.claude.json'), JSON.stringify({
+    claudeAiMcpEverConnected: ['claude.ai Linear'],
+  }));
+  fs.writeFileSync(path.join(customProfile, '.claude.json'), JSON.stringify({
+    mcpServers: { linear: { url: 'https://mcp.linear.app/mcp' } },
+    claudeAiMcpEverConnected: ['claude.ai Linear'],
+  }));
+  assert.equal(detectClaudeLinearServer({ env: { HOME: userHome, CLAUDE_CONFIG_DIR: customProfile }, cwd: f.dir }), 'linear');
+  const cliSource = qaSource.replaceAll('mcp__linear__', 'mcp__claude_ai_Linear__');
+  const toUserLinear = renderWithEnv(cliSource, 'qa', { HOME: userHome, CLAUDE_CONFIG_DIR: customProfile });
+  assert.equal(toUserLinear.status, 0, toUserLinear.stderr);
+  for (const tool of qaLinearTools) {
+    assert.ok(toUserLinear.stdout.includes('mcp__linear__' + tool), tool);
+    assert.ok(!toUserLinear.stdout.includes('mcp__claude_ai_Linear__' + tool), tool);
+  }
+
+  // 3. Explicit --linear-server maps CLI tools to an app UUID (reverse direction), and works for stage roles too.
+  const stageSource = definition.replace('{{product}}', 'fixture').replace('{{stage}}', 'research')
+    .replace('{{tools}}', 'Read, Agent, mcp__claude_ai_Linear__get_project, mcp__claude_ai_Linear__RetrieveEntities');
+  const toAppUuid = renderWithEnv(stageSource, 'stage-research', { HOME: connectorHome, CLAUDE_CONFIG_DIR: '' }, ['--linear-server', appUuid]);
+  assert.equal(toAppUuid.status, 0, toAppUuid.stderr);
+  assert.ok(toAppUuid.stdout.includes(`mcp__${appUuid}__get_project`));
+  assert.ok(toAppUuid.stdout.includes(`mcp__${appUuid}__RetrieveEntities`));
+  assert.ok(!toAppUuid.stdout.includes('mcp__claude_ai_Linear__'));
+
+  // 4. Local project-scoped MCP server and enabled user plugin MCP server are detected without refusing when absent.
+  const localHome = path.join(f.dir, 'home-local');
+  fs.mkdirSync(localHome, { recursive: true });
+  fs.writeFileSync(path.join(localHome, '.claude.json'), JSON.stringify({
+    projects: { [f.dir]: { mcpServers: { linear_custom: { url: 'https://mcp.linear.app/sse' } } } },
+    claudeAiMcpEverConnected: ['claude.ai Linear'],
+  }));
+  assert.equal(detectClaudeLinearServer({ env: { HOME: localHome }, cwd: f.dir, configFile: f.file }), 'linear_custom');
+
+  // Empty/unconfigured HOME never refuses and preserves the draft's Linear server names.
+  const emptyHome = path.join(f.dir, 'home-empty');
+  fs.mkdirSync(emptyHome, { recursive: true });
+  assert.equal(detectClaudeLinearServer({ env: { HOME: emptyHome }, cwd: f.dir }), null);
+  const unchanged = renderWithEnv(appQaNewSource, 'qa', { HOME: emptyHome, CLAUDE_CONFIG_DIR: '' });
+  assert.equal(unchanged.status, 0, unchanged.stderr);
+  assert.ok(unchanged.stdout.includes(`mcp__${appUuid}__PostComment`));
+
+  // Unit check: generic-only UUID server (only whoami) is not misclassified as Linear; duplicate tools dedupe.
+  assert.equal(mapLinearTools(`Read, mcp__${figmaUuid}__whoami`, 'claude_ai_Linear'), `Read, mcp__${figmaUuid}__whoami`);
+  assert.equal(mapLinearTools('Read, mcp__linear__get_issue, mcp__claude_ai_Linear__get_issue', 'claude_ai_Linear'),
+    'Read, mcp__claude_ai_Linear__get_issue');
 });
 
 test('MONO-669: Claude publication serializes continuation and never confirms an agent submission', t => {
