@@ -4,7 +4,7 @@ import { reviewEnvironment } from "../model-environment.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
 import { readJsonLines } from "./journal.mjs";
 import { LINEAR_APP_WRITE_TOOLS, disabledCodexServer, readCodexMcpServers, resolveLinearPath, restrictCodexMcp } from "./codex-linear.mjs";
-import { CODEX_REQUIRED_WORKER_OPS, WORKER_WRITE_TOOL_NAMES, missingLinearTools, toolsForOps } from "../linear-tools.mjs";
+import { WORKER_WRITE_TOOL_NAMES } from "../linear-tools.mjs";
 import { codexMcpStatus } from "./codex-mcp-status.mjs";
 import { isMcpServerName, pinToolAddress, toolUrlDigest } from "../settings.mjs";
 import { codexLaunchCatalog } from "../codex-review-tools.mjs";
@@ -113,8 +113,6 @@ function invocation(entry, { reportsDir, roots, prompt, resume, flags = workerFl
   return { command: "codex", args };
 }
 
-const REQUIRED_LINEAR_TOOLS = toolsForOps(CODEX_REQUIRED_WORKER_OPS);
-
 export function codexToolUrls(tools, { cwd, env = process.env, bin = env.MONO_CODEX_PROBE_BIN || "codex" }) {
   const servers = readCodexMcpServers({ bin, env, cwd });
   return tools.map(tool => pinServerAddress(tool, servers));
@@ -195,8 +193,6 @@ async function prepareInvocation(entry, options, env, bin = process.env.MONO_COD
   const available = name => Boolean(catalog.get(name)?.length);
   const unexpected = [...catalog].find(([name]) => available(name) && !allowed.has(name));
   if (unexpected) throw new Error(`Codex MCP startup exposed an unlisted server: ${JSON.stringify(unexpected[0])}`);
-  const missingLinear = missingLinearTools(REQUIRED_LINEAR_TOOLS, catalog.get("linear") ?? []);
-  if (missingLinear.length) throw new Error(`linear-unavailable: required Linear MCP tools missing at startup: ${missingLinear.join(", ")}`);
   for (const { name, transport } of effective) {
     if (available(name)) continue;
     const config = disabledCodexServer(transport?.type);

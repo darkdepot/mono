@@ -54,7 +54,7 @@ export function buildPack(copy, configFile, mcpFile, probeHome) {
   patch("scripts/transports/claude-cli.mjs", [
     ['"NotebookEdit", "Glob", "Grep"]);', '"NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch"]);'],
     ['...allowedLinearTools(linearPath),', '"WebFetch(domain:*)", "WebSearch", ' + allowedBash + ', ' + readIssue + ','],
-    ['deny: [...(shared ? [] : webTools), ...deniedLinearTools(linearPath),', 'deny: [...deniedLinearTools(linearPath).map(tool => tool.replace("mcp__linear__", ' + escaped(probeMcpPrefix) + ')), ' + saveIssue + ', ' + saveComment + ','],
+    ['deny: [...(shared ? [] : webTools),', 'deny: [' + saveIssue + ', ' + saveComment + ','],
     ['autoAllowBashIfSandboxed: true', 'autoAllowBashIfSandboxed: false'],
     ['network: { allowedDomains: shared ? ["*"] : githubDomains,\n        strictAllowlist: true,', 'network: { strictAllowlist: false,'],
     ['disableAllHooks: true,', 'disableAllHooks: false, hooks: ' + escaped(configuration) + ','],
@@ -63,7 +63,6 @@ export function buildPack(copy, configFile, mcpFile, probeHome) {
     ['return { command: "claude", args, stdin: prompt };', 'return { command: "claude", args, stdin: "" };'],
     ['[{ serverName: USER_SERVER }]', '[{ serverName: ' + escaped(name) + ' }]'],
     ['const server = linearServer(entry.linearPath);', 'const server = ' + escaped({ name, prefix: probeMcpPrefix }) + ';'],
-    ['const allowed = allowedLinearTools(entry.linearPath), missing', 'const allowed = [' + readIssue + '], missing'],
     // The isolated wall probe supplies its single test connection and checks its own startup inventory.
     ['linearWrites: true, resolveLinearPath, resolveClaudeLinear, legacyLinearPath: Object.freeze({ kind: "none" }), mcpConfig,',
       'linearWrites: true, resolveLinearPath: () => ({ kind: "mcp", scope: "user" }), legacyLinearPath: Object.freeze({ kind: "none" }), mcpConfig: () => JSON.parse(fs.readFileSync(' + escaped(mcpFile) + ', "utf8")),'],

@@ -46,8 +46,7 @@ function workspace(t) {
 
 test('all stage definitions use the role and keep the original permission fields and hook', t => {
   const f = workspace(t);
-  const original = definition.replace('{{product}}', 'fixture').replace('{{stage}}', 'research')
-    .replace('{{tools}}', 'Read, Agent, mcp__linear__get_issue');
+  const original = definition.replace('{{product}}', 'fixture').replace('{{stage}}', 'research');
   const exceptRoute = text => text.replace(/^(model|effort): .*\n/gmu, '');
   const file = f.write(CONFIG_FILE, config({}));
   for (const [role, expected] of Object.entries(defaults.roles).filter(([role]) => role.startsWith('stage-'))) {
@@ -103,10 +102,8 @@ const qaHead = 'a'.repeat(40);
 const qaIssue = 'TEST-1';
 const qaChoice = { engine: 'claude', model: other, effort: 'low' };
 const qaAgent = 'mono-fixture-qa';
-const qaLinearTools = ['save_comment', 'list_comments', 'get_issue', 'prepare_attachment_upload', 'create_attachment_from_upload'];
-const qaTools = server => qaLinearTools.map(tool => 'mcp__' + server + '__' + tool);
 const qaSource = fs.readFileSync(path.join(root, 'templates/qa-agent.md'), 'utf8')
-  .replace('{{product}}', 'fixture').replace('{{tools}}', ['Read', 'Bash', 'mcp__paper__get_basic_info', ...qaTools('linear')].join(', '));
+  .replace('{{product}}', 'fixture');
 
 function qaCommands(t) {
   const f = workspace(t);
@@ -156,8 +153,8 @@ test('QA renders the selected Claude route and records the assigned recording be
   assert.equal(fs.existsSync(taskLaunch), false);
   const rebuilt = render();
   assert.equal(rebuilt.status, 0, rebuilt.stderr);
-  f.write('qa.md', rebuilt.stdout.replace('tools: Read,', 'mcpServers: extra\ntools: Read,'));
-  refusal(launch(startedAfterLoad(), ['--recording', 'cast']), /без новых подключений/);
+  f.write('qa.md', rebuilt.stdout.replace('name: ' + qaAgent, 'mcpServers: extra\nname: ' + qaAgent));
+  refusal(launch(startedAfterLoad(), ['--recording', 'cast']), /неподдерживаемые поля/);
   f.write('qa.md', rebuilt.stdout);
   const changedAt = new Date(started.valueOf() + 1000);
   fs.utimesSync(loaded, changedAt, changedAt);
@@ -243,17 +240,19 @@ test('QA attests the native Claude helper and rejects a wrong model, fallback or
   refusal(verify(prompt, { ...response, effort: 'high' }), /qa .*усилие не совпадает/);
 });
 
-test('MONO-669: QA render names each missing Linear publication tool and accepts either server alias', t => {
+test('MONO-1080 / MONO-720: QA and stage definitions render and launch without Mono tool lists or Linear tool names', t => {
   const f = qaCommands(t);
-  const render = source => f.run(launcher, 'render', '--role', 'qa', '--host', claudeHost, '--config', f.file,
-    '--definition', f.write('draft.md', source));
-  for (const tool of qaLinearTools) refusal(render(qaSource.replace(', mcp__linear__' + tool, '')), new RegExp('Linear: ' + tool));
-  refusal(render(qaSource.replace('mcp__linear__save_comment', 'mcp__claude_ai_Linear__save_comment')), /Linear: save_comment/);
-  for (const source of [qaSource, qaSource.replaceAll('mcp__linear__', 'mcp__claude_ai_Linear__')]) {
-    const result = render(source);
-    assert.equal(result.status, 0, result.stderr);
-    assert.ok(result.stdout.includes(source.split('\n').find(line => line.startsWith('tools: '))));
-  }
+  const compiled = f.run(launcher, 'render', '--role', 'qa', '--host', claudeHost, '--config', f.file,
+    '--definition', f.write('draft.md', qaSource));
+  assert.equal(compiled.status, 0, compiled.stderr);
+  assert.doesNotMatch(compiled.stdout, /^(tools|disallowedTools):/m);
+  assert.doesNotMatch(compiled.stdout, /mcp__(linear|claude_ai_Linear)__/);
+  f.expected('task', 'no-behavior');
+  const loaded = f.write('qa.md', compiled.stdout);
+  const started = new Date(Math.ceil(fs.statSync(loaded).mtimeMs) + 1000).toISOString();
+  const launched = success(f.run(qa, 'launch-claude', ...f.common, '--config', f.file,
+    '--definition', loaded, '--name', qaAgent, '--session-started', started, '--video-omission-reason', 'No tools list needed'));
+  assert.equal(launched.launch.agent, qaAgent);
 });
 
 test('MONO-669: Claude publication serializes continuation and never confirms an agent submission', t => {
@@ -322,7 +321,7 @@ test('MONO-669: Claude publication serializes continuation and never confirms an
   assert.equal(qaDeliveryState(pass).state, 'passed');
 });
 
-test('three scout definitions get the scout model and effort while preserving tool denials', async t => {
+test('three scout definitions get the scout model and effort without tool lists or denials', async t => {
   const f = workspace(t);
   const file = f.write(CONFIG_FILE, config({ scout: { engine: 'claude', model: other, effort: 'low' } }));
   for (const kind of ['code', 'linear', 'web']) {
@@ -330,6 +329,7 @@ test('three scout definitions get the scout model and effort while preserving to
     const route = agentRoute({ role: 'scout', host: claudeHost, file });
     const compiled = renderAgentDefinition(source, route);
     assert.equal(compiled.replace(/^model: .*\neffort: .*\n/mu, ''), source);
+    assert.doesNotMatch(compiled, /^(tools|disallowedTools):/m);
     assert.match(compiled, new RegExp('^model: ' + other + '$', 'm'));
     assert.match(compiled, /^effort: low$/m);
     const generated = f.write(kind + '.md', compiled);
@@ -707,11 +707,16 @@ if (!input.includes('missing effort')) {
   fs.writeFileSync(path.join(directory, session + '.jsonl'), rows.map(row => JSON.stringify(row)).join('\\n') + '\\n');
 }
 const allowedTools = args.includes('--allowedTools') ? args.slice(args.indexOf('--allowedTools') + 1) : [];
-const linear = allowedTools.includes('mcp__linear__get_issue');
+const mcpConfigArg = value('--mcp-config');
+const configuredServers = mcpConfigArg ? Object.keys((mcpConfigArg.trim().startsWith('{') ? JSON.parse(mcpConfigArg) : JSON.parse(fs.readFileSync(mcpConfigArg, 'utf8'))).mcpServers ?? {}) : [];
 const code = allowedTools.includes(${JSON.stringify(codeScoutReads[0])});
-const mcp_servers = linear ? [{ name: 'linear', status: input.includes('unavailable source') ? 'needs-auth' : 'connected' }]
+const linearServerName = !code ? configuredServers[0] ?? null : null;
+const mcp_servers = linearServerName ? [{ name: linearServerName, status: input.includes('unavailable source') ? 'needs-auth' : 'connected' }]
   : code ? [{ name: ${JSON.stringify(codeScoutServer)}, status: 'connected' }] : [];
-const tools = input.includes('missing source tools') ? [] : allowedTools;
+const linearPrefix = linearServerName ? 'mcp__' + linearServerName.replace(/[^a-zA-Z0-9_-]/g, '_') + '__' : '';
+const tools = input.includes('only ListTeams') ? [linearPrefix + 'ListTeams']
+  : input.includes('only get_team') ? [linearPrefix + 'get_team']
+  : input.includes('missing source tools') ? [] : allowedTools;
 console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, cwd, mcp_servers, tools }));
 console.log(JSON.stringify({ ...assistant, session_id: session }));
 if (input.includes('stream tool result')) console.log(JSON.stringify(toolResult(input.includes('failed result'))));
@@ -739,7 +744,7 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   assert.equal(value('--model'), other);
   assert.equal(value('--effort'), 'low');
   assert.equal(value('--tools'), 'Read,Glob,Grep');
-  assert.equal(value('--disallowedTools'), 'Write, Edit, NotebookEdit, Bash');
+  assert.equal(launch.args.includes('--disallowedTools'), false);
   const { mcpServers } = JSON.parse(value('--mcp-config'));
   assert.deepEqual(Object.keys(mcpServers), [codeScoutServer]);
   assert.deepEqual(launch.args.slice(launch.args.indexOf('--allowedTools') + 1),
@@ -793,18 +798,33 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.G
   const exactClaude = run('linear', claudeHost, 'linear.jsonl', [...connection, '--task', task]);
   assert.equal(exactClaude.status, 0, exactClaude.stderr);
   const linearLaunch = JSON.parse(fs.readFileSync(observed, 'utf8'));
-  assert.ok(linearLaunch.args.includes('mcp__linear__get_issue'));
-  assert.ok(linearLaunch.args.includes('mcp__linear__list_comments'));
-  for (const name of ['get_initiative', 'list_initiatives', 'get_status_updates']) {
-    assert.ok(linearLaunch.args.includes('mcp__linear__' + name));
-  }
-  assert.ok(!linearLaunch.args.includes('mcp__linear__save_issue'));
+  assert.deepEqual(linearLaunch.args.slice(linearLaunch.args.indexOf('--allowedTools') + 1), ['mcp__linear']);
   assert.equal(linearLaunch.args[linearLaunch.args.indexOf('--tools') + 1], '');
   assert.match(linearLaunch.input, /Найди связанную инициативу и прочитай апдейты проекта\./);
   assert.ok(!linearLaunch.input.includes(task));
   assert.equal(linearLaunch.GH_CONFIG_DIR, undefined);
   assert.equal(linearLaunch.ENABLE_TOOL_SEARCH, 'false');
   assert.equal(linearLaunch.MCP_CONNECTION_NONBLOCKING, 'false');
+
+  // Regression (MONO-1080 / MONO-720 #1): any connected Linear MCP server name (e.g. linear_alt) works.
+  const linearAlt = f.write('linear-alt.json', { mcpServers: { linear_alt: { type: 'http', url: 'https://example.invalid/mcp' } } });
+  const altRun = run('linear', claudeHost, 'linear-alt.jsonl', ['--mcp-config', linearAlt, '--task', task]);
+  assert.equal(altRun.status, 0, altRun.stderr);
+  assert.equal(JSON.parse(altRun.stdout).result, 'scout finding');
+  const altLaunch = JSON.parse(fs.readFileSync(observed, 'utf8'));
+  assert.deepEqual(altLaunch.args.slice(altLaunch.args.indexOf('--allowedTools') + 1), ['mcp__linear_alt']);
+
+  // Regression (MONO-1080 / MONO-720 #2): successful answer with ListTeams or get_team is never rejected by tool-name verdict.
+  for (const [label, promptText, mcpFlag] of [
+    ['list-teams', 'only ListTeams', connection],
+    ['get-team', 'only get_team', connection],
+    ['alt-list-teams', 'only ListTeams', ['--mcp-config', linearAlt]],
+  ]) {
+    f.write('prompt.md', promptText);
+    const ok = run('linear', claudeHost, `linear-${label}.jsonl`, mcpFlag);
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal(JSON.parse(ok.stdout).result, 'scout finding');
+  }
 
   f.write('prompt.md', 'stream tool result');
   const successfulTool = run('linear', claudeHost, 'successful-tool.jsonl', connection);
@@ -818,7 +838,7 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.G
     assert.match(failedTool.stderr, /scout .*инструмент Claude Code вернул ошибку/);
   }
 
-  for (const promptText of ['unavailable source', 'missing source tools', 'denied tool']) {
+  for (const promptText of ['unavailable source', 'denied tool']) {
     f.write('prompt.md', promptText);
     const refused = run('linear', claudeHost, promptText + '.jsonl', connection);
     assert.equal(refused.status, 1, refused.stderr);
@@ -830,7 +850,7 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.G
   f.write('linear.json', { mcpServers: { linear: {}, other: {} } });
   const broad = run('linear', claudeHost, 'broad.jsonl', connection);
   assert.equal(broad.status, 1);
-  assert.match(broad.stderr, /scout .*только для linear/);
+  assert.match(broad.stderr, /scout .*одним подключением Linear/);
   assert.ok(!fs.existsSync(path.join(f.dir, 'broad.jsonl')));
   assert.equal(fs.readFileSync(observed, 'utf8'), beforeBroad);
 
@@ -841,7 +861,7 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.G
   assert.match(mismatch.stderr, /scout .*не подтвердила модель.*wrong-model/);
   const web = JSON.parse(fs.readFileSync(observed, 'utf8'));
   assert.equal(web.args[web.args.indexOf('--tools') + 1], 'WebSearch,WebFetch');
-  assert.equal(web.args[web.args.indexOf('--disallowedTools') + 1], 'Write, Edit, NotebookEdit, Bash');
+  assert.equal(web.args.includes('--disallowedTools'), false);
 
   for (const [kind, expected] of [
     ['model', /выбранная модель недоступна в Claude Code/],

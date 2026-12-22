@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { writeQaFixtureInputs } from './fixtures/qa-publication.mjs';
 import { qaDeliveryState } from './qa-gate.mjs';
-import { QA_LINEAR_TOOLS, confirmQaPublication } from './qa-publication.mjs';
+import { confirmQaPublication } from './qa-publication.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withTerminalRecipeMutex } from './qa-mutex.mjs';
 import { groupHasLiveMembers, signalProcessGroup } from './qa-gpt-launch.mjs';
@@ -501,12 +501,8 @@ test('MONO-585: terminal QA executes main recipe, opens a bounded Codex session 
   assert.equal(publishing.home, f.env.CODEX_HOME);
   assert.equal(path.dirname(publishing.cwd), f.dir);
   assert.equal(path.basename(publishing.cwd), 'publish-' + outcome.launch.id + '-1');
-  assert.deepEqual(publishing.args.filter(arg => arg.includes('.approval_mode=')),
-    QA_LINEAR_TOOLS.map(tool => 'mcp_servers.linear.tools.' + tool + '.approval_mode="approve"'));
-  assert.deepEqual(QA_LINEAR_TOOLS, [
-    'save_comment', 'list_comments', 'get_issue', 'prepare_attachment_upload', 'create_attachment_from_upload',
-    'PostComment', 'RetrieveEntities', 'PrepareFileUpload', 'CreateAttachmentFromUpload',
-  ]);
+  assert.ok(publishing.args.includes('mcp_servers.linear.default_tools_approval_mode="approve"'));
+  assert.equal(publishing.args.some(arg => arg.includes('mcp_servers.linear.enabled_tools')), false);
   for (const flag of ['features.apps=false', 'agents.enabled=false', 'features.multi_agent=false',
     'features.multi_agent_v2=false', 'web_search="disabled"', 'sandbox_workspace_write.network_access=true',
     'sandbox_workspace_write.exclude_slash_tmp=true', 'sandbox_workspace_write.exclude_tmpdir_env_var=true',

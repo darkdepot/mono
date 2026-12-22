@@ -22,6 +22,7 @@ import { agyTreeDigest } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { registeredCheckout, registrations, selectProduct } from './workbench-products.mjs';
 import { qaHistory, replay, timeline } from './workbench-log.mjs';
+import { ALL_LINEAR_TOOLS } from './linear-tools.mjs';
 import { linearScope } from './workbench-linear.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { customProfileName, NOT_INSTALLED } from './workbench-profiles.mjs';
@@ -69,6 +70,7 @@ const other = '00000000-0000-4000-b000-000000000003';
 const record = { id: 'P-Q-23', uuid: project, url: 'https://linear.app/test-space/project/demo', teams: [{ id: team }] };
 const task = { id: 'Q-1', uuid: issue, projectId: project, teamId: team, url: 'https://linear.app/test-space/issue/Q-1' };
 const linear = 'mcp__linear__';
+const allLinearMcp = ALL_LINEAR_TOOLS.map(name => linear + name);
 const session = '00000000-0000-4000-b000-000000000004';
 const write = (file, value) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -240,8 +242,8 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const order = { target, read: 'read' };
   const before = ['--session', session, '--target', JSON.stringify(target), '--read', order.read];
   const role = roles[id];
-  const tools = role => role.tools.filter(tool => tool.startsWith('mcp__'));
-  const parentTools = [...new Set([linear + 'get_project', ...tools(role)])];
+  const tools = () => allLinearMcp;
+  const parentTools = [...new Set([linear + 'get_project', ...tools()])];
   const read = create ? use('read', linear + 'get_team', { query: 'Q' }) : use('read', linear + 'get_project', { query: record.id });
   const response = create ? { key: 'Q', id: team } : record;
   const call = use('launch', 'Agent', { subagent_type: role.name, prompt: 'mono-workbench ' + JSON.stringify(order) });
@@ -1677,7 +1679,7 @@ test('MONO-901 AE6 custom profile outside ~/.claude* without Mono checkout passe
   f.action(use('check', linear + 'get_project', { query: record.id }), record);
   const scout = f.roles['handoff-linear-scout'];
   f.action(use('scout', 'Agent', { subagent_type: scout.name, prompt: 'Read P-Q-23' }), {});
-  const nested = [original('Read P-Q-23'), delta(scout.tools.filter(name => name.startsWith('mcp__'))),
+  const nested = [original('Read P-Q-23'), delta(allLinearMcp),
     ...loadLinear('get_project'), use('own', linear + 'get_project', { query: project })];
   const meta = { parentAgentId: f.agent, spawnDepth: 2, toolUseId: 'scout', agentType: scout.name };
   const log = f.base('b1') + '.jsonl';

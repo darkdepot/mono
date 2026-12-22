@@ -326,7 +326,7 @@ function classifyReplayError(msg) {
 // Helper: run full workbench-log replay(..., { complete: true }) with real built role, catalog, bundle.binding, and tool_use/tool_result events.
 function evalReplaySeq(replayFn, { role: roleId, target, events, bundle, gen }) {
   const roleObj = bundle.roles[roleId];
-  assert.ok(roleObj && Array.isArray(roleObj.tools), `missing built role ${roleId}`);
+  assert.ok(roleObj, `missing built role ${roleId}`);
   const catalog = gen === 'new' ? NEW_REPLAY_CATALOG : OLD_REPLAY_CATALOG;
   const firstLinear = events.find(ev => !ev.outside);
   const rows = [];
@@ -1209,17 +1209,7 @@ function buildWorkbenchMatrix() {
     oldEvents: [readOldTeam(oldTeam(), 'OTHER')],
     newEvents: [{ op: 'ListTeams', input: { query: 'OTHER' }, output: { teams: [newTeam()] } }],
   });
-  add('team.read.confirmed/idea-disallows-team-read', {
-    role: 'idea', target: TARGET_PROJ,
-    oldEvents: [readOldProj(), readOldTeam()],
-    newEvents: [readNewProj(), readNewTeam()],
-  });
-  add('team.read.confirmed/idea-disallows-list-teams', {
-    role: 'idea', target: TARGET_PROJ,
-    oldEvents: [readOldProj(), readOldTeam()],
-    newEvents: [readNewProj(), { op: 'ListTeams', input: { query: TEAM_KEY }, output: { teams: [newTeam()] } }],
-  });
-  // Scout/role replay rows (MONO-1082 removed blocking replay refusals).
+  // Positive scout/role replay rows (MONO-1080 removed per-role tool/entity allowlist bans; MONO-1082 removed blocking replay refusals).
   add('team.read.confirmed/handoff-scout-allows-foreign-issue-statuses', {
     role: 'handoff-linear-scout', target: TARGET_PROJ,
     oldEvents: [readOldProj(), { op: 'list_issue_statuses', input: { team: F }, output: [{ id: 's1', name: 'Todo' }] }],

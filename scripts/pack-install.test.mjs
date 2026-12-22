@@ -2165,7 +2165,7 @@ test('Workbench installs only the installer profile when the default is excluded
   const timestamp = new Date().toISOString();
   const events = [
     { type: 'agent_listing_delta', addedTypes: [role.name], removedTypes: [] },
-    { type: 'deferred_tools_delta', addedNames: role.tools.filter(name => name.startsWith('mcp__')), removedNames: [] },
+    { type: 'deferred_tools_delta', addedNames: ['mcp__linear__get_project', 'mcp__linear__RetrieveEntities'], removedNames: [] },
     { type: 'assistant', message: { model: 'parent', content: [{ type: 'tool_use', id: 'read',
       name: 'mcp__linear__get_project', input: { query: target.project } }] } },
     { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'read', content: JSON.stringify(project) }] } },

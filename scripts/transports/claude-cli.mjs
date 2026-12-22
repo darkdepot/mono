@@ -6,8 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import { resolvedLocation } from "../runtime.mjs";
 import { readJsonLines } from "./journal.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
-import { CONNECTOR_URL, USER_SERVER, allowedLinearTools, definitionDigest, deniedLinearTools, linearServer, resolveLinearPath, userServerConfig } from "./claude-linear.mjs";
-import { missingLinearTools } from "../linear-tools.mjs";
+import { CONNECTOR_URL, USER_SERVER, allowedLinearTools, definitionDigest, linearServer, resolveLinearPath, userServerConfig } from "./claude-linear.mjs";
 import { resolveClaudeLinear } from "./claude-mcp.mjs";
 
 const tools = Object.freeze(["Bash", "Read", "Edit", "Write", "NotebookEdit", "Glob", "Grep"]);
@@ -185,7 +184,7 @@ function settings(roots, protectedPaths, credentialPaths, { packRoot, skillsRoot
         ...readRoots.map(root => "Read(" + pattern(root) + ")"), ...allowedLinearTools(linearPath),
         ...(shared ? ["Bash", ...webTools, ...shared.expected.filter(item => item.name !== USER_SERVER)
           .map(item => item.prefix.slice(0, -2))] : [])],
-      deny: [...(shared ? [] : webTools), ...deniedLinearTools(linearPath), ...denied.map(root => "Edit(" + pattern(root) + ")"),
+      deny: [...(shared ? [] : webTools), ...denied.map(root => "Edit(" + pattern(root) + ")"),
         ...readDenied.flatMap(value => ["Read(" + absolute(value) + ")", "Read(" + pattern(value) + ")",
           "Edit(" + absolute(value) + ")"])],
     },
@@ -283,12 +282,8 @@ function startupEvent(event, entry, state) {
         if (!identity.mcp_servers.some(row => row?.name === serverName && row.status === "connected"))
           throw new Error(`Claude startup MCP server ${name} (${serverName}) is not connected`);
     }
-    // Every allowed Linear tool is present and every MCP tool belongs to that server. Another tool of the server (one
-    // Linear added after OTHER_LINEAR_TOOLS) may be listed: it is not allowed, so dontAsk refuses each call to it.
-    const allowed = allowedLinearTools(entry.linearPath), missing = missingLinearTools(allowed, mcp);
     const foreign = mcp.filter(tool => !expected.some(item => tool.startsWith(item.prefix)));
     if (foreign.length) throw new Error(`Claude startup has MCP tools outside the worker's ${entry.claudeSharedTools ? "allowed servers" : "Linear server"}: ${foreign.join(", ")}; inspect the managed allowedMcpServers`);
-    if (missing.length) throw new Error(`Claude startup Linear tools missing: ${missing.join(", ")}; the ${server.name} server must offer them`);
   }
   if (event?.type === "result" && event.is_error === true)
     throw new Error("Claude startup response failed; inspect retained logs and run claude auth login if login failed");

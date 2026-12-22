@@ -1,9 +1,6 @@
 // Replay one caller's calls in order. Only the assignment and the selected product
 // binding supply expected identities. Nothing from a transcript is persisted.
 import {
-  STAGE_UPDATE_ISSUE_ALLOWED_FIELDS,
-  allowedRetrieveTypesForRole,
-  allowedSearchTypesForRole,
   entityTypeOf,
   extractAttachmentsField,
   extractCommentsPayload,
@@ -18,7 +15,6 @@ import {
   normalizeProjectEntity,
   normalizeTeamEntity,
   readToolsForInitial,
-  roleAllowsLinearTool,
   selectionTruncatesComments,
   selectionTruncatesField,
   unwrapSingleEntity,
@@ -41,7 +37,6 @@ export function checkLinear({ teamId, teamKey, workspace, probe, targets } = {},
 }
 
 const need = (ok, reason = 'цель Linear не совпадает с поручением') => { if (!ok) throw new Error(reason); };
-const only = (args, keys) => need(Object.keys(args).every(key => keys.split(' ').includes(key)), 'неподтверждённый аргумент Linear');
 const isObj = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const has = (obj, key) => isObj(obj) && Object.hasOwn(obj, key);
 const nonempty = value => typeof value === 'string' && value.trim().length > 0;
@@ -207,26 +202,25 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     const rest = value.slice(('https://linear.app/' + workspace + '/issue/').length);
     return rest === expectedKey || rest.startsWith(expectedKey + '/');
   };
-  only(target, 'project projectId issue issueId create initiativeId');
+  need(Object.keys(target).every(key => ['project', 'projectId', 'issue', 'issueId', 'create', 'initiativeId'].includes(key)), 'неподтверждённый аргумент Linear');
   if (has(target, 'initiativeId')) need(uuid(target.initiativeId));
   const issueOnly = target.projectId === null;
   const qa = role === 'qa';
-  const isIssueRole = role === 'issue';
   const creating = target.create === true;
   const creatingIssue = creating && issueOnly;
   const creatingProject = creating && !issueOnly;
+  if (issueOnly) need(['orchestrator', 'qa', 'issue'].includes(role));
+  if (role === 'issue') need(issueOnly);
   if (creatingIssue) {
-    need(['issue', 'orchestrator'].includes(role) && Object.keys(target).every(k => ['create', 'projectId'].includes(k)));
+    need(['issue', 'orchestrator'].includes(role));
+    need(Object.keys(target).every(k => ['create', 'projectId'].includes(k)));
   } else if (creatingProject) {
-    need(['idea', 'idea-linear-scout', 'orchestrator'].includes(role) && Object.keys(target).every(k => ['create', 'initiativeId'].includes(k)));
+    need(Object.keys(target).every(k => ['create', 'initiativeId'].includes(k)));
   } else {
-    if (issueOnly) need(['orchestrator', 'qa', 'issue'].includes(role) && !has(target, 'project') && !has(target, 'initiativeId'));
-    else need(!isIssueRole);
+    if (issueOnly) need(!has(target, 'project') && !has(target, 'initiativeId'));
     need(!has(target, 'create') && (issueOnly || uuid(target.projectId)) && (!has(target, 'project') || projectKey(target.project)));
     if (issueOnly || qa || has(target, 'issue') || has(target, 'issueId')) need(issueKey(target.issue) && uuid(target.issueId));
   }
-  const allowedRetrieveTypes = allowedRetrieveTypesForRole(role, { issueOnly });
-  const allowedSearchTypes = allowedSearchTypesForRole(role, { issueOnly });
   // The same team can own several repositories. A valid Linear response
   // alone cannot assign an existing project or standalone issue to one.
   if (binding.targets) {
@@ -277,14 +271,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
   let pendingProject = false;
   const documentIds = new Map(), rejectedDocuments = new Set();
   const hasPending = () => pendingIssues.size > 0 || pendingDocuments.size > 0 || pendingProject;
-  const TEAM_STATUS_CATALOG_KEYS = new Set(['issueStates', 'key', 'name']);
-  const isTeamStatusCatalogRead = a => {
-    const sel = isObj(a?.selectByType) && isObj(a.selectByType.Team) ? a.selectByType.Team : null;
-    if (!sel) return false;
-    const keys = Object.keys(sel);
-    return keys.includes('issueStates') && keys.every(k => TEAM_STATUS_CATALOG_KEYS.has(k));
-  };
-  const roleCanReadStatusCatalog = role === 'orchestrator' || roleAllowsLinearTool(role, 'list_issue_statuses');
   if (target.issueId) {
     issueKeys.set(target.issueId, target.issue);
     issueIds.set(target.issue, target.issueId);
@@ -521,28 +507,17 @@ export function linearScope(binding, target, role, launch, publicationBody) {
   }
 
   function validateRetrieveEntitiesArgs(a) {
-    only(a, 'entities selectByType');
     need(Array.isArray(a.entities) && a.entities.length >= 1 && a.entities.length <= 10);
     for (const item of a.entities) {
-      need(isObj(item) && nonempty(item.type) && nonempty(item.id) &&
-        Object.keys(item).every(k => k === 'type' || k === 'id'));
+      need(isObj(item) && nonempty(item.type) && nonempty(item.id));
     }
     if (has(a, 'selectByType')) need(isObj(a.selectByType));
   }
 
   function checkRetrieveEntities(a) {
     validateRetrieveEntitiesArgs(a);
-    if (allowedRetrieveTypes !== null) {
-      for (const item of a.entities) {
-        need(allowedRetrieveTypes.has(item.type), 'тип сущности Linear не разрешён для этой роли');
-      }
-      if (has(a, 'selectByType')) {
-        need(Object.keys(a.selectByType).every(t => allowedRetrieveTypes.has(t)),
-          'тип сущности Linear не разрешён для этой роли');
-      }
-    }
     if (creating && !attempted && !confirmed) {
-      if (teamConfirmed && a.entities.every(item => item.type === 'Team') && isTeamStatusCatalogRead(a) && roleCanReadStatusCatalog) {
+      if (teamConfirmed && a.entities.every(item => item.type === 'Team')) {
         return;
       }
       need(a.entities.length === 1 && a.entities[0].type === 'Team');
@@ -556,8 +531,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       return;
     }
     if (qa || issueOnly) {
-      if (!qa && confirmed && a.entities.every(item => item.type === 'Team') &&
-          (role === 'orchestrator' || (isTeamStatusCatalogRead(a) && roleCanReadStatusCatalog))) {
+      if (!qa && confirmed && a.entities.every(item => item.type === 'Team')) {
         return;
       }
       need(a.entities.length === 1 && a.entities[0].type === 'Issue');
@@ -590,12 +564,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         need(item.id === project || (key && item.id === key) || (!uuid(item.id) && !projectKey(item.id) && local(item.id, 'project')));
       } else if (item.type === 'Issue' && boundIssueId) {
         need([boundIssueId, boundIssueKey].includes(item.id) || (Boolean(boundIssueKey) && localIssueUrlFor(item.id, boundIssueKey)));
-      } else if (item.type === 'Team') {
-        // Separate team read (get_team: orchestrator or creation-only) from issue-status catalog
-        // read (list_issue_statuses: any team when role has status-catalog rights).
-        if (role === 'orchestrator') continue;
-        if (isTeamStatusCatalogRead(a) && roleCanReadStatusCatalog) continue;
-        need(false, 'тип сущности Linear не разрешён для этой роли');
       }
     }
   }
@@ -606,7 +574,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       need(!pendingIssues.size, 'не подтверждена цель. Перечитайте созданную задачу');
       need(!pendingDocuments.size && !pendingProject, 'не подтверждена цель. Перечитайте изменённую запись');
     }
-    need(roleAllowsLinearTool(role, op, { creating }), 'операция Linear не разрешена');
     if (has(a, 'query')) need(nonempty(a.query), 'пустой query');
     if (op === 'get_team') {
       need(creating && !attempted && [teamKey, team].includes(a.query));
@@ -614,11 +581,10 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     }
     if (op === 'ListTeams') {
       if (creating && !attempted && !confirmed) {
-        only(a, 'query limit skip includeRetired owners select');
         need(has(a, 'query') && [teamKey, team].includes(a.query));
         return;
       }
-      need(role === 'orchestrator', 'операция Linear не разрешена');
+      return;
     }
     if (op === 'get_project') {
       need(!qa && !issueOnly && project && (a.query === project || (key && a.query === key && (!attempted || confirmed))));
@@ -638,14 +604,9 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     }
     if (op === 'SearchEntities') {
       need(confirmed, 'сначала подтвердите цель чтением Linear');
-      only(a, 'entityType queries includeArchived offset selectByType teamIds');
-      need(nonempty(a.entityType) && (allowedSearchTypes === null || allowedSearchTypes.has(a.entityType)), 'тип сущности Linear не разрешён для этой роли');
+      need(nonempty(a.entityType));
       need(Array.isArray(a.queries) && a.queries.length >= 1 && a.queries.length <= 5 && a.queries.every(nonempty), 'пустой query');
-      if (has(a, 'selectByType')) {
-        need(isObj(a.selectByType) && (allowedSearchTypes === null ||
-          Object.keys(a.selectByType).every(t => t === a.entityType && allowedSearchTypes.has(t))),
-          'тип сущности Linear не разрешён для этой роли');
-      }
+      if (has(a, 'selectByType')) need(isObj(a.selectByType));
       return;
     }
     if (op === 'DescribeEntityTypes') {
@@ -653,9 +614,8 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       return;
     }
     if (op === 'save_project') {
-      if (has(a, 'addInitiatives')) need(role === 'idea' && target.initiativeId &&
+      if (has(a, 'addInitiatives')) need(target.initiativeId &&
         Array.isArray(a.addInitiatives) && a.addInitiatives.length === 1 && a.addInitiatives[0] === target.initiativeId);
-      only(a, 'addInitiatives id name description patch color icon labels lead links priority startDate startDateResolution state summary targetDate targetDateResolution addTeams setTeams leadTeam');
       const lists = ['addTeams', 'setTeams'].filter(field => has(a, field));
       if (!has(a, 'id')) {
         need(creatingProject && teamConfirmed && !attempted && nonempty(a.name) && lists.length === 1,
@@ -667,8 +627,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       return;
     }
     if (op === 'CreateProject') {
-      only(a, 'initiative name description content icon labels lead links priority startDate targetDate status teams leadTeam');
-      if (has(a, 'initiative')) need(role === 'idea' && target.initiativeId && isObj(a.initiative) && a.initiative.id === target.initiativeId);
+      if (has(a, 'initiative')) need(target.initiativeId && isObj(a.initiative) && a.initiative.id === target.initiativeId);
       need(creatingProject && teamConfirmed && !attempted && nonempty(a.name) && Array.isArray(a.teams) && a.teams.length === 1,
         'создание не подтверждено или уже начато. Сверьте проект без повторного создания');
       need(a.teams[0]?.id === team && (!has(a, 'leadTeam') || a.leadTeam?.id === team));
@@ -676,18 +635,17 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       return;
     }
     if (op === 'UpdateProject') {
-      only(a, 'project initiative name description content icon labels lead links priority startDate targetDate status');
       if (has(a, 'initiative')) {
-        need(role === 'idea' && target.initiativeId && Array.isArray(a.initiative) && a.initiative.length === 1 &&
+        need(target.initiativeId && Array.isArray(a.initiative) && a.initiative.length === 1 &&
           a.initiative[0]?.type === 'add' && Array.isArray(a.initiative[0].ids) &&
           a.initiative[0].ids.length === 1 && a.initiative[0].ids[0] === target.initiativeId);
       }
+      if (has(a, 'teams')) need(Array.isArray(a.teams) && a.teams.length > 0 && a.teams.every(t => t?.id === team));
       if (has(a, 'content')) need(extractRichTextWrite(a.content).kind !== 'invalid', 'неподтверждённый аргумент Linear');
       need(confirmed && project && isObj(a.project) && a.project.id === project);
       return;
     }
     if (creatingIssue && op === 'save_issue' && !has(a, 'id')) {
-      only(a, 'id title description patch project team state assignee delegate priority labels addLabels removeLabels estimate dueDate links parentId blockedBy blocks relatedTo removeBlockedBy removeBlocks removeRelatedTo duplicateOf');
       need(teamConfirmed && !attempted && nonempty(a.title),
         'создание не подтверждено или уже начато. Сверьте задачу без повторного создания');
       need(a.team === team && (!has(a, 'project') || a.project === null));
@@ -699,7 +657,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       return;
     }
     if (creatingIssue && op === 'CreateIssue') {
-      only(a, 'title description project team state assignee delegate priority labels estimate dueDate links parent relationships');
       need(teamConfirmed && !attempted && nonempty(a.title),
         'создание не подтверждено или уже начато. Сверьте задачу без повторного создания');
       need(a.team?.id === team && (!has(a, 'project') || a.project === null));
@@ -713,14 +670,10 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       return;
     }
     if (qa && isWrite(op)) checkReport();
-    if (issueOnly) need(['list_comments', 'save_comment', 'save_issue', 'prepare_attachment_upload',
-      'create_attachment_from_upload', 'PostComment', 'EditComment', 'UpdateIssue',
-      'PrepareFileUpload', 'CreateAttachmentFromUpload'].includes(op));
     need(confirmed, 'сначала подтвердите цель чтением Linear');
     if (op === 'get_issue') {
       need(nonempty(a.id) && (!boundIssueId || [boundIssueId, boundIssueKey].includes(a.id)));
     } else if (op === 'save_issue') {
-      only(a, 'id title description patch project team state assignee delegate priority labels addLabels removeLabels estimate dueDate links parentId blockedBy blocks relatedTo removeBlockedBy removeBlocks removeRelatedTo duplicateOf');
       if (has(a, 'id')) need(issues.has(a.id));
       else need(!boundIssueId && a.project === project && a.team === team);
       if (has(a, 'team')) need(a.team === team);
@@ -730,7 +683,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         if (has(a, field)) need(Array.isArray(a[field]) && a[field].every(id => issues.has(id)));
       }
     } else if (op === 'CreateIssue') {
-      only(a, 'title description project team state assignee delegate priority labels estimate dueDate links parent relationships');
       need(!boundIssueId && a.project?.id === project && a.team?.id === team);
       if (has(a, 'parent')) need(issues.has(a.parent?.id));
       if (has(a, 'relationships')) {
@@ -739,7 +691,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
           issues.has(Object.values(rel)[0])));
       }
     } else if (op === 'UpdateIssue') {
-      only(a, STAGE_UPDATE_ISSUE_ALLOWED_FIELDS.join(' '));
       need(isObj(a.issue) && issues.has(a.issue.id));
       if (has(a, 'team')) need(a.team?.id === team);
       if (has(a, 'project')) need(project && a.project?.id === project);
@@ -751,19 +702,17 @@ export function linearScope(binding, target, role, launch, publicationBody) {
           issues.has(Object.values(rel)[0])));
       }
     } else if (op === 'save_document') {
-      only(a, 'id title content patch color icon project issue parentDocument');
       if (has(a, 'id')) need(documents.has(a.id));
       else need(has(a, 'project') !== has(a, 'issue'));
+      need(!has(a, 'initiative'));
       if (has(a, 'project')) need(a.project === project && !has(a, 'issue'));
       if (has(a, 'issue')) need(issues.has(a.issue));
       if (has(a, 'parentDocument')) need(documents.has(a.parentDocument));
     } else if (op === 'CreateDocument') {
-      only(a, 'title content icon parent parentDocument');
       need(has(a, 'parent') && isObj(a.parent) && ((a.parent.type === 'Project' && a.parent.id === project) ||
         (a.parent.type === 'Issue' && issues.has(a.parent.id))));
       if (has(a, 'parentDocument')) need(isObj(a.parentDocument) && documents.has(a.parentDocument.id));
     } else if (op === 'UpdateDocument') {
-      only(a, 'document title content icon parent parentDocument');
       need(isObj(a.document) && documents.has(a.document.id));
       if (has(a, 'parent')) {
         need(isObj(a.parent) && ((a.parent.type === 'Project' && a.parent.id === project) ||
@@ -772,13 +721,10 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       if (has(a, 'parentDocument')) need(isObj(a.parentDocument) && documents.has(a.parentDocument.id));
       if (has(a, 'content')) need(extractRichTextWrite(a.content).kind !== 'invalid', 'неподтверждённый аргумент Linear');
     } else if (op === 'create_issue_label') {
-      only(a, 'teamId name description color isGroup parent');
       need(a.teamId === team && (!has(a, 'parent') || labels.has(a.parent)));
     } else if (op === 'CreateIssueLabel') {
-      only(a, 'team name description color isGroup groupType parent');
       need(a.team?.id === team && (!has(a, 'parent') || labels.has(a.parent?.id)));
     } else if (op === 'list_comments') {
-      only(a, 'projectId issueId documentId orderBy cursor limit');
       parent(a);
       if (qa && has(a, 'cursor')) {
         need(pages.canContinue(a), persistedComments
@@ -786,7 +732,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
           : 'нарушен порядок страниц комментариев: начните list_comments с первой страницы без cursor');
       }
     } else if (op === 'save_comment') {
-      only(a, 'id body projectId documentId issueId parentId');
       if (qa) need(!seenBodies.has(a.body) && ![...seenBodies].some(body => launch && body.includes(launch.id)), 'отчёт уже опубликован');
       const ref = parent(a, !has(a, 'id'));
       if (qa) {
@@ -798,8 +743,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       }
       if (has(a, 'id') && has(a, 'parentId')) need(threads.get(a.id) === a.parentId);
     } else if (op === 'PostComment') {
-      only(a, 'body target');
-      need(typeof a.body === 'string' && isObj(a.target) && Object.keys(a.target).every(k => ['type', 'id', 'anchor'].includes(k)));
+      need(typeof a.body === 'string' && isObj(a.target));
       if (qa) {
         need(!seenBodies.has(a.body) && ![...seenBodies].some(body => launch && body.includes(launch.id)), 'отчёт уже опубликован');
         need(a.target.type === 'Issue' && a.target.id === target.issueId && issues.has(target.issueId) && !has(a.target, 'anchor'));
@@ -818,16 +762,13 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       }
     } else if (op === 'EditComment') {
       need(!qa);
-      only(a, 'comment body');
       need(typeof a.body === 'string' && isObj(a.comment) && comments.has(a.comment.id));
     } else if (op === 'prepare_attachment_upload' || op === 'create_attachment_from_upload') {
       need(target.issueId && a.issue === target.issueId && issues.has(a.issue));
       if (qa) checkResource(a.title ?? a.filename);
       if (op === 'prepare_attachment_upload') {
-        only(a, 'issue filename contentType size title subtitle');
         asset = undefined;
       } else {
-        only(a, 'issue assetUrl title subtitle');
         need(nonempty(asset) && a.assetUrl === asset, 'нет подтверждённой загрузки для этой задачи');
         asset = undefined;
       }
@@ -835,23 +776,18 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       need(target.issueId && isObj(a.issue) && a.issue.id === target.issueId && issues.has(a.issue.id));
       if (qa) checkResource(a.title ?? a.filename);
       if (op === 'PrepareFileUpload') {
-        only(a, 'issue filename contentType size');
         asset = undefined;
       } else {
-        only(a, 'issue assetUrl title subtitle');
         need(nonempty(asset) && a.assetUrl === asset, 'нет подтверждённой загрузки для этой задачи');
         asset = undefined;
       }
     } else if (op === 'save_status_update') {
-      only(a, 'type project body health isDiffHidden');
       need(a.type === 'project' && a.project === project);
     } else if (op === 'CreateProjectUpdate') {
-      only(a, 'projectId body health isDiffHidden');
       need(a.projectId === project);
     } else if (op === 'UpdateProjectUpdate') {
-      only(a, 'id body health isDiffHidden');
       need(projectUpdates.has(a.id));
-    } else need(isLinearReadTool(op), 'операция Linear не разрешена');
+    }
   }
 
   function destination(op, a, data) {
@@ -1248,7 +1184,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     } else if (qa && (op === 'create_attachment_from_upload' || op === 'CreateAttachmentFromUpload')) {
       seenAssets.add(a.title);
     } else if (op === 'list_issue_labels' && a.team === team) {
-      for (const item of data.labels) if (uuid(item.id)) labels.add(item.id);
+      if (Array.isArray(data?.labels)) for (const item of data.labels) if (uuid(item?.id)) labels.add(item.id);
     } else if (op === 'ListIssueLabels' && a.view?.type === 'Team' && (a.view.team?.id === team || a.view.team?.key === teamKey)) {
       const list = Array.isArray(data) ? data : (data.labels ?? data.entities ?? data.items ?? []);
       if (Array.isArray(list)) for (const item of list) if (uuid(item?.id)) labels.add(item.id);
@@ -1281,19 +1217,8 @@ export function linearScope(binding, target, role, launch, publicationBody) {
   // to belong to the assignment. Ignore unrelated parallel parent reads.
   function reference(op, a) {
     if (qa || isWrite(op)) return false;
-    // Non-orchestrator roles (stages, scouts) must not bypass per-role tool or
-    // entity-type checks via reference -> outside (e.g. Notification or non-catalog Team).
-    if (role !== 'orchestrator') {
-      if (!roleAllowsLinearTool(role, op, { creating })) return false;
-      if (op === 'get_team' || op === 'ListTeams') return false;
-    }
     if (op === 'RetrieveEntities') {
       const ents = Array.isArray(a?.entities) ? a.entities : [];
-      if (allowedRetrieveTypes !== null) {
-        if (!ents.length || ents.some(e => !isObj(e) || !allowedRetrieveTypes.has(e.type))) return false;
-        if (has(a, 'selectByType') && (!isObj(a.selectByType) || !Object.keys(a.selectByType).every(t => allowedRetrieveTypes.has(t)))) return false;
-        if (ents.some(e => e.type === 'Team')) return false;
-      }
       if (role === 'orchestrator' && !creating && !issueOnly && ents.length === 1 && ents[0]?.type === 'Project') {
         const reqId = ents[0].id;
         need(nonempty(reqId), 'пустой query');
@@ -1323,11 +1248,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       }
       if (ents.length === 1 && ents[0]?.type === 'Document' && !uuid(ents[0].id)) return true;
       return !confirmed;
-    }
-    if (op === 'SearchEntities' && allowedSearchTypes !== null) {
-      if (!nonempty(a?.entityType) || !allowedSearchTypes.has(a.entityType)) return false;
-      if (has(a, 'selectByType') && (!isObj(a.selectByType) ||
-          !Object.keys(a.selectByType).every(t => t === a.entityType && allowedSearchTypes.has(t)))) return false;
     }
     if (role === 'orchestrator' && op === 'get_project' && !creating) {
       need(nonempty(a.query), 'пустой query');
@@ -1594,13 +1514,12 @@ export function linearScope(binding, target, role, launch, publicationBody) {
   }
   function canExcuseBlockedCursor(op, a) {
     if (!qa || !confirmed || pendingIssues.size || !isObj(a)) return false;
-    if (op === 'list_comments') {
-      try {
-        only(a, 'projectId issueId documentId orderBy cursor limit');
-        parent(a);
-        return has(a, 'cursor') && !pages.canContinue(a);
-      } catch { return false; }
-    }
+      if (op === 'list_comments') {
+        try {
+          parent(a);
+          return has(a, 'cursor') && !pages.canContinue(a);
+        } catch { return false; }
+      }
     if (op === 'RetrieveEntities') {
       try {
         validateRetrieveEntitiesArgs(a);
@@ -1619,7 +1538,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     try {
       checkReport();
       if (op === 'save_comment') {
-        only(a, 'id body projectId documentId issueId parentId');
         need(!has(a, 'id') && !has(a, 'parentId') && publicationBody && a.body === publicationBody());
         need(!seenBodies.has(a.body) && ![...seenBodies].some(body => launch && body.includes(launch.id)));
         parent(a, true);
@@ -1627,7 +1545,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         return true;
       }
       if (op === 'PostComment') {
-        only(a, 'body target');
         need(publicationBody && a.body === publicationBody() && isObj(a.target) &&
           a.target.type === 'Issue' && a.target.id === target.issueId && issues.has(target.issueId) && !has(a.target, 'anchor'));
         need(!seenBodies.has(a.body) && ![...seenBodies].some(body => launch && body.includes(launch.id)));
@@ -1639,10 +1556,8 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         checkResource(a.title ?? a.filename);
         const expected = launch?.mainVideo?.split('/').at(-1);
         if (op === 'prepare_attachment_upload') {
-          only(a, 'issue filename contentType size title subtitle');
           need(expected && a.filename === expected && (!has(a, 'title') || a.title === a.filename));
         } else {
-          only(a, 'issue assetUrl title subtitle');
           need(expected && a.title === expected && nonempty(asset) && a.assetUrl === asset);
         }
         return true;
@@ -1652,10 +1567,8 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         checkResource(a.title ?? a.filename);
         const expected = launch?.mainVideo?.split('/').at(-1);
         if (op === 'PrepareFileUpload') {
-          only(a, 'issue filename contentType size');
           need(expected && a.filename === expected);
         } else {
-          only(a, 'issue assetUrl title subtitle');
           need(expected && a.title === expected && nonempty(asset) && a.assetUrl === asset);
         }
         return true;

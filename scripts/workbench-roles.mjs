@@ -3,19 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import {
-  WORKBENCH_ISSUE_OPS,
   WORKBENCH_LINEAR_WRITE_TOOLS,
-  WORKBENCH_PROBE_OPS,
-  WORKBENCH_PROJECT_READ_OPS,
-  WORKBENCH_RECORD_OPS,
-  WORKBENCH_STAGE_EXTRA_OPS,
-  equivalentLinearTools,
-  toolsForOps,
 } from './linear-tools.mjs';
-import { agentRoute, definitionParts, exaReads, linearReads, renderAgentDefinition } from './agent-launch.mjs';
+import { agentRoute, definitionParts, exaReads, renderAgentDefinition } from './agent-launch.mjs';
 import { isNativeRoute } from './login-preflight.mjs';
 import { section } from './orchestrator/snapshot.mjs';
-import { QA_LINEAR_TOOLS } from './qa-publication.mjs';
 import { digest, isMain } from './runtime.mjs';
 import { DEFAULT_CONNECTORS, validProfile, NOT_INSTALLED } from './workbench-profiles.mjs';
 import { checkSettings } from './workbench-products.mjs';
@@ -25,26 +17,8 @@ const pack = path.resolve(import.meta.dirname, '..');
 const read = file => fs.readFileSync(path.join(pack, file), 'utf8');
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const mcp = (server, operations) => operations.map(operation => `mcp__${server}__${operation}`);
-const files = ['Read', 'Glob', 'Grep'];
-const work = ['Write', 'Edit', 'Bash'];
-// Idea and Research must be able to check the sources of a missing scout
-// themselves. Discovery can close the project (discovery/references/exits.md).
-const probeLinear = toolsForOps(WORKBENCH_PROBE_OPS);
-const stageOperations = WORKBENCH_STAGE_EXTRA_OPS;
-
-// Exact connector names from references/orchestration-stages.md. Keep the
-// optional connector skill distinct from Figma's required operations.
-const designOperations = {
-  paper: ['get_guide', 'create_file', 'open_file', 'create_page', 'get_basic_info', 'update_pages',
-    'arrange_pages', 'get_tokens', 'create_tokens', 'set_tokens', 'create_artboard', 'write_html',
-    'duplicate_nodes', 'get_jsx', 'export', 'list_comment_threads', 'get_comment_thread', 'set_comment_thread_status'],
-  wonder: ['get_skills', 'get_design_context', 'create_file', 'open_file', 'create_page', 'get_components',
-    'create_components', 'update_components', 'get_design_tokens', 'create_design_tokens', 'update_design_tokens',
-    'get_artboards', 'create_artboard', 'update_elements', 'duplicate_elements', 'rename_elements',
-    'find_elements', 'get_element_tree', 'get_element_code', 'take_screenshot', 'finish_artboard'],
-  figma: ['whoami', 'create_new_file', 'create_session', 'get_libraries', 'search_design_system', 'use_figma',
-    'get_metadata', 'get_design_context', 'get_screenshot', 'get_figma_skill'],
-};
+const stageIds = ['idea', 'research', 'discovery', 'design-paper', 'design-wonder', 'design-figma', 'tech-evaluation', 'handoff'];
+const routeRoles = ['stage-idea', 'stage-research', 'stage-discovery', 'stage-design', 'stage-tech-evaluation', 'stage-handoff', 'scout', 'qa'];
 
 const projectGuide = project => `В Workbench используй только встроенное подключение mcp__linear__.
 Для существующего проекта сначала вызови ToolSearch({"query":"select:mcp__linear__get_project"}) (или select:mcp__linear__RetrieveEntities в новом наборе Linear).
@@ -108,38 +82,6 @@ export function normalizeRevokedRights(revokedRights = []) {
 
 export const rolePrefix = (product, fingerprint) => 'mono-' + product + '-wb-' + fingerprint.slice(0, 20) + '-';
 
-function rules(connectors, mode) {
-  // Workbench catalog names are case-sensitive. Do not merge duplicate servers.
-  // The installer reads the connector names from the profile's own settings.
-  const webReads = ['WebSearch', 'WebFetch', ...mcp(connectors.exa, exaReads)];
-  const optional = new Set([...webReads, ...mcp(connectors.figma, ['get_figma_skill'])]);
-  const probe = mode === 'probe';
-  const local = probe ? files : [...files, ...work];
-  const stageTools = ['Agent', 'Task', 'ToolSearch'];
-  const stages = {};
-  for (const [stage, operations] of Object.entries(stageOperations)) {
-    const rights = probe ? probeLinear : toolsForOps([...WORKBENCH_PROJECT_READ_OPS, ...WORKBENCH_RECORD_OPS, ...operations]);
-    const base = [...local, ...stageTools, ...mcp('linear', rights)];
-    // Idea can search directly. Research must reopen sources itself.
-    if (!probe && ['idea', 'research'].includes(stage)) base.push(...webReads);
-    if (stage !== 'design') stages[stage] = base;
-    else for (const [tool, allowed] of Object.entries(designOperations)) {
-      stages['design-' + tool] = probe ? base : [...base, ...mcp(connectors[tool], allowed)];
-    }
-  }
-  return {
-    stage: stages, optional: [...optional],
-    scout: {
-      linear: ['ToolSearch', ...mcp('linear', probe ? probeLinear : linearReads)],
-      code: files,
-      web: probe ? ['ToolSearch'] : ['ToolSearch', ...webReads],
-    },
-    builder: ['Read'],
-    qa: probe ? ['Read'] : [...local, 'ToolSearch', ...mcp('linear', QA_LINEAR_TOOLS)],
-    issue: probe ? ['Read'] : [...local, 'ToolSearch', ...mcp('linear', toolsForOps(WORKBENCH_ISSUE_OPS))],
-  };
-}
-
 // productRoot is the caller's trusted checkout. Never take paths or permissions
 // from a previous definition. Only the caller can persist the returned UTF-8.
 export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, mode = 'work', connectors = DEFAULT_CONNECTORS, revokedRights = [] }) {
@@ -170,23 +112,13 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   };
   const guard = read('scripts/workbench-hook.mjs') +
     read('templates/stage-helper-hook.mjs').replace(/^#!.*\n/u, '');
-  const policy = rules(connectors, mode);
-  const workPolicy = rules(connectors, 'work');
-  const revokedHandoffOps = new Set(
-    revoked.filter(item => item.startsWith('handoff:'))
-      .flatMap(item => equivalentLinearTools(item.slice('handoff:'.length)))
-      .map(name => 'mcp__linear__' + name)
-  );
-  const workHandoffTools = workPolicy.stage.handoff.filter(tool => !revokedHandoffOps.has(tool));
   const workRights = {
     handoff: {
-      tools: workHandoffTools,
-      optionalTools: workHandoffTools.filter(tool => workPolicy.optional.includes(tool)),
       revokedRights: [...revoked],
     },
   };
   const routes = {};
-  for (const role of [...Object.keys(stageOperations).map(stage => 'stage-' + stage), 'scout', 'qa']) {
+  for (const role of routeRoles) {
     const route = agentRoute({ role, host: 'claude-code' }, merged);
     if (route.engine !== 'claude' || !isNativeRoute(route)) {
       throw new Error(`${role}: Workbench requires a native Claude route. Select a subscription without a custom endpoint or key.`);
@@ -196,29 +128,30 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   const identity = {
     product, productRoot, binding, profile, connectors: { ...connectors }, mode,
     ...(revoked.length ? { revokedRights: revoked } : {}),
-    version: read('VERSION').trim(), rulesVersion: 4,
+    version: read('VERSION').trim(), rulesVersion: 5,
   };
   const checks = ['linear-tools', 'workbench-products', 'workbench-profiles', 'workbench-publication', 'workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch', 'qa-publication', 'qa-claude-verification']
     .map(name => sha256(read('scripts/' + name + '.mjs')));
-  const fingerprint = digest({ ...identity, hookRoot, guard, checks, templates, policy, workRights, routes,
+  const fingerprint = digest({ ...identity, hookRoot, guard, checks, templates, workRights, routes,
     settings: { raw, choices }, renderer: sha256(fs.readFileSync(import.meta.filename)) });
   const prefix = rolePrefix(product, fingerprint);
   const hook = { path: path.join(hookRoot, fingerprint, 'stage-helper-hook.mjs'), bytes: guard, sha256: sha256(guard) };
   const roles = {};
 
-  function add(id, role, template, tools, guide, helpers = [], extraDisallowed = []) {
+  function add(id, role, template, guide, helpers = []) {
     const name = prefix + id;
     const { fields, body } = definitionParts(template);
     let description = fields.get('description');
     let instructions = body.trim();
+    const isProjectReader = stageIds.includes(id) || id === 'handoff-check' || id.endsWith('-linear-scout');
     if (id === 'handoff-check') {
-      description = 'Локальная проверочная роль Handoff (U12) без инструментов записи Linear';
+      description = 'Локальная проверочная роль Handoff (U12) без записи в Linear';
       instructions = handoffCheckGuide + (helpers.length ? '\nДоступный разведчик: ' + helpers.join(', ') : '') +
         '\nРазрешено читать только назначенный проект.';
     } else if (mode === 'probe') {
       description = 'Приватная проверка Workbench только на чтение — ' + id;
       instructions = probeGuide + (helpers.length ? '\nДоступные помощники: ' + helpers.join(', ') : '');
-      if (tools.includes('mcp__linear__get_project')) instructions += '\nРазрешено читать только ' + project + '. При другой цели остановись.';
+      if (isProjectReader) instructions += '\nРазрешено читать только ' + project + '. При другой цели остановись.';
     } else if (id.endsWith('-web-scout')) {
       const search = section(instructions, 'Как искать', true);
       const query = 'select:' + mcp(connectors.exa, exaReads).join(',');
@@ -229,34 +162,23 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
       description = 'Ищет в коде и возвращает этапу факты и пути для проверки истории.';
       instructions = instructions.replace(section(instructions, 'Как искать в коде', true), codeSearch);
     }
-    const header = ['---', 'name: ' + name, 'description: ' + description, 'tools: ' + tools.join(', ')];
-    const disallowed = [
-      ...((role === 'scout' || id === 'discovery-builder') ? ['Write', 'Edit', 'NotebookEdit', 'Bash'] : []),
-      ...extraDisallowed,
-    ];
-    if (disallowed.length) {
-      header.push('disallowedTools: ' + [...new Set(disallowed)].join(', '));
-    }
+    const header = ['---', 'name: ' + name, 'description: ' + description];
     const bytes = renderAgentDefinition([...header, '---', '', guide, instructions, ''].join('\n'), routes[role]);
     const { model, effort } = routes[role];
-    const optionalTools = tools.filter(tool => policy.optional.includes(tool));
     roles[id] = {
-      name, role, model, effort, tools: [...tools], optionalTools, helpers,
-      ...(disallowed.length ? { disallowedTools: [...new Set(disallowed)] } : {}),
+      name, role, model, effort, helpers,
       ...(id === 'handoff-check' ? { checkRole: true } : {}),
       bytes, sha256: sha256(bytes),
     };
     return name;
   }
 
-  for (const [stage, tools] of Object.entries(policy.stage)) {
+  for (const stage of stageIds) {
     const create = stage === 'idea' && mode === 'work';
-    const scouts = policy.scout;
     const linear = add(stage + '-linear-scout', 'scout', templates.linear,
-      create ? [...new Set([...scouts.linear, ...mcp('linear', toolsForOps(['read_team']))])] : scouts.linear,
       create ? linearGuide + '\n' + beforeCreation : linearGuide);
-    const code = add(stage + '-code-scout', 'scout', templates.code, scouts.code, '');
-    const web = add(stage + '-web-scout', 'scout', templates.web, scouts.web, '');
+    const code = add(stage + '-code-scout', 'scout', templates.code, '');
+    const web = add(stage + '-web-scout', 'scout', templates.web, '');
     const helpers = [linear, code, web];
     const role = stage.startsWith('design-') ? 'stage-design' : 'stage-' + stage;
     let guide = linearGuide;
@@ -272,28 +194,26 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
         ' После создания перечитай проект по возвращённому UUID и сверь пространство и команду.';
     }
     if (stage === 'discovery') {
-      const builder = add('discovery-builder', role, builderTemplate, policy.builder, '');
+      const builder = add('discovery-builder', role, builderTemplate, '');
       helpers.push(builder);
       guide += '\nСтроитель Discovery для чтения переданного текста — ' + builder + '.';
     }
     const source = templates.stage.replaceAll('{{linear_scout}}', linear).replaceAll('{{code_scout}}', code)
-      .replaceAll('{{web_scout}}', web).replaceAll('{{tools}}', tools.join(', ')).replaceAll('{{hook_path}}', () => hook.path);
-    add(stage, role, source, tools, guide, helpers);
+      .replaceAll('{{web_scout}}', web).replaceAll('{{hook_path}}', () => hook.path);
+    add(stage, role, source, guide, helpers);
   }
-  add('qa', 'qa', templates.qa, policy.qa, mode === 'probe' ? 'Прочитай только своё определение.' : qaGuide);
-  add('issue', 'stage-handoff', issueTemplate, policy.issue, mode === 'probe' ? 'Прочитай только своё определение.' : issueGuide(binding));
-  // U12 local verification Handoff role: zero Linear write tools, explicit disallowedTools,
-  // same model/effort as stage-handoff, available on BOTH probe and work publications for all U27 test IDs.
+  add('qa', 'qa', templates.qa, mode === 'probe' ? 'Прочитай только своё определение.' : qaGuide);
+  add('issue', 'stage-handoff', issueTemplate, mode === 'probe' ? 'Прочитай только своё определение.' : issueGuide(binding));
+  // U12 local verification Handoff role: same model/effort as stage-handoff, available on
+  // BOTH probe and work publications for all U27 test IDs; inherits host tools without Mono lists.
   add(
     'handoff-check',
     'stage-handoff',
     templates.stage,
-    ['Read', 'Write', 'Agent', 'Task', 'ToolSearch', ...mcp('linear', probeLinear)],
     linearGuide,
     [roles['handoff-linear-scout'].name],
-    [...LINEAR_WRITE_TOOLS, 'Edit', 'NotebookEdit', 'Bash'],
   );
-  const summary = { stages: Object.keys(policy.stage), roleCount: Object.keys(roles).length, linear: 'mcp__linear__' };
+  const summary = { stages: [...stageIds], roleCount: Object.keys(roles).length, linear: 'mcp__linear__' };
   return { ...identity, fingerprint, summary, workRights, hook, roles };
 }
 
