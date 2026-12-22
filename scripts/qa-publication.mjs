@@ -548,7 +548,8 @@ export function confirmQaPublication(input, budget) {
         const expected = readOptional(paths.expected);
         need(expected?.kind === 'no-behavior', 'omitting video requires no-behavior expectations');
         const shipCertificate = shipReport ? readOptional(shipReport)?.certificate : expected.shipCertificate;
-        const certificate = validateQaCertificate(report, { ...expected, issue, head, scope, shipCertificate });
+        const certificate = validateQaCertificate(report, { ...expected, issue, head, scope, shipCertificate },
+          { earlyShip: shipCertificate == null });
         need(certificate.kind === 'no-behavior', 'omitting video requires a valid no-behavior certificate');
       } else {
         need(text(attachmentId), 'main video attachment is missing from Linear read-back');

@@ -78,6 +78,8 @@ export function deployReply(file, cwd, name, a) {
     if(journal) { fs.mkdirSync(path.dirname(journal.file),{recursive:true}); fs.writeFileSync(journal.file,JSON.stringify(journal.value)); }
    }
    if(endpoint?.endsWith('/commits/main')) return send({sha:s.main});
+   const commitMatch=/\/commits\/([a-f0-9]{40})$/.exec(endpoint??'');
+   if(commitMatch){const sha=commitMatch[1],tree=s.commitTrees?.[sha];return send({sha,...(tree?{commit:{tree:{sha:tree}}}:{})});}
    if(endpoint?.includes('/commits/v')) return send({sha:s.tags?.[endpoint.split('/').at(-1)]||s.branches?.[endpoint.split('/').at(-1)]||'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'});
    if(endpoint?.includes('/git/ref/tags/')) { const v=s.tags?.[endpoint.split('/').at(-1)]; if(!v) return fail('HTTP 404: Not Found'); return send({ref:'refs/tags/'+endpoint.split('/').at(-1),object:typeof v==='string'?{type:'commit',sha:v}:{type:'tag',sha:v.tag}}); }
    if(endpoint?.includes('/git/tags/')) return send({object:{type:'commit',sha:s.tagObjects[endpoint.split('/').at(-1)]}});

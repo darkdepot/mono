@@ -8,7 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { qaDeliveryState, testerMode, TESTER_DEFAULT_FILE, qaRecipeDigest } from './qa-gate.mjs';
-import { qaRecipeSource, validateQaConfig, qaBeforeMerge } from './qa-recipe.mjs';
+import { qaRecipeSource, validateQaConfig, qaBeforeMerge, qaEarlyStart } from './qa-recipe.mjs';
 import { setupStatus, writeRecipe, recordFailure, recordTesterDefault, greenAttempts, SETUP_LOG } from './qa-setup.mjs';
 import { readGateConfig, readSettings, CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { TESTER_DEFAULT_MARKER } from './pack-install.mjs';
@@ -46,6 +46,9 @@ test('the pack default turns the tester on; a product without a recipe merges wi
   assert.equal(packDefaults().qa.beforeMerge, true);
   const f = product(t, oldShape());
   assert.equal(qaBeforeMerge({}), true);
+  assert.equal(qaEarlyStart({}), true);
+  assert.equal(qaEarlyStart({ qa: { earlyStart: false } }), false);
+  assert.equal(qaEarlyStart({ qa: { earlyStart: true } }), true);
   assert.deepEqual(gate(f), { state: 'not-connected', reason: 'тестировщик ещё не настроен', setup: 'recipe' });
   assert.equal(readSettings({ file: f.main }).effective.qa.beforeMerge, true);
   const status = setupStatus(f);
