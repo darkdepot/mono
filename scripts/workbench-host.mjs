@@ -115,17 +115,36 @@ function findSessionInDir(configDir, cwd) {
   return matches[0].sessionId;
 }
 
-function isWorkbenchWorkspace(cwd) {
-  if (inside(workerDir, cwd)) return true;
+function readReadyFiles() {
+  const list = [];
   for (const dir of [root, probeRoot]) {
     const file = path.join(dir, 'workbench/ready.json');
     try {
       const stat = fs.lstatSync(file, { throwIfNoEntry: false });
       if (!stat?.isFile()) continue;
-      if (registeredCheckout(JSON.parse(fs.readFileSync(file, 'utf8')), cwd)) return true;
+      list.push(JSON.parse(fs.readFileSync(file, 'utf8')));
     } catch { /* unreadable ready.json does not claim the workspace */ }
   }
-  return false;
+  return list;
+}
+
+function isWorkbenchWorkspace(cwd, readyList = readReadyFiles()) {
+  if (inside(workerDir, cwd)) return true;
+  return readyList.some(ready => {
+    try { return Boolean(registeredCheckout(ready, cwd)); }
+    catch { return false; }
+  });
+}
+
+function isPreparedProfileDir(configDir, readyList = readReadyFiles()) {
+  if (!configDir) return false;
+  const resolved = canonicalCwd(configDir);
+  return readyList.some(ready => {
+    const dirs = ready?.profileDirs && typeof ready.profileDirs === 'object' ? Object.values(ready.profileDirs) : [];
+    if (dirs.some(dir => typeof dir === 'string' && canonicalCwd(dir) === resolved)) return true;
+    const keys = ready?.packRoots && typeof ready.packRoots === 'object' ? Object.keys(ready.packRoots) : [];
+    return keys.some(key => key !== 'antigravity' && canonicalCwd(path.join(home, '.' + key)) === resolved);
+  });
 }
 
 function detectWorkbenchClient(cwd) {
@@ -168,7 +187,8 @@ export function hostKind(_role, budget = processBudget()) {
   const explicit = process.env.MONO_HOST;
   if (explicit && ['workbench', 'desktop', 'cli', 'legacy'].includes(explicit)) return explicit;
   const cwd = fs.realpathSync('.');
-  const workspace = isWorkbenchWorkspace(cwd);
+  const readyList = readReadyFiles();
+  const workspace = isWorkbenchWorkspace(cwd, readyList);
   const hasSessionEnv = Boolean(
     process.env.MONO_WORKBENCH_CLIENT ||
     process.env.CLAUDE_SESSION_ID ||
@@ -178,7 +198,9 @@ export function hostKind(_role, budget = processBudget()) {
   if (hasSessionEnv && workspace) return 'workbench';
   if (process.env.CLAUDE_DESKTOP || process.env.ELECTRON_RUN_AS_NODE) return 'desktop';
   if (process.env.TERM_PROGRAM || process.env.TMUX || process.env.SSH_TTY) return 'cli';
-  if (findSessionInDir(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), cwd)) {
+  const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
+  if (findSessionInDir(configDir, cwd)) return 'workbench';
+  if (workspace && process.env.CLAUDE_CONFIG_DIR && isPreparedProfileDir(process.env.CLAUDE_CONFIG_DIR, readyList)) {
     return 'workbench';
   }
   return 'legacy';
