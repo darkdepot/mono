@@ -534,8 +534,20 @@ export function pluginCopies(claudeDirs, codexPlaces, env) {
 }
 // A fresh session is a model call; 0.75.0 ran it under a 360 s limit, keep that margin.
 const FRESH_TIMEOUT = 360_000;
+function hasActiveSideBySidePointer(home) {
+  try {
+    const ptr = path.join(resolvedLocation(path.resolve(home ?? os.homedir())), '.mono-agent-workflow/releases/current.json');
+    return Boolean(fs.lstatSync(ptr, { throwIfNoEntry: false })?.isFile());
+  } catch { return false; }
+}
+export function shouldSkipFreshCalls(options = {}) {
+  if (options.skipFresh === true) return true;
+  if (options.skipFresh === false) return false;
+  return Boolean(options.sideBySide === true || hasActiveSideBySidePointer(options.home));
+}
 // desired: the release this place must hold now (the previous one during rollback).
-function fresh(place, verified, env, cwd, home, desired) {
+function fresh(place, verified, env, cwd, home, desired, { skipFresh = false } = {}) {
+  if (skipFresh) return;
   if (place.kind === 'claude') {
     // The standard profile keeps its login only when Claude finds ~/.claude by default.
     const claudeEnv = { ...env, CLAUDE_CONFIG_DIR: place.place };
@@ -2352,33 +2364,36 @@ async function installMultiPlace(input, overrides = {}) {
             }
           }
         }
-        const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fresh-'));
-        try {
-          for (const place of result.places) {
-            if (place.verified) {
-              // T5 «Сроки»: each fresh-session verification step gets its own 120 s deadline (never inherits pause's 5 s).
-              setOpStepDeadline('fresh:' + place.place, 120);
-              if (typeof options.onBeforeFresh === 'function') {
-                options.onBeforeFresh({ place, activeOp });
+        const skipFresh = shouldSkipFreshCalls(options);
+        if (!skipFresh) {
+          const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fresh-'));
+          try {
+            for (const place of result.places) {
+              if (place.verified) {
+                // T5 «Сроки»: each fresh-session verification step gets its own 120 s deadline (never inherits pause's 5 s).
+                setOpStepDeadline('fresh:' + place.place, 120);
+                if (typeof options.onBeforeFresh === 'function') {
+                  options.onBeforeFresh({ place, activeOp });
+                }
+                fresh(place, place, options.env, cwd, options.home, plan.find(row => row.place.place === place.place)?.desired, { skipFresh });
               }
-              fresh(place, place, options.env, cwd, options.home, plan.find(row => row.place.place === place.place)?.desired);
+            }
+            for (const { place: retPlace, inspected: retInspected, desired: retDesired } of retainedChecks) {
+              setOpStepDeadline('fresh:' + retPlace.place, 120);
+              if (typeof options.onBeforeFresh === 'function') {
+                options.onBeforeFresh({ place: retInspected, activeOp, retained: true });
+              }
+              try {
+                fresh(retPlace, retInspected, options.env, cwd, options.home, retDesired, { skipFresh });
+              } catch (err) {
+                const incReason = `возврат не завершён: свежая сессия сохранённого профиля ${retPlace.place}: ${err.message}`;
+                if (activeOp) markRollbackIncomplete(incReason);
+                throw Object.assign(new Error(incReason), { rollbackIncomplete: Boolean(activeOp) });
+              }
             }
           }
-          for (const { place: retPlace, inspected: retInspected, desired: retDesired } of retainedChecks) {
-            setOpStepDeadline('fresh:' + retPlace.place, 120);
-            if (typeof options.onBeforeFresh === 'function') {
-              options.onBeforeFresh({ place: retInspected, activeOp, retained: true });
-            }
-            try {
-              fresh(retPlace, retInspected, options.env, cwd, options.home, retDesired);
-            } catch (err) {
-              const incReason = `возврат не завершён: свежая сессия сохранённого профиля ${retPlace.place}: ${err.message}`;
-              if (activeOp) markRollbackIncomplete(incReason);
-              throw Object.assign(new Error(incReason), { rollbackIncomplete: Boolean(activeOp) });
-            }
-          }
+          finally { fs.rmSync(cwd, { recursive: true, force: true }); }
         }
-        finally { fs.rmSync(cwd, { recursive: true, force: true }); }
       }
       async function installedWatchers(rollback) {
         // T7 (П4 = «да»): watchers & workers launch from an explicit verified Mono tree (Claude profile),
@@ -2994,7 +3009,7 @@ async function installMultiPlace(input, overrides = {}) {
                       obs = inspectPlace(cp, expected, true);
                     }
                     if (!obs.verified) throw new Error(obs.error ?? 'Codex verification failed');
-                    fresh(cp, obs, options.env, cwdCodex, options.home, expected);
+                    fresh(cp, obs, options.env, cwdCodex, options.home, expected, { skipFresh: shouldSkipFreshCalls(options) });
                     updatedCodexResults.push(obs);
                   } catch (err) {
                     failErr = err;
@@ -3276,7 +3291,8 @@ function uninstallOwnedAgy(place, pluginDir, expectedWritten, env, home, bin) {
   }
 }
 
-function freshAgy(bin, place, pluginDir, desired, env, home, expectedDigest) {
+function freshAgy(bin, place, pluginDir, desired, env, home, expectedDigest, { skipFresh = false } = {}) {
+  if (skipFresh) return;
   const resolvedHome = agyHomeFor(place, home);
   checkAgyLogin(bin, place, env, resolvedHome, desired);
   const prompt = 'Find the installed Mono ship skill in your available skills list in this fresh session. Do not invoke it, do not read files, and do not use tools. Return only JSON {"skill":"ship","path":"absolute path to its SKILL.md"}. If unavailable return {"skill":null,"path":null}.';
@@ -3568,7 +3584,7 @@ export async function installAntigravity(input, overrides = {}) {
       }
       if (ownership.kind === 'owned' && ownership.current.tag === expected.tag && ownership.current.sha === expected.sha && ownership.enabled) {
         try {
-          freshAgy(bin, place, pluginDir, expected, options.env, options.home, ownership.current.digest);
+          freshAgy(bin, place, pluginDir, expected, options.env, options.home, ownership.current.digest, { skipFresh: shouldSkipFreshCalls(options) });
         } catch (error) {
           return base({
             outcome: 'stopped',
@@ -3634,7 +3650,7 @@ export async function installAntigravity(input, overrides = {}) {
           });
           persistState(inProgressState({ written }));
         }
-        freshAgy(bin, place, pluginDir, expected, options.env, options.home, written.digest);
+        freshAgy(bin, place, pluginDir, expected, options.env, options.home, written.digest, { skipFresh: shouldSkipFreshCalls(options) });
         persistState({
           status: 'completed',
           place: placeDir,
@@ -3669,7 +3685,7 @@ export async function installAntigravity(input, overrides = {}) {
               if (written) verifyOwnedAgyCopy(pluginDir, written);
               restored = installAndPinAgy(bin, place, pluginDir, priorRelease, options.repo, options.env, options.home);
             }
-            freshAgy(bin, place, pluginDir, priorRelease, options.env, options.home, restored.digest);
+            freshAgy(bin, place, pluginDir, priorRelease, options.env, options.home, restored.digest, { skipFresh: shouldSkipFreshCalls(options) });
             persistState({
               status: 'rolled-back',
               place: placeDir,
@@ -3912,6 +3928,8 @@ const PACK_BOOL_FLAGS = new Map([
   ['--detached', 'detached'],
   ['--codex-outside-workbench', 'codexOutsideWorkbench'],
   ['--codex-incompatible-with-prior', 'codexIncompatibleWithPrior'],
+  ['--skip-fresh', 'skipFresh'],
+  ['--side-by-side', 'sideBySide'],
 ]);
 const PACK_VALUE_FLAGS = new Map([
   ['--root', 'root'], ['--repo', 'repo'], ['--source', 'source'], ['--tag', 'tag'], ['--commit', 'commit'],
@@ -3927,6 +3945,7 @@ export function parsePackCliArgs(args) {
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
     if (flag === '--include-codex') { options.codexOutsideWorkbench = false; continue; }
+    if (flag === '--no-skip-fresh') { options.skipFresh = false; continue; }
     if (PACK_BOOL_FLAGS.has(flag)) { options[PACK_BOOL_FLAGS.get(flag)] = true; continue; }
     if ((flag !== '--profile' && flag !== '--remove-place' && flag !== '--watcher-config' && !PACK_VALUE_FLAGS.has(flag)) || !args[i + 1] || args[i + 1].startsWith('--')) {
       throw new Error(`invalid argument ${flag}`);
@@ -3949,7 +3968,7 @@ if (isMain(import.meta.url) && !process.argv.includes('--help') && !process.argv
   const args = process.argv.slice(2);
   let options = { profiles: [], removePlaces: [], watcherConfigs: {} };
   try {
-    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--commit SHA] [--config FILE] [--issue KEY] [--ship-certificate FILE] [--check-admission] [--background] [--detach] [--operation-id ID] [--operation-status ID] [--adopted-lock-id ID] [--mode rollback] [--codex-outside-workbench] [--include-codex] [--codex-incompatible-with-prior] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
+    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--commit SHA] [--config FILE] [--issue KEY] [--ship-certificate FILE] [--check-admission] [--background] [--detach] [--operation-id ID] [--operation-status ID] [--adopted-lock-id ID] [--mode rollback] [--codex-outside-workbench] [--include-codex] [--codex-incompatible-with-prior] [--skip-fresh] [--no-skip-fresh] [--side-by-side] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
     else {
       options = parsePackCliArgs(args);
       if (options.operationStatus) {

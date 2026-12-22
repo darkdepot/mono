@@ -1,0 +1,555 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { atomicJson, digest, readJson } from './runtime.mjs';
+import { bindingFilePath, bindingKey, normalizeHostName, resolveOrBindPackRoot } from './pack-releases.mjs';
+import { AGY_INSTALL_METADATA, agyTreeDigest } from './pack-catalog.mjs';
+import { readReleaseTree, verifyTree } from './pack-tree.mjs';
+import { parsePackCliArgs, shouldSkipFreshCalls } from './pack-install.mjs';
+import {
+  AGY_CONVERSATION_ENV,
+  BOUND_PACK_ENV,
+  CLAUDE_SESSION_ENV,
+  HOST_ENTRY_VERSION,
+  agyEntryDir,
+  agyEntryResolverPath,
+  agyLegacyPluginDir,
+  claudeEntryDir,
+  claudeEntryResolverPath,
+  currentPointerPath,
+  discoverClaudeProfiles,
+  inspectClaudeProfileScopes,
+  installAgyStableEntry,
+  installClaudeStableEntry,
+  isAgyProcess,
+  releasesRootDir,
+  resolveHostSkill,
+  resolveHostTaskPack,
+  verifySideBySideHosts,
+} from './host-entry.mjs';
+
+const HOST_ENTRY_CLI = fileURLToPath(new URL('./host-entry.mjs', import.meta.url));
+const HOST_ENTRY_CORE = fileURLToPath(new URL('./host-entry-core.mjs', import.meta.url));
+const REPO_ROOT = path.resolve(path.dirname(HOST_ENTRY_CLI), '..');
+
+function makeIsolatedHostFixture(t, prefix = 'mono-host-entry-') {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const home = path.join(tmp, 'home');
+  const claudeMain = path.join(home, '.claude');
+  const claudeDepot = path.join(home, '.claude-depot');
+  const projectA = path.join(home, 'Projects/AppA');
+  const projectB = path.join(home, 'Projects/AppB');
+  for (const d of [home, claudeMain, claudeDepot, projectA, projectB]) fs.mkdirSync(d, { recursive: true });
+
+  const makeRelease = (version, commit) => {
+    const dir = path.join(home, '.mono-agent-workflow/releases', commit);
+    fs.mkdirSync(path.join(dir, 'skills/ship'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'VERSION'), `${version}\n`);
+    fs.writeFileSync(path.join(dir, 'skills/ship/SKILL.md'), `# ship v${version}\n`);
+    return { version, commit, packRoot: dir };
+  };
+  const r11 = makeRelease('1.1.0', '1'.repeat(40));
+  const r12 = makeRelease('1.2.0', '2'.repeat(40));
+
+  const seedClaude = (profileDir, withProjectScope) => {
+    const cache11 = path.join(profileDir, 'plugins/cache/mono-marketplace/mono/1.1.0');
+    fs.mkdirSync(path.join(cache11, 'skills/ship'), { recursive: true });
+    fs.writeFileSync(path.join(cache11, 'VERSION'), '1.1.0\n');
+    fs.writeFileSync(path.join(cache11, 'skills/ship/SKILL.md'), '# legacy claude v1.1.0\n');
+    const settings = { extraKnownMarketplaces: { 'mono-marketplace': { source: { source: 'github', repo: 'darkdepot/mono', ref: 'v1.1.0' }, autoUpdate: false } } };
+    atomicJson(path.join(profileDir, 'settings.json'), settings);
+    atomicJson(path.join(profileDir, 'plugins/known_marketplaces.json'), { 'mono-marketplace': settings.extraKnownMarketplaces['mono-marketplace'] });
+    const entries = [{ version: '1.1.0', gitCommitSha: r11.commit, installPath: cache11, scope: 'user' }];
+    if (withProjectScope) {
+      entries.push({ version: '1.1.0', gitCommitSha: r11.commit, installPath: cache11, scope: 'project', projectPath: projectA });
+    }
+    atomicJson(path.join(profileDir, 'plugins/installed_plugins.json'), { plugins: { 'mono@mono-marketplace': entries } });
+    return cache11;
+  };
+  const mainCache = seedClaude(claudeMain, true);
+  const depotCache = seedClaude(claudeDepot, true);
+
+  const agyLegacy = agyLegacyPluginDir(home);
+  fs.mkdirSync(path.join(agyLegacy, 'skills/ship'), { recursive: true });
+  fs.writeFileSync(path.join(agyLegacy, 'VERSION'), '1.1.0\n');
+  fs.writeFileSync(path.join(agyLegacy, 'skills/ship/SKILL.md'), '# legacy agy v1.1.0\n');
+  const legacyDigest = agyTreeDigest(agyLegacy);
+  atomicJson(path.join(agyLegacy, AGY_INSTALL_METADATA), {
+    source: 'darkdepot/mono', tag: 'v1.1.0', version: '1.1.0', revision: r11.commit, digest: legacyDigest,
+  });
+
+  const switchPointer = (rel, operationSequence) => {
+    atomicJson(currentPointerPath(home), {
+      schema: 1, operationSequence, version: rel.version, tag: `v${rel.version}`,
+      commit: rel.commit, packRoot: rel.packRoot, updatedAt: new Date().toISOString(),
+    });
+  };
+  return { tmp, home, claudeMain, claudeDepot, projectA, projectB, mainCache, depotCache, agyLegacy, r11, r12, switchPointer };
+}
+
+test('MONO-1089 PR3: both Claude profiles preserve user & project scopes, generate resolver from shared core, and resolve side-by-side without plugin overwrite or fresh calls', t => {
+  const f = makeIsolatedHostFixture(t, 'mono-claude-entry-');
+  f.switchPointer(f.r11, 1);
+
+  const discovered = discoverClaudeProfiles(f.home, [], {});
+  assert.deepEqual(discovered, [f.claudeMain, f.claudeDepot].sort());
+
+  const beforeMainReg = fs.readFileSync(path.join(f.claudeMain, 'plugins/installed_plugins.json'), 'utf8');
+  const beforeDepotReg = fs.readFileSync(path.join(f.claudeDepot, 'plugins/installed_plugins.json'), 'utf8');
+  const coreSource = fs.readFileSync(HOST_ENTRY_CORE, 'utf8').trimEnd();
+
+  for (const profileDir of discovered) {
+    const inst = installClaudeStableEntry({ home: f.home, profileDir });
+    assert.equal(inst.outcome, 'installed');
+    assert.equal(inst.entryVersion, HOST_ENTRY_VERSION);
+    assert.equal(inst.resolverScript, claudeEntryResolverPath(profileDir));
+    assert.equal(inst.scopes.userScopes.length, 1);
+    assert.equal(inst.scopes.projectScopes.length, 1);
+    assert.equal(installClaudeStableEntry({ home: f.home, profileDir }).outcome, 'unchanged');
+
+    // Cheap (a): Installed SKILL.md / entry.json embed NO worktree path, and resolve.mjs is generated verbatim from host-entry-core.mjs!
+    const skillMd = fs.readFileSync(path.join(claudeEntryDir(profileDir), 'SKILL.md'), 'utf8');
+    const meta = readJson(path.join(claudeEntryDir(profileDir), 'entry.json'));
+    const generatedResolver = fs.readFileSync(claudeEntryResolverPath(profileDir), 'utf8');
+    assert.equal(skillMd.includes(REPO_ROOT), false);
+    assert.equal(meta.resolverScript.includes(REPO_ROOT), false);
+    assert.equal(generatedResolver.includes(coreSource), true, 'resolve.mjs must be generated from shared host-entry-core.mjs');
+  }
+
+  // Deleting resolve.mjs causes verify to report not installed and install to repair it automatically.
+  fs.rmSync(claudeEntryResolverPath(f.claudeMain));
+  assert.equal(verifySideBySideHosts({ home: f.home, includeAgy: false, env: {} }).ok, false);
+  assert.equal(installClaudeStableEntry({ home: f.home, env: { CLAUDE_CONFIG_DIR: f.claudeMain } }).outcome, 'updated');
+  assert.equal(verifySideBySideHosts({ home: f.home, includeAgy: false, env: {} }).ok, true);
+
+  assert.equal(fs.readFileSync(path.join(f.claudeMain, 'plugins/installed_plugins.json'), 'utf8'), beforeMainReg);
+  assert.equal(fs.readFileSync(path.join(f.claudeDepot, 'plugins/installed_plugins.json'), 'utf8'), beforeDepotReg);
+  assert.equal(inspectClaudeProfileScopes(f.claudeMain).projectScopes[0].projectPath, f.projectA);
+
+  // Start tasks in BOTH profiles on v1.1.0 + child with MONO_BOUND_PACK_ROOT + CLAUDE_SESSION_ID fallback.
+  const mainRun1 = resolveHostSkill({ host: 'claude', home: f.home, profile: f.claudeMain, product: 'Mono', sessionId: 'main-s1', skill: 'ship' });
+  const depotRun1 = resolveHostSkill({ host: 'claude', home: f.home, profile: f.claudeDepot, product: 'Mono', env: { [CLAUDE_SESSION_ENV]: 'depot-env-s1' }, skill: 'ship' });
+  const child1 = resolveHostSkill({ host: 'claude', home: f.home, profile: f.claudeDepot, product: 'Mono', sessionId: 'depot-child-1', env: { [BOUND_PACK_ENV]: f.r11.packRoot }, skill: 'ship' });
+  assert.equal(mainRun1.version, '1.1.0');
+  assert.equal(depotRun1.version, '1.1.0');
+  assert.equal(child1.version, '1.1.0');
+
+  f.switchPointer(f.r12, 2);
+
+  assert.equal(resolveHostSkill({ host: 'claude', home: f.home, profile: f.claudeMain, product: 'Mono', sessionId: 'main-s1', skill: 'ship' }).version, '1.1.0');
+  assert.equal(resolveHostSkill({ host: 'claude', home: f.home, profile: f.claudeDepot, product: 'Mono', env: { [CLAUDE_SESSION_ENV]: 'depot-env-s1' }, skill: 'ship' }).version, '1.1.0');
+  assert.equal(resolveHostSkill({ host: 'claude', home: f.home, profile: f.claudeDepot, product: 'Mono', sessionId: 'depot-child-1', env: {}, skill: 'ship' }).version, '1.1.0');
+  assert.equal(resolveHostSkill({ host: 'claude', home: f.home, profile: f.claudeMain, product: 'Mono', sessionId: 'main-s2', skill: 'ship' }).version, '1.2.0');
+  assert.equal(resolveHostSkill({ host: 'claude', home: f.home, profile: f.claudeDepot, product: 'Mono', sessionId: 'depot-s2', skill: 'ship' }).version, '1.2.0');
+
+  const runStandalone = args => JSON.parse(spawnSync(process.execPath, [claudeEntryResolverPath(f.claudeMain), ...args], {
+    env: { ...process.env, HOME: f.home }, encoding: 'utf8',
+  }).stdout);
+  assert.equal(runStandalone(['resolve', '--home', f.home, '--profile', f.claudeMain, '--product', 'Mono', '--session-id', 'main-s1', '--skill', 'ship']).version, '1.1.0');
+  assert.equal(runStandalone(['resolve', '--home', f.home, '--profile', f.claudeMain, '--product', 'Mono', '--session-id', 'main-s3', '--skill', 'ship']).version, '1.2.0');
+});
+
+test('MONO-1089 PR3: Antigravity uses simulated adapter (refuses real agy under temp HOME), preserves previous tag, and skips model fresh calls', t => {
+  const f = makeIsolatedHostFixture(t, 'mono-agy-entry-');
+  f.switchPointer(f.r11, 1);
+
+  assert.equal(isAgyProcess('/usr/local/bin/agy -p test'), true);
+  assert.equal(isAgyProcess('/Applications/Antigravity.app/Contents/MacOS/Antigravity'), true);
+  assert.equal(isAgyProcess('/usr/bin/node worker.mjs'), false);
+
+  assert.throws(
+    () => installAgyStableEntry({ home: f.home, updateEntrypoint: true, processes: () => [] }),
+    /запрещено запускать настоящий agy с временным HOME/,
+  );
+
+  const adapterCalls = [];
+  const simulator = ({ action, entryDir, files, previousTag }) => {
+    adapterCalls.push({ action, entryDir, previousTag });
+    fs.mkdirSync(entryDir, { recursive: true });
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(entryDir, rel);
+      if (typeof content === 'string') fs.writeFileSync(full, content, { mode: rel.endsWith('.mjs') ? 0o755 : 0o644 });
+      else atomicJson(full, content);
+    }
+    return { ok: true };
+  };
+
+  const inst = installAgyStableEntry({ home: f.home, agyAdapter: simulator });
+  assert.equal(inst.outcome, 'installed');
+  assert.equal(inst.previousTag, 'v1.1.0');
+  assert.equal(inst.resolverScript, agyEntryResolverPath(f.home));
+  assert.equal(adapterCalls.length, 1);
+  assert.equal(fs.readFileSync(path.join(f.agyLegacy, 'VERSION'), 'utf8').trim(), '1.1.0');
+
+  const agyRun1 = resolveHostSkill({ host: 'agy', home: f.home, product: 'Mono', sessionId: 'agy-s1', skill: 'ship' });
+  assert.equal(agyRun1.version, '1.1.0');
+  f.switchPointer(f.r12, 2);
+  assert.equal(installAgyStableEntry({ home: f.home, agyAdapter: simulator }).outcome, 'unchanged');
+  assert.equal(adapterCalls.length, 1, 'normal release update must not rewrite Antigravity plugin');
+
+  assert.equal(resolveHostSkill({ host: 'agy', home: f.home, product: 'Mono', sessionId: 'agy-s1', skill: 'ship' }).version, '1.1.0');
+  assert.equal(resolveHostSkill({ host: 'agy', home: f.home, product: 'Mono', sessionId: 'agy-s2', skill: 'ship' }).version, '1.2.0');
+
+  const agyLiveProcs = () => [{ pid: 88888, state: 'S', command: '/Applications/Antigravity.app/Contents/MacOS/Antigravity' }];
+  assert.equal(installAgyStableEntry({ home: f.home, updateEntrypoint: true, processes: agyLiveProcs, agyAdapter: simulator }).outcome, 'deferred');
+  assert.equal(adapterCalls.length, 1);
+
+  const updated = installAgyStableEntry({ home: f.home, updateEntrypoint: true, processes: () => [], agyAdapter: simulator });
+  assert.equal(updated.outcome, 'updated');
+  assert.equal(updated.previousTag, 'v1.1.0');
+  assert.equal(adapterCalls.length, 2);
+  assert.equal(readJson(path.join(agyEntryDir(f.home), 'entry.json')).previousTag, 'v1.1.0');
+
+  for (const profileDir of [f.claudeMain, f.claudeDepot]) installClaudeStableEntry({ home: f.home, profileDir });
+  const verified = verifySideBySideHosts({ home: f.home, env: {} });
+  assert.equal(verified.ok, true);
+  assert.equal(verified.claude.length, 2);
+  assert.equal(verified.agy.entryInstalled, true);
+  assert.equal(verified.pluginRewritesPerformed, 0);
+  assert.equal(verified.freshModelCallsPerformed, 0);
+});
+
+test('Blocker 1 regression: Antigravity without --session-id pins conversation via ANTIGRAVITY_CONVERSATION_ID across pointer switch (API + standalone resolve.mjs)', t => {
+  const f = makeIsolatedHostFixture(t, 'mono-agy-b1-');
+  f.switchPointer(f.r11, 1);
+  installAgyStableEntry({ home: f.home });
+  const standalone = agyEntryResolverPath(f.home);
+
+  // API without sessionId falls back to ANTIGRAVITY_CONVERSATION_ID.
+  const firstApi = resolveHostSkill({
+    host: 'agy', home: f.home, product: 'Mono', skill: 'ship',
+    env: { [AGY_CONVERSATION_ENV]: 'agy-conv-api-1' },
+  });
+  assert.equal(firstApi.version, '1.1.0');
+  assert.equal(firstApi.sessionId, 'agy-conv-api-1');
+
+  // Installed standalone resolve.mjs without --session-id (and even without --host) also falls back to ANTIGRAVITY_CONVERSATION_ID!
+  const runStandalone = (convId, hostFlag = null) => JSON.parse(spawnSync(process.execPath, [
+    standalone, 'resolve', '--home', f.home, ...(hostFlag ? ['--host', hostFlag] : []), '--product', 'Mono', '--skill', 'ship',
+  ], { env: { ...process.env, HOME: f.home, [AGY_CONVERSATION_ENV]: convId }, encoding: 'utf8' }).stdout);
+
+  const firstCli = runStandalone('agy-conv-cli-1');
+  assert.equal(firstCli.code, 0);
+  assert.equal(firstCli.version, '1.1.0');
+  assert.equal(firstCli.sessionId, 'agy-conv-cli-1');
+
+  // Switch active pointer to 1.2.0!
+  f.switchPointer(f.r12, 2);
+
+  // Same conversations WITHOUT --session-id MUST stay pinned on 1.1.0!
+  const secondApi = resolveHostSkill({
+    host: 'agy', home: f.home, product: 'Mono', skill: 'ship',
+    env: { [AGY_CONVERSATION_ENV]: 'agy-conv-api-1' },
+  });
+  assert.equal(secondApi.version, '1.1.0');
+  assert.equal(secondApi.source, 'session-binding');
+
+  const secondCli = runStandalone('agy-conv-cli-1');
+  assert.equal(secondCli.code, 0);
+  assert.equal(secondCli.version, '1.1.0');
+  assert.equal(secondCli.source, 'session-binding');
+
+  // New conversation ID receives 1.2.0.
+  const newCli = runStandalone('agy-conv-cli-2');
+  assert.equal(newCli.code, 0);
+  assert.equal(newCli.version, '1.2.0');
+});
+
+test('Blocker 2 regression: without current.json, Claude legacy fallback prefers project-scoped install matching cwd (including nested subdirs)', t => {
+  const f = makeIsolatedHostFixture(t, 'mono-host-b2-');
+  // Seed a 1.2.0 legacy plugin cache for projectB while user-level & projectA remain on 1.1.0!
+  const cache12 = path.join(f.claudeMain, 'plugins/cache/mono-marketplace/mono/1.2.0');
+  fs.mkdirSync(path.join(cache12, 'skills/ship'), { recursive: true });
+  fs.writeFileSync(path.join(cache12, 'VERSION'), '1.2.0\n');
+  fs.writeFileSync(path.join(cache12, 'skills/ship/SKILL.md'), '# legacy claude projectB v1.2.0\n');
+  atomicJson(path.join(f.claudeMain, 'plugins/installed_plugins.json'), {
+    plugins: {
+      'mono@mono-marketplace': [
+        { version: '1.1.0', gitCommitSha: f.r11.commit, installPath: f.mainCache, scope: 'user' },
+        { version: '1.1.0', gitCommitSha: f.r11.commit, installPath: f.mainCache, scope: 'project', projectPath: f.projectA },
+        { version: '1.2.0', gitCommitSha: f.r12.commit, installPath: cache12, scope: 'project', projectPath: f.projectB },
+      ],
+    },
+  });
+  const nestedSubdir = path.join(f.projectB, 'packages/ui/src');
+  const unrelatedDir = path.join(f.home, 'OtherWorkspace');
+  fs.mkdirSync(nestedSubdir, { recursive: true });
+  fs.mkdirSync(unrelatedDir, { recursive: true });
+
+  // Install stable entry and run WITHOUT current.json and WITHOUT --project-path!
+  installClaudeStableEntry({ home: f.home, profileDir: f.claudeMain });
+  const standalone = claudeEntryResolverPath(f.claudeMain);
+
+  // API with cwd inside projectB picks projectB's 1.2.0 (NOT user 1.1.0 or projectA 1.1.0)!
+  const apiInB = resolveHostSkill({ host: 'claude', home: f.home, profile: f.claudeMain, cwd: nestedSubdir, skill: 'ship', env: {} });
+  assert.equal(apiInB.source, 'legacy-plugin');
+  assert.equal(apiInB.scope, 'project');
+  assert.equal(apiInB.version, '1.2.0');
+  assert.equal(apiInB.packRoot, cache12);
+
+  // Installed standalone resolve.mjs invoked with process cwd inside projectB/packages/ui/src picks 1.2.0!
+  const cliInB = JSON.parse(spawnSync(process.execPath, [
+    standalone, 'resolve', '--home', f.home, '--host', 'claude', '--profile', f.claudeMain, '--skill', 'ship',
+  ], { cwd: nestedSubdir, env: { ...process.env, HOME: f.home }, encoding: 'utf8' }).stdout);
+  assert.equal(cliInB.code, 0);
+  assert.equal(cliInB.scope, 'project');
+  assert.equal(cliInB.version, '1.2.0');
+  assert.equal(cliInB.packRoot, cache12);
+
+  // Installed standalone resolve.mjs invoked in projectA picks projectA's 1.1.0.
+  const cliInA = JSON.parse(spawnSync(process.execPath, [
+    standalone, 'resolve', '--home', f.home, '--host', 'claude', '--profile', f.claudeMain, '--skill', 'ship',
+  ], { cwd: f.projectA, env: { ...process.env, HOME: f.home }, encoding: 'utf8' }).stdout);
+  assert.equal(cliInA.scope, 'project');
+  assert.equal(cliInA.version, '1.1.0');
+
+  // Unrelated cwd falls back cleanly to user-level 1.1.0.
+  const cliOther = JSON.parse(spawnSync(process.execPath, [
+    standalone, 'resolve', '--home', f.home, '--host', 'claude', '--profile', f.claudeMain, '--skill', 'ship',
+  ], { cwd: unrelatedDir, env: { ...process.env, HOME: f.home }, encoding: 'utf8' }).stdout);
+  assert.equal(cliOther.scope, 'user');
+  assert.equal(cliOther.version, '1.1.0');
+});
+
+test('Blocker 3 regression: shared host normalization matches #728 claude-code/antigravity bindings with claude/agy across API and standalone resolve.mjs', t => {
+  const f = makeIsolatedHostFixture(t, 'mono-host-b3-');
+  f.switchPointer(f.r11, 1);
+
+  // Shared mapping produces identical keys in #728 bindingKey for aliases!
+  assert.equal(normalizeHostName('claude'), 'claude-code');
+  assert.equal(normalizeHostName('claude-code'), 'claude-code');
+  assert.equal(normalizeHostName('agy'), 'antigravity');
+  assert.equal(normalizeHostName('antigravity'), 'antigravity');
+  assert.equal(
+    bindingKey({ host: 'claude', profile: f.claudeMain, product: 'Mono', sessionId: 's1' }).hash,
+    bindingKey({ host: 'claude-code', profile: f.claudeMain, product: 'Mono', sessionId: 's1' }).hash,
+  );
+  assert.equal(
+    bindingKey({ host: 'agy', profile: path.join(f.home, '.gemini/config'), product: 'Mono', sessionId: 's2' }).hash,
+    bindingKey({ host: 'antigravity', profile: path.join(f.home, '.gemini/config'), product: 'Mono', sessionId: 's2' }).hash,
+  );
+
+  // Create real #728 bindings using `claude-code` and `antigravity` at 1.1.0!
+  const claude728 = resolveOrBindPackRoot({
+    releasesRoot: releasesRootDir(f.home),
+    host: 'claude-code', profile: f.claudeMain, product: 'Mono', sessionId: 'task-728-claude',
+    legacyFallbackPackRoot: f.r11.packRoot,
+  });
+  const agy728 = resolveOrBindPackRoot({
+    releasesRoot: releasesRootDir(f.home),
+    host: 'antigravity', profile: path.join(f.home, '.gemini/config'), product: 'Mono', sessionId: 'task-728-agy',
+    legacyFallbackPackRoot: f.r11.packRoot,
+  });
+  assert.equal(claude728.ok, true);
+  assert.equal(agy728.ok, true);
+  assert.equal(fs.existsSync(bindingFilePath(releasesRootDir(f.home), { host: 'claude', profile: f.claudeMain, product: 'Mono', sessionId: 'task-728-claude' })), true);
+  assert.equal(fs.existsSync(bindingFilePath(releasesRootDir(f.home), { host: 'agy', profile: path.join(f.home, '.gemini/config'), product: 'Mono', sessionId: 'task-728-agy' })), true);
+
+  // Switch current.json to 1.2.0!
+  f.switchPointer(f.r12, 2);
+
+  // Both API and installed standalone resolve.mjs MUST stay pinned on 1.1.0 when resolving under `claude` / `agy`!
+  const cPinned = resolveHostSkill({ host: 'claude', home: f.home, profile: f.claudeMain, product: 'Mono', sessionId: 'task-728-claude', skill: 'ship', env: {} });
+  assert.equal(cPinned.version, '1.1.0');
+  assert.equal(cPinned.packRoot, f.r11.packRoot);
+  assert.equal(cPinned.source, 'session-binding');
+
+  const aPinned = resolveHostSkill({ host: 'agy', home: f.home, product: 'Mono', sessionId: 'task-728-agy', skill: 'ship', env: {} });
+  assert.equal(aPinned.version, '1.1.0');
+  assert.equal(aPinned.packRoot, f.r11.packRoot);
+  assert.equal(aPinned.source, 'session-binding');
+
+  installClaudeStableEntry({ home: f.home, profileDir: f.claudeMain });
+  installAgyStableEntry({ home: f.home });
+  const cCli = JSON.parse(spawnSync(process.execPath, [
+    claudeEntryResolverPath(f.claudeMain), 'resolve', '--home', f.home, '--host', 'claude', '--profile', f.claudeMain, '--product', 'Mono', '--session-id', 'task-728-claude', '--skill', 'ship',
+  ], { env: { ...process.env, HOME: f.home }, encoding: 'utf8' }).stdout);
+  assert.equal(cCli.version, '1.1.0');
+  assert.equal(cCli.packRoot, f.r11.packRoot);
+
+  const aCli = JSON.parse(spawnSync(process.execPath, [
+    agyEntryResolverPath(f.home), 'resolve', '--home', f.home, '--host', 'agy', '--product', 'Mono', '--session-id', 'task-728-agy', '--skill', 'ship',
+  ], { env: { ...process.env, HOME: f.home }, encoding: 'utf8' }).stdout);
+  assert.equal(aCli.version, '1.1.0');
+  assert.equal(aCli.packRoot, f.r11.packRoot);
+});
+
+test('Round 2 regressions: legacy symlinked claude-code binding and legacy claude/agy bindings stay pinned at 1.1.0 across pack-releases and installed resolve.mjs', t => {
+  const f = makeIsolatedHostFixture(t, 'mono-host-r2-');
+  f.switchPointer(f.r11, 1);
+  installClaudeStableEntry({ home: f.home, profileDir: f.claudeMain });
+  installAgyStableEntry({ home: f.home });
+  const bindingsDir = path.join(releasesRootDir(f.home), 'bindings');
+  fs.mkdirSync(bindingsDir, { recursive: true });
+  const writeLegacyBinding = (key, releaseObj) => {
+    const file = path.join(bindingsDir, `${digest(key)}.json`);
+    atomicJson(file, {
+      schema: 1,
+      key,
+      host: key.host,
+      profile: key.profile,
+      product: key.product,
+      sessionId: key.sessionId,
+      packRoot: releaseObj.packRoot,
+      version: releaseObj.version,
+      tag: `v${releaseObj.version}`,
+      commit: releaseObj.commit,
+      source: 'current',
+      legacy: false,
+      boundAt: new Date().toISOString(),
+    });
+    return file;
+  };
+
+  // Regression 1: pre-existing `claude-code` binding written via a symlinked profile path (not canonicalized).
+  const symlinkProfile = path.join(f.tmp, 'legacy-symlink-profile');
+  fs.symlinkSync(f.claudeMain, symlinkProfile);
+  writeLegacyBinding({ host: 'claude-code', profile: symlinkProfile, product: 'Mono', sessionId: 'old-sym-task' }, f.r11);
+
+  // Regression 2: pre-existing bindings written under short aliases `claude` and `agy` (and symlinked agy home if /tmp exists).
+  const agyProf = path.join(f.home, '.gemini/config');
+  writeLegacyBinding({ host: 'claude', profile: f.claudeMain, product: 'Mono', sessionId: 'old-claude-task' }, f.r11);
+  writeLegacyBinding({ host: 'agy', profile: agyProf, product: 'Mono', sessionId: 'old-agy-task' }, f.r11);
+
+  // Switch active pointer to 1.2.0!
+  f.switchPointer(f.r12, 2);
+
+  // Regression 1 check: both resolveHostSkill, installed standalone resolve.mjs, and pack-releases stay on 1.1.0!
+  const symApi = resolveHostSkill({ host: 'claude', home: f.home, profile: symlinkProfile, product: 'Mono', sessionId: 'old-sym-task', skill: 'ship', env: {} });
+  assert.equal(symApi.version, '1.1.0');
+  assert.equal(symApi.packRoot, f.r11.packRoot);
+  const symCli = JSON.parse(spawnSync(process.execPath, [
+    claudeEntryResolverPath(f.claudeMain), 'resolve', '--home', f.home, '--host', 'claude', '--profile', symlinkProfile, '--product', 'Mono', '--session-id', 'old-sym-task', '--skill', 'ship',
+  ], { env: { ...process.env, HOME: f.home }, encoding: 'utf8' }).stdout);
+  assert.equal(symCli.code, 0);
+  assert.equal(symCli.version, '1.1.0');
+  assert.equal(symCli.packRoot, f.r11.packRoot);
+  // Even after canonical lookup, the mirrored canonical key also stays on 1.1.0!
+  const symCanon = resolveOrBindPackRoot({
+    releasesRoot: releasesRootDir(f.home), host: 'claude-code', profile: f.claudeMain, product: 'Mono', sessionId: 'old-sym-task',
+  });
+  assert.equal(symCanon.version, '1.1.0');
+  assert.equal(symCanon.packRoot, f.r11.packRoot);
+
+  // Regression 2 check: call pack-releases resolveOrBindPackRoot FIRST (must NOT create a 1.2.0 canonical key!),
+  // then verify both resolveOrBindPackRoot and installed standalone resolve.mjs stay on 1.1.0!
+  const oldClaude728 = resolveOrBindPackRoot({
+    releasesRoot: releasesRootDir(f.home), host: 'claude', profile: f.claudeMain, product: 'Mono', sessionId: 'old-claude-task',
+  });
+  assert.equal(oldClaude728.ok, true);
+  assert.equal(oldClaude728.source, 'binding');
+  assert.equal(oldClaude728.version, '1.1.0');
+  assert.equal(oldClaude728.packRoot, f.r11.packRoot);
+
+  const oldAgy728 = resolveOrBindPackRoot({
+    releasesRoot: releasesRootDir(f.home), host: 'agy', profile: agyProf, product: 'Mono', sessionId: 'old-agy-task',
+  });
+  assert.equal(oldAgy728.ok, true);
+  assert.equal(oldAgy728.source, 'binding');
+  assert.equal(oldAgy728.version, '1.1.0');
+  assert.equal(oldAgy728.packRoot, f.r11.packRoot);
+
+  const oldClaudeCli = JSON.parse(spawnSync(process.execPath, [
+    claudeEntryResolverPath(f.claudeMain), 'resolve', '--home', f.home, '--host', 'claude', '--profile', f.claudeMain, '--product', 'Mono', '--session-id', 'old-claude-task', '--skill', 'ship',
+  ], { env: { ...process.env, HOME: f.home }, encoding: 'utf8' }).stdout);
+  assert.equal(oldClaudeCli.code, 0);
+  assert.equal(oldClaudeCli.version, '1.1.0');
+  assert.equal(oldClaudeCli.packRoot, f.r11.packRoot);
+
+  const oldAgyCli = JSON.parse(spawnSync(process.execPath, [
+    agyEntryResolverPath(f.home), 'resolve', '--home', f.home, '--host', 'agy', '--product', 'Mono', '--session-id', 'old-agy-task', '--skill', 'ship',
+  ], { env: { ...process.env, HOME: f.home }, encoding: 'utf8' }).stdout);
+  assert.equal(oldAgyCli.code, 0);
+  assert.equal(oldAgyCli.version, '1.1.0');
+  assert.equal(oldAgyCli.packRoot, f.r11.packRoot);
+});
+
+test('MONO-1089 PR3: unknown user entry dirs backed up safely, concurrent consistency, symlink canonicalization, explicit skipFresh mode, and .orphaned_at tolerance', async t => {
+  const f = makeIsolatedHostFixture(t, 'mono-host-hardening-');
+  f.switchPointer(f.r11, 1);
+
+  // 1. Unknown user skills/mono-entry dir is preserved as timestamped backup, never deleted.
+  const userClaudeDir = claudeEntryDir(f.claudeMain);
+  fs.mkdirSync(userClaudeDir, { recursive: true });
+  fs.writeFileSync(path.join(userClaudeDir, 'SKILL.md'), '# custom claude user skill\n');
+  const inst = installClaudeStableEntry({ home: f.home, profileDir: f.claudeMain });
+  assert.equal(inst.outcome, 'installed');
+  assert.ok(inst.backupDir);
+  assert.match(path.basename(inst.backupDir), /^mono-entry\.backup-/);
+  assert.equal(fs.readFileSync(path.join(inst.backupDir, 'SKILL.md'), 'utf8'), '# custom claude user skill\n');
+
+  // 2. Multi-process concurrent inherited race always returns one winning first-writer binding.
+  const runAsync = (args, extraEnv) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [HOST_ENTRY_CLI, ...args], {
+      env: { ...process.env, HOME: f.home, ...extraEnv },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '', err = '';
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { err += d; });
+    child.on('close', code => code === 0 ? resolve(JSON.parse(out)) : reject(new Error(`exit ${code}: ${out} ${err}`)));
+  });
+
+  const race = await Promise.all([
+    runAsync(['resolve', '--home', f.home, '--host', 'claude', '--profile', f.claudeMain, '--product', 'Mono', '--session-id', 'race-inh'], { [BOUND_PACK_ENV]: f.r11.packRoot }),
+    runAsync(['resolve', '--home', f.home, '--host', 'claude', '--profile', f.claudeMain, '--product', 'Mono', '--session-id', 'race-inh'], { [BOUND_PACK_ENV]: f.r12.packRoot }),
+    runAsync(['resolve', '--home', f.home, '--host', 'claude', '--profile', f.claudeMain, '--product', 'Mono', '--session-id', 'race-inh'], { [BOUND_PACK_ENV]: f.r11.packRoot }),
+    runAsync(['resolve', '--home', f.home, '--host', 'claude', '--profile', f.claudeMain, '--product', 'Mono', '--session-id', 'race-inh'], { [BOUND_PACK_ENV]: f.r12.packRoot }),
+  ]);
+  assert.equal(new Set(race.map(r => r.version)).size, 1);
+  assert.equal(new Set(race.map(r => r.packRoot)).size, 1);
+
+  // 3. Symlinked profile path (/tmp vs /private/tmp) canonicalizes consistently across API and installed resolve.mjs!
+  const symlinkProfile = path.join(f.tmp, 'claude-symlink-profile');
+  fs.symlinkSync(f.claudeMain, symlinkProfile);
+  assert.equal(resolveHostSkill({ host: 'claude', home: f.home, profile: symlinkProfile, product: 'Mono', sessionId: 'sym-s1', skill: 'ship', env: {} }).version, '1.1.0');
+  const standalone = claudeEntryResolverPath(f.claudeMain);
+  const runStandalone = (prof, sid) => JSON.parse(spawnSync(process.execPath, [
+    standalone, 'resolve', '--home', f.home, '--host', 'claude', '--profile', prof, '--product', 'Mono', '--session-id', sid, '--skill', 'ship',
+  ], { env: { ...process.env, HOME: f.home }, encoding: 'utf8' }).stdout);
+  assert.equal(runStandalone(symlinkProfile, 'sym-cli-1').version, '1.1.0');
+  f.switchPointer(f.r12, 2);
+  assert.equal(resolveHostSkill({ host: 'claude', home: f.home, profile: f.claudeMain, product: 'Mono', sessionId: 'sym-s1', skill: 'ship', env: {} }).version, '1.1.0');
+  assert.equal(resolveHostSkill({ host: 'claude', home: f.home, profile: symlinkProfile, product: 'Mono', sessionId: 'sym-s1', skill: 'ship', env: {} }).version, '1.1.0');
+  assert.equal(runStandalone(f.claudeMain, 'sym-cli-1').version, '1.1.0');
+  assert.equal(runStandalone(symlinkProfile, 'sym-cli-1').version, '1.1.0');
+
+  // 4. Cheap (b): pack-install explicit skipFresh / side-by-side mode skips model fresh calls WITHOUT relying on MONO_SKIP_FRESH=1!
+  assert.equal(shouldSkipFreshCalls({ home: f.home, env: {} }), true, 'active current.json automatically skips model fresh calls');
+  assert.equal(shouldSkipFreshCalls({ home: f.home, skipFresh: false, env: {} }), false, 'explicit skipFresh:false overrides');
+  assert.equal(shouldSkipFreshCalls({ home: path.join(f.tmp, 'no-pointer-home'), skipFresh: true, env: {} }), true);
+  assert.equal(shouldSkipFreshCalls({ home: path.join(f.tmp, 'no-pointer-home'), sideBySide: true, env: {} }), true);
+  assert.equal(shouldSkipFreshCalls({ home: path.join(f.tmp, 'no-pointer-home'), env: {} }), false);
+  assert.equal(parsePackCliArgs(['--skip-fresh']).skipFresh, true);
+  assert.equal(parsePackCliArgs(['--no-skip-fresh']).skipFresh, false);
+  assert.equal(parsePackCliArgs(['--side-by-side']).sideBySide, true);
+
+  // 5. Claude `.orphaned_at` host metadata file is tolerated by verifyTree(..., 'claude')!
+  const repo = path.join(f.tmp, 'tree-repo');
+  const copy = path.join(f.tmp, 'tree-copy');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(copy, { recursive: true });
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '-q', '-b', 'main'); git('config', 'user.email', 't@e.invalid'); git('config', 'user.name', 'T');
+  fs.writeFileSync(path.join(repo, 'VERSION'), '1.1.0\n');
+  git('add', '.'); git('commit', '-qm', 'v1.1.0'); git('tag', 'v1.1.0');
+  fs.writeFileSync(path.join(copy, 'VERSION'), '1.1.0\n');
+  fs.writeFileSync(path.join(copy, '.orphaned_at'), '2026-12-22T00:00:00Z\n');
+  verifyTree(copy, readReleaseTree(repo, 'v1.1.0'), 'claude');
+
+  // 6. CLI install (Claude only) + resolve + verify end-to-end.
+  const runCli = args => JSON.parse(spawnSync(process.execPath, [HOST_ENTRY_CLI, ...args], { env: { ...process.env, HOME: f.home }, encoding: 'utf8' }).stdout);
+  const installed = runCli(['install', '--home', f.home, '--host', 'claude']);
+  assert.equal(installed.ok, true);
+  assert.equal(installed.claude.length, 2);
+  const resolved = runCli(['resolve', '--home', f.home, '--host', 'claude', '--profile', f.claudeDepot, '--session-id', 'cli-s1', '--skill', 'ship']);
+  assert.equal(resolved.version, '1.2.0');
+  const checked = runCli(['verify', '--home', f.home, '--no-agy']);
+  assert.equal(checked.ok, true);
+  assert.equal(checked.freshModelCallsPerformed, 0);
+});

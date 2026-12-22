@@ -739,7 +739,7 @@ export function installCodexStableEntry({
     fs.writeFileSync(path.join(staging, 'SKILL.md'), renderEntrySkillMd({ resolverScript: meta.resolverScript, pointerFile: meta.pointerPath }), { mode: 0o644 });
     atomicJson(path.join(staging, 'entry.json'), meta);
     if (stat(entryDir)) {
-      const stamp = new Date().toISOString().replace(/[-:.]/g, '').replace('Z', 'Z');
+      const stamp = new Date().toISOString().replace(/[-:.]/g, '');
       const movedAside = ownExisting
         ? `${entryDir}.prev-${process.pid}-${crypto.randomBytes(4).toString('hex')}`
         : `${entryDir}.backup-${stamp}-${crypto.randomBytes(4).toString('hex')}`;
