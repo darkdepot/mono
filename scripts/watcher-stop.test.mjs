@@ -87,10 +87,9 @@ test("MONO-847 (U1): finished Codex/Claude turns, decision waits, and stopReques
     ...identity, issue: "MONO-805", stage: "mono-deliver", attempt: 1, status: "green",
     phase_result: "green", head: "c".repeat(40),
   });
-  // Keep log mtime equal to report mtime (not future-dated) so isFreshForLog passes cleanly.
-  const now = new Date();
-  fs.utimesSync(codexReportedLog, now, now);
-  fs.utimesSync(codexReportFile, now, now);
+  // Round report mtime cleanly above nanosecond log birthtimeMs so isFreshForLog passes on Linux ext4/tmpfs.
+  const fresh = new Date(Math.ceil(fs.statSync(codexReportedLog).birthtimeMs) + 5);
+  fs.utimesSync(codexReportFile, fresh, fresh);
 
   // 2. Claude log ending with result (is_error: false) without report -> EVENT:completed-without-report, never EVENT:dead.
   const claudeLog = path.join(root, "logs", "MONO-802-mono-deliver-a1.jsonl");
