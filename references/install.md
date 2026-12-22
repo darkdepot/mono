@@ -90,10 +90,44 @@ Residual risk: manual host plugin update commands run directly outside
 `scripts/pack-install.mjs` are not stopped by code; keeping updates on
 `scripts/pack-install.mjs` is an operational rule of this instruction.
 
+### Background update via launchd (`scripts/pack-update.mjs`)
+
+Chats request a pack update without opening Terminal, without 20 s sleeps,
+without a shared `codex plugin list --json` warmup and without a separate
+`--check-admission` pass:
+
+```bash
+node "$PACK/scripts/pack-update.mjs" enqueue --tag "v$RELEASE_VERSION" \
+  [--commit "$RELEASE_COMMIT"] --repo "$TAG_COPY" --root "$PRODUCT_STATE" \
+  --config "$PRODUCT_CONFIG" [--antigravity]
+# Equivalent shorthand:
+node "$PACK/scripts/pack-install.mjs" --background --tag "v$RELEASE_VERSION" \
+  [--commit "$RELEASE_COMMIT"] --repo "$TAG_COPY" --root "$PRODUCT_STATE" \
+  --config "$PRODUCT_CONFIG" [--antigravity]
+```
+
+`pack-update.mjs enqueue` writes a structured request under
+`<root>/workbench/updates/requests/<requestId>/request.json` (no shell
+commands, no chat environment variables, no secrets), coalesces repeated
+requests for the same target onto the same `requestId`, registers a temporary
+user-domain `launchd` plist (`gui/<uid>`, mode `0600` in the request folder,
+never `~/Library/LaunchAgents`) with `RunAtLoad=false` and
+`KeepAlive.SuccessfulExit=false` via `launchctl bootstrap` + `kickstart`
+(without `-k`), then returns `requestId` immediately. Publication serialization
+and crash recovery stay in `pack-install.mjs` (no extra locks, no waiting on
+session acks, `--commit` verified for both `--repo` and `--source`), and a
+monotonic sequence prevents a late older request from overwriting a newer active
+status. By default Codex stays separated (П4) so an open ChatGPT app keeps
+running undisturbed: when ChatGPT or Codex is running, Codex is deferred
+(`codexDeferred: true`, `codexActualVersion`, `codexCacheIntact: true`) without
+running Codex CLI commands and is clearly reported by `pack-update.mjs status
+--root "$PRODUCT_STATE" --request-id <id>`.
+
 ### QA admission before updating
 
-For the product that owns the pack target, run this as the first manual step,
-before changing a profile or marketplace:
+`--check-admission` remains available as an optional read-only dry-run; normal
+background updates verify release identity and integrity once directly inside
+the single locked run without a separate preliminary pass:
 
 ```bash
 node "$TAG_COPY/scripts/pack-install.mjs" --check-admission --repo "$TAG_COPY" \

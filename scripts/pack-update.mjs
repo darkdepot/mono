@@ -1,0 +1,535 @@
+#!/usr/bin/env node
+// Background Mono pack update runner via macOS user-domain launchd (gui/<uid>) (MONO-1088).
+// Structured requests only (no shell commands, chat env or secrets); reuses pack-install.mjs
+// serialization/recovery and workbench-agent.mjs launchd helpers; defers Codex while ChatGPT runs.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+  atomicJson,
+  canonical,
+  currentBootUuid,
+  durableDirectory,
+  isMain,
+  lockTreeDead,
+  processGroupOf,
+  processStart,
+  resolvedLocation,
+  syncDir,
+} from './runtime.mjs';
+import { inspectCodexLocalState, isChatGptOrCodexProcess } from './pack-catalog.mjs';
+import { installPack, parsePackCliArgs } from './pack-install.mjs';
+import {
+  AGENT_MAX_BOOTOUT_ATTEMPTS,
+  AGENT_THROTTLE_INTERVAL_S,
+  bootoutLaunchdLabel,
+  buildAgentEnv,
+  cleanupLeftoverAgents,
+  defaultLaunchctl,
+  renderLaunchdPlist,
+} from './workbench-agent.mjs';
+import { closeOperation, isOperationProcessDead, readMonotonicClock, readOperation, readOperationById } from './workbench-operation.mjs';
+import { readRegularFile } from './workbench-publication.mjs';
+
+export const UPDATE_REQUEST_SCHEMA = 1;
+
+const TAG_RE = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const COMMIT_RE = /^[a-f0-9]{40}$/i;
+const ISSUE_RE = /^[A-Z][A-Z0-9]*-\d+$/;
+const REQUEST_ID_RE = /^[\w.-]+$/;
+const GITHUB_REMOTE_RE = /^(?:https?:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)/;
+const KNOWN_BIN_NAMES = ['node', 'git', 'gh', 'claude', 'codex', 'agy', 'jq'];
+
+const sha = data => crypto.createHash('sha256').update(data).digest('hex');
+const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
+const realOrResolved = dir => (stat(dir)?.isDirectory() ? fs.realpathSync(dir) : path.resolve(dir));
+const defaultStateRoot = home => path.join(resolvedLocation(path.resolve(home)), '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+
+const assertClean = (value, field) => {
+  if (typeof value !== 'string' || !value.trim() || /[\0\r\n]/u.test(value)) throw new Error(`неверное поле ${field}`);
+  return value.trim();
+};
+const assertAbs = (value, field) => {
+  const clean = assertClean(value, field);
+  if (!path.isAbsolute(clean)) throw new Error(`поле ${field} должно быть абсолютным путём`);
+  return path.resolve(clean);
+};
+const optAbs = (value, field) => (value == null || value === '' ? null : assertAbs(value, field));
+
+export const updatesRootDir = root => path.join(realOrResolved(root), 'workbench/updates');
+export const updateRequestDir = (root, requestId) => {
+  if (typeof requestId !== 'string' || !REQUEST_ID_RE.test(requestId)) throw new Error('неверный идентификатор запроса обновления: ' + requestId);
+  return path.join(updatesRootDir(root), 'requests', requestId);
+};
+export const updateRequestPath = (root, id) => path.join(updateRequestDir(root, id), 'request.json');
+export const updateStatusPath = (root, id) => path.join(updateRequestDir(root, id), 'status.json');
+export const updatePlistPath = (root, id) => path.join(updateRequestDir(root, id), 'update.plist');
+export const updateLogPath = (root, id) => path.join(updateRequestDir(root, id), 'update.log');
+export const updateActivePath = root => path.join(updatesRootDir(root), 'active.json');
+const updateIndexPath = root => path.join(updatesRootDir(root), 'index.json');
+
+export const updateLabelFor = (root, requestId) => {
+  const digest = sha(realOrResolved(root)).slice(0, 8);
+  const short = String(requestId ?? 'upd').replace(/[^A-Za-z0-9_-]/gu, '').slice(0, 24) || 'upd';
+  return `com.darkdepot.mono.update.${digest}.${short}`;
+};
+
+function readRegularJson(file) {
+  const raw = readRegularFile(file);
+  if (raw === null) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+function writePrivateJson(file, payload) {
+  durableDirectory(path.dirname(file));
+  atomicJson(file, payload);
+  try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
+  return payload;
+}
+
+function appendLog(logFile, message) {
+  try {
+    durableDirectory(path.dirname(logFile));
+    fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${message}\n`, { mode: 0o600 });
+  } catch { /* logging must not break publisher */ }
+}
+
+export function buildUpdateEnv({ home = os.homedir(), env = process.env, nodeBin = process.execPath, binDirs = [], basePath = '/usr/bin:/bin:/usr/sbin:/sbin' } = {}) {
+  const resolvedHome = path.resolve(home);
+  const found = [];
+  for (const dir of String(env?.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    try { if (KNOWN_BIN_NAMES.some(bin => fs.existsSync(path.join(dir, bin)))) found.push(dir); } catch { /* ignore */ }
+  }
+  const localBin = path.join(resolvedHome, '.local/bin');
+  if (stat(localBin)?.isDirectory()) found.push(localBin);
+  return buildAgentEnv({
+    home: resolvedHome,
+    user: env?.USER || process.env.USER || os.userInfo().username,
+    logname: env?.LOGNAME || env?.USER || process.env.LOGNAME || process.env.USER || os.userInfo().username,
+    tmpdir: env?.TMPDIR || os.tmpdir(),
+    binDirs: [...binDirs, ...found, path.dirname(path.resolve(nodeBin))],
+    basePath,
+  });
+}
+
+export function buildUpdatePlist({ label, nodeBin = process.execPath, updateScript = fileURLToPath(import.meta.url), root, requestId, workingDir, env, logFile }) {
+  if (!REQUEST_ID_RE.test(requestId ?? '')) throw new Error('неверный requestId для plist');
+  return renderLaunchdPlist({
+    label,
+    args: [assertAbs(nodeBin, 'nodeBin'), assertAbs(updateScript, 'updateScript'), 'run', '--root', assertAbs(root, 'root'), '--request-id', requestId],
+    env: env ?? buildUpdateEnv(),
+    logFile: assertAbs(logFile, 'logFile'),
+    workingDir: assertAbs(workingDir, 'workingDir'),
+    keepAlive: true,
+    runAtLoad: false,
+    throttleInterval: AGENT_THROTTLE_INTERVAL_S,
+  });
+}
+
+export function normalizeUpdateRequest(input = {}, { home = os.homedir() } = {}) {
+  const resolvedHome = resolvedLocation(path.resolve(input.home ?? home));
+  const tag = assertClean(input.tag, 'tag');
+  if (!TAG_RE.test(tag)) throw new Error('нужен тег выпуска формата v<VERSION>');
+  const commit = input.commit == null || input.commit === '' ? null : assertClean(input.commit, 'commit').toLowerCase();
+  if (commit && !COMMIT_RE.test(commit)) throw new Error('неверный SHA коммита (нужны 40 hex-символов)');
+  let source = null;
+  if (input.source != null && input.source !== '') {
+    const clean = assertClean(input.source, 'source');
+    if (!GITHUB_REMOTE_RE.test(clean) && !path.isAbsolute(clean)) throw new Error('неверный --source: ожидается URL GitHub или абсолютный путь');
+    source = path.isAbsolute(clean) ? path.resolve(clean) : clean;
+  }
+  const issue = input.issue == null || input.issue === '' ? null : assertClean(input.issue, 'issue');
+  if (issue && !ISSUE_RE.test(issue)) throw new Error('неверный ключ задачи выпуска');
+  const realRoot = realOrResolved(input.root ? assertAbs(input.root, 'root') : defaultStateRoot(resolvedHome));
+  const watcherConfigs = {};
+  if (input.watcherConfigs && typeof input.watcherConfigs === 'object' && !Array.isArray(input.watcherConfigs)) {
+    for (const [k, v] of Object.entries(input.watcherConfigs).sort(([a], [b]) => a.localeCompare(b))) {
+      watcherConfigs[assertAbs(k, 'watcherConfig root')] = assertAbs(v, 'watcherConfig file');
+    }
+  }
+  const normalized = {
+    schema: UPDATE_REQUEST_SCHEMA,
+    tag,
+    version: tag.slice(1),
+    commit,
+    repo: optAbs(input.repo, 'repo'),
+    source,
+    root: realRoot,
+    productsRoot: input.productsRoot ? realOrResolved(assertAbs(input.productsRoot, 'productsRoot')) : path.dirname(realRoot),
+    config: optAbs(input.config, 'config'),
+    issue,
+    shipCertificate: optAbs(input.shipCertificate, 'shipCertificate'),
+    profiles: Array.isArray(input.profiles) ? [...new Set(input.profiles.map(p => assertAbs(p, 'profile')))].sort() : [],
+    removePlaces: Array.isArray(input.removePlaces) ? [...new Set(input.removePlaces.map(p => assertAbs(p, 'removePlace')))].sort() : [],
+    watcherConfigs,
+    codexHome: optAbs(input.codexHome, 'codexHome'),
+    antigravity: Boolean(input.antigravity),
+    codexOutsideWorkbench: input.codexOutsideWorkbench !== false,
+    codexIncompatibleWithPrior: Boolean(input.codexIncompatibleWithPrior),
+    breaking: Boolean(input.breaking),
+    wave: Boolean(input.wave),
+  };
+  return { ...normalized, key: sha(canonical(normalized)) };
+}
+
+function isPublisherLive(publisher, { isLockTreeDead = lockTreeDead, bootUuid = currentBootUuid() } = {}) {
+  if (!publisher || !Number.isInteger(publisher.pid) || publisher.pid <= 0) return false;
+  if (publisher.bootUuid && bootUuid && publisher.bootUuid !== bootUuid) return false;
+  try { return !isLockTreeDead(publisher); } catch { return true; }
+}
+
+function launchUpdatePublisher({
+  root, requestId, requestDir, label, home, env,
+  nodeBin = process.execPath, updateScript = fileURLToPath(import.meta.url),
+  effectiveMode, uid = process.getuid?.() ?? 0, launchctl = defaultLaunchctl, continuing = false,
+}) {
+  const logFile = updateLogPath(root, requestId);
+  durableDirectory(requestDir);
+  if (effectiveMode === 'none') return { ok: true, mode: 'none', label: null, plistPath: null, logFile, pid: null };
+  const cleanEnv = buildUpdateEnv({ home, env, nodeBin });
+  if (effectiveMode === 'launchd') {
+    const resolvedReqDir = path.resolve(requestDir);
+    if (resolvedReqDir.includes(`${path.sep}Library${path.sep}LaunchAgents`)) {
+      return { ok: false, mode: 'launchd', reason: 'запрещено размещать задание обновления в ~/Library/LaunchAgents' };
+    }
+    try { cleanupLeftoverAgents(root, { uid, launchctl }); } catch { /* best effort */ }
+    const plistPath = updatePlistPath(root, requestId);
+    fs.writeFileSync(plistPath, buildUpdatePlist({ label, nodeBin, updateScript, root, requestId, workingDir: resolvedReqDir, env: cleanEnv, logFile }), { mode: 0o600 });
+    syncDir(resolvedReqDir);
+    const boot = launchctl(['bootstrap', `gui/${uid}`, plistPath]);
+    const alreadyLoaded = continuing && /already loaded|already exists|service already/i.test(`${boot?.stdout ?? ''}\n${boot?.stderr ?? ''}`);
+    if (!boot?.ok && !alreadyLoaded) {
+      try { if (stat(plistPath)) fs.unlinkSync(plistPath); } catch { /* ignore */ }
+      return { ok: false, mode: 'launchd', label, plistPath, logFile, reason: 'отказ регистрации фонового задания launchd: ' + (boot?.stderr || `exit ${boot?.status}`) };
+    }
+    const kick = launchctl(['kickstart', `gui/${uid}/${label}`]); // without `-k`
+    if (!kick?.ok) {
+      if (!alreadyLoaded) {
+        try { launchctl(['bootout', `gui/${uid}/${label}`]); } catch { /* ignore */ }
+        try { if (stat(plistPath)) fs.unlinkSync(plistPath); } catch { /* ignore */ }
+      }
+      return { ok: false, mode: 'launchd', label, plistPath, logFile, reason: 'отказ запуска фонового задания launchd: ' + (kick?.stderr || `exit ${kick?.status}`) };
+    }
+    return { ok: true, mode: 'launchd', label, plistPath, logFile, pid: null };
+  }
+  const logFd = fs.openSync(logFile, 'a', 0o600);
+  try {
+    const child = spawn(path.resolve(nodeBin), [path.resolve(updateScript), 'run', '--root', root, '--request-id', requestId], {
+      detached: true, cwd: requestDir, env: cleanEnv, stdio: ['ignore', logFd, logFd],
+    });
+    child.on('error', () => {});
+    child.unref();
+    return { ok: true, mode: 'detached', label: null, plistPath: null, logFile, pid: child.pid ?? null };
+  } finally {
+    try { fs.closeSync(logFd); } catch { /* ignore */ }
+  }
+}
+
+export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
+  const home = resolvedLocation(path.resolve(input.home ?? overrides.home ?? os.homedir()));
+  const env = input.env ?? overrides.env ?? process.env;
+  const now = overrides.now ?? (() => new Date().toISOString());
+  const isLockTreeDead = overrides.isLockTreeDead ?? lockTreeDead;
+  const bootUuid = overrides.bootUuid ?? currentBootUuid();
+  const effectiveMode = overrides.launchMode ?? (input.detached ? 'detached' : ((overrides.platform ?? process.platform) === 'darwin' ? 'launchd' : 'detached'));
+
+  const normalized = normalizeUpdateRequest(input, { home });
+  const root = normalized.root;
+  durableDirectory(path.join(updatesRootDir(root), 'requests'));
+  const indexFile = updateIndexPath(root);
+  const index = readRegularJson(indexFile) ?? { schema: 1, lastSequence: 0, byKey: {} };
+  index.byKey ??= {};
+  const existing = index.byKey[normalized.key] ? readRegularJson(updateStatusPath(root, index.byKey[normalized.key])) : null;
+  const active = readRegularJson(updateActivePath(root));
+  const reply = (reqId, seq, st, extra) => ({
+    requestId: reqId, sequence: seq, tag: normalized.tag, version: normalized.version, state: st.state,
+    label: st.label ?? updateLabelFor(root, reqId), statusFile: updateStatusPath(root, reqId), logFile: updateLogPath(root, reqId), ...extra,
+  });
+
+  let action = 'created', requestId, sequence, status;
+  if (existing && existing.key === normalized.key) {
+    if (['queued', 'preparing'].includes(existing.state)) {
+      if (isPublisherLive(existing.publisher, { isLockTreeDead, bootUuid })) {
+        return reply(existing.requestId, existing.sequence, existing, { code: 0, started: false, continued: true, deduplicated: true, alreadyActive: false, status: existing });
+      }
+      action = 'continue-existing';
+      requestId = existing.requestId;
+      sequence = existing.sequence;
+      status = writePrivateJson(updateStatusPath(root, requestId), { ...existing, state: 'queued', launchMode: effectiveMode, launchError: null, updatedAt: now() });
+    } else if (existing.state === 'active' && active?.requestId === existing.requestId) {
+      return reply(existing.requestId, existing.sequence, existing, { code: 0, started: false, continued: true, deduplicated: true, alreadyActive: true, status: existing });
+    }
+  }
+  if (action === 'created') {
+    sequence = (Number.isInteger(index.lastSequence) ? index.lastSequence : 0) + 1;
+    requestId = `upd-${sequence}-${crypto.randomBytes(4).toString('hex')}`;
+    const createdAt = now();
+    durableDirectory(updateRequestDir(root, requestId));
+    writePrivateJson(updateRequestPath(root, requestId), { ...normalized, requestId, sequence, createdAt });
+    // Persist launchMode & label BEFORE launch so parent never overwrites publisher's status after kickstart.
+    status = writePrivateJson(updateStatusPath(root, requestId), {
+      schema: UPDATE_REQUEST_SCHEMA, requestId, key: normalized.key, sequence,
+      tag: normalized.tag, version: normalized.version, commit: normalized.commit,
+      state: 'queued', outcome: null, operationId: null, publisher: null, launchMode: effectiveMode, label: updateLabelFor(root, requestId),
+      codexOutsideWorkbench: normalized.codexOutsideWorkbench,
+      codexDeferred: null, codexStatus: null, codexDeferredReason: null, codexActualVersion: null, codexCacheIntact: null,
+      hosts: null, reason: null, launchError: null, createdAt, startedAt: null, finishedAt: null, updatedAt: createdAt,
+    });
+    writePrivateJson(indexFile, { ...index, lastSequence: sequence, byKey: { ...index.byKey, [normalized.key]: requestId }, updatedAt: createdAt });
+  }
+
+  const label = status.label ?? updateLabelFor(root, requestId);
+  const launched = launchUpdatePublisher({
+    root, requestId, requestDir: updateRequestDir(root, requestId), label, home, env,
+    nodeBin: overrides.nodeBin ?? process.execPath, updateScript: overrides.updateScript ?? fileURLToPath(import.meta.url),
+    effectiveMode, uid: overrides.uid ?? process.getuid?.() ?? 0, launchctl: overrides.launchctl ?? defaultLaunchctl,
+    continuing: action === 'continue-existing',
+  });
+  if (!launched.ok) {
+    const latest = readRegularJson(updateStatusPath(root, requestId));
+    if (!latest || latest.state === 'queued') writePrivateJson(updateStatusPath(root, requestId), { ...(latest ?? status), launchError: launched.reason, updatedAt: now() });
+    return reply(requestId, sequence, status, { code: 1, started: false, queued: true, continued: action === 'continue-existing', deduplicated: action === 'continue-existing', launchMode: launched.mode, label: launched.label ?? label, reason: launched.reason });
+  }
+  return reply(requestId, sequence, status, { code: 0, started: true, continued: action === 'continue-existing', deduplicated: action === 'continue-existing', alreadyActive: false, launchMode: launched.mode, label: launched.label ?? label, plistPath: launched.plistPath ?? null, pid: launched.pid ?? null });
+}
+
+function buildHostsSummary(installResult, { codexHome, beforeCodex, expectedVersion }) {
+  const places = Array.isArray(installResult?.places) ? installResult.places : [];
+  const claude = places.filter(p => p.kind === 'claude').map(p => ({
+    place: p.place, version: p.actual ?? null, expected: p.expected ?? expectedVersion, verified: Boolean(p.verified), folders: p.folders ?? [],
+  }));
+  const codexPlace = places.find(p => p.kind === 'codex');
+  let codex = null;
+  if (installResult?.codexDeferred === true) {
+    const after = inspectCodexLocalState(codexHome);
+    const cacheIntact = beforeCodex.cachePaths.length > 0 ? beforeCodex.cachePaths.every(dir => stat(dir)?.isDirectory()) : after.cacheIntact;
+    codex = {
+      place: after.place, status: installResult.codexStatus ?? 'deferred',
+      version: installResult.codexActualVersion ?? after.activeVersion, expected: expectedVersion,
+      cacheIntact, reason: installResult.codexDeferredReason ?? 'Codex отложен',
+    };
+  } else if (codexPlace) {
+    codex = {
+      place: codexPlace.place, status: installResult.codexStatus ?? (codexPlace.verified ? 'updated' : 'stopped'),
+      version: codexPlace.actual ?? null, expected: codexPlace.expected ?? expectedVersion,
+      verified: Boolean(codexPlace.verified), cacheIntact: true, reason: codexPlace.error ?? null,
+    };
+  }
+  const agy = installResult?.antigravity;
+  const antigravity = agy ? {
+    place: agy.place ?? null, status: agy.outcome ?? null, version: agy.actual ?? null,
+    expected: agy.expected ?? expectedVersion, verified: Boolean(agy.verified), reason: agy.reason ?? null,
+  } : null;
+  return { claude, codex, ...(antigravity ? { antigravity } : {}) };
+}
+
+export function formatUpdateSummary(status) {
+  if (!status) return 'обновление не найдено';
+  const ver = status.version ?? status.tag ?? '?';
+  if (status.state === 'active') {
+    if (status.codexDeferred === true) {
+      const codexVer = status.codexActualVersion ?? status.hosts?.codex?.version;
+      return `Mono обновлён до ${ver} (Codex отложен${codexVer ? `, остаётся на ${codexVer}` : ''})`;
+    }
+    return `Mono обновлён до ${ver}`;
+  }
+  if (status.state === 'rolled-back') return `Обновление Mono до ${ver} откатилось${status.reason ? `: ${status.reason}` : ''}`;
+  return `Обновление Mono до ${ver}: ${status.state}${status.reason ? ` (${status.reason})` : ''}`;
+}
+
+export async function runBackgroundUpdate({ root, requestId, home = os.homedir(), env = process.env }, overrides = {}) {
+  const realRoot = realOrResolved(root);
+  const statusFile = updateStatusPath(realRoot, requestId);
+  const logFile = updateLogPath(realRoot, requestId);
+  const request = readRegularJson(updateRequestPath(realRoot, requestId));
+  if (!request || request.schema !== UPDATE_REQUEST_SCHEMA || request.requestId !== requestId) {
+    return { code: 1, ok: false, state: 'failed', reason: 'запрос обновления не найден или повреждён: ' + requestId };
+  }
+  const now = overrides.now ?? (() => new Date().toISOString());
+  const clock = readMonotonicClock({ readClock: overrides.readClock });
+  const bootUuid = overrides.bootUuid ?? (clock.ok ? clock.reading.bootUuid : currentBootUuid());
+  let status = readRegularJson(statusFile) ?? {
+    schema: UPDATE_REQUEST_SCHEMA, requestId, key: request.key, sequence: request.sequence,
+    tag: request.tag, version: request.version, commit: request.commit, state: 'queued', createdAt: request.createdAt,
+  };
+  let shouldBootout = false;
+  const label = status.label ?? updateLabelFor(realRoot, requestId);
+  const plistPath = updatePlistPath(realRoot, requestId);
+
+  try {
+    if (status.state === 'active' || status.state === 'superseded') {
+      shouldBootout = true;
+      return { code: 0, ok: true, requestId, state: status.state, status, summary: formatUpdateSummary(status) };
+    }
+    const currentActive = readRegularJson(updateActivePath(realRoot));
+    if (currentActive && Number.isInteger(currentActive.sequence) && currentActive.sequence > request.sequence) {
+      status = writePrivateJson(statusFile, {
+        ...status, state: 'superseded',
+        reason: `устарел: уже активен более новый запрос ${currentActive.requestId} (seq ${currentActive.sequence})`,
+        finishedAt: now(), updatedAt: now(),
+      });
+      shouldBootout = true;
+      return { code: 0, ok: true, superseded: true, requestId, state: 'superseded', status };
+    }
+
+    // Never close someone else's still-running operation (including between readyAt and writing progress.outcome).
+    // Only close a proven-dead legacy collecting op whose progress.outcome is already written.
+    let priorOp = null;
+    try { priorOp = readOperation(realRoot); } catch { priorOp = null; }
+    if (priorOp?.open === true) {
+      const priorDead = isOperationProcessDead(priorOp, { isPidAlive: overrides.isPidAlive, currentBootUuid: bootUuid });
+      if (!priorDead) {
+        status = writePrivateJson(statusFile, {
+          ...status, state: 'waiting', operationId: priorOp.id,
+          reason: `уже выполняется операция обновления ${priorOp.id}`, updatedAt: now(),
+        });
+        appendLog(logFile, `waiting: ${status.reason}`);
+        shouldBootout = true;
+        return {
+          code: 0, ok: true, alreadyRunning: true, openOperationId: priorOp.id,
+          requestId, state: 'waiting', reason: status.reason, status, summary: formatUpdateSummary(status),
+        };
+      }
+      if (priorOp.phase === 'collecting' && priorOp.readyAt && !priorOp.collected) {
+        const tagProg = priorOp.tag ? readRegularJson(path.join(realRoot, 'landing/install', `${priorOp.tag}.progress.json`)) : null;
+        if (!tagProg || tagProg.outcome) {
+          try {
+            closeOperation(realRoot, priorOp.id, { outcome: priorOp.outcome ?? 'installed', exitKind: 'handedOver', collected: true, removeActiveFile: true });
+          } catch { /* ignore */ }
+        }
+      }
+    }
+
+    status = writePrivateJson(statusFile, {
+      ...status, state: 'preparing',
+      publisher: { pid: process.pid, procStart: processStart(process.pid), processGroup: processGroupOf(process.pid), bootUuid, mode: status.launchMode ?? 'inline', label },
+      startedAt: status.startedAt ?? now(), updatedAt: now(),
+    });
+    appendLog(logFile, `preparing ${request.tag} (seq=${request.sequence}, codexOutside=${request.codexOutsideWorkbench})`);
+
+    const resolvedHome = resolvedLocation(path.resolve(home));
+    const codexHome = request.codexHome ?? path.resolve(env.CODEX_HOME || path.join(resolvedHome, '.codex'));
+    const beforeCodex = inspectCodexLocalState(codexHome);
+    const installEnv = { ...env };
+    if (request.codexHome) installEnv.CODEX_HOME = request.codexHome;
+
+    // Keep pack-install's temporary recovery agent active on real macOS runs (never force temporaryAgent: false),
+    // and set skipCollection: true so open sessions never block the next update with EOPOPEN.
+    const installOverrides = overrides.installOverrides ?? {};
+    const extra = overrides.installInputExtra ?? {};
+    const useTemporaryAgent = process.platform === 'darwin' && installEnv.MONO_DISABLE_TEMP_AGENT !== '1' && Object.keys(installOverrides).length === 0 && extra.temporaryAgent === undefined;
+    const installInput = {
+      root: request.root, productsRoot: request.productsRoot, tag: request.tag,
+      ...(request.commit ? { commit: request.commit } : {}),
+      ...(request.repo ? { repo: request.repo } : {}),
+      ...(request.source ? { source: request.source } : {}),
+      ...(request.config ? { config: request.config } : {}),
+      ...(request.issue ? { issue: request.issue } : {}),
+      ...(request.shipCertificate ? { shipCertificate: request.shipCertificate } : {}),
+      profiles: request.profiles, removePlaces: request.removePlaces, watcherConfigs: request.watcherConfigs,
+      antigravity: request.antigravity, codexOutsideWorkbench: request.codexOutsideWorkbench,
+      codexIncompatibleWithPrior: request.codexIncompatibleWithPrior, breaking: request.breaking, wave: request.wave,
+      home: resolvedHome, env: installEnv, skipCollection: true,
+      ...(useTemporaryAgent ? { useTemporaryAgent: true } : {}),
+      ...extra,
+    };
+    const installResult = await (overrides.installPack ?? installPack)(installInput, installOverrides);
+    const hosts = buildHostsSummary(installResult, { codexHome, beforeCodex, expectedVersion: request.version });
+    const opId = installResult?.operationId ?? status.operationId ?? null;
+    const verifiedCommit = installResult?.sha ?? request.commit ?? null;
+
+    if (installResult?.outcome === 'installed') {
+      const opRecord = opId ? readOperationById(realRoot, opId) : null;
+      if (opRecord?.open === true && opRecord.readyAt) {
+        try { closeOperation(realRoot, opId, { outcome: 'installed', exitKind: 'handedOver', collected: true, removeActiveFile: true }); } catch { /* ignore */ }
+      }
+      const doneAt = now();
+      status = writePrivateJson(statusFile, {
+        ...status, state: 'active', outcome: 'installed', commit: verifiedCommit, operationId: opId,
+        codexDeferred: installResult.codexDeferred ?? null, codexStatus: installResult.codexStatus ?? null,
+        codexDeferredReason: installResult.codexDeferredReason ?? null, codexActualVersion: hosts.codex?.version ?? null,
+        codexCacheIntact: hosts.codex?.cacheIntact ?? null, hosts, reason: null, finishedAt: doneAt, updatedAt: doneAt,
+      });
+      const latestActive = readRegularJson(updateActivePath(realRoot));
+      if (!latestActive || !Number.isInteger(latestActive.sequence) || request.sequence >= latestActive.sequence) {
+        writePrivateJson(updateActivePath(realRoot), {
+          schema: UPDATE_REQUEST_SCHEMA, sequence: request.sequence, requestId, key: request.key,
+          tag: request.tag, version: request.version, commit: verifiedCommit, state: 'active', operationId: opId,
+          codexDeferred: status.codexDeferred, codexStatus: status.codexStatus, codexActualVersion: status.codexActualVersion,
+          hosts, updatedAt: now(),
+        });
+      }
+      appendLog(logFile, `active: ${formatUpdateSummary(status)}`);
+      shouldBootout = true;
+      return { code: 0, ok: true, requestId, state: 'active', status, installResult, summary: formatUpdateSummary(status) };
+    }
+
+    const mappedState = installResult?.outcome === 'waiting' ? 'waiting' : installResult?.outcome === 'rolled-back' ? 'rolled-back' : 'failed';
+    status = writePrivateJson(statusFile, {
+      ...status, state: mappedState, outcome: installResult?.outcome ?? 'stopped', operationId: opId,
+      codexDeferred: installResult?.codexDeferred ?? null, codexStatus: installResult?.codexStatus ?? null,
+      codexDeferredReason: installResult?.codexDeferredReason ?? null, codexActualVersion: hosts.codex?.version ?? null,
+      codexCacheIntact: hosts.codex?.cacheIntact ?? null, hosts, holders: installResult?.holders ?? [],
+      reason: installResult?.reason ?? `установка завершилась со статусом ${installResult?.outcome ?? 'stopped'}`,
+      finishedAt: now(), updatedAt: now(),
+    });
+    appendLog(logFile, `${mappedState}: ${status.reason}`);
+    shouldBootout = true;
+    return { code: installResult?.code ?? 1, ok: false, requestId, state: mappedState, reason: status.reason, status, installResult, summary: formatUpdateSummary(status) };
+  } catch (error) {
+    status = { ...status, state: 'failed', outcome: 'stopped', reason: error.message, finishedAt: now(), updatedAt: now() };
+    try { writePrivateJson(statusFile, status); } catch { /* best effort */ }
+    appendLog(logFile, `failed: ${error.message}`);
+    shouldBootout = true;
+    return { code: 1, ok: false, requestId, state: 'failed', status, reason: error.message, summary: formatUpdateSummary(status) };
+  } finally {
+    if (shouldBootout && (status.launchMode === 'launchd' || stat(plistPath))) {
+      try { if (stat(plistPath)) fs.unlinkSync(plistPath); } catch { /* ignore */ }
+      try {
+        bootoutLaunchdLabel(realRoot, {
+          label, opId: requestId, uid: overrides.uid ?? process.getuid?.() ?? 0,
+          launchctl: overrides.launchctl ?? defaultLaunchctl,
+          maxAttempts: overrides.maxBootoutAttempts ?? AGENT_MAX_BOOTOUT_ATTEMPTS,
+        });
+      } catch { /* best effort */ }
+    }
+  }
+}
+
+export function readBackgroundUpdateStatus(root, requestId = null) {
+  const realRoot = realOrResolved(root);
+  const targetId = requestId ?? readRegularJson(updateActivePath(realRoot))?.requestId ?? null;
+  if (!targetId) return { code: 1, found: false, state: null, reason: 'активных запросов обновления не найдено' };
+  const status = readRegularJson(updateStatusPath(realRoot, targetId));
+  if (!status) return { code: 1, found: false, requestId: targetId, state: null, reason: 'запрос обновления не найден: ' + targetId };
+  return { code: 0, found: true, requestId: status.requestId, state: status.state, summary: formatUpdateSummary(status), status };
+}
+
+export { isChatGptOrCodexProcess, inspectCodexLocalState };
+
+if (isMain(import.meta.url)) {
+  try {
+    const [command, ...rest] = process.argv.slice(2);
+    if (!command || command === '--help' || command === '-h' || rest.includes('--help') || rest.includes('-h')) {
+      console.log('pack-update.mjs <enqueue|run|status> [--root STATE] [--tag v<VERSION>] [--commit SHA] [--repo DIR | --source URL_OR_DIR] [--config FILE] [--issue KEY] [--ship-certificate FILE] [--profile DIR] [--remove-place DIR] [--watcher-config ROOT=FILE] [--codex-home DIR] [--antigravity] [--include-codex] [--detached] [--request-id ID]');
+    } else {
+      const options = parsePackCliArgs(rest);
+      const root = options.root ? path.resolve(options.root) : defaultStateRoot(os.homedir());
+      const res = command === 'enqueue'
+        ? enqueueBackgroundUpdate({ ...options, root })
+        : command === 'run'
+          ? (options.requestId ? await runBackgroundUpdate({ root, requestId: options.requestId }) : (() => { throw new Error('run требует --request-id'); })())
+          : command === 'status'
+            ? readBackgroundUpdateStatus(root, options.requestId ?? null)
+            : (() => { throw new Error(`неизвестная команда: ${command}`); })();
+      console.log(JSON.stringify(res));
+      process.exitCode = res.code;
+    }
+  } catch (error) {
+    console.log(JSON.stringify({ code: 1, ok: false, state: 'failed', reason: error.message }));
+    process.exitCode = 1;
+  }
+}

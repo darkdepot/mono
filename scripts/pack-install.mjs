@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { run, releaseGit, codexProof, codexRef, codexEntries, verifyClaudeMarketplace, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
+import { run, releaseGit, codexProof, codexRef, codexEntries, verifyClaudeMarketplace, isChatGptOrCodexProcess, inspectCodexLocalState, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
 import { readReleaseTree, verifyTree } from './pack-tree.mjs';
 export { verifyTree };
 import { recordProductCatalog } from './decision-storage.mjs';
@@ -159,7 +159,9 @@ function withInstallerSettings(options, installLock, check) {
   }, SETTINGS_LOCK_OPTIONS);
 }
 
-function checkPackReleaseVerification(options, expected, overrides = {}, { ensureTag = () => {}, requireLocalRecord = true } = {}) {
+function checkPackReleaseVerification(options, expected, overrides = {}, { ensureTag = () => {}, requireLocalRecord = true, verifiedCache = null } = {}) {
+  const cacheKey = `${expected.tag}:${expected.sha}:${requireLocalRecord ? 'local' : 'remote'}`;
+  if (verifiedCache?.has(cacheKey)) return;
   const checkReq = () => releaseVerificationRequired({
     repo: options.repo, tag: expected.tag, commit: expected.sha, root: options.root,
     githubRepo: options.githubRepo, gh: overrides.gh, env: options.env, allowLocalWithoutGithub: true,
@@ -172,7 +174,10 @@ function checkPackReleaseVerification(options, expected, overrides = {}, { ensur
     ensureTag(missing[1]);
     req = checkReq();
   }
-  if (!req.required) return;
+  if (!req.required) {
+    verifiedCache?.add(cacheKey);
+    return;
+  }
   if (requireLocalRecord) {
     try {
       readAndValidateReleaseRecord({ root: options.root, repo: options.repo, commit: expected.sha, env: options.env });
@@ -184,6 +189,7 @@ function checkPackReleaseVerification(options, expected, overrides = {}, { ensur
   if (!ghRepo) throw new Error(`не удалось определить GitHub-репозиторий для проверки статуса выпуска (${req.reason})`);
   const status = readCommitVerificationStatus(ghRepo, expected.sha, { gh: overrides.gh, env: options.env });
   if (!status.ok) throw new Error(`отсутствует зелёный статус mono/release-verification у коммита ${expected.sha} (${expected.tag}): ${status.state ?? 'нет статуса'} (${req.reason})`);
+  verifiedCache?.add(cacheKey);
 }
 
 function isRecordedDowngrade(expected, before, journal = {}) {
@@ -221,6 +227,7 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
     checkPackReleaseVerification(options, expected, overrides, {
       ensureTag: journal.ensureTag,
       requireLocalRecord: journal.requireLocalRecord ?? true,
+      verifiedCache: journal.verifiedCache ?? null,
     });
     return action(state);
   };
@@ -852,6 +859,10 @@ async function installMultiPlace(input, overrides = {}) {
     root = options.root;
     const products = path.resolve(options.productsRoot ?? path.dirname(root));
     expected = target(options.tag);
+    if (options.commit && expected.sha.toLowerCase() !== String(options.commit).toLowerCase()) {
+      throw new Error(`тег ${expected.tag} указывает на ${expected.sha}, ожидался коммит ${options.commit}`);
+    }
+    result.sha = expected.sha;
     if (path.dirname(root) !== products) throw new Error('--root must be a product under --products-root');
     const activeCodex = path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex'));
     let wb = workbenchLocation(options);
@@ -1045,7 +1056,9 @@ async function installMultiPlace(input, overrides = {}) {
         if (latestOp?.open && ((resolvedPlaces.length && (!Array.isArray(latestOp.places) || !latestOp.places.length)) || (resolvedWorkbench && !latestOp.workbench))) {
           try { updateOperation(wb.root, activeOp.id, op => { if (resolvedPlaces.length) op.places = resolvedPlaces; if (resolvedWorkbench) op.workbench = resolvedWorkbench; }); } catch { /* ignore */ }
         }
-        const hasPending = Boolean(latestOp?.selected?.sessionIds?.length) || Boolean(options.keepOpenForCollection);
+        const hasPending = options.skipCollection
+          ? false
+          : (Boolean(latestOp?.selected?.sessionIds?.length) || Boolean(options.keepOpenForCollection));
         if (latestOp?.open && !hasPending) {
           closeOperation(wb.root, activeOp.id, {
             outcome: postRes.outcome,
@@ -1678,8 +1691,9 @@ async function installMultiPlace(input, overrides = {}) {
         if (watcherPaths.has(dir) && config !== watcherPaths.get(dir))
           throw new Error('Workbench: watcher config does not match product ' + dir);
       }
+      const releaseVerificationCache = new Set();
       const admit = (action, inspections = result.places, current = before) =>
-        resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action, overrides, { baseline, progress, history, wb: Boolean(wb), ensureTag: releaseRepo.ensureTag, requireLocalRecord: Boolean(options.config || !releaseRepo.temporary) });
+        resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action, overrides, { baseline, progress, history, wb: Boolean(wb), ensureTag: releaseRepo.ensureTag, requireLocalRecord: Boolean(options.config || !releaseRepo.temporary), verifiedCache: releaseVerificationCache });
       if (options.checkAdmission) {
         admit(() => {});
         return { ...result, code: 0, outcome: 'admitted' };
@@ -2934,7 +2948,9 @@ async function installMultiPlace(input, overrides = {}) {
           await options.onAfterBanStep({ step: 'write-progress-outcome' });
         }
         if (activeOp) {
-          const hasPendingSessions = Boolean(u5Selection?.sessions?.length) || Boolean(options.keepOpenForCollection);
+          const hasPendingSessions = options.skipCollection
+            ? false
+            : (Boolean(u5Selection?.sessions?.length) || Boolean(options.keepOpenForCollection));
           // T7 (П4 = «да»): upgrade deferred Codex ONLY AFTER collection closes (`collected === true`)
           // and ONLY when zero Codex processes are running; otherwise record «Codex отложен».
           let codexUpdateMeta = {};
@@ -2944,7 +2960,7 @@ async function installMultiPlace(input, overrides = {}) {
               try {
                 const rows = host.processes();
                 return Array.isArray(rows) && rows.some(r =>
-                  r && !r.state?.startsWith('Z') && /(?:^|[\s/])codex(?:\.(?:js|mjs))?(?:\s|$)/.test(String(r.command ?? '')),
+                  r && !r.state?.startsWith('Z') && isChatGptOrCodexProcess(r.command),
                 );
               } catch {
                 return true; // fail closed: do not touch Codex if process table unreadable
@@ -3044,22 +3060,28 @@ async function installMultiPlace(input, overrides = {}) {
                   places: result.places,
                 };
               } else {
+                const codexLocal = inspectCodexLocalState(activeCodex);
                 result.codexDeferred = true;
                 result.codexStatus = 'deferred';
                 result.codexDeferredReason = 'Codex отложен';
+                if (codexLocal.activeVersion) result.codexActualVersion = codexLocal.activeVersion;
                 progress.workbench.codexDeferred = true;
                 progress.workbench.codexDeferredReason = 'Codex отложен';
+                if (codexLocal.activeVersion) progress.workbench.codexActualVersion = codexLocal.activeVersion;
                 persist();
-                codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'deferred', codexDeferredReason: 'Codex отложен', places: result.places };
+                codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'deferred', codexDeferredReason: 'Codex отложен', ...(codexLocal.activeVersion ? { codexActualVersion: codexLocal.activeVersion } : {}), places: result.places };
               }
             } else {
+              const codexLocal = inspectCodexLocalState(activeCodex);
               result.codexDeferred = true;
               result.codexStatus = 'deferred';
               result.codexDeferredReason = 'Codex отложен';
+              if (codexLocal.activeVersion) result.codexActualVersion = codexLocal.activeVersion;
               progress.workbench.codexDeferred = true;
               progress.workbench.codexDeferredReason = 'Codex отложен';
+              if (codexLocal.activeVersion) progress.workbench.codexActualVersion = codexLocal.activeVersion;
               persist();
-              codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'deferred', codexDeferredReason: 'Codex отложен', places: result.places };
+              codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'deferred', codexDeferredReason: 'Codex отложен', ...(codexLocal.activeVersion ? { codexActualVersion: codexLocal.activeVersion } : {}), places: result.places };
             }
           }
           if (!hasPendingSessions) {
@@ -3879,43 +3901,57 @@ async function isolated(argv) {
   });
 }
 
-if (isMain(import.meta.url) && !process.argv.includes('--help') && !process.argv.includes('--detach') && !process.argv.includes('--operation-status') && !process.argv.includes('--operation-id') && !process.argv.includes('--adopted-lock-id') && Number(process.env.MONO_PACK_INSTALL_PARENT) !== process.ppid) {
+const PACK_BOOL_FLAGS = new Map([
+  ['--breaking', 'breaking'],
+  ['--wave', 'wave'],
+  ['--check-admission', 'checkAdmission'],
+  ['--antigravity', 'antigravity'],
+  ['--antigravity-only', 'antigravityOnly'],
+  ['--background', 'background'],
+  ['--detach', 'detach'],
+  ['--detached', 'detached'],
+  ['--codex-outside-workbench', 'codexOutsideWorkbench'],
+  ['--codex-incompatible-with-prior', 'codexIncompatibleWithPrior'],
+]);
+const PACK_VALUE_FLAGS = new Map([
+  ['--root', 'root'], ['--repo', 'repo'], ['--source', 'source'], ['--tag', 'tag'], ['--commit', 'commit'],
+  ['--config', 'config'], ['--issue', 'issue'], ['--ship-certificate', 'shipCertificate'],
+  ['--operation-id', 'operationId'], ['--operation-status', 'operationStatus'], ['--adopted-lock-id', 'adoptedLockId'],
+  ['--agent-pid', 'agentPid'], ['--agent-start', 'agentStart'], ['--agent-group', 'agentGroup'],
+  ['--return-lock-id', 'returnLockId'], ['--mode', 'mode'], ['--products-root', 'productsRoot'],
+  ['--codex-home', 'codexHome'], ['--request-id', 'requestId'],
+]);
+
+export function parsePackCliArgs(args) {
+  const options = { profiles: [], removePlaces: [], watcherConfigs: {} };
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === '--include-codex') { options.codexOutsideWorkbench = false; continue; }
+    if (PACK_BOOL_FLAGS.has(flag)) { options[PACK_BOOL_FLAGS.get(flag)] = true; continue; }
+    if ((flag !== '--profile' && flag !== '--remove-place' && flag !== '--watcher-config' && !PACK_VALUE_FLAGS.has(flag)) || !args[i + 1] || args[i + 1].startsWith('--')) {
+      throw new Error(`invalid argument ${flag}`);
+    }
+    const value = args[++i];
+    if (flag === '--profile') options.profiles.push(value);
+    else if (flag === '--remove-place') options.removePlaces.push(value);
+    else if (flag === '--watcher-config') {
+      const separator = value.indexOf('='), wRoot = value.slice(0, separator), cfg = value.slice(separator + 1);
+      if (separator < 0 || !path.isAbsolute(wRoot) || !path.isAbsolute(cfg)) throw new Error('--watcher-config requires absolute ROOT=FILE');
+      options.watcherConfigs[path.resolve(wRoot)] = cfg;
+    } else options[PACK_VALUE_FLAGS.get(flag)] = value;
+  }
+  return options;
+}
+
+if (isMain(import.meta.url) && !process.argv.includes('--help') && !process.argv.includes('--detach') && !process.argv.includes('--background') && !process.argv.includes('--operation-status') && !process.argv.includes('--operation-id') && !process.argv.includes('--adopted-lock-id') && Number(process.env.MONO_PACK_INSTALL_PARENT) !== process.ppid) {
   const result = await isolated(process.argv.slice(2)); console.log(JSON.stringify(result)); process.exitCode = result.code;
 } else if (isMain(import.meta.url)) {
-  const args = process.argv.slice(2), options = { profiles: [], removePlaces: [], watcherConfigs: {} };
+  const args = process.argv.slice(2);
+  let options = { profiles: [], removePlaces: [], watcherConfigs: {} };
   try {
-    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--config FILE] [--issue KEY] [--ship-certificate FILE] [--check-admission] [--detach] [--operation-id ID] [--operation-status ID] [--adopted-lock-id ID] [--mode rollback] [--codex-outside-workbench] [--codex-incompatible-with-prior] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
+    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--commit SHA] [--config FILE] [--issue KEY] [--ship-certificate FILE] [--check-admission] [--background] [--detach] [--operation-id ID] [--operation-status ID] [--adopted-lock-id ID] [--mode rollback] [--codex-outside-workbench] [--include-codex] [--codex-incompatible-with-prior] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
     else {
-      for (let i = 0; i < args.length; i++) {
-        const flag = args[i];
-        if (flag === '--breaking' || flag === '--wave' || flag === '--check-admission' || flag === '--antigravity' || flag === '--antigravity-only' || flag === '--detach' || flag === '--codex-outside-workbench' || flag === '--codex-incompatible-with-prior') {
-          options[flag === '--check-admission' ? 'checkAdmission'
-            : flag === '--antigravity-only' ? 'antigravityOnly'
-              : flag === '--codex-outside-workbench' ? 'codexOutsideWorkbench'
-                : flag === '--codex-incompatible-with-prior' ? 'codexIncompatibleWithPrior'
-                  : flag.slice(2)] = true; continue;
-        }
-        if (!['--root', '--repo', '--source', '--tag', '--config', '--issue', '--ship-certificate', '--operation-id', '--operation-status', '--adopted-lock-id', '--agent-pid', '--agent-start', '--agent-group', '--return-lock-id', '--mode', '--profile', '--remove-place', '--products-root', '--watcher-config'].includes(flag) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error(`invalid argument ${flag}`);
-        const value = args[++i];
-        if (flag === '--profile') options.profiles.push(value);
-        else if (flag === '--remove-place') options.removePlaces.push(value);
-        else if (flag === '--watcher-config') {
-          const separator = value.indexOf('='), root = value.slice(0, separator), config = value.slice(separator + 1);
-          if (separator < 0 || !path.isAbsolute(root) || !path.isAbsolute(config)) throw new Error('--watcher-config requires absolute ROOT=FILE');
-          options.watcherConfigs[path.resolve(root)] = config;
-        }
-        else options[{
-          '--products-root': 'productsRoot',
-          '--ship-certificate': 'shipCertificate',
-          '--operation-id': 'operationId',
-          '--operation-status': 'operationStatus',
-          '--adopted-lock-id': 'adoptedLockId',
-          '--agent-pid': 'agentPid',
-          '--agent-start': 'agentStart',
-          '--agent-group': 'agentGroup',
-          '--return-lock-id': 'returnLockId',
-        }[flag] ?? flag.slice(2)] = value;
-      }
+      options = parsePackCliArgs(args);
       if (options.operationStatus) {
         const opRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());
         const op = readOperationById(opRoot, options.operationStatus);
@@ -3938,10 +3974,21 @@ if (isMain(import.meta.url) && !process.argv.includes('--help') && !process.argv
             ...(op.codexDeferred !== undefined ? { codexDeferred: op.codexDeferred } : {}),
             ...(op.codexStatus ? { codexStatus: op.codexStatus } : {}),
             ...(op.codexDeferredReason ? { codexDeferredReason: op.codexDeferredReason } : {}),
+            ...(op.codexActualVersion ? { codexActualVersion: op.codexActualVersion } : {}),
             holders: op.holders ?? [],
             reason: op.reason ?? null,
           }));
         }
+      } else if (options.background) {
+        const { enqueueBackgroundUpdate } = await import('./pack-update.mjs');
+        const opRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());
+        const queued = enqueueBackgroundUpdate({
+          ...options,
+          root: opRoot,
+          codexOutsideWorkbench: options.codexOutsideWorkbench !== false,
+        });
+        console.log(JSON.stringify(queued));
+        process.exitCode = queued.code;
       } else if (options.detach) {
         const opRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());
         const started = startDetachedInstall(args, {

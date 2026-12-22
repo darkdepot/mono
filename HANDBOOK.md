@@ -2023,6 +2023,18 @@ checks that a fresh `claude -p` and `codex exec` load the new version; restart
 running sessions to load new rules. Exact commands and allowed service files:
 [Plugin Updates](references/install.md#plugin-updates).
 
+`scripts/pack-update.mjs` provides on-demand background pack updates via macOS
+user-domain `launchd` (`gui/<uid>`, temporary `0600` plist inside
+`<root>/workbench/updates/requests/<requestId>/`, `bootstrap` + `kickstart`
+without `-k`, `KeepAlive.SuccessfulExit=false`, never `~/Library/LaunchAgents`,
+no Terminal windows, no 20 s sleeps, no shared Codex warmup, no separate
+`--check-admission` pass). It reuses `pack-install.mjs` serialization and crash
+recovery without adding new locks or waiting on acks, validates `--commit` for
+both `--repo` and `--source`, coalesces duplicate requests, guards `active.json`
+with a monotonic sequence, and keeps Codex separated by default (П4) so running
+ChatGPT stays open with its old cache intact. Also accessible via
+`pack-install.mjs --background`. Verified by `scripts/pack-update.test.mjs`.
+
 For Workbench the [full installer](references/install.md#mono-in-linear-workbench)
 `scripts/pack-install.mjs` handles holders, pauses and rollback. Run it even
 if the plugin caches already match. Admission alone cannot close the release.

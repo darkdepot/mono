@@ -277,6 +277,7 @@ const steps = [
   { id: "retired-adapters", weight: 1, label: "node scripts/validate-workflow.mjs --retired-adapters-only", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs", "--retired-adapters-only"] },
   { id: "release-notes", weight: 2, label: "node --test release notes fixtures", cmd: "node", cmdArgs: ["--test", "scripts/release-notes.test.mjs", "scripts/worktree-fingerprint.test.mjs"] },
   { id: "pack-release", weight: 9, label: "node --test pack release and CI verification", cmd: "node", cmdArgs: ["--test", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "scripts/verification-judge.test.mjs", "scripts/ci-verification-collector.test.mjs", "scripts/wait-round-quiet.test.mjs"] },
+  { id: "pack-update", weight: 6, label: "node --test background pack update", cmd: "node", cmdArgs: ["--test", "scripts/pack-update.test.mjs"] },
   { id: "decision-storage", weight: 3, label: "node --test decision storage and pack tree", cmd: "node", cmdArgs: ["--test", "scripts/decision-storage.test.mjs"] },
   { id: "remark-check", weight: 8, label: "node --test remark check and collector alive", cmd: "node", cmdArgs: ["--test", "scripts/remark-check.test.mjs"] },
   { id: "verify-plan", weight: 10, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
