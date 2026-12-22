@@ -2506,14 +2506,14 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
   }
   for (const check of onHead) {
     const name = checkName(check);
-    if (greptileAppCheck(check) || ignoresGreptileCheck(name, s, policy) || isBotCheck(check, s, policy) ||
-        (required.length > 0 && !required.includes(name))) {
+    if (greptileAppCheck(check) || ignoresGreptileCheck(name, s, policy) || isBotCheck(check, s, policy)) {
       excludedBotFailure ||= !greenCheck(check); continue;
     }
     const pass = check.__typename === "CheckRun"
       ? check.status === "COMPLETED" && ["SUCCESS", "SKIPPED", "NEUTRAL"].includes(check.conclusion)
       : check.__typename === "StatusContext" && check.state === "SUCCESS";
-    const nonBlocking = policy.nonBlockingChecks?.find(item => item.name === name && item.reason?.trim());
+    const nonBlocking = policy.nonBlockingChecks?.find(item => item.name === name && item.reason?.trim())
+      || (required.length > 0 && !required.includes(name));
     const terminal = check.__typename === "CheckRun" ? check.status === "COMPLETED" : ["SUCCESS", "FAILURE", "ERROR"].includes(check.state);
     const awaiting = check.__typename === "CheckRun"
       ? ["QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED"].includes(check.status)
