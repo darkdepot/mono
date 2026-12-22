@@ -3263,8 +3263,8 @@ function validateWatcherContaminationBehavior() {
       return;
     }
 
-    if (!stdout.includes("EVENT:stall MONO-101")) {
-      fail("contaminated watcher log with a live writer must still emit stall");
+    if (!stdout.includes("EVENT:deadline MONO-101")) {
+      fail("contaminated watcher log with a live writer must still emit deadline");
     }
     if (!stdout.includes("EVENT:dead MONO-102")) {
       fail("contaminated watcher log with a gone writer must still emit dead");
@@ -3484,7 +3484,7 @@ async function validateWatcherInactiveGateSpawnBehavior() {
       fail(`inactive gate-spawn watcher fixture failed to run: ${result.stderr || result.error?.message || `exit ${result.status}`}`);
       return;
     }
-    if (/EVENT:(stall|dead|spawn-fail) MONO-361\b/.test(stdout)) {
+    if (/EVENT:(deadline|dead|spawn-fail) MONO-361\b/.test(stdout)) {
       fail("fresh inactive gate-spawn registration must stay quiet during its bounded startup window");
     }
     if (!stdout.includes("EVENT:spawn-fail MONO-362")) {
@@ -3500,12 +3500,12 @@ async function validateWatcherInactiveGateSpawnBehavior() {
       fail("inactive gate-spawn registration without a readable log must emit spawn-fail");
     }
     for (const issue of ["MONO-375", "MONO-376"]) {
-      if (new RegExp(`EVENT:(stall|dead|spawn-fail) ${issue}\\b`).test(stdout)) {
+      if (new RegExp(`EVENT:(deadline|dead|spawn-fail) ${issue}\\b`).test(stdout)) {
         fail(`bounded startup must not fail before its threshold or before one-shot rescan (${issue})`);
       }
     }
     for (const issue of ["MONO-366", "MONO-367", "MONO-371"]) {
-      if (new RegExp(`EVENT:(stall|dead|spawn-fail) ${issue}\\b`).test(stdout)) {
+      if (new RegExp(`EVENT:(deadline|dead|spawn-fail) ${issue}\\b`).test(stdout)) {
         fail(`startup without thread.started must remain bounded during its window (${issue})`);
       }
     }
@@ -3570,7 +3570,7 @@ async function validateWatcherInactiveGateSpawnBehavior() {
     if (!sentinelObserved) {
       fail("incremental startup fixture did not observe the post-update sentinel scan");
     }
-    if (/EVENT:(stall|dead|spawn-fail) MONO-372\b/.test(incrementalOutput)) {
+    if (/EVENT:(deadline|dead|spawn-fail) MONO-372\b/.test(incrementalOutput)) {
       fail("bounded incremental log scanning must still discover a later thread.started event");
     }
   } finally {
@@ -3867,11 +3867,11 @@ async function validateWatcherV3Behavior() {
       fail(`watcher report suppression fixtures failed to run: ${result.stderr || `exit ${result.status}`}`);
     } else {
       for (const issue of ["MONO-210", "MONO-211", "MONO-212"]) {
-        if (new RegExp(`EVENT:(stall|dead) ${issue}\\b`).test(result.stdout)) {
+        if (new RegExp(`EVENT:(deadline|dead) ${issue}\\b`).test(result.stdout)) {
           fail(`watcher correlated fresh report must suppress every liveness branch (${issue})`);
         }
       }
-      if (!result.stdout.includes("EVENT:stall MONO-213")) {
+      if (!result.stdout.includes("EVENT:deadline MONO-213")) {
         fail("watcher wrong issue/stage report must not suppress the named stall event");
       }
       if (!/EVENT:dead MONO-214\b.*writer pid .* is gone/.test(result.stdout)) {
@@ -4814,7 +4814,7 @@ function validateWatcherGateAckBehavior() {
       ["MONO-302", "valid blocked ack awaiting its stage report"],
       ["MONO-348", "valid blocked-subset ack awaiting its stage report"],
     ]) {
-      if (new RegExp(`EVENT:(stall|dead) ${issue}\\b`).test(stdout)) {
+      if (new RegExp(`EVENT:(deadline|dead) ${issue}\\b`).test(stdout)) {
         fail(`a fresh usable gate-ack in the ${label} must suppress stall and dead for that worker`);
       }
     }
@@ -6479,7 +6479,7 @@ const STRING_PINS = [
   ["references/review-rubric.md","`advisory-ready`"],
   ["references/review-rubric.md","`needs-fixes`"],
   ["references/review-rubric.md","`blocked`"],
-  ["references/orchestration-delivery.md","EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>"],
+  ["references/orchestration-delivery.md","EVENT:<deadline|wait-done|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>"],
   ["references/orchestration.md","`recorded-late`"],
   ["skills/design/references/approval.md", "mono-design: approved"],
   ["skills/design/references/drawing.md", "«Утверждено»"],
@@ -7018,7 +7018,7 @@ const MACHINE_TOKENS = new Set([
   "Documentation workflow",
   "Drift candidate:",
   "EVENT:",
-  "EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>",
+  "EVENT:<deadline|wait-done|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>",
   "Exit disposition:",
   "Expansion destination:",
   "Frozen slice disposition:",

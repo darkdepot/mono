@@ -5,7 +5,7 @@ import { powerEvents, awakeWindow } from './qa-sleep.mjs';
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
 // stable line per worker liveness event to stdout:
 //
-//   <ISO time> EVENT:<stall|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
+//   <ISO time> EVENT:<deadline|wait-done|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
 //
 // Checks per scan (log checks apply only to Issues present in workers.json,
 // the active registry; logs of retired Issues are history and are skipped
@@ -60,6 +60,7 @@ import process from "node:process";
 import { validatePhase, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
 import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheckRequestFile, LIVE_RUN_WAIT, liveRunRequestHeads, readLiveRun } from "./review-rounds.mjs";
 import { DEATH_EXITS, recordWorkerDeath } from "./orchestrator/worker-deaths.mjs";
+import { appendEvent, scanWaits } from "./orchestrator/wait.mjs";
 import { confirmedShip, effectivePins } from "./orchestrator/command-state.mjs";
 import { recordGreenShip } from "./late-pr-remarks.mjs";
 import { issuePasses, progressStop } from "./gate.mjs";
@@ -110,7 +111,7 @@ function usage(exitCode = 2) {
   console.error("");
   console.error("Watch an orchestrator mailbox root (logs/, reports/, workers.json) and");
   console.error("print one line per worker liveness event to stdout:");
-  console.error("  <ISO time> EVENT:<stall|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
+  console.error("  <ISO time> EVENT:<deadline|wait-done|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
   console.error("");
   console.error("Options:");
   console.error("  --root <dir>        Orchestrator root, e.g. ~/.mono-agent-workflow/orchestrator/<product> (required)");
@@ -241,6 +242,7 @@ function emitEvent(event, issueKey, detail, dedupKey, nowMs, repeatSec = args.re
   emittedAt.set(dedupKey, nowMs);
   lastEventAtMs = nowMs;
   console.log(`${new Date(nowMs).toISOString()} EVENT:${event} ${issueKey} ${detail}`);
+  try { appendEvent(args.root, { event, target: issueKey, detail, nowMs }); } catch {}
 }
 
 function truncateForDetail(text) {
@@ -1026,7 +1028,7 @@ function emitDeliveryWarnings(entry, gateAck, nowMs) {
     if (nowMs - since >= interval) {
       const events = powerEvents();
       if (awakeWindow(since, nowMs, events).ms >= interval)
-        emitEvent("warning", entry.issue, `ackWaitSec exceeded; waiting for lifecycle read-back; ${awakeWindow(start, nowMs, events).text}`, key, nowMs, 0);
+        emitEvent("deadline", entry.issue, `ackWaitSec exceeded; waiting for lifecycle read-back; ${awakeWindow(start, nowMs, events).text}`, key, nowMs, 0);
     }
   }
   const file = path.join(args.root, "reports", `${entry.issue}-ship-wait-a${entry.attempt}.json`);
@@ -1313,10 +1315,10 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
     emitDeath("dead", log.issue, detail, registryEntry, log.filePath, nowMs);
   } else {
     emitEvent(
-      "stall",
+      "deadline",
       log.issue,
       `log ${log.name} last event ${ageSec}s ago (stall threshold ${args.stallSec}s)`,
-      `stall:${log.name}`,
+      `deadline:${log.name}`,
       nowMs
     );
   }
@@ -1595,6 +1597,11 @@ function scan() {
     if (!waitingOnPhase?.waiting) checkLog(attemptLog, gateAck, report, registry, nowMs, waitingOnPhase?.pending, waitingOnPhase?.latest ?? null);
   }
   checkRegistry(registry, nowMs);
+  try {
+    scanWaits(args.root, nowMs, {
+      emit: (event, target, detail) => emitEvent(event, target, detail, `wait:${event}:${target}`, nowMs, Infinity),
+    });
+  } catch (error) { warnOnce(`waits scan: ${error.message}`); }
   checkIdle(registrySnapshot, controlState, nowMs);
   if (!args.once && oneShotNeedsRescan && !immediateScanScheduled) {
     immediateScanScheduled = true;
