@@ -567,6 +567,7 @@ export async function runDeploy(command, request, clock = {}) {
           run.outcome = buildAutoCloseOutcome(run, corrected);
           run.closedAt = now();
           if (run.targets.some(target => target.recipe.kind === 'none')) run.autoClosed = 'none';
+          else if (run.targets.every(target => target.recipe.kind === 'pack')) run.autoClosed = 'pack';
           persist();
         }
         return { state: run.landing && run.landing.code !== 0 && !corrected ? 'waiting-validation' : 'merged', head: run.head, merge: run.merge, landing: run.landing,
@@ -813,8 +814,15 @@ export async function runDeploy(command, request, clock = {}) {
     // An ungated outcome is read again: an on-request pass finished after the closeout still brings its lists.
     const upgradingNone = run.autoClosed === 'none'
       && ((command === 'check' && request.surface === 'none') || (command === 'outcome' && run.noneCheckRecorded));
+    const upgradingPack = run.autoClosed === 'pack' && command === 'outcome' && Boolean(request.packResult);
+    if (upgradingPack) {
+      delete run.closedAt; delete run.outcome; delete run.autoClosed; run.release = true; persist();
+    }
     if (run.closedAt && !upgradingNone) {
-      if (command === 'outcome') refreshUngated();
+      if (command === 'outcome') {
+        if (run.autoClosed === 'pack') { delete run.autoClosed; persist(); }
+        refreshUngated();
+      }
       if (run.outcome?.qa && run.outcome.qa.state !== 'not-connected') return { state: 'closed', ...run.outcome };
       // An ungated outcome is never taken from the cache: a pass finished later brings its lists, one started later none.
       const { qa: _cached, ...rest } = run.outcome ?? {};
@@ -1486,6 +1494,7 @@ export async function runDeploy(command, request, clock = {}) {
         };
         run.closedAt = now();
         if (run.targets.some(target => target.recipe.kind === 'none')) run.autoClosed = 'none';
+        else if (run.targets.every(target => target.recipe.kind === 'pack')) run.autoClosed = 'pack';
         closedMeta = { closed: true, closedAt: run.closedAt, outcome: run.outcome.outcome };
       }
       write(run, logged);
