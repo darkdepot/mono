@@ -363,8 +363,8 @@ function ancestors(chain, budget, session, cwd) {
       try { file = executable(pid, comm, run); }
       catch (error) {
         // A terminal higher up can still prove CLI origin. Never hand a
-        // partial chain to registration when host selection finds a worker
-        // (checked once a worker is reached above).
+        // partial chain to registration when host selection finds a worker.
+        if (session) throw error;
         if (!unresolved || error instanceof ProcessTimeout) unresolved = error;
       }
     }

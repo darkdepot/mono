@@ -499,13 +499,15 @@ if (options.collect) {
   for (const id of seenUnits.keys()) if (!expected.units.some((unit) => unit.id === id)) problems.push(`check ${id}: not in the plan`);
   problems.push(...shardProblems(expected.units, seenUnits));
   const timed = [...seenUnits.values()].filter((unit) => Number.isFinite(unit.ms)).sort((left, right) => right.ms - left.ms);
-  for (const unit of timed) console.log(`${(unit.ms / 1000).toFixed(1).padStart(7)}s  machine ${unit.machine}  ${unit.id}`);
+  const outputLines = timed.map((unit) => `${(unit.ms / 1000).toFixed(1).padStart(7)}s  machine ${unit.machine}  ${unit.id}`);
   if (problems.length) {
-    console.log(`Verification failed: ${problems.length} problem(s) across ${expected.machines} machines.`);
-    for (const problem of problems) console.log(`  ${problem}`);
+    outputLines.push(`Verification failed: ${problems.length} problem(s) across ${expected.machines} machines.`);
+    for (const problem of problems) outputLines.push(`  ${problem}`);
+    fs.writeSync(1, `${outputLines.join("\n")}\n`);
     process.exit(1);
   }
-  console.log(`Verification passed (${expected.units.length} checks on ${expected.machines} machines${expected.scope === "docs-only" ? ", scope docs-only" : ""}, commit ${sha}).`);
+  outputLines.push(`Verification passed (${expected.units.length} checks on ${expected.machines} machines${expected.scope === "docs-only" ? ", scope docs-only" : ""}, commit ${sha}).`);
+  fs.writeSync(1, `${outputLines.join("\n")}\n`);
   process.exit(0);
 }
 

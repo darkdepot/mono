@@ -3633,6 +3633,7 @@ Use focused checks while editing:
 
 ```bash
 node --test scripts/qa-certificate.test.mjs scripts/qa-evals.test.mjs scripts/project-config.test.mjs scripts/landing-drain.test.mjs
+node scripts/validate-workflow.mjs --fast
 node scripts/validate-workflow.mjs --handbook-only
 node scripts/validate-workflow.mjs --model-policy-fixtures
 node scripts/read-budget.mjs
