@@ -63,7 +63,6 @@ export function buildPack(copy, configFile, mcpFile, probeHome) {
     ['return { command: "claude", args, stdin: prompt };', 'return { command: "claude", args, stdin: "" };'],
     ['[{ serverName: USER_SERVER }]', '[{ serverName: ' + escaped(name) + ' }]'],
     ['const server = linearServer(entry.linearPath);', 'const server = ' + escaped({ name, prefix: probeMcpPrefix }) + ';'],
-    ['const allowed = allowedLinearTools(entry.linearPath), missing', 'const allowed = [' + readIssue + '], missing'],
     // The isolated wall probe supplies its single test connection and checks its own startup inventory.
     ['linearWrites: true, resolveLinearPath, resolveClaudeLinear, legacyLinearPath: Object.freeze({ kind: "none" }), mcpConfig,',
       'linearWrites: true, resolveLinearPath: () => ({ kind: "mcp", scope: "user" }), legacyLinearPath: Object.freeze({ kind: "none" }), mcpConfig: () => JSON.parse(fs.readFileSync(' + escaped(mcpFile) + ', "utf8")),'],

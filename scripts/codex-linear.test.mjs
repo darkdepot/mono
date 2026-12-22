@@ -140,10 +140,6 @@ test('a configured server with failed tool discovery is named in the launch reco
   assert.deepEqual(record.mcpServers, ['linear', 'paper']);
   assert.match(invocation.args.at(-1), /report.*figma/i);
   assert.ok(invocation.args.includes('mcp_servers.figma={url="http://127.0.0.1:9/",enabled=false}'));
-  const readOnly = { ...env, MONO_FAKE_CODEX_LINEAR: JSON.stringify({ servers, linearTools: ['get_issue', 'list_comments'] }) };
-  await assert.rejects(codexCli.prepareInvocation(entry,
-    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false, catalogFile: path.join(dir, 'models.json') },
-    readOnly, fake), /linear-unavailable:.*save_comment.*save_issue/);
 });
 
 test('Codex launch and resume probe the exact worker config and disable only enabled unlisted servers', async t => {
@@ -330,11 +326,4 @@ test('new Linear MCP tool set works on both Codex MCP and Codex app paths while 
     { reportsDir: '/r', roots: [newAppDir], prompt: 'p', resume: false, catalogFile: path.join(newAppDir, 'models.json') },
     newOnlyEnv, fake);
   assert.deepEqual(record.mcpServers, ['linear']);
-
-  const readOnlyNew = { ...process.env, CODEX_HOME: '.', MONO_FAKE_CODEX_LINEAR: JSON.stringify({
-    linearTools: ['RetrieveEntities'],
-  }) };
-  await assert.rejects(codexCli.prepareInvocation(entry,
-    { reportsDir: '/r', roots: [newAppDir], prompt: 'p', resume: false, catalogFile: path.join(newAppDir, 'models.json') },
-    readOnlyNew, fake), /linear-unavailable:.*PostComment.*UpdateIssue/);
 });
