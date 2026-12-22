@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode, shipBotChecks, stateRoot, resolvedLocation } from './runtime.mjs';
 import { protectedInput, protectedLocation, workerGrants } from './decision-storage.mjs';
 import { submitRemarks, checkedRemarks, decisions, withRemarkLock, readRegularJson } from './remark-check.mjs';
-import { verifyPreflight, ignoresGreptileCheck, lateFixReceipt, latestChecksForHead, readShipSnapshot, requiredShipChecks, shipPolicyAtBase } from './gate.mjs';
+import { verifyPreflight, ignoresGreptileCheck, isBotCheck, lateFixReceipt, latestChecksForHead, readShipSnapshot, requiredShipChecks, shipPolicyAtBase } from './gate.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { effectivePins, pinnedShipPolicy } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
@@ -223,11 +223,11 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
     headless: !/^[a-f0-9]{40}$/.test(comment.head ?? ''), digest: digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }) });
   for (const comment of issueComments.filter(owner)) remarks.push({ id: remarkId(comment.node_id), source: 'owner', file: '(pr)', line: 1, title: firstLine(comment.body),
     body: clip(comment.body, 4000), urgent: false, head, digest: digest({ body: comment.body, updatedAt: comment.updated_at ?? null }) });
+  const requiredSet = new Set(requiredShipChecks(snapshot, policy));
   for (const check of latestChecksForHead(snapshot.checks ?? [], head)) {
+    if (!isBlockingCheck(check, snapshot, policy, requiredSet)) continue;
     const name = checkName(check);
-    if (greptileAppCheck(check) || ignoresGreptileCheck(name, snapshot, policy)) continue;
-    const failed = check.__typename === 'StatusContext' ? ['FAILURE', 'ERROR'].includes(check.state) : check.status === 'COMPLETED' && FAILED_RUNS.includes(check.conclusion);
-    if (failed) remarks.push({ id: remarkId(`ci:${name}`), source: 'ci', file: '(pr)', line: 1, title: `CI check failed: ${name}`,
+    if (checkIsFailed(check)) remarks.push({ id: remarkId(`ci:${name}`), source: 'ci', file: '(pr)', line: 1, title: `CI check failed: ${name}`,
       body: clip(`${name}: ${check.conclusion ?? check.state}${check.targetUrl ? ` ${check.targetUrl}` : ''}`, 4000), urgent: false, head,
       digest: digest({ name, conclusion: check.conclusion ?? check.state, head }) });
   }
@@ -332,31 +332,43 @@ const checkIsFailed = check => check.__typename === 'StatusContext'
   ? ['FAILURE', 'ERROR'].includes(check.state)
   : check.status === 'COMPLETED' && FAILED_RUNS.includes(check.conclusion);
 
+const isBlockingCheck = (check, snapshot, policy = {}, requiredSet = new Set()) => {
+  const name = checkName(check);
+  if (greptileAppCheck(check) || ignoresGreptileCheck(name, snapshot, policy)) return false;
+  if (requiredSet.size) return requiredSet.has(name);
+  if (isBotCheck(check, snapshot, policy)) return false;
+  if ((policy.nonBlockingChecks ?? []).some(item => item?.name === name)) return false;
+  return true;
+};
+
 // Single-read draft-exit check evaluation using the latest check event per name on HEAD.
-// Respects host required checks; ignores optional Greptile checks; never polls in a second loop.
+// Only required checks (or non-bot CI checks when no required checks exist) may block.
+// Required checks that have not started yet on Draft (e.g. ready_for_review triggers) are
+// deferred so Ready can trigger them; evaluateShip() still enforces them before merge.
 export function requiredReadyState({ snapshot, head, policy = {}, ciCheck }) {
   const required = [...new Set([ciCheck, ...requiredShipChecks(snapshot, policy)].filter(Boolean))];
-  const onHead = latestChecksForHead(snapshot.checks ?? [], head).filter(check => {
-    const name = checkName(check);
-    return !greptileAppCheck(check) && !ignoresGreptileCheck(name, snapshot, policy);
-  });
-  const failed = new Set(), pending = new Set(), missing = new Set();
+  const requiredSet = new Set(required);
+  const onHead = latestChecksForHead(snapshot.checks ?? [], head);
+  const failed = new Set(), pending = new Set(), deferred = new Set();
   for (const check of onHead) {
+    if (!isBlockingCheck(check, snapshot, policy, requiredSet)) continue;
     const name = checkName(check);
     if (checkIsFailed(check)) failed.add(name);
+    else if (checkIsPending(check)) pending.add(name);
+    else if (!checkIsPassing(check)) failed.add(name);
   }
   for (const name of required) {
-    const matches = onHead.filter(check => checkName(check) === name);
-    if (!matches.length) { missing.add(name); continue; }
+    const matches = onHead.filter(check => checkName(check) === name && !greptileAppCheck(check));
+    if (!matches.length) { deferred.add(name); continue; }
     if (matches.some(checkIsFailed)) { failed.add(name); continue; }
     if (matches.some(checkIsPending)) { pending.add(name); continue; }
     if (!matches.every(checkIsPassing)) failed.add(name);
   }
   return {
-    ok: failed.size === 0 && pending.size === 0 && missing.size === 0,
+    ok: failed.size === 0 && pending.size === 0,
     failed: [...failed],
     pending: [...pending],
-    missing: [...missing],
+    deferred: [...deferred],
     required,
   };
 }
@@ -365,12 +377,8 @@ export function checkReadyChecks({ snapshot, head, policy = {}, ciCheck }) {
   requireThat(snapshot.head === head, `PR head moved: ${snapshot.head}`);
   const state = requiredReadyState({ snapshot, head, policy, ciCheck });
   if (state.failed.length) throw new Error(`stays draft: failed CI on head: ${state.failed.join(', ')}`);
-  if (state.pending.length || state.missing.length) {
-    const parts = [
-      state.pending.length ? `pending: ${state.pending.join(', ')}` : '',
-      state.missing.length ? `missing: ${state.missing.join(', ')}` : '',
-    ].filter(Boolean);
-    throw new Error(`stays draft: required CI checks not green on head (${parts.join('; ')})`);
+  if (state.pending.length) {
+    throw new Error(`stays draft: required CI checks not green on head (pending: ${state.pending.join(', ')})`);
   }
   return state;
 }
@@ -568,18 +576,18 @@ async function main(argv) {
       const ciPin = attemptPins?.ciVerification ?? null;
       const blockers = readyBlockers({ head: args.head, remarks: context.remarks.filter(item => !context.carried.has(item)), sent: request.prRemarks ?? [], check });
       requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
-      if (ciPin) checkReadyChecks({ snapshot: context.snapshot, head: args.head, policy: context.policy, ciCheck: ciPin.check });
+      const readyState = ciPin ? checkReadyChecks({ snapshot: context.snapshot, head: args.head, policy: context.policy, ciCheck: ciPin.check }) : null;
       withRemarkLock(request.pins, () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }));
-      return console.log(JSON.stringify({ ready: true, head: args.head }));
+      return console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState?.deferred?.length ? { awaitingAfterReady: readyState.deferred } : {}) }));
     }
     const found = await snapshotFor(null);
     requireThat(found.snapshot.head === args.head, `PR head moved: ${found.snapshot.head}`);
     const remarks = collectRemarks({ ...found, policy: {} }).filter(item => item.source === 'ci' || item.source === 'owner');
     const blockers = readyBlockers({ head: args.head, remarks });
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
-    checkReadyChecks({ snapshot: found.snapshot, head: args.head, policy: {} });
+    const readyState = checkReadyChecks({ snapshot: found.snapshot, head: args.head, policy: {} });
     leaveDraft({ repo: args.repo, pr: args.pr, head: args.head });
-    return console.log(JSON.stringify({ ready: true, head: args.head }));
+    return console.log(JSON.stringify({ ready: true, head: args.head, ...(readyState.deferred.length ? { awaitingAfterReady: readyState.deferred } : {}) }));
   }
   if (command === 'report') {
     const snapshot = readShipSnapshot(args.repo, Number(args.pr));

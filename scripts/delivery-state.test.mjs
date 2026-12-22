@@ -304,6 +304,37 @@ test('ship-green-certificate: publication and landing share issue/head/PR valida
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('MONO-1085 regression: certificate-less green Ship report (prReport) passes confirmedShip, attemptDeployContext, and landedShip', async () => {
+  const { confirmedShip, attemptDeployContext, landedShip } = await import('./orchestrator/command-state.mjs');
+  const { shipReportFromPr } = await import('./ship-certificate.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-pr-report-'));
+  const head = 'c'.repeat(40), issue = 'MONO-1085';
+  const entry = { issue, attempt: 1, stage: 'mono-deliver', packVersion: 'test', surfaceRevision: 4,
+    worktree: root, config: path.join(root, 'config.json'), spawned_at: new Date(Date.now() - 1000).toISOString(), pinsVersion: 0 };
+  fs.writeFileSync(entry.config, JSON.stringify({}));
+  const file = phase => path.join(root, 'reports', `${issue}-phase-${phase}.json`);
+  const candidate = phase => ({ ...entry, phase, sequence: 1, kind: 'phase', head,
+    linear_mutations_pending: [], capsule: { phase, head, open_queue: [], decisions: [], writable_roots: [root] } });
+  try {
+    // Code -> Ship directly (no preflight phase, no manual certificate).
+    publishPhase(candidate('code'), file('code'));
+    const prReport = shipReportFromPr({ repo: 'owner/repo', number: 162, issue, head, snapshot: { head, checks: [], threads: [], botComments: [], mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE' } });
+    const published = publishPhase({ ...candidate('ship'), status: 'green', prReport }, file('ship'));
+    const pinsFile = path.join(root, 'dispatch', `${issue}-a1`, 'pins.json');
+    fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+    fs.writeFileSync(pinsFile, JSON.stringify({ baseRef: 'origin/main' }));
+    entry.pins = { file: pinsFile, digest: createHash('sha256').update(fs.readFileSync(pinsFile)).digest('hex') };
+    fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ [issue]: entry }));
+    const confirmed = confirmedShip(root, entry);
+    assert.equal(confirmed.report.head, head);
+    assert.equal(confirmed.report.certificate, undefined);
+    const ctx = attemptDeployContext(root, entry, published);
+    assert.equal(ctx.repo, 'owner/repo');
+    assert.equal(ctx.pr, 162);
+    assert.deepEqual(landedShip(root, entry), { repo: 'owner/repo', pr: 162, head, branch: 'main' });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('ship certificate reads the same fields in the folded two-zone record and the older bare block (MONO-559)', async () => {
   const { validateShipCertificate } = await import('./ship-certificate.mjs');
   const head = 'a'.repeat(40), block = `mono-ship green certificate\nShip: green\nIssue(s): MONO-559\nHead SHA: ${head}\nPR: https://github.com/owner/repo/pull/7\nБот: молчал\nNext: mono:deploy`;

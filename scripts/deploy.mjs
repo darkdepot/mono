@@ -8,7 +8,7 @@ import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { readOperationById } from './workbench-operation.mjs';
 import { validateDeployConfig, affected } from './deploy-config.mjs';
-import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
+import { shipBinding, shipCertificateCore } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck, lateFixReceipt } from './gate.mjs';
 import { applyGreptileObservations } from './greptile-ship.mjs';
 import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
@@ -40,7 +40,11 @@ function requireCurrentAttempt(request) {
   try { ({ report } = confirmedShip(request.root, entry)); }
   catch (error) { need(false, `no confirmed green Ship of attempt ${number}: ${error.message}; PR stays open`); }
   need(report.head === request.head, `confirmed Ship of attempt ${number} is on ${report.head}, not this head; PR stays open`);
-  need(shipCertificateCore(report.certificate) === request.certificate, `certificate differs from the confirmed Ship of attempt ${number}; PR stays open`);
+  if (report.certificate !== undefined) {
+    need(shipCertificateCore(report.certificate) === request.certificate, `certificate differs from the confirmed Ship of attempt ${number}; PR stays open`);
+  } else {
+    need(shipBinding(report, request.repo).pr === shipBinding(request, request.repo).pr, `PR differs from the confirmed Ship of attempt ${number}; PR stays open`);
+  }
   return entry;
 }
 
@@ -318,9 +322,10 @@ export async function runDeploy(command, request, clock = {}) {
     // MONO-529 (review 4): repaying an owed state advance accepts the recorded merge after a later change of the deploy block.
     const repaying = command === 'merge' && run?.merge && run.qaRevision === null;
     if (run) need(run.repo === request.repo && run.issue === request.issue && run.head === request.head && (repaying || canonical(run.config) === canonical(deploy)), 'run/config identity changed');
-    if (run && !(command === 'merge' && run.supersededBy && !run.merge) && request.certificate !== undefined) {
-      const certBinding = validateShipCertificate({ issue: request.issue, head: request.head, certificate: request.certificate }, request.repo);
-      need(run.pr === certBinding.pr, `run belongs to another PR (#${run.pr}, Ship certificate is PR #${certBinding.pr})`);
+    if (run && !(command === 'merge' && run.supersededBy && !run.merge) &&
+        (request.certificate !== undefined || request.pr !== undefined || request.prReport !== undefined)) {
+      const certBinding = shipBinding({ issue: request.issue, head: request.head, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo }, request.repo);
+      need(run.pr === certBinding.pr, `run belongs to another PR (#${run.pr}, ${request.certificate !== undefined ? 'Ship certificate' : 'Ship report'} is PR #${certBinding.pr})`);
     }
     const isPackRelease = () => {
       if (request.packRelease === true || run?.release === true) return true;
@@ -477,7 +482,7 @@ export async function runDeploy(command, request, clock = {}) {
       while (project(target).autoAssignCustomDomains !== expected) { need(now() < deadline, 'rollback file and Vercel disagree'); await sleep(Math.min(1_000, deadline - now())); }
     };
     if (command === 'merge') {
-      const binding = validateShipCertificate({ issue: request.issue, head: request.head, certificate: request.certificate }, request.repo);
+      const binding = shipBinding({ issue: request.issue, head: request.head, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo }, request.repo);
       const pr = gh(`repos/${request.repo}/pulls/${binding.pr}`);
       if (request.alreadyMerged) need(pr.merged === true, `PR #${binding.pr} is not merged yet; --already-merged only records an already-merged PR`);
       need(pr.head?.sha === request.head, pr.merged
@@ -1505,7 +1510,7 @@ export function requestFromAttempt({ root, issue, attempt, config, repo, already
     repo: resolved.repo,
     issue,
     head: report.head,
-    certificate: report.certificate,
+    ...(report.certificate !== undefined ? { certificate: report.certificate } : { pr: resolved.pr, ...(report.prReport ? { prReport: report.prReport } : {}) }),
     workerAttempt: attempt,
     ...(resolved.release ? { packRelease: true } : {}),
     ...(alreadyMerged ? { alreadyMerged: true } : {}),

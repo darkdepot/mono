@@ -162,7 +162,7 @@ async function main() {
       const { confirmedShip, effectivePins, retireState } = await import('./orchestrator/command-state.mjs');
       const { readShipSnapshot, lateFixReceipt } = await import('./gate.mjs');
       const { applyGreptileObservations } = await import('./greptile-ship.mjs');
-      const { validateShipCertificate } = await import('./ship-certificate.mjs');
+      const { shipBinding: resolveShipBinding } = await import('./ship-certificate.mjs');
       const { greenShipHistory, writeAccess } = await import('./late-pr-remarks.mjs');
       const binding = { root: args.root, issue: args.issue, attempt: Number(args.attempt), repo: args.repo, pr: Number(args.pr) };
       const input = { id: args.remark, kind: args.class, head: args.head, reason: args.reason };
@@ -177,7 +177,7 @@ async function main() {
         let fixedHead;
         if (input.kind === 'fixed') {
           const { report } = confirmedShip(binding.root, entry);
-          const ship = validateShipCertificate(report, binding.repo);
+          const ship = resolveShipBinding(report, binding.repo);
           requireThat(ship.pr === binding.pr, 'this attempt shipped another PR');
           fixedHead = report.head;
         } else {

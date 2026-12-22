@@ -460,15 +460,14 @@ test("MONO-1085 / MONO-888: draft-exit check (checkReadyChecks) evaluates latest
     /stays draft: failed CI on head: validate/,
   );
 
-  assert.throws(
-    () => checkReadyChecks({
-      head,
-      ciCheck: "validate",
-      policy: {},
-      snapshot: { head, checks: [] },
-    }),
-    /stays draft: required CI checks not green on head \(missing: validate\)/,
-  );
+  const deferred = checkReadyChecks({
+    head,
+    ciCheck: "validate",
+    policy: {},
+    snapshot: { head, checks: [] },
+  });
+  assert.equal(deferred.ok, true);
+  assert.deepEqual(deferred.deferred, ["validate"]);
 });
 
 test("MONO-888: worker contract, deliver skill, dispatch template, HANDBOOK and UPGRADING align on quiet wait for all 3 transports", () => {

@@ -5,7 +5,7 @@ import { commandFlags, allowedFlags, sha256File } from './command-state.mjs';
 import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
 import { readGateConfig } from '../settings.mjs';
 import { acceptScreenRemark, polishRemarks, readRemarks } from '../qa-remarks.mjs';
-import { validateShipCertificate } from '../ship-certificate.mjs';
+import { shipBinding } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun } from '../review-rounds.mjs';
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
 import { activeClaudeQaPublication, beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, qaPublicationPrompt, readQaLaunch } from '../qa-publication.mjs';
@@ -26,7 +26,7 @@ export function prepareQa({ root, config, issue, head, shipReport }) {
   if (!qaRecipeSource(config)) return qaDeliveryState({ root, config, issue, head });
   const report = readJson(shipReport);
   if (report.issue !== issue || report.head !== head) throw new Error('QA: current issue/PR head differs from ship');
-  validateShipCertificate(report);
+  shipBinding(report);
   return requireQaPassed({ root, config, issue, head, shipCertificate: report.certificate });
 }
 

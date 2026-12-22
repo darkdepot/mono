@@ -695,7 +695,7 @@ test("MONO-1085 / MONO-885 U9: ship-pr.mjs ready evaluates latest HEAD checks on
     ciCheck: "validate",
   });
   assert.equal(passState.ok, true);
-  assert.deepEqual(passState.missing, []);
+  assert.deepEqual(passState.deferred, []);
 
   // 2. Latest event for HEAD wins (earlier red superseded by later green); single check, no poll loop.
   const rerunPassed = checkReadyChecks({
@@ -710,7 +710,7 @@ test("MONO-1085 / MONO-885 U9: ship-pr.mjs ready evaluates latest HEAD checks on
   });
   assert.equal(rerunPassed.ok, true);
 
-  // 3. Pending or missing required check (or only on older head) refuses immediately without polling.
+  // 3. Pending required check refuses immediately without polling; absent required check (e.g. ready_for_review) is deferred for merge gate.
   assert.throws(
     () => checkReadyChecks({
       snapshot: makeSnap([checkRun("validate", { status: "IN_PROGRESS" }), checkRun("ship-req", { conclusion: "SUCCESS" })]),
@@ -718,25 +718,32 @@ test("MONO-1085 / MONO-885 U9: ship-pr.mjs ready evaluates latest HEAD checks on
     }),
     /stays draft: required CI checks not green on head \(pending: validate\)/,
   );
-  assert.throws(
-    () => checkReadyChecks({
-      snapshot: makeSnap([checkRun("validate", { conclusion: "SUCCESS", sha: older }), checkRun("ship-req", { conclusion: "SUCCESS" })]),
-      head, policy: {}, ciCheck: "validate",
-    }),
-    /stays draft: required CI checks not green on head \(missing: validate\)/,
-  );
+  const deferredOnOldHead = checkReadyChecks({
+    snapshot: makeSnap([checkRun("validate", { conclusion: "SUCCESS", sha: older }), checkRun("ship-req", { conclusion: "SUCCESS" })]),
+    head, policy: {}, ciCheck: "validate",
+  });
+  assert.equal(deferredOnOldHead.ok, true);
+  assert.deepEqual(deferredOnOldHead.deferred, ["validate"]);
 
-  // 4. Red check on head refuses immediately.
+  // 4. Optional red check on head does not block leaving Draft when required checks are green; required red check does block.
+  const optionalRedPassed = checkReadyChecks({
+    snapshot: makeSnap([
+      checkRun("validate", { conclusion: "SUCCESS" }),
+      checkRun("ship-req", { conclusion: "SUCCESS" }),
+      checkRun("optional-lint", { conclusion: "FAILURE" }),
+    ]),
+    head, policy: {}, ciCheck: "validate",
+  });
+  assert.equal(optionalRedPassed.ok, true);
   assert.throws(
     () => checkReadyChecks({
       snapshot: makeSnap([
         checkRun("validate", { conclusion: "SUCCESS" }),
-        checkRun("ship-req", { conclusion: "SUCCESS" }),
-        checkRun("optional-lint", { conclusion: "FAILURE" }),
+        checkRun("ship-req", { conclusion: "FAILURE" }),
       ]),
       head, policy: {}, ciCheck: "validate",
     }),
-    /stays draft: failed CI on head: optional-lint/,
+    /stays draft: failed CI on head: ship-req/,
   );
 
   // 5. Ignored Greptile app failure does not block draft exit.

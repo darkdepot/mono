@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requiredReadyState, checkReadyChecks, leaveDraft, u6File, verdictFor, matchesThreadReply, carriedFix } from './ship-pr.mjs';
+import { evaluateShip } from './gate.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { prRemarkFindings, remarkDigest } from './code-review.mjs';
 import { greptilePublications } from './greptile-ship.mjs';
@@ -247,16 +248,17 @@ test('mention suppresses Greptile at the pinned none mode and keeps other bots',
   assert.equal(mentionNeeded({ ...context, mention: '@devin' }), true);
 });
 
-test('draft remarks skip only optional Greptile CI in mode none', () => {
+test('draft remarks skip optional bot CI (Greptile/Devin) unless required by host branch protection', () => {
   const checks = ['Greptile Review', 'validate', 'Devin Review'].map(name => passedCheck(name, 'FAILURE'));
   const policy = { shipBotMode: 'none' };
   const blockers = (found, shipPolicy) => {
     const remarks = collectRemarks({ snapshot: found, policy: shipPolicy });
     return readyBlockers({ head, remarks });
   };
-  assert.deepEqual(blockers(snapshot({ checks }), policy), ['failed CI on head: CI check failed: validate', 'failed CI on head: CI check failed: Devin Review']);
-  for (const [found, shipPolicy] of [[snapshot({ checks, requiredChecks: ['Greptile Review'] }), policy], [snapshot({ checks }), {}]])
-    assert.match(blockers(found, shipPolicy)[0], /failed CI.*Greptile Review/);
+  assert.deepEqual(blockers(snapshot({ checks }), policy), ['failed CI on head: CI check failed: validate']);
+  assert.deepEqual(blockers(snapshot({ checks }), {}), ['failed CI on head: CI check failed: validate']);
+  assert.deepEqual(blockers(snapshot({ checks, requiredChecks: ['Greptile Review'] }), policy), ['failed CI on head: CI check failed: Greptile Review']);
+  assert.deepEqual(blockers(snapshot({ checks, requiredChecks: ['Devin Review'] }), {}), ['failed CI on head: CI check failed: Devin Review']);
 });
 
 function draftExitGh(t, liveHead) {
@@ -314,9 +316,25 @@ test('MONO-1085: latest check event for HEAD supersedes earlier failure; draft e
   const newerFail = { ...passedCheck('validate', 'FAILURE'), completedAt: '2026-12-22T01:10:00Z', checkSuite: { app: { slug: 'github-actions' } } };
   assert.throws(() => checkReadyChecks({ snapshot: snapshot({ checks: [newPass, newerFail], requiredChecks: ['validate'] }), head }),
     /stays draft: failed CI on head: validate/);
-  // Missing host-required check still blocks draft exit immediately without polling.
-  assert.throws(() => checkReadyChecks({ snapshot: snapshot({ checks: [], requiredChecks: ['validate'] }), head }),
-    /stays draft: required CI checks not green on head \(missing: validate\)/);
+  // Regression 2 (Astra #732): optional failed check (e.g. Devin Review / optional-lint) never blocks leaving Draft when required CI is green.
+  const devinFail = { __typename: 'StatusContext', context: 'Devin Review', state: 'FAILURE', head };
+  const optionalLintFail = { ...passedCheck('optional-lint', 'FAILURE'), completedAt: '2026-12-22T01:06:00Z' };
+  const optionalFailSnap = snapshot({ checks: [newPass, devinFail, optionalLintFail], requiredChecks: ['validate'], mergeStateStatus: 'UNSTABLE', mergeable: 'MERGEABLE' });
+  assert.deepEqual(collectRemarks({ snapshot: optionalFailSnap, policy: {} }).filter(r => r.source === 'ci'), [], 'optional failed checks do not become blocking CI remarks');
+  assert.equal(checkReadyChecks({ snapshot: optionalFailSnap, head, policy: {} }).ok, true, 'optional failed checks do not block leaving Draft');
+  // Without host requiredChecks, optional bot check (Devin Review) still does not block Draft exit.
+  const noRulesDevinSnap = { state: 'OPEN', ...snapshot({ checks: [newPass, devinFail], requiredChecks: [], mergeStateStatus: 'UNSTABLE', mergeable: 'MERGEABLE' }) };
+  assert.deepEqual(collectRemarks({ snapshot: noRulesDevinSnap, policy: {} }).filter(r => r.source === 'ci'), []);
+  assert.equal(checkReadyChecks({ snapshot: noRulesDevinSnap, head, policy: {} }).ok, true);
+  assert.equal(evaluateShip(noRulesDevinSnap), 'all ship conditions satisfied');
+  // Regression 3 (Astra #732): required check triggered only on ready_for_review (absent while Draft) is deferred past Ready, then enforced by evaluateShip before merge.
+  const readyOnlySnap = { state: 'OPEN', ...snapshot({ checks: [newPass], requiredChecks: ['validate', 'ready-only-gate'], mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE' }) };
+  const readyOnlyState = checkReadyChecks({ snapshot: readyOnlySnap, head, policy: {} });
+  assert.equal(readyOnlyState.ok, true, 'Draft PR marks Ready when already-run checks are green');
+  assert.deepEqual(readyOnlyState.deferred, ['ready-only-gate']);
+  assert.throws(() => evaluateShip(readyOnlySnap), /required check ready-only-gate absent or pending/, 'evaluateShip still blocks merge until ready_for_review check finishes');
+  const afterReadyGreen = { state: 'OPEN', ...snapshot({ checks: [newPass, passedCheck('ready-only-gate', 'SUCCESS')], requiredChecks: ['validate', 'ready-only-gate'], mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE' }) };
+  assert.equal(evaluateShip(afterReadyGreen), 'all ship conditions satisfied');
   // Ship report is built directly from the PR snapshot without a manual certificate.
   const report = shipReportFromPr({ repo: 'test/product', number: 42, issue: 'MONO-1085', head, snapshot: snap });
   assert.equal(report.checks.passed, 1);

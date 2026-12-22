@@ -51,6 +51,25 @@ export function shipCertificateCore(certificate) {
   return lines.slice(start, end < 0 ? undefined : end).join("\n");
 }
 
+// Accept either the legacy `mono-ship green certificate` string or the new PR-based green Ship report (`pr` / `prReport`).
+export function shipBinding(report, repo) {
+  if (report?.certificate !== undefined) return validateShipCertificate(report, repo);
+  const prRaw = report?.prReport?.pr ?? (typeof report?.pr === 'object' && report.pr !== null ? report.pr.number : report?.pr);
+  const pr = Number(prRaw);
+  if (!Number.isSafeInteger(pr) || pr < 1) throw new Error("green ship report requires a valid PR number");
+  if (typeof report?.issue !== "string" || !report.issue.trim() || !/^[a-f0-9]{40}$/.test(report?.head ?? ""))
+    throw new Error("green ship report issue/head missing");
+  const reportHead = report?.prReport?.head ?? report?.head;
+  if (reportHead !== report.head) throw new Error("green ship report head mismatch");
+  if (report?.prReport?.issue && report.prReport.issue !== report.issue)
+    throw new Error("green ship report issue mismatch");
+  const reportRepo = report?.prReport?.repo ?? report?.repo ?? (typeof report?.pr === 'object' && report.pr !== null ? report.pr.repo : undefined) ?? undefined;
+  if (repo !== undefined && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new Error("invalid record repository");
+  if (reportRepo !== undefined && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(reportRepo)) throw new Error("invalid ship report repository");
+  if (reportRepo && repo !== undefined && reportRepo !== repo) throw new Error("ship report repository mismatch");
+  return { repo: repo ?? reportRepo, pr, head: report.head };
+}
+
 // Shared publication/landing validation; confirmation is a separate barrier.
 export function validateShipCertificate(report, repo) {
   const certificate = report.certificate;

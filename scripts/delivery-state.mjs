@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import { validateShipCertificate } from "./ship-certificate.mjs";
+import { shipBinding } from "./ship-certificate.mjs";
 import { requireObservedGreenShip, resolveObservedGreenShipRoot } from "./late-pr-remarks.mjs";
 import { qaDeliveryState } from './qa-gate.mjs';
 import { readGateConfig } from './settings.mjs';
@@ -118,8 +118,7 @@ export function publishPhase(report, output, root) {
   if (report.phase === "code" && report.phase_result !== undefined && report.phase_result !== "in-progress")
     requireApprovedCriteria(report, criteriaRoot);
   const previous = fs.existsSync(output) ? validatePhase(readJson(output)) : null;
-  if (report.phase === "ship" && report.kind === "phase" && report.status === "green" &&
-      (report.certificate !== undefined || (!report.pr && !report.prReport))) validateShipCertificate(report);
+  if (report.phase === "ship" && report.kind === "phase" && report.status === "green") shipBinding(report);
   const content = value => { const { publishedAt, ...rest } = value; return rest; };
   const identical = previous && canonical(content(previous)) === canonical(content(report));
   let published = { ...report, publishedAt: new Date().toISOString() };
@@ -208,7 +207,7 @@ if (isMain(import.meta.url)) {
     else if (command === 'qa-status') {
       const report = readJson(args.report);
       if (['stage', 'phase', 'attempt', 'sequence', 'capsule'].some(key => Object.hasOwn(report, key))) validatePhase(report);
-      validateShipCertificate(report);
+      shipBinding(report);
       // MONO-532: the same settings as Deploy (choices overlay).
       const qa = qaDeliveryState({ root: args.root, config: readGateConfig(args.config), issue: report.issue,
         head: report.head, shipCertificate: report.certificate });
