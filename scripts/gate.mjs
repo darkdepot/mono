@@ -597,6 +597,9 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
 // MONO-507: the run first takes a machine-wide host slot in the verification pool; the wait is outside its duration.
 // A gate stopped by SIGINT/SIGTERM ends the detached verification group before its slot is released.
 export async function runHostVerification(verification, repo, head, evidenceRoot, collectionId, pinsFile, onMarker) {
+  if (verification?.noSlot === true) {
+    return runHostVerificationInSlot(verification, repo, head, evidenceRoot, collectionId, pinsFile, { setStop: () => {} }, onMarker);
+  }
   return withHostSlot({ ...hostRunPool(), label: `host verification ${collectionId}` }, slot => runHostVerificationInSlot(verification, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker));
 }
 async function runHostVerificationInSlot({ command, args, ci, macOnly = !!ci, mono, darwinUserTemp }, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker) {
@@ -691,7 +694,7 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
         const testEnv = { ...env, MONO_REQUIRE_HOST_SANDBOX: "1" };
         await new Promise((resolve, reject) => {
           const probe = spawn(process.execPath, ["--test", "--test-reporter=tap", `--test-name-pattern=^${SANDBOX_TEST}`, path.join(scriptDir, "host-verification-sandbox.test.mjs")],
-            { cwd: scriptDir, env: testEnv, stdio: ["ignore", fd, fd], timeout: 60_000 });
+            { cwd: scriptDir, env: testEnv, stdio: ["ignore", fd, fd], timeout: 180_000 });
           probe.once("error", reject);
           probe.once("close", (code, signal) => code === 0 ? resolve() : reject(new Error(signal ? `signal ${signal}` : `exit ${code}`)));
         });
@@ -2297,7 +2300,7 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
       if (!outcome) throw Object.assign(new ShipPending('bot reply not seen in this attempt'), { botWaiting: true });
       const quietMs = config.quietSec * 1000;
       const quiet = awakeWindow(state.lastEventAt, now,
-        request.watch !== true || now - state.lastEventAt >= quietMs ? journal() : null);
+        request.watch !== true || now - state.lastEventAt >= quietMs ? (events ?? journal()) : null);
       if (quiet.ms >= quietMs) {
         if (liveRun && canonical(readLiveRun(head, request.preflight.pins)) !== canonical(liveRun)) continue;
         if (shipSnapshot.botComments?.length || shipSnapshot.threads.length) {

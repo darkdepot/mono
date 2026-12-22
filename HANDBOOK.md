@@ -2031,10 +2031,15 @@ When `orchestration.delivery.releaseVerification` is `true` on the release commi
 unfinished attempt in `workers.json` carries a `ciVerification` pin, or release
 verification was enabled on the previous published release (highest semver version below the tag with
 `draft: false`), pack releases go through `scripts/pack-release.mjs` (`verify`
-runs `orchestration.dispatch.verification` from the release commit via
-`runHostVerification`/`settleHostRun` and writes `landing/release-verification/<tree>.json`
-with failed checks and history; `publish` validates the green record, posts
-GitHub status `mono/release-verification`, and pushes the tag), `.github/workflows/release.yml`
+checks green full GitHub CI with repository/workflow provenance for the exact
+same Git tree on `ciVerification.check` / `landing.validation.check` when
+running Mono's `node scripts/verify.mjs`—failing closed on red or absent CI
+without silently re-running the full suite, running host-only checks in parallel
+outside the shared host slot queue, and supporting `--full` explicitly for
+diagnostics—from any shell or Workbench chat, writing the shared CI+host
+provenance record and phase timings to `landing/release-verification/<tree>.json`;
+`publish` validates the green record and provenance, posts GitHub status
+`mono/release-verification`, and pushes the tag), `.github/workflows/release.yml`
 verifies `mono/release-verification` before creating the release page, and
 `scripts/pack-install.mjs` requires both the matching record and green status
 under lock right before replacing files, independent of `testerMode`. Its fake-CLI fixtures run with a

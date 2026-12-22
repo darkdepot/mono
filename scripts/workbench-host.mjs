@@ -109,6 +109,16 @@ export function executable(pid, comm, run = execFileSync) {
   const file = lines?.find(line => line.startsWith('n'))?.slice(1);
   if (lines?.[0] === 'p' + pid && file && path.isAbsolute(file) &&
       (path.basename(file) === comm || (comm === 'tmux: server' && path.basename(file) === 'tmux'))) return file;
+  // On macOS Terminal sessions run under setuid-root /usr/bin/login; non-root lsof cannot inspect root processes.
+  if (comm === 'login') {
+    try {
+      const uid = run('/bin/ps', ['-p', String(pid), '-o', 'uid='],
+        { encoding: 'utf8', timeout: PROCESS_COMMAND_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      if (uid === '0') return '/usr/bin/login';
+    } catch (error) {
+      if (error instanceof ProcessTimeout) throw error;
+    }
+  }
   throw new Error('не подтверждён путь процесса Workbench');
 }
 
@@ -353,8 +363,8 @@ function ancestors(chain, budget, session, cwd) {
       try { file = executable(pid, comm, run); }
       catch (error) {
         // A terminal higher up can still prove CLI origin. Never hand a
-        // partial chain to registration when host selection finds a worker.
-        if (session) throw error;
+        // partial chain to registration when host selection finds a worker
+        // (checked once a worker is reached above).
         if (!unresolved || error instanceof ProcessTimeout) unresolved = error;
       }
     }

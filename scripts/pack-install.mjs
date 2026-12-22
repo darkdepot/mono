@@ -628,7 +628,7 @@ async function restartWatcher(folder, options, expected) {
   if (old && (!Number.isSafeInteger(old.pid) || old.pid <= 0 || typeof old.procStart !== 'string' || !old.procStart.trim())) throw new Error('invalid watcher process identity');
   if (old && processStart(old.pid) === old.procStart) {
     process.kill(old.pid, 'SIGTERM');
-    const until = Date.now() + 10_000;
+    const until = Date.now() + 30_000;
     while (processStart(old.pid) === old.procStart && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 100));
     if (processStart(old.pid) === old.procStart) throw new Error('previous watcher did not stop');
   }
@@ -636,7 +636,7 @@ async function restartWatcher(folder, options, expected) {
   const child = spawn(process.execPath, [path.join(folder, 'scripts/watch-workers.mjs'), '--root', options.root, '--config', options.config],
     { detached: true, env: options.env, stdio: ['ignore', log, log] });
   child.on('error', () => {}); child.unref(); fs.closeSync(log);
-  for (const deadline = Date.now() + 15_000; Date.now() < deadline;) {
+  for (const deadline = Date.now() + 45_000; Date.now() < deadline;) {
     const pulse = optional(pulseFile, null);
     if (pulse?.pid === child.pid && pulse.packVersion === expected.version && Date.parse(pulse.startedAt) >= started - 1000 &&
         Date.parse(pulse.beatAt) >= started - 1000 && Date.parse(pulse.beatAt) <= Date.now() + 1000 && pulse.intervalSec > 0 &&
