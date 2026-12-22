@@ -239,10 +239,12 @@ export function isBenchWatcherArgv(argv, targets) {
 function identityLive(record, rows) {
   if (!record || typeof record !== "object") return false;
   if (!Number.isSafeInteger(record.pid) || record.pid <= 0) return true;
-  if (rows.some(row => row.pid === record.pid && (!record.procStart || row.procStart === record.procStart))) return true;
-  const reused = Boolean(record.procStart && rows.some(row => row.pid === record.pid && row.procStart && row.procStart !== record.procStart));
+  const pidRow = rows.find(row => row.pid === record.pid);
+  if (pidRow && (!record.procStart || normalizeStart(pidRow.procStart) === normalizeStart(record.procStart))) return true;
+  const reused = Boolean(pidRow && record.procStart && pidRow.procStart && normalizeStart(pidRow.procStart) !== normalizeStart(record.procStart));
   if (!reused && rows.some(row => row.ppid === record.pid)) return true;
-  if (Number.isSafeInteger(record.processGroup) && record.processGroup > 0 &&
+  if (!(reused && record.processGroup === record.pid) &&
+      Number.isSafeInteger(record.processGroup) && record.processGroup > 0 &&
       rows.some(row => row.group === record.processGroup && row.pid !== record.pid)) return true;
   if (record.gate && identityLive(record.gate, rows)) return true;
   if (Array.isArray(record.priorGates) && record.priorGates.some(item => identityLive(item, rows))) return true;
@@ -315,6 +317,7 @@ export function inspectBenchRoot(benchDir, { processes = processTable, readArgv 
     try {
       for (const entry of fs.readdirSync(consumed, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
+        if (fs.existsSync(path.join(consumed, entry.name, "retired.json"))) continue;
         for (const name of ["collector.json", "collector.lock", "collection-running.json"]) {
           const file = path.join(consumed, entry.name, name);
           if (!fs.existsSync(file)) continue;
@@ -589,10 +592,13 @@ export function updateBlockers(folder, productsRoot = path.join(os.homedir(), '.
       }
       if (sources.some(field => typeof entry[field] !== 'string' || !path.isAbsolute(entry[field])))
         fail(`packRoot unavailable: ${product.name}/${key}`);
+      const issueKey = entry.issue ?? key;
+      if (issueKey && Number.isInteger(entry.attempt) &&
+          fs.existsSync(path.join(root, 'consumed', `${issueKey}-a${entry.attempt}`, 'retired.json'))) continue;
       const packRoot = entry.packRoot;
       const saved = resolvedLocation(packRoot);
       if ((saved === replaced || saved.startsWith(replaced + path.sep)) && attemptState(root, entry).state !== 'landed')
-        blockers.push({ product: product.name, issue: entry.issue ?? key, attempt: entry.attempt, packRoot: saved });
+        blockers.push({ product: product.name, issue: issueKey, attempt: entry.attempt, packRoot: saved });
     }
   }
   return { blockers, unknown };
