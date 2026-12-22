@@ -1,1 +1,0 @@
-- Add `scripts/orchestrator/control.mjs` to manage `control.json` states (`active`/`resume`, `draining`/`pause`, `idle`, `halt`/`stop`, `status`) with atomic write and read-back verification (MONO-852)

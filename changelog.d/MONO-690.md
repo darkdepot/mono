@@ -1,1 +1,0 @@
-- Allow the orchestrator to approve and launch a release Issue under `orchestration.releases.permission` when every commit and `changelog.d` fragment since the previous release tag belongs to previously owner-approved tasks (with explicit `includeSmallFixes` boundary, `releaseVerification` preserved, and morning-report listing) (MONO-690).
