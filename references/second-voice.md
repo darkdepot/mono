@@ -1,15 +1,16 @@
 # Second Voice launch
 
-Use [role:second-voice](model-policy.md#roles) for an orchestrator countercheck,
-a Handoff package review or an owner-led stage. Pass the actual host and the
-family of the content author. For a package this is the Handoff author. For an
-approval check it is the author of the exact version under review. In an
-owner-led stage with one model it is the family of the stage session.
+Use [role:second-voice](model-policy.md#roles) on request or for a contested
+decision (an optional orchestrator countercheck, package review or stage check).
+Second Voice is opt-in, never mandatory before writing a package, approving a
+stage or starting work. Pass the actual host and the family of the content
+author (the Handoff author for a package, the version author for an approval,
+or the stage session family).
 
-For [approval counterchecks](orchestration-stages.md#approval-countercheck), use at
-most two rounds. Use round two only to check first-round objections. Route new
-topics to open questions or a follow-up. The orchestrator records its reason
-and any remaining disagreement with the approval.
+When invoked for an optional [approval countercheck](orchestration-stages.md#approval-countercheck),
+one pass is usually enough (at most two rounds if a follow-up check is requested).
+The orchestrator decides any remaining disagreement and records its reason and
+the reviewer's note with the approval.
 
 Write the task and exact draft to a prompt file. Include needed source text or
 absolute paths into the product repo. Pass Linear material as text because the
@@ -54,23 +55,14 @@ Inside a read-only Codex check, finished commands exiting nonzero — including
 not tool failures; only real tool failures (such as `diff` exit > 1, launch
 failure, an unfinished command or a broken tool call) fail the check.
 An observed Codex helper call, including an unfinished call, returns
-«второе мнение вызвало помощника» with empty stdout. The call leaves the
-mandatory check without a conclusion.
+«второе мнение вызвало помощника» with empty stdout.
 
 Keep `recordNote`, when present, for either verdict. Add it verbatim as the
 visible line «противовес той же семьи» in the stage document, approval
 comment or package record, as directed by the stage. Confirm the line during
 read-back.
 
-For a mandatory approval countercheck, a missing conclusion holds approval.
-If disagreement remains after a second `block`, the orchestrator decides and
-records the reason and the reviewer's disagreement in the approval comment.
-
-For mandatory pre-write package review, a missing conclusion or blocker holds
-the write. Send the corrected draft and blocker disposition to a fresh Second
-Voice session within the package review limits. Proceed once its conclusion on
-the corrected version is `approve`.
-
-For advisory checks, identify the check as advisory in the stage record and
-explain how each blocker was addressed or remains a limit on the recommendation.
-The stage or orchestrator owns the record and read-back.
+Second Voice is opt-in and advisory: an unavailable route, missing conclusion or
+`block` does not force repeat rounds or stop writing unless the owner explicitly
+asked to wait for it. Record how any relevant objection was addressed or why the
+author proceeded, and keep the record owned by the stage or orchestrator.

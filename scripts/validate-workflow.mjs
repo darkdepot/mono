@@ -1237,7 +1237,7 @@ function validateProjectConfigBehavior() {
 // Agent rules stay prose; only ordered step identities and their machine inputs
 // are pinned. Live execution is checked by review and the orchestrator's S5 run.
 const ISSUE_DECISION_STEPS = {
-  start: ["label", "approval-comment", "linear-readback", "owner-author", "live-fingerprint", "permit-marker", "readiness-check", "handoff"],
+  start: ["label", "approval-comment", "linear-readback", "owner-author", "live-fingerprint", "permit-marker", "handoff"],
   edit: ["body-write", "linear-readback", "live-fingerprint", "superseded-marker"],
 };
 const ISSUE_STEP_INPUTS = {
@@ -1246,7 +1246,6 @@ const ISSUE_STEP_INPUTS = {
   "issue-start:approval-comment": ["Owner principal:", "--owner-principal"],
   "issue-start:owner-author": ["--verify-owner"],
   "issue-start:live-fingerprint": ["--emit-fingerprint"],
-  "issue-start:readiness-check": ["mono:check issue", "PASS"],
   "issue-edit:linear-readback": ["get_issue", "<edit-issue-response.json>"],
   "issue-edit:live-fingerprint": ["--emit-fingerprint"],
 };
@@ -5671,7 +5670,8 @@ function modelActiveFiles(base) {
         child !== "scripts/fixtures/wall-channels-probe/startup.json" &&
         !/^scripts\/fixtures\/wall-claude-probe\/host-run\/(?:results\.json|journals\/[a-z-]+\.jsonl)$/.test(child) &&
         !/^scripts\/fixtures\/wall-codex-probe\/(?:host-run|resume-run)\/(?:results\.json|journals\/[a-z-]+\.(?:events|hooks|denials|rollout)\.jsonl)$/.test(child) &&
-        !/^scripts\/fixtures\/codex-linear-mcp-probe\/attempt-[12]\/invocation\.json$/.test(child)) files.push(child);
+        !/^scripts\/fixtures\/codex-linear-mcp-probe\/attempt-[12]\/invocation\.json$/.test(child) &&
+        !/^scripts\/test-fixtures\/mono-580-source-(?:config|settings-defaults)\.json$/.test(child)) files.push(child);
     }
   }
   for (const directory of ["skills", "references", "templates", "scripts"]) walk(directory);
@@ -6151,7 +6151,6 @@ const STRING_PINS = [
   ["skills/idea/SKILL.md", "linear-scout"],
   ["skills/idea/SKILL.md", "code-scout"],
   ["skills/idea/SKILL.md", "references/record.md"],
-  ["skills/idea/SKILL.md", "mono:check idea"],
   ["skills/idea/references/record.md", "mono-idea: approved project=<uuid> sha256=<64 hex>"],
   ["references/brief.md", "mono-brief"],
   ["skills/discovery/references/prd.md", "mono-prd: approved"],
@@ -6355,7 +6354,6 @@ const STRING_PINS = [
   ["skills/check/references/delivery.md","--source-comments"],
   ["references/orchestration-dispatch.md","--source-comments"],
   ["skills/issue/SKILL.md","--approval-verified"],
-  ["references/orchestration.md","mono:check issue"],
   ["skills/issue/SKILL.md","scripts/resolve-issue-context.mjs"],
   ["skills/issue/SKILL.md","issueOnlyLane.ownerPrincipal"],
   ["skills/issue/SKILL.md","route_revision"],

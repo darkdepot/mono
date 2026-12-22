@@ -1903,10 +1903,11 @@ export async function finishPostDecisionFinalization({
     publication = finalized.publication;
     readyAtIso = publication.readyAt;
   }
-  const readyClk = readMonotonicClock({ readClock });
+  const readyClk = readMonotonicClock({ readClock, retries: 2 });
   updateOperation(root, opId, draft => {
     draft.readyAt = readyAtIso;
     draft.readyClock = readyClk.ok ? readyClk.reading : null;
+    if (readyClk.ok && readyClk.reading?.bootUuid && !draft.bootUuid) draft.bootUuid = readyClk.reading.bootUuid;
     if (publication?.number !== undefined) draft.publicationNumber = publication.number;
     draft.holdU3 = false;
     draft.locksTaken = false;

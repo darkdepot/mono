@@ -97,8 +97,10 @@ export function linearArgs(linearPath) {
 function workerFlags(entry, roots) {
   const model = entry.model_launch.model_parameter, effort = entry.model_launch.effort_parameter;
   const linear = linearArgs(entry.linearPath), disable = linear[0] === "--disable" ? linear.splice(0, 2) : [];
+  // MONO-738: inherit the host's native sandbox_mode instead of forcing workspace-write (which makes .agents read-only);
+  // keep writable_roots and network_access for hosts whose config uses workspace-write.
   return [...disable, "-c", `model=${JSON.stringify(model)}`, "-c", `model_reasoning_effort=${JSON.stringify(effort)}`,
-    "-c", 'sandbox_mode="workspace-write"', "-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(roots)}`,
+    "-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(roots)}`,
     "-c", `sandbox_workspace_write.network_access=${entry.network_access === true}`,
     "-c", `background_terminal_max_timeout=${CODEX_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS}`, ...linear];
 }

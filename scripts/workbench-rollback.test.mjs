@@ -47,6 +47,7 @@ import {
   markOperationCollected,
   pub0ReservePath,
   publishRollbackPublication,
+  readMonotonicClock,
   readOperation,
   recordRollbackIntent,
   resolveCrashRecoveryAction,
@@ -396,6 +397,35 @@ test('T4.2: U5 operation boundary (live busy chat, growing subagent, dead non-ho
   });
   assert.equal(noClockRes.ready, false);
   assert.equal(noClockRes.reported, false);
+
+  // MONO-1061: transient clock glitch at startup/readyAt retries and backfills baseClock once healthy.
+  let glitchCalls = 0;
+  const retryRead = readMonotonicClock({
+    readClock: () => {
+      glitchCalls++;
+      if (glitchCalls === 1) throw new Error('ETIMEDOUT');
+      return makeClock(150);
+    },
+    retries: 2,
+  });
+  assert.equal(retryRead.ok, true);
+  assert.equal(glitchCalls, 2);
+  let waitGlitchCalls = 0;
+  const glitchRoot = path.join(tmp, 'glitch-root');
+  fs.mkdirSync(path.join(glitchRoot, 'workbench'), { recursive: true });
+  const opGlitch = createOperation(glitchRoot, { id: 'op-u5-glitch', tag: 'v1.2.0', version: '1.2.0', sha: 'a'.repeat(40), isPidAlive: () => true }).operation;
+  const recoveredWait = await waitForOperationBoundary({
+    root: glitchRoot, opId: opGlitch.id,
+    sessions: [{ claudeId: 'busy-orch', profile: 'claude', configDir: claude, journalFile: busyJournal }],
+    readClock: () => {
+      waitGlitchCalls++;
+      if (waitGlitchCalls <= 3) throw new Error('ETIMEDOUT');
+      return makeClock(waitGlitchCalls === 4 ? 100 : 1901);
+    },
+    pollIntervalMs: 0, maxPolls: 3, isPidAlive: pid => pid === 555001,
+  });
+  assert.equal(recoveredWait.reported, true, 'waitForOperationBoundary must backfill baseClock after initial clock failure');
+  assert.ok(readOperation(glitchRoot).waitingSinceClock, 'waitingSinceClock must be backfilled once clock recovers');
 
   // Readable U2 clock reaching 1800s writes holders list & waitingReportAt without force-killing.
   let tickSec = 100;

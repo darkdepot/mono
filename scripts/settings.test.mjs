@@ -67,11 +67,8 @@ for (const name of ['zeniShape', 'monoShape']) productShapes[name].models.pairin
 
 test('MONO-580 keeps the byte representation of existing Mono routes, fingerprints and attempt pins', t => {
   const baseline = JSON.parse(fs.readFileSync(new URL('./test-fixtures/mono-580-model-routes.json', import.meta.url)));
-  const source = file => JSON.parse(execFileSync('git', ['show', `${baseline.source}:${file}`], {
-    cwd: new URL('..', import.meta.url), encoding: 'utf8',
-  }));
-  const config = source(CONFIG_FILE);
-  const oldRoles = source('scripts/settings-defaults.json').models.roles;
+  const config = JSON.parse(fs.readFileSync(new URL('./test-fixtures/mono-580-source-config.json', import.meta.url), 'utf8'));
+  const oldRoles = JSON.parse(fs.readFileSync(new URL('./test-fixtures/mono-580-source-settings-defaults.json', import.meta.url), 'utf8')).models.roles;
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-580-routes-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args], { cwd: repo, encoding: 'utf8' }).trim();

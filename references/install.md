@@ -41,6 +41,22 @@ folder. The version cache is `packRoot`; the marketplace clone is
 not. The plugin has the repository layout: `skills/`, `references/`, `templates/`,
 `scripts/`, `hooks/`, `AGENTS.md`, `VERSION`.
 
+### Side-by-side release store (`scripts/pack-releases.mjs`)
+
+Side-by-side Mono versions live as immutable verified directories under
+`~/.mono-agent-workflow/releases/<commit>/` (staged into a sibling temporary
+directory first with a single relative-path `release-manifest.json`, then
+published via atomic `rename(2)` without copying owner profiles or state).
+New launches read a single atomically replaced pointer
+`~/.mono-agent-workflow/releases/current.json` (guarded by a monotonic sequence
+so late completion of an older operation never overwrites a newer selection),
+and rollback switches `current.json` back to the verified previous release
+without touching directories held by running tasks. Each task/session binds its
+resolved `packRoot` once (keyed by host, profile, product and session ID) and
+propagates it to children, helpers, reviewers, watchers and resumes via
+`MONO_BOUND_PACK_ROOT`; legacy installations without `current.json` continue
+reading their existing format during transition.
+
 ## Plugin Updates
 
 The Mono session installs a merged, tagged release `v<VERSION>` in every place:
@@ -90,10 +106,44 @@ Residual risk: manual host plugin update commands run directly outside
 `scripts/pack-install.mjs` are not stopped by code; keeping updates on
 `scripts/pack-install.mjs` is an operational rule of this instruction.
 
+### Background update via launchd (`scripts/pack-update.mjs`)
+
+Chats request a pack update without opening Terminal, without 20 s sleeps,
+without a shared `codex plugin list --json` warmup and without a separate
+`--check-admission` pass:
+
+```bash
+node "$PACK/scripts/pack-update.mjs" enqueue --tag "v$RELEASE_VERSION" \
+  [--commit "$RELEASE_COMMIT"] --repo "$TAG_COPY" --root "$PRODUCT_STATE" \
+  --config "$PRODUCT_CONFIG" [--antigravity]
+# Equivalent shorthand:
+node "$PACK/scripts/pack-install.mjs" --background --tag "v$RELEASE_VERSION" \
+  [--commit "$RELEASE_COMMIT"] --repo "$TAG_COPY" --root "$PRODUCT_STATE" \
+  --config "$PRODUCT_CONFIG" [--antigravity]
+```
+
+`pack-update.mjs enqueue` writes a structured request under
+`<root>/workbench/updates/requests/<requestId>/request.json` (no shell
+commands, no chat environment variables, no secrets), coalesces repeated
+requests for the same target onto the same `requestId`, registers a temporary
+user-domain `launchd` plist (`gui/<uid>`, mode `0600` in the request folder,
+never `~/Library/LaunchAgents`) with `RunAtLoad=false` and
+`KeepAlive.SuccessfulExit=false` via `launchctl bootstrap` + `kickstart`
+(without `-k`), then returns `requestId` immediately. Publication serialization
+and crash recovery stay in `pack-install.mjs` (no extra locks, no waiting on
+session acks, `--commit` verified for both `--repo` and `--source`), and a
+monotonic sequence prevents a late older request from overwriting a newer active
+status. By default Codex stays separated (П4) so an open ChatGPT app keeps
+running undisturbed: when ChatGPT or Codex is running, Codex is deferred
+(`codexDeferred: true`, `codexActualVersion`, `codexCacheIntact: true`) without
+running Codex CLI commands and is clearly reported by `pack-update.mjs status
+--root "$PRODUCT_STATE" --request-id <id>`.
+
 ### QA admission before updating
 
-For the product that owns the pack target, run this as the first manual step,
-before changing a profile or marketplace:
+`--check-admission` remains available as an optional read-only dry-run; normal
+background updates verify release identity and integrity once directly inside
+the single locked run without a separate preliminary pass:
 
 ```bash
 node "$TAG_COPY/scripts/pack-install.mjs" --check-admission --repo "$TAG_COPY" \

@@ -10,6 +10,17 @@ export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 export const SURFACE_REVISION = 6;
 // Collection receipts: the review round on the head; the worker runs the verification (exitCode null).
 export const REVIEW_PRODUCER = "gate-review-v3";
+export const BOUND_PACK_ENV = "MONO_BOUND_PACK_ROOT";
+export function boundPackRoot(env = process.env) {
+  const value = env?.[BOUND_PACK_ENV];
+  if (typeof value !== 'string' || !path.isAbsolute(value)) return null;
+  try {
+    const info = fs.lstatSync(value, { throwIfNoEntry: false });
+    return info?.isDirectory() ? fs.realpathSync(value) : null;
+  } catch {
+    return null;
+  }
+}
 export function runtimePackRoot() {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 }

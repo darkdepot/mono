@@ -1741,4 +1741,196 @@ test('MONO-1056: Mode 3 collect auto-adopts verified U4 chains, refuses broken c
   assert.equal(readAdoption(root, pub.number, 'orch-broken'), null);
   assert.equal(readOperation(root)?.open, true);
   closeOperation(root, opBroken.id, { outcome: 'installed', collected: true, removeActiveFile: true });
+
+  // 6. MONO-1061: if readyClock was null due to a clock glitch at readyAt, collect backfills it on recovery.
+  const opNullClock = createOperation(root, {
+    id: 'op-null-ready-clock', tag: 'v0.75.9', version: '0.75.9', sha: 'a'.repeat(40),
+    publicationNumber: pub.number, productsRoot: path.dirname(root), bootUuid: null, home,
+    installer: { pid: 999803, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999803 },
+  }).operation;
+  updateOperation(root, opNullClock.id, d => {
+    d.phase = 'collecting';
+    d.outcome = 'installed';
+    d.readyAt = readyAt;
+    d.readyClock = null;
+    d.collected = false;
+    d.exitKind = 'handedOver';
+    d.selected = { sessions: [{ claudeId: 'orch-broken', profile: 'claude-depot' }], sessionIds: ['orch-broken'], mode: 'work', root };
+  });
+  // First tick: clock still failing -> stays non-crashing, readyClock remains null.
+  collectPublicationAdoptions({
+    root,
+    op: readOperation(root),
+    home,
+    profiles: [{ name: 'claude', dir: claude }, { name: 'claude-depot', dir: depot }],
+    readClock: () => { throw new Error('ETIMEDOUT'); },
+  });
+  assert.equal(readOperation(root)?.readyClock, null);
+  // Second tick: clock recovers -> readyClock and bootUuid are backfilled on operation.json.
+  collectPublicationAdoptions({
+    root,
+    op: readOperation(root),
+    home,
+    profiles: [{ name: 'claude', dir: claude }, { name: 'claude-depot', dir: depot }],
+    readClock: () => makeClock(250),
+  });
+  const healed = readOperation(root);
+  assert.deepEqual(healed?.readyClock, makeClock(250));
+  assert.equal(healed?.bootUuid, BOOT_A);
+  closeOperation(root, opNullClock.id, { outcome: 'installed', collected: true, removeActiveFile: true });
+});
+
+test('MONO-1060: collectPublicationAdoptions skips re-reading unchanged closed-chat journals and re-checks immediately on change', async t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1060-cache-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const home = path.join(tmp, 'home');
+  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const claude = path.join(home, '.claude');
+  const depot = path.join(home, '.claude-depot');
+  const cwd = path.join(home, 'Mono');
+  for (const dir of [
+    path.join(root, 'workbench'),
+    path.join(root, 'hooks'),
+    path.join(claude, 'sessions'),
+    path.join(claude, 'projects'),
+    path.join(depot, 'sessions'),
+    path.join(depot, 'projects'),
+    cwd,
+  ]) fs.mkdirSync(dir, { recursive: true });
+
+  const packClaude = path.join(claude, 'plugins/cache/mono-marketplace/mono/0.75.9');
+  const packDepot = path.join(depot, 'plugins/cache/mono-marketplace/mono/0.75.9');
+  for (const dir of [packClaude, packDepot]) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'VERSION'), '0.75.9\n');
+  }
+  const ready = {
+    version: '0.75.9',
+    mode: 'work',
+    packRoots: { claude: packClaude, 'claude-depot': packDepot },
+    connectors: { claude: { linear: 'linear' }, 'claude-depot': { linear: 'linear' } },
+  };
+  const readyFile = path.join(root, 'workbench/ready.json');
+  atomicJson(readyFile, ready);
+  const readyBytes = fs.readFileSync(readyFile, 'utf8');
+
+  const readyAt = '2026-12-21T10:00:00.000Z';
+  const beforeReadyIso = '2026-12-21T09:58:00.000Z';
+  preparePublication({
+    root, home, mode: 'work', ready, readyBytes, packSha256: 'a'.repeat(40),
+    monoRoot: root, previousPublication: null,
+    knownOrchestrators: ['orch-waiting', 'orch-closed', 'orch-late'],
+    selectedAt: '2026-12-21T09:59:30.000Z',
+  });
+  const pub = markPublicationReady({ root, home, mode: 'work', readyAt });
+  const u4Waiting = prepareU4Bundle({ root, publication: pub, profile: 'claude', claudeId: 'orch-waiting', ruleContents: ['# Правила 0.75.9\n'] });
+  const u4Closed = prepareU4Bundle({ root, publication: pub, profile: 'claude-depot', claudeId: 'orch-closed', ruleContents: ['# Правила 0.75.9\n'] });
+  const u4Late = prepareU4Bundle({ root, publication: pub, profile: 'claude-depot', claudeId: 'orch-late', ruleContents: ['# Правила 0.75.9\n'] });
+
+  // Closed/unloaded orchestrator (no session file, ~1 MiB unchanged journal) + selected waiting chat.
+  const filler = 'x'.repeat(4096);
+  const bigHistory = Array.from({ length: 256 }, (_, i) => ({
+    type: 'assistant', sessionId: 'orch-closed', cwd, timestamp: '2026-12-21T09:59:00.000Z',
+    message: { model: 'parent', content: [{ type: 'text', text: `${i}:${filler}` }] },
+  }));
+  const closedJf = writeJournal(depot, cwd, 'orch-closed', [
+    { type: 'user', sessionId: 'orch-closed', cwd, timestamp: beforeReadyIso, message: { content: 'веди проекты Mono' } },
+    ...bigHistory,
+  ]);
+  writeSessionFile(claude, 71001, { sessionId: 'orch-waiting', cwd, procStart: Date.parse(beforeReadyIso), version: '2.1.300' });
+  const waitingJf = writeJournal(claude, cwd, 'orch-waiting', [
+    { type: 'user', sessionId: 'orch-waiting', cwd, timestamp: beforeReadyIso, message: { content: 'веди проекты Mono' } },
+  ]);
+
+  const op = createOperation(root, {
+    id: 'op-1060-cache', tag: 'v0.75.9', version: '0.75.9', sha: 'a'.repeat(40),
+    publicationNumber: pub.number, productsRoot: path.dirname(root), bootUuid: BOOT_A, home,
+    installer: { pid: 999810, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999810 },
+  }).operation;
+  updateOperation(root, op.id, d => {
+    d.phase = 'collecting';
+    d.outcome = 'installed';
+    d.readyAt = readyAt;
+    d.collected = false;
+    d.exitKind = 'handedOver';
+    d.selected = {
+      sessions: [{ claudeId: 'orch-waiting', profile: 'claude' }],
+      sessionIds: ['orch-waiting'],
+      mode: 'work',
+      root,
+    };
+  });
+
+  const readCounts = new Map();
+  const realReadFileSync = fs.readFileSync;
+  fs.readFileSync = function countedReadFileSync(file, ...rest) {
+    if (typeof file === 'string' && file.endsWith('.jsonl')) {
+      readCounts.set(file, (readCounts.get(file) ?? 0) + 1);
+    }
+    return realReadFileSync.call(this, file, ...rest);
+  };
+  t.after(() => { fs.readFileSync = realReadFileSync; });
+
+  const cache = new Map();
+  const runCollect = sec => collectPublicationAdoptions({
+    root,
+    op: readOperation(root),
+    home,
+    profiles: [{ name: 'claude', dir: claude }, { name: 'claude-depot', dir: depot }],
+    readClock: () => makeClock(sec),
+    journalCache: cache,
+  });
+
+  // 5 consecutive polls with unchanged journals: each journal is read only ONCE (on poll 1).
+  for (let i = 0; i < 5; i++) {
+    const res = runCollect(100 + i);
+    assert.equal(res.collected, false);
+    assert.equal(res.adopted.length, 0);
+  }
+  assert.equal(readCounts.get(closedJf), 1, 'closed chat journal must be read once across 5 unchanged polls');
+  assert.equal(readCounts.get(waitingJf), 1, 'unchanged waiting chat journal must be read once across 5 polls');
+
+  const appendU4Reads = (jf, sid, u4) => {
+    const files = [u4.list.file, u4.rules[0].file, u4.role.file];
+    const rows = files.flatMap((file, idx) => ([
+      {
+        type: 'assistant', sessionId: sid, cwd, timestamp: `2026-12-21T10:02:0${idx}.000Z`,
+        message: { model: 'parent', content: [{ type: 'tool_use', id: `tu-${sid}-${idx}`, name: 'Read', input: { file_path: file } }] },
+      },
+      {
+        type: 'user', sessionId: sid, cwd, timestamp: `2026-12-21T10:02:0${idx}.100Z`,
+        toolUseResult: { file: { filePath: file, content: realReadFileSync(file, 'utf8') } },
+        message: { content: [{ type: 'tool_result', tool_use_id: `tu-${sid}-${idx}`, is_error: false, content: 'ok' }] },
+      },
+    ]));
+    appendJournal(jf, rows);
+  };
+
+  // Appending U4 reads to closed chat + creating late chat's journal triggers immediate re-check and adoption.
+  appendU4Reads(closedJf, 'orch-closed', u4Closed);
+  const lateJf = writeJournal(depot, cwd, 'orch-late', [
+    { type: 'user', sessionId: 'orch-late', cwd, timestamp: beforeReadyIso, message: { content: 'веди проекты Mono' } },
+  ]);
+  appendU4Reads(lateJf, 'orch-late', u4Late);
+
+  const afterChange = runCollect(110);
+  assert.equal(afterChange.collected, false);
+  // 1 initial poll read + 1 re-check read + 1 independent verification read inside recordAdoption.
+  assert.equal(readCounts.get(closedJf), 3, 'modified closed chat journal must be re-read immediately and adopted');
+  assert.equal(readCounts.get(lateJf), 2, 'newly appeared journal must be read immediately and adopted');
+  assert.equal(readCounts.get(waitingJf), 1, 'still-unchanged waiting chat journal must not be re-read');
+  assert.ok(afterChange.adopted.some(a => a.claudeId === 'orch-closed'));
+  assert.ok(afterChange.adopted.some(a => a.claudeId === 'orch-late'));
+
+  // Subsequent poll while waiting chat is still unchanged does NOT re-read already-adopted journals either.
+  const idleAfterAdopt = runCollect(111);
+  assert.equal(idleAfterAdopt.collected, false);
+  assert.equal(readCounts.get(closedJf), 3, 'already-adopted unchanged journal must not be re-read on next poll');
+  assert.equal(readCounts.get(lateJf), 2, 'already-adopted late journal must not be re-read on next poll');
+
+  // Finishing the waiting selected chat closes collection and clears cache entries for this publication.
+  appendU4Reads(waitingJf, 'orch-waiting', u4Waiting);
+  const done = runCollect(112);
+  assert.equal(done.collected, true);
+  assert.equal(cache.size, 0, 'publication cache entries must be pruned once collection closes');
 });

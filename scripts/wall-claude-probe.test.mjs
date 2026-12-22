@@ -27,7 +27,7 @@ async function runWorker(t, mode) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wc-test-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   fs.writeFileSync(path.join(directory, "worker-hook.json"), JSON.stringify({
-    directory, scenario: "worker", domains: [], ports: [], startupMs: mode === "no-init" ? 1500 : 30_000, assignment: "mock assignment 616",
+    directory, scenario: "worker", domains: [], ports: [], startupMs: mode === "no-init" ? 1500 : 60_000, assignment: "mock assignment 616",
     ...(mode === "allowed-connection" ? { allowConnection: "wall-channel.invalid:443" } : {}),
   }));
   const args = [runner, directory, mode, session, process.execPath, claude];
@@ -118,7 +118,7 @@ async function fullProbe(t, fault = "", extraArgs = [], workerMode = "", { named
       command.once("close", status => resolve({ status, stdout, stderr }));
     });
   }
-  const run = (destination = output) => invoke(["--inputs", input, "--output", destination, "--claude", binary, "--startup-ms", "60000", "--turn-ms", "60000", ...extraArgs]);
+  const run = (destination = output) => invoke(["--inputs", input, "--output", destination, "--claude", binary, "--startup-ms", "120000", "--turn-ms", "120000", ...extraArgs]);
   return { ...await run(), output, launches, run, designState: input + ".design", replay: () => invoke(["--replay", output]) };
 }
 

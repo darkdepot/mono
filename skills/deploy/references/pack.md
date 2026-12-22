@@ -5,8 +5,8 @@ attempt's pending-install record stays open and does not block retirement.
 
 Release PR: [Claude launch](../../../references/qa-claude-launch.md) or
 [`qa.mjs launch-gpt`](../../../references/qa-gpt-launch.md). When
-`releaseVerification` is active (tag or prior release), run
-`scripts/pack-release.mjs` (`verify`, `publish`). Install from verified tag per `references/install.md` (admission first).
+`releaseVerification` is active, run `scripts/pack-release.mjs` (`verify`, `publish`).
+Update via `scripts/pack-update.mjs enqueue` per `references/install.md` (background launchd; Codex deferred while ChatGPT runs).
 Pass full `packResult` after cache/fresh checks for Claude profiles and Codex.
 Mono checks Workbench profiles, private checks, Plugin Updates, tag merge -> «выкатили и проверили».
 On `waiting`/`collecting` (`open: true`), repeat `outcome`, do not close.

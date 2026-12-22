@@ -80,6 +80,31 @@ export function validateResearchGate(config) {
     throw Object.assign(new Error('researchGate.since must be a valid YYYY-MM-DD date'), { code: 'bad-since' });
 }
 
+const START_ISSUE_PAIR = /^[^:\s,]+:[A-Z][A-Z0-9]*-\d+$/u;
+export function parsePackageStart(body) {
+  if (typeof body !== 'string' || !body.includes('mono-package: start')) return null;
+  let parsed;
+  try { parsed = blocks(body, true); } catch { return null; }
+  const lines = parsed.filter(block => block.fenced && (block.info === 'text' || block.info === ''))
+    .flatMap(block => block.content.split(/\r?\n/))
+    .map(line => line.trim())
+    .filter(line => line.startsWith('mono-package: start '));
+  if (!lines.length) return null;
+  if (lines.length !== 1) fail('bad-record');
+  const fields = {};
+  for (const token of lines[0].slice('mono-package: start '.length).split(/\s+/).filter(Boolean)) {
+    const match = token.match(/^([^=]+)=(.+)$/);
+    if (!match || Object.hasOwn(fields, match[1])) fail('bad-record');
+    fields[match[1]] = match[2];
+  }
+  if (!uuid(fields.project) || !['owner', 'orchestrator'].includes(fields.by)) fail('bad-record');
+  const pairs = typeof fields.issues === 'string' ? fields.issues.split(',').filter(Boolean) : [];
+  if (!pairs.length || pairs.some(pair => !START_ISSUE_PAIR.test(pair))) fail('bad-record');
+  const statuses = [...body.matchAll(/\bapproval_status\s*=\s*([\w-]+)/gu)].map(match => match[1]);
+  if (statuses.length !== 1 || statuses[0] !== 'approved') fail('bad-record');
+  return fields;
+}
+
 export function checkResearch({ ideaVerdict, issueContext, project, document, approval, approvalBody,
   since = RESEARCH_GATE_DEFAULT_SINCE } = {}) {
   const result = code => ({ ok: ['pass', 'not-required', 'issue-only', 'legacy-before-cutoff'].includes(code),
@@ -91,7 +116,14 @@ export function checkResearch({ ideaVerdict, issueContext, project, document, ap
   if (!uuid(project?.id) || issueContext?.projectId !== project.id || !Number.isFinite(date(approval?.createdAt)))
     return result('read-failed');
   if (date(approval.createdAt) < date(since, true)) return result('legacy-before-cutoff');
-  if (!document) return result('research-missing');
+  if (!document) {
+    let shortStart = null;
+    try { shortStart = parsePackageStart(approvalBody); } catch { return result('research-missing'); }
+    if (shortStart?.mode === 'short') {
+      return result(shortStart.project === project.id ? 'not-required' : 'research-other-project');
+    }
+    return result('research-missing');
+  }
   if (!object(document) || typeof document.id !== 'string' || !document.id ||
       typeof document.url !== 'string' || !document.url || typeof document.body !== 'string' ||
       typeof approvalBody !== 'string') return result('read-failed');
@@ -135,10 +167,13 @@ export function checkResearchSnapshot(snapshot, config = {}, ideaVerdict) {
       since: config.researchGate?.since === undefined ? RESEARCH_GATE_DEFAULT_SINCE : config.researchGate.since };
     const exempt = checkResearch(input);
     if (exempt.code !== 'research-missing') return { ...exempt, projectId };
+    const resolvedApprovalBody = approvalBody ?? (fs.existsSync(path.join(snapshot, 'approval.md')) ? fs.readFileSync(path.join(snapshot, 'approval.md'), 'utf8') : undefined);
     const metadata = optionalJson(path.join(snapshot, 'research/document.json'));
-    const document = metadata === undefined ? undefined : { ...metadata, body: fs.readFileSync(path.join(snapshot, 'research/document.md'), 'utf8') };
-    const result = checkResearch({ ...input, document,
-      approvalBody: approvalBody ?? fs.readFileSync(path.join(snapshot, 'approval.md'), 'utf8') });
+    if (metadata === undefined) {
+      return { ...checkResearch({ ...input, approvalBody: resolvedApprovalBody }), projectId };
+    }
+    const document = { ...metadata, body: fs.readFileSync(path.join(snapshot, 'research/document.md'), 'utf8') };
+    const result = checkResearch({ ...input, document, approvalBody: resolvedApprovalBody });
     return { ...result, projectId };
   } catch (error) {
     return { ok: false, code: error.code === 'bad-since' ? 'bad-since' : 'read-failed', documentId: null, projectId };
@@ -383,6 +418,23 @@ export function checkIdea({ mode, project, records, approval, since = IDEA_GATE_
         if (selected) break;
       } catch (failure) { error ??= failure.code; }
     }
+    if (!selected && mode === 'approved') {
+      const candidate = approval !== undefined
+        ? { id: approval.commentId, body: approval.body }
+        : comments.find(comment => comment.body.includes('mono-package: start'));
+      if (candidate) {
+        try {
+          const start = parsePackageStart(candidate.body);
+          if (start) {
+            if (start.project !== projectId) fail('other-project');
+            const isLegacyProject = date(project.createdAt) < date(since, true);
+            if (start.mode === 'short' ? (!isLegacyProject || start.by === 'owner') : (isLegacyProject && start.by === 'owner')) {
+              selected = { recordId: candidate.id, fingerprint: sha256(candidate.body) };
+            }
+          }
+        } catch (failure) { error ??= failure.code; }
+      }
+    }
     if (!selected) return verdict(error ?? (mode === 'fresh' && date(project.createdAt) < date(since, true) ? 'legacy-migrate' : 'no-record'), projectId);
     if (mode === 'fresh') {
       const live = sections(project.body, headings, false);
@@ -398,7 +450,7 @@ export function checkIdea({ mode, project, records, approval, since = IDEA_GATE_
     }
     return verdict('pass', projectId, selected.recordId, selected.fingerprint);
   } catch (error) {
-    return verdict(['other-project', 'missing-heading', 'duplicate-heading', 'unsupported-format', 'reference-read-failed', 'read-failed'].includes(error.code) ? error.code : 'read-failed', projectId);
+    return verdict(['bad-record', 'other-project', 'missing-heading', 'duplicate-heading', 'unsupported-format', 'reference-read-failed', 'read-failed'].includes(error.code) ? error.code : 'read-failed', projectId);
   }
 }
 

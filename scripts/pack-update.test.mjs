@@ -1,0 +1,374 @@
+import './test-fixtures/decision-home.mjs';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { atomicJson, readJson } from './runtime.mjs';
+import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
+import {
+  buildUpdateEnv,
+  buildUpdatePlist,
+  enqueueBackgroundUpdate,
+  formatUpdateSummary,
+  inspectCodexLocalState,
+  isChatGptOrCodexProcess,
+  normalizeUpdateRequest,
+  readBackgroundUpdateStatus,
+  runBackgroundUpdate,
+  updateActivePath,
+  updateLabelFor,
+  updateLogPath,
+  updatePlistPath,
+  updateRequestPath,
+  updateStatusPath,
+} from './pack-update.mjs';
+import { agentLeftoversPath } from './workbench-agent.mjs';
+import { checkOperationEntryBan, createOperation, readOperation, updateOperation } from './workbench-operation.mjs';
+import { readPublication } from './workbench-publication.mjs';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const PACK_UPDATE_SCRIPT = fileURLToPath(new URL('./pack-update.mjs', import.meta.url));
+const PACK_INSTALL_SCRIPT = fileURLToPath(new URL('./pack-install.mjs', import.meta.url));
+const BOOT_A = 'BOOT-UPD-AAAAAAAA-1111-1111-1111-111111111111';
+const makeClock = (sec, bootUuid = BOOT_A) => ({ ticks: (BigInt(sec) * 1000n).toString(), freq: '1000', bootUuid });
+
+function makeWorkspace(t, prefix = 'mono-pack-update-') {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const home = path.join(tmp, 'home');
+  const [claude, codex, root, product, repo, binDir, releasesDir] = [
+    path.join(home, '.claude'), path.join(home, '.codex'),
+    path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow'),
+    path.join(home, 'Mono'), path.join(tmp, 'repo'), path.join(tmp, 'bin'), path.join(tmp, 'releases'),
+  ];
+  for (const d of [claude, codex, root, product, repo, binDir, releasesDir]) fs.mkdirSync(d, { recursive: true });
+  const config = path.join(product, '.agents/mono-workflow.config.json');
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  atomicJson(config, { projectName: 'Mono', linearTeam: 'Mono', orchestration: { dispatch: { product: 'mono-agent-workflow' }, delivery: { releaseVerification: false } }, qa: { beforeMerge: false } });
+  atomicJson(path.join(root, 'control.json'), { state: 'idle' });
+  atomicJson(path.join(root, 'workers.json'), {});
+  atomicJson(path.join(root, 'qa/legacy-publications.json'), { version: 1, passes: {} });
+  fs.mkdirSync(path.join(claude, 'plugins/marketplaces/mono-marketplace'), { recursive: true });
+  atomicJson(path.join(claude, 'settings.json'), { extraKnownMarketplaces: { 'mono-marketplace': { source: { source: 'github', repo: 'darkdepot/mono' }, autoUpdate: false } } });
+  atomicJson(path.join(claude, 'plugins/known_marketplaces.json'), { 'mono-marketplace': { source: { source: 'github', repo: 'darkdepot/mono' }, autoUpdate: false } });
+  atomicJson(path.join(claude, 'plugins/installed_plugins.json'), { plugins: {} });
+  fs.mkdirSync(path.dirname(registryPath(root)), { recursive: true });
+  fs.writeFileSync(registryPath(root), JSON.stringify([fixtureProduct(product, 'mono-agent-workflow', 0, 'Mono', 'MONO')], null, 2), { mode: 0o600 });
+
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { env: fixtureGitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '-q', '-b', 'main'); git('config', 'user.email', 'test@example.com'); git('config', 'user.name', 'Test');
+  git('remote', 'add', 'origin', 'https://github.com/darkdepot/mono.git');
+  for (const d of ['templates', 'agents']) fs.cpSync(path.join(REPO_ROOT, d), path.join(repo, d), { recursive: true });
+  fs.cpSync(path.join(REPO_ROOT, 'scripts'), path.join(repo, 'scripts'), {
+    recursive: true, verbatimSymlinks: true,
+    filter: s => !s.split(path.sep).some(p => ['fixtures', 'test-fixtures'].includes(p)) && !s.endsWith('.test.mjs'),
+  });
+  fs.mkdirSync(path.join(repo, 'references'), { recursive: true });
+  fs.copyFileSync(path.join(REPO_ROOT, 'references/qa-recipes.md'), path.join(repo, 'references/qa-recipes.md'));
+  fs.mkdirSync(path.join(repo, 'skills/ship'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'skills/ship/SKILL.md'), '# ship\n');
+
+  const writeTag = version => {
+    fs.writeFileSync(path.join(repo, 'VERSION'), `${version}\n`);
+    git('add', '.'); git('commit', '-qm', `v${version}`); git('tag', `v${version}`);
+    const sha = git('rev-parse', `v${version}^{commit}`);
+    const dir = path.join(releasesDir, version);
+    fs.mkdirSync(dir, { recursive: true });
+    execFileSync('tar', ['-xf', '-', '-C', dir], { input: execFileSync('git', ['-C', repo, 'archive', `v${version}`], { env: fixtureGitEnv, maxBuffer: 32 * 1024 * 1024 }) });
+    return { tag: `v${version}`, version, sha, dir };
+  };
+  const [v11, v12, v13] = ['1.1.0', '1.2.0', '1.3.0'].map(writeTag);
+  const shaMap = { '1.1.0': v11.sha, '1.2.0': v12.sha, '1.3.0': v13.sha };
+
+  // Seed Codex cache at v1.1.0 so deferral checks verify the old cache stays intact.
+  const codexCache11 = path.join(codex, 'plugins/cache/mono-marketplace/mono/1.1.0');
+  fs.cpSync(v11.dir, codexCache11, { recursive: true });
+  atomicJson(path.join(codexCache11, '.codex-marketplace-install.json'), { revision: v11.sha });
+  fs.writeFileSync(path.join(codex, 'config.toml'), '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.1.0"\n');
+
+  const cliLog = path.join(tmp, 'cli-calls.jsonl');
+  const writeBin = (name, body) => fs.writeFileSync(path.join(binDir, name), body, { mode: 0o755 });
+  writeBin('claude', `#!${process.execPath}
+const fs=require('fs'),path=require('path'),a=process.argv.slice(2),cfg=process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude');
+fs.appendFileSync(${JSON.stringify(cliLog)},JSON.stringify({tool:'claude',args:a})+'\\n');
+const r=f=>fs.existsSync(f)?JSON.parse(fs.readFileSync(f,'utf8')):{};
+if(a.includes('auth'))process.exit((console.log('{"loggedIn":true}'),0));
+if(a[0]==='plugin'&&a[1]==='list')process.exit((console.log('{"installed":[],"errors":[]}'),0));
+if(a[0]==='plugin'&&a[1]==='marketplace')process.exit(0);
+if(a[0]==='plugin'&&(a[1]==='install'||a[1]==='update')){
+  const ver=(r(path.join(cfg,'settings.json'))?.extraKnownMarketplaces?.['mono-marketplace']?.source?.ref||'v1.1.0').replace(/^v/,'');
+  const dst=path.join(cfg,'plugins/cache/mono-marketplace/mono',ver);
+  fs.rmSync(dst,{recursive:true,force:true});fs.mkdirSync(path.dirname(dst),{recursive:true});
+  fs.cpSync(path.join(${JSON.stringify(releasesDir)},ver),dst,{recursive:true});
+  const reg=r(path.join(cfg,'plugins/installed_plugins.json'));reg.plugins=reg.plugins||{};
+  reg.plugins['mono@mono-marketplace']=[{version:ver,gitCommitSha:${JSON.stringify(shaMap)}[ver],installPath:dst,scope:'user'}];
+  fs.writeFileSync(path.join(cfg,'plugins/installed_plugins.json'),JSON.stringify(reg,null,2));process.exit(0);
+}
+if(a[0]==='-p'){
+  const row=(r(path.join(cfg,'plugins/installed_plugins.json')).plugins?.['mono@mono-marketplace']||[])[0];
+  console.log(JSON.stringify({type:'system',subtype:'init',plugins:row?[{name:'mono',source:'mono@mono-marketplace',path:row.installPath}]:[],skills:['mono:ship']}));
+  console.log(JSON.stringify({type:'result',is_error:false,result:'OK'}));process.exit(0);
+}
+`);
+  writeBin('codex', `#!${process.execPath}
+const fs=require('fs'),a=process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(cliLog)},JSON.stringify({tool:'codex',args:a})+'\\n');
+process.exit(0);
+`);
+  writeBin('jq', `#!${process.execPath}
+const d=JSON.parse(require('fs').readFileSync(0,'utf8'));
+if(typeof d?.session_id==='string'&&d.session_id){process.stdout.write(d.session_id+'\\n');process.exit(0);}process.exit(1);
+`);
+  writeBin('gh', '#!/bin/sh\necho "[]"\n');
+
+  const env = {
+    HOME: home, USER: process.env.USER || 'testuser', LOGNAME: process.env.LOGNAME || process.env.USER || 'testuser',
+    TMPDIR: tmp, PATH: `${binDir}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}/usr/bin:/bin:/usr/sbin:/sbin`,
+    MONO_CLAUDE_LOGIN_CHECK: 'off',
+  };
+  const readCliCalls = () => (fs.existsSync(cliLog) ? fs.readFileSync(cliLog, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []);
+  const clearCliCalls = () => { if (fs.existsSync(cliLog)) fs.unlinkSync(cliLog); };
+  return { tmp, home, claude, codex, codexCache11, root, config, repo, binDir, env, v11, v12, v13, readCliCalls, clearCliCalls, jqBin: path.join(binDir, 'jq') };
+}
+
+test('MONO-1088: launchd plist, env hygiene, no stale queued overwrite after kickstart, coalescing and resume', t => {
+  const f = makeWorkspace(t, 'mono-1088-plist-');
+  const launchCalls = [];
+  let reqIdSeen = null;
+  const mockLaunchctl = args => {
+    launchCalls.push(args);
+    // Simulate publisher starting immediately on kickstart and writing `preparing` to status.json!
+    if (args[0] === 'kickstart' && reqIdSeen) {
+      const sf = updateStatusPath(f.root, reqIdSeen);
+      atomicJson(sf, { ...readJson(sf), state: 'preparing', publisher: { pid: 999001, procStart: 'LIVE', processGroup: 999001, bootUuid: BOOT_A } });
+    }
+    return { ok: true, status: 0, stdout: '', stderr: '' };
+  };
+  const polluted = { ...f.env, ANTHROPIC_API_KEY: 'sk-secret', OPENAI_API_KEY: 'sk-oai', GH_TOKEN: 'gho-sec', CLAUDE_CONFIG_DIR: f.claude, CODEX_HOME: f.codex, CLAUDE_SESSION_ID: 's1' };
+
+  const enq = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: polluted }, {
+    platform: 'darwin', uid: 501, bootUuid: BOOT_A,
+    launchctl: args => {
+      if (args[0] === 'bootstrap') reqIdSeen = path.basename(path.dirname(args[2]));
+      return mockLaunchctl(args);
+    },
+  });
+  assert.equal(enq.code, 0);
+  assert.equal(enq.started, true);
+  assert.equal(enq.launchMode, 'launchd');
+  // Parent MUST NOT overwrite the publisher's `preparing` status back to stale `queued` after kickstart!
+  assert.equal(readJson(updateStatusPath(f.root, enq.requestId)).state, 'preparing');
+
+  // Plist: 0600 inside request dir, never LaunchAgents, KeepAlive.SuccessfulExit=false, RunAtLoad=false, no secrets, no -k.
+  const plist = updatePlistPath(f.root, enq.requestId);
+  assert.equal(plist.includes('Library/LaunchAgents'), false);
+  assert.equal(fs.statSync(plist).mode & 0o777, 0o600);
+  const xml = fs.readFileSync(plist, 'utf8');
+  assert.match(xml, /<key>RunAtLoad<\/key>\s*<false\/>/);
+  assert.match(xml, /<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>/);
+  assert.doesNotMatch(xml, /sk-secret|sk-oai|gho-sec|CLAUDE_CONFIG_DIR|CODEX_HOME|CLAUDE_SESSION_ID|osascript|Terminal/);
+  assert.deepEqual(launchCalls, [['bootstrap', 'gui/501', plist], ['kickstart', `gui/501/${enq.label}`]]);
+  assert.deepEqual(Object.keys(buildUpdateEnv({ home: f.home, env: polluted })).sort(), ['HOME', 'LOGNAME', 'PATH', 'TMPDIR', 'USER']);
+
+  // Duplicate while live coalesces without extra launchctl; duplicate after publisher death continues SAME requestId.
+  const rLive = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, {
+    platform: 'darwin', uid: 501, bootUuid: BOOT_A, launchctl: mockLaunchctl, isLockTreeDead: () => false,
+  });
+  assert.equal(rLive.started, false); assert.equal(rLive.requestId, enq.requestId); assert.equal(launchCalls.length, 2);
+
+  const rDead = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, {
+    platform: 'darwin', uid: 501, bootUuid: BOOT_A, isLockTreeDead: () => true,
+    launchctl: args => { launchCalls.push(args); return args[0] === 'bootstrap' ? { ok: false, status: 37, stderr: 'Service already loaded' } : { ok: true, status: 0, stdout: '', stderr: '' }; },
+  });
+  assert.equal(rDead.started, true); assert.equal(rDead.continued, true); assert.equal(rDead.requestId, enq.requestId);
+  assert.throws(() => buildUpdatePlist({ label: 'x', nodeBin: 'rel/node', updateScript: PACK_UPDATE_SCRIPT, root: f.root, requestId: 'upd-1', workingDir: f.tmp, logFile: path.join(f.tmp, 'a.log') }), /абсолютным/);
+});
+
+test('MONO-1088: crash after pointer switch and before readyAt recovers cleanly (1.1.0 -> 1.2.0) and never disables temporaryAgent', async t => {
+  const f = makeWorkspace(t, 'mono-1088-recover-');
+  const chatGptProcs = () => [{ pid: 44444, ppid: 1, group: 44444, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT' }];
+  const commonOverrides = {
+    uid: 501, launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }), readClock: () => makeClock(100),
+    installInputExtra: { jqBin: f.jqBin },
+    installOverrides: { processes: chatGptProcs, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false },
+  };
+  // 1. Verify runBackgroundUpdate never forces temporaryAgent: false.
+  let seenInput = null;
+  const rProbe = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v11.tag, home: f.home, env: f.env }, { launchMode: 'none' });
+  await runBackgroundUpdate({ root: f.root, requestId: rProbe.requestId, home: f.home, env: f.env }, {
+    installPack: async input => { seenInput = input; return { code: 0, outcome: 'stopped', reason: 'probe' }; },
+  });
+  assert.notEqual(seenInput.temporaryAgent, false, 'must never disable pack-install temporaryAgent recovery');
+  assert.equal(seenInput.skipCollection, true);
+
+  // 2. Install v1.1.0 cleanly first.
+  const r11 = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  const run11 = await runBackgroundUpdate({ root: f.root, requestId: r11.requestId, home: f.home, env: f.env }, commonOverrides);
+  assert.equal(run11.code, 0, JSON.stringify(run11));
+  assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.1.0');
+
+  // 3. Reproduce crash AFTER pointer switch / decision and BEFORE readyAt in a child process (finally never runs!).
+  const r12 = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  const crashScript = `
+    import { runBackgroundUpdate } from ${JSON.stringify(PACK_UPDATE_SCRIPT)};
+    await runBackgroundUpdate(
+      { root: ${JSON.stringify(f.root)}, requestId: ${JSON.stringify(r12.requestId)}, home: ${JSON.stringify(f.home)}, env: process.env },
+      {
+        readClock: () => ({ ticks: '200000', freq: '1000', bootUuid: ${JSON.stringify(BOOT_A)} }),
+        installInputExtra: { jqBin: ${JSON.stringify(f.jqBin)}, onAfterDecision: () => process.exit(137) },
+        installOverrides: { processes: () => [{ pid: 44444, ppid: 1, group: 44444, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT' }], cwdOf: () => ${JSON.stringify(f.tmp)}, restartWatcher: async () => {}, checkLogin: false },
+      }
+    );
+  `;
+  const crashed = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', crashScript], { env: f.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', status => resolve({ status, stderr }));
+  });
+  assert.equal(crashed.status, 137, crashed.stderr);
+
+  // Confirm post-crash broken state: halt:true, entry locked, op open without readyAt!
+  assert.equal(readJson(path.join(f.root, 'control.json')).halt, true);
+  assert.equal(readOperation(f.root)?.readyAt, null);
+  assert.equal(checkOperationEntryBan(f.root, { home: f.home, readClock: () => makeClock(201) }).blocked, true);
+
+  // 4. Recovery restart of the same update request finishes finalization: working v1.2.0, halt cleared, entry unlocked!
+  const recovered = await runBackgroundUpdate({ root: f.root, requestId: r12.requestId, home: f.home, env: f.env }, {
+    ...commonOverrides, readClock: () => makeClock(202),
+  });
+  assert.equal(recovered.code, 0, JSON.stringify(recovered));
+  assert.equal(recovered.state, 'active');
+  assert.equal(recovered.installResult.finalizedWithoutReplacement, true);
+  const pubAfter = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
+  assert.equal(pubAfter.version, '1.2.0');
+  assert.ok(pubAfter.readyAt);
+  assert.notEqual(readJson(path.join(f.root, 'control.json')).halt, true);
+  assert.equal(checkOperationEntryBan(f.root, { home: f.home, readClock: () => makeClock(203) }).blocked, false);
+  assert.equal(readOperation(f.root), null);
+});
+
+test('MONO-1088: open session never blocks next update (no EOPOPEN), ChatGPT defers Codex with 0 CLI calls, no new locks/sleeps', async t => {
+  const f = makeWorkspace(t, 'mono-1088-chatgpt-');
+  const launchCalls = [];
+  const mockLaunchctl = args => { launchCalls.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; };
+  assert.equal(isChatGptOrCodexProcess('/Applications/ChatGPT.app/Contents/MacOS/ChatGPT'), true);
+  assert.equal(isChatGptOrCodexProcess('/usr/bin/node server.js'), false);
+
+  // Seed an open idle Claude session so legacy ack collection would have left phase=collecting and triggered EOPOPEN!
+  const sessDir = path.join(f.claude, 'projects/-Users-test-Mono');
+  fs.mkdirSync(sessDir, { recursive: true });
+  const sid = '11111111-2222-4333-8444-555555555555';
+  fs.writeFileSync(path.join(sessDir, `${sid}.jsonl`), JSON.stringify({ type: 'assistant', sessionId: sid, message: { stop_reason: 'end_turn' } }) + '\n');
+  const chatGptProcs = () => [{ pid: 44444, ppid: 1, group: 44444, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT' }];
+
+  const enq12 = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { platform: 'darwin', uid: 501, launchctl: mockLaunchctl });
+  f.clearCliCalls();
+  const run12 = await runBackgroundUpdate({ root: f.root, requestId: enq12.requestId, home: f.home, env: f.env }, {
+    uid: 501, launchctl: mockLaunchctl, readClock: () => makeClock(100),
+    installInputExtra: { jqBin: f.jqBin, u5Sessions: [{ claudeId: sid, profile: '.claude', configDir: f.claude, journalFile: path.join(sessDir, `${sid}.jsonl`), pid: process.pid }] },
+    installOverrides: { processes: chatGptProcs, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false },
+  });
+  assert.equal(run12.code, 0, JSON.stringify(run12));
+  assert.equal(run12.state, 'active', 'must finish active without waiting on acks');
+  assert.equal(readOperation(f.root), null, 'operation must be closed so next update never hits EOPOPEN');
+  assert.equal(run12.status.codexDeferred, true);
+  assert.equal(run12.status.codexActualVersion, '1.1.0');
+  assert.equal(run12.status.codexCacheIntact, true);
+  assert.match(run12.summary, /Mono обновлён до 1\.2\.0.*Codex отложен.*1\.1\.0/);
+  assert.deepEqual(f.readCliCalls().filter(c => c.tool === 'codex'), [], 'zero codex CLI calls while ChatGPT runs');
+  assert.equal(inspectCodexLocalState(f.codex).activeVersion, '1.1.0');
+  assert.equal(fs.existsSync(updatePlistPath(f.root, enq12.requestId)), false);
+  assert.ok(launchCalls.some(a => a[0] === 'bootout' && a[1] === `gui/501/${enq12.label}`));
+
+  // Next update (v1.3.0) proceeds immediately without EOPOPEN!
+  const enq13 = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v13.tag, commit: f.v13.sha, home: f.home, env: f.env }, { launchMode: 'none' });
+  const run13 = await runBackgroundUpdate({ root: f.root, requestId: enq13.requestId, home: f.home, env: f.env }, {
+    readClock: () => makeClock(150), installInputExtra: { jqBin: f.jqBin },
+    installOverrides: { processes: chatGptProcs, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false },
+  });
+  assert.equal(run13.code, 0, JSON.stringify(run13));
+  assert.equal(run13.state, 'active');
+  assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.3.0');
+
+  // A second request MUST NEVER close another request's still-running operation between readyAt and progress.outcome!
+  const liveOp = createOperation(f.root, {
+    tag: f.v12.tag, version: f.v12.version, sha: f.v12.sha, bootUuid: BOOT_A, home: f.home,
+    installer: { pid: process.pid, procStart: null, processGroup: process.pid },
+  }).operation;
+  updateOperation(f.root, liveOp.id, op => { op.phase = 'collecting'; op.outcome = 'installed'; op.readyAt = new Date().toISOString(); });
+  const enqConcurrent = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v11.tag, home: f.home, env: f.env }, { launchMode: 'none' });
+  let concurrentInstallCalls = 0;
+  const concRes = await runBackgroundUpdate({ root: f.root, requestId: enqConcurrent.requestId, home: f.home, env: f.env }, {
+    bootUuid: BOOT_A, isPidAlive: () => true,
+    installPack: async () => { concurrentInstallCalls++; return { code: 0, outcome: 'installed', places: [] }; },
+  });
+  assert.equal(concRes.alreadyRunning, true);
+  assert.equal(concRes.openOperationId, liveOp.id);
+  assert.equal(concurrentInstallCalls, 0);
+  assert.equal(readOperation(f.root)?.id, liveOp.id, 'must leave live operation open so its owner writes progress.outcome');
+  assert.equal(readOperation(f.root)?.open, true);
+
+  // Verify no 20 s sleeps, Terminal/osascript, or new publisher/queue locks exist in pack-update.mjs.
+  const src = fs.readFileSync(PACK_UPDATE_SCRIPT, 'utf8').replace(/^\s*\/\/.*$/gm, '');
+  assert.doesNotMatch(src, /sleep\s+20|20_000|osascript|Terminal\.app|publisher\.lock|queue\.lock|PUBLISHER_POLL_MS|PUBLISHER_WAIT_TIMEOUT_MS/);
+});
+
+test('MONO-1088: --commit validated for --source and --repo, monotonic sequence, leftovers and CLI end-to-end', async t => {
+  const f = makeWorkspace(t, 'mono-1088-cli-');
+  const rOld = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v11.tag, home: f.home, env: f.env }, { launchMode: 'none' });
+  const rNew = enqueueBackgroundUpdate({ root: f.root, source: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { platform: 'darwin', uid: 501, launchctl: () => ({ ok: true, status: 0, stdout: '', stderr: '' }) });
+
+  // Matching --commit with --source succeeds; failed bootout records leftover without failing update.
+  const bootoutCalls = [];
+  const okRun = await runBackgroundUpdate({ root: f.root, requestId: rNew.requestId, home: f.home, env: f.env }, {
+    uid: 501,
+    launchctl: args => { bootoutCalls.push(args); return { ok: false, status: 5, stderr: 'I/O error' }; },
+    installPack: async input => ({ code: 0, outcome: 'installed', sha: input.commit, places: [{ kind: 'claude', place: f.claude, expected: '1.2.0', actual: '1.2.0', verified: true, folders: [] }] }),
+  });
+  assert.equal(okRun.state, 'active');
+  assert.equal(bootoutCalls.length, 3);
+  assert.ok(readJson(agentLeftoversPath(f.root)).some(x => x.label === rNew.label));
+
+  // Older request cannot overwrite newer active.json -> superseded.
+  const stale = await runBackgroundUpdate({ root: f.root, requestId: rOld.requestId, home: f.home, env: f.env }, {
+    installPack: async () => { throw new Error('must not run'); },
+  });
+  assert.equal(stale.state, 'superseded');
+  assert.equal(readJson(updateActivePath(f.root)).requestId, rNew.requestId);
+
+  // Mismatched --commit with --source MUST fail before publish and keep previous active.json intact!
+  const rBadSrc = enqueueBackgroundUpdate({ root: f.root, source: f.repo, config: f.config, tag: f.v12.tag, commit: 'f'.repeat(40), home: f.home, env: f.env }, { launchMode: 'none' });
+  const badSrcRun = await runBackgroundUpdate({ root: f.root, requestId: rBadSrc.requestId, home: f.home, env: f.env }, {
+    readClock: () => makeClock(100), installInputExtra: { jqBin: f.jqBin },
+    installOverrides: { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false },
+  });
+  assert.equal(badSrcRun.ok, false);
+  assert.equal(badSrcRun.state, 'failed');
+  assert.match(badSrcRun.reason, /ожидался коммит/);
+  assert.equal(readJson(updateActivePath(f.root)).requestId, rNew.requestId);
+
+  // CLI enqueue --detached + status + --help + input validation.
+  const cliEnq = spawnSync(process.execPath, [PACK_UPDATE_SCRIPT, 'enqueue', '--detached', '--root', f.root, '--source', f.repo, '--config', f.config, '--tag', f.v11.tag, '--commit', 'e'.repeat(40)], { env: f.env, encoding: 'utf8', timeout: 15_000 });
+  assert.equal(cliEnq.status, 0, cliEnq.stdout + cliEnq.stderr);
+  const { requestId } = JSON.parse(cliEnq.stdout);
+  let st = null;
+  for (let i = 0; i < 60; i++) {
+    st = JSON.parse(spawnSync(process.execPath, [PACK_UPDATE_SCRIPT, 'status', '--root', f.root, '--request-id', requestId], { env: f.env, encoding: 'utf8', timeout: 10_000 }).stdout);
+    if (st.found && !['queued', 'preparing'].includes(st.state)) break;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  assert.equal(st.state, 'failed');
+  assert.match(st.status.reason, /ожидался коммит/);
+  assert.equal(fs.existsSync(updateLogPath(f.root, requestId)), true);
+  assert.equal(readBackgroundUpdateStatus(f.root, rNew.requestId).state, 'active');
+  assert.match(spawnSync(process.execPath, [PACK_INSTALL_SCRIPT, '--help'], { encoding: 'utf8' }).stdout, /--background.*--commit|--commit.*--background/);
+  assert.throws(() => normalizeUpdateRequest({ tag: 'bad', root: f.root }, { home: f.home }), /тег/);
+  assert.throws(() => normalizeUpdateRequest({ tag: 'v1.0.0', commit: 'short', root: f.root }, { home: f.home }), /SHA/);
+  assert.equal(formatUpdateSummary({ state: 'active', version: '0.76.0', codexDeferred: false }), 'Mono обновлён до 0.76.0');
+  assert.ok(updateLabelFor(f.root, 'upd-1').startsWith('com.darkdepot.mono.update.'));
+});

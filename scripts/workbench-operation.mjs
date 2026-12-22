@@ -87,7 +87,9 @@ function parseStampMs(stamp) {
 
 // --- U2 Monotonic clock (single sysctl call, boot UUID checked first) ---
 
-export function readMonotonicClock({ readClock = null } = {}) {
+const SYSCTL_CLOCK_TIMEOUT_MS = 15_000;
+
+function readMonotonicClockOnce(readClock) {
   if (typeof readClock === 'function') {
     try {
       const val = readClock();
@@ -108,7 +110,7 @@ export function readMonotonicClock({ readClock = null } = {}) {
     'kern.monotonicclock_usecs',
     'hw.tbfrequency',
     'kern.bootsessionuuid',
-  ], { encoding: 'utf8', timeout: 2000 });
+  ], { encoding: 'utf8', timeout: SYSCTL_CLOCK_TIMEOUT_MS });
   if (res.error || res.status !== 0) {
     return { ok: false, reading: null, reason: res.error?.message || res.stderr?.trim() || 'ошибка sysctl' };
   }
@@ -117,6 +119,16 @@ export function readMonotonicClock({ readClock = null } = {}) {
   } catch (error) {
     return { ok: false, reading: null, reason: error.message };
   }
+}
+
+export function readMonotonicClock({ readClock = null, retries = 0 } = {}) {
+  const attempts = Number.isInteger(retries) && retries > 0 ? retries + 1 : 1;
+  let last = { ok: false, reading: null, reason: 'ошибка sysctl' };
+  for (let i = 0; i < attempts; i++) {
+    last = readMonotonicClockOnce(readClock);
+    if (last.ok) return last;
+  }
+  return last;
 }
 
 // Compute active elapsed ticks strictly on U2 clock.
@@ -1144,8 +1156,8 @@ export async function waitForOperationBoundary({
   onReport = null,
   checkAlive = true,
 }) {
-  const initialClock = readMonotonicClock({ readClock });
-  const baseClock = initialClock.ok ? initialClock.reading : null;
+  const initialClock = readMonotonicClock({ readClock, retries: 2 });
+  let baseClock = initialClock.ok ? initialClock.reading : null;
   let lastClock = baseClock;
   if (root && opId && baseClock) {
     try {
@@ -1198,29 +1210,42 @@ export async function waitForOperationBoundary({
     }
 
     // Check 30-minute active-time report strictly on U2 clock (never if clock unreadable).
-    if (!reported && baseClock) {
+    // Backfill baseClock on the first healthy reading if the initial clock call glitched.
+    if (!reported) {
       const sample = readMonotonicClock({ readClock });
       if (sample.ok) {
-        const elapsed = evaluateActiveWindow({
-          baseClock,
-          lastClock,
-          currentClock: sample.reading,
-          limitSeconds: reportAfterSeconds,
-        });
-        if (elapsed.status === 'ok') {
-          lastClock = sample.reading;
-          if (elapsed.expired) {
-            reported = true;
-            const reportedAt = new Date().toISOString();
-            if (root && opId) {
-              try {
-                updateOperation(root, opId, op => {
-                  op.holders = holders;
-                  op.waitingReportAt = reportedAt;
-                });
-              } catch { /* ignore if absent */ }
+        if (!baseClock) {
+          baseClock = sample.reading;
+          lastClock = baseClock;
+          if (root && opId) {
+            try {
+              updateOperation(root, opId, op => {
+                if (!op.waitingSinceClock) op.waitingSinceClock = baseClock;
+              });
+            } catch { /* operation may not exist in standalone unit check */ }
+          }
+        } else {
+          const elapsed = evaluateActiveWindow({
+            baseClock,
+            lastClock,
+            currentClock: sample.reading,
+            limitSeconds: reportAfterSeconds,
+          });
+          if (elapsed.status === 'ok') {
+            lastClock = sample.reading;
+            if (elapsed.expired) {
+              reported = true;
+              const reportedAt = new Date().toISOString();
+              if (root && opId) {
+                try {
+                  updateOperation(root, opId, op => {
+                    op.holders = holders;
+                    op.waitingReportAt = reportedAt;
+                  });
+                } catch { /* ignore if absent */ }
+              }
+              if (typeof onReport === 'function') await onReport({ holders, reportedAt, elapsed });
             }
-            if (typeof onReport === 'function') await onReport({ holders, reportedAt, elapsed });
           }
         }
       }

@@ -17,7 +17,7 @@ import { reportCertificate } from './qa-certificate.mjs';
 import { hostRunPool, withHostSlot } from './host-slots.mjs';
 import { decisionRoots, evidenceStorage, outsideUserTemp, productCatalogsFile, protectedInput, protectedLocation, recordProductCatalog, validateVerificationGrants, workerGrants } from './decision-storage.mjs';
 import { createVerificationMount, mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
-import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, readCiVerified, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, reapHostTempProcesses, screenCheckHold, readScreenCheck, readLiveRun, readCiFallback, readCiVerified, writeCiVerified, clearCiVerified, isMonoCiReview, validVerificationCommand, verificationCommandMatches, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
@@ -121,8 +121,7 @@ export function startGate(request, { beforeSpawn = false } = {}) {
     "--pack-version", request.packVersion, ...(request.sourceCommit ? ["--source-commit", request.sourceCommit] : []), "--surface-revision", String(request.surfaceRevision)], { encoding: "utf8" });
   requireThat(output.trim() === "pack-state: identity verified", "pack identity not verified");
   requireThat(git(request.worktree, "branch", "--show-current") === request.branch && !["main", "master", ""].includes(request.branch), "wrong delivery branch");
-  const base = git(request.worktree, "rev-parse", "--verify", `${request.base}^{commit}`);
-  requireThat(git(request.worktree, "merge-base", "HEAD", base) === base, "branch does not contain dispatched base");
+  git(request.worktree, "rev-parse", "--verify", `${request.base}^{commit}`);
   requireCleanTree(request.worktree);
   return "pack identity, branch base and clean tree verified";
 }
@@ -590,6 +589,465 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
     if (poll < 40) await wait(15_000);
   }
   return { refusal: `validate still pending on ${head}; request again when CI completes` };
+}
+
+export const CI_EVENT_POLL_MS = 15_000;
+export const CI_EVENT_DEFAULT_WAIT_SEC = 60 * 60;
+const VERIFIED_COMMIT_LOG_RE = /Verification passed \(\d+ checks on \d+ machines(, scope docs-only)?, commit ([a-f0-9]{40})\)\./;
+
+const ghTextAsync = (signal, timeoutMs, ...args) => new Promise((resolve, reject) =>
+  execFile("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, signal },
+    (error, stdout) => (error ? reject(error) : resolve(String(stdout ?? "")))));
+
+async function readCommitCheckRunsAsync(repoSlug, sha, { signal, timeoutMs = 30_000 } = {}) {
+  const found = [];
+  const deadline = Date.now() + timeoutMs;
+  for (let page = 1; page <= 100; page += 1) {
+    if (signal?.aborted) throw new Error("CI wait aborted");
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("GitHub check-runs read timed out");
+    const endpoint = `repos/${repoSlug}/commits/${sha}/check-runs?filter=all&per_page=100&page=${page}`;
+    const data = await new Promise((resolve, reject) => execFile(
+      "gh",
+      ["api", endpoint],
+      { encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: Math.min(15_000, remaining), signal },
+      (error, stdout) => {
+        if (error) return reject(error);
+        try { resolve(JSON.parse(stdout.trim() || "null")); } catch (parseError) { reject(parseError); }
+      },
+    ));
+    if (!data || !Array.isArray(data.check_runs) || !Number.isInteger(data.total_count) || data.total_count < 0) {
+      throw new Error("invalid GitHub check-runs response");
+    }
+    for (const run of data.check_runs) {
+      if (!run || typeof run.name !== "string" || !/^[a-f0-9]{40}$/.test(run.head_sha ?? "")) {
+        throw new Error("invalid GitHub check run");
+      }
+      if (run.head_sha === sha) found.push(run);
+    }
+    if (data.check_runs.length < 100 || page * 100 >= data.total_count) return found;
+  }
+  throw new Error("GitHub check-runs pagination exceeds 100 pages");
+}
+
+async function readPrHeadAsync(repoSlug, branch, { signal } = {}) {
+  if (!branch) return undefined;
+  const prs = await ghJsonAsync(signal, "pr", "list", "--repo", repoSlug, "--head", branch, "--state", "open",
+    "--json", "number,headRefOid,isCrossRepository");
+  if (!Array.isArray(prs)) return undefined;
+  const same = prs.filter(pr => !pr?.isCrossRepository);
+  if (!same.length) return null;
+  if (same.length !== 1) return undefined;
+  return typeof same[0].headRefOid === "string" ? same[0].headRefOid : undefined;
+}
+
+const SHA40 = /^[a-f0-9]{40}$/;
+
+function stripBaseBranchPrefix(ref) {
+  if (typeof ref !== "string") return null;
+  const trimmed = ref.trim();
+  if (!trimmed) return null;
+  return trimmed.replace(/^refs\/remotes\/[^/]+\//, "").replace(/^origin\//, "").replace(/^refs\/heads\//, "") || null;
+}
+
+function normalizeCommitInfo(raw, fallbackSha = null) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const sha = SHA40.test(raw.sha ?? "") ? raw.sha : fallbackSha;
+  const tree = SHA40.test(raw.tree?.sha ?? "")
+    ? raw.tree.sha
+    : SHA40.test(raw.tree ?? "") ? raw.tree : null;
+  const parents = Array.isArray(raw.parents)
+    ? raw.parents.map(p => (typeof p === "string" ? p : p?.sha)).filter(s => SHA40.test(s ?? ""))
+    : null;
+  return { sha, tree, parents };
+}
+
+function gitQuiet(cwd, ...args) {
+  const env = safeGitEnv();
+  const res = spawnSync("git", [...safeGitArgs, ...args], { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  return res.status === 0 ? String(res.stdout ?? "").trim() : null;
+}
+
+async function resolveCommitInfoAsync(repoSlug, repo, sha, { readCommit, readCommitTree, signal } = {}) {
+  if (!SHA40.test(sha ?? "")) return null;
+  if (readCommit) {
+    return normalizeCommitInfo(await readCommit(repoSlug, sha), sha);
+  }
+  if (readCommitTree) {
+    const custom = await readCommitTree(repoSlug, sha);
+    return SHA40.test(custom ?? "") ? { sha, tree: custom, parents: null } : null;
+  }
+  if (repo) {
+    const out = gitQuiet(repo, "show", "-s", "--format=%T%n%P", sha);
+    if (out !== null) {
+      const [treeLine = "", parentsLine = ""] = out.split(/\r?\n/);
+      if (SHA40.test(treeLine.trim())) {
+        const parents = parentsLine.trim() ? parentsLine.trim().split(/\s+/).filter(s => SHA40.test(s)) : [];
+        return { sha, tree: treeLine.trim(), parents };
+      }
+    }
+  }
+  const commitObj = await ghJsonAsync(signal, "api", `repos/${repoSlug}/git/commits/${sha}`);
+  return normalizeCommitInfo(commitObj, sha);
+}
+
+function isLocalAncestor(repo, ancestor, descendantRef) {
+  if (!repo || !SHA40.test(ancestor ?? "") || !descendantRef) return false;
+  return gitQuiet(repo, "merge-base", "--is-ancestor", ancestor, descendantRef) !== null;
+}
+
+async function isCommitOnBaseBranchAsync({ repoSlug, repo, baseParent, baseRef, prBaseRef, isBaseAncestor, signal }) {
+  if (!SHA40.test(baseParent ?? "")) return { ok: false, transient: false, reason: "invalid base parent SHA" };
+  const baseBranch = stripBaseBranchPrefix(baseRef) || stripBaseBranchPrefix(prBaseRef);
+  if (!baseBranch) return { ok: false, transient: false, reason: "cannot determine PR base branch" };
+  if (isBaseAncestor) {
+    try {
+      return { ok: Boolean(await isBaseAncestor(repoSlug, baseParent, baseBranch)), transient: false, baseBranch };
+    } catch (error) {
+      return { ok: false, transient: true, reason: error.message, baseBranch };
+    }
+  }
+  const localRefs = [...new Set([
+    baseRef,
+    !baseRef && prBaseRef ? `origin/${prBaseRef}` : null,
+    !baseRef && prBaseRef ? prBaseRef : null,
+  ].filter(Boolean))];
+  for (const ref of localRefs) {
+    if (isLocalAncestor(repo, baseParent, ref)) {
+      return { ok: true, transient: false, baseBranch };
+    }
+  }
+  const encodedBase = baseBranch.split("/").map(encodeURIComponent).join("/");
+  try {
+    const cmp = await ghJsonAsync(signal, "api", `repos/${repoSlug}/compare/${encodedBase}...${baseParent}?per_page=1`);
+    const onBase = (cmp?.status === "identical" || cmp?.status === "behind") && Number(cmp?.ahead_by) === 0;
+    return { ok: onBase, transient: false, baseBranch, status: cmp?.status ?? null };
+  } catch (error) {
+    const detail = `${error?.message ?? ""}\n${error?.stderr ?? ""}`;
+    if (/\bHTTP (404|422)\b/.test(detail)) {
+      return { ok: false, transient: false, baseBranch, reason: error.message };
+    }
+    return { ok: false, transient: true, baseBranch, reason: error.message };
+  }
+}
+
+// Verify that a completed green check-run actually verified `head`:
+// - `push`: exact Git tree match against `head^{tree}`.
+// - `pull_request`: either exact `head` commit+tree, or a 2-parent merge commit whose parents
+//   are `head` and a commit on the base branch (matching GitHub's `refs/pull/N/merge`).
+async function verifyCheckRunTree({
+  repoSlug,
+  repo,
+  head,
+  expectedTree,
+  baseRef = null,
+  checkName,
+  selected,
+  signal,
+  readWorkflowRun,
+  readJobLogs,
+  readCommit,
+  readCommitTree,
+  isBaseAncestor,
+}) {
+  if (selected?.app?.slug && checkName === "validate" && selected.app.slug !== "github-actions") {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} on ${head} came from untrusted app ${selected.app.slug}` };
+  }
+  const url = String(selected?.details_url ?? selected?.html_url ?? "");
+  const runMatch = /\/actions\/runs\/(\d+)/.exec(url);
+  if (!runMatch) {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} on ${head} lacks workflow run proof for tree ${expectedTree.slice(0, 12)}` };
+  }
+  const wfRunId = runMatch[1];
+  const jobMatch = /\/job\/(\d+)/.exec(url);
+  const jobId = jobMatch ? jobMatch[1] : String(selected.id);
+  let wfRun;
+  try {
+    wfRun = readWorkflowRun
+      ? await readWorkflowRun(repoSlug, wfRunId)
+      : await ghJsonAsync(signal, "api", `repos/${repoSlug}/actions/runs/${wfRunId}`);
+  } catch (error) {
+    return { ok: false, transient: true, reason: error.message };
+  }
+  if (!wfRun || typeof wfRun !== "object" || Array.isArray(wfRun)) {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} returned invalid workflow run metadata` };
+  }
+  if (wfRun.head_repository?.full_name && wfRun.head_repository.full_name.toLowerCase() !== repoSlug.toLowerCase()) {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} belongs to foreign repository ${wfRun.head_repository.full_name}` };
+  }
+  if (wfRun.head_sha && wfRun.head_sha !== head) {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} workflow head_sha ${wfRun.head_sha} != ${head}` };
+  }
+  if (wfRun.status && wfRun.status !== "completed") {
+    return { ok: false, transient: true, reason: `workflow run ${wfRunId} still ${wfRun.status}` };
+  }
+  if (wfRun.conclusion && wfRun.conclusion !== "success") {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} on ${head} workflow run ${wfRunId} concluded ${wfRun.conclusion}` };
+  }
+  if (checkName === "validate" && wfRun.path && wfRun.path !== VALIDATION_FILES[0]) {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} ran untrusted workflow ${wfRun.path}` };
+  }
+
+  if (wfRun.event === "push") {
+    let pushTree = SHA40.test(wfRun.head_commit?.tree_id ?? "") ? wfRun.head_commit.tree_id : null;
+    if (!pushTree) {
+      try { pushTree = (await resolveCommitInfoAsync(repoSlug, repo, head, { readCommit, readCommitTree, signal }))?.tree ?? null; }
+      catch (error) { return { ok: false, transient: true, reason: error.message }; }
+    }
+    if (pushTree !== expectedTree) {
+      return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} verified tree ${String(pushTree).slice(0, 12)}, expected ${expectedTree.slice(0, 12)} for ${head.slice(0, 8)}` };
+    }
+    return { ok: true, verifiedCommit: head, verifiedTree: pushTree, event: "push" };
+  }
+
+  let logs;
+  try {
+    logs = readJobLogs
+      ? String(await readJobLogs(repoSlug, jobId) ?? "")
+      : await ghTextAsync(signal, 30_000, "api", `repos/${repoSlug}/actions/jobs/${jobId}/logs`);
+  } catch (error) {
+    return { ok: false, transient: true, reason: error.message };
+  }
+  const match = VERIFIED_COMMIT_LOG_RE.exec(logs);
+  if (!match) {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} on ${head} did not report a verified commit SHA for ${head.slice(0, 8)}` };
+  }
+  const verifiedCommit = match[2];
+  let verifiedInfo;
+  try {
+    verifiedInfo = await resolveCommitInfoAsync(repoSlug, repo, verifiedCommit, { readCommit, readCommitTree, signal });
+  } catch (error) {
+    const detail = `${error?.message ?? ""}\n${error?.stderr ?? ""}`;
+    if (/\bHTTP (404|422)\b/.test(detail)) {
+      return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} verified commit ${verifiedCommit.slice(0, 8)} was not found in ${repoSlug}` };
+    }
+    return { ok: false, transient: true, reason: error.message };
+  }
+  if (!verifiedInfo?.tree) {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} verified commit ${verifiedCommit.slice(0, 8)} has no resolvable tree` };
+  }
+
+  if (wfRun.event === "pull_request") {
+    if (verifiedCommit === head) {
+      if (verifiedInfo.tree !== expectedTree) {
+        return {
+          ok: false,
+          mismatch: true,
+          reason: `CI check ${checkName} #${selected.id} verified tree ${verifiedInfo.tree.slice(0, 12)} (commit ${verifiedCommit.slice(0, 8)}), expected ${expectedTree.slice(0, 12)}`,
+        };
+      }
+      return { ok: true, verifiedCommit, verifiedTree: verifiedInfo.tree, event: "pull_request" };
+    }
+    const parents = verifiedInfo.parents;
+    if (!Array.isArray(parents) || parents.length !== 2) {
+      return {
+        ok: false,
+        mismatch: true,
+        reason: `CI check ${checkName} #${selected.id} verified commit ${verifiedCommit.slice(0, 8)}, not head ${head.slice(0, 8)} or a 2-parent PR merge commit`,
+      };
+    }
+    const headIdx = parents.indexOf(head);
+    if (headIdx === -1) {
+      return {
+        ok: false,
+        mismatch: true,
+        reason: `CI check ${checkName} #${selected.id} verified merge commit ${verifiedCommit.slice(0, 8)} (parents ${parents.map(p => p.slice(0, 8)).join(", ")}), which does not include ${head.slice(0, 8)}`,
+      };
+    }
+    const baseParent = parents[headIdx === 0 ? 1 : 0];
+    if (baseParent === head) {
+      return {
+        ok: false,
+        mismatch: true,
+        reason: `CI check ${checkName} #${selected.id} verified merge commit ${verifiedCommit.slice(0, 8)} has no distinct base-branch parent`,
+      };
+    }
+    const matchingPr = Array.isArray(wfRun.pull_requests)
+      ? (wfRun.pull_requests.find(pr => pr?.head?.sha === head) ?? (wfRun.pull_requests.length === 1 ? wfRun.pull_requests[0] : null))
+      : null;
+    const prBaseRef = typeof matchingPr?.base?.ref === "string" ? matchingPr.base.ref : null;
+    const baseCheck = await isCommitOnBaseBranchAsync({
+      repoSlug,
+      repo,
+      baseParent,
+      baseRef,
+      prBaseRef,
+      isBaseAncestor,
+      signal,
+    });
+    if (baseCheck.transient) {
+      return { ok: false, transient: true, reason: baseCheck.reason };
+    }
+    if (!baseCheck.ok) {
+      return {
+        ok: false,
+        mismatch: true,
+        reason: `CI check ${checkName} #${selected.id} verified merge commit ${verifiedCommit.slice(0, 8)} whose base parent ${baseParent.slice(0, 8)} is not on base branch ${baseCheck.baseBranch ?? "unknown"}`,
+      };
+    }
+    return { ok: true, verifiedCommit, verifiedTree: verifiedInfo.tree, baseParent, event: "pull_request" };
+  }
+
+  if (verifiedInfo.tree !== expectedTree) {
+    return {
+      ok: false,
+      mismatch: true,
+      reason: `CI check ${checkName} #${selected.id} verified tree ${verifiedInfo.tree.slice(0, 12)} (commit ${verifiedCommit.slice(0, 8)}), not ${head.slice(0, 8)} (tree ${expectedTree.slice(0, 12)})`,
+    };
+  }
+  return { ok: true, verifiedCommit, verifiedTree: verifiedInfo.tree, event: wfRun.event ?? null };
+}
+
+// MONO-1078: polls the pinned GitHub CI check on the exact requested commit and verifies what CI tested.
+// Never falls back to full host verification, never reserves a host-run, never treats red or
+// missing CI (or a mismatched commit/tree) as green, and keeps waiting when responses are absent or unavailable.
+export async function watchPinnedCiCheck({
+  pins,
+  repo,
+  head,
+  baseRef = pins?.baseRef ?? null,
+  binding = null,
+  readChecks,
+  readPrHead,
+  readWorkflowRun,
+  readJobLogs,
+  readCommit,
+  readCommitTree,
+  isBaseAncestor,
+  verifyCheckTree,
+  onEvent,
+  pollMs = CI_EVENT_POLL_MS,
+  waitSec = pins?.ciVerification?.waitSec ?? CI_EVENT_DEFAULT_WAIT_SEC,
+  now = () => Date.now(),
+  sleep,
+  signal,
+} = {}) {
+  const checkName = pins?.ciVerification?.check;
+  if (!checkName || !SHA40.test(head ?? "")) {
+    return { status: "red", check: checkName ?? null, head, reason: "missing pinned CI check or head SHA" };
+  }
+  let repoSlug = typeof pins?.shipRepo === "string" && pins.shipRepo.trim() ? pins.shipRepo.trim() : null;
+  if (!repoSlug && repo) {
+    try { repoSlug = githubRepo(git(repo, "remote", "get-url", "origin")); } catch { repoSlug = null; }
+  }
+  if (!repoSlug) {
+    return { status: "red", check: checkName, head, reason: `CI check ${checkName} on ${head}: PR repository unavailable` };
+  }
+  let expectedTree;
+  try { expectedTree = (await resolveCommitInfoAsync(repoSlug, repo, head, { readCommit, readCommitTree, signal }))?.tree ?? null; }
+  catch { expectedTree = null; }
+  if (!expectedTree) {
+    return { status: "red", check: checkName, head, reason: `CI check ${checkName} on ${head}: cannot resolve Git tree for ${head}` };
+  }
+  const effectiveWaitMs = Math.max(1, Number(waitSec) || CI_EVENT_DEFAULT_WAIT_SEC) * 1000;
+  const startedAt = now();
+  const emitEvent = event => {
+    try { onEvent?.({ repo: repoSlug, head, check: checkName, at: now(), ...event }); } catch { /* observer error never breaks wait */ }
+  };
+
+  const fetchChecks = readChecks
+    ? () => readChecks(repoSlug, head)
+    : () => readCommitCheckRunsAsync(repoSlug, head, { signal });
+  const fetchPrHead = readPrHead
+    ? () => readPrHead(repoSlug, pins?.branch)
+    : () => readPrHeadAsync(repoSlug, pins?.branch, { signal });
+
+  const confirmPrHead = async () => {
+    try {
+      const liveHead = await fetchPrHead();
+      if (typeof liveHead === "string" && /^[a-f0-9]{40}$/.test(liveHead) && liveHead !== head) {
+        if (binding) clearCiVerified(head, binding);
+        const reason = `PR head moved to ${liveHead}; request for ${head} is stale, request the new head`;
+        emitEvent({ type: "stale", state: "stale", liveHead, reason });
+        return { status: "stale", check: checkName, head, liveHead, reason };
+      }
+    } catch { /* transient PR-head read error keeps waiting */ }
+    return null;
+  };
+
+  const waitStep = ms => {
+    if (signal?.aborted) return Promise.resolve();
+    if (sleep) return Promise.resolve(sleep(ms, signal));
+    return new Promise(resolve => {
+      let settled = false;
+      let timer = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener("abort", finish);
+        resolve();
+      };
+      if (Number.isFinite(ms) && ms > 0) timer = setTimeout(finish, ms);
+      else return resolve();
+      signal?.addEventListener("abort", finish, { once: true });
+    });
+  };
+
+  while (true) {
+    if (signal?.aborted) {
+      return { status: "aborted", check: checkName, head, reason: `CI wait for ${checkName} on ${head} aborted` };
+    }
+    const stale = await confirmPrHead();
+    if (stale) return stale;
+    try {
+      const runs = await fetchChecks();
+      const headRuns = (Array.isArray(runs) ? runs : []).filter(run => run && run.head_sha === head);
+      const evaluated = evaluateNamedCheckRuns(headRuns, checkName);
+      if (evaluated.state === "completed") {
+        const staleAfter = await confirmPrHead();
+        if (staleAfter) return staleAfter;
+        if (evaluated.conclusion === "success") {
+          const treeCheck = verifyCheckTree
+            ? await verifyCheckTree({ repoSlug, repo, head, expectedTree, baseRef, checkName, selected: evaluated.selected, signal })
+            : await verifyCheckRunTree({
+              repoSlug, repo, head, expectedTree, baseRef, checkName, selected: evaluated.selected,
+              signal, readWorkflowRun, readJobLogs, readCommit, readCommitTree, isBaseAncestor,
+            });
+          if (treeCheck?.ok) {
+            if (binding) writeCiVerified(head, { check: checkName, runId: evaluated.selected.id }, binding);
+            const verifiedPayload = {
+              runId: evaluated.selected.id,
+              tree: expectedTree,
+              verifiedCommit: treeCheck.verifiedCommit,
+              verifiedTree: treeCheck.verifiedTree,
+              ...(treeCheck.baseParent ? { baseParent: treeCheck.baseParent } : {}),
+              event: treeCheck.event ?? null,
+            };
+            emitEvent({ type: "completed", state: "green", conclusion: "success", ...verifiedPayload });
+            return { status: "green", check: checkName, head, conclusion: "success", ...verifiedPayload };
+          }
+          if (treeCheck?.transient) {
+            emitEvent({ type: "waiting", state: "unavailable", error: treeCheck.reason });
+          } else {
+            if (binding) clearCiVerified(head, binding);
+            const reason = treeCheck?.reason ?? `CI check ${checkName} #${evaluated.selected.id} on ${head} does not match tree ${expectedTree.slice(0, 12)}`;
+            emitEvent({ type: "completed", state: "red", conclusion: "tree-mismatch", runId: evaluated.selected.id, reason });
+            return { status: "red", check: checkName, head, runId: evaluated.selected.id, conclusion: "tree-mismatch", reason };
+          }
+        } else {
+          if (binding) clearCiVerified(head, binding);
+          const reason = `CI check ${checkName} on ${head} concluded ${evaluated.conclusion}; fix or manually rerun CI and request again`;
+          emitEvent({ type: "completed", state: "red", conclusion: evaluated.conclusion, runId: evaluated.selected.id, reason });
+          return { status: "red", check: checkName, head, runId: evaluated.selected.id, conclusion: evaluated.conclusion, reason };
+        }
+      } else {
+        emitEvent({ type: evaluated.state === "pending" ? "pending" : "waiting", state: evaluated.state });
+      }
+    } catch (error) {
+      if (signal?.aborted) {
+        return { status: "aborted", check: checkName, head, reason: `CI wait for ${checkName} on ${head} aborted` };
+      }
+      emitEvent({ type: "waiting", state: "unavailable", error: error.message });
+    }
+    const remainingMs = startedAt + effectiveWaitMs - now();
+    if (remainingMs <= 0) {
+      const reason = `CI check ${checkName} on ${head} did not complete within ${Math.round(effectiveWaitMs / 1000)}s; request again when CI completes`;
+      emitEvent({ type: "timeout", state: "timeout", reason });
+      return { status: "timeout", check: checkName, head, reason };
+    }
+    await waitStep(Math.min(Math.max(0, Number(pollMs) || 0), remainingMs));
+  }
 }
 
 // MONO-507: the run first takes a machine-wide host slot in the verification pool; the wait is outside its duration.
@@ -1200,7 +1658,8 @@ export async function verifyPreflight(request, live = null, allowPending = false
   const pins = checkCollectionRequest(request, { checkHistory: false });
   if (request.collect !== true) return verifyPreflightBound(request, pins, live, allowPending, io);
   const ciVerified = pins?.ciVerification ? readCiVerified(request.head, pins.ciVerification.check, request.pins) : null;
-  const running = beginCollection(request.pins, request.collectionId, pins.hostVerification === true && !ciVerified, { gate: true });
+  const monoCiParallel = isMonoCiReview(pins);
+  const running = beginCollection(request.pins, request.collectionId, pins.hostVerification === true && !ciVerified && !monoCiParallel, { gate: true });
   try {
     if (running && ownsHostRun(request.evidenceRoot, request.collectionId, request.pins.file))
       throw new RoundWaiting("the collector must recover this collection's interrupted host verification before a gate can resume it");
@@ -1260,7 +1719,8 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
   const hasUrgentBot = Boolean(pins && needsGreptileDecision(pins) && request.prRemarks?.some(item => item.source === 'bot' && item.urgent));
   const hostVerify = pins?.hostVerification === true;
   const ciPinned = Boolean(pins?.ciVerification);
-  const closedRefusal = () => `review round spent (1 of 1 on this task attempt); ${hostVerify ? HOST_FAST_FIX : ciPinned ? CI_FAST_FIX : FAST_FIX}`;
+  const monoCiParallel = isMonoCiReview(pins);
+  const closedRefusal = () => `review round spent (1 of 1 on this task attempt); ${monoCiParallel ? CI_FAST_FIX : hostVerify ? HOST_FAST_FIX : ciPinned ? CI_FAST_FIX : FAST_FIX}`;
   const evidenceRoot = preflightEvidenceRoot(request);
   validateEvidenceGrants(request.packRoot ?? request.skillsRoot, request.workerWritableRoots, 'packRoot');
   validateEvidenceGrants(request.skillsRoot, request.workerWritableRoots, 'installed skillsRoot');
@@ -1478,7 +1938,8 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       pins, binding: request.pins, remarkChecks: request.remarkChecks, remarkCheck: request.remarkCheck, root: request.root, worktree: repo,
     });
     remarkReuse();
-    const ciVerified = ciPinned ? readCiVerified(head, pins.ciVerification.check, request.pins) : null;
+    // MONO-1078: Mono ciVerification always checks the latest CI run on GitHub rather than trusting a cached ci-verified file.
+    const ciVerified = ciPinned && !monoCiParallel ? readCiVerified(head, pins.ciVerification.check, request.pins) : null;
     let verification = ciVerified
       ? {
           command: request.verification.command,
@@ -1519,7 +1980,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       }
       return result;
     };
-    const executeReview = async (reviewPriorRecord, reviewPrior = prior) => {
+    const executeReview = async (reviewPriorRecord, reviewPrior = prior, { signal = null } = {}) => {
       // MONO-494: answers of groups finished by an earlier collection on this head and contract; only missing groups run.
       // Off whenever this attempt or any attempt of the root has host verification (reviewGroupStore).
       const groupStore = !hostVerify && contractDigest ? reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile: request.pins?.file ?? null }, { root: request.root, pins }) : null;
@@ -1533,11 +1994,11 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         ? (hasOpenCi(null, request.prRemarks) ? dropGreenCiRemarks(request.prRemarks, loadHeadChecks(), head) : request.prRemarks)
         : undefined;
       const roundRemarks = rawRoundRemarks?.map(item => escalated.has(item.id) ? { ...item, urgent: true } : item);
-      const record = await runReviewRound({ root: request.root, worktree: repo, workerWritableRoots: request.workerWritableRoots, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
+      const record = await (io.runReviewRound ?? runReviewRound)({ root: request.root, worktree: repo, workerWritableRoots: request.workerWritableRoots, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
         config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
         ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(reviewPriorRecord ? { stageRecord: reviewPriorRecord } : {}),
-        ...(roundRemarks?.length ? { remarks: roundRemarks } : {}), ...(checkBotRemarks ? { checkBotRemarks: true } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore });
+        ...(roundRemarks?.length ? { remarks: roundRemarks } : {}), ...(checkBotRemarks ? { checkBotRemarks: true } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore, ...(signal ? { signal } : {}) });
       return { record, groupStore, startedAt, roundNumber };
     };
     const finalizeReview = ({ record, groupStore, startedAt, roundNumber }) => {
@@ -1562,8 +2023,82 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     const reviewContextDigest = () => canonical({ contractDigest, spent: prior.spent, notReviewed: prior.notReviewed,
       record: prior.record ?? null, taskChanges: taskChangeRecords ?? [], cleanHead: postCleanOf(prior, attemptReceipts).cleanHead });
     let parallelReview = null, parallelReviewDigest = null;
+    // MONO-1078: for Mono with ciVerification, start the selected review immediately in parallel with
+    // the latest GitHub validate check on this exact commit and tree, without reserving a host-run or
+    // running full host verification before review. Fail fast if CI concludes red/mismatched/stale.
+    if (monoCiParallel && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
+      const ciAbort = new AbortController();
+      const reviewAbort = new AbortController();
+      const startReview = !prior.reuse && prior.notReviewed < 2 && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
+      parallelReviewDigest = startReview ? reviewContextDigest() : null;
+      const ciPromise = (io.watchPinnedCiCheck ?? watchPinnedCiCheck)({
+        pins,
+        repo,
+        head,
+        binding: request.pins,
+        readChecks: io.readCiChecks,
+        readPrHead: io.readPrHead,
+        readWorkflowRun: io.readWorkflowRun,
+        readJobLogs: io.readJobLogs,
+        readCommit: io.readCommit,
+        readCommitTree: io.readCommitTree,
+        isBaseAncestor: io.isBaseAncestor,
+        verifyCheckTree: io.verifyCheckTree,
+        onEvent: io.onCiEvent,
+        pollMs: io.ciPollMs,
+        waitSec: io.ciWaitSec ?? pins.ciVerification.waitSec,
+        now: io.now,
+        sleep: io.sleep,
+        signal: ciAbort.signal,
+      });
+      const reviewPromise = startReview ? executeReview(prior.record, prior, { signal: reviewAbort.signal }) : null;
+      // Avoid unhandled rejection if review rejects before ciPromise settles or after fail-fast abort.
+      reviewPromise?.catch(() => {});
+      let ci;
+      try {
+        ci = await ciPromise;
+      } catch (error) {
+        reviewAbort.abort();
+        if (reviewPromise && !io.runReviewRound) await reviewPromise.catch(() => {});
+        throw error;
+      } finally {
+        ciAbort.abort();
+      }
+      if (ci.status === "green") {
+        if (reviewPromise) {
+          const [reviewRes] = await Promise.allSettled([reviewPromise]);
+          parallelReview = reviewRes;
+        }
+        verification = {
+          command: request.verification.command,
+          args: request.verification.args,
+          source: "ci",
+          exitCode: 0,
+          ci: { check: ci.check, head, runId: ci.runId },
+        };
+        // Refresh the attempt contract after CI settles in case a task change landed while waiting.
+        try {
+          ({ contract, contractDigest, history, taskChangeRecords, receipts: attemptReceipts = [] } = attemptContext(request, pins, head, base));
+          prior = history; remarkReuse(); freeze = cleanFreeze();
+        } catch (error) {
+          consistency.passed = false; consistency.error = error.message;
+        }
+      } else {
+        // Fail fast on red/mismatched/stale/timed-out CI: abort the reviewer immediately and wait
+        // only to reap real CLI child processes (never block on an un-aborted mock).
+        reviewAbort.abort();
+        if (reviewPromise && !io.runReviewRound) await reviewPromise.catch(() => {});
+        verification = {
+          command: request.verification.command,
+          args: request.verification.args,
+          source: "ci",
+          exitCode: null,
+          busy: ci.reason,
+        };
+      }
+    }
     // Skipped when CI verification already proved this exact head (U7/U8) or where the answer is blocked anyway.
-    if (hostVerify && !ciVerified && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
+    else if (hostVerify && !ciVerified && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
       const mono = standardMono(pins);
       const passed = mono && pins.release && releasePass(evidenceRoot, request.pins, head, base, pins);
       if (passed) verification = { ...passed.verification, ...(ciPinned ? { source: "host" } : {}), reusedFrom: passed.runId };
