@@ -1121,6 +1121,7 @@ test('T5.8: Astra r2/r3 regressions (#3 pre-fresh codex inspect + fresh stepDead
   const freshDeadlines = [];
   const rRepeat = await f.runInstall('v1.1.0', {
     skipFresh: false,
+    codexOutsideWorkbench: false,
     onBeforeInspect: ({ phase, place, activeOp }) => {
       if (activeOp) {
         postPauseInspects.push({ phase, kind: place.kind, place: place.place, stepDeadline: readOperation(f.root)?.stepDeadline ?? null });

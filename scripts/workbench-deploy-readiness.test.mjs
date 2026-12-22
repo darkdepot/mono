@@ -472,6 +472,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   f.setFault({ failRef: 'v1.2.0', failProfile: '.claude-depot' });
   const rNoLogin1 = await f.runInstall('v1.2.0', {
     skipFresh: false,
+    codexOutsideWorkbench: false,
     checkLogin: ({ place }) => loginActive ? { ok: true } : { ok: false, reason: 'нужен вход для ' + place.place },
     onBeforeFresh: () => { freshCalls++; },
   });
@@ -485,6 +486,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   f.setFault({});
   const rNoLogin2 = await f.runInstall('v1.2.0', {
     skipFresh: false,
+    codexOutsideWorkbench: false,
     checkLogin: ({ place }) => loginActive ? { ok: true } : { ok: false, reason: 'нужен вход для ' + place.place },
     onBeforeFresh: () => { freshCalls++; },
   });
@@ -498,6 +500,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   const beforePass3 = f.readCalls().length;
   const rLoginOk = await f.runInstall('v1.2.0', {
     skipFresh: false,
+    codexOutsideWorkbench: false,
     checkLogin: () => ({ ok: true }),
     onBeforeFresh: () => { freshCalls++; },
   });
@@ -522,6 +525,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   f9.setHostProcesses(() => []);
   const r9Fail = await f9.runInstall('v1.2.0', {
     skipFresh: false,
+    codexOutsideWorkbench: false,
     profiles: [f9.depot, extraProfile],
     onBeforeFresh: ({ place, retained }) => { if (retained) retainedFreshSeen.push(place.place); },
   });
@@ -532,6 +536,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   // while freshFailAt STILL fails fresh session on extraProfile!
   const r9RetainedFail = await f9.runInstall('v1.2.0', {
     skipFresh: false,
+    codexOutsideWorkbench: false,
     profiles: [f9.depot],
     removePlaces: [extraProfile],
     onBeforeFresh: ({ place, retained }) => { if (retained) retainedFreshSeen.push(place.place); },

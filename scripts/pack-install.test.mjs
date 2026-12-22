@@ -172,7 +172,7 @@ function fixture(t, { qaPublication = false, tagInstaller = false, workbench = f
   fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.cpSync(releases['v1.0.0'].folder, dest, { recursive: true, verbatimSymlinks: true });
   fs.writeFileSync(path.join(codex, 'config.toml'), '[marketplaces.mono-marketplace]\nref = "v1.0.0"\n');
   atomicJson(path.join(dest, '.codex-marketplace-install.json'), { revision: releases['v1.0.0'].sha });
-  const options = { root, repo, tag: 'v1.1.0', config, home, env, profiles: [], removePlaces: [] };
+  const options = { root, repo, tag: 'v1.1.0', config, home, env, profiles: [], removePlaces: [], codexOutsideWorkbench: false };
   const events = [];
   const host = { processes: () => [] };
   const ps = `#!/bin/sh
@@ -202,7 +202,7 @@ esac
   fs.writeFileSync(path.join(bin, 'ps'), ps); fs.chmodSync(path.join(bin, 'ps'), 0o755);
   const runner = path.join(tmp, 'runner.mjs');
   fs.writeFileSync(runner, `import {installPack} from ${JSON.stringify(path.resolve('scripts/pack-install.mjs'))};
-const options=${JSON.stringify({ root, repo, config, home, tag: 'v1.1.0', profiles: [], removePlaces: [] })};
+const options=${JSON.stringify({ root, repo, config, home, tag: 'v1.1.0', profiles: [], removePlaces: [], codexOutsideWorkbench: false })};
 const result=await installPack({...options,env:process.env},{processes:()=>[],...(process.env.PACK_REAL_WATCHER?{}:{restartWatcher:async()=>{}})});
 console.log(JSON.stringify(result));process.exitCode=result.code;`);
   return { tmp, home, repo, root, bin, env, profiles, releases, options, host, events, runner, git,

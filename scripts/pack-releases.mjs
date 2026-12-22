@@ -432,6 +432,31 @@ export function rollbackRelease({
   });
 }
 
+// CAS removal of current.json when rolling back the very first move to the side-by-side store
+// (i.e. current.json did not exist before the failed install). Never removes a newer publish.
+export function removeReleasePointer({
+  releasesRoot = defaultReleasesRoot(),
+  expectedCommit,
+  expectedSequence = null,
+  lockOptions = {},
+} = {}) {
+  const rootDir = realOrResolved(releasesRoot);
+  const curFile = currentPointerPath(rootDir);
+  if (!lstat(curFile)) return { ok: true, removed: false, current: null };
+  return withPointerLock(rootDir, () => {
+    const existing = readRegularJson(curFile);
+    if (!existing) return { ok: true, removed: false, current: null };
+    const commitMatches = !expectedCommit || existing.commit?.toLowerCase() === String(expectedCommit).toLowerCase();
+    const seqMatches = !Number.isInteger(expectedSequence) || existing.sequence === expectedSequence;
+    if (!commitMatches || !seqMatches) {
+      return { ok: true, removed: false, superseded: true, current: existing };
+    }
+    fs.unlinkSync(curFile);
+    syncDir(rootDir);
+    return { ok: true, removed: true, current: null };
+  }, lockOptions);
+}
+
 export function listStagedReleases(releasesRoot = defaultReleasesRoot()) {
   const rootDir = realOrResolved(releasesRoot);
   if (!lstat(rootDir)?.isDirectory()) return [];

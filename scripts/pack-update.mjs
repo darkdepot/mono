@@ -267,7 +267,13 @@ export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
         const reqId = existing.requestId;
         const seq = existing.sequence;
         const st = writePrivateJson(updateStatusPath(root, reqId), {
-          ...existing, state: 'queued', launchMode: effectiveMode, launchError: null, reason: null, updatedAt: now(),
+          ...existing,
+          state: 'queued',
+          launchMode: effectiveMode,
+          plistPath: effectiveMode === 'launchd' ? updatePlistPath(root, reqId) : null,
+          launchError: null,
+          reason: null,
+          updatedAt: now(),
         });
         return { action: 'continue-existing', requestId: reqId, sequence: seq, status: st };
       }
@@ -288,7 +294,9 @@ export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
     const st = writePrivateJson(updateStatusPath(root, reqId), {
       schema: UPDATE_REQUEST_SCHEMA, requestId: reqId, key: normalized.key, sequence: seq,
       tag: normalized.tag, version: normalized.version, commit: normalized.commit,
-      state: 'queued', outcome: null, operationId: null, publisher: null, launchMode: effectiveMode, label: updateLabelFor(root, reqId),
+      state: 'queued', outcome: null, operationId: null, publisher: null, launchMode: effectiveMode,
+      label: updateLabelFor(root, reqId),
+      plistPath: effectiveMode === 'launchd' ? updatePlistPath(root, reqId) : null,
       codexOutsideWorkbench: normalized.codexOutsideWorkbench,
       codexDeferred: null, codexStatus: null, codexDeferredReason: null, codexActualVersion: null, codexCacheIntact: null,
       hosts: null, releaseStore: null, reason: null, launchError: null, createdAt, startedAt: null, finishedAt: null, updatedAt: createdAt,
@@ -366,10 +374,12 @@ export function formatUpdateSummary(status) {
   return `Обновление Mono до ${ver}: ${status.state}${status.reason ? ` (${status.reason})` : ''}`;
 }
 
-function cleanupRequestLaunchd(realRoot, { requestId, label, launchMode, uid, launchctl, maxBootoutAttempts }) {
-  const plistPath = updatePlistPath(realRoot, requestId);
-  if (launchMode === 'launchd' || stat(plistPath)) {
-    try { if (stat(plistPath)) fs.unlinkSync(plistPath); } catch { /* ignore */ }
+function cleanupRequestLaunchd(realRoot, { requestId, label, plistPath = null, launchMode, uid, launchctl, maxBootoutAttempts }) {
+  const expectedPlist = path.resolve(updatePlistPath(realRoot, requestId));
+  const recordedPlist = plistPath ? path.resolve(plistPath) : expectedPlist;
+  if (recordedPlist !== expectedPlist || recordedPlist.includes(`${path.sep}Library${path.sep}LaunchAgents`)) return;
+  if (launchMode === 'launchd' || stat(expectedPlist)) {
+    try { if (stat(expectedPlist)) fs.unlinkSync(expectedPlist); } catch { /* ignore */ }
     try {
       bootoutLaunchdLabel(realRoot, {
         label, opId: requestId, uid, launchctl, maxAttempts: maxBootoutAttempts,
@@ -417,6 +427,7 @@ function popNewestPendingUpdate(realRoot, finishedRequest, { now, uid, launchctl
       supersededCleanup.push({
         requestId: item.requestId,
         label: item.status.label ?? updateLabelFor(realRoot, item.requestId),
+        plistPath: item.status.plistPath ?? null,
         launchMode: item.status.launchMode,
       });
     }
@@ -705,7 +716,7 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
     return primaryResult;
   } finally {
     if (shouldBootout) {
-      cleanupRequestLaunchd(realRoot, { requestId, label, launchMode: status.launchMode, ...launchdOpts });
+      cleanupRequestLaunchd(realRoot, { requestId, label, plistPath: status.plistPath ?? null, launchMode: status.launchMode, ...launchdOpts });
     }
   }
 }
@@ -723,6 +734,7 @@ export { isChatGptOrCodexProcess, inspectCodexLocalState };
 
 if (isMain(import.meta.url)) {
   let resolvedRoot = null;
+  let resolvedRequestId = null;
   let shouldCleanOneShot = false;
   try {
     const [command, ...rest] = process.argv.slice(2);
@@ -732,6 +744,7 @@ if (isMain(import.meta.url)) {
       const options = parsePackCliArgs(rest);
       const root = options.root ? path.resolve(options.root) : defaultStateRoot(os.homedir());
       resolvedRoot = root;
+      resolvedRequestId = options.requestId ?? null;
       const res = command === 'enqueue'
         ? enqueueBackgroundUpdate({ ...options, root })
         : command === 'run'
@@ -739,17 +752,18 @@ if (isMain(import.meta.url)) {
           : command === 'status'
             ? readBackgroundUpdateStatus(root, options.requestId ?? null)
             : (() => { throw new Error(`неизвестная команда: ${command}`); })();
-      shouldCleanOneShot = command === 'enqueue' || (command === 'run' && res?.state !== 'waiting');
+      if (!resolvedRequestId && res?.requestId) resolvedRequestId = res.requestId;
+      shouldCleanOneShot = command === 'run' && res?.state !== 'waiting';
       console.log(JSON.stringify(res));
       process.exitCode = res.code;
     }
   } catch (error) {
-    shouldCleanOneShot = true;
+    shouldCleanOneShot = Boolean(resolvedRequestId);
     console.log(JSON.stringify({ code: 1, ok: false, state: 'failed', reason: error.message }));
     process.exitCode = 1;
   } finally {
-    if (shouldCleanOneShot) {
-      try { cleanupSelfOneShotLaunchAgent({ env: process.env, root: resolvedRoot }); } catch { /* best effort */ }
+    if (shouldCleanOneShot && resolvedRoot && resolvedRequestId) {
+      try { cleanupSelfOneShotLaunchAgent({ env: process.env, root: resolvedRoot, requestId: resolvedRequestId }); } catch { /* best effort */ }
     }
   }
 }

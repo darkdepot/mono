@@ -24,7 +24,7 @@ import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, r
 import { claudeReadyDigest, readRegularFile, setPublicationCodexDeferred } from './workbench-publication.mjs';
 import { classifyRollbackPlaceState, closeOperation, computePlaceSnapshotSha256, createOperation, nextRollbackPublicationNumber, readMonotonicClock, readOperation, readOperationById, recordRollbackIntent, stageAdapterCopy, updateOperation } from './workbench-operation.mjs';
 import { buildAgentEnv, cleanupLeftoverAgents, cleanupSelfOneShotLaunchAgent, defaultLaunchctl, registerTemporaryAgent, stageAgentBundle, verifyAgentReadyMark } from './workbench-agent.mjs';
-import { currentPointerPath, defaultReleasesRoot, publishSideBySideRelease, readCurrentRelease, rollbackRelease as rollbackSideBySideRelease } from './pack-releases.mjs';
+import { currentPointerPath, defaultReleasesRoot, publishSideBySideRelease, readCurrentRelease, removeReleasePointer, rollbackRelease as rollbackSideBySideRelease } from './pack-releases.mjs';
 import { installCodexStableEntry } from './codex-entry.mjs';
 import {
   assertSameGeneration,
@@ -533,16 +533,18 @@ export function pluginCopies(claudeDirs, codexPlaces, env) {
 }
 // A fresh session is a model call; 0.75.0 ran it under a 360 s limit, keep that margin.
 const FRESH_TIMEOUT = 360_000;
-function hasActiveSideBySidePointer(home) {
+function hasActiveSideBySidePointer(home, releasesRoot = null) {
   try {
-    const ptr = path.join(resolvedLocation(path.resolve(home ?? os.homedir())), '.mono-agent-workflow/releases/current.json');
+    const ptr = releasesRoot
+      ? currentPointerPath(path.resolve(releasesRoot))
+      : path.join(resolvedLocation(path.resolve(home ?? os.homedir())), '.mono-agent-workflow/releases/current.json');
     return Boolean(fs.lstatSync(ptr, { throwIfNoEntry: false })?.isFile());
   } catch { return false; }
 }
 export function shouldSkipFreshCalls(options = {}) {
   if (options.skipFresh === true) return true;
   if (options.skipFresh === false) return false;
-  return Boolean(options.sideBySide === true || hasActiveSideBySidePointer(options.home));
+  return Boolean(options.sideBySide === true || hasActiveSideBySidePointer(options.home, options.releasesRoot));
 }
 // desired: the release this place must hold now (the previous one during rollback).
 function fresh(place, verified, env, cwd, home, desired, { skipFresh = false } = {}) {
@@ -706,27 +708,34 @@ function selectWatcherPackRoot(releaseDir, placesList = []) {
   return (placesList ?? []).find(p => p?.verified && p.folders?.[0] && fs.existsSync(path.join(p.folders[0], 'scripts/watch-workers.mjs')))?.folders[0] ?? null;
 }
 
+const ONE_SHOT_WATCHER_FLAGS = new Set(['--once', '--help', '-h', '--version', '-v']);
+
 function parseWatcherCommandFlags(argv, command) {
   const tokens = Array.isArray(argv) && argv.length
     ? argv
     : String(command ?? '').trim().split(/\s+/).filter(Boolean);
-  const isWatcher = tokens.some(tok => /(?:^|[\\/])watch-workers\.mjs$/u.test(tok));
-  if (!isWatcher) return null;
+  const scriptIdx = tokens.findIndex(tok => /(?:^|[\\/])watch-workers\.mjs$/u.test(tok));
+  if (scriptIdx < 0) return null;
+  const watcherArgs = tokens.slice(scriptIdx + 1);
+  // Never treat one-shot invocations (`--once`, `--help`, etc.) as persistent watchers!
+  if (watcherArgs.some(tok => ONE_SHOT_WATCHER_FLAGS.has(tok) || tok.startsWith('--once='))) {
+    return null;
+  }
   let watchRoot = null;
   let watchConfig = null;
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i];
-    if (tok === '--root' && tokens[i + 1]) { watchRoot = tokens[++i]; continue; }
+  for (let i = 0; i < watcherArgs.length; i++) {
+    const tok = watcherArgs[i];
+    if (tok === '--root' && watcherArgs[i + 1]) { watchRoot = watcherArgs[++i]; continue; }
     if (tok.startsWith('--root=')) { watchRoot = tok.slice('--root='.length); continue; }
-    if (tok === '--config' && tokens[i + 1]) { watchConfig = tokens[++i]; continue; }
+    if (tok === '--config' && watcherArgs[i + 1]) { watchConfig = watcherArgs[++i]; continue; }
     if (tok.startsWith('--config=')) { watchConfig = tok.slice('--config='.length); continue; }
   }
-  return { watchRoot, watchConfig };
+  return { watchRoot, watchConfig, watcherArgs };
 }
 
-// Detect ONLY watchers that are actually running right now (before replacements).
-// Registered products, active control.json, dead/invalid watcher.json, and passed --watcher-config
-// are NEVER a reason to start a stopped watcher.
+// Detect ONLY long-running watchers that are actually running right now (before replacements).
+// Registered products, active control.json, dead/invalid watcher.json, passed --watcher-config,
+// and one-shot `watch-workers.mjs --once` invocations are NEVER a reason to start a watcher.
 function detectRunningWatchers({ roots, products, root, options, host, watcherPaths, readArgv }) {
   const rows = host.processes();
   const rootByCanon = new Map(roots.map(dir => [resolvedLocation(dir), dir]));
@@ -759,6 +768,7 @@ function detectRunningWatchers({ roots, products, root, options, host, watcherPa
         root: matchedRoot,
         pid: row.pid,
         procStart: row.procStart ?? null,
+        argv: parsed.watcherArgs,
         argvConfig: path.isAbsolute(parsed.watchConfig ?? '') ? path.resolve(parsed.watchConfig) : null,
       });
     }
@@ -780,6 +790,7 @@ function detectRunningWatchers({ roots, products, root, options, host, watcherPa
       root: dir,
       pid: old.pid,
       procStart: old.procStart,
+      argv: parsed.watcherArgs,
       argvConfig: path.isAbsolute(parsed.watchConfig ?? '') ? path.resolve(parsed.watchConfig) : null,
     });
   }
@@ -822,8 +833,13 @@ async function restartWatcher(folder, options, expected) {
       if (processStart(targetProc.pid) === targetProc.procStart) throw new Error('previous watcher did not stop');
     }
   }
+  const watcherArgs = Array.isArray(options.argv) && options.argv.length
+    ? options.argv
+    : (Array.isArray(options.runningWatcher?.argv) && options.runningWatcher.argv.length
+      ? options.runningWatcher.argv
+      : ['--root', options.root, ...(options.config ? ['--config', options.config] : [])]);
   const log = fs.openSync(path.join(options.root, 'watcher-install.log'), 'a', 0o600), started = Date.now();
-  const child = spawn(process.execPath, [path.join(folder, 'scripts/watch-workers.mjs'), '--root', options.root, '--config', options.config],
+  const child = spawn(process.execPath, [path.join(folder, 'scripts/watch-workers.mjs'), ...watcherArgs],
     { detached: true, env: options.env, stdio: ['ignore', log, log] });
   child.on('error', () => {}); child.unref(); fs.closeSync(log);
   for (const deadline = Date.now() + 45_000; Date.now() < deadline;) {
@@ -1072,10 +1088,22 @@ async function installMultiPlace(input, overrides = {}) {
     const verifiedInstallerParent = actualParentStart && (!parentStartEnv || actualParentStart === parentStartEnv)
       ? { pid: parentPidEnv, procStart: actualParentStart }
       : null;
+    // When the side-by-side release store is active (existing current.json, --side-by-side, or codexOutsideWorkbench),
+    // install Codex solely via current.json + mono-entry with ZERO codex CLI calls (never touch legacy plugin cache).
+    const codexStorePath = Boolean(
+      options.disableReleaseStore !== true &&
+      options.codexOutsideWorkbench !== false &&
+      (
+        options.codexOutsideWorkbench === true ||
+        options.sideBySide === true ||
+        options.env?.MONO_WB_CODEX_OUTSIDE === '1' ||
+        hasActiveSideBySidePointer(options.home, options.releasesRoot)
+      ),
+    );
     let codexOutsideWorkbench = Boolean(
       wb && (
+        codexStorePath ||
         options.codexOutsideWorkbench === true ||
-        (options.sideBySide === true && options.codexOutsideWorkbench !== false) ||
         options.env?.MONO_WB_CODEX_OUTSIDE === '1'
       ),
     );
@@ -1649,10 +1677,11 @@ async function installMultiPlace(input, overrides = {}) {
         throw new Error('Workbench: every Claude profile of this machine is required');
       if (wb && !places.some(place => place.kind === 'codex' && place.place === activeCodex))
         throw new Error('Workbench: active Codex directory does not match installation record');
-      // T7 (П4 = «да»): keep Codex completely outside the Workbench update and rollback set.
-      // Codex is only updated after collection closes (`collected === true`) when zero Codex processes run.
-      const deferredCodexPlaces = codexOutsideWorkbench ? places.filter(p => p.kind === 'codex') : [];
-      if (codexOutsideWorkbench) {
+      // Keep Codex outside legacy plugin-cache replacement whenever the side-by-side store path
+      // or П4 (codexOutsideWorkbench) is active: zero codex CLI calls, install mono-entry only.
+      const codexSeparate = Boolean(codexOutsideWorkbench || codexStorePath);
+      const deferredCodexPlaces = codexSeparate ? places.filter(p => p.kind === 'codex') : [];
+      if (codexSeparate) {
         places = places.filter(p => p.kind !== 'codex');
       }
       if (wb) for (const place of places.filter(p => wb.dirs.includes(p.place))) {
@@ -1813,11 +1842,38 @@ async function installMultiPlace(input, overrides = {}) {
       const releasesRoot = options.releasesRoot
         ? path.resolve(options.releasesRoot)
         : defaultReleasesRoot(options.home);
-      const prevReleaseCommit = (() => {
-        try { return readCurrentRelease(releasesRoot, { verify: false })?.commit ?? null; }
+      const prevReleasePointer = (() => {
+        try { return readCurrentRelease(releasesRoot, { verify: false }); }
         catch { return null; }
       })();
+      const prevReleaseCommit = prevReleasePointer?.commit ?? null;
       let releaseStorePublished = null;
+      let releaseStoreRolledBack = false;
+      const rollbackReleaseStoreIfPublished = () => {
+        if (releaseStoreRolledBack) return;
+        const rb = progress.releaseStoreRollback ?? (releaseStorePublished ? {
+          releasesRoot,
+          hadPointer: Boolean(prevReleasePointer),
+          prevCommit: prevReleaseCommit,
+          publishedCommit: expected.sha,
+          publishedSequence: releaseStorePublished.sequence ?? null,
+        } : null);
+        if (!rb) return;
+        releaseStoreRolledBack = true;
+        try {
+          if (rb.hadPointer && rb.prevCommit) {
+            if (rb.prevCommit.toLowerCase() !== String(rb.publishedCommit ?? '').toLowerCase()) {
+              rollbackSideBySideRelease({ releasesRoot: rb.releasesRoot, targetCommit: rb.prevCommit });
+            }
+          } else if (!rb.hadPointer) {
+            removeReleasePointer({
+              releasesRoot: rb.releasesRoot,
+              expectedCommit: rb.publishedCommit,
+              expectedSequence: rb.publishedSequence,
+            });
+          }
+        } catch { /* best effort on store pointer restore */ }
+      };
       const previousState = place => {
         const versions = [...new Set(place.entries.map(row => row.version))];
         let prior = null;
@@ -1956,7 +2012,8 @@ async function installMultiPlace(input, overrides = {}) {
       }
       // MONO-1090: No U3 hook injection, no history scans, no jq/Claude-version check,
       // and no installer halt on control.json (owner halt stays untouched).
-      if (progress.outcome === 'rolled-back') { progress.phase = 'install'; delete progress.reason; }
+      if (progress.outcome === 'rolled-back') { progress.phase = 'install'; delete progress.reason; delete progress.releaseStoreRollback; }
+      if (progress.outcome === 'installed') { delete progress.releaseStoreRollback; }
       delete progress.outcome;
       progress.pauseActive = false;
       persist();
@@ -2340,18 +2397,31 @@ async function installMultiPlace(input, overrides = {}) {
             // Publish installed release into side-by-side store (~/.mono-agent-workflow/releases/current.json)
             // so #735/#737 task entries resolve new tasks to the new version while keeping running tasks pinned.
             releaseStorePublished = publishToReleaseStore(options, expected);
-            if (releaseStorePublished) result.releaseStore = releaseStorePublished;
-            // Restart ONLY watchers that were already running right before this install (same root, never start stopped ones).
+            if (releaseStorePublished) {
+              result.releaseStore = releaseStorePublished;
+              progress.releaseStoreRollback = {
+                releasesRoot,
+                hadPointer: Boolean(prevReleasePointer),
+                prevCommit: prevReleaseCommit,
+                publishedCommit: expected.sha,
+                publishedSequence: releaseStorePublished.sequence ?? null,
+              };
+              persist();
+            }
+            // Restart ONLY long-running watchers that were already running right before this install,
+            // preserving their exact argv (never starting stopped ones or one-shot `--once` runs).
             if (runningWatchers.length) {
               const watcherPackRoot = selectWatcherPackRoot(releaseStorePublished?.releaseDir, result.places);
               if (!watcherPackRoot) throw new Error('нет проверенного каталога пакета для перезапуска наблюдателя');
               const restarted = [];
               for (const w of runningWatchers) {
-                if (!w.config || !fs.existsSync(w.config)) {
-                  throw new Error(`не найдена конфигурация для запущенного наблюдателя ${w.root}`);
-                }
-                await host.restartWatcher(watcherPackRoot, { ...options, root: w.root, config: w.config, runningWatcher: w }, expected);
-                restarted.push({ root: w.root, config: w.config, packRoot: watcherPackRoot, version: expected.version, restarted: true });
+                const restartArgs = Array.isArray(w.argv) && w.argv.length
+                  ? [...w.argv]
+                  : ['--root', w.root, ...(w.config ? ['--config', w.config] : [])];
+                await host.restartWatcher(watcherPackRoot, {
+                  ...options, root: w.root, config: w.config, argv: restartArgs, runningWatcher: w,
+                }, expected);
+                restarted.push({ root: w.root, config: w.config, argv: restartArgs, packRoot: watcherPackRoot, version: expected.version, restarted: true });
               }
               result.watchers = restarted;
             }
@@ -2482,6 +2552,7 @@ async function installMultiPlace(input, overrides = {}) {
             progress.workbench.repairReset = true;
             progress.workbench.created = [];
             persist();
+            rollbackReleaseStoreIfPublished();
             if (activeOp) {
               try {
                 closeOperation(wb.root, activeOp.id, { outcome: 'not-installed', exitKind: 'stopped', reason: error.message, removeActiveFile: true });
@@ -2489,11 +2560,7 @@ async function installMultiPlace(input, overrides = {}) {
             }
             throw new Error(reason + '. Workbench: ' + error.message + '. Повторите полную установку.');
           }
-          if (releaseStorePublished && prevReleaseCommit && prevReleaseCommit !== expected.sha) {
-            try {
-              rollbackSideBySideRelease({ releasesRoot, targetCommit: prevReleaseCommit });
-            } catch { /* best effort if previous commit was not in side-by-side store */ }
-          }
+          rollbackReleaseStoreIfPublished();
           if (runningWatchers.length) {
             const priorVersion = result.places.find(p => p.verified && p.actual)?.actual ?? null;
             const priorTarget = priorVersion ? (() => { try { return target('v' + priorVersion); } catch { return null; } })() : null;
@@ -2502,9 +2569,13 @@ async function installMultiPlace(input, overrides = {}) {
             if (rollbackWatcherFolder && priorTarget) {
               const restoredWatchers = [];
               for (const w of runningWatchers) {
-                if (!w.config || !fs.existsSync(w.config)) continue;
-                await host.restartWatcher(rollbackWatcherFolder, { ...options, root: w.root, config: w.config, runningWatcher: w }, priorTarget);
-                restoredWatchers.push({ root: w.root, config: w.config, packRoot: rollbackWatcherFolder, version: priorTarget.version, restarted: true });
+                const restartArgs = Array.isArray(w.argv) && w.argv.length
+                  ? [...w.argv]
+                  : ['--root', w.root, ...(w.config ? ['--config', w.config] : [])];
+                await host.restartWatcher(rollbackWatcherFolder, {
+                  ...options, root: w.root, config: w.config, argv: restartArgs, runningWatcher: w,
+                }, priorTarget);
+                restoredWatchers.push({ root: w.root, config: w.config, argv: restartArgs, packRoot: rollbackWatcherFolder, version: priorTarget.version, restarted: true });
               }
               result.watchers = restoredWatchers;
             }
@@ -2533,6 +2604,7 @@ async function installMultiPlace(input, overrides = {}) {
         }
         delete progress.startedPlaces;
         delete progress.startedAt;
+        delete progress.releaseStoreRollback;
         // MONO-1090: No installer halt or product locks to release; control.json stays untouched.
         progress.pauseActive = false;
         persist();
@@ -2604,172 +2676,162 @@ async function installMultiPlace(input, overrides = {}) {
         if (activeOp && typeof options.onAfterBanStep === 'function') {
           await options.onAfterBanStep({ step: 'write-progress-outcome' });
         }
-        if (activeOp) {
-          // MONO-1090: With side-by-side release store (`current.json` + stable `mono-entry`),
-          // installing never touches running ChatGPT/Codex sessions (`codex app-server`, Desktop, CLI),
-          // so install Codex immediately without deferral or interactive `codex` CLI commands.
-          // Keep deferral ONLY for the legacy plugin-cache path when the release store is unavailable.
-          const hasPendingSessions = false;
-          let codexUpdateMeta = {};
-          let codexBrokenReason = null;
-          if (codexOutsideWorkbench) {
-            if (!hasPendingSessions && result.outcome === 'installed' && deferredCodexPlaces.length && releaseStorePublished?.releaseDir) {
-              try {
-                const updatedCodexResults = installCodexViaReleaseStore(deferredCodexPlaces, {
-                  options, expected, releaseStore: releaseStorePublished,
-                });
-                result.places = [...result.places, ...updatedCodexResults];
-                result.codexDeferred = false;
-                result.codexStatus = 'updated';
-                result.codexActualVersion = expected.version;
-                progress.places = result.places;
+        // MONO-1090: With side-by-side release store (`current.json` + stable `mono-entry`),
+        // install Codex immediately (for BOTH Workbench and non-Workbench direct updates!) with ZERO codex CLI calls,
+        // regardless of running ChatGPT/Codex processes. Keep deferral ONLY for legacy plugin-cache path when store is unavailable.
+        const hasPendingSessions = false;
+        let codexUpdateMeta = {};
+        let codexBrokenReason = null;
+        if (codexSeparate) {
+          if (!hasPendingSessions && result.outcome === 'installed' && deferredCodexPlaces.length && releaseStorePublished?.releaseDir) {
+            try {
+              const updatedCodexResults = installCodexViaReleaseStore(deferredCodexPlaces, {
+                options, expected, releaseStore: releaseStorePublished,
+              });
+              result.places = [...result.places, ...updatedCodexResults];
+              result.codexDeferred = false;
+              result.codexStatus = 'updated';
+              result.codexActualVersion = expected.version;
+              progress.places = result.places;
+              if (progress.workbench) {
                 progress.workbench.codexDeferred = false;
                 delete progress.workbench.codexDeferredReason;
                 progress.workbench.codexActualVersion = expected.version;
-                persist();
-                try { setPublicationCodexDeferred(wb.root, false, { home: options.home }); } catch { /* ignore */ }
-                codexUpdateMeta = {
-                  codexOutsideWorkbench: true,
-                  codexDeferred: false,
-                  codexStatus: 'updated',
-                  codexActualVersion: expected.version,
-                  places: result.places,
-                };
-              } catch (err) {
-                const codexLocal = inspectCodexLocalState(activeCodex);
-                result.codexDeferred = true;
-                result.codexStatus = 'deferred';
-                result.codexDeferredReason = err?.message ?? 'Codex отложен';
-                if (codexLocal.activeVersion) result.codexActualVersion = codexLocal.activeVersion;
+              }
+              persist();
+              if (wb) try { setPublicationCodexDeferred(wb.root, false, { home: options.home }); } catch { /* ignore */ }
+              codexUpdateMeta = {
+                codexOutsideWorkbench: Boolean(codexOutsideWorkbench),
+                codexDeferred: false,
+                codexStatus: 'updated',
+                codexActualVersion: expected.version,
+                places: result.places,
+              };
+            } catch (err) {
+              const codexLocal = inspectCodexLocalState(activeCodex);
+              result.codexDeferred = true;
+              result.codexStatus = 'deferred';
+              result.codexDeferredReason = err?.message ?? 'Codex отложен';
+              if (codexLocal.activeVersion) result.codexActualVersion = codexLocal.activeVersion;
+              if (progress.workbench) {
                 progress.workbench.codexDeferred = true;
                 progress.workbench.codexDeferredReason = result.codexDeferredReason;
                 if (codexLocal.activeVersion) progress.workbench.codexActualVersion = codexLocal.activeVersion;
+              }
+              persist();
+              codexUpdateMeta = {
+                codexOutsideWorkbench: Boolean(codexOutsideWorkbench),
+                codexDeferred: true,
+                codexStatus: 'deferred',
+                codexDeferredReason: result.codexDeferredReason,
+                ...(codexLocal.activeVersion ? { codexActualVersion: codexLocal.activeVersion } : {}),
+                places: result.places,
+              };
+            }
+          } else if (codexOutsideWorkbench && activeOp) {
+            const liveCodexRunning = () => {
+              try {
+                const rows = host.processes();
+                return Array.isArray(rows) && rows.some(r =>
+                  r && !r.state?.startsWith('Z') && isChatGptOrCodexProcess(r.command),
+                );
+              } catch {
+                return true; // fail closed: do not touch legacy plugin cache if process table unreadable
+              }
+            };
+            const deferredLoginChecker = options.checkLogin === false ? null : (options.checkLogin ?? host.checkLogin);
+            if (!hasPendingSessions && result.outcome === 'installed' && deferredCodexPlaces.length && !liveCodexRunning()) {
+              let allCodexUpdated = true;
+              const updatedCodexResults = [];
+              const cwdCodex = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-codex-fresh-'));
+              try {
+                for (const cp of deferredCodexPlaces) {
+                  const priorTag = (() => { try { return codexRef(cp); } catch { return null; } })();
+                  const priorTarget = priorTag ? (() => { try { return target(priorTag); } catch { return null; } })() : null;
+                  const configPath = path.join(cp.place, 'config.toml');
+                  const priorConfigRaw = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : null;
+                  const hadPriorRegistration = Boolean(priorTag || priorConfigRaw !== null);
+                  let obs = inspectPlace(cp, expected, true);
+                  let touched = false;
+                  let failErr = null;
+                  try {
+                    if (typeof deferredLoginChecker === 'function') {
+                      const lRes = deferredLoginChecker({ place: cp, kind: 'codex', env: options.env, home: options.home });
+                      if (lRes && lRes.ok === false) {
+                        throw new Error(lRes.reason || 'нужен вход Codex');
+                      }
+                    }
+                    if (!obs.verified) {
+                      touched = true;
+                      put(cp, expected, options.env, null);
+                      obs = inspectPlace(cp, expected, true);
+                    }
+                    if (!obs.verified) throw new Error(obs.error ?? 'Codex verification failed');
+                    fresh(cp, obs, options.env, cwdCodex, options.home, expected, { skipFresh: shouldSkipFreshCalls(options) });
+                    updatedCodexResults.push(obs);
+                  } catch (err) {
+                    failErr = err;
+                    allCodexUpdated = false;
+                    // Restore prior Codex registration/version whenever we mutated an existing Codex setup,
+                    // even if an earlier `plugin list` check failed transiently, and verify restoration!
+                    if (touched && hadPriorRegistration) {
+                      let restored = false;
+                      if (priorTarget) {
+                        try {
+                          put(cp, priorTarget, options.env, null);
+                          restored = inspectPlace(cp, priorTarget, true).verified;
+                        } catch { restored = false; }
+                      }
+                      if (!restored && priorConfigRaw !== null) {
+                        try {
+                          const tmpCfg = `${configPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+                          fs.writeFileSync(tmpCfg, priorConfigRaw, 'utf8');
+                          fs.renameSync(tmpCfg, configPath);
+                          restored = priorTarget
+                            ? inspectPlace(cp, priorTarget, true).verified
+                            : (fs.existsSync(configPath) && fs.readFileSync(configPath, 'utf8') === priorConfigRaw);
+                        } catch { restored = false; }
+                      }
+                      if (!restored) {
+                        codexBrokenReason = `обновление Codex не завершено, прежняя регистрация ${cp.place} не восстановлена: ${failErr?.message ?? 'ошибка'}`;
+                      }
+                    }
+                    break;
+                  }
+                }
+              } finally {
+                fs.rmSync(cwdCodex, { recursive: true, force: true });
+              }
+              if (allCodexUpdated && updatedCodexResults.length === deferredCodexPlaces.length) {
+                result.places = [...result.places, ...updatedCodexResults];
+                result.codexDeferred = false;
+                result.codexStatus = 'updated';
+                progress.places = result.places;
+                progress.workbench.codexDeferred = false;
+                delete progress.workbench.codexDeferredReason;
+                persist();
+                try { setPublicationCodexDeferred(wb.root, false, { home: options.home }); } catch { /* ignore */ }
+                codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: false, codexStatus: 'updated', places: result.places };
+              } else if (codexBrokenReason) {
+                result.code = 1;
+                result.outcome = 'stopped';
+                result.reason = codexBrokenReason;
+                result.codexDeferred = true;
+                result.codexStatus = 'broken';
+                result.codexRestoreFailed = true;
+                result.codexDeferredReason = codexBrokenReason;
+                progress.workbench.codexDeferred = true;
+                progress.workbench.codexStatus = 'broken';
+                progress.workbench.codexDeferredReason = codexBrokenReason;
                 persist();
                 codexUpdateMeta = {
                   codexOutsideWorkbench: true,
                   codexDeferred: true,
-                  codexStatus: 'deferred',
-                  codexDeferredReason: result.codexDeferredReason,
-                  ...(codexLocal.activeVersion ? { codexActualVersion: codexLocal.activeVersion } : {}),
+                  codexStatus: 'broken',
+                  codexRestoreFailed: true,
+                  codexDeferredReason: codexBrokenReason,
                   places: result.places,
                 };
-              }
-            } else {
-              const liveCodexRunning = () => {
-                try {
-                  const rows = host.processes();
-                  return Array.isArray(rows) && rows.some(r =>
-                    r && !r.state?.startsWith('Z') && isChatGptOrCodexProcess(r.command),
-                  );
-                } catch {
-                  return true; // fail closed: do not touch legacy plugin cache if process table unreadable
-                }
-              };
-              const deferredLoginChecker = options.checkLogin === false ? null : (options.checkLogin ?? host.checkLogin);
-              if (!hasPendingSessions && result.outcome === 'installed' && deferredCodexPlaces.length && !liveCodexRunning()) {
-                let allCodexUpdated = true;
-                const updatedCodexResults = [];
-                const cwdCodex = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-codex-fresh-'));
-                try {
-                  for (const cp of deferredCodexPlaces) {
-                    const priorTag = (() => { try { return codexRef(cp); } catch { return null; } })();
-                    const priorTarget = priorTag ? (() => { try { return target(priorTag); } catch { return null; } })() : null;
-                    const configPath = path.join(cp.place, 'config.toml');
-                    const priorConfigRaw = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : null;
-                    const hadPriorRegistration = Boolean(priorTag || priorConfigRaw !== null);
-                    let obs = inspectPlace(cp, expected, true);
-                    let touched = false;
-                    let failErr = null;
-                    try {
-                      if (typeof deferredLoginChecker === 'function') {
-                        const lRes = deferredLoginChecker({ place: cp, kind: 'codex', env: options.env, home: options.home });
-                        if (lRes && lRes.ok === false) {
-                          throw new Error(lRes.reason || 'нужен вход Codex');
-                        }
-                      }
-                      if (!obs.verified) {
-                        touched = true;
-                        put(cp, expected, options.env, null);
-                        obs = inspectPlace(cp, expected, true);
-                      }
-                      if (!obs.verified) throw new Error(obs.error ?? 'Codex verification failed');
-                      fresh(cp, obs, options.env, cwdCodex, options.home, expected, { skipFresh: shouldSkipFreshCalls(options) });
-                      updatedCodexResults.push(obs);
-                    } catch (err) {
-                      failErr = err;
-                      allCodexUpdated = false;
-                      // Restore prior Codex registration/version whenever we mutated an existing Codex setup,
-                      // even if an earlier `plugin list` check failed transiently, and verify restoration!
-                      if (touched && hadPriorRegistration) {
-                        let restored = false;
-                        if (priorTarget) {
-                          try {
-                            put(cp, priorTarget, options.env, null);
-                            restored = inspectPlace(cp, priorTarget, true).verified;
-                          } catch { restored = false; }
-                        }
-                        if (!restored && priorConfigRaw !== null) {
-                          try {
-                            const tmpCfg = `${configPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-                            fs.writeFileSync(tmpCfg, priorConfigRaw, 'utf8');
-                            fs.renameSync(tmpCfg, configPath);
-                            restored = priorTarget
-                              ? inspectPlace(cp, priorTarget, true).verified
-                              : (fs.existsSync(configPath) && fs.readFileSync(configPath, 'utf8') === priorConfigRaw);
-                          } catch { restored = false; }
-                        }
-                        if (!restored) {
-                          codexBrokenReason = `обновление Codex не завершено, прежняя регистрация ${cp.place} не восстановлена: ${failErr?.message ?? 'ошибка'}`;
-                        }
-                      }
-                      break;
-                    }
-                  }
-                } finally {
-                  fs.rmSync(cwdCodex, { recursive: true, force: true });
-                }
-                if (allCodexUpdated && updatedCodexResults.length === deferredCodexPlaces.length) {
-                  result.places = [...result.places, ...updatedCodexResults];
-                  result.codexDeferred = false;
-                  result.codexStatus = 'updated';
-                  progress.places = result.places;
-                  progress.workbench.codexDeferred = false;
-                  delete progress.workbench.codexDeferredReason;
-                  persist();
-                  try { setPublicationCodexDeferred(wb.root, false, { home: options.home }); } catch { /* ignore */ }
-                  codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: false, codexStatus: 'updated', places: result.places };
-                } else if (codexBrokenReason) {
-                  result.code = 1;
-                  result.outcome = 'stopped';
-                  result.reason = codexBrokenReason;
-                  result.codexDeferred = true;
-                  result.codexStatus = 'broken';
-                  result.codexRestoreFailed = true;
-                  result.codexDeferredReason = codexBrokenReason;
-                  progress.workbench.codexDeferred = true;
-                  progress.workbench.codexStatus = 'broken';
-                  progress.workbench.codexDeferredReason = codexBrokenReason;
-                  persist();
-                  codexUpdateMeta = {
-                    codexOutsideWorkbench: true,
-                    codexDeferred: true,
-                    codexStatus: 'broken',
-                    codexRestoreFailed: true,
-                    codexDeferredReason: codexBrokenReason,
-                    places: result.places,
-                  };
-                } else {
-                  const codexLocal = inspectCodexLocalState(activeCodex);
-                  result.codexDeferred = true;
-                  result.codexStatus = 'deferred';
-                  result.codexDeferredReason = 'Codex отложен';
-                  if (codexLocal.activeVersion) result.codexActualVersion = codexLocal.activeVersion;
-                  progress.workbench.codexDeferred = true;
-                  progress.workbench.codexDeferredReason = 'Codex отложен';
-                  if (codexLocal.activeVersion) progress.workbench.codexActualVersion = codexLocal.activeVersion;
-                  persist();
-                  codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'deferred', codexDeferredReason: 'Codex отложен', ...(codexLocal.activeVersion ? { codexActualVersion: codexLocal.activeVersion } : {}), places: result.places };
-                }
               } else {
                 const codexLocal = inspectCodexLocalState(activeCodex);
                 result.codexDeferred = true;
@@ -2782,8 +2844,21 @@ async function installMultiPlace(input, overrides = {}) {
                 persist();
                 codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'deferred', codexDeferredReason: 'Codex отложен', ...(codexLocal.activeVersion ? { codexActualVersion: codexLocal.activeVersion } : {}), places: result.places };
               }
+            } else {
+              const codexLocal = inspectCodexLocalState(activeCodex);
+              result.codexDeferred = true;
+              result.codexStatus = 'deferred';
+              result.codexDeferredReason = 'Codex отложен';
+              if (codexLocal.activeVersion) result.codexActualVersion = codexLocal.activeVersion;
+              progress.workbench.codexDeferred = true;
+              progress.workbench.codexDeferredReason = 'Codex отложен';
+              if (codexLocal.activeVersion) progress.workbench.codexActualVersion = codexLocal.activeVersion;
+              persist();
+              codexUpdateMeta = { codexOutsideWorkbench: true, codexDeferred: true, codexStatus: 'deferred', codexDeferredReason: 'Codex отложен', ...(codexLocal.activeVersion ? { codexActualVersion: codexLocal.activeVersion } : {}), places: result.places };
             }
           }
+        }
+        if (activeOp) {
           if (!hasPendingSessions) {
             activeOp = updateOperation(wb.root, activeOp.id, op => {
               op.places = result.places;
@@ -3622,13 +3697,9 @@ export function parsePackCliArgs(args) {
 }
 
 if (isMain(import.meta.url) && !process.argv.includes('--help') && !process.argv.includes('--detach') && !process.argv.includes('--background') && !process.argv.includes('--operation-status') && !process.argv.includes('--operation-id') && !process.argv.includes('--adopted-lock-id') && Number(process.env.MONO_PACK_INSTALL_PARENT) !== process.ppid) {
-  try {
-    const result = await isolated(process.argv.slice(2));
-    console.log(JSON.stringify(result));
-    process.exitCode = result.code;
-  } finally {
-    try { cleanupSelfOneShotLaunchAgent({ env: process.env }); } catch { /* best effort */ }
-  }
+  const result = await isolated(process.argv.slice(2));
+  console.log(JSON.stringify(result));
+  process.exitCode = result.code;
 } else if (isMain(import.meta.url)) {
   const args = process.argv.slice(2);
   let options = { profiles: [], removePlaces: [], watcherConfigs: {} };
@@ -3712,8 +3783,8 @@ if (isMain(import.meta.url) && !process.argv.includes('--help') && !process.argv
     console.log(JSON.stringify({ code: 1, outcome: 'stopped', reason: error.message, places: [], holders: [], restart: [], localCopies: [] }));
     process.exitCode = 1;
   } finally {
-    if (shouldCleanOneShot && Number(process.env.MONO_PACK_INSTALL_PARENT) !== process.ppid) {
-      try { cleanupSelfOneShotLaunchAgent({ env: process.env, root: resolvedRoot }); } catch { /* best effort */ }
+    if (shouldCleanOneShot && resolvedRoot && options.operationId && Number(process.env.MONO_PACK_INSTALL_PARENT) !== process.ppid) {
+      try { cleanupSelfOneShotLaunchAgent({ env: process.env, root: resolvedRoot, operationId: options.operationId }); } catch { /* best effort */ }
     }
   }
 }

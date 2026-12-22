@@ -1963,14 +1963,16 @@ recovery without adding new locks or waiting on acks, allocates monotonic
 sequences under the shared pointer lock, treats `EOPOPEN` as waiting/retry and
 drains queued requests after any direct or detached install, validates
 `--commit` for both `--repo` and `--source`, publishes installed releases into
-`~/.mono-agent-workflow/releases/current.json`, restarts only watchers already
-running before the install, boots out and removes one-shot installer
-LaunchAgents on exit, and installs Codex immediately through the side-by-side
-release store (`current.json` + stable `mono-entry`) without deferring on
-running ChatGPT or `codex app-server` processes (keeping deferral only as a
-fallback for the legacy plugin-cache path when the store is unavailable). Also
-accessible via `pack-install.mjs --background`. Verified by
-`scripts/pack-update.test.mjs` and `scripts/mono-1090.test.mjs`.
+`~/.mono-agent-workflow/releases/current.json` (restoring or removing
+`current.json` on rollback), restarts only long-running watchers already running
+before the install with their original argv (ignoring `--once`), cleans up only
+agents recorded by the installer for the current run (never touching
+`~/Library/LaunchAgents`), and installs Codex immediately through the
+side-by-side release store (`current.json` + stable `mono-entry`, zero `codex`
+CLI calls) on both background and direct updates once the store is active
+(keeping deferral only as a fallback for the legacy plugin-cache path when the
+store is unavailable). Also accessible via `pack-install.mjs --background`.
+Verified by `scripts/pack-update.test.mjs` and `scripts/mono-1090.test.mjs`.
 
 `scripts/pack-releases.mjs` manages side-by-side immutable Mono releases under
 `~/.mono-agent-workflow/releases/<commit>/` with a single relative-path

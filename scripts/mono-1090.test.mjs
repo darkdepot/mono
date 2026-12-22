@@ -8,7 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, BOUND_PACK_ENV, processStart, readJson } from './runtime.mjs';
 import { installPack } from './pack-install.mjs';
-import { defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
+import { currentPointerPath, defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
 import { resolveCodexTaskPack } from './codex-entry.mjs';
 import { resolveHostTaskPack } from './host-entry.mjs';
 import { cleanupSelfOneShotLaunchAgent } from './workbench-agent.mjs';
@@ -433,24 +433,29 @@ test('MONO-1090 Install Finding #1: install restarts ONLY watchers running right
     fixtureProduct(whisprDir, 'whispr', 1, 'Whispr', 'WH'),
   ], null, 2), { mode: 0o600 });
 
-  // Case A: ZERO watchers running -> after install STILL zero watchers started (even with active whispr & --watcher-config)!
+  // Case A: ZERO long-running watchers running (including a one-shot `watch-workers.mjs --once`, active whispr,
+  // registered products, dead watcher.json, and --watcher-config) -> after install STILL zero watchers started!
   const restartedA = [];
   const resA = await installPack({
     root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
     watcherConfigs: { [whisprRoot]: whisprCfg, [prodCRoot]: prodCCfg },
     tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(100),
   }, {
-    processes: () => [],
+    processes: () => [{
+      pid: 55501, ppid: 1, group: 55501, uid: process.getuid(), state: 'S',
+      procStart: 'ONCE-WATCHER-1', procStartEpoch: 1700000000,
+      command: `node /old/pack/scripts/watch-workers.mjs --once --root ${f.root} --config ${f.config}`,
+    }],
     cwdOf: () => f.tmp,
-    restartWatcher: async (folder, opts, exp) => { restartedA.push({ root: opts.root, version: exp.version, folder }); },
+    restartWatcher: async (folder, opts, exp) => { restartedA.push({ root: opts.root, argv: opts.argv, version: exp.version, folder }); },
     checkLogin: false,
   });
   assert.equal(resA.code, 0, JSON.stringify(resA));
-  assert.deepEqual(restartedA, [], 'with 0 running watchers, install MUST NOT start any watcher (not even active whispr or --watcher-config)');
+  assert.deepEqual(restartedA, [], 'with only a --once watcher and stopped products, install MUST NOT start any watcher');
   assert.deepEqual(resA.watchers, []);
 
-  // Case B: ONE watcher running (for mono-agent-workflow ONLY) while whispr (active, registered, --watcher-config)
-  // and prodC (dead watcher.json) are stopped -> ONLY mono-agent-workflow's watcher is restarted on v1.2.0!
+  // Case B: ONE long-running watcher with custom flags (for mono-agent-workflow) alongside a one-shot --once watcher
+  // for prodC and stopped whispr -> ONLY mono-agent-workflow is restarted with its EXACT captured argv!
   const liveWatcherPid = 55512;
   const liveWatcherStart = 'LIVE-WATCHER-1';
   atomicJson(path.join(f.root, 'watcher.json'), { pid: liveWatcherPid, procStart: liveWatcherStart, packVersion: '1.1.0' });
@@ -460,19 +465,28 @@ test('MONO-1090 Install Finding #1: install restarts ONLY watchers running right
     watcherConfigs: { [whisprRoot]: whisprCfg, [prodCRoot]: prodCCfg },
     tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(200),
   }, {
-    processes: () => [{
-      pid: liveWatcherPid, ppid: 1, group: liveWatcherPid, uid: process.getuid(), state: 'S',
-      procStart: liveWatcherStart, procStartEpoch: 1700000000,
-      command: `node /old/pack/scripts/watch-workers.mjs --root ${f.root} --config ${f.config}`,
-    }],
+    processes: () => [
+      {
+        pid: liveWatcherPid, ppid: 1, group: liveWatcherPid, uid: process.getuid(), state: 'S',
+        procStart: liveWatcherStart, procStartEpoch: 1700000000,
+        command: `node /old/pack/scripts/watch-workers.mjs --root ${f.root} --config ${f.config} --interval-sec 30 --stall-sec 180`,
+      },
+      {
+        pid: 55513, ppid: 1, group: 55513, uid: process.getuid(), state: 'S',
+        procStart: 'ONCE-WATCHER-2', procStartEpoch: 1700000000,
+        command: `node /old/pack/scripts/watch-workers.mjs --root ${prodCRoot} --config ${prodCCfg} --once`,
+      },
+    ],
     cwdOf: () => f.tmp,
-    restartWatcher: async (folder, opts, exp) => { restartedB.push({ root: opts.root, config: opts.config, version: exp.version, folder }); },
+    restartWatcher: async (folder, opts, exp) => { restartedB.push({ root: opts.root, config: opts.config, argv: opts.argv, version: exp.version, folder }); },
     checkLogin: false,
   });
   assert.equal(resB.code, 0, JSON.stringify(resB));
-  assert.equal(restartedB.length, 1, 'ONLY the 1 running watcher must be restarted: ' + JSON.stringify(restartedB));
+  assert.equal(restartedB.length, 1, 'ONLY the 1 long-running watcher must be restarted (never --once): ' + JSON.stringify(restartedB));
   assert.equal(restartedB[0].root, f.root);
   assert.equal(restartedB[0].config, f.config);
+  assert.deepEqual(restartedB[0].argv, ['--root', f.root, '--config', f.config, '--interval-sec', '30', '--stall-sec', '180'],
+    'restarted watcher must preserve the exact argv it had');
   assert.equal(restartedB[0].version, '1.2.0');
   assert.equal(fs.existsSync(path.join(restartedB[0].folder, 'scripts/watch-workers.mjs')), true);
 });
@@ -527,103 +541,214 @@ test('MONO-1090 Install Finding #2: pack-install publishes to ~/.mono-agent-work
   assert.equal(claudeTaskB.source, 'current');
 });
 
-test('MONO-1090 Install Finding #3: one-shot installer LaunchAgent (e.g. local.mono.install0760) is removed and booted out when done without touching recurring/unrelated agents', t => {
+test('MONO-1090 Round 2 #1: LaunchAgent cleanup removes ONLY an exact installer-recorded agent for this run and NEVER touches ~/Library/LaunchAgents (KeepAlive, WatchPaths, StartInterval, or RunAtLoad)', t => {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1090-oneshot-')));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const home = path.join(tmp, 'home');
+  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
   const agentsDir = path.join(home, 'Library/LaunchAgents');
   fs.mkdirSync(agentsDir, { recursive: true });
+  fs.mkdirSync(root, { recursive: true });
 
-  const oneShotPlist = path.join(agentsDir, 'local.mono.install0760.plist');
-  fs.writeFileSync(oneShotPlist, `<?xml version="1.0" encoding="UTF-8"?>
+  // Seed recurring & one-shot agents in ~/Library/LaunchAgents (KeepAlive, WatchPaths, StartInterval, RunAtLoad).
+  const keepAlivePlist = path.join(agentsDir, 'local.mono.keepalive.plist');
+  fs.writeFileSync(keepAlivePlist, `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>Label</key><string>local.mono.install0760</string>
-  <key>RunAtLoad</key><true/>
-  <key>ProgramArguments</key><array>
-    <string>${process.execPath}</string>
-    <string>/Users/test/mono/scripts/pack-install.mjs</string>
-    <string>--tag</string><string>v0.76.0</string>
-  </array>
-</dict></plist>`);
-
-  const recurringPlist = path.join(agentsDir, 'local.mono.periodic.plist');
-  fs.writeFileSync(recurringPlist, `<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-  <key>Label</key><string>local.mono.periodic</string>
-  <key>StartInterval</key><integer>3600</integer>
+  <key>Label</key><string>local.mono.keepalive</string>
+  <key>KeepAlive</key><true/>
   <key>ProgramArguments</key><array><string>${process.execPath}</string><string>/Users/test/mono/scripts/pack-install.mjs</string></array>
 </dict></plist>`);
 
-  const unrelatedPlist = path.join(agentsDir, 'com.example.other.plist');
-  fs.writeFileSync(unrelatedPlist, `<?xml version="1.0" encoding="UTF-8"?>
+  const watchPathsPlist = path.join(agentsDir, 'local.mono.watchpaths.plist');
+  fs.writeFileSync(watchPathsPlist, `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>Label</key><string>com.example.other</string>
-  <key>RunAtLoad</key><true/>
-  <key>ProgramArguments</key><array><string>/usr/bin/true</string></array>
+  <key>Label</key><string>local.mono.watchpaths</string>
+  <key>WatchPaths</key><array><string>/tmp/trigger</string></array>
+  <key>ProgramArguments</key><array><string>${process.execPath}</string><string>/Users/test/mono/scripts/pack-update.mjs</string></array>
 </dict></plist>`);
 
-  // 1. One-shot installer LaunchAgent is deleted and booted out!
-  const calls = [];
-  const res = cleanupSelfOneShotLaunchAgent({
-    env: { HOME: home, XPC_SERVICE_NAME: 'local.mono.install0760' },
-    home,
-    uid: 501,
-    launchctl: args => { calls.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; },
-  });
-  assert.equal(res.cleaned, true, JSON.stringify(res));
-  assert.equal(res.removedPlist, true);
-  assert.equal(fs.existsSync(oneShotPlist), false, 'one-shot plist must be removed');
-  assert.deepEqual(calls, [['bootout', 'gui/501/local.mono.install0760']]);
-
-  // 2. Recurring StartInterval agent is NEVER touched!
-  const callsRec = [];
-  const resRec = cleanupSelfOneShotLaunchAgent({
-    env: { HOME: home, XPC_SERVICE_NAME: 'local.mono.periodic' },
-    home,
-    uid: 501,
-    launchctl: args => { callsRec.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; },
-  });
-  assert.equal(resRec.cleaned, false);
-  assert.equal(fs.existsSync(recurringPlist), true, 'recurring agent plist must stay untouched');
-  assert.deepEqual(callsRec, []);
-
-  // 3. Unrelated agent is NEVER touched!
-  const callsOther = [];
-  const resOther = cleanupSelfOneShotLaunchAgent({
-    env: { HOME: home, XPC_SERVICE_NAME: 'com.example.other' },
-    home,
-    uid: 501,
-    launchctl: args => { callsOther.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; },
-  });
-  assert.equal(resOther.cleaned, false);
-  assert.equal(fs.existsSync(unrelatedPlist), true, 'unrelated agent plist must stay untouched');
-  assert.deepEqual(callsOther, []);
-
-  // 4. End-to-end CLI check: pack-install.mjs removes its own one-shot LaunchAgent plist on exit!
-  const cliPlist = path.join(agentsDir, 'local.mono.install0760.plist');
-  fs.writeFileSync(cliPlist, `<?xml version="1.0" encoding="UTF-8"?>
+  const runAtLoadUserPlist = path.join(agentsDir, 'local.mono.install0760.plist');
+  fs.writeFileSync(runAtLoadUserPlist, `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
   <key>Label</key><string>local.mono.install0760</string>
   <key>RunAtLoad</key><true/>
-  <key>ProgramArguments</key><array>
-    <string>${process.execPath}</string>
-    <string>${PACK_INSTALL_SCRIPT}</string>
-  </array>
+  <key>ProgramArguments</key><array><string>${process.execPath}</string><string>${PACK_INSTALL_SCRIPT}</string></array>
 </dict></plist>`);
+
+  // 1. NONE of the plists in ~/Library/LaunchAgents may EVER be removed or booted out (no plist heuristics)!
+  for (const [label, plist] of [
+    ['local.mono.keepalive', keepAlivePlist],
+    ['local.mono.watchpaths', watchPathsPlist],
+    ['local.mono.install0760', runAtLoadUserPlist],
+  ]) {
+    const calls = [];
+    const res = cleanupSelfOneShotLaunchAgent({
+      env: { HOME: home, XPC_SERVICE_NAME: label },
+      root,
+      uid: 501,
+      launchctl: args => { calls.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; },
+    });
+    assert.equal(res.cleaned, false, `must NEVER clean unrecorded LaunchAgent ${label}`);
+    assert.equal(fs.existsSync(plist), true, `must NEVER delete ${plist}`);
+    assert.deepEqual(calls, [], `must NEVER bootout unrecorded LaunchAgent ${label}`);
+  }
+
+  // Even an explicit `recorded` pointing into ~/Library/LaunchAgents is refused!
+  const refusedCalls = [];
+  const refusedLa = cleanupSelfOneShotLaunchAgent({
+    env: { HOME: home, XPC_SERVICE_NAME: 'local.mono.keepalive' },
+    root,
+    recorded: { label: 'local.mono.keepalive', plistPath: keepAlivePlist },
+    uid: 501,
+    launchctl: args => { refusedCalls.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; },
+  });
+  assert.equal(refusedLa.cleaned, false);
+  assert.equal(fs.existsSync(keepAlivePlist), true);
+  assert.deepEqual(refusedCalls, []);
+
+  // 2. CLI pack-install exit MUST leave every ~/Library/LaunchAgents plist untouched!
   const cliRes = spawnSync(process.execPath, [PACK_INSTALL_SCRIPT, '--tag', 'v0.0.0', '--repo', path.join(tmp, 'missing-repo')], {
-    env: {
-      ...process.env,
-      HOME: home,
-      XPC_SERVICE_NAME: 'local.mono.install0760',
-      MONO_DISABLE_TEMP_AGENT: '1',
-    },
+    env: { ...process.env, HOME: home, XPC_SERVICE_NAME: 'local.mono.keepalive', MONO_DISABLE_TEMP_AGENT: '1' },
     encoding: 'utf8',
     timeout: 15_000,
   });
   assert.equal(cliRes.status, 1);
-  assert.equal(fs.existsSync(cliPlist), false, 'pack-install CLI must delete its own one-shot LaunchAgent plist on exit');
-  assert.equal(fs.existsSync(recurringPlist), true, 'recurring agent plist stays intact after pack-install CLI exit');
-  assert.equal(fs.existsSync(unrelatedPlist), true, 'unrelated agent plist stays intact after pack-install CLI exit');
+  assert.equal(fs.existsSync(keepAlivePlist), true);
+  assert.equal(fs.existsSync(watchPathsPlist), true);
+  assert.equal(fs.existsSync(runAtLoadUserPlist), true);
+
+  // 3. ONLY an agent bootstrapped & recorded by the installer in its own request status.json is removed and booted out!
+  const requestId = 'upd-7-abcd1234';
+  const reqDir = path.join(root, 'workbench/updates/requests', requestId);
+  fs.mkdirSync(reqDir, { recursive: true });
+  const ownLabel = 'com.darkdepot.mono.update.12345678.upd-7-abcd1234';
+  const ownPlist = path.join(reqDir, 'update.plist');
+  fs.writeFileSync(ownPlist, '<plist/>');
+  atomicJson(path.join(reqDir, 'status.json'), { requestId, label: ownLabel, plistPath: ownPlist, launchMode: 'launchd' });
+
+  // Non-matching XPC_SERVICE_NAME does NOT remove it.
+  const mismatchCalls = [];
+  const mismatchRes = cleanupSelfOneShotLaunchAgent({
+    env: { HOME: home, XPC_SERVICE_NAME: 'local.mono.keepalive' },
+    root, requestId, uid: 501,
+    launchctl: args => { mismatchCalls.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; },
+  });
+  assert.equal(mismatchRes.cleaned, false);
+  assert.equal(fs.existsSync(ownPlist), true);
+  assert.deepEqual(mismatchCalls, []);
+
+  // Exact matching recorded label + plistPath removes ONLY the installer's own plist and boots out ONLY that label!
+  const okCalls = [];
+  const okRes = cleanupSelfOneShotLaunchAgent({
+    env: { HOME: home, XPC_SERVICE_NAME: ownLabel },
+    root, requestId, uid: 501,
+    launchctl: args => { okCalls.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; },
+  });
+  assert.equal(okRes.cleaned, true, JSON.stringify(okRes));
+  assert.equal(okRes.removedPlist, true);
+  assert.equal(fs.existsSync(ownPlist), false);
+  assert.deepEqual(okCalls, [['bootout', `gui/501/${ownLabel}`]]);
+  assert.equal(fs.existsSync(keepAlivePlist), true);
+  assert.equal(fs.existsSync(watchPathsPlist), true);
+  assert.equal(fs.existsSync(runAtLoadUserPlist), true);
+});
+
+test('MONO-1090 Round 2 #3: rollback restores current.json to previous version or removes it when moving to the store for the first time', async t => {
+  // Case A: FIRST move to the side-by-side store (v1.1.0 installed without current.json -> v1.2.0 fails after switch):
+  // Workbench rolls back to v1.1.0 AND current.json is REMOVED (never left pointing at failed v1.2.0)!
+  const f = makeFixture(t, 'mono-1090-rb-first-store-');
+  const overrides = { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
+  const releasesRoot = defaultReleasesRoot(f.home);
+  const ptrFile = currentPointerPath(releasesRoot);
+
+  const r1 = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env,
+    codexOutsideWorkbench: true, disableReleaseStore: true, readClock: () => makeClock(100),
+  }, overrides);
+  assert.equal(r1.code, 0, JSON.stringify(r1));
+  assert.equal(fs.existsSync(ptrFile), false, 'pre-condition: current.json does not exist before first move to store');
+
+  const r2Fail = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env,
+    codexOutsideWorkbench: true, readClock: () => makeClock(200),
+    onAfterSwitch: () => {
+      assert.equal(readCurrentRelease(releasesRoot)?.version, '1.2.0', 'v1.2.0 was published to current.json before failure');
+      throw new Error('simulated post-switch failure on first move to store');
+    },
+  }, overrides);
+  assert.equal(r2Fail.outcome, 'rolled-back', JSON.stringify(r2Fail));
+  assert.equal(readJson(path.join(f.root, 'workbench/ready.json')).version, '1.1.0', 'Workbench rolled back to 1.1.0');
+  assert.equal(fs.existsSync(ptrFile), false, 'rollback of first move to store MUST remove current.json instead of keeping failed 1.2.0');
+
+  // Case B: Existing current.json at 1.1.0 -> v1.2.0 fails after switch -> current.json restored to 1.1.0!
+  const r1Store = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env,
+    codexOutsideWorkbench: true, readClock: () => makeClock(300),
+  }, overrides);
+  assert.equal(r1Store.code, 0, JSON.stringify(r1Store));
+  assert.equal(readCurrentRelease(releasesRoot)?.version, '1.1.0');
+
+  const r2StoreFail = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env,
+    codexOutsideWorkbench: true, readClock: () => makeClock(400),
+    onAfterSwitch: () => { throw new Error('simulated post-switch failure with prior current.json'); },
+  }, overrides);
+  assert.equal(r2StoreFail.outcome, 'rolled-back', JSON.stringify(r2StoreFail));
+  assert.equal(readJson(path.join(f.root, 'workbench/ready.json')).version, '1.1.0');
+  assert.equal(readCurrentRelease(releasesRoot)?.version, '1.1.0', 'rollback MUST restore current.json to previous 1.1.0');
+});
+
+test('MONO-1090 Round 2 #4: direct update with existing current.json and running ChatGPT/codex app-server makes ZERO codex CLI calls and installs mono-entry only', async t => {
+  const f = makeFixture(t, 'mono-1090-direct-store-codex-');
+  const oldCacheDir = path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.1.0');
+  fs.cpSync(f.v11.dir, oldCacheDir, { recursive: true });
+  atomicJson(path.join(oldCacheDir, '.codex-marketplace-install.json'), { revision: f.v11.sha });
+  const origToml = '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.1.0"\n';
+  fs.writeFileSync(path.join(f.codex, 'config.toml'), origToml);
+
+  const codexLog = path.join(f.tmp, 'codex-direct-calls.jsonl');
+  fs.writeFileSync(path.join(f.bin, 'codex'), `#!${process.execPath}
+require('fs').appendFileSync(${JSON.stringify(codexLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.exit(0);
+`, { mode: 0o755 });
+
+  const runningCodexProcs = () => [
+    { pid: 88811, ppid: 1, group: 88811, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT' },
+    { pid: 88812, ppid: 990, group: 88812, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Users/sasha/.linear/local-coding-worker/agent-packages/d42fe18bff3009fe/release/bin/codex app-server' },
+  ];
+  const overrides = { processes: runningCodexProcs, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
+
+  // Seed v1.1.0 into store (`current.json` now exists!).
+  const r1 = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env, sideBySide: true, readClock: () => makeClock(100),
+  }, overrides);
+  assert.equal(r1.code, 0, JSON.stringify(r1));
+  assert.equal(fs.existsSync(codexLog), false, 'initial --side-by-side install must make ZERO codex CLI calls');
+  assert.equal(readCurrentRelease(defaultReleasesRoot(f.home))?.version, '1.1.0');
+
+  // Remove mono-entry so we prove the direct update (WITHOUT codexOutsideWorkbench / sideBySide flags!) re-installs it!
+  fs.rmSync(path.join(f.codex, 'skills/mono-entry'), { recursive: true, force: true });
+
+  // Direct update to v1.2.0 WITHOUT passing codexOutsideWorkbench or sideBySide, while ChatGPT + codex app-server run!
+  const rDirect = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env, readClock: () => makeClock(200),
+  }, overrides);
+  assert.equal(rDirect.code, 0, JSON.stringify(rDirect));
+  assert.equal(rDirect.outcome, 'installed');
+  assert.equal(rDirect.codexDeferred, false);
+  assert.equal(rDirect.codexStatus, 'updated');
+  assert.equal(rDirect.codexActualVersion, '1.2.0');
+  assert.equal(fs.existsSync(codexLog), false, 'direct update with existing current.json MUST make ZERO codex CLI calls (no marketplace remove / plugin add)');
+  assert.equal(fs.existsSync(path.join(f.codex, 'skills/mono-entry/SKILL.md')), true, 'direct update MUST install mono-entry');
+  assert.equal(fs.readFileSync(path.join(f.codex, 'config.toml'), 'utf8'), origToml, 'legacy config.toml stays untouched');
+  assert.equal(fs.readFileSync(path.join(oldCacheDir, 'VERSION'), 'utf8').trim(), '1.1.0', 'legacy 1.1.0 cache stays untouched');
+  assert.equal(readCurrentRelease(defaultReleasesRoot(f.home))?.version, '1.2.0');
 });
 
 test('MONO-1090 Codex via release store: installs Codex immediately even while ChatGPT and Linear codex app-server run (no deferral, 0 codex CLI calls), keeping deferral only when store is unavailable', async t => {
