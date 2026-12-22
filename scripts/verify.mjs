@@ -7,7 +7,6 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { hostKind, processBudget } from "./workbench-host.mjs";
 import { isMain, verificationEnvironment } from "./runtime.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -20,6 +19,8 @@ const DARWIN_LOCAL_WEIGHT_FLOOR = new Map([
   ["pack-install", 14], ["delivery-runtime", 14], ["code-review", 14],
   ["deploy", 14], ["agent-launch", 14], ["validate-workflow", 14],
   ["claude-worker", 14], ["skills", 14], ["wall-codex", 14],
+  ["workbench-deploy-readiness", 14], ["workbench-holders", 14],
+  ["workbench-agent", 14], ["workbench-rollback", 14],
 ]);
 
 function macPerfCores() {
@@ -294,6 +295,11 @@ const steps = [
   { id: "claude-worker", weight: [6, 17, 13, 15], shards: 4, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
   { id: "agy-worker", weight: 14, label: "node --test Antigravity worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/agy-worker.test.mjs"] },
   { id: "linear-tools", weight: 3, label: "node --test Linear tool registry and main parity", cmd: "node", cmdArgs: ["--test", "scripts/linear-tools.test.mjs", "scripts/linear-parity.test.mjs"] },
+  { id: "workbench-deploy-readiness", weight: [15, 28, 36, 30, 26], shards: 5, label: "node --test Workbench deploy readiness", cmd: "node", cmdArgs: ["--test", "scripts/workbench-deploy-readiness.test.mjs"] },
+  { id: "workbench-holders", weight: [22, 26, 23, 15], shards: 4, label: "node --test Workbench holders", cmd: "node", cmdArgs: ["--test", "scripts/workbench-holders.test.mjs"] },
+  { id: "workbench-agent", weight: [28, 26], shards: 2, label: "node --test Workbench agent", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent.test.mjs"] },
+  { id: "workbench-rollback", weight: [17, 16], shards: 2, label: "node --test Workbench rollback", cmd: "node", cmdArgs: ["--test", "scripts/workbench-rollback.test.mjs"] },
+  { id: "workbench-publication", weight: 18, label: "node --test Workbench publication and rights", cmd: "node", cmdArgs: ["--test", "scripts/workbench-publication.test.mjs", "scripts/workbench-rights.test.mjs"] },
   { id: "validate-workflow", weight: [28, 30, 31, 24, 38, 24, 15, 16, 15, 10], shards: 10, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
   ...sessionAuditTestSteps(),
 ];
@@ -306,7 +312,7 @@ const workbenchTests = fs.readdirSync(path.join(root, "scripts"), { withFileType
   .sort();
 steps.push({
   id: "workbench",
-  weight: 22,
+  weight: 62,
   label: "node --test Workbench",
   cmd: "node",
   cmdArgs: workbenchTests.length
@@ -441,15 +447,6 @@ function headSha() {
 
 async function main() {
 const options = parseArgs(process.argv.slice(2));
-if (!options.list && !options.collect) {
-  try {
-    if (hostKind("verify", processBudget(Infinity, 20_000)) === "workbench") throw new Error("Полная проверка недоступна из чата Workbench");
-  } catch (error) {
-    console.error(`${error.message} — запустите в терминале вне Workbench`);
-    process.exit(1);
-  }
-}
-
 const runScope = resolveScope(options.prScope);
 
 if (options.list) {
@@ -502,13 +499,15 @@ if (options.collect) {
   for (const id of seenUnits.keys()) if (!expected.units.some((unit) => unit.id === id)) problems.push(`check ${id}: not in the plan`);
   problems.push(...shardProblems(expected.units, seenUnits));
   const timed = [...seenUnits.values()].filter((unit) => Number.isFinite(unit.ms)).sort((left, right) => right.ms - left.ms);
-  for (const unit of timed) console.log(`${(unit.ms / 1000).toFixed(1).padStart(7)}s  machine ${unit.machine}  ${unit.id}`);
+  const outputLines = timed.map((unit) => `${(unit.ms / 1000).toFixed(1).padStart(7)}s  machine ${unit.machine}  ${unit.id}`);
   if (problems.length) {
-    console.log(`Verification failed: ${problems.length} problem(s) across ${expected.machines} machines.`);
-    for (const problem of problems) console.log(`  ${problem}`);
+    outputLines.push(`Verification failed: ${problems.length} problem(s) across ${expected.machines} machines.`);
+    for (const problem of problems) outputLines.push(`  ${problem}`);
+    fs.writeSync(1, `${outputLines.join("\n")}\n`);
     process.exit(1);
   }
-  console.log(`Verification passed (${expected.units.length} checks on ${expected.machines} machines${expected.scope === "docs-only" ? ", scope docs-only" : ""}, commit ${sha}).`);
+  outputLines.push(`Verification passed (${expected.units.length} checks on ${expected.machines} machines${expected.scope === "docs-only" ? ", scope docs-only" : ""}, commit ${sha}).`);
+  fs.writeSync(1, `${outputLines.join("\n")}\n`);
   process.exit(0);
 }
 

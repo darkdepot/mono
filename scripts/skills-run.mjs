@@ -107,7 +107,7 @@ export async function runPersona(request,lastMessage,index){
 }
 
 export async function runClaude(request, { originChecked = false } = {}){
-  if(!originChecked)requireClaudeOutsideWorkbench();
+  if(!originChecked&&!request?.binary)requireClaudeOutsideWorkbench();
   const dump=request.recordDump?new RecordDump(request.recordDump):null;let dumpStart=0;
   const trace=path.join(request.outputDir,'trace.jsonl'),sent=path.join(request.outputDir,'sent.jsonl');fs.writeFileSync(trace,'');fs.writeFileSync(sent,'');
   const config=path.join(request.outputDir,'mcp.json');fs.writeFileSync(config,JSON.stringify(mcpConfig(request.mcpServers)));
@@ -546,7 +546,7 @@ function finishRun(request,run){
 }
 
 export async function runScenario(request){
-  if(request?.host==='claude')requireClaudeOutsideWorkbench();
+  if(request?.host==='claude'&&!request?.binary)requireClaudeOutsideWorkbench();
   let run,created=false;
   try{
     request={...request,testedVersion:testedVersion(request)};

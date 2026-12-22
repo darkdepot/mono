@@ -43,12 +43,21 @@ import {
   readRegularFile,
 } from './workbench-publication.mjs';
 import { finalizeWorkbenchPublication } from './workbench-install.mjs';
+import { landingRecords } from './orchestrator/command-state.mjs';
 
 const TARGET_PROGRAMS = new Set(['node', 'claude', 'codex']);
 const MODEL_PROGRAMS = new Set(['claude', 'codex']);
 const ATTEMPT_DIR_RE = /^[A-Z][A-Z0-9]*-\d+-a[1-9][0-9]*$/;
+const ATTEMPT_PARSE_RE = /^([A-Z][A-Z0-9]*-\d+)-a([1-9][0-9]*)$/;
+const TERMINAL_ROUND_STATUS = new Set(['done', 'refused', 'failed']);
 const sha = data => crypto.createHash('sha256').update(data).digest('hex');
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
+const normalizeProcStart = value => typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+
+function readOptionalJson(file) {
+  if (!stat(file)?.isFile()) return null;
+  try { return readJson(file); } catch { return null; }
+}
 
 export function sanitizeHolder(holder) {
   // Never persist or expose raw argv / full command lines (may contain foreign secrets/data).
@@ -249,33 +258,212 @@ function resolveAttemptPackRoot(productRoot, attemptName) {
   return { known: false, unreadable: false };
 }
 
-function checkIdentityLive(identity, { isLockTreeDead = lockTreeDead, readProcessTable = null } = {}) {
-  if (!identity || typeof identity !== 'object') return { live: true, unknown: true };
-  const normalized = {
-    pid: identity.pid,
-    procStart: identity.procStart,
-    processGroup: identity.processGroup ?? identity.group,
-    ...(identity.gate ? { gate: identity.gate } : {}),
+function createProductAttemptState(productRoot) {
+  let loadedWorkers = false, workers = null;
+  let loadedAttempts = false, attempts = null;
+  let loadedLanded = false, landed = null;
+  return {
+    getWorkers() {
+      if (!loadedWorkers) {
+        loadedWorkers = true;
+        const data = readOptionalJson(path.join(productRoot, 'workers.json'));
+        workers = data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+      }
+      return workers;
+    },
+    getAttempts() {
+      if (!loadedAttempts) {
+        loadedAttempts = true;
+        const data = readOptionalJson(path.join(productRoot, 'attempts.json'));
+        attempts = data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+      }
+      return attempts;
+    },
+    getLanded() {
+      if (!loadedLanded) {
+        loadedLanded = true;
+        landed = new Set();
+        try {
+          for (const rec of landingRecords(productRoot)) {
+            if (typeof rec?.issue === 'string' && Number.isInteger(rec?.attempt) && rec.attempt > 0) {
+              landed.add(`${rec.issue}-a${rec.attempt}`);
+            }
+          }
+        } catch { /* ignore unreadable/malformed landing records */ }
+      }
+      return landed;
+    },
   };
-  if (!Number.isInteger(normalized.pid) || normalized.pid <= 0 || !normalized.procStart) {
-    return { live: true, unknown: true };
+}
+
+function hasOnlyTerminalRounds(attemptDir) {
+  const roundsDir = path.join(attemptDir, 'rounds');
+  if (!stat(roundsDir)?.isDirectory()) return false;
+  let entries;
+  try { entries = fs.readdirSync(roundsDir); }
+  catch { return false; }
+  const admits = entries.filter(name => /^([1-9][0-9]*)-admit\.json$/.test(name));
+  if (!admits.length) return false;
+  for (const name of admits) {
+    const ordinal = name.slice(0, -'-admit.json'.length);
+    const result = readOptionalJson(path.join(roundsDir, `${ordinal}-result.json`));
+    if (!result || !TERMINAL_ROUND_STATUS.has(result.status)) return false;
   }
+  return true;
+}
+
+export function isAttemptClosed(productRoot, attemptName, productState = null) {
+  const attemptDir = path.join(productRoot, 'consumed', attemptName);
+  if (!stat(attemptDir)?.isDirectory()) return true;
+  // Retired attempts (receipt, archive dir, or completed retire plan) are never holders.
+  if (stat(path.join(attemptDir, 'retired.json'))) return true;
+  if (stat(path.join(attemptDir, 'retired'))?.isDirectory()) return true;
+  const retirePlan = readOptionalJson(path.join(attemptDir, 'retire-plan.json'));
+  if (retirePlan?.completedAt) return true;
+
+  const parsed = ATTEMPT_PARSE_RE.exec(attemptName);
+  if (!parsed) return false;
+  const issue = parsed[1];
+  const attemptNum = Number(parsed[2]);
+  const state = productState ?? createProductAttemptState(productRoot);
+
+  // Superseded by a newer attempt for the same issue.
+  const workers = state.getWorkers();
+  const activeWorker = workers?.[issue];
+  if (activeWorker && Number.isInteger(activeWorker.attempt) && activeWorker.attempt > attemptNum) return true;
+  const attempts = state.getAttempts();
+  if (attempts && Number.isInteger(attempts[issue]) && attempts[issue] > attemptNum) return true;
+
+  // Already landed in landing/pending-install.json or landing/installed/*.json.
+  if (state.getLanded().has(attemptName)) return true;
+
+  // Unregistered consumed attempt whose rounds are all terminal and no collection-running.json remains.
+  const isRegistered = Boolean(activeWorker && activeWorker.attempt === attemptNum);
+  if (workers !== null && !isRegistered && !stat(path.join(attemptDir, 'collection-running.json')) && hasOnlyTerminalRounds(attemptDir)) {
+    return true;
+  }
+
+  return false;
+}
+
+function normalizeCommandValue(value) {
+  if (Array.isArray(value)) return value.map(part => String(part ?? '').trim()).filter(Boolean).join(' ');
+  if (typeof value === 'string') return value.replace(/\s+/g, ' ').trim();
+  return '';
+}
+
+function sameRecordedStart(row, identity) {
+  if (Number.isFinite(identity?.procStartEpoch) && Number.isFinite(row?.procStartEpoch)) {
+    return { comparable: true, matched: row.procStartEpoch === identity.procStartEpoch };
+  }
+  const recStart = normalizeProcStart(identity?.procStart);
+  const rowStart = normalizeProcStart(row?.procStart);
+  if (recStart && rowStart) {
+    return { comparable: true, matched: recStart === rowStart };
+  }
+  return { comparable: false, matched: false };
+}
+
+function sameRecordedCommand(row, identity) {
+  const recCmd = normalizeCommandValue(identity?.command ?? identity?.argv);
+  if (!recCmd) return { comparable: false, matched: false };
+  const rowCmd = normalizeCommandValue(row?.argv) || normalizeCommandValue(row?.command);
+  if (!rowCmd) return { comparable: false, matched: false };
+  if (rowCmd === recCmd) return { comparable: true, matched: true };
+  const recTokens = splitCommandTokens(recCmd);
+  const rowTokens = splitCommandTokens(rowCmd);
+  if (recTokens.length === 1 || rowTokens.length === 1) {
+    const recProg = programNameFrom(recTokens[0] ?? recCmd);
+    const rowProg = programNameFrom(rowTokens[0] ?? rowCmd);
+    if (recProg && rowProg && recProg === rowProg) {
+      return { comparable: true, matched: true };
+    }
+  }
+  return { comparable: true, matched: false };
+}
+
+export function isRecordedProcessLive(identity, rows) {
+  if (!identity || typeof identity !== 'object') return false;
+  if (!Number.isSafeInteger(identity.pid) || identity.pid <= 0) return false;
+  if (!Array.isArray(rows)) return false;
+  const row = rows.find(r => r && !r.state?.startsWith('Z') && r.pid === identity.pid);
+  if (!row) return false;
+  const start = sameRecordedStart(row, identity);
+  if (start.comparable) return start.matched;
+  const cmd = sameRecordedCommand(row, identity);
+  if (cmd.comparable) return cmd.matched;
+  return false;
+}
+
+function createProcessTableReader(readProcessTable) {
+  if (typeof readProcessTable === 'function') {
+    let loaded = false, rows = null;
+    return () => {
+      if (!loaded) { rows = readProcessTable(); loaded = true; }
+      return rows;
+    };
+  }
+  let rowsNoCmd = null, rowsWithCmd = null;
+  return (needCommands = false) => {
+    if (needCommands) {
+      if (rowsWithCmd === null) rowsWithCmd = processTable({ commands: true, epochs: true });
+      return rowsWithCmd;
+    }
+    if (rowsWithCmd !== null) return rowsWithCmd;
+    if (rowsNoCmd === null) rowsNoCmd = processTable({ commands: false, epochs: true });
+    return rowsNoCmd;
+  };
+}
+
+function checkIdentityLive(identity, { isLockTreeDead = lockTreeDead, readProcessTable = null, getRows = null } = {}) {
+  if (!identity || typeof identity !== 'object') return { live: false, unknown: false };
+  const pid = identity.pid;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return { live: false, unknown: false };
+
+  // Preserve custom test/caller overrides of isLockTreeDead.
+  if (isLockTreeDead && isLockTreeDead !== lockTreeDead) {
+    const normalized = {
+      pid,
+      procStart: identity.procStart,
+      processGroup: identity.processGroup ?? identity.group,
+      ...(identity.gate ? { gate: identity.gate } : {}),
+    };
+    if (!normalized.procStart) return { live: false, unknown: false };
+    try {
+      const dead = isLockTreeDead(normalized, readProcessTable ? { processes: readProcessTable() } : undefined);
+      return { live: !dead, unknown: false };
+    } catch {
+      return { live: true, unknown: true };
+    }
+  }
+
+  let rows;
   try {
-    const dead = isLockTreeDead(normalized, readProcessTable ? { processes: readProcessTable() } : undefined);
-    return { live: !dead, unknown: false };
+    const needCmd = Boolean(identity.command ?? identity.argv ?? identity.gate?.command ?? identity.gate?.argv);
+    rows = typeof getRows === 'function'
+      ? getRows(needCmd)
+      : (readProcessTable ? readProcessTable() : processTable({ commands: needCmd, epochs: true }));
   } catch {
     return { live: true, unknown: true };
   }
+  if (!Array.isArray(rows)) return { live: true, unknown: true };
+  if (isRecordedProcessLive(identity, rows)) return { live: true, unknown: false };
+  if (identity.gate && isRecordedProcessLive(identity.gate, rows)) return { live: true, unknown: false };
+  return { live: false, unknown: false };
 }
 
 export function inspectAttemptReviewRound(productRoot, attemptName, {
   productName = path.basename(productRoot),
   isLockTreeDead = lockTreeDead,
   readProcessTable = null,
+  productState = null,
+  getRows = null,
+  skipClosedCheck = false,
 } = {}) {
   const holders = [];
+  if (!skipClosedCheck && isAttemptClosed(productRoot, attemptName, productState)) return holders;
   const attemptDir = path.join(productRoot, 'consumed', attemptName);
-  if (!stat(attemptDir)?.isDirectory()) return holders;
+  const rowsReader = getRows ?? createProcessTableReader(readProcessTable);
 
   const runFile = path.join(attemptDir, 'collection-running.json');
   if (stat(runFile)) {
@@ -296,7 +484,7 @@ export function inspectAttemptReviewRound(productRoot, attemptName, {
         ...(Array.isArray(record.priorGates) ? record.priorGates.filter(Boolean).map(g => ['gate', g]) : []),
       ];
       for (const [role, id] of entries) {
-        const res = checkIdentityLive(id, { isLockTreeDead, readProcessTable });
+        const res = checkIdentityLive(id, { isLockTreeDead, readProcessTable, getRows: rowsReader });
         if (res.live) {
           holders.push(sanitizeHolder({
             pid: id.pid ?? null,
@@ -338,7 +526,7 @@ export function inspectAttemptReviewRound(productRoot, attemptName, {
         continue;
       }
       if (col?.gate) {
-        const res = checkIdentityLive(col.gate, { isLockTreeDead, readProcessTable });
+        const res = checkIdentityLive(col.gate, { isLockTreeDead, readProcessTable, getRows: rowsReader });
         if (res.live) {
           holders.push(sanitizeHolder({
             pid: col.gate.pid ?? null,
@@ -360,28 +548,11 @@ export function inspectAttemptReviewRound(productRoot, attemptName, {
           }));
           continue;
         }
-        // If markReviewerStopped already proved the reviewer group empty, still check the exact PID+procStart
-        // (avoids false positives from later PGID reuse on historical collections).
-        if (rev.stoppedAt) {
-          let rows = null;
-          try { rows = readProcessTable ? readProcessTable() : processTable({ commands: false, epochs: false }); }
-          catch { rows = null; }
-          if (!Array.isArray(rows)) {
-            holders.push(sanitizeHolder({
-              pid: rev.pid ?? null, procStart: rev.procStart ?? null,
-              program: rev.engine ?? rev.program ?? 'reviewer', product: productName, attempt: attemptName,
-              source: 'review-round:reviewer', state: 'unknown', reason: 'process table unavailable',
-            }));
-          } else if (rows.some(r => !r.state?.startsWith('Z') && r.pid === rev.pid && r.procStart === rev.procStart)) {
-            holders.push(sanitizeHolder({
-              pid: rev.pid ?? null, procStart: rev.procStart ?? null,
-              program: rev.engine ?? rev.program ?? 'reviewer', product: productName, attempt: attemptName,
-              source: 'review-round:reviewer', state: 'live', reason: `live reviewer (${name})`,
-            }));
-          }
-          continue;
-        }
-        const res = checkIdentityLive(rev, { isLockTreeDead, readProcessTable });
+        // If markReviewerStopped already proved the reviewer group empty, always check exact recorded process identity
+        // directly (even when a caller passes a custom isLockTreeDead override).
+        const res = rev.stoppedAt
+          ? checkIdentityLive(rev, { isLockTreeDead: lockTreeDead, readProcessTable, getRows: rowsReader })
+          : checkIdentityLive(rev, { isLockTreeDead, readProcessTable, getRows: rowsReader });
         if (res.live) {
           holders.push(sanitizeHolder({
             pid: rev.pid ?? null,
@@ -391,7 +562,7 @@ export function inspectAttemptReviewRound(productRoot, attemptName, {
             attempt: attemptName,
             source: 'review-round:reviewer',
             state: res.unknown ? 'unknown' : 'live',
-            reason: `in-flight review role (${name})`,
+            reason: rev.stoppedAt ? `live reviewer (${name})` : `in-flight review role (${name})`,
           }));
         }
       }
@@ -414,6 +585,7 @@ export function findReviewRoundHolders({
   const holders = [];
   if (!productsRoot || !stat(productsRoot)?.isDirectory()) return holders;
   const targets = normalizeFolderTargets(replacedFolders);
+  const getRows = createProcessTableReader(readProcessTable);
   let entries;
   try {
     entries = fs.readdirSync(productsRoot, { withFileTypes: true })
@@ -430,6 +602,7 @@ export function findReviewRoundHolders({
     if (isBenchRoot(productRoot) && !inspectBenchRoot(productRoot, benchOptions).active) continue;
     const consumed = path.join(productRoot, 'consumed');
     if (!stat(consumed)?.isDirectory()) continue;
+    const productState = createProductAttemptState(productRoot);
     let attempts;
     try {
       attempts = fs.readdirSync(consumed, { withFileTypes: true })
@@ -444,18 +617,24 @@ export function findReviewRoundHolders({
       continue;
     }
     for (const attemptName of attempts) {
+      if (isAttemptClosed(productRoot, attemptName, productState)) continue;
+      if (targets.length) {
+        const packInfo = resolveAttemptPackRoot(productRoot, attemptName);
+        // Scope strictly by attempt's pinned packRoot before scanning collections: a different pack folder does NOT hold.
+        // Missing/unreadable packRoot falls through to inspectAttemptReviewRound (holds only if a round is actually live).
+        if (packInfo.known && !isPathInsideAny(packInfo.packRoot, targets)) {
+          continue;
+        }
+      }
       const roundHolders = inspectAttemptReviewRound(productRoot, attemptName, {
         productName: prod.name,
         isLockTreeDead,
         readProcessTable,
+        productState,
+        getRows,
+        skipClosedCheck: true,
       });
       if (!roundHolders.length) continue;
-      const packInfo = resolveAttemptPackRoot(productRoot, attemptName);
-      // Scope strictly by attempt's pinned packRoot: a different pack folder does NOT hold.
-      // Missing/unreadable packRoot while a round is active fails closed.
-      if (packInfo.known && targets.length && !isPathInsideAny(packInfo.packRoot, targets)) {
-        continue;
-      }
       holders.push(...roundHolders);
     }
   }
@@ -614,6 +793,8 @@ function collectExemptions({
       }
       const consumed = path.join(productRoot, 'consumed');
       if (stat(consumed)?.isDirectory()) {
+        const productState = createProductAttemptState(productRoot);
+        const getRows = createProcessTableReader(readProcessTable);
         let attempts = [];
         try {
           attempts = fs.readdirSync(consumed, { withFileTypes: true })
@@ -627,7 +808,7 @@ function collectExemptions({
             const col = readJson(colFile);
             if (!Number.isInteger(col?.pid) || col.pid <= 0 || typeof col?.procStart !== 'string' || !col.procStart.trim()) continue;
             // Collector ceases to be exempted as soon as its attempt has an in-flight M3 review round.
-            if (hasInFlightReviewRound(productRoot, attemptName, { productName: prod.name, isLockTreeDead, readProcessTable })) {
+            if (hasInFlightReviewRound(productRoot, attemptName, { productName: prod.name, isLockTreeDead, readProcessTable, productState, getRows })) {
               continue;
             }
             add(col.pid, {

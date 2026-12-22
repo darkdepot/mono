@@ -11,9 +11,11 @@ import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { spawnSync, execFileSync } from "node:child_process";
+import childProcess, { spawnSync, execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
 import { startShipCli } from "./test-fixtures/cli-worker.mjs";
+import { shipReply } from "./test-fixtures/ship-cli.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding } from "./test-fixtures/review-clis.mjs";
 import { guardScratch, ownerWatchdog, reapScratch } from "./test-fixtures/fixture-processes.mjs";
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
@@ -107,6 +109,8 @@ async function installedRuntime(t, ship) {
   const mailbox = path.join(state, "reports");
   const env = { ...process.env, HOME: path.join(root, "home"), PATH: `${bin}:${process.env.PATH}` };
   fs.mkdirSync(env.HOME, { recursive: true });
+  write(path.join(bin, "pmset"), "#!/bin/sh\nexit 1\n");
+  fs.chmodSync(path.join(bin, "pmset"), 0o700);
   recordProductCatalog(root, { home: env.HOME, env: {} });
   let livePid, passed = false;
   const oldPath = process.env.PATH;
@@ -606,19 +610,52 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
   write(config, { orchestration: { delivery: { quietSec: 0.01, pollSec: 0.01, evidenceLimitSec: 30 } } });
   const shipRequest = { preflight, repo: "fixture/repo", number: 87, attempt: 1, stateFile: path.join(root, "ship-state.json"), judgmentFile, config, watch: true };
   write(gateRequest, shipRequest);
-  const shipCall = () => run(process.execPath, [path.join(runtime, "gate.mjs"), "ship", "--request", gateRequest], root, env);
+  const cliShipCall = () => run(process.execPath, [path.join(runtime, "gate.mjs"), "ship", "--request", gateRequest], root, env);
+  const { shipGate: installedShipGate } = await import(pathToFileURL(path.join(runtime, "gate.mjs")));
+  const shipCall = async () => {
+    const savedHome = process.env.HOME, savedPath = process.env.PATH;
+    const origExec = childProcess.execFileSync, origError = console.error;
+    let stderr = "";
+    process.env.HOME = env.HOME;
+    process.env.PATH = env.PATH;
+    console.error = (...parts) => { stderr += parts.join(" ") + "\n"; };
+    childProcess.execFileSync = (cmd, args, opts) => {
+      if (cmd !== "gh") return origExec(cmd, args, opts);
+      const reply = shipReply(githubFile, args ?? []);
+      if (reply.status !== 0) {
+        const err = new Error(`Command failed: gh ${(args ?? []).join(" ")}`);
+        err.status = reply.status; err.stdout = reply.out; err.stderr = reply.err;
+        throw err;
+      }
+      return reply.out;
+    };
+    syncBuiltinESMExports();
+    try {
+      const reason = await installedShipGate(json(gateRequest), { journal: () => null });
+      return { status: 0, stdout: `gate ship: pass: ${reason}\n`, stderr };
+    } catch (error) {
+      const pending = Boolean(error?.liveRun);
+      return { status: pending ? 2 : 1, stdout: `gate ship: ${pending ? "pending" : "fail"}: ${error.message.replace(/\s+/g, " ")}\n`, stderr };
+    } finally {
+      childProcess.execFileSync = origExec;
+      syncBuiltinESMExports();
+      console.error = origError;
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath;
+    }
+  };
   // Exercise proof failures before even opening the worker judgment file.
   const proofRequest = { ...shipRequest, judgmentFile: path.join(root, "absent-judgment.json") };
   write(gateRequest, { ...proofRequest, preflight: undefined });
-  assert.match(shipCall().stdout, /fail: ship requires preflight or head SHA/);
+  assert.match(cliShipCall().stdout, /fail: ship requires preflight or head SHA/);
   // MONO-1085: omitting preflight with a matching head passes directly without a collector receipt or judgmentFile.
   write(gateRequest, { repo: "fixture/repo", number: 87, head, targetVerification: { head, exitCode: 0 } });
-  assert.match(pass(shipCall()).stdout, /^gate ship: pass: PR fixture\/repo#87 ready on /);
+  assert.match(pass(await shipCall()).stdout, /^gate ship: pass: PR fixture\/repo#87 ready on /);
   write(gateRequest, { ...proofRequest, preflight: { ...preflight, collect: true } });
-  assert.match(shipCall().stdout, /fail: ship requires preflight collect:false/);
+  assert.match((await shipCall()).stdout, /fail: ship requires preflight collect:false/);
   write(gateRequest, proofRequest);
   fs.unlinkSync(receiptFile);
-  assert.match(shipCall().stdout, /fail: .*ENOENT.*\.json/);
+  assert.match((await shipCall()).stdout, /fail: .*ENOENT.*\.json/);
   // U13 absence must fail ship before judgment without a publishRequest.
   const registryFile = path.join(state, "workers.json"), registryBefore = fs.existsSync(registryFile) ? fs.readFileSync(registryFile) : null;
   const launchPins = path.join(state, "dispatch/MONO-998-a1/pins.json");
@@ -631,7 +668,7 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
   fs.renameSync(history, savedHistory);
   try {
     write(gateRequest, { ...proofRequest, preflight: { ...preflight, idea, pins: pinsBinding } });
-    const missing = shipCall(); assert.equal(missing.status, 1); assert.match(missing.stdout, /missing or stale review receipt/u);
+    const missing = await shipCall(); assert.equal(missing.status, 1); assert.match(missing.stdout, /missing or stale review receipt/u);
     assert.ok(!missing.stdout.includes("publishRequest") && !missing.stdout.includes("pending"));
   } finally {
     fs.renameSync(savedHistory, history);
@@ -640,9 +677,9 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
   write(gateRequest, proofRequest);
   write(receiptFile, envelope);
   write(githubFile, { github: { ...github, headRefOid: alternate }, checks });
-  assert.match(shipCall().stdout, /fail: (?:PR head moved|preflight request does not match live PR head)/);
+  assert.match((await shipCall()).stdout, /fail: (?:PR head moved|preflight request does not match live PR head)/);
   write(githubFile, { github: { ...github, baseRefOid: alternate }, checks });
-  assert.equal(shipCall().status, 1, "unrelated base history refuses");
+  assert.equal((await shipCall()).status, 1, "unrelated base history refuses");
   write(githubFile, { github, checks });
   // The fixture collector owns evidenceRoot; write invalid outputs to test semantic validation too.
   const saveFixtureReceipt = receipt => write(receiptFile, { receipt });
@@ -655,11 +692,11 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
     [r => { r.workerVerification.exitCode = 1; }, /receipt workerVerification differs from the request/],
   ]) {
     const invalid = structuredClone(envelope.receipt); change(invalid); saveFixtureReceipt(invalid);
-    assert.match(shipCall().stdout, reason);
+    assert.match((await shipCall()).stdout, reason);
   }
   write(receiptFile, envelope);
   write(gateRequest, shipRequest);
-  const greenShip = pass(shipCall());
+  const greenShip = pass(cliShipCall());
   assert.match(greenShip.stdout, /^gate ship: pass:/);
   assert.ok(greenShip.stdout.includes(`preflight receipt: ${fs.realpathSync(receiptFile)}`));
   assert.equal(json(shipRequest.stateFile).preflightReceipt.path, fs.realpathSync(receiptFile));
@@ -672,7 +709,7 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
     : c);
   write(githubFile, { github, checks: silentChecks });
   write(gateRequest, { ...shipRequest, stateFile: silentState });
-  assert.match(pass(shipCall()).stdout, /^gate ship: pass: PR fixture\/repo#87 ready on /);
+  assert.match(pass(await shipCall()).stdout, /^gate ship: pass: PR fixture\/repo#87 ready on /);
   write(githubFile, { github, checks });
 
   // AC4: ship also reads both historical signed receipt shapes under registered pins.
@@ -690,7 +727,7 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
     const oldRequest = { ...preflight, idea, pins: binding, reviewDatasetVersion: legacyFields.reviewDatasetVersion,
       ...(populated ? { reviewDataset: archive } : {}) };
     const compatibilityShip = { ...shipRequest, preflight: oldRequest, stateFile: path.join(root, `old-shape-${populated}.json`) };
-    write(gateRequest, compatibilityShip); assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+    write(gateRequest, compatibilityShip); assert.match(pass(await shipCall()).stdout, /^gate ship: pass:/);
   }
   if (registryBefore) fs.writeFileSync(registryFile, registryBefore); else fs.unlinkSync(registryFile);
   write(receiptFile, envelope);
@@ -699,19 +736,19 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
     const unavailable = { ...shipRequest, stateFile: path.join(root, `rules-${status}.json`) };
     write(gateRequest, unavailable);
     write(githubFile, { github: { ...github, baseRefName: "release/stable" }, checks, rulesStatus: status });
-    assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+    assert.match(pass(await shipCall()).stdout, /^gate ship: pass:/);
     assert.deepEqual(json(unavailable.stateFile).rules, { available: false, reason: `rules unavailable on this plan/visibility (HTTP ${status})` });
     write(gateRequest, { ...unavailable, watch: false, policy: { requiredChecks: ["required-missing"] } });
-    assert.match(shipCall().stdout, /required check required-missing absent or pending/);
+    assert.match((await shipCall()).stdout, /required check required-missing absent or pending/);
   }
   for (const status of [401, 500]) {
     const unavailable = { ...shipRequest, stateFile: path.join(root, `rules-refuse-${status}.json`), watch: false };
     write(gateRequest, unavailable); write(githubFile, { github, checks, rulesStatus: status });
-    assert.ok(shipCall().stdout.includes(`gate ship: fail: GitHub read unavailable (HTTP ${status})`));
+    assert.ok((await shipCall()).stdout.includes(`gate ship: fail: GitHub read unavailable (HTTP ${status})`));
     write(gateRequest, { ...unavailable, stateFile: path.join(root, `rules-recover-${status}.json`) });
     write(githubFile, { github, checks, rulesStatus: status, rulesFailuresLeft: 1 });
-    assert.ok(shipCall().stdout.includes(`gate ship: fail: GitHub read unavailable (HTTP ${status})`), 'single-pass Ship fails cleanly without a polling loop');
-    assert.match(pass(shipCall()).stdout, /^gate ship: pass:/, 'subsequent call passes once GitHub recovers');
+    assert.ok((await shipCall()).stdout.includes(`gate ship: fail: GitHub read unavailable (HTTP ${status})`), 'single-pass Ship fails cleanly without a polling loop');
+    assert.match(pass(await shipCall()).stdout, /^gate ship: pass:/, 'subsequent call passes once GitHub recovers');
   }
   write(githubFile, { github, checks });
   // A remote base can advance without changing the reviewed diff or PR head.
@@ -741,7 +778,7 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
   assert.match(preflightCall().stdout, /gate preflight: fail: base fetch failed/);
   const failedFetch = { ...shipRequest, preflight: remotePreflight, stateFile: path.join(root, "fetch-refusal.json"), watch: false };
   write(gateRequest, failedFetch);
-  assert.match(shipCall().stdout, /gate ship: fail: base fetch failed/);
+  assert.match(cliShipCall().stdout, /gate ship: fail: base fetch failed/);
   pass(run("git", ["remote", "set-url", "origin", remoteRepo], repo, env));
 
   const advanced = pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
@@ -753,14 +790,14 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
   assert.equal(pass(run("git", ["rev-parse", "origin/main"], repo, env)).stdout.trim(), advanced, "collect:false refreshes the remote base");
   write(githubFile, { github: { ...github, baseRefOid: advanced }, checks });
   write(gateRequest, { ...shipRequest, preflight: remotePreflight, stateFile: path.join(root, "advanced-base.json") });
-  assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+  assert.match(pass(await shipCall()).stdout, /^gate ship: pass:/);
   // A captured base may no longer be reachable from the ref fetched after a force-push.
   const captured = pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
     "commit-tree", tree, "-p", advanced, "-m", "captured before force-push"], remoteRepo, env)).stdout.trim();
   assert.notEqual(run("git", ["cat-file", "-e", captured], repo, env).status, 0);
   write(githubFile, { github: { ...github, baseRefOid: captured }, checks });
   write(gateRequest, { ...shipRequest, preflight: remotePreflight, stateFile: path.join(root, "captured-base.json") });
-  assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+  assert.match(pass(await shipCall()).stdout, /^gate ship: pass:/);
   pass(run("git", ["cat-file", "-e", captured], repo, env));
   write(githubFile, { github: { ...github, baseRefOid: advanced }, checks });
   write(gateRequest, { ...remotePreflight, collect: true }); pass(preflightCall());
@@ -772,53 +809,53 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
   write(githubFile, { github: { ...github, headRefOid: rebased, baseRefOid: advanced }, checks });
   write(gateRequest, { ...shipRequest, preflight: { ...remotePreflight, head: rebased, collectionId: `preflight-collect:${rebased}:1` },
     stateFile: path.join(root, "rebased-head.json") });
-  assert.match(shipCall().stdout, /fail: .*ENOENT.*\.json/, "new head has no receipt");
+  assert.match((await shipCall()).stdout, /fail: .*ENOENT.*\.json/, "new head has no receipt");
   pass(run("git", ["update-ref", "refs/heads/delivery", head], repo, env));
   write(githubFile, { github, checks });
   const oneShotState = path.join(root, "one-shot-checks.json");
   write(gateRequest, { ...shipRequest, watch: false, stateFile: oneShotState });
   write(githubFile, { github, checks: [] });
-  assert.match(shipCall().stdout, /fail: checks not created/);
+  assert.match((await shipCall()).stdout, /fail: checks not created/);
   write(githubFile, { github: { ...github, mergeStateStatus: "UNKNOWN" }, checks });
-  assert.match(shipCall().stdout, /fail: mergeability pending/);
+  assert.match((await shipCall()).stdout, /fail: mergeability pending/);
   write(githubFile, { github, checks });
-  assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+  assert.match(pass(await shipCall()).stdout, /^gate ship: pass:/);
 
   const nonBlocking = { ...shipRequest, stateFile: path.join(root, "accepted-red.json"),
     policy: { nonBlockingChecks: [{ name: "validate", reason: "repository accepts this optional check" }] } };
   write(githubFile, { github: { ...github, mergeStateStatus: "UNSTABLE" }, checks: checks.map(c => c.name === "validate" ? { ...c, conclusion: "FAILURE" } : c) });
   write(gateRequest, nonBlocking);
-  assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+  assert.match(pass(await shipCall()).stdout, /^gate ship: pass:/);
   write(gateRequest, { ...shipRequest, stateFile: path.join(root, "unaccepted-red.json") });
-  assert.match(shipCall().stdout, /gate ship: fail: check validate not green/);
+  assert.match((await shipCall()).stdout, /gate ship: fail: check validate not green/);
   write(gateRequest, { ...shipRequest, stateFile: path.join(root, "blocked-green.json") });
   write(githubFile, { github: { ...github, mergeStateStatus: "BLOCKED" }, checks });
-  assert.match(shipCall().stdout, /gate ship: fail: merge state is not clean/);
+  assert.match((await shipCall()).stdout, /gate ship: fail: merge state is not clean/);
   // Ship evaluates the current PR snapshot in a single read without a polling loop.
   for (const pendingMode of ["empty", "check", "unstable", "unknown", "unknown-green", "blocked"]) {
     write(gateRequest, { ...shipRequest, stateFile: path.join(root, `wait-${pendingMode}.json`) });
     write(githubFile, { github, checks, pendingMode, pendingReads: 1 });
-    assert.equal(shipCall().status, 1, `single-pass Ship reports pending ${pendingMode} without polling`);
+    assert.equal((await shipCall()).status, 1, `single-pass Ship reports pending ${pendingMode} without polling`);
     assert.equal(json(githubFile).pendingReads, 0);
-    assert.match(pass(shipCall()).stdout, /^gate ship: pass:/, `next read passes once ${pendingMode} clears`);
+    assert.match(pass(await shipCall()).stdout, /^gate ship: pass:/, `next read passes once ${pendingMode} clears`);
   }
   for (const state of ["BLOCKED", "UNKNOWN"]) {
     const pendingChecks = state === "UNKNOWN" ? [] : checks.map(c => c.name === "validate" ? { ...c, status: "IN_PROGRESS", conclusion: null } : c);
     write(githubFile, { github: { ...github, mergeStateStatus: state, mergeable: state === "UNKNOWN" ? "UNKNOWN" : "MERGEABLE" }, checks: pendingChecks });
     const waiting = { ...shipRequest, policy: { requiredChecks: ["validate"] }, stateFile: path.join(root, `one-shot-${state}.json`), watch: false };
     write(gateRequest, waiting);
-    const oneShot = shipCall(); assert.equal(oneShot.status, 1);
+    const oneShot = await shipCall(); assert.equal(oneShot.status, 1);
     assert.match(oneShot.stdout, /gate ship: fail: (check validate pending on head|checks not created on head)/);
   }
   for (const unknown of [{ mergeable: "UNKNOWN" }, { mergeStateStatus: "UNKNOWN" }]) {
     const waiting = { ...shipRequest, stateFile: path.join(root, `complete-${Object.keys(unknown)[0]}.json`), watch: false };
     write(githubFile, { github: { ...github, ...unknown }, checks });
     write(gateRequest, waiting);
-    assert.match(shipCall().stdout, /gate ship: fail: mergeability pending/);
+    assert.match((await shipCall()).stdout, /gate ship: fail: mergeability pending/);
   }
   write(gateRequest, { ...shipRequest, stateFile: path.join(root, "wait-red.json") });
   write(githubFile, { github, checks: checks.map(c => c.name === "validate" ? { ...c, conclusion: "FAILURE" } : c) });
-  assert.match(shipCall().stdout, /fail: check validate not green/);
+  assert.match((await shipCall()).stdout, /fail: check validate not green/);
 }
 
 function jsonFromRun(result) { return JSON.parse(result.stdout); }

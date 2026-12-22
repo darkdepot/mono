@@ -1467,8 +1467,8 @@ export async function productContext(requested, probe = false, {
   }
 }
 
-if (isMain(import.meta.url)) {
-  const [action, ...args] = process.argv.slice(2);
+export async function runWorkbenchCli(argv = process.argv.slice(2), stdinText = null) {
+  const [action, ...args] = argv;
   const keys = ['session', 'target', 'read', 'role', 'tool', 'name', 'agent', 'call', 'caller'];
   const { values } = parseArgs({ args, options: {
     ...Object.fromEntries(keys.map(key => [key, { type: 'string' }])), probe: { type: 'boolean' } } });
@@ -1480,7 +1480,7 @@ if (isMain(import.meta.url)) {
     else {
       need(action === 'before', 'укажите host, before или after');
       ctx = sessionContext(values.session, values.probe);
-      const input = values.tool ? JSON.parse(fs.readFileSync(0, 'utf8')) : null;
+      const input = values.tool ? JSON.parse(stdinText ?? fs.readFileSync(0, 'utf8')) : null;
       console.log(JSON.stringify(before(ctx, values, input)));
     }
   } catch (error) {
@@ -1488,6 +1488,8 @@ if (isMain(import.meta.url)) {
     process.exitCode = 1;
   }
 }
+
+if (isMain(import.meta.url)) await runWorkbenchCli();
 
 // The isolated transition probe supplies its own verified session context.
 export { before, inspect, uniqueDefinition };

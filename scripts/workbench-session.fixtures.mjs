@@ -19,11 +19,13 @@ import { writeWatcherFixture } from './plugin-fixture.mjs';
 import { digest } from './runtime.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
 import { agyTreeDigest } from './pack-catalog.mjs';
+import { verifyTree } from './pack-tree.mjs';
 import { registeredCheckout, registrations, selectProduct } from './workbench-products.mjs';
 import { qaHistory, replay, timeline } from './workbench-log.mjs';
 import { linearScope } from './workbench-linear.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
-import { customProfileName } from './workbench-profiles.mjs';
+import { customProfileName, NOT_INSTALLED } from './workbench-profiles.mjs';
+import { createWorkbenchRunner } from './test-fixtures/workbench-runner.mjs';
 import { definitionParts } from './agent-launch.mjs';
 import { diagnostic, executable, INITIAL_LINEAR_WAIT_MS, JOURNAL_TIMEOUT_REASON, MAX_PROCESS_RETRIES, PROCESS_BUDGET_MS, PROCESS_COMMAND_TIMEOUT_MS, PROCESS_RETRY_TIMEOUT_MS, ProcessTimeout, SIGNATURE_CACHE_TTL_MS } from './workbench-host.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
@@ -52,6 +54,11 @@ const tree = fs.readdirSync(pack, { recursive: true }).map(file => {
   return [file, { mode: stat.mode & 0o100 ? '100755' : '100644',
     hash: createHash('sha1').update('blob ' + data.length + '\0').update(data).digest('hex') }];
 });
+const releaseStamps = Object.fromEntries([pack, depot].map(folder => {
+  const capture = {};
+  verifyTree(folder, { tree: new Map(tree), algorithm: 'sha1' }, 'claude', undefined, { capture });
+  return [folder, capture];
+}));
 
 const wb = path.join(pack, 'scripts/workbench.mjs');
 const team = '00000000-0000-4000-a000-000000000010';
@@ -93,9 +100,12 @@ const notice = content => ({ type: 'user', rowSource: 'harness', isMeta: true, m
 function fixture(t, profile, id = 'handoff', mode = 'work', create = false, product = 'demo', targets, { linkAgents = false, dispatch = false, outside = false, customDir = null, standalone = false } = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono809-')));
   if (dispatch) guardScratch(home);
+  let runner = null;
   t.after(async () => {
-    try { if (dispatch) assert.deepEqual(await reapScratch(home), []); }
-    finally { fs.rmSync(home, { recursive: true, force: true }); }
+    try {
+      await runner?.close();
+      if (dispatch) assert.deepEqual(await reapScratch(home), []);
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
   const cwd = path.join(home, outside ? 'registered' : '.linear/local-coding-worker/worktrees/mono');
   const shared = mode === 'probe' ? path.join(home, '.mono-agent-workflow/workbench-probes', digest(pack))
@@ -162,7 +172,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
     const baseline = path.join(shared, 'landing/install/v' + version);
     write(baseline + '.json', { version, sha });
     write(baseline + '.progress.json', { outcome: 'installed', places,
-      workbench: { active: ready, codex, release: { tree, algorithm: 'sha1' } } });
+      workbench: { active: ready, codex, release: { tree, algorithm: 'sha1', stamps: releaseStamps } } });
   }
   const definition = role => path.join(configDir, 'agents', roles[role].name + '.md');
   const started = new Date(Date.now() - 1000).toISOString();
@@ -175,6 +185,9 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   for (const role of Object.keys(roles)) installed(definition(role), roles[role].bytes);
   const login = write(path.join(home, 'login'), '#!/bin/sh\nif test "$1" = login; then echo "Logged in using ChatGPT"; else echo \'{"loggedIn":true,"authMethod":"claude.ai"}\'; fi\n');
   fs.chmodSync(login, 0o700);
+  const binDir = path.join(home, 'bin');
+  const pmset = write(path.join(binDir, 'pmset'), '#!/bin/sh\nexit 1\n');
+  fs.chmodSync(pmset, 0o700);
   // Substitute only the process table, outside the shipping code. The CLI,
   // filesystem, exact generated shell command and proof readers are real.
   // Keep both synthetic ancestors outside the host's PID range so the
@@ -187,12 +200,37 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const watchdog = dispatch && write(path.join(home, 'collector-watch.cjs'),
     "if (process.argv.includes('--foreground')) " + ownerWatchdog());
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  const env = { ...clean, HOME: home, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
+  const env = { ...clean, HOME: home, PATH: binDir + path.delimiter + (clean.PATH ?? ''), CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
   if (watchdog) env.NODE_OPTIONS += ' --require=' + JSON.stringify(watchdog);
   const options = input => ({ cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 120_000 });
-  const run = (args, input) => spawnSync(process.execPath,
-    mode === 'probe' && args[0] === wb ? [...args, '--probe'] : args, options(input));
+  const initialEnv = JSON.stringify(env);
+  const initialCwdStat = fs.lstatSync(cwd, { bigint: true });
+  const qaScript = path.join(pack, 'scripts/orchestrator/qa.mjs');
+  let realWbRan = false, realQaRan = false, realHookRan = false;
+  const sameCwd = () => {
+    const cur = fs.lstatSync(cwd, { throwIfNoEntry: false, bigint: true });
+    return Boolean(cur && cur.dev === initialCwdStat.dev && cur.ino === initialCwdStat.ino);
+  };
+  const canUseRunner = () => JSON.stringify(env) === initialEnv && sameCwd();
+  const getRunner = () => (runner ??= createWorkbenchRunner({ cwd, env: { ...env }, pack }));
+  const run = (args, input) => {
+    const effective = mode === 'probe' && args[0] === wb ? [...args, '--probe'] : args;
+    if (effective[0] === wb) {
+      if (realWbRan && canUseRunner()) {
+        const res = getRunner().call({ kind: 'wb', args: effective.slice(1), stdinText: input ? JSON.stringify(input) : null });
+        if (!res.fallback) return res;
+      }
+      realWbRan = true;
+    } else if (effective[0] === qaScript && input === undefined) {
+      if (realQaRan && canUseRunner()) {
+        const res = getRunner().call({ kind: 'qa', args: effective.slice(1) });
+        if (!res.fallback) return res;
+      }
+      realQaRan = true;
+    }
+    return spawnSync(process.execPath, effective, options(input));
+  };
   const projectDir = path.join(configDir, 'projects', cwd.replace(/[^a-zA-Z0-9]/gu, '-'));
   const main = path.join(projectDir, session + '.jsonl');
   const base = agent => path.join(projectDir, session, 'subagents', 'agent-' + agent);
@@ -230,9 +268,20 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
     // temporary directory nor tool arguments become shell source via -c.
     assert.ok(name.name.startsWith('mono-' + product + '-wb-'));
     assert.equal(cmd, 'node ' + shellWord(hook.path) + ' --workbench ' + name.name + ' || exit 2');
+    const payload = { session_id: session, transcript_path: main, cwd, hook_event_name: 'PreToolUse',
+      agent_id: agentId, agent_type: name.name, tool_use_id: part.id, tool_name: part.name, tool_input: part.input, ...overrides };
+    const hookInfo = fs.lstatSync(hook.path, { throwIfNoEntry: false });
+    if (realHookRan && canUseRunner() && hookInfo?.isFile() && fs.realpathSync(hook.path) === hook.path &&
+        fs.readFileSync(hook.path, 'utf8') === hook.bytes) {
+      const res = getRunner().call({
+        kind: 'guard', name: name.name, payload, pointer,
+        missing: mode === 'work' ? NOT_INSTALLED + '. Сверьте установку.' : '',
+      });
+      if (!res.fallback) return res;
+    }
+    realHookRan = true;
     const script = write(path.join(home, 'pre-tool-use.sh'), cmd + '\n');
-    return spawnSync('/bin/sh', [script], options({ session_id: session, transcript_path: main, cwd, hook_event_name: 'PreToolUse',
-      agent_id: agentId, agent_type: name.name, tool_use_id: part.id, tool_name: part.name, tool_input: part.input, ...overrides }));
+    return spawnSync('/bin/sh', [script], options(payload));
   };
   const launch = () => run([wb, 'before', ...before, '--role', id]);
   const finish = () => {

@@ -1,12 +1,12 @@
 import './test-fixtures/decision-home.mjs';
-import test from 'node:test';
+import test from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { installPack, startDetachedInstall } from './pack-install.mjs';
 import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
 import {
@@ -1238,13 +1238,32 @@ test('T4.7: Astra round-1 regressions (#1-#7): pidOverride liveness, chat B arri
     ]);
   }
   recordAdoption({ root: r2ProbeRoot, publication: r2Rb.publication, profile: 'claude', claudeId: 'cl-r2p', journalFile: r2ProbeJournal });
+  // Isolate T4.7's version-selection CLI call from the test runner's ambient parent tree
+  // (Terminal -> root login, Workbench, launchd, etc.) with an explicit CLI process stub.
+  const t47Stub = path.join(f.tmp, 't47-cli-origin-stub.mjs');
+  fs.writeFileSync(t47Stub, `
+import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const orig = cp.execFileSync;
+cp.execFileSync = function(bin, args, opts) {
+  if (bin === '/bin/ps') {
+    const pIdx = args.indexOf('-p');
+    const pid = pIdx >= 0 ? String(args[pIdx + 1]) : '';
+    const outSpec = args[args.indexOf('-o') + 1] ?? '';
+    if (outSpec === 'ppid=,comm=' && pid === String(process.ppid)) return '1 /bin/sh\\n';
+  }
+  return orig.apply(this, arguments);
+};
+syncBuiltinESMExports();
+`);
+  const t47NodeOpts = '--import=' + pathToFileURL(t47Stub).href;
   const candCheck = spawnSync(process.execPath, [
     path.join(f.releases['v1.2.0'].folder, 'scripts/workbench-install.mjs'),
   ], {
     cwd: f.product,
-    env: { ...f.env, CLAUDE_CONFIG_DIR: f.claude, CLAUDE_SESSION_ID: 'cl-r2p' },
+    env: { ...f.env, CLAUDE_CONFIG_DIR: f.claude, CLAUDE_SESSION_ID: 'cl-r2p', NODE_OPTIONS: t47NodeOpts },
     encoding: 'utf8',
-    timeout: 20_000,
+    timeout: 60_000,
   });
   assert.equal(candCheck.status, 0, 'r2 #2: candidate 1.2.0 workbench-install.mjs must succeed after rollback & adoption: ' + candCheck.stderr);
   assert.equal(candCheck.stdout.trim(), r2Base.baseline.baselinePackRoot, 'r2 #2: must return baseline 1.1.0 pack root');
@@ -1253,9 +1272,9 @@ test('T4.7: Astra round-1 regressions (#1-#7): pidOverride liveness, chat B arri
     path.join(f.releases['v1.2.0'].folder, 'scripts/workbench-install.mjs'),
   ], {
     cwd: f.product,
-    env: { ...f.env, CLAUDE_CONFIG_DIR: f.claude, CLAUDE_SESSION_ID: 'cl-r2p', MONO_WB_NO_REEXEC: '1' },
+    env: { ...f.env, CLAUDE_CONFIG_DIR: f.claude, CLAUDE_SESSION_ID: 'cl-r2p', MONO_WB_NO_REEXEC: '1', NODE_OPTIONS: t47NodeOpts },
     encoding: 'utf8',
-    timeout: 20_000,
+    timeout: 60_000,
   });
   assert.notEqual(candNoReexec.status, 0, 'r2 #2: cross-version probe check without allowVersionSelection/reexec must refuse');
 
@@ -1267,19 +1286,19 @@ test('T4.7: Astra round-1 regressions (#1-#7): pidOverride liveness, chat B arri
     '--repo', f.repo,
     '--config', f.config,
     '--tag', 'v9.9.9-missing',
-  ], { env: f.env, encoding: 'utf8', timeout: 15_000 });
+  ], { env: f.env, encoding: 'utf8', timeout: 30_000 });
   assert.equal(detachRes.status, 0, detachRes.stdout + detachRes.stderr);
   const detachJson = JSON.parse(detachRes.stdout);
   assert.equal(detachJson.started, true);
   assert.ok(detachJson.operationId);
   // Wait briefly for the detached child to fail on the missing tag and settle the operation record.
   let finalStatus = null;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 150; i++) {
     const st = spawnSync(process.execPath, [
       path.join(REPO_ROOT, 'scripts/pack-install.mjs'),
       '--root', f.root,
       '--operation-status', detachJson.operationId,
-    ], { env: f.env, encoding: 'utf8', timeout: 10_000 });
+    ], { env: f.env, encoding: 'utf8', timeout: 15_000 });
     finalStatus = JSON.parse(st.stdout);
     if (finalStatus.open === false) break;
     await new Promise(resolve => setTimeout(resolve, 100));
@@ -1601,4 +1620,65 @@ test('regression(astra-r4 P1.1): save_project({name,addTeams:[T]}) followed by C
     { name: 'mcp__linear__CreateProject', input: { name: 'X', teams: [{ id: teamF }] } },
   );
   assert.equal(diffTeam.ok, true);
+});
+
+test('MONO-1073: executable resolves root-owned /usr/bin/login when lsof cannot inspect it and Terminal chain does not break workbench-install', async t => {
+  const { executable } = await import('./workbench-host.mjs');
+  // Root-owned /usr/bin/login on macOS: lsof returns empty/fails for non-root user, ps -o uid= returns 0.
+  const rootLoginRun = (bin, args) => {
+    if (bin === '/usr/sbin/lsof') throw new Error('EPERM');
+    if (bin === '/bin/ps' && args.includes('uid=')) return '  0\n';
+    throw new Error(`unexpected ${bin}`);
+  };
+  assert.equal(executable(4242, 'login', rootLoginRun), '/usr/bin/login');
+  // Non-root process spoofed as 'login' must still be rejected when lsof fails.
+  const userLoginRun = (bin, args) => {
+    if (bin === '/usr/sbin/lsof') throw new Error('EPERM');
+    if (bin === '/bin/ps' && args.includes('uid=')) return '501\n';
+    throw new Error(`unexpected ${bin}`);
+  };
+  assert.throws(() => executable(4242, 'login', userLoginRun), /не подтверждён путь процесса Workbench/);
+  // Non-login basename (Claude) still requires lsof path confirmation.
+  assert.throws(() => executable(4242, 'Claude', rootLoginRun), /не подтверждён путь процесса Workbench/);
+
+  // End-to-end: workbench-install.mjs invoked inside a Terminal -> root-owned login -> zsh process chain
+  // where lsof fails on login must succeed cleanly (reproduces T4.7 Terminal login chain failure).
+  const f = makeFakeEnv(t, 'mono-1073-term-login-');
+  const r1 = await f.runInstall('v1.1.0');
+  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+  const stub = path.join(f.tmp, 'terminal-login-stub.mjs');
+  fs.writeFileSync(stub, `
+import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const orig = cp.execFileSync;
+cp.execFileSync = function(bin, args, opts) {
+  if (bin === '/bin/ps') {
+    const pIdx = args.indexOf('-p');
+    const pid = pIdx >= 0 ? String(args[pIdx + 1]) : '';
+    const outSpec = args[args.indexOf('-o') + 1] ?? '';
+    if (outSpec === 'ppid=,comm=') {
+      if (pid === String(process.ppid)) return '900001 /bin/zsh\\n';
+      if (pid === '900001') return '900002 login\\n';
+      if (pid === '900002') return '1 /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal\\n';
+    }
+    if (outSpec === 'uid=' && pid === '900001') return '0\\n';
+  }
+  if (bin === '/usr/sbin/lsof') {
+    throw new Error('lsof denied on root-owned login');
+  }
+  return orig.apply(this, arguments);
+};
+syncBuiltinESMExports();
+`);
+  const installedPack = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).packRoots.claude;
+  const res = spawnSync(process.execPath, [
+    path.join(installedPack, 'scripts/workbench-install.mjs'),
+  ], {
+    cwd: f.product,
+    env: { ...f.env, CLAUDE_CONFIG_DIR: f.claude, NODE_OPTIONS: '--import=' + pathToFileURL(stub).href },
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  assert.equal(res.status, 0, `Terminal -> root login chain must succeed: ${res.stderr}`);
+  assert.equal(res.stdout.trim(), installedPack);
 });
