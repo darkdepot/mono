@@ -1373,6 +1373,101 @@ export function cleanupLeftoverAgents(root, { uid = process.getuid?.() ?? 0, lau
   return { cleaned, remaining };
 }
 
+const IGNORED_SELF_LAUNCHD_PREFIXES = ['application.', 'com.apple.', 'com.linear.', 'com.openai.', 'com.anthropic.', 'com.google.'];
+const escapeRegex = text => String(text).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+
+function isOwnOneShotInstallerPlist(xml, label) {
+  if (typeof xml !== 'string' || !xml.trim() || !label) return false;
+  const labelRe = new RegExp(`<key>Label</key>\\s*<string>${escapeRegex(label)}</string>`, 'u');
+  if (!labelRe.test(xml)) return false;
+  // Never touch recurring scheduled agents (cron/interval).
+  if (/<key>Start(?:Calendar)?Interval<\/key>/u.test(xml)) return false;
+  // Must explicitly invoke Mono's installer/update runner, OR be a RunAtLoad one-shot *.mono.(install|update)* agent.
+  const invokesPack = /(?:^|[\s/'"])(?:scripts\/)?pack-(?:install|update)\.mjs(?:[\s'"<]|$)/u.test(xml);
+  const runAtLoadMono = /<key>RunAtLoad<\/key>\s*<true\s*\/>/u.test(xml) && /(?:^|\.)mono\.(?:install|update)/i.test(label);
+  return invokesPack || runAtLoadMono;
+}
+
+function resolveSelfOneShotPlist(label, { home = os.homedir(), plistPath = null, uid = process.getuid?.() ?? 0, launchctl = defaultLaunchctl, allowPrintProbe = false } = {}) {
+  if (plistPath && stat(plistPath)?.isFile()) return path.resolve(plistPath);
+  const agentsDir = path.join(path.resolve(home), 'Library/LaunchAgents');
+  const direct = path.join(agentsDir, `${label}.plist`);
+  if (stat(direct)?.isFile()) return direct;
+  if (stat(agentsDir)?.isDirectory()) {
+    const labelRe = new RegExp(`<key>Label</key>\\s*<string>${escapeRegex(label)}</string>`, 'u');
+    for (const entry of fs.readdirSync(agentsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.plist')) continue;
+      const candidate = path.join(agentsDir, entry.name);
+      try {
+        if (labelRe.test(fs.readFileSync(candidate, 'utf8'))) return candidate;
+      } catch { /* ignore unreadable plist */ }
+    }
+  }
+  if (!allowPrintProbe) return null;
+  try {
+    const printed = launchctl(['print', `gui/${uid}/${label}`]);
+    const match = /^\s*path\s*=\s*(\/.+\.plist)\s*$/mu.exec(`${printed?.stdout ?? ''}\n${printed?.stderr ?? ''}`);
+    if (match && stat(match[1])?.isFile()) return match[1];
+  } catch { /* best effort */ }
+  return null;
+}
+
+// Boot out and remove a one-shot installer LaunchAgent (e.g. RunAtLoad local.mono.install0760)
+// after its run finishes so macOS never leaves it armed for future logins/reboots.
+export function cleanupSelfOneShotLaunchAgent({
+  env = process.env,
+  home = env?.HOME || os.homedir(),
+  root = null,
+  label = null,
+  plistPath = null,
+  uid = process.getuid?.() ?? 0,
+  launchctl = defaultLaunchctl,
+  maxAttempts = AGENT_MAX_BOOTOUT_ATTEMPTS,
+} = {}) {
+  const explicitLabel = Boolean(label ?? env?.MONO_INSTALL_LAUNCHD_LABEL);
+  const rawLabel = (label ?? env?.MONO_INSTALL_LAUNCHD_LABEL ?? env?.XPC_SERVICE_NAME ?? '').trim();
+  if (!rawLabel || rawLabel === '0' || IGNORED_SELF_LAUNCHD_PREFIXES.some(prefix => rawLabel.startsWith(prefix))) {
+    return { cleaned: false, skipped: true, reason: 'no one-shot launchd label' };
+  }
+  const explicitPlist = plistPath ?? (env?.MONO_INSTALL_LAUNCHD_PLIST?.trim() || null);
+  const resolvedPlist = resolveSelfOneShotPlist(rawLabel, {
+    home, plistPath: explicitPlist, uid, launchctl, allowPrintProbe: explicitLabel || /mono/i.test(rawLabel),
+  });
+  if (!resolvedPlist) {
+    return { cleaned: false, skipped: true, label: rawLabel, reason: 'plist not found' };
+  }
+  let xml = '';
+  try { xml = fs.readFileSync(resolvedPlist, 'utf8'); } catch {
+    return { cleaned: false, skipped: true, label: rawLabel, plistPath: resolvedPlist, reason: 'plist unreadable' };
+  }
+  if (!isOwnOneShotInstallerPlist(xml, rawLabel)) {
+    return { cleaned: false, skipped: true, label: rawLabel, plistPath: resolvedPlist, reason: 'not a one-shot mono installer plist' };
+  }
+  let removedPlist = false;
+  try {
+    fs.unlinkSync(resolvedPlist);
+    syncDir(path.dirname(resolvedPlist));
+    removedPlist = true;
+  } catch { /* best effort */ }
+  let bootout;
+  if (root) {
+    bootout = bootoutLaunchdLabel(root, { label: rawLabel, opId: rawLabel, uid, launchctl, maxAttempts });
+  } else {
+    let ok = false;
+    let attempts = 0;
+    let lastError = null;
+    for (let i = 1; i <= maxAttempts; i++) {
+      attempts = i;
+      const res = launchctl(['bootout', `gui/${uid}/${rawLabel}`]);
+      const notFound = /Could not find service|No such process/i.test(`${res?.stdout ?? ''}\n${res?.stderr ?? ''}`);
+      if (res?.ok || notFound) { ok = true; break; }
+      lastError = res?.stderr || `launchctl bootout exit ${res?.status}`;
+    }
+    bootout = { cleaned: ok, bootoutFailed: !ok, attempts, ...(lastError ? { reason: lastError } : {}) };
+  }
+  return { cleaned: removedPlist || bootout.cleaned, removedPlist, label: rawLabel, plistPath: resolvedPlist, bootout };
+}
+
 // --- Core Agent Mode Dispatcher (`close`, `rollback`, `collect`; never accepts a new tag) ---
 
 export function selectAgentMode(op) {

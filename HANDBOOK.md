@@ -1959,11 +1959,18 @@ user-domain `launchd` (`gui/<uid>`, temporary `0600` plist inside
 without `-k`, `KeepAlive.SuccessfulExit=false`, never `~/Library/LaunchAgents`,
 no Terminal windows, no 20 s sleeps, no shared Codex warmup, no separate
 `--check-admission` pass). It reuses `pack-install.mjs` serialization and crash
-recovery without adding new locks or waiting on acks, validates `--commit` for
-both `--repo` and `--source`, coalesces duplicate requests, guards `active.json`
-with a monotonic sequence, and keeps Codex separated by default (П4) so running
-ChatGPT stays open with its old cache intact. Also accessible via
-`pack-install.mjs --background`. Verified by `scripts/pack-update.test.mjs`.
+recovery without adding new locks or waiting on acks, allocates monotonic
+sequences under the shared pointer lock, treats `EOPOPEN` as waiting/retry and
+drains queued requests after any direct or detached install, validates
+`--commit` for both `--repo` and `--source`, publishes installed releases into
+`~/.mono-agent-workflow/releases/current.json`, restarts only watchers already
+running before the install, boots out and removes one-shot installer
+LaunchAgents on exit, and installs Codex immediately through the side-by-side
+release store (`current.json` + stable `mono-entry`) without deferring on
+running ChatGPT or `codex app-server` processes (keeping deferral only as a
+fallback for the legacy plugin-cache path when the store is unavailable). Also
+accessible via `pack-install.mjs --background`. Verified by
+`scripts/pack-update.test.mjs` and `scripts/mono-1090.test.mjs`.
 
 `scripts/pack-releases.mjs` manages side-by-side immutable Mono releases under
 `~/.mono-agent-workflow/releases/<commit>/` with a single relative-path

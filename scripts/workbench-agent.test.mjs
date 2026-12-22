@@ -814,13 +814,13 @@ test('T5.5: «Возврат процесса» — Read-only dead-op recovery (
   assert.equal(prOk.bypassHoldU3, true);
   assert.equal(prOk.bypassOpHalt, true);
 
-  // Read-only: nothing written to operation.json; launch guard ignores stale installer-tagged halt!
+  // Read-only: nothing written to operation.json; halt: true ALWAYS wins regardless of operationId!
   const opBytesBefore = fs.readFileSync(operationPath(f.root), 'utf8');
   assert.equal(checkOperationEntryBan(f.root, prOpts).blocked, false);
-  assert.doesNotThrow(() => guard(f.root, false, { ...prOpts, monoRoot: f.root }));
+  assert.throws(() => guard(f.root, false, { ...prOpts, monoRoot: f.root }), /halt:/u, 'halt: true must always win even when operationId is present');
   assert.equal(fs.readFileSync(operationPath(f.root), 'utf8'), opBytesBefore, 'Возврат процесса must be strictly read-only');
 
-  // Owner halt (NO operationId) STILL blocks even when operation is dead!
+  // Owner halt (NO operationId) also blocks when operation is dead!
   atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true });
   assert.throws(() => guard(f.root, false, { ...prOpts, monoRoot: f.root }), /halt:/u, 'owner halt without operationId must always remain enforced');
   atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true, operationId: deadOp.id });
@@ -1120,6 +1120,7 @@ test('T5.8: Astra r2/r3 regressions (#3 pre-fresh codex inspect + fresh stepDead
   const postPauseInspects = [];
   const freshDeadlines = [];
   const rRepeat = await f.runInstall('v1.1.0', {
+    skipFresh: false,
     onBeforeInspect: ({ phase, place, activeOp }) => {
       if (activeOp) {
         postPauseInspects.push({ phase, kind: place.kind, place: place.place, stepDeadline: readOperation(f.root)?.stepDeadline ?? null });

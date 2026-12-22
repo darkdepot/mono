@@ -99,8 +99,8 @@ export function guard(root, resume = false, options = {}) {
   if (!fs.existsSync(controlFile)) return;
   const control = readJson(controlFile);
   if (control.halt !== undefined && typeof control.halt !== "boolean") throw new Error("control.halt must be boolean");
-  // Strictly preserve explicit owner halt (no operationId). Installer-tagged halt is no longer used.
-  if (control.halt === true && !control.operationId) {
+  // halt: true always wins, regardless of any leftover operationId from an older installer.
+  if (control.halt === true) {
     throw new Error("halt: new spawns and resumes are disabled; running workers are untouched");
   }
 }

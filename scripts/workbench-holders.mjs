@@ -1854,9 +1854,16 @@ export async function finishPostDecisionFinalization({
     if (Array.isArray(op.places) && op.places.length && (!Array.isArray(prog.places) || !prog.places.length)) {
       prog.places = op.places;
     }
+    const readyFile = path.join(root, 'workbench/ready.json');
+    if (prog.workbench && !prog.workbench.active && stat(readyFile)) {
+      try {
+        prog.workbench.active = readJson(readyFile);
+        delete prog.workbench.target;
+      } catch { /* preserve progress if ready unreadable */ }
+    }
     atomicJson(expectedProgressFile, prog);
     const progBack = readJson(expectedProgressFile);
-    if (progBack.outcome !== op.outcome) {
+    if (progBack.outcome !== op.outcome || (prog.workbench?.active && !progBack.workbench?.active)) {
       return { ok: false, reason: 'не подтверждено обратное чтение outcome журнала тега' };
     }
     if (typeof onAfterStep === 'function') await onAfterStep({ step: 'write-progress-outcome' });

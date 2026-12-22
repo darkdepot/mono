@@ -1,13 +1,18 @@
 import './test-fixtures/decision-home.mjs';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, readJson } from './runtime.mjs';
+import { atomicJson, BOUND_PACK_ENV, processStart, readJson } from './runtime.mjs';
 import { installPack } from './pack-install.mjs';
+import { defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
+import { resolveCodexTaskPack } from './codex-entry.mjs';
+import { resolveHostTaskPack } from './host-entry.mjs';
+import { cleanupSelfOneShotLaunchAgent } from './workbench-agent.mjs';
+import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { checkOperationEntryBan, createOperation, readOperation } from './workbench-operation.mjs';
 import { assertDirectLaunchAllowed, checkDirectLaunchAllowed } from './workbench-holders.mjs';
 import { evaluateBoundary } from './workbench-boundary.mjs';
@@ -16,6 +21,7 @@ import { recordLegacyQaPublications, legacyPublicationsAtAdmission } from './qa-
 import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PACK_INSTALL_SCRIPT = fileURLToPath(new URL('./pack-install.mjs', import.meta.url));
 const BOOT_A = 'BOOT-1090-AAAAAAAA-1111-1111-111111111111';
 const makeClock = sec => ({ ticks: String(sec * 1000), freq: '1000', bootUuid: BOOT_A });
 
@@ -124,11 +130,14 @@ process.exit(0);
   const claudeBin = path.join(bin, 'claude');
   fs.writeFileSync(claudeBin, fakeCli, { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'gh'), '#!/bin/sh\necho "[]"\n', { mode: 0o755 });
+  const cleanEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !k.startsWith('ANTIGRAVITY_') && k !== BOUND_PACK_ENV && k !== 'MONO_WORKBENCH_CLIENT' && k !== 'CLAUDE_SESSION_ID'),
+  );
   const env = {
-    ...process.env, HOME: home, CODEX_HOME: codex, PATH: `${bin}:${process.env.PATH}`,
+    ...cleanEnv, HOME: home, CODEX_HOME: codex, PATH: `${bin}:${cleanEnv.PATH ?? ''}`,
     MONO_DISABLE_TEMP_AGENT: '1', MONO_CLAUDE_LOGIN_CHECK: 'off',
   };
-  return { tmp, home, products, root, prodB, benchRoot, config, claude, codex, repo, v11, v12, env };
+  return { tmp, home, products, root, prodB, benchRoot, productDir, config, claude, codex, repo, bin, v11, v12, env };
 }
 
 test('MONO-1090: install runs without global product locks, installer halt, holder waits, U3/U4/U5/U11, watcher restarts, bench deletion, or QA locking while preserving owner halt', async t => {
@@ -181,10 +190,12 @@ test('MONO-1090: install runs without global product locks, installer halt, hold
   assert.equal(readJson(path.join(f.claude, 'settings.json')).hooks, undefined, 'no U3 PreToolUse hook injected');
   assert.equal(readOperation(f.root), null, 'operation closed immediately without collecting wait');
 
-  // Verify owner halt STILL blocks orchestrator/launch guard, while stale installer halt does NOT!
-  assert.throws(() => guard(f.root, { requireWatcher: false }), /остановлено|halt/i, 'explicit owner halt must still block');
+  // Astra #1: halt: true ALWAYS wins regardless of any leftover operationId (both start and resume)!
+  assert.throws(() => guard(f.root, false), /остановлено|halt/i, 'explicit owner halt must block start');
+  assert.throws(() => guard(f.root, true), /остановлено|halt/i, 'explicit owner halt must block resume');
   atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true, operationId: 'op-stale-installer' });
-  assert.doesNotThrow(() => guard(f.root, { requireWatcher: false }), 'stale installer-tagged halt must NOT block');
+  assert.throws(() => guard(f.root, false), /остановлено|halt/i, 'halt: true with operationId must STILL block start');
+  assert.throws(() => guard(f.root, true), /остановлено|halt/i, 'halt: true with operationId must STILL block resume');
 
   // Verify removed runtime gates always allow:
   assert.equal(evaluateBoundary({}, '{}').allow, true);
@@ -253,7 +264,9 @@ test('MONO-1090: stale unfinished v0.75.1.progress.json never blocks --check-adm
   assert.equal(oldProg.outcome, 'superseded');
   assert.equal(oldProg.supersededBy, f.v12.tag);
   assert.equal(oldProg.pauseActive, false);
-  assert.notEqual(readJson(path.join(f.root, 'control.json')).halt, true, 'legacy installer-tagged halt cleared');
+  // Astra #1: installer MUST NEVER clear control.json.halt even when operationId is present!
+  assert.deepEqual(readJson(path.join(f.root, 'control.json')), { state: 'active', halt: true, operationId: 'op-old-0751' }, 'halt: true with operationId must remain untouched across install');
+  assert.throws(() => guard(f.root, false), /halt:/u);
   assert.equal(readOperation(f.root), null);
 
   // 3. When owner halt (NO operationId) is set alongside an unfinished old journal, owner halt is preserved!
@@ -272,4 +285,422 @@ test('MONO-1090: stale unfinished v0.75.1.progress.json never blocks --check-adm
   assert.equal(inst2.code, 0, JSON.stringify(inst2));
   assert.equal(readJson(path.join(installDir, 'v0.75.2.progress.json')).outcome, 'superseded');
   assert.deepEqual(readJson(path.join(f.root, 'control.json')), { state: 'active', halt: true }, 'owner halt MUST survive superseding old journal');
+});
+
+test('MONO-1090 Astra #2: MONO_BOUND_PACK_ROOT pins a continuing session to 1.1.0 across 1.1.0 -> 1.2.0 in workbench-install and workbench', async t => {
+  const f = makeFixture(t, 'mono-1090-bound-pack-');
+  const instOpts = {
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(100),
+  };
+  const overrides = { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
+  const r1 = await installPack({ ...instOpts, tag: f.v11.tag, commit: f.v11.sha }, overrides);
+  assert.equal(r1.code, 0, JSON.stringify(r1));
+  const pack11 = fs.realpathSync(r1.workbench.packRoots.claude);
+
+  const r2 = await installPack({ ...instOpts, tag: f.v12.tag, commit: f.v12.sha, readClock: () => makeClock(200) }, overrides);
+  assert.equal(r2.code, 0, JSON.stringify(r2));
+  const pack12 = fs.realpathSync(r2.workbench.packRoots.claude);
+  assert.notEqual(pack11, pack12);
+
+  // Set up minimal Claude session transcript & fake process env for workbench.mjs CLI.
+  const sid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const sessDir = path.join(f.claude, 'projects', f.productDir.replace(/[^A-Za-z0-9]/g, '-'));
+  fs.mkdirSync(sessDir, { recursive: true });
+  fs.writeFileSync(path.join(sessDir, `${sid}.jsonl`), JSON.stringify({ type: 'assistant', sessionId: sid, cwd: f.productDir, message: { stop_reason: 'end_turn' } }) + '\n');
+  const wbEnv = {
+    ...f.env,
+    MONO_WORKBENCH_CLIENT: 'claude',
+    CLAUDE_CONFIG_DIR: f.claude,
+    CLAUDE_SESSION_ID: sid,
+  };
+
+  // 1. With MONO_BOUND_PACK_ROOT=1.1.0, BOTH 1.2.0 and 1.1.0 workbench-install.mjs MUST return 1.1.0!
+  const boundFrom12 = spawnSync(process.execPath, [path.join(pack12, 'scripts/workbench-install.mjs')], {
+    cwd: f.productDir, env: { ...wbEnv, [BOUND_PACK_ENV]: pack11 }, encoding: 'utf8', timeout: 15_000,
+  });
+  assert.equal(boundFrom12.status, 0, boundFrom12.stdout + boundFrom12.stderr);
+  assert.equal(boundFrom12.stdout.trim(), pack11, '1.2.0 workbench-install.mjs must respect MONO_BOUND_PACK_ROOT=1.1.0');
+
+  const boundFrom11 = spawnSync(process.execPath, [path.join(pack11, 'scripts/workbench-install.mjs')], {
+    cwd: f.productDir, env: { ...wbEnv, [BOUND_PACK_ENV]: pack11 }, encoding: 'utf8', timeout: 15_000,
+  });
+  assert.equal(boundFrom11.status, 0, boundFrom11.stdout + boundFrom11.stderr);
+  assert.equal(boundFrom11.stdout.trim(), pack11, '1.1.0 workbench-install.mjs must respect MONO_BOUND_PACK_ROOT=1.1.0');
+
+  // 2. Running commands from the old 1.1.0 pack (workbench.mjs product) MUST succeed without «не совпадает пакет»!
+  const wbProduct11 = spawnSync(process.execPath, [path.join(pack11, 'scripts/workbench.mjs'), 'product', '--session', sid], {
+    cwd: f.productDir, env: { ...wbEnv, [BOUND_PACK_ENV]: pack11 }, encoding: 'utf8', timeout: 15_000,
+  });
+  assert.equal(wbProduct11.status, 0, wbProduct11.stdout + wbProduct11.stderr);
+  assert.equal(JSON.parse(wbProduct11.stdout).product, 'mono-agent-workflow');
+
+  // 3. Unbound session gets 1.2.0 as expected.
+  const unbound = spawnSync(process.execPath, [path.join(pack12, 'scripts/workbench-install.mjs')], {
+    cwd: f.productDir, env: wbEnv, encoding: 'utf8', timeout: 15_000,
+  });
+  assert.equal(unbound.status, 0, unbound.stdout + unbound.stderr);
+  assert.equal(unbound.stdout.trim(), pack12, 'unbound session must get active 1.2.0');
+});
+
+test('MONO-1090 Astra #3: crash between pointer switch and readyAt recovers progress.workbench.active so Workbench entry works', async t => {
+  const f = makeFixture(t, 'mono-1090-crash-wb-active-');
+  const overrides = { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
+  const r1 = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(100),
+  }, overrides);
+  assert.equal(r1.code, 0, JSON.stringify(r1));
+
+  // Crash in child right after decision (between pointer switch and readyAt), AND simulate a progress journal
+  // where progress.workbench.active was not written before crash.
+  const pf12 = path.join(f.root, 'landing/install/v1.2.0.progress.json');
+  const crashScript = `
+    import fs from 'node:fs';
+    import { installPack } from ${JSON.stringify(PACK_INSTALL_SCRIPT)};
+    await installPack({
+      root: ${JSON.stringify(f.root)}, productsRoot: ${JSON.stringify(f.products)}, repo: ${JSON.stringify(f.repo)},
+      config: ${JSON.stringify(f.config)}, tag: ${JSON.stringify(f.v12.tag)}, commit: ${JSON.stringify(f.v12.sha)},
+      home: ${JSON.stringify(f.home)}, env: process.env, codexOutsideWorkbench: true,
+      readClock: () => ({ ticks: '200000', freq: '1000', bootUuid: ${JSON.stringify(BOOT_A)} }),
+      onAfterDecision: () => {
+        const p = JSON.parse(fs.readFileSync(${JSON.stringify(pf12)}, 'utf8'));
+        if (p.workbench) delete p.workbench.active;
+        fs.writeFileSync(${JSON.stringify(pf12)}, JSON.stringify(p, null, 2));
+        process.exit(137);
+      },
+    }, { processes: () => [], cwdOf: () => ${JSON.stringify(f.tmp)}, restartWatcher: async () => {}, checkLogin: false });
+  `;
+  const crashed = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', crashScript], { env: f.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', c => { stderr += c; });
+    child.on('error', reject);
+    child.on('close', status => resolve({ status, stderr }));
+  });
+  assert.equal(crashed.status, 137, crashed.stderr);
+  assert.equal(readJson(pf12).workbench?.active, undefined, 'pre-recovery progress journal is missing workbench.active');
+
+  // Recovery completes v1.2.0, restores progress.workbench.active, publishes side-by-side store, and Workbench entry succeeds!
+  const recovered = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(205),
+  }, overrides);
+  assert.equal(recovered.code, 0, JSON.stringify(recovered));
+  assert.equal(recovered.outcome, 'installed');
+  assert.equal(recovered.finalizedWithoutReplacement, true);
+  const ready = readJson(path.join(f.root, 'workbench/ready.json'));
+  const progAfter = readJson(pf12);
+  assert.deepEqual(progAfter.workbench?.active, ready, 'recovery MUST restore progress.workbench.active to match ready.json');
+  assert.equal(progAfter.outcome, 'installed');
+
+  // Prove Workbench can actually be entered right after recovery (verifyWorkbenchRelease from the 1.2.0 pack + workbench-install.mjs)!
+  const pack12 = fs.realpathSync(ready.packRoots.claude);
+  const { verifyWorkbenchRelease: verify12 } = await import(path.join(pack12, 'scripts/workbench-install.mjs'));
+  assert.doesNotThrow(() => verify12(
+    { home: f.home, root: f.root, config: f.config, env: f.env },
+    recovered, f.v12.version, f.v12.sha,
+  ));
+  const enter = spawnSync(process.execPath, [path.join(pack12, 'scripts/workbench-install.mjs')], {
+    cwd: f.productDir, env: { ...f.env, MONO_WORKBENCH_CLIENT: 'claude', CLAUDE_CONFIG_DIR: f.claude }, encoding: 'utf8', timeout: 15_000,
+  });
+  assert.equal(enter.status, 0, enter.stdout + enter.stderr);
+  assert.equal(enter.stdout.trim(), pack12);
+});
+
+test('MONO-1090 Install Finding #1: install restarts ONLY watchers running right before it, never starts stopped ones', async t => {
+  const f = makeFixture(t, 'mono-1090-watchers-');
+  const whisprRoot = path.join(f.products, 'whispr');
+  const prodCRoot = path.join(f.products, 'prod-c');
+  const whisprDir = path.join(f.tmp, 'product-whispr');
+  const prodCDir = path.join(f.tmp, 'product-c');
+  const whisprCfg = path.join(whisprDir, '.agents/mono-workflow.config.json');
+  const prodCCfg = path.join(prodCDir, '.agents/mono-workflow.config.json');
+  for (const d of [whisprRoot, prodCRoot, path.dirname(whisprCfg), path.dirname(prodCCfg)]) fs.mkdirSync(d, { recursive: true });
+  atomicJson(whisprCfg, { projectName: 'Whispr', linearTeam: 'Whispr', orchestration: { dispatch: { product: 'whispr' } } });
+  atomicJson(prodCCfg, { projectName: 'ProdC', linearTeam: 'ProdC', orchestration: { dispatch: { product: 'prod-c' } } });
+  // Whispr has control active + registered in products.json + passed via --watcher-config (reproducing MacBook incident!).
+  atomicJson(path.join(whisprRoot, 'control.json'), { state: 'active' });
+  atomicJson(path.join(whisprRoot, 'workers.json'), {});
+  // ProdC has a dead/stale watcher.json.
+  atomicJson(path.join(prodCRoot, 'control.json'), { state: 'active' });
+  atomicJson(path.join(prodCRoot, 'workers.json'), {});
+  atomicJson(path.join(prodCRoot, 'watcher.json'), { pid: 999991, procStart: 'DEAD-PROC', packVersion: '1.0.0' });
+  // Register whispr alongside mono-agent-workflow in products.json.
+  const existingProducts = readJson(registryPath(f.root));
+  fs.writeFileSync(registryPath(f.root), JSON.stringify([
+    ...existingProducts,
+    fixtureProduct(whisprDir, 'whispr', 1, 'Whispr', 'WH'),
+  ], null, 2), { mode: 0o600 });
+
+  // Case A: ZERO watchers running -> after install STILL zero watchers started (even with active whispr & --watcher-config)!
+  const restartedA = [];
+  const resA = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    watcherConfigs: { [whisprRoot]: whisprCfg, [prodCRoot]: prodCCfg },
+    tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(100),
+  }, {
+    processes: () => [],
+    cwdOf: () => f.tmp,
+    restartWatcher: async (folder, opts, exp) => { restartedA.push({ root: opts.root, version: exp.version, folder }); },
+    checkLogin: false,
+  });
+  assert.equal(resA.code, 0, JSON.stringify(resA));
+  assert.deepEqual(restartedA, [], 'with 0 running watchers, install MUST NOT start any watcher (not even active whispr or --watcher-config)');
+  assert.deepEqual(resA.watchers, []);
+
+  // Case B: ONE watcher running (for mono-agent-workflow ONLY) while whispr (active, registered, --watcher-config)
+  // and prodC (dead watcher.json) are stopped -> ONLY mono-agent-workflow's watcher is restarted on v1.2.0!
+  const liveWatcherPid = 55512;
+  const liveWatcherStart = 'LIVE-WATCHER-1';
+  atomicJson(path.join(f.root, 'watcher.json'), { pid: liveWatcherPid, procStart: liveWatcherStart, packVersion: '1.1.0' });
+  const restartedB = [];
+  const resB = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    watcherConfigs: { [whisprRoot]: whisprCfg, [prodCRoot]: prodCCfg },
+    tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(200),
+  }, {
+    processes: () => [{
+      pid: liveWatcherPid, ppid: 1, group: liveWatcherPid, uid: process.getuid(), state: 'S',
+      procStart: liveWatcherStart, procStartEpoch: 1700000000,
+      command: `node /old/pack/scripts/watch-workers.mjs --root ${f.root} --config ${f.config}`,
+    }],
+    cwdOf: () => f.tmp,
+    restartWatcher: async (folder, opts, exp) => { restartedB.push({ root: opts.root, config: opts.config, version: exp.version, folder }); },
+    checkLogin: false,
+  });
+  assert.equal(resB.code, 0, JSON.stringify(resB));
+  assert.equal(restartedB.length, 1, 'ONLY the 1 running watcher must be restarted: ' + JSON.stringify(restartedB));
+  assert.equal(restartedB[0].root, f.root);
+  assert.equal(restartedB[0].config, f.config);
+  assert.equal(restartedB[0].version, '1.2.0');
+  assert.equal(fs.existsSync(path.join(restartedB[0].folder, 'scripts/watch-workers.mjs')), true);
+});
+
+test('MONO-1090 Install Finding #2: pack-install publishes to ~/.mono-agent-workflow/releases/current.json so #735/#737 bind old tasks to 1.1.0 and new tasks to 1.2.0', async t => {
+  const f = makeFixture(t, 'mono-1090-release-store-');
+  const overrides = { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
+  const releasesRoot = defaultReleasesRoot(f.home);
+
+  // 1. Install v1.1.0 -> current.json created and points to v1.1.0!
+  const r1 = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(100),
+  }, overrides);
+  assert.equal(r1.code, 0, JSON.stringify(r1));
+  assert.equal(r1.releaseStore?.version, '1.1.0');
+  const ptr1 = readCurrentRelease(releasesRoot);
+  assert.equal(ptr1.version, '1.1.0');
+  assert.equal(ptr1.commit, f.v11.sha);
+
+  // 2. Running tasks in Codex (#735) and Claude (#737) bind to v1.1.0 via current.json!
+  const codexTaskA = resolveCodexTaskPack({ home: f.home, codexHome: f.codex, product: 'mono', sessionId: 'sess-a', env: {} });
+  const claudeTaskA = resolveHostTaskPack({ host: 'claude', home: f.home, profileDir: f.claude, product: 'mono', sessionId: 'sess-a', env: {} });
+  assert.equal(codexTaskA.version, '1.1.0');
+  assert.equal(codexTaskA.source, 'current');
+  assert.equal(claudeTaskA.version, '1.1.0');
+  assert.equal(claudeTaskA.source, 'current');
+
+  // 3. Upgrade to v1.2.0 -> current.json switches to v1.2.0!
+  const r2 = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(200),
+  }, overrides);
+  assert.equal(r2.code, 0, JSON.stringify(r2));
+  assert.equal(r2.releaseStore?.version, '1.2.0');
+  const ptr2 = readCurrentRelease(releasesRoot);
+  assert.equal(ptr2.version, '1.2.0');
+  assert.equal(ptr2.commit, f.v12.sha);
+
+  // 4. Task A stays pinned on 1.1.0; new task B resolves to 1.2.0 through current.json!
+  const codexTaskAAfter = resolveCodexTaskPack({ home: f.home, codexHome: f.codex, product: 'mono', sessionId: 'sess-a', env: {} });
+  const codexTaskB = resolveCodexTaskPack({ home: f.home, codexHome: f.codex, product: 'mono', sessionId: 'sess-b', env: {} });
+  const claudeTaskAAfter = resolveHostTaskPack({ host: 'claude', home: f.home, profileDir: f.claude, product: 'mono', sessionId: 'sess-a', env: {} });
+  const claudeTaskB = resolveHostTaskPack({ host: 'claude', home: f.home, profileDir: f.claude, product: 'mono', sessionId: 'sess-b', env: {} });
+  assert.equal(codexTaskAAfter.version, '1.1.0');
+  assert.equal(codexTaskAAfter.source, 'session-binding');
+  assert.equal(codexTaskB.version, '1.2.0');
+  assert.equal(codexTaskB.source, 'current');
+  assert.equal(claudeTaskAAfter.version, '1.1.0');
+  assert.equal(claudeTaskAAfter.source, 'session-binding');
+  assert.equal(claudeTaskB.version, '1.2.0');
+  assert.equal(claudeTaskB.source, 'current');
+});
+
+test('MONO-1090 Install Finding #3: one-shot installer LaunchAgent (e.g. local.mono.install0760) is removed and booted out when done without touching recurring/unrelated agents', t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1090-oneshot-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const home = path.join(tmp, 'home');
+  const agentsDir = path.join(home, 'Library/LaunchAgents');
+  fs.mkdirSync(agentsDir, { recursive: true });
+
+  const oneShotPlist = path.join(agentsDir, 'local.mono.install0760.plist');
+  fs.writeFileSync(oneShotPlist, `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.mono.install0760</string>
+  <key>RunAtLoad</key><true/>
+  <key>ProgramArguments</key><array>
+    <string>${process.execPath}</string>
+    <string>/Users/test/mono/scripts/pack-install.mjs</string>
+    <string>--tag</string><string>v0.76.0</string>
+  </array>
+</dict></plist>`);
+
+  const recurringPlist = path.join(agentsDir, 'local.mono.periodic.plist');
+  fs.writeFileSync(recurringPlist, `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.mono.periodic</string>
+  <key>StartInterval</key><integer>3600</integer>
+  <key>ProgramArguments</key><array><string>${process.execPath}</string><string>/Users/test/mono/scripts/pack-install.mjs</string></array>
+</dict></plist>`);
+
+  const unrelatedPlist = path.join(agentsDir, 'com.example.other.plist');
+  fs.writeFileSync(unrelatedPlist, `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.other</string>
+  <key>RunAtLoad</key><true/>
+  <key>ProgramArguments</key><array><string>/usr/bin/true</string></array>
+</dict></plist>`);
+
+  // 1. One-shot installer LaunchAgent is deleted and booted out!
+  const calls = [];
+  const res = cleanupSelfOneShotLaunchAgent({
+    env: { HOME: home, XPC_SERVICE_NAME: 'local.mono.install0760' },
+    home,
+    uid: 501,
+    launchctl: args => { calls.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; },
+  });
+  assert.equal(res.cleaned, true, JSON.stringify(res));
+  assert.equal(res.removedPlist, true);
+  assert.equal(fs.existsSync(oneShotPlist), false, 'one-shot plist must be removed');
+  assert.deepEqual(calls, [['bootout', 'gui/501/local.mono.install0760']]);
+
+  // 2. Recurring StartInterval agent is NEVER touched!
+  const callsRec = [];
+  const resRec = cleanupSelfOneShotLaunchAgent({
+    env: { HOME: home, XPC_SERVICE_NAME: 'local.mono.periodic' },
+    home,
+    uid: 501,
+    launchctl: args => { callsRec.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; },
+  });
+  assert.equal(resRec.cleaned, false);
+  assert.equal(fs.existsSync(recurringPlist), true, 'recurring agent plist must stay untouched');
+  assert.deepEqual(callsRec, []);
+
+  // 3. Unrelated agent is NEVER touched!
+  const callsOther = [];
+  const resOther = cleanupSelfOneShotLaunchAgent({
+    env: { HOME: home, XPC_SERVICE_NAME: 'com.example.other' },
+    home,
+    uid: 501,
+    launchctl: args => { callsOther.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; },
+  });
+  assert.equal(resOther.cleaned, false);
+  assert.equal(fs.existsSync(unrelatedPlist), true, 'unrelated agent plist must stay untouched');
+  assert.deepEqual(callsOther, []);
+
+  // 4. End-to-end CLI check: pack-install.mjs removes its own one-shot LaunchAgent plist on exit!
+  const cliPlist = path.join(agentsDir, 'local.mono.install0760.plist');
+  fs.writeFileSync(cliPlist, `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.mono.install0760</string>
+  <key>RunAtLoad</key><true/>
+  <key>ProgramArguments</key><array>
+    <string>${process.execPath}</string>
+    <string>${PACK_INSTALL_SCRIPT}</string>
+  </array>
+</dict></plist>`);
+  const cliRes = spawnSync(process.execPath, [PACK_INSTALL_SCRIPT, '--tag', 'v0.0.0', '--repo', path.join(tmp, 'missing-repo')], {
+    env: {
+      ...process.env,
+      HOME: home,
+      XPC_SERVICE_NAME: 'local.mono.install0760',
+      MONO_DISABLE_TEMP_AGENT: '1',
+    },
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(cliRes.status, 1);
+  assert.equal(fs.existsSync(cliPlist), false, 'pack-install CLI must delete its own one-shot LaunchAgent plist on exit');
+  assert.equal(fs.existsSync(recurringPlist), true, 'recurring agent plist stays intact after pack-install CLI exit');
+  assert.equal(fs.existsSync(unrelatedPlist), true, 'unrelated agent plist stays intact after pack-install CLI exit');
+});
+
+test('MONO-1090 Codex via release store: installs Codex immediately even while ChatGPT and Linear codex app-server run (no deferral, 0 codex CLI calls), keeping deferral only when store is unavailable', async t => {
+  const f = makeFixture(t, 'mono-1090-codex-store-');
+  // Seed an older 1.1.0 Codex plugin cache to prove it stays 100% untouched for running sessions.
+  const oldCacheDir = path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.1.0');
+  fs.cpSync(f.v11.dir, oldCacheDir, { recursive: true });
+  atomicJson(path.join(oldCacheDir, '.codex-marketplace-install.json'), { revision: f.v11.sha });
+  fs.writeFileSync(path.join(f.codex, 'config.toml'), '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.1.0"\n');
+
+  // Record any codex CLI call — MUST remain 0 on the release-store path!
+  const codexLog = path.join(f.tmp, 'codex-calls.jsonl');
+  fs.writeFileSync(path.join(f.bin, 'codex'), `#!${process.execPath}
+require('fs').appendFileSync(${JSON.stringify(codexLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.exit(0);
+`, { mode: 0o755 });
+
+  // Both ChatGPT Desktop AND Linear worker's `codex app-server` are actively running!
+  const runningCodexProcs = () => [
+    { pid: 88801, ppid: 1, group: 88801, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT' },
+    { pid: 88802, ppid: 990, group: 88802, uid: process.getuid(), state: 'S', procStart: 'T1', procStartEpoch: 1700000000, command: '/Users/sasha/.linear/local-coding-worker/agent-packages/d42fe18bff3009fe/release/bin/codex app-server' },
+  ];
+  const overrides = { processes: runningCodexProcs, cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
+
+  // 1. Store path + running ChatGPT/codex app-server -> Codex installed immediately (NOT deferred)!
+  const r1 = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(100),
+  }, overrides);
+  assert.equal(r1.code, 0, JSON.stringify(r1));
+  assert.equal(r1.outcome, 'installed');
+  assert.equal(r1.codexDeferred, false, 'store path MUST NOT defer Codex even with ChatGPT and codex app-server running');
+  assert.equal(r1.codexStatus, 'updated');
+  assert.equal(r1.codexActualVersion, '1.1.0');
+  const codexPlace1 = r1.places.find(p => p.kind === 'codex');
+  assert.equal(codexPlace1?.verified, true);
+  assert.equal(codexPlace1?.mode, 'side-by-side');
+  assert.equal(codexPlace1?.actual, '1.1.0');
+  assert.equal(fs.existsSync(path.join(f.codex, 'skills/mono-entry/SKILL.md')), true);
+  assert.equal(fs.existsSync(path.join(f.codex, 'skills/mono-entry/resolve.mjs')), true);
+  assert.equal(fs.existsSync(codexLog), false, 'ZERO codex CLI commands may run on the release-store path');
+
+  // Bind task A on v1.1.0 through mono-entry/codex-entry, then upgrade to v1.2.0 while ChatGPT + codex app-server keep running!
+  const taskA = resolveCodexTaskPack({ home: f.home, codexHome: f.codex, product: 'mono', sessionId: 'review-a', env: {} });
+  assert.equal(taskA.version, '1.1.0');
+
+  const r2 = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(200),
+  }, overrides);
+  assert.equal(r2.code, 0, JSON.stringify(r2));
+  assert.equal(r2.codexDeferred, false);
+  assert.equal(r2.codexStatus, 'updated');
+  assert.equal(r2.codexActualVersion, '1.2.0');
+  assert.equal(fs.existsSync(codexLog), false, 'still ZERO codex CLI commands on upgrade');
+  assert.equal(fs.readFileSync(path.join(oldCacheDir, 'VERSION'), 'utf8').trim(), '1.1.0', 'legacy 1.1.0 cache stays intact');
+
+  // Verify release-side checkReady / verifyWorkbenchRelease accepts side-by-side Codex with 0 codex CLI calls!
+  const pack12 = fs.realpathSync(r2.workbench.packRoots.claude);
+  const { verifyWorkbenchRelease: verify12 } = await import(path.join(pack12, 'scripts/workbench-install.mjs'));
+  assert.doesNotThrow(() => verify12(
+    { home: f.home, root: f.root, config: f.config, env: f.env, required: true },
+    r2, f.v12.version, f.v12.sha,
+  ));
+  assert.equal(fs.existsSync(codexLog), false, 'verifyWorkbenchRelease must not run codex CLI for side-by-side Codex');
+
+  // Task A stays pinned on 1.1.0; new task B resolves immediately to 1.2.0!
+  assert.equal(resolveCodexTaskPack({ home: f.home, codexHome: f.codex, product: 'mono', sessionId: 'review-a', env: {} }).version, '1.1.0');
+  assert.equal(resolveCodexTaskPack({ home: f.home, codexHome: f.codex, product: 'mono', sessionId: 'review-b', env: {} }).version, '1.2.0');
+
+  // 2. Legacy plugin-cache path (only when release store is unavailable): deferral still applies while ChatGPT/codex runs!
+  const rLegacy = await installPack({
+    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
+    tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env,
+    codexOutsideWorkbench: true, disableReleaseStore: true, readClock: () => makeClock(300),
+  }, overrides);
+  assert.equal(rLegacy.code, 0, JSON.stringify(rLegacy));
+  assert.equal(rLegacy.codexDeferred, true, 'legacy plugin-cache path without store keeps deferral when ChatGPT/codex runs');
+  assert.equal(rLegacy.codexStatus, 'deferred');
 });

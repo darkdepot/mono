@@ -1132,7 +1132,7 @@ test('added-place recovery survives an interrupted extension and rolls every pla
   const rejected = JSON.parse(rejection.stdout); assert.equal(rejected.outcome, 'stopped'); assert.match(rejected.reason, /incomplete installation/);
   fs.rmSync(another, { recursive: true });
   f.fault({ skill: true });
-  const resumed = await f.run(); assert.equal(resumed.outcome, 'rolled-back', JSON.stringify(resumed));
+  const resumed = await f.run({ skipFresh: false }); assert.equal(resumed.outcome, 'rolled-back', JSON.stringify(resumed));
   assert.equal(resumed.places.length, 4); assert.ok(resumed.places.every(row => row.actual === '1.0.0' && row.verified));
   assert.deepEqual(fs.readFileSync(baseline), bytes[0]); assert.deepEqual(fs.readFileSync(snapshot), bytes[1]); assert.deepEqual(fs.readFileSync(extensionFile), extension);
   assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
@@ -1474,7 +1474,7 @@ test('review regression: older-tag extensions survive newer records and absent h
 test('review regression: a moved previous tag is refused before rollback installs different recorded bytes', async t => {
   const f = fixture(t); assert.equal((await f.run()).outcome, 'installed');
   addRelease(f, '1.0.0'); f.fault({ skill: true });
-  const offset = f.calls().length, result = await f.run();
+  const offset = f.calls().length, result = await f.run({ skipFresh: false });
   assert.equal(result.outcome, 'stopped', JSON.stringify(result)); assert.match(result.reason, /previous.*commit|rollback.*commit/);
   assert.ok(!f.calls().slice(offset).some(row => row.args[1] === 'update'), 'no rollback from the moved tag');
   assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
@@ -1810,6 +1810,7 @@ test('Workbench excluded profile participates in rollback', async t => {
   const offset = f.calls().length;
   const restored = await f.run({
     tag: 'v1.3.0',
+    skipFresh: false,
     removePlaces: [path.join(alias, '.claude-depot')],
     onAfterSwitch: ({ expected }) => { if (expected.version === '1.3.0') throw new Error('stop after switch'); },
   });
@@ -3441,14 +3442,14 @@ test('Codex recovery rechecks every place before fresh sessions', async t => {
   assert.equal(initial.outcome, 'installed', initial.reason);
   const loseProof = () => fs.unlinkSync(path.join(initial.places.find(p => p.kind === 'codex').folders[0], '.codex-marketplace-install.json'));
   loseProof();
-  const offset = f.calls().length, repaired = await f.run();
+  const offset = f.calls().length, repaired = await f.run({ skipFresh: false });
   assert.equal(repaired.outcome, 'installed', repaired.reason);
   assert.deepEqual(f.calls().slice(offset).filter(c => ['exec', '-p'].includes(c.args[0])).map(c => c.profile).sort(),
     initial.places.map(p => p.place).sort());
   loseProof();
   const other = initial.places.find(p => p.kind === 'claude');
   f.fault({ editDuringCodex: path.join(other.folders[0], 'executable') });
-  const failed = await f.run();
+  const failed = await f.run({ skipFresh: false });
   assert.notEqual(failed.outcome, 'installed');
   // Rollback can fail on the edited tree too. The journal retains the original failure.
   const original = read(f.progress('1.2.0')).reason;
@@ -3645,7 +3646,7 @@ test('0751 depot+Codex only: --remove-place ~/.claude installs depot and Codex, 
   const before = snapshotMain(f), offset = f.calls().length;
   // The installer runs from a depot session.
   f.env.CLAUDE_CONFIG_DIR = f.profiles[1];
-  const result = await f.run({ tag: 'v1.3.0', removePlaces: [f.profiles[0]] });
+  const result = await f.run({ tag: 'v1.3.0', skipFresh: false, removePlaces: [f.profiles[0]] });
   assert.equal(result.outcome, 'installed', result.reason ?? JSON.stringify(result));
   assert.deepEqual(snapshotMain(f), before, '~/.claude must stay byte-identical');
   assert.deepEqual(mainProfileTouched(f, offset), [], 'no CLI call may target ~/.claude');
@@ -3682,7 +3683,7 @@ test('0751 depot+Codex only: installer started with CLAUDE_CONFIG_DIR=~/.claude 
   addRelease(f, '1.3.0');
   const before = snapshotMain(f), offset = f.calls().length;
   f.env.CLAUDE_CONFIG_DIR = f.profiles[0];
-  const result = await f.run({ tag: 'v1.3.0', removePlaces: [f.profiles[0]] });
+  const result = await f.run({ tag: 'v1.3.0', skipFresh: false, removePlaces: [f.profiles[0]] });
   assert.equal(result.outcome, 'installed', result.reason ?? JSON.stringify(result));
   assert.deepEqual(snapshotMain(f), before);
   assert.deepEqual(mainProfileTouched(f, offset), []);
@@ -3697,6 +3698,7 @@ test('0751 depot+Codex only: a failure after the switch rolls depot and Codex ba
   const before = snapshotMain(f), offset = f.calls().length;
   const result = await f.run({
     tag: 'v1.3.0',
+    skipFresh: false,
     removePlaces: [f.profiles[0]],
     onAfterSwitch: ({ expected }) => { if (expected.version === '1.3.0') throw new Error('stop after switch'); },
   });
@@ -3719,7 +3721,7 @@ test('0751 depot+Codex only: later run without --remove-place adds ~/.claude to 
   assert.equal(first.outcome, 'installed', first.reason ?? JSON.stringify(first));
   f.options.removePlaces = [];
   const offset = f.calls().length;
-  const later = await f.run({ tag: 'v1.3.0', removePlaces: [] });
+  const later = await f.run({ tag: 'v1.3.0', skipFresh: false, removePlaces: [] });
   assert.equal(later.outcome, 'installed', later.reason ?? JSON.stringify(later));
   assert.ok(later.places.every(p => p.actual === '1.3.0' && p.verified), JSON.stringify(later.places));
   assert.equal(later.places.length, 3);
@@ -3856,7 +3858,7 @@ test('Antigravity: clean opt-in install, update to newer tag, digest metadata, f
   const pluginDir = path.join(agyPlace, 'plugins/mono');
   const stateFile = path.join(f.root, 'landing/install/antigravity.state.json');
 
-  const first = await f.run({ tag: 'v1.0.0', antigravity: true });
+  const first = await f.run({ tag: 'v1.0.0', antigravity: true, skipFresh: false });
   assert.equal(first.outcome, 'installed', JSON.stringify(first));
   assert.equal(first.code, 0);
   assert.equal(first.places.length, 3, 'Antigravity stays outside Claude/Codex multi-place transaction');
@@ -3877,7 +3879,7 @@ test('Antigravity: clean opt-in install, update to newer tag, digest metadata, f
   // --remove-place excludes Antigravity untouched without sticking to later releases.
   const beforeExcluded = snapshotTree(agyPlace);
   const offsetExcl = f.calls().length;
-  const excluded = await f.run({ tag: 'v1.1.0', antigravity: true, removePlaces: [agyPlace] });
+  const excluded = await f.run({ tag: 'v1.1.0', antigravity: true, skipFresh: false, removePlaces: [agyPlace] });
   assert.equal(excluded.outcome, 'installed', JSON.stringify(excluded));
   assert.equal(excluded.antigravity?.outcome, 'skipped');
   assert.match(excluded.antigravity?.reason, /--remove-place/);
@@ -3886,7 +3888,7 @@ test('Antigravity: clean opt-in install, update to newer tag, digest metadata, f
 
   // Omitting --remove-place on the next run brings Antigravity back and updates cleanly.
   const offsetUpdate = f.calls().length;
-  const updated = await f.run({ tag: 'v1.1.0', antigravity: true, removePlaces: [] });
+  const updated = await f.run({ tag: 'v1.1.0', antigravity: true, skipFresh: false, removePlaces: [] });
   assert.equal(updated.outcome, 'installed', JSON.stringify(updated));
   assert.equal(updated.antigravity?.outcome, 'installed');
   assert.equal(updated.antigravity?.actual, '1.1.0');
@@ -3924,7 +3926,7 @@ test('Antigravity: login precheck, fresh-session mismatch, own-copy rollback (up
     source: 'darkdepot/mono', tag: 'v1.0.0', version: '1.0.0', revision: f.releases['v1.0.0'].sha, digest: 'sha256:' + 'a'.repeat(64),
   });
   f.fault({ agyFreshVersion: '1.1.0', agyFreshPath: path.join(stale, 'skills/ship/SKILL.md') });
-  const mismatch = await installAntigravity({ ...f.options, tag: 'v1.1.0' }, f.host);
+  const mismatch = await installAntigravity({ ...f.options, tag: 'v1.1.0', skipFresh: false }, f.host);
   assert.equal(mismatch.outcome, 'rolled-back', JSON.stringify(mismatch));
   assert.equal(mismatch.code, 1);
   assert.equal(mismatch.actual, '1.0.0');
@@ -3939,7 +3941,7 @@ test('Antigravity: login precheck, fresh-session mismatch, own-copy rollback (up
 
   // Tree corruption during update also rolls back ONLY Antigravity to v1.0.0.
   f.fault({ agyTree: true });
-  const badTree = await installAntigravity({ ...f.options, tag: 'v1.1.0' }, f.host);
+  const badTree = await installAntigravity({ ...f.options, tag: 'v1.1.0', skipFresh: false }, f.host);
   assert.equal(badTree.outcome, 'rolled-back', JSON.stringify(badTree));
   assert.equal(badTree.actual, '1.0.0');
   assert.equal(badTree.verified, true);
@@ -3950,14 +3952,14 @@ test('Antigravity: login precheck, fresh-session mismatch, own-copy rollback (up
   const agyFresh = addFakeAgy(fFresh);
   const freshDir = path.join(agyFresh, 'plugins/mono');
   fFresh.fault({ agyFreshUnavailable: true });
-  const firstFail = await fFresh.run({ tag: 'v1.1.0', antigravity: true });
+  const firstFail = await fFresh.run({ tag: 'v1.1.0', antigravity: true, skipFresh: false });
   assert.equal(firstFail.outcome, 'installed', 'Claude/Codex stays installed at v1.1.0');
   assert.equal(firstFail.antigravity?.outcome, 'rolled-back', JSON.stringify(firstFail.antigravity));
   assert.equal(firstFail.antigravity?.actual, null);
   assert.equal(firstFail.antigravity?.verified, true);
   assert.equal(fs.existsSync(freshDir), false, 'own newly written copy is uninstalled cleanly');
   fFresh.fault({});
-  const retry = await installAntigravity({ ...fFresh.options, tag: 'v1.1.0' }, fFresh.host);
+  const retry = await installAntigravity({ ...fFresh.options, tag: 'v1.1.0', skipFresh: false }, fFresh.host);
   assert.equal(retry.outcome, 'installed', JSON.stringify(retry));
   assert.equal(retry.actual, '1.1.0');
   assert.equal(retry.verified, true);

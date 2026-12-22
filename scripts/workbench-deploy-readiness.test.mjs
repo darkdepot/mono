@@ -471,6 +471,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   let freshCalls = 0;
   f.setFault({ failRef: 'v1.2.0', failProfile: '.claude-depot' });
   const rNoLogin1 = await f.runInstall('v1.2.0', {
+    skipFresh: false,
     checkLogin: ({ place }) => loginActive ? { ok: true } : { ok: false, reason: 'нужен вход для ' + place.place },
     onBeforeFresh: () => { freshCalls++; },
   });
@@ -483,6 +484,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   const beforePass2 = f.readCalls().length;
   f.setFault({});
   const rNoLogin2 = await f.runInstall('v1.2.0', {
+    skipFresh: false,
     checkLogin: ({ place }) => loginActive ? { ok: true } : { ok: false, reason: 'нужен вход для ' + place.place },
     onBeforeFresh: () => { freshCalls++; },
   });
@@ -495,6 +497,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   loginActive = true;
   const beforePass3 = f.readCalls().length;
   const rLoginOk = await f.runInstall('v1.2.0', {
+    skipFresh: false,
     checkLogin: () => ({ ok: true }),
     onBeforeFresh: () => { freshCalls++; },
   });
@@ -518,6 +521,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   f9.setFault({ failRef: 'v1.2.0', failProfile: '.claude-extra', freshFailAt: '.claude-extra' });
   f9.setHostProcesses(() => []);
   const r9Fail = await f9.runInstall('v1.2.0', {
+    skipFresh: false,
     profiles: [f9.depot, extraProfile],
     onBeforeFresh: ({ place, retained }) => { if (retained) retainedFreshSeen.push(place.place); },
   });
@@ -527,6 +531,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   // Now resume with --remove-place extraProfile -> retireWorkbenchPlaces moves extraProfile to `retained`,
   // while freshFailAt STILL fails fresh session on extraProfile!
   const r9RetainedFail = await f9.runInstall('v1.2.0', {
+    skipFresh: false,
     profiles: [f9.depot],
     removePlaces: [extraProfile],
     onBeforeFresh: ({ place, retained }) => { if (retained) retainedFreshSeen.push(place.place); },
@@ -556,11 +561,12 @@ test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex deferred on forw
   let codexLive = true;
   f.setHostProcesses(() => codexLive ? [{ pid: 9100, command: 'codex', state: 'S', procStart: 's-codex' }] : []);
 
-  // 1. Forward upgrade to v1.2.0 with П4 = «да»:
+  // 1. Forward upgrade to v1.2.0 on legacy plugin-cache path (store unavailable) with П4 = «да»:
   // Workbench finishes cleanly, Codex folder untouched at 1.1.0, «Codex отложен»!
   const r2 = await f.runInstall('v1.2.0', {
     codexOutsideWorkbench: true,
     codexIncompatibleWithPrior: true,
+    disableReleaseStore: true,
   });
   assert.equal(r2.outcome, 'installed', 'П4 forward with live Codex must succeed: ' + JSON.stringify(r2));
   assert.equal(r2.codexDeferred, true);
@@ -600,19 +606,20 @@ test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex deferred on forw
     true,
   );
 
-  // 2. Probe 42 rollback with live Codex under П4 = «да»: Workbench rolls back to 1.2.0 cleanly without touching Codex!
+  // 2. Probe 42 rollback with live Codex under П4 = «да» (legacy plugin-cache fallback):
   f.setFault({ failRef: 'v1.3.0', failProfile: '.claude-depot' });
-  const r3Rb = await f.runInstall('v1.3.0', { codexOutsideWorkbench: true });
+  const r3Rb = await f.runInstall('v1.3.0', { codexOutsideWorkbench: true, disableReleaseStore: true });
   assert.equal(r3Rb.outcome, 'rolled-back', 'П4 rollback with live Codex must succeed: ' + JSON.stringify(r3Rb));
   assert.equal(r3Rb.codexDeferred, true);
   assert.equal(fs.readFileSync(codexCache110, 'utf8').trim(), '1.1.0', 'П4 rollback: Codex remains untouched at 1.1.0');
   f.setFault({});
 
-  // 3. Codex closes -> next Deploy of v1.2.0 upgrades Codex and clears codexDeferred!
+  // 3. Codex closes -> next Deploy of v1.2.0 upgrades legacy Codex plugin cache and clears codexDeferred!
   codexLive = false;
   const r2CodexUp = await f.runInstall('v1.2.0', {
     codexOutsideWorkbench: true,
     codexIncompatibleWithPrior: true,
+    disableReleaseStore: true,
   });
   assert.equal(r2CodexUp.outcome, 'installed', 'П4 follow-up after Codex closes: ' + JSON.stringify(r2CodexUp));
   assert.equal(r2CodexUp.codexDeferred, false);
@@ -755,9 +762,9 @@ test('T7.6a: Astra round-1/2 regression (#1) — Codex restore/broken on post-co
   // --- Blocker #1: Post-collection Codex marketplace add failure after remove ---
   const f1 = makeFakeWorkbenchEnv(t, 'mono-t7-b1-');
   assert.equal((await f1.runInstall('v1.1.0')).outcome, 'installed');
-  // Case 1a: marketplace add fails for v1.2.0 ONLY -> installer restores v1.1.0 registration and honestly defers Codex!
+  // Case 1a: legacy plugin-cache path — marketplace add fails for v1.2.0 ONLY -> restores v1.1.0 registration and defers Codex!
   f1.setFault({ codexMarketplaceAddFail: 'v1.2.0' });
-  const r1a = await f1.runInstall('v1.2.0', { codexOutsideWorkbench: true });
+  const r1a = await f1.runInstall('v1.2.0', { codexOutsideWorkbench: true, disableReleaseStore: true });
   assert.equal(r1a.outcome, 'installed', 'Blocker #1a: restored prior Codex allows clean deferred install: ' + JSON.stringify(r1a));
   assert.equal(r1a.codexDeferred, true);
   assert.equal(r1a.codexStatus, 'deferred');
@@ -765,7 +772,7 @@ test('T7.6a: Astra round-1/2 regression (#1) — Codex restore/broken on post-co
 
   // Case 1b: marketplace remove wipes cache AND add fails for all refs -> restoration fails -> NOT installed / NOT «Codex отложен», Deploy returns stopped!
   f1.setFault({ codexMarketplaceAddFail: true, codexWipeOnRemove: true });
-  const r1b = await f1.runInstall('v1.3.0', { codexOutsideWorkbench: true });
+  const r1b = await f1.runInstall('v1.3.0', { codexOutsideWorkbench: true, disableReleaseStore: true });
   assert.equal(r1b.outcome, 'stopped', 'Blocker #1b: lost Codex registration MUST NOT return installed: ' + JSON.stringify(r1b));
   assert.equal(r1b.codexStatus, 'broken');
   assert.equal(r1b.codexRestoreFailed, true);
@@ -777,7 +784,7 @@ test('T7.6a: Astra round-1/2 regression (#1) — Codex restore/broken on post-co
   const f1c = makeFakeWorkbenchEnv(t, 'mono-t7-b1c-');
   assert.equal((await f1c.runInstall('v1.1.0')).outcome, 'installed');
   f1c.setFault({ codexListFail: true, codexMarketplaceAddFail: 'v1.2.0' });
-  const r1c = await f1c.runInstall('v1.2.0', { codexOutsideWorkbench: true });
+  const r1c = await f1c.runInstall('v1.2.0', { codexOutsideWorkbench: true, disableReleaseStore: true });
   assert.equal(r1c.outcome, 'stopped', 'Round-2 #1: failed list + failed add must NOT return installed: ' + JSON.stringify(r1c));
   assert.equal(r1c.codexStatus, 'broken');
   assert.match(fs.readFileSync(path.join(f1c.codex, 'config.toml'), 'utf8'), /ref = "v1\.1\.0"/, 'Round-2 #1: prior config.toml registration MUST be restored even when initial list failed');
@@ -903,7 +910,7 @@ test('T7.6e: Astra round-1/2 regression (#6) — default CLI checkLogin runs aut
   delete cliEnv6c.NODE_TEST_CONTEXT;
   delete cliEnv6c.MONO_CLAUDE_LOGIN_CHECK;
   const callsBefore6c = f6c.readCalls().length;
-  const r6c = await f6c.runInstall('v1.1.0', { codexOutsideWorkbench: true, env: cliEnv6c });
+  const r6c = await f6c.runInstall('v1.1.0', { codexOutsideWorkbench: true, disableReleaseStore: true, env: cliEnv6c });
   assert.equal(r6c.outcome, 'installed', 'Round-2 #6: Workbench installs while Codex stays deferred on revoked Codex login: ' + JSON.stringify(r6c));
   assert.equal(r6c.codexDeferred, true);
   const b6cCalls = f6c.readCalls().slice(callsBefore6c);

@@ -5,7 +5,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { atomicJson, canonical, durableDirectory, isMain, readJson, syncDir, withLock } from './runtime.mjs';
+import { atomicJson, boundPackRoot, canonical, durableDirectory, isMain, readJson, syncDir, withLock } from './runtime.mjs';
+import { RELEASE_MANIFEST_FILE, verifyReleaseDir } from './pack-releases.mjs';
 import { AGY_INSTALL_METADATA, agyTreeDigest, codexProof, codexRef, codexEntries, readAgyMetadata, verifyClaudeMarketplace } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
@@ -773,6 +774,7 @@ export function publishWorkbench(location, journal, persist, places, expected, p
     verify(true);
     requireState(contents(location.file) === nextBytes, 'не совпадает указатель');
     journal.active = ready;
+    persist();
     return ready;
   };
 }
@@ -1068,12 +1070,19 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
     const codex = progress.places.find(p => p.kind === 'codex' && p.place === progress.workbench.codex);
     requireState(codex?.verified && codex.actual === version && codex.folders.length === 1,
       `нет подтверждения Codex в ${progress.workbench.codex}, ожидалась версия ${version}, найдена ${codex?.actual ?? 'неизвестна'}`);
-    if (release) {
+    if (codex.mode === 'side-by-side') {
+      const storeCheck = verifyReleaseDir(codex.folders[0], { expectedCommit: expectedSha, fullHash: Boolean(release) });
+      requireState(storeCheck.ok, `не подтверждён side-by-side выпуск Codex в ${codex.folders[0]}: ${storeCheck.reason}`);
+      if (codex.entryDir) {
+        requireState(Boolean(stat(path.join(codex.entryDir, 'SKILL.md'))?.isFile()), `отсутствует точка входа Codex в ${codex.entryDir}`);
+      }
+    } else if (release) {
       const active = path.resolve(process.env.CODEX_HOME || path.join(home, '.codex'));
       requireState(codex.place === active,
         `другая активная установка Codex в ${active}, ожидалась версия ${version} в ${codex.place}, найденная версия неизвестна`);
       // A remembered home can still contain the old cache after it switches source.
       for (const place of progress.places.filter(p => p.kind === 'codex')) {
+        if (place.mode === 'side-by-side') continue;
         let found = 'неизвестна';
         try {
           const entries = codexEntries(place, process.env, { marketplace: 'mono-marketplace' }).filter(row => row.pluginId === 'mono@mono-marketplace');
@@ -1096,6 +1105,13 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
     if (codexOutside && codexDeferred && place.kind === 'codex') continue;
     if (!release && !dirs.includes(place.place)) continue;
     requireState(place.verified && place.actual === version && place.folders.length > 0, 'изменился состав установки');
+    if (place.kind === 'codex' && place.mode === 'side-by-side') {
+      for (const folder of place.folders) {
+        const storeCheck = verifyReleaseDir(folder, { expectedCommit: expectedSha, fullHash: Boolean(release) });
+        requireState(storeCheck.ok, `Codex в ${place.place}, ожидалась версия ${version}, найдена ${place.actual}. ${storeCheck.reason}`);
+      }
+      continue;
+    }
     for (const folder of place.folders) {
       try {
         directory(folder);
@@ -1132,6 +1148,22 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
   } else bundles = checkBundles(location, ready, selected[0], cwd);
   requireState(contents(file) === before, 'сменился комплект');
   return { ready, bundles, publication: pub };
+}
+
+function readVerifiedBoundPack(explicitBound = null, env = process.env) {
+  const candidate = explicitBound ?? boundPackRoot(env);
+  if (!candidate) return null;
+  const info = stat(candidate);
+  requireState(Boolean(info?.isDirectory() && !info.isSymbolicLink()), 'неверный привязанный пакет ' + candidate);
+  const realDir = fs.realpathSync(candidate);
+  const verFile = path.join(realDir, 'VERSION');
+  const verRaw = contents(verFile);
+  requireState(Boolean(verRaw && verRaw.trim()), 'отсутствует VERSION в привязанном пакете ' + realDir);
+  if (stat(path.join(realDir, RELEASE_MANIFEST_FILE))) {
+    const check = verifyReleaseDir(realDir, { fullHash: false });
+    requireState(check.ok, 'повреждён привязанный пакет: ' + check.reason);
+  }
+  return { packRoot: realDir, version: verRaw.trim() };
 }
 
 // Called by the session reader on every work path, including completion.
@@ -1225,6 +1257,38 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
   const saved = expected ? undefined : contents(file);
   if (saved === null) throw new Error(NOT_INSTALLED);
   const pointer = expected ?? JSON.parse(saved);
+  // MONO-1090 / side-by-side: respect MONO_BOUND_PACK_ROOT for continuing sessions even after
+  // ready.json moves to a newer version (never redirect a bound session to the newer pack root).
+  const bound = readVerifiedBoundPack(options.boundPack ?? null, process.env);
+  if (bound) {
+    requireState(pointer?.mode === 'work', 'не подтверждена рабочая установка');
+    const selectedProduct = selectProduct(pointer, cwd);
+    if (!expected && !profile) {
+      return bound.packRoot;
+    }
+    const currentPack = fs.realpathSync(path.resolve(import.meta.dirname, '..'));
+    requireState(bound.packRoot === currentPack, 'не совпадает привязанный пакет');
+    if (profile === ANTIGRAVITY_PROFILE) {
+      return {
+        product: selectedProduct.binding.product,
+        productRoot: selectedProduct.binding.productRoot,
+        binding: selectedProduct.binding,
+        mode: pointer.mode,
+        profile: ANTIGRAVITY_PROFILE,
+        version: bound.version,
+      };
+    }
+    const connectors = pointer.connectors?.[profile] ?? {};
+    return buildWorkbenchRoles({
+      productRoot: selectedProduct.binding.productRoot,
+      binding: selectedProduct.binding,
+      profile,
+      mode: pointer.mode,
+      hookRoot: path.join(root, 'hooks'),
+      connectors,
+      revokedRights: [],
+    });
+  }
   const { productRoot = null } = pointer;
   let selected = profile;
   if (!selected) {

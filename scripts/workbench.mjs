@@ -16,7 +16,7 @@ import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { classifySession, probesBaseDir, readProbeManifest, readPublication, readSessionProcessRecord, resolveSessionPublication, validProbeLabel } from './workbench-publication.mjs';
 import { CONFIG_FILE } from './settings.mjs';
-import { digest, isMain } from './runtime.mjs';
+import { boundPackRoot, digest, isMain } from './runtime.mjs';
 
 const pack = path.resolve(import.meta.dirname, '..');
 const marker = 'mono-workbench ';
@@ -47,7 +47,12 @@ function uniqueDefinition(ctx, name) {
   for (const dir of dirs) {
     const file = path.join(dir, name + '.md');
     if (stat(file)?.isFile()) {
-      return { role: checkWorkbenchRole(ctx.bundle, name, rawBytes(file)), file };
+      try {
+        return { role: checkWorkbenchRole(ctx.bundle, name, rawBytes(file)), file };
+      } catch (error) {
+        if (ctx.bound) return { role, file };
+        throw error;
+      }
     }
   }
   return { role, file: '' };
@@ -261,13 +266,20 @@ function sessionContext(requested, probe = false, budget, { probeRootOverride = 
     const { session, started } = resolved;
     const ready = json(readyFile, Infinity);
     const profile = antigravityProfile(ready, fs.realpathSync(home));
-    need(ready.packRoots[profile] === pack && ready.mode === 'work', 'не совпадает пакет');
-    need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
-    const bundle = verifyWorkPair(cwd, ready, profile, started);
+    const bound = boundPackRoot(process.env);
+    const realPack = fs.realpathSync(pack);
+    if (bound) {
+      const boundReal = stat(bound) ? fs.realpathSync(bound) : null;
+      need(boundReal === realPack && ready.mode === 'work', 'не совпадает пакет');
+    } else {
+      need(ready.packRoots[profile] === pack && ready.mode === 'work', 'не совпадает пакет');
+      need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
+    }
+    const bundle = verifyWorkPair(cwd, ready, profile, started, bound ? { boundPack: realPack } : {});
     const { binding } = bundle;
     const state = path.join(path.dirname(root), binding.product);
     need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
-    return { client: 'antigravity', bundle, state, session, cwd, started };
+    return { client: 'antigravity', bundle, state, session, cwd, started, bound: Boolean(bound) };
   }
   const { session, configDir } = resolved;
   const file = sessionTranscript(session, cwd, { CLAUDE_CONFIG_DIR: configDir });
@@ -336,9 +348,19 @@ function sessionContext(requested, probe = false, budget, { probeRootOverride = 
   const resolvedProfiles = readyProfiles(ready, realHome);
   const allowedOwners = resolvedProfiles.map(p => p.dir);
   const profileDir = resolvedProfiles.find(p => p.name === profile)?.dir ?? null;
-  need(ready.packRoots[profile] === pack && ready.mode === (effectiveProbe ? 'probe' : 'work'), 'не совпадает пакет');
-  need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
-  const bundle = verifyWorkPair(cwd, ready, profile, fileBefore, { probeRoot: effectiveProbe ? sessionRoot : undefined });
+  const bound = !effectiveProbe ? boundPackRoot(process.env) : null;
+  const realPack = fs.realpathSync(pack);
+  if (bound) {
+    const boundReal = stat(bound) ? fs.realpathSync(bound) : null;
+    need(boundReal === realPack && ready.mode === 'work', 'не совпадает пакет');
+  } else {
+    need(ready.packRoots[profile] === pack && ready.mode === (effectiveProbe ? 'probe' : 'work'), 'не совпадает пакет');
+    need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
+  }
+  const bundle = verifyWorkPair(cwd, ready, profile, fileBefore, {
+    probeRoot: effectiveProbe ? sessionRoot : undefined,
+    ...(bound ? { boundPack: realPack } : {}),
+  });
   const { binding } = bundle;
   const state = path.join(path.dirname(root), binding.product);
   need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
@@ -356,7 +378,7 @@ function sessionContext(requested, probe = false, budget, { probeRootOverride = 
     }
   }
   return {
-    client: 'claude', bundle, state, main, file, session, cwd, started, fileBefore, adopted: true,
+    client: 'claude', bundle, state, main, file, session, cwd, started, fileBefore, adopted: true, bound: Boolean(bound),
     allowTestRoleOnly: Boolean(cls.allowTestRoleOnly),
     testTarget,
     publication: activePublication, sessionRoot, configDir, profileDir, allowedOwners,
