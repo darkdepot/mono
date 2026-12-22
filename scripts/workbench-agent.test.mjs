@@ -1794,7 +1794,7 @@ test('MONO-1060: collectPublicationAdoptions skips re-reading unchanged closed-c
   const filler = 'x'.repeat(4096);
   const bigHistory = Array.from({ length: 256 }, (_, i) => ({
     type: 'assistant', sessionId: 'orch-closed', cwd, timestamp: '2026-12-21T09:59:00.000Z',
-    message: { model: 'claude-opus-5-5', content: [{ type: 'text', text: `${i}:${filler}` }] },
+    message: { model: 'parent', content: [{ type: 'text', text: `${i}:${filler}` }] },
   }));
   const closedJf = writeJournal(depot, cwd, 'orch-closed', [
     { type: 'user', sessionId: 'orch-closed', cwd, timestamp: beforeReadyIso, message: { content: 'веди проекты Mono' } },
@@ -1858,7 +1858,7 @@ test('MONO-1060: collectPublicationAdoptions skips re-reading unchanged closed-c
     const rows = files.flatMap((file, idx) => ([
       {
         type: 'assistant', sessionId: sid, cwd, timestamp: `2026-12-21T10:02:0${idx}.000Z`,
-        message: { model: 'claude-opus-5-5', content: [{ type: 'tool_use', id: `tu-${sid}-${idx}`, name: 'Read', input: { file_path: file } }] },
+        message: { model: 'parent', content: [{ type: 'tool_use', id: `tu-${sid}-${idx}`, name: 'Read', input: { file_path: file } }] },
       },
       {
         type: 'user', sessionId: sid, cwd, timestamp: `2026-12-21T10:02:0${idx}.100Z`,
