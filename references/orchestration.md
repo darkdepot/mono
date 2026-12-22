@@ -1,9 +1,10 @@
 # Orchestration Policy
 
-Control-plane policy for `mono:orchestrate`: inspect, delegate, monitor, decide,
-record and report. Delivery code stays in implement/preflight/ship workers.
-Pre-delivery stages run the same skills in stage agents, with the orchestrator
-answering as the delegated owner; a stage session owns its artifact and read-back.
+Control-plane policy for `mono:orchestrate`: inspect, prepare short packages or
+invoke specialists on a gap, dispatch, monitor, decide, record and report.
+Delivery code stays in implement/preflight/ship workers. For a clear idea, one
+orchestrator session writes a short decision and execution Issues with criteria
+directly; separate stage agents are optional and opened only for real gaps.
 
 ## Parts
 
@@ -20,31 +21,26 @@ left context after compaction is read again when its condition holds.
 
 ## Roles
 
-- Owner: approves Idea, ordinary projectless Issues through `mono:issue`, first-product exemplars and new taste-memory rules;
-  may reopen any approval by speaking in the orchestrator chat.
-- Orchestrator: one product session; dispatch, monitoring, technical decisions,
-  ledger and deploy. For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication.
-  Delivery workers write and read back their own Issue records. Stage agents write their own records.
-- Stage agent: one stage, its own dialogue and tools, confirmed record and selected
-  transition returned to the orchestrator. Never starts the next stage or stage agents.
+- Owner: approves unclear scope/Idea, ordinary projectless Issues, first-product exemplars and new taste-memory rules;
+  may stop work or reopen any decision by speaking in the orchestrator chat.
+- Orchestrator: one product session; prepares short task packages directly for clear ideas (or invokes stage skills on a gap), dispatches, monitors, makes technical decisions, keeps the ledger and runs deploy. For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication.
+  Delivery workers write and read back their own Issue records.
+- Optional stage session: opened only when a gap requires a dedicated stage (`mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`); writes and reads back its own records when used.
 - Worker: one Issue, `mono:deliver` phases under the AFK contract; writes and reads back its own Issue reports, comments and statuses through Linear MCP, no other Linear writes.
 
 ## Stage Ownership
 
 | Stage | Runs in |
 | --- | --- |
+| Short task package (clear idea) | orchestrator session directly (short decision + execution Issues with goal, dependencies, expected outcome and criteria) |
 | `mono:initiative` | сессия владельца, оркестратор не запускает |
-| `mono:idea` | stage agent; orchestrator shows owner its description verbatim as its final message and relays the shown text, question and verbatim owner reply |
-| `mono:issue` | stage agent; orchestrator shows its result verbatim as final message and relays shown text, question and verbatim owner reply; owner approves ordinary work and orchestrator approves eligible small fixes, then launches the worker |
-| `mono:research` | stage agent after authorized start; no owner questions or separate approval |
-| `mono:discovery` | stage agent; orchestrator answers with reasons and approves the shown PRD |
-| `mono:design` | stage agent when routed; first-product exemplars and taste consent remain with owner |
-| `mono:tech-evaluation` | stage agent when routed; orchestrator approves the shown page with a reason |
-| `mono:handoff` | stage agent after required stages; records package, then authorized work start |
+| `mono:idea`, `mono:research`, `mono:discovery`, `mono:tech-evaluation`, `mono:handoff` | optional — opened only when a real gap in facts, product choice, architecture or large slicing requires it (in orchestrator session or as a stage agent) |
+| `mono:design` | when UI mockups are needed; first-product exemplars and taste consent remain with owner |
+| `mono:issue` | projectless one-PR tasks; owner approves ordinary work, orchestrator approves eligible small fixes |
 | `mono:implement`, `mono:preflight`, `mono:ship` | delivery worker session |
 | `mono:deploy` | orchestrator session |
 
-Gates in `references/lifecycle.md` keep their owners and order; no waiver.
+No mandatory rigid route Idea → Research → Discovery → Tech → Handoff and no mandatory separate `mono:review` or `mono:check` before start; keep the owner's explicit stop.
 
 ## Decision Authority
 
@@ -75,11 +71,8 @@ existing records without duplicates (`skills/handoff/references/run.md`). The ow
 earlier version no longer counts. Stage approval does not
 execute external writes/spending. Proven delivery needs configured deploy targets and owner-approved rollback; without them merges close unverified.
 
-Apply [Approval countercheck](orchestration-stages.md#approval-countercheck) before approvals and work start.
-The second and final round addresses only first-round objections. Log new topics
-as open questions or follow-ups. If objections remain, record the orchestrator's
-reason and the disagreement in the approval. Research start requires a reason.
-Idea, first-product exemplars and new taste rules require owner approval. The
+[Approval countercheck](orchestration-stages.md#approval-countercheck) (Second Voice) is opt-in: run it only when explicitly requested or for a contested decision, never as a mandatory gate before approval or work start. When run, record the orchestrator's reason and the reviewer's verdict/disagreement in the approval comment.
+Unclear scope/Idea, first-product exemplars, new taste rules and the owner's explicit stop stay with the owner. The
 owner's words reopen any approval. For `mono:issue`, the orchestrator can approve
 only a [delegated small fix](issue-only-lane.md#delegated-small-fix). List those approvals
 in «Мелкие починки» in the first owner report of each day in their time zone.
@@ -282,10 +275,6 @@ A fresh orchestrator session rebuilds state without loss:
    current owner answer, relayed in the task. The stage completes that answer by its recovery
    rules; it never treats a fail-closed result as approval. If it cannot complete,
    tell the owner «старта нет». Deferred and revoked Issues never start autonomously.
-   Before starting a not-yet-started candidate, even one already read as
-   `approved-fresh`, run a separate `mono:check issue` in issue-only mode and
-   require `PASS`. The marker does not prove that this check ran before an
-   interruption; `mono:check delivery` does not replace it. On failure, «старта нет».
    Already-started Issues follow the existing Resume rules, not intake recovery;
    terminal Issues are excluded. Missing label is not discovered by this label
    search; a known in-session incomplete answer still belongs to the stage.

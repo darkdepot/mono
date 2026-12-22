@@ -59,7 +59,7 @@ The resolver checks structure, freshness, eligibility, provenance: `--verify-own
 
 The orchestrator may approve a `tiny`/`standard` QA or code-review fix on approved work that restores an acceptance criterion within scope without new access, irreversible action or product decision, under `orchestration.smallFixes.permission` (otherwise ask the owner).
 
-The [existing approval sequence](../skills/issue/references/decisions.md) defines the record; run the countercheck before writing and keep fingerprint, `Старт: сейчас`, `Owner principal:`, `by=orchestrator`, and delegated lines. Verify against live config and source:
+The [existing approval sequence](../skills/issue/references/decisions.md) defines the record; keep fingerprint, `Старт: сейчас`, `Owner principal:`, `by=orchestrator`, and delegated lines (Second Voice countercheck is opt-in). Verify against live config and source:
 
 - QA: fresh `--source-comments` matching published comment ID and both QA digests.
 - Code review: host `gate-review-v3` receipt `history/<runId>.json` under the attempt's pinned evidence root (`pins.file` matches, consistency passes, finding in `receipt.review.successors`, `dangerMaximum` `false`, title/file match `Находка:`). Paths derive from `--root`.

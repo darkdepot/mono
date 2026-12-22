@@ -8,6 +8,7 @@ import { test } from './test-fixtures/shard.mjs';
 import './workbench-linear.fixtures.mjs';
 import './workbench-session.fixtures.mjs';
 import { definitionParts } from './agent-launch.mjs';
+import { extractSnapshot, section } from './orchestrator/snapshot.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, selectWorkbenchRole } from './workbench-roles.mjs';
 import { agentsDir, antigravityPackDir, antigravityProfile, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
@@ -477,24 +478,84 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   assert.equal(antigravityProfile({ packRoots: { claude: '/p', antigravity: agyDir } }, home), 'antigravity');
 });
 
-test('MONO-817 Handoff role allows documented advisory tiny skip while preserving mandatory reviews', t => {
+test('MONO-1083 Handoff role makes pre-write review and second voice opt-in', t => {
   const options = fixture(t);
   const work = buildWorkbenchRoles(options);
   const text = definitionParts(work.roles.handoff.bytes).body.replace(/\s+/g, ' ');
   assert.match(text, /skills\/handoff\/references\/review\.md/);
   assert.match(text, /references\/readiness-gates\.md/);
-  // Mandatory cases remain required and stop before writing if unavailable.
-  assert.match(text, /одна задача любого риска, включая tiny/);
-  assert.match(text, /standard, deep или risky/);
-  assert.match(text, /обеих обязательных проверок того же черновика/);
-  assert.match(text, /если обязательное заключение недоступно, остановись до записи/);
+  assert.match(text, /добровольна при любом риске и числе задач/);
+  assert.match(text, /простой пакет записывай сразу/);
+  assert.match(text, /mono:review handoff/);
   assert.match(text, /Разведчики проверяющего не заменяют/);
-  // Advisory skip is restricted to multi-task tiny packages with a recorded reason.
-  assert.match(text, /Пропуск рекомендательной проверки допустим только для пакета из нескольких задач tiny/);
-  assert.match(text, /с зафиксированной причиной пропуска в заметках пакета и «Ревью-гейт» задач/);
-  assert.match(text, /без записанной причины продолжать нельзя/);
+  assert.doesNotMatch(text, /одна задача любого риска, включая tiny|обеих обязательных проверок|остановись до записи|без записанной причины продолжать нельзя/);
   // Probe mode and other stages do not receive the working Handoff review instructions.
   const probe = buildWorkbenchRoles({ ...options, mode: 'probe' });
-  assert.doesNotMatch(definitionParts(probe.roles.handoff.bytes).body, /mono:review handoff|рекомендательной проверки/);
-  assert.doesNotMatch(definitionParts(work.roles.discovery.bytes).body, /mono:review handoff|рекомендательной проверки/);
+  assert.doesNotMatch(definitionParts(probe.roles.handoff.bytes).body, /mono:review handoff|добровольна при любом риске/);
+  assert.doesNotMatch(definitionParts(work.roles.discovery.bytes).body, /mono:review handoff|добровольна при любом риске/);
+});
+
+test('MONO-1083 5-task short package keeps goal, dependencies, outcome and opt-in independent check', () => {
+  const packRoot = path.resolve(import.meta.dirname, '..');
+  const read = rel => fs.readFileSync(path.join(packRoot, rel), 'utf8');
+  // Single-context short package path, opt-in Second Voice/Review/Check, owner explicit stop kept.
+  assert.match(read('skills/orchestrate/SKILL.md'), /short task package directly in this session/i);
+  assert.match(read('skills/orchestrate/SKILL.md'), /owner's explicit stop/i);
+  assert.match(read('references/orchestration-stages.md'), /Short package in one context/);
+  assert.match(read('references/second-voice.md'), /opt-in/i);
+  assert.match(read('skills/handoff/references/review.md'), /добровольн/i);
+  assert.match(read('skills/handoff/references/review.md'), /second-voice\.md/);
+
+  // 5-task short package: one short decision + 5 Issues with goal, dependencies, outcome and criteria, no cross-stage retelling.
+  const shortGoals = [
+    '# Кратко',
+    'Собрать 5 независимых улучшений подготовки задач в одном контексте.',
+    '',
+    '## Требования',
+    '- R1. Короткое решение без отдельных stage-агентов.',
+    '- R2. Прямая запись задач T2 после T1.',
+    '- R3. Добровольное второе мнение по запросу.',
+    '- R4. Убрать обязательные Review/Check до старта.',
+    '- R5. Сохранить явный стоп владельца.',
+  ].join('\n');
+  const shortDecision = [
+    '# Кратко',
+    'Один контекст оркестратора без пересказа между этапами.',
+    '',
+    '## Общие решения',
+    '- U1. Все 5 задач опираются на одно короткое решение без пересказа между этапами. Покрывает R1-R5.',
+  ].join('\n');
+
+  const tasks = [
+    { id: 'T1', req: 'R1', dep: 'нет', goal: 'Короткий пакет в одной сессии' },
+    { id: 'T2', req: 'R2', dep: 'Blocked by T1', goal: 'Связь зависимостей задач' },
+    { id: 'T3', req: 'R3', dep: 'нет', goal: 'Опциональное второе мнение' },
+    { id: 'T4', req: 'R4', dep: 'Blocked by T1, T3', goal: 'Убрать обязательные Review/Check' },
+    { id: 'T5', req: 'R5', dep: 'Blocked by T4', goal: 'Явный стоп владельца' },
+  ];
+
+  for (const task of tasks) {
+    const issueBody = [
+      `# ${task.id}: ${task.goal}`,
+      '',
+      '## Цель PR',
+      task.goal,
+      '',
+      '## Покрытие PRD/Spec',
+      `${task.req}, U1`,
+      '',
+      '## Зависимости',
+      `Зависит от: ${task.dep}`,
+      'Размер: S, около 80 строк',
+      '',
+      '## Критерии приемки',
+      `Готово, когда: ${task.goal} проверено тестом без повторного пересказа этапов.`,
+    ].join('\n');
+    const extracted = extractSnapshot(issueBody, shortGoals, shortDecision);
+    assert.equal(extracted.full, false, `${task.id} extracts cleanly from short decision`);
+    assert.ok(extracted.ids.includes(task.req) && extracted.ids.includes('U1'));
+    assert.match(section(issueBody, 'Цель PR', true), new RegExp(task.goal));
+    assert.match(section(issueBody, 'Зависимости', true), new RegExp(task.dep));
+    assert.match(section(issueBody, 'Критерии приемки', true), /Готово, когда:/);
+  }
 });
