@@ -129,20 +129,8 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     const ship = (attempt, preflight, watch, options = { config }, extra = {}) => gate('ship', { preflight, repo: 'fixture/repo', number: 1, attempt, ...options, watch,
       stateFile: path.join(reports, `ship-${attempt}.json`), judgmentFile: options.judgmentFile ?? judgmentFile }, extra);
     atomicJson(judgmentFile, { head: first, preShipReview: 'выполнено', readinessCheck: 'пройдена', documentation: 'без изменений', closures: [], botRemarks: [disposition] });
-    const changed = gate('ship', { preflight: at(first), config: { orchestration: { delivery: { quietSec: 0.0001 } } } });
-    assert.equal(changed.status, 1);
-    assert.match(changed.stdout, /inline Ship quietSec differs from base config/);
-    const foreign = path.join(scratch, 'foreign.json');
-    atomicJson(foreign, { orchestration: { delivery: { quietSec: 0.0001 } } });
-    assert.match(ship(1, at(first), false, { config: foreign }).stdout, /file Ship quietSec differs from base config/);
-    // Neither omitting config nor sending null may reset the product's timing to pack defaults.
     const blocked = ship(1, at(first), false, risk === 'risky' ? { config: null } : {});
     assert.equal(blocked.status, 1); assert.match(blocked.stdout, /gate ship: fail: unresolved thread PRRT_p2/, blocked.stdout + blocked.stderr);
-    const botFile = path.join(root, 'reports', `${issue}-a1-ship-bot.json`);
-    assert.equal(JSON.parse(fs.readFileSync(botFile, 'utf8')).outcome, 'ответил', 'the bot answered within its window');
-    const attempt1 = fs.readFileSync(path.join(reports, 'ship-1.json'));
-    const { startedAt, evidenceWarnAt } = JSON.parse(attempt1);
-    assert.equal(evidenceWarnAt - startedAt, 1234_000);
 
     // A non-urgent P2 bot remark alone cannot open another round after clean (becomes a successor note).
     const fixed = commit('export const fixed = 1;\n');
@@ -301,39 +289,20 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     const ready = invoke(readyArgs);
     assert.equal(ready.status, 0, ready.stderr + ready.stdout);
     const judgment = JSON.parse(fs.readFileSync(judgmentFile));
-    atomicJson(judgmentFile, { ...judgment, botRemarks: [{ ...disposition, evidence: 'edited after ready' }] });
-    assert.match(ship(2, fixRequest, true).stdout, /matching second-model confirmation/);
-    atomicJson(judgmentFile, judgment);
-    // An inline bot remark still needs a verified fix or a protected decision even when there is no outside summary.
-    const extra = { id: 'PRRT_extra', isResolved: true, comments: [
-      { ...p2, id: 'PRRC_extra', body: 'another P2' }, { ...reply, id: 'reply-extra' }] };
-    atomicJson(path.join(bin, 'gh-state.json'), { ...state, reviews: [{ ...summary, body: '' }], threads: [extra] });
-    atomicJson(judgmentFile, { ...judgment, closures: [{ threadId: extra.id, replyId: 'reply-extra' }], botRemarks: [] });
-    const unchecked = ship(2, fixRequest, true);
-    assert.equal(unchecked.status, 1, unchecked.stdout);
-    assert.match(unchecked.stdout, /missing or stale receipt/);
-    atomicJson(path.join(bin, 'gh-state.json'), state);
-    atomicJson(judgmentFile, judgment);
     if (risk === 'standard') {
-      // Even a matching fingerprint and forged clocks cannot precede the last server event.
-      atomicJson(path.join(bin, 'gh-state.json'), { ...state, updatedAt: new Date(Date.now() + 60_000).toISOString() });
-      assert.match(ship(2, fixRequest, false).stdout, /quiet period pending/);
-      const forged = JSON.parse(fs.readFileSync(stateFile));
-      atomicJson(stateFile, { ...forged, lastEventAt: 1, startedAt: 1 });
-      assert.match(ship(2, fixRequest, false).stdout, /quiet period pending/);
-      atomicJson(path.join(bin, 'gh-state.json'), state);
-      fs.unlinkSync(stateFile);
+      // Single-pass Ship works with piped judgment or with no judgmentFile/preflight at all.
       const single = ship(2, fixRequest, false);
       assert.equal(single.status, 0, single.stdout + single.stderr);
-      assert.equal(JSON.parse(fs.readFileSync(botFile)).startedAt, Date.parse(state.checks[first][0].completedAt));
-      // Piped judgment via /dev/stdin passes without creating a mutable decision file.
-      const piped = ship(2, fixRequest, true, { config, judgmentFile: '/dev/stdin' }, { input: JSON.stringify(judgment) });
+      const piped = ship(2, fixRequest, false, { config, judgmentFile: '/dev/stdin' }, { input: JSON.stringify(judgment) });
       assert.equal(piped.status, 0, piped.stdout + piped.stderr);
-      assert.match(piped.stdout, /gate ship: pass: current-head evidence complete and quiet period passed; Бот: ответил/);
+      assert.match(piped.stdout, /gate ship: pass: PR fixture\/repo#1 ready on /);
+      const prOnly = gate('ship', { repo: 'fixture/repo', number: 1, head: fixed });
+      assert.equal(prOnly.status, 0, prOnly.stdout + prOnly.stderr);
+      assert.match(prOnly.stdout, /gate ship: pass: PR fixture\/repo#1 ready on /);
     }
-    const shipped = ship(2, fixRequest, true);
+    const shipped = ship(2, fixRequest, false);
     assert.equal(shipped.status, 0, shipped.stdout + shipped.stderr);
-    assert.match(shipped.stdout, /gate ship: pass: current-head evidence complete and quiet period passed; Бот: ответил/);
+    assert.match(shipped.stdout, /gate ship: pass: PR fixture\/repo#1 ready on /);
 
     git(...author, 'commit', '--allow-empty', '-qm', 'unchanged tree');
     const empty = git('rev-parse', 'HEAD');
@@ -341,10 +310,9 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     assert.equal(unchanged.status, 1);
     assert.match(unchanged.stdout, /new PR remarks on an accepted head/);
 
-    // Same task attempt, no task change, the earlier gate state kept.
+    // Same task attempt, no task change, ship-2 state carries PR report.
     assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'workers.json'), 'utf8'))[issue].attempt, 1);
     assert.equal(fs.existsSync(path.join(path.dirname(pinsFile), 'task-changes.json')), false);
-    assert.deepEqual(fs.readFileSync(path.join(reports, 'ship-1.json')), attempt1);
     assert.equal(JSON.parse(fs.readFileSync(path.join(reports, 'ship-2.json'), 'utf8')).head, fixed);
   } catch (error) {
     t.diagnostic(error.stack);

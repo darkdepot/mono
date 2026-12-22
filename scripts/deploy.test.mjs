@@ -568,11 +568,10 @@ test('GitHub first entry reads earlier commit checks and a pre-CI review comment
     s.historicalChecks = { [F]: [{ ...s.checks[0], completedAt: new Date(T - 3000).toISOString(), checkSuite: { commit: { oid: F } } }] };
     s.comments.push({ node_id: 'early', user: { login: 'greptile-apps[bot]', type: 'Bot' }, body: 'Reviewed', created_at: new Date(T - 4000).toISOString() });
   });
-  const { readShipSnapshot, advanceBotWait } = await import('./gate.mjs');
+  const { readShipSnapshot } = await import('./gate.mjs');
   const snapshot = readShipSnapshot('test/product', 1, Infinity, T - 9000);
   assert.equal(snapshot.ciHistory.length, 1);
-  const clock = advanceBotWait(null, snapshot, { botChecks: ['Greptile Review'] }, T);
-  assert.equal(clock.startedAt, T - 3000); assert.equal(clock.outcome, 'ответил');
+  assert.equal(snapshot.botComments.length, 1);
 });
 
 test('a waived custom review check does not waive its late comment', async t => {

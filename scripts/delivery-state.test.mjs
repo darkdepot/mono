@@ -49,17 +49,20 @@ test("phase chain: earlier phases are required; no report waits for a confirmati
   try {
     assert.throws(() => publishPhase(candidate("preflight"), file("preflight")), /phase code report is missing/);
     publishPhase(candidate("code"), file("code"));
+    // MONO-1085: preflight is optional and green ship accepts PR-derived report without manual certificate.
+    publishPhase({ ...candidate("ship"), status: "green", pr: 42, prReport: { url: "https://github.com/o/r/pull/42", head } }, file("ship"));
+    fs.unlinkSync(file("ship"));
     publishPhase(candidate("code", 2), file("code"));
     publishPhase(candidate("preflight", 1), file("preflight"));
     publishPhase(candidate("preflight", 2), file("preflight"));
     assert.throws(() => publishPhase(candidate("preflight", 1), file("preflight")), /sequence must advance/);
-    publishPhase(candidate("ship"), file("ship"));
+    publishPhase(candidate("ship", 2), file("ship"));
     assert.equal(fs.existsSync(path.join(root, "confirmations")), false);
     const fallback = path.join(worktree, ".orchestrator", "MONO-75-phase-code.json");
     fs.mkdirSync(path.dirname(fallback), { recursive: true });
     fs.copyFileSync(file("code"), fallback);
     fs.writeFileSync(fallback, JSON.stringify({ ...JSON.parse(fs.readFileSync(fallback, "utf8")), sequence: 3 }));
-    assert.throws(() => publishPhase(candidate("ship", 2), file("ship")), /phase code report is foreign or conflicts between mailboxes/);
+    assert.throws(() => publishPhase(candidate("ship", 3), file("ship")), /phase code report is foreign or conflicts between mailboxes/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

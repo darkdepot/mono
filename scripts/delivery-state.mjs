@@ -76,7 +76,7 @@ function refuseDecisionEntries(report) {
     if (report[field] !== undefined && !(Array.isArray(report[field]) && !report[field].length))
       throw new Error(`${field}: decision entries no longer exist; remove the field from the report`);
 }
-// Earlier phases must exist for this attempt; only the latest earlier-phase report is checked here.
+// Earlier phases must exist for this attempt; preflight is optional (code -> ship directly is allowed).
 export function requirePredecessors(report, root, reportsDir, action) {
   const sameAttempt = candidate => candidate.issue === report.issue && candidate.attempt === report.attempt &&
     IDENTITY_FIELDS.every(field => candidate[field] === report[field]);
@@ -85,7 +85,10 @@ export function requirePredecessors(report, root, reportsDir, action) {
     const candidates = [...new Set([path.join(root, "reports", name), path.join(reportsDir, name),
       ...report.capsule.writable_roots.map(grant => path.join(grant, ".orchestrator", name))])]
       .filter(file => fs.existsSync(file)).map(file => validatePhase(readJson(file)));
-    if (!candidates.length) throw new Error(`phase ${phase} report is missing; publish it before ${action} ${report.phase}`);
+    if (!candidates.length) {
+      if (phase === "preflight") continue;
+      throw new Error(`phase ${phase} report is missing; publish it before ${action} ${report.phase}`);
+    }
     const latest = candidates[0];
     if (!sameAttempt(latest) || latest.phase !== phase || candidates.some(other => canonical(other) !== canonical(latest)))
       throw new Error(`phase ${phase} report is foreign or conflicts between mailboxes; reconcile before ${action} ${report.phase}`);
@@ -115,7 +118,8 @@ export function publishPhase(report, output, root) {
   if (report.phase === "code" && report.phase_result !== undefined && report.phase_result !== "in-progress")
     requireApprovedCriteria(report, criteriaRoot);
   const previous = fs.existsSync(output) ? validatePhase(readJson(output)) : null;
-  if (report.phase === "ship" && report.kind === "phase" && report.status === "green") validateShipCertificate(report);
+  if (report.phase === "ship" && report.kind === "phase" && report.status === "green" &&
+      (report.certificate !== undefined || (!report.pr && !report.prReport))) validateShipCertificate(report);
   const content = value => { const { publishedAt, ...rest } = value; return rest; };
   const identical = previous && canonical(content(previous)) === canonical(content(report));
   let published = { ...report, publishedAt: new Date().toISOString() };
@@ -137,7 +141,7 @@ export function publishPhase(report, output, root) {
     if (report.issue !== previous.issue || report.attempt !== previous.attempt || report.sequence <= previous.sequence)
       throw new Error("phase report sequence must advance in the same attempt; archive reconciled old attempts first");
     // Keep the visible publication until the host has preserved its timestamp for late remarks.
-    if (previous.phase === "ship" && previous.status === "green") {
+    if (previous.phase === "ship" && previous.status === "green" && previous.certificate) {
       if (explicitRoot) requireObservedGreenShip(root, previous, report.capsule.writable_roots);
       else {
         if (trustedError) throw trustedError;

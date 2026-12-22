@@ -9,7 +9,7 @@ import { lockTreeDead, packLayout, processStart, resolveRole } from "./runtime.m
 import { workerTransport } from "./worker-transport.mjs";
 import { codexCli, CODEX_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS } from "./transports/codex-cli.mjs";
 import { collectorStart, collectorStop } from "./orchestrator/collector.mjs";
-import { waitForReadyChecks } from "./ship-pr.mjs";
+import { checkReadyChecks } from "./ship-pr.mjs";
 import {
   admitRound,
   collectorHeartbeatFile,
@@ -435,62 +435,39 @@ test("MONO-888: collector foreground loop publishes collector-heartbeat.json and
   collectorStop({ root, issue: "MONO-888", attempt: 1 }, "SIGTERM");
 });
 
-test("MONO-888: draft-exit wait (waitForReadyChecks) ends with result or refusal reason", async () => {
-  let clock = 0;
-  // Green pass after one poll
-  let calls = 0;
-  const passed = await waitForReadyChecks({
+test("MONO-1085 / MONO-888: draft-exit check (checkReadyChecks) evaluates latest HEAD event once without polling", () => {
+  const passed = checkReadyChecks({
     head,
     ciCheck: "validate",
-    policy: { requiredShipChecks: [] },
-    timeoutMs: 600_000,
-    pollMs: 10_000,
-    now: () => clock,
-    sleep: async (ms) => { clock += ms; },
-    readSnapshot: async () => {
-      calls += 1;
-      return {
-        snapshot: {
-          head,
-          checks: [{ head, name: "validate", status: calls === 1 ? "IN_PROGRESS" : "COMPLETED", conclusion: calls === 1 ? null : "SUCCESS" }],
-        },
-      };
+    policy: {},
+    snapshot: {
+      head,
+      checks: [
+        { head, name: "validate", status: "COMPLETED", conclusion: "FAILURE", completedAt: "2026-12-22T01:00:00Z" },
+        { head, name: "validate", status: "COMPLETED", conclusion: "SUCCESS", completedAt: "2026-12-22T01:05:00Z" },
+      ],
     },
   });
-  assert.equal(passed.snapshot.head, head);
-  assert.equal(calls, 2);
+  assert.equal(passed.ok, true);
 
-  // Red CI stops immediately with reason
-  await assert.rejects(
-    waitForReadyChecks({
+  assert.throws(
+    () => checkReadyChecks({
       head,
       ciCheck: "validate",
-      policy: { requiredShipChecks: [] },
-      timeoutMs: 600_000,
-      pollMs: 10_000,
-      now: () => 0,
-      sleep: async () => {},
-      readSnapshot: async () => ({
-        snapshot: { head, checks: [{ head, name: "validate", status: "COMPLETED", conclusion: "FAILURE" }] },
-      }),
+      policy: {},
+      snapshot: { head, checks: [{ head, name: "validate", status: "COMPLETED", conclusion: "FAILURE" }] },
     }),
-    /stays draft: failed CI on head: validate/
+    /stays draft: failed CI on head: validate/,
   );
 
-  // Checks that never appear stop after 10m with a distinct never-appeared refusal
-  let tClock = 0;
-  await assert.rejects(
-    waitForReadyChecks({
+  assert.throws(
+    () => checkReadyChecks({
       head,
       ciCheck: "validate",
-      policy: { requiredShipChecks: [] },
-      timeoutMs: 600_000,
-      pollMs: 300_000,
-      now: () => tClock,
-      sleep: async (ms) => { tClock += ms; },
-      readSnapshot: async () => ({ snapshot: { head, checks: [] } }),
+      policy: {},
+      snapshot: { head, checks: [] },
     }),
-    /stays draft: required CI checks never appeared after 10m \(missing: validate\)/
+    /stays draft: required CI checks not green on head \(missing: validate\)/,
   );
 });
 

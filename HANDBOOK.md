@@ -1184,50 +1184,26 @@ a wall-time fallback when the log is unavailable. The worker and helper
 prompts report their UTC start, elapsed time, and applicable attempt and review
 round. See [Monitoring Protocol](references/orchestration-delivery.md#monitoring-protocol).
 
-The installed `gate.mjs ship --request <json>` passes only an open stable head with
-sealed head/merge-base preflight, passed pre-ship review and readiness, docs run,
-unchanged or authorized unavailable, CI green or accepted terminal non-blocking, bot
-replied, timed out or absent, no unresolved threads, own drafts, change requests or
-unaddressed remarks, and a finished quiet pause. Merge state must be MERGEABLE/CLEAN,
-or UNSTABLE only for accepted failures; UNKNOWN and empty rollups are awaited.
-A bot check still running after the bot outcome is settled does not block. A
-rules API 403/404 is unavailable, not success; other reads keep retrying while
-the gate is waiting.
+The installed `gate.mjs ship --request <json>` checks an open PR on `HEAD` in a single
+pass against host branch protection and enforced rulesets (`requiredShipChecks`),
+using the latest check event per check name on `HEAD` (`latestChecksForHead`).
+Preflight (`request.preflight`) and `judgmentFile` are optional: Ship accepts
+targeted verification (`targetVerification`) and live PR status without a
+collector receipt, prescribed review rounds, `mono:review pre-ship`,
+`mono:check pre-ship`, `quietSec` pauses, or a second checks polling loop.
+Merge state must be `MERGEABLE`/`CLEAN`, or `UNSTABLE` only for accepted
+non-blocking or optional bot failures. A rules API 403/404 is recorded as
+unavailable rather than silently passing.
 
-Configure PR bots with `orchestration.ship.botChecks`: unique names, default
-`["Greptile Review"]`, or `[]` when a product with no Greptile choice wants no
-bot. Dispatch pins names and the optional Greptile mode from the immutable
-base. `none` skips Greptile. `own` keeps auto-review unless the base's
-`.greptile/config.json` sets `autoReview: []`, which uses on-demand behavior.
-
-On demand, the collector records `call` on the first clean review of a managed
-code PR. Release text alone gets `skip`. Skills and references count as code.
-A call from any attempt makes later heads reuse its result. For a new risk,
-the orchestrator can use `collector.mjs decide` before the automatic decision
-on a new clean head. Each decision is final. Manual PRs without a collector
-still use `ship-pr.mjs decide`. Ready rechecks the decision at draft exit. When
-the attempt carries a `ciVerification` pin, `ship-pr.mjs ready` (`waitForReadyChecks`)
-holds the draft on any red head check, waits up to 60 minutes while required
-checks (the pinned `check` plus `requiredShipChecks`) are queued or running, and
-stops after 10 minutes with a distinct `never appeared` refusal if a required
-check never appears, leaving the PR draft on timeout while ignoring missing
-optional checks and still accepting `skipped` and `neutral`.
-Ship rechecks it and prior calls under lock before posting, waits up to five
-minutes from the call (after which Greptile becomes advisory for that head and
-late comments go through late-PR-remarks / late-bot-feedback as successors),
-and reports idle minutes from the caller's first clean result to the first
-timely reply or timeout.
-
-With auto-review, Greptile also waits five minutes from first green mandatory
-CI; other configured bots keep thirty minutes. The wait survives restarts or
-fixes. Ship calls auto-review
-Greptile once if it is silent. A red Greptile app check, including security,
-does not block Ready, Ship or Deploy. Only `Greptile Review`, an inline Greptile
-comment or Greptile review can answer an on-demand call.
-
-The certificate adds the human lines for the count of calls and any unmarked
-mentions, with `Бот: ответил|молчал|нет` for Deploy. Installed Deploy with that
-line skips bot waits. Managed PRs keep the separate late remark check.
+Draft exit (`ship-pr.mjs ready`) also makes `--preflight` optional, evaluates
+the latest `HEAD` checks once (`checkReadyChecks`) without polling loops, and
+never waits for Greptile or holds a per-PR lock across network calls. Optional
+bot checks (including `Greptile Review` and Greptile app security checks) never
+block Ready or Ship unless GitHub branch protection requires them; any bot
+remarks already on the PR remain visible in `ship-pr.mjs remarks` and
+`ship-pr.mjs report`. The Ship report is built directly from the PR
+(`ship-pr.mjs report` / `shipReportFromPr`) without a manual certificate or
+second Linear write.
 Urgent Greptile fixes go to the checker even on the fast path. Mandatory CI and owner
 remarks still block. Keep bot checks outside branch-required CI. See
 [Greptile decisions](references/orchestration-delivery.md#greptile-decisions).
@@ -1816,10 +1792,8 @@ more than 60 seconds awake past its last heartbeat (checking the collector
 process itself and ignoring surviving child processes that cannot publish
 results) or once awake wait time reaches
 `waitRoundTimeoutSec` (`evidenceLimitSec` + pinned `ciVerification.waitSec`,
-with machine sleep excluded via `qa-sleep.mjs`). Draft exit (`ship-pr.mjs ready`)
-waits quietly inside `waitForReadyChecks` (up to 60 minutes while checks run,
-10 minutes if required checks never appear) in one plain command
-without polling loops. It admits the worker's round
+with machine sleep excluded via `qa-sleep.mjs`). Draft exit (`ship-pr.mjs ready`) checks the latest `HEAD` events once (`checkReadyChecks`)
+without a second polling loop or Greptile wait. It admits the worker's round
 request, runs the round and records its result; a request off the launch pins or
 before the code report gets a `refused` result, a replaced request under an
 admitted collectionId gets one attention line and no result. History restores

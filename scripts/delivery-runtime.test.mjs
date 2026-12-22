@@ -610,7 +610,10 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
   // Exercise proof failures before even opening the worker judgment file.
   const proofRequest = { ...shipRequest, judgmentFile: path.join(root, "absent-judgment.json") };
   write(gateRequest, { ...proofRequest, preflight: undefined });
-  assert.match(shipCall().stdout, /fail: ship requires preflight collect:false/);
+  assert.match(shipCall().stdout, /fail: ship requires preflight or head SHA/);
+  // MONO-1085: omitting preflight with a matching head passes directly without a collector receipt or judgmentFile.
+  write(gateRequest, { repo: "fixture/repo", number: 87, head, targetVerification: { head, exitCode: 0 } });
+  assert.match(pass(shipCall()).stdout, /^gate ship: pass: PR fixture\/repo#87 ready on /);
   write(gateRequest, { ...proofRequest, preflight: { ...preflight, collect: true } });
   assert.match(shipCall().stdout, /fail: ship requires preflight collect:false/);
   write(gateRequest, proofRequest);
@@ -637,7 +640,7 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
   write(gateRequest, proofRequest);
   write(receiptFile, envelope);
   write(githubFile, { github: { ...github, headRefOid: alternate }, checks });
-  assert.match(shipCall().stdout, /fail: preflight request does not match live PR head/);
+  assert.match(shipCall().stdout, /fail: (?:PR head moved|preflight request does not match live PR head)/);
   write(githubFile, { github: { ...github, baseRefOid: alternate }, checks });
   assert.equal(shipCall().status, 1, "unrelated base history refuses");
   write(githubFile, { github, checks });
@@ -662,21 +665,15 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
   assert.equal(json(shipRequest.stateFile).preflightReceipt.path, fs.realpathSync(receiptFile));
   assert.equal(json(shipRequest.stateFile).preflightReceipt.runId, envelope.receipt.runId);
 
-  // U1: actual installed CLI releases a composed silent bot check at first-green +30m.
+  // MONO-1085: pending Greptile never blocks Ship (no 5m/30m bot wait).
   const silentState = path.join(root, 'silent-bot-state.json');
-  const botClock = path.join(root, 'ship-bot-fixture-repo-87.json');
-  const initialBot = fs.readFileSync(botClock);
-  fs.unlinkSync(botClock); // independent synthetic attempt clock, not a production reset
-  const greenAt = Date.now() - 1_800_001;
   const silentChecks = checks.map(c => c.name === 'Greptile Review'
     ? { ...c, status: 'IN_PROGRESS', conclusion: null }
-    : { ...c, completedAt: new Date(greenAt).toISOString(), createdAt: new Date(greenAt).toISOString() });
+    : c);
   write(githubFile, { github, checks: silentChecks });
   write(gateRequest, { ...shipRequest, stateFile: silentState });
-  const silent = pass(shipCall()); assert.match(silent.stdout, /Бот: молчал/);
-  assert.equal(json(silentState).bot.startedAt, greenAt);
-  assert.match(pass(shipCall()).stdout, /Бот: молчал/, 'restart never reopens waiting');
-  fs.writeFileSync(botClock, initialBot); write(githubFile, { github, checks });
+  assert.match(pass(shipCall()).stdout, /^gate ship: pass: PR fixture\/repo#87 ready on /);
+  write(githubFile, { github, checks });
 
   // AC4: ship also reads both historical signed receipt shapes under registered pins.
   for (const populated of [false, true]) {

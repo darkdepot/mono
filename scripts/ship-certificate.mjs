@@ -1,11 +1,41 @@
-// Human-readable counts. The Deploy contract still consumes only the Бот line.
-export function greptileCertificateLines({ calls, unmarked }, wait, decision) {
-  const start = Date.parse(decision?.firstCleanAt), end = wait?.idleEnd ?? wait?.answeredAt ?? wait?.deadline;
-  const idle = !decision ? 'не мерили' : !calls.length ? 'не звали'
-    : Number.isFinite(start) && Number.isFinite(end) ? `${Math.max(0, Math.round((end - start) / 60_000))} мин` : 'не мерили';
-  return [`Вызовов Greptile: ${calls.length}, причины в PR`,
-    `Простой Greptile: ${idle}`,
-    ...(unmarked ? [`Упоминаний Greptile вне Ship: ${unmarked}`] : [])];
+// Build Ship status report directly from the live PR snapshot; no manual certificate needed.
+export function shipReportFromPr({ repo, number, url, issue = null, head, snapshot, targetVerification = null, preflight = null }) {
+  const prUrl = url ?? (repo && number ? `https://github.com/${repo}/pull/${number}` : `#${number}`);
+  const sha = head ?? snapshot?.head ?? null;
+  const checks = (snapshot?.checks ?? []).filter(check => !sha || check.head === sha);
+  const latest = new Map();
+  for (const check of checks) {
+    const name = check.name ?? check.context;
+    const at = Date.parse(check.completedAt ?? check.startedAt ?? check.createdAt ?? '');
+    const prev = latest.get(name);
+    if (!prev || (Number.isFinite(at) && (!Number.isFinite(prev.at) || at >= prev.at)) || (!Number.isFinite(at) && !Number.isFinite(prev.at))) {
+      latest.set(name, { check, at });
+    }
+  }
+  const latestChecks = [...latest.values()].map(item => item.check);
+  const passed = latestChecks.filter(c => c.__typename === 'StatusContext' ? c.state === 'SUCCESS' : c.status === 'COMPLETED' && c.conclusion === 'SUCCESS').length;
+  const failed = latestChecks.filter(c => c.__typename === 'StatusContext' ? ['FAILURE', 'ERROR'].includes(c.state) : c.status === 'COMPLETED' && !['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(c.conclusion)).map(c => c.name ?? c.context);
+  const pending = latestChecks.filter(c => c.__typename === 'StatusContext' ? ['PENDING', 'EXPECTED'].includes(c.state) : c.status !== 'COMPLETED').map(c => c.name ?? c.context);
+  const unresolvedThreads = (snapshot?.threads ?? []).filter(thread => thread.isResolved !== true).length;
+  const botComments = (snapshot?.botComments ?? []).length;
+  const mergeState = snapshot?.mergeStateStatus ?? 'UNKNOWN';
+  const mergeable = snapshot?.mergeable ?? 'UNKNOWN';
+  const lines = [
+    `PR: ${prUrl}`,
+    ...(issue ? [`Задача: ${issue}`] : []),
+    ...(sha ? [`Head SHA: ${sha}`] : []),
+    `Проверки: ${passed} из ${latestChecks.length} прошли${failed.length ? `; упало: ${failed.join(', ')}` : ''}${pending.length ? `; идёт: ${pending.join(', ')}` : ''}`,
+    `Слияние: ${mergeState} (${mergeable}); нерешённых обсуждений: ${unresolvedThreads}; комментариев ботов: ${botComments}`,
+    ...(targetVerification ? [`Целевая проверка: exit=${targetVerification.exitCode}${targetVerification.command ? ` (${targetVerification.command})` : ''}`] : []),
+    ...(preflight ? [`Preflight: ${preflight.path ?? preflight.runId ?? 'выполнен'}`] : []),
+  ];
+  return {
+    repo: repo ?? null, pr: number ?? null, url: prUrl, issue, head: sha,
+    checks: { total: latestChecks.length, passed, failed, pending },
+    unresolvedThreads, botComments, mergeState, mergeable,
+    targetVerification, preflight,
+    summary: lines.join('\n'),
+  };
 }
 
 // MONO-559: a Ship certificate copied from its Linear comment arrives folded: a human lead, the line

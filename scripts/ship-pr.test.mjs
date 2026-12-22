@@ -9,7 +9,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requireGreptileDecision, leaveDraft, u6File, verdictFor, matchesThreadReply, carriedFix } from './ship-pr.mjs';
+import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requiredReadyState, checkReadyChecks, leaveDraft, u6File, verdictFor, matchesThreadReply, carriedFix } from './ship-pr.mjs';
+import { shipReportFromPr } from './ship-certificate.mjs';
 import { prRemarkFindings, remarkDigest } from './code-review.mjs';
 import { greptilePublications } from './greptile-ship.mjs';
 
@@ -295,12 +296,34 @@ test('draft exit marks the PR ready once after reading a matching head', t => {
   ]);
 });
 
-test('draft exit waits for an on-demand Greptile decision before reading the live head', t => {
+test('MONO-1085: latest check event for HEAD supersedes earlier failure; draft exit never waits for Greptile and builds PR report', t => {
   const calls = draftExitGh(t, head);
-  const repo = 'test/product', pr = 42;
-  assert.throws(() => requireGreptileDecision({ head }, repo, pr, snapshot(), { shipBotMode: 'on-demand' },
-    () => leaveDraft({ repo, pr, head })), /stays draft: ждёт решения ведущего о Greptile/);
-  assert.deepEqual(calls(), []);
+  const oldFail = { ...passedCheck('validate', 'FAILURE'), completedAt: '2026-12-22T01:00:00Z', checkSuite: { app: { slug: 'github-actions' } } };
+  const newPass = { ...passedCheck('validate', 'SUCCESS'), completedAt: '2026-12-22T01:05:00Z', checkSuite: { app: { slug: 'github-actions' } } };
+  const greptilePending = { __typename: 'CheckRun', name: 'Greptile Review', status: 'IN_PROGRESS', conclusion: null, head, checkSuite: { app: { slug: 'greptile-apps' } } };
+  const snap = snapshot({ checks: [oldFail, newPass, greptilePending], requiredChecks: ['validate'], mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE',
+    botComments: [{ id: 'B1', body: 'Greptile advisory note' }] });
+  assert.deepEqual(collectRemarks({ snapshot: snap, policy: { shipBotMode: 'on-demand' } }).map(r => [r.source, r.id]), [['bot', 'B1']],
+    'latest green validate clears earlier failure while arrived bot remarks stay visible');
+  assert.equal(checksLine({ checks: snap.checks, head }), 'Проверки: 1 из 2 прошли; идёт: Greptile Review');
+  const state = checkReadyChecks({ snapshot: snap, head, policy: { shipBotMode: 'on-demand' } });
+  assert.equal(state.ok, true);
+  leaveDraft({ repo: 'test/product', pr: 42, head });
+  assert.deepEqual(calls(), [['api', 'repos/test/product/pulls/42'], ['pr', 'ready', '42', '--repo', 'test/product']]);
+  // Reversed order (earlier pass, newer failure) still fails draft exit.
+  const newerFail = { ...passedCheck('validate', 'FAILURE'), completedAt: '2026-12-22T01:10:00Z', checkSuite: { app: { slug: 'github-actions' } } };
+  assert.throws(() => checkReadyChecks({ snapshot: snapshot({ checks: [newPass, newerFail], requiredChecks: ['validate'] }), head }),
+    /stays draft: failed CI on head: validate/);
+  // Missing host-required check still blocks draft exit immediately without polling.
+  assert.throws(() => checkReadyChecks({ snapshot: snapshot({ checks: [], requiredChecks: ['validate'] }), head }),
+    /stays draft: required CI checks not green on head \(missing: validate\)/);
+  // Ship report is built directly from the PR snapshot without a manual certificate.
+  const report = shipReportFromPr({ repo: 'test/product', number: 42, issue: 'MONO-1085', head, snapshot: snap });
+  assert.equal(report.checks.passed, 1);
+  assert.equal(report.checks.total, 2);
+  assert.equal(report.botComments, 1);
+  assert.match(report.summary, /https:\/\/github\.com\/test\/product\/pull\/42/);
+  assert.match(report.summary, /Проверки: 1 из 2 прошли; идёт: Greptile Review/);
 });
 
 test('manual Greptile commands use the PR merge base, reject workers, and publish at most once per head', t => {
@@ -360,12 +383,6 @@ else process.exit(93);
   assert.match(saved[0].body, new RegExp(head));
   assert.match(saved[0].body, /Причина: Только тексты/);
   assert.match(run('on-demand', 'decide', decision).stdout, /already published/);
-  const policy = { shipBotMode: 'on-demand' }, preflight = { head };
-  assert.throws(() => requireGreptileDecision(preflight, repoName, 1, snapshot(), policy), /ждёт решения ведущего/);
-  assert.throws(() => requireGreptileDecision(preflight, repoName, 1,
-    snapshot({ greptile: greptilePublications(saved, 'another actor') }), policy), /ждёт решения ведущего/);
-  assert.doesNotThrow(() => requireGreptileDecision(preflight, repoName, 1,
-    snapshot({ greptile: greptilePublications(saved, 'tester') }), policy));
   fs.unlinkSync(comment);
   const legacy = run('');
   assert.equal(legacy.status, 0, legacy.stdout + legacy.stderr);

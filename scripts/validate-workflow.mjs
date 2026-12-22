@@ -5785,10 +5785,6 @@ function checkModelPolicy(base) {
   const reviewStep = namedWorkflowStep(preflight, "review round") ?? "";
   binding(preflightFile, reviewStep, REVIEW_ROUND_ROLES);
   binding("skills/orchestrate/SKILL.md", body("skills/orchestrate/SKILL.md"), ["orchestrator"]);
-  const certificate = preflight.split("Review route:")[1]?.split("\n")[0] || "";
-  for (const field of ["risk", "source", "critical", "reclassified"]) {
-    if (!new RegExp(`(?:^|;)\\s*${field}=<[^>]+>`).test(certificate)) errors.push(`${preflightFile}: certificate routing field missing: ${field}`);
-  }
   const orchestrationFile = "references/orchestration-stages.md";
   const dispatchFile = "references/orchestration-dispatch.md";
   const orchestration = body(orchestrationFile);
@@ -6450,24 +6446,11 @@ const STRING_PINS = [
   ["skills/handoff/references/record.md","references/artifact-intake.md"],
   ["skills/implement/SKILL.md","implemented-needs-preflight"],
   ["skills/implement/SKILL.md","scope-drift-needs-handoff"],
-  ["skills/preflight/SKILL.md","mono-preflight certificate"],
-  ["skills/preflight/SKILL.md","Issue(s):"],
-  ["skills/preflight/SKILL.md","Branch:"],
-  ["skills/preflight/SKILL.md","Changed files:"],
-  ["skills/preflight/SKILL.md","Local verification:"],
-  ["skills/preflight/SKILL.md","Review:"],
-  ["skills/preflight/SKILL.md","Review successors:"],
-  ["skills/preflight/SKILL.md","Review route:"],
-  ["skills/preflight/SKILL.md","Drift candidate:"],
-  ["skills/preflight/SKILL.md","Not checked:"],
-  ["skills/preflight/SKILL.md","Next:"],
-  ["skills/preflight/SKILL.md","Decision needed:"],
-  ["skills/ship/SKILL.md","Documentation workflow"],
-  ["skills/ship/SKILL.md","mono-ship green certificate"],
+  ["skills/preflight/SKILL.md","mono:ship"],
+  ["skills/ship/SKILL.md","ship-pr.mjs report"],
   ["skills/ship/SKILL.md","Next: mono:deploy"],
   ["skills/deploy/SKILL.md","deployApproval"],
-  ["templates/ship-output.md","mono-ship green certificate"],
-  ["templates/ship-output.md","Documentation workflow"],
+  ["templates/ship-output.md","ship-pr.mjs report"],
   ["templates/ship-output.md","Next:"],
   ["skills/check/SKILL.md","project-config"],
   ["skills/orchestrate/SKILL.md","scope-drift-needs-handoff"],
@@ -6481,7 +6464,7 @@ const STRING_PINS = [
   ["skills/orchestrate/SKILL.md","orchestration.transport"],
   ["skills/orchestrate/SKILL.md","maxParallelWorkers"],
   ["templates/review-output.md","Ревью Linear: <ready|advisory-ready|needs-fixes|blocked>"],
-  ["templates/ship-output.md","Preflight: <ready/blocked/drift-candidate/needs-human/not run>"],
+  ["templates/ship-output.md","Preflight: <ready/not run/requested review>"],
   ["templates/ship-output.md","Bug/perf proof: <not applicable or original symptom/baseline + fix proof + regression proof/gap>"],
   ["skills/handoff/SKILL.md","`mono:review artifact`"],
   ["skills/check/SKILL.md","`repair`"],
@@ -6858,8 +6841,8 @@ const MACHINE_TOKENS = new Set([
   "references/output.md",
   // MONO-422: installer command/flags; installation behavior lives in its CLI fixtures.
   "scripts/pack-install.mjs", "scripts/pack-install.test.mjs", "--tag", "--profile", "--remove-place", "--watcher-config", "--breaking", "--wave",
-  // MONO-881/883/884/888: pack release verification, CI verification pin, unified head judge, and quiet round/CI wait.
-  "releaseVerification", "\"releaseVerification\": false", "\"ciVerification\": null", "orchestration.delivery.ciVerification", "scripts/pack-release.mjs", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "scripts/verification-judge.test.mjs", "scripts/ci-verification-collector.test.mjs", "scripts/wait-round-quiet.test.mjs", "judgeHeadVerification", "ci wait start", "ci wait end", "waitForReadyChecks", "background_terminal_max_timeout=1800000", "collector-heartbeat.json", "waitRoundTimeoutSec", "<!-- ci-verification:start -->", "<!-- ci-verification:end -->", "{{ci_verification_check}}", "mono/release-verification", "landing/release-verification/<tree>.json",
+  // MONO-881/883/884/888/1085: pack release verification, CI verification pin, unified head judge, and single-read ready checks.
+  "releaseVerification", "\"releaseVerification\": false", "\"ciVerification\": null", "orchestration.delivery.ciVerification", "scripts/pack-release.mjs", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "scripts/verification-judge.test.mjs", "scripts/ci-verification-collector.test.mjs", "scripts/wait-round-quiet.test.mjs", "judgeHeadVerification", "ci wait start", "ci wait end", "checkReadyChecks", "ship-pr.mjs report", "Preflight: <ready/not run/requested review>", "background_terminal_max_timeout=1800000", "collector-heartbeat.json", "waitRoundTimeoutSec", "<!-- ci-verification:start -->", "<!-- ci-verification:end -->", "{{ci_verification_check}}", "mono/release-verification", "landing/release-verification/<tree>.json",
   ...Object.values(ISSUE_STEP_INPUTS).flat(),
   ...Object.values(ISSUE_STEP_COMMANDS).flat(),
   ...Object.entries(ISSUE_DECISION_STEPS).flatMap(([lane, names]) => names.map(name => `issue-${lane}:${name}`)),
@@ -7428,7 +7411,7 @@ function validateDocumentSkeleton() {
   // Agent rules remain prose/review; verify only changed section step skeletons.
   for (const [file, section, count] of [
     ["skills/implement/SKILL.md", "Работа", 3],
-    ["skills/preflight/SKILL.md", "Workflow", 7],
+    ["skills/preflight/SKILL.md", "Workflow", 3],
     ["skills/deliver/SKILL.md", "Sequence and Recovery", 3],
   ]) {
     const steps = (documentSection(read(file), section) ?? []).flatMap(line => {
@@ -7491,7 +7474,7 @@ function validateLandingSurface() {
   assertIncludes("HANDBOOK.md", "judgeHeadVerification");
   assertIncludes("HANDBOOK.md", "ci wait start");
   assertIncludes("HANDBOOK.md", "ci wait end");
-  assertIncludes("HANDBOOK.md", "waitForReadyChecks");
+  assertIncludes("HANDBOOK.md", "checkReadyChecks");
   assertIncludes("HANDBOOK.md", "background_terminal_max_timeout=1800000");
   assertIncludes("HANDBOOK.md", "collector-heartbeat.json");
   assertIncludes("HANDBOOK.md", "waitRoundTimeoutSec");
@@ -7607,9 +7590,6 @@ function validateReadFirstTierContract() {
   for (const field of ["Статус ревью:", "Review timeline:"]) {
     if (read("skills/ship/SKILL.md").includes(field)) fail(`mono:ship re-inlines ${field}`);
   }
-  const certificate = "mono-preflight certificate\nPreflight: <ready|blocked|drift-candidate|needs-human>";
-  requireMachineToken(certificate);
-  if (read("skills/preflight/SKILL.md").split(certificate).length !== 2) fail("mono-preflight certificate must appear exactly once");
   for (const error of skillReferenceReachabilityErrors(root)) fail(error);
   validateSkillReferenceReachabilityFixture();
 }
