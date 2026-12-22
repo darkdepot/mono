@@ -1519,23 +1519,68 @@ test('MONO-1079 regression 1: two Claude chats in the same folder without CLAUDE
   assert.equal(JSON.parse(noStub.stdout).session, session);
 });
 
-test('MONO-1079 regression 2: Antigravity with inherited CLAUDE_CONFIG_DIR picks Antigravity adapter', t => {
+test('MONO-1079 regression 2: client detection is hermetic across agy, codex, and claude parents with inherited CLAUDE_CONFIG_DIR', t => {
   const f = agyFixture(t);
   const agyWb = path.join(f.agyPack, 'scripts/workbench.mjs');
   const agyInstall = path.join(f.agyPack, 'scripts/workbench-install.mjs');
+  const hostModule = pathToFileURL(path.join(f.agyPack, 'scripts/workbench-host.mjs')).href;
   // Inherited CLAUDE_CONFIG_DIR leftover from user shell (no Claude session registration inside).
   const inherited = path.join(f.home, '.claude-depot');
   fs.mkdirSync(inherited, { recursive: true });
-  f.env.CLAUDE_CONFIG_DIR = inherited;
-  const product = ok(f.run([agyWb, 'product']));
-  assert.equal(product.root, f.root);
-  assert.equal(f.run([agyInstall]).stdout.trim(), f.agyPack);
-  // Also works without process stub when ANTIGRAVITY_* host env is present alongside inherited CLAUDE_CONFIG_DIR.
-  const envOnly = { ...f.env };
-  delete envOnly.NODE_OPTIONS;
-  const plain = spawnSync(process.execPath, [agyWb, 'product'], { cwd: f.cwd, env: envOnly, encoding: 'utf8' });
-  assert.equal(plain.status, 0, plain.stderr);
-  assert.equal(JSON.parse(plain.stdout).root, f.root);
+  const withStub = (stubFile, extraEnv = {}) => {
+    const env = { ...f.env, CLAUDE_CONFIG_DIR: inherited, ...extraEnv, NODE_OPTIONS: '--import=' + pathToFileURL(stubFile).href };
+    for (const [key, val] of Object.entries(env)) if (val === undefined) delete env[key];
+    return env;
+  };
+  const readClient = env => {
+    const out = spawnSync(process.execPath, ['--input-type=module', '-e',
+      `import { workbenchClient } from ${JSON.stringify(hostModule)}; console.log(JSON.stringify(workbenchClient('orchestrator')));`],
+      { cwd: f.cwd, env, encoding: 'utf8' });
+    assert.equal(out.status, 0, out.stderr);
+    return JSON.parse(out.stdout.trim());
+  };
+
+  // 1. Antigravity parent (antigravity / agy) + inherited CLAUDE_CONFIG_DIR -> Antigravity adapter.
+  for (const [label, comm] of [['antigravity', '/Users/operator/.linear/local-coding-worker/agent-packages/fixture/release/antigravity'],
+    ['agy', '/Users/operator/.local/bin/agy']]) {
+    const stub = agyWorkerProcessStub(f.home, { comm, file: `stub-${label}.mjs` });
+    const env = withStub(stub);
+    assert.equal(readClient(env), 'antigravity');
+    const prod = ok(spawnSync(process.execPath, [agyWb, 'product'], { cwd: f.cwd, env, encoding: 'utf8' }));
+    assert.equal(prod.root, f.root);
+    const inst = spawnSync(process.execPath, [agyInstall], { cwd: f.cwd, env, encoding: 'utf8' });
+    assert.equal(inst.status, 0, inst.stderr);
+    assert.equal(inst.stdout.trim(), f.agyPack);
+  }
+
+  // 2. Codex parent + inherited CLAUDE_CONFIG_DIR -> non-Claude (never misdetected as Claude).
+  const codexStub = agyWorkerProcessStub(f.home, { comm: '/opt/homebrew/bin/codex', file: 'stub-codex.mjs' });
+  const codexWithAgyEnv = withStub(codexStub);
+  assert.equal(readClient(codexWithAgyEnv), 'antigravity');
+  const codexProd = ok(spawnSync(process.execPath, [agyWb, 'product'], { cwd: f.cwd, env: codexWithAgyEnv, encoding: 'utf8' }));
+  assert.equal(codexProd.root, f.root);
+  const codexOnlyEnv = withStub(codexStub, { ANTIGRAVITY_AGENT: undefined, ANTIGRAVITY_CONVERSATION_ID: undefined });
+  assert.equal(readClient(codexOnlyEnv), null);
+
+  // 3. Claude parent spawning an agy child + inherited CLAUDE_CONFIG_DIR -> stays on Claude path.
+  const claudeStub = agyWorkerProcessStub(f.home, { comm: 'claude', parentComm: '/Users/operator/.local/bin/agy', file: 'stub-claude.mjs' });
+  const claudeEnv = withStub(claudeStub);
+  assert.equal(readClient(claudeEnv), 'claude');
+  refused(spawnSync(process.execPath, [path.join(depot, 'scripts/workbench.mjs'), 'product'],
+    { cwd: f.cwd, env: claudeEnv, encoding: 'utf8' }), /нет регистрации сессии процесса Claude/, 1);
+
+  // 4. Bare non-worker process table (hermetic stub, never reads outer host ancestry) + ANTIGRAVITY_* + CLAUDE_CONFIG_DIR -> Antigravity.
+  const bareStub = write(path.join(f.home, 'stub-bare.mjs'), `
+import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const original = child.execFileSync;
+child.execFileSync = (bin, ...args) => bin === '/bin/ps' ? '1 /bin/sh' : original(bin, ...args);
+syncBuiltinESMExports();
+`);
+  const bareEnv = withStub(bareStub);
+  assert.equal(readClient(bareEnv), 'antigravity');
+  const bareProd = ok(spawnSync(process.execPath, [agyWb, 'product'], { cwd: f.cwd, env: bareEnv, encoding: 'utf8' }));
+  assert.equal(bareProd.root, f.root);
 });
 
 test('the current call must match even after a delayed append. A missing id times out, and a final effort change fails', t => {

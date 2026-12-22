@@ -13,6 +13,7 @@ export const workerDir = path.join(home, '.linear/local-coding-worker');
 export const inside = (dir, cwd) => cwd === dir || cwd.startsWith(dir + path.sep);
 export const wbName = name => typeof name === 'string' && /^mono-[a-z0-9][a-z0-9-]*-wb-[a-f0-9]{20}-[a-z-]+$/.test(name);
 export const isAgyProcess = file => typeof file === 'string' && file.length > 0 && /^(?:agy|antigravity)(?:\.(?:js|mjs))?$/u.test(path.basename(file));
+const isClaudeProcess = file => typeof file === 'string' && file.length > 0 && /^claude(?:\.(?:js|mjs))?$/iu.test(path.basename(file));
 export const PROCESS_BUDGET_MS = 25000;
 export const GUARD_JOURNAL_WAIT_MS = 8000;
 export const INITIAL_LINEAR_WAIT_MS = 8000;
@@ -113,12 +114,15 @@ function readAncestors() {
   return rows;
 }
 
-function detectClientFromProcess() {
+function detectWorkerChild() {
   const rows = readAncestors();
   for (let i = 0; i < rows.length; i++) {
     if (isWorkerComm(rows[i].comm)) {
-      if (i > 0) return isAgyProcess(rows[i - 1].comm) ? 'antigravity' : 'claude';
-      return null;
+      if (i === 0) return 'other';
+      const child = rows[i - 1].comm;
+      if (isAgyProcess(child)) return 'antigravity';
+      if (isClaudeProcess(child)) return 'claude';
+      return 'other';
     }
   }
   return null;
@@ -199,10 +203,19 @@ function detectWorkbenchClient(cwd) {
   if (explicit === 'claude' || explicit === 'antigravity') return explicit;
   if (process.env.CLAUDE_SESSION_ID) return 'claude';
   if (process.env.ANTIGRAVITY_AGENT || process.env.ANTIGRAVITY_CONVERSATION_ID) {
-    return detectClientFromProcess() || 'antigravity';
+    return detectWorkerChild() === 'claude' ? 'claude' : 'antigravity';
   }
-  if (process.env.CLAUDE_CONFIG_DIR) return 'claude';
+  if (process.env.CLAUDE_CONFIG_DIR) {
+    if (findSessionInDir(process.env.CLAUDE_CONFIG_DIR, cwd)) return 'claude';
+    const child = detectWorkerChild();
+    if (child === 'antigravity' || child === 'claude') return child;
+    if (child === 'other') return null;
+    if (isPreparedProfileDir(process.env.CLAUDE_CONFIG_DIR)) return 'claude';
+    return null;
+  }
   if (findSessionInDir(path.join(home, '.claude'), cwd)) return 'claude';
+  const child = detectWorkerChild();
+  if (child === 'antigravity' || child === 'claude') return child;
   return null;
 }
 
