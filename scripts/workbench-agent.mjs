@@ -211,6 +211,20 @@ export function collectPublicationAdoptions({
   if (currentOp.readyAt !== publication.readyAt || !pubMatches) {
     return { collected: false, adopted: [], failed: [], pending: [] };
   }
+  // MONO-1061: if a transient clock glitch left readyClock null at readyAt,
+  // backfill it once the monotonic clock recovers so timed collection/adapter windows never hang.
+  if (currentOp.readyClock == null) {
+    const backfill = readMonotonicClock({ readClock });
+    if (backfill.ok) {
+      try {
+        updateOperation(realRoot, currentOp.id, draft => {
+          if (draft.readyClock == null) draft.readyClock = backfill.reading;
+          if (!draft.bootUuid && backfill.reading?.bootUuid) draft.bootUuid = backfill.reading.bootUuid;
+        });
+        currentOp.readyClock = backfill.reading;
+      } catch { /* retry on next tick */ }
+    }
+  }
 
   const profileDirs = resolveCollectProfileDirs(realRoot, home, profiles, publication);
   const candidates = [];
