@@ -37,7 +37,9 @@ function home({ tools = ['linear.save_comment', 'linear.save_issue', 'linear.get
 }
 const resolve = (spec, codexHome, recorded, cwd) => resolveLinearPath({ recorded, cwd,
   env: { ...process.env, MONO_CODEX_PROBE_BIN: fake, MONO_FAKE_CODEX_LINEAR: JSON.stringify(spec), CODEX_HOME: codexHome } });
+const HOME_TOOLS = ['linear.save_comment', 'linear.save_issue', 'linear.get_issue'];
 const appPath = (extra = {}) => ({ kind: 'app', connectorId: APP, ...extra });
+const resolvedApp = (extra = {}) => appPath({ writeTools: HOME_TOOLS, ...extra });
 const urlDigest = url => createHash('sha256').update(url).digest('hex');
 
 test('the pack MCP list is the default, extend adds names, and replace keeps Linear', () => {
@@ -197,42 +199,41 @@ test('the MCP path keeps the MONO-449 grants with apps off; the app path keeps a
 });
 
 test('the resolver prefers an authorized linear server, else the cached Linear app, else refuses by cause', () => {
-  const full = home(), none = home({ tools: null }), partial = home({ tools: ['linear.save_comment'] });
+  const full = home(), none = home({ tools: null });
   try {
     for (const auth of ['ok', 'bearer_token', 'unsupported']) assert.deepEqual(resolve({ mcp: auth }, full), { kind: 'mcp' }, auth);
-    assert.deepEqual(resolve({ mcp: 'absent' }, full), appPath());
+    assert.deepEqual(resolve({ mcp: 'absent' }, full), resolvedApp());
     for (const auth of ['not_logged_in', 'unknown']) {
-      assert.deepEqual(resolve({ mcp: auth }, full), appPath({ mcpServerPresent: true }), `${auth} falls through to the app`);
+      assert.deepEqual(resolve({ mcp: auth }, full), resolvedApp({ mcpServerPresent: true }), `${auth} falls through to the app`);
       assert.throws(() => resolve({ mcp: auth }, none), new RegExp(`Linear not authorized: the linear MCP server reports auth ${auth}`));
     }
     assert.throws(() => resolve({ mcp: 'absent' }, none), /^Error: linear-unavailable: no Linear connection/);
-    assert.throws(() => resolve({ mcp: 'absent' }, partial), /no Linear connection/, 'both write tools are required');
     assert.throws(() => resolve({ mcp: 'absent', apps: false }, full), /Linear writes disabled by Codex config: features\.apps is off/);
     assert.throws(() => resolve({ mcp: 'disabled' }, none), /Linear writes disabled by Codex config: mcp_servers\.linear is disabled/);
     assert.throws(() => resolveLinearPath({ env: { ...process.env, MONO_CODEX_PROBE_BIN: path.join(none, 'missing'), CODEX_HOME: none } }),
       /linear-unavailable: cannot read the Codex Linear setup/);
-  } finally { for (const dir of [full, none, partial]) fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { for (const dir of [full, none]) fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('the probe runs in the worker worktree and resolves a relative CODEX_HOME there', () => {
   const worktree = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-codex-cwd-'))), cwdFile = path.join(worktree, 'cwd.log');
   try {
     linearCache(path.join(worktree, 'codex'), 'fixture.json', ['linear.save_comment', 'linear.save_issue']);
-    assert.deepEqual(resolve({ mcp: 'absent', cwdFile }, 'codex', null, worktree), appPath());
+    assert.deepEqual(resolve({ mcp: 'absent', cwdFile }, 'codex', null, worktree), appPath({ writeTools: ['linear.save_comment', 'linear.save_issue'] }));
     assert.deepEqual([...new Set(fs.readFileSync(cwdFile, 'utf8').trim().split('\n'))], [worktree]);
   } finally { fs.rmSync(worktree, { recursive: true, force: true }); }
 });
 
-test('only the newest apps cache file counts, and it must hold both write tools', () => {
+test('only the newest apps cache file counts', () => {
   const dir = home({ tools: null }), cache = path.join(dir, 'cache/codex_apps_tools');
   const age = (name, seconds) => { const at = new Date(Date.now() - seconds * 1000); fs.utimesSync(path.join(cache, name), at, at); };
   try {
     linearCache(dir, 'other-identity.json', ['linear.save_comment', 'linear.save_issue']);
-    linearCache(dir, 'active.json', ['linear.save_comment']);
+    linearCache(dir, 'active.json', []);
     age('other-identity.json', 600); age('active.json', 10);
     assert.throws(() => resolve({ mcp: 'absent' }, dir), /no Linear connection/, 'no union across identities');
     age('other-identity.json', 5);
-    assert.deepEqual(resolve({ mcp: 'absent' }, dir), appPath());
+    assert.deepEqual(resolve({ mcp: 'absent' }, dir), appPath({ writeTools: ['linear.save_comment', 'linear.save_issue'] }));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -244,9 +245,6 @@ test('config that turns the Linear app or its write tools off refuses the app pa
     [`apps._default = { enabled = false }\n`, 'apps._default.enabled = false'],
     [`[apps]\n_default = { enabled = false, default_tools_approval_mode = "approve" }\n`, 'apps._default.enabled = false'],
     [`apps._default = { enabled = false\n`, 'config.toml has an apps setting Mono cannot read (apps._default)'],
-    [`[apps.${APP}.tools."linear.save_comment"]\nenabled = false # off\n`, `apps.${APP}.tools."linear.save_comment".enabled = false`],
-    [`[apps.${APP}.tools."Save comment"]\nenabled = false\n`, `apps.${APP}.tools."Save comment".enabled = false`],
-    [`[apps.${APP}]\ntools = { "Save issue" = { enabled = false } }\n`, `apps.${APP}.tools."Save issue".enabled = false`],
     [`[apps.${APP}]\ndestructive_enabled = false\n`, 'destructive_enabled = false'],
     [`[apps.${APP}]\nopen_world_enabled = false\n`, 'open_world_enabled = false'],
     [`[apps._default]\nopen_world_enabled = false\n`, 'open_world_enabled = false'],
@@ -257,16 +255,17 @@ test('config that turns the Linear app or its write tools off refuses the app pa
     try { assert.throws(() => resolve({ mcp: 'absent' }, dir), error => error.message.includes(`disabled by Codex config: ${reason}`), config); }
     finally { fs.rmSync(dir, { recursive: true, force: true }); }
   }
-  for (const config of [
-    `[apps.${APP}]\ndefault_tools_enabled = false\n[apps.${APP}.tools."linear.save_comment"]\nenabled = true\n[apps.${APP}.tools."linear.save_issue"]\nenabled = true\n`,
-    `[apps._default]\nenabled = false\ndefault_tools_approval_mode = "approve"\n[apps.${APP}]\nenabled = true\n`,
-    `[apps._default]\nopen_world_enabled = false\n[apps.${APP}]\nopen_world_enabled = true\n`]) {
+  for (const [config, expectedTools] of [
+    [`[apps.${APP}]\ndefault_tools_enabled = false\n[apps.${APP}.tools."linear.save_comment"]\nenabled = true\n[apps.${APP}.tools."linear.save_issue"]\nenabled = true\n`, ['linear.save_comment', 'linear.save_issue']],
+    [`[apps._default]\nenabled = false\ndefault_tools_approval_mode = "approve"\n[apps.${APP}]\nenabled = true\n`, HOME_TOOLS],
+    [`[apps._default]\nopen_world_enabled = false\n[apps.${APP}]\nopen_world_enabled = true\n`, HOME_TOOLS],
+  ]) {
     const allowed = home({ config });
-    try { assert.deepEqual(resolve({ mcp: 'absent' }, allowed), appPath(), config); }
+    try { assert.deepEqual(resolve({ mcp: 'absent' }, allowed), appPath({ writeTools: expectedTools }), config); }
     finally { fs.rmSync(allowed, { recursive: true, force: true }); }
   }
-  // A title the cache gives the tool is honored too.
-  const titled = home({ tools: [{ name: 'linear.save_comment', title: 'Comment on issue' }, 'linear.save_issue'], config: `[apps.${APP}.tools."Comment on issue"]\nenabled = false\n` });
+  // When every cached tool of the Linear app is disabled (by name or title), the app path refuses.
+  const titled = home({ tools: [{ name: 'linear.save_comment', title: 'Comment on issue' }], config: `[apps.${APP}.tools."Comment on issue"]\nenabled = false\n` });
   try { assert.throws(() => resolve({ mcp: 'absent' }, titled), /tools\."Comment on issue"\.enabled = false/); }
   finally { fs.rmSync(titled, { recursive: true, force: true }); }
   assert.equal(configValues('[apps."a.b".tools."x.y"]\nenabled=false\n').get(['apps', 'a.b', 'tools', 'x.y', 'enabled'].join('\u0000')), false);
@@ -275,8 +274,8 @@ test('config that turns the Linear app or its write tools off refuses the app pa
 test('a resume keeps the path it launched with, never moves an MCP attempt to the app, and refuses when its path is gone', () => {
   const full = home(), none = home({ tools: null });
   try {
-    assert.deepEqual(resolve({ mcp: 'ok' }, full, appPath()), appPath({ mcpServerPresent: true }), 'never switches to the server, turns it off');
-    assert.deepEqual(resolve({ mcp: 'absent' }, full, appPath()), appPath(), 'no server, no server key');
+    assert.deepEqual(resolve({ mcp: 'ok' }, full, appPath()), resolvedApp({ mcpServerPresent: true }), 'never switches to the server, turns it off');
+    assert.deepEqual(resolve({ mcp: 'absent' }, full, appPath()), resolvedApp(), 'no server, no server key');
     assert.deepEqual(resolve({ mcp: 'ok' }, none, { kind: 'mcp' }), { kind: 'mcp' });
     assert.throws(() => resolve({ mcp: 'absent' }, full, { kind: 'mcp' }), /this attempt writes Linear through the linear MCP server, which is no longer usable \(no linear MCP server\)/);
     assert.throws(() => resolve({ mcp: 'not_logged_in' }, full, { kind: 'mcp' }), /linear MCP server, which is no longer usable \(the linear MCP server reports auth not_logged_in\)/);
@@ -305,18 +304,28 @@ test('Codex config failures retain their diagnosis and the next dispatch counts 
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 
-test('new Linear MCP tool set works on both Codex MCP and Codex app paths while refusing partial tool sets', async t => {
+test('MONO-1080 / MONO-720 regression #4: Codex Linear app accepts any host Linear tool names including mixed PostComment + save_issue on resume', async t => {
   const newAppDir = home({ tools: ['linear.RetrieveEntities', 'linear.PostComment', 'linear.EditComment', 'linear.UpdateIssue'] });
-  const partialNewAppDir = home({ tools: ['linear.RetrieveEntities', 'linear.PostComment'] });
+  const mixedAppDir = home({ tools: ['linear.PostComment', 'linear.save_issue'] });
+  const renamedAppDir = home({ tools: ['linear.ListTeams'] });
   t.after(() => {
     fs.rmSync(newAppDir, { recursive: true, force: true });
-    fs.rmSync(partialNewAppDir, { recursive: true, force: true });
+    fs.rmSync(mixedAppDir, { recursive: true, force: true });
+    fs.rmSync(renamedAppDir, { recursive: true, force: true });
   });
   const resolved = resolve({ mcp: 'absent' }, newAppDir);
-  assert.deepEqual(resolved, appPath({ writeTools: ['linear.PostComment', 'linear.UpdateIssue', 'linear.EditComment'] }));
+  assert.deepEqual(resolved, appPath({ writeTools: ['linear.RetrieveEntities', 'linear.PostComment', 'linear.EditComment', 'linear.UpdateIssue'] }));
   const args = linearArgs(resolved);
   assert.ok(args.some(a => a.includes('"linear.PostComment"={approval_mode="approve"}') && a.includes('"linear.UpdateIssue"={approval_mode="approve"}')));
-  assert.throws(() => resolve({ mcp: 'absent' }, partialNewAppDir), /no Linear connection/);
+
+  // Resuming an old Codex attempt via Linear app succeeds when cache exposes mixed PascalCase + snake_case tools.
+  const resumedMixed = resolve({ mcp: 'absent' }, mixedAppDir, appPath());
+  assert.deepEqual(resumedMixed, appPath({ writeTools: ['linear.PostComment', 'linear.save_issue'] }));
+  const mixedArgs = linearArgs(resumedMixed);
+  assert.ok(mixedArgs.some(a => a.includes('"linear.PostComment"={approval_mode="approve"}') && a.includes('"linear.save_issue"={approval_mode="approve"}')));
+
+  // Any non-empty host Linear tool set is accepted without requiring specific hardcoded tool names.
+  assert.deepEqual(resolve({ mcp: 'absent' }, renamedAppDir, appPath()), appPath({ writeTools: ['linear.ListTeams'] }));
 
   const entry = { worktree: newAppDir, tools: [{ name: 'linear' }], model_launch: { model_parameter: 'm', effort_parameter: 'medium' } };
   const newOnlyEnv = { ...process.env, CODEX_HOME: '.', MONO_FAKE_CODEX_LINEAR: JSON.stringify({

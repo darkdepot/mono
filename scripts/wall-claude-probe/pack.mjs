@@ -54,7 +54,7 @@ export function buildPack(copy, configFile, mcpFile, probeHome) {
   patch("scripts/transports/claude-cli.mjs", [
     ['"NotebookEdit", "Glob", "Grep"]);', '"NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch"]);'],
     ['...allowedLinearTools(linearPath),', '"WebFetch(domain:*)", "WebSearch", ' + allowedBash + ', ' + readIssue + ','],
-    ['deny: [...(shared ? [] : webTools), ...deniedLinearTools(linearPath),', 'deny: [...deniedLinearTools(linearPath).map(tool => tool.replace("mcp__linear__", ' + escaped(probeMcpPrefix) + ')), ' + saveIssue + ', ' + saveComment + ','],
+    ['deny: [...(shared ? [] : webTools),', 'deny: [' + saveIssue + ', ' + saveComment + ','],
     ['autoAllowBashIfSandboxed: true', 'autoAllowBashIfSandboxed: false'],
     ['network: { allowedDomains: shared ? ["*"] : githubDomains,\n        strictAllowlist: true,', 'network: { strictAllowlist: false,'],
     ['disableAllHooks: true,', 'disableAllHooks: false, hooks: ' + escaped(configuration) + ','],

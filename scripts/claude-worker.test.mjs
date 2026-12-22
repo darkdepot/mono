@@ -12,7 +12,6 @@ import { test } from "./test-fixtures/shard.mjs";
 import { copyPluginFixture, writeWatcherFixture } from "./plugin-fixture.mjs";
 import { workerTransport } from "./worker-transport.mjs";
 import { requiredPairings, resolvedLocation, workerDeathCause } from "./runtime.mjs";
-import { LINEAR_TOOLS, OTHER_LINEAR_TOOLS } from "./transports/claude-linear.mjs";
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const write = (file, value) => {
@@ -186,7 +185,10 @@ process.stdin.on("end", () => {
     const linear = settings.allowedMcpServers?.[0]?.serverUrl ? "claude.ai Linear" : settings.allowedMcpServers?.[0]?.serverName ?? null;
     if (linear) init.mcp_servers.push({name:linear,status:"connected"});
   }
-  init.tools.push(...settings.permissions.allow.filter(tool => tool.startsWith("mcp__") && tool.split("__").length === 3));
+  for (const rule of settings.permissions.allow.filter(tool => tool.startsWith("mcp__"))) {
+    if (rule.split("__").length === 3) init.tools.push(rule);
+    else init.tools.push(rule + "__get_issue", rule + "__save_issue", rule + "__get_project", rule + "__get_team");
+  }
   if (mode === "new-linear-tool") init.tools.push("mcp__claude_ai_Linear__brand_new_tool");
   if (mode === "foreign-mcp-tool") init.tools.push("mcp__fixture__tool");
   if (mode === "connector") init.mcp_servers.push({name:"fixture"});
@@ -483,16 +485,15 @@ for (const resume of [false, true]) test(`Claude managed permissions on ${resume
       assert.deepEqual(policy.permissions.allow, [
         ...request.workerWritableRoots.map(value => `Edit(/${value}/**)`),
         "Bash(gh api:*)", `Read(/${request.packRoot}/**)`, `Read(/${request.skillsRoot}/**)`,
-        ...LINEAR_TOOLS.map(tool => "mcp__claude_ai_Linear__" + tool),
+        "mcp__claude_ai_Linear",
       ]);
     });
-    await t.test("admits only the claude.ai Linear connector with exactly the allowed Linear tools (MONO-572)", () => {
+    await t.test("admits the claude.ai Linear connector without a Mono deny list for Linear tools (MONO-1080)", () => {
       assert.deepEqual(entry.linearPath, { kind: "connector" });
       assert.deepEqual(policy.allowedMcpServers, [{ serverUrl: "https://mcp.linear.app/*" }]);
       assert.equal(policy.disableClaudeAiConnectors, false);
       assert.equal(policy.enableAllProjectMcpServers, false);
-      for (const tool of OTHER_LINEAR_TOOLS) assert.ok(policy.permissions.deny.includes("mcp__claude_ai_Linear__" + tool), tool);
-      assert.equal(LINEAR_TOOLS.some(tool => OTHER_LINEAR_TOOLS.includes(tool)), false);
+      assert.equal(policy.permissions.deny.some(rule => rule.startsWith("mcp__")), false);
       const observed = JSON.parse(fs.readFileSync(path.join(request.worktree, "observed.json")));
       assert.equal(observed.envKeys.includes("CLAUDE_CODE_DISABLE_CLAUDE_AI_MCP"), false, "the connector path keeps claude.ai connectors loadable");
       assert.equal(observed.args.includes("--strict-mcp-config"), false, "strict MCP config would drop the connector");
@@ -1168,8 +1169,8 @@ test("Claude worker on the user's linear server: strict private MCP file, connec
     const policy = JSON.parse(fs.readFileSync(entry.settingsFile));
     assert.deepEqual(policy.allowedMcpServers, [{ serverName: "linear" }]);
     assert.equal(policy.disableClaudeAiConnectors, true);
-    assert.deepEqual(policy.permissions.allow.filter(rule => rule.startsWith("mcp__")), LINEAR_TOOLS.map(tool => "mcp__linear__" + tool));
-    assert.ok(policy.permissions.deny.includes("mcp__linear__delete_comment"));
+    assert.deepEqual(policy.permissions.allow.filter(rule => rule.startsWith("mcp__")), ["mcp__linear"]);
+    assert.equal(policy.permissions.deny.some(rule => rule.startsWith("mcp__")), false);
     assert.deepEqual(entry.startup.identity.mcp_servers, [{ name: "linear", status: "connected" }]);
     // A resume keeps the path; the server gone refuses before anything is relaunched.
     while (true) { try { process.kill(entry.pid, 0); } catch { break; } await new Promise(resolve => setTimeout(resolve, 20)); }
@@ -1201,8 +1202,7 @@ test("Claude attempt launched before Linear access resumes without any server", 
   });
 });
 
-// Coordinator, MONO-572: a tool Linear adds later is listed but not allowed; it does not stop the start, dontAsk refuses it.
-test("Claude startup accepts a new Linear tool that is not allowed", async () => {
+test("Claude startup accepts any host Linear tool without denying it", async () => {
   await fixture(async ({ start, registry, request }) => {
     await start("new-linear-tool");
     const entry = registry()[request.issue];
@@ -1210,7 +1210,8 @@ test("Claude startup accepts a new Linear tool that is not allowed", async () =>
     assert.ok(entry.startup.identity.tools.includes("mcp__claude_ai_Linear__brand_new_tool"));
     const policy = JSON.parse(fs.readFileSync(entry.settingsFile));
     assert.equal(policy.permissions.defaultMode, "dontAsk");
-    assert.equal(policy.permissions.allow.includes("mcp__claude_ai_Linear__brand_new_tool"), false);
+    assert.ok(policy.permissions.allow.includes("mcp__claude_ai_Linear"));
+    assert.equal(policy.permissions.deny.some(rule => rule.startsWith("mcp__")), false);
   });
 });
 

@@ -19,7 +19,6 @@ import { CODEX_REVIEW_TOOL_OVERRIDES, seedCodexModelCache, writeCodexReviewCatal
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { GPT_DEFERRED_REASON, gptQaModeRefusal } from './qa-recipe.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
-import { SCOUT_LINEAR_READ_NAMES } from './linear-tools.mjs';
 import { readCodexMcpServers, requireCodexAppsDisabled, resolveLinearPath, restrictCodexMcp } from './transports/codex-linear.mjs';
 import { hostKind, wbName, processBudget } from './workbench-host.mjs';
 import { checkLaunch, after } from './workbench.mjs';
@@ -531,7 +530,6 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
   return { model, effort, session, evidence: init ? 'init + assistant' : 'assistant' };
 }
 
-export const linearReads = SCOUT_LINEAR_READ_NAMES;
 export const exaReads = Object.freeze(['web_search_exa', 'web_fetch_exa']);
 const builtIns = { code: ['Read', 'Glob', 'Grep'], linear: [], web: ['WebSearch', 'WebFetch'] };
 const subscriptionEnv = ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'USER', 'LOGNAME',
@@ -546,16 +544,23 @@ function scoutPermissions(kind, configFile) {
     } };
     return { mcp, allowed: [...builtIns.code, ...codeScoutReads], server: codeScoutServer, reads: codeScoutReads };
   }
-  const server = { linear: 'linear', web: 'exa' }[kind];
   let mcp = { mcpServers: {} };
+  let serverName = null;
   if (configFile) {
     mcp = JSON.parse(fs.readFileSync(configFile, 'utf8'));
     const names = Object.keys(mcp.mcpServers ?? {});
-    if (names.length !== 1 || names[0] !== server) throw new Error('нужен отдельный MCP-файл только для ' + server);
+    if (kind === 'linear') {
+      if (names.length !== 1) throw new Error('нужен отдельный MCP-файл с одним подключением Linear');
+      serverName = names[0];
+    } else {
+      if (names.length !== 1 || names[0] !== 'exa') throw new Error('нужен отдельный MCP-файл только для exa');
+      serverName = 'exa';
+    }
   } else if (kind === 'linear') throw new Error('нет отдельного MCP-файла с существующим подключением Linear');
-  const reads = configFile ? (kind === 'linear' ? linearReads : exaReads).map(name => `mcp__${server}__${name}`) : [];
-  const allowed = [...builtIns[kind], ...reads];
-  return { mcp, allowed, server: configFile ? server : null, reads };
+  const reads = configFile && kind === 'web' ? exaReads.map(name => `mcp__${serverName}__${name}`) : [];
+  const serverAllow = serverName && kind === 'linear' ? [`mcp__${serverName.replace(/[^a-zA-Z0-9_-]/gu, '_')}`] : [];
+  const allowed = [...builtIns[kind], ...serverAllow, ...reads];
+  return { mcp, allowed, server: serverName, reads };
 }
 
 export async function runClaudeScout(options) {
@@ -669,12 +674,7 @@ async function runClaudePrint(route, options, args, prefix = '', permissions = n
   if (init?.session_id !== id) reject(route.role, route, 'запись запуска Claude не подтвердила идентификатор сессии');
   if (permissions?.server) {
     const servers = init.mcp_servers;
-    const available = Array.isArray(init.tools) ? init.tools : [];
-    const expectedTools = permissions.server === codeScoutServer
-      ? permissions.reads.every(tool => available.includes(tool))
-      : permissions.reads.some(tool => available.includes(tool));
-    if (!Array.isArray(servers) || servers.length !== 1 || servers[0]?.name !== permissions.server || servers[0]?.status !== 'connected' ||
-        !expectedTools) {
+    if (!Array.isArray(servers) || servers.length !== 1 || servers[0]?.name !== permissions.server || servers[0]?.status !== 'connected') {
       reject(route.role, route, `источник ${permissions.server} недоступен в записи запуска Claude`);
     }
   }

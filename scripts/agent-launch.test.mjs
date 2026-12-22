@@ -707,11 +707,16 @@ if (!input.includes('missing effort')) {
   fs.writeFileSync(path.join(directory, session + '.jsonl'), rows.map(row => JSON.stringify(row)).join('\\n') + '\\n');
 }
 const allowedTools = args.includes('--allowedTools') ? args.slice(args.indexOf('--allowedTools') + 1) : [];
-const linear = allowedTools.includes('mcp__linear__get_issue');
+const mcpConfigArg = value('--mcp-config');
+const configuredServers = mcpConfigArg ? Object.keys((mcpConfigArg.trim().startsWith('{') ? JSON.parse(mcpConfigArg) : JSON.parse(fs.readFileSync(mcpConfigArg, 'utf8'))).mcpServers ?? {}) : [];
 const code = allowedTools.includes(${JSON.stringify(codeScoutReads[0])});
-const mcp_servers = linear ? [{ name: 'linear', status: input.includes('unavailable source') ? 'needs-auth' : 'connected' }]
+const linearServerName = !code ? configuredServers[0] ?? null : null;
+const mcp_servers = linearServerName ? [{ name: linearServerName, status: input.includes('unavailable source') ? 'needs-auth' : 'connected' }]
   : code ? [{ name: ${JSON.stringify(codeScoutServer)}, status: 'connected' }] : [];
-const tools = input.includes('missing source tools') ? [] : allowedTools;
+const linearPrefix = linearServerName ? 'mcp__' + linearServerName.replace(/[^a-zA-Z0-9_-]/g, '_') + '__' : '';
+const tools = input.includes('only ListTeams') ? [linearPrefix + 'ListTeams']
+  : input.includes('only get_team') ? [linearPrefix + 'get_team']
+  : input.includes('missing source tools') ? [] : allowedTools;
 console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, cwd, mcp_servers, tools }));
 console.log(JSON.stringify({ ...assistant, session_id: session }));
 if (input.includes('stream tool result')) console.log(JSON.stringify(toolResult(input.includes('failed result'))));
@@ -793,18 +798,33 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.G
   const exactClaude = run('linear', claudeHost, 'linear.jsonl', [...connection, '--task', task]);
   assert.equal(exactClaude.status, 0, exactClaude.stderr);
   const linearLaunch = JSON.parse(fs.readFileSync(observed, 'utf8'));
-  assert.ok(linearLaunch.args.includes('mcp__linear__get_issue'));
-  assert.ok(linearLaunch.args.includes('mcp__linear__list_comments'));
-  for (const name of ['get_initiative', 'list_initiatives', 'get_status_updates']) {
-    assert.ok(linearLaunch.args.includes('mcp__linear__' + name));
-  }
-  assert.ok(!linearLaunch.args.includes('mcp__linear__save_issue'));
+  assert.deepEqual(linearLaunch.args.slice(linearLaunch.args.indexOf('--allowedTools') + 1), ['mcp__linear']);
   assert.equal(linearLaunch.args[linearLaunch.args.indexOf('--tools') + 1], '');
   assert.match(linearLaunch.input, /Найди связанную инициативу и прочитай апдейты проекта\./);
   assert.ok(!linearLaunch.input.includes(task));
   assert.equal(linearLaunch.GH_CONFIG_DIR, undefined);
   assert.equal(linearLaunch.ENABLE_TOOL_SEARCH, 'false');
   assert.equal(linearLaunch.MCP_CONNECTION_NONBLOCKING, 'false');
+
+  // Regression (MONO-1080 / MONO-720 #1): any connected Linear MCP server name (e.g. linear_alt) works.
+  const linearAlt = f.write('linear-alt.json', { mcpServers: { linear_alt: { type: 'http', url: 'https://example.invalid/mcp' } } });
+  const altRun = run('linear', claudeHost, 'linear-alt.jsonl', ['--mcp-config', linearAlt, '--task', task]);
+  assert.equal(altRun.status, 0, altRun.stderr);
+  assert.equal(JSON.parse(altRun.stdout).result, 'scout finding');
+  const altLaunch = JSON.parse(fs.readFileSync(observed, 'utf8'));
+  assert.deepEqual(altLaunch.args.slice(altLaunch.args.indexOf('--allowedTools') + 1), ['mcp__linear_alt']);
+
+  // Regression (MONO-1080 / MONO-720 #2): successful answer with ListTeams or get_team is never rejected by tool-name verdict.
+  for (const [label, promptText, mcpFlag] of [
+    ['list-teams', 'only ListTeams', connection],
+    ['get-team', 'only get_team', connection],
+    ['alt-list-teams', 'only ListTeams', ['--mcp-config', linearAlt]],
+  ]) {
+    f.write('prompt.md', promptText);
+    const ok = run('linear', claudeHost, `linear-${label}.jsonl`, mcpFlag);
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal(JSON.parse(ok.stdout).result, 'scout finding');
+  }
 
   f.write('prompt.md', 'stream tool result');
   const successfulTool = run('linear', claudeHost, 'successful-tool.jsonl', connection);
@@ -818,7 +838,7 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.G
     assert.match(failedTool.stderr, /scout .*инструмент Claude Code вернул ошибку/);
   }
 
-  for (const promptText of ['unavailable source', 'missing source tools', 'denied tool']) {
+  for (const promptText of ['unavailable source', 'denied tool']) {
     f.write('prompt.md', promptText);
     const refused = run('linear', claudeHost, promptText + '.jsonl', connection);
     assert.equal(refused.status, 1, refused.stderr);
@@ -830,7 +850,7 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.G
   f.write('linear.json', { mcpServers: { linear: {}, other: {} } });
   const broad = run('linear', claudeHost, 'broad.jsonl', connection);
   assert.equal(broad.status, 1);
-  assert.match(broad.stderr, /scout .*только для linear/);
+  assert.match(broad.stderr, /scout .*одним подключением Linear/);
   assert.ok(!fs.existsSync(path.join(f.dir, 'broad.jsonl')));
   assert.equal(fs.readFileSync(observed, 'utf8'), beforeBroad);
 

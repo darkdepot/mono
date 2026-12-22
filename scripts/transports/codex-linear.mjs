@@ -10,8 +10,6 @@ import { isMcpServerName } from "../settings.mjs";
 // and only those two tools are pre-approved. Neither: the launch refuses and no attempt is spent.
 // MONO_CODEX_PROBE_BIN replaces the `codex` used for the probe (fixtures); CODEX_HOME locates config.toml and the cache.
 export const LINEAR_APP_WRITE_TOOLS = Object.freeze(["linear.save_comment", "linear.save_issue"]);
-export const LINEAR_APP_NEW_WRITE_TOOLS = Object.freeze(["linear.PostComment", "linear.UpdateIssue"]);
-const LINEAR_APP_OPTIONAL_NEW_WRITE_TOOLS = Object.freeze(["linear.EditComment"]);
 const DEFAULT_TITLES = Object.freeze({
   "linear.save_comment": "Save comment",
   "linear.save_issue": "Save issue",
@@ -167,24 +165,12 @@ function mcpState(servers) {
 }
 function appState(bin, env, cwd, codexHome) {
   const connectors = linearConnectors(codexHome);
-  const matchedTools = tools => {
-    const oldComplete = LINEAR_APP_WRITE_TOOLS.every(tool => tools.has(tool));
-    const newComplete = LINEAR_APP_NEW_WRITE_TOOLS.every(tool => tools.has(tool));
-    if (!oldComplete && !newComplete) return null;
-    const out = [];
-    if (oldComplete) out.push(...LINEAR_APP_WRITE_TOOLS);
-    if (newComplete) {
-      out.push(...LINEAR_APP_NEW_WRITE_TOOLS);
-      for (const opt of LINEAR_APP_OPTIONAL_NEW_WRITE_TOOLS) if (tools.has(opt)) out.push(opt);
-    }
-    return out;
-  };
   const complete = [...connectors]
-    .map(([id, tools]) => [id, matchedTools(tools)])
-    .filter(([, writeTools]) => writeTools !== null);
+    .map(([id, tools]) => [id, [...tools.keys()]])
+    .filter(([, appTools]) => appTools.length > 0);
   if (!complete.length) return { usable: false, absent: true };
   if (complete.length > 1) return { usable: false, absent: true, note: `several Linear app connectors in the cache (${complete.map(([id]) => id).join(", ")})` };
-  const [id, writeTools] = complete[0];
+  const [id, appTools] = complete[0];
   if (!CONNECTOR_ID.test(id)) return { usable: false, absent: true, note: `unexpected Linear connector id ${JSON.stringify(id)}` };
   let apps;
   try { apps = codexAppsFeature({ bin, env, cwd }); }
@@ -201,15 +187,23 @@ function appState(bin, env, cwd, codexHome) {
   if (setting("destructive_enabled") === false) return { usable: false, disabled: "destructive_enabled = false (save_comment and save_issue are destructive)" };
   if (setting("open_world_enabled") === false) return { usable: false, disabled: "open_world_enabled = false turns off the Linear app's write tools" };
   const tools = connectors.get(id);
-  for (const tool of writeTools) {
-    const keys = [...new Set([tool, tools.get(tool) ?? DEFAULT_TITLES[tool], DEFAULT_TITLES[tool]])];
+  const enabledTools = [];
+  let firstDisabled = null;
+  for (const tool of appTools) {
+    const keys = [...new Set([tool, tools.get(tool), DEFAULT_TITLES[tool]].filter(Boolean))];
     const own = keys.map(key => get("apps", id, "tools", key, "enabled")).find(value => value !== undefined);
-    if (own === false) return { usable: false, disabled: `apps.${id}.tools."${keys.find(key => get("apps", id, "tools", key, "enabled") === false)}".enabled = false` };
-    if (own !== true && setting("default_tools_enabled") === false) return { usable: false, disabled: `default_tools_enabled = false leaves ${tool} off` };
+    if (own === false) {
+      firstDisabled ??= `apps.${id}.tools."${keys.find(key => get("apps", id, "tools", key, "enabled") === false)}".enabled = false`;
+      continue;
+    }
+    if (own !== true && setting("default_tools_enabled") === false) {
+      firstDisabled ??= `default_tools_enabled = false leaves ${tool} off`;
+      continue;
+    }
+    enabledTools.push(tool);
   }
-  const isDefaultOld = writeTools.length === LINEAR_APP_WRITE_TOOLS.length &&
-    writeTools.every((tool, idx) => tool === LINEAR_APP_WRITE_TOOLS[idx]);
-  return { usable: true, connectorId: id, ...(isDefaultOld ? {} : { writeTools }) };
+  if (!enabledTools.length) return { usable: false, disabled: firstDisabled ?? `apps.${id} has no enabled tools` };
+  return { usable: true, connectorId: id, writeTools: enabledTools };
 }
 
 // The Linear write path for a launch or resume, probed as the worker would run (cwd = its worktree). `recorded` (the path
@@ -243,7 +237,7 @@ export function resolveLinearPath({ env = process.env, recorded = null, cwd = pr
   const disabled = [mcp.disabled, app.disabled].filter(Boolean);
   if (disabled.length) throw new Error(`linear-unavailable: Linear writes disabled by Codex config: ${disabled.join("; ")}`);
   if (mcp.unauthorized) throw new Error(`linear-unavailable: Linear not authorized: the linear MCP server reports auth ${mcp.unauthorized} (codex mcp login linear) and there is no built-in Linear app`);
-  throw new Error(`linear-unavailable: no Linear connection in Codex: neither a linear MCP server nor the built-in Linear app with save_comment and save_issue${app.note ? ` (${app.note})` : ""}`);
+  throw new Error(`linear-unavailable: no Linear connection in Codex: neither a linear MCP server nor the built-in Linear app${app.note ? ` (${app.note})` : ""}`);
 }
 function refusalTail(mcp, app) {
   const why = [mcp.disabled, mcp.unauthorized && `the linear MCP server reports auth ${mcp.unauthorized}`, mcp.absent && "no linear MCP server",

@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { WORKER_LINEAR_TOOL_NAMES, WORKER_OTHER_LINEAR_TOOL_NAMES } from "../linear-tools.mjs";
 
 // MONO-572: which Linear a claude-cli worker reads and writes through, decided before the attempt is registered
 // (as codex-linear.mjs does for Codex, MONO-509).
@@ -18,12 +17,6 @@ import { WORKER_LINEAR_TOOL_NAMES, WORKER_OTHER_LINEAR_TOOL_NAMES } from "../lin
 export const CONNECTOR_NAME = "claude.ai Linear";
 export const CONNECTOR_URL = "https://mcp.linear.app/*";
 export const USER_SERVER = "linear";
-// The worker reads its Issue, comments and statuses and writes only comments and the Issue (status, description).
-export const LINEAR_TOOLS = WORKER_LINEAR_TOOL_NAMES;
-// Every other tool of the Linear MCP server (both old and new tool sets), denied by name as an extra guard
-// (it also removes them from the worker's list). The guard that holds for a tool Linear adds later: only LINEAR_TOOLS
-// are allowed and dontAsk refuses every other call; the startup check does not refuse such a tool.
-export const OTHER_LINEAR_TOOLS = WORKER_OTHER_LINEAR_TOOL_NAMES;
 const PROBE_TIMEOUT_MS = 60_000;
 const probeKeys = ["HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM"];
 
@@ -34,8 +27,9 @@ export function linearServer(linearPath) {
   if (linearPath?.kind === "mcp") return { name: USER_SERVER, prefix: `mcp__${USER_SERVER}__` };
   return null;
 }
-export const allowedLinearTools = linearPath => linearServer(linearPath) ? LINEAR_TOOLS.map(tool => linearServer(linearPath).prefix + tool) : [];
-export const deniedLinearTools = linearPath => linearServer(linearPath) ? OTHER_LINEAR_TOOLS.map(tool => linearServer(linearPath).prefix + tool) : [];
+// Allow the whole Linear MCP server without pinning or denying individual tool names.
+export const allowedLinearTools = linearPath => linearServer(linearPath) ? [linearServer(linearPath).prefix.slice(0, -2)] : [];
+export const deniedLinearTools = () => [];
 
 // `claude mcp get NAME`: exit 1 and «No MCP server named» when absent; otherwise Scope and Status lines. A failure is
 // classified, never quoted: a diagnostic could carry a server URL or header.

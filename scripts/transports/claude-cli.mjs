@@ -6,7 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import { resolvedLocation } from "../runtime.mjs";
 import { readJsonLines } from "./journal.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
-import { CONNECTOR_URL, USER_SERVER, allowedLinearTools, definitionDigest, deniedLinearTools, linearServer, resolveLinearPath, userServerConfig } from "./claude-linear.mjs";
+import { CONNECTOR_URL, USER_SERVER, allowedLinearTools, definitionDigest, linearServer, resolveLinearPath, userServerConfig } from "./claude-linear.mjs";
 import { resolveClaudeLinear } from "./claude-mcp.mjs";
 
 const tools = Object.freeze(["Bash", "Read", "Edit", "Write", "NotebookEdit", "Glob", "Grep"]);
@@ -184,7 +184,7 @@ function settings(roots, protectedPaths, credentialPaths, { packRoot, skillsRoot
         ...readRoots.map(root => "Read(" + pattern(root) + ")"), ...allowedLinearTools(linearPath),
         ...(shared ? ["Bash", ...webTools, ...shared.expected.filter(item => item.name !== USER_SERVER)
           .map(item => item.prefix.slice(0, -2))] : [])],
-      deny: [...(shared ? [] : webTools), ...deniedLinearTools(linearPath), ...denied.map(root => "Edit(" + pattern(root) + ")"),
+      deny: [...(shared ? [] : webTools), ...denied.map(root => "Edit(" + pattern(root) + ")"),
         ...readDenied.flatMap(value => ["Read(" + absolute(value) + ")", "Read(" + pattern(value) + ")",
           "Edit(" + absolute(value) + ")"])],
     },

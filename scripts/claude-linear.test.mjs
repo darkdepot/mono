@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
 import { execFileSync } from 'node:child_process';
-import { resolveLinearPath, definitionDigest, LINEAR_TOOLS, OTHER_LINEAR_TOOLS, allowedLinearTools, deniedLinearTools } from './transports/claude-linear.mjs';
+import { resolveLinearPath, definitionDigest, allowedLinearTools, deniedLinearTools } from './transports/claude-linear.mjs';
 import { workerTransport, deliveryCapability, deliveryReadiness } from './worker-transport.mjs';
 
 // MONO-572: the Claude worker's Linear path, probed with a fake `claude mcp get` (never the real CLI).
@@ -71,13 +71,21 @@ test('the probe runs in the worker worktree with a closed environment', () => {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(cwd, { recursive: true, force: true }); }
 });
 
-test('tool lists: the worker gets exactly the read and write tools it needs, everything else of Linear is denied', () => {
-  assert.deepEqual(allowedLinearTools({ kind: 'connector' }), LINEAR_TOOLS.map(tool => 'mcp__claude_ai_Linear__' + tool));
-  assert.deepEqual(allowedLinearTools({ kind: 'mcp', scope: 'user' }), LINEAR_TOOLS.map(tool => 'mcp__linear__' + tool));
+test('MONO-1080 / MONO-720 regression #3: Claude worker has no Mono Linear deny list and allows the whole Linear server', () => {
+  assert.deepEqual(allowedLinearTools({ kind: 'connector' }), ['mcp__claude_ai_Linear']);
+  assert.deepEqual(allowedLinearTools({ kind: 'mcp', scope: 'user' }), ['mcp__linear']);
   assert.deepEqual(allowedLinearTools({ kind: 'none' }), []);
-  assert.equal(deniedLinearTools({ kind: 'connector' }).length, OTHER_LINEAR_TOOLS.length);
-  assert.ok(LINEAR_TOOLS.includes('save_comment') && LINEAR_TOOLS.includes('save_issue'));
-  assert.ok(!LINEAR_TOOLS.some(tool => /^(delete|create|merge|share)_/.test(tool)));
+  assert.deepEqual(deniedLinearTools({ kind: 'connector' }), []);
+  assert.deepEqual(deniedLinearTools({ kind: 'mcp', scope: 'user' }), []);
+  const transport = workerTransport('claude-cli');
+  for (const linearPath of [{ kind: 'connector' }, { kind: 'mcp', scope: 'user' }]) {
+    const policy = transport.settings(['/fixture/work'], [], ['/fixture/github'], { linearPath });
+    assert.equal(policy.permissions.deny.some(rule => rule.startsWith('mcp__')), false, 'no Linear tool denied in permissions.deny');
+    for (const tool of ['get_project', 'get_team', 'ListTeams', 'delete_comment']) {
+      assert.equal(policy.permissions.deny.some(rule => rule.includes(tool)), false, `${tool} must not be denied`);
+    }
+    assert.deepEqual(policy.permissions.allow.filter(rule => rule.startsWith('mcp__')), allowedLinearTools(linearPath));
+  }
 });
 
 test('every worker transport declares its delivery capability; a transport without a managed worker is reported', () => {
