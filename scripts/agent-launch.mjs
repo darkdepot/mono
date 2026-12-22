@@ -249,13 +249,12 @@ function launchMode({ role, kind, host, delegated }, route) {
   reject(role, route, 'для этого вида не установлен запуск GPT под Claude Code');
 }
 
-function checkDefinition(options, route, workbench, { adopted = false } = {}) {
+function checkDefinition(options, route, workbench) {
   if (!options.definition || !options.name) {
     reject(options.role, route, 'не передан файл определения: добавьте --definition <файл агента, загруженного в этой сессии> ' +
-      '--name <его имя> --session-started <ISO-время старта сессии>');
+      '--name <его имя>');
   }
   try {
-    const stat = fs.statSync(options.definition);
     const { fields } = definitionParts(fs.readFileSync(options.definition, 'utf8'));
     if (!fields.has('model') || !fields.has('effort')) {
       throw new Error('в файле нет модели и усилия: это шаблон пака, нужен собранный агент продукта с моделью и усилием из настроек');
@@ -275,10 +274,6 @@ function checkDefinition(options, route, workbench, { adopted = false } = {}) {
       if (workbench && options.probe) {
         if (fields.get('tools') !== 'Read') throw new Error('в частной пробе QA доступно только чтение определения');
       } else requireQaLinearTools(fields);
-    }
-    const started = Date.parse(options['session-started']);
-    if (!Number.isFinite(started) || (!(workbench && adopted) && stat.mtimeMs >= started)) {
-      throw new Error('нет подтверждения, что определение загружено в этой сессии');
     }
   } catch (error) {
     const recovery = workbench
@@ -310,8 +305,8 @@ export async function prepareAgentLaunch(options, probes = {}, budget = processB
   if (!isDeepStrictEqual(agentRoute(options), route)) reject(options.role, route, 'маршрут изменился во время проверки. Проверьте запуск заново');
   if (workbench && voice) checkLaunch(options, undefined, budget);
   if (mode === 'claude-agent') {
-    const launchResult = workbench ? checkLaunch(options, route, budget) : null;
-    checkDefinition(options, route, workbench, { adopted: Boolean(launchResult?.adopted) });
+    if (workbench) checkLaunch(options, route, budget);
+    checkDefinition(options, route, workbench);
   }
   return { role: options.role, ...route, mode };
 }

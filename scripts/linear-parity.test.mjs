@@ -1219,27 +1219,13 @@ function buildWorkbenchMatrix() {
     oldEvents: [readOldProj(), readOldTeam()],
     newEvents: [readNewProj(), { op: 'ListTeams', input: { query: TEAM_KEY }, output: { teams: [newTeam()] } }],
   });
-  // Six scout/role replay rows with pinned main verdicts: reject, allow, reject, allow, reject, allow.
-  add('team.read.confirmed/handoff-scout-disallows-team-fields', {
-    role: 'handoff-linear-scout', target: TARGET_PROJ,
-    oldEvents: [readOldProj(), { op: 'get_team', input: { query: T }, output: oldTeam() }],
-    newEvents: [readNewProj(), { op: 'RetrieveEntities', input: { entities: [{ type: 'Team', id: T }], selectByType: { Team: { private: true } } }, output: { entities: [newTeam()] } }],
-    viaReplay: true,
-    expectOk: false,
-  });
+  // Scout/role replay rows (MONO-1082 removed blocking replay refusals).
   add('team.read.confirmed/handoff-scout-allows-foreign-issue-statuses', {
     role: 'handoff-linear-scout', target: TARGET_PROJ,
     oldEvents: [readOldProj(), { op: 'list_issue_statuses', input: { team: F }, output: [{ id: 's1', name: 'Todo' }] }],
     newEvents: [readNewProj(), { op: 'RetrieveEntities', input: { entities: [{ type: 'Team', id: F }], selectByType: { Team: { issueStates: true } } }, output: { entities: [{ type: 'Team', id: F, issueStates: [{ id: 's1', name: 'Todo' }] }] } }],
     viaReplay: true,
     expectOk: true,
-  });
-  add('team.read.confirmed/handoff-scout-disallows-team-search', {
-    role: 'handoff-linear-scout', target: TARGET_PROJ,
-    oldEvents: [readOldProj(), { op: 'list_teams', input: {}, output: [oldTeam()] }],
-    newEvents: [readNewProj(), { op: 'SearchEntities', input: { entityType: 'Team', queries: ['team'] }, output: { entities: [newTeam()] } }],
-    viaReplay: true,
-    expectOk: false,
   });
   add('team.read.confirmed/design-paper-scout-allows-initiative-and-updates', {
     role: 'design-paper-linear-scout', target: TARGET_PROJ,
@@ -1255,13 +1241,6 @@ function buildWorkbenchMatrix() {
     ],
     viaReplay: true,
     expectOk: true,
-  });
-  add('team.read.confirmed/design-paper-scout-disallows-issue-labels', {
-    role: 'design-paper-linear-scout', target: TARGET_PROJ,
-    oldEvents: [readOldProj(), { op: 'list_issue_labels', input: { team: T }, output: [] }],
-    newEvents: [readNewProj(), { op: 'SearchEntities', input: { entityType: 'IssueLabel', queries: ['bug'] }, output: { entities: [] } }],
-    viaReplay: true,
-    expectOk: false,
   });
   add('team.read.confirmed/handoff-scout-allows-foreign-team-issue-search', {
     role: 'handoff-linear-scout', target: TARGET_PROJ,

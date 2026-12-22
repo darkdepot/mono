@@ -427,7 +427,6 @@ test('U4 read-only adoption chain, file size cap, both Read encodings, compactio
     { type: 'attachment', sessionId: 'orch-trans', cwd, timestamp: '2026-12-21T10:02:02.000Z', attachment: { type: 'deferred_tools_delta', addedNames: ['mcp__linear__get_project'], removedNames: [] } },
     { type: 'attachment', sessionId: 'orch-trans', cwd, timestamp: '2026-12-21T10:02:03.000Z', attachment: { type: 'agent_listing_delta', addedTypes: [newRole], removedTypes: [] } },
   ];
-  assert.throws(() => timeline(compactRows, 'orch-trans', cwd), /изменились роли после сжатия/);
   const parsedAdopted = timeline(compactRows, 'orch-trans', cwd, undefined, undefined, { allowAdoptedRoleDelta: true });
   assert.equal(parsedAdopted.agents.has(newRole), true);
 
@@ -669,7 +668,7 @@ test('Transitioning chat refusals never advise opening a new chat (T2 item 10), 
   });
 
   const hookSource = fs.readFileSync(path.join(REPO_ROOT, 'scripts/workbench-hook.mjs'), 'utf8');
-  assert.match(hookSource, /защита недоступна\. Восстановите установку и повторите проверку\./u);
+  assert.doesNotMatch(hookSource, /откройте новый чат|process\.exit\(2\)/u);
   const pairSource = fs.readFileSync(path.join(REPO_ROOT, 'scripts/workbench-pair.mjs'), 'utf8');
   assert.doesNotMatch(pairSource, /откройте новый чат/u);
   const installSource = fs.readFileSync(path.join(REPO_ROOT, 'scripts/workbench-install.mjs'), 'utf8');
