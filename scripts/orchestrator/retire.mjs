@@ -12,6 +12,7 @@ import { commandFlags, allowedFlags, confirmedShip, retireFiles, attemptDeployCo
 import { collectorStop, CollectorChanged } from "./collector.mjs";
 import { collectorLock, hostGroupState, hostRunsInProgress, stopHostGroup } from "../review-rounds.mjs";
 import { readRegistrySafe, updateRegistryFiles } from "./launch.mjs";
+import { stampStopRequested } from "./stop.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/u;
 const LINEAR_URL = /^https:\/\/linear\.app\/\S+$/u;
@@ -227,12 +228,13 @@ async function stopGroup(record, table, signals = ["SIGTERM", "SIGKILL"]) {
 // collectorStop, so its own cleanup never touches reports/ and it launches no new gate), then gates, then reviewers
 // read again after the gates are gone, host checks and the worker. Passes repeat until one finds nothing live, so a
 // process registered meanwhile (a collector started by an earlier resume, a reviewer of a dying gate) is caught too.
-export async function stopAttempt(root, issue, attempt, entry, { readProcessTable = processTable } = {}) {
+export async function stopAttempt(root, issue, attempt, entry, { readProcessTable = processTable, beforeSignal = null } = {}) {
   const table = () => { try { return readProcessTable(); } catch (error) { refuse(`process table unavailable: ${error.message}`); } };
   const stopped = new Map();
   const state = (record, rows) => record.host ? hostState(record, rows) : groupState(record, rows);
   const named = () => stopped.size ? `; stopped: ${[...stopped.keys()].join(", ")}` : "";
   let first = true;
+  let stamped = false;
   for (let pass = 0; pass < 4; pass++) {
     const records = [...attemptProcesses(root, issue, attempt, entry), ...hostRuns(root, issue, attempt)].sort((a, b) => rank(a) - rank(b));
     const rows = records.length ? table() : [];
@@ -246,6 +248,10 @@ export async function stopAttempt(root, issue, attempt, entry, { readProcessTabl
         const details = record.host ? "" : memberDetails(record, rows);
         refuse(`${record.name} ${record.pid ?? record.group}: identity not confirmed${details}${named()}`);
       }
+    }
+    if (!stamped && typeof beforeSignal === "function") {
+      stamped = true;
+      await beforeSignal();
     }
     for (const record of live) {
       let done;
@@ -577,12 +583,23 @@ export async function retire(options, runtimeOptions = {}) {
     if (entry.stage !== "mono-deliver") refuse(`registry entry of ${issue} is not a delivery attempt`);
     if (!owner) checkStandaloneWorktree(entry);
     const verdict = checkMode(options, entry);
-    const stopped = await stopAttempt(root, issue, attempt, entry);
+    let currentEntry = entry;
+    const stopped = await stopAttempt(root, issue, attempt, entry, {
+      beforeSignal: () => {
+        const stamped = stampStopRequested(root, issue, {
+          reason: `retire:${options.mode}`,
+          by: "retire",
+          expectedAttempt: attempt,
+          reuseExisting: true,
+        });
+        currentEntry = stamped.entry;
+      },
+    });
     // Re-check after stopping attempt processes in case the worktree changed during the stop wait.
-    if (owner) checkRetirement(owner, options, files, entry, plan);
-    else checkStandaloneWorktree(entry);
-    const { moves, left } = composeMoves(root, issue, attempt, entry);
-    const next = { issue, attempt, mode: options.mode, verdict, closeout: options.closeout, repair: options.repair, entry, stopped, moves, left, createdAt: new Date().toISOString() };
+    if (owner) checkRetirement(owner, options, files, currentEntry, plan);
+    else checkStandaloneWorktree(currentEntry);
+    const { moves, left } = composeMoves(root, issue, attempt, currentEntry);
+    const next = { issue, attempt, mode: options.mode, verdict, closeout: options.closeout, repair: options.repair, entry: currentEntry, stopped, moves, left, createdAt: new Date().toISOString() };
     atomicJson(files.plan, next);
     return finish(options, next, runtimeOptions);
   });

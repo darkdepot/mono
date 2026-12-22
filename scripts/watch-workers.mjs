@@ -5,7 +5,7 @@ import { powerEvents, awakeWindow } from './qa-sleep.mjs';
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
 // stable line per worker liveness event to stdout:
 //
-//   <ISO time> EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
+//   <ISO time> EVENT:<stall|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
 //
 // Checks per scan (log checks apply only to Issues present in workers.json,
 // the active registry; logs of retired Issues are history and are skipped
@@ -63,7 +63,8 @@ import { DEATH_EXITS, recordWorkerDeath } from "./orchestrator/worker-deaths.mjs
 import { confirmedShip, effectivePins } from "./orchestrator/command-state.mjs";
 import { recordGreenShip } from "./late-pr-remarks.mjs";
 import { issuePasses, progressStop } from "./gate.mjs";
-import { atomicJson, deliveryConfig, processStart, IDENTITY_FIELDS, identity, packLayout, runtimePackRoot, workerDeathCause } from "./runtime.mjs";
+import { atomicJson, deliveryConfig, processStart, processStartEpoch, IDENTITY_FIELDS, identity, packLayout, runtimePackRoot, workerDeathCause } from "./runtime.mjs";
+import { isStopRequested, sameStart } from "./orchestrator/stop.mjs";
 
 import { workerTransport } from "./worker-transport.mjs";
 import { loginKeepalive } from "./claude-login.mjs";
@@ -71,6 +72,7 @@ import { recordedTargets, loginWatch, loginAdvice, enableLoginProbe } from "./lo
 
 const DEFAULT_STALL_SEC = 120;
 const MIN_STALL_SEC = 90;
+const DEFAULT_HANG_SEC = 3600;
 const DEFAULT_REPEAT_SEC = 300;
 const DEFAULT_INTERVAL_SEC = 15;
 const DEFAULT_IDLE_SEC = 300;
@@ -108,11 +110,12 @@ function usage(exitCode = 2) {
   console.error("");
   console.error("Watch an orchestrator mailbox root (logs/, reports/, workers.json) and");
   console.error("print one line per worker liveness event to stdout:");
-  console.error("  <ISO time> EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
+  console.error("  <ISO time> EVENT:<stall|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
   console.error("");
   console.error("Options:");
   console.error("  --root <dir>        Orchestrator root, e.g. ~/.mono-agent-workflow/orchestrator/<product> (required)");
   console.error(`  --stall-sec <n>     Stall threshold (config stallSec, otherwise ${DEFAULT_STALL_SEC}; minimum ${MIN_STALL_SEC})`);
+  console.error(`  --hang-sec <n>      Awake no-progress hang threshold (config hangSec, otherwise ${DEFAULT_HANG_SEC})`);
   console.error("  --config <file>     Product delivery config; validate ackWaitSec against the effective threshold");
   console.error(`  --repeat-sec <n>    Do not repeat the same event more often than this (default ${DEFAULT_REPEAT_SEC})`);
   console.error(`  --interval-sec <n>  Scan interval in seconds (default ${DEFAULT_INTERVAL_SEC})`);
@@ -144,8 +147,11 @@ function parseArgs(argv) {
   const args = {
     root: null,
     stallSec: null,
+    hangSec: null,
+    configHangSec: DEFAULT_HANG_SEC,
     config: null,
     repeatSec: DEFAULT_REPEAT_SEC,
+    repeatExplicit: false,
     intervalSec: DEFAULT_INTERVAL_SEC,
     idleSec: DEFAULT_IDLE_SEC,
     once: false,
@@ -156,11 +162,14 @@ function parseArgs(argv) {
       args.root = argv[(index += 1)];
     } else if (arg === "--stall-sec") {
       args.stallSec = parsePositiveInt(arg, argv[(index += 1)]);
+    } else if (arg === "--hang-sec") {
+      args.hangSec = parsePositiveInt(arg, argv[(index += 1)]);
     } else if (arg === "--config") {
       args.config = argv[(index += 1)];
       if (!args.config || args.config.startsWith("--")) usage();
     } else if (arg === "--repeat-sec") {
       args.repeatSec = parsePositiveInt(arg, argv[(index += 1)]);
+      args.repeatExplicit = true;
     } else if (arg === "--interval-sec") {
       args.intervalSec = parsePositiveInt(arg, argv[(index += 1)]);
     } else if (arg === "--idle-sec") {
@@ -181,6 +190,7 @@ function parseArgs(argv) {
   try {
     const config = deliveryConfig(args.config ? path.resolve(expandHome(args.config)) : undefined);
     args.stallSec ??= config.stallSec;
+    args.configHangSec = config.hangSec ?? DEFAULT_HANG_SEC;
   } catch (error) { console.error(`watch-workers: ${error.message}`); process.exit(2); }
   if (args.stallSec < MIN_STALL_SEC) {
     console.error(`--stall-sec must be at least ${MIN_STALL_SEC} (got ${args.stallSec}); lower values misread normal turn gaps as stalls.`);
@@ -201,12 +211,18 @@ if (!fs.existsSync(args.root) || !fs.statSync(args.root).isDirectory()) {
   process.exit(2);
 }
 
+const hangLimitMs = (args.hangSec ?? args.configHangSec ?? DEFAULT_HANG_SEC) * 1000;
+const commandLimitMs = args.hangSec !== null
+  ? args.hangSec * 1000
+  : (args.configHangSec && args.configHangSec !== DEFAULT_HANG_SEC ? args.configHangSec * 1000 : RUNNING_COMMAND_LIMIT_MS);
+const NON_REPEATING_EVENTS = new Set(["dead", "long-command", "failed", "spawn-fail", "completed-without-report"]);
 const emittedAt = new Map();
 const emittedReportVersions = new Map();
 const emittedRejectedPhaseVersions = new Map();
 const emittedGateAckVersions = new Map();
 const logInspectionStates = new Map();
 const commandObservations = new Map();
+const progressObservations = new Map();
 const warnedOnce = new Set();
 let lastEventAtMs = null;
 let oneShotNeedsRescan = false;
@@ -220,7 +236,8 @@ function warnOnce(message) {
 
 function emitEvent(event, issueKey, detail, dedupKey, nowMs, repeatSec = args.repeatSec) {
   const last = emittedAt.get(dedupKey);
-  if (last !== undefined && nowMs - last < repeatSec * 1000) return;
+  const singleShot = NON_REPEATING_EVENTS.has(event) || repeatSec === Infinity || (!args.repeatExplicit && repeatSec === args.repeatSec);
+  if (last !== undefined && (singleShot || nowMs - last < repeatSec * 1000)) return;
   emittedAt.set(dedupKey, nowMs);
   lastEventAtMs = nowMs;
   console.log(`${new Date(nowMs).toISOString()} EVENT:${event} ${issueKey} ${detail}`);
@@ -246,6 +263,57 @@ function isJsonEventLine(line) {
   return parseJsonEventLine(line) !== null;
 }
 
+function isNonProgressEvent(event) {
+  if (!event || typeof event !== "object") return true;
+  const type = event.type;
+  if (type === "error" || type === "turn.failed" || type === "reconnect" || type === "retry" || type === "heartbeat") return true;
+  if (type === "mono.launch" || type === "mono.worker-instance") return true;
+  if (type === "system" && event.subtype !== "init") return true;
+  if (event.reconnecting === true || event.retry === true) return true;
+  return false;
+}
+
+function eventTimestampMs(event) {
+  for (const key of ["timestamp", "ts", "at", "time"]) {
+    const val = event?.[key];
+    if (typeof val === "number" && Number.isFinite(val)) return val > 1e12 ? val : val * 1000;
+    if (typeof val === "string") {
+      const parsed = Date.parse(val);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return null;
+}
+
+function observeTurnOutcome(state, event, transportName) {
+  if (!event || typeof event !== "object") return;
+  if (transportName === "claude-cli") {
+    if (event.type === "mono.worker-instance" || (event.type === "system" && event.subtype === "init") ||
+        event.type === "assistant" || event.type === "user" || event.type === "tool_progress") {
+      state.turnOutcome = "open";
+    } else if (event.type === "result") {
+      const failed = event.is_error === true || ["error_during_execution", "error_max_budget_usd"].includes(event.subtype);
+      state.turnOutcome = failed ? "failed" : "completed";
+    }
+  } else if (transportName === "agy-cli") {
+    if (event.event === "init" || event.event === "step_update") {
+      state.turnOutcome = "open";
+    } else if (event.event === "result") {
+      state.turnOutcome = event.result?.status === "SUCCESS" ? "completed" : "failed";
+    }
+  } else {
+    if (event.type === "thread.started" || event.type === "turn.started" ||
+        event.type === "item.started" || event.type === "item.updated" || event.type === "item.completed" ||
+        event.type === "error") {
+      state.turnOutcome = "open";
+    } else if (event.type === "turn.completed") {
+      state.turnOutcome = "completed";
+    } else if (event.type === "turn.failed") {
+      state.turnOutcome = "failed";
+    }
+  }
+}
+
 function inspectLog(filePath, transport) {
   let descriptor;
   try {
@@ -257,6 +325,10 @@ function inspectLog(filePath, transport) {
       hasThreadStarted: false,
       hasCompleteLine: false,
       hasTrailingPartial: false,
+      turnOutcome: null,
+      progressCount: 0,
+      hasNonProgressTail: false,
+      lastProgressEventMs: null,
     };
   }
   try {
@@ -282,6 +354,10 @@ function inspectLog(filePath, transport) {
         terminalTargetSize: null,
         commands: new Set(),
         commandRun: {},
+        turnOutcome: null,
+        progressCount: 0,
+        hasNonProgressTail: false,
+        lastProgressEventMs: null,
       };
       logInspectionStates.set(filePath, state);
     }
@@ -325,6 +401,15 @@ function inspectLog(filePath, transport) {
         const event = !state.pendingOverflow || state.hasThreadStarted ? parseJsonEventLine(line) : null;
         if (event !== null) {
           state.hasJsonEvent = true;
+          observeTurnOutcome(state, event, transport.transport);
+          if (!isNonProgressEvent(event)) {
+            state.progressCount += 1;
+            state.hasNonProgressTail = false;
+            const ts = eventTimestampMs(event);
+            if (ts !== null) state.lastProgressEventMs = ts;
+          } else if (event.type !== "mono.launch" && event.type !== "mono.worker-instance") {
+            state.hasNonProgressTail = true;
+          }
         }
         if (event !== null && transport.startIdentity(event) !== null) {
           state.hasThreadStarted = true;
@@ -346,15 +431,25 @@ function inspectLog(filePath, transport) {
       }
     }
 
+    let trailingEvent = null;
     if (!state.pendingOverflow && state.pending.length > 0) {
-      const event = parseJsonEventLine(state.pending);
-      if (event !== null) {
+      trailingEvent = parseJsonEventLine(state.pending);
+      if (trailingEvent !== null) {
         state.hasJsonEvent = true;
       }
-      if (event !== null && transport.startIdentity(event) !== null) {
+      if (trailingEvent !== null && transport.startIdentity(trailingEvent) !== null) {
         state.hasThreadStarted = true;
         state.terminalTargetSize = null;
       }
+    }
+    const hasIncompleteTrailing = state.pendingOverflow || (state.pending.trim().length > 0 && trailingEvent === null);
+    let effectiveTurnOutcome = state.turnOutcome;
+    if (hasIncompleteTrailing) {
+      effectiveTurnOutcome = "open";
+    } else if (trailingEvent !== null) {
+      const probe = { turnOutcome: state.turnOutcome };
+      observeTurnOutcome(probe, trailingEvent, transport.transport);
+      effectiveTurnOutcome = probe.turnOutcome;
     }
 
     return {
@@ -371,6 +466,10 @@ function inspectLog(filePath, transport) {
         ? state.commandRun : null,
       scanComplete:
         state.hasThreadStarted || state.offset >= scanTargetSize,
+      turnOutcome: state.offset >= stat.size ? effectiveTurnOutcome : null,
+      progressCount: state.progressCount,
+      hasNonProgressTail: state.hasNonProgressTail,
+      lastProgressEventMs: state.lastProgressEventMs,
     };
   } finally {
     fs.closeSync(descriptor);
@@ -411,16 +510,29 @@ function loadControlState(controlPath) {
   return null;
 }
 
-// "alive" / "dead" when the registry records a writer pid, "unknown" otherwise.
+// "alive" / "dead" when the registry records a writer pid (verified by start time when recorded), "unknown" otherwise.
 function writerPidState(registryEntry) {
   const pid = registryEntry && Number.isInteger(registryEntry.pid) ? registryEntry.pid : null;
   if (!pid || pid <= 0) return "unknown";
+  let alive = false;
   try {
     process.kill(pid, 0);
-    return "alive";
+    alive = true;
   } catch (error) {
-    return error.code === "EPERM" ? "alive" : "dead";
+    alive = error.code === "EPERM";
   }
+  if (!alive) return "dead";
+  if (Number.isFinite(registryEntry.procStartEpoch)) {
+    const actualEpoch = processStartEpoch(pid);
+    if (Number.isFinite(actualEpoch) && actualEpoch !== registryEntry.procStartEpoch) return "dead";
+  } else if (typeof registryEntry.procStart === "string" && registryEntry.procStart.trim()) {
+    const actualStart = processStart(pid);
+    if (actualStart && !sameStart(actualStart, registryEntry.procStart)) return "dead";
+    if (!actualStart) {
+      try { process.kill(pid, 0); } catch (error) { if (error.code !== "EPERM") return "dead"; }
+    }
+  }
+  return "alive";
 }
 
 function collectLatestLogs(logsDir) {
@@ -931,14 +1043,33 @@ function emitDeliveryWarnings(entry, gateAck, nowMs) {
   }
 }
 
-function checkLog(log, gateAck, report, registry, nowMs, phasePending = false) {
+function isDecisionWaitPhase(latestPhase, log, entry) {
+  if (!latestPhase) return false;
+  if (log.stat.mtimeMs > latestPhase.stat.mtimeMs + args.stallSec * 1000) return false;
+  const publishedMs = Date.parse(latestPhase.report?.publishedAt);
+  const anchorMs = Number.isFinite(publishedMs) ? Math.max(publishedMs, latestPhase.stat.mtimeMs) : latestPhase.stat.mtimeMs;
+  if (Date.parse(entry?.last_activity_at) > anchorMs) return false;
+  const { status, phase_result: result, reason } = latestPhase.report ?? {};
+  const phase = latestPhase.report?.phase ?? latestPhase.report?.capsule?.phase;
+  if (STOP_STATES.has(result) || (STOP_STATES.has(status) && (reason || !TRANSITION_RESULTS.has(result)))) return true;
+  if ((status === "green" || result === "green") && (phase ?? "ship") === "ship") return true;
+  return false;
+}
+
+function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, latestPhase = null) {
   const registryEntry = registry[log.issue];
+  if (isStopRequested(registryEntry)) {
+    commandObservations.delete(log.filePath);
+    progressObservations.delete(log.filePath);
+    return;
+  }
   const transport = workerTransport(registryEntry?.transport) ?? workerTransport("codex-cli");
   const inspection = inspectLog(log.filePath, transport);
   const { firstLine, hasJsonEvent } = inspection;
   const ageSec = Math.round((nowMs - transport.activityTime(log.stat)) / 1000);
   const inactiveSpawn = inactiveGateSpawnState(log, registryEntry, nowMs);
   const pidState = writerPidState(registryEntry);
+  const decisionWait = isDecisionWaitPhase(latestPhase, log, registryEntry);
   const commandRun = transport.runningCommandState?.(registryEntry) ?? inspection.commandRun;
   let command = commandObservations.get(log.filePath);
   const commandInspectionPending = transport.transport === "codex-cli" && inspection.caughtUp === false;
@@ -948,6 +1079,23 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false) {
   } else if (commandRun && (!command || command.run !== commandRun || command.pid !== registryEntry.pid || command.procStart !== registryEntry.procStart)) {
     command = { run: commandRun, pid: registryEntry.pid, procStart: registryEntry.procStart, since: nowMs };
     commandObservations.set(log.filePath, command);
+  }
+  let progressObs = progressObservations.get(log.filePath);
+  if (pidState !== "alive") {
+    progressObservations.delete(log.filePath);
+    progressObs = null;
+  } else if (inspection.caughtUp !== false) {
+    if (!progressObs || progressObs.pid !== registryEntry.pid || progressObs.procStart !== (registryEntry.procStart ?? null)) {
+      const initialSince = inspection.hasNonProgressTail
+        ? (Number.isFinite(inspection.lastProgressEventMs) && inspection.lastProgressEventMs <= nowMs ? inspection.lastProgressEventMs : nowMs)
+        : Math.min(nowMs, log.stat.mtimeMs);
+      progressObs = { count: inspection.progressCount, pid: registryEntry.pid, procStart: registryEntry.procStart ?? null, since: initialSince, hungHandled: false };
+      progressObservations.set(log.filePath, progressObs);
+    } else if (inspection.progressCount > progressObs.count) {
+      progressObs.count = inspection.progressCount;
+      progressObs.since = nowMs;
+      progressObs.hungHandled = false;
+    }
   }
 
   if ((transport.transport === "codex-cli" || transport.transport === "agy-cli") && registryEntry?.thread_id === null &&
@@ -1019,62 +1167,66 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false) {
     );
   }
 
-  const turn = transport.turnState?.(registryEntry);
-  if (turn && !report && !gateAck) {
-    const event = turn.status === "failed" ? "failed" : "completed-without-report";
-    const detail = `${turn.status} turn without an attempt-correlated terminal report; resume the same session for a report`;
-    if (event === "failed" || pidState === "dead") emitDeath(event, log.issue, detail, registryEntry, log.filePath, nowMs);
-    else emitEvent(event, log.issue, detail, `${event}:${log.name}`, nowMs);
-    return;
-  }
-  if (ageSec < args.stallSec) return;
-  // One fixed post-consumption window, only while the waiting command's log
-  // has not resumed. Reading the tombstone never renews consumedAt.
-  if (waitingContinuation(log, registryEntry, nowMs)) return;
-
-  // A worker that exited normally leaves a correlated report for this stage —
-  // the same fail-closed snapshot `scan` already uses for delivery — and it is
-  // at least as fresh as the log's last event, or within one stall threshold
-  // behind it (the CLI appends its final shutdown events to the log just
-  // after the worker writes the report). That is the normal advance signal,
-  // not a liveness event, so it suppresses stall and both dead branches: a
-  // completed worker's exited pid is its normal terminal state, not death.
-  // The birthtime guard keeps a prior attempt's report from masking a fresh
-  // retry log: a report older than this log file's creation belongs to an
-  // earlier attempt and proves nothing about this writer.
-  // An unconsumed usable gate-ack changes who governs suppression here.
-  // Report suppression is unbounded by construction — both operands of
-  // isFreshForLog are fixed file timestamps — so a report sitting beside an
-  // unconsumed ack would silence this worker forever, masking the gate-pause
-  // bound below and stranding an attempt after its one-shot delivery events.
-  // That pairing is precisely the one the protocol sends to reconciliation, and
-  // reconciliation needs a signal. So while such an ack is present the bounded
-  // rule decides; with no ack present, report suppression is exactly as it was.
-  // Only an ack that BELONGS to this attempt may override report suppression.
-  // readGateAck deliberately accepts an ack whose attempt has since executed —
-  // delivery needs that — so a stale ack predating this log could otherwise
-  // switch off the normal fresh-report suppression while failing the ack test
-  // just below, and a completed worker holding a perfectly good report would be
-  // reported dead on the strength of a leftover file.
-  // BELONGING governs suppression, in this override and in the branch below
-  // alike, so that any ack belonging to this attempt makes suppression bounded
-  // rather than absolute (orchestrator amendment 3 on MONO-47).
-  //
-  // Two review rounds asked for opposite predicates here and both were right
-  // about their own failure. Requiring a current pause let ordinary report
-  // suppression — which is unbounded — return the moment execution advanced the
-  // log past the ack, and the unconsumed ack/report pair then went silent
-  // forever. Requiring only belonging, with an UNBOUNDED override, reported a
-  // completed worker dead. Bounding it satisfies both: inside the bound the
-  // pair is quiet, so nothing healthy is called dead; past it an event fires,
-  // so the pair the protocol must reconcile cannot be buried. That event is a
-  // consumption boundary, never a healing or replay signal — Monitoring
-  // Protocol, gate-pause carve-out.
   const pausedOnAck =
     gateAck !== null &&
     ackBelongsToAttempt(gateAck.stat, log);
   const reportStat = report?.stat ?? null;
-  if (!pausedOnAck && reportStat !== null && isFreshForLog(reportStat, log)) return;
+  const hasFreshReport = !pausedOnAck && reportStat !== null && isFreshForLog(reportStat, log);
+  const turn = transport.turnState?.(registryEntry);
+  if (turn && !report && !gateAck && !decisionWait) {
+    const event = turn.status === "failed" ? "failed" : "completed-without-report";
+    const detail = `${turn.status} turn without an attempt-correlated terminal report; resume the same session for a report`;
+    if (event === "failed") emitDeath(event, log.issue, detail, registryEntry, log.filePath, nowMs);
+    else emitEvent(event, log.issue, detail, `${event}:${log.name}:${registryEntry?.pid ?? ""}:${registryEntry?.procStart ?? ""}`, nowMs, Infinity);
+    return;
+  }
+  const hasResumeOffsetAtEnd = Number.isFinite(registryEntry?.logOffset) && log.stat.size <= registryEntry.logOffset;
+  const completedCurrentTurn = inspection.turnOutcome === "completed" && !hasResumeOffsetAtEnd;
+  if (!turn && pidState === "dead" && completedCurrentTurn &&
+      !hasFreshReport && !gateAck && !decisionWait) {
+    const detail = `completed turn without an attempt-correlated terminal report (${log.name}); resume the same session for a report`;
+    emitEvent(
+      "completed-without-report",
+      log.issue,
+      detail,
+      `completed-without-report:${log.name}:${registryEntry?.pid ?? ""}:${registryEntry?.procStart ?? ""}`,
+      nowMs,
+      Infinity
+    );
+    return;
+  }
+  const continuationPending = registryEntry?.last_wait &&
+    !(log.stat.mtimeMs >= Date.parse(registryEntry.last_wait.consumedAt));
+  // MONO-847 (U2): live process with no real progress for 60 awake minutes (reconnect/retry
+  // errors do not reset progress) emits one advisory EVENT:long-command for inspection without
+  // sending any signal. Never kill live work on a timer.
+  if (pidState === "alive" && progressObs && !command && !commandInspectionPending &&
+      !pausedOnAck && !continuationPending && !phasePending && !decisionWait && !hasFreshReport &&
+      inspection.turnOutcome !== "completed" && !progressObs.hungHandled &&
+      nowMs - progressObs.since >= hangLimitMs) {
+    const awake = awakeWindow(progressObs.since, nowMs, powerEvents());
+    if (awake.ms >= hangLimitMs) {
+      progressObs.hungHandled = true;
+      emitEvent(
+        "long-command",
+        log.issue,
+        `log ${log.name} no progress for ${awake.text} (live pid ${registryEntry.pid}); inspect progress`,
+        `long-command:no-progress:${log.name}:${registryEntry.pid}:${registryEntry.procStart ?? ""}:${progressObs.count}`,
+        nowMs,
+        Infinity
+      );
+      return;
+    }
+  }
+  if (ageSec < args.stallSec) {
+    emittedAt.delete(`stall:${log.name}`);
+    return;
+  }
+  // One fixed post-consumption window, only while the waiting command's log
+  // has not resumed. Reading the tombstone never renews consumedAt.
+  if (waitingContinuation(log, registryEntry, nowMs)) return;
+
+  if (hasFreshReport || decisionWait) return;
 
   // The gate pause of the two-phase dispatch handshake is a contracted wait,
   // not a death: a fresh `gates-passed` ack waits for lifecycle application
@@ -1127,10 +1279,6 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false) {
     }
   }
 
-  // An unfinished protocol wait never buys another command allowance after
-  // its own deadline. Once the log continues, last_wait becomes history.
-  const continuationPending = registryEntry?.last_wait &&
-    !(log.stat.mtimeMs >= Date.parse(registryEntry.last_wait.consumedAt));
   // Catch-up may defer only ordinary classification, never a protocol deadline.
   // A large completion record must not leave a stale start in the command set.
   if (!pausedOnAck && !continuationPending && !phasePending &&
@@ -1139,19 +1287,35 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false) {
     return;
   }
   const ordinaryCommand = !pausedOnAck && !continuationPending && !phasePending ? command : null;
-  if (ordinaryCommand && nowMs - command.since < RUNNING_COMMAND_LIMIT_MS) return;
+  if (ordinaryCommand) {
+    if (nowMs - command.since < commandLimitMs) return;
+    if (awakeWindow(command.since, nowMs, powerEvents()).ms < commandLimitMs) return;
+    if (ordinaryCommand.expiredEmitted) return;
+    ordinaryCommand.expiredEmitted = true;
+    emitEvent(
+      "long-command",
+      log.issue,
+      `log ${log.name} last event ${ageSec}s ago (stall threshold ${args.stallSec}s); идёт команда дольше 60 минут`,
+      `long-command:${log.name}:${command.pid}:${command.procStart ?? ""}`,
+      nowMs,
+      Infinity
+    );
+    return;
+  }
 
-  if (pidState === "dead") {
-    emitDeath("dead", log.issue, `log ${log.name} silent for ${ageSec}s and writer pid ${registryEntry.pid} is gone`, registryEntry, log.filePath, nowMs);
-  } else if (pidState !== "alive" && ageSec >= args.stallSec * 2) {
-    emitDeath("dead", log.issue, `log ${log.name} silent for ${ageSec}s (over 2x stall threshold ${args.stallSec}s) with no writer evidence`, registryEntry, log.filePath, nowMs);
+  if (pidState === "dead" || (pidState !== "alive" && ageSec >= args.stallSec * 2)) {
+    // MONO-847 (U1): a cleanly finished turn is not a crash; emit EVENT:dead only without
+    // a completed turn (abrupt exit, truncated turn, host reboot / reused PID, or failed turn).
+    if (completedCurrentTurn) return;
+    const detail = pidState === "dead"
+      ? `log ${log.name} silent for ${ageSec}s and writer pid ${registryEntry.pid} is gone`
+      : `log ${log.name} silent for ${ageSec}s (over 2x stall threshold ${args.stallSec}s) with no writer evidence`;
+    emitDeath("dead", log.issue, detail, registryEntry, log.filePath, nowMs);
   } else {
-    if (ordinaryCommand?.expiredEmitted) return;
-    if (ordinaryCommand) ordinaryCommand.expiredEmitted = true;
     emitEvent(
       "stall",
       log.issue,
-      `log ${log.name} last event ${ageSec}s ago (stall threshold ${args.stallSec}s)${ordinaryCommand ? "; идёт команда дольше 60 минут" : ""}`,
+      `log ${log.name} last event ${ageSec}s ago (stall threshold ${args.stallSec}s)`,
       `stall:${log.name}`,
       nowMs
     );
@@ -1160,6 +1324,7 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false) {
 
 function checkRegistry(registry, nowMs) {
   for (const [issueKey, entry] of Object.entries(registry)) {
+    if (isStopRequested(entry)) continue;
     // Log-based liveness applies to managed CLI workers: desktop and
     // fallback transports have no JSONL log by design and are monitored
     // through their own runtime signals.
@@ -1374,7 +1539,11 @@ function scan() {
     if (selectedLog !== undefined) currentLogPaths.add(selectedLog.filePath);
   }
   for (const filePath of logInspectionStates.keys()) {
-    if (!currentLogPaths.has(filePath)) logInspectionStates.delete(filePath);
+    if (!currentLogPaths.has(filePath)) {
+      logInspectionStates.delete(filePath);
+      progressObservations.delete(filePath);
+      commandObservations.delete(filePath);
+    }
   }
   for (const log of latestLogs.values()) {
     // The watcher observes the active registry, not the directory's history:
@@ -1423,7 +1592,7 @@ function scan() {
     // leaves the phase unannounced so the next scan retries its publishedAt.
     if (!waitingOnPhase?.awaitingGreenShip || report?.report.status !== "green") checkReport(log, report, nowMs);
     if (!waitingOnPhase?.awaitingGreenShip) checkStop(attemptLog, registryEntry, report, waitingOnPhase?.latest ?? null, nowMs);
-    if (!waitingOnPhase?.waiting) checkLog(attemptLog, gateAck, report, registry, nowMs, waitingOnPhase?.pending);
+    if (!waitingOnPhase?.waiting) checkLog(attemptLog, gateAck, report, registry, nowMs, waitingOnPhase?.pending, waitingOnPhase?.latest ?? null);
   }
   checkRegistry(registry, nowMs);
   checkIdle(registrySnapshot, controlState, nowMs);

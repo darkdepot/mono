@@ -166,7 +166,14 @@ function assertRetired(f, result) {
   const { archive, receipt, plan } = files(f);
   assert.deepEqual(fs.readdirSync(path.join(archive, "reports")).filter(name => !name.endsWith(".lock")).sort(), [`${ISSUE}-collector-a1.log`, `${ISSUE}-phase-code.json`, `${ISSUE}-round-a1.json`]);
   assert.deepEqual(fs.readdirSync(path.join(archive, "fallback")), [`${ISSUE}-phase-preflight.json`]);
-  assert.deepEqual(readJson(path.join(archive, "entry.json")), f.entry);
+  const archived = readJson(path.join(archive, "entry.json"));
+  const { stopRequested, ...archivedRest } = archived;
+  assert.deepEqual(archivedRest, f.entry);
+  if (stopRequested) {
+    assert.equal(stopRequested.by, "retire");
+    assert.match(stopRequested.reason, /^retire:(?:retry|closeout)$/u);
+    assert.ok(Date.parse(stopRequested.at));
+  }
   const saved = readJson(receipt);
   assert.equal(saved.mode, "retry");
   assert.deepEqual(saved.left.sort(), [`fallback/${ISSUE}-phase-ship.json`, `reports/${ISSUE}-collector-a2.log`, `reports/${ISSUE}-notes.txt`]);
@@ -184,6 +191,17 @@ function assertRetired(f, result) {
 }
 function assertUnchanged(f, before) {
   assert.deepEqual(f.snapshot(), before);
+  for (const file of Object.values(files(f)).slice(1)) assert.ok(!fs.existsSync(file), file);
+}
+function assertUnchangedExceptStopRequested(f, before) {
+  const after = f.snapshot();
+  const regBefore = JSON.parse(before["root/workers.json"]);
+  const regAfter = JSON.parse(after["root/workers.json"]);
+  assert.equal(regAfter[ISSUE]?.stopRequested?.by, "retire", "retire must stamp stopRequested before signalling");
+  assert.ok(Date.parse(regAfter[ISSUE].stopRequested.at));
+  const { stopRequested: _ignored, ...restEntry } = regAfter[ISSUE];
+  assert.deepEqual({ ...regAfter, [ISSUE]: restEntry }, regBefore);
+  assert.deepEqual({ ...after, "root/workers.json": before["root/workers.json"] }, before);
   for (const file of Object.values(files(f)).slice(1)) assert.ok(!fs.existsSync(file), file);
 }
 
@@ -229,7 +247,7 @@ test("AE3 a retire process killed after the first stop and before the plan chang
   const killed = f.run({ MONO_RETIRE_CRASH: "after-first-stop" });
   assert.equal(killed.status, 2, killed.stdout + killed.stderr);
   assert.ok(await gone(f.worker.pid));
-  assertUnchanged(f, before);
+  assertUnchangedExceptStopRequested(f, before);
   assertRetired(f, f.run());
   // The retry names the worker the killed run stopped.
   assert.deepEqual(readJson(files(f).receipt).stopped, ["worker"]);
@@ -263,7 +281,7 @@ test("AE3 collector with an active check: gate killed, a reviewer that outlives 
   assert.match(result.stdout, /stopped: .*collector/u);
   assert.ok(await gone(collector.pid));
   // The collector is stopped by SIGKILL, so even its own lock in reports/ stays as it was.
-  assertUnchanged(f, before);
+  assertUnchangedExceptStopRequested(f, before);
   const done = f.run();
   assert.equal(done.status, 0, done.stdout + done.stderr);
   assert.ok(await gone(f.worker.pid));

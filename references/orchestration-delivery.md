@@ -481,10 +481,9 @@ deadline: observation, bounded scanning and restart effects can affect its timin
 `tool_result.tool_use_id` tracking. Completing one parallel command leaves the
 others pending. Process descendants alone prove no command. No log timestamp
 backdates this allowance; watcher restart starts it again. At the limit emit one
-stall marked «идёт команда дольше 60 минут», then inspect progress as usual.
-No unfinished command means ordinary stall; missing writer evidence and `dead`
-remain unchanged. A hung command that keeps writing progress still has a fresh
-log: detecting it remains outside this rule.
+`EVENT:long-command` marked «идёт команда дольше 60 минут» (without killing the running command), then inspect progress as usual.
+A live writer with no real progress (reconnection/retry errors are not progress) for 60 awake minutes (`hangSec`, default 3600) emits one advisory `EVENT:long-command` for inspection without sending any signal (the watcher never kills live work on a timer).
+Before `EVENT:dead`, the watcher distinguishes a real crash from a finished turn (`turn.completed` / Claude `result` / Agy `SUCCESS`, emitting `EVENT:completed-without-report` when no report or decision wait exists), a correlated report, a decision wait, or a process-bound intentional stop (`stopRequested` stamped and read back by `scripts/orchestrator/stop.mjs` or `retire.mjs`, cleared on resume); it never restarts workers itself and does not repeat unchanged states.
 
 A `dead` or `failed` event records its cause beside the attempt pins in
 `worker-deaths.json`. Resume all causes in the same attempt. The watcher names

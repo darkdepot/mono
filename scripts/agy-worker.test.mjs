@@ -975,9 +975,9 @@ await import(${JSON.stringify(pathToFileURL(watcher).href)});
 `);
   const run = spawnSync(process.execPath, [runner, "--root", root], { cwd: checkout, env, encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr + run.stdout);
-  assert.doesNotMatch(run.stdout.split("fixture:before-limit")[0], /EVENT:stall/);
-  assert.match(run.stdout.split("fixture:at-limit")[0], new RegExp(`EVENT:stall ${issue}.*идёт команда дольше 60 минут`));
-  assert.equal((run.stdout.match(new RegExp(`EVENT:stall ${issue}`, "g")) ?? []).length, 1);
+  assert.doesNotMatch(run.stdout.split("fixture:before-limit")[0], /EVENT:(stall|long-command)/);
+  assert.match(run.stdout.split("fixture:at-limit")[0], new RegExp(`EVENT:long-command ${issue}.*идёт команда дольше 60 минут`));
+  assert.equal((run.stdout.match(new RegExp(`EVENT:long-command ${issue}`, "g")) ?? []).length, 1);
 
   // Completing step 3 clears the running command state.
   fs.appendFileSync(log, JSON.stringify({
