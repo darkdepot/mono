@@ -966,7 +966,7 @@ const RECOVERY_READ_TOOLS = new Set([
 ]);
 
 const RECOVERY_RETRIEVE_TYPES = new Set([
-  'Project', 'Issue', 'Document', 'Team', 'Initiative', 'WorkflowState', 'ProjectUpdate',
+  'Project', 'Issue', 'Document',
 ]);
 
 function isVerifiedRecoveryRead(ev, r) {

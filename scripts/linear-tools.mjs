@@ -462,8 +462,8 @@ export const STAGE_UPDATE_ISSUE_ALLOWED_FIELDS = Object.freeze([
 function canonicalRoleKind(role) {
   if (typeof role !== 'string' || !role) return 'unknown';
   if (role === 'handoff-check') return 'handoff';
-  if (role === 'design' || role.startsWith('design-')) return 'design';
   if (role === 'scout' || role === 'linear-scout' || role.endsWith('-linear-scout')) return 'scout';
+  if (role === 'design' || role.startsWith('design-')) return 'design';
   return role;
 }
 
@@ -480,13 +480,13 @@ const ROLE_RETRIEVE_TYPES = Object.freeze({
 
 const ROLE_SEARCH_TYPES = Object.freeze({
   qa: Object.freeze([]),
-  idea: Object.freeze(['Project', 'Document', 'Team', 'Initiative', 'Issue']),
-  research: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel', 'Team', 'ProjectUpdate']),
-  discovery: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel', 'Team']),
-  design: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel', 'Team']),
-  'tech-evaluation': Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel', 'Team']),
-  handoff: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel', 'Team']),
-  scout: Object.freeze(['Project', 'Document', 'Issue', 'Initiative', 'Team', 'ProjectUpdate']),
+  idea: Object.freeze(['Project', 'Document', 'Initiative', 'Issue']),
+  research: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel', 'ProjectUpdate']),
+  discovery: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
+  design: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
+  'tech-evaluation': Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
+  handoff: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
+  scout: Object.freeze(['Project', 'Document', 'Issue', 'Initiative', 'ProjectUpdate']),
 });
 
 export function allowedRetrieveTypesForRole(role, { issueOnly = false } = {}) {
@@ -778,6 +778,7 @@ export function missingLinearTools(requiredTools, availableTools, { optionalTool
 export function readToolsForInitial(initialOp) {
   if (initialOp === 'get_project' || initialOp === 'read_project') return Object.freeze(['get_project', 'RetrieveEntities']);
   if (initialOp === 'get_issue' || initialOp === 'read_issue') return Object.freeze(['get_issue', 'RetrieveEntities']);
+  if (initialOp === 'get_document' || initialOp === 'read_document') return Object.freeze(['get_document', 'RetrieveEntities']);
   if (initialOp === 'get_team' || initialOp === 'read_team') return Object.freeze(['get_team', 'RetrieveEntities', 'ListTeams']);
   return Object.freeze([initialOp]);
 }
@@ -1517,9 +1518,64 @@ function canonicalJson(value) {
   return '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + canonicalJson(value[k])).join(',') + '}';
 }
 
+function canonicalizeEffectRef(value) {
+  if (isObj(value)) {
+    const keys = Object.keys(value);
+    if (keys.length === 1 && ['id', 'key', 'name', 'type'].includes(keys[0]) && nonempty(value[keys[0]])) {
+      return value[keys[0]];
+    }
+  }
+  return value;
+}
+
+function canonicalizePriority(value) {
+  if (typeof value === 'number') return value;
+  if (isObj(value) && typeof value.value === 'number' && Object.keys(value).length === 1) return value.value;
+  if (isObj(value) && typeof value.type === 'string' && Object.keys(value).length === 1) {
+    const map = { 'No priority': 0, Urgent: 1, High: 2, Medium: 3, Low: 4 };
+    if (Object.hasOwn(map, value.type)) return map[value.type];
+  }
+  return value;
+}
+
+function canonicalizeEstimate(value) {
+  if (typeof value === 'number') return value;
+  if (isObj(value) && typeof value.points === 'number' && Object.keys(value).length === 1) return value.points;
+  return value;
+}
+
+function copyRemainingArgs(args, skip) {
+  const out = {};
+  for (const [k, v] of Object.entries(args)) {
+    if (v === undefined || skip.has(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function assignRichTextEffect(fields, rawValue, { isPatch = false } = {}) {
+  if (isPatch) {
+    fields.bodyKind = 'patch';
+    fields.body = rawValue;
+    return;
+  }
+  const rt = extractRichTextWrite(rawValue);
+  if (rt.kind === 'full' || rt.kind === 'replace') {
+    fields.bodyKind = 'full';
+    fields.body = rt.text;
+  } else if (rt.kind === 'patch') {
+    fields.bodyKind = 'patch';
+    fields.body = rawValue;
+  } else {
+    fields.bodyKind = rt.kind;
+    fields.body = rawValue;
+  }
+}
+
 // Cross-generation canonical side-effect key so equivalent old and new Linear
-// mutations (e.g. save_comment and PostComment with the same target and body)
-// collide cleanly in retry/duplicate detection.
+// mutations (e.g. save_comment and PostComment, or save_document(content) and
+// UpdateDocument(replace)) collide cleanly in retry/duplicate detection while
+// preserving all semantically meaningful arguments (priority, assignee, labels, etc.).
 export function linearEffectKey(toolName, input = {}) {
   const bare = stripLinearPrefix(toolName);
   const args = isObj(input) ? input : {};
@@ -1527,68 +1583,82 @@ export function linearEffectKey(toolName, input = {}) {
   const norm = normalizeLinearCall(bare, args);
   const op = norm.logicalOp ?? bare;
   if (op === 'post_comment') {
-    const parent = bare === 'save_comment' && nonempty(args.parentId)
+    const fields = copyRemainingArgs(args, new Set(['target', 'projectId', 'issueId', 'documentId', 'parentId', 'body']));
+    fields.parent = bare === 'save_comment' && nonempty(args.parentId)
       ? { type: 'Comment', id: args.parentId }
       : (norm.parent ? { type: norm.parent.type, id: norm.parent.id } : null);
-    return `linear:post_comment:${canonicalJson({ parent, body: norm.body })}`;
+    if (isObj(args.target) && has(args.target, 'anchor')) fields.anchor = args.target.anchor;
+    fields.body = norm.body;
+    return `linear:post_comment:${canonicalJson(fields)}`;
   }
   if (op === 'edit_comment') {
-    return `linear:edit_comment:${canonicalJson({ id: norm.targets[0]?.id ?? null, body: norm.body })}`;
+    const fields = copyRemainingArgs(args, new Set(['id', 'comment', 'body']));
+    fields.id = norm.targets[0]?.id ?? null;
+    fields.body = norm.body;
+    return `linear:edit_comment:${canonicalJson(fields)}`;
   }
-  if (op === 'create_document') {
-    return `linear:create_document:${canonicalJson({
-      parent: norm.parent ? { type: norm.parent.type, id: norm.parent.id } : null,
-      title: args.title ?? null,
-      body: norm.body,
-    })}`;
+  if (op === 'create_document' || op === 'update_document') {
+    const fields = copyRemainingArgs(args, new Set(['id', 'document', 'project', 'issue', 'parent', 'parentDocument', 'content', 'patch']));
+    if (op === 'update_document') fields.id = norm.targets[0]?.id ?? null;
+    if (norm.parent) fields.parent = { type: norm.parent.type, id: norm.parent.id };
+    if (has(args, 'parentDocument')) fields.parentDocument = canonicalizeEffectRef(args.parentDocument);
+    if (has(args, 'content')) assignRichTextEffect(fields, args.content);
+    else if (has(args, 'patch')) assignRichTextEffect(fields, args.patch, { isPatch: true });
+    return `linear:${op}:${canonicalJson(fields)}`;
   }
-  const canonicalBodyKind = kind => (kind === 'replace' ? 'full' : kind);
-  if (op === 'update_document') {
-    return `linear:update_document:${canonicalJson({
-      id: norm.targets[0]?.id ?? null,
-      parent: norm.parent ? { type: norm.parent.type, id: norm.parent.id } : null,
-      title: args.title ?? null,
-      bodyKind: canonicalBodyKind(norm.bodyKind),
-      body: norm.body ?? args.patch ?? args.content ?? null,
-    })}`;
-  }
-  if (op === 'create_issue') {
-    return `linear:create_issue:${canonicalJson({
-      project: norm.parent?.id ?? null,
-      team: typeof args.team === 'string' ? args.team : (args.team?.id ?? args.team?.key ?? null),
-      title: args.title ?? null,
-      body: norm.body,
-    })}`;
-  }
-  if (op === 'update_issue') {
-    const state = typeof args.state === 'string' ? args.state : (args.state?.id ?? args.state?.name ?? args.state?.type ?? null);
-    return `linear:update_issue:${canonicalJson({
-      id: norm.targets[0]?.id ?? null,
-      state,
-      title: args.title ?? null,
-      bodyKind: canonicalBodyKind(norm.bodyKind),
-      body: norm.body ?? args.patch ?? args.description ?? null,
-    })}`;
+  if (op === 'create_issue' || op === 'update_issue') {
+    const fields = copyRemainingArgs(args, new Set([
+      'id', 'issue', 'project', 'team', 'state', 'assignee', 'delegate',
+      'parent', 'parentId', 'priority', 'estimate', 'description', 'patch',
+    ]));
+    if (op === 'update_issue') fields.id = norm.targets[0]?.id ?? null;
+    if (has(args, 'project')) fields.project = canonicalizeEffectRef(args.project);
+    if (has(args, 'team')) fields.team = canonicalizeEffectRef(args.team);
+    if (has(args, 'state')) fields.state = canonicalizeEffectRef(args.state);
+    if (has(args, 'assignee')) fields.assignee = canonicalizeEffectRef(args.assignee);
+    if (has(args, 'delegate')) fields.delegate = canonicalizeEffectRef(args.delegate);
+    if (has(args, 'parent') || has(args, 'parentId')) {
+      fields.parent = canonicalizeEffectRef(has(args, 'parent') ? args.parent : args.parentId);
+    }
+    if (has(args, 'priority')) fields.priority = canonicalizePriority(args.priority);
+    if (has(args, 'estimate')) fields.estimate = canonicalizeEstimate(args.estimate);
+    if (has(args, 'description')) assignRichTextEffect(fields, args.description);
+    else if (has(args, 'patch')) assignRichTextEffect(fields, args.patch, { isPatch: true });
+    return `linear:${op}:${canonicalJson(fields)}`;
   }
   if (op === 'create_project' || op === 'update_project') {
-    const status = typeof args.status === 'string' ? args.status
-      : typeof args.state === 'string' ? args.state
-      : (args.status?.id ?? args.status?.name ?? null);
-    return `linear:${op}:${canonicalJson({
-      id: norm.targets[0]?.id ?? null,
-      name: args.name ?? null,
-      status,
-      bodyKind: canonicalBodyKind(norm.bodyKind),
-      body: norm.body ?? args.patch ?? args.content ?? args.description ?? null,
-    })}`;
+    const isNewProj = bare === 'CreateProject' || bare === 'UpdateProject';
+    const fields = copyRemainingArgs(args, new Set([
+      'id', 'project', 'status', 'state', 'description', 'content', 'summary', 'patch',
+      'lead', 'leadTeam', 'priority',
+    ]));
+    if (op === 'update_project') fields.id = norm.targets[0]?.id ?? null;
+    if (has(args, 'status') || has(args, 'state')) {
+      fields.status = canonicalizeEffectRef(has(args, 'status') ? args.status : args.state);
+    }
+    if (has(args, 'lead')) fields.lead = canonicalizeEffectRef(args.lead);
+    if (has(args, 'leadTeam')) fields.leadTeam = canonicalizeEffectRef(args.leadTeam);
+    if (has(args, 'priority')) fields.priority = canonicalizePriority(args.priority);
+    if (isNewProj) {
+      if (has(args, 'content')) assignRichTextEffect(fields, args.content);
+      if (has(args, 'description')) fields.summary = args.description;
+    } else {
+      if (has(args, 'description')) assignRichTextEffect(fields, args.description);
+      else if (has(args, 'patch')) assignRichTextEffect(fields, args.patch, { isPatch: true });
+      if (has(args, 'summary')) fields.summary = args.summary;
+    }
+    return `linear:${op}:${canonicalJson(fields)}`;
   }
   if (op === 'prepare_attachment_upload' || op === 'create_attachment_from_upload') {
-    return `linear:${op}:${canonicalJson({
-      issue: norm.parent?.id ?? null,
-      filename: args.filename ?? null,
-      assetUrl: args.assetUrl ?? null,
-      title: args.title ?? null,
-    })}`;
+    const fields = copyRemainingArgs(args, new Set(['issue']));
+    fields.issue = norm.parent?.id ?? canonicalizeEffectRef(args.issue ?? null);
+    return `linear:${op}:${canonicalJson(fields)}`;
+  }
+  if (op === 'create_issue_label') {
+    const fields = copyRemainingArgs(args, new Set(['team', 'teamId', 'parent']));
+    fields.team = canonicalizeEffectRef(args.team ?? args.teamId ?? null);
+    if (has(args, 'parent')) fields.parent = canonicalizeEffectRef(args.parent);
+    return `linear:${op}:${canonicalJson(fields)}`;
   }
   return `linear:${op}:${canonicalJson(args)}`;
 }

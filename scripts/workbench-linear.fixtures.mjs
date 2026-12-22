@@ -887,6 +887,7 @@ test('new Linear MCP tool set: RetrieveEntities (identifier, URL, live shape), C
     entityName: 'Project',
     identifier: record.id,
     name: 'Demo',
+    url: record.url,
     status: { id: '2553f2cc-031b-457e-a803-b57ff16a3332', name: 'Idea' },
     leadTeam: { id: team, name: 'Q Team', key: 'Q' },
     trashed: false,
@@ -897,6 +898,7 @@ test('new Linear MCP tool set: RetrieveEntities (identifier, URL, live shape), C
     entityName: 'Document',
     title: 'PRD',
     body: '# PRD',
+    url: 'https://linear.app/test-space/document/prd',
     parent: { type: 'Project', id: project },
     trashed: false,
   };
@@ -906,12 +908,13 @@ test('new Linear MCP tool set: RetrieveEntities (identifier, URL, live shape), C
     entityName: 'Issue',
     identifier: task.id,
     title: 'Task 1',
+    url: task.url,
     project: { id: project },
     team: { id: team },
     trashed: false,
   };
 
-  // 1. Project read via RetrieveEntities using identifier AND URL matches returned UUID + leadTeam (even without url).
+  // 1. Project read via RetrieveEntities using identifier AND URL matches returned UUID, local url, and leadTeam.
   for (const inputId of [record.id, 'https://linear.app/test-space/project/demo']) {
     const s = linearScope(binding, target, 'handoff');
     const args = { entities: [{ type: 'Project', id: inputId }] };
@@ -1015,7 +1018,7 @@ test('new Linear MCP tool set: QA windowed comments, PrepareFileUpload/CreateAtt
   const assetUrl = 'https://uploads.linear.app/sample/recording.cast';
   const uploadRequest = { method: 'PUT', url: 'https://storage.googleapis.com/uploads.linear.app/sample/recording.cast?sig=1', headers: { 'Content-Type': 'application/x-asciicast' } };
   const newIssue = {
-    id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id,
+    id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url,
     project: { id: project }, team: { id: team }, trashed: false,
   };
   const qaTarget = { ...target, issue: task.id, issueId: issue };
@@ -1090,10 +1093,10 @@ test('mixed Linear MCP tool sets: old read + new write and new read + old write 
   const docId = '00000000-0000-4000-a000-000000000070';
   const commentId = '00000000-0000-4000-a000-000000000071';
   const newProj = {
-    id: project, type: 'Project', entityName: 'Project', identifier: record.id,
+    id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url,
     leadTeam: { id: team, key: 'Q' }, trashed: false,
   };
-  const newDoc = { id: docId, type: 'Document', entityName: 'Document', parent: { type: 'Project', id: project } };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: 'https://linear.app/test-space/document/mixed', parent: { type: 'Project', id: project } };
 
   // Direction 1: old read (get_project) -> new writes (PostComment, CreateDocument, UpdateProject).
   const s1 = linearScope(binding, target, 'handoff');
@@ -1119,9 +1122,9 @@ test('mixed Linear MCP tool sets: old read + new write and new read + old write 
 test('regression(astra-r1 #5): write-result checks reject wrong envelope ({document:...} on UpdateIssue), foreign Document parent.id, and trashed UpdateProject', () => {
   const otherProject = '00000000-0000-4000-a000-000000000099';
   const docId = '00000000-0000-4000-a000-000000000075';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, leadTeam: { id: team, key: 'Q' }, trashed: false };
-  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, project: { id: project }, team: { id: team }, trashed: false };
-  const newDoc = { id: docId, type: 'Document', entityName: 'Document', parent: { type: 'Project', id: project }, trashed: false };
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: 'https://linear.app/test-space/document/r1-5', parent: { type: 'Project', id: project }, trashed: false };
 
   // 1. UpdateIssue returning `{ document: ... }` envelope MUST be rejected!
   const s1 = linearScope(binding, target, 'handoff');
@@ -1145,11 +1148,11 @@ test('regression(astra-r1 #5): write-result checks reject wrong envelope ({docum
 
 test('regression(astra-r1 #6): generic RetrieveEntities, SearchEntities, and UpdateIssue enforce per-role entity types and parity with old tool lists', () => {
   const otherId = '00000000-0000-4000-a000-000000000088';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, leadTeam: { id: team, key: 'Q' }, trashed: false };
-  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, project: { id: project }, team: { id: team }, trashed: false };
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
 
   // 1. Handoff after project confirmation cannot read Notification/User via RetrieveEntities or SearchEntities (incl. Combined),
-  //    while keeping exact parity for Team, IssueLabel, and full save_issue-equivalent fields on UpdateIssue.
+  //    while keeping exact parity for Team status catalog, IssueLabel, and full save_issue-equivalent fields on UpdateIssue.
   const h = linearScope(binding, target, 'handoff');
   h.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
   h.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
@@ -1158,11 +1161,12 @@ test('regression(astra-r1 #6): generic RetrieveEntities, SearchEntities, and Upd
   assert.throws(() => h.check('SearchEntities', { entityType: 'Notification', queries: ['x'] }));
   assert.throws(() => h.check('SearchEntities', { entityType: 'Combined', queries: ['x'] }));
   assert.throws(() => h.check('SearchEntities', { entityType: 'User', queries: ['x'] }));
-  // Team and IssueLabel match old tool parity (no Team field cap, IssueLabel allowed on stage roles).
-  assert.doesNotThrow(() => h.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }] }));
+  // Team status catalog (issueStates) matches list_issue_statuses parity (including foreign team); bare Team read and Team search stay rejected.
+  assert.doesNotThrow(() => h.check('RetrieveEntities', { entities: [{ type: 'Team', id: otherId }], selectByType: { Team: { issueStates: true } } }));
+  assert.throws(() => h.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }] }));
+  assert.throws(() => h.check('SearchEntities', { entityType: 'Team', queries: ['Q'] }));
   assert.doesNotThrow(() => h.check('RetrieveEntities', { entities: [{ type: 'IssueLabel', id: otherId }] }));
   assert.doesNotThrow(() => h.check('SearchEntities', { entityType: 'IssueLabel', queries: ['bug'] }));
-  assert.doesNotThrow(() => h.check('SearchEntities', { entityType: 'Team', queries: ['Q'] }));
   // UpdateIssue accepts the full save_issue-equivalent field set (title, labels, estimate, assignee, state, description).
   assert.doesNotThrow(() => h.check('UpdateIssue', {
     issue: { id: issue }, title: 'Updated', state: { id: 's1' }, assignee: { id: otherId },
@@ -1177,14 +1181,16 @@ test('regression(astra-r1 #6): generic RetrieveEntities, SearchEntities, and Upd
   assert.throws(() => qa.check('SearchEntities', { entityType: 'Issue', queries: ['Q-1'] }));
   assert.throws(() => qa.check('UpdateIssue', { issue: { id: issue }, state: { id: 's1' } }));
 
-  // 3. Scout role stays strictly read-only and blocked from Notification; idea-linear-scout retains ListTeams parity.
+  // 3. Scout role stays strictly read-only and blocked from Notification; idea-linear-scout allows ListTeams only while creating.
   const scout = linearScope(binding, target, 'handoff-linear-scout');
   scout.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
   assert.throws(() => scout.check('RetrieveEntities', { entities: [{ type: 'Notification', id: otherId }] }));
   assert.throws(() => scout.check('PostComment', { body: 'no', target: { type: 'Project', id: project } }));
-  const ideaScout = linearScope(binding, target, 'idea-linear-scout');
-  ideaScout.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
-  assert.doesNotThrow(() => ideaScout.check('ListTeams', {}));
+  const ideaScoutCreate = linearScope(binding, { create: true }, 'idea-linear-scout');
+  assert.doesNotThrow(() => ideaScoutCreate.check('ListTeams', {}));
+  const ideaScoutWork = linearScope(binding, target, 'idea-linear-scout');
+  ideaScoutWork.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  assert.throws(() => ideaScoutWork.check('ListTeams', {}));
 });
 
 test('regression(astra-r1 #7): QA comment completeness rejects nested comments.select.body grep/limit/offset and replies truncation on both tester and parent reads', () => {
@@ -1196,7 +1202,7 @@ test('regression(astra-r1 #7): QA comment completeness rejects nested comments.s
   const assetUrl = 'https://uploads.linear.app/sample/recording.cast';
   const qaTarget = { ...target, issue: task.id, issueId: issue };
   const newIssue = {
-    id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id,
+    id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url,
     project: { id: project }, team: { id: team }, trashed: false,
   };
   const badCommentSelectors = [
@@ -1256,9 +1262,10 @@ test('regression(astra-r1 #7): QA comment completeness rejects nested comments.s
 
 test('regression(astra-r2 #5): title-only UpdateDocument rejects parent:null and silent Issue reparenting, allows explicit move, and UpdateIssue rejects ambiguous {issue,document} wrapper', () => {
   const docId = '00000000-0000-4000-a000-000000000575';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, leadTeam: { id: team, key: 'Q' }, trashed: false };
-  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, project: { id: project }, team: { id: team }, trashed: false };
-  const newDoc = { id: docId, type: 'Document', entityName: 'Document', parent: { type: 'Project', id: project }, trashed: false };
+  const docUrl = 'https://linear.app/test-space/document/r2-5';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false };
 
   const s = linearScope(binding, target, 'handoff');
   s.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
@@ -1267,30 +1274,30 @@ test('regression(astra-r2 #5): title-only UpdateDocument rejects parent:null and
 
   // 1. Title-only UpdateDocument returning parent: null MUST throw.
   assert.throws(() => s.result('UpdateDocument', { document: { id: docId }, title: 'Detached' }, {
-    id: docId, entityName: 'Document', parent: null, trashed: false,
+    id: docId, entityName: 'Document', url: docUrl, parent: null, trashed: false,
   }));
 
   // 2. Title-only UpdateDocument silently reparented to a same-project Issue MUST throw.
   assert.throws(() => s.result('UpdateDocument', { document: { id: docId }, title: 'Silent move' }, {
-    id: docId, entityName: 'Document', parent: { type: 'Issue', id: issue }, trashed: false,
+    id: docId, entityName: 'Document', url: docUrl, parent: { type: 'Issue', id: issue }, trashed: false,
   }));
 
   // 3. Title-only UpdateDocument keeping its original Project parent passes.
   assert.doesNotThrow(() => s.result('UpdateDocument', { document: { id: docId }, title: 'Same parent' }, {
-    id: docId, entityName: 'Document', parent: { type: 'Project', id: project }, trashed: false,
+    id: docId, entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false,
   }));
 
   // 4. Explicit move UpdateDocument({ document, parent: { type: 'Issue', id: issue } }) matches old save_document parity and updates tracked parent.
   assert.doesNotThrow(() => s.check('UpdateDocument', { document: { id: docId }, parent: { type: 'Issue', id: issue } }));
   assert.doesNotThrow(() => s.result('UpdateDocument', { document: { id: docId }, parent: { type: 'Issue', id: issue } }, {
-    id: docId, entityName: 'Document', parent: { type: 'Issue', id: issue }, trashed: false,
+    id: docId, entityName: 'Document', url: docUrl, parent: { type: 'Issue', id: issue }, trashed: false,
   }));
   // After explicit move to Issue, a follow-up title-only edit keeps Issue parent and rejects silent move back to Project.
   assert.doesNotThrow(() => s.result('UpdateDocument', { document: { id: docId }, title: 'Still on issue' }, {
-    id: docId, entityName: 'Document', parent: { type: 'Issue', id: issue }, trashed: false,
+    id: docId, entityName: 'Document', url: docUrl, parent: { type: 'Issue', id: issue }, trashed: false,
   }));
   assert.throws(() => s.result('UpdateDocument', { document: { id: docId }, title: 'Silent revert' }, {
-    id: docId, entityName: 'Document', parent: { type: 'Project', id: project }, trashed: false,
+    id: docId, entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false,
   }));
 
   // 5. UpdateIssue returning ambiguous `{ issue, document }` wrapper MUST throw.
@@ -1303,7 +1310,7 @@ test('regression(astra-r2 #5): title-only UpdateDocument rejects parent:null and
 test('regression(astra-r2 #6): Notification read parity for orchestrator while stage and scout reject Notification via replay without reference bypass', () => {
   const linear = 'mcp__linear__';
   const notifId = '00000000-0000-4000-a000-000000000601';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, leadTeam: { id: team, key: 'Q' }, trashed: false };
   const bundle = { binding, mode: 'work' };
   const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
 
@@ -1355,4 +1362,241 @@ test('regression(astra-r2 #6): Notification read parity for orchestrator while s
       okRes('n1', { entities: [{ id: notifId, entityName: 'Notification' }] }),
     ], { target, id: roleId, role: roleDef, bundle }), /не разрешён/u, `${roleId} replay post-confirm`);
   }
+});
+
+test('regression(astra-r3 #5): UpdateDocument rejects parentDocument:null and CreateDocument validates container parent and parentDocument independently', () => {
+  const docId = '00000000-0000-4000-a000-000000000351';
+  const unknownDocId = '00000000-0000-4000-a000-000000000352';
+  const docUrl = 'https://linear.app/test-space/document/r3-5';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false };
+
+  const s = linearScope(binding, target, 'handoff');
+  s.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  s.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+
+  // 1. UpdateDocument({ document: { id: D }, parentDocument: null }) MUST be rejected (matching main save_document parentDocument: null).
+  assert.throws(() => s.check('save_document', { id: docId, parentDocument: null }));
+  assert.throws(() => s.check('UpdateDocument', { document: { id: docId }, parentDocument: null }));
+
+  // 2. CreateDocument with only parentDocument (no container parent) MUST be rejected (matching main save_document({ parentDocument: D, title: 'X' })).
+  assert.throws(() => s.check('save_document', { parentDocument: docId, title: 'X' }));
+  assert.throws(() => s.check('CreateDocument', { parentDocument: { id: docId }, title: 'X' }));
+
+  // 3. Control: CreateDocument with BOTH container parent AND known parentDocument MUST pass (matching main save_document({ project: P, parentDocument: D, title: 'X' })).
+  assert.doesNotThrow(() => s.check('save_document', { project, parentDocument: docId, title: 'X' }));
+  assert.doesNotThrow(() => s.check('CreateDocument', { parent: { type: 'Project', id: project }, parentDocument: { id: docId }, title: 'X' }));
+
+  // 4. CreateDocument with valid container parent + unknown parentDocument MUST be rejected.
+  assert.throws(() => s.check('CreateDocument', { parent: { type: 'Project', id: project }, parentDocument: { id: unknownDocId }, title: 'X' }));
+});
+
+test('regression(astra-r3 Removal 4): Team read vs issue-status catalog parity on stages and scouts (both linearScope and replay)', () => {
+  const linear = 'mcp__linear__';
+  const foreignTeam = '00000000-0000-4000-a000-000000000341';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const bundle = { binding, mode: 'work' };
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+
+  for (const roleId of ['handoff', 'handoff-linear-scout']) {
+    const s = linearScope(binding, target, roleId);
+    s.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+
+    // Astra input 1 (wider on previous HEAD): RetrieveEntities(Team T, selectByType: { Team: { private: true } }) MUST be rejected.
+    assert.throws(() => s.check('RetrieveEntities', {
+      entities: [{ type: 'Team', id: team }],
+      selectByType: { Team: { private: true } },
+    }), /не разрешён/u, `${roleId} Team private field rejected`);
+    // Bare Team read (default summary) is also rejected after confirmation.
+    assert.throws(() => s.check('RetrieveEntities', {
+      entities: [{ type: 'Team', id: team }],
+    }), /не разрешён/u, `${roleId} bare Team read rejected`);
+
+    // Astra input 2 (stricter on previous HEAD) + control: status catalog read for foreign team F passes, matching main list_issue_statuses({ team: F }).
+    assert.doesNotThrow(() => s.check('list_issue_statuses', { team: foreignTeam }), `${roleId} old list_issue_statuses(F)`);
+    assert.doesNotThrow(() => s.check('RetrieveEntities', {
+      entities: [{ type: 'Team', id: foreignTeam }],
+      selectByType: { Team: { issueStates: true } },
+    }), `${roleId} new Team issueStates(F)`);
+    assert.doesNotThrow(() => s.check('RetrieveEntities', {
+      entities: [{ type: 'Team', id: foreignTeam }],
+      selectByType: { Team: { issueStates: true, key: true, name: true } },
+    }), `${roleId} new Team issueStates+key+name(F)`);
+  }
+
+  // Verify via replay() for handoff-linear-scout as well (no reference bypass for Team private: true).
+  const roleDef = { tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'list_issue_statuses'], optionalTools: [] };
+  const rTools = new Set(roleDef.tools);
+  const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
+  assert.throws(() => replay([
+    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    okRes('gp', { entities: [newProj] }),
+    rUse('tm', 'RetrieveEntities', { entities: [{ type: 'Team', id: team }], selectByType: { Team: { private: true } } }),
+    okRes('tm', { entities: [{ id: team, entityName: 'Team', private: true }] }),
+  ], { target, id: 'handoff-linear-scout', role: roleDef, bundle }), /не разрешён/u);
+
+  assert.doesNotThrow(() => replay([
+    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    okRes('gp', { entities: [newProj] }),
+    rUse('st', 'RetrieveEntities', { entities: [{ type: 'Team', id: foreignTeam }], selectByType: { Team: { issueStates: true } } }),
+    okRes('st', { entities: [{ id: foreignTeam, entityName: 'Team', issueStates: [{ id: 's1', name: 'Todo' }] }] }),
+  ], { target, id: 'handoff-linear-scout', role: roleDef, bundle, complete: true }));
+});
+
+test('regression(astra-r3 Removal 6): design-paper-linear-scout resolves as scout, scouts reject Team search, and idea rejects Team/ListTeams after project confirm', () => {
+  const linear = 'mcp__linear__';
+  const initId = '00000000-0000-4000-a000-000000000361';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const bundle = { binding, mode: 'work' };
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+
+  // 1. design-paper-linear-scout MUST resolve as scout (NOT design): Initiative + ProjectUpdates allowed, IssueLabel search rejected.
+  const ds = linearScope(binding, target, 'design-paper-linear-scout');
+  ds.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  assert.doesNotThrow(() => ds.check('get_initiative', { id: initId }));
+  assert.doesNotThrow(() => ds.check('get_status_updates', { type: 'project', project }));
+  assert.doesNotThrow(() => ds.check('RetrieveEntities', { entities: [{ type: 'Initiative', id: initId }] }));
+  assert.doesNotThrow(() => ds.check('ListProjectUpdates', { parent: { type: 'Project', id: project } }));
+  assert.throws(() => ds.check('list_issue_labels', { team }));
+  assert.throws(() => ds.check('SearchEntities', { entityType: 'IssueLabel', queries: ['bug'] }));
+
+  // 2. Handoff and Idea scouts MUST reject SearchEntities(Team) in both linearScope and replay().
+  for (const scoutId of ['handoff-linear-scout', 'idea-linear-scout']) {
+    const sc = linearScope(binding, target, scoutId);
+    sc.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+    assert.throws(() => sc.check('SearchEntities', { entityType: 'Team', queries: ['team'] }), /не разрешён/u, `${scoutId} SearchEntities(Team)`);
+    const roleDef = { tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'SearchEntities', linear + 'ListTeams'], optionalTools: [] };
+    const rTools = new Set(roleDef.tools);
+    const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
+    assert.throws(() => replay([
+      { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+      { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+      rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+      okRes('gp', { entities: [newProj] }),
+      rUse('st', 'SearchEntities', { entityType: 'Team', queries: ['team'] }),
+      okRes('st', { entities: [] }),
+    ], { target, id: scoutId, role: roleDef, bundle }), /не разрешён/u, `${scoutId} replay SearchEntities(Team)`);
+  }
+
+  // 3. Idea after confirming an existing project MUST reject get_team, ListTeams, and RetrieveEntities(Team).
+  const ideaWork = linearScope(binding, target, 'idea');
+  ideaWork.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  assert.throws(() => ideaWork.check('get_team', { query: 'Q' }));
+  assert.throws(() => ideaWork.check('ListTeams', { query: 'Q' }));
+  assert.throws(() => ideaWork.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }] }));
+  assert.throws(() => ideaWork.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }], selectByType: { Team: { issueStates: true } } }));
+
+  // 4. Control: Idea in creating mode STILL allows get_team, ListTeams, and RetrieveEntities(Team) for our team.
+  const ideaCreate = linearScope(binding, { create: true }, 'idea');
+  assert.doesNotThrow(() => ideaCreate.check('get_team', { query: 'Q' }));
+  assert.doesNotThrow(() => ideaCreate.check('ListTeams', { query: 'Q' }));
+  assert.doesNotThrow(() => ideaCreate.check('RetrieveEntities', { entities: [{ type: 'Team', id: 'Q' }] }));
+});
+
+test('regression(astra-r3 Removal 7): issueOnly UpdateIssue rejects parent:null (parity with main save_issue parentId:null)', () => {
+  const newIssue = {
+    id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url,
+    project: null, team: { id: team }, trashed: false,
+  };
+  const io = linearScope(binding, { issue: task.id, issueId: issue, projectId: null }, 'orchestrator');
+  io.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+
+  // Astra input: both save_issue({ id: I, parentId: null }) and UpdateIssue({ issue: { id: I }, parent: null }) MUST be rejected.
+  assert.throws(() => io.check('save_issue', { id: issue, parentId: null }));
+  assert.throws(() => io.check('UpdateIssue', { issue: { id: issue }, parent: null }));
+
+  // Control: known issue UUID as parent still passes both old and new forms.
+  assert.doesNotThrow(() => io.check('save_issue', { id: issue, parentId: issue }));
+  assert.doesNotThrow(() => io.check('UpdateIssue', { issue: { id: issue }, parent: { id: issue } }));
+});
+
+test('regression(astra-r3 Extra P1): URL/workspace and project-membership proofs remain mandatory on reads and minimal write results require full read-back', () => {
+  const linear = 'mcp__linear__';
+  const docId = '00000000-0000-4000-a000-000000000391';
+  const otherProj = '00000000-0000-4000-a000-000000000399';
+  const docUrl = 'https://linear.app/test-space/document/r3-p1';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team }], trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false };
+  const bundle = { binding, mode: 'work' };
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+
+  // 1. Project RetrieveEntities without URL MUST be rejected (matching main get_project without url).
+  const sProj = linearScope(binding, target, 'handoff');
+  assert.throws(() => sProj.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, {
+    entities: [{ id: project, type: 'Project', entityName: 'Project', identifier: record.id, teams: [{ id: team }], trashed: false }],
+  }));
+
+  // 2. Issue RetrieveEntities without URL MUST be rejected (matching main get_issue without url).
+  const sIss = linearScope(binding, target, 'handoff');
+  sIss.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  assert.throws(() => sIss.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, {
+    entities: [{ id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, project: { id: project }, team: { id: team }, trashed: false }],
+  }));
+
+  // 3. UpdateIssue returning result without `project` (or only type+UUID): call itself is NOT refused,
+  //    but scope stays unready and refuses next write / completion until a full RetrieveEntities confirms project+team+url.
+  for (const minimalIssueResult of [
+    { type: 'Issue', id: issue, identifier: task.id, team: { id: team }, url: task.url },
+    { type: 'Issue', id: issue },
+  ]) {
+    const s = linearScope(binding, target, 'handoff');
+    s.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+    s.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+    assert.doesNotThrow(() => s.result('UpdateIssue', { issue: { id: issue }, title: 'Renamed' }, minimalIssueResult));
+    assert.equal(s.ready(), false, 'UpdateIssue without full proof leaves scope unready');
+    assert.throws(() => s.check('PostComment', { body: 'before confirm', target: { type: 'Project', id: project } }), /Перечитайте созданную задачу/);
+    // Full RetrieveEntities read-back confirms membership and unlocks scope without repeating the write.
+    assert.doesNotThrow(() => s.result('RetrieveEntities', {
+      entities: [{ type: 'Issue', id: issue }],
+      selectByType: { Issue: { project: true, team: true, url: true } },
+    }, { entities: [newIssue] }));
+    assert.equal(s.ready(), true);
+    assert.doesNotThrow(() => s.check('PostComment', { body: 'after confirm', target: { type: 'Project', id: project } }));
+  }
+
+  // If the follow-up read-back for a pending UpdateIssue reveals a foreign project, it MUST throw!
+  const sForeign = linearScope(binding, target, 'handoff');
+  sForeign.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  sForeign.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+  sForeign.result('UpdateIssue', { issue: { id: issue }, title: 'Moved' }, { type: 'Issue', id: issue });
+  assert.throws(() => sForeign.result('RetrieveEntities', { entities: [{ type: 'Issue', id: issue }] }, {
+    entities: [{ ...newIssue, project: { id: otherProj } }],
+  }));
+
+  // 4. UpdateDocument returning result without URL: call itself is NOT refused, but scope stays unready
+  //    until a full RetrieveEntities(Document) with local url + parent confirms it (verified via replay complete:true too).
+  const roleDef = { tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'UpdateDocument'], optionalTools: [] };
+  const rTools = new Set(roleDef.tools);
+  const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
+  const baseDocEvents = [
+    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    okRes('gp', { entities: [newProj] }),
+    rUse('gd', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }),
+    okRes('gd', { entities: [newDoc] }),
+    rUse('ud', 'UpdateDocument', { document: { id: docId }, title: 'New title' }),
+    okRes('ud', { id: docId, entityName: 'Document', title: 'New title', parent: { type: 'Project', id: project } }),
+  ];
+  assert.throws(() => replay(baseDocEvents, { target, id: 'handoff', role: roleDef, bundle, complete: true }), /нет успешного чтения или завершения записи Linear/);
+  assert.doesNotThrow(() => replay([
+    ...baseDocEvents,
+    rUse('gd2', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }], selectByType: { Document: { url: true, parent: true } } }),
+    okRes('gd2', { entities: [newDoc] }),
+  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
+
+  // 5. Control: full UpdateIssue and UpdateDocument results with url + membership pass immediately without needing an extra read.
+  const sFull = linearScope(binding, target, 'handoff');
+  sFull.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  sFull.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+  sFull.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+  sFull.result('UpdateIssue', { issue: { id: issue }, title: 'Full' }, newIssue);
+  assert.equal(sFull.ready(), true);
+  sFull.result('UpdateDocument', { document: { id: docId }, title: 'Full' }, newDoc);
+  assert.equal(sFull.ready(), true);
 });

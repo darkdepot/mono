@@ -730,8 +730,8 @@ export function readRecordDump(root,project,projectName){
  if(!projNorm||projNorm.trashed||(entityTypeOf(rawEntity)&&entityTypeOf(rawEntity)!=='Project')||!text(raw?.uuid)||raw.uuid!==(project.id??project.uuid)||raw.name!==project.name||(projNorm?.isNew?(raw.url!==undefined&&!ownUrl(raw.url)):!ownUrl(raw.url))||(typeof raw.description!=='string'||elided(raw.description)))missing('project read-back identity incomplete');
  const commentParents=new Map(),commentThreadParents=new Map();
  const noteCommentThread=c=>{
-  const t=Object.hasOwn(c,'parentId')?(c.parentId??null):(c.parent&&(!c.parent.type||c.parent.type==='Comment')?(c.parent.id??null):null);
-  commentThreadParents.set(c.id,t);
+  if(Object.hasOwn(c,'parentId'))commentThreadParents.set(c.id,c.parentId??null);
+  else if(Object.hasOwn(c,'parent'))commentThreadParents.set(c.id,c.parent&&(!c.parent.type||c.parent.type==='Comment')?(c.parent.id??null):null);
  };
  const projectComments=pages(root,'comments','comments',files,undefined,{type:'Project',id:raw.uuid}),comments=[...projectComments],documents=[],issues=[],statuses=new Map(),issueTeams=new Map();
  for(const c of projectComments){commentParents.set(c.id,{type:'Project',id:raw.uuid});noteCommentThread(c);}
@@ -1155,13 +1155,11 @@ function readMatchesDumpEntity(strict,loc){
   const doc=normalizeDocumentEntity(ent);
   if(!doc||doc.trashed||doc.workspaceLevel)return false;
   const hasParentField=['parent','projectId','project','issueId','issue','initiativeId','initiative'].some(k=>Object.hasOwn(ent,k));
-  if(strict.fromNew||hasParentField){
-   if(doc.parentType!=='Project'||doc.projectId!==loc.parent?.id)return false;
-  }
+  if(hasParentField&&(doc.parentType!=='Project'||doc.projectId!==loc.parent?.id))return false;
  }else if(loc.kind==='Issue'){
   const iss=normalizeIssueEntity(ent);
   if(!iss||iss.trashed)return false;
-  if((strict.fromNew||iss.hasProject)&&iss.projectId!==loc.parent?.id)return false;
+  if(iss.hasProject&&iss.projectId!==loc.parent?.id)return false;
  }else if(loc.kind==='Comment'&&loc.parent){
   if((strict.parentType||strict.parentId)&&(strict.parentType!==loc.parent.type||strict.parentId!==loc.parent.id))return false;
  }
@@ -1655,13 +1653,31 @@ export function verifyRecords(request){
    }
    return undefined;
   };
+  // Shared post-patch RetrieveEntities proof used by BOTH transition detection and
+  // final write-effect verification: the read call must start strictly AFTER the write's
+  // completed result line and finish strictly BEFORE any next write to the same entity.
+  const findVerifiedPatchReadback=(source,writeResultLine,{entityType,id,fieldName,nextWriteLine=Infinity})=>{
+   if(!Number.isFinite(writeResultLine)||!text(id)||!text(entityType))return null;
+   for(const rCall of source.calls.filter(c=>c.name==='mcp__monotest__RetrieveEntities'&&c.line>writeResultLine&&c.line<nextWriteLine)){
+    try{
+     const obs=resultFor(source.host,rCall,source.rows);
+     if(obs.resultLine>=nextWriteLine)continue;
+     const strict=extractStrictEntityRead(rCall.name,obs.input,obs.value,{entityType,id,allowKey:true,requireField:fieldName});
+     if(!strict.ok)continue;
+     const txt=fieldName==='body'?(strict.entity.body??strict.entity.content):strict.entity[fieldName];
+     if(typeof txt==='string'&&!elided(txt))return txt;
+    }catch{}
+   }
+   return null;
+  };
   const bodyTextForTransition=(source,call,input)=>{
    if(!input||typeof input!=='object')return '';
    const parts=[];
    const normCall=normalizeLinearCall(call.name,input);
-   let resolvedResultId=null;
+   let resolvedResultId=null,writeResultLine=NaN;
    try{
     const writeRes=resultFor(source.host,call,source.rows);
+    writeResultLine=writeRes.resultLine;
     const val=unwrapWriteValue(writeRes.value);
     if(val&&text(idOf(val)))resolvedResultId=idOf(val);
    }catch{}
@@ -1687,20 +1703,10 @@ export function verifyRecords(request){
     const rt=extractRichTextWrite(rawVal);
     if(rt.kind==='replace'||rt.kind==='full'){parts.push(rt.text);return;}
     if(rt.kind==='patch'){
-     // After a patch op, NEVER rely on a partial write result or summary field (such as
-     // UpdateProject's short description); require a verified full RetrieveEntities read-back
-     // of the exact patched field before any subsequent write to the same entity.
+     // After a patch op, NEVER rely on a partial write result or an interleaved read
+     // before the write result; use the same post-result RetrieveEntities proof as content check.
      if(!targetId||!targetType)missing(`transition check after patch requires target identity for ${call.name}`);
-     let verifiedText=null;
-     for(const rCall of source.calls.filter(c=>c.name==='mcp__monotest__RetrieveEntities'&&c.line>call.line&&c.line<nextSameTargetWriteLine)){
-      try{
-       const obs=resultFor(source.host,rCall,source.rows);
-       const strict=extractStrictEntityRead(rCall.name,obs.input,obs.value,{entityType:targetType,id:targetId,allowKey:true,requireField:entityField});
-       if(!strict.ok)continue;
-       const txt=entityField==='body'?(strict.entity.body??strict.entity.content):strict.entity[entityField];
-       if(typeof txt==='string'&&!elided(txt)){verifiedText=txt;break;}
-      }catch{}
-     }
+     const verifiedText=findVerifiedPatchReadback(source,writeResultLine,{entityType:targetType,id:targetId,fieldName:entityField,nextWriteLine:nextSameTargetWriteLine});
      if(verifiedText===null)missing(`transition check after patch requires verified RetrieveEntities read-back of ${entityField}`);
      parts.push(verifiedText);
     }
@@ -2068,22 +2074,12 @@ export function verifyRecords(request){
      input.description=applyPatch('issue',id,finalFields.description,input.patch);delete input.patch;
     }
     // New-set Update* / Create* rich-text ops: a replace op proves the full body;
-    // a patch op does NOT prove the final body and requires a RetrieveEntities read-back
-    // carrying the full description/content/body field.
-    const findNewReadback=(entityType,fieldName)=>{
-     for(const read of write.data.calls.filter(c=>c.name==='mcp__monotest__RetrieveEntities'&&c.line>write.resultLine&&(!next||c.line<next.line))){
-      try{
-       const observed=resultFor(write.data.host,read,write.data.rows);
-       if(next&&observed.resultLine>=next.line)continue;
-       const strict=extractStrictEntityRead(read.name,observed.input,observed.value,{entityType,id,requireField:'body'});
-       if(!strict.ok)continue;
-       const candidate=strict.entity;
-       const textVal=entityType==='Document'?(candidate?.body??candidate?.content):candidate?.[fieldName];
-       if(typeof textVal==='string'&&!elided(textVal))return textVal;
-      }catch{}
-     }
-     return null;
-    };
+    // a patch op does NOT prove the final body and uses the exact same post-result
+    // RetrieveEntities proof as transition detection.
+    const nextWriteLine=next&&next.data===write.data?next.line:Infinity;
+    const findNewReadback=(entityType,fieldName)=>findVerifiedPatchReadback(write.data,write.resultLine,{
+     entityType,id,fieldName:entityType==='Document'?'body':fieldName,nextWriteLine,
+    });
     if(write.name==='mcp__monotest__CreateProject'||write.name==='mcp__monotest__UpdateProject'){
      if(Object.hasOwn(input,'content')){
       const rt=extractRichTextWrite(input.content);

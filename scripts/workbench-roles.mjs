@@ -47,14 +47,14 @@ const designOperations = {
 
 const projectGuide = project => `В Workbench используй только встроенное подключение mcp__linear__.
 Для существующего проекта сначала вызови ToolSearch({"query":"select:mcp__linear__get_project"}) (или select:mcp__linear__RetrieveEntities в новом наборе Linear).
-Дождись схемы. Отдельно вызови get_project({"query":"${project}"}) или RetrieveEntities для Project ${project}. Дождись ответа и сверь uuid,
+Дождись схемы. Отдельно вызови get_project({"query":"${project}"}) или RetrieveEntities для Project ${project} (с selectByType для url, identifier и teams/leadTeam). Дождись ответа и сверь uuid,
 короткий ключ id/identifier, пространство из url и команду (teams/leadTeam) с поручением. До сверки не выполняй
 никаких других действий, даже чтения файла задания. Не запускай эти шаги параллельно.
 Подставь цель поручения. Пустой query запрещён. При несовпадении, нехватке данных или отсутствии нужной
 операции остановись. Для записи передавай UUID проекта и команды, не короткие ключи.
-Сразу после создания задачи перечитай её через get_issue или RetrieveEntities по возвращённому uuid и сверь также ключ задачи.
+Сразу после создания задачи (или если ответ UpdateIssue/UpdateDocument/UpdateProject не вернул url или привязку к проекту) перечитай запись через get_issue/get_document/get_project или RetrieveEntities по возвращённому uuid с url и привязкой, без повтора записи.
 До изменения задачи прочитай её через get_issue или RetrieveEntities с полями id/uuid, команды, проекта и url. До изменения
-документа прочитай get_document/RetrieveEntities, комментария — list_comments/RetrieveEntities с проверенным родителем.
+документа прочитай get_document/RetrieveEntities (с parent и url), комментария — list_comments/RetrieveEntities с проверенным родителем.
 После отказа или потери ответа сверь состояние через родителя, не повторяй создание. Назови роль и причину, предложи восстановить встроенное подключение.`;
 const creationGuide = ({ teamKey, teamId, workspace }) => `Если проекта ещё нет, сначала вызови ToolSearch({"query":"select:mcp__linear__get_team"}) (или select:mcp__linear__RetrieveEntities / select:mcp__linear__ListTeams).
 Дождись успешного ответа и только затем проверь get_team({"query":"${teamKey}"}) или RetrieveEntities(Team ${teamKey}), ключ ${teamKey} и UUID

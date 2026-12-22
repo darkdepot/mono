@@ -426,7 +426,7 @@ test('regression(astra-r1 #5 & #6): strict envelope extraction, extractStrictEnt
     assert.equal(allowedRetrieveTypesForRole(stage).has('IssueLabel'), true, `${stage} retrieve IssueLabel`);
     assert.equal(allowedRetrieveTypesForRole(stage).has('Team'), true, `${stage} retrieve Team`);
     assert.equal(allowedSearchTypesForRole(stage).has('IssueLabel'), true, `${stage} search IssueLabel`);
-    assert.equal(allowedSearchTypesForRole(stage).has('Team'), true, `${stage} search Team`);
+    assert.equal(allowedSearchTypesForRole(stage).has('Team'), false, `${stage} must not search Team (no list_teams on main)`);
   }
   assert.equal(roleAllowsLinearTool('idea-linear-scout', 'get_team', { creating: false }), true);
   assert.equal(roleAllowsLinearTool('idea-linear-scout', 'ListTeams', { creating: false }), true);
@@ -492,6 +492,53 @@ test('regression(astra-r2 #5, #9, #10): ambiguous wrappers are rejected, full an
   assert.equal(MONOTEST_WORKSPACE_PROOFS.auto.mode, 'auto');
   assert.equal(MONOTEST_WORKSPACE_PROOFS.auto.equals, 'Mono Test');
   assert.deepEqual(MONOTEST_WORKSPACE_PROOFS.auto.candidates.map(c => c.generation), ['new', 'old']);
+});
+
+test('regression(astra-r3 #6 & #9): design-*-linear-scout resolves as scout (not design), no Team search on stages/scouts, and linearEffectKey preserves all issue fields', () => {
+  const issueUuid = '00000000-0000-4000-8000-000000000521';
+  const userA = '00000000-0000-4000-8000-000000000522';
+  const userB = '00000000-0000-4000-8000-000000000523';
+
+  // #6 Removal 6: design-paper-linear-scout matches scout suffix before design prefix.
+  for (const scoutRole of ['design-paper-linear-scout', 'design-figma-linear-scout', 'design-wonder-linear-scout']) {
+    assert.equal(allowedRetrieveTypesForRole(scoutRole).has('Initiative'), true, `${scoutRole} retrieve Initiative`);
+    assert.equal(allowedRetrieveTypesForRole(scoutRole).has('ProjectUpdate'), true, `${scoutRole} retrieve ProjectUpdate`);
+    assert.equal(allowedSearchTypesForRole(scoutRole).has('IssueLabel'), false, `${scoutRole} must not search IssueLabel`);
+    assert.equal(allowedSearchTypesForRole(scoutRole).has('Team'), false, `${scoutRole} must not search Team`);
+    assert.equal(roleAllowsLinearTool(scoutRole, 'get_status_updates'), true, `${scoutRole} get_status_updates`);
+    assert.equal(roleAllowsLinearTool(scoutRole, 'ListProjectUpdates'), true, `${scoutRole} ListProjectUpdates`);
+    assert.equal(roleAllowsLinearTool(scoutRole, 'PostComment'), false, `${scoutRole} stays read-only`);
+  }
+  // Control: actual design-paper stage keeps design rights (IssueLabel search, no Initiative).
+  assert.equal(allowedSearchTypesForRole('design-paper').has('IssueLabel'), true);
+  assert.equal(allowedRetrieveTypesForRole('design-paper').has('Initiative'), false);
+  // Stages and scouts have no Team search (main lacks list_teams for them).
+  for (const r of ['idea', 'idea-linear-scout', 'handoff', 'handoff-linear-scout']) {
+    assert.equal(allowedSearchTypesForRole(r).has('Team'), false, `${r} must not search Team`);
+  }
+
+  // #9: linearEffectKey keeps priority, assignee, labels, etc., so distinct updates never collide.
+  assert.notEqual(
+    linearEffectKey('mcp__linear__save_issue', { id: issueUuid, priority: 1 }),
+    linearEffectKey('mcp__linear__save_issue', { id: issueUuid, priority: 2 }),
+  );
+  assert.notEqual(
+    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, priority: 1 }),
+    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, priority: 2 }),
+  );
+  assert.notEqual(
+    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, assignee: { id: userA } }),
+    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, assignee: { id: userB } }),
+  );
+  // Control: semantically equivalent old/new calls with matching fields STILL collide.
+  assert.equal(
+    linearEffectKey('mcp__linear__save_issue', { id: issueUuid, priority: 1, assignee: userA }),
+    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, priority: 1, assignee: { id: userA } }),
+  );
+  assert.equal(
+    linearEffectKey('mcp__linear__save_issue', { id: issueUuid, priority: 1 }),
+    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, priority: { type: 'Urgent' } }),
+  );
 });
 
 test('regression(astra-r1 #14): codex-gpt-rights-evidence linearTarget pins single UUID, rejects trashed/conflicting entities and nested comment truncation', () => {

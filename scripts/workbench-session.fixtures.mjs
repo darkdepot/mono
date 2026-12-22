@@ -5375,6 +5375,7 @@ test('new Linear MCP tool set end-to-end: before/hook/after with RetrieveEntitie
     name: 'Demo',
     status: { id: '2553f2cc-031b-457e-a803-b57ff16a3332', name: 'Idea' },
     leadTeam: { id: team, name: 'Q Team', key: 'Q' },
+    url: record.url,
     trashed: false,
   };
   const newIssue = {
@@ -5385,6 +5386,7 @@ test('new Linear MCP tool set end-to-end: before/hook/after with RetrieveEntitie
     title: 'Task 1',
     project: { id: project },
     team: { id: team },
+    url: task.url,
     trashed: false,
   };
   const newOnlyTools = role => role.tools.filter(name => name.startsWith('mcp__') && (!name.startsWith(linear) || /^mcp__linear__[A-Z]/.test(name)));

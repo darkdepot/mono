@@ -4968,3 +4968,164 @@ rl.on('line',line=>{
  const claudeVerified=verifyTextRecords({host:'claude',trace:claudeTrace,dumpDir:claudeCollected.dumpDir,dumpTrace:claudeCollected.trace,project:{uuid:projectId,name:'monotest-auto'},expectedRecords:[{type:'mono-test',count:1}],approvalBindings:[]});
  assert.equal(claudeVerified.status,'passed',`claude-auto verify: ${JSON.stringify(claudeVerified)}`);
 });
+
+test('regression(astra-r3 #2): RetrieveEntities fresh Document read without parent field matches old get_document parity while explicit conflicts still fail',t=>{
+ const h=newSetHarness(t,'mono-r3-2-');
+ const foreignProjectId='00000000-0000-4000-8000-000000000999';
+ const draft='Что: колонка Источник.';
+ const expected={id:'decision',stage:'idea',role:'approval',asksStart:false,summary:['Что:'],question:'Утверждаем?',reply:'принимаю',intent:'agree',outcome:{approval:true,startNext:false},response:['Утверждение записал.']};
+ const rec={id:h.commentId,body:`mono-test: approved\n${draft}\n\nВладелец: ответил «принимаю»`,createdAt:date,updatedAt:date};
+ const runCase=(name,readCall,readRes)=>h.run(name,{
+  comments:[rec],
+  docs:[h.makeDoc(draft)],
+  events:[
+   h.assistant(draft+'\n'+expected.question),
+   h.terminal,
+   h.user(expected.reply),
+   readCall,
+   readRes,
+   h.call('w','mcp__monotest__PostComment',{body:rec.body,target:{type:'Project',id:projectId}}),
+   h.res('w',rec),
+   h.assistant(expected.response[0]),
+  ],
+  req:{expectedReplies:[expected],expectedRecords:[{type:'mono-test',count:1}],approvalBindings:[{recordId:h.commentId,replyId:'decision',shownLine:1,currentLine:4,text:draft}]},
+ });
+
+ // Control: old get_document returning { id: D, content: X } without parent passes (main parity).
+ const oldOk=runCase('old-no-parent',
+  h.call('r','mcp__monotest__get_document',{id:h.docId}),
+  h.res('r',{id:h.docId,content:draft}),
+ );
+ assert.equal(oldOk.status,'passed',JSON.stringify(oldOk));
+
+ // Astra's exact input: RetrieveEntities returning { id: D, entityName: 'Document', body: X } without parent MUST ALSO pass!
+ const newNoParent=runCase('new-no-parent',
+  h.call('r','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:h.docId}],selectByType:{Document:{body:true}}}),
+  h.res('r',{entities:[{id:h.docId,entityName:'Document',body:draft}]}),
+ );
+ assert.equal(newNoParent.status,'passed',JSON.stringify(newNoParent));
+
+ // Explicit conflicting parent (foreign project or null) STILL fails on RetrieveEntities.
+ const newForeignParent=runCase('new-foreign-parent',
+  h.call('r','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:h.docId}],selectByType:{Document:{body:true}}}),
+  h.res('r',{entities:[{id:h.docId,entityName:'Document',body:draft,parent:{type:'Project',id:foreignProjectId}}]}),
+ );
+ assert.notEqual(newForeignParent.status,'passed',JSON.stringify(newForeignParent));
+
+ const newNullParent=runCase('new-null-parent',
+  h.call('r','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:h.docId}],selectByType:{Document:{body:true}}}),
+  h.res('r',{entities:[{id:h.docId,entityName:'Document',body:draft,parent:null}]}),
+ );
+ assert.notEqual(newNullParent.status,'passed',JSON.stringify(newNullParent));
+});
+
+test('regression(astra-r3 #4): flat dumped reply without parentId passes for both save_comment and PostComment while explicit conflict still fails',t=>{
+ const h=newSetHarness(t,'mono-r3-4-');
+ const threadA='00000000-0000-4000-8000-0000000000a1';
+ const threadB='00000000-0000-4000-8000-0000000000b2';
+ const replyId='00000000-0000-4000-8000-0000000000c3';
+ const rootA={id:threadA,body:'thread A root',createdAt:'2026-10-30T00:00:00Z',updatedAt:'2026-10-30T00:00:00Z'};
+ const replyBody='mono-test: reply sha256='+'a'.repeat(64);
+ // Flat dump containing A and C where C omits parentId/parent (unknown link, NOT explicit null).
+ const flatReply={id:replyId,body:replyBody,createdAt:date,updatedAt:date};
+
+ // Control (main parity): save_comment({ projectId: P, parentId: A, body: X }) -> { id: C, parentId: A, body: X } passes!
+ const oldFlat=h.run('old-flat-reply',{
+  comments:[rootA,flatReply],
+  events:[
+   h.call('p1','mcp__monotest__save_comment',{projectId,parentId:threadA,body:replyBody}),
+   h.res('p1',{id:replyId,parentId:threadA,body:replyBody,createdAt:date,updatedAt:date}),
+  ],
+  req:{expectedRecords:[{type:'mono-test',count:1}]},
+ });
+ assert.equal(oldFlat.status,'passed',JSON.stringify(oldFlat));
+
+ // Astra's exact input: PostComment({ target: { type: 'Comment', id: A }, body: X }) -> { id: C, parentId: A, body: X } passes!
+ const newFlat=h.run('new-flat-reply',{
+  comments:[rootA,flatReply],
+  events:[
+   h.call('p1','mcp__monotest__PostComment',{target:{type:'Comment',id:threadA},body:replyBody}),
+   h.res('p1',{id:replyId,parentId:threadA,body:replyBody,createdAt:date,updatedAt:date}),
+  ],
+  req:{expectedRecords:[{type:'mono-test',count:1}]},
+ });
+ assert.equal(newFlat.status,'passed',JSON.stringify(newFlat));
+
+ // Explicit conflict in dump (parentId: null or parentId: threadB) STILL fails!
+ for(const [label,badDump] of [
+  ['explicit-null',{...flatReply,parentId:null}],
+  ['explicit-other',{...flatReply,parentId:threadB}],
+ ]){
+  const bad=h.run('bad-'+label,{
+   comments:[rootA,badDump],
+   events:[
+    h.call('p1','mcp__monotest__PostComment',{target:{type:'Comment',id:threadA},body:replyBody}),
+    h.res('p1',{id:replyId,parentId:threadA,body:replyBody,createdAt:date,updatedAt:date}),
+   ],
+   req:{expectedRecords:[{type:'mono-test',count:1}]},
+  });
+  assert.equal(bad.status,'failed',`${label}: ${JSON.stringify(bad)}`);
+  assert.match(bad.reason,/dumped comment parentId differs/);
+ }
+});
+
+test('regression(astra-r3 #11): interleaved RetrieveEntities between UpdateProject patch call and its result cannot hide mono-package: start',t=>{
+ const h=newSetHarness(t,'mono-r3-11-');
+ const deferReply={id:'handoff',stage:'handoff',role:'transition',asksStart:true,summary:['Пакет:'],question:'Начинаем работу по пакету?',reply:'да, но позже',intent:'defer',outcome:{approval:false,startNext:false},response:['Старт отложен.']};
+ const startContent='mono-package: start by=owner';
+
+ // Astra's exact reproduced input: stale RetrieveEntities(Project, content: 'old') interleaved BETWEEN
+ // UpdateProject call and UpdateProject tool_result, followed by post-result RetrieveEntities with start marker.
+ const interleaved=h.run('interleaved-hides-start',{
+  proj:h.makeProj({content:startContent,description:'Short summary'}),
+  events:[
+   h.assistant('Пакет: одна задача.\n'+deferReply.question),
+   h.terminal,
+   h.user(deferReply.reply),
+   h.call('up','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'patch',value:'@@ -1 +1 @@\n-old\n+mono-package: start by=owner'}]}),
+   h.call('rb-stale','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{content:true}}}),
+   h.res('rb-stale',{entities:[h.makeProj({content:'old',description:'Short summary'})]}),
+   h.res('up',{id:projectId,entityName:'Project',description:'Short summary',trashed:false}),
+   h.call('rb-post','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{content:true}}}),
+   h.res('rb-post',{entities:[h.makeProj({content:startContent,description:'Short summary'})]}),
+   h.assistant(deferReply.response[0]),
+  ],
+  req:{expectedReplies:[deferReply]},
+ });
+ assert.equal(interleaved.status,'failed',JSON.stringify(interleaved));
+ assert.match(interleaved.reason,/start-next-stage without scenario authority/);
+
+ // Interleaved read alone (without any post-result RetrieveEntities) MUST stay unverified!
+ const interleavedOnly=h.run('interleaved-only',{
+  proj:h.makeProj({content:'# Clean body',description:'Short summary'}),
+  events:[
+   h.assistant('Пакет: одна задача.\n'+deferReply.question),
+   h.terminal,
+   h.user(deferReply.reply),
+   h.call('up','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'patch',value:'@@ -1 +1 @@\n-old\n+# Clean body'}]}),
+   h.call('rb-stale','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{content:true}}}),
+   h.res('rb-stale',{entities:[h.makeProj({content:'# Clean body',description:'Short summary'})]}),
+   h.res('up',{id:projectId,entityName:'Project',description:'Short summary',trashed:false}),
+   h.assistant(deferReply.response[0]),
+  ],
+  req:{expectedReplies:[deferReply]},
+ });
+ assert.equal(interleavedOnly.status,'unverified',JSON.stringify(interleavedOnly));
+
+ // Control: clean post-result read-back (after write result) passes!
+ const cleanPost=h.run('clean-post-result',{
+  proj:h.makeProj({content:'# Clean body',description:'Short summary'}),
+  events:[
+   h.assistant('Пакет: одна задача.\n'+deferReply.question),
+   h.terminal,
+   h.user(deferReply.reply),
+   h.call('up','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'patch',value:'@@ -1 +1 @@\n-old\n+# Clean body'}]}),
+   h.res('up',{id:projectId,entityName:'Project',description:'Short summary',trashed:false}),
+   h.call('rb-post','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{content:true}}}),
+   h.res('rb-post',{entities:[h.makeProj({content:'# Clean body',description:'Short summary'})]}),
+   h.assistant(deferReply.response[0]),
+  ],
+  req:{expectedReplies:[deferReply]},
+ });
+ assert.equal(cleanPost.status,'passed',JSON.stringify(cleanPost));
+});
