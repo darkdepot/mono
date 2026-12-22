@@ -19,13 +19,13 @@ import {
   QA_LINEAR_TOOL_NAMES,
   SCOUT_LINEAR_READ_NAMES,
   SCOUT_LINEAR_READ_OPS,
+  STAGE_UPDATE_ISSUE_ALLOWED_FIELDS,
   WORKBENCH_STAGE_EXTRA_OPS,
   WORKER_LINEAR_TOOL_NAMES,
   WORKER_OTHER_LINEAR_TOOL_NAMES,
   WORKER_WRITE_TOOL_NAMES,
   allowedRetrieveTypesForRole,
   allowedSearchTypesForRole,
-  allowedUpdateIssueFieldsForRole,
   entityTypeOf,
   equivalentLinearTools,
   extractAttachmentsField,
@@ -416,16 +416,29 @@ test('regression(astra-r1 #5 & #6): strict envelope extraction, extractStrictEnt
   assert.equal(selectionTruncatesComments({ select: { body: true, replies: { select: { body: { grep: 'x' } } } } }), true);
   assert.equal(selectionTruncatesComments({ select: { body: true, replies: { select: { body: true } } } }), false);
 
-  // Per-role restrictions for generic tools.
+  // Per-role restrictions for generic tools (exact parity with old tool lists).
+  assert.equal(allowedRetrieveTypesForRole('orchestrator'), null);
+  assert.equal(allowedSearchTypesForRole('orchestrator'), null);
   assert.equal(allowedRetrieveTypesForRole('handoff').has('Notification'), false);
   assert.equal(allowedSearchTypesForRole('handoff').has('Notification'), false);
   assert.equal(allowedSearchTypesForRole('handoff').has('Combined'), false);
+  for (const stage of ['research', 'discovery', 'design', 'tech-evaluation', 'handoff']) {
+    assert.equal(allowedRetrieveTypesForRole(stage).has('IssueLabel'), true, `${stage} retrieve IssueLabel`);
+    assert.equal(allowedRetrieveTypesForRole(stage).has('Team'), true, `${stage} retrieve Team`);
+    assert.equal(allowedSearchTypesForRole(stage).has('IssueLabel'), true, `${stage} search IssueLabel`);
+    assert.equal(allowedSearchTypesForRole(stage).has('Team'), true, `${stage} search Team`);
+  }
+  assert.equal(roleAllowsLinearTool('idea-linear-scout', 'get_team', { creating: false }), true);
+  assert.equal(roleAllowsLinearTool('idea-linear-scout', 'ListTeams', { creating: false }), true);
   assert.equal(allowedRetrieveTypesForRole('qa').has('Project'), false);
   assert.equal(allowedSearchTypesForRole('qa').size, 0);
   assert.equal(roleAllowsLinearTool('qa', 'UpdateIssue'), false);
   assert.equal(roleAllowsLinearTool('qa', 'SearchEntities'), false);
   assert.equal(roleAllowsLinearTool('handoff-linear-scout', 'PostComment'), false);
-  assert.deepEqual([...allowedUpdateIssueFieldsForRole('worker')], ['issue', 'state', 'description']);
+  // UpdateIssue preserves full save_issue-equivalent fields (no worker-only subset).
+  for (const field of ['issue', 'title', 'description', 'project', 'team', 'state', 'assignee', 'labels', 'estimate', 'parent', 'issueRelations']) {
+    assert.equal(STAGE_UPDATE_ISSUE_ALLOWED_FIELDS.includes(field), true, field);
+  }
 
   // Cross-generation effect keys and pagination stripping + workspace proofs.
   assert.equal(
@@ -438,7 +451,47 @@ test('regression(astra-r1 #5 & #6): strict envelope extraction, extractStrictEnt
   );
   assert.equal(isPinnedMonoTestWorkspaceProof(MONOTEST_WORKSPACE_PROOFS.old), true);
   assert.equal(isPinnedMonoTestWorkspaceProof(MONOTEST_WORKSPACE_PROOFS.new), true);
+  assert.equal(isPinnedMonoTestWorkspaceProof(MONOTEST_WORKSPACE_PROOFS.auto), true);
   assert.equal(isPinnedMonoTestWorkspaceProof({ ...MONOTEST_WORKSPACE_PROOFS.new, equals: 'Wrong Space' }), false);
+  assert.equal(isPinnedMonoTestWorkspaceProof({ ...MONOTEST_WORKSPACE_PROOFS.auto, candidates: [{ ...MONOTEST_WORKSPACE_PROOFS.new, equals: 'Wrong Space' }] }), false);
+});
+
+test('regression(astra-r2 #5, #9, #10): ambiguous wrappers are rejected, full and replace effect keys collide, and auto workspace proof is pinned', () => {
+  const issueUuid = '00000000-0000-4000-8000-000000000511';
+  const docUuid = '00000000-0000-4000-8000-000000000512';
+  const projUuid = '00000000-0000-4000-8000-000000000513';
+  const ambiguous = {
+    issue: { id: issueUuid, entityName: 'Issue', identifier: 'Q-1' },
+    document: { id: docUuid, entityName: 'Document', title: 'PRD' },
+  };
+  assert.deepEqual(extractEntities(ambiguous, 'Issue'), []);
+  assert.equal(unwrapSingleEntity(ambiguous, 'Issue'), null);
+  assert.deepEqual(extractEntities(ambiguous, 'Document'), []);
+  assert.equal(unwrapSingleEntity(ambiguous, 'Document'), null);
+
+  // Full string writes and single replace op arrays produce identical canonical effect keys.
+  assert.equal(
+    linearEffectKey('mcp__linear__save_document', { id: docUuid, content: 'x' }),
+    linearEffectKey('mcp__linear__UpdateDocument', { document: { id: docUuid }, content: [{ type: 'replace', value: 'x' }] }),
+  );
+  assert.equal(
+    linearEffectKey('mcp__linear__save_issue', { id: issueUuid, description: 'body' }),
+    linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, description: [{ type: 'replace', value: 'body' }] }),
+  );
+  assert.equal(
+    linearEffectKey('mcp__linear__save_project', { id: projUuid, description: 'spec' }),
+    linearEffectKey('mcp__linear__UpdateProject', { project: { id: projUuid }, content: [{ type: 'replace', value: 'spec' }] }),
+  );
+  // Patch ops still stay distinct from full/replace writes.
+  assert.notEqual(
+    linearEffectKey('mcp__linear__save_document', { id: docUuid, content: 'x' }),
+    linearEffectKey('mcp__linear__UpdateDocument', { document: { id: docUuid }, content: [{ type: 'patch', value: 'x' }] }),
+  );
+
+  // Auto workspace proof contains both pinned candidates and retains equals: 'Mono Test'.
+  assert.equal(MONOTEST_WORKSPACE_PROOFS.auto.mode, 'auto');
+  assert.equal(MONOTEST_WORKSPACE_PROOFS.auto.equals, 'Mono Test');
+  assert.deepEqual(MONOTEST_WORKSPACE_PROOFS.auto.candidates.map(c => c.generation), ['new', 'old']);
 });
 
 test('regression(astra-r1 #14): codex-gpt-rights-evidence linearTarget pins single UUID, rejects trashed/conflicting entities and nested comment truncation', () => {

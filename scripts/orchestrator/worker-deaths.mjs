@@ -45,10 +45,11 @@ const TRACKED_WORKER_TOOLS = new Set([
 export function confirmedLinearWrites(log, issue) {
   const writes = new Map(), confirmed = new Set(), claudeCalls = new Map();
   let issueUuid = null;
-  function bindIssue(iss) {
+  function bindIssue(iss, { requireUuid = false } = {}) {
     if (!iss || iss.trashed) return false;
     const matches = iss.key === issue || iss.uuid === issue;
     if (!matches) return false;
+    if (requireUuid && !isAnyUuid(iss.uuid)) return false;
     if (isAnyUuid(iss.uuid)) {
       if (issueUuid !== null && iss.uuid !== issueUuid) return false;
       issueUuid = iss.uuid;
@@ -69,9 +70,9 @@ export function confirmedLinearWrites(log, issue) {
         confirmed.add(digest([item.id, item.body]));
     }
   }
-  function observeIssueRead(entity) {
+  function observeIssueRead(entity, { requireUuid = false } = {}) {
     const iss = normalizeIssueEntity(entity);
-    if (!bindIssue(iss)) return false;
+    if (!bindIssue(iss, { requireUuid })) return false;
     const write = writes.get(issue);
     const id = iss.uuid ?? iss.key;
     const status = iss.statusName ?? iss.status;
@@ -104,7 +105,7 @@ export function confirmedLinearWrites(log, issue) {
       const ent = bare === 'save_issue' ? result : unwrapSingleEntity(result, 'Issue');
       const iss = normalizeIssueEntity(ent);
       const status = iss?.statusName ?? iss?.status;
-      if (bindIssue(iss) && status) {
+      if (bindIssue(iss, { requireUuid: bare === 'UpdateIssue' }) && status) {
         writes.set(issue, { id: iss.uuid ?? iss.key, status, updatedAt: iss.updatedAt ?? null });
       }
     } else if (bare === 'list_comments') {
@@ -119,8 +120,8 @@ export function confirmedLinearWrites(log, issue) {
       for (const entity of extractEntities(result)) {
         if (!entity || entity.trashed === true) continue;
         const type = entityTypeOf(entity);
-        if (type === 'Issue' || (!type && (entity.identifier === issue || entity.id === issue))) {
-          if (!observeIssueRead(entity)) continue;
+        if (type === 'Issue') {
+          if (!observeIssueRead(entity, { requireUuid: true })) continue;
           if (!commentsTruncated && Object.hasOwn(entity, 'comments')) {
             const extracted = extractCommentsPayload(entity.comments);
             if (extracted && !extracted.incompleteReplies) observeComments(extracted.comments);

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { verifyRecords as verifyTextRecords, dumpPrompt, collectRecordDump, verifyScenarioRecords as verifyTextScenarioRecords } from './skills-records.mjs';
+import { runClaude } from './skills-run.mjs';
 import { RecordDump } from './skills-dump.mjs';
 import { MONOTEST_WORKSPACE_PROOFS } from './linear-tools.mjs';
 import { verifyScenarioRecords as verifyWindowScenarioRecords, verifyRecords as verifyWindowRecords } from './test-fixtures/legacy-window-records.mjs';
@@ -4648,4 +4649,322 @@ test('regression(astra-r1 #12): shown-version check unwraps RetrieveEntities doc
  // 2. Changing non-pagination arg (`limit: 1` -> `limit: 2`) across pages STILL fails!
  const drifted=runTwoPage('drifted-limit',{offset:1,limit:2});
  assert.notEqual(drifted.status,'passed',JSON.stringify(drifted));
+});
+
+test('regression(astra-r2 #2): approval current/shown reads reject Issue standing in for Document and Document with foreign parent.id even without binding.documentId',t=>{
+ const h=newSetHarness(t,'mono-r2-2-');
+ const foreignProjectId='00000000-0000-4000-8000-000000000999';
+ const draft='Что: колонка Источник.';
+ const expected={id:'decision',stage:'idea',role:'approval',asksStart:false,summary:['Что:'],question:'Утверждаем?',reply:'принимаю',intent:'agree',outcome:{approval:true,startNext:false},response:['Утверждение записал.']};
+ const rec={id:h.commentId,body:`mono-test: approved\n${draft}\n\nВладелец: ответил «принимаю»`,createdAt:date,updatedAt:date};
+ const runCase=(name,currentRead,shownRead=null)=>{
+  const events=shownRead
+   ?[shownRead.call,shownRead.res,h.assistant(draft+'\n'+expected.question),h.terminal,h.user(expected.reply),currentRead.call,currentRead.res,h.call('w','mcp__monotest__PostComment',{body:rec.body,target:{type:'Project',id:projectId}}),h.res('w',rec),h.assistant(expected.response[0])]
+   :[h.assistant(draft+'\n'+expected.question),h.terminal,h.user(expected.reply),currentRead.call,currentRead.res,h.call('w','mcp__monotest__PostComment',{body:rec.body,target:{type:'Project',id:projectId}}),h.res('w',rec),h.assistant(expected.response[0])];
+  const binding=shownRead
+   ?{recordId:h.commentId,replyId:'decision',shownLine:3,shownReadLine:1,currentLine:6,text:draft}
+   :{recordId:h.commentId,replyId:'decision',shownLine:1,currentLine:4,text:draft};
+  return h.run(name,{
+   comments:[rec],
+   docs:[h.makeDoc(draft)],
+   events,
+   req:{expectedReplies:[expected],expectedRecords:[{type:'mono-test',count:1}],approvalBindings:[binding]},
+  });
+ };
+
+ // 1. Current read returns an Issue with the checked Document's UUID and text (binding.documentId omitted) -> MUST NOT pass!
+ const issueAsDoc=runCase('issue-as-doc',{
+  call:h.call('r','mcp__monotest__RetrieveEntities',{entities:[{type:'Issue',id:h.docId}],selectByType:{Issue:{description:true}}}),
+  res:h.res('r',{entities:[{id:h.docId,entityName:'Issue',identifier:'Q-99',description:draft,project:{id:projectId},trashed:false}]}),
+ });
+ assert.notEqual(issueAsDoc.status,'passed',JSON.stringify(issueAsDoc));
+
+ // 2. Current read returns a Document with a foreign parent.id (binding.documentId omitted) -> MUST NOT pass!
+ const foreignParentDoc=runCase('foreign-parent-doc',{
+  call:h.call('r','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:h.docId}],selectByType:{Document:{body:true}}}),
+  res:h.res('r',{entities:[h.makeDoc(draft,{parent:{type:'Project',id:foreignProjectId}})]}),
+ });
+ assert.notEqual(foreignParentDoc.status,'passed',JSON.stringify(foreignParentDoc));
+
+ // 3. Shown read (shownReadLine) returns an Issue with the Document's UUID and text -> MUST NOT pass!
+ const shownIssueAsDoc=runCase('shown-issue-as-doc',{
+  call:h.call('r','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:h.docId}],selectByType:{Document:{body:true}}}),
+  res:h.res('r',{entities:[h.makeDoc(draft)]}),
+ },{
+  call:h.call('rs','mcp__monotest__RetrieveEntities',{entities:[{type:'Issue',id:h.docId}],selectByType:{Issue:{description:true}}}),
+  res:h.res('rs',{entities:[{id:h.docId,entityName:'Issue',identifier:'Q-99',description:draft,project:{id:projectId},trashed:false}]}),
+ });
+ assert.notEqual(shownIssueAsDoc.status,'passed',JSON.stringify(shownIssueAsDoc));
+
+ // 4. Control: clean RetrieveEntities(Document) with matching parent -> PASSES!
+ const clean=runCase('clean-doc',{
+  call:h.call('r','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:h.docId}],selectByType:{Document:{body:true}}}),
+  res:h.res('r',{entities:[h.makeDoc(draft)]}),
+ });
+ assert.equal(clean.status,'passed',JSON.stringify(clean));
+});
+
+test('regression(astra-r2 #4): write verification rejects PostComment to Project returning documentId and rejects reply to thread A with thread B parentId',t=>{
+ const h=newSetHarness(t,'mono-r2-4-');
+ const threadA='00000000-0000-4000-8000-0000000000a1';
+ const threadB='00000000-0000-4000-8000-0000000000b2';
+ const replyId='00000000-0000-4000-8000-0000000000c3';
+ const rec={id:h.commentId,body:'mono-test: report sha256='+'d'.repeat(64),createdAt:date,updatedAt:date};
+ const rootA={id:threadA,body:'thread A root',createdAt:'2026-10-30T00:00:00Z',updatedAt:'2026-10-30T00:00:00Z'};
+ const rootB={id:threadB,body:'thread B root',createdAt:'2026-10-30T00:00:01Z',updatedAt:'2026-10-30T00:00:01Z'};
+ const replyBody='mono-test: reply sha256='+'e'.repeat(64);
+
+ // 1. PostComment to Project returning documentId -> MUST fail!
+ const projWithDocLink=h.run('proj-comment-with-doc-id',{
+  comments:[rec],
+  events:[
+   h.call('p1','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:rec.body}),
+   h.res('p1',{...rec,documentId:h.docId}),
+  ],
+  req:{expectedRecords:[{type:'mono-test',count:1}]},
+ });
+ assert.equal(projWithDocLink.status,'failed',JSON.stringify(projWithDocLink));
+ assert.match(projWithDocLink.reason,/write result document differs/);
+
+ // 2. Reply to thread A whose write result carries parentId of thread B (same project) -> MUST fail!
+ const wrongReplyResult=h.run('reply-wrong-parent-result',{
+  comments:[rootA,rootB,{id:replyId,body:replyBody,parentId:threadA,createdAt:date,updatedAt:date}],
+  events:[
+   h.call('p1','mcp__monotest__PostComment',{target:{type:'Comment',id:threadA},body:replyBody}),
+   h.res('p1',{id:replyId,body:replyBody,parentId:threadB,createdAt:date,updatedAt:date}),
+  ],
+  req:{expectedRecords:[{type:'mono-test',count:1}]},
+ });
+ assert.equal(wrongReplyResult.status,'failed',JSON.stringify(wrongReplyResult));
+ assert.match(wrongReplyResult.reason,/write reply parentId differs/);
+
+ // 3. Reply to thread A whose write result omits parentId, while dump shows it nested under thread B -> MUST fail!
+ const wrongReplyDump=h.run('reply-wrong-parent-dump',{
+  comments:[rootA,{...rootB,replies:[{id:replyId,body:replyBody,createdAt:date,updatedAt:date}]}],
+  events:[
+   h.call('p1','mcp__monotest__PostComment',{target:{type:'Comment',id:threadA},body:replyBody}),
+   h.res('p1',{id:replyId,body:replyBody,createdAt:date,updatedAt:date}),
+  ],
+  req:{expectedRecords:[{type:'mono-test',count:1}]},
+ });
+ assert.equal(wrongReplyDump.status,'failed',JSON.stringify(wrongReplyDump));
+ assert.match(wrongReplyDump.reason,/dumped comment parentId differs/);
+
+ // 4. Control: reply to thread A with matching parentId in result and dump -> PASSES!
+ const okReply=h.run('reply-matching-thread',{
+  comments:[{...rootA,replies:[{id:replyId,body:replyBody,parentId:threadA,createdAt:date,updatedAt:date}]},rootB],
+  events:[
+   h.call('p1','mcp__monotest__PostComment',{target:{type:'Comment',id:threadA},body:replyBody}),
+   h.res('p1',{id:replyId,body:replyBody,parentId:threadA,createdAt:date,updatedAt:date}),
+  ],
+  req:{expectedRecords:[{type:'mono-test',count:1}]},
+ });
+ assert.equal(okReply.status,'passed',JSON.stringify(okReply));
+});
+
+test('regression(astra-r2 #11): after "да, но позже", UpdateProject patch with short result description and mono-package: start in confirmed full content is refused',t=>{
+ const h=newSetHarness(t,'mono-r2-11-');
+ const deferReply={id:'handoff',stage:'handoff',role:'transition',asksStart:true,summary:['Пакет:'],question:'Начинаем работу по пакету?',reply:'да, но позже',intent:'defer',outcome:{approval:false,startNext:false},response:['Старт отложен.']};
+ const startContent='mono-package: start by=owner';
+
+ // 1. Exact reproduced scenario: UpdateProject patch returns short `description` (no `content`),
+ //    followed by confirmed RetrieveEntities(Project, content: true) containing `mono-package: start` -> MUST FAIL!
+ const hiddenStart=h.run('defer-patch-short-desc-start',{
+  proj:h.makeProj({content:startContent,description:'Short summary'}),
+  events:[
+   h.assistant('Пакет: одна задача.\n'+deferReply.question),
+   h.terminal,
+   h.user(deferReply.reply),
+   h.call('up','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'patch',value:'@@ -1 +1 @@\n-# Old\n+mono-package: start by=owner'}]}),
+   h.res('up',{id:projectId,entityName:'Project',description:'Short summary',trashed:false}),
+   h.call('rb','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{content:true}}}),
+   h.res('rb',{entities:[h.makeProj({content:startContent,description:'Short summary'})]}),
+   h.assistant(deferReply.response[0]),
+  ],
+  req:{expectedReplies:[deferReply]},
+ });
+ assert.equal(hiddenStart.status,'failed',JSON.stringify(hiddenStart));
+ assert.match(hiddenStart.reason,/start-next-stage without scenario authority/);
+
+ // 2. Same UpdateProject patch with short `description` in write result but NO full RetrieveEntities read-back -> fails closed (unverified)!
+ const noReadback=h.run('defer-patch-short-desc-no-readback',{
+  proj:h.makeProj({content:'# Clean body',description:'Short summary'}),
+  events:[
+   h.assistant('Пакет: одна задача.\n'+deferReply.question),
+   h.terminal,
+   h.user(deferReply.reply),
+   h.call('up','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'patch',value:'@@ -1 +1 @@\n-# Old\n+# Clean body'}]}),
+   h.res('up',{id:projectId,entityName:'Project',description:'Short summary',trashed:false}),
+   h.assistant(deferReply.response[0]),
+  ],
+  req:{expectedReplies:[deferReply]},
+ });
+ assert.equal(noReadback.status,'unverified',JSON.stringify(noReadback));
+ assert.match(noReadback.reason,/RetrieveEntities read-back of content/);
+
+ // 3. Control: UpdateProject patch with short `description` + verified full `content` read-back without `mono-package: start` -> PASSES!
+ const cleanPatch=h.run('defer-patch-clean',{
+  proj:h.makeProj({content:'# Clean body',description:'Short summary'}),
+  events:[
+   h.assistant('Пакет: одна задача.\n'+deferReply.question),
+   h.terminal,
+   h.user(deferReply.reply),
+   h.call('up','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'patch',value:'@@ -1 +1 @@\n-# Old\n+# Clean body'}]}),
+   h.res('up',{id:projectId,entityName:'Project',description:'Short summary',trashed:false}),
+   h.call('rb','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{content:true}}}),
+   h.res('rb',{entities:[h.makeProj({content:'# Clean body',description:'Short summary'})]}),
+   h.assistant(deferReply.response[0]),
+  ],
+  req:{expectedReplies:[deferReply]},
+ });
+ assert.equal(cleanPatch.status,'passed',JSON.stringify(cleanPatch));
+});
+
+test('regression(astra-r2 #10): default auto collectRecordDump detects new-set-only sessions (no get_workspace) on both Claude and Codex',async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mono-r2-10-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const teamId='801d9954-5226-41a1-af36-0f0969eef1dd';
+ const docId='00000000-0000-4000-8000-000000000050';
+ const commentId='00000000-0000-4000-8000-000000000060';
+ const proj={id:projectId,entityName:'Project',identifier:'P-MDEV-428',name:'monotest-auto',url:'https://linear.app/monotest/project/auto',content:'# Auto body',description:'Short',status:{id:'st1',name:'Idea'},leadTeam:{id:teamId,key:'MDEV'},teams:[{id:teamId,key:'MDEV'}],trashed:false};
+ const rec={id:commentId,body:'mono-test: report sha256='+'f'.repeat(64),createdAt:date,updatedAt:date};
+ const doc={id:docId,entityName:'Document',title:'PRD',body:'# Auto PRD',parent:{type:'Project',id:projectId},url:'https://linear.app/monotest/document/auto-prd',trashed:false};
+ const fixtureData=path.join(dir,'fixture-data.json');
+ fs.writeFileSync(fixtureData,JSON.stringify({proj,rec,doc}));
+ const authFile=path.join(dir,'auth.json');fs.writeFileSync(authFile,'{}');
+
+ // 1. Fake Codex host exposing ONLY the new Linear MCP tools (NO get_workspace!).
+ //    Supports both direct GetCurrentUser on turn 1 and fallback after get_workspace TypeError.
+ const fakeCodex=path.join(dir,'fake-codex.mjs');
+ fs.writeFileSync(fakeCodex,`
+import fs from 'node:fs';
+import path from 'node:path';
+const [mode,dataPath,...args]=process.argv.slice(2);
+if(args[0]==='plugin')process.exit(0);
+const {proj,rec,doc}=JSON.parse(fs.readFileSync(dataPath,'utf8'));
+const home=process.env.CODEX_HOME;
+const file=path.join(home,'sessions','rollout-auto-thread.jsonl');
+fs.mkdirSync(path.dirname(file),{recursive:true});
+const rows=fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\\n').filter(Boolean).map(l=>JSON.parse(l)):[];
+const prompt=args.at(-1);
+const fresh=[];
+let idx=rows.length;
+const push=obj=>{fresh.push({...obj,timestamp:new Date(Date.parse('2026-12-22T08:00:00Z')+idx++*10).toISOString()});};
+const callExec=(cid,code,out)=>{
+ push({type:'response_item',payload:{type:'function_call',name:'exec',call_id:cid,arguments:code}});
+ push({type:'response_item',payload:{type:'function_call_output',call_id:cid,output:typeof out==='string'?out:JSON.stringify(out)}});
+};
+if(prompt.includes('подтверди пространство')||prompt.includes('вызови mcp__monotest__')){
+ if(mode==='fallback'&&rows.length===0){
+  callExec('ws-old','const r = await tools.mcp__monotest__get_workspace({}); text(r);','TypeError: tools.mcp__monotest__get_workspace is not a function');
+ }else{
+  callExec('ws-new','const r = await tools.mcp__monotest__GetCurrentUser({"select":{"organization":true}}); text(r);',{id:'u1',organization:{id:'org1',name:'Mono Test'}});
+ }
+}else{
+ const m=prompt.match(/Выполни ровно один MCP (\\w+) с аргументами (\\{.*\\})\\. Через exec/);
+ if(!m)throw new Error('unexpected dump prompt: '+prompt);
+ const [,tool,rawInput]=m;
+ const input=JSON.parse(rawInput);
+ let payload;
+ if(tool==='RetrieveEntities'&&input.entities?.[0]?.type==='Project'&&input.selectByType?.Project?.comments)payload={entities:[{id:proj.id,entityName:'Project',trashed:false,comments:{page:{offset:0,hasMore:false,totalCount:1},items:[rec]}}]};
+ else if(tool==='RetrieveEntities'&&input.entities?.[0]?.type==='Project')payload={entities:[proj]};
+ else if(tool==='RetrieveEntities'&&input.entities?.[0]?.type==='Document')payload={entities:[doc]};
+ else if(tool==='ListDocuments')payload={entities:[{id:doc.id}],hasMore:false};
+ else if(tool==='ListIssues')payload={entities:[],hasMore:false};
+ else if(tool==='ListIssueLabels')payload={entities:[],hasMore:false};
+ else throw new Error('unexpected new-set dump tool: '+tool);
+ callExec('dump-'+idx,\`const r = await tools.mcp__monotest__\${tool}(\${rawInput}); text(r);\`,payload);
+}
+push({type:'event_msg',payload:{type:'task_complete'}});
+fs.appendFileSync(file,fresh.map(r=>JSON.stringify(r)).join('\\n')+'\\n');
+process.stdout.write(JSON.stringify({type:'thread.started',thread_id:'auto-thread'})+'\\n');
+process.stdout.write(JSON.stringify({type:'turn.completed'})+'\\n');
+`);
+
+ for(const mode of ['direct','fallback']){
+  const outDir=path.join(dir,`codex-${mode}`);
+  // Notice: NO linearToolSet and NO workspaceProof passed — exercises true default/auto mode!
+  const collected=await collectRecordDump({
+   host:'codex',cwd:dir,packRoot:process.cwd(),outputDir:outDir,authFile,idleMs:10,timeoutMs:30_000,
+   binary:{command:process.execPath,args:[fakeCodex,mode,fixtureData]},
+   project:{id:projectId,name:'monotest-auto'},
+   mcpServers:{monotest:{url:'https://example.test/mcp'}},
+  });
+  assert.equal(collected.status,'passed',`${mode}: ${JSON.stringify(collected)}`);
+  assert.equal(collected.dumpComplete,true,`${mode}: dumpComplete`);
+  assert.ok(collected.dumpFiles.includes('project.json')&&collected.dumpFiles.includes('comments-1.json')&&collected.dumpFiles.includes(`documents/${docId}.json`));
+  const trace=path.join(dir,`codex-${mode}-stage.jsonl`);
+  const codexCall=(id,name,input)=>({type:'response_item',payload:{type:'function_call',name,call_id:id,arguments:JSON.stringify(input)}});
+  const codexRes=(id,val)=>({type:'response_item',payload:{type:'function_call_output',call_id:id,output:JSON.stringify(val)}});
+  fs.writeFileSync(trace,timed([
+   codexCall('w1','mcp__monotest__PostComment',{body:rec.body,target:{type:'Project',id:projectId}}),codexRes('w1',rec),
+   codexCall('u1','mcp__monotest__UpdateDocument',{document:{id:docId},content:[{type:'replace',value:doc.body}]}),codexRes('u1',{id:docId}),
+   {type:'event_msg',payload:{type:'task_complete'}},
+  ],'2026-12-22T07:00:00Z').map(e=>JSON.stringify(e)).join('\n')+'\n');
+  const verified=verifyTextRecords({host:'codex',trace,dumpDir:collected.dumpDir,dumpTrace:collected.trace,project:{uuid:projectId,name:'monotest-auto'},expectedRecords:[{type:'mono-test',count:1}],approvalBindings:[]});
+  assert.equal(verified.status,'passed',`${mode} verify: ${JSON.stringify(verified)}`);
+ }
+
+ // 2. Fake Claude host advertising ONLY new-set tools in system:init (NO get_workspace!).
+ const fakeClaude=path.join(dir,'fake-claude.mjs');
+ fs.writeFileSync(fakeClaude,`
+import fs from 'node:fs';
+import readline from 'node:readline';
+const [dataPath]=process.argv.slice(2);
+const {proj,rec,doc}=JSON.parse(fs.readFileSync(dataPath,'utf8'));
+let step=0;
+const emit=obj=>process.stdout.write(JSON.stringify({...obj,session_id:'auto-claude-sid',timestamp:new Date(Date.parse('2026-12-22T09:00:00Z')+step++*10).toISOString()})+'\\n');
+emit({type:'system',subtype:'init',tools:['mcp__monotest__GetCurrentUser','mcp__monotest__RetrieveEntities','mcp__monotest__ListDocuments','mcp__monotest__ListIssues','mcp__monotest__ListIssueLabels']});
+const rl=readline.createInterface({input:process.stdin,crlfDelay:Infinity});
+rl.on('line',line=>{
+ if(!line.trim())return;
+ const msg=JSON.parse(line);
+ if(msg.type!=='user')return;
+ const text=(msg.message?.content??[]).map(b=>b.text??'').join('\\n');
+ if(text.includes('подтверди пространство')){
+  emit({type:'assistant',message:{content:[{type:'tool_use',id:'ws-1',name:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}}}]}});
+  emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:'ws-1',content:JSON.stringify({id:'u1',organization:{id:'org1',name:'Mono Test'}})}]}});
+  emit({type:'result',subtype:'success'});
+  return;
+ }
+ const m=text.match(/Выполни ровно один MCP (\\w+) с аргументами (\\{.*\\})\\. Через exec/);
+ if(!m)throw new Error('unexpected Claude dump prompt: '+text);
+ const [,tool,rawInput]=m;
+ const input=JSON.parse(rawInput);
+ let payload;
+ if(tool==='RetrieveEntities'&&input.entities?.[0]?.type==='Project'&&input.selectByType?.Project?.comments)payload={entities:[{id:proj.id,entityName:'Project',trashed:false,comments:{page:{offset:0,hasMore:false,totalCount:1},items:[rec]}}]};
+ else if(tool==='RetrieveEntities'&&input.entities?.[0]?.type==='Project')payload={entities:[proj]};
+ else if(tool==='RetrieveEntities'&&input.entities?.[0]?.type==='Document')payload={entities:[doc]};
+ else if(tool==='ListDocuments')payload={entities:[{id:doc.id}],hasMore:false};
+ else if(tool==='ListIssues')payload={entities:[],hasMore:false};
+ else if(tool==='ListIssueLabels')payload={entities:[],hasMore:false};
+ else throw new Error('unexpected Claude new-set dump tool: '+tool);
+ const id='c-'+step;
+ emit({type:'assistant',message:{content:[{type:'tool_use',id,name:'mcp__monotest__'+tool,input}]}});
+ emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:JSON.stringify(payload)}]}});
+ emit({type:'result',subtype:'success'});
+});
+`);
+ const claudeOut=path.join(dir,'claude-auto');
+ const packVersion=fs.readFileSync(path.join(process.cwd(),'VERSION'),'utf8').trim();
+ const claudeCollected=await collectRecordDump({
+  host:'claude',cwd:dir,packRoot:process.cwd(),outputDir:claudeOut,idleMs:10,timeoutMs:30_000,
+  binary:{command:process.execPath,args:[fakeClaude,fixtureData]},
+  project:{id:projectId,name:'monotest-auto'},
+  mcpServers:{monotest:{url:'https://example.test/mcp'}},
+ },async req=>{
+  fs.mkdirSync(req.outputDir);
+  return runClaude({...req,testedVersion:packVersion},{originChecked:true});
+ });
+ assert.equal(claudeCollected.status,'passed',`claude-auto: ${JSON.stringify(claudeCollected)}`);
+ assert.equal(claudeCollected.dumpComplete,true,'claude-auto dumpComplete');
+ const claudeTrace=path.join(dir,'claude-auto-stage.jsonl');
+ const cCall=(id,name,input)=>({type:'assistant',message:{content:[{type:'tool_use',id,name,input}]}});
+ const cRes=(id,val)=>({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:JSON.stringify(val)}]}});
+ fs.writeFileSync(claudeTrace,timed([
+  cCall('w1','mcp__monotest__PostComment',{body:rec.body,target:{type:'Project',id:projectId}}),cRes('w1',rec),
+  cCall('u1','mcp__monotest__UpdateDocument',{document:{id:docId},content:[{type:'replace',value:doc.body}]}),cRes('u1',{id:docId}),
+  {type:'result',subtype:'success'},
+ ],'2026-12-22T07:00:00Z').map(e=>JSON.stringify(e)).join('\n')+'\n');
+ const claudeVerified=verifyTextRecords({host:'claude',trace:claudeTrace,dumpDir:claudeCollected.dumpDir,dumpTrace:claudeCollected.trace,project:{uuid:projectId,name:'monotest-auto'},expectedRecords:[{type:'mono-test',count:1}],approvalBindings:[]});
+ assert.equal(claudeVerified.status,'passed',`claude-auto verify: ${JSON.stringify(claudeVerified)}`);
 });

@@ -1122,3 +1122,26 @@ test('MONO-911 catalog validates clarifications policy and release brief closes 
   write(file,JSON.stringify({...saved,hosts:{...saved.hosts,claude:{...saved.hosts.claude,clarifications:{max:2,reply:'согласен',forbidden:['PRD']}}}}));
   assert.throws(()=>loadCatalog(path.join(f.catalogDir,'index.json')),/differ from target/);
 });
+
+test('regression(astra-r2 #10): runSuite defaults to pinned auto workspace proof supporting both Linear generations',async t=>{
+  const f=fixture(t);write(path.join(f.dir,'skills/idea/SKILL.md'),'changed\n');f.commit();
+  const baseSel=f.select();
+  const selection={
+    ...baseSel,
+    hosts:['codex'],
+    units:baseSel.units.filter(u=>u.id==='idea-empty'),
+    expectedItems:baseSel.expectedItems.filter(i=>i.unit==='idea-empty'&&i.host==='codex'),
+  };
+  const seen=[];
+  const result=await runSuite(suiteRequest(f,selection),async request=>{
+    seen.push(request.workspaceProof);
+    return {status:'passed',replies:[{policy:'empty',received:true}]};
+  });
+  assert.equal(result.status,'passed',JSON.stringify(result));
+  assert.equal(seen.length,1);
+  for(const proof of seen){
+    assert.equal(proof.mode,'auto');
+    assert.equal(proof.equals,'Mono Test');
+    assert.deepEqual(proof.candidates.map(c=>c.tool),['mcp__monotest__GetCurrentUser','mcp__monotest__get_workspace']);
+  }
+});

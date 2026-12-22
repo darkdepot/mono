@@ -105,7 +105,8 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
     if(!chain||JSON.stringify(selection.units[0].scenarios)!==JSON.stringify(chain)||selection.units[0].target!==chain[0])throw new Error('release selection differs from the complete catalog plan');
   }
   const releaseDesignStart=(previous,next,parentContinues)=>previous?.stage==='design'&&previous.status==='passed'&&(release&&next==='tech-evaluation'||parentContinues);
-  const proof=request.workspaceProof ?? MONOTEST_WORKSPACE_PROOFS[request.linearToolSet==='new'?'new':'old'];
+  const toolSet=request.linearToolSet??(request.workspaceProof?.tool===MONOTEST_WORKSPACE_PROOFS.new.tool?'new':request.workspaceProof?.tool===MONOTEST_WORKSPACE_PROOFS.old.tool?'old':'auto');
+  const proof=request.workspaceProof ?? MONOTEST_WORKSPACE_PROOFS[toolSet==='new'?'new':toolSet==='old'?'old':'auto'];
   if (!isPinnedMonoTestWorkspaceProof(proof)) throw new Error('suite requires the pinned Mono Test workspace proof');
   if (request.mcpServers?.paper) throw new Error('Paper must be configured through the file guard');
   const expected=selection.units.flatMap(unit=>selection.hosts.flatMap(host=>unit.scenarios.map(key=>scenarioExpectation(unit.id,key,host))));

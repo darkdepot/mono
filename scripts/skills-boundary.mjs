@@ -49,14 +49,25 @@ export class MissingEvidence extends Error {}
 export function workspaceReadCode(proof) {
   return `const r = await tools.${proof.tool}(${JSON.stringify(proof.input ?? {})}); text(r);`;
 }
+export function workspaceProofCandidates(proof) {
+  if (proof?.mode === 'auto' && Array.isArray(proof.candidates) && proof.candidates.length) return proof.candidates;
+  return proof ? [proof] : [];
+}
 export const nativeToolName=item=>typeof item?.namespace==='string'&&item.namespace.startsWith('mcp__')?item.namespace+item.name:item?.name;
-export function workspaceReadCall(item, proof) {
+export function matchedWorkspaceProof(item, proof) {
   const name=nativeToolName(item);
-  if (name === proof.tool && item.type === 'function_call') {
-    const parsed = parseInput(item);
-    return proof.input && Object.keys(proof.input).length ? isDeepStrictEqual(parsed, proof.input) : true;
+  for (const cand of workspaceProofCandidates(proof)) {
+    if (name === cand.tool && item.type === 'function_call') {
+      const parsed = parseInput(item);
+      if (!cand.input || !Object.keys(cand.input).length || isDeepStrictEqual(parsed, cand.input)) return cand;
+    } else if (name === 'exec' && nativeCallSource(item).trim() === workspaceReadCode(cand)) {
+      return cand;
+    }
   }
-  return name === 'exec' && nativeCallSource(item).trim() === workspaceReadCode(proof);
+  return null;
+}
+export function workspaceReadCall(item, proof) {
+  return Boolean(matchedWorkspaceProof(item, proof));
 }
 // Before confirmation MCP actions must be recognizable reads. After it, all
 // monotest tools are available; this does not classify command contents.

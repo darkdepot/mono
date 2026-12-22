@@ -12,6 +12,7 @@ import {
   LINEAR_PREFIX,
   entityTypeOf,
   equivalentLinearTools,
+  isAnyUuid,
   isLinearReadTool,
   linearEffectKey,
   unwrapMcpPayload,
@@ -1003,6 +1004,18 @@ function isVerifiedRecoveryRead(ev, r) {
     validTarget = true;
   }
   if (!validTarget) return false;
+  const matchesRecoveryId = (reqId, ent) => {
+    if (!ent || typeof ent !== 'object') return false;
+    const candidates = [ent.id, ent.uuid, ent.identifier, ent.key, ent.slug, ent.url].filter(nonemptyStr);
+    if (candidates.includes(reqId)) return true;
+    if (typeof reqId === 'string' && /^https:\/\/linear\.app\//.test(reqId)) {
+      const bareUrl = reqId.split(/[?#]/, 1)[0].replace(/\/+$/, '');
+      if (typeof ent.url === 'string' && ent.url.split(/[?#]/, 1)[0].replace(/\/+$/, '') === bareUrl) return true;
+      const segs = bareUrl.split('/');
+      return candidates.some(c => segs.includes(c));
+    }
+    return false;
+  };
   const payload = unwrapMcpPayload(r.content);
   if (payload && typeof payload === 'object') {
     if (payload.error || payload.isError || payload.is_error || payload.errors?.length || payload.success === false) {
@@ -1010,11 +1023,22 @@ function isVerifiedRecoveryRead(ev, r) {
     }
     if (op === 'RetrieveEntities') {
       if (!Array.isArray(payload.entities) || payload.entities.length === 0) return false;
-      const validEntities = payload.entities.filter(e =>
-        e && typeof e === 'object' && e.trashed !== true &&
-        (!entityTypeOf(e) || RECOVERY_RETRIEVE_TYPES.has(entityTypeOf(e)))
-      );
-      if (validEntities.length === 0) return false;
+      const validEntities = payload.entities.filter(e => {
+        if (!e || typeof e !== 'object' || e.trashed === true || !isAnyUuid(e.id)) return false;
+        const actualType = entityTypeOf(e);
+        if (!actualType || !RECOVERY_RETRIEVE_TYPES.has(actualType)) return false;
+        return input.entities.some(req => req.type === actualType && matchesRecoveryId(req.id, e));
+      });
+      if (validEntities.length !== payload.entities.length) return false;
+    } else if (op === 'get_issue' || op === 'get_document') {
+      const expectedType = op === 'get_issue' ? 'Issue' : 'Document';
+      if (payload.trashed === true) return false;
+      const actualType = entityTypeOf(payload);
+      if (actualType && actualType !== expectedType) return false;
+      if ((nonemptyStr(payload.id) || nonemptyStr(payload.uuid) || nonemptyStr(payload.identifier)) &&
+          !matchesRecoveryId(input.id, payload)) {
+        return false;
+      }
     }
   }
   return true;

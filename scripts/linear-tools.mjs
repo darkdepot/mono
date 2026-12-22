@@ -450,15 +450,15 @@ export const WORKER_LINEAR_OPS = Object.freeze([
 export const WORKER_WRITE_OPS = Object.freeze(['post_comment', 'edit_comment', 'update_issue']);
 export const CODEX_REQUIRED_WORKER_OPS = Object.freeze(['read_issue', 'list_comments', 'post_comment', 'update_issue']);
 
-export const WORKER_UPDATE_ISSUE_ALLOWED_FIELDS = Object.freeze(['issue', 'state', 'description']);
 export const STAGE_UPDATE_ISSUE_ALLOWED_FIELDS = Object.freeze([
   'issue', 'title', 'description', 'project', 'team', 'state', 'assignee', 'delegate',
   'priority', 'labels', 'estimate', 'dueDate', 'links', 'parent', 'issueRelations',
 ]);
 
 // Canonical per-role Linear restrictions for generic tools (RetrieveEntities,
-// SearchEntities, UpdateIssue) so new-set tools never widen a role's rights
-// beyond the logical operations it had under the old set.
+// SearchEntities) matched 1:1 to each role's old-set tool list.
+// Orchestrator had unrestricted get_*/list_* reads on main (d24d252e), so it
+// returns null (no entity-type cap).
 function canonicalRoleKind(role) {
   if (typeof role !== 'string' || !role) return 'unknown';
   if (role === 'handoff-check') return 'handoff';
@@ -469,54 +469,39 @@ function canonicalRoleKind(role) {
 
 const ROLE_RETRIEVE_TYPES = Object.freeze({
   qa: Object.freeze(['Issue']),
-  worker: Object.freeze(['Issue', 'Team', 'WorkflowState']),
   idea: Object.freeze(['Project', 'Document', 'Team', 'Initiative', 'Issue', 'Comment']),
-  research: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'ProjectUpdate', 'Comment']),
-  discovery: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'Comment']),
-  design: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'Comment']),
-  'tech-evaluation': Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'Comment']),
-  handoff: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'Comment']),
+  research: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'IssueLabel', 'ProjectUpdate', 'Comment']),
+  discovery: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'IssueLabel', 'Comment']),
+  design: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'IssueLabel', 'Comment']),
+  'tech-evaluation': Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'IssueLabel', 'Comment']),
+  handoff: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'IssueLabel', 'Comment']),
   scout: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'Initiative', 'ProjectUpdate', 'Comment']),
-  orchestrator: Object.freeze([
-    'Project', 'Document', 'Issue', 'Team', 'WorkflowState',
-    'Initiative', 'ProjectUpdate', 'IssueLabel', 'Comment', 'User', 'ProjectMilestone',
-  ]),
 });
 
 const ROLE_SEARCH_TYPES = Object.freeze({
   qa: Object.freeze([]),
-  worker: Object.freeze([]),
-  idea: Object.freeze(['Project', 'Document', 'Initiative', 'Issue']),
-  research: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
-  discovery: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
-  design: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
-  'tech-evaluation': Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
-  handoff: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
-  scout: Object.freeze(['Project', 'Document', 'Issue', 'Initiative']),
-  orchestrator: Object.freeze(['Project', 'Document', 'Issue', 'Team', 'Initiative', 'IssueLabel', 'User']),
+  idea: Object.freeze(['Project', 'Document', 'Team', 'Initiative', 'Issue']),
+  research: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel', 'Team', 'ProjectUpdate']),
+  discovery: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel', 'Team']),
+  design: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel', 'Team']),
+  'tech-evaluation': Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel', 'Team']),
+  handoff: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel', 'Team']),
+  scout: Object.freeze(['Project', 'Document', 'Issue', 'Initiative', 'Team', 'ProjectUpdate']),
 });
 
 export function allowedRetrieveTypesForRole(role, { issueOnly = false } = {}) {
   const kind = canonicalRoleKind(role);
+  if (kind === 'orchestrator') return null;
   if (kind === 'qa') return new Set(ROLE_RETRIEVE_TYPES.qa);
-  if (kind === 'worker') return new Set(ROLE_RETRIEVE_TYPES.worker);
   if (issueOnly) return new Set(['Issue']);
   return new Set(ROLE_RETRIEVE_TYPES[kind] ?? []);
 }
 
 export function allowedSearchTypesForRole(role, { issueOnly = false } = {}) {
   const kind = canonicalRoleKind(role);
-  if (kind === 'qa' || kind === 'worker' || issueOnly) return new Set();
+  if (kind === 'orchestrator') return null;
+  if (kind === 'qa' || issueOnly) return new Set();
   return new Set(ROLE_SEARCH_TYPES[kind] ?? []);
-}
-
-export function allowedUpdateIssueFieldsForRole(role) {
-  const kind = canonicalRoleKind(role);
-  if (kind === 'worker') return WORKER_UPDATE_ISSUE_ALLOWED_FIELDS;
-  if (['research', 'discovery', 'design', 'tech-evaluation', 'handoff', 'orchestrator'].includes(kind)) {
-    return STAGE_UPDATE_ISSUE_ALLOWED_FIELDS;
-  }
-  return Object.freeze([]);
 }
 
 export function roleAllowsLinearTool(role, toolName, { creating = false } = {}) {
@@ -524,10 +509,9 @@ export function roleAllowsLinearTool(role, toolName, { creating = false } = {}) 
   const kind = canonicalRoleKind(role);
   if (kind === 'orchestrator') return isLinearReadTool(bare) || isLinearWriteTool(bare);
   if (kind === 'qa') return QA_LINEAR_TOOL_NAMES.includes(bare);
-  if (kind === 'worker') return WORKER_LINEAR_TOOL_NAMES.includes(bare);
   if (kind === 'scout') {
     if (SCOUT_LINEAR_READ_NAMES.includes(bare)) return true;
-    return creating && ['get_team', 'ListTeams'].includes(bare);
+    return (role === 'idea-linear-scout' || creating) && ['get_team', 'ListTeams'].includes(bare);
   }
   const extra = WORKBENCH_STAGE_EXTRA_OPS[kind];
   if (!extra) return false;
@@ -886,20 +870,19 @@ export function extractEntities(data, expectedType = null) {
   const alreadyEntity = isAnyUuid(payload.id) || isAnyUuid(payload.uuid) ||
     has(payload, 'entityName') || has(payload, '__typename');
   if (!alreadyEntity) {
+    const presentWrappers = [...ALL_WRAPPER_KEY_SET].filter(key => isObj(payload[key]));
     if (expectedType) {
       const expectedKey = WRAPPER_KEYS[expectedType];
+      // Strict expected envelope: reject both foreign wrappers (e.g. `{ document }`
+      // when expecting `Issue`) and ambiguous multi-wrapper envelopes (`{ issue, document }`).
+      if (presentWrappers.some(key => key !== expectedKey)) return [];
       if (expectedKey && isObj(payload[expectedKey])) {
         const wrapped = payload[expectedKey];
         return matchesExpectedType(wrapped, expectedType) ? [wrapped] : [];
       }
-      // Strict expected envelope: never fall through to a foreign wrapper key
-      // (e.g., `{ document: ... }` when expecting `Issue`).
-      for (const key of ALL_WRAPPER_KEY_SET) {
-        if (key !== expectedKey && isObj(payload[key])) return [];
-      }
     } else {
-      const wrappedKeys = [...ALL_WRAPPER_KEY_SET].filter(
-        key => isObj(payload[key]) && (isAnyUuid(payload[key].id) || isAnyUuid(payload[key].uuid))
+      const wrappedKeys = presentWrappers.filter(
+        key => isAnyUuid(payload[key].id) || isAnyUuid(payload[key].uuid)
       );
       if (wrappedKeys.length === 1) return [payload[wrappedKeys[0]]];
       if (wrappedKeys.length > 1) return [];
@@ -1104,7 +1087,7 @@ function flattenCommentItems(list, flattenReplies) {
     if (replies) {
       for (const reply of replies) {
         if (isObj(reply)) {
-          out.push(has(reply, 'parentId') ? reply : { ...reply, parentId: item.id });
+          out.push(has(reply, 'parentId') || has(reply, 'parent') ? reply : { ...reply, parentId: item.id });
         } else {
           out.push(reply);
         }
@@ -1438,7 +1421,16 @@ export function extractStrictEntityRead(toolName, input = {}, result = undefined
           return { ok: false, reason: 'truncated-selection' };
         }
         if (!recordId || ent.id === recordId) {
-          commentMatches.push({ entity: ent, parentType: parentType ?? null, parentId: parentId ?? null });
+          const actualParent = ent.projectId || ent.project?.id
+            ? { parentType: 'Project', parentId: ent.projectId ?? ent.project.id }
+            : ent.issueId || ent.issue?.id
+              ? { parentType: 'Issue', parentId: ent.issueId ?? ent.issue.id }
+              : ent.documentId || ent.document?.id
+                ? { parentType: 'Document', parentId: ent.documentId ?? ent.document.id }
+                : ent.initiativeId || ent.initiative?.id
+                  ? { parentType: 'Initiative', parentId: ent.initiativeId ?? ent.initiative.id }
+                  : { parentType: parentType ?? null, parentId: parentId ?? null };
+          commentMatches.push({ entity: ent, ...actualParent });
         }
         continue;
       }
@@ -1550,12 +1542,13 @@ export function linearEffectKey(toolName, input = {}) {
       body: norm.body,
     })}`;
   }
+  const canonicalBodyKind = kind => (kind === 'replace' ? 'full' : kind);
   if (op === 'update_document') {
     return `linear:update_document:${canonicalJson({
       id: norm.targets[0]?.id ?? null,
       parent: norm.parent ? { type: norm.parent.type, id: norm.parent.id } : null,
       title: args.title ?? null,
-      bodyKind: norm.bodyKind,
+      bodyKind: canonicalBodyKind(norm.bodyKind),
       body: norm.body ?? args.patch ?? args.content ?? null,
     })}`;
   }
@@ -1573,7 +1566,7 @@ export function linearEffectKey(toolName, input = {}) {
       id: norm.targets[0]?.id ?? null,
       state,
       title: args.title ?? null,
-      bodyKind: norm.bodyKind,
+      bodyKind: canonicalBodyKind(norm.bodyKind),
       body: norm.body ?? args.patch ?? args.description ?? null,
     })}`;
   }
@@ -1585,7 +1578,7 @@ export function linearEffectKey(toolName, input = {}) {
       id: norm.targets[0]?.id ?? null,
       name: args.name ?? null,
       status,
-      bodyKind: norm.bodyKind,
+      bodyKind: canonicalBodyKind(norm.bodyKind),
       body: norm.body ?? args.patch ?? args.content ?? args.description ?? null,
     })}`;
   }
@@ -1626,18 +1619,45 @@ export function stripLinearPaginationArgs(toolName, input = {}) {
   return rest;
 }
 
+const MONOTEST_PROOF_OLD = Object.freeze({
+  generation: 'old',
+  tool: 'mcp__monotest__get_workspace',
+  input: Object.freeze({}),
+  path: Object.freeze(['name']),
+  equals: 'Mono Test',
+});
+const MONOTEST_PROOF_NEW = Object.freeze({
+  generation: 'new',
+  tool: 'mcp__monotest__GetCurrentUser',
+  input: Object.freeze({ select: Object.freeze({ organization: true }) }),
+  path: Object.freeze(['organization', 'name']),
+  equals: 'Mono Test',
+});
 export const MONOTEST_WORKSPACE_PROOFS = Object.freeze({
-  old: Object.freeze({ tool: 'mcp__monotest__get_workspace', input: Object.freeze({}), path: Object.freeze(['name']), equals: 'Mono Test' }),
-  new: Object.freeze({ tool: 'mcp__monotest__GetCurrentUser', input: Object.freeze({ select: Object.freeze({ organization: true }) }), path: Object.freeze(['organization', 'name']), equals: 'Mono Test' }),
+  old: MONOTEST_PROOF_OLD,
+  new: MONOTEST_PROOF_NEW,
+  auto: Object.freeze({
+    mode: 'auto',
+    equals: 'Mono Test',
+    candidates: Object.freeze([MONOTEST_PROOF_NEW, MONOTEST_PROOF_OLD]),
+  }),
 });
 
 export function isPinnedMonoTestWorkspaceProof(proof) {
-  if (!isObj(proof) || proof.equals !== 'Mono Test' || !Array.isArray(proof.path)) return false;
-  if (proof.tool === MONOTEST_WORKSPACE_PROOFS.old.tool) {
+  if (!isObj(proof) || proof.equals !== 'Mono Test') return false;
+  if (proof.mode === 'auto') {
+    return Array.isArray(proof.candidates) && proof.candidates.length === 2 &&
+      proof.candidates[0]?.tool === MONOTEST_PROOF_NEW.tool &&
+      proof.candidates[1]?.tool === MONOTEST_PROOF_OLD.tool &&
+      isPinnedMonoTestWorkspaceProof(proof.candidates[0]) &&
+      isPinnedMonoTestWorkspaceProof(proof.candidates[1]);
+  }
+  if (!Array.isArray(proof.path)) return false;
+  if (proof.tool === MONOTEST_PROOF_OLD.tool) {
     return JSON.stringify(proof.path) === '["name"]' &&
       (proof.input === undefined || (isObj(proof.input) && Object.keys(proof.input).length === 0));
   }
-  if (proof.tool === MONOTEST_WORKSPACE_PROOFS.new.tool) {
+  if (proof.tool === MONOTEST_PROOF_NEW.tool) {
     return JSON.stringify(proof.path) === '["organization","name"]' &&
       isObj(proof.input) && Object.keys(proof.input).length === 1 &&
       isObj(proof.input.select) && Object.keys(proof.input.select).length === 1 &&

@@ -1857,3 +1857,49 @@ test("regression(astra-r1 #13): worker-deaths ignores RetrieveEntities comments 
   ].join("\n");
   assert.equal(confirmedLinearWrites(cleanLog, "Q-1").length, 1);
 });
+
+test("regression(astra-r2 #13): worker-deaths rejects RetrieveEntities Issue re-read with missing or invalid UUID after pinning Q-1 UUID", () => {
+  const q1Uuid = "00000000-0000-4000-a000-000000000101";
+  const updatedAt = "2026-12-22T02:00:00Z";
+  const claudePair = (id, tool, input, out) => [
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name: `mcp__linear__${tool}`, input }] } }),
+    JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: JSON.stringify(out) }] } }),
+  ].join("\n");
+
+  const pinRead = claudePair("r0", "RetrieveEntities", { entities: [{ type: "Issue", id: "Q-1" }] }, {
+    entities: [{ id: q1Uuid, identifier: "Q-1", entityName: "Issue", status: { id: "s0", name: "Todo" }, updatedAt: "2026-12-22T01:00:00Z", trashed: false }],
+  });
+  const update = claudePair("u1", "UpdateIssue", { issue: { id: q1Uuid }, state: { id: "s1" } }, {
+    id: q1Uuid, identifier: "Q-1", entityName: "Issue", status: { id: "s1", name: "In Progress" }, updatedAt,
+  });
+
+  // 1. Re-read with same identifier Q-1 but MISSING id -> ZERO confirmed progress!
+  const missingUuidLog = [
+    pinRead,
+    update,
+    claudePair("r1", "RetrieveEntities", { entities: [{ type: "Issue", id: "Q-1" }] }, {
+      entities: [{ identifier: "Q-1", entityName: "Issue", status: { id: "s1", name: "In Progress" }, updatedAt, trashed: false }],
+    }),
+  ].join("\n");
+  assert.deepEqual(confirmedLinearWrites(missingUuidLog, "Q-1"), []);
+
+  // 2. Re-read with same identifier Q-1 but INVALID non-UUID id -> ZERO confirmed progress!
+  const invalidUuidLog = [
+    pinRead,
+    update,
+    claudePair("r1", "RetrieveEntities", { entities: [{ type: "Issue", id: "Q-1" }] }, {
+      entities: [{ id: "Q-1", identifier: "Q-1", entityName: "Issue", status: { id: "s1", name: "In Progress" }, updatedAt, trashed: false }],
+    }),
+  ].join("\n");
+  assert.deepEqual(confirmedLinearWrites(invalidUuidLog, "Q-1"), []);
+
+  // 3. Control: re-read with matching pinned UUID -> 1 confirmed progress!
+  const matchingUuidLog = [
+    pinRead,
+    update,
+    claudePair("r1", "RetrieveEntities", { entities: [{ type: "Issue", id: "Q-1" }] }, {
+      entities: [{ id: q1Uuid, identifier: "Q-1", entityName: "Issue", status: { id: "s1", name: "In Progress" }, updatedAt, trashed: false }],
+    }),
+  ].join("\n");
+  assert.equal(confirmedLinearWrites(matchingUuidLog, "Q-1").length, 1);
+});

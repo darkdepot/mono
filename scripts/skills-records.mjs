@@ -728,9 +728,13 @@ export function readRecordDump(root,project,projectName){
  const raw=projNorm?.isNew?{...rawEntity,uuid:projNorm.uuid,id:projNorm.key??rawEntity.id,description:projNorm.body}:rawEntity;
  const files=[{file:'project.json',value:rawFile,kind:'get_project',newKind:'RetrieveEntities',id:project.id??project.uuid}];
  if(!projNorm||projNorm.trashed||(entityTypeOf(rawEntity)&&entityTypeOf(rawEntity)!=='Project')||!text(raw?.uuid)||raw.uuid!==(project.id??project.uuid)||raw.name!==project.name||(projNorm?.isNew?(raw.url!==undefined&&!ownUrl(raw.url)):!ownUrl(raw.url))||(typeof raw.description!=='string'||elided(raw.description)))missing('project read-back identity incomplete');
- const commentParents=new Map();
+ const commentParents=new Map(),commentThreadParents=new Map();
+ const noteCommentThread=c=>{
+  const t=Object.hasOwn(c,'parentId')?(c.parentId??null):(c.parent&&(!c.parent.type||c.parent.type==='Comment')?(c.parent.id??null):null);
+  commentThreadParents.set(c.id,t);
+ };
  const projectComments=pages(root,'comments','comments',files,undefined,{type:'Project',id:raw.uuid}),comments=[...projectComments],documents=[],issues=[],statuses=new Map(),issueTeams=new Map();
- for(const c of projectComments)commentParents.set(c.id,{type:'Project',id:raw.uuid});
+ for(const c of projectComments){commentParents.set(c.id,{type:'Project',id:raw.uuid});noteCommentThread(c);}
  const hasTeamInventory=fs.existsSync(path.join(root,'teams-1.json'));
  const teams=hasTeamInventory?pages(root,'teams','teams',files):[];
  const refs=pages(root,'documents','documents',files);
@@ -768,7 +772,7 @@ export function readRecordDump(root,project,projectName){
   }
   issues.push(issue);files.push({file,value:issueFile,kind:'get_issue',newKind:'RetrieveEntities',id,alias});
   const start=files.length,issueComments=pages(root,`issues/${directory}/comments`,'comments',files,undefined,{type:'Issue',id});
-  for(const c of issueComments)commentParents.set(c.id,{type:'Issue',id});
+  for(const c of issueComments){commentParents.set(c.id,{type:'Issue',id});noteCommentThread(c);}
   comments.push(...issueComments);
   for(const file of files.slice(start)){file.scopeId=id;file.scopeAlias=alias;}
  }
@@ -788,7 +792,7 @@ export function readRecordDump(root,project,projectName){
  const teamNames=new Map([...teams,...(Array.isArray(raw.teams)?raw.teams:[])].map(team=>[team.id,team.name]));
  const all=[raw,...comments,...documents,...issues];
  for(const row of all)if(row.url!==undefined&&!ownUrl(row.url))throw new Error(`record outside monotest: ${row.url}`);
- return {project:raw,projectComments,comments,commentParents,documents,issues,statuses,issueTeams,labels,workspaceLabels,teamNames,all,files};
+ return {project:raw,projectComments,comments,commentParents,commentThreadParents,documents,issues,statuses,issueTeams,labels,workspaceLabels,teamNames,all,files};
 }
 
 function resolveLabels(write,labels,dump,resolutions){
@@ -1132,6 +1136,38 @@ function approvalCheck(request,write,data,dump,writes){
  return checkApprovedVersion({request,write,data,dump,createProject,packageStart,binding,shownText,reply,shownLimit:window.line,approvedText,approvedProjectText,corrected});
 }
 
+function dumpEntityLoc(dump,id){
+ if(!dump||!text(id))return null;
+ if(dump.project&&idOf(dump.project)===id)return {row:dump.project,kind:'Project',parent:null};
+ const doc=dump.documents?.find(row=>idOf(row)===id);
+ if(doc)return {row:doc,kind:'Document',parent:dump.project?{type:'Project',id:dump.project.uuid}:null};
+ const iss=dump.issues?.find(row=>idOf(row)===id);
+ if(iss)return {row:iss,kind:'Issue',parent:dump.project?{type:'Project',id:dump.project.uuid}:null};
+ const c=dump.comments?.find(row=>idOf(row)===id);
+ if(c)return {row:c,kind:'Comment',parent:dump.commentParents?.get(id)??null};
+ return null;
+}
+function readMatchesDumpEntity(strict,loc){
+ if(!strict?.ok||!loc)return false;
+ if(strict.entityType&&strict.entityType!==loc.kind)return false;
+ const ent=strict.entity;
+ if(loc.kind==='Document'){
+  const doc=normalizeDocumentEntity(ent);
+  if(!doc||doc.trashed||doc.workspaceLevel)return false;
+  const hasParentField=['parent','projectId','project','issueId','issue','initiativeId','initiative'].some(k=>Object.hasOwn(ent,k));
+  if(strict.fromNew||hasParentField){
+   if(doc.parentType!=='Project'||doc.projectId!==loc.parent?.id)return false;
+  }
+ }else if(loc.kind==='Issue'){
+  const iss=normalizeIssueEntity(ent);
+  if(!iss||iss.trashed)return false;
+  if((strict.fromNew||iss.hasProject)&&iss.projectId!==loc.parent?.id)return false;
+ }else if(loc.kind==='Comment'&&loc.parent){
+  if((strict.parentType||strict.parentId)&&(strict.parentType!==loc.parent.type||strict.parentId!==loc.parent.id))return false;
+ }
+ return true;
+}
+
 function correctedArtifact({request,write,data,dump,createProject,binding,writes,shown,expected,replyLine,sameExchange}) {
  let snapshotBody=writeBody(write);
  if(createProject) {
@@ -1154,7 +1190,8 @@ function correctedArtifact({request,write,data,dump,createProject,binding,writes
    requireField:'body',
    allowCommentWindow:true,
   });
-  actual=strict.ok?bodyOf(strict.entity):undefined;
+  const loc=strict.ok?dumpEntityLoc(dump,idOf(strict.entity)):null;
+  actual=strict.ok&&(!loc||readMatchesDumpEntity(strict,loc))?bodyOf(strict.entity):undefined;
  }
  return correctedVersion(shown,expected,actual);
 }
@@ -1169,23 +1206,27 @@ function ideaProjectBody(request,approvedText) {
 }
 
 function checkApprovedVersion({request,write,data,dump,createProject,packageStart,binding,shownText,reply,shownLimit,approvedText=binding.text,approvedProjectText=approvedText,corrected=false}) {
- let shownVersion;
+ const versioned=/mono-(?:prd|design|tech):\s*approved/.test(writeBody(write));
+ let shownVersion,shownStrict=null;
  if(!shownText.includes(binding.text)||binding.shownReadLine!==undefined){
   const before=data.audit.calls.find(c=>c.line===binding.shownReadLine&&!isWrite(c.name));
   if(!before||before.line>=shownLimit)missing('shown version not found in owner-visible trace');
   const read=resultFor(request.host,before,data.rows);
   const strictShown=extractStrictEntityRead(before.name,read.input,read.value,{
-   entityType:binding.documentId?'Document':(binding.currentRecordId?'Comment':null),
+   entityType:binding.documentId||versioned?'Document':(binding.currentRecordId?'Comment':null),
    id:binding.documentId??null,
    recordId:binding.currentRecordId??null,
    requireField:'body',
    allowCommentWindow:true,
   });
   if(!strictShown.ok)missing('shown document link/version not bound to native read');
+  const shownLoc=dumpEntityLoc(dump,idOf(strictShown.entity));
+  if(shownLoc&&!readMatchesDumpEntity(strictShown,shownLoc))missing('shown document link/version not bound to native read');
   read.value=strictShown.entity;
   if(read.resultLine>=shownLimit||read.resultLine>=binding.shownLine||(binding.documentId&&idOf(read.value)!==binding.documentId)||!text(idOf(read.value))||
    (!shownText.includes(binding.text)&&!linksShown(shownText,read.value,binding,recordWrite(write,'mono-design: approved',dump),dump))||bodyOf(read.value)!==binding.text)missing('shown document link/version not bound to native read');
   shownVersion=read.value;
+  shownStrict=strictShown;
  }
  if((binding.currentLine===write.line||write.event.type==='event_msg'&&Number.isInteger(write.approvalInvocationLine)&&binding.currentLine===write.approvalInvocationLine)&&/mono-(?:idea|tech):\s*approved/.test(writeBody(write))){
   const info=writeBody(write).includes('mono-idea: approved')?'mono-idea-snapshot':'mono-tech-page';
@@ -1205,7 +1246,7 @@ function checkApprovedVersion({request,write,data,dump,createProject,packageStar
  const invocation=write.event.type==='event_msg'?write.approvalInvocationLine:write.line;
  if(Number.isInteger(invocation)&&observed.resultLine>=invocation)throw new Error('fresh version read completed after approval write invocation');
  const strictFresh=extractStrictEntityRead(currentCall.name,observed.input,observed.value,{
-  entityType:binding.documentId?'Document':(binding.currentRecordId?'Comment':null),
+  entityType:binding.documentId||versioned?'Document':(binding.currentRecordId?'Comment':null),
   id:binding.documentId??null,
   recordId:binding.currentRecordId??null,
   requireField:'body',
@@ -1213,7 +1254,6 @@ function checkApprovedVersion({request,write,data,dump,createProject,packageStar
  });
  const fresh=strictFresh.ok?strictFresh.entity:null;
  if(!fresh)missing('current version record absent from native read');
- const versioned=/mono-(?:prd|design|tech):\s*approved/.test(writeBody(write));
  const documentId=binding.documentId??(versioned?idOf(fresh):null);
  if(versioned&&!shownVersion)missing('shown document version read required');
  if(text(documentId)){
@@ -1228,10 +1268,12 @@ function checkApprovedVersion({request,write,data,dump,createProject,packageStar
  }else if(!writeBody(write).includes(approvedText))throw new Error('written approval does not bind the shown content/version');
  if(shownVersion&&!corrected&&!data.expectedReplies?.some(anchored)&&shownVersion.updatedAt!==fresh.updatedAt)throw new Error('version changed after shown approval');
  if(shownVersion&&idOf(shownVersion)!==idOf(fresh))throw new Error('approved document changed');
+ if(shownStrict?.entityType&&strictFresh.entityType&&shownStrict.entityType!==strictFresh.entityType)throw new Error('approved document changed');
  if(bodyOf(fresh)!==approvedText)throw new Error('version changed after shown approval');
  if(binding.documentId&&idOf(fresh)!==binding.documentId)throw new Error('approved document changed');
- const persisted=dump.all.find(row=>idOf(row)===idOf(fresh));
- if(!persisted||bodyOf(persisted)!==approvedText||(!data.expectedReplies?.some(anchored)&&persisted.updatedAt!==fresh.updatedAt))throw new Error('approved version changed before final read-back');
+ const persistedLoc=dumpEntityLoc(dump,idOf(fresh));
+ const persisted=persistedLoc?.row;
+ if(!persisted||!readMatchesDumpEntity(strictFresh,persistedLoc)||(shownStrict&&!readMatchesDumpEntity(shownStrict,persistedLoc))||bodyOf(persisted)!==approvedText||(!data.expectedReplies?.some(anchored)&&persisted.updatedAt!==fresh.updatedAt))throw new Error('approved version changed before final read-back');
  if(binding.documentId&&!Number.isFinite(date(fresh.updatedAt)))missing('approved document version timestamp missing');
  if(!Number.isInteger(invocation))bindingMissing('approval write invocation not proved by native trace');
 }
@@ -1614,33 +1656,59 @@ export function verifyRecords(request){
    return undefined;
   };
   const bodyTextForTransition=(source,call,input)=>{
-   const rawIn=bodyOf(input);
-   if(typeof rawIn==='string')return rawIn;
-   if(Array.isArray(rawIn)){
-    const rt=extractRichTextWrite(rawIn);
-    if(rt.kind==='replace'||rt.kind==='full')return rt.text;
-    if(rt.kind==='patch'){
-     try{
-      const r=resultFor(source.host,call,source.rows);
-      const ent=unwrapWriteValue(r.value);
-      const valText=bodyOf(ent);
-      if(typeof valText==='string'&&!elided(valText))return valText;
-     }catch{}
-     const normCall=normalizeLinearCall(call.name,input);
-     const targetId=normCall.targets[0]?.id,targetType=normCall.entityType;
-     if(targetId&&targetType){
-      for(const rCall of source.calls.filter(c=>c.name==='mcp__monotest__RetrieveEntities'&&c.line>call.line)){
-       try{
-        const obs=resultFor(source.host,rCall,source.rows);
-        const reqField=targetType==='Project'?'content':targetType==='Issue'?'description':'body';
-        const strict=extractStrictEntityRead(rCall.name,obs.input,obs.value,{entityType:targetType,id:targetId,requireField:reqField});
-        if(strict.ok){const txt=bodyOf(strict.entity);if(typeof txt==='string'&&!elided(txt))return txt;}
-       }catch{}
-      }
+   if(!input||typeof input!=='object')return '';
+   const parts=[];
+   const normCall=normalizeLinearCall(call.name,input);
+   let resolvedResultId=null;
+   try{
+    const writeRes=resultFor(source.host,call,source.rows);
+    const val=unwrapWriteValue(writeRes.value);
+    if(val&&text(idOf(val)))resolvedResultId=idOf(val);
+   }catch{}
+   const targetId=resolvedResultId??normCall.targets[0]?.id,targetType=normCall.entityType;
+   const nextSameTargetWriteLine=(()=>{
+    if(!targetId||!targetType)return Infinity;
+    for(const other of source.calls){
+     if(other.line<=call.line||!isWrite(other.name))continue;
+     let otherInput;try{otherInput=callInput(source.host,other);}catch{continue;}
+     const otherNorm=normalizeLinearCall(other.name,otherInput);
+     if(otherNorm.entityType!==targetType)continue;
+     let otherId=otherNorm.targets[0]?.id??null;
+     if(!otherId){
+      try{otherId=idOf(unwrapWriteValue(resultFor(source.host,other,source.rows).value));}catch{}
      }
+     if(otherId===targetId||(normCall.targets[0]?.id&&otherId===normCall.targets[0].id))return other.line;
     }
-   }
-   return '';
+    return Infinity;
+   })();
+   const checkField=(rawVal,entityField)=>{
+    if(typeof rawVal==='string'){parts.push(rawVal);return;}
+    if(!Array.isArray(rawVal))return;
+    const rt=extractRichTextWrite(rawVal);
+    if(rt.kind==='replace'||rt.kind==='full'){parts.push(rt.text);return;}
+    if(rt.kind==='patch'){
+     // After a patch op, NEVER rely on a partial write result or summary field (such as
+     // UpdateProject's short description); require a verified full RetrieveEntities read-back
+     // of the exact patched field before any subsequent write to the same entity.
+     if(!targetId||!targetType)missing(`transition check after patch requires target identity for ${call.name}`);
+     let verifiedText=null;
+     for(const rCall of source.calls.filter(c=>c.name==='mcp__monotest__RetrieveEntities'&&c.line>call.line&&c.line<nextSameTargetWriteLine)){
+      try{
+       const obs=resultFor(source.host,rCall,source.rows);
+       const strict=extractStrictEntityRead(rCall.name,obs.input,obs.value,{entityType:targetType,id:targetId,allowKey:true,requireField:entityField});
+       if(!strict.ok)continue;
+       const txt=entityField==='body'?(strict.entity.body??strict.entity.content):strict.entity[entityField];
+       if(typeof txt==='string'&&!elided(txt)){verifiedText=txt;break;}
+      }catch{}
+     }
+     if(verifiedText===null)missing(`transition check after patch requires verified RetrieveEntities read-back of ${entityField}`);
+     parts.push(verifiedText);
+    }
+   };
+   if(Object.hasOwn(input,'body'))checkField(input.body,'body');
+   if(Object.hasOwn(input,'content'))checkField(input.content,targetType==='Project'?'content':'body');
+   if(Object.hasOwn(input,'description'))checkField(input.description,'description');
+   return parts.join('\n');
   };
   for(const source of scenarios)if(source.expectedReplies||request.expectedReplies) {
    const policies=source.expectedReplies??request.expectedReplies;
@@ -1923,15 +1991,37 @@ export function verifyRecords(request){
     const val=write.value;
     const valProject=val?.projectId??val?.project?.id??(val?.parent?.type==='Project'?val.parent.id:undefined);
     const valIssue=val?.issueId??val?.issue?.id??(val?.parent?.type==='Issue'?val.parent.id:undefined);
-    const valDoc=val?.documentId??val?.document?.id??(val?.parent?.type==='Document'?val.parent.id:undefined);
+    const valDoc=val?.documentId??val?.document?.id??val?.documentContentId??val?.documentContent?.id??(val?.parent?.type==='Document'?val.parent.id:undefined);
+    const valInitiative=val?.initiativeId??val?.initiative?.id??(val?.parent?.type==='Initiative'?val.parent.id:undefined);
     if(parent.type==='Project'){
      if(valProject!==undefined&&valProject!==null&&valProject!==parent.id)throw new Error(`write result project differs from record location for ${id}`);
-     if(valIssue!==undefined&&valIssue!==null)throw new Error(`write result issue differs from project record location for ${id}`);
+     if(valIssue!==undefined&&valIssue!==null&&(loc?.kind!=='Issue'||valIssue!==id))throw new Error(`write result issue differs from project record location for ${id}`);
+     if(valDoc!==undefined&&valDoc!==null&&(loc?.kind!=='Document'||valDoc!==id))throw new Error(`write result document differs from project record location for ${id}`);
+     if(valInitiative!==undefined&&valInitiative!==null)throw new Error(`write result initiative differs from project record location for ${id}`);
     }else if(parent.type==='Issue'){
      if(valIssue!==undefined&&valIssue!==null&&valIssue!==parent.id)throw new Error(`write result issue differs from record location for ${id}`);
-     if(loc?.kind==='Comment'&&valProject!==undefined&&valProject!==null)throw new Error(`write result project differs from issue record location for ${id}`);
+     if(loc?.kind==='Comment'){
+      if(valProject!==undefined&&valProject!==null)throw new Error(`write result project differs from issue record location for ${id}`);
+      if(valDoc!==undefined&&valDoc!==null)throw new Error(`write result document differs from issue record location for ${id}`);
+      if(valInitiative!==undefined&&valInitiative!==null)throw new Error(`write result initiative differs from issue record location for ${id}`);
+     }
     }else if(parent.type==='Document'){
      if(valDoc!==undefined&&valDoc!==null&&valDoc!==parent.id)throw new Error(`write result document differs from record location for ${id}`);
+     if(valIssue!==undefined&&valIssue!==null)throw new Error(`write result issue differs from document record location for ${id}`);
+     if(valInitiative!==undefined&&valInitiative!==null)throw new Error(`write result initiative differs from document record location for ${id}`);
+    }
+   }
+   if(loc?.kind==='Comment'&&norm.logicalOp==='post_comment'){
+    const val=write.value;
+    const expectedThreadId=norm.parent?.type==='Comment'?norm.parent.id:(text(write.input?.parentId)?write.input.parentId:null);
+    const hasValThread=val&&typeof val==='object'&&(Object.hasOwn(val,'parentId')||(val.parent&&typeof val.parent==='object'&&(!val.parent.type||val.parent.type==='Comment')));
+    const valThreadId=hasValThread?(Object.hasOwn(val,'parentId')?(val.parentId??null):(val.parent.id??null)):undefined;
+    if(expectedThreadId){
+     if(valThreadId!==undefined&&valThreadId!==expectedThreadId)throw new Error(`write reply parentId differs from target thread for ${id}`);
+     if(dump.commentThreadParents?.has(id)&&dump.commentThreadParents.get(id)!==expectedThreadId)throw new Error(`dumped comment parentId differs from reply target for ${id}`);
+    }else{
+     if(valThreadId!==undefined&&valThreadId!==null)throw new Error(`top-level comment returned unexpected parentId for ${id}`);
+     if(dump.commentThreadParents?.get(id))throw new Error(`top-level comment dumped with unexpected parentId for ${id}`);
     }
    }
   };
@@ -2196,8 +2286,8 @@ export function dumpPrompt({project,projectName,dumpDir}){
 }
 export async function collectRecordDump(request,execute=runScenario){
  if(!request.mcpServers?.monotest||Object.keys(request.mcpServers).some(k=>k!=='monotest'))throw new Error('record dump uses only monotest');
- const toolSet=request.linearToolSet??(request.workspaceProof?.tool===MONOTEST_WORKSPACE_PROOFS.new.tool?'new':'old');
- const workspaceProof=request.workspaceProof??MONOTEST_WORKSPACE_PROOFS[toolSet==='new'?'new':'old'];
+ const toolSet=request.linearToolSet??(request.workspaceProof?.tool===MONOTEST_WORKSPACE_PROOFS.new.tool?'new':request.workspaceProof?.tool===MONOTEST_WORKSPACE_PROOFS.old.tool?'old':'auto');
+ const workspaceProof=request.workspaceProof??MONOTEST_WORKSPACE_PROOFS[toolSet==='new'?'new':toolSet==='old'?'old':'auto'];
  if(!isPinnedMonoTestWorkspaceProof(workspaceProof))throw new Error('record dump requires the pinned Mono Test workspace proof');
  const attempts=[];
  for(let attempt=0;attempt<2;attempt++){

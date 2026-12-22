@@ -45,7 +45,7 @@ export function issueTeam(issue,project,teams=[]){
 // only transports one exact MCP request per turn, never writes or chooses files.
 export class RecordDump {
  constructor({dumpDir,project,projectName,toolSet='old'}){
-  this.root=dumpDir;this.project=project;this.projectName=projectName;this.toolSet=toolSet==='new'?'new':'old';
+  this.root=dumpDir;this.project=project;this.projectName=projectName;this.auto=toolSet==='auto';this.toolSet=toolSet==='new'?'new':'old';
   this.files=[];this.queue=[];this.cursors=new Map();this.offsets=new Map();this.teams=new Set();this.labelTeams=new Set();this.teamRows=[];this.unresolvedIssues=[];this.statusGaps=[];this.started=false;
   fs.mkdirSync(dumpDir);
   this.initQueue();

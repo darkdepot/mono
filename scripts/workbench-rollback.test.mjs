@@ -1436,3 +1436,56 @@ test('regression(astra-r1 #9): verifyHelperReceiptOnce rejects DescribeEntityTyp
   assert.equal(dupEdit.ok, false);
   assert.equal(dupEdit.secondEffect, true);
 });
+
+test('regression(astra-r2 #9): timeout recovery rejects RetrieveEntities(Issue A) returning Project B and collides save_document(content) with UpdateDocument(replace)', t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r2-9-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const claude = path.join(tmp, '.claude');
+  const product = path.join(tmp, 'product');
+  fs.mkdirSync(product, { recursive: true });
+  const issueUuid = '00000000-0000-4000-a000-000000000924';
+  const otherIssueUuid = '00000000-0000-4000-a000-000000000999';
+  const projUuid = '00000000-0000-4000-a000-000000000428';
+  const docUuid = '00000000-0000-4000-a000-000000000500';
+
+  const j = writeJournal(claude, product, 'r2-9-orch', [
+    { type: 'assistant', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:00.000Z', message: { content: [{ type: 'tool_use', id: 'order-r2-9', name: 'Task', input: {} }] } },
+    { type: 'user', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:02.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'order-r2-9', is_error: true, content: 'тайм-аут помощника' }] } },
+  ]);
+
+  // Querying Issue MONO-924 but getting Project P-MDEV-428 back MUST NOT verify recovery!
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:03.000Z', message: { content: [{ type: 'tool_use', id: 'chk-wrong-type', name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'Issue', id: 'MONO-924' }] } }] } },
+    { type: 'user', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:04.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-wrong-type', is_error: false, content: JSON.stringify({ entities: [{ id: projUuid, entityName: 'Project', identifier: 'P-MDEV-428', trashed: false }] }) }] } },
+  ]);
+  const afterWrongType = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r2-9-orch', orderId: 'order-r2-9' });
+  assert.equal(afterWrongType.ok, false);
+  assert.equal(afterWrongType.needsReadVerification, true);
+
+  // Querying Issue MONO-924 but getting a DIFFERENT Issue MONO-999 back MUST NOT verify recovery!
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:05.000Z', message: { content: [{ type: 'tool_use', id: 'chk-wrong-id', name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'Issue', id: 'MONO-924' }] } }] } },
+    { type: 'user', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:06.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-wrong-id', is_error: false, content: JSON.stringify({ entities: [{ id: otherIssueUuid, entityName: 'Issue', identifier: 'MONO-999', trashed: false }] }) }] } },
+  ]);
+  const afterWrongId = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r2-9-orch', orderId: 'order-r2-9' });
+  assert.equal(afterWrongId.ok, false);
+  assert.equal(afterWrongId.needsReadVerification, true);
+
+  // Matching Issue MONO-924 with valid UUID DOES verify recovery.
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:07.000Z', message: { content: [{ type: 'tool_use', id: 'chk-match', name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'Issue', id: 'MONO-924' }] } }] } },
+    { type: 'user', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:08.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-match', is_error: false, content: JSON.stringify({ entities: [{ id: issueUuid, entityName: 'Issue', identifier: 'MONO-924', trashed: false }] }) }] } },
+  ]);
+  const afterMatch = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r2-9-orch', orderId: 'order-r2-9' });
+  assert.equal(afterMatch.ok, true);
+  assert.equal(afterMatch.readVerified, true);
+
+  // save_document({ id, content: 'x' }) + UpdateDocument({ document: { id }, content: [{ type: 'replace', value: 'x' }] }) MUST collide!
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:09.000Z', message: { content: [{ type: 'tool_use', id: 'doc-old', name: 'mcp__linear__save_document', input: { id: docUuid, content: 'x' } }] } },
+    { type: 'assistant', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:10.000Z', message: { content: [{ type: 'tool_use', id: 'doc-new', name: 'mcp__linear__UpdateDocument', input: { document: { id: docUuid }, content: [{ type: 'replace', value: 'x' }] } }] } },
+  ]);
+  const dupDoc = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r2-9-orch', orderId: 'order-r2-9' });
+  assert.equal(dupDoc.ok, false);
+  assert.equal(dupDoc.secondEffect, true);
+});
