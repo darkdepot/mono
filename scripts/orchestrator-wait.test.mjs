@@ -276,6 +276,120 @@ setInterval(() => {}, 1000);
   assert.equal(events.some(e => e.event === "wait-done" && e.target === "sigterm-test"), true);
 });
 
+test("MONO-848 regression (round 2): SIGTERM keeps SIGKILL fallback armed until a SIGTERM-ignoring descendant and group are gone before wait-done", async t => {
+  const root = makeRoot(t);
+  const pidFile = path.join(root, "stubborn-pids.json");
+  // Main child exits immediately on SIGTERM, while descendant explicitly ignores SIGTERM.
+  // Descendant signals readiness on stdout before the parent writes pidFile so SIGTERM never races setup.
+  const helper = path.join(root, "spawn-stubborn-tree.mjs");
+  fs.writeFileSync(helper, `import fs from "node:fs";
+import { spawn } from "node:child_process";
+const grand = spawn(
+  process.execPath,
+  ["-e", "process.on('SIGTERM', () => {}); process.stdout.write('READY\\\\n'); setInterval(() => {}, 1000);"],
+  { stdio: ["ignore", "pipe", "ignore"] },
+);
+grand.stdout.once("data", () => {
+  fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ child: process.pid, grand: grand.pid }));
+});
+setInterval(() => {}, 1000);
+`);
+
+  const wrapper = spawn(
+    process.execPath,
+    [waitScript, "run", "build", "sigterm-stubborn", "--root", root, "--", process.execPath, helper],
+    { cwd: checkout, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let stdout = "";
+  let stderr = "";
+  let wrapperExited = false;
+  wrapper.stdout.on("data", chunk => { stdout += chunk.toString(); });
+  wrapper.stderr.on("data", chunk => { stderr += chunk.toString(); });
+  const exitPromise = new Promise(resolve => wrapper.once("exit", code => { wrapperExited = true; resolve(code); }));
+  t.after(() => { try { wrapper.kill("SIGKILL"); } catch {} });
+
+  const startDeadline = Date.now() + 8_000;
+  while (Date.now() < startDeadline && !fs.existsSync(pidFile)) await sleep(40);
+  assert.equal(fs.existsSync(pidFile), true, `stubborn tree never started; stderr=${stderr}`);
+  const pids = JSON.parse(fs.readFileSync(pidFile, "utf8"));
+  t.after(() => {
+    try { process.kill(-pids.child, "SIGKILL"); } catch {}
+    try { process.kill(pids.grand, "SIGKILL"); } catch {}
+    try { process.kill(pids.child, "SIGKILL"); } catch {}
+  });
+  assert.equal(alive(pids.child), true);
+  assert.equal(alive(pids.grand), true);
+
+  // Send SIGTERM: main child dies immediately, descendant ignores SIGTERM and stays alive.
+  wrapper.kill("SIGTERM");
+  assert.equal(await gone(pids.child, 2_000), true, "main child must exit on SIGTERM");
+  // While the descendant is still alive in the process group, the wait must stay open and not emit wait-done yet.
+  assert.equal(alive(pids.grand), true, "descendant ignoring SIGTERM should still be alive before SIGKILL grace expires");
+  assert.equal(wrapperExited, false, "wrapper must stay alive until the process group is empty");
+  assert.equal(readWaits(root)["sigterm-stubborn"]?.status, "open", "wait must stay open while descendant is alive");
+  assert.equal(readEvents(root, { since: 0 }).events.some(e => e.event === "wait-done" && e.target === "sigterm-stubborn"), false,
+    "wait-done must not be emitted before the process group is empty");
+
+  // After SIGKILL grace expires, wrapper kills the entire process group, leaves no orphan, closes wait, and emits wait-done.
+  const exitCode = await exitPromise;
+  assert.notEqual(exitCode, 0);
+  assert.equal(alive(pids.grand), false, "SIGTERM-ignoring descendant must be dead before wait-done/exit (no PPID=1 orphan)");
+  assert.equal(alive(-pids.child), false, "entire process group must be empty before wait-done/exit");
+  assert.equal(readWaits(root)["sigterm-stubborn"]?.status, "closed", "wait must be closed after group is empty");
+  assert.match(stdout, /EVENT:wait-done sigterm-stubborn build sigterm-stubborn/, stdout + "\n" + stderr);
+  assert.equal(readEvents(root, { since: 0 }).events.some(e => e.event === "wait-done" && e.target === "sigterm-stubborn"), true);
+});
+
+test("MONO-848 regression (round 2b): SIGTERM-ignoring main child is SIGKILLed with its group before wait-done", async t => {
+  const root = makeRoot(t);
+  const pidFile = path.join(root, "stubborn-main-pids.json");
+  const helper = path.join(root, "stubborn-main.mjs");
+  fs.writeFileSync(helper, `import fs from "node:fs";
+import { spawn } from "node:child_process";
+process.on("SIGTERM", () => {});
+const grand = spawn(
+  process.execPath,
+  ["-e", "process.on('SIGTERM', () => {}); process.stdout.write('READY\\\\n'); setInterval(() => {}, 1000);"],
+  { stdio: ["ignore", "pipe", "ignore"] },
+);
+grand.stdout.once("data", () => {
+  fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ child: process.pid, grand: grand.pid }));
+});
+setInterval(() => {}, 1000);
+`);
+
+  const wrapper = spawn(
+    process.execPath,
+    [waitScript, "run", "build", "sigterm-stubborn-main", "--root", root, "--", process.execPath, helper],
+    { cwd: checkout, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let stdout = "";
+  let stderr = "";
+  wrapper.stdout.on("data", chunk => { stdout += chunk.toString(); });
+  wrapper.stderr.on("data", chunk => { stderr += chunk.toString(); });
+  const exitPromise = new Promise(resolve => wrapper.once("exit", code => resolve(code)));
+  t.after(() => { try { wrapper.kill("SIGKILL"); } catch {} });
+
+  const startDeadline = Date.now() + 8_000;
+  while (Date.now() < startDeadline && !fs.existsSync(pidFile)) await sleep(40);
+  assert.equal(fs.existsSync(pidFile), true, `stubborn main never started; stderr=${stderr}`);
+  const pids = JSON.parse(fs.readFileSync(pidFile, "utf8"));
+  t.after(() => {
+    try { process.kill(-pids.child, "SIGKILL"); } catch {}
+    try { process.kill(pids.grand, "SIGKILL"); } catch {}
+    try { process.kill(pids.child, "SIGKILL"); } catch {}
+  });
+
+  wrapper.kill("SIGTERM");
+  const exitCode = await exitPromise;
+  assert.notEqual(exitCode, 0);
+  assert.equal(alive(pids.child), false, "SIGTERM-ignoring main child must be killed before wait-done");
+  assert.equal(alive(pids.grand), false, "SIGTERM-ignoring descendant must be killed before wait-done");
+  assert.equal(alive(-pids.child), false, "process group must be empty before wait-done");
+  assert.equal(readWaits(root)["sigterm-stubborn-main"]?.status, "closed");
+  assert.match(stdout, /EVENT:wait-done sigterm-stubborn-main build sigterm-stubborn-main/, stdout + "\n" + stderr);
+});
+
 test("MONO-848 regression (blocker 2): persistent watcher emits second deadline after extend and second wait-done after reopening same id", async t => {
   const root = makeRoot(t);
   const reportPath = path.join(root, "reports", "reopen.md");

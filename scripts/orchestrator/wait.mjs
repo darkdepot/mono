@@ -361,6 +361,7 @@ export async function runWait({
   cwd = process.cwd(),
   env = process.env,
   stdio = "inherit",
+  killGraceMs = 3000,
   packRoot,
 } = {}) {
   requireRoot(root);
@@ -371,26 +372,43 @@ export async function runWait({
   const outcome = await new Promise(resolve => {
     const detached = process.platform !== "win32";
     const child = spawn(command, args, { cwd, env, stdio, detached });
+    const pgid = detached ? child.pid : null;
     let settled = false;
+    let childExited = false;
+    let childOutcome = null;
     let forwardedSignal = null;
+    let escalatedSigkill = false;
     let killTimer = null;
+    let pollTimer = null;
+    let hardCapTimer = null;
+
+    const groupAlive = () => {
+      if (!pgid) return false;
+      try { process.kill(-pgid, 0); return true; }
+      catch (error) { return error?.code !== "ESRCH"; }
+    };
+
     const signalGroup = sig => {
       if (!child.pid) return;
-      if (detached) {
-        try { process.kill(-child.pid, sig); return; }
+      if (pgid) {
+        try { process.kill(-pgid, sig); return; }
         catch (error) { if (error?.code === "ESRCH") return; }
       }
       try { child.kill(sig); } catch {}
     };
-    const cleanupSignals = () => {
+
+    const cleanup = () => {
       if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (hardCapTimer) { clearTimeout(hardCapTimer); hardCapTimer = null; }
       for (const [sig, fn] of handlers) process.off(sig, fn);
     };
+
     const finish = (code, signal, error = null) => {
       if (settled) return;
       settled = true;
-      cleanupSignals();
-      const effectiveSignal = signal ?? forwardedSignal ?? null;
+      cleanup();
+      const effectiveSignal = signal ?? (escalatedSigkill ? "SIGKILL" : forwardedSignal) ?? null;
       const fallbackCode = effectiveSignal ? 128 + (SIGNAL_NUMBERS[effectiveSignal] ?? 15) : 0;
       resolve({
         exitCode: code ?? fallbackCode,
@@ -398,24 +416,63 @@ export async function runWait({
         error: error ? error.message : null,
       });
     };
+
+    const maybeFinish = () => {
+      if (settled || !childExited) return;
+      if (forwardedSignal && groupAlive()) return;
+      finish(childOutcome?.code ?? null, childOutcome?.signal ?? null, childOutcome?.error ?? null);
+    };
+
+    const ensureGroupPoll = () => {
+      if (pollTimer || settled || !pgid) return;
+      pollTimer = setInterval(() => {
+        if (escalatedSigkill && groupAlive()) signalGroup("SIGKILL");
+        maybeFinish();
+      }, 50);
+    };
+
     const handlers = ["SIGTERM", "SIGINT", "SIGHUP"].map(sig => {
       const fn = () => {
         if (!forwardedSignal) forwardedSignal = sig;
-        signalGroup(sig);
-        if (!killTimer) {
+        signalGroup(escalatedSigkill ? "SIGKILL" : sig);
+        ensureGroupPoll();
+        if (!killTimer && !escalatedSigkill) {
           killTimer = setTimeout(() => {
-            signalGroup("SIGKILL");
-            // Ensure wrapper closes the wait even if the kernel delays reaping.
-            setTimeout(() => finish(null, forwardedSignal), 250).unref();
-          }, 3000);
-          killTimer.unref();
+            killTimer = null;
+            if (settled) return;
+            if (!childExited || groupAlive()) {
+              escalatedSigkill = true;
+              signalGroup("SIGKILL");
+              ensureGroupPoll();
+              // Safety cap so uninterruptible D-state processes cannot block closeWait forever.
+              hardCapTimer = setTimeout(() => {
+                hardCapTimer = null;
+                finish(childOutcome?.code ?? null, childOutcome?.signal ?? "SIGKILL", childOutcome?.error ?? null);
+              }, 5000);
+            } else {
+              maybeFinish();
+            }
+          }, killGraceMs);
         }
       };
       process.on(sig, fn);
       return [sig, fn];
     });
-    child.once("error", error => finish(127, null, error));
-    child.once("exit", (code, signal) => finish(code, signal));
+
+    child.once("error", error => {
+      childExited = true;
+      childOutcome = { code: 127, signal: null, error };
+      finish(127, null, error);
+    });
+    child.once("exit", (code, signal) => {
+      childExited = true;
+      childOutcome = { code, signal, error: null };
+      if (forwardedSignal && groupAlive()) {
+        ensureGroupPoll();
+        return;
+      }
+      maybeFinish();
+    });
   });
   const detail = `${kind} ${id} exit=${outcome.exitCode}${outcome.signal ? ` signal=${outcome.signal}` : ""}${outcome.error ? ` error=${outcome.error}` : ""}`;
   try {

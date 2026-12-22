@@ -1066,6 +1066,13 @@ test('MONO-684 windows subtract all overlapping sleep and retain the awake time 
   assert.equal(awakeWindow(start, start + 130_000, events).ms, 90_000);
   assert.match(awakeWindow(start, start + 130_000, null).text, /сон не учтён/u);
   assert.equal(awakeWindow(start, start + 130_000, null).ms, 130_000);
+  // A reboot after Sleep logs `Start` (powerd started) without a `Wake`; awake time resumes at `Start`.
+  const rebootEvents = parsePmsetLog([
+    '2026-12-22 20:15:48 +0800 Sleep               \tEntering Sleep state due to \'Maintenance Sleep\'',
+    '2026-12-22 20:18:52 +0800 Start               \tpowerd process is started',
+  ].join('\n'));
+  const postBoot = Date.parse('2026-12-22T12:20:00Z');
+  assert.equal(awakeWindow(postBoot, postBoot + 10_000, rebootEvents).ms, 10_000);
 });
 
 test('MONO-521 sleep without a journal: a gap over 10 minutes followed by a stand failure; a long successful step is not sleep', t => {
