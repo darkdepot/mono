@@ -2040,6 +2040,9 @@ test('round 3: archived outgoing wave does not block a partly completed rollback
 function workbenchFixture(t) {
   const f = fixture(t, { tagInstaller: true, workbench: true });
   const home = fs.realpathSync(f.home);
+  for (const key of ['MONO_HOST', 'MONO_WORKBENCH_CLIENT', 'ANTIGRAVITY_AGENT', 'ANTIGRAVITY_CONVERSATION_ID', 'CLAUDE_SESSION_ID']) {
+    delete f.env[key];
+  }
   Object.assign(f.env, { HOME: home, CODEX_HOME: path.join(home, '.codex') });
   const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
   const product = path.join(home, 'Mono');
@@ -4846,7 +4849,8 @@ test('Antigravity Workbench downgrade to 0.75.4-like release never adds packRoot
   const installFile = path.join(f.repo, 'scripts/workbench-install.mjs');
   const profiles0754 = fs.readFileSync(profilesFile, 'utf8')
     .replace("export const ANTIGRAVITY_PROFILE = 'antigravity';\n", '')
-    .replace(/\.filter\(name => name !== ANTIGRAVITY_PROFILE\)/, '');
+    .replace(/\.filter\(name => name !== ANTIGRAVITY_PROFILE\)/, '')
+    .replace(/export const validProfile = [\s\S]*?;/, "export const validProfile = name => typeof name === 'string' && /^claude(?:-[^/\\0\\r\\n]+)?$/u.test(name);");
   const install0754 = fs.readFileSync(installFile, 'utf8')
     .replace(/\bANTIGRAVITY_PROFILE\b/g, 'LEGACY_UNUSED_TOKEN')
     .replace(

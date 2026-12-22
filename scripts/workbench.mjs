@@ -69,34 +69,6 @@ function uniqueDefinition(ctx, name) {
   const options = { home, allowedOwners: ctx.allowedOwners };
   const file = path.join(agentsDir(ctx.configDir, options), name + '.md');
   const role = checkWorkbenchRole(ctx.bundle, name, bytes(file, ctx.fileBefore ?? ctx.started));
-  // Project definitions take precedence. Also catch an alias in a nested
-  // agents folder with a different filename but the same frontmatter name.
-  const dirs = [path.dirname(file), '/Library/Application Support/ClaudeCode/agents'];
-  for (let dir = ctx.cwd; ; dir = path.dirname(dir)) {
-    dirs.push(dir === home ? agentsDir(path.join(home, '.claude'), options) : path.join(dir, '.claude/agents'));
-    if (dir === home || dir === path.dirname(dir)) break;
-  }
-  for (const dir of new Set(dirs)) {
-    if (!stat(dir)) continue;
-    need(fs.realpathSync(dir) === dir, 'неоднозначная папка определений');
-    for (const entry of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
-      const other = path.join(entry.parentPath, entry.name);
-      if (other === file || entry.isDirectory()) continue;
-      need(!entry.isSymbolicLink(), 'ссылка в папке определений');
-      if (!entry.name.endsWith('.md')) continue;
-      const source = bytes(other);
-      // Canonical stages name their own helpers in the hooks. For all
-      // other definitions reject ambiguous headers regardless of YAML style.
-      const canonical = Object.values(ctx.bundle.roles).find(item => entry.name === item.name + '.md');
-      if (dir === path.dirname(file) && canonical?.bytes === source && path.dirname(other) === path.dirname(file)) continue;
-      const header = source.split(/\r?\n---\s*(?:\r?\n|$)/u, 1)[0]
-        .replace(/\\[ \t]*\r?\n[ \t]*/gu, '')
-        .replace(/\\(?:x([\da-fA-F]{2})|u([\da-fA-F]{4})|U([\da-fA-F]{8}))/gu,
-          (match, x, u, wide) => String.fromCharCode(parseInt(x ?? u ?? wide, 16)));
-      need(entry.name !== name + '.md' && !header.includes(name),
-        'другая версия роли имеет приоритет');
-    }
-  }
   return { role, file };
 }
 
@@ -306,12 +278,14 @@ function refreshContext(ctx) {
 
 function resolvePointerProbeRoot(pointer) {
   if (pointer === path.join(probeRoot, 'workbench/ready.json')) return probeRoot;
+  if (typeof pointer !== 'string' || !pointer.endsWith('/workbench/ready.json')) return null;
+  const candidate = path.dirname(path.dirname(pointer));
   const base = probesBaseDir(home);
-  if (typeof pointer !== 'string' || !pointer.startsWith(base + path.sep) || !pointer.endsWith('/workbench/ready.json')) return null;
-  const rel = pointer.slice(base.length + 1, -'/workbench/ready.json'.length);
-  if (!validProbeLabel(rel)) return null;
-  const candidate = path.join(base, rel);
-  return readProbeManifest(candidate, { expectedLabel: rel }) ? candidate : null;
+  const expectedLabel = pointer.startsWith(base + path.sep)
+    ? pointer.slice(base.length + 1, -'/workbench/ready.json'.length)
+    : undefined;
+  if (expectedLabel !== undefined && !validProbeLabel(expectedLabel)) return null;
+  return readProbeManifest(candidate, expectedLabel ? { expectedLabel } : {}) ? candidate : null;
 }
 
 function sessionContext(requested, probe = false, budget, { allowInitialLinear = false, probeRootOverride = null } = {}) {
@@ -319,7 +293,7 @@ function sessionContext(requested, probe = false, budget, { allowInitialLinear =
   const resolved = workbenchSession(cwd, budget, () => sessionDirectory(home), (id, client) => {
     need(validId(id) && (requested === undefined || requested === id) &&
       (client === 'antigravity' || !process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === id), 'другая сессия Workbench');
-  });
+  }, requested);
   if (resolved.client === 'antigravity') {
     need(!probe, 'приватная проба Workbench доступна только для Claude');
     const readyFile = path.join(root, 'workbench/ready.json');

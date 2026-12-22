@@ -2906,11 +2906,7 @@ and working `ready.json` before preparing anything.
    }
    ```
 
-3. Run the supervisor strictly outside Workbench — in an interactive
-   `Terminal.app` window (never inside a Workbench chat or agent shell, as
-   `prepare` refuses `hostKind() === 'workbench'` and the controller needs a
-   live foreground terminal attached outside the Linear Coding Worker process
-   tree). Keep that `Terminal.app` window open with
+3. Run the supervisor in an interactive window with
    `node "$pack/scripts/workbench-transition.mjs" prepare "$input"`.
    Preparation checks the U2 `sysctl` monotonic clock against Node before any
    write, fails closed on any clock failure, checks both file-time refusals
@@ -3118,42 +3114,20 @@ A repeat full install before publication keeps each profile's original `agents`
 target from the first attempt so rollback and retries never target a moved folder.
 ### Workbench session checks
 
-When Linear Coding Worker updates itself, the running process may remain
-in a renamed `.app.<uuid>.old` bundle. Mono checks the live PID with
-`codesign` even at the installed location. It requires a Developer ID
-Application signature from team `7VZ2S3V9RV`. The executable
-`linear-local-coding-worker` must have identifier `com.linear.local-coding-worker`,
-and `Linear Coding Worker` must have identifier `com.linear.coding-worker`.
-Host selection and Claude registration share the same worker PID, start
-time, signature and parent link. A missing file grants no exception.
-
-An unconfirmed candidate stops the command before work starts, even if
-Desktop or a terminal is also present. For example, resume reports
-“Workbench, resume. Не удалось подтвердить подпись Linear Coding Worker после
-обновления. Перезапустите службу `com.linear.local-coding-worker`.”
-Before the role is known the message starts with “Workbench.” A chain
-without a worker still uses the Desktop, terminal and unknown-origin checks.
-
-If macOS times out reading the process chain, executable, signature or
-start time under load, Mono treats the timeout as transient and repeats the
-identity check up to two times from the first parent within a 25-second process
-budget (4 s per command on pass 1, 6 s on retry 1, remaining budget on the final
-attempt; `guard` keeps an 8-second journal-wait budget outside process reads). Each attempt
-must independently confirm the same process and registration; ordinary errors
-and changed identities stop the check immediately. A confirmed
-`codesign --verify` result for an existing worker binary is reused for 60 s via
-a host-private cache (`~/.mono-agent-workflow/workbench-cache/worker-signature.json`,
-strictly owned and `0600`/`0700`, non-symlink) keyed on PID, start time,
-identifier, live `CDHash` from `codesign -dv`, and on-disk executable identity
-(`realpath`, `dev`, `ino`, `size`, `mtimeMs`, `ctimeMs`); any change or expiry
-forces a full `codesign --verify`. A host-fingerprinted `PreToolUse` load-timeout
-refusal never rolls back or poisons prior stage steps in append-only journal
-replay. The parent session journal is parsed incrementally from the last
-committed newline via a host-private checkpoint (`~/.mono-agent-workflow/workbench-cache/journal-*.json`,
-`0600`/`0700`, non-symlink) bound to file path, session, working directory,
-`dev`/`ino`, byte offset, and full-prefix SHA-256; replacing, truncating, or
-editing any already-parsed bytes falls back to a full re-parse from byte 0. A timeout names the slow utility. Check the session log and Linear
-before resuming. Mono never replays the action.
+Host and adapter selection (`scripts/workbench-host.mjs`) reads passed context
+(`MONO_HOST`, `MONO_WORKBENCH_CLIENT`, `CLAUDE_SESSION_ID`, `CLAUDE_CONFIG_DIR`,
+`ANTIGRAVITY_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`, terminal/Desktop variables,
+registered checkouts and profile session files) without walking process
+ancestry (`ps`/`lsof`/`codesign`) or refusing commands by launch location.
+`verify.mjs`, `skills-run.mjs`, `skills-suite.mjs`, `workbench-probe.mjs` and
+`workbench-transition-profile.mjs` run identically from Terminal and Workbench
+chats. Process-ownership checks before signaling foreign processes remain in
+`retire.mjs` and `runtime.mjs`. The parent session journal is parsed
+incrementally from the last committed newline via a checkpoint
+(`~/.mono-agent-workflow/workbench-cache/journal-*.json`) bound to file path,
+session, working directory, `dev`/`ino`, byte offset, and full-prefix SHA-256;
+replacing, truncating, or editing any already-parsed bytes falls back to a full
+re-parse from byte 0.
 
 Use [the parent and role commands](references/workbench.md). For isolated
 tests, the synthetic home mirrors the installer. The session only reads

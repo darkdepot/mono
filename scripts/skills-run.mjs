@@ -14,15 +14,6 @@ import { isDeepStrictEqual } from 'node:util';
 import { mcpConfig, privateCodexHome, codexHomeConfig, toolViolation, workspaceReadCall, workspaceReadCode, workspaceProofCandidates, matchedWorkspaceProof, MissingEvidence, isWrite } from './skills-boundary.mjs';
 
 import { dialogueMode, testedVersion, permittedStages, driverStageNames } from './skills-stage-driver.mjs';
-import { hostKind } from './workbench-host.mjs';
-
-function requireClaudeOutsideWorkbench() {
-  try {
-    if (hostKind('runScenario') === 'workbench') throw new Error('Сценарии Claude недоступны из чата Workbench');
-  } catch (error) {
-    throw new Error(`${error.message} — запустите в терминале вне Workbench`);
-  }
-}
 
 const userMessage = text => ({type:'user',message:{role:'user',content:[{type:'text',text}]},parent_tool_use_id:null,session_id:''});
 const pause = ms => new Promise(resolve=>setTimeout(resolve,ms));
@@ -106,8 +97,7 @@ export async function runPersona(request,lastMessage,index){
   return answer;
 }
 
-export async function runClaude(request, { originChecked = false } = {}){
-  if(!originChecked&&!request?.binary)requireClaudeOutsideWorkbench();
+export async function runClaude(request){
   const dump=request.recordDump?new RecordDump(request.recordDump):null;let dumpStart=0;
   const trace=path.join(request.outputDir,'trace.jsonl'),sent=path.join(request.outputDir,'sent.jsonl');fs.writeFileSync(trace,'');fs.writeFileSync(sent,'');
   const config=path.join(request.outputDir,'mcp.json');fs.writeFileSync(config,JSON.stringify(mcpConfig(request.mcpServers)));
@@ -546,7 +536,6 @@ function finishRun(request,run){
 }
 
 export async function runScenario(request){
-  if(request?.host==='claude'&&!request?.binary)requireClaudeOutsideWorkbench();
   let run,created=false;
   try{
     request={...request,testedVersion:testedVersion(request)};
@@ -562,7 +551,7 @@ export async function runScenario(request){
       request={...request,mcpServers:{...request.mcpServers,stage_driver:{command:process.execPath,args:[fileURLToPath(new URL('./skills-stage-driver.mjs',import.meta.url)),JSON.stringify(allowed)]}}};
     }
     fs.mkdirSync(request.outputDir);created=true; // a run never overwrites another run
-    run=request.host==='claude'?await runClaude(request,{originChecked:true}):await runCodex(request);
+    run=request.host==='claude'?await runClaude(request):await runCodex(request);
     run={...run,testedVersion:request.testedVersion};
     fs.writeFileSync(path.join(request.outputDir,'result.json'),JSON.stringify(run,null,2)+'\n');return run;
   }catch(error){

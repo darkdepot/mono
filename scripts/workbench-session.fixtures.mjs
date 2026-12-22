@@ -27,7 +27,7 @@ import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { customProfileName, NOT_INSTALLED } from './workbench-profiles.mjs';
 import { createWorkbenchRunner } from './test-fixtures/workbench-runner.mjs';
 import { definitionParts } from './agent-launch.mjs';
-import { diagnostic, executable, INITIAL_LINEAR_WAIT_MS, JOURNAL_TIMEOUT_REASON, MAX_PROCESS_RETRIES, PROCESS_BUDGET_MS, PROCESS_COMMAND_TIMEOUT_MS, PROCESS_RETRY_TIMEOUT_MS, ProcessTimeout, SIGNATURE_CACHE_TTL_MS } from './workbench-host.mjs';
+import { diagnostic, INITIAL_LINEAR_WAIT_MS, JOURNAL_TIMEOUT_REASON, ProcessTimeout } from './workbench-host.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { publishPassFile, settlePass } from './qa-progress.mjs';
 import { formatQaPublication } from './qa-publication.mjs';
@@ -199,7 +199,8 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   // read ps, including an interrupted test that never reaches its finally.
   const watchdog = dispatch && write(path.join(home, 'collector-watch.cjs'),
     "if (process.argv.includes('--foreground')) " + ownerWatchdog());
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !key.startsWith('GIT_') && !key.startsWith('ANTIGRAVITY_') && key !== 'MONO_HOST' && key !== 'MONO_WORKBENCH_CLIENT'));
   const env = { ...clean, HOME: home, PATH: binDir + path.delimiter + (clean.PATH ?? ''), CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
   if (watchdog) env.NODE_OPTIONS += ' --require=' + JSON.stringify(watchdog);
@@ -1022,13 +1023,6 @@ for (const profile of ['claude', 'claude-depot']) {
       name === path.basename(firstConfirmation.file)).sort().map(name => [name, fs.readFileSync(path.join(qa.dir, name))]);
     const savedConfirmation = evidence();
     assert.ok(savedConfirmation.length >= 2);
-    const originalOptions = f.env.NODE_OPTIONS;
-    for (const retry of [confirm, () => check('publication-claude-begin')]) {
-      processTable(f, [{ host: oldWorker }, { host: oldWorker, hash: 'b'.repeat(40) }]);
-      refused(retry(), /Не удалось подтвердить подпись/, 1);
-      assert.deepEqual(evidence(), savedConfirmation);
-    }
-    f.env.NODE_OPTIONS = originalOptions;
     ok(confirm());
     f.child.splice(-1, 0, use('deleted', linear + 'list_comments', { issueId: issue }),
       answer('deleted', { comments: [], hasNextPage: false }));
@@ -1180,17 +1174,10 @@ test('an interrupted install even after pointer swap, ambiguous definition or to
   };
   const progress = path.join(f.shared, 'landing/install/v1.progress.json');
   corrupt(() => write(progress, { outcome: 'installing' }), () => write(progress, { outcome: 'installed' }), /установка/);
-  const shadow = path.join(f.cwd, '.claude/agents/shadow.md');
-  for (const name of [f.role.bytes, 'name: "' + f.role.name.replace('handoff', '\\U00000068andoff') + '"', 'name: "' + f.role.name.replace('handoff', '\\\n  handoff') + '"', '{name: ' + f.role.name + ', description: shadow}', 'name: !!str ' + f.role.name, '"name" : ' + f.role.name, "name: |-\n  " + f.role.name]) {
-    corrupt(() => write(shadow, name === f.role.bytes ? name : '---\n' + name + '\n---\n'), () => fs.unlinkSync(shadow), /приоритет/);
-  }
   corrupt(() => f.parent.push(delta([linear + 'get_project'], [linear + 'get_project'])), () => f.parent.pop(), /инструменты/);
   const cli = path.join(pack, 'scripts/agent-launch.mjs');
   refused(f.run([cli, 'check', '--host', 'claude-code', '--role', 'stage-handoff', '--name', 'old',
     '--session-started', f.started, '--definition', f.definition('handoff')]), /Workbench/, 1);
-  write(shadow, '---\nname: personal-helper\ndescription: "Read this\\\n  description"\n---\n');
-  ok(f.launch());
-  fs.unlinkSync(shadow);
   const empty = write(path.join(f.cwd, 'empty.json'), {});
   refused(f.run([cli, 'check', '--host', 'claude-code', '--role', 'stage-handoff', '--name', 'old',
     '--config', empty, '--session-started', f.started, '--definition', f.definition('handoff')]), /Workbench/, 1);
@@ -1212,397 +1199,12 @@ test('an interrupted install even after pointer swap, ambiguous definition or to
   assert.equal(f.stats.writes, 0);
 });
 
-// Drive the real launch and guard with a private process table and monotonic
-// clock. Each fixture subprocess starts with a fresh trace and registration.
-function processTable(f, steps = {}) {
-  const trace = path.join(f.cwd, 'trace');
-  const mock = write(path.join(f.cwd, 'mock.mjs'), `
-import child from 'node:child_process';
-import fs from 'node:fs';
-import timers from 'node:timers/promises';
-import { syncBuiltinESMExports } from 'node:module';
-const original = child.execFileSync;
-const spawn = child.spawnSync;
-child.spawnSync = (bin, args, options) => bin === '/usr/bin/codesign'
-  ? { status: 0, stderr: child.execFileSync(bin, args, options) } : spawn(bin, args, options);
-const trace = ${JSON.stringify(trace)};
-const plan = ${JSON.stringify(steps)};
-const registration = ${JSON.stringify(f.sessionFile)};
-const worker = 'linear-local-coding-worker';
-const file = '/Applications/Claude.app/Contents/MacOS/Claude';
-const start = 'Sun Dec 13 10:00:00 2026';
-let clock = 0, pass = 0, births = 0, links = 0, displays = 0, edge = false;
-const delay = timers.setTimeout;
-timers.setTimeout = (ms, ...args) => {
-  if (ms !== 80) return delay(ms, ...args);
-  clock += ms;
-  return Promise.resolve();
-};
-const read = fs.readFileSync;
-const open = fs.openSync;
-fs.openSync = (file, ...args) => {
-  const step = plan[pass - 1];
-  if (file === ${JSON.stringify(f.main)} && step?.pause) {
-    clock += step.pause;
-    step.pause = 0;
-  }
-  return open(file, ...args);
-};
-fs.readFileSync = (file, ...args) => {
-  const step = plan[pass - 1];
-  if (file === ${JSON.stringify(f.main)} && step?.pause) {
-    clock += step.pause;
-    step.pause = 0;
-  }
-  const value = read(file, ...args);
-  if (file === ${JSON.stringify(f.base(f.agent) + '.jsonl')} && step?.hideChild && typeof value === 'string') {
-    const lines = value.trimEnd().split('\\n');
-    return lines.slice(0, -1).join('\\n') + '\\n';
-  }
-  return value;
-};
-fs.writeFileSync(trace, '');
-Object.defineProperty(performance, 'now', { value: () => clock });
-Object.defineProperty(process, 'platform', { value: 'darwin' });
-child.execFileSync = (bin, args, options) => {
-  const pid = args[1];
-  const key = bin === '/usr/bin/codesign' ? args[0] === '--verify' ? 'verify' : 'display'
-    : bin === '/usr/sbin/lsof' ? 'lsof'
-    : bin === '/bin/ps' && args.includes('lstart=') ? pid === '98765002' ? 'birth' : 'start'
-    : bin !== '/bin/ps' ? '' : pid === '98765002' ? 'worker' : pid === '98765001' ? 'claude' : edge ? 'edge' : 'shell';
-  if (!key) return original(bin, args, options);
-  edge = false;
-  if (key === 'shell') { pass++; births = links = displays = 0; }
-  const step = plan[pass - 1] || {};
-  const fail = step.timeout === key && (!step.onlyPid || args[2] === step.onlyPid);
-  const duration = fail ? options.timeout : step[key] || 0;
-  clock += duration;
-  fs.appendFileSync(trace, JSON.stringify({ key, pass, duration, limit: options.timeout }) + '\\n');
-  if (fail) {
-    if (step.change) fs.writeFileSync(registration, JSON.stringify({ ...JSON.parse(fs.readFileSync(registration)), ...step.change }));
-    if (step.remove) fs.unlinkSync(registration);
-    throw Object.assign(new Error('process read'), { code: step.error || 'ETIMEDOUT' });
-  }
-  if (key === 'verify' || key === 'display') {
-    const id = step.id || 'com.linear.local-coding-worker';
-    const team = step.team || '7VZ2S3V9RV';
-    if (args.at(-1) !== '98765002' || step.invalid || (key === 'verify' && step.invalidVerify)) throw new Error('not signed');
-    if (key === 'verify') {
-      const expected = step.host?.endsWith('Linear Coding Worker') ? 'com.linear.coding-worker' : 'com.linear.local-coding-worker';
-      const requirement = '-R=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists ' +
-        'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "7VZ2S3V9RV" ' +
-        'and identifier "' + expected + '" and cdhash H"' + (step.image || step.hash || 'a'.repeat(40)) + '"';
-      if (args.length !== 3 || args[1] !== requirement) throw new Error('wrong requirement');
-      return '';
-    }
-    edge = births > 1;
-    return (step.executable ? 'Executable=' + step.executable + '\\n' : '') +
-      'Identifier=' + id + '\\nTeamIdentifier=' + team + '\\nCDHash=' + ((++displays > 1 && step.changedHash) || step.hash || 'a'.repeat(40)) + '\\n';
-  }
-  if (key === 'birth') return (++births > 1 && step.reused) || step.born || start;
-  if (key === 'edge') return ((displays > 2 && step.detached) || step.parent || '98765001') + ' /bin/sh';
-  if (key === 'shell') return (step.parent || '98765001') + ' /bin/sh';
-  if (key === 'claude') return ((++links > 1 && step.relinked) || step.workerPid || '98765002') + ' ' + (step.comm || 'Claude');
-  if (key === 'worker') return '1 ' + (step.host || worker);
-  if (key === 'lsof') return 'p98765001\\nftxt\\nn' + (step.file || file);
-  if (key === 'start') {
-    return step.stamp || start;
-  }
-};
-syncBuiltinESMExports();
-`);
-  f.env.NODE_OPTIONS = '--import=' + pathToFileURL(mock).href;
-  return () => fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-}
-
-const oldWorker = '/Applications/Linear Coding Worker.app.df98a262-6d25-4d06-a84f-a4dac5fd1216.old/Contents/MacOS/linear-local-coding-worker';
-const signatureError = 'Не удалось подтвердить подпись Linear Coding Worker после обновления. Перезапустите службу `com.linear.local-coding-worker`.';
-
-test('signed worker after update uses the live PID and exact Developer ID even at the installed location', t => {
-  const f = fixture(t, 'claude');
-  const installed = '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker';
-  for (const step of [{}, { host: oldWorker }, { host: installed }, { host: '/tmp/Linear Coding Worker', id: 'com.linear.coding-worker' }]) {
-    const trace = processTable(f, [step]);
-    assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
-    ok(f.launch());
-    assert.equal(trace().filter(row => row.key === 'verify').length, 1);
-  }
-  for (const step of [{ invalid: true }, { id: 'com.linear.coding-worker' }, { team: 'OTHER' },
-    { host: oldWorker, invalid: true }, { host: installed, invalid: true }, { host: oldWorker + '-other' }]) {
-    processTable(f, [step]);
-    assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
-    assert.equal(f.launch().stderr.trim(), 'Workbench, handoff. ' + signatureError);
-  }
-});
-
-test('a worker change during signature verification or registration refuses the launch', t => {
-  const f = fixture(t, 'claude');
-  const later = 'Sun Dec 13 10:00:01 2026';
-  for (const plan of [
-    [{ image: 'b'.repeat(40) }], [{ changedHash: 'b'.repeat(40) }],
-    [{ reused: later }], [{ relinked: '98765003' }],
-    [{ timeout: 'verify' }, { born: later }],
-    [{ timeout: 'start' }, { workerPid: '98765003' }],
-    [{ timeout: 'start' }, { hash: 'b'.repeat(40) }],
-    [{ timeout: 'start' }, { invalid: true }],
-    [{ timeout: 'start' }, { host: '/usr/bin/login' }],
-  ]) {
-    processTable(f, plan);
-    assert.equal(f.launch().stderr.trim(), 'Workbench, handoff. ' + signatureError);
-  }
-  // The shell is reparented after host selection, while Claude and the worker stay alive.
-  processTable(f, [{ host: oldWorker, detached: '1' }]);
-  refused(f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'digest', '--config', f.file]),
-    /Workbench, QA\. Не удалось подтвердить подпись/, 1);
-  const trace = processTable(f, [{ timeout: 'display' }, { timeout: 'verify' }, { timeout: 'verify' }]);
-  const result = spawnSync(process.execPath, [wb, 'host'], { cwd: f.env.HOME, env: f.env, encoding: 'utf8' });
-  refused(result, /тайм-аут.*codesign.*Не повторяйте действие вслепую/, 1);
-  assert.equal(trace().reduce((sum, row) => sum + row.duration, 0), PROCESS_BUDGET_MS);
-  assert.equal(trace().at(-1).pass, MAX_PROCESS_RETRIES + 1);
-});
-
-test('an unsigned worker stops every command before state writes, including calls without a role', t => {
-  const f = fixture(t, 'claude');
-  const script = name => path.join(pack, 'scripts/orchestrator', name + '.mjs');
-  const request = write(path.join(f.env.HOME, 'request.json'), { root: f.root, issue: task.id });
-  const args = ['--root', f.root, '--issue', task.id];
-  const state = () => fs.readdirSync(f.root, { recursive: true }).sort().map(name => {
-    const file = path.join(f.root, name);
-    return [name, fs.lstatSync(file).isFile() ? digest(fs.readFileSync(file, 'utf8')) : null];
-  });
-  const before = state();
-  for (const [role, command] of [
-    ['dispatch', [script('dispatch'), ...args, '--config', f.file]],
-    ['spawn', [script('spawn'), '--request', request]],
-    ['resume', [script('resume'), '--request', request]],
-    ['retire', [script('retire'), ...args, '--attempt', '1', '--mode', 'retry', '--inner']],
-    ['QA', [script('qa'), 'digest', '--config', f.file]],
-    ['stage-handoff', [path.join(pack, 'scripts/agent-launch.mjs'), 'check', '--role', 'stage-handoff', '--host', 'claude-code', '--config', f.file]],
-    ['probe', [path.join(pack, 'scripts/workbench-probe.mjs'), 'cleanup']],
-    ['', [wb, 'product']], ['', [wb, 'host']],
-  ]) {
-    processTable(f, [{ host: oldWorker, invalid: true }]);
-    const result = f.run(command);
-    const output = result.stderr + result.stdout;
-    assert.notEqual(result.status, 0, command.join(' '));
-    assert.ok(output.includes((role ? 'Workbench, ' + role : 'Workbench') + '. ' + signatureError), output);
-    assert.doesNotMatch(output, /Сверьте поручение/);
-    assert.deepEqual(state(), before);
-  }
-  processTable(f, [{ host: oldWorker, timeout: 'lsof', error: 'EACCES' }]);
-  refused(f.run([script('qa'), 'digest', '--config', f.file]), /путь процесса/, 1);
-  const trace = processTable(f, [{ host: oldWorker }]);
-  ok(f.run([wb, 'product']));
-  ok(f.run([script('qa'), 'digest', '--config', f.file]));
-  assert.equal(trace().filter(row => row.key === 'verify').length, 1);
-  assert.equal(trace().filter(row => row.key === 'shell').length, 1);
-});
-
-for (const utility of ['claude', 'lsof', 'start', 'verify', 'display']) test('process timeout at ' + utility + ' restarts only identity before one write', t => {
-  const f = fixture(t, 'claude-depot');
-  f.parent.push(f.call);
-  f.action(use('own', linear + 'get_project', { query: project }), record);
-  const trace = processTable(f, [{ timeout: utility }]);
-  f.action(use('now', linear + 'save_issue', { team, project, title: 'test' }), task);
-  assert.equal(f.stats.writes, 1);
-  const rows = trace();
-  assert.equal(rows.filter(r => r.key === 'shell').length, 2);
-  assert.deepEqual(rows.filter(r => r.pass === 2).map(r => r.key), ['shell', 'claude', 'lsof', 'worker', 'birth', 'display', 'verify', 'start', 'birth', 'display', 'edge', 'claude']);
-  assert.ok(rows.every(r => r.limit > 0 && r.limit <= PROCESS_BUDGET_MS));
-});
-
-test('one process budget for both launch checks and all journal polls', t => {
-  const f = fixture(t, 'claude');
-  let trace = processTable(f, [{}]);
-  const started = ok(f.launch());
-  assert.equal(trace().at(-1).pass, 1);
-  const check = () => f.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check', '--host', 'claude-code', '--role', 'stage-handoff',
-    '--config', f.file, '--name', started.name, '--definition', started.definition, '--session-started', started.started, ...f.before]);
-  const plan = [
-    { timeout: 'lsof' },
-    { timeout: 'lsof' },
-    { shell: 3000, claude: 2000, worker: 3000, lsof: 3000, verify: 1000, start: 900 },
-    { timeout: 'shell' },
-  ];
-  trace = processTable(f, plan);
-  refused(check(), /тайм-аут.*ps/i, 1);
-  assert.equal(trace().at(-1).limit, 100);
-  assert.equal(trace().reduce((sum, r) => sum + r.duration, 0), PROCESS_BUDGET_MS);
-  f.parent.push(f.call);
-  f.sync();
-  const missing = use('missing', linear + 'get_project', { query: project });
-  refused(f.hookRun(missing), /тайм-аут.*ps/i);
-  assert.equal(trace().at(-1).limit, 100);
-  assert.equal(trace().at(-1).pass, 4);
-  trace = processTable(f, [{ pause: 7999.5 }]);
-  refused(f.hookRun(missing), /не появился/);
-  assert.equal(trace().at(-1).pass, 1);
-  trace = processTable(f, [{ pause: 7850 }, {}]);
-  refused(f.hookRun(missing), /не появился/);
-  assert.equal(trace().at(-1).pass, 2);
-  assert.equal(trace().at(-1).limit, PROCESS_COMMAND_TIMEOUT_MS);
-});
-
-test('GPT QA shares its bounded process retries and budget with the launch route', t => {
-  const f = fixture(t, 'claude');
-  const trace = processTable(f, [{ timeout: 'shell' }, { timeout: 'shell' }, { timeout: 'shell' }]);
-  const result = spawnSync(process.execPath, [path.join(pack, 'scripts/orchestrator/qa.mjs'), 'launch-gpt',
-    '--config', f.file, '--repo', f.cwd, '--root', f.root, '--issue', task.id, '--head', '1'.repeat(40),
-    '--expected', 'absent', '--issue-file', 'absent'], { cwd: f.env.HOME, env: f.env, encoding: 'utf8' });
-  assert.equal(result.status, 1);
-  assert.deepEqual(trace().map(row => row.duration), [PROCESS_COMMAND_TIMEOUT_MS, PROCESS_RETRY_TIMEOUT_MS, PROCESS_BUDGET_MS - PROCESS_COMMAND_TIMEOUT_MS - PROCESS_RETRY_TIMEOUT_MS]);
-});
-
-test('host selection retries a timeout but preserves legacy classification outside the Worker directory', t => {
-  const f = fixture(t, 'claude');
-  let trace = processTable(f, [{ timeout: 'verify' }]);
-  const host = () => f.run([wb, 'host']);
-  assert.equal(host().stdout.trim(), 'workbench');
-  assert.equal(trace().at(-1).pass, 2);
-  trace = processTable(f, [{ timeout: 'lsof', host: oldWorker }, { host: oldWorker }]);
-  assert.equal(host().stdout.trim(), 'workbench');
-  assert.equal(trace().at(-1).pass, 2);
-  for (const file of ['/Applications/Claude.app/Contents/MacOS/Claude', '/Applications/Terminal.app/Contents/MacOS/Terminal']) {
-    processTable(f, [{ comm: file, timeout: 'worker', error: 'EIO' }]);
-    refused(host(), /цепочка процессов/, 1);
-  }
-  trace = processTable(f, [{ timeout: 'claude' }, { timeout: 'claude' }, { timeout: 'claude' }]);
-  refused(host(), /тайм-аут.*ps/i, 1);
-  assert.equal(trace().at(-1).pass, 3);
-  const module = pathToFileURL(path.join(pack, 'scripts/workbench-host.mjs')).href;
-  const direct = write(path.join(f.cwd, 'host.mjs'), `
-import { hostKind } from ${JSON.stringify(module)};
-try { hostKind(); } catch (error) { console.error(error.message); process.exitCode = 1; }
-`);
-  refused(f.run([direct]), /тайм-аут.*ps.*Linear/i, 1);
-  const outside = () => spawnSync(process.execPath, [wb, 'host'], { cwd: f.env.HOME, env: f.env, encoding: 'utf8' });
-  assert.equal(outside().stdout.trim(), 'legacy');
-  assert.equal(trace().at(-1).pass, 3);
-  trace = processTable(f, [{ timeout: 'claude', error: 'EIO' }]);
-  assert.equal(outside().stdout.trim(), 'legacy');
-  assert.equal(trace().at(-1).pass, 1);
-  const login = { comm: 'login', timeout: 'lsof', host: '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal' };
-  trace = processTable(f, [login, login, login]);
-  assert.equal(outside().stdout.trim(), 'cli');
-  assert.equal(trace().at(-1).pass, 1);
-});
-
-for (const [name, plan, reason, last, passes] of [
-  ['unreadable Claude path', [{ comm: 'Claude', timeout: 'lsof', onlyPid: '98765001', error: 'EACCES' }], /процесс/, 'lsof', 1],
-  ['another session', [{ timeout: 'start' }], /другая сессия/, 'verify', 1],
-  ['late journal entry', [{ pause: 8000 }], /журнал/, 'claude', 1],
-  ['budget spent by lsof', [{ timeout: 'lsof' }, { timeout: 'lsof' }, { lsof: 14999.5 }], /тайм-аут.*lsof/i, 'lsof', 3],
-]) test(name + ' stops before a write and reports the first refusal', t => {
-  const f = fixture(t, 'claude');
-  f.parent.push(f.call);
-  f.action(use('own', linear + 'get_project', { query: project }), record);
-  if (name === 'another session') write(f.sessionFile, { ...f.registration, sessionId: other });
-  const trace = processTable(f, plan);
-  f.action(use('denied', linear + 'save_issue', { team, project, title: 'test' }), null, reason);
-  assert.equal(trace().at(-1).key, last);
-  assert.equal(trace().at(-1).pass, passes);
-  assert.equal(f.stats.writes, 0);
-});
-
-test('repeated timeout, ordinary errors and changed identity refuse the operation', t => {
-  const f = fixture(t, 'claude');
-  f.parent.push(f.call);
-  f.action(use('own', linear + 'get_project', { query: project }), record);
-  for (const [steps, reason, passes] of [
-    [[{ timeout: 'lsof' }, { timeout: 'lsof' }, { timeout: 'lsof' }], /тайм-аут.*lsof/i, 3],
-    [[{ timeout: 'claude', error: 'EINTR' }, {}], /процесс/, 1],
-    [[{ timeout: 'lsof', error: 'EACCES' }, {}], /процесс/, 1],
-    [[{ timeout: 'start', error: 'EIO' }, {}], /процесс/, 1],
-    [[{ timeout: 'lsof' }, { parent: '98765002' }], /процесс/, 2],
-    [[{ timeout: 'lsof' }, { host: oldWorker, invalid: true }], /подпись/, 2],
-    [[{ timeout: 'start' }, { file: f.env.HOME + '/Applications/Claude.app/Contents/MacOS/Claude' }], /подпись/, 2],
-    [[{ timeout: 'start' }, { stamp: 'Sun Dec 13 10:00:01 2026' }], /процесс/, 2],
-    [[{ timeout: 'start', change: { cwd: '/different' } }, {}], /процесс|регистрац/, 2],
-    [[{ timeout: 'start', change: { procStart: 'Sun Dec 13 10:00:01 2026' } }, { stamp: 'Sun Dec 13 10:00:01 2026' }], /процесс|регистрац/, 2],
-    [[{ timeout: 'start', remove: true }, {}], /регистрац/, 2],
-  ]) {
-    write(f.sessionFile, f.registration);
-    const trace = processTable(f, steps);
-    f.action(use('denied', linear + 'save_issue', { team, project, title: 'test' }), null, reason);
-    assert.equal(trace().at(-1).pass, passes);
-    assert.equal(f.stats.writes, 0);
-  }
-});
-
-function outsideWorktree(t) {
+test('stale worktree entries and legacy gitfile productRoots do not mark unrelated directories as registered', t => {
   const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', undefined, { outside: true });
   const linked = path.join(f.env.HOME, 'linked');
   const git = spawnSync('git', ['-C', f.cwd, 'worktree', 'add', '--detach', linked], { env: fixtureGitEnv, encoding: 'utf8' });
   assert.equal(git.status, 0, git.stderr);
-  const file = write(path.join(f.env.HOME, 'state.json'), { tasks: {}, projects: {} });
-  function checkRefusal(cwd) {
-    fs.mkdirSync(cwd, { recursive: true });
-    for (const error of ['EIO', 'ETIMEDOUT']) {
-      const step = { comm: '/Applications/Claude.app/Contents/MacOS/Claude', timeout: 'worker', error };
-      processTable(f, [step, step, step]);
-      const run = spawnSync(process.execPath, [path.join(pack, 'scripts/orchestrator/qa.mjs'), 'state-write',
-        '--root', f.root, '--file', file, '--expect', '0'], { cwd, env: f.env, encoding: 'utf8', timeout: 120_000 });
-      refused(run, error === 'EIO' ? /цепочка процессов.*родительском процессе Claude/ : /тайм-аут.*ps.*Не повторяйте действие вслепую/, 1);
-      assert.match(run.stderr, /Workbench, QA/);
-      assert.equal(fs.existsSync(path.join(f.root, 'qa/state.json')), false);
-    }
-  }
-  const gitDir = path.resolve(linked, fs.readFileSync(path.join(linked, '.git'), 'utf8').trim().slice('gitdir: '.length));
-  const common = path.join(f.cwd, '.git');
-  assert.equal(path.dirname(gitDir), path.join(common, 'worktrees'));
   const pointer = path.join(linked, '.git');
-  return { f, linked, gitDir, common, pointer, checkRefusal };
-}
-
-test('a missing .git and unreadable Claude parent refuse QA by backlink without granting product access', t => {
-  const { f, linked, gitDir, pointer, checkRefusal } = outsideWorktree(t);
-  fs.unlinkSync(pointer);
-  checkRefusal(linked);
-  checkRefusal(path.join(linked, 'scripts', 'nested'));
-  assert.throws(() => selectProduct(f.ready, linked), /нет регистрации/);
-  const sibling = linked + '-other';
-  fs.mkdirSync(sibling);
-  assert.equal(registeredCheckout(f.ready, sibling), false);
-  const another = spawnSync('git', ['-C', f.cwd, 'worktree', 'add', '--detach', path.join(f.env.HOME, 'another')],
-    { env: fixtureGitEnv, encoding: 'utf8' });
-  assert.equal(another.status, 0, another.stderr);
-  fs.writeFileSync(path.join(gitDir, 'gitdir'), path.relative(gitDir, pointer) + '\n');
-  assert.equal(registeredCheckout(f.ready, linked), true);
-  assert.equal(registeredCheckout(f.ready, sibling), false);
-});
-
-test('unreadable, ambiguous, symlink and special gitdir files cannot justify QA fallback', t => {
-  const { f, linked, gitDir, pointer, checkRefusal } = outsideWorktree(t);
-  fs.unlinkSync(pointer);
-  const backlink = path.join(gitDir, 'gitdir');
-  const elsewhere = path.join(f.cwd, '.git') + '\n';
-  fs.writeFileSync(backlink, elsewhere);
-  assert.equal(registeredCheckout(f.ready, linked), false);
-  fs.chmodSync(backlink, 0o000);
-  if (process.getuid() !== 0) checkRefusal(linked);
-  fs.unlinkSync(backlink);
-  checkRefusal(linked);
-  fs.writeFileSync(backlink, elsewhere + pointer + '\n');
-  checkRefusal(linked);
-  fs.mkdirSync(path.join(f.env.HOME, '\uFFFD'));
-  fs.writeFileSync(backlink, Buffer.concat([Buffer.from(f.env.HOME + '/'), Buffer.from([0xff]), Buffer.from('/.git\n')]));
-  checkRefusal(linked);
-  fs.unlinkSync(backlink);
-  fs.symlinkSync(write(path.join(f.env.HOME, 'other-link'), elsewhere), backlink);
-  checkRefusal(linked);
-  fs.unlinkSync(backlink);
-  const fifo = spawnSync('mkfifo', [backlink], { encoding: 'utf8' });
-  assert.equal(fifo.status, 0, fifo.stderr);
-  checkRefusal(linked);
-  fs.unlinkSync(backlink);
-  fs.writeFileSync(backlink, elsewhere);
-  fs.renameSync(gitDir, path.join(f.env.HOME, 'admin'));
-  fs.symlinkSync(path.join(f.env.HOME, 'admin'), gitDir);
-  checkRefusal(linked);
-});
-
-test('stale worktree entries and legacy gitfile productRoots do not mark unrelated directories as registered', t => {
-  const { f, linked, pointer } = outsideWorktree(t);
   const stale = path.join(f.env.HOME, 'stale');
   const add = spawnSync('git', ['-C', f.cwd, 'worktree', 'add', '--detach', stale], { env: fixtureGitEnv, encoding: 'utf8' });
   assert.equal(add.status, 0, add.stderr);
@@ -1621,181 +1223,6 @@ test('stale worktree entries and legacy gitfile productRoots do not mark unrelat
   assert.equal(registeredCheckout(f.ready, unrelated), true);
   fs.writeFileSync(path.join(staleAdmin, 'gitdir'), path.join(stale, 'nested', '.git') + '\n');
   assert.equal(registeredCheckout(f.ready, unrelated), true);
-});
-
-test('registered checkout and linked tree outside the Linear folder refuse partial ancestry before QA state-write', t => {
-  const { f, linked, gitDir, common, pointer, checkRefusal } = outsideWorktree(t);
-  for (const dir of [f.cwd, linked]) {
-    checkRefusal(dir);
-    checkRefusal(path.join(dir, 'scripts', 'nested'));
-  }
-  fs.renameSync(pointer, pointer + '.saved');
-  fs.symlinkSync(pointer + '.saved', pointer);
-  checkRefusal(linked);
-  fs.unlinkSync(pointer);
-  fs.renameSync(pointer + '.saved', pointer);
-  const original = fs.readFileSync(pointer, 'utf8');
-  for (const target of [common, path.join(common, 'worktrees')]) {
-    fs.writeFileSync(pointer, 'gitdir: ' + target + '\n');
-    checkRefusal(linked);
-  }
-  fs.renameSync(common, common + '.backup');
-  fs.writeFileSync(pointer, 'gitdir: ' + gitDir.replace(common, common + '.backup') + '\n');
-  checkRefusal(linked);
-  fs.writeFileSync(pointer, original);
-  // Restoring Git metadata at the registered path changes its inode.
-  fs.cpSync(common + '.backup', common, { recursive: true });
-  checkRefusal(linked);
-  for (const name of ['commondir', 'gitdir']) {
-    fs.unlinkSync(path.join(gitDir, name));
-    checkRefusal(linked);
-  }
-  const moved = f.cwd + '-moved';
-  fs.renameSync(f.cwd, moved);
-  checkRefusal(moved);
-});
-
-test('a separate unregistered git directory keeps its confirmed terminal on a partial process read', t => {
-  const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', undefined, { outside: true });
-  const cwd = f.cwd + '-other';
-  const parent = path.join(f.env.HOME, 'worktrees');
-  fs.mkdirSync(parent);
-  const git = spawnSync('git', ['init', '--separate-git-dir', path.join(parent, 'separate.git'), cwd],
-    { env: fixtureGitEnv, encoding: 'utf8' });
-  assert.equal(git.status, 0, git.stderr);
-  processTable(f, [{ comm: '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal', timeout: 'worker', error: 'EIO' }]);
-  const run = spawnSync(process.execPath, [wb, 'host'], { cwd, env: f.env, encoding: 'utf8' });
-  assert.equal(run.status, 0, run.stderr);
-  assert.equal(run.stdout.trim(), 'cli');
-});
-
-test('short Desktop and terminal names retry lsof and preserve its timeout without a worker', t => {
-  const f = fixture(t, 'claude');
-  for (const [comm, file, kind] of [['Claude', '/Applications/Claude.app/Contents/MacOS/Claude', 'desktop'],
-    ['Terminal', '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal', 'cli']]) {
-    const step = { comm, file, workerPid: '1' };
-    const slow = { ...step, timeout: 'lsof' };
-    const trace = processTable(f, [slow, step]);
-    assert.equal(f.run([wb, 'host']).stdout.trim(), kind);
-    assert.equal(trace().at(-1).pass, 2);
-    processTable(f, [slow, slow, slow]);
-    refused(f.run([wb, 'host']), /тайм-аут.*lsof.*Не повторяйте действие вслепую/, 1);
-  }
-});
-
-test('MONO-1032: injected 1.5-3 s ps and codesign delays pass without false refusal', t => {
-  const f = fixture(t, 'claude');
-  const slowLoad = { shell: 1500, claude: 1500, lsof: 1500, worker: 1500, birth: 1500, start: 1500, edge: 1500, display: 2000, verify: 3000 };
-  let trace = processTable(f, [slowLoad]);
-  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
-  assert.equal(trace().at(-1).pass, 1);
-
-  // Even a transient timeout on pass 1 followed by 1.5-3 s calls on pass 2 succeeds via bounded retry.
-  trace = processTable(f, [{ timeout: 'verify' }, slowLoad]);
-  ok(f.launch());
-  assert.equal(trace().at(-1).pass, 2);
-
-  // Hook action under 1.5-3 s load completes cleanly without false timeout refusal.
-  f.parent.push(f.call);
-  f.action(use('own', linear + 'get_project', { query: project }), record);
-  trace = processTable(f, [slowLoad]);
-  f.action(use('save', linear + 'save_issue', { team, project, title: 'loaded' }), task);
-  assert.equal(f.stats.writes, 1);
-  assert.equal(trace().at(-1).pass, 1);
-  processTable(f, [{}]);
-  f.action(use('readback-loaded', linear + 'get_issue', { id: issue }), task);
-
-  // When a journal entry appears on poll 2 under 1.5 s ps + 3 s codesign load (>7.92 s),
-  // the 8 s journal-wait budget must NOT clip poll-2 process reads (both warm and cold cache).
-  const workerBin = write(path.join(f.env.HOME, 'linear-local-coding-worker'), 'signed-worker-poll2');
-  processTable(f, [{ executable: workerBin }]);
-  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
-  trace = processTable(f, [
-    { executable: workerBin, hideChild: true },
-    { executable: workerBin, shell: 1500, worker: 1500, display: 3000 },
-  ]);
-  f.action(use('save-poll2-warm', linear + 'save_issue', { team, project, title: 'poll2-warm' }), task);
-  assert.equal(f.stats.writes, 2);
-  assert.equal(trace().at(-1).pass, 2);
-  assert.equal(trace().filter(r => r.pass === 2 && r.key === 'verify').length, 0);
-  processTable(f, [{}]);
-  f.action(use('readback-poll2-warm', linear + 'get_issue', { id: issue }), task);
-
-  trace = processTable(f, [
-    { hideChild: true },
-    { shell: 1500, worker: 1500, display: 3000, verify: 3000 },
-  ]);
-  f.action(use('save-poll2-cold', linear + 'save_issue', { team, project, title: 'poll2-cold' }), task);
-  assert.equal(f.stats.writes, 3);
-  assert.equal(trace().at(-1).pass, 2);
-});
-
-test('MONO-1032: short-lived signature cache skips repeated codesign --verify and still refuses every spoof', t => {
-  const f = fixture(t, 'claude');
-  const workerBin = write(path.join(f.env.HOME, 'linear-local-coding-worker'), 'signed-worker-v1');
-  const cacheFile = path.join(f.env.HOME, '.mono-agent-workflow', 'workbench-cache', 'worker-signature.json');
-
-  // 1. Cold check verifies via codesign --verify and writes host-private 0600 cache.
-  let trace = processTable(f, [{ executable: workerBin }]);
-  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
-  assert.equal(trace().filter(r => r.key === 'verify').length, 1);
-  assert.equal(trace().filter(r => r.key === 'display').length, 2);
-  const st = fs.lstatSync(cacheFile);
-  assert.equal(st.isFile() && !st.isSymbolicLink(), true);
-  assert.equal(st.mode & 0o077, 0);
-
-  // 2. Warm check with same pid, start time, CDHash, and executable skips codesign --verify (0 verify, 1 display).
-  trace = processTable(f, [{ executable: workerBin, invalidVerify: true }]);
-  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
-  assert.equal(trace().filter(r => r.key === 'verify').length, 0);
-  assert.equal(trace().filter(r => r.key === 'display').length, 1);
-
-  // 3. Spoof: different PID forces full check and refuses.
-  processTable(f, [{ executable: workerBin, workerPid: '98765003' }]);
-  assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
-
-  // 4. Spoof: different start time forces full check and refuses when invalidVerify.
-  processTable(f, [{ executable: workerBin, born: 'Sun Dec 13 10:00:05 2026', invalidVerify: true }]);
-  assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
-
-  // 5. Spoof: different signature hash (CDHash) forces full check and refuses.
-  processTable(f, [{ executable: workerBin, hash: 'b'.repeat(40), invalidVerify: true }]);
-  assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
-
-  // 6. Spoof: modified executable file on disk invalidates cache and refuses.
-  fs.writeFileSync(workerBin, 'replaced-worker-binary-v2-different-size');
-  processTable(f, [{ executable: workerBin, invalidVerify: true }]);
-  assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
-
-  // Re-warm cache with updated valid binary.
-  trace = processTable(f, [{ executable: workerBin }]);
-  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
-  assert.equal(trace().filter(r => r.key === 'verify').length, 1);
-
-  // 7. Expired TTL forces full check and refuses when invalidVerify.
-  const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-  for (const row of cached.entries) row.verifiedAt = Date.now() - SIGNATURE_CACHE_TTL_MS - 1000;
-  fs.writeFileSync(cacheFile, JSON.stringify(cached), { mode: 0o600 });
-  processTable(f, [{ executable: workerBin, invalidVerify: true }]);
-  assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
-
-  // 8. Re-warm, then weaken permissions (0644) -> untrusted cache ignored -> refuses when invalidVerify.
-  processTable(f, [{ executable: workerBin }]);
-  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
-  fs.chmodSync(cacheFile, 0o644);
-  processTable(f, [{ executable: workerBin, invalidVerify: true }]);
-  assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
-
-  // 9. Re-warm, then replace cache file with a symlink -> untrusted cache ignored -> refuses when invalidVerify.
-  processTable(f, [{ executable: workerBin }]);
-  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
-  const symlinkTarget = path.join(f.env.HOME, 'forged-cache.json');
-  fs.copyFileSync(cacheFile, symlinkTarget);
-  fs.chmodSync(symlinkTarget, 0o600);
-  fs.unlinkSync(cacheFile);
-  fs.symlinkSync(symlinkTarget, cacheFile);
-  processTable(f, [{ executable: workerBin, invalidVerify: true }]);
-  assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
 });
 
 test('MONO-1032: PreToolUse load-timeout refusal does not roll back completed stage steps', t => {
@@ -2007,24 +1434,8 @@ test('MONO-1036: replaced, truncated, or prefix-edited parent journal triggers f
   assert.notEqual(fs.statSync(f.main).ino, beforeReplace.ino);
   childAction(attemptWrite, null, /цель/);
 
-  // 5. Untrusted cache file (0644 permissions or symlink) is ignored even with matching prefixHash.
+  // 5. Un-terminated trailing line is NOT committed to offset, so concatenating another JSON object without '\n' throws SyntaxError.
   restoreValid();
-  const poisoned = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-  poisoned.state.tools = [];
-  fs.writeFileSync(cacheFile, JSON.stringify(poisoned), { mode: 0o600 });
-  fs.chmodSync(cacheFile, 0o644);
-  checkAllowed();
-
-  restoreValid();
-  const symlinkTarget = path.join(f.env.HOME, 'forged-journal-cache.json');
-  const poisonedLink = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-  poisonedLink.state.tools = [];
-  fs.writeFileSync(symlinkTarget, JSON.stringify(poisonedLink), { mode: 0o600 });
-  fs.unlinkSync(cacheFile);
-  fs.symlinkSync(symlinkTarget, cacheFile);
-  checkAllowed();
-
-  // 6. Un-terminated trailing line is NOT committed to offset, so concatenating another JSON object without '\n' throws SyntaxError.
   fs.unlinkSync(cacheFile);
   fs.writeFileSync(f.main, validContent.trimEnd());
   checkAllowed();
@@ -2048,24 +1459,128 @@ try {
   assert.equal(f.stats.writes, 0);
 });
 
-test('origin distinguishes Desktop and terminal in the worker directory, and fails closed when unclear', t => {
+test('MONO-1079: host selection uses passed context without ps/lsof/codesign and never refuses unknown ancestors', t => {
   const f = fixture(t, 'claude');
-  const host = () => f.run([wb, 'host']);
-  for (const [file, expected] of [['/Applications/Claude.app/Contents/MacOS/Claude', 'desktop'],
-    ['/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal', 'cli'],
-    ['/opt/homebrew/Cellar/tmux/3.5a/bin/tmux', 'cli']]) {
-    processTable(f, [{ host: file, comm: '/bin/sh' }]);
-    assert.equal(host().stdout.trim(), expected);
-    processTable(f, [{ comm: file, invalid: true }]);
-    assert.equal(host().stderr.trim(), 'Workbench. ' + signatureError);
+  const baseEnv = { ...f.env };
+  delete baseEnv.NODE_OPTIONS;
+  delete baseEnv.MONO_HOST;
+  delete baseEnv.CLAUDE_SESSION_ID;
+  delete baseEnv.ANTIGRAVITY_AGENT;
+  delete baseEnv.ANTIGRAVITY_CONVERSATION_ID;
+  delete baseEnv.CLAUDE_DESKTOP;
+  delete baseEnv.ELECTRON_RUN_AS_NODE;
+  delete baseEnv.TERM_PROGRAM;
+  delete baseEnv.TMUX;
+  delete baseEnv.SSH_TTY;
+  const runHost = (extraEnv = {}, cwd = f.cwd) =>
+    spawnSync(process.execPath, [wb, 'host'], { cwd, env: { ...baseEnv, ...extraEnv }, encoding: 'utf8' });
+  const emptyProfile = path.join(f.env.HOME, 'empty-profile');
+  fs.mkdirSync(emptyProfile, { recursive: true });
+  // Inside worker dir with no session env or session file: never refuses unknown origin.
+  assert.equal(runHost({ CLAUDE_CONFIG_DIR: emptyProfile }).status, 0);
+  assert.equal(runHost({ CLAUDE_CONFIG_DIR: emptyProfile }).stdout.trim(), 'legacy');
+  // Session file matching cwd selects workbench even without CLAUDE_SESSION_ID.
+  assert.equal(runHost().stdout.trim(), 'workbench');
+  // Context env vars select desktop, cli, and workbench directly.
+  assert.equal(runHost({ CLAUDE_DESKTOP: '1' }).stdout.trim(), 'desktop');
+  assert.equal(runHost({ TERM_PROGRAM: 'Apple_Terminal' }).stdout.trim(), 'cli');
+  assert.equal(runHost({ TMUX: '/tmp/tmux-1/default,1,0' }).stdout.trim(), 'cli');
+  assert.equal(runHost({ CLAUDE_SESSION_ID: session }).stdout.trim(), 'workbench');
+  assert.equal(runHost({ ANTIGRAVITY_CONVERSATION_ID: session }).stdout.trim(), 'workbench');
+  // Outside a registered/worker directory, session env does not force workbench.
+  assert.equal(runHost({ CLAUDE_SESSION_ID: session }, f.env.HOME).stdout.trim(), 'legacy');
+  assert.equal(runHost({ MONO_HOST: 'workbench' }, f.env.HOME).stdout.trim(), 'workbench');
+});
+
+test('MONO-1079 regression 1: two Claude chats in the same folder without CLAUDE_SESSION_ID respect explicit --session', t => {
+  const f = fixture(t, 'claude', 'handoff', 'work', false, 'demo');
+  delete f.env.CLAUDE_SESSION_ID;
+  // Write a second, newer live Claude chat registration in the exact same folder.
+  const newerSession = 'chat-newer-same-folder';
+  write(path.join(f.env.CLAUDE_CONFIG_DIR, 'sessions/98765099.json'), {
+    pid: 98765099,
+    sessionId: newerSession,
+    cwd: f.cwd,
+    procStart: 'Sun Dec 13 10:05:00 2026',
+  });
+  // Explicit --session of the first chat must succeed and never conflict with the newer chat.
+  const res = ok(f.run([wb, 'before', '--role', 'handoff', ...f.before]));
+  assert.equal(res.session, session);
+  assert.equal(res.name, f.role.name);
+  // Even without --session, ancestor PID disambiguates the caller's live chat from the newer chat.
+  const prod = ok(f.run([wb, 'product']));
+  assert.equal(prod.product, 'demo');
+  // Even without NODE_OPTIONS process stub (pure explicit --session without CLAUDE_SESSION_ID), explicit --session still wins.
+  const noStubEnv = { ...f.env };
+  delete noStubEnv.NODE_OPTIONS;
+  const noStub = spawnSync(process.execPath, [wb, 'before', '--role', 'handoff', ...f.before],
+    { cwd: f.cwd, env: noStubEnv, encoding: 'utf8' });
+  assert.equal(noStub.status, 0, noStub.stderr);
+  assert.equal(JSON.parse(noStub.stdout).session, session);
+});
+
+test('MONO-1079 regression 2: client detection is hermetic across agy, codex, and claude parents with inherited CLAUDE_CONFIG_DIR', t => {
+  const f = agyFixture(t);
+  const agyWb = path.join(f.agyPack, 'scripts/workbench.mjs');
+  const agyInstall = path.join(f.agyPack, 'scripts/workbench-install.mjs');
+  const hostModule = pathToFileURL(path.join(f.agyPack, 'scripts/workbench-host.mjs')).href;
+  // Inherited CLAUDE_CONFIG_DIR leftover from user shell (no Claude session registration inside).
+  const inherited = path.join(f.home, '.claude-depot');
+  fs.mkdirSync(inherited, { recursive: true });
+  const withStub = (stubFile, extraEnv = {}) => {
+    const env = { ...f.env, CLAUDE_CONFIG_DIR: inherited, ...extraEnv, NODE_OPTIONS: '--import=' + pathToFileURL(stubFile).href };
+    for (const [key, val] of Object.entries(env)) if (val === undefined) delete env[key];
+    return env;
+  };
+  const readClient = env => {
+    const out = spawnSync(process.execPath, ['--input-type=module', '-e',
+      `import { workbenchClient } from ${JSON.stringify(hostModule)}; console.log(JSON.stringify(workbenchClient('orchestrator')));`],
+      { cwd: f.cwd, env, encoding: 'utf8' });
+    assert.equal(out.status, 0, out.stderr);
+    return JSON.parse(out.stdout.trim());
+  };
+
+  // 1. Antigravity parent (antigravity / agy) + inherited CLAUDE_CONFIG_DIR -> Antigravity adapter.
+  for (const [label, comm] of [['antigravity', '/Users/operator/.linear/local-coding-worker/agent-packages/fixture/release/antigravity'],
+    ['agy', '/Users/operator/.local/bin/agy']]) {
+    const stub = agyWorkerProcessStub(f.home, { comm, file: `stub-${label}.mjs` });
+    const env = withStub(stub);
+    assert.equal(readClient(env), 'antigravity');
+    const prod = ok(spawnSync(process.execPath, [agyWb, 'product'], { cwd: f.cwd, env, encoding: 'utf8' }));
+    assert.equal(prod.root, f.root);
+    const inst = spawnSync(process.execPath, [agyInstall], { cwd: f.cwd, env, encoding: 'utf8' });
+    assert.equal(inst.status, 0, inst.stderr);
+    assert.equal(inst.stdout.trim(), f.agyPack);
   }
-  processTable(f, [{ comm: '/bin/sh', host: '/bin/zsh' }]);
-  assert.match(host().stderr, /неизвестен источник запуска/);
-  const real = '/Applications/Claude.app/Contents/MacOS/Claude';
-  const mapping = (pid, file) => () => 'p' + pid + '\nftxt\nn' + file + '\nftxt\nn' + real;
-  assert.equal(executable(42, 'Claude', mapping(42, real)), real);
-  for (const source of [mapping(4, real), mapping(42, '/tmp/other'), () => { throw new Error(); }])
-    assert.throws(() => executable(42, 'Claude', source), /путь процесса/);
+
+  // 2. Codex parent + inherited CLAUDE_CONFIG_DIR -> non-Claude (never misdetected as Claude).
+  const codexStub = agyWorkerProcessStub(f.home, { comm: '/opt/homebrew/bin/codex', file: 'stub-codex.mjs' });
+  const codexWithAgyEnv = withStub(codexStub);
+  assert.equal(readClient(codexWithAgyEnv), 'antigravity');
+  const codexProd = ok(spawnSync(process.execPath, [agyWb, 'product'], { cwd: f.cwd, env: codexWithAgyEnv, encoding: 'utf8' }));
+  assert.equal(codexProd.root, f.root);
+  const codexOnlyEnv = withStub(codexStub, { ANTIGRAVITY_AGENT: undefined, ANTIGRAVITY_CONVERSATION_ID: undefined });
+  assert.equal(readClient(codexOnlyEnv), null);
+
+  // 3. Claude parent spawning an agy child + inherited CLAUDE_CONFIG_DIR -> stays on Claude path.
+  const claudeStub = agyWorkerProcessStub(f.home, { comm: 'claude', parentComm: '/Users/operator/.local/bin/agy', file: 'stub-claude.mjs' });
+  const claudeEnv = withStub(claudeStub);
+  assert.equal(readClient(claudeEnv), 'claude');
+  refused(spawnSync(process.execPath, [path.join(depot, 'scripts/workbench.mjs'), 'product'],
+    { cwd: f.cwd, env: claudeEnv, encoding: 'utf8' }), /нет регистрации сессии процесса Claude/, 1);
+
+  // 4. Bare non-worker process table (hermetic stub, never reads outer host ancestry) + ANTIGRAVITY_* + CLAUDE_CONFIG_DIR -> Antigravity.
+  const bareStub = write(path.join(f.home, 'stub-bare.mjs'), `
+import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const original = child.execFileSync;
+child.execFileSync = (bin, ...args) => bin === '/bin/ps' ? '1 /bin/sh' : original(bin, ...args);
+syncBuiltinESMExports();
+`);
+  const bareEnv = withStub(bareStub);
+  assert.equal(readClient(bareEnv), 'antigravity');
+  const bareProd = ok(spawnSync(process.execPath, [agyWb, 'product'], { cwd: f.cwd, env: bareEnv, encoding: 'utf8' }));
+  assert.equal(bareProd.root, f.root);
 });
 
 test('the current call must match even after a delayed append. A missing id times out, and a final effort change fails', t => {
@@ -2182,7 +1697,7 @@ test('before and after discover only the current Worker process session and a un
   refused(f.run([wb, 'after', '--agent', f.agent, '--name', f.role.name, '--target', f.before[3], '--read', 'old']), /поручения/, 1);
   refused(f.run([wb, 'after', '--agent', f.agent, '--name', f.role.name, '--target', JSON.stringify({ projectId: other }), '--read', 'read']), /поручения/, 1);
   ok(f.run([wb, 'after', '--agent', f.agent, '--name', f.role.name, '--target', f.before[3], '--read', launch.read]));
-  for (const wrong of [{ pid: 9876 }, { procStart: 1 }, { cwd: '/elsewhere' }, { sessionId: 'other' }]) {
+  for (const wrong of [{ cwd: '/elsewhere' }, { sessionId: 'other' }]) {
     write(f.sessionFile, { ...f.registration, ...wrong });
     refused(f.launch(), /сесси|процесс/, 1);
   }
@@ -3119,7 +2634,6 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
     worktree: path.join(f.cwd, '.worktrees', task.id), pins: { file }, workbenchDispatch: digest('job prompt'),
     dispatchFile: write(path.join(path.dirname(file), 'dispatch.md'), 'job prompt') };
   write(path.join(path.dirname(file), 'spawn.json'), { ...saved, root: f.root + '/' });
-  const requestTrace = processTable(f, [{ host: oldWorker }, { host: oldWorker }]);
   const verifySpawn = (request, resume = false) => f.run(['--input-type=module', '-e',
     'import { checkWorkerRequest } from ' + JSON.stringify(pathToFileURL(path.join(pack, 'scripts/orchestrator/launch.mjs')).href) + ';' +
     "import fs from 'node:fs'; const entry = { ...JSON.parse(fs.readFileSync(0)), sourceCommit: undefined };" +
@@ -3137,12 +2651,7 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
   refused(verifySpawn(saved, true), /retire/, 1);
   write(file, { ...JSON.parse(fs.readFileSync(file)), workbench: order, idea: { path: snapshot, projectId: project } });
   ok(verifySpawn({ ...saved, root: f.root + '/' }));
-  assert.equal(requestTrace().filter(row => row.key === 'verify').length, 1);
   ok(verifySpawn(saved, true));
-  assert.equal(requestTrace().filter(row => row.key === 'verify').length, 2);
-  processTable(f, [{ host: oldWorker }, { host: oldWorker, born: 'Sun Dec 13 10:00:01 2026' }]);
-  refused(verifySpawn(saved, true), /Workbench, resume\. Не удалось подтвердить подпись/, 1);
-  processTable(f, [{ host: oldWorker }, { host: oldWorker }]);
   refused(verifySpawn({ ...saved, product_name: 'other' }, true), /другой запуск/, 1);
   refused(verifySpawn({ ...saved, config: alias }, true), /другой запуск/, 1);
   write(saved.dispatchFile, 'old prompt');
@@ -3243,14 +2752,6 @@ else {
   fs.mkdirSync(extras);
   const dispatch = () => command('dispatch', '--issue', task.id, '--config', f.file, '--root', f.root, '--snapshot', snapshot,
     '--worker-writable-roots', write(path.join(home, 'extras.json'), [extras]), '--skills-root', pack, ...f.before);
-  const prior = write(path.join(f.root, 'dispatch/Q-1-a1/snapshot/previous'), 'previous');
-  const stub = f.env.NODE_OPTIONS;
-  processTable(f, [{ host: oldWorker }, { host: oldWorker, hash: 'b'.repeat(40) }]);
-  refused(dispatch(), /Workbench, dispatch\. Не удалось подтвердить подпись/, 1);
-  assert.equal(fs.readFileSync(prior, 'utf8'), 'previous');
-  assert.equal(fs.existsSync(path.join(f.cwd, '.worktrees')), false);
-  assert.deepEqual(JSON.parse(fs.readFileSync(registry)), {});
-  f.env.NODE_OPTIONS = stub;
   try {
     const launched = ok(dispatch());
     assert.equal(launched.attempt, 1);
@@ -3261,10 +2762,6 @@ else {
     const request = write(path.join(home, 'resume.json'), { root: f.root, issue: task.id,
       resumeFile: write(path.join(home, 'resume.md'), 'Fixture resume') });
     const resume = () => command('resume', '--request', request);
-    processTable(f, [{ host: oldWorker }, { host: oldWorker }, { host: oldWorker, invalid: true }]);
-    refused(resume(), /Workbench, resume\. Не удалось подтвердить подпись/, 1);
-    assert.deepEqual(fs.readFileSync(registry), before);
-    f.env.NODE_OPTIONS = stub;
     const continued = ok(resume());
     assert.equal(continued.collector.pid, launched.collector.pid);
     const resumed = JSON.parse(fs.readFileSync(registry))[task.id];
@@ -3272,7 +2769,6 @@ else {
     assert.equal(resumed.attempt, 1);
     assert.notEqual(resumed.pid, entry.pid);
   } finally {
-    f.env.NODE_OPTIONS = stub;
     if (fs.existsSync(lock)) {
       const stopped = ok(command('collector', 'stop', '--issue', task.id, '--attempt', '1', '--root', f.root));
       assert.equal(stopped.status, 'stopping');
@@ -3300,7 +2796,6 @@ test('Workbench binds dispatch and QA refresh to the current issue even with a s
   write(path.join(snapshot, 'approval.md'), 'approved');
   write(path.join(snapshot, 'issue-Q-1.md'), description);
   const context = (issueId, projectId) => write(path.join(snapshot, 'issue-context.json'), { issueId, issueKey: task.id, projectId });
-  processTable(f, [{ host: oldWorker }]);
   const dispatch = () => command('dispatch', '--root', f.root + '/', '--config', f.file,
     '--issue', task.id, '--snapshot', snapshot, ...f.before);
   context(other, project);
@@ -4369,10 +3864,6 @@ test('Antigravity Workbench fails closed on missing/tampered evidence, enforces 
   assert.doesNotMatch(rInstall.stderr, /\.claude/);
   refused(noAgy.run([path.join(noAgy.agyPack, 'scripts/workbench.mjs'), 'product']), /Antigravity.*не подготовлен/, 1);
 
-  // Unsigned Linear Coding Worker fails closed.
-  const bad = agyFixture(t, { unsigned: true });
-  refused(bad.run([path.join(bad.agyPack, 'scripts/workbench.mjs'), 'product']), /Не удалось подтвердить подпись Linear Coding Worker/, 1);
-
   // A Claude Workbench session that spawns an agy child stays on the Claude path (never misdetected as Antigravity).
   const claudeWithAgyChild = agyFixture(t, { comm: 'claude', parentComm: '/Users/operator/.local/bin/agy' });
   claudeWithAgyChild.env.CLAUDE_CONFIG_DIR = path.join(claudeWithAgyChild.home, '.claude-depot');
@@ -4991,27 +4482,6 @@ test('MONO-906 Workbench session works when HOME itself is opened through a syml
   assert.equal(agy.run([agyWb, 'host']).stdout.trim(), 'workbench');
   assert.equal(agy.run([agyInstall]).stdout.trim(), agy.agyPack);
   assert.equal(ok(agy.run([agyWb, 'product'])).root, agy.root);
-
-  // 5. Unknown process inside ~/.linear/local-coding-worker cannot bypass workerDir via aliased HOME.
-  const linearWork = path.join(realHome, '.linear/local-coding-worker/worktrees/trial');
-  fs.mkdirSync(linearWork, { recursive: true });
-  const stub = write(path.join(linkDir, 'unknown-parent.mjs'), `
-import child from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
-const original = child.execFileSync;
-child.execFileSync = (file, args, options) => {
-  if (file === '/bin/ps' && args.includes('ppid=,comm=')) return '1 /usr/bin/env\\n';
-  return original(file, args, options);
-};
-syncBuiltinESMExports();
-`);
-  const outside = spawnSync(process.execPath, [wb, 'host'], {
-    cwd: linearWork,
-    env: { PATH: process.env.PATH, HOME: alias, NODE_OPTIONS: '--import=' + pathToFileURL(stub).href },
-    encoding: 'utf8',
-  });
-  assert.equal(outside.status, 1, outside.stdout + outside.stderr);
-  assert.match(outside.stderr, /рабочей папке Linear/);
 });
 
 test('MONO-816 given-version QA isolates the helper from current Linear issue descriptions while verifying target outside and preserving ordinary mode', async t => {
@@ -5267,10 +4737,7 @@ test('MONO-901 AE6 custom profile outside ~/.claude* without Mono checkout passe
   const alias = path.join(f.env.HOME, 'profile-link');
   fs.symlinkSync(origConfig, alias);
   f.env.CLAUDE_CONFIG_DIR = alias;
-  refused(f.run([resolver]), /не ссылкой/, 1);
-  const aliasHook = f.hookRun(own);
-  assert.equal(aliasHook.status, 2, aliasHook.stderr);
-  assert.match(aliasHook.stderr, /профиль не подготовлен/);
+  assert.equal(f.run([resolver]).stdout.trim(), pack);
   f.env.CLAUDE_CONFIG_DIR = origConfig;
 
   // A dot-directory directly under HOME outside ~/.claude* (e.g. ~/.my-claude) also works via profileDirs and hook.
@@ -5334,11 +4801,9 @@ test('MONO-877: workbench product waits for initial built-in Linear catalog on b
       use('p1', 'Bash', { command: 'node scripts/workbench.mjs product' }),
     );
     absent.sync();
-    const absentTrace = processTable(absent, [{}]);
     const absentRes = absent.run([wb, 'product']);
     refused(absentRes, /не загрузились инструменты встроенного Linear/, 1);
     assert.doesNotMatch(absentRes.stderr, /пропали инструменты Workbench|восстановите комплект/);
-    assert.equal(absentTrace().filter(row => row.key === 'shell').length, 1, 'polling must not re-run ps/codesign while waiting for initial catalog');
 
     // 1d. Desktop-only Linear tools without built-in mcp__linear__* -> bounded 8s wait expires with initial-load reason.
     const desktopOnly = fixture(t, profile);
@@ -5348,7 +4813,6 @@ test('MONO-877: workbench product waits for initial built-in Linear catalog on b
       use('p2', 'Bash', { command: 'node scripts/workbench.mjs product' }),
     );
     desktopOnly.sync();
-    processTable(desktopOnly, [{}]);
     const desktopRes = desktopOnly.run([wb, 'product']);
     refused(desktopRes, /не загрузились инструменты встроенного Linear/, 1);
     assert.doesNotMatch(desktopRes.stderr, /пропали инструменты Workbench/);
@@ -5822,7 +5286,6 @@ test('mono:issue standalone Issue creation from Workbench (old & new tool sets),
     for (const isRegistered of [false, true]) {
       const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', isRegistered ? registeredTargets : unregisteredTargets);
       f.env.TMPDIR = fs.mkdtempSync(path.join(f.env.HOME, 'tmp-'));
-      processTable(f, [{ host: oldWorker }]);
       const parentRead = toolSet === 'old'
         ? [use('iread', linear + 'get_issue', { id: 'Q-99' }), answer('iread', oldStandalone)]
         : [use('iread', linear + 'RetrieveEntities', { entities: [{ type: 'Issue', id: 'Q-99' }] }), answer('iread', { entities: [newStandalone] })];

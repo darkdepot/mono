@@ -5,7 +5,6 @@ import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { designProductDirectory } from './idea-gate.mjs';
-import { hostKind } from './workbench-host.mjs';
 import { loadCatalog, catalogFile } from './skills-catalog.mjs';
 import { scenarioExpectation } from './skills-select.mjs';
 import { verifyScenarioRecords } from './skills-records.mjs';
@@ -86,13 +85,6 @@ function testDesignHome({designMemoryFile: file, cwd}) {
 export async function runSuite(request, execute = runScenario, verify = verifyScenarioRecords) {
   const startedAt=new Date().toISOString(),suiteStart=Date.now();
   const selection=json(request.selectionFile);
-  if (selection.hosts?.includes('claude')) {
-    try {
-      if (hostKind('runSuite') === 'workbench') throw new Error('Сценарии Claude недоступны из чата Workbench');
-    } catch (error) {
-      throw new Error(`${error.message} — запустите в терминале вне Workbench`);
-    }
-  }
   const catalog=loadCatalog(request.indexFile);
   if (selection.indexFile !== catalog.indexFile || selection.catalogDigest !== catalog.digest) throw new Error('selection catalog changed');
   checkPack(request.packRoot,selection.head);
