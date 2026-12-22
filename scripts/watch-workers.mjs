@@ -5,7 +5,7 @@ import { powerEvents, awakeWindow } from './qa-sleep.mjs';
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
 // stable line per worker liveness event to stdout:
 //
-//   <ISO time> EVENT:<stall|dead|hung|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
+//   <ISO time> EVENT:<stall|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
 //
 // Checks per scan (log checks apply only to Issues present in workers.json,
 // the active registry; logs of retired Issues are history and are skipped
@@ -63,8 +63,8 @@ import { DEATH_EXITS, recordWorkerDeath } from "./orchestrator/worker-deaths.mjs
 import { confirmedShip, effectivePins } from "./orchestrator/command-state.mjs";
 import { recordGreenShip } from "./late-pr-remarks.mjs";
 import { issuePasses, progressStop } from "./gate.mjs";
-import { atomicJson, deliveryConfig, processGroupOf, processStart, processStartEpoch, IDENTITY_FIELDS, identity, packLayout, runtimePackRoot, withLock, workerDeathCause } from "./runtime.mjs";
-import { isStopRequested, sameStart, stampStopRequested, stopWorkerGroup } from "./orchestrator/stop.mjs";
+import { atomicJson, deliveryConfig, processStart, processStartEpoch, IDENTITY_FIELDS, identity, packLayout, runtimePackRoot, workerDeathCause } from "./runtime.mjs";
+import { isStopRequested, sameStart } from "./orchestrator/stop.mjs";
 
 import { workerTransport } from "./worker-transport.mjs";
 import { loginKeepalive } from "./claude-login.mjs";
@@ -110,7 +110,7 @@ function usage(exitCode = 2) {
   console.error("");
   console.error("Watch an orchestrator mailbox root (logs/, reports/, workers.json) and");
   console.error("print one line per worker liveness event to stdout:");
-  console.error("  <ISO time> EVENT:<stall|dead|hung|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
+  console.error("  <ISO time> EVENT:<stall|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
   console.error("");
   console.error("Options:");
   console.error("  --root <dir>        Orchestrator root, e.g. ~/.mono-agent-workflow/orchestrator/<product> (required)");
@@ -215,7 +215,7 @@ const hangLimitMs = (args.hangSec ?? args.configHangSec ?? DEFAULT_HANG_SEC) * 1
 const commandLimitMs = args.hangSec !== null
   ? args.hangSec * 1000
   : (args.configHangSec && args.configHangSec !== DEFAULT_HANG_SEC ? args.configHangSec * 1000 : RUNNING_COMMAND_LIMIT_MS);
-const NON_REPEATING_EVENTS = new Set(["dead", "hung", "long-command", "failed", "spawn-fail", "completed-without-report"]);
+const NON_REPEATING_EVENTS = new Set(["dead", "long-command", "failed", "spawn-fail", "completed-without-report"]);
 const emittedAt = new Map();
 const emittedReportVersions = new Map();
 const emittedRejectedPhaseVersions = new Map();
@@ -223,7 +223,6 @@ const emittedGateAckVersions = new Map();
 const logInspectionStates = new Map();
 const commandObservations = new Map();
 const progressObservations = new Map();
-const stoppingIssues = new Set();
 const warnedOnce = new Set();
 let lastEventAtMs = null;
 let oneShotNeedsRescan = false;
@@ -1057,41 +1056,6 @@ function isDecisionWaitPhase(latestPhase, log, entry) {
   return false;
 }
 
-async function stopHungWorker(issue, entry, logName, awakeText, nowMs, obs) {
-  if (args.once || stoppingIssues.has(issue)) return;
-  stoppingIssues.add(issue);
-  try {
-    await withLock(path.join(args.root, "launch.lock"), async () => {
-      const fresh = loadRegistry(path.join(args.root, "workers.json")).entries[issue];
-      if (!fresh || isStopRequested(fresh)) return;
-      if (fresh.pid !== entry.pid) return;
-      if (entry.procStart && !sameStart(fresh.procStart ?? "", entry.procStart)) return;
-      const group = fresh.processGroup ?? fresh.pid;
-      if (fresh.pid === process.pid || group === processGroupOf(process.pid)) return;
-      const { entry: stampedEntry } = stampStopRequested(args.root, issue, {
-        reason: "hung-60m",
-        by: "watcher",
-        expectedAttempt: fresh.attempt ?? null,
-      });
-      await stopWorkerGroup(stampedEntry);
-      obs.hungHandled = true;
-      emitEvent(
-        "hung",
-        issue,
-        `log ${logName} no progress for ${awakeText}; process group ${group} stopped`,
-        `hung:${issue}:${fresh.pid}:${fresh.procStart ?? ""}`,
-        nowMs,
-        Infinity
-      );
-    });
-  } catch (error) {
-    if (error?.code === "ELOCKED") return; // Busy launch.lock defers removal to the next scan.
-    warnOnce(`hung stop ${issue}: ${error.message}`);
-  } finally {
-    stoppingIssues.delete(issue);
-  }
-}
-
 function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, latestPhase = null) {
   const registryEntry = registry[log.issue];
   if (isStopRequested(registryEntry)) {
@@ -1203,32 +1167,54 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
     );
   }
 
-  const turn = transport.turnState?.(registryEntry);
-  if (turn && !report && !gateAck && !decisionWait) {
-    const event = turn.status === "failed" ? "failed" : "completed-without-report";
-    const detail = `${turn.status} turn without an attempt-correlated terminal report; resume the same session for a report`;
-    if (event === "failed") emitDeath(event, log.issue, detail, registryEntry, log.filePath, nowMs);
-    else emitEvent(event, log.issue, detail, `${event}:${log.name}`, nowMs, Infinity);
-    return;
-  }
   const pausedOnAck =
     gateAck !== null &&
     ackBelongsToAttempt(gateAck.stat, log);
   const reportStat = report?.stat ?? null;
   const hasFreshReport = !pausedOnAck && reportStat !== null && isFreshForLog(reportStat, log);
+  const turn = transport.turnState?.(registryEntry);
+  if (turn && !report && !gateAck && !decisionWait) {
+    const event = turn.status === "failed" ? "failed" : "completed-without-report";
+    const detail = `${turn.status} turn without an attempt-correlated terminal report; resume the same session for a report`;
+    if (event === "failed") emitDeath(event, log.issue, detail, registryEntry, log.filePath, nowMs);
+    else emitEvent(event, log.issue, detail, `${event}:${log.name}:${registryEntry?.pid ?? ""}:${registryEntry?.procStart ?? ""}`, nowMs, Infinity);
+    return;
+  }
+  const hasResumeOffsetAtEnd = Number.isFinite(registryEntry?.logOffset) && log.stat.size <= registryEntry.logOffset;
+  const completedCurrentTurn = inspection.turnOutcome === "completed" && !hasResumeOffsetAtEnd;
+  if (!turn && pidState === "dead" && completedCurrentTurn &&
+      !hasFreshReport && !gateAck && !decisionWait) {
+    const detail = `completed turn without an attempt-correlated terminal report (${log.name}); resume the same session for a report`;
+    emitEvent(
+      "completed-without-report",
+      log.issue,
+      detail,
+      `completed-without-report:${log.name}:${registryEntry?.pid ?? ""}:${registryEntry?.procStart ?? ""}`,
+      nowMs,
+      Infinity
+    );
+    return;
+  }
   const continuationPending = registryEntry?.last_wait &&
     !(log.stat.mtimeMs >= Date.parse(registryEntry.last_wait.consumedAt));
   // MONO-847 (U2): live process with no real progress for 60 awake minutes (reconnect/retry
-  // errors do not reset progress) and no unfinished command is stopped as a process group in
-  // persistent mode; --once never kills processes. Evaluated before ageSec < stallSec so
-  // repeated reconnect lines that keep updating log mtime cannot mask a hung worker.
+  // errors do not reset progress) emits one advisory EVENT:long-command for inspection without
+  // sending any signal. Never kill live work on a timer.
   if (pidState === "alive" && progressObs && !command && !commandInspectionPending &&
       !pausedOnAck && !continuationPending && !phasePending && !decisionWait && !hasFreshReport &&
-      inspection.turnOutcome !== "completed" && !args.once && !progressObs.hungHandled &&
-      !stoppingIssues.has(log.issue) && nowMs - progressObs.since >= hangLimitMs) {
+      inspection.turnOutcome !== "completed" && !progressObs.hungHandled &&
+      nowMs - progressObs.since >= hangLimitMs) {
     const awake = awakeWindow(progressObs.since, nowMs, powerEvents());
     if (awake.ms >= hangLimitMs) {
-      void stopHungWorker(log.issue, registryEntry, log.name, awake.text, nowMs, progressObs);
+      progressObs.hungHandled = true;
+      emitEvent(
+        "long-command",
+        log.issue,
+        `log ${log.name} no progress for ${awake.text} (live pid ${registryEntry.pid}); inspect progress`,
+        `long-command:no-progress:${log.name}:${registryEntry.pid}:${registryEntry.procStart ?? ""}:${progressObs.count}`,
+        nowMs,
+        Infinity
+      );
       return;
     }
   }
@@ -1320,7 +1306,7 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
   if (pidState === "dead" || (pidState !== "alive" && ageSec >= args.stallSec * 2)) {
     // MONO-847 (U1): a cleanly finished turn is not a crash; emit EVENT:dead only without
     // a completed turn (abrupt exit, truncated turn, host reboot / reused PID, or failed turn).
-    if (inspection.turnOutcome === "completed") return;
+    if (completedCurrentTurn) return;
     const detail = pidState === "dead"
       ? `log ${log.name} silent for ${ageSec}s and writer pid ${registryEntry.pid} is gone`
       : `log ${log.name} silent for ${ageSec}s (over 2x stall threshold ${args.stallSec}s) with no writer evidence`;

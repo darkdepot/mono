@@ -1,5 +1,6 @@
 // MONO-847: watcher distinguishes real crash from finished turn / decision wait / intentional stop,
-// stops 60-minute hung workers safely in persistent mode, never auto-restarts, and never repeats unchanged events.
+// never kills live workers on a timer (emits advisory EVENT:long-command only), never auto-restarts,
+// clears process-bound stopRequested on resume, and never repeats unchanged events.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,8 +8,10 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
-import { processStart, processStartEpoch, readJson, withLock } from "./runtime.mjs";
-import { stampStopRequested, stopWorker, StopError } from "./orchestrator/stop.mjs";
+import { fixturePack, registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
+import { processStart, processStartEpoch, readJson } from "./runtime.mjs";
+import { isStopRequested, stampStopRequested, stopWorker, StopError } from "./orchestrator/stop.mjs";
+import { resumeWorker } from "./orchestrator/launch.mjs";
 import { processTableAvailable } from "./test-fixtures/fixture-processes.mjs";
 
 const checkout = process.cwd();
@@ -25,7 +28,7 @@ const gone = async (pid, ms = 5000) => {
 };
 
 function makeRoot(t, prefix = "mono-847-") {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, "logs"), { recursive: true });
   fs.mkdirSync(path.join(root, "reports"), { recursive: true });
@@ -57,22 +60,39 @@ function spawnDetachedSleeper(t) {
   return child;
 }
 
-test("MONO-847 (U1): finished Codex/Claude turns, decision waits, and stopRequested never emit EVENT:dead", t => {
+test("MONO-847 (U1): finished Codex/Claude turns, decision waits, and stopRequested never emit EVENT:dead; Codex turn without report emits EVENT:completed-without-report", t => {
   const root = makeRoot(t);
   const identity = { packVersion: "test", sourceCommit: "a".repeat(40), surfaceRevision: 4 };
   const worktree = path.join(root, "repo");
   fs.mkdirSync(worktree, { recursive: true });
 
-  // 1. Codex log ending with turn.completed, process exited.
-  const codexLog = path.join(root, "logs", "MONO-801-mono-deliver-a1.jsonl");
-  writeJsonl(codexLog, [
+  // 1a. Codex log ending with turn.completed and NO report -> EVENT:completed-without-report, never EVENT:dead.
+  const codexNoReportLog = path.join(root, "logs", "MONO-801-mono-deliver-a1.jsonl");
+  writeJsonl(codexNoReportLog, [
     { type: "thread.started", thread_id: "t-codex" },
     { type: "turn.started" },
     { type: "item.completed", item: { type: "agent_message", text: "done" } },
     { type: "turn.completed", usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 5 } },
-  ]);
+  ], 15);
 
-  // 2. Claude log ending with result (is_error: false), process exited.
+  // 1b. Codex log ending with turn.completed WITH a fresh report -> neither EVENT:dead nor EVENT:completed-without-report.
+  const codexReportedLog = path.join(root, "logs", "MONO-805-mono-deliver-a1.jsonl");
+  writeJsonl(codexReportedLog, [
+    { type: "thread.started", thread_id: "t-codex-rep" },
+    { type: "turn.started" },
+    { type: "turn.completed", usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 5 } },
+  ], 300);
+  const codexReportFile = path.join(root, "reports", "MONO-805-mono-deliver.json");
+  atomicJson(codexReportFile, {
+    ...identity, issue: "MONO-805", stage: "mono-deliver", attempt: 1, status: "green",
+    phase_result: "green", head: "c".repeat(40),
+  });
+  // Keep log mtime equal to report mtime (not future-dated) so isFreshForLog passes cleanly.
+  const now = new Date();
+  fs.utimesSync(codexReportedLog, now, now);
+  fs.utimesSync(codexReportFile, now, now);
+
+  // 2. Claude log ending with result (is_error: false) without report -> EVENT:completed-without-report, never EVENT:dead.
   const claudeLog = path.join(root, "logs", "MONO-802-mono-deliver-a1.jsonl");
   writeJsonl(claudeLog, [
     { type: "system", subtype: "init", session_id: "s-claude" },
@@ -96,7 +116,7 @@ test("MONO-847 (U1): finished Codex/Claude turns, decision waits, and stopReques
   const waitPhaseTime = new Date(Date.now() - 250_000);
   fs.utimesSync(waitPhase, waitPhaseTime, waitPhaseTime);
 
-  // 4. Intentionally stopped via stopRequested, process exited mid-turn.
+  // 4. Intentionally stopped via stopRequested matching process identity, process exited mid-turn.
   const stoppedLog = path.join(root, "logs", "MONO-804-mono-deliver-a1.jsonl");
   writeJsonl(stoppedLog, [
     { type: "thread.started", thread_id: "t-stop" },
@@ -104,15 +124,19 @@ test("MONO-847 (U1): finished Codex/Claude turns, decision waits, and stopReques
   ]);
 
   atomicJson(path.join(root, "workers.json"), {
-    "MONO-801": { issue: "MONO-801", stage: "mono-deliver", transport: "codex-cli", attempt: 1, ...identity, pid: 999_999_991, procStart: "old", thread_id: "t-codex", worktree, log: codexLog },
+    "MONO-801": { issue: "MONO-801", stage: "mono-deliver", transport: "codex-cli", attempt: 1, ...identity, pid: 999_999_991, procStart: "old", thread_id: "t-codex", worktree, log: codexNoReportLog },
+    "MONO-805": { issue: "MONO-805", stage: "mono-deliver", transport: "codex-cli", attempt: 1, ...identity, pid: 999_999_995, procStart: "old", thread_id: "t-codex-rep", worktree, log: codexReportedLog },
     "MONO-802": { issue: "MONO-802", stage: "mono-deliver", transport: "claude-cli", attempt: 1, ...identity, pid: 999_999_992, procStart: "old", thread_id: "s-claude", worktree, log: claudeLog },
     "MONO-803": { issue: "MONO-803", stage: "mono-deliver", transport: "codex-cli", attempt: 1, ...identity, pid: 999_999_993, procStart: "old", thread_id: "t-wait", worktree, log: waitLog },
     "MONO-804": { issue: "MONO-804", stage: "mono-deliver", transport: "codex-cli", attempt: 1, ...identity, pid: 999_999_994, procStart: "old", thread_id: "t-stop", worktree, log: stoppedLog,
-      stopRequested: { at: new Date().toISOString(), reason: "owner canceled", by: "orchestrator" } },
+      stopRequested: { at: new Date().toISOString(), reason: "owner canceled", by: "orchestrator", pid: 999_999_994, procStart: "old" } },
   });
 
   const out = watchOnce(root);
-  assert.doesNotMatch(out, /EVENT:dead MONO-80[1234]\b/, out);
+  assert.doesNotMatch(out, /EVENT:dead MONO-80[12345]\b/, out);
+  assert.match(out, /EVENT:completed-without-report MONO-801\b/, "Codex finished turn without report must emit completed-without-report:\n" + out);
+  assert.doesNotMatch(out, /EVENT:completed-without-report MONO-805\b/, "Codex finished turn WITH report must stay quiet:\n" + out);
+  assert.match(out, /EVENT:completed-without-report MONO-802\b/, out);
   assert.doesNotMatch(out, /EVENT:stall MONO-804\b/, out);
   assert.match(out, /EVENT:parked MONO-803\b/, "decision wait still surfaces EVENT:parked");
 });
@@ -163,7 +187,7 @@ test("MONO-847 (U1): real crashes (abrupt exit, truncated turn, host reboot / re
   assert.deepEqual(readJson(path.join(root, "workers.json")), workersBefore);
 });
 
-test("MONO-847: stop.mjs refuses unregistered issues without signals, and stamps + reads back stopRequested before signalling", { skip: skipProc }, async t => {
+test("MONO-847: stop.mjs refuses unregistered issues without signals, and stamps + reads back process-bound stopRequested before signalling", { skip: skipProc }, async t => {
   const root = makeRoot(t);
   atomicJson(path.join(root, "workers.json"), {});
 
@@ -197,25 +221,139 @@ test("MONO-847: stop.mjs refuses unregistered issues without signals, and stamps
     root, issue: "MONO-820", reason: "owner pause", by: "orchestrator", graceMs: 1000, killMs: 1000,
     kill: (target, sig) => {
       const saved = readJson(path.join(root, "workers.json"))["MONO-820"]?.stopRequested;
-      sawStopRequestedBeforeSignal = Boolean(saved?.at && saved.reason === "owner pause" && saved.by === "orchestrator");
+      sawStopRequestedBeforeSignal = Boolean(
+        saved?.at && saved.reason === "owner pause" && saved.by === "orchestrator" &&
+        saved.pid === child.pid && saved.procStart === start,
+      );
       signals.push({ target, sig });
       return process.kill(target, sig);
     },
   });
-  assert.equal(sawStopRequestedBeforeSignal, true, "stopRequested must be written and readable before any signal");
+  assert.equal(sawStopRequestedBeforeSignal, true, "process-bound stopRequested must be written and readable before any signal");
   assert.ok(signals.length >= 1 && signals[0].target === -child.pid);
   assert.equal(result.stopped, true);
   assert.equal(await gone(child.pid), true);
 
-  // Watcher now sees stopRequested and emits no EVENT:dead.
+  // Watcher sees matching stopRequested and emits no EVENT:dead.
   const out = watchOnce(root);
-  assert.doesNotMatch(out, /EVENT:(dead|stall|hung) MONO-820\b/, out);
+  assert.doesNotMatch(out, /EVENT:(dead|stall|long-command) MONO-820\b/, out);
 
   // stampStopRequested also enforces attempt check cleanly.
   assert.throws(() => stampStopRequested(root, "MONO-820", { reason: "x", expectedAttempt: 9 }), StopError);
 });
 
-test("MONO-847 (U2 & U5): 60m no-progress hang (ignoring reconnect errors), --once no-kill, busy launch.lock deferral, and no duplicate events", { skip: skipProc }, async t => {
+test("MONO-847 regression (blocker 3): resume clears stopRequested and process-bound stopRequested never hides a crash of a resumed process", async t => {
+  const base = makeRoot(t, "mono-847-resume-");
+  const productsRoot = path.join(base, "products");
+  const root = path.join(productsRoot, "demo");
+  fs.mkdirSync(path.join(root, "logs"), { recursive: true });
+  fs.mkdirSync(path.join(root, "reports"), { recursive: true });
+  atomicJson(path.join(root, "control.json"), { state: "active" });
+  const worktree = path.join(base, "repo");
+  fs.mkdirSync(worktree, { recursive: true });
+  const identity = { packVersion: "test", sourceCommit: "a".repeat(40), surfaceRevision: 4 };
+
+  // 1. Even if a stale stopRequested from an earlier PID remains on the entry, isStopRequested ignores it
+  // for a newer process identity and the watcher reports EVENT:dead when that new process crashes.
+  const staleLog = path.join(root, "logs", "MONO-825-mono-deliver-a1.jsonl");
+  writeJsonl(staleLog, [{ type: "thread.started", thread_id: "t-825" }, { type: "turn.started" }], 400);
+  const staleEntry = {
+    issue: "MONO-825", stage: "mono-deliver", transport: "codex-cli", attempt: 1, ...identity,
+    pid: 999_999_825, procStart: "Tue Dec 22 10:05:00 2026", thread_id: "t-825", worktree, log: staleLog,
+    stopRequested: {
+      at: new Date(Date.now() - 60_000).toISOString(), reason: "earlier stop", by: "orchestrator",
+      pid: 999_999_111, procStart: "Tue Dec 22 10:00:00 2026",
+    },
+  };
+  assert.equal(isStopRequested(staleEntry), false, "stopRequested bound to an older PID must not match a new process");
+  atomicJson(path.join(root, "workers.json"), { "MONO-825": staleEntry });
+  const outStale = watchOnce(root);
+  assert.match(outStale, /EVENT:dead MONO-825\b/, "crash of new process must emit EVENT:dead despite stale stopRequested:\n" + outStale);
+
+  // 2. Real resumeWorker clears stopRequested from workers.json when resuming the same attempt.
+  const init = spawnSync("git", ["init"], { cwd: worktree, encoding: "utf8" });
+  assert.equal(init.status, 0, init.stderr);
+  const binDir = path.join(root, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const fakeCodex = path.join(binDir, "codex");
+  fs.writeFileSync(fakeCodex, `#!/usr/bin/env node
+if (process.argv.includes("mcp") && process.argv.includes("list")) {
+  console.log(JSON.stringify([{ name: "linear", enabled: true, auth_status: "o_auth", transport: { type: "streamable_http", url: "https://mcp.linear.app/mcp" } }]));
+  process.exit(0);
+}
+if (process.argv.includes("features") && process.argv.includes("list")) {
+  console.log("apps false");
+  process.exit(0);
+}
+console.log(JSON.stringify({ type: "thread.started", thread_id: "t-826" }));
+console.log(JSON.stringify({ type: "turn.started" }));
+setTimeout(() => process.exit(1), 300);
+`);
+  fs.chmodSync(fakeCodex, 0o755);
+
+  const resumeLog = path.join(root, "logs", "MONO-826-mono-deliver-a1.jsonl");
+  writeJsonl(resumeLog, [{ type: "thread.started", thread_id: "t-826" }, { type: "turn.started" }], 400);
+  const resumeFile = path.join(root, "resume.md");
+  fs.writeFileSync(resumeFile, "Continue after manual stop.\n");
+  const prevPath = process.env.PATH;
+  const prevHost = process.env.MONO_HOST;
+  const prevLogin = process.env.MONO_CLAUDE_LOGIN_CHECK;
+  process.env.PATH = `${binDir}${path.delimiter}${prevPath}`;
+  process.env.MONO_HOST = "cli";
+  process.env.MONO_CLAUDE_LOGIN_CHECK = "off";
+  t.after(() => {
+    process.env.PATH = prevPath;
+    if (prevHost === undefined) delete process.env.MONO_HOST; else process.env.MONO_HOST = prevHost;
+    if (prevLogin === undefined) delete process.env.MONO_CLAUDE_LOGIN_CHECK; else process.env.MONO_CLAUDE_LOGIN_CHECK = prevLogin;
+  });
+  registerFixtureCatalog(productsRoot, { t });
+  const packRoot = fixturePack();
+
+  // Prepare minimal valid pack + config + pins so resumeWorker runs end-to-end.
+  const evidenceRoot = path.join(base, "evidence");
+  fs.mkdirSync(evidenceRoot, { recursive: true });
+  const cfgFile = path.join(base, "config.json");
+  atomicJson(cfgFile, { projectName: "Test", orchestration: { transport: "codex-cli", dispatch: { evidenceRoot } } });
+  const pinsFile = path.join(root, "dispatch", "MONO-826-a1", "pins.json");
+  fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+  const { readJson: _, ...rt } = await import("./runtime.mjs");
+  const packId = rt.packLayout(packRoot).identity();
+  const route = rt.resolveRole("worker-default", {}, { packRoot, host: "codex" });
+  const modelRoutes = { roles: { "worker-default": route } };
+  const gitDir = fs.realpathSync(path.join(worktree, ".git"));
+  const grants = [worktree, path.join(root, "reports"), gitDir];
+  atomicJson(path.join(root, "workers.json"), {
+    "MONO-826": {
+      issue: "MONO-826", stage: "mono-deliver", transport: "codex-cli", attempt: 1,
+      ...packId, packRoot, skillsRoot: packRoot, config: cfgFile, evidenceRoot,
+      pid: 999_999_112, procStart: "Tue Dec 22 09:00:00 2026",
+      thread_id: "t-826", worktree, branch: "mono/test", log: resumeLog,
+      model_policy: { role: "worker-default", model: route.model, effort: route.effort },
+      model_launch: { case: "codex-cli", model_parameter: route.model, effort_parameter: route.effort, effort_source: "explicit", actual_model: null, evidence: "test" },
+      modelRoutes,
+      capsule: { writable_roots: grants },
+      writable_roots: grants,
+      workerWritableRoots: grants,
+      stopRequested: {
+        at: new Date(Date.now() - 60_000).toISOString(), reason: "manual stop", by: "orchestrator",
+        pid: 999_999_112, procStart: "Tue Dec 22 09:00:00 2026",
+      },
+    },
+  });
+
+  await resumeWorker({ root, issue: "MONO-826", resumeFile });
+  const afterResume = readJson(path.join(root, "workers.json"))["MONO-826"];
+  assert.equal(afterResume.stopRequested, undefined, "resumeWorker must clear stopRequested on the resumed entry");
+  assert.notEqual(afterResume.pid, 999_999_112);
+  // Wait for the fake codex process to exit mid-turn (simulated crash), age log, verify EVENT:dead fires.
+  await gone(afterResume.pid);
+  const old = new Date(Date.now() - 400_000);
+  fs.utimesSync(resumeLog, old, old);
+  const outResumed = watchOnce(root);
+  assert.match(outResumed, /EVENT:dead MONO-826\b/, "crash of manually resumed process must emit EVENT:dead:\n" + outResumed);
+});
+
+test("MONO-847 regression (blocker 1 & U5): 60m silent live worker (e.g. in-flight MCP call) emits one advisory EVENT:long-command without any signal and never repeats unchanged events", { skip: skipProc }, async t => {
   const root = makeRoot(t);
   const child = spawnDetachedSleeper(t);
   const start = processStart(child.pid);
@@ -224,12 +362,13 @@ test("MONO-847 (U2 & U5): 60m no-progress hang (ignoring reconnect errors), --on
 
   const issue = "MONO-830";
   const log = path.join(root, "logs", `${issue}-mono-deliver-a1.jsonl`);
-  // Real progress happened 65 minutes ago; a reconnect error just landed 5 seconds ago.
+  // Real progress happened 65 minutes ago (simulating an in-flight MCP call with no command_execution);
+  // a reconnect error landed 5 seconds ago.
   const oldProgressAt = new Date(Date.now() - 65 * 60 * 1000).toISOString();
   writeJsonl(log, [
-    { type: "thread.started", thread_id: "t-hung", timestamp: oldProgressAt },
+    { type: "thread.started", thread_id: "t-mcp", timestamp: oldProgressAt },
     { type: "turn.started", timestamp: oldProgressAt },
-    { type: "item.completed", item: { type: "agent_message", text: "working" }, timestamp: oldProgressAt },
+    { type: "item.completed", item: { type: "agent_message", text: "calling MCP tool" }, timestamp: oldProgressAt },
     { type: "error", message: "Reconnecting... 4/5 (stream disconnected before completion)" },
   ], 5);
 
@@ -241,25 +380,13 @@ test("MONO-847 (U2 & U5): 60m no-progress hang (ignoring reconnect errors), --on
     [issue]: {
       issue, stage: "mono-deliver", transport: "codex-cli", attempt: 1,
       pid: child.pid, processGroup: child.pid, procStart: start, procStartEpoch: startEpoch,
-      thread_id: "t-hung", log,
+      thread_id: "t-mcp", log,
     },
     "MONO-831": {
       issue: "MONO-831", stage: "mono-deliver", transport: "codex-cli", attempt: 1,
       pid: 999_999_970, procStart: "old", thread_id: "t-dead", log: deadLog,
     },
   });
-
-  // 1. --once NEVER kills a hung process.
-  watchOnce(root);
-  await sleep(200);
-  assert.equal(alive(child.pid), true, "--once must never kill a live hung worker");
-
-  // 2. Persistent watcher with busy launch.lock defers removal until lock is released, then stops process group once.
-  const lockFile = path.join(root, "launch.lock");
-  let releaseLock;
-  const lockHeld = new Promise(resolve => { releaseLock = resolve; });
-  const holdPromise = withLock(lockFile, async () => { await lockHeld; });
-  await sleep(100);
 
   const watcher = spawn(process.execPath, [watchScript, "--root", root, "--interval-sec", "1"], {
     cwd: checkout, stdio: ["ignore", "pipe", "pipe"],
@@ -270,28 +397,20 @@ test("MONO-847 (U2 & U5): 60m no-progress hang (ignoring reconnect errors), --on
   watcher.stderr.on("data", chunk => { stderr += chunk.toString(); });
   t.after(() => { try { watcher.kill("SIGTERM"); } catch {} });
 
-  // Wait for ~2 scans while launch.lock is held: child must STAY alive!
-  await sleep(1600);
-  assert.equal(alive(child.pid), true, "busy launch.lock must defer hung-worker removal");
-  assert.doesNotMatch(stdout, new RegExp(`EVENT:hung ${issue}`), stdout);
-
-  // Release launch.lock: next scan stops the hung process group and emits ONE EVENT:hung.
-  releaseLock();
-  await holdPromise;
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline && (!stdout.includes(`EVENT:hung ${issue}`) || alive(child.pid))) {
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline && (!stdout.includes(`EVENT:long-command ${issue}`) || !stdout.includes("EVENT:dead MONO-831"))) {
     await sleep(100);
   }
-  assert.equal(await gone(child.pid), true, "hung worker process group must be stopped after lock release");
-  assert.match(stdout, new RegExp(`EVENT:hung ${issue}`), stdout + "\nSTDERR:\n" + stderr);
-
-  // Wait two more ticks to verify U5: neither EVENT:hung nor EVENT:dead repeats without state change.
+  // Let two more ticks run to confirm no kill, no stopRequested, and U5 no duplicate emission.
   await sleep(2200);
   watcher.kill("SIGTERM");
   await new Promise(resolve => watcher.once("exit", resolve));
-  assert.equal((stdout.match(new RegExp(`EVENT:hung ${issue}`, "g")) ?? []).length, 1, stdout);
+
+  assert.equal(alive(child.pid), true, "watcher must NEVER kill a live worker on a timer");
+  assert.equal(readJson(path.join(root, "workers.json"))[issue]?.stopRequested, undefined, "timer warning must not stamp stopRequested");
+  assert.equal((stdout.match(new RegExp(`EVENT:long-command ${issue}`, "g")) ?? []).length, 1, stdout + "\nSTDERR:\n" + stderr);
+  assert.doesNotMatch(stdout, new RegExp(`EVENT:hung ${issue}`), stdout);
   assert.equal((stdout.match(/EVENT:dead MONO-831\b/g) ?? []).length, 1, stdout);
-  assert.equal(readJson(path.join(root, "workers.json"))[issue]?.stopRequested?.by, "watcher");
 });
 
 test("MONO-847 (U2): unfinished command past 60m emits one EVENT:long-command without killing the process", { skip: skipProc }, async t => {
@@ -316,7 +435,6 @@ test("MONO-847 (U2): unfinished command past 60m emits one EVENT:long-command wi
     },
   });
 
-  // Use a runner with controlled clock + --hang-sec 2 to hit the long-command threshold cleanly.
   const runner = path.join(root, "clock.mjs");
   fs.writeFileSync(runner, `let clock = Date.now(); Date.now = () => clock;
 globalThis.setInterval = scan => {
@@ -333,6 +451,5 @@ await import(${JSON.stringify(pathToFileURL(watchScript).href)});
   });
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.equal((res.stdout.match(new RegExp(`EVENT:long-command ${issue}`, "g")) ?? []).length, 1, res.stdout);
-  assert.doesNotMatch(res.stdout, new RegExp(`EVENT:hung ${issue}`), res.stdout);
   assert.equal(alive(child.pid), true, "long-command must never kill the running worker");
 });

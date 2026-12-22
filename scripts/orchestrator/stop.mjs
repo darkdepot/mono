@@ -21,13 +21,28 @@ export function sameStart(a, b) {
 
 export function isStopRequested(entry) {
   const mark = entry?.stopRequested;
-  return Boolean(
-    mark &&
-    typeof mark === "object" &&
-    !Array.isArray(mark) &&
-    typeof mark.at === "string" &&
-    mark.at.trim()
-  );
+  if (
+    !mark ||
+    typeof mark !== "object" ||
+    Array.isArray(mark) ||
+    typeof mark.at !== "string" ||
+    !mark.at.trim()
+  ) {
+    return false;
+  }
+  if (mark.pid != null && entry?.pid != null && mark.pid !== entry.pid) return false;
+  if (mark.bootUuid != null && entry?.bootUuid != null && mark.bootUuid !== entry.bootUuid) return false;
+  if (
+    Number.isFinite(mark.procStartEpoch) &&
+    Number.isFinite(entry?.procStartEpoch) &&
+    Math.abs(mark.procStartEpoch - entry.procStartEpoch) > 1
+  ) {
+    return false;
+  }
+  if (mark.procStart != null && entry?.procStart != null && !sameStart(mark.procStart, entry.procStart)) {
+    return false;
+  }
+  return true;
 }
 
 function stopWaits(options = {}) {
@@ -76,7 +91,15 @@ export function stampStopRequested(root, issue, {
     if (reuseExisting && isStopRequested(current)) {
       return { entry: current, stopRequested: current.stopRequested };
     }
-    const stopRequested = { at, reason: reason.trim(), by: by.trim() };
+    const stopRequested = {
+      at,
+      reason: reason.trim(),
+      by: by.trim(),
+      ...(current?.pid !== undefined ? { pid: current.pid } : {}),
+      ...(current?.procStart !== undefined ? { procStart: current.procStart } : {}),
+      ...(current?.procStartEpoch !== undefined ? { procStartEpoch: current.procStartEpoch } : {}),
+      ...(current?.bootUuid !== undefined ? { bootUuid: current.bootUuid } : {}),
+    };
     registry[issue] = { ...current, stopRequested };
     atomicJson(registryFile, registry);
 
@@ -88,7 +111,9 @@ export function stampStopRequested(root, issue, {
       !saved ||
       saved.at !== stopRequested.at ||
       saved.reason !== stopRequested.reason ||
-      saved.by !== stopRequested.by
+      saved.by !== stopRequested.by ||
+      saved.pid !== stopRequested.pid ||
+      saved.procStart !== stopRequested.procStart
     ) {
       throw new StopError(`stopRequested read-back failed for ${issue}; no signal sent`);
     }

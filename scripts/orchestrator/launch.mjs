@@ -972,6 +972,7 @@ export async function resumeWorker(request, options = {}) {
       recorded: entry.linearPath ?? transport.legacyLinearPath ?? { kind: "mcp" }, cwd: entry.worktree });
     const updated = { ...entry, thread_id: threadId, ...(linearPath ? { linearPath } : {}), loginTargets: logins.records,
       capsule: { ...entry.capsule, writable_roots: roots }, writable_roots: roots, workerWritableRoots: roots };
+    delete updated.stopRequested;
     if (pins?.tools !== undefined) updated.tools = pins.tools;
     if (transport.prepareInvocation && pins?.mcpServers !== undefined) updated.mcpServers = pins.mcpServers;
     if (addition && (!(transport.prepareInvocation || entry.claudeSharedTools) || !updated.tools))
