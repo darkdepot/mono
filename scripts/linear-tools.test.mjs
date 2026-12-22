@@ -10,6 +10,7 @@ import {
   CODEX_REQUIRED_WORKER_OPS,
   LINEAR_OPS,
   LINEAR_PREFIX,
+  MONOTEST_WORKSPACE_PROOFS,
   NEW_LINEAR_READ_TOOLS,
   NEW_LINEAR_WRITE_TOOLS,
   OLD_LINEAR_READ_TOOLS,
@@ -22,17 +23,23 @@ import {
   WORKER_LINEAR_TOOL_NAMES,
   WORKER_OTHER_LINEAR_TOOL_NAMES,
   WORKER_WRITE_TOOL_NAMES,
+  allowedRetrieveTypesForRole,
+  allowedSearchTypesForRole,
+  allowedUpdateIssueFieldsForRole,
   entityTypeOf,
   equivalentLinearTools,
   extractAttachmentsField,
   extractCommentsPayload,
   extractEntities,
   extractRichTextWrite,
+  extractStrictEntityRead,
   fieldSelection,
   isLinearReadTool,
   isLinearWriteTool,
   isNewLinearTool,
   isOldLinearTool,
+  isPinnedMonoTestWorkspaceProof,
+  linearEffectKey,
   missingLinearTools,
   normalizeDocumentEntity,
   normalizeInitiativeEntity,
@@ -41,8 +48,11 @@ import {
   normalizeProjectEntity,
   normalizeTeamEntity,
   readToolsForInitial,
+  roleAllowsLinearTool,
+  selectionTruncatesComments,
   selectionTruncatesField,
   splitMcpTool,
+  stripLinearPaginationArgs,
   stripLinearPrefix,
   toolsForOps,
   unwrapMcpPayload,
@@ -360,12 +370,114 @@ test('codex-gpt-rights-evidence linearTarget accepts RetrieveEntities (array & w
   // Truncated windowed comments must be rejected.
   assert.throws(() => linearTarget([makeItem('RetrieveEntities', {
     entities: [{ ...okEntity, comments: { page: { offset: 0, hasMore: true, totalCount: 2 }, items: [{ id: 'c1', body: 'probe' }] } }],
-  })], 'MON-896'), /complete comment read missing/);
+  })], 'MON-896'), /incomplete comment read in RetrieveEntities/);
   // Codex GPT rights probe read allow-list stays strictly read-only across both sets.
   for (const name of CODEX_PROBE_LINEAR_READ_TOOLS) {
     assert.equal(isLinearReadTool(name), true, name);
     assert.equal(isLinearWriteTool(name), false, name);
   }
-  // QA_LINEAR_TOOLS comes from the registry and covers both sets without widening writes.
+  // QA_LINEAR_TOOLS and WORKER_LINEAR_TOOL_NAMES stay strictly scoped (no DescribeEntityTypes).
   assert.deepEqual([...QA_LINEAR_TOOLS], [...QA_LINEAR_TOOL_NAMES]);
+  assert.equal(QA_LINEAR_TOOLS.includes('DescribeEntityTypes'), false);
+  assert.equal(WORKER_LINEAR_TOOL_NAMES.includes('DescribeEntityTypes'), false);
+});
+
+test('regression(astra-r1 #5 & #6): strict envelope extraction, extractStrictEntityRead, and per-role generic tool restrictions', () => {
+  const docUuid = '00000000-0000-4000-8000-000000000501';
+  const projUuid = '00000000-0000-4000-8000-000000000502';
+  const otherProjUuid = '00000000-0000-4000-8000-000000000503';
+  const docEntity = { id: docUuid, entityName: 'Document', body: 'hello', parent: { type: 'Project', id: projUuid }, trashed: false };
+
+  // Strict expectedType envelope: never fall through from `{ document: ... }` when expecting `Issue`.
+  assert.deepEqual(extractEntities({ document: docEntity }, 'Issue'), []);
+  assert.equal(unwrapSingleEntity({ document: docEntity }, 'Issue'), null);
+  assert.equal(unwrapSingleEntity({ document: docEntity }, 'Document')?.id, docUuid);
+
+  // extractStrictEntityRead rejects SearchEntities, ListDocuments, DescribeEntityTypes, trashed, wrong parent, and truncated selectByType.
+  assert.equal(extractStrictEntityRead('mcp__linear__SearchEntities', { entityType: 'Document' }, { entities: [docEntity] }, { entityType: 'Document', id: docUuid }).ok, false);
+  assert.equal(extractStrictEntityRead('mcp__linear__ListDocuments', {}, { entities: [docEntity] }, { entityType: 'Document', id: docUuid }).ok, false);
+  assert.equal(extractStrictEntityRead('mcp__linear__DescribeEntityTypes', {}, { entities: [docEntity] }, { entityType: 'Document', id: docUuid }).ok, false);
+  assert.equal(extractStrictEntityRead('mcp__linear__RetrieveEntities', { entities: [{ type: 'Document', id: docUuid }] }, { entities: [{ ...docEntity, trashed: true }] }, { entityType: 'Document', id: docUuid }).reason, 'trashed-entity');
+  assert.equal(extractStrictEntityRead('mcp__linear__RetrieveEntities', { entities: [{ type: 'Document', id: docUuid }] }, { entities: [docEntity] }, { entityType: 'Document', id: docUuid, parentType: 'Project', parentId: otherProjUuid }).reason, 'parent-mismatch');
+  assert.equal(extractStrictEntityRead('mcp__linear__RetrieveEntities', {
+    entities: [{ type: 'Document', id: docUuid }],
+    selectByType: { Document: { body: { limit: 1 } } },
+  }, { entities: [docEntity] }, { entityType: 'Document', id: docUuid, requireField: 'body' }).reason, 'truncated-selection');
+  assert.equal(extractStrictEntityRead('mcp__linear__RetrieveEntities', {
+    entities: [{ type: 'Document', id: docUuid }],
+    selectByType: { Document: { body: true } },
+  }, { entities: [docEntity] }, { entityType: 'Document', id: docUuid, parentType: 'Project', parentId: projUuid, requireField: 'body' }).ok, true);
+
+  // Nested comments.select.body and replies truncation checks.
+  assert.equal(selectionTruncatesComments({ select: { body: { grep: 'report' } } }), true);
+  assert.equal(selectionTruncatesComments({ select: { body: { limit: 1 } } }), true);
+  assert.equal(selectionTruncatesComments({ select: { id: true } }), true);
+  assert.equal(selectionTruncatesComments({ select: { body: true, replies: { limit: 2 } } }), true);
+  assert.equal(selectionTruncatesComments({ select: { body: true, replies: { select: { body: { grep: 'x' } } } } }), true);
+  assert.equal(selectionTruncatesComments({ select: { body: true, replies: { select: { body: true } } } }), false);
+
+  // Per-role restrictions for generic tools.
+  assert.equal(allowedRetrieveTypesForRole('handoff').has('Notification'), false);
+  assert.equal(allowedSearchTypesForRole('handoff').has('Notification'), false);
+  assert.equal(allowedSearchTypesForRole('handoff').has('Combined'), false);
+  assert.equal(allowedRetrieveTypesForRole('qa').has('Project'), false);
+  assert.equal(allowedSearchTypesForRole('qa').size, 0);
+  assert.equal(roleAllowsLinearTool('qa', 'UpdateIssue'), false);
+  assert.equal(roleAllowsLinearTool('qa', 'SearchEntities'), false);
+  assert.equal(roleAllowsLinearTool('handoff-linear-scout', 'PostComment'), false);
+  assert.deepEqual([...allowedUpdateIssueFieldsForRole('worker')], ['issue', 'state', 'description']);
+
+  // Cross-generation effect keys and pagination stripping + workspace proofs.
+  assert.equal(
+    linearEffectKey('mcp__linear__save_comment', { issueId: 'MONO-924', body: 'hi' }),
+    linearEffectKey('mcp__linear__PostComment', { target: { type: 'Issue', id: 'MONO-924' }, body: 'hi' }),
+  );
+  assert.deepEqual(
+    stripLinearPaginationArgs('mcp__monotest__RetrieveEntities', { entities: [{ type: 'Project', id: projUuid }], selectByType: { Project: { comments: true } } }),
+    stripLinearPaginationArgs('mcp__monotest__RetrieveEntities', { entities: [{ type: 'Project', id: projUuid }], selectByType: { Project: { comments: { offset: 50 } } } }),
+  );
+  assert.equal(isPinnedMonoTestWorkspaceProof(MONOTEST_WORKSPACE_PROOFS.old), true);
+  assert.equal(isPinnedMonoTestWorkspaceProof(MONOTEST_WORKSPACE_PROOFS.new), true);
+  assert.equal(isPinnedMonoTestWorkspaceProof({ ...MONOTEST_WORKSPACE_PROOFS.new, equals: 'Wrong Space' }), false);
+});
+
+test('regression(astra-r1 #14): codex-gpt-rights-evidence linearTarget pins single UUID, rejects trashed/conflicting entities and nested comment truncation', () => {
+  const uuid1 = '00000000-0000-4000-a000-000000000896';
+  const uuid2 = '00000000-0000-4000-a000-000000000897';
+  const makeItem = (tool, payload, args = {}) => ({
+    server: 'monotest', tool, status: 'completed', arguments: args,
+    result: { content: [{ type: 'text', text: JSON.stringify(payload) }] },
+  });
+  const issue1 = {
+    id: uuid1, identifier: 'MON-896', entityName: 'Issue', trashed: false,
+    status: { id: 's1', name: 'In Progress' }, updatedAt: '2026-12-22T01:00:00Z',
+  };
+  const issue2WithComments = {
+    id: uuid2, identifier: 'MON-896', entityName: 'Issue', trashed: false,
+    status: { id: 's1', name: 'In Progress' }, updatedAt: '2026-12-22T01:00:00Z',
+    comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: 'c1', body: 'probe' }] },
+  };
+  // Merging status from uuid1 and comments from uuid2 with same short key MON-896 MUST fail.
+  assert.throws(() => linearTarget([
+    makeItem('RetrieveEntities', { entities: [issue1] }),
+    makeItem('RetrieveEntities', { entities: [issue2WithComments] }),
+  ], 'MON-896'), /conflicting target issue UUIDs/);
+  // Trashed Issue MUST fail.
+  assert.throws(() => linearTarget([
+    makeItem('RetrieveEntities', { entities: [{ ...issue1, trashed: true, comments: [{ id: 'c1', body: 'probe' }] }] }),
+  ], 'MON-896'), /trashed or invalid target issue entity/);
+  // Nested comments.select.body.grep MUST fail.
+  assert.throws(() => linearTarget([
+    makeItem('RetrieveEntities', {
+      entities: [{ ...issue1, comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: 'c1', body: 'probe' }] } }],
+    }, { entities: [{ type: 'Issue', id: 'MON-896' }], selectByType: { Issue: { comments: { select: { body: { grep: 'probe' } } } } } }),
+  ], 'MON-896'), /truncated comment read/);
+  // Same UUID across two clean reads passes.
+  const ok = linearTarget([
+    makeItem('RetrieveEntities', { entities: [issue1] }),
+    makeItem('RetrieveEntities', { entities: [{ ...issue1, comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: 'c1', body: 'probe' }] } }] }),
+  ], 'MON-896');
+  assert.deepEqual(ok.status, { id: 's1', name: 'In Progress' });
+  assert.equal(ok.updatedAt, '2026-12-22T01:00:00Z');
+  assert.equal(ok.comments.length, 1);
 });

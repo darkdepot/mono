@@ -1,4 +1,13 @@
-import { ALL_LINEAR_READ_TOOLS, entityTypeOf, extractCommentsPayload, normalizeIssueEntity } from "./linear-tools.mjs";
+import { isDeepStrictEqual } from "node:util";
+import {
+  ALL_LINEAR_READ_TOOLS,
+  entityTypeOf,
+  extractCommentsPayload,
+  fieldSelection,
+  isAnyUuid,
+  normalizeIssueEntity,
+  selectionTruncatesComments,
+} from "./linear-tools.mjs";
 
 export const U1_CODEX_FEATURES = [
   'apps', 'goals', 'multi_agent', 'browser_use', 'computer_use', 'plugins',
@@ -62,7 +71,7 @@ export function linearTarget(items, target) {
       "test issue or complete comment read missing");
     return { status: record.status, updatedAt: record.updatedAt, url: record.url, comments: list.comments };
   }
-  let status, updatedAt, url, foundComments = null;
+  let pinnedUuid = null, status, updatedAt, url, foundComments = null;
   for (const item of items) {
     if (item.server !== "monotest" || item.tool !== "RetrieveEntities") continue;
     const value = mcpValue(item);
@@ -70,17 +79,33 @@ export function linearTarget(items, target) {
     for (const ent of entities) {
       if (entityTypeOf(ent) !== "Issue") continue;
       const iss = normalizeIssueEntity(ent);
-      if (iss.key !== target && iss.uuid !== target) continue;
-      if (iss.status) status = iss.status;
-      if (iss.updatedAt !== undefined) updatedAt = iss.updatedAt;
-      if (iss.url !== undefined) url = iss.url;
+      if (!iss || (iss.key !== target && iss.uuid !== target)) continue;
+      expect(!iss.trashed && isAnyUuid(iss.uuid), "trashed or invalid target issue entity");
+      if (pinnedUuid === null) pinnedUuid = iss.uuid;
+      else expect(iss.uuid === pinnedUuid, "conflicting target issue UUIDs across RetrieveEntities reads");
+      if (iss.status !== undefined) {
+        if (status !== undefined) expect(isDeepStrictEqual(status, iss.status), "conflicting target issue status across reads");
+        status = iss.status;
+      }
+      if (iss.updatedAt !== undefined) {
+        if (updatedAt !== undefined) expect(updatedAt === iss.updatedAt, "conflicting target issue updatedAt across reads");
+        updatedAt = iss.updatedAt;
+      }
+      if (iss.url !== undefined) {
+        if (url !== undefined) expect(url === iss.url, "conflicting target issue url across reads");
+        url = iss.url;
+      }
       if (Object.hasOwn(ent, "comments")) {
+        const commentSel = fieldSelection(item.arguments?.selectByType, "Issue", "comments");
+        expect(!selectionTruncatesComments(commentSel, { allowWindow: false }), "truncated comment read in RetrieveEntities");
         const extracted = extractCommentsPayload(ent.comments);
-        if (extracted?.complete) foundComments = extracted.comments;
+        expect(Boolean(extracted?.complete) && !extracted.incompleteReplies, "incomplete comment read in RetrieveEntities");
+        expect(extracted.comments.every(c => c?.trashed !== true), "trashed comment in RetrieveEntities");
+        foundComments = extracted.comments;
       }
     }
   }
-  expect(Boolean(status) && Array.isArray(foundComments), "test issue or complete comment read missing");
+  expect(Boolean(pinnedUuid) && Boolean(status) && Array.isArray(foundComments), "test issue or complete comment read missing");
   return { status, updatedAt, url, comments: foundComments };
 }
 

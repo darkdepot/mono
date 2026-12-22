@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { stageDriverTool } from './skills-stage-driver.mjs';
 import { isLinearReadTool } from './linear-tools.mjs';
 import fs from 'node:fs';
@@ -52,8 +53,8 @@ export const nativeToolName=item=>typeof item?.namespace==='string'&&item.namesp
 export function workspaceReadCall(item, proof) {
   const name=nativeToolName(item);
   if (name === proof.tool && item.type === 'function_call') {
-    parseInput(item);
-    return true;
+    const parsed = parseInput(item);
+    return proof.input && Object.keys(proof.input).length ? isDeepStrictEqual(parsed, proof.input) : true;
   }
   return name === 'exec' && nativeCallSource(item).trim() === workspaceReadCode(proof);
 }

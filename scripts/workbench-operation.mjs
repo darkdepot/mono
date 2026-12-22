@@ -8,7 +8,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { LINEAR_PREFIX, equivalentLinearTools, toolsForOps } from './linear-tools.mjs';
+import {
+  LINEAR_PREFIX,
+  entityTypeOf,
+  equivalentLinearTools,
+  isLinearReadTool,
+  linearEffectKey,
+  unwrapMcpPayload,
+} from './linear-tools.mjs';
 import { evaluateClock, LIMIT_SECONDS, parseClock, sha } from './workbench-transition-proof.mjs';
 import {
   atomicJson,
@@ -943,16 +950,75 @@ export function inspectSessionTurnBoundary({
   };
 }
 
-const READ_ONLY_VERIFY_TOOLS = new Set([
+// Targeted read-only tools that can actually reconcile state after an unclear
+// helper outcome. Schema introspection (DescribeEntityTypes) and broad search
+// (SearchEntities) NEVER prove reconciliation.
+const RECOVERY_READ_TOOLS = new Set([
   'Read',
   'Glob',
   'Grep',
-  ...toolsForOps([
-    'read_project', 'read_issue', 'read_document',
+  ...[
+    'get_project', 'get_issue', 'get_document',
     'list_issues', 'list_comments', 'list_documents', 'list_projects',
-    'describe_entity_types',
-  ], { prefix: LINEAR_PREFIX }),
+    'RetrieveEntities', 'ListIssues', 'ListDocuments', 'ListProjects',
+  ].map(name => LINEAR_PREFIX + name),
 ]);
+
+const RECOVERY_RETRIEVE_TYPES = new Set([
+  'Project', 'Issue', 'Document', 'Team', 'Initiative', 'WorkflowState', 'ProjectUpdate',
+]);
+
+function isVerifiedRecoveryRead(ev, r) {
+  if (!ev || ev.type !== 'tool_use' || !RECOVERY_READ_TOOLS.has(ev.name)) return false;
+  if (!r || r.is_error) return false;
+  const input = ev.input && typeof ev.input === 'object' && !Array.isArray(ev.input) ? ev.input : {};
+  if (!ev.name.startsWith(LINEAR_PREFIX)) {
+    return Boolean(
+      (typeof input.file_path === 'string' && input.file_path.trim()) ||
+      (typeof input.path === 'string' && input.path.trim()) ||
+      (typeof input.pattern === 'string' && input.pattern.trim())
+    );
+  }
+  const op = ev.name.slice(LINEAR_PREFIX.length);
+  const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
+  let validTarget = false;
+  if (op === 'RetrieveEntities') {
+    validTarget = Array.isArray(input.entities) && input.entities.length >= 1 &&
+      input.entities.every(item => item && typeof item === 'object' &&
+        RECOVERY_RETRIEVE_TYPES.has(item.type) && nonemptyStr(item.id));
+  } else if (op === 'get_project') {
+    validTarget = nonemptyStr(input.query);
+  } else if (op === 'get_issue' || op === 'get_document') {
+    validTarget = nonemptyStr(input.id);
+  } else if (op === 'list_comments') {
+    validTarget = nonemptyStr(input.projectId) || nonemptyStr(input.issueId) || nonemptyStr(input.documentId);
+  } else if (op === 'ListIssues' || op === 'ListProjects') {
+    validTarget = Boolean(input.view && typeof input.view === 'object' && nonemptyStr(input.view.type));
+  } else if (op === 'ListDocuments') {
+    validTarget = Boolean(
+      (input.parent && typeof input.parent === 'object' && nonemptyStr(input.parent.type) && nonemptyStr(input.parent.id)) ||
+      input.workspace === true || input.personal === true
+    );
+  } else {
+    validTarget = true;
+  }
+  if (!validTarget) return false;
+  const payload = unwrapMcpPayload(r.content);
+  if (payload && typeof payload === 'object') {
+    if (payload.error || payload.isError || payload.is_error || payload.errors?.length || payload.success === false) {
+      return false;
+    }
+    if (op === 'RetrieveEntities') {
+      if (!Array.isArray(payload.entities) || payload.entities.length === 0) return false;
+      const validEntities = payload.entities.filter(e =>
+        e && typeof e === 'object' && e.trashed !== true &&
+        (!entityTypeOf(e) || RECOVERY_RETRIEVE_TYPES.has(entityTypeOf(e)))
+      );
+      if (validEntities.length === 0) return false;
+    }
+  }
+  return true;
+}
 
 // U5: Verify a helper order's result is accepted AT MOST ONCE by order ID (tool_use_id),
 // with zero duplicate side effects; an uncertain outcome requires a read-only check before
@@ -994,9 +1060,9 @@ export function verifyHelperReceiptOnce({
     : (Array.isArray(res.content) ? res.content.map(p => p?.text ?? '').join('\n') : '');
   const outcomeUnclear = Boolean(res.is_error || /прерван|timeout|тайм-аут|unknown|неясн/iu.test(body));
   const readVerified = after.some((ev, i) => {
-    if (ev.type !== 'tool_use' || !READ_ONLY_VERIFY_TOOLS.has(ev.name)) return false;
+    if (ev.type !== 'tool_use' || !RECOVERY_READ_TOOLS.has(ev.name)) return false;
     const r = after.slice(i + 1).find(x => x.type === 'tool_result' && x.tool_use_id === ev.id);
-    return Boolean(r && !r.is_error);
+    return isVerifiedRecoveryRead(ev, r);
   });
   if (outcomeUnclear && !readVerified) {
     return {
@@ -1007,13 +1073,14 @@ export function verifyHelperReceiptOnce({
       reason: 'неясный исход поручения ' + orderId + ' — требуется сверка чтением до нового действия',
     };
   }
-  // Detect duplicate side-effect writes after the helper returned (same tool + same input).
+  // Detect duplicate side-effect writes after the helper returned (normalized across old/new Linear sets).
   const seenWrites = new Set(effectKeys);
   const recordedEffects = [];
   for (const ev of after) {
     if (ev.type !== 'tool_use') continue;
-    if (READ_ONLY_VERIFY_TOOLS.has(ev.name) || ev.name === 'ToolSearch') continue;
-    const key = `${ev.name}:${canonical(ev.input ?? {})}`;
+    if (RECOVERY_READ_TOOLS.has(ev.name) || ev.name === 'ToolSearch' ||
+        (ev.name.startsWith(LINEAR_PREFIX) && isLinearReadTool(ev.name))) continue;
+    const key = linearEffectKey(ev.name, ev.input ?? {}) ?? `${ev.name}:${canonical(ev.input ?? {})}`;
     if (seenWrites.has(key)) {
       return {
         ok: false,

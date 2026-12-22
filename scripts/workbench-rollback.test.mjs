@@ -1365,3 +1365,74 @@ test('T4.8: Astra round-2 regression (#1): late chat B with completed main turn 
   assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
   assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.2.0');
 });
+
+test('regression(astra-r1 #9): verifyHelperReceiptOnce rejects DescribeEntityTypes/SearchEntities as timeout recovery proof and catches cross-generation save_comment/PostComment duplicate effects', t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r1-9-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const claude = path.join(tmp, '.claude');
+  const product = path.join(tmp, 'product');
+  fs.mkdirSync(product, { recursive: true });
+  const issueUuid = '00000000-0000-4000-a000-000000000924';
+  const commentUuid = '00000000-0000-4000-a000-000000000925';
+
+  const j = writeJournal(claude, product, 'r1-9-orch', [
+    { type: 'assistant', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:00.000Z', message: { content: [{ type: 'tool_use', id: 'order-9', name: 'Task', input: {} }] } },
+    { type: 'user', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:02.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'order-9', is_error: true, content: 'тайм-аут помощника' }] } },
+  ]);
+
+  // DescribeEntityTypes MUST NOT satisfy post-timeout recovery verification.
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:03.000Z', message: { content: [{ type: 'tool_use', id: 'chk-desc', name: 'mcp__linear__DescribeEntityTypes', input: {} }] } },
+    { type: 'user', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:04.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-desc', is_error: false, content: '{"types":["Issue"]}' }] } },
+  ]);
+  const afterDesc = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r1-9-orch', orderId: 'order-9' });
+  assert.equal(afterDesc.ok, false);
+  assert.equal(afterDesc.needsReadVerification, true);
+
+  // SearchEntities MUST NOT satisfy post-timeout recovery verification.
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:05.000Z', message: { content: [{ type: 'tool_use', id: 'chk-search', name: 'mcp__linear__SearchEntities', input: { entityType: 'Issue', query: 'MONO-924' } }] } },
+    { type: 'user', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:06.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-search', is_error: false, content: JSON.stringify({ entities: [{ id: issueUuid, entityName: 'Issue', identifier: 'MONO-924' }] }) }] } },
+  ]);
+  const afterSearch = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r1-9-orch', orderId: 'order-9' });
+  assert.equal(afterSearch.ok, false);
+  assert.equal(afterSearch.needsReadVerification, true);
+
+  // RetrieveEntities returning a trashed entity MUST NOT satisfy recovery verification.
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:07.000Z', message: { content: [{ type: 'tool_use', id: 'chk-trash', name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'Issue', id: 'MONO-924' }] } }] } },
+    { type: 'user', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:08.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-trash', is_error: false, content: JSON.stringify({ entities: [{ id: issueUuid, entityName: 'Issue', identifier: 'MONO-924', trashed: true }] }) }] } },
+  ]);
+  const afterTrash = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r1-9-orch', orderId: 'order-9' });
+  assert.equal(afterTrash.ok, false);
+  assert.equal(afterTrash.needsReadVerification, true);
+
+  // Valid RetrieveEntities targeting Issue MONO-924 satisfies recovery verification.
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:09.000Z', message: { content: [{ type: 'tool_use', id: 'chk-ok', name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'Issue', id: 'MONO-924' }] } }] } },
+    { type: 'user', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:10.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-ok', is_error: false, content: JSON.stringify({ entities: [{ id: issueUuid, entityName: 'Issue', identifier: 'MONO-924', trashed: false }] }) }] } },
+  ]);
+  const afterOk = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r1-9-orch', orderId: 'order-9' });
+  assert.equal(afterOk.ok, true);
+  assert.equal(afterOk.readVerified, true);
+
+  // Identical save_comment + PostComment MUST collide on secondEffect: true!
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:11.000Z', message: { content: [{ type: 'tool_use', id: 'w-old', name: 'mcp__linear__save_comment', input: { issueId: 'MONO-924', body: 'same text' } }] } },
+    { type: 'assistant', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:12.000Z', message: { content: [{ type: 'tool_use', id: 'w-new', name: 'mcp__linear__PostComment', input: { target: { type: 'Issue', id: 'MONO-924' }, body: 'same text' } }] } },
+  ]);
+  const dupCrossGen = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r1-9-orch', orderId: 'order-9' });
+  assert.equal(dupCrossGen.ok, false);
+  assert.equal(dupCrossGen.secondEffect, true);
+
+  // Identical save_comment(id) + EditComment MUST also collide on secondEffect: true!
+  const jEdit = writeJournal(claude, product, 'r1-9-edit', [
+    { type: 'assistant', sessionId: 'r1-9-edit', cwd: product, timestamp: '2026-12-22T10:02:00.000Z', message: { content: [{ type: 'tool_use', id: 'order-10', name: 'Task', input: {} }] } },
+    { type: 'user', sessionId: 'r1-9-edit', cwd: product, timestamp: '2026-12-22T10:02:01.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'order-10', is_error: false, content: 'done' }] } },
+    { type: 'assistant', sessionId: 'r1-9-edit', cwd: product, timestamp: '2026-12-22T10:02:02.000Z', message: { content: [{ type: 'tool_use', id: 'e-old', name: 'mcp__linear__save_comment', input: { id: commentUuid, body: 'edited' } }] } },
+    { type: 'assistant', sessionId: 'r1-9-edit', cwd: product, timestamp: '2026-12-22T10:02:03.000Z', message: { content: [{ type: 'tool_use', id: 'e-new', name: 'mcp__linear__EditComment', input: { comment: { id: commentUuid }, body: 'edited' } }] } },
+  ]);
+  const dupEdit = verifyHelperReceiptOnce({ journalFile: jEdit, claudeId: 'r1-9-edit', orderId: 'order-10' });
+  assert.equal(dupEdit.ok, false);
+  assert.equal(dupEdit.secondEffect, true);
+});

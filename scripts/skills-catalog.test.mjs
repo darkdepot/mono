@@ -472,6 +472,31 @@ test('suite rejects changed catalog and missing Paper file list before the first
   await assert.rejects(()=>runSuite(request),/catalog changed/);
 });
 
+test('regression(astra-r1 #10): runSuite accepts pinned new-set GetCurrentUser workspace proof and rejects unpinned proofs',async t=>{
+  const f=fixture(t);write(path.join(f.dir,'skills/idea/SKILL.md'),'changed\n');f.commit();
+  const baseSel=f.select();
+  const selection={...baseSel,hosts:['codex'],expectedItems:baseSel.expectedItems.filter(i=>i.host==='codex')};
+  const baseReq=suiteRequest(f,selection);
+  const newProof={tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['organization','name'],equals:'Mono Test'};
+  const seenProofs=[];
+  const ok=await runSuite({...baseReq,workspaceProof:newProof},async r=>{
+    seenProofs.push(r.workspaceProof);
+    write(r.context.projectFile,JSON.stringify(runProject(r)));
+    return passedStage(r);
+  });
+  assert.equal(ok.status,'passed',JSON.stringify(ok));
+  assert(seenProofs.length>0&&seenProofs.every(p=>p.tool==='mcp__monotest__GetCurrentUser'&&p.input?.select?.organization===true));
+  // Missing select.organization or wrong path/equals MUST be rejected before launching any host.
+  for(const badProof of [
+    {tool:'mcp__monotest__GetCurrentUser',input:{},path:['organization','name'],equals:'Mono Test'},
+    {tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['name'],equals:'Mono Test'},
+    {tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['organization','name'],equals:'Prod Space'},
+    {tool:'mcp__monotest__SearchEntities',input:{},path:['organization','name'],equals:'Mono Test'},
+  ]){
+    await assert.rejects(()=>runSuite({...baseReq,workspaceProof:badProof},()=>{throw new Error('must not run');}),/workspace proof/);
+  }
+});
+
 test('a replaced project manifest cannot send the next stage to another project',async t=>{
   const f=fixture(t);write(path.join(f.dir,'skills/idea/SKILL.md'),'changed\n');f.commit();
   const selectionFile=path.join(f.dir,'selection.json');saveSelection(selectionFile,f.select());

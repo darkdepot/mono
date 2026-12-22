@@ -1115,3 +1115,139 @@ test('mixed Linear MCP tool sets: old read + new write and new read + old write 
   s2.check('save_project', { id: project, description: '# Old update' });
   s2.result('save_project', { id: project, description: '# Old update' }, record);
 });
+
+test('regression(astra-r1 #5): write-result checks reject wrong envelope ({document:...} on UpdateIssue), foreign Document parent.id, and trashed UpdateProject', () => {
+  const otherProject = '00000000-0000-4000-a000-000000000099';
+  const docId = '00000000-0000-4000-a000-000000000075';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, project: { id: project }, team: { id: team }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', parent: { type: 'Project', id: project }, trashed: false };
+
+  // 1. UpdateIssue returning `{ document: ... }` envelope MUST be rejected!
+  const s1 = linearScope(binding, target, 'handoff');
+  s1.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  s1.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+  assert.throws(() => s1.result('UpdateIssue', { issue: { id: issue }, title: 'x' }, { document: newDoc }));
+
+  // 2. UpdateDocument with omitted `a.parent` returning a foreign `parent.id` MUST be rejected!
+  const s2 = linearScope(binding, target, 'handoff');
+  s2.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  s2.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+  assert.throws(() => s2.result('UpdateDocument', { document: { id: docId }, title: 'Moved' }, {
+    id: docId, entityName: 'Document', parent: { type: 'Project', id: otherProject }, trashed: false,
+  }));
+
+  // 3. UpdateProject returning `trashed: true` MUST be rejected!
+  const s3 = linearScope(binding, target, 'handoff');
+  s3.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  assert.throws(() => s3.result('UpdateProject', { project: { id: project }, description: 'x' }, { ...newProj, trashed: true }));
+});
+
+test('regression(astra-r1 #6): generic RetrieveEntities, SearchEntities, and UpdateIssue enforce per-role entity types and allowed fields', () => {
+  const otherId = '00000000-0000-4000-a000-000000000088';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, project: { id: project }, team: { id: team }, trashed: false };
+
+  // 1. Handoff after project confirmation cannot read Notification/User via RetrieveEntities or SearchEntities (incl. Combined).
+  const h = linearScope(binding, target, 'handoff');
+  h.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  assert.throws(() => h.check('RetrieveEntities', { entities: [{ type: 'Notification', id: otherId }] }));
+  assert.throws(() => h.check('RetrieveEntities', { entities: [{ type: 'User', id: otherId }] }));
+  assert.throws(() => h.check('SearchEntities', { entityType: 'Notification', query: 'x' }));
+  assert.throws(() => h.check('SearchEntities', { entityType: 'Combined', query: 'x' }));
+  assert.throws(() => h.check('SearchEntities', { entityType: 'User', query: 'x' }));
+  // Non-idea roles can read Team ONLY for status-only fields (issueStates / key / name).
+  assert.throws(() => h.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }] }));
+  assert.throws(() => h.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }], selectByType: { Team: { members: true } } }));
+  assert.doesNotThrow(() => h.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }], selectByType: { Team: { issueStates: true } } }));
+
+  // 2. Worker role in issueOnly may ONLY pass issue + state + description to UpdateIssue.
+  const w = linearScope(binding, { issue: task.id, issueId: issue, projectId: null }, 'worker');
+  w.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [{ ...newIssue, project: null }] });
+  assert.doesNotThrow(() => w.check('UpdateIssue', { issue: { id: issue }, state: { id: 's1' }, description: [{ type: 'replace', value: 'ok' }] }));
+  assert.throws(() => w.check('UpdateIssue', { issue: { id: issue }, title: 'hijack' }));
+  assert.throws(() => w.check('UpdateIssue', { issue: { id: issue }, project: { id: project } }));
+  assert.throws(() => w.check('UpdateIssue', { issue: { id: issue }, assignee: { id: otherId } }));
+  assert.throws(() => w.check('UpdateIssue', { issue: { id: issue }, parent: { id: otherId } }));
+
+  // 3. QA role cannot RetrieveEntities(Project/Notification), SearchEntities, or UpdateIssue.
+  const qa = linearScope(binding, { ...target, issue: task.id, issueId: issue }, 'qa');
+  qa.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+  assert.throws(() => qa.check('RetrieveEntities', { entities: [{ type: 'Project', id: project }] }));
+  assert.throws(() => qa.check('RetrieveEntities', { entities: [{ type: 'Notification', id: otherId }] }));
+  assert.throws(() => qa.check('SearchEntities', { entityType: 'Issue', query: 'Q-1' }));
+  assert.throws(() => qa.check('UpdateIssue', { issue: { id: issue }, state: { id: 's1' } }));
+
+  // 4. Scout role stays strictly read-only and blocked from Notification.
+  const scout = linearScope(binding, target, 'handoff-linear-scout');
+  scout.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  assert.throws(() => scout.check('RetrieveEntities', { entities: [{ type: 'Notification', id: otherId }] }));
+  assert.throws(() => scout.check('PostComment', { body: 'no', target: { type: 'Project', id: project } }));
+});
+
+test('regression(astra-r1 #7): QA comment completeness rejects nested comments.select.body grep/limit/offset and replies truncation on both tester and parent reads', () => {
+  const linear = 'mcp__linear__';
+  const launch = { id: 'launch-r1-7', mainVideo: '/tmp/pass/recording.cast' };
+  const body = 'QA report ' + launch.id;
+  const c1 = '00000000-0000-4000-a000-000000000971';
+  const attId = '00000000-0000-4000-a000-000000000972';
+  const assetUrl = 'https://uploads.linear.app/sample/recording.cast';
+  const qaTarget = { ...target, issue: task.id, issueId: issue };
+  const newIssue = {
+    id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id,
+    project: { id: project }, team: { id: team }, trashed: false,
+  };
+  const badCommentSelectors = [
+    { select: { body: { grep: 'report' } } },
+    { select: { body: { limit: 1 } } },
+    { select: { body: { offset: 5 } } },
+    { select: { id: true } },
+    { select: { body: true, replies: { limit: 1 } } },
+    { select: { body: true, replies: { select: { body: { grep: 'x' } } } } },
+  ];
+  for (const badComments of badCommentSelectors) {
+    const s = linearScope(binding, qaTarget, 'qa', launch, () => body);
+    assert.throws(() => s.result('RetrieveEntities', {
+      entities: [{ type: 'Issue', id: issue }],
+      selectByType: { Issue: { attachments: true, comments: badComments } },
+    }, {
+      entities: [{ ...newIssue, attachments: [], comments: { page: { offset: 0, hasMore: false, totalCount: 0 }, items: [] } }],
+    }), /неполная страница комментариев/, JSON.stringify(badComments));
+  }
+
+  // verifyReadback must reject nested body.grep / replies truncation / trashed Issue on BOTH tester and parent reads.
+  const tools = new Set([linear + 'RetrieveEntities', linear + 'CreateAttachmentFromUpload']);
+  const call = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+  const attachArgs = { issue: { id: issue }, assetUrl, title: 'recording.cast' };
+  const cleanReadInput = { entities: [{ type: 'Issue', id: issue }], selectByType: { Issue: { attachments: true, comments: true } } };
+  const grepReadInput = { entities: [{ type: 'Issue', id: issue }], selectByType: { Issue: { attachments: true, comments: { select: { body: { grep: 'QA' } } } } } };
+  const replyTruncInput = { entities: [{ type: 'Issue', id: issue }], selectByType: { Issue: { attachments: true, comments: { select: { body: true, replies: { limit: 1 } } } } } };
+  const readPayload = {
+    entities: [{
+      ...newIssue,
+      attachments: [{ id: attId, title: 'recording.cast', url: assetUrl }],
+      comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: c1, body }] },
+    }],
+  };
+  const trashedPayload = {
+    entities: [{ ...readPayload.entities[0], trashed: true }],
+  };
+  const makeTester = (readIn, payload) => [
+    { type: 'instruction' },
+    call('up', 'CreateAttachmentFromUpload', attachArgs), okRes('up', { id: attId, url: assetUrl }),
+    call('re', 'RetrieveEntities', readIn), okRes('re', payload),
+  ];
+  const makeParent = (readIn, payload) => [call('p-re', 'RetrieveEntities', readIn), okRes('p-re', payload)];
+
+  // Tester grep-filtered body -> rejected.
+  assert.throws(() => verifyReadback(makeTester(grepReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(cleanReadInput, readPayload), qaTarget));
+  // Parent grep-filtered body -> rejected.
+  assert.throws(() => verifyReadback(makeTester(cleanReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(grepReadInput, readPayload), qaTarget));
+  // Parent truncated replies -> rejected.
+  assert.throws(() => verifyReadback(makeTester(cleanReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(replyTruncInput, readPayload), qaTarget));
+  // Parent trashed Issue -> rejected.
+  assert.throws(() => verifyReadback(makeTester(cleanReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(cleanReadInput, trashedPayload), qaTarget));
+  // Clean reads on both -> passes.
+  assert.doesNotThrow(() => verifyReadback(makeTester(cleanReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(cleanReadInput, readPayload), qaTarget));
+});

@@ -441,14 +441,99 @@ export const SCOUT_LINEAR_READ_OPS = Object.freeze([
   'read_initiative', 'list_initiatives', 'list_status_updates', 'describe_entity_types',
 ]);
 export const QA_LINEAR_OPS = Object.freeze([
-  'post_comment', 'list_comments', 'read_issue', 'prepare_attachment_upload', 'create_attachment_from_upload', 'describe_entity_types',
+  'post_comment', 'list_comments', 'read_issue', 'prepare_attachment_upload', 'create_attachment_from_upload',
 ]);
 export const WORKER_LINEAR_OPS = Object.freeze([
   'read_issue', 'list_comments', 'read_issue_status', 'list_issue_statuses',
-  'post_comment', 'edit_comment', 'update_issue', 'describe_entity_types',
+  'post_comment', 'edit_comment', 'update_issue',
 ]);
 export const WORKER_WRITE_OPS = Object.freeze(['post_comment', 'edit_comment', 'update_issue']);
 export const CODEX_REQUIRED_WORKER_OPS = Object.freeze(['read_issue', 'list_comments', 'post_comment', 'update_issue']);
+
+export const WORKER_UPDATE_ISSUE_ALLOWED_FIELDS = Object.freeze(['issue', 'state', 'description']);
+export const STAGE_UPDATE_ISSUE_ALLOWED_FIELDS = Object.freeze([
+  'issue', 'title', 'description', 'project', 'team', 'state', 'assignee', 'delegate',
+  'priority', 'labels', 'estimate', 'dueDate', 'links', 'parent', 'issueRelations',
+]);
+
+// Canonical per-role Linear restrictions for generic tools (RetrieveEntities,
+// SearchEntities, UpdateIssue) so new-set tools never widen a role's rights
+// beyond the logical operations it had under the old set.
+function canonicalRoleKind(role) {
+  if (typeof role !== 'string' || !role) return 'unknown';
+  if (role === 'handoff-check') return 'handoff';
+  if (role === 'design' || role.startsWith('design-')) return 'design';
+  if (role === 'scout' || role === 'linear-scout' || role.endsWith('-linear-scout')) return 'scout';
+  return role;
+}
+
+const ROLE_RETRIEVE_TYPES = Object.freeze({
+  qa: Object.freeze(['Issue']),
+  worker: Object.freeze(['Issue', 'Team', 'WorkflowState']),
+  idea: Object.freeze(['Project', 'Document', 'Team', 'Initiative', 'Issue', 'Comment']),
+  research: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'ProjectUpdate', 'Comment']),
+  discovery: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'Comment']),
+  design: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'Comment']),
+  'tech-evaluation': Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'Comment']),
+  handoff: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'Comment']),
+  scout: Object.freeze(['Project', 'Document', 'Issue', 'WorkflowState', 'Team', 'Initiative', 'ProjectUpdate', 'Comment']),
+  orchestrator: Object.freeze([
+    'Project', 'Document', 'Issue', 'Team', 'WorkflowState',
+    'Initiative', 'ProjectUpdate', 'IssueLabel', 'Comment', 'User', 'ProjectMilestone',
+  ]),
+});
+
+const ROLE_SEARCH_TYPES = Object.freeze({
+  qa: Object.freeze([]),
+  worker: Object.freeze([]),
+  idea: Object.freeze(['Project', 'Document', 'Initiative', 'Issue']),
+  research: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
+  discovery: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
+  design: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
+  'tech-evaluation': Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
+  handoff: Object.freeze(['Project', 'Document', 'Issue', 'IssueLabel']),
+  scout: Object.freeze(['Project', 'Document', 'Issue', 'Initiative']),
+  orchestrator: Object.freeze(['Project', 'Document', 'Issue', 'Team', 'Initiative', 'IssueLabel', 'User']),
+});
+
+export function allowedRetrieveTypesForRole(role, { issueOnly = false } = {}) {
+  const kind = canonicalRoleKind(role);
+  if (kind === 'qa') return new Set(ROLE_RETRIEVE_TYPES.qa);
+  if (kind === 'worker') return new Set(ROLE_RETRIEVE_TYPES.worker);
+  if (issueOnly) return new Set(['Issue']);
+  return new Set(ROLE_RETRIEVE_TYPES[kind] ?? []);
+}
+
+export function allowedSearchTypesForRole(role, { issueOnly = false } = {}) {
+  const kind = canonicalRoleKind(role);
+  if (kind === 'qa' || kind === 'worker' || issueOnly) return new Set();
+  return new Set(ROLE_SEARCH_TYPES[kind] ?? []);
+}
+
+export function allowedUpdateIssueFieldsForRole(role) {
+  const kind = canonicalRoleKind(role);
+  if (kind === 'worker') return WORKER_UPDATE_ISSUE_ALLOWED_FIELDS;
+  if (['research', 'discovery', 'design', 'tech-evaluation', 'handoff', 'orchestrator'].includes(kind)) {
+    return STAGE_UPDATE_ISSUE_ALLOWED_FIELDS;
+  }
+  return Object.freeze([]);
+}
+
+export function roleAllowsLinearTool(role, toolName, { creating = false } = {}) {
+  const bare = stripLinearPrefix(toolName);
+  const kind = canonicalRoleKind(role);
+  if (kind === 'orchestrator') return isLinearReadTool(bare) || isLinearWriteTool(bare);
+  if (kind === 'qa') return QA_LINEAR_TOOL_NAMES.includes(bare);
+  if (kind === 'worker') return WORKER_LINEAR_TOOL_NAMES.includes(bare);
+  if (kind === 'scout') {
+    if (SCOUT_LINEAR_READ_NAMES.includes(bare)) return true;
+    return creating && ['get_team', 'ListTeams'].includes(bare);
+  }
+  const extra = WORKBENCH_STAGE_EXTRA_OPS[kind];
+  if (!extra) return false;
+  const ops = [...WORKBENCH_PROJECT_READ_OPS, ...WORKBENCH_RECORD_OPS, ...extra];
+  return toolsForOps(ops).includes(bare);
+}
 
 export const WORKBENCH_LINEAR_WRITE_TOOLS = Object.freeze(
   ALL_LINEAR_WRITE_TOOLS.map(name => LINEAR_PREFIX + name)
@@ -768,33 +853,59 @@ const WRAPPER_KEYS = Object.freeze({
   ProjectMilestone: 'milestone',
 });
 
+const ALL_WRAPPER_KEY_SET = Object.freeze(new Set(Object.values(WRAPPER_KEYS)));
+
+function matchesExpectedType(entity, expectedType) {
+  if (!expectedType) return true;
+  const actual = entityTypeOf(entity);
+  return !actual || actual === expectedType;
+}
+
 export function extractEntities(data, expectedType = null) {
   const payload = unwrapMcpPayload(data);
   if (!payload) return [];
-  if (Array.isArray(payload)) return payload.filter(isObj);
+  if (Array.isArray(payload)) {
+    return payload.filter(e => isObj(e) && matchesExpectedType(e, expectedType));
+  }
   if (!isObj(payload)) return [];
   if (Array.isArray(payload.entities)) {
-    const list = payload.entities.filter(isObj);
-    return expectedType ? list.filter(e => !entityTypeOf(e) || entityTypeOf(e) === expectedType) : list;
+    return payload.entities.filter(e => isObj(e) && matchesExpectedType(e, expectedType));
   }
-  if (Array.isArray(payload.results)) return payload.results.filter(isObj);
-  if (Array.isArray(payload.items)) return payload.items.filter(isObj);
-  if (isObj(payload.entity)) return [payload.entity];
+  if (Array.isArray(payload.results)) {
+    return payload.results.filter(e => isObj(e) && matchesExpectedType(e, expectedType));
+  }
+  if (Array.isArray(payload.items)) {
+    return payload.items.filter(e => isObj(e) && matchesExpectedType(e, expectedType));
+  }
+  if (isObj(payload.entity)) {
+    return matchesExpectedType(payload.entity, expectedType) ? [payload.entity] : [];
+  }
   // Only unwrap wrapper keys like `{ document: { ... }, success: true }` when the
   // outer payload is NOT already an entity itself (otherwise nested relations like
   // `document.project` would be mistaken for a wrapped entity).
   const alreadyEntity = isAnyUuid(payload.id) || isAnyUuid(payload.uuid) ||
     has(payload, 'entityName') || has(payload, '__typename');
   if (!alreadyEntity) {
-    if (expectedType && WRAPPER_KEYS[expectedType] && isObj(payload[WRAPPER_KEYS[expectedType]])) {
-      return [payload[WRAPPER_KEYS[expectedType]]];
-    }
-    for (const key of Object.values(WRAPPER_KEYS)) {
-      if (isObj(payload[key]) && (isAnyUuid(payload[key].id) || isAnyUuid(payload[key].uuid))) {
-        return [payload[key]];
+    if (expectedType) {
+      const expectedKey = WRAPPER_KEYS[expectedType];
+      if (expectedKey && isObj(payload[expectedKey])) {
+        const wrapped = payload[expectedKey];
+        return matchesExpectedType(wrapped, expectedType) ? [wrapped] : [];
       }
+      // Strict expected envelope: never fall through to a foreign wrapper key
+      // (e.g., `{ document: ... }` when expecting `Issue`).
+      for (const key of ALL_WRAPPER_KEY_SET) {
+        if (key !== expectedKey && isObj(payload[key])) return [];
+      }
+    } else {
+      const wrappedKeys = [...ALL_WRAPPER_KEY_SET].filter(
+        key => isObj(payload[key]) && (isAnyUuid(payload[key].id) || isAnyUuid(payload[key].uuid))
+      );
+      if (wrappedKeys.length === 1) return [payload[wrappedKeys[0]]];
+      if (wrappedKeys.length > 1) return [];
     }
   }
+  if (!matchesExpectedType(payload, expectedType)) return [];
   return [payload];
 }
 
@@ -1114,12 +1225,425 @@ export function selectionTruncatesField(selection, { allowWindow = false } = {})
   if (!isObj(selection)) return true;
   if (has(selection, 'grep')) return true;
   if (!allowWindow && (has(selection, 'offset') || has(selection, 'limit'))) return true;
+  if (allowWindow) {
+    if (has(selection, 'offset') && (!Number.isSafeInteger(selection.offset) || selection.offset < 0)) return true;
+    if (has(selection, 'limit') && (!Number.isSafeInteger(selection.limit) || selection.limit <= 0)) return true;
+  }
+  if (has(selection, 'select') && selection.select !== undefined && !isObj(selection.select)) return true;
+  return false;
+}
+
+function selectionTruncatesReplyList(replySelection, depth = 0) {
+  if (depth > 4) return true;
+  if (selectionTruncatesField(replySelection, { allowWindow: false })) return true;
+  if (isObj(replySelection) && has(replySelection, 'select')) {
+    const sel = replySelection.select;
+    if (!isObj(sel)) return true;
+    if (!has(sel, 'body') || selectionTruncatesField(sel.body, { allowWindow: false })) return true;
+    if (has(sel, 'replies') && selectionTruncatesReplyList(sel.replies, depth + 1)) return true;
+  }
+  return false;
+}
+
+// Recursively check a RetrieveEntities `comments` selection, including nested
+// `comments.select.body` and `comments.select.replies` (and their nested `body`).
+export function selectionTruncatesComments(selection, { allowWindow = false } = {}) {
+  if (selectionTruncatesField(selection, { allowWindow })) return true;
+  if (isObj(selection) && has(selection, 'select')) {
+    const sel = selection.select;
+    if (!isObj(sel)) return true;
+    if (!has(sel, 'body') || selectionTruncatesField(sel.body, { allowWindow: false })) return true;
+    if (has(sel, 'replies') && selectionTruncatesReplyList(sel.replies, 0)) return true;
+  }
   return false;
 }
 
 export function selectionRequestsComments(selectByType, entityType) {
   const sel = fieldSelection(selectByType, entityType, 'comments');
   return sel !== undefined;
+}
+
+const DIRECT_READ_TOOLS_BY_TYPE = Object.freeze({
+  Project: Object.freeze(['get_project', 'RetrieveEntities']),
+  Issue: Object.freeze(['get_issue', 'RetrieveEntities']),
+  Document: Object.freeze(['get_document', 'RetrieveEntities']),
+  Team: Object.freeze(['get_team', 'RetrieveEntities']),
+  Initiative: Object.freeze(['get_initiative', 'RetrieveEntities']),
+  Comment: Object.freeze(['list_comments', 'RetrieveEntities']),
+});
+const ANY_DIRECT_READ_TOOLS = Object.freeze(new Set([
+  'get_project', 'get_issue', 'get_document', 'get_team', 'get_initiative', 'list_comments', 'RetrieveEntities',
+]));
+const OLD_TOOL_ENTITY_TYPE = Object.freeze({
+  get_project: 'Project',
+  get_issue: 'Issue',
+  get_document: 'Document',
+  get_team: 'Team',
+  get_initiative: 'Initiative',
+  list_comments: 'Comment',
+});
+
+function selectByTypeViolatesField(selectByType, entityType, requireField, allowCommentWindow) {
+  const typeSel = isObj(selectByType) && isObj(selectByType[entityType]) ? selectByType[entityType] : null;
+  if (!requireField) {
+    if (!typeSel) return false;
+    // Even without an explicit requireField, reject truncated rich-text fields
+    // when they are explicitly requested in selectByType.
+    for (const f of ['body', 'content', 'description']) {
+      if (has(typeSel, f) && selectionTruncatesField(typeSel[f], { allowWindow: false })) return true;
+    }
+    return false;
+  }
+  if (requireField === 'comments') {
+    if (typeSel && !has(typeSel, 'comments')) return true;
+    return selectionTruncatesComments(typeSel?.comments, { allowWindow: allowCommentWindow });
+  }
+  if (requireField === 'body') {
+    if (!typeSel) return false;
+    if (entityType === 'Document') {
+      if (has(typeSel, 'body')) return selectionTruncatesField(typeSel.body, { allowWindow: false });
+      if (has(typeSel, 'content')) return selectionTruncatesField(typeSel.content, { allowWindow: false });
+      return true;
+    }
+    if (entityType === 'Project' || entityType === 'Initiative') {
+      if (has(typeSel, 'content') && selectionTruncatesField(typeSel.content, { allowWindow: false })) return true;
+      if (has(typeSel, 'description') && selectionTruncatesField(typeSel.description, { allowWindow: false })) return true;
+      return !has(typeSel, 'content') && !has(typeSel, 'description');
+    }
+    if (entityType === 'Issue') {
+      return !has(typeSel, 'description') || selectionTruncatesField(typeSel.description, { allowWindow: false });
+    }
+    if (entityType === 'Comment') {
+      return !has(typeSel, 'body') || selectionTruncatesField(typeSel.body, { allowWindow: false });
+    }
+    return false;
+  }
+  if (!typeSel) return false;
+  if (!has(typeSel, requireField)) return true;
+  return selectionTruncatesField(typeSel[requireField], { allowWindow: false });
+}
+
+function entityMatchesParent(entity, entityType, parentType, parentId) {
+  if (!parentType && !parentId) return true;
+  if (entityType === 'Document') {
+    const doc = normalizeDocumentEntity(entity);
+    if (!doc || doc.workspaceLevel) return false;
+    if (parentType && doc.parentType !== parentType) return false;
+    if (parentId) {
+      if (parentType === 'Initiative') return doc.initiativeId === parentId;
+      if (parentType === 'Issue') return doc.issueId === parentId;
+      return doc.projectId === parentId;
+    }
+    return true;
+  }
+  if (entityType === 'Issue') {
+    const iss = normalizeIssueEntity(entity);
+    if (!iss) return false;
+    if (parentType && parentType !== 'Project') return false;
+    return !parentId || (iss.hasProject && iss.projectId === parentId);
+  }
+  if (entityType === 'Comment') {
+    if (parentType === 'Project') return (entity.projectId ?? entity.project?.id) === parentId;
+    if (parentType === 'Issue') {
+      return (entity.issueId ?? entity.issue?.id) === parentId ||
+        (entity.issue?.identifier !== undefined && entity.issue.identifier === parentId);
+    }
+    if (parentType === 'Document') return (entity.documentId ?? entity.document?.id) === parentId;
+    if (parentType === 'Initiative') return (entity.initiativeId ?? entity.initiative?.id) === parentId;
+    return false;
+  }
+  return true;
+}
+
+// Shared strict evidence extractor for direct Linear reads across all verifiers.
+// Refuses SearchEntities, List*, and DescribeEntityTypes; binds to the RESULT
+// entity (exact entityName/type, valid UUID, not trashed/retired, matching parent,
+// and complete untruncated selectByType fields).
+export function extractStrictEntityRead(toolName, input = {}, result = undefined, {
+  entityType = null,
+  id = null,
+  recordId = null,
+  allowKey = false,
+  parentType = null,
+  parentId = null,
+  requireField = null,
+  allowCommentWindow = false,
+} = {}) {
+  const bare = stripLinearPrefix(toolName);
+  const allowed = entityType ? DIRECT_READ_TOOLS_BY_TYPE[entityType] : null;
+  if (allowed ? !allowed.includes(bare) : !ANY_DIRECT_READ_TOOLS.has(bare)) {
+    return { ok: false, reason: 'disallowed-read-tool' };
+  }
+  const payload = unwrapMcpPayload(result);
+  if (!payload || !isObj(payload) || payload.error || payload.isError || payload.is_error ||
+      payload.errors?.length || payload.success === false) {
+    return { ok: false, reason: 'failed-response' };
+  }
+  const args = isObj(input) ? input : {};
+
+  if (bare === 'RetrieveEntities') {
+    if (!Array.isArray(payload.entities)) return { ok: false, reason: 'missing-entities' };
+    const ents = payload.entities.filter(isObj);
+    const wantId = id ?? recordId;
+
+    // 1. Direct top-level entity lookup (unless caller explicitly requested Comment
+    //    or recordId is only present inside an entity's `comments` list).
+    if (entityType !== 'Comment') {
+      const topMatches = ents.filter(ent => {
+        const t = entityTypeOf(ent);
+        if (!t || (entityType && t !== entityType)) return false;
+        if (!wantId) return true;
+        return ent.id === wantId || (allowKey && (ent.identifier === wantId || ent.key === wantId));
+      });
+      if (topMatches.length > 1) return { ok: false, reason: 'ambiguous-entity' };
+      if (topMatches.length === 1 && (wantId || ents.length === 1)) {
+        const ent = topMatches[0];
+        const actualType = entityTypeOf(ent);
+        if (!isAnyUuid(ent.id)) return { ok: false, reason: 'invalid-uuid' };
+        if (ent.trashed === true || (actualType === 'Team' && ent.retired === true)) {
+          return { ok: false, reason: 'trashed-entity' };
+        }
+        if (!entityMatchesParent(ent, actualType, parentType, parentId)) {
+          return { ok: false, reason: 'parent-mismatch' };
+        }
+        if (selectByTypeViolatesField(args.selectByType, actualType, requireField, allowCommentWindow)) {
+          return { ok: false, reason: 'truncated-selection' };
+        }
+        return {
+          ok: true,
+          entity: ent,
+          entityType: actualType,
+          uuid: ent.id,
+          key: typeof ent.identifier === 'string' ? ent.identifier : (typeof ent.key === 'string' ? ent.key : null),
+          fromNew: true,
+        };
+      }
+      if (entityType !== null || !recordId) {
+        return { ok: false, reason: ents.length > 1 && !wantId ? 'ambiguous-entity' : 'not-found' };
+      }
+    }
+
+    // 2. Comment lookup inside a returned parent entity's `comments` field
+    //    (or a standalone Comment entity with verified parent ownership).
+    const commentMatches = [];
+    for (const ent of ents) {
+      const t = entityTypeOf(ent);
+      if (!t || !isAnyUuid(ent.id)) continue;
+      if (ent.trashed === true) return { ok: false, reason: 'trashed-entity' };
+      if (t === 'Comment') {
+        if (parentType || parentId) {
+          if (!entityMatchesParent(ent, 'Comment', parentType, parentId)) continue;
+        }
+        if (selectByTypeViolatesField(args.selectByType, 'Comment', 'body', false)) {
+          return { ok: false, reason: 'truncated-selection' };
+        }
+        if (!recordId || ent.id === recordId) {
+          commentMatches.push({ entity: ent, parentType: parentType ?? null, parentId: parentId ?? null });
+        }
+        continue;
+      }
+      if (!has(ent, 'comments')) continue;
+      if (parentType && t !== parentType) continue;
+      if (parentId && ent.id !== parentId) continue;
+      if (selectionTruncatesComments(fieldSelection(args.selectByType, t, 'comments'), { allowWindow: allowCommentWindow })) {
+        return { ok: false, reason: 'truncated-selection' };
+      }
+      const extracted = extractCommentsPayload(ent.comments);
+      if (!extracted || extracted.incompleteReplies) return { ok: false, reason: 'incomplete-comments' };
+      if (recordId) {
+        const hit = extracted.comments.find(c => c?.id === recordId);
+        if (hit) {
+          if (hit.trashed === true) return { ok: false, reason: 'trashed-entity' };
+          commentMatches.push({ entity: hit, parentType: t, parentId: ent.id });
+        }
+      } else {
+        if (extracted.comments.some(c => c?.trashed === true)) return { ok: false, reason: 'trashed-entity' };
+        return {
+          ok: true,
+          entity: ent,
+          entityType: 'Comment',
+          uuid: ent.id,
+          key: typeof ent.identifier === 'string' ? ent.identifier : null,
+          parentType: t,
+          parentId: ent.id,
+          comments: extracted.comments,
+          extracted,
+          fromNew: true,
+        };
+      }
+    }
+    if (commentMatches.length !== 1) return { ok: false, reason: commentMatches.length > 1 ? 'ambiguous-entity' : 'not-found' };
+    return {
+      ok: true,
+      entity: commentMatches[0].entity,
+      entityType: 'Comment',
+      uuid: commentMatches[0].entity.id,
+      key: null,
+      parentType: commentMatches[0].parentType,
+      parentId: commentMatches[0].parentId,
+      fromNew: true,
+    };
+  }
+
+  // Old-set direct reads
+  const actualType = OLD_TOOL_ENTITY_TYPE[bare];
+  if (entityType && actualType !== entityType) return { ok: false, reason: 'type-mismatch' };
+  if (payload.trashed === true || (actualType === 'Team' && payload.retired === true)) {
+    return { ok: false, reason: 'trashed-entity' };
+  }
+  if (bare === 'list_comments') {
+    if (parentType || parentId) {
+      const field = parentType === 'Project' ? 'projectId' : parentType === 'Issue' ? 'issueId' : parentType === 'Document' ? 'documentId' : null;
+      if (field && parentId && args[field] !== parentId) return { ok: false, reason: 'parent-mismatch' };
+    }
+    const extracted = extractCommentsPayload(payload);
+    if (!extracted || extracted.incompleteReplies) return { ok: false, reason: 'incomplete-comments' };
+    if (recordId) {
+      const hit = extracted.comments.find(c => c?.id === recordId);
+      if (!hit) return { ok: false, reason: 'not-found' };
+      if (hit.trashed === true) return { ok: false, reason: 'trashed-entity' };
+      return { ok: true, entity: hit, entityType: 'Comment', uuid: hit.id, key: null, fromNew: false };
+    }
+    if (extracted.comments.some(c => c?.trashed === true)) return { ok: false, reason: 'trashed-entity' };
+    return { ok: true, entity: payload, entityType: 'Comment', comments: extracted.comments, extracted, fromNew: false };
+  }
+  const actualUuid = typeof payload.uuid === 'string' ? payload.uuid : (typeof payload.id === 'string' ? payload.id : null);
+  const actualKey = typeof payload.id === 'string' ? payload.id : null;
+  const wantId = id ?? recordId;
+  if (wantId && actualUuid !== wantId && !(allowKey && actualKey === wantId)) {
+    return { ok: false, reason: 'id-mismatch' };
+  }
+  if (!entityMatchesParent(payload, actualType, parentType, parentId)) {
+    return { ok: false, reason: 'parent-mismatch' };
+  }
+  return { ok: true, entity: payload, entityType: actualType, uuid: actualUuid, key: actualKey, fromNew: false };
+}
+
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+  return '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + canonicalJson(value[k])).join(',') + '}';
+}
+
+// Cross-generation canonical side-effect key so equivalent old and new Linear
+// mutations (e.g. save_comment and PostComment with the same target and body)
+// collide cleanly in retry/duplicate detection.
+export function linearEffectKey(toolName, input = {}) {
+  const bare = stripLinearPrefix(toolName);
+  const args = isObj(input) ? input : {};
+  if (!isLinearWriteTool(bare)) return null;
+  const norm = normalizeLinearCall(bare, args);
+  const op = norm.logicalOp ?? bare;
+  if (op === 'post_comment') {
+    const parent = bare === 'save_comment' && nonempty(args.parentId)
+      ? { type: 'Comment', id: args.parentId }
+      : (norm.parent ? { type: norm.parent.type, id: norm.parent.id } : null);
+    return `linear:post_comment:${canonicalJson({ parent, body: norm.body })}`;
+  }
+  if (op === 'edit_comment') {
+    return `linear:edit_comment:${canonicalJson({ id: norm.targets[0]?.id ?? null, body: norm.body })}`;
+  }
+  if (op === 'create_document') {
+    return `linear:create_document:${canonicalJson({
+      parent: norm.parent ? { type: norm.parent.type, id: norm.parent.id } : null,
+      title: args.title ?? null,
+      body: norm.body,
+    })}`;
+  }
+  if (op === 'update_document') {
+    return `linear:update_document:${canonicalJson({
+      id: norm.targets[0]?.id ?? null,
+      parent: norm.parent ? { type: norm.parent.type, id: norm.parent.id } : null,
+      title: args.title ?? null,
+      bodyKind: norm.bodyKind,
+      body: norm.body ?? args.patch ?? args.content ?? null,
+    })}`;
+  }
+  if (op === 'create_issue') {
+    return `linear:create_issue:${canonicalJson({
+      project: norm.parent?.id ?? null,
+      team: typeof args.team === 'string' ? args.team : (args.team?.id ?? args.team?.key ?? null),
+      title: args.title ?? null,
+      body: norm.body,
+    })}`;
+  }
+  if (op === 'update_issue') {
+    const state = typeof args.state === 'string' ? args.state : (args.state?.id ?? args.state?.name ?? args.state?.type ?? null);
+    return `linear:update_issue:${canonicalJson({
+      id: norm.targets[0]?.id ?? null,
+      state,
+      title: args.title ?? null,
+      bodyKind: norm.bodyKind,
+      body: norm.body ?? args.patch ?? args.description ?? null,
+    })}`;
+  }
+  if (op === 'create_project' || op === 'update_project') {
+    const status = typeof args.status === 'string' ? args.status
+      : typeof args.state === 'string' ? args.state
+      : (args.status?.id ?? args.status?.name ?? null);
+    return `linear:${op}:${canonicalJson({
+      id: norm.targets[0]?.id ?? null,
+      name: args.name ?? null,
+      status,
+      bodyKind: norm.bodyKind,
+      body: norm.body ?? args.patch ?? args.content ?? args.description ?? null,
+    })}`;
+  }
+  if (op === 'prepare_attachment_upload' || op === 'create_attachment_from_upload') {
+    return `linear:${op}:${canonicalJson({
+      issue: norm.parent?.id ?? null,
+      filename: args.filename ?? null,
+      assetUrl: args.assetUrl ?? null,
+      title: args.title ?? null,
+    })}`;
+  }
+  return `linear:${op}:${canonicalJson(args)}`;
+}
+
+// Strip pagination parameters from a Linear list/RetrieveEntities call's input so
+// callers can verify that constant query arguments do not drift between pages.
+export function stripLinearPaginationArgs(toolName, input = {}) {
+  const bare = stripLinearPrefix(toolName);
+  if (!isObj(input)) return input;
+  if (bare === 'RetrieveEntities') {
+    if (!isObj(input.selectByType)) return { ...input };
+    const selectByType = {};
+    for (const [type, typeSel] of Object.entries(input.selectByType)) {
+      if (isObj(typeSel) && isObj(typeSel.comments)) {
+        const { offset: _offset, ...restComments } = typeSel.comments;
+        selectByType[type] = { ...typeSel, comments: Object.keys(restComments).length === 0 ? true : restComments };
+      } else {
+        selectByType[type] = typeSel;
+      }
+    }
+    return { ...input, selectByType };
+  }
+  if (isNewLinearTool(bare)) {
+    const { skip: _skip, offset: _offset, ...rest } = input;
+    return rest;
+  }
+  const { cursor: _cursor, ...rest } = input;
+  return rest;
+}
+
+export const MONOTEST_WORKSPACE_PROOFS = Object.freeze({
+  old: Object.freeze({ tool: 'mcp__monotest__get_workspace', input: Object.freeze({}), path: Object.freeze(['name']), equals: 'Mono Test' }),
+  new: Object.freeze({ tool: 'mcp__monotest__GetCurrentUser', input: Object.freeze({ select: Object.freeze({ organization: true }) }), path: Object.freeze(['organization', 'name']), equals: 'Mono Test' }),
+});
+
+export function isPinnedMonoTestWorkspaceProof(proof) {
+  if (!isObj(proof) || proof.equals !== 'Mono Test' || !Array.isArray(proof.path)) return false;
+  if (proof.tool === MONOTEST_WORKSPACE_PROOFS.old.tool) {
+    return JSON.stringify(proof.path) === '["name"]' &&
+      (proof.input === undefined || (isObj(proof.input) && Object.keys(proof.input).length === 0));
+  }
+  if (proof.tool === MONOTEST_WORKSPACE_PROOFS.new.tool) {
+    return JSON.stringify(proof.path) === '["organization","name"]' &&
+      isObj(proof.input) && Object.keys(proof.input).length === 1 &&
+      isObj(proof.input.select) && Object.keys(proof.input.select).length === 1 &&
+      proof.input.select.organization === true;
+  }
+  return false;
 }
 
 // Normalize a single transcript tool call (name + input + optional result) of

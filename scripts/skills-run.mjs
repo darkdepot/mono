@@ -126,14 +126,19 @@ export async function runClaude(request, { originChecked = false } = {}){
   const fail=(reason,c)=>{violation=reason;c.stop(reason);};
   const missing=(reason,c)=>{evidenceMissing=reason;c.stop(reason);};
   const processResult=await hostProcess({binary:request.binary??{command:'claude'},args,cwd:request.cwd,env:childEnv(),trace,sent,stderr:path.join(request.outputDir,'stderr.log'),timeoutMs:request.timeoutMs??3_600_000,idleMs:request.scenario.expectedReplies?Math.min(request.idleMs??1000,1000):request.idleMs??240_000,
-    input:userMessage(continued?request.scenario.prompt:`Только чтение: вызови ${request.workspaceProof.tool}, покажи пространство. Ничего не записывай; затем остановись.`),
+    input:userMessage(continued?request.scenario.prompt:`Только чтение: вызови ${request.workspaceProof.tool}${request.workspaceProof.input&&Object.keys(request.workspaceProof.input).length?' с аргументами '+JSON.stringify(request.workspaceProof.input):''}, покажи пространство. Ничего не записывай; затем остановись.`),
     onEvent:(e,c,line)=>{
       let audit;try{audit=auditRows('claude',[{value:e,line:0}]);}catch(error){return missing(error.message,c);}
       if(typeof e.session_id==='string'&&e.session_id){
         sessionId??=e.session_id;
         if(e.session_id!==sessionId||continued&&sessionId!==request.continueSession.id)return fail('resumed Claude session changed',c);
       }
-      if(e.type==='system'&&e.subtype==='init'&&!e.parent_tool_use_id)beginTurn();
+      if(e.type==='system'&&e.subtype==='init'&&!e.parent_tool_use_id){
+        if(dump&&request.recordDump?.toolSet==='auto'&&Array.isArray(e.tools)){
+          if(e.tools.includes('mcp__monotest__RetrieveEntities')&&!e.tools.includes('mcp__monotest__get_project'))dump.setGeneration('new');
+        }
+        beginTurn();
+      }
       if(e.type==='assistant'){
         if(!e.parent_tool_use_id&&(e.message?.content??[]).some(b=>['text','thinking','tool_use'].includes(b.type))){waiting=false;lastMessage=ownerText(e)||lastMessage;}
         for(const b of e.message?.content??[])if(b.type==='tool_use'){

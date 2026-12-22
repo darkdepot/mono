@@ -135,7 +135,7 @@ for (const [profile, connectors] of profileCases) test(profile + ' pins model, e
     }
   }
   check('discovery-builder', 'stage-discovery', ['Read']);
-  check('qa', 'qa', [...local, ...linear('get_issue list_comments save_comment prepare_attachment_upload create_attachment_from_upload PostComment RetrieveEntities PrepareFileUpload CreateAttachmentFromUpload DescribeEntityTypes')]);
+  check('qa', 'qa', [...local, ...linear('get_issue list_comments save_comment prepare_attachment_upload create_attachment_from_upload PostComment RetrieveEntities PrepareFileUpload CreateAttachmentFromUpload')]);
   assert.deepEqual(bundle.roles['design-figma'].optionalTools, ['mcp__claude_ai_Figma__get_figma_skill']);
   assert.deepEqual(bundle.roles.handoff.optionalTools, []);
 });

@@ -11,6 +11,8 @@ import {
   fieldSelection,
   missingLinearTools,
   normalizeIssueEntity,
+  selectionTruncatesComments,
+  selectionTruncatesField,
   unwrapSingleEntity,
 } from './linear-tools.mjs';
 import { commentPages, failedResponse, isWrite, linearScope, listedResources, PERSISTED_COMMENTS_REASON, sameAsset, uuid } from './workbench-linear.mjs';
@@ -1020,6 +1022,16 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
         }
         const readsComments = op === 'list_comments' || (op === 'RetrieveEntities' && fieldSelection(input?.selectByType, 'Issue', 'comments') !== undefined);
         const readsResources = op === 'get_issue' || (op === 'RetrieveEntities' && (fieldSelection(input?.selectByType, 'Issue', 'attachments') !== undefined || !readsComments));
+        if (op === 'RetrieveEntities') {
+          if (readsComments) {
+            need(!selectionTruncatesComments(fieldSelection(input?.selectByType, 'Issue', 'comments'), { allowWindow: true }),
+              'неполная страница комментариев');
+          }
+          if (readsResources) {
+            need(!selectionTruncatesField(fieldSelection(input?.selectByType, 'Issue', 'attachments')),
+              'неполные ресурсы задачи QA');
+          }
+        }
         need(![...pending.values()].some(call => (readsComments && call.readsComments) || (readsResources && call.readsResources)),
           'неоднозначный порядок чтения QA');
         pending.set(event.id, { op, input, readsComments, readsResources });
@@ -1050,14 +1062,17 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
       } else if (op === 'RetrieveEntities') {
         const ent = Array.isArray(data.entities) && data.entities.length === 1 ? data.entities[0] : null;
         const iss = ent && entityTypeOf(ent) === 'Issue' ? normalizeIssueEntity(ent) : null;
-        if (!iss || iss.uuid !== target.issueId || iss.key !== target.issue) continue;
+        if (!iss || iss.trashed || iss.uuid !== target.issueId || iss.key !== target.issue) continue;
         if (Object.hasOwn(ent, 'comments')) {
+          const commentSel = fieldSelection(input?.selectByType, 'Issue', 'comments');
+          need(!selectionTruncatesComments(commentSel, { allowWindow: true }), 'неполная страница комментариев');
           const extracted = extractCommentsPayload(ent.comments);
-          pages.appendWindow(iss.uuid, fieldSelection(input?.selectByType, 'Issue', 'comments'), extracted);
+          pages.appendWindow(iss.uuid, commentSel, extracted);
           persistedComments = false;
           need(extracted.comments.every(item => item.id !== commentId || item.parentId == null), 'у отчёта QA другой родитель');
         }
         if (Object.hasOwn(ent, 'attachments') || readsResources) {
+          need(!selectionTruncatesField(fieldSelection(input?.selectByType, 'Issue', 'attachments')), 'неполные ресурсы задачи QA');
           resources = matchesResources(ent);
         }
       }
