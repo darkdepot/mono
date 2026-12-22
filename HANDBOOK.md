@@ -1660,6 +1660,16 @@ with its usual exclusivity/recovery and a final red-CI recheck before accepting 
 local pass, or worker fallback via `ci-fallback/<head>.json` and refusal until a
 new request carries `workerVerification`; when neither source is available the
 round stops with a reason). Whole-GitHub outage falls through to `git fetch`.
+For Mono attempts with a `ciVerification` pin (`isMonoCiReview`), `collector.mjs`
+and `gate.mjs` skip the sequential pre-collection wait and host-run reservation
+altogether: `gate.mjs` launches the selected review immediately in parallel with
+`watchPinnedCiCheck` on the latest GitHub check-run for the requested head
+(`source: "ci"`, checking exact `head^{tree}` on `push` runs and accepting
+`pull_request` merge commits whose parents are `head` and a base-branch commit
+while never trusting a stale cached `ci-verified` over a newer red re-run),
+fails fast by aborting the reviewer if CI concludes non-green without spending a
+round, never falls back to full host verification before review, and keeps
+waiting when CI responses are absent or temporarily unavailable.
 
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.

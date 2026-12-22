@@ -6,7 +6,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { Worker } from "node:worker_threads";
 import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimePackRoot, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
-import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, readCiFallback, writeCiFallback, readCiVerified, writeCiVerified, clearCiVerified, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
+import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, readCiFallback, writeCiFallback, readCiVerified, writeCiVerified, clearCiVerified, isMonoCiReview, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
 import { readCommitCheckRuns, evaluateNamedCheckRuns } from "./landing-guard.mjs";
 import { aliveFile, collectRemarksOnce, proposalFile } from "../remark-check.mjs";
 
@@ -715,11 +715,12 @@ async function runRound(options, entry, admission, io = {}) {
   try {
     const pins = effectivePins(entry);
     if (pins.liveRun === true) writeLiveRunRequest(admission.request.head, entry.pins, admission.collectionId);
-    let useHost = pins.hostVerification === true;
+    const monoCiParallel = isMonoCiReview(pins);
+    let useHost = pins.hostVerification === true && !monoCiParallel;
     const startedFile = path.join(options.root, "consumed", `${options.issue}-a${options.attempt}`, "collections", `${admission.collectionId}.json`);
     const alreadyEnteredCollection = fs.existsSync(startedFile) ||
       ownsHostRun(admission.request.evidenceRoot, admission.collectionId, admission.request.pins?.file);
-    if (pins.ciVerification && !historyReceipt(admission.request)) {
+    if (pins.ciVerification && !monoCiParallel && !historyReceipt(admission.request)) {
       if (alreadyEnteredCollection) {
         if (readCiVerified(admission.request.head, pins.ciVerification.check, entry.pins)) useHost = false;
       } else {
