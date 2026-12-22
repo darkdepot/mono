@@ -293,7 +293,8 @@ test('only a read-back body and a separately downloaded matching file can confir
   const opened = f.open(), report = save(f, opened);
   const evidence = readback(f, opened.launch);
   const original = fs.readFileSync(evidence.bodyFile, 'utf8');
-  assert.match(original, /^`{5}\n/);
+  assert.match(original, /^Проверка тестировщика пройдена: пунктов 1, прошло 1, не прошло 0, не проверено 0\. От владельца ничего не нужно\.\n\n>>> \*\*Для агента\*\*\n\n`{5}\n/);
+  assert.match(original, /\n```\n>>>$/);
   for (const [change, reason] of [
     [original.replace('Fixture report', 'Edited report'), /report digest differs/],
     [original.replace(/(mono-qa certificate\n[\s\S]*)}([^}]*$)/, '$1} $2'), /certificate digest differs/],
@@ -742,4 +743,142 @@ test('MONO-655 stale admission state cannot shadow live carried polish of a neig
   assert.equal(qaDeliveryState({ root: f.root, config: f.config, issue: fixIssue, head: fixHead,
     shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${fixIssue}\nHead SHA: ${fixHead}\nPR: #1`,
     state: liveState }).state, 'passed');
+});
+
+test('MONO-721: formatQaPublication leads with summary line above folded verbatim blocks and ignores excluded items', t => {
+  const cases = [
+    {
+      verdict: 'passed',
+      outcomes: ['passed', 'passed', 'excluded'],
+      summary: 'Проверка тестировщика пройдена: пунктов 2, прошло 2, не прошло 0, не проверено 0. От владельца ничего не нужно.',
+    },
+    {
+      verdict: 'failed',
+      outcomes: ['passed', 'failed', 'failed', 'unverified', 'excluded', 'excluded'],
+      summary: 'Проверка тестировщика нашла ошибки: пунктов 4, прошло 1, не прошло 2, не проверено 1. От владельца ничего не нужно.',
+    },
+    {
+      verdict: 'unverified',
+      outcomes: ['passed', 'unverified', 'unverified', 'excluded'],
+      summary: 'Проверка тестировщика не завершена: пунктов 3, прошло 1, не прошло 0, не проверено 2. От владельца ничего не нужно.',
+    },
+  ];
+  for (const scenario of cases) {
+    const f = fixture(t);
+    const items = scenario.outcomes.map((outcome, index) => ({
+      id: `C${index + 1}`,
+      source: outcome === 'excluded' ? 'requirement' : 'task',
+      expectation: `Check ${index + 1}`,
+      ...(outcome === 'excluded' ? {} : { kind: 'action', artboard: 'terminal', mode: 'default' }),
+    }));
+    publishPassFile({ ...f, part: 'expected', value: {
+      ...f.expected,
+      expectedItems: items,
+      taskCriteria: items.filter((_, i) => scenario.outcomes[i] !== 'excluded').map(item => item.id),
+    } });
+    const opened = f.open('claude');
+    writeFixtureVideo(f.mainVideo);
+    const cert = {
+      issue: f.issue, head: f.head, base: f.expected.base, scope: 'task', kind: 'behavior',
+      mode: f.expected.mode, recipeSource: 'config', verdict: scenario.verdict, gateEligible: true,
+      ...(opened.progress ? { pass: opened.progress.pass } : {}),
+      items: items.map((item, i) => {
+        const outcome = scenario.outcomes[i];
+        return {
+          ...item, outcome, evidence: [f.mainVideo],
+          ...(outcome === 'excluded' ? { reason: 'Flaky on main', successor: 'https://linear.app/fixture/issue/TEST-99' }
+            : outcome === 'passed' ? {} : { reason: `Outcome ${outcome}` }),
+        };
+      }),
+    };
+    const report = {
+      certificate: `${QA_MARKER}\n${JSON.stringify(cert, null, 2)}`,
+      summary: 'Fixture report with ```` characters and trailing space. ',
+      launchId: opened.launch.id, family: opened.launch.family, mainVideo: opened.launch.mainVideo,
+    };
+    const rawReport = JSON.stringify(report, null, 3) + '\n\n';
+    publishPassFile({ ...f, part: 'report', bytes: Buffer.from(rawReport) });
+    assert.equal(settlePass(f).action, 'closed');
+
+    const body = formatQaPublication({ ...f, launchId: opened.launch.id });
+    const expectedBody = `${scenario.summary}\n\n>>> **Для агента**\n\n\`\`\`\`\`\n${rawReport}\n\`\`\`\`\`\n\n\`\`\`\n${report.certificate}\n\`\`\`\n>>>`;
+    assert.equal(body, expectedBody);
+    const firstLine = body.split('\n', 1)[0];
+    assert.equal(firstLine, scenario.summary);
+    assert.doesNotMatch(firstLine, /[A-Za-z/\\]/);
+    assert.equal(firstLine.includes(opened.launch.id), false);
+    assert.equal(formatQaPublication({ ...f, launchId: opened.launch.id }), body, 'deterministic across calls');
+    const cliBody = cli('./orchestrator/qa.mjs', 'publication-body', '--root', f.root, '--issue', f.issue, '--head', f.head, '--launch-id', opened.launch.id);
+    assert.equal(cliBody.status, 0, cliBody.stderr);
+    assert.equal(cliBody.stdout, body);
+
+    const evidence = readback(f, opened.launch);
+    assert.equal(confirmQaPublication({ ...f, ...evidence }).launchId, opened.launch.id);
+    verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body });
+  }
+});
+
+test('MONO-721: no-behavior formatQaPublication uses certificate verdict with zero counters', t => {
+  const labels = {
+    passed: 'пройдена',
+    failed: 'нашла ошибки',
+    unverified: 'не завершена',
+  };
+  for (const [verdict, label] of Object.entries(labels)) {
+    const f = fixture(t, { kind: 'no-behavior' });
+    publishPassFile({ ...f, part: 'expected', value: { ...f.expected, expectedItems: [], taskCriteria: [] } });
+    const opened = f.open('claude');
+    const report = save(f, opened, verdict);
+    const rawReport = fs.readFileSync(f.files.report, 'utf8');
+    const summary = `Проверка тестировщика ${label}: пунктов 0, прошло 0, не прошло 0, не проверено 0. От владельца ничего не нужно.`;
+    const body = formatQaPublication({ ...f, launchId: opened.launch.id });
+    assert.equal(body, `${summary}\n\n>>> **Для агента**\n\n\`\`\`\`\`\n${rawReport}\n\`\`\`\`\`\n\n\`\`\`\n${report.certificate}\n\`\`\`\n>>>`);
+    const evidence = readback(f, opened.launch);
+    assert.equal(confirmQaPublication({ ...f, ...evidence }).attachment, null);
+    verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body });
+  }
+});
+
+test('MONO-721: verifyQaCommentPublication accepts both folded and previously confirmed bare-fence comments', t => {
+  const f = fixture(t);
+  const opened = f.open('claude');
+  const report = save(f, opened);
+  const rawReport = fs.readFileSync(f.files.report, 'utf8');
+  const legacyBody = `\`\`\`\`\`\n${rawReport}\n\`\`\`\`\`\n\n\`\`\`\n${report.certificate}\n\`\`\``;
+  const newBody = formatQaPublication({ ...f, launchId: opened.launch.id });
+  assert.notEqual(newBody, legacyBody);
+
+  const downloadedFile = path.join(f.root, 'download-legacy.cast');
+  fs.copyFileSync(f.mainVideo, downloadedFile);
+  const legacyFile = path.join(f.root, 'legacy-readback.md');
+  fs.writeFileSync(legacyFile, legacyBody);
+  confirmQaPublication({ ...f, launchId: opened.launch.id, commentId: 'legacy-comment', bodyFile: legacyFile,
+    attachmentId: 'attachment-from-linear', downloadedFile });
+  verifyQaCommentPublication({ ...f, commentId: 'legacy-comment', body: legacyBody });
+
+  const newFile = path.join(f.root, 'new-readback.md');
+  fs.writeFileSync(newFile, newBody);
+  confirmQaPublication({ ...f, launchId: opened.launch.id, commentId: 'new-comment', bodyFile: newFile,
+    attachmentId: 'attachment-from-linear', downloadedFile });
+  verifyQaCommentPublication({ ...f, commentId: 'new-comment', body: newBody });
+  verifyQaCommentPublication({ ...f, commentId: 'new-comment', body: legacyBody });
+  assert.throws(() => verifyQaCommentPublication({ ...f, commentId: 'new-comment', body: newBody.replace('Fixture report', 'Tampered report') }), /report digest differs/);
+});
+
+test('MONO-721: formatQaPublication rejects malformed certificate inputs', t => {
+  const f = fixture(t);
+  const opened = f.open('claude');
+  const report = save(f, opened);
+  const cert = reportCertificate(report);
+  const badCertificates = [
+    JSON.stringify(cert),
+    `${QA_MARKER}\n${JSON.stringify({ ...cert, verdict: 'unknown' })}`,
+    `${QA_MARKER}\n${JSON.stringify({ ...cert, kind: 'no-behavior' })}`,
+    `${QA_MARKER}\n${JSON.stringify({ ...cert, items: undefined })}`,
+    `${QA_MARKER}\n${JSON.stringify({ ...cert, items: [{ ...cert.items[0], outcome: 'skipped' }] })}`,
+  ];
+  for (const certificate of badCertificates) {
+    atomicJson(f.files.report, { ...report, certificate });
+    assert.throws(() => formatQaPublication({ ...f, launchId: opened.launch.id }));
+  }
 });

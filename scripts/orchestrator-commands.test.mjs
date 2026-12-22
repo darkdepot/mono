@@ -153,6 +153,12 @@ test("small fix start binds the latest approval to permission, risk and the conf
   assert.equal(check('standard', approval, [owner]).approval, owner.id);
   refresh("Новая вводная\n\n" + body + "\n\n```text\nПояснение изменилось.\n```");
   assert.equal(check().approval, approval.id);
+  const foldMarker = "\n\n>>> **Для агента**\n\n";
+  const legacyFencesStart = body.indexOf(foldMarker);
+  assert.ok(legacyFencesStart > 0 && body.endsWith("\n>>>"), "expected folded QA publication body");
+  const legacyBody = body.slice(legacyFencesStart + foldMarker.length, -"\n>>>".length);
+  refresh(legacyBody);
+  assert.equal(check().approval, approval.id);
   const stop = { ...approval, id: "stop", createdAt: "2026-12-02T11:00:00.000Z", body: "Решение владельца: остановить." };
   assert.throws(() => check("standard", approval, [stop]), /latest decision \(comment stop\)/u);
   const revoked = { ...stop, body: "mono-issue-only marker\nApproval: superseded" };
