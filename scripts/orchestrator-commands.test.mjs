@@ -2313,11 +2313,7 @@ test("MONO-543 AE1 AE2: launch merge of fresh main on real git with a bare remot
       write(path.join(worktree, "a.txt"), "one\ntwo unstaged\nthree\n"); refused(/working tree is dirty/u);
       git(worktree, "reset", "-q", "--hard", a1Head);
     });
-    await t.test("AE2 conflict names the files", () => {
-      mainCommit({ "a.txt": "one\ntwo main\nthree\n" }, "main edits the same line");
-      refused(/conflict with main in: a\.txt;.*attempt not spent/u);
-      mainAt(m1);
-    });
+    // MONO-738: conflicts with main are deferred to the worker instead of refusing launch (tested in AE3 below).
     await t.test("AE2 a merge that would overwrite an ignored file, in its place or under it", () => {
       for (const name of ["cache/data.bin", "cache/data.bin/inner"]) {
         mainAt(base0); write(path.join(repo, name), "tracked by main\n"); git(repo, "add", "-f", name); git(repo, "commit", "-qm", `main tracks ${name}`); git(repo, "push", "-q", "-f", "origin", "main");
@@ -2414,8 +2410,8 @@ if(isMain(import.meta.url)){ fs.writeFileSync(${JSON.stringify(log)},"local log\
       git(scratch, "clone", "-q", "--branch", branch, origin, worktree);
       try { refused(/is not a worktree of this repository/u); } finally { fs.rmSync(worktree, { recursive: true, force: true }); }
       // A refused launch on the free branch removes the worktree it created for it.
-      mainCommit({ "a.txt": "one\ntwo main\nthree\n" }, "main edits the same line");
-      try { refused(/conflict with main in: a\.txt/u); assert.equal(fs.existsSync(worktree), false); } finally { mainAt(m1); }
+      git(repo, "config", "merge.task.driver", "touch merged-by-driver %A");
+      try { refused(/run programs during a checkout or merge: merge\.task\.driver/u); assert.equal(fs.existsSync(worktree), false); } finally { git(repo, "config", "--unset", "merge.task.driver"); }
     });
     await t.test("AE1 a2 on a lagging clean branch without a worktree: merge commit with the pinned base, nothing pushed", async () => {
       const launched = JSON.parse(pass(run(process.execPath, options))); const pid = processes.track(launched.pid);
@@ -2451,6 +2447,48 @@ if(isMain(import.meta.url)){ fs.writeFileSync(${JSON.stringify(log)},"local log\
       assert.equal(launched.attempt, 1); assert.equal(git(otherTree, "branch", "--show-current"), otherBranch);
       assert.deepEqual(git(otherTree, "rev-list", "--parents", "-n", "1", head).split(" "), [head, before, m1]);
       await processes.stop(launched.pid); atomicJson(path.join(root, "workers.json"), {});
+    });
+    await t.test("MONO-738 AE3: conflict with main (plus .agents updates) launches worker instead of refusing", async () => {
+      const conflictIssue = "MONO-994", conflictBranch = "mono/mono-994", conflictTree = path.join(repo, ".worktrees", conflictIssue);
+      const conflictSnapshot = path.join(scratch, "snapshot-994");
+      fs.cpSync(snapshot, conflictSnapshot, { recursive: true });
+      fs.renameSync(path.join(conflictSnapshot, `issue-${issue}.md`), path.join(conflictSnapshot, `issue-${conflictIssue}.md`));
+      ideaDispatchFixture(conflictSnapshot, conflictIssue);
+      git(repo, "worktree", "add", "-b", conflictBranch, conflictTree, base0);
+      write(path.join(conflictTree, "a.txt"), "one\ntwo branch\nthree\n");
+      git(conflictTree, "commit", "-qam", "branch edits a.txt");
+      const branchHead = git(conflictTree, "rev-parse", "HEAD");
+      const conflictMain = mainCommit({
+        "a.txt": "one\ntwo main\nthree\n",
+        ".agents/skills/updated.md": "# skill from main\n",
+      }, "main conflicts on a.txt and updates .agents/skills");
+      const conflictOptions = [...options];
+      conflictOptions[conflictOptions.indexOf("--issue") + 1] = conflictIssue;
+      conflictOptions[conflictOptions.indexOf("--snapshot") + 1] = conflictSnapshot;
+      try {
+        const launched = JSON.parse(pass(run(process.execPath, conflictOptions)));
+        processes.track(launched.pid);
+        assert.equal(launched.attempt, 1);
+        assert.equal(git(conflictTree, "rev-parse", "HEAD"), branchHead, "branch stays untouched at its head for worker merge");
+        const promptText = fs.readFileSync(launched.dispatchFile, "utf8");
+        assert.match(promptText, /## Слияние main \(конфликт\)/u);
+        assert.match(promptText, new RegExp(`${conflictMain}[\\s\\S]*a\\.txt`, "u"));
+        assert.ok(fs.readFileSync(path.join(root, "ledger.md"), "utf8").includes(`main ${conflictMain} merge deferred to worker (conflict in a.txt)`));
+        assert.match(pass(run(process.execPath, [path.join(runtime, "gate.mjs"), "start", "--request", launched.gateFile])), /gate start: pass/u);
+        // Worker resolves the conflict and pulls in main's .agents/skills update cleanly.
+        const mergeAttempt = run("git", ["merge", "--no-edit", conflictMain], conflictTree);
+        assert.equal(mergeAttempt.status, 1, "git merge stops with the expected conflict in a.txt");
+        write(path.join(conflictTree, "a.txt"), "one\ntwo resolved\nthree\n");
+        git(conflictTree, "add", "a.txt");
+        git(conflictTree, "commit", "--no-edit");
+        const resolvedHead = git(conflictTree, "rev-parse", "HEAD");
+        assert.deepEqual(git(conflictTree, "rev-list", "--parents", "-n", "1", resolvedHead).split(" "), [resolvedHead, branchHead, conflictMain]);
+        assert.equal(fs.readFileSync(path.join(conflictTree, ".agents/skills/updated.md"), "utf8"), "# skill from main\n");
+        await processes.stop(launched.pid);
+        atomicJson(path.join(root, "workers.json"), {});
+      } finally {
+        mainAt(m1);
+      }
     });
   } finally {
     processes.registry(path.join(root, "workers.json"));
