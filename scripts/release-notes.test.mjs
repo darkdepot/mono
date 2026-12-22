@@ -62,6 +62,12 @@ for (const [name, changelog, expected] of [
   });
 }
 
+test("release notes: plugin entrypoint version decoupled from bundle VERSION", t => {
+  const result = fixture(t, { version: "1.2.3", claude: "1.0.0", codex: "1.0.0" }).run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "### Added\n\n- Release content.\n");
+});
+
 for (const [name, options, message] of [
   ["section absent", { changelog: "## [Unreleased]\nPending.\n## [1.2.2]\nOlder.\n" }, "missing changelog section"],
   ["section empty after links removed", { changelog: "## [1.2.3]\n\n[1.2.3]: https://example.invalid\n\n## [1.2.2]\nOlder.\n" }, "empty changelog section"],
@@ -73,8 +79,8 @@ for (const [name, options, message] of [
   ["section contains only a reference with multiline title", { changelog: "## [1.2.3]\n\n[guide]: https://example.invalid/guide\n  \"Guide\n  title\"\n" }, "empty changelog section"],
   ["section contains only a title beginning on destination row", { changelog: "## [1.2.3]\n\n[guide]: https://example.invalid/guide \"Guide\n  title\"\n" }, "empty changelog section"],
   ["tag differs from VERSION", { version: "1.2.4" }, "tag/version mismatch"],
-  ["Claude version differs", { claude: "1.2.4" }, ".claude-plugin/plugin.json version mismatch"],
-  ["Codex version differs", { codex: "1.2.4" }, ".codex-plugin/plugin.json version mismatch"],
+  ["Claude plugin version invalid", { claude: "invalid" }, ".claude-plugin/plugin.json invalid plugin version"],
+  ["Codex plugin version invalid", { codex: "invalid" }, ".codex-plugin/plugin.json invalid plugin version"],
   ["Claude manifest absent", { claude: null }, ".claude-plugin/plugin.json"],
   ["Codex manifest absent", { codex: null }, ".codex-plugin/plugin.json"],
   ["Unreleased never selected", { version: "Unreleased" }, "invalid release version"],
