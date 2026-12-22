@@ -74,97 +74,6 @@ function fixture({ mcpServers, mcpChoices } = {}) {
   return { scratch, root, pack, repo, evidence, config, choices, snapshot, issue, run, call, dispatch, entry, retire, cleanup, env };
 }
 
-test('Codex MCP launch refuses before registering or spending an attempt', async () => {
-  const f = fixture();
-  const server = (name, type) => ({ name, enabled: true, transport: { type } });
-  try {
-    pulse(f.root);
-    for (const [spec, reason] of [
-      [{ listError: 'fixture config refused' }, /codex mcp list failed: fixture config refused/],
-      [{ listOutput: 'not json' }, /codex mcp list returned no JSON/],
-      [{ listOutput: '{}' }, /codex mcp list did not return a server list/],
-      [{ servers: [server('unknown-transport', 'future')] }, /unknown-transport.*unsupported transport.*future/],
-      [{ servers: [server('invalid.name', 'stdio')] }, /invalid server name: "invalid\.name"/],
-      [{ servers: [server('still-enabled', 'stdio')], ignoreDisable: 'still-enabled' }, /still-enabled.*still enabled/],
-    ]) {
-      f.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify(spec);
-      const result = f.dispatch();
-      assert.notEqual(result.status, 0, result.stdout + result.stderr);
-      assert.match(result.stderr, reason);
-      const refusal = read(path.join(f.root, 'launch-refusals', `${f.issue}-a1.json`));
-      assert.match(refusal.action, reason);
-      assert.equal(refusal.attempt_registered, false);
-      assert.equal(fs.existsSync(path.join(f.root, 'attempts.json')), false);
-      assert.equal(f.entry(), undefined);
-    }
-  } finally { await f.cleanup(); }
-});
-
-test('Codex MCP launch pins BASE, resumes with that list, and backfills legacy attempts', async () => {
-  const f = fixture({ mcpServers: { mode: 'replace', allow: ['main-docs'] }, mcpChoices: { allow: ['qa-tools'] } });
-  const servers = ['qa-tools', 'paper'].map(name => ({ name, enabled: true, transport: { type: 'stdio' } }));
-  const callsFile = path.join(f.scratch, 'mcp-list.jsonl');
-  const readCalls = () => fs.readFileSync(callsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  const setServers = extra => {
-    f.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ servers, callsFile, ...extra });
-    fs.writeFileSync(callsFile, '');
-  };
-  const editPolicy = config => {
-    const body = read(config);
-    body.orchestration.codex.mcpServers.allow = ['paper'];
-    atomicJson(config, body);
-  };
-  try {
-    editPolicy(f.config);
-    editPolicy(f.choices);
-    setServers();
-    f.env.CODEX_HOME = 'fixture-codex-home';
-    pulse(f.root); pass(f.dispatch());
-    const entry = f.entry(), pinned = read(entry.pins.file);
-    assert.deepEqual(pinned.tools, [{ name: 'linear', urlDigest: createHash('sha256').update('https://mcp.linear.app/mcp').digest('hex') }, { name: 'qa-tools' }]);
-    assert.deepEqual(entry.mcpServers, ['linear', 'qa-tools']);
-    assert.deepEqual(entry.disabledMcpServers, ['paper']);
-    assert.equal(readCalls().filter(call => call.args.includes('app-server')).length, 1);
-    assert.equal(readCalls().length, 4);
-    assert.ok(readCalls().every(call => call.cwd === entry.worktree && call.codexHome === f.env.CODEX_HOME));
-    await stopped(entry.pid);
-    editPolicy(path.join(entry.worktree, '.agents', 'mono-workflow.config.json'));
-    editPolicy(path.join(entry.worktree, '.agents', 'mono-workflow.choices.json'));
-    const resumeFile = path.join(f.scratch, 'resume.md'); put(resumeFile, 'Continue the same issue.');
-    const request = path.join(f.scratch, 'resume.json'); atomicJson(request, { root: f.root, issue: f.issue, resumeFile });
-    const resume = () => f.call('orchestrator/resume.mjs', '--request', request);
-
-    setServers({ ignoreDisable: 'paper' });
-    const refused = resume();
-    assert.notEqual(refused.status, 0);
-    assert.match(refused.stderr, /paper.*still enabled/);
-    assert.deepEqual(f.entry(), entry, 'refused resume leaves the registered attempt unchanged');
-
-    setServers();
-    pass(resume());
-    assert.deepEqual(f.entry().mcpServers, ['linear', 'qa-tools']);
-    assert.deepEqual(f.entry().disabledMcpServers, ['paper']);
-    assert.equal(readCalls().filter(call => call.args.includes('app-server')).length, 1);
-    assert.equal(readCalls().length, 3);
-    await stopped(f.entry().pid);
-
-    // Simulate the same registry and pins from a pack that did not record MCP access.
-    const legacy = f.entry();
-    delete pinned.tools;
-    atomicJson(entry.pins.file, pinned);
-    legacy.pins.digest = createHash('sha256').update(fs.readFileSync(entry.pins.file)).digest('hex');
-    delete legacy.mcpServers;
-    delete legacy.tools;
-    delete legacy.disabledMcpServers;
-    atomicJson(path.join(f.root, 'workers.json'), { [f.issue]: legacy });
-    setServers();
-    pass(resume());
-    assert.deepEqual(f.entry().mcpServers, ['linear', 'context7', 'exa', 'figma', 'wonder', 'paper', 'node_repl', 'codex_app']);
-    assert.deepEqual(f.entry().disabledMcpServers, ['qa-tools']);
-    assert.equal(read(path.join(f.root, 'attempts.json'))[f.issue], 1);
-  } finally { await f.cleanup(); }
-});
-
 test('a saved Workbench prompt cannot repeat a pending or reverted pre-application', async () => {
   const f = fixture();
   try {
@@ -500,8 +409,7 @@ test('MONO-1084: per-attempt locking only — no global dispatch.lock/launch.loc
     assert.equal(fs.existsSync(globalLaunchLock), true, 'global launch.lock stays untouched');
     assert.equal(fs.existsSync(otherIssueLock), true, 'another issue lock stays untouched');
     assert.equal(fs.existsSync(attemptLock), false, 'own attempt lock is released after dispatch');
-    const loginRows = fs.readFileSync(seenLogin, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    assert.ok(loginRows.length > 0 && loginRows.every(row => row.locked === false), 'checkLogins ran outside per-attempt lock');
+    assert.equal(fs.existsSync(seenLogin), false, 'MONO-1081: dispatch runs no pre-launch login probe');
     assert.deepEqual(fs.readFileSync(fetchSeen, 'utf8').trim().split('\n'), ['unlocked'], 'git fetch ran outside per-attempt lock');
     await stopped(launched.pid);
 

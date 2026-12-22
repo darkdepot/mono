@@ -641,122 +641,15 @@ test('Greptile on-demand rejects required checks, unreadable rules and changes b
 const gptQa = { engine: 'codex', model: model('qa', 'gpt'), effort: 'high' };
 const chooseQa = f => settingsChoose({ ...f.options, values: { 'models.roles.qa': gptQa } });
 
-test('MONO-581: startup checks the effective route for each requested role, with the same reason as saving', async t => {
+test('MONO-581: startup checks the effective route family for each requested role', async t => {
   const f = fixture(t, { models: { roles: { 'worker-default': { effort: 'invalid' } } } });
   settingsRefuse({ ...f.options, offers: ['rewrite'] });
   const choices = path.join(f.repo, CHOICES_FILE);
-  fs.writeFileSync(choices, JSON.stringify({ models: { roles: { qa: gptQa } } }));
-  const calls = [], host = f.host;
-  host.modelProbes.login = async engine => { calls.push(engine); return false; };
   const read = () => settingsCheck({ ...f.options, sessionHost: 'codex', roles: ['qa'] });
-  const loggedOut = await read();
-  assert.deepEqual(calls, ['codex']);
-  assert.equal(loggedOut.errors.length, 1);
-  assert.match(loggedOut.errors[0], /qa \([^)]+\): войди в Codex/);
-
-  for (const [route, reason] of [
-    [{ ...gptQa, model: 'gpt-typo' }, /qa \(gpt-typo\): живой список недоступен/],
-    [{ ...gptQa, engine: 'claude' }, /qa .*модель другой семьи/],
-    [{ ...gptQa, effort: 'max' }, /qa .*глубина max не поддерживается во встроенном списке/],
-  ]) {
-    fs.writeFileSync(choices, JSON.stringify({ models: { roles: { qa: route } } }));
-    const { errors } = await read();
-    assert.equal(errors.length, 1);
-    assert.match(errors[0], reason);
-  }
-  fs.writeFileSync(choices, JSON.stringify({ models: { roles: { qa: gptQa } } }));
-  host.modelProbes.catalog = () => ({ missing: true, liveAvailable: false });
-  assert.match((await read()).errors[0], /qa .*Codex не установлен/);
-});
-
-test('MONO-581: choose probes only routes it changes and allows a timed-out login with a warning', async t => {
-  const f = fixture(t, {});
-  const lock = settingsLockFile(path.join(f.repo, CONFIG_FILE));
-  const calls = [];
-  f.host.modelProbes.login = async (engine, env) => {
-    calls.push(engine);
-    assert.equal(fs.existsSync(lock), false);
-    return probeLoginStatus(engine, { ...env, PATH: process.env.PATH, MONO_LOGIN_PROBE_BIN: fakeLogin,
-      MONO_FAKE_LOGIN: '{"codex":"hang"}' }, { timeoutMs: 200 });
-  };
-  const saved = await chooseQa(f);
-  assert.deepEqual(calls, ['codex']);
-  assert.deepEqual(saved.warnings, [`qa (${gptQa.model}): вход проверить не удалось`]);
-  assert.deepEqual(f.read().models.roles.qa, gptQa);
-  await settingsChoose({ ...f.options, values: { 'models.roles.qa.model': 'gpt-latest' } });
-  assert.deepEqual(calls, ['codex'], 'same effective model does not probe again');
-});
-
-test('MONO-581: choose takes a fresh snapshot when the choices file appears, changes or disappears during a probe', async t => {
-  const config = engine => JSON.stringify({ models: { roles: { qa: { engine } } } });
-  for (const event of ['appears', 'changes', 'disappears']) {
-    const f = fixture(t, {});
-    const choices = path.join(f.repo, CHOICES_FILE), main = path.join(f.repo, CONFIG_FILE);
-    const oldChoice = config('codex'), newChoice = config('claude');
-    if (event !== 'appears') fs.writeFileSync(choices, oldChoice);
-    const before = f.bytes();
-    let probes = 0;
-    f.host.modelProbes.login = async () => {
-      assert.equal(fs.existsSync(settingsLockFile(main)), false);
-      if (++probes === 1) {
-        if (event === 'disappears') fs.unlinkSync(choices);
-        else fs.writeFileSync(choices, newChoice);
-      }
-      return true;
-    };
-    const values = event === 'appears' ? { 'models.roles.qa.model': 'gpt-latest' } : { 'models.roles.qa.model': 'gpt-fixture-race' };
-    // For the new choices file, a Claude engine conflicts with the alias. For the other races,
-    // the old Codex engine is gone, so the exact GPT name no longer matches the effective family.
-    await assert.rejects(settingsChoose({ ...f.options, values }), /qa.*(?:another family|модель другой семьи)/);
-    assert.equal(probes, 1);
-    assert.equal(f.bytes(), before);
-    if (event === 'disappears') assert.equal(fs.existsSync(choices), false);
-    else assert.equal(fs.readFileSync(choices, 'utf8'), newChoice);
-  }
-});
-
-test('MONO-581: choose retries the model probe before saving after a concurrent unrelated edit, discarding a stale refusal', async t => {
-  const f = fixture(t, {});
-  const choices = path.join(f.repo, CHOICES_FILE);
-  let probes = 0;
-  f.host.modelProbes.login = async () => {
-    if (++probes === 1) {
-      fs.writeFileSync(choices, '{"design":{"tool":"figma"}}');
-      return false;
-    }
-    return true;
-  };
-  const saved = await chooseQa(f);
-  assert.equal(probes, 2);
-  assert.equal(saved.file, choices);
-  assert.deepEqual(JSON.parse(fs.readFileSync(choices)), { design: { tool: 'figma' }, models: { roles: { qa: gptQa } } });
-});
-
-test('MONO-581: apply checks a changed alias, preserves a refusal and invalidates consent if a file appears during the probe', async t => {
-  for (const rewrite of [false, true]) {
-    const f = fixture(t);
-    const main = path.join(f.repo, CONFIG_FILE), choices = path.join(f.repo, CHOICES_FILE);
-    const initial = f.read();
-    initial.models.roles['worker-default'].model = defaults.models.legacyNames['worker-default'].gpt[0];
-    fs.writeFileSync(main, JSON.stringify(initial));
-    const before = f.bytes(), shown = await settingsCheck(f.options);
-    const apply = () => settingsApply({ ...f.options, consent: shown.consent, rewrite, latest: ['worker-default'] });
-    f.host.modelProbes.login = async engine => {
-      assert.equal(engine, 'codex');
-      assert.equal(fs.existsSync(settingsLockFile(main)), false);
-      return false;
-    };
-    await assert.rejects(apply(), /worker-default .*войди в Codex/);
-    assert.equal(f.bytes(), before);
-    assert.equal(fs.existsSync(choices), false);
-    f.host.modelProbes.login = async () => {
-      fs.writeFileSync(choices, '{"design":{"tool":"figma"}}');
-      return true;
-    };
-    await assert.rejects(apply(), { code: 'SHOW_AGAIN' });
-    assert.equal(f.bytes(), before);
-    assert.equal(fs.readFileSync(choices, 'utf8'), '{"design":{"tool":"figma"}}');
-  }
+  fs.writeFileSync(choices, JSON.stringify({ models: { roles: { qa: { ...gptQa, engine: 'claude' } } } }));
+  const { errors } = await read();
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /qa .*модель другой семьи/);
 });
 
 test('MONO-581: apply refuses a GPT worker alias against an explicit Claude transport', async t => {
@@ -947,33 +840,7 @@ test('MONO-581: rewrite moves a saved model, engine and effort without changing 
   assert.equal(fs.existsSync(file), false);
 });
 
-test('MONO-711: rewrite refuses a saved GPT stage or scout route without changing either file', async t => {
-  const roles = ['stage-idea', 'stage-research', 'stage-discovery', 'stage-design', 'stage-tech-evaluation', 'stage-handoff', 'scout'];
-  for (const role of roles) {
-    await t.test(role, async t => {
-      const f = fixture(t, {});
-      const files = [CONFIG_FILE, CHOICES_FILE].map(name => path.join(f.repo, name));
-      fs.writeFileSync(files[1], JSON.stringify({ models: { roles: { [role]: { model: 'gpt-latest' } } } }) + '\n');
-      const before = files.map(file => fs.readFileSync(file));
-      const { consent } = await settingsCheck({ ...f.options, roles: [] });
-      const unexpected = () => assert.fail('rewrite probed an unchanged role');
-      f.host.modelProbes = { catalog: unexpected, login: unexpected };
-      await assert.rejects(settingsApply({ ...f.options, consent, rewrite: true }), {
-        message: `choice: ${role} (${model(role, 'gpt')}): вынесено в отдельный проект`,
-      });
-      assert.deepEqual(files.map(file => fs.readFileSync(file)), before);
-      if (role === 'stage-research' || role === 'scout') {
-        const result = spawnSync(process.execPath, ['scripts/settings-check.mjs', 'apply',
-          '--repo', f.repo, '--consent', consent, '--rewrite'], { encoding: 'utf8', env: { ...process.env, ...f.env } });
-        assert.equal(result.status, 3, result.stderr);
-        assert.equal(result.stderr.trim(), `choice: ${role} (${model(role, 'gpt')}): вынесено в отдельный проект`);
-        assert.deepEqual(files.map(file => fs.readFileSync(file)), before);
-      }
-    });
-  }
-});
-
-test('MONO-711: rewrite preserves existing Claude route errors and still refuses a deferred GPT family', async t => {
+test('MONO-711: rewrite preserves existing Claude route errors', async t => {
   const roles = Object.fromEntries(['qa', 'stage-research', 'scout']
     .map(role => [role, { model: 'claude-latest', effort: 'invalid' }]));
   const f = fixture(t, oldShape({ models: { roles } }));
@@ -984,16 +851,6 @@ test('MONO-711: rewrite preserves existing Claude route errors and still refuses
   await settingsApply({ ...f.options, consent: check.consent, rewrite: true });
   assert.deepEqual(f.read().models.roles, roles);
   assert.deepEqual((await settingsCheck({ ...f.options, roles: Object.keys(roles) })).errors, check.errors);
-
-  const choices = path.join(f.repo, CHOICES_FILE);
-  const stored = JSON.stringify({ models: { roles: { 'stage-research': { model: 'gpt-latest', effort: 'invalid' } } } });
-  fs.writeFileSync(choices, stored);
-  const before = f.bytes();
-  const shown = await settingsCheck({ ...f.options, roles: [] });
-  await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, rewrite: true }),
-    /stage-research .*вынесено в отдельный проект/);
-  assert.equal(f.bytes(), before);
-  assert.equal(fs.readFileSync(choices, 'utf8'), stored);
 });
 
 test('MONO-711: apply only offers legacy routes that can follow a pack alias', async t => {
@@ -1015,30 +872,6 @@ test('MONO-711: apply only offers legacy routes that can follow a pack alias', a
   const saved = await settingsApply({ ...f.options, consent: shown.consent, latest: [worker] });
   assert.equal(readSettings({ worktree: f.repo }).merged.models.roles[worker].model, 'gpt-latest');
   assert.deepEqual(saved.latest, [worker]);
-});
-
-test('MONO-581 U11: unreleased GPT choices fail before probing; partial scout rollout warns about the remaining kinds', async t => {
-  const f = fixture(t, {});
-  const before = f.bytes(), expectNoProbe = () => assert.fail('unreleased role reached a model probe');
-  f.host.modelProbes = { catalog: expectNoProbe, login: expectNoProbe };
-  const select = (role, packRoot = OWN) => settingsChoose({ ...f.options, packRoot, values: { [`models.roles.${role}.model`]: 'gpt-latest' } });
-  await assert.rejects(select('stage-research'), /stage-research .*вынесено в отдельный проект/);
-  await assert.rejects(select('scout'), /scout .*вынесено в отдельный проект/);
-  assert.equal(f.bytes(), before);
-
-  f.host.modelProbes = { catalog: () => ({ bundled: knownCodex, liveAvailable: false }), login: async () => true };
-  const implicit = await settingsCheck({ ...f.options, sessionHost: 'codex', roles: ['scout'] });
-  assert.deepEqual(implicit.errors, []);
-  assert.deepEqual(implicit.warnings, []);
-
-  const partial = structuredClone(defaults);
-  partial.models.unreleasedGptRoles = partial.models.unreleasedGptRoles.filter(role => role !== 'scout');
-  partial.models.claudeCodeGptScoutKinds = ['code'];
-  const packRoot = f.oldPack;
-  fs.writeFileSync(path.join(packRoot, 'scripts/settings-defaults.json'), JSON.stringify(partial));
-  const result = await select('scout', packRoot);
-  assert.deepEqual(result.warnings, [`scout (${model('scout', 'gpt')}): вызов из Claude Code остановится для видов: linear, web`]);
-  assert.deepEqual(f.read().models.roles.scout, { model: 'gpt-latest' });
 });
 
 test('MONO-581 U12: a stage role waits for every installed reader, even one already supporting fullSet', async t => {
@@ -1075,113 +908,11 @@ test('AE2: save a Claude review pair and second voice with warnings, even with a
   assert.doesNotMatch(swapped.warnings.join('\n'), /code-review.*одна семья/u);
 });
 
-test('MONO-581 review: startup and saves probe the default profile for Claude workers and their remark checker', async t => {
-  const f = fixture(t, { orchestration: { transport: 'claude-cli' }, models: { roles: { 'code-review-checker': { engine: 'claude', model: model('code-review-checker', 'claude'), effort: 'high' } } } });
-  f.env.CLAUDE_CONFIG_DIR = path.join(f.tmp, 'signed-in');
-  const calls = [];
-  f.host.modelProbes.login = async (engine, env) => {
-    calls.push([engine, env.CLAUDE_CONFIG_DIR]);
-    return Boolean(env.CLAUDE_CONFIG_DIR);
-  };
-  const before = f.bytes();
-  const values = { 'models.roles.code-review-checker.effort': 'medium' };
-  await assert.rejects(settingsChoose({ ...f.options, values }), /code-review-checker.*войди в Claude/);
-  assert.equal(f.bytes(), before);
-  assert.deepEqual(calls, [['claude', f.env.CLAUDE_CONFIG_DIR], ['claude', undefined]]);
-  calls.length = 0;
-  const read = await settingsCheck({ ...f.options, roles: ['worker-claude', 'code-review-checker'] });
-  assert.match(read.errors.join('\n'), /worker-claude.*войди в Claude/);
-  assert.match(read.errors.join('\n'), /code-review-checker.*войди в Claude/);
-  assert.equal(calls.length, 2, 'default and custom login each probed once');
-});
-
-test('MONO-581 ship: apply checks reader compatibility after the slow probes', async t => {
-  for (const rewrite of [false, true]) {
-    const config = { models: { roles: { 'worker-default': { model: defaults.models.legacyNames['worker-default'].gpt[0] } } } };
-    const f = fixture(t, rewrite ? oldShape(config) : config);
-    const before = f.bytes(), shown = await settingsCheck(f.options);
-    f.host.modelProbes.login = async () => {
-      f.world.installs[0].installPath = f.oldPack;
-      return true;
-    };
-    await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, rewrite, latest: ['worker-default'] }), { code: 'WAIT' });
-    assert.equal(f.bytes(), before);
-    assert.equal(fs.existsSync(path.join(f.repo, CHOICES_FILE)), false);
-  }
-});
-
 test('MONO-581 ship: a scoped startup check still reports an invalid models section', async t => {
   const f = fixture(t, { models: { roles: {}, pairingAccepted: {} } });
   settingsRefuse({ ...f.options, offers: ['rewrite'] });
   const result = await settingsCheck({ ...f.options, roles: ['qa'] });
   assert.deepEqual(result.errors, ['models: pairingAccepted must be an array']);
-});
-
-test('MONO-585: web and mobile refuse GPT QA during choice, settings rewrite and startup even with the merge gate off', async t => {
-  const reason = /qa \(.*\): тестирование на GPT для web и mobile вынесено в отдельный проект/;
-  for (const mode of ['web', 'mobile']) {
-    const qa = { mode, beforeMerge: false, install: [], start: 'fixture $QA_PORT',
-      ready: { command: 'fixture', identity: 'fixture' }, data: { source: 'synthetic', description: 'fixture' },
-      forbiddenActions: ['No external writes'] };
-    const fresh = fixture(t, { qa });
-    const initial = fresh.bytes();
-    await assert.rejects(chooseQa(fresh), reason);
-    assert.equal(fresh.bytes(), initial);
-    assert.equal(fs.existsSync(path.join(fresh.repo, CHOICES_FILE)), false);
-    const f = fixture(t, oldShape({ qa, models: { roles: { qa: { model: 'gpt-latest' } } } }));
-    const before = f.bytes(), choices = path.join(f.repo, CHOICES_FILE);
-    fs.writeFileSync(choices, '{"design":{"tool":"figma"}}\n');
-    const beforeChoices = fs.readFileSync(choices, 'utf8');
-    const check = await settingsCheck({ ...f.options, roles: ['qa'] });
-    assert.match(check.errors.join('\n'), reason);
-    assert.match((await settingsCheck(f.options)).errors.join('\n'), reason);
-    await assert.rejects(chooseQa(f), reason);
-    await assert.rejects(settingsApply({ ...f.options, consent: check.consent, rewrite: true }), reason);
-    assert.equal(f.bytes(), before);
-    assert.equal(fs.readFileSync(choices, 'utf8'), beforeChoices);
-    await settingsChoose({ ...f.options, values: { 'design.tool': 'paper' } });
-    assert.equal(readSettings({ worktree: f.repo }).merged.design.tool, 'paper');
-
-    const disabledClaude = fixture(t, { qa, models: { roles: { qa: {
-      engine: 'claude', model: 'claude-fixture-removed-model', effort: 'high',
-    } } } });
-    assert.deepEqual((await settingsCheck(disabledClaude.options)).errors, []);
-    assert.match((await settingsCheck({ ...disabledClaude.options, roles: ['qa'] })).errors.join('\n'),
-      /claude-fixture-removed-model.*qa/);
-  }
-});
-
-test('MONO-711: registry-only QA refuses GPT on choose, rewrite, and startup', async t => {
-  for (const [heading, reason] of [
-    ['terminal: example', 'рецепт QA есть только в реестре пака, перенеси рецепт в конфиг продукта'],
-    ['Example without a mode', 'рецепт QA есть только в реестре пака, перенеси рецепт в конфиг продукта'],
-    ['web: example', 'тестирование на GPT для web и mobile вынесено в отдельный проект'],
-    ['mobile: example', 'тестирование на GPT для web и mobile вынесено в отдельный проект'],
-  ]) {
-    await t.test(heading, async t => {
-      const projectName = 'Fixture Registry QA';
-      const readFile = fs.readFileSync;
-      t.mock.method(fs, 'readFileSync', (file, ...args) => file === QA_REGISTRY
-        ? `## ${heading}\n<!-- mono-qa product: ${projectName} -->\n` : readFile(file, ...args));
-      const f = fixture(t, { projectName, qa: { beforeMerge: false } });
-      const files = [CONFIG_FILE, CHOICES_FILE].map(name => path.join(f.repo, name));
-      fs.writeFileSync(files[1], '{"design":{"tool":"figma"}}\n');
-      const before = files.map(file => fs.readFileSync(file));
-      const message = `qa (${gptQa.model}): ${reason}`;
-      await assert.rejects(chooseQa(f), { message: 'choice: ' + message });
-      assert.deepEqual(files.map(file => fs.readFileSync(file)), before);
-
-      fs.writeFileSync(files[1], JSON.stringify({ models: { roles: { qa: gptQa } } }) + '\n');
-      const saved = files.map(file => fs.readFileSync(file));
-      const check = await settingsCheck({ ...f.options, roles: ['qa'] });
-      assert.deepEqual(check.errors, [message]);
-      assert.ok((await settingsCheck(f.options)).errors.includes(message));
-      await assert.rejects(chooseQa(f), { message: 'choice: ' + message });
-      await assert.rejects(settingsApply({ ...f.options, consent: check.consent, rewrite: true }),
-        { message: 'choice: ' + message });
-      assert.deepEqual(files.map(file => fs.readFileSync(file)), saved);
-    });
-  }
 });
 
 test('MONO-711: a local terminal recipe allows GPT selection before origin/main allows QA launch', async t => {
@@ -1231,7 +962,7 @@ test('MONO-711: a local terminal recipe allows GPT selection before origin/main 
   { encoding: 'utf8', env: { ...process.env, ...f.env, PATH: bin + path.delimiter + process.env.PATH,
     MONO_MODEL_CATALOG_BIN: catalog, MONO_LOGIN_PROBE_BIN: fakeLogin, MONO_FAKE_LOGIN: '{}' } });
   assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /в origin\/main нужен конфиг с qa.mode terminal/);
+  assert.match(result.stderr, /в origin\/main нужен конфиг qa/);
   assert.equal(fs.existsSync(path.join(f.options.root, 'qa', issue, head, 'task-launch.json')), false);
 });
 

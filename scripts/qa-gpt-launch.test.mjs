@@ -99,7 +99,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     }
     const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
     const publisher = fs.readFileSync(${JSON.stringify(publisherMode)}, 'utf8');
-    const publication = args.includes('sandbox_workspace_write.network_access=true');
+    const publication = path.basename(process.cwd()).startsWith('publish-');
     const invocation = { args, cwd: process.cwd(), temp: process.env.TMPDIR, home: process.env.CODEX_HOME };
     const linear = { name: 'linear', enabled: true, transport: { type: 'streamable_http' }, auth_status: 'o_auth' };
     if (args.includes('mcp')) {
@@ -120,12 +120,11 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     const state = ${JSON.stringify(f.dir)}, tester = ${JSON.stringify(tester)};
     const launch = read(path.join(state, 'task-launch.json'));
     const short = launch.kind === 'no-behavior';
-    const catalog = read(JSON.parse(args.find(arg => arg.startsWith('model_catalog_json=')).split('=')[1]));
     if (publication) {
       const body = fs.readFileSync('body.md', 'utf8');
       invocation.prompt = fs.readFileSync(0, 'utf8');
       const callFile = ${JSON.stringify(publisherCalls)};
-      fs.writeFileSync(callFile + '.new', JSON.stringify({ ...invocation, body, catalog }));
+      fs.writeFileSync(callFile + '.new', JSON.stringify({ ...invocation, body }));
       fs.renameSync(callFile + '.new', callFile);
       assert.match(invocation.prompt, /До записи прочитай все страницы комментариев и вложения задачи через RetrieveEntities/);
       assert.match(invocation.prompt, /После записи прочитай комментарии и вложения задачи через RetrieveEntities заново/);
@@ -196,7 +195,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     assert.equal(git('remote', '-v'), '');
     assert.equal(fs.readFileSync(path.join(inputs.copy, 'product.txt'), 'utf8'), 'exact checked head');
     fs.writeFileSync(${JSON.stringify(modelCalls)}, JSON.stringify({ args, cwd: process.cwd(), temp: process.env.TMPDIR,
-      launch, inputs, prompt, catalog, home: process.env.CODEX_HOME, keyReceived: Boolean(process.env.OPENAI_API_KEY) }));
+      launch, inputs, prompt, home: process.env.CODEX_HOME, keyReceived: Boolean(process.env.OPENAI_API_KEY) }));
     const thread = '12345678-9012-3456-7890-123456789012', turn = 'fixture-turn';
     const rollout = [
       { type: 'session_meta', payload: { id: thread } },
@@ -207,7 +206,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
       { type: 'event_msg', payload: { type: 'task_complete', turn_id: turn } },
     ];
     const sessions = path.join(process.env.CODEX_HOME, 'sessions');
-    fs.mkdirSync(sessions);
+    fs.mkdirSync(sessions, { recursive: true });
     fs.writeFileSync(path.join(sessions, 'rollout-' + thread + '.jsonl'), rollout.map(row => JSON.stringify(row)).join('\\n'));
     const verdict = tester === 'unverified' ? 'unverified' : 'passed';
     const { issue, head, base, scope, kind, mode, recipeSource } = expected;
@@ -399,10 +398,10 @@ const success = run => {
   return JSON.parse(run.stdout);
 };
 
-test('GPT QA uses the remaining time after the recipe and model catalog for both prompt and process', async t => {
+test('GPT QA uses the remaining time after the recipe for both prompt and process', async t => {
   for (const { recipeMinutes, remaining } of [
-    { recipeMinutes: 90, remaining: 28 },
-    { recipeMinutes: 119, remaining: 0 },
+    { recipeMinutes: 90, remaining: 30 },
+    { recipeMinutes: 120, remaining: 0 },
   ]) {
     await t.test(`full pass after a ${recipeMinutes}-minute recipe`, t => {
       const f = fixture(t, { recipeStart: root => `touch '${path.join(root, 'recipe-complete')}'` });
@@ -413,17 +412,14 @@ test('GPT QA uses the remaining time after the recipe and model catalog for both
         import childProcess from 'node:child_process';
         import { syncBuiltinESMExports } from 'node:module';
         const recipeComplete = ${JSON.stringify(path.join(f.root, 'recipe-complete'))};
-        let catalogReads = 0;
-        Date.now = () => ${clockStart} + (fs.existsSync(recipeComplete) ? ${recipeMinutes} * 60_000 : 0) + catalogReads * 60_000;
+        Date.now = () => ${clockStart} + (fs.existsSync(recipeComplete) ? ${recipeMinutes} * 60_000 : 0);
         const spawn = childProcess.spawnSync;
         childProcess.spawnSync = (command, args, options) => {
           if (command !== 'codex') return spawn(command, args, options);
           if (args[0] === 'exec') fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
-            timeout: options.timeout, catalogReads,
+            timeout: options.timeout,
           }));
-          const result = spawn(command, args, options);
-          if (args[0] === 'debug' && args[1] === 'models' && fs.existsSync(recipeComplete)) catalogReads++;
-          return result;
+          return spawn(command, args, options);
         };
         syncBuiltinESMExports();
       `);
@@ -436,31 +432,15 @@ test('GPT QA uses the remaining time after the recipe and model catalog for both
       }
       success(run);
       const { prompt } = f.read(f.modelCalls);
-      const { timeout, catalogReads } = f.read(observed);
+      const { timeout } = f.read(observed);
       const [, seconds] = prompt.match(/Сроки помощника · .*?, срок ([\d.]+) с\./u);
       assert.equal(Number(seconds), remaining * 60);
       assert.equal(timeout, Number(seconds) * 1000);
-      assert.equal(catalogReads, 2);
     });
   }
 });
 
-test('a live-only model runs terminal QA from a fresh offline cache and publishes with tools restricted', t => {
-  const qaModel = 'gpt-fixture-live';
-  const bundled = { models: [{ slug: model, supported_reasoning_levels: [{ effort }] }] };
-  const live = { models: [{ slug: qaModel, supported_reasoning_levels: [{ effort }],
-    tool_mode: 'code_mode_only', multi_agent_version: 'v2', supports_search_tool: true }] };
-  const f = fixture(t, { qaModel, catalogSpec: { bundled, offline: true, cached: live } });
-  const { session } = success(f.launch());
-  assert.equal(session.model, qaModel);
-  assert.equal(session.effort, effort);
-  for (const call of [f.read(f.modelCalls), f.read(f.publisherCalls)]) {
-    assert.deepEqual(call.catalog.models.map(record => [record.slug, record.tool_mode, record.multi_agent_version, record.supports_search_tool]),
-      [[qaModel, 'direct', 'disabled', false]]);
-  }
-});
-
-test('MONO-585: terminal QA executes main recipe, opens a bounded Codex session and publishes through existing gate', t => {
+test('MONO-585: terminal QA executes main recipe, opens a host-baseline Codex session and publishes through existing gate', t => {
   const f = fixture(t);
   f.write('attempts.json', { [f.issue]: 1 });
   f.write('workers.json', { [f.issue]: { stage: 'mono-deliver', spawned_at: '2026-01-01T00:00:00Z', risk: 'risky' } });
@@ -477,51 +457,24 @@ test('MONO-585: terminal QA executes main recipe, opens a bounded Codex session 
   assert.ok(call.prompt.includes('проход 1'));
   assert.equal(outcome.launch.id, call.launch.id);
   assert.ok(!call.args.includes('--ephemeral'));
-  assert.ok(call.args.includes('workspace-write'));
-  for (const flag of ['approval_policy="never"', 'mcp_servers={}', 'web_search="disabled"',
+  for (const forbidden of ['--sandbox', 'workspace-write', 'approval_policy="never"', 'mcp_servers={}', 'web_search="disabled"',
     'features.apps=false', 'agents.enabled=false', 'features.multi_agent=false', 'features.multi_agent_v2=false',
-    'sandbox_workspace_write.network_access=false', 'sandbox_workspace_write.exclude_slash_tmp=true',
-    'sandbox_workspace_write.exclude_tmpdir_env_var=true', '--ignore-user-config', '--ignore-rules'])
-    assert.ok(call.args.includes(flag), flag);
-  assert.deepEqual(call.catalog.models[0].experimental_supported_tools, []);
-  assert.equal(call.catalog.models[0].multi_agent_version, 'disabled');
-  assert.equal(call.catalog.models[0].supports_search_tool, false);
-  assert.equal(call.keyReceived, false);
+    '--ignore-user-config', '--ignore-rules'])
+    assert.ok(!call.args.includes(forbidden), `MONO-1081: QA launch must not inject ${forbidden}`);
+  assert.equal(call.args.some(arg => arg.startsWith('model_catalog_json=')), false);
+  assert.equal(call.home, f.env.CODEX_HOME);
   assert.equal(call.cwd, path.join(f.dir, 'gpt-' + outcome.launch.id));
-  const roots = call.args.find(arg => arg.startsWith('sandbox_workspace_write.writable_roots='));
-  assert.deepEqual(JSON.parse(roots.split('=')[1]), [call.cwd, call.temp]);
-  const protectedPaths = ['task-expected.json', 'task-progress.json', 'task-launch.json', 'task-publication.json']
-    .map(name => path.join(f.dir, name)).concat(call.inputs.copy, outcome.inputsFile, outcome.launch.mainVideo, outcome.session.transcript);
-  for (const protectedPath of protectedPaths)
-    assert.ok(![call.cwd, call.temp].some(folder => protectedPath.startsWith(folder + path.sep)));
-  assert.ok(!call.home.startsWith(call.cwd + path.sep) && !call.home.startsWith(call.temp + path.sep));
   assert.equal(fs.readFileSync(call.inputs.recipe.resultsFile, 'utf8'), 'install[0]\t0\nready.command\t0\nstart\t0\n');
   assert.match(fs.readFileSync(call.inputs.recipe.transcript, 'utf8'), /install exact ; \$literal[\s\S]*start exact with a ' and a \$literal/);
   const publishing = f.read(f.publisherCalls);
   assert.equal(publishing.home, f.env.CODEX_HOME);
   assert.equal(path.dirname(publishing.cwd), f.dir);
   assert.equal(path.basename(publishing.cwd), 'publish-' + outcome.launch.id + '-1');
-  assert.ok(publishing.args.includes('mcp_servers.linear.default_tools_approval_mode="approve"'));
-  assert.equal(publishing.args.some(arg => arg.includes('mcp_servers.linear.enabled_tools')), false);
-  for (const flag of ['features.apps=false', 'agents.enabled=false', 'features.multi_agent=false',
-    'features.multi_agent_v2=false', 'web_search="disabled"', 'sandbox_workspace_write.network_access=true',
-    'sandbox_workspace_write.exclude_slash_tmp=true', 'sandbox_workspace_write.exclude_tmpdir_env_var=true',
-    'mcp_servers.other-server={command="false",enabled=false}', 'model="' + model + '"', 'model_reasoning_effort="' + effort + '"'])
-    assert.ok(publishing.args.includes(flag), flag);
-  for (const flag of ['--ignore-user-config', 'mcp_servers={}', 'mcp_servers.linear.enabled=false', 'resume'])
-    assert.ok(!publishing.args.includes(flag), flag);
-  const writeRoots = publishing.args.find(arg => arg.startsWith('sandbox_workspace_write.writable_roots='));
-  assert.deepEqual(JSON.parse(writeRoots.split('=')[1]), [publishing.cwd, publishing.temp]);
-  assert.ok(writeRoots.includes('mono-qa-publish-'));
-  const probes = fs.readFileSync(f.publisherProbes, 'utf8').trimEnd().split('\n').map(JSON.parse);
-  assert.equal(probes.length, 2);
-  for (const probe of probes) {
-    assert.equal(probe.cwd, publishing.cwd);
-    assert.equal(probe.home, publishing.home);
-    assert.equal(probe.temp, publishing.temp);
-    const subcommand = probe.args.includes('mcp') ? 'mcp' : 'features';
-    assert.deepEqual(probe.args.slice(0, probe.args.indexOf(subcommand)), publishing.args.slice(0, publishing.args.indexOf('exec')));
-  }
+  assert.equal(publishing.args[publishing.args.indexOf('--model') + 1], model);
+  assert.ok(publishing.args.includes('model_reasoning_effort="' + effort + '"'));
+  for (const forbidden of ['--sandbox', 'features.apps=false', 'agents.enabled=false', 'web_search="disabled"',
+    '--ignore-user-config', 'mcp_servers={}', 'resume'])
+    assert.ok(!publishing.args.includes(forbidden), `MONO-1081: QA publisher must not inject ${forbidden}`);
   assert.deepEqual(outcome.publication, { launchId: outcome.launch.id, commentId: 'comment-from-publisher', attachmentId: 'attachment-from-publisher' });
   const actual = f.read(f.linearFile);
   assert.deepEqual(Buffer.from(actual.attachments[0].bytes, 'base64'), fs.readFileSync(outcome.launch.mainVideo));
@@ -584,9 +537,9 @@ test('MONO-585: unsupported expectations remain unverified and stop the gate aft
   assert.match(f.gate().reason, /QA unverified/);
 });
 
-test('MONO-585: stopped turns and invalid certificates leave no accepted report', t => {
+test('MONO-585: mismatched effort and invalid certificates leave no accepted report', t => {
   for (const [tester, reason] of [
-    ['helper', /тестировщик вызвал помощника/], ['mcp', /тестировщик вызвал MCP/], ['wrong effort', /не подтвердил модель и усилие/],
+    ['wrong effort', /не подтвердил модель и усилие/],
     ['bad expectation', /expectation text or source changed/],
   ]) {
     const f = fixture(t, { tester });
@@ -598,25 +551,32 @@ test('MONO-585: stopped turns and invalid certificates leave no accepted report'
   }
 });
 
-test('MONO-585: unsupported mode, missing model and missing login stop before opening or running a pass', t => {
-  const modes = [
-    [{ mode: 'web' }, {}, /qa \(.*\): тестирование на GPT для web и mobile вынесено в отдельный проект/],
-    [{ mode: 'mobile' }, {}, /qa \(.*\): тестирование на GPT для web и mobile вынесено в отдельный проект/],
-    [{}, { codex: false }, /qa \(.*\).*войди в Codex/],
-    [{}, {}, /qa \(gpt-fixture-missing\): живой список недоступен/],
-  ];
-  for (const [options, login, reason] of modes) {
-    const f = fixture(t, options);
-    if (reason.source.includes('gpt-fixture-missing')) {
-      const config = f.read(f.cfg);
-      config.models.roles.qa = { engine: 'codex', model: 'gpt-fixture-missing', effort };
-      fs.writeFileSync(f.cfg, JSON.stringify(config));
-    }
-    const result = f.launch(login);
-    assert.equal(result.status, 1, result.stderr);
-    assert.match(result.stderr, reason);
-    assert.equal(fs.existsSync(path.join(f.dir, 'task-launch.json')), false);
-    assert.equal(fs.existsSync(f.modelCalls), false);
+test('MONO-1081: web and mobile QA configs in origin/main are accepted by launch-gpt without a terminal-only gate', t => {
+  for (const mode of ['web', 'mobile']) {
+    const f = fixture(t, { mode, kind: 'no-behavior' });
+    const result = success(f.launch({}, ['--video-omission-reason', 'No visual change']));
+    assert.equal(result.verdict, 'passed');
+    assert.equal(result.publication.commentId, 'comment-from-publisher');
+  }
+});
+
+test('MONO-1081 regression (Astra #758 round 2 item 3): full web and mobile QA assign a loopback QA_PORT and finish passed', t => {
+  for (const mode of ['web', 'mobile']) {
+    const f = fixture(t, {
+      mode,
+      kind: 'behavior',
+      recipeStart: () => 'node -e \'const p = Number(process.env.QA_PORT); if (!Number.isInteger(p) || p < 1 || p > 65535) process.exit(2); console.log("assigned-qa-port=" + p);\' # $QA_PORT',
+    });
+    const outcome = success(f.launch());
+    assert.equal(outcome.verdict, 'passed', `${mode} full QA pass must finish passed, not unverified`);
+    const call = f.read(f.modelCalls);
+    const assignedPort = call.inputs.recipe.qaPort;
+    assert.ok(Number.isInteger(assignedPort) && assignedPort >= 1 && assignedPort <= 65535, `${mode}: expected valid qaPort in inputs.json`);
+    assert.equal(call.inputs.recipe.record, 0);
+    assert.equal(fs.readFileSync(call.inputs.recipe.resultsFile, 'utf8'), 'install[0]\t0\nready.command\t0\nstart\t0\n');
+    assert.match(fs.readFileSync(call.inputs.recipe.transcript, 'utf8'), new RegExp(`assigned-qa-port=${assignedPort}`));
+    assert.equal(f.confirm(outcome).launchId, outcome.launch.id);
+    assert.equal(f.gate().state, 'passed');
   }
 });
 
@@ -637,30 +597,6 @@ test('MONO-585: given-version checks only the assigned history and cannot supply
   assert.equal(f.read(outcome.inputsFile).checkedHead, f.head);
   assert.equal(outcome.progress.pass, 1);
   assert.equal(reportCertificate(f.read(outcome.reportFile)).gateEligible, false);
-});
-
-test('MONO-669: missing Linear MCP and app-only Linear refuse before a launch or recipe', t => {
-  for (const publisher of ['missing', 'app only']) {
-    const f = fixture(t, { publisher });
-    const result = f.launch();
-    assert.equal(result.status, 1, result.stderr);
-    assert.match(result.stderr, /linear-unavailable: the linear MCP server is not usable.*no linear MCP server/);
-    assert.ok(!fs.existsSync(path.join(f.dir, 'task-launch.json')));
-    assert.ok(!fs.existsSync(f.modelCalls));
-  }
-});
-
-test('MONO-669: effective configuration must retain authorized Linear and disable other servers and apps', t => {
-  for (const [publisher, reason] of [['linear vanished', /no linear MCP server/], ['auth lost', /reports auth not_logged_in/],
-    ['other survives', /still enabled after launch overrides/], ['apps survive', /apps are not confirmed disabled/]]) {
-    const f = fixture(t, { publisher, kind: 'no-behavior' });
-    const result = success(f.launch({}, ['--video-omission-reason', 'Comments only']));
-    assert.match(result.publication.reason, /не опубликовано/);
-    assert.match(result.publication.reason, reason);
-    assert.ok(!fs.existsSync(f.publisherCalls));
-    assert.equal(reportCertificate(f.read(result.reportFile)).verdict, 'passed');
-    assert.match(f.gate().reason, /не опубликовано/);
-  }
 });
 
 test('MONO-669: retry uses saved bytes and fills missing resources after lost responses', t => {

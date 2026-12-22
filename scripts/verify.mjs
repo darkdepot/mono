@@ -18,7 +18,7 @@ const GIB = 1024 ** 3;
 const DARWIN_LOCAL_WEIGHT_FLOOR = new Map([
   ["pack-install", 14], ["delivery-runtime", 14], ["code-review", 14],
   ["deploy", 14], ["agent-launch", 14], ["validate-workflow", 14],
-  ["claude-worker", 14], ["skills", 14], ["wall-codex", 14],
+  ["claude-worker", 14], ["skills", 14],
   ["workbench-deploy-readiness", 14], ["workbench-holders", 14],
   ["workbench-agent", 14], ["workbench-rollback", 14],
 ]);
@@ -256,11 +256,7 @@ const steps = [
   { id: "pack-install", weight: [21, 19, 21, 19, 11, 32, 11, 11, 10, 15, 6, 9, 7, 26, 17, 7, 19, 15, 13, 13, 19, 11, 22, 22, 16], shards: 25, label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
   { id: "codex-entry", weight: 5, label: "node --test Codex stable entrypoint", cmd: "node", cmdArgs: ["--test", "scripts/codex-entry.test.mjs"] },
   { id: "host-entry", weight: 5, label: "node --test Claude and Antigravity stable entrypoints", cmd: "node", cmdArgs: ["--test", "scripts/host-entry.test.mjs"] },
-  { id: "codex-gpt-rights", weight: 7, label: "node --test Codex GPT rights probe", cmd: "node", cmdArgs: ["--test", "scripts/codex-gpt-rights-probe.test.mjs"] },
   { id: "wiki-sync", weight: 8, label: "node --test wiki sync program", cmd: "node", cmdArgs: ["--test", "scripts/wiki-sync.test.mjs"] },
-  { id: "wall-channels", weight: 4, label: "node --test wall channels probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-channels-probe.test.mjs"] },
-  { id: "wall-claude", weight: 32, label: "node --test Claude wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-claude-probe.test.mjs"] },
-  { id: "wall-codex", weight: [12, 12, 14, 7, 6, 7, 6, 9, 8], shards: 9, label: "node --test Codex wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-codex-probe.test.mjs"] },
   { id: "code-review", weight: [9, 16, 19, 10, 7, 10, 16], shards: 7, label: "node --test code review rounds and dataset", cmd: "node", cmdArgs: ["--test", "scripts/code-review.test.mjs", "scripts/code-review-eval.test.mjs", "scripts/code-review-real.test.mjs", "scripts/code-review-login.test.mjs", "scripts/code-review-chunked.test.mjs", "scripts/code-review-cause.test.mjs", "scripts/host-slots.test.mjs", "scripts/review-groups.test.mjs", "scripts/login-preflight.test.mjs"] },
   // Kept whole until MONO-713 settles its timing fixes in this file.
   { id: "claude-login", weight: 1, label: "node --test Claude login", cmd: "node", cmdArgs: ["--test", "scripts/claude-login.test.mjs"] },
@@ -290,7 +286,7 @@ const steps = [
   { id: "docs-check", weight: 1, label: "node scripts/docs-check.mjs", cmd: "node", cmdArgs: ["scripts/docs-check.mjs"], echo: /^Docs:/ },
   { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs"] },
   { id: "prose-check", weight: 1, label: "node --test prose check", cmd: "node", cmdArgs: ["--test", "scripts/prose-check.test.mjs"] },
-  { id: "settings", weight: 23, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/design-tool.test.mjs", "scripts/codex-review-tools.test.mjs"] },
+  { id: "settings", weight: 23, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/design-tool.test.mjs"] },
   { id: "agent-launch", weight: [8, 7, 10, 46, 10, 50, 26, 25, 18, 6, 11, 5, 11, 13, 8, 8, 10, 4, 5, 8, 16, 9, 10, 19, 9], shards: 25, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
   { id: "idea-gates", weight: [8, 12, 13], shards: 3, label: "node --test idea gate fixtures", cmd: "node", cmdArgs: ["--test", "scripts/idea-gate.test.mjs", "scripts/idea-record.test.mjs", "scripts/research-gate.test.mjs", "scripts/tech-gate.test.mjs", "scripts/initiative-gate.test.mjs", "scripts/route-gate.test.mjs", "scripts/design-gate.test.mjs", "scripts/polish-gate.test.mjs"] },
   { id: "watcher-launch", weight: [12, 21, 6, 9, 9], shards: 5, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
@@ -302,7 +298,7 @@ const steps = [
   // Node queued this file behind shorter files even on an otherwise idle host.
   { id: "orchestrator-commands", weight: [10, 6, 6, 44, 3, 12, 6, 2, 38, 29], shards: 10, label: "node --test orchestrator commands", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-commands.test.mjs"] },
   { id: "delivery-runtime", weight: [15, 26, 23, 19, 14, 13, 14, 16], shards: 8, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
-  { id: "claude-worker", weight: [6, 17, 13, 15], shards: 4, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
+  { id: "claude-worker", weight: [6, 17, 13, 15], shards: 4, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs"] },
   { id: "agy-worker", weight: 14, label: "node --test Antigravity worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/agy-worker.test.mjs"] },
   { id: "linear-tools", weight: 3, label: "node --test Linear tool registry", cmd: "node", cmdArgs: ["--test", "scripts/linear-tools.test.mjs"] },
   { id: "workbench-deploy-readiness", weight: [15, 28, 36, 30, 26], shards: 5, label: "node --test Workbench deploy readiness", cmd: "node", cmdArgs: ["--test", "scripts/workbench-deploy-readiness.test.mjs"] },

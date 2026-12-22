@@ -1,10 +1,11 @@
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { agentRoute, prepareAgentLaunch, prepareCodexQa, requireQaCodexLinear, runCodexQa, runCodexQaPublication } from './agent-launch.mjs';
+import { agentRoute, prepareAgentLaunch, prepareCodexQa, runCodexQa, runCodexQaPublication } from './agent-launch.mjs';
 import { deliveryTiming } from './orchestrator/command-state.mjs';
 import { helperTiming } from './timing.mjs';
 import { atomicJson, digest, processTable, readJson } from './runtime.mjs';
@@ -155,7 +156,19 @@ async function recordRecipe({ script, video, copy, env, host, permit, waiting, g
   return result.status;
 }
 
-export async function collectRecipe({ recipe, copy, temp, host, video, timeLeft }) {
+async function reserveLoopbackPort() {
+  const server = net.createServer();
+  server.unref();
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const { port } = server.address();
+  await new Promise((resolve, reject) => server.close(error => (error ? reject(error) : resolve())));
+  return port;
+}
+
+export async function collectRecipe({ recipe, copy, temp, host, video, timeLeft, qaPort }) {
   const resultsFile = path.join(host, 'recipe-results.tsv');
   const script = path.join(temp, 'recipe.sh');
   const permit = path.join(temp, 'recipe-permit');
@@ -181,7 +194,10 @@ export async function collectRecipe({ recipe, copy, temp, host, video, timeLeft 
     ...steps.map(([label, command]) => `run_step ${shellQuote(label)} ${shellQuote(command)} || exit "$?"`),
     '',
   ].join('\n'), { mode: 0o600 });
-  const env = { ...process.env, ...tempEnv(temp), SHELL: '/bin/bash' };
+  const assignedPort = recipe.mode === 'web' || recipe.mode === 'mobile'
+    ? (qaPort ?? await reserveLoopbackPort()) : undefined;
+  const env = { ...process.env, ...tempEnv(temp), SHELL: '/bin/bash',
+    ...(assignedPort !== undefined ? { QA_PORT: String(assignedPort) } : {}) };
   timeLeft();
   fs.writeFileSync(waiting, '', { flag: 'wx', mode: 0o600 });
   const record = await recordRecipe({ script, video, copy, env, host, permit, waiting, groupFile, done, timeLeft });
@@ -203,7 +219,8 @@ export async function collectRecipe({ recipe, copy, temp, host, video, timeLeft 
   const converted = run('asciinema', ['convert', video, transcript], 'convert.log');
   requireInput(played === 0 && converted === 0 && fs.statSync(playback).size > 0 && fs.statSync(transcript).size > 0,
     'не удалось проиграть или прочитать запись терминального рецепта');
-  return { record, played, converted, steps: Object.fromEntries(steps), resultsFile, playback, transcript };
+  return { record, played, converted, steps: Object.fromEntries(steps), resultsFile, playback, transcript,
+    ...(assignedPort !== undefined ? { qaPort: assignedPort } : {}) };
 }
 
 function testerPrompt({ launch, progress, options, copy, expectedFile, inputsFile, output, issueBody, timing }) {
@@ -293,8 +310,6 @@ export async function launchGptQa(identity, options, budget) {
   const launchOptions = { role: 'qa', host: 'claude-code', delegated: true, file: options.config, expectedEngine: 'codex' };
   const route = await prepareAgentLaunch(launchOptions, {}, budget);
   const repo = fs.realpathSync(options.repo);
-  try { requireQaCodexLinear(repo); }
-  catch (error) { throw new Error(`qa (${route.model}): не опубликовано: ${error.message}`, { cause: error }); }
   const workspace = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mono-qa-gpt-'));
   const started = Date.now();
   let deadline = started + 120 * 60 * 1000;
@@ -323,8 +338,8 @@ export async function launchGptQa(identity, options, budget) {
     fs.mkdirSync(temp);
     const main = hostGit(repo, ['rev-parse', '--verify', 'refs/remotes/origin/main^{commit}'], hostTemp);
     const mainConfig = recipeConfigAt(repo, main);
-    requireInput(mainConfig.qa && validateQaConfig(mainConfig.qa, mainConfig).mode === 'terminal',
-      'в origin/main нужен конфиг с qa.mode terminal');
+    requireInput(Boolean(mainConfig.qa && validateQaConfig(mainConfig.qa, mainConfig)),
+      'в origin/main нужен конфиг qa');
     const gateConfig = readGateConfig(options.config);
     const config = { ...gateConfig, qa: { ...mainConfig.qa, earlyStart: (gateConfig.qa?.earlyStart ?? mainConfig.qa.earlyStart) === true } };
     if (input.mode === 'ship') requireInput(input.base === main, 'base прохода ship должен совпасть с текущим origin/main');

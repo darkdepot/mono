@@ -7,8 +7,8 @@ import { StringDecoder } from "node:string_decoder";
 import { processStart } from "../runtime.mjs";
 
 const [log, diagnostic, command, ...args] = process.argv.slice(2);
-const secret = process.env.GH_TOKEN;
-const forms = secret ? [...new Set([secret, Buffer.from(secret).toString("base64"), encodeURIComponent(secret)])] : [];
+const secrets = [process.env.GH_TOKEN, process.env.ANTHROPIC_API_KEY, process.env.ANTHROPIC_AUTH_TOKEN].filter(Boolean);
+const forms = [...new Set(secrets.flatMap(secret => [secret, Buffer.from(secret).toString("base64"), encodeURIComponent(secret)]))];
 function sink(file) {
   const fd = fs.openSync(file, "a", 0o600), decoder = new StringDecoder("utf8");
   let pending = "";

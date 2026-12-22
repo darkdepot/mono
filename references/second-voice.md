@@ -23,14 +23,15 @@ node "<pack>/scripts/agent-launch.mjs" second-voice --host "<claude-code|codex>"
 ```
 
 The launcher resolves the current product choice and starts a fresh process
-on that family. Claude uses `claude -p --strict-mcp-config` with read tools and
-an empty MCP config. GPT uses `codex exec` with the [U1 probe flags](../scripts/fixtures/codex-gpt-rights-probe/README.md#флаги-и-изоляция)
-and a private Codex home using the existing subscription login. It uses the
-code reviewer's tool overrides and bundled model catalog rewrite to disable
-delegation. Its rollout is copied next to the stream log. Keep the command on the foreground where
-required by the stage. Live review processes are not aborted by a 600-second total-time
-limit; the runner emits a warning after 1800 seconds without progress and stops on host
-interruption. If the host yields while the command is running, wait for that command to finish.
+on that family using normal host session settings (no Mono sandbox, tool list,
+empty MCP config, forced approval mode, or private Codex home). Claude uses
+`claude -p` with `--model`, `--effort`, and `--json-schema`. GPT uses `codex exec`
+with `--model`, `model_reasoning_effort`, and `--output-schema`; when Codex writes
+a matching rollout it is copied next to the stream log. Keep the command on the
+foreground where required by the stage. Live review processes are not aborted by
+a 600-second total-time limit; the runner emits a warning after 1800 seconds
+without progress and stops on host interruption. If the host yields while the
+command is running, wait for that command to finish.
 
 Pass the original stage start for package and page reviews, or the start of
 the approval for its countercheck. Keep it across rounds. Pass
@@ -46,12 +47,6 @@ The JSON carries the `verdict`, objections in `conclusion`, model and session
 evidence. Exit 0 accompanies `approve`. A `block` returns exit 1 and names the
 role, model and blocker on stderr. A launch refusal or incomplete answer
 returns nonzero with a reason on stderr and empty stdout.
-Inside a read-only Codex check, finished commands exiting nonzero — including
-`diff` exit 1 ("differences found") and empty searches — are normal results,
-not tool failures; only real tool failures (such as `diff` exit > 1, launch
-failure, an unfinished command or a broken tool call) fail the check.
-An observed Codex helper call, including an unfinished call, returns
-«второе мнение вызвало помощника» with empty stdout.
 
 Keep `recordNote`, when present, for either verdict. Add it verbatim as the
 visible line «противовес той же семьи» in the stage document, approval

@@ -85,7 +85,7 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
   const ci = splits.get(24);
   const claude = ci.units.filter(unit => unit.step === "claude-worker");
   assert.deepEqual(claude.map(unit => unit.shard).sort(), ["1/4", "2/4", "3/4", "4/4"]);
-  assert.ok(claude.every(unit => unit.files === 3));
+  assert.ok(claude.every(unit => unit.files === 2));
   assert.ok(ci.units.every(unit => Number.isFinite(unit.weight) && unit.weight > 0));
   const busy = ["agent-launch-6", "agent-launch-4", "orchestrator-commands-4", "orchestrator-commands-9", "validate-workflow-5", "validate-workflow-2", "validate-workflow-1", "delivery-runtime-2"];
   for (const machines of [12, 16, 20, 24]) {
@@ -101,7 +101,7 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
     }
   }
   for (const [step, count, files] of [["agent-launch", 25, 2], ["orchestrator-commands", 10, 1], ["delivery-runtime", 8, 21], ["code-review", 7, 9],
-    ["skills", 5, 11], ["idea-gates", 3, 8], ["watcher-launch", 5, 4], ["wall-codex", 9, 1], ["pack-install", 25, 1], ["sim-seats", 3, 1], ["qa-gpt-launch", 4, 1], ["validate-workflow", 10, 1]]) {
+    ["skills", 5, 11], ["idea-gates", 3, 8], ["watcher-launch", 5, 4], ["pack-install", 25, 1], ["sim-seats", 3, 1], ["qa-gpt-launch", 4, 1], ["validate-workflow", 10, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`).sort());
     assert.ok(group.every(unit => unit.files === files));
@@ -422,7 +422,7 @@ test("local verification scales jobs with performance cores and memory and bound
   const log = path.join(scratch, "invocations.log");
   const nodeBin = path.join(scratch, "bin", "node");
   fs.writeFileSync(nodeBin, fs.readFileSync(nodeBin, "utf8").replace("exit 0", `printf '%s\\n' "$*" >> ${JSON.stringify(log)}\nexit 0`), { mode: 0o700 });
-  const expectedClaude = localFileConcurrency(os.availableParallelism(), Number(env.MONO_VERIFY_JOBS), 3);
+  const expectedClaude = localFileConcurrency(os.availableParallelism(), Number(env.MONO_VERIFY_JOBS), 2);
   const expectedDelivery = localFileConcurrency(os.availableParallelism(), Number(env.MONO_VERIFY_JOBS), 21);
   const result = run();
   assert.equal(result.status, 0, result.stdout + result.stderr);

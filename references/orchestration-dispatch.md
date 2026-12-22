@@ -311,17 +311,14 @@ in full for both audiences. Never substitute a checkout's `SURFACE_REVISION`.
 
 ### Sandbox ladder
 
-A mono:deliver process needs the union of phase capabilities from launch:
-host-native sandbox mode (`codex-cli` inherits the host's `sandbox_mode` rather than forcing `workspace-write`, so `.agents/` remains writable when the host permits it; hosts running `workspace-write` still receive `writable_roots` and `sandbox_workspace_write.network_access`), network, writable worktree, the worktree-specific Git directory and the common Git directory, derived from the worktree, and only <root>/reports as mailbox.
-codex 0.153.4 protects the metadata directory of an explicitly listed linked worktree.
-Keep workers.json, attempts.json, control.json, consumed/,
-logs/ and dispatch/ outside worker grants. Spawn uses --add-dir <root>/reports;
-resume uses the supported writable_roots config override. Persist the complete
-write-grant list in the launch capsule; phase capsules copy these dispatch pins.
-Phase authority still limits code to implement, commits to preflight, PR/push to
-ship; broader process capability never widens the Issue. Standalone phase grants
-follow the worker contract. Hidden directories need exact grants. Disabled sandbox
-remains exceptional, recorded in the ledger with the owner mandate/reason.
+A mono:deliver process inherits normal host session settings for sandbox, tools,
+network, MCP servers, and approvals without Mono-added overrides (never touching
+global host configs). Control-plane storage (`workers.json`, `attempts.json`,
+`control.json`, `consumed/`, `logs/`, and `dispatch/`) stays outside worker
+grants; spawn passes `--add-dir <root>/reports` for the mailbox and persists the
+write-grant list in the launch capsule. Phase authority still limits code to
+implement, commits to preflight, PR/push to ship; broader host capability never
+widens the Issue.
 
 ### Worker model selection
 
@@ -349,22 +346,12 @@ recorded launch pins; do not resolve new policy values for an existing thread.
   null-thread entry live. Register pid promptly, then thread once observed.
   Keep startup gate list while waiting or same-attempt recovery; new attempts
   provide a fresh list. The watcher bounds incomplete startup independently.
-  Dispatch takes `orchestration.tools` from BASE and pins the shared server list.
-  It reads `orchestration.codex.mcpServers` when the shared key is absent.
-  Codex matches configured server names and fingerprints of their full HTTP
-  addresses. The pins carry no URL credentials. It checks tool discovery with
-  its app-server under the worker's flags. Codex apps, plugins and the
-  built-in `node_repl` are disabled on shared-list attempts. Unavailable optional MCP
-  servers are named in `missingMcpServers` and in the worker's report prompt.
-  Their absence leaves the attempt running with the available tools. Codex
-  checks the mandatory Linear reads and writes before registering an attempt.
-  The pack supplies isolated, headless
-  Chromium for `playwright`.
-  To add a tool at the owner's request, pass `addTool` with `{name, reason}` to
-  resume. Mono saves the addition with that attempt's launch settings. Later
-  resumes reuse it and a new attempt reads BASE again.
+  Dispatch takes `orchestration.tools` from BASE and pins the shared server list
+  (falling back to `orchestration.codex.mcpServers` when absent); `missingMcpServers`
+  and attempt-local `addTool` records remain supported without disabling host apps,
+  plugins, MCP servers, or built-in tools in worker argv.
   Resume preserves launch pins and appends the same log, refuses a live writer
-  and incompatible surface revisions, uses cwd plus sandbox/network writable-root overrides (sandbox_workspace_write.network_access).
+  and incompatible surface revisions, and inherits normal host session settings.
   Reconcile a crash before another resume; never silently retry a possibly live
   detached process. A per-attempt lock (`<root>/locks/<ISSUE>.lock`) left by a crashed caller requires process and
   registry reconciliation before removal. No phase dispatches/resume templates.
@@ -376,16 +363,16 @@ recorded launch pins; do not resolve new policy values for an existing thread.
 - `agy-cli`: managed Antigravity CLI launch and resume through installed
   spawn/resume scripts using `worker-default` or `worker-complex` with a native
   `antigravity` route. Launch runs `agy --print <prompt> --output-format
-  stream-json --model <id> --effort <effort> --dangerously-skip-permissions
-  --no-server` with `--add-dir <root>/reports`; resume passes `--conversation
-  <id>` with the recorded launch pins and appends to the same log. Known split
-  model + effort pairs map to `agy`'s fused `<model>-<effort>` id while
-  preserving the requested pins in `model_policy` and `model_launch`;
+  stream-json --model <id> --effort <effort> --no-server` with
+  `--add-dir <root>/reports`, inheriting the user's normal host environment
+  (never replacing `HOME` or forcing `--dangerously-skip-permissions`); resume
+  passes `--conversation <id>` with the recorded launch pins and appends to the
+  same log. Known split model + effort pairs map to `agy`'s fused
+  `<model>-<effort>` id while preserving the requested pins in `model_policy`
+  and `model_launch`; unknown model identifiers pass through to `agy`.
   `init.model` is recorded as `actual_model` (`agy-cli init identity`), and
   resumed `result.usage` totals are counted without double-counting across
-  turns. Pre-launch and readiness checks probe `agy mcp list` for an enabled
-  `linear` MCP server and refuse before attempt registration when it is absent
-  or disabled.
+  turns.
 
 ### Claude worker transports
 
@@ -398,59 +385,23 @@ in every generated dispatch and registry entry, with unknown values kept
 separate from the policy target:
 
 - `claude-cli`: managed launch and resume through installed spawn/resume scripts.
-  New attempts use the same pinned `orchestration.tools` list as Codex.
-  Mono matches user or local Claude definitions by name and checks any pinned
-  address. A claude.ai connection can match a pinned address under a different
-  display name. When a point has no address or local definition, its matching
-  claude.ai connection supplies the address. Mono passes local definitions,
-  including Paper when configured, and the pack's isolated headless Playwright
-  through a private explicit `--mcp-config` file. The settings allow exactly
-  the matched definitions and connector addresses. Claude connector launches
-  omit `--strict-mcp-config` because it drops claude.ai connections.
-  Missing optional names appear in the launch record and the worker prompt.
-  A difference from the Codex inventory is a hint. Older attempts keep their
-  recorded Linear path and settings.
-  The immutable BASE selects this transport and role; incompatible role, pairing,
-  provider endpoint or credential reference refuses before attempt registration.
-  Only native Anthropic subscription login is supported. Before each launch,
-  positively confirm `claude auth status` under a closed environment allowlist
-  with `USER` and without provider key/address variables; do not check CLI versions.
-  Fetch GitHub login with `gh auth token` outside the worker sandbox and pass it
-  only as a real process environment variable. Prepare a private, owner-only
-  GH_CONFIG_DIR inside the grants, reuse it on resume, and keep stored credential
-  sources unreadable. Redact stdout/stderr before storing either stream.
-  The CLI's own native session storage is owner-only and lies outside this journal-redaction boundary.
-  Submit the task on stdin with print/stream-json, pinned session/model/effort.
-  Success requires matching init session/model, dontAsk, no key source, every
-  matched server connected and a first successful assistant response within 120
-  seconds. A foreign server, a disconnected match or a broken Linear tool set
-  refuses a new launch before registration and names the server or tool.
-  For Linear the worker can read its Issue, comments and statuses and call
-  `PostComment`/`EditComment`/`UpdateIssue`. A resume retains its agreed Linear path.
-  Record requested effort separately from observed model and subscription login.
-  Generate managed-settings/<KEY>-a<N>.json inside orchestrator control from the
-  same canonical grants check used at launch/resume. File-tool Edit permissions
-  and Bash sandbox writes use that set; protected control/evidence/pack paths
-  remain denied through symlinks. Require sandbox availability and keep
-  `allowLocalBinding: false`. New shared-list launches allow network domains
-  with `*` and allow WebFetch and WebSearch. The browser uses a separate profile.
-  The host probe saw TLS certificate failures through the sandbox proxy on some
-  sites with both wildcard and explicit domains. Node's built-in `fetch` can
-  bypass proxy environment variables and fail DNS in the sandbox. Use the
-  observed error when recording a limitation. Keep the worktree and writable
-  roots outside Claude's session scratch directory, where sandbox writes are
-  denied. Grant a separate short path for Claude's internal temporary files.
-  The worker starts with user, project and local setting sources disabled.
-  Resume regenerates settings from attempt pins, keeps the same session/model and
-  refuses a live writer. Never adopt current project settings. Startup defaults to direct start
-  (optional stop/resume if explicit legacy `gates` are supplied; `wait` is unsupported). Pre-PR review uses external committed-head collection only,
-  without an in-worker pass because nested sandboxes cannot run. Dispatch,
+  Launch inherits the user's normal host session environment, MCP connections,
+  tools, permissions, and login without Mono-generated managed settings,
+  sandboxes, `dontAsk`, `--strict-mcp-config`, `--setting-sources ""`, or
+  pre-launch login/MCP probes. Submit the task on stdin with `--print --verbose
+  --output-format stream-json --input-format text`, pinned `--session-id` /
+  `--resume`, `--model`, `--effort`, and `--add-dir <root>/reports`. Redact
+  stdout/stderr before storing either stream; the CLI's own native session
+  storage stays owner-only outside this journal-redaction boundary. Startup
+  confirms the pinned session id, runner instance identity, and first
+  non-error assistant response within 120 seconds, and records requested effort
+  separately from observed model. Resume keeps the same session and launch pins
+  and refuses a live writer. Startup defaults to direct start (optional
+  stop/resume if explicit legacy `gates` are supplied; `wait` is unsupported).
+  Pre-PR review uses external committed-head collection only. Dispatch,
   model_launch.delivery_differences and the ready certificate disclose both facts.
   Never print credentials: native session transcripts retain command output
-  outside journal redaction. A refused shell command is retried once as the needed
-  command alone, verbatim, with anything appended or chained removed (never an
-  exit-code echo); only a second refusal of that command follows report-before-stop
-  and names it.
+  outside journal redaction.
   Review rounds use the plain pack blocking `wait-round` command
   in the foreground under the raised Bash timeout ceiling. The seam proves an
   outstanding Bash call by session, Issue/attempt, current runner PID/procStart

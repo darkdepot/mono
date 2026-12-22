@@ -559,44 +559,27 @@ test('MONO-528 qa.seats: the product value, else the pack default 1; a pack defa
   assert.equal(readSettings({ config: { projectName: 'Fixture' }, overlay: false, packRoot: older }).effective.qa.seats, 1);
 });
 
-// MONO-572: choosing a delivery worker that cannot deliver on this computer is refused when the choice is saved.
-test('choosing a delivery worker without a Linear path on this computer is refused, with the file unchanged', () => {
+test('choosing a delivery transport writes main config and refuses old-shape choices overlay', () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-transport-'));
   try {
     fs.mkdirSync(path.join(repo, '.agents'));
     const main = path.join(repo, CONFIG_FILE);
     fs.writeFileSync(main, JSON.stringify({ schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } }));
-    const bytes = fs.readFileSync(main);
-    for (const field of ['models.roles.worker-claude.model=claude-latest', 'models.roles.stage-idea.model=gpt-latest']) {
-      const unavailable = spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', field], { encoding: 'utf8' });
-      assert.equal(unavailable.status, 3, unavailable.stderr);
-      assert.deepEqual(fs.readFileSync(main), bytes);
-    }
-    const choose = (value, linear) => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', `orchestration.transport=${value}`],
-      { encoding: 'utf8', env: { ...process.env, MONO_CLAUDE_PROBE_BIN: path.resolve('scripts/test-fixtures/fake-claude-linear.mjs'), MONO_FAKE_CLAUDE_LINEAR: JSON.stringify(linear) } });
-    const refused = choose('claude-cli', { connector: 'absent' });
-    assert.equal(refused.status, 3, refused.stderr);
-    assert.match(refused.stderr, /^choice: claude-cli cannot deliver on this computer: linear-unavailable: no Linear connection in Claude Code/);
-    assert.deepEqual(fs.readFileSync(main), bytes);
-    const chosen = choose('claude-cli', {});
+    const choose = value => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', `orchestration.transport=${value}`],
+      { encoding: 'utf8' });
+    const chosen = choose('claude-cli');
     assert.equal(chosen.status, 0, chosen.stderr);
     assert.equal(JSON.parse(fs.readFileSync(main, 'utf8')).orchestration.transport, 'claude-cli');
-    // The sets apply in order: the transport they leave is the one checked.
-    const later = spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', 'orchestration.transport=codex-cli',
-      '--set', 'orchestration={"transport":"claude-cli"}'], { encoding: 'utf8', env: { ...process.env,
-        MONO_CLAUDE_PROBE_BIN: path.resolve('scripts/test-fixtures/fake-claude-linear.mjs'), MONO_FAKE_CLAUDE_LINEAR: JSON.stringify({ connector: 'absent' }) } });
-    assert.equal(later.status, 3, later.stderr);
-    assert.match(later.stderr, /claude-cli cannot deliver/);
     // An old-shape file would take the choice into the choices file, which dispatch does not read: refused.
     fs.writeFileSync(main, JSON.stringify(productShapes.redShape, null, 2) + '\n');
-    const old = choose('claude-cli', {});
+    const old = choose('claude-cli');
     assert.equal(old.status, 3, old.stderr);
     assert.match(old.stderr, /read from the main settings file/);
     assert.equal(fs.existsSync(path.join(repo, CHOICES_FILE)), false);
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
 });
 
-test('MONO-581 AE1: choose checks the QA model, program and subscription and preserves both files on refusal', t => {
+test('MONO-581 AE1: choose validates QA family/effort schema and preserves both files on refusal', t => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-ae1-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
   fs.mkdirSync(path.join(repo, '.agents'));
@@ -604,26 +587,17 @@ test('MONO-581 AE1: choose checks the QA model, program and subscription and pre
   fs.writeFileSync(main, JSON.stringify(productShapes.redShape));
   fs.writeFileSync(choices, '{"design":{"tool":"figma"}}\n');
   const before = [fs.readFileSync(main), fs.readFileSync(choices)];
-  const catalog = path.join(repo, 'codex-catalog');
   const qa = model('qa', 'gpt');
-  const known = { models: [{ slug: qa, supported_reasoning_levels: [{ effort: 'high' }] }] };
-  fs.writeFileSync(catalog, `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(known))});\n`, { mode: 0o755 });
-  const run = (route, env = {}) => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set',
+  const run = route => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set',
     `models.roles.qa=${JSON.stringify({ engine: 'codex', model: qa, effort: 'high', ...route })}`],
-  { encoding: 'utf8', env: { ...process.env, MONO_MODEL_CATALOG_BIN: catalog, MONO_FAKE_LOGIN: '{}', ...env } });
+  { encoding: 'utf8' });
   const cases = [
-    [{ model: 'gpt-typo-qa' }, {}, /qa \(gpt-typo-qa\): живой список недоступен/],
-    [{}, { MONO_FAKE_LOGIN: '{"codex":false}' }, /qa .*войди в Codex/],
-    [{}, { MONO_MODEL_CATALOG_BIN: path.join(repo, 'absent-codex') }, /qa .*Codex не установлен/],
-    [{}, { MONO_FAKE_LOGIN: '{"codex":"api-key"}' }, /qa .*нужен вход по подписке/],
-    [{ model: model('qa', 'claude') }, {}, /qa .*модель другой семьи/],
-    [{ engine: 'claude' }, {}, /qa .*модель другой семьи/],
-    [{ engine: 'claude', model: 'claude-unknown' }, {}, /claude-unknown \(qa\) неизвестна/],
-    [{ effort: 'medium' }, {}, /qa .*глубина medium не поддерживается во встроенном списке/],
-    [{ effort: 'wrong-effort' }, {}, /qa: unsupported effort/],
+    [{ model: model('qa', 'claude') }, /qa .*модель другой семьи/],
+    [{ engine: 'claude' }, /qa .*модель другой семьи/],
+    [{ effort: 'wrong-effort' }, /qa: unsupported effort/],
   ];
-  for (const [route, env, reason] of cases) {
-    const result = run(route, env);
+  for (const [route, reason] of cases) {
+    const result = run(route);
     assert.equal(result.status, 3, result.stderr);
     assert.match(result.stderr, reason);
     assert.deepEqual([fs.readFileSync(main), fs.readFileSync(choices)], before);
@@ -634,36 +608,6 @@ test('MONO-581 AE1: choose checks the QA model, program and subscription and pre
   assert.equal(applied.stderr, '');
   assert.deepEqual(fs.readFileSync(main), before[0]);
   assert.deepEqual(JSON.parse(fs.readFileSync(choices)).models.roles.qa, { engine: 'codex', model: qa, effort: 'high' });
-});
-
-test('MONO-711: CLI choose refuses GPT for each stage and scout in either settings file', t => {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-deferred-'));
-  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
-  fs.mkdirSync(path.join(repo, '.agents'));
-  const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
-  const roles = ['stage-idea', 'stage-research', 'stage-discovery', 'stage-design', 'stage-tech-evaluation', 'stage-handoff', 'scout'];
-  const choose = role => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo,
-    '--set', `models.roles.${role}.model=gpt-latest`], { encoding: 'utf8' });
-  for (const [settings, otherSettings] of [[main, choices], [choices, main]]) {
-    fs.rmSync(choices, { force: true });
-    fs.writeFileSync(main, '{}\n');
-    for (const role of roles) {
-      const before = [main, choices].map(file => fs.existsSync(file) ? fs.readFileSync(file) : null);
-      const result = choose(role);
-      assert.equal(result.status, 3, result.stderr);
-      assert.equal(result.stderr.trim(), `choice: ${role} (${model(role, 'gpt')}): вынесено в отдельный проект`);
-      assert.deepEqual([main, choices].map(file => fs.existsSync(file) ? fs.readFileSync(file) : null), before);
-
-      // Retrying an already stored choice must also refuse when the effective route would stay the same.
-      const stored = JSON.stringify({ models: { roles: { [role]: { model: 'gpt-latest' } } } }) + '\n';
-      fs.writeFileSync(settings, stored);
-      const repeated = choose(role);
-      assert.equal(repeated.status, 3, repeated.stderr);
-      assert.equal(repeated.stderr, result.stderr);
-      assert.equal(fs.readFileSync(settings, 'utf8'), stored);
-      assert.deepEqual(fs.existsSync(otherSettings) ? fs.readFileSync(otherSettings) : null, before[settings === main ? 1 : 0]);
-    }
-  }
 });
 
 test('MONO-645: CLI choose uses the main transport, refuses a new conflict in either worker and permits repairs', t => {

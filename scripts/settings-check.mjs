@@ -28,9 +28,8 @@ import { effectiveSummary } from './settings-compare.mjs';
 import { validateConfig } from './project-config.mjs';
 import { validateLinearEstimatesConfig } from './linear-estimates.mjs';
 import { ROLE_LABELS } from './settings-show.mjs';
-import { deliveryReadiness, workerTransport } from './worker-transport.mjs';
 import { checkSettingsModels } from './login-preflight.mjs';
-import { GPT_DEFERRED_REASON, gptQaModeRefusal } from './qa-recipe.mjs';
+import { deliveryReadiness, workerTransport } from './worker-transport.mjs';
 
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // The full-set marker (S12): a pack whose defaults file carries it reads a rewritten file. Later releases keep it (U17).
@@ -307,107 +306,47 @@ function workerAssignments(config, packRoot) {
   });
 }
 
-function releaseCheck(role, route, config, models, errors, warnings) {
-  const override = config.models?.roles?.[role];
-  if (role === 'qa' && route.engine === models.families.gpt) {
-    const reason = gptQaModeRefusal(config);
-    if (reason) {
-      errors.add(`qa (${route.model}): ${reason}`);
-      return false;
-    }
-  }
-  if (route.engine !== models.families.gpt || !MODEL_SELECTION_FIELDS.some(field => override?.[field] !== undefined)) return true;
-  if (models.unreleasedGptRoles?.includes(role)) {
-    errors.add(`${role} (${route.model}): ${GPT_DEFERRED_REASON}`);
-    return false;
-  }
-  if (role === 'scout' && models.claudeCodeGptScoutKinds) {
-    const waiting = SCOUT_KINDS.filter(kind => !models.claudeCodeGptScoutKinds.includes(kind));
-    if (waiting.length) warnings.add(`${role} (${route.model}): вызов из Claude Code остановится для видов: ${waiting.join(', ')}`);
-  }
-  return true;
-}
-
-function checkSavedGptChoice(role, config, host, packRoot, models, errors, warnings) {
-  const override = config.models?.roles?.[role];
-  const selection = Object.fromEntries(MODEL_SELECTION_FIELDS.filter(field => override?.[field] !== undefined)
-    .map(field => [field, override[field]]));
-  if (!Object.keys(selection).length) return;
-  let route;
-  try {
-    route = routeFor(role, { models: { roles: { [role]: selection } } }, host, packRoot, models);
-  } catch {
-    // Startup keeps reporting invalid selectors. Edits still get full route validation below.
-    return;
-  }
-  if (route.engine === models.families.gpt) releaseCheck(role, route, config, models, errors, warnings);
-}
-
-async function probeRoutes(routes, errors, warnings, { packRoot, env, host, claudeWorker }) {
-  const checks = await checkSettingsModels(routes, { packRoot, env, claudeWorker, ...host?.modelProbes });
-  return { errors: [...new Set([...errors, ...checks.errors])], warnings: [...new Set([...warnings, ...checks.warnings])] };
-}
-
 async function checkChangedModels(before, after, options) {
-  const { packRoot, rewrite, selectedRoles = [] } = options, defaults = packDefaults(packRoot).models;
-  const errors = new Set(), warnings = reviewWarnings(after, packRoot), changed = [];
+  const { packRoot } = options, defaults = packDefaults(packRoot).models;
+  const errors = new Set(), warnings = reviewWarnings(after, packRoot);
   const previous = before.models?.roles ?? {}, next = after.models?.roles ?? {};
-  let claudeWorker;
   try {
     for (const warning of workerChoiceWarnings(before, after, options)) warnings.add(warning);
-    if (rewrite || selectedRoles.includes('qa') || before.projectName !== after.projectName || before.qa?.mode !== after.qa?.mode) {
-      checkSavedGptChoice('qa', after, 'claude-code', packRoot, defaults, errors, warnings);
-    }
-    // A rewrite or a repeated choice can carry an explicit route over unchanged, without a model probe.
-    for (const role of defaults.unreleasedGptRoles ?? []) {
-      if (!Object.hasOwn(next, role) || (!rewrite && !selectedRoles.includes(role))) continue;
-      for (const host of HOSTS) {
-        checkSavedGptChoice(role, after, host, packRoot, defaults, errors, warnings);
-      }
-    }
-    if (errors.size) throw new Error([...errors].join('; '));
     if (isDeepStrictEqual(before.models, after.models)) return [...warnings];
-    claudeWorker = workerAssignments({ ...after, orchestration: { transport: options.transport } }, packRoot)
-      .some(({ name }) => name === 'claude-cli');
     // Validate the enclosing model settings separately; malformed legacy routes outside the edit stay visible at startup.
     checkModelShape(after, packRoot);
     const edits = [...new Set([...Object.keys(previous), ...Object.keys(next)])].filter(role => !isDeepStrictEqual(previous[role], next[role]));
     const affected = new Set(edits.flatMap(role => [role, defaults.roles[role]?.legacyFor].filter(Boolean)));
+    const checked = [];
     for (const host of HOSTS) {
       for (const role of affected) {
         // The settings rewrite removes the retired reviewer. No route will run as a result of that removal.
         if (next[role] === undefined && (role === 'autoreview' || !Object.hasOwn(defaults.roles, role))) continue;
-        const route = routeFor(role, after, host, packRoot, defaults);
-        let prior;
-        try { prior = routeFor(role, before, host, packRoot, defaults, false); } catch { /* Allow correcting the invalid route. */ }
-        const routeChanged = !isDeepStrictEqual(prior, route);
-        if (!routeChanged && !edits.includes(role)) continue;
-        if (!releaseCheck(role, route, after, defaults, errors, warnings)) continue;
-        if (routeChanged && !changed.some(([name, other]) => name === role && isDeepStrictEqual(route, other))) changed.push([role, route]);
+        checked.push([role, routeFor(role, after, host, packRoot, defaults)]);
       }
     }
+    for (const error of (await checkSettingsModels(checked)).errors) errors.add(error);
   } catch (error) { throw choiceRefusal(error.message); }
   if (errors.size) throw choiceRefusal([...errors].join('; '));
-  const checks = await probeRoutes(changed, errors, warnings, { ...options, claudeWorker });
-  if (checks.errors.length) throw choiceRefusal(checks.errors.join('; '));
-  return checks.warnings;
+  return [...warnings];
 }
 
 function callableRoles(config, sessionHost, defaults, workers) {
   const roles = ['idea-helper', 'scout', 'second-voice', 'code-review', 'code-review-checker'];
-  if (config.qa?.beforeMerge !== false || (config.models?.roles?.qa && gptQaModeRefusal(config))) roles.push('qa');
+  if (config.qa?.beforeMerge !== false) roles.push('qa');
   roles.push(...workers.map(({ role }) => role).filter(Boolean));
   if (sessionHost === 'claude-code') roles.push(...Object.keys(defaults.roles).filter(role => role.startsWith('stage-')));
   return roles;
 }
 
-async function startupModels(config, { sessionHost, roles, packRoot, workers, ...options }) {
+async function startupModels(config, { sessionHost, roles, packRoot, workers }) {
   try { checkModelShape(config, packRoot); }
   catch (error) { return { errors: [error.message], warnings: [] }; }
-  const defaults = packDefaults(packRoot).models, routes = [], errors = new Set(), warnings = reviewWarnings(config, packRoot, [sessionHost]);
+  const defaults = packDefaults(packRoot).models, errors = new Set(), warnings = reviewWarnings(config, packRoot, [sessionHost]);
   for (const role of Object.keys(config.models?.roles ?? {})) {
     if (!Object.hasOwn(defaults.roles, role)) errors.add(`models: unknown role ${role}`);
   }
+  const checked = [];
   for (const role of new Set(roles ?? callableRoles(config, sessionHost, defaults, workers))) {
     try {
       if (WORKER_ROLES.includes(role)) {
@@ -418,14 +357,15 @@ async function startupModels(config, { sessionHost, roles, packRoot, workers, ..
         }
       }
       const worker = workers.find(entry => entry.role === role);
-      const route = worker
-        ? resolveWorkerRole(role, modelScope(config, [role === 'worker-claude' ? 'worker-default' : role], defaults), worker.name, { packRoot })
-        : routeFor(role, config, sessionHost, packRoot, defaults);
-      if (role === 'qa' && !roles && config.qa?.beforeMerge === false && route.engine !== defaults.families.gpt) continue;
-      if (role !== 'orchestrator' && releaseCheck(role, route, config, defaults, errors, warnings)) routes.push([role, route]);
+      if (worker) {
+        checked.push([role, resolveWorkerRole(role, modelScope(config, [role === 'worker-claude' ? 'worker-default' : role], defaults), worker.name, { packRoot })]);
+      } else {
+        checked.push([role, routeFor(role, config, sessionHost, packRoot, defaults)]);
+      }
     } catch (error) { errors.add(error.message.includes(role) ? error.message : `${role}: ${error.message}`); }
   }
-  return probeRoutes(routes, errors, warnings, { packRoot, ...options, claudeWorker: workers.some(({ name }) => name === 'claude-cli') });
+  for (const error of (await checkSettingsModels(checked)).errors) errors.add(error);
+  return { errors: [...errors], warnings: [...warnings] };
 }
 
 const familyOf = (defaults, engine) => Object.entries(defaults.models.families).find(([, value]) => value === engine)?.[0] ?? null;

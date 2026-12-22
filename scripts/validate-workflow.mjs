@@ -5664,11 +5664,7 @@ function modelActiveFiles(base) {
       if (entry.isDirectory()) walk(child);
       else if (entry.isFile() && !/^scripts\/fixtures\/idea-gate\/probe\/(?:claude-code|codex)\/(?:project\.json|comments(?:\.limit4)?\.page-[1-3]\.json|calls\.json|README\.md|MANIFEST\.sha256)$/.test(child) &&
         !/^scripts\/fixtures\/claude-pr-replies\/(?:attempt-1\/MONO-322-mono-deliver-a1\.jsonl|attempt-2\/MONO-322-mono-deliver-a2\.jsonl|attempt-[12]\/launch\/(?:entry|invocation|settings|startup-check)\.json)$/.test(child) &&
-        !/^scripts\/fixtures\/codex-gpt-rights-probe\/(?:provenance\.json|rollouts\/(?:stage(?:-helper-t[12])?|scout-(?:code|web|linear))\.jsonl|runs\/(?:stage-t[12](?:-resume)?|scout-(?:code|web|linear)-t[12](?:-resume)?|control-mcp-visible|host-(?:setup|reread)-target)\.events\.jsonl)$/.test(child) &&
         !/^scripts\/fixtures\/codex-gpt-scout-live\/(?:README\.md|scout-(?:code|web|linear(?:-missing)?)\.jsonl)$/.test(child) &&
-        child !== "scripts/fixtures/wall-channels-probe/startup.json" &&
-        !/^scripts\/fixtures\/wall-claude-probe\/host-run\/(?:results\.json|journals\/[a-z-]+\.jsonl)$/.test(child) &&
-        !/^scripts\/fixtures\/wall-codex-probe\/(?:host-run|resume-run)\/(?:results\.json|journals\/[a-z-]+\.(?:events|hooks|denials|rollout)\.jsonl)$/.test(child) &&
         !/^scripts\/test-fixtures\/mono-580-source-(?:config|settings-defaults)\.json$/.test(child)) files.push(child);
     }
   }
@@ -6383,7 +6379,6 @@ const STRING_PINS = [
   ["references/orchestration-dispatch.md","codex-cli"],
   ["references/orchestration-dispatch.md","--add-dir"],
   ["references/orchestration.md","workers.json"],
-  ["references/orchestration-dispatch.md","sandbox_workspace_write.network_access"],
   ["references/orchestration-dispatch.md","git worktree add"],
   ["references/install.md","\"orchestration\""],
   ["scripts/verify.mjs","watch-workers.mjs"],
@@ -7232,7 +7227,6 @@ const MACHINE_TOKENS = new Set([
   "risky",
   "route_revision",
   "run",
-  "sandbox_workspace_write.network_access",
   "scope",
   "scope-drift-needs-handoff",
   "scripts/resolve-issue-context.mjs",

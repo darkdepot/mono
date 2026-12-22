@@ -877,15 +877,6 @@ test('MONO-494: when every group finished and the checker failed twice, the next
   assert.ok(record.findings.some(value => value.file === item.file), 'reused answers still carry their findings');
 });
 
-test('MONO-494: login checks of groups running in parallel go one at a time', async t => {
-  const f = fixture(t, largeChange(30));
-  let active = 0, most = 0;
-  const ensureLogin = async () => { active++; most = Math.max(most, active); await new Promise(resolve => setTimeout(resolve, 30)); active--; return { status: 'fresh' }; };
-  const r = reviewer({ onCall: async (call, request) => { await request.ensureLogin(); return null; } });
-  const record = await runReviewRound(f.request, { runRole: r.runRole, ensureLogin });
-  assert.equal(record.outcome, 'clean'); assert.equal(r.max(), 2); assert.equal(most, 1);
-});
-
 test('MONO-494 review: a group answer that leaves out its files never counts for its pass, even after another group listed them', async t => {
   const files = largeChange(30), f = fixture(t, files);
   // Group 1 covers its own files; group 2 claims completion with nothing reviewed, and its coverage pass does too.

@@ -90,12 +90,3 @@ function registryRecipeMode(product) {
   const heading = lines.slice(0, lines.indexOf(`<!-- mono-qa product: ${product} -->`)).reverse().find(line => /^## /.test(line));
   return /^## (web|terminal|mobile):/.exec(heading ?? '')?.[1] ?? null;
 }
-
-export const GPT_DEFERRED_REASON = 'вынесено в отдельный проект';
-
-export function gptQaModeRefusal(config) {
-  const source = qaRecipeSource(config);
-  const mode = source === 'config' ? config.qa.mode : source === 'registry' ? registryRecipeMode(config.projectName) : null;
-  if (mode === 'web' || mode === 'mobile') return `тестирование на GPT для web и mobile ${GPT_DEFERRED_REASON}`;
-  if (source === 'registry') return 'рецепт QA есть только в реестре пака, перенеси рецепт в конфиг продукта';
-}
