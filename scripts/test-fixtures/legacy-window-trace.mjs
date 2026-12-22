@@ -11,7 +11,7 @@ import { roleWindows, windowRole, validateReplies, isOwnerWindow } from './legac
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 // Full rule source, including final-message order. A rule edit requires checker/rubric review.
-export const OWNER_DIALOG_SHA256 = '816673cd31af401a3321715dd1821447082aa884d0d832926b28ec12205f231d';
+export const OWNER_DIALOG_SHA256 = '505420bc776376d014b8faca8e51a0603e665a2dd7ed827d7d3de6bbada6d078';
 export const visible = visibleText;
 export { completedTrace, codexTerminals } from './legacy-window-audit.mjs';
 export { textExchanges, checkEndings } from './legacy-window-probe.mjs';

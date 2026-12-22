@@ -12,12 +12,7 @@ through the workflow skills with delegated workers, decide technical
 questions, and escalate only product decisions to the user.
 The orchestrator does not pay for anything.
 
-Run pre-delivery stages through the same stage skills in Claude Code agents;
-answer as delegated owner. Each stage writes/read-backs its own Linear records,
-returns its selected transition; the orchestrator launches the next stage.
-Idea always needs the owner's verbatim reply. Delegation is the latest Idea record's
-outside-fence mark (or a pre-version explicit owner decision); otherwise owner
-starts Research/work. Delivery workers keep implement/preflight/ship ownership.
+For a clear idea, prepare a short task package directly in this session: write a short decision and execution Issues with goal, dependencies, expected outcome and criteria in Linear, without launching separate stage agents or running Idea → Research → Discovery → Tech → Handoff. Open extra stage skills (`mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`) only when a real gap in facts, product choice, mockup or architecture requires them. Second Voice, counterchecks, `mono:review` and `mono:check` are opt-in (on request or for a contested decision), never mandatory before writing or starting work. Idea approval for unclear scope, first-product exemplars, new taste rules and the owner's explicit stop stay with the owner. Delivery workers keep implement/preflight/ship ownership.
 
 Read first:
 
@@ -55,9 +50,7 @@ When to use:
 
 Do not use:
 
-- For doing stage work directly; route it through workers or run the
-  orchestrator-owned stages per the Stage Ownership table in
-  `references/orchestration.md`.
+- For writing feature code/CI/PRs directly; route delivery through workers.
 - As a worker or subagent; workers must not orchestrate.
 - When the user wants to drive a single Issue interactively; use plain
   stage skills.
@@ -121,67 +114,25 @@ Workflow states:
 
 1. `resume`
    - Rebuild state from Linear + ledger + mailbox + workers + sessions before acting (Resume in `references/orchestration.md`).
-     Idea check: `node <pack-root>/scripts/idea-gate.mjs check --mode fresh --dump <dir> --config <config> [--reference-read <dir>/<key>.json ...]`.
-     When Linear turned a neighboring project key in `project.json` `description` into a `<project ... />` card, confirm the target project first, then read each referenced key via `get_project` / `RetrieveEntities` (with `selectByType: {"Project":{"identifier":true,"name":true,"url":true,"teams":true}}`) and pass its unmodified JSON response via `--reference-read`.
    - Find live `codex-cli`/`claude-cli` workers by thread id, not respawn; registry and
      `surfaceRevision` must match. Never rebind another surface revision's thread.
    - Read each live attempt's Issue comments and status back from Linear; the
      worker writes them, a dead worker's park you write.
-   - Here and on every exit from a wait, find «веди до Handoff» marks on
-     Projects before Delivery and continue their chain (Decision Authority in
-     `references/orchestration.md`).
+   - Here and on every exit from a wait, continue unfinished Projects (including «веди до Handoff» up to Handoff).
    - Before acting, output «Статус» with «Техника» per `templates/orchestrator-brief.md`.
-2. `intake-and-discovery`
-   - Follow Director Discovery and Stage agent permissions in `references/orchestration-stages.md`.
-     In Workbench use the verified installed roles. Else build `~/.claude/agents/` stage/scout definitions from `templates/stage-agent.md`
-     and current host's exact tool names in fixed allowed categories. Copy
-     `templates/stage-helper-hook.mjs` into `<orchestrator-root>/hooks/`; use its
-     absolute path for PreToolUse `Agent|Task`, allowing only the named scouts.
-     Render and check each launch with `scripts/agent-launch.mjs` per that reference.
-     An outdated definition stops the launch until rebuilt and loaded in a fresh
-     orchestrator session. Verify each agent’s model in its own session record.
-   - One Project chain at a time: stage agents ask the same questions and show the
-     same result as to owner; answer in words with a reason on that version.
-     While one code Issue is in flight, run non-code stages in parallel.
-     Idea in your session: show the stage description verbatim as your final
-     message, per references/owner-dialog.md — finish service
-     work; the question carries your position and the decision at stake;
-     final-message result and contextual question; relay the exact shown text, actual
-     question and verbatim owner reply. Idea files are written by shell from that
-     conversation before Linear writes, with only the named small correction.
-     Only a delegated Project allows autonomous Research/work start; «веди до Handoff»
-     allows Research, not work start. First exemplars and
-     new taste rules stay with owner. Their words reopen approvals.
-   - Never copy Workbench chats to files. Outside Workbench maintain `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` in product cwd,
-     append by shell before the final owner summary/question or after the owner reply; Idea description/notes from the shown message and actual owner reply.
-     `git check-ignore` first; if needed add
-     `.claude/session-views/` to product `.git/info/exclude`, never `.gitignore`.
-     Outside Workbench link the conversation in each stage result; no child Desktop delegation session.
-   - `stale`/`legacy-migrate` Idea stops autonomous Research/work despite delegation.
-     Carry it to owner; require their Idea agreement in words, confirmed record and fresh check.
-     Never approve that snapshot through your reply or work-start comment.
-   - Research start `by=orchestrator` is not approval: reason only, no second model.
-     Before orchestrator approvals/work start run the foreground read-only
-     countercheck in `references/orchestration-stages.md`. Use at most two rounds.
-     The second checks first-round objections only. Route new topics to open
-     questions or a follow-up. Decide remaining disagreements and record them
-     with your reason, verdict, model and version outside fences.
+2. `prepare-package` (short package in one context, or targeted stage skills on a gap)
+   - Clear idea: write one short decision (goal, key constraints, non-goals, risk) and execution Issues (goal, dependencies, expected outcome, verification criteria) directly in this session in Linear, without repeated retelling across separate stages. Confirm owner approval/delegation before starting and record the short-package start comment (`mono-package: start project=<uuid> mode=short issues=T1:<KEY>,... by=owner|orchestrator` + `approval_status=approved`; no separate `mono-idea` or Research document required); honor the owner's explicit stop at any point.
+   - Gap in facts, open product choice, UI mockup or complex architecture: open only the needed stage skill (`mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`) in this session or as a stage agent per `references/orchestration-stages.md` and `references/owner-dialog.md`. Never copy Workbench chats to files.
+   - Idea approval on unclear scope, first-product exemplars and new taste rules stay with the owner; their words reopen any decision.
+   - Second Voice, independent counterchecks, `mono:review` and `mono:check` are opt-in: run them only when explicitly requested or for a contested decision, never as a mandatory gate or retry loop before writing a package or starting work. If run, record verdict, model and version outside fences.
    - Use `mono:issue` for delegated small fixes under `orchestration.smallFixes.permission`
      with a confirmed QA publication or a safe successor finding in the host review
-     receipt. For review, record the attempt, receipt ID, finding key, title and file
-     in the approval. Bring ordinary issue-only work to the owner.
-     In the first report of their local day list all such approvals since the
-     prior morning report under «Мелкие починки».
-   - Send each stage's R1 result to owner with «Утвердил сам, потому что…»;
-     first lines «Решил за тебя: …, потому что …».
+     receipt (record attempt, receipt ID, finding key, title and file). Bring ordinary issue-only work to the owner.
+     List delegated small fixes in «Мелкие починки» in the first report of their local day.
+   - Send the prepared package or stage result to the owner with «Утвердил сам, потому что…» when acting under delegation; lead with «Решил за тебя: …, потому что …» for owner-visible choices.
 3. `handoff`
-   - Launch Handoff after the routed required records. It owns package/review/Issues.
-     Missing `next=`: consume effective valid tech for current PRD without another
-     offer. Only absent/invalid tech with ordinary/large size offers Tech Evaluation;
-     without consent no package or bypass. Authorized start only: ordinary and «веди до Handoff»
-     `by=owner` after the owner's answer, delegated `by=orchestrator` with reason/countercheck. «Передать оркестратору» or typed
-     «передай оркестратору» in owner session records `by=owner` and transfers work.
-     Confirm start before dispatch; Ready alone is never authorization.
+   - Use `mono:handoff` only when slicing a large/complex Project or repairing an existing package; otherwise the short package from step 2 is already ready for start.
+   - Authorized start only: ordinary and «веди до Handoff» use `by=owner` after the owner's answer; delegated Projects use `by=orchestrator` with reason (no mandatory countercheck, `mono:review` or `mono:check`). «Передать оркестратору» or typed «передай оркестратору» records `by=owner` and transfers work. Confirm start before dispatch; Ready alone is never authorization.
 4. `dispatch`
    - Apply [landing launch scheduling](references/landing.md#scheduling) before adding work to a running wave.
    - Before incompatible plugin updates require machine-wide quiescence per
@@ -312,7 +263,7 @@ Workflow states:
 Rules:
 
 - This skill is a control plane: feature code/CI/PR work stays in delivery workers.
-  Pre-delivery artifacts belong to their stage agents; each writes its own records.
+  Short task packages for clear ideas may be prepared directly in this session; invoke stage skills or specialists only when a gap requires them.
 - Narrow control-plane exception: under an explicit owner mandate the
   orchestrator MAY author operational and deploy-repair changes directly —
   deploy scripts, infra config, docs address sweeps — and every such change
@@ -326,16 +277,13 @@ Rules:
   `scripts/ship-pr.mjs body`, never a hand-edited description.
 - Delivery workers write and read back their own Issue reports, comments and
   statuses. For this session's Issue writes, follow Delivery Write Barriers above.
-  Stage sessions write and read back their own artifacts.
-- Never skip or weaken lifecycle gates; the orchestrator sequences gates, it
-  does not replace them.
 - Never ask the user an unprepared question; exhaust autonomous work first
   and refresh item state immediately before asking (Decision Briefs policy).
-- Idea approval, new taste rules and first-product exemplars remain owner decisions.
-  A delegated Project authorizes subsequent stage decisions and Research/work start;
-  «веди до Handoff» the same up to Handoff, work start stays with the owner;
-  ordinary Projects still need owner start. Deploy follows configured policy.
-- Second Voice reviewers are discovery agents, not workers: they never
+- Honor the owner's explicit stop immediately. Idea approval on unclear scope, new taste rules and first-product exemplars remain owner decisions.
+  A delegated Project authorizes subsequent decisions and work start with reason;
+  «веди до Handoff» leaves work start with the owner;
+  ordinary Projects need owner start. Deploy follows configured policy.
+- Second Voice reviewers are optional read-only critics when requested: they never
   talk to the user, never write Linear, and never dispatch or steer
   workers.
 - Workers must not spawn sub-workers or manage other sessions; the

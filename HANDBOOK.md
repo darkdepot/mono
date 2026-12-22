@@ -78,40 +78,13 @@ outside every worker grant is the trust anchor. A hostile operator is out of sco
 one user on one host.
 See [collection recovery](references/orchestration-delivery.md#delivery-write-barriers).
 
-## Один владелец этапа
+## Один владелец этапа и короткий пакет
 
-Владельца этап узнаёт только из задания запуска. В его сессии следующий этап там же,
-кроме Design. В делегированном проекте
-оркестратор запускает те же этапы агентами Claude Code, отвечает им словами
-с причиной на показанной версии; исключение не действует для Idea и
-в сессии владельца. Идею утверждает владелец словами на дословно показанное описание этапа. Исполнитель-воркер
-(codex-cli, claude-cli) этап не ведёт; агент этапа ведёт и сам пишет/читает обратно
-свои записи Linear. В implement, preflight и ship исполнитель сам пишет и читает
-обратно отчёты, комментарии и статусы своей задачи через Linear MCP. Записи
-оркестратора в задаче доставки описаны в [Delivery Write Barriers](references/orchestration-delivery.md#delivery-write-barriers).
-Этап возвращает запись и выбранный переход. Следующую сессию запускает оркестратор.
+Для ясной идеи одна сессия оркестратора может сама написать короткое решение и задачи реализации с целью, зависимостями, ожидаемым результатом и критериями в Linear, без отдельных агентов на каждый этап и жёсткого маршрута Idea → Research → Discovery → Tech → Handoff. Дополнительный навык (`mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`) открывается только при реальном пробеле в фактах, продуктовом выборе, макете или сложной архитектуре.
 
-Делегирование: в последней записи идеи вне заборов строка «Ведёт оркестратор:
-владелец принёс идею оркестратору <дата>.», повторяемая при переутверждении.
-Слова владельца «веди сам» делегируют проект с комментария проекта, где строка
-«Решение владельца: …» называет объём передачи.
-Без обоих проект ведёт владелец. Только делегирование разрешает
-оркестратору начать Research и работу самому, со стартом `by=orchestrator`:
-Research — причина без второй модели; работа — причина и противовес. `stale`/`legacy-migrate` идеи останавливает
-автономный Research и работу до нового согласия владельца на показанное, подтверждённой записи
-и свежей проверки; старт оркестратора идею не переутверждает.
-Обычному проекту нужен `by=owner`; Handoff спрашивает о старте показанного пакета.
-Прямые слова о передаче оркестратору пишут `by=owner` и передают работу.
+Когда запускается отдельный этап, он сам пишет и читает обратно свои записи Linear. В implement, preflight и ship исполнитель сам пишет и читает обратно отчёты, комментарии и статусы своей задачи через Linear MCP. Записи оркестратора в задаче доставки описаны в [Delivery Write Barriers](references/orchestration-delivery.md#delivery-write-barriers).
 
-Узкий режим «веди до Handoff» (PC-019): строка решения владельца о передаче до
-Handoff в комментарии проекта и строка вне заборов «Ведёт оркестратор до Handoff: <дата>. Старт работ за
-владельцем.». Сказано в сессии этапа без оркестратора — этап пишет такой комментарий
-по `references/owner-dialog.md` и останавливается. Оркестратор ищет метку в проектах
-до Delivery при восстановлении и при каждом выходе из ожидания и ведёт цепочку с
-существующих записей: этапы до Handoff без ответов владельца, утверждения
-`by=orchestrator` с причиной и противовесом, итог каждого этапа владельцу. Handoff
-останавливается на Ready с вопросом о старте; старт только `by=owner`. Поправка
-владельца словами открывает этап заново, прежнее утверждение оркестратора не действует.
+Делегирование: в последней записи идеи вне заборов строка «Ведёт оркестратор: владелец принёс идею оркестратору <дата>.» или слова владельца «веди сам» в комментарии проекта со строкой «Решение владельца: …». Без обоих проект ведёт владелец (`by=owner`). В делегированном проекте оркестратор сам утверждает и даёт старт с причиной (`by=orchestrator`). Узкий режим «веди до Handoff» (PC-019) оставляет старт работ владельцу (`by=owner`). Явный стоп владельца, первые эталоны дизайна и новые правила вкуса всегда остаются за владельцем; его слово открывает любое решение заново.
 Слова наперёд (`references/owner-dialog.md`, PC-016): владелец, утверждая PRD при
 `design=not-needed`, макет или страницу техлида, прямо говорит готовить дальше,
 проверять и передавать в работу. Этап пишет в заборе своего утверждения строку
@@ -186,26 +159,7 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 установок и данные файлов. Если изменился файл, его идентификатор или
 время изменения метаданных, проверка заново вычисляет хеш.
 
-Перед утверждением оркестратора и стартом работ второе мнение проверяет
-текст/версию и причину без подключений владельца. По умолчанию модель другой
-семьи. При совпадении семьи с автором проверка идёт в свежей сессии с пометкой
-«противовес той же семьи». Вердикт, модель и версия идут вне заборов той же
-записи. Только второе мнение проверяет версию Discovery, Design и Tech Evaluation:
-агенты этих этапов вторую модель не запускают; ревью Handoff до записи остаётся.
-При любом размере отмеченные автором возражения «по формулировке» вносятся
-мелкой поправкой без нового круга: «Поправки по формулировке: было → стало»,
-утверждение связано с исправленной версией. Без отметки возражение по сути;
-макеты, ремонт и issue-only проходят общую встречную проверку. Всего до двух
-кругов, второй только по возражениям первого. Новые темы уходят в открытые
-вопросы или наследника. Если согласия нет, оркестратор решает сам и записывает
-причину и несогласие проверяющего в утверждении. PRD и Tech Spec до 15 КБ.
-Команды второй модели: `--ignore-user-config`/`--strict-mcp-config`, Codex также
-`--disable apps --skip-git-repo-check`: без приложений ChatGPT, работают вне git.
-Research: дословная команда без обёрток, всегда передний план, таймаут `600000`;
-Handoff: Bash без фона с тем же таймаутом; проверяющий тем же сообщением в фоне. Владелец получает итог каждого этапа с «Утвердил сам,
-потому что…» и решениями за него первыми. Новые правила вкуса и первые эталоны
-по-прежнему его; его слово открывает утверждение заново. Подробности:
-[общий разговор](references/owner-dialog.md), [политика](references/orchestration-stages.md).
+Второе мнение и независимая встречная проверка (`references/second-voice.md`) добровольны: запускаются только по явному запросу владельца/оркестратора или для спорного решения, никогда как обязательный шлюз перед утверждением, записью пакета (включая одну задачу любого риска) или стартом работ. Обязательные отдельные `mono:review` и `mono:check` перед записью или стартом убраны; при вызове по запросу они работают в режиме отчёта/диагностики без обязательного повторного круга ради записи. Если второе мнение запускалось, вердикт, модель, версия и при совпадении семьи «противовес той же семьи» пишутся вне заборов той же записи. Владелец получает итог делегированного этапа или короткого пакета с «Утвердил сам, потому что…» и решениями за него первыми. Новые правила вкуса, первые эталоны и явный стоп остаются за владельцем. Подробности: [общий разговор](references/owner-dialog.md), [политика](references/orchestration-stages.md).
 
 ## Итог и разговор
 
@@ -349,13 +303,7 @@ Idea. Инициативой проекты не запускаются и не 
 Выпущенный в 0.36.0 этап [mono:tech-evaluation](skills/tech-evaluation/SKILL.md) выбирает одно
 техническое решение по утверждённым идее, исследованию и PRD. Сначала что можно
 не строить и что уже есть, затем минимум, который не придётся переделывать.
-Помощник проверяет настоящие случаи путём продукта, только на чтение. Второе
-мнение проверяет черновики страницы и Tech Spec. В цепочке оркестратора это его
-встречная проверка перед утверждением. По умолчанию модель другой семьи.
-При совпадении семьи с автором проверка идёт в свежей сессии с пометкой
-«противовес той же семьи». Владелец получает одну
-страницу до 130 слов, позицию и вопрос об утверждении и старте Handoff,
-без технических вопросов.
+Помощник и второе мнение добровольны: запускаются по запросу или для спорного/необратимого технического решения (при совпадении семьи с автором — пометка «противовес той же семьи»). Владелец получает одну страницу до 130 слов, позицию и вопрос об утверждении, без технических вопросов.
 
 После Discovery маршрут задаёт одна запись PRD: сначала решение о дизайне,
 затем размер. С экраном — Design, потом Tech Evaluation для среднего/большого
@@ -550,13 +498,9 @@ Research, Discovery, Design и Tech Evaluation сначала находят и�
 [«Задачах этапов»](references/lifecycle.md#задачи-этапов), форма поручения —
 [в шаблоне](templates/stage-task.md). Каждый этап отвечает только за свою задачу.
 
-Discovery: дамп своих чтений по «4. Проверить» Idea с `body` всех комментариев;
-нет сырых ответов MCP — не причина пропуска. До перехода `route` pass и check PASS.
-Handoff: после записи и обратного чтения пакета/задач один вызов `mono:check`
-на `handoff` и `issue` всех задач на таком же дампе; этап выдаёт отчёт проверки
-по шаблону со строкой статуса на каждый режим отдельным сообщением; Ready следующим шагом, только при PASS обоих. Своя сверка не замена, нового круга ревью нет.
+Handoff после записи и обратного чтения пакета/задач переводит проект в Ready (отдельный `mono:check` и предварительное `mono:review` добровольны, по запросу).
 Ready — готовность, не старт: обычный проект и «до Handoff» начинает владелец;
-делегированный — оркестратор с причиной/противовесом. Нет Ready — остаётся Discovery.
+делегированный — оркестратор с причиной (противовес добровольный). Нет Ready — остаётся Discovery.
 Реализация из Ready, старый проект или нет Ready — из Discovery после проверок.
 Крупная правка снимает старт; класс 3 старого пакета возвращает Delivery/Ready в Discovery.
 
@@ -1162,7 +1106,7 @@ A gate proves only its stated boundary. `mono:review` returns quality/risk findi
 
 | Gate | What it proves |
 | --- | --- |
-| Package review and approval | Before writing: one Issue, any risk including tiny, both reviewers in one round; wording fixes without a round, P0/P1 substance fixes rechecked by finder or refuted by source. Multiple Issues retain up to three rounds and tiny advisory/reason. Implementation needs start authorization |
+| Package review and approval | Pre-write `mono:review`, Second Voice and `mono:check` are opt-in at every risk and task count (no mandatory repeat rounds to write); short packages may be written directly in one orchestrator context. Implementation needs start authorization |
 | Pack identity / `gate.mjs start` | Installed pack is compatible under [the versioning rule](references/install.md#compatibility); branch, base and clean worktree match the start request |
 | Start handshake / delivery check | The worker checked snapshot, approvals, resolved findings and context seam; the orchestrator applied/read back lifecycle changes; the updated package is ready for code |
 | `gate.mjs preflight` | Current committed head/merge-base has an authentic receipt with review `clean` or `clean-with-successors` and the worker's verification exit 0 on that head; missing, stale, fabricated, old-format or incomplete evidence fails |
@@ -1401,9 +1345,9 @@ after the merge (`waiting-validation`, a backfill) and a manual PR without attem
 | Role | Responsibility and decision boundary |
 | --- | --- |
 | Owner | Product scope, slicing, design, acceptance of risk, package/start approval and the product deploy block |
-| Orchestrator | One control session per product; inspect, dispatch, monitor, answer technical questions, write and read back its [delivery Issue records](references/orchestration-delivery.md#delivery-write-barriers), launch restricted stage agents and relay their results, and run deploy; each stage agent writes and reads back its own Linear records; never absorb code/preflight/ship |
+| Orchestrator | One control session per product; prepares short task packages directly for clear ideas (or invokes stage skills on a gap), dispatches, monitors, answers technical questions, writes and reads back its [delivery Issue records](references/orchestration-delivery.md#delivery-write-barriers), and runs deploy; never absorbs code/preflight/ship |
 | Delivery worker | One Issue/worktree/context; execute code, local readiness and ship in order; report evidence; write and read back its own Issue comments and statuses through Linear MCP; no other Linear writes, sub-workers, session management or owner questions in AFK mode |
-| Second Voice | Independent approval and pre-write package check on the configured route |
+| Second Voice | Optional independent check on request or for contested decisions |
 | Code reviewer and checker | Read-only review round by [role:code-review](references/model-policy.md#roles) and [role:code-review-checker](references/model-policy.md#roles) with two families by default. The checker rechecks risky P0/P1 findings and urgent managed on-demand bot remarks on either path |
 | PR reviewers and CI | Evaluate the actual PR head; findings and check results become inputs to ship |
 
@@ -2522,10 +2466,7 @@ call in the checked turn, even unfinished, invalidates the conclusion.
 Finished read-only commands exiting nonzero (such as `diff` exit 1 when
 differences are found) are normal results, not tool failures; only real tool
 failures invalidate the run.
-Orchestrator approval and mandatory package writes require an unblocked
-conclusion. After a blocker, a fresh
-check must clear the revised draft. Advisory reviews record how the author
-addressed the blocker.
+Second Voice is opt-in and advisory: an unavailable route or blocker does not hold package writes or approvals unless the owner explicitly asked to wait for it; when run, record how relevant objections were addressed.
 A worker and its code reviewer of one family are allowed; the launch result, its
 `mono.launch` log event and the dispatch ledger line name it (`sameFamilyReview`).
 
@@ -2642,22 +2583,22 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-12.** Name the theme Project in an issue-only Issue and send its shipment update there, so a projectless result still has a visible home — [Theme project](references/issue-only-lane.md#theme-project).
 - **K-13.** Assign new agent-created Project leads and Issue assignees to the acting owner while preserving existing assignments, so created work reaches the owner's lists — [Linear Artifact Rules](references/artifact-rules.md#linear-artifact-rules).
 - **K-14.** Treat project updates as informational closeout results whose absence or failure cannot block delivery or change its verdict, so reporting cannot stop shipment — [Linear Artifact Rules](references/artifact-rules.md#linear-artifact-rules).
-- **K-15.** Turn a raw idea into a Project with a read-back owner approval record and a verified move to Discovery, before PRD, Tech Spec, Issues or code — [Idea exit](references/lifecycle.md#idea).
-- **K-16.** Review record and slicing before writing; one Issue uses a short record with needed Spec decisions in U and references their numbers, both reviewers run one full round at any risk. Wording fixes need no round; P0/P1 substance fixes get finder-only targeted recheck, rejection needs source refutation. Bring one summary with «Начать работу» — [Pre-write package review](references/orchestration-stages.md#pre-write-package-review).
-- **K-17.** Have a fresh Second Voice session review the package draft before its first Linear write when the check is required — [Second Voice](references/orchestration-stages.md#second-voice).
+- **K-15.** Clarify unclear ideas with the owner before delivery; for a clear idea, one orchestrator session may write a short decision and execution Issues directly without separate stage agents, opening extra skills only on a gap — [Order And Statuses](references/lifecycle.md#order-and-statuses).
+- **K-16.** Keep package slicing goal-based with clear dependencies, expected outcome and criteria; pre-write package review (`mono:review handoff`) is opt-in at every risk and task count with no mandatory repeat round to write — [Pre-write package review](references/orchestration-stages.md#pre-write-package-review).
+- **K-17.** Keep Second Voice and independent counterchecks opt-in (on explicit request or for contested decisions), never mandatory before writing or starting work — [Second Voice](references/orchestration-stages.md#second-voice).
 - **K-18.** Decide repository-, Linear- and config-derived implementation details, document structure and risk classification autonomously, but ask about scope, slicing, risk acceptance and design, so routine questions do not consume owner time or seize owner authority — [Autonomy Defaults](references/questioning.md#autonomy-defaults).
 - **K-19.** Require a green Ship certificate bound to the current PR head; prove delivery only through the owner-approved deploy.targets block — [Project Config](HANDBOOK.md#project-config).
 - **K-20.** Grant issue-only delivery only when all nine conditions hold and the exact Issue fingerprint has a verified approval, falling back to Project-first on doubt, so the shortcut cannot bypass its boundary — [Nine eligibility conditions](skills/issue/references/run.md#девять-условий) and [Trust boundary](references/issue-only-lane.md#trust-boundary).
 - **K-21.** Invalidate approval whenever an approved issue-only body changes and obtain new review and fingerprint approval, so the approved text remains the executed contract — [Renewal recovery](skills/issue/references/decisions.md#повторный-вход).
 - **K-22.** Run code review at every risk class with the reviewer resolved by the role policy. The checker pinned at launch rechecks P0/P1 findings on `risky` tasks, urgent PR remarks from any bot (`bot` source) in a managed Greptile on-demand attempt or escalated by `remark-check`, and serious PR remarks named in a task change, on both fast and strict paths. The two roles default to different model families. A same-family pair is allowed. Saving it triggers a warning and the review report marks it «одна семья». See [Roles](references/model-policy.md#roles) and [Review admission](references/review-admission.md#review-admission).
 - **K-23.** Classify work as tiny, standard, deep or risky to set artifact requirements and review depth, treating money, data, access, production and public interfaces as risky domains, so dangerous work cannot pass through a light process — [Risk Classification](references/readiness-gates.md#risk-classification).
-- **K-24.** Require both pre-write package reviewers for a single Issue at every risk, including tiny; multiple Issues keep up to three rounds and tiny advisory with reason. Formal pre-ship review for standard/deep/risky stays unchanged — [Review Gate Policy](references/readiness-gates.md#review-gate-policy).
+- **K-24.** Treat pre-write `mono:review` and separate `mono:check` before start as opt-in diagnostics at every risk class (including single-Issue and tiny/standard/deep/risky), while keeping the owner's explicit stop intact — [Review Gate Policy](references/readiness-gates.md#review-gate-policy).
 - **K-25.** Close an Issue on confirmed merge and keep delivery truth, proof, checker and date in its closeout comment — [Deploy](skills/deploy/SKILL.md#run).
 - **K-26.** Verify user-facing changes live against Issue acceptance after deployment and file defects as immediate out-of-queue hotfixes, and keep unverified results visible in the closed Issue, so automated checks cannot substitute for the user experience — [Deploy](skills/deploy/SKILL.md#run).
 - **K-27.** Include a compact checked/not-checked boundary in every stage result and call uninspected work unverified, so the owner cannot infer unsupported confidence — [Checked / Not Checked](references/human-friendly-output.md#checked--not-checked).
 - **K-28.** Report a stop with completed work, the exact blocking point, unperformed work and the smallest unblock action, so unfinished work cannot be mistaken for ready — [Blocked / Timed-Out Shape](references/human-friendly-output.md#blocked--timed-out-shape).
 - **K-29.** Append only observed facts with actual recording times to the ledger and append corrections instead of rewriting history, so invented history cannot conceal delays — [Mailbox And Ledger](references/orchestration.md#mailbox-and-ledger).
-- **K-30.** Let the delivery worker write and read back its own Issue reports, comments and statuses through Linear MCP. Apply [Delivery Write Barriers](references/orchestration-delivery.md#delivery-write-barriers) for the orchestrator's Issue records. Pre-delivery stage agents write and read back their own records — [Linear Writes](references/worker-contract.md#linear-writes).
+- **K-30.** Let the delivery worker write and read back its own Issue reports, comments and statuses through Linear MCP. Apply [Delivery Write Barriers](references/orchestration-delivery.md#delivery-write-barriers) for the orchestrator's Issue records. Optional pre-delivery stage agents write and read back their own records when invoked — [Linear Writes](references/worker-contract.md#linear-writes).
 - **K-31.** Start every pack change with a Linear Issue before the first edit, so no shortcut evades review and verification — [Change Discipline](AGENTS.md#change-discipline).
 - **K-32.** Update affected checks with behavior changes using structure and named behavior fixtures, keep prose free of pins and agent-only rules free of a second machine encoding, and preserve the four bounded contracts and fingerprints unless explicitly changed, so editorial rewrites stay green while protected invariants remain checked — [Fixture Coupling](AGENTS.md#fixture-coupling).
 - **K-33.** Write Linear artifacts, comments, templates and examples in the configured project language (Russian here), the stages listed in `scripts/russian-stages.mjs` and `references/owner-dialog.md` in Russian, and other skills in English, so the owner can read the artifacts and models can execute the pack consistently — [Source Of Truth](AGENTS.md#source-of-truth).

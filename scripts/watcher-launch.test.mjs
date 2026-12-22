@@ -15,7 +15,9 @@ import {
 } from './test-fixtures/ready-barrier.mjs';
 import { copyPluginFixture } from './plugin-fixture.mjs';
 import { fixtureGitEnv } from './fixtures/workbench.mjs';
-import { ideaDispatchFixture } from './fixtures/idea-dispatch.mjs';
+import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
+import { verifyIdeaArtifact } from './orchestrator/command-state.mjs';
+import { checkIdea, ideaFingerprint } from './idea-gate.mjs';
 import { createHash } from 'node:crypto';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
@@ -68,7 +70,7 @@ function fixture({ mcpServers, mcpChoices } = {}) {
   const entry = () => read(path.join(root, 'workers.json'))[issue];
   const retire = async () => { const e = entry(); if (e?.pid) await stopped(e.pid); atomicJson(path.join(root, 'workers.json'), {}); };
   const cleanup = async () => { await retire(); await reapScratch(scratch, { graceMs: 0 }); catalog.unregister(); fs.rmSync(scratch, { recursive: true, force: true }); };
-  return { scratch, root, pack, repo, evidence, config, choices, issue, run, call, dispatch, entry, retire, cleanup, env };
+  return { scratch, root, pack, repo, evidence, config, choices, snapshot, issue, run, call, dispatch, entry, retire, cleanup, env };
 }
 
 test('Codex MCP launch refuses before registering or spending an attempt', async () => {
@@ -443,4 +445,131 @@ test('AC4 dispatch preserves existing evidence archives', async () => {
     pulse(f.root); pass(f.dispatch());
     assert.deepEqual(fs.readFileSync(archive), bytes); assert.equal(fs.readFileSync(archive + '.sha256', 'utf8').trim(), hash);
   } finally { await f.cleanup(); }
+});
+
+test('MONO-1083 regression(blocker 1): real dispatch accepts short package without mono-idea or Research, and with approved idea without Research', async () => {
+  const shortStart = [
+    'Старт короткого пакета записан: можно начинать MONO-999.',
+    '',
+    'Решение владельца: запускаем короткий пакет.',
+    '',
+    '>>> **Для агента**',
+    '```text',
+    `mono-package: start project=${ideaProjectId} mode=short issues=T1:MONO-999 by=owner`,
+    'approval_status=approved',
+    '```',
+    '>>>',
+  ].join('\n');
+
+  // Case A: short package with NO mono-idea record, NO Research doc, and NO project-brief.md/prd.md/tech-spec.md.
+  const f1 = fixture();
+  try {
+    ideaDispatchFixture(f1.snapshot, f1.issue, i => {
+      i.project.createdAt = '2026-12-22T00:00:00Z';
+      i.approval.createdAt = '2026-12-22T01:00:00Z';
+      i.context.blockedBy = [];
+      i.body = shortStart;
+      i.records.comments = i.records.comments.filter(c => c.id !== 'idea-1');
+    });
+    fs.rmSync(path.join(f1.snapshot, 'prd.md'), { force: true });
+    fs.rmSync(path.join(f1.snapshot, 'tech-spec.md'), { force: true });
+    fs.rmSync(path.join(f1.snapshot, 'project-brief.md'), { force: true });
+    pulse(f1.root);
+    const launched = JSON.parse(pass(f1.dispatch()));
+    const pins = read(launched.pins.file);
+    assert.equal(pins.idea.verdict, 'pass');
+    assert.equal(pins.idea.projectId, ideaProjectId);
+    assert.doesNotThrow(() => verifyIdeaArtifact(pins.idea, f1.issue));
+    assert.equal(fs.existsSync(path.join(launched.snapshot, 'research')), false);
+  } finally { await f1.cleanup(); }
+
+  // Case B: short package WITH an approved mono-idea record and NO Research doc.
+  const f2 = fixture();
+  try {
+    ideaDispatchFixture(f2.snapshot, f2.issue, i => {
+      i.approval.createdAt = '2026-12-22T01:00:00Z';
+      i.context.blockedBy = [];
+      i.body = shortStart;
+    });
+    pulse(f2.root);
+    const launched = JSON.parse(pass(f2.dispatch()));
+    const pins = read(launched.pins.file);
+    assert.equal(pins.idea.verdict, 'pass');
+    assert.equal(pins.idea.recordId, 'idea-1');
+    assert.doesNotThrow(() => verifyIdeaArtifact(pins.idea, f2.issue));
+  } finally { await f2.cleanup(); }
+});
+
+test('MONO-1083 regression(blocker 2): real dispatch on legacy-migrate accepts both old mono-idea-snapshot format and new short/owner start format', async () => {
+  const ideaText = '## Что\n\nКороткий пакет.\n\n## Зачем\n\nБыстрый запуск.\n\n## Образ результата\n\nЗадачи запущены.\n\n## Неизвестные\n\nНет.\n';
+  const researchDoc = { id: 'res-legacy-1', url: 'https://linear.app/document/res-legacy-1', title: 'Исследование', projectId: ideaProjectId };
+  const researchMd = '```mono-research\n' + JSON.stringify({ project: ideaProjectId, outcome: 'ready', reason: '', interface: false }) + '\n```\n';
+
+  // Case A: OLD format on legacy-migrate (start comment carries mono-idea-snapshot + mono-idea: approved).
+  const fOld = fixture();
+  try {
+    const oldStart = [
+      'Старт работ записан.',
+      '',
+      'Решение владельца: запускаем.',
+      '',
+      '````mono-idea-snapshot',
+      ideaText.trimEnd(),
+      '````',
+      '',
+      '```text',
+      `mono-idea: approved project=${ideaProjectId} sha256=${ideaFingerprint(ideaText)}`,
+      `mono-package: start project=${ideaProjectId} record=r1 sha256=${'a'.repeat(64)} issues=T1:MONO-999 research=${researchDoc.id} by=owner`,
+      'approval_status=approved',
+      '```',
+    ].join('\n');
+    const seeded = ideaDispatchFixture(fOld.snapshot, fOld.issue, i => {
+      i.project.createdAt = '2026-10-01T00:00:00Z';
+      i.approval.createdAt = '2026-12-22T01:00:00Z';
+      i.context.blockedBy = [];
+      i.body = oldStart;
+      i.records.comments = i.records.comments.filter(c => c.id !== 'idea-1');
+    });
+    put(path.join(fOld.snapshot, 'research/document.json'), JSON.stringify(researchDoc));
+    put(path.join(fOld.snapshot, 'research/document.md'), researchMd);
+    assert.equal(checkIdea({ mode: 'fresh', project: seeded.project, records: { complete: true, comments: [] }, since: '2026-10-17' }).code, 'legacy-migrate');
+    pulse(fOld.root);
+    const launched = JSON.parse(pass(fOld.dispatch()));
+    assert.doesNotThrow(() => verifyIdeaArtifact(read(launched.pins.file).idea, fOld.issue));
+  } finally { await fOld.cleanup(); }
+
+  // Case B: NEW format on the exact same legacy-migrate project (owner start without mono-idea-snapshot, and short format without Research).
+  for (const [label, withResearch, modeToken] of [
+    ['new-handoff-owner-start', true, `record=r1 sha256=${'a'.repeat(64)} research=${researchDoc.id}`],
+    ['new-short-owner-start', false, 'mode=short'],
+  ]) {
+    const fNew = fixture();
+    try {
+      const newStart = [
+        'Старт работ записан.',
+        '',
+        'Решение владельца: запускаем.',
+        '',
+        '```text',
+        `mono-package: start project=${ideaProjectId} ${modeToken} issues=T1:MONO-999 by=owner`,
+        'approval_status=approved',
+        '```',
+      ].join('\n');
+      const seeded = ideaDispatchFixture(fNew.snapshot, fNew.issue, i => {
+        i.project.createdAt = '2026-10-01T00:00:00Z';
+        i.approval.createdAt = '2026-12-22T01:00:00Z';
+        i.context.blockedBy = [];
+        i.body = newStart;
+        i.records.comments = i.records.comments.filter(c => c.id !== 'idea-1');
+      });
+      if (withResearch) {
+        put(path.join(fNew.snapshot, 'research/document.json'), JSON.stringify(researchDoc));
+        put(path.join(fNew.snapshot, 'research/document.md'), researchMd);
+      }
+      assert.equal(checkIdea({ mode: 'fresh', project: seeded.project, records: { complete: true, comments: [] }, since: '2026-10-17' }).code, 'legacy-migrate', label);
+      pulse(fNew.root);
+      const launched = JSON.parse(pass(fNew.dispatch()));
+      assert.doesNotThrow(() => verifyIdeaArtifact(read(launched.pins.file).idea, fNew.issue), label);
+    } finally { await fNew.cleanup(); }
+  }
 });

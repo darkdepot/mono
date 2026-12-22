@@ -16,13 +16,11 @@ conflicting credible reviews); importance alone is not one.
 
 ## Review Gate Policy
 
-Require review for standard/deep/risky handoff/pre-ship; created/materially rewritten PRD/Spec/Issue; material pre-ship drift/drift-candidate; bug/perf missing repro/baseline/loop; AFK with unresolved judgment; risky domains; or legacy no-spec beyond tiny/low-risk. Tiny/accepted PRD-lite/explicit low-risk no-spec may be advisory with reason. Single-Issue handoff is always required.
-
-Handoff reviews record/Issue drafts against approved PRD before writing or queue: one Issue, any risk, both reviewers in one round; wording fixes need no round, P0/P1 substance fixes an author-only targeted recheck, rejection a source refutation. Multiple Issues: up to three rounds, only tiny advisory skip with reason. Handoff fixes; review reports. Worker mode precedence applies. Issue-only review/check requires only its self-contained contract: standard ready, tiny advisory/reason, no Project/docs.
+Pre-write `mono:review`, Second Voice counterchecks and separate `mono:check` before writing or starting are **opt-in** at every risk (`tiny`, `standard`, `deep`, `risky`) and task count, including single-Issue and issue-only work. Check gaps inline; invoke review/check only on request or for a contested decision, with no mandatory repeat rounds to write. When run, `mono:review` is report-only and `mono:check` is readiness-only; issue-only checks only its self-contained contract.
 
 ## Gate Outcomes
 
-ready = required review/no blockers or owner-applied accepted fixes; advisory-ready = optional skip/non-blocking FYI; needs-fixes = fixes/decisions remain; blocked = artifacts/permissions/context unavailable.
+ready = review ran with no remaining blockers; advisory-ready = opt-in/advisory review or skip with no blocking risk; needs-fixes = fixes/decisions remain; blocked = artifacts/permissions/context unavailable.
 
 ## Tiny Output Profile
 
