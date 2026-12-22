@@ -82,6 +82,7 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
     evidenceLimitSec: positive(config.evidenceLimitSec, pack.evidenceLimitSec, 'evidenceLimitSec'),
     pollSec: positive(config.pollSec, pack.pollSec, 'pollSec'),
     stallSec: positive(config.stallSec, pack.stallSec, 'stallSec'),
+    hangSec: positive(config.hangSec, pack.hangSec, 'hangSec'),
     ackWaitSec: positive(config.ackWaitSec, pack.ackWaitSec, 'ackWaitSec'),
     // The product's full verification needs the host (for example the process table): the collection runs it.
     hostVerification: config.hostVerification ?? pack.hostVerification,

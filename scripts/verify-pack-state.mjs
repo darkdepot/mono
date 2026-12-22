@@ -12,7 +12,7 @@ import { requireCompatiblePack, packLayout, isMain, resolvedLocation, processTab
 const CONTROL_STATES = new Set(["active", "draining", "idle"]);
 const PACK_TREE_KINDS = new Set(["plain", "git", "claude", "codex", "agy"]);
 export const BENCH_ROOT_PREFIX = "mono-bench-";
-const WATCHER_VALUE_FLAGS = new Set(["--root", "--config", "--stall-sec", "--repeat-sec", "--interval-sec", "--idle-sec"]);
+const WATCHER_VALUE_FLAGS = new Set(["--root", "--config", "--stall-sec", "--hang-sec", "--repeat-sec", "--interval-sec", "--idle-sec"]);
 const WATCHER_BOOL_FLAGS = new Set(["--once", "--help", "-h"]);
 
 export function isBenchRoot(dir) {

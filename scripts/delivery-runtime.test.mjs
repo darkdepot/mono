@@ -2051,12 +2051,12 @@ await import(${JSON.stringify(pathToFileURL(watcher).href)});
     const watch = () => pass(run(process.execPath, [runner, '--root', root], checkout, env)).stdout;
     for (let restart = 0; restart < 2; restart++) {
       const output = watch();
-      assert.doesNotMatch(output.split('fixture:before-limit')[0], /EVENT:stall/, 'old log cannot backdate the observation clock');
-      assert.match(output.split('fixture:at-limit')[0], /EVENT:stall.*идёт команда дольше 60 минут/);
+      assert.doesNotMatch(output.split('fixture:before-limit')[0], /EVENT:(stall|long-command)/, 'old log cannot backdate the observation clock');
+      assert.match(output.split('fixture:at-limit')[0], /EVENT:long-command.*идёт команда дольше 60 минут/);
       for (const key of [issue, claudeIssue]) {
-        assert.equal((output.match(new RegExp('EVENT:stall ' + key, 'g')) ?? []).length, 1,
+        assert.equal((output.match(new RegExp('EVENT:long-command ' + key, 'g')) ?? []).length, 1,
           'each transport emits one timeout for the same unfinished command');
-        assert.match(output.split('fixture:at-limit')[0], new RegExp('EVENT:stall ' + key + '.*идёт команда дольше 60 минут'));
+        assert.match(output.split('fixture:at-limit')[0], new RegExp('EVENT:long-command ' + key + '.*идёт команда дольше 60 минут'));
       }
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
@@ -2198,7 +2198,7 @@ await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-w
 `);
     const output = pass(run(process.execPath, [runner, '--root', root], checkout, env)).stdout;
     assert.doesNotMatch(output.split('fixture:minute-59')[0], /EVENT:(stall|dead)/);
-    assert.match(output.split('fixture:minute-59')[1], /EVENT:stall.*идёт команда дольше 60 минут/,
+    assert.match(output.split('fixture:minute-59')[1], /EVENT:long-command.*идёт команда дольше 60 минут/,
       'parallel completion must not renew the original command allowance');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
