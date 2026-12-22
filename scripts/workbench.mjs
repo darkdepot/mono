@@ -1140,7 +1140,10 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
       } else {
         const targetFile = writeCall.input?.file_path;
         try {
-          const onDisk = targetFile ? bytes(targetFile) : null;
+          const canonical = typeof targetFile === 'string' && targetFile
+            ? path.join(fs.realpathSync(path.dirname(targetFile)), path.basename(targetFile))
+            : null;
+          const onDisk = canonical ? bytes(canonical) : null;
           if (onDisk !== String(writeCall.input?.content ?? '')) {
             proposalError = 'файл описания предлагаемого вызова не совпадает с журналом';
           } else {
