@@ -31,7 +31,7 @@ Start: `gate.mjs start --request <file>`; implement handshake.
 Linear: worker-contract Linear Writes.
 
 1. Implement and run targeted checks; publish the code report (`delivery-state.mjs publish`) and post its comment. No broken/unfinished work advances.
-2. Optional Preflight: only when explicitly requested (e.g. deep/risky review or a chosen scenario). When running a requested review round, use `wait-round` and `gate.mjs preflight collect:false` in one foreground command.
+2. Optional Preflight: only when explicitly requested (e.g. deep/risky review or a chosen scenario). When running a requested review round, use `wait-round` and `gate.mjs preflight collect:false` in one foreground command (under `ciVerification`, send `workerVerification` only on CI fallback).
 3. Ship: open/push PR, run `ship-pr.mjs ready` (without waiting for Greptile or a second checks poll) and `gate.mjs ship` against host branch protection and the latest check events on `HEAD`, then build the report from the PR (`ship-pr.mjs report`) without a second Linear write or manual certificate.
 
 Keep context/dispatch between phases.

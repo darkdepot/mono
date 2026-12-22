@@ -2097,7 +2097,6 @@ export async function shipGate(request, { readSnapshot = readShipSnapshot } = {}
   const shipSnapshot = shipPublications.length ? lateShipSnapshot(snapshot, readPrPublications(request.repo, request.number, { includeReviews: true }), {
     publications: shipPublications, receipt: checked, hasWrite: writeAccess(request.repo)
   }) : snapshot;
-  evaluateShip(shipSnapshot, judgment, policy);
   const report = shipReportFromPr({
     repo: request.repo, number: request.number, issue: request.issue ?? preflight?.issue ?? null,
     head: snapshot.head, snapshot: shipSnapshot, targetVerification: target, preflight: proof?.receipt ?? null,
@@ -2108,6 +2107,7 @@ export async function shipGate(request, { readSnapshot = readShipSnapshot } = {}
       scope, head: snapshot.head, preflightReceipt: proof?.receipt ?? null, rules: snapshot.rules, report,
     });
   }
+  evaluateShip(shipSnapshot, judgment, policy);
   return `PR ${request.repo}#${request.number} ready on ${snapshot.head}; ${report.checks.passed}/${report.checks.total} checks passed; merge=${report.mergeState}` +
     (proof ? `; preflight receipt: ${proof.receipt.path}` : '') +
     (target ? '; target verification: passed' : '');

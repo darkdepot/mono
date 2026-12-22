@@ -28,5 +28,5 @@ Read when:
 ## Workflow
 
 1. Run targeted checks or the chosen verification scenario on the current diff; note any unavailable/manual surfaces.
-2. `review round` (optional, when explicitly requested for deep/risky work or on demand): commit, open/push the draft PR via `scripts/ship-pr.mjs open|push`, and run read-only review with [role:code-review](references/model-policy.md#roles) and [role:code-review-checker](references/model-policy.md#roles) via `gate.mjs preflight`.
+2. `review round` (optional, when explicitly requested for deep/risky work or on demand): commit, open/push the draft PR via `scripts/ship-pr.mjs open|push`, and run read-only review with [role:code-review](references/model-policy.md#roles) and [role:code-review-checker](references/model-policy.md#roles) via `gate.mjs preflight` (under `ciVerification`, send `workerVerification` only on CI fallback).
 3. Report concise status (`ready`, `blocked`, `drift-candidate`, or `needs-human`) and proceed to `mono:ship` — no mandatory collector receipt, fixed round count, or separate preflight certificate in Linear is required.

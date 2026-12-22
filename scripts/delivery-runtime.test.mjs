@@ -708,19 +708,11 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
     const unavailable = { ...shipRequest, stateFile: path.join(root, `rules-refuse-${status}.json`), watch: false };
     write(gateRequest, unavailable); write(githubFile, { github, checks, rulesStatus: status });
     assert.ok(shipCall().stdout.includes(`gate ship: fail: GitHub read unavailable (HTTP ${status})`));
-    write(gateRequest, { ...unavailable, stateFile: path.join(root, `rules-recover-${status}.json`), watch: true });
+    write(gateRequest, { ...unavailable, stateFile: path.join(root, `rules-recover-${status}.json`) });
     write(githubFile, { github, checks, rulesStatus: status, rulesFailuresLeft: 1 });
-    assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+    assert.ok(shipCall().stdout.includes(`gate ship: fail: GitHub read unavailable (HTTP ${status})`), 'single-pass Ship fails cleanly without a polling loop');
+    assert.match(pass(shipCall()).stdout, /^gate ship: pass:/, 'subsequent call passes once GitHub recovers');
   }
-  const errorState = path.join(root, "rules-timeout.json");
-  const { evidenceWarnAt: _, ...lastEvidence } = json(shipRequest.stateFile);
-  write(errorState, { ...lastEvidence, startedAt: Date.now() - 7201_000 });
-  write(gateRequest, { ...shipRequest, stateFile: errorState, watch: false });
-  write(githubFile, { github, checks, rulesStatus: 500 });
-  const failedRead = shipCall();
-  assert.match(failedRead.stdout, /GitHub read unavailable/);
-  assert.match(failedRead.stderr, /warning: evidenceLimitSec/);
-  assert.match(json(errorState).pendingReason, /HTTP 500/);
   write(githubFile, { github, checks });
   // A remote base can advance without changing the reviewed diff or PR head.
   const remoteRepo = path.join(root, "base-remote.git");
@@ -750,10 +742,6 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
   const failedFetch = { ...shipRequest, preflight: remotePreflight, stateFile: path.join(root, "fetch-refusal.json"), watch: false };
   write(gateRequest, failedFetch);
   assert.match(shipCall().stdout, /gate ship: fail: base fetch failed/);
-  const fetchWait = { ...failedFetch, config, stateFile: path.join(root, "fetch-pending.json"), watch: false };
-  write(gateRequest, fetchWait);
-  assert.match(shipCall().stdout, /gate ship: fail: base fetch failed/);
-  assert.match(json(fetchWait.stateFile).pendingReason, /base fetch failed/);
   pass(run("git", ["remote", "set-url", "origin", remoteRepo], repo, env));
 
   const advanced = pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
@@ -794,11 +782,7 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
   write(githubFile, { github: { ...github, mergeStateStatus: "UNKNOWN" }, checks });
   assert.match(shipCall().stdout, /fail: mergeability pending/);
   write(githubFile, { github, checks });
-  const clock = json(oneShotState); clock.startedAt = Date.now() - 31_000; delete clock.evidenceWarnAt; write(oneShotState, clock);
-  const afterExpiry = shipCall();
-  assert.match(afterExpiry.stderr, /warning: evidenceLimitSec/);
-  assert.match(afterExpiry.stdout, /current-head evidence quiet period pending/);
-  assert.match(pass(shipCall()).stdout, /gate ship: pass/);
+  assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
 
   const nonBlocking = { ...shipRequest, stateFile: path.join(root, "accepted-red.json"),
     policy: { nonBlockingChecks: [{ name: "validate", reason: "repository accepts this optional check" }] } };
@@ -810,13 +794,14 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
   write(gateRequest, { ...shipRequest, stateFile: path.join(root, "blocked-green.json") });
   write(githubFile, { github: { ...github, mergeStateStatus: "BLOCKED" }, checks });
   assert.match(shipCall().stdout, /gate ship: fail: merge state is not clean/);
+  // Ship evaluates the current PR snapshot in a single read without a polling loop.
   for (const pendingMode of ["empty", "check", "unstable", "unknown", "unknown-green", "blocked"]) {
     write(gateRequest, { ...shipRequest, stateFile: path.join(root, `wait-${pendingMode}.json`) });
     write(githubFile, { github, checks, pendingMode, pendingReads: 1 });
-    assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+    assert.equal(shipCall().status, 1, `single-pass Ship reports pending ${pendingMode} without polling`);
     assert.equal(json(githubFile).pendingReads, 0);
+    assert.match(pass(shipCall()).stdout, /^gate ship: pass:/, `next read passes once ${pendingMode} clears`);
   }
-  // An expired evidence window warns and remains pending until the required evidence arrives.
   for (const state of ["BLOCKED", "UNKNOWN"]) {
     const pendingChecks = state === "UNKNOWN" ? [] : checks.map(c => c.name === "validate" ? { ...c, status: "IN_PROGRESS", conclusion: null } : c);
     write(githubFile, { github: { ...github, mergeStateStatus: state, mergeable: state === "UNKNOWN" ? "UNKNOWN" : "MERGEABLE" }, checks: pendingChecks });
@@ -824,22 +809,12 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
     write(gateRequest, waiting);
     const oneShot = shipCall(); assert.equal(oneShot.status, 1);
     assert.match(oneShot.stdout, /gate ship: fail: (check validate pending on head|checks not created on head)/);
-    const { evidenceWarnAt: _, ...after } = json(waiting.stateFile);
-    write(waiting.stateFile, { ...after, startedAt: Date.now() - 31_000 });
-    const warned = shipCall();
-    assert.match(warned.stderr, /warning: evidenceLimitSec/);
-    assert.doesNotMatch(warned.stdout, /gate ship: pass:/);
   }
   for (const unknown of [{ mergeable: "UNKNOWN" }, { mergeStateStatus: "UNKNOWN" }]) {
     const waiting = { ...shipRequest, stateFile: path.join(root, `complete-${Object.keys(unknown)[0]}.json`), watch: false };
     write(githubFile, { github: { ...github, ...unknown }, checks });
     write(gateRequest, waiting);
     assert.match(shipCall().stdout, /gate ship: fail: mergeability pending/);
-    const { evidenceWarnAt: _, ...after } = json(waiting.stateFile);
-    write(waiting.stateFile, { ...after, startedAt: Date.now() - 31_000 });
-    const warned = shipCall();
-    assert.match(warned.stderr, /warning: evidenceLimitSec/);
-    assert.doesNotMatch(warned.stdout, /gate ship: pass:/);
   }
   write(gateRequest, { ...shipRequest, stateFile: path.join(root, "wait-red.json") });
   write(githubFile, { github, checks: checks.map(c => c.name === "validate" ? { ...c, conclusion: "FAILURE" } : c) });
