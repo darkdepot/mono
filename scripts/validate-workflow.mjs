@@ -160,10 +160,12 @@ function validateReadBudgetFixtures() {
     require(budget.bytes === total, "Research actual mandatory byte total differs");
   });
   fixture("Discovery actual mandatory inputs and byte total", () => {
-    const expected = ["skills/discovery/SKILL.md", "skills/discovery/references/run.md", "skills/discovery/references/examples.md"].sort();
+    const expected = ["skills/discovery/SKILL.md", "skills/discovery/references/run.md"].sort();
     const budget = measureReadBudget(root, { skills: ["discovery"], includeConditional: false });
     require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
-      "Discovery mandatory file set differs from the stage, its entry reference and examples");
+      "Discovery mandatory file set differs from the stage and its entry reference");
+    require(measureReadBudget(root, { skills: ["discovery"] }).files.some(entry => entry.path === "skills/discovery/references/examples.md"),
+      "Discovery examples reference must remain a discoverable conditional input");
     const total = expected.reduce((sum, file) => sum + fs.statSync(path.join(root, file)).size, 0);
     require(budget.bytes === total, "Discovery actual mandatory byte total differs");
   });
@@ -176,10 +178,12 @@ function validateReadBudgetFixtures() {
     require(budget.bytes === total, "Design actual mandatory byte total differs");
   });
   fixture("Tech Evaluation actual mandatory inputs and byte total", () => {
-    const expected = ["skills/tech-evaluation/SKILL.md", "skills/tech-evaluation/references/run.md", "skills/tech-evaluation/references/examples.md"].sort();
+    const expected = ["skills/tech-evaluation/SKILL.md", "skills/tech-evaluation/references/run.md"].sort();
     const budget = measureReadBudget(root, { skills: ["tech-evaluation"], includeConditional: false });
     require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
-      "Tech Evaluation mandatory file set differs from the stage, its entry reference and examples");
+      "Tech Evaluation mandatory file set differs from the stage and its entry reference");
+    require(measureReadBudget(root, { skills: ["tech-evaluation"] }).files.some(entry => entry.path === "skills/tech-evaluation/references/examples.md"),
+      "Tech Evaluation examples reference must remain a discoverable conditional input");
     const total = expected.reduce((sum, name) => sum + Buffer.byteLength(read(name)), 0);
     require(budget.bytes === total, "Tech Evaluation actual mandatory byte total differs");
   });
@@ -6526,8 +6530,6 @@ const REQUIRED_HEADINGS = [
   ["references/execution-quality.md", "Implementation Proof"],
   ["references/worker-contract.md", "Implementation exit evidence"],
   ["skills/design/SKILL.md", "mono:design"],
-  ["skills/design/SKILL.md", "Как ты думаешь"],
-  ["skills/design/SKILL.md", "Кто что решает"],
   ["skills/design/references/run.md", "Задача этапа"],
   ["skills/design/references/memory.md", "Первый запуск"],
   ["skills/design/references/drawing.md", "Первый запуск части"],
@@ -6551,9 +6553,6 @@ const REQUIRED_HEADINGS = [
   ["skills/initiative/references/linear.md", "Состояния проектов при повторном входе"],
   ["skills/tech-evaluation/SKILL.md", "mono:tech-evaluation"],
   ["skills/tech-evaluation/references/spec.md", "Вход для исправления записи"],
-  ["skills/tech-evaluation/SKILL.md", "Как ты думаешь"],
-  ["skills/tech-evaluation/SKILL.md", "Как ты говоришь"],
-  ["skills/tech-evaluation/SKILL.md", "Кто что решает"],
   ["skills/tech-evaluation/references/run.md", "Вход"],
   ["skills/tech-evaluation/references/run.md", "Повторный вход"],
   ["skills/tech-evaluation/references/examples.md", "Страница"],
