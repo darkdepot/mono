@@ -124,7 +124,7 @@ function detectClientFromProcess() {
   return null;
 }
 
-function findSessionInDir(configDir, cwd) {
+function findSessionInDir(configDir, cwd, requested) {
   const dir = path.join(configDir, 'sessions');
   let entries;
   try { entries = fs.readdirSync(dir); }
@@ -145,6 +145,10 @@ function findSessionInDir(configDir, cwd) {
     matches.push({ sessionId: record.sessionId, pid, order: Number.isFinite(started) ? started : mtimeMs, name });
   }
   if (!matches.length) return null;
+  if (requested !== undefined) {
+    const exact = matches.find(match => match.sessionId === requested);
+    if (exact) return exact.sessionId;
+  }
   if (matches.length > 1) {
     const ancestorPids = new Set(readAncestors().map(row => row.pid));
     const owned = matches.filter(match => match.pid !== null && ancestorPids.has(match.pid));
@@ -263,11 +267,8 @@ export function currentSession(configDir, cwd = fs.realpathSync('.'), budget = p
   if (fromEnv) {
     if (!validSessionId(fromEnv)) throw new Error('другая сессия Workbench');
     sessionId = fromEnv;
-  } else if (requested !== undefined) {
-    if (!validSessionId(requested)) throw new Error('другая сессия Workbench');
-    sessionId = requested;
   } else {
-    sessionId = findSessionInDir(configDir, cwd);
+    sessionId = findSessionInDir(configDir, cwd, requested);
   }
   if (!sessionId) throw new Error('нет регистрации сессии процесса Claude');
   checkSession?.(sessionId);
