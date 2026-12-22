@@ -8,7 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, remarkCheckEscalates, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, runInvocation, subscriptionStatus, reviewGit, MAX_ANSWER_BYTES, ROUND_LIMIT, RECHECK_ROUND, binaryObjectsSummary } from './code-review.mjs';
+import net from 'node:net';
+import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, remarkCheckEscalates, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, runInvocation, ROLE_STALL_NOTIFY_SEC, subscriptionStatus, reviewGit, MAX_ANSWER_BYTES, ROUND_LIMIT, RECHECK_ROUND, binaryObjectsSummary } from './code-review.mjs';
 import { processTable, readJson, requiredPairings, validateModels, digest, REVIEW_PRODUCER } from './runtime.mjs';
 import { reviewHistory, roundOutcome, validatePreflight } from './gate.mjs';
 import { scoreCheckerProbes } from './code-review-eval.mjs';
@@ -237,17 +238,181 @@ test('MONO-716 role close never signals an empty, reused, foreign or unverified 
   }
  }
 
- // 6. Timeout while child is still live (unreaped): SIGKILL IS sent even if ps fails.
+ // 6. Host interruption while child is still live (unreaped): SIGKILL IS sent even if ps fails.
  {
   const signals = [];
   const realKill = process.kill.bind(process);
   const kill = t.mock.method(process, 'kill', (target, sig) => { signals.push([target, sig]); return realKill(target, sig); });
-  await assert.rejects(
-   runInvocation(role('setInterval(() => {}, 1000)'), '', 150, { readProcessTable: () => { throw new Error('ps unavailable'); } }),
-   /timeout/
-  );
+  const controller = new AbortController();
+  const readyFile = path.join(root, 'interrupt-ready');
+  const script = `require('node:fs').writeFileSync(${JSON.stringify(readyFile)}, 'ok'); setInterval(() => {}, 1000);`;
+  const running = runInvocation(role(script), '', 10_000, {
+   readProcessTable: () => { throw new Error('ps unavailable'); },
+   signal: controller.signal,
+  });
+  for (let i = 0; i < 100 && !fs.existsSync(readyFile); i++) await new Promise(resolve => setTimeout(resolve, 20));
+  controller.abort();
+  await assert.rejects(running, err => err.interrupted === true && /review interrupted/.test(err.message));
   kill.mock.restore();
-  assert.ok(signals.some(([target, sig]) => target < 0 && sig === 'SIGKILL'), 'timeout while live must still kill group');
+  assert.ok(signals.some(([target, sig]) => target < 0 && sig === 'SIGKILL'), 'host interruption while live must kill group');
+ }
+});
+
+test('MONO-1087: live review progresses past 600 s and 1800 s without abort, notifies after 1800 s without progress, and stops on host interrupt (fake clock)', async t => {
+ assert.equal(ROLE_STALL_NOTIFY_SEC, 1800);
+ const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1087-review-'));
+ t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+ const createFakeClock = () => {
+  let time = 0, nextId = 1, arms = 0;
+  const timers = new Map();
+  const waiters = [];
+  const notifyArms = () => { while (waiters.length && waiters[0].target <= arms) waiters.shift().resolve(); };
+  return {
+   now: () => time,
+   setTimer: (fn, ms) => {
+    const id = nextId++;
+    timers.set(id, { at: time + ms, fn });
+    arms += 1;
+    notifyArms();
+    return id;
+   },
+   clearTimer: id => { timers.delete(id); },
+   waitForArm: target => arms >= target ? Promise.resolve() : new Promise(resolve => { waiters.push({ target, resolve }); waiters.sort((a, b) => a.target - b.target); }),
+   advance: ms => {
+    const target = time + ms;
+    while (true) {
+     let soonest = null;
+     for (const [id, entry] of timers) if (entry.at <= target && (!soonest || entry.at < soonest.entry.at)) soonest = { id, entry };
+     if (!soonest) break;
+     timers.delete(soonest.id);
+     time = soonest.entry.at;
+     soonest.entry.fn();
+    }
+    time = target;
+   },
+  };
+ };
+ const startControlledChild = async (name, extraOnStart = '') => {
+  let client = null;
+  let onConnect;
+  const connected = new Promise(resolve => { onConnect = resolve; });
+  const server = net.createServer(socket => { client = socket; onConnect(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  t.after(() => server.close());
+  const script = `
+   const net = require('node:net');
+   ${extraOnStart}
+   const sock = net.connect(${port}, '127.0.0.1');
+   let buf = '';
+   sock.on('data', chunk => {
+    buf += chunk;
+    for (const line of buf.split('\\n')) {
+     if (line === 'tick') process.stdout.write('progress\\n');
+     else if (line === 'done') { process.stdout.write('final\\n'); sock.end(); process.exit(0); }
+    }
+    buf = buf.endsWith('\\n') ? '' : buf.slice(buf.lastIndexOf('\\n') + 1);
+   });
+  `;
+  const invocation = { command: process.execPath, args: ['-e', script], cwd: scratch, env: { PATH: process.env.PATH } };
+  return {
+   invocation,
+   ready: connected,
+   send: cmd => client.write(`${cmd}\n`),
+  };
+ };
+
+ // 1. Long progressing review (> 600 s and > 1800 s total) never aborts and never emits a stall warning.
+ {
+  const clock = createFakeClock(), notices = [];
+  const ctl = await startControlledChild('progress');
+  const running = runInvocation(ctl.invocation, '', ROLE_STALL_NOTIFY_SEC * 1000, {
+   stallSec: ROLE_STALL_NOTIFY_SEC,
+   onStall: info => notices.push(info),
+   now: clock.now,
+   setTimer: clock.setTimer,
+   clearTimer: clock.clearTimer,
+  });
+  await ctl.ready;
+  await clock.waitForArm(1);
+  clock.advance(700_000); // Past the old 600 s wall-clock abort.
+  assert.equal(notices.length, 0);
+  ctl.send('tick');
+  await clock.waitForArm(2);
+  clock.advance(700_000); // 1400 s elapsed total.
+  assert.equal(notices.length, 0);
+  ctl.send('tick');
+  await clock.waitForArm(3);
+  clock.advance(700_000); // 2100 s elapsed total (> 1800 s total, only 700 s since last progress).
+  assert.equal(notices.length, 0);
+  ctl.send('done');
+  const res = await running;
+  assert.equal(res.stdout, 'progress\nprogress\nfinal\n');
+  assert.equal(res.stallNotifications, 0);
+  assert.equal(notices.length, 0);
+ }
+
+ // 2. Silent review notifies at 1800 s without progress, stays alive, and can still finish later.
+ {
+  const clock = createFakeClock(), notices = [];
+  const ctl = await startControlledChild('silent');
+  const running = runInvocation(ctl.invocation, '', ROLE_STALL_NOTIFY_SEC * 1000, {
+   stallSec: ROLE_STALL_NOTIFY_SEC,
+   onStall: info => notices.push(info),
+   now: clock.now,
+   setTimer: clock.setTimer,
+   clearTimer: clock.clearTimer,
+  });
+  await ctl.ready;
+  await clock.waitForArm(1);
+  clock.advance(1_799_000);
+  assert.equal(notices.length, 0);
+  clock.advance(1_000); // 1800 s without progress -> notify, do not kill.
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].silentSec, 1800);
+  assert.equal(notices[0].count, 1);
+  assert.doesNotThrow(() => process.kill(notices[0].pid, 0), 'silent process stays alive after stall notice');
+  clock.advance(1_800_000); // Another 1800 s silent -> second notice, still alive.
+  assert.equal(notices.length, 2);
+  assert.equal(notices[1].count, 2);
+  ctl.send('done');
+  const res = await running;
+  assert.equal(res.stdout, 'final\n');
+  assert.equal(res.stallNotifications, 2);
+ }
+
+ // 3. Host interruption kills the detached process group cleanly (even after a stall notice).
+ {
+  const clock = createFakeClock(), notices = [], controller = new AbortController();
+  const grandFile = path.join(scratch, 'grand.pid');
+  const ctl = await startControlledChild('interrupt', `
+   const { spawn } = require('node:child_process');
+   const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+   require('node:fs').writeFileSync(${JSON.stringify(grandFile)}, String(g.pid));
+   g.unref();
+  `);
+  const running = runInvocation(ctl.invocation, '', ROLE_STALL_NOTIFY_SEC * 1000, {
+   stallSec: ROLE_STALL_NOTIFY_SEC,
+   onStall: info => notices.push(info),
+   signal: controller.signal,
+   now: clock.now,
+   setTimer: clock.setTimer,
+   clearTimer: clock.clearTimer,
+  });
+  await ctl.ready;
+  await clock.waitForArm(1);
+  clock.advance(1_800_000);
+  assert.equal(notices.length, 1);
+  controller.abort();
+  await assert.rejects(running, err => err.interrupted === true && /review interrupted/.test(err.message));
+  const grandPid = Number(fs.readFileSync(grandFile, 'utf8').trim());
+  t.after(() => { try { process.kill(grandPid, 'SIGKILL'); } catch {} });
+  let alive = true;
+  for (let i = 0; i < 40 && alive; i++) {
+   try { process.kill(grandPid, 0); await new Promise(resolve => setTimeout(resolve, 25)); }
+   catch (error) { if (error.code === 'ESRCH') alive = false; }
+  }
+  assert.equal(alive, false, 'host interruption kills grandchild in detached process group');
  }
 });
 // Authored control-flow fixture, not live danger gold. C33 removes this label to test legacy unknowns.
@@ -377,7 +542,7 @@ test('remark check: a fresh read-only pass on the checker engine confirms or sen
  const calls=[];const runRole=async request=>{calls.push(request);return {response:{completed:true,verdicts:[{id:'B1',verdict:'confirmed',weight:'P3',harm:false,reason:'summary only'},{id:'T2',verdict:'needs-fix',weight:'P1',harm:false,reason:'name misleads'}]},elapsedMs:5,usage:null};};
  const result=await runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks,packRoot},{runRole});
  assert.equal(calls.length,1);assert.equal(calls[0].role,'remark-check');assert.equal(calls[0].route.engine,resolveReviewRoles({},packRoot)['code-review-checker'].engine);
- assert.match(calls[0].prompt,/^Сроки помощника .*срок 600 с.*\n\n# PR remark check/u);assert.match(calls[0].prompt,/Greptile summary/);
+ assert.match(calls[0].prompt,/^Сроки помощника .*уведомление о тишине 1800 с.*\n\n# PR remark check/u);assert.match(calls[0].prompt,/Greptile summary/);
  assert.deepEqual(result.verdicts.map(v=>[v.verdict,v.weight,v.harm]),[['confirmed','P3',false],['needs-fix','P1',false]]);
  assert.deepEqual(result.remarks,remarks.map(remark=>({id:remark.id,digest:remarkDigest(remark),decision:remark.decision})));assert.equal(result.head,f.request.head);
  // MONO-889: weight P0..P3 and harm (data/money/security/irreversible) are required and enforced fail-closed.
@@ -725,7 +890,7 @@ test('AE1: completed covered clean first round stops without checker and prints 
  assert.equal(record.outcome,'clean');assert.equal(record.rounds.length,1);assert.equal(runner.calls.length,1);
  for(const field of ['Проверено:','Найдено:','Осталось:','Можно идти дальше'])assert.ok(formatReviewReport(record).includes(field));
  assert.equal(record.round.costs[0].usage.input_tokens,12);
- assert.match(runner.calls[0].prompt, /^Сроки помощника .*срок 600 с.*попытки нет/u);
+ assert.match(runner.calls[0].prompt, /^Сроки помощника .*уведомление о тишине 1800 с.*попытки нет/u);
 });
 test('MONO-684 reviewer and checker receive the delivery attempt and its round', async t => {
   const f = fixture(t), runner = responder({ findings: [sample], verdicts: [verdict()] });
@@ -734,7 +899,7 @@ test('MONO-684 reviewer and checker receive the delivery attempt and its round',
   assert.notEqual(result.outcome, 'not-reviewed');
   assert.deepEqual([...new Set(runner.calls.map(call => call.role))], ['code-review', 'code-review-checker']);
   for (const { prompt } of runner.calls)
-    assert.match(prompt, /^Сроки помощника .*срок 600 с.*2026-01-01T00:00:00.000Z.*попытка 2 из 3, круг 2 из 2/u);
+    assert.match(prompt, /^Сроки помощника .*уведомление о тишине 1800 с.*2026-01-01T00:00:00.000Z.*попытка 2 из 3, круг 2 из 2/u);
 });
 test('C1: checker instructions forbid visible damage and downstream safeguards as danger exemptions within 4 KiB',()=>{
  const prompt=fs.readFileSync(path.join(packRoot,'skills/code-review/checker.md'),'utf8');

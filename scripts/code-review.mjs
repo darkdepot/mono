@@ -9,7 +9,6 @@ import { fileURLToPath } from 'node:url';
 import { digest, atomicJson, readJson, processStart, processStartEpoch, processTable, resolveRole, reviewFamilies, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 export { NETWORK_SIGNS };
 import { ensureClaudeLogin, claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
-import { acquireHostSlot, SLOT_POLL_MS } from './host-slots.mjs';
 import { CODEX_REVIEW_TOOL_OVERRIDES, decodeChildBytes, seedCodexModelCache, writeCodexReviewCatalog } from './codex-review-tools.mjs';
 
 import { namesRemark } from './pr-publications.mjs';
@@ -553,8 +552,25 @@ async function markReviewerStopped(file, reviewer, readProcessTable) {
     atomicJson(file, started);
   });
 }
-export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeoutMs / 1000, readProcessTable = () => processTable({ commands: false }), signal = null } = {}) {
+export function runInvocation(
+  invocation,
+  prompt,
+  stallNotifyMs = ROLE_STALL_NOTIFY_SEC * 1000,
+  {
+    stallSec = stallNotifyMs / 1000,
+    readProcessTable = () => processTable({ commands: false }),
+    onStall = info => console.error(`warning: review role silent for ${info.silentSec} s (no progress); still running`),
+    signal = null,
+    now = () => Date.now(),
+    setTimer = setTimeout,
+    clearTimer = clearTimeout,
+  } = {},
+) {
   return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true }));
+        return;
+      }
       // MONO-542: under a collector's check the role starts behind a release token, like the gate itself: the group
       // leader waits for "go" and only then starts the role executable, so a reviewer runs only once it is recorded.
       const processes = process.env.MONO_REVIEW_PROCESSES_FILE;
@@ -564,9 +580,9 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
         : spawn(invocation.command, invocation.args, { cwd: invocation.cwd, env: invocation.env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
       const stdout = [], stderr = [];
       let reviewer;
-      // timedOut: the role timer fired; outputLimit: the role wrote more than its output bounds. Both kill the role.
-      let stdoutBytes = 0, stderrBytes = 0, timedOut = false, outputLimit = false, interrupted = false, unregistered = null;
-      let exited = false, groupEmptied = false;
+      // MONO-1087: live review roles are never killed on total wall time; stall notifications warn after 1800 s without output.
+      let stdoutBytes = 0, stderrBytes = 0, outputLimit = false, interrupted = false, unregistered = null;
+      let exited = false, groupEmptied = false, stallNotifications = 0, lastProgressAt = now();
       const groupDisposition = () => {
         let rows;
         try { rows = readProcessTable(); } catch { return 'unconfirmed'; }
@@ -585,23 +601,45 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
         if (state !== 'live') return;
         try { process.kill(-child.pid, 'SIGKILL'); } catch {}
       };
-      const interrupt = () => { interrupted = true; kill(); };
+      let stallTimer = null, drain = null;
+      const armStall = () => {
+        if (stallTimer !== null) { clearTimer(stallTimer); stallTimer = null; }
+        if (exited || interrupted || !Number.isFinite(stallNotifyMs) || stallNotifyMs <= 0) return;
+        stallTimer = setTimer(() => {
+          stallTimer = null;
+          if (exited || interrupted) return;
+          stallNotifications += 1;
+          const silentMs = Math.max(0, now() - lastProgressAt);
+          try { onStall?.({ silentMs, silentSec: stallSec, count: stallNotifications, pid: child.pid }); } catch {}
+          armStall();
+        }, stallNotifyMs);
+      };
+      const markProgress = () => {
+        lastProgressAt = now();
+        armStall();
+      };
+      const interrupt = () => { interrupted = true; if (stallTimer !== null) { clearTimer(stallTimer); stallTimer = null; } kill(); };
       process.once('SIGINT', interrupt); process.once('SIGTERM', interrupt);
       if (signal?.aborted) interrupt();
       else signal?.addEventListener?.('abort', interrupt, { once: true });
-      let drain;
-      const cleanup = () => { clearTimeout(timer); clearTimeout(drain); process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt); signal?.removeEventListener?.('abort', interrupt); };
-      const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
+      const cleanup = () => {
+        if (stallTimer !== null) { clearTimer(stallTimer); stallTimer = null; }
+        clearTimeout(drain);
+        process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt);
+        signal?.removeEventListener?.('abort', interrupt);
+      };
+      armStall();
       // A helper outside the role's group may keep its pipes open after it exits: close them shortly after exit.
       // Check once on exit whether the group is already empty/reused so a later drain never touches a reused PGID,
       // while surviving descendants (and grandchildren they spawn after leader exit) are still killed on drain/close.
       child.once('exit', () => {
         exited = true;
+        if (stallTimer !== null) { clearTimer(stallTimer); stallTimer = null; }
         if (Number.isSafeInteger(child.pid) && child.pid > 1 && groupDisposition() === 'stopped') groupEmptied = true;
         drain = setTimeout(() => { kill(); child.stdout.destroy(); child.stderr.destroy(); }, 5000);
       });
-      child.stdout.on('data', data => { stdoutBytes += data.length; if (stdoutBytes > 16 * 1024 * 1024) { outputLimit = true; kill(); } else stdout.push(data); });
-      child.stderr.on('data', data => { stderrBytes += data.length; if (stderrBytes > 1024 * 1024) { outputLimit = true; kill(); } else stderr.push(data); });
+      child.stdout.on('data', data => { if (data.length) markProgress(); stdoutBytes += data.length; if (stdoutBytes > 16 * 1024 * 1024) { outputLimit = true; kill(); } else stdout.push(data); });
+      child.stderr.on('data', data => { if (data.length) markProgress(); stderrBytes += data.length; if (stderrBytes > 1024 * 1024) { outputLimit = true; kill(); } else stderr.push(data); });
       child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(new Error('role process input failed')); });
       child.once('error', () => { cleanup(); reject(new Error('role process could not start')); });
       child.once('close', async code => { cleanup();
@@ -618,11 +656,11 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
         // A missed observation or write leaves the original registration and role result intact.
         if (reviewer) await markReviewerStopped(processes, reviewer, readProcessTable).catch(() => {});
         try {
-          const result = { stdout: decodeChildBytes(Buffer.concat(stdout)), stderr: decodeChildBytes(Buffer.concat(stderr)) };
+          const result = { stdout: decodeChildBytes(Buffer.concat(stdout)), stderr: decodeChildBytes(Buffer.concat(stderr)), stallNotifications };
           if (interrupted) throw Object.assign(new Error('review interrupted; role process group stopped'), { rawAnswer: result.stdout });
-          const exceeded = timedOut || outputLimit;
-          if (code !== 0 || exceeded) throw Object.assign(new Error(`role failed (${timedOut ? `timeout after ${limitSec} s` : outputLimit ? 'output limit' : code}); no response admitted`),
-            { rawAnswer: result.stdout, stderrText: result.stderr, exceeded, timedOut, outputLimit, processFailure: true, infra: exceeded ? null : streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr) });
+          const exceeded = outputLimit;
+          if (code !== 0 || exceeded) throw Object.assign(new Error(`role failed (${outputLimit ? 'output limit' : code}); no response admitted`),
+            { rawAnswer: result.stdout, stderrText: result.stderr, exceeded, timedOut: false, outputLimit, processFailure: true, infra: exceeded ? null : streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr) });
           resolve(result);
         } catch (error) { error.interrupted = interrupted; reject(error); }
       });
@@ -642,7 +680,7 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
       child.stdin.end(prompt);
     });
 }
-async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs = ROLE_TIMEOUT_SEC * 1000, limitSec = timeoutMs / 1000, ensureLogin = ensureClaudeLogin, login: checked = null, grants = [], makeScratch = prefix => decisionScratch(prefix, grants), signal = null }) {
+async function executeRole({ role, route, prompt, worktree, packRoot, stallNotifyMs = ROLE_STALL_NOTIFY_SEC * 1000, stallSec = stallNotifyMs / 1000, onStall, signal = null, ensureLogin = ensureClaudeLogin, login: checked = null, grants = [], makeScratch = prefix => decisionScratch(prefix, grants) }) {
   if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
   // A Claude role first gets a fresh login: on the host an expiring one is refreshed, in the worker sandbox it is only read.
   // A relaunch after a forced refresh reuses that refresh's result instead of checking again.
@@ -667,7 +705,7 @@ async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs 
       throw error;
     }
     if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
-    const result = await runInvocation(invocation, prompt, timeoutMs, { limitSec, signal });
+    const result = await runInvocation(invocation, prompt, stallNotifyMs, { stallSec, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}) });
     captured = result.stdout; capturedErr = result.stderr;
     const rejected = modelFallbackError(role, route, observeServedModels(boundary, captured));
     if (rejected) throw rejected;
@@ -1057,19 +1095,12 @@ export function checkerBatches(findings, promptFor, limit = CHECKER_BATCH_FINDIN
     return Array.from({ length: Math.ceil(items.length / limit) }, (_, index) => items.slice(index * limit, (index + 1) * limit));
   }).flatMap(fit);
 }
-// MONO-494: every role call (reviewer, checker, remark check, each group and the retry) has the same
-// fixed limit, the OpenAI and Anthropic SDK default; it is not configurable. secondMs only scales seconds in tests.
-export const ROLE_TIMEOUT_SEC = 600;
-const roleTimeout = secondMs => ({ timeoutMs: ROLE_TIMEOUT_SEC * secondMs, limitSec: ROLE_TIMEOUT_SEC });
-// MONO-507: every role launch first takes a machine-wide host slot. The wait comes before the role's timer, its
-// duration and its sleep check, so it never counts toward a timeout, a role's time or host-slept; a stopping signal
-// during the wait rejects it as interrupted, so a queued role never launches after Ctrl-C.
-const inHostSlot = async (role, secondMs, launch, signal = null) => {
-  const slot = await acquireHostSlot({ label: `review ${role}`, pollMs: Math.max(20, SLOT_POLL_MS * secondMs / 1000), ...(signal ? { signal } : {}) });
-  try { return await launch(); } finally { slot.release(); }
-};
+// MONO-1087: live review roles are not aborted by a total wall-clock timer; notify only after 1800 s without progress,
+// and run without waiting on host-slots. secondMs scales seconds in tests.
+export const ROLE_STALL_NOTIFY_SEC = 1800;
+const roleStall = secondMs => ({ stallNotifyMs: ROLE_STALL_NOTIFY_SEC * secondMs, stallSec: ROLE_STALL_NOTIFY_SEC });
 // The only round boundary. Callers persist/sign the returned record; manual mode only prints it.
-export async function runReviewRound(input, { runRole = executeRole, ensureLogin: baseLogin = ensureClaudeLogin, promptLimits = {}, clock = systemClock, load = hostLoad, secondMs = 1000, groupStore = null, pause = pauseFor, signal = null } = {}) {
+export async function runReviewRound(input, { runRole = executeRole, ensureLogin: baseLogin = ensureClaudeLogin, promptLimits = {}, clock = systemClock, load = hostLoad, secondMs = 1000, groupStore = null, pause = pauseFor, onStall, signal = null } = {}) {
   const { worktree, head, base, contract, risk = 'standard', config = {}, packRoot = runtimePackRoot(), ownFragment = null } = input;
   // MONO-518: the task's own release fragment is always inside its scope: a finding there is never out of contract.
   const ownScope = finding => !!ownFragment && finding?.file === ownFragment;
@@ -1081,7 +1112,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
   // MONO-483: facts for diagnosis, not a threshold: host load at the start and end of the round and whether the host slept.
   const gap = (wall, mono) => (clock.wall() - wall) - (clock.mono() - mono) > SLEEP_GAP_MS;
   const roundWall = clock.wall(), roundMono = clock.mono(), loadStart = load();
-  const timing = () => helperTiming({ start: roundWall, delivery: input.delivery, seconds: ROLE_TIMEOUT_SEC }) + '\n\n';
+  const timing = () => helperTiming({ start: roundWall, delivery: input.delivery, stallSeconds: ROLE_STALL_NOTIFY_SEC }) + '\n\n';
   const timingBytes = promptSize(timing()) + 16; // The elapsed minutes can grow while roles queue.
   const host = () => ({ start: loadStart, end: load(), slept: gap(roundWall, roundMono) });
   // roleFailure: the round stopped because a role failed both attempts (not on coverage, input size or the tree).
@@ -1128,7 +1159,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     const identity = treeIdentity(worktree);
     const roles = resolveReviewRoles(config, packRoot, input.roles);
     reviewPair = roles['code-review'].engine === roles['code-review-checker'].engine ? 'одна семья' : null;
-    const timeout = roleTimeout(secondMs);
+    const stall = roleStall(secondMs);
     // Groups run in parallel: login checks and refreshes of one round run one at a time.
     let loginChain = Promise.resolve();
     const serialLogin = options => { const next = loginChain.then(() => options === undefined ? baseLogin() : baseLogin(options)); loginChain = next.catch(() => {}); return next; };
@@ -1281,11 +1312,8 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
         let started, wall, mono, result, answered = false;
         try {
           if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
-          result = await inHostSlot(role, secondMs, () => {
-            if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
-            started = Date.now(); wall = clock.wall(); mono = clock.mono();
-            return runRole({ role, route: roles[role], worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...timeout, ...(login ? { login } : {}), grants, ...(signal ? { signal } : {}) });
-          }, signal);
+          started = Date.now(); wall = clock.wall(); mono = clock.mono();
+          result = await runRole({ role, route: roles[role], worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...stall, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}), ...(login ? { login } : {}), grants });
           answered = true;
           costs.push({ ...cost, attempt, elapsedMs: result?.elapsedMs ?? null, usage: result?.usage ?? null, boundary: result?.boundary ?? null });
           const parsed = parse(result?.response, attempt);
@@ -1611,9 +1639,9 @@ export const remarkCheckEscalates = (remark, checks = [], { heads = null, base =
       (verdict.harm === true || ['P0', 'P1'].includes(verdict.weight)));
   });
 };
-export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin = ensureClaudeLogin, promptLimits = {}, secondMs = 1000 } = {}) {
+export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin = ensureClaudeLogin, promptLimits = {}, secondMs = 1000, onStall, signal } = {}) {
   const start = Date.now();
-  const timing = () => helperTiming({ start, delivery: input.delivery, seconds: ROLE_TIMEOUT_SEC }) + '\n\n';
+  const timing = () => helperTiming({ start, delivery: input.delivery, stallSeconds: ROLE_STALL_NOTIFY_SEC }) + '\n\n';
   const { worktree, head, base, remarks = [], config = {}, packRoot = runtimePackRoot() } = input;
   requireValue(path.isAbsolute(worktree ?? '') && /^[a-f0-9]{40}$/.test(head) && /^[a-f0-9]{40}$/.test(base), 'absolute worktree and immutable head/base required');
   requireValue(Array.isArray(remarks) && remarks.length > 0 && remarks.length <= 100, 'remarks required');
@@ -1630,7 +1658,7 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
   requireValue(remarkGit(['rev-parse', 'HEAD']).trim() === head && !remarkGit(['status', '--porcelain=v1', '--untracked-files=all']).trim(), 'remark check requires the clean pinned HEAD');
   requireValue(remarkGit(['merge-base', base, head]).trim() === base, 'base must be an ancestor of the checked head');
   const route = resolveReviewRoles(config, packRoot, input.roles)['code-review-checker'];
-  const timeout = roleTimeout(secondMs);
+  const stall = roleStall(secondMs);
   const files = remarkGit(['diff', '--name-only', '--no-renames', '-z', base, head, '--'], { checkIndex: false }).split('\0').filter(Boolean);
   const grants = [worktree, ...workerGrants(input.root), ...(input.workerWritableRoots ?? [])];
   decisionRoots(grants);
@@ -1652,7 +1680,7 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
       const fitted = fitBinaryObjects(exported.binaryObjects, binary, limit - promptSize(bare));
       return buildRemark(payload, fitted ? { binaryObjects: fitted } : {});
     };
-    const launch = (prompt, login) => inHostSlot('remark-check', secondMs, () => runRole({ role: 'remark-check', route, worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...timeout, ...(login ? { login } : {}), grants }));
+    const launch = (prompt, login) => runRole({ role: 'remark-check', route, worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...stall, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}), ...(login ? { login } : {}), grants });
     const run = async prompt => {
       requireValue(promptSize(prompt) <= limit, `remark-check input of ${promptSize(prompt)} bytes is over the ${route.engine} input limit of ${limit} bytes`);
       // Only a login failure is retried here: one login refresh, one relaunch.

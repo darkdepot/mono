@@ -28,7 +28,105 @@ const packRoot = boundPackRoot() ?? path.resolve(import.meta.dirname, '..');
 const kinds = ['code', 'linear', 'web'];
 const hosts = ['claude-code', 'codex'];
 const shortClaudeModel = /^(sonnet|opus|haiku)$/u;
-const SECOND_VOICE_TIMEOUT_MS = 600_000;
+export const SECOND_VOICE_STALL_NOTIFY_SEC = 1800;
+const SECOND_VOICE_STALL_NOTIFY_MS = SECOND_VOICE_STALL_NOTIFY_SEC * 1000;
+
+export function runSecondVoiceProcess(
+  command,
+  args,
+  {
+    cwd,
+    env,
+    input = '',
+    stallNotifyMs = SECOND_VOICE_STALL_NOTIFY_MS,
+    stallSec = stallNotifyMs / 1000,
+    maxBuffer = 16 * 1024 * 1024,
+    onStall = info => console.error(`warning: second-voice silent for ${info.silentSec} s (no progress); still running`),
+    signal = null,
+    now = () => Date.now(),
+    setTimer = setTimeout,
+    clearTimer = clearTimeout,
+  } = {},
+) {
+  return new Promise(resolve => {
+    if (signal?.aborted) {
+      resolve({ status: null, signal: 'SIGTERM', stdout: '', stderr: '', error: null, interrupted: true, stallNotifications: 0 });
+      return;
+    }
+    const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const stdout = [], stderr = [];
+    let stdoutBytes = 0, stderrBytes = 0, exited = false, interrupted = false, interruptedSignal = null, outputLimit = false;
+    let stallNotifications = 0, lastProgressAt = now(), stallTimer = null, drain = null, settled = false;
+    const killGroup = () => {
+      if (!Number.isSafeInteger(child.pid) || child.pid <= 1) return;
+      try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+    };
+    const armStall = () => {
+      if (stallTimer !== null) { clearTimer(stallTimer); stallTimer = null; }
+      if (exited || interrupted || !Number.isFinite(stallNotifyMs) || stallNotifyMs <= 0) return;
+      stallTimer = setTimer(() => {
+        stallTimer = null;
+        if (exited || interrupted) return;
+        stallNotifications += 1;
+        const silentMs = Math.max(0, now() - lastProgressAt);
+        try { onStall?.({ silentMs, silentSec: stallSec, count: stallNotifications, pid: child.pid }); } catch {}
+        armStall();
+      }, stallNotifyMs);
+    };
+    const markProgress = () => { lastProgressAt = now(); armStall(); };
+    const onSigInt = () => interrupt('SIGINT');
+    const onSigTerm = () => interrupt('SIGTERM');
+    const onAbort = () => interrupt('SIGTERM');
+    const interrupt = sig => {
+      if (interrupted) return;
+      interrupted = true;
+      interruptedSignal = sig;
+      if (stallTimer !== null) { clearTimer(stallTimer); stallTimer = null; }
+      if (!exited) killGroup();
+    };
+    const cleanup = () => {
+      if (stallTimer !== null) { clearTimer(stallTimer); stallTimer = null; }
+      clearTimeout(drain);
+      process.removeListener('SIGINT', onSigInt);
+      process.removeListener('SIGTERM', onSigTerm);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const finish = value => { if (settled) return; settled = true; cleanup(); resolve(value); };
+    process.once('SIGINT', onSigInt);
+    process.once('SIGTERM', onSigTerm);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    armStall();
+    child.once('exit', () => {
+      exited = true;
+      if (stallTimer !== null) { clearTimer(stallTimer); stallTimer = null; }
+      drain = setTimeout(() => { killGroup(); child.stdout.destroy(); child.stderr.destroy(); }, 5000);
+    });
+    child.stdout.on('data', data => {
+      if (data.length) markProgress();
+      stdoutBytes += data.length;
+      if (stdoutBytes > maxBuffer) { outputLimit = true; if (!exited) killGroup(); }
+      else stdout.push(data);
+    });
+    child.stderr.on('data', data => {
+      if (data.length) markProgress();
+      stderrBytes += data.length;
+      if (stderrBytes > maxBuffer) { outputLimit = true; if (!exited) killGroup(); }
+      else stderr.push(data);
+    });
+    child.stdin.on('error', () => {});
+    child.once('error', error => finish({ status: null, signal: null, stdout: '', stderr: '', error, interrupted, stallNotifications }));
+    child.once('close', (code, exitSignal) => finish({
+      status: interrupted || outputLimit ? null : code,
+      signal: interrupted ? interruptedSignal : exitSignal,
+      stdout: Buffer.concat(stdout).toString('utf8'),
+      stderr: Buffer.concat(stderr).toString('utf8'),
+      error: outputLimit ? Object.assign(new Error('maxBuffer exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }) : null,
+      interrupted,
+      stallNotifications,
+    }));
+    child.stdin.end(input);
+  });
+}
 
 export function definitionParts(text) {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/u.exec(text);
@@ -525,7 +623,7 @@ function claudePrintFailure(result, launchArgs) {
   return result.status !== 0 ? `Claude Code вернул код ${result.status}` : 'Claude Code не вернул итог запуска';
 }
 
-function runClaudePrint(route, options, args, prefix = '', permissions = null) {
+async function runClaudePrint(route, options, args, prefix = '', permissions = null) {
   assertDirectLaunchAllowed({ packRoot });
   const env = Object.fromEntries(subscriptionEnv.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
   env[BOUND_PACK_ENV] = boundPackRoot() ?? packRoot;
@@ -540,11 +638,19 @@ function runClaudePrint(route, options, args, prefix = '', permissions = null) {
   const log = fs.openSync(options.log, 'wx', 0o600);
   const id = randomUUID();
   const printArgs = ['-p', '--verbose', '--output-format', 'stream-json', '--session-id', id, '--effort', route.effort, ...args];
-  const timeout = route.role === 'second-voice' ? SECOND_VOICE_TIMEOUT_MS : 300_000;
   let result;
   try {
-    result = spawnSync('claude', printArgs, { cwd: options.cwd, env, input: launchTiming(options, timeout) + prefix + prompt, encoding: 'utf8',
-      timeout, maxBuffer: 16 * 1024 * 1024 });
+    if (route.role === 'second-voice') {
+      const input = launchTiming(options, { stallSeconds: SECOND_VOICE_STALL_NOTIFY_SEC }) + prefix + prompt;
+      result = await runSecondVoiceProcess('claude', printArgs, {
+        cwd: options.cwd, env, input, stallNotifyMs: SECOND_VOICE_STALL_NOTIFY_MS, stallSec: SECOND_VOICE_STALL_NOTIFY_SEC,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+    } else {
+      const timeout = 300_000;
+      result = spawnSync('claude', printArgs, { cwd: options.cwd, env, input: launchTiming(options, timeout) + prefix + prompt, encoding: 'utf8',
+        timeout, maxBuffer: 16 * 1024 * 1024 });
+    }
     fs.writeFileSync(log, result.stdout ?? '');
   } finally {
     fs.closeSync(log);
@@ -655,13 +761,14 @@ function codexArguments(route, catalogFile, sandbox) {
     ...U1_CODEX_FEATURES.flatMap(name => ['--disable', name])];
 }
 
-function launchTiming(options, timeout) {
+function launchTiming(options, timing) {
   const { 'work-started': start, 'delivery-root': root, 'delivery-issue': issue } = options;
   const delivery = root && issue ? deliveryTiming(root, issue) : undefined;
-  return helperTiming({ start, delivery, seconds: timeout / 1000, round: Number(options.round), limit: Number(options['round-limit']) }) + '\n\n';
+  const budget = typeof timing === 'object' && timing !== null ? timing : { seconds: timing / 1000 };
+  return helperTiming({ start, delivery, ...budget, round: Number(options.round), limit: Number(options['round-limit']) }) + '\n\n';
 }
 
-function runCodexVoice(route, options) {
+async function runCodexVoice(route, options) {
   assertDirectLaunchAllowed({ packRoot });
   const { cwd, log, grants = [] } = options;
   // The persisted copy of the rollout and the stream are evidence too.
@@ -678,8 +785,11 @@ function runCodexVoice(route, options) {
   const fd = fs.openSync(log, 'wx', 0o600);
   let result;
   try {
-    result = spawnSync('codex', args, { cwd, env, input: launchTiming(options, SECOND_VOICE_TIMEOUT_MS) + conclusionInstructions + prompt, encoding: 'utf8',
-      timeout: SECOND_VOICE_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 });
+    const input = launchTiming(options, { stallSeconds: SECOND_VOICE_STALL_NOTIFY_SEC }) + conclusionInstructions + prompt;
+    result = await runSecondVoiceProcess('codex', args, {
+      cwd, env, input, stallNotifyMs: SECOND_VOICE_STALL_NOTIFY_MS, stallSec: SECOND_VOICE_STALL_NOTIFY_SEC,
+      maxBuffer: 16 * 1024 * 1024,
+    });
     fs.writeFileSync(fd, result.stdout ?? '');
   } finally { fs.closeSync(fd); }
   const { events, ...proof } = verifyCodexExecution(result, route, env, log);
@@ -825,8 +935,8 @@ async function runSecondVoice(options) {
   protectedInput(prompt, 'second-voice --prompt', grants);
   const invocation = { ...options, grants, cwd: decisionScratch('mono-second-voice-', grants), log, prompt };
   try {
-    const { result, ...proof } = mode === 'codex-cli' ? runCodexVoice(route, invocation)
-      : runClaudePrint(route, invocation, ['--model', route.model, '--safe-mode', '--setting-sources', '',
+    const { result, ...proof } = mode === 'codex-cli' ? await runCodexVoice(route, invocation)
+      : await runClaudePrint(route, invocation, ['--model', route.model, '--safe-mode', '--setting-sources', '',
         '--strict-mcp-config', '--mcp-config', emptyMcpConfig, '--no-chrome', '--disable-slash-commands',
         '--permission-mode', 'dontAsk', '--tools', 'Read,Glob,Grep', '--allowedTools', 'Read', 'Glob', 'Grep',
         '--json-schema', JSON.stringify(conclusionSchema)], conclusionInstructions);

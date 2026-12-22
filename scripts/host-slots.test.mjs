@@ -8,7 +8,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { hostRunPool, acquireHostSlot, hostSlotsDir, hostSlotCount, HOST_SLOTS_DEFAULT } from './host-slots.mjs';
 import { tryDescriptorLock } from './runtime.mjs';
-import { runReviewRound } from './code-review.mjs';
+import { runReviewRound, runRemarkCheck } from './code-review.mjs';
 import { installReviewClis } from './test-fixtures/review-clis.mjs';
 
 // MONO-507: a machine-wide limit on heavy work shared by every orchestrator on the host.
@@ -118,7 +118,7 @@ test('a process stopped by SIGTERM runs the slot\'s stop action, releases its sl
   assert.equal(fs.existsSync(stopped), true, 'the work the slot covered was stopped first');
 });
 
-test('a review role waits for a slot outside its time limit and is reviewed, not timed out', async t => {
+test('MONO-1087: review rounds and remark checks run without waiting on held host slots', async t => {
   const worktree = scratch(t), dir = scratch(t), bin = scratch(t);
   const git = (...args) => execFileSync('git', args, { cwd: worktree, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git('init', '-q'); git('config', 'user.email', 'fixture@example.test'); git('config', 'user.name', 'Fixture');
@@ -128,16 +128,21 @@ test('a review role waits for a slot outside its time limit and is reviewed, not
   const saved = { PATH: process.env.PATH, MONO_HOST_SLOTS_DIR: process.env.MONO_HOST_SLOTS_DIR, MONO_HOST_SLOTS: process.env.MONO_HOST_SLOTS };
   t.after(() => Object.assign(process.env, saved));
   Object.assign(process.env, { PATH: `${bin}${path.delimiter}${saved.PATH}`, MONO_HOST_SLOTS_DIR: dir, MONO_HOST_SLOTS: '2' });
-  // Both slots held by another orchestrator for longer than the role's limit (600 s scaled to 600 ms).
+  // Keep every host slot held for the entire review and remark-check run.
   const holders = [await acquireHostSlot({ dir, count: 2 }), await acquireHostSlot({ dir, count: 2 })];
-  const released = setTimeout(() => holders.forEach(holder => holder.release()), 1500);
-  t.after(() => clearTimeout(released));
-  const started = Date.now();
+  t.after(() => holders.forEach(holder => holder.release()));
+  const beforeFiles = fs.readdirSync(dir).sort();
   const record = await runReviewRound({ worktree, head, base, contract: 'Return only nonnegative numbers.', packRoot }, { ensureLogin: async () => ({ status: 'fresh' }), secondMs: 1 });
-  assert.ok(Date.now() - started >= 1400, 'the round waited for the slots');
   assert.notEqual(record.outcome, 'not-reviewed', JSON.stringify(record.failures));
-  assert.deepEqual(record.failures.filter(failure => failure.role), [], 'no role failed on the wait');
-  assert.deepEqual(fs.readdirSync(dir), [], 'the roles released their slots');
+  assert.deepEqual(record.failures.filter(failure => failure.role), [], 'no role failed while all host slots were held');
+  const remark = await runRemarkCheck({
+    worktree, head, base, packRoot,
+    remarks: [{ id: 'B1', source: 'bot', title: 'Note', body: 'Summary', urgent: false, head, decision: 'informational', evidence: 'No change requested.' }],
+  }, {
+    runRole: async () => ({ response: { completed: true, verdicts: [{ id: 'B1', verdict: 'confirmed', weight: 'P3', harm: false, reason: 'summary' }] }, elapsedMs: 1, usage: null }),
+  });
+  assert.equal(remark.verdicts[0].verdict, 'confirmed');
+  assert.deepEqual(fs.readdirSync(dir).sort(), beforeFiles, 'review path does not touch held host slots');
 });
 
 test('a paused reclaimer never moves a replacement even briefly or admits a second owner', async t => {
