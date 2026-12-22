@@ -43,6 +43,7 @@ import {
   readRegularFile,
 } from './workbench-publication.mjs';
 import { finalizeWorkbenchPublication } from './workbench-install.mjs';
+import { landingRecords } from './orchestrator/command-state.mjs';
 
 const TARGET_PROGRAMS = new Set(['node', 'claude', 'codex']);
 const MODEL_PROGRAMS = new Set(['claude', 'codex']);
@@ -282,23 +283,13 @@ function createProductAttemptState(productRoot) {
       if (!loadedLanded) {
         loadedLanded = true;
         landed = new Set();
-        const addRecord = rec => {
-          if (typeof rec?.issue === 'string' && Number.isInteger(rec?.attempt) && rec.attempt > 0) {
-            landed.add(`${rec.issue}-a${rec.attempt}`);
-          }
-        };
-        const pending = readOptionalJson(path.join(productRoot, 'landing/pending-install.json'));
-        if (Array.isArray(pending)) pending.forEach(addRecord);
-        const installedDir = path.join(productRoot, 'landing/installed');
-        if (stat(installedDir)?.isDirectory()) {
-          try {
-            for (const name of fs.readdirSync(installedDir)) {
-              if (!name.endsWith('.json')) continue;
-              const batch = readOptionalJson(path.join(installedDir, name));
-              if (Array.isArray(batch?.records)) batch.records.forEach(addRecord);
+        try {
+          for (const rec of landingRecords(productRoot)) {
+            if (typeof rec?.issue === 'string' && Number.isInteger(rec?.attempt) && rec.attempt > 0) {
+              landed.add(`${rec.issue}-a${rec.attempt}`);
             }
-          } catch { /* ignore unreadable installed archive */ }
-        }
+          }
+        } catch { /* ignore unreadable/malformed landing records */ }
       }
       return landed;
     },
@@ -467,9 +458,10 @@ export function inspectAttemptReviewRound(productRoot, attemptName, {
   readProcessTable = null,
   productState = null,
   getRows = null,
+  skipClosedCheck = false,
 } = {}) {
   const holders = [];
-  if (isAttemptClosed(productRoot, attemptName, productState)) return holders;
+  if (!skipClosedCheck && isAttemptClosed(productRoot, attemptName, productState)) return holders;
   const attemptDir = path.join(productRoot, 'consumed', attemptName);
   const rowsReader = getRows ?? createProcessTableReader(readProcessTable);
 
@@ -640,6 +632,7 @@ export function findReviewRoundHolders({
         readProcessTable,
         productState,
         getRows,
+        skipClosedCheck: true,
       });
       if (!roundHolders.length) continue;
       holders.push(...roundHolders);
@@ -809,7 +802,6 @@ function collectExemptions({
             .map(e => e.name);
         } catch { attempts = []; }
         for (const attemptName of attempts) {
-          if (isAttemptClosed(productRoot, attemptName, productState)) continue;
           const colFile = path.join(consumed, attemptName, 'collector.json');
           if (!stat(colFile)) continue;
           try {
