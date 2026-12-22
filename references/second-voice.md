@@ -49,6 +49,10 @@ The JSON carries the `verdict`, objections in `conclusion`, model and session
 evidence. Exit 0 accompanies `approve`. A `block` returns exit 1 and names the
 role, model and blocker on stderr. A launch refusal or incomplete answer
 returns nonzero with a reason on stderr and empty stdout.
+Inside a read-only Codex check, finished commands exiting nonzero — including
+`diff` exit 1 ("differences found") and empty searches — are normal results,
+not tool failures; only real tool failures (such as `diff` exit > 1, launch
+failure, an unfinished command or a broken tool call) fail the check.
 An observed Codex helper call, including an unfinished call, returns
 «второе мнение вызвало помощника» with empty stdout. The call leaves the
 mandatory check without a conclusion.
