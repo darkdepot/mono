@@ -188,10 +188,12 @@ function validateReadBudgetFixtures() {
     require(budget.bytes === total, "Tech Evaluation actual mandatory byte total differs");
   });
   fixture("Handoff actual mandatory inputs and byte total", () => {
-    const expected = ["skills/handoff/SKILL.md", "skills/handoff/references/run.md", "skills/handoff/references/examples.md"].sort();
+    const expected = ["skills/handoff/SKILL.md", "skills/handoff/references/run.md"].sort();
     const budget = measureReadBudget(root, { skills: ["handoff"], includeConditional: false });
     require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
-      "Handoff mandatory file set differs from the stage, its entry reference and examples");
+      "Handoff mandatory file set differs from the stage and its entry reference");
+    require(measureReadBudget(root, { skills: ["handoff"] }).files.some(entry => entry.path === "skills/handoff/references/examples.md"),
+      "Handoff examples reference must remain a discoverable conditional input");
     const total = expected.reduce((sum, file) => sum + fs.statSync(path.join(root, file)).size, 0);
     require(budget.bytes === total, "Handoff actual mandatory byte total differs");
   });
