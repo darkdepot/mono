@@ -291,6 +291,7 @@ const steps = [
   { id: "agent-launch", weight: [8, 7, 10, 46, 10, 50, 26, 25, 18, 6, 11, 5, 11, 13, 8, 8, 10, 4, 5, 8, 16, 9, 10, 19, 9], shards: 25, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
   { id: "idea-gates", weight: [8, 12, 13], shards: 3, label: "node --test idea gate fixtures", cmd: "node", cmdArgs: ["--test", "scripts/idea-gate.test.mjs", "scripts/idea-record.test.mjs", "scripts/research-gate.test.mjs", "scripts/tech-gate.test.mjs", "scripts/initiative-gate.test.mjs", "scripts/route-gate.test.mjs", "scripts/design-gate.test.mjs", "scripts/polish-gate.test.mjs"] },
   { id: "watcher-launch", weight: [12, 21, 6, 9, 9], shards: 5, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
+  { id: "orchestrator-control", weight: 1, label: "node --test orchestrator control", cmd: "node", cmdArgs: ["--test", "scripts/control.test.mjs"] },
   // Run the installed command scenarios immediately. In the delivery group
   // Node queued this file behind shorter files even on an otherwise idle host.
   { id: "orchestrator-commands", weight: [10, 6, 6, 44, 3, 12, 6, 2, 38, 29], shards: 10, label: "node --test orchestrator commands", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-commands.test.mjs"] },
