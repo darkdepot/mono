@@ -4,7 +4,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test from './test-fixtures/shard.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   atomicJson,

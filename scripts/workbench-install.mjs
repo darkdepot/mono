@@ -344,7 +344,7 @@ export function installBindings(location, multi, previous = contents(location.fi
 
 // The release cache passed tag/tree verification. Use its renderer, including
 // its defaults and templates, even on a downgrade from a newer installer.
-function build(location, places, version, expected, restoring, previous) {
+function build(location, places, version, expected, restoring, previous, initialEntries = null) {
   const { root, home } = location;
   const realHome = fs.realpathSync(home);
   const ownerRoot = restoring ? (restoring.productRoot ?? null) : location.productRoot;
@@ -360,7 +360,7 @@ function build(location, places, version, expected, restoring, previous) {
   // product must not prevent recovery of the previous set.
   const entries = multi ? (restoring
     ? restoring.products.map(row => row.binding)
-    : registrations(path.join(root, 'workbench/products.json'))) : [null];
+    : initialEntries ?? registrations(path.join(root, 'workbench/products.json'))) : [null];
   const products = entries.map(binding => ({ binding, profiles: {} }));
   for (const { name: profile, dir } of profiles) {
     const pinned = location.profiles.find(p => p.dir === dir);
@@ -694,20 +694,24 @@ export async function registerAntigravityPackRoot({ root, home, expected, plugin
 
 export function publishWorkbench(location, journal, persist, places, expected, pubOptions = {}) {
   requireState(!(pubOptions?.revokedRights?.length), 'рабочий корень не принимает отзыв прав кандидата');
-  const settings = () => {
+  const readSettings = () => {
     const entries = expected.tree.has('scripts/workbench-products.mjs')
       ? registrations(path.join(location.root, 'workbench/products.json')) : [];
     const profileList = contents(path.join(location.root, PROFILES_FILE));
     const roots = [...new Set([...(location.productRoot ? [location.productRoot] : []), ...entries.map(row => row.productRoot)])];
-    return canonical([entries, profileList, ...roots.map(dir => {
-      const config = path.join(dir, CONFIG_FILE);
-      return [readJson(config), choicesBeside(config)];
-    })]);
+    return {
+      entries,
+      snapshot: canonical([entries, profileList, ...roots.map(dir => {
+        const config = path.join(dir, CONFIG_FILE);
+        return [readJson(config), choicesBeside(config)];
+      })]),
+    };
   };
-  const initial = settings();
+  const { entries: initialEntries, snapshot: initial } = readSettings();
+  const settings = () => readSettings().snapshot;
   const supported = expected.tree.has('scripts/workbench-install.mjs');
   journal.agents = location.profiles;
-  const { bundles, ready } = supported ? build(location, places, expected.version, expected, null, JSON.parse(journal.previous)) : { bundles: [], ready: null };
+  const { bundles, ready } = supported ? build(location, places, expected.version, expected, null, JSON.parse(journal.previous), initialEntries) : { bundles: [], ready: null };
   if (Object.hasOwn(journal, 'target')) {
     requireState(canonical(journal.target) === canonical(ready), 'при продолжении изменилась сборка');
     for (const row of creations(location, journal)) removeOwned(row, row.temp);
@@ -1178,7 +1182,7 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
   if (!expected && !profile && options.allowVersionSelection) {
     try {
       const budget = processBudget();
-      if (workbenchClient('оркестратор', budget) !== ANTIGRAVITY_PROFILE) {
+      if (workbenchClient('оркестратор', budget) === 'claude') {
         const configDir = sessionDirectory(home);
         const live = currentSession(configDir, cwd, budget);
         if (typeof live === 'string' && live) {

@@ -16,6 +16,7 @@ import {
   checkReleaseStatus,
   compareSemver,
   parseFailedChecks,
+  probeReleaseCi,
   publishPackRelease,
   pushGitEnv,
   readAndValidateReleaseRecord,
@@ -722,4 +723,341 @@ test("MONO-908 S9 bootstrap: verify on a host with no product-catalogs.json regi
   });
   assert.notEqual(badRes.status, 0, "symlinked product-catalogs.json must fail closed");
   assert.match(badRes.stdout + badRes.stderr, /without symlinks|regular file/i);
+});
+
+test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + host-only checks, validates provenance/consumers, never silently re-runs full verify, and supports --full", async t => {
+  const f = makeRepo(t);
+  const stdCmd = { command: "node", args: ["scripts/verify.mjs"] };
+  const writeMonoCommit = (version, { extraFiles = {}, ciCheck = "validate" } = {}) => {
+    const config = {
+      schemaVersion: 1,
+      projectName: "Mono Fixture",
+      linearTeam: "Mono",
+      languages: { linear: "Russian", repo: "English" },
+      deploy: { targets: [{ kind: "pack" }] },
+      qa: { beforeMerge: false },
+      landing: { validation: { check: ciCheck, timeoutSec: 1800 } },
+      orchestration: {
+        dispatch: { verification: stdCmd },
+        delivery: { releaseVerification: true, ciVerification: { check: ciCheck, waitSec: 3600 } },
+      },
+    };
+    fs.mkdirSync(path.join(f.repo, ".agents"), { recursive: true });
+    atomicJson(path.join(f.repo, ".agents/mono-workflow.config.json"), config);
+    fs.writeFileSync(path.join(f.repo, "VERSION"), `${version}\n`);
+    for (const [rel, content] of Object.entries(extraFiles)) {
+      const full = path.join(f.repo, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    }
+    f.git(f.repo, "add", ".");
+    f.git(f.repo, "commit", "-qm", `release ${version}`);
+    return { sha: f.git(f.repo, "rev-parse", "HEAD"), tree: f.git(f.repo, "rev-parse", "HEAD^{tree}") };
+  };
+
+  const r1 = writeMonoCommit("1.0.0", { extraFiles: { "scripts/verify.mjs": "console.log('full');\n" } });
+  const stubHost = () => {
+    const seen = [];
+    const runHost = async (spec, _repo, head, evidenceRoot, collectionId, pinsFile, onMarker) => {
+      seen.push(spec);
+      openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
+      return { command: spec.command, args: spec.args, host: true, head, exitCode: 0 };
+    };
+    return { seen, runHost };
+  };
+  const makeCiGh = ({ checkRuns = new Map(), pulls = new Map(), gitCommits = new Map(), workflowRuns = new Map(), jobLogs = new Map(), statuses = new Map(), failCheckRuns = false } = {}) => {
+    const calls = [];
+    const gh = args => {
+      calls.push(args);
+      const endpoint = args.find(arg => arg.startsWith("repos/")) ?? "";
+      const crMatch = /^repos\/[^/]+\/[^/]+\/commits\/([a-f0-9]{40})\/check-runs/.exec(endpoint);
+      if (crMatch) {
+        if (failCheckRuns) throw new Error("HTTP 503 GitHub API unavailable");
+        const val = checkRuns.get(crMatch[1]);
+        if (typeof val === "function") return JSON.stringify(val());
+        const list = val ?? [];
+        return JSON.stringify({ total_count: list.length, check_runs: list });
+      }
+      const wfMatch = /^repos\/[^/]+\/[^/]+\/actions\/runs\/(\d+)$/.exec(endpoint);
+      if (wfMatch) {
+        const entry = workflowRuns.get(Number(wfMatch[1]));
+        if (!entry) throw new Error("HTTP 404 workflow run not found");
+        return JSON.stringify(entry);
+      }
+      const logMatch = /^repos\/[^/]+\/[^/]+\/actions\/jobs\/(\d+)\/logs$/.exec(endpoint);
+      if (logMatch) {
+        const text = jobLogs.get(Number(logMatch[1]));
+        if (text === undefined) throw new Error("HTTP 404 job logs not found");
+        return text;
+      }
+      const pullsMatch = /^repos\/[^/]+\/[^/]+\/commits\/([a-f0-9]{40})\/pulls$/.exec(endpoint);
+      if (pullsMatch) return JSON.stringify(pulls.get(pullsMatch[1]) ?? []);
+      const gitCommitMatch = /^repos\/[^/]+\/[^/]+\/git\/commits\/([a-f0-9]{40})$/.exec(endpoint);
+      if (gitCommitMatch) {
+        const entry = gitCommits.get(gitCommitMatch[1]);
+        if (!entry) throw new Error("HTTP 404 commit not found");
+        return JSON.stringify(entry);
+      }
+      const statusRead = /^repos\/[^/]+\/[^/]+\/commits\/([a-f0-9]{40})\/status$/.exec(endpoint);
+      if (statusRead) {
+        const list = statuses.get(statusRead[1]) ?? [];
+        return JSON.stringify({ state: list.length ? list[0].state : "pending", statuses: list, total_count: list.length, sha: statusRead[1] });
+      }
+      const statusWrite = /^repos\/[^/]+\/[^/]+\/statuses\/([a-f0-9]{40})$/.exec(endpoint);
+      if (statusWrite && args.includes("POST")) {
+        const fields = {};
+        for (let i = 0; i < args.length; i++) {
+          if (args[i] === "-f" && args[i + 1]) {
+            const idx = args[i + 1].indexOf("=");
+            fields[args[i + 1].slice(0, idx)] = args[i + 1].slice(idx + 1);
+          }
+        }
+        const entry = { id: calls.length, ...fields, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+        statuses.set(statusWrite[1], [entry]);
+        return JSON.stringify(entry);
+      }
+      throw new Error(`unexpected gh call: ${args.join(" ")}`);
+    };
+    return { gh, calls, statuses };
+  };
+
+  // 1. Green push CI on the commit itself -> runs host-only (macOnly + mono + noSlot), writes shared CI+host provenance accepted by publishPackRelease.
+  const h1 = stubHost();
+  const gh1 = makeCiGh({
+    checkRuns: new Map([[r1.sha, [{
+      id: 101, name: "validate", status: "completed", conclusion: "success", head_sha: r1.sha,
+      completed_at: "2026-12-22T05:00:00Z", app: { slug: "github-actions" },
+      details_url: "https://github.com/example/mono/actions/runs/9001/job/101",
+    }]]]),
+    workflowRuns: new Map([[9001, {
+      id: 9001, path: ".github/workflows/validate.yml", event: "push", head_branch: "main",
+      head_sha: r1.sha, head_commit: { id: r1.sha, tree_id: r1.tree }, status: "completed", conclusion: "success", run_attempt: 1,
+      html_url: "https://github.com/example/mono/actions/runs/9001",
+      head_repository: { full_name: "example/mono" },
+    }]]),
+  });
+  const res1 = await verifyPackRelease({ root: f.root, repo: f.repo, commit: r1.sha, githubRepo: "example/mono", runHost: h1.runHost, gh: gh1.gh, env: f.env });
+  assert.equal(res1.ok, true);
+  assert.equal(h1.seen.length, 1);
+  assert.equal(h1.seen[0].macOnly, true);
+  assert.equal(h1.seen[0].mono, true);
+  assert.equal(h1.seen[0].noSlot, true);
+  assert.equal(res1.record.ci.repo, "example/mono");
+  assert.equal(res1.record.ci.commit, r1.sha);
+  assert.equal(res1.record.ci.tree, r1.tree);
+  assert.equal(res1.record.ci.scope, "full");
+  assert.equal(res1.record.ci.event, "push");
+  assert.equal(res1.record.ci.runId, 101);
+  assert.equal(res1.record.ci.runAttempt, 1);
+  assert.equal(res1.record.host.platform, process.platform);
+  assert.equal(res1.record.host.result, "green");
+  assert.equal(res1.record.host.exitCode, 0);
+  assert.ok(Number.isFinite(res1.record.phases.ciMs) && Number.isFinite(res1.record.phases.hostMs) && Number.isFinite(res1.record.phases.totalMs));
+  const pub1 = publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.0.0", commit: r1.sha, githubRepo: "example/mono", gh: gh1.gh, env: f.env });
+  assert.equal(pub1.ok, true);
+  assert.match(pub1.status.description, /CI \(validate #101\)/);
+
+  // 1b. When GitHub API is temporarily unavailable, verifyPackRelease reuses the existing valid green record instead of re-running full verify!
+  const h1Reuse = stubHost();
+  const ghDown = makeCiGh({ failCheckRuns: true });
+  const reused1 = await verifyPackRelease({ root: f.root, repo: f.repo, commit: r1.sha, githubRepo: "example/mono", runHost: h1Reuse.runHost, gh: ghDown.gh, env: f.env });
+  assert.equal(reused1.ok, true);
+  assert.equal(reused1.reused, true);
+  assert.equal(h1Reuse.seen.length, 0);
+
+  // 2. Green pull_request CI on a linked PR commit whose verified merge commit has the EXACT SAME tree
+  //    AND full scope in its validate job log (even if the last commit only edited a doc file) -> accepted!
+  const r2 = writeMonoCommit("1.0.1", { extraFiles: { "docs/note.md": "last commit doc edit\n" } });
+  const sameTreeCommit = f.git(f.repo, "commit-tree", r2.tree, "-p", r1.sha, "-m", "PR head before squash");
+  const verifiedMergeSha = "a".repeat(40);
+  const h2 = stubHost();
+  const gh2 = makeCiGh({
+    checkRuns: new Map([
+      [r2.sha, [{ id: 201, name: "validate", status: "in_progress", conclusion: null, head_sha: r2.sha, completed_at: null }]],
+      [sameTreeCommit, [{
+        id: 202, name: "validate", status: "completed", conclusion: "success", head_sha: sameTreeCommit,
+        completed_at: "2026-12-22T05:01:00Z", app: { slug: "github-actions" },
+        details_url: "https://github.com/example/mono/actions/runs/9002/job/202",
+      }]],
+    ]),
+    workflowRuns: new Map([[9002, {
+      id: 9002, path: ".github/workflows/validate.yml", event: "pull_request", head_branch: "sasha/release",
+      head_sha: sameTreeCommit, status: "completed", conclusion: "success", run_attempt: 1,
+      html_url: "https://github.com/example/mono/actions/runs/9002",
+      head_repository: { full_name: "example/mono" },
+    }]]),
+    jobLogs: new Map([[202, `2026-12-22T05:01:00Z Verification passed (174 checks on 24 machines, commit ${verifiedMergeSha}).\n`]]),
+    gitCommits: new Map([[verifiedMergeSha, { sha: verifiedMergeSha, tree: { sha: r2.tree } }]]),
+    pulls: new Map([[r2.sha, [{ number: 716, head: { sha: sameTreeCommit } }]]]),
+  });
+  const res2 = await verifyPackRelease({ root: f.root, repo: f.repo, commit: r2.sha, githubRepo: "example/mono", runHost: h2.runHost, gh: gh2.gh, env: f.env });
+  assert.equal(res2.ok, true);
+  assert.equal(h2.seen[0].macOnly, true);
+  assert.equal(res2.record.ci.commit, sameTreeCommit);
+  assert.equal(res2.record.ci.tree, r2.tree);
+
+  // 2b. Regression (Astra #1, run 51008023925): pull_request run on r2.sha that verified a synthetic
+  //     merge commit with a DIFFERENT tree (c0e34d37 != r2.tree), OR ran docs-only scope on the final diff,
+  //     must NEVER be counted green!
+  const otherMergeSha = "b".repeat(40);
+  const otherTree = "c0e34d37778c78bb73de27e1f199217eed984334";
+  assert.notEqual(otherTree, r2.tree);
+  for (const [label, logLine, commitTree] of [
+    ["merge-commit tree mismatch", `Verification passed (174 checks on 24 machines, commit ${otherMergeSha}).\n`, otherTree],
+    ["docs-only final diff scope", `Verification passed (10 checks on 24 machines, scope docs-only, commit ${otherMergeSha}).\n`, r2.tree],
+  ]) {
+    const ghBad = makeCiGh({
+      checkRuns: new Map([[r2.sha, [{
+        id: 205, name: "validate", status: "completed", conclusion: "success", head_sha: r2.sha,
+        completed_at: "2026-12-22T05:01:30Z", app: { slug: "github-actions" },
+        details_url: "https://github.com/example/mono/actions/runs/51008023925/job/205",
+      }]]]),
+      workflowRuns: new Map([[51008023925, {
+        id: 51008023925, path: ".github/workflows/validate.yml", event: "pull_request", head_branch: "sasha/pr",
+        head_sha: r2.sha, status: "completed", conclusion: "success", run_attempt: 1,
+        html_url: "https://github.com/example/mono/actions/runs/51008023925",
+        head_repository: { full_name: "example/mono" },
+      }]]),
+      jobLogs: new Map([[205, logLine]]),
+      gitCommits: new Map([[otherMergeSha, { sha: otherMergeSha, tree: { sha: commitTree } }]]),
+    });
+    const probe = probeReleaseCi({ repo: f.repo, sha: r2.sha, tree: r2.tree, ghRepo: "example/mono", checkName: "validate", gh: ghBad.gh, env: f.env });
+    assert.notEqual(probe.status, "green", `${label} must not be accepted as green`);
+  }
+
+  // 3. Untrusted app / mismatched tree must NOT be accepted, and missing CI must refuse IMMEDIATELY
+  //    with default options (no 1-minute sleep, no silent full local verification)!
+  const r3 = writeMonoCommit("1.0.2");
+  const h3 = stubHost();
+  let sleepCallsOnMissing = 0;
+  const gh3 = makeCiGh({
+    checkRuns: new Map([
+      [r3.sha, [{
+        id: 302, name: "validate", status: "completed", conclusion: "success", head_sha: r3.sha,
+        completed_at: "2026-12-22T05:02:00Z", app: { slug: "third-party-bot" },
+        details_url: "https://github.com/example/mono/actions/runs/9003/job/302",
+      }]],
+      [r1.sha, [{
+        id: 301, name: "validate", status: "completed", conclusion: "success", head_sha: r1.sha,
+        completed_at: "2026-12-22T05:02:00Z", app: { slug: "github-actions" },
+        details_url: "https://github.com/example/mono/actions/runs/9001/job/301",
+      }]],
+    ]),
+    workflowRuns: new Map([[9001, {
+      id: 9001, path: ".github/workflows/validate.yml", event: "push", head_branch: "main",
+      head_sha: r1.sha, head_commit: { id: r1.sha, tree_id: r1.tree }, status: "completed", conclusion: "success", run_attempt: 1,
+      head_repository: { full_name: "example/mono" },
+    }]]),
+    pulls: new Map([[r3.sha, [{ number: 717, head: { sha: r1.sha } }]]]),
+  });
+  await assert.rejects(
+    verifyPackRelease({
+      root: f.root, repo: f.repo, commit: r3.sha, githubRepo: "example/mono", runHost: h3.runHost, gh: gh3.gh,
+      sleep: async () => { sleepCallsOnMissing += 1; },
+      env: f.env,
+    }),
+    /CI validate не найден/,
+  );
+  assert.equal(h3.seen.length, 0, "missing CI must never silently trigger full local re-run");
+  assert.equal(sleepCallsOnMissing, 0, "missing CI must refuse immediately without waiting 1 minute");
+
+  // 3b. Regression (Astra #2): parallel verify of treeB must NOT stop or recover an active .running
+  //     marker belonging to another treeA!
+  const evidenceRoot = path.join(fs.realpathSync(f.root), "landing", "release-verification");
+  const otherTreeMarker = path.join(evidenceRoot, "verification", `release-verify:${r1.tree}:live-other.running`);
+  fs.mkdirSync(path.dirname(otherTreeMarker), { recursive: true });
+  atomicJson(otherTreeMarker, {
+    collectionId: `release-verify:${r1.tree}:live-other`,
+    pinsFile: path.join(evidenceRoot, "pins.json"),
+    group: process.pid,
+    startedAt: new Date().toISOString(),
+    snapshot: [],
+  });
+  let sawOtherMarkerAlive = false;
+  await assert.rejects(
+    verifyPackRelease({
+      root: f.root, repo: f.repo, commit: r2.sha, githubRepo: "example/mono",
+      runHost: async (spec, _repo, head) => {
+        sawOtherMarkerAlive = fs.existsSync(otherTreeMarker);
+        return { command: spec.command, args: spec.args, host: true, head, exitCode: null, busy: "another release verification is running" };
+      },
+      gh: gh2.gh, env: f.env,
+    }),
+    /проверка выпуска не запущена: another release verification is running/,
+  );
+  assert.equal(sawOtherMarkerAlive, true, "recoverReleaseHostRuns for treeB must leave treeA's live marker untouched");
+  assert.equal(fs.existsSync(otherTreeMarker), true, "verifying treeB must never remove or stop treeA's live marker");
+  fs.rmSync(otherTreeMarker, { force: true });
+
+  // 4. Red CI on sha fails closed immediately without invoking host verification or accepting another commit.
+  const r4 = writeMonoCommit("1.0.3");
+  const h4 = stubHost();
+  const gh4 = makeCiGh({
+    checkRuns: new Map([[r4.sha, [{ id: 401, name: "validate", status: "completed", conclusion: "failure", head_sha: r4.sha, completed_at: "2026-12-22T05:03:00Z" }]]]),
+  });
+  const res4 = await verifyPackRelease({ root: f.root, repo: f.repo, commit: r4.sha, githubRepo: "example/mono", runHost: h4.runHost, gh: gh4.gh, env: f.env });
+  assert.equal(res4.ok, false);
+  assert.equal(res4.record.result, "red");
+  assert.deepEqual(res4.record.failed, ["CI validate: failure"]);
+  assert.equal(h4.seen.length, 0, "red CI must fail closed before running host checks");
+
+  // 5. Pending CI on sha transitioning to green waits concurrently with host-only check and passes.
+  const r5 = writeMonoCommit("1.0.4");
+  const h5 = stubHost();
+  let polls = 0;
+  const gh5 = makeCiGh({
+    checkRuns: new Map([[r5.sha, () => {
+      polls += 1;
+      return polls < 2
+        ? { total_count: 1, check_runs: [{ id: 501, name: "validate", status: "in_progress", conclusion: null, head_sha: r5.sha, completed_at: null }] }
+        : { total_count: 1, check_runs: [{
+          id: 501, name: "validate", status: "completed", conclusion: "success", head_sha: r5.sha,
+          completed_at: "2026-12-22T05:04:00Z", app: { slug: "github-actions" },
+          details_url: "https://github.com/example/mono/actions/runs/9005/job/501",
+        }] };
+    }]]),
+    workflowRuns: new Map([[9005, {
+      id: 9005, path: ".github/workflows/validate.yml", event: "push", head_branch: "main",
+      head_sha: r5.sha, head_commit: { id: r5.sha, tree_id: r5.tree }, status: "completed", conclusion: "success", run_attempt: 1,
+      html_url: "https://github.com/example/mono/actions/runs/9005",
+      head_repository: { full_name: "example/mono" },
+    }]]),
+  });
+  const res5 = await verifyPackRelease({ root: f.root, repo: f.repo, commit: r5.sha, githubRepo: "example/mono", runHost: h5.runHost, gh: gh5.gh, sleep: async () => {}, ciPollMs: 1, env: f.env });
+  assert.equal(res5.ok, true);
+  assert.equal(h5.seen[0].macOnly, true);
+  assert.equal(res5.record.ci.runId, 501);
+  assert.ok(polls >= 2);
+
+  // 6. full: true explicitly bypasses CI shortcut and runs the full host verification even when CI is green.
+  const h6 = stubHost();
+  const res6 = await verifyPackRelease({ root: f.root, repo: f.repo, commit: r1.sha, githubRepo: "example/mono", full: true, runHost: h6.runHost, gh: gh1.gh, env: f.env });
+  assert.equal(res6.ok, true);
+  assert.equal(h6.seen[0].macOnly, undefined, "--full must run full verification");
+  assert.equal(res6.record.ci, undefined);
+
+  // 7. Consumer validation rejects abbreviated (docs-only), cancelled, or red-host provenance records,
+  //    and clearly marks separate ownerOverride records on publish.
+  const r7 = writeMonoCommit("1.0.5");
+  const baseRec = {
+    tree: r7.tree, commit: r7.sha, command: stdCmd.command, args: stdCmd.args, result: "green", failed: [],
+    startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), history: [],
+  };
+  for (const [label, broken, pattern] of [
+    ["docs-only CI scope", { ...baseRec, ci: { tree: r7.tree, commit: r7.sha, check: "validate", scope: "docs-only", runId: 701, conclusion: "success" } }, /ci\.scope должен быть full/],
+    ["cancelled CI conclusion", { ...baseRec, ci: { tree: r7.tree, commit: r7.sha, check: "validate", scope: "full", runId: 701, conclusion: "cancelled" } }, /ci\.conclusion=success/],
+    ["red host part", { ...baseRec, host: { platform: "darwin", result: "red", exitCode: 1 } }, /успешную локальную часть host/],
+    ["malformed ownerOverride", { ...baseRec, ownerOverride: { by: "", reason: "" } }, /неверное поле ownerOverride/],
+  ]) {
+    atomicJson(releaseVerificationFile(f.root, r7.tree), broken);
+    assert.throws(() => readAndValidateReleaseRecord({ root: f.root, repo: f.repo, commit: r7.sha, env: f.env }), pattern, label);
+  }
+  atomicJson(releaseVerificationFile(f.root, r7.tree), {
+    ...baseRec,
+    ownerOverride: { by: "owner", reason: "accepted with green CI", recordedAt: new Date().toISOString() },
+  });
+  const gh7 = makeCiGh();
+  const pub7 = publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.0.5", commit: r7.sha, githubRepo: "example/mono", gh: gh7.gh, env: f.env });
+  assert.equal(pub7.ok, true);
+  assert.match(pub7.status.description, /Owner override \(owner\)/);
 });

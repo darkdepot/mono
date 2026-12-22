@@ -145,6 +145,13 @@ function worktreeOwner(cwd, allowStandalone = false) {
   return physical(common);
 }
 
+function checkProductConfig(binding, mode) {
+  const config = path.join(binding.productRoot, CONFIG_FILE);
+  regular(config);
+  regular(path.join(binding.productRoot, CHOICES_FILE), true);
+  checkSettings(binding, readJson(config), mode);
+}
+
 export function checkProduct(binding, cwd, mode, common) {
   const { productRoot, checkouts } = binding;
   const pinned = checkouts.find(item => item.dir === cwd);
@@ -154,10 +161,7 @@ export function checkProduct(binding, cwd, mode, common) {
     requireProduct(isDeepStrictEqual(checkout(dir, binding), checkouts.find(item => item.dir === dir)), 'заменена копия ' + dir);
   }
   if (!pinned) requireProduct(isDeepStrictEqual(checkout(cwd, binding).common, owner.common), 'изменён источник Git');
-  const config = path.join(productRoot, CONFIG_FILE);
-  regular(config);
-  regular(path.join(productRoot, CHOICES_FILE), true);
-  checkSettings(binding, readJson(config), mode);
+  checkProductConfig(binding, mode);
 }
 
 // Keep the restriction if the other product was retired. Only a trusted
@@ -201,7 +205,7 @@ export function registrations(file, mode = 'work') {
       paths.add(dir);
       return checkout(dir, binding);
     });
-    checkProduct(binding, productRoot, mode);
+    checkProductConfig(binding, mode);
     if (mode === 'probe') binding.targets = { projectIds: [probe.projectId], standaloneIssueIds: [], initiativeIds: [] };
     return binding;
   });

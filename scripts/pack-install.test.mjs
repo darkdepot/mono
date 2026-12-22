@@ -100,11 +100,8 @@ const pulse=()=>{const f=path.join(root,'watcher.json'),tmpFile=f+'.'+process.pi
     const snapshot = (version, suffix = '') => {
       fs.writeFileSync(path.join(repo, 'VERSION'), `${version}\n`);
       git('add', '.'); git('commit', '-qm', version); git('tag', `v${version}`);
-      const folder = path.join(base, version + suffix); fs.mkdirSync(folder);
-      const archive = path.join(base, `v${version}${suffix}.tar`);
-      git('archive', '--output', archive, `v${version}`);
-      try { execFileSync('tar', ['-xf', archive, '-C', folder], { env }); }
-      finally { fs.rmSync(archive, { force: true }); }
+      const folder = path.join(base, version + suffix);
+      fs.cpSync(repo, folder, { recursive: true, verbatimSymlinks: true, filter: p => path.basename(p) !== '.git' });
       releases[`v${version}`] = { folder, version, sha: git('rev-parse', 'HEAD') };
     };
     snapshot('1.0.0');
@@ -1445,11 +1442,8 @@ test('review regression: clean added place resumes before its directory exists b
 function addRelease(f, version) {
   const git = (...args) => execFileSync('git', [...NO_AUTO_MAINT, '-C', f.repo, ...args], { env: f.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   fs.writeFileSync(path.join(f.repo, 'VERSION'), version + '\n'); git('add', '.'); git('commit', '-qm', version); git('tag', '-f', 'v' + version);
-  const folder = path.join(f.tmp, version + '-extra'); fs.mkdirSync(folder);
-  const archive = path.join(f.tmp, `v${version}-extra.tar`);
-  git('archive', '--output', archive, 'v' + version);
-  try { execFileSync('tar', ['-xf', archive, '-C', folder], { env: f.env }); }
-  finally { fs.rmSync(archive, { force: true }); }
+  const folder = path.join(f.tmp, version + '-extra');
+  fs.cpSync(f.repo, folder, { recursive: true, verbatimSymlinks: true, filter: p => path.basename(p) !== '.git' });
   f.releases['v' + version] = { version, folder, sha: git('rev-parse', 'HEAD') }; atomicJson(path.join(f.tmp, 'releases.json'), f.releases);
 }
 

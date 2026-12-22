@@ -68,17 +68,16 @@ esac
 `);
   select("claude");
   const checks = run(verify), scenarios = run(suite, request);
+  // MONO-1073: verify.mjs runs from anywhere (including Workbench chats) without Terminal windows.
+  assert.equal(checks.status, 0, checks.stderr);
   if (origin === "exited") {
-    assert.equal(checks.status, 0, checks.stderr);
     assert.equal(scenarios.status, 0, scenarios.stderr);
     return;
   }
-  for (const result of [checks, scenarios]) {
-    assert.equal(result.status, result === checks ? 1 : 2, result.stderr);
-    assert.match(result.stderr, origin === "live" ? /чат.*Workbench/ : /источник.*Linear/);
-    assert.match(result.stderr, /запустите в терминале вне Workbench/);
-    assert.equal(result.stdout, "");
-  }
+  assert.equal(scenarios.status, 2, scenarios.stderr);
+  assert.match(scenarios.stderr, origin === "live" ? /чат.*Workbench/ : /источник.*Linear/);
+  assert.match(scenarios.stderr, /запустите в терминале вне Workbench/);
+  assert.equal(scenarios.stdout, "");
   assert(!fs.existsSync(outputDir));
   select("codex");
   const codex = run(suite, request);
@@ -499,4 +498,18 @@ test("local verification scales jobs with performance cores and memory and bound
   assert.ok(claudeCall?.includes(`--test-concurrency=${expectedClaude}`), claudeCall);
   assert.ok(deliveryCall?.includes(`--test-concurrency=${expectedDelivery}`), deliveryCall);
   assert.ok(packCall && !packCall.includes("--test-concurrency="), packCall);
+});
+
+test("MONO-1073: validate-workflow.mjs --fast runs static and structural checks in seconds without heavy fixtures", () => {
+  const validator = fileURLToPath(new URL("./validate-workflow.mjs", import.meta.url));
+  const env = { ...process.env };
+  delete env.MONO_TEST_SHARD;
+  delete env.MONO_TEST_SHARD_REPORT;
+  delete env.MONO_SECTION_TIMINGS;
+  const started = Date.now();
+  const result = spawnSync(process.execPath, [validator, "--fast"], { cwd: path.dirname(path.dirname(validator)), env, encoding: "utf8" });
+  const elapsedMs = Date.now() - started;
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Mono workflow fast validation passed \(\d+ skills checked in /);
+  assert.ok(elapsedMs < 60_000, `expected --fast to complete well under 60s, took ${elapsedMs}ms`);
 });

@@ -8051,6 +8051,150 @@ const SECTIONS = [
   ["ae6-reworded", 28, () => validateAe6Fixtures("reworded")],
   ["status-template", 1, validateStatusTemplateFields],
 ];
+const DOC_ONLY_DIFF_PATH = /^(?:AGENTS\.md|HANDBOOK\.md|README\.md|UPGRADING\.md|CHANGELOG\.md|SECURITY\.md|docs\/.+|changelog\.d\/.+|plans\/.+|references\/.+|skills\/.+\.md|templates\/.+\.md|examples\/.+|agents\/.+\.md)$/;
+const FAST_SECTION_NAMES = new Set([
+  "read-budget",
+  "plugin",
+  "plugin-agents",
+  "stage-delegation",
+  "stage-dialogue",
+  "landing-surface",
+  "document-skeleton",
+  "check-mode",
+  "document-boundaries",
+  "cost-command",
+  "machine-shapes",
+  "scenario-catalog",
+  "skills",
+  "read-first-tier",
+  "project-update",
+  "retired-adapters",
+  "artifact-parity",
+  "repair-routing",
+  "issue-decision",
+  "compaction",
+  "registry-gate",
+  "cost-template",
+  "status-template",
+]);
+
+function isLocalDocOnlyDiff() {
+  try {
+    const changed = new Set();
+    let baseRef = null;
+    for (const candidate of ["origin/main", "main"]) {
+      const check = spawnSync("git", ["rev-parse", "--verify", candidate], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      if (check.status === 0) { baseRef = candidate; break; }
+    }
+    if (baseRef) {
+      const diff = spawnSync("git", ["diff", "--name-only", "--no-renames", "-z", `${baseRef}...HEAD`], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      if (diff.status !== 0) return false;
+      for (const file of (diff.stdout || "").split("\0")) if (file) changed.add(file);
+    }
+    const status = spawnSync("git", ["status", "--porcelain", "--untracked-files=all", "-z"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    if (status.status !== 0) return false;
+    const entries = (status.stdout || "").split("\0");
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry || entry.length < 4) continue;
+      const xy = entry.slice(0, 2);
+      const file = entry.slice(3);
+      if (file) changed.add(file);
+      if (xy.includes("R") || xy.includes("C")) {
+        const orig = entries[i + 1];
+        if (orig) changed.add(orig);
+        i += 1;
+      }
+    }
+    if (changed.size === 0) return false;
+    for (const file of changed) {
+      if (!DOC_ONLY_DIFF_PATH.test(file)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function runParallelLocalShards(shardCount = 4) {
+  const started = Date.now();
+  const scriptFile = fileURLToPath(import.meta.url);
+  const requested = Number(process.env.MONO_VERIFY_JOBS);
+  const defaultJobs = Math.min(3, Math.max(2, Math.floor(os.availableParallelism() / 4)));
+  const jobs = Math.min(shardCount, Number.isInteger(requested) && requested > 0 ? requested : defaultJobs);
+  let next = 1;
+  const failed = [];
+  const runShard = (index) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [scriptFile, "--full"], {
+      cwd: root,
+      env: { ...process.env, MONO_TEST_SHARD: `${index}/${shardCount}` },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "", err = "";
+    child.stdout.on("data", (chunk) => { out += chunk; });
+    child.stderr.on("data", (chunk) => { err += chunk; });
+    child.on("close", (code) => {
+      if (code !== 0) failed.push({ index, code, out, err });
+      resolve();
+    });
+    child.on("error", (error) => {
+      failed.push({ index, code: 1, out, err: `${err}\n${error.message}` });
+      resolve();
+    });
+  });
+  await Promise.all(Array.from({ length: jobs }, async () => {
+    while (next <= shardCount) {
+      const index = next;
+      next += 1;
+      await runShard(index);
+    }
+  }));
+  if (failed.length > 0) {
+    failed.sort((a, b) => a.index - b.index);
+    for (const item of failed) {
+      console.error(`--- validate-workflow shard ${item.index}/${shardCount} failed (exit ${item.code}) ---`);
+      if (item.out.trim()) console.error(item.out.trim());
+      if (item.err.trim()) console.error(item.err.trim());
+    }
+    process.exit(1);
+  }
+  const sec = ((Date.now() - started) / 1000).toFixed(1);
+  console.log(`Mono workflow validation passed (${listSkillNames().length} skills checked across ${shardCount} parallel shards in ${sec}s).`);
+  process.exit(0);
+}
+
+const wantsFast = process.argv.includes("--fast");
+const wantsFull = process.argv.includes("--full");
+const wantsSerial = process.argv.includes("--serial") || process.env.MONO_VERIFY_JOBS === "1";
+const inShardOrCi = Boolean(process.env.MONO_TEST_SHARD || SECTION_TIMINGS || process.env.CI);
+const autoDocOnlyFast = !wantsFast && !wantsFull && !inShardOrCi && isLocalDocOnlyDiff();
+
+if (wantsFast || autoDocOnlyFast) {
+  const started = Date.now();
+  failures.push(...checkModelPolicy(root));
+  for (const [name, , run] of SECTIONS) {
+    if (!FAST_SECTION_NAMES.has(name)) continue;
+    await run();
+  }
+  if (failures.length > 0) {
+    console.error("Mono workflow fast validation failed:");
+    for (const failure of failures) console.error(`- ${failure}`);
+    process.exit(1);
+  }
+  const sec = ((Date.now() - started) / 1000).toFixed(1);
+  console.log(`Mono workflow fast validation passed (${listSkillNames().length} skills checked in ${sec}s${autoDocOnlyFast ? "; doc-only diff — pass --full for runtime fixtures" : ""}).`);
+  process.exit(0);
+}
+
+if (!inShardOrCi && !wantsSerial) {
+  if (failures.length > 0) {
+    console.error("Mono workflow validation failed:");
+    for (const failure of failures) console.error(`- ${failure}`);
+    process.exit(1);
+  }
+  await runParallelLocalShards(4);
+}
+
 const sectionTimings = {};
 for (const { name, run } of shardSections(SECTIONS.map(([name, weight, run]) => ({ name, weight, run })))) {
   const started = Date.now();

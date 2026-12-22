@@ -34,7 +34,7 @@ Mono (`darkdepot/mono`): skills and scripts taking ideas to shipped PRs via Line
 
 ## Validation
 
-- Fast: `node --test scripts/<target>.test.mjs`, `node scripts/validate-workflow.mjs`, `node scripts/read-budget.mjs`, `node scripts/docs-check.mjs`.
+- Fast: `node --test scripts/<target>.test.mjs`, `node scripts/validate-workflow.mjs --fast` (bare auto-picks fast for doc-only diffs, runs parallel shards otherwise; `--full` runs all fixtures), `node scripts/read-budget.mjs`, `node scripts/docs-check.mjs`.
 - Full local: `node scripts/verify.mjs` (`MONO_VERIFY_JOBS=1` serial; `--report` / `--rerun-failed`; [Validation](HANDBOOK.md#validation)).
 
 ### Fixture Coupling
