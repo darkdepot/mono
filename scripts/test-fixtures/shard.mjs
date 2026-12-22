@@ -10,6 +10,8 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import * as nodeTest from "node:test";
+// A killed test runner must not leave this file running and writing to disk.
+import "./orphan-guard.mjs";
 
 function parseShard(value) {
   if (value === undefined || value === "") return null;

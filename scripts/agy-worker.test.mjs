@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 import "./fixtures/terminal-ancestry.mjs";
 import { registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
 import assert from "node:assert/strict";

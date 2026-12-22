@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 // MONO-531 (U8, U9, AE4): the mockup tool has no pack default. Design reads the product setting through the settings
 // view; unset means it asks once and records the answer (or the tool the owner named in the first task) with the
 // shared choice helper and `--if-unset`. Product files and ids here are synthetic.

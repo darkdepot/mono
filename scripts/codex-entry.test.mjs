@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';

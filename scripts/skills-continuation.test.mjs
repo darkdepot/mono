@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 // MONO-492: the inherited answer kind and same-session continuation on fake hosts.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

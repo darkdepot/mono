@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { claudeLoginFailure, keychainService } from './claude-login.mjs';

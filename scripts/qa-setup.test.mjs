@@ -1,3 +1,4 @@
+import './test-fixtures/orphan-guard.mjs';
 // MONO-532 (U7, R9): the tester before merge on by default, the recipe the agent composes, the one-line switch and the
 // earlier order of attempts green before the release. Every product here is synthetic: fixture names and ids only.
 import assert from 'node:assert/strict';
