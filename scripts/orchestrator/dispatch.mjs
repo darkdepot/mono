@@ -15,7 +15,7 @@ import { preapplyManifest, preapplyMandate, applyPreapply, validatePreapplyDeliv
 import { githubRepo } from '../pr-publications.mjs';
 import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
-import { spawnWorker, finishSpawn, approachChange, attemptLockFile, checkWorkerVolumes, guard, isLiveRegisteredWorker, readRegistrySafe, recordLaunchRefusal, resolveWorkerPins, unresolvedStartup } from "./launch.mjs";
+import { spawnWorker, finishSpawn, approachChange, attemptLockFile, checkWorkerVolumes, guard, isLiveRegisteredWorker, readRegistrySafe, recordLaunchRefusal, resolveWorkerPins, unresolvedStartup, hasActivePreapplyLedger, appendLedgerLine, preapplyRollbackBody } from "./launch.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync } from "../review-rounds.mjs";
 import { checkLogins, checkModels, enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot, parsePackageStart } from '../idea-gate.mjs';
@@ -382,10 +382,9 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
         if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
         preapplied = manifest ? applyPreapply(worktree, issue, manifest, base) : null;
         preapplyLine = preapplied ? `PREAPPLY ${issue} ${preapplied.fromBase ? "base " : ""}${preapplied.commit} per mandate ${mandate}` : null;
-        if (preapplied && (!fs.existsSync(ledgerFile) || !fs.readFileSync(ledgerFile, "utf8").split("\n").some(line => line.endsWith(` ${preapplyLine}`)))) {
-          const stamp = execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"], { encoding: "utf8" }).trim();
-          const fd = fs.openSync(path.join(args.root, "ledger.md"), "a");
-          try { fs.writeSync(fd, `- ${stamp} ${preapplyLine}\n`); preapplyLedgerAdded = true; fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+        if (preapplied && !hasActivePreapplyLedger(ledgerFile, preapplyLine)) {
+          appendLedgerLine(ledgerFile, preapplyLine);
+          preapplyLedgerAdded = true;
         }
         if (preapplied) appendDispatch(`\n## Предприменённые изменения\n\n${preapplied.fromBase ? "База запуска" : "Коммит"}: ${preapplied.commit}\n\n| path | sha256 |\n| --- | --- |\n${preapplied.files.map(file => `| ${file.path} | ${file.sha256} |`).join("\n")}\n`);
         const gateOutput = run("../gate.mjs", ["start", "--request", gateFile, "--before-spawn", "true"]);
@@ -409,8 +408,8 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
           preapplied.restoreFiles();
         }
         if (preapplyLedgerAdded && (revertPreapply || preapplied.fromBase)) {
-          try { if (fs.existsSync(ledgerFile)) fs.writeFileSync(ledgerFile, fs.readFileSync(ledgerFile, "utf8").split("\n").filter(line => !line.endsWith(` ${preapplyLine}`)).join("\n")); }
-          catch (error) { rollbackNote = `ledger entry ${preapplyLine} not removed: ${error.message}`; }
+          try { appendLedgerLine(ledgerFile, preapplyRollbackBody(preapplyLine)); }
+          catch (error) { rollbackNote = `ledger rollback entry for ${preapplyLine} not appended: ${error.message}`; }
         }
         const merge = rollbackLaunchMerge(worktree, launchMerge, branch);
         rollbackNote = [rollbackNote, merge].filter(Boolean).join("; ") || null;
@@ -430,9 +429,10 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
     }
   });
   const launched = await finishSpawn(prepared.request, prepared.started.launched, prepared.started.sameFamily);
-  const stamp = execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"], { encoding: "utf8" }).trim();
-  const fd = fs.openSync(path.join(args.root, "ledger.md"), "a");
-  try { fs.writeSync(fd, `- ${stamp} DISPATCHED ${issue} a${launched.attempt}: ${prepared.dispatchFile}; pins ${prepared.pinsDigest}; profile ${profile}${prepared.launchMerge?.commit ? `; merged main ${base} as ${prepared.launchMerge.commit}` : prepared.launchMerge?.deferred ? `; main ${base} merge deferred to worker (conflict in ${prepared.launchMerge.conflicts.join(", ") || "git merge"})` : ""}${launched.sameFamilyReview ? `; worker and code reviewer of one family (${launched.sameFamilyReview})` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  appendLedgerLine(
+    path.join(args.root, "ledger.md"),
+    `DISPATCHED ${issue} a${launched.attempt}: ${prepared.dispatchFile}; pins ${prepared.pinsDigest}; profile ${profile}${prepared.launchMerge?.commit ? `; merged main ${base} as ${prepared.launchMerge.commit}` : prepared.launchMerge?.deferred ? `; main ${base} merge deferred to worker (conflict in ${prepared.launchMerge.conflicts.join(", ") || "git merge"})` : ""}${launched.sameFamilyReview ? `; worker and code reviewer of one family (${launched.sameFamilyReview})` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}`,
+  );
   return { ...launched, pins: prepared.request.pins, gateFile: prepared.gateFile, dispatchFile: prepared.dispatchFile, spawnFile: prepared.spawnFile, snapshot: prepared.snapshot };
 }
 

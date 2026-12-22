@@ -11,6 +11,7 @@ import { atomicJson, canonical, readJson, reclaimLock, lockTreeDead, processGrou
 import { commandFlags, allowedFlags, confirmedShip, retireFiles, attemptDeployContext } from "./command-state.mjs";
 import { collectorStop, CollectorChanged } from "./collector.mjs";
 import { collectorLock, hostGroupState, hostRunsInProgress, stopHostGroup } from "../review-rounds.mjs";
+import { readRegistrySafe, updateRegistryFiles } from "./launch.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/u;
 const LINEAR_URL = /^https:\/\/linear\.app\/\S+$/u;
@@ -470,7 +471,7 @@ async function underLocks(root, action, index = 0) {
   if (index === names.length) return action();
   return holdLock(path.join(root, names[index]), () => underLocks(root, action, index + 1));
 }
-async function finish(options, plan) {
+async function finish(options, plan, runtimeOptions = {}) {
   const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
   if (!fs.existsSync(path.join(files.archive, "entry.json"))) atomicJson(path.join(files.archive, "entry.json"), plan.entry);
   const kept = [];
@@ -486,17 +487,19 @@ async function finish(options, plan) {
   };
   atomicJson(files.receipt, receipt);
   crashPoint("after-receipt");
-  return finalize(options, receipt);
+  return finalize(options, receipt, runtimeOptions);
 }
 // After the receipt: the ledger line, the plan completed, then the registry entry of this attempt removed last.
 // Resume and deploy refuse a retired attempt, so the entry left by a crash here is never used again.
-function finalize(options, receipt) {
+export function finalize(options, receipt, runtimeOptions = {}) {
   const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
   journal(root, { issue, attempt, mode: receipt.mode, deployHead: receipt.deployHead, repair: receipt.repair });
   const plan = fs.existsSync(files.plan) ? readJson(files.plan) : null;
   if (plan && !plan.completedAt) atomicJson(files.plan, { ...plan, completedAt: new Date().toISOString() });
-  const registryFile = path.join(root, "workers.json"), registry = fs.existsSync(registryFile) ? readJson(registryFile) : {};
-  if (registry[issue]?.attempt === attempt) { delete registry[issue]; atomicJson(registryFile, registry); }
+  updateRegistryFiles(root, () => {
+    const registryFile = path.join(root, "workers.json"), registry = readRegistrySafe(root);
+    if (registry[issue]?.attempt === attempt) { delete registry[issue]; atomicJson(registryFile, registry); }
+  }, runtimeOptions.registryLockOptions);
   return summary(receipt);
 }
 // Check both the live entry and the crash-recovery plan under the same
@@ -550,25 +553,25 @@ function checkRetirement(owner, options, files, entry, plan) {
   }
 }
 
-export async function retire(options) {
+export async function retire(options, runtimeOptions = {}) {
   const { hostKind, processBudget } = await import('../workbench-host.mjs');
   let owner;
-  const budget = processBudget();
+  const budget = runtimeOptions.budget ?? processBudget();
   if (hostKind('retire', budget) === 'workbench') {
     const { checkWorkbenchState } = await import('../workbench.mjs');
     owner = checkWorkbenchState(options, 'retire', undefined, budget);
   }
   const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
   return underLocks(root, async () => {
-    const entry = (fs.existsSync(path.join(root, "workers.json")) ? readJson(path.join(root, "workers.json")) : {})[issue];
+    const entry = readRegistrySafe(root)[issue];
     const plan = fs.existsSync(files.plan) ? readJson(files.plan) : null;
     if (owner) checkRetirement(owner, options, files, entry, plan);
     // A written receipt means every move is done: only the ledger, the plan and this attempt's entry are finished.
-    if (fs.existsSync(files.receipt)) return finalize(options, readJson(files.receipt));
+    if (fs.existsSync(files.receipt)) return finalize(options, readJson(files.receipt), runtimeOptions);
     if (plan && !plan.completedAt) {
       if (plan.issue !== issue || plan.attempt !== attempt) refuse("retire plan names another attempt");
       if (!owner) checkStandaloneWorktree(plan.entry);
-      return finish(options, plan); // The mode was checked before the plan; it is not checked again.
+      return finish(options, plan, runtimeOptions); // The mode was checked before the plan; it is not checked again.
     }
     if (entry?.attempt !== attempt) return `retire: ${issue} a${attempt} is not in the registry; nothing changed`;
     if (entry.stage !== "mono-deliver") refuse(`registry entry of ${issue} is not a delivery attempt`);
@@ -581,7 +584,7 @@ export async function retire(options) {
     const { moves, left } = composeMoves(root, issue, attempt, entry);
     const next = { issue, attempt, mode: options.mode, verdict, closeout: options.closeout, repair: options.repair, entry, stopped, moves, left, createdAt: new Date().toISOString() };
     atomicJson(files.plan, next);
-    return finish(options, next);
+    return finish(options, next, runtimeOptions);
   });
 }
 

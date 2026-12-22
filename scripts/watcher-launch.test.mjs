@@ -18,6 +18,7 @@ import { fixtureGitEnv } from './fixtures/workbench.mjs';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { verifyIdeaArtifact } from './orchestrator/command-state.mjs';
 import { checkIdea, ideaFingerprint } from './idea-gate.mjs';
+import { preapplyRollbackBody } from './orchestrator/launch.mjs';
 import { createHash } from 'node:crypto';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
@@ -176,7 +177,11 @@ test('a saved Workbench prompt cannot repeat a pending or reverted pre-applicati
     const saved = read(file);
     const workbenchPreapply = 'PREAPPLY ' + f.issue + ' base ' + pass(f.run('git', ['rev-parse', 'HEAD'])) + ' per mandate example';
     atomicJson(file, { ...saved, workbenchAppliedHead: pass(f.run('git', ['rev-parse', 'HEAD'])), workbenchPreapply });
-    for (const text of ['', '- previous ' + workbenchPreapply + '-other']) {
+    for (const text of [
+      '',
+      '- previous ' + workbenchPreapply + '-other',
+      `- 2026-12-22T10:00:00Z ${workbenchPreapply}\n- 2026-12-22T10:00:01Z ${preapplyRollbackBody(workbenchPreapply)}\n`,
+    ]) {
       put(path.join(f.root, 'ledger.md'), text);
       const refused = f.call('orchestrator/spawn.mjs', '--request', file);
       assert.notEqual(refused.status, 0);

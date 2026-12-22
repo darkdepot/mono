@@ -2268,3 +2268,117 @@ await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-w
       'both completions restore ordinary no-command stall');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('MONO-1084 blocker 2: control.halt set while waiting for workers.lock stops both spawnWorker and resumeWorker before spawn', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1084-halt-race-')));
+  guardScratch(root);
+  const catalog = registerFixtureCatalog(root);
+  const savedEnv = {
+    PATH: process.env.PATH,
+    MONO_FAKE_LOGIN: process.env.MONO_FAKE_LOGIN,
+    MONO_FAKE_CODEX_LINEAR: process.env.MONO_FAKE_CODEX_LINEAR,
+    CODEX_HOME: process.env.CODEX_HOME,
+    CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+  };
+  try {
+    const skills = path.join(root, 'skills'), state = path.join(root, 'state');
+    const main = path.join(root, 'main'), worktree = path.join(root, 'linked');
+    const bin = path.join(root, 'bin'), mailbox = path.join(state, 'reports');
+    const capture = path.join(root, 'codex-spawned.jsonl');
+    const common = path.join(main, '.git'), metadata = path.join(common, 'worktrees/linked');
+    fs.mkdirSync(bin, { recursive: true }); fs.mkdirSync(mailbox, { recursive: true });
+    copyPluginFixture(skills);
+    const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+    fs.mkdirSync(main); pass(run('git', ['init', '-b', 'delivery'], main, gitEnv));
+    pass(run('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-m', 'base'], main, gitEnv));
+    const head = pass(run('git', ['rev-parse', 'HEAD'], main, gitEnv)).stdout.trim();
+    pass(run('git', ['worktree', 'add', '-b', 'linked', worktree], main, gitEnv));
+    const pins = packLayout(skills).identity();
+    const dispatchFile = path.join(root, 'prompt.md'), resumeFile = path.join(root, 'resume.md');
+    write(dispatchFile, 'fixture dispatch'); write(resumeFile, 'fixture resume');
+    write(path.join(state, 'control.json'), { state: 'active', halt: false });
+    write(path.join(state, 'workers.json'), {});
+    write(path.join(bin, 'codex'), `#!/usr/bin/env node\nconst fs=require('node:fs');fs.appendFileSync(${JSON.stringify(capture)},JSON.stringify(process.argv.slice(2))+'\\n');console.log(JSON.stringify({type:'thread.started',thread_id:'halt-race-thread'}));\n`);
+    fs.chmodSync(path.join(bin, 'codex'), 0o700);
+    process.env.PATH = `${bin}:${savedEnv.PATH}`;
+    process.env.CODEX_HOME = path.join(root, 'codex-home');
+    process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude-home');
+    process.env.MONO_FAKE_LOGIN = JSON.stringify({});
+    process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({});
+
+    const { spawnWorker, resumeWorker, workersLockFile } = await import(pathToFileURL(path.join(skills, 'scripts/orchestrator/launch.mjs')));
+    const { currentBootUuid, processStart, processStartEpoch } = await import(pathToFileURL(path.join(skills, 'scripts/runtime.mjs')));
+    const lockFile = workersLockFile(state);
+    const holdLiveLock = () => atomicJson(lockFile, {
+      pid: process.pid, procStart: processStart(process.pid), procStartEpoch: processStartEpoch(process.pid),
+      bootUuid: currentBootUuid(), lockId: crypto.randomUUID(), createdAt: new Date().toISOString(),
+    });
+    const spawnedCount = () => fs.existsSync(capture) ? fs.readFileSync(capture, 'utf8').trim().split('\n').filter(Boolean).length : 0;
+    const expectedRoots = [worktree, mailbox, common, metadata].sort();
+    const request = {
+      root: state, issue: 'MONO-988', worktree, branch: 'linked', base: head,
+      packRoot: skills, skillsRoot: skills,
+      packVersion: pins.packVersion, ...(pins.sourceCommit ? { sourceCommit: pins.sourceCommit } : {}),
+      surfaceRevision: pins.surfaceRevision,
+      evidenceRoot: path.join(root, 'evidence'), workerWritableRoots: expectedRoots, writable_roots: [],
+      role: 'worker-default', dispatchFile, lifecycle_moves: [],
+    };
+
+    // 1. spawnWorker: owner sets control.halt=true while launch waits to acquire workers.lock.
+    holdLiveLock();
+    let spawnWaited = false;
+    await assert.rejects(
+      spawnWorker(request, {
+        registryLockOptions: {
+          onWait() {
+            spawnWaited = true;
+            atomicJson(path.join(state, 'control.json'), { state: 'active', halt: true });
+            fs.unlinkSync(lockFile);
+            return true;
+          },
+        },
+      }),
+      /halt:/,
+    );
+    assert.equal(spawnWaited, true, 'spawn must have waited on workers.lock before re-checking halt');
+    assert.equal(spawnedCount(), 0, 'halted spawn must never launch the worker process');
+    assert.deepEqual(json(path.join(state, 'workers.json')), {});
+    assert.equal(fs.existsSync(path.join(state, 'attempts.json')), false);
+
+    // Launch a real attempt 1 with halt=false so we can test resumeWorker under the exact same race.
+    atomicJson(path.join(state, 'control.json'), { state: 'active', halt: false });
+    await spawnWorker(request);
+    assert.equal(spawnedCount(), 1);
+    const beforeResume = json(path.join(state, 'workers.json'))[request.issue];
+    // Mark attempt 1 process dead so resume is eligible.
+    atomicJson(path.join(state, 'workers.json'), { [request.issue]: { ...beforeResume, pid: 999999999 } });
+
+    // 2. resumeWorker: owner sets control.halt=true while resume waits to acquire workers.lock.
+    holdLiveLock();
+    let resumeWaited = false;
+    await assert.rejects(
+      resumeWorker({ root: state, issue: request.issue, resumeFile }, {
+        registryLockOptions: {
+          onWait() {
+            resumeWaited = true;
+            atomicJson(path.join(state, 'control.json'), { state: 'active', halt: true });
+            fs.unlinkSync(lockFile);
+            return true;
+          },
+        },
+      }),
+      /halt:/,
+    );
+    assert.equal(resumeWaited, true, 'resume must have waited on workers.lock before re-checking halt');
+    assert.equal(spawnedCount(), 1, 'halted resume must never launch a second worker process');
+    assert.equal(json(path.join(state, 'workers.json'))[request.issue].last_resume, undefined);
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await reapScratch(root, { graceMs: 0 });
+    catalog.unregister();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

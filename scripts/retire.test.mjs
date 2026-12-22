@@ -5,9 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
-import { processStart, readJson, withLock } from "./runtime.mjs";
+import { currentBootUuid, processStart, processStartEpoch, readJson, withLock } from "./runtime.mjs";
 import { retireState, retireFiles } from "./orchestrator/command-state.mjs";
-import { checkStandaloneWorktree, groupState, isRepoWorktree, stopAttempt } from "./orchestrator/retire.mjs";
+import { checkStandaloneWorktree, groupState, isRepoWorktree, retire, stopAttempt } from "./orchestrator/retire.mjs";
+import { workersLockFile } from "./orchestrator/launch.mjs";
 import { guardScratch, processTableAvailable, reapScratch } from "./test-fixtures/fixture-processes.mjs";
 
 const script = path.resolve("scripts/orchestrator/retire.mjs");
@@ -581,4 +582,47 @@ test("MONO-862 standalone retire checks Git worktree ownership before using fall
   assert.ok(await gone(worker2.pid));
   assert.ok(fs.existsSync(path.join(retireFiles(root, ISSUE, 2).archive, "reports", `${ISSUE}-a2.json`)));
   assert.equal(readJson(path.join(root, "workers.json"))[ISSUE], undefined);
+});
+
+test("MONO-1084 blocker 3: full retire() acquires workers.lock and preserves a concurrent live worker B", async t => {
+  const f = fixture(t);
+  const { root, worktree } = f;
+  const workerA = { issue: ISSUE, attempt: 1, stage: "mono-deliver", worktree, pid: 999999999, procStart: "dead-a" };
+  const workerB = {
+    issue: "MONO-778", attempt: 1, stage: "mono-deliver", worktree: path.join(f.scratch, "wt-b"),
+    pid: process.pid, procStart: processStart(process.pid), procStartEpoch: processStartEpoch(process.pid),
+  };
+  const workersFile = path.join(root, "workers.json");
+  const lockFile = workersLockFile(root);
+  atomicJson(workersFile, { [ISSUE]: workerA });
+  atomicJson(retireFiles(root, ISSUE, 1).receipt, {
+    issue: ISSUE, attempt: 1, mode: "retry", retiredAt: new Date().toISOString(),
+    stopped: [], moved: [], left: [], deployHead: null, deployRun: null, rolledBack: false, repair: null, links: {},
+  });
+  atomicJson(lockFile, {
+    pid: process.pid, procStart: processStart(process.pid), procStartEpoch: processStartEpoch(process.pid),
+    bootUuid: currentBootUuid(), lockId: "concurrent-launch-b", createdAt: new Date().toISOString(),
+  });
+  let interleaved = false;
+  await retire(
+    { root, issue: ISSUE, attempt: 1, mode: "retry", closeout: null, repair: null, inner: true },
+    {
+      registryLockOptions: {
+        onWait() {
+          if (!interleaved) {
+            interleaved = true;
+            const current = readJson(workersFile);
+            current["MONO-778"] = workerB;
+            atomicJson(workersFile, current);
+            fs.unlinkSync(lockFile);
+          }
+          return true;
+        },
+      },
+    },
+  );
+  assert.equal(interleaved, true, "retire() must wait on workers.lock");
+  const after = readJson(workersFile);
+  assert.equal(after[ISSUE], undefined, "retired worker A must be removed");
+  assert.deepEqual(after["MONO-778"], workerB, "concurrent live worker B must survive retire()");
 });

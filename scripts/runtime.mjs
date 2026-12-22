@@ -1099,9 +1099,115 @@ export function verifyOwnedLock(file, { expectedLockId, operationId = null, pid 
   return { ok: true, holder: current };
 }
 
+function processState(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    return execFileSync("ps", ["-p", String(pid), "-o", "state="], {
+      encoding: "utf8", env: utcProcessEnvironment(), stdio: ["ignore", "pipe", "pipe"],
+    }).trim() || null;
+  } catch { return null; }
+}
+
+export function isSyncLockHolderDead(holder, {
+  kill = process.kill,
+  readEpoch = processStartEpoch,
+  readStart = processStart,
+  readState = processState,
+  readBootUuid = currentBootUuid,
+  readBootEpochMs = currentBootEpochMs,
+} = {}) {
+  if (!holder || typeof holder !== "object" || Array.isArray(holder)) return true;
+  if (typeof holder.bootUuid === "string" && BOOT_UUID_RE.test(holder.bootUuid)) {
+    const currentBoot = readBootUuid();
+    if (typeof currentBoot === "string" && BOOT_UUID_RE.test(currentBoot) && holder.bootUuid !== currentBoot) return true;
+  } else if (typeof holder.createdAt === "string") {
+    const createdMs = Date.parse(holder.createdAt);
+    const bootMs = readBootEpochMs();
+    if (Number.isFinite(createdMs) && Number.isFinite(bootMs) && createdMs < bootMs) return true;
+  }
+  if (!Number.isInteger(holder.pid) || holder.pid <= 0) return true;
+  try { kill(holder.pid, 0); }
+  catch (error) { if (error.code !== "EPERM") return true; }
+  const state = readState(holder.pid);
+  if (typeof state === "string" && /^Z/u.test(state)) return true;
+  if (Number.isFinite(holder.procStartEpoch)) {
+    const currentEpoch = readEpoch(holder.pid);
+    if (Number.isFinite(currentEpoch)) return currentEpoch !== holder.procStartEpoch;
+    try { kill(holder.pid, 0); return false; }
+    catch (error) { return error.code !== "EPERM"; }
+  }
+  if (typeof holder.procStart === "string" && holder.procStart.trim()) {
+    const currentStart = readStart(holder.pid);
+    if (currentStart && normalizeLockProcStart(currentStart) !== normalizeLockProcStart(holder.procStart)) return true;
+  }
+  return false;
+}
+
+function readLockRecord(file) {
+  let stat, raw;
+  try {
+    stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink()) return { missing: false, invalid: true, stat, raw: null, holder: null };
+    raw = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return { missing: true };
+    throw error;
+  }
+  try { return { missing: false, invalid: false, stat, raw, holder: JSON.parse(raw) }; }
+  catch { return { missing: false, invalid: true, stat, raw, holder: null }; }
+}
+
+function tryReclaimDeadSyncLock(file, myHolder, lockChecks = {}) {
+  const initial = readLockRecord(file);
+  if (initial.missing) return true;
+  if (!initial.invalid && !isSyncLockHolderDead(initial.holder, lockChecks)) return false;
+
+  const reclaimFile = `${file}.reclaim`;
+  const reclaimHolder = { ...myHolder, lockId: crypto.randomUUID(), createdAt: new Date().toISOString() };
+  let rfd;
+  try {
+    ({ fd: rfd } = createLockFileAtomically(reclaimFile, reclaimHolder));
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    const marker = readLockRecord(reclaimFile);
+    if (!marker.missing && (marker.invalid || isSyncLockHolderDead(marker.holder, lockChecks))) {
+      const verify = readLockRecord(reclaimFile);
+      if (!verify.missing && verify.stat.dev === marker.stat.dev && verify.stat.ino === marker.stat.ino && verify.raw === marker.raw) {
+        try { fs.unlinkSync(reclaimFile); syncDir(path.dirname(reclaimFile)); }
+        catch (e) { if (e.code !== "ENOENT") throw e; }
+      }
+    }
+    return false;
+  }
+  try {
+    const current = readLockRecord(file);
+    if (current.missing) return true;
+    if (!current.invalid && !isSyncLockHolderDead(current.holder, lockChecks)) return false;
+    try { fs.unlinkSync(file); syncDir(path.dirname(file)); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+    return true;
+  } finally {
+    try { fs.closeSync(rfd); } catch {}
+    try { if (readJson(reclaimFile).lockId === reclaimHolder.lockId) { fs.unlinkSync(reclaimFile); syncDir(path.dirname(reclaimFile)); } } catch {}
+  }
+}
+
 // A short synchronous critical section on a lock file of the same shape as withLock, retried with a bounded backoff
 // while another holder has it (MONO-483: every read-modify-write of review-retries.json). Throws ELOCKED after the bound.
-export function withLockSync(file, action, { tries = 50, delayMs = 100, operationId = null, bootUuid = undefined } = {}) {
+// When reclaimDead is true (e.g. workers.lock), dead holders (prior boot, dead/zombie/reused PID, corrupt file) are
+// reclaimed atomically via a .reclaim guard while live holders are awaited up to waitMs.
+export function withLockSync(file, action, {
+  tries = 50,
+  delayMs = 100,
+  reclaimDead = false,
+  waitMs = 30_000,
+  pollMs = 25,
+  maxPollMs = 250,
+  lockChecks = undefined,
+  onWait = undefined,
+  operationId = null,
+  bootUuid = undefined,
+} = {}) {
   durableDirectory(path.dirname(file));
   const holder = {
     pid: process.pid,
@@ -1113,11 +1219,26 @@ export function withLockSync(file, action, { tries = 50, delayMs = 100, operatio
     ...(operationId ? { operationId } : {}),
     createdAt: new Date().toISOString(),
   };
-  let fd;
+  const deadline = reclaimDead ? Date.now() + waitMs : 0;
+  let fd, waitStep = 0;
   for (let attempt = 1; ; attempt++) {
     try { ({ fd } = createLockFileAtomically(file, holder)); break; }
     catch (error) {
       if (error.code !== "EEXIST") throw error;
+      if (reclaimDead) {
+        if (tryReclaimDeadSyncLock(file, holder, lockChecks)) continue;
+        if (Date.now() >= deadline) {
+          const locked = new Error(`operation locked: ${file}; retry after the holder completes`);
+          locked.code = "ELOCKED";
+          throw locked;
+        }
+        waitStep += 1;
+        if (typeof onWait === "function" && onWait({ file, attempt: waitStep, holder }) === true) continue;
+        const remaining = Math.max(1, deadline - Date.now());
+        const stepDelay = Math.min(pollMs * waitStep, maxPollMs, remaining);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, stepDelay);
+        continue;
+      }
       if (attempt >= tries) { const locked = new Error(`operation locked: ${file}; retry after the holder completes`); locked.code = "ELOCKED"; throw locked; }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(delayMs * attempt, 1000));
     }

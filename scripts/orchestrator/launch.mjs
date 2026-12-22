@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
-import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { decisionRoots, evidenceStorage, implicitWorkerGrants, localGrantStamp, productCatalogsFile, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
 import { startGate, issuePasses, progressStop } from "../gate.mjs";
 import crypto from "node:crypto";
@@ -48,21 +48,60 @@ export function checkCodexCompatibility({ root, monoRoot = null, home = os.homed
   return { allowed: true };
 }
 
+const BOOT_UUID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
 export const attemptLockFile = (root, issue) => path.join(root, "locks", `${issue}.lock`);
 export const workersLockFile = root => path.join(root, "workers.lock");
 export function readRegistrySafe(root) {
   const file = path.join(root, "workers.json");
   return fs.existsSync(file) ? readJson(file) : {};
 }
-export function updateRegistryFiles(root, action) {
-  return withLockSync(workersLockFile(root), action);
+export function updateRegistryFiles(root, action, options = {}) {
+  return withLockSync(workersLockFile(root), action, { reclaimDead: true, waitMs: 30_000, ...options });
 }
-export function isLiveRegisteredWorker(entry) {
+export function preapplyRollbackBody(preapplyLine) {
+  return preapplyLine.startsWith("PREAPPLY ")
+    ? `PREAPPLY_ROLLBACK ${preapplyLine.slice("PREAPPLY ".length)}`
+    : `PREAPPLY_ROLLBACK ${preapplyLine}`;
+}
+export function appendLedgerLine(ledgerFile, payload) {
+  const stamp = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  const fd = fs.openSync(ledgerFile, "a");
+  try { fs.writeSync(fd, Buffer.from(`- ${stamp} ${payload}\n`, "utf8")); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
+}
+export function hasActivePreapplyLedger(ledgerFile, preapplyLine) {
+  if (!preapplyLine || !fs.existsSync(ledgerFile)) return false;
+  const rollbackLine = preapplyRollbackBody(preapplyLine);
+  let active = false;
+  for (const line of fs.readFileSync(ledgerFile, "utf8").split("\n")) {
+    const match = /^-\s+\S+\s+(.+)$/u.exec(line.trim());
+    if (!match) continue;
+    if (match[1] === preapplyLine) active = true;
+    else if (match[1] === rollbackLine || match[1] === `PREAPPLY_ROLLBACK ${preapplyLine}`) active = false;
+  }
+  return active;
+}
+export function isLiveRegisteredWorker(entry, {
+  kill = process.kill,
+  readEpoch = processStartEpoch,
+  readStart = processStart,
+  readBootUuid = currentBootUuid,
+} = {}) {
   if (!entry || !Number.isInteger(entry.pid) || entry.pid <= 0) return false;
-  try { process.kill(entry.pid, 0); }
+  if (typeof entry.bootUuid === "string" && BOOT_UUID_RE.test(entry.bootUuid)) {
+    const currentBoot = readBootUuid();
+    if (typeof currentBoot === "string" && BOOT_UUID_RE.test(currentBoot) && entry.bootUuid !== currentBoot) return false;
+  }
+  try { kill(entry.pid, 0); }
   catch (error) { if (error.code !== "EPERM") return false; }
+  if (Number.isFinite(entry.procStartEpoch)) {
+    const currentEpoch = readEpoch(entry.pid);
+    if (Number.isFinite(currentEpoch)) return currentEpoch === entry.procStartEpoch;
+    try { kill(entry.pid, 0); return true; }
+    catch (error) { return error.code === "EPERM"; }
+  }
   if (entry.procStart) {
-    const currentStart = processStart(entry.pid);
+    const currentStart = readStart(entry.pid);
     if (currentStart && currentStart !== entry.procStart) return false;
   }
   return true;
@@ -328,6 +367,7 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
         ...(piped ? { MONO_WORKER_JOURNAL_IDENTITY: JSON.stringify({ issue: entry.issue, attempt: entry.attempt, thread_id: entry.thread_id }) } : {}) } };
     guard(root, resume);
     if (!stageStartup) lifecycle.beforeSpawn?.();
+    if (!stageStartup) guard(root, resume);
     child = spawn(command, args, options);
     await new Promise((resolve, reject) => { child.once("spawn", () => { spawned = true; resolve(); }); child.once("error", reject); });
     if (piped) {
@@ -345,6 +385,8 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
       const startup = await waitForThread(root, entry, child.pid, procStart, logOffset, false);
       Object.assign(entry, { pid: child.pid, processGroup: child.pid, procStart: startup.procStart, last_activity_at: new Date().toISOString() });
       entry.procStartEpoch = processStartEpoch(child.pid);
+      const bootUuid = currentBootUuid();
+      if (bootUuid) entry.bootUuid = bootUuid;
       lifecycle.beforeSpawn?.();
       return { pid: child.pid, thread_id: entry.thread_id, procStart: entry.procStart, logOffset, stderrOffset };
     } catch (error) {
@@ -359,12 +401,14 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   }
   const procStart = processStart(child.pid);
   const procStartEpoch = processStartEpoch(child.pid);
+  const bootUuid = currentBootUuid();
   const pendingResume = updateRegistryFiles(root, () => {
     const registry = readRegistry();
     registry[entry.issue].pid = child.pid; registry[entry.issue].last_activity_at = new Date().toISOString();
     if (transport.assertStopped) registry[entry.issue].processGroup = child.pid;
     registry[entry.issue].procStart = procStart;
     registry[entry.issue].procStartEpoch = procStartEpoch;
+    if (bootUuid) registry[entry.issue].bootUuid = bootUuid;
     Object.assign(registry[entry.issue], { logOffset, stderrOffset });
     const pending = resume && entry.thread_id
       ? { pid: child.pid, thread_id: entry.thread_id, registeredAt: registry[entry.issue].last_activity_at, gateAckDigest, logOffset }
@@ -434,6 +478,14 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
           if (state.procStart && (currentStart ?? launchedStart) && state.procStart !== (currentStart ?? launchedStart))
             throw new Error("startup journal process differs from live writer");
           writer.thread_id = threadId; writer.procStart = currentStart ?? launchedStart ?? state.procStart;
+          if (!Number.isFinite(writer.procStartEpoch)) {
+            const currentEpoch = processStartEpoch(pid);
+            if (Number.isFinite(currentEpoch)) writer.procStartEpoch = currentEpoch;
+          }
+          if (!writer.bootUuid) {
+            const currentBoot = currentBootUuid();
+            if (currentBoot) writer.bootUuid = currentBoot;
+          }
           if (transport.waitingPhase && !writer.procStart) throw new Error("managed worker process start unavailable; inspect retained attempt");
           if (transport.startupEvent) markClaudeReady(writer, state.identity);
           else {
@@ -621,8 +673,7 @@ export async function spawnWorker(request, preparation = {}) {
       // mandate entry on refusal. A direct spawn cannot recreate it.
       if (!preparation.beforeStart && request.workbenchPreapply) {
         const ledger = path.join(request.root, "ledger.md");
-        if (!fs.existsSync(ledger) || !fs.readFileSync(ledger, "utf8").split("\n").some(line =>
-          line.endsWith(" " + request.workbenchPreapply)))
+        if (!hasActivePreapplyLedger(ledger, request.workbenchPreapply))
           throw new Error("Workbench: нет записи PREAPPLY. Повторите dispatch с --preapply");
       }
       const preparedPrompt = await preparation.beforeStart?.();
@@ -707,20 +758,64 @@ export async function spawnWorker(request, preparation = {}) {
       if (prepared?.githubConfigDir) entry.githubConfigDir = prepared.githubConfigDir;
       const timing = workerTiming({ start: entry.spawned_at, counted: cap.counted + Number(!uncounted),
         cap: cap.limit, round: 1, limit: roundLimit(entry.risk) });
+      let registered = false, hadAttemptsFile = false, hadAttempt = false, prevAttempt, hadEntry = false, prevEntry, hadUncountedFile = false, prevUncounted;
       try { return { entry, ...await launchTransport(request.root, entry, `${timing}\n\n${dispatch}`, false, prepared, { validatedRoots: roots, beforeSpawn() {
         updateRegistryFiles(request.root, () => {
-          const curAttempts = fs.existsSync(attemptsFile) ? readJson(attemptsFile) : {};
-          curAttempts[request.issue] = attempt; atomicJson(attemptsFile, curAttempts);
-          if (uncounted) { const { all, list } = uncountedAttempts(request.root, request.issue);
-            atomicJson(uncountedFile(request.root), { ...all, [request.issue]: [...list, { attempt, reason: uncounted, recordedAt: entry.spawned_at }] }); }
+          guard(request.root);
           const curRegistry = readRegistrySafe(request.root);
+          if (isLiveRegisteredWorker(curRegistry[request.issue]))
+            throw new Error("Issue already registered; live worker is still running");
+          hadAttemptsFile = fs.existsSync(attemptsFile);
+          const curAttempts = hadAttemptsFile ? readJson(attemptsFile) : {};
+          hadAttempt = Object.hasOwn(curAttempts, request.issue);
+          prevAttempt = curAttempts[request.issue];
+          curAttempts[request.issue] = attempt; atomicJson(attemptsFile, curAttempts);
+          if (uncounted) {
+            const uFile = uncountedFile(request.root);
+            hadUncountedFile = fs.existsSync(uFile);
+            const { all, list } = uncountedAttempts(request.root, request.issue);
+            prevUncounted = all[request.issue];
+            atomicJson(uFile, { ...all, [request.issue]: [...list, { attempt, reason: uncounted, recordedAt: entry.spawned_at }] });
+          }
+          hadEntry = Object.hasOwn(curRegistry, request.issue);
+          prevEntry = curRegistry[request.issue];
           curRegistry[request.issue] = entry; atomicJson(file, curRegistry);
-        });
+          registered = true;
+        }, preparation.registryLockOptions);
         appendLog(log, { type: "mono.launch", timestamp: entry.spawned_at, issue: entry.issue, attempt, modelRoutes, model_policy, model_launch,
           model: entry.model, effort: entry.effort, ...(uncounted ? { uncounted } : {}), ...(request.approach ? { approach: request.approach } : {}),
           ...(entry.mcpServers ? { mcpServers: entry.mcpServers, missingMcpServers: entry.missingMcpServers, disabledMcpServers: entry.disabledMcpServers } : {}),
           ...(entry.mcpToolHint ? { mcpToolHint: entry.mcpToolHint } : {}),
           ...(sameFamily ? { sameFamilyReview: sameFamily } : {}) });
+      }, onRefusal() {
+        if (!registered) return;
+        updateRegistryFiles(request.root, () => {
+          const curRegistry = readRegistrySafe(request.root);
+          if (curRegistry[request.issue]?.attempt === attempt) {
+            if (hadEntry) curRegistry[request.issue] = prevEntry;
+            else delete curRegistry[request.issue];
+            atomicJson(file, curRegistry);
+          }
+          if (fs.existsSync(attemptsFile)) {
+            const curAttempts = readJson(attemptsFile);
+            if (curAttempts[request.issue] === attempt) {
+              if (hadAttempt) curAttempts[request.issue] = prevAttempt;
+              else delete curAttempts[request.issue];
+              if (!hadAttemptsFile && !Object.keys(curAttempts).length) fs.rmSync(attemptsFile, { force: true });
+              else atomicJson(attemptsFile, curAttempts);
+            }
+          }
+          if (uncounted) {
+            const uFile = uncountedFile(request.root);
+            if (fs.existsSync(uFile)) {
+              const all = readJson(uFile);
+              if (prevUncounted === undefined) delete all[request.issue];
+              else all[request.issue] = prevUncounted;
+              if (!hadUncountedFile && !Object.keys(all).length) fs.rmSync(uFile, { force: true });
+              else atomicJson(uFile, all);
+            }
+          }
+        });
       } }) }; }
       catch (error) { if (readRegistrySafe(request.root)[request.issue]?.attempt !== attempt && !error.startupUnstopped && fs.existsSync(log)) fs.unlinkSync(log); throw error; }
     } catch (error) {
@@ -757,8 +852,8 @@ async function readCodexThread(entry, transport) {
 // Resume can carry an attempt-local tool addition, a task change («Изменение задачи» comment, taskChange = its link), a review retry
 // (reviewRetry: true, after restoring the environment or fixing the cause of a not-reviewed streak) or recovery input.
 // Risk, critical and grants come from the immutable launch pins; changing them is a new attempt on the same branch.
-export async function resumeWorker(request) {
-  const checkEntry = await checkWorkerRequest(request, 'resume');
+export async function resumeWorker(request, options = {}) {
+  const checkEntry = await checkWorkerRequest(request, 'resume', options.budget);
   guard(request.root, true);
   // MONO-516: logins are checked before the per-attempt lock against the registered pins; under it the pins must be unchanged.
   const pinned = readRegistrySafe(request.root)[request.issue];
@@ -873,7 +968,15 @@ export async function resumeWorker(request) {
     if (prepared?.credentialPaths) updated.githubCredentialPaths = [...new Set([...(entry.githubCredentialPaths ?? []), ...prepared.credentialPaths])];
     let change = null, retry = null;
     let pendingChange = null;
+    let registered = false;
     const spawned = await launchTransport(request.root, updated, prompt, true, prepared, { validatedRoots: roots, beforeSpawn() {
+      const registryFile = path.join(request.root, "workers.json");
+      updateRegistryFiles(request.root, () => {
+        guard(request.root, true);
+        const registry = readRegistrySafe(request.root); registry[request.issue] = updated;
+        atomicJson(registryFile, registry);
+        registered = true;
+      }, options.registryLockOptions);
       // Recorded at delivery: the review round reads every delivered task change with the Issue.
       if (request.taskChange !== undefined) {
         if (transport.verifyIdentity) validateTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText);
@@ -881,11 +984,6 @@ export async function resumeWorker(request) {
       }
       // A review retry is recorded at delivery too; the gate reads it only against an environmental streak.
       if (request.reviewRetry) retry = recordReviewRetry(path.dirname(entry.pins.file));
-      const registryFile = path.join(request.root, "workers.json");
-      updateRegistryFiles(request.root, () => {
-        const registry = readRegistrySafe(request.root); registry[request.issue] = updated;
-        atomicJson(registryFile, registry);
-      });
       if (updated.tools && (transport.prepareInvocation || entry.claudeSharedTools))
         appendLog(entry.log, { type: "mono.tools", attempt: entry.attempt, mcpServers: updated.mcpServers,
           missingMcpServers: updated.missingMcpServers, disabledMcpServers: updated.disabledMcpServers,
@@ -893,7 +991,7 @@ export async function resumeWorker(request) {
     }, onRefusal() {
       if (change) dropTaskChange(path.dirname(entry.pins.file), change);
       if (retry) dropReviewRetry(path.dirname(entry.pins.file), retry);
-      if (newTool) {
+      if (registered || newTool) {
         const file = path.join(request.root, "workers.json");
         updateRegistryFiles(request.root, () => {
           const registry = readRegistrySafe(request.root);

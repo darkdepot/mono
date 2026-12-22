@@ -14,6 +14,7 @@ import { guardScratch, ownerWatchdog, reapScratch } from "./test-fixtures/fixtur
 import { screenDesignFixture } from "./test-fixtures/qa-screen.mjs";
 import { extractSnapshot, references, section } from "./orchestrator/snapshot.mjs";
 import { renderDispatch } from "./orchestrator/dispatch.mjs";
+import { hasActivePreapplyLedger, preapplyRollbackBody } from "./orchestrator/launch.mjs";
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { applyPreapply, preapplyManifest } from "./orchestrator/preapply.mjs";
 import { digest, readJson, withLock, canonical, REVIEW_PRODUCER } from "./runtime.mjs";
@@ -2039,8 +2040,44 @@ async function runPreapplyAE12(t, { refusalsOnly }) {
     await t.test("preapply-paused-launch-no-commit", async () => { setSpec(good); atomicJson(path.join(root, "control.json"), { state: "paused", halt: true }); try { await refusal(/halt|paused/u); } finally { git(worktree, "reset", "--hard", base); atomicJson(path.join(root, "control.json"), { state: "active", halt: false }); } });
     await t.test("preapply-late-refusal-rolls-back-commit-and-ledger", async () => {
       setSpec(good); const log = path.join(root, "logs/MONO-997-mono-deliver-a1.jsonl"); write(log, "existing log fixture\n");
-      try { await refusal(/EEXIST/u); assert.equal(fs.readFileSync(path.join(root, "ledger.md"), "utf8").includes("PREAPPLY"), false); }
+      try {
+        await refusal(/EEXIST/u);
+        const text = fs.readFileSync(path.join(root, "ledger.md"), "utf8");
+        const preapplyMatch = text.match(/^- \S+ (PREAPPLY MONO-997 [^\n]+)$/mu);
+        assert.ok(preapplyMatch, "PREAPPLY line should be appended before refusal");
+        assert.ok(text.includes(preapplyRollbackBody(preapplyMatch[1])), "rollback must append PREAPPLY_ROLLBACK instead of rewriting ledger");
+        assert.equal(hasActivePreapplyLedger(path.join(root, "ledger.md"), preapplyMatch[1]), false);
+      }
       finally { fs.unlinkSync(log); fs.rmSync(path.join(root, "ledger.md"), { force: true }); }
+    });
+    await t.test("MONO-1084 blocker 5: preapply rollback appends PREAPPLY_ROLLBACK and preserves concurrent B DISPATCHED line", async () => {
+      setSpec(good);
+      const ledgerFile = path.join(root, "ledger.md");
+      const gate = path.join(runtime, "gate.mjs"), originalGate = fs.readFileSync(gate, "utf8"), backupGate = path.join(runtime, "gate-preapply-backup.mjs");
+      const concurrentLine = "- 2026-12-22T10:00:00Z DISPATCHED MONO-998 a1: /tmp/concurrent-b.md; pins cafebabe; profile full; snapshot extracts";
+      write(backupGate, originalGate);
+      write(gate, `import fs from "node:fs"; import {isMain} from "./runtime.mjs"; export * from "./gate-preapply-backup.mjs";
+if (isMain(import.meta.url)) {
+  fs.appendFileSync(${JSON.stringify(ledgerFile)}, ${JSON.stringify(concurrentLine + "\\n")});
+  console.log("gate start: fail: injected-concurrent-refusal");
+  process.exit(1);
+}
+`);
+      try {
+        await refusal(/injected-concurrent-refusal/u);
+        const text = fs.readFileSync(ledgerFile, "utf8");
+        const lines = text.trim().split("\n");
+        const preapplyMatch = text.match(/^- \S+ (PREAPPLY MONO-997 [^\n]+)$/mu);
+        assert.ok(preapplyMatch, "A must have appended PREAPPLY before gate ran");
+        const preIdx = lines.findIndex(line => line.endsWith(` ${preapplyMatch[1]}`));
+        const bIdx = lines.indexOf(concurrentLine);
+        const rbIdx = lines.findIndex(line => line.endsWith(` ${preapplyRollbackBody(preapplyMatch[1])}`));
+        assert.ok(preIdx >= 0 && bIdx > preIdx && rbIdx > bIdx,
+          `expected append-only order PREAPPLY (${preIdx}) -> B DISPATCHED (${bIdx}) -> PREAPPLY_ROLLBACK (${rbIdx}); got:\n${text}`);
+        assert.equal(hasActivePreapplyLedger(ledgerFile, preapplyMatch[1]), false);
+      } finally {
+        write(gate, originalGate); fs.rmSync(backupGate, { force: true }); fs.rmSync(ledgerFile, { force: true });
+      }
     });
     await t.test("preapply-late-refusal-preserves-existing-ignored-bytes", async () => {
       const name = ".agents/ignored.txt", original = "existing local ignored bytes\n", replacement = "approved replacement\n";
@@ -2203,7 +2240,10 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
         assert.match(refused.stderr, /EEXIST/u);
         assert.equal(git(nextTree, "rev-parse", "HEAD"), head);
         assert.equal(fs.readFileSync(path.join(root, "attempts.json"), "utf8"), attempts);
-        assert.equal(ledger(), previousLedger);
+        assert.ok(ledger().startsWith(previousLedger), "append-only rollback must preserve every prior ledger line");
+        const basePreapply = `PREAPPLY ${next} base ${squashBase} per mandate ${input.mandate}`;
+        assert.ok(ledger().includes(preapplyRollbackBody(basePreapply)));
+        assert.equal(hasActivePreapplyLedger(path.join(root, "ledger.md"), basePreapply), false);
       } finally { fs.unlinkSync(log); }
     });
     await t.test("preapply-squashed-bytes-reuse-launch-base-through-merge", async () => {
@@ -2393,7 +2433,12 @@ if(isMain(import.meta.url)){ fs.writeFileSync(${JSON.stringify(log)},"local log\
       try {
         assert.match(refused(/EEXIST/u, { flags: ["--preapply"] }), /launch merge undone/u);
         assert.equal(fs.readFileSync(path.join(worktree, ".agents/notes.txt"), "utf8"), "main notes\n");
-        assert.equal(fs.existsSync(path.join(root, "ledger.md")) && fs.readFileSync(path.join(root, "ledger.md"), "utf8").includes("PREAPPLY"), false);
+        const ledgerPath = path.join(root, "ledger.md");
+        const ledgerText = fs.readFileSync(ledgerPath, "utf8");
+        const preapplyMatch = ledgerText.match(new RegExp(`^- \\S+ (PREAPPLY ${issue} [^\\n]+)$`, "mu"));
+        assert.ok(preapplyMatch);
+        assert.ok(ledgerText.includes(preapplyRollbackBody(preapplyMatch[1])));
+        assert.equal(hasActivePreapplyLedger(ledgerPath, preapplyMatch[1]), false);
       } finally { fs.unlinkSync(log); setSpec(); }
       mainAt(m1);
     });
