@@ -86,7 +86,7 @@ FAIL → `mono:research`. Без документа можно, только е�
 
 ## design
 
-После цепи записей добавь в сырой набор `prd.json` и запусти
+После цепи записей добавь в сырой набор `prd.json` (ответ `get_document` / `RetrieveEntities` с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"updatedAt":true,"workspaceLevel":true}}`) и запусти
 `node <корень>/scripts/idea-gate.mjs design --mode fresh --dump <папка> --config <путь>`.
 PASS только по `pass`. `no-record`, `stale-prd`, `stale-images` → Design; `bad-record`
 → его писатель.
@@ -98,7 +98,7 @@ PASS только по `pass`. `no-record`, `stale-prd`, `stale-images` → Desi
 `next=tech-evaluation` или годная запись Design с этим `next`; явно запрошенный
 владельцем старый путь Tech Evaluation сохраняется. Каждую нужную запись `design`
 сначала проверь её командой. До команды в папке выгрузки должны быть сырой `prd.json`
-и сырой `tech-spec.json` — ответ `get_document` / `RetrieveEntities` (с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}`) документа из поля `spec` действующей
+и сырой `tech-spec.json` — ответ `get_document` / `RetrieveEntities` (с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"updatedAt":true,"workspaceLevel":true}}`) документа из поля `spec` действующей
 записи `mono-tech`, а также все комментарии. Файл не выгружен или JSON не читается —
 дособери выгрузку и запусти снова: такой `bad-record` не отправляет к Tech Evaluation.
 Для настоящей сломанной записи остаётся стоп у писателя из `stage`. Затем запусти
@@ -142,7 +142,7 @@ Ready — сообщи: остаётся Discovery. Старый пакет: Tec
 без Spec (PC-016) и записанное утверждение пакета.
 
 Задача доводки: `node <корень>/scripts/polish-gate.mjs check --dump <папка> --config <путь>`
-на выгрузке цепи записей с `issues.json`: JSON-массив ответов `get_issue` / `RetrieveEntities` (с `selectByType: {"Issue":{"identifier":true,"labels":true,"statusType":true,"relations":true,"url":true}}`) с полями
+на выгрузке цепи записей с `issues.json`: JSON-массив ответов `get_issue` / `RetrieveEntities` (с `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"labels":true,"statusType":true,"relations":true,"url":true}}`) с полями
 `id`, `labels`, `statusType`, `relations` для каждой задачи проекта.
 PASS только при exit 0. `polish-missing`, `polish-not-last`, `polish-not-blocked`,
 `polish-label-missing`, `polish-duplicate` → `mono:handoff` (ремонт); `issues-missing`

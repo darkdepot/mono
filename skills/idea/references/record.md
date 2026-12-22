@@ -252,28 +252,27 @@ node <корень>/scripts/idea-gate.mjs record --project <id> --draft <пап�
 Сразу после публикации получи URL комментария. Для этой и каждой следующей
 правки брифа действуй в одном порядке.
 
-1. Заново вызови `get_document` после последней записи, даже если уже есть `brief-read.json`.
+1. Заново вызови `get_document` (или `RetrieveEntities` с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}`) после последней записи, даже если уже есть `brief-read.json`.
 2. Внеси правку в прочитанную версию. При первой правке поставь ссылку на комментарий
    в строку Idea раздела «Решения и повороты» и замени остальные временные ссылки.
    Суть должна соответствовать утверждённому описанию.
-3. Снова вызови `get_document`. Сверь ссылки и последний блок `mono-brief` с UUID проекта.
+3. Снова вызови `get_document` (или `RetrieveEntities` с тем же `selectByType`). Сверь ссылки и последний блок `mono-brief` с UUID проекта.
    Только после сверки переходи к шагу 4.
 
 ## 4. Проверить
 
 Прочитай проект и все страницы его комментариев, оба чтения в одном сообщении.
-Сохрани в `<папка>/linear/` только поля, которые читает скрипт, значения без изменений:
+Сохрани в `<папка>/linear/` только поля, которые читает скрипт (или сырой ответ `RetrieveEntities`), значения без изменений:
 
-- `project.json`: `uuid`, `createdAt`, `status` с его `name`, `description` (если в описании есть номер самого проекта, оставь также `id` и `url`);
-- `comments-1.json`, `comments-2.json`…: `comments`, `hasNextPage`, `cursor`, если есть;
-  у каждого комментария `id`, `createdAt`, `updatedAt` и `body`. Поле `body` можно
+- `project.json`: для `get_project` — `uuid`, `createdAt`, `status` с его `name`, `description` (если в описании есть номер самого проекта, оставь также `id` и `url`); для `RetrieveEntities` — запрос с `selectByType: {"Project":{"identifier":true,"createdAt":true,"status":true,"content":true,"url":true,"teams":true}}` и сырой ответ `{entities:[...]}` с `id`, `entityName`, `createdAt`, `status`, полным `content`, `trashed` (плюс `identifier`, `url`, `teams`).
+- `comments-1.json`, `comments-2.json`…: для `list_comments` — `comments`, `hasNextPage`, `cursor`, если есть; для `RetrieveEntities` — запрос с `selectByType: {"Project":{"identifier":true,"url":true,"teams":true,"comments":{"offset":0,"limit":50}}}` и сырой ответ `{entities:[...]}` с `comments: {page, items}`;
+  у каждого комментария `id`, `createdAt`, `updatedAt` (если есть) и `body`. Поле `body` можно
   опустить только у комментариев без строки `mono-idea`; сомневаешься, оставь.
-- рядом с каждой страницей фактически переданный cursor в `comments-N.request.json`:
-  `{}` для первой, `{"cursor":"…"}` для следующих. Продолжай cursor предыдущего ответа;
-  последняя страница имеет `hasNextPage: false` и не содержит cursor.
+- рядом с каждой страницей фактически переданный параметр пагинации в `comments-N.request.json`:
+  для `list_comments` — `{}` для первой, `{"cursor":"…"}` для следующих (последняя страница имеет `hasNextPage: false` и не содержит `cursor`); для `RetrieveEntities` — `{}` или `{"offset":0}` для первой, `{"offset":<следующий>}` для следующих (последняя страница имеет `hasMore: false`).
   Переименование файлов не заменяет чтение всех страниц.
 
-`body` и `description` бери из ответов этих чтений, никогда из `comment.md` или
+`body` и `description` / `content` бери из ответов этих чтений, никогда из `comment.md` или
 `body.md`: иначе проверка сравнит файл сам с собой. Комментария в ответе нет: так
 и сохраняй, `verify` скажет, что записи нет.
 
@@ -285,7 +284,7 @@ node <корень>/scripts/idea-gate.mjs verify --project <id> --dump <папк
   --expect <папка>/comment.md --config <конфиг>
 ```
 
-Если Linear заменил в `description` номер другого проекта карточкой, передай к команде по одному `--reference-read <папка>/<номер>.json` с полным ответом `get_project` этого проекта (те же файлы, что на шаге 3; если номер был только в описании, сначала дождись ответа `get_project` своего проекта, и только следующим шагом — не в том же сообщении — прочитай соседний через `get_project`).
+Если Linear заменил в `description` / `content` номер другого проекта карточкой, передай к команде по одному `--reference-read <папка>/<номер>.json` с полным ответом `get_project` / `RetrieveEntities` (с `selectByType: {"Project":{"identifier":true,"name":true,"url":true,"teams":true}}`) этого проекта (те же файлы, что на шаге 3; если номер был только в описании, сначала дождись ответа своего проекта, и только следующим шагом — не в том же сообщении — прочитай соседний).
 
 Скрипт проверяет, что прочитаны все страницы, находит именно комментарий из `--expect`
 (завершающие переводы строки не важны) и прогоняет ту же проверку, что оркестратор

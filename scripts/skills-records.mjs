@@ -1151,14 +1151,13 @@ function readMatchesDumpEntity(strict,loc){
  if(!strict?.ok||!loc)return false;
  if(strict.entityType&&strict.entityType!==loc.kind)return false;
  const ent=strict.entity;
+ const expectedId=idOf(loc.row);
  if(loc.kind==='Document'){
   const doc=normalizeDocumentEntity(ent);
-  if(!doc||doc.trashed||doc.workspaceLevel||doc.containerConflict)return false;
-  if(doc.containerField.state!=='absent'&&(doc.containerField.state!=='present'||doc.parentType!=='Project'||doc.projectId!==loc.parent?.id))return false;
+  if(!doc||doc.trashed||!doc.id||(expectedId&&doc.id!==expectedId))return false;
  }else if(loc.kind==='Issue'){
   const iss=normalizeIssueEntity(ent);
-  if(!iss||iss.trashed||iss.projectConflict)return false;
-  if(iss.projectField.state!=='absent'&&(iss.projectField.state!=='present'||iss.projectId!==loc.parent?.id))return false;
+  if(!iss||iss.trashed||!iss.uuid||(expectedId&&iss.uuid!==expectedId))return false;
  }else if(loc.kind==='Comment'&&loc.parent){
   if((strict.parentType||strict.parentId)&&(strict.parentType!==loc.parent.type||strict.parentId!==loc.parent.id))return false;
  }
@@ -1952,7 +1951,7 @@ export function verifyRecords(request){
    const resolve=v=>typeof v==='string'?aliases.find(row=>row.id===v)??named(v):v;
    return resolve(value);
   };
-  const fields=['body','content','description','shortDescription','title','name','status','labels'];
+  const fields=['body','content','description','title','name','status','labels'];
   const groups=new Map();
   for(const write of activeWrites){
    const id=idOf(write.value);if(!text(id))missing('write result lacks record id');
@@ -2080,12 +2079,9 @@ export function verifyRecords(request){
      entityType,id,fieldName:entityType==='Document'?'body':fieldName,nextWriteLine,
     });
     if(write.name==='mcp__monotest__CreateProject'||write.name==='mcp__monotest__UpdateProject'){
-     // New Project splits full markdown (`content`) from the short 255-char summary (`description`).
-     // Keep them completely separate so short description is never compared against full markdown.
-     const hasShortDesc=Object.hasOwn(input,'description');
-     const shortDesc=hasShortDesc?input.description:undefined;
+     // New Project splits full markdown (`content`) from the optional short 255-char summary (`description`).
+     // Match main: verify only the mandatory full text (`content` -> `description`), never the optional short summary.
      delete input.description;
-     if(hasShortDesc&&typeof shortDesc==='string')input.shortDescription=shortDesc;
      if(Object.hasOwn(input,'content')){
       const rt=extractRichTextWrite(input.content);
       delete input.content;
@@ -2132,30 +2128,17 @@ export function verifyRecords(request){
     }
     if(Object.hasOwn(input,'state')){if(Object.hasOwn(input,'status'))compareField('status',input.state,input.status,id);input.status=input.state;}
     const isNewProjectWrite=write.name==='mcp__monotest__CreateProject'||write.name==='mcp__monotest__UpdateProject';
-    const isOldProjectWrite=write.name==='mcp__monotest__save_project'||write.name==='mcp__monotest__create_project';
     const isNewDocWrite=write.name==='mcp__monotest__CreateDocument'||write.name==='mcp__monotest__UpdateDocument';
-    if(isOldProjectWrite&&Object.hasOwn(input,'summary')&&Object.hasOwn(finalFields,'shortDescription')){
-     if(typeof input.summary==='string'){
-      const hasValSummary=Object.hasOwn(value??{},'summary')&&!elided(value.summary);
-      if(hasValSummary)compareField('summary',input.summary,value.summary,id,dump.project,writeRefs);
-      finalFields.shortDescription=hasValSummary?value.summary:input.summary;
-     }else if(input.summary===null){
-      delete finalFields.shortDescription;
-     }
-    }
     for(const field of fields){
-     if(field==='shortDescription'&&!isNewProjectWrite)continue;
      if(Object.hasOwn(input,field)){
       input[field]=resolveInput(write,field,input[field]);
       let confirmation=value;
-      const isStrictProjectText=isNewProjectWrite&&(field==='description'||field==='shortDescription');
+      const isStrictProjectText=isNewProjectWrite&&field==='description';
       const valueField=isNewDocWrite&&field==='content'&&Object.hasOwn(confirmation??{},'body')&&!Object.hasOwn(confirmation??{},'content')?'body'
-       :isNewProjectWrite&&field==='description'?'content'
-       :isNewProjectWrite&&field==='shortDescription'?'description':field;
-      if(field!=='shortDescription'&&(!Object.hasOwn(confirmation,valueField)||elided(confirmation[valueField]))&&next){
+       :isNewProjectWrite&&field==='description'?'content':field;
+      if((!Object.hasOwn(confirmation,valueField)||elided(confirmation[valueField]))&&next){
        confirmation=null;
        const reqField=isNewProjectWrite&&field==='description'?'content'
-        :isNewProjectWrite&&field==='shortDescription'?'description'
         :['content','description','body'].includes(field)?'body':field;
        for(const read of write.data.calls.filter(c=>!isWrite(c.name)&&c.line>write.resultLine&&c.line<next.line)){
         try{
@@ -2171,23 +2154,21 @@ export function verifyRecords(request){
          if(!strict.ok)continue;
          const candidate=strict.entity;
          const candField=isNewDocWrite&&field==='content'&&Object.hasOwn(candidate??{},'body')&&!Object.hasOwn(candidate??{},'content')?'body'
-          :isNewProjectWrite&&field==='description'?'content'
-          :isNewProjectWrite&&field==='shortDescription'?'description':field;
+          :isNewProjectWrite&&field==='description'?'content':field;
          if(candidate&&Object.hasOwn(candidate,candField)&&!elided(candidate[candField])){confirmation={...candidate,[valueField]:candidate[candField]};break;}
         }catch{}
        }
-       if(!confirmation)missing(`intermediate ${id}.${field==='shortDescription'?'description':field} has no linked value or read before the next write`);
+       if(!confirmation)missing(`intermediate ${id}.${field} has no linked value or read before the next write`);
       }
       const confVal=isStrictProjectText?confirmation?.[valueField]:(confirmation?.[valueField]??confirmation?.[field]);
       const confirmed=confirmation&&(isStrictProjectText?Object.hasOwn(confirmation,valueField):(Object.hasOwn(confirmation,valueField)||Object.hasOwn(confirmation,field)))&&!elided(confVal);
-      if(confirmed)compareField(field==='shortDescription'?'description':field,input[field],confVal,id,dump.project,writeRefs);
+      if(confirmed)compareField(field,input[field],confVal,id,dump.project,writeRefs);
       finalFields[field]=field==='status'||!confirmed?input[field]:confVal;
       if(field==='labels'&&confirmed){
        // Keep explicit identities proved by either the write or its response.
        finalFields.labels=input.labels.map(label=>label?.id?label:confirmation.labels.find(row=>row?.id&&sameIdentity(label,row))??label);
       }
      }
-     if(field==='shortDescription')continue;
      if(isNewDocWrite&&field==='body')continue;
      if(isNewProjectWrite&&field==='content')continue;
      if(isNewProjectWrite&&field==='description'&&!Object.hasOwn(value??{},'content'))continue;
@@ -2199,14 +2180,6 @@ export function verifyRecords(request){
    const observed=dump.all.find(row=>idOf(row)===id);if(!observed)throw new Error(`written record missing from fresh dump: ${id}`);
    const finalRefs=dump.refsFor(versions.at(-1));
    for(const [field,value]of Object.entries(finalFields)){
-    if(field==='shortDescription'){
-     // Short summary is optional in the final dump (matching main); verify strictly when present.
-     const hasObsShort=Object.hasOwn(observed,'shortDescription')||Object.hasOwn(observed,'summary');
-     if(!hasObsShort)continue;
-     const obsVal=Object.hasOwn(observed,'shortDescription')?observed.shortDescription:observed.summary;
-     compareField('description',value,obsVal,id,dump.project,finalRefs);
-     continue;
-    }
     compareField(field,value,observed[field],id,dump.project,finalRefs);
    }
   }

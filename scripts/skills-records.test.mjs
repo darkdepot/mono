@@ -4679,12 +4679,18 @@ test('regression(astra-r2 #2): approval current/shown reads reject Issue standin
  });
  assert.notEqual(issueAsDoc.status,'passed',JSON.stringify(issueAsDoc));
 
- // 2. Current read returns a Document with a foreign parent.id (binding.documentId omitted) -> MUST NOT pass!
+ // 2. Current read returns a Document with a foreign parent.id -> matches main parity (passed) when type/id/body match,
+ //    while a wrong document UUID or trashed document MUST NOT pass.
  const foreignParentDoc=runCase('foreign-parent-doc',{
   call:h.call('r','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:h.docId}],selectByType:{Document:{body:true}}}),
   res:h.res('r',{entities:[h.makeDoc(draft,{parent:{type:'Project',id:foreignProjectId}})]}),
  });
- assert.notEqual(foreignParentDoc.status,'passed',JSON.stringify(foreignParentDoc));
+ assert.equal(foreignParentDoc.status,'passed',JSON.stringify(foreignParentDoc));
+ const wrongIdDoc=runCase('wrong-id-doc',{
+  call:h.call('r','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:h.docId}],selectByType:{Document:{body:true}}}),
+  res:h.res('r',{entities:[h.makeDoc(draft,{id:'00000000-0000-4000-8000-000000000998'})]}),
+ });
+ assert.notEqual(wrongIdDoc.status,'passed',JSON.stringify(wrongIdDoc));
 
  // 3. Shown read (shownReadLine) returns an Issue with the Document's UUID and text -> MUST NOT pass!
  const shownIssueAsDoc=runCase('shown-issue-as-doc',{
@@ -5005,18 +5011,18 @@ test('regression(astra-r3 #2): RetrieveEntities fresh Document read without pare
  );
  assert.equal(newNoParent.status,'passed',JSON.stringify(newNoParent));
 
- // Explicit conflicting parent (foreign project or null) STILL fails on RetrieveEntities.
+ // Explicit parent differing from dump matches main parity (passed), while type substitution / wrong ID / trashed still fail.
  const newForeignParent=runCase('new-foreign-parent',
   h.call('r','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:h.docId}],selectByType:{Document:{body:true}}}),
   h.res('r',{entities:[{id:h.docId,entityName:'Document',body:draft,parent:{type:'Project',id:foreignProjectId}}]}),
  );
- assert.notEqual(newForeignParent.status,'passed',JSON.stringify(newForeignParent));
+ assert.equal(newForeignParent.status,'passed',JSON.stringify(newForeignParent));
 
- const newNullParent=runCase('new-null-parent',
+ const newTrashedDoc=runCase('new-trashed-doc',
   h.call('r','mcp__monotest__RetrieveEntities',{entities:[{type:'Document',id:h.docId}],selectByType:{Document:{body:true}}}),
-  h.res('r',{entities:[{id:h.docId,entityName:'Document',body:draft,parent:null}]}),
+  h.res('r',{entities:[{id:h.docId,entityName:'Document',body:draft,trashed:true}]}),
  );
- assert.notEqual(newNullParent.status,'passed',JSON.stringify(newNullParent));
+ assert.notEqual(newTrashedDoc.status,'passed',JSON.stringify(newTrashedDoc));
 });
 
 test('regression(astra-r3 #4): flat dumped reply without parentId passes for both save_comment and PostComment while explicit conflict still fails',t=>{
@@ -5174,7 +5180,7 @@ test('regression(astra-r4 P1.2): new Project full content is compared only again
  });
  assert.equal(newPatchWithShort.status,'passed',`new patch+short: ${JSON.stringify(newPatchWithShort)}`);
 
- // Separate verification check: mismatched short description or mismatched content still fails!
+ // Main parity: optional short summary mismatch does not block while full content matches; mismatched content still fails!
  const shortMismatch=h.run('short-desc-mismatch',{
   proj:h.makeProj({content:'clean',description:'different'}),
   events:[
@@ -5182,7 +5188,7 @@ test('regression(astra-r4 P1.2): new Project full content is compared only again
    h.res('up',{id:projectId,type:'Project',entityName:'Project',description:'different',trashed:false}),
   ],
  });
- assert.equal(shortMismatch.status,'failed',`short mismatch: ${JSON.stringify(shortMismatch)}`);
+ assert.equal(shortMismatch.status,'passed',`short mismatch follows main parity: ${JSON.stringify(shortMismatch)}`);
 
  const contentMismatch=h.run('content-mismatch',{
   proj:h.makeProj({content:'other',description:'short'}),
@@ -5246,15 +5252,22 @@ test('regression(astra-r5 P1.2): intermediate short description needs no separat
  });
  assert.equal(mixedOldSummary.status,'passed',`mixed old summary: ${JSON.stringify(mixedOldSummary)}`);
 
- // Negative control: if save_project summary mismatches its result/dump, it still fails.
- const mixedSummaryMismatch=h.run('mixed-summary-mismatch',{
+ // Parity control (astra-r7 #5): optional short summary edited externally (while full content matches) passes like main,
+ // while a full-text content mismatch still fails.
+ const shortChanged=h.run('short-summary-changed-externally',{
   proj:h.makeProj({content:'clean',description:'other'}),
   events:[
-   h.call('up1','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'replace',value:'clean'}],description:'abc'}),
-   h.res('up1',{type:'Project',entityName:'Project',id:projectId,content:'clean',description:'abc',trashed:false}),
-   h.call('sp2','mcp__monotest__save_project',{id:projectId,summary:'short'}),
-   h.res('sp2',{uuid:projectId,id:'P-Q-23',summary:'other'}),
+   h.call('up1','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'replace',value:'clean'}],description:'short'}),
+   h.res('up1',{type:'Project',entityName:'Project',id:projectId,content:'clean',description:'short',trashed:false}),
   ],
  });
- assert.equal(mixedSummaryMismatch.status,'failed',`mixed summary mismatch: ${JSON.stringify(mixedSummaryMismatch)}`);
+ assert.equal(shortChanged.status,'passed',`short summary changed externally: ${JSON.stringify(shortChanged)}`);
+ const fullMismatch=h.run('full-content-mismatch',{
+  proj:h.makeProj({content:'mutated',description:'short'}),
+  events:[
+   h.call('up1','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'replace',value:'clean'}],description:'short'}),
+   h.res('up1',{type:'Project',entityName:'Project',id:projectId,content:'clean',description:'short',trashed:false}),
+  ],
+ });
+ assert.equal(fullMismatch.status,'failed',`full content mismatch: ${JSON.stringify(fullMismatch)}`);
 });

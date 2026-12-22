@@ -31,13 +31,13 @@
 
 Перед показом сохрани в одну папку сырые ответы обратного чтения:
 `initiative.json` (`get_initiative` с `includeProjects` или `RetrieveEntities` с `selectByType: {"Initiative":{"identifier":true,"name":true,"content":true,"status":true,"projects":true,"url":true}}`, статус строкой),
-`decision.json` (документ «Решение» с `id`, `content` и id инициативы), все
+`decision.json` (`get_document` с `id`, `content` и id инициативы или `RetrieveEntities` с `selectByType: {"Document":{"body":true,"parent":true,"url":true,"workspaceLevel":true}}`), все
 страницы комментариев инициативы `comments-N.json` с запросами
-`comments-N.request.json` (первый `{}`, затем cursor прошлого ответа, до
-`hasNextPage=false`). Хеши описания и «Решения» считай из этих файлов:
+`comments-N.request.json` (для `list_comments`: первый `{}`, затем cursor прошлого ответа до
+`hasNextPage=false`; для `RetrieveEntities` с `selectByType: {"Initiative":{"comments":{"offset":0,"limit":50}}}`: `{}` / `{"offset":0}`, затем `{"offset":<следующий>}` до `hasMore=false`). Хеши описания и «Решения» считай из этих файлов:
 
 ```bash
-node --input-type=module -e 'import { initiativeFingerprint as f } from "<корень>/scripts/idea-gate.mjs"; import { readFileSync as r } from "node:fs"; const j = JSON.parse(r(process.argv[1], "utf8")); console.log(f(j.description ?? j.content))' <файл>.json
+node --input-type=module -e 'import { initiativeFingerprint as f } from "<корень>/scripts/idea-gate.mjs"; import { readFileSync as r } from "node:fs"; console.log(f(JSON.parse(r(process.argv[1], "utf8"))))' <файл>.json
 ```
 
 После ясного согласия внеси названную мелкую поправку, если она есть, затем

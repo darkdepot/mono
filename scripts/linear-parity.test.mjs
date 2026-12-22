@@ -8,19 +8,40 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { linearScope as headLinearScope } from './workbench-linear.mjs';
 import { replay as headReplay } from './workbench-log.mjs';
+import { buildWorkbenchRoles as headBuildWorkbenchRoles } from './workbench-roles.mjs';
 import { verifyRecords as headVerifyRecords } from './skills-records.mjs';
 import { verifyHelperReceiptOnce as headVerifyHelperReceiptOnce } from './workbench-operation.mjs';
+import { checkPolishPackage as headCheckPolishPackage, issueRows as headIssueRows, packageRecords as headPackageRecords } from './polish-gate.mjs';
+import {
+  OLD_LINEAR_READ_TOOLS,
+  OLD_LINEAR_WRITE_TOOLS,
+  NEW_LINEAR_READ_TOOLS,
+  NEW_LINEAR_WRITE_TOOLS,
+} from './linear-tools.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAIN_COMMIT = 'd24d252e1e12964406d28d459cff6bae71794b34';
 
-// Root entrypoints of main's four verifiers at d24d252e; transitive local deps are extracted via git show.
+// Root entrypoints of main's verifiers & role builder at d24d252e; transitive local deps are extracted via git show.
 const MAIN_ENTRYPOINTS = [
   'VERSION',
+  'templates/stage-agent.md',
+  'templates/qa-agent.md',
+  'templates/stage-helper-hook.mjs',
+  'agents/linear-scout.md',
+  'agents/code-scout.md',
+  'agents/web-scout.md',
   'scripts/workbench-linear.mjs',
   'scripts/workbench-log.mjs',
+  'scripts/workbench-roles.mjs',
+  'scripts/workbench-pair.mjs',
+  'scripts/workbench-install.mjs',
+  'scripts/workbench-hook.mjs',
+  'scripts/workbench.mjs',
+  'scripts/qa-claude-verification.mjs',
   'scripts/skills-records.mjs',
   'scripts/workbench-operation.mjs',
+  'scripts/polish-gate.mjs',
 ];
 
 // Stable test identities.
@@ -56,71 +77,140 @@ const TARGET_CREATE = { create: true };
 const TARGET_ISSUE_ONLY = { projectId: null, issue: ISSUE_KEY, issueId: I };
 
 // Short explicit allowlist of intended differences between main(old) and HEAD(new).
-// Every entry must state the exact reason. Old-vs-old parity has NO allowlist (0 diffs).
+// Every entry pins BOTH the direction (mainPhase -> headNewPhase, or mainStatus -> headStatus)
+// and the exact reason. Old-vs-old Workbench parity has NO allowlist (0 diffs).
 export const INTENDED_DIFFS = new Map([
   [
     'project.read/new/trashed=true',
-    'New RetrieveEntities Project returns an explicit trashed flag; HEAD rejects trashed entities (old get_project had no trashed guard).',
+    {
+      mainPhase: 'pass',
+      headNewPhase: 'refused-result',
+      reason: 'New RetrieveEntities Project returns an explicit trashed flag; HEAD rejects trashed entities (old get_project had no trashed guard).',
+    },
   ],
   [
     'issue.read.issueOnly/new/trashed=true',
-    'New RetrieveEntities Issue returns an explicit trashed flag; HEAD rejects trashed entities (old get_issue had no trashed guard).',
+    {
+      mainPhase: 'pass',
+      headNewPhase: 'refused-result',
+      reason: 'New RetrieveEntities Issue returns an explicit trashed flag; HEAD rejects trashed entities (old get_issue had no trashed guard).',
+    },
   ],
   [
     'issue.read.project/new/project-conflict',
-    'New Issue normalizer keeps both projectId and project.id and flags explicit conflict instead of picking first; old get_issue checked only projectId.',
+    {
+      mainPhase: 'pass',
+      headNewPhase: 'refused-before-call',
+      reason: 'New Issue normalizer keeps both projectId and project.id and flags explicit conflict instead of picking first; old get_issue checked only projectId.',
+    },
   ],
   [
     'document.read/new/trashed=true',
-    'New RetrieveEntities Document returns an explicit trashed flag; HEAD rejects trashed documents (old get_document had no trashed guard).',
+    {
+      mainPhase: 'pass',
+      headNewPhase: 'refused-result',
+      reason: 'New RetrieveEntities Document returns an explicit trashed flag; HEAD rejects trashed documents on read (old get_document had no trashed guard).',
+    },
   ],
   [
     'project.create/new/minimal-with-confirm',
-    'CreateProject may return a minimal response without identifier/url; HEAD keeps project pending and allows confirmation via follow-up RetrieveEntities without repeating the write, whereas main threw immediately on missing identifier/url.',
+    {
+      mainPhase: 'refused-result',
+      headNewPhase: 'pass',
+      reason: 'CreateProject may return a minimal response without identifier/url; HEAD keeps project pending and confirms via follow-up RetrieveEntities without repeating the write, whereas main threw immediately.',
+    },
   ],
   [
     'project.update/new/minimal-with-confirm',
-    'UpdateProject may return a minimal response without identifier/url; HEAD keeps project pending and allows confirmation via follow-up RetrieveEntities without repeating the write, whereas main threw immediately on missing identifier/url.',
+    {
+      mainPhase: 'refused-result',
+      headNewPhase: 'pass',
+      reason: 'UpdateProject may return a minimal response without identifier/url; HEAD keeps project pending and confirms via follow-up RetrieveEntities without repeating the write, whereas main threw immediately.',
+    },
   ],
   [
     'project.outside/new/minimal-with-confirm',
-    'Outside UpdateProject observation without identifier/url marks pendingProject on HEAD and clears once a confirming RetrieveEntities read arrives, whereas main threw immediately.',
+    {
+      mainPhase: 'refused-result',
+      headNewPhase: 'pass',
+      reason: 'Outside UpdateProject observation without identifier/url marks pendingProject on HEAD and clears once a confirming RetrieveEntities read arrives, whereas main threw immediately.',
+    },
   ],
   [
     'issue.create/new/minimal-with-confirm',
-    'CreateIssue may return a minimal response without identifier/project/url; HEAD keeps the issue pending until confirmed by RetrieveEntities without repeating the write, whereas main threw immediately.',
+    {
+      mainPhase: 'refused-result',
+      headNewPhase: 'pass',
+      reason: 'CreateIssue may return a minimal response without identifier/project/url; HEAD keeps the issue pending until confirmed by RetrieveEntities without repeating the write, whereas main threw immediately.',
+    },
   ],
   [
     'issue.update/new/minimal-with-confirm',
-    'UpdateIssue may return a minimal response without project/url; HEAD keeps the issue pending until confirmed by RetrieveEntities without repeating the write, whereas main threw immediately.',
+    {
+      mainPhase: 'refused-result',
+      headNewPhase: 'pass',
+      reason: 'UpdateIssue may return a minimal response without project/url; HEAD keeps the issue pending until confirmed by RetrieveEntities without repeating the write, whereas main threw immediately.',
+    },
   ],
   [
     'document.create/new/minimal-with-confirm',
-    'CreateDocument may return a minimal response without url; HEAD keeps the document pending until confirmed by RetrieveEntities without repeating the write, whereas main threw immediately.',
+    {
+      mainPhase: 'refused-result',
+      headNewPhase: 'pass',
+      reason: 'CreateDocument may return a minimal response without url; HEAD keeps the document pending until confirmed by RetrieveEntities without repeating the write, whereas main threw immediately.',
+    },
   ],
   [
     'document.update/new/minimal-with-confirm',
-    'UpdateDocument may return a minimal response without url; HEAD keeps the document pending until confirmed by RetrieveEntities without repeating the write, whereas main threw immediately.',
+    {
+      mainPhase: 'refused-result',
+      headNewPhase: 'pass',
+      reason: 'UpdateDocument may return a minimal response without url; HEAD keeps the document pending until confirmed by RetrieveEntities without repeating the write, whereas main threw immediately.',
+    },
   ],
   [
-    'records.r3-2/fresh-read-foreign-parent',
-    'HEAD verifies explicit parent links on fresh document reads against the dump (per Astra r2/r3 #2), rejecting explicit foreign parentId/parent while still accepting absent parent identically to main.',
+    'new-minimal-write/refused-result-to-pending',
+    {
+      mainPhase: 'refused-result',
+      headNewPhase: 'unfinished-pending',
+      reason: 'When a new-set write response omits optional proof fields (url/identifier/project) without a confirming read, HEAD keeps the write pending and blocks completion/next writes rather than throwing on the write result itself; both fail completion.',
+    },
+  ],
+  [
+    'new-minimal-write/refused-result-to-refused-next-write',
+    {
+      mainPhase: 'refused-result',
+      headNewPhase: 'refused-before-call',
+      reason: 'When a new-set write response omits optional proof fields (url/identifier/project), HEAD keeps the write pending and refuses the subsequent write before call rather than throwing on the initial write result; both fail.',
+    },
+  ],
+  [
+    'new-missing-select/actionable-read-refusal',
+    {
+      mainPhase: 'refused-before-call',
+      headNewPhase: 'refused-result',
+      reason: 'When RetrieveEntities omits selectByType.Issue.project or selectByType.Document.parent, HEAD refuses immediately on the read with an actionable selectByType hint instead of silently treating the unselected field as foreign until a later write.',
+    },
   ],
   [
     'records.r3-4/flat-dump-reply-foreign-parentId',
-    'HEAD rejects explicit reply thread parentId mismatch in dumped comments (per Astra r2/r3 #4), while still accepting absent parentId in flat dumps identically to main.',
-  ],
-  [
-    'records.r6-e2/present-short-field-mismatch-still-fails',
-    'For UpdateProject, HEAD verifies an explicitly present final short description against the written value (per Astra r6 P1.2) while allowing absent short fields identically to main; old save_project matches main.',
+    {
+      mainStatus: 'passed',
+      headStatus: 'failed',
+      reason: 'HEAD rejects explicit reply thread parentId mismatch in dumped comments (per Astra r2/r3 #4), while still accepting absent parentId in flat dumps identically to main.',
+    },
   ],
 ]);
 
 let mainDir;
 let mainLinear;
 let mainLog;
+let mainRoles;
 let mainRecords;
 let mainOp;
+let mainPolish;
+let mainBundle;
+let headBundle;
 
 before(async () => {
   mainDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-parity-main-')));
@@ -148,24 +238,23 @@ before(async () => {
       }
     }
   }
-  [mainLinear, mainLog, mainRecords, mainOp] = await Promise.all([
+  [mainLinear, mainLog, mainRoles, mainRecords, mainOp, mainPolish] = await Promise.all([
     import(pathToFileURL(path.join(mainDir, 'scripts/workbench-linear.mjs')).href),
     import(pathToFileURL(path.join(mainDir, 'scripts/workbench-log.mjs')).href),
+    import(pathToFileURL(path.join(mainDir, 'scripts/workbench-roles.mjs')).href),
     import(pathToFileURL(path.join(mainDir, 'scripts/skills-records.mjs')).href),
     import(pathToFileURL(path.join(mainDir, 'scripts/workbench-operation.mjs')).href),
-    [
-    'records.r3-2/fresh-read-foreign-parent',
-    'HEAD verifies explicit parent links on fresh document reads against the dump (per Astra r2/r3 #2), rejecting explicit foreign parentId/parent while still accepting absent parent identically to main.',
-  ],
-  [
-    'records.r3-4/flat-dump-reply-foreign-parentId',
-    'HEAD rejects explicit reply thread parentId mismatch in dumped comments (per Astra r2/r3 #4), while still accepting absent parentId in flat dumps identically to main.',
-  ],
-  [
-    'records.r6-e2/present-short-field-mismatch-still-fails',
-    'For UpdateProject, HEAD verifies an explicitly present final short description against the written value (per Astra r6 P1.2) while allowing absent short fields identically to main; old save_project matches main.',
-  ],
-]);
+    import(pathToFileURL(path.join(mainDir, 'scripts/polish-gate.mjs')).href),
+  ]);
+  const productRoot = path.join(mainDir, 'product');
+  const hookRoot = path.join(mainDir, 'hooks');
+  fs.mkdirSync(path.join(productRoot, '.agents'), { recursive: true });
+  fs.mkdirSync(hookRoot, { recursive: true });
+  fs.writeFileSync(path.join(productRoot, '.agents/mono-workflow.config.json'), JSON.stringify({ projectName: 'demo', linearTeam: TEAM_KEY }));
+  const realProductRoot = fs.realpathSync(productRoot);
+  const binding = { ...LINEAR, product: 'demo', teamName: TEAM_KEY, productRoot: realProductRoot };
+  mainBundle = mainRoles.buildWorkbenchRoles({ productRoot: realProductRoot, profile: 'claude', hookRoot, binding, mode: 'work' });
+  headBundle = headBuildWorkbenchRoles({ productRoot: realProductRoot, profile: 'claude', hookRoot, binding, mode: 'work' });
 });
 
 after(() => {
@@ -173,61 +262,104 @@ after(() => {
 });
 
 // Helper: execute a sequence of Linear events against a linearScope implementation.
-function evalLinearSeq(linearScopeFn, { role, target, events, concurrent = [], complete = true }) {
+// Distinguishes pass, refused-before-call, refused-result, and unfinished-pending; never swallows TypeError on HEAD.
+function evalLinearSeq(linearScopeFn, { role, target, events, concurrent = [], complete = true, isMainRev = false }) {
+  let stage = 'init';
   try {
-    const scope = linearScopeFn(LINEAR, target, role, { bundle: { linear: LINEAR } });
+    const scope = linearScopeFn(LINEAR, target, role, { bundle: { binding: LINEAR } });
     for (const c of concurrent) {
+      stage = 'refused-result';
       scope.outside(c.op, c.input, c.output, c.current ?? true);
     }
     for (const ev of events) {
       if (ev.outside) {
+        stage = 'refused-result';
         scope.outside(ev.op, ev.input, ev.output, ev.current ?? true);
         continue;
       }
+      stage = 'refused-before-call';
       const skip = scope.reference(ev.op, ev.input);
       if (skip) {
+        stage = 'refused-result';
         scope.outside(ev.op, ev.input, ev.output, true);
         continue;
       }
       scope.check(ev.op, ev.input);
-      if (ev.output !== undefined) scope.result(ev.op, ev.input, ev.output);
+      if (ev.output !== undefined) {
+        stage = 'refused-result';
+        scope.result(ev.op, ev.input, ev.output);
+      }
     }
     if (complete) {
       const ok = scope.ready();
-      return { ok: Boolean(ok), reason: ok ? null : 'not-ready' };
+      return { ok: Boolean(ok), phase: ok ? 'pass' : 'unfinished-pending', reason: ok ? null : 'not-ready' };
     }
-    return { ok: true, ready: scope.ready(), reason: null };
+    return { ok: true, phase: 'pass', ready: scope.ready(), reason: null };
   } catch (err) {
-    return { ok: false, reason: err?.message ?? String(err) };
+    // Never swallow TypeError/ReferenceError/RangeError on HEAD; on main, allow only main:404's known
+    // non-array `data.teams.some` TypeError on malformed/null teams.
+    const isMainTeamsBug = isMainRev && err instanceof TypeError && /reading 'some'|some is not a function/.test(err.message);
+    if ((err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) && !isMainTeamsBug) {
+      throw err;
+    }
+    return { ok: false, phase: stage === 'init' ? 'refused-before-call' : stage, reason: err?.message ?? String(err) };
   }
 }
 
-// Helper: run full workbench-log replay(..., { complete: true }).
-function evalReplaySeq(replayFn, { role, target, events, concurrent = [] }) {
-  const mkCall = (id, name, input, turn = 0) => ({ type: 'tool', id, name, input, turn });
-  const mkRes = (id, output, turn = 0) => ({ type: 'result', id, content: JSON.stringify(output), turn });
-  const toRows = (list, prefix) => {
-    const out = [];
-    let idx = 0;
-    for (const ev of list) {
-      const id = `${prefix}-${++idx}`;
-      out.push(mkCall(id, `mcp__linear__${ev.op}`, ev.input, ev.turn ?? 0));
-      if (ev.output !== undefined) out.push(mkRes(id, ev.output, ev.turn ?? 0));
+const OLD_REPLAY_CATALOG = new Set([
+  'ToolSearch',
+  ...[...OLD_LINEAR_READ_TOOLS, ...OLD_LINEAR_WRITE_TOOLS].map(name => `mcp__linear__${name}`),
+]);
+const NEW_REPLAY_CATALOG = new Set([
+  'ToolSearch',
+  ...[...NEW_LINEAR_READ_TOOLS, ...NEW_LINEAR_WRITE_TOOLS].map(name => `mcp__linear__${name}`),
+]);
+
+function classifyReplayError(msg) {
+  if (/не подтверждена цель|нет подтверждения перед возвратом/.test(msg)) return 'unfinished-pending';
+  if (/операция вне разрешений роли|операция Linear не разрешена|тип сущности Linear не разрешён|инструмент отсутствует|неподтверждённый аргумент|схема инструмента вне поручения|пустой query|сначала подтвердите цель/.test(msg)) {
+    return 'refused-before-call';
+  }
+  return 'refused-result';
+}
+
+// Helper: run full workbench-log replay(..., { complete: true }) with real built role, catalog, bundle.binding, and tool_use/tool_result events.
+function evalReplaySeq(replayFn, { role: roleId, target, events, bundle, gen }) {
+  const roleObj = bundle.roles[roleId];
+  assert.ok(roleObj && Array.isArray(roleObj.tools), `missing built role ${roleId}`);
+  const catalog = gen === 'new' ? NEW_REPLAY_CATALOG : OLD_REPLAY_CATALOG;
+  const firstLinear = events.find(ev => !ev.outside);
+  const rows = [];
+  if (firstLinear) {
+    const firstName = `mcp__linear__${firstLinear.op}`;
+    rows.push(
+      { type: 'tool_use', id: 'ts-1', name: 'ToolSearch', input: { query: `select:${firstName}` }, tools: catalog },
+      { type: 'tool_result', tool_use_id: 'ts-1', content: [{ type: 'tool_reference', tool_name: firstName }] },
+    );
+  }
+  let idx = 0;
+  for (const ev of events) {
+    const id = `ev-${++idx}`;
+    rows.push({ type: 'tool_use', id, name: `mcp__linear__${ev.op}`, input: ev.input, tools: catalog });
+    if (ev.output !== undefined) {
+      rows.push({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(ev.output) });
     }
-    return out;
-  };
+  }
   try {
-    replayFn(toRows(events, 'ev'), {
+    replayFn(rows, {
       target,
-      id: 'agent-1',
-      role,
-      bundle: { linear: LINEAR },
+      id: roleId,
+      role: roleObj,
+      bundle,
       complete: true,
-      concurrent: toRows(concurrent, 'conc'),
     });
-    return { ok: true, reason: null };
+    return { ok: true, phase: 'pass', reason: null };
   } catch (err) {
-    return { ok: false, reason: err?.message ?? String(err) };
+    if (err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError) {
+      throw err;
+    }
+    const reason = err?.message ?? String(err);
+    return { ok: false, phase: classifyReplayError(reason), reason };
   }
 }
 
@@ -1006,6 +1138,12 @@ function buildWorkbenchMatrix() {
     oldEvents: [readOldProj(), readOldDoc(), { op: 'save_comment', input: { documentId: D, body: 'Hi' }, output: { id: C_REPLY, documentId: D, parentId: null } }],
     newEvents: [readNewProj(), readNewDoc(), { op: 'PostComment', input: { target: { type: 'Document', id: D }, body: 'Hi' }, output: { type: 'Comment', id: C_REPLY, document: { id: D }, parentId: null } }],
   });
+  // Real comment-edit reads select only the documented proof fields + comments, and return only what was selected.
+  const readNewProjComments = () => ({
+    op: 'RetrieveEntities',
+    input: { entities: [{ type: 'Project', id: P }], selectByType: { Project: { identifier: true, url: true, teams: true, comments: { offset: 0, limit: 10 } } } },
+    output: { entities: [{ id: P, entityName: 'Project', identifier: PROJ_KEY, url: U_PROJ, teams: [{ id: T, key: TEAM_KEY }], comments: { page: { offset: 0, count: 1, totalCount: 1, hasMore: false }, items: [{ id: C_ROOT, body: 'old', parentId: null }] } }] },
+  });
   add('comment.edit/valid', {
     role: 'handoff', target: TARGET_PROJ,
     oldEvents: [
@@ -1015,9 +1153,10 @@ function buildWorkbenchMatrix() {
     ],
     newEvents: [
       readNewProj(),
-      { op: 'RetrieveEntities', input: { entities: [{ type: 'Project', id: P }], selectByType: { Project: { comments: { offset: 0, limit: 10 } } } }, output: { entities: [{ ...newProj(), comments: { page: { offset: 0, count: 1, totalCount: 1, hasMore: false }, items: [{ id: C_ROOT, body: 'old', parentId: null }] } }] } },
+      readNewProjComments(),
       { op: 'EditComment', input: { comment: { id: C_ROOT }, body: 'edited' }, output: { type: 'Comment', id: C_ROOT, project: { id: P }, parentId: null } },
     ],
+    expectOk: true,
   });
   add('comment.edit/foreign-container-result', {
     role: 'handoff', target: TARGET_PROJ,
@@ -1028,9 +1167,10 @@ function buildWorkbenchMatrix() {
     ],
     newEvents: [
       readNewProj(),
-      { op: 'RetrieveEntities', input: { entities: [{ type: 'Project', id: P }], selectByType: { Project: { comments: { offset: 0, limit: 10 } } } }, output: { entities: [{ ...newProj(), comments: { page: { offset: 0, count: 1, totalCount: 1, hasMore: false }, items: [{ id: C_ROOT, body: 'old', parentId: null }] } }] } },
+      readNewProjComments(),
       { op: 'EditComment', input: { comment: { id: C_ROOT }, body: 'edited' }, output: { type: 'Comment', id: C_ROOT, project: { id: F }, parentId: null } },
     ],
+    expectOk: false,
   });
 
   // 12. Team reads & role/scout boundaries
@@ -1079,23 +1219,27 @@ function buildWorkbenchMatrix() {
     oldEvents: [readOldProj(), readOldTeam()],
     newEvents: [readNewProj(), { op: 'ListTeams', input: { query: TEAM_KEY }, output: { teams: [newTeam()] } }],
   });
+  // Six scout/role replay rows with pinned main verdicts: reject, allow, reject, allow, reject, allow.
   add('team.read.confirmed/handoff-scout-disallows-team-fields', {
     role: 'handoff-linear-scout', target: TARGET_PROJ,
     oldEvents: [readOldProj(), { op: 'get_team', input: { query: T }, output: oldTeam() }],
     newEvents: [readNewProj(), { op: 'RetrieveEntities', input: { entities: [{ type: 'Team', id: T }], selectByType: { Team: { private: true } } }, output: { entities: [newTeam()] } }],
     viaReplay: true,
+    expectOk: false,
   });
   add('team.read.confirmed/handoff-scout-allows-foreign-issue-statuses', {
     role: 'handoff-linear-scout', target: TARGET_PROJ,
     oldEvents: [readOldProj(), { op: 'list_issue_statuses', input: { team: F }, output: [{ id: 's1', name: 'Todo' }] }],
     newEvents: [readNewProj(), { op: 'RetrieveEntities', input: { entities: [{ type: 'Team', id: F }], selectByType: { Team: { issueStates: true } } }, output: { entities: [{ type: 'Team', id: F, issueStates: [{ id: 's1', name: 'Todo' }] }] } }],
     viaReplay: true,
+    expectOk: true,
   });
   add('team.read.confirmed/handoff-scout-disallows-team-search', {
     role: 'handoff-linear-scout', target: TARGET_PROJ,
     oldEvents: [readOldProj(), { op: 'list_teams', input: {}, output: [oldTeam()] }],
     newEvents: [readNewProj(), { op: 'SearchEntities', input: { entityType: 'Team', queries: ['team'] }, output: { entities: [newTeam()] } }],
     viaReplay: true,
+    expectOk: false,
   });
   add('team.read.confirmed/design-paper-scout-allows-initiative-and-updates', {
     role: 'design-paper-linear-scout', target: TARGET_PROJ,
@@ -1107,21 +1251,24 @@ function buildWorkbenchMatrix() {
     newEvents: [
       readNewProj(),
       { op: 'RetrieveEntities', input: { entities: [{ type: 'Initiative', id: F }] }, output: { entities: [{ type: 'Initiative', id: F, name: 'Init' }] } },
-      { op: 'ListProjectUpdates', input: { projectId: P }, output: [] },
+      { op: 'ListProjectUpdates', input: { parent: { type: 'Project', id: P } }, output: [] },
     ],
     viaReplay: true,
+    expectOk: true,
   });
   add('team.read.confirmed/design-paper-scout-disallows-issue-labels', {
     role: 'design-paper-linear-scout', target: TARGET_PROJ,
     oldEvents: [readOldProj(), { op: 'list_issue_labels', input: { team: T }, output: [] }],
     newEvents: [readNewProj(), { op: 'SearchEntities', input: { entityType: 'IssueLabel', queries: ['bug'] }, output: { entities: [] } }],
     viaReplay: true,
+    expectOk: false,
   });
   add('team.read.confirmed/handoff-scout-allows-foreign-team-issue-search', {
     role: 'handoff-linear-scout', target: TARGET_PROJ,
     oldEvents: [readOldProj(), { op: 'list_issues', input: { team: F, query: 'hello' }, output: [] }],
     newEvents: [readNewProj(), { op: 'SearchEntities', input: { entityType: 'Issue', queries: ['hello'], teamIds: [F] }, output: { entities: [] } }],
     viaReplay: true,
+    expectOk: true,
   });
 
   return cases;
@@ -1220,29 +1367,41 @@ test('differential matrix (workbench-linear & workbench-log): HEAD matches main 
   const usedAllowlist = new Set();
 
   for (const item of matrix) {
-    const run = (mod, evs) => item.viaReplay
-      ? evalReplaySeq(mod.replay, { role: item.role, target: item.target, events: evs })
-      : evalLinearSeq(mod.linearScope, { role: item.role, target: item.target, events: evs });
+    const run = (mod, evs, { isMainRev = false, bundle = headBundle, gen = 'old' } = {}) => item.viaReplay
+      ? evalReplaySeq(mod.replay, { role: item.role, target: item.target, events: evs, bundle, gen })
+      : evalLinearSeq(mod.linearScope, { role: item.role, target: item.target, events: evs, isMainRev });
 
-    const mainOld = run({ linearScope: mainLinear.linearScope, replay: mainLog.replay }, item.oldEvents);
-    const headOld = run({ linearScope: headLinearScope, replay: headReplay }, item.oldEvents);
-    const headNew = run({ linearScope: headLinearScope, replay: headReplay }, item.newEvents);
+    const mainOld = run({ linearScope: mainLinear.linearScope, replay: mainLog.replay }, item.oldEvents, { isMainRev: true, bundle: mainBundle, gen: 'old' });
+    const headOld = run({ linearScope: headLinearScope, replay: headReplay }, item.oldEvents, { isMainRev: false, bundle: headBundle, gen: 'old' });
+    const headNew = run({ linearScope: headLinearScope, replay: headReplay }, item.newEvents, { isMainRev: false, bundle: headBundle, gen: 'new' });
 
     if (item.expectOk !== undefined) {
       assert.equal(mainOld.ok, item.expectOk, `sanity check failed for ${item.id}: mainOld=${JSON.stringify(mainOld)}`);
     }
 
-    // 1. Old-set parity must be 100% identical (0 diffs allowed).
-    if (mainOld.ok !== headOld.ok) {
+    // 1. Old-set parity must match main on BOTH ok AND phase (0 diffs allowed).
+    if (mainOld.ok !== headOld.ok || mainOld.phase !== headOld.phase) {
       unexpectedOld.push({ id: item.id, mainOld, headOld });
     }
 
-    // 2. New-set parity must match main(old) unless explicitly allowlisted.
-    if (mainOld.ok !== headNew.ok) {
-      if (item.newDiffKey && INTENDED_DIFFS.has(item.newDiffKey)) {
-        usedAllowlist.add(item.newDiffKey);
+    // 2. New-set parity must match main(old) on BOTH ok AND phase unless explicitly allowlisted with matching direction.
+    if (mainOld.ok !== headNew.ok || mainOld.phase !== headNew.phase) {
+      let diffKey = item.newDiffKey ?? null;
+      if (!diffKey && !mainOld.ok && !headNew.ok) {
+        if (mainOld.phase === 'refused-result' && headNew.phase === 'unfinished-pending') {
+          diffKey = 'new-minimal-write/refused-result-to-pending';
+        } else if (mainOld.phase === 'refused-result' && headNew.phase === 'refused-before-call') {
+          diffKey = 'new-minimal-write/refused-result-to-refused-next-write';
+        } else if (mainOld.phase === 'refused-before-call' && headNew.phase === 'refused-result' &&
+            /добавьте selectByType\./.test(headNew.reason ?? '')) {
+          diffKey = 'new-missing-select/actionable-read-refusal';
+        }
+      }
+      const allowed = diffKey ? INTENDED_DIFFS.get(diffKey) : null;
+      if (allowed && allowed.mainPhase === mainOld.phase && allowed.headNewPhase === headNew.phase) {
+        usedAllowlist.add(diffKey);
       } else {
-        unexpectedNew.push({ id: item.id, mainOld, headNew });
+        unexpectedNew.push({ id: item.id, mainOld, headNew, diffKey });
       }
     }
   }
@@ -1444,12 +1603,10 @@ test('differential matrix (skills-records): HEAD matches main d24d252e across as
         ],
       },
     },
-    // Astra r3 #2 negative: foreign parent on fresh read fails in both old and new on HEAD (allowlisted vs main).
+    // Astra r7 #5 (ex-#12): fresh document read whose explicit parent differs from dump matches main parity (passed).
     {
       id: 'records.r3-2/fresh-read-foreign-parent',
       expectStatus: 'passed',
-      expectHeadStatus: 'failed',
-      diffKey: 'records.r3-2/fresh-read-foreign-parent',
       oldSpec: {
         docsDump: [{ id: D, projectId: P, content: draft, url: U_DOC }],
         commentsDump: [approveComment],
@@ -1510,12 +1667,10 @@ test('differential matrix (skills-records): HEAD matches main d24d252e across as
         req: { expectedRecords: [{ type: 'mono-test', count: 1 }] },
       },
     },
-    // Astra r6 E.2 negative control: present short description with WRONG value in final dump MUST fail for UpdateProject (allowlisted vs main); old save_project matches main.
+    // Astra r7 #5 (ex-#14): optional short summary edited externally (while full content matches) passes like main.
     {
-      id: 'records.r6-e2/present-short-field-mismatch-still-fails',
+      id: 'records.r6-e2/present-short-field-mismatch-matches-main',
       expectStatus: 'passed',
-      expectHeadNewStatus: 'failed',
-      diffKey: 'records.r6-e2/present-short-field-mismatch-still-fails',
       oldSpec: {
         projDump: { uuid: P, id: PROJ_KEY, name: 'monotest-run', url: U_PROJ, teams: [{ id: T }], description: 'clean', summary: 'wrong' },
         events: [
@@ -1596,9 +1751,43 @@ test('differential matrix (skills-records): HEAD matches main d24d252e across as
     }
     const targetHeadOldStatus = tc.expectHeadStatus ?? mainOld.status;
     const targetHeadNewStatus = tc.expectHeadNewStatus ?? tc.expectHeadStatus ?? mainOld.status;
-    if (tc.diffKey) assert.ok(INTENDED_DIFFS.has(tc.diffKey), `missing allowlist key ${tc.diffKey}`);
+    if (tc.diffKey) {
+      const entry = INTENDED_DIFFS.get(tc.diffKey);
+      assert.ok(entry, `missing allowlist key ${tc.diffKey}`);
+      assert.equal(mainOld.status, entry.mainStatus, `allowlist direction mismatch for ${tc.diffKey}`);
+      assert.equal(targetHeadNewStatus, entry.headStatus, `allowlist direction mismatch for ${tc.diffKey}`);
+    }
     assert.equal(headOld.status, targetHeadOldStatus, `${tc.id} (old vs ${tc.expectHeadStatus ? 'expected' : 'main'}): main=${JSON.stringify(mainOld)} head=${JSON.stringify(headOld)}`);
     assert.equal(headNew.status, targetHeadNewStatus, `${tc.id} (new vs ${tc.expectHeadNewStatus || tc.expectHeadStatus ? 'expected' : 'main'}): main=${JSON.stringify(mainOld)} head=${JSON.stringify(headNew)}`);
+  }
+
+  // New-generation-only guards retained after #12 parity fix: Issue standing in for Document and wrong Document ID still fail!
+  for (const [label, badRead] of [
+    ['issue-as-doc', [
+      call('r1', 'mcp__monotest__RetrieveEntities', { entities: [{ type: 'Issue', id: D }], selectByType: { Issue: { description: true } } }),
+      res('r1', { entities: [{ id: D, entityName: 'Issue', identifier: 'Q-99', description: draft, trashed: false }] }),
+    ]],
+    ['wrong-doc-id', [
+      call('r1', 'mcp__monotest__RetrieveEntities', { entities: [{ type: 'Document', id: D }], selectByType: { Document: { body: true } } }),
+      res('r1', { entities: [{ id: F, entityName: 'Document', body: draft, trashed: false }] }),
+    ]],
+  ]) {
+    const verdict = runRecordsCase(headVerifyRecords, dir, {
+      name: `new_gen_only_${label}`,
+      gen: 'new',
+      docsDump: [{ id: D, entityName: 'Document', parent: { type: 'Project', id: P }, body: draft, url: U_DOC, trashed: false }],
+      commentsDump: [approveComment],
+      events: [
+        call('r0', 'mcp__monotest__RetrieveEntities', { entities: [{ type: 'Document', id: D }], selectByType: { Document: { body: true } } }),
+        res('r0', { entities: [{ id: D, type: 'Document', body: draft }] }),
+        assistant(draft + '\n' + approveReply.question), terminal, user(approveReply.reply),
+        ...badRead,
+        call('c1', 'mcp__monotest__PostComment', { target: { type: 'Project', id: P }, body: approveComment.body }), res('c1', approveComment),
+        assistant(approveReply.response[0]),
+      ],
+      req: { expectedReplies: [approveReply], expectedRecords: [{ type: 'mono-test', count: 1 }], approvalBindings: [{ recordId: C_ROOT, replyId: 'decision', shownLine: 3, shownReadLine: 1, currentLine: 6, text: draft }] },
+    });
+    assert.notEqual(verdict.status, 'passed', `new-gen guard ${label} must reject: ${JSON.stringify(verdict)}`);
   }
 });
 
@@ -1714,4 +1903,76 @@ test('astra-r6 E.6 & pending document-move confirmation: conflicting container U
     });
     assert.equal(verdict.ok, true, `E.6 control (${label}) must pass: ${verdict.reason}`);
   }
+});
+
+test('astra-r7 #1 & #2 parity: live T1/T2/T3 polish check matches main and documented comment selections pass while bare comments selection refuses', () => {
+  // 1. Live T1/T2/T3 envelopes + live relations through checkPolishPackage match main's old blockedBy check identically.
+  const RELEASE = '2026-12-03T10:00:00Z';
+  const body = sha => ['```text', `mono-package: recorded project=${P} version=1 previous=none class=new sha256=${sha}`, '```', '',
+    '`````mono-package', '## Кратко', 'Синтетика.', '', '## Входы', '- Дизайн: <ссылка>, версия 1', '- Риск: risky', '', '## Задачи',
+    '- T1. Экран A; причина: одна; зависит от: нет; покрывает: R1',
+    '- T2. Экран B; причина: too-big; зависит от: T1; покрывает: R2',
+    '- T3. Доводка; причина: доводка; зависит от: T1, T2; покрывает: R6', '`````', ''].join('\n');
+  const recHash = headPackageRecords([{ id: 'r1', createdAt: '2026-12-03T11:00:00Z', body: body('a'.repeat(64)) }]).get('r1').hash;
+  const comments = [{ id: 'r1', createdAt: '2026-12-03T11:00:00Z', body: body(recHash) }];
+  const oldIssues = [
+    { identifier: 'Q-0', labels: ['Этап'], statusType: 'completed', blockedBy: [] },
+    { identifier: 'Q-1', labels: [], statusType: 'unstarted', blockedBy: [] },
+    { identifier: 'Q-2', labels: [], statusType: 'unstarted', blockedBy: ['Q-1'] },
+    { identifier: 'Q-3', labels: ['Доводка'], statusType: 'unstarted', blockedBy: ['Q-1', 'Q-2'] },
+  ];
+  const liveEnvelopes = [
+    { entities: [{ id: '33333333-3333-4333-8333-333333333330', entityName: 'Issue', identifier: 'Q-0', statusType: 'completed', labels: [{ id: 'l0', name: 'Этап' }], relations: [] }] },
+    { entities: [{ id: '33333333-3333-4333-8333-333333333331', entityName: 'Issue', identifier: 'Q-1', statusType: 'unstarted', labels: [], relations: [{ relationType: 'blocks', direction: 'outbound', issue: { id: '33333333-3333-4333-8333-333333333333', identifier: 'Q-3' } }] }] },
+    { entities: [{ id: '33333333-3333-4333-8333-333333333332', entityName: 'Issue', identifier: 'Q-2', statusType: 'unstarted', labels: [], relations: [{ relationType: 'blockedBy', direction: 'inbound', issue: { id: '33333333-3333-4333-8333-333333333331', identifier: 'Q-1' } }] }] },
+    { entities: [{ id: '33333333-3333-4333-8333-333333333333', entityName: 'Issue', identifier: 'Q-3', statusType: 'unstarted', labels: [{ id: 'l1', name: 'Доводка' }], relations: [
+      { relationType: 'blockedBy', direction: 'inbound', issue: { id: '33333333-3333-4333-8333-333333333331', identifier: 'Q-1' } },
+      { relationType: 'blockedBy', direction: 'inbound', issue: { id: '33333333-3333-4333-8333-333333333332', identifier: 'Q-2' } },
+    ] }] },
+  ];
+  const mainPolishRes = mainPolish.checkPolishPackage({ comments, since: RELEASE, issues: oldIssues });
+  const headPolishRes = headCheckPolishPackage({ comments, since: RELEASE, issues: headIssueRows(liveEnvelopes) });
+  assert.deepEqual(headPolishRes, mainPolishRes);
+  assert.equal(headPolishRes.code, 'pass');
+
+  // 2. Bare Project:{comments:true} selection returns only comments+id and gives an actionable refusal;
+  //    all three documented selections (Project, Issue, Document) pass with responses limited strictly to selected fields.
+  const bareComments = evalLinearSeq(headLinearScope, {
+    role: 'handoff',
+    target: TARGET_PROJ,
+    events: [
+      readNewProj(),
+      {
+        op: 'RetrieveEntities',
+        input: { entities: [{ type: 'Project', id: P }], selectByType: { Project: { comments: true } } },
+        output: { entities: [{ id: P, entityName: 'Project', comments: { page: { offset: 0, count: 1, totalCount: 1, hasMore: false }, items: [{ id: C_ROOT, body: 'hi', parentId: null }] } }] },
+      },
+    ],
+  });
+  assert.equal(bareComments.ok, false);
+  assert.match(bareComments.reason, /selectByType\.Project\.identifier\/url\/teams/);
+
+  const documentedComments = evalLinearSeq(headLinearScope, {
+    role: 'handoff',
+    target: TARGET_PROJ,
+    events: [
+      readNewProj(),
+      {
+        op: 'RetrieveEntities',
+        input: { entities: [{ type: 'Project', id: P }], selectByType: { Project: { identifier: true, url: true, teams: true, comments: true } } },
+        output: { entities: [{ id: P, entityName: 'Project', identifier: PROJ_KEY, url: U_PROJ, teams: [{ id: T, key: TEAM_KEY }], comments: { page: { offset: 0, count: 1, totalCount: 1, hasMore: false }, items: [{ id: C_ROOT, body: 'p', parentId: null }] } }] },
+      },
+      {
+        op: 'RetrieveEntities',
+        input: { entities: [{ type: 'Issue', id: I }], selectByType: { Issue: { identifier: true, project: true, team: true, url: true, comments: true } } },
+        output: { entities: [{ id: I, entityName: 'Issue', identifier: ISSUE_KEY, project: { id: P }, team: { id: T }, url: U_ISSUE, comments: { page: { offset: 0, count: 0, totalCount: 0, hasMore: false }, items: [] } }] },
+      },
+      {
+        op: 'RetrieveEntities',
+        input: { entities: [{ type: 'Document', id: D }], selectByType: { Document: { parent: true, url: true, comments: true } } },
+        output: { entities: [{ id: D, entityName: 'Document', parent: { type: 'Project', id: P }, url: U_DOC, comments: { page: { offset: 0, count: 0, totalCount: 0, hasMore: false }, items: [] } }] },
+      },
+    ],
+  });
+  assert.equal(documentedComments.ok, true, documentedComments.reason);
 });

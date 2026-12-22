@@ -64,7 +64,7 @@ node '<pack-root>/scripts/resolve-issue-context.mjs' --owner-principal --session
 наследника укажи заголовок и файл самой находки.
 Пройди те же шаги записи и обратного чтения.
 Для `--verify-owner` добавь `--risk <класс задачи> --root <корень оркестратора>`.
-Для источника из отчёта тестировщика также передай `--source-comments <файл свежего чтения комментариев исходной задачи: list_comments или RetrieveEntities с selectByType {"Issue":{"identifier":true,"url":true,"comments":{"select":{"body":true,"author":true,"createdAt":true}}}}>` .
+Для источника из отчёта тестировщика также передай `--source-comments <файл свежего чтения комментариев исходной задачи: list_comments или RetrieveEntities с selectByType {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":{"select":{"body":true,"author":true,"createdAt":true}}}}>` .
 Сверь более поздний стоп или отзыв владельца.
 
 Автора проверяет любая сессия, включая `mono:check issue` и `mono:implement`,

@@ -1036,7 +1036,7 @@ and the review round reads it with the Issue; a refused resume records nothing.
   mono-task-change: editorial issue=<KEY> attempt=<n> entry=<номер> url=<ссылка изменения> sha256=<sha256 текста записи>
   ```
 
-  Read the Issue's comments (`list_comments` or `RetrieveEntities` with `selectByType: {"Issue":{"identifier":true,"url":true,"comments":{"select":{"body":true,"author":true,"createdAt":true}}}}`) and save the fresh response
+  Read the Issue's comments (`list_comments` or `RetrieveEntities` with `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":{"select":{"body":true,"author":true,"createdAt":true}}}}`) and save the fresh response
   as `{issueId, issueKey, comments}` using the ID and key of the Issue you read.
   The comment ID must match the decision link. The export must bind the comment
   to the pinned Issue. A project attempt can use a matching Issue key, a

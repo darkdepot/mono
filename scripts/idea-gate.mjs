@@ -1078,7 +1078,29 @@ function checkTechDump(root, config) {
   } catch { return { ok: false, code: 'bad-record', projectId, stage: 'mono:tech-evaluation' }; }
 }
 
-export function initiativeFingerprint(markdown) {
+export function initiativeBody(raw) {
+  if (typeof raw === 'string') return raw;
+  const unwrapped = unwrapEntity(raw, 'bad-record');
+  if (!object(unwrapped) || unwrapped.trashed === true) fail('bad-record');
+  const type = entityTypeOf(unwrapped);
+  if (type === 'Initiative') {
+    const init = normalizeInitiativeEntity(unwrapped);
+    if (!init || typeof init.body !== 'string') fail('bad-record');
+    return init.body;
+  }
+  if (type === 'Document') {
+    const doc = normalizeDocumentEntity(unwrapped);
+    if (!doc || typeof doc.body !== 'string') fail('bad-record');
+    return doc.body;
+  }
+  if (type) fail('bad-record');
+  if (typeof unwrapped.description === 'string') return unwrapped.description;
+  if (typeof unwrapped.content === 'string') return unwrapped.content;
+  fail('bad-record');
+}
+
+export function initiativeFingerprint(input) {
+  const markdown = typeof input === 'string' ? input : initiativeBody(input);
   if (typeof markdown !== 'string') fail('bad-record');
   const normalized = markdown.replace(/\r\n/g, '\n').split('\n')
     .filter(line => !/^[ \t]*Заведён:/.test(line))

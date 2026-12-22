@@ -154,8 +154,8 @@ mono-design: approved project=<uuid> prd=<uuid PRD> prd-updatedAt=<ISO> canvas=<
 
 5. Сначала прочитай комментарий обратно байт в байт; только после совпадения
    обнови бриф по разделу «Бриф после утверждения». Сохрани все свежие ответы Linear
-   без переделки в `project.json`, `comments-N.json`, `comments-N.request.json`
-   и `prd.json`. Возьми полные ответы из вывода инструментов или журнала MCP хоста.
+   без переделки в `project.json` (для `RetrieveEntities` с `createdAt`, `status`, `content`, `identifier`, `url`, `teams`), `comments-N.json`, `comments-N.request.json`
+   и `prd.json` (для `RetrieveEntities` с `title`, `body`, `parent`, `url`, `updatedAt`, `workspaceLevel`). Возьми полные ответы из вывода инструментов или журнала MCP хоста.
    Если клиент их не отдаёт, назови ограничение и передай проверку хосту.
    Запусти `node <корень>/scripts/idea-gate.mjs design --mode fresh --dump <папка>/linear --config <конфиг>`.
    После exit 0, «Готово» и JSON `pass` вызови скилл `mono:check design` для этой
