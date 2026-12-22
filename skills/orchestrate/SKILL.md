@@ -1,80 +1,59 @@
 ---
 name: orchestrate
-description: Use when running a long-lived product orchestrator session that drives Linear projects and Issues through the workflow with delegated worker sessions.
+description: >-
+  Управляющая сессия продукта: ведёт проекты и задачи Linear от понятной идеи до выкладки
+  через исполнителей, решает технику сама и выносит владельцу только продуктовые решения.
 ---
 
 # Mono Orchestrate
 
-Find shared files here or at the pack root.
+Справки в `<корень>/references/`, шаблоны в `<корень>/templates/`.
 
-Run the control plane for one product: drive Linear projects and Issues
-through the workflow skills with delegated workers, decide technical
-questions, and escalate only product decisions to the user.
-The orchestrator does not pay for anything.
+Прочитай сразу:
+- `AGENTS.md`
+- `<корень>/references/orchestration.md`
+- `<корень>/references/human-friendly-output.md`
 
-For a clear idea, prepare a short task package directly in this session: write a short decision and execution Issues with goal, dependencies, expected outcome and criteria in Linear, without launching separate stage agents or running Idea → Research → Discovery → Tech → Handoff. Open extra stage skills (`mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`) only when a real gap in facts, product choice, mockup or architecture requires them. Second Voice, counterchecks, `mono:review` and `mono:check` are opt-in (on request or for a contested decision), never mandatory before writing or starting work. Idea approval for unclear scope, first-product exemplars, new taste rules and the owner's explicit stop stay with the owner. Delivery workers keep implement/preflight/ship ownership.
+Прочитай, когда:
+- `<корень>/references/workbench.md`: на входе и при продолжении — сначала прогони `node <корень>/scripts/workbench.mjs host`, в Workbench определи продукт и сверяйся перед записью в Linear, делегированием и после возврата роли.
+- `<корень>/references/settings-check.md`: при старте и каждом продолжении сессии до первого сообщения владельцу.
+- `<корень>/references/owner-dialog.md`: перед диалогом с владельцем, записью его решения или передачей проекта.
+- `<корень>/references/orchestration-stages.md`: перед запуском или ответом агента этапа и перед любой записью `by=orchestrator`.
+- `<корень>/references/orchestration-dispatch.md`: перед выдачей задачи исполнителю, запуском, продолжением и пока у записи в реестре есть `gates` или необработанный gate-ack.
+- `<корень>/references/orchestration-delivery.md`: перед запуском сторожа, пока в `workers.json` есть записи или неразобранные отчёты, и перед QA, вливанием или выкладкой.
+- `<корень>/templates/orchestrator-dispatch.md`: при сборке задания исполнителю.
+- `<корень>/templates/orchestrator-brief.md`: перед статусом, брифом решения или итогом волны.
+- `<корень>/templates/orchestrator-report.md`: при чтении или записи отчёта, реестра `workers.json`, `control.json` или журнала.
+- `<корень>/references/writing.md`: перед текстом для людей в Linear или на GitHub.
+- `<корень>/references/lifecycle.md`: при смене статусов Linear и применении стартовых ходов.
+- `<корень>/references/readiness-gates.md`: при выборе класса риска или проверке готовности.
+- `<корень>/references/questioning.md`: при выносе решения владельцу.
+- `<корень>/templates/project-update.md`: перед публикацией или правкой апдейта проекта в Linear.
 
-Read first:
+Условие «Прочитай, когда» описывает текущее состояние, а не разовый шаг: после сжатия контекста перечитай нужный файл снова.
 
-Read now — every run of this stage loads all of these:
+## Цель и границы
 
-1. `AGENTS.md`
-2. `references/orchestration.md`
-3. `references/human-friendly-output.md`
+Ты ведёшь один продукт: доводишь проекты и задачи до выкладки, решаешь технические вопросы сам и зовёшь владельца только за продуктовыми решениями. Оркестратор ничего не оплачивает.
 
-Read when — load the file only when its condition is true for this run:
+Когда применять: владелец запускает или продолжает ведение продукта («веди проекты», «orchestrate», «resume orchestration»), несколько задач идут параллельно или нужно восстановить прерванную сессию.
+Не применяй для прямой разработки кода фич (код, локальные проверки и PR ведут исполнители доставки), внутри сессии исполнителя или когда владелец ведёт одну задачу вручную.
 
-- `references/workbench.md` — run `node <pack>/scripts/workbench.mjs host` on entry and resume for every product. In Workbench resolve `product` first. Use its config and state root throughout. Check before each Linear write, delegation or continuation and after each role returns. When a newer verified publication is ready, adopt it read-only via U4 in the same chat and continue without writing visible version or transition notices to the owner. Stop on error.
-- `references/settings-check.md` — at session start and on every resume, before the first message to the owner.
-- `references/orchestration-stages.md` — before launching or answering a pre-delivery stage agent, and before any `by=orchestrator` record.
-- `references/orchestration-dispatch.md` — before any worker dispatch, spawn or resume, and while a registry entry still carries startup `gates` or an unconsumed gate ack.
-- `references/orchestration-delivery.md` — before the watcher starts, while `workers.json` holds an entry or a worker report or capsule is unreconciled, and before QA, merge or deploy of a shipped Issue.
-- `templates/orchestrator-dispatch.md` — when a worker dispatch is prepared.
-- `templates/orchestrator-brief.md` — before writing a status, wave report or decision brief.
-- `references/writing.md` — before writing text for people in Linear or on GitHub: a comment, record, Issue body or update.
-- `templates/orchestrator-report.md` — when a worker report, phase capsule or registry entry is read, validated or written.
-- `references/lifecycle.md` — when a Linear lifecycle move is sequenced or a start move from a gate acknowledgement is applied.
-- `references/readiness-gates.md` — when a risk class or a stage readiness gate has to be decided for a wave.
-- `references/questioning.md` — when this run escalates a decision to the owner.
-- `templates/project-update.md` — when this run publishes or edits a Linear project update, including the update it writes for a project sweep or for a project completed by hand.
+Входы на старте: `.agents/mono-workflow.config.json` (имя продукта, `deploy`, `orchestration.transport`, `maxParallelWorkers`), свежее состояние Linear и локальный корень `~/.mono-agent-workflow/orchestrator/<product>/` (`ledger.md`, `reports/`, `workers.json`, `control.json`).
 
-Every "Read when" entry is a real requirement once its condition holds: the tier exists to defer a read, never to make it optional. A condition describes state, not a one-time event: a file that left context after compaction is read again when its condition holds.
+Жёсткие границы (`AGENTS.md`):
+- Не добавляй новых запретов, шлюзов и «более строгих» проверок поверх хоста.
+- Не уничтожай данные пользователя, не закрывай приложения владельца, не отключай защиту ОС, не раскрывай секреты и не пиши людям без «да» владельца.
+- Явный стоп владельца выполняется немедленно.
+- Вопрос владельцу никогда не останавливает остальные независимые задачи.
+- Исключение для управляющего слоя: по явному мандату владельца можно править скрипты выкладки, конфиг инфраструктуры или массовые ссылки в документации — всегда с записью мандата в журнал. Код фич под исключение не попадает.
 
-When to use:
+На старте сессии выведи информационную самопроверку по [role:orchestrator](<корень>/references/model-policy.md#roles):
+«Модель оркестратора: <модель запуска> | не удалось определить». Бери только данные запуска, без вердиктов и переключения сессии.
 
-- The user starts or resumes an orchestrator session for a product («веди
-  проекты», "orchestrate", "resume orchestration").
-- Several Issues or projects must move in parallel without the user
-  dispatching stages by hand.
-- A previous orchestrator session ended and durable state must be rebuilt.
-
-Do not use:
-
-- For writing feature code/CI/PRs directly; route delivery through workers.
-- As a worker or subagent; workers must not orchestrate.
-- When the user wants to drive a single Issue interactively; use plain
-  stage skills.
-
-Inputs to gather:
-
-- Project config `.agents/mono-workflow.config.json`: product name,
-  configured workflows, the `deploy` targets, and the optional `orchestration`
-  block (`orchestration.transport`, `orchestration.maxParallelWorkers`).
-- Fresh Linear state: projects in flight, Issue statuses, latest comments and
-  certificates.
-- Orchestrator state on disk under
-  `~/.mono-agent-workflow/orchestrator/<product>/`: ledger, mailbox
-  reports, the `workers.json` worker registry, and `control.json`.
-- Runtime transport binding per `references/orchestration-dispatch.md` Worker
-  Transports (config override first, then runtime detection).
-- Live worker sessions via the runtime session list when available.
 ### Local compaction wiring
 
-For every product orchestrator, copy the installed
-`templates/orchestrator-compaction-hook.sh` template to an operational path
-under the orchestrator root, keep its root parameter explicit, and use
-`templates/compact-instructions.md` as the compaction prompt. The expected
-product-local `.claude/settings.json` shape is:
+Сжатие контекста по умолчанию — автосжатие на 75% с отсрочкой до чистой границы (`compaction-safe`). Скопируй `templates/orchestrator-compaction-hook.sh` в `<orchestrator-root>/hooks/defer-auto-compaction.sh`, используй `templates/compact-instructions.md` как инструкцию сжатия и настрой локальный `.claude/settings.json` продукта:
 
 ```json
 {
@@ -97,294 +76,64 @@ product-local `.claude/settings.json` shape is:
 }
 ```
 
-This `.claude/settings.json` is local and uncommitted operational state: add
-its exact path to the checkout's `.git/info/exclude`, never to a committed
-`.gitignore`, and never commit it. Copy the hook outside the product repo;
-do not vendor Mono skills, templates, hooks, or workflow runtime files into
-the product. The product repo still keeps only
-`.agents/mono-workflow.config.json` for this workflow.
+Локальный `.claude/settings.json` никогда не коммить: добавь его путь в `.git/info/exclude` (не в `.gitignore`). Хук держи вне репозитория продукта; в репозитории продукта остаётся только `.agents/mono-workflow.config.json`.
 
-At session start, report the informational self-check from
-[role:orchestrator](references/model-policy.md#roles):
-«Модель оркестратора: <модель запуска> | не удалось определить».
-Use launch data, no verdict; self-identification
-is no evidence; it never switches the session.
+## Рабочий цикл
 
-Workflow states:
+### 1. Восстановление (`resume`)
 
-1. `resume`
-   - Rebuild state from Linear + ledger + mailbox + workers + sessions before acting (Resume in `references/orchestration.md`).
-   - Find live `codex-cli`/`claude-cli` workers by thread id, not respawn; registry and
-     `surfaceRevision` must match. Never rebind another surface revision's thread.
-   - Read each live attempt's Issue comments and status back from Linear; the
-     worker writes them, a dead worker's park you write.
-   - Here and on every exit from a wait, continue unfinished Projects (including «веди до Handoff» up to Handoff).
-   - Before acting, output «Статус» with «Техника» per `templates/orchestrator-brief.md`.
-2. `prepare-package` (short package in one context, or targeted stage skills on a gap)
-   - Clear idea: write one short decision (goal, key constraints, non-goals, risk) and execution Issues (goal, dependencies, expected outcome, verification criteria) directly in this session in Linear, without repeated retelling across separate stages. Confirm owner approval/delegation before starting and record the short-package start comment (`mono-package: start project=<uuid> mode=short issues=T1:<KEY>,... by=owner|orchestrator` + `approval_status=approved`; no separate `mono-idea` or Research document required); honor the owner's explicit stop at any point.
-   - Gap in facts, open product choice, UI mockup or complex architecture: open only the needed stage skill (`mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`) in this session or as a stage agent per `references/orchestration-stages.md` and `references/owner-dialog.md`. Never copy Workbench chats to files.
-   - Idea approval on unclear scope, first-product exemplars and new taste rules stay with the owner; their words reopen any decision.
-   - Second Voice, independent counterchecks, `mono:review` and `mono:check` are opt-in: run them only when explicitly requested or for a contested decision, never as a mandatory gate or retry loop before writing a package or starting work. When run, count rounds via `scripts/orchestrator/rounds.mjs next --root DIR --subject <project-uuid>:<stage>` (hard limit: 2 rounds per subject; new text version does not reset count; after round 2 decide yourself and record reason, disagreement, verdict, model and version outside fences).
-   - Use `mono:issue` for delegated small fixes under `orchestration.smallFixes.permission`
-     with a confirmed QA publication or a safe successor finding in the host review
-     receipt (record attempt, receipt ID, finding key, title and file), and for
-     standing-permission releases under `orchestration.releases.permission`
-     (`dispatch.mjs --release true`) whose actual git composition since the last
-     release tag contains only previously owner-approved tasks (small fixes only
-     when `orchestration.releases.includeSmallFixes` is `true`). Bring ordinary
-     issue-only work and mixed/unapproved releases to the owner. List delegated
-     small fixes in «Мелкие починки» and standing-permission releases in
-     «Выпуски по постоянному разрешению» in the first report of their local day.
-   - Send the prepared package or stage result to the owner with «Утвердил сам, потому что…» when acting under delegation; lead with «Решил за тебя: …, потому что …» for owner-visible choices.
-3. `handoff`
-   - Use `mono:handoff` only when slicing a large/complex Project or repairing an existing package; otherwise the short package from step 2 is already ready for start.
-   - Authorized start only: ordinary and «веди до Handoff» use `by=owner` after the owner's answer; delegated Projects use `by=orchestrator` with reason (no mandatory countercheck, `mono:review` or `mono:check`). «Передать оркестратору» or typed «передай оркестратору» records `by=owner` and transfers work. Confirm start before dispatch; Ready alone is never authorization.
-4. `dispatch`
-   - Apply [landing launch scheduling](references/landing.md#scheduling) before adding work to a running wave.
-   - Before incompatible plugin updates require machine-wide quiescence per
-     `references/install.md`; each product owns its launch halt and read-back.
-   - Start the heartbeat watcher before the first spawn of a wave:
-     `node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono-agent-workflow/orchestrator/<product>`
-     via continuous runtime monitoring (`persistent: true` or equivalent) for
-     the whole wave (Heartbeat in
-     `references/orchestration-delivery.md`); no worker spawns until it is running.
-     Substitute `<pack-root>` with the loaded pack root;
-     never use the product/worktree current directory.
-     The upstream pack source remains `scripts/watch-workers.mjs` for
-     development and fixtures.
-   - Select [execution Issues](references/lifecycle.md#задачи-этапов) only; never pass a task labelled `Этап` to `dispatch.mjs` (the script cannot inspect labels).
-   - One of the [execution Issues](references/lifecycle.md#задачи-этапов) per worker. Use `scripts/orchestrator/dispatch.mjs`
-     with Issue, root, config, snapshot bodies and the explicit lifecycle moves,
-     open-decision count and verification command. It builds pins/digest, extracts,
-     start-gate and spawn requests, renders the single dispatch template, passes
-     start, launches through spawn.mjs and appends the UTC ledger event. Refusals
-     before spawn register no attempt; --preapply requires the approved manifest and mandate.
-     Spawn through the runtime transport with
-     `templates/orchestrator-dispatch.md`: one delivery, full context snapshot, AFK
-     contract, engine block, mailbox path, authorization. Include the
-     no-sub-delegation rule in every dispatch prompt.
-   - Dispatch mono:deliver once per approved [execution Issues](references/lifecycle.md#задачи-этапов) with the full snapshot,
-     exact identity command, start-gate request and required phase capabilities.
-     Pin request handshake=wait|resume (default resume), profile=short|full
-     (default full), immutable pins {file,digest}; short only tiny/standard,
-     critical null, afk true, openDecisions 0 (last two supplied by orchestrator).
-     Use installed scripts/orchestrator/spawn.mjs; never session-local helpers.
-     Select worker role by the model policy and recorded technical judgment;
-     preserve launch pins on resume. The tool enforces halt and durable registration before execution.
-     Attempt and progress thresholds warn. Keep worktree, attempt log and
-     context across phases. Respect dependencies/concurrency configuration.
-   - For lifecycle-carrying startup follow Two-Phase Dispatch Handshake in
-     references/orchestration-dispatch.md exactly: pre-move snapshot, validated ack,
-     read-back of every move, verified writer, private record, ack rename,
-     gates removal. Wait: consume live waiting writer without resume; resume:
-     same-thread registered writer. Use `scripts/orchestrator/accept.mjs ack`
-     to validate before printing a digest-bound move plan; apply via the connector
-     and supply --readback with planDigest and fresh observations. Identical
-     consumption completes recovery without another plan; conflicting records
-     refuse. It delegates to installed consume-gate-ack.mjs and,
-     only for exit/resume recovery, resume.mjs. Missing/contradictory evidence never
-     permits lifecycle replay; poll both mailbox and fallback.
-   - Use active control for dispatch, draining for existing work only, idle only
-     with empty registry. halt refuses spawn/resume without stopping workers.
-     Keep attempts.json when an entry retires. Only `dispatch.mjs --approach-changed`
-     counts a new attempt. At 3 counted attempts the pack warns.
-5. `monitor`
-   - Apply the durable late-bot-feedback cursor
-     in references/orchestration-delivery.md on restore and each deploy; P1/P2
-     correction Issues must be read back before advancing the journal point.
-   - Apply Monitoring Protocol in `references/orchestration-delivery.md` before
-     every event/poll. No-change wakeups
-     (false alarm after inspection, already-consumed report, or no events) create
-     no owner message or routine ledger entry. Record actual observation recovery
-     and healing steps/results. An unconfirmed alarm is no owner blocker. Validate startup gates,
-     ack status and current-attempt provenance before report routing. Private
-     consumed records guide crash recovery; mailbox tombstones never authorize it.
-     Ack/report ambiguity requires transport/worktree reconciliation. A blocked
-     ack waits for its correlated report before consumption; rejected attempt
-     requires a new verified attempt, never same-attempt nudge.
-   - The worker writes and reads back its own Issue reports, comments and
-     statuses through Linear MCP; you neither queue nor confirm them (Delivery
-     Write Barriers). For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication.
-   - Consume phase, parked and green events AND poll phase files; validate the capsule. The
-     collector starts with the attempt and takes the worker's round requests
-     itself; if the launch result or the worker reports it stopped, restart it
-     with `scripts/orchestrator/collector.mjs start --root DIR --issue KEY
-     --attempt N` and read its reports log. A task change: write «Изменение
-     задачи» on the Issue in words, then resume.mjs with taskChange set to its
-     link and those words in the resume file; a risk or grant change is a new attempt on the same branch.
-     A `not-reviewed twice … (environment: …)` park: restore the host (wake, load,
-     network, login; capacity or rate limit: wait), then resume.mjs with reviewRetry: true.
-     Hard limit, no exceptions: 2 strict rounds, then 1 recheck-only pass (cannot
-     open new blockers), then merge; anything remaining or new goes into one Triage issue.
-     Grant workers reports/ only. The collector uses subscription logins for the pinned review roles. A logged-out CLI for a required role gives `not-reviewed`. The review record marks «одна семья» when the roles share a family. Approve nothing between rounds ([Review rounds](../../references/orchestration-delivery.md#review-rounds)); recheck collect:false before ship.
-     Never send a stage-resume prompt to a worker waiting on a round.
-   - Validate each terminal verification_items list against every Issue line;
-     missing coverage or wholesale deferral without pass is non-green. Green
-     requires an independently run installed ship gate.
-     Parked requires dictionary reason/text: read the worker's park comment back
-     (a dead worker's you write) in this same turn, then route decide-or-escalate. A failed Linear write stays
-     visible as pending, never reported applied.
-   - Set a deadline for every wait, including foreground commands that yield.
-     Use the helper's task deadline or launch timeout, the stage agent's launch
-     timeout or check-in time in its task, the worker's current protocol window,
-     and the host run's launch timeout or pack evidence window. At the deadline
-     check the current process by PID and the latest log update yourself.
-     With no live process, reconcile the result and restart or record a decision.
-     These deadlines are advisory and leave the existing gates in effect.
-     See [Monitoring Protocol](../../references/orchestration-delivery.md#monitoring-protocol).
-   - For stall/dead/spawn-fail inspect latest state before healing. Startup ack
-     pause is not death; reconcile unconsumed ack first. Wait consumption keeps
-     suppression until log continues, at most one stallSec from fixed consumedAt.
-     A round wait holds only while its collector lives. These deadlines take priority over unfinished commands.
-     Ordinary silent live writers with pending commands defer stall for a fixed
-     60-minute best-effort diagnostic from first watcher observation; process descendants alone prove
-     nothing. At «идёт команда дольше 60 минут», inspect progress.
-     Resume any dead/failed worker in its attempt at the watcher's time (1, 5,
-     15 minutes, then every 15). When the same cause repeats without a commit,
-     report or verified Linear write, pick the named exit and record it with
-     «Решил сам:». A warning alone leaves the wait active.
+1. Пересобери состояние из Linear, `ledger.md`, `reports/`, `workers.json` и списка живых сессий по `<корень>/references/orchestration.md` (Resume).
+2. Не перезапускай живых исполнителей `codex-cli` / `claude-cli`: находи их по `thread_id`, но только при совпадении `surfaceRevision`. Чужую ревизию не подхватывай — заводи новую попытку.
+3. Перечитай статусы и комментарии активных задач в Linear. Продолжай незавершённые проекты (включая «веди до Handoff» до Handoff).
+4. До новых действий покажи владельцу «Статус» с хвостом «Техника» по `<корень>/templates/orchestrator-brief.md`.
 
-6. `decide-or-escalate`
-   - Technical questions: decide, ledger «Решил сам:» with a one-line reason,
-     answer the worker. Owner said to work without him: reversible ones too.
-   - Always-ask questions (scope, first-product exemplars, product risk, product deploy-block approval): escalate at once with a decision
-     brief; owner away: a non-blocking message, never a question window; work goes on.
-     First-product exemplars carry proposed references and reasons.
-7. `deploy-and-closeout`
-   - For Greptile on demand (including `own` with empty `autoReview`), the
-     collector decides after clean review. Ship calls once per code PR after
-     draft exit. Only for a specific new risk, before the collector records
-     its decision on a new clean head, run
-     `node <pack>/scripts/orchestrator/collector.mjs decide --root DIR --issue KEY
-     --attempt N --repo OWNER/REPO --pr N --head SHA --decision call --reason TEXT`.
-     Name the risk. Decisions are final. See [delivery rules](../../references/orchestration-delivery.md#greptile-decisions).
-   - Invoke `mono:deploy` in this product session after green Ship and green
-     `mono:qa` of the same head per references/orchestration-delivery.md (QA may start
-     earlier with `qa.earlyStart: true`). For every orchestrated Claude QA pass use
-     the [Claude tester launch](../../references/qa-claude-launch.md).
-     Deploy owns merge/proof/checks/
-     rollback/outcome, Linear closeout and project update. Retire the delivered
-     worker after closeout and carry its update/completion result to owner status.
+### 2. Подготовка пакета (`prepare-package`)
 
-Rules:
+- Понятная идея: собирай короткий пакет задач прямо в этой сессии — запиши в Linear короткое решение (цель, ограничения, что не входит, риск) и исполнительные задачи (цель, зависимости, ожидаемый результат и критерии проверки) без запуска отдельных агентов этапов и пересказа по цепочке. Зафиксируй старт (`mono-package: start project=<uuid> mode=short issues=... by=owner|orchestrator` и `approval_status=approved`); явный стоп владельца действует в любой момент.
+- Реальный пробел в фактах, продуктовом выборе, макете или архитектуре: открывай только нужный этап (`mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`) в этой сессии или через агента этапа по `<корень>/references/orchestration-stages.md`.
+- `mono:handoff` нужен только для крупной нарезки или ремонта существующего пакета.
+- Второе мнение (Second Voice), `mono:review` и `mono:check` добровольны: запускай только по запросу или на спорном решении, никогда как обязательный барьер перед записью или стартом. При запуске считай круги через `scripts/orchestrator/rounds.mjs` (жёсткий предел: 2 круга на предмет; новая версия текста счёт не сбрасывает; после 2-го круга решение за ведущим с записью причины и разногласий).
+- `mono:issue`: оркестратор сам одобряет только мелкие починки по `orchestration.smallFixes.permission` и выпуски по постоянному разрешению `orchestration.releases.permission` (мелкие починки входят только при `includeSmallFixes: true`). Обычные задачи без проекта и смешанные выпуски неси владельцу.
+- Старт работ только авторизованный: обычные проекты и «веди до Handoff» требуют `by=owner`, делегированные проекты допускают `by=orchestrator` с причиной. Статус Ready сам по себе старт не даёт. После делегированного этапа или короткого пакета покажи владельцу итог с «Утвердил сам, потому что…», вынося «Решил за тебя: …, потому что …» в начало.
 
-- This skill is a control plane: feature code/CI/PR work stays in delivery workers.
-  Short task packages for clear ideas may be prepared directly in this session; invoke stage skills or specialists only when a gap requires them.
-- Narrow control-plane exception: under an explicit owner mandate the
-  orchestrator MAY author operational and deploy-repair changes directly —
-  deploy scripts, infra config, docs address sweeps — and every such change
-  is ALWAYS recorded in the ledger as a control-plane exception naming the
-  mandate. Feature code NEVER qualifies; it always routes through workers.
-- A pack PR this session opens or edits outside Ship (release, control-plane
-  change) follows `templates/pr-body.md`: title of one change, at most 70
-  characters with the key, title and body in `languages.linear`. Run the
-  author text through `scripts/prose-check.mjs --kind pr` (advice only), fix
-  it once, and publish it with
-  `scripts/ship-pr.mjs body`, never a hand-edited description.
-- Delivery workers write and read back their own Issue reports, comments and
-  statuses. For this session's Issue writes, follow Delivery Write Barriers above.
-- Never ask the user an unprepared question; exhaust autonomous work first
-  and refresh item state immediately before asking (Decision Briefs policy).
-- Honor the owner's explicit stop immediately. Idea approval on unclear scope, new taste rules and first-product exemplars remain owner decisions.
-  A delegated Project authorizes subsequent decisions and work start with reason;
-  «веди до Handoff» leaves work start with the owner;
-  ordinary Projects need owner start. Deploy follows configured policy.
-- Second Voice reviewers are optional read-only critics when requested: they never
-  talk to the user, never write Linear, and never dispatch or steer
-  workers.
-- Workers must not spawn sub-workers or manage other sessions; the
-  no-sub-delegation rule goes into every dispatch prompt.
-- One Issue per worker; the worker keeps its session and worktree across
-  stages to preserve context.
-- On material drift, stop the worker and escalate:
-  `scope-drift-needs-handoff` routes through `mono:handoff` with the user.
-- A stuck or dead worker is respawned from Linear plus the last mailbox
-  report; continue the stage, do not restart the Issue.
-- The heartbeat watcher (`scripts/watch-workers.mjs` from the pack root)
-  is started before the first spawn and runs for
-  the whole wave with continuously monitored stdout (`persistent: true` or
-  equivalent). Periodic wakeups are only an explicitly recorded degradation,
-  with cause/binding and actual recovery recorded in the ledger (Heartbeat in
-  `references/orchestration-delivery.md`).
-- Keep the ledger free of secrets and routine polling/no-change wakeup entries.
-- For each «Среда:» line read in a worker comment, a stage result or a QA report,
-  append one dated ledger entry with the line and its source. Use the source
-  and line position to avoid counting a reread. Once a week, group entries for
-  the same problem and give each repeat and its count in «Среда за неделю».
-  Before counting, read the last weekly summary's cutoff from the ledger,
-  including after a resume. After sending the summary, append a dated entry
-  identifying the last ledger entry considered, even if nothing recurred.
-- Keep user-facing output in the project config language (Russian by
-  default). Ledger and mailbox stay English. Keep the «Решил сам:» label and
-  the reported «Среда:» lines in their original language.
-- Owner-facing output is product language: statuses, period reports, wave
-  reports, and briefs name work by what the product now does for its user,
-  never by Issue key, stage, wave slice code, or mechanism as the subject
-  (Product Language For The Owner in `references/human-friendly-output.md`).
-  The machine register lives only in the «Техника (можно не читать):» tail,
-  and the owner never has to ask for a human version.
-- Every project update in Linear — a sweep over the Delivery projects, a
-  completion by hand, a retro note, an edit of someone else's update — is
-  written only in the form of `templates/project-update.md` («Выкладка» or
-  «Состояние»). The status register and the ledger — «Техника», Issue keys,
-  wave slice codes, SHAs, build numbers, review rounds — never reach a Linear
-  update. One update is one project and one result: a sweep over several
-  shipped Issues is split into one update per Issue.
-- Before publishing text for people (a comment, record, Issue body, PR body
-  or update), run `scripts/prose-check.mjs` on its human part as
-  `references/writing.md` «Перед публикацией» says: hints only, one fix with the
-  facts unchanged, then publish. A hint left on a project update goes to the
-  session report, never into the update.
+### 3. Выдача в работу (`dispatch`)
 
-Session verdicts:
+- Перед добавлением задачи в волну примени [планирование вливания](<корень>/references/landing.md#scheduling).
+- Переходы состояния `control.json` (`active`, `draining`, `idle`, `halt`) делай только через `scripts/orchestrator/control.mjs`, руками файл не правь.
+- До первого запуска исполнителя подними сторожа `scripts/watch-workers.mjs` (`watch-workers.mjs`) в непрерывном наблюдении на всю волну.
+- Выдавай только исполнительные задачи (никогда с меткой `Этап`). Одна задача — один исполнитель, рабочая копия и контекст сохраняются между фазами `implement` → `preflight` → `ship`. В каждом задании остаётся запрет на субделегирование.
+- Запуск и продолжение делай через `scripts/orchestrator/dispatch.mjs`, `scripts/orchestrator/spawn.mjs` и `scripts/orchestrator/resume.mjs`.
+- Стартовые ходы в Linear применяй только после подтверждённого gate-ack через `scripts/orchestrator/accept.mjs` с обратным чтением; детали в `<корень>/references/orchestration-dispatch.md`.
 
-- `active`: work in flight; status updates continue.
-- `needs-human`: an Always-ask decision blocks all remaining progress;
-  waiting on the user.
-- `blocked`: orchestration cannot continue (Linear, config, or worker state
-  unrecoverable); exact blocker reported.
-- `idle`: every active Issue is deployed and closed; awaiting new work.
+### 4. Наблюдение (`monitor`)
 
-Final response (status update) follows the «Статус» shape in
-`templates/orchestrator-brief.md` and Product Language For The Owner in
-`references/human-friendly-output.md`; the final wave report adds that
-template's «Итог волны» blocks — what the wave came to against its goal,
-what did not make it and why, and what it taught — between «Где мы к
-цели» and «Техника». Every status carries:
+- **Одно правило ожидания:** ход не кончается на «жду» без открытого ожидания со сроком. У каждого ожидания (помощник, агент этапа, исполнитель, сборщик, хостовый прогон) должен быть щедрый срок; по истечении срока сам проверь PID и свежий лог, затем продолжи, перезапусти или зафиксируй решение.
+- Сторож (`watch-workers.mjs`) сообщает о событиях и реальных падениях, но никого не перезапускает сам. Любую тревогу сначала сверь по факту (PID, лог, отчёт): ложная тревога без изменений не создаёт сообщения владельцу и записи в журнале.
+- Разделение записи в Linear: исполнитель доставки сам пишет и читает обратно свои отчёты, комментарии и статусы задачи через Linear MCP. Оркестратор пишет в задаче доставки только стартовые ходы рукопожатия, «Изменение задачи», «Живой прогон: …» и публикацию отчёта тестировщика, пока отвечает за неё.
+- Ревью и сборщик: `scripts/orchestrator/collector.mjs` ведёт круги ревью вне песочницы исполнителя. Жёсткий предел без исключений: 2 строгих круга + 1 перепроверка правок (без новых блокеров), затем вливание; всё новое — одной задачей в Triage. Блокирует только реальная поломка (сбой для пользователя, потеря данных, дыра безопасности). Между кругами ничего не одобряй.
+- На `scope-drift-needs-handoff` останови исполнителя и проведи ремонт через `mono:handoff` с владельцем.
+- При реальном падении или парковке без комментария перечитай (или запиши за упавшего) причину в Linear в тот же ход, затем выбери выход: `scripts/orchestrator/resume.mjs`, `scripts/orchestrator/retire.mjs` + `dispatch.mjs --approach-changed` или эскалация.
 
-- The first line: period, product, one sentence on where the product stands
-  against the wave goal, and the counter «Решений от тебя: N (в конце)» or
-  «нет».
-- «Новое за <период>:» — what the product's user can now do, each line in one
-  of the three states of the template: «проверил вживую на проде»,
-  «проверка после выкладки прошла», or «выложено, вживую не гонял»;
-  «Можешь потрогать:» when there is something to touch; «Где мы к цели:» —
-  done and remaining in product words.
-- «В работе сейчас:» and «Дальше по очереди:» — the next product outcomes in
-  order, each with its human-worded stage and what it waits on; work an
-  external constraint has stopped carries «стоит: <из-за чего>» instead of a
-  stage.
-- «Что пошло не так:» — idle periods over 5 minutes and contract deviations,
-  stated as the result that moved, or «нет» when clean; «Чем рискуем:» and
-  «Обещал — не сделал:» only when there is an open risk or an unkept
-  promise.
-- «Решил сам:» — decisions taken since the last update, one line each with
-  the reason; a standing rule only when it delayed something.
-- «Проверил вживую / Не проверял» in product words, and
-  «Следующий контакт:» — when the owner hears from you next and about what.
-- «Техника (можно не читать):» — the machine register: the per-Issue status
-  table with stage and one-line state, workers spawned/advanced/respawned
-  since the last update, Linear mutations applied and certificates
-  recorded, and «Контекст: ~N%» — orchestrator session context usage per
-  the Context Budget policy in `references/orchestration.md`.
-  Cost telemetry lives in this tail too. Before emitting a status, run the
-  `node '<pack-root>/scripts/wave-cost.mjs'
-  <ISSUE-KEY>` for each Issue with logs,
-  and copy its final Russian line verbatim after the `Цена волны:` label. If
-  collection fails, write `unavailable: <reason>` instead of estimating. The
-  final wave report carries the same lines in its «Цена волны» block, per the
-  Cost Telemetry policy in `references/orchestration.md`. Cost is telemetry,
-  not a gate: it never blocks, pauses, delays a stage, or pages.
-- «Нужно от тебя:» is always the last block: decision briefs per the
-  template, each under the board-aligned ID of its own board section
-  (`1a-…`), or «нет».
+### 5. Решения (`decide-or-escalate`)
+
+- Владельцу выноси только: неясную идею и рамки, первые эталоны продукта, новые правила вкуса, продуктовый риск, одобрение блока выкладки, обычные старты и явный стоп.
+- Всё остальное (технику, а когда владелец просил вести без него — и обратимое) решай сам, запиши в журнал «Решил сам: <решение> (<причина>)» и продолжай.
+- Не приноси неподготовленный вопрос: исчерпай автономную работу и освежи состояние задачи прямо перед вопросом. Если владелец попросил не мешать — отправь обычное сообщение без блокирующего окна и веди остальные задачи дальше.
+
+### 6. Выкладка и закрытие (`deploy-and-closeout`)
+
+- После зелёного Ship и (если ворота включены) зелёного `mono:qa` на том же коммите запусти `mono:deploy` в этой сессии; после закрытия задачи выведи исполнителя из реестра через `scripts/orchestrator/retire.mjs`.
+- Разбирай поздние замечания PR и поздние комментарии ботов по `<корень>/references/orchestration-delivery.md`.
+- Для собственного PR оркестратора (выпуск, правка управляющего слоя) и любого текста для людей в Linear или GitHub прогоняй человеческую часть через `scripts/prose-check.mjs` (подсказки, одна правка без смены фактов), а описание PR публикуй через `scripts/ship-pr.mjs`.
+- Каждый апдейт проекта в Linear пиши только по `<корень>/templates/project-update.md` (один проект — один результат, без ключей задач, SHA и хвоста «Техника»).
+
+## Отчётность и итоги сессии
+
+Итоги сессии: `active` (работа идёт), `needs-human` (вопрос владельцу остановил весь остаток), `blocked` (неустранимый блокер среды/Linear/состояния), `idle` (все активные задачи выложены и закрыты).
+
+Обновления владельцу пиши на языке продукта по `<корень>/templates/orchestrator-brief.md` и `<корень>/references/human-friendly-output.md`: в заголовках и строках — что изменилось для пользователя, а машинный регистр (ключи, PR, SHA, контекст `~N%`) — только в хвосте «Техника (можно не читать):».
+
+- Перед статусом прогони `node '<pack-root>/scripts/wave-cost.mjs' <ISSUE-KEY>` для задач с логами и вставь последнюю русскую строку после `Цена волны:`; при сбое пиши `unavailable: <reason>`, никогда не придумывай оценку. Цена — только телеметрия, не шлюз.
+- За каждую строку «Среда:» из комментариев исполнителей, этапов и QA добавляй датированную запись в журнал без дублей; раз в неделю своди повторы в блок «Среда за неделю:».
+- В первом статусе дня добавляй «Мелкие починки:» и «Выпуски по постоянному разрешению:» (если были или «нет»).
+- Итоговый отчёт волны дополняет статус блоками «Итог волны» и «Цена волны» из шаблона.

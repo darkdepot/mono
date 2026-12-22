@@ -1,26 +1,14 @@
-# Worker Report And Ledger Shapes
+# Форматы отчётов, реестра и журнала
 
-Machine-facing shapes for the `mono:orchestrate` mailbox. The worker report
-JSON is English only, except `verification_items[].item`, which carries the
-Issue's «Как проверить» lines verbatim in their original language. Ledger
-entries are English except the fixed domain term
-«Решил сам:» / `решил сам` from `references/orchestration.md`. No secrets in
-either shape.
+Машинные форматы для `mono:orchestrate`. JSON-поля отчётов и реестра — по-английски (кроме дословных строк `verification_items[].item` из «Как проверить» и метки «Решил сам:» / `решил сам` в журнале). Секреты запрещены везде.
 
 ## Worker Report
 
-Use the Worker Report section of `references/worker-contract.md` for phase capsules, round requests, final green/parked reports, verbatim verification items and the parked-reason dictionary.
+Форматы фазовых капсул, запросов раундов, финальных отчётов `green`/`parked`, `verification_items` и словарь причин парковки описаны в `references/worker-contract.md` (Worker Report).
 
 ## Worker Registry
 
-Path: `~/.mono-agent-workflow/orchestrator/<product>/workers.json`
-
-Orchestrator-owned runtime metadata; workers never read or write it. One
-entry per Issue, updated on gate pre-registration, spawn, phase progress, and
-respawn. The registry
-is what lets a fresh orchestrator session rebind to surviving `codex-cli`
-threads (`codex exec resume <thread_id>`) instead of respawning them, and it
-is the durable source of the gate names dispatched for the current attempt.
+Путь: `~/.mono-agent-workflow/orchestrator/<product>/workers.json`. Ведут только команды оркестратора; исполнители файл не читают и не пишут.
 
 ```json
 {
@@ -59,72 +47,16 @@ is the durable source of the gate names dispatched for the current attempt.
 
 ### Model provenance
 
-For each new launch, record `model_policy` and `model_launch` in both the
-generated dispatch and registry. `model_policy` is the intended row's role,
-model and effort; `model_launch` is what was actually set, not a copy of that
-intent. Use JSON null for unknown values (never the string "null"). The
-`model_launch.case` matches `transport`:
+Для каждого нового запуска записывай `model_policy` (намерение из политики) и `model_launch` (фактические параметры запуска, с JSON `null` для неизвестного):
+- `codex-cli`: точные `model_parameter` и `effort_parameter`, `effort_source: "explicit"`, `actual_model: null`.
+- `fallback`: алиас в `model_parameter`, `effort_parameter: null`, `effort_source: "runtime-default"`, `actual_model: null`.
+- `claude-code-desktop`: неизвестные параметры `null`, `effort_source: "unknown"`, `actual_model: null`, в `evidence` — `"manually selected, actual model unverified"`.
 
-- `codex-cli`: `model_parameter` and `effort_parameter` are the exact values
-  passed in the command; `effort_source` is `explicit`. Codex does not report
-  the served model, so `actual_model` remains null.
-- `fallback`: `model_parameter` is the actual Agent runtime alias, with its
-  alias-to-id mapping recorded as an assumption in `evidence`.
-  `effort_parameter` is null, `effort_source` is `runtime-default`, and
-  `actual_model` is null. Intended effort is not an applied parameter.
-- `claude-code-desktop`: the owner selects manually; parameters not observed
-  remain null, `effort_source` is `unknown`, and `actual_model` is null.
-  Record "manually selected, actual model unverified" in `evidence`.
-
-Legacy entries without these fields stay without them: never backfill from
-the current policy. Unknown historical parameters stay unknown. Existing
-threads retain launch pins; new values apply only to launches after install.
-Resume still requires the existing pack identity gate. These fields add
-provenance, not a runtime audit or permission to change a running model.
-
-`gates` is optional. When present it is a non-empty array of unique,
-non-empty strings, permitted only on the registry entry for a gate-carrying
-`mono:deliver` dispatch. It is scoped to the current attempt identified by
-`log`: a verified new gate attempt replaces it with that attempt's exact list,
-and it never survives handshake consumption or another attempt.
-When an ack exists, an absent or malformed `gates` value makes the ack
-unusable and requires a verified new attempt with a correct list. With no ack,
-field absence does not change the entry's watcher liveness signals.
-
-`product_name` is optional: the product-language name this Issue is called
-by in owner-facing statuses, so an orchestrator that resumed or compacted
-keeps speaking product language instead of falling back to the Issue key.
-It is descriptive metadata — it gates nothing, changes no worker contract,
-and never replaces the Issue key in machine fields.
-
-`thread_id: null` together with `pid: null` is permitted only for the
-inactive gate-startup state: a gate-carrying `mono-deliver` entry with valid
-`gates`, its empty attempt-numbered `log`, and publication-time `spawned_at`,
-atomically registered only after that log file and its `logs/` directory have
-both been fsynced and before the worker process starts. The watcher keeps that
-state quiet for one bounded startup window measured from `spawned_at`, never
-from log mtime. Until a valid `thread.started` arrives, empty or partial
-output, contamination, another JSON event, and complete non-JSON output all
-remain bounded; at timeout the watcher emits `spawn-fail`. A missing, invalid,
-or more-than-five-seconds-future timestamp emits `spawn-fail` immediately,
-never `dead`. Each watcher pass reads at most 256 KiB and resumes at its saved
-cursor, so a busy pre-start log cannot block other workers and a later
-`thread.started` remains discoverable. At timeout the watcher freezes the
-observed size and finishes that snapshot before `spawn-fail`; later appends do
-not extend the deadline. `--once` completes it through additional bounded
-passes, and elapsed milliseconds are compared without rounding the startup
-window upward. A missing or unreadable attempt log also emits
-`spawn-fail`.
-The launcher records pid immediately, while thread_id stays null through the
-same bounded startup window. After `thread.started`, it records thread identity while preserving `log`
-and `gates`; every other live `codex-cli` entry carries verified process
-identity.
+Старые записи без этих полей не дозаполняй. При продолжении потока пины запуска сохраняются. Опциональное поле `product_name` хранит имя задачи на языке продукта для статусов владельцу; `gates` существует только на время стартового рукопожатия и снимается после подтверждённого потребления ack.
 
 ## Product Control
 
-Path: `~/.mono-agent-workflow/orchestrator/<product>/control.json`
-
-The orchestrator owns this file beside `workers.json`. Its complete schema is:
+Путь: `~/.mono-agent-workflow/orchestrator/<product>/control.json`. Переходы делай только через `scripts/orchestrator/control.mjs`:
 
 ```json
 {
@@ -133,13 +65,11 @@ The orchestrator owns this file beside `workers.json`. Its complete schema is:
 }
 ```
 
-`active` permits normal dispatch, `draining` permits only existing work to
-close, and `idle` means no live work remains. Quiescence requires both
-`state: idle` and an empty `workers.json`; neither signal is sufficient alone.
+`active` разрешает новые запуски, `draining` доводит только текущие, `idle` допустим только при пустом `workers.json`, `halt: true` запрещает запуск и продолжение, не трогая живые процессы.
 
 ## Ledger Entry
 
-Path: `~/.mono-agent-workflow/orchestrator/<product>/ledger.md`
+Путь: `~/.mono-agent-workflow/orchestrator/<product>/ledger.md`.
 
 ```text
 ## <YYYY-MM-DD>
@@ -150,6 +80,4 @@ Path: `~/.mono-agent-workflow/orchestrator/<product>/ledger.md`
 - <HH:MM> blocker: <exact blocker and what is needed>
 ```
 
-Only the orchestrator writes the ledger. Routine polling is never recorded.
-
-Delivery entries keep stage=mono-deliver across phases. Startup gates are removed only after durable handshake consumption. Phase reports bind attempt, sequence and head; a review round is a round request whose collector result binds that request. Use scripts/orchestrator tools from the installed runtime. attempts.json retains per-Issue counts after active entries retire; never reset it to bypass a configured cap. halt refuses both spawn and resume without touching an existing process.
+Журнал ведёт только оркестратор, строго добавлением в конец. Рутинный опрос не записывай; `attempts.json` не сбрасывай.

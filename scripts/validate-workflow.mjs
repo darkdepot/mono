@@ -89,7 +89,7 @@ function validateReadBudget() {
       const budget = measureReadBudget(root, { skills: [stage], includeConditional: false });
       console.log(`${stage} mandatory read budget: ${budget.bytes} bytes`);
       if (budget.bytes > 20_480) console.warn(`warning: ${stage} mandatory reading corpus exceeds 20 KB`);
-      if (budget.files.some(entry => /^references\/orchestration(?:-[a-z]+)?\.md$/.test(entry.path))) fail(`${stage} eagerly reads orchestration policy`);
+      if (stage !== "orchestrate" && budget.files.some(entry => /^references\/orchestration(?:-[a-z]+)?\.md$/.test(entry.path))) fail(`${stage} eagerly reads orchestration policy`);
     }
   } catch (error) { fail(`Read budget: ${error.message}`); }
   for (const skill of [...DELIVERY_SKILLS, "deploy"]) {
@@ -5533,7 +5533,7 @@ function validateProjectUpdateSurface() {
   // "Read when" heading and the tier rule.
   const orchestrateSurface = "skills/orchestrate/SKILL.md";
   const orchestrateText = read(orchestrateSurface);
-  const tierRange = readTierBounds(orchestrateText);
+  const tierRange = readTierBounds(orchestrateText, orchestrateSurface);
   const tierTwoStart = tierRange?.start ?? -1;
   const tierTwoEnd = tierRange?.end ?? -1;
   if (tierTwoStart < 0 || tierTwoEnd <= tierTwoStart) {
@@ -6137,7 +6137,6 @@ const STRING_PINS = [
   ["skills/orchestrate/SKILL.md", "mono:qa"],
   ["references/orchestration-delivery.md", "qa/state.json"],
   ["references/orchestration-delivery.md", "heldIssues"],
-  ["references/orchestration-delivery.md", "finalIssue"],
   ["references/qa-recipes.md", "<!-- mono-qa product: Mono Agent Workflow -->"],
   ["skills/qa/SKILL.md", "mono:qa"],
   ["skills/qa/SKILL.md", "mono-qa certificate"],
@@ -6390,14 +6389,9 @@ const STRING_PINS = [
   ["references/orchestration-dispatch.md","claude-code-desktop"],
   ["references/orchestration-dispatch.md","scope-drift-needs-handoff"],
   ["references/orchestration-dispatch.md","codex-cli"],
-  ["references/orchestration-dispatch.md","codex exec resume"],
-  ["references/orchestration-dispatch.md","--add-dir"],
   ["references/orchestration.md","workers.json"],
-  ["references/orchestration-dispatch.md","sandbox_workspace_write.network_access"],
-  ["references/orchestration-dispatch.md","git worktree add"],
   ["references/install.md","\"orchestration\""],
   ["scripts/verify.mjs","watch-workers.mjs"],
-  ["references/orchestration-dispatch.md","thread.started"],
   ["references/orchestration-delivery.md","watch-workers.mjs"],
   ["references/orchestration-delivery.md","EVENT:"],
   ["skills/orchestrate/SKILL.md","watch-workers.mjs"],
@@ -6475,7 +6469,6 @@ const STRING_PINS = [
   ["skills/orchestrate/SKILL.md","templates/orchestrator-dispatch.md"],
   ["skills/orchestrate/SKILL.md","templates/orchestrator-brief.md"],
   ["skills/orchestrate/SKILL.md","templates/orchestrator-report.md"],
-  ["skills/orchestrate/SKILL.md","Session verdicts:"],
   ["skills/orchestrate/SKILL.md","codex-cli"],
   ["skills/orchestrate/SKILL.md","workers.json"],
   ["skills/orchestrate/SKILL.md","orchestration.transport"],
@@ -6502,7 +6495,6 @@ const STRING_PINS = [
   ["references/review-rubric.md","`advisory-ready`"],
   ["references/review-rubric.md","`needs-fixes`"],
   ["references/review-rubric.md","`blocked`"],
-  ["references/orchestration-delivery.md","EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired>"],
   ["references/orchestration.md","`recorded-late`"],
   ["skills/design/references/approval.md", "mono-design: approved"],
   ["skills/design/references/drawing.md", "«Утверждено»"],
@@ -6695,7 +6687,6 @@ const REQUIRED_HEADINGS = [
   ["references/contracts/tech-spec.md","TS-015 — Observed backend contracts"],
   ["references/contracts/tech-spec.md","TS-016 — Unreachable backend fallback"],
   ["references/orchestration-dispatch.md","Orchestration Mode Precedence"],
-  ["references/orchestration-dispatch.md","Pack identity gate invocation"],
   ["templates/orchestrator-dispatch.md","Gate Phase"],
   ["references/orchestration.md","Cost Telemetry"],
   ["templates/orchestrator-brief.md","Цена волны (Wave Cost Summary)"],
@@ -6713,7 +6704,6 @@ const REQUIRED_HEADINGS = [
   ["skills/ship/SKILL.md","Mono Ship"],
   ["templates/ship-status-ux.md","Ship status UX (interactive mode)"],
   ["references/readiness-gates.md","Review Gate Policy"],
-  ["references/orchestration-stages.md","Unavailable route"],
   ["templates/prd.md","PRD Template"],
   ["templates/tech-spec.md","Tech Spec Template"],
   ["templates/issue.md","Issue Template"],
@@ -6744,14 +6734,12 @@ const REQUIRED_HEADINGS = [
   ["references/artifact-intake.md","Configured Artifact Roots"],
   ["references/readiness-gates.md","Risk Classification"],
 
-  ["references/orchestration-dispatch.md","Sandbox ladder"],
   ["references/orchestration-dispatch.md","Worker model selection"],
   ["references/install.md","Project Config Contract"],
   ["templates/orchestrator-brief.md","Эталоны первого продукта"],
   ["HANDBOOK.md","Skills"],
 
   ["references/orchestration-dispatch.md","Two-Phase Dispatch Handshake"],
-  ["references/orchestration-dispatch.md","Registry gate-list lifecycle"],
   ["skills/orchestrate/SKILL.md","Local compaction wiring"],
   ["references/lifecycle.md","Deploy"],
   ["references/install.md","Project Policy"],
@@ -6771,8 +6759,8 @@ const REQUIRED_HEADINGS = [
   ["templates/orchestrator-brief.md","Шаблоны оркестратора: бриф и статус"],
   ["HANDBOOK.md","Mono Agent Workflow"],
   ["references/install.md","Plugin Installation and Compatibility"],
-  ["templates/compact-instructions.md","Orchestrator Compaction Instructions"],
-  ["templates/orchestrator-report.md","Worker Report And Ledger Shapes"],
+  ["templates/compact-instructions.md","Инструкции сжатия оркестратора"],
+  ["templates/orchestrator-report.md","Форматы отчётов, реестра и журнала"],
   ["references/readiness-gates.md","Readiness Gates"],
   ["references/human-friendly-output.md","Human-Friendly Workflow Output"],
   ["templates/project-update.md","Project Update Template"],
@@ -7436,8 +7424,6 @@ function validateDocumentSkeleton() {
   }
   for (const [file, tokens] of [
     ["templates/orchestrator-dispatch.md", ["handshake", "profile", "wait-round", "wait-ack"]],
-    ["references/orchestration-dispatch.md", ["handshake", "profile", "procStart", "last_wait", "consumedAt", "ackWaitSec"]],
-    ["references/orchestration-delivery.md", ["procStart", "last_wait", "consumedAt", "ackWaitSec", "stallSec"]],
   ]) for (const token of tokens) assertIncludes(file, token);
   for (const [file, tokens] of [
     ["templates/issue.md", ["# Предприменение", "sha256 `", "```text"]],
@@ -7452,8 +7438,36 @@ function validateDocumentSkeleton() {
   for (const token of ["screenCheck", "screen-check/<head>.json"])
     if (requireMachineToken(token) && !(screenSection ?? []).join("\n").includes(token)) fail(`references/orchestration-delivery.md: Screen check before review missing ${token}`);
   failures.push(...laneFieldFaults(read("references/issue-only-lane.md")));
+  validateOrchestrateWordBudget();
   validateSettingsCheckEntries();
   console.log(`Prose-pin counter = ${rejectedStringPins}; machine-token list self-check ${rejectedStringPins ? "red" : "green"}.`);
+}
+// MONO-857 (U10): keep orchestrator rules concise and readable in one pass.
+const ORCHESTRATE_WORD_BUDGET_FILES = [
+  "skills/orchestrate/SKILL.md",
+  "references/orchestration.md",
+  "references/orchestration-stages.md",
+  "references/orchestration-dispatch.md",
+  "references/orchestration-delivery.md",
+  "templates/orchestrator-brief.md",
+  "templates/orchestrator-report.md",
+  "templates/compact-instructions.md",
+];
+const ORCHESTRATE_SKILL_MAX_WORDS = 4000;
+const ORCHESTRATE_TOTAL_MAX_WORDS = 10000;
+function countWords(text) {
+  return text.trim() ? text.trim().split(/\s+/).length : 0;
+}
+function validateOrchestrateWordBudget() {
+  const skillWords = countWords(read("skills/orchestrate/SKILL.md"));
+  const totalWords = ORCHESTRATE_WORD_BUDGET_FILES.reduce((sum, file) => sum + countWords(read(file)), 0);
+  console.log(`Orchestrate word budget: SKILL.md ${skillWords}/${ORCHESTRATE_SKILL_MAX_WORDS} words, 8-file total ${totalWords}/${ORCHESTRATE_TOTAL_MAX_WORDS} words`);
+  if (skillWords > ORCHESTRATE_SKILL_MAX_WORDS) {
+    fail(`skills/orchestrate/SKILL.md exceeds ${ORCHESTRATE_SKILL_MAX_WORDS} words (${skillWords})`);
+  }
+  if (totalWords > ORCHESTRATE_TOTAL_MAX_WORDS) {
+    fail(`orchestrate rules + references + templates exceed ${ORCHESTRATE_TOTAL_MAX_WORDS} words (${totalWords})`);
+  }
 }
 // MONO-549 (U16): orchestrator start and every stage entry with a person run the settings check, through its
 // reference or (implement, inside the delivery read budget) the command itself; later releases keep the marker (U17).

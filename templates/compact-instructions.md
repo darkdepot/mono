@@ -1,37 +1,37 @@
-# Orchestrator Compaction Instructions
+# Инструкции сжатия оркестратора
 
-Append the following sections to the ordinary compaction summary for the Mono Agent Workflow orchestrator session.
+Добавь в итог сжатия сессии оркестратора Mono следующие разделы:
 
 ## НЕМЕДЛЕННОЕ СЛЕДУЮЩЕЕ ДЕЙСТВИЕ
 
-State one concrete imperative with the exact paths and IDs needed to continue.
+Одно конкретное действие с точными путями и ID, чтобы сразу продолжить работу.
 
 ## ЖИВЫЕ ВОРКЕРЫ
 
-For every live worker, record the Issue key, stage, thread ID, PID, and log path. Record also its `product_name` from `workers.json` — the product-language name used for it in owner-facing statuses — so the resumed orchestrator keeps speaking product language instead of falling back to keys. Reconcile this list with the orchestrator root's `workers.json`; do not trust session memory alone.
+Для каждого активного исполнителя запиши ключ задачи, стадию, `thread_id`, PID, путь к логу и `product_name` из `workers.json` (название на языке продукта для статусов владельцу). Список сверяй с `workers.json` в корне оркестратора, а не только по памяти.
 
 ## РЕШЕНИЯ ВЛАДЕЛЬЦА
 
-Preserve owner decisions verbatim, including what was approved and **что НЕ одобрено**.
+Сохрани решения владельца дословно: что одобрено и **что НЕ одобрено**.
 
 ## РЕШИЛ САМ
 
-Record each technical decision made autonomously during the current wave in one line with its reason.
+Запиши по одной строке каждое техническое решение текущей волны с его причиной.
 
 ## ТУПИКИ
 
-Record attempted approaches that were rejected and why, so the next context does not repeat them.
+Запиши отброшенные подходы и почему они не сработали, чтобы не повторять их после сжатия.
 
 ## ПРОТОКОЛЬНЫЕ ГОТЧИ
 
-Record active operational traps and exact recovery constraints that a resumed orchestrator must preserve.
+Запиши активные ограничения и точные условия восстановления, которые нельзя нарушить.
 
 ## ОЧЕРЕДЬ ЗАДАЧ
 
-List the next tasks in dependency order, including blocked and immediately runnable work.
+Перечисли следующие задачи по порядку зависимостей, отметив заблокированные и готовые к запуску.
 
 ## ПРЕДПОЧТЕНИЯ ВЛАДЕЛЬЦА
 
-Preserve owner communication and workflow preferences that affect future decisions.
+Сохрани предпочтения владельца по общению и процессу, влияющие на дальнейшие решения.
 
-Do not include rereadable content such as full Project, PRD, Tech Spec, or Issue bodies, tool output, closed-wave detail, ledger entries, the worker registry, reports, or memory bodies. Use path pointers instead of content: point to `ledger.md`, `workers.json`, `reports/`, `discovery/`, and the configured memory index under the orchestrator root or product memory directory.
+Не включай тексты, которые можно перечитать с диска или из Linear (полные PRD, Tech Spec, описания задач, вывод инструментов, закрытые волны, записи журнала, реестр, отчёты, файлы памяти). Давай пути на `ledger.md`, `workers.json`, `reports/`, `discovery/` и индекс памяти продукта.

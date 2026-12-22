@@ -2712,7 +2712,7 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 | [mono:ship](skills/ship/SKILL.md) | Accepted pre-ship drift, PR, docs, feedback and green certificate |
 | [mono:qa](skills/qa/SKILL.md) | Независимая проверка готовой задачи или всего проекта на хосте: ожидания до действий, доказательства, баги и сертификат; заданная версия без права вливания |
 | [mono:deploy](skills/deploy/SKILL.md) | Guarded merge, version proof, production checks, rollback/return and truthful outcome |
-| [mono:orchestrate](skills/orchestrate/SKILL.md) | Product control plane: dispatch, monitoring, decisions and Linear writes |
+| [mono:orchestrate](skills/orchestrate/SKILL.md) | Управляющая сессия продукта по-русски: короткие пакеты, выдача задач, наблюдение, решения и выкладка |
 
 ## Documentation Map
 
@@ -3313,6 +3313,8 @@ Linear, ограничения пробы, требования к хосту и
 given-version сертификаты. Ожидания связывают id, точный текст и источник; scenario нельзя исключить или заменить no-behavior.
 
 Text hints: `node --test scripts/prose-check.test.mjs` covers every hint on masked examples and the exit code 0.
+
+Orchestrator word budget (`scripts/validate-workflow.mjs`): `skills/orchestrate/SKILL.md` stays within 4,000 words and the 8 orchestrator files (`skills/orchestrate/SKILL.md`, `references/orchestration*.md`, `templates/orchestrator-brief.md`, `templates/orchestrator-report.md`, `templates/compact-instructions.md`) stay within 10,000 words combined; `orchestrate` is listed in `scripts/russian-stages.mjs`.
 
 Run before completing a change (independent steps run in parallel; `MONO_VERIFY_JOBS=1` runs one step at a time):
 
