@@ -18,10 +18,10 @@ const TAG_PATTERN = /^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*
 const COMMIT_PATTERN = /^[a-f0-9]{40}$/;
 const TREE_PATTERN = /^[a-f0-9]{40,64}$/;
 const REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const DOCS_ONLY_PATH = /^(?:docs\/(?:.+\.md|sources\.lock\.json)|changelog\.d\/[^/]+\.md|plans\/.+\.md|SECURITY\.md)$/;
+const VERIFIED_COMMIT_LOG_RE = /Verification passed \(\d+ checks on \d+ machines(, scope docs-only)?, commit ([a-f0-9]{40})\)\./;
 const RELEASE_CI_POLL_MS = 15_000;
 const DEFAULT_RELEASE_CI_WAIT_SEC = 1800;
-const DEFAULT_RELEASE_CI_APPEAR_MS = 60_000;
+const DEFAULT_RELEASE_CI_APPEAR_MS = 0;
 const VALIDATE_WORKFLOW_PATH = ".github/workflows/validate.yml";
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -362,12 +362,21 @@ export function writeCommitVerificationStatus(githubRepo, commit, { state = "suc
   return entry;
 }
 
-async function recoverReleaseHostRuns(evidenceRoot) {
+async function recoverReleaseHostRuns(evidenceRoot, tree = null) {
   const dir = path.join(evidenceRoot, "verification");
+  const prefix = tree ? `release-verify:${tree}:` : null;
   for (const name of directoryEntries(dir).filter(entry => entry.endsWith(".running")).sort()) {
     const file = path.join(dir, name);
-    const state = readJson(file);
-    if (!state?.collectionId || !state?.pinsFile) throw new Error(`повреждённая метка проверки выпуска: ${file}`);
+    let state;
+    try { state = readJson(file); } catch {
+      if (!prefix || name.includes(tree)) throw new Error(`повреждённая метка проверки выпуска: ${file}`);
+      continue;
+    }
+    if (!state?.collectionId || !state?.pinsFile) {
+      if (!prefix || name.includes(tree)) throw new Error(`повреждённая метка проверки выпуска: ${file}`);
+      continue;
+    }
+    if (prefix && !state.collectionId.startsWith(prefix)) continue;
     await recoverHostRun(evidenceRoot, state.collectionId, state.pinsFile);
   }
 }
@@ -407,42 +416,37 @@ function readCheckRunsWithGh(ghRepo, targetSha, { gh, env }) {
   });
 }
 
-function commitFilesLocally(repo, targetSha, env) {
+function resolveVerifiedTree(repo, ghRepo, sha, { gh, env }) {
+  if (!COMMIT_PATTERN.test(sha ?? "")) return null;
   try {
-    const raw = git(repo, ["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", "--root", targetSha], env);
-    return raw ? raw.split(/\r?\n/).filter(Boolean) : [];
-  } catch {
-    return null;
-  }
+    const localTree = resolveTree(repo, sha, env);
+    if (TREE_PATTERN.test(localTree ?? "")) return localTree;
+  } catch { /* commit not fetched locally (e.g. GitHub synthetic PR merge commit) */ }
+  try {
+    const commitData = JSON.parse(String(gh(["api", `repos/${ghRepo}/git/commits/${sha}`], env) ?? "").trim() || "null");
+    if (TREE_PATTERN.test(commitData?.tree?.sha ?? "")) return commitData.tree.sha;
+  } catch { /* unavailable */ }
+  return null;
 }
 
-function inspectWorkflowRun(ghRepo, targetSha, checkName, selected, { gh, env }) {
+// Proves that a green check-run actually verified the exact requested Git tree with full scope
+// (never docs-only and never a pull_request synthetic merge commit whose tree differs from `tree`).
+function inspectWorkflowRun(ghRepo, repo, targetSha, expectedTree, checkName, selected, { gh, env }) {
   if (selected?.app?.slug && checkName === "validate" && selected.app.slug !== "github-actions") {
     return { ok: false, reason: `untrusted check app ${selected.app.slug}` };
   }
-  const runMatch = /\/actions\/runs\/(\d+)/.exec(String(selected?.details_url ?? selected?.html_url ?? ""));
+  const url = String(selected?.details_url ?? selected?.html_url ?? "");
+  const runMatch = /\/actions\/runs\/(\d+)/.exec(url);
   if (!runMatch) {
-    return {
-      ok: true,
-      workflow: null,
-      event: null,
-      headBranch: null,
-      runAttempt: null,
-      url: selected?.html_url ?? selected?.details_url ?? null,
-    };
+    return { ok: false, reason: "check-run lacks GitHub Actions workflow run URL" };
   }
+  const jobMatch = /\/job\/(\d+)/.exec(url);
+  const jobId = jobMatch ? jobMatch[1] : String(selected.id);
   let run;
   try {
     run = JSON.parse(String(gh(["api", `repos/${ghRepo}/actions/runs/${runMatch[1]}`], env) ?? "").trim() || "null");
-  } catch {
-    return {
-      ok: true,
-      workflow: null,
-      event: null,
-      headBranch: null,
-      runAttempt: null,
-      url: selected?.html_url ?? selected?.details_url ?? null,
-    };
+  } catch (error) {
+    return { ok: false, transient: true, reason: `workflow run read failed: ${error.message}` };
   }
   if (!object(run)) return { ok: false, reason: "invalid workflow run payload" };
   if (run.head_repository?.full_name && run.head_repository.full_name.toLowerCase() !== ghRepo.toLowerCase()) {
@@ -460,6 +464,44 @@ function inspectWorkflowRun(ghRepo, targetSha, checkName, selected, { gh, env })
   if (checkName === "validate" && run.path && run.path !== VALIDATE_WORKFLOW_PATH) {
     return { ok: false, reason: `untrusted workflow path ${run.path}` };
   }
+  if (run.event === "push") {
+    const pushTree = TREE_PATTERN.test(run.head_commit?.tree_id ?? "")
+      ? run.head_commit.tree_id
+      : resolveVerifiedTree(repo, ghRepo, targetSha, { gh, env });
+    if (pushTree !== expectedTree) {
+      return { ok: false, reason: `push workflow tree ${pushTree} != ${expectedTree}` };
+    }
+    return {
+      ok: true,
+      workflow: typeof run.path === "string" ? run.path : null,
+      event: "push",
+      headBranch: typeof run.head_branch === "string" ? run.head_branch : null,
+      runAttempt: Number.isSafeInteger(run.run_attempt) ? run.run_attempt : null,
+      url: typeof run.html_url === "string" ? run.html_url : (selected?.html_url ?? selected?.details_url ?? null),
+      verifiedCommit: targetSha,
+      verifiedTree: pushTree,
+    };
+  }
+  // pull_request (and any non-push event) runs on a synthetic merge commit and may run docs-only
+  // scope based on the full PR diff. Prove both full scope and exact tree from the validate job log.
+  let logs;
+  try {
+    logs = String(gh(["api", `repos/${ghRepo}/actions/jobs/${jobId}/logs`], env) ?? "");
+  } catch (error) {
+    return { ok: false, transient: true, reason: `validate job log read failed: ${error.message}` };
+  }
+  const match = VERIFIED_COMMIT_LOG_RE.exec(logs);
+  if (!match) {
+    return { ok: false, reason: "validate job log missing verified commit proof" };
+  }
+  if (match[1]) {
+    return { ok: false, reason: "validate job ran docs-only scope" };
+  }
+  const verifiedCommit = match[2];
+  const verifiedTree = resolveVerifiedTree(repo, ghRepo, verifiedCommit, { gh, env });
+  if (verifiedTree !== expectedTree) {
+    return { ok: false, reason: `verified tree ${verifiedTree} (commit ${verifiedCommit}) != ${expectedTree}` };
+  }
   return {
     ok: true,
     workflow: typeof run.path === "string" ? run.path : null,
@@ -467,24 +509,9 @@ function inspectWorkflowRun(ghRepo, targetSha, checkName, selected, { gh, env })
     headBranch: typeof run.head_branch === "string" ? run.head_branch : null,
     runAttempt: Number.isSafeInteger(run.run_attempt) ? run.run_attempt : null,
     url: typeof run.html_url === "string" ? run.html_url : (selected?.html_url ?? selected?.details_url ?? null),
+    verifiedCommit,
+    verifiedTree,
   };
-}
-
-function isFullCheckRun(ghRepo, repo, targetSha, workflowMeta, { gh, env }) {
-  if (workflowMeta?.event === "push") return true;
-  const localFiles = commitFilesLocally(repo, targetSha, env);
-  if (Array.isArray(localFiles) && localFiles.length > 0) {
-    return localFiles.some(file => !DOCS_ONLY_PATH.test(file));
-  }
-  if (localFiles === null) {
-    try {
-      const commitData = JSON.parse(String(gh(["api", `repos/${ghRepo}/commits/${targetSha}`], env) ?? "").trim() || "null");
-      if (Array.isArray(commitData?.files) && commitData.files.some(file => !DOCS_ONLY_PATH.test(file?.filename ?? ""))) {
-        return true;
-      }
-    } catch { /* fall through */ }
-  }
-  return false;
 }
 
 function buildCiProof({ ghRepo, checkName, targetSha, tree, selected, workflowMeta }) {
@@ -504,41 +531,29 @@ function buildCiProof({ ghRepo, checkName, targetSha, tree, selected, workflowMe
   };
 }
 
-function findSameTreeCommits(repo, sha, tree, ghRepo, { gh, env }) {
-  const verified = [];
+function findCandidateCiCommits(repo, sha, tree, ghRepo, { gh, env }) {
+  const candidates = [];
   const seen = new Set([sha]);
-  const addVerified = candidate => {
+  const add = candidate => {
     if (!COMMIT_PATTERN.test(candidate ?? "") || seen.has(candidate)) return;
     seen.add(candidate);
-    verified.push(candidate);
+    candidates.push(candidate);
   };
   try {
     const raw = git(repo, ["log", "--all", "--format=%H %T", "-n", "200"], env);
     for (const line of raw.split(/\r?\n/)) {
       const [candSha, candTree] = line.trim().split(/\s+/);
-      if (candTree === tree) addVerified(candSha);
+      if (candTree === tree) add(candSha);
     }
   } catch { /* ignore local log error */ }
   try {
     const raw = gh(["api", `repos/${ghRepo}/commits/${sha}/pulls`], env);
     const pulls = JSON.parse(String(raw ?? "").trim() || "null");
     if (Array.isArray(pulls)) {
-      for (const pr of pulls) {
-        const candSha = pr?.head?.sha;
-        if (!COMMIT_PATTERN.test(candSha ?? "") || seen.has(candSha)) continue;
-        let candTree = null;
-        try { candTree = resolveTree(repo, candSha, env); } catch { /* not fetched locally */ }
-        if (!candTree) {
-          try {
-            const commitData = JSON.parse(String(gh(["api", `repos/${ghRepo}/git/commits/${candSha}`], env) ?? "").trim() || "null");
-            if (TREE_PATTERN.test(commitData?.tree?.sha ?? "")) candTree = commitData.tree.sha;
-          } catch { /* unavailable */ }
-        }
-        if (candTree === tree) addVerified(candSha);
-      }
+      for (const pr of pulls) add(pr?.head?.sha);
     }
   } catch { /* pulls lookup optional */ }
-  return verified;
+  return candidates;
 }
 
 export function probeReleaseCi({ repo, sha, tree, ghRepo, checkName, gh = defaultGh, env = process.env }) {
@@ -561,21 +576,21 @@ export function probeReleaseCi({ repo, sha, tree, ghRepo, checkName, gh = defaul
         url: evaluated.selected?.html_url ?? evaluated.selected?.details_url ?? null,
       };
     }
-    const wf = inspectWorkflowRun(ghRepo, sha, checkName, evaluated.selected, { gh, env });
-    if (wf.ok && isFullCheckRun(ghRepo, repo, sha, wf, { gh, env })) {
+    const wf = inspectWorkflowRun(ghRepo, repo, sha, tree, checkName, evaluated.selected, { gh, env });
+    if (wf.ok) {
       return {
         status: "green",
         proof: buildCiProof({ ghRepo, checkName, targetSha: sha, tree, selected: evaluated.selected, workflowMeta: wf }),
       };
     }
   }
-  for (const candSha of findSameTreeCommits(repo, sha, tree, ghRepo, { gh, env })) {
+  for (const candSha of findCandidateCiCommits(repo, sha, tree, ghRepo, { gh, env })) {
     try {
       const candRuns = readCheckRunsWithGh(ghRepo, candSha, { gh, env });
       const candEval = evaluateNamedCheckRuns(candRuns, checkName);
       if (candEval.state === "completed" && candEval.conclusion === "success") {
-        const wf = inspectWorkflowRun(ghRepo, candSha, checkName, candEval.selected, { gh, env });
-        if (wf.ok && isFullCheckRun(ghRepo, repo, candSha, wf, { gh, env })) {
+        const wf = inspectWorkflowRun(ghRepo, repo, candSha, tree, checkName, candEval.selected, { gh, env });
+        if (wf.ok) {
           return {
             status: "green",
             proof: buildCiProof({ ghRepo, checkName, targetSha: candSha, tree, selected: candEval.selected, workflowMeta: wf }),
@@ -650,7 +665,7 @@ export async function verifyPackRelease({
   const pinsFile = path.join(evidenceRoot, "pins.json");
   fs.mkdirSync(evidenceRoot, { recursive: true });
   return withLock(path.join(evidenceRoot, `verify-${tree}.lock`), async () => {
-    await recoverReleaseHostRuns(evidenceRoot);
+    await recoverReleaseHostRuns(evidenceRoot, tree);
     const collectionId = `release-verify:${tree}:${Date.now()}-${process.pid}`;
     const totalStart = Date.now();
     const startedAt = new Date(totalStart).toISOString();
