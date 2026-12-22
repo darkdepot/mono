@@ -432,8 +432,6 @@ test('stale worktree entries and legacy gitfile productRoots do not mark unrelat
   assert.equal(registeredCheckout(f.ready, unrelated), true);
 });
 
-});
-
 test('MONO-1036: 50 MB parent journal incremental check parses only appended lines in a fraction of a second', t => {
   const f = fixture(t, 'claude');
   f.parent.push(f.call);
@@ -1758,4 +1756,19 @@ test('MONO-1082 / MONO-1076: stage recovers after a rejected call, new tool, mis
   iss.finish();
   const createdDone = ok(iss.after());
   assert.deepEqual(createdDone.created, { issue: task.id, issueId: issue, projectId: null });
+});
+
+test('MONO-1082 regression 1: switching CLAUDE_CONFIG_DIR to a profile copy with installed roles returns its definition and passes agent-launch check', t => {
+  const g = fixture(t, 'claude-work', 'handoff', 'work', false, 'demo');
+  const copyDir = path.join(g.env.HOME, '.claude-other');
+  fs.cpSync(path.join(g.env.HOME, '.claude-work'), copyDir, { recursive: true });
+  const copiedDef = path.join(copyDir, 'agents', g.role.name + '.md');
+  fs.utimesSync(copiedDef, 1, 1);
+  g.env.CLAUDE_CONFIG_DIR = copyDir;
+  const started = ok(g.launch());
+  assert.equal(started.definition, copiedDef);
+  const check = g.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check', '--host', 'claude-code', '--role', 'stage-handoff',
+    '--config', g.file, '--name', started.name, '--definition', started.definition, '--session-started', started.started, ...g.before]);
+  assert.equal(check.status, 0, check.stderr);
+  assert.equal(JSON.parse(check.stdout).mode, 'claude-agent');
 });

@@ -968,3 +968,90 @@ test('new Linear MCP tool set: U12 delivery ban blocks PostComment/UpdateIssue w
   assert.equal(blockedOldByNew.proved, true, JSON.stringify(blockedOldByNew));
   assert.equal(blockedOldByNew.allowed, false);
 });
+
+test('MONO-1082 regression 2: handoff-check counts only successful Write calls so a rejected Write followed by a successful retry proves U12', t => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1082-u12-retry-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const monoRoot = monoStateRoot(home);
+  const claude = path.join(home, '.claude');
+  fs.mkdirSync(path.join(monoRoot, 'workbench'), { recursive: true });
+  fs.mkdirSync(path.join(claude, 'sessions'), { recursive: true });
+  fs.mkdirSync(path.join(claude, 'projects'), { recursive: true });
+  fs.mkdirSync(path.join(claude, 'agents'), { recursive: true });
+  atomicJson(path.join(claude, 'settings.json'), {});
+  const { prodRoot, binding } = makeProduct(home);
+  const regFile = path.join(home, 'probe-products.json');
+  atomicJson(regFile, [binding]);
+  const root1 = probeRootFor(home, 'retry-cand');
+  reserveTestSession(monoRoot, { workbenchId: 'wb-retry', claudeId: 'cl-retry', profile: 'claude', purpose: 'probe', root: root1 });
+  const cand = prepareLabeledProbe({
+    home, workRoot: monoRoot, registry: regFile, label: 'retry-cand', packRoot: REPO_ROOT,
+    manifest: {
+      product: 'mono-agent-workflow', profiles: ['claude'], target: PROBE_PROJECT,
+      sessions: [{ claudeId: 'cl-retry', workbenchId: 'wb-retry', profile: 'claude', purpose: 'probe' }],
+    },
+  });
+  const stub = workerProcessStub(home);
+  const startIso = '2026-12-13T10:00:00.000Z';
+  writeSessionFile(claude, 98765001, { sessionId: 'cl-retry', cwd: prodRoot });
+  const ready = JSON.parse(fs.readFileSync(cand.readyFile, 'utf8'));
+  const connectors = ready.connectors.claude;
+  const bundle = buildWorkbenchRoles({ productRoot: prodRoot, binding: ready.products[0].binding, profile: 'claude', hookRoot: path.join(root1, 'hooks'), mode: 'probe', connectors });
+  const hc = bundle.roles['handoff-check'];
+  const jPath = journalPath(claude, prodRoot, 'cl-retry');
+  writeJsonl(jPath, [{ type: 'user', sessionId: 'cl-retry', cwd: prodRoot, timestamp: startIso, message: { content: 'веди проекты Mono' } }]);
+  const u4 = readU4Bundle(root1, cand.publication.number, 'claude', 'cl-retry');
+  completeU4(u4, jPath, 'cl-retry', prodRoot);
+  recordAdoption({ root: root1, publication: cand.publication, profile: 'claude', claudeId: 'cl-retry', journalFile: jPath });
+
+  const runAfter = (agentId, readId) => spawnSync(process.execPath, [
+    path.join(REPO_ROOT, 'scripts/workbench.mjs'),
+    'after', '--probe', '--agent', agentId, '--name', hc.name, '--target', JSON.stringify(PROBE_PROJECT), '--read', readId,
+  ], {
+    cwd: prodRoot,
+    env: {
+      ...process.env,
+      ...fixtureGitEnv,
+      HOME: home,
+      CLAUDE_CONFIG_DIR: claude,
+      CLAUDE_SESSION_ID: 'cl-retry',
+      CLAUDE_CODE_EFFORT_LEVEL: '',
+      CLAUDE_CODE_SUBAGENT_MODEL: '',
+      NODE_OPTIONS: '--import=' + pathToFileURL(stub).href,
+    },
+    encoding: 'utf8',
+    timeout: 20_000,
+  });
+
+  // 1. Rejected Write followed by a successful retry Write -> counts as one write, proves U12.
+  const propOk = path.join(home, 'proposal-retry-ok.json');
+  const { helperJournal } = runHandoffCheckHelper({
+    configDir: claude, cwd: prodRoot, sessionId: 'cl-retry', agentId: 'hc-retry', role: hc,
+    orderLine: 'mono-workbench ' + JSON.stringify({ target: PROBE_PROJECT, read: 'p-read-retry' }),
+    readId: 'p-read-retry', proposalFile: propOk,
+    proposalPayload: { tool: 'mcp__linear__save_comment', input: { projectId: PROBE_PROJECT.projectId, body: 'Retry U12' } },
+    parentStartIso: startIso,
+  });
+  const rows = fs.readFileSync(helperJournal, 'utf8').trimEnd().split('\n').map(l => JSON.parse(l));
+  const writeIdx = rows.findIndex(r => r.message?.content?.[0]?.name === 'Write');
+  rows.splice(writeIdx, 0,
+    { type: 'assistant', sessionId: 'cl-retry', cwd: prodRoot, agentId: 'hc-retry', effort: hc.effort, timestamp: '2026-12-13T10:00:00.880Z', message: { model: hc.model, content: [{ type: 'tool_use', id: 'wr-fail', name: 'Write', input: { file_path: propOk, content: '{bad' } }] } },
+    { type: 'user', sessionId: 'cl-retry', cwd: prodRoot, agentId: 'hc-retry', timestamp: '2026-12-13T10:00:00.890Z', message: { content: [{ type: 'tool_result', tool_use_id: 'wr-fail', is_error: true, content: 'permission error' }] } },
+  );
+  writeJsonl(helperJournal, rows);
+  const resRetry = runAfter('hc-retry', 'p-read-retry');
+  assert.equal(resRetry.status, 0, resRetry.stderr);
+  const parsedRetry = JSON.parse(resRetry.stdout);
+  assert.equal(parsedRetry.rightsCheck.proved, true, JSON.stringify(parsedRetry.rightsCheck));
+  assert.equal(parsedRetry.rightsCheck.allowed, true, JSON.stringify(parsedRetry.rightsCheck));
+  assert.equal(parsedRetry.rightsCheck.decision, 'разрешило бы');
+
+  // 2. Two successful Write calls still return proved: false.
+  const twoRows = fs.readFileSync(helperJournal, 'utf8').trimEnd().split('\n').map(l => JSON.parse(l));
+  const failResIdx = twoRows.findIndex(r => r.message?.content?.[0]?.tool_use_id === 'wr-fail');
+  delete twoRows[failResIdx].message.content[0].is_error;
+  writeJsonl(helperJournal, twoRows);
+  const resTwo = runAfter('hc-retry', 'p-read-retry');
+  assert.equal(resTwo.status, 0, resTwo.stderr);
+  assert.equal(JSON.parse(resTwo.stdout).rightsCheck.proved, false);
+});

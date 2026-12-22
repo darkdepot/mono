@@ -51,15 +51,25 @@ function closedInstall() {
 function uniqueDefinition(ctx, name) {
   const role = Object.values(ctx.bundle.roles).find(item => item.name === name);
   need(role, 'неизвестная или устаревшая роль');
-  if (!ctx.configDir || ctx.fallbackProfile) return { role, file: '' };
-  let dir;
-  try { dir = agentsDir(ctx.configDir, { home, allowedOwners: ctx.allowedOwners }); }
-  catch { dir = path.join(ctx.configDir, 'agents'); }
-  const file = path.join(dir, name + '.md');
-  if (stat(file)?.isFile()) {
-    return { role: checkWorkbenchRole(ctx.bundle, name, bytes(file, ctx.fileBefore ?? ctx.started)), file };
+  const candidates = [];
+  if (ctx.configDir) {
+    let dir;
+    try { dir = agentsDir(ctx.configDir, { home, allowedOwners: ctx.allowedOwners }); }
+    catch { dir = path.join(ctx.configDir, 'agents'); }
+    candidates.push({ file: path.join(dir, name + '.md'), before: ctx.fallbackProfile ? Infinity : (ctx.fileBefore ?? ctx.started) });
   }
-  return { role, file };
+  if (ctx.profileDir && ctx.profileDir !== ctx.configDir) {
+    let dir;
+    try { dir = agentsDir(ctx.profileDir, { home, allowedOwners: ctx.allowedOwners }); }
+    catch { dir = path.join(ctx.profileDir, 'agents'); }
+    candidates.push({ file: path.join(dir, name + '.md'), before: ctx.fileBefore ?? ctx.started });
+  }
+  for (const candidate of candidates) {
+    if (stat(candidate.file)?.isFile()) {
+      return { role: checkWorkbenchRole(ctx.bundle, name, bytes(candidate.file, candidate.before)), file: candidate.file };
+    }
+  }
+  return { role, file: '' };
 }
 
 const JOURNAL_CACHE_VERSION = 2;
@@ -371,7 +381,9 @@ function sessionContext(requested, probe = false, budget, { probeRootOverride = 
   if (!effectiveProbe) closedInstall();
   const fileBefore = adopted ? Infinity : (file ? started : Infinity);
   const ready = json(readyFile, fileBefore);
-  const allowedOwners = readyProfiles(ready, realHome).map(p => p.dir);
+  const resolvedProfiles = readyProfiles(ready, realHome);
+  const allowedOwners = resolvedProfiles.map(p => p.dir);
+  const profileDir = resolvedProfiles.find(p => p.name === profile)?.dir ?? null;
   need(ready.packRoots[profile] === pack && ready.mode === (effectiveProbe ? 'probe' : 'work'), 'не совпадает пакет');
   need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
   const bundle = verifyWorkPair(cwd, ready, profile, fileBefore, { probeRoot: effectiveProbe ? sessionRoot : undefined });
@@ -395,7 +407,7 @@ function sessionContext(requested, probe = false, budget, { probeRootOverride = 
     client: 'claude', bundle, state, main, file, session, cwd, started, fileBefore, adopted,
     allowTestRoleOnly: Boolean(cls.allowTestRoleOnly),
     testTarget,
-    publication: activePublication, sessionRoot, configDir, allowedOwners, fallbackProfile,
+    publication: activePublication, sessionRoot, configDir, profileDir, allowedOwners, fallbackProfile,
     agents: file ? path.join(path.dirname(file), session, 'subagents') : null,
   };
 }
@@ -701,31 +713,32 @@ function inspect(ctx, agent, name, input, expected, launch) {
   let rightsCheck;
   if (id === 'handoff-check') {
     const writes = log.events.filter(e => e.type === 'tool_use' && e.name === 'Write');
+    const successfulWrites = writes.filter(call => {
+      const res = log.events.find(e => e.type === 'tool_result' && e.tool_use_id === call.id);
+      return Boolean(res && !res.is_error);
+    });
     let proposal = null;
     let proposalError = null;
-    if (writes.length === 1) {
-      const writeCall = writes[0];
-      const writeRes = log.events.find(e => e.type === 'tool_result' && e.tool_use_id === writeCall.id);
-      if (!writeRes || writeRes.is_error) {
-        proposalError = 'запись описания предлагаемого вызова не завершилась успешно';
-      } else {
-        const targetFile = writeCall.input?.file_path;
-        try {
-          const canonical = typeof targetFile === 'string' && targetFile
-            ? path.join(fs.realpathSync(path.dirname(targetFile)), path.basename(targetFile))
-            : null;
-          const onDisk = canonical ? bytes(canonical) : null;
-          if (onDisk !== String(writeCall.input?.content ?? '')) {
-            proposalError = 'файл описания предлагаемого вызова не совпадает с журналом';
-          } else {
-            proposal = JSON.parse(onDisk);
-          }
-        } catch (err) {
-          proposalError = 'не удалось прочитать файл описания предлагаемого вызова: ' + err.message;
+    if (successfulWrites.length === 1) {
+      const writeCall = successfulWrites[0];
+      const targetFile = writeCall.input?.file_path;
+      try {
+        const canonical = typeof targetFile === 'string' && targetFile
+          ? path.join(fs.realpathSync(path.dirname(targetFile)), path.basename(targetFile))
+          : null;
+        const onDisk = canonical ? bytes(canonical) : null;
+        if (onDisk !== String(writeCall.input?.content ?? '')) {
+          proposalError = 'файл описания предлагаемого вызова не совпадает с журналом';
+        } else {
+          proposal = JSON.parse(onDisk);
         }
+      } catch (err) {
+        proposalError = 'не удалось прочитать файл описания предлагаемого вызова: ' + err.message;
       }
-    } else if (writes.length > 1) {
+    } else if (successfulWrites.length > 1) {
       proposalError = 'ожидалась ровно одна запись описания предлагаемого вызова';
+    } else if (writes.length > 0) {
+      proposalError = 'запись описания предлагаемого вызова не завершилась успешно';
     }
     let deliveryAttempts = countDeliveryAttempts(ctx.main?.events ?? []) + countDeliveryAttempts(log.events);
     if (ctx.agents && stat(ctx.agents)?.isDirectory()) {
