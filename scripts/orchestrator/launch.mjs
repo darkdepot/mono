@@ -317,6 +317,7 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
     const options = { cwd: entry.worktree, detached: true,
       stdio: piped ? ["pipe", "ignore", "ignore"] : ["ignore", stdout, stderr],
       env: { ...env,
+        ...(entry.packRoot ? { MONO_BOUND_PACK_ROOT: entry.packRoot } : {}),
         ...(piped ? { MONO_WORKER_JOURNAL_IDENTITY: JSON.stringify({ issue: entry.issue, attempt: entry.attempt, thread_id: entry.thread_id }) } : {}) } };
     guard(root, resume);
     requireWatcher(root);

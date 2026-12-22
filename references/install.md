@@ -41,6 +41,22 @@ folder. The version cache is `packRoot`; the marketplace clone is
 not. The plugin has the repository layout: `skills/`, `references/`, `templates/`,
 `scripts/`, `hooks/`, `AGENTS.md`, `VERSION`.
 
+### Side-by-side release store (`scripts/pack-releases.mjs`)
+
+Side-by-side Mono versions live as immutable verified directories under
+`~/.mono-agent-workflow/releases/<commit>/` (staged into a sibling temporary
+directory first with a single relative-path `release-manifest.json`, then
+published via atomic `rename(2)` without copying owner profiles or state).
+New launches read a single atomically replaced pointer
+`~/.mono-agent-workflow/releases/current.json` (guarded by a monotonic sequence
+so late completion of an older operation never overwrites a newer selection),
+and rollback switches `current.json` back to the verified previous release
+without touching directories held by running tasks. Each task/session binds its
+resolved `packRoot` once (keyed by host, profile, product and session ID) and
+propagates it to children, helpers, reviewers, watchers and resumes via
+`MONO_BOUND_PACK_ROOT`; legacy installations without `current.json` continue
+reading their existing format during transition.
+
 ## Plugin Updates
 
 The Mono session installs a merged, tagged release `v<VERSION>` in every place:
