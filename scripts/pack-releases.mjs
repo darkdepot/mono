@@ -19,6 +19,9 @@ import {
   syncDir,
 } from './runtime.mjs';
 import { extractReleaseTree, readReleaseTree, verifyManifestFiles, verifyTree } from './pack-tree.mjs';
+import { HOST_ALIASES, canonicalProfile, findExistingBinding, normalizeHostName } from './host-entry-core.mjs';
+
+export { HOST_ALIASES, findExistingBinding, normalizeHostName };
 
 export const RELEASE_STORE_SCHEMA = 1;
 export const RELEASE_MANIFEST_FILE = 'release-manifest.json';
@@ -453,12 +456,12 @@ export function bindingKey({ host, profile, product, sessionId }) {
   for (const [name, value] of Object.entries(fields)) {
     if (typeof value !== 'string' || !value.trim() || /[\0\r\n]/u.test(value)) throw new Error(`для привязки версии требуется поле ${name}`);
   }
-  const normalized = { host: host.trim(), profile: profile.trim(), product: product.trim(), sessionId: sessionId.trim() };
+  const normalized = { host: normalizeHostName(host), profile: canonicalProfile(profile), product: product.trim(), sessionId: sessionId.trim() };
   return { normalized, hash: digest(normalized) };
 }
 
 export const bindingFilePath = (releasesRoot, keyObj) => path.join(bindingsDirPath(releasesRoot), `${bindingKey(keyObj).hash}.json`);
-export const readSessionBinding = (releasesRoot, keyObj) => readRegularJson(bindingFilePath(releasesRoot, keyObj));
+export const readSessionBinding = (releasesRoot, keyObj) => findExistingBinding(releasesRoot, keyObj)?.record ?? null;
 
 export function inheritPackEnv(packRoot, baseEnv = process.env) {
   if (!path.isAbsolute(packRoot ?? '')) throw new Error('нужен абсолютный packRoot для наследования');
@@ -505,12 +508,36 @@ export function resolveOrBindPackRoot({
   const rootDir = realOrResolved(releasesRoot);
   const hasFullKey = [host, profile, product, sessionId].every(v => typeof v === 'string' && v.trim() && !/[\0\r\n]/u.test(v));
 
+  const returnExistingBinding = existing => {
+    const rec = existing.record;
+    const meta = readPackMeta(rec.packRoot);
+    if (!existing.isCanonical) {
+      try {
+        createOnceJson(existing.canonicalFile, {
+          schema: RELEASE_STORE_SCHEMA,
+          key: existing.canonicalKey,
+          packRoot: meta.packRoot,
+          version: meta.version,
+          tag: meta.tag,
+          commit: meta.commit ?? rec.commit ?? null,
+          manifestSha256: meta.manifestSha256 ?? rec.manifestSha256 ?? null,
+          sequence: rec.sequence ?? null,
+          legacy: Boolean(rec.legacy),
+          boundAt: rec.boundAt ?? now(),
+        });
+      } catch { /* best-effort canonical mirror pointing to the same packRoot */ }
+    }
+    return { ok: true, source: 'binding', ...meta, sequence: rec.sequence ?? null, legacy: Boolean(rec.legacy), binding: rec };
+  };
+
   // 1. Child / helper / reviewer / watcher / resume inherits parent packRoot AND persists its own binding
   //    so a later resume without parentPackRoot / MONO_BOUND_PACK_ROOT stays pinned on the same version!
   const inherited = parentPackRoot || boundPackRoot(env);
   if (inherited) {
     const meta = readPackMeta(inherited);
     if (hasFullKey) {
+      const existing = findExistingBinding(rootDir, { host, profile, product, sessionId });
+      if (existing) return returnExistingBinding(existing);
       const { normalized, hash } = bindingKey({ host, profile, product, sessionId });
       const file = path.join(bindingsDirPath(rootDir), `${hash}.json`);
       return persistBinding(file, normalized, meta, { source: 'inherited', legacy: !meta.commit, now });
@@ -521,11 +548,11 @@ export function resolveOrBindPackRoot({
   const { normalized, hash } = bindingKey({ host, profile, product, sessionId });
   const file = path.join(bindingsDirPath(rootDir), `${hash}.json`);
 
-  // 2. Existing session/task binding stays pinned for the life of the task/session.
-  const existing = readRegularJson(file);
-  if (existing && existing.schema === RELEASE_STORE_SCHEMA && path.isAbsolute(existing.packRoot ?? '')) {
-    const meta = readPackMeta(existing.packRoot);
-    return { ok: true, source: 'binding', ...meta, sequence: existing.sequence ?? null, legacy: Boolean(existing.legacy), binding: existing };
+  // 2. Existing session/task binding (canonical OR any legacy host-alias / profile-path variant)
+  //    stays pinned for the life of the task/session.
+  const existing = findExistingBinding(rootDir, { host, profile, product, sessionId });
+  if (existing) {
+    return returnExistingBinding(existing);
   }
 
   // 3. Pre-existing unbound legacy task with an explicitly confirmed prior pack path.

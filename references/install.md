@@ -78,6 +78,25 @@ propagates it to children, helpers, reviewers, watchers and resumes via
 `MONO_BOUND_PACK_ROOT`; legacy installations without `current.json` continue
 reading their existing format during transition.
 
+### Stable Claude and Antigravity entrypoints (`scripts/host-entry.mjs`)
+
+For side-by-side releases (`~/.mono-agent-workflow/releases/current.json`),
+`scripts/host-entry.mjs` connects all Claude profiles (`~/.claude`,
+`~/.claude-depot`, custom profiles — preserving both `user` and `project`
+scopes) and Antigravity (`~/.gemini/config/plugins/mono-entry`) without
+rewriting plugins or running mandatory model `fresh` calls (`claude -p`,
+`codex exec`, `agy -p --no-server`) during normal release updates:
+
+```bash
+node scripts/host-entry.mjs install --home "$HOME"
+node scripts/host-entry.mjs verify --home "$HOME"
+```
+
+Normal updates switch `current.json` and verify locally (0 plugin rewrites, 0
+model calls). Explicit `--update-entrypoint` updates the entrypoint itself,
+preserves the previous Antigravity tag, defers while Antigravity is running,
+and never invokes real `agy` under a temporary `HOME`.
+
 ## Plugin Updates
 
 The Mono session installs a merged, tagged release `v<VERSION>` in every place:

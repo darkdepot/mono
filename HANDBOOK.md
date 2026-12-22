@@ -2011,6 +2011,15 @@ without touching Codex plugin caches or restarting ChatGPT; explicit entrypoint
 updates (`--update-entrypoint`) defer while ChatGPT runs. Verified by
 `scripts/codex-entry.test.mjs`.
 
+`scripts/host-entry.mjs` connects Claude profiles (`~/.claude`, `~/.claude-depot`,
+custom profiles, preserving user and project scopes) and Antigravity
+(`~/.gemini/config/plugins/mono-entry`) to side-by-side releases via
+`~/.mono-agent-workflow/releases/current.json` and `MONO_BOUND_PACK_ROOT`,
+replacing plugin rewrites and mandatory model `fresh` calls during normal
+updates with local manifest/entrypoint verification (and refusing real `agy`
+under a temporary `HOME`). `scripts/pack-tree.mjs` also tolerates Claude's
+`.orphaned_at` file. Verified by `scripts/host-entry.test.mjs`.
+
 For Workbench the [full installer](references/install.md#mono-in-linear-workbench)
 `scripts/pack-install.mjs` handles holders, pauses and rollback. Run it even
 if the plugin caches already match. Admission alone cannot close the release.
