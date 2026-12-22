@@ -1992,6 +1992,16 @@ with a monotonic sequence, and keeps Codex separated by default (П4) so running
 ChatGPT stays open with its old cache intact. Also accessible via
 `pack-install.mjs --background`. Verified by `scripts/pack-update.test.mjs`.
 
+`scripts/pack-releases.mjs` manages side-by-side immutable Mono releases under
+`~/.mono-agent-workflow/releases/<commit>/` with a single relative-path
+`release-manifest.json`, one atomically replaced `current.json` pointer
+(guarded by a monotonic sequence under a short exclusive pointer lock so late
+older operations never overwrite a newer release), reversible `rollback` for new
+launches, and one-time task/session version binding (`host + profile + product +
+sessionId` plus `MONO_BOUND_PACK_ROOT` inheritance for children, helpers,
+reviewers and resumes), coexisting alongside the legacy pointer format during
+transition. Verified by `scripts/pack-releases.test.mjs`.
+
 For Workbench the [full installer](references/install.md#mono-in-linear-workbench)
 `scripts/pack-install.mjs` handles holders, pauses and rollback. Run it even
 if the plugin caches already match. Admission alone cannot close the release.
