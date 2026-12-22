@@ -892,7 +892,6 @@ export function startCollectorAlive({
           };
           readyWaiters.add(wake);
           timer = setTimeout(wake, Math.min(250, remaining));
-          timer.unref?.();
         });
       }
       if (stopped || !worker) {
@@ -1106,7 +1105,7 @@ export async function awaitCollectorReady(child, lock, timeoutMs = 30_000) {
       let timer;
       await Promise.race([
         closed,
-        new Promise(resolve => { timer = setTimeout(resolve, Math.min(50, remaining)); timer.unref?.(); }),
+        new Promise(resolve => { timer = setTimeout(resolve, Math.min(50, remaining)); }),
       ]);
       clearTimeout(timer);
     }

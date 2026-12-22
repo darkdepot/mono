@@ -50,7 +50,6 @@ export async function waitForPromise(promise, {
         timer = setTimeout(() => {
           reject(new Error(`timed out after ${timeoutMs}ms waiting for ${label}${formatDiagnostics(getDiagnostics)}`));
         }, timeoutMs);
-        timer.unref?.();
       }),
     ]);
   } finally {
@@ -152,7 +151,6 @@ export function createStreamCollector(stream) {
             ),
           );
         }, timeoutMs);
-        timer.unref?.();
         if (matchStream(matcher, text, lines)) finish(resolve, text);
       });
     },
@@ -236,13 +234,11 @@ export async function waitForFileState(filePath, predicate, {
       attachWatcher();
       check();
     }, pollMs);
-    interval.unref?.();
     timer = setTimeout(() => {
       const value = probe();
       if (value) finish(resolve, value);
       else finish(reject, new Error(`timed out after ${timeoutMs}ms waiting for ${label}${formatDiagnostics(getDiagnostics)}`));
     }, timeoutMs);
-    timer.unref?.();
     check();
   });
 }
@@ -290,10 +286,7 @@ export async function waitForPidExit(pid, {
       escalated = true;
       killTarget(pid, 'SIGKILL', detached);
     }
-    await new Promise(resolve => {
-      const t = setTimeout(resolve, pollMs);
-      t.unref?.();
-    });
+    await new Promise(resolve => { setTimeout(resolve, pollMs); });
   }
   if (!isAlive()) return;
   killTarget(pid, 'SIGKILL', detached);
@@ -371,7 +364,6 @@ export async function spawnManagedChild(command, args = [], {
               if (!closedState) killTarget(child.pid, 'SIGKILL', detached);
               resolve();
             }, Math.min(graceMs, timeoutMs));
-            escalateTimer.unref?.();
           }),
         ]);
       } finally {
