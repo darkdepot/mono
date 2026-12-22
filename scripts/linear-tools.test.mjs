@@ -223,10 +223,49 @@ test('entity unwrapping and normalizers handle live RetrieveEntities shapes and 
   assert.equal(proj.isNew, true);
   assert.equal(proj.uuid, '7fe3fef2-1c63-45d6-a8b5-8c954172eba0');
   assert.equal(proj.key, 'P-MDEV-428');
-  assert.equal(proj.hasTeams, true);
-  assert.deepEqual(proj.teams.map(t => t.id), ['801d9954-5226-41a1-af36-0f0969eef1dd']);
+  // Live default summary has leadTeam and short description, NO url, NO teams, NO content.
+  // Normalizer must NOT substitute leadTeam -> teams or short description -> content.
+  assert.equal(proj.hasTeams, false);
+  assert.equal(proj.teamsField.state, 'absent');
+  assert.equal(proj.teams, null);
+  assert.equal(proj.urlField.state, 'absent');
+  assert.equal(proj.bodyField.state, 'absent');
+  assert.equal(proj.body, undefined);
+  assert.equal(proj.shortDescription, 'Короткое описание проекта');
+  assert.equal(proj.leadTeam.id, '801d9954-5226-41a1-af36-0f0969eef1dd');
   assert.equal(proj.statusName, 'Idea');
   assert.equal(proj.trashed, false);
+
+  // Selected shape with explicit teams, url, and content keeps every state distinct.
+  const selectedProj = normalizeProjectEntity({
+    ...entities[0],
+    url: 'https://linear.app/darkdepot/project/e2e-1',
+    teams: [{ id: '801d9954-5226-41a1-af36-0f0969eef1dd', key: 'MDEV' }],
+    content: '# Full markdown',
+  });
+  assert.equal(selectedProj.hasTeams, true);
+  assert.equal(selectedProj.teamsField.state, 'present');
+  assert.deepEqual(selectedProj.teams.map(t => t.id), ['801d9954-5226-41a1-af36-0f0969eef1dd']);
+  assert.equal(selectedProj.urlField.state, 'present');
+  assert.equal(selectedProj.body, '# Full markdown');
+  assert.equal(selectedProj.shortDescription, 'Короткое описание проекта');
+  // Explicit null / malformed teams are distinct from absent.
+  assert.equal(normalizeProjectEntity({ ...entities[0], teams: null }).teamsField.state, 'null');
+  assert.equal(normalizeProjectEntity({ ...entities[0], teams: { items: [] } }).teamsField.state, 'malformed');
+  // Document container conflict detection across parent/projectId/project/issueId/issue.
+  const conflictDoc1 = normalizeDocumentEntity({
+    id: '00000000-0000-4000-b000-000000000050', projectId: null,
+    issueId: '00000000-0000-4000-b000-000000000002', issue: { id: '00000000-0000-4000-b000-000000000099' },
+  });
+  assert.equal(conflictDoc1.containerConflict, true);
+  assert.equal(conflictDoc1.containerField.state, 'conflict');
+  const conflictDoc2 = normalizeDocumentEntity({
+    id: '00000000-0000-4000-b000-000000000050', type: 'Document',
+    parent: { type: 'Issue', id: '00000000-0000-4000-b000-000000000002' },
+    issueId: '00000000-0000-4000-b000-000000000099',
+  });
+  assert.equal(conflictDoc2.containerConflict, true);
+  assert.equal(conflictDoc2.containerField.state, 'conflict');
 
   // unwrapSingleEntity must NOT mistake a nested `project` relation on a document entity for a wrapper.
   const docWithNestedProject = {

@@ -161,7 +161,7 @@ node <корень>/scripts/idea-gate.mjs record \
 остановлен или в Linear появился дубль.
 
 У существующего проекта перед заменой тела запиши бриф в Linear по первому
-абзацу шага 3, пока без комментария утверждения. Сразу сохрани ответ чтения документа (`get_document` / `RetrieveEntities`)
+абзацу шага 3, пока без комментария утверждения. Сразу сохрани ответ чтения документа (`get_document` или `RetrieveEntities` с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}`)
 в `<папка>/brief-read.json` по шагу 3. Проверь, что в «Отброшено» целиком вошёл архив
 из `brief.md` и что последний блок `mono-brief` содержит UUID этого проекта. Архив сверяй с этой копией, а не
 с исходным телом: резкие места в ней уже пересказаны. Локальный `brief.md` не
@@ -194,7 +194,7 @@ node <корень>/scripts/idea-gate.mjs record \
 какой действует, не создавай третий. Старый проект, вернувшийся в Idea, тоже
 получает бриф.
 
-Сразу после записи брифа вызови чтение документа (`get_document` или `RetrieveEntities` с `body`) и сохрани полный ответ JSON без
+Сразу после записи брифа вызови чтение документа (`get_document` или `RetrieveEntities` с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}`) и сохрани полный ответ JSON без
 правок в `<папка>/brief-read.json`. Ответ записи для этого не подходит. Сверь
 содержание, привязку к проекту и последний блок. Списки и ссылки Linear может
 переоформить, код и архив должны совпасть побайтно. Черновик `brief.md` оставь
@@ -205,15 +205,15 @@ node <корень>/scripts/idea-gate.mjs record \
 у проекта прочитай обратно `priority` из карты. Нет строки или приоритет иной —
 исправь незаписанную часть, до этого запись Idea не завершена.
 
-После шага 2 прочитай проект через `get_project` (или `RetrieveEntities` с `content`, `status`, `url`). Сохрани полный ответ JSON без
+После шага 2 прочитай проект через `get_project` (или `RetrieveEntities` с `selectByType: {"Project":{"identifier":true,"name":true,"content":true,"status":true,"teams":true,"url":true}}`). Сохрани полный ответ JSON без
 правок в `<папка>/project-read.json`. Проверь `status.name` с учётом шага 5.
 Для команды нужны оба чтения и исходный `brief.md`. Возьми `<id>` из поля `uuid`
 проекта, ссылку на бриф из `url` прочитанного документа.
 
 Если Linear заменил в тексте брифа номера других проектов карточками, сначала
-подтверди свой проект: дождись ответа `get_project` / `RetrieveEntities` своего проекта и сохрани его в
+подтверди свой проект: дождись ответа `get_project` или `RetrieveEntities` (с `selectByType: {"Project":{"identifier":true,"name":true,"content":true,"status":true,"teams":true,"url":true}}`) своего проекта и сохрани его в
 `<папка>/project-read.json`. Только следующим шагом (не в том же сообщении) по
-каждому такому номеру из `brief.md` выполни справочное чтение `get_project` / `RetrieveEntities`. Сохрани
+каждому такому номеру из `brief.md` выполни справочное чтение `get_project` или `RetrieveEntities` (с `selectByType: {"Project":{"identifier":true,"name":true,"url":true,"teams":true}}`). Сохрани
 каждый полный ответ без правок отдельно. К команде ниже добавь по одному `--reference-read <папка>/<номер>.json`
 на проект. Номер должен совпасть с `id` ответа, а `id` и `href` карточки с `uuid`
 и `url` ответа. Название ничего не доказывает. Не меняй чтения, черновик или

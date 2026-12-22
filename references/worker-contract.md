@@ -137,7 +137,7 @@ start moves, «Изменение задачи» (incl. screen-check mismatches;
 First after handshake: one
 Linear MCP read; failure/denial parks blocked before code. Before a write find the
 existing comment/status, write only missing; after, read back (`list_comments`/`get_issue`
-or `RetrieveEntities`), advance only on match. Code exit comment: `delivery-state.mjs comment
+or `RetrieveEntities` with `selectByType.Issue.{identifier,url,status,comments}`), advance only on match. Code exit comment: `delivery-state.mjs comment
 --report <published code report>` verbatim; revision names the stale comment. Park
 comment before stop. No other Linear tools/Issues; no write queue.
 

@@ -889,6 +889,7 @@ test('new Linear MCP tool set: RetrieveEntities (identifier, URL, live shape), C
     name: 'Demo',
     url: record.url,
     status: { id: '2553f2cc-031b-457e-a803-b57ff16a3332', name: 'Idea' },
+    teams: [{ id: team, name: 'Q Team', key: 'Q' }],
     leadTeam: { id: team, name: 'Q Team', key: 'Q' },
     trashed: false,
   };
@@ -963,9 +964,9 @@ test('new Linear MCP tool set: RetrieveEntities (identifier, URL, live shape), C
     assert.throws(() => s.check('CreateIssueLabel', { name: 'Bug', team: { id: other } }), /цель Linear/);
   }
 
-  // 2. Foreign leadTeam, trashed project, and truncated RetrieveEntities (grep) are rejected.
+  // 2. Foreign teams, missing teams, trashed project, and wrong id are rejected.
   for (const badEntity of [
-    { ...newProj, leadTeam: { id: other, key: 'X' } },
+    { ...newProj, teams: [{ id: other, key: 'X' }] },
     { ...newProj, trashed: true },
     { ...newProj, id: other },
   ]) {
@@ -1094,7 +1095,7 @@ test('mixed Linear MCP tool sets: old read + new write and new read + old write 
   const commentId = '00000000-0000-4000-a000-000000000071';
   const newProj = {
     id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url,
-    leadTeam: { id: team, key: 'Q' }, trashed: false,
+    teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false,
   };
   const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: 'https://linear.app/test-space/document/mixed', parent: { type: 'Project', id: project } };
 
@@ -1122,7 +1123,7 @@ test('mixed Linear MCP tool sets: old read + new write and new read + old write 
 test('regression(astra-r1 #5): write-result checks reject wrong envelope ({document:...} on UpdateIssue), foreign Document parent.id, and trashed UpdateProject', () => {
   const otherProject = '00000000-0000-4000-a000-000000000099';
   const docId = '00000000-0000-4000-a000-000000000075';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
   const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
   const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: 'https://linear.app/test-space/document/r1-5', parent: { type: 'Project', id: project }, trashed: false };
 
@@ -1148,7 +1149,7 @@ test('regression(astra-r1 #5): write-result checks reject wrong envelope ({docum
 
 test('regression(astra-r1 #6): generic RetrieveEntities, SearchEntities, and UpdateIssue enforce per-role entity types and parity with old tool lists', () => {
   const otherId = '00000000-0000-4000-a000-000000000088';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
   const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
 
   // 1. Handoff after project confirmation cannot read Notification/User via RetrieveEntities or SearchEntities (incl. Combined),
@@ -1263,7 +1264,7 @@ test('regression(astra-r1 #7): QA comment completeness rejects nested comments.s
 test('regression(astra-r2 #5): title-only UpdateDocument rejects parent:null and silent Issue reparenting, allows explicit move, and UpdateIssue rejects ambiguous {issue,document} wrapper', () => {
   const docId = '00000000-0000-4000-a000-000000000575';
   const docUrl = 'https://linear.app/test-space/document/r2-5';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
   const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
   const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false };
 
@@ -1310,7 +1311,7 @@ test('regression(astra-r2 #5): title-only UpdateDocument rejects parent:null and
 test('regression(astra-r2 #6): Notification read parity for orchestrator while stage and scout reject Notification via replay without reference bypass', () => {
   const linear = 'mcp__linear__';
   const notifId = '00000000-0000-4000-a000-000000000601';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
   const bundle = { binding, mode: 'work' };
   const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
 
@@ -1368,7 +1369,7 @@ test('regression(astra-r3 #5): UpdateDocument rejects parentDocument:null and Cr
   const docId = '00000000-0000-4000-a000-000000000351';
   const unknownDocId = '00000000-0000-4000-a000-000000000352';
   const docUrl = 'https://linear.app/test-space/document/r3-5';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
   const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false };
 
   const s = linearScope(binding, target, 'handoff');
@@ -1394,7 +1395,7 @@ test('regression(astra-r3 #5): UpdateDocument rejects parentDocument:null and Cr
 test('regression(astra-r3 Removal 4): Team read vs issue-status catalog parity on stages and scouts (both linearScope and replay)', () => {
   const linear = 'mcp__linear__';
   const foreignTeam = '00000000-0000-4000-a000-000000000341';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
   const bundle = { binding, mode: 'work' };
   const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
 
@@ -1450,7 +1451,7 @@ test('regression(astra-r3 Removal 4): Team read vs issue-status catalog parity o
 test('regression(astra-r3 Removal 6): design-paper-linear-scout resolves as scout, scouts reject Team search, and idea rejects Team/ListTeams after project confirm', () => {
   const linear = 'mcp__linear__';
   const initId = '00000000-0000-4000-a000-000000000361';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
   const bundle = { binding, mode: 'work' };
   const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
 
@@ -1871,4 +1872,69 @@ test('regression(astra-r5 P1.6): old get_document rejects trashed and wrong-type
     rUse('ud2', 'UpdateDocument', { document: { id: docId }, title: 'Moved' }),
     okRes('ud2', { id: docId, type: 'Document', url: docUrl }),
   ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
+});
+
+test('live default RetrieveEntities shape gives actionable selectByType refusal, and selected shape passes', () => {
+  // Real live default RetrieveEntities sample from ~/.mono-agent-workflow/research/linear-new-mcp-tools-20261222.md:
+  // contains id, identifier, leadTeam, status, description, trashed — NO url and NO teams.
+  const liveTeam = '801d9954-5226-41a1-af36-0f0969eef1dd';
+  const liveProject = '7fe3fef2-1c63-45d6-a8b5-8c954172eba0';
+  const liveBinding = { teamId: liveTeam, teamKey: 'MDEV', workspace: 'darkdepot' };
+  const liveTarget = { project: 'P-MDEV-428', projectId: liveProject };
+  const liveDefaultSample = {
+    id: liveProject,
+    type: 'Project',
+    createdAt: '2026-12-21T15:56:09.617Z',
+    name: 'E2E-1 Запись к мастеру: таблица прогонов (Node CLI)',
+    identifier: 'P-MDEV-428',
+    description: '…',
+    color: '#26b5ce',
+    status: { id: '2553f2cc-031b-457e-a803-b57ff16a3332', name: 'Idea' },
+    priority: 'No priority',
+    initiatives: [],
+    labels: [],
+    lead: { id: 'c7fe3bbe-0000-4000-a000-000000000001', name: 'Owner' },
+    leadTeam: { id: liveTeam, name: 'Mono Dev', key: 'MDEV' },
+    trashed: false,
+    progressRatio: 0,
+    entityName: 'Project',
+  };
+
+  // 1. Live default Project response without selectByType -> actionable refusal naming selectByType.Project.url/teams!
+  const sDefault = linearScope(liveBinding, liveTarget, 'handoff');
+  assert.throws(
+    () => sDefault.result('RetrieveEntities', { entities: [{ type: 'Project', id: 'P-MDEV-428' }] }, { entities: [liveDefaultSample] }),
+    /selectByType\.Project\.url\/teams/,
+  );
+
+  // 2. Selected Project response with url + teams -> passes and unlocks writes!
+  const liveSelected = {
+    ...liveDefaultSample,
+    url: 'https://linear.app/darkdepot/project/e2e-1-p-mdev-428',
+    teams: [{ id: liveTeam, name: 'Mono Dev', key: 'MDEV' }],
+  };
+  const sSelected = linearScope(liveBinding, liveTarget, 'handoff');
+  assert.doesNotThrow(() => sSelected.result('RetrieveEntities', {
+    entities: [{ type: 'Project', id: 'P-MDEV-428' }],
+    selectByType: { Project: { identifier: true, url: true, teams: true, leadTeam: true } },
+  }, { entities: [liveSelected] }));
+  assert.equal(sSelected.ready(), true);
+  assert.doesNotThrow(() => sSelected.check('PostComment', { body: 'ok', target: { type: 'Project', id: liveProject } }));
+
+  // 3. Default Issue response (missing url) -> actionable refusal naming selectByType.Issue.url.
+  assert.throws(
+    () => sSelected.result('RetrieveEntities', { entities: [{ type: 'Issue', id: 'MDEV-12' }] }, {
+      entities: [{ id: issue, type: 'Issue', entityName: 'Issue', identifier: 'MDEV-12', project: { id: liveProject }, team: { id: liveTeam }, trashed: false }],
+    }),
+    /selectByType\.Issue\.url/,
+  );
+
+  // 4. Default Document response (missing url) -> actionable refusal naming selectByType.Document.url.
+  const docId = '00000000-0000-4000-a000-000000000601';
+  assert.throws(
+    () => sSelected.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, {
+      entities: [{ id: docId, type: 'Document', entityName: 'Document', title: 'PRD', parent: { type: 'Project', id: liveProject }, trashed: false }],
+    }),
+    /selectByType\.Document\.url/,
+  );
 });

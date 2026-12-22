@@ -42,7 +42,7 @@ Spec или задача, созданные во время Idea без явн�
 
 Идея: `node <корень>/scripts/idea-gate.mjs check --mode fresh --dump <папка> --config <путь>`
 (если Linear заменил в `description` номер соседнего проекта карточкой, передай его полный
-ответ `get_project` / `RetrieveEntities` через `--reference-read <папка>/<номер>.json`, как на шаге 4 записи Idea)
+ответ `get_project` / `RetrieveEntities` (с `selectByType: {"Project":{"identifier":true,"name":true,"url":true,"teams":true}}`) через `--reference-read <папка>/<номер>.json`, как на шаге 4 записи Idea)
 допускает `pass`, `stale`, `legacy-migrate`. Ведёт владелец: stale или legacy едет
 показанной идеей в Handoff и старт (найденные Research неизвестные сохраняются).
 Делегированный stale или legacy останавливает самостоятельные Research и работу до
@@ -98,7 +98,7 @@ PASS только по `pass`. `no-record`, `stale-prd`, `stale-images` → Desi
 `next=tech-evaluation` или годная запись Design с этим `next`; явно запрошенный
 владельцем старый путь Tech Evaluation сохраняется. Каждую нужную запись `design`
 сначала проверь её командой. До команды в папке выгрузки должны быть сырой `prd.json`
-и сырой `tech-spec.json` — ответ `get_document` / `RetrieveEntities` документа из поля `spec` действующей
+и сырой `tech-spec.json` — ответ `get_document` / `RetrieveEntities` (с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}`) документа из поля `spec` действующей
 записи `mono-tech`, а также все комментарии. Файл не выгружен или JSON не читается —
 дособери выгрузку и запусти снова: такой `bad-record` не отправляет к Tech Evaluation.
 Для настоящей сломанной записи остаётся стоп у писателя из `stage`. Затем запусти
@@ -142,7 +142,7 @@ Ready — сообщи: остаётся Discovery. Старый пакет: Tec
 без Spec (PC-016) и записанное утверждение пакета.
 
 Задача доводки: `node <корень>/scripts/polish-gate.mjs check --dump <папка> --config <путь>`
-на выгрузке цепи записей с `issues.json`: JSON-массив ответов `get_issue` / `RetrieveEntities` с полями
+на выгрузке цепи записей с `issues.json`: JSON-массив ответов `get_issue` / `RetrieveEntities` (с `selectByType: {"Issue":{"identifier":true,"labels":true,"statusType":true,"relations":true,"url":true}}`) с полями
 `id`, `labels`, `statusType`, `relations` для каждой задачи проекта.
 PASS только при exit 0. `polish-missing`, `polish-not-last`, `polish-not-blocked`,
 `polish-label-missing`, `polish-duplicate` → `mono:handoff` (ремонт); `issues-missing`

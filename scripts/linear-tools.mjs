@@ -898,33 +898,159 @@ export function unwrapSingleEntity(data, expectedType = null) {
   return list.length === 1 ? list[0] : null;
 }
 
+// Three-state field classifiers: keep absent, null, valid-present, malformed,
+// and conflict as distinct states everywhere without substituting fields.
+function classifyStringField(raw, key) {
+  if (!has(raw, key)) return { state: 'absent', value: undefined };
+  const val = raw[key];
+  if (val === null) return { state: 'null', value: null };
+  if (nonempty(val)) return { state: 'present', value: val };
+  return { state: 'malformed', value: val };
+}
+
+function classifyTextField(raw, key) {
+  if (!has(raw, key)) return { state: 'absent', value: undefined };
+  const val = raw[key];
+  if (val === null) return { state: 'null', value: null };
+  if (typeof val === 'string') return { state: 'present', value: val };
+  return { state: 'malformed', value: val };
+}
+
+function classifyArrayField(raw, key) {
+  if (!has(raw, key)) return { state: 'absent', value: undefined };
+  const val = raw[key];
+  if (val === null) return { state: 'null', value: null };
+  if (Array.isArray(val)) return { state: 'present', value: val };
+  return { state: 'malformed', value: val };
+}
+
+function classifyRefField(raw, key) {
+  if (!has(raw, key)) return { state: 'absent', value: undefined };
+  const val = raw[key];
+  if (val === null) return { state: 'null', value: null };
+  if (isObj(val) && nonempty(val.id)) return { state: 'present', value: val.id, raw: val };
+  return { state: 'malformed', value: val };
+}
+
+// Inspect both scalar ID (e.g. projectId) and ref object (e.g. project) without
+// silently preferring one over the other; flag any conflict or malformed entry.
+function classifyLinkedId(raw, idKey, objKey, { allowLegacyDisplayString = false } = {}) {
+  const idF = classifyStringField(raw, idKey);
+  let objF;
+  if (!has(raw, objKey)) {
+    objF = { state: 'absent', value: undefined };
+  } else if (raw[objKey] === null) {
+    objF = { state: 'null', value: null };
+  } else if (isObj(raw[objKey]) && nonempty(raw[objKey].id)) {
+    objF = { state: 'present', value: raw[objKey].id };
+  } else if (allowLegacyDisplayString && typeof raw[objKey] === 'string' && has(raw, idKey)) {
+    // Old snake_case Linear responses include a display-name string alongside projectId/teamId.
+    objF = { state: 'absent', value: undefined };
+  } else {
+    objF = { state: 'malformed', value: raw[objKey] };
+  }
+  const present = [idF, objF].filter(f => f.state !== 'absent');
+  if (!present.length) return { state: 'absent', value: undefined };
+  if (present.some(f => f.state === 'malformed')) return { state: 'malformed', value: undefined };
+  const nonNull = present.filter(f => f.state === 'present');
+  const nulls = present.filter(f => f.state === 'null');
+  if (nonNull.length && nulls.length) return { state: 'conflict', value: undefined };
+  if (nonNull.length > 1 && new Set(nonNull.map(f => f.value)).size > 1) {
+    return { state: 'conflict', value: undefined };
+  }
+  if (nonNull.length) return { state: 'present', value: nonNull[0].value };
+  return { state: 'null', value: null };
+}
+
+// Inspect every present container link on a Document (parent, projectId, project,
+// issueId, issue, initiativeId, initiative) and flag any conflict or malformed link.
+function classifyDocumentContainers(raw, isNew) {
+  const links = [];
+  if (has(raw, 'parent')) {
+    const val = raw.parent;
+    if (val === null) {
+      links.push({ field: 'parent', kind: 'any', state: 'null', type: null, id: null });
+    } else if (isObj(val) && nonempty(entityTypeOf(val)) && nonempty(val.id)) {
+      const t = entityTypeOf(val);
+      links.push({ field: 'parent', kind: t, state: 'present', type: t, id: val.id });
+    } else {
+      links.push({ field: 'parent', kind: 'any', state: 'malformed', type: null, id: null });
+    }
+  }
+  for (const [idKey, objKey, kind] of [
+    ['projectId', 'project', 'Project'],
+    ['issueId', 'issue', 'Issue'],
+    ['initiativeId', 'initiative', 'Initiative'],
+  ]) {
+    if (has(raw, idKey)) {
+      const val = raw[idKey];
+      if (val === null) links.push({ field: idKey, kind, state: 'null', type: kind, id: null });
+      else if (nonempty(val)) links.push({ field: idKey, kind, state: 'present', type: kind, id: val });
+      else links.push({ field: idKey, kind, state: 'malformed', type: kind, id: null });
+    }
+    if (has(raw, objKey)) {
+      const val = raw[objKey];
+      if (val === null) {
+        links.push({ field: objKey, kind, state: 'null', type: kind, id: null });
+      } else if (isObj(val) && nonempty(val.id)) {
+        links.push({ field: objKey, kind, state: 'present', type: kind, id: val.id });
+      } else if (!isNew && typeof val === 'string' && has(raw, idKey)) {
+        // Legacy display string alongside id field.
+      } else {
+        links.push({ field: objKey, kind, state: 'malformed', type: kind, id: null });
+      }
+    }
+  }
+  if (!links.length) return { state: 'absent', type: null, id: null, links };
+  if (links.some(l => l.state === 'malformed')) return { state: 'conflict', type: null, id: null, links };
+  const nonNull = links.filter(l => l.state === 'present');
+  const nulls = links.filter(l => l.state === 'null');
+  if (!nonNull.length) return { state: 'null', type: null, id: null, links };
+  const targetType = nonNull[0].type;
+  const targetId = nonNull[0].id;
+  if (nonNull.some(l => l.type !== targetType || l.id !== targetId)) {
+    return { state: 'conflict', type: null, id: null, links };
+  }
+  if (nulls.some(l => l.kind === 'any' || l.kind === targetType)) {
+    return { state: 'conflict', type: null, id: null, links };
+  }
+  return { state: 'present', type: targetType, id: targetId, links };
+}
+
 export function normalizeProjectEntity(raw) {
   if (!isObj(raw)) return null;
   const isNew = isNewEntityShape(raw) || (isAnyUuid(raw.id) && !has(raw, 'uuid')) ||
     (typeof raw.identifier === 'string' && !has(raw, 'uuid'));
-  const uuid = isNew ? raw.id : raw.uuid;
-  const key = isNew ? (raw.identifier ?? null) : (raw.id ?? null);
-  const teams = Array.isArray(raw.teams)
-    ? raw.teams
-    : (isObj(raw.leadTeam) && nonempty(raw.leadTeam.id) ? [raw.leadTeam] : null);
-  const hasTeams = Array.isArray(raw.teams) || (isObj(raw.leadTeam) && nonempty(raw.leadTeam.id));
-  const body = isNew
-    ? (typeof raw.content === 'string' ? raw.content : (typeof raw.description === 'string' ? raw.description : undefined))
-    : raw.description;
+  const uuidField = classifyStringField(raw, isNew ? 'id' : 'uuid');
+  const keyField = classifyStringField(raw, isNew ? 'identifier' : 'id');
+  const urlField = classifyStringField(raw, 'url');
+  // Never substitute leadTeam for teams, and never substitute short description for content.
+  const teamsField = classifyArrayField(raw, 'teams');
+  const leadTeamField = classifyRefField(raw, 'leadTeam');
+  const bodyField = classifyTextField(raw, isNew ? 'content' : 'description');
+  const shortDescriptionField = classifyTextField(raw, isNew ? 'description' : 'summary');
   return {
     raw,
     isNew,
     type: entityTypeOf(raw) ?? 'Project',
-    uuid: typeof uuid === 'string' ? uuid : null,
-    key: typeof key === 'string' ? key : null,
+    uuidField,
+    keyField,
+    urlField,
+    teamsField,
+    leadTeamField,
+    bodyField,
+    shortDescriptionField,
+    uuid: uuidField.state === 'present' ? uuidField.value : null,
+    key: keyField.state === 'present' ? keyField.value : null,
     name: raw.name,
-    url: raw.url,
-    teams,
-    hasTeams,
-    leadTeam: raw.leadTeam ?? null,
+    url: urlField.state === 'present' ? urlField.value : (urlField.state === 'null' ? null : undefined),
+    teams: teamsField.state === 'present' ? teamsField.value : null,
+    hasTeams: teamsField.state !== 'absent',
+    leadTeam: leadTeamField.state === 'present' ? leadTeamField.raw : null,
     status: raw.status,
     statusName: typeof raw.status === 'string' ? raw.status : raw.status?.name,
-    body,
+    body: bodyField.state === 'present' ? bodyField.value : undefined,
+    shortDescription: shortDescriptionField.state === 'present' ? shortDescriptionField.value : undefined,
     description: raw.description,
     content: raw.content,
     createdAt: raw.createdAt,
@@ -938,25 +1064,33 @@ export function normalizeIssueEntity(raw) {
   if (!isObj(raw)) return null;
   const isNew = isNewEntityShape(raw) || (isAnyUuid(raw.id) && !has(raw, 'uuid')) ||
     (typeof raw.identifier === 'string' && !has(raw, 'uuid'));
-  const uuid = isNew ? raw.id : raw.uuid;
-  const key = isNew ? (raw.identifier ?? null) : (raw.id ?? null);
-  const hasProject = has(raw, 'projectId') || has(raw, 'project');
-  const projectId = has(raw, 'projectId')
-    ? raw.projectId
-    : (has(raw, 'project') ? (raw.project?.id ?? null) : undefined);
-  const teamId = raw.teamId ?? raw.team?.id ?? null;
+  const uuidField = classifyStringField(raw, isNew ? 'id' : 'uuid');
+  const keyField = classifyStringField(raw, isNew ? 'identifier' : 'id');
+  const urlField = classifyStringField(raw, 'url');
+  const projectField = classifyLinkedId(raw, 'projectId', 'project', { allowLegacyDisplayString: !isNew });
+  const teamField = classifyLinkedId(raw, 'teamId', 'team', { allowLegacyDisplayString: !isNew });
+  const projectConflict = projectField.state === 'conflict' || projectField.state === 'malformed';
+  const teamConflict = teamField.state === 'conflict' || teamField.state === 'malformed';
   const statusName = typeof raw.status === 'string' ? raw.status : raw.status?.name;
   return {
     raw,
     isNew,
     type: entityTypeOf(raw) ?? 'Issue',
-    uuid: typeof uuid === 'string' ? uuid : null,
-    key: typeof key === 'string' ? key : null,
+    uuidField,
+    keyField,
+    urlField,
+    projectField,
+    teamField,
+    projectConflict,
+    teamConflict,
+    uuid: uuidField.state === 'present' ? uuidField.value : null,
+    key: keyField.state === 'present' ? keyField.value : null,
     title: raw.title,
-    url: raw.url,
-    projectId,
-    hasProject,
-    teamId,
+    url: urlField.state === 'present' ? urlField.value : (urlField.state === 'null' ? null : undefined),
+    projectId: projectField.state === 'present' ? projectField.value : (projectField.state === 'null' ? null : undefined),
+    hasProject: projectField.state !== 'absent',
+    teamId: teamField.state === 'present' ? teamField.value : null,
+    hasTeam: teamField.state !== 'absent',
     team: raw.team ?? null,
     description: raw.description,
     status: raw.status,
@@ -974,34 +1108,32 @@ export function normalizeIssueEntity(raw) {
 export function normalizeDocumentEntity(raw) {
   if (!isObj(raw)) return null;
   const isNew = isNewEntityShape(raw) || has(raw, 'parent') || has(raw, 'body');
-  const hasExplicitProject = nonempty(raw.projectId) || isObj(raw.project);
-  const hasExplicitIssue = nonempty(raw.issueId) || isObj(raw.issue);
-  const hasExplicitInitiative = nonempty(raw.initiativeId) || isObj(raw.initiative);
-  const parentType = isObj(raw.parent)
-    ? (entityTypeOf(raw.parent) ?? null)
-    : (hasExplicitIssue && !hasExplicitProject && !hasExplicitInitiative ? 'Issue'
-      : hasExplicitProject && !hasExplicitIssue && !hasExplicitInitiative ? 'Project'
-      : hasExplicitInitiative && !hasExplicitProject && !hasExplicitIssue ? 'Initiative'
-      : null);
-  const projectId = isObj(raw.parent)
-    ? (parentType === 'Project' ? (raw.parent.id ?? null) : null)
-    : (raw.projectId ?? raw.project?.id ?? null);
-  const initiativeId = isObj(raw.parent)
-    ? (parentType === 'Initiative' ? (raw.parent.id ?? null) : null)
-    : (raw.initiativeId ?? raw.initiative?.id ?? null);
-  const issueId = isObj(raw.parent)
-    ? (parentType === 'Issue' ? (raw.parent.id ?? null) : null)
-    : (raw.issueId ?? raw.issue?.id ?? null);
-  const body = has(raw, 'body') ? raw.body : raw.content;
+  const idField = classifyStringField(raw, 'id');
+  const urlField = classifyStringField(raw, 'url');
+  const containerField = classifyDocumentContainers(raw, isNew);
+  const containerConflict = containerField.state === 'conflict';
+  const parentType = containerField.state === 'present' ? containerField.type : null;
+  const projectId = containerField.state === 'present' && containerField.type === 'Project' ? containerField.id : null;
+  const initiativeId = containerField.state === 'present' && containerField.type === 'Initiative' ? containerField.id : null;
+  const issueId = containerField.state === 'present' && containerField.type === 'Issue' ? containerField.id : null;
+  const bodyField = classifyTextField(raw, has(raw, 'body') ? 'body' : 'content');
+  const bodyConflict = has(raw, 'body') && has(raw, 'content') && raw.body !== raw.content;
+  const body = !bodyConflict && bodyField.state === 'present' ? bodyField.value : undefined;
   return {
     raw,
     isNew,
     type: entityTypeOf(raw) ?? 'Document',
-    id: typeof raw.id === 'string' ? raw.id : null,
+    idField,
+    urlField,
+    containerField,
+    containerConflict,
+    bodyField,
+    bodyConflict,
+    id: idField.state === 'present' ? idField.value : null,
     title: raw.title,
     body,
     content: body,
-    url: raw.url,
+    url: urlField.state === 'present' ? urlField.value : (urlField.state === 'null' ? null : undefined),
     parentType,
     projectId,
     initiativeId,
@@ -1017,13 +1149,19 @@ export function normalizeDocumentEntity(raw) {
 
 export function normalizeTeamEntity(raw) {
   if (!isObj(raw)) return null;
+  const idField = classifyStringField(raw, 'id');
+  const keyField = classifyStringField(raw, 'key');
+  const urlField = classifyStringField(raw, 'url');
   return {
     raw,
     type: entityTypeOf(raw) ?? 'Team',
-    id: typeof raw.id === 'string' ? raw.id : null,
-    key: typeof raw.key === 'string' ? raw.key : null,
+    idField,
+    keyField,
+    urlField,
+    id: idField.state === 'present' ? idField.value : null,
+    key: keyField.state === 'present' ? keyField.value : null,
     name: raw.name,
-    url: raw.url,
+    url: urlField.state === 'present' ? urlField.value : (urlField.state === 'null' ? null : undefined),
     retired: raw.retired === true,
     issueStates: raw.issueStates,
   };
@@ -1031,16 +1169,24 @@ export function normalizeTeamEntity(raw) {
 
 export function normalizeInitiativeEntity(raw) {
   if (!isObj(raw)) return null;
-  const id = raw.uuid ?? raw.id ?? null;
-  const body = has(raw, 'content') ? raw.content : raw.description;
+  const isNew = isNewEntityShape(raw) || (isAnyUuid(raw.id) && !has(raw, 'uuid')) ||
+    (typeof raw.identifier === 'string' && !has(raw, 'uuid'));
+  const idField = classifyStringField(raw, isNew ? 'id' : (has(raw, 'uuid') ? 'uuid' : 'id'));
+  const bodyField = classifyTextField(raw, isNew ? 'content' : (has(raw, 'content') ? 'content' : 'description'));
+  const shortDescriptionField = classifyTextField(raw, isNew ? 'description' : 'summary');
   const status = typeof raw.status === 'string' ? raw.status : raw.status?.name ?? null;
   return {
     raw,
+    isNew,
     type: entityTypeOf(raw) ?? 'Initiative',
-    id: typeof id === 'string' ? id : null,
+    idField,
+    bodyField,
+    shortDescriptionField,
+    id: idField.state === 'present' ? idField.value : null,
     key: raw.identifier ?? null,
     name: raw.name,
-    body,
+    body: bodyField.state === 'present' ? bodyField.value : undefined,
+    shortDescription: shortDescriptionField.state === 'present' ? shortDescriptionField.value : undefined,
     status,
     url: raw.url,
     trashed: raw.trashed === true,
@@ -1293,9 +1439,7 @@ function selectByTypeViolatesField(selectByType, entityType, requireField, allow
       return true;
     }
     if (entityType === 'Project' || entityType === 'Initiative') {
-      if (has(typeSel, 'content') && selectionTruncatesField(typeSel.content, { allowWindow: false })) return true;
-      if (has(typeSel, 'description') && selectionTruncatesField(typeSel.description, { allowWindow: false })) return true;
-      return !has(typeSel, 'content') && !has(typeSel, 'description');
+      return !has(typeSel, 'content') || selectionTruncatesField(typeSel.content, { allowWindow: false });
     }
     if (entityType === 'Issue') {
       return !has(typeSel, 'description') || selectionTruncatesField(typeSel.description, { allowWindow: false });
@@ -1314,7 +1458,7 @@ function entityMatchesParent(entity, entityType, parentType, parentId) {
   if (!parentType && !parentId) return true;
   if (entityType === 'Document') {
     const doc = normalizeDocumentEntity(entity);
-    if (!doc || doc.workspaceLevel) return false;
+    if (!doc || doc.workspaceLevel || doc.containerConflict || doc.containerField.state !== 'present') return false;
     if (parentType && doc.parentType !== parentType) return false;
     if (parentId) {
       if (parentType === 'Initiative') return doc.initiativeId === parentId;
@@ -1325,9 +1469,9 @@ function entityMatchesParent(entity, entityType, parentType, parentId) {
   }
   if (entityType === 'Issue') {
     const iss = normalizeIssueEntity(entity);
-    if (!iss) return false;
+    if (!iss || iss.projectConflict) return false;
     if (parentType && parentType !== 'Project') return false;
-    return !parentId || (iss.hasProject && iss.projectId === parentId);
+    return !parentId || (iss.projectField.state === 'present' && iss.projectId === parentId);
   }
   if (entityType === 'Comment') {
     if (parentType === 'Project') return (entity.projectId ?? entity.project?.id) === parentId;

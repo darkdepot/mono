@@ -181,7 +181,7 @@ mono-package: recorded project=<uuid проекта> version=<n> previous=<id к
 подключённым тестировщиком (рецепт `qa` в конфиге или запись реестра; без него
 `no-tester`, доводки нет):
 `node <корень>/scripts/polish-gate.mjs check --dump <папка> --config <конфиг>`,
-выгрузка как у `route` плюс `issues.json` (массив ответов `get_issue` / `RetrieveEntities` с `relations`
+выгрузка как у `route` плюс `issues.json` (массив ответов `get_issue` / `RetrieveEntities` с `selectByType: {"Issue":{"identifier":true,"labels":true,"statusType":true,"relations":true,"url":true}}`
 по всем задачам проекта; без задачи пакета `tasks-missing`).
 Новые правила: первая версия записи (`version=1 previous=none` в цепочке
 `previous=`) создана не раньше момента выпуска (`polishGate.since` конфига, иначе

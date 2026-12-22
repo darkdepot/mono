@@ -5374,6 +5374,7 @@ test('new Linear MCP tool set end-to-end: before/hook/after with RetrieveEntitie
     identifier: record.id,
     name: 'Demo',
     status: { id: '2553f2cc-031b-457e-a803-b57ff16a3332', name: 'Idea' },
+    teams: [{ id: team, name: 'Q Team', key: 'Q' }],
     leadTeam: { id: team, name: 'Q Team', key: 'Q' },
     url: record.url,
     trashed: false,

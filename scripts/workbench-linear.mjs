@@ -12,6 +12,7 @@ import {
   fieldSelection,
   isLinearReadTool,
   isLinearWriteTool,
+  isNewLinearTool,
   normalizeDocumentEntity,
   normalizeIssueEntity,
   normalizeProjectEntity,
@@ -280,7 +281,12 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     issueKeys.set(target.issueId, target.issue);
     issueIds.set(target.issue, target.issueId);
   }
-  const validTeam = data => data.id === team && data.key === teamKey && data.retired !== true && (!data.url || local(data.url, 'team'));
+  const validTeam = data => {
+    const t = data?.idField ? data : normalizeTeamEntity(data);
+    if (!t || t.id !== team || t.key !== teamKey || t.retired === true) return false;
+    if (t.urlField.state === 'absent' || t.urlField.state === 'null') return true;
+    return t.urlField.state === 'present' && local(t.url, 'team');
+  };
   function bindIssue(data) {
     if (!issueKey(data.id) || !uuid(data.uuid) ||
         (issueKeys.has(data.uuid) && issueKeys.get(data.uuid) !== data.id) ||
@@ -292,31 +298,36 @@ export function linearScope(binding, target, role, launch, publicationBody) {
   const validIssue = (a, data) => [data.id, data.uuid].includes(a.id) &&
     data.projectId === project && data.teamId === team && local(data.url, 'issue') && bindIssue(data);
   function validNewIssue(reqId, iss) {
-    if (!iss || iss.trashed) return false;
+    if (!iss || iss.trashed || iss.projectConflict || iss.teamConflict) return false;
     if (entityTypeOf(iss.raw) && entityTypeOf(iss.raw) !== 'Issue') return false;
-    if (!uuid(iss.uuid) || !issueKey(iss.key)) return false;
-    if (!local(iss.url, 'issue')) return false;
+    if (iss.uuidField.state !== 'present' || !uuid(iss.uuid)) return false;
+    if (iss.keyField.state !== 'present' || !issueKey(iss.key)) return false;
+    if (iss.urlField.state !== 'present' || !local(iss.url, 'issue')) return false;
+    if (iss.teamField.state !== 'present' || iss.teamId !== team) return false;
     if (uuid(reqId) && iss.uuid !== reqId) return false;
     if (issueKey(reqId) && iss.key !== reqId) return false;
     if (URL.canParse(reqId) && !localIssueUrlFor(reqId, iss.key)) return false;
-    return iss.hasProject && iss.projectId === project && iss.teamId === team && bindIssue({ id: iss.key, uuid: iss.uuid });
+    const projectOk = project === null
+      ? iss.projectField.state === 'null'
+      : (iss.projectField.state === 'present' && iss.projectId === project);
+    return projectOk && bindIssue({ id: iss.key, uuid: iss.uuid });
   }
   const validDocument = (a, data) => uuid(data.id) && (!uuid(a.id) || data.id === a.id) &&
     local(data.url, 'document') && (data.projectId ?? data.project?.id) === project &&
     (!has(data, 'projectId') || data.projectId === project) && (!data.project?.id || data.project.id === project);
   function documentMatchesParent(doc, expectedParent) {
-    if (!doc || doc.workspaceLevel) return false;
+    if (!doc || doc.workspaceLevel || doc.containerConflict || doc.containerField.state !== 'present') return false;
     if (expectedParent.type === 'Issue') {
       return doc.parentType === 'Issue' && doc.issueId === expectedParent.id && issues.has(doc.issueId);
     }
     return doc.parentType === 'Project' && doc.projectId === expectedParent.id;
   }
   function validNewDocument(reqId, doc, expectedParent = { type: 'Project', id: project }) {
-    if (!doc || doc.trashed || doc.workspaceLevel) return false;
+    if (!doc || doc.trashed || doc.workspaceLevel || doc.containerConflict) return false;
     if (entityTypeOf(doc.raw) && entityTypeOf(doc.raw) !== 'Document') return false;
-    if (!uuid(doc.id)) return false;
+    if (doc.idField.state !== 'present' || !uuid(doc.id)) return false;
     if (uuid(reqId) && doc.id !== reqId) return false;
-    if (!local(doc.url, 'document')) return false;
+    if (doc.urlField.state !== 'present' || !local(doc.url, 'document')) return false;
     return documentMatchesParent(doc, expectedParent);
   }
   function revoke(field, id) {
@@ -368,12 +379,18 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     }
     const p = normalizeProjectEntity(data);
     need(p && !p.trashed && (!entityTypeOf(p.raw) || entityTypeOf(p.raw) === 'Project'));
-    need(uuid(p.uuid));
-    if (initial) {
-      if (p.key !== undefined && p.key !== null) need(projectKey(p.key));
-      if (p.url !== undefined) need(local(p.url, 'project'));
+    need(p.uuidField.state === 'present' && uuid(p.uuid));
+    if (!initial) {
+      const missing = [];
+      if (p.keyField.state === 'absent') missing.push('identifier');
+      if (p.urlField.state === 'absent') missing.push('url');
+      if (p.teamsField.state === 'absent') missing.push('teams');
+      need(!missing.length, `неполный ответ RetrieveEntities для Project: добавьте selectByType.Project.${missing.join('/')}`);
+      need(p.keyField.state === 'present' && projectKey(p.key) &&
+        p.urlField.state === 'present' && local(p.url, 'project'));
     } else {
-      need(projectKey(p.key) && local(p.url, 'project'));
+      if (p.keyField.state !== 'absent') need(p.keyField.state === 'present' && projectKey(p.key));
+      if (p.urlField.state !== 'absent') need(p.urlField.state === 'present' && local(p.url, 'project'));
     }
     need((!p.key || !rejectedProjects.has(p.key)) && !rejectedProjects.has(p.uuid), 'противоречие при чтении проекта');
     if (initial) {
@@ -381,9 +398,9 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       if (p.key) key = p.key;
     }
     need(p.uuid === project && (!key || !p.key || p.key === key));
-    if (!initial || p.hasTeams) {
-      if (Array.isArray(p.raw.teams)) need(p.raw.teams.some(t => t.id === team));
-      else need(p.leadTeam?.id === team);
+    // Apply main's exact predicate on explicit teams only (never substitute leadTeam).
+    if (!initial || (p.teamsField.state !== 'absent' && p.teamsField.state !== 'null')) {
+      need(p.teamsField.state === 'present' && p.teams.some(t => t?.id === team));
     }
     if (p.key) key ??= p.key;
   };
@@ -825,36 +842,44 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         ? a.parent
         : (op === 'UpdateDocument' && documentParents.get(a.document?.id)) || { type: 'Project', id: project };
       if (exp.type === 'Project') expected.projectId = exp.id;
-      if (exp.type === 'Issue') expected.issueId = exp.id;
+      if (exp.type === 'Issue') { expected.projectId = null; expected.issueId = exp.id; }
     } else if (op === 'CreateProjectUpdate') {
       expected.projectId = a.projectId;
     }
     for (const [field, value] of Object.entries(expected)) {
       if (has(entity, field)) need(entity[field] === value);
     }
-    if (has(entity, 'project') && entity.project !== null) need(entity.project?.id === expected.projectId);
-    if (has(entity, 'issue') && entity.issue !== null) need(expected.issueId !== undefined && entity.issue?.id === expected.issueId);
-    if (has(entity, 'document') && entity.document !== null) need(expected.documentId !== undefined && entity.document?.id === expected.documentId);
-    if (has(entity, 'team') && entity.team !== null && isObj(entity.team)) need(entity.team.id === team);
-    if (Array.isArray(entity.teams)) need(entity.teams.some(t => t?.id === team));
+    const isNewOp = isNewLinearTool(op);
+    if (has(entity, 'project')) {
+      if (isNewOp) need(entity.project === null ? expected.projectId === null : (isObj(entity.project) && entity.project.id === expected.projectId));
+      else if (entity.project?.id) need(entity.project.id === expected.projectId);
+    }
+    if (has(entity, 'issue')) {
+      if (isNewOp) need(entity.issue === null ? expected.issueId == null : (isObj(entity.issue) && expected.issueId !== undefined && entity.issue.id === expected.issueId));
+      else if (entity.issue?.id) need(entity.issue.id === expected.issueId);
+    }
+    if (has(entity, 'document')) {
+      if (isNewOp) need(entity.document === null ? expected.documentId == null : (isObj(entity.document) && expected.documentId !== undefined && entity.document.id === expected.documentId));
+      else if (entity.document?.id) need(entity.document.id === expected.documentId);
+    }
+    if (has(entity, 'team')) {
+      if (isNewOp) need(isObj(entity.team) && entity.team.id === team);
+      else if (entity.team?.id) need(entity.team.id === team);
+    }
+    if (has(entity, 'teams') && !(op === 'CreateProject' || (op === 'save_project' && !has(a, 'id')))) {
+      need(Array.isArray(entity.teams) && entity.teams.some(t => t?.id === team));
+    }
     if (op === 'CreateDocument' || op === 'UpdateDocument') {
       const doc = normalizeDocumentEntity(entity);
-      need(doc && !doc.trashed && !doc.workspaceLevel);
+      need(doc && !doc.trashed && !doc.workspaceLevel && !doc.containerConflict);
       const expectedParent = has(a, 'parent') && isObj(a.parent)
         ? { type: a.parent.type, id: a.parent.id }
         : (op === 'UpdateDocument' && documentParents.get(a.document?.id)) || { type: 'Project', id: project };
-      if (has(entity, 'parent')) {
-        need(isObj(entity.parent));
+      if (doc.containerField.state !== 'absent') {
+        need(doc.containerField.state === 'present');
         if (expectedParent.type === 'Project') need(doc.parentType === 'Project' && doc.projectId === expectedParent.id);
         else if (expectedParent.type === 'Issue') need(doc.parentType === 'Issue' && doc.issueId === expectedParent.id && issues.has(doc.issueId));
         else need(false);
-      }
-      if (expectedParent.type === 'Project') {
-        if (has(entity, 'issue') && entity.issue !== null) need(false);
-        if (has(entity, 'issueId') && entity.issueId !== null) need(false);
-      } else if (expectedParent.type === 'Issue') {
-        if (has(entity, 'issueId') && entity.issueId !== expectedParent.id) need(false);
-        if (has(entity, 'issue') && entity.issue !== null && entity.issue?.id !== expectedParent.id) need(false);
       }
       if (has(entity, 'parentDocument') && entity.parentDocument !== null) {
         need(documents.has(entity.parentDocument.id));
@@ -887,6 +912,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       if (type === 'Team') {
         const t = normalizeTeamEntity(entity);
         if (creating && !attempted && !confirmed) {
+          need(t && t.keyField.state !== 'absent', 'неполный ответ RetrieveEntities для Team: добавьте selectByType.Team.key');
           need(validTeam(t));
           teamConfirmed = true;
         }
@@ -900,12 +926,21 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         }
       } else if (type === 'Issue') {
         const iss = normalizeIssueEntity(entity);
-        if (!qa && !issueOnly && !target.issueId && (!iss.hasProject || iss.projectId !== project)) {
+        const explicitlyForeignProject = !qa && !issueOnly && !target.issueId && iss &&
+          (iss.projectConflict || iss.projectField.state === 'null' ||
+            (iss.projectField.state === 'present' && iss.projectId !== project));
+        if (explicitlyForeignProject) {
           const wasPending = pendingIssues.has(iss.uuid) || pendingIssues.has(reqId);
           foreignIssue({ id: reqId }, { id: iss.key, uuid: iss.uuid });
           need(!wasPending);
           continue;
         }
+        const missing = [];
+        if (iss?.keyField.state === 'absent') missing.push('identifier');
+        if (iss?.urlField.state === 'absent') missing.push('url');
+        if (iss?.projectField.state === 'absent') missing.push('project');
+        if (iss?.teamField.state === 'absent') missing.push('team');
+        need(!missing.length, `неполный ответ RetrieveEntities для Issue: добавьте selectByType.Issue.${missing.join('/')}`);
         need(validNewIssue(reqId, iss) && (!target.issueId || (iss.key === target.issue && iss.uuid === target.issueId)));
         if (foreignIssueRefs.has(iss.uuid) || foreignIssueRefs.has(iss.key)) {
           need(!target.issueId);
@@ -939,11 +974,16 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         const pendingParent = pendingDocuments.get(doc?.id) ?? (uuid(reqId) ? pendingDocuments.get(reqId) : undefined);
         const trackedParent = pendingParent ??
           (documentParents.get(doc?.id)?.type === 'Issue' ? documentParents.get(doc.id) : { type: 'Project', id: project });
-        if (!documentMatchesParent(doc, trackedParent)) {
+        const explicitParentMismatch = doc && doc.containerField.state !== 'absent' && !documentMatchesParent(doc, trackedParent);
+        if (explicitParentMismatch || doc?.workspaceLevel) {
           foreignDocument({ id: reqId }, { id: doc?.id });
           need(!pendingParent);
           continue;
         }
+        const missing = [];
+        if (doc?.urlField.state === 'absent') missing.push('url');
+        if (doc?.containerField.state === 'absent') missing.push('parent');
+        need(!missing.length, `неполный ответ RetrieveEntities для Document: добавьте selectByType.Document.${missing.join('/')}`);
         need(validNewDocument(reqId, doc, trackedParent));
         pendingDocuments.delete(doc.id);
         if (movedDocuments.has(doc.id)) continue;
@@ -969,15 +1009,19 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       destination(op, a, data);
       if (op === 'save_project' && has(a, 'id')) {
         need(data.uuid === project && projectKey(data.id) && (!key || data.id === key) && local(data.url, 'project'));
-        if (has(data, 'teams')) need(data.teams.some(t => t.id === team));
+        if (has(data, 'teams')) need(Array.isArray(data.teams) && data.teams.some(t => t?.id === team));
       } else if (op === 'UpdateProject') {
         const ent = unwrapSingleEntity(data, 'Project');
         const p = normalizeProjectEntity(ent);
         need(p && !p.trashed && (!entityTypeOf(p.raw) || entityTypeOf(p.raw) === 'Project') &&
-          p.uuid === project && (!p.key || (projectKey(p.key) && (!key || p.key === key))) &&
-          (!p.url || local(p.url, 'project')));
-        if (Array.isArray(p.raw.teams)) need(p.raw.teams.some(t => t.id === team));
-        const hasFullProjectProof = Boolean(local(p.url, 'project') && projectKey(p.key) && (!key || p.key === key));
+          p.uuidField.state === 'present' && p.uuid === project);
+        if (p.keyField.state !== 'absent') need(p.keyField.state === 'present' && projectKey(p.key) && (!key || p.key === key));
+        if (p.urlField.state !== 'absent') need(p.urlField.state === 'present' && local(p.url, 'project'));
+        if (p.hasTeams) need(p.teamsField.state === 'present' && p.teams.some(t => t?.id === team));
+        const hasFullProjectProof = Boolean(
+          p.urlField.state === 'present' && local(p.url, 'project') &&
+          p.keyField.state === 'present' && projectKey(p.key) && (!key || p.key === key)
+        );
         if (!hasFullProjectProof) pendingProject = true;
       } else if (op === 'save_issue') {
         need((!a.id || (data.uuid === a.id && data.id === issues.get(a.id))) &&
@@ -987,17 +1031,26 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         const ent = unwrapSingleEntity(data, 'Issue');
         const iss = normalizeIssueEntity(ent);
         const targetId = op === 'UpdateIssue' ? a.issue?.id : null;
-        need(iss && !iss.trashed && (!entityTypeOf(iss.raw) || entityTypeOf(iss.raw) === 'Issue') &&
-          uuid(iss.uuid) && (!targetId || iss.uuid === targetId) &&
-          (!targetId || !iss.key || iss.key === issues.get(targetId)) &&
-          (!iss.hasProject || iss.projectId === project) &&
-          (!iss.teamId || iss.teamId === team) &&
-          (!iss.url || local(iss.url, 'issue')));
-        if (iss.key) need(issueKey(iss.key) && bindIssue({ id: iss.key, uuid: iss.uuid }));
+        need(iss && !iss.trashed && !iss.projectConflict && !iss.teamConflict &&
+          (!entityTypeOf(iss.raw) || entityTypeOf(iss.raw) === 'Issue') &&
+          iss.uuidField.state === 'present' && uuid(iss.uuid) && (!targetId || iss.uuid === targetId));
+        if (iss.keyField.state !== 'absent') {
+          need(iss.keyField.state === 'present' && issueKey(iss.key) &&
+            (!targetId || iss.key === issues.get(targetId)) && bindIssue({ id: iss.key, uuid: iss.uuid }));
+        }
+        if (iss.projectField.state !== 'absent') {
+          need(project === null ? iss.projectField.state === 'null'
+            : (iss.projectField.state === 'present' && iss.projectId === project));
+        }
+        if (iss.teamField.state !== 'absent') need(iss.teamField.state === 'present' && iss.teamId === team);
+        if (iss.urlField.state !== 'absent') need(iss.urlField.state === 'present' && local(iss.url, 'issue'));
+        const projectProved = project === null
+          ? iss.projectField.state === 'null'
+          : (iss.projectField.state === 'present' && iss.projectId === project);
         const hasFullIssueProof = Boolean(
-          iss.hasProject && iss.projectId === project &&
-          local(iss.url, 'issue') &&
-          issueKey(iss.key) &&
+          projectProved &&
+          iss.urlField.state === 'present' && local(iss.url, 'issue') &&
+          iss.keyField.state === 'present' && issueKey(iss.key) &&
           (!targetId || iss.key === issues.get(targetId))
         );
         if (op === 'CreateIssue' || !hasFullIssueProof) {
@@ -1017,12 +1070,13 @@ export function linearScope(binding, target, role, launch, publicationBody) {
           writtenDocuments.add(ent.id);
         }
         if (op === 'CreateDocument' || op === 'UpdateDocument') {
+          const doc = normalizeDocumentEntity(ent);
           const expectedParent = has(a, 'parent') && isObj(a.parent)
             ? { type: a.parent.type, id: a.parent.id }
             : (op === 'UpdateDocument' && documentParents.get(a.document?.id)) || { type: 'Project', id: project };
-          if (ent.url !== undefined) need(local(ent.url, 'document'));
+          if (doc.urlField.state !== 'absent') need(doc.urlField.state === 'present' && local(doc.url, 'document'));
           writtenDocuments.add(ent.id);
-          const hasFullDocProof = local(ent.url, 'document');
+          const hasFullDocProof = doc.urlField.state === 'present' && local(doc.url, 'document');
           if (has(a, 'parent') && isObj(a.parent)) {
             documentParents.set(ent.id, { type: a.parent.type, id: a.parent.id });
           } else if (op === 'CreateDocument' && !documentParents.has(ent.id)) {
@@ -1276,6 +1330,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         checkProject(data, false, false);
         need(!projectKey(a.query) || a.query === data.id);
         need(!uuid(a.query) || a.query === data.uuid);
+        pendingProject = false;
       } else {
         if (current) for (const ref of [data.id, a.query]) if (projectKey(ref)) rejectedProjects.add(ref);
         if (data.uuid !== project && uuid(data.uuid) && [data.id, data.uuid].includes(a.query)) otherProjects.add(data.uuid);
@@ -1287,7 +1342,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         need(data.uuid === project && (!key || data.id === key));
         need(!projectKey(a.id) || a.id === data.id);
         need(!uuid(a.id) || a.id === data.uuid);
-        if (has(data, 'teams')) need(Array.isArray(data.teams) && data.teams.some(t => t.id === team));
+        if (has(data, 'teams')) need(Array.isArray(data.teams) && data.teams.some(t => t?.id === team));
         else if (has(a, 'setTeams')) need(Array.isArray(a.setTeams) && a.setTeams.includes(team));
         else if (has(a, 'removeTeams')) need(Array.isArray(a.removeTeams) && !a.removeTeams.length);
       } else if (project) {
@@ -1299,12 +1354,15 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       const reqId = a.project?.id;
       if (project && (reqId === project || (p && ((key && p.key === key) || p.uuid === project)))) {
         need(p && !p.trashed && (!entityTypeOf(p.raw) || entityTypeOf(p.raw) === 'Project'));
-        need(uuid(p.uuid) && (!p.key || projectKey(p.key)) && (!p.url || local(p.url, 'project')));
-        need(!rejectedProjects.has(p.key) && !rejectedProjects.has(p.uuid), 'противоречие при чтении проекта');
-        need(p.uuid === project && (!key || !p.key || p.key === key));
+        need(p.uuidField.state === 'present' && uuid(p.uuid));
+        if (p.keyField.state !== 'absent') need(p.keyField.state === 'present' && projectKey(p.key) && (!key || p.key === key));
+        if (p.urlField.state !== 'absent') need(p.urlField.state === 'present' && local(p.url, 'project'));
+        need((!p.key || !rejectedProjects.has(p.key)) && !rejectedProjects.has(p.uuid), 'противоречие при чтении проекта');
+        need(p.uuid === project);
         need(!uuid(reqId) || reqId === p.uuid);
-        if (Array.isArray(p.raw.teams)) need(p.raw.teams.some(t => t.id === team));
+        if (p.hasTeams) need(p.teamsField.state === 'present' && p.teams.some(t => t?.id === team));
         else if (Array.isArray(a.teams)) need(!a.teams.some(opItem => opItem?.type === 'remove' && opItem.ids?.includes(team)));
+        if (p.keyField.state === 'absent' || p.urlField.state === 'absent') pendingProject = true;
       } else if (project) {
         for (const ref of [p?.key, reqId]) if (projectKey(ref)) rejectedProjects.add(ref);
       }
@@ -1320,14 +1378,20 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       const ent = unwrapSingleEntity(data, 'Issue');
       const iss = normalizeIssueEntity(ent);
       const reqId = op === 'UpdateIssue' ? a.issue?.id : undefined;
-      if (!iss || iss.trashed || (entityTypeOf(iss.raw) && entityTypeOf(iss.raw) !== 'Issue') ||
-          (iss.hasProject && iss.projectId !== project) ||
-          (iss.url !== undefined && !local(iss.url, 'issue')) ||
+      if (!iss || iss.trashed || iss.projectConflict || iss.teamConflict ||
+          iss.uuidField.state !== 'present' || !uuid(iss.uuid) ||
+          (entityTypeOf(iss.raw) && entityTypeOf(iss.raw) !== 'Issue') ||
+          (iss.projectField.state !== 'absent' && (project === null ? iss.projectField.state !== 'null' : (iss.projectField.state !== 'present' || iss.projectId !== project))) ||
+          (iss.urlField.state !== 'absent' && (iss.urlField.state !== 'present' || !local(iss.url, 'issue'))) ||
+          (iss.keyField.state !== 'absent' && (iss.keyField.state !== 'present' || !issueKey(iss.key))) ||
           (reqId && ![iss.key, iss.uuid].includes(reqId)) ||
-          (iss.teamId && iss.teamId !== team) ||
+          (iss.teamField.state !== 'absent' && (iss.teamField.state !== 'present' || iss.teamId !== team)) ||
           (iss.key && !bindIssue({ id: iss.key, uuid: iss.uuid }))) {
         foreignIssue({ id: reqId }, { id: iss?.key, uuid: iss?.uuid });
         need(!target.issueId || !(foreignIssueRefs.has(target.issueId) || foreignIssueRefs.has(target.issue)));
+      } else if (iss.uuid && (issues.has(iss.uuid) || iss.uuid === target.issueId) &&
+          (iss.projectField.state === 'absent' || iss.urlField.state === 'absent' || iss.keyField.state === 'absent')) {
+        pendingIssues.add(iss.uuid);
       }
     } else if (op === 'get_issue') {
       if (current && !validIssue(a, data)) {
@@ -1382,6 +1446,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
             checkProject(entity, false, true);
             need(!projectKey(reqId) || reqId === p.key);
             need(!uuid(reqId) || reqId === p.uuid);
+            pendingProject = false;
           } else {
             if (current) for (const ref of [p.key, reqId]) if (projectKey(ref)) rejectedProjects.add(ref);
             if (p.uuid !== project && uuid(p.uuid) && [p.key, p.uuid].includes(reqId)) otherProjects.add(p.uuid);

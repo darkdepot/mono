@@ -63,7 +63,7 @@ Use only built-in `mcp__linear__`. Never borrow an operation from a duplicate.
 Take expected identifiers from the assignment before reading. For a synthetic assignment use
 `ToolSearch({"query":"select:mcp__linear__get_project"})` and
 `get_project({"query":"P-Q-23"})` (or in the new Linear tool set,
-`ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})` and `RetrieveEntities` for `{"type":"Project","id":"P-Q-23"}`). Substitute the assigned key or UUID.
+`ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})` and `RetrieveEntities` for `{"entities":[{"type":"Project","id":"P-Q-23"}],"selectByType":{"Project":{"identifier":true,"url":true,"teams":true,"leadTeam":true}}}`). Substitute the assigned key or UUID.
 An empty query is forbidden. Set the following variables from trusted inputs.
 
 ```sh
@@ -93,10 +93,10 @@ Before project creation, only Idea can take `target='{"create":true}'`.
 Idea and its Linear scout must each wait for their own successful
 `ToolSearch({"query":"select:mcp__linear__get_team"})` (or `select:mcp__linear__RetrieveEntities` / `select:mcp__linear__ListTeams`) before reading the team.
 Each caller first reads `get_team` by the registered key, for example
-`get_team({"query":"Q"})` (or `RetrieveEntities` for `{"type":"Team","id":"Q"}`). The parent command finds the team read call id.
+`get_team({"query":"Q"})` (or `RetrieveEntities` with `{"entities":[{"type":"Team","id":"Q"}],"selectByType":{"Team":{"key":true,"name":true,"url":true,"retired":true}}}`). The parent command finds the team read call id.
 The response lacks a workspace field. Require both the exact key and team
 UUID previously verified together in the registered workspace. Create once with that UUID in
-`addTeams` (`teams` in `CreateProject`). Immediately read the project (`get_project` / `RetrieveEntities`) by the returned **uuid**, verify
+`addTeams` (`teams` in `CreateProject`). Immediately read the project (`get_project` or `RetrieveEntities` with `selectByType: {"Project":{"identifier":true,"url":true,"teams":true,"leadTeam":true}}`) by the returned **uuid**, verify
 workspace, team and project, and give the parent the identifiers to read
 independently before the next assignment. An interrupted or refused write
 stops work. The parent must reconcile through read-only queries, including
@@ -112,7 +112,7 @@ the original read, repeat both checks and send the new order line to
 that assistant. Use this target for the final check. Never spawn a second Idea to continue creation.
 
 For approved issue-only work with no project, use `projectId:null`, the
-assigned `issue` key and `issueId` UUID. The parent reads the issue (`get_issue` / `RetrieveEntities`) with
+assigned `issue` key and `issueId` UUID. The parent reads the issue (`get_issue` or `RetrieveEntities` with `{"entities":[{"type":"Issue","id":"<key>"}],"selectByType":{"Issue":{"identifier":true,"title":true,"project":true,"team":true,"url":true,"description":true}}}`) with
 the assigned key, checking a null project, UUID, team and workspace.
 This permits scoped issue work and QA only.
 

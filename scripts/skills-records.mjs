@@ -1153,13 +1153,12 @@ function readMatchesDumpEntity(strict,loc){
  const ent=strict.entity;
  if(loc.kind==='Document'){
   const doc=normalizeDocumentEntity(ent);
-  if(!doc||doc.trashed||doc.workspaceLevel)return false;
-  const hasParentField=['parent','projectId','project','issueId','issue','initiativeId','initiative'].some(k=>Object.hasOwn(ent,k));
-  if(hasParentField&&(doc.parentType!=='Project'||doc.projectId!==loc.parent?.id))return false;
+  if(!doc||doc.trashed||doc.workspaceLevel||doc.containerConflict)return false;
+  if(doc.containerField.state!=='absent'&&(doc.containerField.state!=='present'||doc.parentType!=='Project'||doc.projectId!==loc.parent?.id))return false;
  }else if(loc.kind==='Issue'){
   const iss=normalizeIssueEntity(ent);
-  if(!iss||iss.trashed)return false;
-  if(iss.hasProject&&iss.projectId!==loc.parent?.id)return false;
+  if(!iss||iss.trashed||iss.projectConflict)return false;
+  if(iss.projectField.state!=='absent'&&(iss.projectField.state!=='present'||iss.projectId!==loc.parent?.id))return false;
  }else if(loc.kind==='Comment'&&loc.parent){
   if((strict.parentType||strict.parentId)&&(strict.parentType!==loc.parent.type||strict.parentId!==loc.parent.id))return false;
  }
@@ -2200,8 +2199,15 @@ export function verifyRecords(request){
    const observed=dump.all.find(row=>idOf(row)===id);if(!observed)throw new Error(`written record missing from fresh dump: ${id}`);
    const finalRefs=dump.refsFor(versions.at(-1));
    for(const [field,value]of Object.entries(finalFields)){
-    const obsVal=field==='shortDescription'?(observed.shortDescription??observed.summary):observed[field];
-    compareField(field==='shortDescription'?'description':field,value,obsVal,id,dump.project,finalRefs);
+    if(field==='shortDescription'){
+     // Short summary is optional in the final dump (matching main); verify strictly when present.
+     const hasObsShort=Object.hasOwn(observed,'shortDescription')||Object.hasOwn(observed,'summary');
+     if(!hasObsShort)continue;
+     const obsVal=Object.hasOwn(observed,'shortDescription')?observed.shortDescription:observed.summary;
+     compareField('description',value,obsVal,id,dump.project,finalRefs);
+     continue;
+    }
+    compareField(field,value,observed[field],id,dump.project,finalRefs);
    }
   }
   for(const rule of request.expectedRecords){

@@ -782,6 +782,7 @@ function checkedBrief(options) {
   if (!doc || doc.trashed || !text(doc.body)) fail('brief-empty');
   if (elided(doc.body.trimEnd())) fail('brief-truncated');
   if (doc.workspaceLevel) fail('brief-unbound');
+  if (doc.containerConflict) fail('brief-other-project');
   const binding = doc.projectId;
   if (!binding) fail('brief-unbound');
   if (binding !== proj.uuid || (rawDoc.projectId != null && rawDoc.projectId !== proj.uuid)) fail('brief-other-project');

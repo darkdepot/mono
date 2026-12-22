@@ -841,10 +841,14 @@ test('new Linear MCP tool set: U12 delivery ban blocks PostComment/UpdateIssue w
   // 4. evaluateProposedWrite accepts a clean new-set PostComment after RetrieveEntities project read,
   //    rejects foreign targets, and enforces cross-generation revocation (handoff:save_comment blocks PostComment and vice versa).
   const normalProbe = buildWorkbenchRoles({ productRoot: prodRoot, binding, profile: 'claude', mode: 'probe', hookRoot: path.join(scratch, 'h3') });
-  const newProj = { id: projectId, type: 'Project', entityName: 'Project', identifier: 'P-Q-23', leadTeam: { id: teamId, key: 'Q' }, trashed: false };
+  const newProj = {
+    id: projectId, type: 'Project', entityName: 'Project', identifier: 'P-Q-23',
+    url: 'https://linear.app/test-space/project/p-q-23',
+    teams: [{ id: teamId, key: 'Q' }], leadTeam: { id: teamId, key: 'Q' }, trashed: false,
+  };
   const readCall = {
     type: 'tool_use', id: 'r1', name: 'mcp__linear__RetrieveEntities',
-    input: { entities: [{ type: 'Project', id: 'P-Q-23' }] },
+    input: { entities: [{ type: 'Project', id: 'P-Q-23' }], selectByType: { Project: { identifier: true, url: true, teams: true, leadTeam: true } } },
   };
   const readRes = {
     type: 'tool_result', tool_use_id: 'r1',

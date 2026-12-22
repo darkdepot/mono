@@ -13,7 +13,7 @@
 По сырой идее найди похожие инициативы и проекты (все страницы, полные
 описания кандидатов). Подходящая есть: назови её и продолжай её, дубль не
 заводи; несколько правдоподобных — спроси владельца. У найденной инициативы
-прочитай описание (`get_initiative` с `includeProjects` или `RetrieveEntities`), документы через
+прочитай описание (`get_initiative` с `includeProjects` или `RetrieveEntities` с `selectByType: {"Initiative":{"identifier":true,"name":true,"content":true,"status":true,"projects":true,"url":true}}`), документы через
 `list_documents` / `ListDocuments` по инициативе, все комментарии и тела привязанных проектов.
 Старая инициатива с целью, моделью и картой в «Решении» — это материал для
 черновика, не отменённое решение: действующее утверждение проверяет команда ниже.
@@ -30,7 +30,7 @@
 ## Утверждение
 
 Перед показом сохрани в одну папку сырые ответы обратного чтения:
-`initiative.json` (`get_initiative` с `includeProjects` или `RetrieveEntities`, статус строкой),
+`initiative.json` (`get_initiative` с `includeProjects` или `RetrieveEntities` с `selectByType: {"Initiative":{"identifier":true,"name":true,"content":true,"status":true,"projects":true,"url":true}}`, статус строкой),
 `decision.json` (документ «Решение» с `id`, `content` и id инициативы), все
 страницы комментариев инициативы `comments-N.json` с запросами
 `comments-N.request.json` (первый `{}`, затем cursor прошлого ответа, до
