@@ -11,7 +11,7 @@ import { elapsed } from "./timing.mjs";
 
 export const SLEEP_GAP_MS = 10 * 60 * 1000;
 const LINE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2}) (.*)$/;
-const TYPES = ["Sleep", "Wake", "DarkWake"];
+const TYPES = ["Sleep", "Wake", "DarkWake", "Start"];
 
 // [{at (ms UTC), type, reason, line}] for Sleep, Wake and DarkWake lines, in log order.
 export function parsePmsetLog(text) {
@@ -55,8 +55,8 @@ export function sleepDuration(events, from, to) {
   for (const event of events) {
     if (event.at > end) break;
     if (event.type === "Sleep") asleep ??= event.at;
-    // A maintenance DarkWake does not restore full wake.
-    if (event.type === "Wake" && asleep !== null) {
+    // A maintenance DarkWake does not restore full wake; Wake or a post-reboot Start does.
+    if ((event.type === "Wake" || event.type === "Start") && asleep !== null) {
       slept += overlap(event.at);
       asleep = null;
     }

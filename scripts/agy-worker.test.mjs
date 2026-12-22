@@ -913,7 +913,7 @@ test("regression(4): after resume before new init arrives, previous run result d
     cwd: checkout, env, encoding: "utf8",
   });
   assert.equal(watch.status, 0, watch.stderr + watch.stdout);
-  assert.doesNotMatch(watch.stdout, /EVENT:(completed-without-report|failed|dead)/);
+  assert.doesNotMatch(watch.stdout, /EVENT:(completed-without-report|failed|dead)\b/);
   assert.equal(fs.existsSync(path.join(root, "deaths.json")), false, "live resumed process after Run 1 ERROR must not be recorded dead");
 
   // Once Run 2 emits init, turnState stays null until Run 2 emits its own result.
@@ -975,7 +975,7 @@ await import(${JSON.stringify(pathToFileURL(watcher).href)});
 `);
   const run = spawnSync(process.execPath, [runner, "--root", root], { cwd: checkout, env, encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr + run.stdout);
-  assert.doesNotMatch(run.stdout.split("fixture:before-limit")[0], /EVENT:(stall|long-command)/);
+  assert.doesNotMatch(run.stdout.split("fixture:before-limit")[0], /EVENT:(deadline|stall|long-command)/);
   assert.match(run.stdout.split("fixture:at-limit")[0], new RegExp(`EVENT:long-command ${issue}.*идёт команда дольше 60 минут`));
   assert.equal((run.stdout.match(new RegExp(`EVENT:long-command ${issue}`, "g")) ?? []).length, 1);
 

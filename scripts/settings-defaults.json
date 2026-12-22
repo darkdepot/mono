@@ -139,6 +139,15 @@
     "releaseVerification": false,
     "ciVerification": null
   },
+  "waits": {
+    "helperSec": 2100,
+    "agentSec": 3600,
+    "ciSec": 3600,
+    "qaSec": 5400,
+    "liveRunSec": 3600,
+    "defaultSec": 3600,
+    "untilMaxSec": 300
+  },
   "tools": [
     { "name": "linear" }, { "name": "context7" }, { "name": "exa" },
     { "name": "figma" }, { "name": "wonder" }, { "name": "paper" },

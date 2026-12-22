@@ -499,7 +499,7 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
       sequence: 1, kind: "phase", capsule: { phase: "code", head, decisions: [], writable_roots: [repo, mailbox] } }, path.join(state, "reports/MONO-999-phase-code.json"));
     const phaseWatch = pass(run(process.execPath, [path.join(runtime, "watch-workers.mjs"), "--root", state, "--once"], root, env));
     assert.match(phaseWatch.stdout, /EVENT:phase.*MONO-999/);
-    assert.doesNotMatch(phaseWatch.stdout, /EVENT:(dead|stall)/);
+    assert.doesNotMatch(phaseWatch.stdout, /EVENT:(dead|deadline)/);
     const codeReportPath = path.join(state, "reports/MONO-999-phase-code.json");
     for (const [field, value] of [["packVersion", "99.0.0"], ["sourceCommit", "b".repeat(40)], ["surfaceRevision", pins.surfaceRevision + 1]]) {
       write(codeReportPath, { ...report, [field]: value });
@@ -526,7 +526,7 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     const preflightReport = publishPhase({ ...report, phase: "preflight", capsule: { ...report.capsule, phase: "preflight" } }, path.join(state, "reports/MONO-999-phase-preflight.json"));
     const laterPhaseWatch = pass(run(process.execPath, [path.join(runtime, "watch-workers.mjs"), "--root", state, "--once"], root, env));
     assert.match(laterPhaseWatch.stdout, /EVENT:phase.*phase preflight sequence 1/);
-    assert.doesNotMatch(laterPhaseWatch.stdout, /EVENT:(dead|stall)/);
+    assert.doesNotMatch(laterPhaseWatch.stdout, /EVENT:(dead|deadline)/);
     publishPhase({ ...report, phase: "ship", capsule: { ...report.capsule, phase: "ship" } }, path.join(state, "reports/MONO-999-phase-ship.json"));
     const shipPhaseWatch = pass(run(process.execPath, [path.join(runtime, "watch-workers.mjs"), "--root", state, "--once"], root, env));
     assert.match(shipPhaseWatch.stdout, /EVENT:phase.*phase ship sequence 1/);
@@ -1874,15 +1874,15 @@ test('watcher shares configured clocks and bounds wait continuation after consum
     write(path.join(root, 'control.json'), { state: 'active' }); write(ackFile, ack);
     const pendingNow = Date.now();
     silence(400, pendingNow);
-    const pending = pass(watch([], pendingNow)); assert.match(pending.stderr, /stall-sec=150/); assert.doesNotMatch(pending.stdout, /EVENT:(stall|dead)/);
+    const pending = pass(watch([], pendingNow)); assert.match(pending.stderr, /stall-sec=150/); assert.doesNotMatch(pending.stdout, /EVENT:(deadline|dead)\b/);
     const widerAck = watch(['--stall-sec', '120'], pendingNow); assert.equal(widerAck.status, 0, widerAck.stderr);
     write(config, { orchestration: { delivery: { stallSec: 120, ackWaitSec: 420, pollSec: 10 } } });
     const warnNow = Date.now();
     silence(481, warnNow);
     const past = new Date(warnNow - 421_000); fs.utimesSync(ackFile, past, past);
     const warning = pass(watch([], warnNow)).stdout;
-    assert.match(warning, /EVENT:warning MONO-993 ackWaitSec exceeded.*начало .*Z, прошло \d+ мин/u);
-    assert.doesNotMatch(warning, /EVENT:(stall|dead|parked)/);
+    assert.match(warning, /EVENT:deadline MONO-993 ackWaitSec exceeded.*начало .*Z, прошло \d+ мин/u);
+    assert.doesNotMatch(warning, /EVENT:(stall|dead|parked)\b/);
     if (process.platform === 'darwin') {
       const pmset = path.join(root, 'bin', 'pmset'), start = past.getTime();
       const stamp = offset => new Date(start + offset * 1000).toISOString().slice(0, 19).replace('T', ' ') + ' +0000';
@@ -1898,26 +1898,26 @@ test('watcher shares configured clocks and bounds wait continuation after consum
       const contNow = Date.now();
       silence(481, contNow);
       registry({ gates: undefined, last_wait: { pid: entry.pid, procStart: entry.procStart, thread_id: entry.thread_id, gateAckDigest: crypto.createHash('sha256').update('fixture').digest('hex'), consumedAt: new Date(contNow - age * 1000).toISOString() } });
-      assert.doesNotMatch(pass(watch([], contNow)).stdout, /EVENT:(stall|dead)/, `bounded continuation at age ${age}`);
+      assert.doesNotMatch(pass(watch([], contNow)).stdout, /EVENT:(deadline|dead)/, `bounded continuation at age ${age}`);
     }
     for (const change of [{ pid: 2147483647 }, { procStart: 'reused-pid-start' }]) {
       const writer = { ...entry, ...change };
       const checkNow = Date.now();
       silence(481, checkNow);
       registry({ ...change, gates: undefined, last_wait: { pid: writer.pid, procStart: writer.procStart, thread_id: writer.thread_id, consumedAt: new Date(checkNow).toISOString() } });
-      assert.match(pass(watch([], checkNow)).stdout, /EVENT:(stall|dead)/, 'continuation must not hide a dead or reused writer');
+      assert.match(pass(watch([], checkNow)).stdout, /EVENT:(deadline|dead)/, 'continuation must not hide a dead or reused writer');
     }
     const edgeNow = Date.now();
     silence(481, edgeNow);
     for (const stamp of [new Date(edgeNow - 120_500).toISOString(), new Date(edgeNow + 30_000).toISOString(), 'invalid']) {
-      registry({ gates: undefined, last_wait: { consumedAt: stamp } }); assert.match(pass(watch([], edgeNow)).stdout, /EVENT:stall/);
+      registry({ gates: undefined, last_wait: { consumedAt: stamp } }); assert.match(pass(watch([], edgeNow)).stdout, /EVENT:deadline/);
     }
-    registry({ gates: undefined, handshake: 'resume', last_wait: { consumedAt: new Date(edgeNow).toISOString() } }); assert.match(pass(watch([], edgeNow)).stdout, /EVENT:stall/);
+    registry({ gates: undefined, handshake: 'resume', last_wait: { consumedAt: new Date(edgeNow).toISOString() } }); assert.match(pass(watch([], edgeNow)).stdout, /EVENT:deadline/);
     registry({ gates: undefined, last_wait: { consumedAt: new Date(edgeNow).toISOString() } });
-    fs.unlinkSync(applied); assert.match(pass(watch([], edgeNow)).stdout, /EVENT:stall/, 'no tombstone, no continuation');
+    fs.unlinkSync(applied); assert.match(pass(watch([], edgeNow)).stdout, /EVENT:deadline/, 'no tombstone, no continuation');
     write(applied, ack);
     fs.appendFileSync(log, JSON.stringify(events[3]) + '\n');
-    assert.doesNotMatch(pass(watch()).stdout, /EVENT:(stall|dead)/, 'completed command makes the log live');
+    assert.doesNotMatch(pass(watch()).stdout, /EVENT:(deadline|dead)/, 'completed command makes the log live');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -1962,7 +1962,7 @@ setInterval(() => {
     watcher.stderr.on('data', chunk => { errors += chunk.toString(); });
     watcher.on('error', error => { launchError = error; });
     await waitFor(() => /EVENT:gate-ack/.test(output), 'EVENT:gate-ack');
-    assert.doesNotMatch(output, /EVENT:(stall|dead)/);
+    assert.doesNotMatch(output, /EVENT:(deadline|dead)/);
     // The consumer publishes last_wait before renaming, between watcher scans.
     const consumedAt = new Date().toISOString();
     const continued = { ...entry, gates: undefined, last_wait: { pid: entry.pid, procStart: entry.procStart,
@@ -1971,14 +1971,14 @@ setInterval(() => {
     fs.renameSync(ack, ack.replace('.json', '.applied.json'));
     const publishedAt = Date.now();
     await waitFor(() => {
-      assert.doesNotMatch(output, /EVENT:(stall|dead)/);
+      assert.doesNotMatch(output, /EVENT:(deadline|dead)/);
       return [...output.matchAll(/^fixture:scan-complete (.+)\n/gm)].some(([, beat]) => Date.parse(beat) > publishedAt);
     }, 'completed scan of consumed state and its stdout');
-    assert.doesNotMatch(output, /EVENT:(stall|dead)/);
+    assert.doesNotMatch(output, /EVENT:(deadline|dead)/);
     assert.equal(json(path.join(root, 'workers.json'))[issue].last_wait.consumedAt, consumedAt);
     write(path.join(root, 'workers.json'), { [issue]: { ...continued,
       last_wait: { ...continued.last_wait, consumedAt: new Date(Date.now()-121_000).toISOString() } } });
-    await waitFor(() => /EVENT:stall/.test(output), 'EVENT:stall after continuation expiry');
+    await waitFor(() => /EVENT:deadline/.test(output), 'EVENT:deadline after continuation expiry');
   } finally {
     if (watcher && watcher.exitCode === null) { watcher.kill('SIGTERM'); await new Promise(resolve=>watcher.once('exit',resolve)); }
     fs.rmSync(root, { recursive: true, force: true });
@@ -2002,16 +2002,16 @@ test('watcher defers a silent live Codex command but still detects an idle CLI a
   const watch = () => pass(run(process.execPath, ['scripts/watch-workers.mjs', '--root', root, '--once'], checkout, env)).stdout;
   try {
     write(path.join(root, 'control.json'), { state: 'active' });
-    journal([thread, start('one')]); assert.doesNotMatch(watch(), /EVENT:(stall|dead)/);
-    journal([thread, start('one'), start('two'), done('one')]); assert.doesNotMatch(watch(), /EVENT:(stall|dead)/);
-    journal([thread, start('one'), done('one')]); assert.match(watch(), /EVENT:stall/);
+    journal([thread, start('one')]); assert.doesNotMatch(watch(), /EVENT:(deadline|dead)/);
+    journal([thread, start('one'), start('two'), done('one')]); assert.doesNotMatch(watch(), /EVENT:(deadline|dead)/);
+    journal([thread, start('one'), done('one')]); assert.match(watch(), /EVENT:deadline/);
     const largeDone = { ...done('one'), item: { ...done('one').item, aggregated_output: 'x'.repeat(300_000) } };
-    journal([thread, start('one'), start('two'), largeDone]); assert.doesNotMatch(watch(), /EVENT:(stall|dead)/);
-    journal([thread, start('one'), largeDone]); assert.match(watch(), /EVENT:stall/);
-    journal([thread, start('one'), thread]); assert.match(watch(), /EVENT:stall/);
-    journal([thread]); assert.match(watch(), /EVENT:stall/);
-    journal([thread, start('one')], { pid: 2147483647 }); assert.match(watch(), /EVENT:dead/);
-    journal([thread, start('one')], { pid: null }); assert.match(watch(), /EVENT:dead/);
+    journal([thread, start('one'), start('two'), largeDone]); assert.doesNotMatch(watch(), /EVENT:(deadline|dead)/);
+    journal([thread, start('one'), largeDone]); assert.match(watch(), /EVENT:deadline/);
+    journal([thread, start('one'), thread]); assert.match(watch(), /EVENT:deadline/);
+    journal([thread]); assert.match(watch(), /EVENT:deadline/);
+    journal([thread, start('one')], { pid: 2147483647 }); assert.match(watch(), /EVENT:dead\b/);
+    journal([thread, start('one')], { pid: null }); assert.match(watch(), /EVENT:dead\b/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -2051,7 +2051,7 @@ await import(${JSON.stringify(pathToFileURL(watcher).href)});
     const watch = () => pass(run(process.execPath, [runner, '--root', root], checkout, env)).stdout;
     for (let restart = 0; restart < 2; restart++) {
       const output = watch();
-      assert.doesNotMatch(output.split('fixture:before-limit')[0], /EVENT:(stall|long-command)/, 'old log cannot backdate the observation clock');
+      assert.doesNotMatch(output.split('fixture:before-limit')[0], /EVENT:(deadline|stall|long-command)/, 'old log cannot backdate the observation clock');
       assert.match(output.split('fixture:at-limit')[0], /EVENT:long-command.*идёт команда дольше 60 минут/);
       for (const key of [issue, claudeIssue]) {
         assert.equal((output.match(new RegExp('EVENT:long-command ' + key, 'g')) ?? []).length, 1,
@@ -2085,7 +2085,7 @@ await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-w
 `);
     const check = description => {
       const output = pass(run(process.execPath, [runner, '--root', root], checkout, env)).stdout;
-      assert.match(output.split('fixture:after-first-scan')[0], /EVENT:stall/,
+      assert.match(output.split('fixture:after-first-scan')[0], /EVENT:deadline/,
         description + ' must not wait for log catch-up');
     };
     check('expired gate wait');
@@ -2140,8 +2140,8 @@ globalThis.setInterval = scan => {
 await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-workers.mjs')).href)});
 `);
     const output = pass(run(process.execPath, [f.runner, '--root', f.root], checkout, f.env)).stdout;
-    assert.doesNotMatch(output.split('fixture:command-running')[0], /EVENT:(stall|dead|spawn-fail)/);
-    assert.match(output.split('fixture:command-running')[1], /EVENT:stall/, 'completed new command restores real idle detection');
+    assert.doesNotMatch(output.split('fixture:command-running')[0], /EVENT:(deadline|dead|spawn-fail)/);
+    assert.match(output.split('fixture:command-running')[1], /EVENT:deadline/, 'completed new command restores real idle detection');
   }));
   await t.test('--once terminates when a new write follows thread.started during startup catch-up', () => fixture(f => {
     write(f.runner, `import fs from 'node:fs';
@@ -2162,8 +2162,8 @@ console.log('fixture:once-exited');
       encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024 });
     pass(result);
     assert.match(result.stdout, /fixture:once-exited/);
-    assert.match(result.stdout, /EVENT:stall/, 'completed appended command must not hide ordinary idle');
-    assert.doesNotMatch(result.stdout, /EVENT:(dead|spawn-fail)/);
+    assert.match(result.stdout, /EVENT:deadline/, 'completed appended command must not hide ordinary idle');
+    assert.doesNotMatch(result.stdout, /EVENT:(dead|spawn-fail)\b/);
   }));
 });
 
@@ -2197,7 +2197,7 @@ globalThis.setInterval = scan => {
 await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-workers.mjs')).href)});
 `);
     const output = pass(run(process.execPath, [runner, '--root', root], checkout, env)).stdout;
-    assert.doesNotMatch(output.split('fixture:minute-59')[0], /EVENT:(stall|dead)/);
+    assert.doesNotMatch(output.split('fixture:minute-59')[0], /EVENT:(deadline|stall|dead|long-command)/);
     assert.match(output.split('fixture:minute-59')[1], /EVENT:long-command.*идёт команда дольше 60 минут/,
       'parallel completion must not renew the original command allowance');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
@@ -2223,8 +2223,8 @@ await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-w
     const result = spawnSync(process.execPath, [runner, '--root', root], { cwd: checkout, env,
       encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024 });
     pass(result);
-    assert.match(result.stdout, /EVENT:stall/, 'quiet idle history must not cost one interval per 256 KiB');
-    assert.doesNotMatch(result.stdout, /EVENT:(dead|spawn-fail)/);
+    assert.match(result.stdout, /EVENT:deadline/, 'quiet idle history must not cost one interval per 256 KiB');
+    assert.doesNotMatch(result.stdout, /EVENT:(dead|spawn-fail)\b/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -2262,9 +2262,9 @@ await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-w
     const output = pass(run(process.execPath, ['--expose-gc', runner, '--root', root], checkout, env)).stdout;
     const retained = Number(output.match(/fixture:retained:(-?\d+)/)?.[1]);
     assert.ok(retained < 2 * 1024 * 1024, `unfinished record retained ${retained} bytes`);
-    assert.doesNotMatch(output.split('fixture:one-completed')[0], /EVENT:(stall|dead)/,
+    assert.doesNotMatch(output.split('fixture:one-completed')[0], /EVENT:(deadline|dead)/,
       'unfinished and completed first command must leave the parallel command pending');
-    assert.match(output.split('fixture:one-completed')[1], /EVENT:stall/,
+    assert.match(output.split('fixture:one-completed')[1], /EVENT:deadline/,
       'both completions restore ordinary no-command stall');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

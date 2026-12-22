@@ -1,0 +1,1 @@
+- Добавлена команда `scripts/orchestrator/wait.mjs` (`open`, `close`, `extend`, `run`, `events`, `until`), журнал ожиданий `waits.json`, последовательный `events.jsonl`, щедрые сроки бодрствования в `scripts/settings-defaults.json` и переход `watch-workers.mjs` на `EVENT:deadline` / `EVENT:wait-done` без бесконечных ожиданий (MONO-848).
