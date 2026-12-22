@@ -296,6 +296,7 @@ const steps = [
   { id: "orchestrator-control", weight: 1, label: "node --test orchestrator control", cmd: "node", cmdArgs: ["--test", "scripts/control.test.mjs"] },
   { id: "orchestrator-stop", weight: 2, label: "node --test watcher crash vs finished turn and stop", cmd: "node", cmdArgs: ["--test", "scripts/watcher-stop.test.mjs"] },
   { id: "orchestrator-wait", weight: 2, label: "node --test orchestrator waits with deadline", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-wait.test.mjs"] },
+  { id: "watcher-sleep", weight: 1, label: "node --test sleep and battery handling", cmd: "node", cmdArgs: ["--test", "scripts/watcher-sleep.test.mjs"] },
   // Run the installed command scenarios immediately. In the delivery group
   // Node queued this file behind shorter files even on an otherwise idle host.
   { id: "orchestrator-commands", weight: [10, 6, 6, 44, 3, 12, 6, 2, 38, 29], shards: 10, label: "node --test orchestrator commands", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-commands.test.mjs"] },
