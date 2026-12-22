@@ -1710,13 +1710,16 @@ test('regression(astra-r4 P1.5): multi-team Project with teams:[T,F] and leadTea
   // Outside parent observation with multi-team project + foreign leadTeam also passes.
   assert.doesNotThrow(() => sNew.outside('UpdateProject', { project: { id: project }, name: 'Renamed' }, multiTeamProj));
 
-  // Negative controls: teams:[F] (missing T) and leadTeam:F without explicit teams STILL fail!
+  // Negative controls: explicit teams:[F] (missing T) on UpdateProject and initial read with only leadTeam:F STILL fail!
   assert.throws(() => sNew.result('UpdateProject', { project: { id: project }, name: 'Bad' }, {
     ...multiTeamProj, teams: [{ id: otherTeam }],
   }));
-  assert.throws(() => sNew.result('UpdateProject', { project: { id: project }, name: 'Bad' }, {
-    id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url,
-    leadTeam: { id: otherTeam }, trashed: false,
+  const sBadRead = linearScope(binding, target, 'handoff');
+  assert.throws(() => sBadRead.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, {
+    entities: [{
+      id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url,
+      leadTeam: { id: otherTeam }, trashed: false,
+    }],
   }));
 });
 
@@ -1778,5 +1781,94 @@ test('regression(astra-r4 P1.6): old get_document showing projectId P cannot cle
     ...baseEvents,
     rUse('gd-old-ok', 'get_document', { id: docId }),
     okRes('gd-old-ok', { id: docId, projectId: null, issueId: issue, url: docUrl }),
+  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
+});
+
+test('regression(astra-r5 P1.5): confirmed multi-team project rename returning leadTeam:F without teams passes in both result and outside', () => {
+  const otherTeam = '00000000-0000-4000-a000-000000000559';
+  const multiTeamProj = {
+    id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url,
+    teams: [{ id: team }, { id: otherTeam }], leadTeam: { id: otherTeam }, trashed: false,
+  };
+
+  // Main control: save_project rename returning { uuid, id, url, leadTeam: { id: F } } without teams passes.
+  const sOld = linearScope(binding, target, 'handoff');
+  sOld.result('get_project', { query: record.id }, { ...record, teams: [{ id: team }, { id: otherTeam }], leadTeam: { id: otherTeam } });
+  assert.doesNotThrow(() => sOld.result('save_project', { id: project, name: 'Renamed' }, {
+    uuid: project, id: record.id, url: record.url, leadTeam: { id: otherTeam },
+  }));
+
+  // Astra input: UpdateProject rename returning { type: 'Project', id: P, identifier, url, leadTeam: { id: F } }
+  // without teams MUST pass in both result() and outside()!
+  const sNew = linearScope(binding, target, 'handoff');
+  sNew.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [multiTeamProj] });
+  const renameResp = { type: 'Project', id: project, identifier: record.id, url: record.url, leadTeam: { id: otherTeam } };
+  assert.doesNotThrow(() => sNew.result('UpdateProject', { project: { id: project }, name: 'Renamed' }, renameResp));
+  assert.equal(sNew.ready(), true);
+  assert.doesNotThrow(() => sNew.outside('UpdateProject', { project: { id: project }, name: 'Renamed' }, renameResp));
+
+  // Negative control: explicit teams: [{ id: F }] (missing T) still fails in both result() and outside().
+  assert.throws(() => sNew.result('UpdateProject', { project: { id: project }, name: 'Bad' }, { ...renameResp, teams: [{ id: otherTeam }] }));
+  assert.throws(() => sNew.outside('UpdateProject', { project: { id: project }, name: 'Bad' }, { ...renameResp, teams: [{ id: otherTeam }] }));
+});
+
+test('regression(astra-r5 P1.6): old get_document rejects trashed and wrong-type responses before clearing pendingDocuments', () => {
+  const linear = 'mcp__linear__';
+  const docId = '00000000-0000-4000-a000-000000000561';
+  const docUrl = 'https://linear.app/test-space/document/r5-p16';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team }], trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false };
+  const bundle = { binding, mode: 'work' };
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+
+  const roleDef = {
+    tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'UpdateDocument', linear + 'get_document'],
+    optionalTools: [],
+  };
+  const rTools = new Set(roleDef.tools);
+  const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
+  const baseEvents = [
+    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    okRes('gp', { entities: [newProj] }),
+    rUse('gi', 'RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }),
+    okRes('gi', { entities: [newIssue] }),
+    rUse('gd', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }),
+    okRes('gd', { entities: [newDoc] }),
+    rUse('ud', 'UpdateDocument', { document: { id: docId }, parent: { type: 'Issue', id: issue } }),
+    okRes('ud', { type: 'Document', id: docId }),
+  ];
+
+  // Astra inputs: trashed:true and type:'Issue' on old get_document MUST throw and MUST NOT clear pending or allow a follow-up UpdateDocument!
+  for (const [label, badOldDoc] of [
+    ['trashed', { id: docId, projectId: null, issueId: issue, url: docUrl, trashed: true }],
+    ['wrong-type', { id: docId, projectId: null, issueId: issue, url: docUrl, type: 'Issue' }],
+  ]) {
+    const s = linearScope(binding, target, 'handoff');
+    s.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+    s.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+    s.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+    s.result('UpdateDocument', { document: { id: docId }, parent: { type: 'Issue', id: issue } }, { type: 'Document', id: docId });
+    assert.throws(() => s.result('get_document', { id: docId }, badOldDoc), `linearScope ${label}`);
+    assert.equal(s.ready(), false, `pending must stay active after ${label}`);
+
+    assert.throws(() => replay([
+      ...baseEvents,
+      rUse('gd-bad', 'get_document', { id: docId }),
+      okRes('gd-bad', badOldDoc),
+      rUse('ud2', 'UpdateDocument', { document: { id: docId }, title: 'Moved' }),
+      okRes('ud2', { id: docId, type: 'Document', url: docUrl }),
+    ], { target, id: 'handoff', role: roleDef, bundle, complete: true }), `replay ${label}`);
+  }
+
+  // Control: active Document response on old get_document (and RetrieveEntities) clears pending and allows follow-up UpdateDocument.
+  assert.doesNotThrow(() => replay([
+    ...baseEvents,
+    rUse('gd-ok', 'get_document', { id: docId }),
+    okRes('gd-ok', { id: docId, projectId: null, issueId: issue, url: docUrl }),
+    rUse('ud2', 'UpdateDocument', { document: { id: docId }, title: 'Moved' }),
+    okRes('ud2', { id: docId, type: 'Document', url: docUrl }),
   ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
 });

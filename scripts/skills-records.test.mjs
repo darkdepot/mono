@@ -5193,3 +5193,68 @@ test('regression(astra-r4 P1.2): new Project full content is compared only again
  });
  assert.equal(contentMismatch.status,'failed',`content mismatch: ${JSON.stringify(contentMismatch)}`);
 });
+
+test('regression(astra-r5 P1.2): intermediate short description needs no separate proof and old save_project summary replaces tracked shortDescription',t=>{
+ const h=newSetHarness(t,'mono-r5-p12-');
+
+ // Main control: save_project({ id: P, description: 'clean', summary: 'abc' }) -> { uuid: P, id: 'P-Q-23', description: 'clean' },
+ // followed by save_project({ id: P, summary: 'short' }) -> { uuid: P, id: 'P-Q-23', summary: 'short' } passes.
+ const f=fixture(t);
+ const oldProj={...f.project,id:'P-Q-23',description:'clean',summary:'short'};
+ f.save('project.json',oldProj);
+ f.page('comments','comments',[]);
+ f.request.expectedRecords=[{type:'project'}];
+ f.events.splice(0,f.events.length,
+  h.call('sp1','mcp__monotest__save_project',{id:projectId,description:'clean',summary:'abc'}),
+  h.res('sp1',{uuid:projectId,id:'P-Q-23',description:'clean'}),
+  h.call('sp2','mcp__monotest__save_project',{id:projectId,summary:'short'}),
+  h.res('sp2',{uuid:projectId,id:'P-Q-23',summary:'short'}),
+  h.call('gp','mcp__monotest__get_project',{query:projectId}),
+  h.res('gp',oldProj),
+ );
+ f.flush();
+ const mainControl=verifyTextRecords(f.request);
+ assert.equal(mainControl.status,'passed',`main control: ${JSON.stringify(mainControl)}`);
+
+ // Astra input 1 (two new writes): first UpdateProject writes description:'abc' without echoing it in result;
+ // second UpdateProject replaces description:'short' -> MUST pass without demanding intermediate proof of 'abc'!
+ const twoNew=h.run('two-new-short-desc',{
+  proj:h.makeProj({content:'clean',description:'short'}),
+  events:[
+   h.call('up1','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'replace',value:'clean'}],description:'abc'}),
+   h.res('up1',{type:'Project',entityName:'Project',id:projectId,content:'clean',trashed:false}),
+   h.call('up2','mcp__monotest__UpdateProject',{project:{id:projectId},description:'short'}),
+   h.res('up2',{type:'Project',entityName:'Project',id:projectId,description:'short',trashed:false}),
+   h.call('rb','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{content:true,description:true}}}),
+   h.res('rb',{entities:[h.makeProj({content:'clean',description:'short'})]}),
+  ],
+ });
+ assert.equal(twoNew.status,'passed',`two new writes: ${JSON.stringify(twoNew)}`);
+
+ // Astra input 2 (mixed sequence): first UpdateProject returns content:'clean', description:'abc';
+ // second old save_project writes summary:'short' -> MUST replace tracked shortDescription and pass!
+ const mixedOldSummary=h.run('mixed-old-summary',{
+  proj:h.makeProj({content:'clean',description:'short'}),
+  events:[
+   h.call('up1','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'replace',value:'clean'}],description:'abc'}),
+   h.res('up1',{type:'Project',entityName:'Project',id:projectId,content:'clean',description:'abc',trashed:false}),
+   h.call('sp2','mcp__monotest__save_project',{id:projectId,summary:'short'}),
+   h.res('sp2',{uuid:projectId,id:'P-Q-23',summary:'short'}),
+   h.call('rb','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{content:true,description:true}}}),
+   h.res('rb',{entities:[h.makeProj({content:'clean',description:'short'})]}),
+  ],
+ });
+ assert.equal(mixedOldSummary.status,'passed',`mixed old summary: ${JSON.stringify(mixedOldSummary)}`);
+
+ // Negative control: if save_project summary mismatches its result/dump, it still fails.
+ const mixedSummaryMismatch=h.run('mixed-summary-mismatch',{
+  proj:h.makeProj({content:'clean',description:'other'}),
+  events:[
+   h.call('up1','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'replace',value:'clean'}],description:'abc'}),
+   h.res('up1',{type:'Project',entityName:'Project',id:projectId,content:'clean',description:'abc',trashed:false}),
+   h.call('sp2','mcp__monotest__save_project',{id:projectId,summary:'short'}),
+   h.res('sp2',{uuid:projectId,id:'P-Q-23',summary:'other'}),
+  ],
+ });
+ assert.equal(mixedSummaryMismatch.status,'failed',`mixed summary mismatch: ${JSON.stringify(mixedSummaryMismatch)}`);
+});

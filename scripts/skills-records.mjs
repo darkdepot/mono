@@ -2133,7 +2133,17 @@ export function verifyRecords(request){
     }
     if(Object.hasOwn(input,'state')){if(Object.hasOwn(input,'status'))compareField('status',input.state,input.status,id);input.status=input.state;}
     const isNewProjectWrite=write.name==='mcp__monotest__CreateProject'||write.name==='mcp__monotest__UpdateProject';
+    const isOldProjectWrite=write.name==='mcp__monotest__save_project'||write.name==='mcp__monotest__create_project';
     const isNewDocWrite=write.name==='mcp__monotest__CreateDocument'||write.name==='mcp__monotest__UpdateDocument';
+    if(isOldProjectWrite&&Object.hasOwn(input,'summary')&&Object.hasOwn(finalFields,'shortDescription')){
+     if(typeof input.summary==='string'){
+      const hasValSummary=Object.hasOwn(value??{},'summary')&&!elided(value.summary);
+      if(hasValSummary)compareField('summary',input.summary,value.summary,id,dump.project,writeRefs);
+      finalFields.shortDescription=hasValSummary?value.summary:input.summary;
+     }else if(input.summary===null){
+      delete finalFields.shortDescription;
+     }
+    }
     for(const field of fields){
      if(field==='shortDescription'&&!isNewProjectWrite)continue;
      if(Object.hasOwn(input,field)){
@@ -2143,7 +2153,7 @@ export function verifyRecords(request){
       const valueField=isNewDocWrite&&field==='content'&&Object.hasOwn(confirmation??{},'body')&&!Object.hasOwn(confirmation??{},'content')?'body'
        :isNewProjectWrite&&field==='description'?'content'
        :isNewProjectWrite&&field==='shortDescription'?'description':field;
-      if((!Object.hasOwn(confirmation,valueField)||elided(confirmation[valueField]))&&next){
+      if(field!=='shortDescription'&&(!Object.hasOwn(confirmation,valueField)||elided(confirmation[valueField]))&&next){
        confirmation=null;
        const reqField=isNewProjectWrite&&field==='description'?'content'
         :isNewProjectWrite&&field==='shortDescription'?'description'

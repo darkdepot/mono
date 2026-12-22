@@ -837,7 +837,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     if (has(entity, 'document') && entity.document !== null) need(expected.documentId !== undefined && entity.document?.id === expected.documentId);
     if (has(entity, 'team') && entity.team !== null && isObj(entity.team)) need(entity.team.id === team);
     if (Array.isArray(entity.teams)) need(entity.teams.some(t => t?.id === team));
-    else if (has(entity, 'leadTeam') && entity.leadTeam !== null && isObj(entity.leadTeam)) need(entity.leadTeam.id === team);
     if (op === 'CreateDocument' || op === 'UpdateDocument') {
       const doc = normalizeDocumentEntity(entity);
       need(doc && !doc.trashed && !doc.workspaceLevel);
@@ -978,7 +977,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
           p.uuid === project && (!p.key || (projectKey(p.key) && (!key || p.key === key))) &&
           (!p.url || local(p.url, 'project')));
         if (Array.isArray(p.raw.teams)) need(p.raw.teams.some(t => t.id === team));
-        else if (p.leadTeam?.id) need(p.leadTeam.id === team);
         const hasFullProjectProof = Boolean(local(p.url, 'project') && projectKey(p.key) && (!key || p.key === key));
         if (!hasFullProjectProof) pendingProject = true;
       } else if (op === 'save_issue') {
@@ -1091,7 +1089,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         const oldProjectStrict = pendingParent.type === 'Project'
           ? (!has(data, 'projectId') || data.projectId === project) && (!data.project?.id || data.project.id === project)
           : true;
-        need(uuid(data.id) && data.id === a.id && local(data.url, 'document') && oldProjectStrict);
+        need(validNewDocument(a.id, doc, pendingParent) && data.id === a.id && oldProjectStrict);
         pendingDocuments.delete(data.id);
         if (movedDocuments.has(data.id)) return;
         otherDocuments.delete(data.id);
@@ -1307,7 +1305,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         need(!uuid(reqId) || reqId === p.uuid);
         if (Array.isArray(p.raw.teams)) need(p.raw.teams.some(t => t.id === team));
         else if (Array.isArray(a.teams)) need(!a.teams.some(opItem => opItem?.type === 'remove' && opItem.ids?.includes(team)));
-        else if (p.leadTeam?.id) need(p.leadTeam.id === team);
       } else if (project) {
         for (const ref of [p?.key, reqId]) if (projectKey(ref)) rejectedProjects.add(ref);
       }
