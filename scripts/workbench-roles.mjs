@@ -168,11 +168,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     stage: read('templates/stage-agent.md'), qa: read('templates/qa-agent.md'),
     linear: read('agents/linear-scout.md'), code: read('agents/code-scout.md'), web: read('agents/web-scout.md'),
   };
-  const pair = mode === 'work' ? read('scripts/workbench-pair.mjs')
-    .replace('PAIR_READER_SHA256', sha256(read('scripts/workbench-install.mjs'))) : 'function verifyPair() {}\n';
-  const guard = pair + read('scripts/workbench-hook.mjs')
-    .replace('MISSING_READY', mode === 'work' ? NOT_INSTALLED + '. Сверьте установку.' : '')
-    .replace('WORKBENCH_MODULE_SHA256', sha256(read('scripts/workbench.mjs'))) +
+  const guard = read('scripts/workbench-hook.mjs') +
     read('templates/stage-helper-hook.mjs').replace(/^#!.*\n/u, '');
   const policy = rules(connectors, mode);
   const workPolicy = rules(connectors, 'work');
@@ -241,11 +237,6 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     if (disallowed.length) {
       header.push('disallowedTools: ' + [...new Set(disallowed)].join(', '));
     }
-    const command = args => ['node', "'" + hook.path.replaceAll("'", "'\\''") + "'", ...args, '|| exit 2'].join(' ');
-    const PreToolUse = [];
-    if (helpers.length) PreToolUse.push({ matcher: 'Agent|Task', hooks: [{ type: 'command', command: command(helpers) }] });
-    PreToolUse.push({ matcher: '.*', hooks: [{ type: 'command', command: command(['--workbench', name]) }] });
-    header.push('hooks: ' + JSON.stringify({ PreToolUse }));
     const bytes = renderAgentDefinition([...header, '---', '', guide, instructions, ''].join('\n'), routes[role]);
     const { model, effort } = routes[role];
     const optionalTools = tools.filter(tool => policy.optional.includes(tool));

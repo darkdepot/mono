@@ -96,9 +96,7 @@ for (const [profile, connectors] of profileCases) test(profile + ' pins model, e
     assert.equal(item.sha256, sha256(item.bytes));
     assert.deepEqual([...item.tools].sort(), [...allowed].sort(), id);
     assert.deepEqual(fields.get('tools').split(', ').sort(), [...allowed].sort(), id);
-    const hooks = JSON.parse(fields.get('hooks')).PreToolUse;
-    assert.equal(hooks.at(-1).matcher, '.*');
-    assert.ok(hooks.at(-1).hooks[0].command.endsWith('--workbench ' + item.name + ' || exit 2'));
+    assert.equal(fields.get('hooks'), undefined, id + ' must not attach synchronous PreToolUse guard');
     if (role === 'scout' || id === 'discovery-builder') {
       assert.ok(fields.get('disallowedTools').split(', ').includes('Bash'));
     }
@@ -188,57 +186,33 @@ for (const [role, provider] of Object.entries({
   }
 });
 
-test('Agent and Task execute the packaged hook, accepting only this stage’s helpers in work and probe modes', t => {
+test('MONO-1082: workbench-hook --workbench is pass-through with optional logging and never blocks unknown profiles or new tools', t => {
   const options = fixture(t);
-  for (const mode of ['work', 'probe']) {
-    const { hook, roles } = buildWorkbenchRoles({ ...options, mode });
-    fs.mkdirSync(path.dirname(hook.path), { recursive: true });
-    fs.writeFileSync(hook.path, hook.bytes, { flag: 'wx' });
-    assert.equal(hook.sha256, sha256(fs.readFileSync(hook.path)));
-    for (const stage of stages) {
-      const { fields } = definitionParts(roles[stage].bytes);
-      const { PreToolUse } = JSON.parse(fields.get('hooks'));
-      assert.equal(PreToolUse.length, 2);
-      const [{ matcher, hooks }] = PreToolUse;
-      assert.equal(matcher, 'Agent|Task');
-      assert.equal(hooks.length, 1);
-      assert.equal(hooks[0].type, 'command');
-      const run = (tool_name, subagent_type, expected) => {
-        const result = spawnSync('/bin/sh', ['-c', hooks[0].command], {
-          input: JSON.stringify({ tool_name, tool_input: { subagent_type } }), encoding: 'utf8',
-        });
-        assert.equal(result.status, expected, [mode, stage, tool_name, subagent_type, result.stderr].join(' '));
-      };
-      const other = roles[stage === 'idea' ? 'research-linear-scout' : 'idea-linear-scout'];
-      run('Agent', roles[stage + '-linear-scout'].name, 0);
-      run('Task', roles[stage + '-web-scout'].name, 0);
-      run('Agent', roles[stage + '-code-scout'].name, 0);
-      run('Task', roles['discovery-builder'].name, stage === 'discovery' ? 0 : 2);
-      run('Agent', other.name, 2);
-      run('Task', 'general-purpose', 2);
-    }
-  }
-});
-
-for (const mode of ['work', 'probe']) for (const missing of ['hook', 'node']) {
-  test(`${mode}: a missing ${missing} blocks Agent and Task with exit 2`, t => {
-    const options = fixture(t);
-    const { hook, roles } = buildWorkbenchRoles({ ...options, mode });
-    if (missing === 'node') {
-      fs.mkdirSync(path.dirname(hook.path), { recursive: true });
-      fs.writeFileSync(hook.path, hook.bytes);
-    }
-    const { fields } = definitionParts(roles.handoff.bytes);
-    const [{ hooks }] = JSON.parse(fields.get('hooks')).PreToolUse;
-    for (const tool_name of ['Agent', 'Task']) {
-      const result = spawnSync('/bin/sh', ['-c', hooks[0].command], {
-        input: JSON.stringify({ tool_name, tool_input: { subagent_type: 'general-purpose' } }),
-        env: missing === 'node' ? { PATH: options.productRoot } : process.env,
-      });
-      assert.equal(result.status, 2, tool_name);
-    }
+  const { hook, roles } = buildWorkbenchRoles(options);
+  fs.mkdirSync(path.dirname(hook.path), { recursive: true });
+  fs.writeFileSync(hook.path, hook.bytes, { flag: 'wx' });
+  assert.equal(hook.sha256, sha256(fs.readFileSync(hook.path)));
+  const logFile = path.join(options.productRoot, 'hook-log.jsonl');
+  const unknownProfile = path.join(options.productRoot, 'custom-profile');
+  fs.mkdirSync(unknownProfile, { recursive: true });
+  const res = spawnSync(process.execPath, [hook.path, '--workbench', roles.handoff.name], {
+    input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'sess-1', tool_name: 'mcp__brand_new__tool', tool_input: {} }),
+    env: { ...process.env, HOME: options.productRoot, CLAUDE_CONFIG_DIR: unknownProfile, MONO_WORKBENCH_HOOK_LOG: logFile },
+    encoding: 'utf8',
   });
-}
+  assert.equal(res.status, 0, res.stderr);
+  const entries = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].tool, 'mcp__brand_new__tool');
+  assert.equal(entries[0].role, roles.handoff.name);
+  // Without MONO_WORKBENCH_HOOK_LOG and even on malformed stdin, still exits 0 without blocking.
+  const quiet = spawnSync(process.execPath, [hook.path, '--workbench', 'unrecognized-role'], {
+    input: '{not-json',
+    env: { ...process.env, HOME: options.productRoot, CLAUDE_CONFIG_DIR: unknownProfile },
+    encoding: 'utf8',
+  });
+  assert.equal(quiet.status, 0, quiet.stderr);
+});
 
 test('both private probes keep the routes and scoped names without commands, writes or design access', t => {
   const options = fixture(t);

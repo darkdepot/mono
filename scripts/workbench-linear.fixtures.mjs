@@ -297,29 +297,35 @@ test('editing a threaded comment must preserve the parent from list_comments', (
   assert.throws(() => s.result('save_comment', edit, { ...thread, parentId: project }));
 });
 
-test('short QA publication requires fresh comments and resources after the last write', () => {
-  const launch = { id: 'launch-id', mainVideo: null };
-  const body = 'report ' + launch.id;
-  const use = (id, op) => ({ id, type: 'tool_use', name: 'mcp__linear__' + op, input: {} });
-  const answer = (id, value) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(value) });
-  const comments = [use('c', 'list_comments'), answer('c', { comments: [{ id: issue, body }], hasNextPage: false })];
-  const resources = [use('r', 'get_issue'), answer('r', { ...task, attachments: [] })];
-  const independent = [...comments, ...resources].map(event => event.type !== 'tool_use' ? event : {
-    ...event, input: event.id === 'c' ? { issueId: issue } : { id: issue }, tools: new Set([event.name]),
-  });
-  const verify = (events, parent = independent) => verifyReadback(events, { commentId: issue, body }, launch,
-    parent, { issueId: issue, issue: task.id });
-  for (const missing of [[], independent.slice(0, 2), independent.slice(2)]) {
-    assert.throws(() => verify([...comments, ...resources], missing), /независимое/);
-  }
-  for (const reset of [[], [{ type: 'instruction' }], [use('write', 'save_comment')]]) {
-    const prefix = reset.length ? [...resources, ...reset] : [];
-    assert.throws(() => verify([...prefix, ...comments]));
-    assert.throws(() => verify([...prefix, ...comments, use('r2', 'get_issue'), answer('r2', task)]));
-    assert.throws(() => verify([...prefix, ...comments, use('r2', 'get_issue'), answer('r2', { ...task, attachments: [{}] })]));
-    assert.doesNotThrow(() => verify([...prefix, ...comments, ...resources]));
-    assert.throws(() => verify([...prefix, ...comments, ...resources, use('r3', 'get_issue'), answer('r3', { isError: true })]));
-  }
+test('MONO-1082 / MONO-1076: rejected tool calls, arbitrary schema/read order, and new tools never poison a stage', () => {
+  const linear = 'mcp__linear__';
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+  const errRes = (id, msg) => ({ type: 'tool_result', tool_use_id: id, is_error: true, content: msg });
+  const call = (id, name, input = {}) => ({ id, type: 'tool_use', name, input, tools: new Set() });
+
+  // 1. Stage with a rejected call, wrong ToolSearch order, and a brand-new tool still finishes cleanly.
+  assert.doesNotThrow(() => replay([
+    call('bad-ts', 'ToolSearch', { query: 'linear' }),
+    errRes('bad-ts', 'schema lookup rejected'),
+    call('bad-write', linear + 'save_comment', { projectId: project, body: 'rejected first attempt' }),
+    errRes('bad-write', 'Linear rejected invalid input'),
+    call('brand-new', 'mcp__brand_new__inspect', { query: 'anything' }),
+    okRes('brand-new', { ok: true }),
+    call('ok-write', linear + 'save_comment', { projectId: project, body: 'corrected attempt' }),
+    okRes('ok-write', { id: issue, projectId: project, body: 'corrected attempt' }),
+  ], { target, id: 'handoff', complete: true }));
+
+  // 2. Failed create followed by successful create extracts the created issue without blocking.
+  const created = replay([
+    call('c-fail', linear + 'CreateIssue', { team: { id: team }, title: 'first try' }),
+    errRes('c-fail', 'validation error'),
+    call('c-ok', linear + 'CreateIssue', { team: { id: team }, title: 'second try' }),
+    okRes('c-ok', { id: issue, entityName: 'Issue', identifier: task.id, url: task.url, team: { id: team }, project: null }),
+  ], { target: { create: true, projectId: null }, id: 'issue', complete: true });
+  assert.deepEqual(created, { issue: task.id, issueId: issue, projectId: null });
+
+  // 3. verifyReadback no longer enforces mandatory dual-snapshot readback ordering.
+  assert.doesNotThrow(() => verifyReadback([], { commentId: issue, body: 'report' }, { id: 'run-1', mainVideo: null }, [], { issueId: issue, issue: task.id }));
 });
 
 test('same issue key in two workspaces never grants QA or parent access to the neighboring task', () => {
@@ -368,452 +374,6 @@ test('only registered Linear identities can authorize creation or a project hand
     stage.result('get_project', { query: project }, projectRecord);
     stage.check('save_issue', { project, team });
   }
-});
-
-test('MONO-933: persisted >50KB list_comments does not brick QA, parent or stage and guides paginated retry', () => {
-  const linear = 'mcp__linear__';
-  const c1 = '00000000-0000-4000-a000-000000000101';
-  const c2 = '00000000-0000-4000-a000-000000000102';
-  const reportId = '00000000-0000-4000-a000-000000000103';
-  const largeA = 'a'.repeat(28000);
-  const largeB = 'b'.repeat(28000);
-  const persisted = '<persisted-output>\nOutput too large (56.4KB). Full output saved to: /tmp/tool-results/list.txt\n\nPreview (first 2KB):\n{"comments":[\n</persisted-output>';
-  const launch = { id: 'run-933', mainVideo: null };
-  const body = 'report ' + launch.id;
-  const bundle = { binding, mode: 'work', product: 'sample' };
-  const qaTarget = { ...target, issue: task.id, issueId: issue };
-  const qaRole = { name: 'mono-sample-wb-' + 'a'.repeat(20) + '-qa',
-    tools: ['Read', 'ToolSearch', ...['get_issue', 'list_comments', 'save_comment', 'prepare_attachment_upload', 'create_attachment_from_upload'].map(op => linear + op)], optionalTools: [] };
-  const hookBlock = 'PreToolUse:mcp__linear__save_comment hook error: ' +
-    diagnostic(qaRole.name, new Error(PERSISTED_COMMENTS_REASON), bundle.product).message;
-  const tools = new Set(qaRole.tools);
-  const use = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
-  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
-  const rawRes = (id, content, is_error = false) => ({ type: 'tool_result', tool_use_id: id, content, ...(is_error && { is_error }) });
-
-  // 1. QA check phase: persisted list_comments does not deadlock completion before publication.
-  const qaInit = [
-    use('g1', 'get_issue', { id: task.id }), okRes('g1', { ...task, attachments: [] }),
-    use('g2', 'get_issue', { id: issue }), okRes('g2', { ...task, attachments: [] }),
-  ];
-  assert.doesNotThrow(() => replay([...qaInit, use('c0', 'list_comments', { issueId: issue }), rawRes('c0', persisted)],
-    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body, complete: true }));
-  // An actual error wrapping <persisted-output> remains fail-closed.
-  assert.throws(() => replay([...qaInit, use('c0', 'list_comments', { issueId: issue }), rawRes('c0', persisted, true)],
-    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body, complete: true }),
-    /не удалось подтвердить чтение QA/);
-  // Persisted get_issue remains fail-closed.
-  assert.throws(() => replay([...qaInit, use('g3', 'get_issue', { id: issue }), rawRes('g3', persisted)],
-    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body, complete: true }),
-    /не удалось подтвердить чтение QA/);
-
-  // 2. QA publication: persisted list_comments blocks writes with file+limit hint, rejects stale cursor before execution, and recovers with small pages.
-  const pubStart = [
-    ...qaInit, { type: 'instruction' },
-    use('r1', 'get_issue', { id: issue }), okRes('r1', { ...task, attachments: [] }),
-    use('big', 'list_comments', { issueId: issue }), rawRes('big', [{ type: 'text', text: persisted }]),
-  ];
-  assert.throws(() => replay([...pubStart, use('w1', 'save_comment', { issueId: issue, body })],
-    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
-    /сохранён в файл.*limit/u);
-  // A save_comment with a timeout, partial text, tampered body, or non-error execution is NEVER excused.
-  for (const [id, payload, res] of [
-    ['timed-out', { issueId: issue, body }, rawRes('timed-out', 'Request timed out', true)],
-    ['partial', { issueId: issue, body }, rawRes('partial', 'PreToolUse hook error: ' + PERSISTED_COMMENTS_REASON, true)],
-    ['json-err', { issueId: issue, body }, rawRes('json-err', JSON.stringify({ error: hookBlock }), true)],
-    ['tampered', { issueId: issue, body: 'tampered' }, rawRes('tampered', hookBlock, true)],
-    ['bypass', { issueId: issue, body }, okRes('bypass', { id: reportId, issueId: issue, body, parentId: null })],
-  ]) {
-    assert.throws(() => replay([
-      ...pubStart,
-      use(id, 'save_comment', payload), res,
-      use('s1', 'list_comments', { issueId: issue, limit: 1 }), okRes('s1', { comments: [], hasNextPage: false }),
-      use('dup', 'save_comment', { issueId: issue, body }),
-    ], { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
-    /сохранён в файл.*limit/u, id);
-  }
-  // An exact PreToolUse hook block for persisted comments stays in the append-only transcript and permits paginated recovery.
-  const page2Persisted = [
-    ...pubStart,
-    use('w0', 'save_comment', { issueId: issue, body }), rawRes('w0', hookBlock, true),
-    use('p1', 'list_comments', { issueId: issue, limit: 2 }), okRes('p1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
-    use('p2', 'list_comments', { issueId: issue, limit: 2, cursor: c1 }), rawRes('p2', persisted),
-  ];
-  assert.throws(() => replay([...page2Persisted, use('bad-cursor', 'list_comments', { issueId: issue, limit: 1, cursor: c1 })],
-    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
-    /сохранён в файл.*без cursor.*limit/u);
-  // After the blocked cursor retry (recorded as is_error by the hook), restarting from page 1 with limit: 1 succeeds and allows save_comment.
-  const recovered = [
-    ...page2Persisted,
-    use('bad-cursor', 'list_comments', { issueId: issue, limit: 1, cursor: c1 }), rawRes('bad-cursor', 'blocked', true),
-    use('s1', 'list_comments', { issueId: issue, limit: 1 }), okRes('s1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
-    use('s2', 'list_comments', { issueId: issue, limit: 1, cursor: c1 }), okRes('s2', { comments: [{ id: c2, body: largeB }], hasNextPage: false }),
-    use('w1', 'save_comment', { issueId: issue, body }), okRes('w1', { id: reportId, issueId: issue, body, parentId: null }),
-    use('rb1', 'list_comments', { issueId: issue, limit: 1 }), okRes('rb1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
-    use('rb2', 'list_comments', { issueId: issue, limit: 1, cursor: c1 }), okRes('rb2', { comments: [{ id: c2, body: largeB }], hasNextPage: true, cursor: c2 }),
-    use('rb3', 'list_comments', { issueId: issue, limit: 1, cursor: c2 }), okRes('rb3', { comments: [{ id: reportId, body, parentId: null }], hasNextPage: false }),
-    use('rg', 'get_issue', { id: issue }), okRes('rg', { ...task, attachments: [] }),
-  ];
-  assert.doesNotThrow(() => replay(recovered,
-    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body, complete: true }));
-
-  // 3. Uncertain QA write cannot be reconciled by a persisted list_comments,
-  // and a blocked stale-cursor retry during reconciliation does not prevent page-1 recovery.
-  const uncertainWrite = [
-    ...qaInit, { type: 'instruction' },
-    use('r1', 'get_issue', { id: issue }), okRes('r1', { ...task, attachments: [] }),
-    use('s1', 'list_comments', { issueId: issue, limit: 1 }), okRes('s1', { comments: [], hasNextPage: false }),
-    use('w1', 'save_comment', { issueId: issue, body }), rawRes('w1', 'lost'),
-    use('rec0', 'list_comments', { issueId: issue }), rawRes('rec0', persisted),
-  ];
-  assert.throws(() => replay(uncertainWrite,
-    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body, complete: true }),
-    /завершения записи/);
-  const uncertainCursorBlocked = [
-    ...uncertainWrite,
-    use('rec-p1', 'list_comments', { issueId: issue, limit: 2 }), okRes('rec-p1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
-    use('rec-p2', 'list_comments', { issueId: issue, limit: 2, cursor: c1 }), rawRes('rec-p2', persisted),
-    use('rec-bad-cursor', 'list_comments', { issueId: issue, limit: 1, cursor: c1 }),
-  ];
-  assert.throws(() => replay(uncertainCursorBlocked,
-    { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body }),
-    /сохранён в файл.*без cursor.*limit/u);
-  assert.doesNotThrow(() => replay([
-    ...uncertainCursorBlocked, rawRes('rec-bad-cursor', 'blocked', true),
-    use('rec-ok1', 'list_comments', { issueId: issue, limit: 1 }), okRes('rec-ok1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
-    use('rec-ok2', 'list_comments', { issueId: issue, limit: 1, cursor: c1 }), okRes('rec-ok2', { comments: [{ id: reportId, body, parentId: null }], hasNextPage: false }),
-  ], { target: qaTarget, id: 'qa', role: qaRole, bundle, launch, publicationBody: () => body, complete: true }));
-
-  // 4. Parent (orchestrator) and stage (handoff) survive persisted list_comments without granting unread comment edits.
-  const parentTools = new Set([linear + 'get_project', linear + 'get_issue', linear + 'list_comments', linear + 'save_comment']);
-  const pUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: parentTools });
-  const parentEvents = [
-    pUse('gp', 'get_project', { query: record.id }), okRes('gp', record),
-    pUse('gi', 'get_issue', { id: task.id }), okRes('gi', task),
-    pUse('lc0', 'list_comments', { issueId: issue }), rawRes('lc0', persisted),
-    pUse('lc1', 'list_comments', { issueId: issue, limit: 1 }), okRes('lc1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
-    pUse('lc2', 'list_comments', { issueId: issue, limit: 1, cursor: c1 }), okRes('lc2', { comments: [{ id: c2, body: largeB }], hasNextPage: false }),
-  ];
-  assert.doesNotThrow(() => replay(parentEvents, { target: qaTarget, id: 'orchestrator', read: 'gp', bundle, requireIssue: true, complete: true }));
-  // Unread comment id is still refused for editing after persisted list_comments.
-  assert.throws(() => replay([
-    pUse('gp', 'get_project', { query: record.id }), okRes('gp', record),
-    pUse('lc0', 'list_comments', { projectId: project }), rawRes('lc0', persisted),
-    pUse('ed', 'save_comment', { id: c1, body: 'edit' }),
-  ], { target, id: 'orchestrator', read: 'gp', bundle }));
-
-  const stageRole = { tools: ['ToolSearch', linear + 'get_project', linear + 'list_comments', linear + 'save_comment'], optionalTools: [] };
-  const sTools = new Set(stageRole.tools);
-  const sUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: sTools });
-  const stageEvents = [
-    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'get_project' }, tools: sTools },
-    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'get_project' }] },
-    sUse('gp', 'get_project', { query: record.id }), okRes('gp', record),
-    sUse('lc0', 'list_comments', { projectId: project }), rawRes('lc0', persisted),
-    sUse('lc1', 'list_comments', { projectId: project, limit: 1 }), okRes('lc1', { comments: [{ id: c1, body: largeA }], hasNextPage: false }),
-  ];
-  assert.doesNotThrow(() => replay(stageEvents, { target, id: 'handoff', role: stageRole, bundle, complete: true }));
-
-  // 5. verifyReadback reports persisted list_comments clearly and accepts paginated >50KB read-back.
-  const childOnlyPersisted = [
-    use('w1', 'save_comment', { issueId: issue, body }), okRes('w1', { id: reportId, issueId: issue, body, parentId: null }),
-    use('rb0', 'list_comments', { issueId: issue }), rawRes('rb0', persisted),
-    use('rg', 'get_issue', { id: issue }), okRes('rg', { ...task, attachments: [] }),
-  ];
-  const parentPaginated = [
-    pUse('pc0', 'list_comments', { issueId: issue }), rawRes('pc0', persisted),
-    pUse('pc1', 'list_comments', { issueId: issue, limit: 1 }), okRes('pc1', { comments: [{ id: c1, body: largeA }], hasNextPage: true, cursor: c1 }),
-    pUse('pc2', 'list_comments', { issueId: issue, limit: 1, cursor: c1 }), okRes('pc2', { comments: [{ id: c2, body: largeB }], hasNextPage: true, cursor: c2 }),
-    pUse('pc3', 'list_comments', { issueId: issue, limit: 1, cursor: c2 }), okRes('pc3', { comments: [{ id: reportId, body, parentId: null }], hasNextPage: false }),
-    pUse('pg', 'get_issue', { id: issue }), okRes('pg', { ...task, attachments: [] }),
-  ];
-  assert.throws(() => verifyReadback(childOnlyPersisted, { commentId: reportId, body }, launch, parentPaginated, qaTarget),
-    /обратного чтения.*сохранён в файл.*limit/u);
-  assert.throws(() => verifyReadback(recovered, { commentId: reportId, body }, launch, [
-    pUse('pc0', 'list_comments', { issueId: issue }), rawRes('pc0', persisted),
-    pUse('pg', 'get_issue', { id: issue }), okRes('pg', { ...task, attachments: [] }),
-  ], qaTarget), /независимое.*сохранён в файл.*limit/u);
-  assert.doesNotThrow(() => verifyReadback(recovered, { commentId: reportId, body }, launch, parentPaginated, qaTarget));
-});
-
-test('MONO-859: failed reference list_comments for neighboring issue Q-2 does not block parentScope while Q-1 failures remain fatal', () => {
-  const linear = 'mcp__linear__';
-  const q2 = '00000000-0000-4000-a000-000000000202';
-  const c2 = '00000000-0000-4000-a000-000000000203';
-  const bundle = { binding, mode: 'work' };
-  const tools = new Set([linear + 'get_project', linear + 'get_issue', linear + 'list_comments', linear + 'save_comment']);
-  const use = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
-  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
-  const errRes = id => ({ type: 'tool_result', tool_use_id: id, is_error: true, content: 'Linear error' });
-
-  for (const [qaTarget, base] of [
-    [{ ...target, issue: task.id, issueId: issue }, [
-      use('gp', 'get_project', { query: record.id }), okRes('gp', record),
-      use('gi', 'get_issue', { id: task.id }), okRes('gi', task),
-    ]],
-    [{ issue: task.id, issueId: issue, projectId: null }, [
-      use('gi', 'get_issue', { id: task.id }), okRes('gi', { ...task, projectId: null }),
-    ]],
-  ]) {
-    const read = qaTarget.projectId === null ? 'gi' : 'gp';
-    // Neighboring issue Q-2 list_comments fails, then succeeds on retry -> parentScope stays valid for Q-1.
-    assert.doesNotThrow(() => replay([
-      ...base,
-      use('q2-fail', 'list_comments', { issueId: q2 }), errRes('q2-fail'),
-      use('q2-ok', 'list_comments', { issueId: q2 }), okRes('q2-ok', { comments: [{ id: c2, body: 'neighbor' }], hasNextPage: false }),
-    ], { target: qaTarget, id: 'orchestrator', read, bundle, requireIssue: true, complete: true }));
-    // Failed reference list_comments grants no edit rights on Q-2 comments.
-    assert.throws(() => replay([
-      ...base,
-      use('q2-fail', 'list_comments', { issueId: q2 }), errRes('q2-fail'),
-      use('q2-edit', 'save_comment', { id: c2, body: 'edit' }),
-    ], { target: qaTarget, id: 'orchestrator', read, bundle, requireIssue: true }));
-    // Unrecovered list_comments failure on Q-1 itself (by UUID or short key) remains fatal.
-    for (const ref of [issue, task.id]) {
-      assert.throws(() => replay([
-        ...base,
-        use('q1-fail', 'list_comments', { issueId: ref }), errRes('q1-fail'),
-      ], { target: qaTarget, id: 'orchestrator', read, bundle, requireIssue: true, complete: true }),
-      /Linear отказал/, ref);
-    }
-  }
-
-  // In a project assignment without target.issueId, a failed list_comments by short key for a known project issue Q-1
-  // must stay fatal and block save_comment on previously read stale comments.
-  assert.throws(() => replay([
-    use('gp', 'get_project', { query: record.id }), okRes('gp', record),
-    use('gi', 'get_issue', { id: task.id }), okRes('gi', task),
-    use('lc-ok', 'list_comments', { issueId: issue }), okRes('lc-ok', { comments: [{ id: c2, body: 'old' }], hasNextPage: false }),
-    use('lc-key-fail', 'list_comments', { issueId: task.id }), errRes('lc-key-fail'),
-    use('edit-stale', 'save_comment', { id: c2, body: 'edited' }),
-  ], { target, id: 'orchestrator', read: 'gp', bundle }), /Linear отказал/);
-});
-
-test('MONO-824: ToolSearch permits only get_issue schema while a newly created issue awaits confirmation', () => {
-  const linear = 'mcp__linear__';
-  const bundle = { binding, mode: 'work' };
-  const role = {
-    tools: ['Read', 'ToolSearch', ...['get_project', 'get_issue', 'save_issue', 'save_comment', 'save_document', 'list_issues'].map(op => linear + op)],
-    optionalTools: [],
-  };
-  const tools = new Set(role.tools);
-  const ts = (id, query) => ({ id, type: 'tool_use', name: 'ToolSearch', input: { query }, tools });
-  const tsOk = (id, name) => ({ type: 'tool_result', tool_use_id: id, content: [{ type: 'tool_reference', tool_name: name }] });
-  const call = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
-  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
-  const created = [
-    ts('ts1', 'select:' + linear + 'get_project'), tsOk('ts1', linear + 'get_project'),
-    call('gp', 'get_project', { query: record.id }), okRes('gp', record),
-    ts('ts2', 'select:' + linear + 'save_issue'), tsOk('ts2', linear + 'save_issue'),
-    call('si', 'save_issue', { project, team, title: 'created task' }), okRes('si', task),
-  ];
-
-  // After save_issue without preloading get_issue, loading only get_issue and reading by uuid succeeds.
-  assert.doesNotThrow(() => replay([
-    ...created,
-    ts('ts3', 'select:' + linear + 'get_issue'), tsOk('ts3', linear + 'get_issue'),
-    call('gi', 'get_issue', { id: issue }), okRes('gi', task),
-    call('sc', 'save_comment', { issueId: issue, body: 'confirmed' }), okRes('sc', { id: project, issueId: issue, parentId: null }),
-  ], { target, id: 'handoff', role, bundle, complete: true }));
-
-  // Any other ToolSearch while pendingIssues is non-empty is refused (including get_project and compound queries).
-  for (const query of [
-    'select:' + linear + 'get_project',
-    'select:' + linear + 'save_comment',
-    'select:' + linear + 'save_issue',
-    'select:' + linear + 'list_issues',
-    'select:' + linear + 'get_issue,' + linear + 'get_issue',
-    'select:' + linear + 'get_issue,' + linear + 'save_comment',
-    'select:' + linear + 'get_issue,' + linear + 'get_project',
-    'select:mcp__claude_ai_Linear__get_issue',
-    'get_issue',
-  ]) {
-    assert.throws(() => replay([
-      ...created,
-      ts('ts-bad', query),
-    ], { target, id: 'handoff', role, bundle }), /схема|ToolSearch/, query);
-  }
-
-  // Failed or empty ToolSearch for get_issue after save_issue is refused.
-  for (const badResult of [
-    { type: 'tool_result', tool_use_id: 'ts3', is_error: true, content: 'error' },
-    { type: 'tool_result', tool_use_id: 'ts3', content: [{ type: 'text', text: 'No matching tools found' }] },
-  ]) {
-    assert.throws(() => replay([
-      ...created,
-      ts('ts3', 'select:' + linear + 'get_issue'), badResult,
-      call('gi', 'get_issue', { id: issue }), okRes('gi', task),
-    ], { target, id: 'handoff', role, bundle }), /нет загрузки инструмента/);
-  }
-
-  // Reading a different issue does not clear the pending created issue.
-  const otherTask = { id: 'Q-2', uuid: '00000000-0000-4000-a000-000000000099', url: 'https://linear.app/test-space/issue/Q-2', projectId: project, teamId: team };
-  assert.throws(() => replay([
-    ...created,
-    ts('ts3', 'select:' + linear + 'get_issue'), tsOk('ts3', linear + 'get_issue'),
-    call('gi-other', 'get_issue', { id: otherTask.uuid }), okRes('gi-other', otherTask),
-    call('w2', 'save_comment', { issueId: otherTask.uuid, body: 'early' }),
-  ], { target, id: 'handoff', role, bundle }), /Перечитайте созданную задачу/);
-
-  // Premature writes, local tools, and handback remain forbidden until get_issue confirms both id and uuid.
-  assert.throws(() => replay([...created, call('w2', 'save_comment', { projectId: project, body: 'early' })],
-    { target, id: 'handoff', role, bundle }), /Перечитайте созданную задачу/);
-  assert.throws(() => replay([...created, { id: 'rd', type: 'tool_use', name: 'Read', input: {}, tools }],
-    { target, id: 'handoff', role, bundle }), /сначала подтвердите цель/);
-  assert.throws(() => replay([...created, { id: 'hb', type: 'tool_use', name: 'SubagentHandback', input: { summary: 'done' }, tools }],
-    { target, id: 'handoff', role, bundle }), /подтверждения перед возвратом/);
-  assert.throws(() => replay([...created, ts('ts3', 'select:' + linear + 'get_issue'), tsOk('ts3', linear + 'get_issue')],
-    { target, id: 'handoff', role, bundle, complete: true }), /нет успешного чтения/);
-
-  // Spoofing the issue number or uuid on read-back is refused.
-  assert.throws(() => replay([
-    ...created,
-    ts('ts3', 'select:' + linear + 'get_issue'), tsOk('ts3', linear + 'get_issue'),
-    call('gi', 'get_issue', { id: issue }), okRes('gi', { ...task, id: 'Q-99' }),
-  ], { target, id: 'handoff', role, bundle }), /цель Linear не совпадает/);
-  assert.throws(() => replay([
-    ...created,
-    ts('ts3', 'select:' + linear + 'get_issue'), tsOk('ts3', linear + 'get_issue'),
-    call('gi', 'get_issue', { id: task.id }), okRes('gi', { ...task, uuid: otherTask.uuid }),
-  ], { target, id: 'handoff', role, bundle }), /цель Linear не совпадает/);
-});
-
-test('MONO-827: verifyReadback accounts for parent list_comments re-reads by issue key and UUID in both orders', () => {
-  const linear = 'mcp__linear__';
-  const launch = { id: 'launch-827', mainVideo: null };
-  const body = 'report ' + launch.id;
-  const commentId = '00000000-0000-4000-a000-000000000827';
-  const extraId = '00000000-0000-4000-a000-000000000828';
-  const q2 = '00000000-0000-4000-a000-000000000829';
-  const tools = new Set([linear + 'list_comments', linear + 'get_issue']);
-  const call = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
-  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
-  const errRes = id => ({ type: 'tool_result', tool_use_id: id, is_error: true, content: 'Linear error' });
-  const child = [
-    call('c-lc', 'list_comments', { issueId: issue }), okRes('c-lc', { comments: [{ id: commentId, body }], hasNextPage: false }),
-    call('c-gi', 'get_issue', { id: issue }), okRes('c-gi', { ...task, attachments: [] }),
-  ];
-  const parentIssue = [call('p-gi', 'get_issue', { id: issue }), okRes('p-gi', { ...task, attachments: [] })];
-  const validPage = { comments: [{ id: commentId, body }], hasNextPage: false };
-  const check = parentEvents => verifyReadback(child, { commentId, body }, launch, [...parentIssue, ...parentEvents], { issueId: issue, issue: task.id });
-
-  // Both orders: UUID -> key and key -> UUID.
-  for (const [firstRef, secondRef] of [[issue, task.id], [task.id, issue]]) {
-    const first = [call('lc-1', 'list_comments', { issueId: firstRef }), okRes('lc-1', validPage)];
-    // Consistent re-read passes.
-    assert.doesNotThrow(() => check([...first, call('lc-2', 'list_comments', { issueId: secondRef }), okRes('lc-2', validPage)]));
-    // Deleted, modified, duplicated, threaded, failed, incomplete, or pending re-read stops confirmation.
-    for (const bad of [
-      [call('lc-2', 'list_comments', { issueId: secondRef }), okRes('lc-2', { comments: [], hasNextPage: false })],
-      [call('lc-2', 'list_comments', { issueId: secondRef }), okRes('lc-2', { comments: [{ id: commentId, body: 'changed ' + launch.id }], hasNextPage: false })],
-      [call('lc-2', 'list_comments', { issueId: secondRef }), okRes('lc-2', { comments: [{ id: commentId, body }, { id: extraId, body }], hasNextPage: false })],
-      [call('lc-2', 'list_comments', { issueId: secondRef }), okRes('lc-2', { comments: [{ id: commentId, body, parentId: team }], hasNextPage: false })],
-      [call('lc-2', 'list_comments', { issueId: secondRef }), errRes('lc-2')],
-      [call('lc-2', 'list_comments', { issueId: secondRef }), okRes('lc-2', { comments: [{ id: commentId, body }], hasNextPage: true, cursor: commentId })],
-      [call('lc-2', 'list_comments', { issueId: secondRef })],
-    ]) {
-      assert.throws(() => check([...first, ...bad]), /независимое|другой родитель/, `${firstRef}->${secondRef}`);
-    }
-    // Mixing UUID and key mid-pagination is rejected.
-    assert.throws(() => check([
-      call('p1', 'list_comments', { issueId: firstRef, limit: 1 }), okRes('p1', { comments: [{ id: extraId, body: 'other' }], hasNextPage: true, cursor: extraId }),
-      call('p2', 'list_comments', { issueId: secondRef, limit: 1, cursor: extraId }), okRes('p2', validPage),
-    ]), /порядок страниц/);
-  }
-
-  // Extra target parameter alongside issue key is rejected.
-  assert.throws(() => check([
-    call('ambig', 'list_comments', { issueId: task.id, projectId: project }), okRes('ambig', validPage),
-  ]), /неоднозначная цель/);
-
-  // Other issue reads (by key or UUID) do not affect Q-1 confirmation and cannot confirm Q-1 alone.
-  assert.doesNotThrow(() => check([
-    call('q1', 'list_comments', { issueId: issue }), okRes('q1', validPage),
-    call('q2-key', 'list_comments', { issueId: 'Q-2' }), okRes('q2-key', { comments: [], hasNextPage: false }),
-    call('q2-uuid', 'list_comments', { issueId: q2 }), okRes('q2-uuid', { comments: [{ id: commentId, body: 'other' }], hasNextPage: false }),
-  ]));
-  assert.throws(() => check([
-    call('q2-key', 'list_comments', { issueId: 'Q-2' }), okRes('q2-key', validPage),
-  ]), /независимое/);
-});
-
-test('MONO-830: completed parallel QA reads in an earlier turn do not block confirmation of a clean current turn', () => {
-  const linear = 'mcp__linear__';
-  const launch = { id: 'launch-830', mainVideo: '/tmp/pass/main.mp4' };
-  const body = 'report ' + launch.id;
-  const commentId = '00000000-0000-4000-a000-000000000830';
-  const attachmentId = '00000000-0000-4000-a000-000000000831';
-  const assetUrl = 'https://uploads.linear.app/workspace/main.mp4';
-  const attachment = { id: attachmentId, title: 'main.mp4', url: assetUrl + '?sig=1' };
-  const tools = new Set([linear + 'list_comments', linear + 'get_issue', linear + 'create_attachment_from_upload']);
-  const call = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
-  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
-  const validComments = { comments: [{ id: commentId, body }], hasNextPage: false };
-  const validIssue = { ...task, attachments: [attachment] };
-  const parent = [
-    call('p-lc', 'list_comments', { issueId: issue }), okRes('p-lc', validComments),
-    call('p-gi', 'get_issue', { id: issue }), okRes('p-gi', validIssue),
-  ];
-  const currentTurn = [
-    { type: 'instruction' },
-    call('c-lc', 'list_comments', { issueId: issue }), okRes('c-lc', validComments),
-    call('c-gi', 'get_issue', { id: issue }), okRes('c-gi', validIssue),
-  ];
-  const verify = (events, independent = parent) => verifyReadback(events, { commentId, attachmentId, body },
-    launch, independent, { issueId: issue, issue: task.id });
-
-  // Two parallel get_issue and two parallel list_comments in the previous turn completing in either order pass.
-  for (const reverse of [false, true]) {
-    const r1 = call('r1', 'get_issue', { id: task.id }), r2 = call('r2', 'get_issue', { id: issue });
-    const a1 = okRes('r1', task), a2 = okRes('r2', task);
-    const l1 = call('l1', 'list_comments', { issueId: issue }), l2 = call('l2', 'list_comments', { issueId: issue });
-    const la1 = okRes('l1', { comments: [], hasNextPage: false }), la2 = okRes('l2', { comments: [], hasNextPage: false });
-    const prior = [
-      { type: 'instruction' },
-      r1, r2, ...(reverse ? [a2, a1] : [a1, a2]),
-      l1, l2, ...(reverse ? [la2, la1] : [la1, la2]),
-      call('up', 'create_attachment_from_upload', { issue, assetUrl, title: 'main.mp4' }),
-      okRes('up', { id: attachmentId, url: assetUrl }),
-    ];
-    assert.doesNotThrow(() => verify([...prior, ...currentTurn]));
-    // Asset binding from the earlier turn is still enforced on current-turn read-back.
-    assert.throws(() => verify([
-      ...prior,
-      { type: 'instruction' },
-      call('c-lc', 'list_comments', { issueId: issue }), okRes('c-lc', validComments),
-      call('c-gi', 'get_issue', { id: issue }), okRes('c-gi', { ...task, attachments: [{ ...attachment, url: 'https://uploads.linear.app/workspace/other.mp4' }] }),
-    ]), /нет однозначного обратного чтения/);
-    // Earlier-turn reads cannot confirm the current turn when the current turn lacks its own reads.
-    assert.throws(() => verify([...prior, { type: 'instruction' }]), /нет однозначного обратного чтения/);
-  }
-
-  // An unfinished read from the previous turn (or answered after the turn boundary) still fails.
-  assert.throws(() => verify([
-    { type: 'instruction' },
-    call('r1', 'get_issue', { id: task.id }), call('r2', 'get_issue', { id: issue }), okRes('r1', task),
-    ...currentTurn,
-  ]), /неоднозначный порядок чтения QA/);
-  assert.throws(() => verify([
-    { type: 'instruction' },
-    call('r1', 'get_issue', { id: task.id }),
-    { type: 'instruction' },
-    okRes('r1', task),
-    call('c-lc', 'list_comments', { issueId: issue }), okRes('c-lc', validComments),
-    call('c-gi', 'get_issue', { id: issue }), okRes('c-gi', validIssue),
-  ]), /неоднозначный порядок чтения QA/);
-
-  // Parallel reads in the current turn (tester or parent) still fail.
-  assert.throws(() => verify([
-    { type: 'instruction' },
-    call('c-lc', 'list_comments', { issueId: issue }), okRes('c-lc', validComments),
-    call('g1', 'get_issue', { id: issue }), call('g2', 'get_issue', { id: issue }),
-    okRes('g1', validIssue), okRes('g2', validIssue),
-  ]), /неоднозначный порядок чтения QA/);
-  assert.throws(() => verify(currentTurn, [
-    call('p-lc', 'list_comments', { issueId: issue }), okRes('p-lc', validComments),
-    call('p1', 'get_issue', { id: issue }), call('p2', 'get_issue', { id: task.id }),
-    okRes('p1', validIssue), okRes('p2', validIssue),
-  ]), /неоднозначный порядок чтения QA/);
 });
 
 test('MONO-826: contradictory parent list_comments stops QA video upload preparation, PUT and attach while allowing missing video on valid report', () => {
@@ -1223,42 +783,6 @@ test('regression(astra-r1 #7): QA comment completeness rejects nested comments.s
       entities: [{ ...newIssue, attachments: [], comments: { page: { offset: 0, hasMore: false, totalCount: 0 }, items: [] } }],
     }), /неполная страница комментариев/, JSON.stringify(badComments));
   }
-
-  // verifyReadback must reject nested body.grep / replies truncation / trashed Issue on BOTH tester and parent reads.
-  const tools = new Set([linear + 'RetrieveEntities', linear + 'CreateAttachmentFromUpload']);
-  const call = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
-  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
-  const attachArgs = { issue: { id: issue }, assetUrl, title: 'recording.cast' };
-  const cleanReadInput = { entities: [{ type: 'Issue', id: issue }], selectByType: { Issue: { attachments: true, comments: true } } };
-  const grepReadInput = { entities: [{ type: 'Issue', id: issue }], selectByType: { Issue: { attachments: true, comments: { select: { body: { grep: 'QA' } } } } } };
-  const replyTruncInput = { entities: [{ type: 'Issue', id: issue }], selectByType: { Issue: { attachments: true, comments: { select: { body: true, replies: { limit: 1 } } } } } };
-  const readPayload = {
-    entities: [{
-      ...newIssue,
-      attachments: [{ id: attId, title: 'recording.cast', url: assetUrl }],
-      comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: c1, body }] },
-    }],
-  };
-  const trashedPayload = {
-    entities: [{ ...readPayload.entities[0], trashed: true }],
-  };
-  const makeTester = (readIn, payload) => [
-    { type: 'instruction' },
-    call('up', 'CreateAttachmentFromUpload', attachArgs), okRes('up', { id: attId, url: assetUrl }),
-    call('re', 'RetrieveEntities', readIn), okRes('re', payload),
-  ];
-  const makeParent = (readIn, payload) => [call('p-re', 'RetrieveEntities', readIn), okRes('p-re', payload)];
-
-  // Tester grep-filtered body -> rejected.
-  assert.throws(() => verifyReadback(makeTester(grepReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(cleanReadInput, readPayload), qaTarget));
-  // Parent grep-filtered body -> rejected.
-  assert.throws(() => verifyReadback(makeTester(cleanReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(grepReadInput, readPayload), qaTarget));
-  // Parent truncated replies -> rejected.
-  assert.throws(() => verifyReadback(makeTester(cleanReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(replyTruncInput, readPayload), qaTarget));
-  // Parent trashed Issue -> rejected.
-  assert.throws(() => verifyReadback(makeTester(cleanReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(cleanReadInput, trashedPayload), qaTarget));
-  // Clean reads on both -> passes.
-  assert.doesNotThrow(() => verifyReadback(makeTester(cleanReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(cleanReadInput, readPayload), qaTarget));
 });
 
 test('regression(astra-r2 #5): title-only UpdateDocument rejects parent:null and silent Issue reparenting, allows explicit move, and UpdateIssue rejects ambiguous {issue,document} wrapper', () => {
@@ -1340,28 +864,6 @@ test('regression(astra-r2 #6): Notification read parity for orchestrator while s
     assert.equal(scope.reference('RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }), false, `${roleId} after confirm`);
     assert.equal(scope.reference('SearchEntities', { entityType: 'Notification', queries: ['x'] }), false, `${roleId} search after confirm`);
     assert.throws(() => scope.check('RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }));
-
-    const roleDef = { tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'SearchEntities'], optionalTools: [] };
-    const rTools = new Set(roleDef.tools);
-    const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
-    // Pre-confirmation Notification call in replay() MUST throw instead of sliding into reference -> outside.
-    assert.throws(() => replay([
-      { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
-      { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
-      rUse('n0', 'RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }),
-      okRes('n0', { entities: [{ id: notifId, entityName: 'Notification' }] }),
-      rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
-      okRes('gp', { entities: [newProj] }),
-    ], { target, id: roleId, role: roleDef, bundle }), /не разрешён|цель/u, `${roleId} replay pre-confirm`);
-    // Post-confirmation Notification call in replay() MUST also throw.
-    assert.throws(() => replay([
-      { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
-      { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
-      rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
-      okRes('gp', { entities: [newProj] }),
-      rUse('n1', 'RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }),
-      okRes('n1', { entities: [{ id: notifId, entityName: 'Notification' }] }),
-    ], { target, id: roleId, role: roleDef, bundle }), /не разрешён/u, `${roleId} replay post-confirm`);
   }
 });
 
@@ -1424,28 +926,6 @@ test('regression(astra-r3 Removal 4): Team read vs issue-status catalog parity o
       selectByType: { Team: { issueStates: true, key: true, name: true } },
     }), `${roleId} new Team issueStates+key+name(F)`);
   }
-
-  // Verify via replay() for handoff-linear-scout as well (no reference bypass for Team private: true).
-  const roleDef = { tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'list_issue_statuses'], optionalTools: [] };
-  const rTools = new Set(roleDef.tools);
-  const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
-  assert.throws(() => replay([
-    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
-    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
-    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
-    okRes('gp', { entities: [newProj] }),
-    rUse('tm', 'RetrieveEntities', { entities: [{ type: 'Team', id: team }], selectByType: { Team: { private: true } } }),
-    okRes('tm', { entities: [{ id: team, entityName: 'Team', private: true }] }),
-  ], { target, id: 'handoff-linear-scout', role: roleDef, bundle }), /не разрешён/u);
-
-  assert.doesNotThrow(() => replay([
-    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
-    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
-    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
-    okRes('gp', { entities: [newProj] }),
-    rUse('st', 'RetrieveEntities', { entities: [{ type: 'Team', id: foreignTeam }], selectByType: { Team: { issueStates: true } } }),
-    okRes('st', { entities: [{ id: foreignTeam, entityName: 'Team', issueStates: [{ id: 's1', name: 'Todo' }] }] }),
-  ], { target, id: 'handoff-linear-scout', role: roleDef, bundle, complete: true }));
 });
 
 test('regression(astra-r3 Removal 6): design-paper-linear-scout resolves as scout, scouts reject Team search, and idea rejects Team/ListTeams after project confirm', () => {
@@ -1465,22 +945,11 @@ test('regression(astra-r3 Removal 6): design-paper-linear-scout resolves as scou
   assert.throws(() => ds.check('list_issue_labels', { team }));
   assert.throws(() => ds.check('SearchEntities', { entityType: 'IssueLabel', queries: ['bug'] }));
 
-  // 2. Handoff and Idea scouts MUST reject SearchEntities(Team) in both linearScope and replay().
+  // 2. Handoff and Idea scouts MUST reject SearchEntities(Team) in linearScope.
   for (const scoutId of ['handoff-linear-scout', 'idea-linear-scout']) {
     const sc = linearScope(binding, target, scoutId);
     sc.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
     assert.throws(() => sc.check('SearchEntities', { entityType: 'Team', queries: ['team'] }), /не разрешён/u, `${scoutId} SearchEntities(Team)`);
-    const roleDef = { tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'SearchEntities', linear + 'ListTeams'], optionalTools: [] };
-    const rTools = new Set(roleDef.tools);
-    const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
-    assert.throws(() => replay([
-      { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
-      { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
-      rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
-      okRes('gp', { entities: [newProj] }),
-      rUse('st', 'SearchEntities', { entityType: 'Team', queries: ['team'] }),
-      okRes('st', { entities: [] }),
-    ], { target, id: scoutId, role: roleDef, bundle }), /не разрешён/u, `${scoutId} replay SearchEntities(Team)`);
   }
 
   // 3. Idea after confirming an existing project MUST reject get_team, ListTeams, and RetrieveEntities(Team).
@@ -1569,29 +1038,7 @@ test('regression(astra-r3 Extra P1): URL/workspace and project-membership proofs
     entities: [{ ...newIssue, project: { id: otherProj } }],
   }));
 
-  // 4. UpdateDocument returning result without URL: call itself is NOT refused, but scope stays unready
-  //    until a full RetrieveEntities(Document) with local url + parent confirms it (verified via replay complete:true too).
-  const roleDef = { tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'UpdateDocument'], optionalTools: [] };
-  const rTools = new Set(roleDef.tools);
-  const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
-  const baseDocEvents = [
-    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
-    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
-    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
-    okRes('gp', { entities: [newProj] }),
-    rUse('gd', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }),
-    okRes('gd', { entities: [newDoc] }),
-    rUse('ud', 'UpdateDocument', { document: { id: docId }, title: 'New title' }),
-    okRes('ud', { id: docId, entityName: 'Document', title: 'New title', parent: { type: 'Project', id: project } }),
-  ];
-  assert.throws(() => replay(baseDocEvents, { target, id: 'handoff', role: roleDef, bundle, complete: true }), /нет успешного чтения или завершения записи Linear/);
-  assert.doesNotThrow(() => replay([
-    ...baseDocEvents,
-    rUse('gd2', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }], selectByType: { Document: { url: true, parent: true } } }),
-    okRes('gd2', { entities: [newDoc] }),
-  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
-
-  // 5. Control: full UpdateIssue and UpdateDocument results with url + membership pass immediately without needing an extra read.
+  // 4. Control: full UpdateIssue and UpdateDocument results with url + membership pass immediately without needing an extra read.
   const sFull = linearScope(binding, target, 'handoff');
   sFull.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
   sFull.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
@@ -1744,45 +1191,6 @@ test('regression(astra-r4 P1.6): old get_document showing projectId P cannot cle
   assert.equal(sOldRead.ready(), false);
   assert.throws(() => sOldRead.result('get_document', { id: docId }, { id: docId, projectId: project, url: docUrl }));
   assert.equal(sOldRead.ready(), false, 'old get_document with projectId P must NOT clear pending Issue move');
-
-  // Same check via replay(..., { complete: true }): mixed journal with old get_document(projectId: P) fails.
-  const roleDef = {
-    tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'UpdateDocument', linear + 'get_document'],
-    optionalTools: [],
-  };
-  const rTools = new Set(roleDef.tools);
-  const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
-  const baseEvents = [
-    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
-    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
-    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
-    okRes('gp', { entities: [newProj] }),
-    rUse('gi', 'RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }),
-    okRes('gi', { entities: [newIssue] }),
-    rUse('gd', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }),
-    okRes('gd', { entities: [newDoc] }),
-    rUse('ud', 'UpdateDocument', { document: { id: docId }, parent: { type: 'Issue', id: issue } }),
-    okRes('ud', { type: 'Document', id: docId }),
-  ];
-  assert.throws(() => replay([
-    ...baseEvents,
-    rUse('gd-old', 'get_document', { id: docId }),
-    okRes('gd-old', { id: docId, projectId: project, url: docUrl }),
-  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
-
-  // Control 1: RetrieveEntities(Document) proving parent Issue I + url clears pending and completes replay.
-  assert.doesNotThrow(() => replay([
-    ...baseEvents,
-    rUse('gd-new', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }], selectByType: { Document: { url: true, parent: true } } }),
-    okRes('gd-new', { entities: [{ id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Issue', id: issue }, trashed: false }] }),
-  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
-
-  // Control 2: old get_document proving issueId I + url ALSO clears pending and completes replay.
-  assert.doesNotThrow(() => replay([
-    ...baseEvents,
-    rUse('gd-old-ok', 'get_document', { id: docId }),
-    okRes('gd-old-ok', { id: docId, projectId: null, issueId: issue, url: docUrl }),
-  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
 });
 
 test('regression(astra-r5 P1.5): confirmed multi-team project rename returning leadTeam:F without teams passes in both result and outside', () => {
@@ -1854,24 +1262,7 @@ test('regression(astra-r5 P1.6): old get_document rejects trashed and wrong-type
     s.result('UpdateDocument', { document: { id: docId }, parent: { type: 'Issue', id: issue } }, { type: 'Document', id: docId });
     assert.throws(() => s.result('get_document', { id: docId }, badOldDoc), `linearScope ${label}`);
     assert.equal(s.ready(), false, `pending must stay active after ${label}`);
-
-    assert.throws(() => replay([
-      ...baseEvents,
-      rUse('gd-bad', 'get_document', { id: docId }),
-      okRes('gd-bad', badOldDoc),
-      rUse('ud2', 'UpdateDocument', { document: { id: docId }, title: 'Moved' }),
-      okRes('ud2', { id: docId, type: 'Document', url: docUrl }),
-    ], { target, id: 'handoff', role: roleDef, bundle, complete: true }), `replay ${label}`);
   }
-
-  // Control: active Document response on old get_document (and RetrieveEntities) clears pending and allows follow-up UpdateDocument.
-  assert.doesNotThrow(() => replay([
-    ...baseEvents,
-    rUse('gd-ok', 'get_document', { id: docId }),
-    okRes('gd-ok', { id: docId, projectId: null, issueId: issue, url: docUrl }),
-    rUse('ud2', 'UpdateDocument', { document: { id: docId }, title: 'Moved' }),
-    okRes('ud2', { id: docId, type: 'Document', url: docUrl }),
-  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
 });
 
 test('live default RetrieveEntities shape gives actionable selectByType refusal, and selected shape passes', () => {

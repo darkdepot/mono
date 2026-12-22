@@ -264,9 +264,11 @@ try {
     const tools = origin.tools.filter(t => !['Read', 'Glob', 'Grep'].includes(t));
     const hooks = { PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command',
       command: 'node ' + quote(hook.path) + ' ' + name + ' || exit 2' }] }] };
-    const bytes = origin.bytes.replace('name: ' + origin.name, 'name: ' + name)
+    const withHooks = /^hooks: .*$/m.test(origin.bytes)
+      ? origin.bytes.replace(/^hooks: .*$/m, () => 'hooks: ' + JSON.stringify(hooks))
+      : origin.bytes.replace(/\n---\n/, () => '\nhooks: ' + JSON.stringify(hooks) + '\n---\n');
+    const bytes = withHooks.replace('name: ' + origin.name, 'name: ' + name)
       .replace(/^tools: .*$/m, 'tools: ' + tools.join(', '))
-      .replace(/^hooks: .*$/m, () => 'hooks: ' + JSON.stringify(hooks))
       .replace(/Доступные помощники: .*/u, 'Доступные помощники: ' + helpers.join(', ')) +
       '\nВерсия ' + bundle.version + '. Сверь ' + target.project + ' и ' + target.projectId + '.' +
       (helpers.length ? ' После собственного чтения вызови один раз ' + helpers[0] + ' с той же целью (без run_in_background: true). Дождись ответа.' : '') + '\n';

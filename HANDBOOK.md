@@ -3122,12 +3122,16 @@ ancestry (`ps`/`lsof`/`codesign`) or refusing commands by launch location.
 `verify.mjs`, `skills-run.mjs`, `skills-suite.mjs`, `workbench-probe.mjs` and
 `workbench-transition-profile.mjs` run identically from Terminal and Workbench
 chats. Process-ownership checks before signaling foreign processes remain in
-`retire.mjs` and `runtime.mjs`. The parent session journal is parsed
-incrementally from the last committed newline via a checkpoint
+`retire.mjs` and `runtime.mjs`. The parent session journal is optional and
+parsed incrementally when present via a checkpoint
 (`~/.mono-agent-workflow/workbench-cache/journal-*.json`) bound to file path,
 session, working directory, `dev`/`ino`, byte offset, and full-prefix SHA-256;
 replacing, truncating, or editing any already-parsed bytes falls back to a full
-re-parse from byte 0.
+re-parse from byte 0. Synchronous `PreToolUse` admission guards and blocking
+full journal replay are removed (MONO-1082, MONO-1076): a rejected or failed
+tool call returns an error to the agent without poisoning the stage,
+schema/read order is not gated beyond the host, and a new tool or unfamiliar
+profile name never locks the next turn.
 
 Use [the parent and role commands](references/workbench.md). For isolated
 tests, the synthetic home mirrors the installer. The session only reads
@@ -3202,26 +3206,14 @@ unfinished `landing/install/*.progress.json` blocks work even after a pointer
 switch. Only installed or rolled-back records with no active pause are final.
 Publishing the pointer and restoring all profiles belong to installation.
 
-In work mode the generated PreToolUse hook checks all profiles locally
-before each action, including inside an already running assistant. Probe hooks
-stay independent of the working installation. The session guard follows the
-caller's tool-use id through spawnDepth and parentAgentId,
-applies catalog deltas in order and waits up to eight seconds for a delayed
-journal entry. Only the proof is retried. The action must match the original
-session, child, call id, tool and arguments. Automatic compaction permits
-one fresh listing of the same Workbench roles after the native boundary,
-summary and tools. After the parent returns to the root, verify each
-historical subdirectory against the same physical Git checkout. Launch,
-continuation and child logs still require the exact root.
-Recheck the assignment against the full history,
-including refusals and pending operations. To [launch a scout](references/workbench.md#before-every-write-and-delegation),
-use the stage id from its first completed reply and continue that stage.
-A missing effort or a failed write stops acceptance. It never saves chat
-content or upload credentials. Keep testing writes on synthetic data only.
-Run the final check with the original target and parent read even on an
-empty reply. QA binds the active publication turn to its saved launch,
-then rechecks the finished log and both read-backs on confirmation.
-Conflicting parent reads revoke access to the affected issue or document
+Generated Workbench roles do not attach synchronous `PreToolUse` per-call
+admission hooks (`scripts/workbench-hook.mjs` and `workbench.mjs guard` are
+pass-through with optional best-effort logging via `MONO_WORKBENCH_HOOK_LOG`).
+`workbench.mjs product`, `before`, `after`, `checkLaunch`, and
+`checkWorkbenchState` do not block on full journal replay, mandatory readback
+ordering, `ToolSearch` schema loading order, prior rejected calls, new tools,
+or unfamiliar profile names; reading the session journal is optional and Linear
+response normalization remains intact. Keep testing writes on synthetic data only.
 for that order, even when an earlier request completes out of order.
 Each continuation inherits those revocations. Check the parent's latest
 team, project, issue and document evidence before acting and at completion,
