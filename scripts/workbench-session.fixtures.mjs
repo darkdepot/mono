@@ -5365,3 +5365,200 @@ test('MONO-877: workbench product waits for initial built-in Linear catalog on b
   refused(tamperRes, /подготовленного до старта сессии/, 1);
   assert.equal(tampered.stats.writes, 0);
 });
+
+test('new Linear MCP tool set end-to-end: before/hook/after with RetrieveEntities (identifier & URL), exact parent-read ambiguity refusal, and mixed-set reconnect', t => {
+  const newProj = {
+    id: project,
+    type: 'Project',
+    entityName: 'Project',
+    identifier: record.id,
+    name: 'Demo',
+    status: { id: '2553f2cc-031b-457e-a803-b57ff16a3332', name: 'Idea' },
+    teams: [{ id: team, name: 'Q Team', key: 'Q' }],
+    leadTeam: { id: team, name: 'Q Team', key: 'Q' },
+    url: record.url,
+    trashed: false,
+  };
+  const newIssue = {
+    id: issue,
+    type: 'Issue',
+    entityName: 'Issue',
+    identifier: task.id,
+    title: 'Task 1',
+    project: { id: project },
+    team: { id: team },
+    url: task.url,
+    trashed: false,
+  };
+  const newOnlyTools = role => role.tools.filter(name => name.startsWith('mcp__') && (!name.startsWith(linear) || /^mcp__linear__[A-Z]/.test(name)));
+  const oldOnlyTools = role => role.tools.filter(name => name.startsWith('mcp__') && (!name.startsWith(linear) || /^mcp__linear__[a-z]/.test(name)));
+
+  // 1. Pure new-set session: before() matches RetrieveEntities by identifier AND by URL on returned UUID + entityName,
+  //    then stage hook allows verified PostComment/CreateDocument and refuses foreign targets, and after() passes.
+  for (const inputId of [record.id, 'https://linear.app/test-space/project/demo']) {
+    const f = fixture(t, 'claude', 'handoff');
+    const roleTools = newOnlyTools(f.role);
+    const parentRead = use('read', linear + 'RetrieveEntities', { entities: [{ type: 'Project', id: inputId }] });
+    f.parent.splice(0, f.parent.length,
+      listing([f.role.name]),
+      delta([...new Set([linear + 'RetrieveEntities', ...roleTools])]),
+      parentRead,
+      answer('read', { entities: [newProj] }),
+    );
+    f.child.splice(0, f.child.length,
+      original(f.call.input.prompt),
+      delta(roleTools),
+      delta([]),
+      listing(f.role.helpers),
+      ...loadLinear('RetrieveEntities'),
+    );
+    f.sync();
+    // Auto-discovery (without --read) resolves the unique RetrieveEntities parent read by returned UUID & entityName.
+    assert.equal(ok(f.run([wb, 'before', '--session', session, '--target', f.before[3], '--role', 'handoff'])).name, f.role.name);
+    assert.equal(ok(f.launch()).name, f.role.name);
+    f.parent.push(f.call);
+    const stageRead = use('s-read', linear + 'RetrieveEntities', { entities: [{ type: 'Project', id: inputId }] });
+    f.action(stageRead, { entities: [newProj] });
+    // Allowed new-set PostComment on verified project.
+    const goodWrite = use('s-post', linear + 'PostComment', { body: 'handoff note', target: { type: 'Project', id: project } });
+    f.action(goodWrite, { id: '00000000-0000-4000-a000-000000000501', body: 'handoff note' });
+    // Foreign PostComment is refused by PreToolUse hook.
+    const badWrite = use('s-bad', linear + 'PostComment', { body: 'foreign', target: { type: 'Project', id: other } });
+    f.child.push(badWrite);
+    f.sync();
+    refused(f.hookRun(badWrite), /цель Linear/);
+    f.child.pop();
+    f.finish();
+    ok(f.after());
+  }
+
+  // 2. Real ambiguity without --read still refuses with exact message «нет однозначного чтения родителя для этого поручения».
+  const ambig = fixture(t, 'claude', 'handoff');
+  const ambigTools = newOnlyTools(ambig.role);
+  const autoBefore = () => ambig.run([wb, 'before', '--session', session, '--target', ambig.before[3], '--role', 'handoff']);
+  // 2a. RetrieveEntities returning wrong entityName (Issue instead of Project) -> 0 valid parent reads.
+  ambig.parent.splice(0, ambig.parent.length,
+    listing([ambig.role.name]),
+    delta([...new Set([linear + 'RetrieveEntities', ...ambigTools])]),
+    use('read', linear + 'RetrieveEntities', { entities: [{ type: 'Issue', id: project }] }),
+    answer('read', { entities: [{ ...newIssue, id: project }] }),
+  );
+  ambig.sync();
+  refused(autoBefore(), /нет однозначного чтения родителя для этого поручения/, 1);
+
+  // 2b. RetrieveEntities returning two entities including the target + a neighboring project -> ambiguous.
+  ambig.parent.splice(2, ambig.parent.length,
+    use('read', linear + 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }, { type: 'Project', id: other }] }),
+    answer('read', { entities: [newProj, { ...newProj, id: other, identifier: 'P-Q-24' }] }),
+  );
+  ambig.sync();
+  refused(autoBefore(), /нет однозначного чтения родителя для этого поручения/, 1);
+
+  // 2c. Trashed project returned by RetrieveEntities -> 0 valid matches.
+  ambig.parent.splice(2, ambig.parent.length,
+    use('read', linear + 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    answer('read', { entities: [{ ...newProj, trashed: true }] }),
+  );
+  ambig.sync();
+  refused(autoBefore(), /нет однозначного чтения родителя для этого поручения/, 1);
+
+  // 2d. Two separate matching parent reads (ambiguous) -> refuses with exact message.
+  ambig.parent.splice(2, ambig.parent.length,
+    use('r1', linear + 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    answer('r1', { entities: [newProj] }),
+    use('r2', linear + 'RetrieveEntities', { entities: [{ type: 'Project', id: project }] }),
+    answer('r2', { entities: [newProj] }),
+  );
+  ambig.sync();
+  refused(autoBefore(), /нет однозначного чтения родителя для этого поручения/, 1);
+
+  // 3. Creating mode (Idea) before() with ListTeams in a pure new-set session.
+  const ideaF = fixture(t, 'claude', 'idea', 'work', true);
+  const ideaTools = newOnlyTools(ideaF.role);
+  ideaF.parent.splice(0, ideaF.parent.length,
+    listing([ideaF.role.name]),
+    delta([...new Set([linear + 'ListTeams', ...ideaTools])]),
+    use('read', linear + 'ListTeams', { query: 'Q' }),
+    answer('read', { teams: [{ id: team, key: 'Q', name: 'Q Team' }] }),
+  );
+  ideaF.sync();
+  assert.equal(ok(ideaF.launch()).name, ideaF.role.name);
+
+  // 4. QA before() with RetrieveEntities: both project-scoped QA (Project + Issue) and standalone issue QA (projectId: null, auto-discovered).
+  const qaF = fixture(t, 'claude', 'qa');
+  const qaTools = newOnlyTools(qaF.role);
+  qaF.parent.splice(0, qaF.parent.length,
+    listing([qaF.role.name]),
+    delta([...new Set([linear + 'RetrieveEntities', ...qaTools])]),
+    use('read', linear + 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    answer('read', { entities: [newProj] }),
+    use('iread', linear + 'RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }),
+    answer('iread', { entities: [newIssue] }),
+  );
+  qaF.sync();
+  assert.equal(ok(qaF.launch()).name, qaF.role.name);
+
+  // 4b. Standalone QA before() without --read auto-discovers RetrieveEntities(Issue) by identifier Q-1.
+  const qaSolo = fixture(t, 'claude', 'qa');
+  qaSolo.parent.splice(0, qaSolo.parent.length,
+    listing([qaSolo.role.name]),
+    delta([...new Set([linear + 'RetrieveEntities', ...qaTools])]),
+    use('iread', linear + 'RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }),
+    answer('iread', { entities: [{ ...newIssue, project: null }] }),
+  );
+  qaSolo.sync();
+  assert.equal(ok(qaSolo.run([wb, 'before', '--session', session, '--target',
+    JSON.stringify({ projectId: null, issue: task.id, issueId: issue }), '--role', 'qa'])).name, qaSolo.role.name);
+
+  // 5a. Mixed-set across parent and child: parent reads via old get_project, stage runs with new-only Linear tools (RetrieveEntities + PostComment).
+  const mixedCross = fixture(t, 'claude', 'handoff');
+  const oldTools = oldOnlyTools(mixedCross.role);
+  const newTools = newOnlyTools(mixedCross.role);
+  mixedCross.parent.splice(0, mixedCross.parent.length,
+    listing([mixedCross.role.name]),
+    delta([...new Set([linear + 'get_project', ...oldTools])]),
+    use('read', linear + 'get_project', { query: record.id }),
+    answer('read', record),
+  );
+  mixedCross.child.splice(0, mixedCross.child.length,
+    original(mixedCross.call.input.prompt),
+    delta(newTools),
+    delta([]),
+    listing(mixedCross.role.helpers),
+    ...loadLinear('RetrieveEntities'),
+  );
+  mixedCross.sync();
+  assert.equal(ok(mixedCross.launch()).name, mixedCross.role.name);
+  mixedCross.parent.push(mixedCross.call);
+  mixedCross.action(use('mc-read', linear + 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }), { entities: [newProj] });
+  mixedCross.action(use('mc-write', linear + 'PostComment', { body: 'cross-set write', target: { type: 'Project', id: project } }),
+    { id: '00000000-0000-4000-a000-000000000502', body: 'cross-set write' });
+  mixedCross.finish();
+  ok(mixedCross.after());
+
+  // 5b. Mixed-set within one helper: old get_project read followed by new PostComment write, while mid-helper tool removal still fails closed.
+  const mixedSame = fixture(t, 'claude', 'handoff');
+  mixedSame.parent.push(mixedSame.call);
+  mixedSame.action(use('ms-old-read', linear + 'get_project', { query: record.id }), record);
+  mixedSame.action(use('ms-new-write', linear + 'PostComment', { body: 'same-helper mixed', target: { type: 'Project', id: project } }),
+    { id: '00000000-0000-4000-a000-000000000503', body: 'same-helper mixed' });
+  mixedSame.finish();
+  ok(mixedSame.after());
+
+  // 5c. Mid-helper tool removal (disconnect/flip) still fails closed without weakening MONO-858.
+  const midFlip = fixture(t, 'claude', 'handoff');
+  midFlip.child.splice(0, midFlip.child.length,
+    original(midFlip.call.input.prompt),
+    delta(oldTools),
+    delta([]),
+    listing(midFlip.role.helpers),
+    ...loadLinear('get_project'),
+  );
+  midFlip.parent.push(midFlip.call);
+  midFlip.action(use('mf-read', linear + 'get_project', { query: record.id }), record);
+  midFlip.child.push(delta(newTools, oldTools));
+  const afterFlip = use('mf-read-2', linear + 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] });
+  midFlip.child.push(afterFlip);
+  midFlip.sync();
+  refused(midFlip.hookRun(afterFlip), /изменились инструменты Linear/);
+});

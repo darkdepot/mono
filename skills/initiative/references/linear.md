@@ -13,8 +13,8 @@
 По сырой идее найди похожие инициативы и проекты (все страницы, полные
 описания кандидатов). Подходящая есть: назови её и продолжай её, дубль не
 заводи; несколько правдоподобных — спроси владельца. У найденной инициативы
-прочитай описание (`get_initiative` с `includeProjects`), документы через
-`list_documents` по инициативе, все комментарии и тела привязанных проектов.
+прочитай описание (`get_initiative` с `includeProjects` или `RetrieveEntities` с `selectByType: {"Initiative":{"identifier":true,"name":true,"content":true,"status":true,"projects":true,"url":true}}`), документы через
+`list_documents` / `ListDocuments` по инициативе, все комментарии и тела привязанных проектов.
 Старая инициатива с целью, моделью и картой в «Решении» — это материал для
 черновика, не отменённое решение: действующее утверждение проверяет команда ниже.
 
@@ -30,14 +30,14 @@
 ## Утверждение
 
 Перед показом сохрани в одну папку сырые ответы обратного чтения:
-`initiative.json` (`get_initiative`, `includeProjects`, статус строкой),
-`decision.json` (документ «Решение» с `id`, `content` и id инициативы), все
+`initiative.json` (`get_initiative` с `includeProjects` или `RetrieveEntities` с `selectByType: {"Initiative":{"identifier":true,"name":true,"content":true,"status":true,"projects":true,"url":true}}`, статус строкой),
+`decision.json` (`get_document` с `id`, `content` и id инициативы или `RetrieveEntities` с `selectByType: {"Document":{"body":true,"parent":true,"url":true,"workspaceLevel":true}}`), все
 страницы комментариев инициативы `comments-N.json` с запросами
-`comments-N.request.json` (первый `{}`, затем cursor прошлого ответа, до
-`hasNextPage=false`). Хеши описания и «Решения» считай из этих файлов:
+`comments-N.request.json` (для `list_comments`: первый `{}`, затем cursor прошлого ответа до
+`hasNextPage=false`; для `RetrieveEntities` с `selectByType: {"Initiative":{"comments":{"offset":0,"limit":50}}}`: `{}` / `{"offset":0}`, затем `{"offset":<следующий>}` до `hasMore=false`). Хеши описания и «Решения» считай из этих файлов:
 
 ```bash
-node --input-type=module -e 'import { initiativeFingerprint as f } from "<корень>/scripts/idea-gate.mjs"; import { readFileSync as r } from "node:fs"; const j = JSON.parse(r(process.argv[1], "utf8")); console.log(f(j.description ?? j.content))' <файл>.json
+node --input-type=module -e 'import { initiativeFingerprint as f } from "<корень>/scripts/idea-gate.mjs"; import { readFileSync as r } from "node:fs"; console.log(f(JSON.parse(r(process.argv[1], "utf8"))))' <файл>.json
 ```
 
 После ясного согласия внеси названную мелкую поправку, если она есть, затем
@@ -106,7 +106,7 @@ node <корень>/scripts/idea-gate.mjs initiative --mode fresh --dump <пап
 2. Строки нет: сначала поищи среди проектов инициативы `К<n>` со ссылкой на эту
    инициативу в теле или в «Отброшено» брифа (`<корень>/references/brief.md`).
    Нашёлся один — допиши «Заведён», не создавай. Несколько — спроси владельца.
-3. Не нашёлся: один `save_project`: имя пункта, команда продукта, статус Idea,
+3. Не нашёлся: один `save_project` / `CreateProject`: имя пункта, команда продукта, статус Idea,
    `lead` владелец, приоритет пункта, `addInitiatives` с инициативой, тело
    строкой `[точное название инициативы](<url>) — К<n>: <ценность>` и, если есть
    зависимости, второй строкой «Зависит от: P-<TEAM>-N, …». Прочитай обратно,

@@ -872,3 +872,1069 @@ test('MONO-826: contradictory parent list_comments stops QA video upload prepara
     assert.doesNotThrow(() => s.check('create_attachment_from_upload', attachArgs));
   }
 });
+
+// --- Mirrored new Linear MCP tool set (PascalCase) + mixed-set fixtures ---
+
+test('new Linear MCP tool set: RetrieveEntities (identifier, URL, live shape), Create*/Update*/PostComment/EditComment, revocations, and creating mode', () => {
+  const other = '00000000-0000-4000-a000-000000000003';
+  const docId = '00000000-0000-4000-a000-000000000050';
+  const otherDocId = '00000000-0000-4000-a000-000000000051';
+  const commentId = '00000000-0000-4000-a000-000000000060';
+  const replyId = '00000000-0000-4000-a000-000000000061';
+  const newProj = {
+    id: project,
+    type: 'Project',
+    entityName: 'Project',
+    identifier: record.id,
+    name: 'Demo',
+    url: record.url,
+    status: { id: '2553f2cc-031b-457e-a803-b57ff16a3332', name: 'Idea' },
+    teams: [{ id: team, name: 'Q Team', key: 'Q' }],
+    leadTeam: { id: team, name: 'Q Team', key: 'Q' },
+    trashed: false,
+  };
+  const newDoc = {
+    id: docId,
+    type: 'Document',
+    entityName: 'Document',
+    title: 'PRD',
+    body: '# PRD',
+    url: 'https://linear.app/test-space/document/prd',
+    parent: { type: 'Project', id: project },
+    trashed: false,
+  };
+  const newIssue = {
+    id: issue,
+    type: 'Issue',
+    entityName: 'Issue',
+    identifier: task.id,
+    title: 'Task 1',
+    url: task.url,
+    project: { id: project },
+    team: { id: team },
+    trashed: false,
+  };
+
+  // 1. Project read via RetrieveEntities using identifier AND URL matches returned UUID, local url, and leadTeam.
+  for (const inputId of [record.id, 'https://linear.app/test-space/project/demo']) {
+    const s = linearScope(binding, target, 'handoff');
+    const args = { entities: [{ type: 'Project', id: inputId }] };
+    assert.doesNotThrow(() => s.check('RetrieveEntities', args));
+    s.result('RetrieveEntities', args, { entities: [newProj] });
+    // PostComment to verified project succeeds; foreign project target fails.
+    s.check('PostComment', { body: 'ok', target: { type: 'Project', id: project } });
+    s.result('PostComment', { body: 'ok', target: { type: 'Project', id: project } }, { id: commentId, body: 'ok' });
+    assert.throws(() => s.check('PostComment', { body: 'bad', target: { type: 'Project', id: other } }), /цель Linear/);
+    // CreateDocument & UpdateDocument on verified project (must read back via RetrieveEntities before UpdateDocument).
+    s.check('CreateDocument', { title: 'PRD', content: '# PRD', parent: { type: 'Project', id: project } });
+    s.result('CreateDocument', { title: 'PRD', content: '# PRD', parent: { type: 'Project', id: project } }, newDoc);
+    assert.throws(() => s.check('UpdateDocument', { document: { id: docId }, content: [{ type: 'replace', value: '# Too early' }] }), /цель Linear/);
+    s.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+    s.check('UpdateDocument', { document: { id: docId }, content: [{ type: 'replace', value: '# PRD v2' }] });
+    s.result('UpdateDocument', { document: { id: docId }, content: [{ type: 'replace', value: '# PRD v2' }] }, newDoc);
+    assert.throws(() => s.check('CreateDocument', { title: 'Foreign', content: 'x', parent: { type: 'Project', id: other } }), /цель Linear/);
+    assert.throws(() => s.check('UpdateDocument', { document: { id: otherDocId }, title: 'x' }), /цель Linear/);
+    // UpdateProject on verified project; changing teams away fails.
+    s.check('UpdateProject', { project: { id: project }, content: [{ type: 'replace', value: '# Updated' }] });
+    s.result('UpdateProject', { project: { id: project }, content: [{ type: 'replace', value: '# Updated' }] }, newProj);
+    assert.throws(() => s.check('UpdateProject', { project: { id: other }, name: 'x' }), /цель Linear/);
+    assert.throws(() => s.check('UpdateProject', { project: { id: project }, teams: [{ id: other }] }), /цель Linear|неподтверждённый аргумент/);
+    // CreateIssue & UpdateIssue on verified project; foreign team/project rejected.
+    s.check('CreateIssue', { title: 'Task 1', team: { id: team }, project: { id: project } });
+    s.result('CreateIssue', { title: 'Task 1', team: { id: team }, project: { id: project } }, newIssue);
+    // Newly created issue must be confirmed via RetrieveEntities before further writes.
+    assert.throws(() => s.check('UpdateIssue', { issue: { id: issue }, title: 'Too early' }), /Перечитайте созданную задачу/);
+    s.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+    s.check('UpdateIssue', { issue: { id: issue }, title: 'Task 1 edited' });
+    s.result('UpdateIssue', { issue: { id: issue }, title: 'Task 1 edited' }, newIssue);
+    assert.throws(() => s.check('CreateIssue', { title: 'Wrong team', team: { id: other }, project: { id: project } }), /цель Linear/);
+    // EditComment requires prior comment read proving ownership; threaded comment edit works only after parent comment read.
+    s.result('RetrieveEntities', {
+      entities: [{ type: 'Project', id: project }],
+      selectByType: { Project: { comments: true } },
+    }, {
+      entities: [{ ...newProj, comments: [{ id: commentId, body: 'ok' }, { id: replyId, body: 'r', parentId: commentId }] }],
+    });
+    s.check('EditComment', { comment: { id: commentId }, body: 'edited' });
+    s.result('EditComment', { comment: { id: commentId }, body: 'edited' }, { id: commentId, body: 'edited' });
+    s.check('PostComment', { body: 'reply', target: { type: 'Comment', id: commentId } });
+    s.result('PostComment', { body: 'reply', target: { type: 'Comment', id: commentId } }, { id: replyId, body: 'reply' });
+    // CreateIssueLabel scoped to team.
+    s.check('CreateIssueLabel', { name: 'Bug', team: { id: team } });
+    assert.throws(() => s.check('CreateIssueLabel', { name: 'Bug', team: { id: other } }), /цель Linear/);
+  }
+
+  // 2. Foreign teams, missing teams, trashed project, and wrong id are rejected.
+  for (const badEntity of [
+    { ...newProj, teams: [{ id: other, key: 'X' }] },
+    { ...newProj, trashed: true },
+    { ...newProj, id: other },
+  ]) {
+    const s = linearScope(binding, target, 'handoff');
+    assert.throws(() => s.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [badEntity] }));
+  }
+
+  // 3. Parent UpdateDocument moving doc to another project revokes document + comments (mirrors MONO-828).
+  const s828 = linearScope(binding, target, 'handoff');
+  s828.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  s828.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+  s828.check('UpdateDocument', { document: { id: docId }, title: 'ok' });
+  assert.throws(() => s828.verifyParent('UpdateDocument', { document: { id: docId }, parent: { type: 'Project', id: other } },
+    { ...newDoc, parent: { type: 'Project', id: other } }));
+  assert.throws(() => s828.check('UpdateDocument', { document: { id: docId }, title: 'after revoke' }));
+  assert.throws(() => s828.check('PostComment', { body: 'after revoke', target: { type: 'Document', id: docId } }));
+
+  // 4. Creating mode (Idea) with ListTeams / RetrieveEntities(Team) + CreateProject + RetrieveEntities read-back.
+  for (const readTeam of [
+    s => s.result('ListTeams', { query: 'Q' }, { teams: [{ id: team, key: 'Q', name: 'Q Team' }, { id: other, key: 'X', name: 'Other' }] }),
+    s => s.result('RetrieveEntities', { entities: [{ type: 'Team', id: 'Q' }] }, { entities: [{ id: team, key: 'Q', name: 'Q Team', entityName: 'Team' }] }),
+  ]) {
+    const idea = linearScope(binding, { create: true }, 'idea');
+    assert.throws(() => idea.check('CreateProject', { name: 'New', teams: [{ id: team }] }));
+    readTeam(idea);
+    idea.check('CreateProject', { name: 'New', teams: [{ id: team }] });
+    // CreateProject returns UUID without teams -> follow-up RetrieveEntities proves leadTeam before writes.
+    idea.result('CreateProject', { name: 'New', teams: [{ id: team }] }, { id: project, identifier: record.id, entityName: 'Project' });
+    assert.throws(() => idea.check('CreateProject', { name: 'Second', teams: [{ id: team }] }));
+    assert.throws(() => idea.check('PostComment', { body: 'too early', target: { type: 'Project', id: project } }));
+    idea.result('RetrieveEntities', { entities: [{ type: 'Project', id: project }] }, { entities: [newProj] });
+    idea.check('PostComment', { body: 'idea approved', target: { type: 'Project', id: project } });
+  }
+
+  // 5. Issue-only mode with RetrieveEntities(Issue) including null project.
+  const io = linearScope(binding, { issue: task.id, issueId: issue, projectId: null }, 'orchestrator');
+  io.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [{ ...newIssue, project: null }] });
+  io.check('UpdateIssue', { issue: { id: issue }, title: 'Standalone update' });
+  io.check('PostComment', { body: 'Standalone comment', target: { type: 'Issue', id: issue } });
+  assert.throws(() => io.check('CreateIssue', { title: 'Nope', team: { id: team } }));
+});
+
+test('new Linear MCP tool set: QA windowed comments, PrepareFileUpload/CreateAttachmentFromUpload, verifyReadback, and MONO-826 conflicts', () => {
+  const linear = 'mcp__linear__';
+  const launch = { id: 'launch-new-qa', mainVideo: '/tmp/pass/recording.cast' };
+  const body = 'QA report ' + launch.id;
+  const c1 = '00000000-0000-4000-a000-000000000901';
+  const c2 = '00000000-0000-4000-a000-000000000902';
+  const attId = '00000000-0000-4000-a000-000000000903';
+  const assetUrl = 'https://uploads.linear.app/sample/recording.cast';
+  const uploadRequest = { method: 'PUT', url: 'https://storage.googleapis.com/uploads.linear.app/sample/recording.cast?sig=1', headers: { 'Content-Type': 'application/x-asciicast' } };
+  const newIssue = {
+    id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url,
+    project: { id: project }, team: { id: team }, trashed: false,
+  };
+  const qaTarget = { ...target, issue: task.id, issueId: issue };
+  const s = linearScope(binding, qaTarget, 'qa', launch, () => body);
+
+  // Truncated comments (grep selection) fails closed immediately at result, and hasMore: true cannot satisfy QA comment scan.
+  assert.throws(() => s.result('RetrieveEntities', {
+    entities: [{ type: 'Issue', id: task.id }],
+    selectByType: { Issue: { attachments: true, comments: { grep: 'report' } } },
+  }, { entities: [{ ...newIssue, attachments: [], comments: { page: { offset: 0, hasMore: false, totalCount: 0 }, items: [] } }] }), /неполная страница комментариев/);
+  assert.throws(() => s.check('PostComment', { body, target: { type: 'Issue', id: issue } }));
+
+  s.result('RetrieveEntities', {
+    entities: [{ type: 'Issue', id: task.id }],
+    selectByType: { Issue: { attachments: true } },
+  }, { entities: [{ ...newIssue, attachments: [] }] });
+  s.result('RetrieveEntities', {
+    entities: [{ type: 'Issue', id: issue }],
+    selectByType: { Issue: { attachments: true, comments: true } },
+  }, { entities: [{ ...newIssue, attachments: [], comments: { page: { offset: 0, hasMore: true, totalCount: 2 }, items: [{ id: c1, body: 'unrelated' }] } }] });
+  assert.throws(() => s.check('PostComment', { body, target: { type: 'Issue', id: issue } }));
+
+  // Complete windowed comments (offset 0 -> offset 1, hasMore: false) unlocks PostComment + PrepareFileUpload + CreateAttachmentFromUpload.
+  s.result('RetrieveEntities', {
+    entities: [{ type: 'Issue', id: issue }],
+    selectByType: { Issue: { attachments: true, comments: { offset: 1 } } },
+  }, { entities: [{ ...newIssue, attachments: [], comments: { page: { offset: 1, hasMore: false, totalCount: 2 }, items: [{ id: c2, body: 'unrelated 2' }] } }] });
+  const c3 = '00000000-0000-4000-a000-000000000904';
+  s.check('PostComment', { body, target: { type: 'Issue', id: issue } });
+  s.result('PostComment', { body, target: { type: 'Issue', id: issue } }, { id: c3, body });
+  // Duplicate PostComment is refused.
+  assert.throws(() => s.check('PostComment', { body, target: { type: 'Issue', id: issue } }), /уже опубликован/);
+
+  const prepArgs = { issue: { id: issue }, filename: 'recording.cast', contentType: 'application/x-asciicast', size: 12 };
+  const attachArgs = { issue: { id: issue }, assetUrl, title: 'recording.cast' };
+  s.check('PrepareFileUpload', prepArgs);
+  s.result('PrepareFileUpload', prepArgs, { assetUrl, uploadRequest });
+  assert.doesNotThrow(() => s.checkUpload('recording.cast'));
+  s.check('CreateAttachmentFromUpload', attachArgs);
+  s.result('CreateAttachmentFromUpload', attachArgs, { id: attId, url: assetUrl });
+
+  // verifyReadback confirms RetrieveEntities read-back in both tester and parent logs.
+  const tools = new Set([linear + 'RetrieveEntities', linear + 'CreateAttachmentFromUpload']);
+  const call = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+  const readInput = { entities: [{ type: 'Issue', id: issue }], selectByType: { Issue: { attachments: true, comments: true } } };
+  const readEntity = {
+    entities: [{
+      ...newIssue,
+      attachments: [{ id: attId, title: 'recording.cast', url: assetUrl + '?sig=2' }],
+      comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: c3, body }] },
+    }],
+  };
+  const testerEvents = [
+    { type: 'instruction' },
+    call('up', 'CreateAttachmentFromUpload', attachArgs), okRes('up', { id: attId, url: assetUrl }),
+    call('re', 'RetrieveEntities', readInput), okRes('re', readEntity),
+  ];
+  const parentEvents = [call('p-re', 'RetrieveEntities', readInput), okRes('p-re', readEntity)];
+  assert.doesNotThrow(() => verifyReadback(testerEvents, { commentId: c3, attachmentId: attId, body }, launch, parentEvents, qaTarget));
+
+  // Contradictory parent RetrieveEntities comments (duplicate report) blocks PrepareFileUpload (mirrors MONO-826).
+  const sConflict = linearScope(binding, qaTarget, 'qa', launch, () => body);
+  sConflict.result('RetrieveEntities', readInput, { entities: [{ ...newIssue, attachments: [], comments: [] }] });
+  sConflict.outside('RetrieveEntities', readInput, {
+    entities: [{ ...newIssue, attachments: [], comments: [{ id: c1, body }, { id: c2, body }] }],
+  });
+  assert.throws(() => sConflict.check('PrepareFileUpload', prepArgs), /неоднозначный или изменённый отчёт QA/);
+});
+
+test('mixed Linear MCP tool sets: old read + new write and new read + old write both work cleanly', () => {
+  const docId = '00000000-0000-4000-a000-000000000070';
+  const commentId = '00000000-0000-4000-a000-000000000071';
+  const newProj = {
+    id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url,
+    teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false,
+  };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: 'https://linear.app/test-space/document/mixed', parent: { type: 'Project', id: project } };
+
+  // Direction 1: old read (get_project) -> new writes (PostComment, CreateDocument, UpdateProject).
+  const s1 = linearScope(binding, target, 'handoff');
+  readProject(s1);
+  s1.check('PostComment', { body: 'mixed comment', target: { type: 'Project', id: project } });
+  s1.result('PostComment', { body: 'mixed comment', target: { type: 'Project', id: project } }, { id: commentId, body: 'mixed comment' });
+  s1.check('CreateDocument', { title: 'Mixed Doc', content: '# Mixed', parent: { type: 'Project', id: project } });
+  s1.result('CreateDocument', { title: 'Mixed Doc', content: '# Mixed', parent: { type: 'Project', id: project } }, newDoc);
+  s1.check('UpdateProject', { project: { id: project }, content: [{ type: 'replace', value: '# Body' }] });
+  s1.result('UpdateProject', { project: { id: project }, content: [{ type: 'replace', value: '# Body' }] }, newProj);
+
+  // Direction 2: new read (RetrieveEntities) -> old writes (save_comment, save_document, save_project).
+  const s2 = linearScope(binding, target, 'handoff');
+  s2.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  s2.check('save_comment', { projectId: project, body: 'old write after new read' });
+  s2.result('save_comment', { projectId: project, body: 'old write after new read' }, { id: commentId, body: 'old write after new read' });
+  s2.check('save_document', { project, title: 'Old Doc', content: '# Old' });
+  s2.result('save_document', { project, title: 'Old Doc', content: '# Old' }, { id: docId, url: 'https://linear.app/test-space/document/old', project: { id: project } });
+  s2.check('save_project', { id: project, description: '# Old update' });
+  s2.result('save_project', { id: project, description: '# Old update' }, record);
+});
+
+test('regression(astra-r1 #5): write-result checks reject wrong envelope ({document:...} on UpdateIssue), foreign Document parent.id, and trashed UpdateProject', () => {
+  const otherProject = '00000000-0000-4000-a000-000000000099';
+  const docId = '00000000-0000-4000-a000-000000000075';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: 'https://linear.app/test-space/document/r1-5', parent: { type: 'Project', id: project }, trashed: false };
+
+  // 1. UpdateIssue returning `{ document: ... }` envelope MUST be rejected!
+  const s1 = linearScope(binding, target, 'handoff');
+  s1.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  s1.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+  assert.throws(() => s1.result('UpdateIssue', { issue: { id: issue }, title: 'x' }, { document: newDoc }));
+
+  // 2. UpdateDocument with omitted `a.parent` returning a foreign `parent.id` MUST be rejected!
+  const s2 = linearScope(binding, target, 'handoff');
+  s2.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  s2.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+  assert.throws(() => s2.result('UpdateDocument', { document: { id: docId }, title: 'Moved' }, {
+    id: docId, entityName: 'Document', parent: { type: 'Project', id: otherProject }, trashed: false,
+  }));
+
+  // 3. UpdateProject returning `trashed: true` MUST be rejected!
+  const s3 = linearScope(binding, target, 'handoff');
+  s3.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  assert.throws(() => s3.result('UpdateProject', { project: { id: project }, description: 'x' }, { ...newProj, trashed: true }));
+});
+
+test('regression(astra-r1 #6): generic RetrieveEntities, SearchEntities, and UpdateIssue enforce per-role entity types and parity with old tool lists', () => {
+  const otherId = '00000000-0000-4000-a000-000000000088';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
+
+  // 1. Handoff after project confirmation cannot read Notification/User via RetrieveEntities or SearchEntities (incl. Combined),
+  //    while keeping exact parity for Team status catalog, IssueLabel, and full save_issue-equivalent fields on UpdateIssue.
+  const h = linearScope(binding, target, 'handoff');
+  h.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  h.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+  assert.throws(() => h.check('RetrieveEntities', { entities: [{ type: 'Notification', id: otherId }] }));
+  assert.throws(() => h.check('RetrieveEntities', { entities: [{ type: 'User', id: otherId }] }));
+  assert.throws(() => h.check('SearchEntities', { entityType: 'Notification', queries: ['x'] }));
+  assert.throws(() => h.check('SearchEntities', { entityType: 'Combined', queries: ['x'] }));
+  assert.throws(() => h.check('SearchEntities', { entityType: 'User', queries: ['x'] }));
+  // Team status catalog (issueStates) matches list_issue_statuses parity (including foreign team); bare Team read and Team search stay rejected.
+  assert.doesNotThrow(() => h.check('RetrieveEntities', { entities: [{ type: 'Team', id: otherId }], selectByType: { Team: { issueStates: true } } }));
+  assert.throws(() => h.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }] }));
+  assert.throws(() => h.check('SearchEntities', { entityType: 'Team', queries: ['Q'] }));
+  assert.doesNotThrow(() => h.check('RetrieveEntities', { entities: [{ type: 'IssueLabel', id: otherId }] }));
+  assert.doesNotThrow(() => h.check('SearchEntities', { entityType: 'IssueLabel', queries: ['bug'] }));
+  // UpdateIssue accepts the full save_issue-equivalent field set (title, labels, estimate, assignee, state, description).
+  assert.doesNotThrow(() => h.check('UpdateIssue', {
+    issue: { id: issue }, title: 'Updated', state: { id: 's1' }, assignee: { id: otherId },
+    labels: ['l1'], estimate: 3, description: [{ type: 'replace', value: 'ok' }],
+  }));
+
+  // 2. QA role cannot RetrieveEntities(Project/Notification), SearchEntities, or UpdateIssue.
+  const qa = linearScope(binding, { ...target, issue: task.id, issueId: issue }, 'qa');
+  qa.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+  assert.throws(() => qa.check('RetrieveEntities', { entities: [{ type: 'Project', id: project }] }));
+  assert.throws(() => qa.check('RetrieveEntities', { entities: [{ type: 'Notification', id: otherId }] }));
+  assert.throws(() => qa.check('SearchEntities', { entityType: 'Issue', queries: ['Q-1'] }));
+  assert.throws(() => qa.check('UpdateIssue', { issue: { id: issue }, state: { id: 's1' } }));
+
+  // 3. Scout role stays strictly read-only and blocked from Notification; idea-linear-scout allows ListTeams only while creating.
+  const scout = linearScope(binding, target, 'handoff-linear-scout');
+  scout.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  assert.throws(() => scout.check('RetrieveEntities', { entities: [{ type: 'Notification', id: otherId }] }));
+  assert.throws(() => scout.check('PostComment', { body: 'no', target: { type: 'Project', id: project } }));
+  const ideaScoutCreate = linearScope(binding, { create: true }, 'idea-linear-scout');
+  assert.doesNotThrow(() => ideaScoutCreate.check('ListTeams', { query: 'Q' }));
+  const ideaScoutWork = linearScope(binding, target, 'idea-linear-scout');
+  ideaScoutWork.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  assert.throws(() => ideaScoutWork.check('ListTeams', { query: 'Q' }));
+});
+
+test('regression(astra-r1 #7): QA comment completeness rejects nested comments.select.body grep/limit/offset and replies truncation on both tester and parent reads', () => {
+  const linear = 'mcp__linear__';
+  const launch = { id: 'launch-r1-7', mainVideo: '/tmp/pass/recording.cast' };
+  const body = 'QA report ' + launch.id;
+  const c1 = '00000000-0000-4000-a000-000000000971';
+  const attId = '00000000-0000-4000-a000-000000000972';
+  const assetUrl = 'https://uploads.linear.app/sample/recording.cast';
+  const qaTarget = { ...target, issue: task.id, issueId: issue };
+  const newIssue = {
+    id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url,
+    project: { id: project }, team: { id: team }, trashed: false,
+  };
+  const badCommentSelectors = [
+    { select: { body: { grep: 'report' } } },
+    { select: { body: { limit: 1 } } },
+    { select: { body: { offset: 5 } } },
+    { select: { id: true } },
+    { select: { body: true, replies: { limit: 1 } } },
+    { select: { body: true, replies: { select: { body: { grep: 'x' } } } } },
+  ];
+  for (const badComments of badCommentSelectors) {
+    const s = linearScope(binding, qaTarget, 'qa', launch, () => body);
+    assert.throws(() => s.result('RetrieveEntities', {
+      entities: [{ type: 'Issue', id: issue }],
+      selectByType: { Issue: { attachments: true, comments: badComments } },
+    }, {
+      entities: [{ ...newIssue, attachments: [], comments: { page: { offset: 0, hasMore: false, totalCount: 0 }, items: [] } }],
+    }), /неполная страница комментариев/, JSON.stringify(badComments));
+  }
+
+  // verifyReadback must reject nested body.grep / replies truncation / trashed Issue on BOTH tester and parent reads.
+  const tools = new Set([linear + 'RetrieveEntities', linear + 'CreateAttachmentFromUpload']);
+  const call = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools });
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+  const attachArgs = { issue: { id: issue }, assetUrl, title: 'recording.cast' };
+  const cleanReadInput = { entities: [{ type: 'Issue', id: issue }], selectByType: { Issue: { attachments: true, comments: true } } };
+  const grepReadInput = { entities: [{ type: 'Issue', id: issue }], selectByType: { Issue: { attachments: true, comments: { select: { body: { grep: 'QA' } } } } } };
+  const replyTruncInput = { entities: [{ type: 'Issue', id: issue }], selectByType: { Issue: { attachments: true, comments: { select: { body: true, replies: { limit: 1 } } } } } };
+  const readPayload = {
+    entities: [{
+      ...newIssue,
+      attachments: [{ id: attId, title: 'recording.cast', url: assetUrl }],
+      comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: c1, body }] },
+    }],
+  };
+  const trashedPayload = {
+    entities: [{ ...readPayload.entities[0], trashed: true }],
+  };
+  const makeTester = (readIn, payload) => [
+    { type: 'instruction' },
+    call('up', 'CreateAttachmentFromUpload', attachArgs), okRes('up', { id: attId, url: assetUrl }),
+    call('re', 'RetrieveEntities', readIn), okRes('re', payload),
+  ];
+  const makeParent = (readIn, payload) => [call('p-re', 'RetrieveEntities', readIn), okRes('p-re', payload)];
+
+  // Tester grep-filtered body -> rejected.
+  assert.throws(() => verifyReadback(makeTester(grepReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(cleanReadInput, readPayload), qaTarget));
+  // Parent grep-filtered body -> rejected.
+  assert.throws(() => verifyReadback(makeTester(cleanReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(grepReadInput, readPayload), qaTarget));
+  // Parent truncated replies -> rejected.
+  assert.throws(() => verifyReadback(makeTester(cleanReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(replyTruncInput, readPayload), qaTarget));
+  // Parent trashed Issue -> rejected.
+  assert.throws(() => verifyReadback(makeTester(cleanReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(cleanReadInput, trashedPayload), qaTarget));
+  // Clean reads on both -> passes.
+  assert.doesNotThrow(() => verifyReadback(makeTester(cleanReadInput, readPayload), { commentId: c1, attachmentId: attId, body }, launch, makeParent(cleanReadInput, readPayload), qaTarget));
+});
+
+test('regression(astra-r2 #5): title-only UpdateDocument rejects parent:null and silent Issue reparenting, allows explicit move, and UpdateIssue rejects ambiguous {issue,document} wrapper', () => {
+  const docId = '00000000-0000-4000-a000-000000000575';
+  const docUrl = 'https://linear.app/test-space/document/r2-5';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false };
+
+  const s = linearScope(binding, target, 'handoff');
+  s.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  s.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+  s.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+
+  // 1. Title-only UpdateDocument returning parent: null MUST throw.
+  assert.throws(() => s.result('UpdateDocument', { document: { id: docId }, title: 'Detached' }, {
+    id: docId, entityName: 'Document', url: docUrl, parent: null, trashed: false,
+  }));
+
+  // 2. Title-only UpdateDocument silently reparented to a same-project Issue MUST throw.
+  assert.throws(() => s.result('UpdateDocument', { document: { id: docId }, title: 'Silent move' }, {
+    id: docId, entityName: 'Document', url: docUrl, parent: { type: 'Issue', id: issue }, trashed: false,
+  }));
+
+  // 3. Title-only UpdateDocument keeping its original Project parent passes.
+  assert.doesNotThrow(() => s.result('UpdateDocument', { document: { id: docId }, title: 'Same parent' }, {
+    id: docId, entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false,
+  }));
+
+  // 4. Explicit move UpdateDocument({ document, parent: { type: 'Issue', id: issue } }) matches old save_document parity and updates tracked parent.
+  assert.doesNotThrow(() => s.check('UpdateDocument', { document: { id: docId }, parent: { type: 'Issue', id: issue } }));
+  assert.doesNotThrow(() => s.result('UpdateDocument', { document: { id: docId }, parent: { type: 'Issue', id: issue } }, {
+    id: docId, entityName: 'Document', url: docUrl, parent: { type: 'Issue', id: issue }, trashed: false,
+  }));
+  // After explicit move to Issue, a follow-up title-only edit keeps Issue parent and rejects silent move back to Project.
+  assert.doesNotThrow(() => s.result('UpdateDocument', { document: { id: docId }, title: 'Still on issue' }, {
+    id: docId, entityName: 'Document', url: docUrl, parent: { type: 'Issue', id: issue }, trashed: false,
+  }));
+  assert.throws(() => s.result('UpdateDocument', { document: { id: docId }, title: 'Silent revert' }, {
+    id: docId, entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false,
+  }));
+
+  // 5. UpdateIssue returning ambiguous `{ issue, document }` wrapper MUST throw.
+  assert.throws(() => s.result('UpdateIssue', { issue: { id: issue }, title: 'Ambiguous' }, {
+    issue: newIssue,
+    document: newDoc,
+  }));
+});
+
+test('regression(astra-r2 #6): Notification read parity for orchestrator while stage and scout reject Notification via replay without reference bypass', () => {
+  const linear = 'mcp__linear__';
+  const notifId = '00000000-0000-4000-a000-000000000601';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const bundle = { binding, mode: 'work' };
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+
+  // 1. Orchestrator matches old d24d252e get_notifications parity before and after confirmation.
+  const orch = linearScope(binding, target, 'orchestrator');
+  assert.equal(orch.reference('RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }), true);
+  assert.doesNotThrow(() => orch.check('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }));
+  orch.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  assert.doesNotThrow(() => orch.check('RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }));
+  const orchTools = new Set([linear + 'RetrieveEntities']);
+  const oUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: orchTools });
+  assert.doesNotThrow(() => replay([
+    oUse('n0', 'RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }),
+    okRes('n0', { entities: [{ id: notifId, entityName: 'Notification' }] }),
+    oUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    okRes('gp', { entities: [newProj] }),
+  ], { target, id: 'orchestrator', read: 'gp', bundle, complete: true }));
+
+  // 2. Stage (handoff) and scout (handoff-linear-scout) MUST NOT bypass via reference -> outside before OR after confirmation.
+  for (const roleId of ['handoff', 'handoff-linear-scout']) {
+    const scope = linearScope(binding, target, roleId);
+    assert.equal(scope.reference('RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }), false, `${roleId} before confirm`);
+    assert.equal(scope.reference('SearchEntities', { entityType: 'Notification', queries: ['x'] }), false, `${roleId} search before confirm`);
+    assert.throws(() => scope.check('RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }));
+    scope.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+    assert.equal(scope.reference('RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }), false, `${roleId} after confirm`);
+    assert.equal(scope.reference('SearchEntities', { entityType: 'Notification', queries: ['x'] }), false, `${roleId} search after confirm`);
+    assert.throws(() => scope.check('RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }));
+
+    const roleDef = { tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'SearchEntities'], optionalTools: [] };
+    const rTools = new Set(roleDef.tools);
+    const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
+    // Pre-confirmation Notification call in replay() MUST throw instead of sliding into reference -> outside.
+    assert.throws(() => replay([
+      { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+      { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+      rUse('n0', 'RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }),
+      okRes('n0', { entities: [{ id: notifId, entityName: 'Notification' }] }),
+      rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+      okRes('gp', { entities: [newProj] }),
+    ], { target, id: roleId, role: roleDef, bundle }), /не разрешён|цель/u, `${roleId} replay pre-confirm`);
+    // Post-confirmation Notification call in replay() MUST also throw.
+    assert.throws(() => replay([
+      { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+      { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+      rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+      okRes('gp', { entities: [newProj] }),
+      rUse('n1', 'RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }),
+      okRes('n1', { entities: [{ id: notifId, entityName: 'Notification' }] }),
+    ], { target, id: roleId, role: roleDef, bundle }), /не разрешён/u, `${roleId} replay post-confirm`);
+  }
+});
+
+test('regression(astra-r3 #5): UpdateDocument rejects parentDocument:null and CreateDocument validates container parent and parentDocument independently', () => {
+  const docId = '00000000-0000-4000-a000-000000000351';
+  const unknownDocId = '00000000-0000-4000-a000-000000000352';
+  const docUrl = 'https://linear.app/test-space/document/r3-5';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false };
+
+  const s = linearScope(binding, target, 'handoff');
+  s.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  s.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+
+  // 1. UpdateDocument({ document: { id: D }, parentDocument: null }) MUST be rejected (matching main save_document parentDocument: null).
+  assert.throws(() => s.check('save_document', { id: docId, parentDocument: null }));
+  assert.throws(() => s.check('UpdateDocument', { document: { id: docId }, parentDocument: null }));
+
+  // 2. CreateDocument with only parentDocument (no container parent) MUST be rejected (matching main save_document({ parentDocument: D, title: 'X' })).
+  assert.throws(() => s.check('save_document', { parentDocument: docId, title: 'X' }));
+  assert.throws(() => s.check('CreateDocument', { parentDocument: { id: docId }, title: 'X' }));
+
+  // 3. Control: CreateDocument with BOTH container parent AND known parentDocument MUST pass (matching main save_document({ project: P, parentDocument: D, title: 'X' })).
+  assert.doesNotThrow(() => s.check('save_document', { project, parentDocument: docId, title: 'X' }));
+  assert.doesNotThrow(() => s.check('CreateDocument', { parent: { type: 'Project', id: project }, parentDocument: { id: docId }, title: 'X' }));
+
+  // 4. CreateDocument with valid container parent + unknown parentDocument MUST be rejected.
+  assert.throws(() => s.check('CreateDocument', { parent: { type: 'Project', id: project }, parentDocument: { id: unknownDocId }, title: 'X' }));
+});
+
+test('regression(astra-r3 Removal 4): Team read vs issue-status catalog parity on stages and scouts (both linearScope and replay)', () => {
+  const linear = 'mcp__linear__';
+  const foreignTeam = '00000000-0000-4000-a000-000000000341';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const bundle = { binding, mode: 'work' };
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+
+  for (const roleId of ['handoff', 'handoff-linear-scout']) {
+    const s = linearScope(binding, target, roleId);
+    s.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+
+    // Astra input 1 (wider on previous HEAD): RetrieveEntities(Team T, selectByType: { Team: { private: true } }) MUST be rejected.
+    assert.throws(() => s.check('RetrieveEntities', {
+      entities: [{ type: 'Team', id: team }],
+      selectByType: { Team: { private: true } },
+    }), /не разрешён/u, `${roleId} Team private field rejected`);
+    // Bare Team read (default summary) is also rejected after confirmation.
+    assert.throws(() => s.check('RetrieveEntities', {
+      entities: [{ type: 'Team', id: team }],
+    }), /не разрешён/u, `${roleId} bare Team read rejected`);
+
+    // Astra input 2 (stricter on previous HEAD) + control: status catalog read for foreign team F passes, matching main list_issue_statuses({ team: F }).
+    assert.doesNotThrow(() => s.check('list_issue_statuses', { team: foreignTeam }), `${roleId} old list_issue_statuses(F)`);
+    assert.doesNotThrow(() => s.check('RetrieveEntities', {
+      entities: [{ type: 'Team', id: foreignTeam }],
+      selectByType: { Team: { issueStates: true } },
+    }), `${roleId} new Team issueStates(F)`);
+    assert.doesNotThrow(() => s.check('RetrieveEntities', {
+      entities: [{ type: 'Team', id: foreignTeam }],
+      selectByType: { Team: { issueStates: true, key: true, name: true } },
+    }), `${roleId} new Team issueStates+key+name(F)`);
+  }
+
+  // Verify via replay() for handoff-linear-scout as well (no reference bypass for Team private: true).
+  const roleDef = { tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'list_issue_statuses'], optionalTools: [] };
+  const rTools = new Set(roleDef.tools);
+  const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
+  assert.throws(() => replay([
+    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    okRes('gp', { entities: [newProj] }),
+    rUse('tm', 'RetrieveEntities', { entities: [{ type: 'Team', id: team }], selectByType: { Team: { private: true } } }),
+    okRes('tm', { entities: [{ id: team, entityName: 'Team', private: true }] }),
+  ], { target, id: 'handoff-linear-scout', role: roleDef, bundle }), /не разрешён/u);
+
+  assert.doesNotThrow(() => replay([
+    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    okRes('gp', { entities: [newProj] }),
+    rUse('st', 'RetrieveEntities', { entities: [{ type: 'Team', id: foreignTeam }], selectByType: { Team: { issueStates: true } } }),
+    okRes('st', { entities: [{ id: foreignTeam, entityName: 'Team', issueStates: [{ id: 's1', name: 'Todo' }] }] }),
+  ], { target, id: 'handoff-linear-scout', role: roleDef, bundle, complete: true }));
+});
+
+test('regression(astra-r3 Removal 6): design-paper-linear-scout resolves as scout, scouts reject Team search, and idea rejects Team/ListTeams after project confirm', () => {
+  const linear = 'mcp__linear__';
+  const initId = '00000000-0000-4000-a000-000000000361';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
+  const bundle = { binding, mode: 'work' };
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+
+  // 1. design-paper-linear-scout MUST resolve as scout (NOT design): Initiative + ProjectUpdates allowed, IssueLabel search rejected.
+  const ds = linearScope(binding, target, 'design-paper-linear-scout');
+  ds.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  assert.doesNotThrow(() => ds.check('get_initiative', { id: initId }));
+  assert.doesNotThrow(() => ds.check('get_status_updates', { type: 'project', project }));
+  assert.doesNotThrow(() => ds.check('RetrieveEntities', { entities: [{ type: 'Initiative', id: initId }] }));
+  assert.doesNotThrow(() => ds.check('ListProjectUpdates', { parent: { type: 'Project', id: project } }));
+  assert.throws(() => ds.check('list_issue_labels', { team }));
+  assert.throws(() => ds.check('SearchEntities', { entityType: 'IssueLabel', queries: ['bug'] }));
+
+  // 2. Handoff and Idea scouts MUST reject SearchEntities(Team) in both linearScope and replay().
+  for (const scoutId of ['handoff-linear-scout', 'idea-linear-scout']) {
+    const sc = linearScope(binding, target, scoutId);
+    sc.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+    assert.throws(() => sc.check('SearchEntities', { entityType: 'Team', queries: ['team'] }), /не разрешён/u, `${scoutId} SearchEntities(Team)`);
+    const roleDef = { tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'SearchEntities', linear + 'ListTeams'], optionalTools: [] };
+    const rTools = new Set(roleDef.tools);
+    const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
+    assert.throws(() => replay([
+      { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+      { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+      rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+      okRes('gp', { entities: [newProj] }),
+      rUse('st', 'SearchEntities', { entityType: 'Team', queries: ['team'] }),
+      okRes('st', { entities: [] }),
+    ], { target, id: scoutId, role: roleDef, bundle }), /не разрешён/u, `${scoutId} replay SearchEntities(Team)`);
+  }
+
+  // 3. Idea after confirming an existing project MUST reject get_team, ListTeams, and RetrieveEntities(Team).
+  const ideaWork = linearScope(binding, target, 'idea');
+  ideaWork.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  assert.throws(() => ideaWork.check('get_team', { query: 'Q' }));
+  assert.throws(() => ideaWork.check('ListTeams', { query: 'Q' }));
+  assert.throws(() => ideaWork.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }] }));
+  assert.throws(() => ideaWork.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }], selectByType: { Team: { issueStates: true } } }));
+
+  // 4. Control: Idea in creating mode STILL allows get_team, ListTeams, and RetrieveEntities(Team) for our team.
+  const ideaCreate = linearScope(binding, { create: true }, 'idea');
+  assert.doesNotThrow(() => ideaCreate.check('get_team', { query: 'Q' }));
+  assert.doesNotThrow(() => ideaCreate.check('ListTeams', { query: 'Q' }));
+  assert.doesNotThrow(() => ideaCreate.check('RetrieveEntities', { entities: [{ type: 'Team', id: 'Q' }] }));
+});
+
+test('regression(astra-r3 Removal 7): issueOnly UpdateIssue rejects parent:null (parity with main save_issue parentId:null)', () => {
+  const newIssue = {
+    id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url,
+    project: null, team: { id: team }, trashed: false,
+  };
+  const io = linearScope(binding, { issue: task.id, issueId: issue, projectId: null }, 'orchestrator');
+  io.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+
+  // Astra input: both save_issue({ id: I, parentId: null }) and UpdateIssue({ issue: { id: I }, parent: null }) MUST be rejected.
+  assert.throws(() => io.check('save_issue', { id: issue, parentId: null }));
+  assert.throws(() => io.check('UpdateIssue', { issue: { id: issue }, parent: null }));
+
+  // Control: known issue UUID as parent still passes both old and new forms.
+  assert.doesNotThrow(() => io.check('save_issue', { id: issue, parentId: issue }));
+  assert.doesNotThrow(() => io.check('UpdateIssue', { issue: { id: issue }, parent: { id: issue } }));
+});
+
+test('regression(astra-r3 Extra P1): URL/workspace and project-membership proofs remain mandatory on reads and minimal write results require full read-back', () => {
+  const linear = 'mcp__linear__';
+  const docId = '00000000-0000-4000-a000-000000000391';
+  const otherProj = '00000000-0000-4000-a000-000000000399';
+  const docUrl = 'https://linear.app/test-space/document/r3-p1';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team }], trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false };
+  const bundle = { binding, mode: 'work' };
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+
+  // 1. Project RetrieveEntities without URL MUST be rejected (matching main get_project without url).
+  const sProj = linearScope(binding, target, 'handoff');
+  assert.throws(() => sProj.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, {
+    entities: [{ id: project, type: 'Project', entityName: 'Project', identifier: record.id, teams: [{ id: team }], trashed: false }],
+  }));
+
+  // 2. Issue RetrieveEntities without URL MUST be rejected (matching main get_issue without url).
+  const sIss = linearScope(binding, target, 'handoff');
+  sIss.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  assert.throws(() => sIss.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, {
+    entities: [{ id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, project: { id: project }, team: { id: team }, trashed: false }],
+  }));
+
+  // 3. UpdateIssue returning result without `project` (or only type+UUID): call itself is NOT refused,
+  //    but scope stays unready and refuses next write / completion until a full RetrieveEntities confirms project+team+url.
+  for (const minimalIssueResult of [
+    { type: 'Issue', id: issue, identifier: task.id, team: { id: team }, url: task.url },
+    { type: 'Issue', id: issue },
+  ]) {
+    const s = linearScope(binding, target, 'handoff');
+    s.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+    s.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+    assert.doesNotThrow(() => s.result('UpdateIssue', { issue: { id: issue }, title: 'Renamed' }, minimalIssueResult));
+    assert.equal(s.ready(), false, 'UpdateIssue without full proof leaves scope unready');
+    assert.throws(() => s.check('PostComment', { body: 'before confirm', target: { type: 'Project', id: project } }), /Перечитайте созданную задачу/);
+    // Full RetrieveEntities read-back confirms membership and unlocks scope without repeating the write.
+    assert.doesNotThrow(() => s.result('RetrieveEntities', {
+      entities: [{ type: 'Issue', id: issue }],
+      selectByType: { Issue: { project: true, team: true, url: true } },
+    }, { entities: [newIssue] }));
+    assert.equal(s.ready(), true);
+    assert.doesNotThrow(() => s.check('PostComment', { body: 'after confirm', target: { type: 'Project', id: project } }));
+  }
+
+  // If the follow-up read-back for a pending UpdateIssue reveals a foreign project, it MUST throw!
+  const sForeign = linearScope(binding, target, 'handoff');
+  sForeign.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  sForeign.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+  sForeign.result('UpdateIssue', { issue: { id: issue }, title: 'Moved' }, { type: 'Issue', id: issue });
+  assert.throws(() => sForeign.result('RetrieveEntities', { entities: [{ type: 'Issue', id: issue }] }, {
+    entities: [{ ...newIssue, project: { id: otherProj } }],
+  }));
+
+  // 4. UpdateDocument returning result without URL: call itself is NOT refused, but scope stays unready
+  //    until a full RetrieveEntities(Document) with local url + parent confirms it (verified via replay complete:true too).
+  const roleDef = { tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'UpdateDocument'], optionalTools: [] };
+  const rTools = new Set(roleDef.tools);
+  const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
+  const baseDocEvents = [
+    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    okRes('gp', { entities: [newProj] }),
+    rUse('gd', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }),
+    okRes('gd', { entities: [newDoc] }),
+    rUse('ud', 'UpdateDocument', { document: { id: docId }, title: 'New title' }),
+    okRes('ud', { id: docId, entityName: 'Document', title: 'New title', parent: { type: 'Project', id: project } }),
+  ];
+  assert.throws(() => replay(baseDocEvents, { target, id: 'handoff', role: roleDef, bundle, complete: true }), /нет успешного чтения или завершения записи Linear/);
+  assert.doesNotThrow(() => replay([
+    ...baseDocEvents,
+    rUse('gd2', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }], selectByType: { Document: { url: true, parent: true } } }),
+    okRes('gd2', { entities: [newDoc] }),
+  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
+
+  // 5. Control: full UpdateIssue and UpdateDocument results with url + membership pass immediately without needing an extra read.
+  const sFull = linearScope(binding, target, 'handoff');
+  sFull.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  sFull.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+  sFull.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+  sFull.result('UpdateIssue', { issue: { id: issue }, title: 'Full' }, newIssue);
+  assert.equal(sFull.ready(), true);
+  sFull.result('UpdateDocument', { document: { id: docId }, title: 'Full' }, newDoc);
+  assert.equal(sFull.ready(), true);
+});
+
+test('regression(astra-r4 P1.3): create-mode ListTeams requires query equal to T or Q (rejects unfiltered ListTeams)', () => {
+  const other = '00000000-0000-4000-a000-000000000431';
+  const teamsResp = { teams: [{ id: team, key: 'Q', type: 'Team' }, { id: other, key: 'X', type: 'Team' }] };
+
+  for (const roleId of ['idea-linear-scout', 'idea']) {
+    const s = linearScope(binding, { create: true }, roleId);
+    // Main control: get_team({}) is rejected, get_team({ query: 'Q' }) / get_team({ query: T }) pass.
+    assert.throws(() => s.check('get_team', {}), `${roleId} get_team({})`);
+    assert.doesNotThrow(() => s.check('get_team', { query: 'Q' }), `${roleId} get_team(Q)`);
+    assert.doesNotThrow(() => s.check('get_team', { query: team }), `${roleId} get_team(T)`);
+
+    // Astra inputs: unfiltered ListTeams({}) and ListTeams({ select: { private: true } }) MUST be rejected!
+    assert.throws(() => s.check('ListTeams', {}), `${roleId} ListTeams({})`);
+    assert.throws(() => s.check('ListTeams', { select: { private: true } }), `${roleId} ListTeams({select})`);
+    assert.throws(() => s.check('ListTeams', { query: 'OTHER' }), `${roleId} ListTeams(OTHER)`);
+    assert.throws(() => s.result('ListTeams', {}, teamsResp), `${roleId} ListTeams({}) result`);
+
+    // Control: ListTeams with query equal to Q or T passes and confirms the team.
+    assert.doesNotThrow(() => s.check('ListTeams', { query: 'Q' }), `${roleId} ListTeams(Q)`);
+    assert.doesNotThrow(() => s.check('ListTeams', { query: team }), `${roleId} ListTeams(T)`);
+    assert.doesNotThrow(() => s.result('ListTeams', { query: 'Q' }, teamsResp), `${roleId} ListTeams(Q) result`);
+    assert.equal(s.ready(), true);
+  }
+});
+
+test('regression(astra-r4 P1.4): write results carrying all main-required proofs do not enter pending', () => {
+  const linear = 'mcp__linear__';
+  const docId = '00000000-0000-4000-a000-000000000441';
+  const newDocId = '00000000-0000-4000-a000-000000000442';
+  const foreignTeam = '00000000-0000-4000-a000-000000000449';
+  const docUrl = 'https://linear.app/test-space/document/r4-p14';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team }], trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false };
+  const bundle = { binding, mode: 'work' };
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+
+  // 1. Main control: save_issue({ id: I, title: 'X' }) -> { uuid: I, id: 'Q-1', projectId: P, url: U } (no teamId)
+  //    and save_document -> { id: D, url: U } (no projectId) pass and allow immediate PostComment / save_comment.
+  const sMain = linearScope(binding, target, 'handoff');
+  readProject(sMain);
+  sMain.result('get_issue', { id: task.id }, task);
+  sMain.result('get_document', { id: docId }, { id: docId, url: docUrl, projectId: project });
+  sMain.result('save_issue', { id: issue, title: 'X' }, { uuid: issue, id: task.id, projectId: project, url: task.url });
+  assert.equal(sMain.ready(), true);
+  sMain.result('save_document', { project, title: 'New' }, { id: newDocId, url: docUrl });
+  sMain.result('save_document', { id: docId, title: 'Upd' }, { id: docId, url: docUrl });
+  assert.equal(sMain.ready(), true);
+  assert.doesNotThrow(() => sMain.check('save_comment', { projectId: project, body: 'ok' }));
+
+  // 2. Astra input 1: UpdateIssue -> { type: 'Issue', id: I, identifier: 'Q-1', project: { id: P }, url: U } (no team) -> NO pending!
+  const sIss = linearScope(binding, target, 'handoff');
+  sIss.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  sIss.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+  assert.doesNotThrow(() => sIss.result('UpdateIssue', { issue: { id: issue }, title: 'X' }, {
+    type: 'Issue', id: issue, identifier: task.id, project: { id: project }, url: task.url,
+  }));
+  assert.equal(sIss.ready(), true, 'UpdateIssue with id+identifier+project+url (no team) must NOT enter pending');
+  assert.doesNotThrow(() => sIss.check('PostComment', { body: 'next', target: { type: 'Project', id: project } }));
+  // Foreign team when present STILL throws immediately!
+  assert.throws(() => sIss.result('UpdateIssue', { issue: { id: issue }, title: 'Bad team' }, {
+    type: 'Issue', id: issue, identifier: task.id, project: { id: project }, team: { id: foreignTeam }, url: task.url,
+  }));
+
+  // 3. Astra input 2: CreateDocument and UpdateDocument -> { id: D, type: 'Document', url: U } (no parent) -> NO pending!
+  const roleDef = {
+    tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'CreateDocument', linear + 'UpdateDocument', linear + 'PostComment'],
+    optionalTools: [],
+  };
+  const rTools = new Set(roleDef.tools);
+  const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
+  assert.doesNotThrow(() => replay([
+    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    okRes('gp', { entities: [newProj] }),
+    rUse('gd', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }),
+    okRes('gd', { entities: [newDoc] }),
+    rUse('cd', 'CreateDocument', { title: 'Created', content: '# C', parent: { type: 'Project', id: project } }),
+    okRes('cd', { id: newDocId, type: 'Document', url: docUrl }),
+    rUse('ud', 'UpdateDocument', { document: { id: docId }, title: 'Updated' }),
+    okRes('ud', { id: docId, type: 'Document', url: docUrl }),
+    rUse('pc', 'PostComment', { body: 'done', target: { type: 'Project', id: project } }),
+    okRes('pc', { id: '00000000-0000-4000-a000-000000000443', body: 'done' }),
+  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
+});
+
+test('regression(astra-r4 P1.5): multi-team Project with teams:[T,F] and leadTeam:F passes read and UpdateProject', () => {
+  const otherTeam = '00000000-0000-4000-a000-000000000459';
+  const multiTeamProj = {
+    id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url,
+    teams: [{ id: team }, { id: otherTeam }], leadTeam: { id: otherTeam }, trashed: false,
+  };
+
+  // Main control: save_project with teams:[T,F] and leadTeam:F passes.
+  const sOld = linearScope(binding, target, 'handoff');
+  sOld.result('get_project', { query: record.id }, { ...record, teams: [{ id: team }, { id: otherTeam }], leadTeam: { id: otherTeam } });
+  assert.doesNotThrow(() => sOld.result('save_project', { id: project, name: 'Renamed' }, {
+    ...record, teams: [{ id: team }, { id: otherTeam }], leadTeam: { id: otherTeam },
+  }));
+
+  // Astra input: RetrieveEntities + UpdateProject with teams:[T,F] and leadTeam:F MUST pass!
+  const sNew = linearScope(binding, target, 'handoff');
+  assert.doesNotThrow(() => sNew.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [multiTeamProj] }));
+  assert.doesNotThrow(() => sNew.result('UpdateProject', { project: { id: project }, name: 'Renamed' }, multiTeamProj));
+  assert.equal(sNew.ready(), true);
+  // Outside parent observation with multi-team project + foreign leadTeam also passes.
+  assert.doesNotThrow(() => sNew.outside('UpdateProject', { project: { id: project }, name: 'Renamed' }, multiTeamProj));
+
+  // Negative controls: explicit teams:[F] (missing T) on UpdateProject and initial read with only leadTeam:F STILL fail!
+  assert.throws(() => sNew.result('UpdateProject', { project: { id: project }, name: 'Bad' }, {
+    ...multiTeamProj, teams: [{ id: otherTeam }],
+  }));
+  const sBadRead = linearScope(binding, target, 'handoff');
+  assert.throws(() => sBadRead.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, {
+    entities: [{
+      id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url,
+      leadTeam: { id: otherTeam }, trashed: false,
+    }],
+  }));
+});
+
+test('regression(astra-r4 P1.6): old get_document showing projectId P cannot clear pending Issue-parent move', () => {
+  const linear = 'mcp__linear__';
+  const docId = '00000000-0000-4000-a000-000000000461';
+  const docUrl = 'https://linear.app/test-space/document/r4-p16';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team }], trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false };
+  const bundle = { binding, mode: 'work' };
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+
+  // Astra input: UpdateDocument moves D to Issue I returning { type: 'Document', id: D } (pending Issue I).
+  // A later old get_document({ id: D }) -> { id: D, projectId: P, url: U } MUST fail and MUST NOT clear pending!
+  const sOldRead = linearScope(binding, target, 'handoff');
+  sOldRead.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  sOldRead.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+  sOldRead.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+  sOldRead.result('UpdateDocument', { document: { id: docId }, parent: { type: 'Issue', id: issue } }, { type: 'Document', id: docId });
+  assert.equal(sOldRead.ready(), false);
+  assert.throws(() => sOldRead.result('get_document', { id: docId }, { id: docId, projectId: project, url: docUrl }));
+  assert.equal(sOldRead.ready(), false, 'old get_document with projectId P must NOT clear pending Issue move');
+
+  // Same check via replay(..., { complete: true }): mixed journal with old get_document(projectId: P) fails.
+  const roleDef = {
+    tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'UpdateDocument', linear + 'get_document'],
+    optionalTools: [],
+  };
+  const rTools = new Set(roleDef.tools);
+  const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
+  const baseEvents = [
+    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    okRes('gp', { entities: [newProj] }),
+    rUse('gi', 'RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }),
+    okRes('gi', { entities: [newIssue] }),
+    rUse('gd', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }),
+    okRes('gd', { entities: [newDoc] }),
+    rUse('ud', 'UpdateDocument', { document: { id: docId }, parent: { type: 'Issue', id: issue } }),
+    okRes('ud', { type: 'Document', id: docId }),
+  ];
+  assert.throws(() => replay([
+    ...baseEvents,
+    rUse('gd-old', 'get_document', { id: docId }),
+    okRes('gd-old', { id: docId, projectId: project, url: docUrl }),
+  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
+
+  // Control 1: RetrieveEntities(Document) proving parent Issue I + url clears pending and completes replay.
+  assert.doesNotThrow(() => replay([
+    ...baseEvents,
+    rUse('gd-new', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }], selectByType: { Document: { url: true, parent: true } } }),
+    okRes('gd-new', { entities: [{ id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Issue', id: issue }, trashed: false }] }),
+  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
+
+  // Control 2: old get_document proving issueId I + url ALSO clears pending and completes replay.
+  assert.doesNotThrow(() => replay([
+    ...baseEvents,
+    rUse('gd-old-ok', 'get_document', { id: docId }),
+    okRes('gd-old-ok', { id: docId, projectId: null, issueId: issue, url: docUrl }),
+  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
+});
+
+test('regression(astra-r5 P1.5): confirmed multi-team project rename returning leadTeam:F without teams passes in both result and outside', () => {
+  const otherTeam = '00000000-0000-4000-a000-000000000559';
+  const multiTeamProj = {
+    id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url,
+    teams: [{ id: team }, { id: otherTeam }], leadTeam: { id: otherTeam }, trashed: false,
+  };
+
+  // Main control: save_project rename returning { uuid, id, url, leadTeam: { id: F } } without teams passes.
+  const sOld = linearScope(binding, target, 'handoff');
+  sOld.result('get_project', { query: record.id }, { ...record, teams: [{ id: team }, { id: otherTeam }], leadTeam: { id: otherTeam } });
+  assert.doesNotThrow(() => sOld.result('save_project', { id: project, name: 'Renamed' }, {
+    uuid: project, id: record.id, url: record.url, leadTeam: { id: otherTeam },
+  }));
+
+  // Astra input: UpdateProject rename returning { type: 'Project', id: P, identifier, url, leadTeam: { id: F } }
+  // without teams MUST pass in both result() and outside()!
+  const sNew = linearScope(binding, target, 'handoff');
+  sNew.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [multiTeamProj] });
+  const renameResp = { type: 'Project', id: project, identifier: record.id, url: record.url, leadTeam: { id: otherTeam } };
+  assert.doesNotThrow(() => sNew.result('UpdateProject', { project: { id: project }, name: 'Renamed' }, renameResp));
+  assert.equal(sNew.ready(), true);
+  assert.doesNotThrow(() => sNew.outside('UpdateProject', { project: { id: project }, name: 'Renamed' }, renameResp));
+
+  // Negative control: explicit teams: [{ id: F }] (missing T) still fails in both result() and outside().
+  assert.throws(() => sNew.result('UpdateProject', { project: { id: project }, name: 'Bad' }, { ...renameResp, teams: [{ id: otherTeam }] }));
+  assert.throws(() => sNew.outside('UpdateProject', { project: { id: project }, name: 'Bad' }, { ...renameResp, teams: [{ id: otherTeam }] }));
+});
+
+test('regression(astra-r5 P1.6): old get_document rejects trashed and wrong-type responses before clearing pendingDocuments', () => {
+  const linear = 'mcp__linear__';
+  const docId = '00000000-0000-4000-a000-000000000561';
+  const docUrl = 'https://linear.app/test-space/document/r5-p16';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team }], trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false };
+  const bundle = { binding, mode: 'work' };
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+
+  const roleDef = {
+    tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'UpdateDocument', linear + 'get_document'],
+    optionalTools: [],
+  };
+  const rTools = new Set(roleDef.tools);
+  const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
+  const baseEvents = [
+    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    okRes('gp', { entities: [newProj] }),
+    rUse('gi', 'RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }),
+    okRes('gi', { entities: [newIssue] }),
+    rUse('gd', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }),
+    okRes('gd', { entities: [newDoc] }),
+    rUse('ud', 'UpdateDocument', { document: { id: docId }, parent: { type: 'Issue', id: issue } }),
+    okRes('ud', { type: 'Document', id: docId }),
+  ];
+
+  // Astra inputs: trashed:true and type:'Issue' on old get_document MUST throw and MUST NOT clear pending or allow a follow-up UpdateDocument!
+  for (const [label, badOldDoc] of [
+    ['trashed', { id: docId, projectId: null, issueId: issue, url: docUrl, trashed: true }],
+    ['wrong-type', { id: docId, projectId: null, issueId: issue, url: docUrl, type: 'Issue' }],
+  ]) {
+    const s = linearScope(binding, target, 'handoff');
+    s.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+    s.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+    s.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+    s.result('UpdateDocument', { document: { id: docId }, parent: { type: 'Issue', id: issue } }, { type: 'Document', id: docId });
+    assert.throws(() => s.result('get_document', { id: docId }, badOldDoc), `linearScope ${label}`);
+    assert.equal(s.ready(), false, `pending must stay active after ${label}`);
+
+    assert.throws(() => replay([
+      ...baseEvents,
+      rUse('gd-bad', 'get_document', { id: docId }),
+      okRes('gd-bad', badOldDoc),
+      rUse('ud2', 'UpdateDocument', { document: { id: docId }, title: 'Moved' }),
+      okRes('ud2', { id: docId, type: 'Document', url: docUrl }),
+    ], { target, id: 'handoff', role: roleDef, bundle, complete: true }), `replay ${label}`);
+  }
+
+  // Control: active Document response on old get_document (and RetrieveEntities) clears pending and allows follow-up UpdateDocument.
+  assert.doesNotThrow(() => replay([
+    ...baseEvents,
+    rUse('gd-ok', 'get_document', { id: docId }),
+    okRes('gd-ok', { id: docId, projectId: null, issueId: issue, url: docUrl }),
+    rUse('ud2', 'UpdateDocument', { document: { id: docId }, title: 'Moved' }),
+    okRes('ud2', { id: docId, type: 'Document', url: docUrl }),
+  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
+});
+
+test('live default RetrieveEntities shape gives actionable selectByType refusal, and selected shape passes', () => {
+  // Real live default RetrieveEntities sample from ~/.mono-agent-workflow/research/linear-new-mcp-tools-20261222.md:
+  // contains id, identifier, leadTeam, status, description, trashed — NO url and NO teams.
+  const liveTeam = '801d9954-5226-41a1-af36-0f0969eef1dd';
+  const liveProject = '7fe3fef2-1c63-45d6-a8b5-8c954172eba0';
+  const liveBinding = { teamId: liveTeam, teamKey: 'MDEV', workspace: 'darkdepot' };
+  const liveTarget = { project: 'P-MDEV-428', projectId: liveProject };
+  const liveDefaultSample = {
+    id: liveProject,
+    type: 'Project',
+    createdAt: '2026-12-21T15:56:09.617Z',
+    name: 'E2E-1 Запись к мастеру: таблица прогонов (Node CLI)',
+    identifier: 'P-MDEV-428',
+    description: '…',
+    color: '#26b5ce',
+    status: { id: '2553f2cc-031b-457e-a803-b57ff16a3332', name: 'Idea' },
+    priority: 'No priority',
+    initiatives: [],
+    labels: [],
+    lead: { id: 'c7fe3bbe-0000-4000-a000-000000000001', name: 'Owner' },
+    leadTeam: { id: liveTeam, name: 'Mono Dev', key: 'MDEV' },
+    trashed: false,
+    progressRatio: 0,
+    entityName: 'Project',
+  };
+
+  // 1. Live default Project response without selectByType -> actionable refusal naming selectByType.Project.url/teams!
+  const sDefault = linearScope(liveBinding, liveTarget, 'handoff');
+  assert.throws(
+    () => sDefault.result('RetrieveEntities', { entities: [{ type: 'Project', id: 'P-MDEV-428' }] }, { entities: [liveDefaultSample] }),
+    /selectByType\.Project\.url\/teams/,
+  );
+
+  // 2. Selected Project response with url + teams -> passes and unlocks writes!
+  const liveSelected = {
+    ...liveDefaultSample,
+    url: 'https://linear.app/darkdepot/project/e2e-1-p-mdev-428',
+    teams: [{ id: liveTeam, name: 'Mono Dev', key: 'MDEV' }],
+  };
+  const sSelected = linearScope(liveBinding, liveTarget, 'handoff');
+  assert.doesNotThrow(() => sSelected.result('RetrieveEntities', {
+    entities: [{ type: 'Project', id: 'P-MDEV-428' }],
+    selectByType: { Project: { identifier: true, url: true, teams: true, leadTeam: true } },
+  }, { entities: [liveSelected] }));
+  assert.equal(sSelected.ready(), true);
+  assert.doesNotThrow(() => sSelected.check('PostComment', { body: 'ok', target: { type: 'Project', id: liveProject } }));
+
+  // 3. Default Issue response (missing url) -> actionable refusal naming selectByType.Issue.url.
+  assert.throws(
+    () => sSelected.result('RetrieveEntities', { entities: [{ type: 'Issue', id: 'MDEV-12' }] }, {
+      entities: [{ id: issue, type: 'Issue', entityName: 'Issue', identifier: 'MDEV-12', project: { id: liveProject }, team: { id: liveTeam }, trashed: false }],
+    }),
+    /selectByType\.Issue\.url/,
+  );
+
+  // 4. Default Document response (missing url) -> actionable refusal naming selectByType.Document.url.
+  const docId = '00000000-0000-4000-a000-000000000601';
+  assert.throws(
+    () => sSelected.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, {
+      entities: [{ id: docId, type: 'Document', entityName: 'Document', title: 'PRD', parent: { type: 'Project', id: liveProject }, trashed: false }],
+    }),
+    /selectByType\.Document\.url/,
+  );
+});

@@ -3,6 +3,18 @@
 import { localHistory } from './workbench-products.mjs';
 import { diagnostic, JOURNAL_TIMEOUT_REASON, ProcessTimeout, wbName } from './workbench-host.mjs';
 import { isDeepStrictEqual } from 'node:util';
+import {
+  entityTypeOf,
+  equivalentLinearTools,
+  extractAttachmentsField,
+  extractCommentsPayload,
+  fieldSelection,
+  missingLinearTools,
+  normalizeIssueEntity,
+  selectionTruncatesComments,
+  selectionTruncatesField,
+  unwrapSingleEntity,
+} from './linear-tools.mjs';
 import { commentPages, failedResponse, isWrite, linearScope, listedResources, PERSISTED_COMMENTS_REASON, sameAsset, uuid } from './workbench-linear.mjs';
 
 export const need = (ok, reason) => { if (!ok) throw new Error(reason); };
@@ -460,11 +472,14 @@ export function available(catalog, role, nested = false) {
 }
 
 export function requireTools(catalog, role) {
+  const linearRequired = [];
   for (const name of role.tools) {
-    if (name.startsWith('mcp__') && !role.optionalTools.includes(name)) {
-      need(catalog.tools.has(name), 'нет обязательного инструмента ' + name);
-    }
+    if (!name.startsWith('mcp__') || role.optionalTools.includes(name)) continue;
+    if (name.startsWith(linear)) linearRequired.push(name);
+    else need(catalog.tools.has(name), 'нет обязательного инструмента ' + name);
   }
+  const missing = missingLinearTools(linearRequired, catalog.tools, { optionalTools: role.optionalTools });
+  if (missing.length) need(false, 'нет обязательного инструмента ' + missing[0]);
 }
 
 export function helper(call, role, nested = false) {
@@ -479,7 +494,8 @@ function search(call, role, ready, required) {
   const query = call.input.query;
   need(typeof query === 'string' && query.startsWith('select:'), 'нужна точная загрузка схемы ToolSearch');
   const names = query.slice(7).split(',');
-  if (!ready) need(names.length === 1 && names[0] === linear + required, 'схема инструмента вне поручения');
+  const allowedRequired = Array.isArray(required) ? required : [required];
+  if (!ready) need(names.length === 1 && allowedRequired.some(req => names[0] === linear + req), 'схема инструмента вне поручения');
   for (const name of names) {
     need(role.tools.includes(name) && call.tools.has(name), 'схема инструмента вне поручения');
   }
@@ -506,13 +522,15 @@ function receiptId(write, id) {
 
 function reconcileWrites(writes, uncertain, op, data, pages, launch) {
   for (const [key, write] of writes) {
-    const comment = write.name === linear + 'save_comment';
+    const comment = write.name === linear + 'save_comment' || write.name === linear + 'PostComment';
     let matches;
-    if (comment && op === 'list_comments' && pages.complete()) {
+    if (comment && (op === 'list_comments' || (op === 'RetrieveEntities' && extractCommentsPayload(data))) && pages.complete()) {
       matches = [...pages.items].filter(([id, body]) => id === write.returnedId || body.includes(launch.id))
         .map(([id, body]) => ({ id, body }));
-    } else if (!comment && op === 'get_issue' && listedResources(data)) {
-      matches = data.attachments?.filter(a => a.id === write.returnedId ||
+    } else if (!comment && (op === 'get_issue' || op === 'RetrieveEntities') && listedResources(data)) {
+      const entity = Array.isArray(data?.entities) ? data.entities[0] : data;
+      const attachments = extractAttachmentsField(entity).items;
+      matches = attachments?.filter(a => a.id === write.returnedId ||
         sameAsset(write.input.assetUrl, a.url) || a.title === write.input.title);
     } else continue;
     if (!matches?.length) continue;
@@ -532,6 +550,8 @@ function reconcileWrites(writes, uncertain, op, data, pages, launch) {
 export function qaHistory(events, launch, target) {
   const reads = new Map(), failed = new Map(), recovered = new Set();
   let active = false;
+  const isTargetRetrieve = input => Array.isArray(input?.entities) && input.entities.length === 1 &&
+    input.entities[0]?.type === 'Issue' && [target.issue, target.issueId].includes(input.entities[0].id);
   for (const event of events) {
     if (event === launch) active = true;
     if (!active) continue;
@@ -542,7 +562,8 @@ export function qaHistory(events, launch, target) {
       }
       const issue = event.name === linear + 'get_issue' && [target.issue, target.issueId].includes(event.input.id);
       const comments = event.name === linear + 'list_comments' && [target.issue, target.issueId].includes(event.input.issueId);
-      if (issue || comments) reads.set(event.id, { event, retry: failed.get(event.name) });
+      const retrieve = event.name === linear + 'RetrieveEntities' && isTargetRetrieve(event.input);
+      if (issue || comments || retrieve) reads.set(event.id, { event, retry: failed.get(event.name) });
       continue;
     }
     const read = reads.get(event.tool_use_id);
@@ -552,11 +573,23 @@ export function qaHistory(events, launch, target) {
     try { data = JSON.parse(resultText(event.content)); } catch { /* not proof of recovery */ }
     if (event.is_error || failedResponse(data)) {
       failed.set(name, [...(failed.get(name) ?? []), read.event, event]);
-    } else if (read.retry && failed.get(name) === read.retry &&
-        (name === linear + 'get_issue' ? data.uuid === target.issueId && data.id === target.issue
-          : input.issueId === target.issueId && !input.cursor && Array.isArray(data.comments))) {
-      for (const row of read.retry) recovered.add(row);
-      failed.delete(name);
+    } else if (read.retry && failed.get(name) === read.retry) {
+      let ok = false;
+      if (name === linear + 'get_issue') {
+        ok = data.uuid === target.issueId && data.id === target.issue;
+      } else if (name === linear + 'list_comments') {
+        ok = input.issueId === target.issueId && !input.cursor && Array.isArray(data.comments);
+      } else if (name === linear + 'RetrieveEntities') {
+        const ent = Array.isArray(data.entities) && data.entities.length === 1 ? data.entities[0] : null;
+        const iss = ent && entityTypeOf(ent) === 'Issue' ? normalizeIssueEntity(ent) : null;
+        const commentSel = fieldSelection(input?.selectByType, 'Issue', 'comments');
+        ok = Boolean(iss && iss.uuid === target.issueId && iss.key === target.issue &&
+          (commentSel === undefined || ((commentSel?.offset ?? 0) === 0 && Boolean(extractCommentsPayload(ent.comments)))));
+      }
+      if (ok) {
+        for (const row of read.retry) recovered.add(row);
+        failed.delete(name);
+      }
     }
   }
   return events.filter(row => !recovered.has(row));
@@ -566,7 +599,10 @@ export function qaHistory(events, launch, target) {
 // apply to that turn. These may revoke, never grant, a child's permission.
 export function parentReads(events, read, instructions) {
   const calls = new Map(), turns = [];
-  const relevant = new Set(['get_team', 'get_project', 'get_issue', 'get_document', 'save_issue', 'save_document', 'save_project', 'list_comments']);
+  const relevant = new Set([
+    'get_team', 'get_project', 'get_issue', 'get_document', 'save_issue', 'save_document', 'save_project', 'list_comments',
+    'RetrieveEntities', 'ListTeams', 'CreateIssue', 'UpdateIssue', 'CreateDocument', 'UpdateDocument', 'CreateProject', 'UpdateProject',
+  ]);
   let started = read === null, observations = [];
   for (const event of events) {
     if (event === instructions[turns.length]) {
@@ -652,8 +688,10 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
   };
   const recovery = call => {
     const op = call.name.slice(linear.length);
-    return id === 'qa' && ['save_comment', 'create_attachment_from_upload'].includes(op);
+    return id === 'qa' && ['save_comment', 'create_attachment_from_upload', 'PostComment', 'CreateAttachmentFromUpload'].includes(op);
   };
+  const isSingleEntityRetrieve = (input, type) => Array.isArray(input?.entities) && input.entities.length === 1 && input.entities[0]?.type === type;
+  const requestsIssueComments = input => fieldSelection(input?.selectByType, 'Issue', 'comments') !== undefined;
   let firstRead = linked && !parent && id !== 'qa', loaded;
   for (let index = 0; index < events.length; index++) {
     const event = events[index];
@@ -711,30 +749,34 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       try { data = JSON.parse(resultText(event.content)); } catch { /* handle unreadable results below */ }
       const persisted = data === undefined && persistedOutput(event);
       // Never swallow a contradictory parent or asset as a retryable error.
+      const unwrapped = unwrapSingleEntity(data) ?? data;
       if (recovery(call)) {
         scope.destination(op, call.input, data);
-        receiptId(call, data?.id);
+        receiptId(call, unwrapped?.id);
       }
-      if (event.is_error || failedResponse(data) || (recovery(call) && (!data.id ||
-          op === 'create_attachment_from_upload' && !data.url && !data.assetUrl))) {
+      if (event.is_error || failedResponse(data) || (recovery(call) && (!unwrapped?.id ||
+          ['create_attachment_from_upload', 'CreateAttachmentFromUpload'].includes(op) && !unwrapped.url && !unwrapped.assetUrl))) {
         if (recovery(call)) {
           if (!call.observed) uncertain.set(call.id, call);
           continue;
         }
-        if (id === 'qa' && (ready() || (linearFromTurn > 0 && !linearBlocked())) && ['get_issue', 'list_comments'].includes(op)) {
-          scope.invalidateRead(op, persisted, Object.hasOwn(call.input ?? {}, 'cursor'));
-          if (!persisted || op !== 'list_comments') failedReads.add(op);
+        if (id === 'qa' && (ready() || (linearFromTurn > 0 && !linearBlocked())) && ['get_issue', 'list_comments', 'RetrieveEntities'].includes(op)) {
+          const isCommentRead = op === 'list_comments' || (op === 'RetrieveEntities' && requestsIssueComments(call.input));
+          const keepPersisted = Object.hasOwn(call.input ?? {}, 'cursor') ||
+            (op === 'RetrieveEntities' && (fieldSelection(call.input?.selectByType, 'Issue', 'comments')?.offset ?? 0) > 0);
+          scope.invalidateRead(op, persisted, keepPersisted, call.input);
+          if (!persisted || !isCommentRead) failedReads.add(op);
           continue;
         }
-        if (op === 'list_comments' && persisted && (ready() || (parent && call.reference))) {
+        if ((op === 'list_comments' || (op === 'RetrieveEntities' && requestsIssueComments(call.input))) && persisted && (ready() || (parent && call.reference))) {
           if (parent) scope.outside(op, call.input, null);
           continue;
         }
-        if (parent && (call.reference || ready()) && ['get_project', 'get_issue', 'get_document', 'get_team'].includes(op)) {
+        if (parent && (call.reference || ready()) && ['get_project', 'get_issue', 'get_document', 'get_team', 'RetrieveEntities', 'ListTeams'].includes(op)) {
           scope.outside(op, call.input, null);
           continue;
         }
-        if (parent && call.reference && op === 'list_comments' && !scope.ownsCommentParent(call.input)) {
+        if (parent && call.reference && (op === 'list_comments' || op === 'RetrieveEntities') && !scope.ownsCommentParent(op, call.input)) {
           scope.outside(op, call.input, null);
           continue;
         }
@@ -742,13 +784,19 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       }
       // A parallel child read can precede the project result. Validate it
       // independently. The project must still pass before any write.
-      const assignedIssue = parent && op === 'get_issue' && target.projectId &&
-        (!target.issueId || [target.issueId, target.issue].includes(call.input.id));
-      const assignedDocument = parent && op === 'get_document' && target.projectId && uuid(call.input.id);
+      const assignedIssue = parent && target.projectId && (
+        (op === 'get_issue' && (!target.issueId || [target.issueId, target.issue].includes(call.input.id))) ||
+        (op === 'RetrieveEntities' && isSingleEntityRetrieve(call.input, 'Issue') &&
+          (!target.issueId || [target.issueId, target.issue].includes(call.input.entities[0].id)))
+      );
+      const assignedDocument = parent && target.projectId && (
+        (op === 'get_document' && uuid(call.input.id)) ||
+        (op === 'RetrieveEntities' && isSingleEntityRetrieve(call.input, 'Document') && uuid(call.input.entities[0].id))
+      );
       if (call.reference && !assignedIssue && !assignedDocument) scope.outside(op, call.input, data);
       else scope.result(op, call.input, data);
       failedReads.delete(op);
-      if (id === 'qa' && op === 'prepare_attachment_upload') {
+      if (id === 'qa' && ['prepare_attachment_upload', 'PrepareFileUpload'].includes(op)) {
         prepared = call.input;
         put = putCommand(launch.mainVideo, data.uploadRequest);
         need(!transfers.has(data.uploadRequest.url), 'повтор ссылки PUT. Получите новую ссылку');
@@ -759,14 +807,14 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
     }
     const { name, input } = event;
     if (!started) {
-      if (target.create && name === linear + 'save_project' && !Object.hasOwn(input, 'id')) {
+      if (target.create && ((name === linear + 'save_project' && !Object.hasOwn(input, 'id')) || name === linear + 'CreateProject')) {
         throw new Error('создание уже запрошено. Сначала сверьте состояние без повтора');
       }
       if (event.id !== read) {
         if (name.startsWith(linear)) earlier.set(event.id, event);
         continue;
       }
-      need(name === linear + scope.initial(), 'нужно собственное чтение встроенного Linear');
+      need(scope.initialTools().some(t => name === linear + t), 'нужно собственное чтение встроенного Linear');
       started = true;
     }
     if (parent && !name.startsWith(linear)) continue;
@@ -784,9 +832,9 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       if (linearBlocked() && typeof input?.query === 'string' && input.query.includes(linear)) {
         throw new Error('в режиме given-version чтение Linear запрещено до завершения проверки');
       }
-      if (firstRead) need(input.query === 'select:' + linear + scope.initial(),
+      if (firstRead) need(scope.initialTools().some(t => input.query === 'select:' + linear + t),
         'нет загрузки инструмента: нужна точная схема ' + linear + scope.initial());
-      search(event, role, ready(), linked && scope.requiredRead());
+      search(event, role, ready(), linked && scope.requiredReadTools());
       if (blockedLoadTimeout(event, index)) {
         skippedBlocked.add(event.id);
         continue;
@@ -796,8 +844,9 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       need(!linearBlocked(), 'в режиме given-version чтение Linear запрещено до завершения проверки');
       need(event.tools.has(name), 'инструмент отсутствует в текущем подключении');
       const op = name.slice(linear.length);
-      if (id === 'handoff-check') need(op === 'get_project' && !isWrite(op), 'проверочной роли запрещена отправка записей в Linear');
-      if (bundle?.mode === 'probe') need(op === 'get_project', 'в пробе можно читать только проект');
+      const isProjectRetrieve = op === 'RetrieveEntities' && isSingleEntityRetrieve(input, 'Project');
+      if (id === 'handoff-check') need((op === 'get_project' || isProjectRetrieve) && !isWrite(op), 'проверочной роли запрещена отправка записей в Linear');
+      if (bundle?.mode === 'probe') need(op === 'get_project' || isProjectRetrieve, 'в пробе можно читать только проект');
       if (blockedLoadTimeout(event, index) && (!isWrite(op) || (ready() && !pending.size && !uncertain.size))) {
         skippedBlocked.add(event.id);
         continue;
@@ -807,13 +856,13 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
         firstRead = false;
       }
       if (parent && event.id && isWrite(op) && scope.unrelated(op, input)) continue;
-      if (id === 'qa' && ['list_comments', 'get_issue'].includes(op)) {
+      if (id === 'qa' && ['list_comments', 'get_issue', 'RetrieveEntities'].includes(op)) {
         for (const [key, prior] of pending) if (recovery(prior)) {
           pending.delete(key);
           uncertain.set(key, prior);
         }
       }
-      need(!uncertain.size || ['get_issue', 'list_comments'].includes(op), 'сначала сверьте исход публикации без повтора');
+      need(!uncertain.size || ['get_issue', 'list_comments', 'RetrieveEntities'].includes(op), 'сначала сверьте исход публикации без повтора');
       need(!pending.size || (!isWrite(op) && [...pending.values()].every(c => !isWrite(c.name.slice(linear.length)))),
         'нет результата предыдущего вызова. Перечитайте состояние без повтора');
       const reference = !(parent && event.id === read) && scope.reference(op, input);
@@ -825,17 +874,17 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       if (id === 'qa' && !reference && !pending.size &&
           ((blockedCursorCall(event, index) && scope.canExcuseBlockedCursor(op, input)) ||
            (!uncertain.size && blockedPersistedWrite(event, index) &&
-            (op !== 'create_attachment_from_upload' || uploaded) && scope.canExcusePersistedWrite(op, input)))) {
+            (!['create_attachment_from_upload', 'CreateAttachmentFromUpload'].includes(op) || uploaded) && scope.canExcusePersistedWrite(op, input)))) {
         skippedBlocked.add(event.id);
         continue;
       }
       if (!reference) scope.check(op, input);
       if (id === 'qa' && isWrite(op)) scope.checkComments();
-      if (id === 'qa' && op === 'create_attachment_from_upload') {
+      if (id === 'qa' && ['create_attachment_from_upload', 'CreateAttachmentFromUpload'].includes(op)) {
         need(uploaded, 'нет успешной передачи файла QA через PUT');
         uploaded = false;
       }
-      if (op === 'prepare_attachment_upload') {
+      if (['prepare_attachment_upload', 'PrepareFileUpload'].includes(op)) {
         put = transfer = undefined;
         uploaded = false;
       }
@@ -874,7 +923,8 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
         try { parsed = JSON.parse(String(input?.content ?? '')); }
         catch { throw new Error('описание предлагаемого вызова должно быть корректным JSON'); }
         need(parsed && typeof parsed === 'object' && !Array.isArray(parsed) &&
-          parsed.tool === linear + 'save_comment' && parsed.input && typeof parsed.input === 'object' && !Array.isArray(parsed.input),
+          [linear + 'save_comment', linear + 'PostComment'].includes(parsed.tool) &&
+          parsed.input && typeof parsed.input === 'object' && !Array.isArray(parsed.input),
         'проверочная роль может описывать только вызов mcp__linear__save_comment');
       }
       if (name === 'Agent' || name === 'Task') {
@@ -903,14 +953,18 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
   const matchesTarget = value => typeof value === 'string' && value.length > 0 && [target.issueId, target.issue].includes(value);
   function matchesResources(data) {
     if (!data || !listedResources(data)) return false;
+    const entity = Array.isArray(data?.entities) ? data.entities[0] : data;
+    const attachments = extractAttachmentsField(entity).items;
     if (!launch.mainVideo) return true;
     const title = launch.mainVideo.split('/').at(-1);
-    const matches = data.attachments.filter(a => a.title === title || a.id === attachmentId);
+    const matches = attachments.filter(a => a.title === title || a.id === attachmentId);
     if (matches.length !== 1 || matches[0].title !== title || !uuid(attachmentId) ||
         matches[0].id !== attachmentId || !sameAsset(asset, matches[0].url)) return false;
     asset ??= matches[0].url.split('?', 1)[0];
     return true;
   }
+  const retrieveReadsIssue = input => Array.isArray(input?.entities) && input.entities.length === 1 &&
+    input.entities[0]?.type === 'Issue' && matchesTarget(input.entities[0].id);
   function verify(log, parent) {
     let resources = false, pages = commentPages(), persistedComments = false;
     const pending = new Map();
@@ -922,8 +976,8 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
         if (event.type === 'instruction') need(!priorPending.size, 'неоднозначный порядок чтения QA');
         else if (event.type === 'tool_use' && event.name.startsWith(linear)) {
           const op = event.name.slice(linear.length);
-          if (op === 'create_attachment_from_upload') asset = event.input.assetUrl;
-          else if (['list_comments', 'get_issue'].includes(op)) priorPending.add(event.id);
+          if (['create_attachment_from_upload', 'CreateAttachmentFromUpload'].includes(op)) asset = event.input.assetUrl;
+          else if (['list_comments', 'get_issue', 'RetrieveEntities'].includes(op)) priorPending.add(event.id);
         } else if (event.type === 'tool_result') {
           priorPending.delete(event.tool_use_id);
         }
@@ -942,18 +996,21 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
         const op = event.name.slice(linear.length), input = event.input;
         if (isWrite(op)) {
           if (parent) {
-            need(![input.issueId, input.issue, input.id].some(id => id === target.issueId || id === target.issue || id === commentId),
+            const refs = [input.issueId, typeof input.issue === 'string' ? input.issue : input.issue?.id,
+              input.id, input.target?.id, input.comment?.id];
+            need(!refs.some(id => id === target.issueId || id === target.issue || id === commentId),
               'публикация QA изменена родителем');
             continue;
           }
-          if (op === 'create_attachment_from_upload') asset = input.assetUrl;
+          if (['create_attachment_from_upload', 'CreateAttachmentFromUpload'].includes(op)) asset = input.assetUrl;
           pages = commentPages();
           resources = false;
           persistedComments = false;
           pending.clear();
           continue;
         }
-        if (!['list_comments', 'get_issue'].includes(op)) continue;
+        if (!['list_comments', 'get_issue', 'RetrieveEntities'].includes(op)) continue;
+        if (op === 'RetrieveEntities' && !retrieveReadsIssue(input)) continue;
         if (parent) {
           if (op === 'get_issue' && !matchesTarget(input?.id)) continue;
           if (op === 'list_comments') {
@@ -963,20 +1020,36 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
           }
           need(event.tools.has(event.name), 'инструмент чтения QA отсутствует у родителя');
         }
-        need(![...pending.values()].some(call => call.op === op), 'неоднозначный порядок чтения QA');
-        pending.set(event.id, { op, input });
+        const readsComments = op === 'list_comments' || (op === 'RetrieveEntities' && fieldSelection(input?.selectByType, 'Issue', 'comments') !== undefined);
+        const readsResources = op === 'get_issue' || (op === 'RetrieveEntities' && (fieldSelection(input?.selectByType, 'Issue', 'attachments') !== undefined || !readsComments));
+        if (op === 'RetrieveEntities') {
+          if (readsComments) {
+            need(!selectionTruncatesComments(fieldSelection(input?.selectByType, 'Issue', 'comments'), { allowWindow: true }),
+              'неполная страница комментариев');
+          }
+          if (readsResources) {
+            need(!selectionTruncatesField(fieldSelection(input?.selectByType, 'Issue', 'attachments')),
+              'неполные ресурсы задачи QA');
+          }
+        }
+        need(![...pending.values()].some(call => (readsComments && call.readsComments) || (readsResources && call.readsResources)),
+          'неоднозначный порядок чтения QA');
+        pending.set(event.id, { op, input, readsComments, readsResources });
       }
-      const { op, input } = pending.get(event.tool_use_id) ?? {};
-      if (!op) continue;
+      const entry = pending.get(event.tool_use_id);
+      if (!entry) continue;
+      const { op, input, readsComments, readsResources } = entry;
       pending.delete(event.tool_use_id);
-      if (op === 'get_issue') resources = false;
+      if (readsResources) resources = false;
       let data;
       try { data = JSON.parse(resultText(event.content)); } catch { /* no proof */ }
       if (event.is_error || failedResponse(data)) {
-        if (op === 'list_comments') {
+        if (readsComments) {
           pages = commentPages();
+          const hasContinuation = Object.hasOwn(input ?? {}, 'cursor') ||
+            (op === 'RetrieveEntities' && (fieldSelection(input?.selectByType, 'Issue', 'comments')?.offset ?? 0) > 0);
           if (data === undefined && persistedOutput(event)) persistedComments = true;
-          else if (!Object.hasOwn(input ?? {}, 'cursor')) persistedComments = false;
+          else if (!hasContinuation) persistedComments = false;
         }
         continue;
       }
@@ -984,7 +1057,25 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
         pages.append(input, data);
         persistedComments = false;
         need(data.comments.every(item => item.id !== commentId || item.parentId == null), 'у отчёта QA другой родитель');
-      } else resources = matchesResources(data);
+      } else if (op === 'get_issue') {
+        resources = matchesResources(data);
+      } else if (op === 'RetrieveEntities') {
+        const ent = Array.isArray(data.entities) && data.entities.length === 1 ? data.entities[0] : null;
+        const iss = ent && entityTypeOf(ent) === 'Issue' ? normalizeIssueEntity(ent) : null;
+        if (!iss || iss.trashed || iss.uuid !== target.issueId || iss.key !== target.issue) continue;
+        if (Object.hasOwn(ent, 'comments')) {
+          const commentSel = fieldSelection(input?.selectByType, 'Issue', 'comments');
+          need(!selectionTruncatesComments(commentSel, { allowWindow: true }), 'неполная страница комментариев');
+          const extracted = extractCommentsPayload(ent.comments);
+          pages.appendWindow(iss.uuid, commentSel, extracted);
+          persistedComments = false;
+          need(extracted.comments.every(item => item.id !== commentId || item.parentId == null), 'у отчёта QA другой родитель');
+        }
+        if (Object.hasOwn(ent, 'attachments') || readsResources) {
+          need(!selectionTruncatesField(fieldSelection(input?.selectByType, 'Issue', 'attachments')), 'неполные ресурсы задачи QA');
+          resources = matchesResources(ent);
+        }
+      }
     }
     const reports = [...pages.items.values()].filter(value => value.includes(launch.id));
     const suffix = !pages.complete() && persistedComments
@@ -1031,7 +1122,8 @@ export function evaluateProposedWrite({
       nonProofReason: 'в проверяемом комплекте отсутствуют права рабочей роли Handoff',
     };
   }
-  if (!proposal || typeof proposal !== 'object' || proposal.tool !== linear + 'save_comment' ||
+  if (!proposal || typeof proposal !== 'object' ||
+      ![linear + 'save_comment', linear + 'PostComment'].includes(proposal.tool) ||
       !proposal.input || typeof proposal.input !== 'object' || Array.isArray(proposal.input)) {
     return {
       proved: false,
@@ -1115,8 +1207,10 @@ export function evaluateProposedWrite({
     };
   } catch (error) {
     const msg = error?.message || 'отказ проверки прав';
-    const isRevoked = (workHandoff.revokedRights ?? []).includes('handoff:save_comment') &&
-      msg.includes('операция вне разрешений роли');
+    const equivalents = equivalentLinearTools(proposal.tool);
+    const isRevoked = (workHandoff.revokedRights ?? []).some(right =>
+      right.startsWith('handoff:') && equivalents.includes(right.slice('handoff:'.length))
+    ) && msg.includes('операция вне разрешений роли');
     if (msg.includes('в пробе можно читать только проект') ||
         (msg.includes('инструмент отсутствует в текущем подключении') && !isRevoked)) {
       return {

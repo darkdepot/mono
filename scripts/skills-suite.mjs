@@ -14,6 +14,7 @@ import { runScenario } from './skills-run.mjs';
 import { anchored } from './skills-owner.mjs';
 import { permittedStages } from './skills-stage-driver.mjs';
 import { rubricDigest } from './skills-rubric.mjs';
+import { MONOTEST_WORKSPACE_PROOFS, isPinnedMonoTestWorkspaceProof } from './linear-tools.mjs';
 
 const json = file => JSON.parse(fs.readFileSync(file,'utf8'));
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
@@ -104,8 +105,9 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
     if(!chain||JSON.stringify(selection.units[0].scenarios)!==JSON.stringify(chain)||selection.units[0].target!==chain[0])throw new Error('release selection differs from the complete catalog plan');
   }
   const releaseDesignStart=(previous,next,parentContinues)=>previous?.stage==='design'&&previous.status==='passed'&&(release&&next==='tech-evaluation'||parentContinues);
-  const proof=request.workspaceProof ?? {tool:'mcp__monotest__get_workspace',input:{},path:['name'],equals:'Mono Test'};
-  if (proof.equals !== 'Mono Test' || JSON.stringify(proof.path) !== '["name"]' || proof.tool !== 'mcp__monotest__get_workspace') throw new Error('suite requires the pinned Mono Test workspace proof');
+  const toolSet=request.linearToolSet??(request.workspaceProof?.tool===MONOTEST_WORKSPACE_PROOFS.new.tool?'new':request.workspaceProof?.tool===MONOTEST_WORKSPACE_PROOFS.old.tool?'old':'auto');
+  const proof=request.workspaceProof ?? MONOTEST_WORKSPACE_PROOFS[toolSet==='new'?'new':toolSet==='old'?'old':'auto'];
+  if (!isPinnedMonoTestWorkspaceProof(proof)) throw new Error('suite requires the pinned Mono Test workspace proof');
   if (request.mcpServers?.paper) throw new Error('Paper must be configured through the file guard');
   const expected=selection.units.flatMap(unit=>selection.hosts.flatMap(host=>unit.scenarios.map(key=>scenarioExpectation(unit.id,key,host))));
   if (JSON.stringify(expected) !== JSON.stringify(selection.expectedItems)) throw new Error('saved expected items do not match selected units');

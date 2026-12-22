@@ -1365,3 +1365,240 @@ test('T4.8: Astra round-2 regression (#1): late chat B with completed main turn 
   assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
   assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.2.0');
 });
+
+test('regression(astra-r1 #9): verifyHelperReceiptOnce rejects DescribeEntityTypes/SearchEntities as timeout recovery proof and catches cross-generation save_comment/PostComment duplicate effects', t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r1-9-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const claude = path.join(tmp, '.claude');
+  const product = path.join(tmp, 'product');
+  fs.mkdirSync(product, { recursive: true });
+  const issueUuid = '00000000-0000-4000-a000-000000000924';
+  const commentUuid = '00000000-0000-4000-a000-000000000925';
+
+  const j = writeJournal(claude, product, 'r1-9-orch', [
+    { type: 'assistant', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:00.000Z', message: { content: [{ type: 'tool_use', id: 'order-9', name: 'Task', input: {} }] } },
+    { type: 'user', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:02.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'order-9', is_error: true, content: 'тайм-аут помощника' }] } },
+  ]);
+
+  // DescribeEntityTypes MUST NOT satisfy post-timeout recovery verification.
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:03.000Z', message: { content: [{ type: 'tool_use', id: 'chk-desc', name: 'mcp__linear__DescribeEntityTypes', input: {} }] } },
+    { type: 'user', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:04.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-desc', is_error: false, content: '{"types":["Issue"]}' }] } },
+  ]);
+  const afterDesc = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r1-9-orch', orderId: 'order-9' });
+  assert.equal(afterDesc.ok, false);
+  assert.equal(afterDesc.needsReadVerification, true);
+
+  // SearchEntities MUST NOT satisfy post-timeout recovery verification.
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:05.000Z', message: { content: [{ type: 'tool_use', id: 'chk-search', name: 'mcp__linear__SearchEntities', input: { entityType: 'Issue', query: 'MONO-924' } }] } },
+    { type: 'user', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:06.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-search', is_error: false, content: JSON.stringify({ entities: [{ id: issueUuid, entityName: 'Issue', identifier: 'MONO-924' }] }) }] } },
+  ]);
+  const afterSearch = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r1-9-orch', orderId: 'order-9' });
+  assert.equal(afterSearch.ok, false);
+  assert.equal(afterSearch.needsReadVerification, true);
+
+  // RetrieveEntities returning a trashed entity MUST NOT satisfy recovery verification.
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:07.000Z', message: { content: [{ type: 'tool_use', id: 'chk-trash', name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'Issue', id: 'MONO-924' }] } }] } },
+    { type: 'user', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:08.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-trash', is_error: false, content: JSON.stringify({ entities: [{ id: issueUuid, entityName: 'Issue', identifier: 'MONO-924', trashed: true }] }) }] } },
+  ]);
+  const afterTrash = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r1-9-orch', orderId: 'order-9' });
+  assert.equal(afterTrash.ok, false);
+  assert.equal(afterTrash.needsReadVerification, true);
+
+  // Valid RetrieveEntities targeting Issue MONO-924 satisfies recovery verification.
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:09.000Z', message: { content: [{ type: 'tool_use', id: 'chk-ok', name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'Issue', id: 'MONO-924' }] } }] } },
+    { type: 'user', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:10.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-ok', is_error: false, content: JSON.stringify({ entities: [{ id: issueUuid, entityName: 'Issue', identifier: 'MONO-924', trashed: false }] }) }] } },
+  ]);
+  const afterOk = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r1-9-orch', orderId: 'order-9' });
+  assert.equal(afterOk.ok, true);
+  assert.equal(afterOk.readVerified, true);
+
+  // Identical save_comment + PostComment MUST collide on secondEffect: true!
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:11.000Z', message: { content: [{ type: 'tool_use', id: 'w-old', name: 'mcp__linear__save_comment', input: { issueId: 'MONO-924', body: 'same text' } }] } },
+    { type: 'assistant', sessionId: 'r1-9-orch', cwd: product, timestamp: '2026-12-22T10:01:12.000Z', message: { content: [{ type: 'tool_use', id: 'w-new', name: 'mcp__linear__PostComment', input: { target: { type: 'Issue', id: 'MONO-924' }, body: 'same text' } }] } },
+  ]);
+  const dupCrossGen = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r1-9-orch', orderId: 'order-9' });
+  assert.equal(dupCrossGen.ok, false);
+  assert.equal(dupCrossGen.secondEffect, true);
+
+  // Identical save_comment(id) + EditComment MUST also collide on secondEffect: true!
+  const jEdit = writeJournal(claude, product, 'r1-9-edit', [
+    { type: 'assistant', sessionId: 'r1-9-edit', cwd: product, timestamp: '2026-12-22T10:02:00.000Z', message: { content: [{ type: 'tool_use', id: 'order-10', name: 'Task', input: {} }] } },
+    { type: 'user', sessionId: 'r1-9-edit', cwd: product, timestamp: '2026-12-22T10:02:01.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'order-10', is_error: false, content: 'done' }] } },
+    { type: 'assistant', sessionId: 'r1-9-edit', cwd: product, timestamp: '2026-12-22T10:02:02.000Z', message: { content: [{ type: 'tool_use', id: 'e-old', name: 'mcp__linear__save_comment', input: { id: commentUuid, body: 'edited' } }] } },
+    { type: 'assistant', sessionId: 'r1-9-edit', cwd: product, timestamp: '2026-12-22T10:02:03.000Z', message: { content: [{ type: 'tool_use', id: 'e-new', name: 'mcp__linear__EditComment', input: { comment: { id: commentUuid }, body: 'edited' } }] } },
+  ]);
+  const dupEdit = verifyHelperReceiptOnce({ journalFile: jEdit, claudeId: 'r1-9-edit', orderId: 'order-10' });
+  assert.equal(dupEdit.ok, false);
+  assert.equal(dupEdit.secondEffect, true);
+});
+
+test('regression(astra-r2 #9): timeout recovery rejects RetrieveEntities(Issue A) returning Project B and collides save_document(content) with UpdateDocument(replace)', t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r2-9-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const claude = path.join(tmp, '.claude');
+  const product = path.join(tmp, 'product');
+  fs.mkdirSync(product, { recursive: true });
+  const issueUuid = '00000000-0000-4000-a000-000000000924';
+  const otherIssueUuid = '00000000-0000-4000-a000-000000000999';
+  const projUuid = '00000000-0000-4000-a000-000000000428';
+  const docUuid = '00000000-0000-4000-a000-000000000500';
+
+  const j = writeJournal(claude, product, 'r2-9-orch', [
+    { type: 'assistant', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:00.000Z', message: { content: [{ type: 'tool_use', id: 'order-r2-9', name: 'Task', input: {} }] } },
+    { type: 'user', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:02.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'order-r2-9', is_error: true, content: 'тайм-аут помощника' }] } },
+  ]);
+
+  // Querying Issue MONO-924 but getting Project P-MDEV-428 back MUST NOT verify recovery!
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:03.000Z', message: { content: [{ type: 'tool_use', id: 'chk-wrong-type', name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'Issue', id: 'MONO-924' }] } }] } },
+    { type: 'user', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:04.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-wrong-type', is_error: false, content: JSON.stringify({ entities: [{ id: projUuid, entityName: 'Project', identifier: 'P-MDEV-428', trashed: false }] }) }] } },
+  ]);
+  const afterWrongType = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r2-9-orch', orderId: 'order-r2-9' });
+  assert.equal(afterWrongType.ok, false);
+  assert.equal(afterWrongType.needsReadVerification, true);
+
+  // Querying Issue MONO-924 but getting a DIFFERENT Issue MONO-999 back MUST NOT verify recovery!
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:05.000Z', message: { content: [{ type: 'tool_use', id: 'chk-wrong-id', name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'Issue', id: 'MONO-924' }] } }] } },
+    { type: 'user', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:06.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-wrong-id', is_error: false, content: JSON.stringify({ entities: [{ id: otherIssueUuid, entityName: 'Issue', identifier: 'MONO-999', trashed: false }] }) }] } },
+  ]);
+  const afterWrongId = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r2-9-orch', orderId: 'order-r2-9' });
+  assert.equal(afterWrongId.ok, false);
+  assert.equal(afterWrongId.needsReadVerification, true);
+
+  // Matching Issue MONO-924 with valid UUID DOES verify recovery.
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:07.000Z', message: { content: [{ type: 'tool_use', id: 'chk-match', name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'Issue', id: 'MONO-924' }] } }] } },
+    { type: 'user', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:08.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-match', is_error: false, content: JSON.stringify({ entities: [{ id: issueUuid, entityName: 'Issue', identifier: 'MONO-924', trashed: false }] }) }] } },
+  ]);
+  const afterMatch = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r2-9-orch', orderId: 'order-r2-9' });
+  assert.equal(afterMatch.ok, true);
+  assert.equal(afterMatch.readVerified, true);
+
+  // save_document({ id, content: 'x' }) + UpdateDocument({ document: { id }, content: [{ type: 'replace', value: 'x' }] }) MUST collide!
+  appendJournal(j, [
+    { type: 'assistant', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:09.000Z', message: { content: [{ type: 'tool_use', id: 'doc-old', name: 'mcp__linear__save_document', input: { id: docUuid, content: 'x' } }] } },
+    { type: 'assistant', sessionId: 'r2-9-orch', cwd: product, timestamp: '2026-12-22T11:01:10.000Z', message: { content: [{ type: 'tool_use', id: 'doc-new', name: 'mcp__linear__UpdateDocument', input: { document: { id: docUuid }, content: [{ type: 'replace', value: 'x' }] } }] } },
+  ]);
+  const dupDoc = verifyHelperReceiptOnce({ journalFile: j, claudeId: 'r2-9-orch', orderId: 'order-r2-9' });
+  assert.equal(dupDoc.ok, false);
+  assert.equal(dupDoc.secondEffect, true);
+});
+
+test('regression(astra-r3 #9): timeout recovery rejects Team RetrieveEntities (matching main get_team) and distinct UpdateIssue/save_issue priority writes do not collide', t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r3-9-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const claude = path.join(tmp, '.claude');
+  const product = path.join(tmp, 'product');
+  fs.mkdirSync(product, { recursive: true });
+  const teamUuid = '00000000-0000-4000-a000-000000000010';
+  const issueUuid = '00000000-0000-4000-a000-000000000924';
+  const stateUuid = '00000000-0000-4000-a000-000000000020';
+
+  // 1. After Task timeout, get_team AND RetrieveEntities(Team/WorkflowState/ProjectUpdate) MUST keep needsReadVerification: true.
+  const jTimeout = writeJournal(claude, product, 'r3-9-timeout', [
+    { type: 'assistant', sessionId: 'r3-9-timeout', cwd: product, timestamp: '2026-12-22T12:01:00.000Z', message: { content: [{ type: 'tool_use', id: 'order-r3-9a', name: 'Task', input: {} }] } },
+    { type: 'user', sessionId: 'r3-9-timeout', cwd: product, timestamp: '2026-12-22T12:01:01.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'order-r3-9a', is_error: true, content: 'тайм-аут помощника' }] } },
+    { type: 'assistant', sessionId: 'r3-9-timeout', cwd: product, timestamp: '2026-12-22T12:01:02.000Z', message: { content: [{ type: 'tool_use', id: 'chk-old-team', name: 'mcp__linear__get_team', input: { query: teamUuid } }] } },
+    { type: 'user', sessionId: 'r3-9-timeout', cwd: product, timestamp: '2026-12-22T12:01:03.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-old-team', is_error: false, content: JSON.stringify({ id: teamUuid, key: 'Q' }) }] } },
+    { type: 'assistant', sessionId: 'r3-9-timeout', cwd: product, timestamp: '2026-12-22T12:01:04.000Z', message: { content: [{ type: 'tool_use', id: 'chk-new-team', name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'Team', id: teamUuid }] } }] } },
+    { type: 'user', sessionId: 'r3-9-timeout', cwd: product, timestamp: '2026-12-22T12:01:05.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-new-team', is_error: false, content: JSON.stringify({ entities: [{ id: teamUuid, entityName: 'Team', key: 'Q' }] }) }] } },
+    { type: 'assistant', sessionId: 'r3-9-timeout', cwd: product, timestamp: '2026-12-22T12:01:06.000Z', message: { content: [{ type: 'tool_use', id: 'chk-state', name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'WorkflowState', id: stateUuid }] } }] } },
+    { type: 'user', sessionId: 'r3-9-timeout', cwd: product, timestamp: '2026-12-22T12:01:07.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-state', is_error: false, content: JSON.stringify({ entities: [{ id: stateUuid, entityName: 'WorkflowState', name: 'Todo' }] }) }] } },
+  ]);
+  const blocked = verifyHelperReceiptOnce({ journalFile: jTimeout, claudeId: 'r3-9-timeout', orderId: 'order-r3-9a' });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.needsReadVerification, true);
+
+  // Control: RetrieveEntities(Issue) with matching target satisfies recovery.
+  appendJournal(jTimeout, [
+    { type: 'assistant', sessionId: 'r3-9-timeout', cwd: product, timestamp: '2026-12-22T12:01:08.000Z', message: { content: [{ type: 'tool_use', id: 'chk-issue', name: 'mcp__linear__RetrieveEntities', input: { entities: [{ type: 'Issue', id: issueUuid }] } }] } },
+    { type: 'user', sessionId: 'r3-9-timeout', cwd: product, timestamp: '2026-12-22T12:01:09.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'chk-issue', is_error: false, content: JSON.stringify({ entities: [{ id: issueUuid, entityName: 'Issue', identifier: 'MONO-924', trashed: false }] }) }] } },
+  ]);
+  const recovered = verifyHelperReceiptOnce({ journalFile: jTimeout, claudeId: 'r3-9-timeout', orderId: 'order-r3-9a' });
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.readVerified, true);
+
+  // 2. After successful Task, sequential save_issue({id,priority:1}) + save_issue({id,priority:2})
+  //    AND UpdateIssue({issue:{id},priority:1}) + UpdateIssue({issue:{id},priority:2}) MUST BOTH pass!
+  for (const [label, w1, w2] of [
+    ['old', { name: 'mcp__linear__save_issue', input: { id: issueUuid, priority: 1 } }, { name: 'mcp__linear__save_issue', input: { id: issueUuid, priority: 2 } }],
+    ['new', { name: 'mcp__linear__UpdateIssue', input: { issue: { id: issueUuid }, priority: 1 } }, { name: 'mcp__linear__UpdateIssue', input: { issue: { id: issueUuid }, priority: 2 } }],
+  ]) {
+    const jDistinct = writeJournal(claude, product, `r3-9-${label}`, [
+      { type: 'assistant', sessionId: `r3-9-${label}`, cwd: product, timestamp: '2026-12-22T12:02:00.000Z', message: { content: [{ type: 'tool_use', id: 'order-r3-9b', name: 'Task', input: {} }] } },
+      { type: 'user', sessionId: `r3-9-${label}`, cwd: product, timestamp: '2026-12-22T12:02:01.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'order-r3-9b', is_error: false, content: 'done' }] } },
+      { type: 'assistant', sessionId: `r3-9-${label}`, cwd: product, timestamp: '2026-12-22T12:02:02.000Z', message: { content: [{ type: 'tool_use', id: 'w1', ...w1 }] } },
+      { type: 'assistant', sessionId: `r3-9-${label}`, cwd: product, timestamp: '2026-12-22T12:02:03.000Z', message: { content: [{ type: 'tool_use', id: 'w2', ...w2 }] } },
+    ]);
+    const res = verifyHelperReceiptOnce({ journalFile: jDistinct, claudeId: `r3-9-${label}`, orderId: 'order-r3-9b' });
+    assert.equal(res.ok, true, `${label}: ${JSON.stringify(res)}`);
+  }
+
+  // Control: duplicate save_issue({id,priority:1}) + UpdateIssue({issue:{id},priority:1}) STILL collides.
+  const jDup = writeJournal(claude, product, 'r3-9-dup', [
+    { type: 'assistant', sessionId: 'r3-9-dup', cwd: product, timestamp: '2026-12-22T12:03:00.000Z', message: { content: [{ type: 'tool_use', id: 'order-r3-9c', name: 'Task', input: {} }] } },
+    { type: 'user', sessionId: 'r3-9-dup', cwd: product, timestamp: '2026-12-22T12:03:01.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'order-r3-9c', is_error: false, content: 'done' }] } },
+    { type: 'assistant', sessionId: 'r3-9-dup', cwd: product, timestamp: '2026-12-22T12:03:02.000Z', message: { content: [{ type: 'tool_use', id: 'w1', name: 'mcp__linear__save_issue', input: { id: issueUuid, priority: 1 } }] } },
+    { type: 'assistant', sessionId: 'r3-9-dup', cwd: product, timestamp: '2026-12-22T12:03:03.000Z', message: { content: [{ type: 'tool_use', id: 'w2', name: 'mcp__linear__UpdateIssue', input: { issue: { id: issueUuid }, priority: 1 } }] } },
+  ]);
+  const dupRes = verifyHelperReceiptOnce({ journalFile: jDup, claudeId: 'r3-9-dup', orderId: 'order-r3-9c' });
+  assert.equal(dupRes.ok, false);
+  assert.equal(dupRes.secondEffect, true);
+});
+
+test('regression(astra-r4 P1.1): save_project({name,addTeams:[T]}) followed by CreateProject({name,teams:[{id:T}]}) counts as secondEffect', t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r4-p11-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const claude = path.join(tmp, '.claude');
+  const product = path.join(tmp, 'product');
+  fs.mkdirSync(product, { recursive: true });
+  const teamT = '00000000-0000-4000-a000-000000000010';
+  const teamF = '00000000-0000-4000-a000-000000000099';
+
+  const runPair = (name, w1, w2) => {
+    const j = writeJournal(claude, product, `r4-p11-${name}`, [
+      { type: 'assistant', sessionId: `r4-p11-${name}`, cwd: product, timestamp: '2026-12-22T13:00:00.000Z', message: { content: [{ type: 'tool_use', id: `ord-${name}`, name: 'Task', input: {} }] } },
+      { type: 'user', sessionId: `r4-p11-${name}`, cwd: product, timestamp: '2026-12-22T13:00:01.000Z', message: { content: [{ type: 'tool_result', tool_use_id: `ord-${name}`, is_error: false, content: 'done' }] } },
+      { type: 'assistant', sessionId: `r4-p11-${name}`, cwd: product, timestamp: '2026-12-22T13:00:02.000Z', message: { content: [{ type: 'tool_use', id: 'w1', ...w1 }] } },
+      { type: 'assistant', sessionId: `r4-p11-${name}`, cwd: product, timestamp: '2026-12-22T13:00:03.000Z', message: { content: [{ type: 'tool_use', id: 'w2', ...w2 }] } },
+    ]);
+    return verifyHelperReceiptOnce({ journalFile: j, claudeId: `r4-p11-${name}`, orderId: `ord-${name}` });
+  };
+
+  // Control (main parity): duplicate save_project({ name: 'X', addTeams: [T] }) gives secondEffect: true.
+  const mainDup = runPair('main-dup',
+    { name: 'mcp__linear__save_project', input: { name: 'X', addTeams: [teamT] } },
+    { name: 'mcp__linear__save_project', input: { name: 'X', addTeams: [teamT] } },
+  );
+  assert.equal(mainDup.ok, false);
+  assert.equal(mainDup.secondEffect, true);
+
+  // Astra input: save_project({ name: 'X', addTeams: [T] }) followed by CreateProject({ name: 'X', teams: [{ id: T }] }) gives secondEffect: true.
+  const crossDup = runPair('cross-dup',
+    { name: 'mcp__linear__save_project', input: { name: 'X', addTeams: [teamT] } },
+    { name: 'mcp__linear__CreateProject', input: { name: 'X', teams: [{ id: teamT }] } },
+  );
+  assert.equal(crossDup.ok, false);
+  assert.equal(crossDup.secondEffect, true);
+
+  // setTeams followed by CreateProject also collides.
+  const setDup = runPair('set-dup',
+    { name: 'mcp__linear__save_project', input: { name: 'X', setTeams: [teamT] } },
+    { name: 'mcp__linear__CreateProject', input: { name: 'X', teams: [{ id: teamT }] } },
+  );
+  assert.equal(setDup.ok, false);
+  assert.equal(setDup.secondEffect, true);
+
+  // Control: different team does NOT collide.
+  const diffTeam = runPair('diff-team',
+    { name: 'mcp__linear__save_project', input: { name: 'X', addTeams: [teamT] } },
+    { name: 'mcp__linear__CreateProject', input: { name: 'X', teams: [{ id: teamF }] } },
+  );
+  assert.equal(diffTeam.ok, true);
+});

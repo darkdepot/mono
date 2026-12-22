@@ -5,8 +5,8 @@
 ID своего этапа. Повторно сверь цель и добавь к проверке разведчика `--session <сессия> --caller <ID этапа>`.
 Если ID не получен, остановись. Дождись ответа разведчика и сверь его журнал до использования результата.
 В поручении разведчику Linear в Workbench потребуй вызвать
-`ToolSearch({"query":"select:mcp__linear__get_project"})`, до создания проекта в Idea
-`ToolSearch({"query":"select:mcp__linear__get_team"})`. Даже если инструмент виден,
+`ToolSearch({"query":"select:mcp__linear__get_project"})` (или `select:mcp__linear__RetrieveEntities`), до создания проекта в Idea
+`ToolSearch({"query":"select:mcp__linear__get_team"})` (или `select:mcp__linear__RetrieveEntities` / `select:mcp__linear__ListTeams`). Даже если инструмент виден,
 читать можно только после успешного ответа. При нарушении верни «нет загрузки инструмента»,
 отбрось результат и не запускай разведчика повторно.
 Доставка сообщения через SendMessage сама по себе не подтверждает завершение работы.

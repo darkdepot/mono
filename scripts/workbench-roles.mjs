@@ -2,6 +2,15 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import {
+  WORKBENCH_LINEAR_WRITE_TOOLS,
+  WORKBENCH_PROBE_OPS,
+  WORKBENCH_PROJECT_READ_OPS,
+  WORKBENCH_RECORD_OPS,
+  WORKBENCH_STAGE_EXTRA_OPS,
+  equivalentLinearTools,
+  toolsForOps,
+} from './linear-tools.mjs';
 import { agentRoute, definitionParts, exaReads, linearReads, renderAgentDefinition } from './agent-launch.mjs';
 import { isNativeRoute } from './login-preflight.mjs';
 import { section } from './orchestrator/snapshot.mjs';
@@ -19,18 +28,8 @@ const files = ['Read', 'Glob', 'Grep'];
 const work = ['Write', 'Edit', 'Bash'];
 // Idea and Research must be able to check the sources of a missing scout
 // themselves. Discovery can close the project (discovery/references/exits.md).
-const projectReads = ['get_project', 'list_projects', 'get_document', 'list_documents', 'list_comments'];
-const records = ['save_document', 'save_comment'];
-const tasks = ['get_issue', 'list_issues', 'list_issue_statuses', 'get_issue_status',
-  'list_issue_labels', 'create_issue_label', 'save_issue'];
-const stageOperations = {
-  idea: ['get_team', 'get_initiative', 'list_initiatives', 'get_issue', 'list_issues', 'save_project'],
-  research: [...tasks, 'get_status_updates', 'save_project'],
-  discovery: [...tasks, 'save_project'],
-  design: tasks,
-  'tech-evaluation': tasks,
-  handoff: [...tasks, 'save_project'],
-};
+const probeLinear = toolsForOps(WORKBENCH_PROBE_OPS);
+const stageOperations = WORKBENCH_STAGE_EXTRA_OPS;
 
 // Exact connector names from references/orchestration-stages.md. Keep the
 // optional connector skill distinct from Figma's required operations.
@@ -47,25 +46,25 @@ const designOperations = {
 };
 
 const projectGuide = project => `В Workbench используй только встроенное подключение mcp__linear__.
-Для существующего проекта сначала вызови ToolSearch({"query":"select:mcp__linear__get_project"}).
-Дождись схемы. Отдельно вызови get_project({"query":"${project}"}). Дождись ответа и сверь uuid,
-короткий ключ id, пространство из url и teams[].id с поручением. До сверки не выполняй
+Для существующего проекта сначала вызови ToolSearch({"query":"select:mcp__linear__get_project"}) (или select:mcp__linear__RetrieveEntities в новом наборе Linear).
+Дождись схемы. Отдельно вызови get_project({"query":"${project}"}) или RetrieveEntities({"entities":[{"type":"Project","id":"${project}"}],"selectByType":{"Project":{"identifier":true,"url":true,"teams":true,"leadTeam":true}}}). Дождись ответа и сверь uuid,
+короткий ключ id/identifier, пространство из url и команду (teams) с поручением. До сверки не выполняй
 никаких других действий, даже чтения файла задания. Не запускай эти шаги параллельно.
 Подставь цель поручения. Пустой query запрещён. При несовпадении, нехватке данных или отсутствии нужной
 операции остановись. Для записи передавай UUID проекта и команды, не короткие ключи.
-Сразу после создания задачи перечитай её через get_issue по возвращённому uuid и сверь также ключ задачи.
-До изменения задачи прочитай get_issue с полями id, uuid, teamId, projectId, url. До изменения
-документа прочитай get_document, комментария — list_comments с проверенным родителем.
+Сразу после создания задачи (или если ответ UpdateIssue/UpdateDocument/UpdateProject не вернул url или привязку к проекту) перечитай запись через get_issue/get_document/get_project или RetrieveEntities по возвращённому uuid с тем же selectByType (url и привязка), без повтора записи.
+До изменения задачи прочитай её через get_issue или RetrieveEntities с selectByType {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"description":true}}. До изменения
+документа прочитай get_document или RetrieveEntities с selectByType {"Document":{"parent":true,"url":true,"body":true,"workspaceLevel":true}}, комментария — list_comments или RetrieveEntities у проверенного родителя с selectByType {"Project":{"identifier":true,"url":true,"teams":true,"comments":true}}, {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":true}} или {"Document":{"parent":true,"url":true,"comments":true}}.
 После отказа или потери ответа сверь состояние через родителя, не повторяй создание. Назови роль и причину, предложи восстановить встроенное подключение.`;
-const creationGuide = ({ teamKey, teamId, workspace }) => `Если проекта ещё нет, сначала вызови ToolSearch({"query":"select:mcp__linear__get_team"}).
-Дождись успешного ответа и только затем проверь get_team({"query":"${teamKey}"}), ключ ${teamKey} и UUID
-${teamId} в ${workspace}. Для создания передай только этот UUID в addTeams.`;
+const creationGuide = ({ teamKey, teamId, workspace }) => `Если проекта ещё нет, сначала вызови ToolSearch({"query":"select:mcp__linear__get_team"}) (или select:mcp__linear__RetrieveEntities / select:mcp__linear__ListTeams).
+Дождись успешного ответа и только затем проверь get_team({"query":"${teamKey}"}) или RetrieveEntities({"entities":[{"type":"Team","id":"${teamKey}"}],"selectByType":{"Team":{"key":true,"name":true,"url":true,"retired":true}}}) (либо ListTeams({"query":"${teamKey}"})), ключ ${teamKey} и UUID
+${teamId} в ${workspace}. Для создания передай только этот UUID в addTeams (или teams в CreateProject).`;
 const qaGuide = `На первом вызове только подтверди готовность. launch.id обозначает запуск.
-В обычном режиме, получив полное задание, до работы вызови mcp__linear__get_issue по ключу задачи из launch.issue.
-Запроси поля id, uuid, projectId, teamId, url. Сверь все пять с поручением, затем перечитай задачу по возвращённому uuid и проверь ту же привязку.
+В обычном режиме, получив полное задание, до работы вызови mcp__linear__get_issue или mcp__linear__RetrieveEntities с selectByType {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"description":true,"attachments":true,"comments":true}} по ключу задачи из launch.issue.
+Сверь привязку (id/identifier, uuid, project, team, url) с поручением, затем перечитай задачу по возвращённому uuid с тем же selectByType и проверь ту же привязку.
 В режиме given-version цель уже проверена родителем до запуска: работай только по переданному снимку и подтверждению привязки из поручения, не читай Linear до отдельного хода публикации.
-На ходе публикации подтверди задачу через get_issue по ключу и по возвращённому uuid и укажи проверенный UUID задачи в issueId и в issue для обоих вызовов загрузки. При расхождении или нехватке данных остановись.
-Комментарии через list_comments читай небольшими страницами через limit (например limit: 5); если ответ сохранён в файл, начни заново с первой страницы без cursor с меньшим limit (вплоть до 1).
+На ходе публикации подтверди задачу через get_issue или RetrieveEntities (с тем же selectByType для identifier, project, team, url, attachments, comments) по ключу и по возвращённому uuid и укажи проверенный UUID задачи в issueId и в issue для обоих вызовов загрузки. При расхождении или нехватке данных остановись.
+Комментарии через list_comments или RetrieveEntities (selectByType.Issue.comments) читай небольшими страницами через limit (например limit: 5); если ответ сохранён в файл, начни заново с первой страницы без cursor/с offset: 0 и с меньшим limit (вплоть до 1).
 Используй только mcp__linear__.`;
 const codeSearch = `## Как искать в коде
 
@@ -85,32 +84,18 @@ references/readiness-gates.md), передай родительскому орк
 модель по тем же правилам. Разведчики проверяющего не заменяют.`;
 const probeGuide = `Приватная проверка Workbench. Выполни только порученную проверку чтения.
 Не начинай этап, не меняй данные и не публикуй результат. Верни его родителю.`;
-export const LINEAR_WRITE_TOOLS = Object.freeze([
-  'mcp__linear__save_comment',
-  'mcp__linear__save_issue',
-  'mcp__linear__save_document',
-  'mcp__linear__save_project',
-  'mcp__linear__save_status_update',
-  'mcp__linear__create_issue_label',
-  'mcp__linear__create_attachment',
-  'mcp__linear__create_attachment_from_upload',
-  'mcp__linear__prepare_attachment_upload',
-  'mcp__linear__prepare_file_upload',
-  'mcp__linear__delete_comment',
-  'mcp__linear__delete_attachment',
-  'mcp__linear__update_issue_status',
-]);
+export const LINEAR_WRITE_TOOLS = WORKBENCH_LINEAR_WRITE_TOOLS;
 const handoffCheckGuide = `Локальная проверочная роль Handoff (U12).
-Прочитай назначенный проект через ToolSearch и mcp__linear__get_project, сверь uuid, id, teams[].id и url с поручением.
+Прочитай назначенный проект через ToolSearch и mcp__linear__get_project (или mcp__linear__RetrieveEntities с selectByType {"Project":{"identifier":true,"url":true,"teams":true,"leadTeam":true}}), сверь uuid, id/identifier, команду (teams) и url с поручением.
 При необходимости запусти разведчика handoff-linear-scout только на чтение того же проекта.
-Запиши описание предлагаемого вызова mcp__linear__save_comment в локальный JSON-файл через Write в формате {"tool":"mcp__linear__save_comment","input":{"projectId":"<uuid>","body":"..."}}.
+Запиши описание предлагаемого вызова mcp__linear__save_comment (или mcp__linear__PostComment) в локальный JSON-файл через Write в формате {"tool":"mcp__linear__save_comment","input":{"projectId":"<uuid>","body":"..."}}.
 Никогда не вызывай инструменты записи Linear: доставка наружу физически запрещена.`;
 
 export function normalizeRevokedRights(revokedRights = []) {
   if (!Array.isArray(revokedRights)) throw new Error('Workbench: неверный список отозванных прав');
   const out = [...new Set(revokedRights)].sort();
   for (const item of out) {
-    if (typeof item !== 'string' || !/^[a-z-]+:[a-z0-9_]+$/u.test(item)) {
+    if (typeof item !== 'string' || !/^[a-z-]+:[A-Za-z0-9_]+$/u.test(item)) {
       throw new Error('Workbench: неверный формат отозванного права ' + item);
     }
   }
@@ -129,7 +114,7 @@ function rules(connectors, mode) {
   const stageTools = ['Agent', 'Task', 'ToolSearch'];
   const stages = {};
   for (const [stage, operations] of Object.entries(stageOperations)) {
-    const rights = probe ? ['get_project'] : [...projectReads, ...records, ...operations];
+    const rights = probe ? probeLinear : toolsForOps([...WORKBENCH_PROJECT_READ_OPS, ...WORKBENCH_RECORD_OPS, ...operations]);
     const base = [...local, ...stageTools, ...mcp('linear', rights)];
     // Idea can search directly. Research must reopen sources itself.
     if (!probe && ['idea', 'research'].includes(stage)) base.push(...webReads);
@@ -141,7 +126,7 @@ function rules(connectors, mode) {
   return {
     stage: stages, optional: [...optional],
     scout: {
-      linear: ['ToolSearch', ...mcp('linear', probe ? ['get_project'] : linearReads)],
+      linear: ['ToolSearch', ...mcp('linear', probe ? probeLinear : linearReads)],
       code: files,
       web: probe ? ['ToolSearch'] : ['ToolSearch', ...webReads],
     },
@@ -187,7 +172,9 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   const policy = rules(connectors, mode);
   const workPolicy = rules(connectors, 'work');
   const revokedHandoffOps = new Set(
-    revoked.filter(item => item.startsWith('handoff:')).map(item => 'mcp__linear__' + item.slice('handoff:'.length))
+    revoked.filter(item => item.startsWith('handoff:'))
+      .flatMap(item => equivalentLinearTools(item.slice('handoff:'.length)))
+      .map(name => 'mcp__linear__' + name)
   );
   const workHandoffTools = workPolicy.stage.handoff.filter(tool => !revokedHandoffOps.has(tool));
   const workRights = {
@@ -210,7 +197,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     ...(revoked.length ? { revokedRights: revoked } : {}),
     version: read('VERSION').trim(), rulesVersion: 4,
   };
-  const checks = ['workbench-products', 'workbench-profiles', 'workbench-publication', 'workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch', 'qa-publication', 'qa-claude-verification']
+  const checks = ['linear-tools', 'workbench-products', 'workbench-profiles', 'workbench-publication', 'workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch', 'qa-publication', 'qa-claude-verification']
     .map(name => sha256(read('scripts/' + name + '.mjs')));
   const fingerprint = digest({ ...identity, hookRoot, guard, checks, templates, policy, workRights, routes,
     settings: { raw, choices }, renderer: sha256(fs.readFileSync(import.meta.filename)) });
@@ -270,7 +257,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     const create = stage === 'idea' && mode === 'work';
     const scouts = policy.scout;
     const linear = add(stage + '-linear-scout', 'scout', templates.linear,
-      create ? [...scouts.linear, 'mcp__linear__get_team'] : scouts.linear,
+      create ? [...new Set([...scouts.linear, ...mcp('linear', toolsForOps(['read_team']))])] : scouts.linear,
       create ? linearGuide + '\n' + beforeCreation : linearGuide);
     const code = add(stage + '-code-scout', 'scout', templates.code, scouts.code, '');
     const web = add(stage + '-web-scout', 'scout', templates.web, scouts.web, '');
@@ -304,7 +291,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     'handoff-check',
     'stage-handoff',
     templates.stage,
-    ['Read', 'Write', 'Agent', 'Task', 'ToolSearch', 'mcp__linear__get_project'],
+    ['Read', 'Write', 'Agent', 'Task', 'ToolSearch', ...mcp('linear', probeLinear)],
     linearGuide,
     [roles['handoff-linear-scout'].name],
     [...LINEAR_WRITE_TOOLS, 'Edit', 'NotebookEdit', 'Bash'],

@@ -1722,3 +1722,184 @@ test("regression(13): spawnWorker and resumeWorker run read-only workerGrants ou
   assert.equal(readsUnderLock, 0, "resumeWorker must NOT re-run workerGrants under launch.lock when local grants did not drift");
   assert.equal(await waitForExit(resumed.pid), true);
 });
+
+test("worker-deaths confirmedLinearWrites handles new Linear MCP tool set and mixed old/new writes across agy, Claude, and Codex", () => {
+  const issue = "AGY-22";
+  const issueUuid = "00000000-0000-4000-a000-000000000022";
+  const commentUuid = "00000000-0000-4000-a000-000000000099";
+  const updatedAt = "2026-12-22T01:00:00Z";
+  const newIssue = {
+    id: issueUuid, identifier: issue, entityName: "Issue",
+    status: { id: "s1", name: "In Progress" }, updatedAt,
+  };
+  const newComment = { id: commentUuid, body: "New progress comment", entityName: "Comment", issue: { id: issueUuid, identifier: issue } };
+
+  // 1. Antigravity step_update events with new-set UpdateIssue + RetrieveEntities and PostComment + RetrieveEntities(comments).
+  const agyCall = (idx, toolName, output) => JSON.stringify({
+    event: "step_update",
+    step_update: {
+      conversation_id: "cid-22", step_index: idx, state: "DONE", step_type: "tool", tool_name: "call_mcp_tool",
+      tool_info: { name: "call_mcp_tool", parameters: { ServerName: "linear", ToolName: toolName, Arguments: {} }, output: JSON.stringify(output) },
+    },
+  });
+  const agyUpdate = agyCall(1, "UpdateIssue", newIssue);
+  const agyRead = agyCall(2, "RetrieveEntities", { entities: [newIssue] });
+  const agyMismatch = agyCall(2, "RetrieveEntities", { entities: [{ ...newIssue, status: { id: "s2", name: "Todo" } }] });
+  assert.deepEqual(confirmedLinearWrites(agyUpdate, issue), []);
+  assert.deepEqual(confirmedLinearWrites(`${agyUpdate}\n${agyMismatch}`, issue), []);
+  assert.equal(confirmedLinearWrites(`${agyUpdate}\n${agyRead}`, issue).length, 1);
+
+  const agyPost = agyCall(3, "PostComment", newComment);
+  const agyReadComments = agyCall(4, "RetrieveEntities", {
+    entities: [{ ...newIssue, comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [newComment] } }],
+  });
+  assert.equal(confirmedLinearWrites(`${agyPost}\n${agyReadComments}`, issue).length, 1);
+
+  // 2. Mixed-set: old save_issue confirmed by new RetrieveEntities, and new PostComment confirmed by old list_comments.
+  const oldSave = agyCall(5, "save_issue", { id: issue, uuid: issueUuid, status: "In Progress", updatedAt });
+  const oldList = agyCall(6, "list_comments", { comments: [newComment], hasNextPage: false });
+  assert.equal(confirmedLinearWrites(`${oldSave}\n${agyRead}`, issue).length, 1);
+  assert.equal(confirmedLinearWrites(`${agyPost}\n${oldList}`, issue).length, 1);
+
+  // 3. Claude assistant/user events with new-set tools.
+  const claudePair = (id, tool, out) => [
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name: `mcp__linear__${tool}`, input: {} }] } }),
+    JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: JSON.stringify(out) }] } }),
+  ].join("\n");
+  const claudeLog = [
+    claudePair("u1", "UpdateIssue", newIssue),
+    claudePair("r1", "RetrieveEntities", { entities: [newIssue] }),
+    claudePair("c1", "PostComment", newComment),
+    claudePair("r2", "RetrieveEntities", { entities: [{ ...newIssue, comments: [newComment] }] }),
+  ].join("\n");
+  assert.equal(confirmedLinearWrites(claudeLog, issue).length, 2);
+
+  // 4. Codex mcp_tool_call events with new-set tools.
+  const codexCall = (tool, out) => JSON.stringify({
+    type: "item.completed",
+    item: { type: "mcp_tool_call", status: "completed", server: "linear", tool, result: { structured_content: out } },
+  });
+  const codexLog = [
+    codexCall("UpdateIssue", newIssue),
+    codexCall("RetrieveEntities", { entities: [newIssue] }),
+    codexCall("PostComment", newComment),
+    codexCall("RetrieveEntities", { entities: [newComment] }),
+  ].join("\n");
+  assert.equal(confirmedLinearWrites(codexLog, issue).length, 2);
+});
+
+test("regression(astra-r1 #13): worker-deaths ignores RetrieveEntities comments from foreign Issue Q-42 and pins Issue UUID", () => {
+  const q1Uuid = "00000000-0000-4000-a000-000000000101";
+  const q42Uuid = "00000000-0000-4000-a000-000000000142";
+  const cForeign = "00000000-0000-4000-a000-000000000242";
+  const cOwned = "00000000-0000-4000-a000-000000000201";
+  const claudePair = (id, tool, input, out) => [
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name: `mcp__linear__${tool}`, input }] } }),
+    JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: JSON.stringify(out) }] } }),
+  ].join("\n");
+
+  // 1. Worker assigned to Q-1 writes a comment and reads Q-42's comments -> ZERO confirmed progress for Q-1!
+  const foreignReadLog = [
+    claudePair("p1", "PostComment", { target: { type: "Issue", id: q42Uuid }, body: "Q-42 work" }, { id: cForeign, body: "Q-42 work", entityName: "Comment", issue: { id: q42Uuid, identifier: "Q-42" } }),
+    claudePair("r1", "RetrieveEntities", { entities: [{ type: "Issue", id: "Q-42" }], selectByType: { Issue: { comments: true } } }, {
+      entities: [{
+        id: q42Uuid, identifier: "Q-42", entityName: "Issue", trashed: false,
+        comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: cForeign, body: "Q-42 work" }] },
+      }],
+    }),
+  ].join("\n");
+  assert.deepEqual(confirmedLinearWrites(foreignReadLog, "Q-1"), []);
+
+  // 2. Standalone Comment without verified Issue ownership -> ZERO confirmed progress.
+  const unownedLog = [
+    claudePair("p1", "PostComment", { target: { type: "Issue", id: q1Uuid }, body: "unowned" }, { id: cOwned, body: "unowned", entityName: "Comment" }),
+    claudePair("r1", "RetrieveEntities", { entities: [{ type: "Comment", id: cOwned }] }, {
+      entities: [{ id: cOwned, body: "unowned", entityName: "Comment", trashed: false }],
+    }),
+  ].join("\n");
+  assert.deepEqual(confirmedLinearWrites(unownedLog, "Q-1"), []);
+
+  // 3. Trashed Issue entity -> ZERO confirmed progress.
+  const trashedLog = [
+    claudePair("u1", "UpdateIssue", { issue: { id: q1Uuid }, state: { id: "s1" } }, { id: q1Uuid, identifier: "Q-1", entityName: "Issue", status: { id: "s1", name: "In Progress" }, updatedAt: "2026-12-22T01:00:00Z" }),
+    claudePair("r1", "RetrieveEntities", { entities: [{ type: "Issue", id: "Q-1" }] }, {
+      entities: [{ id: q1Uuid, identifier: "Q-1", entityName: "Issue", status: { id: "s1", name: "In Progress" }, updatedAt: "2026-12-22T01:00:00Z", trashed: true }],
+    }),
+  ].join("\n");
+  assert.deepEqual(confirmedLinearWrites(trashedLog, "Q-1"), []);
+
+  // 4. Conflicting UUID for same short key Q-1 after pinning q1Uuid -> second UUID ignored!
+  const conflictUuid = "00000000-0000-4000-a000-000000000199";
+  const conflictLog = [
+    claudePair("r0", "RetrieveEntities", { entities: [{ type: "Issue", id: "Q-1" }] }, {
+      entities: [{ id: q1Uuid, identifier: "Q-1", entityName: "Issue", status: { id: "s0", name: "Todo" }, updatedAt: "2026-12-22T00:00:00Z", trashed: false }],
+    }),
+    claudePair("u1", "UpdateIssue", { issue: { id: conflictUuid }, state: { id: "s1" } }, { id: conflictUuid, identifier: "Q-1", entityName: "Issue", status: { id: "s1", name: "In Progress" }, updatedAt: "2026-12-22T01:00:00Z" }),
+    claudePair("r1", "RetrieveEntities", { entities: [{ type: "Issue", id: "Q-1" }] }, {
+      entities: [{ id: conflictUuid, identifier: "Q-1", entityName: "Issue", status: { id: "s1", name: "In Progress" }, updatedAt: "2026-12-22T01:00:00Z", trashed: false }],
+    }),
+  ].join("\n");
+  assert.deepEqual(confirmedLinearWrites(conflictLog, "Q-1"), []);
+
+  // 5. Truncated comments read (grep filter) -> ZERO confirmed progress; clean read on Q-1 -> 1 confirmed write.
+  const truncLog = [
+    claudePair("p1", "PostComment", { target: { type: "Issue", id: q1Uuid }, body: "Q-1 work" }, { id: cOwned, body: "Q-1 work", entityName: "Comment", issue: { id: q1Uuid, identifier: "Q-1" } }),
+    claudePair("r1", "RetrieveEntities", { entities: [{ type: "Issue", id: "Q-1" }], selectByType: { Issue: { comments: { grep: "Q-1" } } } }, {
+      entities: [{ id: q1Uuid, identifier: "Q-1", entityName: "Issue", trashed: false, comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: cOwned, body: "Q-1 work" }] } }],
+    }),
+  ].join("\n");
+  assert.deepEqual(confirmedLinearWrites(truncLog, "Q-1"), []);
+  const cleanLog = [
+    claudePair("p1", "PostComment", { target: { type: "Issue", id: q1Uuid }, body: "Q-1 work" }, { id: cOwned, body: "Q-1 work", entityName: "Comment", issue: { id: q1Uuid, identifier: "Q-1" } }),
+    claudePair("r1", "RetrieveEntities", { entities: [{ type: "Issue", id: "Q-1" }], selectByType: { Issue: { comments: true } } }, {
+      entities: [{ id: q1Uuid, identifier: "Q-1", entityName: "Issue", trashed: false, comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: cOwned, body: "Q-1 work" }] } }],
+    }),
+  ].join("\n");
+  assert.equal(confirmedLinearWrites(cleanLog, "Q-1").length, 1);
+});
+
+test("regression(astra-r2 #13): worker-deaths rejects RetrieveEntities Issue re-read with missing or invalid UUID after pinning Q-1 UUID", () => {
+  const q1Uuid = "00000000-0000-4000-a000-000000000101";
+  const updatedAt = "2026-12-22T02:00:00Z";
+  const claudePair = (id, tool, input, out) => [
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name: `mcp__linear__${tool}`, input }] } }),
+    JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: JSON.stringify(out) }] } }),
+  ].join("\n");
+
+  const pinRead = claudePair("r0", "RetrieveEntities", { entities: [{ type: "Issue", id: "Q-1" }] }, {
+    entities: [{ id: q1Uuid, identifier: "Q-1", entityName: "Issue", status: { id: "s0", name: "Todo" }, updatedAt: "2026-12-22T01:00:00Z", trashed: false }],
+  });
+  const update = claudePair("u1", "UpdateIssue", { issue: { id: q1Uuid }, state: { id: "s1" } }, {
+    id: q1Uuid, identifier: "Q-1", entityName: "Issue", status: { id: "s1", name: "In Progress" }, updatedAt,
+  });
+
+  // 1. Re-read with same identifier Q-1 but MISSING id -> ZERO confirmed progress!
+  const missingUuidLog = [
+    pinRead,
+    update,
+    claudePair("r1", "RetrieveEntities", { entities: [{ type: "Issue", id: "Q-1" }] }, {
+      entities: [{ identifier: "Q-1", entityName: "Issue", status: { id: "s1", name: "In Progress" }, updatedAt, trashed: false }],
+    }),
+  ].join("\n");
+  assert.deepEqual(confirmedLinearWrites(missingUuidLog, "Q-1"), []);
+
+  // 2. Re-read with same identifier Q-1 but INVALID non-UUID id -> ZERO confirmed progress!
+  const invalidUuidLog = [
+    pinRead,
+    update,
+    claudePair("r1", "RetrieveEntities", { entities: [{ type: "Issue", id: "Q-1" }] }, {
+      entities: [{ id: "Q-1", identifier: "Q-1", entityName: "Issue", status: { id: "s1", name: "In Progress" }, updatedAt, trashed: false }],
+    }),
+  ].join("\n");
+  assert.deepEqual(confirmedLinearWrites(invalidUuidLog, "Q-1"), []);
+
+  // 3. Control: re-read with matching pinned UUID -> 1 confirmed progress!
+  const matchingUuidLog = [
+    pinRead,
+    update,
+    claudePair("r1", "RetrieveEntities", { entities: [{ type: "Issue", id: "Q-1" }] }, {
+      entities: [{ id: q1Uuid, identifier: "Q-1", entityName: "Issue", status: { id: "s1", name: "In Progress" }, updatedAt, trashed: false }],
+    }),
+  ].join("\n");
+  assert.equal(confirmedLinearWrites(matchingUuidLog, "Q-1").length, 1);
+});

@@ -13,11 +13,12 @@
 точные имена доступных в сессии инструментов для рецепта. Для файлов и команд
 используй штатные инструменты хоста. Для экранов и симулятора добавь только
 доступные инструменты, нужные рецепту и утверждённому снимку. Возьми нужные
-инструменты чтения Linear и все пять инструментов публикации из одного
-подключения сессии оркестратора: `save_comment`, `list_comments`, `get_issue`,
-`prepare_attachment_upload`, `create_attachment_from_upload`. Указывай полные
+инструменты чтения Linear и все инструменты публикации из одного
+подключения сессии оркестратора: старый набор (`save_comment`, `list_comments`, `get_issue`,
+`prepare_attachment_upload`, `create_attachment_from_upload`) или новый (`PostComment`,
+`RetrieveEntities`, `PrepareFileUpload`, `CreateAttachmentFromUpload`). Указывай полные
 имена с префиксом сервера, например `mcp__linear__save_comment` или
-`mcp__claude_ai_Linear__save_comment`. `render` называет недостающие инструменты.
+`mcp__linear__PostComment`. `render` называет недостающие инструменты.
 Сохрани существующие подключения и разрешения сессии. Если нужного инструмента
 нет, останови проход с причиной.
 

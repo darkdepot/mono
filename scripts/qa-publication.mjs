@@ -8,14 +8,13 @@ import { sessionDirectory } from './workbench-profiles.mjs';
 import { root as installerState, wbName, beforeStateChange, home } from './workbench-host.mjs';
 import { verifyClaudeQaPassLog } from './qa-claude-verification.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
+import { QA_LINEAR_TOOL_NAMES } from './linear-tools.mjs';
 import { openPassReason } from './qa-progress.mjs';
 
 export const QA_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 export const QA_HEAD = /^[a-f0-9]{40}$/;
 export const LEGACY_PUBLICATIONS = 'qa/legacy-publications.json';
-export const QA_LINEAR_TOOLS = Object.freeze([
-  'save_comment', 'list_comments', 'get_issue', 'prepare_attachment_upload', 'create_attachment_from_upload',
-]);
+export const QA_LINEAR_TOOLS = QA_LINEAR_TOOL_NAMES;
 const RUN_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const CLAUDE_VERIFICATION_VERSION = 1;
 const publicationRefusals = Object.freeze({
@@ -276,8 +275,11 @@ export function checkWorkbenchPublication(identity, launch, agentId, op, args, m
   if (op === 'save_comment') {
     need(!Object.hasOwn(args, 'id') && !Object.hasOwn(args, 'parentId') && args.body === formatQaPublication(identity),
       'тело публикации отличается от сохранённого отчёта QA');
+  } else if (op === 'PostComment') {
+    need(args.target?.type === 'Issue' && !Object.hasOwn(args.target, 'anchor') && args.body === formatQaPublication(identity),
+      'тело публикации отличается от сохранённого отчёта QA');
   } else {
-    const field = op === 'prepare_attachment_upload' ? 'filename' : 'title';
+    const field = ['prepare_attachment_upload', 'PrepareFileUpload'].includes(op) ? 'filename' : 'title';
     need(launch.mainVideo && args[field] === path.basename(launch.mainVideo) &&
       (!Object.hasOwn(args, 'title') || args.title === args[field]), 'другое вложение QA');
     need(turn.videoDigest === workbenchVideo(launch, paths.dir), 'файл записи QA изменился');

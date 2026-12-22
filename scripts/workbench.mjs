@@ -7,6 +7,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import {
+  entityTypeOf,
+  extractEntities,
+  fieldSelection,
+  normalizeIssueEntity,
+  normalizeProjectEntity,
+  normalizeTeamEntity,
+  selectionTruncatesField,
+  unwrapMcpPayload,
+} from './linear-tools.mjs';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { checkWorkbenchRole, selectWorkbenchRole } from './workbench-roles.mjs';
 import { home, root, probeRoot, hostKind, workbenchSession, processBudget, diagnostic, GUARD_JOURNAL_WAIT_MS, INITIAL_LINEAR_WAIT_MS, JOURNAL_TIMEOUT_REASON, PROCESS_BUDGET_MS, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
@@ -467,12 +477,41 @@ function assignment({ bundle, state }) {
     } };
 }
 
+function eventResultPayload(events, callId) {
+  const res = events.find(e => e.type === 'tool_result' && e.tool_use_id === callId);
+  if (!res || res.is_error) return null;
+  return unwrapMcpPayload(res.content);
+}
+
 // Use the same successful, built-in reads for local handoffs as for the
 // assistant. Neither the state file nor the snapshot establishes identity.
 function issueRead(ctx, target, read = null) {
   const events = ctx.main.events.slice(ctx.main.events.findLastIndex(e => e.type === 'disconnect') + 1);
-  const calls = events.filter(event => ['mcp__linear__get_issue', 'mcp__linear__save_issue'].includes(event.name) &&
-    [target.issue, target.issueId].includes(event.input.id));
+  const matchesIssueCall = event => {
+    if (['mcp__linear__get_issue', 'mcp__linear__save_issue'].includes(event.name)) {
+      return [target.issue, target.issueId].includes(event.input?.id);
+    }
+    if (event.name === 'mcp__linear__UpdateIssue') return event.input?.issue?.id === target.issueId;
+    if (event.name === 'mcp__linear__CreateIssue') {
+      const payload = eventResultPayload(events, event.id);
+      const ent = payload ? extractEntities(payload, 'Issue')[0] : null;
+      const iss = ent ? normalizeIssueEntity(ent) : null;
+      return Boolean(iss && (iss.uuid === target.issueId || iss.key === target.issue));
+    }
+    if (event.name === 'mcp__linear__RetrieveEntities' && Array.isArray(event.input?.entities) &&
+        event.input.entities.length === 1 && event.input.entities[0]?.type === 'Issue') {
+      const reqId = event.input.entities[0].id;
+      const payload = eventResultPayload(events, event.id);
+      if (payload) {
+        const ent = extractEntities(payload, 'Issue')[0];
+        const iss = ent && entityTypeOf(ent) === 'Issue' ? normalizeIssueEntity(ent) : null;
+        return Boolean(iss && (iss.uuid === target.issueId || iss.key === target.issue));
+      }
+      return [target.issue, target.issueId].includes(reqId);
+    }
+    return false;
+  };
+  const calls = events.filter(matchesIssueCall);
   const last = calls.at(-1);
   const scope = linearScope(ctx.bundle.binding, target, 'orchestrator');
   const results = parentReads(events, read, []).concurrent;
@@ -484,11 +523,20 @@ function issueRead(ctx, target, read = null) {
   for (const call of calls) {
     if (settled.has(call.id)) continue;
     const result = results.find(([, input]) => input === call.input);
-    need(result?.[0] === 'get_issue' && result[2] && call.tools.has(call.name) && ctx.main.tools.has(call.name),
+    const isRead = result?.[0] === 'get_issue' || result?.[0] === 'RetrieveEntities';
+    need(isRead && result[2] && call.tools.has(call.name) && ctx.main.tools.has(call.name),
       'повторите get_issue для ' + target.issue);
-    scope.result('get_issue', result[1], result[2]);
-    if (data) need(data.description === result[2].description, 'расходятся параллельные ответы get_issue');
-    data = result[2];
+    if (result[0] === 'RetrieveEntities') {
+      need(!selectionTruncatesField(fieldSelection(call.input?.selectByType, 'Issue', 'description')),
+        'повторите get_issue для ' + target.issue);
+    }
+    scope.result(result[0], result[1], result[2]);
+    const current = result[0] === 'RetrieveEntities'
+      ? extractEntities(result[2], 'Issue')[0]
+      : result[2];
+    need(current, 'повторите get_issue для ' + target.issue);
+    if (data) need(data.description === current.description, 'расходятся параллельные ответы get_issue');
+    data = current;
   }
   need(data && scope.assignedIssue(), 'повторите get_issue для ' + target.issue);
   return data;
@@ -791,7 +839,7 @@ function parentScope(ctx, events, order, caller, requireIssue = false) {
       if (!previous.target?.create) continue;
       need(caller && sameOrder(previous, order), 'создание уже поручено. Сверьте проект без повторного создания');
       const idea = child(ctx, caller, ctx.bundle.roles.idea.name, 1);
-      need(idea.meta.toolUseId === call.id && !idea.log.events.some(e => e.name === 'mcp__linear__save_project'),
+      need(idea.meta.toolUseId === call.id && !idea.log.events.some(e => ['mcp__linear__save_project', 'mcp__linear__CreateProject'].includes(e.name)),
         'создание уже начато. Сверьте проект без повтора');
       const finished = inspect(ctx, caller, idea.role.name);
       need(sameOrder({ target: finished.target, read: previous.read }, order), 'другое поручение Idea');
@@ -939,7 +987,7 @@ function linked(ctx, entry, expected, complete = false) {
       if (id === 'idea' && order.target.create) {
         const index = entry.log.rows.indexOf(entry.log.instructions.find(row => exactMessage(row, prompt)));
         need(index >= 0 && sameOrder(order, next) &&
-          !entry.log.events.some(e => e.name === 'mcp__linear__save_project' && entry.log.rows.indexOf(e.row) < index),
+          !entry.log.events.some(e => ['mcp__linear__save_project', 'mcp__linear__CreateProject'].includes(e.name) && entry.log.rows.indexOf(e.row) < index),
           'поручение Idea изменилось после начала создания');
         order = next;
       } else need(isDeepStrictEqual(order, next), 'продолжение содержит другое поручение');
@@ -1241,16 +1289,73 @@ export function after({ session, probe, agent, name, call, log, launch, target, 
   } catch (error) { throw diagnostic(name, error, ctx?.bundle.product); }
 }
 
+function matchesParentRead(event, target, events, binding) {
+  if (event.type !== 'tool_use') return false;
+  if (target.create) {
+    if (event.name === 'mcp__linear__get_team') return true;
+    if (event.name === 'mcp__linear__RetrieveEntities') {
+      const ents = event.input?.entities;
+      if (!Array.isArray(ents) || ents.length !== 1 || ents[0]?.type !== 'Team') return false;
+      const payload = eventResultPayload(events, event.id);
+      if (payload) {
+        const list = extractEntities(payload, 'Team');
+        if (list.length !== 1) return false;
+        const t = normalizeTeamEntity(list[0]);
+        return entityTypeOf(list[0]) === 'Team' && !t.retired && (t.id === binding.teamId || t.key === binding.teamKey);
+      }
+      return [binding.teamKey, binding.teamId].includes(ents[0].id);
+    }
+    if (event.name === 'mcp__linear__ListTeams') {
+      if (![binding.teamKey, binding.teamId].includes(event.input?.query)) return false;
+      const payload = eventResultPayload(events, event.id);
+      if (payload) {
+        const list = Array.isArray(payload) ? payload : (payload.teams ?? payload.entities ?? payload.items ?? []);
+        return Array.isArray(list) && list.some(item => item?.id === binding.teamId && item?.key === binding.teamKey);
+      }
+      return true;
+    }
+    return false;
+  }
+  if (target.projectId === null) {
+    if (event.name === 'mcp__linear__get_issue') return [target.issue, target.issueId].includes(event.input?.id);
+    if (event.name === 'mcp__linear__RetrieveEntities') {
+      const ents = event.input?.entities;
+      if (!Array.isArray(ents) || ents.length !== 1 || ents[0]?.type !== 'Issue') return false;
+      const payload = eventResultPayload(events, event.id);
+      if (payload) {
+        const list = extractEntities(payload, 'Issue');
+        if (list.length !== 1) return false;
+        const iss = normalizeIssueEntity(list[0]);
+        return entityTypeOf(list[0]) === 'Issue' && !iss.trashed && (iss.uuid === target.issueId || iss.key === target.issue);
+      }
+      return [target.issue, target.issueId].includes(ents[0].id);
+    }
+    return false;
+  }
+  if (event.name === 'mcp__linear__get_project') return [target.project, target.projectId].includes(event.input?.query);
+  if (event.name === 'mcp__linear__RetrieveEntities') {
+    const ents = event.input?.entities;
+    if (!Array.isArray(ents) || ents.length !== 1 || ents[0]?.type !== 'Project') return false;
+    const payload = eventResultPayload(events, event.id);
+    if (payload) {
+      const list = extractEntities(payload, 'Project');
+      if (list.length !== 1) return false;
+      const proj = normalizeProjectEntity(list[0]);
+      return entityTypeOf(list[0]) === 'Project' && !proj.trashed &&
+        (proj.uuid === target.projectId || (target.project && proj.key === target.project));
+    }
+    return [target.project, target.projectId].includes(ents[0].id);
+  }
+  return false;
+}
+
 function before(ctx, args, input) {
   need(ctx.client !== 'antigravity', 'команда before требует сессию Claude Workbench');
   const target = JSON.parse(args.target);
   const { bundle, main } = ctx;
   let read = args.read;
   if (read === undefined) {
-    const matches = main.events.filter(e => e.type === 'tool_use' && (target.create
-      ? e.name === 'mcp__linear__get_team'
-      : target.projectId === null ? e.name === 'mcp__linear__get_issue' && [target.issue, target.issueId].includes(e.input.id)
-      : e.name === 'mcp__linear__get_project' && [target.project, target.projectId].includes(e.input.query)));
+    const matches = main.events.filter(e => matchesParentRead(e, target, main.events, bundle.binding));
     need(matches.length === 1, 'нет однозначного чтения родителя для этого поручения');
     read = matches[0].id;
   }

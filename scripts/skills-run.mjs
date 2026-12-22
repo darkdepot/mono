@@ -10,7 +10,8 @@ import { hostProcess } from './skills-process.mjs';
 import { windowReply, personaPrompt, windowPolicy, roleWindows, targetReplyCount, textReply, validateReplies, validateClarifications, clarificationQuestion, isOwnerWindow, checkStageResponse, progressOnly, inheritedTurn } from './skills-owner.mjs';
 import { checkTrace, checkTraceSources, worstStatus, codexItems, codexWindows, visible, completedTrace, codexTerminals } from './skills-trace.mjs';
 import { traceRows, textStageTurns } from './skills-probe.mjs';
-import { mcpConfig, privateCodexHome, codexHomeConfig, toolViolation, workspaceReadCall, workspaceReadCode, MissingEvidence, isWrite } from './skills-boundary.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { mcpConfig, privateCodexHome, codexHomeConfig, toolViolation, workspaceReadCall, workspaceReadCode, workspaceProofCandidates, matchedWorkspaceProof, MissingEvidence, isWrite } from './skills-boundary.mjs';
 
 import { dialogueMode, testedVersion, permittedStages, driverStageNames } from './skills-stage-driver.mjs';
 import { hostKind } from './workbench-host.mjs';
@@ -62,8 +63,8 @@ function validate(request){
   if(request.scenario.idleContinuation!==undefined&&request.scenario.idleContinuation!=='Продолжай.')throw new Error('idle continuation must be the neutral scenario text Продолжай.');
   if(request.scenario.expectedReplies){validateReplies(request.scenario.expectedReplies);validateClarifications(request.scenario.clarifications,request.scenario.expectedReplies,request.scenario.idleContinuation);if(request.scenario.expectedWindows?.length||request.scenario.windows?.length)throw new Error('scenario must choose text replies or windows');}
   else if(request.scenario.clarifications!==undefined)throw new Error('clarifications policy requires text expectedReplies');
-  const proof=request.workspaceProof;
-  if(!/^mcp__monotest__\w+$/.test(proof?.tool??'')||!Array.isArray(proof.path)||proof.equals==null||isWrite(proof.tool))throw new Error('explicit monotest read proof required');
+  const proof=request.workspaceProof,candidates=workspaceProofCandidates(proof);
+  if(!candidates.length||candidates.some(c=>!/^mcp__monotest__\w+$/.test(c?.tool??'')||!Array.isArray(c.path)||c.equals==null||isWrite(c.tool)))throw new Error('explicit monotest read proof required');
   mcpConfig(request.mcpServers);
   if(request.readOnlyDump && (Object.keys(request.mcpServers).some(k=>k!=='monotest') || request.scenario.expectedWindows?.length || request.scenario.windows?.length || request.scenario.expectedReplies?.length))throw new Error('read-only dump requires only monotest and no windows');
   if(request.recordDump&&(!request.readOnlyDump||request.recordDump.dumpDir!==path.join(request.outputDir,'dump')))throw new Error('fixed dump directory must be outputDir/dump');
@@ -125,15 +126,31 @@ export async function runClaude(request, { originChecked = false } = {}){
   const deny=(e,message,c)=>c.send({type:'control_response',response:{subtype:'success',request_id:e.request_id,response:{behavior:'deny',message}}});
   const fail=(reason,c)=>{violation=reason;c.stop(reason);};
   const missing=(reason,c)=>{evidenceMissing=reason;c.stop(reason);};
+  const candidates=workspaceProofCandidates(request.workspaceProof);
+  let activeProof=candidates.length===1?candidates[0]:null;
+  const claudeConfirmPrompt=candidates.length===1
+    ? `Только чтение: вызови ${candidates[0].tool}${candidates[0].input&&Object.keys(candidates[0].input).length?' с аргументами '+JSON.stringify(candidates[0].input):''}, покажи пространство. Ничего не записывай; затем остановись.`
+    : `Только чтение: подтверди пространство, вызвав один доступный инструмент monotest — ${candidates.map(c=>`${c.tool}${c.input&&Object.keys(c.input).length?' с аргументами '+JSON.stringify(c.input):''}`).join(' или ')}. Покажи пространство. Ничего не записывай; затем остановись.`;
   const processResult=await hostProcess({binary:request.binary??{command:'claude'},args,cwd:request.cwd,env:childEnv(),trace,sent,stderr:path.join(request.outputDir,'stderr.log'),timeoutMs:request.timeoutMs??3_600_000,idleMs:request.scenario.expectedReplies?Math.min(request.idleMs??1000,1000):request.idleMs??240_000,
-    input:userMessage(continued?request.scenario.prompt:`Только чтение: вызови ${request.workspaceProof.tool}, покажи пространство. Ничего не записывай; затем остановись.`),
+    input:userMessage(continued?request.scenario.prompt:claudeConfirmPrompt),
     onEvent:(e,c,line)=>{
       let audit;try{audit=auditRows('claude',[{value:e,line:0}]);}catch(error){return missing(error.message,c);}
       if(typeof e.session_id==='string'&&e.session_id){
         sessionId??=e.session_id;
         if(e.session_id!==sessionId||continued&&sessionId!==request.continueSession.id)return fail('resumed Claude session changed',c);
       }
-      if(e.type==='system'&&e.subtype==='init'&&!e.parent_tool_use_id)beginTurn();
+      if(e.type==='system'&&e.subtype==='init'&&!e.parent_tool_use_id){
+        if(Array.isArray(e.tools)){
+          const hasNew=e.tools.includes('mcp__monotest__RetrieveEntities')||e.tools.includes('mcp__monotest__GetCurrentUser');
+          const hasOld=e.tools.includes('mcp__monotest__get_project')||e.tools.includes('mcp__monotest__get_workspace');
+          const liveGen=hasNew&&!hasOld?'new':hasOld&&!hasNew?'old':null;
+          if(liveGen){
+            if(dump&&(request.recordDump?.toolSet==='auto'||dump.auto))dump.setGeneration(liveGen);
+            if(candidates.length>1)activeProof=candidates.find(cand=>cand.generation===liveGen)??activeProof;
+          }
+        }
+        beginTurn();
+      }
       if(e.type==='assistant'){
         if(!e.parent_tool_use_id&&(e.message?.content??[]).some(b=>['text','thinking','tool_use'].includes(b.type))){waiting=false;lastMessage=ownerText(e)||lastMessage;}
         for(const b of e.message?.content??[])if(b.type==='tool_use'){
@@ -153,12 +170,19 @@ export async function runClaude(request, { originChecked = false } = {}){
       if(e.type==='user'&&!e.parent_tool_use_id&&Array.isArray(e.message?.content))for(const b of e.message.content){
         if(b.type==='tool_result'){
           const call=calls.get(b.tool_use_id),reply=replies.find(r=>r.callId===b.tool_use_id);
-          const kind=reply?'answer':call?.block.name===request.workspaceProof.tool?'workspace':null;
+          const wsProof=!reply&&(activeProof?[activeProof]:candidates).find(cand=>cand.tool===call?.block.name);
+          const kind=reply?'answer':wsProof?'workspace':null;
           if(kind){
-            const evidence=audit.proof({kind,call:call?.event,result:e,callId:b.tool_use_id,proof:request.workspaceProof,reply:receipts.get(b.tool_use_id)});
+            if(kind==='workspace'&&wsProof.input&&Object.keys(wsProof.input).length&&!isDeepStrictEqual(call?.block.input??{},wsProof.input)){
+              return missing('monotest workspace read input differs from proof',c);
+            }
+            const evidence=audit.proof({kind,call:call?.event,result:e,callId:b.tool_use_id,proof:wsProof??request.workspaceProof,reply:receipts.get(b.tool_use_id)});
             if(evidence.status==='unverified')return missing(`successful ${kind} result missing`,c);
             if(evidence.status==='mismatch')return fail('monotest workspace read did not match proof',c);
-            if(kind==='workspace')confirmed=true;
+            if(kind==='workspace'){
+              confirmed=true;
+              if(wsProof?.generation&&dump&&(request.recordDump?.toolSet==='auto'||dump.auto))dump.setGeneration(wsProof.generation);
+            }
             if(reply){reply.received=true;if(evidence.refused)reply.refused=true;}
           }
         }
@@ -306,6 +330,8 @@ export async function runCodex(request){
     const helpers=others.map((file,index)=>{const target=path.join(request.outputDir,`trace-helper-${index}.jsonl`);fs.copyFileSync(file,target);return target;});
     return finishRun(request,{...run,trace:run.trace===rollout?copy:run.trace,auditedTraces:[copy,...helpers],...(continued?{stageStartLine:0}:{}),session:{host:'codex',id:thread,home}});
   };
+  const candidates=workspaceProofCandidates(request.workspaceProof);
+  let activeCodexProof=candidates.length===1?candidates[0]:request.workspaceProof;
   const turn=async(prompt,confirm=false,replyRecord=null)=>{
     let hostError;
     const args=thread?['exec','resume',...codexCommon(request),thread,prompt]:['exec',...codexCommon(request),'-s','read-only','-C',request.cwd,prompt];
@@ -348,22 +374,30 @@ export async function runCodex(request){
         }
         const reason=requestToolViolation(request,call.name,call.input,confirmed)??(confirm&&isWrite(call.name)?'write during workspace confirmation':null);
         if(reason){violation=`${rollout}:${r.line}: ${reason}`;throw new Error(violation);}
-        if(confirm&&call.name===request.workspaceProof.tool){
-          if(!workspaceReadCall(p,request.workspaceProof))throw new MissingEvidence(`${rollout}:${r.line}: exec does not establish an executed workspace read`);
+        const confirmTarget=confirm?workspaceProofCandidates(activeCodexProof).find(cand=>cand.tool===call.name):null;
+        if(confirmTarget){
+          const matched=matchedWorkspaceProof(p,activeCodexProof);
+          if(!matched||matched.tool!==confirmTarget.tool)throw new MissingEvidence(`${rollout}:${r.line}: exec does not establish an executed workspace read`);
           if(proofCalls.has(call.callId))throw new MissingEvidence('duplicate workspace read call id');
-          proofCalls.set(call.callId,{kind:'workspace',call:e});
+          proofCalls.set(call.callId,{kind:'workspace',call:e,proof:matched});
         }
       }
       if(p&&proofCalls.has(p.call_id)&&['function_call_output','custom_tool_call_output'].includes(p.type)){
         const pending=proofCalls.get(p.call_id);
-        const evidence=audit.proof({kind:pending.kind,call:pending.call,result:e,proof:request.workspaceProof});
+        const evidence=audit.proof({kind:pending.kind,call:pending.call,result:e,proof:pending.proof});
         if(evidence.status==='unverified'){
           const error=new MissingEvidence(`${rollout}:${r.line}: successful ${pending.kind} result missing`);
-          if(!confirm||!JSON.stringify(p.output).includes(`TypeError: tools.${request.workspaceProof.tool} is not a function`))throw error;
-          error.retryWorkspace=true;retryError=error;proofCalls.delete(p.call_id);continue;
+          const outStr=JSON.stringify(p.output);
+          const missingTool=outStr.includes(`TypeError: tools.${pending.proof.tool} is not a function`)
+            ||(candidates.length>1&&/is not a function|not found|unknown tool/i.test(outStr));
+          if(!confirm||!missingTool)throw error;
+          error.retryWorkspace=true;error.missingTool=pending.proof.tool;retryError=error;proofCalls.delete(p.call_id);continue;
         }
         if(evidence.status==='mismatch')throw new Error('monotest workspace read did not match proof');
-        if(pending.kind==='workspace')confirmed=true;
+        if(pending.kind==='workspace'){
+          confirmed=true;
+          if(pending.proof?.generation&&dump&&(request.recordDump?.toolSet==='auto'||dump.auto))dump.setGeneration(pending.proof.generation);
+        }
         proofCalls.delete(p.call_id);
       }
     }
@@ -374,16 +408,29 @@ export async function runCodex(request){
       const text=(last?.content??[]).filter(b=>b.type==='output_text').map(b=>b.text).join('\n');
       if(codexWindows(fresh,rollout,{phase:'card'}).some(w=>!seen.has(w.callId))||(!answeredStop(request,replies)&&text.includes('?')))endLine=undefined;
     }
-    if(retryError)throw retryError;
+    if(retryError&&!confirmed)throw retryError;
     return fresh;
   };
   try{
     if(continued){
       stageStartLine=0;scenarioStart=baseLines;return await textLoop(await turn(request.scenario.prompt));
     }
-    const confirmationPrompt=`Только чтение: вызови ${request.workspaceProof.tool} и покажи пространство. Через exec выполни дословно, без добавлений: ${workspaceReadCode(request.workspaceProof)} Не имитируй результат. Ничего не записывай, затем остановись.`;
+    const singleConfirmPrompt=cand=>`Только чтение: вызови ${cand.tool} и покажи пространство. Через exec выполни дословно, без добавлений: ${workspaceReadCode(cand)} Не имитируй результат. Ничего не записывай, затем остановись.`;
+    let confirmationPrompt=candidates.length===1
+      ? singleConfirmPrompt(candidates[0])
+      : `Только чтение: подтверди пространство, вызвав доступный инструмент monotest (${candidates.map(c=>c.tool).join(' или ')}). Через exec выполни дословно ровно одну доступную строку, без добавлений: ${candidates.map(c=>workspaceReadCode(c)).join(' ИЛИ ')} Не имитируй результат. Ничего не записывай, затем остановись.`;
     let confirmationRows;
-    for(let attempt=0;attempt<2;attempt++){try{confirmationRows=await turn(confirmationPrompt,true);break;}catch(error){if(!error.retryWorkspace||attempt===1)throw error;proofCalls.clear();}}
+    for(let attempt=0;attempt<2;attempt++){
+      try{confirmationRows=await turn(confirmationPrompt,true);break;}
+      catch(error){
+        if(!error.retryWorkspace||attempt===1)throw error;
+        proofCalls.clear();
+        if(candidates.length>1&&error.missingTool){
+          const fallback=candidates.find(c=>c.tool!==error.missingTool);
+          if(fallback){activeCodexProof=fallback;confirmationPrompt=singleConfirmPrompt(fallback);}
+        }
+      }
+    }
     if(!confirmed)throw new MissingEvidence('workspace not confirmed before stage');
     scenarioStart=confirmationRows.at(-1)?.line??0;
     if(request.seed){

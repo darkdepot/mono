@@ -268,3 +268,42 @@ test('missing or foreign initiative/document inputs and malformed comment dates 
     ['comments-1.json', d => { delete d.comments[0].body; }],
   ]) fixture(({ change, check }) => { change(name, mutate); check('bad-record'); });
 });
+
+test('regression(astra-r7 #3): initiative hash command unwraps RetrieveEntities Initiative.content and Document.body identically to old description/content', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-init-hash-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const text = '## Цель\n\nПроверить единый хеш для старого и нового набора Linear.';
+  const initId = 'fad88837-9c4c-41ef-b3a8-9ec9321cdbca';
+  const docId = '00000000-0000-4000-8000-000000000051';
+  const runHash = (name, payload) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, JSON.stringify(payload));
+    const script = `import { initiativeFingerprint as f } from ${JSON.stringify(new URL('./idea-gate.mjs', import.meta.url).href)}; import { readFileSync as r } from "node:fs"; console.log(f(JSON.parse(r(process.argv[1], "utf8"))))`;
+    return spawnSync(process.execPath, ['--input-type=module', '-e', script, file], { encoding: 'utf8' });
+  };
+  const oldInit = runHash('old-init.json', { uuid: initId, description: text });
+  const oldDoc = runHash('old-doc.json', { id: docId, content: text });
+  const newInit = runHash('new-init.json', { entities: [{ id: initId, entityName: 'Initiative', content: text, trashed: false }] });
+  const newDoc = runHash('new-doc.json', { entities: [{ id: docId, entityName: 'Document', body: text, parent: { type: 'Initiative', id: initId }, trashed: false }] });
+  for (const r of [oldInit, oldDoc, newInit, newDoc]) {
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout.trim(), /^[a-f0-9]{64}$/);
+  }
+  const expected = oldInit.stdout.trim();
+  assert.equal(oldDoc.stdout.trim(), expected);
+  assert.equal(newInit.stdout.trim(), expected);
+  assert.equal(newDoc.stdout.trim(), expected);
+
+  // Rejects short-description-only Initiative, trashed, wrong type, empty/multi-entity envelopes.
+  for (const [name, bad] of [
+    ['short-only.json', { entities: [{ id: initId, entityName: 'Initiative', description: text, trashed: false }] }],
+    ['trashed.json', { entities: [{ id: initId, entityName: 'Initiative', content: text, trashed: true }] }],
+    ['wrong-type.json', { entities: [{ id: initId, entityName: 'Project', content: text, trashed: false }] }],
+    ['multi.json', { entities: [{ id: initId, entityName: 'Initiative', content: text }, { id: docId, entityName: 'Document', body: text }] }],
+    ['empty.json', { entities: [] }],
+  ]) {
+    const r = runHash(name, bad);
+    assert.notEqual(r.status, 0, `${name} must fail`);
+    assert.match(r.stderr, /bad-record/);
+  }
+});

@@ -75,9 +75,9 @@ mono-tech: approved project=<uuid> prd=<uuid PRD> prd-updatedAt=<updatedAt ут�
    без показа ссылка на прежнее утверждение и причина сохранения страницы.
    Только после совпадения обратного чтения обнови бриф по разделу «Бриф после утверждения», включая отложенное
    с причиной и ссылкой на согласие со страницей.
-6. Свежие ответы Linear как есть в `<папка>/linear/`: `project.json`, все
-   `comments-N.json` и `comments-N.request.json` ({} первой, фактический
-   предыдущий cursor дальше), `prd.json`, `tech-spec.json`. Без обрезки страниц.
+6. Свежие ответы Linear как есть в `<папка>/linear/`: `project.json` (для `RetrieveEntities` с `createdAt`, `status`, `content`, `identifier`, `url`, `teams`), все
+   `comments-N.json` и `comments-N.request.json` (`{}` первой, фактический
+   предыдущий `cursor` / `offset` дальше), `prd.json` (для `RetrieveEntities` с `title`, `body`, `parent`, `url`, `updatedAt`, `workspaceLevel`), `tech-spec.json`. Без обрезки страниц.
 
 ```bash
 node <корень>/scripts/idea-gate.mjs tech --mode fresh --dump <папка>/linear --config <конфиг>

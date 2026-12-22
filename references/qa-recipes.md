@@ -451,10 +451,10 @@ idb на хосте отсутствовал. XCUITest (`xcodebuild test -only-t
 Проба сделала одну разрешённую запись в задачу Mono: главное WebM-видео
 вложением. Последовательность:
 
-1. `prepare_attachment_upload` для `video.webm`, MIME `video/webm`.
+1. `prepare_attachment_upload` / `PrepareFileUpload` для `video.webm`, MIME `video/webm`.
 2. `curl -X PUT --data-binary @file` со всеми подписанными заголовками дословно:
    HTTP `200`, около 1 с; подписанная ссылка жила 60 с.
-3. `create_attachment_from_upload`, затем `get_issue` для обратного чтения.
+3. `create_attachment_from_upload` / `CreateAttachmentFromUpload`, затем `get_issue` / `RetrieveEntities` (с `selectByType: {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"attachments":true,"comments":true}}`) для обратного чтения.
 4. Скачать вложение: SHA-256 совпал с исходным файлом. Заголовки:
    `content-type: video/webm`, `content-disposition: inline`, `accept-ranges: bytes`.
 5. Открыть задачу: в Resources строка-ссылка, элемента `<video>` нет. По клику

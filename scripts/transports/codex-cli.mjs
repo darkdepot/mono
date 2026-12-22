@@ -4,6 +4,7 @@ import { reviewEnvironment } from "../model-environment.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
 import { readJsonLines } from "./journal.mjs";
 import { LINEAR_APP_WRITE_TOOLS, disabledCodexServer, readCodexMcpServers, resolveLinearPath, restrictCodexMcp } from "./codex-linear.mjs";
+import { CODEX_REQUIRED_WORKER_OPS, WORKER_WRITE_TOOL_NAMES, missingLinearTools, toolsForOps } from "../linear-tools.mjs";
 import { codexMcpStatus } from "./codex-mcp-status.mjs";
 import { isMcpServerName, pinToolAddress, toolUrlDigest } from "../settings.mjs";
 import { codexLaunchCatalog } from "../codex-review-tools.mjs";
@@ -77,7 +78,7 @@ function startIdentity(event) {
 // inline table (a dotted key splits the quoted tool name); the app's other tools keep asking (auto), even under an
 // approving apps._default. No mcp_servers.linear grant keys, which would break config parsing without the server; an
 // existing server is turned off so the model cannot pick it.
-export const LINEAR_WRITE_TOOLS = Object.freeze(["save_comment", "save_issue"]);
+export const LINEAR_WRITE_TOOLS = WORKER_WRITE_TOOL_NAMES;
 // MONO-888: raise Codex's background terminal window to 30m so wait-round and ship-pr.mjs ready
 // finish in one quiet wait instead of waking the model on short command timeouts. Applies to new
 // launches and resumes only; rollback removes this flag for future launches.
@@ -85,7 +86,8 @@ export const CODEX_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS = 1800000;
 
 export function linearArgs(linearPath) {
   if (linearPath?.kind === "app") {
-    const tools = LINEAR_APP_WRITE_TOOLS.map(tool => `${JSON.stringify(tool)}={approval_mode="approve"}`).join(",");
+    const appTools = linearPath.writeTools ?? LINEAR_APP_WRITE_TOOLS;
+    const tools = appTools.map(tool => `${JSON.stringify(tool)}={approval_mode="approve"}`).join(",");
     return ["-c", `apps.${linearPath.connectorId}.default_tools_approval_mode="auto"`, "-c", `apps.${linearPath.connectorId}.tools={${tools}}`,
       ...(linearPath.mcpServerPresent ? ["-c", "mcp_servers.linear.enabled=false"] : [])];
   }
@@ -109,7 +111,7 @@ function invocation(entry, { reportsDir, roots, prompt, resume, flags = workerFl
   return { command: "codex", args };
 }
 
-const REQUIRED_LINEAR_TOOLS = ["get_issue", "list_comments", ...LINEAR_WRITE_TOOLS];
+const REQUIRED_LINEAR_TOOLS = toolsForOps(CODEX_REQUIRED_WORKER_OPS);
 
 export function codexToolUrls(tools, { cwd, env = process.env, bin = env.MONO_CODEX_PROBE_BIN || "codex" }) {
   const servers = readCodexMcpServers({ bin, env, cwd });
@@ -191,7 +193,7 @@ async function prepareInvocation(entry, options, env, bin = process.env.MONO_COD
   const available = name => Boolean(catalog.get(name)?.length);
   const unexpected = [...catalog].find(([name]) => available(name) && !allowed.has(name));
   if (unexpected) throw new Error(`Codex MCP startup exposed an unlisted server: ${JSON.stringify(unexpected[0])}`);
-  const missingLinear = REQUIRED_LINEAR_TOOLS.filter(name => !catalog.get("linear")?.includes(name));
+  const missingLinear = missingLinearTools(REQUIRED_LINEAR_TOOLS, catalog.get("linear") ?? []);
   if (missingLinear.length) throw new Error(`linear-unavailable: required Linear MCP tools missing at startup: ${missingLinear.join(", ")}`);
   for (const { name, transport } of effective) {
     if (available(name)) continue;

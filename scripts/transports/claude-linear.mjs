@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { WORKER_LINEAR_TOOL_NAMES, WORKER_OTHER_LINEAR_TOOL_NAMES } from "../linear-tools.mjs";
 
 // MONO-572: which Linear a claude-cli worker reads and writes through, decided before the attempt is registered
 // (as codex-linear.mjs does for Codex, MONO-509).
@@ -18,23 +19,11 @@ export const CONNECTOR_NAME = "claude.ai Linear";
 export const CONNECTOR_URL = "https://mcp.linear.app/*";
 export const USER_SERVER = "linear";
 // The worker reads its Issue, comments and statuses and writes only comments and the Issue (status, description).
-export const LINEAR_TOOLS = Object.freeze(["get_issue", "list_comments", "get_issue_status", "list_issue_statuses", "save_comment", "save_issue"]);
-// Every other tool of the Linear MCP server as listed by the connector on 04.12.2026, denied by name as an extra guard
+export const LINEAR_TOOLS = WORKER_LINEAR_TOOL_NAMES;
+// Every other tool of the Linear MCP server (both old and new tool sets), denied by name as an extra guard
 // (it also removes them from the worker's list). The guard that holds for a tool Linear adds later: only LINEAR_TOOLS
 // are allowed and dontAsk refuses every other call; the startup check does not refuse such a tool.
-export const OTHER_LINEAR_TOOLS = Object.freeze(["create_attachment", "create_attachment_from_upload", "create_initiative_label",
-  "create_issue_label", "delete_attachment", "delete_comment", "delete_diff_comment", "delete_home_resource", "delete_status_update",
-  "extract_images", "get_agent_skill", "get_attachment", "get_diff", "get_diff_threads", "get_document", "get_initiative",
-  "get_milestone", "get_notifications", "get_project", "get_release", "get_release_note", "get_status_updates", "get_team",
-  "get_template", "get_triage_responsibility", "get_user", "get_workspace", "list_agent_skills", "list_custom_views", "list_cycles",
-  "list_diffs", "list_documents", "list_home_resources", "list_initiative_labels", "list_initiatives", "list_issue_labels",
-  "list_issues", "list_milestones", "list_project_labels", "list_projects", "list_release_notes", "list_release_pipelines",
-  "list_releases", "list_teams", "list_templates", "list_users", "mark_notification", "merge_diff", "prepare_attachment_upload",
-  "prepare_file_upload", "resolve_diff_thread", "restore_initiative_label", "restore_issue_label", "restore_project_label",
-  "retire_initiative_label", "retire_issue_label", "retire_project_label", "save_diff_comment", "save_document", "save_home_pin",
-  "save_home_section", "save_initiative", "save_initiative_label", "save_issue_label", "save_milestone", "save_project",
-  "save_project_label", "save_release", "save_release_note", "save_status_update", "search_documentation", "share_document",
-  "share_issue", "submit_diff_review", "unshare_document", "unshare_issue", "update_diff", "whoami"]);
+export const OTHER_LINEAR_TOOLS = WORKER_OTHER_LINEAR_TOOL_NAMES;
 const PROBE_TIMEOUT_MS = 60_000;
 const probeKeys = ["HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM"];
 

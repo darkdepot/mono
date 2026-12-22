@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from './test-fixtures/shard.mjs';
-import { checkPolishPackage, kindEnabled, packageRules, packageRecords, validatePolishGate, polishSince, instant } from './polish-gate.mjs';
+import { checkPolishPackage, issueRows, kindEnabled, packageRules, packageRecords, validatePolishGate, polishSince, instant } from './polish-gate.mjs';
+import { linearScope } from './workbench-linear.mjs';
 import { POLISH_RULES_DEFAULT_SINCE } from './idea-gate.mjs';
 
 const RELEASE = '2026-12-03T10:00:00Z';
@@ -316,4 +317,94 @@ test('MONO-976: polish parser handles goal-based size/indivisible fields, unsize
   const legacyRec = record({ id: 'r-legacy', createdAt: '2026-12-21T00:00:00.000Z', tasks: [T1, T2, POLISH] });
   assert.deepEqual(packageRecords([legacyRec]).get('r-legacy').tasks.map(t => t.reason), ['одна', 'too-big', 'доводка']);
   assert.equal(checkPolishPackage({ comments: [legacyRec], since: RELEASE, issues: issues() }).ok, true);
+});
+
+test('regression(astra-r7 #1): live-shaped RetrieveEntities T1/T2/T3 issue envelopes and relations pass Workbench scope and checkPolishPackage', t => {
+  const TEAM = '22222222-2222-4222-8222-222222222222';
+  const WS = 'darkdepot';
+  const PROJ_KEY = 'P-P-1';
+  const DOCUMENTED_SELECT = {
+    Issue: { identifier: true, project: true, team: true, labels: true, statusType: true, relations: true, url: true },
+  };
+  const makeLiveIssue = (uuid, identifier, { labels = [], statusType = 'unstarted', relations = [] } = {}) => ({
+    id: uuid,
+    type: 'Issue',
+    entityName: 'Issue',
+    identifier,
+    url: `https://linear.app/${WS}/issue/${identifier}/task`,
+    statusType,
+    team: { id: TEAM, name: 'Prod', key: 'P' },
+    project: { id: PROJECT, name: 'Demo', identifier: PROJ_KEY },
+    labels: labels.map((name, i) => ({ id: `00000000-0000-4000-8000-00000000010${i}`, name })),
+    relations,
+  });
+  const i0 = makeLiveIssue('33333333-3333-4333-8333-333333333330', 'P-0', { labels: ['Этап'], statusType: 'completed' });
+  const i1 = makeLiveIssue('33333333-3333-4333-8333-333333333331', 'P-1', {
+    relations: [{ relationType: 'blocks', direction: 'outbound', issue: { id: '33333333-3333-4333-8333-333333333333', identifier: 'P-3', title: 'Доводка' } }],
+  });
+  const i2 = makeLiveIssue('33333333-3333-4333-8333-333333333332', 'P-2', {
+    relations: [
+      { relationType: 'blockedBy', direction: 'inbound', issue: { id: i1.id, identifier: 'P-1', title: 'Экран A' } },
+      { relationType: 'blocks', direction: 'outbound', issue: { id: '33333333-3333-4333-8333-333333333333', identifier: 'P-3', title: 'Доводка' } },
+    ],
+  });
+  const i3 = makeLiveIssue('33333333-3333-4333-8333-333333333333', 'P-3', {
+    labels: ['Доводка'],
+    relations: [
+      { relationType: 'related', direction: 'outbound', issue: { id: i0.id, identifier: 'P-0', title: 'Этап' } },
+      { relationType: 'blockedBy', direction: 'inbound', issue: { id: i1.id, identifier: 'P-1', title: 'Экран A' } },
+      { relationType: 'blockedBy', direction: 'inbound', issue: { id: i2.id, identifier: 'P-2', title: 'Экран B' } },
+    ],
+  });
+
+  // 1. Verify documented selectByType passes Workbench Handoff scope for Project + every Issue read.
+  const scope = linearScope({ teamId: TEAM, teamKey: 'P', workspace: WS }, { project: PROJ_KEY, projectId: PROJECT }, 'handoff');
+  const projReq = { entities: [{ type: 'Project', id: PROJ_KEY }], selectByType: { Project: { identifier: true, url: true, teams: true, leadTeam: true } } };
+  const projRes = { entities: [{ id: PROJECT, type: 'Project', entityName: 'Project', identifier: PROJ_KEY, url: `https://linear.app/${WS}/project/demo`, teams: [{ id: TEAM, key: 'P' }] }] };
+  scope.check('RetrieveEntities', projReq);
+  scope.result('RetrieveEntities', projReq, projRes);
+  const envelopes = [i0, i1, i2, i3].map(ent => {
+    const req = { entities: [{ type: 'Issue', id: ent.identifier }], selectByType: DOCUMENTED_SELECT };
+    const res = { entities: [ent] };
+    scope.check('RetrieveEntities', req);
+    scope.result('RetrieveEntities', req, res);
+    return res;
+  });
+  assert.equal(scope.ready(), true);
+
+  // 2. Run polish-gate.mjs check and kind end-to-end on the saved envelopes and new-set dump.
+  const r1 = record({ id: 'r1', createdAt: '2026-12-03T11:00:00Z', tasks: [T1, T2, POLISH] });
+  const st1 = start(r1, '2026-12-03T12:00:00Z');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'polish-gate-live-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify(projRes));
+  fs.writeFileSync(path.join(dir, 'comments-1.request.json'), '{}');
+  fs.writeFileSync(path.join(dir, 'comments-1.json'), JSON.stringify({
+    entities: [{
+      id: PROJECT, entityName: 'Project', trashed: false,
+      comments: { page: { offset: 0, count: 2, totalCount: 2, hasMore: false }, items: [r1, st1] },
+    }],
+  }));
+  fs.writeFileSync(path.join(dir, 'issues.json'), JSON.stringify(envelopes));
+  const config = path.join(dir, 'config.json');
+  fs.writeFileSync(config, JSON.stringify({ qa: QA, polishGate: { since: RELEASE } }));
+
+  const chk = spawnSync(process.execPath, [path.resolve('scripts/polish-gate.mjs'), 'check', '--dump', dir, '--config', config], { encoding: 'utf8' });
+  assert.equal(chk.status, 0, chk.stdout + chk.stderr);
+  assert.deepEqual(JSON.parse(chk.stdout), { ok: true, code: 'pass', rules: 'new', record: 'r1', implementation: 2, polish: 'T3', issue: 'P-3' });
+
+  const knd = spawnSync(process.execPath, [path.resolve('scripts/polish-gate.mjs'), 'kind', '--dump', dir, '--config', config], { encoding: 'utf8' });
+  assert.equal(knd.status, 0, knd.stdout + knd.stderr);
+  assert.deepEqual(JSON.parse(knd.stdout), { kind: true, code: 'start-names-polish', record: 'r1' });
+
+  // 3. Outbound blocks/related on P-3 must NOT satisfy blockedBy; duplicate envelopes must still report issues-duplicate.
+  const onlyOutbound = makeLiveIssue(i3.id, 'P-3', {
+    labels: ['Доводка'],
+    relations: [
+      { relationType: 'blocks', direction: 'outbound', issue: { id: i1.id, identifier: 'P-1', title: 'Экран A' } },
+      { relationType: 'related', direction: 'outbound', issue: { id: i2.id, identifier: 'P-2', title: 'Экран B' } },
+    ],
+  });
+  assert.equal(checkPolishPackage({ comments: [r1], since: RELEASE, issues: issueRows([{ entities: [i0] }, { entities: [i1] }, { entities: [i2] }, { entities: [onlyOutbound] }]) }).code, 'polish-not-blocked');
+  assert.equal(checkPolishPackage({ comments: [r1], since: RELEASE, issues: issueRows([...envelopes, { entities: [i1] }]) }).code, 'issues-duplicate');
 });

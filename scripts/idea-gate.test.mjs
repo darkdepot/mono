@@ -518,3 +518,181 @@ test('MONO-983: fresh rejects unverified, forged, boundary-violating, multiline 
     expectCode(options, 'reference-read-failed');
   }
 });
+
+test('idea-gate CLI accepts RetrieveEntities project/comments dumps and rejects truncated windowed comments', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-idea-new-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dumpDir = path.join(dir, 'dump');
+  fs.mkdirSync(dumpDir, { recursive: true });
+  const configFile = path.join(dir, 'config.json');
+  const body = idea('Описание через RetrieveEntities');
+  const approvalComment = record(body, 'c1', '2026-12-22T01:00:00Z', projectId);
+  const approvalBody = approvalComment.body;
+  const projectFile = path.join(dumpDir, 'project.json');
+  const commentsReq = path.join(dumpDir, 'comments-1.request.json');
+  const commentsFile = path.join(dumpDir, 'comments-1.json');
+  const write = (file, value) => fs.writeFileSync(file, JSON.stringify(value));
+  write(configFile, { projectName: 'Новый проект', linearTeam: 'Mono Dev' });
+  write(commentsReq, {});
+
+  // New RetrieveEntities envelope for Project (with `content` as full body and `description` as short summary).
+  write(projectFile, {
+    entities: [{
+      id: projectId,
+      type: 'Project',
+      entityName: 'Project',
+      identifier: 'P-MDEV-428',
+      name: 'Новый проект',
+      createdAt: '2026-12-21T15:56:09.617Z',
+      description: 'Короткое описание',
+      content: body,
+      status: { id: '2553f2cc-031b-457e-a803-b57ff16a3332', name: 'Idea' },
+      leadTeam: { id: '801d9954-5226-41a1-af36-0f0969eef1dd', key: 'MDEV', name: 'Mono Dev' },
+      trashed: false,
+    }],
+  });
+  const wrapComments = comments => ({
+    entities: [{ id: projectId, entityName: 'Project', trashed: false, comments }],
+  });
+  // Complete windowed comments payload under matching Project entity -> passes.
+  write(commentsFile, wrapComments({
+    page: { offset: 0, hasMore: false, totalCount: 1 },
+    items: [{ id: 'c1', body: approvalBody, createdAt: '2026-12-22T01:00:00Z', updatedAt: '2026-12-22T01:00:00Z' }],
+  }));
+  const cli = new URL('./idea-gate.mjs', import.meta.url).pathname;
+  const run = () => spawnSync(process.execPath, [cli, 'check', '--mode', 'fresh', '--dump', dumpDir, '--config', configFile], { encoding: 'utf8' });
+  const okRes = run();
+  assert.equal(okRes.status, 0, okRes.stderr + okRes.stdout);
+  assert.match(okRes.stdout, /idea-gate: pass:/);
+
+  // Plain array comments payload inside matching Project entity -> passes.
+  write(commentsFile, wrapComments([{ id: 'c1', body: approvalBody, createdAt: '2026-12-22T01:00:00Z', updatedAt: '2026-12-22T01:00:00Z' }]));
+  const arrRes = run();
+  assert.equal(arrRes.status, 0, arrRes.stderr + arrRes.stdout);
+  assert.match(arrRes.stdout, /idea-gate: pass:/);
+
+  // Truncated windowed comments (hasMore: true) -> fails closed (read-failed).
+  write(commentsFile, wrapComments({
+    page: { offset: 0, hasMore: true, totalCount: 2 },
+    items: [{ id: 'c1', body: approvalBody, createdAt: '2026-12-22T01:00:00Z', updatedAt: '2026-12-22T01:00:00Z' }],
+  }));
+  const truncRes = run();
+  assert.notEqual(truncRes.status, 0);
+  assert.match(truncRes.stdout + truncRes.stderr, /read-failed/);
+
+  // Non-zero offset window -> fails closed.
+  write(commentsFile, wrapComments({
+    page: { offset: 1, hasMore: false, totalCount: 2 },
+    items: [{ id: 'c1', body: approvalBody, createdAt: '2026-12-22T01:00:00Z', updatedAt: '2026-12-22T01:00:00Z' }],
+  }));
+  const offRes = run();
+  assert.notEqual(offRes.status, 0);
+  assert.match(offRes.stdout + offRes.stderr, /read-failed/);
+});
+
+test('regression(astra-r1 #8): idea-gate verifies comment parent type+UUID on each page, rejects mixed-entity pages, and rejects trashed project/documents/initiative', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-idea-r1-8-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cli = new URL('./idea-gate.mjs', import.meta.url).pathname;
+  const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
+  const configFile = path.join(dir, 'config.json');
+  write(configFile, { projectName: 'Новый проект', linearTeam: 'Mono Dev' });
+  const body = idea('Описание для проверки #8');
+  const approvalComment = record(body, 'c1', '2026-12-22T01:00:00Z', projectId);
+  const validProject = {
+    entities: [{
+      id: projectId, type: 'Project', entityName: 'Project', identifier: 'P-MDEV-428',
+      name: 'Новый проект', createdAt: '2026-12-21T15:56:09.617Z',
+      content: body, status: { id: '2553f2cc-031b-457e-a803-b57ff16a3332', name: 'Idea' },
+      leadTeam: { id: '801d9954-5226-41a1-af36-0f0969eef1dd', key: 'MDEV', name: 'Mono Dev' },
+      trashed: false,
+    }],
+  };
+  const runCheck = dumpDir => spawnSync(process.execPath, [cli, 'check', '--mode', 'fresh', '--dump', dumpDir, '--config', configFile], { encoding: 'utf8' });
+
+  // 1. Bare windowed comments without parent entity envelope -> refused.
+  const bareDir = path.join(dir, 'bare');
+  write(path.join(bareDir, 'project.json'), validProject);
+  write(path.join(bareDir, 'comments-1.request.json'), {});
+  write(path.join(bareDir, 'comments-1.json'), {
+    page: { offset: 0, hasMore: false, totalCount: 1 },
+    items: [{ id: 'c1', body: approvalComment.body, createdAt: '2026-12-22T01:00:00Z' }],
+  });
+  assert.notEqual(runCheck(bareDir).status, 0);
+
+  // 2. Comments wrapped in a foreign Issue entity (wrong entityType) -> refused.
+  const wrongTypeDir = path.join(dir, 'wrong-type');
+  write(path.join(wrongTypeDir, 'project.json'), validProject);
+  write(path.join(wrongTypeDir, 'comments-1.request.json'), {});
+  write(path.join(wrongTypeDir, 'comments-1.json'), {
+    entities: [{
+      id: projectId, entityName: 'Issue', trashed: false,
+      comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: 'c1', body: approvalComment.body, createdAt: '2026-12-22T01:00:00Z' }] },
+    }],
+  });
+  assert.notEqual(runCheck(wrongTypeDir).status, 0);
+
+  // 3. Two pages stitched from DIFFERENT Project UUIDs -> refused.
+  const mixedDir = path.join(dir, 'mixed-pages');
+  write(path.join(mixedDir, 'project.json'), validProject);
+  write(path.join(mixedDir, 'comments-1.request.json'), {});
+  write(path.join(mixedDir, 'comments-1.json'), {
+    entities: [{
+      id: projectId, entityName: 'Project', trashed: false,
+      comments: { page: { offset: 0, hasMore: true, totalCount: 2 }, items: [{ id: 'c1', body: approvalComment.body, createdAt: '2026-12-22T01:00:00Z' }] },
+    }],
+  });
+  write(path.join(mixedDir, 'comments-2.request.json'), { offset: 1 });
+  write(path.join(mixedDir, 'comments-2.json'), {
+    entities: [{
+      id: otherId, entityName: 'Project', trashed: false,
+      comments: { page: { offset: 1, hasMore: false, totalCount: 2 }, items: [{ id: 'c2', body: 'other', createdAt: '2026-12-22T01:01:00Z' }] },
+    }],
+  });
+  assert.notEqual(runCheck(mixedDir).status, 0);
+
+  // 4. Trashed project.json -> refused.
+  const trashedProjDir = path.join(dir, 'trashed-project');
+  write(path.join(trashedProjDir, 'project.json'), { entities: [{ ...validProject.entities[0], trashed: true }] });
+  write(path.join(trashedProjDir, 'comments-1.request.json'), {});
+  write(path.join(trashedProjDir, 'comments-1.json'), {
+    entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [{ id: 'c1', body: approvalComment.body, createdAt: '2026-12-22T01:00:00Z' }] }],
+  });
+  assert.notEqual(runCheck(trashedProjDir).status, 0);
+
+  // 5. Trashed prd.json in `tech` check -> refused (bad-record), while non-trashed passes.
+  const techDir = path.join(dir, 'tech');
+  const prdId = '22222222-2222-4222-8222-222222222222';
+  const specId = '33333333-3333-4333-8333-333333333333';
+  const prdUpdated = '2026-12-22T01:00:00.000Z';
+  const specBody = '# Tech Spec\n';
+  const techPage = '# Solution page';
+  const techApproval = `\`\`\`mono-tech-page\n${techPage}\n\`\`\`\n\n\`\`\`text\nmono-tech: approved project=${projectId} prd=${prdId} prd-updatedAt=${prdUpdated} spec=${specId} spec-sha256=${hash(specBody)} page-sha256=${hash(techPage + '\n')} by=owner\n\`\`\``;
+  const prdApproval = `\`\`\`text\nmono-prd: approved project=${projectId} document=${prdId} updatedAt=${prdUpdated} next=tech-evaluation design=not-needed by=owner\n\`\`\``;
+  write(path.join(techDir, 'project.json'), validProject);
+  write(path.join(techDir, 'comments-1.request.json'), {});
+  write(path.join(techDir, 'comments-1.json'), {
+    entities: [{
+      id: projectId, entityName: 'Project', trashed: false,
+      comments: [
+        { id: 'c-prd', body: prdApproval, createdAt: '2026-12-22T01:00:00Z' },
+        { id: 'c-tech', body: techApproval, createdAt: '2026-12-22T02:00:00Z' },
+      ],
+    }],
+  });
+  const basePrd = { id: prdId, entityName: 'Document', body: '# PRD\n', updatedAt: prdUpdated, parent: { type: 'Project', id: projectId }, trashed: false };
+  const baseSpec = { id: specId, entityName: 'Document', body: specBody, updatedAt: '2026-12-22T02:00:00Z', parent: { type: 'Project', id: projectId }, trashed: false };
+  write(path.join(techDir, 'prd.json'), { entities: [basePrd] });
+  write(path.join(techDir, 'tech-spec.json'), { entities: [baseSpec] });
+  const techOk = spawnSync(process.execPath, [cli, 'tech', '--mode', 'fresh', '--dump', techDir, '--config', configFile], { encoding: 'utf8' });
+  assert.equal(techOk.status, 0, techOk.stdout + techOk.stderr);
+  write(path.join(techDir, 'prd.json'), { entities: [{ ...basePrd, trashed: true }] });
+  const techTrashedPrd = spawnSync(process.execPath, [cli, 'tech', '--mode', 'fresh', '--dump', techDir, '--config', configFile], { encoding: 'utf8' });
+  assert.notEqual(techTrashedPrd.status, 0);
+  assert.match(techTrashedPrd.stdout + techTrashedPrd.stderr, /bad-record/);
+  write(path.join(techDir, 'prd.json'), { entities: [basePrd] });
+  write(path.join(techDir, 'tech-spec.json'), { entities: [{ ...baseSpec, trashed: true }] });
+  const techTrashedSpec = spawnSync(process.execPath, [cli, 'tech', '--mode', 'fresh', '--dump', techDir, '--config', configFile], { encoding: 'utf8' });
+  assert.notEqual(techTrashedSpec.status, 0);
+  assert.match(techTrashedSpec.stdout + techTrashedSpec.stderr, /bad-record/);
+});

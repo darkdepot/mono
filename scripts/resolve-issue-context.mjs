@@ -26,6 +26,7 @@ import path from "node:path";
 import process from "node:process";
 import { readConfigFile, smallFixPermission } from "./settings.mjs";
 import { verifyQaCommentPublication } from "./qa-publication.mjs";
+import { extractCommentsPayload } from "./linear-tools.mjs";
 import { readJson, REVIEW_PRODUCER } from "./runtime.mjs";
 
 const MARKER_LINE = "mono-issue-only marker";
@@ -774,7 +775,8 @@ function verifySmallFix(args, lines) {
     violation("small fix: Источник requires absolute --source-comments and --root paths");
   try {
     const read = JSON.parse(fs.readFileSync(commentsPath(args["source-comments"], "--source-comments", workerGrants(args.root)), "utf8"));
-    const comments = Array.isArray(read) ? read : read?.comments;
+    const extracted = extractCommentsPayload(read);
+    const comments = extracted?.complete ? extracted.comments : null;
     const matching = Array.isArray(comments) ? comments.filter(comment => comment?.id === id) : [];
     if (matching.length !== 1) throw new Error(`comment ${id} is missing or ambiguous in the fresh ${issue} comments`);
     verifyQaCommentPublication({ root: args.root, issue, commentId: id, body: matching[0].body });

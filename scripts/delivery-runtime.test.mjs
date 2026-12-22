@@ -443,8 +443,13 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     assert.ok(argv.includes(`model_reasoning_effort=${JSON.stringify(entry.effort)}`));
     assert.ok(argv.includes('sandbox_workspace_write.network_access=true'));
     const linearGrants = args => args.filter(arg => arg.startsWith('mcp_servers.linear.'));
-    assert.deepEqual(linearGrants(argv), ['mcp_servers.linear.tools.save_comment.approval_mode="approve"',
-      'mcp_servers.linear.tools.save_issue.approval_mode="approve"'], 'the worker may write only its comments and statuses');
+    assert.deepEqual(linearGrants(argv), [
+      'mcp_servers.linear.tools.save_comment.approval_mode="approve"',
+      'mcp_servers.linear.tools.save_issue.approval_mode="approve"',
+      'mcp_servers.linear.tools.PostComment.approval_mode="approve"',
+      'mcp_servers.linear.tools.EditComment.approval_mode="approve"',
+      'mcp_servers.linear.tools.UpdateIssue.approval_mode="approve"',
+    ], 'the worker may write only its comments and statuses');
     assert.deepEqual(argv.filter(arg => arg.startsWith("mcp_servers.") && !arg.startsWith("mcp_servers.linear.")),
       ['mcp_servers.paper={command="false",enabled=false}'], "a direct launch keeps the product's added server and disables the excluded server");
     assert.ok(!argv.includes('--ignore-user-config'), 'the worker keeps the user Linear MCP login');

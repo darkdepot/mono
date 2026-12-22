@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { approvalBlocks, readCommentDump, POLISH_RULES_DEFAULT_SINCE, recordTime } from './idea-gate.mjs';
+import { entityTypeOf, normalizeProjectEntity, unwrapSingleEntity } from './linear-tools.mjs';
 import { isMain } from './runtime.mjs';
 import { readGateConfig } from './settings.mjs';
 import { qaRecipeSource } from './qa-recipe.mjs';
@@ -224,11 +225,58 @@ export function kindEnabled({ projectId, comments = [], startedAt, since, tester
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 // The project id of a dump with project.json (as `route` writes it); without it the project is only known to exist.
 // MONO-529: `kind --dump` needs it, so the start is bound to this very project.
-const projectOf = dump => { let id; try { id = readJson(path.join(dump, 'project.json')).uuid; } catch {} if (!UUID.test(id ?? '')) fail('project-missing'); return id; };
-const issueRows = raw => (Array.isArray(raw) ? raw : raw?.issues ?? []).map(issue => ({
-  identifier: issue.identifier ?? issue.id, statusType: issue.statusType ?? issue.status?.type ?? null,
-  labels: (issue.labels ?? []).map(label => typeof label === 'string' ? label : label.name),
-  blockedBy: (issue.blockedBy ?? issue.relations?.blockedBy ?? []).map(entry => typeof entry === 'string' ? entry : entry.identifier ?? entry.id) }));
+const projectOf = dump => {
+  let id;
+  try {
+    const raw = readJson(path.join(dump, 'project.json'));
+    const ent = unwrapSingleEntity(raw, 'Project');
+    const proj = normalizeProjectEntity(ent);
+    if (proj && !proj.trashed && (!entityTypeOf(proj.raw) || entityTypeOf(proj.raw) === 'Project')) id = proj.uuid;
+  } catch {}
+  if (!UUID.test(id ?? '')) fail('project-missing');
+  return id;
+};
+function unwrapIssueList(raw) {
+  if (Array.isArray(raw)) {
+    return raw.flatMap(entry => object(entry) && Array.isArray(entry.entities) ? entry.entities : [entry]);
+  }
+  if (object(raw) && Array.isArray(raw.entities)) return raw.entities;
+  if (object(raw) && Array.isArray(raw.issues)) return raw.issues;
+  return [];
+}
+function extractBlockedBy(issue) {
+  if (Array.isArray(issue?.blockedBy)) {
+    return issue.blockedBy.map(entry => typeof entry === 'string' ? entry : entry?.identifier ?? entry?.id).filter(Boolean);
+  }
+  if (Array.isArray(issue?.relations?.blockedBy)) {
+    return issue.relations.blockedBy.map(entry => typeof entry === 'string' ? entry : entry?.identifier ?? entry?.id).filter(Boolean);
+  }
+  const relList = Array.isArray(issue?.relations) ? issue.relations
+    : (Array.isArray(issue?.relations?.items) ? issue.relations.items : null);
+  if (relList) {
+    return relList
+      .filter(rel => object(rel) && (
+        (rel.relationType === 'blockedBy' && rel.direction !== 'outbound') ||
+        (rel.relationType === 'blocks' && rel.direction === 'inbound')
+      ))
+      .map(rel => typeof rel.issue === 'string' ? rel.issue : (rel.issue?.identifier ?? rel.issue?.id))
+      .filter(Boolean);
+  }
+  return [];
+}
+export function issueRows(raw) {
+  return unwrapIssueList(raw).map(issue => {
+    if (!object(issue) || issue.trashed === true || (entityTypeOf(issue) && entityTypeOf(issue) !== 'Issue')) fail('bad-record');
+    const labelList = Array.isArray(issue.labels) ? issue.labels
+      : (Array.isArray(issue.labels?.items) ? issue.labels.items : []);
+    return {
+      identifier: issue.identifier ?? issue.id,
+      statusType: issue.statusType ?? issue.status?.type ?? null,
+      labels: labelList.map(label => typeof label === 'string' ? label : label?.name).filter(Boolean),
+      blockedBy: extractBlockedBy(issue),
+    };
+  });
+}
 
 if (isMain(import.meta.url)) {
   const [command, ...argv] = process.argv.slice(2), args = {};

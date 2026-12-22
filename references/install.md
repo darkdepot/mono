@@ -422,7 +422,7 @@ From each new Workbench chat run the [session checks](workbench.md) with the
 profile-specific verified pack path returned by `scripts/workbench-install.mjs`. Keep
 the chat's own profile. For Research, Discovery and Handoff, after reading
 the project and before creating the first Issue, load both schemas together
-with `ToolSearch({"query":"select:mcp__linear__get_issue,mcp__linear__save_issue"})`.
+with `ToolSearch({"query":"select:mcp__linear__get_issue,mcp__linear__save_issue"})` (or `select:mcp__linear__RetrieveEntities,mcp__linear__CreateIssue` in the new Linear tool set).
 Immediately read the new Issue by the returned UUID and compare its key.
 Even if the report is empty or the guard refused `SubagentHandback`, run
 `after` with the `agentId` returned by Agent to diagnose the refusal. Do not

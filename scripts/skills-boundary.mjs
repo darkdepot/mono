@@ -1,4 +1,6 @@
+import { isDeepStrictEqual } from 'node:util';
 import { stageDriverTool } from './skills-stage-driver.mjs';
+import { isLinearReadTool } from './linear-tools.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -47,19 +49,36 @@ export class MissingEvidence extends Error {}
 export function workspaceReadCode(proof) {
   return `const r = await tools.${proof.tool}(${JSON.stringify(proof.input ?? {})}); text(r);`;
 }
+export function workspaceProofCandidates(proof) {
+  if (proof?.mode === 'auto' && Array.isArray(proof.candidates) && proof.candidates.length) return proof.candidates;
+  return proof ? [proof] : [];
+}
 export const nativeToolName=item=>typeof item?.namespace==='string'&&item.namespace.startsWith('mcp__')?item.namespace+item.name:item?.name;
-export function workspaceReadCall(item, proof) {
+export function matchedWorkspaceProof(item, proof) {
   const name=nativeToolName(item);
-  if (name === proof.tool && item.type === 'function_call') {
-    parseInput(item);
-    return true;
+  for (const cand of workspaceProofCandidates(proof)) {
+    if (name === cand.tool && item.type === 'function_call') {
+      const parsed = parseInput(item);
+      if (!cand.input || !Object.keys(cand.input).length || isDeepStrictEqual(parsed, cand.input)) return cand;
+    } else if (name === 'exec' && nativeCallSource(item).trim() === workspaceReadCode(cand)) {
+      return cand;
+    }
   }
-  return name === 'exec' && nativeCallSource(item).trim() === workspaceReadCode(proof);
+  return null;
+}
+export function workspaceReadCall(item, proof) {
+  return Boolean(matchedWorkspaceProof(item, proof));
 }
 // Before confirmation MCP actions must be recognizable reads. After it, all
 // monotest tools are available; this does not classify command contents.
 // whoami only returns the user, workspace and connection, so it is a read too.
-export const isWrite = name => name===stageDriverTool||name==='mcp__monotest__whoami'?false:name.startsWith('mcp__') ? !/^mcp__(?:monotest|paper)__(get|list|search|read|fetch)_/.test(name) : ['Write','Edit'].includes(name);
+export const isWrite = name => {
+  if (name === stageDriverTool || name === 'mcp__monotest__whoami') return false;
+  if (name.startsWith('mcp__monotest__')) return !isLinearReadTool(name);
+  if (name.startsWith('mcp__paper__')) return !/^mcp__paper__(?:get|list|search|read|fetch)_/.test(name);
+  if (name.startsWith('mcp__')) return true;
+  return ['Write', 'Edit'].includes(name);
+};
 export function toolViolation(name, input, scenario, confirmed) {
   if(typeof name!=='string')return 'missing tool name';
   if(name===stageDriverTool&&!confirmed)return 'stage start before workspace confirmation';

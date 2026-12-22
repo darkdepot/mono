@@ -18,7 +18,13 @@ const fake = path.join(here, 'test-fixtures/fake-codex-linear.mjs');
 const APP = 'asdk_app_69a089a326dc8191b32a3f2553f5be2c';
 const APP_GRANT = `apps.${APP}.tools={"linear.save_comment"={approval_mode="approve"},"linear.save_issue"={approval_mode="approve"}}`;
 const APP_ARGS = ['-c', `apps.${APP}.default_tools_approval_mode="auto"`, '-c', APP_GRANT];
-const MCP_GRANTS = ['mcp_servers.linear.tools.save_comment.approval_mode="approve"', 'mcp_servers.linear.tools.save_issue.approval_mode="approve"'];
+const MCP_GRANTS = [
+  'mcp_servers.linear.tools.save_comment.approval_mode="approve"',
+  'mcp_servers.linear.tools.save_issue.approval_mode="approve"',
+  'mcp_servers.linear.tools.PostComment.approval_mode="approve"',
+  'mcp_servers.linear.tools.EditComment.approval_mode="approve"',
+  'mcp_servers.linear.tools.UpdateIssue.approval_mode="approve"',
+];
 
 const linearCache = (dir, name, tools, id = APP) => atomicJson(path.join(dir, 'cache/codex_apps_tools', name), { tools: [
   ...tools.map(tool => ({ connector_id: id, connector_name: 'Linear', tool: typeof tool === 'string' ? { name: tool } : tool })),
@@ -176,14 +182,14 @@ test('Codex launch and resume probe the exact worker config and disable only ena
 });
 
 test('the MCP path keeps the MONO-449 grants with apps off; the app path keeps apps on, approves two tools, asks for the rest', () => {
-  assert.deepEqual(linearArgs({ kind: 'mcp' }), ['--disable', 'apps', '-c', MCP_GRANTS[0], '-c', MCP_GRANTS[1]]);
+  assert.deepEqual(linearArgs({ kind: 'mcp' }), ['--disable', 'apps', ...MCP_GRANTS.flatMap(g => ['-c', g])]);
   assert.deepEqual(linearArgs(undefined), linearArgs({ kind: 'mcp' }), 'an older entry launched on the MCP path');
   assert.deepEqual(linearArgs(appPath()), APP_ARGS);
   assert.deepEqual(linearArgs(appPath({ mcpServerPresent: true })), [...APP_ARGS, '-c', 'mcp_servers.linear.enabled=false'], 'an existing server is turned off');
   const entry = { worktree: '/w', thread_id: 't', network_access: true, model_launch: { model_parameter: 'm', effort_parameter: 'medium' } };
   const mcp = codexCli.invocation({ ...entry, linearPath: { kind: 'mcp' } }, { reportsDir: '/r', roots: ['/w'], prompt: 'p', resume: false }).args;
   assert.deepEqual(mcp.slice(0, 8), ['exec', '--json', '--cd', '/w', '--add-dir', '/r', '--disable', 'apps']);
-  assert.deepEqual(mcp.slice(-5), ['-c', MCP_GRANTS[0], '-c', MCP_GRANTS[1], 'p']);
+  assert.deepEqual(mcp.slice(-(MCP_GRANTS.length * 2 + 1)), [...MCP_GRANTS.flatMap(g => ['-c', g]), 'p']);
   for (const resume of [false, true]) {
     const app = codexCli.invocation({ ...entry, linearPath: appPath() }, { reportsDir: '/r', roots: ['/w'], prompt: 'p', resume }).args;
     assert.ok(!app.includes('--disable'));
@@ -300,4 +306,34 @@ test('Codex config failures retain their diagnosis and the next dispatch counts 
     assert.equal(configParseDeath(log), false, 'a worker that started did real work');
     assert.equal(uncountedReason(root, issue, 1, { changed: true, reason: 'config repaired and approach changed' }), null);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+});
+
+test('new Linear MCP tool set works on both Codex MCP and Codex app paths while refusing partial tool sets', async t => {
+  const newAppDir = home({ tools: ['linear.RetrieveEntities', 'linear.PostComment', 'linear.EditComment', 'linear.UpdateIssue'] });
+  const partialNewAppDir = home({ tools: ['linear.RetrieveEntities', 'linear.PostComment'] });
+  t.after(() => {
+    fs.rmSync(newAppDir, { recursive: true, force: true });
+    fs.rmSync(partialNewAppDir, { recursive: true, force: true });
+  });
+  const resolved = resolve({ mcp: 'absent' }, newAppDir);
+  assert.deepEqual(resolved, appPath({ writeTools: ['linear.PostComment', 'linear.UpdateIssue', 'linear.EditComment'] }));
+  const args = linearArgs(resolved);
+  assert.ok(args.some(a => a.includes('"linear.PostComment"={approval_mode="approve"}') && a.includes('"linear.UpdateIssue"={approval_mode="approve"}')));
+  assert.throws(() => resolve({ mcp: 'absent' }, partialNewAppDir), /no Linear connection/);
+
+  const entry = { worktree: newAppDir, tools: [{ name: 'linear' }], model_launch: { model_parameter: 'm', effort_parameter: 'medium' } };
+  const newOnlyEnv = { ...process.env, CODEX_HOME: '.', MONO_FAKE_CODEX_LINEAR: JSON.stringify({
+    linearTools: ['RetrieveEntities', 'PostComment', 'EditComment', 'UpdateIssue'],
+  }) };
+  const { record } = await codexCli.prepareInvocation(entry,
+    { reportsDir: '/r', roots: [newAppDir], prompt: 'p', resume: false, catalogFile: path.join(newAppDir, 'models.json') },
+    newOnlyEnv, fake);
+  assert.deepEqual(record.mcpServers, ['linear']);
+
+  const readOnlyNew = { ...process.env, CODEX_HOME: '.', MONO_FAKE_CODEX_LINEAR: JSON.stringify({
+    linearTools: ['RetrieveEntities'],
+  }) };
+  await assert.rejects(codexCli.prepareInvocation(entry,
+    { reportsDir: '/r', roots: [newAppDir], prompt: 'p', resume: false, catalogFile: path.join(newAppDir, 'models.json') },
+    readOnlyNew, fake), /linear-unavailable:.*PostComment.*UpdateIssue/);
 });

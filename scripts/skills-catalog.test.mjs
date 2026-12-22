@@ -472,6 +472,31 @@ test('suite rejects changed catalog and missing Paper file list before the first
   await assert.rejects(()=>runSuite(request),/catalog changed/);
 });
 
+test('regression(astra-r1 #10): runSuite accepts pinned new-set GetCurrentUser workspace proof and rejects unpinned proofs',async t=>{
+  const f=fixture(t);write(path.join(f.dir,'skills/idea/SKILL.md'),'changed\n');f.commit();
+  const baseSel=f.select();
+  const selection={...baseSel,hosts:['codex'],expectedItems:baseSel.expectedItems.filter(i=>i.host==='codex')};
+  const baseReq=suiteRequest(f,selection);
+  const newProof={tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['organization','name'],equals:'Mono Test'};
+  const seenProofs=[];
+  const ok=await runSuite({...baseReq,workspaceProof:newProof},async r=>{
+    seenProofs.push(r.workspaceProof);
+    write(r.context.projectFile,JSON.stringify(runProject(r)));
+    return passedStage(r);
+  });
+  assert.equal(ok.status,'passed',JSON.stringify(ok));
+  assert(seenProofs.length>0&&seenProofs.every(p=>p.tool==='mcp__monotest__GetCurrentUser'&&p.input?.select?.organization===true));
+  // Missing select.organization or wrong path/equals MUST be rejected before launching any host.
+  for(const badProof of [
+    {tool:'mcp__monotest__GetCurrentUser',input:{},path:['organization','name'],equals:'Mono Test'},
+    {tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['name'],equals:'Mono Test'},
+    {tool:'mcp__monotest__GetCurrentUser',input:{select:{organization:true}},path:['organization','name'],equals:'Prod Space'},
+    {tool:'mcp__monotest__SearchEntities',input:{},path:['organization','name'],equals:'Mono Test'},
+  ]){
+    await assert.rejects(()=>runSuite({...baseReq,workspaceProof:badProof},()=>{throw new Error('must not run');}),/workspace proof/);
+  }
+});
+
 test('a replaced project manifest cannot send the next stage to another project',async t=>{
   const f=fixture(t);write(path.join(f.dir,'skills/idea/SKILL.md'),'changed\n');f.commit();
   const selectionFile=path.join(f.dir,'selection.json');saveSelection(selectionFile,f.select());
@@ -1096,4 +1121,27 @@ test('MONO-911 catalog validates clarifications policy and release brief closes 
   const f=fixture(t),file=path.join(f.catalogDir,'discovery/approve/scenario.json'),saved=json(file);
   write(file,JSON.stringify({...saved,hosts:{...saved.hosts,claude:{...saved.hosts.claude,clarifications:{max:2,reply:'согласен',forbidden:['PRD']}}}}));
   assert.throws(()=>loadCatalog(path.join(f.catalogDir,'index.json')),/differ from target/);
+});
+
+test('regression(astra-r2 #10): runSuite defaults to pinned auto workspace proof supporting both Linear generations',async t=>{
+  const f=fixture(t);write(path.join(f.dir,'skills/idea/SKILL.md'),'changed\n');f.commit();
+  const baseSel=f.select();
+  const selection={
+    ...baseSel,
+    hosts:['codex'],
+    units:baseSel.units.filter(u=>u.id==='idea-empty'),
+    expectedItems:baseSel.expectedItems.filter(i=>i.unit==='idea-empty'&&i.host==='codex'),
+  };
+  const seen=[];
+  const result=await runSuite(suiteRequest(f,selection),async request=>{
+    seen.push(request.workspaceProof);
+    return {status:'passed',replies:[{policy:'empty',received:true}]};
+  });
+  assert.equal(result.status,'passed',JSON.stringify(result));
+  assert.equal(seen.length,1);
+  for(const proof of seen){
+    assert.equal(proof.mode,'auto');
+    assert.equal(proof.equals,'Mono Test');
+    assert.deepEqual(proof.candidates.map(c=>c.tool),['mcp__monotest__GetCurrentUser','mcp__monotest__get_workspace']);
+  }
 });
