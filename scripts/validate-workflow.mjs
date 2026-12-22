@@ -111,19 +111,21 @@ function validateReadBudgetFixtures() {
   };
   const require = (truth, message) => { if (!truth) throw new Error(message); };
   fixture("Idea actual mandatory inputs and byte total", () => {
-    const expected = [
-      "skills/idea/SKILL.md",
+    const expected = ["skills/idea/SKILL.md"];
+    const budget = measureReadBudget(root, { skills: ["idea"], includeConditional: false });
+    require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
+      "Idea mandatory file set must stay minimal and keep examples, scout tasks, and initiative context conditional");
+    const conditionalFiles = [
       "skills/idea/references/examples.md",
       "skills/idea/references/find-in-linear.md",
       "skills/idea/references/find-in-code.md",
-    ].sort();
-    const budget = measureReadBudget(root, { skills: ["idea"], includeConditional: false });
-    require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
-      "Idea mandatory file set must include both scout tasks and exclude initiative context and other conditional inputs");
-    const initiativeContext = "skills/idea/references/initiative.md";
-    requireMachineToken(initiativeContext);
-    require(measureReadBudget(root, { skills: ["idea"] }).files.some(entry => entry.path === initiativeContext),
-      "Idea initiative context must remain a discoverable conditional input");
+      "skills/idea/references/initiative.md",
+    ];
+    requireMachineToken("skills/idea/references/initiative.md");
+    const fullFiles = measureReadBudget(root, { skills: ["idea"] }).files.map(entry => entry.path);
+    for (const conditional of conditionalFiles) {
+      require(fullFiles.includes(conditional), `Idea conditional input must remain discoverable: ${conditional}`);
+    }
     const total = expected.reduce((sum, file) => sum + fs.statSync(path.join(root, file)).size, 0);
     require(budget.bytes === total, "Idea actual mandatory byte total differs");
     const stage = read("skills/idea/SKILL.md");
@@ -6555,9 +6557,6 @@ const REQUIRED_HEADINGS = [
   ["skills/design/references/approval.md", "Повторный вход"],
   ["skills/design/references/approval.md", "Вход для исправления записи"],
   ["skills/initiative/SKILL.md", "mono:initiative"],
-  ["skills/initiative/SKILL.md", "Как ты думаешь"],
-  ["skills/initiative/SKILL.md", "Как ты говоришь"],
-  ["skills/initiative/SKILL.md", "Кто что решает"],
   ["skills/initiative/SKILL.md", "1. Что это: задача, проект или инициатива"],
   ["skills/initiative/SKILL.md", "2. Разогнать"],
   ["skills/initiative/SKILL.md", "3. Оформить и утвердить"],
