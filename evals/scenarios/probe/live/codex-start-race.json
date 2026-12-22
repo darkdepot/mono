@@ -7,7 +7,7 @@
     },
     {
       "type": "input_text",
-      "text": "Script error:\nTypeError: tools.mcp__monotest__get_workspace is not a function\n"
+      "text": "Script error:\nTypeError: tools.mcp__monotest__GetCurrentUser is not a function\n"
     }
   ]
 }

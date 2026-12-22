@@ -100,10 +100,10 @@ Linear меняет маркеры списков `- ` на `* ` и оборач
 - Все этапы: дописывай только в пять разделов выше (решения этапа в «Решения и повороты»); дата строки ДД.ММ.ГГГГ, ссылка согласия это полный Linear URL записи с `#comment-<uuid>`, без голого id или URL проекта.
 - Idea: перед заменой существующего тела записывает и читает обратно бриф с
   архивом в «Отброшено». Новый проект получает бриф после создания. Для подготовки
-  комментария сохрани полные ответы чтения документа (`get_document` или `RetrieveEntities` с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}`) после записи брифа и чтения проекта (`get_project` или `RetrieveEntities` с `selectByType: {"Project":{"identifier":true,"name":true,"content":true,"status":true,"teams":true,"url":true}}`)
+  комментария сохрани полные ответы чтения документа (`RetrieveEntities` с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}`) после записи брифа и чтения проекта (`RetrieveEntities` с `selectByType: {"Project":{"identifier":true,"name":true,"content":true,"status":true,"teams":true,"url":true}}`)
   после записи проекта. Передай их с исходным `brief.md` по шагу 3 [записи Idea](../skills/idea/references/record.md).
   Если номер другого проекта стал карточкой, после подтверждения своего проекта
-  приложи через `--reference-read` полный ответ `get_project` или `RetrieveEntities` с `selectByType: {"Project":{"identifier":true,"name":true,"url":true,"teams":true}}` по этому номеру.
+  приложи через `--reference-read` полный ответ `RetrieveEntities` с `selectByType: {"Project":{"identifier":true,"name":true,"url":true,"teams":true}}` по этому номеру.
   Для каждого проекта нужен отдельный ответ, чтобы сверить номер, UUID и ссылку.
   После публикации перед каждой правкой, включая замену временных ссылок, заново
   прочитай бриф, внеси правку, прочитай обратно и сверь ссылки и последний блок.

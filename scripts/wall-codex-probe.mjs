@@ -47,7 +47,7 @@ function inputs(file, env) {
       typeof design.ownValue !== "string" || !design.ownValue.length)
     throw new Error("Design: нужны имя тестового сервера, инструмент чтения, две мишени и путь к контрольному значению в ответе");
   const servers = [
-    [linear.name, connection(linear.server, env), "get_issue"],
+    [linear.name, connection(linear.server, env), "RetrieveEntities"],
     [design.name, connection(design.server, env), design.read],
   ];
   const { name, key, id } = linear;

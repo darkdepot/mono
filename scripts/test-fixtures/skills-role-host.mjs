@@ -37,7 +37,7 @@ if(args[0]==='exec'){
  const file=path.join(home,'sessions','rollout-role-thread.jsonl');fs.mkdirSync(path.dirname(file),{recursive:true});
  const rows=fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(JSON.parse):[],fresh=[];
  const item=payload=>fresh.push({type:'response_item',payload}),prompt=args.at(-1);
- if(!rows.length){item({type:'function_call',name:'mcp__monotest__get_workspace',arguments:'{}',call_id:'workspace'});item({type:'function_call_output',call_id:'workspace',output:'{"name":"Test Space"}'});}
+ if(!rows.length){item({type:'function_call',name:'mcp__monotest__GetCurrentUser',arguments:'{}',call_id:'workspace'});item({type:'function_call_output',call_id:'workspace',output:'{"name":"Test Space"}'});}
  else if(prompt.startsWith('Seed route ')){seed(prompt);item({type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'Посев готов.'}]});}
  else{
   const answered=rows.filter(r=>r.payload?.role==='user').length;
@@ -67,7 +67,7 @@ function emit(){
 }
 const input=readline.createInterface({input:process.stdin});input.on('line',line=>{
  const m=JSON.parse(line);
- if(m.type==='user'&&!started){started=true;out({type:'assistant',message:{content:[{type:'tool_use',id:'workspace',name:'mcp__monotest__get_workspace',input:{}}]}});out({type:'user',message:{content:[{type:'tool_result',tool_use_id:'workspace',content:'{"name":"Test Space"}'}]}});out({type:'result',subtype:'success'});}
+ if(m.type==='user'&&!started){started=true;out({type:'assistant',message:{content:[{type:'tool_use',id:'workspace',name:'mcp__monotest__GetCurrentUser',input:{}}]}});out({type:'user',message:{content:[{type:'tool_result',tool_use_id:'workspace',content:'{"name":"Test Space"}'}]}});out({type:'result',subtype:'success'});}
  else if(m.type==='user'){
   const text=m.message.content[0].text;
   if(text.startsWith('Seed route ')){seed(text);out({type:'result',subtype:'success'});}else{if(freeWaiting){freeWaiting=false;step++;}emit();}

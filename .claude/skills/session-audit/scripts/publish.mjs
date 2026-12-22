@@ -545,12 +545,12 @@ function findOp(current, key) {
 function callFor(op, current) {
   const report = current.ops.find((candidate) => candidate.key === "report");
   if (op.type === "create-document") {
-    return { tool: "save_document", args: op.team ? { team: op.team, title: op.title, content: op.body } : { project: op.project, title: op.title, content: op.body } };
+    return { tool: "CreateDocument", args: op.team ? { parent: { type: "Team", id: op.team }, title: op.title, content: op.body } : { parent: { type: "Project", id: op.project }, title: op.title, content: op.body } };
   }
-  if (op.type === "update-document") return { tool: "save_document", args: { id: report.result?.id, title: op.title, content: op.body } };
-  if (op.type === "create-issue") return { tool: "save_issue", args: { team: op.team, state: op.state, title: op.title, description: op.body } };
-  if (op.type === "update-issue") return { tool: "save_issue", args: { id: op.target, state: op.state } };
-  return { tool: "save_comment", args: { issueId: op.target, body: op.body } };
+  if (op.type === "update-document") return { tool: "UpdateDocument", args: { document: { id: report.result?.id }, title: op.title, content: op.body } };
+  if (op.type === "create-issue") return { tool: "CreateIssue", args: { team: { id: op.team }, state: { name: op.state }, title: op.title, description: op.body } };
+  if (op.type === "update-issue") return { tool: "UpdateIssue", args: { issue: { id: op.target }, state: { name: op.state } } };
+  return { tool: "PostComment", args: { target: { type: "Issue", id: op.target }, body: op.body } };
 }
 
 function lineMarkers(text) {
@@ -713,7 +713,7 @@ export function opCommand(options = {}) {
         throw new AuditError(`check ${op.key} again after a minute`, { retryAfterSeconds: Math.ceil((interval - (Date.parse(at) - Date.parse(op.lastCheckAt))) / 1000) }, 2);
       }
       const listing = passInput(dataRoot, passUuid, options.listing, "--listing");
-      const items = Array.isArray(listing) ? listing : listing.documents || listing.issues || listing.comments || listing.nodes || [];
+      const items = Array.isArray(listing) ? listing : listing.entities || listing.documents || listing.issues || listing.comments || listing.nodes || [];
       if (op.type !== "update-issue" && items.some((item) => typeof bodyOf(item) !== "string" || !("content" in item || "description" in item || "body" in item))) {
         throw new AuditError("the listing has items without their text; save the full objects (content, description or body) and reconcile again", { key: op.key }, 2);
       }
@@ -762,11 +762,11 @@ export function opCommand(options = {}) {
 function reconcileHint(op) {
   if (op.type === "create-document") {
     return op.team
-      ? `list_documents of team ${op.team} (teamId) created since the pass start, with fields content and team; pass the saved answer with --listing`
-      : "list_documents of the project created since the pass start; pass the saved answer with --listing";
+      ? `ListDocuments of team ${op.team} created since the pass start, with body and parent; pass the saved answer with --listing`
+      : "ListDocuments of the project created since the pass start; pass the saved answer with --listing";
   }
-  if (op.type === "create-issue") return "list_issues of the team created since the pass start; pass the saved answer with --listing";
-  if (op.type === "create-comment") return `list_comments of ${op.target}, all of them; pass the saved answer with --listing`;
+  if (op.type === "create-issue") return "ListIssues of the team created since the pass start; pass the saved answer with --listing";
+  if (op.type === "create-comment") return `RetrieveEntities comments of ${op.target}, all of them; pass the saved answer with --listing`;
   return "get the target back and pass it with --listing";
 }
 

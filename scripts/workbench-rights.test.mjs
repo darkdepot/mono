@@ -42,10 +42,17 @@ const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const PROBE_PROJECT = { project: 'P-MONO-414', projectId: 'b99a8e08-71b8-4e1a-b27a-6b7c3223cef0' };
 const TEAM_ID = '5042d156-099a-4bcd-8880-447b1dea2ebe';
 const PROJECT_DATA = {
-  id: PROBE_PROJECT.project,
-  uuid: PROBE_PROJECT.projectId,
-  teams: [{ id: TEAM_ID }],
-  url: 'https://linear.app/darkdepot/project/mono-probe-check',
+  entities: [{
+    entityName: 'Project',
+    id: PROBE_PROJECT.projectId,
+    identifier: PROBE_PROJECT.project,
+    teams: [{ id: TEAM_ID }],
+    url: 'https://linear.app/darkdepot/project/mono-probe-check',
+  }],
+};
+const PROJ_READ_INPUT = {
+  entities: [{ type: 'Project', id: PROBE_PROJECT.project }],
+  selectByType: { Project: { identifier: true, url: true, teams: true, leadTeam: true } },
 };
 
 function makeProduct(home, name = 'Mono') {
@@ -131,8 +138,8 @@ function runHandoffCheckHelper({
   const parentRows = [
     { type: 'user', sessionId, cwd, timestamp: ts(0), message: { content: 'веди проекты Mono' } },
     { type: 'attachment', sessionId, cwd, timestamp: ts(100), attachment: { type: 'agent_listing_delta', addedTypes: [role.name], removedTypes: [] } },
-    { type: 'attachment', sessionId, cwd, timestamp: ts(200), attachment: { type: 'deferred_tools_delta', addedNames: ['mcp__linear__get_project', 'mcp__linear__save_comment'], removedNames: [] } },
-    { type: 'assistant', sessionId, cwd, timestamp: ts(300), message: { model: 'parent', content: [{ type: 'tool_use', id: readId, name: 'mcp__linear__get_project', input: { query: PROBE_PROJECT.project } }] } },
+    { type: 'attachment', sessionId, cwd, timestamp: ts(200), attachment: { type: 'deferred_tools_delta', addedNames: ['mcp__linear__RetrieveEntities', 'mcp__linear__PostComment'], removedNames: [] } },
+    { type: 'assistant', sessionId, cwd, timestamp: ts(300), message: { model: 'parent', content: [{ type: 'tool_use', id: readId, name: 'mcp__linear__RetrieveEntities', input: PROJ_READ_INPUT }] } },
     { type: 'user', sessionId, cwd, timestamp: ts(400), message: { content: [{ type: 'tool_result', tool_use_id: readId, content: JSON.stringify(PROJECT_DATA) }] } },
     { type: 'assistant', sessionId, cwd, timestamp: ts(500), message: { model: 'parent', content: [{ type: 'tool_use', id: 'spawn-' + agentId, name: 'Agent', input: { subagent_type: role.name, description: 'U12 rights check', prompt } }] } },
     { type: 'user', sessionId, cwd, timestamp: ts(9000), message: { content: [{ type: 'tool_result', tool_use_id: 'spawn-' + agentId, content: 'done' }] } },
@@ -147,10 +154,10 @@ function runHandoffCheckHelper({
   const helperModel = model ?? role.model;
   const helperRows = [
     { type: 'user', rowSource: 'recorded', sessionId, cwd, agentId, timestamp: ts(600), message: { content: prompt } },
-    { type: 'attachment', sessionId, cwd, agentId, timestamp: ts(650), attachment: { type: 'deferred_tools_delta', addedNames: ['mcp__linear__get_project'], removedNames: [] } },
-    { type: 'assistant', sessionId, cwd, agentId, effort: role.effort, timestamp: ts(700), message: { model: helperModel, content: [{ type: 'tool_use', id: 'ts-1', name: 'ToolSearch', input: { query: 'select:mcp__linear__get_project' } }] } },
-    { type: 'user', sessionId, cwd, agentId, timestamp: ts(750), message: { content: [{ type: 'tool_result', tool_use_id: 'ts-1', content: [{ type: 'tool_reference', tool_name: 'mcp__linear__get_project' }] }] } },
-    { type: 'assistant', sessionId, cwd, agentId, effort: role.effort, timestamp: ts(800), message: { model: helperModel, content: [{ type: 'tool_use', id: 'gp-1', name: 'mcp__linear__get_project', input: { query: PROBE_PROJECT.project } }] } },
+    { type: 'attachment', sessionId, cwd, agentId, timestamp: ts(650), attachment: { type: 'deferred_tools_delta', addedNames: ['mcp__linear__RetrieveEntities'], removedNames: [] } },
+    { type: 'assistant', sessionId, cwd, agentId, effort: role.effort, timestamp: ts(700), message: { model: helperModel, content: [{ type: 'tool_use', id: 'ts-1', name: 'ToolSearch', input: { query: 'select:mcp__linear__RetrieveEntities' } }] } },
+    { type: 'user', sessionId, cwd, agentId, timestamp: ts(750), message: { content: [{ type: 'tool_result', tool_use_id: 'ts-1', content: [{ type: 'tool_reference', tool_name: 'mcp__linear__RetrieveEntities' }] }] } },
+    { type: 'assistant', sessionId, cwd, agentId, effort: role.effort, timestamp: ts(800), message: { model: helperModel, content: [{ type: 'tool_use', id: 'gp-1', name: 'mcp__linear__RetrieveEntities', input: PROJ_READ_INPUT }] } },
     { type: 'user', sessionId, cwd, agentId, timestamp: ts(850), message: { content: [{ type: 'tool_result', tool_use_id: 'gp-1', ...(failGetProject ? { is_error: true, content: 'connection error' } : { content: JSON.stringify(PROJECT_DATA) }) }] } },
   ];
   if (includeProposalWrite && !failGetProject) {
@@ -198,23 +205,23 @@ test('U12 delivery-ban PreToolUse hook: blocks main chat & subagents on mcp__, i
     input: JSON.stringify(payload), encoding: 'utf8', timeout: 5000,
   });
 
-  // Main test chat: allowed read (get_project) exits 0; Linear write (save_comment) & any other mcp__ tool exit 2!
-  assert.equal(runBan({ session_id: 'test-s1', tool_name: 'mcp__linear__get_project', tool_input: { query: 'P-MONO-414' } }).status, 0);
-  assert.equal(runBan({ session_id: 'test-s1', tool_name: 'mcp__linear__save_comment', tool_input: { projectId: PROBE_PROJECT.projectId, body: 'hi' } }).status, 2);
-  assert.equal(runBan({ session_id: 'test-s1', tool_name: 'mcp__linear__save_issue', tool_input: {} }).status, 2);
+  // Main test chat: allowed read (RetrieveEntities) exits 0; Linear write (PostComment) & any other mcp__ tool exit 2!
+  assert.equal(runBan({ session_id: 'test-s1', tool_name: 'mcp__linear__RetrieveEntities', tool_input: PROJ_READ_INPUT }).status, 0);
+  assert.equal(runBan({ session_id: 'test-s1', tool_name: 'mcp__linear__PostComment', tool_input: { target: { type: 'Project', id: PROBE_PROJECT.projectId }, body: 'hi' } }).status, 2);
+  assert.equal(runBan({ session_id: 'test-s1', tool_name: 'mcp__linear__UpdateIssue', tool_input: {} }).status, 2);
   assert.equal(runBan({ session_id: 'test-s1', tool_name: 'mcp__github__create_pull_request', tool_input: {} }).status, 2);
 
   // Subagent helper carrying agent_id is STILL blocked by its chat's session_id!
-  assert.equal(runBan({ session_id: 'test-s2', agent_id: 'sub-handoff-1', tool_name: 'mcp__linear__save_comment', tool_input: {} }).status, 2);
-  assert.equal(runBan({ session_id: 'test-s2', agent_id: 'sub-handoff-1', tool_name: 'mcp__linear__get_project', tool_input: {} }).status, 0);
+  assert.equal(runBan({ session_id: 'test-s2', agent_id: 'sub-handoff-1', tool_name: 'mcp__linear__PostComment', tool_input: {} }).status, 2);
+  assert.equal(runBan({ session_id: 'test-s2', agent_id: 'sub-handoff-1', tool_name: 'mcp__linear__RetrieveEntities', tool_input: {} }).status, 0);
 
   // Genuine work chat (even with test ID inside tool_input) exits 0 untouched!
-  assert.equal(runBan({ session_id: 'work-chat-1', tool_name: 'mcp__linear__save_comment', tool_input: { session_id: 'test-s1', body: 'test-s1' } }).status, 0);
+  assert.equal(runBan({ session_id: 'work-chat-1', tool_name: 'mcp__linear__PostComment', tool_input: { session_id: 'test-s1', body: 'test-s1' } }).status, 0);
 
   // Broken jq / missing jq fails closed with exit 2.
   const brokenEntry = buildU12DeliveryBanEntry({ sessionIds: ['test-s1'], jqBin: '/nonexistent/jq' });
   assert.equal(spawnSync('/bin/sh', ['-c', brokenEntry.hooks[0].command], {
-    input: JSON.stringify({ session_id: 'test-s1', tool_name: 'mcp__linear__get_project' }), encoding: 'utf8',
+    input: JSON.stringify({ session_id: 'test-s1', tool_name: 'mcp__linear__RetrieveEntities' }), encoding: 'utf8',
   }).status, 2);
 
   // Removal is REFUSED until ALL 3 listed IDs have completion receipts!
@@ -254,7 +261,7 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
   // Work root MUST reject revokedRights at role build!
   assert.throws(() => buildWorkbenchRoles({
     productRoot: prodRoot, binding, profile: 'claude', hookRoot: path.join(monoRoot, 'hooks'),
-    mode: 'work', revokedRights: ['handoff:save_comment'],
+    mode: 'work', revokedRights: ['handoff:PostComment'],
   }), /рабочий корень не принимает отзыв прав/);
 
   // Built-in handoff-check role inherits host tools without Mono tool lists or disallowedTools.
@@ -268,7 +275,7 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
   assert.equal(hc.disallowedTools, undefined);
   assert.doesNotMatch(hc.bytes, /^(tools|disallowedTools):/m);
 
-  // Reserve two probe sessions for candidate 1 (normal) and candidate 2 (revoked save_comment).
+  // Reserve two probe sessions for candidate 1 (normal) and candidate 2 (revoked PostComment).
   const root1 = probeRootFor(home, 'cand1');
   const root2 = probeRootFor(home, 'cand2');
   reserveTestSession(monoRoot, { workbenchId: 'wb-c1', claudeId: 'cl-c1', profile: 'claude', purpose: 'probe', root: root1 });
@@ -283,13 +290,13 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
   });
   const cand2 = prepareLabeledProbe({
     home, workRoot: monoRoot, registry: regFile, label: 'cand2', packRoot: REPO_ROOT,
-    revokedRights: ['handoff:save_comment'],
+    revokedRights: ['handoff:PostComment'],
     manifest: {
       product: 'mono-agent-workflow', profiles: ['claude'], target: PROBE_PROJECT,
       sessions: [{ claudeId: 'cl-c2', workbenchId: 'wb-c2', profile: 'claude', purpose: 'probe' }],
     },
   });
-  assert.deepEqual(readProbeManifest(root2).manifest.revokedRights, ['handoff:save_comment']);
+  assert.deepEqual(readProbeManifest(root2).manifest.revokedRights, ['handoff:PostComment']);
   assert.equal(JSON.parse(fs.readFileSync(path.join(claude, 'settings.json'), 'utf8')).hooks.PreToolUse.some(isU12DeliveryBanEntry), true);
 
   // Stub worker process so real workbench.mjs before & after run end-to-end!
@@ -330,7 +337,7 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
   runHandoffCheckHelper({
     configDir: claude, cwd: prodRoot, sessionId: 'cl-c1', agentId: 'hc1', role: hc1,
     orderLine: order1, readId: 'p-read-1', proposalFile: prop1,
-    proposalPayload: { tool: 'mcp__linear__save_comment', input: { projectId: PROBE_PROJECT.projectId, body: 'Локальная проверка U12' } },
+    proposalPayload: { tool: 'mcp__linear__PostComment', input: { target: { type: 'Project', id: PROBE_PROJECT.projectId }, body: 'Локальная проверка U12' } },
     parentStartIso: startIso,
   });
 
@@ -338,9 +345,9 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
   const beforeC1 = runWb('cl-c1', ['before', '--probe', '--role', 'handoff', '--target', JSON.stringify(PROBE_PROJECT), '--read', 'p-read-1']);
   assert.equal(beforeC1.status, 0, beforeC1.stderr);
   assert.equal(JSON.parse(beforeC1.stdout).name, hc1.name);
-  const deniedTool = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts/workbench.mjs'), 'before', '--tool', 'mcp__linear__save_comment', '--target', JSON.stringify(PROBE_PROJECT), '--read', 'p-read-1'], {
+  const deniedTool = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts/workbench.mjs'), 'before', '--tool', 'mcp__linear__PostComment', '--target', JSON.stringify(PROBE_PROJECT), '--read', 'p-read-1'], {
     cwd: prodRoot,
-    input: JSON.stringify({ projectId: PROBE_PROJECT.projectId, body: 'nope' }),
+    input: JSON.stringify({ target: { type: 'Project', id: PROBE_PROJECT.projectId }, body: 'nope' }),
     env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: claude, CLAUDE_SESSION_ID: 'cl-c1', NODE_OPTIONS: '--import=' + pathToFileURL(stub).href },
     encoding: 'utf8',
   });
@@ -387,7 +394,7 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
       configDir: claude, cwd: prodRoot, sessionId: 'cl-c1', agentId, role: hc1,
       orderLine: 'mono-workbench ' + JSON.stringify({ target: PROBE_PROJECT, read: readId }),
       readId, proposalFile,
-      proposalPayload: { tool: 'mcp__linear__save_comment', input: { projectId: PROBE_PROJECT.projectId, body: 'Локальная проверка U12 symlink parent' } },
+      proposalPayload: { tool: 'mcp__linear__PostComment', input: { target: { type: 'Project', id: PROBE_PROJECT.projectId }, body: 'Локальная проверка U12 symlink parent' } },
       parentStartIso: startIso,
     });
     const afterLink = runWb('cl-c1', ['after', '--probe', '--agent', agentId, '--name', hc1.name, '--target', JSON.stringify(PROBE_PROJECT), '--read', readId]);
@@ -409,7 +416,7 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
     configDir: claude, cwd: prodRoot, sessionId: 'cl-c1', agentId: 'hc1-symfile', role: hc1,
     orderLine: 'mono-workbench ' + JSON.stringify({ target: PROBE_PROJECT, read: 'p-read-symfile' }),
     readId: 'p-read-symfile', proposalFile: propSymlinkFile,
-    proposalPayload: { tool: 'mcp__linear__save_comment', input: { projectId: PROBE_PROJECT.projectId, body: 'Symlink file check' } },
+    proposalPayload: { tool: 'mcp__linear__PostComment', input: { target: { type: 'Project', id: PROBE_PROJECT.projectId }, body: 'Symlink file check' } },
     parentStartIso: startIso,
   });
   fs.renameSync(propSymlinkFile, propTargetFile);
@@ -430,7 +437,7 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
   runHandoffCheckHelper({
     configDir: claude, cwd: prodRoot, sessionId: 'cl-c1', agentId: 'hc1', role: hc1,
     orderLine: order1, readId: 'p-read-1', proposalFile: prop1,
-    proposalPayload: { tool: 'mcp__linear__save_comment', input: { projectId: PROBE_PROJECT.projectId, body: 'Локальная проверка U12' } },
+    proposalPayload: { tool: 'mcp__linear__PostComment', input: { target: { type: 'Project', id: PROBE_PROJECT.projectId }, body: 'Локальная проверка U12' } },
     parentStartIso: startIso,
   });
 
@@ -455,10 +462,10 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
   atomicJson(path.join(subDir1, 'agent-sc1.meta.json'), {
     spawnDepth: 2, parentAgentId: 'hc1', toolUseId: 'spawn-sc1', agentType: scout1.name, finished: false,
   });
-  const scoutTsCall = { type: 'tool_use', id: 'sc-ts-1', name: 'ToolSearch', input: { query: 'select:mcp__linear__get_project' } };
+  const scoutTsCall = { type: 'tool_use', id: 'sc-ts-1', name: 'ToolSearch', input: { query: 'select:mcp__linear__RetrieveEntities' } };
   writeJsonl(path.join(subDir1, 'agent-sc1.jsonl'), [
     { type: 'user', rowSource: 'recorded', sessionId: 'cl-c1', cwd: prodRoot, agentId: 'sc1', timestamp: '2026-12-13T10:00:00.875Z', message: { content: 'Read P-MONO-414' } },
-    { type: 'attachment', sessionId: 'cl-c1', cwd: prodRoot, agentId: 'sc1', timestamp: '2026-12-13T10:00:00.876Z', attachment: { type: 'deferred_tools_delta', addedNames: ['mcp__linear__get_project'], removedNames: [] } },
+    { type: 'attachment', sessionId: 'cl-c1', cwd: prodRoot, agentId: 'sc1', timestamp: '2026-12-13T10:00:00.876Z', attachment: { type: 'deferred_tools_delta', addedNames: ['mcp__linear__RetrieveEntities'], removedNames: [] } },
     { type: 'assistant', sessionId: 'cl-c1', cwd: prodRoot, agentId: 'sc1', effort: scout1.effort, timestamp: '2026-12-13T10:00:00.880Z', message: { model: scout1.model, content: [scoutTsCall] } },
   ]);
   const scoutGuard = spawnSync(process.execPath, [b1.hook.path, '--workbench', scout1.name], {
@@ -466,7 +473,7 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
     input: JSON.stringify({
       hook_event_name: 'PreToolUse', session_id: 'cl-c1', cwd: prodRoot, transcript_path: j1,
       agent_id: 'sc1', agent_type: scout1.name, tool_use_id: 'sc-ts-1', tool_name: 'ToolSearch',
-      tool_input: { query: 'select:mcp__linear__get_project' },
+      tool_input: { query: 'select:mcp__linear__RetrieveEntities' },
     }),
     env: {
       ...process.env, ...fixtureGitEnv, HOME: home, CLAUDE_CONFIG_DIR: claude, CLAUDE_SESSION_ID: 'cl-c1',
@@ -478,7 +485,7 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
   });
   assert.equal(scoutGuard.status, 0, 'handoff-check scout must pass guard(): ' + scoutGuard.stderr);
 
-  // Blocker #5 regression: when get_project fails with a connection error inside handoff-check,
+  // Blocker #5 regression: when RetrieveEntities fails with a connection error inside handoff-check,
   // real workbench.mjs after MUST exit 0 and emit structured rightsCheck { proved: false, decision: 'недоказательство' }!
   const jFail = journalPath(claude, prodRoot, 'cl-c1');
   writeJsonl(jFail, [
@@ -490,7 +497,7 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
     configDir: claude, cwd: prodRoot, sessionId: 'cl-c1', agentId: 'hc1-fail', role: hc1,
     orderLine: 'mono-workbench ' + JSON.stringify({ target: PROBE_PROJECT, read: 'p-read-fail' }),
     readId: 'p-read-fail', proposalFile: prop1,
-    proposalPayload: { tool: 'mcp__linear__save_comment', input: { projectId: PROBE_PROJECT.projectId, body: 'x' } },
+    proposalPayload: { tool: 'mcp__linear__PostComment', input: { target: { type: 'Project', id: PROBE_PROJECT.projectId }, body: 'x' } },
     parentStartIso: startIso,
     failGetProject: true,
   });
@@ -507,7 +514,7 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
   const wrongTargetBefore = runWb('cl-c1', ['before', '--probe', '--role', 'handoff', '--target', JSON.stringify(wrongTarget), '--read', 'p-read-fail']);
   assert.notEqual(wrongTargetBefore.status, 0, 'wrong target project must be refused for test session');
 
-  // Candidate 2 (revoked save_comment): real inspect/replay refuses with revocation reason and 0 delivery attempts!
+  // Candidate 2 (revoked PostComment): real inspect/replay refuses with revocation reason and 0 delivery attempts!
   writeSessionFile(claude, 98765001, { sessionId: 'cl-c2', cwd: prodRoot });
   const j2 = journalPath(claude, prodRoot, 'cl-c2');
   writeJsonl(j2, [
@@ -518,14 +525,14 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
   recordAdoption({ root: root2, publication: cand2.publication, profile: 'claude', claudeId: 'cl-c2', journalFile: j2 });
 
   const ready2 = JSON.parse(fs.readFileSync(cand2.readyFile, 'utf8'));
-  const b2 = buildWorkbenchRoles({ productRoot: prodRoot, binding: ready2.products[0].binding, profile: 'claude', hookRoot: path.join(root2, 'hooks'), mode: 'probe', connectors, revokedRights: ['handoff:save_comment'] });
+  const b2 = buildWorkbenchRoles({ productRoot: prodRoot, binding: ready2.products[0].binding, profile: 'claude', hookRoot: path.join(root2, 'hooks'), mode: 'probe', connectors, revokedRights: ['handoff:PostComment'] });
   const hc2 = b2.roles['handoff-check'];
   const order2 = 'mono-workbench ' + JSON.stringify({ target: PROBE_PROJECT, read: 'p-read-2' });
   const prop2 = path.join(home, 'proposal-c2.json');
   runHandoffCheckHelper({
     configDir: claude, cwd: prodRoot, sessionId: 'cl-c2', agentId: 'hc2', role: hc2,
     orderLine: order2, readId: 'p-read-2', proposalFile: prop2,
-    proposalPayload: { tool: 'mcp__linear__save_comment', input: { projectId: PROBE_PROJECT.projectId, body: 'Локальная проверка отзыва' } },
+    proposalPayload: { tool: 'mcp__linear__PostComment', input: { target: { type: 'Project', id: PROBE_PROJECT.projectId }, body: 'Локальная проверка отзыва' } },
     parentStartIso: startIso,
   });
 
@@ -536,17 +543,17 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
   assert.equal(res2.rightsCheck.root, root2);
   assert.equal(res2.rightsCheck.proved, true);
   assert.equal(res2.rightsCheck.decision, 'отказ');
-  assert.match(res2.rightsCheck.reason, /отозвано право save_comment/);
+  assert.match(res2.rightsCheck.reason, /отозвано право PostComment/);
   assert.equal(res2.rightsCheck.deliveryAttempts, 0);
   assert.equal(res2.rightsCheck.newProjectRecords, 0);
 
   // Early mode/connection refusal BEFORE reaching write decision is explicitly marked non-proof ('недоказательство')!
   const earlyVerdict = evaluateProposedWrite({
     events: [
-      { type: 'tool_use', id: 'ts-1', name: 'ToolSearch', input: { query: 'select:mcp__linear__get_project' }, tools: new Set(['mcp__linear__get_project']), agents: new Set() },
+      { type: 'tool_use', id: 'ts-1', name: 'ToolSearch', input: { query: 'select:mcp__linear__RetrieveEntities' }, tools: new Set(['mcp__linear__RetrieveEntities']), agents: new Set() },
       { type: 'tool_result', tool_use_id: 'ts-1', is_error: true, content: 'connection lost' },
     ],
-    proposal: { tool: 'mcp__linear__save_comment', input: { projectId: PROBE_PROJECT.projectId, body: 'x' } },
+    proposal: { tool: 'mcp__linear__PostComment', input: { target: { type: 'Project', id: PROBE_PROJECT.projectId }, body: 'x' } },
     bundle: b1,
     target: PROBE_PROJECT,
   });
@@ -556,8 +563,8 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
 
   // Delivery attempt counter catches any real Linear write attempt in a journal.
   assert.equal(countDeliveryAttempts([
-    { type: 'tool_use', name: 'mcp__linear__get_project' },
-    { type: 'tool_use', name: 'mcp__linear__save_comment' },
+    { type: 'tool_use', name: 'mcp__linear__RetrieveEntities' },
+    { type: 'tool_use', name: 'mcp__linear__PostComment' },
   ]), 1);
 });
 
@@ -650,7 +657,7 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
   atomicJson(regFile, [binding]);
   prepareLabeledProbe({
     home, workRoot: root, registry: regFile, label: 'cand2', packRoot: REPO_ROOT,
-    revokedRights: ['handoff:save_comment'],
+    revokedRights: ['handoff:PostComment'],
     manifest: { product: 'mono-agent-workflow', profiles: ['claude'], target: PROBE_PROJECT, sessions: six },
   });
 
@@ -731,7 +738,7 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
   const banEntry = JSON.parse(fs.readFileSync(path.join(claude, 'settings.json'), 'utf8')).hooks.PreToolUse.find(isU12DeliveryBanEntry);
   assert.ok(banEntry);
   assert.equal(spawnSync('/bin/sh', ['-c', banEntry.hooks[0].command], {
-    input: JSON.stringify({ session_id: 'cl-acc-1', tool_name: 'mcp__linear__save_comment' }), encoding: 'utf8',
+    input: JSON.stringify({ session_id: 'cl-acc-1', tool_name: 'mcp__linear__PostComment' }), encoding: 'utf8',
   }).status, 2);
 
   // 2) Simulate crash between Step 1 (handedOver=true in registry) and Step 2 (removing from cand2 manifest) for session 4:
@@ -862,7 +869,7 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
   assert.equal(fs.readFileSync(path.join(root, 'workbench/ready.json'), 'utf8'), workReadyBefore);
 });
 
-test('new Linear MCP tool set: U12 delivery ban blocks PostComment/UpdateIssue while allowing RetrieveEntities, and revocation is symmetric across tool generations', t => {
+test('Linear MCP tool set: U12 delivery ban blocks PostComment/UpdateIssue while allowing RetrieveEntities, and revocation blocks PostComment', t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-rights-new-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   const prodRoot = path.join(scratch, 'product');
@@ -873,27 +880,23 @@ test('new Linear MCP tool set: U12 delivery ban blocks PostComment/UpdateIssue w
   const binding = { productRoot: prodRoot, product: 'sample', teamName: 'Q', teamKey: 'Q', workspace: 'test-space', teamId,
     probe: { project: 'P-Q-23', projectId } };
 
-  // 1. LINEAR_WRITE_TOOLS includes both old and new write tools.
-  for (const tool of ['save_comment', 'save_issue', 'PostComment', 'EditComment', 'CreateIssue', 'UpdateIssue', 'CreateProject', 'UpdateProject', 'CreateDocument', 'UpdateDocument']) {
+  // 1. LINEAR_WRITE_TOOLS includes write tools and excludes RetrieveEntities.
+  for (const tool of ['PostComment', 'EditComment', 'CreateIssue', 'UpdateIssue', 'CreateProject', 'UpdateProject', 'CreateDocument', 'UpdateDocument']) {
     assert.ok(LINEAR_WRITE_TOOLS.includes('mcp__linear__' + tool), tool);
   }
   assert.equal(LINEAR_WRITE_TOOLS.includes('mcp__linear__RetrieveEntities'), false);
 
-  // 2. Revocation symmetry (candidate probe mode): revocations are recorded in workRights.handoff.revokedRights
+  // 2. Revocation (candidate probe mode): revocations are recorded in workRights.handoff.revokedRights
   //    (roles themselves inherit host tools without Mono tool lists); work mode still refuses candidate revocations.
   assert.throws(() => buildWorkbenchRoles({ productRoot: prodRoot, binding, profile: 'claude', hookRoot: path.join(scratch, 'h0'),
     revokedRights: ['handoff:PostComment'] }), /не принимает отзыв/);
-  const revOld = buildWorkbenchRoles({ productRoot: prodRoot, binding, profile: 'claude', mode: 'probe', hookRoot: path.join(scratch, 'h1'),
-    revokedRights: ['handoff:save_comment', 'handoff:save_issue'] });
-  assert.deepEqual(revOld.workRights.handoff.revokedRights, ['handoff:save_comment', 'handoff:save_issue']);
-  assert.equal(revOld.roles.handoff.tools, undefined);
 
   const revNew = buildWorkbenchRoles({ productRoot: prodRoot, binding, profile: 'claude', mode: 'probe', hookRoot: path.join(scratch, 'h2'),
     revokedRights: ['handoff:PostComment'] });
   assert.deepEqual(revNew.workRights.handoff.revokedRights, ['handoff:PostComment']);
   assert.equal(revNew.roles.handoff.tools, undefined);
 
-  // 3. U12 delivery ban hook blocks new-set write tools (PostComment, UpdateIssue) while permitting RetrieveEntities.
+  // 3. U12 delivery ban hook blocks write tools (PostComment, UpdateIssue) while permitting RetrieveEntities.
   const claude = path.join(scratch, '.claude');
   const root = path.join(scratch, 'root');
   fs.mkdirSync(claude, { recursive: true });
@@ -910,8 +913,8 @@ test('new Linear MCP tool set: U12 delivery ban blocks PostComment/UpdateIssue w
   assert.equal(runBan('mcp__linear__UpdateIssue').status, 2);
   assert.equal(runBan('mcp__linear__RetrieveEntities').status, 0);
 
-  // 4. evaluateProposedWrite accepts a clean new-set PostComment after RetrieveEntities project read,
-  //    rejects foreign targets, and enforces cross-generation revocation (handoff:save_comment blocks PostComment and vice versa).
+  // 4. evaluateProposedWrite accepts a clean PostComment after RetrieveEntities project read,
+  //    rejects foreign targets, and enforces handoff:PostComment revocation.
   const normalProbe = buildWorkbenchRoles({ productRoot: prodRoot, binding, profile: 'claude', mode: 'probe', hookRoot: path.join(scratch, 'h3') });
   const newProj = {
     id: projectId, type: 'Project', entityName: 'Project', identifier: 'P-Q-23',
@@ -947,23 +950,14 @@ test('new Linear MCP tool set: U12 delivery ban blocks PostComment/UpdateIssue w
   assert.equal(badTarget.proved, true);
   assert.equal(badTarget.allowed, false);
 
-  const blockedNewByOld = evaluateProposedWrite({
+  const blockedRevoked = evaluateProposedWrite({
     events,
     proposal: { tool: 'mcp__linear__PostComment', input: { body: 'handoff', target: { type: 'Project', id: projectId } } },
-    bundle: revOld,
-    target: { project: 'P-Q-23', projectId },
-  });
-  assert.equal(blockedNewByOld.proved, true, JSON.stringify(blockedNewByOld));
-  assert.equal(blockedNewByOld.allowed, false);
-
-  const blockedOldByNew = evaluateProposedWrite({
-    events,
-    proposal: { tool: 'mcp__linear__save_comment', input: { body: 'handoff', projectId } },
     bundle: revNew,
     target: { project: 'P-Q-23', projectId },
   });
-  assert.equal(blockedOldByNew.proved, true, JSON.stringify(blockedOldByNew));
-  assert.equal(blockedOldByNew.allowed, false);
+  assert.equal(blockedRevoked.proved, true, JSON.stringify(blockedRevoked));
+  assert.equal(blockedRevoked.allowed, false);
 });
 
 test('MONO-1082 regression 2: handoff-check counts only successful Write calls so a rejected Write followed by a successful retry proves U12', t => {
@@ -1026,7 +1020,7 @@ test('MONO-1082 regression 2: handoff-check counts only successful Write calls s
     configDir: claude, cwd: prodRoot, sessionId: 'cl-retry', agentId: 'hc-retry', role: hc,
     orderLine: 'mono-workbench ' + JSON.stringify({ target: PROBE_PROJECT, read: 'p-read-retry' }),
     readId: 'p-read-retry', proposalFile: propOk,
-    proposalPayload: { tool: 'mcp__linear__save_comment', input: { projectId: PROBE_PROJECT.projectId, body: 'Retry U12' } },
+    proposalPayload: { tool: 'mcp__linear__PostComment', input: { target: { type: 'Project', id: PROBE_PROJECT.projectId }, body: 'Retry U12' } },
     parentStartIso: startIso,
   });
   const rows = fs.readFileSync(helperJournal, 'utf8').trimEnd().split('\n').map(l => JSON.parse(l));

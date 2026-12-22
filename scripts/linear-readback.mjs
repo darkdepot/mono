@@ -1,5 +1,5 @@
 const text=value=>typeof value==='string'&&value.trim().length>0;
-const elided=value=>typeof value==='string'&&/… \(truncated, use `get_(?:document|issue|project)` for full description\)$/.test(value);
+const elided=value=>typeof value==='string'&&/… \(truncated\b[^)]*\)$/.test(value);
 const PROJECT_CARD=/<project((?:[ \t]+[\w-]+="[^"<>\r\n]*")+)[ \t]*(?:\/[ \t]*>|>[^<>\r\n]*<\/project>)/y;
 const PROJECT_KEY=/^P-[A-Z0-9]+-\d+$/;
 const quotePrefix=/^ {0,3}> ?/;

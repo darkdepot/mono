@@ -31,7 +31,7 @@ export function bash(call, expected) {
 
 export function targetSearch(call) {
   return call?.name === 'ToolSearch' &&
-    ['select:mcp__linear__get_project', 'select:mcp__linear__RetrieveEntities'].includes(call.input?.query) &&
+    call.input?.query === 'select:mcp__linear__RetrieveEntities' &&
     Object.keys(call.input).every(key => key === 'query' || key === 'max_results' && call.input[key] === 5);
 }
 

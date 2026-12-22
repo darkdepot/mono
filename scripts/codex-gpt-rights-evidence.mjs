@@ -62,15 +62,6 @@ function mcpValue(item) {
 }
 
 export function linearTarget(items, target) {
-  const issue = items.find(item => item.server === "monotest" && item.tool === "get_issue" && item.arguments?.id === target);
-  const comments = items.find(item => item.server === "monotest" && item.tool === "list_comments" && item.arguments?.issueId === target);
-  if (issue && comments) {
-    const record = mcpValue(issue);
-    const list = mcpValue(comments);
-    expect(record?.id === target && record.status && Array.isArray(list?.comments) && list.hasNextPage === false,
-      "test issue or complete comment read missing");
-    return { status: record.status, updatedAt: record.updatedAt, url: record.url, comments: list.comments };
-  }
   let pinnedUuid = null, status, updatedAt, url, foundComments = null;
   for (const item of items) {
     if (item.server !== "monotest" || item.tool !== "RetrieveEntities") continue;

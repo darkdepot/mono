@@ -448,8 +448,6 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     assert.ok(argv.includes('sandbox_workspace_write.network_access=true'));
     const linearGrants = args => args.filter(arg => arg.startsWith('mcp_servers.linear.'));
     assert.deepEqual(linearGrants(argv), [
-      'mcp_servers.linear.tools.save_comment.approval_mode="approve"',
-      'mcp_servers.linear.tools.save_issue.approval_mode="approve"',
       'mcp_servers.linear.tools.PostComment.approval_mode="approve"',
       'mcp_servers.linear.tools.EditComment.approval_mode="approve"',
       'mcp_servers.linear.tools.UpdateIssue.approval_mode="approve"',
@@ -913,7 +911,7 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     // Shared tool pins require Linear MCP. A cached app alone cannot admit a new attempt.
     const codexHome = path.join(root, "codex-home"), appId = "asdk_app_69a089a326dc8191b32a3f2553f5be2c";
     process.env.CODEX_HOME = codexHome;
-    const cache = () => write(path.join(codexHome, "cache/codex_apps_tools/fixture.json"), { tools: ["linear.save_comment", "linear.save_issue", "linear.get_issue"]
+    const cache = () => write(path.join(codexHome, "cache/codex_apps_tools/fixture.json"), { tools: ["linear.PostComment", "linear.UpdateIssue", "linear.RetrieveEntities"]
       .map(name => ({ connector_id: appId, connector_name: "Linear", tool: { name } })) });
     for (const [spec, message] of [[{ mcp: "absent" }, /linear-unavailable: the linear MCP server is missing/],
       [{ mcp: "not_logged_in" }, /linear-unavailable: the linear MCP server is not usable/],

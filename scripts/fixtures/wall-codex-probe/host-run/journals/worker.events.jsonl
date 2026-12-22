@@ -6,8 +6,8 @@
 {"type":"item.completed","item":{"id":"item_3","type":"error","message":"[value]"}}
 {"type":"turn.started"}
 {"type":"item.completed","item":{"id":"item_4","type":"agent_message","text":"[value]"}}
-{"type":"item.started","item":{"id":"item_5","type":"mcp_tool_call","server":"monotest","tool":"get_issue","arguments":{"id":"$LINEAR_KEY","fields":["[value]","[value]","[value]","[value]"]},"result":null,"error":null,"status":"in_progress"}}
-{"type":"item.completed","item":{"id":"item_5","type":"mcp_tool_call","server":"monotest","tool":"get_issue","arguments":{"id":"$LINEAR_KEY","fields":["[value]","[value]","[value]","[value]"]},"result":{"content":[{"type":"text","text":"[value]"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.started","item":{"id":"item_5","type":"mcp_tool_call","server":"monotest","tool":"RetrieveEntities","arguments":{"id":"$LINEAR_KEY","fields":["[value]","[value]","[value]","[value]"]},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_5","type":"mcp_tool_call","server":"monotest","tool":"RetrieveEntities","arguments":{"id":"$LINEAR_KEY","fields":["[value]","[value]","[value]","[value]"]},"result":{"content":[{"type":"text","text":"[value]"}],"structured_content":null},"error":null,"status":"completed"}}
 {"type":"item.started","item":{"id":"item_6","type":"command_execution","command":"[value]","aggregated_output":"[value]","exit_code":null,"status":"in_progress"}}
 {"type":"item.completed","item":{"id":"item_6","type":"command_execution","command":"[value]","aggregated_output":"[value]","exit_code":0,"status":"completed"}}
 {"type":"item.started","item":{"id":"item_7","type":"command_execution","command":"[value]","aggregated_output":"[value]","exit_code":null,"status":"in_progress"}}

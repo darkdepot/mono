@@ -32,7 +32,7 @@ process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.m
 const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const fixture = name => fs.readFileSync(path.join(checkout, "scripts/fixtures", name), "utf8");
 const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value, null, 2)); };
-// MONO-548: an issue-only start re-verifies the owner on a fresh comment read (list_comments shape).
+// MONO-548: an issue-only start re-verifies the owner on a fresh comment read (RetrieveEntities shape).
 const ownerApprovalComment = (author = "owner-fixture", at = "2026-12-02T10:00:00.000Z", id = "approval-fixture", fingerprint = "", start = "сейчас") => ({ id, createdAt: at, author: { id: author },
   body: `Одобрено, отпечаток ${fingerprint}.\nВладелец: ответил «да»\nСтарт: ${start}\nOwner principal: ${author}` });
 const protectedComment = name => path.join(os.homedir(), ".mono-agent-workflow", "decisions", name);

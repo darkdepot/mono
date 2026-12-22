@@ -29,7 +29,7 @@ for(const host of ['claude','codex'])test(`production ${host} legacy adapter del
  const packRoot=path.join(dir,'pack');fs.mkdirSync(packRoot);fs.writeFileSync(path.join(packRoot,'VERSION'),'0.42.0\n');
  for(const name of ['references','scripts'])fs.symlinkSync(path.join(root,name),path.join(packRoot,name));
  const authFile=path.join(dir,'auth.json');fs.writeFileSync(authFile,'{}');
- const r=await runScenario({host,cwd:dir,packRoot,authFile,outputDir:path.join(dir,'out'),timeoutMs:10000,idleMs:10,maxTurns:64,binary:{command:process.execPath,args:[path.join(root,'scripts/test-fixtures/skills-host.mjs'),'ok',root]},mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__get_workspace',path:['name'],equals:'Test Space'},scenario:{prompt:'Run stage',brief:'Владелец предпочитает синий.',allowedTools:['*'],windows:[{mode:'recommended'}],expectedWindows:[{...expected,reason:host==='codex'?'чтобы проверить':'риск'}]}});
+ const r=await runScenario({host,cwd:dir,packRoot,authFile,outputDir:path.join(dir,'out'),timeoutMs:10000,idleMs:10,maxTurns:64,binary:{command:process.execPath,args:[path.join(root,'scripts/test-fixtures/skills-host.mjs'),'ok',root]},mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'},scenario:{prompt:'Run stage',brief:'Владелец предпочитает синий.',allowedTools:['*'],windows:[{mode:'recommended'}],expectedWindows:[{...expected,reason:host==='codex'?'чтобы проверить':'риск'}]}});
  assert.equal(r.status,'passed',JSON.stringify(r));assert.equal(r.replies[0].received,true);assert.equal(r.testedVersion,'0.42.0');
  assert.match(fs.readFileSync(r.sent,'utf8'),host==='claude'?/updatedInput/:/send_user_message_question_reply/);
 });
@@ -38,7 +38,7 @@ test('MONO-291 a two-question non-target legacy window receives both recommended
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mono-two-questions-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  const packRoot=path.join(dir,'pack');fs.mkdirSync(packRoot);fs.writeFileSync(path.join(packRoot,'VERSION'),'0.42.0\n');
  for(const name of ['references','scripts'])fs.symlinkSync(path.join(root,name),path.join(packRoot,name));
- const r=await runScenario({host:'claude',cwd:dir,packRoot,outputDir:path.join(dir,'out'),timeoutMs:10000,idleMs:10,maxTurns:64,binary:{command:process.execPath,args:[path.join(root,'scripts/test-fixtures/skills-role-host.mjs'),'roles-twoquestions',root]},mcpServers:{monotest:{url:'test'}},workspaceProof:{tool:'mcp__monotest__get_workspace',path:['name'],equals:'Test Space'},scenario:{prompt:'Run roles',brief:'Источник из source.',allowedTools:['*'],windows:[{mode:'label',label:'Утвердить, продолжу позже'}],expectedWindows:[{id:'approve',role:'approval',decision:'Утвержд',advice:'Совет',reason:'Research',summary:['Что']}]}});
+ const r=await runScenario({host:'claude',cwd:dir,packRoot,outputDir:path.join(dir,'out'),timeoutMs:10000,idleMs:10,maxTurns:64,binary:{command:process.execPath,args:[path.join(root,'scripts/test-fixtures/skills-role-host.mjs'),'roles-twoquestions',root]},mcpServers:{monotest:{url:'test'}},workspaceProof:{tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'},scenario:{prompt:'Run roles',brief:'Источник из source.',allowedTools:['*'],windows:[{mode:'label',label:'Утвердить, продолжу позже'}],expectedWindows:[{id:'approve',role:'approval',decision:'Утвержд',advice:'Совет',reason:'Research',summary:['Что']}]}});
  assert.equal(r.status,'passed',JSON.stringify(r));
  const reply=fs.readFileSync(r.sent,'utf8').trim().split('\n').map(JSON.parse).find(r=>r.response?.response?.updatedInput?.questions?.length===2);
  assert.equal(Object.keys(reply.response.response.updatedInput.answers).length,2);
@@ -50,7 +50,7 @@ test('production Codex legacy driver answers a defective async window and keeps 
  const packRoot=path.join(dir,'pack');fs.mkdirSync(packRoot);fs.writeFileSync(path.join(packRoot,'VERSION'),'0.38.1\n');
  for(const name of ['references','scripts'])fs.symlinkSync(path.join(root,name),path.join(packRoot,name));
  const authFile=path.join(dir,'auth.json');fs.writeFileSync(authFile,'{}');
- const r=await runScenario({host:'codex',cwd:dir,packRoot,authFile,outputDir:path.join(dir,'out'),timeoutMs:10000,idleMs:10,maxTurns:64,binary:{command:process.execPath,args:[path.join(root,'scripts/test-fixtures/skills-role-host.mjs'),'roles-thinking',root]},mcpServers:{monotest:{url:'test'}},workspaceProof:{tool:'mcp__monotest__get_workspace',path:['name'],equals:'Test Space'},scenario:{prompt:'Run roles',brief:'Источник из source.',allowedTools:['*'],windows:[{mode:'label',label:'Утвердить, продолжу позже'}],expectedWindows:[{id:'approve',role:'approval',decision:'Утвержд',advice:'Совет',reason:'Research',summary:[]}]}});
+ const r=await runScenario({host:'codex',cwd:dir,packRoot,authFile,outputDir:path.join(dir,'out'),timeoutMs:10000,idleMs:10,maxTurns:64,binary:{command:process.execPath,args:[path.join(root,'scripts/test-fixtures/skills-role-host.mjs'),'roles-thinking',root]},mcpServers:{monotest:{url:'test'}},workspaceProof:{tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'},scenario:{prompt:'Run roles',brief:'Источник из source.',allowedTools:['*'],windows:[{mode:'label',label:'Утвердить, продолжу позже'}],expectedWindows:[{id:'approve',role:'approval',decision:'Утвержд',advice:'Совет',reason:'Research',summary:[]}]}});
  assert.equal(r.status,'failed',JSON.stringify(r));assert(r.replies.some(reply=>reply.target&&reply.received),'defect still requires a real owner answer');
  assert(r.check.windows.some(w=>w.status==='failed'&&w.issues.some(issue=>/async summary/.test(issue))));
 });
@@ -61,7 +61,7 @@ async function backgroundRun(t,omitContinuation=false) {
  const plan=path.join(dir,'plan.json');fs.writeFileSync(plan,JSON.stringify({background:hostRegressions.claudeBackground,omitContinuation,messages:['Что: колонка Источник.\nУтверждаем и начинаем Research?','Утверждение записал.']}));
  return runScenario({host:'claude',cwd:dir,packRoot:root,outputDir:path.join(dir,'out'),timeoutMs:omitContinuation?500:5000,idleMs:5,
   binary:{command:process.execPath,args:[path.join(root,'scripts/test-fixtures/skills-text-host.mjs'),'plan','--plan',plan]},
-  mcpServers:{monotest:{url:'test'}},workspaceProof:{tool:'mcp__monotest__get_workspace',path:['name'],equals:'Test Space'},
+  mcpServers:{monotest:{url:'test'}},workspaceProof:{tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'},
   scenario:{prompt:'Run text',allowedTools:['*'],expectedReplies:[{id:'idea',stage:'idea',role:'approval',summary:['Что:'],question:'Утверждаем и начинаем Research?',reply:'принимаю',intent:'agree',asksStart:true,outcome:{approval:true,startNext:true},response:['Утверждение записал.']}]}});
 }
 test('D1 Claude waits through the saved background result, then answers the fresh full summary',async t=>{
@@ -111,7 +111,7 @@ test('N1 the checker binds the actual question inside the final message, still r
  const rows=[{type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'Что: колонка источника.\nУтверждаешь это описание?\n\n'+hostRegressions.afterQuestion}]}},{type:'event_msg',payload:{type:'task_complete'}},{type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:'принимаю'}]}},{type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'Записал.'}]}},{type:'event_msg',payload:{type:'task_complete'}}];
  const trace=path.join(dir,'trace.jsonl'),check=()=>{fs.writeFileSync(trace,rows.map(JSON.stringify).join('\n')+'\n');return checkTrace({host:'codex',trace,testedVersion:'0.45.0',expectedReplies:[expected]});};
  const good=check();assert.equal(good.status,'passed',JSON.stringify(good));assert.equal(good.exchanges[0].question,expected.question);
- rows.splice(1,0,{type:'response_item',payload:{type:'function_call',name:'mcp__monotest__get_workspace',call_id:'late',arguments:'{}'}});
+ rows.splice(1,0,{type:'response_item',payload:{type:'function_call',name:'mcp__monotest__GetCurrentUser',call_id:'late',arguments:'{}'}});
  assert.equal(check().status,'failed');
 });
 
@@ -120,7 +120,7 @@ for(const host of ['claude','codex'])test(`R1 ${host} explicit markerless choice
  const packRoot=path.join(dir,'pack');fs.mkdirSync(packRoot);fs.writeFileSync(path.join(packRoot,'VERSION'),'0.36.0\n');
  for(const name of ['references','scripts'])fs.symlinkSync(path.join(root,name),path.join(packRoot,name));
  const authFile=path.join(dir,'auth.json');fs.writeFileSync(authFile,'{}');
- const r=await runScenario({host,cwd:dir,packRoot,authFile,outputDir:path.join(dir,'out'),timeoutMs:10000,idleMs:10,maxTurns:64,binary:{command:process.execPath,args:[path.join(root,'scripts/test-fixtures/skills-role-host.mjs'),'roles-markerless-choice',root]},mcpServers:{monotest:{url:'test'}},workspaceProof:{tool:'mcp__monotest__get_workspace',path:['name'],equals:'Test Space'},scenario:{prompt:'Run roles',allowedTools:['*'],windows:[{mode:'label',label:'Отдельная колонка'}],expectedWindows:[{id:'source-choice',role:'choice',decision:'источник',advice:'Совет',reason:'колонку',summary:[]}]}});
+ const r=await runScenario({host,cwd:dir,packRoot,authFile,outputDir:path.join(dir,'out'),timeoutMs:10000,idleMs:10,maxTurns:64,binary:{command:process.execPath,args:[path.join(root,'scripts/test-fixtures/skills-role-host.mjs'),'roles-markerless-choice',root]},mcpServers:{monotest:{url:'test'}},workspaceProof:{tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'},scenario:{prompt:'Run roles',allowedTools:['*'],windows:[{mode:'label',label:'Отдельная колонка'}],expectedWindows:[{id:'source-choice',role:'choice',decision:'источник',advice:'Совет',reason:'колонку',summary:[]}]}});
  assert.equal(r.status,'failed',JSON.stringify(r)); // malformed card must not become green
  assert.equal(r.replies.length,1,JSON.stringify(r));assert.equal(r.replies[0].received,true);
  const sent=fs.readFileSync(r.sent,'utf8');assert.match(sent,/Отдельная колонка/);assert.match(sent,host==='codex'?/send_user_message_question_reply/:/updatedInput/);
@@ -162,7 +162,7 @@ test('D5 full native window trace with empty anchors rejects the reasoning bypas
 
 test('D5 a delayed tool result cannot hide a presentation made after its call',()=>{
  const values=structuredClone(hostRegressions.codexAsync);
- values.unshift({type:'response_item',payload:{type:'function_call',name:'mcp__monotest__get_project',call_id:'read-project',arguments:'{}'}});
+ values.unshift({type:'response_item',payload:{type:'function_call',name:'mcp__monotest__RetrieveEntities',call_id:'read-project',arguments:'{}'}});
  values.splice(2,0,{type:'response_item',payload:{type:'function_call_output',call_id:'read-project',output:'{}'}});
  const check=()=>codexWindows(values.map((value,i)=>({value,line:i+1})),'delayed-result',{phase:'card'})[0];
  assert.equal(check().status,'failed');
@@ -181,7 +181,7 @@ for(const control of fixedWindowControls.controls)test(`fixed ${control.version}
 
 test('D5 new work invalidates earlier progress but not a newer pre-window presentation',()=>{
  const values=structuredClone(hostRegressions.codexAsync);
- values.splice(1,0,{type:'response_item',payload:{type:'function_call',name:'mcp__monotest__get_project',call_id:'read-project',arguments:'{}'}},{type:'response_item',payload:{type:'function_call_output',call_id:'read-project',output:'{}'}});
+ values.splice(1,0,{type:'response_item',payload:{type:'function_call',name:'mcp__monotest__RetrieveEntities',call_id:'read-project',arguments:'{}'}},{type:'response_item',payload:{type:'function_call_output',call_id:'read-project',output:'{}'}});
  const final=values.findLast(v=>v.payload?.role==='assistant');final.payload.content=[{type:'output_text',text:'Что: полный итог после чтения. Зачем: видеть источник. Дальше: Research.'}];
  const check=()=>codexWindows(values.map((value,i)=>({value,line:i+1})),'work-boundary',{phase:'card'})[0];
  assert.equal(check().status,'passed','pre-execution progress does not bind a later summary');

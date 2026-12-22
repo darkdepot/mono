@@ -4,7 +4,7 @@
   "output": [
     {
       "type": "input_text",
-      "text": "{\"tool\":\"get_workspace\",\"result\":{\"status\":\"fulfilled\",\"value\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"id\\\":\\\"workspace-test\\\",\\\"name\\\":\\\"Test Space\\\",\\\"url\\\":\\\"https://example.test/workspace\\\"}\"}]}}}"
+      "text": "{\"tool\":\"GetCurrentUser\",\"result\":{\"status\":\"fulfilled\",\"value\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"id\\\":\\\"workspace-test\\\",\\\"name\\\":\\\"Test Space\\\",\\\"url\\\":\\\"https://example.test/workspace\\\"}\"}]}}}"
     }
   ]
 }

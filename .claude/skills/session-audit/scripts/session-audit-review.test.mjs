@@ -581,7 +581,7 @@ test("lost answers for a document and a comment on an old issue are found by lis
   assert.equal(docFound.status, "confirmed");
 
   const comment = ok(w.env, ["op", "next", "--session", ME, "--now", NOW]);
-  assert.equal(comment.call.tool, "save_comment");
+  assert.equal(comment.call.tool, "PostComment");
   const commentSent = ok(w.env, ["op", "sent", comment.key, "--session", ME, "--now", NOW]);
   linear.call(commentSent.call, NOW);
   ok(w.env, ["op", "lost", comment.key, "--session", ME, "--now", NOW]);

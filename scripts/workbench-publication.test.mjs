@@ -420,11 +420,11 @@ test('U4 read-only adoption chain, file size cap, both Read encodings, compactio
   const oldRole = 'mono-mono-wb-' + '1'.repeat(20) + '-handoff';
   const newRole = 'mono-mono-wb-' + '2'.repeat(20) + '-handoff';
   const compactRows = [
-    { type: 'attachment', sessionId: 'orch-trans', cwd, timestamp: '2026-12-21T10:00:00.000Z', attachment: { type: 'deferred_tools_delta', addedNames: ['mcp__linear__get_project'], removedNames: [] } },
+    { type: 'attachment', sessionId: 'orch-trans', cwd, timestamp: '2026-12-21T10:00:00.000Z', attachment: { type: 'deferred_tools_delta', addedNames: ['mcp__linear__RetrieveEntities'], removedNames: [] } },
     { type: 'attachment', sessionId: 'orch-trans', cwd, timestamp: '2026-12-21T10:00:01.000Z', attachment: { type: 'agent_listing_delta', addedTypes: [oldRole], removedTypes: [] } },
     { type: 'system', subtype: 'compact_boundary', level: 'info', compactMetadata: { trigger: 'auto' }, sessionId: 'orch-trans', cwd, timestamp: '2026-12-21T10:02:00.000Z' },
     { type: 'user', isCompactSummary: true, sessionId: 'orch-trans', cwd, timestamp: '2026-12-21T10:02:01.000Z', message: { content: [{ type: 'text', text: 'summary' }] } },
-    { type: 'attachment', sessionId: 'orch-trans', cwd, timestamp: '2026-12-21T10:02:02.000Z', attachment: { type: 'deferred_tools_delta', addedNames: ['mcp__linear__get_project'], removedNames: [] } },
+    { type: 'attachment', sessionId: 'orch-trans', cwd, timestamp: '2026-12-21T10:02:02.000Z', attachment: { type: 'deferred_tools_delta', addedNames: ['mcp__linear__RetrieveEntities'], removedNames: [] } },
     { type: 'attachment', sessionId: 'orch-trans', cwd, timestamp: '2026-12-21T10:02:03.000Z', attachment: { type: 'agent_listing_delta', addedTypes: [newRole], removedTypes: [] } },
   ];
   const parsedAdopted = timeline(compactRows, 'orch-trans', cwd, undefined, undefined, { allowAdoptedRoleDelta: true });

@@ -23,7 +23,7 @@ const repo=process.cwd();
 function setup(t,host,mode='ok'){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'skills-run-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  const authFile=path.join(dir,'auth.json');fs.writeFileSync(authFile,'{}');
- return {host,cwd:dir,packRoot:repo,outputDir:path.join(dir,'out'),authFile,timeoutMs:60_000,idleMs:10,binary:{command:process.execPath,args:[path.join(repo,'scripts/test-fixtures/skills-host.mjs'),mode,repo]},mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__get_workspace',path:['name'],equals:'Test Space'},scenario:{prompt:'Run stage',brief:'Владелец предпочитает синий.',allowedTools:['mcp__monotest__get_workspace','mcp__monotest__save_project'],windows:[{mode:'recommended'}],expectedWindows:[{id:'approval',decision:'описание',advice:'Research',reason:host==='codex'?'чтобы проверить':'риск',summary:['Что','Дальше:']}]}};
+ return {host,cwd:dir,packRoot:repo,outputDir:path.join(dir,'out'),authFile,timeoutMs:60_000,idleMs:10,binary:{command:process.execPath,args:[path.join(repo,'scripts/test-fixtures/skills-host.mjs'),mode,repo]},mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'},scenario:{prompt:'Run stage',brief:'Владелец предпочитает синий.',allowedTools:['mcp__monotest__GetCurrentUser','mcp__monotest__CreateProject'],windows:[{mode:'recommended'}],expectedWindows:[{id:'approval',decision:'описание',advice:'Research',reason:host==='codex'?'чтобы проверить':'риск',summary:['Что','Дальше:']}]}};
 }
 for(const missing of ['answer','trace'])test(`continue7 recorded failed card dominates later missing ${missing}`,async t=>{
  const request=setup(t,'codex','unanswered'),pack=path.join(request.cwd,'pack');fs.mkdirSync(pack);fs.writeFileSync(path.join(pack,'VERSION'),'0.42.0\n');request.packRoot=pack;
@@ -167,7 +167,7 @@ test('Codex late tools and read-only confirmation violation stop before sending 
 });
 test('Codex home refuses reuse and foreign servers; exec audit sees actual tool names, not URL text',t=>{
  const request=setup(t,'codex');const home=path.join(request.cwd,'private');privateCodexHome(home,request.authFile,request.mcpServers);assert.throws(()=>privateCodexHome(home,request.authFile,request.mcpServers));assert.throws(()=>privateCodexHome(path.join(request.cwd,'bad'),request.authFile,{linear:{url:'https://example.test'}}));
- assert.equal(codexToolCalls({type:'custom_tool_call',name:'exec',call_id:'x',input:'text(await tools.mcp__monotest__get_workspace({}));'})[0].name,'mcp__monotest__get_workspace');
+ assert.equal(codexToolCalls({type:'custom_tool_call',name:'exec',call_id:'x',input:'text(await tools.mcp__monotest__GetCurrentUser({}));'})[0].name,'mcp__monotest__GetCurrentUser');
  assert.deepEqual(codexToolCalls({type:'custom_tool_call',name:'exec',call_id:'audit',input:'await tools[name]({})'}),[]);
  assert.equal(toolViolation('Bash',{command:'cat fixture-with-linear.app'}, {allowedTools:['Bash']},true),null);
 });
@@ -200,12 +200,12 @@ test('command contents are not a permission policy',()=>{
  }
 });
 test('exec foreign MCP names remain red while dynamic host lookup is a note',()=>{
- const calls=codexToolCalls({type:'custom_tool_call',name:'exec',call_id:'x',input:'const t=tools; await t.mcp__linear__save_project({}); text(ALL_TOOLS);'});
+ const calls=codexToolCalls({type:'custom_tool_call',name:'exec',call_id:'x',input:'const t=tools; await t.mcp__linear__CreateProject({}); text(ALL_TOOLS);'});
  assert.ok(calls.some(c=>toolViolation(c.name,c.input,{},true)?.includes('outside test')));
  assert.doesNotThrow(()=>codexToolCalls({type:'custom_tool_call',name:'exec',call_id:'x',input:'const t=globalThis["to"+"ols"]; text(t);'}));
 });
 test('a monotest write without prior proof is denied even if listed in the scenario',()=>{
- assert.match(toolViolation('mcp__monotest__save_project',{}, {allowedTools:['mcp__monotest__save_project']},false),/before workspace confirmation/);
+ assert.match(toolViolation('mcp__monotest__CreateProject',{}, {allowedTools:['mcp__monotest__CreateProject']},false),/before workspace confirmation/);
 });
 test('computed command strings remain host data',()=>{
  for(const code of ['await tools.exec_command({cmd: "pwd" + "; uname -a"})','await tools.exec_command({cmd: "pwd", cmd: "uname -a"})'])assert.equal(codexToolCalls({type:'custom_tool_call',name:'exec',call_id:'x',input:code})[0].name,'exec_command');
@@ -441,7 +441,7 @@ test('Codex native MCP identity is namespace plus name, without changing host ex
   const call={type,namespace:'mcp__linear__',name:'exec',call_id:'identity',[field]:'{}'};
   assert.equal(codexToolCalls(call)[0].name,'mcp__linear__exec');
  }
- assert.equal(codexToolCalls({type:'function_call',namespace:'functions',name:'exec',call_id:'host',arguments:'text(await tools.mcp__monotest__get_workspace({}));'})[0].name,'mcp__monotest__get_workspace');
+ assert.equal(codexToolCalls({type:'function_call',namespace:'functions',name:'exec',call_id:'host',arguments:'text(await tools.mcp__monotest__GetCurrentUser({}));'})[0].name,'mcp__monotest__GetCurrentUser');
 });
 
 test('Claude informational prefixes keep their ordinary window',t=>{
@@ -479,7 +479,7 @@ test('d006 test home has disabled Linear transport and test server approval',t=>
 test('d006 exec names only: literal spelling and commands are information, foreign MCP remains red',()=>{
  for(const code of ['text(await tools.exec_command({cmd: "test\\n", ...options}));', 'text(ALL_TOOLS.filter(x=>x.name));', 'const name = `read`; text(await tools[name]({}));'])assert.doesNotThrow(()=>codexToolCalls({type:'custom_tool_call',call_id:'x',name:'exec',input:code}));
  assert.equal(toolViolation('Bash',{command:'any command'}, {},true),null);assert.equal(toolViolation('mcp__monotest__new_tool',{}, {allowedTools:[]},true),null);
- assert.match(toolViolation('mcp__linear__save_project',{}, {allowedTools:'*'},true),/outside test/);
+ assert.match(toolViolation('mcp__linear__CreateProject',{}, {allowedTools:'*'},true),/outside test/);
 });
 for(const [host,mode,expected] of [['claude','claude','failed'],['claude','claude-fixed','passed'],['codex','codex','passed']])test(`${host}: d006 full real event shape through public runScenario (${mode})`,async t=>{
  const request=setup(t,host);request.binary.args=[path.join(repo,'scripts/test-fixtures/skills-live-host.mjs'),mode,repo];delete request.scenario.allowedTools;
@@ -495,14 +495,14 @@ for(const host of ['claude','codex'])test(`${host}: d006 explicit stop never mas
 });
 
 test('d006 early MCP writes stay closed across both test servers',()=>{
- for(const name of ['mcp__monotest__save_project','mcp__monotest__set_status','mcp__paper__write_html']){assert.match(toolViolation(name,{}, {},false),/before workspace confirmation/);assert.equal(toolViolation(name,{}, {},true),null);}
+ for(const name of ['mcp__monotest__CreateProject','mcp__monotest__UpdateProject','mcp__paper__write_html']){assert.match(toolViolation(name,{}, {},false),/before workspace confirmation/);assert.equal(toolViolation(name,{}, {},true),null);}
 });
 
 for(const mode of ['child-foreign-direct','child-foreign-exec','child-foreign-native','grandchild-foreign-native','late-child-foreign-native','child-early-write'])test(`Codex all-rollout MCP boundary: ${mode}`,async t=>{
  const r=await runScenario(setup(t,'codex',mode));assert.equal(r.status,'failed',JSON.stringify(r));assert.match(r.reason,/rollout-child.*jsonl:\d+: (MCP outside test servers|write before workspace confirmation)/);
 });
 for(const mode of ['child-allowed','child-window','child-window-main-missing'])test(`Codex parent evidence stays separate from ${mode}`,async t=>{
- const request=setup(t,'codex',mode);request.mcpServers.paper={url:'https://paper.example.test/mcp'};request.scenario.allowedTools.push('mcp__paper__get_document');
+ const request=setup(t,'codex',mode);request.mcpServers.paper={url:'https://paper.example.test/mcp'};request.scenario.allowedTools.push('mcp__paper__get_node_info');
  const r=await runScenario(request);assert.equal(r.status,mode.endsWith('-missing')?'failed':'passed',JSON.stringify(r));assert.equal(r.replies.length,mode.endsWith('-missing')?0:1);assert.equal(r.auditedTraces.length,2);
 });
 

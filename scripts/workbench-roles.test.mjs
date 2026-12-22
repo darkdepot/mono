@@ -89,14 +89,14 @@ for (const [profile, connectors] of profileCases) test(profile + ' pins model, e
       assert.ok(body.includes('select:mcp__' + connectors.exa + '__web_search_exa,mcp__' + connectors.exa + '__web_fetch_exa'));
     if (id.endsWith('-code-scout')) assert.doesNotMatch(body, /mcp__mono_code_scout__|git log|gh pr/);
     if (['idea', 'idea-linear-scout'].includes(id))
-      assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__get_team"})'));
+      assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})'));
     if (id === 'handoff') assert.match(body, /mono:review handoff/);
     if (id === 'qa') {
       assert.match(body, /launch\.issue/);
       assert.match(body, /launch\.id/);
     }
     if (id === 'issue') {
-      assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__get_team"})'));
+      assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})'));
       assert.ok(body.includes('targets.standaloneIssueIds'));
       assert.ok(body.includes('"selectByType":{"Team":{"key":true'));
       assert.ok(body.includes('"selectByType":{"Issue":{"identifier":true'));
@@ -104,8 +104,8 @@ for (const [profile, connectors] of profileCases) test(profile + ' pins model, e
     }
     assert.doesNotMatch(item.bytes, /\{\{|mcp__claude_ai_Linear__/);
     if (stages.includes(id) || id.endsWith('-linear-scout')) {
-      assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__get_project"})'));
-      assert.ok(body.includes('get_project({"query":"P-Q-23"})'));
+      assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})'));
+      assert.ok(body.includes('"type":"Project","id":"P-Q-23"'));
     } else if (role !== 'qa' && id !== 'issue') assert.doesNotMatch(item.bytes, /mcp__linear__/);
     assert.equal(checkWorkbenchRole(bundle, item.name, Buffer.from(item.bytes)), item);
   };
@@ -192,7 +192,7 @@ test('both private probes keep the routes and scoped names without Mono tool lis
       assert.equal(fields.has('disallowedTools'), false, id);
       assert.equal(item.tools, undefined, id);
       if (id === 'qa' || id === 'issue') {
-        assert.doesNotMatch(item.bytes, /get_issue|get_team|mcp__linear__/);
+        assert.doesNotMatch(item.bytes, /RetrieveEntities|ListTeams|mcp__linear__/);
       }
       for (const helper of item.helpers) assert.ok(body.includes(helper));
       assert.throws(() => checkWorkbenchRole(work, item.name, item.bytes), /Workbench/);

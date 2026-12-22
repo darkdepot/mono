@@ -15,7 +15,7 @@ if(host==='claude'){
  // The depersonalizer replaced MCP server/tool values with "sample". Restore
  // this fixture's test server and initial read identity; later tools stay masked.
  for(const [i,e] of rows.entries())if(e.payload?.item?.type==='McpToolCall'&&e.payload.item.server==='sample'){
-  e.payload.item.server='monotest';if(i<sample.confirmationEnd)e.payload.item.tool='get_workspace';
+  e.payload.item.server='monotest';if(i<sample.confirmationEnd)e.payload.item.tool='GetCurrentUser';
  }
  const file=path.join(process.env.CODEX_HOME,'sessions','rollout-synthetic-thread.jsonl');fs.mkdirSync(path.dirname(file),{recursive:true});
  const existing=fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(JSON.parse):[];

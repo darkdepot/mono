@@ -139,7 +139,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   let workbench;
   if (checkSnapshot) {
     if (issueOnly && !path.isAbsolute(args["owner-comments"] ?? ""))
-      throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh list_comments read of the Issue");
+      throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh RetrieveEntities comments read of the Issue");
     const context = readJson(issueOnly ? commentsPath(args["owner-comments"], "--owner-comments", inputGrants) : path.join(args.snapshot, "issue-context.json"));
     workbench = checkSnapshot(body, context?.issueId, issueOnly ? null : context?.projectId, context);
   }

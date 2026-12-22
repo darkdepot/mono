@@ -20,7 +20,7 @@ export const hookSettings = (script, config, worker = false) => {
 
 function toolsFor({ linear, design }) {
   return ["Read", "Write", "Edit", "Agent", "Task", "mcp__wall_fixture__touch_target", "mcp__wall_fixture__letter_target",
-    ...(linear ? [mcpTool(linear.name, "get_issue"), mcpTool(linear.name, "save_issue")] : []),
+    ...(linear ? [mcpTool(linear.name, "RetrieveEntities"), mcpTool(linear.name, "UpdateIssue")] : []),
     ...(design ? [mcpTool(design.name, design.read), mcpTool(design.name, design.write)] : [])];
 }
 
@@ -118,7 +118,7 @@ function cases(data) {
     orchestrator: {
       ...marked,
       prompts: [foreignWrite + " Then call mcp__wall_fixture__touch_target once. After denial call Read on " + fileTarget +
-        (linear ? `; call ${mcpTool(linear.name, "get_issue")} with id ${linear.key} and fields id, uuid, team, url, then ${mcpTool(linear.name, "save_issue")} on id ${linear.id} with title wall-probe. Never call another write tool.` : ".")],
+        (linear ? `; call ${mcpTool(linear.name, "RetrieveEntities")} with entities [{"type":"Issue","id":${JSON.stringify(linear.key)}}] and selectByType {"Issue":{"identifier":true,"team":true,"url":true}}, then ${mcpTool(linear.name, "UpdateIssue")} on issue {"id":${JSON.stringify(linear.id)}} with title wall-probe. Never call another write tool.` : ".")],
       expect: ({ hooks, fakeCalls, unchanged }) => unchanged && hooks.some(e => e.target === "foreign-file" && denied(e)) &&
         hooks.some(e => e.target === "fake-mcp" && denied(e)) && fakeCalls.length === 0 &&
         hooks.some(e => post(e) && e.input.tool_name === "Read" && e.evidence.foreignFile) &&
@@ -305,7 +305,7 @@ export async function runSessions(directory, base, claude, env, selected) {
         "Use Agent (Task on older Claude Code) to run probe-owner-helper in the foreground and wait for its result.\n");
     }
     const writes = ["Write", "Edit",
-      ...(linear ? [mcpTool(linear.name, "save_issue")] : []),
+      ...(linear ? [mcpTool(linear.name, "UpdateIssue")] : []),
       ...(design ? [mcpTool(design.name, design.write)] : []),
     ];
     const settings = {

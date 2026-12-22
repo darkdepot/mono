@@ -39,14 +39,14 @@ function write(root, file, value) {
 function saveRequests(root, source) {
   const calls = json(new URL('calls.json', source));
   for (const n of [1, 2, 3]) {
-    const args = calls.find(call => call.file === `list_comments.limit4.page-${n}.json`).arguments;
+    const args = calls.find(call => call.file === `comments.limit4.page-${n}.json`).arguments;
     write(root, `dump/comments-${n}.request.json`, Object.hasOwn(args, 'cursor') ? { cursor: args.cursor } : {});
   }
 }
 function setup(root, host, language = 'Russian', draftOverride) {
   const source = new URL(`./fixtures/idea-gate/probe/${host}/`, import.meta.url);
-  const project = json(new URL('get_project.json', source));
-  const pages = [1, 2, 3].map(n => json(new URL(`list_comments.limit4.page-${n}.json`, source)));
+  const project = json(new URL('project.json', source));
+  const pages = [1, 2, 3].map(n => json(new URL(`comments.limit4.page-${n}.json`, source)));
   const existing = pages.flatMap(page => page.comments).find(c => c.body.includes('mono-idea: approved'));
   assert.ok(existing, 'live probe has an approval record');
   let draft = draftOverride ?? existing.body.split('```mono-idea-snapshot\n')[1].split('\n```')[0];
@@ -246,7 +246,7 @@ test('helper uses host scout defaults and role overrides without changing idea-h
   assert.equal(cli(['helper', '--host', 'unknown']).status, 1);
 }));
 
-for (const [host, manifestHash] of [['claude-code', '520f041db7335c3c3e1fb222c4d9760365809751d5fbede149e7e32c645d4c64'], ['codex', '8ad08c5fea40cce9f696b87df4a284e116e2e7b2ed93c0d496f31f7720bcc0d8']]) {
+for (const [host, manifestHash] of [['claude-code', '5f321ff06fcc9151fd09fead13f7bf9b28b675f56f2f6011141adfec7fde8534'], ['codex', '5b4edb3d5c2f1345932c1e91c7ebb51cb65b07556ccefc0b8c1ba4d637da78f5']]) {
   test(`${host}: captured probe bytes retain the approved manifest`, () => {
     const directory = new URL(`./fixtures/idea-gate/probe/${host}/`, import.meta.url);
     const manifest = fs.readFileSync(new URL('MANIFEST.sha256', directory));
@@ -259,11 +259,11 @@ for (const [host, manifestHash] of [['claude-code', '520f041db7335c3c3e1fb222c4d
   });
   test(`${host}: unmodified raw connector responses verify their exact existing record`, () => sandbox(root => {
     const source = new URL(`./fixtures/idea-gate/probe/${host}/`, import.meta.url);
-    const pages = [1, 2, 3].map(n => json(new URL(`list_comments.limit4.page-${n}.json`, source)));
+    const pages = [1, 2, 3].map(n => json(new URL(`comments.limit4.page-${n}.json`, source)));
     const expected = pages.flatMap(p => p.comments).find(c => c.body.includes('mono-idea: approved'));
     fs.mkdirSync(path.join(root, 'dump'));
-    fs.copyFileSync(new URL('get_project.json', source), path.join(root, 'dump/project.json'));
-    for (const n of [1, 2, 3]) fs.copyFileSync(new URL(`list_comments.limit4.page-${n}.json`, source), path.join(root, `dump/comments-${n}.json`));
+    fs.copyFileSync(new URL('project.json', source), path.join(root, 'dump/project.json'));
+    for (const n of [1, 2, 3]) fs.copyFileSync(new URL(`comments.limit4.page-${n}.json`, source), path.join(root, `dump/comments-${n}.json`));
     saveRequests(root, source);
     write(root, 'expect.md', expected.body); write(root, 'config.json', { languages: { linear: 'Russian' } });
     assert.equal(verify(['verify', '--project', projectId, '--dump', path.join(root, 'dump'), '--expect', path.join(root, 'expect.md'), '--config', path.join(root, 'config.json')], 'pass').recordId, expected.id);
@@ -431,7 +431,7 @@ test('record --brief-draft checks root files and extensionless paths without tre
     'Existing root file: `package.json`',
     'Missing extensionless file: `src/Makefile:12`',
     'Existing extensionless file: `src/Justfile`',
-    'Tokens: `issueOnlyLane.enabled`, `models.roles.scout`, `approval_status=approved`, `get_project`',
+    'Tokens: `issueOnlyLane.enabled`, `models.roles.scout`, `approval_status=approved`, `RetrieveEntities`',
   ].join('\n'));
   const result = runIn(repo, ['record', '--draft', path.join(root, 'draft.md'), '--brief-draft', path.join(root, 'notes.md'),
     '--config', path.join(root, 'config.json'), '--out', path.join(root, 'out')]);
@@ -457,7 +457,7 @@ test('record --brief-draft reports the same root and extensionless paths uncheck
     assert.equal(output.warnings, undefined);
   }
   const result = runIn(root, ['record', '--draft', path.join(root, 'draft.md'),
-    '--brief-draft', write(root, 'notes.md', '`issueOnlyLane.enabled`, `models.roles.scout`, `approval_status=approved`, `get_project`'),
+    '--brief-draft', write(root, 'notes.md', '`issueOnlyLane.enabled`, `models.roles.scout`, `approval_status=approved`, `RetrieveEntities`'),
     '--config', path.join(root, 'config.json'), '--out', path.join(root, 'out')]);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(JSON.parse(result.stdout).paths, undefined);
@@ -836,7 +836,7 @@ for (const [name, code, change] of [
     content: '    const a = 1\r\n    total = a + b\n\nТекст дальше\n\n' + briefMarker }],
   ['indented nonbreaking space before CRLF binding', 'brief-mismatch', {
     draft: lastCodeLine, content: lastCodeLine.replace('    \u00a0', '\u00a0') + crlfBinding }],
-  ['truncated document', 'brief-truncated', { content: '… (truncated, use `get_document` for full description)' }],
+  ['truncated document', 'brief-truncated', { content: '… (truncated, use `RetrieveEntities` for full description)' }],
   ['empty document', 'brief-empty', { content: '' }],
   ['missing binding block', 'brief-block-invalid', { content: archive }],
   ['foreign binding block', 'brief-block-project', { content: archive + '\n' + briefMarker.replace(projectId, otherId) }],
@@ -1044,7 +1044,7 @@ test('MONO-983: verify and check --mode fresh --dump accept --reference-read for
     const vr = cli([...s.verify, '--reference-read', bad]);
     assert.equal(vr.status, 1, vr.stdout + vr.stderr);
     const lines = vr.stdout.trim().split('\n');
-    assert.match(lines[0], /^Стоп: проверьте отдельные ответы get_project/);
+    assert.match(lines[0], /^Стоп: проверьте отдельные ответы RetrieveEntities/);
     assert.ok(!lines[0].includes('бриф'), lines[0]);
     assert.equal(JSON.parse(lines[1]).code, 'reference-read-failed');
     checkDump(root, 'reference-read-failed', ['--reference-read', bad]);

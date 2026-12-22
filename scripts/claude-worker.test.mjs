@@ -187,7 +187,7 @@ process.stdin.on("end", () => {
   }
   for (const rule of settings.permissions.allow.filter(tool => tool.startsWith("mcp__"))) {
     if (rule.split("__").length === 3) init.tools.push(rule);
-    else init.tools.push(rule + "__get_issue", rule + "__save_issue", rule + "__get_project", rule + "__get_team");
+    else init.tools.push(rule + "__RetrieveEntities", rule + "__UpdateIssue", rule + "__PostComment", rule + "__ListTeams");
   }
   if (mode === "new-linear-tool") init.tools.push("mcp__claude_ai_Linear__brand_new_tool");
   if (mode === "foreign-mcp-tool") init.tools.push("mcp__fixture__tool");

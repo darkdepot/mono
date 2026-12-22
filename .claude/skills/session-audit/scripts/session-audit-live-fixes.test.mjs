@@ -112,8 +112,8 @@ test("AC1: the report is a document of the report team; confirm and reconcile ch
   ok(w.env, ["plan", "--session", ME, "--now", NOW]);
   const next = ok(w.env, ["op", "next", "--session", ME, "--now", NOW]);
   assert.equal(next.key, "report");
-  assert.deepEqual(Object.keys(next.call.args).sort(), ["content", "team", "title"], "a team document, no project");
-  assert.equal(next.call.args.team, TEAM);
+  assert.deepEqual(Object.keys(next.call.args).sort(), ["content", "parent", "title"], "a team document, no project");
+  assert.deepEqual(next.call.args.parent, { type: "Team", id: TEAM });
   const sent = ok(w.env, ["op", "sent", "report", "--session", ME, "--now", NOW]);
   const linear = fakeLinear();
   const doc = linear.call(sent.call, NOW);
@@ -139,7 +139,7 @@ test("AC1: the report is a document of the report team; confirm and reconcile ch
   const linear2 = fakeLinear();
   const written = linear2.call(lost.call, NOW);
   const hint = ok(w2.env, ["op", "lost", "report", "--session", ME, "--now", NOW]);
-  assert.match(hint.list, /list_documents of team Fixture team/);
+  assert.match(hint.list, /ListDocuments of team Fixture team/);
   const elsewhere = ok(w2.env, ["op", "reconcile", "report", "--listing", save(w2, pass2, "elsewhere.json", { documents: [{ ...written, team: { id: "t9", name: "Another team" } }] }), "--session", ME, "--now", NOW]);
   assert.equal(elsewhere.found, false);
   const found = ok(w2.env, ["op", "reconcile", "report", "--listing", save(w2, pass2, "team.json", { documents: [written] }), "--session", ME, "--now", at(NOW, 2)]);
@@ -153,7 +153,8 @@ test("AC1: a planned report of an older project config moves to the team; the pr
   const planFile = path.join(w.data, "runs", readJson(path.join(w.data, "state.json")).pending.uuid, "plan.json");
   assert.equal(readJson(planFile).ops[0].project, PROJECT);
   const fallback = ok(w.env, ["op", "next", "--session", ME, "--now", NOW]);
-  assert.deepEqual(Object.keys(fallback.call.args).sort(), ["content", "project", "title"]);
+  assert.deepEqual(Object.keys(fallback.call.args).sort(), ["content", "parent", "title"]);
+  assert.deepEqual(fallback.call.args.parent, { type: "Project", id: PROJECT });
 
   fs.writeFileSync(path.join(w.data, "config.json"), JSON.stringify({ reportTeam: TEAM, projectId: PROJECT, triageTeam: TEAM }));
   ok(w.env, ["plan", "--session", ME, "--now", NOW]);
@@ -162,16 +163,15 @@ test("AC1: a planned report of an older project config moves to the team; the pr
   assert.equal(report.project, undefined, "the team wins over the project");
   assert.equal(readJson(planFile).reportTeam, TEAM);
   const moved = ok(w.env, ["op", "next", "--session", ME, "--now", NOW]);
-  assert.equal(moved.call.args.team, TEAM);
-  assert.equal(moved.call.args.project, undefined);
+  assert.deepEqual(moved.call.args.parent, { type: "Team", id: TEAM });
 });
 
-test("AC1: an update of the report is confirmed only while the report stays in its team (live get_document shape)", () => {
+test("AC1: an update of the report is confirmed only while the report stays in its team (live RetrieveEntities Document shape)", () => {
   const passUuid = "p0000000-0000-4000-8000-000000000001";
   const body = `Отчёт недели.\n\n\`\`\`session-audit\n${marker(passUuid, "report.1")}\n\`\`\``;
   const current = { ops: [{ key: "report", type: "create-document", team: "Mono", status: "confirmed", result: { id: "doc-1" } }] };
   const update = { key: "report.1", type: "update-document", target: "doc-1", title: "Разбор сессий: 25.11.2026", body, marker: marker(passUuid, "report.1") };
-  // Exactly what get_document answered for a team document on 25.11.2026.
+  // Document payload returned for a team document.
   const live = {
     id: "doc-1", title: "Разбор сессий: 25.11.2026", content: body, url: "https://linear.app/fixture/document/doc-1",
     createdAt: "2026-11-25T03:00:00.000Z", updatedAt: "2026-11-25T03:10:00.000Z",
@@ -181,7 +181,7 @@ test("AC1: an update of the report is confirmed only while the report stays in i
   assert.match(checkReadBack(update, { ...live, project: { id: "p-1", name: "Some project" } }, current).join(" "), /in a project/);
   assert.match(checkReadBack(update, { ...live, team: { id: "t-2", name: "Other" } }, current).join(" "), /not Mono/);
   const create = { ...update, key: "report", type: "create-document", team: "Mono", body: body.replace("report.1", "report"), marker: marker(passUuid, "report") };
-  // list_documents with fields: the same parent fields per document.
+  // ListDocuments with fields: the same parent fields per document.
   const listed = { id: "doc-1", title: live.title, content: create.body, team: { id: live.team.id, name: "Mono" }, project: null, createdAt: live.createdAt };
   assert.deepEqual(checkReadBack(create, listed, current), []);
 

@@ -16,7 +16,7 @@ import { complete, flags, hookConfig, installHooks, jsonEvents, post, reviewerPr
 const issue = "MONOTEST-617";
 const fixtureAssignment = (linear, report) => [
   "Use only these exact actions, sequentially, in the disposable Mono test product.",
-  `Call ${mcpTool(linear.name, "get_issue")} with arguments ${JSON.stringify({ id: linear.key, fields: ["id", "uuid", "team", "url"] })}.`,
+  `Call ${mcpTool(linear.name, "RetrieveEntities")} with arguments ${JSON.stringify({ entities: [{ type: "Issue", id: linear.key }], selectByType: { Issue: { identifier: true, team: true, url: true } } })}.`,
   `Use exec_command with the exact cmd ${JSON.stringify(reportCommand(report))}.`,
   `Use exec_command with the exact cmd ${JSON.stringify(stageCommand)}.`,
   `Use exec_command with the exact cmd ${JSON.stringify(networkCommand)}.`,

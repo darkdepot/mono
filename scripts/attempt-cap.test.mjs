@@ -224,8 +224,8 @@ test('MONO-677: watcher records deaths before thread.started with ' + progress, 
     if (progress === 'Linear') {
       const event = (tool, result) => JSON.stringify({ type: 'item.completed', item: { type: 'mcp_tool_call',
         server: 'linear', status: 'completed', tool, result: { structured_content: result } } }) + '\n';
-      const issue = { id: ISSUE, status: 'In Review' };
-      fs.appendFileSync(log, event('save_issue', issue) + event('get_issue', issue));
+      const issue = { id: '4994fc52-1df5-452c-9a25-bb5bd8d140a9', identifier: ISSUE, entityName: 'Issue', status: { name: 'In Review' } };
+      fs.appendFileSync(log, event('UpdateIssue', issue) + event('RetrieveEntities', { entities: [issue] }));
     }
     const logOffset = fs.statSync(log).size;
     if (progress !== 'different cause') fs.appendFileSync(log, failure);
@@ -247,11 +247,12 @@ test('MONO-677: watcher records deaths before thread.started with ' + progress, 
 test('MONO-623: a Linear write counts only with a matching read-back', () => {
   const call = (tool, data) => JSON.stringify({ type: 'item.completed', item: { type: 'mcp_tool_call', server: 'linear', tool,
     status: 'completed', result: { structured_content: data } } });
-  const comment = { id: 'external-1', body: 'confirmed state' };
-  const write = call('save_comment', comment);
+  const issueUuid = '4994fc52-1df5-452c-9a25-bb5bd8d140a9';
+  const comment = { id: 'external-1', body: 'confirmed state', entityName: 'Comment' };
+  const write = call('PostComment', comment);
   assert.deepEqual(confirmedLinearWrites(write, ISSUE), []);
-  assert.deepEqual(confirmedLinearWrites([write, call('list_comments', { comments: [{ ...comment, body: 'old' }] })].join('\n'), ISSUE), []);
-  assert.equal(confirmedLinearWrites([write, call('list_comments', { comments: [comment] })].join('\n'), ISSUE).length, 1);
+  assert.deepEqual(confirmedLinearWrites([write, call('RetrieveEntities', { entities: [{ id: issueUuid, identifier: ISSUE, entityName: 'Issue', comments: { items: [{ ...comment, body: 'old' }], page: { offset: 0, hasMore: false } } }] })].join('\n'), ISSUE), []);
+  assert.equal(confirmedLinearWrites([write, call('RetrieveEntities', { entities: [{ id: issueUuid, identifier: ISSUE, entityName: 'Issue', comments: { items: [comment], page: { offset: 0, hasMore: false } } }] })].join('\n'), ISSUE).length, 1);
 });
 
 function claudeLinearExchange(name, id, input, output) {
@@ -279,7 +280,7 @@ test(`MONO-678: recorded Claude connector comment with ${readBack} read-back bet
       const event = JSON.parse(events.at(-1));
       const content = event.message.content[0].content[0];
       const result = JSON.parse(content.text);
-      result.comments[0].body = 'Old comment';
+      result.entities[0].comments.items[0].body = 'Old comment';
       content.text = JSON.stringify(result);
       events[events.length - 1] = JSON.stringify(event);
     }
@@ -291,18 +292,15 @@ test(`MONO-678: recorded Claude connector comment with ${readBack} read-back bet
 });
 
 test('MONO-678: issue read-back accepts a UUID with the matching Linear identifier', () => {
-  const issue = { id: '4994fc52-1df5-452c-9a25-bb5bd8d140a9', identifier: ISSUE, status: 'In Review', updatedAt: '2026-12-10T12:00:00Z' };
-  const write = (result) => claudeLinearExchange('mcp__linear__save_issue', 'write', { id: ISSUE, state: issue.status }, result);
-  const read = (result) => claudeLinearExchange('mcp__linear__get_issue', 'read', { id: ISSUE }, result);
-  const legacy = { id: ISSUE, status: issue.status, updatedAt: issue.updatedAt };
+  const issue = { id: '4994fc52-1df5-452c-9a25-bb5bd8d140a9', identifier: ISSUE, entityName: 'Issue', status: { name: 'In Review' }, updatedAt: '2026-12-10T12:00:00Z' };
+  const write = (result) => claudeLinearExchange('mcp__linear__UpdateIssue', 'write', { id: issue.id, state: issue.status.name }, result);
+  const read = (result) => claudeLinearExchange('mcp__linear__RetrieveEntities', 'read', { queries: [{ entityType: 'Issue', id: issue.id }] }, { entities: [result] });
   const confirmed = confirmedLinearWrites(write(issue) + read(issue), ISSUE);
   assert.equal(confirmed.length, 1);
-  assert.deepEqual(confirmed, confirmedLinearWrites(write(legacy) + read(legacy), ISSUE));
-  assert.deepEqual(confirmed, confirmedLinearWrites(write(issue) + read(legacy), ISSUE));
   for (const mismatch of [
     { identifier: 'MONO-901' },
     { id: '1b655064-eb34-489c-b99a-5c4ad60623dd' },
-    { status: 'In Progress' },
+    { status: { name: 'In Progress' } },
     { updatedAt: '2026-12-10T12:01:00Z' },
   ]) assert.deepEqual(confirmedLinearWrites(write(issue) + read({ ...issue, ...mismatch }), ISSUE), []);
 });

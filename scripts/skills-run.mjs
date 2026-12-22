@@ -130,15 +130,6 @@ export async function runClaude(request){
         if(e.session_id!==sessionId||continued&&sessionId!==request.continueSession.id)return fail('resumed Claude session changed',c);
       }
       if(e.type==='system'&&e.subtype==='init'&&!e.parent_tool_use_id){
-        if(Array.isArray(e.tools)){
-          const hasNew=e.tools.includes('mcp__monotest__RetrieveEntities')||e.tools.includes('mcp__monotest__GetCurrentUser');
-          const hasOld=e.tools.includes('mcp__monotest__get_project')||e.tools.includes('mcp__monotest__get_workspace');
-          const liveGen=hasNew&&!hasOld?'new':hasOld&&!hasNew?'old':null;
-          if(liveGen){
-            if(dump&&(request.recordDump?.toolSet==='auto'||dump.auto))dump.setGeneration(liveGen);
-            if(candidates.length>1)activeProof=candidates.find(cand=>cand.generation===liveGen)??activeProof;
-          }
-        }
         beginTurn();
       }
       if(e.type==='assistant'){
@@ -171,7 +162,6 @@ export async function runClaude(request){
             if(evidence.status==='mismatch')return fail('monotest workspace read did not match proof',c);
             if(kind==='workspace'){
               confirmed=true;
-              if(wsProof?.generation&&dump&&(request.recordDump?.toolSet==='auto'||dump.auto))dump.setGeneration(wsProof.generation);
             }
             if(reply){reply.received=true;if(evidence.refused)reply.refused=true;}
           }
@@ -386,7 +376,6 @@ export async function runCodex(request){
         if(evidence.status==='mismatch')throw new Error('monotest workspace read did not match proof');
         if(pending.kind==='workspace'){
           confirmed=true;
-          if(pending.proof?.generation&&dump&&(request.recordDump?.toolSet==='auto'||dump.auto))dump.setGeneration(pending.proof.generation);
         }
         proofCalls.delete(p.call_id);
       }

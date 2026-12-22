@@ -61,7 +61,7 @@ function setup(t,hostName,plan,mode='agree'){
  const authFile=path.join(dir,'auth.json');fs.writeFileSync(authFile,'{}');
  const planFile=path.join(dir,'plan.json');fs.writeFileSync(planFile,JSON.stringify({messages:plan}));
  return {dir,request:{host:hostName,cwd:dir,packRoot:repo,outputDir:path.join(dir,'out'),authFile,timeoutMs:60_000,idleMs:10,binary:{command:process.execPath,args:[host,mode,'--plan',planFile]},
-  mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__get_workspace',path:['name'],equals:'Test Space'},
+  mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'},
   scenario:{prompt:'Run text',brief:'Synthetic continuation.',allowedTools:['*'],expectedReplies:[agree]}}};
 }
 const sentLines=file=>fs.readFileSync(file,'utf8').split('\n').filter(Boolean).length;
@@ -95,7 +95,7 @@ for(const hostName of ['claude','codex']){
   assert.equal(two.replies[0].kind,'inherited');
   const evidence=fs.readFileSync(two.trace,'utf8');
   assert.doesNotMatch(evidence,/Утверждаем и начинаем Handoff/,'the continued stage evidence holds only its own turns');
-  assert.doesNotMatch(evidence,/get_workspace/,'no second workspace confirmation inside the same conversation');
+  assert.doesNotMatch(evidence,/GetCurrentUser/,'no second workspace confirmation inside the same conversation');
   if(hostName==='codex'){
    assert.equal(fs.existsSync(path.join(second.outputDir,'setup.log')),false,'no second plugin setup');
    assert.deepEqual(two.auditedTraces,[two.trace],'the earlier stage rollout is not this stage evidence');

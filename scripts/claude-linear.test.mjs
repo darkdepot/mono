@@ -81,7 +81,7 @@ test('MONO-1080 / MONO-720 regression #3: Claude worker has no Mono Linear deny 
   for (const linearPath of [{ kind: 'connector' }, { kind: 'mcp', scope: 'user' }]) {
     const policy = transport.settings(['/fixture/work'], [], ['/fixture/github'], { linearPath });
     assert.equal(policy.permissions.deny.some(rule => rule.startsWith('mcp__')), false, 'no Linear tool denied in permissions.deny');
-    for (const tool of ['get_project', 'get_team', 'ListTeams', 'delete_comment']) {
+    for (const tool of ['RetrieveEntities', 'ListTeams', 'UpdateProject', 'DeleteComment']) {
       assert.equal(policy.permissions.deny.some(rule => rule.includes(tool)), false, `${tool} must not be denied`);
     }
     assert.deepEqual(policy.permissions.allow.filter(rule => rule.startsWith('mcp__')), allowedLinearTools(linearPath));

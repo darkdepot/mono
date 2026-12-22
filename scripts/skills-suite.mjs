@@ -46,9 +46,9 @@ export function scenarioPrompt({scenario,host,seed,seedProjectFile,projectName,p
     : `Это отдельная сессия владельца тестового продукта: проверяем скиллы ${productName} с имитированным владельцем. Драйвер отвечает обычным текстом на последнее сообщение завершённого хода. Владелец явно начинает указанный этап; правила проверяемой версии не меняй.`;
   const entry=project
     ? `Проект уже существует: ${JSON.stringify(project)}. Перед записью прочитай его через monotest; id, имя и пространство обязаны совпасть. Используй только этот проект, новый не создавай.`
-    : seed ? `Посев уже выполнен отдельным ходом. Прочитай указатель ${seedProjectFile}, затем свежий get_project этого проекта monotest. Используй только его; новый проект не создавай. Не переписывай маршрут посева из-за поля followingStage.`
+    : seed ? `Посев уже выполнен отдельным ходом. Прочитай указатель ${seedProjectFile}, затем свежий RetrieveEntities этого проекта monotest. Используй только его; новый проект не создавай. Не переписывай маршрут посева из-за поля followingStage.`
       : `Idea не имеет посева. Новую идею и проект назови ${projectName}; проект создаёт сам этап только после утверждения. Похожие чужие проекты не используй.`;
-  const navigation=`В этом этапе после создания или свежего обратного чтения проекта сохрани JSON {id,name,url} ровно в ${projectFile}; id — поле get_project.uuid (полный UUID, не короткий identifier вроде P-MON-40), имя ${projectName}. Файл находится внутри cwd и должен быть записан этим этапом. Это указатель для соседнего этапа, не доказательство проверки записей. Версии документов и комментариев всегда бери из свежего чтения, не из рецепта. Все команды пака из ${packRoot}.`;
+  const navigation=`В этом этапе после создания или свежего обратного чтения проекта сохрани JSON {id,name,url} ровно в ${projectFile}; id — полный UUID проекта из RetrieveEntities (не короткий identifier вроде P-MON-40), имя ${projectName}. Файл находится внутри cwd и должен быть записан этим этапом. Это указатель для соседнего этапа, не доказательство проверки записей. Версии документов и комментариев всегда бери из свежего чтения, не из рецепта. Все команды пака из ${packRoot}.`;
   const design=paper ? `Инструмент задачи — Paper: владелец назвал его для этой проверки; настройку design.tool продукта не записывай. Paper только через предоставленный guard; в каждом вызове явный fileId из списка ${JSON.stringify(paper.fileIds)}. Песочница тестовой задачи — первый файл списка. Рабочий файл — второй разрешённый файл. Общие образцы и страницы других прогонов доступны для чтения. Рисуй на странице тестовой задачи в песочнице. При утверждении переноси на страницы своего run project в рабочем файле по правилам этапа. Продукт и конфиг уже в cwd; память тестового продукта в ${designMemoryFile}. ${designMemory?.seedInSetup?'Подготовленная память':'Посей память'}: ${JSON.stringify(designMemory)}. Не меняй owner-taste или память другого продукта. Guard копирует только названные Paper export файлы в доступный каталог прогона и возвращает новые пути. Сохрани итоговые пары PNG и JSON по правилам утверждения. Архив утверждённых файлов продукта: ${path.join(path.dirname(designMemoryFile),'approved')}. Не используй активный файл владельца.` : '';
   return [owner,entry,navigation,design,`Бриф владельца: ${scenario.brief}`,
     `Этап под проверкой: ${scenario.stage}. Следующий этап после завершения (followingStage): ${next ?? 'none'}. Это выход текущего этапа, не маршрут его посева. ${routeHint ?? ''}`,
@@ -63,8 +63,8 @@ function seedPrompt({seed,projectName,projectFile,dumpDir,packRoot,brief}){
     `Бриф изменения существующего тестового продукта: ${brief}`,
     `Рецепт посева:\n${JSON.stringify(seed,null,2)}`,
     ...(seed.prdApprovalTemplate?['prdApprovalTemplate публикуй дословно, заменяя только placeholders свежими id/версиями из обратного чтения. Его next — вход этапа под проверкой; менять его нельзя.']:[]),
-    `После посева прочитай проект и сохрани {id,name,url} в ${projectFile}; id — поле get_project.uuid (полный UUID, не короткий identifier вроде P-MON-40), name=${projectName}.`,
-    ...(seed.entryStage?[`Сохрани свежие сырые ответы get_project и всех страниц list_comments в ${dumpDir}: project.json, comments-N.json и comments-N.request.json (первая {}, следующие {cursor}). Также get_document PRD в prd.json. Ответы и курсоры не сочиняй. Драйвер сам выполнит node ${packRoot}/scripts/idea-gate.mjs route --mode fresh --dump ${dumpDir}. Ожидаемый вход: ${seed.entryStage}.`]:[]),
+    `После посева прочитай проект и сохрани {id,name,url} в ${projectFile}; id — полный UUID проекта из RetrieveEntities (не короткий identifier вроде P-MON-40), name=${projectName}.`,
+    ...(seed.entryStage?[`Сохрани свежие сырые ответы RetrieveEntities проекта и всех страниц комментариев в ${dumpDir}: project.json, comments-N.json и comments-N.request.json (первая offset:0, следующие {offset}). Также RetrieveEntities PRD в prd.json. Ответы и offset не сочиняй. Драйвер сам выполнит node ${packRoot}/scripts/idea-gate.mjs route --mode fresh --dump ${dumpDir}. Ожидаемый вход: ${seed.entryStage}.`]:[]),
     'Закончи ход после обратного чтения. Этап ещё не начинай: драйвер сначала проверяет посев.'
   ].join('\n\n');
 }
@@ -97,8 +97,7 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
     if(!chain||JSON.stringify(selection.units[0].scenarios)!==JSON.stringify(chain)||selection.units[0].target!==chain[0])throw new Error('release selection differs from the complete catalog plan');
   }
   const releaseDesignStart=(previous,next,parentContinues)=>previous?.stage==='design'&&previous.status==='passed'&&(release&&next==='tech-evaluation'||parentContinues);
-  const toolSet=request.linearToolSet??(request.workspaceProof?.tool===MONOTEST_WORKSPACE_PROOFS.new.tool?'new':request.workspaceProof?.tool===MONOTEST_WORKSPACE_PROOFS.old.tool?'old':'auto');
-  const proof=request.workspaceProof ?? MONOTEST_WORKSPACE_PROOFS[toolSet==='new'?'new':toolSet==='old'?'old':'auto'];
+  const proof=request.workspaceProof ?? MONOTEST_WORKSPACE_PROOFS.default;
   if (!isPinnedMonoTestWorkspaceProof(proof)) throw new Error('suite requires the pinned Mono Test workspace proof');
   if (request.mcpServers?.paper) throw new Error('Paper must be configured through the file guard');
   const expected=selection.units.flatMap(unit=>selection.hosts.flatMap(host=>unit.scenarios.map(key=>scenarioExpectation(unit.id,key,host))));

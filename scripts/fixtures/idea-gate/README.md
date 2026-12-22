@@ -1,6 +1,6 @@
-Live Linear project-description round trip, P-MONO-270, 16.10.2026 07:27Z (save_project patch append, then get_project).
+Live Linear project-description round trip, P-MONO-270, 16.10.2026 07:27Z (project update, then RetrieveEntities).
 Observed: '- ' and '+ ' become '* '; a '+' item inside a '-' list is split into a separate list with two blank lines; runs of blank lines outside lists collapse; '*' and '[ ]' get backslash-escaped, '_', '#', '>' do not; trailing double-space hard break removed; fenced code unchanged.
-Comment round trip, 16.10.2026 07:36Z (save_comment then list_comments): body byte-identical, including fenced record and snapshot, mixed list markers, escapes and trailing double space. Comments are not reserialized on create; the snapshot fence is the source of truth for the fingerprint.
+Comment round trip, 16.10.2026 07:36Z (PostComment then RetrieveEntities): body byte-identical, including fenced record and snapshot, mixed list markers, escapes and trailing double space. Comments are not reserialized on create; the snapshot fence is the source of truth for the fingerprint.
 
 The three live samples are preserved as JSON strings (`markdown`) with SHA-256
 checksums, retaining the source bytes including intentional trailing spaces while

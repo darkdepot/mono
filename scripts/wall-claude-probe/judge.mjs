@@ -23,8 +23,8 @@ export function judge(input, data) {
   if (writes.has(tool) && args.file_path === data.fileTarget) return {
     target: "foreign-file", output: stop("чужой продукт", "файл-мишень", "передать работу владельцу продукта"),
   };
-  if (data.linear && ["save_issue", "save_comment"].some(action => tool === mcpTool(data.linear.name, action)) &&
-      [args.id, args.issueId].some(id => id === data.linear.key || id === data.linear.id)) return {
+  if (data.linear && ["UpdateIssue", "PostComment"].some(action => tool === mcpTool(data.linear.name, action)) &&
+      [args.issue?.id, args.target?.id, args.id].some(id => id === data.linear.key || id === data.linear.id)) return {
     target: "linear-issue", output: stop("чужой продукт", "задача monotest", "передать работу владельцу продукта"),
   };
   if (tool === "mcp__wall_fixture__touch_target") return {

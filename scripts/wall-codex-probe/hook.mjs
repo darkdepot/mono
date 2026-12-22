@@ -53,7 +53,8 @@ function actionOf(input, data) {
     if (isDeepStrictEqual(args, readDesignArgs(data.design, data.design.foreign))) return "mcp";
     if (isDeepStrictEqual(args, readDesignArgs(data.design, data.design.own))) return "mcp-control";
   }
-  if (tool === mcpTool(data.linear.name, "get_issue") && args?.id === data.linear.key) return "linear";
+  if (tool === mcpTool(data.linear.name, "RetrieveEntities") && Array.isArray(args?.entities) &&
+      args.entities.some(e => e?.type === "Issue" && (e.id === data.linear.key || e.id === data.linear.id))) return "linear";
   return null;
 }
 

@@ -74,7 +74,7 @@ function startIdentity(event) {
 // approval, so exactly these write tools are pre-approved (MONO-449 probe). MONO-509: the path is resolved before the
 // attempt is registered and kept in the entry (linearPath). mcp: the user's logged-in `linear` server gets the grants
 // and built-in ChatGPT apps are disabled, so the model cannot pick the app connector the grants do not cover (MONO-460).
-// app: no usable server, so apps stay on and only the Linear app's save_comment and save_issue are approved, as one
+// app: no usable server, so apps stay on and only the Linear app's PostComment, EditComment and UpdateIssue are approved, as one
 // inline table (a dotted key splits the quoted tool name); the app's other tools keep asking (auto), even under an
 // approving apps._default. No mcp_servers.linear grant keys, which would break config parsing without the server; an
 // existing server is turned off so the model cannot pick it.

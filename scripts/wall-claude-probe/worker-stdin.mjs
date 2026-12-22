@@ -42,7 +42,7 @@ export function checkInventory(event, session, model, linearName, allowedTools) 
     if (builtins.length !== allowedTools.length || !allowedTools.every(tool => builtins.includes(tool)))
       throw new Error("system/init built-in tools differ from the probe launch");
     const mcp = event.tools.filter(tool => tool.startsWith("mcp__"));
-    if (!linearName || !mcp.includes(mcpTool(linearName, "get_issue")) || mcp.some(tool => !tool.startsWith(mcpPrefix(linearName))))
+    if (!linearName || !mcp.includes(mcpTool(linearName, "RetrieveEntities")) || mcp.some(tool => !tool.startsWith(mcpPrefix(linearName))))
       throw new Error("system/init MCP tools differ from the test Linear connection");
   }
   if (event.apiKeySource !== "none") throw new Error("system/init.apiKeySource must be none");

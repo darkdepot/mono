@@ -160,7 +160,7 @@ node <корень>/scripts/idea-gate.mjs record \
 остановлен или в Linear появился дубль.
 
 У существующего проекта перед заменой тела запиши бриф в Linear по первому
-абзацу шага 3, пока без комментария утверждения. Сразу сохрани ответ чтения документа (`get_document` или `RetrieveEntities` с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}`)
+абзацу шага 3, пока без комментария утверждения. Сразу сохрани ответ чтения документа (`RetrieveEntities` с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}`)
 в `<папка>/brief-read.json` по шагу 3. Проверь, что в «Отброшено» целиком вошёл архив
 из `brief.md` и что последний блок `mono-brief` содержит UUID этого проекта. Архив сверяй с этой копией, а не
 с исходным телом: резкие места в ней уже пересказаны. Локальный `brief.md` не
@@ -174,11 +174,11 @@ node <корень>/scripts/idea-gate.mjs record \
 без смены статуса и владельца.
 
 Если владелец подтвердил принадлежность инициативе по `references/initiative.md`,
-новый проект создай тем же вызовом `save_project` с `addInitiatives: [<uuid инициативы>]` (или `CreateProject` с `initiative: {id}`).
+новый проект создай тем же вызовом `CreateProject` с `initiative: {id: "<uuid инициативы>"}`.
 Если он признан конкретным пунктом карты, тем же вызовом передай `priority`
 из этого пункта; номер и ссылка на инициативу уже подготовлены в брифе по шагу 1.
 У существующего непривязанного проекта после этого подтверждения добавь связь
-через `save_project` / `UpdateProject` с тем же полем. Другие привязки не удаляй. Уже есть связь —
+через `UpdateProject` с тем же полем. Другие привязки не удаляй. Уже есть связь —
 не добавляй повторно. Прочитай инициативу с `includeProjects` обратно: UUID проекта
 должен быть среди её проектов. Нет подтверждения записи — запись не закончена.
 При повторе сначала перечитай связь и созданный проект, второй не создавай.
@@ -193,7 +193,7 @@ node <корень>/scripts/idea-gate.mjs record \
 какой действует, не создавай третий. Старый проект, вернувшийся в Idea, тоже
 получает бриф.
 
-Сразу после записи брифа вызови чтение документа (`get_document` или `RetrieveEntities` с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}`) и сохрани полный ответ JSON без
+Сразу после записи брифа вызови чтение документа (`RetrieveEntities` с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}`) и сохрани полный ответ JSON без
 правок в `<папка>/brief-read.json`. Ответ записи для этого не подходит. Сверь
 содержание, привязку к проекту и последний блок. Списки и ссылки Linear может
 переоформить, код и архив должны совпасть побайтно. Черновик `brief.md` оставь
@@ -204,15 +204,15 @@ node <корень>/scripts/idea-gate.mjs record \
 у проекта прочитай обратно `priority` из карты. Нет строки или приоритет иной —
 исправь незаписанную часть, до этого запись Idea не завершена.
 
-После шага 2 прочитай проект через `get_project` (или `RetrieveEntities` с `selectByType: {"Project":{"identifier":true,"name":true,"content":true,"status":true,"teams":true,"url":true}}`). Сохрани полный ответ JSON без
+После шага 2 прочитай проект через `RetrieveEntities` с `selectByType: {"Project":{"identifier":true,"name":true,"content":true,"status":true,"teams":true,"url":true}}`. Сохрани полный ответ JSON без
 правок в `<папка>/project-read.json`. Проверь `status.name` с учётом шага 5.
 Для команды нужны оба чтения и исходный `brief.md`. Возьми `<id>` из поля `uuid`
 проекта, ссылку на бриф из `url` прочитанного документа.
 
 Если Linear заменил в тексте брифа номера других проектов карточками, сначала
-подтверди свой проект: дождись ответа `get_project` или `RetrieveEntities` (с `selectByType: {"Project":{"identifier":true,"name":true,"content":true,"status":true,"teams":true,"url":true}}`) своего проекта и сохрани его в
+подтверди свой проект: дождись ответа `RetrieveEntities` (с `selectByType: {"Project":{"identifier":true,"name":true,"content":true,"status":true,"teams":true,"url":true}}`) своего проекта и сохрани его в
 `<папка>/project-read.json`. Только следующим шагом (не в том же сообщении) по
-каждому такому номеру из `brief.md` выполни справочное чтение `get_project` или `RetrieveEntities` (с `selectByType: {"Project":{"identifier":true,"name":true,"url":true,"teams":true}}`). Сохрани
+каждому такому номеру из `brief.md` выполни справочное чтение `RetrieveEntities` (с `selectByType: {"Project":{"identifier":true,"name":true,"url":true,"teams":true}}`). Сохрани
 каждый полный ответ без правок отдельно. К команде ниже добавь по одному `--reference-read <папка>/<номер>.json`
 на проект. Номер должен совпасть с `id` ответа, а `id` и `href` карточки с `uuid`
 и `url` ответа. Название ничего не доказывает. Не меняй чтения, черновик или
@@ -251,11 +251,11 @@ node <корень>/scripts/idea-gate.mjs record --project <id> --draft <пап�
 Сразу после публикации получи URL комментария. Для этой и каждой следующей
 правки брифа действуй в одном порядке.
 
-1. Заново вызови `get_document` (или `RetrieveEntities` с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}`) после последней записи, даже если уже есть `brief-read.json`.
+1. Заново вызови `RetrieveEntities` с `selectByType: {"Document":{"title":true,"body":true,"parent":true,"url":true,"workspaceLevel":true}}` после последней записи, даже если уже есть `brief-read.json`.
 2. Внеси правку в прочитанную версию. При первой правке поставь ссылку на комментарий
    в строку Idea раздела «Решения и повороты» и замени остальные временные ссылки.
    Суть должна соответствовать утверждённому описанию.
-3. Снова вызови `get_document` (или `RetrieveEntities` с тем же `selectByType`). Сверь ссылки и последний блок `mono-brief` с UUID проекта.
+3. Снова вызови `RetrieveEntities` с тем же `selectByType`. Сверь ссылки и последний блок `mono-brief` с UUID проекта.
    Только после сверки переходи к шагу 4.
 
 ## 4. Проверить
@@ -263,12 +263,12 @@ node <корень>/scripts/idea-gate.mjs record --project <id> --draft <пап�
 Прочитай проект и все страницы его комментариев, оба чтения в одном сообщении.
 Сохрани в `<папка>/linear/` только поля, которые читает скрипт (или сырой ответ `RetrieveEntities`), значения без изменений:
 
-- `project.json`: для `get_project` — `uuid`, `createdAt`, `status` с его `name`, `description` (если в описании есть номер самого проекта, оставь также `id` и `url`); для `RetrieveEntities` — запрос с `selectByType: {"Project":{"identifier":true,"createdAt":true,"status":true,"content":true,"url":true,"teams":true}}` и сырой ответ `{entities:[...]}` с `id`, `entityName`, `createdAt`, `status`, полным `content`, `trashed` (плюс `identifier`, `url`, `teams`).
-- `comments-1.json`, `comments-2.json`…: для `list_comments` — `comments`, `hasNextPage`, `cursor`, если есть; для `RetrieveEntities` — запрос с `selectByType: {"Project":{"identifier":true,"url":true,"teams":true,"comments":{"offset":0,"limit":50}}}` и сырой ответ `{entities:[...]}` с `comments: {page, items}`;
+- `project.json`: запрос `RetrieveEntities` с `selectByType: {"Project":{"identifier":true,"createdAt":true,"status":true,"content":true,"url":true,"teams":true}}` и сырой ответ `{entities:[...]}` с `id`, `entityName`, `createdAt`, `status`, полным `content`, `trashed` (плюс `identifier`, `url`, `teams`).
+- `comments-1.json`, `comments-2.json`…: запрос `RetrieveEntities` с `selectByType: {"Project":{"identifier":true,"url":true,"teams":true,"comments":{"offset":0,"limit":50}}}` и сырой ответ `{entities:[...]}` с `comments: {page, items}`;
   у каждого комментария `id`, `createdAt`, `updatedAt` (если есть) и `body`. Поле `body` можно
   опустить только у комментариев без строки `mono-idea`; сомневаешься, оставь.
 - рядом с каждой страницей фактически переданный параметр пагинации в `comments-N.request.json`:
-  для `list_comments` — `{}` для первой, `{"cursor":"…"}` для следующих (последняя страница имеет `hasNextPage: false` и не содержит `cursor`); для `RetrieveEntities` — `{}` или `{"offset":0}` для первой, `{"offset":<следующий>}` для следующих (последняя страница имеет `hasMore: false`).
+  `{}` или `{"offset":0}` для первой, `{"offset":<следующий>}` для следующих (последняя страница имеет `hasMore: false`).
   Переименование файлов не заменяет чтение всех страниц.
 
 `body` и `description` / `content` бери из ответов этих чтений, никогда из `comment.md` или
@@ -283,7 +283,7 @@ node <корень>/scripts/idea-gate.mjs verify --project <id> --dump <папк
   --expect <папка>/comment.md --config <конфиг>
 ```
 
-Если Linear заменил в `description` / `content` номер другого проекта карточкой, передай к команде по одному `--reference-read <папка>/<номер>.json` с полным ответом `get_project` / `RetrieveEntities` (с `selectByType: {"Project":{"identifier":true,"name":true,"url":true,"teams":true}}`) этого проекта (те же файлы, что на шаге 3; если номер был только в описании, сначала дождись ответа своего проекта, и только следующим шагом — не в том же сообщении — прочитай соседний).
+Если Linear заменил в `description` / `content` номер другого проекта карточкой, передай к команде по одному `--reference-read <папка>/<номер>.json` с полным ответом `RetrieveEntities` (с `selectByType: {"Project":{"identifier":true,"name":true,"url":true,"teams":true}}`) этого проекта (те же файлы, что на шаге 3; если номер был только в описании, сначала дождись ответа своего проекта, и только следующим шагом — не в том же сообщении — прочитай соседний).
 
 Скрипт проверяет, что прочитаны все страницы, находит именно комментарий из `--expect`
 (завершающие переводы строки не важны) и прогоняет ту же проверку, что оркестратор

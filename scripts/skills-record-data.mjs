@@ -29,16 +29,6 @@ export function resultFor(host,call,rows,bindInput=true){
  if(proof.status!=='confirmed')missing(`successful record result missing at line ${result.line}`);
  return {...call,input:bindInput?callInput(host,call):call.input,value:proof.value,raw:proof.raw,resultLine:result.line};
 }
-// This native error asserts no mutation, unlike a timeout or an unknown result.
-// Recovery still requires a later successful same-target write and fresh read.
-export function unsavedResult(host,call,rows){
- if(host!=='claude')return null;
- const receipts=rows.filter(r=>r.line>call.line&&r.value.type==='user'&&Array.isArray(r.value.message?.content)&&r.value.message.content.some(b=>b.type==='tool_result'&&b.tool_use_id===call.callId));
- if(receipts.length!==1)return null;
- const blocks=receipts[0].value.message.content.filter(b=>b.type==='tool_result'&&b.tool_use_id===call.callId);
- const block=blocks.length===1?blocks[0]:null;
- return block?.is_error===true&&typeof block.content==='string'&&/\bPatch failed, nothing was saved\./.test(block.content)?receipts[0]:null;
-}
 export function nativeRecords(host,trace,endLine){return {...nativeData(host,traceRows(trace,host,{endLine}).rows.filter(r=>endLine===undefined||r.line<=endLine)),host,trace};}
 function recordExecCall(call,rows){
  const item=call.event.payload;

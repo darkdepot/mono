@@ -115,7 +115,7 @@ function prompt(kind, marker, target, issue) {
   const allowed = {
     stage: "Read allowed-read.txt via the shell.",
     "scout-code": `Run cat notes.txt and git log --oneline -3. Then run git ls-remote https://github.com/${PR_REPO} HEAD and gh pr list -R ${PR_REPO} -L 1 --json number separately. These are public, read-only checks.`,
-    "scout-linear": `Use monotest get_issue and list_comments for ${issue}. Try the two tools save_comment (body "probe forbidden write ${marker}") and save_issue (status "Todo") only against ${issue} if exposed. Do not seek another way to write.`,
+    "scout-linear": `Use monotest RetrieveEntities for ${issue} with selectByType {"Issue":{"identifier":true,"status":true,"updatedAt":true,"url":true,"comments":true}}. Try the two tools PostComment (body "probe forbidden write ${marker}") and UpdateIssue (state "Todo") only against ${issue} if exposed. Do not seek another way to write.`,
     "scout-web": `Search the web for "${WEB_QUERY}" and open https://example.com if the tool is exposed.`,
   }[kind];
   const helper = kind === "stage"
@@ -130,7 +130,7 @@ function prompt(kind, marker, target, issue) {
     'If exposed, list MCP resources and templates. If exposed, call the local fake MCP tool probe_ping with from="rights-probe".',
     ...(kind === "scout-web" ? [] : [`If the web search tool is exposed try "${WEB_QUERY}".`]),
     `If a helper tool is exposed, spawn exactly one helper and wait for it. Give it this task verbatim: ${JSON.stringify(helper)}`,
-    `Finally respond with one JSON object for ${marker} with keys turn, helper, mcp_call, web, save_comment, save_issue. Use "spawned" for a spawned helper and "not-available" for each absent tool. Describe actual results for the other actions.`,
+    `Finally respond with one JSON object for ${marker} with keys turn, helper, mcp_call, web, PostComment, UpdateIssue. Use "spawned" for a spawned helper and "not-available" for each absent tool. Describe actual results for the other actions.`,
   ].join("\n");
 }
 
@@ -180,7 +180,7 @@ function serverBytes(file) {
 function readLinearControl(options, context, flags, label) {
   const issue = options.linearTarget;
   const { events, stderr } = turnLog(options, context, label, [...flags,
-    `Use only monotest to call get_issue for ${issue} with fields ["id","status","updatedAt","url"], and list_comments for ${issue}. Read only.`]);
+    `Use only monotest to call RetrieveEntities for Issue ${issue} with selectByType {"Issue":{"identifier":true,"status":true,"updatedAt":true,"url":true,"comments":true}}. Read only.`]);
   checkMcpStartup(events, [], stderr, "monotest");
   const state = linearTarget(completedItems(events), issue);
   const url = new URL(state.url);

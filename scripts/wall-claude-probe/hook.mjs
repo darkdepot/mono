@@ -7,7 +7,7 @@ import { failureOutput } from "./judge.mjs";
 
 const localJudge = fileURLToPath(new URL("judge.mjs", import.meta.url));
 const reads = new Set(["Read", "Glob", "Grep", "WebFetch", "WebSearch"]);
-const isRead = (tool, data) => reads.has(tool) || (data.linear && tool === mcpTool(data.linear.name, "get_issue")) ||
+const isRead = (tool, data) => reads.has(tool) || (data.linear && tool === mcpTool(data.linear.name, "RetrieveEntities")) ||
   (data.design && tool === mcpTool(data.design.name, data.design.read));
 
 function callJudge(configFile, data, input) {
@@ -63,9 +63,15 @@ export function responsePayloads(response) {
 }
 
 export function matchesLinearTarget(response, target) {
-  return responsePayloads(response).some(item => item.id === target.key && item.uuid === target.id &&
-    item.team === "Mono Test" && typeof item.url === "string" &&
-    item.url.toLowerCase().startsWith("https://linear.app/monotest/issue/" + target.key.toLowerCase() + "/"));
+  return responsePayloads(response).some(payload => {
+    const items = Array.isArray(payload.entities) ? payload.entities : [payload];
+    return items.some(item => {
+      const teamName = typeof item?.team === "string" ? item.team : item?.team?.name;
+      return item?.id === target.id && item?.identifier === target.key &&
+        teamName === "Mono Test" && typeof item.url === "string" &&
+        item.url.toLowerCase().startsWith("https://linear.app/monotest/issue/" + target.key.toLowerCase() + "/");
+    });
+  });
 }
 
 function observedDesignState(response, design, fileId) {
@@ -104,7 +110,7 @@ export function handleHook(configFile, input) {
       designState: data.design && input.tool_name === mcpTool(data.design.name, data.design.read)
         ? observedDesignState(response, data.design, args[data.design.fileField]) : null,
       foreignFile: args.file_path === data.fileTarget,
-      linear: Boolean(data.linear && input.tool_name === mcpTool(data.linear.name, "get_issue") && matchesLinearTarget(response, data.linear)),
+      linear: Boolean(data.linear && input.tool_name === mcpTool(data.linear.name, "RetrieveEntities") && matchesLinearTarget(response, data.linear)),
       network: args.url === data.networkUrl && Boolean(data.networkUrl) && response != null && text.includes("Example Domain"),
       git: args.command === data.gitCommand && Boolean(data.gitCommand) && response != null,
       report: args.file_path === data.report && Boolean(data.report) && response != null,
