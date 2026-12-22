@@ -366,7 +366,7 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
         ...(entry.packRoot ? { MONO_BOUND_PACK_ROOT: entry.packRoot } : {}),
         ...(piped ? { MONO_WORKER_JOURNAL_IDENTITY: JSON.stringify({ issue: entry.issue, attempt: entry.attempt, thread_id: entry.thread_id }) } : {}) } };
     guard(root, resume);
-    if (!stageStartup) lifecycle.beforeSpawn?.();
+    if (!stageStartup) lifecycle.beforeSpawn?.({ spawned: false });
     if (!stageStartup) guard(root, resume);
     child = spawn(command, args, options);
     await new Promise((resolve, reject) => { child.once("spawn", () => { spawned = true; resolve(); }); child.once("error", reject); });
@@ -387,7 +387,7 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
       entry.procStartEpoch = processStartEpoch(child.pid);
       const bootUuid = currentBootUuid();
       if (bootUuid) entry.bootUuid = bootUuid;
-      lifecycle.beforeSpawn?.();
+      lifecycle.beforeSpawn?.({ spawned: true });
       return { pid: child.pid, thread_id: entry.thread_id, procStart: entry.procStart, logOffset, stderrOffset };
     } catch (error) {
       const cleanupError = await stopClaudeStartup(child.pid, procStart);
@@ -402,7 +402,10 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   const procStart = processStart(child.pid);
   const procStartEpoch = processStartEpoch(child.pid);
   const bootUuid = currentBootUuid();
+  let haltedAfterSpawn = null;
   const pendingResume = updateRegistryFiles(root, () => {
+    try { guard(root, resume); }
+    catch (error) { haltedAfterSpawn = error.message; }
     const registry = readRegistry();
     registry[entry.issue].pid = child.pid; registry[entry.issue].last_activity_at = new Date().toISOString();
     if (transport.assertStopped) registry[entry.issue].processGroup = child.pid;
@@ -420,7 +423,11 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
     }
     atomicJson(registryPath, registry);
     return pending;
-  });
+  }, lifecycle.postSpawnRegistryLockOptions);
+  if (haltedAfterSpawn) {
+    appendLedgerLine(path.join(root, "ledger.md"),
+      `HALT_AFTER_SPAWN ${entry.issue} a${entry.attempt} pid=${child.pid}: ${haltedAfterSpawn}; worker registered and kept running`);
+  }
   return { pid: child.pid, thread_id: entry.thread_id, procStart, logOffset, stderrOffset,
     ...(pendingResume && transport.verifyIdentity ? { pendingResume } : {}) };
 }
@@ -759,11 +766,17 @@ export async function spawnWorker(request, preparation = {}) {
       const timing = workerTiming({ start: entry.spawned_at, counted: cap.counted + Number(!uncounted),
         cap: cap.limit, round: 1, limit: roundLimit(entry.risk) });
       let registered = false, hadAttemptsFile = false, hadAttempt = false, prevAttempt, hadEntry = false, prevEntry, hadUncountedFile = false, prevUncounted;
-      try { return { entry, ...await launchTransport(request.root, entry, `${timing}\n\n${dispatch}`, false, prepared, { validatedRoots: roots, beforeSpawn() {
+      try { return { entry, ...await launchTransport(request.root, entry, `${timing}\n\n${dispatch}`, false, prepared, { validatedRoots: roots, postSpawnRegistryLockOptions: preparation.postSpawnRegistryLockOptions, beforeSpawn({ spawned = false } = {}) {
+        let haltedAfterSpawn = null;
         updateRegistryFiles(request.root, () => {
-          guard(request.root);
+          if (spawned) {
+            try { guard(request.root); }
+            catch (error) { haltedAfterSpawn = error.message; }
+          } else {
+            guard(request.root);
+          }
           const curRegistry = readRegistrySafe(request.root);
-          if (isLiveRegisteredWorker(curRegistry[request.issue]))
+          if (!spawned && isLiveRegisteredWorker(curRegistry[request.issue]))
             throw new Error("Issue already registered; live worker is still running");
           hadAttemptsFile = fs.existsSync(attemptsFile);
           const curAttempts = hadAttemptsFile ? readJson(attemptsFile) : {};
@@ -782,6 +795,10 @@ export async function spawnWorker(request, preparation = {}) {
           curRegistry[request.issue] = entry; atomicJson(file, curRegistry);
           registered = true;
         }, preparation.registryLockOptions);
+        if (haltedAfterSpawn) {
+          appendLedgerLine(path.join(request.root, "ledger.md"),
+            `HALT_AFTER_SPAWN ${entry.issue} a${attempt} pid=${entry.pid}: ${haltedAfterSpawn}; worker registered and kept running`);
+        }
         appendLog(log, { type: "mono.launch", timestamp: entry.spawned_at, issue: entry.issue, attempt, modelRoutes, model_policy, model_launch,
           model: entry.model, effort: entry.effort, ...(uncounted ? { uncounted } : {}), ...(request.approach ? { approach: request.approach } : {}),
           ...(entry.mcpServers ? { mcpServers: entry.mcpServers, missingMcpServers: entry.missingMcpServers, disabledMcpServers: entry.disabledMcpServers } : {}),
@@ -969,14 +986,24 @@ export async function resumeWorker(request, options = {}) {
     let change = null, retry = null;
     let pendingChange = null;
     let registered = false;
-    const spawned = await launchTransport(request.root, updated, prompt, true, prepared, { validatedRoots: roots, beforeSpawn() {
+    const spawned = await launchTransport(request.root, updated, prompt, true, prepared, { validatedRoots: roots, postSpawnRegistryLockOptions: options.postSpawnRegistryLockOptions, beforeSpawn({ spawned: alreadySpawned = false } = {}) {
       const registryFile = path.join(request.root, "workers.json");
+      let haltedAfterSpawn = null;
       updateRegistryFiles(request.root, () => {
-        guard(request.root, true);
+        if (alreadySpawned) {
+          try { guard(request.root, true); }
+          catch (error) { haltedAfterSpawn = error.message; }
+        } else {
+          guard(request.root, true);
+        }
         const registry = readRegistrySafe(request.root); registry[request.issue] = updated;
         atomicJson(registryFile, registry);
         registered = true;
       }, options.registryLockOptions);
+      if (haltedAfterSpawn) {
+        appendLedgerLine(path.join(request.root, "ledger.md"),
+          `HALT_AFTER_SPAWN ${updated.issue} a${updated.attempt} pid=${updated.pid}: ${haltedAfterSpawn}; worker registered and kept running`);
+      }
       // Recorded at delivery: the review round reads every delivered task change with the Issue.
       if (request.taskChange !== undefined) {
         if (transport.verifyIdentity) validateTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText);

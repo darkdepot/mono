@@ -213,6 +213,20 @@ process.stdin.on("end", () => {
       usage:{input_tokens:1,cache_creation_input_tokens:0,cache_read_input_tokens:0,output_tokens:1}});
   }
   if (mode === "live") setInterval(() => {}, 1000);
+  if (task.releaseFile && task.doneFile) {
+    const finish = () => {
+      if (!fs.existsSync(task.releaseFile)) return false;
+      fs.writeFileSync(task.doneFile, JSON.stringify({ finished: true, pid: process.pid }));
+      emit({type:"result",session_id:session,is_error:false,
+        usage:{input_tokens:1,cache_creation_input_tokens:0,cache_read_input_tokens:0,output_tokens:1}});
+      return true;
+    };
+    if (!finish()) {
+      const dir = path.dirname(task.releaseFile);
+      const watcher = fs.watch(dir, () => { if (finish()) watcher.close(); });
+      if (finish()) watcher.close();
+    }
+  }
   };
   if (mode === "leak") {
     const secret = process.env.GH_TOKEN;
@@ -1236,4 +1250,73 @@ test("Claude resume with taskChange keeps immediate confirmed task-changes.json 
     assert.equal(recorded[0].status, undefined);
     assert.equal(recorded[0].pending, undefined);
   });
+});
+
+test("MONO-1084: halt set while waiting on workers.lock after Claude stageStartup spawned keeps worker alive, registers it, logs to ledger, and finishes cleanly", async () => {
+  await fixture(async ({ root, request, pack, scratch, registry, runtime }) => {
+    const pin = url => crypto.createHash("sha256").update(url).digest("hex");
+    const tools = [{ name: "linear" }];
+    const idea = ideaAttemptFixture(path.join(root, "dispatch/snapshot"), request.issue);
+    const pinsFile = path.join(root, "dispatch", "pins.json");
+    write(pinsFile, { ...request, idea, tools });
+    request.pins = { file: pinsFile, digest: pin(fs.readFileSync(pinsFile)) };
+    process.env.MONO_CODEX_PROBE_BIN = path.join(pack, "scripts/test-fixtures/fake-codex-linear.mjs");
+    process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ servers: [] });
+
+    const { currentBootUuid, processStart, processStartEpoch } = await import(pathToFileURL(path.join(pack, "scripts/runtime.mjs")));
+    const releaseFile = path.join(scratch, "release-worker");
+    const doneFile = path.join(scratch, "worker-done.json");
+    write(request.dispatchFile, JSON.stringify({ mode: "shared-connected", releaseFile, doneFile }));
+
+    // Hold workers.lock with a live holder; when stageStartup reaches the post-spawn registry write
+    // AFTER Claude already spawned, wrote observed.json, and answered, set control.halt=true and release lock.
+    const lockFile = runtime.workersLockFile(root);
+    write(lockFile, {
+      pid: process.pid, procStart: processStart(process.pid), procStartEpoch: processStartEpoch(process.pid),
+      bootUuid: currentBootUuid(), lockId: "concurrent-post-spawn-holder", createdAt: new Date().toISOString(),
+    });
+    let haltSetDuringPostSpawnWait = false;
+    const result = await runtime.spawnWorker(request, {
+      registryLockOptions: {
+        onWait() {
+          haltSetDuringPostSpawnWait = true;
+          write(path.join(root, "control.json"), { state: "active", halt: true });
+          fs.unlinkSync(lockFile);
+          return true;
+        },
+      },
+    });
+    assert.equal(haltSetDuringPostSpawnWait, true, "post-spawn registry write must have waited on workers.lock");
+
+    // Already-spawned worker must be registered, still running (NOT SIGKILLed), with no launch refusal.
+    const entry = registry()[request.issue];
+    assert.ok(entry, "worker must be registered in workers.json even after post-spawn halt");
+    assert.equal(entry.pid, result.pid);
+    assert.equal(entry.attempt, 1);
+    assert.equal(entry.startup?.status, "ready");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, "attempts.json"), "utf8"))[request.issue], 1);
+    assert.equal(fs.existsSync(path.join(root, "launch-refusals", `${request.issue}-a1.json`)), false);
+    assert.doesNotThrow(() => process.kill(entry.pid, 0), "already-spawned worker must stay alive after post-spawn halt");
+
+    // Ledger must record HALT_AFTER_SPAWN.
+    const ledger = fs.readFileSync(path.join(root, "ledger.md"), "utf8");
+    assert.match(ledger, new RegExp(`HALT_AFTER_SPAWN ${request.issue} a1 pid=${entry.pid}:.*worker registered and kept running`));
+
+    // Release the live worker and confirm it finishes cleanly (not SIGKILLed).
+    fs.writeFileSync(releaseFile, "go\n");
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(doneFile)) {
+        try { process.kill(entry.pid, 0); } catch { break; }
+      }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(JSON.parse(fs.readFileSync(doneFile, "utf8")).finished, true, "worker must complete cleanly");
+
+    // Subsequent new starts and resumes are still blocked while control.halt=true remains active.
+    const resumeFile = path.join(root, "resume.md");
+    write(resumeFile, '{"mode":"shared-connected"}');
+    await assert.rejects(runtime.resumeWorker({ root, issue: request.issue, resumeFile }), /halt:/);
+    await assert.rejects(runtime.spawnWorker(request), /halt:/);
+  }, { shared: true });
 });
