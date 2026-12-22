@@ -267,9 +267,11 @@ export function scanOrchestratorRoot(rootDir) {
       const key = m[1].toUpperCase();
       const pins = readJsonSafe(path.join(dispatchDir, entry.name, "pins.json"));
       if (typeof pins?.branch === "string" && pins.branch) issueByBranch.set(pins.branch, key);
-      const sp = readJsonSafe(path.join(dispatchDir, entry.name, "spawn.json"));
-      const ts = Date.parse(sp?.spawned_at || sp?.timestamp || "");
-      if (Number.isFinite(ts) && (!dispatches.has(key) || ts < dispatches.get(key))) dispatches.set(key, ts);
+      if (dispatches.has(key)) {
+        const sp = readJsonSafe(path.join(dispatchDir, entry.name, "spawn.json"));
+        const ts = Date.parse(sp?.spawned_at || sp?.timestamp || "");
+        if (Number.isFinite(ts) && ts < dispatches.get(key)) dispatches.set(key, ts);
+      }
     }
   }
 
@@ -280,10 +282,12 @@ export function scanOrchestratorRoot(rootDir) {
       const normalized = extractIssueKey(key);
       if (!normalized || !entry || typeof entry !== "object") continue;
       if (typeof entry.branch === "string" && entry.branch) issueByBranch.set(entry.branch, normalized);
-      for (const field of [entry.spawned_at, entry.startedAt]) {
-        const ts = Date.parse(field || "");
-        if (Number.isFinite(ts) && (!dispatches.has(normalized) || ts < dispatches.get(normalized))) {
-          dispatches.set(normalized, ts);
+      if (dispatches.has(normalized)) {
+        for (const field of [entry.spawned_at, entry.startedAt]) {
+          const ts = Date.parse(field || "");
+          if (Number.isFinite(ts) && ts < dispatches.get(normalized)) {
+            dispatches.set(normalized, ts);
+          }
         }
       }
     }
@@ -342,6 +346,117 @@ export function scanOrchestratorRoot(rootDir) {
   return { dispatches, gateAcks, landed, issueByBranch, collectorsByIssue, localProjectComments };
 }
 
+export function normalizeLinearApiKey(apiKey) {
+  if (typeof apiKey !== "string") return null;
+  const trimmed = apiKey.trim();
+  if (!trimmed) return null;
+  return /^(?:Bearer )?[\x21-\x7e]+$/.test(trimmed) ? trimmed : null;
+}
+
+function formatSafeLinearError(err, ...secrets) {
+  const raw = String(err?.message || "");
+  if (raw === "LINEAR_API_KEY invalid" || /\bheaders?\b|authorization|bearer|invalid header/i.test(raw)) {
+    return "LINEAR_API_KEY invalid";
+  }
+  const sanitized = raw.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").trim();
+  for (const secret of secrets) {
+    if (typeof secret !== "string") continue;
+    const pieces = [
+      secret,
+      secret.trim(),
+      secret.trim().replace(/^Bearer\s+/i, ""),
+      ...secret.split(/[\r\n]+/).map((line) => line.trim()),
+    ];
+    for (const piece of pieces) {
+      if (piece && piece.length >= 3 && sanitized.includes(piece)) {
+        return "LINEAR_API_KEY invalid";
+      }
+    }
+  }
+  return sanitized || "Linear API request failed";
+}
+
+export function resolveProductTeam(rootDir, repo = null, dispatches = null) {
+  const absRoot = path.resolve(rootDir);
+  const productName = path.basename(absRoot);
+  const repoLower = typeof repo === "string" && repo.trim() ? repo.trim().toLowerCase() : null;
+
+  const pickBinding = (items, allowRepoFallback) => {
+    if (!Array.isArray(items)) return null;
+    const list = items
+      .map((x) => (x && typeof x === "object" && x.binding ? x.binding : x))
+      .filter((x) => x && typeof x === "object");
+    if (repoLower) {
+      const exact = list.find(
+        (e) => e.product === productName && typeof e.repository === "string" && e.repository.toLowerCase() === repoLower,
+      );
+      if (exact) return exact;
+    }
+    const byProduct = list.find((e) => e.product === productName);
+    if (byProduct) return byProduct;
+    if (allowRepoFallback && repoLower) {
+      const repoMatches = list.filter((e) => typeof e.repository === "string" && e.repository.toLowerCase() === repoLower);
+      if (repoMatches.length === 1) return repoMatches[0];
+    }
+    return null;
+  };
+
+  const toScope = (entry, source) => {
+    if (!entry || typeof entry !== "object") return null;
+    const teamKey = typeof entry.teamKey === "string" && entry.teamKey.trim() ? entry.teamKey.trim().toUpperCase() : null;
+    const teamId = typeof entry.teamId === "string" && entry.teamId.trim() ? entry.teamId.trim().toLowerCase() : null;
+    const rawName = entry.teamName || entry.linearTeam;
+    const teamName = typeof rawName === "string" && rawName.trim() ? rawName.trim() : null;
+    const projectIds = Array.isArray(entry.targets?.projectIds) && entry.targets.projectIds.length
+      ? entry.targets.projectIds.map((id) => String(id).toLowerCase())
+      : null;
+    if (!teamKey && !teamId && !teamName && !projectIds) return null;
+    return { product: entry.product || productName, teamKey, teamId, teamName, projectIds, source };
+  };
+
+  for (const [rel, unwrap] of [
+    [path.join("workbench", "products.json"), (d) => d],
+    [path.join("workbench", "ready.json"), (d) => d?.products],
+    [path.join("workbench", "owners.json"), (d) => d],
+  ]) {
+    const data = readJsonSafe(path.join(absRoot, rel));
+    const scope = toScope(pickBinding(unwrap(data), true), rel);
+    if (scope) return scope;
+  }
+
+  for (const rel of ["config.json", "orchestrator.json", "mono-workflow.config.json", path.join(".agents", "mono-workflow.config.json")]) {
+    const scope = toScope(readJsonSafe(path.join(absRoot, rel)), rel);
+    if (scope) return scope;
+  }
+
+  const siblingWb = path.join(path.dirname(absRoot), "mono-agent-workflow", "workbench");
+  if (isDirectory(siblingWb)) {
+    for (const [name, unwrap] of [
+      ["products.json", (d) => d],
+      ["ready.json", (d) => d?.products],
+      ["owners.json", (d) => d],
+    ]) {
+      const file = path.join(siblingWb, name);
+      const data = readJsonSafe(file);
+      const scope = toScope(pickBinding(unwrap(data), false), file);
+      if (scope) return scope;
+    }
+  }
+
+  if (dispatches && dispatches.size > 0) {
+    const prefixes = new Set();
+    for (const key of dispatches.keys()) {
+      const m = /^([A-Z][A-Z0-9]{0,9})-[1-9][0-9]*$/.exec(key);
+      if (m) prefixes.add(m[1]);
+    }
+    if (prefixes.size === 1) {
+      return { product: productName, teamKey: [...prefixes][0], teamId: null, teamName: null, projectIds: null, source: "dispatches" };
+    }
+  }
+
+  return null;
+}
+
 export function normalizeLinearProjects(raw) {
   const list = Array.isArray(raw)
     ? raw
@@ -367,26 +482,105 @@ export function normalizeLinearProjects(raw) {
     const comments = rawComments
       .filter((c) => c && typeof c === "object" && c.createdAt && c.body)
       .map((c) => ({ id: c.id || null, createdAt: c.createdAt, body: String(c.body) }));
+    const rawTeams = Array.isArray(p.teams)
+      ? p.teams
+      : Array.isArray(p.teams?.nodes)
+        ? p.teams.nodes
+        : Array.isArray(p.teams?.items)
+          ? p.teams.items
+          : p.team && typeof p.team === "object"
+            ? [p.team]
+            : [];
+    const teams = rawTeams
+      .filter((t) => t && typeof t === "object")
+      .map((t) => ({
+        id: t.id ? String(t.id).toLowerCase() : null,
+        key: t.key ? String(t.key).toUpperCase() : null,
+        name: t.name ? String(t.name) : null,
+      }));
+    if (!teams.length && (p.teamId || p.teamKey || p.teamName)) {
+      teams.push({
+        id: p.teamId ? String(p.teamId).toLowerCase() : null,
+        key: p.teamKey ? String(p.teamKey).toUpperCase() : null,
+        name: p.teamName ? String(p.teamName) : null,
+      });
+    }
     projects.push({
       id,
       identifier: p.identifier || p.slugId || id.slice(0, 8),
       name: p.name || "",
       createdAt: p.createdAt || null,
+      teams,
       comments,
     });
   }
   return projects;
 }
 
-export async function fetchLinearProjectsApi(sinceIso, apiKey, fetchImpl = fetch) {
+export function filterLinearProjectsByTeam(projects, teamScope) {
+  if (!teamScope) return projects;
+  const targetProjectIds = Array.isArray(teamScope.projectIds) && teamScope.projectIds.length
+    ? new Set(teamScope.projectIds.map((id) => String(id).toLowerCase()))
+    : null;
+  const targetKey = teamScope.teamKey ? String(teamScope.teamKey).toUpperCase() : null;
+  const targetId = teamScope.teamId ? String(teamScope.teamId).toLowerCase() : null;
+  const targetName = teamScope.teamName ? String(teamScope.teamName).toLowerCase() : null;
+  return projects.filter((p) => {
+    if (targetProjectIds && !targetProjectIds.has(String(p.id || "").toLowerCase())) return false;
+    if (Array.isArray(p.teams) && p.teams.length > 0) {
+      return p.teams.some((t) => (
+        (targetKey && t.key && t.key.toUpperCase() === targetKey)
+        || (targetId && t.id && t.id.toLowerCase() === targetId)
+        || (targetName && t.name && t.name.toLowerCase() === targetName)
+      ));
+    }
+    if (targetKey && typeof p.identifier === "string") {
+      const m = /^P-([A-Z][A-Z0-9]*)-[1-9][0-9]*$/i.exec(p.identifier.trim());
+      if (m) return m[1].toUpperCase() === targetKey;
+    }
+    return true;
+  });
+}
+
+export async function fetchLinearProjectsApi(sinceIso, apiKey, fetchImpl = fetch, teamScope = null) {
+  const cleanKey = normalizeLinearApiKey(apiKey);
+  if (!cleanKey) throw new Error("LINEAR_API_KEY invalid");
+
+  const scope = typeof teamScope === "string" ? { teamKey: teamScope.trim().toUpperCase() } : teamScope;
+  let varDecl = "";
+  let teamFilter = "";
+  const variables = { since: sinceIso };
+  if (scope?.teamKey) {
+    varDecl = ", $teamKey: String!";
+    teamFilter = ", accessibleTeams: { some: { key: { eq: $teamKey } } }";
+    variables.teamKey = scope.teamKey;
+  } else if (scope?.teamId) {
+    varDecl = ", $teamId: ID!";
+    teamFilter = ", accessibleTeams: { some: { id: { eq: $teamId } } }";
+    variables.teamId = scope.teamId;
+  } else if (scope?.teamName) {
+    varDecl = ", $teamName: String!";
+    teamFilter = ", accessibleTeams: { some: { name: { eqIgnoreCase: $teamName } } }";
+    variables.teamName = scope.teamName;
+  } else {
+    throw new Error("Linear team filter required for --root");
+  }
+
   const query = `
-    query SpeedReportProjects($since: DateTimeOrDuration!) {
-      projects(first: 100, filter: { updatedAt: { gte: $since } }) {
+    query SpeedReportProjects($since: DateTimeOrDuration!${varDecl}) {
+      projects(first: 100, filter: { updatedAt: { gte: $since }${teamFilter} }) {
         nodes {
           id
           slugId
           name
           createdAt
+          teams(first: 20) {
+            nodes {
+              id
+              key
+              name
+            }
+          }
           comments(first: 100) {
             nodes {
               id
@@ -398,16 +592,23 @@ export async function fetchLinearProjectsApi(sinceIso, apiKey, fetchImpl = fetch
       }
     }
   `;
-  const resp = await fetchImpl("https://api.linear.app/graphql", {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: apiKey },
-    body: JSON.stringify({ query, variables: { since: sinceIso } }),
-    signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-  });
+  let resp;
+  try {
+    resp = await fetchImpl("https://api.linear.app/graphql", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: cleanKey },
+      body: JSON.stringify({ query, variables }),
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    });
+  } catch (err) {
+    throw new Error(formatSafeLinearError(err, apiKey, cleanKey));
+  }
   if (!resp.ok) throw new Error(`Linear API HTTP ${resp.status}`);
   const payload = await resp.json();
-  if (payload?.errors?.length) throw new Error(payload.errors.map((e) => e.message).join("; "));
-  return normalizeLinearProjects(payload);
+  if (payload?.errors?.length) {
+    throw new Error(formatSafeLinearError(new Error(payload.errors.map((e) => e.message).join("; ")), apiKey, cleanKey));
+  }
+  return filterLinearProjectsByTeam(normalizeLinearProjects(payload), scope);
 }
 
 export function collectIdeaToPackage({ localProjectComments, linearProjects = [], sinceMs, untilMs }) {
@@ -515,7 +716,7 @@ export function defaultGhJson(args, { env = process.env, timeoutMs = DEFAULT_TIM
 }
 
 export function fetchMergedPrs(repo, sinceMs, untilMs, ghJson = defaultGhJson) {
-  const merged = [];
+  const byNumber = new Map();
   for (let page = 1; page <= 50; page += 1) {
     const batch = ghJson([
       "api",
@@ -528,9 +729,11 @@ export function fetchMergedPrs(repo, sinceMs, untilMs, ghJson = defaultGhJson) {
       if (Number.isFinite(updatedMs) && updatedMs < oldestUpdated) oldestUpdated = updatedMs;
       const mergedMs = Date.parse(pr.merged_at || "");
       if (!Number.isFinite(mergedMs)) continue;
-      if (mergedMs >= sinceMs && mergedMs <= untilMs) {
-        merged.push({
-          number: pr.number,
+      const num = Number(pr.number);
+      if (!Number.isFinite(num)) continue;
+      if (mergedMs >= sinceMs && mergedMs <= untilMs && !byNumber.has(num)) {
+        byNumber.set(num, {
+          number: num,
           title: pr.title || "",
           headRefName: pr.head?.ref || "",
           headSha: pr.head?.sha || "",
@@ -544,41 +747,99 @@ export function fetchMergedPrs(repo, sinceMs, untilMs, ghJson = defaultGhJson) {
     }
     if (batch.length < 100 || oldestUpdated < sinceMs) break;
   }
+  const merged = [...byNumber.values()];
   merged.sort((a, b) => a.mergedMs - b.mergedMs || a.number - b.number);
   return merged;
 }
 
-function fetchPrTimingDetails(repo, pr, ghJson) {
-  let firstCommitMs = null;
-  let ciRunMs = null;
-  let ciGreenMs = null;
+function fetchCheckSuitesForSha(repo, sha, ghJson) {
+  const resp = ghJson(["api", `repos/${repo}/commits/${sha}/check-suites?per_page=100`]);
+  return Array.isArray(resp?.check_suites) ? resp.check_suites : Array.isArray(resp) ? resp : [];
+}
+
+function fetchPrPushEventMs(repo, pr, ghJson) {
+  let firstPushEventMs = null;
   try {
-    const commits = ghJson(["api", `repos/${repo}/pulls/${pr.number}/commits?per_page=100`]);
-    if (Array.isArray(commits)) {
-      for (const c of commits) {
-        const ms = Date.parse(c?.commit?.committer?.date || c?.commit?.author?.date || "");
-        if (Number.isFinite(ms) && (firstCommitMs === null || ms < firstCommitMs)) firstCommitMs = ms;
+    const events = ghJson(["api", `repos/${repo}/issues/${pr.number}/timeline?per_page=100`]);
+    if (Array.isArray(events)) {
+      for (const ev of events) {
+        if (ev?.event !== "pushed" && ev?.event !== "head_ref_force_pushed") continue;
+        const ms = Date.parse(ev.created_at || "");
+        if (Number.isFinite(ms) && ms <= pr.mergedMs && (firstPushEventMs === null || ms < firstPushEventMs)) {
+          firstPushEventMs = ms;
+        }
       }
     }
   } catch { /* optional enrichment */ }
-  if (pr.headSha) {
+  return firstPushEventMs;
+}
+
+function fetchPrTimingDetails(repo, earliestPr, finalPr, ghJson) {
+  let ciRunMs = null;
+  let ciGreenMs = null;
+  let headPushMs = null;
+  let ghCheckSuitesUnavailable = false;
+
+  if (finalPr.headSha) {
     try {
-      const resp = ghJson(["api", `repos/${repo}/commits/${pr.headSha}/check-suites?per_page=100`]);
-      const suites = Array.isArray(resp?.check_suites) ? resp.check_suites : Array.isArray(resp) ? resp : [];
-      const green = suites.filter((s) => s?.conclusion === "success" && (Number(s.latest_check_runs_count) > 0 || s.app?.slug === "github-actions"));
-      const pool = green.length ? green : suites.filter((s) => s?.conclusion === "success");
-      const preMerge = pool
-        .map((s) => ({ createdMs: Date.parse(s.created_at || ""), updatedMs: Date.parse(s.updated_at || "") }))
-        .filter((s) => Number.isFinite(s.createdMs) && Number.isFinite(s.updatedMs) && s.updatedMs >= s.createdMs && s.updatedMs <= pr.mergedMs + 60_000);
-      if (preMerge.length) {
-        // Use the final pre-merge green suite for CI green stamp, and max single-suite duration (avoids multi-hour gaps across reruns).
-        const latest = preMerge.reduce((best, cur) => (cur.updatedMs > best.updatedMs ? cur : best));
-        ciGreenMs = Math.min(latest.updatedMs, pr.mergedMs);
-        ciRunMs = Math.max(...preMerge.map((s) => s.updatedMs - s.createdMs));
+      const suites = fetchCheckSuitesForSha(repo, finalPr.headSha, ghJson);
+      for (const s of suites) {
+        const ms = Date.parse(s?.created_at || "");
+        if (Number.isFinite(ms) && ms <= finalPr.mergedMs && (headPushMs === null || ms < headPushMs)) {
+          headPushMs = ms;
+        }
       }
-    } catch { /* optional enrichment */ }
+      const preMergeSuccess = suites
+        .filter((s) => (!s?.status || s.status === "completed") && s?.conclusion === "success")
+        .map((s) => ({
+          suite: s,
+          createdMs: Date.parse(s.started_at || s.created_at || ""),
+          completedMs: Date.parse(s.completed_at || s.updated_at || ""),
+        }))
+        .filter(
+          (s) => Number.isFinite(s.createdMs)
+            && Number.isFinite(s.completedMs)
+            && s.completedMs >= s.createdMs
+            && s.completedMs <= finalPr.mergedMs,
+        );
+      const preferred = preMergeSuccess.filter(
+        ({ suite: s }) => Number(s.latest_check_runs_count) > 0 || s.app?.slug === "github-actions",
+      );
+      const preMerge = preferred.length ? preferred : preMergeSuccess;
+      if (preMerge.length) {
+        const latest = preMerge.reduce((best, cur) => (
+          cur.completedMs > best.completedMs
+          || (cur.completedMs === best.completedMs && (cur.completedMs - cur.createdMs) > (best.completedMs - best.createdMs))
+            ? cur
+            : best
+        ));
+        ciGreenMs = latest.completedMs;
+        ciRunMs = latest.completedMs - latest.createdMs;
+      }
+    } catch {
+      ghCheckSuitesUnavailable = true;
+    }
   }
-  return { firstCommitMs, ciRunMs, ciGreenMs };
+
+  let earliestHeadPushMs = earliestPr.number === finalPr.number ? headPushMs : null;
+  if (earliestPr.number !== finalPr.number && earliestPr.headSha) {
+    if (earliestPr.headSha === finalPr.headSha) {
+      earliestHeadPushMs = headPushMs;
+    } else {
+      try {
+        const suites = fetchCheckSuitesForSha(repo, earliestPr.headSha, ghJson);
+        for (const s of suites) {
+          const ms = Date.parse(s?.created_at || "");
+          if (Number.isFinite(ms) && ms <= earliestPr.mergedMs && (earliestHeadPushMs === null || ms < earliestHeadPushMs)) {
+            earliestHeadPushMs = ms;
+          }
+        }
+      } catch { /* optional enrichment */ }
+    }
+  }
+
+  const firstPushEventMs = fetchPrPushEventMs(repo, earliestPr, ghJson);
+  return { earliestHeadPushMs, firstPushEventMs, ciRunMs, ciGreenMs, ghCheckSuitesUnavailable };
 }
 
 function enumerateUtcDays(sinceMs, untilMs) {
@@ -613,17 +874,25 @@ export async function buildSpeedReport({
 
   const notes = [];
   const local = scanOrchestratorRoot(root);
+  const teamScope = resolveProductTeam(root, repo, local.dispatches);
 
   let linearProjects = [];
   if (linearJson) {
     const raw = readJsonSafe(linearJson);
     if (!raw) throw new Error(`failed to read --linear-json: ${linearJson}`);
-    linearProjects = normalizeLinearProjects(raw);
-  } else if (env.LINEAR_API_KEY) {
-    try {
-      linearProjects = await fetchLinearProjectsApi(sinceBound.iso, env.LINEAR_API_KEY, fetchImpl);
-    } catch (err) {
-      notes.push(`Linear API skipped (${err.message}); used local snapshots only.`);
+    linearProjects = filterLinearProjectsByTeam(normalizeLinearProjects(raw), teamScope);
+  } else if (typeof env.LINEAR_API_KEY === "string" && env.LINEAR_API_KEY.length > 0) {
+    const cleanKey = normalizeLinearApiKey(env.LINEAR_API_KEY);
+    if (!cleanKey) {
+      notes.push("Linear API skipped (LINEAR_API_KEY invalid); used local snapshots only.");
+    } else if (!teamScope) {
+      notes.push("Linear API skipped (no team/product found in --root config); used local snapshots only.");
+    } else {
+      try {
+        linearProjects = await fetchLinearProjectsApi(sinceBound.iso, cleanKey, fetchImpl, teamScope);
+      } catch (err) {
+        notes.push(`Linear API skipped (${formatSafeLinearError(err, env.LINEAR_API_KEY, cleanKey)}); used local snapshots only.`);
+      }
     }
   } else {
     notes.push("Linear API key not set; idea->package uses local orchestrator snapshots (pass --linear-json or set LINEAR_API_KEY to include un-dispatched projects).");
@@ -668,35 +937,42 @@ export async function buildSpeedReport({
     prsByIssue.get(key).push(pr);
   }
 
-  // Metric 2 & 4: match unique issues with a start stamp (DISPATCHED ledger/spawn or mono-package: start)
+  // Metric 2 & 4: match unique issues with a start stamp (DISPATCHED ledger line or mono-package: start)
   const tasks = [];
+  let ciUnavailableTasks = 0;
   for (const [issue, prs] of prsByIssue) {
     const dispatchMs = local.dispatches.get(issue) ?? null;
     const startRecordMs = startRecordByIssue.get(issue) ?? null;
     const startMs = dispatchMs ?? startRecordMs;
     if (startMs === null) continue;
     const sortedPrs = [...prs].sort((a, b) => a.mergedMs - b.mergedMs);
+    const earliestPr = [...sortedPrs].sort(
+      (a, b) => (Number.isFinite(a.createdMs) ? a.createdMs : a.mergedMs) - (Number.isFinite(b.createdMs) ? b.createdMs : b.mergedMs),
+    )[0];
     const finalPr = sortedPrs.at(-1);
     if (finalPr.mergedMs < startMs) continue;
 
-    const collector = local.collectorsByIssue.get(issue) || { firstStartedAt: null, rounds: [], ciWaits: [] };
-    const details = fetchPrTimingDetails(repo, finalPr, ghJson);
-
     const isDispatched = dispatchMs !== null;
+    const collector = isDispatched
+      ? (local.collectorsByIssue.get(issue) || { firstStartedAt: null, rounds: [], ciWaits: [] })
+      : { firstStartedAt: null, rounds: [], ciWaits: [] };
+    const details = isDispatched
+      ? fetchPrTimingDetails(repo, earliestPr, finalPr, ghJson)
+      : { earliestHeadPushMs: null, firstPushEventMs: null, ciRunMs: null, ciGreenMs: null, ghCheckSuitesUnavailable: false };
+    if (isDispatched && details.ghCheckSuitesUnavailable) ciUnavailableTasks += 1;
+
     const gateAckMs = isDispatched ? (local.gateAcks.get(issue) ?? null) : null;
     const validGateAckMs = gateAckMs !== null && gateAckMs >= startMs && gateAckMs <= finalPr.mergedMs ? gateAckMs : null;
 
-    // Earliest post-dispatch push signal (only for truly DISPATCHED tasks; package-start tasks wait in backlog)
-    const firstAdmittedMs = collector.rounds.reduce(
-      (min, r) => (r.admittedAt >= startMs && (min === null || r.admittedAt < min) ? r.admittedAt : min),
-      null,
-    );
+    // Real post-dispatch GitHub push time only (first PR head push / pushed event or PR creation; never local commits or review start)
     const earliestPrCreatedMs = sortedPrs.reduce(
-      (min, p) => (Number.isFinite(p.createdMs) && p.createdMs >= startMs && (min === null || p.createdMs < min) ? p.createdMs : min),
+      (min, p) => (Number.isFinite(p.createdMs) && p.createdMs >= startMs && p.createdMs <= finalPr.mergedMs && (min === null || p.createdMs < min) ? p.createdMs : min),
       null,
     );
-    const firstCommitPostStart = Number.isFinite(details.firstCommitMs) && details.firstCommitMs >= startMs ? details.firstCommitMs : null;
-    const pushCandidates = [earliestPrCreatedMs, firstCommitPostStart, firstAdmittedMs].filter(Number.isFinite);
+    const pushCandidates = isDispatched
+      ? [earliestPrCreatedMs, details.firstPushEventMs, details.earliestHeadPushMs]
+        .filter((ms) => Number.isFinite(ms) && ms >= startMs && ms <= finalPr.mergedMs)
+      : [];
     const firstPushMs = pushCandidates.length ? Math.min(...pushCandidates) : null;
 
     const finishedRounds = collector.rounds.filter((r) => Number.isFinite(r.doneAt) && r.doneAt >= r.admittedAt);
@@ -707,11 +983,8 @@ export async function buildSpeedReport({
       ? Math.max(...finishedRounds.map((r) => r.doneAt))
       : null;
 
-    const ciDurationMs = Number.isFinite(details.ciRunMs)
-      ? details.ciRunMs
-      : collector.ciWaits.length
-        ? collector.ciWaits.reduce((sum, w) => sum + (w.end - w.start), 0)
-        : null;
+    // Use only the final merged head's GitHub CI run; if GitHub is unreachable, leave unavailable instead of guessing from collector waits.
+    const ciDurationMs = Number.isFinite(details.ciRunMs) ? details.ciRunMs : null;
     const ciGreenMs = Number.isFinite(details.ciGreenMs) && details.ciGreenMs >= startMs && details.ciGreenMs <= finalPr.mergedMs
       ? details.ciGreenMs
       : null;
@@ -726,67 +999,80 @@ export async function buildSpeedReport({
       steps: {
         dispatchToGateAckMs: validGateAckMs !== null ? validGateAckMs - startMs : null,
         dispatchToFirstPushMs: isDispatched && firstPushMs !== null ? firstPushMs - startMs : null,
-        reviewRoundsMs,
-        reviewRoundCount: finishedRounds.length,
-        singleRoundMsList: finishedRounds.map((r) => r.doneAt - r.admittedAt),
-        ciGreenRunMs: ciDurationMs,
+        reviewRoundsMs: isDispatched ? reviewRoundsMs : null,
+        reviewRoundCount: isDispatched ? finishedRounds.length : 0,
+        singleRoundMsList: isDispatched ? finishedRounds.map((r) => r.doneAt - r.admittedAt) : [],
+        ciGreenRunMs: isDispatched ? ciDurationMs : null,
         firstPushToCiGreenMs: isDispatched && firstPushMs !== null && ciGreenMs !== null && ciGreenMs >= firstPushMs ? ciGreenMs - firstPushMs : null,
-        lastReviewToMergeMs: lastReviewDoneMs !== null && finalPr.mergedMs >= lastReviewDoneMs ? finalPr.mergedMs - lastReviewDoneMs : null,
-        ciGreenToMergeMs: ciGreenMs !== null && finalPr.mergedMs >= ciGreenMs ? finalPr.mergedMs - ciGreenMs : null,
+        lastReviewToMergeMs: isDispatched && lastReviewDoneMs !== null && finalPr.mergedMs >= lastReviewDoneMs ? finalPr.mergedMs - lastReviewDoneMs : null,
+        ciGreenToMergeMs: isDispatched && ciGreenMs !== null && finalPr.mergedMs >= ciGreenMs ? finalPr.mergedMs - ciGreenMs : null,
       },
     });
   }
   tasks.sort((a, b) => a.mergedAt.localeCompare(b.mergedAt));
 
   const dispatchedTasks = tasks.filter((t) => t.startSource === "DISPATCHED");
+  if (ciUnavailableTasks > 0) {
+    notes.push(`GitHub check-suites unreachable for ${ciUnavailableTasks}/${dispatchedTasks.length} dispatched task(s); CI green run and CI→merge marked unavailable.`);
+  }
   const prOpenToMergedMs = mergedPrs
     .filter((p) => Number.isFinite(p.createdMs) && p.mergedMs >= p.createdMs)
     .map((p) => p.mergedMs - p.createdMs);
+
+  const ciGreenRunSummary = summarizeMinutes(dispatchedTasks.map((t) => t.steps.ciGreenRunMs));
+  const ciGreenToMergeSummary = summarizeMinutes(dispatchedTasks.map((t) => t.steps.ciGreenToMergeMs));
+  const firstPushToCiGreenSummary = summarizeMinutes(dispatchedTasks.map((t) => t.steps.firstPushToCiGreenMs));
 
   const stepRows = [
     {
       id: "dispatch_to_gate_ack",
       label: "dispatch → gate-ack",
       atomic: true,
-      ...summarizeMinutes(tasks.map((t) => t.steps.dispatchToGateAckMs)),
+      ...summarizeMinutes(dispatchedTasks.map((t) => t.steps.dispatchToGateAckMs)),
     },
     {
       id: "dispatch_to_first_push",
       label: "dispatch → first push",
       atomic: true,
-      ...summarizeMinutes(tasks.map((t) => t.steps.dispatchToFirstPushMs)),
+      ...summarizeMinutes(dispatchedTasks.map((t) => t.steps.dispatchToFirstPushMs)),
     },
     {
       id: "review_rounds_total",
       label: "review rounds (total/task)",
       atomic: true,
-      ...summarizeMinutes(tasks.map((t) => t.steps.reviewRoundsMs)),
-      medianRounds: round1(percentile(tasks.filter((t) => t.steps.reviewRoundCount > 0).map((t) => t.steps.reviewRoundCount), 50)),
-      perRoundMedianMin: summarizeMinutes(tasks.flatMap((t) => t.steps.singleRoundMsList)).medianMin,
+      ...summarizeMinutes(dispatchedTasks.map((t) => t.steps.reviewRoundsMs)),
+      medianRounds: round1(percentile(dispatchedTasks.filter((t) => t.steps.reviewRoundCount > 0).map((t) => t.steps.reviewRoundCount), 50)),
+      perRoundMedianMin: summarizeMinutes(dispatchedTasks.flatMap((t) => t.steps.singleRoundMsList)).medianMin,
     },
     {
       id: "ci_green_run",
       label: "CI green (final head run)",
       atomic: true,
-      ...summarizeMinutes(tasks.map((t) => t.steps.ciGreenRunMs)),
+      ...ciGreenRunSummary,
+      unavailableCount: ciUnavailableTasks,
+      unavailable: ciGreenRunSummary.n === 0 && ciUnavailableTasks > 0,
     },
     {
       id: "last_review_to_merge",
       label: "last review → merge",
       atomic: true,
-      ...summarizeMinutes(tasks.map((t) => t.steps.lastReviewToMergeMs)),
+      ...summarizeMinutes(dispatchedTasks.map((t) => t.steps.lastReviewToMergeMs)),
     },
     {
       id: "ci_green_to_merge",
       label: "CI green → merge",
       atomic: true,
-      ...summarizeMinutes(tasks.map((t) => t.steps.ciGreenToMergeMs)),
+      ...ciGreenToMergeSummary,
+      unavailableCount: ciUnavailableTasks,
+      unavailable: ciGreenToMergeSummary.n === 0 && ciUnavailableTasks > 0,
     },
     {
       id: "first_push_to_ci_green",
       label: "first push → CI green (iteration span)",
       atomic: false,
-      ...summarizeMinutes(tasks.map((t) => t.steps.firstPushToCiGreenMs)),
+      ...firstPushToCiGreenSummary,
+      unavailableCount: ciUnavailableTasks,
+      unavailable: firstPushToCiGreenSummary.n === 0 && ciUnavailableTasks > 0,
     },
   ];
 
@@ -856,10 +1142,20 @@ export function formatMarkdownReport(report) {
   lines.push("| Step | Median | P90 | Sample | Notes |");
   lines.push("|---|---:|---:|---:|---|");
   for (const s of report.steps) {
-    const extra = s.id === "review_rounds_total" && s.n > 0
-      ? `median ${s.medianRounds} rounds, ${formatMinutes(s.perRoundMedianMin)}/round`
-      : s.atomic ? "" : "overlaps rounds + CI";
-    lines.push(`| ${s.label} | ${formatMinutes(s.medianMin)} | ${formatMinutes(s.p90Min)} | n=${s.n} | ${extra} |`);
+    const extraParts = [];
+    if (s.id === "review_rounds_total" && s.n > 0) {
+      extraParts.push(`median ${s.medianRounds} rounds, ${formatMinutes(s.perRoundMedianMin)}/round`);
+    } else if (!s.atomic) {
+      extraParts.push("overlaps rounds + CI");
+    }
+    if (s.unavailable) {
+      extraParts.push("unavailable (GitHub unreachable)");
+    } else if (s.unavailableCount > 0) {
+      extraParts.push(`${s.unavailableCount} unavailable (GitHub unreachable)`);
+    }
+    const medianCell = s.unavailable ? "unavailable" : formatMinutes(s.medianMin);
+    const p90Cell = s.unavailable ? "unavailable" : formatMinutes(s.p90Min);
+    lines.push(`| ${s.label} | ${medianCell} | ${p90Cell} | n=${s.n} | ${extraParts.join("; ")} |`);
   }
   lines.push("");
 
