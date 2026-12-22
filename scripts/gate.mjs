@@ -470,7 +470,13 @@ export function postCleanReason({ receipts = [], base, contractDigest, prRemarks
   if (!cleanReceipts.length) return { cleanHead: null, reason: null, cleanReceipts: [], escalatedIds: new Set() };
   const latestClean = cleanReceipts.at(-1), cleanHead = latestClean.head;
   const spentTotal = receipts.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.review?.spent === true).length;
-  if (spentTotal >= RECHECK_ROUND) return { cleanHead, reason: 'frozen', cleanReceipts, escalatedIds: new Set() };
+  const isCiOnlyFix = Boolean(prRemarks?.length) && prRemarks.every(item => item?.source === 'ci');
+  if (spentTotal >= RECHECK_ROUND) {
+    if (isCiOnlyFix && prRemarks.some(item => !remarkSettled(item, cleanReceipts, record, false))) {
+      return { cleanHead, reason: 'red-ci', cleanReceipts, escalatedIds: new Set() };
+    }
+    return { cleanHead, reason: 'frozen', cleanReceipts, escalatedIds: new Set() };
+  }
   const cleanHeads = [...new Set(cleanReceipts.map(receipt => receipt.head))];
   const latestSpent = sameScope
     .filter(receipt => receipt.review?.spent === true)
@@ -1429,12 +1435,17 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
   function workerFixed(prior, verified = workerVerified, dropCi = false) {
     const verdict = typeof verified === "object" && verified !== null ? verified : null;
     const passed = verdict ? verdict.ok === true : Boolean(verified);
-    if (strict || prior.onContract < 1 || !passed) return null;
-    // Never issue an unreviewed clean receipt for a new head once a clean head already exists.
+    if (prior.onContract < 1 || !passed) return null;
+    // Never issue an unreviewed clean receipt for a new head once a clean head already exists,
+    // except for a verified CI-only fix after the final recheck round (no 4th review round).
     const postClean = postCleanOf(prior, attemptReceipts);
-    if (postClean.cleanHead && !postClean.cleanReceipts.some(receipt => receipt.head === head)) return null;
+    const ciOnlyAfterCap = prior.spent >= RECHECK_ROUND && postClean.reason === 'red-ci' &&
+      Boolean(request.prRemarks?.length) && request.prRemarks.every(item => item?.source === 'ci');
+    if (strict && !ciOnlyAfterCap) return null;
+    if (postClean.cleanHead && !postClean.cleanReceipts.some(receipt => receipt.head === head) && !ciOnlyAfterCap) return null;
     // The attempt's last completed round, on any base: a newer base does not clear its blockers or successors.
-    const last = receiptHistory(request.evidenceRoot, request.pins.file).filter(receipt => receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true)
+    const sourceReceipts = request.pins ? receiptHistory(request.evidenceRoot, request.pins.file) : attemptReceipts;
+    const last = sourceReceipts.filter(receipt => receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true)
       .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1)?.review ?? null;
     const lastRecord = dropCi && hasOpenCi(last?.record) ? dropGreenCiFindings(last.record, loadHeadChecks(), head) : (last?.record ?? null);
     const older = leftover(lastRecord).filter(finding => finding.origin === 'pre-existing' || finding.outOfContract || isSeparateIssue(finding));

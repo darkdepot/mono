@@ -823,6 +823,17 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         receipt = await round(fourthWithOwner, 0, /pass: review clean-with-successors \(round 3 \(recheck-only\)\).*successor candidates: must-file .*Second leftover.*warning: review reached hard limit/);
         assert.equal(receipt.review.round, 3);
         assert.ok(reviewCalls(bin).length > calls);
+        // Regression (Astra #725): CI goes red after the final recheck round (round 3); a CI-only fix on a new green SHA is accepted without opening a 4th review round.
+        const ciFixHead = commit('export const ciFix = 1;\n'), callsBeforeCiFix = reviewCalls(bin).length;
+        const ciRemark = { id: 'ci:validate', source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: validate', body: 'validate: FAILURE', urgent: false, head: fourth };
+        const redCiFix = { ...at(ciFixHead, 1), prRemarks: [ciRemark], workerVerification: { head: ciFixHead, exitCode: 1 } };
+        assert.equal(call(redCiFix).status, 1, 'a red CI-only fix after round 3 is still refused');
+        const greenCiFix = { ...at(ciFixHead, 2), prRemarks: [ciRemark], workerVerification: { head: ciFixHead, exitCode: 0 } };
+        assert.equal(call(greenCiFix).status, 2, 'green CI-only fix after round 3 publishes without hitting postCleanFreeze or round-limit refusal');
+        const ciFixReceipt = await round(greenCiFix, 0, /pass: review clean-with-successors \(round 3 \(recheck-only\)\)/);
+        assert.equal(ciFixReceipt.head, ciFixHead);
+        assert.equal(ciFixReceipt.review.spent, false, 'CI-only fix after final recheck spends no new review round');
+        assert.equal(reviewCalls(bin).length, callsBeforeCiFix, 'CI-only fix after final recheck invokes zero reviewer LLM calls');
         const url = 'https://linear.app/darkdepot/issue/MONO-999/x#comment-2';
         recordTaskChange(path.dirname(pinsFile), url, `Изменение задачи: ${url}\nNarrow: only input.mjs.`);
         const fifth = commit('export const five = 5;\n'), callsAtCap = reviewCalls(bin).length;
