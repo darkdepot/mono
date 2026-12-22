@@ -2058,7 +2058,7 @@ async function runPreapplyAE12(t, { refusalsOnly }) {
       write(backupGate, originalGate);
       write(gate, `import fs from "node:fs"; import {isMain} from "./runtime.mjs"; export * from "./gate-preapply-backup.mjs";
 if (isMain(import.meta.url)) {
-  fs.appendFileSync(${JSON.stringify(ledgerFile)}, ${JSON.stringify(concurrentLine + "\\n")});
+  fs.appendFileSync(${JSON.stringify(ledgerFile)}, ${JSON.stringify(concurrentLine + "\n")});
   console.log("gate start: fail: injected-concurrent-refusal");
   process.exit(1);
 }
