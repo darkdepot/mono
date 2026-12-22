@@ -187,7 +187,7 @@ async function reviewSmallFixFixture(root, scratch, { blocker = false } = {}) {
       const verdicts = context.findings.map(({ id, title }) => {
         const [, mergeKey, danger, dangerCase = null] = cases.find(row => row[0] === title);
         return { id, mergeKey, danger, dangerCase, dangerReason: "Fixture danger decision", reason: "Fixture provenance",
-          outcome: ["closed", "rejected"].includes(title) ? "rejected" : "confirmed", weight: "P1", origin: "pre-existing",
+          outcome: ["closed", "rejected"].includes(title) ? "rejected" : "confirmed", weight: "P1", origin: title === "blocked" ? "introduced" : "pre-existing",
           closed: title === "closed", outOfContract: false, riskRaised: false, newEvidence: false };
       });
       return { response: { completed: true, verdicts } };
