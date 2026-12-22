@@ -1868,14 +1868,14 @@ test('watcher shares configured clocks and bounds wait continuation after consum
   const silence = (seconds, now = Date.now()) => { const past = new Date(now - seconds * 1000); fs.utimesSync(log, past, past); };
   try {
     const defaultClock = run(process.execPath, ['scripts/watch-workers.mjs', '--root', root, '--stall-sec', '90', '--once'], checkout);
-    assert.notEqual(defaultClock.status, 0); assert.match(defaultClock.stderr, /ackWaitSec.*effective.*stall/i);
+    assert.equal(defaultClock.status, 0, defaultClock.stderr);
     write(config, { orchestration: { delivery: { stallSec: 150, ackWaitSec: 500, pollSec: 10 } } });
     write(log, events.slice(0, 3).map(e => JSON.stringify(e)).join('\n') + '\n'); registry();
     write(path.join(root, 'control.json'), { state: 'active' }); write(ackFile, ack);
     const pendingNow = Date.now();
     silence(400, pendingNow);
     const pending = pass(watch([], pendingNow)); assert.match(pending.stderr, /stall-sec=150/); assert.doesNotMatch(pending.stdout, /EVENT:(stall|dead)/);
-    const incompatible = watch(['--stall-sec', '120'], pendingNow); assert.notEqual(incompatible.status, 0); assert.match(incompatible.stderr, /ackWaitSec.*effective.*stall/i);
+    const widerAck = watch(['--stall-sec', '120'], pendingNow); assert.equal(widerAck.status, 0, widerAck.stderr);
     write(config, { orchestration: { delivery: { stallSec: 120, ackWaitSec: 420, pollSec: 10 } } });
     const warnNow = Date.now();
     silence(481, warnNow);

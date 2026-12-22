@@ -767,7 +767,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     write(path.join(snapshot, "project-brief.md"), "# Fixture\nBrief\n"); write(path.join(snapshot, "prd.md"), fixture("cheap-waves-prd.md")); write(path.join(snapshot, "tech-spec.md"), fixture("cheap-waves-spec.md"));
     const legacyGates = path.join(scratch, "legacy-gates.json");
     write(legacyGates, ["pack identity gate", "snapshot package context", "approval plus mono:review handoff findings", "5-field context seam"]);
-    const command = path.join(runtime, "orchestrator/dispatch.mjs"), options = ["--issue", "MONO-999", "--root", root, "--config", config, "--snapshot", snapshot, "--handshake", "wait", "--gates", legacyGates, "--worker-writable-roots", writable];
+    const command = path.join(runtime, "orchestrator/dispatch.mjs"), options = ["--issue", "MONO-999", "--root", root, "--config", config, "--snapshot", snapshot, "--handshake", "wait", "--worker-writable-roots", writable];
     await t.test('dispatch rejects control inputs from worker grants before registering attempts', () => {
       const denied = path.join(temp, 'control.json');
       write(denied, [temp]);
@@ -1158,7 +1158,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
         openHostRun(priorEvidence, id, priorPins);
       } finally { atomicJson(registryFile, originalRegistry); }
     });
-    const launched = JSON.parse(pass(run(process.execPath, [command, ...options]))); livePid = processes.track(launched.pid);
+    const launched = JSON.parse(pass(run(process.execPath, [command, ...options, "--gates", legacyGates]))); livePid = processes.track(launched.pid);
     assert.equal(fs.existsSync(path.join(scratch, "prior-evidence/verification", `preflight-collect-${"a".repeat(40)}-1.running`)), false,
       "publishing the next attempt settles the retired attempt's marker");
     const registry = readJson(path.join(root, "workers.json")), entry = registry["MONO-999"];
