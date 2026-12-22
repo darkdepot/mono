@@ -232,12 +232,12 @@ test('MONO-1088: crash after pointer switch and before readyAt recovers cleanly 
   });
   assert.equal(crashed.status, 137, crashed.stderr);
 
-  // Confirm post-crash broken state: halt:true, entry locked, op open without readyAt!
-  assert.equal(readJson(path.join(f.root, 'control.json')).halt, true);
+  // Confirm post-crash state: op open without readyAt, while MONO-1090 leaves control.json unhalted and Workbench entry unlocked!
+  assert.notEqual(readJson(path.join(f.root, 'control.json')).halt, true);
   assert.equal(readOperation(f.root)?.readyAt, null);
-  assert.equal(checkOperationEntryBan(f.root, { home: f.home, readClock: () => makeClock(201) }).blocked, true);
+  assert.equal(checkOperationEntryBan(f.root, { home: f.home, readClock: () => makeClock(201) }).blocked, false);
 
-  // 4. Recovery restart of the same update request finishes finalization: working v1.2.0, halt cleared, entry unlocked!
+  // 4. Recovery restart of the same update request finishes finalization: working v1.2.0, control untouched, entry open!
   const recovered = await runBackgroundUpdate({ root: f.root, requestId: r12.requestId, home: f.home, env: f.env }, {
     ...commonOverrides, readClock: () => makeClock(202),
   });
@@ -371,4 +371,102 @@ test('MONO-1088: --commit validated for --source and --repo, monotonic sequence,
   assert.throws(() => normalizeUpdateRequest({ tag: 'v1.0.0', commit: 'short', root: f.root }, { home: f.home }), /SHA/);
   assert.equal(formatUpdateSummary({ state: 'active', version: '0.76.0', codexDeferred: false }), 'Mono обновлён до 0.76.0');
   assert.ok(updateLabelFor(f.root, 'upd-1').startsWith('com.darkdepot.mono.update.'));
+});
+
+test('MONO-1090: newer request B arriving while live operation A runs stays queued (no bootout) and installs automatically once A finishes', async t => {
+  const f = makeWorkspace(t, 'mono-1090-drain-');
+  const launchCalls = [];
+  const mockLaunchctl = args => { launchCalls.push(args); return { ok: true, status: 0, stdout: '', stderr: '' }; };
+
+  // Part 1: Request B (v1.2.0) arrives while live operation A (v1.1.0) is in progress.
+  // B gets state='waiting' without being booted out, and once A finishes, B is installed automatically!
+  const reqA = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env }, { platform: 'darwin', uid: 501, launchctl: mockLaunchctl });
+  let releaseA;
+  let aStarted;
+  const aStartedPromise = new Promise(resolve => { aStarted = resolve; });
+  const aGate = new Promise(resolve => { releaseA = resolve; });
+  const installedTags = [];
+
+  const runAPromise = runBackgroundUpdate({ root: f.root, requestId: reqA.requestId, home: f.home, env: f.env }, {
+    uid: 501,
+    launchctl: mockLaunchctl,
+    readClock: () => makeClock(100),
+    installPack: async input => {
+      installedTags.push(input.tag);
+      if (input.tag === f.v11.tag) {
+        // Simulate live active operation belonging to A (own PID is alive!).
+        createOperation(f.root, {
+          tag: f.v11.tag, version: '1.1.0', sha: f.v11.sha, mode: 'work',
+          productsRoot: path.dirname(f.root), profiles: ['.claude'], bootUuid: BOOT_A,
+          installer: { pid: process.pid, procStart: 'T1', processGroup: process.pid },
+          currentBootUuid: BOOT_A, home: f.home,
+        });
+        aStarted();
+        await aGate;
+        // Close A's operation cleanly before returning installed.
+        const op = readOperation(f.root);
+        if (op) {
+          fs.unlinkSync(path.join(f.root, 'workbench/operation.json'));
+        }
+        return { code: 0, outcome: 'installed', sha: f.v11.sha, places: [{ kind: 'claude', place: f.claude, expected: '1.1.0', actual: '1.1.0', verified: true, folders: [] }] };
+      }
+      return { code: 0, outcome: 'installed', sha: input.commit ?? f.v12.sha, places: [{ kind: 'claude', place: f.claude, expected: input.tag.slice(1), actual: input.tag.slice(1), verified: true, folders: [] }] };
+    },
+  });
+
+  await aStartedPromise;
+  // Enqueue B while A is live and run B's publisher concurrently: B must NOT close A and must NOT bootout itself!
+  const reqB = enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env }, { platform: 'darwin', uid: 501, launchctl: mockLaunchctl });
+  launchCalls.length = 0;
+  const runBWhileA = await runBackgroundUpdate({ root: f.root, requestId: reqB.requestId, home: f.home, env: f.env }, {
+    uid: 501,
+    launchctl: mockLaunchctl,
+    readClock: () => makeClock(101),
+    installPack: async () => { throw new Error('B must wait for live A, not run concurrently'); },
+  });
+  assert.equal(runBWhileA.state, 'waiting');
+  assert.equal(launchCalls.some(c => c[0] === 'bootout' && String(c[1]).endsWith(reqB.label)), false, 'waiting request B must NEVER be booted out');
+  assert.ok(readOperation(f.root), 'B must NOT close live operation A');
+
+  // Now release A: A finishes v1.1.0 and AUTOMATICALLY drains & installs B (v1.2.0) with zero owner action!
+  releaseA();
+  const resA = await runAPromise;
+  assert.equal(resA.code, 0, JSON.stringify(resA));
+  assert.deepEqual(installedTags, [f.v11.tag, f.v12.tag], 'A finishes and automatically installs queued waiting request B');
+  assert.equal(readBackgroundUpdateStatus(f.root, reqA.requestId).state, 'active');
+  assert.equal(readBackgroundUpdateStatus(f.root, reqB.requestId).state, 'active');
+  assert.equal(readJson(updateActivePath(f.root)).requestId, reqB.requestId);
+  assert.equal(readJson(updateActivePath(f.root)).version, '1.2.0');
+
+  // Part 2: When both B2 (v1.2.0) and newer C (v1.3.0) queue up during a live operation (v1.1.0),
+  // B2 is superseded and C is installed automatically when the live operation finishes.
+  const f2 = makeWorkspace(t, 'mono-1090-drain2-');
+  const reqD = enqueueBackgroundUpdate({ root: f2.root, repo: f2.repo, config: f2.config, tag: f2.v11.tag, commit: f2.v11.sha, home: f2.home, env: f2.env }, { launchMode: 'none' });
+  const drainedTags = [];
+  let releaseD, dStarted;
+  const dStartedPromise = new Promise(resolve => { dStarted = resolve; });
+  const dGate = new Promise(resolve => { releaseD = resolve; });
+  const runDPromise = runBackgroundUpdate({ root: f2.root, requestId: reqD.requestId, home: f2.home, env: f2.env }, {
+    readClock: () => makeClock(200),
+    installPack: async input => {
+      drainedTags.push(input.tag);
+      if (drainedTags.length === 1) {
+        dStarted();
+        await dGate;
+      }
+      return { code: 0, outcome: 'installed', sha: input.commit ?? f2.v13.sha, places: [{ kind: 'claude', place: f2.claude, expected: input.tag.slice(1), actual: input.tag.slice(1), verified: true, folders: [] }] };
+    },
+  });
+  await dStartedPromise;
+  const reqMid = enqueueBackgroundUpdate({ root: f2.root, repo: f2.repo, config: f2.config, tag: f2.v12.tag, commit: f2.v12.sha, home: f2.home, env: f2.env }, { launchMode: 'none' });
+  const reqNewest = enqueueBackgroundUpdate({ root: f2.root, repo: f2.repo, config: f2.config, tag: f2.v13.tag, commit: f2.v13.sha, home: f2.home, env: f2.env }, { launchMode: 'none' });
+  assert.notEqual(reqMid.requestId, reqD.requestId);
+  assert.notEqual(reqNewest.requestId, reqMid.requestId);
+  releaseD();
+  await runDPromise;
+  assert.deepEqual(drainedTags, [f2.v11.tag, f2.v13.tag]);
+  assert.equal(readBackgroundUpdateStatus(f2.root, reqMid.requestId).state, 'superseded');
+  assert.equal(readBackgroundUpdateStatus(f2.root, reqNewest.requestId).state, 'active');
+  assert.equal(readJson(updateActivePath(f2.root)).requestId, reqNewest.requestId);
+  assert.equal(readJson(updateActivePath(f2.root)).version, '1.3.0');
 });

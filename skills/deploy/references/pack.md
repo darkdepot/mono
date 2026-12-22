@@ -9,7 +9,7 @@ Release PR: [Claude launch](../../../references/qa-claude-launch.md) or
 Update via `scripts/pack-update.mjs enqueue` per `references/install.md` (background launchd; Codex deferred while ChatGPT runs).
 Pass full `packResult` after cache/fresh checks for Claude profiles and Codex.
 Mono checks Workbench profiles, private checks, Plugin Updates, tag merge -> «выкатили и проверили».
-On `waiting`/`collecting` (`open: true`), repeat `outcome`, do not close.
+On `waiting` (`open: true`), repeat `outcome`, do not close.
 Refusal/mismatch -> `stopped` (open); `rolled-back` -> «откатили».
 
 ## Release closeout

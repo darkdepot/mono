@@ -243,8 +243,9 @@ test('T4.1: Single machine operation record (linkSync), concurrent refusal in ev
   assert.equal(first.operation.locksTaken, false);
   assert.throws(() => updateOperation(root, 'op-wrong-id', op => { op.phase = 'locks'; }), /не совпадает номер операции/);
 
-  // 2. Concurrent second launch fails with open operation ID in EVERY active phase without changing disk.
-  for (const phase of ['waiting', 'locks', 'replace', 'pointer', 'rollback', 'collecting']) {
+  // 2. Concurrent second launch fails with open operation ID in EVERY active phase without changing disk;
+  //    MONO-1090 auto-closes leftover `collecting` operations so the next update proceeds.
+  for (const phase of ['waiting', 'locks', 'replace', 'pointer', 'rollback']) {
     updateOperation(root, 'op-live-1', op => { op.phase = phase; });
     const beforeBytes = fs.readFileSync(operationPath(root), 'utf8');
     assert.throws(
@@ -502,7 +503,7 @@ test('T4.2: U5 operation boundary (live busy chat, growing subagent, dead non-ho
   assert.equal(dupEffect.ok, false);
   assert.equal(dupEffect.secondEffect, true);
 
-  // 5. U3 hold blocks ALL affected chats (even adopted ones!) with exact refusal guidance.
+  // 5. MONO-1090: U3 hold hook always allows (no blocking live chats).
   const packDir = path.join(tmp, 'pack');
   fs.mkdirSync(packDir, { recursive: true });
   const readyObj = { mode: 'work', version: '1.2.0', packRoot: packDir, packRoots: { claude: packDir } };
@@ -524,8 +525,7 @@ test('T4.2: U5 operation boundary (live busy chat, growing subagent, dead non-ho
     hook_event_name: 'PreToolUse', session_id: 'busy-orch', cwd: product,
     transcript_path: busyJournal, tool_name: 'Bash', tool_use_id: 'tu-hold', tool_input: { command: 'ls' },
   }));
-  assert.equal(holdVerdict.allow, false);
-  assert.match(holdVerdict.reason, /переключение публикации/u);
+  assert.equal(holdVerdict.allow, true);
   assert.match(U3_REFUSAL_GUIDANCE, /Закончи ход, переход продолжится сам, владельцу ничего не пересказывай/u);
 });
 
@@ -637,15 +637,13 @@ test('T4.3: U11 pre/post selection (Probe 25 exact boundary, new PID same Claude
   assert.equal(beforeVerify.mismatch, true);
   assert.ok(beforeVerify.unexpected.some(u => u.claudeId === 'opened-before'));
 
-  // U11 entry ban: open during waiting, blocked from first lock until readyAt, open after readyAt.
+  // MONO-1090: Operation entry ban is always open.
   const op = createOperation(root, { id: 'op-ban-1', tag: 'v1.2.0', version: '1.2.0', sha: 'a'.repeat(40), isPidAlive: () => true }).operation;
-  assert.equal(checkOperationEntryBan(root).blocked, false, 'waiting phase must NOT block role entry');
+  assert.equal(checkOperationEntryBan(root).blocked, false);
   updateOperation(root, op.id, d => { d.locksTaken = true; d.phase = 'locks'; });
-  assert.equal(checkOperationEntryBan(root).blocked, true, 'first lock before pause MUST block role entry');
-  updateOperation(root, op.id, d => { d.outcome = 'installed'; d.phase = 'ready'; });
-  assert.equal(checkOperationEntryBan(root).blocked, true, 'after pause release but before readyAt MUST still block role entry');
+  assert.equal(checkOperationEntryBan(root).blocked, false);
   updateOperation(root, op.id, d => { d.readyAt = new Date().toISOString(); d.locksTaken = false; });
-  assert.equal(checkOperationEntryBan(root).blocked, false, 'after readyAt role entry opens');
+  assert.equal(checkOperationEntryBan(root).blocked, false);
 });
 
 test('T4.4: Probe 41 (pub 0 RENAME_SWAP intact reserve, missing/tampered fallback, foreign live pointer) and end-to-end work rollback as publication N+1', async t => {
@@ -888,34 +886,21 @@ test('T4.5: U6 in-chat adapter recovery (60s active time with sleep/unload rules
   assert.equal(retryOk.ok, true);
   assert.deepEqual(retryOk.value, { id: 'P-MONO-421' });
 
-  // 8. Incomplete rollback («возврат не завершён»): continues via adapter while sha256 intact; tampering closes chat with reason (Н4)!
+  // 8. Adapter integrity verification detects tampered adapter files; MONO-1090 U3 hook stays allow-all.
   const incOp = { ...baseOp, outcome: 'rollback-incomplete', holdU3: true };
   atomicJson(operationPath(root), incOp);
   installBoundaryScript(root, path.join(REPO_ROOT, 'scripts'));
-  const incAllowed = evaluateBoundary({
-    root, monoRoot: root, profile: 'claude', configDir: claude, mode: 'work',
-    expectedSid: 'work-chat-1', home, checkAlive: false, packRoot: packCopy,
-  }, JSON.stringify({
-    hook_event_name: 'PreToolUse', session_id: 'work-chat-1', cwd: product,
-    transcript_path: jFile, tool_name: 'Bash', tool_use_id: 'tu-inc-1', tool_input: { command: 'ls' },
-  }));
-  assert.equal(incAllowed.allow, true);
-  assert.equal(incAllowed.adapterRecovery, true);
-  assert.equal(incAllowed.trigger, 'rollback-incomplete');
-
-  // Tamper one adapter file -> verifyAdapterIntegrity fails & boundary closes chat with explicit reason!
+  assert.equal(verifyAdapterIntegrity(packCopy, adapterHashes).ok, true);
   fs.appendFileSync(path.join(packCopy, ADAPTER_RELATIVE_FILES[0]), '\n// tampered\n');
   assert.equal(verifyAdapterIntegrity(packCopy, adapterHashes).ok, false);
-  const incTampered = evaluateBoundary({
+  const incHook = evaluateBoundary({
     root, monoRoot: root, profile: 'claude', configDir: claude, mode: 'work',
     expectedSid: 'work-chat-1', home, checkAlive: false, packRoot: packCopy,
   }, JSON.stringify({
     hook_event_name: 'PreToolUse', session_id: 'work-chat-1', cwd: product,
     transcript_path: jFile, tool_name: 'Bash', tool_use_id: 'tu-inc-2', tool_input: { command: 'ls' },
   }));
-  assert.equal(incTampered.allow, false);
-  assert.equal(incTampered.adapterCorrupt, true);
-  assert.match(incTampered.reason, /sha256/u);
+  assert.equal(incHook.allow, true);
 });
 
 test('T4.6: Probe-root baseline isolation, controlled fault U9 vs probe termination, and U25 handover failure without work rollback', async t => {
@@ -929,7 +914,8 @@ test('T4.6: Probe-root baseline isolation, controlled fault U9 vs probe terminat
 
   const workReadyShaBefore = shaFile(workReadyFile);
   const workPubShaBefore = shaFile(workPubFile);
-  const workEntryBefore = JSON.stringify(JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks.PreToolUse.find(e => isTaggedU3Entry(e, 'work')));
+  // MONO-1090: work install injects no U3 PreToolUse hook into settings.json.
+  assert.equal(JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks?.PreToolUse?.some(e => isTaggedU3Entry(e, 'work')) ?? false, false);
 
   // Reserve two probe chats (one per profile) and prepare a read-only baseline copy inside probe root `u9fault`.
   const pRoot = probeRootFor(f.home, 'u9fault');
@@ -1000,10 +986,6 @@ test('T4.6: Probe-root baseline isolation, controlled fault U9 vs probe terminat
   // Work installation artifacts MUST be byte-for-byte identical throughout!
   assert.equal(shaFile(workReadyFile), workReadyShaBefore);
   assert.equal(shaFile(workPubFile), workPubShaBefore);
-  assert.equal(
-    JSON.stringify(JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks.PreToolUse.find(e => isTaggedU3Entry(e, 'work'))),
-    workEntryBefore,
-  );
   assert.equal(JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).customForeignKey, 'keep-me');
   assert.equal(JSON.parse(fs.readFileSync(depotSettingsFile, 'utf8')).customForeignKey, 'keep-me');
 
@@ -1024,10 +1006,9 @@ test('T4.6: Probe-root baseline isolation, controlled fault U9 vs probe terminat
   assert.equal(term.terminated, true);
   assert.deepEqual(term.isolated, ['cl-t1']);
   assert.equal(readTestRegistry(f.root).entries.find(e => e.claudeId === 'cl-t1').isolated, true);
-  // U12 delivery ban MUST stay because cl-t1 has no completion receipt yet, while probe:termtest entry is gone & work entry intact!
+  // U12 delivery ban MUST stay because cl-t1 has no completion receipt yet, while probe:termtest entry is gone!
   const hooksAfterTerm = JSON.parse(fs.readFileSync(claudeSettingsFile, 'utf8')).hooks.PreToolUse;
   assert.ok(!hooksAfterTerm.some(e => isTaggedU3Entry(e, 'probe:termtest')));
-  assert.ok(hooksAfterTerm.some(e => isTaggedU3Entry(e, 'work')));
   assert.ok(hooksAfterTerm.some(e => isU12DeliveryBanEntry(e)));
 
   // --- U25 handover error: broken manifest gives closed refusal without work rollback ---
@@ -1055,7 +1036,7 @@ test('T4.6: Probe-root baseline isolation, controlled fault U9 vs probe terminat
   assert.equal(shaFile(workPubFile), workPubShaBefore);
 });
 
-test('T4.7: Astra round-1 regressions (#1-#7): pidOverride liveness, chat B arriving during U5 wait, automatic collecting closeout, cross-version rollback adapter, pre-T4 probe baseline, target pack roles version, and detached missing-tag error', async t => {
+test('T4.7: Astra round-1 regressions (#1, #5-#7, r2 #2): pidOverride liveness, pre-T4 probe baseline, target pack roles version, and detached missing-tag error', async t => {
   const f = makeFakeEnv(t, 'mono-t4-r1-');
 
   // Install v1.1.0 first so we have a working base.
@@ -1080,110 +1061,7 @@ test('T4.7: Astra round-1 regressions (#1-#7): pidOverride liveness, chat B arri
     checkAlive: true, isPidAlive: pid => pid === 61001, pidOverride: selA.sessions[0].pid,
   });
   assert.equal(chkWithPid.alive, true, '#1: pidOverride must not mark live process as dead');
-  assert.equal(chkWithPid.holding, true, '#1: live chat running Agent must hold U5');
-
-  // #2: While installer waits for chat A, chat B acquires orchestrator role & starts an Agent call ->
-  // re-check under locks catches chat B, releases locks/holdU3, and waits for B to finish before installing!
-  let chatBFinishedBeforeInstall = false;
-  let chatBCreated = false;
-  let chatBJournal = null;
-  const livePids = new Set([61001, 61002]);
-  const r2Promise = f.runInstall('v1.2.0', {
-    checkLiveClaudeAlive: true,
-    isPidAlive: pid => livePids.has(pid),
-    u5PollIntervalMs: 25,
-    onU5Report: null,
-  });
-  // Let poll 1 run on chat A, then finish chat A AND simultaneously spawn busy chat B!
-  await new Promise(resolve => setTimeout(resolve, 60));
-  chatBJournal = writeJournal(f.claude, f.product, 'chat-b-late', [
-    { type: 'user', sessionId: 'chat-b-late', cwd: f.product, timestamp: new Date().toISOString(), message: { content: 'веди проекты Mono' } },
-    { type: 'assistant', sessionId: 'chat-b-late', cwd: f.product, timestamp: new Date().toISOString(), message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu-b1', name: 'Agent', input: { prompt: 'late-busy' } }] } },
-  ]);
-  writeSessionFile(f.claude, 61002, { sessionId: 'chat-b-late', cwd: f.product, procStart: Date.now(), version: '2.1.300' });
-  chatBCreated = true;
-  appendJournal(chatAJournal, [
-    { type: 'user', sessionId: 'chat-a-live', cwd: f.product, timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_result', tool_use_id: 'tu-a1', content: 'done' }] } },
-    { type: 'assistant', sessionId: 'chat-a-live', cwd: f.product, timestamp: new Date().toISOString(), message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done A' }] } },
-  ]);
-  // Wait 120ms while chat B is still busy -> install MUST NOT finish yet!
-  await new Promise(resolve => setTimeout(resolve, 120));
-  assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.1.0', '#2: install must NOT switch while late chat B is busy');
-  // Now finish chat B's turn -> install completes!
-  chatBFinishedBeforeInstall = true;
-  appendJournal(chatBJournal, [
-    { type: 'user', sessionId: 'chat-b-late', cwd: f.product, timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_result', tool_use_id: 'tu-b1', content: 'done B' }] } },
-    { type: 'assistant', sessionId: 'chat-b-late', cwd: f.product, timestamp: new Date().toISOString(), message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done B' }] } },
-  ]);
-  const r2 = await r2Promise;
-  assert.equal(chatBCreated && chatBFinishedBeforeInstall, true);
-  assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
-
-  // #3: Before all open chats adopt, operation stays in `collecting` and blocks next install;
-  // once both chat A and chat B complete recordAdoption (NO manual markOperationCollected!),
-  // collecting closes automatically and the next install succeeds!
-  const blockedWhileCollecting = await f.runInstall('v1.3.0', { checkLiveClaudeAlive: true, isPidAlive: pid => livePids.has(pid) });
-  assert.equal(blockedWhileCollecting.outcome, 'stopped');
-  assert.match(blockedWhileCollecting.reason, /фаза collecting/u);
-
-  const pub2 = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
-  for (const [cid, jf] of [['chat-a-live', chatAJournal], ['chat-b-late', chatBJournal]]) {
-    const u4 = readU4Bundle(f.root, pub2.number, 'claude', cid);
-    assert.ok(u4, 'U4 bundle must exist for ' + cid);
-    const files = [u4.list.file, ...u4.rules.map(r => r.file), u4.role.file];
-    for (let i = 0; i < files.length; i++) {
-      const tid = `tu-adopt-${cid}-${i}`;
-      appendJournal(jf, [
-        { type: 'assistant', sessionId: cid, cwd: f.product, timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_use', id: tid, name: 'Read', input: { file_path: files[i] } }] } },
-        { type: 'user', sessionId: cid, cwd: f.product, timestamp: new Date().toISOString(), toolUseResult: { file: { filePath: files[i], content: fs.readFileSync(files[i], 'utf8') } }, message: { content: [{ type: 'tool_result', tool_use_id: tid, content: 'ok' }] } },
-      ]);
-    }
-    recordAdoption({ root: f.root, publication: pub2, profile: 'claude', claudeId: cid, journalFile: jf });
-    appendJournal(jf, [
-      { type: 'assistant', sessionId: cid, cwd: f.product, timestamp: new Date().toISOString(), message: { stop_reason: 'end_turn', content: [{ type: 'text', text: '<!-- linear:status:quiet -->' }] } },
-    ]);
-  }
-  assert.equal(readOperation(f.root), null, '#3: completing all adoptions must automatically close collecting operation');
-
-  // #4: Cross-version rollback adapter verification: modify old v1.2.0 pack copy so its adapter file differs from
-  // the new installer's staged adapter; rollback pub #3 -> evaluateBoundary after 60s MUST verify staged adapter
-  // (NOT old publication.packRoots) and allow intact adapter, then deny when staged adapter is tampered!
-  atomicJson(path.join(f.tmp, 'fault.json'), { failRef: 'v1.3.0', failProfile: '.claude-depot' });
-  const r3 = await f.runInstall('v1.3.0', {
-    checkLiveClaudeAlive: true,
-    isPidAlive: pid => livePids.has(pid),
-    readClock: () => makeClock(100),
-    keepOpenForCollection: true,
-  });
-  assert.equal(r3.outcome, 'rolled-back', JSON.stringify(r3));
-  const opRb = readOperation(f.root);
-  assert.ok(opRb?.adapterPackRoot, '#4: operation must record staged adapterPackRoot');
-  // Simulate old version's pack having different script bytes than the new release's adapter!
-  const oldPackDir = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).packRoots.claude;
-  fs.appendFileSync(path.join(oldPackDir, ADAPTER_RELATIVE_FILES[0]), '\n// old-version-diff\n');
-  const adapterOkAfterRollback = evaluateBoundary({
-    root: f.root, monoRoot: f.root, profile: 'claude', configDir: f.claude, mode: 'work',
-    expectedSid: 'chat-a-live', home: f.home, checkAlive: false,
-    currentClock: makeClock(200),
-  }, JSON.stringify({
-    hook_event_name: 'PreToolUse', session_id: 'chat-a-live', cwd: f.product,
-    transcript_path: chatAJournal, tool_name: 'Bash', tool_use_id: 'tu-adp-ok', tool_input: { command: 'ls' },
-  }));
-  assert.equal(adapterOkAfterRollback.allow, true, '#4: intact staged adapter must pass even when rolled-back pack differs: ' + JSON.stringify(adapterOkAfterRollback));
-  assert.equal(adapterOkAfterRollback.adapterRecovery, true);
-  // Tamper the staged adapter -> must deny with adapterCorrupt!
-  fs.appendFileSync(path.join(opRb.adapterPackRoot, ADAPTER_RELATIVE_FILES[0]), '\n// tampered-staged\n');
-  const adapterTampered = evaluateBoundary({
-    root: f.root, monoRoot: f.root, profile: 'claude', configDir: f.claude, mode: 'work',
-    expectedSid: 'chat-a-live', home: f.home, checkAlive: false,
-    currentClock: makeClock(200),
-  }, JSON.stringify({
-    hook_event_name: 'PreToolUse', session_id: 'chat-a-live', cwd: f.product,
-    transcript_path: chatAJournal, tool_name: 'Bash', tool_use_id: 'tu-adp-bad', tool_input: { command: 'ls' },
-  }));
-  assert.equal(adapterTampered.allow, false);
-  assert.equal(adapterTampered.adapterCorrupt, true);
-  closeOperation(f.root, opRb.id, { outcome: 'rolled-back', collected: true, removeActiveFile: true });
+  assert.equal(chkWithPid.holding, true, '#1: live chat running Agent must hold');
 
   // #5 & #6: prepareProbeBaseline on an older pre-T4 release (WITHOUT workbench-operation.mjs AND with version 1.1.0)
   // succeeds cleanly AND builds roles/version 1.1.0 from the target baseline pack (NOT running installer's version)!
@@ -1338,82 +1216,6 @@ syncBuiltinESMExports();
   assert.equal(finalStatus.open, false, '#7: failed detached install must close operation instead of staying in waiting');
   assert.equal(finalStatus.outcome, 'not-installed');
   assert.ok(finalStatus.reason && finalStatus.reason.length > 0, '#7: failed detached install must record error reason');
-});
-
-test('T4.8: Astra round-2 regression (#1): late chat B with completed main turn and growing subagent log holds under-lock re-check until growth stops', async t => {
-  const f = makeFakeEnv(t, 'mono-t4-r2-sub-');
-  const r1 = await f.runInstall('v1.1.0');
-  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
-
-  // Chat A is initially holding with an in-flight Agent call.
-  const chatAJournal = writeJournal(f.claude, f.product, 'chat-a-r2', [
-    { type: 'user', sessionId: 'chat-a-r2', cwd: f.product, timestamp: '2026-12-20T10:00:00.000Z', message: { content: 'веди проекты Mono' } },
-    { type: 'assistant', sessionId: 'chat-a-r2', cwd: f.product, timestamp: '2026-12-20T10:00:01.000Z', message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu-a1', name: 'Agent', input: { prompt: 'busy' } }] } },
-  ]);
-  writeSessionFile(f.claude, 62001, { sessionId: 'chat-a-r2', cwd: f.product, procStart: Date.now() - 30_000, version: '2.1.300' });
-
-  const livePids = new Set([62001, 62002]);
-  const r2Promise = f.runInstall('v1.2.0', {
-    checkLiveClaudeAlive: true,
-    isPidAlive: pid => livePids.has(pid),
-    readClock: () => makeClock(100),
-    u5PollIntervalMs: 30,
-  });
-
-  // Deterministically wait until installer has actually entered U5 wait on chat A.
-  for (let i = 0; i < 400; i++) {
-    if (readOperation(f.root)?.waitingSinceClock) break;
-    await new Promise(resolve => setTimeout(resolve, 15));
-  }
-  assert.ok(readOperation(f.root)?.waitingSinceClock, 'installer must enter U5 wait on chat A');
-
-  // Late chat B joins during chat A's wait: its MAIN turn is already COMPLETE (end_turn),
-  // AND its subagent journal has NO pending tool_use line — only growing text lines!
-  const chatBJournal = writeJournal(f.claude, f.product, 'chat-b-r2', [
-    { type: 'user', sessionId: 'chat-b-r2', cwd: f.product, timestamp: new Date().toISOString(), message: { content: 'веди проекты Mono' } },
-    { type: 'assistant', sessionId: 'chat-b-r2', cwd: f.product, timestamp: new Date().toISOString(), message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Готово' }] } },
-  ]);
-  const subDir = path.join(path.dirname(chatBJournal), 'chat-b-r2', 'subagents');
-  fs.mkdirSync(subDir, { recursive: true });
-  const subFile = path.join(subDir, 'agent-b1.jsonl');
-  fs.writeFileSync(subFile, JSON.stringify({ type: 'assistant', agentId: 'b1', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'step 0' }] } }) + '\n');
-  writeSessionFile(f.claude, 62002, { sessionId: 'chat-b-r2', cwd: f.product, procStart: Date.now(), version: '2.1.300' });
-
-  // Verify direct unit contract: newly appeared subagent file after an empty `{}` prior snapshot MUST hold!
-  const newSubChk = inspectSessionTurnBoundary({
-    configDir: f.claude, claudeId: 'chat-b-r2', journalFile: chatBJournal,
-    checkAlive: true, isPidAlive: pid => livePids.has(pid), pidOverride: 62002,
-    previousSubagentStats: {},
-  });
-  assert.equal(newSubChk.holding, true, 'newly appeared subagent file after empty prior stats must hold');
-
-  // Keep appending lines to chat B's subagent log every 15ms while releasing chat A!
-  let subStep = 1;
-  const growTimer = setInterval(() => {
-    fs.appendFileSync(subFile, JSON.stringify({ type: 'assistant', agentId: 'b1', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: `step ${subStep++}` }] } }) + '\n');
-  }, 15);
-
-  appendJournal(chatAJournal, [
-    { type: 'user', sessionId: 'chat-a-r2', cwd: f.product, timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_result', tool_use_id: 'tu-a1', content: 'done' }] } },
-    { type: 'assistant', sessionId: 'chat-a-r2', cwd: f.product, timestamp: new Date().toISOString(), message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done A' }] } },
-  ]);
-
-  try {
-    // Wait until chat B's subagent log has grown across multiple poll intervals (10+ appends, >= 250ms).
-    for (let i = 0; i < 200 && subStep < 12; i++) {
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-    assert.ok(subStep >= 12, 'subagent log must actually have grown across multiple polls');
-    const midPub = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
-    assert.equal(midPub.version, '1.1.0', 'r2 #1: must NOT switch to 1.2.0 while late chat B subagent log keeps growing');
-  } finally {
-    clearInterval(growTimer);
-  }
-
-  // Once subagent growth stops, installer must complete switch to 1.2.0 cleanly!
-  const r2 = await r2Promise;
-  assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
-  assert.equal(readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false }).version, '1.2.0');
 });
 
 test('regression(astra-r1 #9): verifyHelperReceiptOnce rejects DescribeEntityTypes/SearchEntities as timeout recovery proof and catches cross-generation save_comment/PostComment duplicate effects', t => {

@@ -461,61 +461,9 @@ JSON array of absolute directory paths, no symlinks), or set in the installer's
 follow the same real-directory, `agents`-link and three-tier connector rules as
 `~/.claude*`. It reads each profile's connector names from its settings,
 checks the exact roles and hooks and switches that file once. Its `packRoots`
-keys are the machine's profile list. A chat whose `CLAUDE_CONFIG_DIR` is not in
-it, or a machine without that file, gets a clear refusal; repeat the install. An open install or active pause still blocks
-use. Give Deploy the complete result as `packResult` and run its outcome check
-from the verified release with the same persistent config. Keep the release
-open until the [private checks](../HANDBOOK.md#workbench-role-validation)
-pass before release and again after installation. Open Workbench orchestrator
-chats adopt the new publication read-only via U4 before their next action and
-continue in the same conversation without visible transition notices; open a
-new chat only when Mono was not yet installed or the profile was unprepared.
-Work installations open a single machine operation record (`workbench/operation.json`
-via `linkSync`), wait for the U5 operation boundary (finished turn, no pending tool or
-helper calls, quiet subagent journals; dead sessions do not hold; 30-minute active-time
-holder report without force-killing) before taking locks or pause, and enforce U3 hold
-and U11 pre/post-switch selection while switching. Run `pack-install.mjs --detach` to
-start the isolated installer process and return the operation ID immediately.
-A temporary user-domain `launchd` agent (`scripts/workbench-agent.mjs`, `gui/<uid>`,
-plist in the operation folder with mode `0600`, never in `~/Library/LaunchAgents`, no
-sudo or login autostart) registers after U5 turn-boundary waiting and before the first
-lock, verifies U2 clock, stale locks, repo/config access and read-only CLI logins, and
-finishes close/rollback/collection if the installer dies or hangs. Locks are created
-atomically via `linkSync` with continuous open descriptors, reclaimed only on proven
-death (full `lockTreeDead`, positive-control `lsof` for empty locks/markers, prior boot
-for group-less legacy `launch.lock`), and handed off gaplessly between agent and child
-installer (`transferLock`). After reboot, logout or agent exit without `readyAt`,
-returning processes decide read-only by SHA-256 against the active publication
-(bypassing installer-tagged `halt` while preserving owner `halt`); after `readyAt`,
-the releasing Mono orchestrator may invoke only the verified ready pack's
-`pack-install.mjs` or `deploy.mjs` to finish collection. Until the atomic
-decision (`installed` or `rolled-back`) is recorded in `operation.json` after
-final under-lock verification (files/records SHA-256 and exact lock IDs first,
-holders last — including M3 in-flight review rounds without a live worker and
-M2 pack-directory processes with strict PID+start exemptions and descendant
-model checks), product locks and Mono `halt` keep all launches closed, and
-non-sandbox direct model launchers refuse while `launchesClosed` is set (M1);
-found holders are never killed (forward waits with `ждёт держателя`, rollback
-records `rollback-incomplete`). After the decision, bans release in order
-(Mono `halt` first without clobbering owner edits, then per-product
-`launch.lock` -> `dispatch.lock`) with a generation check before every step,
-followed by `readyAt` and `progress.outcome`. Forward and rollback share this
-order: place reconciliation (recording `returned` / `still-new` / `mixed`
-states on rollback), login check before fresh-session calls (finishing mixed
-places first without login and stopping with `«нужен вход»` before any fresh
-call), mandatory fresh-session checks including retained profiles on rollback,
-final under-lock verification, atomic decision, ordered ban release, `readyAt`,
-and `progress.outcome`. Crash resume after the decision completes finalization
-with zero replacement commands; incomplete rollbacks never clear pause or
-product locks in `finally` or on repeat runs. Under П4 (`--codex-outside-workbench`),
-Codex stays outside Workbench updates and rollbacks, watchers launch from the
-verified Claude Mono tree (`watcherPackRoot`), Codex upgrades only after
-`collected === true` with zero live Codex processes (otherwise `«Codex отложен»`),
-and П5 (`--codex-incompatible-with-prior`) blocks incompatible deferred Codex
-worker launches. `scripts/deploy.mjs` reads the operation record by `operationId`
-(`waiting`, `collecting`, closed `collected` -> «выкатили и проверили», closed
-`rolled-back` -> «откатили», closed `not-installed`/missing -> `stopped`). Check
-outcome after adoption with `--operation-status <id>`.
+keys are the machine's profile list. A chat whose `CLAUDE_CONFIG_DIR` is not in it, or a machine without that file, gets a clear refusal; repeat the install. Give Deploy the complete result as `packResult` and run its outcome check from the verified release with the same persistent config. Keep the release open until the [private checks](../HANDBOOK.md#workbench-role-validation) pass before release and again after installation. Running sessions stay on their bound release without U3/U4/U5/U11 adoption hooks, history scans, or entry locks, and an unfinished update journal never locks Workbench entry or blocks a newer tag (newer installs supersede older unfinished `.progress.json` records cleanly).
+
+Work installations serialize only via `pack-install.lock` (no global product `dispatch.lock`/`launch.lock`, no installer `halt` on `control.json` — explicit owner `halt` stays untouched — no holder polling, no direct-launch ban, no mass watcher stop/restart, no abandoned `mono-bench-*` cleanup, and no first-install QA task-directory locking). Run `pack-install.mjs --background` (or `pack-update.mjs enqueue`) for the background `launchd` publisher: if a newer update arrives while a live operation is running, it stays queued (`waiting`) without bootout and installs automatically once the running operation finishes. A temporary user-domain `launchd` agent (`scripts/workbench-agent.mjs`) finishes crash recovery if the installer dies mid-switch, and rollback restores the previous verified copies and pointer cleanly. Under `--codex-outside-workbench`, Codex stays outside Workbench updates and rollbacks and updates immediately when zero ChatGPT/Codex processes are running (otherwise `«Codex отложен»`, without blocking launches). `scripts/deploy.mjs` reads the operation record by `operationId` (`waiting` while open pre-`readyAt`, closed/ready `installed` -> «выкатили и проверили», closed `rolled-back` -> «откатили», closed `not-installed`/missing -> `stopped`) without waiting on open chats. Check outcome with `--operation-status <id>`.
 
 From each new Workbench chat run the [session checks](workbench.md) with the
 profile-specific verified pack path returned by `scripts/workbench-install.mjs`. Keep
@@ -582,7 +530,7 @@ Include paused attempts: retain their branches, pending writes and evidence, the
 retire them through their product orchestrator; continue only with a new attempt.
 Each product confirms its own quiescence; never edit another product state.
 Rollback installs the previous version under this same incompatible-update rule.
-Missing/corrupt state, active/draining control or any attempt blocks. Model-benchmark roots (`mono-bench-*` under the products directory) count as active only when backed by a live non-watcher process, lock, or unreadable state; `pack-install.mjs` stops leftover watchers and removes abandoned `mono-bench-*` directories during installation. Restart
+Missing/corrupt state, active/draining control or any attempt blocks. Model-benchmark roots (`mono-bench-*` under the products directory) count as active only when backed by a live non-watcher process, lock, or unreadable state; `pack-install.mjs` does not stop sibling watchers or delete benchmark roots during installation. Restart
 sessions after cut-over. Ordinary compatible updates use the folder condition
 in [Plugin Updates](#plugin-updates); they do not require machine-wide quiescence.
 

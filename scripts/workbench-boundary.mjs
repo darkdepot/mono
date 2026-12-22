@@ -73,7 +73,13 @@ function parseProcStart(stamp) {
   return NaN;
 }
 
-export function evaluateBoundary(args, rawInput) {
+export function evaluateBoundary() {
+  // MONO-1090: U3/U4/U5/U11 adoption and holdU3 boundary gates are removed.
+  // Any leftover PreToolUse hook from an older install allows calls through without blocking sessions.
+  return { allow: true, reason: null };
+}
+
+function _legacyEvaluateBoundaryUnused(args, rawInput) {
   const {
     root,
     monoRoot,

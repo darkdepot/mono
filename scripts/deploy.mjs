@@ -1381,18 +1381,15 @@ export async function runDeploy(command, request, clock = {}) {
             t.proof = { id: sha, places: effectivePlaces, ...(opRec ? { operationId: opRec.id } : {}) }; persist();
             return { ok: true };
           };
-          // T7 («Deploy» table): when packResult carries operationId, operation.json (or its archived record)
-          // is the sole source of truth for waiting / collecting / collected / rolled-back / stopped.
+          // MONO-1090: Deploy never waits on open chats (`collecting` / `collected`);
+          // once the operation is ready/installed or rolled back, verify immediately.
           if (installed?.operationId) {
             const opRec = readOperationById(request.root, installed.operationId);
             if (!opRec) {
               return { state: 'stopped', outcome: null, open: true, operationId: installed.operationId, reason: `запись операции ${installed.operationId} не найдена`, detail: installed };
             }
-            if (opRec.open === true) {
-              if (!opRec.readyAt) {
-                return { state: 'waiting', outcome: null, open: true, operationId: opRec.id, reason: opRec.reason ?? installed.reason ?? 'операция установки ещё не готова', detail: installed };
-              }
-              return { state: 'collecting', outcome: null, open: true, operationId: opRec.id, reason: opRec.reason ?? 'идёт сбор принятий публикации', detail: installed };
+            if (opRec.open === true && !opRec.readyAt) {
+              return { state: 'waiting', outcome: null, open: true, operationId: opRec.id, reason: opRec.reason ?? installed.reason ?? 'операция установки ещё не готова', detail: installed };
             }
             if (opRec.codexStatus === 'broken') {
               return { state: 'stopped', outcome: null, open: true, operationId: opRec.id, reason: opRec.codexDeferredReason ?? opRec.reason ?? 'регистрация Codex не восстановлена', detail: installed };
@@ -1401,7 +1398,7 @@ export async function runDeploy(command, request, clock = {}) {
               outcome = order[0];
               const rbPlaces = (Array.isArray(installed.places) && installed.places.length) ? installed.places : (opRec.places ?? installed.places);
               t.proof = { id: rbPlaces?.map(place => place.actual).join(','), places: rbPlaces, operationId: opRec.id }; persist();
-            } else if (opRec.outcome === 'installed' && opRec.collected === true) {
+            } else if (opRec.outcome === 'installed' || (opRec.open === true && opRec.readyAt)) {
               outcome = order[4];
               const check = verifyInstalledRelease(installed, { opRec });
               if (!check.ok) return check.stopped;

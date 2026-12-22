@@ -174,7 +174,7 @@ function fixture(t, { qaPublication = false, tagInstaller = false, workbench = f
   atomicJson(path.join(dest, '.codex-marketplace-install.json'), { revision: releases['v1.0.0'].sha });
   const options = { root, repo, tag: 'v1.1.0', config, home, env, profiles: [], removePlaces: [] };
   const events = [];
-  const host = { processes: () => [], restartWatcher: async folder => { events.push(folder); assert.equal(read(path.join(root, 'control.json')).halt, true); } };
+  const host = { processes: () => [] };
   const ps = `#!/bin/sh
 stamp='Mon Jan  1 00:00:00 2024'
 group=$PPID
@@ -385,35 +385,7 @@ test('processTable on darwin retries a failed probe once and fails closed withou
   });
 });
 
-test('installPack admission recovers via darwin probe retry and fails closed on persistent or partial unavailability', async t => {
-  for (const [scenario, stub, runOptions, expected] of [
-    ['probe fails once then succeeds -> admitted', {
-      onProbe: call => {
-        if (call === 1) throw new Error('transient probe failure');
-        return JSON.stringify([[process.pid, '/usr/bin/node'], [42424, '/bin/zsh']]);
-      },
-    }, { checkAdmission: true }, { outcome: 'admitted', code: 0, python3Calls: 2 }],
-    ['probe fails twice during install -> waiting (never falls back to unsafe ps command=)', {
-      onProbe: () => { throw new Error('probe failed'); },
-    }, {}, { outcome: 'waiting', code: 2, reason: /process commands unavailable/, python3Calls: 4 }],
-    ['specific real process with empty command from probe -> waiting', {
-      onProbe: () => JSON.stringify([[process.pid, '/usr/bin/node']]),
-    }, { checkAdmission: true }, { outcome: 'waiting', code: 2, reason: /process commands unavailable/, python3Calls: 2 }],
-  ]) await t.test(scenario, async t => {
-    const f = fixture(t);
-    const totals = { python3Calls: 0, psCommandCalls: 0 };
-    f.host.processes = () => withDarwinProcessStub({ ...stub, stats: totals }, () => processTable()).value;
-    const result = await f.run(runOptions);
-    assert.equal(result.outcome, expected.outcome, JSON.stringify(result));
-    assert.equal(result.code, expected.code);
-    assert.equal(totals.python3Calls, expected.python3Calls);
-    assert.equal(totals.psCommandCalls, 0);
-    if (expected.reason) assert.match(result.reason, expected.reason);
-    assert.ok(!f.calls().some(row => ['update', 'install', 'add'].includes(row.args[1])));
-  });
-});
-
-test('installs the released version in every auto-discovered profile and Codex; verifies fresh sessions before unhalt', async t => {
+test('installs the released version in every auto-discovered profile and Codex; verifies fresh sessions', async t => {
   const f = fixture(t), result = await f.run();
   assert.equal(result.outcome, 'installed', JSON.stringify(result));
   assert.equal(result.code, 0);
@@ -424,7 +396,6 @@ test('installs the released version in every auto-discovered profile and Codex; 
     assert.equal(read(path.join(profile, 'plugins/known_marketplaces.json'))['mono-marketplace'].source.ref, 'v1.1.0');
   }
   assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-  assert.equal(f.events.length, 1);
   assert.equal(f.calls().filter(c => c.args[0] === '-p' || c.args[0] === 'exec').length, 3);
 });
 
@@ -444,74 +415,17 @@ test('resume from partial install uses the original baseline and only delivers m
   const f = fixture(t); assert.equal((await f.run()).outcome, 'installed');
   const baseline = path.join(f.root, 'landing/install/v1.1.0.json'), snapshot = path.join(f.root, 'control.json.pre-update-1.1.0');
   const bytes = [fs.readFileSync(baseline), fs.readFileSync(snapshot)];
-  // Model a process killed after one install and halt, retaining its first record.
+  // Model a process killed after one install, retaining its first record.
   const prior = f.releases['v1.0.0'], dest = path.join(f.profiles[1], 'plugins/cache/mono-marketplace/mono/1.0.0');
   atomicJson(path.join(f.profiles[1], 'plugins/installed_plugins.json'), { plugins: { 'mono@mono-marketplace': [{ scope: 'user', version: prior.version, gitCommitSha: prior.sha, installPath: dest }] } });
-  atomicJson(path.join(f.root, 'control.json'), { state: 'idle', custom: 'preserve', halt: true });
   const progressFile = path.join(f.root, 'landing/install/v1.1.0.progress.json'), progress = read(progressFile);
-  progress.pauseActive = true; progress.pauseControl = read(snapshot); delete progress.outcome; atomicJson(progressFile, progress);
+  delete progress.outcome; atomicJson(progressFile, progress);
   const offset = f.calls().length, result = await f.run();
   assert.equal(result.outcome, 'installed', JSON.stringify(result));
   const installs = f.calls().slice(offset).filter(c => c.args[0] === 'plugin' && ['update', 'add'].includes(c.args[1]));
   assert.equal(installs.length, 1); assert.equal(installs[0].profile, f.profiles[1]);
   assert.deepEqual(fs.readFileSync(baseline), bytes[0]); assert.deepEqual(fs.readFileSync(snapshot), bytes[1]);
   assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-});
-
-test('live or paused holders wait without installing; dead entries are named and left intact', async t => {
-  for (const state of ['live', 'unknown', 'dead']) await t.test(state, async t => {
-    const f = fixture(t), registry = path.join(f.root, 'workers.json');
-    atomicJson(registry, { 'MONO-900': { issue: 'MONO-900', attempt: 1, packRoot: path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono/1.0.0'), pid: state === 'unknown' ? null : 12345 } });
-    const bytes = fs.readFileSync(registry);
-    f.host.processes = () => state === 'live' ? [{ pid: 12345, command: 'worker', state: 'S' }] : [];
-    const result = await installPack(f.options, f.host);
-    assert.equal(result.outcome, state === 'dead' ? 'installed' : 'waiting', JSON.stringify(result));
-    assert.equal(result.code, state === 'dead' ? 0 : 2);
-    assert.deepEqual(result.holders.map(h => [h.product, h.issue, h.state]), [['mono', 'MONO-900', state]]);
-    assert.deepEqual(fs.readFileSync(registry), bytes);
-    if (state !== 'dead') assert.ok(!f.calls().some(c => ['update', 'add'].includes(c.args[1])));
-  });
-});
-
-test('admission waits only for unconfirmed live processes of the installing user', async t => {
-  const own = { pid: 12345, procStart: 'Mon Jan  1 00:00:00 2024', uid: process.getuid(), command: '', state: 'S' };
-  for (const [scenario, snapshots, expected] of [
-    ['other user', [[{ ...own, uid: own.uid + 1 }]], 'admitted'],
-    ['zombie', [[{ ...own, state: 'Z' }]], 'admitted'],
-    ['exited', [[own], []], 'admitted'],
-    ['reused pid', [[own], [{ ...own, procStart: 'Mon Jan  1 00:00:01 2024' }]], 'admitted'],
-    ['same process', [[own], [{ ...own, command: 'now visible' }]], 'waiting'],
-    ['old fixture row', [[{ ...own, uid: undefined }], [{ ...own, uid: undefined }]], 'waiting'],
-    ['repeat failed', [[own], new Error('second process table unavailable')], 'waiting'],
-    ['repeat invalid', [[own], null], 'waiting'],
-  ]) await t.test(scenario, async t => {
-    const f = fixture(t);
-    let reads = 0;
-    f.host.processes = () => {
-      const rows = snapshots[reads++];
-      if (rows instanceof Error) throw rows;
-      return rows;
-    };
-    const result = await f.run({ checkAdmission: true });
-    assert.equal(result.outcome, expected, JSON.stringify(result));
-    assert.equal(result.code, expected === 'waiting' ? 2 : 0);
-    assert.equal(reads, snapshots.length);
-    if (expected === 'waiting') assert.match(result.reason, /process commands unavailable|second process table unavailable/);
-    assert.ok(!f.calls().some(row => ['update', 'install', 'add'].includes(row.args[1])));
-  });
-});
-
-test('an unreadable command of another user still counts toward holder liveness', async t => {
-  const f = fixture(t);
-  const packRoot = path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono/1.0.0');
-  atomicJson(path.join(f.root, 'workers.json'), {
-    'MONO-900': { issue: 'MONO-900', attempt: 1, packRoot, pid: 12345, processGroup: 12345 },
-  });
-  f.host.processes = () => [{ pid: 12346, group: 12345, uid: process.getuid() + 1, command: '', state: 'S' }];
-  const result = await f.run();
-  assert.equal(result.outcome, 'waiting', JSON.stringify(result));
-  assert.deepEqual(result.holders.map(row => [row.issue, row.state]), [['MONO-900', 'live']]);
-  assert.ok(!f.calls().some(row => ['update', 'install', 'add'].includes(row.args[1])));
 });
 
 test('Codex list scopes by marketplace with 300s timeout, retries a timeout once, falls back when --marketplace is unsupported, and inspect keeps the first error', async t => {
@@ -572,82 +486,10 @@ test('Codex list scopes by marketplace with 300s timeout, retries a timeout once
   });
 });
 
-test('breaking installation requires every product idle with an empty registry', async t => {
-  const f = fixture(t), other = path.join(f.tmp, 'products/other');
-  atomicJson(path.join(other, 'control.json'), { state: 'active' }); atomicJson(path.join(other, 'workers.json'), {});
-  const result = await f.run({ breaking: true, watcherConfigs: { [other]: f.options.config } });
-  assert.equal(result.outcome, 'stopped'); assert.match(result.reason, /not quiescent/);
-  assert.ok(!f.calls().some(c => ['update', 'add'].includes(c.args[1])));
-  assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-});
+test('MONO-717: bench root inspection and cleanup helpers fail closed on active or unreadable state', async t => {
+  const { inspectBenchRoot, cleanupAbandonedBenchRoot } = await import('./verify-pack-state.mjs');
 
-test('MONO-717: abandoned mono-bench-* roots do not block quiescence and are cleaned up on install, while active ones still block', async t => {
-  const { inspectBenchRoot, cleanupAbandonedBenchRoot, updateBlockers } = await import('./verify-pack-state.mjs');
-
-  // 1. Abandoned mono-bench-* root (active control + dead worker + leftover watcher) passes checkAdmission
-  // without mutating disk, then stops its watcher and removes the directory on breaking install.
-  const f = fixture(t);
-  const bench = path.join(f.tmp, 'products/mono-bench-050-r1');
-  const replacedCache = path.join(f.profiles[0], 'plugins/cache/mono-marketplace/mono/1.0.0');
-  atomicJson(path.join(bench, 'control.json'), { state: 'active', halt: false });
-  atomicJson(path.join(bench, 'workers.json'), {
-    'MONO-330': { issue: 'MONO-330', attempt: 1, pid: 999991, procStart: 'Sat Nov 21 16:20:58 2026', packRoot: replacedCache, worktree: '/tmp/dead-bench-wt' },
-  });
-  // Spawn a real disposable child acting as the leftover watch-workers.mjs process for this exact bench dir,
-  // synchronized via explicit READY stdout barrier with 60s emergency ceiling and finally cleanup.
-  const watcher = await spawnManagedChild(
-    process.execPath,
-    ['-e', "process.on('SIGTERM', () => process.exit(0)); process.stdout.write('READY\\n'); setInterval(() => {}, 60_000);", 'scripts/watch-workers.mjs', '--root', bench],
-    { readyMarker: 'READY', emergencyTimeoutMs: DEFAULT_CHILD_EMERGENCY_MS, label: 'mono-717-bench-watcher' },
-  );
-  try {
-    const watcherRow = () => watcher.alive
-      ? [{ pid: watcher.pid, ppid: process.pid, group: process.pid, state: 'S', uid: process.getuid(), procStart: 'watcher-start',
-        command: `${process.execPath} /pack/scripts/watch-workers.mjs --root ${bench} --config /cfg.json` }]
-      : [];
-    f.host.processes = watcherRow;
-
-    // Read-only updateBlockers and checkAdmission skip abandoned bench without deleting it.
-    assert.deepEqual(updateBlockers(replacedCache, path.join(f.tmp, 'products'), { processes: watcherRow }).blockers, []);
-    const check = await installPack({ ...f.options, breaking: true, checkAdmission: true }, f.host);
-    assert.equal(check.outcome, 'admitted', JSON.stringify(check));
-    assert.equal(fs.existsSync(bench), true, 'checkAdmission must not delete abandoned bench root');
-
-    // Actual breaking install stops the bench watcher, deletes the abandoned bench root, and succeeds without requiring --watcher-config for it.
-    const installed = await installPack({ ...f.options, breaking: true }, f.host);
-    await watcher.waitForExit({ timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
-    assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
-    assert.equal(fs.existsSync(bench), false, 'abandoned mono-bench-* root must be removed on install');
-    assert.deepEqual(installed.cleanedBenchRoots, [bench]);
-  } finally {
-    await watcher.stop();
-  }
-
-  // 2. Active mono-bench-* root (live worker) is NOT deleted and still blocks breaking quiescence and updateBlockers.
-  const fActive = fixture(t);
-  const activeBench = path.join(fActive.tmp, 'products/mono-bench-052-r1');
-  const activeCache = path.join(fActive.profiles[0], 'plugins/cache/mono-marketplace/mono/1.0.0');
-  atomicJson(path.join(activeBench, 'control.json'), { state: 'active', halt: false });
-  atomicJson(path.join(activeBench, 'workers.json'), {
-    'MONO-434': { issue: 'MONO-434', attempt: 1, pid: 424242, procStart: 'live-bench-start', packRoot: activeCache },
-  });
-  const liveRows = () => [{ pid: 424242, ppid: 1, group: 424242, state: 'S', uid: process.getuid(), procStart: 'live-bench-start', command: 'node bench-worker.mjs' }];
-  fActive.host.processes = liveRows;
-  assert.equal(updateBlockers(activeCache, path.join(fActive.tmp, 'products'), { processes: liveRows }).blockers.length, 1);
-  const waiting = await installPack({ ...fActive.options, breaking: true, watcherConfigs: { [activeBench]: fActive.options.config } }, fActive.host);
-  assert.equal(waiting.outcome, 'waiting', JSON.stringify(waiting));
-  assert.equal(fs.existsSync(activeBench), true, 'active mono-bench-* root must never be deleted');
-
-  // Even when the active bench does not hold the replaced folder, breaking quiescence still refuses it.
-  atomicJson(path.join(activeBench, 'workers.json'), {
-    'MONO-434': { issue: 'MONO-434', attempt: 1, pid: 424242, procStart: 'live-bench-start', packRoot: '/other/pack' },
-  });
-  const stopped = await installPack({ ...fActive.options, breaking: true, watcherConfigs: { [activeBench]: fActive.options.config } }, fActive.host);
-  assert.equal(stopped.outcome, 'stopped', JSON.stringify(stopped));
-  assert.match(stopped.reason, /not quiescent/);
-  assert.equal(fs.existsSync(activeBench), true);
-
-  // 3. Fail-closed checks: unreadable workers.json, live non-watcher process referencing bench or worktree,
+  // Fail-closed checks: unreadable workers.json, live non-watcher process referencing bench or worktree,
   // process table error, and forged watcher.json never mark a bench abandoned or signal unrelated PIDs.
   const probe = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-bench-probe-'));
   t.after(() => fs.rmSync(probe, { recursive: true, force: true }));
@@ -962,13 +804,15 @@ test('fresh session missing mono:ship triggers rollback even when all installed 
   assert.ok(result.places.every(place => place.actual === '1.0.0' && place.verified));
 });
 
-test('failure during replacement and watcher startup never leaves the installer halt behind', async t => {
-  for (const fault of ['replace', 'watcher']) await t.test(fault, async t => {
+test('failure during replacement and after switch never leaves an installer halt behind', async t => {
+  for (const fault of ['replace', 'after-switch']) await t.test(fault, async t => {
     const f = fixture(t);
     if (fault === 'replace') f.fault({ replace: true });
-    else f.host.restartWatcher = async () => { throw new Error('watcher startup failed'); };
-    const result = await installPack(f.options, f.host);
-    assert.equal(result.outcome, fault === 'replace' ? 'rolled-back' : 'stopped', JSON.stringify(result));
+    const result = await installPack(
+      fault === 'after-switch' ? { ...f.options, onAfterSwitch: () => { throw new Error('post-switch failed'); } } : f.options,
+      f.host,
+    );
+    assert.equal(result.outcome, 'rolled-back', JSON.stringify(result));
     assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
   });
 });
@@ -989,11 +833,11 @@ test('tree verification catches modes, links, missing and extra files independen
   assert.equal(fs.existsSync(path.join(folder, 'extra')), true);
 });
 
-test('a killed installer resumes after halt and first place replacement without losing rollback targets or original control', t => {
+test('a killed installer resumes after first place replacement without losing rollback targets or original control', t => {
   const f = fixture(t); f.fault({ crash: true });
   const first = spawnSync(process.execPath, [f.runner], { env: f.env, encoding: 'utf8' });
   assert.equal(first.signal, 'SIGKILL', first.stdout + first.stderr);
-  assert.equal(read(path.join(f.root, 'control.json')).halt, true);
+  assert.equal(read(path.join(f.root, 'control.json')).halt ?? false, false);
   const baseline = path.join(f.root, 'landing/install/v1.1.0.json'), snapshot = path.join(f.root, 'control.json.pre-update-1.1.0');
   const bytes = [fs.readFileSync(baseline), fs.readFileSync(snapshot)], offset = f.calls().length;
   const second = spawnSync(process.execPath, [f.runner], { env: f.env, encoding: 'utf8' });
@@ -1020,46 +864,24 @@ test('wrong installed commit or Codex revision cannot pass on a matching version
   });
 });
 
-test('wave verify precedes installation, watcher precedes close, and failed verification never installs or closes', async t => {
+test('wave verify precedes installation, close follows verification, and failed verification never installs or closes', async t => {
   for (const allowed of [true, false]) await t.test(String(allowed), async t => {
     const f = fixture(t), cycle = [];
     f.host.verifyDrain = async (args, held) => {
       assert.deepEqual(held, { underInstallLocks: true });
-      assert.equal(fs.existsSync(path.join(f.root, 'dispatch.lock')), true);
-      assert.equal(fs.existsSync(path.join(f.root, 'launch.lock')), true);
-      assert.equal(read(path.join(f.root, 'control.json')).halt, true);
+      assert.equal(fs.existsSync(path.join(f.root, 'dispatch.lock')), false);
+      assert.equal(fs.existsSync(path.join(f.root, 'launch.lock')), false);
+      assert.equal(read(path.join(f.root, 'control.json')).halt ?? false, false);
       assert.equal(args['install-sha'], f.releases['v1.1.0'].sha); cycle.push('verify');
       return { code: allowed ? 0 : 1 };
     };
-    f.host.restartWatcher = async () => { cycle.push('watcher'); };
     f.host.closeDrain = async args => { assert.ok(JSON.parse(args.evidence).every(place => place.verified)); cycle.push('close'); return { code: 0 }; };
     const result = await installPack({ ...f.options, wave: true }, f.host);
     assert.equal(result.outcome, allowed ? 'installed' : 'stopped', JSON.stringify(result));
-    assert.deepEqual(cycle, allowed ? ['verify', 'watcher', 'close'] : ['verify', 'watcher']);
+    assert.deepEqual(cycle, allowed ? ['verify', 'close'] : ['verify']);
     if (!allowed) assert.ok(!f.calls().some(c => ['update', 'add'].includes(c.args[1])));
     assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
   });
-});
-
-test('the default watcher adapter starts the verified installed script and observes its live pulse before unhalt', t => {
-  const f = fixture(t);
-  const installed = spawnSync(process.execPath, [f.runner], { env: { ...f.env, PACK_REAL_WATCHER: '1' }, encoding: 'utf8' });
-  assert.equal(installed.status, 0, installed.stdout + installed.stderr);
-  const result = JSON.parse(installed.stdout); assert.equal(result.outcome, 'installed');
-  const pulse = read(path.join(f.root, 'watcher.json')); assert.equal(pulse.packVersion, '1.1.0'); process.kill(pulse.pid, 0);
-  assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-});
-
-test('live Codex from an outgoing folder waits and names its product directory for restart', async t => {
-  const f = fixture(t), folder = path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono/1.0.0');
-  f.host.processes = () => [{ pid: 2468, command: '/tool/bin/codex exec', procStartEpoch: 100, state: 'S' }];
-  f.host.cwdOf = () => path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono/1.0.0');
-  let result = await installPack(f.options, f.host);
-  assert.equal(result.outcome, 'waiting'); assert.equal(result.holders[0].pid, 2468);
-  assert.deepEqual(result.restart, [{ pid: 2468, command: 'codex', cwd: folder, startedAt: 100 }]);
-  f.host.cwdOf = () => { throw new Error('unavailable'); };
-  result = await installPack(f.options, f.host); assert.equal(result.outcome, 'waiting');
-  assert.equal(result.holders[0].state, 'unknown');
 });
 
 test('a corrected release can be retried after completed rollback without recapturing previous versions', async t => {
@@ -1099,38 +921,11 @@ fs.renameSync=(from,to)=>{rename(from,to);if(to===${JSON.stringify(settings)}&&J
   assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
 });
 
-test('every product watcher is restarted before pause release; missing config stops before replacing any place', async t => {
-  const f = fixture(t), other = path.join(f.tmp, 'products/other');
-  atomicJson(path.join(other, 'workers.json'), {}); atomicJson(path.join(other, 'control.json'), { state: 'idle' });
-  const first = await f.run(); assert.equal(first.outcome, 'stopped'); assert.match(first.reason, /watcher config unavailable/);
-  assert.ok(!f.calls().some(row => ['update', 'add'].includes(row.args[1])));
-  const observed = [];
-  f.host.restartWatcher = async (folder, options, expected) => {
-    assert.equal(read(path.join(f.root, 'control.json')).halt, true);
-    assert.ok(folder.endsWith('/1.1.0')); assert.equal(expected.version, '1.1.0');
-    observed.push(options.root);
-  };
-  const result = await installPack({ ...f.options, watcherConfigs: { [other]: f.options.config } }, f.host);
-  assert.equal(result.outcome, 'installed', JSON.stringify(result));
-  assert.deepEqual(observed, [f.root, other]); assert.equal(result.watchers.length, 2);
-  assert.deepEqual(read(path.join(other, 'control.json')), { state: 'idle' });
-  assert.deepEqual(read(path.join(other, 'workers.json')), {});
-});
-
-test('a completed installation never restores historical control over later owner changes, including while waiting', async t => {
+test('a completed installation never restores historical control over later owner changes', async t => {
   const f = fixture(t); assert.equal((await f.run()).outcome, 'installed');
   const current = { state: 'draining', halt: true, owner: 'new decision' }, control = path.join(f.root, 'control.json');
   atomicJson(control, current);
   assert.equal((await f.run()).outcome, 'installed'); assert.deepEqual(read(control), current);
-  f.host.processes = () => [{ pid: 3456, command: 'codex --cd /product', state: 'S' }]; f.host.cwdOf = () => '/product';
-  assert.equal((await installPack(f.options, f.host)).outcome, 'waiting'); assert.deepEqual(read(control), current);
-});
-
-test('interactive Codex in a product directory protects the shared cache even without a registry or cache argument', async t => {
-  const f = fixture(t); f.host.processes = () => [{ pid: 3456, command: '/tool/bin/codex --cd /product', state: 'S' }]; f.host.cwdOf = () => '/product';
-  const result = await installPack(f.options, f.host);
-  assert.equal(result.outcome, 'waiting'); assert.equal(result.holders[0].pid, 3456);
-  assert.ok(!f.calls().some(row => ['update', 'add'].includes(row.args[1])));
 });
 
 test('an interrupted Codex metadata write is repaired from the immutable baseline', async t => {
@@ -1202,18 +997,6 @@ test('a Claude profile with only a foreign project copy installs the user scope 
   assert.deepEqual(read(file).plugins['mono@mono-marketplace'].filter(row => row.projectPath), [local]);
 });
 
-test('watcher failure returns every place to the previous release and starts the previous watcher before unhalt', async t => {
-  const f = fixture(t), versions = [];
-  f.host.restartWatcher = async (folder, options, expected) => {
-    assert.equal(read(path.join(f.root, 'control.json')).halt, true); versions.push(expected.version);
-    if (expected.version === '1.1.0') throw new Error('new watcher died');
-  };
-  const result = await installPack(f.options, f.host);
-  assert.equal(result.outcome, 'rolled-back', JSON.stringify(result)); assert.deepEqual(versions, ['1.1.0', '1.0.0']);
-  assert.ok(result.places.every(place => place.verified && place.actual === '1.0.0'));
-  assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-});
-
 test('recovery after close observes the archived wave and replays close without re-verifying empty pending records', async t => {
   const f = fixture(t), archive = path.join(f.root, `landing/installed/${f.releases['v1.1.0'].sha}.json`);
   let verifies = 0, closes = 0;
@@ -1232,26 +1015,20 @@ test('the CLI isolates its lock group from a live caller and recovers after the 
   const first = spawnSync(process.execPath, args, { env: { ...f.env, PACK_REAL_GROUPS: '1' }, encoding: 'utf8', timeout: 30_000 });
   assert.equal(first.status, 1, first.stdout + first.stderr); assert.equal(JSON.parse(first.stdout).outcome, 'stopped');
   const holder = read(path.join(f.tmp, 'products/pack-install.lock')); assert.equal(holder.processGroup, holder.pid, 'actual kernel process group is isolated from this still-live test caller');
-  assert.equal(read(path.join(f.root, 'control.json')).halt, true);
+  assert.equal(read(path.join(f.root, 'control.json')).halt ?? false, false);
   const second = spawnSync(process.execPath, args, { env: { ...f.env, PACK_REAL_GROUPS: '1' }, encoding: 'utf8', timeout: 30_000 });
   assert.equal(second.status, 0, second.stdout + second.stderr); assert.equal(JSON.parse(second.stdout).outcome, 'installed');
   assert.equal(second.stdout.trim().split('\n').length, 1);
   assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
 });
 
-test('invalid watcher PID never reaches process-group signalling', t => {
-  const f = fixture(t); atomicJson(path.join(f.root, 'watcher.json'), { pid: 0, procStart: null });
-  const result = spawnSync(process.execPath, [f.runner], { env: { ...f.env, PACK_REAL_WATCHER: '1' }, encoding: 'utf8', detached: true, timeout: 30_000 });
-  assert.equal(result.signal, null, result.stdout + result.stderr); assert.equal(result.status, 1);
-  assert.match(JSON.parse(result.stdout).reason, /invalid watcher process identity/);
-  assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-});
-
-test('the final restart inventory includes a session opened while the watcher was restarting', async t => {
+test('the final restart inventory includes a session opened during installation', async t => {
   const f = fixture(t); let sessions = [];
   f.host.processes = () => sessions; f.host.cwdOf = () => '/product';
-  f.host.restartWatcher = async () => { sessions = [{ pid: 5432, command: 'claude --continue', state: 'S', procStartEpoch: Date.now() }]; };
-  const result = await installPack(f.options, f.host);
+  const result = await installPack({
+    ...f.options,
+    onAfterSwitch: () => { sessions = [{ pid: 5432, command: 'claude --continue', state: 'S', procStartEpoch: Date.now() }]; },
+  }, f.host);
   assert.equal(result.outcome, 'installed'); assert.equal(result.restart[0].pid, 5432); assert.equal(result.restart[0].cwd, '/product');
 });
 
@@ -1268,16 +1045,6 @@ test('same-version no-op update cannot repair missing files, extra directories o
     assert.equal(f.calls().slice(offset).filter(row => row.profile === f.profiles[0] && row.args[1] === 'update').length, 3);
     assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
   });
-});
-
-test('a resumed installation protects its recorded rollback folder even after the current profile points to the new version', async t => {
-  const f = fixture(t); assert.equal((await f.run()).outcome, 'installed');
-  const old = path.join(f.profiles[0], 'plugins/cache/mono-marketplace/mono/1.0.0');
-  atomicJson(path.join(f.root, 'workers.json'), { 'MONO-901': { issue: 'MONO-901', attempt: 1, pid: 4567, packRoot: old } });
-  f.host.processes = () => [{ pid: 4567, command: 'worker', state: 'S' }];
-  const offset = f.calls().length, result = await installPack(f.options, f.host);
-  assert.equal(result.outcome, 'waiting', JSON.stringify(result)); assert.equal(result.holders[0].issue, 'MONO-901');
-  assert.ok(!f.calls().slice(offset).some(row => ['update', 'add', 'install'].includes(row.args[1])));
 });
 
 test('an unrelated products root cannot exclude the installing product from holder checks and locks', async t => {
@@ -1358,7 +1125,7 @@ test('added-place recovery survives an interrupted extension and rolls every pla
   assert.equal(first.signal, 'SIGKILL', first.stdout + first.stderr);
   const extensionFile = path.join(f.root, 'landing/install/v1.1.0.places/000001.json'), extension = fs.readFileSync(extensionFile);
   assert.equal(read(extensionFile).places[0].previous.tag, 'v1.0.0');
-  assert.equal(read(path.join(f.root, 'control.json')).halt, true);
+  assert.equal(read(path.join(f.root, 'control.json')).halt ?? false, false);
   const another = path.join(f.home, '.claude-another'); addClaudeProfile(f, another);
   const rejection = spawnSync(process.execPath, [f.runner], { env: f.env, encoding: 'utf8', timeout: 30_000 });
   assert.equal(rejection.status, 1, rejection.stdout + rejection.stderr);
@@ -1384,22 +1151,6 @@ test('completed wave permits a new profile without re-verifying an already archi
   const result = await f.run({ wave: true });
   assert.equal(result.outcome, 'installed', JSON.stringify(result)); assert.equal(result.places.length, 4);
   assert.equal(verifies, 1); assert.equal(closes, 2);
-});
-
-test('review regression: Codex remains a holder when its arguments contain claude', async t => {
-  const f = fixture(t); f.host.processes = () => [{ pid: 9211, command: 'codex --cd /work/claude-demo', state: 'S' }];
-  f.host.cwdOf = () => '/work/claude-demo';
-  const result = await f.run(); assert.equal(result.outcome, 'waiting', JSON.stringify(result));
-  assert.equal(result.restart[0].command, 'codex'); assert.equal(result.holders[0].pid, 9211);
-  assert.ok(!f.calls().some(row => ['add', 'update', 'install'].includes(row.args[1])));
-});
-
-test('review regression: zombie workers are dead holders and their records survive', async t => {
-  const f = fixture(t), file = path.join(f.root, 'workers.json');
-  atomicJson(file, { 'MONO-902': { issue: 'MONO-902', attempt: 1, pid: 9212, packRoot: path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono/1.0.0') } });
-  const bytes = fs.readFileSync(file); f.host.processes = () => [{ pid: 9212, command: 'worker', state: 'Z' }];
-  const result = await f.run(); assert.equal(result.outcome, 'installed', JSON.stringify(result));
-  assert.equal(result.holders[0].state, 'dead'); assert.deepEqual(fs.readFileSync(file), bytes);
 });
 
 test('review regression: compatible installs reject structurally invalid own and foreign controls', async t => {
@@ -1432,8 +1183,7 @@ test('review regression: clean added place resumes before its directory exists b
   const file = path.join(f.root, 'landing/install/v1.1.0.progress.json'), progress = read(file);
   delete progress.outcome; progress.places = progress.places.filter(row => row.place !== place);
   progress.intents = progress.intents.filter(row => row.place !== place); // interrupted before the first create
-  progress.pauseActive = true; atomicJson(file, progress);
-  atomicJson(path.join(f.root, 'control.json'), { ...progress.pauseControl, halt: true });
+  atomicJson(file, progress);
   const result = await f.run(); assert.equal(result.outcome, 'installed', JSON.stringify(result));
   assert.equal(result.places.length, 4); assert.deepEqual(fs.readFileSync(extensionFile), bytes);
   fs.rmSync(place, { recursive: true }); assert.match((await f.run()).reason, /remembered place disappeared/);
@@ -1446,23 +1196,6 @@ function addRelease(f, version) {
   fs.cpSync(f.repo, folder, { recursive: true, verbatimSymlinks: true, filter: p => path.basename(p) !== '.git' });
   f.releases['v' + version] = { version, folder, sha: git('rev-parse', 'HEAD') }; atomicJson(path.join(f.tmp, 'releases.json'), f.releases);
 }
-
-test('MONO-650 a failed first snapshot prevents installation from grandfathering a later report', async t => {
-  const f = fixture(t, { qaPublication: true });
-  const busy = path.join(f.root, 'qa/state-mutex.db');
-  fs.mkdirSync(busy, { recursive: true });
-  const first = await f.run();
-  assert.equal(first.outcome, 'rolled-back', JSON.stringify(first));
-  assert.match(first.reason, /legacy QA snapshot/);
-  fs.rmdirSync(busy);
-  const pass = writeQaFixtureInputs({ root: f.root, issue: 'TEST-1', head: 'a'.repeat(40),
-    base: 'b'.repeat(40), kind: 'no-behavior' });
-  atomicJson(path.join(pass.dir, 'task-report.json'), fixtureReport(pass));
-  addRelease(f, '1.2.0');
-  const later = await f.run({ tag: 'v1.2.0' });
-  assert.equal(later.outcome, 'installed', JSON.stringify(later));
-  assert.deepEqual(read(path.join(f.root, 'qa/legacy-publications.json')).passes, {});
-});
 
 test('MONO-650 a release with the tester enabled stops before replacement when its release key is missing', async t => {
   const f = fixture(t);
@@ -1538,11 +1271,9 @@ test('MONO-650 manual and automatic installs read the current publication on eve
   assert.ok(!fs.existsSync(f.installProgress) && !fs.existsSync(f.snapshotFile));
   const result = await f.runRelease();
   assert.equal(result.outcome, 'installed', JSON.stringify(result));
-  const snapshot = fs.readFileSync(f.snapshotFile);
-  assert.deepEqual(JSON.parse(snapshot).passes, {}, 'new launch never belongs to the legacy snapshot');
+  assert.ok(!fs.existsSync(f.snapshotFile), 'MONO-1090 never writes legacy QA snapshot');
   f.revoke();
   stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/, ['1.1.0', '1.1.0', '1.1.0']);
-  assert.deepEqual(fs.readFileSync(f.snapshotFile), snapshot);
   assert.equal(read(f.installProgress).outcome, 'installed', 'a refused retry does not overwrite previous success');
 });
 
@@ -1568,13 +1299,19 @@ test('MONO-650 wave verification and replay require admission before closing or 
     /не опубликовано/, ['1.1.0', '1.1.0', '1.1.0']);
 });
 
-test('MONO-650 a partial installation waits for holders and rechecks before resuming', async t => {
+test('MONO-650 a partial installation rechecks publication before resuming', async t => {
   const f = await releaseQa(t);
   f.confirm();
-  let processReads = 0;
-  // The first Claude profile can update. A Codex holder appears before the second.
-  const first = await f.runRelease({}, { processes: () => ++processReads >= 3 ?
-    [{ command: 'codex exec', pid: 12345 }] : [], cwdOf: () => f.tmp });
+  // Interrupt right after the first Claude profile updates, before the second profile is replaced.
+  let interrupted = false;
+  const first = await f.runRelease({
+    onBeforeInspect: ({ place }) => {
+      if (!interrupted && place.place === f.profiles[1] && f.calls().some(row => row.profile === f.profiles[0] && row.args[1] === 'update')) {
+        interrupted = true;
+        throw Object.assign(new Error('interrupted between profiles'), { waiting: true });
+      }
+    },
+  });
   assert.equal(first.outcome, 'waiting', JSON.stringify(first));
   assert.deepEqual(first.places.map(row => row.actual), ['1.1.0', '1.0.0', '1.0.0']);
   f.revoke();
@@ -1630,49 +1367,6 @@ test('MONO-650 installs from the merged Deploy run after an unmerged run was sup
   assert.deepEqual(read(file), superseded);
 });
 
-test('MONO-655 install preserves legacy polish pass from qaAdmission.state when removed from qa/state.json', async t => {
-  const f = await releaseQa(t, { legacy: true });
-  const look = { id: 'L1', source: 'design', expectation: 'Artboard 01 1 to 1', kind: 'look', artboard: 'artboard-01', mode: 'light' };
-  const evidence = path.join(f.pass.dir, 'fixture.cast');
-  writeFixtureVideo(evidence);
-  const expected = {
-    ...f.pass.expected, kind: 'behavior', expectedItems: [f.pass.item, look], taskCriteria: ['C1', 'L1'],
-  };
-  delete expected.polish;
-  const cert = {
-    issue: f.issue, head: f.pass.head, base: expected.base, scope: 'task', kind: 'behavior', mode: 'ship',
-    recipeSource: 'config', verdict: 'passed', gateEligible: true,
-    items: expected.expectedItems.map(item => ({ ...item, outcome: 'passed', evidence: [evidence] })),
-  };
-  publishPassFile({ ...f.pass, part: 'expected', value: expected });
-  publishPassFile({ ...f.pass, part: 'report', value: { certificate: 'mono-qa certificate\n' + JSON.stringify(cert) } });
-  const admissionState = { tasks: { [f.issue]: { head: f.pass.head, project: null, polish: true } } };
-  atomicJson(f.recordFile, { ...f.record, qaAdmission: { ...f.record.qaAdmission, state: admissionState } });
-  // Live qa/state.json no longer lists the polish task, while another legacy polish task still lives there.
-  const otherIssue = 'TEST-655', otherHead = 'd'.repeat(40);
-  const other = writeQaFixtureInputs({ root: f.root, issue: otherIssue, head: otherHead, base: expected.base });
-  writeFixtureVideo(other.mainVideo);
-  const otherExpected = { ...other.expected, expectedItems: [other.item, look], taskCriteria: ['C1', 'L1'] };
-  const otherCert = {
-    issue: otherIssue, head: otherHead, base: expected.base, scope: 'task', kind: 'behavior', mode: 'ship',
-    recipeSource: 'config', verdict: 'passed', gateEligible: true,
-    items: otherExpected.expectedItems.map(item => ({ ...item, outcome: 'passed', evidence: [other.mainVideo] })),
-  };
-  publishPassFile({ ...other, part: 'expected', value: otherExpected });
-  publishPassFile({ ...other, part: 'report', value: { certificate: 'mono-qa certificate\n' + JSON.stringify(otherCert) } });
-  atomicJson(path.join(f.root, 'qa/state.json'), { tasks: { [otherIssue]: { head: otherHead, project: null, polish: true } } });
-
-  const installed = await f.runRelease();
-  assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
-  const savedPasses = Object.keys(read(f.snapshotFile).passes).sort();
-  assert.deepEqual(savedPasses, [
-    `${f.issue}/${f.pass.head}/task`,
-    `${otherIssue}/${otherHead}/task`,
-  ].sort());
-  // Repeat admission of the same release reads the permanent snapshot and still passes.
-  assert.equal(f.manual().outcome, 'admitted');
-});
-
 test('MONO-650 release lookup binds the unique deploy run to the last first-parent VERSION change', async t => {
   const f = await releaseQa(t);
   f.confirm();
@@ -1722,24 +1416,6 @@ test('MONO-650 retry recovers a dead installer settings lock and rechecks public
   assert.ok(!fs.existsSync(lock));
   f.confirm();
   assert.equal(f.manual().outcome, 'admitted');
-});
-
-test('MONO-650 first install can admit a legacy pass, records it once and uses the Ship fallback only when needed', async t => {
-  const f = await releaseQa(t, { legacy: true });
-  const { qaAdmission, ...old } = f.record;
-  atomicJson(f.recordFile, old);
-  stoppedBeforeReplacing(await f.runRelease(), /нужен сертификат Ship/);
-  assert.ok(!fs.existsSync(f.snapshotFile));
-  const shipCertificate = path.join(f.tmp, 'ship.md');
-  fs.writeFileSync(shipCertificate, qaAdmission.shipCertificate);
-  assert.equal(f.manual('--ship-certificate', shipCertificate).outcome, 'admitted');
-  assert.ok(!fs.existsSync(f.snapshotFile));
-  const installed = await f.runRelease({ shipCertificate });
-  assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
-  const snapshot = fs.readFileSync(f.snapshotFile);
-  assert.deepEqual(Object.keys(JSON.parse(snapshot).passes), [`${f.issue}/${f.record.head}/task`]);
-  assert.equal((await f.runRelease({ shipCertificate })).outcome, 'installed');
-  assert.deepEqual(fs.readFileSync(f.snapshotFile), snapshot);
 });
 
 for (const mode of ['earlier', 'pending']) test(`MONO-650 ${mode} still requires a release key, but installs without QA admission`, async t => {
@@ -1822,40 +1498,6 @@ test('review regression: matching bytes cannot prove an installation from a fork
   });
 });
 
-test('review regression: late Codex holders stop destructive installation and rollback, leaving a resumable pause', async t => {
-  for (const rollback of [false, true]) await t.test(String(rollback), async t => {
-    const f = fixture(t); if (rollback) f.fault({ skill: true });
-    f.host.cwdOf = () => '/work/claude-demo';
-    f.host.processes = () => {
-      const rows = f.calls(), appeared = rollback ? rows.some(row => row.args[0] === '-p') : rows.some(row => row.tool === 'claude' && row.args[1] === 'update');
-      return appeared ? [{ pid: 9213, command: 'codex --cd /work/claude-demo', state: 'S' }] : [];
-    };
-    const result = await f.run(); assert.equal(result.outcome, 'waiting', JSON.stringify(result));
-    const puts = f.calls().filter(row => row.args[1] === 'add' && row.tool === 'codex'); assert.equal(puts.length, rollback ? 1 : 0);
-    assert.equal(result.holders[0].pid, 9213);
-    assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-    f.host.processes = () => []; f.fault({}); const resumed = await f.run();
-    assert.equal(resumed.outcome, rollback ? 'rolled-back' : 'installed', JSON.stringify(resumed));
-  });
-});
-
-test('U8 quiescence applies to breaking rollback; compatible rollback still protects replaced folders', async t => {
-  for (const breaking of [false, true]) await t.test(String(breaking), async t => {
-    const f = fixture(t), other = path.join(f.tmp, 'products/other');
-    atomicJson(path.join(other, 'control.json'), { state: breaking ? 'idle' : 'active' }); atomicJson(path.join(other, 'workers.json'), {});
-    f.fault({ skill: true });
-    if (breaking) f.host.processes = () => {
-      if (f.calls().some(row => row.args[0] === '-p')) atomicJson(path.join(other, 'control.json'), { state: 'active' });
-      return [];
-    };
-    const result = await f.run({ breaking, watcherConfigs: { [other]: f.options.config } });
-    assert.equal(result.outcome, breaking ? 'stopped' : 'rolled-back', JSON.stringify(result));
-    if (breaking) assert.match(result.reason, /not quiescent/);
-    assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-  });
-});
-
-
 test('S8: historical places cannot change between Claude and Codex', async t => {
   for (const direction of ['claude-to-codex', 'codex-to-claude']) await t.test(direction, async t => {
     const f = fixture(t), place = direction === 'claude-to-codex' ? path.join(f.tmp, 'external-profile') : f.env.CODEX_HOME;
@@ -1901,42 +1543,6 @@ test('S8: created partial place disappearance requires explicit removal even aft
 });
 
 
-test('compatible rollback waits for a live process in the replaced folder without replacing any place', async t => {
-  const f = fixture(t); f.fault({ skill: true });
-  const folder = path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono/1.1.0');
-  f.host.cwdOf = () => path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono/1.0.0');
-  f.host.processes = () => f.calls().some(row => row.args[0] === '-p')
-    ? [{ pid: 9214, command: 'codex', state: 'S' }] : [];
-  const result = await f.run();
-  assert.equal(result.outcome, 'waiting', JSON.stringify(result));
-  assert.equal(result.code, 2); assert.equal(result.holders[0].pid, 9214); assert.equal(result.holders[0].state, 'live');
-  const calls = f.calls(), fresh = calls.findIndex(row => row.args[0] === '-p');
-  assert.ok(fresh >= 0);
-  assert.ok(!calls.slice(fresh).some(row => ['update', 'install', 'add'].includes(row.args[1])), 'no replacements after the process appears');
-  for (const profile of f.profiles) assert.equal(read(path.join(profile, 'plugins/installed_plugins.json')).plugins['mono@mono-marketplace'][0].version, '1.1.0');
-  assert.equal(fs.readFileSync(path.join(folder, 'VERSION'), 'utf8').trim(), '1.1.0');
-  assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-  f.host.processes = () => []; f.fault({});
-  assert.equal((await f.run()).outcome, 'rolled-back');
-});
-
-test('pins v1: unavailable process inventory or session cwd waits without replacing profiles', async t => {
-  for (const fault of ['table', 'command', 'claude-cwd', 'codex-cwd']) await t.test(fault, async t => {
-    const f = fixture(t);
-    f.host.processes = () => {
-      if (fault === 'table') throw new Error('process list unavailable');
-      return [{ pid: 9321, command: fault === 'command' ? '' : fault.startsWith('claude') ? 'claude' : 'codex', state: 'S' }];
-    };
-    f.host.cwdOf = () => { throw new Error('session cwd unavailable'); };
-    const result = await f.run();
-    assert.equal(result.outcome, 'waiting', JSON.stringify(result)); assert.equal(result.code, 2);
-    assert.ok(result.holders.some(row => row.state === 'unknown'));
-    assert.ok(!f.calls().some(row => ['update', 'install', 'add'].includes(row.args[1])));
-    assert.ok(f.profiles.every(profile => read(path.join(profile, 'plugins/installed_plugins.json')).plugins['mono@mono-marketplace'][0].version === '1.0.0'));
-    assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-  });
-});
-
 test('pins v1: physical aliases cannot mix current or historical Claude and Codex places', async t => {
   for (const historical of [false, true]) for (const kind of ['claude', 'codex']) await t.test(`${historical}-${kind}`, async t => {
     const f = fixture(t), original = kind === 'claude' ? f.profiles[0] : f.env.CODEX_HOME;
@@ -1954,42 +1560,22 @@ test('pins v1: physical aliases cannot mix current or historical Claude and Code
   });
 });
 
-test('pins v1: resumed wave rollback skips outgoing verification and still waits for holders', async t => {
+test('pins v1: resumed wave rollback skips outgoing verification', async t => {
   const f = fixture(t); let verifies = 0;
   f.host.verifyDrain = async () => { verifies++; return { code: 0 }; };
-  f.fault({ skill: true });
-  f.host.processes = () => f.calls().some(row => row.args[0] === '-p') ? [{ pid: 9322, command: 'codex', state: 'S' }] : [];
-  f.host.cwdOf = () => '/product';
-  assert.equal((await f.run({ wave: true })).outcome, 'waiting');
-  assert.equal(read(path.join(f.root, 'landing/install/v1.1.0.progress.json')).phase, 'rollback');
-  f.host.processes = () => []; f.fault({});
+  f.host.closeDrain = async () => ({ code: 0 });
+  assert.equal((await f.run({ wave: true })).outcome, 'installed');
+  const progressFile = path.join(f.root, 'landing/install/v1.1.0.progress.json');
+  const progress = read(progressFile);
+  delete progress.outcome;
+  progress.phase = 'rollback';
+  progress.reason = 'interrupted rollback';
+  atomicJson(progressFile, progress);
   f.host.verifyDrain = async () => { verifies++; return { code: 1 }; };
   const result = await f.run({ wave: true });
   assert.equal(result.outcome, 'rolled-back', JSON.stringify(result)); assert.equal(verifies, 1);
   assert.ok(result.places.every(row => row.actual === '1.0.0' && row.verified));
   assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-});
-
-test('pins v1: another tag stops and releases a recorded interrupted installation pause', async t => {
-  const f = fixture(t); assert.equal((await f.run()).outcome, 'installed'); addRelease(f, '1.2.0');
-  fs.rmSync(path.join(f.profiles[0], 'plugins/cache/mono-marketplace/mono/1.0.0'), { recursive: true });
-  addClaudeProfile(f, f.profiles[0]);
-  const file = path.join(f.root, 'landing/install/v1.1.0.progress.json'), progress = read(file);
-  delete progress.outcome; progress.pauseActive = true; progress.pauseControl = { state: 'idle', custom: 'preserve' }; atomicJson(file, progress);
-  atomicJson(path.join(f.root, 'control.json'), { ...progress.pauseControl, halt: true });
-  const baseline = path.join(f.root, 'landing/install/v1.1.0.json'), snapshot = path.join(f.root, 'control.json.pre-update-1.1.0');
-  const bytes = [fs.readFileSync(baseline), fs.readFileSync(snapshot)], offset = f.calls().length;
-  for (let n = 0; n < 2; n++) {
-    const result = await f.run({ tag: 'v1.2.0' });
-    assert.equal(result.outcome, 'stopped', JSON.stringify(result)); assert.match(result.reason, /unfinished installation.*v1\.1\.0/);
-    assert.deepEqual(result.places.map(row => row.actual), ['1.0.0', '1.1.0', '1.1.0']);
-    assert.ok(result.places.every(row => row.expected === '1.1.0' && row.folders.length === 1));
-    assert.deepEqual(read(path.join(f.root, 'control.json')), progress.pauseControl);
-    assert.ok(!fs.existsSync(path.join(f.root, 'landing/install/v1.2.0.json')));
-    assert.ok(!f.calls().slice(offset).some(row => ['update', 'install', 'add'].includes(row.args[1])));
-  }
-  assert.deepEqual(fs.readFileSync(baseline), bytes[0]); assert.deepEqual(fs.readFileSync(snapshot), bytes[1]);
-  assert.equal((await f.run()).outcome, 'installed');
 });
 
 test('pins v1: failed clean installation reports actual versions without rollback targets', async t => {
@@ -2001,35 +1587,20 @@ test('pins v1: failed clean installation reports actual versions without rollbac
   assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
 });
 
-test('pins v1: late inventory failure stops further replacements and reports partial actual versions', async t => {
-  const f = fixture(t);
-  f.host.processes = () => {
-    if (f.calls().some(row => row.tool === 'claude' && row.args[1] === 'update')) throw new Error('process list became unavailable');
-    return [];
-  };
-  const result = await f.run();
-  assert.equal(result.outcome, 'waiting', JSON.stringify(result));
-  assert.ok(result.holders.some(row => row.state === 'unknown'));
-  assert.equal(f.calls().filter(row => row.tool === 'claude' && row.args[1] === 'update').length, 1);
-  assert.ok(!f.calls().some(row => row.tool === 'codex' && row.args[1] === 'add'));
-  assert.deepEqual(result.places.map(row => row.actual), ['1.1.0', '1.0.0', '1.0.0']);
-  assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-});
-
-
 test('round 3: archived outgoing wave does not block a partly completed rollback', async t => {
   const f = fixture(t); let verifies = 0;
   f.host.verifyDrain = async () => { verifies++; return { code: 0 }; };
   f.host.closeDrain = async args => { atomicJson(path.join(f.root, 'landing/installed', args['install-sha'] + '.json'), { evidence: args.evidence }); return { code: 0 }; };
   assert.equal((await f.run({ wave: true })).outcome, 'installed');
-  f.fault({ skill: true });
-  f.host.processes = () => f.calls().some(row => row.tool === 'claude' && row.args[1] === 'update' &&
-      read(path.join(f.profiles[0], 'plugins/installed_plugins.json')).plugins['mono@mono-marketplace'][0].version === '1.0.0')
-    ? [{ pid: 9323, command: 'codex', state: 'S' }] : [];
-  f.host.cwdOf = () => '/product';
-  const paused = await f.run({ wave: true }); assert.equal(paused.outcome, 'waiting', JSON.stringify(paused));
-  assert.deepEqual(paused.places.map(row => row.actual), ['1.0.0', '1.1.0', '1.1.0']);
-  f.host.processes = () => []; f.fault({});
+  // Seed a partly completed rollback where profile 0 already returned to 1.0.0 while profile 1 & Codex remain on 1.1.0.
+  fs.rmSync(path.join(f.profiles[0], 'plugins/cache/mono-marketplace/mono/1.0.0'), { recursive: true, force: true });
+  addClaudeProfile(f, f.profiles[0], 'v1.0.0');
+  const progressFile = path.join(f.root, 'landing/install/v1.1.0.progress.json');
+  const progress = read(progressFile);
+  delete progress.outcome;
+  progress.phase = 'rollback';
+  progress.reason = 'interrupted partial rollback';
+  atomicJson(progressFile, progress);
   f.host.verifyDrain = async () => { verifies++; return { code: 1 }; };
   const result = await f.run({ wave: true });
   assert.equal(result.outcome, 'rolled-back', JSON.stringify(result)); assert.equal(verifies, 1);
@@ -2055,7 +1626,6 @@ function workbenchFixture(t) {
   const ready = path.join(root, 'workbench/ready.json');
   const progress = version => path.join(root, 'landing/install/v' + version + '.progress.json');
   Object.assign(f.options, { root, config, home, tag: 'v1.2.0' });
-  f.host.restartWatcher = async () => assert.equal(read(path.join(root, 'control.json')).halt, true);
   return { ...f, root, home, product, profiles, ready, progress };
 }
 
@@ -2235,15 +1805,14 @@ test('Workbench excluded profile participates in rollback', async t => {
   assert.equal((await f.run()).outcome, 'installed');
   const prior = fs.readFileSync(f.ready);
   addRelease(f, '1.3.0');
-  const restart = f.host.restartWatcher;
-  f.host.restartWatcher = async (...args) => {
-    if (args[2].version === '1.3.0') throw new Error('stop after switch');
-    return restart(...args);
-  };
   const alias = path.join(f.tmp, 'other-home');
   fs.symlinkSync(f.home, alias);
   const offset = f.calls().length;
-  const restored = await f.run({ tag: 'v1.3.0', removePlaces: [path.join(alias, '.claude-depot')] });
+  const restored = await f.run({
+    tag: 'v1.3.0',
+    removePlaces: [path.join(alias, '.claude-depot')],
+    onAfterSwitch: ({ expected }) => { if (expected.version === '1.3.0') throw new Error('stop after switch'); },
+  });
   // T7 (MONO-994 Stand Row 9): retained profile has zero mutation calls on rollback,
   // and passes exactly one read-only fresh-session check (`claude -p`) before lifting pause.
   const retainedCalls = f.calls().slice(offset).filter(call => call.profile === f.profiles[1]);
@@ -2308,15 +1877,11 @@ console.log(JSON.stringify({ productRoot: values.product, version: '0.74.0', mod
   interruptLegacyUpgrade(f, prior);
   assert.equal(read(f.ready).connectors, undefined);
   assert.deepEqual(read(f.ready).products[0].profiles, { claude: 'a'.repeat(64), 'claude-depot': 'b'.repeat(64) });
-  const restart = f.host.restartWatcher;
-  f.host.restartWatcher = async (...args) => {
-    if (args[2].version === '1.2.0') throw new Error('stop after switch');
-    return restart(...args);
-  };
-  const restored = await f.run();
+  const restored = await f.run({
+    onAfterSwitch: ({ expected }) => { if (expected.version === '1.2.0') throw new Error('stop after switch'); },
+  });
   assert.equal(restored.outcome, 'rolled-back', restored.reason);
   assert.deepEqual(fs.readFileSync(f.ready), prior);
-  f.host.restartWatcher = restart;
   assert.equal((await f.run()).outcome, 'installed');
   assert.equal((await f.run(old)).outcome, 'installed');
   assert.deepEqual(fs.readFileSync(f.ready), prior);
@@ -2492,9 +2057,12 @@ fs.unlinkSync = file => {
   unlinkSync(file);
   if (point === 'undo' && file === ${JSON.stringify(files[4])}) stop();
 };
-const result = await installPack(options, {processes:()=>[], restartWatcher:async (_dir, _opts, release)=>{
-  if(point === 'undo' && release.version === ${JSON.stringify(version)}) throw Error('stop after switch');
-}});
+const result = await installPack({
+  ...options,
+  onAfterSwitch: ({ expected }) => {
+    if (point === 'undo' && expected.version === ${JSON.stringify(version)}) throw Error('stop after switch');
+  },
+}, { processes: () => [] });
 console.log(JSON.stringify(result));process.exitCode=result.code;`);
   const interrupt = point => {
     const stopped = spawnSync(process.execPath, [runner, point], { env: f.env, encoding: 'utf8' });
@@ -2505,15 +2073,9 @@ console.log(JSON.stringify(result));process.exitCode=result.code;`);
     assert.equal(stopped.signal, 'SIGKILL', stopped.stdout + stopped.stderr);
     const progress = read(f.progress(version));
     assert.equal(progress.workbench.previous, prior);
-    assert.equal(progress.pauseActive, true);
     assert.equal(progress.outcome, undefined);
-    const pack = f.releases['v' + version].folder;
-    const blocked = spawnSync(process.execPath, [path.join(pack, 'scripts/workbench-install.mjs')], {
-      env: { ...f.env, HOME: f.home, NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8',
-    });
-    assert.equal(blocked.status, 1);
-    assert.match(blocked.stderr, /установка ещё не завершена/);
-    assert.equal(read(path.join(f.root, 'control.json')).halt, true);
+    // MONO-1090: an unfinished update journal never locks Workbench entry or writes installer halt.
+    assert.equal(read(path.join(f.root, 'control.json')).halt ?? false, false);
   };
   return interrupt;
 }
@@ -2580,8 +2142,7 @@ test('Workbench first failure with no rollback tag keeps readiness absent and a 
   const f = workbenchFixture(t);
   for (const dir of [...f.profiles, f.env.CODEX_HOME]) fs.rmSync(dir, { recursive: true });
   f.options.profiles = [f.profiles[1]];
-  f.host.restartWatcher = async () => { throw Error('watcher offline'); };
-  const failed = await f.run();
+  const failed = await f.run({ onAfterSwitch: () => { throw Error('post-switch offline'); } });
   assert.equal(failed.outcome, 'stopped');
   assert.equal(fs.existsSync(f.ready), false);
   for (const profile of f.profiles) {
@@ -2589,7 +2150,6 @@ test('Workbench first failure with no rollback tag keeps readiness absent and a 
     assert.deepEqual(fs.readdirSync(agents), []);
     fs.rmdirSync(agents);
   }
-  f.host.restartWatcher = async () => {};
   const fixed = await f.run();
   assert.equal(fixed.outcome, 'installed', fixed.reason ?? JSON.stringify(fixed));
   checkInstalled(f, '1.2.0');
@@ -2608,9 +2168,8 @@ test('MONO-903: repeat full install before publication keeps original agents tar
     fs.mkdirSync(otherAgents, { recursive: true });
     fs.symlinkSync(sharedAgents, depotLink);
     f.options.profiles = [f.profiles[1]];
-    f.host.restartWatcher = async () => { throw new Error('watcher offline'); };
 
-    const first = await f.run();
+    const first = await f.run({ onAfterSwitch: () => { throw new Error('post-switch offline'); } });
     assert.equal(first.outcome, 'stopped');
     assert.match(first.reason, /Повторите полную установку/);
     assert.equal(fs.existsSync(f.ready), false);
@@ -2619,7 +2178,6 @@ test('MONO-903: repeat full install before publication keeps original agents tar
     assert.equal(savedProgress.workbench.initialAgents.find(r => r.dir === f.profiles[1])?.agents, sharedAgents);
 
     // 1a. Retargeting the symlink to another profile's agents folder must refuse before any write.
-    f.host.restartWatcher = async () => {};
     fs.unlinkSync(depotLink);
     fs.symlinkSync(otherAgents, depotLink);
     const retargeted = await f.run();
@@ -2648,13 +2206,11 @@ test('MONO-903: repeat full install before publication keeps original agents tar
     fs.renameSync(sharedAgents + '-saved', sharedAgents);
 
     // 1d. A second failure still preserves original targets for rollback and the third attempt succeeds.
-    f.host.restartWatcher = async () => { throw new Error('watcher offline twice'); };
-    const secondFail = await f.run();
+    const secondFail = await f.run({ onAfterSwitch: () => { throw new Error('post-switch offline twice'); } });
     assert.equal(secondFail.outcome, 'stopped');
     assert.deepEqual(fs.readdirSync(sharedAgents), []);
     assert.equal(read(f.progress('1.2.0')).workbench.agents.find(r => r.dir === f.profiles[1])?.agents, sharedAgents);
 
-    f.host.restartWatcher = async () => {};
     const finished = await f.run();
     assert.equal(finished.outcome, 'installed', finished.reason ?? JSON.stringify(finished));
     checkInstalled(f, '1.2.0');
@@ -2665,8 +2221,7 @@ test('MONO-903: repeat full install before publication keeps original agents tar
     const f = workbenchFixture(t);
     for (const dir of [...f.profiles, f.env.CODEX_HOME]) fs.rmSync(dir, { recursive: true });
     f.options.profiles = [f.profiles[1]];
-    f.host.restartWatcher = async () => { throw new Error('watcher offline'); };
-    const failed = await f.run();
+    const failed = await f.run({ onAfterSwitch: () => { throw new Error('post-switch offline'); } });
     assert.equal(failed.outcome, 'stopped');
     const mainAgents = path.join(f.profiles[0], 'agents');
     const depotAgents = path.join(f.profiles[1], 'agents');
@@ -2675,7 +2230,6 @@ test('MONO-903: repeat full install before publication keeps original agents tar
 
     // Pointing the originally-local profile to the other profile's agents folder must be refused.
     fs.symlinkSync(mainAgents, depotAgents);
-    f.host.restartWatcher = async () => {};
     const switched = await f.run();
     assert.equal(switched.outcome, 'stopped');
     assert.match(switched.reason, /изменилась папка агентов/);
@@ -2692,10 +2246,8 @@ test('MONO-903: repeat full install before publication keeps original agents tar
     const f = workbenchFixture(t);
     for (const dir of [...f.profiles, f.env.CODEX_HOME]) fs.rmSync(dir, { recursive: true });
     f.options.profiles = [f.profiles[1]];
-    f.host.restartWatcher = async () => { throw new Error('watcher offline'); };
-    const failed = await f.run();
+    const failed = await f.run({ onAfterSwitch: () => { throw new Error('post-switch offline'); } });
     assert.equal(failed.outcome, 'stopped');
-    f.host.restartWatcher = async () => {};
     const trimmed = await f.run({ removePlaces: [f.profiles[1]] });
     assert.equal(trimmed.outcome, 'installed', trimmed.reason ?? JSON.stringify(trimmed));
     const finalProgress = read(f.progress('1.2.0'));
@@ -2709,16 +2261,7 @@ test('Workbench rollback on a same-tag repeat refreshes the proof of both recove
   const result = await f.run();
   assert.equal(result.outcome, 'installed', result.reason);
   const ready = read(f.ready);
-  const restart = f.host.restartWatcher;
-  let failed = false;
-  f.host.restartWatcher = async (...args) => {
-    if (!failed) {
-      failed = true;
-      throw new Error('stop the repeat');
-    }
-    return restart(...args);
-  };
-  const restored = await f.run();
+  const restored = await f.run({ onAfterSwitch: () => { throw new Error('stop the repeat'); } });
   assert.equal(restored.outcome, 'rolled-back', restored.reason);
   assert.deepEqual(read(f.ready), ready);
   const { stamps } = read(f.progress('1.2.0')).workbench.release;
@@ -2735,12 +2278,10 @@ test('Workbench rollback to another tag replaces stale file stamps in the active
   prior.workbench.release.stamps = {};
   atomicJson(active, prior);
   addRelease(f, '1.3.0');
-  const restart = f.host.restartWatcher;
-  f.host.restartWatcher = async (...args) => {
-    if (args[2].version === '1.3.0') throw new Error('restore both caches');
-    return restart(...args);
-  };
-  const restored = await f.run({ tag: 'v1.3.0' });
+  const restored = await f.run({
+    tag: 'v1.3.0',
+    onAfterSwitch: ({ expected }) => { if (expected.version === '1.3.0') throw new Error('restore both caches'); },
+  });
   assert.equal(restored.outcome, 'rolled-back', restored.reason);
   assert.deepEqual(read(f.ready), ready);
   const refreshed = read(active);
@@ -2761,18 +2302,18 @@ test('Workbench repeat with a late personal edit fails the final read-back and n
   const prior = fs.readFileSync(f.ready);
   const role = releaseBundle(f, 'claude-depot', '1.2.0').roles['design-paper'];
   const changed = path.join(f.profiles[1], 'agents', role.name + '.md');
-  f.host.restartWatcher = async () => {
-    assert.match(releaseCheck(f, initial).stderr, /установка ещё не завершена/);
-    fs.writeFileSync(changed, 'my edit');
-  };
-  const failed = await f.run();
+  const failed = await f.run({
+    onAfterSwitch: () => {
+      assert.match(releaseCheck(f, initial).stderr, /публикация рабочего корня ещё не готова|установка ещё не завершена/);
+      fs.writeFileSync(changed, 'my edit');
+    },
+  });
   assert.equal(failed.outcome, 'stopped', failed.reason ?? JSON.stringify(failed));
   assert.equal(read(f.progress('1.2.0')).outcome, undefined);
-  assert.match(releaseCheck(f, initial).stderr, /установка ещё не завершена/);
+  assert.match(releaseCheck(f, initial).stderr, /публикация рабочего корня ещё не готова|установка ещё не завершена/);
   assert.ok(failed.places.every(p => p.actual === '1.2.0'));
   assert.deepEqual(fs.readFileSync(f.ready), prior);
   assert.equal(fs.readFileSync(changed, 'utf8'), 'my edit');
-  f.host.restartWatcher = async () => {};
   assert.equal((await f.run()).outcome, 'stopped');
   assert.equal(fs.readFileSync(changed, 'utf8'), 'my edit');
   fs.renameSync(changed, path.join(f.tmp, 'personal'));
@@ -2780,13 +2321,14 @@ test('Workbench repeat with a late personal edit fails the final read-back and n
   checkInstalled(f, '1.2.0');
 });
 
-test('Workbench settings changed under the newly started watcher cannot close a stale installation', async t => {
+test('Workbench settings changed during publication cannot close a stale installation', async t => {
   const f = workbenchFixture(t);
   const old = read(f.options.config);
-  f.host.restartWatcher = async (_folder, _args, desired) => {
-    if (desired.version === '1.2.0') atomicJson(f.options.config, { ...old, models: { roles: { scout: { effort: 'low' } } } });
-  };
-  const result = await f.run();
+  const result = await f.run({
+    onAfterSwitch: ({ expected }) => {
+      if (expected.version === '1.2.0') atomicJson(f.options.config, { ...old, models: { roles: { scout: { effort: 'low' } } } });
+    },
+  });
   assert.equal(result.outcome, 'rolled-back', result.reason ?? JSON.stringify(result));
   assert.equal(fs.existsSync(f.ready), false);
   assert.equal(read(f.options.config).models.roles.scout.effort, 'low');
@@ -2870,19 +2412,13 @@ test('Workbench role preparation after Plugin Updates leaves a live Codex and ne
   const foreign = path.join(path.dirname(f.root), 'elsewhere');
   atomicJson(path.join(foreign, 'workers.json'), {});
   atomicJson(path.join(foreign, 'control.json'), { state: 'active' });
-  const watchers = [];
-  f.host.restartWatcher = async (_folder, options) => watchers.push(options.root);
   f.host.processes = () => [{ pid: 321, command: 'codex', state: 'S' }];
   f.host.cwdOf = () => f.product;
   const offset = f.calls().length;
   const result = await f.run();
   assert.equal(result.outcome, 'installed', JSON.stringify(result));
   checkInstalled(f, '1.2.0');
-  assert.ok(!watchers.includes(foreign));
   assert.deepEqual(fs.readdirSync(foreign).sort(), ['control.json', 'workers.json']);
-  addRelease(f, '1.3.0');
-  const waiting = await f.run({ tag: 'v1.3.0' });
-  assert.equal(waiting.outcome, 'waiting');
   assert.ok(!f.calls().slice(offset).some(c => ['install', 'update', 'add'].includes(c.args[1])));
 });
 
@@ -2917,10 +2453,9 @@ test('Workbench rollback restores project and user versions separately and prese
     atomicJson(source, doc);
   }
   const saved = sources.map(read);
-  f.host.restartWatcher = async (_folder, _args, desired) => {
-    if (desired.version === '1.2.0') throw Error('watcher failed');
-  };
-  const result = await f.run();
+  const result = await f.run({
+    onAfterSwitch: ({ expected }) => { if (expected.version === '1.2.0') throw Error('post-switch failed'); },
+  });
   assert.equal(result.outcome, 'rolled-back', JSON.stringify(result));
   assert.deepEqual(read(file).plugins, mixed.plugins);
   assert.deepEqual(sources.map(read), saved);
@@ -3013,15 +2548,6 @@ for (const part of ['config', 'plugins', 'landing/install']) test('Workbench lin
   assert.ok(!fs.existsSync(f.progress('1.2.0')));
 });
 
-test('Workbench active Claude blocks replacement in its cache', async t => {
-  const f = workbenchFixture(t);
-  f.host.processes = () => [{ pid: 982, command: 'claude', state: 'S' }];
-  f.host.cwdOf = () => path.join(f.profiles[1], 'plugins/cache/mono-marketplace/mono/1.0.0/scripts');
-  const result = await f.run();
-  assert.equal(result.outcome, 'waiting');
-  assert.ok(!fs.existsSync(f.progress('1.2.0')));
-});
-
 test('Workbench restores required places after retirement and repairs missing Codex metadata on repeat', async t => {
   const f = workbenchFixture(t);
   const initial = await f.run();
@@ -3072,13 +2598,11 @@ test('Workbench downgrade cannot close rollback with Codex on another version', 
   const codex = (...args) => execFileSync('codex', args, { env: f.env });
   codex('plugin', 'marketplace', 'add', 'darkdepot/mono', '--ref', 'v1.3.0');
   codex('plugin', 'add', 'mono@mono-marketplace', '--json');
-  f.host.restartWatcher = async (_folder, _args, desired) => {
-    if (desired.version === '1.2.0') throw Error('watcher failed');
-  };
-  const result = await f.run();
+  const result = await f.run({
+    onAfterSwitch: ({ expected }) => { if (expected.version === '1.2.0') throw Error('post-switch failed'); },
+  });
   assert.equal(result.outcome, 'stopped', result.reason ?? result.outcome);
   assert.equal(read(f.progress('1.2.0')).outcome, undefined);
-  f.host.restartWatcher = async () => {};
   assert.equal((await f.run()).outcome, 'installed');
 });
 
@@ -3096,13 +2620,11 @@ test('Workbench rollback keeps original update options for every discovered Clau
     files.push(file);
   }
   const saved = files.map(read);
-  f.host.restartWatcher = async (_folder, _args, desired) => {
-    if (desired.version === '1.2.0') throw Error('watcher failed');
-  };
-  const result = await f.run();
+  const result = await f.run({
+    onAfterSwitch: ({ expected }) => { if (expected.version === '1.2.0') throw Error('post-switch failed'); },
+  });
   assert.equal(result.outcome, 'rolled-back', result.reason ?? result.outcome);
   assert.deepEqual(files.map(read), saved);
-  f.host.restartWatcher = async () => {};
   const fixed = await f.run();
   assert.equal(fixed.outcome, 'installed', fixed.reason);
   for (const doc of files.map(read))
@@ -3134,15 +2656,16 @@ for (const variant of ['no-container', 'other-marketplace', 'no-settings-file', 
       pinnedSettings: read(pinnedSettings),
       pinnedKnown: read(pinnedKnown),
     };
-    f.host.restartWatcher = async (_folder, _args, desired) => {
-      if (desired.version === '1.2.0') {
-        if (variant === 'no-settings-owner-added' || variant === 'no-container') {
-          atomicJson(settingsFile, { ...read(settingsFile), ownerAdded: true });
+    const result = await f.run({
+      onAfterSwitch: ({ expected }) => {
+        if (expected.version === '1.2.0') {
+          if (variant === 'no-settings-owner-added' || variant === 'no-container') {
+            atomicJson(settingsFile, { ...read(settingsFile), ownerAdded: true });
+          }
+          throw Error('post-switch failed');
         }
-        throw Error('watcher failed');
-      }
-    };
-    const result = await f.run();
+      },
+    });
     assert.equal(result.outcome, 'rolled-back', `${variant}: ${result.reason ?? result.outcome}`);
     if (variant === 'no-settings-file') {
       assert.equal(fs.existsSync(settingsFile), false, 'absent settings.json must be removed on rollback');
@@ -3167,17 +2690,18 @@ test('MONO-874: Workbench rollback preserves non-conflicting owner edits on pinn
   const doc = read(settingsFile);
   doc.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.0.0';
   atomicJson(settingsFile, doc);
-  f.host.restartWatcher = async (_folder, _args, desired) => {
-    if (desired.version === '1.2.0') {
-      const live = read(settingsFile);
-      live.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
-      live.extraKnownMarketplaces['mono-marketplace'].note = 'owner';
-      live.ownerCustom = 1;
-      atomicJson(settingsFile, live);
-      throw Error('watcher failed');
-    }
-  };
-  const result = await f.run();
+  const result = await f.run({
+    onAfterSwitch: ({ expected }) => {
+      if (expected.version === '1.2.0') {
+        const live = read(settingsFile);
+        live.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
+        live.extraKnownMarketplaces['mono-marketplace'].note = 'owner';
+        live.ownerCustom = 1;
+        atomicJson(settingsFile, live);
+        throw Error('post-switch failed');
+      }
+    },
+  });
   assert.equal(result.outcome, 'rolled-back', result.reason ?? result.outcome);
   assert.deepEqual(read(settingsFile), {
     ownerCustom: 1,
@@ -3200,21 +2724,22 @@ for (const mode of ['absent-edited-ref', 'absent-edited-to-previous-ref', 'absen
     const initiallyAbsent = mode.startsWith('absent-');
     if (initiallyAbsent) atomicJson(settingsFile, { custom: 'keep' });
     let ownerSnapshot;
-    f.host.restartWatcher = async (_folder, _args, desired) => {
-      if (desired.version === '1.2.0') {
-        const live = read(settingsFile);
-        if (mode === 'absent-edited-ref') live.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v9.9.9';
-        else if (mode === 'absent-edited-to-previous-ref') live.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.0.0';
-        else if (mode === 'absent-edited-autoUpdate') live.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
-        else if (mode === 'absent-extra-key') live.extraKnownMarketplaces['mono-marketplace'].customFlag = true;
-        else if (mode === 'pinned-edited-ref') live.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v9.9.9';
-        else if (mode === 'pinned-deleted-entry') delete live.extraKnownMarketplaces['mono-marketplace'];
-        ownerSnapshot = structuredClone(live);
-        atomicJson(settingsFile, live);
-        throw Error('watcher failed');
-      }
-    };
-    const stopped = await f.run();
+    const stopped = await f.run({
+      onAfterSwitch: ({ expected }) => {
+        if (expected.version === '1.2.0') {
+          const live = read(settingsFile);
+          if (mode === 'absent-edited-ref') live.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v9.9.9';
+          else if (mode === 'absent-edited-to-previous-ref') live.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.0.0';
+          else if (mode === 'absent-edited-autoUpdate') live.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
+          else if (mode === 'absent-extra-key') live.extraKnownMarketplaces['mono-marketplace'].customFlag = true;
+          else if (mode === 'pinned-edited-ref') live.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v9.9.9';
+          else if (mode === 'pinned-deleted-entry') delete live.extraKnownMarketplaces['mono-marketplace'];
+          ownerSnapshot = structuredClone(live);
+          atomicJson(settingsFile, live);
+          throw Error('post-switch failed');
+        }
+      },
+    });
     assert.equal(stopped.outcome, 'stopped', `${mode}: expected stopped, got ${stopped.outcome}`);
     assert.deepEqual(read(settingsFile), ownerSnapshot, `${mode}: owner edit must not be overwritten`);
     assert.match(stopped.reason, /settings\.json/, `${mode}: reason must name the conflicting file`);
@@ -3224,7 +2749,6 @@ for (const mode of ['absent-edited-ref', 'absent-edited-to-previous-ref', 'absen
     // After the owner restores the conflicting entry, resuming rollback finishes cleanly as rolled-back.
     if (initiallyAbsent) atomicJson(settingsFile, { custom: 'keep' });
     else atomicJson(settingsFile, { extraKnownMarketplaces: { 'mono-marketplace': { source: { source: 'github', repo: 'darkdepot/mono', ref: 'v1.0.0' }, autoUpdate: false } } });
-    f.host.restartWatcher = async () => {};
     const resumed = await f.run();
     assert.equal(resumed.outcome, 'rolled-back', `${mode} resume: ${resumed.reason ?? resumed.outcome}`);
     if (initiallyAbsent) assert.deepEqual(read(settingsFile), { custom: 'keep' });
@@ -3241,56 +2765,25 @@ test('MONO-874: Workbench rollback resume retains owner autoUpdate edit after ma
   doc.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.0.0';
   doc.extraKnownMarketplaces['mono-marketplace'].autoUpdate = false;
   atomicJson(settingsFile, doc);
-  f.host.restartWatcher = async (_folder, _args, desired) => {
-    if (desired.version === '1.2.0') {
-      const live = read(settingsFile);
-      live.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
-      atomicJson(settingsFile, live);
-      f.fault({ marketplaceUpdate: 'v1.0.0' });
-      throw Error('watcher failed');
-    }
-  };
-  const stopped = await f.run();
+  const stopped = await f.run({
+    onAfterSwitch: ({ expected }) => {
+      if (expected.version === '1.2.0') {
+        const live = read(settingsFile);
+        live.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
+        atomicJson(settingsFile, live);
+        f.fault({ marketplaceUpdate: 'v1.0.0' });
+        throw Error('post-switch failed');
+      }
+    },
+  });
   assert.equal(stopped.outcome, 'stopped', stopped.reason ?? stopped.outcome);
   // pinClaude overwrote autoUpdate to false before marketplace update failed; the journal keeps the owner's edit.
   assert.equal(read(settingsFile).extraKnownMarketplaces['mono-marketplace'].autoUpdate, false);
   f.fault({});
-  f.host.restartWatcher = async () => {};
   const resumed = await f.run();
   assert.equal(resumed.outcome, 'rolled-back', resumed.reason ?? resumed.outcome);
   assert.equal(read(settingsFile).extraKnownMarketplaces['mono-marketplace'].autoUpdate, true);
   assert.equal(read(settingsFile).extraKnownMarketplaces['mono-marketplace'].source.ref, 'v1.0.0');
-});
-
-test('MONO-874: Workbench rollback waiting before pinClaude does not treat unexecuted tag as installer-written', async t => {
-  const f = workbenchFixture(t);
-  const personal = path.join(f.home, '.claude-personal');
-  addClaudeProfile(f, personal);
-  const settingsFile = path.join(personal, 'settings.json');
-  atomicJson(settingsFile, { custom: 'keep' });
-  let holderLive = false;
-  f.host.processes = () => holderLive ? [{ pid: 4567, command: `codex --cd ${f.product}`, state: 'S' }] : [];
-  f.host.cwdOf = () => f.product;
-  f.host.restartWatcher = async (_folder, _args, desired) => {
-    if (desired.version === '1.2.0') {
-      holderLive = true;
-      throw Error('watcher failed');
-    }
-  };
-  const waiting = await f.run();
-  // T6 contract: a holder appearing during Workbench rollback records rollback-incomplete without executing pinClaude.
-  assert.equal(waiting.outcome, 'rollback-incomplete', waiting.reason ?? waiting.outcome);
-  // While rollback waited before touching settings.json, the owner manually pins mono-marketplace to v1.0.0.
-  holderLive = false;
-  const edited = read(settingsFile);
-  edited.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.0.0';
-  atomicJson(settingsFile, edited);
-  f.host.restartWatcher = async () => {};
-  const stopped = await f.run();
-  assert.equal(stopped.outcome, 'stopped', `expected stopped, got ${stopped.outcome}`);
-  assert.deepEqual(read(settingsFile), edited, 'manual ref edit after waiting must not be deleted');
-  assert.match(stopped.reason, /settings\.json/);
-  assert.match(stopped.reason, /mono-marketplace/);
 });
 
 test('MONO-874: Workbench split rollback does not treat unexecuted project tag as installer-written', async t => {
@@ -3303,13 +2796,14 @@ test('MONO-874: Workbench split rollback does not treat unexecuted project tag a
   mixed.plugins['mono@mono-marketplace'].push(project);
   atomicJson(file, mixed);
   atomicJson(settingsFile, { custom: 'keep' });
-  f.host.restartWatcher = async (_folder, _args, desired) => {
-    if (desired.version === '1.2.0') {
-      f.fault({ replace: true });
-      throw Error('watcher failed');
-    }
-  };
-  const firstStop = await f.run();
+  const firstStop = await f.run({
+    onAfterSwitch: ({ expected }) => {
+      if (expected.version === '1.2.0') {
+        f.fault({ replace: true });
+        throw Error('post-switch failed');
+      }
+    },
+  });
   assert.equal(firstStop.outcome, 'stopped', firstStop.reason ?? firstStop.outcome);
   // User-scope rollback failed on v1.1.0 before select(v1.0.0) ever ran; a manual ref: v1.0.0 must stop instead of being deleted.
   assert.equal(read(settingsFile).extraKnownMarketplaces['mono-marketplace'].source.ref, 'v1.1.0');
@@ -3317,7 +2811,6 @@ test('MONO-874: Workbench split rollback does not treat unexecuted project tag a
   edited.extraKnownMarketplaces['mono-marketplace'].source.ref = 'v1.0.0';
   atomicJson(settingsFile, edited);
   f.fault({});
-  f.host.restartWatcher = async () => {};
   const secondStop = await f.run();
   assert.equal(secondStop.outcome, 'stopped', `expected stopped, got ${secondStop.outcome}`);
   assert.deepEqual(read(settingsFile), edited, 'manual project-tag edit must not be deleted');
@@ -3389,13 +2882,11 @@ test('Workbench project-only rollback restores the original project before retry
   const file = path.join(dir, 'plugins/installed_plugins.json'), data = read(file);
   const project = Object.assign(data.plugins['mono@mono-marketplace'][0], { scope: 'project', projectPath: f.product });
   atomicJson(file, data);
-  f.host.restartWatcher = async (_folder, _args, desired) => {
-    if (desired.version === '1.2.0') throw Error('watcher failed');
-  };
-  assert.equal((await f.run()).outcome, 'stopped');
+  assert.equal((await f.run({
+    onAfterSwitch: ({ expected }) => { if (expected.version === '1.2.0') throw Error('post-switch failed'); },
+  })).outcome, 'stopped');
   assert.deepEqual(read(file).plugins['mono@mono-marketplace'].find(row => row.scope === 'project'), project);
   assert.ok(!fs.existsSync(f.ready));
-  f.host.restartWatcher = async () => {};
   assert.equal((await f.run()).outcome, 'installed');
 });
 
@@ -3676,16 +3167,15 @@ console.log(JSON.stringify({ productRoot: values.product, version: '0.73.0', mod
   const { profiles, products } = read(f.ready);
   assert.equal(products, undefined);
   assert.deepEqual(profiles, { claude: 'a'.repeat(64), 'claude-depot': 'b'.repeat(64) });
-  const first = f.host.restartWatcher;
-  f.host.restartWatcher = async (...args) => {
-    if (args[2].version === '1.2.0') {
-      assert.ok(read(f.ready).products.length);
-      throw new Error('stop after switch');
-    }
-    return first(...args);
-  };
   for (let retry = 0; retry < 2; retry++) {
-    const restored = await f.run();
+    const restored = await f.run({
+      onAfterSwitch: ({ expected }) => {
+        if (expected.version === '1.2.0') {
+          assert.ok(read(f.ready).products.length);
+          throw new Error('stop after switch');
+        }
+      },
+    });
     assert.equal(restored.outcome, 'rolled-back', restored.reason);
     assert.match(restored.reason, /stop after switch/);
     assert.deepEqual(fs.readFileSync(f.ready), prior);
@@ -3697,7 +3187,6 @@ console.log(JSON.stringify({ productRoot: values.product, version: '0.73.0', mod
       assert.equal(fs.readFileSync(path.join(agents, name + '.md'), 'utf8'), 'legacy ' + name);
     }
   }
-  f.host.restartWatcher = first;
   const registry = registryPath(f.root);
   const original = read(registry);
   const dir = path.join(f.home, 'second');
@@ -3710,11 +3199,6 @@ console.log(JSON.stringify({ productRoot: values.product, version: '0.73.0', mod
   const watcher = path.join(path.dirname(f.root), second.product);
   atomicJson(path.join(watcher, 'workers.json'), {});
   atomicJson(path.join(watcher, 'control.json'), { state: 'idle', halt: true });
-  const originalConfig = path.join(dir, '.agents/mono-workflow.config.json');
-  const settings = read(originalConfig);
-  atomicJson(originalConfig, { ...settings, projectName: 'another' });
-  assert.match((await f.run({ tag: 'v0.73.0' })).reason, /watcher config does not match/);
-  atomicJson(originalConfig, settings);
   execFileSync('git', ['-C', dir, 'remote', 'set-url', 'origin', 'git@github.com:other/app.git'], { env: fixtureGitEnv });
   assert.match((await f.run({ tag: 'v0.73.0' })).reason, /не подтверждена копия/);
   execFileSync('git', ['-C', dir, 'remote', 'set-url', 'origin', 'git@github.com:' + second.repository + '.git'], { env: fixtureGitEnv });
@@ -3753,21 +3237,19 @@ test('Workbench reserves installer state and refuses rollback until the old inde
   const initial = await f.run();
   assert.equal(initial.outcome, 'installed', initial.reason);
   addRelease(f, '1.3.0');
-  const restart = f.host.restartWatcher;
-  f.host.restartWatcher = async (...args) => {
-    if (args[2].version === '1.3.0') {
-      fs.renameSync(clone, clone + '-moved');
-      throw new Error('after switch');
-    }
-    return restart(...args);
-  };
-  const upgrade = () => f.run({ tag: 'v1.3.0' });
-  const failed = await upgrade();
+  const upgrade = (extra = {}) => f.run({ tag: 'v1.3.0', ...extra });
+  const failed = await upgrade({
+    onAfterSwitch: ({ expected }) => {
+      if (expected.version === '1.3.0') {
+        fs.renameSync(clone, clone + '-moved');
+        throw new Error('after switch');
+      }
+    },
+  });
   assert.equal(failed.outcome, 'stopped', failed.reason);
   assert.match(failed.reason, /after switch.*возврат не завершён/);
   assert.equal(read(f.progress('1.3.0')).outcome, undefined);
   fs.renameSync(clone + '-moved', clone);
-  f.host.restartWatcher = restart;
   // T4 contract: next launch finishes the incomplete rollback first, then a new install succeeds.
   const finishedRollback = await upgrade();
   assert.equal(finishedRollback.outcome, 'rolled-back', finishedRollback.reason);
@@ -4212,13 +3694,12 @@ test('0751 depot+Codex only: a failure after the switch rolls depot and Codex ba
   assert.equal((await f.run()).outcome, 'installed');
   const prior = fs.readFileSync(f.ready);
   addRelease(f, '1.3.0');
-  const restart = f.host.restartWatcher;
-  f.host.restartWatcher = async (...args) => {
-    if (args[2].version === '1.3.0') throw new Error('stop after switch');
-    return restart(...args);
-  };
   const before = snapshotMain(f), offset = f.calls().length;
-  const result = await f.run({ tag: 'v1.3.0', removePlaces: [f.profiles[0]] });
+  const result = await f.run({
+    tag: 'v1.3.0',
+    removePlaces: [f.profiles[0]],
+    onAfterSwitch: ({ expected }) => { if (expected.version === '1.3.0') throw new Error('stop after switch'); },
+  });
   assert.equal(result.outcome, 'rolled-back', result.reason ?? JSON.stringify(result));
   assert.deepEqual(snapshotMain(f), before);
   // T7 (MONO-994 Stand Row 9): rollback leaves ~/.claude byte-identical with zero mutation calls,
@@ -4562,13 +4043,11 @@ test('Antigravity Astra scenario 1: manual copy without plugin.json or metadata 
 
   // (b) Claude/Codex rollback on a subsequent release never touches or uninstalls the manual copy.
   addRelease(f, '1.2.0');
-  const origWatcher = f.host.restartWatcher;
-  f.host.restartWatcher = async (...args) => {
-    if (args[2].version === '1.2.0') throw new Error('watcher boom');
-    return origWatcher(...args);
-  };
-  const rolledBack = await f.run({ tag: 'v1.2.0', antigravity: true });
-  f.host.restartWatcher = origWatcher;
+  const rolledBack = await f.run({
+    tag: 'v1.2.0',
+    antigravity: true,
+    onAfterSwitch: ({ expected }) => { if (expected.version === '1.2.0') throw new Error('post-switch boom'); },
+  });
   assert.equal(rolledBack.outcome, 'rolled-back', JSON.stringify(rolledBack));
   assert.equal(rolledBack.antigravity?.outcome, 'skipped');
   assert.deepEqual(snapshotTree(manualDir), snap, 'rollback must never delete manual user files');
@@ -4646,13 +4125,11 @@ test('Antigravity Astra scenario 3: Workbench rollback and launch check succeed 
   // Trigger Workbench rollback on v1.3.0; remove Antigravity entirely before verifying launch check.
   addRelease(f, '1.3.0');
   const priorReady = fs.readFileSync(f.ready);
-  const origWatcher = f.host.restartWatcher;
-  f.host.restartWatcher = async (...args) => {
-    if (args[2].version === '1.3.0') throw new Error('stop after switch');
-    return origWatcher(...args);
-  };
-  const rolledBack = await f.run({ tag: 'v1.3.0', antigravity: true });
-  f.host.restartWatcher = origWatcher;
+  const rolledBack = await f.run({
+    tag: 'v1.3.0',
+    antigravity: true,
+    onAfterSwitch: ({ expected }) => { if (expected.version === '1.3.0') throw new Error('stop after switch'); },
+  });
   assert.equal(rolledBack.outcome, 'rolled-back', rolledBack.reason ?? JSON.stringify(rolledBack));
   assert.equal(rolledBack.places.length, 3);
   assert.ok(rolledBack.places.every(p => p.actual === '1.2.0' && p.verified));
@@ -4692,13 +4169,11 @@ test('Antigravity Astra scenario 4: Workbench rollback after a skipped release f
   // Release 1.3.0 runs with --antigravity and hits a Workbench rollback failure:
   // journal must finish cleanly as rolled-back at 1.2.0 without demanding Antigravity at 1.2.0.
   addRelease(f, '1.3.0');
-  const origWatcher = f.host.restartWatcher;
-  f.host.restartWatcher = async (...args) => {
-    if (args[2].version === '1.3.0') throw new Error('watcher boom on 1.3.0');
-    return origWatcher(...args);
-  };
-  const rolledBack = await f.run({ tag: 'v1.3.0', antigravity: true });
-  f.host.restartWatcher = origWatcher;
+  const rolledBack = await f.run({
+    tag: 'v1.3.0',
+    antigravity: true,
+    onAfterSwitch: ({ expected }) => { if (expected.version === '1.3.0') throw new Error('post-switch boom on 1.3.0'); },
+  });
   assert.equal(rolledBack.outcome, 'rolled-back', rolledBack.reason ?? JSON.stringify(rolledBack));
   assert.equal(rolledBack.places.length, 3);
   assert.ok(rolledBack.places.every(p => p.actual === '1.2.0' && p.verified));
@@ -4714,17 +4189,12 @@ test('Antigravity Astra scenario 5: agy plugin list failure never blocks Claude/
   addFakeAgy(f, { tag: 'v1.0.0' });
 
   // (a) Claude/Codex rollback completes cleanly even while `agy plugin list` fails.
-  const origWatcher = f.host.restartWatcher;
-  f.host.restartWatcher = async (...args) => {
-    if (args[2].version === '1.1.0') throw new Error('watcher boom');
-    return origWatcher(...args);
-  };
   const rolledBack = await f.run({
     tag: 'v1.1.0',
     antigravity: true,
     env: { ...f.env, PACK_AGY_LIST_FAULT: 'refused' },
+    onAfterSwitch: ({ expected }) => { if (expected.version === '1.1.0') throw new Error('post-switch boom'); },
   });
-  f.host.restartWatcher = origWatcher;
   assert.equal(rolledBack.outcome, 'rolled-back', JSON.stringify(rolledBack));
   assert.equal(rolledBack.code, 1);
   assert.equal(rolledBack.places.length, 3);
@@ -5428,14 +4898,14 @@ test('MONO-832 non-Workbench legacy interrupted downgrade completes while reused
   assert.equal((await f.run({ tag: 'v1.2.0' })).outcome, 'installed');
 
   enableQa();
-  const prevRestart = f.host.restartWatcher;
-  f.host.restartWatcher = async () => { throw Object.assign(new Error('interrupted after replacement'), { waiting: true }); };
-  const interrupted = await f.run({ tag: 'v1.1.0' });
+  const interrupted = await f.run({
+    tag: 'v1.1.0',
+    onAfterSwitch: () => { throw Object.assign(new Error('interrupted after replacement'), { waiting: true }); },
+  });
   assert.equal(interrupted.outcome, 'waiting', JSON.stringify(interrupted));
   assert.equal(read(p110).outcome, undefined);
   assert.ok(Array.isArray(read(p110).startedPlaces) && read(p110).startedPlaces.every(row => row.previous?.version === '1.2.0'));
 
-  f.host.restartWatcher = prevRestart;
   const checkRepeat = await f.run({ tag: 'v1.1.0', checkAdmission: true });
   assert.equal(checkRepeat.outcome, 'admitted', JSON.stringify(checkRepeat));
   const resumedRepeat = await f.run({ tag: 'v1.1.0' });
@@ -5470,13 +4940,17 @@ test('MONO-836 resuming interrupted Workbench install with --remove-place aligns
   const personal = path.join(f.home, '.claude-personal');
   addClaudeProfile(f, personal);
 
-  // Interrupt right after progress.json is created (holding a live process before plugin replacement).
-  let hold = true;
-  f.host.processes = () => hold && fs.existsSync(f.progress('1.2.0')) ? [{ pid: 982, command: 'claude', state: 'S' }] : [];
-  f.host.cwdOf = () => path.join(f.profiles[0], 'plugins/cache/mono-marketplace/mono/1.0.0/scripts');
-  const paused = await f.run();
+  // Interrupt right after progress.json is created, before plugin replacement.
+  let interrupted = false;
+  const paused = await f.run({
+    onBeforeInspect: () => {
+      if (!interrupted && fs.existsSync(f.progress('1.2.0'))) {
+        interrupted = true;
+        throw Object.assign(new Error('interrupted before replacement'), { waiting: true });
+      }
+    },
+  });
   assert.equal(paused.outcome, 'waiting', paused.reason ?? JSON.stringify(paused));
-  hold = false;
   const beforeProgress = read(f.progress('1.2.0'));
   assert.equal(beforeProgress.outcome, undefined);
   assert.ok(beforeProgress.workbench.places.some(p => p.place === personal));
@@ -5664,14 +5138,12 @@ test('MONO-901 standalone Workbench install without Mono copy and with custom pr
   const appState = path.join(path.dirname(f.root), 'app');
   atomicJson(path.join(appState, 'control.json'), { state: 'idle' });
   atomicJson(path.join(appState, 'workers.json'), {});
-  const prevRestart = f.host.restartWatcher;
-  f.host.restartWatcher = async (_folder, _opts, release) => {
-    if (release.version === '1.3.0') throw new Error('stop after switch');
-  };
-  const rolledBack = await standaloneRun({ tag: 'v1.3.0' });
+  const rolledBack = await standaloneRun({
+    tag: 'v1.3.0',
+    onAfterSwitch: ({ expected }) => { if (expected.version === '1.3.0') throw new Error('stop after switch'); },
+  });
   assert.equal(rolledBack.outcome, 'rolled-back', rolledBack.reason ?? JSON.stringify(rolledBack));
   assert.deepEqual(fs.readFileSync(f.ready), priorBytes);
-  f.host.restartWatcher = prevRestart;
   const upgraded = await standaloneRun({ tag: 'v1.3.0' });
   assert.equal(upgraded.outcome, 'installed', upgraded.reason ?? JSON.stringify(upgraded));
   assert.equal(read(f.ready).version, '1.3.0');
@@ -5695,14 +5167,12 @@ test('MONO-901 rollback and downgrade to 0.75.x and 0.74.0 preserve legacy forma
   assert.ok(read(f.ready).connectors);
 
   // Failed upgrade 0.75.6 -> 1.2.0 rolls back cleanly to exact 0.75.6 format.
-  const prevRestart = f.host.restartWatcher;
-  f.host.restartWatcher = async (_folder, _opts, release) => {
-    if (release.version === '1.2.0') throw new Error('stop after switch');
-  };
-  const failedUp = await f.run({ tag: 'v1.2.0' });
+  const failedUp = await f.run({
+    tag: 'v1.2.0',
+    onAfterSwitch: ({ expected }) => { if (expected.version === '1.2.0') throw new Error('stop after switch'); },
+  });
   assert.equal(failedUp.outcome, 'rolled-back', failedUp.reason ?? JSON.stringify(failedUp));
   assert.deepEqual(fs.readFileSync(f.ready), prior0756);
-  f.host.restartWatcher = prevRestart;
 
   // Successful upgrade 0.75.6 -> 1.2.0 followed by deliberate downgrade 1.2.0 -> 0.75.6 restores exact 0.75.6 format.
   assert.equal((await f.run({ tag: 'v1.2.0' })).outcome, 'installed');

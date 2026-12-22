@@ -251,8 +251,8 @@ export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
 
   let action = 'created', requestId, sequence, status;
   if (existing && existing.key === normalized.key) {
-    if (['queued', 'preparing'].includes(existing.state)) {
-      if (isPublisherLive(existing.publisher, { isLockTreeDead, bootUuid })) {
+    if (['queued', 'preparing', 'waiting'].includes(existing.state)) {
+      if (existing.state === 'waiting' || isPublisherLive(existing.publisher, { isLockTreeDead, bootUuid })) {
         return reply(existing.requestId, existing.sequence, existing, { code: 0, started: false, continued: true, deduplicated: true, alreadyActive: false, status: existing });
       }
       action = 'continue-existing';
@@ -340,6 +340,61 @@ export function formatUpdateSummary(status) {
   return `Обновление Mono до ${ver}: ${status.state}${status.reason ? ` (${status.reason})` : ''}`;
 }
 
+function cleanupRequestLaunchd(realRoot, { requestId, label, launchMode, uid, launchctl, maxBootoutAttempts }) {
+  const plistPath = updatePlistPath(realRoot, requestId);
+  if (launchMode === 'launchd' || stat(plistPath)) {
+    try { if (stat(plistPath)) fs.unlinkSync(plistPath); } catch { /* ignore */ }
+    try {
+      bootoutLaunchdLabel(realRoot, {
+        label, opId: requestId, uid, launchctl, maxAttempts: maxBootoutAttempts,
+      });
+    } catch { /* best effort */ }
+  }
+}
+
+// Pick the newest queued/waiting update request strictly newer than both finishedRequest and active.json,
+// marking any strictly older pending requests `superseded` so newer versions are never silently lost.
+function popNewestPendingUpdate(realRoot, finishedRequest, { now, uid, launchctl, maxBootoutAttempts }) {
+  const reqsDir = path.join(updatesRootDir(realRoot), 'requests');
+  if (!stat(reqsDir)?.isDirectory()) return null;
+  const activeSeq = Number.isInteger(readRegularJson(updateActivePath(realRoot))?.sequence)
+    ? readRegularJson(updateActivePath(realRoot)).sequence
+    : 0;
+  const pending = [];
+  for (const entry of fs.readdirSync(reqsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name === finishedRequest.requestId) continue;
+    const stFile = path.join(reqsDir, entry.name, 'status.json');
+    const st = readRegularJson(stFile);
+    if (!st || !['waiting', 'queued'].includes(st.state) || !Number.isInteger(st.sequence)) continue;
+    pending.push({ requestId: entry.name, statusFile: stFile, status: st });
+  }
+  if (!pending.length) return null;
+  pending.sort((a, b) => a.status.sequence - b.status.sequence);
+  const newest = pending.at(-1);
+  const minSeq = Math.max(activeSeq, Number.isInteger(finishedRequest.sequence) ? finishedRequest.sequence : 0);
+  for (const item of pending) {
+    const isSuperseded = item !== newest || item.status.sequence <= minSeq;
+    if (!isSuperseded) continue;
+    const ts = now();
+    const supersededBy = item !== newest ? newest.requestId : finishedRequest.requestId;
+    const supersededSeq = item !== newest ? newest.status.sequence : minSeq;
+    writePrivateJson(item.statusFile, {
+      ...item.status,
+      state: 'superseded',
+      reason: `устарел: замещён более новым запросом ${supersededBy} (seq ${supersededSeq})`,
+      finishedAt: ts,
+      updatedAt: ts,
+    });
+    cleanupRequestLaunchd(realRoot, {
+      requestId: item.requestId,
+      label: item.status.label ?? updateLabelFor(realRoot, item.requestId),
+      launchMode: item.status.launchMode,
+      uid, launchctl, maxBootoutAttempts,
+    });
+  }
+  return newest.status.sequence > minSeq ? newest.requestId : null;
+}
+
 export async function runBackgroundUpdate({ root, requestId, home = os.homedir(), env = process.env }, overrides = {}) {
   const realRoot = realOrResolved(root);
   const statusFile = updateStatusPath(realRoot, requestId);
@@ -356,9 +411,15 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
     tag: request.tag, version: request.version, commit: request.commit, state: 'queued', createdAt: request.createdAt,
   };
   let shouldBootout = false;
+  let shouldDrainPending = false;
   const label = status.label ?? updateLabelFor(realRoot, requestId);
-  const plistPath = updatePlistPath(realRoot, requestId);
+  const launchdOpts = {
+    uid: overrides.uid ?? process.getuid?.() ?? 0,
+    launchctl: overrides.launchctl ?? defaultLaunchctl,
+    maxBootoutAttempts: overrides.maxBootoutAttempts ?? AGENT_MAX_BOOTOUT_ATTEMPTS,
+  };
 
+  let primaryResult;
   try {
     if (status.state === 'active' || status.state === 'superseded') {
       shouldBootout = true;
@@ -376,7 +437,8 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
     }
 
     // Never close someone else's still-running operation (including between readyAt and writing progress.outcome).
-    // Only close a proven-dead legacy collecting op whose progress.outcome is already written.
+    // If another operation is alive, keep this request queued (`waiting`, never bootout!) and re-read the operation
+    // right after writing `waiting` (Dekker ordering) so either the finishing publisher drains us or we proceed now.
     let priorOp = null;
     try { priorOp = readOperation(realRoot); } catch { priorOp = null; }
     if (priorOp?.open === true) {
@@ -384,16 +446,23 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
       if (!priorDead) {
         status = writePrivateJson(statusFile, {
           ...status, state: 'waiting', operationId: priorOp.id,
-          reason: `уже выполняется операция обновления ${priorOp.id}`, updatedAt: now(),
+          reason: `ожидает завершения операции обновления ${priorOp.id}`, updatedAt: now(),
         });
         appendLog(logFile, `waiting: ${status.reason}`);
-        shouldBootout = true;
-        return {
-          code: 0, ok: true, alreadyRunning: true, openOperationId: priorOp.id,
-          requestId, state: 'waiting', reason: status.reason, status, summary: formatUpdateSummary(status),
-        };
+        // Re-check after atomic write: if priorOp already closed/died, proceed immediately instead of stranding!
+        let recheckOp = null;
+        try { recheckOp = readOperation(realRoot); } catch { recheckOp = null; }
+        const stillLive = Boolean(recheckOp?.open === true && !isOperationProcessDead(recheckOp, { isPidAlive: overrides.isPidAlive, currentBootUuid: bootUuid }));
+        if (stillLive) {
+          shouldBootout = false;
+          return {
+            code: 0, ok: true, alreadyRunning: true, openOperationId: recheckOp.id,
+            requestId, state: 'waiting', reason: status.reason, status, summary: formatUpdateSummary(status),
+          };
+        }
+        priorOp = recheckOp;
       }
-      if (priorOp.phase === 'collecting' && priorOp.readyAt && !priorOp.collected) {
+      if (priorOp?.open === true && priorOp.phase === 'collecting' && priorOp.readyAt && !priorOp.collected) {
         const tagProg = priorOp.tag ? readRegularJson(path.join(realRoot, 'landing/install', `${priorOp.tag}.progress.json`)) : null;
         if (!tagProg || tagProg.outcome) {
           try {
@@ -464,39 +533,53 @@ export async function runBackgroundUpdate({ root, requestId, home = os.homedir()
       }
       appendLog(logFile, `active: ${formatUpdateSummary(status)}`);
       shouldBootout = true;
-      return { code: 0, ok: true, requestId, state: 'active', status, installResult, summary: formatUpdateSummary(status) };
+      shouldDrainPending = true;
+      primaryResult = { code: 0, ok: true, requestId, state: 'active', status, installResult, summary: formatUpdateSummary(status) };
+    } else {
+      const mappedState = installResult?.outcome === 'waiting' ? 'waiting' : installResult?.outcome === 'rolled-back' ? 'rolled-back' : 'failed';
+      status = writePrivateJson(statusFile, {
+        ...status, state: mappedState, outcome: installResult?.outcome ?? 'stopped', operationId: opId,
+        codexDeferred: installResult?.codexDeferred ?? null, codexStatus: installResult?.codexStatus ?? null,
+        codexDeferredReason: installResult?.codexDeferredReason ?? null, codexActualVersion: hosts.codex?.version ?? null,
+        codexCacheIntact: hosts.codex?.cacheIntact ?? null, hosts, holders: installResult?.holders ?? [],
+        reason: installResult?.reason ?? `установка завершилась со статусом ${installResult?.outcome ?? 'stopped'}`,
+        finishedAt: now(), updatedAt: now(),
+      });
+      appendLog(logFile, `${mappedState}: ${status.reason}`);
+      shouldBootout = mappedState !== 'waiting';
+      shouldDrainPending = mappedState !== 'waiting';
+      primaryResult = { code: installResult?.code ?? 1, ok: false, requestId, state: mappedState, reason: status.reason, status, installResult, summary: formatUpdateSummary(status) };
     }
-
-    const mappedState = installResult?.outcome === 'waiting' ? 'waiting' : installResult?.outcome === 'rolled-back' ? 'rolled-back' : 'failed';
-    status = writePrivateJson(statusFile, {
-      ...status, state: mappedState, outcome: installResult?.outcome ?? 'stopped', operationId: opId,
-      codexDeferred: installResult?.codexDeferred ?? null, codexStatus: installResult?.codexStatus ?? null,
-      codexDeferredReason: installResult?.codexDeferredReason ?? null, codexActualVersion: hosts.codex?.version ?? null,
-      codexCacheIntact: hosts.codex?.cacheIntact ?? null, hosts, holders: installResult?.holders ?? [],
-      reason: installResult?.reason ?? `установка завершилась со статусом ${installResult?.outcome ?? 'stopped'}`,
-      finishedAt: now(), updatedAt: now(),
-    });
-    appendLog(logFile, `${mappedState}: ${status.reason}`);
-    shouldBootout = true;
-    return { code: installResult?.code ?? 1, ok: false, requestId, state: mappedState, reason: status.reason, status, installResult, summary: formatUpdateSummary(status) };
   } catch (error) {
     status = { ...status, state: 'failed', outcome: 'stopped', reason: error.message, finishedAt: now(), updatedAt: now() };
     try { writePrivateJson(statusFile, status); } catch { /* best effort */ }
     appendLog(logFile, `failed: ${error.message}`);
     shouldBootout = true;
-    return { code: 1, ok: false, requestId, state: 'failed', status, reason: error.message, summary: formatUpdateSummary(status) };
+    shouldDrainPending = true;
+    primaryResult = { code: 1, ok: false, requestId, state: 'failed', status, reason: error.message, summary: formatUpdateSummary(status) };
   } finally {
-    if (shouldBootout && (status.launchMode === 'launchd' || stat(plistPath))) {
-      try { if (stat(plistPath)) fs.unlinkSync(plistPath); } catch { /* ignore */ }
-      try {
-        bootoutLaunchdLabel(realRoot, {
-          label, opId: requestId, uid: overrides.uid ?? process.getuid?.() ?? 0,
-          launchctl: overrides.launchctl ?? defaultLaunchctl,
-          maxAttempts: overrides.maxBootoutAttempts ?? AGENT_MAX_BOOTOUT_ATTEMPTS,
-        });
-      } catch { /* best effort */ }
+    if (shouldBootout) {
+      cleanupRequestLaunchd(realRoot, { requestId, label, launchMode: status.launchMode, ...launchdOpts });
     }
   }
+
+  // Automatically drain any newer request queued/waiting while this operation ran (no owner action required).
+  if (shouldDrainPending && overrides._draining !== true) {
+    const drainedRequests = [];
+    let prevReq = request;
+    for (;;) {
+      const nextId = popNewestPendingUpdate(realRoot, prevReq, { now, ...launchdOpts });
+      if (!nextId) break;
+      appendLog(logFile, `draining queued update request ${nextId}`);
+      const nextRes = await runBackgroundUpdate({ root: realRoot, requestId: nextId, home, env }, { ...overrides, _draining: true });
+      drainedRequests.push({ requestId: nextId, state: nextRes.state, code: nextRes.code });
+      const nextReq = readRegularJson(updateRequestPath(realRoot, nextId));
+      if (!nextReq || nextRes.alreadyRunning) break;
+      prevReq = nextReq;
+    }
+    if (drainedRequests.length) primaryResult.drainedRequests = drainedRequests;
+  }
+  return primaryResult;
 }
 
 export function readBackgroundUpdateStatus(root, requestId = null) {

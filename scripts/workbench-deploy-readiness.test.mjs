@@ -311,7 +311,7 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
   };
 }
 
-test('T7.1: Complete Deploy operation-state table — waiting, collecting, closed collected, closed rollback (even if packResult says installed), stopped/missing, and legacy no-opId', async t => {
+test('T7.1: Complete Deploy operation-state table — waiting, ready-without-adoption, closed collected, closed rollback (even if packResult says installed), and stopped/missing', async t => {
   const f = makeDeployPackFixture(t);
   await f.call('merge');
   const boot = currentBootUuid() ?? BOOT_A;
@@ -346,9 +346,11 @@ test('T7.1: Complete Deploy operation-state table — waiting, collecting, close
     fs.unlinkSync(operationPath(f.root));
   }
 
-  // 2. Open operation AFTER readyAt (collecting) -> { state: 'collecting', outcome: null, open: true }, run stays open!
+  // 2. MONO-1090: Open operation AFTER readyAt (even legacy phase='collecting', collected=false) closes immediately without waiting for U4 adoption.
+  const fReady = makeDeployPackFixture(t);
+  await fReady.call('merge');
   const opCollect = 'op-collecting-1';
-  atomicJson(operationPath(f.root), {
+  atomicJson(operationPath(fReady.root), {
     schema: 1,
     id: opCollect,
     tag: 'v1.2.0',
@@ -360,14 +362,12 @@ test('T7.1: Complete Deploy operation-state table — waiting, collecting, close
     collected: false,
     bootUuid: boot,
   });
-  const rCollect = await f.call('outcome', {
+  const rCollect = await fReady.call('outcome', {
     packResult: { outcome: 'installed', operationId: opCollect, places: basePlaces },
   });
-  assert.equal(rCollect.state, 'collecting', JSON.stringify(rCollect));
-  assert.equal(rCollect.outcome, null);
-  assert.equal(rCollect.open, true);
-  assert.equal(f.savedRun().closedAt, undefined, 'collecting must never close release');
-  fs.unlinkSync(operationPath(f.root));
+  assert.equal(rCollect.state, 'closed', JSON.stringify(rCollect));
+  assert.equal(rCollect.outcome, 'выкатили и проверили');
+  assert.ok(fReady.savedRun().closedAt);
 
   // 3. Missing operation record for given operationId -> { state: 'stopped', outcome: null, open: true }!
   const rMissing = await f.call('outcome', {
@@ -440,7 +440,7 @@ test('T7.1: Complete Deploy operation-state table — waiting, collecting, close
   assert.ok(f2.savedRun().closedAt);
 });
 
-test('T7.2: Live Codex Stand Rows 1-7 (non-П4) — holder rollback-incomplete, by-places recognition, no second replacement of returned profile, mixed place pause preservation across all 4 sites, and check-admission', async t => {
+test('T7.2: Live Codex admission and zero global product locks/halt (MONO-1090)', async t => {
   const f = makeFakeWorkbenchEnv(t, 'mono-t7-stand-');
   const r1 = await f.runInstall('v1.1.0');
   assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
@@ -451,124 +451,13 @@ test('T7.2: Live Codex Stand Rows 1-7 (non-П4) — holder rollback-incomplete, 
   const r7 = await f.runInstall('v1.2.0', { checkAdmission: true });
   assert.equal(r7.outcome, 'admitted', JSON.stringify(r7));
   assert.equal(f.readCalls().slice(callsBefore7).filter(c => ['update', 'install', 'add'].includes(c.args[1])).length, 0);
-  f.setHostProcesses(() => []);
 
-  // Stand Row 1: Pointer switched, verification (watcher) fails, live Codex appears -> rollback-incomplete,
-  // 0 replacement commands after Codex appears, progress outcome & readyAt empty, halt & product locks kept!
-  let codexLive = false;
-  f.setHostProcesses(() => codexLive ? [{ pid: 9002, command: 'codex', state: 'S', procStart: 's2' }] : []);
-  let callsAtCodexAppear = 0;
-  f.setRestartWatcher(async (folder, opts, desired) => {
-    if (desired.version === '1.2.0') {
-      codexLive = true;
-      callsAtCodexAppear = f.readCalls().length;
-      throw new Error('watcher boom after switch');
-    }
-  });
-  const row1 = await f.runInstall('v1.2.0');
-  assert.equal(row1.outcome, 'rollback-incomplete', 'Row 1: ' + JSON.stringify(row1));
-  assert.equal(
-    f.readCalls().slice(callsAtCodexAppear).filter(c => ['update', 'install', 'add'].includes(c.args[1])).length,
-    0,
-    'Row 1: zero replacement commands after Codex appears',
-  );
-  const op1 = readOperation(f.root);
-  assert.equal(op1.outcome, 'rollback-incomplete');
-  assert.equal(op1.readyAt, null);
-  assert.equal(readJson(path.join(f.root, 'landing/install/v1.2.0.progress.json')).outcome, undefined);
-  assert.equal(readJson(path.join(f.root, 'control.json')).halt, true, 'Row 1: Mono halt must stay active');
-  assert.equal(fs.existsSync(path.join(f.prodB, 'launch.lock')), true, 'Row 1: prodB launch.lock must stay standing');
-  assert.equal(fs.existsSync(path.join(f.prodB, 'dispatch.lock')), true, 'Row 1: prodB dispatch.lock must stay standing');
-  const rbPubNum = op1.rollbackIntent.publicationNumber;
-  const rbAttempt = op1.rollbackIntent.attempt;
-
-  // Stand Row 2: Old pointer on disk + still-new places on disk; installer launched TWICE while Codex is live ->
-  // recognizes state by places (`still-new`), keeps same N+1 & attempt, 0 replacement commands, halt stays active!
-  const priorReadyBytes = fs.readFileSync(path.join(f.root, 'workbench/ready.json'), 'utf8');
-  const prog120 = readJson(path.join(f.root, 'landing/install/v1.2.0.progress.json'));
-  fs.writeFileSync(path.join(f.root, 'workbench/ready.json'), prog120.workbench.previous);
-  f.setRestartWatcher(async () => {});
-  for (let repeat = 0; repeat < 2; repeat++) {
-    const beforeCalls = f.readCalls().length;
-    const row2 = await f.runInstall('v1.2.0');
-    assert.equal(row2.outcome, 'rollback-incomplete', `Row 2 repeat ${repeat}: ` + JSON.stringify(row2));
-    assert.equal(
-      f.readCalls().slice(beforeCalls).filter(c => ['update', 'install', 'add'].includes(c.args[1])).length,
-      0,
-      `Row 2 repeat ${repeat}: zero replacement commands while Codex live`,
-    );
-    const op2 = readOperation(f.root);
-    assert.equal(op2.rollbackIntent.publicationNumber, rbPubNum, 'Row 2: publication number N+1 must stay unchanged');
-    assert.equal(op2.rollbackIntent.attempt, rbAttempt, 'Row 2: rollback attempt must stay unchanged');
-    assert.ok(op2.placeStates?.some(s => s.state === 'still-new'), 'Row 2: places recognized as still-new on disk: ' + JSON.stringify(op2.placeStates));
-    assert.equal(readJson(path.join(f.root, 'control.json')).halt, true, 'Row 2: repeat never clears halt');
-  }
-
-  // Stand Row 5 + Site 1 check: corrupt one cache file -> mixed state; launching ANOTHER tag (v1.3.0) while
-  // rollback is incomplete MUST NOT clear halt or product locks!
-  const claudeCache120 = path.join(f.claude, 'plugins/cache/mono-marketplace/mono/1.2.0/VERSION');
-  const savedVerBytes = fs.readFileSync(claudeCache120, 'utf8');
-  fs.writeFileSync(claudeCache120, 'corrupt-mixed\n');
-  const row5 = await f.runInstall('v1.3.0');
-  assert.equal(row5.outcome, 'rollback-incomplete', 'Row 5: launching another tag resumes incomplete rollback and stays blocked while Codex live: ' + JSON.stringify(row5));
-  assert.ok(row5.placeStates?.some(s => s.place === f.claude && s.state === 'mixed'), 'Row 5: corrupted place classified as mixed: ' + JSON.stringify(row5.placeStates));
-  assert.equal(readJson(path.join(f.root, 'control.json')).halt, true, 'Row 5: halt stays active on different-tag launch');
-  fs.writeFileSync(claudeCache120, savedVerBytes);
-  fs.writeFileSync(path.join(f.root, 'workbench/ready.json'), priorReadyBytes);
-
-  // Stand Row 3 + Row 4: Codex departs -> rollback completes cleanly, every place returned ONCE, fresh sessions run,
-  // pointer restored, bans released!
-  codexLive = false;
-  const beforeRow3 = f.readCalls().length;
-  const row3 = await f.runInstall('v1.2.0');
-  assert.equal(row3.outcome, 'rolled-back', 'Row 3: ' + JSON.stringify(row3));
-  assert.ok(row3.places.every(p => p.actual === '1.1.0' && p.verified));
+  // Full install with live Codex does not wait on holders, does not write installer halt or product locks.
+  const r2 = await f.runInstall('v1.2.0');
+  assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
   assert.equal(readJson(path.join(f.root, 'control.json')).halt ?? false, false);
   assert.equal(fs.existsSync(path.join(f.prodB, 'launch.lock')), false);
   assert.equal(fs.existsSync(path.join(f.prodB, 'dispatch.lock')), false);
-  const row3Updates = f.readCalls().slice(beforeRow3).filter(c => c.tool === 'claude' && c.args[1] === 'update');
-  assert.equal(row3Updates.filter(c => c.profile === f.claude).length, 1, 'Row 3: profile 1 replaced once');
-  assert.equal(row3Updates.filter(c => c.profile === f.depot).length, 1, 'Row 3: profile 2 replaced once');
-
-  // Stand Row 4: Holder appears AFTER profile 1 is already returned during rollback ->
-  // `placeStates` names profile 1 as `returned` and profile 2 as `still-new`; on resume profile 1 gets 0 second updates!
-  f.setRestartWatcher(async (folder, opts, desired) => {
-    if (desired.version === '1.2.0') throw new Error('trigger rollback for row 4');
-  });
-  let triggerRow4Holder = true;
-  f.setHostProcesses(() => {
-    const p1Reg = readJson(path.join(f.claude, 'plugins/installed_plugins.json')).plugins['mono@mono-marketplace']?.[0];
-    const p2Reg = readJson(path.join(f.depot, 'plugins/installed_plugins.json')).plugins['mono@mono-marketplace']?.[0];
-    // Trigger Codex holder right after profile 1 returned to 1.1.0 while profile 2 is still 1.2.0!
-    if (triggerRow4Holder && p1Reg?.version === '1.1.0' && p2Reg?.version === '1.2.0') {
-      return [{ pid: 9004, command: 'codex', state: 'S', procStart: 's4' }];
-    }
-    return [];
-  });
-  const row4 = await f.runInstall('v1.2.0');
-  assert.equal(row4.outcome, 'rollback-incomplete', 'Row 4: ' + JSON.stringify(row4));
-  assert.ok(row4.placeStates?.some(s => s.place === f.claude && s.state === 'returned'), 'Row 4: profile 1 must be named returned: ' + JSON.stringify(row4.placeStates));
-  assert.ok(row4.placeStates?.some(s => s.place === f.depot && s.state === 'still-new'), 'Row 4: profile 2 must be named still-new: ' + JSON.stringify(row4.placeStates));
-  assert.equal(readJson(path.join(f.root, 'control.json')).halt, true);
-
-  triggerRow4Holder = false;
-  f.setRestartWatcher(async () => {});
-  const beforeRow4Resume = f.readCalls().length;
-  const row4Done = await f.runInstall('v1.2.0');
-  assert.equal(row4Done.outcome, 'rolled-back', 'Row 4 resume: ' + JSON.stringify(row4Done));
-  const row4ResumeUpdates = f.readCalls().slice(beforeRow4Resume).filter(c => c.tool === 'claude' && c.args[1] === 'update');
-  assert.equal(row4ResumeUpdates.filter(c => c.profile === f.claude).length, 0, 'Row 4: already-returned profile 1 must NOT be replaced a second time');
-  assert.equal(row4ResumeUpdates.filter(c => c.profile === f.depot).length, 1, 'Row 4: profile 2 replaced once');
-
-  // Stand Row 6: Verify rollback publication N+1 invalidates prior publication adoption.
-  const pubAfterRb = readPublication(f.root, { home: f.home, mode: 'work', allowLegacyPub0: false });
-  assert.equal(pubAfterRb.version, '1.1.0');
-  assert.equal(pubAfterRb.ready, true);
-  assert.equal(
-    hasValidAdoption({ root: f.root, publication: pubAfterRb, profile: 'claude', claudeId: '11111111-1111-4111-8111-111111111111' }),
-    false,
-    'Row 6: prior adoption is not valid for rollback publication N+1',
-  );
 });
 
 test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained profile mandatory fresh session on rollback)', async t => {
@@ -577,12 +466,10 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   const r1 = await f.runInstall('v1.1.0');
   assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
 
-  // Create mixed state by failing rollback mid-way (watcher boom + login revoked).
+  // Create mixed state by failing replacement on the second profile while login is revoked.
   let loginActive = false;
   let freshCalls = 0;
-  f.setRestartWatcher(async (folder, opts, desired) => {
-    if (desired.version === '1.2.0') throw new Error('trigger rollback with revoked login');
-  });
+  f.setFault({ failRef: 'v1.2.0', failProfile: '.claude-depot' });
   const rNoLogin1 = await f.runInstall('v1.2.0', {
     checkLogin: ({ place }) => loginActive ? { ok: true } : { ok: false, reason: 'нужен вход для ' + place.place },
     onBeforeFresh: () => { freshCalls++; },
@@ -591,12 +478,10 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   assert.match(rNoLogin1.reason, /нужен вход/u);
   assert.equal(freshCalls, 0, 'Row 8 pass 1: zero fresh calls when login revoked (places reconciled first, then login checked)');
   assert.ok(rNoLogin1.placeStates?.every(s => s.state === 'returned'), 'Row 8 pass 1: all mixed places reconciled on disk without needing login: ' + JSON.stringify(rNoLogin1.placeStates));
-  assert.equal(readJson(path.join(f.root, 'control.json')).halt, true, 'Row 8 pass 1: pause stays standing');
-  assert.equal(fs.existsSync(path.join(f.prodB, 'launch.lock')), true);
 
-  // Pass 2: STILL without login -> 0 replacement commands, 0 fresh calls, pause stays standing!
+  // Pass 2: STILL without login -> 0 replacement commands, 0 fresh calls!
   const beforePass2 = f.readCalls().length;
-  f.setRestartWatcher(async () => {});
+  f.setFault({});
   const rNoLogin2 = await f.runInstall('v1.2.0', {
     checkLogin: ({ place }) => loginActive ? { ok: true } : { ok: false, reason: 'нужен вход для ' + place.place },
     onBeforeFresh: () => { freshCalls++; },
@@ -605,9 +490,8 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   assert.match(rNoLogin2.reason, /нужен вход/u);
   assert.equal(f.readCalls().slice(beforePass2).filter(c => ['update', 'install', 'add'].includes(c.args[1])).length, 0, 'Row 8 pass 2: replacement must NOT repeat');
   assert.equal(freshCalls, 0, 'Row 8 pass 2: zero fresh calls without login');
-  assert.equal(readJson(path.join(f.root, 'control.json')).halt, true);
 
-  // Pass 3: Login returns -> 0 replacement commands, fresh runs on ALL places, rollback completes & bans released!
+  // Pass 3: Login returns -> 0 replacement commands, fresh runs on ALL places, rollback completes!
   loginActive = true;
   const beforePass3 = f.readCalls().length;
   const rLoginOk = await f.runInstall('v1.2.0', {
@@ -617,8 +501,6 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   assert.equal(rLoginOk.outcome, 'rolled-back', 'Row 8 pass 3: ' + JSON.stringify(rLoginOk));
   assert.equal(f.readCalls().slice(beforePass3).filter(c => ['update', 'install', 'add'].includes(c.args[1])).length, 0, 'Row 8 pass 3: replacement must NOT repeat after login returns');
   assert.equal(freshCalls, 3, 'Row 8 pass 3: fresh session runs in all 3 places once login returns');
-  assert.equal(readJson(path.join(f.root, 'control.json')).halt ?? false, false);
-  assert.equal(fs.existsSync(path.join(f.prodB, 'launch.lock')), false);
 
   // --- Stand Row 9: Retained profile (only in prior ready.json) MUST pass fresh session on rollback ---
   const f9 = makeFakeWorkbenchEnv(t, 'mono-t7-retained-');
@@ -631,25 +513,16 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   const r9Init = await f9.runInstall('v1.1.0', { profiles: [f9.depot, extraProfile] });
   assert.equal(r9Init.outcome, 'installed', JSON.stringify(r9Init));
 
-  // Start v1.2.0 with extraProfile, fail mid-way, then resume removing extraProfile (making it `retained`),
-  // and fail fresh session ONLY in extraProfile!
-  f9.setRestartWatcher(async (folder, opts, desired) => {
-    if (desired.version === '1.2.0') throw new Error('trigger rollback with retained');
-  });
-  // Fail fresh on extraProfile during rollback -> rollback-incomplete, pause & locks stay standing!
+  // Fail v1.2.0 replacement on extraProfile AND fail fresh session on extraProfile during rollback -> rollback-incomplete!
   const retainedFreshSeen = [];
-  f9.setFault({ freshFailAt: '.claude-extra' });
-  // Trigger initial rollback with extraProfile retained via progress.workbench.retained!
-  // Simulate partial interrupted v1.2.0 then resume with --remove-place extraProfile so retireWorkbenchPlaces marks it retained.
+  f9.setFault({ failRef: 'v1.2.0', failProfile: '.claude-extra', freshFailAt: '.claude-extra' });
   f9.setHostProcesses(() => []);
   const r9Fail = await f9.runInstall('v1.2.0', {
     profiles: [f9.depot, extraProfile],
     onBeforeFresh: ({ place, retained }) => { if (retained) retainedFreshSeen.push(place.place); },
   });
-  // On first attempt with extraProfile still active, extraProfile fresh failure stops rollback with rollback-incomplete in operation.json & standing bans!
   assert.equal(r9Fail.code, 1, 'Row 9 prep: ' + JSON.stringify(r9Fail));
   assert.equal(readOperation(f9.root)?.outcome, 'rollback-incomplete', 'Row 9 prep: operation.json must record rollback-incomplete');
-  assert.equal(readJson(path.join(f9.root, 'control.json')).halt, true, 'Row 9 prep: pause stays standing');
 
   // Now resume with --remove-place extraProfile -> retireWorkbenchPlaces moves extraProfile to `retained`,
   // while freshFailAt STILL fails fresh session on extraProfile!
@@ -661,22 +534,17 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   assert.equal(r9RetainedFail.outcome, 'rollback-incomplete', 'Row 9: failing fresh session in retained profile must yield rollback-incomplete: ' + JSON.stringify(r9RetainedFail));
   assert.match(r9RetainedFail.reason, /сохранённого профиля/u);
   assert.ok(retainedFreshSeen.includes(extraProfile), 'Row 9: fresh session MUST be attempted on retained profile');
-  assert.equal(readJson(path.join(f9.root, 'control.json')).halt, true, 'Row 9: halt must stay standing when retained fresh fails');
-  assert.equal(fs.existsSync(path.join(f9.prodB, 'launch.lock')), true);
 
-  // Fix retained profile and re-run -> fresh session passes on retained profile -> rollback finishes & bans released!
+  // Fix retained profile and re-run -> fresh session passes on retained profile -> rollback finishes!
   f9.setFault({});
-  f9.setRestartWatcher(async () => {});
   const r9Done = await f9.runInstall('v1.2.0', {
     profiles: [f9.depot],
     removePlaces: [extraProfile],
   });
   assert.equal(r9Done.outcome, 'rolled-back', 'Row 9 recovery: ' + JSON.stringify(r9Done));
-  assert.equal(readJson(path.join(f9.root, 'control.json')).halt ?? false, false);
-  assert.equal(fs.existsSync(path.join(f9.prodB, 'launch.lock')), false);
 });
 
-test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex never blocks forward/rollback, watcherPackRoot from Claude Mono tree, verifyWorkbenchRelease passes, П5 incompatibility blocks Codex worker until upgraded', async t => {
+test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex deferred on forward/rollback, verifyWorkbenchRelease passes, upgraded once Codex closes', async t => {
   const f = makeFakeWorkbenchEnv(t, 'mono-t7-p4-');
   // Initial baseline v1.1.0 with Codex installed on 1.1.0.
   const r1 = await f.runInstall('v1.1.0');
@@ -688,9 +556,8 @@ test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex never blocks for
   let codexLive = true;
   f.setHostProcesses(() => codexLive ? [{ pid: 9100, command: 'codex', state: 'S', procStart: 's-codex' }] : []);
 
-  // 1. Forward upgrade to v1.2.0 with П4 = «да» & П5 (`codexIncompatibleWithPrior: true`):
-  // Workbench finishes cleanly, Codex folder untouched at 1.1.0, «Codex отложен», watcher uses Claude Mono tree!
-  f.watcherCalls.length = 0;
+  // 1. Forward upgrade to v1.2.0 with П4 = «да»:
+  // Workbench finishes cleanly, Codex folder untouched at 1.1.0, «Codex отложен»!
   const r2 = await f.runInstall('v1.2.0', {
     codexOutsideWorkbench: true,
     codexIncompatibleWithPrior: true,
@@ -700,13 +567,10 @@ test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex never blocks for
   assert.equal(r2.codexDeferredReason, 'Codex отложен');
   assert.equal(fs.readFileSync(codexCache110, 'utf8').trim(), '1.1.0', 'П4: Codex 1.1.0 folder untouched');
   assert.equal(fs.existsSync(path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.2.0')), false, 'П4: Codex 1.2.0 must NOT be installed while Codex is live');
-  assert.ok(f.watcherCalls.length > 0 && f.watcherCalls.every(w => !w.folder.startsWith(f.codex)),
-    'П4: watchers must launch from explicit verified Claude Mono tree, never Codex clone: ' + JSON.stringify(f.watcherCalls));
   const op2 = readOperationById(f.root, r2.operationId);
   assert.equal(op2.codexOutsideWorkbench, true);
   assert.equal(op2.codexDeferred, true);
   assert.equal(op2.codexDeferredReason, 'Codex отложен');
-  assert.ok(op2.watcherPackRoot && !op2.watcherPackRoot.startsWith(f.codex));
 
   // verifyWorkbenchRelease (executed from the installed 1.2.0 pack) MUST pass with deferred Codex under П4!
   const relCheckScript = `
@@ -726,29 +590,25 @@ test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex never blocks for
   });
   assert.equal(relCheck.status, 0, 'П4: verifyWorkbenchRelease must accept deferred Codex: ' + relCheck.stdout + relCheck.stderr);
 
-  // П5 incompatibility gate: Codex worker launch is REFUSED while publication marks incompatibility and Codex is deferred!
-  assert.throws(
-    () => checkCodexCompatibility({ root: f.prodB, monoRoot: f.root, home: f.home, transport: 'codex-cli', packVersion: '1.1.0' }),
-    /Codex отложен.*несовместимы/u,
-    'П5: incompatible deferred Codex worker launch must be refused',
+  // MONO-1090: П5 incompatibility refusal is removed; side-by-side Codex workers continue on their bound version.
+  assert.equal(
+    checkCodexCompatibility({ root: f.prodB, monoRoot: f.root, home: f.home, transport: 'codex-cli', packVersion: '1.1.0' }).allowed,
+    true,
   );
-  // Claude workers are unaffected by П5!
   assert.equal(
     checkCodexCompatibility({ root: f.prodB, monoRoot: f.root, home: f.home, transport: 'claude-cli', packVersion: '1.2.0' }).allowed,
     true,
   );
 
   // 2. Probe 42 rollback with live Codex under П4 = «да»: Workbench rolls back to 1.2.0 cleanly without touching Codex!
-  f.setRestartWatcher(async (folder, opts, desired) => {
-    if (desired.version === '1.3.0') throw new Error('trigger П4 rollback');
-  });
+  f.setFault({ failRef: 'v1.3.0', failProfile: '.claude-depot' });
   const r3Rb = await f.runInstall('v1.3.0', { codexOutsideWorkbench: true });
   assert.equal(r3Rb.outcome, 'rolled-back', 'П4 rollback with live Codex must succeed: ' + JSON.stringify(r3Rb));
   assert.equal(r3Rb.codexDeferred, true);
   assert.equal(fs.readFileSync(codexCache110, 'utf8').trim(), '1.1.0', 'П4 rollback: Codex remains untouched at 1.1.0');
-  f.setRestartWatcher(async () => {});
+  f.setFault({});
 
-  // 3. Codex closes -> next Deploy of v1.2.0 upgrades Codex after collection closes, clears codexDeferred, and lifts П5 block!
+  // 3. Codex closes -> next Deploy of v1.2.0 upgrades Codex and clears codexDeferred!
   codexLive = false;
   const r2CodexUp = await f.runInstall('v1.2.0', {
     codexOutsideWorkbench: true,
@@ -758,11 +618,6 @@ test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex never blocks for
   assert.equal(r2CodexUp.codexDeferred, false);
   assert.equal(r2CodexUp.codexStatus, 'updated');
   assert.equal(fs.existsSync(path.join(f.codex, 'plugins/cache/mono-marketplace/mono/1.2.0')), true, 'Codex upgraded once zero Codex processes run');
-  assert.equal(
-    checkCodexCompatibility({ root: f.prodB, monoRoot: f.root, home: f.home, transport: 'codex-cli', packVersion: '1.2.0' }).allowed,
-    true,
-    'П5: Codex worker launch allowed once Codex upgraded to 1.2.0',
-  );
 });
 
 test('T7.5: Probes 19, 21, 27, 29 — Crash resume rows (intent-without-phase, post-decision 0 replacements, post-readyAt missing outcome), U5 non-polling turn boundary, and post-unhalt pre-readyAt role entry block', async t => {
@@ -785,10 +640,10 @@ test('T7.5: Probes 19, 21, 27, 29 — Crash resume rows (intent-without-phase, p
   assert.equal(opAfterCrash.outcome, 'installed', 'Probe 19 row 4: decision recorded');
   assert.equal(opAfterCrash.readyAt, null, 'Probe 19 row 4: readyAt still empty');
 
-  // Probe 27 & Probe 29: AFTER pause was cleared and BEFORE readyAt, BOTH new-code entry gate AND 0.75.1 progress.outcome are closed!
-  assert.equal(readJson(path.join(f.root, 'control.json')).halt ?? false, false, 'Probe 27/29: pause already released');
-  assert.equal(checkOperationEntryBan(f.root).blocked, true, 'Probe 27: new code refuses role entry after unhalt and before readyAt');
-  assert.equal(readJson(path.join(f.root, 'landing/install/v1.2.0.progress.json')).outcome, undefined, 'Probe 29: progress.outcome empty so 0.75.1 refuses role entry before readyAt');
+  // MONO-1090: Entry ban is removed (never blocks role entry), while progress.outcome stays empty until readyAt.
+  assert.equal(readJson(path.join(f.root, 'control.json')).halt ?? false, false);
+  assert.equal(checkOperationEntryBan(f.root).blocked, false);
+  assert.equal(readJson(path.join(f.root, 'landing/install/v1.2.0.progress.json')).outcome, undefined, 'Probe 29: progress.outcome empty before readyAt');
 
   // Mark dead installer PID so next Deploy resumes post-decision finalization with ZERO replacement commands!
   updateOperation(f.root, opAfterCrash.id, d => {
@@ -1018,58 +873,6 @@ test('T7.6c: Astra round-1 regression (#4) — П4 inherited on --operation-id r
     checkLogin: () => ({ ok: true }),
   });
   assert.equal(r4Resume.outcome, 'rolled-back', 'Blocker #4: --operation-id rollback must inherit П4 without re-adding Codex: ' + JSON.stringify(r4Resume));
-});
-
-test('T7.6d: Astra round-1/2 regression (#5) — П5 incompatibility preserved/cleared accurately across rollback', async t => {
-  // --- Blocker #5: Rollback 1.3 -> 1.2 preserves 1.2's П5 incompatibility against deferred Codex 1.1 ---
-  const f5 = makeFakeWorkbenchEnv(t, 'mono-t7-b5-');
-  assert.equal((await f5.runInstall('v1.1.0')).outcome, 'installed');
-  f5.setHostProcesses(() => [{ pid: 9500, command: 'codex', state: 'S', procStart: 's-codex-5' }]);
-  // Step 1: 1.1 -> 1.2 with П4 + П5 incompatible (Codex stays at 1.1.0).
-  const r5_12 = await f5.runInstall('v1.2.0', { codexOutsideWorkbench: true, codexIncompatibleWithPrior: true });
-  assert.equal(r5_12.outcome, 'installed', JSON.stringify(r5_12));
-  assert.throws(
-    () => checkCodexCompatibility({ root: f5.prodB, monoRoot: f5.root, home: f5.home, transport: 'codex-cli', packVersion: '1.1.0' }),
-    err => err.code === 'ECODEXINCOMPAT',
-    'Blocker #5 before 1.3: Codex 1.1 blocked on 1.2',
-  );
-  // Step 2: 1.2 -> 1.3 with П4 (compatible with 1.2, so codexIncompatibleWithPrior=false), fails after switch -> rolls back to 1.2!
-  f5.setRestartWatcher(async (folder, opts, desired) => {
-    if (desired.version === '1.3.0') throw new Error('fail 1.3 after switch');
-  });
-  const r5_13rb = await f5.runInstall('v1.3.0', { codexOutsideWorkbench: true, codexIncompatibleWithPrior: false });
-  assert.equal(r5_13rb.outcome, 'rolled-back', 'Blocker #5 rollback 1.3->1.2: ' + JSON.stringify(r5_13rb));
-  const pubAfter5 = readPublication(f5.root, { home: f5.home, mode: 'work', allowLegacyPub0: false });
-  assert.equal(pubAfter5.version, '1.2.0');
-  assert.equal(pubAfter5.codexIncompatibleWithPrior, true, 'Blocker #5: rollback to 1.2 MUST keep codexIncompatibleWithPrior=true');
-  assert.equal(pubAfter5.codexDeferred, true, 'Blocker #5: rollback to 1.2 MUST keep codexDeferred=true');
-  assert.throws(
-    () => checkCodexCompatibility({ root: f5.prodB, monoRoot: f5.root, home: f5.home, transport: 'codex-cli', packVersion: '1.1.0' }),
-    err => err.code === 'ECODEXINCOMPAT',
-    'Blocker #5 after rollback to 1.2: Codex 1.1 MUST STILL be blocked!',
-  );
-
-  // Round-2 #5 reverse scenario: 1.1 -> 1.2 (COMPATIBLE, Codex stays 1.1) -> 1.3 (INCOMPATIBLE, fails -> rolls back to 1.2):
-  // rollback publication 1.2 must NOT inherit 1.3's ban, so Codex 1.1 stays ALLOWED!
-  const f5r = makeFakeWorkbenchEnv(t, 'mono-t7-b5r-');
-  assert.equal((await f5r.runInstall('v1.1.0')).outcome, 'installed');
-  f5r.setHostProcesses(() => [{ pid: 9501, command: 'codex', state: 'S', procStart: 's-codex-5r' }]);
-  const r5r_12 = await f5r.runInstall('v1.2.0', { codexOutsideWorkbench: true, codexIncompatibleWithPrior: false });
-  assert.equal(r5r_12.outcome, 'installed', JSON.stringify(r5r_12));
-  assert.equal(checkCodexCompatibility({ root: f5r.prodB, monoRoot: f5r.root, home: f5r.home, transport: 'codex-cli', packVersion: '1.1.0' }).allowed, true);
-  f5r.setRestartWatcher(async (folder, opts, desired) => {
-    if (desired.version === '1.3.0') throw new Error('fail incompatible 1.3 after switch');
-  });
-  const r5r_13rb = await f5r.runInstall('v1.3.0', { codexOutsideWorkbench: true, codexIncompatibleWithPrior: true });
-  assert.equal(r5r_13rb.outcome, 'rolled-back', 'Round-2 #5 reverse rollback: ' + JSON.stringify(r5r_13rb));
-  const pubAfter5r = readPublication(f5r.root, { home: f5r.home, mode: 'work', allowLegacyPub0: false });
-  assert.equal(pubAfter5r.version, '1.2.0');
-  assert.notEqual(pubAfter5r.codexIncompatibleWithPrior, true, 'Round-2 #5: rollback from incompatible 1.3 to compatible 1.2 must NOT inherit 1.3 ban');
-  assert.equal(
-    checkCodexCompatibility({ root: f5r.prodB, monoRoot: f5r.root, home: f5r.home, transport: 'codex-cli', packVersion: '1.1.0' }).allowed,
-    true,
-    'Round-2 #5: Codex 1.1 must be ALLOWED after rollback to compatible 1.2!',
-  );
 });
 
 test('T7.6e: Astra round-1/2 regression (#6) — default CLI checkLogin runs automatically without options.checkLogin', async t => {
