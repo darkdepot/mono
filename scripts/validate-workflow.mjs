@@ -426,7 +426,7 @@ function issueOnlyLaneActivationError(config) {
 
 const PLUGIN_SCOUTS = ["linear-scout", "code-scout", "web-scout"];
 function pluginAgentFaults(text, name, stageTemplate = false) {
-  const allowed = ["name", "description", "model", "effort", "disallowedTools", ...(stageTemplate ? ["tools", "hooks"] : [])];
+  const allowed = ["name", "description", "model", "effort", ...(stageTemplate ? ["hooks"] : [])];
   const header = /^---\n([\s\S]*?)\n---\n/.exec(text);
   if (!header) return ["missing agent frontmatter"];
   const lines = header[1].split("\n"), keys = lines.map(line => /^([A-Za-z][A-Za-z0-9_-]*):\s*.+$/.exec(line)?.[1]);
@@ -435,8 +435,6 @@ function pluginAgentFaults(text, name, stageTemplate = false) {
   if (fields.name !== name || !fields.description || fields.description.length < 20) errors.push("agent name/description invalid");
   if (stageTemplate ? fields.model !== "{{model}}" || fields.effort !== "{{effort}}" :
     fields.model !== undefined || fields.effort !== undefined) errors.push("agent model/effort must come from settings");
-  const tools = fields.disallowedTools?.split(/,\s*/) ?? [];
-  if (!stageTemplate && !["Write", "Edit", "NotebookEdit"].every(tool => tools.includes(tool))) errors.push("agent disallowedTools invalid");
   if (!text.slice(header[0].length).trim()) errors.push("agent body missing");
   return errors;
 }
@@ -451,9 +449,8 @@ const STAGE_VOICE_FILES = [
 function stageTemplateFaults(text) {
   const faults = pluginAgentFaults(text, "mono-{{product}}-{{stage}}", true);
   const fields = parseFrontmatter(text);
-  for (const token of ["tools", "hooks", "PreToolUse", "Agent|Task", "command", "type", "{{tools}}", "{{model}}", "{{effort}}",
+  for (const token of ["hooks", "PreToolUse", "Agent|Task", "command", "type", "{{model}}", "{{effort}}",
     "{{hook_path}}", "{{linear_scout}}", "{{code_scout}}", "{{web_scout}}", "mono-{{product}}-{{stage}}"]) requireMachineToken(token);
-  if (fields?.tools !== "{{tools}}") faults.push("stage template exact tool placeholder missing");
   try {
     const hooks = JSON.parse(fields?.hooks);
     const entries = hooks.PreToolUse;
@@ -502,7 +499,8 @@ function validateStageDelegation() {
   for (const fault of stageTemplateFaults(text)) fail(`${file}: ${fault}`);
   for (const [label, altered] of [
     ["fixed model", text.replace("{{model}}", "inherit")],
-    ["missing allowlist", text.replace("tools: {{tools}}\n", "")],
+    ["tool allowlist", text.replace("---\n", "---\ntools: Read\n")],
+    ["tool denylist", text.replace("---\n", "---\ndisallowedTools: Bash\n")],
     ["broad helper matcher", text.replace("Agent|Task", "Agent")],
     ["missing hook path", text.replace("{{hook_path}}", "relative-hook")],
     ["unknown field", text.replace("---\n", "---\npermissionMode: bypassPermissions\n")],
@@ -578,20 +576,13 @@ function validatePluginAgents() {
     if (!exists(file)) { fail(`Missing plugin agent: ${file}`); continue; }
     const text = read(file);
     for (const error of pluginAgentFaults(text, name)) fail(`${file}: ${error}`);
-    for (const field of ["hooks", "mcpServers", "permissionMode", "unknownField"]) {
+    for (const field of ["hooks", "mcpServers", "permissionMode", "tools", "disallowedTools", "unknownField"]) {
       const altered = text.replace("---\n", `---\n${field}: forbidden\n`);
       if (!pluginAgentFaults(altered, name).length) fail(`${file}: forbidden-field fixture ${field} passed`);
     }
     for (const field of ["model", "effort"]) {
       if (!pluginAgentFaults(text.replace("---\n", `---\n${field}: inherit\n`), name).length) fail(`${file}: fixed route fixture passed`);
     }
-    for (const tool of ["Write", "Edit", "NotebookEdit"]) {
-      const altered = text.replace(/^disallowedTools: (.+)$/m, (_, value) =>
-        `disallowedTools: ${value.split(/,\s*/).filter(entry => entry !== tool).join(", ")}`);
-      if (!pluginAgentFaults(altered, name).length) fail(`${file}: missing ${tool} fixture passed`);
-    }
-    const extraTool = text.replace(/^disallowedTools: (.+)$/m, "$&, Read");
-    if (pluginAgentFaults(extraTool, name).length) fail(`${file}: additional disallowed tool fixture refused`);
   }
 }
 

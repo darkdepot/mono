@@ -189,7 +189,6 @@ process.stdin.on("end", () => {
   init.tools.push(...settings.permissions.allow.filter(tool => tool.startsWith("mcp__") && tool.split("__").length === 3));
   if (mode === "new-linear-tool") init.tools.push("mcp__claude_ai_Linear__brand_new_tool");
   if (mode === "foreign-mcp-tool") init.tools.push("mcp__fixture__tool");
-  if (mode === "missing-linear-tool") init.tools = init.tools.filter(tool => tool !== "mcp__claude_ai_Linear__save_issue");
   if (mode === "connector") init.mcp_servers.push({name:"fixture"});
   if (mode === "wrong-mode") init.permissionMode = "bypassPermissions";
   if (mode === "api-key") init.apiKeySource = "environment";
@@ -723,7 +722,6 @@ test("Claude startup refuses missing identity, response, login, wrong identity, 
     ["login-error", /auth login/], ["model-error", /model-unavailable: worker-claude \(claude-[^)]+\): the CLI refused/],
     ["unknown-tool", /policy/], ["connector", /connector/], ["wrong-mode", /permission/],
     ["api-key", /subscription/], ["late-response", /response/], ["foreign-mcp-tool", /MCP tools outside the worker's Linear server: mcp__fixture__tool/],
-    ["missing-linear-tool", /Linear tools missing: mcp__claude_ai_Linear__save_issue/],
   ]) await t.test(mode, () => fixture(async ({ start, registry, root }) => {
     await assert.rejects(start(mode), reason);
     const entry = registry()["MONO-999"];

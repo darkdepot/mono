@@ -257,16 +257,16 @@ test('U12 local rights evaluation through real inspect/replay: normal candidate 
     mode: 'work', revokedRights: ['handoff:save_comment'],
   }), /рабочий корень не принимает отзыв прав/);
 
-  // Built-in handoff-check role has zero Linear write tools and explicit disallowedTools.
+  // Built-in handoff-check role inherits host tools without Mono tool lists or disallowedTools.
   const workBundle = buildWorkbenchRoles({ productRoot: prodRoot, binding, profile: 'claude', hookRoot: path.join(monoRoot, 'hooks'), mode: 'work' });
   const hc = workBundle.roles['handoff-check'];
   assert.ok(hc);
+  assert.equal(hc.checkRole, true);
   assert.equal(hc.model, workBundle.roles.handoff.model);
   assert.equal(hc.effort, workBundle.roles.handoff.effort);
-  for (const w of LINEAR_WRITE_TOOLS) {
-    assert.equal(hc.tools.includes(w), false, 'handoff-check must not include ' + w);
-    assert.equal(hc.disallowedTools.includes(w), true, 'handoff-check must disallow ' + w);
-  }
+  assert.equal(hc.tools, undefined);
+  assert.equal(hc.disallowedTools, undefined);
+  assert.doesNotMatch(hc.bytes, /^(tools|disallowedTools):/m);
 
   // Reserve two probe sessions for candidate 1 (normal) and candidate 2 (revoked save_comment).
   const root1 = probeRootFor(home, 'cand1');
@@ -879,22 +879,19 @@ test('new Linear MCP tool set: U12 delivery ban blocks PostComment/UpdateIssue w
   }
   assert.equal(LINEAR_WRITE_TOOLS.includes('mcp__linear__RetrieveEntities'), false);
 
-  // 2. Revocation symmetry (candidate probe mode): revoking handoff:save_comment removes PostComment and EditComment too;
-  //    revoking handoff:PostComment removes save_comment too; revoking handoff:save_issue removes CreateIssue and UpdateIssue.
-  //    Work mode still refuses candidate revocations.
+  // 2. Revocation symmetry (candidate probe mode): revocations are recorded in workRights.handoff.revokedRights
+  //    (roles themselves inherit host tools without Mono tool lists); work mode still refuses candidate revocations.
   assert.throws(() => buildWorkbenchRoles({ productRoot: prodRoot, binding, profile: 'claude', hookRoot: path.join(scratch, 'h0'),
     revokedRights: ['handoff:PostComment'] }), /не принимает отзыв/);
   const revOld = buildWorkbenchRoles({ productRoot: prodRoot, binding, profile: 'claude', mode: 'probe', hookRoot: path.join(scratch, 'h1'),
     revokedRights: ['handoff:save_comment', 'handoff:save_issue'] });
-  for (const blocked of ['save_comment', 'PostComment', 'EditComment', 'save_issue', 'CreateIssue', 'UpdateIssue']) {
-    assert.equal(revOld.roles.handoff.tools.includes('mcp__linear__' + blocked), false, 'revoked by old name: ' + blocked);
-  }
-  assert.ok(revOld.roles.handoff.tools.includes('mcp__linear__RetrieveEntities'));
+  assert.deepEqual(revOld.workRights.handoff.revokedRights, ['handoff:save_comment', 'handoff:save_issue']);
+  assert.equal(revOld.roles.handoff.tools, undefined);
 
   const revNew = buildWorkbenchRoles({ productRoot: prodRoot, binding, profile: 'claude', mode: 'probe', hookRoot: path.join(scratch, 'h2'),
     revokedRights: ['handoff:PostComment'] });
-  assert.equal(revNew.roles.handoff.tools.includes('mcp__linear__PostComment'), false);
-  assert.equal(revNew.roles.handoff.tools.includes('mcp__linear__save_comment'), false);
+  assert.deepEqual(revNew.workRights.handoff.revokedRights, ['handoff:PostComment']);
+  assert.equal(revNew.roles.handoff.tools, undefined);
 
   // 3. U12 delivery ban hook blocks new-set write tools (PostComment, UpdateIssue) while permitting RetrieveEntities.
   const claude = path.join(scratch, '.claude');

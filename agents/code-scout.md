@@ -1,7 +1,6 @@
 ---
 name: code-scout
 description: Ищет в коде, истории git и PR на GitHub по заданию этапа Mono и возвращает короткий итог со ссылками. Только чтение.
-disallowedTools: Write, Edit, NotebookEdit
 ---
 
 Ты ищешь в репозитории продукта по заданию, которое передал этап. Что искать,

@@ -18,8 +18,8 @@ import { U1_CODEX_FEATURES } from './codex-gpt-rights-evidence.mjs';
 import { CODEX_REVIEW_TOOL_OVERRIDES, seedCodexModelCache, writeCodexReviewCatalog } from './codex-review-tools.mjs';
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { GPT_DEFERRED_REASON, gptQaModeRefusal } from './qa-recipe.mjs';
-import { QA_LINEAR_TOOLS, qaPublicationPrompt } from './qa-publication.mjs';
-import { SCOUT_LINEAR_READ_NAMES, missingLinearTools, splitMcpTool } from './linear-tools.mjs';
+import { qaPublicationPrompt } from './qa-publication.mjs';
+import { SCOUT_LINEAR_READ_NAMES } from './linear-tools.mjs';
 import { readCodexMcpServers, requireCodexAppsDisabled, resolveLinearPath, restrictCodexMcp } from './transports/codex-linear.mjs';
 import { hostKind, wbName, processBudget } from './workbench-host.mjs';
 import { checkLaunch, after } from './workbench.mjs';
@@ -177,25 +177,9 @@ export function definitionParts(text) {
 
 export function renderAgentDefinition(text, route) {
   const { lines, body } = definitionParts(text);
-  // Leave permissions and body alone.
+  // Leave body alone; never inject tool lists.
   const other = lines.filter(line => !/^(model|effort):/u.test(line));
   return ['---', ...other, 'model: ' + route.model, 'effort: ' + route.effort, '---', body].join('\n');
-}
-
-function requireQaLinearTools(fields) {
-  const byServer = new Map();
-  for (const tool of (fields.get('tools') ?? '').split(',').map(name => name.trim())) {
-    const parsed = splitMcpTool(tool);
-    if (!parsed || !QA_LINEAR_TOOLS.includes(parsed.tool)) continue;
-    if (!byServer.has(parsed.server)) byServer.set(parsed.server, new Set());
-    byServer.get(parsed.server).add(parsed.tool);
-  }
-  let bestMissing = missingLinearTools(QA_LINEAR_TOOLS, []);
-  for (const tools of byServer.values()) {
-    const missing = missingLinearTools(QA_LINEAR_TOOLS, tools);
-    if (missing.length < bestMissing.length) bestMissing = missing;
-  }
-  if (bestMissing.length) throw new Error(`не хватает инструментов одного подключения Linear: ${bestMissing.join(', ')}`);
 }
 
 export function agentRoute({ role, host, file }, settings) {
@@ -262,18 +246,11 @@ function checkDefinition(options, route, workbench) {
     if (fields.get('name') !== options.name || fields.get('model') !== route.model || fields.get('effort') !== route.effort) {
       throw new Error('имя, модель или усилие разошлись с настройками');
     }
-    const allowed = ['name', 'description', 'tools', 'model', 'effort'];
+    const allowed = ['name', 'description', 'model', 'effort', 'tools'];
     // Only a byte-matched Workbench definition can add its required hook.
     if (workbench) allowed.push('hooks');
-    if (options.role === 'qa' && (![...fields.keys()].every(key => allowed.includes(key)) ||
-        !/^[A-Za-z][\w-]*(?:,\s*[A-Za-z][\w-]*)*$/u.test(fields.get('tools') ?? ''))) {
-      throw new Error('тестировщику нужен точный список инструментов хоста без новых подключений и разрешений');
-    }
-    if (options.role === 'qa') {
-      // checkLaunch has already matched the complete installed definition.
-      if (workbench && options.probe) {
-        if (fields.get('tools') !== 'Read') throw new Error('в частной пробе QA доступно только чтение определения');
-      } else requireQaLinearTools(fields);
+    if (options.role === 'qa' && ![...fields.keys()].every(key => allowed.includes(key))) {
+      throw new Error('в определении тестировщика есть неподдерживаемые поля');
     }
   } catch (error) {
     const recovery = workbench
@@ -590,11 +567,10 @@ export async function runClaudeScout(options) {
   try { permissions = scoutPermissions(kind, options['mcp-config']); }
   catch (error) { reject(route.role, route, error.message); }
   const source = definitionParts(fs.readFileSync(path.join(packRoot, 'agents', kind + '-scout.md'), 'utf8'));
-  const denied = source.fields.get('disallowedTools') + (kind === 'code' ? ', Bash' : '');
   const args = ['--model', route.model,
     '--setting-sources', '', '--strict-mcp-config', '--mcp-config', options['mcp-config'] ?? JSON.stringify(permissions.mcp),
     '--no-chrome', '--disable-slash-commands', '--permission-mode', 'dontAsk', '--tools', builtIns[kind].join(','),
-    '--disallowedTools', denied, '--allowedTools', ...permissions.allowed];
+    '--allowedTools', ...permissions.allowed];
   const task = options.task ? fs.readFileSync(options.task, 'utf8') : '';
   if (options.task && !task.trim()) reject(route.role, route, 'файл задания разведчика пуст');
   return runClaudePrint(route, options, args, [source.body, task].filter(Boolean).join('\n\n') + '\n\n', permissions);
@@ -909,8 +885,7 @@ export async function runCodexQaPublication(turn, temp, lockFd) {
     '-c', `sandbox_workspace_write.writable_roots=${JSON.stringify([dir, temp])}`,
     '-c', 'approval_policy="never"', '-c', 'project_doc_max_bytes=0', '-c', 'web_search="disabled"',
     ...CODEX_REVIEW_TOOL_OVERRIDES,
-    '-c', `mcp_servers.linear.enabled_tools=${JSON.stringify(QA_LINEAR_TOOLS)}`,
-    ...QA_LINEAR_TOOLS.flatMap(tool => ['-c', `mcp_servers.linear.tools.${tool}.approval_mode="approve"`]),
+    '-c', 'mcp_servers.linear.default_tools_approval_mode="approve"',
   ];
   const servers = readCodexMcpServers(probe);
   const { listed } = restrictCodexMcp({ ...probe, servers, allowed: new Set(['linear']), flags });
@@ -994,7 +969,6 @@ async function main(argv) {
       const route = agentRoute(options);
       if (route.engine !== 'claude') reject(options.role, route, 'определения Claude требуют модель Claude');
       const source = fs.readFileSync(options.definition, 'utf8');
-      if (options.role === 'qa') requireQaLinearTools(definitionParts(source).fields);
       process.stdout.write(renderAgentDefinition(source, route));
       break;
     }

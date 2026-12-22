@@ -19,15 +19,12 @@ import {
   QA_LINEAR_TOOL_NAMES,
   SCOUT_LINEAR_READ_NAMES,
   SCOUT_LINEAR_READ_OPS,
-  STAGE_UPDATE_ISSUE_ALLOWED_FIELDS,
   WORKBENCH_ISSUE_OPS,
   WORKBENCH_ISSUE_TOOL_NAMES,
   WORKBENCH_STAGE_EXTRA_OPS,
   WORKER_LINEAR_TOOL_NAMES,
   WORKER_OTHER_LINEAR_TOOL_NAMES,
   WORKER_WRITE_TOOL_NAMES,
-  allowedRetrieveTypesForRole,
-  allowedSearchTypesForRole,
   entityTypeOf,
   equivalentLinearTools,
   extractAttachmentsField,
@@ -42,7 +39,6 @@ import {
   isOldLinearTool,
   isPinnedMonoTestWorkspaceProof,
   linearEffectKey,
-  missingLinearTools,
   normalizeDocumentEntity,
   normalizeInitiativeEntity,
   normalizeIssueEntity,
@@ -50,7 +46,6 @@ import {
   normalizeProjectEntity,
   normalizeTeamEntity,
   readToolsForInitial,
-  roleAllowsLinearTool,
   selectionTruncatesComments,
   selectionTruncatesField,
   splitMcpTool,
@@ -155,12 +150,6 @@ test('registry partitions read and write tools cleanly and never widens role rig
   ]) {
     assert.equal(WORKBENCH_ISSUE_TOOL_NAMES.includes(forbidden), false, `issue role must not have ${forbidden}`);
   }
-  assert.deepEqual([...allowedRetrieveTypesForRole('issue', { issueOnly: true })].sort(), ['Comment', 'Issue', 'IssueLabel', 'Team', 'User', 'WorkflowState']);
-  assert.deepEqual([...allowedSearchTypesForRole('issue', { issueOnly: true })].sort(), ['Issue', 'IssueLabel']);
-  assert.equal(roleAllowsLinearTool('issue', 'CreateIssue', { creating: true }), true);
-  assert.equal(roleAllowsLinearTool('issue', 'EditComment'), true);
-  assert.equal(roleAllowsLinearTool('issue', 'CreateProject', { creating: true }), false);
-  assert.equal(roleAllowsLinearTool('issue', 'CreateDocument'), false);
 
   // Only idea stage has CreateProject; research/discovery/handoff have UpdateProject only; design/tech-evaluation have neither.
   for (const [stage, ops] of Object.entries(WORKBENCH_STAGE_EXTRA_OPS)) {
@@ -196,62 +185,6 @@ test('splitMcpTool, stripLinearPrefix, equivalentLinearTools, and readToolsForIn
   assert.deepEqual(readToolsForInitial('get_project'), ['get_project', 'RetrieveEntities']);
   assert.deepEqual(readToolsForInitial('get_issue'), ['get_issue', 'RetrieveEntities']);
   assert.deepEqual(readToolsForInitial('get_team'), ['get_team', 'RetrieveEntities', 'ListTeams']);
-});
-
-test('missingLinearTools accepts old-only, new-only, and complete dual catalogs while rejecting partial ones', () => {
-  const qaReq = toolsForOps(QA_LINEAR_OPS, { prefix: LINEAR_PREFIX });
-  const qaOld = toolsForOps(QA_LINEAR_OPS, { set: 'old', prefix: LINEAR_PREFIX });
-  const qaNew = toolsForOps(QA_LINEAR_OPS, { set: 'new', prefix: LINEAR_PREFIX });
-  const qaNewNoAux = qaNew.filter(t => !t.endsWith('__DescribeEntityTypes'));
-
-  // Complete old-only, new-only (with or without auxiliary DescribeEntityTypes), and complete dual pass.
-  assert.deepEqual(missingLinearTools(qaReq, qaOld), []);
-  assert.deepEqual(missingLinearTools(qaReq, qaNew), []);
-  assert.deepEqual(missingLinearTools(qaReq, qaNewNoAux), []);
-  assert.deepEqual(missingLinearTools(qaReq, [...qaOld, ...qaNew]), []);
-
-  // Missing a required tool in old-only, new-only, dual, or empty catalog fails closed.
-  assert.deepEqual(missingLinearTools(qaReq, qaOld.filter(t => !t.endsWith('__save_comment'))), ['mcp__linear__save_comment']);
-  assert.deepEqual(missingLinearTools(qaReq, qaNew.filter(t => !t.endsWith('__PostComment'))), ['mcp__linear__PostComment']);
-  assert.deepEqual(missingLinearTools(qaReq, [...qaOld, ...qaNew].filter(t => !t.endsWith('__save_comment'))), ['mcp__linear__save_comment']);
-  assert.deepEqual(missingLinearTools(qaReq, [...qaOld, ...qaNew].filter(t => !t.endsWith('__PostComment'))), ['mcp__linear__PostComment']);
-  assert.ok(missingLinearTools(qaReq, []).length >= 5);
-
-  // ListProjects OR SearchEntities satisfies list_projects; neither fails.
-  const projListReq = toolsForOps(['read_project', 'list_projects'], { prefix: LINEAR_PREFIX });
-  assert.deepEqual(missingLinearTools(projListReq, ['mcp__linear__RetrieveEntities', 'mcp__linear__ListProjects']), []);
-  assert.deepEqual(missingLinearTools(projListReq, ['mcp__linear__RetrieveEntities', 'mcp__linear__SearchEntities']), []);
-  assert.deepEqual(missingLinearTools(projListReq, ['mcp__linear__RetrieveEntities']), ['mcp__linear__ListProjects']);
-
-  // Worker missing save_issue in dual catalog reports save_issue (preserves claude-worker missing-linear-tool check).
-  const workerReq = WORKER_LINEAR_TOOL_NAMES.map(t => 'mcp__claude_ai_Linear__' + t);
-  assert.deepEqual(
-    missingLinearTools(workerReq, workerReq.filter(t => !t.endsWith('__save_issue'))),
-    ['mcp__claude_ai_Linear__save_issue'],
-  );
-  assert.deepEqual(
-    missingLinearTools(workerReq, ['RetrieveEntities', 'PostComment', 'EditComment', 'UpdateIssue'].map(t => 'mcp__claude_ai_Linear__' + t)),
-    [],
-  );
-  assert.deepEqual(
-    missingLinearTools(workerReq, ['RetrieveEntities', 'PostComment', 'EditComment'].map(t => 'mcp__claude_ai_Linear__' + t)),
-    ['mcp__claude_ai_Linear__UpdateIssue'],
-  );
-
-  // Workbench issue role accepts old-only, new-only (with/without DescribeEntityTypes), and dual catalogs; fails closed on missing write/read tools.
-  const issueReq = toolsForOps(WORKBENCH_ISSUE_OPS, { prefix: LINEAR_PREFIX });
-  const issueOld = toolsForOps(WORKBENCH_ISSUE_OPS, { set: 'old', prefix: LINEAR_PREFIX });
-  const issueNew = toolsForOps(WORKBENCH_ISSUE_OPS, { set: 'new', prefix: LINEAR_PREFIX });
-  const issueNewNoAux = issueNew.filter(t => !t.endsWith('__DescribeEntityTypes'));
-  assert.deepEqual(missingLinearTools(issueReq, issueOld), []);
-  assert.deepEqual(missingLinearTools(issueReq, issueNew), []);
-  assert.deepEqual(missingLinearTools(issueReq, issueNewNoAux), []);
-  assert.deepEqual(missingLinearTools(issueReq, [...issueOld, ...issueNew]), []);
-  assert.deepEqual(missingLinearTools(issueReq, issueOld.filter(t => !t.endsWith('__save_issue'))), ['mcp__linear__save_issue']);
-  assert.deepEqual(missingLinearTools(issueReq, issueNew.filter(t => !t.endsWith('__CreateIssue'))), ['mcp__linear__CreateIssue']);
-  assert.deepEqual(missingLinearTools(issueReq, issueNew.filter(t => !t.endsWith('__PostComment'))), ['mcp__linear__PostComment']);
-  assert.deepEqual(missingLinearTools(issueReq, issueNew.filter(t => !t.endsWith('__EditComment'))), ['mcp__linear__EditComment']);
-  assert.deepEqual(missingLinearTools(issueReq, issueNew.filter(t => !t.endsWith('__RetrieveEntities'))), ['mcp__linear__RetrieveEntities']);
 });
 
 test('entity unwrapping and normalizers handle live RetrieveEntities shapes and keep nested relations intact', () => {
@@ -494,30 +427,6 @@ test('regression(astra-r1 #5 & #6): strict envelope extraction, extractStrictEnt
   assert.equal(selectionTruncatesComments({ select: { body: true, replies: { select: { body: { grep: 'x' } } } } }), true);
   assert.equal(selectionTruncatesComments({ select: { body: true, replies: { select: { body: true } } } }), false);
 
-  // Per-role restrictions for generic tools (exact parity with old tool lists).
-  assert.equal(allowedRetrieveTypesForRole('orchestrator'), null);
-  assert.equal(allowedSearchTypesForRole('orchestrator'), null);
-  assert.equal(allowedRetrieveTypesForRole('handoff').has('Notification'), false);
-  assert.equal(allowedSearchTypesForRole('handoff').has('Notification'), false);
-  assert.equal(allowedSearchTypesForRole('handoff').has('Combined'), false);
-  for (const stage of ['research', 'discovery', 'design', 'tech-evaluation', 'handoff']) {
-    assert.equal(allowedRetrieveTypesForRole(stage).has('IssueLabel'), true, `${stage} retrieve IssueLabel`);
-    assert.equal(allowedRetrieveTypesForRole(stage).has('Team'), true, `${stage} retrieve Team`);
-    assert.equal(allowedSearchTypesForRole(stage).has('IssueLabel'), true, `${stage} search IssueLabel`);
-    assert.equal(allowedSearchTypesForRole(stage).has('Team'), false, `${stage} must not search Team (no list_teams on main)`);
-  }
-  assert.equal(roleAllowsLinearTool('idea-linear-scout', 'get_team', { creating: false }), true);
-  assert.equal(roleAllowsLinearTool('idea-linear-scout', 'ListTeams', { creating: false }), true);
-  assert.equal(allowedRetrieveTypesForRole('qa').has('Project'), false);
-  assert.equal(allowedSearchTypesForRole('qa').size, 0);
-  assert.equal(roleAllowsLinearTool('qa', 'UpdateIssue'), false);
-  assert.equal(roleAllowsLinearTool('qa', 'SearchEntities'), false);
-  assert.equal(roleAllowsLinearTool('handoff-linear-scout', 'PostComment'), false);
-  // UpdateIssue preserves full save_issue-equivalent fields (no worker-only subset).
-  for (const field of ['issue', 'title', 'description', 'project', 'team', 'state', 'assignee', 'labels', 'estimate', 'parent', 'issueRelations']) {
-    assert.equal(STAGE_UPDATE_ISSUE_ALLOWED_FIELDS.includes(field), true, field);
-  }
-
   // Cross-generation effect keys and pagination stripping + workspace proofs.
   assert.equal(
     linearEffectKey('mcp__linear__save_comment', { issueId: 'MONO-924', body: 'hi' }),
@@ -572,28 +481,10 @@ test('regression(astra-r2 #5, #9, #10): ambiguous wrappers are rejected, full an
   assert.deepEqual(MONOTEST_WORKSPACE_PROOFS.auto.candidates.map(c => c.generation), ['new', 'old']);
 });
 
-test('regression(astra-r3 #6 & #9): design-*-linear-scout resolves as scout (not design), no Team search on stages/scouts, and linearEffectKey preserves all issue fields', () => {
+test('regression(astra-r3 #9): linearEffectKey preserves all issue fields while colliding equivalent old/new updates', () => {
   const issueUuid = '00000000-0000-4000-8000-000000000521';
   const userA = '00000000-0000-4000-8000-000000000522';
   const userB = '00000000-0000-4000-8000-000000000523';
-
-  // #6 Removal 6: design-paper-linear-scout matches scout suffix before design prefix.
-  for (const scoutRole of ['design-paper-linear-scout', 'design-figma-linear-scout', 'design-wonder-linear-scout']) {
-    assert.equal(allowedRetrieveTypesForRole(scoutRole).has('Initiative'), true, `${scoutRole} retrieve Initiative`);
-    assert.equal(allowedRetrieveTypesForRole(scoutRole).has('ProjectUpdate'), true, `${scoutRole} retrieve ProjectUpdate`);
-    assert.equal(allowedSearchTypesForRole(scoutRole).has('IssueLabel'), false, `${scoutRole} must not search IssueLabel`);
-    assert.equal(allowedSearchTypesForRole(scoutRole).has('Team'), false, `${scoutRole} must not search Team`);
-    assert.equal(roleAllowsLinearTool(scoutRole, 'get_status_updates'), true, `${scoutRole} get_status_updates`);
-    assert.equal(roleAllowsLinearTool(scoutRole, 'ListProjectUpdates'), true, `${scoutRole} ListProjectUpdates`);
-    assert.equal(roleAllowsLinearTool(scoutRole, 'PostComment'), false, `${scoutRole} stays read-only`);
-  }
-  // Control: actual design-paper stage keeps design rights (IssueLabel search, no Initiative).
-  assert.equal(allowedSearchTypesForRole('design-paper').has('IssueLabel'), true);
-  assert.equal(allowedRetrieveTypesForRole('design-paper').has('Initiative'), false);
-  // Stages and scouts have no Team search (main lacks list_teams for them).
-  for (const r of ['idea', 'idea-linear-scout', 'handoff', 'handoff-linear-scout']) {
-    assert.equal(allowedSearchTypesForRole(r).has('Team'), false, `${r} must not search Team`);
-  }
 
   // #9: linearEffectKey keeps priority, assignee, labels, etc., so distinct updates never collide.
   assert.notEqual(

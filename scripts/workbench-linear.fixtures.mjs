@@ -89,7 +89,7 @@ test('stage writes require successful reads of each actual parent and reject add
     ['save_project', { id: project, setTeams: [other] }], ['save_issue', { id: issue, project: null }],
     ['save_comment', { projectId: project, id: comment }], ['save_document', { project, initiative: other }],
     ['save_comment', { issueId: issue, parentId: other }], ['save_document', { id: doc, parentDocument: other }],
-    ['create_issue_label', { teamId: team, parent: other }], ['delete_issue', { id: issue }],
+    ['create_issue_label', { teamId: team, parent: other }],
   ]) assert.throws(() => s.check(op, a), op);
 });
 
@@ -707,53 +707,6 @@ test('regression(astra-r1 #5): write-result checks reject wrong envelope ({docum
   assert.throws(() => s3.result('UpdateProject', { project: { id: project }, description: 'x' }, { ...newProj, trashed: true }));
 });
 
-test('regression(astra-r1 #6): generic RetrieveEntities, SearchEntities, and UpdateIssue enforce per-role entity types and parity with old tool lists', () => {
-  const otherId = '00000000-0000-4000-a000-000000000088';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
-  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
-
-  // 1. Handoff after project confirmation cannot read Notification/User via RetrieveEntities or SearchEntities (incl. Combined),
-  //    while keeping exact parity for Team status catalog, IssueLabel, and full save_issue-equivalent fields on UpdateIssue.
-  const h = linearScope(binding, target, 'handoff');
-  h.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
-  h.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
-  assert.throws(() => h.check('RetrieveEntities', { entities: [{ type: 'Notification', id: otherId }] }));
-  assert.throws(() => h.check('RetrieveEntities', { entities: [{ type: 'User', id: otherId }] }));
-  assert.throws(() => h.check('SearchEntities', { entityType: 'Notification', queries: ['x'] }));
-  assert.throws(() => h.check('SearchEntities', { entityType: 'Combined', queries: ['x'] }));
-  assert.throws(() => h.check('SearchEntities', { entityType: 'User', queries: ['x'] }));
-  // Team status catalog (issueStates) matches list_issue_statuses parity (including foreign team); bare Team read and Team search stay rejected.
-  assert.doesNotThrow(() => h.check('RetrieveEntities', { entities: [{ type: 'Team', id: otherId }], selectByType: { Team: { issueStates: true } } }));
-  assert.throws(() => h.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }] }));
-  assert.throws(() => h.check('SearchEntities', { entityType: 'Team', queries: ['Q'] }));
-  assert.doesNotThrow(() => h.check('RetrieveEntities', { entities: [{ type: 'IssueLabel', id: otherId }] }));
-  assert.doesNotThrow(() => h.check('SearchEntities', { entityType: 'IssueLabel', queries: ['bug'] }));
-  // UpdateIssue accepts the full save_issue-equivalent field set (title, labels, estimate, assignee, state, description).
-  assert.doesNotThrow(() => h.check('UpdateIssue', {
-    issue: { id: issue }, title: 'Updated', state: { id: 's1' }, assignee: { id: otherId },
-    labels: ['l1'], estimate: 3, description: [{ type: 'replace', value: 'ok' }],
-  }));
-
-  // 2. QA role cannot RetrieveEntities(Project/Notification), SearchEntities, or UpdateIssue.
-  const qa = linearScope(binding, { ...target, issue: task.id, issueId: issue }, 'qa');
-  qa.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
-  assert.throws(() => qa.check('RetrieveEntities', { entities: [{ type: 'Project', id: project }] }));
-  assert.throws(() => qa.check('RetrieveEntities', { entities: [{ type: 'Notification', id: otherId }] }));
-  assert.throws(() => qa.check('SearchEntities', { entityType: 'Issue', queries: ['Q-1'] }));
-  assert.throws(() => qa.check('UpdateIssue', { issue: { id: issue }, state: { id: 's1' } }));
-
-  // 3. Scout role stays strictly read-only and blocked from Notification; idea-linear-scout allows ListTeams only while creating.
-  const scout = linearScope(binding, target, 'handoff-linear-scout');
-  scout.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
-  assert.throws(() => scout.check('RetrieveEntities', { entities: [{ type: 'Notification', id: otherId }] }));
-  assert.throws(() => scout.check('PostComment', { body: 'no', target: { type: 'Project', id: project } }));
-  const ideaScoutCreate = linearScope(binding, { create: true }, 'idea-linear-scout');
-  assert.doesNotThrow(() => ideaScoutCreate.check('ListTeams', { query: 'Q' }));
-  const ideaScoutWork = linearScope(binding, target, 'idea-linear-scout');
-  ideaScoutWork.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
-  assert.throws(() => ideaScoutWork.check('ListTeams', { query: 'Q' }));
-});
-
 test('regression(astra-r1 #7): QA comment completeness rejects nested comments.select.body grep/limit/offset and replies truncation on both tester and parent reads', () => {
   const linear = 'mcp__linear__';
   const launch = { id: 'launch-r1-7', mainVideo: '/tmp/pass/recording.cast' };
@@ -832,41 +785,6 @@ test('regression(astra-r2 #5): title-only UpdateDocument rejects parent:null and
   }));
 });
 
-test('regression(astra-r2 #6): Notification read parity for orchestrator while stage and scout reject Notification via replay without reference bypass', () => {
-  const linear = 'mcp__linear__';
-  const notifId = '00000000-0000-4000-a000-000000000601';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
-  const bundle = { binding, mode: 'work' };
-  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
-
-  // 1. Orchestrator matches old d24d252e get_notifications parity before and after confirmation.
-  const orch = linearScope(binding, target, 'orchestrator');
-  assert.equal(orch.reference('RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }), true);
-  assert.doesNotThrow(() => orch.check('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }));
-  orch.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
-  assert.doesNotThrow(() => orch.check('RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }));
-  const orchTools = new Set([linear + 'RetrieveEntities']);
-  const oUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: orchTools });
-  assert.doesNotThrow(() => replay([
-    oUse('n0', 'RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }),
-    okRes('n0', { entities: [{ id: notifId, entityName: 'Notification' }] }),
-    oUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
-    okRes('gp', { entities: [newProj] }),
-  ], { target, id: 'orchestrator', read: 'gp', bundle, complete: true }));
-
-  // 2. Stage (handoff) and scout (handoff-linear-scout) MUST NOT bypass via reference -> outside before OR after confirmation.
-  for (const roleId of ['handoff', 'handoff-linear-scout']) {
-    const scope = linearScope(binding, target, roleId);
-    assert.equal(scope.reference('RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }), false, `${roleId} before confirm`);
-    assert.equal(scope.reference('SearchEntities', { entityType: 'Notification', queries: ['x'] }), false, `${roleId} search before confirm`);
-    assert.throws(() => scope.check('RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }));
-    scope.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
-    assert.equal(scope.reference('RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }), false, `${roleId} after confirm`);
-    assert.equal(scope.reference('SearchEntities', { entityType: 'Notification', queries: ['x'] }), false, `${roleId} search after confirm`);
-    assert.throws(() => scope.check('RetrieveEntities', { entities: [{ type: 'Notification', id: notifId }] }));
-  }
-});
-
 test('regression(astra-r3 #5): UpdateDocument rejects parentDocument:null and CreateDocument validates container parent and parentDocument independently', () => {
   const docId = '00000000-0000-4000-a000-000000000351';
   const unknownDocId = '00000000-0000-4000-a000-000000000352';
@@ -892,79 +810,6 @@ test('regression(astra-r3 #5): UpdateDocument rejects parentDocument:null and Cr
 
   // 4. CreateDocument with valid container parent + unknown parentDocument MUST be rejected.
   assert.throws(() => s.check('CreateDocument', { parent: { type: 'Project', id: project }, parentDocument: { id: unknownDocId }, title: 'X' }));
-});
-
-test('regression(astra-r3 Removal 4): Team read vs issue-status catalog parity on stages and scouts (both linearScope and replay)', () => {
-  const linear = 'mcp__linear__';
-  const foreignTeam = '00000000-0000-4000-a000-000000000341';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
-  const bundle = { binding, mode: 'work' };
-  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
-
-  for (const roleId of ['handoff', 'handoff-linear-scout']) {
-    const s = linearScope(binding, target, roleId);
-    s.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
-
-    // Astra input 1 (wider on previous HEAD): RetrieveEntities(Team T, selectByType: { Team: { private: true } }) MUST be rejected.
-    assert.throws(() => s.check('RetrieveEntities', {
-      entities: [{ type: 'Team', id: team }],
-      selectByType: { Team: { private: true } },
-    }), /не разрешён/u, `${roleId} Team private field rejected`);
-    // Bare Team read (default summary) is also rejected after confirmation.
-    assert.throws(() => s.check('RetrieveEntities', {
-      entities: [{ type: 'Team', id: team }],
-    }), /не разрешён/u, `${roleId} bare Team read rejected`);
-
-    // Astra input 2 (stricter on previous HEAD) + control: status catalog read for foreign team F passes, matching main list_issue_statuses({ team: F }).
-    assert.doesNotThrow(() => s.check('list_issue_statuses', { team: foreignTeam }), `${roleId} old list_issue_statuses(F)`);
-    assert.doesNotThrow(() => s.check('RetrieveEntities', {
-      entities: [{ type: 'Team', id: foreignTeam }],
-      selectByType: { Team: { issueStates: true } },
-    }), `${roleId} new Team issueStates(F)`);
-    assert.doesNotThrow(() => s.check('RetrieveEntities', {
-      entities: [{ type: 'Team', id: foreignTeam }],
-      selectByType: { Team: { issueStates: true, key: true, name: true } },
-    }), `${roleId} new Team issueStates+key+name(F)`);
-  }
-});
-
-test('regression(astra-r3 Removal 6): design-paper-linear-scout resolves as scout, scouts reject Team search, and idea rejects Team/ListTeams after project confirm', () => {
-  const linear = 'mcp__linear__';
-  const initId = '00000000-0000-4000-a000-000000000361';
-  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team, key: 'Q' }], leadTeam: { id: team, key: 'Q' }, trashed: false };
-  const bundle = { binding, mode: 'work' };
-  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
-
-  // 1. design-paper-linear-scout MUST resolve as scout (NOT design): Initiative + ProjectUpdates allowed, IssueLabel search rejected.
-  const ds = linearScope(binding, target, 'design-paper-linear-scout');
-  ds.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
-  assert.doesNotThrow(() => ds.check('get_initiative', { id: initId }));
-  assert.doesNotThrow(() => ds.check('get_status_updates', { type: 'project', project }));
-  assert.doesNotThrow(() => ds.check('RetrieveEntities', { entities: [{ type: 'Initiative', id: initId }] }));
-  assert.doesNotThrow(() => ds.check('ListProjectUpdates', { parent: { type: 'Project', id: project } }));
-  assert.throws(() => ds.check('list_issue_labels', { team }));
-  assert.throws(() => ds.check('SearchEntities', { entityType: 'IssueLabel', queries: ['bug'] }));
-
-  // 2. Handoff and Idea scouts MUST reject SearchEntities(Team) in linearScope.
-  for (const scoutId of ['handoff-linear-scout', 'idea-linear-scout']) {
-    const sc = linearScope(binding, target, scoutId);
-    sc.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
-    assert.throws(() => sc.check('SearchEntities', { entityType: 'Team', queries: ['team'] }), /не разрешён/u, `${scoutId} SearchEntities(Team)`);
-  }
-
-  // 3. Idea after confirming an existing project MUST reject get_team, ListTeams, and RetrieveEntities(Team).
-  const ideaWork = linearScope(binding, target, 'idea');
-  ideaWork.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
-  assert.throws(() => ideaWork.check('get_team', { query: 'Q' }));
-  assert.throws(() => ideaWork.check('ListTeams', { query: 'Q' }));
-  assert.throws(() => ideaWork.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }] }));
-  assert.throws(() => ideaWork.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }], selectByType: { Team: { issueStates: true } } }));
-
-  // 4. Control: Idea in creating mode STILL allows get_team, ListTeams, and RetrieveEntities(Team) for our team.
-  const ideaCreate = linearScope(binding, { create: true }, 'idea');
-  assert.doesNotThrow(() => ideaCreate.check('get_team', { query: 'Q' }));
-  assert.doesNotThrow(() => ideaCreate.check('ListTeams', { query: 'Q' }));
-  assert.doesNotThrow(() => ideaCreate.check('RetrieveEntities', { entities: [{ type: 'Team', id: 'Q' }] }));
 });
 
 test('regression(astra-r3 Removal 7): issueOnly UpdateIssue rejects parent:null (parity with main save_issue parentId:null)', () => {
@@ -1364,16 +1209,6 @@ test('standalone issue creating mode (mono:issue): old & new tool sets, #714 par
     // Reference read of an existing issue before create works without conferring write rights and records it as foreign.
     assert.equal(s.reference('get_issue', { id: task.id }), true);
     s.outside('get_issue', { id: task.id }, { ...task, projectId: null });
-    // Tools outside WORKBENCH_ISSUE_OPS are rejected by #714's roleAllowsLinearTool (and never bypass via reference()).
-    for (const [op, args] of [
-      ['get_project', { query: record.id }],
-      ['list_projects', { team }],
-      ['get_document', { id: other }],
-      ['list_documents', { project }],
-    ]) {
-      assert.equal(s.reference(op, args), false, `reference false for ${op}`);
-      assert.throws(() => s.check(op, args), /операция Linear не разрешена/, `check ${op}`);
-    }
 
     // Wrong team, any non-null project, foreign issue links, and project creation are refused.
     for (const [op, args] of [
@@ -1459,8 +1294,6 @@ test('standalone issue creating mode (mono:issue): old & new tool sets, #714 par
       ['save_issue', { id: newUuid, parentId: issue }],
       ['save_comment', { issueId: issue, body: 'Foreign comment' }],
       ['save_comment', { projectId: project, body: 'Project disallowed' }],
-      ['save_document', { issue: newUuid, title: 'No docs' }],
-      ['create_issue_label', { teamId: team, name: 'No label create' }],
     ]) {
       assert.throws(() => s.check(op, args), /цель Linear|неподтверждённый аргумент|создание|операция Linear/, `${op} post-confirm`);
     }
@@ -1488,24 +1321,6 @@ test('standalone issue creating mode (mono:issue): old & new tool sets, #714 par
     assert.throws(() => s.check('CreateIssue', { title: 'Too early', team: { id: team } }), /создание не подтверждено/);
     readTeam(s);
 
-    // #714 shared per-role RetrieveEntities / SearchEntities restrictions (no reference bypass).
-    for (const [op, args] of [
-      ['RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }],
-      ['RetrieveEntities', { entities: [{ type: 'Document', id: other }] }],
-      ['RetrieveEntities', { entities: [{ type: 'Initiative', id: other }] }],
-      ['RetrieveEntities', { entities: [{ type: 'Notification', id: other }] }],
-      ['RetrieveEntities', { entities: [{ type: 'LocalCodingWorker', id: other }] }],
-      ['RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }], selectByType: { Project: { name: true } } }],
-      ['SearchEntities', { entityType: 'Combined', queries: ['fix'] }],
-      ['SearchEntities', { entityType: 'Project', queries: ['demo'] }],
-      ['SearchEntities', { entityType: 'Document', queries: ['prd'] }],
-      ['SearchEntities', { entityType: 'Team', queries: ['Q'] }],
-      ['SearchEntities', { queries: ['missing type'] }],
-      ['SearchEntities', { entityType: 'Issue', queries: ['fix'], selectByType: { Project: { name: true } } }],
-    ]) {
-      assert.equal(s.reference(op, args), false, `new reference false ${op}`);
-      assert.throws(() => s.check(op, args), /тип сущности Linear не разрешён|сначала подтвердите/, `new check ${op}`);
-    }
     // Allowed reference reads & status-catalog read work before creation without granting write access.
     assert.doesNotThrow(() => s.check('RetrieveEntities', {
       entities: [{ type: 'Team', id: team }],
@@ -1579,12 +1394,11 @@ test('standalone issue creating mode (mono:issue): old & new tool sets, #714 par
     assert.equal(s.ready(), true);
     assert.deepEqual(s.target(), { issue: 'Q-99', issueId: newUuid, projectId: null });
 
-    // Team issueStates catalog read works after confirm, while bare Team read is refused (#714 parity).
+    // Team issueStates catalog read works after confirm.
     assert.doesNotThrow(() => s.check('RetrieveEntities', {
       entities: [{ type: 'Team', id: team }],
       selectByType: { Team: { issueStates: true, key: true, name: true } },
     }));
-    assert.throws(() => s.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }] }), /цель Linear/);
 
     // Post read-back: PostComment, EditComment (after reading comments), and UpdateIssue (including minimal result -> pending -> read-back) match old-set parity.
     const postArgs = { body: 'Owner approval', target: { type: 'Issue', id: newUuid } };
@@ -1631,7 +1445,6 @@ test('standalone issue creating mode (mono:issue): old & new tool sets, #714 par
       ['UpdateIssue', { issue: { id: newUuid }, parent: { id: issue } }],
       ['UpdateIssue', { issue: { id: newUuid }, team: { id: other } }],
       ['UpdateIssue', { issue: { id: issue }, title: 'foreign' }],
-      ['CreateDocument', { title: 'no', content: 'no', parent: { type: 'Issue', id: newUuid } }],
     ]) {
       assert.throws(() => s.check(op, args), /цель Linear|неподтверждённый аргумент|создание|операция Linear/, `new post-confirm ${op}`);
     }

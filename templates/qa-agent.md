@@ -3,7 +3,6 @@ name: mono-{{product}}-qa
 description: Проверяет готовую задачу или проект по mono:qa и публикует сохранённый итог в Linear.
 model: {{model}}
 effort: {{effort}}
-tools: {{tools}}
 ---
 
 На первый вызов с id запуска ответь «готов к заданию». Дождись продолжения от

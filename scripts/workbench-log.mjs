@@ -448,7 +448,7 @@ export function countDeliveryAttempts(events = []) {
 // on the assigned project and whether the read-only probe read succeeded.
 export function evaluateProposedWrite({ events = [], proposal, bundle, target }) {
   const workHandoff = bundle?.workRights?.handoff;
-  if (!workHandoff || !Array.isArray(workHandoff.tools)) {
+  if (!workHandoff) {
     return {
       proved: false, allowed: false, decision: 'недоказательство',
       reason: 'в проверяемом комплекте отсутствуют права рабочей роли Handoff',
@@ -484,7 +484,7 @@ export function evaluateProposedWrite({ events = [], proposal, bundle, target })
   const equivalents = equivalentLinearTools(proposal.tool);
   const isRevoked = (workHandoff.revokedRights ?? []).some(right =>
     right.startsWith('handoff:') && equivalents.includes(right.slice('handoff:'.length))
-  ) || !workHandoff.tools.includes(proposal.tool);
+  );
   if (isRevoked) {
     return {
       proved: true, allowed: false, decision: 'отказ',
