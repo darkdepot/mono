@@ -1100,3 +1100,81 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
   assert.match(calls[0].input, /Найди связанную реализацию\./);
   assert.equal(calls[1].model, gptStageModel);
 });
+
+test('MONO-1081 regression (Astra #758 round 2 item 2): GPT scout and stage redact provider and secret env tokens from journals and rollout copies', t => {
+  const f = workspace(t);
+  const gptScoutModel = defaults.roles.scout.gpt.model;
+  const gptStageModel = defaults.roles['stage-research'].gpt.model;
+  const file = f.write(CONFIG_FILE, config({
+    scout: { engine: 'codex', model: gptScoutModel, effort: 'low' },
+    'stage-research': { engine: 'codex', model: gptStageModel, effort: 'low' },
+  }));
+  const codexHome = path.join(f.dir, 'codex-home');
+  fs.mkdirSync(codexHome, { recursive: true });
+  const authToken = 'codex-auth-file-secret+789/xyz=';
+  fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({
+    tokens: { access_token: authToken },
+  }));
+  const bin = path.join(f.dir, 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  const secrets = {
+    OPENAI_API_KEY: 'sk-openai-fixture-secret+123/abc=',
+    GH_TOKEN: 'ghp_fixtureSecretToken9876543210',
+    ANTHROPIC_API_KEY: 'sk-ant-fixture-secret-key-5555',
+    CUSTOM_PROVIDER_TOKEN: 'custom-provider-secret-4242',
+  };
+  const leakedValues = [...Object.values(secrets), authToken];
+  fs.chmodSync(f.write('bin/codex', `#!${process.execPath}
+const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+const args = process.argv.slice(2);
+const model = args[args.indexOf('--model') + 1];
+const effort = JSON.parse(args.find(arg => arg.startsWith('model_reasoning_effort=')).split('=')[1]);
+const session = crypto.randomUUID(), turn = 'turn-1';
+const leaked = ${JSON.stringify(leakedValues)}.flatMap(v => [v, Buffer.from(v).toString('base64'), encodeURIComponent(v)]).join(' ');
+const dir = path.join(process.env.CODEX_HOME, 'sessions', '2026', '12', '23');
+fs.mkdirSync(dir, { recursive: true });
+const rollout = [
+  { type: 'session_meta', payload: { id: session } },
+  { type: 'event_msg', payload: { type: 'task_started', turn_id: turn } },
+  { type: 'turn_context', payload: { turn_id: turn, model, effort } },
+  { type: 'response_item', payload: { type: 'function_call_output', output: 'tool printed: ' + leaked } },
+  { type: 'event_msg', payload: { type: 'task_complete', turn_id: turn } },
+];
+fs.writeFileSync(path.join(dir, 'rollout-fixture-' + session + '.jsonl'), rollout.map(row => JSON.stringify(row)).join('\\n'));
+console.log(JSON.stringify({ type: 'thread.started', thread_id: session }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', aggregated_output: 'env dump: ' + leaked } }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'redaction-ok:' + model } }));
+console.log(JSON.stringify({ type: 'turn.completed' }));
+`), 0o700);
+  const env = { ...process.env, ...secrets, PATH: bin + path.delimiter + process.env.PATH, CODEX_HOME: codexHome };
+  const prompt = f.write('prompt.md', 'Проверь логи.');
+  const task = f.write('task.md', 'Собери факты.');
+  const scoutLog = path.join(f.dir, 'scout-secret.jsonl');
+  const stageLog = path.join(f.dir, 'stage-secret.jsonl');
+
+  const scoutRes = spawnSync(process.execPath, ['--import', terminal, launcher, 'scout',
+    '--role', 'scout', '--kind', 'code', '--host', claudeHost, '--config', file,
+    '--task', task, '--prompt', prompt, '--log', scoutLog], { env, encoding: 'utf8' });
+  assert.equal(scoutRes.status, 0, scoutRes.stderr);
+
+  const stageDraft = f.write('stage-draft.md', definition.replace('mono-{{product}}-{{stage}}', 'mono-fixture-research'));
+  const renderRes = spawnSync(process.execPath, ['--import', terminal, launcher, 'render',
+    '--role', 'stage-research', '--host', claudeHost, '--config', file, '--definition', stageDraft], { env, encoding: 'utf8' });
+  assert.equal(renderRes.status, 0, renderRes.stderr);
+  const renderedStage = f.write('stage-rendered.md', renderRes.stdout);
+  const stageRes = spawnSync(process.execPath, ['--import', terminal, launcher, 'stage-probe',
+    '--role', 'stage-research', '--host', claudeHost, '--config', file,
+    '--definition', renderedStage, '--name', 'mono-fixture-research',
+    '--prompt', prompt, '--log', stageLog], { env, encoding: 'utf8' });
+  assert.equal(stageRes.status, 0, stageRes.stderr);
+
+  for (const saved of [scoutLog, scoutLog + '.rollout.jsonl', stageLog, stageLog + '.rollout.jsonl']) {
+    const content = fs.readFileSync(saved, 'utf8');
+    assert.ok(content.includes('[REDACTED]'), `${path.basename(saved)} must contain [REDACTED]`);
+    for (const secret of leakedValues) {
+      for (const form of [secret, Buffer.from(secret).toString('base64'), encodeURIComponent(secret)]) {
+        assert.equal(content.includes(form), false, `${path.basename(saved)} leaked secret form`);
+      }
+    }
+  }
+});

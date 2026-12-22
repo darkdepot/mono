@@ -560,6 +560,26 @@ test('MONO-1081: web and mobile QA configs in origin/main are accepted by launch
   }
 });
 
+test('MONO-1081 regression (Astra #758 round 2 item 3): full web and mobile QA assign a loopback QA_PORT and finish passed', t => {
+  for (const mode of ['web', 'mobile']) {
+    const f = fixture(t, {
+      mode,
+      kind: 'behavior',
+      recipeStart: () => 'node -e \'const p = Number(process.env.QA_PORT); if (!Number.isInteger(p) || p < 1 || p > 65535) process.exit(2); console.log("assigned-qa-port=" + p);\' # $QA_PORT',
+    });
+    const outcome = success(f.launch());
+    assert.equal(outcome.verdict, 'passed', `${mode} full QA pass must finish passed, not unverified`);
+    const call = f.read(f.modelCalls);
+    const assignedPort = call.inputs.recipe.qaPort;
+    assert.ok(Number.isInteger(assignedPort) && assignedPort >= 1 && assignedPort <= 65535, `${mode}: expected valid qaPort in inputs.json`);
+    assert.equal(call.inputs.recipe.record, 0);
+    assert.equal(fs.readFileSync(call.inputs.recipe.resultsFile, 'utf8'), 'install[0]\t0\nready.command\t0\nstart\t0\n');
+    assert.match(fs.readFileSync(call.inputs.recipe.transcript, 'utf8'), new RegExp(`assigned-qa-port=${assignedPort}`));
+    assert.equal(f.confirm(outcome).launchId, outcome.launch.id);
+    assert.equal(f.gate().state, 'passed');
+  }
+});
+
 test('MONO-585: a short no-behavior run closes with the agreed reason and no attachment', t => {
   const f = fixture(t, { kind: 'no-behavior' });
   const result = success(f.launch({}, ['--video-omission-reason', 'Comments only']));

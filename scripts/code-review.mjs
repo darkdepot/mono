@@ -379,16 +379,55 @@ export function resolveReviewRoles(config = {}, packRoot = runtimePackRoot(), pi
   reviewFamilies(roles, packRoot);
   return roles;
 }
-export function roleInvocation(role, route, { scratch, worktree, schemaFile }) {
+function gitTopLevel(dir, policy) {
+  if (!dir || !fs.existsSync(dir)) return null;
+  try {
+    const out = readGit(dir, policy.env, policy.args, ['rev-parse', '--show-toplevel']).trim();
+    return out || null;
+  } catch { return null; }
+}
+function disposableReviewClone(repo, policy, { scratch, head } = {}) {
+  const realRepo = fs.realpathSync(repo);
+  const realScratch = scratch && fs.existsSync(scratch) ? fs.realpathSync(scratch) : null;
+  const insideRepo = realScratch && (realScratch === realRepo || realScratch.startsWith(realRepo + path.sep));
+  const parent = realScratch && !insideRepo ? realScratch : os.tmpdir();
+  const cloneRoot = fs.mkdtempSync(path.join(parent, 'mono-review-git-'));
+  try {
+    readGit(parent, policy.env, policy.args, ['clone', '--shared', '--no-checkout', '--quiet', '--', realRepo, cloneRoot]);
+    let targetHead = head && /^[a-f0-9]{40}$/.test(head) ? head : null;
+    if (!targetHead) {
+      try { targetHead = readGit(realRepo, policy.env, policy.args, ['rev-parse', '--verify', 'HEAD']).trim(); } catch { targetHead = null; }
+    }
+    if (targetHead && /^[a-f0-9]{40}$/.test(targetHead)) {
+      readGit(cloneRoot, policy.env, policy.args, ['update-ref', '--no-deref', 'HEAD', targetHead]);
+    }
+    readGit(cloneRoot, policy.env, policy.args, ['config', '--unset-all', 'remote.origin.url'], false, null, { allowedStatuses: [0, 5] });
+    readGit(cloneRoot, policy.env, policy.args, ['config', '--unset-all', 'remote.origin.pushurl'], false, null, { allowedStatuses: [0, 5] });
+    return { root: cloneRoot, gitDir: path.join(cloneRoot, '.git') };
+  } catch (error) {
+    fs.rmSync(cloneRoot, { recursive: true, force: true });
+    throw error;
+  }
+}
+export function roleInvocation(role, route, { scratch, worktree, sourceRepo = null, head = null, schemaFile }) {
   // Inherit normal host session settings without narrowing rights or touching global host configs.
   const env = { ...process.env };
-  const policy = gitReadPolicy(worktree, env); Object.assign(env, policy.env);
+  const policyTarget = sourceRepo && fs.existsSync(sourceRepo) ? sourceRepo : worktree;
+  const policy = gitReadPolicy(policyTarget, env); Object.assign(env, policy.env);
   const gitSettings = policy.args.filter((value, index) => policy.args[index - 1] === '-c');
   env.GIT_CONFIG_COUNT = String(gitSettings.length);
   gitSettings.forEach((setting, index) => {
     const split = setting.indexOf('='); env[`GIT_CONFIG_KEY_${index}`] = setting.slice(0, split); env[`GIT_CONFIG_VALUE_${index}`] = setting.slice(split + 1);
   });
-  const common = { cwd: scratch, env, boundary: {
+  // Point reviewers at a disposable shared clone so git history reads succeed while writes stay out of the source repo.
+  const repoRoot = sourceRepo ? gitTopLevel(sourceRepo, policy)
+    : (worktree && fs.existsSync(path.join(worktree, '.git')) ? gitTopLevel(worktree, policy) : null);
+  const clone = repoRoot ? disposableReviewClone(repoRoot, policy, { scratch, head }) : null;
+  if (clone) {
+    env.GIT_DIR = clone.gitDir;
+    env.GIT_WORK_TREE = clone.root;
+  }
+  const common = { cwd: scratch, env, ...(clone ? { reviewGitClone: clone.root } : {}), boundary: {
     requested: { hostInherited: true }, observed: null,
     role, engine: route.engine, family: route.provider.id, model: route.model, servedModel: null,
   } };
@@ -621,13 +660,14 @@ export function runInvocation(
       child.stdin.end(prompt);
     });
 }
-async function executeRole({ role, route, prompt, worktree, packRoot, stallNotifyMs = ROLE_STALL_NOTIFY_SEC * 1000, stallSec = stallNotifyMs / 1000, onStall, signal = null, grants = [], makeScratch = prefix => decisionScratch(prefix, grants) }) {
+async function executeRole({ role, route, prompt, worktree, sourceRepo = null, head = null, packRoot, stallNotifyMs = ROLE_STALL_NOTIFY_SEC * 1000, stallSec = stallNotifyMs / 1000, onStall, signal = null, grants = [], makeScratch = prefix => decisionScratch(prefix, grants) }) {
   if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
   const scratch = makeScratch('mono-review-role-');
-  let captured = '', capturedErr = '', boundary = null;
+  let captured = '', capturedErr = '', boundary = null, reviewGitClone = null;
   try {
     const schemaFile = path.join(packRoot, 'skills/code-review', `${ROLE_FILES[role]}.schema.json`);
-    const invocation = roleInvocation(role, route, { scratch, worktree, schemaFile });
+    const invocation = roleInvocation(role, route, { scratch, worktree, sourceRepo, head, schemaFile });
+    reviewGitClone = invocation.reviewGitClone ?? null;
     boundary = invocation.boundary;
     const started = Date.now();
     if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
@@ -668,7 +708,10 @@ async function executeRole({ role, route, prompt, worktree, packRoot, stallNotif
     if (detail) error.message = `${error.message}; stderr: ${detail}`;
     delete error.stderrText;
     error.boundary = boundary; throw error;
-  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+  } finally {
+    if (reviewGitClone) fs.rmSync(reviewGitClone, { recursive: true, force: true });
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
 }
 // MONO-483: why a role attempt failed. Environmental causes (timeout, host-slept, network, login; MONO-504: an overloaded
 // model, a rate limit) let the orchestrator retry the review after restoring the host without a task change and without
@@ -1223,7 +1266,7 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
         try {
           if (signal?.aborted) throw Object.assign(new Error('review interrupted; role process group stopped'), { interrupted: true });
           started = Date.now(); wall = clock.wall(); mono = clock.mono();
-          result = await runRole({ role, route: roles[role], worktree: exported.root, packRoot, prompt: timing() + prompt, ...stall, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}), grants });
+          result = await runRole({ role, route: roles[role], worktree: exported.root, sourceRepo: worktree, head, packRoot, prompt: timing() + prompt, ...stall, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}), grants });
           answered = true;
           costs.push({ ...cost, attempt, elapsedMs: result?.elapsedMs ?? null, usage: result?.usage ?? null, boundary: result?.boundary ?? null });
           const parsed = parse(result?.response, attempt);
@@ -1587,7 +1630,7 @@ export async function runRemarkCheck(input, { runRole = executeRole, promptLimit
       const fitted = fitBinaryObjects(exported.binaryObjects, binary, limit - promptSize(bare));
       return buildRemark(payload, fitted ? { binaryObjects: fitted } : {});
     };
-    const launch = prompt => runRole({ role: 'remark-check', route, worktree: exported.root, packRoot, prompt: timing() + prompt, ...stall, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}), grants });
+    const launch = prompt => runRole({ role: 'remark-check', route, worktree: exported.root, sourceRepo: worktree, head, packRoot, prompt: timing() + prompt, ...stall, ...(onStall ? { onStall } : {}), ...(signal ? { signal } : {}), grants });
     const run = async prompt => {
       requireValue(promptSize(prompt) <= limit, `remark-check input of ${promptSize(prompt)} bytes is over the ${route.engine} input limit of ${limit} bytes`);
       return await launch(prompt);

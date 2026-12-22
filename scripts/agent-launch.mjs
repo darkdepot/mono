@@ -432,7 +432,7 @@ async function runClaudePrint(route, options, args, prefix = '') {
       result = spawnSync('claude', printArgs, { cwd: options.cwd, env, input: launchTiming(options, timeout) + prefix + prompt, encoding: 'utf8',
         timeout, maxBuffer: 16 * 1024 * 1024 });
     }
-    fs.writeFileSync(log, result.stdout ?? '');
+    fs.writeFileSync(log, redactJournal(result.stdout ?? '', env, route));
   } finally {
     fs.closeSync(log);
   }
@@ -495,6 +495,53 @@ const conclusionInstructions = [
   'В conclusion запиши вывод, возражения и их основания. Если проверку завершить нельзя, укажи причину и verdict block.',
 ].join('\n') + '\n\n';
 
+const EXPLICIT_SECRET_ENV = new Set([
+  'GH_TOKEN', 'GITHUB_TOKEN',
+  'OPENAI_API_KEY', 'CODEX_API_KEY',
+  'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
+  'LINEAR_API_KEY', 'KIMI_API_KEY', 'GEMINI_API_KEY', 'XAI_API_KEY', 'MINIMAX_API_KEY',
+  'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
+  'NPM_TOKEN', 'NODE_AUTH_TOKEN',
+]);
+const SECRET_ENV_PATTERN = /(?:^|_)(?:API_KEY|ACCESS_KEY|SECRET_ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|API_TOKEN|SESSION_TOKEN|OAUTH_TOKEN|REFRESH_TOKEN|TOKEN|PAT|CREDENTIALS|SECRET)$/u;
+
+function secretValues(env = process.env, route = null) {
+  const source = env ?? process.env;
+  const explicit = new Set(EXPLICIT_SECRET_ENV);
+  if (typeof route?.credentialEnv === 'string' && route.credentialEnv) explicit.add(route.credentialEnv);
+  if (typeof route?.provider?.credentialEnv === 'string' && route.provider.credentialEnv) explicit.add(route.provider.credentialEnv);
+  const secrets = [];
+  for (const [key, value] of Object.entries(source)) {
+    if (typeof value !== 'string' || !value) continue;
+    if (explicit.has(key)) {
+      if (value.length >= 4) secrets.push(value);
+    } else if (SECRET_ENV_PATTERN.test(key) && value.length >= 6 && !/^(?:true|false|null|none|undefined|\d+)$/i.test(value)) {
+      secrets.push(value);
+    }
+  }
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  try {
+    const auth = JSON.parse(fs.readFileSync(path.join(codexHome, 'auth.json'), 'utf8'));
+    for (const candidate of [auth?.OPENAI_API_KEY, auth?.tokens?.access_token, auth?.tokens?.refresh_token, auth?.tokens?.id_token]) {
+      if (typeof candidate === 'string' && candidate.length >= 4) secrets.push(candidate);
+    }
+  } catch {}
+  return secrets;
+}
+
+function redactJournal(text, env = process.env, route = null) {
+  let out = String(text ?? '');
+  if (!out) return out;
+  const forms = [...new Set(secretValues(env, route).flatMap(secret => [
+    secret,
+    JSON.stringify(secret).slice(1, -1),
+    Buffer.from(secret).toString('base64'),
+    encodeURIComponent(secret),
+  ]))].filter(value => value.length >= 4).sort((a, b) => b.length - a.length);
+  for (const value of forms) out = out.split(value).join('[REDACTED]');
+  return out;
+}
+
 function hostCodexEnvironment(temp) {
   const env = { ...process.env, [BOUND_PACK_ENV]: boundPackRoot() ?? packRoot };
   if (temp) Object.assign(env, { TMPDIR: temp, TMP: temp, TEMP: temp });
@@ -527,9 +574,9 @@ function runCodexPrint(route, options, prefix = '') {
       cwd: options.cwd, env, input: launchTiming(options, timeout) + prefix + prompt,
       encoding: 'utf8', timeout, maxBuffer: 16 * 1024 * 1024,
     });
-    fs.writeFileSync(fd, result.stdout ?? '');
+    fs.writeFileSync(fd, redactJournal(result.stdout ?? '', env, route));
   } finally { fs.closeSync(fd); }
-  const { events, ...proof } = verifyCodexExecution(result, route, options.log);
+  const { events, ...proof } = verifyCodexExecution(result, route, options.log, env);
   const final = events.filter(event => event.type === 'item.completed' && event.item?.type === 'agent_message').at(-1);
   if (!final || !String(final.item.text ?? '').trim()) reject(route.role, route, 'Codex не вернул итог запуска');
   return { ...proof, result: final.item.text };
@@ -555,15 +602,15 @@ async function runCodexVoice(route, options) {
       cwd, env, input, stallNotifyMs: SECOND_VOICE_STALL_NOTIFY_MS, stallSec: SECOND_VOICE_STALL_NOTIFY_SEC,
       maxBuffer: 16 * 1024 * 1024,
     });
-    fs.writeFileSync(fd, result.stdout ?? '');
+    fs.writeFileSync(fd, redactJournal(result.stdout ?? '', env, route));
   } finally { fs.closeSync(fd); }
-  const { events, ...proof } = verifyCodexExecution(result, route, log);
+  const { events, ...proof } = verifyCodexExecution(result, route, log, env);
   const final = events.filter(event => event.type === 'item.completed' && event.item?.type === 'agent_message').at(-1);
   if (!final) reject(route.role, route, 'Codex не вернул заключение');
   return { ...proof, result: parseJson(final.item.text) };
 }
 
-function verifyCodexExecution(result, route, log) {
+function verifyCodexExecution(result, route, log, env = process.env) {
   const cause = streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr);
   if (cause) reject(route.role, route, codexErrors[cause]);
   if (result.status !== 0) {
@@ -588,7 +635,7 @@ function verifyCodexExecution(result, route, log) {
   if (files.length === 1) {
     const bytes = fs.readFileSync(path.join(files[0].parentPath, files[0].name), 'utf8');
     const transcript = log + '.rollout.jsonl';
-    fs.writeFileSync(transcript, bytes, { flag: 'wx', mode: 0o600 });
+    fs.writeFileSync(transcript, redactJournal(bytes, env, route), { flag: 'wx', mode: 0o600 });
     const records = parseLog(bytes);
     const turns = records.filter(codexTaskStart);
     const turn = turns[0]?.payload.turn_id;
@@ -608,11 +655,12 @@ export function prepareCodexQa(_route, { temp } = {}) {
 
 export function runCodexQa(route, { env, output, log, prompt, timeout }) {
   assertDirectLaunchAllowed({ packRoot });
+  const runEnv = env ?? hostCodexEnvironment();
   const args = [...codexArguments(route), '--cd', output, '-'];
-  const result = spawnSync('codex', args, { cwd: output, env: env ?? hostCodexEnvironment(), input: prompt, encoding: 'utf8',
+  const result = spawnSync('codex', args, { cwd: output, env: runEnv, input: prompt, encoding: 'utf8',
     timeout, maxBuffer: 16 * 1024 * 1024 });
-  fs.writeFileSync(log, result.stdout ?? '', { flag: 'wx', mode: 0o600 });
-  const { events, ...proof } = verifyCodexExecution(result, route, log);
+  fs.writeFileSync(log, redactJournal(result.stdout ?? '', runEnv, route), { flag: 'wx', mode: 0o600 });
+  const { events, ...proof } = verifyCodexExecution(result, route, log, runEnv);
   return proof;
 }
 

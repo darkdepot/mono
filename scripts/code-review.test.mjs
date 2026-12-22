@@ -1469,22 +1469,66 @@ test('the role environment prevents an automatic project fsmonitor hook, with a 
  fs.writeFileSync(hook,`#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(marker)},'executed');\n`,{mode:0o700});
  f.git('config','core.fsmonitor',hook);
  const route=resolveReviewRoles({},packRoot)['code-review'];const invocation=roleInvocation('code-review',route,{scratch:f.worktree,worktree:f.worktree,schemaFile:path.join(packRoot,'skills/code-review/reviewer.schema.json')});
+ t.after(()=>{if(invocation.reviewGitClone)fs.rmSync(invocation.reviewGitClone,{recursive:true,force:true});});
  const status=spawnSync('git',['--git-dir='+path.join(f.worktree,'.git'),'--work-tree='+f.worktree,'status','--porcelain'],{cwd:f.worktree,env:invocation.env,encoding:'utf8'});assert.equal(status.status,0,status.stderr);assert.equal(fs.existsSync(marker),false);
  const broken={...invocation.env};for(const name of Object.keys(broken))if(name.startsWith('GIT_CONFIG_')||['GIT_DIR','GIT_WORK_TREE'].includes(name))delete broken[name];
  spawnSync('git',['status','--porcelain'],{cwd:f.worktree,env:broken,encoding:'utf8'});assert.equal(fs.existsSync(marker),true,'negative control must exercise the project hook');
 });
 
-test('MONO-1081 regression (Astra #758 blocker 3): reviewer and checker environments allow git -C <repo> log -1 without GIT_DIR=/dev/null',t=>{
+test('MONO-1081 regression (Astra #758 round 2 item 1): reviewers read git history from a disposable shared clone and cannot mutate source repo refs',async t=>{
  const f=fixture(t);
+ const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'mono-review-clone-test-'));
+ t.after(()=>fs.rmSync(scratch,{recursive:true,force:true}));
  const roles=resolveReviewRoles({},packRoot);
+ const sourceGitDir=path.join(fs.realpathSync(f.worktree),'.git');
+ const branchesBefore=f.git('branch','--format=%(refname:short)');
  for(const [role,schema] of [['code-review','reviewer.schema.json'],['code-review-checker','checker.schema.json']]){
-  const invocation=roleInvocation(role,roles[role],{scratch:os.tmpdir(),worktree:f.worktree,schemaFile:path.join(packRoot,'skills/code-review',schema)});
-  assert.equal(invocation.env.GIT_DIR,undefined,role);
-  assert.equal(invocation.env.GIT_WORK_TREE,undefined,role);
-  const log=spawnSync('git',['-C',f.worktree,'log','-1','--format=%s'],{cwd:os.tmpdir(),env:invocation.env,encoding:'utf8'});
+  const invocation=roleInvocation(role,roles[role],{scratch,worktree:f.worktree,schemaFile:path.join(packRoot,'skills/code-review',schema)});
+  assert.ok(invocation.env.GIT_DIR && invocation.env.GIT_DIR!=='/dev/null',role);
+  assert.notEqual(fs.realpathSync(invocation.env.GIT_DIR),sourceGitDir,`${role}: GIT_DIR must point to throwaway clone, not source repo`);
+  assert.ok(invocation.reviewGitClone && fs.existsSync(invocation.reviewGitClone),role);
+  const log=spawnSync('git',['-C',f.worktree,'log','-1','--format=%s'],{cwd:scratch,env:invocation.env,encoding:'utf8'});
   assert.equal(log.status,0,`${role}: ${log.stderr}`);
   assert.equal(log.stdout.trim(),'head');
+  const tag=spawnSync('git',['-C',f.worktree,'tag',`reviewer-probe-${role}`],{cwd:scratch,env:invocation.env,encoding:'utf8'});
+  assert.equal(tag.status,0,`${role} tag in throwaway clone: ${tag.stderr}`);
+  const branch=spawnSync('git',['-C',f.worktree,'branch',`reviewer-branch-${role}`],{cwd:scratch,env:invocation.env,encoding:'utf8'});
+  assert.equal(branch.status,0,`${role} branch in throwaway clone: ${branch.stderr}`);
+  const push=spawnSync('git',['-C',f.worktree,'push','origin',`HEAD:refs/tags/pushed-${role}`],{cwd:scratch,env:invocation.env,encoding:'utf8'});
+  assert.notEqual(push.status,0,`${role}: throwaway clone must not push back into source repo`);
  }
+ assert.equal(f.git('tag'),'','source repo must have no tags created by reviewers');
+ assert.equal(f.git('branch','--format=%(refname:short)'),branchesBefore,'source repo must have no branches created by reviewers');
+ assert.equal(f.git('status','--porcelain=v1'),'');
+
+ // End-to-end round: a real reviewer executing git -C <sourceRepo> log & tag reads history cleanly while source repo stays untouched and clone is removed.
+ const bin=fs.mkdtempSync(path.join(os.tmpdir(),'mono-review-round-clone-bin-'));
+ t.after(()=>fs.rmSync(bin,{recursive:true,force:true}));
+ const observedFile=path.join(bin,'observed.json');
+ const requestFile=path.join(bin,'request.json');
+ fs.writeFileSync(requestFile,JSON.stringify({ ...f.request, risk:'standard' }));
+ fs.writeFileSync(path.join(bin,'claude'),`#!/usr/bin/env node
+const fs=require('node:fs'),{spawnSync}=require('node:child_process');
+let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{
+ const log=spawnSync('git',['-C',${JSON.stringify(f.worktree)},'log','-1','--format=%s'],{encoding:'utf8'});
+ const tag=spawnSync('git',['-C',${JSON.stringify(f.worktree)},'tag','reviewer-round-probe'],{encoding:'utf8'});
+ fs.writeFileSync(${JSON.stringify(observedFile)},JSON.stringify({logStatus:log.status,logOut:log.stdout.trim(),tagStatus:tag.status,gitDir:process.env.GIT_DIR,workTree:process.env.GIT_WORK_TREE}));
+ console.log(JSON.stringify({type:'system',subtype:'init',tools:['Read','Bash'],mcp_servers:[]}));
+ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:${JSON.stringify(review())},usage:{input_tokens:1,output_tokens:1}}));
+});
+`,{mode:0o700});
+ const run=spawnSync(process.execPath,[path.join(packRoot,'scripts/code-review.mjs'),'--request',requestFile,'--json'],
+  {cwd:bin,env:{...process.env,PATH:bin+path.delimiter+process.env.PATH},encoding:'utf8'});
+ assert.equal(run.status,0,run.stderr+run.stdout);
+ assert.equal(JSON.parse(run.stdout).outcome,'clean');
+ const observed=JSON.parse(fs.readFileSync(observedFile,'utf8'));
+ assert.equal(observed.logStatus,0);
+ assert.equal(observed.logOut,'head');
+ assert.equal(observed.tagStatus,0);
+ assert.notEqual(observed.gitDir,sourceGitDir);
+ assert.equal(fs.existsSync(observed.workTree),false,'disposable review git clone must be cleaned up after role exits');
+ assert.equal(f.git('tag'),'','source repo must remain free of tags after full review round');
+ assert.equal(f.git('branch','--format=%(refname:short)'),branchesBefore);
 });
 
 // Host round 1 regressions, captured before the D1-D7 repair.

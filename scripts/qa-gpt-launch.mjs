@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -155,7 +156,19 @@ async function recordRecipe({ script, video, copy, env, host, permit, waiting, g
   return result.status;
 }
 
-export async function collectRecipe({ recipe, copy, temp, host, video, timeLeft }) {
+async function reserveLoopbackPort() {
+  const server = net.createServer();
+  server.unref();
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const { port } = server.address();
+  await new Promise((resolve, reject) => server.close(error => (error ? reject(error) : resolve())));
+  return port;
+}
+
+export async function collectRecipe({ recipe, copy, temp, host, video, timeLeft, qaPort }) {
   const resultsFile = path.join(host, 'recipe-results.tsv');
   const script = path.join(temp, 'recipe.sh');
   const permit = path.join(temp, 'recipe-permit');
@@ -181,7 +194,10 @@ export async function collectRecipe({ recipe, copy, temp, host, video, timeLeft 
     ...steps.map(([label, command]) => `run_step ${shellQuote(label)} ${shellQuote(command)} || exit "$?"`),
     '',
   ].join('\n'), { mode: 0o600 });
-  const env = { ...process.env, ...tempEnv(temp), SHELL: '/bin/bash' };
+  const assignedPort = recipe.mode === 'web' || recipe.mode === 'mobile'
+    ? (qaPort ?? await reserveLoopbackPort()) : undefined;
+  const env = { ...process.env, ...tempEnv(temp), SHELL: '/bin/bash',
+    ...(assignedPort !== undefined ? { QA_PORT: String(assignedPort) } : {}) };
   timeLeft();
   fs.writeFileSync(waiting, '', { flag: 'wx', mode: 0o600 });
   const record = await recordRecipe({ script, video, copy, env, host, permit, waiting, groupFile, done, timeLeft });
@@ -203,7 +219,8 @@ export async function collectRecipe({ recipe, copy, temp, host, video, timeLeft 
   const converted = run('asciinema', ['convert', video, transcript], 'convert.log');
   requireInput(played === 0 && converted === 0 && fs.statSync(playback).size > 0 && fs.statSync(transcript).size > 0,
     'не удалось проиграть или прочитать запись терминального рецепта');
-  return { record, played, converted, steps: Object.fromEntries(steps), resultsFile, playback, transcript };
+  return { record, played, converted, steps: Object.fromEntries(steps), resultsFile, playback, transcript,
+    ...(assignedPort !== undefined ? { qaPort: assignedPort } : {}) };
 }
 
 function testerPrompt({ launch, progress, options, copy, expectedFile, inputsFile, output, issueBody, timing }) {
