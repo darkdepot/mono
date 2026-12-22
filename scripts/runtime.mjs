@@ -1358,6 +1358,11 @@ export function verificationEnvironment(env = process.env) {
     "MONO_ORCHESTRATOR_ROOT",
     "MONO_WORKER_JOURNAL_IDENTITY",
     "MONO_ATTEMPT",
+    "MONO_HOST",
+    "MONO_WORKBENCH_CLIENT",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "CLAUDE_SESSION_ID",
   ]) delete isolated[key];
   return isolated;
 }

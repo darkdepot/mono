@@ -6,7 +6,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
 import { atomicJson, durableDirectory, tryDescriptorLock } from './runtime.mjs';
-import { home, probeRoot, hostKind } from './workbench-host.mjs';
+import { home, probeRoot } from './workbench-host.mjs';
 import { detectConnectors, profileDir, profileName, sessionDirectory, validProfile } from './workbench-profiles.mjs';
 import { pinAgents, publishProbe } from './workbench-install.mjs';
 import { registrations, selectProduct } from './workbench-products.mjs';
@@ -59,10 +59,10 @@ export function resolveProfile(spec) {
   let dir;
   if (spec === undefined || spec === null || spec === '') {
     dir = sessionDirectory(home);
-  } else if (typeof spec === 'string' && validProfile(spec)) {
-    dir = sessionDirectory(home, profileDir(home, spec));
   } else if (typeof spec === 'string' && path.isAbsolute(spec)) {
     dir = sessionDirectory(home, spec);
+  } else if (typeof spec === 'string' && validProfile(spec)) {
+    dir = sessionDirectory(home, profileDir(home, spec));
   } else {
     throw new Error('неверный профиль Claude: ' + spec);
   }
@@ -101,7 +101,7 @@ function otherProfileSettings(selectedDir) {
   const result = {};
   const entries = fs.readdirSync(home);
   for (const entry of entries.sort()) {
-    if (!entry.startsWith('.') || !validProfile(entry.slice(1))) continue;
+    if (!entry.startsWith('.') || !/^claude(?:-[^/\0\r\n]+)?$/u.test(entry.slice(1))) continue;
     const dir = path.join(home, entry);
     if (dir === selectedDir) continue;
     const info = stat(dir);
@@ -470,7 +470,6 @@ function restoreSettings(m) {
 }
 
 export function prepare(input) {
-  need(hostKind() !== 'workbench', 'подготовка пробы только вне чата Workbench');
   const { name: selectedProfile, dir: configDir } = resolveProfile(input.profile);
   const settings = path.join(configDir, 'settings.json');
   verifyClockBeforePause();
@@ -642,7 +641,6 @@ export function switchCandidate(m) {
 export function cleanup(installation, profileHint) {
   directory(root);
   if (!stat(root)) return;
-  need(hostKind() !== 'workbench', 'уборка только вне чата');
   let registrationError;
   locked(() => {
     if (!exists()) return;

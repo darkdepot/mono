@@ -5,7 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { loadCatalog } from "./skills-catalog.mjs";
-import { workerProcessStub } from "./fixtures/workbench.mjs";
 import { fileURLToPath } from "node:url";
 import { decide, nextPoll, partNames } from "./ci-wait-parts.mjs";
 import { directToolPath, localJobs, localFileConcurrency, stepCommandArgs } from "./verify.mjs";
@@ -34,30 +33,25 @@ fi
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nif [ "$1" = rev-parse ]; then echo ${sha}; fi\nexit 0\n`, { mode: 0o700 });
   const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, TMPDIR: scratch, MONO_VERIFY_JOBS: "2" };
   delete env.GITHUB_BASE_REF;
-  // The plan fixture models a terminal, independently of the test runner's
-  // own process tree. The origin tests below supply their own process tables.
-  const stub = workerProcessStub(scratch);
-  fs.writeFileSync(stub, fs.readFileSync(stub, "utf8").replace("98765001 /bin/sh", "1 /bin/sh"));
-  const run = (...args) => spawnSync(process.execPath, ["--import", stub, verify, ...args], { cwd: scratch, env, encoding: "utf8" });
+  const run = (...args) => spawnSync(process.execPath, [verify, ...args], { cwd: scratch, env, encoding: "utf8" });
   return { scratch, env, run };
 }
 
 const listPlan = (run, machines) => JSON.parse(run("--list", "--machines", String(machines)).stdout);
 
-for (const origin of ["live", "exited", "unknown"]) test("verification origin " + origin, t => {
+test("MONO-1079: verify, skills-suite, and skills-run do not refuse execution by host origin", t => {
   const { scratch, env } = fixture(t);
-  const cwd = origin === "unknown" ? path.join(scratch, ".linear/local-coding-worker/worktrees/test") : scratch;
+  const cwd = path.join(scratch, ".linear/local-coding-worker/worktrees/test");
   fs.mkdirSync(cwd, { recursive: true });
-  const stub = workerProcessStub(scratch);
-  if (origin !== "live") fs.writeFileSync(stub, fs.readFileSync(stub, "utf8").replace("98765001 /bin/sh", "1 /bin/sh"));
-  env.HOME = scratch;
-  const run = (...args) => spawnSync(process.execPath, ["--import", stub, ...args], { env, cwd, encoding: "utf8" });
+  const wbEnv = { ...env, HOME: scratch, MONO_HOST: "workbench", ANTIGRAVITY_CONVERSATION_ID: "conv-1" };
+  const run = (...args) => spawnSync(process.execPath, args, { env: wbEnv, cwd, encoding: "utf8" });
   const selectionFile = path.join(scratch, "selection.json"), request = path.join(scratch, "request.json");
   const suite = fileURLToPath(new URL("./skills-suite.mjs", import.meta.url));
+  const skillsRun = fileURLToPath(new URL("./skills-run.mjs", import.meta.url));
   const { indexFile, digest } = loadCatalog(fileURLToPath(new URL("../evals/scenarios/index.json", import.meta.url)));
   const outputDir = path.join(scratch, "results");
-  const select = host => fs.writeFileSync(selectionFile, JSON.stringify({
-    hosts: [host], units: [], expectedItems: [], indexFile, catalogDigest: digest, head: SHA,
+  fs.writeFileSync(selectionFile, JSON.stringify({
+    hosts: ["claude"], units: [], expectedItems: [], indexFile, catalogDigest: digest, head: SHA,
   }));
   fs.writeFileSync(request, JSON.stringify({ selectionFile, indexFile, outputDir, cwd, packRoot: scratch, runId: "origin" }));
   fs.writeFileSync(path.join(scratch, "bin/git"), `#!/bin/sh
@@ -66,72 +60,15 @@ case "$*" in
   *HEAD) echo ${SHA};;
 esac
 `);
-  select("claude");
-  const checks = run(verify), scenarios = run(suite, request);
-  // MONO-1073: verify.mjs runs from anywhere (including Workbench chats) without Terminal windows.
-  assert.equal(checks.status, 0, checks.stderr);
-  if (origin === "exited") {
-    assert.equal(scenarios.status, 0, scenarios.stderr);
-    return;
-  }
-  assert.equal(scenarios.status, 2, scenarios.stderr);
-  assert.match(scenarios.stderr, origin === "live" ? /чат.*Workbench/ : /источник.*Linear/);
-  assert.match(scenarios.stderr, /запустите в терминале вне Workbench/);
-  assert.equal(scenarios.stdout, "");
-  assert(!fs.existsSync(outputDir));
-  select("codex");
-  const codex = run(suite, request);
-  assert.equal(codex.status, 0, codex.stderr);
-});
-
-for (const origin of ["live", "exited", "unknown"]) test("MONO-932: direct skills-run.mjs Claude origin " + origin, t => {
-  const { scratch, env } = fixture(t);
-  const cwd = origin === "unknown" ? path.join(scratch, ".linear/local-coding-worker/worktrees/test") : scratch;
-  fs.mkdirSync(cwd, { recursive: true });
-  const stub = workerProcessStub(scratch);
-  if (origin !== "live") fs.writeFileSync(stub, fs.readFileSync(stub, "utf8").replace("98765001 /bin/sh", "1 /bin/sh"));
-  env.HOME = scratch;
-  const run = (...args) => spawnSync(process.execPath, ["--import", stub, ...args], { env, cwd, encoding: "utf8" });
-  const skillsRun = fileURLToPath(new URL("./skills-run.mjs", import.meta.url));
-  const outputDir = path.join(scratch, "run-out");
-  const reqFile = path.join(scratch, "single-request.json");
   fs.writeFileSync(path.join(scratch, "VERSION"), "0.75.6\n");
-  const writeReq = host => fs.writeFileSync(reqFile, JSON.stringify({
-    host,
-    cwd,
-    packRoot: scratch,
-    outputDir,
-  }));
-
-  writeReq("claude");
+  assert.equal(run(verify).status, 0);
+  assert.equal(run(suite, request).status, 0);
+  const reqFile = path.join(scratch, "single-request.json");
+  fs.writeFileSync(reqFile, JSON.stringify({ host: "claude", cwd, packRoot: scratch, outputDir: path.join(scratch, "run-out") }));
   const claudeRes = run(skillsRun, reqFile);
-  if (origin === "exited") {
-    // Passes the Workbench origin guard and reaches normal request validation (not refused as Workbench).
-    assert.equal(claudeRes.status, 2);
-    assert.doesNotMatch(claudeRes.stderr, /Workbench|источник.*Linear/);
-    const parsed = JSON.parse(claudeRes.stdout);
-    assert.equal(parsed.status, "unverified");
-    assert.match(parsed.reason, /scenario prompt/);
-    return;
-  }
-  assert.equal(claudeRes.status, 2, claudeRes.stderr);
-  assert.match(claudeRes.stderr, origin === "live" ? /чат.*Workbench/ : /источник.*Linear/);
-  assert.match(claudeRes.stderr, /запустите в терминале вне Workbench/);
-  assert.equal(claudeRes.stdout, "");
-  assert.equal(fs.existsSync(outputDir), false, "outputDir must not be created on Workbench origin refusal");
-
-  // Direct runClaude() export is also guarded when called programmatically.
-  const directRes = run("-e", `import(${JSON.stringify(new URL("./skills-run.mjs", import.meta.url).href)}).then(m => m.runClaude({ host: "claude", cwd: ${JSON.stringify(cwd)}, packRoot: ${JSON.stringify(scratch)}, outputDir: ${JSON.stringify(outputDir)} }))`);
-  assert.notEqual(directRes.status, 0);
-  assert.match(directRes.stderr, origin === "live" ? /чат.*Workbench/ : /источник.*Linear/);
-  assert.match(directRes.stderr, /запустите в терминале вне Workbench/);
-  assert.equal(fs.existsSync(outputDir), false);
-
-  // Codex-only single scenario is not blocked by the Claude Workbench guard.
-  writeReq("codex");
-  const codexRes = run(skillsRun, reqFile);
-  assert.doesNotMatch(codexRes.stderr, /Workbench|источник.*Linear/);
-  assert.equal(JSON.parse(codexRes.stdout).status, "unverified");
+  assert.equal(claudeRes.status, 2);
+  assert.doesNotMatch(claudeRes.stderr, /Workbench|источник.*Linear/);
+  assert.match(JSON.parse(claudeRes.stdout).reason, /scenario prompt/);
 });
 
 test("the plan puts every check on exactly one machine and is stable", (t) => {
@@ -291,8 +228,6 @@ test("the final job polls faster near completion within the original request bud
 
 test("--pr-scope narrows only PR diffs strictly inside docs/changelog/plans/SECURITY.md and fails closed otherwise", (t) => {
   const { scratch, env } = fixture(t);
-  const stub = workerProcessStub(scratch);
-  fs.writeFileSync(stub, fs.readFileSync(stub, "utf8").replace("98765001 /bin/sh", "1 /bin/sh"));
   const runWithDiff = (diffFiles, { baseRef = "main", failDiff = false } = {}) => {
     const gitBin = path.join(scratch, "bin/git");
     const payload = diffFiles.map((file) => `${file}\\0`).join("");
@@ -306,7 +241,7 @@ exit 0
 `, { mode: 0o700 });
     const runEnv = { ...env };
     if (baseRef) runEnv.GITHUB_BASE_REF = baseRef; else delete runEnv.GITHUB_BASE_REF;
-    return (...args) => spawnSync(process.execPath, ["--import", stub, verify, ...args], { cwd: scratch, env: runEnv, encoding: "utf8" });
+    return (...args) => spawnSync(process.execPath, [verify, ...args], { cwd: scratch, env: runEnv, encoding: "utf8" });
   };
 
   const docsRun = runWithDiff(["docs/index.md", "docs/sources.lock.json", "changelog.d/MONO-1.md", "plans/note.md", "SECURITY.md"]);
