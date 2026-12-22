@@ -28,14 +28,14 @@ an empty MCP config. GPT uses `codex exec` with the [U1 probe flags](../scripts/
 and a private Codex home using the existing subscription login. It uses the
 code reviewer's tool overrides and bundled model catalog rewrite to disable
 delegation. Its rollout is copied next to the stream log. Keep the command on the foreground where
-required by the stage. Each review process gets 600 seconds. Allow extra time
-for route checks before launch. If the host yields while the command is
-running, wait for that command to finish.
+required by the stage. Live review processes are not aborted by a 600-second total-time
+limit; the runner emits a warning after 1800 seconds without progress and stops on host
+interruption. If the host yields while the command is running, wait for that command to finish.
 
 Pass the original stage start for package and page reviews, or the start of
 the approval for its countercheck. Keep it across rounds. Pass
 `--round <number> --round-limit 2` for both package review and counterchecks. The task shows the helper's UTC start and
-600-second limit, time since the case started and «попытки нет». For a delivery
+1800-second no-progress notice interval, time since the case started and «попытки нет». For a delivery
 helper pass its context using `--delivery-root` and `--delivery-issue` as well.
 For a custom catalog pass the installer's registered absolute `--products-root DIR` or
 `--root PRODUCT` even without a delivery. All catalogs in `~/.mono-agent-workflow/product-catalogs.json` apply.

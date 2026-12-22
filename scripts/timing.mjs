@@ -15,10 +15,13 @@ export function workerTiming(delivery, now = Date.now()) {
   return `Сроки попытки · ${clock}, ${attempt(delivery)}${reviewRound(delivery)}`;
 }
 
-export function helperTiming({ now = Date.now(), seconds, start, delivery, round, limit }) {
+export function helperTiming({ now = Date.now(), seconds, stallSeconds, start, delivery, round, limit }) {
   const known = Number.isFinite(timestamp(delivery?.start ?? start));
   const context = elapsed(known ? delivery?.start ?? start : now, now);
-  return `Сроки помощника · начало ${new Date(now).toISOString()}, срок ${seconds} с. ` +
+  const budget = Number.isFinite(stallSeconds)
+    ? `уведомление о тишине ${stallSeconds} с`
+    : `срок ${seconds} с`;
+  return `Сроки помощника · начало ${new Date(now).toISOString()}, ${budget}. ` +
     (delivery ? `С начала попытки · ${context}, ${attempt(delivery)}${reviewRound(delivery)}`
       : `С начала дела · ${context}, попытки нет${reviewRound({ round, limit })}`) +
     (known ? '' : ' (начало дела не передано, отсчёт от начала помощника)');

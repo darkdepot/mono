@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import './fixtures/terminal-ancestry.mjs';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
-import { agentRoute, prepareAgentLaunch, renderAgentDefinition, verifyAgentModel } from './agent-launch.mjs';
+import { agentRoute, prepareAgentLaunch, renderAgentDefinition, runSecondVoiceProcess, SECOND_VOICE_STALL_NOTIFY_SEC, verifyAgentModel } from './agent-launch.mjs';
 import { lintResearchDraft } from './idea-gate.mjs';
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
@@ -945,12 +946,21 @@ test('second voice CLI publishes verified blockers and clears them only on a fre
     import fs from 'node:fs';
     import childProcess from 'node:child_process';
     import { syncBuiltinESMExports } from 'node:module';
-    const spawn = childProcess.spawnSync;
-    childProcess.spawnSync = (command, args, options) => {
+    const origSpawn = childProcess.spawn;
+    childProcess.spawn = (command, args, options) => {
+      const child = origSpawn(command, args, options);
       if (args.includes('-p') || args[0] === 'exec') {
-        fs.appendFileSync(${JSON.stringify(timeouts)}, JSON.stringify({ command, timeout: options.timeout, line: options.input.split("\\n")[0], hasDiffExitRule: /Код выхода 1 у diff/u.test(options.input) }) + '\\n');
+        let written = '';
+        const origWrite = child.stdin.write.bind(child.stdin);
+        const origEnd = child.stdin.end.bind(child.stdin);
+        child.stdin.write = (chunk, ...rest) => { if (chunk != null) written += String(chunk); return origWrite(chunk, ...rest); };
+        child.stdin.end = (chunk, ...rest) => {
+          if (chunk != null) written += String(chunk);
+          fs.appendFileSync(${JSON.stringify(timeouts)}, JSON.stringify({ command, timeout: options?.timeout ?? null, line: written.split("\\n")[0], hasDiffExitRule: /Код выхода 1 у diff/u.test(written) }) + '\\n');
+          return origEnd(chunk, ...rest);
+        };
       }
-      return spawn(command, args, options);
+      return child;
     };
     syncBuiltinESMExports();
   `);
@@ -1046,7 +1056,7 @@ if (engine === 'claude') {
   let runs = 0;
   const run = (host, family, state, dir = path.join(os.homedir(), '.mono-agent-workflow/decisions'), draft = prompt, roots = []) => {
     f.write('mode', state);
-    return spawnSync(process.execPath, ['--import', observeTimeout, launcher, 'second-voice', '--host', host,
+    return spawnSync(process.execPath, ['--import', terminal, '--import', observeTimeout, launcher, 'second-voice', '--host', host,
       '--author-family', family, '--config', file, '--prompt', draft, '--log', path.join(dir, `run-${++runs}.jsonl`), ...roots,
       ...(runs === 1 ? ['--work-started', '2026-01-01T00:00:00Z', '--round', '2', '--round-limit', '3'] : [])], {
       cwd: f.dir, encoding: 'utf8', env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
@@ -1156,10 +1166,10 @@ if (engine === 'claude') {
     'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex',
   ]);
   const clocks = fs.readFileSync(timeouts, 'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(clocks.map(({ line, hasDiffExitRule, ...call }) => call), calls.map(call => ({ command: call.engine, timeout: 600_000 })));
+  assert.deepEqual(clocks.map(({ line, hasDiffExitRule, ...call }) => call), calls.map(call => ({ command: call.engine, timeout: null })));
   assert.ok(clocks.every(clock => clock.hasDiffExitRule === true));
-  assert.match(clocks[0].line, /начало .*Z, срок 600 с.*2026-01-01T00:00:00.000Z, прошло [1-9]\d* мин, попытки нет, круг 2 из 3/u);
-  assert.match(clocks.at(-1).line, /срок 600 с.*прошло 0 мин, попытки нет.*начало дела не передано/u);
+  assert.match(clocks[0].line, /начало .*Z, уведомление о тишине 1800 с.*2026-01-01T00:00:00.000Z, прошло [1-9]\d* мин, попытки нет, круг 2 из 3/u);
+  assert.match(clocks.at(-1).line, /уведомление о тишине 1800 с.*прошло 0 мин, попытки нет.*начало дела не передано/u);
   assert.ok(calls[0].args.includes('--strict-mcp-config'));
   const args = calls.at(-1).args;
   for (const flag of ['--ignore-user-config', 'read-only', 'web_search="disabled"', 'apps', 'goals', 'multi_agent',
@@ -1204,4 +1214,175 @@ if (engine === 'claude') {
   f.write('catalog-spec.json', { bundled, live: bundled });
   assert.match(run('codex', 'claude', 'approve').stderr, /живой список недоступен/);
   assert.equal(fs.readFileSync(launches, 'utf8'), launched);
+});
+
+test('MONO-1087: Second Voice progresses past 600 s and 1800 s without abort, notifies after 1800 s without progress, and stops on host interrupt (fake clock)', async t => {
+  assert.equal(SECOND_VOICE_STALL_NOTIFY_SEC, 1800);
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1087-second-voice-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const createFakeClock = () => {
+    let time = 0, nextId = 1, arms = 0;
+    const timers = new Map();
+    const waiters = [];
+    const notifyArms = () => { while (waiters.length && waiters[0].target <= arms) waiters.shift().resolve(); };
+    return {
+      now: () => time,
+      setTimer: (fn, ms) => {
+        const id = nextId++;
+        timers.set(id, { at: time + ms, fn });
+        arms += 1;
+        notifyArms();
+        return id;
+      },
+      clearTimer: id => { timers.delete(id); },
+      waitForArm: target => arms >= target ? Promise.resolve() : new Promise(resolve => { waiters.push({ target, resolve }); waiters.sort((a, b) => a.target - b.target); }),
+      advance: ms => {
+        const target = time + ms;
+        while (true) {
+          let soonest = null;
+          for (const [id, entry] of timers) if (entry.at <= target && (!soonest || entry.at < soonest.entry.at)) soonest = { id, entry };
+          if (!soonest) break;
+          timers.delete(soonest.id);
+          time = soonest.entry.at;
+          soonest.entry.fn();
+        }
+        time = target;
+      },
+    };
+  };
+  const startControlled = async (name, extraOnStart = '') => {
+    let client = null, onConnect;
+    const ready = new Promise(resolve => { onConnect = resolve; });
+    const server = net.createServer(socket => { client = socket; onConnect(); });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    t.after(() => server.close());
+    const script = `
+      const net = require('node:net');
+      ${extraOnStart}
+      const sock = net.connect(${port}, '127.0.0.1');
+      let buf = '';
+      sock.on('data', chunk => {
+        buf += chunk;
+        for (const line of buf.split('\\n')) {
+          if (line === 'tick') process.stdout.write('step\\n');
+          else if (line === 'done') { process.stdout.write('done\\n'); sock.end(); process.exit(0); }
+        }
+        buf = buf.endsWith('\\n') ? '' : buf.slice(buf.lastIndexOf('\\n') + 1);
+      });
+    `;
+    return { args: ['-e', script], ready, send: cmd => client.write(`${cmd}\n`) };
+  };
+
+  // 1. Long progressing Second Voice (> 600 s and > 1800 s total wall time) completes without abort or stall notice.
+  {
+    const clock = createFakeClock(), notices = [];
+    const ctl = await startControlled('progress');
+    const running = runSecondVoiceProcess(process.execPath, ctl.args, {
+      cwd: scratch, env: { PATH: process.env.PATH }, input: 'prompt',
+      stallNotifyMs: SECOND_VOICE_STALL_NOTIFY_SEC * 1000, stallSec: SECOND_VOICE_STALL_NOTIFY_SEC,
+      onStall: info => notices.push(info), now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+    });
+    await ctl.ready;
+    await clock.waitForArm(1);
+    clock.advance(700_000);
+    assert.equal(notices.length, 0);
+    ctl.send('tick');
+    await clock.waitForArm(2);
+    clock.advance(700_000);
+    ctl.send('tick');
+    await clock.waitForArm(3);
+    clock.advance(700_000); // 2100 s total wall time
+    assert.equal(notices.length, 0);
+    ctl.send('done');
+    const res = await running;
+    assert.equal(res.status, 0);
+    assert.equal(res.stdout, 'step\nstep\ndone\n');
+    assert.equal(res.stallNotifications, 0);
+    assert.equal(notices.length, 0);
+  }
+
+  // 2. Silent Second Voice emits stall notice after 1800 s without progress, stays alive, and finishes when output arrives.
+  {
+    const clock = createFakeClock(), notices = [];
+    const ctl = await startControlled('silent');
+    const running = runSecondVoiceProcess(process.execPath, ctl.args, {
+      cwd: scratch, env: { PATH: process.env.PATH }, input: 'prompt',
+      stallNotifyMs: SECOND_VOICE_STALL_NOTIFY_SEC * 1000, stallSec: SECOND_VOICE_STALL_NOTIFY_SEC,
+      onStall: info => notices.push(info), now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+    });
+    await ctl.ready;
+    await clock.waitForArm(1);
+    clock.advance(1_799_000);
+    assert.equal(notices.length, 0);
+    clock.advance(1_000);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].silentSec, 1800);
+    assert.doesNotThrow(() => process.kill(notices[0].pid, 0), 'silent Second Voice stays alive after stall notice');
+    ctl.send('done');
+    const res = await running;
+    assert.equal(res.status, 0);
+    assert.equal(res.stdout, 'done\n');
+    assert.equal(res.stallNotifications, 1);
+  }
+
+  // 3. Host interruption kills the Second Voice process group cleanly.
+  {
+    const clock = createFakeClock(), notices = [], controller = new AbortController();
+    const grandFile = path.join(scratch, 'sv-grand.pid');
+    const ctl = await startControlled('interrupt', `
+      const { spawn } = require('node:child_process');
+      const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      require('node:fs').writeFileSync(${JSON.stringify(grandFile)}, String(g.pid));
+      g.unref();
+    `);
+    const running = runSecondVoiceProcess(process.execPath, ctl.args, {
+      cwd: scratch, env: { PATH: process.env.PATH }, input: 'prompt',
+      stallNotifyMs: SECOND_VOICE_STALL_NOTIFY_SEC * 1000, stallSec: SECOND_VOICE_STALL_NOTIFY_SEC,
+      onStall: info => notices.push(info), signal: controller.signal,
+      now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+    });
+    await ctl.ready;
+    await clock.waitForArm(1);
+    clock.advance(1_800_000);
+    assert.equal(notices.length, 1);
+    controller.abort();
+    const res = await running;
+    assert.equal(res.interrupted, true);
+    assert.equal(res.status, null);
+    assert.equal(res.signal, 'SIGTERM');
+    const grandPid = Number(fs.readFileSync(grandFile, 'utf8').trim());
+    t.after(() => { try { process.kill(grandPid, 'SIGKILL'); } catch {} });
+    let alive = true;
+    for (let i = 0; i < 40 && alive; i++) {
+      try { process.kill(grandPid, 0); await new Promise(resolve => setTimeout(resolve, 25)); }
+      catch (error) { if (error.code === 'ESRCH') alive = false; }
+    }
+    assert.equal(alive, false, 'host interruption kills grandchild in Second Voice process group');
+  }
+
+  // 4. Regression (Astra #739): Second Voice exits 0 while a child that closed its streams is still alive -> group cleaned up on close.
+  {
+    const childFile = path.join(scratch, 'sv-orphan-child.pid');
+    const leaderFile = path.join(scratch, 'sv-orphan-leader.pid');
+    const script = `
+      const { spawn } = require('node:child_process');
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(leaderFile)}, String(process.pid));
+      const survivor = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      fs.writeFileSync(${JSON.stringify(childFile)}, String(survivor.pid));
+      survivor.unref();
+      process.stdout.write('ok\\n');
+      process.exit(0);
+    `;
+    const res = await runSecondVoiceProcess(process.execPath, ['-e', script], {
+      cwd: scratch, env: { PATH: process.env.PATH }, input: '',
+    });
+    assert.equal(res.status, 0);
+    assert.equal(res.stdout, 'ok\n');
+    const childPid = Number(fs.readFileSync(childFile, 'utf8').trim());
+    const leaderPid = Number(fs.readFileSync(leaderFile, 'utf8').trim());
+    t.after(() => { try { process.kill(-leaderPid, 'SIGKILL'); } catch {} try { process.kill(childPid, 'SIGKILL'); } catch {} });
+    assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' }, 'orphaned child in exited Second Voice process group must be killed before close resolves');
+  }
 });

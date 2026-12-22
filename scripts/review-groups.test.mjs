@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runReviewRound, runInvocation, findingKey, changeMap, GROUP_DIFF_BYTES, GROUP_CONCURRENCY, ROLE_TIMEOUT_SEC } from './code-review.mjs';
+import { runReviewRound, runInvocation, findingKey, changeMap, GROUP_DIFF_BYTES, GROUP_CONCURRENCY, ROLE_STALL_NOTIFY_SEC } from './code-review.mjs';
 import { reviewGroupStore, reviewGroupsDirectory, evidenceSnapshot, evidenceTouched, hostRunMarker, hostRunsInProgress, openHostRun, ownsHostRun, recoverHostRun, settleHostRun } from './review-rounds.mjs';
 import { reviewRetries, taskChanges } from './orchestrator/command-state.mjs';
 import { digest } from './runtime.mjs';
@@ -42,7 +42,7 @@ const largeChange = (count = 120, lines = 105) => Object.fromEntries(Array.from(
 function reviewer({ delayMs = 20, onCall = () => null } = {}) {
   const calls = []; let inFlight = 0, maxInFlight = 0;
   const runRole = async request => {
-    const context = contextOf(request.prompt), call = { role: request.role, context, timeoutMs: request.timeoutMs, limitSec: request.limitSec };
+    const context = contextOf(request.prompt), call = { role: request.role, context, stallNotifyMs: request.stallNotifyMs, stallSec: request.stallSec, timeoutMs: request.timeoutMs };
     calls.push(call); inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
     try {
       const custom = await onCall(call, request);
@@ -83,28 +83,30 @@ test('MONO-494: a 1 MB change goes in groups of at most 200 KB, two at a time, e
     }
   }
   assert.deepEqual([...record.round.reviewedFiles].sort(), Object.keys(files).sort());
-  // Every role call has the fixed 600 s limit; it is not configurable.
-  assert.equal(ROLE_TIMEOUT_SEC, 600);
-  for (const call of r.calls) { assert.equal(call.timeoutMs, 600_000); assert.equal(call.limitSec, 600); }
+  // MONO-1087: live review roles use 1800 s stall notification with no hard 600 s wall-clock abort.
+  assert.equal(ROLE_STALL_NOTIFY_SEC, 1800);
+  for (const call of r.calls) {
+    assert.equal(call.stallNotifyMs, 1_800_000);
+    assert.equal(call.stallSec, 1800);
+    assert.equal(call.timeoutMs, undefined);
+  }
 });
 
-test('MONO-494: a group that times out twice leaves the round not-reviewed and unspent; the next collection runs only it', async t => {
+test('MONO-494: a group that fails twice leaves the round not-reviewed and unspent; the next collection runs only it', async t => {
   const files = largeChange(30), f = fixture(t, files);
   const evidenceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-groups-evidence-')); t.after(() => fs.rmSync(evidenceRoot, { recursive: true, force: true }));
   const open = (head = f.request.head) => reviewGroupStore(evidenceRoot, { head, base: f.base, contractDigest: digest(contract), pinsFile: null });
-  // Seconds scaled to milliseconds: the role limit is 600 ms. The slow group's real process sleeps past it.
   const slow = 'all-defects 2/2';
-  const sleeper = { command: process.execPath, args: ['-e', 'setTimeout(() => {}, 3000)'], cwd: os.tmpdir(), env: process.env };
-  const first = reviewer({ onCall: async (call, request) => labelOf(call.context) === slow ? runInvocation(sleeper, request.prompt, request.timeoutMs, { limitSec: request.limitSec }) : null });
+  const offline = { command: process.execPath, args: ['-e', 'console.error("getaddrinfo ENOTFOUND api.openai.com"); process.exit(1)'], cwd: os.tmpdir(), env: process.env };
+  const first = reviewer({ onCall: async (call, request) => labelOf(call.context) === slow ? runInvocation(offline, request.prompt, request.stallNotifyMs, { stallSec: request.stallSec }) : null });
   const failed = await runReviewRound(f.request, { runRole: first.runRole, secondMs: 1, groupStore: open() });
   assert.equal(failed.outcome, 'not-reviewed');
   assert.equal(failed.rounds.length, 0, 'a partial round is never recorded as spent');
   assert.equal(failed.round, null);
-  assert.equal(failed.cause, 'environment', 'a group timeout is an environmental cause (MONO-483)');
-  const timeouts = failed.failures.filter(item => item.role === 'code-review');
-  assert.deepEqual(timeouts.map(item => item.cause), ['timeout', 'timeout'], 'two attempts of the slow group, both timeouts');
-  for (const item of timeouts) assert.match(item.reason, /role failed \(timeout after 600 s\)/, 'the receipt names the limit it hit');
-  assert.ok(first.calls.every(call => call.timeoutMs === 600 && call.limitSec === 600), 'the retry gets the same limit');
+  assert.equal(failed.cause, 'environment', 'a network failure is an environmental cause (MONO-483)');
+  const failedGroup = failed.failures.filter(item => item.role === 'code-review');
+  assert.deepEqual(failedGroup.map(item => item.cause), ['network', 'network'], 'two attempts of the failing group, both network');
+  assert.ok(first.calls.every(call => call.stallNotifyMs === 1800 && call.stallSec === 1800), 'the retry keeps the same stall-notice interval');
   assert.equal(first.calls.filter(call => labelOf(call.context) === slow).length, 2);
   assert.ok(!first.calls.some(call => call.context.pass === 'ordinary'), 'passes stay in order: the next pass waits for this one');
 

@@ -26,11 +26,15 @@ function fixture(t) {
 const node = (code, cwd = os.tmpdir()) => ({ command: process.execPath, args: ['-e', code], cwd, env: { PATH: process.env.PATH } });
 const failure = (invocation, timeoutMs = 10_000) => runInvocation(invocation, '', timeoutMs).then(() => assert.fail('the role should fail'), error => error);
 
-test('role process failures: the timer is a timeout, the output limit is not, a DNS error is the network', async () => {
-  const timedOut = await failure(node('setTimeout(() => {}, 60000)'), 300);
-  assert.match(timedOut.message, /^role failed \(timeout after 0.3 s\); no response admitted$/, "MONO-494: a timeout names the limit it hit");
-  assert.deepEqual([timedOut.timedOut, timedOut.outputLimit, timedOut.processFailure], [true, false, true]);
-  assert.equal(roleFailureCause(timedOut), 'timeout');
+test('role process failures: stall notifies without aborting, timeout errors still classify, output limit and DNS errors classify cleanly', async () => {
+  const notices = [];
+  const silentThenDone = await runInvocation(node('setTimeout(() => { process.stdout.write("ok"); process.exit(0); }, 120)'), '', 40, {
+    stallSec: 1800,
+    onStall: info => notices.push(info),
+  });
+  assert.equal(silentThenDone.stdout, 'ok');
+  assert.ok(notices.length >= 1, 'MONO-1087: silence emits stall notice without killing the live role');
+  assert.equal(roleFailureCause({ processFailure: true, timedOut: true, exceeded: true }), 'timeout');
 
   const flooded = await failure(node('const chunk = "x".repeat(1 << 20); for (let i = 0; i < 18; i++) process.stdout.write(chunk); setTimeout(() => {}, 60000)'));
   assert.match(flooded.message, /^role failed \(output limit\); no response admitted$/);
