@@ -2709,7 +2709,7 @@ The [writing guide](references/writing.md) gives the form of every text kind for
 
 The templates open in plain words. An Issue starts with «Коротко», two or three sentences on what changes and why; current behavior, desired behavior and reproduction steps belong only to bug and performance Issues, other Issues omit them rather than marking them «Не относится», and «Что не входит» is required in every Issue. Section order is not part of the Issue contract: the issue-context resolver and criteria capture find sections by heading. PRD and Tech Spec open with «Кратко» without codes; requirement and decision lines open with `- R<n>.` and `- U<n>.` so the dispatch snapshot can extract them (an Issue's coverage names the `AE` examples its requirements rely on), a requirement stays within three sentences and a decision within five, and sources go to «Откуда:» lines and «Связи». The Research document leads with the main result and findings and ends its «Для Discovery» part with one advice line `**Совет: …**`; the `research-draft` check accepts the advice only there or, in older documents, in «Кратко», and still refuses a ready or hold draft without it; Discovery reads the advice from the same two places.
 
-Runtime scripts live in [scripts/](scripts/): `gate.mjs` checks evidence; `delivery-state.mjs` publishes reports and waits for review rounds (`wait-round`); `review-rounds.mjs` keeps the round ledger; `orchestrator/rounds.mjs` enforces the 2-round countercheck and package review cap; `runtime.mjs` provides role resolution, config validation, durable writes, locks and hashes; `orchestrator/spawn.mjs`, `resume.mjs` and `consume-gate-ack.mjs` use the shared launch implementation; `watch-workers.mjs` monitors registered work and keeps the Claude login fresh (`claude-login.mjs`); `resolve-issue-context.mjs` resolves the issue-only seam; `verify-pack-state.mjs` verifies identity/quiescence; `wave-cost.mjs` measures cost; `read-budget.mjs` bounds reading. Invoke runtime scripts from the installed pack, with `--help` and pinned dispatch inputs. Install and update through the [GitHub marketplace](references/install.md#plugin-updates); maintain product config with `project-config.mjs` from the upstream checkout.
+Runtime scripts live in [scripts/](scripts/): `gate.mjs` checks evidence; `delivery-state.mjs` publishes reports and waits for review rounds (`wait-round`); `review-rounds.mjs` keeps the round ledger; `orchestrator/rounds.mjs` enforces the 2-round countercheck and package review cap; `runtime.mjs` provides role resolution, config validation, durable writes, locks and hashes; `orchestrator/spawn.mjs`, `resume.mjs` and `consume-gate-ack.mjs` use the shared launch implementation (inheriting normal host session settings without Mono-added sandbox, tool, MCP, approval-mode, model-allowlist, or pre-launch login overrides); `watch-workers.mjs` monitors registered work; `resolve-issue-context.mjs` resolves the issue-only seam; `verify-pack-state.mjs` verifies identity/quiescence; `wave-cost.mjs` measures cost; `read-budget.mjs` bounds reading. Invoke runtime scripts from the installed pack, with `--help` and pinned dispatch inputs. Install and update through the [GitHub marketplace](references/install.md#plugin-updates); maintain product config with `project-config.mjs` from the upstream checkout.
 
 ## Principles
 
@@ -3238,16 +3238,8 @@ for the isolated [first transition probe](#first-transition-in-an-open-mono-chat
 and its test discovery checks.
 
 `node --test scripts/workbench*.test.mjs scripts/agent-launch.test.mjs`
-checks the Workbench definitions, private probe permissions, Agent and Task
-hooks, reproducibility and existing launch paths. Live profile checks follow
-the [Workbench procedure](#workbench-role-validation).
-
-Run the [Codex GPT rights probe](scripts/fixtures/codex-gpt-rights-probe/README.md)
-on the orchestrator host before releasing stages or scouts on GPT. It exercises `exec` and `exec resume`
-in a disposable directory and reports rights separately for GPT stages and code,
-Linear, and web scouts. The recorded stage result leaves its startup admission
-unconfirmed. A resumed process must supply fresh evidence for its own turn.
-Run `node --test scripts/codex-gpt-rights-probe.test.mjs` for fixture replay.
+checks the Workbench definitions, host-inherited launch paths, and reproducibility.
+Live profile checks follow the [Workbench procedure](#workbench-role-validation).
 
 Bot-limit fixtures: `node --test scripts/gate.test.mjs scripts/deploy.test.mjs scripts/delivery-runtime.test.mjs` cover first green, red/pending CI, restart/fixes, empty policy, new/legacy certificates, and retained CI/owner blockers. Check-run bot responses are synthetic; recorded PR 244 replies remain in `scripts/fixtures/claude-pr-replies/`. A live silent-bot → timed Ship → Deploy merge check before review is separate evidence; skill scenarios run through the orchestrator in test Linear (U3).
 

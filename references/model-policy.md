@@ -86,16 +86,14 @@ Use session evidence for «Модель оркестратора: <модель 
 `session-selected` sets no launch model.
 
 `second-voice` defaults to the other host family (GPT without a host). A named
-GPT route without an engine stays GPT. Use native providers. See [launch and
-admission rules](second-voice.md) for fresh sessions and mandatory checks.
+GPT route without an engine stays GPT. Use native providers. See [Second Voice launch](second-voice.md).
 A family match with the author warns on save and records «противовес той же семьи».
-Codex uses the code reviewer's delegation settings. A helper call invalidates
-the conclusion.
 
 ## Launch evidence
 
-Run the [GPT rights probe](../scripts/fixtures/codex-gpt-rights-probe/README.md)
-before releasing stages or scouts on GPT.
+Workers, helpers, and review roles inherit normal host session settings without
+Mono-added sandbox, tool, MCP, approval-mode, model-allowlist, or pre-launch
+login overrides.
 
 | Transport | Model | Effort | Served model |
 | --- | --- | --- | --- |

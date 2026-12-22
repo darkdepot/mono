@@ -1,7 +1,5 @@
 #!/usr/bin/env node
 import { spawnWorker, resolveWorkerPins } from "./launch.mjs";
-import { enableLoginProbe } from "../login-preflight.mjs";
-enableLoginProbe(); // MONO-516: the real CLI login probe runs only from the entry points
 import path from "node:path";
 import { flags, readJson } from "../runtime.mjs";
 try {

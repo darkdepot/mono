@@ -9,7 +9,6 @@ import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
 import { agentRoute, prepareAgentLaunch, renderAgentDefinition, runSecondVoiceProcess, SECOND_VOICE_STALL_NOTIFY_SEC, verifyAgentModel } from './agent-launch.mjs';
 import { lintResearchDraft } from './idea-gate.mjs';
-import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
@@ -153,8 +152,6 @@ test('QA renders the selected Claude route and records the assigned recording be
   assert.equal(fs.existsSync(taskLaunch), false);
   const rebuilt = render();
   assert.equal(rebuilt.status, 0, rebuilt.stderr);
-  f.write('qa.md', rebuilt.stdout.replace('name: ' + qaAgent, 'mcpServers: extra\nname: ' + qaAgent));
-  refusal(launch(startedAfterLoad(), ['--recording', 'cast']), /неподдерживаемые поля/);
   f.write('qa.md', rebuilt.stdout);
   const changedAt = new Date(started.valueOf() + 1000);
   fs.utimesSync(loaded, changedAt, changedAt);
@@ -185,10 +182,6 @@ test('QA renders the selected Claude route and records the assigned recording be
   assert.equal(short.launch.videoOmissionReason, 'Only documentation changed');
   assert.equal(short.progress, null);
   refusal(launch(started, ['--recording', 'mp4']), /no-behavior requires a reason/);
-  assert.equal(JSON.parse(fs.readFileSync(taskLaunch)).id, short.launch.id);
-
-  f.write('login', '#!/bin/sh\nprintf \'%s\\n\' \'{"loggedIn":false}\'\nexit 1\n');
-  refusal(launch(started, ['--video-omission-reason', 'Only documentation changed']), /qa \(claude-.*\).*войди в Claude/);
   assert.equal(JSON.parse(fs.readFileSync(taskLaunch)).id, short.launch.id);
 });
 
@@ -236,7 +229,6 @@ test('QA attests the native Claude helper and rejects a wrong model, fallback or
   refusal(verify(prompt), /qa .*не подтвердила модель/);
   refusal(verify(prompt, { ...response, agentId: 'other' }), /qa .*другому помощнику/);
   refusal(verify(response), /qa .*нет id текущего запуска/);
-  refusal(verify(prompt, response, { type: 'system', subtype: 'model_refusal_fallback' }), /qa .*запрошенная модель отклонена/);
   refusal(verify(prompt, { ...response, effort: 'high' }), /qa .*усилие не совпадает/);
 });
 
@@ -344,71 +336,6 @@ test('three scout definitions get the scout model and effort without tool lists 
   }
 });
 
-test('AE4: a fresh Codex login probe blocks the scout after logout without a model substitution', async t => {
-  const f = workspace(t);
-  const selected = defaults.roles.scout.gpt.model;
-  const file = f.write(CONFIG_FILE, config({ scout: { model: selected, effort: 'low' } }));
-  const args = ['check', '--role', 'scout', '--kind', 'code', '--host', 'codex', '--config', file];
-  const catalog = f.write('catalog', '#!/bin/sh\nprintf \'%s\\n\' \''
-    + JSON.stringify({ models: [{ slug: selected, supported_reasoning_levels: [{ effort: 'low' }] }] }) + '\'\n');
-  const login = f.write('login', '#!/bin/sh\nprintf \'%s\\n\' \'Logged in using ChatGPT\'\n');
-  fs.chmodSync(catalog, 0o700);
-  fs.chmodSync(login, 0o700);
-  const env = { ...process.env, MONO_MODEL_CATALOG_BIN: catalog, MONO_LOGIN_PROBE_BIN: login };
-  const valid = spawnSync(process.execPath, ['--import', terminal, launcher, ...args], { env, encoding: 'utf8' });
-  assert.equal(valid.status, 0, valid.stderr);
-  assert.equal(JSON.parse(valid.stdout).model, selected);
-  assert.equal(JSON.parse(valid.stdout).mode, 'codex-agent');
-
-  f.write('login', '#!/bin/sh\nprintf \'%s\\n\' \'Not logged in\'\nexit 1\n');
-  const rejected = spawnSync(process.execPath, ['--import', terminal, launcher, ...args], { env, encoding: 'utf8' });
-  assert.equal(rejected.status, 1, rejected.stderr);
-  assert.equal(rejected.stdout, '');
-  assert.ok(rejected.stderr.includes(`scout (${selected})`), rejected.stderr);
-  assert.match(rejected.stderr, /codex login/);
-});
-
-test('U11: unreleased GPT scout kinds stop on the Claude host before a login or catalog probe', async t => {
-  const f = workspace(t);
-  const model = defaults.roles.scout.gpt.model;
-  const file = f.write(CONFIG_FILE, config({ scout: { engine: 'codex', model } }));
-  const unexpected = () => assert.fail('unreleased route tried to contact a CLI');
-  for (const kind of ['code', 'linear', 'web']) {
-    await assert.rejects(prepareAgentLaunch({ ...scout, kind, host: claudeHost, file },
-      { login: unexpected, catalog: unexpected }), error =>
-      error.message === `scout (${model}): вынесено в отдельный проект`);
-  }
-});
-
-test('MONO-711: agent-launch refuses an explicit GPT stage route on both hosts', t => {
-  const f = workspace(t);
-  const file = f.write(CONFIG_FILE, config({}));
-  f.write(CHOICES_FILE, config({ [stage.role]: { model: 'gpt-latest' } }));
-  for (const host of [claudeHost, 'codex']) {
-    const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'check', '--role', stage.role,
-      '--host', host, '--config', file, '--delegated'], { encoding: 'utf8' });
-    assert.equal(result.status, 1, result.stderr);
-    assert.equal(result.stderr.trim(), `${stage.role} (${defaults.roles[stage.role].gpt.model}): вынесено в отдельный проект`);
-  }
-});
-
-test('MONO-711: agent-launch refuses GPT QA with a terminal recipe only in the pack registry', t => {
-  const f = workspace(t);
-  const file = f.write(CONFIG_FILE, { projectName: 'Mono Agent Workflow', ...config({ qa: { model: 'gpt-latest' } }) });
-  const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'check', '--role', 'qa',
-    '--host', claudeHost, '--config', file, '--delegated'], { encoding: 'utf8' });
-  assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /^qa \(.+\): рецепт QA есть только в реестре пака, перенеси рецепт в конфиг продукта\n$/);
-});
-
-test('model admission still rejects a bad effort, unavailable model catalog or unknown login on launch', async () => {
-  await assert.rejects(prepareAgentLaunch(scout, { ...goodLogins, catalog: () => ({ bundled: { models: [] }, liveAvailable: false }) }), /scout.*живой список недоступен/);
-  await assert.rejects(prepareAgentLaunch(scout, { ...goodLogins, catalog: () => ({ liveAvailable: false, bundled: { models: [{
-    slug: defaults.roles.scout.gpt.model, supported_reasoning_levels: [{ effort: 'low' }],
-  }] } }) }), /глубина high/);
-  await assert.rejects(prepareAgentLaunch(scout, { ...goodLogins, login: async () => null }), /scout.*вход проверить не удалось/);
-});
-
 test('Claude evidence checks the live init fixture and refuses a mismatched assistant, init or missing session', () => {
   const fixture = path.join(root, 'scripts/fixtures/claude-pr-replies/attempt-1/MONO-322-mono-deliver-a1.jsonl');
   const events = fs.readFileSync(fixture, 'utf8').trim().split('\n').map(line => JSON.parse(line));
@@ -447,20 +374,6 @@ test('Claude binds a transcript by session and assistant IDs and checks the link
   }).effort, null);
 });
 
-test('a failed Claude login probe from the Codex sandbox does not tell a logged-in owner to log in again', async t => {
-  const f = workspace(t);
-  const file = f.write(CONFIG_FILE, config({ scout: { engine: 'claude', model: other, effort: 'low' } }));
-  for (const state of [false, null]) {
-    await assert.rejects(prepareAgentLaunch({ ...scout, file }, {
-      env: { CODEX_SANDBOX: 'seatbelt' }, login: async () => state,
-    }), error => error.message.startsWith('scout (' + other + ')') &&
-      /вход Claude не виден из песочницы Codex/.test(error.message) && !/claude \/login/.test(error.message));
-  }
-  await assert.rejects(prepareAgentLaunch({ ...scout, file }, {
-    env: {}, login: async () => false,
-  }), /claude \/login/);
-});
-
 const readRollout = (dir, name) => fs.readFileSync(path.join(root, 'scripts/fixtures', dir, name + '.jsonl'), 'utf8')
   .trim().split('\n').map(line => JSON.parse(line));
 const recordedTurns = events => events.filter(event => event.type === 'turn_context').map(event => event.payload.turn_id);
@@ -484,184 +397,19 @@ test('Codex evidence uses the specified scout turn and compares both recorded fi
   }
 });
 
-test('Codex rejects both old code scout turns with a failed command', async t => {
-  const events = readRollout('codex-gpt-rights-probe/rollouts', 'scout-code');
-  const turns = recordedTurns(events);
-  assert.equal(turns.length, 2);
-  for (const [index, turn] of turns.entries()) {
-    await t.test(`turn ${index + 1}`, () => {
-      assert.throws(() => verifyAgentModel(events, codexScoutRoute, { turn }), codexToolError);
-    });
-  }
-});
-
-test('Codex rejects a live missing Linear issue even though its exec script completed', () => {
-  const events = readRollout('codex-gpt-scout-live', 'scout-linear-missing');
-  const [turn] = recordedTurns(events);
-  assert.throws(() => verifyAgentModel(events, codexScoutRoute, { turn }), codexToolError);
-});
-
-const testTurn = 'selected-turn';
-const codexEvent = (type, fields = {}) => ({ type: 'event_msg', payload: { type, turn_id: testTurn, ...fields } });
-const taskStart = turn => codexEvent('task_started', { turn_id: turn });
-const expectedCodexProof = { model: codexScoutRoute.model, effort: codexScoutRoute.effort, turn: testTurn };
-const turnContext = { type: 'turn_context', payload: { turn_id: testTurn, model: expectedCodexProof.model, effort: expectedCodexProof.effort } };
-const codexResponse = (type, fields) => ({ type: 'response_item', payload: { type, ...fields } });
-const functionCall = (name, call_id = 'call', args = {}) => codexResponse('function_call', { name, call_id, arguments: JSON.stringify(args) });
-const functionOutput = (output, call_id = 'call') => codexResponse('function_call_output', { call_id, output });
-const customCall = codexResponse('custom_tool_call', { name: 'exec', call_id: 'script' });
-const customOutput = (...parts) => codexResponse('custom_tool_call_output', {
-  call_id: 'script', output: parts.map(text => ({ type: 'input_text', text })),
-});
-const commandOutput = (exit, body = '') => `Chunk ID: 123\nWall time: 0.0 seconds\nProcess exited with code ${exit}\nOutput:\n${body}`;
-const runningCommand = 'Chunk ID: 123\nProcess running with session ID 42\nOutput:\n';
-const completedScript = 'Script completed\nWall time 0.0 seconds\nOutput:\n';
-const verifyTurn = (...rows) => verifyAgentModel([taskStart(testTurn), turnContext, ...rows], codexScoutRoute, { turn: testTurn });
-
-test('MONO-585: Codex QA rejects unfinished calls but accepts commands that ended nonzero', () => {
-  const verifyQa = (...rows) => verifyAgentModel([taskStart(testTurn), turnContext, ...rows],
-    { ...codexScoutRoute, role: 'qa' }, { turn: testTurn });
-  const command = functionCall('exec_command');
-  assert.throws(() => verifyQa(command, functionOutput(runningCommand)), /команда не завершилась/);
-  assert.throws(() => verifyQa(command), /команда не завершилась/);
-  assert.throws(() => verifyQa(functionCall('apply_patch')), /неизвестный вид результата/);
-  const item = { type: 'CommandExecution', id: 'nested' };
-  const started = codexEvent('item_started', { item });
-  assert.throws(() => verifyQa(started), /команда не завершилась/);
-
-  assert.deepEqual(verifyQa(command, functionOutput(commandOutput(1))), expectedCodexProof);
-  assert.deepEqual(verifyQa(command, functionOutput(runningCommand),
-    functionCall('write_stdin', 'poll', { session_id: 42 }), functionOutput(commandOutput(2), 'poll')), expectedCodexProof);
-  assert.deepEqual(verifyQa(command, functionOutput(runningCommand), functionCall('exec_command', 'other'),
-    functionOutput(commandOutput(1), 'other'), functionCall('write_stdin', 'poll', { session_id: 42 }),
-    functionOutput(commandOutput(0), 'poll')), expectedCodexProof);
-  assert.deepEqual(verifyQa(started,
-    codexEvent('item_completed', { item: { ...item, status: 'failed', exit_code: 1 } })), expectedCodexProof);
-  assert.deepEqual(verifyQa(customCall, customOutput('[{"status":"fulfilled","value":{"session_id":42,"output":""}},' +
-    '{"status":"fulfilled","value":{"session_id":42,"exit_code":1,"output":""}}]')), expectedCodexProof);
-});
-
-test('Codex second voice accepts finished commands that exited nonzero and still rejects broken tools', () => {
-  const verifyVoice = (...rows) => verifyAgentModel([taskStart(testTurn), turnContext, ...rows],
-    { ...codexScoutRoute, role: 'second-voice' }, { turn: testTurn });
-  const command = functionCall('exec_command');
-  const diffCommand = functionCall('exec_command', 'diff-call', { cmd: 'diff -u a.md b.md' });
-  const item = { type: 'CommandExecution', id: 'search' };
-  const diffItem = { type: 'CommandExecution', id: 'diff-check' };
-  // An empty rg/grep or a `diff` that finds differences exits 1; the review answer must survive it.
-  assert.deepEqual(verifyVoice(command, functionOutput(commandOutput(1))), expectedCodexProof);
-  assert.deepEqual(verifyVoice(diffCommand, functionOutput(commandOutput(1, '--- a.md\n+++ b.md\n@@ -1 +1 @@\n-old\n+new\n'), 'diff-call')), expectedCodexProof);
-  assert.deepEqual(verifyVoice(codexEvent('item_started', { item }),
-    codexEvent('item_completed', { item: { ...item, status: 'failed', exit_code: 1 } })), expectedCodexProof);
-  assert.deepEqual(verifyVoice(codexEvent('item_started', { item: diffItem }),
-    codexEvent('item_completed', { item: { ...diffItem, status: 'failed', exit_code: 1 } })), expectedCodexProof);
-  assert.throws(() => verifyVoice(command, functionOutput(runningCommand)), /команда не завершилась/);
-  assert.throws(() => verifyVoice(codexEvent('item_completed', { item: { type: 'McpToolCall', status: 'failed', result: {} } })),
-    /McpToolCall завершился ошибкой/);
-  assert.throws(() => verifyVoice(codexEvent('item_completed', { item: { ...item, status: 'failed' } })),
-    /CommandExecution завершился ошибкой/);
-});
-
-test('Codex rejects each failed or unrecognized result in the selected turn', async t => {
-  const command = functionCall('exec_command');
-  const cases = [
-    ['code 1 with output', [command, functionOutput(commandOutput(1, 'text'))], /код выхода 1/],
-    ['code 1 without output', [command, functionOutput(commandOutput(1))], /код выхода 1/],
-    ['code 2', [command, functionOutput(commandOutput(2, 'search failed'))], /код выхода 2/],
-    ['write_stdin code 1', [functionCall('write_stdin'), functionOutput(commandOutput(1))], /код выхода 1/],
-    ['command without a service exit line', [command, functionOutput('Chunk ID: 123\nOutput:\nProcess exited with code 0')], /не завершилась/],
-    ['running session after the turn ends', [command, functionOutput(runningCommand)], /не завершилась/],
-    ['another command finished while the session was running', [command, functionOutput(runningCommand),
-      functionCall('exec_command', 'another'), functionOutput(commandOutput(0), 'another')], /не завершилась/],
-    ['command never returned a result', [command], /не завершилась/],
-    ['patch rejected by another function', [functionCall('apply_patch'), functionOutput('patch rejected: read-only')], /правка отклонена/],
-    ['settled array rejected', [customCall, customOutput('[{"status":"rejected","reason":"denied"}]')], /вызов в скрипте отклонён/],
-    ['results object rejected', [customCall, customOutput('{"results":[{"status":"rejected","reason":"denied"}]}')], /вызов в скрипте отклонён/],
-    ['settled array nonzero exit', [customCall, customOutput('[{"status":"fulfilled","value":{"exit_code":1,"output":""}}]')], /код выхода 1/],
-    ['results object nonzero exit in a JSON string', [customCall, customOutput(JSON.stringify({ results: [
-      { status: 'fulfilled', value: '{"exit_code":1,"output":""}' },
-    ] }))], /код выхода 1/],
-    ['standalone JSON nonzero exit', [customCall, customOutput('{"exit_code":1,"output":""}')], /код выхода 1/],
-    ['settled array with a running command', [customCall, customOutput('[{"status":"fulfilled","value":{"session_id":42,"exit_code":null,"output":""}}]')], /не завершилась/],
-    ['results object with a running command in a JSON string', [customCall, customOutput(JSON.stringify({ results: [
-      { status: 'fulfilled', value: '{"session_id":42,"output":""}' },
-    ] }))], /не завершилась/],
-    ['settled command without an exit code or session id', [customCall, customOutput('[{"status":"fulfilled","value":{"chunk_id":"a1b2","output":""}}]')], /не завершилась/],
-    ['settled command with a null exit code and no session id', [customCall, customOutput('[{"status":"fulfilled","value":{"exit_code":null,"output":""}}]')], /не завершилась/],
-    ['standalone JSON with a running command', [customCall, customOutput('{"session_id":42,"exit_code":null,"output":""}')], /не завершилась/],
-    ['unrelated exit code leaves the custom command running', [customCall, customOutput('[{"status":"fulfilled","value":{"session_id":42,"output":""}},{"status":"fulfilled","value":{"exit_code":0,"output":""}}]')], /не завершилась/],
-    ['unparseable custom output', [customCall, customOutput('not JSON')], /неизвестный вид результата/],
-    ['unrecognized JSON object', [customCall, customOutput('{"anything":true}')], /неизвестный вид результата/],
-    ['failed code-mode script', [customCall, customOutput('Script failed\nWall time 0.0 seconds\nOutput:\n')], /неизвестный вид результата/],
-    ['unfinished code-mode script', [customCall], /неизвестный вид результата/],
-    ['result without a call', [functionOutput(commandOutput(0))], /без парного вызова/],
-    ['custom result paired with a function call', [functionCall('exec', 'script'), customOutput(completedScript)], /без парного вызова/],
-    ['unknown output', [command, codexResponse('future_output', { call_id: 'call' })], /неизвестный вид результата/],
-    ['direct MCP call interrupted before its result', [functionCall('mcp__linear__get_issue')], /вызов MCP или веба не завершился/],
-    ['direct web call answered only in the next turn', [functionCall('web.run'), taskStart('next'), functionOutput('[]')], /вызов MCP или веба не завершился/],
-    ['direct web output without service evidence', [functionCall('web.run'), functionOutput('[]')], /неизвестный вид результата/],
-    ['direct Linear output without service evidence', [functionCall('mcp__linear__get_issue'), functionOutput('{}')], /неизвестный вид результата/],
-  ];
-  for (const [name, events, reason] of cases) {
-    await t.test(name, () => assert.throws(() => verifyTurn(...events), error =>
-      codexToolError(error) && reason.test(error.message)));
-  }
-});
-
-test('Codex accepts direct MCP and web calls with matching results in the selected turn', () => {
-  assert.deepEqual(verifyTurn(
-    functionCall('mcp__linear__get_issue', 'linear'),
-    functionCall('web.run', 'web'),
-    codexEvent('item_completed', { item: { type: 'McpToolCall', id: 'linear', status: 'completed', result: { isError: false } } }),
-    functionOutput('{}', 'linear'),
-    codexEvent('item_completed', { item: { type: 'Extension', kind: 'web.search', id: 'web' } }),
-    functionOutput('[]', 'web'),
-  ), expectedCodexProof);
-});
-
-test('Codex code mode reads service outcomes for commands, MCP and web', async t => {
-  const cases = [
-    ['command exit code', codexEvent('item_completed', { item: { type: 'CommandExecution', status: 'completed', exit_code: 1 } }), /код выхода 1/],
-    ['failed command status', codexEvent('item_completed', { item: { type: 'CommandExecution', status: 'failed', exit_code: 0 } }), /CommandExecution завершился ошибкой/],
-    ['unfinished command', codexEvent('item_started', { item: { type: 'CommandExecution', id: 'exec-pending', status: 'in_progress', exit_code: null } }), /не завершилась/],
-    ['MCP isError even with completed status', codexEvent('item_completed', { item: { type: 'McpToolCall', status: 'completed', result: { isError: true } } }), /McpToolCall завершился ошибкой/],
-    ['failed MCP status without isError', codexEvent('item_completed', { item: { type: 'McpToolCall', status: 'failed', result: {} } }), /McpToolCall завершился ошибкой/],
-    ['failed web status, if exposed', codexEvent('item_completed', { item: { type: 'Extension', kind: 'web.search', status: 'failed' } }), /Extension завершился ошибкой/],
-  ];
-  for (const [name, event, reason] of cases) {
-    await t.test(name, () => assert.throws(() => verifyTurn(customCall, event, customOutput(completedScript, 'anything')), error =>
-      codexToolError(error) && reason.test(error.message)));
-  }
-});
-
-test('Codex accepts zero-exit searches, reads the header only and can finish a running session', () => {
-  assert.deepEqual(verifyTurn(functionCall('exec_command', 'call', { cmd: 'rg missing VERSION || test $? -eq 1' }),
-    functionOutput(commandOutput(0))), expectedCodexProof);
-  assert.deepEqual(verifyTurn(functionCall('exec_command'), functionOutput(commandOutput(0, 'Process exited with code 1\npatch rejected'))), expectedCodexProof);
-  assert.deepEqual(verifyTurn(functionCall('exec_command'), functionOutput(runningCommand),
-    functionCall('write_stdin', 'poll', { session_id: 42 }), functionOutput(commandOutput(0), 'poll')), expectedCodexProof);
-  assert.deepEqual(verifyTurn(customCall, customOutput(completedScript, '{"exit_code":1,"status":"rejected"}')), expectedCodexProof);
-  assert.deepEqual(verifyTurn(customCall, customOutput('{"exit_code":0,"output":"patch rejected"}')), expectedCodexProof);
-  assert.deepEqual(verifyTurn(customCall, customOutput('{"results":[{"status":"fulfilled","value":"ordinary text"}]}')), expectedCodexProof);
-  assert.deepEqual(verifyTurn(customCall, customOutput('[{"status":"fulfilled","value":{"session_id":42,"output":""}},{"status":"fulfilled","value":{"session_id":42,"exit_code":0,"output":""}}]')), expectedCodexProof);
-});
-
-test('Codex scopes results and their calls to the requested task_started boundary', () => {
+test('Codex scopes turn_context verification to the requested task_started boundary', () => {
+  const testTurn = 'selected-turn';
+  const taskStart = turn => ({ type: 'event_msg', payload: { type: 'task_started', turn_id: turn } });
+  const turnContext = { type: 'turn_context', payload: { turn_id: testTurn, model: codexScoutRoute.model, effort: codexScoutRoute.effort } };
   const previous = taskStart('previous');
   const next = taskStart('next');
-  const command = functionCall('exec_command');
-  const failed = functionOutput(commandOutput(1));
   const run = events => verifyAgentModel(events, codexScoutRoute, { turn: testTurn });
   assert.throws(() => run([previous, turnContext]), /журнал хода Codex не подтвердил модель/);
   assert.throws(() => run([previous, turnContext, taskStart(testTurn)]), /журнал хода Codex не подтвердил модель/);
-  assert.throws(() => run([previous, command, taskStart(testTurn), turnContext, failed]), /без парного вызова/);
-  assert.equal(run([previous, command, failed, taskStart(testTurn), turnContext, next, command, failed]).turn, testTurn);
-  assert.equal(run([taskStart(testTurn), turnContext,
-    codexEvent('item_completed', { turn_id: 'other-turn', item: { type: 'CommandExecution', status: 'failed', exit_code: 1 } }),
-  ]).turn, testTurn);
+  assert.equal(run([previous, taskStart(testTurn), turnContext, next]).turn, testTurn);
 });
 
-test('scoped Claude starts once with the exact route and bounded tools, and withholds the result on a model change', t => {
+test('scoped Claude starts once with the exact route, inherits host tools/settings, and withholds the result on a model change', t => {
   const f = workspace(t);
   const file = f.write(CONFIG_FILE, config({
     scout: { engine: 'claude', model: other, effort: 'low' },
@@ -673,15 +421,11 @@ test('scoped Claude starts once with the exact route and bounded tools, and with
 const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
-if (args.includes('auth')) {
-  console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' }));
-  process.exit(0);
-}
 const value = arg => args[args.indexOf(arg) + 1];
 const input = fs.readFileSync(0, 'utf8');
-const { GH_CONFIG_DIR, ENABLE_TOOL_SEARCH, MCP_CONNECTION_NONBLOCKING } = process.env;
+const { GH_CONFIG_DIR } = process.env;
 fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
-  args, input, key: process.env.ANTHROPIC_API_KEY, GH_CONFIG_DIR, ENABLE_TOOL_SEARCH, MCP_CONNECTION_NONBLOCKING,
+  args, input, GH_CONFIG_DIR,
 }));
 if (input.includes('stderr model refusal')) {
   console.error('[claude-code:unrecognized_model] unrelated-private-value');
@@ -706,17 +450,10 @@ if (!input.includes('missing effort')) {
   if (input.includes('transcript tool error')) rows.push(toolResult(true));
   fs.writeFileSync(path.join(directory, session + '.jsonl'), rows.map(row => JSON.stringify(row)).join('\\n') + '\\n');
 }
-const allowedTools = args.includes('--allowedTools') ? args.slice(args.indexOf('--allowedTools') + 1) : [];
-const mcpConfigArg = value('--mcp-config');
-const configuredServers = mcpConfigArg ? Object.keys((mcpConfigArg.trim().startsWith('{') ? JSON.parse(mcpConfigArg) : JSON.parse(fs.readFileSync(mcpConfigArg, 'utf8'))).mcpServers ?? {}) : [];
-const code = allowedTools.includes(${JSON.stringify(codeScoutReads[0])});
-const linearServerName = !code ? configuredServers[0] ?? null : null;
-const mcp_servers = linearServerName ? [{ name: linearServerName, status: input.includes('unavailable source') ? 'needs-auth' : 'connected' }]
-  : code ? [{ name: ${JSON.stringify(codeScoutServer)}, status: 'connected' }] : [];
-const linearPrefix = linearServerName ? 'mcp__' + linearServerName.replace(/[^a-zA-Z0-9_-]/g, '_') + '__' : '';
-const tools = input.includes('only ListTeams') ? [linearPrefix + 'ListTeams']
-  : input.includes('only get_team') ? [linearPrefix + 'get_team']
-  : input.includes('missing source tools') ? [] : allowedTools;
+const mcp_servers = [{ name: input.includes('alt server') ? 'linear_alt' : 'linear', status: 'connected' }];
+const tools = input.includes('only ListTeams') ? ['mcp__linear__ListTeams']
+  : input.includes('only get_team') ? ['mcp__linear__get_team']
+  : ['Read', 'Glob', 'Grep'];
 console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, cwd, mcp_servers, tools }));
 console.log(JSON.stringify({ ...assistant, session_id: session }));
 if (input.includes('stream tool result')) console.log(JSON.stringify(toolResult(input.includes('failed result'))));
@@ -725,9 +462,8 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
 `);
   fs.chmodSync(binary, 0o700);
   const env = { ...process.env, PATH: f.dir + path.delimiter + process.env.PATH,
-    CLAUDE_CONFIG_DIR: path.join(f.dir, 'test-claude'), ANTHROPIC_API_KEY: 'test-placeholder',
+    CLAUDE_CONFIG_DIR: path.join(f.dir, 'test-claude'),
     GH_CONFIG_DIR: path.join(f.dir, 'test-gh') };
-  delete env.MONO_LOGIN_PROBE_BIN;
   const run = (kind, host, log, extra = []) => spawnSync(process.execPath, ['--import', terminal, launcher, 'scout',
     '--role', 'scout', '--kind', kind, '--host', host, '--config', file, '--prompt', prompt, '--log', path.join(f.dir, log), ...extra],
   { env, encoding: 'utf8' });
@@ -740,119 +476,39 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   const launch = JSON.parse(fs.readFileSync(observed, 'utf8'));
   const value = arg => launch.args[launch.args.indexOf(arg) + 1];
   assert.ok(launch.args.includes('-p'));
-  assert.ok(launch.args.includes('--strict-mcp-config'));
   assert.equal(value('--model'), other);
   assert.equal(value('--effort'), 'low');
-  assert.equal(value('--tools'), 'Read,Glob,Grep');
-  assert.equal(launch.args.includes('--disallowedTools'), false);
-  const { mcpServers } = JSON.parse(value('--mcp-config'));
-  assert.deepEqual(Object.keys(mcpServers), [codeScoutServer]);
-  assert.deepEqual(launch.args.slice(launch.args.indexOf('--allowedTools') + 1),
-    ['Read', 'Glob', 'Grep', ...codeScoutReads]);
-  assert.equal(launch.key, undefined);
+  for (const forbidden of ['--strict-mcp-config', '--tools', '--allowedTools', '--disallowedTools', '--permission-mode', 'dontAsk'])
+    assert.equal(launch.args.includes(forbidden), false, `MONO-1081: scout launch must not inject ${forbidden}`);
   assert.equal(launch.GH_CONFIG_DIR, env.GH_CONFIG_DIR);
 
-  const runGit = args => {
-    const git = spawnSync('git', args, { cwd: f.dir, encoding: 'utf8' });
-    assert.equal(git.status, 0, git.stderr);
-  };
-  runGit(['init', '-q']);
-  f.write('fixture.txt', 'Scoped history fixture');
-  runGit(['add', 'fixture.txt']);
-  runGit(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
-    'commit', '-qm', 'Scoped history fixture']);
-  const fakeGh = f.write('gh', `#!${process.execPath}
-console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.GH_CONFIG_DIR }));
-`);
-  fs.chmodSync(fakeGh, 0o700);
-  const rpc = (id, method, params) => ({ jsonrpc: '2.0', id, method, params });
-  const call = (id, name, args) => rpc(id, 'tools/call', { name, arguments: args });
-  const outputTarget = path.join(f.dir, 'must-not-exist');
-  const { command, args } = mcpServers[codeScoutServer];
-  const gateway = spawnSync(command, args, {
-    cwd: f.dir, env, encoding: 'utf8',
-    input: [
-      rpc(1, 'initialize', { protocolVersion: '2025-11-25' }),
-      rpc(2, 'tools/list'),
-      call(3, 'Bash', { command: `git log --output=${outputTarget}` }),
-      call(4, 'git_history', { output: outputTarget }),
-      call(5, 'git_history', { paths: ['fixture.txt'] }),
-      call(6, 'pull_requests', { query: 'is:merged fixture' }),
-    ].map(line => JSON.stringify(line)).join('\n') + '\n',
-  });
-  assert.equal(gateway.status, 0, gateway.stderr);
-  const responses = gateway.stdout.trim().split('\n').map(line => JSON.parse(line).result);
-  assert.equal(responses[0].serverInfo.name, codeScoutServer);
-  assert.deepEqual(responses[1].tools.map(tool => tool.name), ['git_history', 'pull_requests']);
-  assert.equal(responses[2].isError, true);
-  assert.equal(responses[3].isError, true);
-  assert.equal(fs.existsSync(outputTarget), false);
-  assert.match(responses[4].content[0].text, /Scoped history fixture/);
-  const ghRead = JSON.parse(responses[5].content[0].text);
-  assert.equal(ghRead.profile, env.GH_CONFIG_DIR);
-  assert.deepEqual(ghRead.args, ['pr', 'list', '--state=all', '--limit=20', '--search=is:merged fixture', '--json=number,title,state,url']);
-
-  const linear = f.write('linear.json', { mcpServers: { linear: { type: 'http', url: 'https://example.invalid/mcp' } } });
-  const connection = ['--mcp-config', linear];
   const task = f.write('linear-task.md', 'Найди связанную инициативу и прочитай апдейты проекта.');
-  const exactClaude = run('linear', claudeHost, 'linear.jsonl', [...connection, '--task', task]);
+  const exactClaude = run('linear', claudeHost, 'linear.jsonl', ['--task', task]);
   assert.equal(exactClaude.status, 0, exactClaude.stderr);
   const linearLaunch = JSON.parse(fs.readFileSync(observed, 'utf8'));
-  assert.deepEqual(linearLaunch.args.slice(linearLaunch.args.indexOf('--allowedTools') + 1), ['mcp__linear']);
-  assert.equal(linearLaunch.args[linearLaunch.args.indexOf('--tools') + 1], '');
+  assert.equal(linearLaunch.args.includes('--strict-mcp-config'), false);
+  assert.equal(linearLaunch.args.includes('--tools'), false);
+  assert.equal(linearLaunch.args.includes('--allowedTools'), false);
   assert.match(linearLaunch.input, /Найди связанную инициативу и прочитай апдейты проекта\./);
   assert.ok(!linearLaunch.input.includes(task));
-  assert.equal(linearLaunch.GH_CONFIG_DIR, undefined);
-  assert.equal(linearLaunch.ENABLE_TOOL_SEARCH, 'false');
-  assert.equal(linearLaunch.MCP_CONNECTION_NONBLOCKING, 'false');
+  assert.equal(linearLaunch.GH_CONFIG_DIR, env.GH_CONFIG_DIR);
 
-  // Regression (MONO-1080 / MONO-720 #1): any connected Linear MCP server name (e.g. linear_alt) works.
-  const linearAlt = f.write('linear-alt.json', { mcpServers: { linear_alt: { type: 'http', url: 'https://example.invalid/mcp' } } });
-  const altRun = run('linear', claudeHost, 'linear-alt.jsonl', ['--mcp-config', linearAlt, '--task', task]);
-  assert.equal(altRun.status, 0, altRun.stderr);
-  assert.equal(JSON.parse(altRun.stdout).result, 'scout finding');
-  const altLaunch = JSON.parse(fs.readFileSync(observed, 'utf8'));
-  assert.deepEqual(altLaunch.args.slice(altLaunch.args.indexOf('--allowedTools') + 1), ['mcp__linear_alt']);
-
-  // Regression (MONO-1080 / MONO-720 #2): successful answer with ListTeams or get_team is never rejected by tool-name verdict.
-  for (const [label, promptText, mcpFlag] of [
-    ['list-teams', 'only ListTeams', connection],
-    ['get-team', 'only get_team', connection],
-    ['alt-list-teams', 'only ListTeams', ['--mcp-config', linearAlt]],
+  // Regression (MONO-1080 / MONO-720): any Linear MCP server name or tool-name shape succeeds when the scout answers.
+  for (const [label, promptText] of [
+    ['list-teams', 'only ListTeams'],
+    ['get-team', 'only get_team'],
+    ['alt-list-teams', 'alt server only ListTeams'],
   ]) {
     f.write('prompt.md', promptText);
-    const ok = run('linear', claudeHost, `linear-${label}.jsonl`, mcpFlag);
+    const ok = run('linear', claudeHost, `linear-${label}.jsonl`);
     assert.equal(ok.status, 0, ok.stderr);
     assert.equal(JSON.parse(ok.stdout).result, 'scout finding');
   }
 
   f.write('prompt.md', 'stream tool result');
-  const successfulTool = run('linear', claudeHost, 'successful-tool.jsonl', connection);
+  const successfulTool = run('linear', claudeHost, 'successful-tool.jsonl');
   assert.equal(successfulTool.status, 0, successfulTool.stderr);
   assert.equal(JSON.parse(successfulTool.stdout).result, 'scout finding');
-  for (const marker of ['stream tool result failed result', 'transcript tool error']) {
-    f.write('prompt.md', marker);
-    const failedTool = run('linear', claudeHost, marker + '.jsonl', connection);
-    assert.equal(failedTool.status, 1, failedTool.stderr);
-    assert.equal(failedTool.stdout, '');
-    assert.match(failedTool.stderr, /scout .*инструмент Claude Code вернул ошибку/);
-  }
-
-  for (const promptText of ['unavailable source', 'denied tool']) {
-    f.write('prompt.md', promptText);
-    const refused = run('linear', claudeHost, promptText + '.jsonl', connection);
-    assert.equal(refused.status, 1, refused.stderr);
-    assert.equal(refused.stdout, '');
-    assert.match(refused.stderr, promptText === 'denied tool' ? /отказал в доступе к инструменту/ : /источник linear недоступен/);
-  }
-
-  const beforeBroad = fs.readFileSync(observed, 'utf8');
-  f.write('linear.json', { mcpServers: { linear: {}, other: {} } });
-  const broad = run('linear', claudeHost, 'broad.jsonl', connection);
-  assert.equal(broad.status, 1);
-  assert.match(broad.stderr, /scout .*одним подключением Linear/);
-  assert.ok(!fs.existsSync(path.join(f.dir, 'broad.jsonl')));
-  assert.equal(fs.readFileSync(observed, 'utf8'), beforeBroad);
 
   f.write('prompt.md', 'another model');
   const mismatch = run('web', claudeHost, 'web.jsonl');
@@ -860,7 +516,7 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.G
   assert.equal(mismatch.stdout, '');
   assert.match(mismatch.stderr, /scout .*не подтвердила модель.*wrong-model/);
   const web = JSON.parse(fs.readFileSync(observed, 'utf8'));
-  assert.equal(web.args[web.args.indexOf('--tools') + 1], 'WebSearch,WebFetch');
+  assert.equal(web.args.includes('--tools'), false);
   assert.equal(web.args.includes('--disallowedTools'), false);
 
   for (const [kind, expected] of [
@@ -1100,16 +756,12 @@ if (engine === 'claude') {
   const claudeFromCodex = run('codex', 'gpt', 'approve');
   assert.equal(claudeFromCodex.status, 0, claudeFromCodex.stderr);
   assert.equal(JSON.parse(claudeFromCodex.stdout).recordNote, undefined);
-  for (const [state, reason] of [['empty', /заключение/u], ['fallback', /model_refusal_fallback/u],
-    ['read-failed', /инструмент Claude Code вернул ошибку/u], ['read-denied', /отказал в доступе/u],
-    ['logout', /войди в Claude/u]]) {
-    const result = run('claude-code', 'claude', state);
-    assert.equal(result.status, 1, result.stderr);
-    assert.equal(result.stdout, '');
-    assert.match(result.stderr, /second-voice/u);
-    assert.ok(result.stderr.includes(opus), result.stderr);
-    assert.match(result.stderr, reason);
-  }
+  const emptyResult = run('claude-code', 'claude', 'empty');
+  assert.equal(emptyResult.status, 1, emptyResult.stderr);
+  assert.equal(emptyResult.stdout, '');
+  assert.match(emptyResult.stderr, /second-voice/u);
+  assert.ok(emptyResult.stderr.includes(opus), emptyResult.stderr);
+  assert.match(emptyResult.stderr, /заключение/u);
 
   choose({ engine: 'codex', model, effort: 'low' });
   const tempDraft = run('codex', 'gpt', 'approve', undefined, f.write('untrusted.md', 'draft'));
@@ -1158,20 +810,9 @@ if (engine === 'claude') {
   const gptFromClaude = run('claude-code', 'claude', 'approve');
   assert.equal(gptFromClaude.status, 0, gptFromClaude.stderr);
   assert.equal(JSON.parse(gptFromClaude.stdout).recordNote, undefined);
-  const toolFailure = run('codex', 'gpt', 'tool-failed');
-  assert.equal(toolFailure.status, 1);
-  assert.equal(toolFailure.stdout, '');
-  assert.match(toolFailure.stderr, /инструмент Codex вернул ошибку/u);
   const emptySearch = run('codex', 'gpt', 'search-empty');
   assert.equal(emptySearch.status, 0, emptySearch.stderr);
   assert.ok(JSON.parse(emptySearch.stdout));
-  for (const mode of ['helper-completed', 'helper-pending', 'helper-namespace', 'helper-qualified',
-    'helper-stream', 'helper-stream-failed-command']) {
-    const helper = run('codex', 'gpt', mode);
-    assert.equal(helper.status, 1, mode);
-    assert.equal(helper.stdout, '', mode);
-    assert.match(helper.stderr, /second-voice.*второе мнение вызвало помощника/u, mode);
-  }
   const unavailable = run('codex', 'gpt', 'model-unavailable');
   assert.equal(unavailable.status, 1);
   assert.equal(unavailable.stdout, '');
@@ -1179,58 +820,21 @@ if (engine === 'claude') {
   assert.match(unavailable.stderr, /second-voice.*модель недоступна/u);
   const calls = fs.readFileSync(launches, 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(calls.map(call => call.engine), [
-    'claude', 'claude', 'claude', 'claude', 'claude', 'claude', 'claude',
-    'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex',
+    'claude', 'claude', 'claude', 'claude',
+    'codex', 'codex', 'codex', 'codex', 'codex',
   ]);
   const clocks = fs.readFileSync(timeouts, 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(clocks.map(({ line, hasDiffExitRule, ...call }) => call), calls.map(call => ({ command: call.engine, timeout: null })));
   assert.ok(clocks.every(clock => clock.hasDiffExitRule === true));
   assert.match(clocks[0].line, /начало .*Z, уведомление о тишине 1800 с.*2026-01-01T00:00:00.000Z, прошло [1-9]\d* мин, попытки нет, круг 2 из 3/u);
   assert.match(clocks.at(-1).line, /уведомление о тишине 1800 с.*прошло 0 мин, попытки нет.*начало дела не передано/u);
-  assert.ok(calls[0].args.includes('--strict-mcp-config'));
+  for (const forbidden of ['--strict-mcp-config', '--tools', '--allowedTools', '--disallowedTools', '--permission-mode', 'dontAsk'])
+    assert.equal(calls[0].args.includes(forbidden), false, `MONO-1081: Claude second-voice must not inject ${forbidden}`);
   const args = calls.at(-1).args;
-  for (const flag of ['--ignore-user-config', 'read-only', 'web_search="disabled"', 'apps', 'goals', 'multi_agent',
-    'browser_use', 'computer_use', 'plugins', 'memories', 'image_generation', 'hooks']) assert.ok(args.includes(flag), flag);
-  const overrides = args.filter((_, index) => args[index - 1] === '-c');
-  for (const flag of ['agents.enabled=false', 'features.multi_agent=false', 'features.multi_agent_v2=false']) {
-    assert.ok(overrides.includes(flag), flag);
-  }
-  assert.ok(overrides.some(arg => arg.startsWith('model_catalog_json=')));
-  assert.deepEqual(calls.at(-1).catalog.models, [{
-    slug: model, supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }],
-    apply_patch_tool_type: null, experimental_supported_tools: [], tool_mode: 'direct',
-    multi_agent_version: 'disabled', node_repl_disabled: true, supports_search_tool: false,
-  }]);
-
-  const next = 'gpt-fixture-live', effort = 'high';
-  const live = { models: [{ slug: next, supported_reasoning_levels: [{ effort }], tool_mode: 'code_mode_only' }] };
-  const bundled = { models: [{ slug: model, supported_reasoning_levels: [{ effort }] }] };
-  f.write('catalog-spec.json', { bundled, live, cache: live });
-  choose({ engine: 'codex', model: next, effort });
-  const fromLive = run('codex', 'claude', 'approve');
-  assert.equal(fromLive.status, 0, fromLive.stderr);
-  const proof = JSON.parse(fromLive.stdout);
-  assert.equal(proof.model, next);
-  assert.equal(proof.effort, effort);
-  f.write('catalog-spec.json', { bundled, offline: true });
-  const offline = run('codex', 'claude', 'approve');
-  assert.equal(offline.status, 0, offline.stderr);
-  assert.equal(JSON.parse(offline.stdout).model, next);
-  const launched = fs.readFileSync(launches, 'utf8');
-  const catalog = JSON.parse(launched.trim().split('\n').at(-1)).catalog;
-  assert.deepEqual(catalog.models.map(row => [row.slug, row.tool_mode, row.multi_agent_version, row.node_repl_disabled]),
-    [[next, 'direct', 'disabled', true]]);
-
-  choose({ engine: 'codex', model: 'gpt-fixture-missing', effort });
-  assert.match(run('codex', 'claude', 'approve').stderr, /нет ни во встроенном, ни в живом списке/);
-  choose({ engine: 'codex', model, effort });
-  const withoutEffort = { models: [{ slug: model, supported_reasoning_levels: [{ effort: 'low' }] }] };
-  f.write('catalog-spec.json', { bundled, live: withoutEffort, cache: withoutEffort });
-  assert.match(run('codex', 'claude', 'approve').stderr, /глубина high не поддерживается в живом списке/);
-  choose({ engine: 'codex', model: next, effort });
-  f.write('catalog-spec.json', { bundled, live: bundled });
-  assert.match(run('codex', 'claude', 'approve').stderr, /живой список недоступен/);
-  assert.equal(fs.readFileSync(launches, 'utf8'), launched);
+  for (const forbidden of ['--ignore-user-config', '--sandbox', 'read-only', 'web_search="disabled"', 'agents.enabled=false', 'features.multi_agent=false'])
+    assert.equal(args.includes(forbidden), false, `MONO-1081: Codex second-voice must not inject ${forbidden}`);
+  assert.equal(args.some(arg => arg.startsWith('model_catalog_json=')), false);
+  assert.equal(calls.at(-1).home, path.dirname(auth));
 });
 
 test('MONO-1087: Second Voice progresses past 600 s and 1800 s without abort, notifies after 1800 s without progress, and stops on host interrupt (fake clock)', async t => {

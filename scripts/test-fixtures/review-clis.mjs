@@ -33,6 +33,7 @@ if(process.argv[2]!=='sandbox'){
   if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:state().model,supported_reasoning_levels:[{effort:'high'}]}]}));process.exit(0);}
   if(process.argv[2]==='login'){console.error(state().loggedOut==='codex'?'Not logged in':'Logged in using ChatGPT');process.exit(0);}
   onInput(input=>{
+    if(state().loggedOut==='codex'){console.error('Error: Not logged in');process.exit(1);}
     const fail=state().failRole;
     if(fail==='network'){console.error('error: Could not resolve host: api.openai.com');process.exit(1);}
     if(fail==='capacity'){const message='Selected model is at capacity. Please try a different model.';console.log(JSON.stringify({type:'error',message}));console.log(JSON.stringify({type:'turn.failed',error:{message}}));process.exit(0);}
@@ -47,6 +48,7 @@ const claude = `#!/usr/bin/env node
 const fs=require('node:fs'),path=require('node:path');${answer}
 if(process.argv.includes('auth')){console.log(JSON.stringify(state().loggedOut==='claude'?{loggedIn:false}:{loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'}));process.exit(0);}
 onInput(input=>{
+  if(state().loggedOut==='claude'){console.log(JSON.stringify({type:'assistant',error:'authentication_failed',message:{content:[{type:'text',text:'Failed to authenticate. API Error: 401 OAuth token has expired'}]}}));console.log(JSON.stringify({type:'result',subtype:'success',is_error:true,result:'Failed to authenticate. API Error: 401'}));process.exit(1);}
   const fail=state().failRole;
   if(fail==='network'){console.error('error: Could not resolve host: api.anthropic.com');process.exit(1);}
   if(fail==='capacity'){console.log(JSON.stringify({type:'system',subtype:'init',tools:['Read','Glob','Grep','StructuredOutput'],mcp_servers:[]}));console.log(JSON.stringify({type:'result',subtype:'error',is_error:true,api_error_status:529}));process.exit(0);}

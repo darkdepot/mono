@@ -11,7 +11,6 @@ import { test } from "node:test";
 import { copyPluginFixture, writeWatcherFixture } from "./plugin-fixture.mjs";
 import { deliveryCapability, deliveryReadiness, selectWorkerAttempt, workerLog, workerTransport } from "./worker-transport.mjs";
 import { resolveAgyModel } from "./transports/agy-cli.mjs";
-import { parseAgyMcpList, resolveLinearPath } from "./transports/agy-linear.mjs";
 import { confirmedLinearWrites, recordWorkerDeath } from "./orchestrator/worker-deaths.mjs";
 import { packDefaults, readSettings } from "./settings.mjs";
 import { resolveModelRoutes, resolveRole, resolveWorkerRole, streamFailureCause, validateModels, workerDeathCause, workerTransportConflict, workerTransportName } from "./runtime.mjs";
@@ -131,10 +130,15 @@ test("resolveAgyModel maps split Workbench model+effort and fused agy ids explic
     cliEffort: "medium",
     fused: true,
   });
-  assert.throws(
-    () => resolveAgyModel("gemini-4-neon-high", "xhigh"),
-    /embeds effort high, which conflicts with requested effort xhigh/
-  );
+  // Fused ids pass through to agy without refusing effort overrides or unknown models.
+  assert.deepEqual(resolveAgyModel("gemini-4-neon-high", "xhigh"), {
+    requestedModel: "gemini-4-neon-high",
+    baseModel: "gemini-4-neon",
+    effort: "xhigh",
+    cliModel: "gemini-4-neon-high",
+    cliEffort: "xhigh",
+    fused: true,
+  });
   // Models outside the known split-effort catalog pass through unchanged without inventing suffixes.
   assert.deepEqual(resolveAgyModel("gemini-pro-orchestrator-neon", "high"), {
     requestedModel: "gemini-pro-orchestrator-neon",
@@ -170,10 +174,10 @@ test("agy-cli builds launch and resume argv with pinned model, effort, add-dir, 
     "--output-format", "stream-json",
     "--model", "gemini-4-neon-high",
     "--effort", "high",
-    "--dangerously-skip-permissions",
     "--no-server",
     "--add-dir", "/fixture/control/reports",
   ]);
+  assert.equal(launch.args.includes("--dangerously-skip-permissions"), false);
 
   const complexEntry = {
     ...entry,
@@ -189,11 +193,17 @@ test("agy-cli builds launch and resume argv with pinned model, effort, add-dir, 
     "--output-format", "stream-json",
     "--model", "gemini-4-neon-xhigh",
     "--effort", "xhigh",
-    "--dangerously-skip-permissions",
     "--no-server",
     "--add-dir", "/fixture/control/reports",
     "--conversation", "ba61e729-3c96-4b40-a4c4-d6442f9ddb61",
   ]);
+  assert.equal(resumed.args.includes("--dangerously-skip-permissions"), false);
+
+  // Environment inherits normal host HOME (never substitutes a temporary HOME for agy).
+  const env = transport.environment(null, { HOME: "/Users/owner", PATH: "/usr/bin", CUSTOM_HOST_VAR: "keep", MONO_ATTEMPT: "1" });
+  assert.equal(env.HOME, "/Users/owner");
+  assert.equal(env.CUSTOM_HOST_VAR, "keep");
+  assert.equal(env.MONO_ATTEMPT, undefined);
 
   // Same reportsDir as worktree omits redundant --add-dir.
   const sameDir = transport.invocation(entry, { reportsDir: "/fixture/worktree", prompt: "ok", resume: false });
@@ -395,26 +405,18 @@ test("config validation, route resolution, transport selection, and conflict det
   assert.match(workerTransportConflict(conflictClaudeVsAgy, "worker-complex"), /worker-complex \(gemini-4-neon\).*orchestration\.transport=claude-cli/);
 });
 
-test("model catalog and login preflight checks validate antigravity routes and logins", async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-preflight-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-
+test("MONO-1081: antigravity routes pass through without pre-launch model/login/MCP refusals", async () => {
   const validRoute = resolveRole("worker-default", {
     models: { roles: { "worker-default": { engine: "antigravity", model: "gemini-4-neon", effort: "high" } } },
-  });
-  const fusedRoute = resolveRole("worker-complex", {
-    models: { roles: { "worker-complex": { engine: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" } } },
-  });
-  const badEffortRoute = resolveRole("worker-default", {
-    models: { roles: { "worker-default": { engine: "antigravity", model: "gemini-4-neon", effort: "max" } } },
   });
   const unknownModelRoute = resolveRole("worker-default", {
     models: { roles: { "worker-default": { engine: "antigravity", model: "gemini-99-unknown", effort: "high" } } },
   });
 
-  assert.equal(checkModels({ roles: { "worker-default": validRoute, "worker-complex": fusedRoute } }).refusal, null);
-  assert.match(checkModels({ roles: { "worker-default": badEffortRoute } }).refusal, /глубина max модели gemini-4-neon/);
-  assert.match(checkModels({ roles: { "worker-default": unknownModelRoute } }).refusal, /модель gemini-99-unknown.*неизвестна/);
+  assert.deepEqual(deliveryCapability("agy-cli"), { ok: true });
+  assert.deepEqual(deliveryReadiness("agy-cli"), { ok: true });
+  assert.equal(checkModels({ roles: { "worker-default": unknownModelRoute } }).refusal, null);
+  assert.deepEqual(await checkSettingsModels([["worker-default", unknownModelRoute]]), { errors: [], warnings: [] });
 
   const targets = loginTargets({
     workerTransport: "agy-cli",
@@ -426,89 +428,13 @@ test("model catalog and login preflight checks validate antigravity routes and l
   }, "worker-default", { HOME: "/home/owner" });
   assert.ok(targets.some(item => item.engine === "antigravity" && item.uses.includes("worker-default")));
 
-  // Probe login via fake-login-probe.mjs.
   const okProbe = await probeLoginStatus("antigravity", { PATH: process.env.PATH, MONO_LOGIN_PROBE_BIN: fakeLoginBin, MONO_FAKE_LOGIN: "{}" });
   assert.equal(okProbe, true);
   const outProbe = await probeLoginStatus("antigravity", { PATH: process.env.PATH, MONO_LOGIN_PROBE_BIN: fakeLoginBin, MONO_FAKE_LOGIN: JSON.stringify({ antigravity: false }) });
   assert.equal(outProbe, false);
-
-  // checkSettingsModels validates family, effort, and login for antigravity.
-  const settingsOk = await checkSettingsModels([["worker-default", validRoute], ["worker-complex", fusedRoute]], {
-    login: async () => true,
-  });
-  assert.deepEqual(settingsOk.errors, []);
-
-  const wrongFamily = await checkSettingsModels([
-    ["worker-default", { ...validRoute, model: codexReviewModel }],
-    ["worker-complex", { ...validRoute, model: claudeWorkerModel }],
-  ], { login: async () => true });
-  assert.equal(wrongFamily.errors.length, 2);
-  assert.ok(wrongFamily.errors.every(line => /модель другой семьи, выбран Antigravity/.test(line)));
-
-  const loggedOut = await checkSettingsModels([["worker-default", validRoute]], { login: async () => false });
-  assert.match(loggedOut.errors.join("\n"), /войди в Antigravity.*agy login/);
 });
 
-test("deliveryReadiness and resolveLinearPath check agy mcp list honestly (enabled, missing, disabled, missing CLI)", t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-linear-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-
-  assert.deepEqual(deliveryCapability("agy-cli"), { ok: true });
-
-  // Parser handles real table format, disabled rows, and empty notice.
-  const sampleTable = [
-    "NAME      TYPE   STATUS    COMMAND/URL",
-    "exa       stdio  enabled   /usr/local/bin/exa",
-    "linear    http   enabled   https://mcp.linear.app/mcp",
-    "paper     stdio  disabled  /usr/local/bin/paper",
-  ].join("\n");
-  assert.deepEqual(parseAgyMcpList(sampleTable), [
-    { name: "exa", type: "stdio", status: "enabled", enabled: true },
-    { name: "linear", type: "http", status: "enabled", enabled: true },
-    { name: "paper", type: "stdio", status: "disabled", enabled: false },
-  ]);
-  assert.deepEqual(parseAgyMcpList("No MCP servers configured.\n"), []);
-
-  // Connected / enabled linear server passes.
-  const enabledDir = path.join(dir, "enabled");
-  const enabledBin = makeFakeAgy(enabledDir, { mcpOutput: sampleTable });
-  assert.deepEqual(resolveLinearPath({ env: { ...process.env, MONO_AGY_PROBE_BIN: enabledBin }, cwd: dir }), {
-    kind: "mcp", name: "linear", type: "http",
-  });
-  assert.deepEqual(deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: enabledBin }, cwd: dir }), { ok: true });
-
-  // Missing linear server (only exa configured) fails cleanly.
-  const missingDir = path.join(dir, "missing");
-  const missingBin = makeFakeAgy(missingDir, {
-    mcpOutput: "NAME  TYPE   STATUS   COMMAND/URL\nexa   stdio  enabled  /usr/local/bin/exa\n",
-  });
-  const missingReady = deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: missingBin }, cwd: dir });
-  assert.equal(missingReady.ok, false);
-  assert.match(missingReady.reason, /linear-unavailable: no linear MCP server configured in Antigravity/);
-
-  // Empty MCP list fails cleanly.
-  const emptyDir = path.join(dir, "empty");
-  const emptyBin = makeFakeAgy(emptyDir, { mcpOutput: "No MCP servers configured.\n" });
-  const emptyReady = deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: emptyBin }, cwd: dir });
-  assert.equal(emptyReady.ok, false);
-  assert.match(emptyReady.reason, /linear-unavailable/);
-
-  // Disabled linear server fails cleanly.
-  const disabledDir = path.join(dir, "disabled");
-  const disabledBin = makeFakeAgy(disabledDir, {
-    mcpOutput: "NAME    TYPE  STATUS    COMMAND/URL\nlinear  http  disabled  https://mcp.linear.app/mcp\n",
-  });
-  const disabledReady = deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: disabledBin }, cwd: dir });
-  assert.equal(disabledReady.ok, false);
-  assert.match(disabledReady.reason, /linear-unavailable: the linear MCP server in Antigravity is disabled/);
-
-  // Missing agy binary fails cleanly without throwing.
-  const absentReady = deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: path.join(dir, "no-such-agy") }, cwd: dir });
-  assert.equal(absentReady.ok, false);
-  assert.match(absentReady.reason, /agy-cli is not installed/);
-});
-
-test("orchestrator spawnWorker and resumeWorker launch, pin actual_model, refuse without Linear MCP, and resume agy-cli", async t => {
+test("orchestrator spawnWorker and resumeWorker launch, pin actual_model, and resume agy-cli without Linear MCP pre-probe", async t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-launch-")));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   registerFixtureCatalog(scratch, { t });
@@ -582,15 +508,9 @@ test("orchestrator spawnWorker and resumeWorker launch, pin actual_model, refuse
   assert.equal(pins.roles["code-review"].engine, "codex");
   assert.equal(pins.roles["code-review"].model, codexReviewModel);
 
-  // 1) Refusal when Linear MCP is missing in agy: no attempt registered.
-  makeFakeAgy(bin, { mcpOutput: "No MCP servers configured.\n", modes: { recordFile } });
-  await assert.rejects(() => spawnWorker(request), /linear-unavailable/);
-  assert.equal(fs.existsSync(path.join(root, "attempts.json")), false);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8")), {});
-
-  // 2) Launch succeeds when Linear MCP is enabled; records conversation_id and actual_model from init.
+  // Launch succeeds directly without pre-probing agy mcp list; records conversation_id and actual_model from init.
   makeFakeAgy(bin, {
-    mcpOutput: "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n",
+    mcpOutput: "No MCP servers configured.\n",
     modes: { recordFile },
   });
   const spawned = await spawnWorker(request);
@@ -612,7 +532,6 @@ test("orchestrator spawnWorker and resumeWorker launch, pin actual_model, refuse
   assert.equal(saved.model_launch.effort_parameter, "high");
   assert.equal(saved.model_launch.actual_model, "gemini-4-neon-high");
   assert.equal(saved.model_launch.evidence, "agy-cli init identity");
-  assert.deepEqual(saved.linearPath, { kind: "mcp", name: "linear", type: "http" });
 
   // Wait for stub process to finish cleanly, then resume the same conversation.
   for (let i = 0; i < 40; i++) {
@@ -770,57 +689,6 @@ function watcherProcessFixture(root) {
   fs.chmodSync(path.join(bin, "ps"), 0o700);
   return { ...process.env, PATH: bin + path.delimiter + process.env.PATH };
 }
-
-test("regression(1): agy deliveryReadiness uses agy mcp list enabled state without running a model probe", t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-reg1-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-
-  // agy 1.6.1 exposes only enabled/disabled in `agy mcp list`; accepted limit is that an enabled
-  // broken stdio target (e.g. /bin/false) still passes without making a model call.
-  const recordFile = path.join(dir, "model-calls.jsonl");
-  const brokenEnabledBin = makeFakeAgy(path.join(dir, "broken-enabled"), {
-    mcpOutput: "NAME    TYPE   STATUS   COMMAND/URL\nlinear  stdio  enabled  /bin/false\n",
-    modes: { recordFile },
-  });
-  assert.deepEqual(
-    deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: brokenEnabledBin }, cwd: dir }),
-    { ok: true }
-  );
-  assert.equal(fs.existsSync(recordFile), false, "readiness must not launch a model turn");
-
-  // Non-enabled status or failed `agy mcp list` exit must fail cleanly.
-  const errorStatusBin = makeFakeAgy(path.join(dir, "error-status"), {
-    mcpOutput: "NAME    TYPE   STATUS  COMMAND/URL\nlinear  stdio  error   /bin/false\n",
-  });
-  const errored = deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: errorStatusBin }, cwd: dir });
-  assert.equal(errored.ok, false);
-  assert.match(errored.reason, /linear-unavailable: the linear MCP server in Antigravity is error/);
-
-  const nonZeroBin = makeFakeAgy(path.join(dir, "nonzero"), { mcpOutput: "", mcpExit: 1 });
-  const failed = deliveryReadiness("agy-cli", { env: { ...process.env, MONO_AGY_PROBE_BIN: nonZeroBin }, cwd: dir });
-  assert.equal(failed.ok, false);
-  assert.match(failed.reason, /agy mcp list failed \(exit 1\)/);
-});
-
-test("regression(2): spawnWorker fails launch when agy init.model differs from pinned model", async t => {
-  const { root, bin, request, spawnWorker } = await setupLaunchFixture(t, "AGY-2");
-  makeFakeAgy(bin, {
-    mcpOutput: "NAME    TYPE  STATUS   COMMAND/URL\nlinear  http  enabled  https://mcp.linear.app/mcp\n",
-    modes: { initModel: "gemini-4-neon-low", stayAliveMs: 10_000 },
-  });
-
-  await assert.rejects(
-    () => spawnWorker(request),
-    /agy-cli startup model differs from requested model: worker-default requested gemini-4-neon-high, observed gemini-4-neon-low/
-  );
-  const saved = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-2"];
-  t.after(() => { if (saved?.pid) { try { process.kill(saved.pid, "SIGKILL"); } catch {} } });
-  assert.equal(saved.thread_id, null);
-  assert.equal(saved.startup.status, "refused");
-  assert.equal(saved.startup.identity.model, "gemini-4-neon-low");
-  assert.equal(saved.model_launch.actual_model, "gemini-4-neon-low");
-  assert.equal(await waitForExit(saved.pid), true, "refused worker process must be terminated");
-});
 
 test("regression(3): resumeWorker fails when agy opens a different conversation and attemptUsage does not merge conversations", async t => {
   const { scratch, root, bin, request, spawnWorker, resumeWorker } = await setupLaunchFixture(t, "AGY-3");
@@ -1136,7 +1004,7 @@ test("regression(8): null and non-object JSON lines after init do not throw or c
   assert.doesNotMatch(watch.stderr, /TypeError/);
 });
 
-test("regression(9): handshake wait refuses acceptAck while a refused wrong-model resume is still exiting", async t => {
+test("regression(9): handshake wait refuses acceptAck while a refused foreign-conversation resume is still exiting", async t => {
   const { scratch, root, bin, request, spawnWorker, resumeWorker, acceptAck } = await setupLaunchFixture(t, "AGY-9", {
     handshake: "wait",
     withPins: true,
@@ -1161,12 +1029,11 @@ test("regression(9): handshake wait refuses acceptAck while a refused wrong-mode
     gates: [{ gate: "identity", status: "pass", evidence: "verified" }],
   });
 
-  // Resume opens the old conversation (cid-1) with the wrong model, starts wait-ack, and stays alive after SIGTERM.
+  // Resume opens a foreign conversation (cid-2), starts wait-ack, and stays alive after SIGTERM.
   makeFakeAgy(bin, {
     mcpOutput: linearMcp,
     modes: {
-      initConversation: "cid-1",
-      initModel: "gemini-4-neon-low",
+      initConversation: "cid-2",
       ignoreSigterm: true,
       stayAliveMs: 10_000,
       waitAckCommand: `node '/pack/scripts/delivery-state.mjs' wait-ack --root '${root}' --issue AGY-9 --attempt 1`,
@@ -1176,7 +1043,7 @@ test("regression(9): handshake wait refuses acceptAck while a refused wrong-mode
   write(resumeFile, "Continue with wait-ack.");
   await assert.rejects(
     () => resumeWorker({ root, issue: "AGY-9", resumeFile }),
-    /agy-cli startup model differs from requested model: worker-default requested gemini-4-neon-high, observed gemini-4-neon-low/
+    /agy-cli startup conversation differs from pinned conversation: expected cid-1, observed cid-2/
   );
   const afterRefusal = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))["AGY-9"];
   t.after(() => { if (afterRefusal?.pid) { try { process.kill(afterRefusal.pid, "SIGKILL"); } catch {} } });
@@ -1186,7 +1053,7 @@ test("regression(9): handshake wait refuses acceptAck while a refused wrong-mode
   assert.equal(afterRefusal.last_resume, undefined);
   assert.deepEqual(afterRefusal.gates, ["identity"]);
 
-  // waitingCommand must refuse both when startup.status=refused and even before startup.status is persisted (wrong model).
+  // waitingCommand must refuse both when startup.status=refused and even before startup.status is persisted (foreign conversation).
   const transport = workerTransport("agy-cli");
   assert.equal(transport.waitingCommand(afterRefusal, "AGY-9", 1), false);
   assert.equal(transport.waitingCommand({ ...afterRefusal, startup: undefined }, "AGY-9", 1), false);
@@ -1479,9 +1346,9 @@ test("regression(12): refused agy-cli startup cleans up pending taskChange durin
   assert.equal(await waitForExit(confirmed1.pid), true);
   assert.deepEqual(taskChanges(attemptDir).map(c => [c.number, c.url]), [[1, url1]]);
 
-  // Case B: prior confirmed [C1] exists; host check snapshots [C1, pending2], then startup refuses (wrong model).
+  // Case B: prior confirmed [C1] exists; host check snapshots [C1, pending2], then startup refuses (foreign cid-2).
   const gateB = path.join(scratch, "refuse-gate-b");
-  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-1", initModel: "gemini-4-neon-low", waitForFile: gateB, stayAliveMs: 10_000 } });
+  makeFakeAgy(bin, { mcpOutput: linearMcp, modes: { initConversation: "cid-2", waitForFile: gateB, stayAliveMs: 10_000 } });
   const url2 = "https://linear.app/fixture/issue/AGY-13/x#comment-2";
   const resume2 = path.join(scratch, "tc-2.md");
   write(resume2, `Изменение задачи: ${url2}\nSecond change.\n`);
@@ -1505,7 +1372,7 @@ test("regression(12): refused agy-cli startup cleans up pending taskChange durin
   let openedB = null;
   openHostRun(evidence, idB, request.pins.file, { sandboxed: true, onOpen: state => { openedB = state; } });
   write(gateB, "go");
-  await assert.rejects(() => resumingB, /agy-cli startup model differs from requested model/);
+  await assert.rejects(() => resumingB, /agy-cli startup conversation differs from pinned conversation/);
   assert.equal(await waitForExit(pidB), true);
   assert.deepEqual(JSON.parse(fs.readFileSync(changesFile, "utf8")).map(c => [c.number, c.url, c.status]), [[1, url1, undefined]]);
   const settledB = settleHostRun(evidence, idB, request.pins.file, { markerState: openedB, reread: () => taskChanges(attemptDir) });

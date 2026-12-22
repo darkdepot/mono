@@ -4,18 +4,16 @@ import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot } from "../runtime.mjs";
-import { decisionRoots, evidenceStorage, implicitWorkerGrants, localGrantStamp, productCatalogsFile, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
+import { decisionRoots, evidenceStorage, implicitWorkerGrants, localGrantStamp, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
 import { startGate, issuePasses, progressStop } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
 import { selectWorkerAttempt, workerTransport } from "../worker-transport.mjs";
 import { effectivePins, attemptState, validateTaskChange, recordTaskChange, dropTaskChange, recordPendingTaskChange, confirmPendingTaskChange, dropPendingTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, attemptLimitWarning, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
-import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger, stopHostGroup } from "../review-rounds.mjs";
-import { checkLogins, checkModels } from "../login-preflight.mjs";
+import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger } from "../review-rounds.mjs";
 import { isMcpServerName, orchestrationTools } from "../settings.mjs";
 import { validateWorktreeDelivery } from "./preapply.mjs";
-import { codexFoundTools, sharedToolUrls } from "../transports/codex-cli.mjs";
 import { deliveryTiming } from "./command-state.mjs";
 import { roundLimit, workerTiming } from "../timing.mjs";
 import { evaluateProcessReturn } from "../workbench-operation.mjs";
@@ -175,7 +173,6 @@ function workerPins(request, { transport, role }, pinnedRoles) {
     packRoot: request.packRoot, legacyReviewer, choices, workerTransport, pinnedRoute: pinnedRoles?.[role],
   });
   const route = modelRoutes.roles[role];
-  transport.validateRoute?.(route, role);
   if (transport.transport === 'codex-cli' && route.engine !== 'codex')
     throw new Error(`${role} (${route.model}): codex-cli requires a Codex route`);
   if (request.modelRoutes && canonical(request.modelRoutes) !== canonical(modelRoutes)) throw new Error('dispatch model route fingerprint mismatch');
@@ -246,76 +243,7 @@ function worktreeGit(worktree, args) {
     throw new Error(`Cannot read worktree Git ${args.join(" ")}: ${error.message}`);
   }
 }
-function managedSettings(entry, root, roots, transport, shared) {
-  if (!transport.settings) return;
-  const directory = path.join(root, "managed-settings");
-  validateEvidenceGrants(directory, roots, "managed settings");
-  entry.settingsFile = path.join(directory, entry.issue + "-a" + entry.attempt + ".json");
-  const { service, trees } = decisionRoots(roots);
-  const protectedPaths = [entry.packRoot, entry.skillsRoot, entry.evidenceRoot,
-    service, trees, productCatalogsFile(),
-    path.join(os.homedir(), ".claude"), path.join(os.homedir(), ".claude.json"),
-    ...fs.readdirSync(root).filter(name => name !== "reports").map(name => path.join(root, name)), directory];
-  // MONO-572: the user's Linear server definition reaches the worker as a private file beside its settings, never argv;
-  // that file and Claude's own config stay unreadable to the worker's tools.
-  const servers = shared?.config ?? transport.mcpConfig?.(entry), mcpConfigFile = path.join(directory, entry.issue + "-a" + entry.attempt + ".mcp.json");
-  // The whole managed-settings folder (every attempt's MCP file and temporaries), Claude's config and its backups.
-  const secretPaths = [...new Set([path.join(os.homedir(), ".claude.json"), path.join(os.homedir(), ".claude", "backups"), directory]
-    .flatMap(value => [value, resolvedLocation(value)]))];
-  atomicJson(entry.settingsFile, transport.settings(roots, [...new Set(protectedPaths.map(resolvedLocation))], entry.githubCredentialPaths,
-    { packRoot: resolvedLocation(entry.packRoot), skillsRoot: resolvedLocation(entry.skillsRoot), linearPath: entry.linearPath, secretPaths, shared }));
-  if (servers) {
-    entry.mcpConfigFile = mcpConfigFile;
-    fs.mkdirSync(directory, { recursive: true });
-    const temporary = entry.mcpConfigFile + "." + process.pid + ".tmp";
-    fs.writeFileSync(temporary, JSON.stringify(servers), { mode: 0o600 }); fs.renameSync(temporary, entry.mcpConfigFile);
-  }
-}
-function prepareClaudeMcp(transport, entry, invocationOptions) {
-  if (!entry.claudeSharedTools) return;
-  const tools = [...entry.tools, ...(entry.toolAdditions ?? [])];
-  const context = { cwd: entry.worktree };
-  const { shared, linearPath } = transport.resolveClaudeLinear(tools, context);
-  if (entry.linearPath && canonical(entry.linearPath) !== canonical(linearPath))
-    throw new Error("linear-unavailable: restore the Linear connection recorded for this attempt");
-  entry.linearPath = linearPath;
-  entry.claudeMcpExpected = shared.expected;
-  entry.mcpServers = shared.expected.map(item => item.name);
-  entry.missingMcpServers = shared.missing;
-  let hint;
-  try {
-    const codex = codexFoundTools(tools, context);
-    const difference = (left, right) => left.filter(name => !right.includes(name));
-    const onlyClaude = difference(entry.mcpServers, codex), onlyCodex = difference(codex, entry.mcpServers);
-    if (onlyClaude.length || onlyCodex.length)
-      hint = `MCP list differs. Only Claude: ${onlyClaude.join(", ") || "none"}. Only Codex: ${onlyCodex.join(", ") || "none"}.`;
-  } catch { hint = "Codex MCP inventory unavailable for comparison."; }
-  entry.mcpToolHint = hint ?? null;
-  if (hint) console.error("warning: " + hint);
-  if (shared.missing.length) invocationOptions.prompt += "\n\nMCP servers unavailable at startup. Name these in your Issue report and continue this attempt with the tools available: " + shared.missing.join(", ") + ".";
-  if (hint) invocationOptions.prompt += "\n\n" + hint;
-  return shared;
-}
-
-function temporaryDirectory(transport, entry, roots) {
-  return transport.temporaryDirectory?.(roots) ?? roots.find(root => root === resolvedLocation(os.tmpdir())) ?? entry.worktree;
-}
-async function stopClaudeStartup(group, procStart) {
-  try {
-    for (let i = 0; i < 30; i++) {
-      try { process.kill(-group, "SIGKILL"); }
-      catch (error) { if (error.code !== "EPERM") throw error; }
-      await new Promise(resolve => setTimeout(resolve, 100));
-      try { process.kill(-group, 0); }
-      catch (error) { if (error.code !== "EPERM") throw error; }
-    }
-  } catch (error) {
-    return error.code === "ESRCH" ? null : error.message;
-  }
-  // Some hosts retain zombie members. Reuse the host's identity-aware group check.
-  return stopHostGroup(group, procStart);
-}
-async function launchTransport(root, entry, prompt, resume, prepared, lifecycle = {}) {
+async function launchTransport(root, entry, prompt, resume, lifecycle = {}) {
   const registryPath = path.join(root, "workers.json");
   const readRegistry = () => readRegistrySafe(root);
   const roots = lifecycle.validatedRoots ?? effectiveGrants(entry, root);
@@ -328,26 +256,8 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   }
   const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
   const invocationOptions = { reportsDir: path.join(root, "reports"), roots, prompt, resume };
-  if (entry.tools && transport.prepareInvocation) {
-    const directory = path.join(root, "managed-settings");
-    validateEvidenceGrants(directory, roots, "managed settings");
-    invocationOptions.catalogFile = path.join(directory, entry.issue + "-a" + entry.attempt + ".codex-models.json");
-  }
-  let resolved, shared, env;
-  try {
-    shared = prepareClaudeMcp(transport, entry, invocationOptions);
-    env = transport.environment(entry.modelRoutes?.roles[entry.model_policy.role], process.env,
-      { ...prepared, tempDir: temporaryDirectory(transport, entry, roots), linearPath: entry.linearPath,
-        connectors: shared?.expected.some(item => item.connector) });
-    resolved = await transport.prepareInvocation?.(entry, invocationOptions, env);
-  }
-  catch (error) {
-    if (!resume) recordLaunchRefusal(root, entry.issue, entry.attempt, error);
-    throw error;
-  }
-  if (resolved) Object.assign(entry, resolved.record);
-  managedSettings(entry, root, roots, transport, shared);
-  const invocation = resolved?.invocation ?? transport.invocation(entry, invocationOptions);
+  const env = transport.environment(entry.modelRoutes?.roles[entry.model_policy.role], process.env);
+  const invocation = transport.invocation(entry, invocationOptions);
   guard(root, resume);
   const logOffset = fs.statSync(entry.log).size;
   const stderrLog = entry.log.replace(/\.jsonl$/, ".stderr.log");
@@ -355,7 +265,6 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   const piped = invocation.stdin !== undefined;
   const stdout = piped ? null : fs.openSync(entry.log, "a"), stderr = piped ? null : fs.openSync(stderrLog, "a", 0o600);
   let child, spawned = false;
-  const stageStartup = Boolean(shared && !resume);
   try {
     const command = piped ? process.execPath : invocation.command;
     const args = piped ? [path.join(entry.packRoot, transport.journalRunner), entry.log,
@@ -366,8 +275,8 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
         ...(entry.packRoot ? { MONO_BOUND_PACK_ROOT: entry.packRoot } : {}),
         ...(piped ? { MONO_WORKER_JOURNAL_IDENTITY: JSON.stringify({ issue: entry.issue, attempt: entry.attempt, thread_id: entry.thread_id }) } : {}) } };
     guard(root, resume);
-    if (!stageStartup) lifecycle.beforeSpawn?.({ spawned: false });
-    if (!stageStartup) guard(root, resume);
+    lifecycle.beforeSpawn?.({ spawned: false });
+    guard(root, resume);
     child = spawn(command, args, options);
     await new Promise((resolve, reject) => { child.once("spawn", () => { spawned = true; resolve(); }); child.once("error", reject); });
     if (piped) {
@@ -379,26 +288,6 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
     throw error;
   } finally { if (stdout !== null) fs.closeSync(stdout); if (stderr !== null) fs.closeSync(stderr); }
   child.unref();
-  if (stageStartup) {
-    const procStart = processStart(child.pid);
-    try {
-      const startup = await waitForThread(root, entry, child.pid, procStart, logOffset, false);
-      Object.assign(entry, { pid: child.pid, processGroup: child.pid, procStart: startup.procStart, last_activity_at: new Date().toISOString() });
-      entry.procStartEpoch = processStartEpoch(child.pid);
-      const bootUuid = currentBootUuid();
-      if (bootUuid) entry.bootUuid = bootUuid;
-      lifecycle.beforeSpawn?.({ spawned: true });
-      return { pid: child.pid, thread_id: entry.thread_id, procStart: entry.procStart, logOffset, stderrOffset };
-    } catch (error) {
-      const cleanupError = await stopClaudeStartup(child.pid, procStart);
-      if (cleanupError) {
-        error.startupUnstopped = true;
-        error.message += "; Claude startup process group not confirmed stopped: " + cleanupError;
-      }
-      recordLaunchRefusal(root, entry.issue, entry.attempt, error, cleanupError ? { group: child.pid, procStart } : undefined);
-      throw error;
-    }
-  }
   const procStart = processStart(child.pid);
   const procStartEpoch = processStartEpoch(child.pid);
   const bootUuid = currentBootUuid();
@@ -646,10 +535,6 @@ export async function spawnWorker(request, preparation = {}) {
       throw new Error("issue-only start requires its dispatch pins and a fresh --owner-comments read; retry the saved spawn.json");
   }
   guard(request.root);
-  // MONO-516: CLI login probes and refreshes run outside any lock; the result is applied locally under the per-attempt lock.
-  const logins = preparation.precheckedLogins ?? await checkLogins(modelRoutes, request.role, { transport: transport.transport });
-  // MONO-548 (U5): the pinned models exist where they will run (the Codex catalog, the pack's Claude list); applied with the logins.
-  const models = preparation.precheckedModels ?? checkModels(modelRoutes, { packRoot: request.packRoot, transport: transport.transport });
   // U4: a worker and its code reviewer of one family are allowed and named in the launch record.
   const family = engineFamily(modelRoutes.roles[request.role]?.engine);
   const sameFamily = family && family === engineFamily(modelRoutes.roles["code-review"]?.engine) ? family : null;
@@ -701,35 +586,7 @@ export async function spawnWorker(request, preparation = {}) {
         precheckedGrants.roots.includes(resolvedLocation(path.join(request.root, "reports")))
         ? precheckedGrants.roots
         : effectiveGrants(grantRequest, request.root);
-      // MONO-509: the Linear write path is settled before anything of the attempt exists; a refusal spends nothing.
-      // MONO-516: so are the CLI logins of the pinned roles, each in the profile it will run with.
-      let linearPath, tools = pinned?.tools;
-      const claudeSharedTools = Boolean(transport.resolveClaudeLinear);
-      try {
-        if (logins.refusal) throw new Error(logins.refusal);
-        if (models.refusal) throw new Error(models.refusal);
-        // Codex resolves Linear from the same server list and environment it uses to prepare the invocation.
-        if (transport.prepareInvocation || claudeSharedTools) {
-          if (tools === undefined && (claudeSharedTools || pinned?.mcpServers === undefined)) {
-            const { config } = attemptModelConfig(request.worktree, request.base);
-            tools = sharedToolUrls(orchestrationTools(config, request.packRoot), { cwd: request.worktree }, transport.transport);
-          }
-        } else linearPath = transport.resolveLinearPath?.({ cwd: request.worktree });
-      }
-      catch (error) {
-        recordLaunchRefusal(request.root, request.issue, used + 1, error);
-        throw error;
-      }
-      let prepared;
-      try {
-        // MONO-577: a grant the worker sandbox always denies is refused before the temporary path is chosen.
-        transport.validateSandboxWrites?.(roots);
-        prepared = transport.prepare?.(model_policy, { cwd: request.worktree,
-          roots, tempDir: temporaryDirectory(transport, request, roots) });
-      } catch (error) {
-        recordLaunchRefusal(request.root, request.issue, used + 1, error);
-        throw error;
-      }
+      const tools = pinned?.tools;
       const gates = request.gates ?? [];
       if (!Array.isArray(gates) || gates.some(g => typeof g !== "string" || !g.trim()) || new Set(gates).size !== gates.length) throw new Error("invalid dispatched gate list");
       const lifecycleMoves = request.lifecycle_moves ?? [];
@@ -739,10 +596,8 @@ export async function spawnWorker(request, preparation = {}) {
       fs.mkdirSync(path.dirname(log), { recursive: true });
       const fd = fs.openSync(log, "wx", 0o600); fs.fsyncSync(fd); fs.closeSync(fd); syncDir(path.dirname(log));
       const model_launch = { case: transport.transport, model_parameter: model_policy.model, effort_parameter: model_policy.effort,
-        effort_source: "explicit", actual_model: null, evidence: "requested command parameters" };
-      if (prepared) Object.assign(model_launch, { effort_source: "requested", effort_observed: null,
-        auth_requested: prepared.auth.requested, auth_observed: prepared.auth.observed, auth_confirmed: prepared.auth.positive,
-        delivery_differences: transport.deliveryDifferences });
+        effort_source: transport.deliveryDifferences ? "requested" : "explicit", actual_model: null, evidence: "requested command parameters",
+        ...(transport.deliveryDifferences ? { effort_observed: null, delivery_differences: transport.deliveryDifferences } : {}) };
       const entry = { issue: request.issue, transport: transport.transport, stage: "mono-deliver", attempt, ...launch,
         thread_id: transport.startupEvent ? crypto.randomUUID() : null, pid: null, worktree: request.worktree, branch: request.branch, product_name: request.product_name,
         ...(typeof request.config === 'string' ? { config: path.resolve(request.config) } : {}),
@@ -755,18 +610,13 @@ export async function spawnWorker(request, preparation = {}) {
         collectionRetries: deliveryConfig(request.config).collectionRetries,
         capsule: { phase: "code", head: worktreeGit(request.worktree, ["HEAD"]),
           open_queue: [], decisions: [], writable_roots: roots } };
-      if (linearPath) entry.linearPath = linearPath;
       if (tools !== undefined) entry.tools = tools;
-      if (claudeSharedTools) entry.claudeSharedTools = true;
       if (pinned?.mcpServers !== undefined) entry.mcpServers = pinned.mcpServers;
-      entry.loginTargets = logins.records;
       if (gates.length) entry.gates = gates;
-      if (prepared?.credentialPaths) entry.githubCredentialPaths = prepared.credentialPaths;
-      if (prepared?.githubConfigDir) entry.githubConfigDir = prepared.githubConfigDir;
       const timing = workerTiming({ start: entry.spawned_at, counted: cap.counted + Number(!uncounted),
         cap: cap.limit, round: 1, limit: roundLimit(entry.risk) });
       let registered = false, hadAttemptsFile = false, hadAttempt = false, prevAttempt, hadEntry = false, prevEntry, hadUncountedFile = false, prevUncounted;
-      try { return { entry, ...await launchTransport(request.root, entry, `${timing}\n\n${dispatch}`, false, prepared, { validatedRoots: roots, postSpawnRegistryLockOptions: preparation.postSpawnRegistryLockOptions, beforeSpawn({ spawned = false } = {}) {
+      try { return { entry, ...await launchTransport(request.root, entry, `${timing}\n\n${dispatch}`, false, { validatedRoots: roots, postSpawnRegistryLockOptions: preparation.postSpawnRegistryLockOptions, beforeSpawn({ spawned = false } = {}) {
         let haltedAfterSpawn = null;
         updateRegistryFiles(request.root, () => {
           if (spawned) {
@@ -801,8 +651,6 @@ export async function spawnWorker(request, preparation = {}) {
         }
         appendLog(log, { type: "mono.launch", timestamp: entry.spawned_at, issue: entry.issue, attempt, modelRoutes, model_policy, model_launch,
           model: entry.model, effort: entry.effort, ...(uncounted ? { uncounted } : {}), ...(request.approach ? { approach: request.approach } : {}),
-          ...(entry.mcpServers ? { mcpServers: entry.mcpServers, missingMcpServers: entry.missingMcpServers, disabledMcpServers: entry.disabledMcpServers } : {}),
-          ...(entry.mcpToolHint ? { mcpToolHint: entry.mcpToolHint } : {}),
           ...(sameFamily ? { sameFamilyReview: sameFamily } : {}) });
       }, onRefusal() {
         if (!registered) return;
@@ -872,11 +720,9 @@ async function readCodexThread(entry, transport) {
 export async function resumeWorker(request, options = {}) {
   const checkEntry = await checkWorkerRequest(request, 'resume', options.budget);
   guard(request.root, true);
-  // MONO-516: logins are checked before the per-attempt lock against the registered pins; under it the pins must be unchanged.
   const pinned = readRegistrySafe(request.root)[request.issue];
   if (pinned) checkEntry?.(pinned);
   if (pinned) checkWorkerVolumes(pinned, request.root);
-  const logins = await checkLogins(pinned?.modelRoutes, pinned?.model_policy?.role, { transport: pinned?.transport });
   const extra = Object.keys(request).filter(key => !["root", "issue", "resumeFile", "taskChange", "reviewRetry", "addTool"].includes(key));
   const addition = request.addTool;
   if (addition !== undefined && (!isMcpServerName(addition?.name) || typeof addition.reason !== "string" || !addition.reason.trim()))
@@ -946,11 +792,6 @@ export async function resumeWorker(request, options = {}) {
       const open = inFlight(readLedger(request.root, entry.issue, entry.attempt));
       if (open.length) throw new Error(`review round ${open[0].admission.collectionId} has no result yet; resume with a review retry after it ends`);
     }
-    // MONO-516: a resume runs the same pinned roles; a logged-out CLI refuses before the registry changes.
-    if (canonical(entry.modelRoutes ?? null) !== canonical(pinned?.modelRoutes ?? null) ||
-        entry.transport !== pinned?.transport || entry.model_policy?.role !== pinned?.model_policy?.role)
-      throw new Error("registered pins changed during the login check; retry the resume");
-    if (logins.refusal) throw new Error(logins.refusal);
     const roots = precheckedGrants &&
       precheckedGrants.key === grantKeyOf(entry) &&
       resolvedLocation(request.root) === precheckedGrants.resolvedRoot &&
@@ -959,35 +800,20 @@ export async function resumeWorker(request, options = {}) {
       : effectiveGrants(entry, request.root);
     transport.assertStopped?.(entry);
     if (transport.startupEvent && !transport.workerRoles.includes(entry.model_policy.role)) throw new Error("registered worker role/transport mismatch");
-    if (transport.prepare && !path.isAbsolute(entry.githubConfigDir ?? ""))
-      throw new Error("GitHub private configuration directory missing; reconcile the pinned attempt before resume");
-    transport.validateRoute?.(entry.modelRoutes?.roles[entry.model_policy.role], entry.model_policy.role);
-    const prepared = transport.prepare?.(entry.modelRoutes.roles[entry.model_policy.role], { cwd: entry.worktree,
-      roots, tempDir: temporaryDirectory(transport, entry, roots),
-      githubConfigDir: entry.githubConfigDir, previousCredentialPaths: entry.githubCredentialPaths });
-    // MONO-509: a resume keeps the Linear path its attempt launched with and refuses when it is gone; an older entry
-    // without one launched on the MCP path (with apps disabled) and stays there.
-    // MONO-572: a claude-cli attempt from before Linear access resumes without a server (legacyLinearPath).
-    const linearPath = transport.prepareInvocation || entry.claudeSharedTools ? null : transport.resolveLinearPath?.({
-      recorded: entry.linearPath ?? transport.legacyLinearPath ?? { kind: "mcp" }, cwd: entry.worktree });
-    const updated = { ...entry, thread_id: threadId, ...(linearPath ? { linearPath } : {}), loginTargets: logins.records,
+    const updated = { ...entry, thread_id: threadId,
       capsule: { ...entry.capsule, writable_roots: roots }, writable_roots: roots, workerWritableRoots: roots };
     delete updated.stopRequested;
     if (pins?.tools !== undefined) updated.tools = pins.tools;
-    if (transport.prepareInvocation && pins?.mcpServers !== undefined) updated.mcpServers = pins.mcpServers;
-    if (addition && (!(transport.prepareInvocation || entry.claudeSharedTools) || !updated.tools))
-      throw new Error("addTool requires an attempt with a shared tool list");
     const additions = entry.toolAdditions ?? [];
-    const newTool = addition && ![...updated.tools, ...additions].some(tool => tool.name === addition.name);
+    const newTool = addition && ![...(updated.tools ?? []), ...additions].some(tool => tool.name === addition.name);
     if (newTool) {
       const definition = orchestrationTools({}, entry.packRoot).find(tool => tool.name === addition.name);
       updated.toolAdditions = [...additions, { ...definition, name: addition.name, reason: addition.reason.trim() }];
     }
-    if (prepared?.credentialPaths) updated.githubCredentialPaths = [...new Set([...(entry.githubCredentialPaths ?? []), ...prepared.credentialPaths])];
     let change = null, retry = null;
     let pendingChange = null;
     let registered = false;
-    const spawned = await launchTransport(request.root, updated, prompt, true, prepared, { validatedRoots: roots, postSpawnRegistryLockOptions: options.postSpawnRegistryLockOptions, beforeSpawn({ spawned: alreadySpawned = false } = {}) {
+    const spawned = await launchTransport(request.root, updated, prompt, true, { validatedRoots: roots, postSpawnRegistryLockOptions: options.postSpawnRegistryLockOptions, beforeSpawn({ spawned: alreadySpawned = false } = {}) {
       const registryFile = path.join(request.root, "workers.json");
       let haltedAfterSpawn = null;
       updateRegistryFiles(request.root, () => {
@@ -1012,10 +838,8 @@ export async function resumeWorker(request, options = {}) {
       }
       // A review retry is recorded at delivery too; the gate reads it only against an environmental streak.
       if (request.reviewRetry) retry = recordReviewRetry(path.dirname(entry.pins.file));
-      if (updated.tools && (transport.prepareInvocation || entry.claudeSharedTools))
-        appendLog(entry.log, { type: "mono.tools", attempt: entry.attempt, mcpServers: updated.mcpServers,
-          missingMcpServers: updated.missingMcpServers, disabledMcpServers: updated.disabledMcpServers,
-          mcpToolHint: updated.mcpToolHint, toolAdditions: updated.toolAdditions });
+      if (newTool)
+        appendLog(entry.log, { type: "mono.tools", attempt: entry.attempt, toolAdditions: updated.toolAdditions });
     }, onRefusal() {
       if (change) dropTaskChange(path.dirname(entry.pins.file), change);
       if (retry) dropReviewRetry(path.dirname(entry.pins.file), retry);

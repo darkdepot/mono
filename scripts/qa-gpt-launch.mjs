@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { agentRoute, prepareAgentLaunch, prepareCodexQa, requireQaCodexLinear, runCodexQa, runCodexQaPublication } from './agent-launch.mjs';
+import { agentRoute, prepareAgentLaunch, prepareCodexQa, runCodexQa, runCodexQaPublication } from './agent-launch.mjs';
 import { deliveryTiming } from './orchestrator/command-state.mjs';
 import { helperTiming } from './timing.mjs';
 import { atomicJson, digest, processTable, readJson } from './runtime.mjs';
@@ -293,8 +293,6 @@ export async function launchGptQa(identity, options, budget) {
   const launchOptions = { role: 'qa', host: 'claude-code', delegated: true, file: options.config, expectedEngine: 'codex' };
   const route = await prepareAgentLaunch(launchOptions, {}, budget);
   const repo = fs.realpathSync(options.repo);
-  try { requireQaCodexLinear(repo); }
-  catch (error) { throw new Error(`qa (${route.model}): не опубликовано: ${error.message}`, { cause: error }); }
   const workspace = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mono-qa-gpt-'));
   const started = Date.now();
   let deadline = started + 120 * 60 * 1000;

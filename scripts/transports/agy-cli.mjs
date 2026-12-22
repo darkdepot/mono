@@ -2,9 +2,9 @@ import fs from "node:fs";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
 import { packDefaults } from "../settings.mjs";
 import { readJsonLines } from "./journal.mjs";
-import { resolveLinearPath } from "./agy-linear.mjs";
 
 const EFFORT_SUFFIX = /^(.+)-(none|low|medium|high|xhigh|max)$/u;
+// Classification only for log event reading (readingInputs), never a tool restriction.
 const READ_TOOLS = new Set(["read_file", "view_file", "grep_search", "find_by_name", "list_dir"]);
 const unavailable = reason => `unavailable: ${reason}`;
 
@@ -14,9 +14,8 @@ function knownAgyModels(models) {
   catch { return {}; }
 }
 
-// Maps Workbench-style split (model + effort, e.g. "gemini-4-neon" + "high") and agy-models fused ids
-// (e.g. "gemini-4-neon-high") into explicit CLI flags. Fusing known split-effort models lets agy echo
-// the exact tier (e.g. "gemini-4-neon-high" / "gemini-4-neon-xhigh") in its stream-json init event.
+// Passes the requested model identifier and effort directly to agy; fuses known split-effort
+// models so agy receives the matching tier without rejecting unknown or host-managed models.
 export function resolveAgyModel(model, effort, models) {
   if (typeof model !== "string" || !model.trim()) {
     throw new Error("agy-cli requires a model identifier");
@@ -25,10 +24,8 @@ export function resolveAgyModel(model, effort, models) {
   const fused = EFFORT_SUFFIX.exec(model);
   if (fused) {
     const [, baseModel, embedded] = fused;
-    if (effort != null && effort !== embedded) {
-      throw new Error(`agy-cli: model ${model} embeds effort ${embedded}, which conflicts with requested effort ${effort}`);
-    }
-    return { requestedModel: model, baseModel, effort: embedded, cliModel: model, cliEffort: embedded, fused: true };
+    const cliEffort = effort ?? embedded;
+    return { requestedModel: model, baseModel, effort: cliEffort, cliModel: model, cliEffort, fused: true };
   }
   if (effort != null && Object.hasOwn(known, model)) {
     return { requestedModel: model, baseModel: model, effort, cliModel: `${model}-${effort}`, cliEffort: effort, fused: true };
@@ -36,16 +33,8 @@ export function resolveAgyModel(model, effort, models) {
   return { requestedModel: model, baseModel: model, effort: effort ?? null, cliModel: model, cliEffort: effort ?? null, fused: false };
 }
 
-function validateRoute(route, role = "worker-default") {
-  if (route?.engine !== "antigravity" || route.provider?.id !== "google" ||
-      route.provider.endpoint !== null || route.credentialEnv !== null) {
-    throw new Error(`${role} (${route?.model ?? "unknown model"}): agy-cli requires the native Antigravity subscription route without endpoint or credentialEnv`);
-  }
-  resolveAgyModel(route.model, route.effort);
-}
-
-function environment(route, source = process.env) {
-  if (route) validateRoute(route);
+function environment(_route, source = process.env) {
+  // Never replace HOME for agy; inherit the user's normal host environment.
   const env = { ...source };
   delete env.MONO_ATTEMPT;
   delete env.MONO_AGY_PROBE_BIN;
@@ -59,7 +48,7 @@ function invocation(entry, { reportsDir, prompt, resume }) {
   );
   const args = ["--print", prompt, "--output-format", "stream-json", "--model", cliModel];
   if (cliEffort) args.push("--effort", cliEffort);
-  args.push("--dangerously-skip-permissions", "--no-server");
+  args.push("--no-server");
   if (reportsDir && reportsDir !== entry.worktree) args.push("--add-dir", reportsDir);
   const threadId = resume && entry.thread_id;
   if (threadId) args.push("--conversation", threadId);
@@ -75,13 +64,6 @@ function startIdentity(event) {
 function verifyIdentity(identity, entry) {
   if (entry.thread_id && identity.thread_id !== entry.thread_id) {
     throw new Error(`agy-cli startup conversation differs from pinned conversation: expected ${entry.thread_id}, observed ${identity.thread_id}`);
-  }
-  const { cliModel } = resolveAgyModel(
-    entry.model_launch.model_parameter,
-    entry.model_launch.effort_parameter
-  );
-  if (identity.model !== cliModel) {
-    throw new Error(`agy-cli startup model differs from requested model: ${entry.model_policy?.role ?? "worker-default"} requested ${cliModel}, observed ${identity.model ?? "none"}`);
   }
 }
 
@@ -353,10 +335,8 @@ export const agyCli = Object.freeze({
   linearWrites: true,
   correlatesReports: true,
   logLiveness: true,
-  validateRoute,
   environment,
   invocation,
-  resolveLinearPath,
   startIdentity,
   verifyIdentity,
   waitingCommand,

@@ -67,8 +67,6 @@ import { atomicJson, deliveryConfig, processStart, processStartEpoch, IDENTITY_F
 import { isStopRequested, sameStart } from "./orchestrator/stop.mjs";
 
 import { workerTransport } from "./worker-transport.mjs";
-import { loginKeepalive } from "./claude-login.mjs";
-import { recordedTargets, loginWatch, loginAdvice, enableLoginProbe } from "./login-preflight.mjs";
 
 const DEFAULT_STALL_SEC = 120;
 const MIN_STALL_SEC = 90;
@@ -201,7 +199,6 @@ function parseArgs(argv) {
 }
 
 const args = parseArgs(process.argv.slice(2));
-enableLoginProbe(); // MONO-516: the watcher is an entry point of the real CLI login probe
 const startedAt = new Date().toISOString();
 const procStart = processStart(process.pid);
 const packVersion = packLayout(runtimePackRoot()).identity().packVersion;
@@ -1487,30 +1484,6 @@ function checkStop(log, entry, report, latestPhase, nowMs) {
   emitEvent(event, log.issue, detail, `${event}:${source.file}:${source.stat.mtimeMs}:${source.stat.size}`, nowMs);
 }
 
-// Login keepalive reports go to stderr only: the stdout event vocabulary is unchanged.
-const claudeLogin = loginKeepalive({ report: result => {
-  if (result.status === "refreshed") console.error("watch-workers: Claude login refreshed");
-  else if (result.status === "failed") console.error(`watch-workers: Claude login refresh failed: ${result.reason ?? "unknown reason"}`);
-  else if (result.status === "unknown" && result.reason !== "check disabled") warnOnce(`Claude login freshness unknown: ${result.reason ?? "unknown reason"}`);
-} });
-
-// MONO-516: hourly, the logins each registered attempt recorded at launch (engine, profile, roles); one event per
-// engine/profile and change. An attempt launched before MONO-516 recorded none and is not checked.
-const LOGIN_WATCH_MS = 60 * 60 * 1000;
-const watchLogins = loginWatch({ report: (event, target, state) => emitEvent(event, "-",
-  `engine=${target.engine} profile=${target.profile}: ${loginAdvice(target, state)}`, `${event}:${target.key}:${Date.now()}`, Date.now()) });
-let loginTargetsNow = [];
-const loginCheck = loginKeepalive({ intervalMs: LOGIN_WATCH_MS, ensure: () => watchLogins(loginTargetsNow) });
-function registeredLoginTargets(registry) {
-  const targets = new Map();
-  for (const entry of Object.values(registry))
-    for (const target of recordedTargets(entry?.loginTargets)) {
-      const known = targets.get(target.key);
-      if (known) known.uses = [...new Set([...known.uses, ...target.uses])]; else targets.set(target.key, target);
-    }
-  return [...targets.values()];
-}
-
 function scan() {
   oneShotNeedsRescan = false;
   const nowMs = Date.now();
@@ -1518,11 +1491,6 @@ function scan() {
     beatAt: new Date(nowMs).toISOString(), intervalSec: args.intervalSec });
   const registrySnapshot = loadRegistry(path.join(args.root, "workers.json"));
   const registry = registrySnapshot.entries;
-  if (!args.once) claudeLogin.tick(registrySnapshot.valid && Object.keys(registry).length > 0);
-  if (!args.once && registrySnapshot.valid) {
-    try { loginTargetsNow = registeredLoginTargets(registry); } catch { loginTargetsNow = []; }
-    loginCheck.tick(loginTargetsNow.length > 0);
-  }
   const controlState = loadControlState(path.join(args.root, "control.json"));
   try {
     if (JSON.parse(fs.readFileSync(path.join(args.root, "control.json"), "utf8")).halt === true)

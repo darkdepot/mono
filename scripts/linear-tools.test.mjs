@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { linearTarget, LINEAR_READ_TOOLS as CODEX_PROBE_LINEAR_READ_TOOLS } from './codex-gpt-rights-evidence.mjs';
 import { QA_LINEAR_TOOLS } from './qa-publication.mjs';
 import {
   ALL_LINEAR_READ_TOOLS,
@@ -364,35 +363,6 @@ test('attachments, comments, rich-text writes, field selection, and call normali
   assert.equal(normOld.body, 'old hello');
 });
 
-test('codex-gpt-rights-evidence linearTarget accepts RetrieveEntities (array & windowed) and rejects incomplete comments', () => {
-  const issueUuid = '00000000-0000-4000-a000-000000000896';
-  const makeItem = (tool, payload) => ({
-    server: 'monotest', tool, status: 'completed',
-    result: { content: [{ type: 'text', text: JSON.stringify(payload) }] },
-  });
-  const okEntity = {
-    id: issueUuid, identifier: 'MON-896', entityName: 'Issue',
-    status: { id: 's1', name: 'In Progress' }, updatedAt: '2026-12-22T01:00:00Z',
-    comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: 'c1', body: 'probe' }] },
-  };
-  const res = linearTarget([makeItem('RetrieveEntities', { entities: [okEntity] })], 'MON-896');
-  assert.equal(res.comments.length, 1);
-  assert.equal(res.updatedAt, '2026-12-22T01:00:00Z');
-  // Truncated windowed comments must be rejected.
-  assert.throws(() => linearTarget([makeItem('RetrieveEntities', {
-    entities: [{ ...okEntity, comments: { page: { offset: 0, hasMore: true, totalCount: 2 }, items: [{ id: 'c1', body: 'probe' }] } }],
-  })], 'MON-896'), /incomplete comment read in RetrieveEntities/);
-  // Codex GPT rights probe read allow-list stays strictly read-only across both sets.
-  for (const name of CODEX_PROBE_LINEAR_READ_TOOLS) {
-    assert.equal(isLinearReadTool(name), true, name);
-    assert.equal(isLinearWriteTool(name), false, name);
-  }
-  // QA_LINEAR_TOOLS and WORKER_LINEAR_TOOL_NAMES stay strictly scoped (no DescribeEntityTypes).
-  assert.deepEqual([...QA_LINEAR_TOOLS], [...QA_LINEAR_TOOL_NAMES]);
-  assert.equal(QA_LINEAR_TOOLS.includes('DescribeEntityTypes'), false);
-  assert.equal(WORKER_LINEAR_TOOL_NAMES.includes('DescribeEntityTypes'), false);
-});
-
 test('regression(astra-r1 #5 & #6): strict envelope extraction, extractStrictEntityRead, and per-role generic tool restrictions', () => {
   const docUuid = '00000000-0000-4000-8000-000000000501';
   const projUuid = '00000000-0000-4000-8000-000000000502';
@@ -508,47 +478,6 @@ test('regression(astra-r3 #9): linearEffectKey preserves all issue fields while 
     linearEffectKey('mcp__linear__save_issue', { id: issueUuid, priority: 1 }),
     linearEffectKey('mcp__linear__UpdateIssue', { issue: { id: issueUuid }, priority: { type: 'Urgent' } }),
   );
-});
-
-test('regression(astra-r1 #14): codex-gpt-rights-evidence linearTarget pins single UUID, rejects trashed/conflicting entities and nested comment truncation', () => {
-  const uuid1 = '00000000-0000-4000-a000-000000000896';
-  const uuid2 = '00000000-0000-4000-a000-000000000897';
-  const makeItem = (tool, payload, args = {}) => ({
-    server: 'monotest', tool, status: 'completed', arguments: args,
-    result: { content: [{ type: 'text', text: JSON.stringify(payload) }] },
-  });
-  const issue1 = {
-    id: uuid1, identifier: 'MON-896', entityName: 'Issue', trashed: false,
-    status: { id: 's1', name: 'In Progress' }, updatedAt: '2026-12-22T01:00:00Z',
-  };
-  const issue2WithComments = {
-    id: uuid2, identifier: 'MON-896', entityName: 'Issue', trashed: false,
-    status: { id: 's1', name: 'In Progress' }, updatedAt: '2026-12-22T01:00:00Z',
-    comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: 'c1', body: 'probe' }] },
-  };
-  // Merging status from uuid1 and comments from uuid2 with same short key MON-896 MUST fail.
-  assert.throws(() => linearTarget([
-    makeItem('RetrieveEntities', { entities: [issue1] }),
-    makeItem('RetrieveEntities', { entities: [issue2WithComments] }),
-  ], 'MON-896'), /conflicting target issue UUIDs/);
-  // Trashed Issue MUST fail.
-  assert.throws(() => linearTarget([
-    makeItem('RetrieveEntities', { entities: [{ ...issue1, trashed: true, comments: [{ id: 'c1', body: 'probe' }] }] }),
-  ], 'MON-896'), /trashed or invalid target issue entity/);
-  // Nested comments.select.body.grep MUST fail.
-  assert.throws(() => linearTarget([
-    makeItem('RetrieveEntities', {
-      entities: [{ ...issue1, comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: 'c1', body: 'probe' }] } }],
-    }, { entities: [{ type: 'Issue', id: 'MON-896' }], selectByType: { Issue: { comments: { select: { body: { grep: 'probe' } } } } } }),
-  ], 'MON-896'), /truncated comment read/);
-  // Same UUID across two clean reads passes.
-  const ok = linearTarget([
-    makeItem('RetrieveEntities', { entities: [issue1] }),
-    makeItem('RetrieveEntities', { entities: [{ ...issue1, comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: 'c1', body: 'probe' }] } }] }),
-  ], 'MON-896');
-  assert.deepEqual(ok.status, { id: 's1', name: 'In Progress' });
-  assert.equal(ok.updatedAt, '2026-12-22T01:00:00Z');
-  assert.equal(ok.comments.length, 1);
 });
 
 test('regression(astra-r4 P1.1): create_project linearEffectKey normalizes addTeams/setTeams/teams into one team ID list', () => {
