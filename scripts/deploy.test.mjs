@@ -3402,7 +3402,7 @@ test('MONO-1017: failed local install never polls into or rolls back a foreign b
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
   }
 
-  // 5. Verified descendant already running as baseline; successful install restarts the same descendant with new startedAt -> confirms occurred via follows without sleeping or replaying.
+  // 5. Verified descendant already running -> local marks run superseded without reinstalling; fresh install onto a descendant confirms immediately via follows without sleeping.
   for (const releaseVerification of [true, false]) {
     const f = fixture(t, [local]);
     const g = setupLocalReleaseGit(f, { releaseVerification });
@@ -3410,10 +3410,6 @@ test('MONO-1017: failed local install never polls into or rolls back a foreign b
       g.writeGreen(g.merged);
       g.writeGreen(g.later);
     }
-    f.mutate(s => {
-      s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: T - 10_000, installing: false, restoring: false };
-      s.saved = g.later.sha;
-    });
     fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{const target=verb==='install'?${JSON.stringify(g.later.sha)}:sha;if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:target,processCommit:target,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
     await f.call('merge');
     let sleepCalls = 0;
@@ -3422,20 +3418,18 @@ test('MONO-1017: failed local install never polls into or rolls back a foreign b
       sleep: async ms => { sleepCalls += 1; f.mutate(s => { s.clock += ms; }); },
     });
     assert.equal(res.state, 'proven', res.reason);
-    assert.equal(sleepCalls, 0, `descendant restart (releaseVerification=${releaseVerification}) must confirm immediately`);
+    assert.equal(sleepCalls, 0, `descendant install (releaseVerification=${releaseVerification}) must confirm immediately`);
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
     const retry = await f.call('local');
     assert.equal(retry.state, 'proven', retry.reason);
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1, 'retry must not replay install');
   }
 
-  // 6. GitHub Compare 503 during descendant restart with releaseVerification=false stays unknown (never returns not-executed or replays install on retry).
+  // 6. GitHub Compare 503 during descendant install with releaseVerification=false stays unknown (never returns not-executed or replays install on retry).
   {
     const f = fixture(t, [local]);
     const g = setupLocalReleaseGit(f, { releaseVerification: false });
     f.mutate(s => {
-      s.local = { copyCommit: g.later.sha, processCommit: g.later.sha, startedAt: T - 10_000, installing: false, restoring: false };
-      s.saved = g.later.sha;
       s.compareError = 'HTTP 503: compare unavailable';
     });
     fs.writeFileSync(path.join(f.root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{const target=verb==='install'?${JSON.stringify(g.later.sha)}:sha;if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:target,processCommit:target,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
@@ -4308,7 +4302,7 @@ test('MONO-1103: kind none and ordinary pack close immediately on merge and skip
     assert.equal(f.read().calls.some(c => c.some(a => String(a).includes(`/commits/${M}/check-runs`))), false,
       'duplicate post-merge check-runs read on M is skipped');
 
-    // PR #2 merges while M push CI is still pending on GitHub: tip M is already verified by run1.
+    // PR #2 merges while M push CI is still pending on GitHub: tip M is re-read (pending, not red) and PR-CI verification is reused without blocking.
     f.mutate(s => {
       s.head = F; s.merge = FM; s.merged = false; s.calls = [];
       s.checks[0].checkSuite.commit.oid = F;
@@ -4318,8 +4312,6 @@ test('MONO-1103: kind none and ordinary pack close immediately on merge and skip
     assert.equal(merged2.state, 'merged');
     assert.equal(merged2.closed, true);
     assert.equal(merged2.outcome, 'влито, ждёт выпуска');
-    assert.equal(f.read().calls.some(c => c.some(a => String(a).includes(`/commits/${M}/check-runs`))), false,
-      'pre-merge tip check-runs on already-verified M is skipped');
     assert.equal(f.read().calls.some(c => c.some(a => String(a).includes(`/commits/${FM}/check-runs`))), false,
       'post-merge check-runs on identical-tree FM is skipped');
   }
@@ -4352,5 +4344,230 @@ test('MONO-1103: kind none and ordinary pack close immediately on merge and skip
     assert.ok(f.savedRun().closedAt);
     const retired = retire(f, 1, 'closeout');
     assert.equal(retired.status, 0, retired.stdout + retired.stderr);
+  }
+});
+
+test('MONO-1103 Astra blocker 1: late local A or prove A does not downgrade over newer installed/proven descendant B', async t => {
+  // 1a. Local: A and B both merged, B installs FM first; late `local A` marks A superseded by FM and never runs install M.
+  {
+    const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [local]);
+    f.mutate(s => {
+      s.main = OLD; s.advanceMainOnMerge = true;
+      s.comparisons[`${M}...${FM}`] = { status: 'ahead', files: [] };
+      s.prs = { 1: { head: H, merge: M, merged: false }, 2: { head: F, merge: FM, merged: false } };
+    });
+    const reqA = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
+    const reqB = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
+    const setActive = (prNum, head, merge) => f.mutate(s => {
+      s.head = head; s.merge = merge; s.merged = s.prs[prNum].merged;
+      s.checks[0].checkSuite.commit.oid = head;
+      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock - 1000).toISOString() }];
+    });
+
+    setActive(1, H, M);
+    assert.equal((await f.call('merge', reqA)).state, 'merged');
+    setActive(2, F, FM);
+    assert.equal((await f.call('merge', reqB)).state, 'merged');
+
+    assert.equal((await f.call('local', reqB)).state, 'proven');
+    assert.equal(f.read().local.processCommit, FM);
+    const installsAfterB = f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length;
+    assert.equal(installsAfterB, 1);
+
+    // Late `local A` must NOT reinstall older M; marks A superseded by FM.
+    const resA = await f.call('local', reqA);
+    assert.equal(resA.state, 'proven');
+    assert.equal(resA.supersededBy, FM);
+    assert.equal(f.read().local.processCommit, FM, 'host stays on newer descendant FM');
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, installsAfterB, 'must not call install for older A');
+    assert.equal(readJson(path.join(f.root, 'landing/deploy', `${H}.json`)).targets[0].supersededBy, FM);
+  }
+
+  // 1b. Web prove: B already proved descendant FM; late `prove A` marks A superseded by FM without POST retry.
+  {
+    const f = fixture(t, [web]);
+    f.mutate(s => {
+      s.main = OLD; s.advanceMainOnMerge = true;
+      s.comparisons[`${M}...${FM}`] = { status: 'ahead', files: [] };
+      s.deployments.depB = { ...s.deployments.new, id: 'depB', url: 'depb.vercel.app', meta: { githubCommitSha: FM }, gitSource: { sha: FM } };
+      s.prs = { 1: { head: H, merge: M, merged: false }, 2: { head: F, merge: FM, merged: false } };
+    });
+    const reqA = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
+    const reqB = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
+    const setActive = (prNum, head, merge) => f.mutate(s => {
+      s.head = head; s.merge = merge; s.merged = s.prs[prNum].merged;
+      s.checks[0].checkSuite.commit.oid = head;
+      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock - 1000).toISOString() }];
+    });
+
+    setActive(1, H, M);
+    await f.call('merge', reqA);
+    setActive(2, F, FM);
+    await f.call('merge', reqB);
+    f.mutate(s => { s.domain = s.deployments.depB; s.project.latestDeployments = [s.deployments.depB]; });
+    assert.equal((await f.call('prove', reqB)).state, 'proven');
+
+    const resA = await f.call('prove', reqA);
+    assert.equal(resA.state, 'proven');
+    assert.equal(resA.supersededBy, FM);
+    assert.equal(f.read().calls.filter(c => c[0] === 'vercel' && c.includes('POST')).length, 0);
+  }
+});
+
+test('MONO-1103 Astra blocker 2: rollback acts only on its own live commit and never overwrites another run rollback record', async t => {
+  const f = fixture(t, [web]);
+  f.mutate(s => {
+    s.main = OLD; s.advanceMainOnMerge = true;
+    s.comparisons[`${M}...${FM}`] = { status: 'ahead', files: [] };
+    s.deployments.depA = { ...s.deployments.new, id: 'depA', url: 'depa.vercel.app', meta: { githubCommitSha: M }, gitSource: { sha: M } };
+    s.deployments.depB = { ...s.deployments.new, id: 'depB', url: 'depb.vercel.app', meta: { githubCommitSha: FM }, gitSource: { sha: FM } };
+    s.prs = { 1: { head: H, merge: M, merged: false }, 2: { head: F, merge: FM, merged: false } };
+  });
+  const reqA = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
+  const reqB = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
+  const setActive = (prNum, head, merge) => f.mutate(s => {
+    s.head = head; s.merge = merge; s.merged = s.prs[prNum].merged;
+    s.checks[0].checkSuite.commit.oid = head;
+    s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock - 1000).toISOString() }];
+  });
+
+  // A merges and proves depA (baseline: old).
+  setActive(1, H, M);
+  await f.call('merge', reqA);
+  f.mutate(s => { s.domain = s.deployments.depA; s.project.latestDeployments = [s.deployments.depA]; });
+  await f.call('prove', reqA);
+  // Record red checks on depA as if A had also seen failures before B landed.
+  f.mutate(s => { s.health = 1; });
+  await f.call('prove', reqA);
+  f.mutate(s => { s.health = 0; });
+  await f.call('check', { ...reqA, kind: 'quick', result: 'red', id: 'depA', surface: 'browser', attempt: 1, url: 'https://depa.vercel.app' });
+  await f.call('check', { ...reqA, kind: 'quick', result: 'red', id: 'depA', surface: 'browser', attempt: 2, url: 'https://depa.vercel.app' });
+  await f.call('check', { ...reqA, kind: 'quick', result: 'green', id: 'old', surface: 'browser', attempt: 1, url: 'https://old.vercel.app' });
+
+  // B merges (baseline: depA), proves depB, fails checks, and rolls back B -> depA with repair Issue MONO-999.
+  setActive(2, F, FM);
+  await f.call('merge', reqB);
+  f.mutate(s => { s.domain = s.deployments.depB; s.project.latestDeployments = [s.deployments.depB]; s.health = 1; });
+  await f.call('prove', reqB);
+  f.mutate(s => { s.health = 0; });
+  await f.call('check', { ...reqB, kind: 'quick', result: 'red', id: 'depB', surface: 'browser', attempt: 1, url: 'https://depb.vercel.app' });
+  await f.call('check', { ...reqB, kind: 'quick', result: 'red', id: 'depB', surface: 'browser', attempt: 2, url: 'https://depb.vercel.app' });
+  await f.call('check', { ...reqB, kind: 'quick', result: 'green', id: 'depA', surface: 'browser', attempt: 1, url: 'https://depa.vercel.app' });
+  const rbB = await f.call('rollback', { ...reqB, repairIssue: 'MONO-999' });
+  assert.equal(rbB.outcome, 'откатили');
+  assert.equal(f.read().domain.id, 'depA');
+  const rbBefore = readJson(f.rbFile());
+  assert.equal(rbBefore.head, F);
+  assert.equal(rbBefore.issue, 'MONO-999');
+
+  // Now run A tries to roll back depA -> old: must refuse without rolling back or overwriting B's rollback record.
+  const rollbacksBefore = f.read().calls.filter(c => c[0] === 'vercel' && c[1] === 'rollback').length;
+  await assert.rejects(f.call('rollback', { ...reqA, repairIssue: 'MONO-888' }), /rollback record belongs to another run/);
+  assert.equal(f.read().domain.id, 'depA', 'production stays on depA');
+  assert.equal(f.read().calls.filter(c => c[0] === 'vercel' && c[1] === 'rollback').length, rollbacksBefore);
+  assert.deepEqual(readJson(f.rbFile()), rbBefore, 'B rollback record and repair Issue must remain intact');
+
+  // Also verify rollback refuses when live commit differs from the run's own commit (e.g. A superseded by B on depB).
+  fs.unlinkSync(f.rbFile());
+  f.mutate(s => { s.domain = s.deployments.depB; });
+  f.editRun(r => { r.targets[0].proof = f.read().deployments.depB; });
+  await f.call('check', { ...reqA, kind: 'scenario', result: 'red', id: 'depB', surface: 'browser', attempt: 1, url: 'https://depb.vercel.app' });
+  await f.call('check', { ...reqA, kind: 'scenario', result: 'red', id: 'depB', surface: 'browser', attempt: 2, url: 'https://depb.vercel.app' });
+  await f.call('check', { ...reqA, kind: 'scenario', result: 'green', id: 'old', surface: 'browser', attempt: 1, url: 'https://old.vercel.app' });
+  const stoppedForeign = await f.call('rollback', reqA);
+  assert.equal(stoppedForeign.state, 'stopped');
+  assert.match(stoppedForeign.reason, /production version changed; refuse rollback/);
+  assert.equal(f.read().domain.id, 'depB');
+});
+
+test('MONO-1103 Astra blocker 3: stale green validate from a failed merge attempt is never reused on retry when validate turns red or skipped', async t => {
+  const TREE1 = '1'.repeat(40);
+  const f = fixture(t, [{ kind: 'pack' }]);
+  guarded(f, 600);
+  f.mutate(s => {
+    s.main = OLD; s.advanceMainOnMerge = true;
+    s.landingBySha = { [OLD]: 'green', [M]: 'red' };
+    s.commitTrees = { [H]: TREE1, [M]: TREE1 };
+    s.mergeFail = true;
+  });
+
+  // Attempt 1: validate is green, gh pr merge fails -> run saved on disk must NOT retain stale prValidationCheck.
+  await assert.rejects(f.call('merge'), /merge refused/);
+  assert.equal(f.read().merged, false);
+  assert.equal(f.savedRun().prValidationCheck, undefined);
+
+  // Case 3a: On retry validate is red -> merge itself refuses without reusing attempt 1's green validate.
+  f.mutate(s => { s.checks[0].conclusion = 'FAILURE'; });
+  await assert.rejects(f.call('merge'), /checks unfinished or red/);
+  assert.equal(f.read().merged, false);
+
+  // Case 3b: On retry validate concludes NEUTRAL (passes PR check gate, not SUCCESS) -> merge succeeds but MUST run landingCheck on M (not verifiedByPrCi!).
+  f.mutate(s => { s.checks[0].conclusion = 'NEUTRAL'; });
+  const res = await f.call('merge');
+  assert.equal(res.state, 'waiting-validation', 'must not reuse stale green validate for verifiedByPrCi');
+  assert.equal(f.savedRun().landing.verifiedByPrCi, undefined);
+  assert.equal(f.savedRun().landing.code, 1);
+});
+
+test('MONO-1103 Astra blocker 4: red CI rerun on main invalidates cached main verification even after prior green landing', async t => {
+  const TREE1 = '1'.repeat(40), TREE2 = '2'.repeat(40), TREE3 = '3'.repeat(40);
+  const f = fixture(t, [{ kind: 'pack' }]);
+  guarded(f, 600);
+  f.mutate(s => {
+    s.main = OLD; s.advanceMainOnMerge = true;
+    s.landingBySha = { [OLD]: 'green', [M]: 'green', [FM]: 'green' };
+    // Different PR and main trees on PR #1 so M is verified by main CI (not verifiedByPrCi).
+    s.commitTrees = { [H]: TREE1, [M]: TREE2, [F]: TREE3, [FM]: TREE3 };
+    s.prs = { 1: { head: H, merge: M, merged: false }, 2: { head: F, merge: FM, merged: false } };
+  });
+  const req1 = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
+  const req2 = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
+
+  const merged1 = await f.call('merge', req1);
+  assert.equal(merged1.state, 'merged');
+  assert.equal(readJson(path.join(f.root, 'landing/deploy', `${H}.json`)).landing.code, 0);
+
+  // A CI rerun on main commit M goes RED after PR #1 closed.
+  f.mutate(s => {
+    s.landingBySha[M] = 'red';
+    s.head = F; s.merge = FM; s.merged = false;
+    s.checks[0].checkSuite.commit.oid = F;
+    s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock - 1000).toISOString() }];
+  });
+
+  // PR #2 MUST re-read live check-runs on M and refuse to merge over the red rerun!
+  await assert.rejects(f.call('merge', req2), /landing tip is red; corrective authorization required/);
+  assert.equal(f.read().prs[2].merged, false);
+});
+
+test('MONO-1103 Astra blocker 5: manual release with targets pack+none stays open on explicit packRelease and waiting packResult', async t => {
+  // 5a. Merged without packRelease, then outcome called with packRelease:true + waiting packResult -> reopens and stays open.
+  {
+    const f = fixture(t, [{ kind: 'pack' }, none]);
+    const merged = await f.call('merge');
+    assert.equal(merged.state, 'merged');
+    assert.equal(merged.closed, true);
+    const out = await f.call('outcome', {
+      packRelease: true,
+      packResult: { outcome: 'waiting', places: [{ place: 'p', verified: false, expected: '1.0.0', actual: '0.9.0' }], holders: [{ pid: 123, reason: 'active' }] },
+    });
+    assert.equal(out.state, 'waiting');
+    assert.equal(out.open, true);
+    assert.equal(out.outcome, null);
+    assert.equal(f.savedRun().closedAt, undefined, 'manual pack+none release with waiting packResult must stay open');
+  }
+
+  // 5b. Merged with explicit packRelease:true on pack+none -> never auto-closes on merge, and bare outcome stops without closing.
+  {
+    const f = fixture(t, [{ kind: 'pack' }, none]);
+    const merged = await f.call('merge', { packRelease: true });
+    assert.equal(merged.state, 'merged');
+    assert.equal(merged.closed, undefined);
+    assert.equal(f.savedRun().closedAt, undefined, 'explicit packRelease must not auto-close on merge');
+    const bare = await f.call('outcome');
+    assert.equal(bare.state, 'stopped');
+    assert.equal(bare.open, true);
+    assert.equal(f.savedRun().closedAt, undefined);
   }
 });

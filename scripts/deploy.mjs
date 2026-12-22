@@ -17,7 +17,7 @@ import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
 import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
-import { check as landingCheck } from './orchestrator/landing-guard.mjs';
+import { check as landingCheck, readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
 import { commandFlags, allowedFlags, registryEntry, confirmedShip, retireState, effectivePins, attemptDeployContext } from './orchestrator/command-state.mjs';
 import { checkStandaloneWorktree } from './orchestrator/retire.mjs';
 import { measureChangeSize, measureChangeSizeFromPrFiles, formatSizeLine, attributePathsFor, exclusionCategory } from './change-size.mjs';
@@ -412,9 +412,38 @@ export async function runDeploy(command, request, clock = {}) {
     const canAutoClose = (targetRun, landingReady) => !targetRun.closedAt
       && landingReady
       && !targetRun.release
+      && !isPackRelease()
+      && !request.packResult
       && targetRun.targets.length > 0
-      && targetRun.targets.every(target => target.recipe.kind === 'none' || (target.recipe.kind === 'pack' && !isPackRelease()));
+      && targetRun.targets.every(target => target.recipe.kind === 'none' || target.recipe.kind === 'pack');
     const follows = (base, actual) => SHA.test(actual ?? '') && (actual === base || ['identical', 'ahead'].includes(gh(`repos/${run?.repo ?? request.repo}/compare/${base}...${actual}`).status));
+    const isDescendantCommit = (base, tip) => {
+      if (!SHA.test(base ?? '') || !SHA.test(tip ?? '') || base === tip) return false;
+      if (isGitRepo()) {
+        try {
+          const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+          cli('git', ['merge-base', '--is-ancestor', base, tip], { cwd: request.worktree, env, stdio: ['ignore', 'ignore', 'ignore'] });
+          return true;
+        } catch (error) {
+          if (error?.status === 1) return false;
+        }
+      }
+      return follows(base, tip);
+    };
+    const provenDescendantOnTarget = (targetKey, kind, baseSha) => {
+      for (const file of filesIn(path.dirname(runFile))) {
+        if (file === runFile) continue;
+        const row = readJson(file);
+        if (!row || row.head === run?.head || row.repo !== (run?.repo ?? request.repo) || row.supersededBy) continue;
+        const match = (row.targets ?? []).find(t => t.key === targetKey && t.proof && !t.rolledBack && !t.failed);
+        if (!match) continue;
+        const proofSha = kind === 'vercel' ? commit(match.proof) : match.proof.id;
+        if (SHA.test(proofSha ?? '') && proofSha !== baseSha && isDescendantCommit(baseSha, proofSha)) {
+          return { sha: proofSha, proof: match.proof, head: row.head, issue: row.issue };
+        }
+      }
+      return null;
+    };
     const readGuardRecord = sha => {
       const file = path.join(request.root, 'landing/guard', `${sha}.json`);
       return fs.existsSync(file) ? readJson(file) : null;
@@ -513,6 +542,7 @@ export async function runDeploy(command, request, clock = {}) {
       // MONO-532 (R9): a merge without the tester carries its line (по запросу, ещё не настроен, не подключён) to the closeout.
       let testerLine = null;
       let files = null;
+      let prValidationGreen = false;
       // The landing work after a confirmed merge (pack install record, main check) is done on every path to success.
       const finish = async () => {
         confirmMerge();
@@ -540,7 +570,7 @@ export async function runDeploy(command, request, clock = {}) {
         if (config.landing?.validation) {
           const validationCheck = config.landing.validation.check;
           let verifiedByPrCi = false;
-          if (run.prValidationCheck === validationCheck && !readGuardRecord(run.merge)?.lastResult) {
+          if (prValidationGreen && !readGuardRecord(run.merge)?.lastResult) {
             const headTree = readCommitTree(request.head);
             const mergeTree = headTree ? readCommitTree(run.merge) : null;
             if (headTree && mergeTree && headTree === mergeTree) {
@@ -551,6 +581,7 @@ export async function runDeploy(command, request, clock = {}) {
                 sha: run.merge,
                 check: validationCheck,
                 tree: mergeTree,
+                conclusion: 'pr-ci-tree',
                 verifiedByPrCi: true,
               };
               verifiedByPrCi = true;
@@ -558,6 +589,9 @@ export async function runDeploy(command, request, clock = {}) {
           }
           if (!verifiedByPrCi) {
             run.landing = await landingCheck({ root: request.root, repo: request.repo, sha: run.merge, config: request.config });
+            if (run.landing?.reason?.startsWith('completed/')) {
+              run.landing = { ...run.landing, conclusion: run.landing.reason.slice('completed/'.length) };
+            }
           }
           corrected = verifiedCorrectiveLanding(run);
           persist();
@@ -566,8 +600,7 @@ export async function runDeploy(command, request, clock = {}) {
         if (canAutoClose(run, landingReady)) {
           run.outcome = buildAutoCloseOutcome(run, corrected);
           run.closedAt = now();
-          if (run.targets.some(target => target.recipe.kind === 'none')) run.autoClosed = 'none';
-          else if (run.targets.every(target => target.recipe.kind === 'pack')) run.autoClosed = 'pack';
+          run.autoClosed = true;
           persist();
         }
         return { state: run.landing && run.landing.code !== 0 && !corrected ? 'waiting-validation' : 'merged', head: run.head, merge: run.merge, landing: run.landing,
@@ -668,6 +701,7 @@ export async function runDeploy(command, request, clock = {}) {
         }
       }
       if (!run.release && isPackRelease()) run.release = true;
+      delete run.prValidationCheck;
       const keepQaAdmission = snapshot => {
         run.qaAdmission = { shipCertificate: request.certificate, state: qaGateBasis(request.root, request.issue, snapshot) };
       };
@@ -699,9 +733,28 @@ export async function runDeploy(command, request, clock = {}) {
         const afkWebTargets = request.afk ? run.targets.filter(target => target.recipe.kind === 'vercel') : [];
         if (config.landing?.validation) {
           const tip = gh(`repos/${request.repo}/commits/main`).sha;
+          const validationCheck = config.landing.validation.check;
           const existingGuard = readGuardRecord(tip);
-          const tipVerified = existingGuard?.lastResult?.code !== 1
-            && runs.some(({ row }) => row.repo === request.repo && row.merge === tip && row.landing?.code === 0 && row.landing.sha === tip);
+          const cachedTipRun = existingGuard?.lastResult?.code !== 1
+            ? runs.find(({ row }) => row.repo === request.repo && row.merge === tip
+                && row.landing?.code === 0 && row.landing.sha === tip
+                && (row.landing.check ?? validationCheck) === validationCheck)?.row ?? null
+            : null;
+          let tipVerified = false;
+          if (cachedTipRun) {
+            let liveEval = null;
+            try { liveEval = evaluateNamedCheckRuns(readCommitCheckRuns(request.repo, tip), validationCheck); }
+            catch { liveEval = null; }
+            if (liveEval) {
+              const liveConclusion = liveEval.state === 'completed' ? liveEval.conclusion : liveEval.state;
+              const cachedConclusion = cachedTipRun.landing.conclusion ?? (cachedTipRun.landing.verifiedByPrCi ? 'pr-ci-tree' : 'success');
+              if (cachedTipRun.landing.verifiedByPrCi === true) {
+                tipVerified = liveConclusion === 'absent' || liveConclusion === 'pending' || liveConclusion === 'success';
+              } else {
+                tipVerified = liveEval.state === 'completed' && liveConclusion === 'success' && cachedConclusion === 'success';
+              }
+            }
+          }
           if (tipVerified) {
             delete run.correctiveFor;
           } else {
@@ -747,13 +800,21 @@ export async function runDeploy(command, request, clock = {}) {
         const prData = { snapshot, ...publications };
         const refusal = mergeRemarkRefusal(prData, request, binding, entry, bots);
         need(!refusal, refusal);
-        if (config.landing?.validation?.check && snapshot.checks.some(check =>
-          checkName(check) === config.landing.validation.check
-          && check.head === request.head
-          && (check.__typename === 'StatusContext'
-            ? check.state === 'SUCCESS'
-            : check.status === 'COMPLETED' && check.conclusion === 'SUCCESS'))) {
-          run.prValidationCheck = config.landing.validation.check;
+        prValidationGreen = false;
+        if (config.landing?.validation?.check) {
+          const matching = snapshot.checks.filter(check =>
+            checkName(check) === config.landing.validation.check && check.head === request.head);
+          const anyPending = matching.some(check =>
+            check.__typename === 'StatusContext' ? check.state === 'PENDING' : check.status !== 'COMPLETED');
+          if (matching.length > 0 && !anyPending) {
+            const checkTs = check => Date.parse(check.completedAt ?? check.createdAt ?? check.startedAt ?? '') || 0;
+            const checkSuccess = check => check.__typename === 'StatusContext'
+              ? check.state === 'SUCCESS'
+              : check.status === 'COMPLETED' && check.conclusion === 'SUCCESS';
+            const maxTs = Math.max(...matching.map(checkTs));
+            const latestChecks = matching.filter(check => checkTs(check) === maxTs);
+            prValidationGreen = latestChecks.every(checkSuccess);
+          }
         }
         if (afkWebTargets.some(target => !browserReady(target))) return browserWait;
         // MONO-529 (finding 6): QA is read again right before the merge; a pass started or settled on this SHA since the
@@ -812,15 +873,19 @@ export async function runDeploy(command, request, clock = {}) {
     }
     // MONO-529: a gate.json recorded again after the closeout (a repaired backfill) still reaches the closed outcome.
     // An ungated outcome is read again: an on-request pass finished after the closeout still brings its lists.
-    const upgradingNone = run.autoClosed === 'none'
+    const hasNoneTarget = run.targets.some(t => t.recipe.kind === 'none');
+    const hasPackTarget = run.targets.some(t => t.recipe.kind === 'pack');
+    const isAutoClosed = Boolean(run.autoClosed);
+    const upgradingNone = isAutoClosed && hasNoneTarget
       && ((command === 'check' && request.surface === 'none') || (command === 'outcome' && run.noneCheckRecorded));
-    const upgradingPack = run.autoClosed === 'pack' && command === 'outcome' && Boolean(request.packResult);
+    const upgradingPack = isAutoClosed && hasPackTarget
+      && command === 'outcome' && (Boolean(request.packResult) || request.packRelease === true);
     if (upgradingPack) {
       delete run.closedAt; delete run.outcome; delete run.autoClosed; run.release = true; persist();
     }
     if (run.closedAt && !upgradingNone) {
       if (command === 'outcome') {
-        if (run.autoClosed === 'pack') { delete run.autoClosed; persist(); }
+        if (run.autoClosed) { delete run.autoClosed; persist(); }
         refreshUngated();
       }
       if (run.outcome?.qa && run.outcome.qa.state !== 'not-connected') return { state: 'closed', ...run.outcome };
@@ -956,11 +1021,21 @@ export async function runDeploy(command, request, clock = {}) {
         catch (error) { target.unread = error.message; persist(); return { state: 'unverified', outcome: 'выкатили, не проверено', versionProven: false }; }
         if (ready(d) && follows(deploySha, commit(d))) {
           delete target.unread; delete target.failed; target.proof = d;
+          if (!repair && commit(d) !== deploySha) target.supersededBy = commit(d);
           if (run.stop?.target === target.key && !run.stop.browser) delete run.stop;
           if (repair) { rb.deployment = d; save(rollbackFile(target), rb); }
           persist();
           if (!repair) quick(target, url(target.recipe.domain));
-          return { state: repair ? 'repair-ready' : 'proven', id: d.id, url: url(d.url) };
+          return { state: repair ? 'repair-ready' : 'proven', id: d.id, url: url(d.url), ...(target.supersededBy ? { supersededBy: target.supersededBy } : {}) };
+        }
+        if (!repair && !rb && !run.intents[`${target.key}:retry`]) {
+          const provenDesc = provenDescendantOnTarget(target.key, 'vercel', deploySha);
+          if (provenDesc) {
+            delete target.unread; delete target.failed; target.proof = provenDesc.proof; target.supersededBy = provenDesc.sha;
+            if (run.stop?.target === target.key && !run.stop.browser) delete run.stop;
+            persist();
+            return { state: 'proven', id: provenDesc.proof.id, url: url(provenDesc.proof.url), supersededBy: provenDesc.sha };
+          }
         }
         const repeated = run.intents[`${target.key}:retry`];
         const deadline = repeated ? repeated.at + 600_000 : initialDeadline;
@@ -997,7 +1072,7 @@ export async function runDeploy(command, request, clock = {}) {
       if (request.result === 'unavailable') need(request.reason && request.who, 'unavailable check needs reason and who');
       need(!currentChecks(target).some(check => check.id === request.id && check.kind === request.kind && check.surface === surface && check.attempt === request.attempt && check.result !== 'unavailable'), 'check attempt already recorded');
       target.checks.push({ id: request.id, url: request.url, kind: request.kind, result: request.result, reason: request.reason, who: request.who, browserAvailable: available || undefined, blockedBy: request.blockedBy, observed: request.observed, release: request.release, attempt: request.attempt, surface, at: now() });
-      if (surface === 'none' && run.autoClosed === 'none') run.noneCheckRecorded = true;
+      if (surface === 'none' && run.autoClosed) run.noneCheckRecorded = true;
       if ((request.result !== 'unavailable' || available) && run.stop?.browser && !browserMissing(target)) delete run.stop;
       persist();
       if (surface === 'browser' && request.result === 'unavailable' && !available) return stopped(request.reason, target, true);
@@ -1009,14 +1084,18 @@ export async function runDeploy(command, request, clock = {}) {
       const id = (target.rollbackFrom ?? target.proof).id;
       const failing = ['quick', 'scenario'].filter(kind => (kind === 'scenario' || latest(target, id, 'domain', kind)?.result === 'red') && [1, 2].every(attempt => target.checks.some(check => check.id === id && check.surface === 'browser' && check.kind === kind && check.attempt === attempt && check.result === 'red')) && latest(target, target.baseline.id, 'browser', kind)?.result === 'green');
       need(failing.length, 'rollback requires browser red twice on new and green on recorded rollback target');
+      const existingRb = rollback(target);
+      need(!existingRb || existingRb.head === run.head, 'product on rollback; rollback record belongs to another run');
       try {
         const before = target.rollbackFrom ?? target.proof;
         if (!run.intents[`${target.key}:rollback`]) {
           const current = domain(target);
-          need(ready(current) && current.id === before.id, 'production version changed; refuse rollback');
+          need(ready(current) && current.id === before.id && commit(current) === deploySha, 'production version changed; refuse rollback');
         }
         target.rollbackFrom = before; persist(); await webAction('rollback', target.baseline);
         health(target); await flagMatches(target, false);
+        const currentRb = rollback(target);
+        need(!currentRb || currentRb.head === run.head, 'product on rollback; rollback record belongs to another run');
         save(rollbackFile(target), { head: run.head, issue: request.repairIssue ?? null, rollback: target.baseline, before, phase: 'rolled-back', fix: null });
         followup(target, 'production rolled back; create repair Issue with Прод на откате label');
         target.rolledBack = true; delete run.stop; persist(); return { state: 'rolled-back', outcome: 'откатили' };
@@ -1144,7 +1223,12 @@ export async function runDeploy(command, request, clock = {}) {
       };
       const restore = async (before, stopReason = null, unverifiedCommit = null) => {
         const destination = repairRun?.rollback ?? target.baseline;
-        if (!run.intents[`${target.key}:restore`]) { const s = current(); need(s.copyCommit === before.copyCommit && s.processCommit === before.processCommit, 'локальная версия изменилась; откат не делаю'); }
+        const activeRb = rollback(target);
+        need(!activeRb || activeRb.head === run.head || repairRun, 'product on rollback; rollback record belongs to another run');
+        if (!run.intents[`${target.key}:restore`]) {
+          const s = current();
+          need(s.copyCommit === before.copyCommit && s.processCommit === before.processCommit, 'локальная версия изменилась; откат не делаю');
+        }
         target.restoreFrom = before;
         if (stopReason) target.restoreStopReason = stopReason;
         if (unverifiedCommit) target.restoreUnverifiedCommit = unverifiedCommit;
@@ -1154,7 +1238,9 @@ export async function runDeploy(command, request, clock = {}) {
         need(live.copyCommit === destination.processCommit && live.processCommit === destination.processCommit && !live.installing && !live.restoring,
           'локальная версия изменилась после отката; доказательство отката не подтверждено');
         proveProcess(live); health(target);
-        if (!rb) save(rollbackFile(target), { head: run.head, issue: request.repairIssue ?? null, rollback: destination, before, fix: null, phase: 'rolled-back' });
+        const currentRb = rollback(target);
+        need(!currentRb || currentRb.head === run.head || repairRun, 'product on rollback; rollback record belongs to another run');
+        if (!currentRb) save(rollbackFile(target), { head: run.head, issue: request.repairIssue ?? null, rollback: destination, before, fix: null, phase: 'rolled-back' });
         target.rolledBack = true;
         const reason = stopReason ?? target.restoreStopReason ?? null;
         if (reason) return stopped(reason, target);
@@ -1219,8 +1305,28 @@ export async function runDeploy(command, request, clock = {}) {
         const pendingInstall = run.intents[`${target.key}:install`];
         const liveBeforeInstall = current();
         let alreadySatisfied = false;
-        if (corrected && !pendingInstall && !repairRun && !rb && !liveBeforeInstall.installing && !liveBeforeInstall.restoring && liveBeforeInstall.copyCommit === liveBeforeInstall.processCommit) {
-          alreadySatisfied = follows(desired, liveBeforeInstall.copyCommit);
+        let supersededBy = null;
+        if (!pendingInstall && !repairRun && !rb) {
+          if (!liveBeforeInstall.installing && !liveBeforeInstall.restoring && liveBeforeInstall.copyCommit === liveBeforeInstall.processCommit) {
+            if (corrected) {
+              alreadySatisfied = follows(desired, liveBeforeInstall.copyCommit);
+            } else if (liveBeforeInstall.copyCommit !== desired) {
+              alreadySatisfied = isDescendantCommit(desired, liveBeforeInstall.copyCommit);
+            }
+            if (alreadySatisfied && liveBeforeInstall.copyCommit !== desired) {
+              supersededBy = liveBeforeInstall.copyCommit;
+            }
+          }
+          if (!alreadySatisfied) {
+            const provenDesc = provenDescendantOnTarget(target.key, 'local', desired);
+            if (provenDesc) {
+              target.proof = provenDesc.proof;
+              target.supersededBy = provenDesc.sha;
+              if (run.stop?.target === target.key) delete run.stop;
+              persist();
+              return { state: 'proven', supersededBy: provenDesc.sha };
+            }
+          }
         }
         let installed;
         if (alreadySatisfied) {
@@ -1245,6 +1351,7 @@ export async function runDeploy(command, request, clock = {}) {
         }
         const s = current();
         const installedByThisRun = !alreadySatisfied && !target.proof && s.copyCommit === installed.copyCommit && s.processCommit === installed.processCommit;
+        const liveIsSuperseded = !repairRun && !installedByThisRun && s.copyCommit === s.processCommit && s.copyCommit !== desired && isDescendantCommit(desired, s.copyCommit);
         const splitBrain = s.copyCommit !== s.processCommit;
         let checkRelease = verifyRequired;
         let configReadError = null;
@@ -1282,15 +1389,16 @@ export async function runDeploy(command, request, clock = {}) {
           const scenario = latest(target, target.proof.id, 'local', 'scenario');
           if (scenario?.result === 'red') {
             const twice = [1, 2].every(attempt => currentChecks(target).some(c => c.id === target.proof.id && c.surface === 'local' && c.kind === 'scenario' && c.result === 'red' && c.attempt === attempt));
-            if (twice) return alreadySatisfied ? stopped('сценарий на уже установленной локальной версии красный; чужую установку не откатываю', target) : await restore(s);
+            if (twice) return (alreadySatisfied || liveIsSuperseded) ? stopped('сценарий на уже установленной локальной версии красный; чужую установку не откатываю', target) : await restore(s);
             return { state: 'awaiting-local-scenario-repeat', outcome: null };
           }
           if (repairRun && scenario?.result !== 'green') return { state: 'awaiting-local-scenario', outcome: null };
           if (repairRun) archive(target); target.returned = !!repairRun;
+          if (supersededBy || liveIsSuperseded) target.supersededBy = supersededBy ?? s.copyCommit;
           if (run.stop?.target === target.key) delete run.stop;
-          persist(); return { state: 'proven' };
+          persist(); return { state: 'proven', ...(target.supersededBy ? { supersededBy: target.supersededBy } : {}) };
         }
-        return alreadySatisfied ? stopped('локальная версия уже установлена, но health-check красный; чужую установку не откатываю', target) : await restore(s);
+        return (alreadySatisfied || liveIsSuperseded) ? stopped('локальная версия уже установлена, но health-check красный; чужую установку не откатываю', target) : await restore(s);
       } catch (error) { return actionFailure(error); }
     }
     if (command === 'outcome') {
@@ -1479,8 +1587,10 @@ export async function runDeploy(command, request, clock = {}) {
     const run = readJson(runFile), logged = phase(run);
     need(run.merge === result.merge && !run.closedAt, 'run changed while waiting for main check');
     if (canonical(run.landing) === canonical(result.landing)) {
-      run.landing = landing;
-      if (landing.code === 0 && !run.release && run.targets.length > 0
+      run.landing = landing?.reason?.startsWith('completed/')
+        ? { ...landing, conclusion: landing.reason.slice('completed/'.length) }
+        : landing;
+      if (landing.code === 0 && !run.release && !request.packRelease && !request.packResult && run.targets.length > 0
         && run.targets.every(target => target.recipe.kind === 'none' || target.recipe.kind === 'pack')) {
         const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
         const rows = run.targets.map(t => t.recipe.kind === 'pack'
@@ -1493,8 +1603,7 @@ export async function runDeploy(command, request, clock = {}) {
           ...qaOutcome(request.root, run),
         };
         run.closedAt = now();
-        if (run.targets.some(target => target.recipe.kind === 'none')) run.autoClosed = 'none';
-        else if (run.targets.every(target => target.recipe.kind === 'pack')) run.autoClosed = 'pack';
+        run.autoClosed = true;
         closedMeta = { closed: true, closedAt: run.closedAt, outcome: run.outcome.outcome };
       }
       write(run, logged);
