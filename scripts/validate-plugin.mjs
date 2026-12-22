@@ -12,12 +12,16 @@ export function resolveSkillPath(root, file, named) {
   return path.resolve(root, named);
 }
 
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
 export function checkPlugin(root) {
   const failures = [], version = fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim();
+  if (!SEMVER_RE.test(version)) failures.push(`VERSION: invalid semver (${version})`);
   for (const file of ['.claude-plugin/plugin.json', '.codex-plugin/plugin.json']) {
     try {
       const manifest = JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
-      if (manifest.version !== version) failures.push(`${file}: version must equal VERSION (${version})`);
+      if (typeof manifest.version !== 'string' || !SEMVER_RE.test(manifest.version))
+        failures.push(`${file}: version must be valid semver`);
       if (manifest.name !== 'mono') failures.push(`${file}: name must be mono`);
       const skills = Array.isArray(manifest.skills) ? manifest.skills : [manifest.skills ?? './skills/'];
       if (!skills.length || skills.some(directory => typeof directory !== 'string' || !directory.startsWith('./') ||

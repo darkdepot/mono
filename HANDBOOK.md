@@ -2002,6 +2002,15 @@ sessionId` plus `MONO_BOUND_PACK_ROOT` inheritance for children, helpers,
 reviewers and resumes), coexisting alongside the legacy pointer format during
 transition. Verified by `scripts/pack-releases.test.mjs`.
 
+Plugin entrypoint versions (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`)
+are decoupled from bundle `VERSION` (`scripts/validate-plugin.mjs`,
+`scripts/pack-release.mjs`, `scripts/release-notes.mjs`). `scripts/codex-entry.mjs`
+connects Codex CLI, Desktop/ChatGPT, and Linear workers to side-by-side releases
+via `~/.mono-agent-workflow/releases/current.json` and `MONO_BOUND_PACK_ROOT`
+without touching Codex plugin caches or restarting ChatGPT; explicit entrypoint
+updates (`--update-entrypoint`) defer while ChatGPT runs. Verified by
+`scripts/codex-entry.test.mjs`.
+
 For Workbench the [full installer](references/install.md#mono-in-linear-workbench)
 `scripts/pack-install.mjs` handles holders, pauses and rollback. Run it even
 if the plugin caches already match. Admission alone cannot close the release.
