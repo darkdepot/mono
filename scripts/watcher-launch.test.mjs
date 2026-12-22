@@ -3,10 +3,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
+import {
+  DEFAULT_CHILD_EMERGENCY_MS,
+  spawnManagedChild,
+  waitForFileState,
+  waitForPidExit,
+} from './test-fixtures/ready-barrier.mjs';
 import { copyPluginFixture } from './plugin-fixture.mjs';
 import { fixtureGitEnv } from './fixtures/workbench.mjs';
 import { ideaDispatchFixture } from './fixtures/idea-dispatch.mjs';
@@ -22,14 +28,7 @@ const pulse = root => atomicJson(path.join(root, 'watcher.json'), {
   pid: process.pid, procStart: 'fixture-start', packVersion: fs.readFileSync(path.join(checkout, 'VERSION'), 'utf8').trim(),
   startedAt: new Date().toISOString(), beatAt: new Date().toISOString(), intervalSec: 30,
 });
-async function stopped(pid) {
-  try { process.kill(pid, 'SIGTERM'); } catch (e) { if (e.code !== 'ESRCH') throw e; }
-  for (let n = 0; n < 200; n++) {
-    try { process.kill(pid, 0); } catch (e) { if (e.code === 'ESRCH') return; throw e; }
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
-  throw new Error(`fixture process ${pid} did not exit`);
-}
+const stopped = pid => waitForPidExit(pid, { signal: 'SIGTERM', graceMs: 10_000, timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
 function fixture({ mcpServers, mcpChoices } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-watcher-')));
   guardScratch(scratch);
@@ -248,38 +247,57 @@ test('watch-phase-regress', async () => {
       linear_mutations_pending: [], capsule: { phase, head, open_queue: [], decisions: [], writable_roots: entry.workerWritableRoots } });
     const phaseFile = phase => path.join(f.root, 'reports', `${f.issue}-phase-${phase}.json`);
     atomicJson(phaseFile('ship'), report('ship', 2, new Date(Date.now() - 5000).toISOString()));
-    let output = ''; watcher = spawn(process.execPath, [path.join(f.pack, 'scripts/watch-workers.mjs'), '--root', f.root, '--interval-sec', '1'], { env: f.env, stdio: ['ignore', 'pipe', 'pipe'] });
-    watcher.stdout.on('data', b => { output += b; });
-    const until = async predicate => { const end = Date.now() + 15000; while (!predicate() && Date.now() < end) await new Promise(r => setTimeout(r, 25)); assert.ok(predicate(), output); };
-    await until(() => output.includes('phase ship sequence 2'));
+    watcher = await spawnManagedChild(
+      process.execPath,
+      [path.join(f.pack, 'scripts/watch-workers.mjs'), '--root', f.root, '--interval-sec', '1'],
+      { env: f.env, stdio: ['ignore', 'pipe', 'pipe'], emergencyTimeoutMs: DEFAULT_CHILD_EMERGENCY_MS, label: 'watch-phase-regress' },
+    );
+    const waitOutput = matcher => watcher.stdout.waitFor(matcher, {
+      timeoutMs: DEFAULT_CHILD_EMERGENCY_MS,
+      child: watcher.child,
+      getDiagnostics: () => watcher.stderr.output,
+    });
+    await waitOutput('phase ship sequence 2');
     atomicJson(phaseFile('code'), report('code', 3, new Date().toISOString()));
-    await until(() => output.includes('phase code sequence 3'));
+    await waitOutput('phase code sequence 3');
     atomicJson(phaseFile('preflight'), report('preflight', 7, new Date().toISOString()));
-    await until(() => output.includes('phase preflight sequence 7'));
-    const heartbeat = read(path.join(f.root, 'watcher.json'));
+    await waitOutput('phase preflight sequence 7');
+    const heartbeatFile = path.join(f.root, 'watcher.json');
+    const heartbeat = read(heartbeatFile);
     assert.equal(heartbeat.pid, watcher.pid); assert.equal(heartbeat.procStart, 'fixture-start');
     assert.equal(heartbeat.intervalSec, 1); assert.ok(heartbeat.packVersion); assert.ok(Date.parse(heartbeat.startedAt));
-    await until(() => read(path.join(f.root, 'watcher.json')).beatAt !== heartbeat.beatAt);
-    assert.equal(output.split('\n').filter(line => line.includes('EVENT:phase ')).length, 3, 'unchanged scans do not repeat phase events');
+    await waitForFileState(
+      heartbeatFile,
+      file => read(file).beatAt !== heartbeat.beatAt,
+      { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS, child: watcher.child, label: 'watcher.json beatAt advance', getDiagnostics: () => watcher.stderr.output },
+    );
+    assert.equal(watcher.stdout.output.split('\n').filter(line => line.includes('EVENT:phase ')).length, 3, 'unchanged scans do not repeat phase events');
     const publishedAt = new Date().toISOString();
     atomicJson(phaseFile('code'), report('code', 4, publishedAt));
     atomicJson(phaseFile('preflight'), report('preflight', 8, publishedAt));
-    await until(() => output.includes('phase code sequence 4') && output.includes('phase preflight sequence 8'));
-  } finally { if (watcher) await stopped(watcher.pid); await f.cleanup(); }
+    await waitOutput(text => text.includes('phase code sequence 4') && text.includes('phase preflight sequence 8'));
+  } finally { if (watcher) await watcher.stop(); await f.cleanup(); }
 });
 
 test('watch-phase-regress one-shot scan preserves the live observer pulse', async () => {
   const f = fixture(); let watcher;
   try {
-    watcher = spawn(process.execPath, [path.join(f.pack, 'scripts/watch-workers.mjs'), '--root', f.root, '--interval-sec', '30'],
-      { env: f.env, stdio: 'ignore' });
-    const file = path.join(f.root, 'watcher.json'), deadline = Date.now() + 10000;
-    while (!fs.existsSync(file) && Date.now() < deadline) await new Promise(r => setTimeout(r, 25));
+    watcher = await spawnManagedChild(
+      process.execPath,
+      [path.join(f.pack, 'scripts/watch-workers.mjs'), '--root', f.root, '--interval-sec', '30'],
+      { env: f.env, stdio: ['ignore', 'pipe', 'pipe'], emergencyTimeoutMs: DEFAULT_CHILD_EMERGENCY_MS, label: 'watch-phase-oneshot' },
+    );
+    const file = path.join(f.root, 'watcher.json');
+    await waitForFileState(
+      file,
+      target => read(target).pid === watcher.pid,
+      { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS, child: watcher.child, label: 'watcher.json initial pulse', getDiagnostics: () => watcher.stderr.output },
+    );
     const before = fs.readFileSync(file);
     assert.equal(read(file).pid, watcher.pid);
     pass(f.call('watch-workers.mjs', '--root', f.root, '--once'));
     assert.deepEqual(fs.readFileSync(file), before, 'one-shot observation must preserve the persistent watcher identity and pulse');
-  } finally { if (watcher) await stopped(watcher.pid); await f.cleanup(); }
+  } finally { if (watcher) await watcher.stop(); await f.cleanup(); }
 });
 
 test('launch-watcher-required through task-change resume: a refused resume records no task change', async t => {

@@ -7,6 +7,12 @@ import childProcess, { execFileSync, spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { before, after, test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
+import {
+  DEFAULT_CHILD_EMERGENCY_MS,
+  spawnManagedChild,
+  waitForFileState,
+  waitForPidExit,
+} from './test-fixtures/ready-barrier.mjs';
 import { startPackCli } from './test-fixtures/cli-worker.mjs';
 import { processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
@@ -83,6 +89,7 @@ function getRepoTemplate({ qaPublication = false, tagInstaller = false, workbenc
     fs.mkdirSync(path.join(repo, 'skills/ship'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'scripts/watch-workers.mjs'), `import fs from 'node:fs'; import path from 'node:path'; import {execFileSync} from 'node:child_process';
+process.on('SIGTERM', () => process.exit(0));
 const root=process.argv[process.argv.indexOf('--root')+1],startedAt=new Date().toISOString(),version=fs.readFileSync(new URL('../VERSION',import.meta.url),'utf8').trim();
 const pulse=()=>{const f=path.join(root,'watcher.json'),tmpFile=f+'.'+process.pid+'.tmp';fs.writeFileSync(tmpFile,JSON.stringify({pid:process.pid,procStart:execFileSync('ps',['-p',String(process.pid),'-o','lstart='],{encoding:'utf8'}).trim(),packVersion:version,startedAt,beatAt:new Date().toISOString(),intervalSec:1}));fs.renameSync(tmpFile,f);};pulse();setInterval(pulse,1000);
 `);
@@ -127,11 +134,15 @@ const pulse=()=>{const f=path.join(root,'watcher.json'),tmpFile=f+'.'+process.pi
 }
 function fixture(t, { qaPublication = false, tagInstaller = false, workbench = false } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pack-install-'));
-  t.after(() => {
+  t.after(async () => {
     const pulse = path.join(tmp, 'products/mono/watcher.json');
     if (fs.existsSync(pulse)) {
-      const pid = read(pulse).pid;
-      if (Number.isSafeInteger(pid) && pid > 0) { try { process.kill(pid, 'SIGTERM'); } catch { /* already exited */ } }
+      let pid = null;
+      try { pid = read(pulse).pid; } catch {}
+      if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid) {
+        try { await waitForPidExit(pid, { signal: 'SIGTERM', graceMs: 5_000, timeoutMs: DEFAULT_CHILD_EMERGENCY_MS }); }
+        catch { /* already exited */ }
+      }
     }
     fs.rmSync(tmp, { recursive: true, force: true });
   });
@@ -585,28 +596,35 @@ test('MONO-717: abandoned mono-bench-* roots do not block quiescence and are cle
   atomicJson(path.join(bench, 'workers.json'), {
     'MONO-330': { issue: 'MONO-330', attempt: 1, pid: 999991, procStart: 'Sat Nov 21 16:20:58 2026', packRoot: replacedCache, worktree: '/tmp/dead-bench-wt' },
   });
-  // Spawn a real disposable child acting as the leftover watch-workers.mjs process for this exact bench dir.
-  const watcher = childProcess.spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000)', 'scripts/watch-workers.mjs', '--root', bench], { stdio: 'ignore' });
-  const watcherClosed = new Promise(resolve => watcher.once('close', resolve));
-  t.after(() => { try { watcher.kill('SIGKILL'); } catch {} });
-  const watcherRow = () => watcher.exitCode === null && watcher.signalCode === null
-    ? [{ pid: watcher.pid, ppid: process.pid, group: process.pid, state: 'S', uid: process.getuid(), procStart: 'watcher-start',
-      command: `${process.execPath} /pack/scripts/watch-workers.mjs --root ${bench} --config /cfg.json` }]
-    : [];
-  f.host.processes = watcherRow;
+  // Spawn a real disposable child acting as the leftover watch-workers.mjs process for this exact bench dir,
+  // synchronized via explicit READY stdout barrier with 60s emergency ceiling and finally cleanup.
+  const watcher = await spawnManagedChild(
+    process.execPath,
+    ['-e', "process.on('SIGTERM', () => process.exit(0)); process.stdout.write('READY\\n'); setInterval(() => {}, 60_000);", 'scripts/watch-workers.mjs', '--root', bench],
+    { readyMarker: 'READY', emergencyTimeoutMs: DEFAULT_CHILD_EMERGENCY_MS, label: 'mono-717-bench-watcher' },
+  );
+  try {
+    const watcherRow = () => watcher.alive
+      ? [{ pid: watcher.pid, ppid: process.pid, group: process.pid, state: 'S', uid: process.getuid(), procStart: 'watcher-start',
+        command: `${process.execPath} /pack/scripts/watch-workers.mjs --root ${bench} --config /cfg.json` }]
+      : [];
+    f.host.processes = watcherRow;
 
-  // Read-only updateBlockers and checkAdmission skip abandoned bench without deleting it.
-  assert.deepEqual(updateBlockers(replacedCache, path.join(f.tmp, 'products'), { processes: watcherRow }).blockers, []);
-  const check = await installPack({ ...f.options, breaking: true, checkAdmission: true }, f.host);
-  assert.equal(check.outcome, 'admitted', JSON.stringify(check));
-  assert.equal(fs.existsSync(bench), true, 'checkAdmission must not delete abandoned bench root');
+    // Read-only updateBlockers and checkAdmission skip abandoned bench without deleting it.
+    assert.deepEqual(updateBlockers(replacedCache, path.join(f.tmp, 'products'), { processes: watcherRow }).blockers, []);
+    const check = await installPack({ ...f.options, breaking: true, checkAdmission: true }, f.host);
+    assert.equal(check.outcome, 'admitted', JSON.stringify(check));
+    assert.equal(fs.existsSync(bench), true, 'checkAdmission must not delete abandoned bench root');
 
-  // Actual breaking install stops the bench watcher, deletes the abandoned bench root, and succeeds without requiring --watcher-config for it.
-  const installed = await installPack({ ...f.options, breaking: true }, f.host);
-  await watcherClosed;
-  assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
-  assert.equal(fs.existsSync(bench), false, 'abandoned mono-bench-* root must be removed on install');
-  assert.deepEqual(installed.cleanedBenchRoots, [bench]);
+    // Actual breaking install stops the bench watcher, deletes the abandoned bench root, and succeeds without requiring --watcher-config for it.
+    const installed = await installPack({ ...f.options, breaking: true }, f.host);
+    await watcher.waitForExit({ timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
+    assert.equal(fs.existsSync(bench), false, 'abandoned mono-bench-* root must be removed on install');
+    assert.deepEqual(installed.cleanedBenchRoots, [bench]);
+  } finally {
+    await watcher.stop();
+  }
 
   // 2. Active mono-bench-* root (live worker) is NOT deleted and still blocks breaking quiescence and updateBlockers.
   const fActive = fixture(t);
@@ -750,33 +768,119 @@ test('MONO-717: abandoned mono-bench-* roots do not block quiescence and are cle
 
   // (e) Real OS argv detection on macOS/Linux (using real processTable + readSystemArgv):
   // detects a live `node runner.mjs --root <bench>` child as active and detects a real `watch-workers.mjs` child as watcher.
+  // Synchronized via explicit READY/close handshakes (no fixed 150ms sleeps), 60s emergency ceiling, and finally cleanup.
   const realBench = path.join(probe, 'mono-bench-real-os');
   atomicJson(path.join(realBench, 'control.json'), { state: 'active' });
   atomicJson(path.join(realBench, 'workers.json'), {});
   const runnerScript = path.join(probe, 'runner.mjs');
   const watcherScript = path.join(probe, 'watch-workers.mjs');
-  fs.writeFileSync(runnerScript, 'setInterval(() => {}, 1000);\n');
-  fs.writeFileSync(watcherScript, 'setInterval(() => {}, 1000);\n');
-  const realRunner = childProcess.spawn(process.execPath, [runnerScript, '--root', realBench], { stdio: 'ignore' });
-  const runnerEnded = new Promise(resolve => realRunner.once('close', resolve));
-  t.after(() => { try { realRunner.kill('SIGKILL'); } catch {} });
-  await new Promise(resolve => setTimeout(resolve, 150));
-  const seenRunner = inspectBenchRoot(realBench);
-  assert.equal(seenRunner.active, true, `real OS runner must be detected via argv: ${JSON.stringify(seenRunner)}`);
-  realRunner.kill('SIGKILL');
-  await runnerEnded;
+  const readyChildCode = "process.on('SIGTERM', () => process.exit(0));\nprocess.stdout.write('READY\\n');\nsetInterval(() => {}, 60_000);\n";
+  fs.writeFileSync(runnerScript, readyChildCode);
+  fs.writeFileSync(watcherScript, readyChildCode);
+  const realRunner = await spawnManagedChild(
+    process.execPath,
+    [runnerScript, '--root', realBench],
+    { readyMarker: 'READY', emergencyTimeoutMs: DEFAULT_CHILD_EMERGENCY_MS, label: 'mono-717-real-runner' },
+  );
+  try {
+    const seenRunner = inspectBenchRoot(realBench);
+    assert.equal(seenRunner.active, true, `real OS runner must be detected via argv: ${JSON.stringify(seenRunner)}`);
+  } finally {
+    await realRunner.stop({ signal: 'SIGKILL' });
+  }
 
-  const realWatcher = childProcess.spawn(process.execPath, [watcherScript, '--root', realBench, '--config', path.join(probe, 'cfg.json')], { stdio: 'ignore' });
-  const watcherEnded = new Promise(resolve => realWatcher.once('close', resolve));
-  t.after(() => { try { realWatcher.kill('SIGKILL'); } catch {} });
-  await new Promise(resolve => setTimeout(resolve, 150));
-  const seenWatcher = inspectBenchRoot(realBench);
-  assert.equal(seenWatcher.active, false, `real OS watch-workers.mjs must be classified as watcher, not active runner: ${JSON.stringify(seenWatcher)}`);
-  assert.ok(seenWatcher.watchers.some(w => w.pid === realWatcher.pid), `expected real watcher pid ${realWatcher.pid} in ${JSON.stringify(seenWatcher.watchers)}`);
-  const realClean = await cleanupAbandonedBenchRoot(realBench);
-  await watcherEnded;
-  assert.equal(realClean.cleaned, true, JSON.stringify(realClean));
-  assert.equal(fs.existsSync(realBench), false);
+  const realWatcher = await spawnManagedChild(
+    process.execPath,
+    [watcherScript, '--root', realBench, '--config', path.join(probe, 'cfg.json')],
+    { readyMarker: 'READY', emergencyTimeoutMs: DEFAULT_CHILD_EMERGENCY_MS, label: 'mono-717-real-watcher' },
+  );
+  try {
+    const seenWatcher = inspectBenchRoot(realBench);
+    assert.equal(seenWatcher.active, false, `real OS watch-workers.mjs must be classified as watcher, not active runner: ${JSON.stringify(seenWatcher)}`);
+    assert.ok(seenWatcher.watchers.some(w => w.pid === realWatcher.pid), `expected real watcher pid ${realWatcher.pid} in ${JSON.stringify(seenWatcher.watchers)}`);
+    const realClean = await cleanupAbandonedBenchRoot(realBench);
+    await realWatcher.waitForExit({ timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    assert.equal(realClean.cleaned, true, JSON.stringify(realClean));
+    assert.equal(fs.existsSync(realBench), false);
+  } finally {
+    await realWatcher.stop();
+  }
+
+  // (e2) MONO-1086 regression: post-SIGTERM kernel teardown where ps still lists the exiting watcher
+  // while argv read temporarily returns empty must confirm exit via isLive / next poll instead of failing
+  // with "identity unavailable after SIGTERM", while a still-live unreadable process fails closed without SIGKILL.
+  const midExitBench = path.join(probe, 'mono-bench-mid-exit');
+  atomicJson(path.join(midExitBench, 'control.json'), { state: 'active', halt: false });
+  atomicJson(path.join(midExitBench, 'workers.json'), {});
+  let midExitSignalled = false;
+  let midExitPollsAfterTerm = 0;
+  const midExitSignals = [];
+  const midExitClean = await cleanupAbandonedBenchRoot(midExitBench, {
+    processes: () => {
+      if (midExitSignalled && midExitPollsAfterTerm >= 2) return [];
+      return [{ pid: 9993, ppid: 1, group: 9993, state: 'S', procStart: 'mid-exit-start', command: 'node' }];
+    },
+    readArgv: () => {
+      if (!midExitSignalled) return new Map([[9993, [process.execPath, '/pack/scripts/watch-workers.mjs', '--root', midExitBench]]]);
+      midExitPollsAfterTerm += 1;
+      return new Map();
+    },
+    isLive: () => midExitPollsAfterTerm < 2,
+    kill: (pid, sig) => {
+      midExitSignals.push([pid, sig]);
+      if (sig === 'SIGTERM') midExitSignalled = true;
+    },
+    sleep: async () => {},
+  });
+  assert.equal(midExitClean.cleaned, true, JSON.stringify(midExitClean));
+  assert.deepEqual(midExitSignals, [[9993, 'SIGTERM']]);
+  assert.equal(fs.existsSync(midExitBench), false);
+
+  const stuckArgvBench = path.join(probe, 'mono-bench-stuck-argv');
+  atomicJson(path.join(stuckArgvBench, 'control.json'), { state: 'active', halt: false });
+  atomicJson(path.join(stuckArgvBench, 'workers.json'), {});
+  let stuckSignalled = false;
+  const stuckSignals = [];
+  const stuckClean = await cleanupAbandonedBenchRoot(stuckArgvBench, {
+    processes: () => [{ pid: 9994, ppid: 1, group: 9994, state: 'S', procStart: 'stuck-start', command: 'node' }],
+    readArgv: () => (stuckSignalled
+      ? new Map()
+      : new Map([[9994, [process.execPath, '/pack/scripts/watch-workers.mjs', '--root', stuckArgvBench]]])),
+    isLive: () => true,
+    kill: (pid, sig) => {
+      stuckSignals.push([pid, sig]);
+      if (sig === 'SIGTERM') stuckSignalled = true;
+    },
+    sleep: async () => {},
+    stopTimeoutMs: 5,
+    killTimeoutMs: 5,
+  });
+  assert.equal(stuckClean.cleaned, false, 'live process with persistently unreadable argv must fail closed');
+  assert.equal(stuckClean.active, true);
+  assert.deepEqual(stuckSignals, [[9994, 'SIGTERM']], 'must never escalate to SIGKILL when identity stays unreadable');
+  assert.equal(fs.existsSync(stuckArgvBench), true);
+
+  // (e3) MONO-1086 regression: a live unrelated process mid-fork/execve during the bulk argv read
+  // succeeds on the targeted single-PID retry instead of false-blocking with "process argv unavailable for live pid",
+  // while a persistently unreadable live process still fails closed.
+  const execRaceBench = path.join(probe, 'mono-bench-exec-race');
+  atomicJson(path.join(execRaceBench, 'control.json'), { state: 'active', halt: false });
+  atomicJson(path.join(execRaceBench, 'workers.json'), {});
+  let argvCalls = 0;
+  const execRaceRes = inspectBenchRoot(execRaceBench, {
+    processes: () => [{ pid: 9995, ppid: 1, group: 9995, state: 'R', uid: process.getuid(), procStart: 'exec-start', command: '' }],
+    readArgv: () => (++argvCalls === 1 ? new Map() : new Map([[9995, ['/usr/bin/git', 'status']]])),
+    isLive: () => true,
+  });
+  assert.equal(execRaceRes.active, false, `mid-execve unrelated pid must resolve on retry: ${JSON.stringify(execRaceRes)}`);
+  assert.equal(argvCalls, 2);
+  const unreadableLive = inspectBenchRoot(execRaceBench, {
+    processes: () => [{ pid: 9996, ppid: 1, group: 9996, state: 'S', uid: process.getuid(), procStart: 'opaque-start', command: '' }],
+    readArgv: () => new Map(),
+    isLive: () => true,
+  });
+  assert.equal(unreadableLive.active, true);
+  assert.match(unreadableLive.reason, /process argv unavailable for live pid 9996/);
 
   // (f) Round-2 regression: a late watcher appearing on finalCheck is never left behind after directory deletion.
   const lateWatcherBench = path.join(probe, 'mono-bench-late-watcher');
@@ -1507,8 +1611,10 @@ catch (error) {
   const installed = await f.runRelease();
   assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
   assert.deepEqual(read(path.join(f.tmp, 'replacement-observed.json')), { started: true, settled: false, settingsLocked: true });
-  for (const until = Date.now() + 3000; !fs.existsSync(written) && Date.now() < until;)
-    await new Promise(resolve => setTimeout(resolve, 20));
+  await waitForFileState(written, file => fs.existsSync(file), {
+    timeoutMs: DEFAULT_CHILD_EMERGENCY_MS,
+    label: 'revocation result done marker',
+  });
   assert.ok(fs.existsSync(written), 'revocation result was not fully written');
   assert.match(read(resultFile), /attachment is missing/);
   stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/, ['1.1.0', '1.1.0', '1.1.0']);

@@ -58,16 +58,22 @@ export function channel(binding) {
 
 // Mailboxes and worker inputs are mutable. Check the open descriptor to avoid
 // following a replacement symlink or blocking the host on a substituted FIFO.
+// If an atomic rename replaced the file between openSync and fstatSync
+// (stat.nlink === 0 on a regular file), reopen the replacement inode so
+// concurrent atomicJson pulses never produce false hardlink/availability errors.
 export function readRegularJson(file, label = 'proposal file') {
   const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
-  let fd;
-  try { fd = fs.openSync(file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW); }
-  catch (error) { throw new Error(`PR remark check: unreadable ${label}: ${error.code ?? error.message}`); }
-  try {
-    const stat = fs.fstatSync(fd);
-    requireMatch(stat.isFile() && stat.nlink === 1 && stat.size <= MAX_MAILBOX_BYTES, `invalid ${label}`);
-    return JSON.parse(fs.readFileSync(fd, 'utf8'));
-  } finally { fs.closeSync(fd); }
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    let fd;
+    try { fd = fs.openSync(file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW); }
+    catch (error) { throw new Error(`PR remark check: unreadable ${label}: ${error.code ?? error.message}`); }
+    try {
+      const stat = fs.fstatSync(fd);
+      if (stat.isFile() && stat.nlink === 0 && attempt < 3) continue;
+      requireMatch(stat.isFile() && stat.nlink === 1 && stat.size <= MAX_MAILBOX_BYTES, `invalid ${label}`);
+      return JSON.parse(fs.readFileSync(fd, 'utf8'));
+    } finally { fs.closeSync(fd); }
+  }
 }
 
 const readProposal = file => readRegularJson(file, 'proposal file');

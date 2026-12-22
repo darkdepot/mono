@@ -86,7 +86,7 @@ export function packReply(meta, args) {
     if (fault.revokeScript && !fs.existsSync(path.join(tmp, 'revocation-started'))) {
       const child = spawn(process.execPath, [fault.revokeScript], { stdio: 'ignore' });
       child.unref();
-      const until = Date.now() + 3000;
+      const until = Date.now() + 60_000;
       const wait = new Int32Array(new SharedArrayBuffer(4));
       while (!fs.existsSync(path.join(tmp, 'revocation-started')) && Date.now() < until) Atomics.wait(wait, 0, 0, 10);
       Atomics.wait(wait, 0, 0, 200);

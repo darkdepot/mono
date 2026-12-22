@@ -767,6 +767,7 @@ export function startCollectorAlive({
   packRoot = runtimePackRoot(),
   intervalMs = COLLECTOR_ALIVE_INTERVAL_MS,
   onRespawn = null,
+  onTick = null,
 }) {
   const file = aliveFile(root, issue, attempt);
   const payload = { pid, procStart, lockId, issue, attempt, packRoot };
@@ -778,6 +779,12 @@ export function startCollectorAlive({
   let respawnTimer = null;
   let seq = 0;
   const pendingAcks = new Map();
+  const readyWaiters = new Set();
+
+  const notifyReadyWaiters = () => {
+    for (const wake of readyWaiters) wake();
+    readyWaiters.clear();
+  };
 
   const rejectPending = reason => {
     for (const [id, entry] of pendingAcks) {
@@ -813,7 +820,10 @@ export function startCollectorAlive({
         settled = true;
         consecutiveFailures = 0;
         child.unref();
+        notifyReadyWaiters();
         resolveReady();
+      } else if (message?.type === "tick") {
+        onTick?.({ counter: message.counter, requestId: message.requestId });
       } else if (message?.type === "ack" && pendingAcks.has(message.seq)) {
         const entry = pendingAcks.get(message.seq);
         pendingAcks.delete(message.seq);
@@ -869,9 +879,20 @@ export function startCollectorAlive({
     async setRequest(requestId) {
       currentRequestId = requestId ?? null;
       if (stopped) return lastCounter;
-      const deadline = Date.now() + 5000;
+      const deadline = Date.now() + 30_000;
       while (!worker && !stopped && Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 25));
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await new Promise(resolve => {
+          let timer;
+          const wake = () => {
+            clearTimeout(timer);
+            readyWaiters.delete(wake);
+            resolve();
+          };
+          readyWaiters.add(wake);
+          timer = setTimeout(wake, Math.min(250, remaining));
+        });
       }
       if (stopped || !worker) {
         lastCounter += 1;
@@ -889,6 +910,7 @@ export function startCollectorAlive({
     async stop() {
       stopped = true;
       if (respawnTimer) { clearTimeout(respawnTimer); respawnTimer = null; }
+      notifyReadyWaiters();
       rejectPending("collector alive stopped");
       const current = worker;
       worker = null;
@@ -1065,7 +1087,7 @@ export async function ensureCollector(options) {
   const status = collectorStatus(options);
   return status.status === "running-or-unverified" ? status : collectorStart(options);
 }
-export async function awaitCollectorReady(child, lock, timeoutMs = 5000) {
+export async function awaitCollectorReady(child, lock, timeoutMs = 30_000) {
   let exited = false, failure;
   const closed = new Promise(resolve => {
     child.once("error", error => { failure = error; exited = true; resolve(); });
@@ -1078,7 +1100,14 @@ export async function awaitCollectorReady(child, lock, timeoutMs = 5000) {
         try { const holder = readJson(lock); if (holder.pid === child.pid && holder.ready === true) return holder; }
         catch (error) { if (!(error instanceof SyntaxError) && error.code !== "ENOENT") throw error; }
       }
-      await new Promise(resolve => setTimeout(resolve, 50));
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      let timer;
+      await Promise.race([
+        closed,
+        new Promise(resolve => { timer = setTimeout(resolve, Math.min(50, remaining)); }),
+      ]);
+      clearTimeout(timer);
     }
     throw failure ?? new Error("collector did not acquire attempt lock; inspect collector log");
   } catch (error) {
