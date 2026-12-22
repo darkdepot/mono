@@ -331,12 +331,18 @@ console.log(lstartFor(process.ppid));
     delete globalThis.__monoTestAdvanceStartupClock;
     Date.now = realNow;
     const file = path.join(root, "workers.json");
+    const stopped = [];
     if (fs.existsSync(file)) for (const entry of Object.values(JSON.parse(fs.readFileSync(file)))) {
-      if (entry.pid) { try { process.kill(entry.pid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; } }
+      if (entry.pid) { try { process.kill(entry.pid, "SIGTERM"); stopped.push(entry.pid); } catch (error) { if (error.code !== "ESRCH") throw error; } }
     }
+    // A stopped worker can still be writing its control files: wait for it to
+    // exit, then retry the removal (ENOTEMPTY when a last file lands mid-rmdir).
+    const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; } };
+    const pause = new Int32Array(new SharedArrayBuffer(4));
+    for (const until = Date.now() + 5_000; stopped.some(alive) && Date.now() < until;) Atomics.wait(pause, 0, 0, 50);
     for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
     Object.assign(process.env, savedEnv);
-    fs.rmSync(scratch, { recursive: true, force: true });
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 
