@@ -17,7 +17,8 @@ import { openQaPass, publishPassFile } from './qa-progress.mjs';
 import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs';
 import { packDefaults } from './settings.mjs';
 import { prRemarkFindings } from './code-review.mjs';
-import { lateShipSnapshot } from './gate.mjs';
+import { evaluateShip, lateShipSnapshot, readShipSnapshot } from './gate.mjs';
+import { shipReportFromPr } from './ship-certificate.mjs';
 import { greenShipHistory, recordGreenShip, lateRemarks, replyBody, replyJournalFile, verifiesLateFix } from './late-pr-remarks.mjs';
 import { publishLateReply } from './pr-publications.mjs';
 import { openHostRun, settleHostRun } from './review-rounds.mjs';
@@ -568,11 +569,10 @@ test('GitHub first entry reads earlier commit checks and a pre-CI review comment
     s.historicalChecks = { [F]: [{ ...s.checks[0], completedAt: new Date(T - 3000).toISOString(), checkSuite: { commit: { oid: F } } }] };
     s.comments.push({ node_id: 'early', user: { login: 'greptile-apps[bot]', type: 'Bot' }, body: 'Reviewed', created_at: new Date(T - 4000).toISOString() });
   });
-  const { readShipSnapshot, advanceBotWait } = await import('./gate.mjs');
+  const { readShipSnapshot } = await import('./gate.mjs');
   const snapshot = readShipSnapshot('test/product', 1, Infinity, T - 9000);
   assert.equal(snapshot.ciHistory.length, 1);
-  const clock = advanceBotWait(null, snapshot, { botChecks: ['Greptile Review'] }, T);
-  assert.equal(clock.startedAt, T - 3000); assert.equal(clock.outcome, 'ответил');
+  assert.equal(snapshot.botComments.length, 1);
 });
 
 test('a waived custom review check does not waive its late comment', async t => {
@@ -4163,5 +4163,106 @@ test('MONO-792: classified dangerous late bot remarks preserve sealed onHead ove
     const fixReply = await publishLateReply(binding2, { id: p2Comment.node_id, kind: 'fixed', head: F, reason: 'Исправлено.' }, { load, json, post });
     f.journal.push(fixReply);
     assert.deepEqual(f.open(currentReceipt), [], 'Deploy must close live >4000 P2 dangerous remark after verified fix');
+  }
+});
+
+test('MONO-1085: green PR with red optional bot (Devin Review) and no certificate passes Ship -> watcher -> Deploy', async t => {
+  const runFlow = async ({ requiredRules = [], extraChecks = [] } = {}) => {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    const issue = f.request.issue;
+    f.mutate(s => {
+      s.mergeState = 'UNSTABLE';
+      if (requiredRules.length) s.requiredRules = requiredRules;
+      s.checks.push(
+        { __typename: 'CheckRun', name: 'Devin Review', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { commit: { oid: H } } },
+        ...extraChecks,
+      );
+    });
+
+    // 1. Ship evaluates the live PR snapshot and builds the new prReport (no certificate, no binding.bot).
+    const snapshot = readShipSnapshot(f.request.repo, 1);
+    assert.equal(evaluateShip(snapshot, null, { botChecks: ['Greptile Review'] }), 'all ship conditions satisfied');
+    const prReport = shipReportFromPr({ repo: f.request.repo, number: 1, issue, head: H, snapshot });
+    assert.equal(prReport.pr, 1);
+    assert.equal(prReport.head, H);
+
+    // 2. Worker publishes code + green Ship phase report (no certificate, no preflight) and watcher confirms it.
+    const identity = { packVersion: 'fixture', surfaceRevision: 4 };
+    const worktree = path.join(f.root, 'worktree');
+    const reports = path.join(f.root, 'reports');
+    fs.mkdirSync(worktree, { recursive: true });
+    fs.mkdirSync(reports, { recursive: true });
+    const log = path.join(f.root, 'logs', `${issue}-mono-deliver-a1.jsonl`);
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    fs.writeFileSync(log, JSON.stringify({ type: 'thread.started', thread_id: 'fixture' }) + '\n');
+    const pins = path.join(f.root, 'dispatch', `${issue}-a1`, 'pins.json');
+    atomicJson(pins, {
+      root: f.root, worktree, ...identity,
+      baseRef: 'origin/main', workerWritableRoots: [worktree, reports],
+    });
+    const entry = {
+      issue, attempt: 1, stage: 'mono-deliver', transport: 'codex-cli',
+      worktree, log, pid: process.pid, thread_id: 'fixture',
+      spawned_at: '2020-01-01T00:00:00Z', ...identity,
+      pins: { file: pins, digest: sha256File(pins) },
+    };
+    atomicJson(path.join(f.root, 'workers.json'), { [issue]: entry });
+    atomicJson(path.join(f.root, 'attempts.json'), { [issue]: 1 });
+    atomicJson(path.join(f.root, 'control.json'), { state: 'active' });
+    const writable_roots = [worktree, reports];
+    publishPhase({
+      ...identity, issue, attempt: 1, stage: 'mono-deliver', phase: 'code', sequence: 1, kind: 'phase', head: H,
+      capsule: { phase: 'code', head: H, decisions: [], writable_roots },
+    }, path.join(reports, `${issue}-phase-code.json`), f.root);
+    const shipFile = path.join(reports, `${issue}-phase-ship.json`);
+    const published = publishPhase({
+      ...identity, issue, attempt: 1, stage: 'mono-deliver', phase: 'ship', sequence: 2, kind: 'phase',
+      status: 'green', head: H, pr: 1, prReport,
+      capsule: { phase: 'ship', head: H, decisions: [], writable_roots },
+    }, shipFile, f.root);
+    assert.equal(published.certificate, undefined);
+    atomicJson(path.join(reports, `${issue}-mono-deliver.json`), published);
+
+    const watchResult = spawnSync(process.execPath, [
+      fileURLToPath(new URL('./watch-workers.mjs', import.meta.url)), '--root', f.root, '--once',
+    ], { encoding: 'utf8', timeout: 30_000 });
+    assert.ifError(watchResult.error);
+    assert.equal(watchResult.status, 0, watchResult.stdout + watchResult.stderr);
+    assert.doesNotMatch(watchResult.stderr, /green Ship publication unconfirmed/, watchResult.stderr);
+    assert.match(watchResult.stdout, new RegExp(`EVENT:phase ${issue}`));
+    assert.match(watchResult.stdout, new RegExp(`EVENT:green ${issue}`));
+    const history = greenShipHistory({ root: f.root, issue, attempt: 1, repo: f.request.repo, pr: 1, worktree });
+    assert.equal(history.length, 1);
+    assert.equal(history[0].head, H);
+    assert.equal(history[0].pr, 1);
+
+    // 3. Deploy merges on the new prReport without certificate even though UNSTABLE is caused by optional red checks.
+    const merged = await f.call('merge', { workerAttempt: 1, certificate: undefined, pr: 1, prReport });
+    assert.equal(merged.state, 'merged');
+    assert.equal(f.read().merged, true);
+    assert.equal(merges(f), 1);
+    return { f, prReport };
+  };
+
+  // Case A: no branch-protection rulesets, red optional Devin Review + green validate.
+  await runFlow();
+
+  // Case B: required check `validate` passes; both optional Devin Review and optional non-bot check are red.
+  await runFlow({
+    requiredRules: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'validate' }] } }],
+    extraChecks: [{ __typename: 'CheckRun', name: 'optional-lint', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { commit: { oid: H } } }],
+  });
+
+  // Case C: required check `validate` itself is red -> Deploy still refuses without merging.
+  {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    f.mutate(s => {
+      s.mergeState = 'UNSTABLE';
+      s.requiredRules = [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'validate' }] } }];
+      s.checks[0].conclusion = 'FAILURE';
+      s.checks.push({ __typename: 'CheckRun', name: 'Devin Review', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { commit: { oid: H } } });
+    });
+    await assert.rejects(f.call('merge', { certificate: undefined, pr: 1 }), /checks unfinished or red/);
+    assert.equal(f.read().merged, false);
   }
 });

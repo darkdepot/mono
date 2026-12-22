@@ -1,28 +1,24 @@
 # Итог Ship
 
+Отчёт строится прямо из PR (`scripts/ship-pr.mjs report --repo <R> --pr <N>`) без ручного сертификата и повторной записи в Linear:
+
 ```text
-<1-3 строки: что готово, попытка, круги ревью из двух, ожидание из предела>
+<1-2 строки: что сделано и статус PR>
 PR: [#<номер>](<url>)
 Задача: `<ключ>` - <статус>
+Head SHA: <sha>
 
+Проверки: <строка Ship по последним событиям HEAD>
 Статус ревью:
-- Preflight: <ready/blocked/drift-candidate/needs-human/not run>; <локальная готовность>.
-- Ревью: <кто, круги, итог>; замечания бота, CI и владельца: <решены как>.
-- Documentation workflow: <запущен/пропущен/не настроен; влияние на голову>.
-- Bug/perf proof: <not applicable or original symptom/baseline + fix proof + regression proof/gap>.
-- Нерешённые обсуждения: <число>; слияние: <состояние>; бот: <исход или ждём>.
-
-Проверки: <строка Ship из описания PR>
-Простой Greptile: <N мин|не звали|не мерили>
+- Preflight: <ready/not run/requested review>
+- Слияние: <состояние хоста>; нерешённых обсуждений: <число>; комментариев ботов: <число>
+- Bug/perf proof: <not applicable or original symptom/baseline + fix proof + regression proof/gap>
 
 Проверено:
-- <что смотрел>.
+- <целевые и CI проверки>.
 Не проверено:
-- <ручное, браузер, прод, мобильный, выкладка, приёмка или «ничего известного»>.
+- <ручное, браузер, прод, мобильный, выкладка или «ничего известного»>.
 
-Что дальше: <обычно mono:deploy; альтернатива и её цена>.
-
-mono-ship green certificate: <записан/не записан + причина>
 Next: <mono:deploy | needs-human | blocked>
 ```
 

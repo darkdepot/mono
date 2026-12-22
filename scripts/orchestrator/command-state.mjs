@@ -1,7 +1,7 @@
 import { readBaseConfig } from '../settings.mjs';
 import { greptileModeAtBase } from '../greptile-ship.mjs';
 import fs from "node:fs";
-import { validateShipCertificate } from "../ship-certificate.mjs";
+import { shipBinding } from "../ship-certificate.mjs";
 import { qaDeliveryState, requireQaPassed } from '../qa-gate.mjs';
 import path from "node:path";
 import crypto from "node:crypto";
@@ -261,7 +261,7 @@ export function confirmedShip(root, entry) {
   // Host-owned round ledger: every admitted review round has a terminal result (done, refused or failed).
   const open = inFlight(readLedger(root, entry.issue, entry.attempt));
   if (open.length) throw new Error(`review round ${open[0].admission.collectionId} has no result yet; landing waits for every admitted round`);
-  validateShipCertificate(report);
+  shipBinding(report);
   return { report };
 }
 
@@ -328,7 +328,7 @@ export function attemptDeployContext(root, entry, report, overrides = {}) {
       throw new Error("deploy: invalid shipRepo in launch pins");
     pinsRepo = pins.shipRepo;
   }
-  const binding = pinsRepo ? validateShipCertificate(report, pinsRepo) : validateShipCertificate(report);
+  const binding = pinsRepo ? shipBinding(report, pinsRepo) : shipBinding(report);
   let repo = pinsRepo ?? binding.repo ?? null;
   if (overrideRepo !== undefined) {
     if (!/^[\w.-]+\/[\w.-]+$/u.test(overrideRepo)) throw new Error("deploy: --repo must be OWNER/REPO");
@@ -340,7 +340,7 @@ export function attemptDeployContext(root, entry, report, overrides = {}) {
 
 export function landedShip(root, entry, repo, config) {
   const { report } = confirmedShip(root, entry);
-  const { repo: certificateRepo, pr } = validateShipCertificate(report, repo);
+  const { repo: certificateRepo, pr } = shipBinding(report, repo);
   repo = certificateRepo;
   if (!repo) throw new Error("numeric ship certificate requires the record repository");
   const pins = effectivePins(entry);
@@ -701,7 +701,7 @@ export function retiredShip(root, issue, attempt, repo) {
   if (report.issue !== issue || report.attempt !== attempt || report.phase !== "ship" || report.status !== "green")
     throw new Error(`archived ship report of ${issue} a${attempt} is not green for this attempt`);
   if (receipt.deployHead && receipt.deployHead !== report.head) throw new Error(`retire receipt head differs from the archived Ship of ${issue} a${attempt}`);
-  const { repo: certificateRepo, pr } = validateShipCertificate(report, repo);
+  const { repo: certificateRepo, pr } = shipBinding(report, repo);
   if (!certificateRepo) throw new Error("numeric ship certificate requires the record repository");
   const branch = effectivePins(entry).baseRef?.replace(/^refs\/remotes\//, "").replace(/^origin\//, "").replace(/^refs\/heads\//, "");
   if (!branch || branch.startsWith("-") || /[\s~^:?*\[\\]/.test(branch)) throw new Error("landing branch unavailable in pins");

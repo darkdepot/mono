@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import { validateShipCertificate } from "./ship-certificate.mjs";
+import { shipBinding } from "./ship-certificate.mjs";
 import { requireObservedGreenShip, resolveObservedGreenShipRoot } from "./late-pr-remarks.mjs";
 import { qaDeliveryState } from './qa-gate.mjs';
 import { readGateConfig } from './settings.mjs';
@@ -76,7 +76,7 @@ function refuseDecisionEntries(report) {
     if (report[field] !== undefined && !(Array.isArray(report[field]) && !report[field].length))
       throw new Error(`${field}: decision entries no longer exist; remove the field from the report`);
 }
-// Earlier phases must exist for this attempt; only the latest earlier-phase report is checked here.
+// Earlier phases must exist for this attempt; preflight is optional (code -> ship directly is allowed).
 export function requirePredecessors(report, root, reportsDir, action) {
   const sameAttempt = candidate => candidate.issue === report.issue && candidate.attempt === report.attempt &&
     IDENTITY_FIELDS.every(field => candidate[field] === report[field]);
@@ -85,7 +85,10 @@ export function requirePredecessors(report, root, reportsDir, action) {
     const candidates = [...new Set([path.join(root, "reports", name), path.join(reportsDir, name),
       ...report.capsule.writable_roots.map(grant => path.join(grant, ".orchestrator", name))])]
       .filter(file => fs.existsSync(file)).map(file => validatePhase(readJson(file)));
-    if (!candidates.length) throw new Error(`phase ${phase} report is missing; publish it before ${action} ${report.phase}`);
+    if (!candidates.length) {
+      if (phase === "preflight") continue;
+      throw new Error(`phase ${phase} report is missing; publish it before ${action} ${report.phase}`);
+    }
     const latest = candidates[0];
     if (!sameAttempt(latest) || latest.phase !== phase || candidates.some(other => canonical(other) !== canonical(latest)))
       throw new Error(`phase ${phase} report is foreign or conflicts between mailboxes; reconcile before ${action} ${report.phase}`);
@@ -115,7 +118,7 @@ export function publishPhase(report, output, root) {
   if (report.phase === "code" && report.phase_result !== undefined && report.phase_result !== "in-progress")
     requireApprovedCriteria(report, criteriaRoot);
   const previous = fs.existsSync(output) ? validatePhase(readJson(output)) : null;
-  if (report.phase === "ship" && report.kind === "phase" && report.status === "green") validateShipCertificate(report);
+  if (report.phase === "ship" && report.kind === "phase" && report.status === "green") shipBinding(report);
   const content = value => { const { publishedAt, ...rest } = value; return rest; };
   const identical = previous && canonical(content(previous)) === canonical(content(report));
   let published = { ...report, publishedAt: new Date().toISOString() };
@@ -204,7 +207,7 @@ if (isMain(import.meta.url)) {
     else if (command === 'qa-status') {
       const report = readJson(args.report);
       if (['stage', 'phase', 'attempt', 'sequence', 'capsule'].some(key => Object.hasOwn(report, key))) validatePhase(report);
-      validateShipCertificate(report);
+      shipBinding(report);
       // MONO-532: the same settings as Deploy (choices overlay).
       const qa = qaDeliveryState({ root: args.root, config: readGateConfig(args.config), issue: report.issue,
         head: report.head, shipCertificate: report.certificate });

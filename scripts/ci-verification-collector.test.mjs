@@ -40,10 +40,8 @@ import {
   watchPinnedCiCheck,
 } from "./gate.mjs";
 import {
-  READY_APPEAR_MS,
-  READY_WAIT_MS,
+  checkReadyChecks,
   requiredReadyState,
-  waitForReadyChecks,
 } from "./ship-pr.mjs";
 
 const PACK_ROOT = fixturePack();
@@ -674,19 +672,20 @@ test("MONO-885 U8: red CI during host verification fallback overrides local host
   assert.match(validatePreflight(okReceipt, head, env.base, { pins: env.pins, binding: env.binding, expectedVerification: PASS_CMD }), /review clean/);
 });
 
-test("MONO-885 U9: ship-pr.mjs ready holds draft on red CI, waits while pending up to 60m, refuses missing required checks at 10m, allows missing optional checks and skipped/neutral", async () => {
+test("MONO-1085 / MONO-885 U9: ship-pr.mjs ready evaluates latest HEAD checks once without a second polling loop", async () => {
   const head = "c".repeat(40);
   const older = "d".repeat(40);
-  const checkRun = (name, { status = "COMPLETED", conclusion = "SUCCESS", sha = head, appSlug = "github-actions" } = {}) => ({
+  const checkRun = (name, { status = "COMPLETED", conclusion = "SUCCESS", sha = head, appSlug = "github-actions", completedAt } = {}) => ({
     __typename: "CheckRun",
     name,
     status,
     conclusion: status === "COMPLETED" ? conclusion : null,
     head: sha,
+    ...(completedAt ? { completedAt } : {}),
     checkSuite: { commit: { oid: sha }, app: { slug: appSlug } },
   });
   const makeSnap = (checks, requiredChecks = ["ship-req"]) => ({
-    snapshot: { head, checks, requiredChecks, rules: { available: true } },
+    head, checks, requiredChecks, rules: { available: true },
   });
 
   // 1. Missing optional check does not block; skipped and neutral on required checks pass.
@@ -694,82 +693,62 @@ test("MONO-885 U9: ship-pr.mjs ready holds draft on red CI, waits while pending 
     snapshot: makeSnap([
       checkRun("validate", { conclusion: "SKIPPED" }),
       checkRun("ship-req", { conclusion: "NEUTRAL" }),
-    ]).snapshot,
+    ]),
     head,
     policy: { requiredChecks: ["ship-req"] },
     ciCheck: "validate",
   });
   assert.equal(passState.ok, true);
-  assert.deepEqual(passState.missing, []);
+  assert.deepEqual(passState.deferred, []);
 
-  // 2. Pending required check waits until green, then succeeds.
-  let clock = Date.parse("2026-12-21T05:00:00.000Z");
-  let polls = 0;
-  const snapshots = [
-    makeSnap([checkRun("validate", { status: "IN_PROGRESS" }), checkRun("ship-req", { conclusion: "SUCCESS" })]),
-    makeSnap([checkRun("validate", { status: "IN_PROGRESS" }), checkRun("ship-req", { conclusion: "SUCCESS" })]),
-    makeSnap([checkRun("validate", { conclusion: "SUCCESS" }), checkRun("ship-req", { conclusion: "SUCCESS" })]),
-  ];
-  const readyOk = await waitForReadyChecks({
-    initial: snapshots[0],
-    readSnapshot: () => snapshots[Math.min(++polls, snapshots.length - 1)],
+  // 2. Latest event for HEAD wins (earlier red superseded by later green); single check, no poll loop.
+  const rerunPassed = checkReadyChecks({
+    snapshot: makeSnap([
+      checkRun("validate", { conclusion: "FAILURE", completedAt: "2026-12-21T05:00:00.000Z" }),
+      checkRun("validate", { conclusion: "SUCCESS", completedAt: "2026-12-21T05:05:00.000Z" }),
+      checkRun("ship-req", { conclusion: "SUCCESS" }),
+    ]),
     head,
     policy: {},
     ciCheck: "validate",
-    timeoutMs: READY_WAIT_MS,
-    pollMs: 60_000,
-    now: () => clock,
-    sleep: ms => { clock += ms; },
   });
-  assert.equal(polls, 2);
-  assert.equal(readyOk.snapshot.head, head);
+  assert.equal(rerunPassed.ok, true);
 
-  // 3. Missing required check (only present on older head) stops after appear window (10m) with a distinct never-appeared refusal, keeping PR draft.
-  clock = Date.parse("2026-12-21T06:00:00.000Z");
-  const startClock = clock;
-  await assert.rejects(
-    () => waitForReadyChecks({
-      initial: makeSnap([
-        checkRun("validate", { conclusion: "SUCCESS", sha: older }),
-        checkRun("ship-req", { conclusion: "SUCCESS" }),
-      ]),
-      readSnapshot: () => makeSnap([
-        checkRun("validate", { conclusion: "SUCCESS", sha: older }),
-        checkRun("ship-req", { conclusion: "SUCCESS" }),
-      ]),
-      head,
-      policy: {},
-      ciCheck: "validate",
-      timeoutMs: READY_WAIT_MS,
-      pollMs: 60_000,
-      now: () => clock,
-      sleep: ms => { clock += ms; },
+  // 3. Pending required check refuses immediately without polling; absent required check (e.g. ready_for_review) is deferred for merge gate.
+  assert.throws(
+    () => checkReadyChecks({
+      snapshot: makeSnap([checkRun("validate", { status: "IN_PROGRESS" }), checkRun("ship-req", { conclusion: "SUCCESS" })]),
+      head, policy: {}, ciCheck: "validate",
     }),
-    /stays draft: required CI checks never appeared after 10m \(missing: validate\)/,
+    /stays draft: required CI checks not green on head \(pending: validate\)/,
   );
-  assert.equal(clock - startClock, READY_APPEAR_MS, "must stop after the 10-minute appear window instead of waiting the full 60m ceiling");
+  const deferredOnOldHead = checkReadyChecks({
+    snapshot: makeSnap([checkRun("validate", { conclusion: "SUCCESS", sha: older }), checkRun("ship-req", { conclusion: "SUCCESS" })]),
+    head, policy: {}, ciCheck: "validate",
+  });
+  assert.equal(deferredOnOldHead.ok, true);
+  assert.deepEqual(deferredOnOldHead.deferred, ["validate"]);
 
-  // 4. Red check on head (even optional) refuses immediately without sleeping.
-  let slept = 0;
-  await assert.rejects(
-    () => waitForReadyChecks({
-      initial: makeSnap([
+  // 4. Optional red check on head does not block leaving Draft when required checks are green; required red check does block.
+  const optionalRedPassed = checkReadyChecks({
+    snapshot: makeSnap([
+      checkRun("validate", { conclusion: "SUCCESS" }),
+      checkRun("ship-req", { conclusion: "SUCCESS" }),
+      checkRun("optional-lint", { conclusion: "FAILURE" }),
+    ]),
+    head, policy: {}, ciCheck: "validate",
+  });
+  assert.equal(optionalRedPassed.ok, true);
+  assert.throws(
+    () => checkReadyChecks({
+      snapshot: makeSnap([
         checkRun("validate", { conclusion: "SUCCESS" }),
-        checkRun("ship-req", { conclusion: "SUCCESS" }),
-        checkRun("optional-lint", { conclusion: "FAILURE" }),
+        checkRun("ship-req", { conclusion: "FAILURE" }),
       ]),
-      readSnapshot: () => { throw new Error("should not re-read after red check"); },
-      head,
-      policy: {},
-      ciCheck: "validate",
-      timeoutMs: READY_WAIT_MS,
-      pollMs: 60_000,
-      now: () => clock,
-      sleep: ms => { slept += ms; },
+      head, policy: {}, ciCheck: "validate",
     }),
-    /stays draft: failed CI on head: optional-lint/,
+    /stays draft: failed CI on head: ship-req/,
   );
-  assert.equal(slept, 0);
 
   // 5. Ignored Greptile app failure does not block draft exit.
   const greptileIgnored = requiredReadyState({
@@ -777,7 +756,7 @@ test("MONO-885 U9: ship-pr.mjs ready holds draft on red CI, waits while pending 
       checkRun("validate", { conclusion: "SUCCESS" }),
       checkRun("ship-req", { conclusion: "SUCCESS" }),
       checkRun("Greptile Review", { conclusion: "FAILURE", appSlug: "greptile-apps" }),
-    ]).snapshot,
+    ]),
     head,
     policy: { shipBotMode: "on-demand" },
     ciCheck: "validate",
@@ -785,7 +764,7 @@ test("MONO-885 U9: ship-pr.mjs ready holds draft on red CI, waits while pending 
   assert.equal(greptileIgnored.ok, true);
 });
 
-test("MONO-885 round-1 regressions: collector restart recovery imports readCiVerified, deadline re-checks PR head, and ready enforces 60m ceiling", async t => {
+test("MONO-885 round-1 regressions: collector restart recovery imports readCiVerified and deadline re-checks PR head", async t => {
   // Regression 1: collector restarts after gate started (startedFile exists, no receipt yet) with ci-verified recorded.
   const env = makeCollectorEnv(t, { hostVerification: true, ciVerification: CI_PIN, verification: FAIL_CMD });
   const h1 = env.commit("r1.txt", "first\n");
@@ -814,7 +793,6 @@ test("MONO-885 round-1 regressions: collector restart recovery imports readCiVer
   const admStale = { collectionId: reqStale.collectionId, request: reqStale };
   const t0 = Date.parse("2026-12-21T07:00:00.000Z");
   let prHeadReads = 0;
-  // Seed initial wait at t0, then move PR head during readChecks at t0 + 900s.
   await assert.rejects(
     () => waitCiBeforeCollection(env.options, env.entry, admStale, env.pins, {
       now: () => t0,
@@ -834,146 +812,6 @@ test("MONO-885 round-1 regressions: collector restart recovery imports readCiVer
   assert.match(atDeadline.reason, /PR head moved/);
   assert.equal(prHeadReads, 2);
   assert.match(env.readLog(), new RegExp(`ci wait end ${head} head-changed`));
-
-  // Regression 3: ship-pr.mjs ready rejects a required check that turns green after the 10m deadline (10m 5s),
-  // both when readSnapshot finishes after deadline and when sleep overshoots past deadline.
-  const checkRun = (name, { status = "COMPLETED", conclusion = "SUCCESS" } = {}) => ({
-    __typename: "CheckRun",
-    name,
-    status,
-    conclusion: status === "COMPLETED" ? conclusion : null,
-    head,
-    checkSuite: { commit: { oid: head }, app: { slug: "github-actions" } },
-  });
-  const pendingSnap = { snapshot: { head, checks: [checkRun("validate", { status: "IN_PROGRESS" })], requiredChecks: [], rules: { available: true } } };
-  const greenSnap = { snapshot: { head, checks: [checkRun("validate", { conclusion: "SUCCESS" })], requiredChecks: [], rules: { available: true } } };
-
-  // 3a. readSnapshot finishes at 60m 5s with green check -> still fails ceiling timeout and keeps PR draft.
-  let clockA = Date.parse("2026-12-21T08:00:00.000Z");
-  await assert.rejects(
-    () => waitForReadyChecks({
-      initial: pendingSnap,
-      readSnapshot: () => {
-        clockA += 5_000;
-        return clockA > Date.parse("2026-12-21T09:00:00.000Z") ? greenSnap : pendingSnap;
-      },
-      head,
-      policy: {},
-      ciCheck: "validate",
-      timeoutMs: READY_WAIT_MS,
-      pollMs: 600_000,
-      now: () => clockA,
-      sleep: ms => { clockA += ms; },
-    }),
-    /stays draft: required CI checks not green after 60m \(pending: validate\)/,
-  );
-
-  // 3b. sleep overshoots to 60m 5s -> refuses immediately without accepting post-ceiling green snapshot.
-  let clockB = Date.parse("2026-12-21T09:00:00.000Z");
-  let readsAfterOvershoot = 0;
-  await assert.rejects(
-    () => waitForReadyChecks({
-      initial: pendingSnap,
-      readSnapshot: () => { readsAfterOvershoot += 1; return greenSnap; },
-      head,
-      policy: {},
-      ciCheck: "validate",
-      timeoutMs: READY_WAIT_MS,
-      pollMs: READY_WAIT_MS,
-      now: () => clockB,
-      sleep: ms => { clockB += ms + 5_000; },
-    }),
-    /stays draft: required CI checks not green after 60m \(pending: validate\)/,
-  );
-  assert.equal(readsAfterOvershoot, 0);
-});
-
-test("MONO-1037: ship-pr.mjs ready waits while checks are queued/running up to 60m ceiling, stops immediately on red, and refuses distinctly when checks never appear", async () => {
-  assert.equal(READY_WAIT_MS, 60 * 60_000);
-  assert.equal(READY_APPEAR_MS, 10 * 60_000);
-  const head = "e".repeat(40);
-  const checkRun = (name, { status = "COMPLETED", conclusion = "SUCCESS" } = {}) => ({
-    __typename: "CheckRun",
-    name,
-    status,
-    conclusion: status === "COMPLETED" ? conclusion : null,
-    head,
-    checkSuite: { commit: { oid: head }, app: { slug: "github-actions" } },
-  });
-  const snap = (checks, requiredChecks = []) => ({
-    snapshot: { head, checks, requiredChecks, rules: { available: true } },
-  });
-
-  // 1. CI missing for 2m, queued for 8m, in-progress for 15m (25m total), then green -> succeeds.
-  let clock = Date.parse("2026-12-21T10:00:00.000Z");
-  const start = clock;
-  const readyPassed = await waitForReadyChecks({
-    head,
-    policy: {},
-    ciCheck: "validate",
-    pollMs: 60_000,
-    now: () => clock,
-    sleep: ms => { clock += ms; },
-    readSnapshot: () => {
-      const elapsedMin = (clock - start) / 60_000;
-      if (elapsedMin < 2) return snap([]);
-      if (elapsedMin < 10) return snap([checkRun("validate", { status: "QUEUED" })]);
-      if (elapsedMin < 25) return snap([checkRun("validate", { status: "IN_PROGRESS" })]);
-      return snap([checkRun("validate", { conclusion: "SUCCESS" })]);
-    },
-  });
-  assert.equal(readyPassed.snapshot.head, head);
-  assert.equal(clock - start, 25 * 60_000);
-
-  // 2. Red CI terminates immediately without sleeping.
-  let redSlept = 0;
-  await assert.rejects(
-    () => waitForReadyChecks({
-      head,
-      policy: {},
-      ciCheck: "validate",
-      pollMs: 60_000,
-      now: () => clock,
-      sleep: ms => { redSlept += ms; },
-      readSnapshot: () => snap([checkRun("validate", { conclusion: "FAILURE" })]),
-    }),
-    /stays draft: failed CI on head: validate/,
-  );
-  assert.equal(redSlept, 0);
-
-  // 3. Checks never appeared -> distinct refusal after 10m (even if another required check is IN_PROGRESS).
-  let missingClock = Date.parse("2026-12-21T11:00:00.000Z");
-  const missingStart = missingClock;
-  await assert.rejects(
-    () => waitForReadyChecks({
-      head,
-      policy: {},
-      ciCheck: "validate",
-      pollMs: 60_000,
-      now: () => missingClock,
-      sleep: ms => { missingClock += ms; },
-      readSnapshot: () => snap([checkRun("ship-req", { status: "IN_PROGRESS" })], ["ship-req"]),
-    }),
-    /stays draft: required CI checks never appeared after 10m \(missing: validate\)/,
-  );
-  assert.equal(missingClock - missingStart, READY_APPEAR_MS);
-
-  // 4. 60-minute safety ceiling triggers cleanly while check stays IN_PROGRESS.
-  let ceilingClock = Date.parse("2026-12-21T12:00:00.000Z");
-  const ceilingStart = ceilingClock;
-  await assert.rejects(
-    () => waitForReadyChecks({
-      head,
-      policy: {},
-      ciCheck: "validate",
-      pollMs: 5 * 60_000,
-      now: () => ceilingClock,
-      sleep: ms => { ceilingClock += ms; },
-      readSnapshot: () => snap([checkRun("validate", { status: "IN_PROGRESS" })]),
-    }),
-    /stays draft: required CI checks not green after 60m \(pending: validate\)/,
-  );
-  assert.equal(ceilingClock - ceilingStart, READY_WAIT_MS);
 });
 
 test("MONO-1037: collector waits 25m while CI is queued/running, stops immediately on red, reports distinct never-appeared refusal, and enforces 60m ceiling", async t => {

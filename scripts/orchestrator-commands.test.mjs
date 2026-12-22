@@ -3022,7 +3022,6 @@ test('collector decide binds a late decision to the admitted head and records on
   const { decideGreptile } = await import('./orchestrator/collector.mjs');
   const { admitRound, hostRunMarker, openHostRun, settleHostRun } = await import('./review-rounds.mjs');
   const { greptilePublications, readGreptileDecision } = await import('./greptile-ship.mjs');
-  const { requireGreptileDecision } = await import('./ship-pr.mjs');
   const { fixture, request, io, comments, pr, root, issue, attempt, head, base, repo, number, evidenceRoot, branch, pins } = decisionFixture(t);
   await assert.rejects(decideGreptile(fixture, io), /no clean review receipt/);
   assert.throws(() => checkCollectionRequest({ ...request, greptileDecision: { action: 'call' } }), /greptileDecision/);
@@ -3065,18 +3064,6 @@ test('collector decide binds a late decision to the admitted head and records on
   assert.deepEqual(readGreptileDecision(request, repo, number, publications), { action: 'call', reason: fixture.reason, origin: 'manual', firstCleanAt: clean.recordedAt });
   intercept.mock.restore();
   assert.ok(triedToLaunch);
-
-  const policy = { shipBotMode: 'on-demand' }, snapshot = { greptile: publications };
-  const ready = t.mock.fn(() => {
-    assert.throws(() => openHostRun(evidenceRoot, otherRun, otherAttempt), { code: 'EHOSTRUN' });
-  });
-  requireGreptileDecision(request, repo, number, snapshot, policy);
-  openHostRun(evidenceRoot, otherRun, otherAttempt);
-  assert.throws(() => requireGreptileDecision(request, repo, number, snapshot, policy, ready), /waits for host verification/);
-  assert.equal(ready.mock.callCount(), 0);
-  settleHostRun(evidenceRoot, otherRun, otherAttempt);
-  requireGreptileDecision(request, repo, number, snapshot, policy, ready);
-  assert.equal(ready.mock.callCount(), 1);
 
   const foreign = greptilePublications([{ ...comments[0], user: { login: 'another-author', id: 43 } }]);
   assert.throws(() => readGreptileDecision(request, repo, number, foreign), /does not match host evidence/);

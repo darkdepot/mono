@@ -217,28 +217,17 @@ Required:
 - Commit state reported, with commits created only when safe and configured.
 - Preflight certificate emitted with status `ready`, `blocked`, `drift-candidate`, or `needs-human`.
 
-Forbidden:
-
-- Running or claiming `mono:review pre-ship`.
-- Running or claiming `mono:check pre-ship`.
-- Creating the final PR.
-- Merging, deploying, or closing Linear Issues.
-- Replacing the review round with Compound `ce-code-review`, built-in `/review`, ad hoc review, or a hand-written self-review.
-
-Gate: `mono:preflight` certificate, then `mono:ship`.
+Preflight (`skills/preflight/SKILL.md`) is optional: use it when you want a local scenario run or requested manual review on the current diff before Ship.
 
 ## Ship
 
-`mono:ship` (`skills/ship/SKILL.md`) takes the draft PR opened by `mono:preflight` out
-of draft against its certificate, documents and stabilizes it, runs `mono:check pre-ship`, moves the Issue to
-`In Review` and records `mono-ship green certificate`. It never merges, deploys,
-closes Issues or records deploy evidence.
+`mono:ship` (`skills/ship/SKILL.md`) moves the PR out of draft and checks host branch-protection requirements and latest `HEAD` checks in one pass (without waiting for Greptile, a second checks poll, second admission, manual certificate, or duplicate Linear write). The Ship report is built directly from the PR (`ship-pr.mjs report`). It never merges, deploys, closes Issues or records deploy evidence.
 
-Gate: `mono-ship green certificate`, then `mono:deploy`.
+Next: `mono:deploy`.
 
 ## Deploy
 
-After `mono-ship green certificate`, `mono:deploy` merges, proves delivery, closes the Issue and retires the worker after closeout.
+After green Ship, `mono:deploy` merges, proves delivery, closes the Issue and retires the worker after closeout.
 Rules, outcomes and owner lines live in [skills/deploy/SKILL.md](../skills/deploy/SKILL.md) and its references.
 
 ## Orchestration

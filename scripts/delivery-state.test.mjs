@@ -49,17 +49,20 @@ test("phase chain: earlier phases are required; no report waits for a confirmati
   try {
     assert.throws(() => publishPhase(candidate("preflight"), file("preflight")), /phase code report is missing/);
     publishPhase(candidate("code"), file("code"));
+    // MONO-1085: preflight is optional and green ship accepts PR-derived report without manual certificate.
+    publishPhase({ ...candidate("ship"), status: "green", pr: 42, prReport: { url: "https://github.com/o/r/pull/42", head } }, file("ship"));
+    fs.unlinkSync(file("ship"));
     publishPhase(candidate("code", 2), file("code"));
     publishPhase(candidate("preflight", 1), file("preflight"));
     publishPhase(candidate("preflight", 2), file("preflight"));
     assert.throws(() => publishPhase(candidate("preflight", 1), file("preflight")), /sequence must advance/);
-    publishPhase(candidate("ship"), file("ship"));
+    publishPhase(candidate("ship", 2), file("ship"));
     assert.equal(fs.existsSync(path.join(root, "confirmations")), false);
     const fallback = path.join(worktree, ".orchestrator", "MONO-75-phase-code.json");
     fs.mkdirSync(path.dirname(fallback), { recursive: true });
     fs.copyFileSync(file("code"), fallback);
     fs.writeFileSync(fallback, JSON.stringify({ ...JSON.parse(fs.readFileSync(fallback, "utf8")), sequence: 3 }));
-    assert.throws(() => publishPhase(candidate("ship", 2), file("ship")), /phase code report is foreign or conflicts between mailboxes/);
+    assert.throws(() => publishPhase(candidate("ship", 3), file("ship")), /phase code report is foreign or conflicts between mailboxes/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -298,6 +301,37 @@ test('ship-green-certificate: publication and landing share issue/head/PR valida
     assert.throws(() => landedShip(root, entry), /review round preflight-collect:.*:1 has no result yet; landing waits/, 'an admitted round in flight blocks landing, even if the worker overwrote its request');
     recordResult(root, issue, 1, admission, { status: 'refused', reason: 'fixture' });
     assert.deepEqual(landedShip(root, entry), { repo: 'owner/repo', pr: 162, head, branch: 'main' }, 'a refused round is terminal and never blocks landing forever');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('MONO-1085 regression: certificate-less green Ship report (prReport) passes confirmedShip, attemptDeployContext, and landedShip', async () => {
+  const { confirmedShip, attemptDeployContext, landedShip } = await import('./orchestrator/command-state.mjs');
+  const { shipReportFromPr } = await import('./ship-certificate.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-pr-report-'));
+  const head = 'c'.repeat(40), issue = 'MONO-1085';
+  const entry = { issue, attempt: 1, stage: 'mono-deliver', packVersion: 'test', surfaceRevision: 4,
+    worktree: root, config: path.join(root, 'config.json'), spawned_at: new Date(Date.now() - 1000).toISOString(), pinsVersion: 0 };
+  fs.writeFileSync(entry.config, JSON.stringify({}));
+  const file = phase => path.join(root, 'reports', `${issue}-phase-${phase}.json`);
+  const candidate = phase => ({ ...entry, phase, sequence: 1, kind: 'phase', head,
+    linear_mutations_pending: [], capsule: { phase, head, open_queue: [], decisions: [], writable_roots: [root] } });
+  try {
+    // Code -> Ship directly (no preflight phase, no manual certificate).
+    publishPhase(candidate('code'), file('code'));
+    const prReport = shipReportFromPr({ repo: 'owner/repo', number: 162, issue, head, snapshot: { head, checks: [], threads: [], botComments: [], mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE' } });
+    const published = publishPhase({ ...candidate('ship'), status: 'green', prReport }, file('ship'));
+    const pinsFile = path.join(root, 'dispatch', `${issue}-a1`, 'pins.json');
+    fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+    fs.writeFileSync(pinsFile, JSON.stringify({ baseRef: 'origin/main' }));
+    entry.pins = { file: pinsFile, digest: createHash('sha256').update(fs.readFileSync(pinsFile)).digest('hex') };
+    fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ [issue]: entry }));
+    const confirmed = confirmedShip(root, entry);
+    assert.equal(confirmed.report.head, head);
+    assert.equal(confirmed.report.certificate, undefined);
+    const ctx = attemptDeployContext(root, entry, published);
+    assert.equal(ctx.repo, 'owner/repo');
+    assert.equal(ctx.pr, 162);
+    assert.deepEqual(landedShip(root, entry), { repo: 'owner/repo', pr: 162, head, branch: 'main' });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
