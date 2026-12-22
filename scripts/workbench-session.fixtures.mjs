@@ -1758,12 +1758,13 @@ test('MONO-1082 / MONO-1076: stage recovers after a rejected call, new tool, mis
   assert.deepEqual(createdDone.created, { issue: task.id, issueId: issue, projectId: null });
 });
 
-test('MONO-1082 regression 1: switching CLAUDE_CONFIG_DIR to a profile copy with installed roles returns its definition and passes agent-launch check', t => {
+test('MONO-1082 regression 1: switching CLAUDE_CONFIG_DIR to a profile copy with fresh mtime returns its definition and passes agent-launch check by content sha256', t => {
   const g = fixture(t, 'claude-work', 'handoff', 'work', false, 'demo');
   const copyDir = path.join(g.env.HOME, '.claude-other');
   fs.cpSync(path.join(g.env.HOME, '.claude-work'), copyDir, { recursive: true });
   const copiedDef = path.join(copyDir, 'agents', g.role.name + '.md');
-  fs.utimesSync(copiedDef, 1, 1);
+  const freshMtime = new Date(Date.now() + 60_000);
+  fs.utimesSync(copiedDef, freshMtime, freshMtime);
   g.env.CLAUDE_CONFIG_DIR = copyDir;
   const started = ok(g.launch());
   assert.equal(started.definition, copiedDef);
@@ -1771,4 +1772,10 @@ test('MONO-1082 regression 1: switching CLAUDE_CONFIG_DIR to a profile copy with
     '--config', g.file, '--name', started.name, '--definition', started.definition, '--session-started', started.started, ...g.before]);
   assert.equal(check.status, 0, check.stderr);
   assert.equal(JSON.parse(check.stdout).mode, 'claude-agent');
+  // Tampering content is rejected by sha256 even when mtime is set in the past.
+  const originalBytes = fs.readFileSync(copiedDef);
+  fs.writeFileSync(copiedDef, Buffer.concat([originalBytes, Buffer.from('\n<!-- tampered -->\n')]));
+  fs.utimesSync(copiedDef, 1, 1);
+  refused(g.launch(), /не совпадает со сборкой/, 1);
+  fs.writeFileSync(copiedDef, originalBytes);
 });

@@ -604,17 +604,12 @@ export function prepare(input) {
     publishProbe(location, [{ bundle, configDir, pinned, agents: pinned.agents, cwd: test.cwd }], ready);
     const before = active(m, installed);
     const pairBefore = [];
-    for (const { name } of Object.values(roles)) {
-      const file = path.join(pinned.agents, name + '.md');
-      const modified = stat(file).mtimeMs;
-      need(modified > test.started, 'роль не новее чата');
-      try { uniqueDefinition(context(m, test.started, main), name); }
-      catch (error) {
-        if (!error.message.includes('до старта сессии')) throw error;
-        pairBefore.push({ name, started: test.started, modified, refusal: error.message });
-      }
+    for (const { name, sha256 } of Object.values(roles)) {
+      const { role, file } = uniqueDefinition(context(m, test.started, main), name);
+      need(role.sha256 === sha256 && file === path.join(pinned.agents, name + '.md'), 'роль не совпала со сборкой');
+      pairBefore.push({ name, file, sha256: role.sha256 });
     }
-    need(pairBefore.length === 2, 'нет первого отказа');
+    need(pairBefore.length === 2, 'нет пары ролей');
     save({ installation, before, pairBefore, wakes: [], guards: {}, revision: 0, clockFailures: 0, beforeChecksums });
     return {
       prepared: installation,

@@ -23,12 +23,13 @@ const pack = path.resolve(import.meta.dirname, '..');
 const marker = 'mono-workbench ';
 const validId = id => typeof id === 'string' && /^[\w-]+$/.test(id);
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
-function bytes(file, before = Infinity) {
+function rawBytes(file, before = Infinity) {
   const info = stat(file);
   need(info?.isFile() && fs.realpathSync(file) === file && info.mtimeMs < before,
     'нет обычного файла, подготовленного до старта сессии');
-  return fs.readFileSync(file, 'utf8');
+  return fs.readFileSync(file);
 }
+const bytes = (file, before = Infinity) => rawBytes(file, before).toString('utf8');
 const json = (file, before) => JSON.parse(bytes(file, before));
 const journal = file => bytes(file).split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
 const emptyTimeline = () => ({ events: [], tools: new Set(), agents: new Set(), instructions: [], summaries: [], seenLinear: false });
@@ -51,22 +52,18 @@ function closedInstall() {
 function uniqueDefinition(ctx, name) {
   const role = Object.values(ctx.bundle.roles).find(item => item.name === name);
   need(role, 'неизвестная или устаревшая роль');
-  const candidates = [];
-  if (ctx.configDir) {
+  const dirs = [];
+  for (const base of [ctx.configDir, ctx.profileDir]) {
+    if (!base) continue;
     let dir;
-    try { dir = agentsDir(ctx.configDir, { home, allowedOwners: ctx.allowedOwners }); }
-    catch { dir = path.join(ctx.configDir, 'agents'); }
-    candidates.push({ file: path.join(dir, name + '.md'), before: ctx.fallbackProfile ? Infinity : (ctx.fileBefore ?? ctx.started) });
+    try { dir = agentsDir(base, { home, allowedOwners: ctx.allowedOwners }); }
+    catch { dir = path.join(stat(base) ? fs.realpathSync(base) : base, 'agents'); }
+    if (!dirs.includes(dir)) dirs.push(dir);
   }
-  if (ctx.profileDir && ctx.profileDir !== ctx.configDir) {
-    let dir;
-    try { dir = agentsDir(ctx.profileDir, { home, allowedOwners: ctx.allowedOwners }); }
-    catch { dir = path.join(ctx.profileDir, 'agents'); }
-    candidates.push({ file: path.join(dir, name + '.md'), before: ctx.fileBefore ?? ctx.started });
-  }
-  for (const candidate of candidates) {
-    if (stat(candidate.file)?.isFile()) {
-      return { role: checkWorkbenchRole(ctx.bundle, name, bytes(candidate.file, candidate.before)), file: candidate.file };
+  for (const dir of dirs) {
+    const file = path.join(dir, name + '.md');
+    if (stat(file)?.isFile()) {
+      return { role: checkWorkbenchRole(ctx.bundle, name, rawBytes(file)), file };
     }
   }
   return { role, file: '' };
@@ -257,12 +254,12 @@ export function readSessionTimeline(file, session, cwd, expectedStart) {
 
 function resolveProfileWithFallback(ready, realHome, configDir) {
   try {
-    return { profile: sessionProfile(ready, realHome, configDir), fallback: false };
+    return sessionProfile(ready, realHome, configDir);
   } catch {
     const keys = Object.keys(ready?.packRoots ?? {}).filter(key => key !== 'antigravity');
     const matched = keys.find(key => ready.packRoots[key] === pack);
-    if (matched) return { profile: matched, fallback: true };
-    if (keys[0]) return { profile: keys[0], fallback: true };
+    if (matched) return matched;
+    if (keys[0]) return keys[0];
     throw new Error('профиль не подготовлен');
   }
 }
@@ -348,7 +345,7 @@ function sessionContext(requested, probe = false, budget, { probeRootOverride = 
   const readyRaw = stat(readyFile) ? bytes(readyFile) : null;
   need(readyRaw !== null, effectiveProbe ? 'нет обычного файла, подготовленного до старта сессии' : NOT_INSTALLED);
   const readyPreview = JSON.parse(readyRaw);
-  const { profile, fallback: fallbackProfile } = resolveProfileWithFallback(readyPreview, realHome, configDir);
+  const profile = resolveProfileWithFallback(readyPreview, realHome, configDir);
   const adopted = Boolean(activePublication && !activePublication.legacyPub0 &&
     hasValidAdoption({ root: sessionRoot, publication: activePublication, profile, claudeId: session, journalFile: file }));
   if (activePublication && !activePublication.legacyPub0 && !adopted && cls.role.inScope) {
@@ -407,7 +404,7 @@ function sessionContext(requested, probe = false, budget, { probeRootOverride = 
     client: 'claude', bundle, state, main, file, session, cwd, started, fileBefore, adopted,
     allowTestRoleOnly: Boolean(cls.allowTestRoleOnly),
     testTarget,
-    publication: activePublication, sessionRoot, configDir, profileDir, allowedOwners, fallbackProfile,
+    publication: activePublication, sessionRoot, configDir, profileDir, allowedOwners,
     agents: file ? path.join(path.dirname(file), session, 'subagents') : null,
   };
 }
@@ -813,9 +810,9 @@ function launch(ctx, options, route) {
   }
   const { role, file } = uniqueDefinition(ctx, options.name);
   need(options.definition && options.file, 'нужны определение роли и настройки продукта');
+  if (options.definition !== file) checkWorkbenchRole(bundle, options.name, rawBytes(options.definition));
   need(role.role === options.role && (!options.kind || id.endsWith('-' + options.kind + '-scout')) &&
     role.model === route.model && role.effort === route.effort &&
-    (!file || options.definition === file) &&
     options.file === path.join(bundle.productRoot, CONFIG_FILE),
     'не совпали роль, файл или настройки');
 }

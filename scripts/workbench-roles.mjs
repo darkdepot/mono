@@ -313,10 +313,11 @@ export function selectWorkbenchRole(bundle, requestedRole, classification = null
   return { id: requestedRole, role: bundle.roles[requestedRole] };
 }
 
-// Compare with the fresh build, never a manifest supplied alongside the file.
+// Compare with the fresh build by content (sha256 of bytes), never by file date or external manifest.
 export function checkWorkbenchRole(bundle, name, bytes) {
   const expected = Object.values(bundle.roles).find(role => role.name === name);
-  if (!expected || !Buffer.from(expected.bytes).equals(Buffer.from(bytes))) {
+  const expectedSha = expected && (expected.sha256 ?? sha256(expected.bytes));
+  if (!expected || sha256(bytes) !== expectedSha) {
     throw new Error(`Workbench: ${name} не совпадает со сборкой. Пересоберите роль и примите актуальную публикацию.`);
   }
   return expected;

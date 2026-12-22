@@ -84,8 +84,7 @@ test('settings drift rejects the loaded model and effort until a rebuilt definit
   f.write('stage.md', renderAgentDefinition(source, route));
   const editedAt = new Date(Date.parse(options['session-started']) + 1000);
   fs.utimesSync(rendered, editedAt, editedAt);
-  await assert.rejects(prepareAgentLaunch(options, goodLogins), /определение устарело.*новую сессию/);
-  assert.equal((await prepareAgentLaunch({ ...options, 'session-started': session() }, goodLogins)).model, other);
+  assert.equal((await prepareAgentLaunch(options, goodLogins)).model, other);
 });
 
 test('a missing definition or a pack template without model names the fix instead of a path error', async t => {
@@ -161,10 +160,8 @@ test('QA renders the selected Claude route and records the assigned recording be
   f.write('qa.md', rebuilt.stdout);
   const changedAt = new Date(started.valueOf() + 1000);
   fs.utimesSync(loaded, changedAt, changedAt);
-  refusal(launch(started, ['--recording', 'cast']), /определение устарело.*новую сессию/);
 
-  const fresh = startedAfterLoad();
-  const task = success(launch(fresh, ['--recording', 'cast']));
+  const task = success(launch(started, ['--recording', 'cast']));
   assert.equal(task.launch.agent, qaAgent);
   assert.equal(task.launchFile, fs.realpathSync(taskLaunch));
   assert.deepEqual(JSON.parse(fs.readFileSync(task.launchFile)), task.launch);
@@ -175,25 +172,25 @@ test('QA renders the selected Claude route and records the assigned recording be
   assert.equal(path.dirname(task.launch.mainVideo), path.dirname(task.launchFile));
   assert.equal(path.extname(task.launch.mainVideo), '.cast');
   assert.equal(fs.existsSync(task.launch.mainVideo), false);
-  const retry = success(launch(fresh, ['--recording', 'cast']));
+  const retry = success(launch(started, ['--recording', 'cast']));
   assert.notEqual(retry.launch.id, task.launch.id);
   assert.notEqual(retry.launch.mainVideo, task.launch.mainVideo);
 
   f.expected('project', 'behavior');
-  const project = success(launch(fresh, ['--scope', 'project', '--recording', 'webm']));
+  const project = success(launch(started, ['--scope', 'project', '--recording', 'webm']));
   assert.equal(project.launch.scope, 'project');
   assert.equal(path.extname(project.launch.mainVideo), '.webm');
 
   f.expected('task', 'no-behavior');
-  const short = success(launch(fresh, ['--video-omission-reason', 'Only documentation changed']));
+  const short = success(launch(started, ['--video-omission-reason', 'Only documentation changed']));
   assert.equal(short.launch.mainVideo, null);
   assert.equal(short.launch.videoOmissionReason, 'Only documentation changed');
   assert.equal(short.progress, null);
-  refusal(launch(fresh, ['--recording', 'mp4']), /no-behavior requires a reason/);
+  refusal(launch(started, ['--recording', 'mp4']), /no-behavior requires a reason/);
   assert.equal(JSON.parse(fs.readFileSync(taskLaunch)).id, short.launch.id);
 
   f.write('login', '#!/bin/sh\nprintf \'%s\\n\' \'{"loggedIn":false}\'\nexit 1\n');
-  refusal(launch(fresh, ['--video-omission-reason', 'Only documentation changed']), /qa \(claude-.*\).*войди в Claude/);
+  refusal(launch(started, ['--video-omission-reason', 'Only documentation changed']), /qa \(claude-.*\).*войди в Claude/);
   assert.equal(JSON.parse(fs.readFileSync(taskLaunch)).id, short.launch.id);
 });
 
