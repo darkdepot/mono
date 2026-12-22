@@ -11,7 +11,9 @@ import { awakeWindow, powerEvents } from "../qa-sleep.mjs";
 import { commandFlags, allowedFlags } from "./command-state.mjs";
 
 export const REPORT_END_MARKER = "<!-- mono:report-end -->";
-export const WAIT_KINDS = Object.freeze(["helper", "agent", "ci", "qa", "live-run", "other"]);
+export const KNOWN_WAIT_KINDS = Object.freeze(["helper", "agent", "ci", "qa", "live-run", "other"]);
+
+const SIGNAL_NUMBERS = Object.freeze({ SIGHUP: 1, SIGINT: 2, SIGTERM: 15, SIGKILL: 9 });
 
 const FALLBACK_WAITS = Object.freeze({
   helperSec: 2100,
@@ -58,9 +60,13 @@ function requireRoot(root) {
   if (!path.isAbsolute(root ?? "")) throw new WaitError("absolute --root required");
 }
 
+function withWaitLock(file, action, options = {}) {
+  return withLockSync(file, action, { reclaimDead: true, waitMs: 30_000, ...options });
+}
+
 function requireKind(kind) {
-  if (!WAIT_KINDS.includes(kind)) {
-    throw new WaitError(`unknown wait kind "${kind ?? ""}"; expected one of: ${WAIT_KINDS.join(", ")}`);
+  if (typeof kind !== "string" || !kind.trim() || /[\s\r\n]/.test(kind)) {
+    throw new WaitError("non-empty wait kind without whitespace required");
   }
 }
 
@@ -116,8 +122,15 @@ export function readEvents(root, { since = 0 } = {}) {
   for (const line of fs.readFileSync(file, "utf8").split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    let parsed;
-    try { parsed = JSON.parse(trimmed); } catch { continue; }
+    let parsed = null;
+    try { parsed = JSON.parse(trimmed); }
+    catch {
+      // Recover if a prior crash left a torn prefix glued before a valid JSON event object.
+      const idx = trimmed.lastIndexOf('{"seq":');
+      if (idx > 0) {
+        try { parsed = JSON.parse(trimmed.slice(idx)); } catch { parsed = null; }
+      }
+    }
     if (!parsed || typeof parsed !== "object" || !Number.isSafeInteger(parsed.seq)) continue;
     if (parsed.seq > lastSeq) lastSeq = parsed.seq;
     if (parsed.seq > sinceSeq) events.push(parsed);
@@ -125,9 +138,27 @@ export function readEvents(root, { since = 0 } = {}) {
   return { lastSeq, events };
 }
 
+function needsLeadingNewline(file) {
+  let fd;
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size === 0) return false;
+    fd = fs.openSync(file, "r");
+    const lastByte = Buffer.alloc(1);
+    const bytesRead = fs.readSync(fd, lastByte, 0, 1, stat.size - 1);
+    return bytesRead === 1 && lastByte[0] !== 0x0a;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
 export function appendEvent(root, { event, target = "-", detail = "", nowMs = Date.now() }) {
   requireRoot(root);
-  return withLockSync(eventsLockFile(root), () => {
+  return withWaitLock(eventsLockFile(root), () => {
     const file = eventsFile(root);
     const { lastSeq } = readEvents(root, { since: 0 });
     const seq = lastSeq + 1;
@@ -135,16 +166,17 @@ export function appendEvent(root, { event, target = "-", detail = "", nowMs = Da
     const line = `${at} EVENT:${event} ${target} ${detail}`.trimEnd();
     const record = { seq, at, event, target, detail, line };
     fs.mkdirSync(path.dirname(file), { recursive: true });
+    const prefix = needsLeadingNewline(file) ? "\n" : "";
     const fd = fs.openSync(file, "a", 0o600);
     try {
-      fs.writeSync(fd, JSON.stringify(record) + "\n");
+      fs.writeSync(fd, prefix + JSON.stringify(record) + "\n");
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
     try { syncDir(path.dirname(file)); } catch {}
     return record;
-  }, { tries: 50, delayMs: 20 });
+  });
 }
 
 // Advisory watcher pulse check (AGENTS.md: no new refusal gate; warn only).
@@ -199,23 +231,28 @@ export function openWait({
   }
   const resolvedReport = reportPath ? path.resolve(reportPath) : null;
   const warning = watcherPulseWarning(root, nowMs);
-  const wait = {
-    id,
-    kind,
-    openedAt: new Date(nowMs).toISOString(),
-    timeoutSec: resolvedTimeout,
-    reportPath: resolvedReport,
-    note: typeof note === "string" && note.trim() ? note.trim() : null,
-    status: "open",
-    closedAt: null,
-    closeReason: null,
-    deadlineEmittedAt: null,
-  };
-  withLockSync(waitsLockFile(root), () => {
+  const wait = withWaitLock(waitsLockFile(root), () => {
     const waits = readWaits(root);
-    waits[id] = wait;
+    const prevGeneration = Number.isSafeInteger(waits[id]?.generation) && waits[id].generation > 0
+      ? waits[id].generation
+      : (Object.hasOwn(waits, id) ? 1 : 0);
+    const next = {
+      id,
+      kind,
+      generation: prevGeneration + 1,
+      openedAt: new Date(nowMs).toISOString(),
+      timeoutSec: resolvedTimeout,
+      reportPath: resolvedReport,
+      note: typeof note === "string" && note.trim() ? note.trim() : null,
+      status: "open",
+      closedAt: null,
+      closeReason: null,
+      deadlineEmittedAt: null,
+    };
+    waits[id] = next;
     writeWaitsUnlocked(root, waits);
-  }, { tries: 50, delayMs: 20 });
+    return next;
+  });
   const agentInstruction = resolvedReport ? agentReportInstruction(resolvedReport) : null;
   return { wait, warning, agentInstruction };
 }
@@ -223,7 +260,7 @@ export function openWait({
 export function closeWait({ root, id, reason = "closed", nowMs = Date.now() } = {}) {
   requireRoot(root);
   requireId(id);
-  return withLockSync(waitsLockFile(root), () => {
+  return withWaitLock(waitsLockFile(root), () => {
     const waits = readWaits(root);
     if (!Object.hasOwn(waits, id)) throw new WaitError(`wait "${id}" not found in waits.json`);
     const updated = {
@@ -235,7 +272,7 @@ export function closeWait({ root, id, reason = "closed", nowMs = Date.now() } = 
     waits[id] = updated;
     writeWaitsUnlocked(root, waits);
     return updated;
-  }, { tries: 50, delayMs: 20 });
+  });
 }
 
 export function extendWait({ root, id, addSec = null, timeoutSec = null, nowMs = Date.now() } = {}) {
@@ -244,7 +281,7 @@ export function extendWait({ root, id, addSec = null, timeoutSec = null, nowMs =
   if (addSec === null && timeoutSec === null) {
     throw new WaitError("extend requires --add-sec <N> or --timeout-sec <N>");
   }
-  return withLockSync(waitsLockFile(root), () => {
+  return withWaitLock(waitsLockFile(root), () => {
     const waits = readWaits(root);
     if (!Object.hasOwn(waits, id)) throw new WaitError(`wait "${id}" not found in waits.json`);
     const current = waits[id];
@@ -252,8 +289,10 @@ export function extendWait({ root, id, addSec = null, timeoutSec = null, nowMs =
     const nextTimeout = timeoutSec !== null
       ? parsePositiveSec(timeoutSec, "--timeout-sec")
       : current.timeoutSec + parsePositiveSec(addSec, "--add-sec");
+    const nextGeneration = (Number.isSafeInteger(current.generation) && current.generation > 0 ? current.generation : 1) + 1;
     const updated = {
       ...current,
+      generation: nextGeneration,
       timeoutSec: nextTimeout,
       extendedAt: new Date(nowMs).toISOString(),
       deadlineEmittedAt: null,
@@ -261,7 +300,7 @@ export function extendWait({ root, id, addSec = null, timeoutSec = null, nowMs =
     waits[id] = updated;
     writeWaitsUnlocked(root, waits);
     return updated;
-  }, { tries: 50, delayMs: 20 });
+  });
 }
 
 export function openWaitsSummary(root) {
@@ -290,10 +329,10 @@ export async function untilEvent({
 } = {}) {
   requireRoot(root);
   const defaults = waitDefaults(packRoot);
-  const maxSec = defaults.untilMaxSec ?? FALLBACK_WAITS.untilMaxSec;
+  const defaultSec = defaults.untilMaxSec ?? FALLBACK_WAITS.untilMaxSec;
   const boundedSec = timeoutSec !== null && timeoutSec !== undefined
-    ? Math.min(parsePositiveSec(timeoutSec, "--timeout-sec"), maxSec)
-    : maxSec;
+    ? parsePositiveSec(timeoutSec, "--timeout-sec")
+    : defaultSec;
   const startMs = now();
   while (true) {
     const { lastSeq, events } = readEvents(root, { since });
@@ -330,15 +369,53 @@ export async function runWait({
   if (typeof command !== "string" || !command.trim()) throw new WaitError("command after -- is required");
   const { wait, warning } = openWait({ root, kind, id, timeoutSec, note, packRoot });
   const outcome = await new Promise(resolve => {
-    const child = spawn(command, args, { cwd, env, stdio });
+    const detached = process.platform !== "win32";
+    const child = spawn(command, args, { cwd, env, stdio, detached });
     let settled = false;
+    let forwardedSignal = null;
+    let killTimer = null;
+    const signalGroup = sig => {
+      if (!child.pid) return;
+      if (detached) {
+        try { process.kill(-child.pid, sig); return; }
+        catch (error) { if (error?.code === "ESRCH") return; }
+      }
+      try { child.kill(sig); } catch {}
+    };
+    const cleanupSignals = () => {
+      if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+      for (const [sig, fn] of handlers) process.off(sig, fn);
+    };
     const finish = (code, signal, error = null) => {
       if (settled) return;
       settled = true;
-      resolve({ exitCode: code, signal: signal ?? null, error: error ? error.message : null });
+      cleanupSignals();
+      const effectiveSignal = signal ?? forwardedSignal ?? null;
+      const fallbackCode = effectiveSignal ? 128 + (SIGNAL_NUMBERS[effectiveSignal] ?? 15) : 0;
+      resolve({
+        exitCode: code ?? fallbackCode,
+        signal: effectiveSignal,
+        error: error ? error.message : null,
+      });
     };
+    const handlers = ["SIGTERM", "SIGINT", "SIGHUP"].map(sig => {
+      const fn = () => {
+        if (!forwardedSignal) forwardedSignal = sig;
+        signalGroup(sig);
+        if (!killTimer) {
+          killTimer = setTimeout(() => {
+            signalGroup("SIGKILL");
+            // Ensure wrapper closes the wait even if the kernel delays reaping.
+            setTimeout(() => finish(null, forwardedSignal), 250).unref();
+          }, 3000);
+          killTimer.unref();
+        }
+      };
+      process.on(sig, fn);
+      return [sig, fn];
+    });
     child.once("error", error => finish(127, null, error));
-    child.once("exit", (code, signal) => finish(code ?? (signal ? 128 : 0), signal));
+    child.once("exit", (code, signal) => finish(code, signal));
   });
   const detail = `${kind} ${id} exit=${outcome.exitCode}${outcome.signal ? ` signal=${outcome.signal}` : ""}${outcome.error ? ` error=${outcome.error}` : ""}`;
   try {
@@ -359,18 +436,19 @@ export function scanWaits(root, nowMs = Date.now(), { power = powerEvents, emit 
     if (cachedPower === undefined) cachedPower = power();
     return cachedPower;
   };
-  withLockSync(waitsLockFile(root), () => {
+  withWaitLock(waitsLockFile(root), () => {
     const waits = readWaits(root);
     let dirty = false;
     for (const wait of Object.values(waits)) {
       if (!wait || wait.status !== "open") continue;
+      const generation = Number.isSafeInteger(wait.generation) && wait.generation > 0 ? wait.generation : 1;
       if (wait.reportPath && reportHasEndMarker(wait.reportPath)) {
         wait.status = "closed";
         wait.closedAt = new Date(nowMs).toISOString();
         wait.closeReason = "report-complete";
         dirty = true;
         const detail = `${wait.kind} ${wait.id} report=${wait.reportPath}`;
-        emitted.push({ event: "wait-done", target: wait.id, detail });
+        emitted.push({ event: "wait-done", target: wait.id, detail, generation });
         continue;
       }
       if (wait.deadlineEmittedAt) continue;
@@ -383,13 +461,13 @@ export function scanWaits(root, nowMs = Date.now(), { power = powerEvents, emit 
       wait.deadlineEmittedAt = new Date(nowMs).toISOString();
       dirty = true;
       const detail = `${wait.kind} ${wait.id} timeout=${wait.timeoutSec}s${wait.reportPath ? ` report-missing-end=${wait.reportPath}` : ""}; ${awake.text}`;
-      emitted.push({ event: "deadline", target: wait.id, detail });
+      emitted.push({ event: "deadline", target: wait.id, detail, generation });
     }
     if (dirty) writeWaitsUnlocked(root, waits);
-  }, { tries: 5, delayMs: 20 });
+  }, { waitMs: 5_000 });
 
   for (const item of emitted) {
-    if (typeof emit === "function") emit(item.event, item.target, item.detail);
+    if (typeof emit === "function") emit(item.event, item.target, item.detail, item.generation);
     else appendEvent(root, { event: item.event, target: item.target, detail: item.detail, nowMs });
   }
   return emitted;
@@ -406,7 +484,7 @@ const USAGE = [
   "  events --root DIR [--since SEQ] [--json]",
   "  until --root DIR [--since SEQ] [--timeout-sec N] [--json]",
   "",
-  `Wait kinds: ${WAIT_KINDS.join(", ")}.`,
+  `Default-configured wait kinds: ${KNOWN_WAIT_KINDS.join(", ")} (any non-whitespace kind string is accepted with defaultSec).`,
   `Agent report end marker: ${REPORT_END_MARKER}`,
 ].join("\n");
 

@@ -1599,7 +1599,7 @@ function scan() {
   checkRegistry(registry, nowMs);
   try {
     scanWaits(args.root, nowMs, {
-      emit: (event, target, detail) => emitEvent(event, target, detail, `wait:${event}:${target}`, nowMs, Infinity),
+      emit: (event, target, detail, generation = 1) => emitEvent(event, target, detail, `wait:${event}:${target}:g${generation}`, nowMs, Infinity),
     });
   } catch (error) { warnOnce(`waits scan: ${error.message}`); }
   checkIdle(registrySnapshot, controlState, nowMs);
