@@ -12,7 +12,8 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { checkSettingsModels } from './login-preflight.mjs';
 import { CONFIG_FILE, CHOICES_FILE, packDefaults, readSettings, roleRoute } from './settings.mjs';
-import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { U1_CODEX_FEATURES } from './codex-gpt-rights-evidence.mjs';
 import { CODEX_REVIEW_TOOL_OVERRIDES, seedCodexModelCache, writeCodexReviewCatalog } from './codex-review-tools.mjs';
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
@@ -43,6 +44,7 @@ export function runSecondVoiceProcess(
     maxBuffer = 16 * 1024 * 1024,
     onStall = info => console.error(`warning: second-voice silent for ${info.silentSec} s (no progress); still running`),
     signal = null,
+    readProcessTable = () => processTable({ commands: false }),
     now = () => Date.now(),
     setTimer = setTimeout,
     clearTimer = clearTimeout,
@@ -53,12 +55,29 @@ export function runSecondVoiceProcess(
       resolve({ status: null, signal: 'SIGTERM', stdout: '', stderr: '', error: null, interrupted: true, stallNotifications: 0 });
       return;
     }
+    const spawnedEpoch = Date.now();
     const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const procStart = Number.isSafeInteger(child.pid) ? processStart(child.pid) : null;
+    const procStartEpoch = Number.isSafeInteger(child.pid) ? processStartEpoch(child.pid) : null;
     const stdout = [], stderr = [];
-    let stdoutBytes = 0, stderrBytes = 0, exited = false, interrupted = false, interruptedSignal = null, outputLimit = false;
+    let stdoutBytes = 0, stderrBytes = 0, exited = false, groupEmptied = false, interrupted = false, interruptedSignal = null, outputLimit = false;
     let stallNotifications = 0, lastProgressAt = now(), stallTimer = null, drain = null, settled = false;
+    const groupDisposition = () => {
+      let rows;
+      try { rows = readProcessTable(); } catch { return 'unconfirmed'; }
+      return hostGroupState(rows, child.pid, {
+        procStart: procStart ?? null,
+        procStartEpoch: Number.isFinite(procStartEpoch) ? procStartEpoch : spawnedEpoch - 1000,
+        leaderExited: true,
+      });
+    };
     const killGroup = () => {
-      if (!Number.isSafeInteger(child.pid) || child.pid <= 1) return;
+      if (!Number.isSafeInteger(child.pid) || child.pid <= 1 || groupEmptied) return;
+      // Before Node reaps the child ('exit'), the kernel cannot reuse child.pid as a PID/PGID.
+      if (!exited) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} return; }
+      const state = groupDisposition();
+      if (state === 'stopped') { groupEmptied = true; return; }
+      if (state !== 'live') return;
       try { process.kill(-child.pid, 'SIGKILL'); } catch {}
     };
     const armStall = () => {
@@ -82,7 +101,7 @@ export function runSecondVoiceProcess(
       interrupted = true;
       interruptedSignal = sig;
       if (stallTimer !== null) { clearTimer(stallTimer); stallTimer = null; }
-      if (!exited) killGroup();
+      killGroup();
     };
     const cleanup = () => {
       if (stallTimer !== null) { clearTimer(stallTimer); stallTimer = null; }
@@ -99,31 +118,44 @@ export function runSecondVoiceProcess(
     child.once('exit', () => {
       exited = true;
       if (stallTimer !== null) { clearTimer(stallTimer); stallTimer = null; }
+      if (Number.isSafeInteger(child.pid) && child.pid > 1 && groupDisposition() === 'stopped') groupEmptied = true;
       drain = setTimeout(() => { killGroup(); child.stdout.destroy(); child.stderr.destroy(); }, 5000);
     });
     child.stdout.on('data', data => {
       if (data.length) markProgress();
       stdoutBytes += data.length;
-      if (stdoutBytes > maxBuffer) { outputLimit = true; if (!exited) killGroup(); }
+      if (stdoutBytes > maxBuffer) { outputLimit = true; killGroup(); }
       else stdout.push(data);
     });
     child.stderr.on('data', data => {
       if (data.length) markProgress();
       stderrBytes += data.length;
-      if (stderrBytes > maxBuffer) { outputLimit = true; if (!exited) killGroup(); }
+      if (stderrBytes > maxBuffer) { outputLimit = true; killGroup(); }
       else stderr.push(data);
     });
     child.stdin.on('error', () => {});
     child.once('error', error => finish({ status: null, signal: null, stdout: '', stderr: '', error, interrupted, stallNotifications }));
-    child.once('close', (code, exitSignal) => finish({
-      status: interrupted || outputLimit ? null : code,
-      signal: interrupted ? interruptedSignal : exitSignal,
-      stdout: Buffer.concat(stdout).toString('utf8'),
-      stderr: Buffer.concat(stderr).toString('utf8'),
-      error: outputLimit ? Object.assign(new Error('maxBuffer exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }) : null,
-      interrupted,
-      stallNotifications,
-    }));
+    child.once('close', async (code, exitSignal) => {
+      cleanup();
+      if (Number.isSafeInteger(child.pid) && child.pid > 1 && !groupEmptied) {
+        const failure = await stopHostGroup(child.pid, procStart ?? null, {
+          procStartEpoch: Number.isFinite(procStartEpoch) ? procStartEpoch : spawnedEpoch - 1000,
+          leaderExited: exited,
+          readProcessTable,
+          waitMs: 50,
+        });
+        if (!failure) groupEmptied = true;
+      }
+      finish({
+        status: interrupted || outputLimit ? null : code,
+        signal: interrupted ? interruptedSignal : exitSignal,
+        stdout: Buffer.concat(stdout).toString('utf8'),
+        stderr: Buffer.concat(stderr).toString('utf8'),
+        error: outputLimit ? Object.assign(new Error('maxBuffer exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }) : null,
+        interrupted,
+        stallNotifications,
+      });
+    });
     child.stdin.end(input);
   });
 }

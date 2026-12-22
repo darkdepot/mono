@@ -1360,4 +1360,29 @@ test('MONO-1087: Second Voice progresses past 600 s and 1800 s without abort, no
     }
     assert.equal(alive, false, 'host interruption kills grandchild in Second Voice process group');
   }
+
+  // 4. Regression (Astra #739): Second Voice exits 0 while a child that closed its streams is still alive -> group cleaned up on close.
+  {
+    const childFile = path.join(scratch, 'sv-orphan-child.pid');
+    const leaderFile = path.join(scratch, 'sv-orphan-leader.pid');
+    const script = `
+      const { spawn } = require('node:child_process');
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(leaderFile)}, String(process.pid));
+      const survivor = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      fs.writeFileSync(${JSON.stringify(childFile)}, String(survivor.pid));
+      survivor.unref();
+      process.stdout.write('ok\\n');
+      process.exit(0);
+    `;
+    const res = await runSecondVoiceProcess(process.execPath, ['-e', script], {
+      cwd: scratch, env: { PATH: process.env.PATH }, input: '',
+    });
+    assert.equal(res.status, 0);
+    assert.equal(res.stdout, 'ok\n');
+    const childPid = Number(fs.readFileSync(childFile, 'utf8').trim());
+    const leaderPid = Number(fs.readFileSync(leaderFile, 'utf8').trim());
+    t.after(() => { try { process.kill(-leaderPid, 'SIGKILL'); } catch {} try { process.kill(childPid, 'SIGKILL'); } catch {} });
+    assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' }, 'orphaned child in exited Second Voice process group must be killed before close resolves');
+  }
 });
