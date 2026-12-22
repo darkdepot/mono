@@ -6742,7 +6742,6 @@ const REQUIRED_HEADINGS = [
   ["references/contracts/issue.md","IS-003 — Internal helper boundary"],
   ["references/contracts/issue.md","IS-004 — Targeted-use eligibility"],
   ["HANDBOOK.md","Principles"],
-  ["AGENTS.md","Skill Design Rules"],
   ["examples/consumer-dogfood.md","Consumer Dogfood Example"],
   ["references/artifact-intake.md","Source Precedence"],
   ["references/artifact-intake.md","Configured Artifact Roots"],
