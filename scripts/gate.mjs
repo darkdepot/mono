@@ -596,6 +596,11 @@ export async function reviewCI(pins, repo, head, base, { platform = process.plat
 
 export const CI_EVENT_POLL_MS = 15_000;
 export const CI_EVENT_DEFAULT_WAIT_SEC = 60 * 60;
+const VERIFIED_COMMIT_LOG_RE = /Verification passed \(\d+ checks on \d+ machines(, scope docs-only)?, commit ([a-f0-9]{40})\)\./;
+
+const ghTextAsync = (signal, timeoutMs, ...args) => new Promise((resolve, reject) =>
+  execFile("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, signal },
+    (error, stdout) => (error ? reject(error) : resolve(String(stdout ?? "")))));
 
 async function readCommitCheckRunsAsync(repoSlug, sha, { signal, timeoutMs = 30_000 } = {}) {
   const found = [];
@@ -639,31 +644,125 @@ async function readPrHeadAsync(repoSlug, branch, { signal } = {}) {
   return typeof same[0].headRefOid === "string" ? same[0].headRefOid : undefined;
 }
 
-function normalizeCiEventRuns(payload, head, checkName, nowMs) {
-  if (!payload || typeof payload !== "object") return null;
-  if (payload.head !== undefined && payload.head !== head) return null;
-  if (Array.isArray(payload.runs)) {
-    return payload.runs.filter(run => run && run.head_sha === head);
+async function resolveCommitTreeAsync(repoSlug, repo, sha, { readCommitTree, signal } = {}) {
+  if (!/^[a-f0-9]{40}$/.test(sha ?? "")) return null;
+  if (readCommitTree) {
+    const custom = await readCommitTree(repoSlug, sha);
+    return /^[a-f0-9]{40}$/.test(custom ?? "") ? custom : null;
   }
-  if (typeof payload.status === "string") {
-    const targetHead = payload.head_sha ?? payload.head;
-    if (targetHead !== head) return null;
-    const name = payload.check ?? payload.name ?? checkName;
-    return [{
-      id: payload.runId ?? payload.id,
-      name,
-      head_sha: targetHead,
-      status: payload.status,
-      conclusion: payload.conclusion ?? null,
-      completed_at: payload.completed_at ?? (payload.status === "completed" ? new Date(nowMs).toISOString() : null),
-    }];
+  if (repo) {
+    try {
+      const localTree = git(repo, "rev-parse", "--verify", `${sha}^{tree}`);
+      if (/^[a-f0-9]{40}$/.test(localTree)) return localTree;
+    } catch { /* commit not present locally (e.g. GitHub synthetic PR merge commit) */ }
   }
-  return null;
+  const commitObj = await ghJsonAsync(signal, "api", `repos/${repoSlug}/git/commits/${sha}`);
+  const treeSha = commitObj?.tree?.sha;
+  return /^[a-f0-9]{40}$/.test(treeSha ?? "") ? treeSha : null;
 }
 
-// MONO-1078: event-driven observer for a pinned GitHub CI check on the exact requested commit.
+// Verify that a completed green check-run actually tested the exact Git tree of `head`,
+// rejecting pull_request synthetic merge commits whose merged tree differs from `head^{tree}`.
+async function verifyCheckRunTree({
+  repoSlug,
+  repo,
+  head,
+  expectedTree,
+  checkName,
+  selected,
+  signal,
+  readWorkflowRun,
+  readJobLogs,
+  readCommitTree,
+}) {
+  if (selected?.app?.slug && checkName === "validate" && selected.app.slug !== "github-actions") {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} on ${head} came from untrusted app ${selected.app.slug}` };
+  }
+  const url = String(selected?.details_url ?? selected?.html_url ?? "");
+  const runMatch = /\/actions\/runs\/(\d+)/.exec(url);
+  if (!runMatch) {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} on ${head} lacks workflow run proof for tree ${expectedTree.slice(0, 12)}` };
+  }
+  const wfRunId = runMatch[1];
+  const jobMatch = /\/job\/(\d+)/.exec(url);
+  const jobId = jobMatch ? jobMatch[1] : String(selected.id);
+  let wfRun;
+  try {
+    wfRun = readWorkflowRun
+      ? await readWorkflowRun(repoSlug, wfRunId)
+      : await ghJsonAsync(signal, "api", `repos/${repoSlug}/actions/runs/${wfRunId}`);
+  } catch (error) {
+    return { ok: false, transient: true, reason: error.message };
+  }
+  if (!wfRun || typeof wfRun !== "object" || Array.isArray(wfRun)) {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} returned invalid workflow run metadata` };
+  }
+  if (wfRun.head_repository?.full_name && wfRun.head_repository.full_name.toLowerCase() !== repoSlug.toLowerCase()) {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} belongs to foreign repository ${wfRun.head_repository.full_name}` };
+  }
+  if (wfRun.head_sha && wfRun.head_sha !== head) {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} workflow head_sha ${wfRun.head_sha} != ${head}` };
+  }
+  if (wfRun.status && wfRun.status !== "completed") {
+    return { ok: false, transient: true, reason: `workflow run ${wfRunId} still ${wfRun.status}` };
+  }
+  if (wfRun.conclusion && wfRun.conclusion !== "success") {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} on ${head} workflow run ${wfRunId} concluded ${wfRun.conclusion}` };
+  }
+  if (checkName === "validate" && wfRun.path && wfRun.path !== VALIDATION_FILES[0]) {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} ran untrusted workflow ${wfRun.path}` };
+  }
+
+  if (wfRun.event === "push") {
+    let pushTree = /^[a-f0-9]{40}$/.test(wfRun.head_commit?.tree_id ?? "") ? wfRun.head_commit.tree_id : null;
+    if (!pushTree) {
+      try { pushTree = await resolveCommitTreeAsync(repoSlug, repo, head, { readCommitTree, signal }); }
+      catch (error) { return { ok: false, transient: true, reason: error.message }; }
+    }
+    if (pushTree !== expectedTree) {
+      return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} verified tree ${String(pushTree).slice(0, 12)}, expected ${expectedTree.slice(0, 12)} for ${head.slice(0, 8)}` };
+    }
+    return { ok: true, verifiedCommit: head, verifiedTree: pushTree, event: "push" };
+  }
+
+  // pull_request (and any non-push event) checks out a synthetic merge commit whose tree can
+  // differ from `head^{tree}` when main has moved ahead. Prove the exact verified commit and tree
+  // from the validate collector log.
+  let logs;
+  try {
+    logs = readJobLogs
+      ? String(await readJobLogs(repoSlug, jobId) ?? "")
+      : await ghTextAsync(signal, 30_000, "api", `repos/${repoSlug}/actions/jobs/${jobId}/logs`);
+  } catch (error) {
+    return { ok: false, transient: true, reason: error.message };
+  }
+  const match = VERIFIED_COMMIT_LOG_RE.exec(logs);
+  if (!match) {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} on ${head} did not report a verified commit SHA for tree ${expectedTree.slice(0, 12)}` };
+  }
+  const verifiedCommit = match[2];
+  let verifiedTree;
+  try {
+    verifiedTree = await resolveCommitTreeAsync(repoSlug, repo, verifiedCommit, { readCommitTree, signal });
+  } catch (error) {
+    return { ok: false, transient: true, reason: error.message };
+  }
+  if (!verifiedTree) {
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} verified commit ${verifiedCommit.slice(0, 8)} has no resolvable tree` };
+  }
+  if (verifiedTree !== expectedTree) {
+    return {
+      ok: false,
+      mismatch: true,
+      reason: `CI check ${checkName} #${selected.id} verified tree ${verifiedTree.slice(0, 12)} (commit ${verifiedCommit.slice(0, 8)}), not ${head.slice(0, 8)} (tree ${expectedTree.slice(0, 12)}); rebase onto main and rerun CI`,
+    };
+  }
+  return { ok: true, verifiedCommit, verifiedTree, event: wfRun.event ?? null };
+}
+
+// MONO-1078: polls the pinned GitHub CI check on the exact requested commit and verifies its tree.
 // Never falls back to full host verification, never reserves a host-run, never treats red or
-// missing CI as green, and keeps waiting on events/polls when responses are absent or unavailable.
+// missing CI (or a different tree) as green, and keeps waiting when responses are absent or unavailable.
 export async function watchPinnedCiCheck({
   pins,
   repo,
@@ -671,7 +770,10 @@ export async function watchPinnedCiCheck({
   binding = null,
   readChecks,
   readPrHead,
-  subscribe,
+  readWorkflowRun,
+  readJobLogs,
+  readCommitTree,
+  verifyCheckTree,
   onEvent,
   pollMs = CI_EVENT_POLL_MS,
   waitSec = pins?.ciVerification?.waitSec ?? CI_EVENT_DEFAULT_WAIT_SEC,
@@ -690,6 +792,12 @@ export async function watchPinnedCiCheck({
   if (!repoSlug) {
     return { status: "red", check: checkName, head, reason: `CI check ${checkName} on ${head}: PR repository unavailable` };
   }
+  let expectedTree;
+  try { expectedTree = await resolveCommitTreeAsync(repoSlug, repo, head, { readCommitTree, signal }); }
+  catch { expectedTree = null; }
+  if (!expectedTree) {
+    return { status: "red", check: checkName, head, reason: `CI check ${checkName} on ${head}: cannot resolve Git tree for ${head}` };
+  }
   const effectiveWaitMs = Math.max(1, Number(waitSec) || CI_EVENT_DEFAULT_WAIT_SEC) * 1000;
   const startedAt = now();
   const emitEvent = event => {
@@ -698,17 +806,12 @@ export async function watchPinnedCiCheck({
 
   const fetchChecks = readChecks
     ? () => readChecks(repoSlug, head)
-    : subscribe
-      ? null
-      : () => readCommitCheckRunsAsync(repoSlug, head, { signal });
+    : () => readCommitCheckRunsAsync(repoSlug, head, { signal });
   const fetchPrHead = readPrHead
     ? () => readPrHead(repoSlug, pins?.branch)
-    : subscribe && !readChecks
-      ? null
-      : () => readPrHeadAsync(repoSlug, pins?.branch, { signal });
+    : () => readPrHeadAsync(repoSlug, pins?.branch, { signal });
 
   const confirmPrHead = async () => {
-    if (!fetchPrHead) return null;
     try {
       const liveHead = await fetchPrHead();
       if (typeof liveHead === "string" && /^[a-f0-9]{40}$/.test(liveHead) && liveHead !== head) {
@@ -721,61 +824,9 @@ export async function watchPinnedCiCheck({
     return null;
   };
 
-  const evaluateRuns = async runs => {
-    const headRuns = (Array.isArray(runs) ? runs : []).filter(run => run && run.head_sha === head);
-    const evaluated = evaluateNamedCheckRuns(headRuns, checkName);
-    if (evaluated.state === "completed") {
-      const stale = await confirmPrHead();
-      if (stale) return stale;
-      if (evaluated.conclusion === "success") {
-        if (binding) writeCiVerified(head, { check: checkName, runId: evaluated.selected.id }, binding);
-        emitEvent({ type: "completed", state: "green", conclusion: "success", runId: evaluated.selected.id });
-        return { status: "green", check: checkName, head, runId: evaluated.selected.id, conclusion: "success" };
-      }
-      if (binding) clearCiVerified(head, binding);
-      const reason = `CI check ${checkName} on ${head} concluded ${evaluated.conclusion}; fix or manually rerun CI and request again`;
-      emitEvent({ type: "completed", state: "red", conclusion: evaluated.conclusion, runId: evaluated.selected.id, reason });
-      return { status: "red", check: checkName, head, runId: evaluated.selected.id, conclusion: evaluated.conclusion, reason };
-    }
-    emitEvent({ type: evaluated.state === "pending" ? "pending" : "waiting", state: evaluated.state });
-    return null;
-  };
-
-  const pendingPayloads = [];
-  let wakeWaiter = null;
-  const notifyWake = () => {
-    if (wakeWaiter) {
-      const fn = wakeWaiter;
-      wakeWaiter = null;
-      fn();
-    }
-  };
-  let unsubscribe = null;
-  if (subscribe) {
-    unsubscribe = await subscribe({
-      repo: repoSlug,
-      head,
-      check: checkName,
-      signal,
-      emit(payload) {
-        pendingPayloads.push(payload);
-        notifyWake();
-      },
-    });
-  }
-
   const waitStep = ms => {
-    if (pendingPayloads.length > 0 || signal?.aborted) return Promise.resolve();
-    if (sleep) {
-      return new Promise((resolve, reject) => {
-        let settled = false;
-        const finish = () => { if (!settled) { settled = true; wakeWaiter = null; resolve(); } };
-        wakeWaiter = finish;
-        Promise.resolve(sleep(ms, signal)).then(finish, error => {
-          if (!settled) { settled = true; wakeWaiter = null; reject(error); }
-        });
-      });
-    }
+    if (signal?.aborted) return Promise.resolve();
+    if (sleep) return Promise.resolve(sleep(ms, signal));
     return new Promise(resolve => {
       let settled = false;
       let timer = null;
@@ -784,58 +835,66 @@ export async function watchPinnedCiCheck({
         settled = true;
         if (timer) clearTimeout(timer);
         signal?.removeEventListener("abort", finish);
-        wakeWaiter = null;
         resolve();
       };
-      wakeWaiter = finish;
       if (Number.isFinite(ms) && ms > 0) timer = setTimeout(finish, ms);
+      else return resolve();
       signal?.addEventListener("abort", finish, { once: true });
     });
   };
 
-  try {
-    while (true) {
+  while (true) {
+    if (signal?.aborted) {
+      return { status: "aborted", check: checkName, head, reason: `CI wait for ${checkName} on ${head} aborted` };
+    }
+    const stale = await confirmPrHead();
+    if (stale) return stale;
+    try {
+      const runs = await fetchChecks();
+      const headRuns = (Array.isArray(runs) ? runs : []).filter(run => run && run.head_sha === head);
+      const evaluated = evaluateNamedCheckRuns(headRuns, checkName);
+      if (evaluated.state === "completed") {
+        const staleAfter = await confirmPrHead();
+        if (staleAfter) return staleAfter;
+        if (evaluated.conclusion === "success") {
+          const treeCheck = verifyCheckTree
+            ? await verifyCheckTree({ repoSlug, repo, head, expectedTree, checkName, selected: evaluated.selected, signal })
+            : await verifyCheckRunTree({ repoSlug, repo, head, expectedTree, checkName, selected: evaluated.selected, signal, readWorkflowRun, readJobLogs, readCommitTree });
+          if (treeCheck?.ok) {
+            if (binding) writeCiVerified(head, { check: checkName, runId: evaluated.selected.id }, binding);
+            emitEvent({ type: "completed", state: "green", conclusion: "success", runId: evaluated.selected.id, tree: expectedTree });
+            return { status: "green", check: checkName, head, tree: expectedTree, runId: evaluated.selected.id, conclusion: "success" };
+          }
+          if (treeCheck?.transient) {
+            emitEvent({ type: "waiting", state: "unavailable", error: treeCheck.reason });
+          } else {
+            if (binding) clearCiVerified(head, binding);
+            const reason = treeCheck?.reason ?? `CI check ${checkName} #${evaluated.selected.id} on ${head} does not match tree ${expectedTree.slice(0, 12)}`;
+            emitEvent({ type: "completed", state: "red", conclusion: "tree-mismatch", runId: evaluated.selected.id, reason });
+            return { status: "red", check: checkName, head, runId: evaluated.selected.id, conclusion: "tree-mismatch", reason };
+          }
+        } else {
+          if (binding) clearCiVerified(head, binding);
+          const reason = `CI check ${checkName} on ${head} concluded ${evaluated.conclusion}; fix or manually rerun CI and request again`;
+          emitEvent({ type: "completed", state: "red", conclusion: evaluated.conclusion, runId: evaluated.selected.id, reason });
+          return { status: "red", check: checkName, head, runId: evaluated.selected.id, conclusion: evaluated.conclusion, reason };
+        }
+      } else {
+        emitEvent({ type: evaluated.state === "pending" ? "pending" : "waiting", state: evaluated.state });
+      }
+    } catch (error) {
       if (signal?.aborted) {
         return { status: "aborted", check: checkName, head, reason: `CI wait for ${checkName} on ${head} aborted` };
       }
-      while (pendingPayloads.length > 0) {
-        const payload = pendingPayloads.shift();
-        const runs = normalizeCiEventRuns(payload, head, checkName, now());
-        if (runs === null) continue;
-        try {
-          const decision = await evaluateRuns(runs);
-          if (decision) return decision;
-        } catch (error) {
-          emitEvent({ type: "waiting", state: "unavailable", error: error.message });
-        }
-      }
-      if (fetchChecks) {
-        const stale = await confirmPrHead();
-        if (stale) return stale;
-        try {
-          const runs = await fetchChecks();
-          const decision = await evaluateRuns(runs);
-          if (decision) return decision;
-        } catch (error) {
-          if (signal?.aborted) {
-            return { status: "aborted", check: checkName, head, reason: `CI wait for ${checkName} on ${head} aborted` };
-          }
-          emitEvent({ type: "waiting", state: "unavailable", error: error.message });
-        }
-      }
-      const remainingMs = startedAt + effectiveWaitMs - now();
-      if (remainingMs <= 0) {
-        const reason = `CI check ${checkName} on ${head} did not complete within ${Math.round(effectiveWaitMs / 1000)}s; request again when CI completes`;
-        emitEvent({ type: "timeout", state: "timeout", reason });
-        return { status: "timeout", check: checkName, head, reason };
-      }
-      const nextWaitMs = fetchChecks
-        ? Math.min(Math.max(0, Number(pollMs) || 0), remainingMs)
-        : remainingMs;
-      await waitStep(nextWaitMs);
+      emitEvent({ type: "waiting", state: "unavailable", error: error.message });
     }
-  } finally {
-    try { await unsubscribe?.(); } catch { /* ignore unsubscribe error */ }
+    const remainingMs = startedAt + effectiveWaitMs - now();
+    if (remainingMs <= 0) {
+      const reason = `CI check ${checkName} on ${head} did not complete within ${Math.round(effectiveWaitMs / 1000)}s; request again when CI completes`;
+      emitEvent({ type: "timeout", state: "timeout", reason });
+      return { status: "timeout", check: checkName, head, reason };
+    }
+    await waitStep(Math.min(Math.max(0, Number(pollMs) || 0), remainingMs));
   }
 }
 
@@ -1727,7 +1786,8 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       pins, binding: request.pins, remarkChecks: request.remarkChecks, remarkCheck: request.remarkCheck, root: request.root, worktree: repo,
     });
     remarkReuse();
-    const ciVerified = ciPinned ? readCiVerified(head, pins.ciVerification.check, request.pins) : null;
+    // MONO-1078: Mono ciVerification always checks the latest CI run on GitHub rather than trusting a cached ci-verified file.
+    const ciVerified = ciPinned && !monoCiParallel ? readCiVerified(head, pins.ciVerification.check, request.pins) : null;
     let verification = ciVerified
       ? {
           command: request.verification.command,
@@ -1768,7 +1828,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       }
       return result;
     };
-    const executeReview = async (reviewPriorRecord, reviewPrior = prior) => {
+    const executeReview = async (reviewPriorRecord, reviewPrior = prior, { signal = null } = {}) => {
       // MONO-494: answers of groups finished by an earlier collection on this head and contract; only missing groups run.
       // Off whenever this attempt or any attempt of the root has host verification (reviewGroupStore).
       const groupStore = !hostVerify && contractDigest ? reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile: request.pins?.file ?? null }, { root: request.root, pins }) : null;
@@ -1786,7 +1846,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
         ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(reviewPriorRecord ? { stageRecord: reviewPriorRecord } : {}),
-        ...(roundRemarks?.length ? { remarks: roundRemarks } : {}), ...(checkBotRemarks ? { checkBotRemarks: true } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore });
+        ...(roundRemarks?.length ? { remarks: roundRemarks } : {}), ...(checkBotRemarks ? { checkBotRemarks: true } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore, ...(signal ? { signal } : {}) });
       return { record, groupStore, startedAt, roundNumber };
     };
     const finalizeReview = ({ record, groupStore, startedAt, roundNumber }) => {
@@ -1812,10 +1872,11 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       record: prior.record ?? null, taskChanges: taskChangeRecords ?? [], cleanHead: postCleanOf(prior, attemptReceipts).cleanHead });
     let parallelReview = null, parallelReviewDigest = null;
     // MONO-1078: for Mono with ciVerification, start the selected review immediately in parallel with
-    // the already-started GitHub validate check on this exact head, without reserving a host-run or
-    // running full host verification before review.
-    if (monoCiParallel && !ciVerified && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
+    // the latest GitHub validate check on this exact commit and tree, without reserving a host-run or
+    // running full host verification before review. Fail fast if CI concludes red/mismatched/stale.
+    if (monoCiParallel && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
       const ciAbort = new AbortController();
+      const reviewAbort = new AbortController();
       const startReview = !prior.reuse && prior.notReviewed < 2 && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
       parallelReviewDigest = startReview ? reviewContextDigest() : null;
       const ciPromise = (io.watchPinnedCiCheck ?? watchPinnedCiCheck)({
@@ -1825,7 +1886,10 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         binding: request.pins,
         readChecks: io.readCiChecks,
         readPrHead: io.readPrHead,
-        subscribe: io.subscribeCiEvents,
+        readWorkflowRun: io.readWorkflowRun,
+        readJobLogs: io.readJobLogs,
+        readCommitTree: io.readCommitTree,
+        verifyCheckTree: io.verifyCheckTree,
         onEvent: io.onCiEvent,
         pollMs: io.ciPollMs,
         waitSec: io.ciWaitSec ?? pins.ciVerification.waitSec,
@@ -1833,13 +1897,24 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         sleep: io.sleep,
         signal: ciAbort.signal,
       });
-      const reviewPromise = startReview ? executeReview(prior.record, prior) : null;
-      const [ciRes, reviewRes] = await Promise.allSettled([ciPromise, reviewPromise]);
-      ciAbort.abort();
-      if (ciRes.status === "rejected") throw ciRes.reason;
-      const ci = ciRes.value;
-      parallelReview = reviewRes;
+      const reviewPromise = startReview ? executeReview(prior.record, prior, { signal: reviewAbort.signal }) : null;
+      // Avoid unhandled rejection if review rejects before ciPromise settles or after fail-fast abort.
+      reviewPromise?.catch(() => {});
+      let ci;
+      try {
+        ci = await ciPromise;
+      } catch (error) {
+        reviewAbort.abort();
+        if (reviewPromise && !io.runReviewRound) await reviewPromise.catch(() => {});
+        throw error;
+      } finally {
+        ciAbort.abort();
+      }
       if (ci.status === "green") {
+        if (reviewPromise) {
+          const [reviewRes] = await Promise.allSettled([reviewPromise]);
+          parallelReview = reviewRes;
+        }
         verification = {
           command: request.verification.command,
           args: request.verification.args,
@@ -1855,6 +1930,10 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
           consistency.passed = false; consistency.error = error.message;
         }
       } else {
+        // Fail fast on red/mismatched/stale/timed-out CI: abort the reviewer immediately and wait
+        // only to reap real CLI child processes (never block on an un-aborted mock).
+        reviewAbort.abort();
+        if (reviewPromise && !io.runReviewRound) await reviewPromise.catch(() => {});
         verification = {
           command: request.verification.command,
           args: request.verification.args,

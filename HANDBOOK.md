@@ -1663,10 +1663,12 @@ round stops with a reason). Whole-GitHub outage falls through to `git fetch`.
 For Mono attempts with a `ciVerification` pin (`isMonoCiReview`), `collector.mjs`
 and `gate.mjs` skip the sequential pre-collection wait and host-run reservation
 altogether: `gate.mjs` launches the selected review immediately in parallel with
-`watchPinnedCiCheck` on the exact commit SHA (`source: "ci"`), never falls back to
-full host verification before review, refuses any non-`success` terminal check
-without spending a round, and keeps waiting for the CI event when the check or
-API response is still absent or temporarily unavailable.
+`watchPinnedCiCheck` on the latest GitHub check-run for the exact commit SHA and
+Git tree (`source: "ci"`, rejecting `pull_request` merge commits whose tree differs
+from `head^{tree}` and never trusting a stale cached `ci-verified` over a newer
+red re-run), fails fast by aborting the reviewer if CI concludes non-green without
+spending a round, never falls back to full host verification before review, and
+keeps waiting when CI responses are absent or temporarily unavailable.
 
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.
