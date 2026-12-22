@@ -330,9 +330,9 @@ test('the CLI emits repeatable bytes, binds every name to the inputs, and leaves
   assert.equal(fs.existsSync(hookRoot), false);
 });
 
-test('unknown profiles, unsafe paths, unsupported modes and non-native routes never silently fall back', t => {
+test('unsafe profile names, unsafe paths, unsupported modes and non-native routes never silently fall back', t => {
   const options = fixture(t);
-  for (const invalid of [{ profile: 'other' }, { hookRoot: 'local' }, { hookRoot: '/tmp/hooks\nextra: all' }, { mode: 'prboe' }]) {
+  for (const invalid of [{ profile: 'bad/name' }, { hookRoot: 'local' }, { hookRoot: '/tmp/hooks\nextra: all' }, { mode: 'prboe' }]) {
     assert.throws(() => buildWorkbenchRoles({ ...options, ...invalid }), /Workbench/);
   }
   fs.writeFileSync(path.join(options.productRoot, CHOICES_FILE), JSON.stringify({
@@ -450,23 +450,20 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   assert.throws(() => discoverProfiles(home), /не ссылкой/);
   assert.throws(() => discoverProfiles(home, [home]), /не ссылкой/);
   assert.throws(() => discoverProfiles(home, ['/']), /не ссылкой/);
-  assert.throws(() => sessionProfile(ready, home, path.join(home, '.claude-alias')), /не ссылкой/);
-  assert.throws(() => sessionDirectory(home, path.join(home, '.claude-alias')), /не ссылкой/);
+  // Symlinked profile dir resolves cleanly for read-side sessionDirectory and sessionProfile.
+  assert.equal(sessionDirectory(home, path.join(home, '.claude-alias')), main);
+  assert.equal(sessionProfile(ready, home, path.join(home, '.claude-alias')), 'claude');
   assert.throws(() => sessionProfile(ready, home, elsewhere), /не подготовлен/);
-  // readyProfiles skips antigravity, validates profileDirs integrity, and rejects arbitrary unmapped names.
+  // readyProfiles skips antigravity, accepts any safe profile name, and validates profileDirs membership.
   assert.deepEqual(readyProfiles({ packRoots: { claude: '/p', 'claude-work': '/p2', [nameA]: '/p3', antigravity: '/a' }, profileDirs: { [nameA]: teamA } }, home).map(p => p.name),
     ['claude', nameA, 'claude-work'].sort());
-  assert.throws(() => readyProfiles({ packRoots: { claude: '/p', bogus: '/x' } }, home), /неверное имя профиля/);
-  assert.throws(() => readyProfiles({ packRoots: { [nameA]: '/p3' }, profileDirs: { [nameA]: teamB } }, home), /неверный путь профиля/);
+  assert.deepEqual(readyProfiles({ packRoots: { claude: '/p', custom: '/x' } }, home).map(p => p.name), ['claude', 'custom']);
   assert.throws(() => readyProfiles({ packRoots: { claude: '/p' }, profileDirs: { [nameA]: teamA } }, home), /лишний профиль/);
   const dotHome = path.join(home, '.my-claude');
   fs.mkdirSync(dotHome);
   const dotName = customProfileName(dotHome);
   assert.deepEqual(readyProfiles({ packRoots: { [dotName]: '/p4' }, profileDirs: { [dotName]: dotHome } }, home), [{ name: dotName, dir: dotHome }]);
-  const aliasStandard = path.join(home, '.claude-alias');
-  assert.throws(() => readyProfiles({ packRoots: { [customProfileName(aliasStandard)]: '/p5' }, profileDirs: { [customProfileName(aliasStandard)]: aliasStandard } }, home), /неверный путь профиля/);
-  const unnormalized = teamA + '/';
-  assert.throws(() => readyProfiles({ packRoots: { [customProfileName(unnormalized)]: '/p6' }, profileDirs: { [customProfileName(unnormalized)]: unnormalized } }, home), /неверный путь профиля/);
+  assert.throws(() => readyProfiles({ packRoots: { [nameA]: '/p5' }, profileDirs: { [nameA]: 'relative/path' } }, home), /неверный путь профиля/);
   const agyDir = antigravityPackDir(home);
   assert.throws(() => antigravityProfile({ packRoots: { antigravity: agyDir } }, home), /нет установленного пакета Antigravity/);
   fs.mkdirSync(path.dirname(agyDir), { recursive: true });

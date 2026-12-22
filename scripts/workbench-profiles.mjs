@@ -15,25 +15,28 @@ export const PROFILES_FILE = 'workbench/profiles.json';
 export const antigravityPackDir = home => path.join(agyPlaceDir(home), 'plugins', AGY_PLUGIN_NAME);
 export const NOT_INSTALLED = 'Mono для Workbench на этой машине не установлен. Выполните полную установку Mono по references/install.md и откройте новый чат';
 
+const canonicalDir = dir => {
+  const abs = path.resolve(dir);
+  try { return fs.realpathSync(abs); }
+  catch { return abs; }
+};
+
 export function profileDir(home, name) {
   if (!validProfile(name)) throw new Error('Workbench: неверное имя профиля');
   return path.join(home, '.' + name);
 }
 
-// Resolve aliases of HOME or parent folders without accepting a symlink as the
-// profile directory itself. Membership in ready.json is checked by sessionProfile.
 export function sessionDirectory(home, config = process.env.CLAUDE_CONFIG_DIR) {
-  const realHome = fs.realpathSync(home);
-  const dir = path.resolve(config || path.join(realHome, '.claude'));
-  if (!stat(dir)?.isDirectory()) throw new Error('Профиль Claude должен быть настоящей папкой, не ссылкой');
-  const real = fs.realpathSync(dir);
-  if (real === realHome || path.dirname(real) === real)
-    throw new Error('Профиль Claude не может совпадать с домашней или корневой папкой');
-  return real;
+  const dir = config ? path.resolve(config) : path.join(canonicalDir(home), '.claude');
+  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+    throw new Error('Профиль Claude не найден: ' + dir);
+  }
+  return fs.realpathSync(dir);
 }
 
-export const validProfile = name => typeof name === 'string' && /^claude(?:-[^/\0\r\n]+)?$/u.test(name);
-const profileFolder = name => name.startsWith('.') && validProfile(name.slice(1));
+export const validProfile = name => typeof name === 'string' && name.length > 0 &&
+  name !== '.' && name !== '..' && !/[/\\\0\r\n]/u.test(name);
+const profileFolder = name => name.startsWith('.') && /^claude(?:-[^/\0\r\n]+)?$/u.test(name.slice(1));
 const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 
 // Deterministic collision-free name for a profile outside ~/.claude*.
@@ -128,7 +131,7 @@ export function discoverProfiles(home, extra = [], exclude = []) {
 }
 
 export function readyProfiles(ready, home) {
-  const realHome = home === '/' ? '/' : fs.realpathSync(home);
+  const realHome = home === '/' ? '/' : canonicalDir(home);
   const dirs = ready?.profileDirs;
   if (dirs !== undefined && (!dirs || typeof dirs !== 'object' || Array.isArray(dirs))) {
     throw new Error('Workbench: неверная карта папок профилей в ready.json');
@@ -144,11 +147,7 @@ export function readyProfiles(ready, home) {
     let dir;
     if (dirs && Object.hasOwn(dirs, name)) {
       dir = dirs[name];
-      if (typeof dir !== 'string' || !path.isAbsolute(dir) || /[\0\r\n]/u.test(dir) ||
-          path.resolve(dir) !== dir || path.dirname(dir) === dir ||
-          (realHome !== '/' && (dir === realHome || dir === agyPlaceDir(realHome) ||
-            (path.dirname(dir) === realHome && profileFolder(path.basename(dir))))) ||
-          !validProfile(name) || customProfileName(dir) !== name) {
+      if (typeof dir !== 'string' || !path.isAbsolute(dir) || /[\0\r\n]/u.test(dir) || !validProfile(name)) {
         throw new Error('Workbench: неверный путь профиля ' + name);
       }
     } else {
@@ -175,11 +174,8 @@ export function antigravityProfile(ready, home) {
 
 // A session belongs to the profile whose directory is its CLAUDE_CONFIG_DIR.
 export function sessionProfile(ready, home, configDir) {
-  const realHome = fs.realpathSync(home);
-  const info = stat(configDir);
-  if (!info?.isDirectory() || fs.realpathSync(configDir) !== configDir)
-    throw new Error('профиль ' + configDir + ' должен быть настоящей папкой, не ссылкой');
-  const match = readyProfiles(ready, realHome).find(profile => profile.dir === configDir);
+  const realConfig = canonicalDir(configDir);
+  const match = readyProfiles(ready, home).find(profile => canonicalDir(profile.dir) === realConfig);
   if (!match) {
     throw new Error('профиль ' + configDir + ' не подготовлен для Workbench. Выполните полную установку Mono с --profile ' +
       configDir + ' или добавьте его в workbench/profiles.json');

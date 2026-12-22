@@ -9,7 +9,7 @@ import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { readOperationById } from './workbench-operation.mjs';
 import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { shipBinding, shipCertificateCore } from './ship-certificate.mjs';
-import { readShipSnapshot, isReviewBot, isBotCheck, lateFixReceipt } from './gate.mjs';
+import { readShipSnapshot, isReviewBot, isBotCheck, requiredShipChecks, lateFixReceipt } from './gate.mjs';
 import { applyGreptileObservations } from './greptile-ship.mjs';
 import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { urgentRemark } from './pr-publications.mjs';
@@ -186,7 +186,7 @@ export function afterShip(...args) {
 
 function mergeRemarkRefusal(prData, request, binding, entry, bots) {
   if (!entry) {
-    const { unresolved, open } = manualShipRemarks(prData, request.head, !!binding.bot, bots);
+    const { unresolved, open } = manualShipRemarks(prData, request.head, request.certificate === undefined || !!binding.bot, bots);
     if (unresolved) return 'unresolved review thread';
     if (!open.length) return null;
     const ids = open.map(commentId).filter(Boolean);
@@ -702,14 +702,24 @@ export async function runDeploy(command, request, clock = {}) {
       if (pr.merged) bindRepairs();
       if (!pr.merged) {
         const afkWebTargets = request.afk ? run.targets.filter(target => target.recipe.kind === 'vercel') : [];
-        const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, binding.bot ? 0 : null);
+        const legacyNoBot = request.certificate !== undefined && !binding.bot;
+        const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, legacyNoBot ? null : 0);
         need(snapshot.head === request.head && snapshot.state === 'OPEN', 'head changed; back to Ship');
-        const bots = binding.bot ? shipBotChecks(config) : [];
-        const waived = check => !!binding.bot && isBotCheck(check, snapshot, { botChecks: bots });
-        const excludedBot = snapshot.checks.some(check => waived(check) && (check.__typename === 'StatusContext' ? check.state !== 'SUCCESS' : check.status !== 'COMPLETED' || check.conclusion !== 'SUCCESS'));
+        const bots = legacyNoBot ? [] : shipBotChecks(config);
+        const required = requiredShipChecks(snapshot, { botChecks: bots });
+        const checkName = check => check.name ?? check.context;
+        const isGreen = check => check.head === request.head && (check.__typename === 'StatusContext' ? check.state === 'SUCCESS' : check.status === 'COMPLETED' && ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion));
+        const isOptional = check =>
+          (!legacyNoBot && isBotCheck(check, snapshot, { botChecks: bots })) ||
+          (required.length > 0 && !required.includes(checkName(check)));
+        const blockingChecks = snapshot.checks.filter(check => !isOptional(check));
+        const optionalNotGreen = snapshot.checks.some(check => isOptional(check) && !isGreen(check));
         need((snapshot.mergeStateStatus === 'CLEAN' && pr.mergeable_state === 'clean') ||
-          (excludedBot && snapshot.mergeable === 'MERGEABLE' && snapshot.mergeStateStatus === 'UNSTABLE' && pr.mergeable_state === 'unstable'), 'merge state is not clean');
-        need(snapshot.checks.filter(check => !waived(check)).every(check => check.head === request.head && (check.__typename === 'StatusContext' ? check.state === 'SUCCESS' : check.status === 'COMPLETED' && ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion))), 'checks unfinished or red');
+          (optionalNotGreen && snapshot.mergeable === 'MERGEABLE' && snapshot.mergeStateStatus === 'UNSTABLE' && pr.mergeable_state === 'unstable'), 'merge state is not clean');
+        need(blockingChecks.every(isGreen), 'checks unfinished or red');
+        if (required.length > 0) {
+          need(required.every(name => blockingChecks.some(check => checkName(check) === name && isGreen(check))), 'checks unfinished or red');
+        }
         const readPublications = () => readPrPublications(request.repo, binding.pr, { includeReviews: true });
         const refusal = mergeRemarkRefusal({ snapshot, ...readPublications() }, request, binding, entry, bots);
         need(!refusal, refusal);
@@ -750,7 +760,7 @@ export async function runDeploy(command, request, clock = {}) {
             need(gated() === lateGated && recipeDigest() === lateDigest, 'the tester settings changed since the QA check; repeat deploy merge');
             let sameHead, refusal;
             try {
-              const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, binding.bot ? 0 : null);
+              const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, legacyNoBot ? null : 0);
               const current = { snapshot, ...readPublications() };
               const { pr } = current;
               if (!SHA.test(pr?.head?.sha ?? '') || !['open', 'closed'].includes(pr.state) ||

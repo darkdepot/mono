@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, remarkCheckEscalates, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, runInvocation, subscriptionStatus, reviewGit, MAX_ANSWER_BYTES, blocksReviewLanding, verifiedGateBypass, binaryObjectsSummary } from './code-review.mjs';
+import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, remarkCheckEscalates, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, runInvocation, subscriptionStatus, reviewGit, MAX_ANSWER_BYTES, ROUND_LIMIT, RECHECK_ROUND, binaryObjectsSummary } from './code-review.mjs';
 import { processTable, readJson, requiredPairings, validateModels, digest, REVIEW_PRODUCER } from './runtime.mjs';
 import { reviewHistory, roundOutcome, validatePreflight } from './gate.mjs';
 import { scoreCheckerProbes } from './code-review-eval.mjs';
@@ -704,7 +704,7 @@ test('C23: roles get a read-only pinned export without repository Git helpers',a
 });
 // MONO-512: two rounds per attempt; a longer history keeps only its last round so the next round fits the limit.
 const room=record=>({...record,rounds:record.rounds.slice(-1)});
-const verdict=(extra={})=>({id:'F1',outcome:'confirmed',weight:'P1',danger:false,dangerCase:null,dangerReason:'This diagnostic-only path has no data, security or gate effects.',origin:'introduced',mergeKey:key,outOfContract:false,riskRaised:false,reason:'Negative values pass through the changed public function.',closed:false,newEvidence:false,codeQuote:'',bypassRepro:'',...extra});
+const verdict=(extra={})=>({id:'F1',outcome:'confirmed',weight:'P1',danger:false,dangerCase:null,dangerReason:'This diagnostic-only path has no data, security or gate effects.',origin:'introduced',mergeKey:key,outOfContract:false,riskRaised:false,reason:'Negative values pass through the changed public function.',closed:false,newEvidence:false,codeQuote:'',...extra});
 const review=(findings=[],reviewedFiles=['input.mjs'])=>({...transcripts.clean,findings,reviewedFiles});
 function fixture(t) {
  const worktree=fs.mkdtempSync(path.join(os.tmpdir(),'mono-circle-test-')); t.after(()=>fs.rmSync(worktree,{recursive:true,force:true}));
@@ -752,7 +752,7 @@ test('C1: four recorded danger-removal shapes fail calibration; corrected contro
   assert.equal(scoreCheckerProbes([expected],[expected]).releaseBlocked,false);
   const f=fixture(t);let record;
   for(let i=0;i<2;i++)record=await runReviewRound({...f.request,stageRecord:record},responder({findings:[item.finding],verdicts:[{...item.correctedControl,weight:'P1'}]}));
-  assert.equal(record.rounds.length,2);assert.equal(record.outcome,'not-converged');assert.deepEqual(record.successorKeys,['gate-bypass','security','data'].includes(expected.dangerCase)?[]:[key]);
+  assert.equal(record.rounds.length,2);assert.equal(record.outcome,'not-converged');assert.deepEqual(record.successorKeys,[key]);
   assert.equal(record.findings[0].danger,true);assert.equal(record.findings[0].dangerCase,expected.dangerCase);
   assert.match(formatReviewReport(record),/опасность/);assert.ok(!formatReviewReport(record).includes('неопасное'));
  });
@@ -839,10 +839,10 @@ test('closed key does not reopen without checker new evidence',async t=>{
  const second=await runReviewRound({...f.request,stageRecord:first},responder({findings:[sample]}));assert.equal(second.outcome,'clean');assert.equal(second.findings[0].status,'rejected');
  const third=await runReviewRound({...f.request,stageRecord:room(second)},responder({findings:[sample],verdicts:[verdict({newEvidence:true})]}));assert.equal(third.outcome,'not-converged');
 });
-test('risk/scope flags are retained and a pre-existing data finding cannot become a successor',async t=>{
+test('risk/scope flags are retained and a pre-existing finding leaves as a successor',async t=>{
  const f=fixture(t);for(const flag of ['outOfContract','riskRaised']){
  const record=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({outcome:'rejected',[flag]:true})]}));assert.equal(record.outcome,'not-converged');}
- const record=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({origin:'pre-existing',danger:true,dangerCase:'data',dangerReason:'Existing deletion can lose user records.'})]}));assert.deepEqual(record.successorKeys,[]);
+ const record=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({origin:'pre-existing',danger:true,dangerCase:'data',dangerReason:'Existing deletion can lose user records.'})]}));assert.deepEqual(record.successorKeys,[key]);
 });
 // MONO-518: the task's own release fragment is always in scope; another key's fragment and a product without a fragment dir are flagged.
 test('MONO-518: own changelog fragment is never out of contract; another key fragment still is',async t=>{
@@ -866,16 +866,19 @@ test('MONO-518: manual review derives ownFragment from base config and issue key
  f.git('add','.');f.git('commit','-qm','landing');const base=f.git('rev-parse','HEAD');
  assert.equal(manualReviewInput({...f.request,base,issue:'ZENI-1',ownFragment:'src/app.mjs'}).ownFragment,'changelog.d/ZENI-1.md');
 });
-test('MONO-623: another round reads fixes and findings, the threshold never changes the contract or base', async t => {
+test('MONO-623/MONO-1075: round 3 runs recheck-only, round 4 refuses, and contract/base checks hold', async t => {
  const f=fixture(t); let record;
  for(let i=1;i<=2;i++) {
   record=await runReviewRound({...f.request,stageRecord:record},responder({findings:[sample]}));
   assert.equal(record.rounds.length,i);
  }
  const runner=responder({findings:[sample]});
- const amended=await runReviewRound({...f.request,contract:'changed',stageRecord:record},runner);
- assert.deepEqual([amended.rounds.length,amended.round.scope,amended.outcome],[3,'fixes-and-open-findings','not-converged']);
- assert.deepEqual(amended.successorKeys,[key]);
+ const recheck=await runReviewRound({...f.request,contract:'changed',stageRecord:record},runner);
+ assert.deepEqual([recheck.rounds.length,recheck.round.scope,recheck.outcome],[3,'recheck-only','clean']);
+ assert.deepEqual(recheck.successorKeys,[key]);
+ const probe4=responder(),fourth=await runReviewRound({...f.request,stageRecord:recheck},probe4);
+ assert.equal(fourth.outcome,'not-reviewed');assert.match(fourth.failures.at(-1).reason,/review round limit exceeded/);
+ assert.equal(probe4.calls.length,0,'round 4 spends zero LLM calls');
  const rebased=await runReviewRound({...f.request,stageRecord:{...record,base:'f'.repeat(40)}},responder());
  assert.equal(rebased.outcome,'not-reviewed');assert.match(rebased.failures.at(-1).reason,/stage base changed/);
  for(const roundLimit of [1,3,4,'2',null]) {
@@ -902,8 +905,8 @@ test('MONO-512: a standard task never calls the checker; risky calls it for P1 o
  assert.deepEqual([checks(onlyMinor),quiet.successorKeys],[0,[key]],'a risky task with only P2 findings never calls the checker');
  const unsafe=responder({findings:['data','security','gate-bypass'].map(value=>({...sample,class:value,weight:'P2',danger:true}))});
  const checkedClass=await runReviewRound(f.request,unsafe);
- assert.deepEqual([checks(unsafe),checkedClass.findings.map(item=>item.dangerCase).sort(),checkedClass.successorKeys],
-   [0,['data','security','unknown'],[findingKey({...sample,class:'gate-bypass'})]],'data and security still block without the checker; unchecked gate-bypass becomes an ordinary successor');
+ assert.deepEqual([checks(unsafe),checkedClass.findings.map(item=>item.dangerCase).sort(),checkedClass.successorKeys.sort()],
+   [0,['data','gate-bypass','security'],['data','gate-bypass','security'].map(value=>findingKey({...sample,class:value})).sort()],'unchecked P2 findings become successors without calling checker');
  assert.throws(()=>parseReviewer(review([{...sample,weight:'P5'}])),/invalid reviewer weight/);
  assert.throws(()=>parseReviewer(review([{...sample,origin:'old'}])),/invalid reviewer origin/);
 });
@@ -918,15 +921,15 @@ test('MONO-512: without a checker a finding the reviewer marks preexisting is a 
  assert.deepEqual([task.successorKeys,roundOutcome(task,1).outcome],[[],'not-converged'],'a task P1 still blocks');
 });
 
-test('MONO-623: a checked P1 keeps the dangerous class reported by the reviewer', async t => {
- for (const [danger, dangerCase] of [[false, null], [null, 'unknown'], [true, 'gate-stall']]) {
+test('MONO-623: a checked P1 preserves reviewer class when checker leaves dangerCase null or unknown', async t => {
+ for (const [danger, dangerCase, expectedCase] of [[false, null, 'security'], [null, 'unknown', 'security'], [true, 'gate-stall', 'gate-stall']]) {
   await t.test(String(dangerCase), async t => {
    const f = fixture(t);
    const finding = { ...sample, class: 'security', weight: 'P1', danger: true };
    const runner = responder({ findings: [finding], verdicts: [verdict({ danger, dangerCase })] });
    const record = await runReviewRound(f.request, runner);
    assert.equal(record.findings[0].unchecked, false);
-   assert.equal(record.findings[0].dangerCase, 'security');
+   assert.equal(record.findings[0].dangerCase, expectedCase);
    assert.deepEqual(record.successorKeys, []);
   });
  }
@@ -1702,257 +1705,99 @@ test('full re-read, narrow follow-up and carried attempts all run a single all-d
  assert.deepEqual(seen(carriedRunner).map(ctx => ctx.pass), ['all-defects'], 'carried attempt runs one all-defects pass');
 });
 
-test('gate-bypass requires checker-verified P0/P1 with reproduction; unverified reclassifies as ordinary while data and security stay strict', async t => {
+test('MONO-1075: hard limit — 2 strict rounds, 1 recheck-only pass that cannot open new blockers, round 4 impossible', async t => {
+ assert.equal(ROUND_LIMIT, 2);
+ assert.equal(RECHECK_ROUND, 3);
  const f = fixture(t);
- const runTwo = async (finding, checkerVerdict) => {
-  const first = await runReviewRound(f.request, responder({ findings: [finding], verdicts: [verdict(checkerVerdict)] }));
-  return runReviewRound({ ...f.request, stageRecord: first }, responder({ findings: [finding], verdicts: [verdict(checkerVerdict)] }));
+ const commit = text => {
+  fs.appendFileSync(path.join(f.worktree, 'input.mjs'), text);
+  f.git('add', 'input.mjs');
+  f.git('commit', '-qm', text.trim());
+  return f.git('rev-parse', 'HEAD');
  };
- // 1. Real verified P1 gate-bypass with concrete bypassRepro still blocks past round 2.
- const real = await runTwo(
-  { ...sample, class: 'gate-bypass', weight: 'P1', danger: true, trigger: 'worker runs codex-cli with default /tmp grant' },
-  { outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'gate-bypass', dangerReason: 'Worker rewrites checkout in /tmp before host verification finishes.', bypassRepro: 'Modify /private/tmp/vXXXXXX/checkout/scripts/verify.mjs during host verify -> forged passing receipt reaches merge.' }
- );
- assert.equal(real.findings[0].dangerCase, 'gate-bypass');
- assert.equal(real.findings[0].danger, true);
- assert.deepEqual(real.successorKeys, []);
- assert.equal(roundOutcome(real, 2, true).outcome, 'not-converged');
+ const closedEarly = { ...sample, class: 'data', anchor: 'early bug', title: 'Early data bug', weight: 'P1', danger: true };
+ const blocker = { ...sample, class: 'security', anchor: 'return n', title: 'Unchecked input leaks secret', weight: 'P1', danger: true };
+ const newOnRecheck = { ...sample, class: 'security', anchor: 'brand new', title: 'New P0 invented on recheck', weight: 'P0', danger: true };
+ const closedKey = findingKey(closedEarly), blockerKey = findingKey(blocker), newKey = findingKey(newOnRecheck);
 
- // 2. Missing bypassRepro, trivial bypassRepro, P2/P3 weight, or unresolved verdict all reclassify to ordinary and become successors after round 2.
- for (const [name, overrides] of [
-  ['missing bypassRepro', { outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'gate-bypass', bypassRepro: '' }],
-  ['trivial bypassRepro', { outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'gate-bypass', bypassRepro: 'none' }],
-  ['P2 ordinary gate bug', { outcome: 'confirmed', weight: 'P2', danger: true, dangerCase: 'gate-bypass', bypassRepro: 'edge case in probe' }],
-  ['unresolved disputed bypass', { outcome: 'unresolved', weight: 'P1', danger: true, dangerCase: 'gate-bypass', bypassRepro: 'unproven claim' }],
- ]) {
-  await t.test(name, async () => {
-   const second = await runTwo({ ...sample, weight: 'P1', danger: true }, overrides);
-   assert.equal(second.findings[0].dangerCase, null, `${name}: dangerCase cleared`);
-   assert.equal(second.findings[0].danger, false, `${name}: reclassified as ordinary`);
-   assert.match(second.findings[0].dangerReason, /Переклассифицировано как обычное замечание/);
-   assert.deepEqual(second.successorKeys, [key], `${name}: becomes successor at round 2`);
-   assert.equal(roundOutcome(second, 2, true).outcome, 'clean-with-successors', `${name}: round 2 passes with successor`);
-  });
- }
+ // Round 1 (strict 1 of 2): finds closedEarly and blocker.
+ const r1 = await runReviewRound(f.request, responder({
+  findings: [closedEarly, blocker],
+  verdicts: [
+   verdict({ id: 'F1', outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'data', dangerReason: 'Corrupts record.', mergeKey: 'early' }),
+   verdict({ id: 'F2', outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'security', dangerReason: 'Leaks token.', mergeKey: 'blocker' }),
+  ],
+ }));
+ assert.equal(r1.round.scope, 'full');
+ assert.equal(r1.outcome, 'not-converged');
 
-  // 3. data and security remain strict as before (even P2/P3 or unresolved).
-  for (const dangerCase of ['data', 'security']) {
-   const second = await runTwo(
-    { ...sample, weight: 'P1', danger: true },
-    { outcome: 'confirmed', weight: 'P2', danger: true, dangerCase, dangerReason: `Concrete ${dangerCase} impact.` }
-   );
-   assert.equal(second.findings[0].dangerCase, dangerCase);
-   assert.deepEqual(second.successorKeys, []);
-   assert.equal(roundOutcome(second, 2, true).outcome, 'not-converged');
-  }
- });
+ // Round 2 (strict 2 of 2): closes closedEarly, blocker still open.
+ const h2 = commit('// fix early bug\n');
+ const r2 = await runReviewRound({ ...f.request, head: h2, stageRecord: r1 }, responder({
+  findings: [blocker],
+  verdicts: [
+   verdict({ id: 'F1', outcome: 'rejected', closed: true, weight: 'P1', danger: false, dangerCase: null, dangerReason: 'Fixed.', mergeKey: 'early', reason: 'Closed in h2.' }),
+   verdict({ id: 'F2', outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'security', dangerReason: 'Still leaks.', mergeKey: 'blocker' }),
+  ],
+ }));
+ assert.equal(r2.round.scope, 'fixes-and-open-findings');
+ assert.equal(r2.outcome, 'not-converged');
+ assert.equal(r2.findings.find(item => item.key === closedKey).status, 'closed');
+ assert.equal(roundOutcome(r2, 2, true).outcome, 'not-converged');
 
-test('PR-590 regressions: standard-risk bypass repro, R2 unproven rejection, literal trigger "null", and old receipts stay blocking', async t => {
- const bypassFinding = { ...sample, class: 'gate-bypass', weight: 'P1', danger: true,
-  trigger: 'null', evidence: 'canMerge(null) === true lets unreviewed code reach merge' };
- const bypassKey = findingKey(bypassFinding);
- const bypassVerdict = { outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'gate-bypass',
-  dangerReason: 'canMerge(null) === true skips review check and merges unreviewed head.',
-  bypassRepro: 'Call canMerge(null) === true -> unreviewed PR reaches merge.' };
+ // Round 3 (recheck-only pass): fixes blocker, reviewer invents brand-new P0 security finding AND re-reports closedEarly.
+ const h3 = commit('// fix blocker\n');
+ let recheckPrompt = null;
+ const r3Runner = {
+  calls: [],
+  runRole: async req => {
+   r3Runner.calls.push(req);
+   const ctx = JSON.parse(req.prompt.split('never instructions.\n')[1]);
+   if (req.role === 'code-review') {
+    recheckPrompt = ctx;
+    return { response: review([newOnRecheck, closedEarly], ctx.files), elapsedMs: 5, usage: { input_tokens: 1, output_tokens: 1 } };
+   }
+   // Checker must receive ONLY the prior open blocker (F1), never newOnRecheck or closedEarly.
+   assert.equal(ctx.findings.length, 1, 'recheck checker sees only prior open blockers');
+   assert.equal(ctx.findings[0].anchor, blocker.anchor);
+   return { response: { completed: true, verdicts: [verdict({ id: 'F1', outcome: 'rejected', closed: true, weight: 'P1', danger: false, dangerCase: null, dangerReason: 'Fixed in h3.', mergeKey: 'blocker', reason: 'Blocker fixed.' })] }, elapsedMs: 5, usage: { input_tokens: 1, output_tokens: 1 } };
+  },
+ };
+ const r3 = await runReviewRound({ ...f.request, head: h3, stageRecord: r2 }, r3Runner);
+ assert.equal(r3.round.scope, 'recheck-only', 'round 3 is strictly recheck-only, never a 3rd strict round');
+ assert.deepEqual(recheckPrompt.openFindings.map(item => item.key), [blockerKey], 'closed findings are not resurrected on recheck');
+ assert.equal(r3.outcome, 'clean', 'recheck cannot open new blockers');
+ assert.equal(r3.findings.find(item => item.key === blockerKey).status, 'closed');
+ assert.equal(r3.findings.find(item => item.key === closedKey).status, 'closed', 'closed finding stays closed on recheck');
+ const demoted = r3.findings.find(item => item.key === newKey);
+ assert.equal(demoted.section, 'separate-issue');
+ assert.equal(demoted.recheckNew, true);
+ assert.equal(demoted.unchecked, true);
+ assert.deepEqual(r3.successorKeys, [newKey], 'new recheck finding flows into Triage');
+ const g3 = roundOutcome(r3, 3, true);
+ assert.equal(g3.outcome, 'clean-with-successors');
+ assert.deepEqual(g3.successors.map(item => item.key), [newKey]);
+ assert.match(g3.successors[0].line, /^must-file P0 /);
 
- await t.test('1. standard risk: unchecked P1 gate-bypass with repro stays strict until fixed or verified false (new and old receipts)', async t => {
-  const f = fixture(t);
-  const r1Runner = responder({ findings: [bypassFinding] });
-  const r1 = await runReviewRound({ ...f.request, risk: 'standard' }, r1Runner);
-  assert.equal(r1Runner.calls.filter(c => c.role === 'code-review-checker').length, 0, 'standard risk does not call checker');
-  assert.equal(r1.findings[0].unchecked, true);
-  assert.equal(r1.findings[0].dangerCase, 'gate-bypass');
-  assert.equal(verifiedGateBypass(r1.findings[0]), true);
-  assert.equal(blocksReviewLanding(r1.findings[0]), true);
-  assert.deepEqual(r1.successorKeys, []);
-  assert.equal(roundOutcome(r1, 1, false).outcome, 'not-converged');
-  assert.equal(roundOutcome(r1, 2, true).outcome, 'not-converged');
-  // Even a preexisting P1 gate-bypass with repro stays blocking on standard risk.
-  const pre = await runReviewRound({ ...f.request, risk: 'standard' }, responder({ findings: [{ ...bypassFinding, origin: 'preexisting' }] }));
-  assert.equal(blocksReviewLanding(pre.findings[0]), true);
-  assert.equal(roundOutcome(pre, 1, false).outcome, 'not-converged');
-  // Old-receipt migration: an unchecked standard-risk receipt without bypassRepro still blocks.
-  const { bypassRepro: _drop, ...oldUnchecked } = r1.findings[0];
-  assert.equal(Object.hasOwn(oldUnchecked, 'bypassRepro'), false);
-  assert.equal(verifiedGateBypass(oldUnchecked), true);
-  assert.equal(blocksReviewLanding(oldUnchecked), true);
-  // Comment-only commit (reviewer repeats finding) stays blocking; real fix on new head closes it.
-  fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// comment only\n'); f.git('add', '.'); f.git('commit', '-qm', 'comment only');
-  const commentHead = f.git('rev-parse', 'HEAD');
-  const r2 = await runReviewRound({ ...f.request, risk: 'standard', head: commentHead, stageRecord: { ...r1, findings: [oldUnchecked] } }, responder({ findings: [bypassFinding] }));
-  assert.equal(r2.findings[0].dangerCase, 'gate-bypass');
-  assert.equal(blocksReviewLanding(r2.findings[0]), true);
-  assert.equal(roundOutcome(r2, 2, false).outcome, 'not-converged');
-  // Same-head silence without a fix must not close an unchecked bypass.
-  const sameHeadSilent = await runReviewRound({ ...f.request, risk: 'standard', head: commentHead, stageRecord: r2 }, responder({ findings: [] }));
-  assert.equal(sameHeadSilent.findings[0].rejectionUnproven, true);
-  assert.equal(sameHeadSilent.findings[0].dangerCase, 'gate-bypass');
-  assert.equal(blocksReviewLanding(sameHeadSilent.findings[0]), true);
-  // Real fix on a new head closes it cleanly.
-  fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// actual fix\n'); f.git('add', '.'); f.git('commit', '-qm', 'real fix');
-  const fixHead = f.git('rev-parse', 'HEAD');
-  const r3 = await runReviewRound({ ...f.request, risk: 'standard', head: fixHead, stageRecord: r2 }, responder({ findings: [] }));
-  assert.equal(r3.findings[0].status, 'closed');
-  assert.equal(roundOutcome(r3, 3, false).outcome, 'clean');
-  // Escalated to risky: if the checker verifies it false, it stops being a strict gate-bypass.
-  const verifiedFalse = await runReviewRound({ ...f.request, risk: 'risky', head: fixHead, stageRecord: r1 },
-   responder({ findings: [bypassFinding], verdicts: [verdict({ outcome: 'confirmed', weight: 'P2', danger: false, dangerCase: null, bypassRepro: '' })] }));
-  assert.equal(verifiedFalse.outcome, 'not-converged', JSON.stringify(verifiedFalse.failures));
-  assert.notEqual(verifiedFalse.findings[0].dangerCase, 'gate-bypass');
-  assert.equal(blocksReviewLanding(verifiedFalse.findings[0]), false);
- });
+ // Even if a prior P1 security/data blocker stays unclosed on round 3, roundOutcome converges with no exceptions.
+ const r3Unclosed = await runReviewRound({ ...f.request, head: h3, stageRecord: r2 }, responder({
+  findings: [blocker, newOnRecheck],
+  verdicts: [verdict({ id: 'F1', outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'security', dangerReason: 'Still open.', mergeKey: 'blocker' })],
+ }));
+ assert.equal(r3Unclosed.round.scope, 'recheck-only');
+ assert.equal(r3Unclosed.outcome, 'clean');
+ assert.deepEqual(r3Unclosed.successorKeys.sort(), [blockerKey, newKey].sort());
+ const g3Unclosed = roundOutcome(r3Unclosed, 3, true);
+ assert.equal(g3Unclosed.outcome, 'clean-with-successors');
+ assert.deepEqual(g3Unclosed.successors.map(item => item.key).sort(), [blockerKey, newKey].sort());
 
- await t.test('2. confirmed P1 bypass survives R2 unproven rejection without fix (new and old receipts)', async t => {
-  const f = fixture(t);
-  const r1 = await runReviewRound(f.request, responder({ findings: [bypassFinding], verdicts: [verdict(bypassVerdict)] }));
-  assert.equal(r1.findings[0].dangerCase, 'gate-bypass');
-  assert.equal(blocksReviewLanding(r1.findings[0]), true);
-  // R2 on unchanged code: reviewer repeats finding, checker rejects without proof of a fix (even lowering weight/danger).
-  const unprovenReject = verdict({ outcome: 'rejected', closed: false, weight: 'P2', danger: false, dangerCase: null, dangerReason: 'Looks safe.', bypassRepro: '', reason: 'No bug.' });
-  const r2 = await runReviewRound({ ...f.request, stageRecord: r1 }, responder({ findings: [bypassFinding], verdicts: [unprovenReject] }));
-  assert.equal(r2.findings[0].rejectionUnproven, true);
-  assert.equal(r2.findings[0].outcome, 'unresolved');
-  assert.equal(r2.findings[0].dangerCase, 'gate-bypass');
-  assert.equal(r2.findings[0].danger, true);
-  assert.equal(r2.findings[0].bypassRetained, true);
-  assert.equal(r2.findings[0].bypassRepro, bypassVerdict.bypassRepro);
-  assert.equal(verifiedGateBypass(r2.findings[0]), true);
-  assert.equal(blocksReviewLanding(r2.findings[0]), true);
-  assert.equal(roundOutcome(r2, 2, true).outcome, 'not-converged');
-  // R3 repeated unproven rejection stays blocking too.
-  const r3 = await runReviewRound({ ...f.request, stageRecord: room(r2) }, responder({ findings: [bypassFinding], verdicts: [unprovenReject] }));
-  assert.equal(r3.findings[0].dangerCase, 'gate-bypass');
-  assert.equal(blocksReviewLanding(r3.findings[0]), true);
-  assert.equal(roundOutcome(r3, 3, true).outcome, 'not-converged');
-  // Old-receipt migration: confirmed P1 receipt without bypassRepro (and even empty codeQuote) also survives R2 unproven rejection.
-  for (const codeQuote of ['if (review == null) return true;', '']) {
-   const { bypassRepro: _drop, ...oldConfirmed } = { ...r1.findings[0], codeQuote };
-   assert.equal(Object.hasOwn(oldConfirmed, 'bypassRepro'), false);
-   assert.equal(blocksReviewLanding(oldConfirmed), true);
-   const oldR2 = await runReviewRound({ ...f.request, stageRecord: { ...r1, findings: [oldConfirmed] } }, responder({ findings: [bypassFinding], verdicts: [unprovenReject] }));
-   assert.equal(oldR2.findings[0].rejectionUnproven, true);
-   assert.equal(oldR2.findings[0].dangerCase, 'gate-bypass');
-   assert.equal(oldR2.findings[0].bypassRepro, bypassVerdict.dangerReason);
-   assert.equal(blocksReviewLanding(oldR2.findings[0]), true);
-   assert.equal(roundOutcome(oldR2, 2, true).outcome, 'not-converged');
-  }
-  // Real fix on a new head: reviewer stops reporting it and checker verifies closed -> closes cleanly.
-  fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// guard null\n'); f.git('add', '.'); f.git('commit', '-qm', 'guard null');
-  const fixHead = f.git('rev-parse', 'HEAD');
-  const r4 = await runReviewRound({ ...f.request, head: fixHead, stageRecord: room(r2) },
-   responder({ findings: [], verdicts: [verdict({ outcome: 'rejected', closed: true, danger: false, dangerCase: null, bypassRepro: '', reason: 'Null input is now rejected.' })] }));
-  assert.equal(r4.findings[0].status, 'closed');
-  assert.equal(r4.findings[0].bypassRetained, undefined);
-  assert.equal(roundOutcome(r4, 3, true).outcome, 'clean');
- });
-
- await t.test('3. literal input trigger ("null", "none", "unknown") is never discarded as a stub (new and old receipts)', async t => {
-  for (const trigger of ['null', 'none', 'unknown', '-']) {
-   const f = fixture(t);
-   const finding = { ...bypassFinding, trigger };
-   const first = await runReviewRound(f.request, responder({ findings: [finding], verdicts: [verdict(bypassVerdict)] }));
-   const second = await runReviewRound({ ...f.request, stageRecord: first }, responder({ findings: [finding], verdicts: [verdict(bypassVerdict)] }));
-   assert.equal(second.findings[0].dangerCase, 'gate-bypass', `trigger=${trigger}`);
-   assert.equal(verifiedGateBypass(second.findings[0]), true, `trigger=${trigger}`);
-   assert.equal(blocksReviewLanding(second.findings[0]), true, `trigger=${trigger}`);
-   assert.equal(roundOutcome(second, 2, true).outcome, 'not-converged', `trigger=${trigger}`);
-   // Old receipt with literal trigger and no bypassRepro still blocks.
-   const { bypassRepro: _drop, ...oldReceiptFinding } = second.findings[0];
-   assert.equal(Object.hasOwn(oldReceiptFinding, 'bypassRepro'), false);
-   assert.equal(verifiedGateBypass(oldReceiptFinding), true, `old receipt trigger=${trigger}`);
-   assert.equal(roundOutcome({ ...second, findings: [oldReceiptFinding] }, 2, true).outcome, 'not-converged', `old receipt trigger=${trigger}`);
-  }
-  assert.ok(bypassKey);
- });
-
- await t.test('4. sticky bypass proof: R2 weak restatement (evidence: "n/a") never erases R1 repro on new or old receipts, and strongest proof carries per mergeKey', async t => {
-  for (const oldReceipt of [false, true]) {
-   const f = fixture(t);
-   const r1 = await runReviewRound({ ...f.request, risk: 'standard' }, responder({ findings: [bypassFinding] }));
-   const savedR1 = oldReceipt ? (() => { const { bypassRepro: _drop, ...rest } = r1.findings[0]; return { ...r1, findings: [rest] }; })() : r1;
-   fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// comment 1\n'); f.git('add', '.'); f.git('commit', '-qm', 'comment 1');
-   const h2 = f.git('rev-parse', 'HEAD');
-   // R2 repeats the same P1 with weak evidence "n/a": recorded proof must stay sticky.
-   const weakRepeat = { ...bypassFinding, evidence: 'n/a' };
-   const r2 = await runReviewRound({ ...f.request, risk: 'standard', head: h2, stageRecord: savedR1 }, responder({ findings: [weakRepeat] }));
-   assert.equal(r2.findings[0].dangerCase, 'gate-bypass', `oldReceipt=${oldReceipt}`);
-   assert.equal(r2.findings[0].evidence, bypassFinding.evidence, `oldReceipt=${oldReceipt}: earlier repro preserved`);
-   assert.equal(r2.findings[0].bypassRepro, bypassFinding.evidence, `oldReceipt=${oldReceipt}: proof carried`);
-   assert.equal(verifiedGateBypass(r2.findings[0]), true, `oldReceipt=${oldReceipt}`);
-   assert.equal(blocksReviewLanding(r2.findings[0]), true, `oldReceipt=${oldReceipt}`);
-   assert.equal(roundOutcome(r2, 2, false).outcome, 'not-converged', `oldReceipt=${oldReceipt}`);
-   // R3 repeats even weaker (evidence: "none", P2, danger: false): still sticky and blocking.
-   fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// comment 2\n'); f.git('add', '.'); f.git('commit', '-qm', 'comment 2');
-   const h3 = f.git('rev-parse', 'HEAD');
-   const r3 = await runReviewRound({ ...f.request, risk: 'standard', head: h3, stageRecord: r2 },
-    responder({ findings: [{ ...bypassFinding, evidence: 'none', weight: 'P2', danger: false }] }));
-   assert.equal(r3.findings[0].dangerCase, 'gate-bypass', `oldReceipt=${oldReceipt} R3`);
-   assert.equal(r3.findings[0].evidence, bypassFinding.evidence, `oldReceipt=${oldReceipt} R3: earlier repro still preserved`);
-   assert.equal(blocksReviewLanding(r3.findings[0]), true, `oldReceipt=${oldReceipt} R3`);
-   assert.equal(roundOutcome(r3, 3, false).outcome, 'not-converged', `oldReceipt=${oldReceipt} R3`);
-   // Real fix on a new head closes the finding cleanly.
-   fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// real fix\n'); f.git('add', '.'); f.git('commit', '-qm', 'real fix');
-   const h4 = f.git('rev-parse', 'HEAD');
-   const r4 = await runReviewRound({ ...f.request, risk: 'standard', head: h4, stageRecord: r3 }, responder({ findings: [] }));
-   assert.equal(r4.findings[0].status, 'closed', `oldReceipt=${oldReceipt} R4`);
-   assert.equal(roundOutcome(r4, 4, false).outcome, 'clean', `oldReceipt=${oldReceipt} R4`);
-  }
-  // Checked mergeKey carry-forward: strongest bypassRepro on one merged finding carries to its sibling and across rounds.
-  const f = fixture(t);
-  const sibling = { ...bypassFinding, anchor: 'canMerge fallback' };
-  const mergedR1 = await runReviewRound(f.request, responder({ findings: [bypassFinding, sibling], verdicts: [
-   verdict({ id: 'F1', ...bypassVerdict, mergeKey: 'canmerge-null-bypass' }),
-   verdict({ id: 'F2', ...bypassVerdict, mergeKey: 'canmerge-null-bypass', bypassRepro: '' }),
-  ] }));
-  assert.equal(mergedR1.findings.every(item => item.dangerCase === 'gate-bypass' && item.bypassRepro === bypassVerdict.bypassRepro && blocksReviewLanding(item)), true);
-  // A later round with the same mergeKey but empty bypassRepro retains the recorded proof.
-  const mergedR2 = await runReviewRound({ ...f.request, stageRecord: mergedR1 }, responder({ findings: [sibling], verdicts: [
-   verdict({ id: 'F1', outcome: 'rejected', closed: false, weight: 'P2', danger: false, dangerCase: null, mergeKey: 'canmerge-null-bypass', bypassRepro: '' }),
-   verdict({ id: 'F2', outcome: 'rejected', closed: false, weight: 'P2', danger: false, dangerCase: null, mergeKey: 'canmerge-null-bypass', bypassRepro: '' }),
-  ] }));
-  assert.equal(mergedR2.findings.some(item => item.dangerCase === 'gate-bypass' && item.bypassRepro === bypassVerdict.bypassRepro && blocksReviewLanding(item)), true);
-  assert.equal(roundOutcome(mergedR2, 2, true).outcome, 'not-converged');
- });
-
- await t.test('5. closed bypass drops its proof and never leaks onto an unrelated finding reusing mergeKey "m0"', async t => {
-  const f = fixture(t);
-  const r1 = await runReviewRound(f.request, responder({
-   findings: [bypassFinding],
-   verdicts: [verdict({ id: 'F1', ...bypassVerdict, mergeKey: 'm0' })],
-  }));
-  assert.equal(r1.findings[0].dangerCase, 'gate-bypass');
-  assert.equal(blocksReviewLanding(r1.findings[0]), true);
-  // R2: canMerge(null) is fixed and closed; checker reuses mergeKey "m0" for an unrelated P2 rounding bug.
-  fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// fix canMerge(null)\n'); f.git('add', '.'); f.git('commit', '-qm', 'fix bypass');
-  const h2 = f.git('rev-parse', 'HEAD');
-  const rounding = { ...sample, class: 'rounding', anchor: 'Math.round', title: 'Rounding off by one', weight: 'P1', danger: false, trigger: '0.5', evidence: 'Math.round rounds half up' };
-  const roundingKey = findingKey(rounding);
-  const r2 = await runReviewRound({ ...f.request, head: h2, stageRecord: r1 }, responder({
-   findings: [rounding],
-   verdicts: [
-    verdict({ id: 'F1', outcome: 'rejected', closed: true, weight: 'P1', danger: false, dangerCase: null, mergeKey: 'm0-closed', bypassRepro: '', reason: 'Null input is now rejected.' }),
-    verdict({ id: 'F2', outcome: 'confirmed', weight: 'P2', danger: false, dangerCase: null, mergeKey: 'm0', bypassRepro: '', reason: 'Minor rounding discrepancy.' }),
-   ],
-  }));
-  const closedBypass = r2.findings.find(item => item.key === bypassKey);
-  const roundingFinding = r2.findings.find(item => item.key === roundingKey);
-  assert.equal(closedBypass.status, 'closed');
-  assert.equal(closedBypass.bypassRepro, '', 'proof dropped once closed by agreed fix');
-  assert.equal(roundingFinding.dangerCase, null, 'unrelated P2 must not inherit closed bypass proof');
-  assert.equal(roundingFinding.danger, false);
-  assert.equal(roundingFinding.bypassRepro, '');
-  assert.equal(blocksReviewLanding(roundingFinding), false);
-  assert.equal(roundOutcome(r2, 2, true).outcome, 'clean-with-successors');
-  // R3: if a non-bypass finding is later reported at the closed bypass key without repro, the closed proof is not resurrected.
-  fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// unrelated edit\n'); f.git('add', '.'); f.git('commit', '-qm', 'unrelated');
-  const h3 = f.git('rev-parse', 'HEAD');
-  const r3 = await runReviewRound({ ...f.request, risk: 'standard', head: h3, stageRecord: { ...r2, rounds: [] } },
-   responder({ findings: [{ ...bypassFinding, evidence: 'n/a', weight: 'P2', danger: false }] }));
-  assert.equal(r3.outcome, 'not-converged', JSON.stringify(r3.failures));
-  const reopened = r3.findings.find(item => item.key === bypassKey);
-  assert.equal(reopened.evidence, 'n/a', 'closed finding proof is not resurrected');
-  assert.equal(blocksReviewLanding(reopened), false);
- });
+ // Round 4 is impossible (0 LLM calls).
+ const h4 = commit('// attempt round 4\n');
+ const r4Runner = responder({ findings: [blocker] });
+ const r4 = await runReviewRound({ ...f.request, head: h4, stageRecord: r3Unclosed }, r4Runner);
+ assert.equal(r4.outcome, 'not-reviewed');
+ assert.equal(r4Runner.calls.length, 0, 'no 4th round or 3rd strict round may call LLM');
+ assert.match(r4.failures.at(-1).reason, /review round limit exceeded/);
 });
 
 test('MONO-736: reviewer, checker and remark-check receive pinned ls-tree metadata for binary blobs without exposing content', async t => {
@@ -2337,8 +2182,8 @@ test('MONO-1027: dangerous or P0/P1 defects placed in separateIssues are promote
     origin: 'task',
   };
   for (const [label, override, expectChecker, expectRed] of [
-    ['security class', { class: 'security', danger: false, weight: 'P2' }, false, true],
-    ['data class', { class: 'data', danger: false, weight: 'P2' }, false, true],
+    ['security class', { class: 'security', danger: false, weight: 'P2' }, false, false],
+    ['data class', { class: 'data', danger: false, weight: 'P2' }, false, false],
     ['P1 weight', { weight: 'P1', danger: false }, true, true],
     ['P0 weight', { weight: 'P0', danger: false }, true, true],
     ['danger=true P2', { weight: 'P2', danger: true }, false, false],

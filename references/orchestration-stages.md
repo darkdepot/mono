@@ -151,12 +151,7 @@ run it only when explicitly requested by the owner or orchestrator, or when a
 decision is genuinely contested. It is never mandatory before stage approvals,
 package writes, delegated small fixes, or work start.
 
-When requested, run Second Voice read-only on the exact text/version (pass text
-or local paths, never Linear links), address useful objections, and record the
-verdict, model, reviewed version and any `recordNote` outside fences in the
-approval comment. Do not run repeat rounds solely to satisfy a write gate: if
-disagreement remains, the orchestrator decides and records its reason and the
-reviewer's disagreement.
+When requested, count every round with `scripts/orchestrator/rounds.mjs next --root <orchestrator-root> --subject <project-uuid>:<stage>` (hard limit: 2 rounds per subject; a new text version does not reset the count; round 3 refuses). Run Second Voice read-only on the exact text/version (pass text or local paths, never Linear links), address useful objections, and record the verdict, model, reviewed version and any `recordNote` outside fences in the approval comment. Do not run repeat rounds solely to satisfy a write gate: after round 2 (or earlier if disagreement remains), the stage lead decides and records its reason and the reviewer's disagreement (owner-list disputes go to the owner).
 
 For an issue-only approval, apply the [delegated small-fix rule](issue-only-lane.md#delegated-small-fix).
 The orchestrator checks that the fix restores the approved criterion within
@@ -177,6 +172,7 @@ into the visible record.
 Because Second Voice is opt-in, an unavailable route or absent conclusion does
 not block writing a package or starting work unless the owner explicitly asked
 to wait for it. Record «без второго мнения» with the reason and proceed.
+When package review runs, count rounds via `scripts/orchestrator/rounds.mjs next --root <orchestrator-root> --subject <project-uuid>:package` (hard limit: 2 rounds; new text version does not reset count; after round 2 the stage lead decides and records reason/disagreement).
 
 Boundaries: Second Voice never talks to the user, never writes Linear, and never
 dispatches or steers workers.

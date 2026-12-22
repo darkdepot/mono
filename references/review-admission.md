@@ -6,15 +6,17 @@ Greptile or `remark-check` escalation, and task-change P0/P1 remarks). Gate
 line is the result (`review.record.findings`). Behavior changes: live
 main-scenario run before round 1 (`liveRun`: host run may pend until Ship).
 
-Pinned `risky` work converges in <=2 rounds across attempts; only a dangerous
-finding, owner instruction or red CI forces another round. Fast path spends one
-round per contract, then verifies fixes. Round 1 reviews the full diff; later
-rounds check only prior blockers (never `separateIssues` or `simplifications`).
-Same head reuses its round while contract and remarks hold.
+Hard limit, no exceptions: 2 strict rounds across attempts, then 1 recheck-only
+pass of the fixes (`recheck-only`, cannot open new blockers), then merge.
+Anything remaining or new goes into one Triage issue per PR. Fast path spends
+one round per contract, then verifies fixes. Round 1 reviews the full diff;
+round 2 checks prior blockers; round 3 only checks whether round 2's blockers
+are fixed. Same head reuses its round while contract and remarks hold.
 
 - `review clean` or `clean-with-successors` with verification: pass.
-- For a blocking finding, fix, verify, commit and run `gate.mjs preflight`
-  for the next round in the same attempt.
+- For a reachable blocker in rounds 1–2, fix, verify, commit and run
+  `gate.mjs preflight` for the next round (or final recheck-only pass after
+  round 2) in the same attempt.
 - Fast path after its round: fix, verify and request the final head
   (`hostVerification`/`ciVerification`: without `workerVerification`).
 - `worker verification missing` / CI fallback refusal: verify and send a new request.
@@ -22,22 +24,14 @@ Same head reuses its round while contract and remarks hold.
   request this head again. `blocked:` (twice in a row): park blocked. The line
   says `(environment: …)` for a host failure (timeout, sleep, network, login,
   model capacity or rate limit), which the orchestrator restores and retries
-  without a task change, or `(review: …)` for a failure on the work (malformed
-  or incomplete answer, incomplete coverage, a refused model fallback, unreadable
-  or binary files, a CLI that could not start; login only when a login failed),
-  which needs a task change.
+  without a task change, or `(review: …)` for a failure on the work, which needs
+  a task change.
 
 Merged `mergeKey` findings count once at heaviest weight and close when all
-members close. Real normal-operation defects block and close when omitted on a
-new head (checked ones need checker proof); `separateIssues` (rare edge cases)
-and `simplifications` («Можно проще») never block. Fixed PR remarks go in
-`prRemarks`; P0/P1 need a fix.
-
-On the strict path after round two (across attempts), open non-dangerous findings
-go to required successor Issues; green CI findings drop. Open `security`, `data`
-and reproduced P0/P1 `gate-bypass` findings (unverified ones reclassify as
-ordinary; confirmed or unchecked reproduced bypasses stay strict) block inside
-and outside the task. Owner PR instructions and red checks still hold Ship.
-Record successors by priority in the certificate and report. After merge, the
-task’s Linear writer files `must-file` entries in Triage as at most two Issues
-per PR ([review rounds](orchestration-delivery.md#review-rounds)).
+members close. Only reachable breakage (user-visible failure, data loss,
+security hole) blocks in rounds 1–2; "could be stricter", missing edge-case
+tests, incomplete coverage, new restrictions/checks, `separateIssues`, and
+`simplifications` never block. Fixed PR remarks go in `prRemarks`; open green
+CI findings drop. Record successors by priority in the certificate and report.
+After merge, the task's Linear writer files all `must-file` entries in Triage
+as one Issue per PR ([review rounds](orchestration-delivery.md#review-rounds)).

@@ -1239,7 +1239,7 @@ function checkPhase(log, entry, nowMs) {
   for (const { file, stat, report } of phases) {
     const version = `${stat.mtimeMs}:${stat.size}`;
     if (emittedReportVersions.get(file) !== version) {
-      if (report.phase === "ship" && report.status === "green" && report.certificate) {
+      if (report.phase === "ship" && report.status === "green") {
         try {
           const { report: confirmed } = confirmedShip(args.root, entry);
           const grants = entry.pins ? effectivePins(entry).workerWritableRoots : undefined;

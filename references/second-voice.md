@@ -7,10 +7,7 @@ stage or starting work. Pass the actual host and the family of the content
 author (the Handoff author for a package, the version author for an approval,
 or the stage session family).
 
-When invoked for an optional [approval countercheck](orchestration-stages.md#approval-countercheck),
-one pass is usually enough (at most two rounds if a follow-up check is requested).
-The orchestrator decides any remaining disagreement and records its reason and
-the reviewer's note with the approval.
+When invoked for an optional [approval countercheck](orchestration-stages.md#approval-countercheck) or pre-write package review, count every round first with `node "<pack>/scripts/orchestrator/rounds.mjs" next --root "<orchestrator-root>" --subject "<project-uuid>:<stage|package>"` (hard limit: 2 rounds per subject; a new text version does not reset the count; round 3 refuses). One pass is usually enough; use round 2 only to check first-round objections. After round 2 with `block`, the stage lead decides and records the reason and reviewer disagreement (owner-list disputes go to the owner).
 
 Write the task and exact draft to a prompt file. Include needed source text or
 absolute paths into the product repo. Pass Linear material as text because the
@@ -37,8 +34,7 @@ running, wait for that command to finish.
 
 Pass the original stage start for package and page reviews, or the start of
 the approval for its countercheck. Keep it across rounds. Pass
-`--round <number> --round-limit 3` for package review and `--round <number>
---round-limit 2` for counterchecks. The task shows the helper's UTC start and
+`--round <number> --round-limit 2` for both package review and counterchecks. The task shows the helper's UTC start and
 600-second limit, time since the case started and «попытки нет». For a delivery
 helper pass its context using `--delivery-root` and `--delivery-issue` as well.
 For a custom catalog pass the installer's registered absolute `--products-root DIR` or
@@ -64,5 +60,6 @@ read-back.
 
 Second Voice is opt-in and advisory: an unavailable route, missing conclusion or
 `block` does not force repeat rounds or stop writing unless the owner explicitly
-asked to wait for it. Record how any relevant objection was addressed or why the
-author proceeded, and keep the record owned by the stage or orchestrator.
+asked to wait for it. After round 2 with `block` (hard limit), the stage lead
+decides and records its reason and the reviewer's disagreement (owner-list
+disputes go to the owner). Keep the record owned by the stage or orchestrator.

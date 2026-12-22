@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { atomicJson, canonical, digest, identity, IDENTITY_FIELDS, readJson, resolvedLocation, validateEvidenceGrants, withLockSync } from './runtime.mjs';
 import { urgentRemark, SHIP_MARKER, ghJson, namesRemark } from './pr-publications.mjs';
-import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
-import { blocksReviewLanding, prRemarkFindings } from './code-review.mjs';
+import { shipBinding, shipCertificateCore } from './ship-certificate.mjs';
+import { prRemarkFindings } from './code-review.mjs';
 import { hostRunsInProgress } from './review-rounds.mjs';
 
 const SHA = /^[a-f0-9]{40}$/;
@@ -37,7 +37,8 @@ function greenShipPublication(report) {
   const { head, sequence } = report;
   const at = Date.parse(report.publishedAt);
   need(Number.isFinite(at) && SHA.test(head), 'invalid green Ship publication');
-  const { repo, pr } = validateShipCertificate({ ...report, certificate: shipCertificateCore(report.certificate) });
+  const normalized = report.certificate !== undefined ? { ...report, certificate: shipCertificateCore(report.certificate) } : report;
+  const { repo, pr } = shipBinding(normalized);
   return { head, at, repo, pr, sequence };
 }
 
@@ -425,7 +426,6 @@ function verifiesRemarkFix(receipt, remark, head, number = receipt?.review?.roun
   const review = receipt?.review, record = review?.record;
   if (receipt?.head !== head || !(Date.parse(receipt.recordedAt) >= remark.at) || !['clean', 'clean-with-successors'].includes(review?.outcome) ||
       !record?.rounds?.some(round => round.head === head && round.number === number)) return false;
-  if (record.findings?.some(finding => !['closed', 'rejected'].includes(finding.status) && blocksReviewLanding(finding))) return false;
   const input = receipt.prRemarks?.find(item => item.id === remark.id && (!remark.source || item.source === remark.source));
   if (!input || input.head === head) return false;
   if (greptile && (!input.urgent || input.source !== 'bot' || input.head !== remark.head)) return false;

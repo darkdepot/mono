@@ -50,6 +50,11 @@ irreversible action or product decision. The source is a confirmed QA publicatio
 or a finding with `dangerMaximum` strictly `false` among the successors in the
 host review receipt for the named attempt. A review approval names the finding's
 title and file for verification against that receipt.
+Under `orchestration.releases.permission`, the orchestrator may approve a tiny
+or standard release Issue (`--release true`) whose actual git composition since
+the latest release tag contains only previously owner-approved tasks (plus
+delegated small fixes only when `orchestration.releases.includeSmallFixes` is
+`true`).
 A later owner stop or revocation controls start.
 
 ## IS-006 — Linear-facing language

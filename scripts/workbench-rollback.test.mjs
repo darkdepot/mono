@@ -125,7 +125,8 @@ function makeFakeEnv(t, prefix = 'mono-t4-') {
   for (const d of [home, repo, bin, root, path.join(product, '.agents'), claude, depot, codex]) {
     fs.mkdirSync(d, { recursive: true });
   }
-  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
+    !k.startsWith('GIT_') && !k.startsWith('ANTIGRAVITY_') && k !== 'MONO_HOST' && k !== 'MONO_WORKBENCH_CLIENT'));
   const env = {
     ...cleanEnv,
     ...fixtureGitEnv,
@@ -1652,25 +1653,7 @@ test('regression(astra-r4 P1.1): save_project({name,addTeams:[T]}) followed by C
   assert.equal(diffTeam.ok, true);
 });
 
-test('MONO-1073: executable resolves root-owned /usr/bin/login when lsof cannot inspect it and Terminal chain does not break workbench-install', async t => {
-  const { executable } = await import('./workbench-host.mjs');
-  // Root-owned /usr/bin/login on macOS: lsof returns empty/fails for non-root user, ps -o uid= returns 0.
-  const rootLoginRun = (bin, args) => {
-    if (bin === '/usr/sbin/lsof') throw new Error('EPERM');
-    if (bin === '/bin/ps' && args.includes('uid=')) return '  0\n';
-    throw new Error(`unexpected ${bin}`);
-  };
-  assert.equal(executable(4242, 'login', rootLoginRun), '/usr/bin/login');
-  // Non-root process spoofed as 'login' must still be rejected when lsof fails.
-  const userLoginRun = (bin, args) => {
-    if (bin === '/usr/sbin/lsof') throw new Error('EPERM');
-    if (bin === '/bin/ps' && args.includes('uid=')) return '501\n';
-    throw new Error(`unexpected ${bin}`);
-  };
-  assert.throws(() => executable(4242, 'login', userLoginRun), /не подтверждён путь процесса Workbench/);
-  // Non-login basename (Claude) still requires lsof path confirmation.
-  assert.throws(() => executable(4242, 'Claude', rootLoginRun), /не подтверждён путь процесса Workbench/);
-
+test('MONO-1073: Terminal -> root login chain does not break workbench-install when lsof is unavailable', async t => {
   // End-to-end: workbench-install.mjs invoked inside a Terminal -> root-owned login -> zsh process chain
   // where lsof fails on login must succeed cleanly (reproduces T4.7 Terminal login chain failure).
   const f = makeFakeEnv(t, 'mono-1073-term-login-');

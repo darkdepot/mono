@@ -39,7 +39,28 @@ files, sandbox first. Do not use an owner file or add Wonder to this harness.
 Install from the GitHub marketplace repository `darkdepot/mono`, never a local
 folder. The version cache is `packRoot`; the marketplace clone is
 not. The plugin has the repository layout: `skills/`, `references/`, `templates/`,
-`scripts/`, `hooks/`, `AGENTS.md`, `VERSION`.
+`scripts/`, `hooks/`, `AGENTS.md`, `VERSION`. Plugin manifest versions
+(`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`) track the stable
+entrypoint independently from bundle `VERSION`.
+
+### Stable Codex / ChatGPT entrypoint (`scripts/codex-entry.mjs`)
+
+For side-by-side releases (`~/.mono-agent-workflow/releases/current.json`),
+`scripts/codex-entry.mjs` connects a Codex profile (`CODEX_HOME`) through an
+independent stable entrypoint (`<CODEX_HOME>/skills/mono-entry/`) without
+modifying `<CODEX_HOME>/config.toml` or deleting existing plugin caches:
+
+```bash
+node scripts/codex-entry.mjs install --codex-home "$CODEX_HOME"
+node scripts/codex-entry.mjs resolve --codex-home "$CODEX_HOME" --surface cli --session-id "$SID" --skill ship
+node scripts/codex-entry.mjs inspect --codex-home "$CODEX_HOME"
+```
+
+Normal Mono releases switch `current.json` without restarting ChatGPT: already
+running CLI, Desktop/ChatGPT, and Linear (`MONO_BOUND_PACK_ROOT`) tasks stay on
+their bound release while new tasks read the active pointer. Updating the
+entrypoint wrapper itself requires explicit `--update-entrypoint`, which defers
+cleanly while ChatGPT or Codex is running.
 
 ### Side-by-side release store (`scripts/pack-releases.mjs`)
 

@@ -20,14 +20,15 @@
 // fingerprint) ⇒ process.exit(1); it is never silently resolved as issue-only.
 
 import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { commentsPath, evidenceStorage, protectedInput, workerGrants } from "./decision-storage.mjs";
 import path from "node:path";
 import process from "node:process";
-import { readConfigFile, smallFixPermission } from "./settings.mjs";
+import { readConfigFile, releasePolicy, smallFixPermission } from "./settings.mjs";
 import { verifyQaCommentPublication } from "./qa-publication.mjs";
 import { extractCommentsPayload } from "./linear-tools.mjs";
-import { readJson, REVIEW_PRODUCER } from "./runtime.mjs";
+import { readJson, REVIEW_PRODUCER, validateLanding } from "./runtime.mjs";
 
 const MARKER_LINE = "mono-issue-only marker";
 // A real marker line stands alone with 0-3 spaces of indentation. A 4+-space (or
@@ -46,6 +47,11 @@ const OWNER_WORDS_RE = /^ {0,3}Владелец: ответил «[^]+?»[ \t]*$
 // HTML comments, the colon right after «владельца».
 const OWNER_DECISION_RE = /^ {0,3}Решение владельца:[ \t]*\S/u;
 const ORCHESTRATOR_APPROVAL_RE = /\bby=orchestrator\b/;
+const SMALL_FIX_DECISION = "Решение оркестратора: мелкая починка по постоянному разрешению владельца";
+const STANDING_RELEASE_DECISION = "Решение оркестратора: выпуск по постоянному разрешению владельца";
+const ISSUE_KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u;
+const TAG_PATTERN = /^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+const SHA40_RE = /^[a-f0-9]{40}$/;
 const RISK_CLASSES = ["tiny", "standard", "deep", "risky"];
 // Phase-1 eligibility envelope for the issue-only lane. deep/risky stays
 // project-first until the Phase-3 safety modules land (see plan 015 README).
@@ -104,6 +110,7 @@ function usage(exitCode = 2) {
   console.error("     Small fixes also require --risk tiny|standard --root <delivery-root> (absolute)");
   console.error("     QA sources require --source-comments <absolute fresh list_comments JSON>");
   console.error("     Review sources use Источник: <KEY> a<N> квитанция <runId> находка <finding key> and Находка: <title> (<file>)");
+  console.error("     Standing-permission releases require --release --risk tiny|standard --root <delivery-root> [--repo <git-repo>] [--base <sha>] [--source-comments <task-approvals.json>]");
   console.error("  --verify-owner-identity <path>   Check the principal of a superseded decision only");
   console.error("  --marker-approval <path> Comment text; prints {marker, approval} of its latest real marker (exits 1 on a broken one)");
   console.error("  --help, -h              Show this help and exit");
@@ -134,7 +141,9 @@ function parseArgs(argv) {
     } else if (arg === "--verify-owner" || arg === "--verify-owner-identity") {
       args.verifyOwner = argv[++index] || "";
       args.verifyOwnerIdentity = arg === "--verify-owner-identity";
-    } else if (["--risk", "--root", "--source-comments"].includes(arg)) {
+    } else if (arg === "--release") {
+      args.release = true;
+    } else if (["--risk", "--root", "--source-comments", "--repo", "--base"].includes(arg)) {
       args[arg.slice(2)] = argv[++index] || "";
     } else if (arg === "--marker-approval") {
       args.markerApproval = argv[++index] || "";
@@ -737,15 +746,364 @@ function reviewSmallFixFinding(root, [, issue, attempt, runId, key]) {
   return finding;
 }
 
+function requireSingleField(lines, name, prefix) {
+  const values = lines.filter(line => line.startsWith(name + ":")).map(line => line.slice(name.length + 1).trim());
+  if (values.length !== 1 || !values[0]) violation(`${prefix}: ${name}: must appear once and be nonempty`);
+  return values[0];
+}
+
+function compareSemver(leftTag, rightTag) {
+  const left = TAG_PATTERN.exec(leftTag ?? ""), right = TAG_PATTERN.exec(rightTag ?? "");
+  if (!left || !right) return null;
+  for (let i = 1; i <= 3; i += 1) {
+    const a = BigInt(left[i]), b = BigInt(right[i]);
+    if (a !== b) return a < b ? -1 : 1;
+  }
+  if (!left[4] && !right[4]) return 0;
+  if (!left[4] || !right[4]) return left[4] ? -1 : 1;
+  const a = left[4].split("."), b = right[4].split(".");
+  for (let i = 0; i < Math.min(a.length, b.length); i += 1) {
+    const numA = /^\d+$/.test(a[i]), numB = /^\d+$/.test(b[i]);
+    if (numA && numB) {
+      const va = BigInt(a[i]), vb = BigInt(b[i]);
+      if (va !== vb) return va < vb ? -1 : 1;
+    } else if (numA !== numB) return numA ? -1 : 1;
+    else if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+}
+
+function gitRun(repo, gitArgs) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null", GIT_NO_LAZY_FETCH: "1" });
+  return execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", ...gitArgs],
+    { cwd: repo, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function parseApprovalSignals(body) {
+  const words = OWNER_WORDS_RE.exec(body);
+  const wordsLine = words ? body.slice(0, words.index).split(/\r?\n/).length - 1 : -1;
+  const ownerWords = words !== null && [...contentTokens(body)].some(({ index, inFence }) => index === wordsLine && !inFence);
+  const rest = words ? body.slice(0, words.index) + body.slice(words.index + words[0].length) : body;
+  const orchestrator = ORCHESTRATOR_APPROVAL_RE.test(rest);
+  const restLines = rest.split(/\r?\n/);
+  const unquoted = restLines.map(line => (/^ {0,3}>/.test(line) ? "" : line)).join("\n");
+  let decision = false;
+  const visible = [];
+  for (const { text, inFence, index } of contentTokens(unquoted)) {
+    if (!inFence && OWNER_DECISION_RE.test(text) && OWNER_DECISION_RE.test(restLines[index])) decision = true;
+    if (!inFence && /^ {0,3}\S/u.test(text) && text === restLines[index]) visible.push(text.trim());
+  }
+  const ownerLines = [];
+  for (const { text, inFence } of contentTokens(rest)) {
+    if (inFence) continue;
+    const match = OWNER_LINE_RE.exec(text);
+    if (match) ownerLines.push(match[1]);
+  }
+  const byOwner = /\bby=owner\b/.test(rest);
+  const approvedStatus = /\bapproval_status\s*=\s*approved\b/.test(rest);
+  const starts = visible.map(line => /^Старт:[ \t]*(.*)$/u.exec(line)?.[1]).filter(value => value !== undefined);
+  return { ownerWords, orchestrator, decision, visible, ownerLines, byOwner, approvedStatus, starts };
+}
+
+function classifyApprovalBody(body, { taskKey, kind, configuredPrincipal, smallFixUrl, includeSmallFixes, authorId = null }) {
+  if (typeof body !== "string" || !body.trim()) return { ok: false, reason: `task ${taskKey} has empty approval record` };
+  const sig = parseApprovalSignals(body);
+  if (sig.ownerLines.length > 1) return { ok: false, reason: `task ${taskKey} approval has multiple Owner principal lines` };
+  const recorded = sig.ownerLines[0];
+  if (recorded !== undefined) {
+    if (!recorded) return { ok: false, reason: `task ${taskKey} has empty Owner principal line` };
+    if (configuredPrincipal && recorded !== configuredPrincipal) {
+      return { ok: false, reason: `task ${taskKey} recorded owner ${recorded} does not match configured ownerPrincipal` };
+    }
+    if (authorId !== null && authorId !== recorded) {
+      return { ok: false, reason: `task ${taskKey} approval author ${authorId} does not match Owner principal ${recorded}` };
+    }
+  } else if (authorId !== null && configuredPrincipal && authorId !== configuredPrincipal) {
+    return { ok: false, reason: `task ${taskKey} approval author ${authorId} does not match configured ownerPrincipal` };
+  }
+  if (sig.orchestrator) {
+    const decisionLines = sig.visible.filter(line => line.startsWith("Решение оркестратора:"));
+    if (kind !== "project-first" && decisionLines.length === 1 && decisionLines[0] === SMALL_FIX_DECISION) {
+      const perms = sig.visible.filter(line => line.startsWith("Разрешение:")).map(line => line.slice("Разрешение:".length).trim());
+      if (perms.length !== 1 || !smallFixUrl || perms[0] !== smallFixUrl) {
+        return { ok: false, reason: `task ${taskKey} small-fix Разрешение does not match configured orchestration.smallFixes.permission` };
+      }
+      if (!includeSmallFixes) {
+        return { ok: false, reason: `task ${taskKey} is a delegated small fix; orchestration.releases.includeSmallFixes is not enabled` };
+      }
+      if (sig.starts.length && (sig.starts.length !== 1 || !/^сейчас(?!\p{L})/u.test(sig.starts[0].trim()))) {
+        return { ok: false, reason: `task ${taskKey} small-fix approval does not approve start` };
+      }
+      return { ok: true, mode: "small-fix" };
+    }
+    return { ok: false, reason: `task ${taskKey} was approved by orchestrator (by=orchestrator), not by the owner` };
+  }
+  if (sig.starts.length && (sig.starts.length !== 1 || !/^сейчас(?!\p{L})/u.test(sig.starts[0].trim()))) {
+    return { ok: false, reason: `task ${taskKey} latest decision does not approve immediate start` };
+  }
+  const hasStart = sig.starts.length === 1 && /^сейчас(?!\p{L})/u.test(sig.starts[0].trim());
+  const hasOwnerSignal = kind === "project-first"
+    ? (sig.byOwner || sig.approvedStatus || sig.decision || sig.ownerWords)
+    : kind === "source-comment"
+      ? (hasStart && (sig.decision || sig.ownerWords || (recorded === undefined && Boolean(configuredPrincipal)))) || (sig.byOwner && sig.approvedStatus)
+      : (sig.decision || sig.ownerWords || (recorded !== undefined && (!configuredPrincipal || recorded === configuredPrincipal)));
+  if (!hasOwnerSignal) {
+    return { ok: false, reason: `task ${taskKey} lacks an owner approval decision` };
+  }
+  return { ok: true, mode: "owner" };
+}
+
+function loadHostDeployBindings(root, hostGrants) {
+  const mergeToIssues = new Map();
+  const issueToMerges = new Map();
+  const deployDir = path.join(root, "landing", "deploy");
+  if (!fs.existsSync(deployDir)) return { mergeToIssues, issueToMerges };
+  for (const name of fs.readdirSync(deployDir).filter(entry => entry.endsWith(".json")).sort()) {
+    const file = path.join(deployDir, name);
+    let run;
+    try { run = readJson(protectedInput(file, "deploy run", hostGrants)); } catch { continue; }
+    if (!run || (run.supersededBy && !run.merge) || !SHA40_RE.test(run.merge ?? "") || !ISSUE_KEY_RE.test(run.issue ?? "")) continue;
+    if (!mergeToIssues.has(run.merge)) mergeToIssues.set(run.merge, new Set());
+    mergeToIssues.get(run.merge).add(run.issue);
+    if (!issueToMerges.has(run.issue)) issueToMerges.set(run.issue, new Set());
+    issueToMerges.get(run.issue).add(run.merge);
+  }
+  return { mergeToIssues, issueToMerges };
+}
+
+function verifyDispatchedTaskApproval(root, taskKey, { hostGrants, configuredPrincipal, smallFixUrl, includeSmallFixes }) {
+  const dispatchDir = path.join(root, "dispatch");
+  if (!fs.existsSync(dispatchDir)) return null;
+  const prefix = `${taskKey}-a`;
+  const attempts = fs.readdirSync(dispatchDir)
+    .map(name => {
+      if (!name.startsWith(prefix)) return null;
+      const num = Number(name.slice(prefix.length));
+      return Number.isSafeInteger(num) && num >= 1 && `${prefix}${num}` === name ? { name, num } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.num - a.num);
+  for (const { name } of attempts) {
+    const dir = path.join(dispatchDir, name);
+    const pinsFile = path.join(dir, "pins.json");
+    const approvalFile = path.join(dir, "snapshot", "approval.md");
+    if (!fs.existsSync(pinsFile) || !fs.existsSync(approvalFile)) continue;
+    let pins, approvalBody;
+    try {
+      pins = readJson(protectedInput(pinsFile, `saved pins for ${taskKey}`, hostGrants));
+      approvalBody = fs.readFileSync(protectedInput(approvalFile, `saved approval for ${taskKey}`, hostGrants), "utf8");
+    } catch (error) {
+      return { ok: false, reason: `task ${taskKey} saved dispatch record unreadable (${error.message})` };
+    }
+    const issueOnlyFile = path.join(dir, "snapshot", "issue-only.json");
+    const isIssueOnly = pins?.packageKind === "issue-only" || fs.existsSync(issueOnlyFile);
+    if (isIssueOnly) {
+      let lane;
+      try { lane = readJson(protectedInput(issueOnlyFile, `saved issue-only envelope for ${taskKey}`, hostGrants)); }
+      catch (error) { return { ok: false, reason: `task ${taskKey} saved issue-only envelope unreadable (${error.message})` }; }
+      if (lane?.seam?.package_kind !== "issue-only" || lane?.seam?.approval_status !== "approved-fresh") {
+        return { ok: false, reason: `task ${taskKey} issue-only envelope is not approved-fresh` };
+      }
+      return classifyApprovalBody(approvalBody, { taskKey, kind: "issue-only", configuredPrincipal, smallFixUrl, includeSmallFixes });
+    }
+    return classifyApprovalBody(approvalBody, { taskKey, kind: "project-first", configuredPrincipal, smallFixUrl, includeSmallFixes });
+  }
+  return null;
+}
+
+function verifySourceTaskApproval(sourceMap, taskKey, { configuredPrincipal, smallFixUrl, includeSmallFixes }) {
+  if (!sourceMap || typeof sourceMap !== "object") return null;
+  const entry = sourceMap.tasks?.[taskKey] ?? sourceMap[taskKey];
+  if (!entry) return null;
+  let comments;
+  if (typeof entry.body === "string") {
+    comments = [entry];
+  } else {
+    const extracted = extractCommentsPayload(entry);
+    if (!extracted?.complete || !Array.isArray(extracted.comments)) {
+      return { ok: false, reason: `task ${taskKey} source comments payload is incomplete` };
+    }
+    comments = extracted.comments;
+  }
+  const time = comment => { const value = Date.parse(comment?.createdAt); return Number.isFinite(value) ? value : Infinity; };
+  const sorted = comments.filter(comment => typeof comment?.body === "string").sort((a, b) => time(a) - time(b));
+  let latestMarker = null;
+  const decisions = [];
+  for (const comment of sorted) {
+    let block = null;
+    try { block = findMarkerBlock(comment.body); } catch { block = { Approval: "" }; }
+    if (block) {
+      const key = Object.keys(block).find(name => normalizeKey(name) === "approval");
+      latestMarker = (block[key] ?? "").trim().split(/\s+/)[0] ?? "";
+      continue;
+    }
+    const sig = parseApprovalSignals(comment.body);
+    if (sig.decision || sig.ownerWords || sig.ownerLines.length || sig.starts.length || sig.orchestrator || sig.byOwner || sig.approvedStatus) {
+      decisions.push(comment);
+    }
+  }
+  if (latestMarker !== null && !/^[a-f0-9]{64}$/.test(latestMarker)) {
+    return { ok: false, reason: `task ${taskKey} latest marker revokes approval (${latestMarker || "none"})` };
+  }
+  if (!decisions.length) return { ok: false, reason: `task ${taskKey} has no approval decision in source comments` };
+  const latest = decisions.at(-1);
+  const authorId = typeof latest?.author?.id === "string" ? latest.author.id.trim() : "";
+  if (!authorId) return { ok: false, reason: `task ${taskKey} approval comment lacks author.id` };
+  return classifyApprovalBody(latest.body, { taskKey, kind: "source-comment", configuredPrincipal, smallFixUrl, includeSmallFixes, authorId });
+}
+
+function commitTaskKeys(repo, sha, fragmentDir, mergeToIssues) {
+  const fromDeploy = mergeToIssues.get(sha);
+  if (fromDeploy?.size) return { keys: [...fromDeploy], via: "deploy" };
+  if (fragmentDir) {
+    const prefix = fragmentDir.replace(/\/+$/u, "") + "/";
+    let changed = "";
+    try { changed = gitRun(repo, ["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", sha, "--", fragmentDir]); } catch {}
+    const fromFragments = [...new Set(changed.split(/\r?\n/).filter(Boolean).map(file => {
+      if (!file.startsWith(prefix)) return null;
+      const base = file.slice(prefix.length);
+      if (base.includes("/")) return null;
+      const match = /^([A-Z][A-Z0-9]*-\d+)\.md$/u.exec(base);
+      return match ? match[1] : null;
+    }).filter(Boolean))];
+    if (fromFragments.length) return { keys: fromFragments, via: "fragment" };
+  }
+  const subject = gitRun(repo, ["show", "-s", "--format=%s", sha]);
+  const leading = /^([A-Z][A-Z0-9]*-\d+)\b/u.exec(subject);
+  if (leading) return { keys: [leading[1]], via: "subject", subject };
+  const trailing = /\(([A-Z][A-Z0-9]*-\d+)\)(?:\s*\(#\d+\))*\s*$/u.exec(subject);
+  if (trailing) return { keys: [trailing[1]], via: "subject", subject };
+  const all = [...new Set([...subject.matchAll(/\b([A-Z][A-Z0-9]*-\d+)\b/gu)].map(match => match[1]))];
+  if (all.length === 1) return { keys: all, via: "subject", subject };
+  return { keys: [], via: "none", subject };
+}
+
+function verifyStandingRelease(args, lines, configuredPrincipal) {
+  const permission = requireSingleField(lines, "Разрешение", "standing release");
+  const range = requireSingleField(lines, "База выпуска", "standing release");
+  const tasksRaw = requireSingleField(lines, "Задачи выпуска", "standing release");
+  requireSingleField(lines, "Причина", "standing release");
+  if (!args.release) violation("standing release: requires a release launch (--release)");
+  if (!LANE_ELIGIBLE_RISK.includes(args.risk)) violation("standing release: risk must be tiny or standard");
+  const config = readConfig(args.config);
+  let policy, smallFixUrl;
+  try {
+    policy = releasePolicy(config);
+    smallFixUrl = smallFixPermission(config);
+  } catch (error) { violation(error.message); }
+  if (!policy?.permission || permission !== policy.permission) {
+    violation("standing release: Разрешение must match the configured orchestration.releases.permission");
+  }
+  const rangeMatch = /^(v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)\.\.([a-f0-9]{40})$/u.exec(range);
+  if (!rangeMatch) {
+    violation(`standing release: База выпуска must have format <vX.Y.Z>..<40-hex-commit> (${range})`);
+  }
+  const [, prevTag, candidateSha] = rangeMatch;
+  if (args.base) {
+    if (!SHA40_RE.test(args.base)) violation(`standing release: invalid --base SHA (${args.base})`);
+    if (args.base !== candidateSha) {
+      violation(`standing release: candidate changed after verification (approved ${candidateSha}, current ${args.base})`);
+    }
+  }
+  const declared = parseIdList(tasksRaw);
+  if (!declared.length || declared.some(key => !ISSUE_KEY_RE.test(key)) || new Set(declared).size !== declared.length) {
+    violation(`standing release: Задачи выпуска must list unique Issue keys (${tasksRaw})`);
+  }
+  if (!path.isAbsolute(args.root ?? "")) violation("standing release: requires an absolute --root path");
+  let repo = args.repo;
+  if (!repo && path.basename(args.config) === "mono-workflow.config.json" && path.basename(path.dirname(args.config)) === ".agents") {
+    repo = path.dirname(path.dirname(args.config));
+  }
+  if (!path.isAbsolute(repo ?? "")) {
+    violation("standing release: requires an absolute --repo path (or --config at <repo>/.agents/mono-workflow.config.json)");
+  }
+  let prevCommit, candCommit;
+  try {
+    prevCommit = gitRun(repo, ["rev-parse", "--verify", "--end-of-options", `refs/tags/${prevTag}^{commit}`]);
+    candCommit = gitRun(repo, ["rev-parse", "--verify", "--end-of-options", `${candidateSha}^{commit}`]);
+  } catch (error) {
+    violation(`standing release: База выпуска: cannot resolve ${range} in ${repo} (${error.message.trim()})`);
+  }
+  if (prevCommit === candCommit) violation(`standing release: База выпуска: ${prevTag} and ${candidateSha} point to the same commit`);
+  try { gitRun(repo, ["merge-base", "--is-ancestor", prevCommit, candCommit]); }
+  catch { violation(`standing release: База выпуска: ${prevTag} is not an ancestor of ${candidateSha}`); }
+  const mergedTags = gitRun(repo, ["tag", "--merged", candCommit, "-l", "v*"]).split(/\r?\n/).filter(Boolean);
+  const newerTag = mergedTags.find(tag => compareSemver(tag, prevTag) > 0);
+  if (newerTag) {
+    violation(`standing release: База выпуска: newer tag ${newerTag} is already present on ${candidateSha}`);
+  }
+  const declaredSet = new Set(declared);
+  let landing = null;
+  try { landing = validateLanding(config); } catch (error) { violation(`standing release: invalid landing config (${error.message})`); }
+  const fragmentDir = landing?.changelog?.fragmentDir ?? null;
+  const seenKeys = new Set();
+  if (fragmentDir) {
+    const prefix = fragmentDir.replace(/\/+$/u, "") + "/";
+    let treeEntries = "";
+    try { treeEntries = gitRun(repo, ["ls-tree", "--name-only", candCommit, "--", prefix]); } catch {}
+    for (const entry of treeEntries.split(/\r?\n/).filter(Boolean)) {
+      if (!entry.endsWith(".md")) continue;
+      const baseName = path.posix.basename(entry);
+      const match = /^([A-Z][A-Z0-9]*-\d+)\.md$/u.exec(baseName);
+      if (!match) violation(`standing release: unexpected changelog fragment ${entry} at ${candidateSha}`);
+      const key = match[1];
+      if (!declaredSet.has(key)) {
+        violation(`standing release: task ${key} has a changelog fragment at ${candidateSha} but is missing from Задачи выпуска`);
+      }
+      seenKeys.add(key);
+    }
+  }
+  const commits = gitRun(repo, ["rev-list", "--first-parent", `${prevCommit}..${candCommit}`]).split(/\r?\n/).filter(Boolean);
+  if (!commits.length) violation(`standing release: no commits between ${prevTag} and ${candidateSha}`);
+  const hostGrants = workerGrants(args.root);
+  const { mergeToIssues, issueToMerges } = loadHostDeployBindings(args.root, hostGrants);
+  for (const sha of commits) {
+    const resolved = commitTaskKeys(repo, sha, fragmentDir, mergeToIssues);
+    if (!resolved.keys.length) {
+      violation(`standing release: unknown commit ${sha.slice(0, 12)} (${resolved.subject}) is not bound to an approved task`);
+    }
+    for (const key of resolved.keys) {
+      if (!declaredSet.has(key)) {
+        violation(`standing release: commit ${sha.slice(0, 12)} belongs to ${key}, which is missing from Задачи выпуска`);
+      }
+      if (resolved.via !== "deploy" && issueToMerges.has(key) && !issueToMerges.get(key).has(sha)) {
+        violation(`standing release: commit ${sha.slice(0, 12)} for ${key} does not match the recorded deploy merge`);
+      }
+      seenKeys.add(key);
+    }
+  }
+  for (const key of declared) {
+    if (!seenKeys.has(key)) {
+      violation(`standing release: declared task ${key} is not present in ${prevTag}..${candidateSha}`);
+    }
+  }
+  let sourceMap = null;
+  if (args["source-comments"]) {
+    try {
+      sourceMap = JSON.parse(fs.readFileSync(commentsPath(args["source-comments"], "--source-comments", hostGrants), "utf8"));
+    } catch (error) {
+      violation(`standing release: --source-comments: ${error.message}`);
+    }
+  }
+  for (const key of declared) {
+    const dispatched = verifyDispatchedTaskApproval(args.root, key, {
+      hostGrants, configuredPrincipal, smallFixUrl, includeSmallFixes: policy.includeSmallFixes,
+    });
+    const verdict = dispatched ?? verifySourceTaskApproval(sourceMap, key, {
+      configuredPrincipal, smallFixUrl, includeSmallFixes: policy.includeSmallFixes,
+    });
+    if (!verdict) violation(`standing release: task ${key} has no verified owner approval`);
+    if (!verdict.ok) violation(`standing release: ${verdict.reason}`);
+  }
+  return { prevTag, candidate: candidateSha, issues: declared };
+}
+
 function verifySmallFix(args, lines) {
-  const field = name => {
-    const values = lines.filter(line => line.startsWith(name + ":")).map(line => line.slice(name.length + 1).trim());
-    if (values.length !== 1 || !values[0]) violation(`small fix: ${name}: must appear once and be nonempty`);
-    return values[0];
-  };
+  const field = name => requireSingleField(lines, name, "small fix");
   const decision = lines.filter(line => line.startsWith("Решение оркестратора:"));
-  if (decision.length !== 1 || decision[0] !== "Решение оркестратора: мелкая починка по постоянному разрешению владельца")
-    violation("owner mismatch: the orchestrator does not approve an issue-only Issue without «Решение оркестратора: мелкая починка по постоянному разрешению владельца»");
+  if (decision.length !== 1 || decision[0] !== SMALL_FIX_DECISION)
+    violation(`owner mismatch: the orchestrator does not approve an issue-only Issue without «${SMALL_FIX_DECISION}» or «${STANDING_RELEASE_DECISION}»`);
   const permission = field("Разрешение"), source = field("Источник");
   field("Критерий приёмки");
   field("Причина");
@@ -828,10 +1186,18 @@ function verifyOwner(args) {
   if (args.config) protectedInput(path.resolve(args.config), "--config", grants);
   const configured = configuredOwner(args.config);
   const recorded = lines[0];
+  let standingRelease = null;
   if (orchestrator) {
-    if (!args.verifyOwnerIdentity) verifySmallFix(args, visible);
+    if (!args.verifyOwnerIdentity) {
+      const decisions = visible.filter(line => line.startsWith("Решение оркестратора:"));
+      if (decisions.length === 1 && decisions[0] === STANDING_RELEASE_DECISION) {
+        standingRelease = verifyStandingRelease(args, visible, configured);
+      } else {
+        verifySmallFix(args, visible);
+      }
+    }
     if (!recorded || !visible.includes(`Owner principal: ${recorded}`))
-      violation("owner mismatch: small fix requires Owner principal");
+      violation(`owner mismatch: ${standingRelease ? "standing release" : "small fix"} requires Owner principal`);
   }
   if (recorded !== undefined) {
     if (!orchestrator && !ownerWords && !decision) violation("owner mismatch: no owner decision line «Решение владельца: …» or owner words line «Владелец: ответил «…»»");
@@ -840,11 +1206,11 @@ function verifyOwner(args) {
     if (configured && recorded !== configured) {
       violation(`owner mismatch: recorded owner ${recorded} is not issueOnlyLane.ownerPrincipal ${configured}`);
     }
-    return { owner: recorded, source: "line" };
+    return { owner: recorded, source: "line", ...(standingRelease ? { standingRelease } : {}) };
   }
   if (!configured) violation("owner mismatch: no Owner principal line and no issueOnlyLane.ownerPrincipal");
   if (author !== configured) violation(`owner mismatch: author ${author} is not issueOnlyLane.ownerPrincipal ${configured}`);
-  return { owner: configured, source: "config" };
+  return { owner: configured, source: "config", ...(standingRelease ? { standingRelease } : {}) };
 }
 
 function projectFirstResult() {

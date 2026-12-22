@@ -187,7 +187,7 @@ async function reviewSmallFixFixture(root, scratch, { blocker = false } = {}) {
       const verdicts = context.findings.map(({ id, title }) => {
         const [, mergeKey, danger, dangerCase = null] = cases.find(row => row[0] === title);
         return { id, mergeKey, danger, dangerCase, dangerReason: "Fixture danger decision", reason: "Fixture provenance",
-          outcome: ["closed", "rejected"].includes(title) ? "rejected" : "confirmed", weight: "P1", origin: "pre-existing",
+          outcome: ["closed", "rejected"].includes(title) ? "rejected" : "confirmed", weight: "P1", origin: title === "blocked" ? "introduced" : "pre-existing",
           closed: title === "closed", outOfContract: false, riskRaised: false, newEvidence: false };
       });
       return { response: { completed: true, verdicts } };
@@ -3463,4 +3463,170 @@ test('MONO-866: pinned own and botChecks silence calls delegate through collecto
     await collectOnce({ root, issue, attempt }, ioMode);
     assert.equal(comments.length, 0, `${mode.name}: replayed signal after deletion must not re-post`);
   }
+});
+
+test("MONO-690: standing-permission release verifies composition, owner approvals, small-fix boundary, revocation and candidate drift", async t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-standing-release-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
+  const root = path.join(scratch, "delivery");
+  const repo = path.join(scratch, "product");
+  fs.mkdirSync(root, { recursive: true });
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (...args) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", ...args],
+    { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main");
+  const permission = "https://linear.app/darkdepot/initiative/I-30#comment-fef16e23-af8f-4e53-9f29-9c9a7a8bee4f";
+  const smallFixPerm = "https://linear.app/darkdepot/project/probe#comment-small-fix";
+  const configFile = path.join(repo, ".agents", "mono-workflow.config.json");
+  const writeConfig = ({ releases = { permission }, smallFixes = { permission: smallFixPerm } } = {}) => write(configFile, {
+    schemaVersion: 1,
+    projectName: "Fixture Product",
+    linearTeam: "Fixture",
+    languages: { linear: "Russian", repo: "English" },
+    deploy: { targets: [{ kind: "pack" }] },
+    issueOnlyLane: { ownerPrincipal: "owner-fixture" },
+    landing: {
+      serialPaths: ["CHANGELOG.md", "VERSION"],
+      changelog: { fragmentDir: "changelog.d", target: "CHANGELOG.md", heading: "## [Unreleased]" },
+    },
+    orchestration: {
+      dispatch: { verification: { command: "node", args: ["scripts/verify.mjs"] } },
+      delivery: { releaseVerification: true, ciVerification: { check: "validate", waitSec: 120 } },
+      ...(smallFixes ? { smallFixes } : {}),
+      ...(releases ? { releases } : {}),
+    },
+  });
+  writeConfig();
+  write(path.join(repo, "CHANGELOG.md"), "# Changelog\n\n## [Unreleased]\n");
+  write(path.join(repo, "VERSION"), "0.1.0\n");
+  git("add", ".");
+  git("commit", "-qm", "Initial release 0.1.0");
+  git("tag", "v0.1.0");
+
+  const commitTask = (key, message, files) => {
+    for (const [rel, content] of Object.entries(files)) write(path.join(repo, rel), content);
+    git("add", ".");
+    git("commit", "-qm", message);
+    return git("rev-parse", "HEAD");
+  };
+  const recordProjectDispatch = (key, approvalBody) => {
+    write(path.join(root, "dispatch", `${key}-a1`, "pins.json"), { packageKind: "project-first", risk: "standard" });
+    write(path.join(root, "dispatch", `${key}-a1`, "snapshot", "approval.md"), approvalBody);
+  };
+  const recordIssueOnlyDispatch = (key, approvalBody) => {
+    write(path.join(root, "dispatch", `${key}-a1`, "pins.json"), { packageKind: "issue-only", risk: "standard" });
+    write(path.join(root, "dispatch", `${key}-a1`, "snapshot", "issue-only.json"), {
+      seam: { package_kind: "issue-only", approval_status: "approved-fresh" },
+      ownerApproval: { id: `appr-${key}` },
+    });
+    write(path.join(root, "dispatch", `${key}-a1`, "snapshot", "approval.md"), approvalBody);
+  };
+  const recordDeploy = (key, mergeSha) => {
+    write(path.join(root, "landing", "deploy", `${mergeSha}.json`), { issue: key, merge: mergeSha, head: mergeSha });
+  };
+
+  // Task 1: project-first owner-approved.
+  const sha1 = commitTask("TEST-1", "TEST-1: project task", { "a.txt": "1\n", "changelog.d/TEST-1.md": "- Task 1 (TEST-1)\n" });
+  recordProjectDispatch("TEST-1", "Старт работ утверждён владельцем.\n\n```text\nmono-package: start project=p1 issues=T1:TEST-1 by=owner\napproval_status=approved\n```");
+  recordDeploy("TEST-1", sha1);
+
+  // Task 2: issue-only owner-approved.
+  const sha2 = commitTask("TEST-2", "fix: issue-only task (TEST-2) (#12)", { "b.txt": "2\n", "changelog.d/TEST-2.md": "- Task 2 (TEST-2)\n" });
+  recordIssueOnlyDispatch("TEST-2", "Решение владельца: утверждаю.\nСтарт: сейчас\nOwner principal: owner-fixture");
+  recordDeploy("TEST-2", sha2);
+
+  const fingerprint = "c".repeat(64);
+  const commentsFile = protectedComment("release-comments.json");
+  const makeReleaseApproval = ({ prevTag = "v0.1.0", candidate = sha2, tasks = "TEST-1, TEST-2", perm = permission } = {}) => {
+    const base = ownerApprovalComment("owner-fixture", "2026-12-22T10:00:00.000Z", "rel-appr", fingerprint);
+    const fields = [
+      "Решение оркестратора: выпуск по постоянному разрешению владельца",
+      `Разрешение: ${perm}`,
+      `База выпуска: ${prevTag}..${candidate}`,
+      `Задачи выпуска: ${tasks}`,
+      "Причина: в выпуске только ранее утверждённые владельцем задачи",
+    ];
+    return { ...base, body: base.body.replace("Владелец: ответил «да»", fields.join("\n")) + "\n\n```text\nmono-issue: approve by=orchestrator\n```" };
+  };
+  const checkRelease = (reply, extra = [], opts = {}) => verifyIssueOnlyOwner(
+    { fingerprint, ownerApproval: { id: reply.id }, seam: { risk_class: opts.risk ?? "standard" } },
+    ownerComments(commentsFile, [reply, ...extra]),
+    configFile,
+    { root, release: opts.release ?? true, repo, base: opts.base, risk: opts.risk ?? "standard", sourceComments: opts.sourceComments },
+  );
+
+  // 1. All tasks confirmed (project-first + issue-only) with releaseVerification active -> passes.
+  const good = makeReleaseApproval();
+  const res = checkRelease(good, [], { base: sha2 });
+  assert.equal(res.approval, good.id);
+  assert.deepEqual(res.standingRelease, { prevTag: "v0.1.0", candidate: sha2, issues: ["TEST-1", "TEST-2"] });
+
+  // Non-release launch and deep/risky risk are refused.
+  assert.throws(() => checkRelease(good, [], { release: false }), /--release/u);
+  for (const risk of ["deep", "risky"]) assert.throws(() => checkRelease(good, [], { risk }), /risk/u);
+
+  // 3. Permission revoked in config, mismatched URL, later owner stop, or superseded marker -> refused.
+  assert.throws(() => checkRelease(makeReleaseApproval({ perm: permission + "-other" })), /orchestration\.releases\.permission/u);
+  writeConfig({ releases: null });
+  assert.throws(() => checkRelease(good), /orchestration\.releases\.permission/u);
+  writeConfig();
+  const stop = { ...good, id: "stop", createdAt: "2026-12-22T11:00:00.000Z", body: "Решение владельца: остановить выпуск." };
+  assert.throws(() => checkRelease(good, [stop]), /latest decision \(comment stop\)/u);
+  const superseded = { ...stop, id: "sup", body: "mono-issue-only marker\nApproval: superseded" };
+  assert.throws(() => checkRelease(good, [superseded]), /latest marker.*superseded/u);
+
+  // External task merged outside host dispatch/ verified via --source-comments -> passes.
+  const sha3 = commitTask("TEST-3", "TEST-3: owner session task", { "c.txt": "3\n", "changelog.d/TEST-3.md": "- Task 3 (TEST-3)\n" });
+  const goodWithExternal = makeReleaseApproval({ candidate: sha3, tasks: "TEST-1, TEST-2, TEST-3" });
+  assert.throws(() => checkRelease(goodWithExternal, [], { base: sha3 }), /TEST-3.*no verified owner approval/u);
+  const sourceFile = protectedComment("release-source-comments.json");
+  write(sourceFile, {
+    "TEST-3": { comments: [ownerApprovalComment("owner-fixture", "2026-12-22T09:00:00.000Z", "ext-3", "d".repeat(64))] },
+  });
+  assert.equal(checkRelease(goodWithExternal, [], { base: sha3, sourceComments: sourceFile }).approval, goodWithExternal.id);
+
+  // 4. Candidate changed after verification -> refused.
+  assert.throws(() => checkRelease(good, [], { base: sha3 }), /candidate changed after verification/u);
+
+  // 5. Mixed release with delegated small fix: refused by default, accepted only when includeSmallFixes: true.
+  const sha4 = commitTask("TEST-4", "TEST-4: delegated small fix", { "d.txt": "4\n", "changelog.d/TEST-4.md": "- Small fix (TEST-4)\n" });
+  recordIssueOnlyDispatch("TEST-4", [
+    "Решение оркестратора: мелкая починка по постоянному разрешению владельца",
+    `Разрешение: ${smallFixPerm}`,
+    "Источник: TEST-1 a1 квитанция run-1 находка f1",
+    "Критерий приёмки: AC1",
+    "Причина: восстановить вывод",
+    "Старт: сейчас",
+    "Owner principal: owner-fixture",
+    "```text\nmono-issue: approve by=orchestrator\n```",
+  ].join("\n"));
+  recordDeploy("TEST-4", sha4);
+  const mixed = makeReleaseApproval({ candidate: sha4, tasks: "TEST-1, TEST-2, TEST-3, TEST-4" });
+  assert.throws(() => checkRelease(mixed, [], { base: sha4, sourceComments: sourceFile }), /TEST-4.*includeSmallFixes/u);
+  writeConfig({ releases: { permission, includeSmallFixes: true } });
+  assert.equal(checkRelease(mixed, [], { base: sha4, sourceComments: sourceFile }).approval, mixed.id);
+  // Revoking smallFixes permission breaks the mixed release even when includeSmallFixes: true.
+  writeConfig({ releases: { permission, includeSmallFixes: true }, smallFixes: null });
+  assert.throws(() => checkRelease(mixed, [], { base: sha4, sourceComments: sourceFile }), /TEST-4.*smallFixes\.permission/u);
+  writeConfig({ releases: { permission, includeSmallFixes: true } });
+
+  // 2. Unknown edit (commit without a task key) -> refused even when changelog.d is untouched.
+  const shaUnknown = commitTask("UNKNOWN", "chore: direct tweak without issue", { "e.txt": "5\n" });
+  const withUnknown = makeReleaseApproval({ candidate: shaUnknown, tasks: "TEST-1, TEST-2, TEST-3, TEST-4" });
+  assert.throws(() => checkRelease(withUnknown, [], { base: shaUnknown, sourceComments: sourceFile }), /unknown commit/u);
+
+  // Delegated project task (by=orchestrator) -> refused naming the task.
+  git("reset", "--hard", sha4);
+  writeConfig({ releases: { permission, includeSmallFixes: true } });
+  const shaDelegated = commitTask("TEST-5", "TEST-5: delegated project task", { "f.txt": "6\n", "changelog.d/TEST-5.md": "- Delegated (TEST-5)\n" });
+  recordProjectDispatch("TEST-5", "Старт делегированного проекта.\n\n```text\nmono-package: start project=p2 issues=T1:TEST-5 by=orchestrator\napproval_status=approved\n```");
+  const withDelegated = makeReleaseApproval({ candidate: shaDelegated, tasks: "TEST-1, TEST-2, TEST-3, TEST-4, TEST-5" });
+  assert.throws(() => checkRelease(withDelegated, [], { base: shaDelegated, sourceComments: sourceFile }), /TEST-5.*by=orchestrator/u);
+
+  // Newer semver tag already merged on candidate -> refused.
+  git("reset", "--hard", sha2);
+  writeConfig();
+  git("tag", "v0.1.1", sha1);
+  assert.throws(() => checkRelease(good, [], { base: sha2 }), /newer tag v0\.1\.1/u);
 });

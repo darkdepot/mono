@@ -202,8 +202,10 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
     path.join(args.snapshot, "issue-" + issue + ".md")]).trim() !== lane.fingerprint)
     throw new Error("issue-only snapshot body differs from the approval fingerprint");
   // MONO-548: the owner's approval is verified again on a fresh comment read, not taken from the saved snapshot.
-  if (issueOnly) verifyIssueOnlyOwner(lane, args["owner-comments"], args.config, { root: args.root, sourceComments: args["source-comments"], risk, workerWritableRoots: inputGrants });
-  else if (args["owner-comments"] !== undefined || args["source-comments"] !== undefined)
+  const ownerCheck = issueOnly
+    ? verifyIssueOnlyOwner(lane, args["owner-comments"], args.config, { root: args.root, sourceComments: args["source-comments"], risk, release, ...(release ? { repo } : {}), workerWritableRoots: inputGrants })
+    : null;
+  if (!issueOnly && (args["owner-comments"] !== undefined || args["source-comments"] !== undefined))
     throw new Error("--owner-comments and --source-comments are for an issue-only start");
   const attemptsFile = path.join(args.root, "attempts.json"), attempt = (fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0) + 1;
   const consumed = path.join(args.root, "consumed", `${issue}-a${attempt}`);
@@ -213,6 +215,9 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
   const origin = beforeStateChange('dispatch', checkSnapshot ? (workbench?.client === 'antigravity' ? 'antigravity' : sessionDirectory(home)) : false, budget);
   fetchMain(repo);
   const base = git(repo, "rev-parse", "origin/main");
+  if (ownerCheck?.standingRelease && ownerCheck.standingRelease.candidate !== base) {
+    throw new Error(`owner approval: standing release candidate changed after verification (approved ${ownerCheck.standingRelease.candidate}, current origin/main ${base}); the task does not start`);
+  }
   const baseConfig = baseModelConfig(repo, base);
   screenCheckPinned(baseConfig, null); // Refuse both switches on BASE before any worktree or snapshot work.
   const deliveryPins = dispatchDeliveryPins(baseConfig, packRoot);

@@ -254,6 +254,7 @@ const steps = [
   // A green run still shows both budget lines: bytes, ceiling and what remains.
   { id: "read-budget", weight: 1, label: "node scripts/read-budget.mjs", cmd: "node", cmdArgs: ["scripts/read-budget.mjs", "--advisory"], echo: /^(?:Read budget|Deploy):/ },
   { id: "pack-install", weight: [21, 19, 21, 19, 11, 32, 11, 11, 10, 15, 6, 9, 7, 26, 17, 7, 19, 15, 13, 13, 19, 11, 22, 22, 16], shards: 25, label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
+  { id: "codex-entry", weight: 5, label: "node --test Codex stable entrypoint", cmd: "node", cmdArgs: ["--test", "scripts/codex-entry.test.mjs"] },
   { id: "codex-gpt-rights", weight: 7, label: "node --test Codex GPT rights probe", cmd: "node", cmdArgs: ["--test", "scripts/codex-gpt-rights-probe.test.mjs"] },
   { id: "wiki-sync", weight: 8, label: "node --test wiki sync program", cmd: "node", cmdArgs: ["--test", "scripts/wiki-sync.test.mjs"] },
   { id: "wall-channels", weight: 4, label: "node --test wall channels probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-channels-probe.test.mjs"] },
@@ -280,6 +281,7 @@ const steps = [
   { id: "pack-update", weight: 6, label: "node --test background pack update", cmd: "node", cmdArgs: ["--test", "scripts/pack-update.test.mjs"] },
   { id: "pack-releases", weight: 5, label: "node --test side-by-side pack releases", cmd: "node", cmdArgs: ["--test", "scripts/pack-releases.test.mjs"] },
   { id: "decision-storage", weight: 3, label: "node --test decision storage and pack tree", cmd: "node", cmdArgs: ["--test", "scripts/decision-storage.test.mjs"] },
+  { id: "rounds", weight: 1, label: "node --test countercheck rounds", cmd: "node", cmdArgs: ["--test", "scripts/rounds.test.mjs"] },
   { id: "remark-check", weight: 8, label: "node --test remark check and collector alive", cmd: "node", cmdArgs: ["--test", "scripts/remark-check.test.mjs"] },
   { id: "verify-plan", weight: 10, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
   // A green run still names the wiki pages whose sources changed since they were last read.
@@ -290,6 +292,7 @@ const steps = [
   { id: "agent-launch", weight: [8, 7, 10, 46, 10, 50, 26, 25, 18, 6, 11, 5, 11, 13, 8, 8, 10, 4, 5, 8, 16, 9, 10, 19, 9], shards: 25, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
   { id: "idea-gates", weight: [8, 12, 13], shards: 3, label: "node --test idea gate fixtures", cmd: "node", cmdArgs: ["--test", "scripts/idea-gate.test.mjs", "scripts/idea-record.test.mjs", "scripts/research-gate.test.mjs", "scripts/tech-gate.test.mjs", "scripts/initiative-gate.test.mjs", "scripts/route-gate.test.mjs", "scripts/design-gate.test.mjs", "scripts/polish-gate.test.mjs"] },
   { id: "watcher-launch", weight: [12, 21, 6, 9, 9], shards: 5, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
+  { id: "orchestrator-control", weight: 1, label: "node --test orchestrator control", cmd: "node", cmdArgs: ["--test", "scripts/control.test.mjs"] },
   // Run the installed command scenarios immediately. In the delivery group
   // Node queued this file behind shorter files even on an otherwise idle host.
   { id: "orchestrator-commands", weight: [10, 6, 6, 44, 3, 12, 6, 2, 38, 29], shards: 10, label: "node --test orchestrator commands", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-commands.test.mjs"] },

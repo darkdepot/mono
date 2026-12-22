@@ -140,7 +140,7 @@ export function publishPhase(report, output, root) {
     if (report.issue !== previous.issue || report.attempt !== previous.attempt || report.sequence <= previous.sequence)
       throw new Error("phase report sequence must advance in the same attempt; archive reconciled old attempts first");
     // Keep the visible publication until the host has preserved its timestamp for late remarks.
-    if (previous.phase === "ship" && previous.status === "green" && previous.certificate) {
+    if (previous.phase === "ship" && previous.status === "green") {
       if (explicitRoot) requireObservedGreenShip(root, previous, report.capsule.writable_roots);
       else {
         if (trustedError) throw trustedError;

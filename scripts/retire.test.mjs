@@ -144,7 +144,7 @@ if (args.includes("-axo")) console.log(format === "pid=,ppid=,pgid=,stat=,uid=,l
   atomicJson(path.join(worktree, ".orchestrator", `${ISSUE}-phase-preflight.json`), report("preflight"));
   atomicJson(path.join(worktree, ".orchestrator", `${ISSUE}-phase-ship.json`), report("ship", 2));
   const run = (env = {}, more = []) => spawnSync(process.execPath, [script, "--root", root, "--issue", ISSUE, "--attempt", "1", "--mode", "retry", ...more],
-    { encoding: "utf8", env: { ...process.env, MONO_RETIRE_WAIT_MS: "400", ...env } });
+    { cwd: scratch, encoding: "utf8", env: { ...process.env, MONO_RETIRE_WAIT_MS: "400", ...env } });
   const snapshot = () => {
     const files = {};
     const walk = dir => { for (const name of fs.existsSync(dir) ? fs.readdirSync(dir).sort() : []) {
@@ -207,7 +207,7 @@ test("AE3 retiring a1 again after a2 started reports a1 and changes nothing of a
   assert.deepEqual(f.snapshot(), before);
   assert.ok(alive(a2.pid), "a2 keeps working");
   // Never retired and not in the registry: said so, nothing changed.
-  const other = spawnSync(process.execPath, [script, "--root", f.root, "--issue", ISSUE, "--attempt", "3", "--mode", "retry"], { encoding: "utf8" });
+  const other = spawnSync(process.execPath, [script, "--root", f.root, "--issue", ISSUE, "--attempt", "3", "--mode", "retry"], { cwd: f.scratch, encoding: "utf8" });
   assert.equal(other.status, 0); assert.match(other.stdout, /a3 is not in the registry/u);
   assert.deepEqual(f.snapshot(), before);
 });
@@ -337,7 +337,7 @@ test("AE3 retire of a pack release Issue and a foreign lock holder", { skip }, a
 test("retire arguments: closeout needs its Linear link, retry refuses one", () => {
   const base = ["--root", "/tmp/x", "--issue", ISSUE, "--attempt", "1"];
   for (const args of [[...base, "--mode", "closeout"], [...base, "--mode", "retry", "--closeout", "https://linear.app/x"], [...base, "--mode", "other"], [...base, "--mode", "retry", "--repair", "bad"]]) {
-    const result = spawnSync(process.execPath, [script, ...args], { encoding: "utf8" });
+    const result = spawnSync(process.execPath, [script, ...args], { cwd: os.tmpdir(), encoding: "utf8" });
     assert.equal(result.status, 1, args.join(" ")); assert.match(result.stderr, /retire:/u);
   }
 });
@@ -500,7 +500,7 @@ test("MONO-862 standalone retire checks Git worktree ownership before using fall
     return { pid: child.pid, procStart: processStart(child.pid), processGroup: child.pid };
   };
   const runRetire = attempt => spawnSync(process.execPath, [script, "--root", root, "--issue", ISSUE, "--attempt", String(attempt), "--mode", "retry"],
-    { encoding: "utf8", env: { ...process.env, MONO_RETIRE_WAIT_MS: "400" } });
+    { cwd: scratch, encoding: "utf8", env: { ...process.env, MONO_RETIRE_WAIT_MS: "400" } });
 
   const worker1 = startWorker();
   const entry1 = { issue: ISSUE, attempt: 1, stage: "mono-deliver", config, worktree, pid: worker1.pid, procStart: worker1.procStart,

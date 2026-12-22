@@ -115,15 +115,32 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
 
 export const isMcpServerName = name => typeof name === 'string' && /^[A-Za-z0-9_-]+$/u.test(name);
 
+const LINEAR_RECORD_URL = /^https:\/\/linear\.app\/[\w-]+\/[\w-]+\/[^\s<>/?#]+(?:\/[^\s<>/?#]+)*(?:#[\w-]+)?$/u;
+
 export function smallFixPermission(config) {
   const settings = config?.orchestration?.smallFixes;
   if (settings === undefined) return undefined;
   if (!object(settings)) throw new Error('orchestration.smallFixes must be an object');
   const { permission } = settings;
-  if (permission !== undefined && (typeof permission !== 'string' ||
-      !/^https:\/\/linear\.app\/[\w-]+\/[\w-]+\/[^\s<>/?#]+(?:\/[^\s<>/?#]+)*(?:#[\w-]+)?$/u.test(permission)))
+  if (permission !== undefined && (typeof permission !== 'string' || !LINEAR_RECORD_URL.test(permission)))
     throw new Error('orchestration.smallFixes.permission must be a full Linear record URL');
   return permission;
+}
+
+export function releasePolicy(config) {
+  const settings = config?.orchestration?.releases;
+  if (settings === undefined) return undefined;
+  if (!object(settings)) throw new Error('orchestration.releases must be an object');
+  const { permission, includeSmallFixes = false } = settings;
+  if (permission !== undefined && (typeof permission !== 'string' || !LINEAR_RECORD_URL.test(permission)))
+    throw new Error('orchestration.releases.permission must be a full Linear record URL');
+  if (typeof includeSmallFixes !== 'boolean')
+    throw new Error('orchestration.releases.includeSmallFixes must be true or false');
+  return { permission, includeSmallFixes };
+}
+
+export function releasePermission(config) {
+  return releasePolicy(config)?.permission;
 }
 
 export function toolConfigWarning(config) {

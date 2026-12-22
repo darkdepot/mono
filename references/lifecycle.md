@@ -242,7 +242,7 @@ Required:
   statuses. For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication.
   When optional pre-delivery stage agents run, they write and read back their own records.
 - Honor the owner's explicit stop at any point. Unclear scope/Idea, new taste rules and first-product exemplars stay with the owner. Delegated Projects allow autonomous decisions and work start with a reason; ordinary Projects and «веди до Handoff» leave work start with the owner (`by=owner`).
-- Second Voice / countercheck, `mono:review` and `mono:check` are opt-in (on explicit request or for contested decisions), never mandatory before approval, writing or starting work. If run, record verdict, model, version and any «противовес той же семьи» outside fences in the comment.
+- Second Voice / countercheck, `mono:review` and `mono:check` are opt-in (on explicit request or for contested decisions), never mandatory before approval, writing or starting work. When run, count rounds via `scripts/orchestrator/rounds.mjs next` (hard cap: 2 rounds per subject, new text version does not reset count; after round 2 the stage lead decides and records reason/disagreement); record verdict, model, version and any «противовес той же семьи» outside fences in the comment.
 - In Workbench never store chats or link conversation files.
 - Deploy approval follows configured policy.
 

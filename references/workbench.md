@@ -44,18 +44,18 @@ visited a subdirectory, return to the root first. Its history remains
 usable only for physical directories in this same Git checkout. A link, nested repository or missing directory requires a new chat. Keep the
 existing approval, review and publication rules.
 
-In an Antigravity Workbench session (signed Linear Coding Worker with an
-`antigravity` or `agy` child process), `workbench-install.mjs`, `workbench.mjs
+In an Antigravity Workbench session (identified by `ANTIGRAVITY_AGENT` /
+`ANTIGRAVITY_CONVERSATION_ID`), `workbench-install.mjs`, `workbench.mjs
 host` / `product`, and worker commands (`dispatch`, `spawn`, `resume`, `retire`)
-verify `ANTIGRAVITY_CONVERSATION_ID`, the live Antigravity process start time,
-and `packRoots.antigravity` (`~/.gemini/config/plugins/mono` with valid
-`.mono-agy-install.json` and release tree) without touching `~/.claude`. Missing
-session identity or Antigravity pack metadata fails closed. Claude-only checks
-(`before`, `after`, `--probe`, PreToolUse hooks and Claude QA subagent logs)
-still require a Claude Workbench session; in Antigravity `dispatch.mjs`,
-`--target` and `--read` are optional while `teamKey`, matching `issueKey` and
-`issueId` in `issue-context.json` or `{issueId, issueKey, comments}` in
-`--owner-comments`, and shared-team `targets` remain enforced.
+verify `ANTIGRAVITY_CONVERSATION_ID` and `packRoots.antigravity`
+(`~/.gemini/config/plugins/mono` with valid `.mono-agy-install.json` and release
+tree) without touching `~/.claude`. Missing session identity or Antigravity pack
+metadata fails closed. Claude-only checks (`before`, `after`, `--probe`,
+PreToolUse hooks and Claude QA subagent logs) still require a Claude Workbench
+session; in Antigravity `dispatch.mjs`, `--target` and `--read` are optional
+while `teamKey`, matching `issueKey` and `issueId` in `issue-context.json` or
+`{issueId, issueKey, comments}` in `--owner-comments`, and shared-team `targets`
+remain enforced.
 
 ## Parent check
 
@@ -73,8 +73,8 @@ check=(node "$pack/scripts/workbench.mjs" before --target "$target")
 ```
 
 No session variable or read id is needed for the first check. The command
-matches the Claude process directly under Linear Coding Worker to its
-profile's `sessions/<pid>.json`, PID start in UTC and working directory.
+reads the current session from `CLAUDE_SESSION_ID` or the profile's
+`sessions/*.json` record matching the working directory.
 It requires one matching parent call and verifies its successful response.
 Use the returned `session` and `read` as `session` and `read_id` below.
 Pin them for subsequent checks in this assignment with

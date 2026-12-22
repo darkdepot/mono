@@ -553,9 +553,14 @@ export async function spawnWorker(request, preparation = {}) {
   // (dispatch, or spawn.mjs --request retrying a saved request with --owner-comments).
   const pinned = launch.pins ? readJson(launch.pins.file) : null;
   if (pinned) {
-    if (pinned.packageKind === "issue-only")
+    if (pinned.packageKind === "issue-only") {
+      const releaseRepo = pinned.release === true && typeof request.config === "string" &&
+        path.basename(path.dirname(request.config)) === ".agents"
+        ? path.dirname(path.dirname(request.config))
+        : undefined;
       verifyIssueOnlyOwner(readJson(path.join(pinned.idea?.path ?? "", "issue-only.json")), request.ownerComments, request.config,
-        { root: request.root, sourceComments: request.sourceComments, risk: pinned.risk, workerWritableRoots: pinned.workerWritableRoots });
+        { root: request.root, sourceComments: request.sourceComments, risk: pinned.risk, release: pinned.release === true, repo: releaseRepo, base: pinned.base, workerWritableRoots: pinned.workerWritableRoots });
+    }
   } else {
     // A request without pins cannot step around an issue-only dispatch prepared for this issue's next attempt.
     const attemptsFile = path.join(request.root, "attempts.json");

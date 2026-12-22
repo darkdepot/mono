@@ -1184,7 +1184,7 @@ export function verifyWorkPair(cwd, expected, profile, before = Infinity, option
       const budget = processBudget();
       if (workbenchClient('оркестратор', budget) === 'claude') {
         const configDir = sessionDirectory(home);
-        const live = currentSession(configDir, cwd, budget);
+        const live = currentSession(configDir, cwd, budget, undefined, claudeSid ?? undefined);
         if (typeof live === 'string' && live) {
           if (claudeSid && claudeSid !== live) throw new Error('другая сессия Workbench');
           claudeSid = live;

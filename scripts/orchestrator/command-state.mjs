@@ -96,7 +96,7 @@ function markerOf(body, directory) {
   catch { return { marker: true, approval: "" }; }
   finally { fs.rmSync(file, { force: true }); }
 }
-export function verifyIssueOnlyOwner(lane, commentsFile, configFile, { root, sourceComments, risk, workerWritableRoots = [] } = {}) {
+export function verifyIssueOnlyOwner(lane, commentsFile, configFile, { root, sourceComments, risk, release = false, repo, base, workerWritableRoots = [] } = {}) {
   if (!path.isAbsolute(commentsFile ?? "")) throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh list_comments read of the Issue");
   workerWritableRoots = [...workerWritableRoots, ...workerGrants(root)];
   if (sourceComments !== undefined) commentsPath(sourceComments, "--source-comments", workerWritableRoots);
@@ -136,21 +136,27 @@ export function verifyIssueOnlyOwner(lane, commentsFile, configFile, { root, sou
       ...(approvalRisk ? ["--risk", approvalRisk] : []),
       ...(root ? ["--root", root] : []),
       ...(sourceComments ? ["--source-comments", sourceComments] : []),
+      ...(release ? ["--release"] : []),
+      ...(repo ? ["--repo", repo] : []),
+      ...(base ? ["--base", base] : []),
     ];
+    let standingRelease = null;
     for (const comment of decisions) {
       const refuse = reason => new Error(`owner approval not verified on the fresh read (comment ${comment.id ?? "without id"}): ${reason}; the task does not start`);
       fs.writeFileSync(file, JSON.stringify({ body: comment.body, author: { id: comment.author?.id ?? "" } }));
-      let verified;
+      let parsed;
       try {
         // Older decisions establish the principal. Only the active approval needs current delegation proof.
         const mode = comment === latest ? ["--verify-owner", file, ...sourceArgs] : ["--verify-owner-identity", file, ...(root ? ["--root", root] : [])];
-        verified = JSON.parse(execFileSync(process.execPath, [RESOLVER(), ...mode, "--config", configFile],
-          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })).owner;
+        parsed = JSON.parse(execFileSync(process.execPath, [RESOLVER(), ...mode, "--config", configFile],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
       } catch (error) { throw refuse(String(error.stderr || error.message).trim()); }
+      const verified = parsed.owner;
+      if (comment === latest && parsed.standingRelease) standingRelease = parsed.standingRelease;
       if (owner !== null && verified !== owner) throw refuse(`it names another owner ${verified} than the earlier decision's ${owner}`);
       owner = verified;
     }
-    return { owner, approval: latest.id ?? null };
+    return { owner, approval: latest.id ?? null, ...(standingRelease ? { standingRelease } : {}) };
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }
 

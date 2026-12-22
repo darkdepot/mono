@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { durableDirectory, isMain, tryDescriptorLock } from './runtime.mjs';
-import { home as defaultHome, hostKind, root as defaultWorkRoot, probeRoot as defaultLegacyProbeRoot } from './workbench-host.mjs';
+import { home as defaultHome, root as defaultWorkRoot, probeRoot as defaultLegacyProbeRoot } from './workbench-host.mjs';
 import { registrations } from './workbench-products.mjs';
 import { buildWorkbenchRoles, normalizeRevokedRights } from './workbench-roles.mjs';
 import { defaultTransitionRules, finalizeWorkbenchPublication, pinAgents, publishProbe } from './workbench-install.mjs';
@@ -521,7 +521,6 @@ function usageError() {
 }
 
 function manage(action, ...rest) {
-  if (hostKind('probe') === 'workbench') throw new Error('Подготовьте пробу вне чата Workbench.');
   const home = defaultHome;
   const workRoot = defaultWorkRoot;
 

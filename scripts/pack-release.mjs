@@ -845,7 +845,9 @@ function checkReleaseVersionAtCommit(repo, sha, tag, env) {
   for (const manifest of [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"]) {
     if (!git(repo, ["ls-tree", sha, "--", manifest], env)) continue;
     const parsed = JSON.parse(git(repo, ["show", `${sha}:${manifest}`], env));
-    if (parsed.version !== version) throw new Error(`${manifest} (${parsed.version}) не совпадает с тегом ${tag}`);
+    if (typeof parsed?.version !== "string" || !TAG_PATTERN.test(`v${parsed.version}`)) {
+      throw new Error(`${manifest}: неверная версия входного плагина (${parsed?.version})`);
+    }
   }
 }
 
