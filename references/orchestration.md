@@ -36,7 +36,7 @@ left context after compaction is read again when its condition holds.
 | `mono:initiative` | сессия владельца, оркестратор не запускает |
 | `mono:idea`, `mono:research`, `mono:discovery`, `mono:tech-evaluation`, `mono:handoff` | optional — opened only when a real gap in facts, product choice, architecture or large slicing requires it (in orchestrator session or as a stage agent) |
 | `mono:design` | when UI mockups are needed; first-product exemplars and taste consent remain with owner |
-| `mono:issue` | projectless one-PR tasks; owner approves ordinary work, orchestrator approves eligible small fixes |
+| `mono:issue` | projectless one-PR tasks; owner approves ordinary work, orchestrator approves eligible small fixes and standing-permission releases |
 | `mono:implement`, `mono:preflight`, `mono:ship` | delivery worker session |
 | `mono:deploy` | orchestrator session |
 
@@ -74,8 +74,10 @@ execute external writes/spending. Proven delivery needs configured deploy target
 [Approval countercheck](orchestration-stages.md#approval-countercheck) (Second Voice) is opt-in: run it only when explicitly requested or for a contested decision, never as a mandatory gate before approval or work start. When run, record the orchestrator's reason and the reviewer's verdict/disagreement in the approval comment.
 Unclear scope/Idea, first-product exemplars, new taste rules and the owner's explicit stop stay with the owner. The
 owner's words reopen any approval. For `mono:issue`, the orchestrator can approve
-only a [delegated small fix](issue-only-lane.md#delegated-small-fix). List those approvals
-in «Мелкие починки» in the first owner report of each day in their time zone.
+only a [delegated small fix](issue-only-lane.md#delegated-small-fix) or a
+[standing-permission release](issue-only-lane.md#delegated-release). List those
+approvals in «Мелкие починки» and «Выпуски по постоянному разрешению» in the
+first owner report of each day in their time zone.
 
 Narrow control-plane exception: an explicit owner mandate may permit operational
 and deploy-repair changes (scripts, infra config, docs sweeps), recorded in the ledger

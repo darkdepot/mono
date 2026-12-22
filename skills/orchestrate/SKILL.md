@@ -127,8 +127,14 @@ Workflow states:
    - Second Voice, independent counterchecks, `mono:review` and `mono:check` are opt-in: run them only when explicitly requested or for a contested decision, never as a mandatory gate or retry loop before writing a package or starting work. If run, record verdict, model and version outside fences.
    - Use `mono:issue` for delegated small fixes under `orchestration.smallFixes.permission`
      with a confirmed QA publication or a safe successor finding in the host review
-     receipt (record attempt, receipt ID, finding key, title and file). Bring ordinary issue-only work to the owner.
-     List delegated small fixes in «Мелкие починки» in the first report of their local day.
+     receipt (record attempt, receipt ID, finding key, title and file), and for
+     standing-permission releases under `orchestration.releases.permission`
+     (`dispatch.mjs --release true`) whose actual git composition since the last
+     release tag contains only previously owner-approved tasks (small fixes only
+     when `orchestration.releases.includeSmallFixes` is `true`). Bring ordinary
+     issue-only work and mixed/unapproved releases to the owner. List delegated
+     small fixes in «Мелкие починки» and standing-permission releases in
+     «Выпуски по постоянному разрешению» in the first report of their local day.
    - Send the prepared package or stage result to the owner with «Утвердил сам, потому что…» when acting under delegation; lead with «Решил за тебя: …, потому что …» for owner-visible choices.
 3. `handoff`
    - Use `mono:handoff` only when slicing a large/complex Project or repairing an existing package; otherwise the short package from step 2 is already ready for start.

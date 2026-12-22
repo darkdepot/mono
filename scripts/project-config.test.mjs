@@ -459,6 +459,35 @@ test('preapply mandate CLI accepts absent/empty/comment URL and rejects malforme
   } finally { fs.rmSync(root, {recursive:true, force:true}); }
 });
 
+test('MONO-690: project-config validates orchestration.releases permission and includeSmallFixes', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-releases-policy-'));
+  try {
+    const base = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+    fs.mkdirSync(path.join(root, '.agents'));
+    const file = path.join(root, '.agents/mono-workflow.config.json');
+    const url = 'https://linear.app/darkdepot/initiative/I-30#comment-fef16e23-af8f-4e53-9f29-9c9a7a8bee4f';
+    for (const [releases, valid, pattern] of [
+      [undefined, true],
+      [{}, true],
+      [{ permission: url }, true],
+      [{ permission: url, includeSmallFixes: false }, true],
+      [{ permission: url, includeSmallFixes: true }, true],
+      [null, false, /orchestration\.releases must be an object/u],
+      [[], false, /orchestration\.releases must be an object/u],
+      [{ permission: 'not-a-url' }, false, /orchestration\.releases\.permission/u],
+      [{ permission: url, includeSmallFixes: 'yes' }, false, /orchestration\.releases\.includeSmallFixes/u],
+    ]) {
+      const config = structuredClone(base);
+      if (releases === undefined) delete config.orchestration.releases;
+      else config.orchestration.releases = releases;
+      fs.writeFileSync(file, JSON.stringify(config));
+      const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+      assert.equal(result.status, valid ? 0 : 1, `${JSON.stringify(releases)}: ${result.stderr}`);
+      if (!valid) assert.match(result.stderr, pattern);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('MONO-564 placeholder check: free text with <own id> passes; a whole generator placeholder still fails', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-placeholder-config-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

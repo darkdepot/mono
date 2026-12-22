@@ -66,6 +66,10 @@ The [existing approval sequence](../skills/issue/references/decisions.md) define
 
 Save `--owner-comments` and `--source-comments` as new single-link JSON files directly in `~/.mono-agent-workflow/decisions`, outside worker/verification grants (physical paths, delete after use, re-read on retry). A later owner stop or revocation still wins.
 
+## Delegated release
+
+Under `orchestration.releases.permission`, the orchestrator may approve a `tiny`/`standard` release Issue (`--release true`) without an extra owner reply when every commit and `changelog.d` fragment in `<prevTag>..<candidate>` belongs to previously owner-approved tasks (delegated small fixes count only when `orchestration.releases.includeSmallFixes: true`). Keep the same create-then-approve record (`by=orchestrator`, `Разрешение:`, `База выпуска: <prevTag>..<sha>`, `Задачи выпуска:`, `Причина:`). Launch re-verifies the live permission, unchanged `origin/main` candidate, actual git commits/fragments, and each task's approval (via host `dispatch/` or `--source-comments`); `releaseVerification` stays unchanged.
+
 ## The Context Contract (the seam)
 
 Every consumer first resolves exactly this 5-field contract:
