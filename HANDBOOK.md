@@ -1734,7 +1734,10 @@ Count each attempt once: sum per-turn usage, or take the last event when a Codex
 ```bash
 node '<pack-root>/scripts/wave-cost.mjs' <ISSUE-KEY>
 node scripts/read-budget.mjs
+node scripts/speed-report.mjs --root <orchestrator-state> --repo <owner/repo> --since <YYYY-MM-DD>
 ```
+
+`scripts/speed-report.mjs` is a read-only weekly speed report (idea→package, task start→merged, merged PRs/day, and per-step breakdown with the 3 slowest steps against owner targets: 30 min idea→package, 30 min task, 50 PR/day); pass `--linear-json <file>` or set `LINEAR_API_KEY` to include un-dispatched Linear projects alongside local orchestrator snapshots.
 
 See [Cost Telemetry](references/orchestration.md#cost-telemetry) for inputs and unavailable-data handling. Compare improvements only against a recorded baseline and protocol; report insufficient evidence plainly.
 
