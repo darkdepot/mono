@@ -127,6 +127,9 @@ never has to ask for a human version.
 Мелкие починки:
 - <Что восстанавливаем и почему> — <ссылка на отчёт тестировщика>. (<ISSUE-KEY>)
 
+Выпуски по постоянному разрешению:
+- <Версия и какие утверждённые изменения вошли>. (<ISSUE-KEY>)
+
 Среда за неделю:
 - <Какая проблема повторилась> — <число> раз. <Чем мешала и как справились>.
 
@@ -143,9 +146,11 @@ never has to ask for a human version.
 ```
 
 In the first status of each day in the owner's time zone, include «Мелкие починки»
-with every delegated small fix approved since the preceding morning report.
-Use one line per fix with the reason, source and Issue key. Write «нет», if empty.
-Omit this block from subsequent statuses that day.
+with every delegated small fix approved since the preceding morning report, and
+«Выпуски по постоянному разрешению» with every standing-permission release started
+or shipped since the preceding morning report (version/changes and Issue key).
+Use one line per item. Write «нет», if empty.
+Omit both blocks from subsequent statuses that day.
 
 Include «Среда за неделю» once a week in the owner's status. Count ledger
 entries since the previous weekly summary. Give one line per repeated

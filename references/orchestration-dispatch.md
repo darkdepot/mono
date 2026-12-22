@@ -132,8 +132,14 @@ For delegated small fixes from QA, also read the source Issue comments into
 JSON and pass `--source-comments` to `dispatch.mjs` or `spawn.mjs --request`
 for verification against the confirmed publication. For a code-review source,
 the launch reads the named attempt's pins under `--root` and verifies the
-finding against the host's review receipt. Both sources require the live
-permission setting. For both flags create a new, unlinked JSON file directly in
+finding against the host's review receipt. For a standing-permission release
+(`--release true`), the launch verifies `orchestration.releases.permission`,
+the exact `origin/main` candidate SHA against `База выпуска:`, every first-parent
+commit and `changelog.d` fragment since the previous release tag, and each task's
+owner approval (from host `dispatch/` or optional `--source-comments` keyed by
+Issue; small fixes count only when `orchestration.releases.includeSmallFixes` is
+`true`). Both standing-permission paths require the live permission setting, and
+`releaseVerification` remains unchanged. For both flags create a new, unlinked JSON file directly in
 `~/.mono-agent-workflow/decisions` (create the directory with mode 0700).
 Use its absolute physical path and remove the file after the command returns.
 Repeat the Linear reads for every saved request retry. Keep that directory and
