@@ -644,36 +644,114 @@ async function readPrHeadAsync(repoSlug, branch, { signal } = {}) {
   return typeof same[0].headRefOid === "string" ? same[0].headRefOid : undefined;
 }
 
-async function resolveCommitTreeAsync(repoSlug, repo, sha, { readCommitTree, signal } = {}) {
-  if (!/^[a-f0-9]{40}$/.test(sha ?? "")) return null;
-  if (readCommitTree) {
-    const custom = await readCommitTree(repoSlug, sha);
-    return /^[a-f0-9]{40}$/.test(custom ?? "") ? custom : null;
-  }
-  if (repo) {
-    try {
-      const localTree = git(repo, "rev-parse", "--verify", `${sha}^{tree}`);
-      if (/^[a-f0-9]{40}$/.test(localTree)) return localTree;
-    } catch { /* commit not present locally (e.g. GitHub synthetic PR merge commit) */ }
-  }
-  const commitObj = await ghJsonAsync(signal, "api", `repos/${repoSlug}/git/commits/${sha}`);
-  const treeSha = commitObj?.tree?.sha;
-  return /^[a-f0-9]{40}$/.test(treeSha ?? "") ? treeSha : null;
+const SHA40 = /^[a-f0-9]{40}$/;
+
+function stripBaseBranchPrefix(ref) {
+  if (typeof ref !== "string") return null;
+  const trimmed = ref.trim();
+  if (!trimmed) return null;
+  return trimmed.replace(/^refs\/remotes\/[^/]+\//, "").replace(/^origin\//, "").replace(/^refs\/heads\//, "") || null;
 }
 
-// Verify that a completed green check-run actually tested the exact Git tree of `head`,
-// rejecting pull_request synthetic merge commits whose merged tree differs from `head^{tree}`.
+function normalizeCommitInfo(raw, fallbackSha = null) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const sha = SHA40.test(raw.sha ?? "") ? raw.sha : fallbackSha;
+  const tree = SHA40.test(raw.tree?.sha ?? "")
+    ? raw.tree.sha
+    : SHA40.test(raw.tree ?? "") ? raw.tree : null;
+  const parents = Array.isArray(raw.parents)
+    ? raw.parents.map(p => (typeof p === "string" ? p : p?.sha)).filter(s => SHA40.test(s ?? ""))
+    : null;
+  return { sha, tree, parents };
+}
+
+function gitQuiet(cwd, ...args) {
+  const env = safeGitEnv();
+  const res = spawnSync("git", [...safeGitArgs, ...args], { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  return res.status === 0 ? String(res.stdout ?? "").trim() : null;
+}
+
+async function resolveCommitInfoAsync(repoSlug, repo, sha, { readCommit, readCommitTree, signal } = {}) {
+  if (!SHA40.test(sha ?? "")) return null;
+  if (readCommit) {
+    return normalizeCommitInfo(await readCommit(repoSlug, sha), sha);
+  }
+  if (readCommitTree) {
+    const custom = await readCommitTree(repoSlug, sha);
+    return SHA40.test(custom ?? "") ? { sha, tree: custom, parents: null } : null;
+  }
+  if (repo) {
+    const out = gitQuiet(repo, "show", "-s", "--format=%T%n%P", sha);
+    if (out !== null) {
+      const [treeLine = "", parentsLine = ""] = out.split(/\r?\n/);
+      if (SHA40.test(treeLine.trim())) {
+        const parents = parentsLine.trim() ? parentsLine.trim().split(/\s+/).filter(s => SHA40.test(s)) : [];
+        return { sha, tree: treeLine.trim(), parents };
+      }
+    }
+  }
+  const commitObj = await ghJsonAsync(signal, "api", `repos/${repoSlug}/git/commits/${sha}`);
+  return normalizeCommitInfo(commitObj, sha);
+}
+
+function isLocalAncestor(repo, ancestor, descendantRef) {
+  if (!repo || !SHA40.test(ancestor ?? "") || !descendantRef) return false;
+  return gitQuiet(repo, "merge-base", "--is-ancestor", ancestor, descendantRef) !== null;
+}
+
+async function isCommitOnBaseBranchAsync({ repoSlug, repo, baseParent, baseRef, prBaseRef, isBaseAncestor, signal }) {
+  if (!SHA40.test(baseParent ?? "")) return { ok: false, transient: false, reason: "invalid base parent SHA" };
+  const baseBranch = stripBaseBranchPrefix(baseRef) || stripBaseBranchPrefix(prBaseRef);
+  if (!baseBranch) return { ok: false, transient: false, reason: "cannot determine PR base branch" };
+  if (isBaseAncestor) {
+    try {
+      return { ok: Boolean(await isBaseAncestor(repoSlug, baseParent, baseBranch)), transient: false, baseBranch };
+    } catch (error) {
+      return { ok: false, transient: true, reason: error.message, baseBranch };
+    }
+  }
+  const localRefs = [...new Set([
+    baseRef,
+    !baseRef && prBaseRef ? `origin/${prBaseRef}` : null,
+    !baseRef && prBaseRef ? prBaseRef : null,
+  ].filter(Boolean))];
+  for (const ref of localRefs) {
+    if (isLocalAncestor(repo, baseParent, ref)) {
+      return { ok: true, transient: false, baseBranch };
+    }
+  }
+  const encodedBase = baseBranch.split("/").map(encodeURIComponent).join("/");
+  try {
+    const cmp = await ghJsonAsync(signal, "api", `repos/${repoSlug}/compare/${encodedBase}...${baseParent}?per_page=1`);
+    const onBase = (cmp?.status === "identical" || cmp?.status === "behind") && Number(cmp?.ahead_by) === 0;
+    return { ok: onBase, transient: false, baseBranch, status: cmp?.status ?? null };
+  } catch (error) {
+    const detail = `${error?.message ?? ""}\n${error?.stderr ?? ""}`;
+    if (/\bHTTP (404|422)\b/.test(detail)) {
+      return { ok: false, transient: false, baseBranch, reason: error.message };
+    }
+    return { ok: false, transient: true, baseBranch, reason: error.message };
+  }
+}
+
+// Verify that a completed green check-run actually verified `head`:
+// - `push`: exact Git tree match against `head^{tree}`.
+// - `pull_request`: either exact `head` commit+tree, or a 2-parent merge commit whose parents
+//   are `head` and a commit on the base branch (matching GitHub's `refs/pull/N/merge`).
 async function verifyCheckRunTree({
   repoSlug,
   repo,
   head,
   expectedTree,
+  baseRef = null,
   checkName,
   selected,
   signal,
   readWorkflowRun,
   readJobLogs,
+  readCommit,
   readCommitTree,
+  isBaseAncestor,
 }) {
   if (selected?.app?.slug && checkName === "validate" && selected.app.slug !== "github-actions") {
     return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} on ${head} came from untrusted app ${selected.app.slug}` };
@@ -714,9 +792,9 @@ async function verifyCheckRunTree({
   }
 
   if (wfRun.event === "push") {
-    let pushTree = /^[a-f0-9]{40}$/.test(wfRun.head_commit?.tree_id ?? "") ? wfRun.head_commit.tree_id : null;
+    let pushTree = SHA40.test(wfRun.head_commit?.tree_id ?? "") ? wfRun.head_commit.tree_id : null;
     if (!pushTree) {
-      try { pushTree = await resolveCommitTreeAsync(repoSlug, repo, head, { readCommitTree, signal }); }
+      try { pushTree = (await resolveCommitInfoAsync(repoSlug, repo, head, { readCommit, readCommitTree, signal }))?.tree ?? null; }
       catch (error) { return { ok: false, transient: true, reason: error.message }; }
     }
     if (pushTree !== expectedTree) {
@@ -725,9 +803,6 @@ async function verifyCheckRunTree({
     return { ok: true, verifiedCommit: head, verifiedTree: pushTree, event: "push" };
   }
 
-  // pull_request (and any non-push event) checks out a synthetic merge commit whose tree can
-  // differ from `head^{tree}` when main has moved ahead. Prove the exact verified commit and tree
-  // from the validate collector log.
   let logs;
   try {
     logs = readJobLogs
@@ -738,41 +813,110 @@ async function verifyCheckRunTree({
   }
   const match = VERIFIED_COMMIT_LOG_RE.exec(logs);
   if (!match) {
-    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} on ${head} did not report a verified commit SHA for tree ${expectedTree.slice(0, 12)}` };
+    return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} on ${head} did not report a verified commit SHA for ${head.slice(0, 8)}` };
   }
   const verifiedCommit = match[2];
-  let verifiedTree;
+  let verifiedInfo;
   try {
-    verifiedTree = await resolveCommitTreeAsync(repoSlug, repo, verifiedCommit, { readCommitTree, signal });
+    verifiedInfo = await resolveCommitInfoAsync(repoSlug, repo, verifiedCommit, { readCommit, readCommitTree, signal });
   } catch (error) {
+    const detail = `${error?.message ?? ""}\n${error?.stderr ?? ""}`;
+    if (/\bHTTP (404|422)\b/.test(detail)) {
+      return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} verified commit ${verifiedCommit.slice(0, 8)} was not found in ${repoSlug}` };
+    }
     return { ok: false, transient: true, reason: error.message };
   }
-  if (!verifiedTree) {
+  if (!verifiedInfo?.tree) {
     return { ok: false, mismatch: true, reason: `CI check ${checkName} #${selected.id} verified commit ${verifiedCommit.slice(0, 8)} has no resolvable tree` };
   }
-  if (verifiedTree !== expectedTree) {
+
+  if (wfRun.event === "pull_request") {
+    if (verifiedCommit === head) {
+      if (verifiedInfo.tree !== expectedTree) {
+        return {
+          ok: false,
+          mismatch: true,
+          reason: `CI check ${checkName} #${selected.id} verified tree ${verifiedInfo.tree.slice(0, 12)} (commit ${verifiedCommit.slice(0, 8)}), expected ${expectedTree.slice(0, 12)}`,
+        };
+      }
+      return { ok: true, verifiedCommit, verifiedTree: verifiedInfo.tree, event: "pull_request" };
+    }
+    const parents = verifiedInfo.parents;
+    if (!Array.isArray(parents) || parents.length !== 2) {
+      return {
+        ok: false,
+        mismatch: true,
+        reason: `CI check ${checkName} #${selected.id} verified commit ${verifiedCommit.slice(0, 8)}, not head ${head.slice(0, 8)} or a 2-parent PR merge commit`,
+      };
+    }
+    const headIdx = parents.indexOf(head);
+    if (headIdx === -1) {
+      return {
+        ok: false,
+        mismatch: true,
+        reason: `CI check ${checkName} #${selected.id} verified merge commit ${verifiedCommit.slice(0, 8)} (parents ${parents.map(p => p.slice(0, 8)).join(", ")}), which does not include ${head.slice(0, 8)}`,
+      };
+    }
+    const baseParent = parents[headIdx === 0 ? 1 : 0];
+    if (baseParent === head) {
+      return {
+        ok: false,
+        mismatch: true,
+        reason: `CI check ${checkName} #${selected.id} verified merge commit ${verifiedCommit.slice(0, 8)} has no distinct base-branch parent`,
+      };
+    }
+    const matchingPr = Array.isArray(wfRun.pull_requests)
+      ? (wfRun.pull_requests.find(pr => pr?.head?.sha === head) ?? (wfRun.pull_requests.length === 1 ? wfRun.pull_requests[0] : null))
+      : null;
+    const prBaseRef = typeof matchingPr?.base?.ref === "string" ? matchingPr.base.ref : null;
+    const baseCheck = await isCommitOnBaseBranchAsync({
+      repoSlug,
+      repo,
+      baseParent,
+      baseRef,
+      prBaseRef,
+      isBaseAncestor,
+      signal,
+    });
+    if (baseCheck.transient) {
+      return { ok: false, transient: true, reason: baseCheck.reason };
+    }
+    if (!baseCheck.ok) {
+      return {
+        ok: false,
+        mismatch: true,
+        reason: `CI check ${checkName} #${selected.id} verified merge commit ${verifiedCommit.slice(0, 8)} whose base parent ${baseParent.slice(0, 8)} is not on base branch ${baseCheck.baseBranch ?? "unknown"}`,
+      };
+    }
+    return { ok: true, verifiedCommit, verifiedTree: verifiedInfo.tree, baseParent, event: "pull_request" };
+  }
+
+  if (verifiedInfo.tree !== expectedTree) {
     return {
       ok: false,
       mismatch: true,
-      reason: `CI check ${checkName} #${selected.id} verified tree ${verifiedTree.slice(0, 12)} (commit ${verifiedCommit.slice(0, 8)}), not ${head.slice(0, 8)} (tree ${expectedTree.slice(0, 12)}); rebase onto main and rerun CI`,
+      reason: `CI check ${checkName} #${selected.id} verified tree ${verifiedInfo.tree.slice(0, 12)} (commit ${verifiedCommit.slice(0, 8)}), not ${head.slice(0, 8)} (tree ${expectedTree.slice(0, 12)})`,
     };
   }
-  return { ok: true, verifiedCommit, verifiedTree, event: wfRun.event ?? null };
+  return { ok: true, verifiedCommit, verifiedTree: verifiedInfo.tree, event: wfRun.event ?? null };
 }
 
-// MONO-1078: polls the pinned GitHub CI check on the exact requested commit and verifies its tree.
+// MONO-1078: polls the pinned GitHub CI check on the exact requested commit and verifies what CI tested.
 // Never falls back to full host verification, never reserves a host-run, never treats red or
-// missing CI (or a different tree) as green, and keeps waiting when responses are absent or unavailable.
+// missing CI (or a mismatched commit/tree) as green, and keeps waiting when responses are absent or unavailable.
 export async function watchPinnedCiCheck({
   pins,
   repo,
   head,
+  baseRef = pins?.baseRef ?? null,
   binding = null,
   readChecks,
   readPrHead,
   readWorkflowRun,
   readJobLogs,
+  readCommit,
   readCommitTree,
+  isBaseAncestor,
   verifyCheckTree,
   onEvent,
   pollMs = CI_EVENT_POLL_MS,
@@ -782,7 +926,7 @@ export async function watchPinnedCiCheck({
   signal,
 } = {}) {
   const checkName = pins?.ciVerification?.check;
-  if (!checkName || !/^[a-f0-9]{40}$/.test(head ?? "")) {
+  if (!checkName || !SHA40.test(head ?? "")) {
     return { status: "red", check: checkName ?? null, head, reason: "missing pinned CI check or head SHA" };
   }
   let repoSlug = typeof pins?.shipRepo === "string" && pins.shipRepo.trim() ? pins.shipRepo.trim() : null;
@@ -793,7 +937,7 @@ export async function watchPinnedCiCheck({
     return { status: "red", check: checkName, head, reason: `CI check ${checkName} on ${head}: PR repository unavailable` };
   }
   let expectedTree;
-  try { expectedTree = await resolveCommitTreeAsync(repoSlug, repo, head, { readCommitTree, signal }); }
+  try { expectedTree = (await resolveCommitInfoAsync(repoSlug, repo, head, { readCommit, readCommitTree, signal }))?.tree ?? null; }
   catch { expectedTree = null; }
   if (!expectedTree) {
     return { status: "red", check: checkName, head, reason: `CI check ${checkName} on ${head}: cannot resolve Git tree for ${head}` };
@@ -858,12 +1002,23 @@ export async function watchPinnedCiCheck({
         if (staleAfter) return staleAfter;
         if (evaluated.conclusion === "success") {
           const treeCheck = verifyCheckTree
-            ? await verifyCheckTree({ repoSlug, repo, head, expectedTree, checkName, selected: evaluated.selected, signal })
-            : await verifyCheckRunTree({ repoSlug, repo, head, expectedTree, checkName, selected: evaluated.selected, signal, readWorkflowRun, readJobLogs, readCommitTree });
+            ? await verifyCheckTree({ repoSlug, repo, head, expectedTree, baseRef, checkName, selected: evaluated.selected, signal })
+            : await verifyCheckRunTree({
+              repoSlug, repo, head, expectedTree, baseRef, checkName, selected: evaluated.selected,
+              signal, readWorkflowRun, readJobLogs, readCommit, readCommitTree, isBaseAncestor,
+            });
           if (treeCheck?.ok) {
             if (binding) writeCiVerified(head, { check: checkName, runId: evaluated.selected.id }, binding);
-            emitEvent({ type: "completed", state: "green", conclusion: "success", runId: evaluated.selected.id, tree: expectedTree });
-            return { status: "green", check: checkName, head, tree: expectedTree, runId: evaluated.selected.id, conclusion: "success" };
+            const verifiedPayload = {
+              runId: evaluated.selected.id,
+              tree: expectedTree,
+              verifiedCommit: treeCheck.verifiedCommit,
+              verifiedTree: treeCheck.verifiedTree,
+              ...(treeCheck.baseParent ? { baseParent: treeCheck.baseParent } : {}),
+              event: treeCheck.event ?? null,
+            };
+            emitEvent({ type: "completed", state: "green", conclusion: "success", ...verifiedPayload });
+            return { status: "green", check: checkName, head, conclusion: "success", ...verifiedPayload };
           }
           if (treeCheck?.transient) {
             emitEvent({ type: "waiting", state: "unavailable", error: treeCheck.reason });
@@ -1888,7 +2043,9 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         readPrHead: io.readPrHead,
         readWorkflowRun: io.readWorkflowRun,
         readJobLogs: io.readJobLogs,
+        readCommit: io.readCommit,
         readCommitTree: io.readCommitTree,
+        isBaseAncestor: io.isBaseAncestor,
         verifyCheckTree: io.verifyCheckTree,
         onEvent: io.onCiEvent,
         pollMs: io.ciPollMs,

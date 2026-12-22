@@ -554,8 +554,9 @@ fallback (with red-CI recheck overriding local pass) or worker fallback via
 `ci-fallback/<head>.json` refusal and a follow-up `workerVerification` request.
 For Mono with `ciVerification`, `collector.mjs` and `gate.mjs` start the selected
 review immediately in parallel with `watchPinnedCiCheck` on the latest GitHub run
-for the exact head and Git tree without reserving a host-run or falling back to
-full host verification before review: green CI on the exact tree records
+for the requested head without reserving a host-run or falling back to full host
+verification before review: green CI (`push` matching `head^{tree}` or
+`pull_request` verifying `head` merged with a base-branch commit) records
 `source: "ci"`, any red/mismatched terminal check aborts review and refuses without
 spending a round, and absent/missing CI responses keep waiting.
 At draft exit under a `ciVerification` pin, `ship-pr.mjs ready` waits up to 60

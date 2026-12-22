@@ -1242,7 +1242,7 @@ function makeMonoParallelEnv(t, { issue = "MONO-1078", waitSec = 3600, hostVerif
   return { scratch, repo, root, evidenceRoot, base, commit, entry, pins: effectivePins(entry), binding, options, modelRoutes, makeRequest, verification };
 }
 
-test("MONO-1078: Mono ciVerification runs review in parallel with latest tree-verified validate, fails fast on red CI, rejects merge-commit tree mismatch & stale cache, and waits on missing responses", async t => {
+test("MONO-1078: Mono ciVerification runs review in parallel with latest verified validate (PR merge commit or exact push tree), fails fast on red CI, rejects foreign merge/non-base/push mismatches & stale cache, and waits on missing responses", async t => {
   const env = makeMonoParallelEnv(t);
   assert.equal(isMonoCiReview(env.pins), true);
 
@@ -1259,11 +1259,22 @@ test("MONO-1078: Mono ciVerification runs review in parallel with latest tree-ve
     details_url: `https://github.com/darkdepot/mono/actions/runs/${wfRunId}/job/${id}`,
   });
 
-  // 1. Fast green pull_request CI whose verified merge commit has the EXACT same tree as head
-  // overlaps with review even when scripts/verify.mjs changed; collection-running.json never reserves hostVerification.
+  // 1. Regression (Astra R2): real GitHub pull_request merge-commit shape where verifiedCommit != head,
+  // verifiedTree != head^{tree} (because main moved ahead of the branch fork point), and parents = [baseParent, head]
+  // with baseParent on the base branch MUST PASS and overlap with review even when scripts/verify.mjs changed.
   const h1 = env.commit("scripts/verify.mjs", 'throw new Error("FULL_VERIFY_RAN_ON_H1");\n');
   const t1 = treeOf(env.repo, h1);
-  const mergeSha1 = "1".repeat(40);
+  // Advance review-base with a new base commit (simulating main advancing after the PR branched).
+  const author = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
+  execFileSync("git", ["checkout", "-q", "review-base"], { cwd: env.repo });
+  fs.writeFileSync(path.join(env.repo, "main-moved.txt"), "main advanced\n");
+  execFileSync("git", ["add", "main-moved.txt"], { cwd: env.repo });
+  execFileSync("git", [...author, "commit", "-q", "-m", "main moved"], { cwd: env.repo });
+  const movedBase = execFileSync("git", ["rev-parse", "HEAD"], { cwd: env.repo, encoding: "utf8" }).trim();
+  execFileSync("git", ["checkout", "-q", env.pins.branch], { cwd: env.repo });
+  const mergeSha1 = "b89cc005feec985eee14d830fd0bb4aa44759ace";
+  const mergedTree1 = "890dba732389a0eaa5bba126b2799898adc98be7";
+  assert.notEqual(mergedTree1, t1, "synthetic PR merge tree must differ from head^{tree}");
   const req1 = env.makeRequest(h1, { n: 1 });
   const adm1 = admitRound(env.root, "MONO-1078", 1, req1);
   const collectionRunFile = path.join(env.root, "consumed", "MONO-1078-a1", "collection-running.json");
@@ -1284,20 +1295,25 @@ test("MONO-1078: Mono ciVerification runs review in parallel with latest tree-ve
       return [
         // Foreign commit run must be ignored.
         makeActionsRun({ id: 999, head: env.base, conclusion: "failure" }),
-        makeActionsRun({ id: 10781, head: h1, conclusion: "success", wfRunId: 60781 }),
+        makeActionsRun({ id: 10781, head: h1, conclusion: "success", wfRunId: 51012543837 }),
       ];
     },
     readWorkflowRun: () => ({
-      id: 60781,
+      id: 51012543837,
       event: "pull_request",
       path: ".github/workflows/validate.yml",
       head_sha: h1,
       head_repository: { full_name: "darkdepot/mono" },
+      pull_requests: [{ number: 727, head: { sha: h1 }, base: { ref: "review-base", sha: env.base } }],
       status: "completed",
       conclusion: "success",
     }),
-    readJobLogs: () => `Verification passed (174 checks on 24 machines, commit ${mergeSha1}).\n`,
-    readCommitTree: (_slug, sha) => (sha === mergeSha1 ? t1 : sha === h1 ? t1 : null),
+    readJobLogs: () => `Verification passed (160 checks on 24 machines, commit ${mergeSha1}).\n`,
+    readCommit: (_slug, sha) => {
+      if (sha === mergeSha1) return { sha: mergeSha1, tree: { sha: mergedTree1 }, parents: [{ sha: movedBase }, { sha: h1 }] };
+      if (sha === h1) return { sha: h1, tree: { sha: t1 }, parents: [{ sha: env.base }] };
+      return null;
+    },
     runReviewRound: async () => {
       reviewStartedWhileCiOpen = !ciResolved;
       hostReservationDuringReview = JSON.parse(fs.readFileSync(collectionRunFile, "utf8")).hostVerification;
@@ -1319,14 +1335,15 @@ test("MONO-1078: Mono ciVerification runs review in parallel with latest tree-ve
   assert.equal(rec1.verification.host, undefined);
   assert.deepEqual(rec1.verification.ci, { check: "validate", head: h1, runId: 10781 });
   assert.equal(judgeHeadVerification(rec1, { head: h1, base: env.base, pins: env.pins, binding: env.binding, expectedVerification: env.verification }).ok, true);
-  assert.equal(observedEvents.some(e => e.type === "completed" && e.state === "green" && e.runId === 10781 && e.tree === t1), true);
+  assert.equal(observedEvents.some(e => e.type === "completed" && e.state === "green" && e.runId === 10781 && e.verifiedCommit === mergeSha1 && e.baseParent === movedBase), true);
 
-  // 2. Regression (Astra #1): green pull_request build of a synthetic merge commit whose tree DIFFERS
-  // from head^{tree} must NOT be credited to head (refuses without spending a round).
+  // 2a. Regression (Astra #1): green pull_request build of a synthetic merge commit whose parents
+  // do NOT include the expected head SHA (e.g. merged a different PR head) must FAIL without spending a round.
   const mismatchEnv = makeMonoParallelEnv(t, { issue: "MONO-1079" });
   const hMismatch = mismatchEnv.commit("mismatch.txt", "pr tree\n");
   const tMismatch = treeOf(mismatchEnv.repo, hMismatch);
   const foreignMergeSha = "2".repeat(40);
+  const otherPrHead = "4".repeat(40);
   const foreignTree = "c0e34d37778c78bb73de27e1f199217eed984334";
   assert.notEqual(foreignTree, tMismatch);
   const reqMismatch = mismatchEnv.makeRequest(hMismatch, { n: 1 });
@@ -1342,20 +1359,75 @@ test("MONO-1078: Mono ciVerification runs review in parallel with latest tree-ve
         path: ".github/workflows/validate.yml",
         head_sha: hMismatch,
         head_repository: { full_name: "darkdepot/mono" },
+        pull_requests: [{ number: 727, head: { sha: hMismatch }, base: { ref: "review-base", sha: mismatchEnv.base } }],
         status: "completed",
         conclusion: "success",
       }),
       readJobLogs: () => `Verification passed (174 checks on 24 machines, commit ${foreignMergeSha}).\n`,
-      readCommitTree: (_slug, sha) => (sha === foreignMergeSha ? foreignTree : sha === hMismatch ? tMismatch : null),
+      readCommit: (_slug, sha) => {
+        if (sha === foreignMergeSha) return { sha: foreignMergeSha, tree: { sha: foreignTree }, parents: [{ sha: mismatchEnv.base }, { sha: otherPrHead }] };
+        if (sha === hMismatch) return { sha: hMismatch, tree: { sha: tMismatch }, parents: [{ sha: mismatchEnv.base }] };
+        return null;
+      },
       runReviewRound: async () => cleanReviewRecord,
     }),
-    new RegExp(`verified tree ${foreignTree.slice(0, 12)}.*not ${hMismatch.slice(0, 8)}`),
+    new RegExp(`verified merge commit ${foreignMergeSha.slice(0, 8)}.*does not include ${hMismatch.slice(0, 8)}`),
   );
   recordResult(mismatchEnv.root, "MONO-1079", 1, admMismatch, { status: "done" });
   const mismatchReceipt = JSON.parse(fs.readFileSync(path.join(mismatchEnv.evidenceRoot, `${hMismatch}.json`), "utf8")).receipt;
   assert.equal(mismatchReceipt.review.outcome, "refused");
   assert.equal(mismatchReceipt.review.spent, false);
   assert.equal(readCiVerified(hMismatch, "validate", mismatchEnv.binding), null);
+
+  // 2b. pull_request merge commit whose other parent is NOT on the base branch must ALSO fail,
+  // and a push run with a mismatched head tree must still fail.
+  const nonBaseParent = "5".repeat(40);
+  const nonBaseMergeRes = await watchPinnedCiCheck({
+    pins: mismatchEnv.pins,
+    repo: mismatchEnv.repo,
+    head: hMismatch,
+    readPrHead: () => hMismatch,
+    readChecks: () => [makeActionsRun({ id: 10792, head: hMismatch, conclusion: "success", wfRunId: 51008023926 })],
+    readWorkflowRun: () => ({
+      id: 51008023926,
+      event: "pull_request",
+      path: ".github/workflows/validate.yml",
+      head_sha: hMismatch,
+      head_repository: { full_name: "darkdepot/mono" },
+      pull_requests: [{ number: 727, head: { sha: hMismatch }, base: { ref: "review-base", sha: mismatchEnv.base } }],
+      status: "completed",
+      conclusion: "success",
+    }),
+    readJobLogs: () => `Verification passed (174 checks on 24 machines, commit ${foreignMergeSha}).\n`,
+    readCommit: (_slug, sha) => (sha === foreignMergeSha
+      ? { sha: foreignMergeSha, tree: { sha: foreignTree }, parents: [{ sha: nonBaseParent }, { sha: hMismatch }] }
+      : sha === hMismatch ? { sha: hMismatch, tree: { sha: tMismatch }, parents: [{ sha: mismatchEnv.base }] } : null),
+    isBaseAncestor: () => false,
+  });
+  assert.equal(nonBaseMergeRes.status, "red");
+  assert.equal(nonBaseMergeRes.conclusion, "tree-mismatch");
+  assert.match(nonBaseMergeRes.reason, new RegExp(`base parent ${nonBaseParent.slice(0, 8)} is not on base branch`));
+
+  const pushMismatchRes = await watchPinnedCiCheck({
+    pins: mismatchEnv.pins,
+    repo: mismatchEnv.repo,
+    head: hMismatch,
+    readPrHead: () => hMismatch,
+    readChecks: () => [makeActionsRun({ id: 10793, head: hMismatch, conclusion: "success", wfRunId: 51008023927 })],
+    readWorkflowRun: () => ({
+      id: 51008023927,
+      event: "push",
+      path: ".github/workflows/validate.yml",
+      head_sha: hMismatch,
+      head_repository: { full_name: "darkdepot/mono" },
+      head_commit: { id: hMismatch, tree_id: foreignTree },
+      status: "completed",
+      conclusion: "success",
+    }),
+  });
+  assert.equal(pushMismatchRes.status, "red");
+  assert.equal(pushMismatchRes.conclusion, "tree-mismatch");
+  assert.match(pushMismatchRes.reason, new RegExp(`verified tree ${foreignTree.slice(0, 12)}, expected ${tMismatch.slice(0, 12)}`));
 
   // 3. Regression (Astra #2): after a red re-run (#102) on the SAME SHA, gate must NOT accept
   // a previously cached green validate #101 from ci-verified/<head>.json; it asks CI for the latest run.
@@ -1517,8 +1589,9 @@ process.exit(r.status ?? 1);
 `, { mode: 0o700 });
 
   const head = env.commit("app.txt", "mono 1078 e2e\n");
-  const headTree = execFileSync("git", ["rev-parse", `${head}^{tree}`], { cwd: env.repo, encoding: "utf8" }).trim();
   const mergeSha = "3".repeat(40);
+  const mergedTree = "9".repeat(40);
+  const remoteBase = "6".repeat(40);
   fs.writeFileSync(path.join(bin, "gh"), `#!${process.execPath}
 const fs = require('node:fs');
 const args = process.argv.slice(2);
@@ -1560,6 +1633,7 @@ if (args[0] === 'api' && args[1] === 'repos/darkdepot/mono/actions/runs/60789') 
     path: '.github/workflows/validate.yml',
     head_sha: ${JSON.stringify(head)},
     head_repository: { full_name: 'darkdepot/mono' },
+    pull_requests: [{ number: 777, head: { sha: ${JSON.stringify(head)} }, base: { ref: 'review-base', sha: ${JSON.stringify(env.base)} } }],
     status: 'completed',
     conclusion: 'success',
   }));
@@ -1570,7 +1644,15 @@ if (args[0] === 'api' && args[1] === 'repos/darkdepot/mono/actions/jobs/10789/lo
   process.exit(0);
 }
 if (args[0] === 'api' && args[1] === 'repos/darkdepot/mono/git/commits/${mergeSha}') {
-  console.log(JSON.stringify({ sha: ${JSON.stringify(mergeSha)}, tree: { sha: ${JSON.stringify(headTree)} } }));
+  console.log(JSON.stringify({
+    sha: ${JSON.stringify(mergeSha)},
+    tree: { sha: ${JSON.stringify(mergedTree)} },
+    parents: [{ sha: ${JSON.stringify(remoteBase)} }, { sha: ${JSON.stringify(head)} }],
+  }));
+  process.exit(0);
+}
+if (args[0] === 'api' && args[1] === 'repos/darkdepot/mono/compare/review-base...${remoteBase}?per_page=1') {
+  console.log(JSON.stringify({ status: 'behind', ahead_by: 0, behind_by: 1 }));
   process.exit(0);
 }
 console.error('unexpected gh call: ' + args.join(' '));
