@@ -1262,7 +1262,7 @@ async function installMultiPlace(input, overrides = {}) {
       if (activeOp) {
         const preLockFolders = [...new Set([
           ...wb.profiles.flatMap(p => [
-            path.join(p.dir, 'plugins/cache/mono-marketplace/mono'),
+            path.join(p.dir, 'plugins/cache/mono-marketplace/mono', expected.version),
             ...claudeEntries({ place: p.dir }).map(row => row.installPath),
           ]),
           ...(codexOutsideWorkbench ? [] : [path.join(activeCodex, 'plugins/cache/mono-marketplace/mono')]),
@@ -1586,7 +1586,17 @@ async function installMultiPlace(input, overrides = {}) {
               const workers = readJson(path.join(products, blocker.product, 'workers.json'));
               const entry = Object.values(workers).find(row => row.issue === blocker.issue && row.attempt === blocker.attempt);
               const pid = entry?.pid;
-              const live = Number.isSafeInteger(pid) && pid > 0 ? readProcsOnce().some(row => !row.state?.startsWith('Z') && (row.pid === pid && (!entry.procStart || row.procStart === entry.procStart) || row.ppid === pid || entry.processGroup && row.group === entry.processGroup && row.pid !== pid)) : null;
+              const liveRows = Number.isSafeInteger(pid) && pid > 0 ? readProcsOnce().filter(row => !row.state?.startsWith('Z')) : [];
+              const pidRow = Number.isSafeInteger(pid) && pid > 0 ? liveRows.find(row => row.pid === pid) : null;
+              const normStart = value => typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+              const pidReused = Boolean(pidRow && (
+                Number.isFinite(entry?.procStartEpoch) && Number.isFinite(pidRow.procStartEpoch)
+                  ? pidRow.procStartEpoch !== entry.procStartEpoch
+                  : Boolean(normStart(entry?.procStart) && normStart(pidRow.procStart) && normStart(pidRow.procStart) !== normStart(entry.procStart))
+              ));
+              const live = Number.isSafeInteger(pid) && pid > 0
+                ? Boolean((pidRow && !pidReused) || (!pidReused && liveRows.some(row => row.ppid === pid || (entry.processGroup && row.group === entry.processGroup && row.pid !== pid))))
+                : null;
               result.holders.push({ ...blocker, state: live === true ? 'live' : live === false ? 'dead' : 'unknown' });
             }
             result.holders.push(...found.unknown.map(row => ({ ...row, issue: row.key, state: 'unknown' })));

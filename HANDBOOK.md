@@ -3081,7 +3081,8 @@ in `operation.json`. Right before the decision, `verifyBeforeDecision` checks fi
 SHA-256 and every product lock by exact `lockId` first (lost/foreign lock rechecks holders,
 re-locks, and restarts), then checks holders last: existing workers/sessions, M3 in-flight
 review rounds (`consumed/<KEY>-aN/collection-running.json` and `collections/*.json`,
-regardless of worker liveness, scoped by pinned `packRoot`), and M2 pack-directory
+skipping retired/closed attempts and requiring a live PID whose start time or recorded command matches,
+scoped by pinned `packRoot`), and M2 pack-directory
 `node`/`claude`/`codex` processes (by cwd, relative paths, symlinks, `-e`, and `--mcp-config`,
 with strict PID+start exemptions only for installer/child, temporary agent, product watcher
 `watch-workers.mjs`, and idle `collector.mjs` from `consumed/`, plus descendant/group model
