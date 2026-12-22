@@ -5477,7 +5477,7 @@ test('new Linear MCP tool set end-to-end: before/hook/after with RetrieveEntitie
   ideaF.parent.splice(0, ideaF.parent.length,
     listing([ideaF.role.name]),
     delta([...new Set([linear + 'ListTeams', ...ideaTools])]),
-    use('read', linear + 'ListTeams', {}),
+    use('read', linear + 'ListTeams', { query: 'Q' }),
     answer('read', { teams: [{ id: team, key: 'Q', name: 'Q Team' }] }),
   );
   ideaF.sync();

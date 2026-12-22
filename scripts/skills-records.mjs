@@ -725,7 +725,7 @@ export function readRecordDump(root,project,projectName){
  const rawFile=rawRead(path.join(root,'project.json'));
  const rawEntity=Array.isArray(rawFile?.entities)&&rawFile.entities.length===1?rawFile.entities[0]:rawFile;
  const projNorm=normalizeProjectEntity(rawEntity);
- const raw=projNorm?.isNew?{...rawEntity,uuid:projNorm.uuid,id:projNorm.key??rawEntity.id,description:projNorm.body}:rawEntity;
+ const raw=projNorm?.isNew?{...rawEntity,uuid:projNorm.uuid,id:projNorm.key??rawEntity.id,description:projNorm.body,...(Object.hasOwn(rawEntity,'description')?{shortDescription:rawEntity.description}:{})}:rawEntity;
  const files=[{file:'project.json',value:rawFile,kind:'get_project',newKind:'RetrieveEntities',id:project.id??project.uuid}];
  if(!projNorm||projNorm.trashed||(entityTypeOf(rawEntity)&&entityTypeOf(rawEntity)!=='Project')||!text(raw?.uuid)||raw.uuid!==(project.id??project.uuid)||raw.name!==project.name||(projNorm?.isNew?(raw.url!==undefined&&!ownUrl(raw.url)):!ownUrl(raw.url))||(typeof raw.description!=='string'||elided(raw.description)))missing('project read-back identity incomplete');
  const commentParents=new Map(),commentThreadParents=new Map();
@@ -1953,7 +1953,7 @@ export function verifyRecords(request){
    const resolve=v=>typeof v==='string'?aliases.find(row=>row.id===v)??named(v):v;
    return resolve(value);
   };
-  const fields=['body','content','description','title','name','status','labels'];
+  const fields=['body','content','description','shortDescription','title','name','status','labels'];
   const groups=new Map();
   for(const write of activeWrites){
    const id=idOf(write.value);if(!text(id))missing('write result lacks record id');
@@ -2081,6 +2081,12 @@ export function verifyRecords(request){
      entityType,id,fieldName:entityType==='Document'?'body':fieldName,nextWriteLine,
     });
     if(write.name==='mcp__monotest__CreateProject'||write.name==='mcp__monotest__UpdateProject'){
+     // New Project splits full markdown (`content`) from the short 255-char summary (`description`).
+     // Keep them completely separate so short description is never compared against full markdown.
+     const hasShortDesc=Object.hasOwn(input,'description');
+     const shortDesc=hasShortDesc?input.description:undefined;
+     delete input.description;
+     if(hasShortDesc&&typeof shortDesc==='string')input.shortDescription=shortDesc;
      if(Object.hasOwn(input,'content')){
       const rt=extractRichTextWrite(input.content);
       delete input.content;
@@ -2092,9 +2098,6 @@ export function verifyRecords(request){
        write.confirmedBody=readback;
        finalFields.description=readback;
       }
-     }else if(write.name==='mcp__monotest__CreateProject'||write.name==='mcp__monotest__UpdateProject'){
-      // In new Project writes, `description` is the short 255-char summary, not full markdown.
-      delete input.description;
      }
     }
     if(write.name==='mcp__monotest__UpdateDocument'&&Object.hasOwn(input,'content')){
@@ -2132,14 +2135,19 @@ export function verifyRecords(request){
     const isNewProjectWrite=write.name==='mcp__monotest__CreateProject'||write.name==='mcp__monotest__UpdateProject';
     const isNewDocWrite=write.name==='mcp__monotest__CreateDocument'||write.name==='mcp__monotest__UpdateDocument';
     for(const field of fields){
+     if(field==='shortDescription'&&!isNewProjectWrite)continue;
      if(Object.hasOwn(input,field)){
       input[field]=resolveInput(write,field,input[field]);
       let confirmation=value;
+      const isStrictProjectText=isNewProjectWrite&&(field==='description'||field==='shortDescription');
       const valueField=isNewDocWrite&&field==='content'&&Object.hasOwn(confirmation??{},'body')&&!Object.hasOwn(confirmation??{},'content')?'body'
-       :isNewProjectWrite&&field==='description'&&Object.hasOwn(confirmation??{},'content')?'content':field;
+       :isNewProjectWrite&&field==='description'?'content'
+       :isNewProjectWrite&&field==='shortDescription'?'description':field;
       if((!Object.hasOwn(confirmation,valueField)||elided(confirmation[valueField]))&&next){
        confirmation=null;
-       const reqField=['content','description','body'].includes(field)?'body':field;
+       const reqField=isNewProjectWrite&&field==='description'?'content'
+        :isNewProjectWrite&&field==='shortDescription'?'description'
+        :['content','description','body'].includes(field)?'body':field;
        for(const read of write.data.calls.filter(c=>!isWrite(c.name)&&c.line>write.resultLine&&c.line<next.line)){
         try{
          const observed=resultFor(write.data.host,read,write.data.rows);
@@ -2154,21 +2162,23 @@ export function verifyRecords(request){
          if(!strict.ok)continue;
          const candidate=strict.entity;
          const candField=isNewDocWrite&&field==='content'&&Object.hasOwn(candidate??{},'body')&&!Object.hasOwn(candidate??{},'content')?'body'
-          :isNewProjectWrite&&field==='description'&&Object.hasOwn(candidate??{},'content')?'content':field;
-         if(candidate&&Object.hasOwn(candidate,candField)&&!elided(candidate[candField])){confirmation={...candidate,[field]:candidate[candField]};break;}
+          :isNewProjectWrite&&field==='description'?'content'
+          :isNewProjectWrite&&field==='shortDescription'?'description':field;
+         if(candidate&&Object.hasOwn(candidate,candField)&&!elided(candidate[candField])){confirmation={...candidate,[valueField]:candidate[candField]};break;}
         }catch{}
        }
-       if(!confirmation)missing(`intermediate ${id}.${field} has no linked value or read before the next write`);
+       if(!confirmation)missing(`intermediate ${id}.${field==='shortDescription'?'description':field} has no linked value or read before the next write`);
       }
-      const confVal=confirmation?.[valueField]??confirmation?.[field];
-      const confirmed=confirmation&&(Object.hasOwn(confirmation,valueField)||Object.hasOwn(confirmation,field))&&!elided(confVal);
-      if(confirmed)compareField(field,input[field],confVal,id,dump.project,writeRefs);
+      const confVal=isStrictProjectText?confirmation?.[valueField]:(confirmation?.[valueField]??confirmation?.[field]);
+      const confirmed=confirmation&&(isStrictProjectText?Object.hasOwn(confirmation,valueField):(Object.hasOwn(confirmation,valueField)||Object.hasOwn(confirmation,field)))&&!elided(confVal);
+      if(confirmed)compareField(field==='shortDescription'?'description':field,input[field],confVal,id,dump.project,writeRefs);
       finalFields[field]=field==='status'||!confirmed?input[field]:confVal;
       if(field==='labels'&&confirmed){
        // Keep explicit identities proved by either the write or its response.
        finalFields.labels=input.labels.map(label=>label?.id?label:confirmation.labels.find(row=>row?.id&&sameIdentity(label,row))??label);
       }
      }
+     if(field==='shortDescription')continue;
      if(isNewDocWrite&&field==='body')continue;
      if(isNewProjectWrite&&field==='content')continue;
      if(isNewProjectWrite&&field==='description'&&!Object.hasOwn(value??{},'content'))continue;
@@ -2179,7 +2189,10 @@ export function verifyRecords(request){
    }
    const observed=dump.all.find(row=>idOf(row)===id);if(!observed)throw new Error(`written record missing from fresh dump: ${id}`);
    const finalRefs=dump.refsFor(versions.at(-1));
-   for(const [field,value]of Object.entries(finalFields))compareField(field,value,observed[field],id,dump.project,finalRefs);
+   for(const [field,value]of Object.entries(finalFields)){
+    const obsVal=field==='shortDescription'?(observed.shortDescription??observed.summary):observed[field];
+    compareField(field==='shortDescription'?'description':field,value,obsVal,id,dump.project,finalRefs);
+   }
   }
   for(const rule of request.expectedRecords){
    if(rule.forbidden==='project:create'){

@@ -304,14 +304,20 @@ export function linearScope(binding, target, role, launch, publicationBody) {
   const validDocument = (a, data) => uuid(data.id) && (!uuid(a.id) || data.id === a.id) &&
     local(data.url, 'document') && (data.projectId ?? data.project?.id) === project &&
     (!has(data, 'projectId') || data.projectId === project) && (!data.project?.id || data.project.id === project);
+  function documentMatchesParent(doc, expectedParent) {
+    if (!doc || doc.workspaceLevel) return false;
+    if (expectedParent.type === 'Issue') {
+      return doc.parentType === 'Issue' && doc.issueId === expectedParent.id && issues.has(doc.issueId);
+    }
+    return doc.parentType === 'Project' && doc.projectId === expectedParent.id;
+  }
   function validNewDocument(reqId, doc, expectedParent = { type: 'Project', id: project }) {
     if (!doc || doc.trashed || doc.workspaceLevel) return false;
     if (entityTypeOf(doc.raw) && entityTypeOf(doc.raw) !== 'Document') return false;
     if (!uuid(doc.id)) return false;
     if (uuid(reqId) && doc.id !== reqId) return false;
     if (!local(doc.url, 'document')) return false;
-    if (expectedParent.type === 'Issue') return doc.parentType === 'Issue' && doc.issueId === expectedParent.id && issues.has(doc.issueId);
-    return doc.parentType === 'Project' && doc.projectId === expectedParent.id;
+    return documentMatchesParent(doc, expectedParent);
   }
   function revoke(field, id) {
     for (const [key, ref] of comments) if (ref === field + '/' + id) {
@@ -572,7 +578,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     if (op === 'ListTeams') {
       if (creating && !attempted && !confirmed) {
         only(a, 'query limit skip includeRetired owners select');
-        if (has(a, 'query')) need([teamKey, team].includes(a.query));
+        need(has(a, 'query') && [teamKey, team].includes(a.query));
         return;
       }
       need(role === 'orchestrator', 'операция Linear не разрешена');
@@ -830,8 +836,8 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     if (has(entity, 'issue') && entity.issue !== null) need(expected.issueId !== undefined && entity.issue?.id === expected.issueId);
     if (has(entity, 'document') && entity.document !== null) need(expected.documentId !== undefined && entity.document?.id === expected.documentId);
     if (has(entity, 'team') && entity.team !== null && isObj(entity.team)) need(entity.team.id === team);
-    if (has(entity, 'leadTeam') && entity.leadTeam !== null && isObj(entity.leadTeam)) need(entity.leadTeam.id === team);
     if (Array.isArray(entity.teams)) need(entity.teams.some(t => t?.id === team));
+    else if (has(entity, 'leadTeam') && entity.leadTeam !== null && isObj(entity.leadTeam)) need(entity.leadTeam.id === team);
     if (op === 'CreateDocument' || op === 'UpdateDocument') {
       const doc = normalizeDocumentEntity(entity);
       need(doc && !doc.trashed && !doc.workspaceLevel);
@@ -934,10 +940,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         const pendingParent = pendingDocuments.get(doc?.id) ?? (uuid(reqId) ? pendingDocuments.get(reqId) : undefined);
         const trackedParent = pendingParent ??
           (documentParents.get(doc?.id)?.type === 'Issue' ? documentParents.get(doc.id) : { type: 'Project', id: project });
-        const parentOk = trackedParent.type === 'Issue'
-          ? (doc && !doc.workspaceLevel && doc.parentType === 'Issue' && doc.issueId === trackedParent.id && issues.has(doc.issueId))
-          : (doc && !doc.workspaceLevel && doc.parentType === 'Project' && doc.projectId === project);
-        if (!parentOk) {
+        if (!documentMatchesParent(doc, trackedParent)) {
           foreignDocument({ id: reqId }, { id: doc?.id });
           need(!pendingParent);
           continue;
@@ -975,7 +978,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
           p.uuid === project && (!p.key || (projectKey(p.key) && (!key || p.key === key))) &&
           (!p.url || local(p.url, 'project')));
         if (Array.isArray(p.raw.teams)) need(p.raw.teams.some(t => t.id === team));
-        if (p.leadTeam?.id) need(p.leadTeam.id === team);
+        else if (p.leadTeam?.id) need(p.leadTeam.id === team);
         const hasFullProjectProof = Boolean(local(p.url, 'project') && projectKey(p.key) && (!key || p.key === key));
         if (!hasFullProjectProof) pendingProject = true;
       } else if (op === 'save_issue') {
@@ -995,7 +998,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         if (iss.key) need(issueKey(iss.key) && bindIssue({ id: iss.key, uuid: iss.uuid }));
         const hasFullIssueProof = Boolean(
           iss.hasProject && iss.projectId === project &&
-          iss.teamId === team &&
           local(iss.url, 'issue') &&
           issueKey(iss.key) &&
           (!targetId || iss.key === issues.get(targetId))
@@ -1017,17 +1019,12 @@ export function linearScope(binding, target, role, launch, publicationBody) {
           writtenDocuments.add(ent.id);
         }
         if (op === 'CreateDocument' || op === 'UpdateDocument') {
-          const doc = normalizeDocumentEntity(ent);
           const expectedParent = has(a, 'parent') && isObj(a.parent)
             ? { type: a.parent.type, id: a.parent.id }
             : (op === 'UpdateDocument' && documentParents.get(a.document?.id)) || { type: 'Project', id: project };
           if (ent.url !== undefined) need(local(ent.url, 'document'));
           writtenDocuments.add(ent.id);
-          const hasParentProof = has(ent, 'parent') && isObj(ent.parent) &&
-            (expectedParent.type === 'Project'
-              ? (doc.parentType === 'Project' && doc.projectId === expectedParent.id)
-              : (doc.parentType === 'Issue' && doc.issueId === expectedParent.id && issues.has(doc.issueId)));
-          const hasFullDocProof = local(ent.url, 'document') && hasParentProof;
+          const hasFullDocProof = local(ent.url, 'document');
           if (has(a, 'parent') && isObj(a.parent)) {
             documentParents.set(ent.id, { type: a.parent.type, id: a.parent.id });
           } else if (op === 'CreateDocument' && !documentParents.has(ent.id)) {
@@ -1045,6 +1042,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       teamConfirmed = true;
     } else if (op === 'ListTeams') {
       if (creating && !attempted && !confirmed) {
+        need(has(a, 'query') && [teamKey, team].includes(a.query));
         const list = Array.isArray(data) ? data : (data.teams ?? data.entities ?? data.items ?? []);
         need(Array.isArray(list));
         const matches = list.filter(t => isObj(t) && validTeam(normalizeTeamEntity(t)));
@@ -1083,6 +1081,24 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         taskRead = true;
       }
     } else if (op === 'get_document') {
+      const pendingParent = pendingDocuments.get(data?.id) ?? (uuid(a.id) ? pendingDocuments.get(a.id) : undefined);
+      if (pendingParent) {
+        const doc = normalizeDocumentEntity(data);
+        if (!documentMatchesParent(doc, pendingParent)) {
+          foreignDocument(a, data);
+          need(false);
+        }
+        const oldProjectStrict = pendingParent.type === 'Project'
+          ? (!has(data, 'projectId') || data.projectId === project) && (!data.project?.id || data.project.id === project)
+          : true;
+        need(uuid(data.id) && data.id === a.id && local(data.url, 'document') && oldProjectStrict);
+        pendingDocuments.delete(data.id);
+        if (movedDocuments.has(data.id)) return;
+        otherDocuments.delete(data.id);
+        documents.add(data.id);
+        documentParents.set(data.id, pendingParent);
+        return;
+      }
       if ((data.projectId ?? data.project?.id) !== project) {
         return foreignDocument(a, data);
       }
@@ -1090,7 +1106,6 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       if (movedDocuments.has(data.id)) return;
       otherDocuments.delete(data.id);
       documents.add(data.id);
-      pendingDocuments.delete(data.id);
       documentParents.set(data.id, { type: 'Project', id: project });
     } else if (op === 'list_comments') {
       const ref = parent(a);
@@ -1292,7 +1307,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
         need(!uuid(reqId) || reqId === p.uuid);
         if (Array.isArray(p.raw.teams)) need(p.raw.teams.some(t => t.id === team));
         else if (Array.isArray(a.teams)) need(!a.teams.some(opItem => opItem?.type === 'remove' && opItem.ids?.includes(team)));
-        if (p.leadTeam?.id) need(p.leadTeam.id === team);
+        else if (p.leadTeam?.id) need(p.leadTeam.id === team);
       } else if (project) {
         for (const ref of [p?.key, reqId]) if (projectKey(ref)) rejectedProjects.add(ref);
       }

@@ -985,7 +985,7 @@ test('new Linear MCP tool set: RetrieveEntities (identifier, URL, live shape), C
 
   // 4. Creating mode (Idea) with ListTeams / RetrieveEntities(Team) + CreateProject + RetrieveEntities read-back.
   for (const readTeam of [
-    s => s.result('ListTeams', {}, { teams: [{ id: team, key: 'Q', name: 'Q Team' }, { id: other, key: 'X', name: 'Other' }] }),
+    s => s.result('ListTeams', { query: 'Q' }, { teams: [{ id: team, key: 'Q', name: 'Q Team' }, { id: other, key: 'X', name: 'Other' }] }),
     s => s.result('RetrieveEntities', { entities: [{ type: 'Team', id: 'Q' }] }, { entities: [{ id: team, key: 'Q', name: 'Q Team', entityName: 'Team' }] }),
   ]) {
     const idea = linearScope(binding, { create: true }, 'idea');
@@ -1187,10 +1187,10 @@ test('regression(astra-r1 #6): generic RetrieveEntities, SearchEntities, and Upd
   assert.throws(() => scout.check('RetrieveEntities', { entities: [{ type: 'Notification', id: otherId }] }));
   assert.throws(() => scout.check('PostComment', { body: 'no', target: { type: 'Project', id: project } }));
   const ideaScoutCreate = linearScope(binding, { create: true }, 'idea-linear-scout');
-  assert.doesNotThrow(() => ideaScoutCreate.check('ListTeams', {}));
+  assert.doesNotThrow(() => ideaScoutCreate.check('ListTeams', { query: 'Q' }));
   const ideaScoutWork = linearScope(binding, target, 'idea-linear-scout');
   ideaScoutWork.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
-  assert.throws(() => ideaScoutWork.check('ListTeams', {}));
+  assert.throws(() => ideaScoutWork.check('ListTeams', { query: 'Q' }));
 });
 
 test('regression(astra-r1 #7): QA comment completeness rejects nested comments.select.body grep/limit/offset and replies truncation on both tester and parent reads', () => {
@@ -1599,4 +1599,184 @@ test('regression(astra-r3 Extra P1): URL/workspace and project-membership proofs
   assert.equal(sFull.ready(), true);
   sFull.result('UpdateDocument', { document: { id: docId }, title: 'Full' }, newDoc);
   assert.equal(sFull.ready(), true);
+});
+
+test('regression(astra-r4 P1.3): create-mode ListTeams requires query equal to T or Q (rejects unfiltered ListTeams)', () => {
+  const other = '00000000-0000-4000-a000-000000000431';
+  const teamsResp = { teams: [{ id: team, key: 'Q', type: 'Team' }, { id: other, key: 'X', type: 'Team' }] };
+
+  for (const roleId of ['idea-linear-scout', 'idea']) {
+    const s = linearScope(binding, { create: true }, roleId);
+    // Main control: get_team({}) is rejected, get_team({ query: 'Q' }) / get_team({ query: T }) pass.
+    assert.throws(() => s.check('get_team', {}), `${roleId} get_team({})`);
+    assert.doesNotThrow(() => s.check('get_team', { query: 'Q' }), `${roleId} get_team(Q)`);
+    assert.doesNotThrow(() => s.check('get_team', { query: team }), `${roleId} get_team(T)`);
+
+    // Astra inputs: unfiltered ListTeams({}) and ListTeams({ select: { private: true } }) MUST be rejected!
+    assert.throws(() => s.check('ListTeams', {}), `${roleId} ListTeams({})`);
+    assert.throws(() => s.check('ListTeams', { select: { private: true } }), `${roleId} ListTeams({select})`);
+    assert.throws(() => s.check('ListTeams', { query: 'OTHER' }), `${roleId} ListTeams(OTHER)`);
+    assert.throws(() => s.result('ListTeams', {}, teamsResp), `${roleId} ListTeams({}) result`);
+
+    // Control: ListTeams with query equal to Q or T passes and confirms the team.
+    assert.doesNotThrow(() => s.check('ListTeams', { query: 'Q' }), `${roleId} ListTeams(Q)`);
+    assert.doesNotThrow(() => s.check('ListTeams', { query: team }), `${roleId} ListTeams(T)`);
+    assert.doesNotThrow(() => s.result('ListTeams', { query: 'Q' }, teamsResp), `${roleId} ListTeams(Q) result`);
+    assert.equal(s.ready(), true);
+  }
+});
+
+test('regression(astra-r4 P1.4): write results carrying all main-required proofs do not enter pending', () => {
+  const linear = 'mcp__linear__';
+  const docId = '00000000-0000-4000-a000-000000000441';
+  const newDocId = '00000000-0000-4000-a000-000000000442';
+  const foreignTeam = '00000000-0000-4000-a000-000000000449';
+  const docUrl = 'https://linear.app/test-space/document/r4-p14';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team }], trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false };
+  const bundle = { binding, mode: 'work' };
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+
+  // 1. Main control: save_issue({ id: I, title: 'X' }) -> { uuid: I, id: 'Q-1', projectId: P, url: U } (no teamId)
+  //    and save_document -> { id: D, url: U } (no projectId) pass and allow immediate PostComment / save_comment.
+  const sMain = linearScope(binding, target, 'handoff');
+  readProject(sMain);
+  sMain.result('get_issue', { id: task.id }, task);
+  sMain.result('get_document', { id: docId }, { id: docId, url: docUrl, projectId: project });
+  sMain.result('save_issue', { id: issue, title: 'X' }, { uuid: issue, id: task.id, projectId: project, url: task.url });
+  assert.equal(sMain.ready(), true);
+  sMain.result('save_document', { project, title: 'New' }, { id: newDocId, url: docUrl });
+  sMain.result('save_document', { id: docId, title: 'Upd' }, { id: docId, url: docUrl });
+  assert.equal(sMain.ready(), true);
+  assert.doesNotThrow(() => sMain.check('save_comment', { projectId: project, body: 'ok' }));
+
+  // 2. Astra input 1: UpdateIssue -> { type: 'Issue', id: I, identifier: 'Q-1', project: { id: P }, url: U } (no team) -> NO pending!
+  const sIss = linearScope(binding, target, 'handoff');
+  sIss.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  sIss.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+  assert.doesNotThrow(() => sIss.result('UpdateIssue', { issue: { id: issue }, title: 'X' }, {
+    type: 'Issue', id: issue, identifier: task.id, project: { id: project }, url: task.url,
+  }));
+  assert.equal(sIss.ready(), true, 'UpdateIssue with id+identifier+project+url (no team) must NOT enter pending');
+  assert.doesNotThrow(() => sIss.check('PostComment', { body: 'next', target: { type: 'Project', id: project } }));
+  // Foreign team when present STILL throws immediately!
+  assert.throws(() => sIss.result('UpdateIssue', { issue: { id: issue }, title: 'Bad team' }, {
+    type: 'Issue', id: issue, identifier: task.id, project: { id: project }, team: { id: foreignTeam }, url: task.url,
+  }));
+
+  // 3. Astra input 2: CreateDocument and UpdateDocument -> { id: D, type: 'Document', url: U } (no parent) -> NO pending!
+  const roleDef = {
+    tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'CreateDocument', linear + 'UpdateDocument', linear + 'PostComment'],
+    optionalTools: [],
+  };
+  const rTools = new Set(roleDef.tools);
+  const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
+  assert.doesNotThrow(() => replay([
+    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    okRes('gp', { entities: [newProj] }),
+    rUse('gd', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }),
+    okRes('gd', { entities: [newDoc] }),
+    rUse('cd', 'CreateDocument', { title: 'Created', content: '# C', parent: { type: 'Project', id: project } }),
+    okRes('cd', { id: newDocId, type: 'Document', url: docUrl }),
+    rUse('ud', 'UpdateDocument', { document: { id: docId }, title: 'Updated' }),
+    okRes('ud', { id: docId, type: 'Document', url: docUrl }),
+    rUse('pc', 'PostComment', { body: 'done', target: { type: 'Project', id: project } }),
+    okRes('pc', { id: '00000000-0000-4000-a000-000000000443', body: 'done' }),
+  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
+});
+
+test('regression(astra-r4 P1.5): multi-team Project with teams:[T,F] and leadTeam:F passes read and UpdateProject', () => {
+  const otherTeam = '00000000-0000-4000-a000-000000000459';
+  const multiTeamProj = {
+    id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url,
+    teams: [{ id: team }, { id: otherTeam }], leadTeam: { id: otherTeam }, trashed: false,
+  };
+
+  // Main control: save_project with teams:[T,F] and leadTeam:F passes.
+  const sOld = linearScope(binding, target, 'handoff');
+  sOld.result('get_project', { query: record.id }, { ...record, teams: [{ id: team }, { id: otherTeam }], leadTeam: { id: otherTeam } });
+  assert.doesNotThrow(() => sOld.result('save_project', { id: project, name: 'Renamed' }, {
+    ...record, teams: [{ id: team }, { id: otherTeam }], leadTeam: { id: otherTeam },
+  }));
+
+  // Astra input: RetrieveEntities + UpdateProject with teams:[T,F] and leadTeam:F MUST pass!
+  const sNew = linearScope(binding, target, 'handoff');
+  assert.doesNotThrow(() => sNew.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [multiTeamProj] }));
+  assert.doesNotThrow(() => sNew.result('UpdateProject', { project: { id: project }, name: 'Renamed' }, multiTeamProj));
+  assert.equal(sNew.ready(), true);
+  // Outside parent observation with multi-team project + foreign leadTeam also passes.
+  assert.doesNotThrow(() => sNew.outside('UpdateProject', { project: { id: project }, name: 'Renamed' }, multiTeamProj));
+
+  // Negative controls: teams:[F] (missing T) and leadTeam:F without explicit teams STILL fail!
+  assert.throws(() => sNew.result('UpdateProject', { project: { id: project }, name: 'Bad' }, {
+    ...multiTeamProj, teams: [{ id: otherTeam }],
+  }));
+  assert.throws(() => sNew.result('UpdateProject', { project: { id: project }, name: 'Bad' }, {
+    id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url,
+    leadTeam: { id: otherTeam }, trashed: false,
+  }));
+});
+
+test('regression(astra-r4 P1.6): old get_document showing projectId P cannot clear pending Issue-parent move', () => {
+  const linear = 'mcp__linear__';
+  const docId = '00000000-0000-4000-a000-000000000461';
+  const docUrl = 'https://linear.app/test-space/document/r4-p16';
+  const newProj = { id: project, type: 'Project', entityName: 'Project', identifier: record.id, url: record.url, teams: [{ id: team }], trashed: false };
+  const newIssue = { id: issue, type: 'Issue', entityName: 'Issue', identifier: task.id, url: task.url, project: { id: project }, team: { id: team }, trashed: false };
+  const newDoc = { id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Project', id: project }, trashed: false };
+  const bundle = { binding, mode: 'work' };
+  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
+
+  // Astra input: UpdateDocument moves D to Issue I returning { type: 'Document', id: D } (pending Issue I).
+  // A later old get_document({ id: D }) -> { id: D, projectId: P, url: U } MUST fail and MUST NOT clear pending!
+  const sOldRead = linearScope(binding, target, 'handoff');
+  sOldRead.result('RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }, { entities: [newProj] });
+  sOldRead.result('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }, { entities: [newIssue] });
+  sOldRead.result('RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }, { entities: [newDoc] });
+  sOldRead.result('UpdateDocument', { document: { id: docId }, parent: { type: 'Issue', id: issue } }, { type: 'Document', id: docId });
+  assert.equal(sOldRead.ready(), false);
+  assert.throws(() => sOldRead.result('get_document', { id: docId }, { id: docId, projectId: project, url: docUrl }));
+  assert.equal(sOldRead.ready(), false, 'old get_document with projectId P must NOT clear pending Issue move');
+
+  // Same check via replay(..., { complete: true }): mixed journal with old get_document(projectId: P) fails.
+  const roleDef = {
+    tools: ['ToolSearch', linear + 'RetrieveEntities', linear + 'UpdateDocument', linear + 'get_document'],
+    optionalTools: [],
+  };
+  const rTools = new Set(roleDef.tools);
+  const rUse = (id, op, input) => ({ id, type: 'tool_use', name: linear + op, input, tools: rTools });
+  const baseEvents = [
+    { id: 'ts', type: 'tool_use', name: 'ToolSearch', input: { query: 'select:' + linear + 'RetrieveEntities' }, tools: rTools },
+    { type: 'tool_result', tool_use_id: 'ts', content: [{ type: 'tool_reference', tool_name: linear + 'RetrieveEntities' }] },
+    rUse('gp', 'RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }),
+    okRes('gp', { entities: [newProj] }),
+    rUse('gi', 'RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }),
+    okRes('gi', { entities: [newIssue] }),
+    rUse('gd', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }] }),
+    okRes('gd', { entities: [newDoc] }),
+    rUse('ud', 'UpdateDocument', { document: { id: docId }, parent: { type: 'Issue', id: issue } }),
+    okRes('ud', { type: 'Document', id: docId }),
+  ];
+  assert.throws(() => replay([
+    ...baseEvents,
+    rUse('gd-old', 'get_document', { id: docId }),
+    okRes('gd-old', { id: docId, projectId: project, url: docUrl }),
+  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
+
+  // Control 1: RetrieveEntities(Document) proving parent Issue I + url clears pending and completes replay.
+  assert.doesNotThrow(() => replay([
+    ...baseEvents,
+    rUse('gd-new', 'RetrieveEntities', { entities: [{ type: 'Document', id: docId }], selectByType: { Document: { url: true, parent: true } } }),
+    okRes('gd-new', { entities: [{ id: docId, type: 'Document', entityName: 'Document', url: docUrl, parent: { type: 'Issue', id: issue }, trashed: false }] }),
+  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
+
+  // Control 2: old get_document proving issueId I + url ALSO clears pending and completes replay.
+  assert.doesNotThrow(() => replay([
+    ...baseEvents,
+    rUse('gd-old-ok', 'get_document', { id: docId }),
+    okRes('gd-old-ok', { id: docId, projectId: null, issueId: issue, url: docUrl }),
+  ], { target, id: 'handoff', role: roleDef, bundle, complete: true }));
 });

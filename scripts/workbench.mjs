@@ -1306,12 +1306,13 @@ function matchesParentRead(event, target, events, binding) {
       return [binding.teamKey, binding.teamId].includes(ents[0].id);
     }
     if (event.name === 'mcp__linear__ListTeams') {
+      if (![binding.teamKey, binding.teamId].includes(event.input?.query)) return false;
       const payload = eventResultPayload(events, event.id);
       if (payload) {
         const list = Array.isArray(payload) ? payload : (payload.teams ?? payload.entities ?? payload.items ?? []);
         return Array.isArray(list) && list.some(item => item?.id === binding.teamId && item?.key === binding.teamKey);
       }
-      return !event.input?.query || [binding.teamKey, binding.teamId].includes(event.input.query);
+      return true;
     }
     return false;
   }

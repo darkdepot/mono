@@ -5129,3 +5129,67 @@ test('regression(astra-r3 #11): interleaved RetrieveEntities between UpdateProje
  });
  assert.equal(cleanPost.status,'passed',JSON.stringify(cleanPost));
 });
+
+test('regression(astra-r4 P1.2): new Project full content is compared only against content while short description is checked separately',t=>{
+ const h=newSetHarness(t,'mono-r4-p12-');
+
+ // Control (main parity): save_project({ id: P, description: 'clean' }) -> { uuid: P, id: 'P-Q-23', summary: 'short' } passes.
+ const f=fixture(t);
+ const oldProj={...f.project,id:'P-Q-23',description:'clean',summary:'short'};
+ f.save('project.json',oldProj);
+ f.page('comments','comments',[]);
+ f.request.expectedRecords=[{type:'project'}];
+ f.events.splice(0,f.events.length,
+  h.call('sp','mcp__monotest__save_project',{id:projectId,description:'clean'}),
+  h.res('sp',{uuid:projectId,id:'P-Q-23',summary:'short'}),
+  h.call('gp','mcp__monotest__get_project',{query:projectId}),
+  h.res('gp',oldProj),
+ );
+ f.flush();
+ const mainControl=verifyTextRecords(f.request);
+ assert.equal(mainControl.status,'passed',`main control: ${JSON.stringify(mainControl)}`);
+
+ // Astra input 1: UpdateProject replace with result returning only short description: 'short' (no content),
+ // followed by full RetrieveEntities + dump with content: 'clean', description: 'short' MUST pass!
+ const newReplace=h.run('new-replace-short-desc',{
+  proj:h.makeProj({content:'clean',description:'short'}),
+  events:[
+   h.call('up','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'replace',value:'clean'}]}),
+   h.res('up',{id:projectId,type:'Project',entityName:'Project',description:'short',trashed:false}),
+   h.call('rb','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{content:true,description:true}}}),
+   h.res('rb',{entities:[h.makeProj({content:'clean',description:'short'})]}),
+  ],
+ });
+ assert.equal(newReplace.status,'passed',`new replace: ${JSON.stringify(newReplace)}`);
+
+ // Astra input 2: UpdateProject patch + simultaneous short description: 'short' MUST ALSO pass!
+ const newPatchWithShort=h.run('new-patch-with-short-desc',{
+  proj:h.makeProj({content:'clean',description:'short'}),
+  events:[
+   h.call('up','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'patch',value:'@@ -1 +1 @@\n-old\n+clean'}],description:'short'}),
+   h.res('up',{id:projectId,type:'Project',entityName:'Project',description:'short',trashed:false}),
+   h.call('rb','mcp__monotest__RetrieveEntities',{entities:[{type:'Project',id:projectId}],selectByType:{Project:{content:true,description:true}}}),
+   h.res('rb',{entities:[h.makeProj({content:'clean',description:'short'})]}),
+  ],
+ });
+ assert.equal(newPatchWithShort.status,'passed',`new patch+short: ${JSON.stringify(newPatchWithShort)}`);
+
+ // Separate verification check: mismatched short description or mismatched content still fails!
+ const shortMismatch=h.run('short-desc-mismatch',{
+  proj:h.makeProj({content:'clean',description:'different'}),
+  events:[
+   h.call('up','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'replace',value:'clean'}],description:'short'}),
+   h.res('up',{id:projectId,type:'Project',entityName:'Project',description:'different',trashed:false}),
+  ],
+ });
+ assert.equal(shortMismatch.status,'failed',`short mismatch: ${JSON.stringify(shortMismatch)}`);
+
+ const contentMismatch=h.run('content-mismatch',{
+  proj:h.makeProj({content:'other',description:'short'}),
+  events:[
+   h.call('up','mcp__monotest__UpdateProject',{project:{id:projectId},content:[{type:'replace',value:'clean'}]}),
+   h.res('up',{id:projectId,type:'Project',entityName:'Project',content:'other',description:'short',trashed:false}),
+  ],
+ });
+ assert.equal(contentMismatch.status,'failed',`content mismatch: ${JSON.stringify(contentMismatch)}`);
+});

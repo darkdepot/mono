@@ -581,3 +581,34 @@ test('regression(astra-r1 #14): codex-gpt-rights-evidence linearTarget pins sing
   assert.equal(ok.updatedAt, '2026-12-22T01:00:00Z');
   assert.equal(ok.comments.length, 1);
 });
+
+test('regression(astra-r4 P1.1): create_project linearEffectKey normalizes addTeams/setTeams/teams into one team ID list', () => {
+  const teamA = '00000000-0000-4000-a000-000000000010';
+  const teamB = '00000000-0000-4000-a000-000000000011';
+  const projId = '00000000-0000-4000-a000-000000000012';
+
+  // Astra input: save_project({ name: 'X', addTeams: [T] }) and CreateProject({ name: 'X', teams: [{ id: T }] }) collide.
+  assert.equal(
+    linearEffectKey('mcp__linear__save_project', { name: 'X', addTeams: [teamA] }),
+    linearEffectKey('mcp__linear__CreateProject', { name: 'X', teams: [{ id: teamA }] }),
+  );
+  // setTeams on create also normalizes to the same team ID list (order-independent).
+  assert.equal(
+    linearEffectKey('mcp__linear__save_project', { name: 'X', setTeams: [teamB, teamA] }),
+    linearEffectKey('mcp__linear__CreateProject', { name: 'X', teams: [{ id: teamA }, { id: teamB }] }),
+  );
+  // Control: different team IDs or different project names stay distinct.
+  assert.notEqual(
+    linearEffectKey('mcp__linear__save_project', { name: 'X', addTeams: [teamA] }),
+    linearEffectKey('mcp__linear__CreateProject', { name: 'X', teams: [{ id: teamB }] }),
+  );
+  assert.notEqual(
+    linearEffectKey('mcp__linear__save_project', { name: 'X', addTeams: [teamA] }),
+    linearEffectKey('mcp__linear__CreateProject', { name: 'Y', teams: [{ id: teamA }] }),
+  );
+  // Control: on update_project, addTeams vs setTeams preserve distinct semantics.
+  assert.notEqual(
+    linearEffectKey('mcp__linear__save_project', { id: projId, addTeams: [teamA] }),
+    linearEffectKey('mcp__linear__save_project', { id: projId, setTeams: [teamA] }),
+  );
+});

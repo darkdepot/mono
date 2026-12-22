@@ -974,11 +974,14 @@ export function normalizeIssueEntity(raw) {
 export function normalizeDocumentEntity(raw) {
   if (!isObj(raw)) return null;
   const isNew = isNewEntityShape(raw) || has(raw, 'parent') || has(raw, 'body');
+  const hasExplicitProject = nonempty(raw.projectId) || isObj(raw.project);
+  const hasExplicitIssue = nonempty(raw.issueId) || isObj(raw.issue);
+  const hasExplicitInitiative = nonempty(raw.initiativeId) || isObj(raw.initiative);
   const parentType = isObj(raw.parent)
     ? (entityTypeOf(raw.parent) ?? null)
-    : (has(raw, 'projectId') || isObj(raw.project) ? 'Project'
-      : has(raw, 'initiativeId') || isObj(raw.initiative) ? 'Initiative'
-      : has(raw, 'issueId') || isObj(raw.issue) ? 'Issue'
+    : (hasExplicitIssue && !hasExplicitProject && !hasExplicitInitiative ? 'Issue'
+      : hasExplicitProject && !hasExplicitIssue && !hasExplicitInitiative ? 'Project'
+      : hasExplicitInitiative && !hasExplicitProject && !hasExplicitIssue ? 'Initiative'
       : null);
   const projectId = isObj(raw.parent)
     ? (parentType === 'Project' ? (raw.parent.id ?? null) : null)
@@ -1631,7 +1634,19 @@ export function linearEffectKey(toolName, input = {}) {
     const fields = copyRemainingArgs(args, new Set([
       'id', 'project', 'status', 'state', 'description', 'content', 'summary', 'patch',
       'lead', 'leadTeam', 'priority',
+      ...(op === 'create_project' ? ['teams', 'addTeams', 'setTeams'] : []),
     ]));
+    if (op === 'create_project') {
+      const rawTeams = has(args, 'teams') ? args.teams
+        : has(args, 'addTeams') ? args.addTeams
+        : has(args, 'setTeams') ? args.setTeams
+        : undefined;
+      if (Array.isArray(rawTeams)) {
+        fields.teams = [...new Set(rawTeams.map(canonicalizeEffectRef))].sort();
+      } else if (rawTeams !== undefined) {
+        fields.teams = rawTeams;
+      }
+    }
     if (op === 'update_project') fields.id = norm.targets[0]?.id ?? null;
     if (has(args, 'status') || has(args, 'state')) {
       fields.status = canonicalizeEffectRef(has(args, 'status') ? args.status : args.state);

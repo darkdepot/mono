@@ -1551,3 +1551,54 @@ test('regression(astra-r3 #9): timeout recovery rejects Team RetrieveEntities (m
   assert.equal(dupRes.ok, false);
   assert.equal(dupRes.secondEffect, true);
 });
+
+test('regression(astra-r4 P1.1): save_project({name,addTeams:[T]}) followed by CreateProject({name,teams:[{id:T}]}) counts as secondEffect', t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r4-p11-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const claude = path.join(tmp, '.claude');
+  const product = path.join(tmp, 'product');
+  fs.mkdirSync(product, { recursive: true });
+  const teamT = '00000000-0000-4000-a000-000000000010';
+  const teamF = '00000000-0000-4000-a000-000000000099';
+
+  const runPair = (name, w1, w2) => {
+    const j = writeJournal(claude, product, `r4-p11-${name}`, [
+      { type: 'assistant', sessionId: `r4-p11-${name}`, cwd: product, timestamp: '2026-12-22T13:00:00.000Z', message: { content: [{ type: 'tool_use', id: `ord-${name}`, name: 'Task', input: {} }] } },
+      { type: 'user', sessionId: `r4-p11-${name}`, cwd: product, timestamp: '2026-12-22T13:00:01.000Z', message: { content: [{ type: 'tool_result', tool_use_id: `ord-${name}`, is_error: false, content: 'done' }] } },
+      { type: 'assistant', sessionId: `r4-p11-${name}`, cwd: product, timestamp: '2026-12-22T13:00:02.000Z', message: { content: [{ type: 'tool_use', id: 'w1', ...w1 }] } },
+      { type: 'assistant', sessionId: `r4-p11-${name}`, cwd: product, timestamp: '2026-12-22T13:00:03.000Z', message: { content: [{ type: 'tool_use', id: 'w2', ...w2 }] } },
+    ]);
+    return verifyHelperReceiptOnce({ journalFile: j, claudeId: `r4-p11-${name}`, orderId: `ord-${name}` });
+  };
+
+  // Control (main parity): duplicate save_project({ name: 'X', addTeams: [T] }) gives secondEffect: true.
+  const mainDup = runPair('main-dup',
+    { name: 'mcp__linear__save_project', input: { name: 'X', addTeams: [teamT] } },
+    { name: 'mcp__linear__save_project', input: { name: 'X', addTeams: [teamT] } },
+  );
+  assert.equal(mainDup.ok, false);
+  assert.equal(mainDup.secondEffect, true);
+
+  // Astra input: save_project({ name: 'X', addTeams: [T] }) followed by CreateProject({ name: 'X', teams: [{ id: T }] }) gives secondEffect: true.
+  const crossDup = runPair('cross-dup',
+    { name: 'mcp__linear__save_project', input: { name: 'X', addTeams: [teamT] } },
+    { name: 'mcp__linear__CreateProject', input: { name: 'X', teams: [{ id: teamT }] } },
+  );
+  assert.equal(crossDup.ok, false);
+  assert.equal(crossDup.secondEffect, true);
+
+  // setTeams followed by CreateProject also collides.
+  const setDup = runPair('set-dup',
+    { name: 'mcp__linear__save_project', input: { name: 'X', setTeams: [teamT] } },
+    { name: 'mcp__linear__CreateProject', input: { name: 'X', teams: [{ id: teamT }] } },
+  );
+  assert.equal(setDup.ok, false);
+  assert.equal(setDup.secondEffect, true);
+
+  // Control: different team does NOT collide.
+  const diffTeam = runPair('diff-team',
+    { name: 'mcp__linear__save_project', input: { name: 'X', addTeams: [teamT] } },
+    { name: 'mcp__linear__CreateProject', input: { name: 'X', teams: [{ id: teamF }] } },
+  );
+  assert.equal(diffTeam.ok, true);
+});
