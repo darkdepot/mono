@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import {
+  WORKBENCH_ISSUE_OPS,
   WORKBENCH_LINEAR_WRITE_TOOLS,
   WORKBENCH_PROBE_OPS,
   WORKBENCH_PROJECT_READ_OPS,
@@ -59,6 +60,16 @@ const projectGuide = project => `В Workbench используй только в
 const creationGuide = ({ teamKey, teamId, workspace }) => `Если проекта ещё нет, сначала вызови ToolSearch({"query":"select:mcp__linear__get_team"}) (или select:mcp__linear__RetrieveEntities / select:mcp__linear__ListTeams).
 Дождись успешного ответа и только затем проверь get_team({"query":"${teamKey}"}) или RetrieveEntities({"entities":[{"type":"Team","id":"${teamKey}"}],"selectByType":{"Team":{"key":true,"name":true,"url":true,"retired":true}}}) (либо ListTeams({"query":"${teamKey}"})), ключ ${teamKey} и UUID
 ${teamId} в ${workspace}. Для создания передай только этот UUID в addTeams (или teams в CreateProject).`;
+const issueGuide = ({ teamKey, teamId, workspace }) => `В Workbench используй только встроенное подключение mcp__linear__.
+Для создания новой самостоятельной задачи (цель {"create":true,"projectId":null}) сначала вызови ToolSearch({"query":"select:mcp__linear__get_team"}) (или select:mcp__linear__RetrieveEntities / select:mcp__linear__ListTeams).
+Дождись успешного ответа и только затем проверь get_team({"query":"${teamKey}"}) или RetrieveEntities({"entities":[{"type":"Team","id":"${teamKey}"}],"selectByType":{"Team":{"key":true,"name":true,"url":true,"retired":true}}}) (либо ListTeams({"query":"${teamKey}"})), ключ ${teamKey} и UUID ${teamId} в ${workspace}.
+До сверки не выполняй никаких других действий. Не запускай эти шаги параллельно.
+Создай ровно одну задачу (save_issue без id или CreateIssue) в команде ${teamId} и БЕЗ проекта (project не передавай или null). Не создавай вторую задачу, проект или документ.
+Сразу после создания (или если ответ UpdateIssue не вернул url, identifier или project: null) перечитай задачу по возвращённому UUID через get_issue или RetrieveEntities({"entities":[{"type":"Issue","id":"<uuid>"}],"selectByType":{"Issue":{"identifier":true,"title":true,"project":true,"team":true,"url":true,"description":true}}}) и сверь ключ задачи, команду ${teamId}, пространство ${workspace} и project: null.
+Явно выведи ключ и UUID созданной задачи в ответе оркестратору, чтобы он передал их оператору для регистрации в targets.standaloneIssueIds (до регистрации Delivery/dispatch и другие роли откажут задаче).
+Для уже зарегистрированной самостоятельной задачи (projectId: null) сначала вызови ToolSearch({"query":"select:mcp__linear__get_issue"}) (или select:mcp__linear__RetrieveEntities), затем прочитай задачу по ключу через get_issue или RetrieveEntities с тем же selectByType {"Issue":{"identifier":true,"title":true,"project":true,"team":true,"url":true,"description":true}} и сверь uuid, команду ${teamId}, пространство ${workspace} и project: null.
+Для статусов команды в новом наборе используй RetrieveEntities с selectByType {"Team":{"issueStates":true,"key":true,"name":true}}, для комментариев задачи — list_comments или RetrieveEntities с selectByType {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":true}}.
+Прикрепление к проекту и чужие задачи запрещены. После отказа или потери ответа сверь состояние чтением без повторного создания.`;
 const qaGuide = `На первом вызове только подтверди готовность. launch.id обозначает запуск.
 В обычном режиме, получив полное задание, до работы вызови mcp__linear__get_issue или mcp__linear__RetrieveEntities с selectByType {"Issue":{"identifier":true,"project":true,"team":true,"url":true,"description":true,"attachments":true,"comments":true}} по ключу задачи из launch.issue.
 Сверь привязку (id/identifier, uuid, project, team, url) с поручением, затем перечитай задачу по возвращённому uuid с тем же selectByType и проверь ту же привязку.
@@ -132,6 +143,7 @@ function rules(connectors, mode) {
     },
     builder: ['Read'],
     qa: probe ? ['Read'] : [...local, 'ToolSearch', ...mcp('linear', QA_LINEAR_TOOLS)],
+    issue: probe ? ['Read'] : [...local, 'ToolSearch', ...mcp('linear', toolsForOps(WORKBENCH_ISSUE_OPS))],
   };
 }
 
@@ -285,6 +297,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     add(stage, role, source, tools, guide, helpers);
   }
   add('qa', 'qa', templates.qa, policy.qa, mode === 'probe' ? 'Прочитай только своё определение.' : qaGuide);
+  add('issue', 'stage-handoff', issueTemplate, policy.issue, mode === 'probe' ? 'Прочитай только своё определение.' : issueGuide(binding));
   // U12 local verification Handoff role: zero Linear write tools, explicit disallowedTools,
   // same model/effort as stage-handoff, available on BOTH probe and work publications for all U27 test IDs.
   add(
@@ -332,6 +345,17 @@ description: Проверяет переданный текст PRD для Disco
 Прочитай переданный целиком PRD по правилам строителя Discovery. Автора спросить нельзя.
 Назови только вопросы, где пришлось бы гадать и неверная догадка изменит решение.
 Укажи причину, важные вопросы поставь первыми. Если таких нет, ответь «важного не осталось».
+`;
+
+const issueTemplate = `---
+description: Готовит самостоятельную задачу без проекта по mono:issue и записывает подтверждённые решения в Linear.
+---
+
+Выполни \`skills/issue/SKILL.md\` по заданию оркестратора. Работаешь только с одной самостоятельной задачей без Project, PRD и Tech Spec.
+Тот же разговор: последнее сообщение хода это короткий итог до 120 слов, позиция и один вопрос текстом.
+Обычную задачу утверждает владелец по показанному тексту и вопросу со строкой «Решение владельца: …» в Linear.
+Для мелкой починки из подтверждённого отчёта тестировщика или неопасной находки ревью, ушедшей наследником, прими решение оркестратора по постоянному разрешению по правилам mono:issue.
+Сам пиши записи Linear и читай обратно. Следующий этап не начинай и не порождай; к проекту задачу не прикрепляй.
 `;
 
 if (isMain(import.meta.url)) {

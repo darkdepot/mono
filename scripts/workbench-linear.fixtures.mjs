@@ -1938,3 +1938,324 @@ test('live default RetrieveEntities shape gives actionable selectByType refusal,
     /selectByType\.Document\.url/,
   );
 });
+
+test('standalone issue creating mode (mono:issue): old & new tool sets, #714 parity & pending read-back, and targets registration gate', () => {
+  const other = '00000000-0000-4000-a000-000000000003';
+  const newUuid = '00000000-0000-4000-a000-000000000099';
+  const commentId = '00000000-0000-4000-a000-000000000098';
+  const replyId = '00000000-0000-4000-a000-000000000097';
+  const createTarget = { create: true, projectId: null };
+  const scoped = { ...binding, targets: { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] } };
+
+  // 1. Role & target admission matrix.
+  for (const denied of ['idea', 'idea-linear-scout', 'handoff', 'qa', 'research', 'discovery', 'tech-evaluation']) {
+    assert.throws(() => linearScope(scoped, createTarget, denied), /цель Linear/, `creatingIssue denied for ${denied}`);
+  }
+  assert.throws(() => linearScope(scoped, { create: true, projectId: null, initiativeId: issue }, 'issue'));
+  assert.throws(() => linearScope(scoped, { create: true, projectId: null, issue: 'Q-99' }, 'issue'));
+  assert.throws(() => linearScope(scoped, { create: true }, 'issue'));
+  assert.throws(() => linearScope(scoped, target, 'issue'));
+  assert.throws(() => linearScope(scoped, { issue: 'Q-99', issueId: newUuid, projectId: null }, 'issue'), /цель не зарегистрирована за продуктом/);
+  assert.doesNotThrow(() => linearScope(scoped, createTarget, 'issue'));
+  assert.doesNotThrow(() => linearScope(scoped, createTarget, 'orchestrator'));
+
+  // 2. Old tool set: get_team -> save_issue (once, own team, no project) -> UUID get_issue read-back -> own comments/updates.
+  for (const omitProjectInCreate of [false, true]) {
+    const s = linearScope(scoped, createTarget, 'issue');
+    assert.equal(s.initial(), 'get_team');
+    assert.throws(() => s.check('save_issue', { team, title: 'Too early' }), /создание не подтверждено/);
+    assert.throws(() => s.result('get_team', { query: 'Q' }, { id: team, key: 'WRONG' }));
+    assert.throws(() => s.result('get_team', { query: 'Q' }, { id: other, key: 'Q' }));
+    s.check('get_team', { query: 'Q' });
+    s.result('get_team', { query: 'Q' }, { id: team, key: 'Q' });
+    assert.equal(s.ready(), true);
+
+    // Reference read of an existing issue before create works without conferring write rights and records it as foreign.
+    assert.equal(s.reference('get_issue', { id: task.id }), true);
+    s.outside('get_issue', { id: task.id }, { ...task, projectId: null });
+    // Tools outside WORKBENCH_ISSUE_OPS are rejected by #714's roleAllowsLinearTool (and never bypass via reference()).
+    for (const [op, args] of [
+      ['get_project', { query: record.id }],
+      ['list_projects', { team }],
+      ['get_document', { id: other }],
+      ['list_documents', { project }],
+    ]) {
+      assert.equal(s.reference(op, args), false, `reference false for ${op}`);
+      assert.throws(() => s.check(op, args), /операция Linear не разрешена/, `check ${op}`);
+    }
+
+    // Wrong team, any non-null project, foreign issue links, and project creation are refused.
+    for (const [op, args] of [
+      ['save_issue', { team: other, title: 'Wrong team' }],
+      ['save_issue', { team: 'Q', title: 'Key not UUID' }],
+      ['save_issue', { team, project, title: 'With project' }],
+      ['save_issue', { team, project: '', title: 'Empty string project' }],
+      ['save_issue', { team, title: 'With parent', parentId: issue }],
+      ['save_issue', { team, title: 'With rel', blockedBy: [issue] }],
+      ['save_project', { name: 'Not allowed', addTeams: [team] }],
+      ['CreateProject', { name: 'Not allowed', teams: [{ id: team }] }],
+    ]) {
+      assert.throws(() => s.check(op, args), /цель Linear|неподтверждённый аргумент|создание|операция Linear/, op);
+    }
+
+    // Valid single create (with omitted project or project: null; parity preserves standard save_issue fields like delegate).
+    const createArgs = omitProjectInCreate
+      ? { team, title: 'Standalone fix', description: '# Fix', assignee: 'me', delegate: other }
+      : { team, project: null, title: 'Standalone fix', description: '# Fix' };
+    s.check('save_issue', createArgs);
+    // Second create is immediately refused even before result.
+    assert.throws(() => s.check('save_issue', { team, title: 'Second' }), /создание не подтверждено или уже начато/);
+
+    const createdRecord = {
+      id: 'Q-99', uuid: newUuid, url: 'https://linear.app/test-space/issue/Q-99',
+      teamId: team, ...(omitProjectInCreate ? {} : { projectId: null }),
+    };
+    // Bad create results (with project, wrong team, wrong workspace, or existing observed UUID) are rejected.
+    for (const bad of [
+      { ...createdRecord, projectId: project },
+      { ...createdRecord, project: { id: project } },
+      { ...createdRecord, team: { id: other } },
+      { ...createdRecord, url: 'https://linear.app/other/issue/Q-99' },
+      { ...createdRecord, id: task.id, uuid: issue },
+    ]) {
+      assert.throws(() => s.result('save_issue', createArgs, bad));
+    }
+    s.result('save_issue', createArgs, createdRecord);
+    assert.equal(s.initial(), 'get_issue');
+    assert.equal(s.ready(), false);
+
+    // Before UUID read-back: writes, key-only read-back, and wrong-UUID read-back are refused.
+    assert.throws(() => s.check('save_comment', { issueId: newUuid, body: 'early' }), /Перечитайте созданную задачу/);
+    assert.throws(() => s.check('save_issue', { id: newUuid, addLabels: ['issue-only'] }), /Перечитайте созданную задачу/);
+    assert.throws(() => s.check('get_issue', { id: 'Q-99' }));
+    assert.throws(() => s.check('get_issue', { id: issue }));
+
+    // UUID read-back validates null project, team, workspace, and key.
+    s.check('get_issue', { id: newUuid });
+    const fullStandalone = { id: 'Q-99', uuid: newUuid, url: 'https://linear.app/test-space/issue/Q-99', projectId: null, teamId: team };
+    for (const badRead of [
+      { ...fullStandalone, projectId: project },
+      { ...fullStandalone, projectId: undefined },
+      { ...fullStandalone, teamId: other },
+      { ...fullStandalone, id: 'Q-100' },
+      { ...fullStandalone, url: 'https://linear.app/elsewhere/issue/Q-99' },
+    ]) {
+      assert.throws(() => s.result('get_issue', { id: newUuid }, badRead));
+    }
+    s.result('get_issue', { id: newUuid }, fullStandalone);
+    assert.equal(s.ready(), true);
+    assert.equal(s.assignedIssue(), true);
+    assert.deepEqual(s.target(), { issue: 'Q-99', issueId: newUuid, projectId: null });
+
+    // Post read-back in same session: top-level comment, label/body update, and read-comment edit/reply on newUuid work;
+    // second create, unread comment edit, project attachment, and foreign issues are refused.
+    s.check('save_comment', { issueId: newUuid, body: 'Owner approval' });
+    s.result('save_comment', { issueId: newUuid, body: 'Owner approval' }, { id: commentId, issueId: newUuid, parentId: null, body: 'Owner approval' });
+    assert.throws(() => s.check('save_comment', { id: commentId, body: 'Edit before list_comments' }));
+    s.check('list_comments', { issueId: newUuid });
+    s.result('list_comments', { issueId: newUuid }, { comments: [{ id: commentId, body: 'Owner approval', parentId: null }], hasNextPage: false });
+    s.check('save_comment', { id: commentId, body: 'Edited after list_comments' });
+    s.result('save_comment', { id: commentId, body: 'Edited after list_comments' }, { id: commentId, issueId: newUuid, parentId: null, body: 'Edited after list_comments' });
+    s.check('save_comment', { issueId: newUuid, parentId: commentId, body: 'Reply after list_comments' });
+    s.result('save_comment', { issueId: newUuid, parentId: commentId, body: 'Reply after list_comments' }, { id: replyId, issueId: newUuid, parentId: commentId, body: 'Reply after list_comments' });
+    s.check('save_issue', { id: newUuid, addLabels: ['issue-only'], description: '# Updated' });
+    s.result('save_issue', { id: newUuid, addLabels: ['issue-only'], description: '# Updated' }, fullStandalone);
+    for (const [op, args] of [
+      ['save_issue', { team, title: 'Second after confirm' }],
+      ['save_issue', { id: issue, title: 'Foreign issue' }],
+      ['save_issue', { id: newUuid, project }],
+      ['save_issue', { id: newUuid, team: other }],
+      ['save_issue', { id: newUuid, parentId: issue }],
+      ['save_comment', { issueId: issue, body: 'Foreign comment' }],
+      ['save_comment', { projectId: project, body: 'Project disallowed' }],
+      ['save_document', { issue: newUuid, title: 'No docs' }],
+      ['create_issue_label', { teamId: team, name: 'No label create' }],
+    ]) {
+      assert.throws(() => s.check(op, args), /цель Linear|неподтверждённый аргумент|создание|операция Linear/, `${op} post-confirm`);
+    }
+  }
+
+  // 3. New tool set: RetrieveEntities(Team) & ListTeams -> CreateIssue (including minimal result -> pending) -> RetrieveEntities(Issue UUID) -> PostComment / EditComment / UpdateIssue.
+  const newStandalone = {
+    id: newUuid, type: 'Issue', entityName: 'Issue', identifier: 'Q-99',
+    url: 'https://linear.app/test-space/issue/Q-99',
+    title: 'Standalone fix', project: null, team: { id: team }, trashed: false,
+  };
+  for (const [readTeam, minimalCreateRes] of [
+    [s => {
+      s.check('RetrieveEntities', { entities: [{ type: 'Team', id: 'Q' }], selectByType: { Team: { key: true, name: true, url: true, retired: true } } });
+      s.result('RetrieveEntities', { entities: [{ type: 'Team', id: 'Q' }], selectByType: { Team: { key: true, name: true, url: true, retired: true } } },
+        { entities: [{ id: team, key: 'Q', name: 'Q Team', entityName: 'Team' }] });
+    }, true],
+    [s => {
+      assert.throws(() => s.check('ListTeams', {}));
+      s.check('ListTeams', { query: 'Q' });
+      s.result('ListTeams', { query: 'Q' }, { teams: [{ id: team, key: 'Q', name: 'Q Team' }] });
+    }, false],
+  ]) {
+    const s = linearScope(scoped, createTarget, 'issue');
+    assert.throws(() => s.check('CreateIssue', { title: 'Too early', team: { id: team } }), /создание не подтверждено/);
+    readTeam(s);
+
+    // #714 shared per-role RetrieveEntities / SearchEntities restrictions (no reference bypass).
+    for (const [op, args] of [
+      ['RetrieveEntities', { entities: [{ type: 'Project', id: record.id }] }],
+      ['RetrieveEntities', { entities: [{ type: 'Document', id: other }] }],
+      ['RetrieveEntities', { entities: [{ type: 'Initiative', id: other }] }],
+      ['RetrieveEntities', { entities: [{ type: 'Notification', id: other }] }],
+      ['RetrieveEntities', { entities: [{ type: 'LocalCodingWorker', id: other }] }],
+      ['RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }], selectByType: { Project: { name: true } } }],
+      ['SearchEntities', { entityType: 'Combined', queries: ['fix'] }],
+      ['SearchEntities', { entityType: 'Project', queries: ['demo'] }],
+      ['SearchEntities', { entityType: 'Document', queries: ['prd'] }],
+      ['SearchEntities', { entityType: 'Team', queries: ['Q'] }],
+      ['SearchEntities', { queries: ['missing type'] }],
+      ['SearchEntities', { entityType: 'Issue', queries: ['fix'], selectByType: { Project: { name: true } } }],
+    ]) {
+      assert.equal(s.reference(op, args), false, `new reference false ${op}`);
+      assert.throws(() => s.check(op, args), /тип сущности Linear не разрешён|сначала подтвердите/, `new check ${op}`);
+    }
+    // Allowed reference reads & status-catalog read work before creation without granting write access.
+    assert.doesNotThrow(() => s.check('RetrieveEntities', {
+      entities: [{ type: 'Team', id: team }],
+      selectByType: { Team: { issueStates: true, key: true, name: true } },
+    }));
+    assert.equal(s.reference('SearchEntities', { entityType: 'Issue', queries: ['fix'] }), true);
+    assert.equal(s.reference('RetrieveEntities', { entities: [{ type: 'User', id: 'me' }] }), true);
+    assert.equal(s.reference('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] }), true);
+    s.outside('RetrieveEntities', { entities: [{ type: 'Issue', id: task.id }] },
+      { entities: [{ id: issue, identifier: task.id, url: task.url, entityName: 'Issue', project: null, team: { id: team }, trashed: false }] });
+
+    // CreateIssue rejects foreign team, key-only team, project, and foreign parent/relationships (parity with old save_issue).
+    for (const badArgs of [
+      { title: 'Wrong team', team: { id: other } },
+      { title: 'Key team', team: { key: 'Q' } },
+      { title: 'With project', team: { id: team }, project: { id: project } },
+      { title: 'With string project', team: { id: team }, project },
+      { title: 'With parent', team: { id: team }, parent: { id: issue } },
+      { title: 'With relations', team: { id: team }, relationships: [{ isRelatedTo: issue }] },
+    ]) {
+      assert.throws(() => s.check('CreateIssue', badArgs), /цель Linear|неподтверждённый аргумент/);
+    }
+
+    const createArgs = { title: 'Standalone fix', description: '# Fix', team: { id: team }, delegate: { id: other } };
+    s.check('CreateIssue', createArgs);
+    assert.throws(() => s.check('CreateIssue', { title: 'Second', team: { id: team } }), /создание не подтверждено или уже начато/);
+
+    // #714 shared unwrapSingleEntity + normalizeIssueEntity reject wrong/ambiguous envelopes, trashed, project, wrong team, observed existing UUID.
+    for (const badRes of [
+      { document: { id: newUuid, identifier: 'Q-99', entityName: 'Document', team: { id: team } } },
+      { issue: { id: newUuid, identifier: 'Q-99', entityName: 'Issue' }, document: { id: other, entityName: 'Document' } },
+      { id: newUuid, identifier: 'Q-99', entityName: 'Document', team: { id: team } },
+      { id: newUuid, identifier: 'Q-99', entityName: 'Issue', trashed: true, team: { id: team } },
+      { id: newUuid, identifier: 'Q-99', entityName: 'Issue', project: { id: project }, team: { id: team } },
+      { id: newUuid, identifier: 'Q-99', entityName: 'Issue', team: { id: other } },
+      { id: issue, identifier: task.id, entityName: 'Issue', team: { id: team } },
+    ]) {
+      assert.throws(() => s.result('CreateIssue', createArgs, badRes));
+    }
+    // Parity rule: a minimal CreateIssue response omitting identifier/url/project/team is ACCEPTED and marked pending until UUID read-back.
+    const createResponse = minimalCreateRes
+      ? { id: newUuid }
+      : { issue: { id: newUuid, identifier: 'Q-99', entityName: 'Issue', team: { id: team } } };
+    s.result('CreateIssue', createArgs, createResponse);
+    assert.equal(s.ready(), false);
+
+    // Early writes & key-only read-back refused.
+    assert.throws(() => s.check('PostComment', { body: 'early', target: { type: 'Issue', id: newUuid } }), /Перечитайте созданную задачу/);
+    assert.throws(() => s.check('UpdateIssue', { issue: { id: newUuid }, title: 'early' }), /Перечитайте созданную задачу/);
+    assert.throws(() => s.check('RetrieveEntities', { entities: [{ type: 'Issue', id: 'Q-99' }] }));
+    assert.throws(() => s.check('RetrieveEntities', { entities: [{ type: 'Issue', id: issue }] }));
+
+    // UUID read-back validates explicit null project, url, team, not trashed, and identifier, with actionable selectByType refusals.
+    const readArgs = {
+      entities: [{ type: 'Issue', id: newUuid }],
+      selectByType: { Issue: { identifier: true, title: true, project: true, team: true, url: true, description: true } },
+    };
+    s.check('RetrieveEntities', readArgs);
+    assert.throws(() => s.result('RetrieveEntities', readArgs, {
+      entities: [{ id: newUuid, type: 'Issue', entityName: 'Issue', identifier: 'Q-99', team: { id: team }, trashed: false }],
+    }), /selectByType\.Issue\.url\/project/);
+    for (const badEntity of [
+      { ...newStandalone, project: { id: project } },
+      { ...newStandalone, team: { id: other } },
+      { ...newStandalone, trashed: true },
+      ...(minimalCreateRes ? [] : [{ ...newStandalone, identifier: 'Q-100' }]),
+    ]) {
+      assert.throws(() => s.result('RetrieveEntities', readArgs, { entities: [badEntity] }));
+    }
+    s.result('RetrieveEntities', readArgs, { entities: [newStandalone] });
+    assert.equal(s.ready(), true);
+    assert.deepEqual(s.target(), { issue: 'Q-99', issueId: newUuid, projectId: null });
+
+    // Team issueStates catalog read works after confirm, while bare Team read is refused (#714 parity).
+    assert.doesNotThrow(() => s.check('RetrieveEntities', {
+      entities: [{ type: 'Team', id: team }],
+      selectByType: { Team: { issueStates: true, key: true, name: true } },
+    }));
+    assert.throws(() => s.check('RetrieveEntities', { entities: [{ type: 'Team', id: team }] }), /цель Linear/);
+
+    // Post read-back: PostComment, EditComment (after reading comments), and UpdateIssue (including minimal result -> pending -> read-back) match old-set parity.
+    const postArgs = { body: 'Owner approval', target: { type: 'Issue', id: newUuid } };
+    s.check('PostComment', postArgs);
+    for (const badCommentRes of [
+      { document: { id: commentId, body: 'wrong wrapper' } },
+      { id: commentId, body: 'ok', parentId: other },
+      { id: commentId, body: 'ok', projectId: project },
+      { id: commentId, body: 'ok', issueId: other },
+      { id: commentId, body: 'ok', trashed: true },
+    ]) {
+      assert.throws(() => s.result('PostComment', postArgs, badCommentRes));
+    }
+    s.result('PostComment', postArgs, { comment: { id: commentId, issueId: newUuid, parentId: null, body: 'Owner approval' } });
+    // EditComment & reply require reading the comment first (same as old save_comment).
+    assert.throws(() => s.check('EditComment', { comment: { id: commentId }, body: 'before read' }));
+    assert.throws(() => s.check('PostComment', { body: 'reply before read', target: { type: 'Comment', id: commentId } }));
+    const commentReadArgs = {
+      entities: [{ type: 'Issue', id: newUuid }],
+      selectByType: { Issue: { identifier: true, project: true, team: true, url: true, comments: true } },
+    };
+    s.check('RetrieveEntities', commentReadArgs);
+    s.result('RetrieveEntities', commentReadArgs, { entities: [{ ...newStandalone, comments: [{ id: commentId, body: 'Owner approval', parentId: null }] }] });
+    s.check('EditComment', { comment: { id: commentId }, body: 'Owner approval updated' });
+    s.result('EditComment', { comment: { id: commentId }, body: 'Owner approval updated' }, { id: commentId, body: 'Owner approval updated' });
+    s.check('PostComment', { body: 'Reply ok', target: { type: 'Comment', id: commentId } });
+    s.result('PostComment', { body: 'Reply ok', target: { type: 'Comment', id: commentId } }, { id: replyId, parentId: commentId, body: 'Reply ok' });
+
+    // Minimal UpdateIssue response (missing url/project) enters pending until UUID read-back rather than rejecting the call.
+    const updateArgs = { issue: { id: newUuid }, labels: [{ type: 'add', labels: [{ name: 'issue-only' }] }] };
+    s.check('UpdateIssue', updateArgs);
+    s.result('UpdateIssue', updateArgs, { id: newUuid });
+    assert.equal(s.ready(), false);
+    assert.throws(() => s.check('PostComment', { body: 'while pending', target: { type: 'Issue', id: newUuid } }), /Перечитайте созданную задачу/);
+    s.check('RetrieveEntities', readArgs);
+    s.result('RetrieveEntities', readArgs, { entities: [newStandalone] });
+    assert.equal(s.ready(), true);
+
+    for (const [op, args] of [
+      ['CreateIssue', { title: 'Second', team: { id: team } }],
+      ['PostComment', { body: 'foreign', target: { type: 'Issue', id: issue } }],
+      ['PostComment', { body: 'project', target: { type: 'Project', id: project } }],
+      ['UpdateIssue', { issue: { id: newUuid }, project: { id: project } }],
+      ['UpdateIssue', { issue: { id: newUuid }, parent: { id: issue } }],
+      ['UpdateIssue', { issue: { id: newUuid }, team: { id: other } }],
+      ['UpdateIssue', { issue: { id: issue }, title: 'foreign' }],
+      ['CreateDocument', { title: 'no', content: 'no', parent: { type: 'Issue', id: newUuid } }],
+    ]) {
+      assert.throws(() => s.check(op, args), /цель Linear|неподтверждённый аргумент|создание|операция Linear/, `new post-confirm ${op}`);
+    }
+  }
+
+  // 4. Post-create registration gate: unregistered standalone issue is refused by all roles; after registration, orchestrator/qa/issue are allowed, handoff stays refused.
+  const createdTarget = { issue: 'Q-99', issueId: newUuid, projectId: null };
+  for (const role of ['orchestrator', 'qa', 'issue', 'handoff']) {
+    assert.throws(() => linearScope(scoped, createdTarget, role), /цель не зарегистрирована за продуктом|цель Linear/, `pre-registration ${role}`);
+  }
+  const registered = { ...binding, targets: { projectIds: [project], standaloneIssueIds: [newUuid], initiativeIds: [] } };
+  for (const role of ['orchestrator', 'qa', 'issue']) {
+    const s = linearScope(registered, createdTarget, role);
+    s.result('RetrieveEntities', { entities: [{ type: 'Issue', id: 'Q-99' }] }, { entities: [newStandalone] });
+    assert.equal(s.assignedIssue(), true);
+  }
+  assert.throws(() => linearScope(registered, createdTarget, 'handoff'), /цель Linear/);
+});

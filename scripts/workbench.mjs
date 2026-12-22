@@ -832,21 +832,34 @@ function parentScope(ctx, events, order, caller, requireIssue = false) {
     need(Boolean(assigned) && isDeepStrictEqual(order.target, assigned), 'другая цель приватной пробы');
   }
   if (order.target?.create) {
+    const creatingIssue = order.target.projectId === null;
     for (const call of events) {
-      if (!['Agent', 'Task'].includes(call.name) || !call.input?.subagent_type?.endsWith('-idea') ||
+      if (!['Agent', 'Task'].includes(call.name) ||
+          !call.input?.subagent_type?.endsWith(creatingIssue ? '-issue' : '-idea') ||
           !call.input.prompt?.includes(marker)) continue;
       const previous = orderFrom(call);
-      if (!previous.target?.create) continue;
-      need(caller && sameOrder(previous, order), 'создание уже поручено. Сверьте проект без повторного создания');
-      const idea = child(ctx, caller, ctx.bundle.roles.idea.name, 1);
-      need(idea.meta.toolUseId === call.id && !idea.log.events.some(e => ['mcp__linear__save_project', 'mcp__linear__CreateProject'].includes(e.name)),
-        'создание уже начато. Сверьте проект без повтора');
-      const finished = inspect(ctx, caller, idea.role.name);
-      need(sameOrder({ target: finished.target, read: previous.read }, order), 'другое поручение Idea');
+      if (!previous.target?.create || (previous.target.projectId === null) !== creatingIssue) continue;
+      need(caller && sameOrder(previous, order), creatingIssue
+        ? 'создание уже поручено. Сверьте задачу без повторного создания'
+        : 'создание уже поручено. Сверьте проект без повторного создания');
+      const roleName = creatingIssue ? ctx.bundle.roles.issue.name : ctx.bundle.roles.idea.name;
+      const stageChild = child(ctx, caller, roleName, 1);
+      if (creatingIssue) {
+        need(stageChild.meta.toolUseId === call.id, 'создание уже поручено. Сверьте задачу без повторного создания');
+        const finished = inspect(ctx, caller, stageChild.role.name);
+        need(isDeepStrictEqual({ target: finished.target, read: previous.read }, order), 'другое поручение Issue');
+      } else {
+        need(stageChild.meta.toolUseId === call.id && !stageChild.log.events.some(e => ['mcp__linear__save_project', 'mcp__linear__CreateProject'].includes(e.name)),
+          'создание уже начато. Сверьте проект без повтора');
+        const finished = inspect(ctx, caller, stageChild.role.name);
+        need(sameOrder({ target: finished.target, read: previous.read }, order), 'другое поручение Idea');
+      }
     }
   }
   return replay(events, { ...order, bundle: ctx.bundle, id: 'orchestrator', requireIssue, complete: true });
 }
+
+const isTopLevelRole = (id, role) => role.helpers.length > 0 || id === 'qa' || id === 'issue';
 
 function roleFor(bundle, name) {
   const id = Object.keys(bundle.roles).find(key => bundle.roles[key].name === name);
@@ -858,7 +871,7 @@ function roleFor(bundle, name) {
 // creation assignment. Only a parent message to that agent can do so.
 function sameOrder(previous, next) {
   if (isDeepStrictEqual(previous, next)) return true;
-  return previous.target.create && !previous.target.initiativeId && next.target.initiativeId &&
+  return previous.target.create && previous.target.projectId !== null && !previous.target.initiativeId && next.target.initiativeId &&
     isDeepStrictEqual({ ...previous, target: { ...previous.target, initiativeId: next.target.initiativeId } }, next);
 }
 
@@ -974,7 +987,7 @@ function finished(parent, call, { log, meta }) {
 function linked(ctx, entry, expected, complete = false) {
   const { meta, role, id } = entry;
   if (meta.spawnDepth === 1) {
-    need(role.helpers.length || id === 'qa', 'помощнику нужен назначенный этап');
+    need(isTopLevelRole(id, role), 'помощнику нужен назначенный этап');
     const { call, prior } = exactCall(ctx.main, meta.toolUseId);
     helper(call, role);
     need(call.row.cwd === ctx.cwd, 'другая папка запуска помощника');
@@ -1071,7 +1084,7 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
     need(id === 'handoff-check' || id === 'handoff-linear-scout',
       'тестовой сессии доступна только проверочная роль handoff-check');
   }
-  const depth = ctx.bundle.roles[id].helpers.length || id === 'qa' ? 1 : 2;
+  const depth = isTopLevelRole(id, ctx.bundle.roles[id]) ? 1 : 2;
   const entry = child(ctx, agent, name, depth);
   const { log, role } = entry;
   const current = input && exactCall(log, input.tool_use_id, input);
@@ -1083,6 +1096,7 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   const events = current ? [...current.prior, current.call] : log.events;
   const qa = id === 'qa' && ctx.bundle.mode === 'work' && checkQa(ctx, entry, call, current, launch, publication, reconcile);
   let earlyReplayError = null;
+  let resolvedTarget = target;
   if (!current && id === 'handoff-check') {
     try {
       replay(events, { id, role, bundle: ctx.bundle, target, ...observations, complete: true, reconcile, ...qa });
@@ -1090,7 +1104,7 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
       earlyReplayError = error;
     }
   } else {
-    replay(events, { id, role, bundle: ctx.bundle, target, ...observations, complete: !current, reconcile, ...qa });
+    resolvedTarget = replay(events, { id, role, bundle: ctx.bundle, target, ...observations, complete: !current, reconcile, ...qa });
   }
   const evidence = verified ?? proof(ctx, entry);
   if (ctx.bundle.mode === 'probe') {
@@ -1182,7 +1196,9 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
       newProjectRecords: 0,
     };
   }
+  const created = !current && target?.create && resolvedTarget && !resolvedTarget.create ? resolvedTarget : null;
   return { ...evidence, path: entry.path, call: entry.meta.toolUseId, target,
+    ...(created ? { created } : {}),
     ...(rightsCheck ? { rightsCheck } : {}),
     ...(launch && log.summaries.length ? { summaries: log.summaries } : {}) };
 }
@@ -1240,12 +1256,24 @@ function launch(ctx, options, route) {
     Date.parse(options['session-started']) === ctx.started, 'не совпали роль, файл, настройки или начало сессии');
   if (id === 'qa' && bundle.mode === 'work') need(options.session === ctx.session && options.issue === options.target?.issue,
     'нужна рабочая защита QA для назначенной задачи');
-  if (role.helpers.length || id === 'qa') {
+  if (isTopLevelRole(id, role)) {
     available(main, role);
     const current = parentScope(ctx, main.events, { target: options.target, read: options.read }, options.caller, id === 'qa' && bundle.mode === 'work');
     if (options.caller && !options.target.create) inspect(ctx, options.caller, role.name, null,
       { target: options.target, read: options.read });
-    need(!current.create || id === 'idea', 'создание доступно только Idea');
+    if (options.target.create) {
+      const creatingIssue = options.target.projectId === null;
+      need(current.create === true, creatingIssue
+        ? 'создание уже завершено. Сверьте задачу без повторного создания'
+        : 'создание уже завершено. Сверьте проект без повторного создания');
+      need(creatingIssue ? id === 'issue' : id === 'idea', creatingIssue
+        ? 'создание самостоятельной задачи доступно только Issue'
+        : 'создание доступно только Idea');
+    }
+    if (id === 'issue') need(options.target.projectId === null, 'роли Issue доступна только самостоятельная задача без проекта');
+    if (!options.target.create && options.target.projectId === null) {
+      need(['qa', 'issue'].includes(id), 'самостоятельная задача без проекта доступна только Issue и QA');
+    }
   } else {
     const stageCandidates = Object.values(bundle.roles).filter(r => r.helpers.includes(role.name));
     const stage = stageCandidates.length <= 1
@@ -1292,7 +1320,11 @@ export function after({ session, probe, agent, name, call, log, launch, target, 
 function matchesParentRead(event, target, events, binding) {
   if (event.type !== 'tool_use') return false;
   if (target.create) {
-    if (event.name === 'mcp__linear__get_team') return true;
+    if (event.name === 'mcp__linear__get_team') {
+      const payload = eventResultPayload(events, event.id);
+      if (payload) return payload.id === binding.teamId && payload.key === binding.teamKey && payload.retired !== true;
+      return [binding.teamKey, binding.teamId].includes(event.input?.query);
+    }
     if (event.name === 'mcp__linear__RetrieveEntities') {
       const ents = event.input?.entities;
       if (!Array.isArray(ents) || ents.length !== 1 || ents[0]?.type !== 'Team') return false;
@@ -1301,7 +1333,7 @@ function matchesParentRead(event, target, events, binding) {
         const list = extractEntities(payload, 'Team');
         if (list.length !== 1) return false;
         const t = normalizeTeamEntity(list[0]);
-        return entityTypeOf(list[0]) === 'Team' && !t.retired && (t.id === binding.teamId || t.key === binding.teamKey);
+        return entityTypeOf(list[0]) === 'Team' && !t.retired && t.id === binding.teamId && t.key === binding.teamKey;
       }
       return [binding.teamKey, binding.teamId].includes(ents[0].id);
     }
@@ -1371,11 +1403,23 @@ function before(ctx, args, input) {
     return { allowed: true, tool: args.tool };
   }
   const { id: selectedRoleId, role } = selectWorkbenchRole(bundle, args.role, { allowTestRoleOnly: ctx.allowTestRoleOnly });
-  need(role.helpers.length || selectedRoleId === 'qa', 'разведчика запускает только назначенный этап');
+  need(isTopLevelRole(selectedRoleId, role), 'разведчика запускает только назначенный этап');
   if (args.caller && !target.create) inspect(ctx, args.caller, role.name, null, order);
   if (selectedRoleId === 'qa' && bundle.mode === 'work') need(current.issue && current.issueId, 'нет назначения QA');
   available(main, role);
-  need(!current.create || selectedRoleId === 'idea', 'создание доступно только Idea');
+  if (target.create) {
+    const creatingIssue = target.projectId === null;
+    need(current.create === true, creatingIssue
+      ? 'создание уже завершено. Сверьте задачу без повторного создания'
+      : 'создание уже завершено. Сверьте проект без повторного создания');
+    need(creatingIssue ? selectedRoleId === 'issue' : selectedRoleId === 'idea', creatingIssue
+      ? 'создание самостоятельной задачи доступно только Issue'
+      : 'создание доступно только Idea');
+  }
+  if (selectedRoleId === 'issue') need(target.projectId === null, 'роли Issue доступна только самостоятельная задача без проекта');
+  if (!target.create && target.projectId === null) {
+    need(['qa', 'issue'].includes(selectedRoleId), 'самостоятельная задача без проекта доступна только Issue и QA');
+  }
   const { file } = uniqueDefinition(ctx, role.name);
   return { ...assignment(ctx), session: ctx.session, read, name: role.name, definition: file, started: new Date(ctx.started).toISOString(),
     helpers: role.helpers, order: marker + JSON.stringify(order) };

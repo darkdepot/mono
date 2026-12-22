@@ -9,7 +9,7 @@ import './workbench-linear.fixtures.mjs';
 import './workbench-session.fixtures.mjs';
 import { definitionParts } from './agent-launch.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
-import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
+import { buildWorkbenchRoles, checkWorkbenchRole, selectWorkbenchRole } from './workbench-roles.mjs';
 import { agentsDir, antigravityPackDir, antigravityProfile, configuredProfiles, customProfileName, detectConnectors, discoverProfiles, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 
 const stages = ['idea', 'research', 'discovery', 'design-paper', 'design-wonder', 'design-figma', 'tech-evaluation', 'handoff'];
@@ -43,12 +43,13 @@ test('Handoff selects only built-in Linear and refuses empty, stale Desktop, dup
 test('each stage and Design variant gets private scouts, only Discovery gets its builder', t => {
   const { roles } = buildWorkbenchRoles(fixture(t));
   const expected = stages.flatMap(id => [id, ...kinds.map(kind => id + '-' + kind + '-scout')]);
-  assert.deepEqual(Object.keys(roles).sort(), [...expected, 'discovery-builder', 'handoff-check', 'qa'].sort());
+  assert.deepEqual(Object.keys(roles).sort(), [...expected, 'discovery-builder', 'handoff-check', 'issue', 'qa'].sort());
   for (const id of stages) {
     const names = kinds.map(kind => roles[id + '-' + kind + '-scout'].name);
     if (id === 'discovery') names.push(roles['discovery-builder'].name);
     assert.deepEqual(roles[id].helpers, names);
   }
+  assert.deepEqual(roles.issue.helpers, []);
 });
 
 const mcp = (server, names) => names.split(' ').map(name => 'mcp__' + server + '__' + name);
@@ -109,11 +110,19 @@ for (const [profile, connectors] of profileCases) test(profile + ' pins model, e
       assert.match(body, /launch\.issue/);
       assert.match(body, /launch\.id/);
     }
+    if (id === 'issue') {
+      assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__get_team"})'));
+      assert.ok(body.includes('targets.standaloneIssueIds'));
+      assert.ok(body.includes('"selectByType":{"Team":{"key":true'));
+      assert.ok(body.includes('"selectByType":{"Issue":{"identifier":true'));
+      assert.deepEqual(item.helpers, []);
+      assert.doesNotMatch(fields.get('tools'), /\b(Agent|Task|mcp__linear__(save_project|CreateProject|UpdateProject|save_document|CreateDocument|UpdateDocument|create_issue_label|CreateIssueLabel|prepare_attachment_upload|PrepareFileUpload))\b/);
+    }
     assert.doesNotMatch(item.bytes, /\{\{|mcp__claude_ai_Linear__/);
     if (allowed.includes('mcp__linear__get_project')) {
       assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__get_project"})'));
       assert.ok(body.includes('get_project({"query":"P-Q-23"})'));
-    } else if (role !== 'qa') assert.doesNotMatch(item.bytes, /mcp__linear__/);
+    } else if (role !== 'qa' && id !== 'issue') assert.doesNotMatch(item.bytes, /mcp__linear__/);
     assert.equal(checkWorkbenchRole(bundle, item.name, Buffer.from(item.bytes)), item);
   };
   for (const id of stages) {
@@ -136,6 +145,9 @@ for (const [profile, connectors] of profileCases) test(profile + ' pins model, e
   }
   check('discovery-builder', 'stage-discovery', ['Read']);
   check('qa', 'qa', [...local, ...linear('get_issue list_comments save_comment prepare_attachment_upload create_attachment_from_upload PostComment RetrieveEntities PrepareFileUpload CreateAttachmentFromUpload')]);
+  check('issue', 'stage-handoff', [...local, ...linear('get_team get_issue list_issues list_comments get_issue_status list_issue_statuses list_issue_labels get_user save_issue save_comment RetrieveEntities ListTeams ListIssues SearchEntities ListIssueLabels GetCurrentUser DescribeEntityTypes CreateIssue UpdateIssue PostComment EditComment')]);
+  assert.equal(selectWorkbenchRole(bundle, 'issue').id, 'issue');
+  assert.throws(() => selectWorkbenchRole(bundle, 'issue', { allowTestRoleOnly: true }), /handoff-check/);
   assert.deepEqual(bundle.roles['design-figma'].optionalTools, ['mcp__claude_ai_Figma__get_figma_skill']);
   assert.deepEqual(bundle.roles.handoff.optionalTools, []);
 });
@@ -247,9 +259,9 @@ test('both private probes keep the routes and scoped names without commands, wri
         : ['ToolSearch', ...scouts.code, 'Agent', 'Task', ...linear('get_project RetrieveEntities')];
       assert.ok(tools.every(name => reads.includes(name)), id);
       if (stages.includes(id) || id.endsWith('linear-scout')) assert.ok(tools.includes('mcp__linear__get_project'));
-      if (id === 'qa') {
+      if (id === 'qa' || id === 'issue') {
         assert.deepEqual(tools, ['Read']);
-        assert.doesNotMatch(item.bytes, /get_issue|mcp__linear__/);
+        assert.doesNotMatch(item.bytes, /get_issue|get_team|mcp__linear__/);
       }
       for (const helper of item.helpers) assert.ok(body.includes(helper));
       assert.throws(() => checkWorkbenchRole(work, item.name, item.bytes), /Workbench/);
