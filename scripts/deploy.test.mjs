@@ -184,7 +184,7 @@ for(const fact of ['occurred','not-executed','unknown'])test(`U7 actual local pe
  const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);await f.call('merge');f.editRun(run=>{run.targets[0].baseline={...f.read().local,id:OLD};run.intents[`${run.targets[0].key}:install`]={action:'install',target:M,at:T};});f.mutate(s=>{if(fact==='occurred')s.local={copyCommit:M,processCommit:M,startedAt:T,installing:false,restoring:false};if(fact==='unknown'){s.local.installing=true;s.localUnknown=true;}});const r=await f.call('local');assert.equal(r.state,fact==='unknown'?'stopped':'proven');assert.equal(f.read().calls.filter(c=>c[0]==='local'&&c[1]==='install').length,fact==='not-executed'?1:0);
 });
 for(const installed of ['installed','rolled-back','waiting','stopped'])test(`pack result ${installed} translates without inventing outcome`,async t=>{
- const f=fixture(t,[{kind:'pack'}]);await f.call('merge');f.mutate(s=>s.tags={'v0.2.0':M});const r=await f.call('outcome',{packResult:{outcome:installed,places:[{place:'test-profile',verified:true,expected:'0.2.0',actual:'0.2.0'}],holders:installed==='waiting'?[{pid:123,reason:'active'}]:[]}});assert.equal(r.outcome,installed==='installed'?'выкатили и проверили':installed==='rolled-back'?'откатили':null);assert.equal(!!f.savedRun().closedAt,!['waiting','stopped'].includes(installed));
+ const f=fixture(t,[{kind:'pack'}]);await f.call('merge',{packRelease:true});f.mutate(s=>s.tags={'v0.2.0':M});const r=await f.call('outcome',{packResult:{outcome:installed,places:[{place:'test-profile',verified:true,expected:'0.2.0',actual:'0.2.0'}],holders:installed==='waiting'?[{pid:123,reason:'active'}]:[]}});assert.equal(r.outcome,installed==='installed'?'выкатили и проверили':installed==='rolled-back'?'откатили':null);assert.equal(!!f.savedRun().closedAt,!['waiting','stopped'].includes(installed));
 });
 test('CLI request surface returns JSON and does not merge when block is invalid', t=>{
  const f=fixture(t);fs.writeFileSync(f.config,JSON.stringify({projectName:'test',deploy:{}}));const input=path.join(f.root,'request.json');fs.writeFileSync(input,JSON.stringify(f.request));const result=spawnSync(process.execPath,['scripts/deploy.mjs','merge','--request',input],{encoding:'utf8'});assert.equal(result.status,1);assert.match(result.stderr,/deploy:/);assert.equal(f.read().calls.length,0);
@@ -224,7 +224,7 @@ test('review: normal browser scenario and quick check complete proven web delive
  const f=fixture(t);await f.prove();await f.check('quick');await f.check('scenario');assert.equal((await f.call('outcome')).outcome,'выкатили и проверили');
 });
 test('review: an installed old pack release cannot prove the current merge',async t=>{
- const f=fixture(t,[{kind:'pack'}]);await f.call('merge');await assert.rejects(f.call('outcome',{packResult:{outcome:'installed',sha:OLD,tag:'v0.1.0',places:[{verified:true,expected:'0.1.0',actual:'0.1.0'}]}}),/contain|merge|release/);assert.equal(f.savedRun().closedAt,undefined);
+ const f=fixture(t,[{kind:'pack'}]);await f.call('merge',{packRelease:true});await assert.rejects(f.call('outcome',{packResult:{outcome:'installed',sha:OLD,tag:'v0.1.0',places:[{verified:true,expected:'0.1.0',actual:'0.1.0'}]}}),/contain|merge|release/);assert.equal(f.savedRun().closedAt,undefined);
 });
 test('review: fix parameter cannot impersonate the recorded repair Issue',async t=>{
  const f=fixture(t);await f.badNew();await f.call('rollback',{repairIssue:'MONO-424'});await f.call('outcome');f.request.issue='MONO-425';f.request.head=F;f.request.certificate=cert(F,'MONO-425');f.mutate(s=>{s.head=F;s.merge=FM;s.main=FM;s.merged=false;s.checks[0].checkSuite.commit.oid=F;s.comments=[{user:{login:'owner'},body:`<!-- mono:ship --> ${F}`,created_at:new Date(s.clock).toISOString()}];});await assert.rejects(f.call('merge',{fix:'MONO-424'}),/recorded repair|repair Issue/);
@@ -1557,9 +1557,12 @@ test('MONO-603 backfill guards: open PR never merges, missing --already-merged r
   assert.match(res.stderr, /differs from recorded attempt config/u);
 
   // Merged-but-unclosed run: retire hints only outcome, and running it unlocks closeout.
+  // Ordinary pack merge closes immediately; simulate a legacy merged-but-unclosed run to verify the outcome-only hint.
   f.mutate(s => { s.merged = true; s.head = H; s.merge = M; });
   res = runCli(['merge', '--root', f.root, '--issue', 'MONO-423', '--attempt', '1', '--already-merged']);
   assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(JSON.parse(res.stdout).closed, true);
+  f.editRun(run => { delete run.closedAt; delete run.outcome; });
   r = retire(f, 1, 'closeout');
   assert.equal(r.status, 2);
   assert.match(r.stdout, /not closed with an outcome/u);
@@ -1613,12 +1616,19 @@ test('MONO-603 checkMode + deploy.mjs CLI end-to-end (including space in root pa
   assert.equal(merges(f), 0);
   assert.equal(fs.existsSync(path.join(spacedRoot, 'landing/deploy', `${H}.json`)), false);
 
-  // 3. Direct merge with matching Ship head -> hinted merge records run, checkMode hints outcome only, hinted outcome closes run, checkMode passes.
+  // 3. Direct merge with matching Ship head -> hinted merge records and closes ordinary pack run; legacy unclosed run still hints outcome only.
   f.mutate(s => { s.merged = true; s.head = H; s.merge = M; });
   const goodMerge = runHintCommand(f, mergeCmd);
   assert.equal(goodMerge.status, 0, goodMerge.stdout + goodMerge.stderr);
   assert.equal(JSON.parse(goodMerge.stdout).state, 'merged');
+  assert.equal(JSON.parse(goodMerge.stdout).closed, true);
   assert.equal(merges(f), 0);
+  assert.equal(checkMode(closeoutOpts, updatedEntry).head, H);
+
+  const spacedRunFile = path.join(spacedRoot, 'landing/deploy', `${H}.json`);
+  const reopenedRun = readJson(spacedRunFile);
+  delete reopenedRun.closedAt; delete reopenedRun.outcome;
+  atomicJson(spacedRunFile, reopenedRun);
 
   let unclosedError;
   assert.throws(() => checkMode(closeoutOpts, updatedEntry), error => { unclosedError = error.message; return true; });
@@ -1688,7 +1698,7 @@ test('MONO-603 round-1 regressions: pins.shipRepo mismatch, foreign PR run on sa
     atomicJson(path.join(f.root, 'workers.json'), { 'MONO-423': updatedEntry });
     const pr2Cert = cert(H).replace('/pull/1', '/pull/2');
     f.mutate(s => { s.prs = { 1: { head: H, merged: false, merge: M }, 2: { head: H, merged: true, merge: M } }; });
-    await f.call('merge', { certificate: pr2Cert });
+    await f.call('merge', { certificate: pr2Cert, packRelease: true });
     const runPath = path.join(f.root, 'landing/deploy', `${H}.json`);
     assert.equal(readJson(runPath).pr, 2);
     assert.equal(readJson(runPath).closedAt, undefined);
@@ -1806,7 +1816,7 @@ test('AE4 rolled back web target: no outcome refuses, closeout needs --repair ma
 test('AE4 rolled back pack release: closeout refuses without --repair and retires with it; no rollback record needed', async t => {
   const f = fixture(t, [{ kind: 'pack' }]);
   manage(f, 1);
-  await f.call('merge', { workerAttempt: 1 });
+  await f.call('merge', { workerAttempt: 1, packRelease: true });
   const out = await f.call('outcome', { packResult: { outcome: 'rolled-back', places: [{ place: 'test-profile', verified: true, expected: '0.2.0', actual: '0.1.0' }] } });
   assert.equal(out.outcome, 'откатили');
   assert.ok(!fs.existsSync(path.join(f.root, 'landing/rollback')));
@@ -2193,9 +2203,9 @@ test('MONO-673: a bot remark and its journaled safe reply can arrive together be
   const main = calls.findIndex(call => call.some(arg => arg.includes(`/commits/${M}/check-runs`)));
   const merge = calls.findIndex(call => call[1] === 'pr' && call[2] === 'merge');
   const remarks = calls.flatMap((call, i) => call.includes('repos/test/product/pulls/1/comments') ? [i] : []);
-  assert.equal(remarks.length, 2);
-  assert.ok(remarks[0] < main && main < remarks[1] && remarks[1] < merge);
-  assert.equal(finalReadLocked, true);
+  assert.equal(remarks.length, 1);
+  assert.ok(main < remarks[0] && remarks[0] < merge);
+  assert.equal(finalReadLocked, false);
 });
 
 test('MONO-673: a failed final read waits with the GitHub reason and can retry the same head', async t => {
@@ -2717,7 +2727,7 @@ test('deploy CLI fixtures preserve raw arguments, status and both output streams
 test('Mono release stays open when Plugin Updates only reports verified plugin versions without full Workbench installation', async t => {
   const f = fixture(t, [{ kind: 'pack' }]);
   atomicJson(f.config, { ...readJson(f.config), projectName: 'Mono Agent Workflow', linearTeam: 'Mono' });
-  await f.call('merge');
+  await f.call('merge', { packRelease: true });
   f.mutate(s => s.tags = { 'v0.2.0': M });
   const places = ['.claude', '.claude-depot', '.codex'].map(place => ({ place, expected: '0.2.0', actual: '0.2.0', verified: true }));
   atomicJson(f.config, { ...readJson(f.config), projectName: 'Other' });
@@ -3579,10 +3589,7 @@ test('MONO-777: corrective merge passes open red run, closes predecessor after g
   assert.equal(outB.state, 'closed');
   assert.equal(outB.outcome, 'влито, ждёт выпуска');
 
-  // 6. Ordinary Task C still waits until run A closes.
-  setActive(3, CH, CM);
-  await assert.rejects(f.call('merge', reqC), /another deploy run is open/);
-
+  // 6. MONO-1103: no global openOthers lock — once main FM is green, Task C can merge independently even while run A is still open.
   // 7. Task A resumes merge (fast, no 8-min wait on red M) and closes via corrective B.
   setActive(1, H, M);
   const clockBeforeA = f.read().clock;
@@ -3595,10 +3602,11 @@ test('MONO-777: corrective merge passes open red run, closes predecessor after g
   assert.equal(outA.outcome, 'влито, ждёт выпуска');
   assert.deepEqual(outA.correctedBy, { issue: 'MONO-424', head: F, pr: 2, merge: FM });
 
-  // 8. Ordinary Task C now merges and closes normally.
+  // 8. Ordinary Task C merges and closes immediately on merge.
   setActive(3, CH, CM);
   const mergedC = await f.call('merge', reqC);
   assert.equal(mergedC.state, 'merged');
+  assert.equal(mergedC.closed, true);
   assert.equal((await f.call('outcome', reqC)).state, 'closed');
 });
 
@@ -3632,9 +3640,6 @@ test('MONO-777: local target uses green corrective commit without downgrading an
   setActive(2, F, FM);
   assert.equal((await f.call('merge', reqB)).state, 'merged');
 
-  // While corrective run B is still open on the same local target, run A cannot install concurrently.
-  await assert.rejects(f.call('local', reqA), /another deploy run is open/);
-
   // B installs FM and closes.
   assert.equal((await f.call('local', reqB)).state, 'proven');
   await f.call('check', { ...reqB, kind: 'scenario', result: 'green', id: FM, surface: 'local', attempt: 1, url: '' });
@@ -3653,8 +3658,8 @@ test('MONO-777: local target uses green corrective commit without downgrading an
 
 test('MONO-777: corrective merge refuses green/pending tip, validated open run, diverged history; handles A->B->C chain and mergeLost recovery', async t => {
   const CH = '1'.repeat(40), CM = '2'.repeat(40);
-  // 1. Green or pending rerun on M refuses corrective merge while run A is open.
-  for (const status of ['green', 'pending']) {
+  // 1. Pending tip still blocks without green validation; green tip merges cleanly without global openOthers serialization.
+  {
     const f = fixture(t, [{ kind: 'pack' }]);
     const cfg = JSON.parse(fs.readFileSync(f.config));
     cfg.landing = { validation: { check: 'validate', timeoutSec: 1800 } };
@@ -3669,38 +3674,16 @@ test('MONO-777: corrective merge refuses green/pending tip, validated open run, 
     await f.call('merge', reqA);
     authorizeCorrective(f.root, 'MONO-424', M);
     f.mutate(s => {
-      s.landingBySha[M] = status; s.head = F; s.merge = FM; s.merged = false;
+      s.landingBySha[M] = 'pending'; s.head = F; s.merge = FM; s.merged = false;
       s.checks[0].checkSuite.commit.oid = F;
       s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock - 1000).toISOString() }];
     });
-    await assert.rejects(f.call('merge', reqB), /another deploy run is open/);
+    await assert.rejects(f.call('merge', reqB), /landing tip is red; corrective authorization required/);
     assert.equal(f.read().prs[2].merged, false);
-  }
-
-  // 1b. An open run that already passed landing validation cannot be preempted even if main later turns red.
-  {
-    const f = fixture(t, [{ kind: 'pack' }]);
-    const cfg = JSON.parse(fs.readFileSync(f.config));
-    cfg.landing = { validation: { check: 'validate', timeoutSec: 1800 } };
-    fs.writeFileSync(f.config, JSON.stringify(cfg));
-    f.mutate(s => {
-      s.main = OLD; s.advanceMainOnMerge = true;
-      s.landingBySha = { [OLD]: 'green', [M]: 'green', [FM]: 'green' };
-      s.prs = { 1: { head: H, merge: M, merged: false }, 2: { head: F, merge: FM, merged: false } };
-    });
-    const reqA = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
-    const reqB = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
-    assert.equal((await f.call('merge', reqA)).state, 'merged');
-    // Simulate a later failure on M and a corrective record: run A already recorded green landing on M.
-    f.mutate(s => { s.landingBySha[M] = 'red'; });
-    authorizeCorrective(f.root, 'MONO-424', M);
-    f.mutate(s => {
-      s.head = F; s.merge = FM; s.merged = false;
-      s.checks[0].checkSuite.commit.oid = F;
-      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock - 1000).toISOString() }];
-    });
-    await assert.rejects(f.call('merge', reqB), /another deploy run is open/);
-    assert.equal(f.read().prs[2].merged, false);
+    // Once M turns green, B merges without global openOthers blocking.
+    f.mutate(s => { s.landingBySha[M] = 'green'; });
+    assert.equal((await f.call('merge', reqB)).state, 'merged');
+    assert.equal(f.read().prs[2].merged, true);
   }
 
   // 2. Two-step chain A (red M) -> B (red FM, mergeLost recovery) -> C (green CM); diverged history blocks closure.
@@ -3838,15 +3821,11 @@ test('MONO-777 review: rerun-green never downgrades local, A->B->C shared local 
     authorizeCorrective(f.root, 'MONO-425', FM);
     setActive(3, CH, CM);
     assert.equal((await f.call('merge', reqC)).state, 'merged');
-    // While C is open, neither B nor A may run local.
-    await assert.rejects(f.call('local', reqB), /another deploy run is open/);
-    await assert.rejects(f.call('local', reqA), /another deploy run is open/);
     assert.equal((await f.call('local', reqC)).state, 'proven');
     await f.call('check', { ...reqC, kind: 'scenario', result: 'green', id: CM, surface: 'local', attempt: 1, url: '' });
     assert.equal((await f.call('outcome', reqC)).outcome, 'выкатили и проверили');
 
-    // Once C closes, A still waits for B (strict LIFO), while B proves CM and closes without deadlock.
-    await assert.rejects(f.call('local', reqA), /another deploy run is open/);
+    // Once C closes, B and A both prove CM without downgrading and close cleanly.
     assert.equal((await f.call('local', reqB)).state, 'proven');
     assert.equal(f.read().local.processCommit, CM);
     await f.call('check', { ...reqB, kind: 'scenario', result: 'green', id: CM, surface: 'local', attempt: 1, url: '' });
@@ -3897,12 +3876,12 @@ test('MONO-777 review: rerun-green never downgrades local, A->B->C shared local 
     // Predecessor A cannot install while target is on rollback, and an unrelated PR D cannot merge.
     await assert.rejects(f.call('local', reqA), /product on rollback/);
     setActive(4, DH, DM);
-    await assert.rejects(f.call('merge', reqD), /another deploy run is open/);
+    await assert.rejects(f.call('merge', reqD), /product on rollback; only recorded repair Issue allowed/);
 
     // Authorized rollback repair PR R merges over open predecessor A, installs CM, archives rollback, and closes.
     setActive(3, CH, CM);
     assert.equal((await f.call('merge', { ...reqR, fix: 'MONO-425' })).state, 'merged');
-    await assert.rejects(f.call('local', reqA), /another deploy run is open/);
+    await assert.rejects(f.call('local', reqA), /product on rollback/);
     assert.equal((await f.call('local', reqR)).state, 'awaiting-local-scenario');
     await f.call('check', { ...reqR, kind: 'scenario', result: 'green', id: CM, surface: 'local', attempt: 1, url: '' });
     assert.equal((await f.call('local', reqR)).state, 'proven');
@@ -4264,5 +4243,114 @@ test('MONO-1085: green PR with red optional bot (Devin Review) and no certificat
     });
     await assert.rejects(f.call('merge', { certificate: undefined, pr: 1 }), /checks unfinished or red/);
     assert.equal(f.read().merged, false);
+  }
+});
+
+test('MONO-1103: concurrent merges proceed while another deploy run is open and launch.lock is held, with single pre-merge GitHub reads', async t => {
+  const f = fixture(t, [web]);
+  f.mutate(s => {
+    s.prs = { 1: { head: H, merge: M, merged: false }, 2: { head: F, merge: FM, merged: false } };
+  });
+  const req1 = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
+  const req2 = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
+
+  // PR #1 merges and stays open (waiting for Vercel prove).
+  const res1 = await f.call('merge', req1);
+  assert.equal(res1.state, 'merged');
+  assert.equal(readJson(path.join(f.root, 'landing/deploy', `${H}.json`)).closedAt, undefined);
+
+  // Actively hold launch.lock; PR #2 must not touch launch.lock or block on open PR #1.
+  const launchLock = path.join(f.root, 'launch.lock');
+  fs.writeFileSync(launchLock, JSON.stringify({ pid: process.pid, holder: 'external' }));
+  f.mutate(s => {
+    s.head = F; s.merge = FM; s.merged = false; s.calls = [];
+    s.checks[0].checkSuite.commit.oid = F;
+    s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock - 1000).toISOString() }];
+  });
+  const res2 = await f.call('merge', req2);
+  assert.equal(res2.state, 'merged');
+  assert.equal(f.read().prs[2].merged, true);
+  assert.equal(JSON.parse(fs.readFileSync(launchLock, 'utf8')).holder, 'external', 'deploy merge must not take or remove launch.lock');
+  const calls2 = f.read().calls.filter(c => c[0] === 'gh');
+  const snapshotReads = calls2.filter(c => c.some(a => String(a).includes('statusCheckRollup'))).length;
+  const remarksReads = calls2.filter(c => c.includes('repos/test/product/pulls/2/comments')).length;
+  assert.equal(snapshotReads, 1, 'pre-merge readShipSnapshot runs once, not twice');
+  assert.equal(remarksReads, 1, 'pre-merge readPrPublications runs once, not twice');
+});
+
+test('MONO-1103: kind none and ordinary pack close immediately on merge and skip duplicate main landingCheck on identical PR CI tree', async t => {
+  const TREE1 = '1'.repeat(40), TREE2 = '2'.repeat(40);
+
+  // 1. Ordinary pack PR with landing.validation + matching PR CI tree skips post-merge main check and closes immediately;
+  //    immediately following PR #2 also skips pre-merge tip check on M while M push CI is still pending.
+  {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    guarded(f, 600);
+    f.mutate(s => {
+      s.main = OLD; s.advanceMainOnMerge = true;
+      s.landingBySha = { [OLD]: 'green', [M]: 'pending', [FM]: 'pending' };
+      s.commitTrees = { [H]: TREE1, [M]: TREE1, [F]: TREE2, [FM]: TREE2 };
+      s.prs = { 1: { head: H, merge: M, merged: false }, 2: { head: F, merge: FM, merged: false } };
+    });
+    const req1 = { issue: 'MONO-423', head: H, certificate: certPr(H, 'MONO-423', 1) };
+    const req2 = { issue: 'MONO-424', head: F, certificate: certPr(F, 'MONO-424', 2) };
+
+    const merged1 = await f.call('merge', req1);
+    assert.equal(merged1.state, 'merged');
+    assert.equal(merged1.closed, true);
+    assert.equal(merged1.outcome, 'влито, ждёт выпуска');
+    assert.equal(f.read().clock, T, 'no 4-minute poll wait when PR CI verified the identical tree');
+    const run1 = readJson(path.join(f.root, 'landing/deploy', `${H}.json`));
+    assert.ok(run1.closedAt);
+    assert.equal(run1.landing.code, 0);
+    assert.equal(run1.landing.verifiedByPrCi, true);
+    assert.equal(run1.landing.tree, TREE1);
+    assert.equal(f.read().calls.some(c => c.some(a => String(a).includes(`/commits/${M}/check-runs`))), false,
+      'duplicate post-merge check-runs read on M is skipped');
+
+    // PR #2 merges while M push CI is still pending on GitHub: tip M is already verified by run1.
+    f.mutate(s => {
+      s.head = F; s.merge = FM; s.merged = false; s.calls = [];
+      s.checks[0].checkSuite.commit.oid = F;
+      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock - 1000).toISOString() }];
+    });
+    const merged2 = await f.call('merge', req2);
+    assert.equal(merged2.state, 'merged');
+    assert.equal(merged2.closed, true);
+    assert.equal(merged2.outcome, 'влито, ждёт выпуска');
+    assert.equal(f.read().calls.some(c => c.some(a => String(a).includes(`/commits/${M}/check-runs`))), false,
+      'pre-merge tip check-runs on already-verified M is skipped');
+    assert.equal(f.read().calls.some(c => c.some(a => String(a).includes(`/commits/${FM}/check-runs`))), false,
+      'post-merge check-runs on identical-tree FM is skipped');
+  }
+
+  // 2. When merge commit tree differs from PR head tree, deploy still runs landingCheck on main.
+  {
+    const f = fixture(t, [{ kind: 'pack' }]);
+    guarded(f, 600);
+    f.mutate(s => {
+      s.main = OLD; s.advanceMainOnMerge = true;
+      s.landingBySha = { [OLD]: 'green', [M]: 'green' };
+      s.commitTrees = { [H]: TREE1, [M]: TREE2 };
+    });
+    const merged = await f.call('merge');
+    assert.equal(merged.state, 'merged');
+    assert.equal(merged.closed, true);
+    assert.equal(f.savedRun().landing.verifiedByPrCi, undefined);
+    assert.equal(f.read().calls.some(c => c.some(a => String(a).includes(`/commits/${M}/check-runs`))), true,
+      'different merge tree still triggers post-merge landingCheck');
+  }
+
+  // 3. Kind none closes immediately on merge and allows closeout retirement without a separate outcome call.
+  {
+    const f = fixture(t, [none]);
+    manage(f, 1);
+    const merged = await f.call('merge', { workerAttempt: 1 });
+    assert.equal(merged.state, 'merged');
+    assert.equal(merged.closed, true);
+    assert.equal(merged.outcome, 'выкатили, не проверено');
+    assert.ok(f.savedRun().closedAt);
+    const retired = retire(f, 1, 'closeout');
+    assert.equal(retired.status, 0, retired.stdout + retired.stderr);
   }
 });

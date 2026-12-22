@@ -16,7 +16,7 @@ import { buildScreenCaptureDigest } from "./qa-screen.mjs";
 import { detectSleep, readPmsetLog } from "./qa-sleep.mjs";
 import { withTaskMutex, withTaskMutexes } from "./qa-mutex.mjs";
 import { checkReportForLaunch, publicationDigest, qaPassFolder, readQaLaunch, recordQaLaunch } from "./qa-publication.mjs";
-import { readQaRecipeFile } from "./qa-recipe.mjs";
+import { qaEarlyStart, readQaRecipeFile } from "./qa-recipe.mjs";
 
 const SCOPES = ["task", "project"];
 const RESULTS = ["passed", "failed", "unverified", "excluded"];
@@ -305,7 +305,7 @@ function settleLocked({ root, config, issue, head, scope, shipCertificate, repor
     const recipeSource = expected.recipeSource === "file" ? "file" : qaRecipeSource(config);
     validated = validateQaCertificate(reportBytes === undefined ? reportWithQaCaptures(value, reportFile) : value, { ...expected, issue, head, scope, mode: expected.mode ?? "ship", recipeSource,
       ...(shipCertificate ? { shipCertificate } : {}) }, { taskDir: path.join(root, "qa", issue),
-      acceptedScreenRemarks: accepted, earlyShip: reportBytes !== undefined && !shipCertificate && config.qa?.earlyStart === true });
+      acceptedScreenRemarks: accepted, earlyShip: !shipCertificate && qaEarlyStart(config) });
   } catch (error) { return { action: "waiting", reason: `report of pass ${progress.pass} is not a valid certificate: ${error.message}` }; }
   // Every result the pass recorded is the one its certificate states.
   const differs = Object.entries(progress.results ?? {}).filter(([id, entry]) => items.get(id)?.outcome !== entry.result).map(([id]) => id);

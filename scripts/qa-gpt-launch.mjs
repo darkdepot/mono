@@ -9,7 +9,7 @@ import { deliveryTiming } from './orchestrator/command-state.mjs';
 import { helperTiming } from './timing.mjs';
 import { atomicJson, digest, processTable, readJson } from './runtime.mjs';
 import { CHOICES_FILE, readBaseConfig, readGateConfig, withQaChoices } from './settings.mjs';
-import { validateQaConfig } from './qa-recipe.mjs';
+import { qaEarlyStart, validateQaConfig } from './qa-recipe.mjs';
 import { QA_HEAD, qaPassFolder, checkReportForLaunch, readQaPublicationSubmission, withGptQaPublication } from './qa-publication.mjs';
 import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
 import { withTaskMutex, withTerminalRecipeMutex } from './qa-mutex.mjs';
@@ -261,7 +261,7 @@ function finishQa({ identity, config, opened, expected, expectedFile, output, sh
       requireInput(digest(readJson(expectedFile)) === expectedDigest, 'ожидания хоста изменились во время прохода');
       checkReportForLaunch({ ...identity, report });
       const certificate = validateQaCertificate(JSON.parse(bytes), { ...expected, shipCertificate },
-        { earlyShip: config.qa?.earlyStart === true && shipCertificate === undefined });
+        { earlyShip: qaEarlyStart(config) && shipCertificate === undefined });
       requireInput(certificate.reason === opened.launch.videoOmissionReason, 'сертификат не называет назначенную причину пропуска видео');
       publishPassFile({ ...identity, part: 'report', bytes });
     });
@@ -326,7 +326,8 @@ export async function launchGptQa(identity, options, budget) {
     requireInput(mainConfig.qa && validateQaConfig(mainConfig.qa, mainConfig).mode === 'terminal',
       'в origin/main нужен конфиг с qa.mode terminal');
     const gateConfig = readGateConfig(options.config);
-    const config = { ...gateConfig, qa: { ...mainConfig.qa, earlyStart: (gateConfig.qa?.earlyStart ?? mainConfig.qa.earlyStart) === true } };
+    const earlyStart = gateConfig.qa?.earlyStart ?? mainConfig.qa.earlyStart;
+    const config = { ...gateConfig, qa: { ...mainConfig.qa, earlyStart: qaEarlyStart({ qa: earlyStart === undefined ? {} : { earlyStart } }) } };
     if (input.mode === 'ship') requireInput(input.base === main, 'base прохода ship должен совпасть с текущим origin/main');
     if (input.mode === 'main-final') requireInput(head === main, 'head прохода main-final должен совпасть с текущим origin/main');
     const expectedFile = path.join(dir, `${scope}-expected.json`);
@@ -334,7 +335,7 @@ export async function launchGptQa(identity, options, budget) {
     if (ship) {
       requireInput(ship.head === head && ship.issue === issue, 'сертификат Ship относится к другой задаче или голове');
       validateShipCertificate(ship);
-    } else requireInput(input.mode !== 'ship' || config.qa.earlyStart === true, 'для прохода ship нужен read-back сертификата Ship');
+    } else requireInput(input.mode !== 'ship' || qaEarlyStart(config), 'для прохода ship нужен read-back сертификата Ship');
     const recipeDigest = qaRecipeDigest(config);
     requireInput(input.recipeDigest === undefined || input.recipeDigest === recipeDigest, 'отпечаток ожиданий не совпадает с рецептом origin/main');
     const expectedInput = { ...input, evidenceRoot: dir, recipeDigest, hostRunner: 'gpt' };

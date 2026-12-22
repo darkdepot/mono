@@ -513,14 +513,15 @@ Ready — готовность, не старт: обычный проект и 
 
 ## QA перед вливанием
 
-После зелёного Ship оркестратор подключённого продукта зовёт `mono:qa` на хосте.
+По умолчанию (`qa.earlyStart: true`) оркестратор запускает `mono:qa` подключённого продукта
+на хосте сразу после подтверждённого отчёта code для опубликованного head — параллельно ревью
+и CI (выключается через `qa.earlyStart: false`, тогда QA ждёт зелёный Ship).
 Для терминальной роли на GPT он использует [qa.mjs launch-gpt](references/qa-gpt-launch.md).
 Пак записывает прогон рецепта из main, а Codex оценивает результаты в песочнице.
 Роль на Claude идёт [через помощника](references/qa-claude-launch.md).
 Для подтверждения публикации и допуска пак сверяет модель этого помощника
 по журналу с полным итогом прохода и связывает сверку с сохранённым отчётом.
-При `qa.earlyStart: true` оркестратор запускает тестировщика после подтверждённого
-отчёта code для опубликованного head. Подготовка deploy и очередь посадки ждут
+Подготовка deploy и очередь посадки ждут
 зелёные Ship и QA одного head. Баги тестировщика делятся на блокирующие (не выполнен
 пункт «Готово, когда» или R/AE, регрессия, данные, безопасность, падение) и
 наследников. Вливание держат только блокирующие: исполнитель чинит их на той же
@@ -1311,8 +1312,8 @@ refuses.
 
 Deploy merges a managed Issue (its key in `attempts.json`) only when the request carries `workerAttempt` equal to
 the registered attempt, the attempt is neither retired nor in an unfinished plan, and its confirmed green Ship
-(`confirmedShip`) is on this head with exactly the request's certificate, checked again under `launch.lock` through
-`gh pr merge`; otherwise the PR stays open. A request
+(`confirmedShip`) is on this head with the matching PR/certificate, rechecked right before
+`gh pr merge` (serialized on GitHub via `--match-head-commit` and branch protection, without holding `launch.lock`); otherwise the PR stays open. A request
 after the merge (`waiting-validation`, a backfill) and a manual PR without attempts merge as before.
 
 ## Roles and Decisions
@@ -2183,16 +2184,14 @@ from `scripts/settings-defaults.json` (`reviewBots`), none are listed in
 `deploy.mjs merge --root DIR --issue KEY --attempt N --already-merged` and
 `deploy.mjs outcome --root DIR --issue KEY --attempt N` (plus `--config`/`--repo` when absent from the attempt record)
 build the request from the registered attempt's confirmed Ship report, never invoke `gh pr merge`, and refuse without
-writing a run if the PR is still open or its merged head differs from the Ship certificate. It locks one open run per product in landing/deploy, records
-pre-merge rollback target and action intentions with read-backs, and uses raw PR
-publications after the latest Ship marker on the same head; a `Бот:` certificate
-waives bot waits. Managed attempts still check late PR remarks. QA beforeMerge and
-landing tip remain merge gates; an open unvalidated run on a red main tip yields
-to the corrective Issue authorized by `landing-guard.mjs corrective` for that red
-SHA and closes via the green corrective merge commit (`correctedBy`) instead of
-hanging on its own red commit. After merging it waits up to 4 minutes outside
-the lock for the main check on the merge commit; `waiting-validation` means repeat
-the same call. The ledger gets a DEPLOY line only when run state changes. It never uses auto-merge. Manual pack PRs without
+writing a run if the PR is still open or its merged head differs from the Ship certificate. Merges are not globally serialized across unrelated open deploy runs (`--match-head-commit` and branch protection serialize ref updates); each run records its
+pre-merge rollback target and action intentions with read-backs, and checks raw PR
+publications once after the latest Ship marker on the same head; a `Бот:` certificate
+waives bot waits. Managed attempts still check late PR remarks. QA beforeMerge (started in parallel with review by default via `qa.earlyStart`) and
+landing tip remain merge gates; when PR CI already verified the identical merge commit tree,
+Deploy marks `landing` green without waiting for a duplicate post-merge `main` push run (and subsequent merges reuse that verified tip). Ordinary `kind: "pack"` (non-release) and `kind: "none"` runs close immediately on merge (`closedAt` and `outcome` recorded; optional `check --surface none` can still upgrade a `none` run). When the merge tree differs, Deploy waits up to 4 minutes outside
+the lock for the main check on the merge commit (`waiting-validation` means repeat
+the same call); a red main tip yields to the corrective Issue authorized by `landing-guard.mjs corrective` for that red SHA and closes via `correctedBy`. The ledger gets a DEPLOY line only when run state changes. It never uses auto-merge. Manual pack PRs without
 registry attempts skip landing-drain record. CLI calls are bounded at 120 seconds.
 Before an issue-only merge, Deploy rereads the current body, marker, label and
 approved whole-body fingerprint; changed or revoked approval stops the merge (K-21).

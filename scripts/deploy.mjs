@@ -371,14 +371,50 @@ export async function runDeploy(command, request, clock = {}) {
     const api = (target, endpoint) => JSON.parse(vercel(['api', endpoint, '--scope', target.recipe.team]));
     const domain = target => api(target, `/v13/deployments/${target.recipe.domain}?teamId=${encodeURIComponent(target.recipe.team)}`);
     const project = target => api(target, `/v9/projects/${target.projectId}`);
+    const isGitRepo = () => {
+      try {
+        const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+        cli('git', ['rev-parse', '--git-dir'], { cwd: request.worktree, env });
+        return true;
+      } catch { return false; }
+    };
+    const readCommitTree = sha => {
+      if (!SHA.test(sha ?? '')) return null;
+      if (isGitRepo()) {
+        try {
+          const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+          const tree = cli('git', ['rev-parse', '--quiet', '--verify', `${sha}^{tree}`], { cwd: request.worktree, env, stdio: ['ignore', 'pipe', 'ignore'] });
+          if (SHA.test(tree)) return tree;
+        } catch {}
+      }
+      try {
+        const tree = gh(`repos/${request.repo}/commits/${sha}`)?.commit?.tree?.sha;
+        return SHA.test(tree ?? '') ? tree : null;
+      } catch { return null; }
+    };
+    const buildAutoCloseOutcome = (targetRun, correctedRef) => {
+      const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
+      const rows = targetRun.targets.map(t => t.recipe.kind === 'pack'
+        ? { target: t.index, outcome: order[3], reason: undefined, note: undefined, versionProven: false, proof: undefined }
+        : { target: t.index, outcome: order[2], reason: t.recipe.reason, note: undefined, versionProven: false, proof: undefined });
+      rows.sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
+      return {
+        outcome: rows[0]?.outcome ?? null,
+        targets: rows,
+        followups: targetRun.followups ?? [],
+        noTargets: false,
+        projectUpdateAllowed: false,
+        ...(correctedRef ? { correctedBy: { issue: correctedRef.issue, head: correctedRef.head, pr: correctedRef.pr, merge: correctedRef.merge } } : {}),
+        ...(targetRun.size ? { size: targetRun.size, sizeLine: targetRun.sizeLine ?? formatSizeLine(targetRun.size) } : {}),
+        ...qaOutcome(request.root, targetRun),
+      };
+    };
+    const canAutoClose = (targetRun, landingReady) => !targetRun.closedAt
+      && landingReady
+      && !targetRun.release
+      && targetRun.targets.length > 0
+      && targetRun.targets.every(target => target.recipe.kind === 'none' || (target.recipe.kind === 'pack' && !isPackRelease()));
     const follows = (base, actual) => SHA.test(actual ?? '') && (actual === base || ['identical', 'ahead'].includes(gh(`repos/${run?.repo ?? request.repo}/compare/${base}...${actual}`).status));
-    const isUnstartedMergedRun = (row, repo) => row.repo === repo
-      && SHA.test(row.merge ?? '')
-      && !row.stop
-      && Object.keys(row.intents ?? {}).length === 0
-      && !(row.targets ?? []).some(target => target.proof || target.rolledBack || target.failed || target.unread);
-    const isUnvalidatedMergedRun = (row, repo) => isUnstartedMergedRun(row, repo)
-      && !(row.landing?.code === 0 && row.landing.sha === row.merge);
     const readGuardRecord = sha => {
       const file = path.join(request.root, 'landing/guard', `${sha}.json`);
       return fs.existsSync(file) ? readJson(file) : null;
@@ -388,28 +424,6 @@ export async function runDeploy(command, request, clock = {}) {
       && canonical(record.validation) === canonical(config.landing?.validation)
       && record.corrective?.redSha === sha
       && (issue ? record.corrective.issue === issue : /^[A-Z][A-Z0-9]*-\d+$/.test(record.corrective.issue ?? '')));
-    const redChainFrom = (startSha, candidates, repo, allowSupersededTop = false) => {
-      if (!SHA.test(startSha ?? '') || !candidates.length) return null;
-      const byMerge = new Map();
-      for (const entry of candidates) {
-        if (!isUnstartedMergedRun(entry.row, repo) || byMerge.has(entry.row.merge)) return null;
-        byMerge.set(entry.row.merge, entry);
-      }
-      const chain = [], seen = new Set();
-      let curSha = startSha;
-      while (curSha && !seen.has(curSha)) {
-        const entry = byMerge.get(curSha);
-        if (!entry) break;
-        if (chain.length === 0 && !allowSupersededTop && !isUnvalidatedMergedRun(entry.row, repo)) return null;
-        seen.add(curSha);
-        chain.push(entry);
-        const prevSha = entry.row.correctiveFor;
-        if (!prevSha) break;
-        if (!validGuardAuth(readGuardRecord(prevSha), prevSha, repo, entry.row.issue)) return null;
-        curSha = prevSha;
-      }
-      return chain.length === candidates.length ? chain : null;
-    };
     const verifiedCorrectiveLanding = subject => {
       if (!config.landing?.validation || !SHA.test(subject?.merge ?? '')) return null;
       const allRuns = filesIn(path.dirname(runFile)).map(file => readJson(file));
@@ -437,22 +451,6 @@ export async function runDeploy(command, request, clock = {}) {
         }
         cur = next;
       }
-    };
-    const rollbackHeldBy = (candidates, repo, { issue, head, fix, includeArchived = false }) => {
-      if (!config.landing?.validation || !candidates.length) return [];
-      const active = filesIn(path.join(request.root, 'landing/rollback')).map(file => readJson(file));
-      const archived = includeArchived ? filesIn(path.join(request.root, 'landing/rollback/archive')).map(file => readJson(file)) : [];
-      const matchingRbs = [
-        ...active.filter(rb => rb.issue && rb.issue === issue && (fix === rb.issue || (includeArchived && rb.fix?.head === head))),
-        ...archived.filter(rb => rb.issue && rb.issue === issue && rb.fix?.head === head),
-      ];
-      if (!matchingRbs.length) return [];
-      const rbHeads = new Set(matchingRbs.map(rb => rb.head));
-      return candidates.filter(({ row }) => {
-        if (!isUnstartedMergedRun(row, repo)) return false;
-        const corr = verifiedCorrectiveLanding(row);
-        return Boolean(corr && corr.chainHeads.some(chainHead => rbHeads.has(chainHead)));
-      });
     };
     const quick = (target, address) => {
       let result = 'green', reason = '';
@@ -503,11 +501,14 @@ export async function runDeploy(command, request, clock = {}) {
         catch (error) { if (gated()) throw new Error(`deploy: merge confirmed, qa/state.json not advanced (${error.message}); repeat merge`); }
       };
       // GitHub's merge fact, then the state advance; right after `gh pr merge` this runs under the same state mutex.
+      let mergeConfirmed = false;
       const confirmMerge = () => {
+        if (mergeConfirmed) return;
         const merged = gh(`repos/${request.repo}/pulls/${binding.pr}`);
         need(merged.merged && merged.head.sha === request.head && SHA.test(merged.merge_commit_sha) && Number.isFinite(stamp(merged.merged_at)), 'merge not confirmed');
         run.merge = merged.merge_commit_sha; run.mergedAt = stamp(merged.merged_at);
         recordQaMerge(merged);
+        mergeConfirmed = true;
       };
       // MONO-532 (R9): a merge without the tester carries its line (по запросу, ещё не настроен, не подключён) to the closeout.
       let testerLine = null;
@@ -537,11 +538,39 @@ export async function runDeploy(command, request, clock = {}) {
         }
         let corrected = null;
         if (config.landing?.validation) {
-          run.landing = await landingCheck({ root: request.root, repo: request.repo, sha: run.merge, config: request.config });
+          const validationCheck = config.landing.validation.check;
+          let verifiedByPrCi = false;
+          if (run.prValidationCheck === validationCheck && !readGuardRecord(run.merge)?.lastResult) {
+            const headTree = readCommitTree(request.head);
+            const mergeTree = headTree ? readCommitTree(run.merge) : null;
+            if (headTree && mergeTree && headTree === mergeTree) {
+              run.landing = {
+                code: 0,
+                outcome: 'pass',
+                reason: 'verified by PR CI on identical tree',
+                sha: run.merge,
+                check: validationCheck,
+                tree: mergeTree,
+                verifiedByPrCi: true,
+              };
+              verifiedByPrCi = true;
+            }
+          }
+          if (!verifiedByPrCi) {
+            run.landing = await landingCheck({ root: request.root, repo: request.repo, sha: run.merge, config: request.config });
+          }
           corrected = verifiedCorrectiveLanding(run);
           persist();
         }
+        const landingReady = !config.landing?.validation || (run.landing?.code === 0 && run.landing.sha === run.merge) || Boolean(corrected);
+        if (canAutoClose(run, landingReady)) {
+          run.outcome = buildAutoCloseOutcome(run, corrected);
+          run.closedAt = now();
+          if (run.targets.some(target => target.recipe.kind === 'none')) run.autoClosed = 'none';
+          persist();
+        }
         return { state: run.landing && run.landing.code !== 0 && !corrected ? 'waiting-validation' : 'merged', head: run.head, merge: run.merge, landing: run.landing,
+          ...(run.closedAt ? { closed: true, closedAt: run.closedAt, outcome: run.outcome?.outcome ?? null } : {}),
           ...(corrected ? { correctedBy: { issue: corrected.issue, head: corrected.head, pr: corrected.pr, merge: corrected.merge } } : {}),
           targets: run.targets.map(target => target.index),
           ...(testerLine ? { tester: testerLine } : {}),
@@ -618,40 +647,6 @@ export async function runDeploy(command, request, clock = {}) {
         && row.pr === binding.pr && row.issue === request.issue && row.repo === request.repo) {
         row.closedAt = now(); row.supersededBy = request.head; save(file, row);
       }
-      const openOthers = runs.filter(({ row }) => row.head !== request.head && !row.closedAt);
-      const heldSet = new Set(rollbackHeldBy(openOthers, request.repo, { issue: request.issue, head: request.head, fix: request.fix, includeArchived: Boolean(pr.merged) }));
-      const unheldOthers = openOthers.filter(entry => !heldSet.has(entry));
-      let correctiveFor = run?.correctiveFor ?? null;
-      let checkedLanding = null;
-      if (openOthers.length) {
-        need(config.landing?.validation, 'another deploy run is open');
-      }
-      if (unheldOthers.length) {
-        if (!pr.merged) {
-          const tip = gh(`repos/${request.repo}/commits/main`).sha;
-          const chain = redChainFrom(tip, unheldOthers, request.repo);
-          need(chain, 'another deploy run is open');
-          const guard = await landingCheck({ root: request.root, config: request.config, repo: request.repo, sha: tip });
-          const record = readGuardRecord(tip);
-          need(guard.code === 1, 'another deploy run is open');
-          need(validGuardAuth(record, tip, request.repo, request.issue), 'landing tip is red; corrective authorization required');
-          correctiveFor = tip;
-          checkedLanding = { tip, guard, record };
-        } else if (correctiveFor) {
-          const chain = redChainFrom(correctiveFor, unheldOthers, request.repo, true);
-          const record = readGuardRecord(correctiveFor);
-          need(chain && validGuardAuth(record, correctiveFor, request.repo, request.issue), 'another deploy run is open');
-        } else {
-          const candidateTips = unheldOthers.filter(({ row }) => isUnvalidatedMergedRun(row, request.repo))
-            .filter(({ row }) => {
-              const rec = readGuardRecord(row.merge);
-              return rec?.lastResult?.code === 1 && validGuardAuth(rec, row.merge, request.repo, request.issue);
-            });
-          const tipEntry = candidateTips.length === 1 && redChainFrom(candidateTips[0].row.merge, unheldOthers, request.repo, true) ? candidateTips[0] : null;
-          need(tipEntry && SHA.test(pr.merge_commit_sha ?? '') && pr.merge_commit_sha !== tipEntry.row.merge && follows(tipEntry.row.merge, pr.merge_commit_sha), 'another deploy run is open');
-          correctiveFor = tipEntry.row.merge;
-        }
-      }
       const browserApprovalFresh = mark => {
         const at = stamp(mark?.at), time = now();
         return Number.isFinite(at) && at <= time && time - at <= 600_000;
@@ -671,7 +666,6 @@ export async function runDeploy(command, request, clock = {}) {
           need(ready(target.baseline) && target.baseline.id && target.baseline.url && target.projectId, 'production rollback target unavailable');
         }
       }
-      if (correctiveFor) run.correctiveFor = correctiveFor;
       if (!run.release && isPackRelease()) run.release = true;
       const keepQaAdmission = snapshot => {
         run.qaAdmission = { shipCertificate: request.certificate, state: qaGateBasis(request.root, request.issue, snapshot) };
@@ -702,6 +696,21 @@ export async function runDeploy(command, request, clock = {}) {
       if (pr.merged) bindRepairs();
       if (!pr.merged) {
         const afkWebTargets = request.afk ? run.targets.filter(target => target.recipe.kind === 'vercel') : [];
+        if (config.landing?.validation) {
+          const tip = gh(`repos/${request.repo}/commits/main`).sha;
+          const existingGuard = readGuardRecord(tip);
+          const tipVerified = existingGuard?.lastResult?.code !== 1
+            && runs.some(({ row }) => row.repo === request.repo && row.merge === tip && row.landing?.code === 0 && row.landing.sha === tip);
+          if (tipVerified) {
+            delete run.correctiveFor;
+          } else {
+            const guard = await landingCheck({ root: request.root, config: request.config, repo: request.repo, sha: tip });
+            const record = readGuardRecord(tip);
+            need(guard.code === 0 || (guard.code === 1 && validGuardAuth(record, tip, request.repo, request.issue)), 'landing tip is red; corrective authorization required');
+            if (guard.code === 1) run.correctiveFor = tip;
+            else delete run.correctiveFor;
+          }
+        }
         const legacyNoBot = request.certificate !== undefined && !binding.bot;
         const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, legacyNoBot ? null : 0);
         need(snapshot.head === request.head && snapshot.state === 'OPEN', 'head changed; back to Ship');
@@ -720,21 +729,30 @@ export async function runDeploy(command, request, clock = {}) {
         if (required.length > 0) {
           need(required.every(name => blockingChecks.some(check => checkName(check) === name && isGreen(check))), 'checks unfinished or red');
         }
-        const readPublications = () => readPrPublications(request.repo, binding.pr, { includeReviews: true });
-        const refusal = mergeRemarkRefusal({ snapshot, ...readPublications() }, request, binding, entry, bots);
+        let publications;
+        try {
+          publications = readPrPublications(request.repo, binding.pr, { includeReviews: true });
+        } catch (error) {
+          if (error?.status == null && error?.signal == null && error?.code == null && !error?.stderr) throw error;
+          const detail = (error.stderr?.toString().trim() || error.message).replace(/\s+/g, ' ');
+          const reason = `final PR remarks read failed: ${detail}; repeat deploy merge`;
+          return { state: 'waiting-remarks', outcome: null, reason, lines: [reason] };
+        }
+        if (!SHA.test(publications.pr?.head?.sha ?? '') || !['open', 'closed'].includes(publications.pr.state)) {
+          const reason = 'final PR remarks read failed: PR head or state incomplete in GitHub response; repeat deploy merge';
+          return { state: 'waiting-remarks', outcome: null, reason, lines: [reason] };
+        }
+        need(publications.pr.head.sha === request.head && publications.pr.state === 'open', 'head changed or PR closed; back to Ship');
+        const prData = { snapshot, ...publications };
+        const refusal = mergeRemarkRefusal(prData, request, binding, entry, bots);
         need(!refusal, refusal);
-        if (config.landing?.validation) {
-          const tip = gh(`repos/${request.repo}/commits/main`).sha;
-          const reused = checkedLanding && checkedLanding.tip === tip;
-          const guard = reused ? checkedLanding.guard : await landingCheck({ root: request.root, config: request.config, repo: request.repo, sha: tip });
-          const record = reused ? checkedLanding.record : readGuardRecord(tip);
-          if (unheldOthers.length && !reused) {
-            need(redChainFrom(tip, unheldOthers, request.repo), 'another deploy run is open');
-            need(guard.code === 1, 'another deploy run is open');
-          }
-          need(guard.code === 0 || (guard.code === 1 && validGuardAuth(record, tip, request.repo, request.issue)), 'landing tip is red; corrective authorization required');
-          if (guard.code === 1) run.correctiveFor = tip;
-          else delete run.correctiveFor;
+        if (config.landing?.validation?.check && snapshot.checks.some(check =>
+          checkName(check) === config.landing.validation.check
+          && check.head === request.head
+          && (check.__typename === 'StatusContext'
+            ? check.state === 'SUCCESS'
+            : check.status === 'COMPLETED' && check.conclusion === 'SUCCESS'))) {
+          run.prValidationCheck = config.landing.validation.check;
         }
         if (afkWebTargets.some(target => !browserReady(target))) return browserWait;
         // MONO-529 (finding 6): QA is read again right before the merge; a pass started or settled on this SHA since the
@@ -750,37 +768,20 @@ export async function runDeploy(command, request, clock = {}) {
           if (!refusal && lateGated) keepQaAdmission(snapshot);
           return refusal;
         }, () => {
-          // MONO-542: the attempt is checked again right before the merge, under launch.lock (which every attempt
-          // registration holds) through `gh pr merge`, so no first attempt registers between the check and the merge.
-          const waiting = withLockSync(path.join(request.root, 'launch.lock'), () => {
-            const currentAttempt = requireCurrentAttempt(request);
-            // MONO-532: the settings lock holds since the QA check; a change made without it (an edit by hand) still stops
-            // the merge: the tester decision and the recipe fingerprint must be the checked ones.
-            refreshQa();
-            need(gated() === lateGated && recipeDigest() === lateDigest, 'the tester settings changed since the QA check; repeat deploy merge');
-            let sameHead, refusal;
-            try {
-              const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, legacyNoBot ? null : 0);
-              const current = { snapshot, ...readPublications() };
-              const { pr } = current;
-              if (!SHA.test(pr?.head?.sha ?? '') || !['open', 'closed'].includes(pr.state) ||
-                !['OPEN', 'CLOSED', 'MERGED'].includes(snapshot.state)) throw new Error('PR head or state incomplete in GitHub response');
-              sameHead = snapshot.head === request.head && snapshot.state === 'OPEN' && pr.head.sha === request.head && pr.state === 'open';
-              if (sameHead) refusal = mergeRemarkRefusal(current, request, binding, currentAttempt, bots);
-            } catch (error) {
-              const detail = (error.stderr?.toString().trim() || error.message).replace(/\s+/g, ' ');
-              const reason = `final PR remarks read failed: ${detail}; repeat deploy merge`;
-              return { state: 'waiting-remarks', outcome: null, reason, lines: [reason] };
-            }
-            need(sameHead, 'head changed or PR closed; back to Ship');
-            need(!refusal, refusal);
-            if (afkWebTargets.some(target => !browserApprovalFresh(target.browserReady))) return browserWait;
-            // Only a merge that passed the last checks reserves the deploy run and rollback target.
-            bindRepairs();
-            persist(); // Immutable pre-merge rollback target is read back before gh writes.
-            cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
-          });
-          if (waiting) return waiting;
+          const currentAttempt = requireCurrentAttempt(request);
+          // MONO-532: the settings lock holds since the QA check; a change made without it (an edit by hand) still stops
+          // the merge: the tester decision and the recipe fingerprint must be the checked ones.
+          refreshQa();
+          need(gated() === lateGated && recipeDigest() === lateDigest, 'the tester settings changed since the QA check; repeat deploy merge');
+          if (currentAttempt !== entry) {
+            const lateRefusal = mergeRemarkRefusal(prData, request, binding, currentAttempt, bots);
+            need(!lateRefusal, lateRefusal);
+          }
+          if (afkWebTargets.some(target => !browserApprovalFresh(target.browserReady))) return browserWait;
+          // Only a merge that passed the last checks reserves the deploy run and rollback target.
+          bindRepairs();
+          persist(); // Immutable pre-merge rollback target is read back before gh writes.
+          cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
           confirmMerge(); // before the state mutex is released: no snapshot read in between can predate the advance
           return null;
         });
@@ -810,7 +811,9 @@ export async function runDeploy(command, request, clock = {}) {
     }
     // MONO-529: a gate.json recorded again after the closeout (a repaired backfill) still reaches the closed outcome.
     // An ungated outcome is read again: an on-request pass finished after the closeout still brings its lists.
-    if (run.closedAt) {
+    const upgradingNone = run.autoClosed === 'none'
+      && ((command === 'check' && request.surface === 'none') || (command === 'outcome' && run.noneCheckRecorded));
+    if (run.closedAt && !upgradingNone) {
       if (command === 'outcome') refreshUngated();
       if (run.outcome?.qa && run.outcome.qa.state !== 'not-connected') return { state: 'closed', ...run.outcome };
       // An ungated outcome is never taken from the cache: a pass finished later brings its lists, one started later none.
@@ -842,19 +845,6 @@ export async function runDeploy(command, request, clock = {}) {
     const actionFailure = error => error.qa ? qaBlocked(error) : stopped(error.message, target);
     if (['prove', 'local', 'check', 'rollback', 'return'].includes(command)) need(target, 'affected target index required');
     if (['local', 'prove', 'return'].includes(command)) {
-      const openOthers = filesIn(path.dirname(runFile))
-        .map(file => ({ file, row: readJson(file) }))
-        .filter(({ row }) => row.head !== run.head && !row.closedAt);
-      if (openOthers.length) {
-        const heldSet = new Set(rollbackHeldBy(openOthers, run.repo, { issue: run.issue, head: run.head, fix: request.fix, includeArchived: true }));
-        const unheldOthers = openOthers.filter(entry => !heldSet.has(entry));
-        if (unheldOthers.length) {
-          const predChain = run.correctiveFor
-            && validGuardAuth(readGuardRecord(run.correctiveFor), run.correctiveFor, run.repo, run.issue)
-            && redChainFrom(run.correctiveFor, unheldOthers, run.repo, true);
-          need(predChain, 'another deploy run is open');
-        }
-      }
       const foreignRollback = filesIn(path.join(request.root, 'landing/rollback'))
         .map(file => readJson(file))
         .find(rb => rb.head !== run.head && rb.fix?.head !== run.head);
@@ -875,13 +865,6 @@ export async function runDeploy(command, request, clock = {}) {
         ? (runAction => withReleaseAdmission(() => { guard?.(); return runAction(); }))
         : undefined,
     });
-    const isGitRepo = () => {
-      try {
-        const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-        cli('git', ['rev-parse', '--git-dir'], { cwd: request.worktree, env });
-        return true;
-      } catch { return false; }
-    };
     const releaseVerificationOn = sha => {
       if (config?.orchestration?.delivery?.releaseVerification === true) return true;
       if (!SHA.test(sha ?? '')) throw new Error(`не удалось прочитать настройки выпуска: неверный коммит ${sha}`);
@@ -1006,6 +989,7 @@ export async function runDeploy(command, request, clock = {}) {
       if (request.result === 'unavailable') need(request.reason && request.who, 'unavailable check needs reason and who');
       need(!currentChecks(target).some(check => check.id === request.id && check.kind === request.kind && check.surface === surface && check.attempt === request.attempt && check.result !== 'unavailable'), 'check attempt already recorded');
       target.checks.push({ id: request.id, url: request.url, kind: request.kind, result: request.result, reason: request.reason, who: request.who, browserAvailable: available || undefined, blockedBy: request.blockedBy, observed: request.observed, release: request.release, attempt: request.attempt, surface, at: now() });
+      if (surface === 'none' && run.autoClosed === 'none') run.noneCheckRecorded = true;
       if ((request.result !== 'unavailable' || available) && run.stop?.browser && !browserMissing(target)) delete run.stop;
       persist();
       if (surface === 'browser' && request.result === 'unavailable' && !available) return stopped(request.reason, target, true);
@@ -1471,13 +1455,14 @@ export async function runDeploy(command, request, clock = {}) {
         ...(corrected ? { correctedBy: { issue: corrected.issue, head: corrected.head, pr: corrected.pr, merge: corrected.merge } } : {}),
         ...(run.size ? { size: run.size, sizeLine: run.sizeLine ?? formatSizeLine(run.size) } : {}),
         ...qaOutcome(request.root, run) };
+      delete run.autoClosed; delete run.noneCheckRecorded;
       run.closedAt = now(); run.outcome = result; persist();
       return { state: 'closed', ...result };
     }
   });
   // Merge waits ≤4 min for the main check outside deploy.lock; a pause plus a bounded guard read (≤40 s) must fit.
   // The main check finishes in about a minute, so poll every 3 s for the first 90 s and 5 s after that.
-  let landing = command === 'merge' && !result.correctedBy ? result.landing : null, waited = false;
+  let landing = command === 'merge' && !result.correctedBy ? result.landing : null, waited = false, closedMeta = null;
   while (landing?.code === 2 && now() + 45_000 <= started + 240_000) {
     const pause = now() - started < 90_000 ? 3_000 : 5_000;
     await sleep(pause); waited = true; landing = await landingCheck({ root: request.root, repo: request.repo, sha: result.merge, config: request.config });
@@ -1485,9 +1470,29 @@ export async function runDeploy(command, request, clock = {}) {
   if (waited) landing = await withLock(lock, () => { // Only the result write retakes the lock; a newer persisted result wins.
     const run = readJson(runFile), logged = phase(run);
     need(run.merge === result.merge && !run.closedAt, 'run changed while waiting for main check');
-    if (canonical(run.landing) === canonical(result.landing)) { run.landing = landing; write(run, logged); } return run.landing;
+    if (canonical(run.landing) === canonical(result.landing)) {
+      run.landing = landing;
+      if (landing.code === 0 && !run.release && run.targets.length > 0
+        && run.targets.every(target => target.recipe.kind === 'none' || target.recipe.kind === 'pack')) {
+        const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
+        const rows = run.targets.map(t => t.recipe.kind === 'pack'
+          ? { target: t.index, outcome: order[3], reason: undefined, note: undefined, versionProven: false, proof: undefined }
+          : { target: t.index, outcome: order[2], reason: t.recipe.reason, note: undefined, versionProven: false, proof: undefined });
+        rows.sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
+        run.outcome = {
+          outcome: rows[0]?.outcome ?? null, targets: rows, followups: run.followups ?? [], noTargets: false, projectUpdateAllowed: false,
+          ...(run.size ? { size: run.size, sizeLine: run.sizeLine ?? formatSizeLine(run.size) } : {}),
+          ...qaOutcome(request.root, run),
+        };
+        run.closedAt = now();
+        if (run.targets.some(target => target.recipe.kind === 'none')) run.autoClosed = 'none';
+        closedMeta = { closed: true, closedAt: run.closedAt, outcome: run.outcome.outcome };
+      }
+      write(run, logged);
+    }
+    return run.landing;
   });
-  const state = waited ? { ...result, state: landing.code ? 'waiting-validation' : 'merged', landing } : result;
+  const state = waited ? { ...result, state: landing.code ? 'waiting-validation' : 'merged', landing, ...(closedMeta ?? {}) } : result;
   return landing?.code === 2 ? { ...state, reason: 'проверка main ещё идёт, повтори merge' } : state;
 }
 

@@ -20,13 +20,19 @@ export function qaBeforeMerge(config) {
   if (typeof value === 'boolean') return value;
   try { return JSON.parse(fs.readFileSync(PACK_DEFAULTS, 'utf8')).qa?.beforeMerge !== false; } catch { return true; }
 }
+// Parallel pre-merge QA: starts with review from the confirmed code report unless explicitly turned off.
+export function qaEarlyStart(config) {
+  const value = config?.qa?.earlyStart;
+  if (typeof value === 'boolean') return value;
+  try { return JSON.parse(fs.readFileSync(PACK_DEFAULTS, 'utf8')).qa?.earlyStart !== false; } catch { return true; }
+}
 
 export function validateQaConfig(qa, config = {}) {
   const need = (ok, message) => { if (!ok) throw new Error(`qa: ${message}`); };
   need(object(qa), 'must be an object');
   need(Object.keys(qa).every(key => ['mode', 'install', 'start', 'ready', 'data', 'forbiddenActions', 'skills', 'beforeMerge', 'earlyStart', 'screenCheck', 'seats'].includes(key)), 'unknown field');
   if (Object.hasOwn(qa, 'beforeMerge')) need(typeof qa.beforeMerge === 'boolean', 'beforeMerge must be boolean');
-  // Off by default: only an explicit true lets the tester start before green Ship.
+  // On by default: the tester starts in parallel with review from the confirmed code report; false turns it off.
   if (Object.hasOwn(qa, 'earlyStart')) need(typeof qa.earlyStart === 'boolean', 'earlyStart must be boolean');
   // MONO-481/506, on by default: a task with a mockup waits for the host's screen check before the first review round; false turns it off.
   if (Object.hasOwn(qa, 'screenCheck')) need(typeof qa.screenCheck === 'boolean', 'screenCheck must be boolean');
