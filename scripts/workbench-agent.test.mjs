@@ -1741,4 +1741,41 @@ test('MONO-1056: Mode 3 collect auto-adopts verified U4 chains, refuses broken c
   assert.equal(readAdoption(root, pub.number, 'orch-broken'), null);
   assert.equal(readOperation(root)?.open, true);
   closeOperation(root, opBroken.id, { outcome: 'installed', collected: true, removeActiveFile: true });
+
+  // 6. MONO-1061: if readyClock was null due to a clock glitch at readyAt, collect backfills it on recovery.
+  const opNullClock = createOperation(root, {
+    id: 'op-null-ready-clock', tag: 'v0.75.9', version: '0.75.9', sha: 'a'.repeat(40),
+    publicationNumber: pub.number, productsRoot: path.dirname(root), bootUuid: null, home,
+    installer: { pid: 999803, procStart: 'Mon Jan  1 00:00:00 2026', processGroup: 999803 },
+  }).operation;
+  updateOperation(root, opNullClock.id, d => {
+    d.phase = 'collecting';
+    d.outcome = 'installed';
+    d.readyAt = readyAt;
+    d.readyClock = null;
+    d.collected = false;
+    d.exitKind = 'handedOver';
+    d.selected = { sessions: [{ claudeId: 'orch-broken', profile: 'claude-depot' }], sessionIds: ['orch-broken'], mode: 'work', root };
+  });
+  // First tick: clock still failing -> stays non-crashing, readyClock remains null.
+  collectPublicationAdoptions({
+    root,
+    op: readOperation(root),
+    home,
+    profiles: [{ name: 'claude', dir: claude }, { name: 'claude-depot', dir: depot }],
+    readClock: () => { throw new Error('ETIMEDOUT'); },
+  });
+  assert.equal(readOperation(root)?.readyClock, null);
+  // Second tick: clock recovers -> readyClock and bootUuid are backfilled on operation.json.
+  collectPublicationAdoptions({
+    root,
+    op: readOperation(root),
+    home,
+    profiles: [{ name: 'claude', dir: claude }, { name: 'claude-depot', dir: depot }],
+    readClock: () => makeClock(250),
+  });
+  const healed = readOperation(root);
+  assert.deepEqual(healed?.readyClock, makeClock(250));
+  assert.equal(healed?.bootUuid, BOOT_A);
+  closeOperation(root, opNullClock.id, { outcome: 'installed', collected: true, removeActiveFile: true });
 });

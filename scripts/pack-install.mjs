@@ -2895,10 +2895,11 @@ async function installMultiPlace(input, overrides = {}) {
           readyAtIso = finalized.publication.readyAt;
         }
         if (activeOp) {
-          const readyClk = readMonotonicClock({ readClock: options.readClock });
+          const readyClk = readMonotonicClock({ readClock: options.readClock, retries: 2 });
           activeOp = updateOperation(wb.root, activeOp.id, op => {
             op.readyAt = readyAtIso;
             op.readyClock = readyClk.ok ? readyClk.reading : null;
+            if (readyClk.ok && readyClk.reading?.bootUuid && !op.bootUuid) op.bootUuid = readyClk.reading.bootUuid;
             if (result.publication?.number !== undefined) op.publicationNumber = result.publication.number;
             op.holdU3 = false;
             op.locksTaken = false;
