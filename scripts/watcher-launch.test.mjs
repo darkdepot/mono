@@ -18,6 +18,7 @@ import { fixtureGitEnv } from './fixtures/workbench.mjs';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { verifyIdeaArtifact } from './orchestrator/command-state.mjs';
 import { checkIdea, ideaFingerprint } from './idea-gate.mjs';
+import { preapplyRollbackBody } from './orchestrator/launch.mjs';
 import { createHash } from 'node:crypto';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
@@ -167,13 +168,20 @@ test('Codex MCP launch pins BASE, resumes with that list, and backfills legacy a
 test('a saved Workbench prompt cannot repeat a pending or reverted pre-application', async () => {
   const f = fixture();
   try {
-    assert.match(f.dispatch().stderr, /watcher-required/);
+    const wt = path.join(f.repo, '.worktrees', f.issue);
+    pass(f.run('git', ['worktree', 'add', wt, '-b', `mono/${f.issue.toLowerCase()}`]));
+    put(path.join(wt, 'dirty'), 'x');
+    assert.match(f.dispatch().stderr, /dirty/);
+    fs.unlinkSync(path.join(wt, 'dirty'));
     const file = path.join(f.root, 'dispatch', f.issue + '-a1', 'spawn.json');
     const saved = read(file);
-    pulse(f.root);
     const workbenchPreapply = 'PREAPPLY ' + f.issue + ' base ' + pass(f.run('git', ['rev-parse', 'HEAD'])) + ' per mandate example';
     atomicJson(file, { ...saved, workbenchAppliedHead: pass(f.run('git', ['rev-parse', 'HEAD'])), workbenchPreapply });
-    for (const text of ['', '- previous ' + workbenchPreapply + '-other']) {
+    for (const text of [
+      '',
+      '- previous ' + workbenchPreapply + '-other',
+      `- 2026-12-22T10:00:00Z ${workbenchPreapply}\n- 2026-12-22T10:00:01Z ${preapplyRollbackBody(workbenchPreapply)}\n`,
+    ]) {
       put(path.join(f.root, 'ledger.md'), text);
       const refused = f.call('orchestrator/spawn.mjs', '--request', file);
       assert.notEqual(refused.status, 0);
@@ -191,52 +199,46 @@ test('a saved Workbench prompt cannot repeat a pending or reverted pre-applicati
   } finally { await f.cleanup(); }
 });
 
-test('launch-watcher-required', async t => {
+test('MONO-1084: direct start works without watcher PID/pulse, control.state, or two-phase ACK; explicit owner control.halt still stops launch', async t => {
   const f = fixture();
   try {
-    // Dispatch prepares the request even when the shared launch boundary refuses it.
-    const absent = f.dispatch(); assert.notEqual(absent.status, 0); assert.match(absent.stderr, /watcher-required:.*watch-workers\.mjs/);
-    const requestFile = path.join(f.root, 'dispatch', `${f.issue}-a1`, 'spawn.json');
-    pass(f.call('orchestrator/spawn.mjs', '--pins', requestFile));
-    for (const [name, change] of [
-      ['missing', () => fs.rmSync(path.join(f.root, 'watcher.json'))],
-      ['stale', p => { p.beatAt = new Date(Date.now() - 91_000).toISOString(); }],
-      ['future', p => { p.beatAt = new Date(Date.now() + 60_000).toISOString(); }],
-      ['dead', p => { p.pid = 2147483647; }],
-      ['reused', p => { p.procStart = 'another process incarnation'; }],
-    ]) await t.test(name, () => {
-      for (const launch of [() => f.dispatch(), () => f.call('orchestrator/spawn.mjs', '--request', requestFile)]) {
-        pulse(f.root); const p = read(path.join(f.root, 'watcher.json')); change(p);
-        if (name !== 'missing') atomicJson(path.join(f.root, 'watcher.json'), p);
-        const r = launch(); assert.notEqual(r.status, 0); assert.match(r.stderr, /watcher-required:/);
-        assert.deepEqual(read(path.join(f.root, 'workers.json')), {});
-        assert.equal(fs.existsSync(path.join(f.root, 'attempts.json')), false);
-      }
-    });
-    pulse(f.root); pass(f.dispatch());
-    // MONO-457: BASE hostVerification (Mono's own config) is pinned for the attempt and adds the dispatch block.
+    // Remove control.json and watcher.json entirely: direct start succeeds with handshake=direct and gates=[].
+    fs.rmSync(path.join(f.root, 'control.json'), { force: true });
+    fs.rmSync(path.join(f.root, 'watcher.json'), { force: true });
+    fs.rmSync(path.join(f.root, 'workers.json'), { force: true });
+    const first = JSON.parse(pass(f.dispatch()));
     const launched = path.join(f.root, 'dispatch', `${f.issue}-a1`);
+    assert.equal(read(path.join(launched, 'pins.json')).handshake, 'direct');
     assert.equal(read(path.join(launched, 'pins.json')).hostVerification, true);
-    // MONO-481: no mockup in the snapshot and no recipe switch: the attempt is not pinned with screenCheck.
     assert.equal(Object.hasOwn(read(path.join(launched, 'pins.json')), 'screenCheck'), false);
     assert.match(fs.readFileSync(path.join(launched, 'dispatch.md'), 'utf8'), /## Проверка на хосте\n\nPinned `hostVerification: true`/);
-    const entry = f.entry(); await stopped(entry.pid);
+    assert.equal(f.entry().gates, undefined);
+    await stopped(first.pid);
+
+    // Explicit owner halt still refuses dispatch, spawn and resume.
+    const requestFile = path.join(launched, 'spawn.json');
+    pass(f.call('orchestrator/spawn.mjs', '--pins', requestFile));
     const resumeFile = path.join(f.scratch, 'resume.md'); put(resumeFile, 'Continue the same issue.');
     const resumeRequest = path.join(f.scratch, 'resume.json'); atomicJson(resumeRequest, { root: f.root, issue: f.issue, resumeFile });
-    for (const name of ['missing', 'stale', 'future', 'dead', 'reused']) await t.test(`resume-${name}`, () => {
-      pulse(f.root); const p = read(path.join(f.root, 'watcher.json'));
-      if (name === 'missing') fs.unlinkSync(path.join(f.root, 'watcher.json'));
-      else { if (name === 'stale') p.beatAt = new Date(Date.now() - 91_000).toISOString();
-        if (name === 'future') p.beatAt = new Date(Date.now() + 60_000).toISOString();
-        if (name === 'dead') p.pid = 2147483647; if (name === 'reused') p.procStart = 'reused'; atomicJson(path.join(f.root, 'watcher.json'), p); }
-      const before = fs.readFileSync(path.join(f.root, 'workers.json'));
-      const r = f.call('orchestrator/resume.mjs', '--request', resumeRequest);
-      assert.notEqual(r.status, 0); assert.match(r.stderr, /watcher-required:/);
-      assert.deepEqual(fs.readFileSync(path.join(f.root, 'workers.json')), before);
-      assert.equal(read(path.join(f.root, 'attempts.json'))[f.issue], 1);
-    });
-    pulse(f.root); pass(f.call('orchestrator/resume.mjs', '--request', resumeRequest));
+    atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true });
+    for (const r of [f.dispatch(), f.call('orchestrator/spawn.mjs', '--request', requestFile), f.call('orchestrator/resume.mjs', '--request', resumeRequest)]) {
+      assert.notEqual(r.status, 0);
+      assert.match(r.stderr, /halt:/);
+    }
     assert.equal(read(path.join(f.root, 'attempts.json'))[f.issue], 1);
+
+    // Non-active control.state (idle/draining) and missing/stale/future/dead/reused watcher.json all resume directly.
+    for (const [name, setup] of [
+      ['missing-watcher-idle', () => { fs.rmSync(path.join(f.root, 'watcher.json'), { force: true }); atomicJson(path.join(f.root, 'control.json'), { state: 'idle', halt: false }); }],
+      ['stale-watcher-draining', () => { pulse(f.root); const p = read(path.join(f.root, 'watcher.json')); p.beatAt = new Date(Date.now() - 91_000).toISOString(); atomicJson(path.join(f.root, 'watcher.json'), p); atomicJson(path.join(f.root, 'control.json'), { state: 'draining', halt: false }); }],
+      ['dead-watcher-no-control', () => { pulse(f.root); const p = read(path.join(f.root, 'watcher.json')); p.pid = 2147483647; atomicJson(path.join(f.root, 'watcher.json'), p); fs.rmSync(path.join(f.root, 'control.json'), { force: true }); }],
+      ['reused-watcher', () => { pulse(f.root); const p = read(path.join(f.root, 'watcher.json')); p.procStart = 'reused'; atomicJson(path.join(f.root, 'watcher.json'), p); }],
+    ]) await t.test(`resume-${name}`, async () => {
+      setup();
+      const resumed = JSON.parse(pass(f.call('orchestrator/resume.mjs', '--request', resumeRequest)));
+      assert.equal(read(path.join(f.root, 'attempts.json'))[f.issue], 1);
+      await stopped(resumed.pid);
+    });
   } finally { await f.cleanup(); }
 });
 
@@ -302,36 +304,28 @@ test('watch-phase-regress one-shot scan preserves the live observer pulse', asyn
   } finally { if (watcher) await watcher.stop(); await f.cleanup(); }
 });
 
-test('launch-watcher-required through task-change resume: a refused resume records no task change', async t => {
-  for (const name of ['missing', 'stale', 'future', 'dead', 'reused']) await t.test(name, async () => {
-    const f = fixture();
-    try {
-      pulse(f.root); pass(f.dispatch()); const entry = f.entry(); await stopped(entry.pid);
-      const file = path.join(f.root, 'watcher.json'), p = read(file);
-      if (name === 'missing') fs.unlinkSync(file);
-      else {
-        if (name === 'stale') p.beatAt = new Date(Date.now() - 91_000).toISOString();
-        if (name === 'future') p.beatAt = new Date(Date.now() + 60_000).toISOString();
-        if (name === 'dead') p.pid = 2147483647;
-        if (name === 'reused') p.procStart = 'another incarnation';
-        atomicJson(file, p);
-      }
-      const url = `https://linear.app/fixture/issue/${f.issue}/x#comment-1`;
-      const resumeFile = path.join(f.scratch, 'task-change.md'); put(resumeFile, `Изменение задачи: ${url}\n`);
-      const request = path.join(f.scratch, 'task-change.json'); atomicJson(request, { root: f.root, issue: f.issue, resumeFile, taskChange: url });
-      const changes = path.join(f.root, 'dispatch', `${f.issue}-a1`, 'task-changes.json');
-      const r = f.call('orchestrator/resume.mjs', '--request', request);
-      assert.notEqual(r.status, 0); assert.match(r.stdout + r.stderr, /watcher-required:/);
-      assert.equal(f.entry().pid, entry.pid); assert.equal(f.entry().last_resume, undefined);
-      assert.equal(fs.existsSync(changes), false, 'an undelivered task change is not recorded');
-      pulse(f.root); pass(f.call('orchestrator/resume.mjs', '--request', request));
-      const recordedChanges = read(changes);
-      assert.deepEqual(recordedChanges.map(change => change.url), [url]);
-      assert.equal(recordedChanges[0].status, undefined);
-      assert.equal(recordedChanges[0].pending, undefined);
-      assert.equal(read(path.join(f.root, 'attempts.json'))[f.issue], 1, 'restoring the watcher resumes the same attempt');
-    } finally { await f.cleanup(); }
-  });
+test('explicit owner halt through task-change resume: a refused resume records no task change; missing watcher resumes directly', async () => {
+  const f = fixture();
+  try {
+    pass(f.dispatch()); const entry = f.entry(); await stopped(entry.pid);
+    atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true });
+    const url = `https://linear.app/fixture/issue/${f.issue}/x#comment-1`;
+    const resumeFile = path.join(f.scratch, 'task-change.md'); put(resumeFile, `Изменение задачи: ${url}\n`);
+    const request = path.join(f.scratch, 'task-change.json'); atomicJson(request, { root: f.root, issue: f.issue, resumeFile, taskChange: url });
+    const changes = path.join(f.root, 'dispatch', `${f.issue}-a1`, 'task-changes.json');
+    const r = f.call('orchestrator/resume.mjs', '--request', request);
+    assert.notEqual(r.status, 0); assert.match(r.stdout + r.stderr, /halt:/);
+    assert.equal(f.entry().pid, entry.pid); assert.equal(f.entry().last_resume, undefined);
+    assert.equal(fs.existsSync(changes), false, 'an undelivered task change is not recorded');
+    fs.rmSync(path.join(f.root, 'control.json'), { force: true });
+    fs.rmSync(path.join(f.root, 'watcher.json'), { force: true });
+    pass(f.call('orchestrator/resume.mjs', '--request', request));
+    const recordedChanges = read(changes);
+    assert.deepEqual(recordedChanges.map(change => change.url), [url]);
+    assert.equal(recordedChanges[0].status, undefined);
+    assert.equal(recordedChanges[0].pending, undefined);
+    assert.equal(read(path.join(f.root, 'attempts.json'))[f.issue], 1, 'clearing halt resumes the same attempt without watcher');
+  } finally { await f.cleanup(); }
 });
 
 test('review-retry resume: recorded beside the launch pins, dropped when the launch is refused, exclusive with a task change (MONO-483)', async () => {
@@ -346,13 +340,13 @@ test('review-retry resume: recorded beside the launch pins, dropped when the lau
     assert.notEqual(r.status, 0); assert.match(r.stderr, /reviewRetry and taskChange are exclusive/);
     r = resume({ root: f.root, issue: f.issue, resumeFile, reviewRetry: 'yes' });
     assert.notEqual(r.status, 0); assert.match(r.stderr, /reviewRetry must be true/);
-    // A refused launch (here: no live watcher) delivers nothing and records no retry.
-    fs.unlinkSync(path.join(f.root, 'watcher.json'));
+    // A refused launch (here: explicit owner halt) delivers nothing and records no retry.
+    atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true });
     r = resume({ root: f.root, issue: f.issue, resumeFile, reviewRetry: true });
-    assert.notEqual(r.status, 0); assert.match(r.stdout + r.stderr, /watcher-required:/);
+    assert.notEqual(r.status, 0); assert.match(r.stdout + r.stderr, /halt:/);
     assert.equal(fs.existsSync(retries), false, 'an undelivered retry is not recorded');
     // A spawn that fails after the retry was recorded drops exactly that retry.
-    pulse(f.root);
+    atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: false });
     const launch = path.join(f.pack, 'scripts/orchestrator/launch.mjs'), source = fs.readFileSync(launch, 'utf8'), spawnLine = 'child = spawn(command, args, options);';
     assert.ok(source.includes(spawnLine));
     put(launch, source.replace(spawnLine, `throw new Error('fixture spawn refused'); ${spawnLine}`));
@@ -408,20 +402,19 @@ test('dispatch creates only active launch pins', async () => {
   } finally { await f.cleanup(); }
 });
 
-test('launch-watcher-required after launch preparation and before resume', async t => {
+test('explicit owner halt after launch preparation and before resume still stops launch', async t => {
   for (const mode of ['spawn', 'resume']) await t.test(mode, async () => {
     const f = fixture();
     try {
-      pulse(f.root);
       if (mode !== 'spawn') { pass(f.dispatch()); await stopped(f.entry().pid); }
       const launch = path.join(f.pack, 'scripts/orchestrator/launch.mjs'), source = fs.readFileSync(launch, 'utf8');
       const anchor = mode === 'spawn' ? 'const gates = request.gates ?? [];' : 'let change = null, retry = null;';
       assert.ok(source.includes(anchor));
-      put(launch, source.replace(anchor, `fs.unlinkSync(path.join(request.root, 'watcher.json')); ${anchor}`));
+      put(launch, source.replace(anchor, `fs.writeFileSync(path.join(request.root, 'control.json'), JSON.stringify({ halt: true })); ${anchor}`));
       const resumeFile = path.join(f.scratch, 'race-resume.md'); put(resumeFile, 'Continue.');
       const request = path.join(f.scratch, 'race-resume.json'); atomicJson(request, { root: f.root, issue: f.issue, resumeFile });
       const run = () => mode === 'spawn' ? f.dispatch() : f.call('orchestrator/resume.mjs', '--request', request);
-      const refused = run(); assert.notEqual(refused.status, 0); assert.match(refused.stdout + refused.stderr, /watcher-required:/);
+      const refused = run(); assert.notEqual(refused.status, 0); assert.match(refused.stdout + refused.stderr, /halt:/);
       if (mode === 'spawn') {
         assert.deepEqual(read(path.join(f.root, 'workers.json')), {});
         assert.equal(fs.existsSync(path.join(f.root, 'attempts.json')), false);
@@ -429,10 +422,96 @@ test('launch-watcher-required after launch preparation and before resume', async
         assert.equal(read(path.join(f.root, 'attempts.json'))[f.issue], 1);
         assert.equal(f.entry().last_resume, undefined);
       }
-      put(launch, source); pulse(f.root); pass(run());
+      put(launch, source); atomicJson(path.join(f.root, 'control.json'), { halt: false }); pass(run());
       assert.equal(read(path.join(f.root, 'attempts.json'))[f.issue], 1);
     } finally { await f.cleanup(); }
   });
+});
+
+test('MONO-1084: stale/dead and reused PIDs in workers.json do not block new attempts, while repeated request delivery and live workers do not double-launch', async () => {
+  const f = fixture();
+  try {
+    fs.rmSync(path.join(f.root, 'control.json'), { force: true });
+    fs.rmSync(path.join(f.root, 'watcher.json'), { force: true });
+    const a1 = JSON.parse(pass(f.dispatch()));
+    assert.equal(a1.attempt, 1);
+    const spawnA1 = path.join(f.root, 'dispatch', `${f.issue}-a1`, 'spawn.json');
+
+    // While a1 is LIVE, both repeated spawn.json delivery and a second dispatch refuse (no duplicate launch).
+    const dupLiveSpawn = f.call('orchestrator/spawn.mjs', '--request', spawnA1);
+    assert.notEqual(dupLiveSpawn.status, 0);
+    assert.match(dupLiveSpawn.stderr, /live worker is still running/);
+    const dupLiveDispatch = f.dispatch();
+    assert.notEqual(dupLiveDispatch.status, 0);
+    assert.match(dupLiveDispatch.stderr, /live worker is still running/);
+    assert.equal(read(path.join(f.root, 'attempts.json'))[f.issue], 1);
+
+    // Stop a1 leaving its dead PID entry in workers.json (not retired).
+    await stopped(a1.pid);
+    // Repeated delivery of the SAME spawn.json must still refuse (no duplicate launch).
+    const dupDeadSpawn = f.call('orchestrator/spawn.mjs', '--request', spawnA1);
+    assert.notEqual(dupDeadSpawn.status, 0);
+    assert.match(dupDeadSpawn.stderr, /stale dispatch attempt|duplicate dispatch/);
+    assert.equal(read(path.join(f.root, 'attempts.json'))[f.issue], 1);
+
+    // A new dispatch succeeds directly as attempt 2 despite the stale dead PID in workers.json.
+    const a2 = JSON.parse(pass(f.dispatch()));
+    assert.equal(a2.attempt, 2);
+    assert.equal(f.entry().attempt, 2);
+    await stopped(a2.pid);
+
+    // Reused live PID (different procStart) in workers.json also does not block attempt 3.
+    const workers = read(path.join(f.root, 'workers.json'));
+    workers[f.issue] = { ...workers[f.issue], pid: process.pid, procStart: 'old-reused-incarnation' };
+    atomicJson(path.join(f.root, 'workers.json'), workers);
+    const a3 = JSON.parse(pass(f.dispatch()));
+    assert.equal(a3.attempt, 3);
+    assert.equal(f.entry().attempt, 3);
+    await stopped(a3.pid);
+  } finally { await f.cleanup(); }
+});
+
+test('MONO-1084: per-attempt locking only — no global dispatch.lock/launch.lock, zero network calls under lock, concurrent issues do not block', async () => {
+  const f = fixture();
+  try {
+    fs.rmSync(path.join(f.root, 'control.json'), { force: true });
+    fs.rmSync(path.join(f.root, 'watcher.json'), { force: true });
+    const attemptLock = path.join(f.root, 'locks', `${f.issue}.lock`);
+    const otherIssueLock = path.join(f.root, 'locks', 'MONO-998.lock');
+    const globalDispatchLock = path.join(f.root, 'dispatch.lock');
+    const globalLaunchLock = path.join(f.root, 'launch.lock');
+
+    // Hold global dispatch.lock, launch.lock, AND another issue's lock externally.
+    atomicJson(globalDispatchLock, { pid: process.pid, lockId: 'external-dispatch' });
+    atomicJson(globalLaunchLock, { pid: process.pid, lockId: 'external-launch' });
+    atomicJson(otherIssueLock, { pid: process.pid, lockId: 'external-other-issue' });
+
+    // Prove BOTH fetchMain (git fetch) and checkLogins run with ZERO attempt locks held.
+    const seenLogin = path.join(f.scratch, 'login-seen.jsonl');
+    const fetchSeen = path.join(f.scratch, 'fetch-seen.txt');
+    const realGit = pass(f.run('which', ['git']));
+    put(path.join(f.scratch, 'bin', 'git'), `#!/bin/sh\nfor a in "$@"; do if [ "$a" = "fetch" ]; then [ -e ${JSON.stringify(attemptLock)} ] && echo locked >> ${JSON.stringify(fetchSeen)} || echo unlocked >> ${JSON.stringify(fetchSeen)}; break; fi; done\nexec ${JSON.stringify(realGit)} "$@"\n`);
+    fs.chmodSync(path.join(f.scratch, 'bin', 'git'), 0o700);
+    f.env.MONO_FAKE_LOGIN = JSON.stringify({ codex: true, seenFile: seenLogin, lockFile: attemptLock });
+
+    const launched = JSON.parse(pass(f.dispatch()));
+    assert.equal(launched.attempt, 1);
+    assert.equal(fs.existsSync(globalDispatchLock), true, 'global dispatch.lock stays untouched');
+    assert.equal(fs.existsSync(globalLaunchLock), true, 'global launch.lock stays untouched');
+    assert.equal(fs.existsSync(otherIssueLock), true, 'another issue lock stays untouched');
+    assert.equal(fs.existsSync(attemptLock), false, 'own attempt lock is released after dispatch');
+    const loginRows = fs.readFileSync(seenLogin, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.ok(loginRows.length > 0 && loginRows.every(row => row.locked === false), 'checkLogins ran outside per-attempt lock');
+    assert.deepEqual(fs.readFileSync(fetchSeen, 'utf8').trim().split('\n'), ['unlocked'], 'git fetch ran outside per-attempt lock');
+    await stopped(launched.pid);
+
+    // Holding THIS issue's own attempt lock serializes concurrent writes to the same attempt.
+    atomicJson(attemptLock, { pid: process.pid, lockId: 'same-issue-held' });
+    const contended = f.dispatch();
+    assert.notEqual(contended.status, 0);
+    assert.match(contended.stderr, /operation locked/);
+    fs.rmSync(attemptLock, { force: true });
+  } finally { await f.cleanup(); }
 });
 
 test('AC4 dispatch preserves existing evidence archives', async () => {

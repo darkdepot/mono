@@ -107,9 +107,6 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
     const targetRefusal = ciVerificationTargetRefusal(root.deploy);
     if (targetRefusal) throw new Error(targetRefusal);
   }
-  if (result.ackWaitSec > result.stallSec * 4 - result.pollSec) {
-    throw new Error('ackWaitSec must be <= stallSec * 4 - pollSec');
-  }
   return result;
 }
 

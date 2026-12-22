@@ -310,13 +310,6 @@ export function validateConfig(config, failures) {
       // MONO-572: a managed worker transport that declares it cannot deliver is refused when the settings are saved.
       if (workerTransport(orchestration.transport) && !deliveryCapability(orchestration.transport).ok)
         failures.push(`Project config orchestration.transport: ${deliveryCapability(orchestration.transport).reason}`);
-      if (
-        "maxParallelWorkers" in orchestration &&
-        orchestration.maxParallelWorkers !== null &&
-        (!Number.isInteger(orchestration.maxParallelWorkers) || orchestration.maxParallelWorkers < 1)
-      ) {
-        failures.push("Project config orchestration.maxParallelWorkers must be a positive integer");
-      }
       const allowedWorkerAudiences = ["gpt-worker", "claude-5"];
       if (
         "workerAudience" in orchestration &&

@@ -26,8 +26,8 @@ Scripts: dispatched pack root.
 
 ## Sequence and Recovery
 
-Resume/restart/compaction: verify identity, worktree, git HEAD, and live PR/Linear facts; missing/conflicting inputs park.
-Start: `gate.mjs start --request <file>`; implement handshake.
+Resume/restart/compaction: verify identity, worktree, git HEAD, and live PR/Linear facts; missing/conflicting inputs park. New head stales proof.
+Start: `gate.mjs start --request <file>`; direct start goes straight to implementation (only an explicit legacy gate-carrying dispatch writes a gate-ack).
 Linear: worker-contract Linear Writes.
 
 1. Implement and run targeted checks; publish the code report (`delivery-state.mjs publish`) and post its comment. No broken/unfinished work advances.

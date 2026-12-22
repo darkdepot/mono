@@ -1205,7 +1205,8 @@ A worker death of any cause, including before Codex emits
 `thread.started`, is recorded beside the attempt pins. Resume in the
 same attempt at the watcher time (1, 5 or 15 minutes, then every 15). A second
 identical failure without progress parks with the resume, retry and retire
-commands. See [attempts and progress](references/orchestration-delivery.md#monitoring-protocol). Registry changes and collector
+commands. See [attempts and progress](references/orchestration-delivery.md#monitoring-protocol). Dispatch and launch
+lock only per-attempt local writes (`locks/<ISSUE>.lock`, with brief `workers.lock` for registry updates and zero network calls under lock), start directly without watcher PID/pulse, `control.state` admission, or two-phase ACK (explicit owner `control.halt: true` still stops launch, and dead/stale PIDs in `workers.json` do not block new attempts). Collector
 admissions use `launch.lock`. The collector admits each round request into the
 host-owned ledger (`consumed/KEY-aN/rounds/`): a new collectionId only after every
 earlier round has a result, the same collectionId never with another request, and
@@ -1229,7 +1230,7 @@ The review round runs on a read-only export of the pinned tree and needs no writ
 `dispatch.mjs` pins fetched `origin/main` as the attempt's BASE (fetch with a time limit and no password
 prompt). A new task branch `mono/<key>` starts at BASE in `.worktrees/<KEY>`; an existing branch without
 that worktree gets one on the branch, and a branch checked out in another worktree refuses. Under
-`launch.lock`, after the registry and limit checks and before pre-application, a branch that lacks BASE gets
+the per-attempt lock (`locks/<ISSUE>.lock`), after the registry and limit checks and before pre-application, a branch that lacks BASE gets
 it as one merge commit (parents: the old head and BASE, built with `git merge-tree --write-tree` without
 touching the tree, then a fast-forward); a branch that already holds BASE gets no commit. If `git merge-tree`
 finds a conflict with BASE, launch does not refuse: it leaves the branch at its current head, records the
@@ -2504,7 +2505,7 @@ builds provider environment from the route and keeps the existing two invocation
 sealed-head requirement and all certification checks. No provider key value belongs
 in config, dispatch, registry or receipts. Resumes keep their original pins.
 
-The owner approves a product deploy block once; the block adds version proof and checks to guarded merge without another approval, and a product without one merges unverified. Mono alone uses delegated package approval. Configure targets with at most five fields (kind included), unknown fields fail. No block is inferred from repository files. Configure `orchestration.transport` and `maxParallelWorkers` (default 3) when needed. Delivery settings default (values in the defaults file) to a 120-second quiet interval, 7,200-second evidence limit, 10-second polling, 420-second acknowledgement wait, one collection retry and at most three counted attempts per task (fixed, with no raise; an `attemptCap` left in the config is ignored). Every product has the issue-only lane without a switch (`issueOnlyLane.enabled` is ignored); optional `issueOnlyLane.ownerPrincipal` pins the approving owner, otherwise the Linear user of the approving session owns it. Plugin compatibility and helper policy: [guide](references/install.md).
+The owner approves a product deploy block once; the block adds version proof and checks to guarded merge without another approval, and a product without one merges unverified. Mono alone uses delegated package approval. Configure targets with at most five fields (kind included), unknown fields fail. No block is inferred from repository files. Configure `orchestration.transport` when needed (no artificial parallel-worker cap; a legacy `orchestration.maxParallelWorkers` field is ignored silently). Delivery settings default (values in the defaults file) to a 120-second quiet interval, 7,200-second evidence limit, 10-second polling, 420-second acknowledgement wait, one collection retry and at most three counted attempts per task (fixed, with no raise; an `attemptCap` left in the config is ignored). Every product has the issue-only lane without a switch (`issueOnlyLane.enabled` is ignored); optional `issueOnlyLane.ownerPrincipal` pins the approving owner, otherwise the Linear user of the approving session owns it. Plugin compatibility and helper policy: [guide](references/install.md).
 
 The shared MCP list defaults to `linear`, `context7`, `exa`, `figma`, `wonder`, `paper` and `playwright`. Codex workers use this list. A product can extend it in `.agents/mono-workflow.config.json`.
 

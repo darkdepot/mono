@@ -6320,7 +6320,6 @@ const STRING_PINS = [
   ["references/orchestration-dispatch.md","verify-pack-state.mjs identity"],
   ["skills/orchestrate/SKILL.md","control.json"],
   ["skills/orchestrate/SKILL.md","active"],
-  ["skills/orchestrate/SKILL.md","draining"],
   ["skills/orchestrate/SKILL.md","idle"],
   ["skills/orchestrate/SKILL.md","surfaceRevision"],
   ["references/issue-only-lane.md","mono-issue-only marker"],
@@ -6392,7 +6391,6 @@ const STRING_PINS = [
   ["references/orchestration-dispatch.md","claude-code-desktop"],
   ["references/orchestration-dispatch.md","scope-drift-needs-handoff"],
   ["references/orchestration-dispatch.md","codex-cli"],
-  ["references/orchestration-dispatch.md","codex exec resume"],
   ["references/orchestration-dispatch.md","--add-dir"],
   ["references/orchestration.md","workers.json"],
   ["references/orchestration-dispatch.md","sandbox_workspace_write.network_access"],
@@ -6468,7 +6466,6 @@ const STRING_PINS = [
   ["skills/orchestrate/SKILL.md","codex-cli"],
   ["skills/orchestrate/SKILL.md","workers.json"],
   ["skills/orchestrate/SKILL.md","orchestration.transport"],
-  ["skills/orchestrate/SKILL.md","maxParallelWorkers"],
   ["templates/review-output.md","Ревью Linear: <ready|advisory-ready|needs-fixes|blocked>"],
   ["templates/ship-output.md","Preflight: <ready/not run/requested review>"],
   ["templates/ship-output.md","Bug/perf proof: <not applicable or original symptom/baseline + fix proof + regression proof/gap>"],
@@ -6573,7 +6570,7 @@ const REQUIRED_HEADINGS = [
   ["templates/stage-task.md", "Чего не делать"],
   ["skills/research/SKILL.md", "mono:research"],
   ["references/worker-contract.md", "AFK Contract"],
-  ["references/worker-contract.md", "Two-Phase Dispatch Handshake"],
+  ["references/worker-contract.md", "Direct Start"],
   ["references/worker-contract.md", "Delivery Reports and Capsule"],
   ["skills/preflight/SKILL.md", "Workflow"],
   ["skills/deliver/SKILL.md", "Sequence and Recovery"],
@@ -6734,8 +6731,7 @@ const REQUIRED_HEADINGS = [
   ["templates/orchestrator-brief.md","Эталоны первого продукта"],
   ["HANDBOOK.md","Skills"],
 
-  ["references/orchestration-dispatch.md","Two-Phase Dispatch Handshake"],
-  ["references/orchestration-dispatch.md","Registry gate-list lifecycle"],
+  ["references/orchestration-dispatch.md","Direct Start and Optional Handshake"],
   ["skills/orchestrate/SKILL.md","Local compaction wiring"],
   ["references/lifecycle.md","Deploy"],
   ["references/install.md","Project Policy"],
@@ -7419,9 +7415,9 @@ function validateDocumentSkeleton() {
       fail(`${file}: changed section step skeleton ${section}`);
   }
   for (const [file, tokens] of [
-    ["templates/orchestrator-dispatch.md", ["handshake", "profile", "wait-round", "wait-ack"]],
-    ["references/orchestration-dispatch.md", ["handshake", "profile", "procStart", "last_wait", "consumedAt", "ackWaitSec"]],
-    ["references/orchestration-delivery.md", ["procStart", "last_wait", "consumedAt", "ackWaitSec", "stallSec"]],
+    ["templates/orchestrator-dispatch.md", ["handshake", "profile", "wait-round"]],
+    ["references/orchestration-dispatch.md", ["handshake", "profile", "procStart"]],
+    ["references/orchestration-delivery.md", ["procStart", "stallSec"]],
   ]) for (const token of tokens) assertIncludes(file, token);
   for (const [file, tokens] of [
     ["templates/issue.md", ["# Предприменение", "sha256 `", "```text"]],
@@ -7873,15 +7869,6 @@ function validateMachineShapes() {
     requireMachineToken("pass | deferred | not-run");
     if (status !== "pass | deferred | not-run") fail("verification item: closed status dictionary changed");
   }
-  const ack = example("references/orchestration-dispatch.md", (value) => value.phase === "gate");
-  fields(ack, ["issue", "phase", "gates", "status"], "gate ack");
-  if (ack) {
-    fields(ack.gates?.[0], ["gate", "status", "evidence"], "gate ack entry");
-    if (ack.status !== "gates-passed | blocked" || ack.gates?.[0]?.status !== "pass | blocked") fail("gate ack: status dictionary changed");
-  }
-  const consumption = example("references/orchestration-dispatch.md", (value) => Object.hasOwn(value, "attempt") && Object.hasOwn(value, "outcome"));
-  fields(consumption, ["issue", "attempt", "outcome"], "consumption record");
-  if (consumption && (!Number.isInteger(consumption.attempt) || consumption.outcome !== "applied | rejected | blocked")) fail("consumption record: attempt or outcome dictionary changed");
 }
 
 validateReadme();

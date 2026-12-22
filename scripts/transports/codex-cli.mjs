@@ -346,7 +346,7 @@ export const codexCli = Object.freeze({
   transport: "codex-cli",
   workerRoles: Object.freeze(["worker-default", "worker-complex"]),
   complexRole: "worker-complex",
-  handshakeModes: Object.freeze(["wait", "resume"]),
+  handshakeModes: Object.freeze(["direct", "wait", "resume"]),
   linearWrites: true,
   correlatesReports: true,
   logLiveness: true,

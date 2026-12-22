@@ -4,6 +4,7 @@ import path from "node:path";
 import { flags, readJson, atomicJson, withLock, digest, syncDir, durableDirectory, isMain, processStart, deliveryConfig } from "../runtime.mjs";
 import { workerTransport } from "../worker-transport.mjs";
 import { correlatedDeliveryReport } from "../delivery-state.mjs";
+import { attemptLockFile, readRegistrySafe, updateRegistryFiles } from "./launch.mjs";
 
 function waitingWriter(entry, issue, attempt) {
   if (entry.handshake !== "wait" || entry.startup?.status === "refused" || !entry.thread_id || !entry.procStart || !Number.isInteger(entry.pid) || entry.pid <= 0) return false;
@@ -13,9 +14,9 @@ function waitingWriter(entry, issue, attempt) {
   return transport.waitingCommand(entry, issue, attempt);
 }
 
-export async function consumeAck({ root, issue, attempt, outcome, readback, stallSec = deliveryConfig({}).stallSec }) {
+export async function consumeAck({ root, issue, attempt, outcome, readback, stallSec = deliveryConfig({}).stallSec, registryLockOptions = undefined }) {
   if (!/^[A-Z][A-Z0-9]*-\d+$/.test(issue) || !Number.isInteger(attempt) || attempt < 1 || !["applied", "blocked", "rejected"].includes(outcome)) throw new Error("invalid consumption request");
-  return withLock(path.join(root, "launch.lock"), async () => {
+  return withLock(attemptLockFile(root, issue), async () => {
     const registryFile = path.join(root, "workers.json"), registry = readJson(registryFile), entry = registry[issue];
     if (!entry || entry.stage !== "mono-deliver" || entry.attempt !== attempt || path.basename(entry.log) !== `${issue}-mono-deliver-a${attempt}.jsonl`) throw new Error("ack attempt not registry-correlated");
     const recordFile = path.join(root, "consumed", `${issue}-gate-ack-a${attempt}.json`);
@@ -55,9 +56,14 @@ export async function consumeAck({ root, issue, attempt, outcome, readback, stal
             entry.last_wait.thread_id !== entry.thread_id || entry.last_wait.gateAckDigest !== digest(ack) ||
             !Number.isFinite(Date.parse(entry.last_wait.consumedAt)) || Date.parse(entry.last_wait.consumedAt) > Date.now()))
           throw new Error("waiting writer not verified");
-        entry.last_wait ??= { pid: entry.pid, procStart: entry.procStart, thread_id: entry.thread_id,
+        const lastWait = entry.last_wait ?? { pid: entry.pid, procStart: entry.procStart, thread_id: entry.thread_id,
           gateAckDigest: digest(ack), consumedAt: new Date().toISOString() };
-        atomicJson(registryFile, registry);
+        updateRegistryFiles(root, () => {
+          const latest = readRegistrySafe(root);
+          if (latest[issue]?.attempt !== attempt) throw new Error("ack attempt not registry-correlated");
+          latest[issue].last_wait = lastWait;
+          atomicJson(registryFile, latest);
+        }, registryLockOptions);
       }
     }
     if (outcome === "blocked" && !prior) {
@@ -71,7 +77,13 @@ export async function consumeAck({ root, issue, attempt, outcome, readback, stal
     const record = prior ?? { issue, attempt, outcome, gates, ack, ackDigest: digest(ack), readback };
     atomicJson(recordFile, record);
     for (const file of present) { fs.renameSync(file, file.replace(/\.json$/, `.${outcome}.json`)); syncDir(path.dirname(file)); }
-    delete entry.gates; atomicJson(registryFile, registry);
+    updateRegistryFiles(root, () => {
+      const latest = readRegistrySafe(root);
+      if (latest[issue]?.attempt === attempt) {
+        delete latest[issue].gates;
+        atomicJson(registryFile, latest);
+      }
+    }, registryLockOptions);
     return { issue, attempt, outcome };
   });
 }

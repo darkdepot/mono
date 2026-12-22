@@ -4,7 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { atomicJson, canonical, createGrantIndex, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, canonical, createGrantIndex, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, baseModelConfig, validateLanding, ownFragment, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { commentsPath, decisionRoots, evidenceStorage, localGrantStamp, outsideUserTemp, protectedInput, protectedLocation, workerGrants } from "../decision-storage.mjs";
 import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { extractSnapshot, section, extractSizeForecast } from "./snapshot.mjs";
@@ -15,9 +15,9 @@ import { preapplyManifest, preapplyMandate, applyPreapply, validatePreapplyDeliv
 import { githubRepo } from '../pr-publications.mjs';
 import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
-import { spawnWorker, approachChange, checkWorkerVolumes, recordLaunchRefusal, unresolvedStartup } from "./launch.mjs";
+import { spawnWorker, finishSpawn, approachChange, attemptLockFile, checkWorkerVolumes, guard, isLiveRegisteredWorker, readRegistrySafe, recordLaunchRefusal, resolveWorkerPins, unresolvedStartup, hasActivePreapplyLedger, appendLedgerLine, preapplyRollbackBody } from "./launch.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync } from "../review-rounds.mjs";
-import { enableLoginProbe } from "../login-preflight.mjs";
+import { checkLogins, checkModels, enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot, parsePackageStart } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
@@ -92,14 +92,10 @@ export async function dispatch(args) {
   const issue = args.issue;
   if (!/^[A-Z][A-Z0-9]*-\d+$/.test(issue)) throw new Error("valid --issue required");
   for (const key of ["root", "config", "snapshot"]) if (!path.isAbsolute(args[key] ?? "")) throw new Error(`absolute --${key} required`);
-  // An invalid grant or unregistered root must not even create dispatch.lock.
-  // Re-read the inputs under the lock as usual before materializing the attempt.
+  // Validate grants and explicit owner halt before touching the network or acquiring any lock.
   const preGrants = dispatchGrants(args);
-  const cleanup = {};
-  return withLock(path.join(args.root, "dispatch.lock"), async () => {
-    try { return await prepareDispatch(args, cleanup, checkSnapshot, budget, { approach, release, explicitForecast, preGrants }); }
-    catch (error) { try { if (!error.startupUnstopped) cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ } throw error; }
-  });
+  guard(args.root);
+  return prepareDispatch(args, checkSnapshot, budget, { approach, release, explicitForecast, preGrants });
 }
 
 function dispatchGrants(args, prior = null) {
@@ -125,12 +121,12 @@ function dispatchGrants(args, prior = null) {
   return { repo, worktree, inputGrants, grantIndex, control, extras, stamp, hostGrants };
 }
 
-async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach, release, explicitForecast, preGrants }) {
+async function prepareDispatch(args, checkSnapshot, budget, { approach, release, explicitForecast, preGrants }) {
   const issue = args.issue;
   const layout = packLayout(runtimePackRoot()), packRoot = layout.root;
   const skillsRoot = args["skills-root"] ?? path.join(os.homedir(), '.codex/skills');
   const installed = layout.identity();
-  const { repo, worktree, inputGrants, grantIndex, control, extras } = dispatchGrants(args, preGrants);
+  const { repo, worktree, inputGrants, grantIndex, control, extras } = preGrants;
   const controls = ["config", "worker-writable-roots", "moves", "gates", "verification"].filter(key => args[key]);
   for (const key of controls) protectedInput(args[key], "--" + key, inputGrants, false, { grantIndex });
   const config = control("config"), settings = config.orchestration?.dispatch ?? {};
@@ -174,16 +170,15 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
   const openDecisions = Number(args["open-decisions"] ?? settings.openDecisions);
   if (!Number.isInteger(openDecisions) || openDecisions < 0) throw new Error("--open-decisions must explicitly count unresolved decisions");
   let profile = args.profile ?? (args["full-snapshot"] || !["tiny", "standard"].includes(risk) || critical || !afk || openDecisions ? "full" : "short");
-  const handshake = args.handshake ?? "resume";
-  if (!["wait", "resume"].includes(handshake) || !["short", "full"].includes(profile)) throw new Error("invalid handshake/profile");
+  const handshake = args.handshake ?? "direct";
+  if (!["direct", "wait", "resume"].includes(handshake) || !["short", "full"].includes(profile)) throw new Error("invalid handshake/profile");
   if (profile === "short" && (!["tiny", "standard"].includes(risk) || critical !== null || !afk || openDecisions !== 0)) throw new Error("short requires tiny/standard, critical null, afk true, openDecisions 0");
   const canExtract = !issueOnly && profile === "short" && !args["full-snapshot"] && prdFile !== null && specFile !== null;
   const extracts = canExtract ? extractSnapshot(body, prd, spec) : { full: profile === "full" || (isShortPackage && (prdFile === null || specFile === null)), prd, spec, note: issueOnly ? "Issue-only snapshot: Issue, approval, marker and label." : isShortPackage ? "Short package snapshot: Issue, short decision and approval." : "Full snapshot requested." };
   if (args["full-snapshot"] || extracts.full) profile = "full";
-  const moves = args.moves ? control("moves") : settings.lifecycle_moves;
-  if (!Array.isArray(moves)) throw new Error("--moves or orchestration.dispatch.lifecycle_moves required (empty array for no moves)");
-  const defaultGates = ["pack identity gate", "snapshot package context", "approval plus mono:review handoff findings", "5-field context seam"];
-  const gates = args.gates ? control("gates") : moves.length ? [...defaultGates, ...(issueOnly ? ["delivery check"] : [])] : [];
+  const moves = args.moves ? control("moves") : (settings.lifecycle_moves ?? []);
+  if (!Array.isArray(moves)) throw new Error("--moves or orchestration.dispatch.lifecycle_moves must be an array");
+  const gates = args.gates ? control("gates") : [];
   if (!Array.isArray(gates) || new Set(gates).size !== gates.length || gates.some(gate => typeof gate !== "string" || !gate.trim())) throw new Error("invalid gates");
   const verification = args.verification ? control("verification") : settings.verification;
   if (typeof verification?.command !== "string" || !verification.command.trim() || !Array.isArray(verification.args) || verification.args.some(arg => typeof arg !== "string")) throw new Error("explicit verification command/args required");
@@ -207,10 +202,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
     : null;
   if (!issueOnly && (args["owner-comments"] !== undefined || args["source-comments"] !== undefined))
     throw new Error("--owner-comments and --source-comments are for an issue-only start");
-  const attemptsFile = path.join(args.root, "attempts.json"), attempt = (fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0) + 1;
-  const consumed = path.join(args.root, "consumed", `${issue}-a${attempt}`);
-  for (const child of ["rounds", "collections"]) protectedLocation(path.join(consumed, child), "consumed/" + child, inputGrants, { grantIndex });
-  if (unresolvedStartup(args.root, issue, attempt)) throw new Error("a refused Claude startup group is unverified; reconcile its process group and retained log before retry");
+  // Network calls (fetchMain, checkLogins) and read-only checks run completely outside any lock.
   const branch = `mono/${issue.toLowerCase()}`;
   const origin = beforeStateChange('dispatch', checkSnapshot ? (workbench?.client === 'antigravity' ? 'antigravity' : sessionDirectory(home)) : false, budget);
   fetchMain(repo);
@@ -233,200 +225,222 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
   if (!capability.ok) throw new Error(capability.reason + "; set orchestration.transport to codex-cli, claude-cli or agy-cli on BASE");
   const configuredTools = orchestrationTools(overlayChoices(baseConfig, baseChoices), packRoot);
   requireAuthor(fs.existsSync(worktree) ? worktree : repo); // MONO-543: before the first change, even when no commit follows
-  const createdWorktree = prepareWorktree(repo, worktree, branch, base);
-  cleanup.run = () => {
-    const used = fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0;
-    if (used < attempt) removeCreatedWorktree(repo, worktree, createdWorktree);
-  };
-  const actualBranch = git(worktree, "branch", "--show-current");
-  if (actualBranch !== branch) throw new Error("existing dispatch worktree has another branch");
-  let tools;
-  try {
-    tools = transport.transport === "agy-cli"
-      ? configuredTools.map(pinToolAddress)
-      : sharedToolUrls(configuredTools, { cwd: worktree }, transport.transport);
-  }
-  catch (error) { recordLaunchRefusal(args.root, issue, attempt, error); throw error; }
+  const gateBase = { worktree: repo, branch, base, packRoot, skillsRoot, packVersion: installed.packVersion, sourceCommit: installed.sourceCommit, surfaceRevision: installed.surfaceRevision };
+  const modelRoutes = resolveWorkerPins({ ...gateBase, role, transport: transport.transport, modelReason: reason });
+  const precheckedLogins = await checkLogins(modelRoutes, role, { transport: transport.transport });
+  const precheckedModels = checkModels(modelRoutes, { packRoot, transport: transport.transport });
+  const mode = shipBotMode(baseConfig);
+  const shipRepo = githubRepo(git(repo, 'remote', 'get-url', 'origin'));
   const product = productId(config); // MONO-528: the same id as `sim-seats.mjs hold --config`
   if (!product) throw new Error("product slug required");
   const evidenceRoot = settings.evidenceRoot ?? path.join(os.homedir(), ".mono-agent-workflow/evidence", product);
-  fs.mkdirSync(path.join(args.root, "reports"), { recursive: true });
-  const roots = [...new Set([path.join(args.root, "reports"), worktree, git(worktree, "rev-parse", "--absolute-git-dir"), git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"), ...extras].map(value => fs.realpathSync(value)))].sort();
-  evidenceStorage(evidenceRoot, [args.root, ...inputGrants, ...roots], transport.transport);
-  for (const key of controls) protectedInput(args[key], "--" + key, roots);
-  protectedInput(args.snapshot, "--snapshot", roots, true);
-  workerGrants(args.root, { proposed: roots, transport: transport.transport });
-  decisionRoots([...inputGrants, ...roots]);
-  fs.mkdirSync(evidenceRoot, { recursive: true });
-  const output = path.join(args.root, "dispatch", `${issue}-a${attempt}`);
-  protectedLocation(output, "dispatch attempt", [...inputGrants, ...roots]);
-  fs.mkdirSync(output, { recursive: true });
-  const gateFile = path.join(output, "start-gate.json"), spawnFile = path.join(output, "spawn.json"), pinsFile = path.join(output, "pins.json"), dispatchFile = path.join(output, "dispatch.md"), movesFile = path.join(output, "moves.json");
-  const gate = { worktree, branch, base, packRoot, skillsRoot, packVersion: installed.packVersion, sourceCommit: installed.sourceCommit, surfaceRevision: installed.surfaceRevision };
-  const modelFile = path.join(output, "model-request.json"); atomicJson(modelFile, { ...gate, role, transport: transport.transport, modelReason: reason });
-  const modelRoutes = JSON.parse(run("spawn.mjs", ["--pins", modelFile]));
-  const mode = shipBotMode(baseConfig);
-  const shipRepo = githubRepo(git(repo, 'remote', 'get-url', 'origin'));
-  const pins = { ...gate, ...(shipRepo ? { shipRepo } : {}), release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", handshake, profile,
-    risk, critical, afk, openDecisions, workerWritableRoots: roots, packageKind: seam.package_kind,
-    ...(sizeForecast ? { sizeForecast } : {}),
-    tools,
-    ...(args["live-run"] === true ? { liveRun: true } : {}),
-    // From BASE, immutable for the attempt: hostVerification and ciVerification pins.
-    ...deliveryPins };
-  atomicJson(gateFile, gate); atomicJson(movesFile, moves);
-  const snapshot = path.join(output, "snapshot"), preparedSnapshot = fs.mkdtempSync(path.join(output, "snapshot-"));
-  let designSnapshot, chainSnapshot;
-  try {
-    designSnapshot = copyDesignSnapshot(args.snapshot, preparedSnapshot, issue, body, args.config, ideaResult.projectId);
-    chainSnapshot = copyChainSnapshot(args.snapshot, preparedSnapshot, issue, approval, worktree, base);
-    for (const name of [`issue-${issue}.md`, "approval.md", ...(issueOnly ? ["issue-only.json"] : ["project-brief.md", ...(profile === "full" ? ["prd.md", "tech-spec.md"] : [])])]) {
-      if (isShortPackage && !fs.existsSync(path.join(args.snapshot, name))) continue;
-      fs.copyFileSync(path.join(args.snapshot, name), path.join(preparedSnapshot, name));
-    }
-    if (!issueOnly) {
-      fs.cpSync(path.join(args.snapshot, 'idea'), path.join(preparedSnapshot, 'idea'), { recursive: true });
-      for (const name of ['approval.json', 'issue-context.json']) fs.copyFileSync(path.join(args.snapshot, name), path.join(preparedSnapshot, name));
-    }
-    if (fs.existsSync(path.join(args.snapshot, 'research')))
-      fs.cpSync(path.join(args.snapshot, 'research'), path.join(preparedSnapshot, 'research'), { recursive: true });
-    atomicJson(path.join(preparedSnapshot, 'idea/gate-config.json'), { ideaGate: { since: config.ideaGate?.since ?? IDEA_GATE_DEFAULT_SINCE, ...(config.ideaGate?.headings ? { headings: config.ideaGate.headings } : {}) } });
-    const selected = ideaResult.recordId ? readJson(path.join(preparedSnapshot, 'idea/idea-records.json')).comments.find(comment => comment.id === ideaResult.recordId) : null;
-    atomicJson(path.join(preparedSnapshot, 'idea/selected-record.json'), selected);
-    const savedResult = dispatchIdea(preparedSnapshot, config, issue, lane);
-    if (savedResult.digest !== ideaResult.digest) throw new Error('idea snapshot changed during dispatch');
-    fs.writeFileSync(path.join(preparedSnapshot, `issue-${issue}.md`), body);
-    if (!issueOnly && profile === "short") { fs.writeFileSync(path.join(preparedSnapshot, "prd-extract.md"), extracts.prd); fs.writeFileSync(path.join(preparedSnapshot, "spec-extract.md"), extracts.spec); }
-    // A refused attempt reuses its directory. Replace its complete composition
-    // only after capturing inputs, which may themselves be the prior snapshot.
-    fs.rmSync(snapshot, { recursive: true, force: true }); fs.renameSync(preparedSnapshot, snapshot);
-  } finally { fs.rmSync(preparedSnapshot, { recursive: true, force: true }); }
-  pins.idea = ideaBinding(snapshot, ideaResult);
-  if (workbench) pins.workbench = { ...workbench, body: digest(body) };
-  // MONO-481: from BASE like hostVerification, and only for a task with an approved mockup (design.json in its snapshot):
-  // the first review round then waits for the host's screen check of the committed head.
-  // MONO-532 (U9): a recipe the pack wrote into the choices file (same BASE) counts as the product's recipe.
-  if (!pins.hostVerification && screenCheckPinned(withQaChoices(baseConfig, baseChoices), designSnapshot)) pins.screenCheck = true;
-  const pinsDigest = withLockSync(path.join(args.root, "launch.lock"), () => {
-    settleRetiredHostRunsSync(args.root);
-    if (hostRunsInProgress(args.root).length)
-      throw new Error("идёт проверка на машине другой попытки, запусти позже");
-    if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
-    atomicJson(pinsFile, pins);
-    return sha256File(pinsFile);
-  });
-  Object.assign(gate, { root: args.root, issue, attempt, risk, critical, pins: { file: pinsFile, digest: pinsDigest } });
-  atomicJson(gateFile, gate);
-  fs.writeFileSync(path.join(output, "pins.sha256"), `${pinsDigest}\n`);
-  const request = { ...gate, root: args.root, issue, role, modelRoutes, modelReason: reason, transport: transport.transport, dispatchFile, evidenceRoot,
-    writable_roots: extras, workerWritableRoots: roots, gates, lifecycle_moves: moves, config: args.config, product_name: product, handshake, profile,
-    pins: { file: pinsFile, digest: pinsDigest }, risk, critical, afk, openDecisions, ...(approach ? { approach } : {}) };
-  const identityCommand = `node ${q(path.join(directory, "../verify-pack-state.mjs"))} identity --pack-root ${q(packRoot)} --pack-version ${q(installed.packVersion)}${installed.sourceCommit ? ` --source-commit ${q(installed.sourceCommit)}` : ""} --surface-revision ${q(installed.surfaceRevision)}`;
-  const ack = path.join(args.root, "reports", `${issue}-gate-ack-a${attempt}.json`);
-  const fallbackAck = path.join(worktree, ".orchestrator", `${issue}-gate-ack-a${attempt}.json`);
-  const waitCommand = location => `node ${q(path.join(directory, "../delivery-state.mjs"))} wait-ack --root ${q(args.root)} --issue ${q(issue)} --attempt ${q(attempt)} --ack ${q(location)} --moves ${q(movesFile)} --config ${q(args.config)}`;
-  const collectionRequest = { product, root: pins.root, worktree, head: "HEAD", collectionId: "preflight-collect:HEAD:1", packRoot, skillsRoot,
-    baseRef: pins.baseRef, evidenceRoot, modelRoutes: pins.modelRoutes, verification: pins.verification, risk: pins.risk, critical: pins.critical,
-    workerWritableRoots: pins.workerWritableRoots, idea: pins.idea, pins: { file: pinsFile, digest: pinsDigest }, collect: false };
-  const values = { issue, title: body.split("\n")[0].replace(/^#+\s*/u, ""), attempt, handshake, profile, pins_file: pinsFile, pins_digest: pinsDigest,
-    collection_request: JSON.stringify(collectionRequest, null, 2), host_verification: pins.hostVerification === true,
-    ci_verification: Boolean(pins.ciVerification), ...(pins.ciVerification ? { ci_verification_check: pins.ciVerification.check } : {}),
-    live_run: pins.liveRun === true,
-    gate_request: gateFile, runtime_scripts: path.resolve(directory, ".."), product, evidence_root: evidenceRoot, model_routes: JSON.stringify(modelRoutes),
-    preflight_pins: JSON.stringify(pins), writable_roots: JSON.stringify(roots),
-    round_request: path.join(args.root, "reports", `${issue}-round-a${attempt}.json`),
-    wait_round: `node ${q(path.join(directory, "../delivery-state.mjs"))} wait-round --request ${q(path.join(args.root, "reports", `${issue}-round-a${attempt}.json`))}`,
-    worktree, branch, pack_version: installed.packVersion, source_commit: installed.sourceCommit ?? "not provided (plugin)", pack_root: packRoot, surface_revision: installed.surfaceRevision,
-    outcome: section(body, "Что сделать", true), verification_items: section(body, "Как проверить", true), constraints: section(body, "Ключевые контракты") || section(body, "Что не входит", true),
-    transport: transport.transport, delivery_skill: layout.skill("deliver"), identity_command: identityCommand,
-    mailbox: path.join(args.root, "reports"), fallback: path.join(worktree, ".orchestrator"),
-    project_brief: brief, prd: extracts.prd, spec: extracts.spec, issue_body: body, approval, marker: lane?.marker ?? "n/a (project-first)", label: lane?.label ?? "n/a (project-first)",
-    fingerprint: issueOnly ? lane.fingerprint : "n/a (project-first)", issue_only_config: lane?.config ?? "n/a (project-first)", owner_approval: lane?.ownerApproval ?? "n/a (project-first)",
-    context_seam: JSON.stringify(seam), decisions: approval, moves: JSON.stringify(moves), gates: JSON.stringify(gates), gate_ack: ack,
-    wait_or_resume: moves.length ? handshake === "wait" ? `After writing ack run exactly one matching blocking shell command. If you wrote the mailbox ack: ${waitCommand(ack)}. If mailbox writing was denied and you wrote the fallback ack: ${waitCommand(fallbackAck)}. Use the actual file you wrote; never create both. Do no other work while it runs. At ack mtime + ackWaitSec warn and continue waiting for consumption read-back. Valid own consumption read-backs update state: post-move delivery check, no identity rerun. Blocked ack precedes terminal report.` : "Stop/exit after ack; the resume text must contain every applied move/read-back; rerun identity/check. Blocked ack precedes terminal report." : "Gate phase: not applicable — this dispatch carries no lifecycle move.",
-    approach_change: approach ? approach.reason : "none (first approach or a retry after an environment or critical cause)",
-    snapshot_note: extracts.note ?? "Referenced definitions with transitive coverage and always-included common sections", spawn_request: spawnFile, base,
-    chain_context: chainSnapshot ? JSON.stringify(chainSnapshot, null, 2) : 'No Blocked by predecessor within this package.',
-    design_context: designSnapshot ? JSON.stringify({ ...designSnapshot, directory: path.join(snapshot, 'design') }) : 'No approved mockup for this task; apply textual taste rules from Issue context.' };
-  if (landing) Object.assign(values, { landing_paths: landing.serialPaths?.length ? landing.serialPaths.map(p => `\`${p}\``).join(", ") : "не заданы",
-    landing_fragments: ownFragment(landing, issue) ? `\`${landing.changelog.fragmentDir}\`; своя запись \`${ownFragment(landing, issue)}\` всегда в границах задачи, чужие записи нет` : "не задан", landing_release: String(release) });
-  const template = fs.readFileSync(layout.template("orchestrator-dispatch.md"), "utf8");
-  // Publish the retry request last. A prior spawn.json must never authorize
-  // a partially rendered prompt, even when an attempt number is reused.
-  let prompt = renderDispatch(template, values);
-  fs.writeFileSync(dispatchFile, prompt);
-  if (workbench) {
-    request.workbenchDispatch = digest(prompt);
-    if (manifest) request.workbenchAppliedHead = 'pending';
-  }
-  atomicJson(spawnFile, request);
-  const appendDispatch = suffix => {
-    fs.appendFileSync(dispatchFile, suffix);
-    prompt += suffix;
-  };
-  let originalHead, preapplied = null, preapplyLine = null, preapplyLedgerAdded = false, launchMerge = null, rollbackNote = null;
-  const ledgerFile = path.join(args.root, "ledger.md");
-  const beforeStart = () => {
-    // MONO-543: fresh main joins an existing branch as a merge commit before pre-application; a refusal changes nothing.
-    // MONO-738: on conflict with main, defer the merge to the worker instead of refusing launch.
-    launchMerge = mergeBaseOnLaunch({ worktree, branch, base, issue, attempt });
-    if (launchMerge.commit) appendDispatch(`\n## Влитый main\n\nЗапуск влил базу ${base} коммитом слияния ${launchMerge.commit}.\n`);
-    else if (launchMerge.deferred) {
-      const detail = launchMerge.conflicts.length ? launchMerge.conflicts.join(", ") : (launchMerge.conflictDetail || "см. git merge");
-      appendDispatch(`\n## Слияние main (конфликт)\n\nАвтослияние базы ${base} в ветку ${branch} дало конфликт (${detail}). Ветка оставлена на ${launchMerge.originalHead}: влей \`git merge ${base}\` сам, разреши конфликты (включая файлы в \`.agents/\`, если main их обновил), закоммить слияние и продолжай работу.\n`);
-    }
-    originalHead = git(worktree, "rev-parse", "HEAD");
-    if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
-    preapplied = manifest ? applyPreapply(worktree, issue, manifest, base) : null;
-    preapplyLine = preapplied ? `PREAPPLY ${issue} ${preapplied.fromBase ? "base " : ""}${preapplied.commit} per mandate ${mandate}` : null;
-    if (preapplied && (!fs.existsSync(ledgerFile) || !fs.readFileSync(ledgerFile, "utf8").split("\n").some(line => line.endsWith(` ${preapplyLine}`)))) {
-      const stamp = execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"], { encoding: "utf8" }).trim();
-      const fd = fs.openSync(path.join(args.root, "ledger.md"), "a");
-      try { fs.writeSync(fd, `- ${stamp} ${preapplyLine}\n`); preapplyLedgerAdded = true; fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    }
-    if (preapplied) appendDispatch(`\n## Предприменённые изменения\n\n${preapplied.fromBase ? "База запуска" : "Коммит"}: ${preapplied.commit}\n\n| path | sha256 |\n| --- | --- |\n${preapplied.files.map(file => `| ${file.path} | ${file.sha256} |`).join("\n")}\n`);
-    const gateOutput = run("../gate.mjs", ["start", "--request", gateFile, "--before-spawn", "true"]);
-    if (!gateOutput.includes("gate start: pass")) throw new Error(gateOutput.trim());
-    if (workbench && (launchMerge.commit || launchMerge.deferred || preapplied)) {
-      request.workbenchDispatch = digest(prompt);
-      request.workbenchAppliedHead = git(worktree, "rev-parse", "HEAD");
-      if (preapplyLine) request.workbenchPreapply = preapplyLine;
+  // Lock ONLY local state writes for this single issue/attempt; zero network calls inside.
+  const prepared = await withLock(attemptLockFile(args.root, issue), async () => {
+    const cleanup = {};
+    try {
+      guard(args.root);
+      const lockedGrants = dispatchGrants(args, preGrants);
+      const attemptsFile = path.join(args.root, "attempts.json");
+      const existing = readRegistrySafe(args.root)[issue];
+      if (isLiveRegisteredWorker(existing)) throw new Error("Issue already registered; live worker is still running");
+      const attemptsUsed = fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0;
+      const attempt = Math.max(attemptsUsed, Number.isInteger(existing?.attempt) ? existing.attempt : 0) + 1;
+      const consumed = path.join(args.root, "consumed", `${issue}-a${attempt}`);
+      for (const child of ["rounds", "collections"]) protectedLocation(path.join(consumed, child), "consumed/" + child, lockedGrants.inputGrants, { grantIndex: lockedGrants.grantIndex });
+      if (unresolvedStartup(args.root, issue, attempt)) throw new Error("a refused Claude startup group is unverified; reconcile its process group and retained log before retry");
+      const createdWorktree = prepareWorktree(repo, worktree, branch, base);
+      cleanup.run = () => {
+        const usedNow = fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0;
+        if (usedNow < attempt) removeCreatedWorktree(repo, worktree, createdWorktree);
+      };
+      const actualBranch = git(worktree, "branch", "--show-current");
+      if (actualBranch !== branch) throw new Error("existing dispatch worktree has another branch");
+      let tools;
+      try {
+        tools = transport.transport === "agy-cli"
+          ? configuredTools.map(pinToolAddress)
+          : sharedToolUrls(configuredTools, { cwd: worktree }, transport.transport);
+      }
+      catch (error) { recordLaunchRefusal(args.root, issue, attempt, error); throw error; }
+      fs.mkdirSync(path.join(args.root, "reports"), { recursive: true });
+      const roots = [...new Set([path.join(args.root, "reports"), worktree, git(worktree, "rev-parse", "--absolute-git-dir"), git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"), ...lockedGrants.extras].map(value => fs.realpathSync(value)))].sort();
+      evidenceStorage(evidenceRoot, [args.root, ...lockedGrants.inputGrants, ...roots], transport.transport);
+      for (const key of controls) protectedInput(args[key], "--" + key, roots);
+      protectedInput(args.snapshot, "--snapshot", roots, true);
+      workerGrants(args.root, { proposed: roots, transport: transport.transport });
+      decisionRoots([...lockedGrants.inputGrants, ...roots]);
+      fs.mkdirSync(evidenceRoot, { recursive: true });
+      const output = path.join(args.root, "dispatch", `${issue}-a${attempt}`);
+      protectedLocation(output, "dispatch attempt", [...lockedGrants.inputGrants, ...roots]);
+      fs.mkdirSync(output, { recursive: true });
+      const gateFile = path.join(output, "start-gate.json"), spawnFile = path.join(output, "spawn.json"), pinsFile = path.join(output, "pins.json"), dispatchFile = path.join(output, "dispatch.md"), movesFile = path.join(output, "moves.json");
+      const gate = { worktree, branch, base, packRoot, skillsRoot, packVersion: installed.packVersion, sourceCommit: installed.sourceCommit, surfaceRevision: installed.surfaceRevision };
+      const pins = { ...gate, ...(shipRepo ? { shipRepo } : {}), release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", handshake, profile,
+        risk, critical, afk, openDecisions, workerWritableRoots: roots, packageKind: seam.package_kind,
+        ...(sizeForecast ? { sizeForecast } : {}),
+        tools,
+        ...(args["live-run"] === true ? { liveRun: true } : {}),
+        // From BASE, immutable for the attempt: hostVerification and ciVerification pins.
+        ...deliveryPins };
+      atomicJson(gateFile, gate); atomicJson(movesFile, moves);
+      const snapshot = path.join(output, "snapshot"), preparedSnapshot = fs.mkdtempSync(path.join(output, "snapshot-"));
+      let designSnapshot, chainSnapshot;
+      try {
+        designSnapshot = copyDesignSnapshot(args.snapshot, preparedSnapshot, issue, body, args.config, ideaResult.projectId);
+        chainSnapshot = copyChainSnapshot(args.snapshot, preparedSnapshot, issue, approval, worktree, base);
+        for (const name of [`issue-${issue}.md`, "approval.md", ...(issueOnly ? ["issue-only.json"] : ["project-brief.md", ...(profile === "full" ? ["prd.md", "tech-spec.md"] : [])])]) {
+          if (isShortPackage && !fs.existsSync(path.join(args.snapshot, name))) continue;
+          fs.copyFileSync(path.join(args.snapshot, name), path.join(preparedSnapshot, name));
+        }
+        if (!issueOnly) {
+          fs.cpSync(path.join(args.snapshot, 'idea'), path.join(preparedSnapshot, 'idea'), { recursive: true });
+          for (const name of ['approval.json', 'issue-context.json']) fs.copyFileSync(path.join(args.snapshot, name), path.join(preparedSnapshot, name));
+        }
+        if (fs.existsSync(path.join(args.snapshot, 'research')))
+          fs.cpSync(path.join(args.snapshot, 'research'), path.join(preparedSnapshot, 'research'), { recursive: true });
+        atomicJson(path.join(preparedSnapshot, 'idea/gate-config.json'), { ideaGate: { since: config.ideaGate?.since ?? IDEA_GATE_DEFAULT_SINCE, ...(config.ideaGate?.headings ? { headings: config.ideaGate.headings } : {}) } });
+        const selected = ideaResult.recordId ? readJson(path.join(preparedSnapshot, 'idea/idea-records.json')).comments.find(comment => comment.id === ideaResult.recordId) : null;
+        atomicJson(path.join(preparedSnapshot, 'idea/selected-record.json'), selected);
+        const savedResult = dispatchIdea(preparedSnapshot, config, issue, lane);
+        if (savedResult.digest !== ideaResult.digest) throw new Error('idea snapshot changed during dispatch');
+        fs.writeFileSync(path.join(preparedSnapshot, `issue-${issue}.md`), body);
+        if (!issueOnly && profile === "short") { fs.writeFileSync(path.join(preparedSnapshot, "prd-extract.md"), extracts.prd); fs.writeFileSync(path.join(preparedSnapshot, "spec-extract.md"), extracts.spec); }
+        // A refused attempt reuses its directory. Replace its complete composition
+        // only after capturing inputs, which may themselves be the prior snapshot.
+        fs.rmSync(snapshot, { recursive: true, force: true }); fs.renameSync(preparedSnapshot, snapshot);
+      } finally { fs.rmSync(preparedSnapshot, { recursive: true, force: true }); }
+      pins.idea = ideaBinding(snapshot, ideaResult);
+      if (workbench) pins.workbench = { ...workbench, body: digest(body) };
+      if (!pins.hostVerification && screenCheckPinned(withQaChoices(baseConfig, baseChoices), designSnapshot)) pins.screenCheck = true;
+      settleRetiredHostRunsSync(args.root);
+      if (hostRunsInProgress(args.root).length)
+        throw new Error("идёт проверка на машине другой попытки, запусти позже");
+      if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
+      atomicJson(pinsFile, pins);
+      const pinsDigest = sha256File(pinsFile);
+      Object.assign(gate, { root: args.root, issue, attempt, risk, critical, pins: { file: pinsFile, digest: pinsDigest } });
+      atomicJson(gateFile, gate);
+      fs.writeFileSync(path.join(output, "pins.sha256"), `${pinsDigest}\n`);
+      const request = { ...gate, root: args.root, issue, role, modelRoutes, modelReason: reason, transport: transport.transport, dispatchFile, evidenceRoot,
+        writable_roots: lockedGrants.extras, workerWritableRoots: roots, gates, lifecycle_moves: moves, config: args.config, product_name: product, handshake, profile,
+        pins: { file: pinsFile, digest: pinsDigest }, risk, critical, afk, openDecisions, ...(approach ? { approach } : {}) };
+      const identityCommand = `node ${q(path.join(directory, "../verify-pack-state.mjs"))} identity --pack-root ${q(packRoot)} --pack-version ${q(installed.packVersion)}${installed.sourceCommit ? ` --source-commit ${q(installed.sourceCommit)}` : ""} --surface-revision ${q(installed.surfaceRevision)}`;
+      const ack = path.join(args.root, "reports", `${issue}-gate-ack-a${attempt}.json`);
+      const fallbackAck = path.join(worktree, ".orchestrator", `${issue}-gate-ack-a${attempt}.json`);
+      const waitCommand = location => `node ${q(path.join(directory, "../delivery-state.mjs"))} wait-ack --root ${q(args.root)} --issue ${q(issue)} --attempt ${q(attempt)} --ack ${q(location)} --moves ${q(movesFile)} --config ${q(args.config)}`;
+      const collectionRequest = { product, root: pins.root, worktree, head: "HEAD", collectionId: "preflight-collect:HEAD:1", packRoot, skillsRoot,
+        baseRef: pins.baseRef, evidenceRoot, modelRoutes: pins.modelRoutes, verification: pins.verification, risk: pins.risk, critical: pins.critical,
+        workerWritableRoots: pins.workerWritableRoots, idea: pins.idea, pins: { file: pinsFile, digest: pinsDigest }, collect: false };
+      const values = { issue, title: body.split("\n")[0].replace(/^#+\s*/u, ""), attempt, handshake, profile, pins_file: pinsFile, pins_digest: pinsDigest,
+        collection_request: JSON.stringify(collectionRequest, null, 2), host_verification: pins.hostVerification === true,
+        ci_verification: Boolean(pins.ciVerification), ...(pins.ciVerification ? { ci_verification_check: pins.ciVerification.check } : {}),
+        live_run: pins.liveRun === true,
+        gate_request: gateFile, runtime_scripts: path.resolve(directory, ".."), product, evidence_root: evidenceRoot, model_routes: JSON.stringify(modelRoutes),
+        preflight_pins: JSON.stringify(pins), writable_roots: JSON.stringify(roots),
+        round_request: path.join(args.root, "reports", `${issue}-round-a${attempt}.json`),
+        wait_round: `node ${q(path.join(directory, "../delivery-state.mjs"))} wait-round --request ${q(path.join(args.root, "reports", `${issue}-round-a${attempt}.json`))}`,
+        worktree, branch, pack_version: installed.packVersion, source_commit: installed.sourceCommit ?? "not provided (plugin)", pack_root: packRoot, surface_revision: installed.surfaceRevision,
+        outcome: section(body, "Что сделать", true), verification_items: section(body, "Как проверить", true), constraints: section(body, "Ключевые контракты") || section(body, "Что не входит", true),
+        transport: transport.transport, delivery_skill: layout.skill("deliver"), identity_command: identityCommand,
+        mailbox: path.join(args.root, "reports"), fallback: path.join(worktree, ".orchestrator"),
+        project_brief: brief, prd: extracts.prd, spec: extracts.spec, issue_body: body, approval, marker: lane?.marker ?? "n/a (project-first)", label: lane?.label ?? "n/a (project-first)",
+        fingerprint: issueOnly ? lane.fingerprint : "n/a (project-first)", issue_only_config: lane?.config ?? "n/a (project-first)", owner_approval: lane?.ownerApproval ?? "n/a (project-first)",
+        context_seam: JSON.stringify(seam), decisions: approval, moves: JSON.stringify(moves), gates: JSON.stringify(gates), gate_ack: ack,
+        wait_or_resume: gates.length ? (handshake === "wait" ? `After writing ack run: ${waitCommand(ack)} (or fallback ${waitCommand(fallbackAck)}).` : "Stop after ack; resume carries read-back.") : "Direct start — no two-phase gate acknowledgement required.",
+        approach_change: approach ? approach.reason : "none (first approach or a retry after an environment or critical cause)",
+        snapshot_note: extracts.note ?? "Referenced definitions with transitive coverage and always-included common sections", spawn_request: spawnFile, base,
+        chain_context: chainSnapshot ? JSON.stringify(chainSnapshot, null, 2) : 'No Blocked by predecessor within this package.',
+        design_context: designSnapshot ? JSON.stringify({ ...designSnapshot, directory: path.join(snapshot, 'design') }) : 'No approved mockup for this task; apply textual taste rules from Issue context.' };
+      if (landing) Object.assign(values, { landing_paths: landing.serialPaths?.length ? landing.serialPaths.map(p => `\`${p}\``).join(", ") : "не заданы",
+        landing_fragments: ownFragment(landing, issue) ? `\`${landing.changelog.fragmentDir}\`; своя запись \`${ownFragment(landing, issue)}\` всегда в границах задачи, чужие записи нет` : "не задан", landing_release: String(release) });
+      const template = fs.readFileSync(layout.template("orchestrator-dispatch.md"), "utf8");
+      // Publish the retry request last. A prior spawn.json must never authorize
+      // a partially rendered prompt, even when an attempt number is reused.
+      let prompt = renderDispatch(template, values);
+      fs.writeFileSync(dispatchFile, prompt);
+      if (workbench) {
+        request.workbenchDispatch = digest(prompt);
+        if (manifest) request.workbenchAppliedHead = 'pending';
+      }
       atomicJson(spawnFile, request);
-      return request.workbenchDispatch;
+      const appendDispatch = suffix => {
+        fs.appendFileSync(dispatchFile, suffix);
+        prompt += suffix;
+      };
+      let originalHead, preapplied = null, preapplyLine = null, preapplyLedgerAdded = false, launchMerge = null, rollbackNote = null;
+      const ledgerFile = path.join(args.root, "ledger.md");
+      const beforeStart = () => {
+        // MONO-543: fresh main joins an existing branch as a merge commit before pre-application; a refusal changes nothing.
+        // MONO-738: on conflict with main, defer the merge to the worker instead of refusing launch.
+        launchMerge = mergeBaseOnLaunch({ worktree, branch, base, issue, attempt });
+        if (launchMerge.commit) appendDispatch(`\n## Влитый main\n\nЗапуск влил базу ${base} коммитом слияния ${launchMerge.commit}.\n`);
+        else if (launchMerge.deferred) {
+          const detail = launchMerge.conflicts.length ? launchMerge.conflicts.join(", ") : (launchMerge.conflictDetail || "см. git merge");
+          appendDispatch(`\n## Слияние main (конфликт)\n\nАвтослияние базы ${base} в ветку ${branch} дало конфликт (${detail}). Ветка оставлена на ${launchMerge.originalHead}: влей \`git merge ${base}\` сам, разреши конфликты (включая файлы в \`.agents/\`, если main их обновил), закоммить слияние и продолжай работу.\n`);
+        }
+        originalHead = git(worktree, "rev-parse", "HEAD");
+        if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
+        preapplied = manifest ? applyPreapply(worktree, issue, manifest, base) : null;
+        preapplyLine = preapplied ? `PREAPPLY ${issue} ${preapplied.fromBase ? "base " : ""}${preapplied.commit} per mandate ${mandate}` : null;
+        if (preapplied && !hasActivePreapplyLedger(ledgerFile, preapplyLine)) {
+          appendLedgerLine(ledgerFile, preapplyLine);
+          preapplyLedgerAdded = true;
+        }
+        if (preapplied) appendDispatch(`\n## Предприменённые изменения\n\n${preapplied.fromBase ? "База запуска" : "Коммит"}: ${preapplied.commit}\n\n| path | sha256 |\n| --- | --- |\n${preapplied.files.map(file => `| ${file.path} | ${file.sha256} |`).join("\n")}\n`);
+        const gateOutput = run("../gate.mjs", ["start", "--request", gateFile, "--before-spawn", "true"]);
+        if (!gateOutput.includes("gate start: pass")) throw new Error(gateOutput.trim());
+        if (workbench && (launchMerge.commit || launchMerge.deferred || preapplied)) {
+          request.workbenchDispatch = digest(prompt);
+          request.workbenchAppliedHead = git(worktree, "rev-parse", "HEAD");
+          if (preapplyLine) request.workbenchPreapply = preapplyLine;
+          atomicJson(spawnFile, request);
+          return request.workbenchDispatch;
+        }
+      };
+      // Reverse order: pre-application first (its saved bytes, already from the merged main), then the launch merge.
+      const onRefusal = () => {
+        const usedNow = fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0;
+        if (usedNow >= attempt) return;
+        const revertPreapply = preapplied?.created && onBranch(worktree, branch) &&
+          git(worktree, "rev-parse", "HEAD") === preapplied.commit && !launchTreeChanges(worktree, launchMerge).length;
+        if (revertPreapply) {
+          git(worktree, "reset", "--hard", originalHead);
+          preapplied.restoreFiles();
+        }
+        if (preapplyLedgerAdded && (revertPreapply || preapplied.fromBase)) {
+          try { appendLedgerLine(ledgerFile, preapplyRollbackBody(preapplyLine)); }
+          catch (error) { rollbackNote = `ledger rollback entry for ${preapplyLine} not appended: ${error.message}`; }
+        }
+        const merge = rollbackLaunchMerge(worktree, launchMerge, branch);
+        rollbackNote = [rollbackNote, merge].filter(Boolean).join("; ") || null;
+      };
+      let started;
+      // The fresh owner read goes to the launch, never into spawn.json: a retry of the saved request reads comments again.
+      try {
+        started = await spawnWorker(
+          { ...request, ...(issueOnly ? { ownerComments: args["owner-comments"], sourceComments: args["source-comments"] } : {}) },
+          { beforeStart, onRefusal, budget: origin, holdsAttemptLock: true, precheckedLogins, precheckedModels, deferConfirm: true }
+        );
+      } catch (error) { if (rollbackNote) error.message += `; ${rollbackNote}`; throw error; }
+      return { started, request, gateFile, dispatchFile, spawnFile, snapshot, pinsDigest, launchMerge };
+    } catch (error) {
+      try { if (!error.startupUnstopped) cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ }
+      throw error;
     }
-  };
-  // Reverse order: pre-application first (its saved bytes, already from the merged main), then the launch merge.
-  const onRefusal = () => {
-    const used = fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0;
-    if (used >= attempt) return;
-    const revertPreapply = preapplied?.created && onBranch(worktree, branch) &&
-      git(worktree, "rev-parse", "HEAD") === preapplied.commit && !launchTreeChanges(worktree, launchMerge).length;
-    if (revertPreapply) {
-      git(worktree, "reset", "--hard", originalHead);
-      preapplied.restoreFiles();
-    }
-    if (preapplyLedgerAdded && (revertPreapply || preapplied.fromBase)) {
-      try { if (fs.existsSync(ledgerFile)) fs.writeFileSync(ledgerFile, fs.readFileSync(ledgerFile, "utf8").split("\n").filter(line => !line.endsWith(` ${preapplyLine}`)).join("\n")); }
-      catch (error) { rollbackNote = `ledger entry ${preapplyLine} not removed: ${error.message}`; }
-    }
-    const merge = rollbackLaunchMerge(worktree, launchMerge, branch);
-    rollbackNote = [rollbackNote, merge].filter(Boolean).join("; ") || null;
-  };
-  let launched;
-  // The fresh owner read goes to the launch, never into spawn.json: a retry of the saved request reads comments again.
-  try { launched = await spawnWorker({ ...request, ...(issueOnly ? { ownerComments: args["owner-comments"], sourceComments: args["source-comments"] } : {}) }, { beforeStart, onRefusal, budget: origin }); }
-  catch (error) { if (rollbackNote) error.message += `; ${rollbackNote}`; throw error; }
-  const stamp = execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"], { encoding: "utf8" }).trim();
-  const fd = fs.openSync(path.join(args.root, "ledger.md"), "a");
-  try { fs.writeSync(fd, `- ${stamp} DISPATCHED ${issue} a${launched.attempt}: ${dispatchFile}; pins ${pinsDigest}; profile ${profile}${launchMerge?.commit ? `; merged main ${base} as ${launchMerge.commit}` : launchMerge?.deferred ? `; main ${base} merge deferred to worker (conflict in ${launchMerge.conflicts.join(", ") || "git merge"})` : ""}${launched.sameFamilyReview ? `; worker and code reviewer of one family (${launched.sameFamilyReview})` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  return { ...launched, pins: request.pins, gateFile, dispatchFile, spawnFile, snapshot };
+  });
+  const launched = await finishSpawn(prepared.request, prepared.started.launched, prepared.started.sameFamily);
+  appendLedgerLine(
+    path.join(args.root, "ledger.md"),
+    `DISPATCHED ${issue} a${launched.attempt}: ${prepared.dispatchFile}; pins ${prepared.pinsDigest}; profile ${profile}${prepared.launchMerge?.commit ? `; merged main ${base} as ${prepared.launchMerge.commit}` : prepared.launchMerge?.deferred ? `; main ${base} merge deferred to worker (conflict in ${prepared.launchMerge.conflicts.join(", ") || "git merge"})` : ""}${launched.sameFamilyReview ? `; worker and code reviewer of one family (${launched.sameFamilyReview})` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}`,
+  );
+  return { ...launched, pins: prepared.request.pins, gateFile: prepared.gateFile, dispatchFile: prepared.dispatchFile, spawnFile: prepared.spawnFile, snapshot: prepared.snapshot };
 }
 
 if (isMain(import.meta.url)) {
   enableLoginProbe(); // MONO-516: the real CLI login probe runs only from the entry points
   try {
     const args = commandFlags(process.argv.slice(2), ["preapply", "full-snapshot", "live-run"]);
-    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL]\nExplicit facts: --moves JSON --open-decisions N --verification JSON [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. --preapply applies approved .agents/ bytes under a configured mandate before start gates. Project repo derives from the config path; worktree .worktrees/KEY and branch mono/key start at origin/main; an existing branch gets the pinned base merged as a merge commit at launch, or a refusal that changes nothing. Issue-only uses issue-only.json with marker/label/fingerprint/config/ownerApproval/seam; no Project docs; --owner-comments FILE (a fresh list_comments read of the Issue) re-verifies the owner's latest approval with resolve-issue-context --verify-owner, or the task does not start. For a delegated small fix from a tester report, pass --source-comments FILE (a fresh list_comments read of the source Issue). For a code-review finding, name the source Issue, attempt, host review receipt and finding key in the approval. --source-comments is only for tester reports. Every pre-spawn refusal leaves attempts unregistered.");
+    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake direct|wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON] [--size-forecast XS|S|M|L|XL]\nExplicit facts: --open-decisions N --verification JSON [--moves JSON] [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. Starts directly without watcher pulse, control.state admission, or two-phase ACK; explicit owner control.halt still stops launch. Only per-attempt local writes are locked (no network calls under lock).");
     else console.log(JSON.stringify(await dispatch(args)));
   } catch (error) { console.error(`dispatch: ${error.message}`); process.exitCode = 1; }
 }

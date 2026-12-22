@@ -1105,29 +1105,7 @@ for that head ([Live run](#live-run)).
 The watcher observes the active registry (`workers.json`), not the
 directory's history; retired Issues' logs are outside its scope.
 
-- At session start/restart, before any worker spawn or resume, the orchestrator must
-  start the watcher against the mailbox root:
-  `node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono-agent-workflow/orchestrator/<product> --config <cfg>`.
-  Use the absolute product config path so watcher and worker share delivery clocks.
-  Substitute `<pack-root>` with the dispatch pin or loaded plugin root;
-  never use the product/worktree current directory.
-  Keep it as a tracked background process of the session, with its stdout
-  observed by the runtime's monitor primitive (Claude Code: Monitor with
-  `persistent: true` or equivalent) continuously for the whole wave.
-  Periodic wakeups are a fallback only as an explicitly recorded degradation;
-  record the cause and binding in the ledger, and record actual monitoring recovery.
-  Under `launch.lock`, spawn/resume require a pulse no older than three intervals,
-  no more than one second in the future, and a live pid with matching procStart.
-  `watcher-required` gives the start command; refusal registers no attempt and
-  consumes no attempt allowance. Read-only `spawn --pins` is exempt.
-  The common launch path rechecks the pulse before spawn under the same lock.
-  Pre-spawn refusals register no attempt. At that boundary a launch registers its
-  attempt and registry entry and keeps them if process creation then fails (the
-  attempt is spent); a resume records its task change and drops it when the process
-  never started. An indeterminate real launch retains its recovery evidence and
-  refuses an automatic duplicate.
-  If the session and watcher disappear together while a worker runs, the pack
-  cannot detect that loss; the orchestrator environment owns that supervision.
+- The watcher is optional background monitoring, never a startup gate: `dispatch.mjs`, `spawn.mjs` and `resume.mjs` start directly without checking `watcher.json` PID/pulse. When started, run `node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono-agent-workflow/orchestrator/<product> --config <cfg>` from the installed pack root so watcher and worker share delivery clocks (`stallSec`). Keep it as a tracked background process for continuous monitoring when desired.
 - `parked` (detail `reason= next= phase=`) and `green` (ship) come from the
   attempt's newest correlated report or capsule and repeat every `--repeat-sec`
   until a resume, a new attempt or deregistration: act on them at once.
@@ -1155,88 +1133,7 @@ directory's history; retired Issues' logs are outside its scope.
   The consumer deduplicates by reading the report's current state.
   Desktop/fallback transports keep their existing report-polling contract; the watcher never
   emits `report` for `claude-code-desktop` or `fallback` entries.
-- `gate-ack` rides the same correlation surface as `report` and the same
-  at-least-once rule: managed CLI entries only, registry-matched identity and
-  stage. Its freshness is deliberately NOT the report's, and the difference is
-  load-bearing in both directions. Delivery asks only that the ack BELONG to
-  this attempt — its mtime at or after the attempt log's birthtime — because a
-  resumed worker's own execution advances that same log, and an ack left
-  unconsumed by the crash window has to keep reaching the consumer precisely
-  then; a delivered ack is therefore not a claim that the worker is still
-  paused. Suppression asks the stricter question and applies the report
-  predicate too, since only a current pause may silence liveness. A polling
-  transport applies the same split: it must not discard a retained ack merely
-  for lagging the log, or it discards the crash-recovery evidence.
-  Delivery is at-least-once per watcher PROCESS, exactly as `report` is: an
-  unchanged version is not re-emitted while that process lives, and a restarted
-  watcher emits it once more. For a report that suffices because the
-  orchestrator also polls the mailbox for reports; an ack needs the same poll
-  for the same reason, and the orchestrator does poll for both. Never treat the
-  event as the only route to an ack — a consumer that missed it while the
-  watcher stayed up would otherwise see only the later `dead`, and the ack it
-  must reconcile would sit unread. Its file is
-  `reports/<ISSUE-KEY>-gate-ack-a<N>.json` or the worktree fallback path, whose
-  minimal shape carries no identity fields, so its correlation comes from the
-  registry entry and the log it belongs to. In the shared `readGateAck`
-  boundary, the watcher validates the complete shape of
-  `registryEntry.gates` before any set operation and then compares its names
-  with the ack. When an ack exists, absent or malformed `registryEntry.gates`
-  makes it unusable; there is no source-identity discriminator and no form-only
-  legacy branch. Entries without an ack do not evaluate this gate-list consumer
-  rule and keep their ordinary watcher liveness signaling. With a durable list,
-  `gates-passed` requires exact set equality, while `blocked` accepts a
-  non-empty subset with no foreign names; duplicates are invalid in both
-  branches. Any mismatch produces neither delivery nor suppression. The
-  watcher never mutates the registry snapshot. It also validates the ack whole
-  and fails closed: a missing or malformed ack `gates` array, or
-  `gates-passed` over a gate that did not pass, is treated as no ack at all. It is scoped to
-  the delivery that can have a startup gate phase — a `mono-deliver` log — so an ack
-  beside a legacy `mono-preflight` or `mono-ship` log, which carries no
-  lifecycle move, is spurious and neither delivers nor suppresses.
-  A fresh usable gate-ack suppresses `stall` and both `dead` branches for that
-  worker during a bounded handoff: `gates-passed` waits for lifecycle
-  application and wait-mode consumption or resume. A valid `blocked` ack gets the same bounded suppression until its stage
-  report is observed or the ack is consumed, so the normal ack-before-report
-  interval cannot start duplicate healing. That suppression is bounded twice
-  over. Normally the
-  consuming the ack ends the startup window. Wait-mode .applied gets only the
-  fixed post-consumption continuation in Monitoring Protocol; legacy rename
-  immediately re-arms the ladder. When both a `gate-ack` and a `report` are emitted for the
-  same worker, the `gate-ack`
-  comes first, because the consumer reads the ack's status before it acts on
-  the report. But if lifecycle application succeeds and the resume, the
-  registration, or that rename then fails, nothing would consume the ack at
-  all, and freshness against the log never expires by itself: so suppression
-  additionally lapses after a few stall thresholds of wall-clock, and the
-  ladder re-arms on its own. While an unconsumed usable gate-ack is
-  present that bound also governs over ordinary report suppression, which is
-  unbounded by construction: otherwise a report left beside the ack — the
-  very pairing this protocol sends to reconciliation — would silence the
-  worker forever and reconciliation would never be triggered. That clock runs on the PAUSE — the worker's log
-  going quiet — never on the ack's own timestamp: the ack sits at a
-  worker-writable path, and a deadline the worker can refresh by touching
-  the file is no deadline at all. That is an age window rather than a ceiling: an
-  ack dated in the future buys no suppression at all, because the worker sets
-  its own timestamps on the fallback path and a forged date would otherwise
-  reopen the same unbounded silence. A gate pause that outlives that bound is a stuck
-  handshake, not a healthy wait, and the orchestrator is meant to hear about
-  it — reconcile the worker, then either retry the resume or consume the ack
-  and treat it as the no-ack path. Suppression
-  demands the same registry correlation delivery does: an ack the watcher would
-  not deliver cannot silence liveness either. On `gate-ack`, read the
-  exact correlated artifact, revalidate it against `registryEntry.gates` from
-  the current attempt with the same status-asymmetric rule, and only then
-  branch on its `status` —
-  `gates-passed` runs step 4 onward
-  of Two-Phase Dispatch Handshake, `blocked` applies nothing and waits for the
-  ordinary stage report that path also writes. Either way it is a
-  delivery event, never a Monitoring Protocol trigger. Every consumption
-  branch atomically publishes the trusted private
-  `<orchestrator-root>/consumed/<ISSUE-KEY>-gate-ack-a<N>.json` record first,
-  then renames the attempt's ack candidates, and only then removes
-  `registryEntry.gates`; a tombstone alone never authorizes cleanup.
-  Non-Codex transports
-  keep the polling contract here too.
+- `gate-ack` is optional legacy support only when a registry entry carries explicit `gates` (direct-start dispatches carry none): the watcher validates `reports/<ISSUE-KEY>-gate-ack-a<N>.json` (or `.orchestrator/` fallback) against `registryEntry.gates` and suppresses `stall`/`dead` during a bounded handshake pause until consumed into `consumed/<ISSUE-KEY>-gate-ack-a<N>.json` (or until the pause exceeds the stall window).
 - `idle` is product-wide (its issue-key slot is `-`) and fires after the active
   registry has been empty longer than `--idle-sec` (default 300). A5 retirement
   means `retire.mjs --mode closeout` removed the Issue entry; `control.json` state `idle`

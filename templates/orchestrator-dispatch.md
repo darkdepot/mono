@@ -26,7 +26,7 @@ blobs from the named revision to that block and the snapshot manifest.
 - Issue: {{issue}} — {{title}}
 - Delivery skill: mono:deliver
 - Attempt: {{attempt}}
-- handshake: {{handshake}} (default resume)
+- handshake: {{handshake}} (default direct; optional legacy wait|resume)
 - profile: {{profile}} (default full; short requires tiny/standard, critical null, afk true, openDecisions 0)
 - pins: {{pins_file}} / {{pins_digest}} (immutable for this attempt; pass `--pins {{pins_file}}` to `ship-pr.mjs check` so remarks are checked by this attempt's checker)
 - Gate request: {{gate_request}} (lock/pins/worktree/branch/base)
@@ -131,9 +131,7 @@ a replacement request from the error text.
 <!-- claude-delivery:start -->
 ### Claude Code delivery differences
 
-Start acknowledgement uses `resume`: write the gate acknowledgement and stop.
-The orchestrator applies and reads back the moves, then resumes this same session
-with the read-back. A request for start-handshake `wait` is refused.
+Start directly without a two-phase gate acknowledgement pause (unless explicit legacy `gates` are supplied, in which case write the ack and stop for `resume`; `wait` is unsupported on Claude Code).
 
 The review round follows worker-contract. Run the pack's plain
 `node '<pack-root>/scripts/delivery-state.mjs' wait-round --request '<round request>'`
@@ -196,15 +194,9 @@ Approval record:
 
 ## Gate Phase
 
-For a dispatch with no lifecycle move emit only:
-`- Gate phase: not applicable — this dispatch carries no lifecycle move.`
-Otherwise resolve these facts; execute Two-Phase Dispatch Handshake in the
-worker contract without redefining it:
-
-- Lifecycle moves: {{moves}}; still unapplied, snapshot deliberately pre-move
-- Gates: {{gates}}
-- Gate-ack: {{gate_ack}}; fallback {{fallback}}/{{issue}}-gate-ack-a{{attempt}}.json
-- Wait/resume: {{wait_or_resume}}; wait uses installed delivery-state.mjs wait-ack, resume carries the applied-move read-back.
+Direct start is the default: begin implementation immediately after the pack identity gate and `gate.mjs start --request {{gate_request}}`.
+- {{wait_or_resume}}
+- Lifecycle moves: {{moves}} | Gates: {{gates}} | Optional legacy ack path: {{gate_ack}} (fallback {{fallback}}/{{issue}}-gate-ack-a{{attempt}}.json)
 
 ## AFK Contract
 

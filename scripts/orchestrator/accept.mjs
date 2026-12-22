@@ -4,6 +4,7 @@ import path from "node:path";
 import { atomicJson, readJson, digest, canonical, withLock, isMain } from "../runtime.mjs";
 import { registryEntry, commandFlags, allowedFlags } from "./command-state.mjs";
 import { consumeAck } from "./consume-gate-ack.mjs";
+import { attemptLockFile } from "./launch.mjs";
 
 function validatedAck(root, issue, attempt, outcome) {
   const entry = registryEntry(root, issue, attempt);
@@ -33,7 +34,7 @@ function validatedAck(root, issue, attempt, outcome) {
 export async function acceptAck(args, print = value => console.log(JSON.stringify(value))) {
   allowedFlags(args, ["issue", "attempt", "root", "readback", "outcome"]);
   const { root, issue } = args, attempt = Number(args.attempt);
-  const action = await withLock(path.join(root, "launch.lock"), () => {
+  const action = await withLock(attemptLockFile(root, issue), () => {
     // No plan is exposed before the ack and prior consumption are validated.
     const context = validatedAck(root, issue, attempt, args.outcome);
     if (context.prior) return { outcome: context.outcome, readback: context.prior.readback };

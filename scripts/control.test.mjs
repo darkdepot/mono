@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
 import { readControl, setControl } from "./orchestrator/control.mjs";
-import { guard, requireWatcher } from "./orchestrator/launch.mjs";
+import { guard } from "./orchestrator/launch.mjs";
 import { verifyQuiescence } from "./verify-pack-state.mjs";
 import { readJson } from "./runtime.mjs";
 
@@ -88,21 +88,16 @@ test("MONO-852: invalid targets, relative root, and corrupt control.json fail cl
   assert.match(corrupt.stderr, /invalid control\.json state/);
 });
 
-test("MONO-852: control.mjs output stays compatible with launch guard, requireWatcher, landing-drain halt, and pack-install quiescence", t => {
+test("MONO-852: control.mjs output stays compatible with launch guard, landing-drain halt, and pack-install quiescence", t => {
   const root = scratch(t);
 
-  setControl(root, "active");
-  assert.doesNotThrow(() => guard(root, false));
-  assert.doesNotThrow(() => guard(root, true));
-  assert.throws(() => requireWatcher(root), /watcher-required/);
-
-  setControl(root, "pause");
-  assert.throws(() => guard(root, false), /control state draining refuses spawn/);
-  assert.doesNotThrow(() => guard(root, true));
-
-  setControl(root, "idle");
-  assert.throws(() => guard(root, false), /control state idle refuses spawn/);
-  assert.throws(() => guard(root, true), /control state idle refuses resume/);
+  // MONO-1084: control.state alone (active/draining/idle) does not gate direct launch or resume;
+  // only explicit owner halt (`stop`) refuses spawn and resume.
+  for (const target of ["active", "pause", "idle"]) {
+    setControl(root, target);
+    assert.doesNotThrow(() => guard(root, false));
+    assert.doesNotThrow(() => guard(root, true));
+  }
 
   setControl(root, "stop", { reason: "release install" });
   assert.throws(() => guard(root, false), /halt:/);
