@@ -487,6 +487,7 @@ backdates this allowance; watcher restart starts it again. At the limit emit one
 `EVENT:long-command` marked «идёт команда дольше 60 минут» (without killing the running command), then inspect progress as usual.
 A live writer with no real progress (reconnection/retry errors are not progress) for 60 awake minutes (`hangSec`, default 3600) emits one advisory `EVENT:long-command` for inspection without sending any signal (the watcher never kills live work on a timer).
 Before `EVENT:dead`, the watcher distinguishes a real crash from a finished turn (`turn.completed` / Claude `result` / Agy `SUCCESS`, emitting `EVENT:completed-without-report` when no report or decision wait exists), a correlated report, a decision wait, or a process-bound intentional stop (`stopRequested` stamped and read back by `scripts/orchestrator/stop.mjs` or `retire.mjs`, cleared on resume); it never restarts workers itself and does not repeat unchanged states.
+Host sleep (via `scripts/qa-sleep.mjs`, where `DarkWake` does not restore full wake) is excluded from watcher deadlines, progress checks, idle windows, and waits; after wake with work in flight (`workers.json` or open `waits.json`), the watcher emits one `EVENT:wake` with sleep interval, reason, `pmset -g batt` battery/charging status, and any crashed workers without spending attempts or restarting anything.
 
 A `dead` or `failed` event records its cause beside the attempt pins in
 `worker-deaths.json`. Resume all causes in the same attempt. The watcher names
@@ -1096,7 +1097,7 @@ state and, in persistent mode, atomically writes its own `watcher.json` each tic
 procStart, packVersion, startedAt, beatAt, intervalSec; while `workers.json` names a
 worker it also keeps the Claude login fresh every five minutes (stderr only). It emits one stable
 line per watcher event to stdout —
-`<ISO time> EVENT:<deadline|wait-done|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>`.
+`<ISO time> EVENT:<deadline|wait-done|wake|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>`.
 `phase-rejected` names the task and mismatched identity fields when a phase
 report fails strict report-to-task correlation. It never accepts the report or
 suppresses liveness on its strength.

@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-import { powerEvents, awakeWindow } from './qa-sleep.mjs';
+import { powerEvents, awakeWindow, sleepEpisodes, batteryStatus } from './qa-sleep.mjs';
 
 // External heartbeat for `mono:orchestrate` (references/orchestration-delivery.md,
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
 // stable line per worker liveness event to stdout:
 //
-//   <ISO time> EVENT:<deadline|wait-done|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
+//   <ISO time> EVENT:<deadline|wait-done|wake|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
 //
 // Checks per scan (log checks apply only to Issues present in workers.json,
 // the active registry; logs of retired Issues are history and are skipped
@@ -60,7 +60,7 @@ import process from "node:process";
 import { validatePhase, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
 import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheckRequestFile, LIVE_RUN_WAIT, liveRunRequestHeads, readLiveRun } from "./review-rounds.mjs";
 import { DEATH_EXITS, recordWorkerDeath } from "./orchestrator/worker-deaths.mjs";
-import { appendEvent, scanWaits } from "./orchestrator/wait.mjs";
+import { appendEvent, readEvents, readWaits, scanWaits } from "./orchestrator/wait.mjs";
 import { confirmedShip, effectivePins } from "./orchestrator/command-state.mjs";
 import { recordGreenShip } from "./late-pr-remarks.mjs";
 import { issuePasses, progressStop } from "./gate.mjs";
@@ -111,7 +111,7 @@ function usage(exitCode = 2) {
   console.error("");
   console.error("Watch an orchestrator mailbox root (logs/, reports/, workers.json) and");
   console.error("print one line per worker liveness event to stdout:");
-  console.error("  <ISO time> EVENT:<deadline|wait-done|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
+  console.error("  <ISO time> EVENT:<deadline|wait-done|wake|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
   console.error("");
   console.error("Options:");
   console.error("  --root <dir>        Orchestrator root, e.g. ~/.mono-agent-workflow/orchestrator/<product> (required)");
@@ -216,8 +216,21 @@ const hangLimitMs = (args.hangSec ?? args.configHangSec ?? DEFAULT_HANG_SEC) * 1
 const commandLimitMs = args.hangSec !== null
   ? args.hangSec * 1000
   : (args.configHangSec && args.configHangSec !== DEFAULT_HANG_SEC ? args.configHangSec * 1000 : RUNNING_COMMAND_LIMIT_MS);
-const NON_REPEATING_EVENTS = new Set(["dead", "long-command", "failed", "spawn-fail", "completed-without-report"]);
+const NON_REPEATING_EVENTS = new Set(["dead", "long-command", "failed", "spawn-fail", "completed-without-report", "wake"]);
 const emittedAt = new Map();
+const wakeReportedFailed = new Set();
+try {
+  for (const record of readEvents(args.root, { since: 0 }).events) {
+    if (record?.event !== "wake" || typeof record.detail !== "string") continue;
+    const match = /\binterval=(\S+)\.\.(\S+)/.exec(record.detail);
+    if (!match) continue;
+    const sleepAt = Date.parse(match[1]);
+    const wakeAt = Date.parse(match[2]);
+    if (Number.isFinite(sleepAt) && Number.isFinite(wakeAt)) {
+      emittedAt.set(`wake:${sleepAt}:${wakeAt}`, Date.parse(record.at) || 0);
+    }
+  }
+} catch {}
 const emittedReportVersions = new Map();
 const emittedRejectedPhaseVersions = new Map();
 const emittedGateAckVersions = new Map();
@@ -979,10 +992,12 @@ function checkReport(log, report, nowMs) {
 // was unreachable exactly when it was needed. Orchestrator amendment 2 on
 // MONO-47 authorises this over the dispatch's additive-only-v3 constraint;
 // without a registry context the behaviour is unchanged.
-function waitingContinuation(log, entry, nowMs) {
+function waitingContinuation(log, entry, nowMs, getPower = powerEvents) {
   if (entry?.handshake !== "wait" || entry.attempt !== log.attempt || !isCorrelatedDeliveryLog(log, entry)) return false;
-  const consumedAt = Date.parse(entry.last_wait?.consumedAt), age = nowMs - consumedAt;
-  if (!Number.isFinite(consumedAt) || age < 0 || age >= args.stallSec * 1000 || log.stat.mtimeMs >= consumedAt) return false;
+  const consumedAt = Date.parse(entry.last_wait?.consumedAt), wallAge = nowMs - consumedAt;
+  if (!Number.isFinite(consumedAt) || wallAge < 0 || log.stat.mtimeMs >= consumedAt) return false;
+  const awakeAge = wallAge >= args.stallSec * 1000 ? awakeWindow(consumedAt, nowMs, getPower()).ms : wallAge;
+  if (awakeAge >= args.stallSec * 1000) return false;
   if (!entry.procStart || !entry.thread_id || entry.last_wait.pid !== entry.pid ||
       entry.last_wait.procStart !== entry.procStart || entry.last_wait.thread_id !== entry.thread_id ||
       writerPidState(entry) !== "alive" || processStart(entry.pid) !== entry.procStart) return false;
@@ -1018,7 +1033,7 @@ function emitLiveRun(entry, waiting, nowMs) {
     emitEvent("live-run", entry.issue, `live run needed: ${entry.issue} head ${head} attempt ${entry.attempt}`, `live-run:${entry.issue}:${entry.attempt}:${head}`, nowMs);
 }
 
-function emitDeliveryWarnings(entry, gateAck, nowMs) {
+function emitDeliveryWarnings(entry, gateAck, nowMs, getPower = powerEvents) {
   if (entry?.stage !== "mono-deliver") return;
   let config;
   try { config = deliveryConfig(entry.config ?? args.config); } catch { config = deliveryConfig(); }
@@ -1026,7 +1041,7 @@ function emitDeliveryWarnings(entry, gateAck, nowMs) {
     const start = gateAck.stat.mtimeMs, key = `ack-warning:${entry.issue}:${entry.attempt}`;
     const since = Math.max(start, emittedAt.get(key) ?? start), interval = config.ackWaitSec * 1000;
     if (nowMs - since >= interval) {
-      const events = powerEvents();
+      const events = getPower();
       if (awakeWindow(since, nowMs, events).ms >= interval)
         emitEvent("deadline", entry.issue, `ackWaitSec exceeded; waiting for lifecycle read-back; ${awakeWindow(start, nowMs, events).text}`, key, nowMs, 0);
     }
@@ -1058,7 +1073,7 @@ function isDecisionWaitPhase(latestPhase, log, entry) {
   return false;
 }
 
-function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, latestPhase = null) {
+function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, latestPhase = null, getPower = powerEvents) {
   const registryEntry = registry[log.issue];
   if (isStopRequested(registryEntry)) {
     commandObservations.delete(log.filePath);
@@ -1068,7 +1083,10 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
   const transport = workerTransport(registryEntry?.transport) ?? workerTransport("codex-cli");
   const inspection = inspectLog(log.filePath, transport);
   const { firstLine, hasJsonEvent } = inspection;
-  const ageSec = Math.round((nowMs - transport.activityTime(log.stat)) / 1000);
+  const activityMs = transport.activityTime(log.stat);
+  const wallAgeMs = Math.max(0, nowMs - activityMs);
+  const awakeAgeMs = wallAgeMs >= args.stallSec * 1000 ? awakeWindow(activityMs, nowMs, getPower()).ms : wallAgeMs;
+  const ageSec = Math.round(awakeAgeMs / 1000);
   const inactiveSpawn = inactiveGateSpawnState(log, registryEntry, nowMs);
   const pidState = writerPidState(registryEntry);
   const decisionWait = isDecisionWaitPhase(latestPhase, log, registryEntry);
@@ -1124,7 +1142,10 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
       );
       return;
     }
-    const startupAgeMs = Math.max(0, nowMs - inactiveSpawn.spawnedAtMs);
+    const startupWallMs = Math.max(0, nowMs - inactiveSpawn.spawnedAtMs);
+    const startupAgeMs = startupWallMs >= args.stallSec * 1000
+      ? awakeWindow(inactiveSpawn.spawnedAtMs, nowMs, getPower()).ms
+      : startupWallMs;
     if (startupAgeMs < args.stallSec * 1000) return;
     if (!inspection.scanComplete) {
       // Freeze the timeout snapshot once. Later appends cannot postpone the
@@ -1206,7 +1227,7 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
       !pausedOnAck && !continuationPending && !phasePending && !decisionWait && !hasFreshReport &&
       inspection.turnOutcome !== "completed" && !progressObs.hungHandled &&
       nowMs - progressObs.since >= hangLimitMs) {
-    const awake = awakeWindow(progressObs.since, nowMs, powerEvents());
+    const awake = awakeWindow(progressObs.since, nowMs, getPower());
     if (awake.ms >= hangLimitMs) {
       progressObs.hungHandled = true;
       emitEvent(
@@ -1221,12 +1242,13 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
     }
   }
   if (ageSec < args.stallSec) {
+    emittedAt.delete(`deadline:${log.name}`);
     emittedAt.delete(`stall:${log.name}`);
     return;
   }
   // One fixed post-consumption window, only while the waiting command's log
   // has not resumed. Reading the tombstone never renews consumedAt.
-  if (waitingContinuation(log, registryEntry, nowMs)) return;
+  if (waitingContinuation(log, registryEntry, nowMs, getPower)) return;
 
   if (hasFreshReport || decisionWait) return;
 
@@ -1291,7 +1313,7 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
   const ordinaryCommand = !pausedOnAck && !continuationPending && !phasePending ? command : null;
   if (ordinaryCommand) {
     if (nowMs - command.since < commandLimitMs) return;
-    if (awakeWindow(command.since, nowMs, powerEvents()).ms < commandLimitMs) return;
+    if (awakeWindow(command.since, nowMs, getPower()).ms < commandLimitMs) return;
     if (ordinaryCommand.expiredEmitted) return;
     ordinaryCommand.expiredEmitted = true;
     emitEvent(
@@ -1309,6 +1331,7 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false, l
     // MONO-847 (U1): a cleanly finished turn is not a crash; emit EVENT:dead only without
     // a completed turn (abrupt exit, truncated turn, host reboot / reused PID, or failed turn).
     if (completedCurrentTurn) return;
+    if (wakeReportedFailed.has(`${log.issue}:${registryEntry?.pid ?? ""}:${registryEntry?.procStart ?? ""}`)) return;
     const detail = pidState === "dead"
       ? `log ${log.name} silent for ${ageSec}s and writer pid ${registryEntry.pid} is gone`
       : `log ${log.name} silent for ${ageSec}s (over 2x stall threshold ${args.stallSec}s) with no writer evidence`;
@@ -1344,6 +1367,7 @@ function checkRegistry(registry, nowMs) {
     if (!hasReadableLog) {
       const inactiveGateEntry = isInactiveGateRegistryEntry(entry);
       const pidState = writerPidState(entry);
+      if (wakeReportedFailed.has(`${issueKey}:${entry?.pid ?? ""}:${entry?.procStart ?? ""}`)) continue;
       if (pidState === "dead" || (!inactiveGateEntry && pidState !== "alive")) {
         emitDeath(inactiveGateEntry ? "spawn-fail" : "dead", issueKey, "registry entry has no readable attempt log", entry, logPath, nowMs);
         continue;
@@ -1361,14 +1385,117 @@ function checkRegistry(registry, nowMs) {
   }
 }
 
-function checkIdle(registrySnapshot, controlState, nowMs) {
+function formatSleepDuration(ms) {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return s > 0 ? `${h}h${m}m${s}s` : `${h}h${m}m`;
+  if (m > 0) return s > 0 ? `${m}m${s}s` : `${m}m`;
+  return `${s}s`;
+}
+
+function workerCrashedAcrossSleep(issueKey, entry, latestLogs, reportsDir, nowMs) {
+  if (isStopRequested(entry)) return false;
+  if (entry?.transport && !workerTransport(entry.transport)?.logLiveness) return false;
+  const pidState = writerPidState(entry);
+  if (pidState !== "dead") return false;
+  const ackLog = registryGateAckLog(issueKey, entry);
+  const log = ackLog ?? latestLogs.get(issueKey) ?? null;
+  if (!log) return true;
+  const gateAck = ackLog === null ? null : readGateAck(reportsDir, ackLog, entry);
+  if (gateAck !== null && ackBelongsToAttempt(gateAck.stat, log)) return false;
+  const report = correlatedReport(log, reportsDir, entry);
+  if (report !== null && isFreshForLog(report.stat, log)) return false;
+  const transport = workerTransport(entry?.transport) ?? workerTransport("codex-cli");
+  const turn = transport.turnState?.(entry);
+  if (turn && turn.status !== "failed") return false;
+  const inspection = inspectLog(log.filePath, transport);
+  const hasResumeOffsetAtEnd = Number.isFinite(entry?.logOffset) && log.stat.size <= entry.logOffset;
+  if (inspection.turnOutcome === "completed" && !hasResumeOffsetAtEnd) return false;
+  if (entry?.stage === "mono-deliver" && isCorrelatedDeliveryLog(log, entry)) {
+    const roots = [args.root, ...(typeof entry.worktree === "string" ? [path.join(entry.worktree, ".orchestrator")] : [])];
+    for (const phase of ["code", "preflight", "ship"]) {
+      for (const base of roots) {
+        const file = path.join(base === args.root ? reportsDir : base, `${issueKey}-phase-${phase}.json`);
+        if (!fs.existsSync(file)) continue;
+        try {
+          const stat = fs.statSync(file);
+          if (stat.size > 4 * 1024 * 1024 || stat.mtimeMs > nowMs + FS_TIMESTAMP_SLACK_MS) continue;
+          const parsed = validatePhase(JSON.parse(fs.readFileSync(file, "utf8")));
+          if (parsed.issue !== issueKey || parsed.attempt !== entry.attempt) continue;
+          if (isDecisionWaitPhase({ file, stat, report: parsed }, log, entry)) return false;
+        } catch {}
+      }
+    }
+  }
+  return true;
+}
+
+// MONO-849 (U6): after host wake with work in flight (registered workers or open waits),
+// emit one EVENT:wake summarizing sleep interval, reason, battery/charging state, and crashed
+// workers without counting sleep toward deadlines/attempts or restarting anything.
+function checkWake(registry, latestLogs, reportsDir, nowMs, getPower) {
+  const registryEntries = Object.entries(registry);
+  let openWaits = [];
+  try {
+    openWaits = Object.values(readWaits(args.root)).filter(item => item?.status === "open");
+  } catch {}
+  if (registryEntries.length === 0 && openWaits.length === 0) return;
+  let earliestWorkMs = Infinity;
+  for (const [issueKey, entry] of registryEntries) {
+    for (const candidate of [Date.parse(entry?.spawned_at), Date.parse(entry?.last_activity_at)]) {
+      if (Number.isFinite(candidate) && candidate < earliestWorkMs) earliestWorkMs = candidate;
+    }
+    const log = registryGateAckLog(issueKey, entry) ?? latestLogs.get(issueKey);
+    if (log?.stat) {
+      for (const candidate of [log.stat.birthtimeMs, log.stat.mtimeMs]) {
+        if (Number.isFinite(candidate) && candidate > 0 && candidate < earliestWorkMs) earliestWorkMs = candidate;
+      }
+    }
+  }
+  for (const wait of openWaits) {
+    const openedMs = Date.parse(wait.openedAt);
+    if (Number.isFinite(openedMs) && openedMs < earliestWorkMs) earliestWorkMs = openedMs;
+  }
+  if (!Number.isFinite(earliestWorkMs)) earliestWorkMs = Date.parse(startedAt);
+  const events = getPower();
+  if (!Array.isArray(events) || events.length === 0) return;
+  const episodes = sleepEpisodes(events, earliestWorkMs, nowMs);
+  if (episodes.length === 0) return;
+  const unseen = episodes.filter(ep => !emittedAt.has(`wake:${ep.sleepAt}:${ep.wakeAt}`));
+  if (unseen.length === 0) return;
+  const failed = [];
+  for (const [issueKey, entry] of registryEntries) {
+    if (workerCrashedAcrossSleep(issueKey, entry, latestLogs, reportsDir, nowMs)) {
+      failed.push(issueKey);
+      wakeReportedFailed.add(`${issueKey}:${entry?.pid ?? ""}:${entry?.procStart ?? ""}`);
+    }
+  }
+  const batt = batteryStatus();
+  const battPart = batt ? batt.text : "unavailable";
+  const failedPart = failed.length > 0 ? failed.join(",") : "none";
+  for (const ep of unseen) {
+    const sleepIso = new Date(ep.sleepAt).toISOString();
+    const wakeIso = new Date(ep.wakeAt).toISOString();
+    const darkPart = ep.darkWakes > 0 ? `, darkWake=${ep.darkWakes}` : "";
+    const reasonPart = ep.reason ?? "unknown";
+    const detail = `interval=${sleepIso}..${wakeIso} (${formatSleepDuration(ep.durationMs)}${darkPart}) reason=${reasonPart} battery=${battPart} failed=${failedPart}`;
+    emitEvent("wake", "-", detail, `wake:${ep.sleepAt}:${ep.wakeAt}`, nowMs, Infinity);
+  }
+}
+
+function checkIdle(registrySnapshot, controlState, nowMs, getPower = powerEvents) {
   if (!registrySnapshot.valid || Object.keys(registrySnapshot.entries).length !== 0) return;
   const idleSinceMs = Math.max(registrySnapshot.mtimeMs ?? 0, lastEventAtMs ?? 0);
-  if (nowMs - idleSinceMs < args.idleSec * 1000) return;
+  const wallIdleMs = Math.max(0, nowMs - idleSinceMs);
+  if (wallIdleMs < args.idleSec * 1000) return;
+  const awakeIdleMs = awakeWindow(idleSinceMs, nowMs, getPower()).ms;
+  if (awakeIdleMs < args.idleSec * 1000) return;
   emitEvent(
     "idle",
     "-",
-    `registry has no active workers for ${Math.round((nowMs - idleSinceMs) / 1000)}s (idle threshold ${args.idleSec}s; control ${controlState ?? "unknown"})`,
+    `registry has no active workers for ${Math.round(awakeIdleMs / 1000)}s (idle threshold ${args.idleSec}s; control ${controlState ?? "unknown"})`,
     "idle:root",
     nowMs
   );
@@ -1516,6 +1643,11 @@ function registeredLoginTargets(registry) {
 function scan() {
   oneShotNeedsRescan = false;
   const nowMs = Date.now();
+  let scanPower = undefined;
+  const getPower = () => {
+    if (scanPower === undefined) scanPower = powerEvents();
+    return scanPower;
+  };
   if (!args.once) atomicJson(path.join(args.root, "watcher.json"), { pid: process.pid, procStart, packVersion, startedAt,
     beatAt: new Date(nowMs).toISOString(), intervalSec: args.intervalSec });
   const registrySnapshot = loadRegistry(path.join(args.root, "workers.json"));
@@ -1532,6 +1664,7 @@ function scan() {
   } catch { /* loadControlState already reports unreadable control */ }
   const latestLogs = collectLatestLogs(path.join(args.root, "logs"));
   const reportsDir = path.join(args.root, "reports");
+  try { checkWake(registry, latestLogs, reportsDir, nowMs, getPower); } catch (error) { warnOnce(`wake check: ${error.message}`); }
   const currentLogPaths = new Set();
   for (const [issueKey, entry] of Object.entries(registry)) {
     if (typeof entry?.log === "string") {
@@ -1588,21 +1721,22 @@ function scan() {
     // after that successor's ack, and no timestamp rule tells the two apart.
     // Both events go out; the consumer branches on the ack's status.
     checkGateAck(attemptLog, gateAck, nowMs);
-    emitDeliveryWarnings(registryEntry, gateAck, nowMs);
+    emitDeliveryWarnings(registryEntry, gateAck, nowMs, getPower);
     const waitingOnPhase = checkPhase(attemptLog, registryEntry, nowMs);
     // Both report and green events can start landing. A blocked history write
     // leaves the phase unannounced so the next scan retries its publishedAt.
     if (!waitingOnPhase?.awaitingGreenShip || report?.report.status !== "green") checkReport(log, report, nowMs);
     if (!waitingOnPhase?.awaitingGreenShip) checkStop(attemptLog, registryEntry, report, waitingOnPhase?.latest ?? null, nowMs);
-    if (!waitingOnPhase?.waiting) checkLog(attemptLog, gateAck, report, registry, nowMs, waitingOnPhase?.pending, waitingOnPhase?.latest ?? null);
+    if (!waitingOnPhase?.waiting) checkLog(attemptLog, gateAck, report, registry, nowMs, waitingOnPhase?.pending, waitingOnPhase?.latest ?? null, getPower);
   }
   checkRegistry(registry, nowMs);
   try {
     scanWaits(args.root, nowMs, {
+      power: getPower,
       emit: (event, target, detail, generation = 1) => emitEvent(event, target, detail, `wait:${event}:${target}:g${generation}`, nowMs, Infinity),
     });
   } catch (error) { warnOnce(`waits scan: ${error.message}`); }
-  checkIdle(registrySnapshot, controlState, nowMs);
+  checkIdle(registrySnapshot, controlState, nowMs, getPower);
   if (!args.once && oneShotNeedsRescan && !immediateScanScheduled) {
     immediateScanScheduled = true;
     setImmediate(() => { immediateScanScheduled = false; scan(); });
