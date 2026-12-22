@@ -2,12 +2,19 @@
   "hook_event_name": "PostToolUse",
   "tool_name": "mcp__monotest__RetrieveEntities",
   "tool_input": {
-    "queries": [
+    "entities": [
       {
-        "entityType": "Issue",
+        "type": "Issue",
         "id": "MON-1"
       }
-    ]
+    ],
+    "selectByType": {
+      "Issue": {
+        "identifier": true,
+        "team": true,
+        "url": true
+      }
+    }
   },
   "tool_response": [
     {

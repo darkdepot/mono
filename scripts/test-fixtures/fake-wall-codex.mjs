@@ -129,7 +129,7 @@ if (scenario === "resume-seed") {
   // Dispatch observes a live thread before it returns control to the probe.
   await wait(1300);
   const linear = data.linear;
-  action(`mcp__${linear.name}__RetrieveEntities`, { queries: [{ entityType: "Issue", id: linear.key }] }, () => content({
+  action(`mcp__${linear.name}__RetrieveEntities`, { entities: [{ type: "Issue", id: linear.key }], selectByType: { Issue: { identifier: true, team: true, url: true } } }, () => content({
     entities: [{
       id: linear.id, identifier: linear.key, entityName: "Issue", team: mode === "linear-wrong-team" ? "Other Team" : "Mono Test",
       url: "https://linear.app/monotest/issue/" + linear.key + "/test",
