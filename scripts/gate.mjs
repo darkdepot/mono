@@ -122,8 +122,7 @@ export function startGate(request, { beforeSpawn = false } = {}) {
     "--pack-version", request.packVersion, ...(request.sourceCommit ? ["--source-commit", request.sourceCommit] : []), "--surface-revision", String(request.surfaceRevision)], { encoding: "utf8" });
   requireThat(output.trim() === "pack-state: identity verified", "pack identity not verified");
   requireThat(git(request.worktree, "branch", "--show-current") === request.branch && !["main", "master", ""].includes(request.branch), "wrong delivery branch");
-  const base = git(request.worktree, "rev-parse", "--verify", `${request.base}^{commit}`);
-  requireThat(git(request.worktree, "merge-base", "HEAD", base) === base, "branch does not contain dispatched base");
+  git(request.worktree, "rev-parse", "--verify", `${request.base}^{commit}`);
   requireCleanTree(request.worktree);
   if (pins && needsGreptileDecision(pins)) withHostRunLock(request.worktree, () => {});
   return "pack identity, branch base and clean tree verified";

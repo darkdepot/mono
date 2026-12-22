@@ -363,8 +363,13 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
   const ledgerFile = path.join(args.root, "ledger.md");
   const beforeStart = () => {
     // MONO-543: fresh main joins an existing branch as a merge commit before pre-application; a refusal changes nothing.
+    // MONO-738: on conflict with main, defer the merge to the worker instead of refusing launch.
     launchMerge = mergeBaseOnLaunch({ worktree, branch, base, issue, attempt });
     if (launchMerge.commit) appendDispatch(`\n## Влитый main\n\nЗапуск влил базу ${base} коммитом слияния ${launchMerge.commit}.\n`);
+    else if (launchMerge.deferred) {
+      const detail = launchMerge.conflicts.length ? launchMerge.conflicts.join(", ") : (launchMerge.conflictDetail || "см. git merge");
+      appendDispatch(`\n## Слияние main (конфликт)\n\nАвтослияние базы ${base} в ветку ${branch} дало конфликт (${detail}). Ветка оставлена на ${launchMerge.originalHead}: влей \`git merge ${base}\` сам, разреши конфликты (включая файлы в \`.agents/\`, если main их обновил), закоммить слияние и продолжай работу.\n`);
+    }
     originalHead = git(worktree, "rev-parse", "HEAD");
     if (manifest) validatePreapplyDelivery(manifest, { baseConfig, root: args.root, packRoot });
     preapplied = manifest ? applyPreapply(worktree, issue, manifest, base) : null;
@@ -377,7 +382,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
     if (preapplied) appendDispatch(`\n## Предприменённые изменения\n\n${preapplied.fromBase ? "База запуска" : "Коммит"}: ${preapplied.commit}\n\n| path | sha256 |\n| --- | --- |\n${preapplied.files.map(file => `| ${file.path} | ${file.sha256} |`).join("\n")}\n`);
     const gateOutput = run("../gate.mjs", ["start", "--request", gateFile, "--before-spawn", "true"]);
     if (!gateOutput.includes("gate start: pass")) throw new Error(gateOutput.trim());
-    if (workbench && (launchMerge.commit || preapplied)) {
+    if (workbench && (launchMerge.commit || launchMerge.deferred || preapplied)) {
       request.workbenchDispatch = digest(prompt);
       request.workbenchAppliedHead = git(worktree, "rev-parse", "HEAD");
       if (preapplyLine) request.workbenchPreapply = preapplyLine;
@@ -408,7 +413,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach,
   catch (error) { if (rollbackNote) error.message += `; ${rollbackNote}`; throw error; }
   const stamp = execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"], { encoding: "utf8" }).trim();
   const fd = fs.openSync(path.join(args.root, "ledger.md"), "a");
-  try { fs.writeSync(fd, `- ${stamp} DISPATCHED ${issue} a${launched.attempt}: ${dispatchFile}; pins ${pinsDigest}; profile ${profile}${launchMerge?.commit ? `; merged main ${base} as ${launchMerge.commit}` : ""}${launched.sameFamilyReview ? `; worker and code reviewer of one family (${launched.sameFamilyReview})` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  try { fs.writeSync(fd, `- ${stamp} DISPATCHED ${issue} a${launched.attempt}: ${dispatchFile}; pins ${pinsDigest}; profile ${profile}${launchMerge?.commit ? `; merged main ${base} as ${launchMerge.commit}` : launchMerge?.deferred ? `; main ${base} merge deferred to worker (conflict in ${launchMerge.conflicts.join(", ") || "git merge"})` : ""}${launched.sameFamilyReview ? `; worker and code reviewer of one family (${launched.sameFamilyReview})` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   return { ...launched, pins: request.pins, gateFile, dispatchFile, spawnFile, snapshot };
 }
 
