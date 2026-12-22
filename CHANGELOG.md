@@ -6,6 +6,105 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.76.0] - 2026-12-22
+
+<!-- fragment: MONO-690 sha256:bd8076cabb0827fe45c6346f24df835e44cbf1817629a800e5504f22160c11b9 -->
+- Allow the orchestrator to approve and launch a release Issue under `orchestration.releases.permission` when every commit and `changelog.d` fragment since the previous release tag belongs to previously owner-approved tasks (with explicit `includeSmallFixes` boundary, `releaseVerification` preserved, and morning-report listing) (MONO-690).
+
+<!-- fragment: MONO-713 sha256:124ba8fb0fc7da64e523b830dcbc6f02a2b332d8cfdd20d5fcecf901adac53f3 -->
+- Hardened four load-sensitive / shallow-clone tests for full pack verification: waited for a positive integer PID and raised signal teardown windows to 30 s in `scripts/claude-login.test.mjs`, taught the synthetic `ps` stub in `scripts/claude-worker.test.mjs` to answer `processTable()` queries consistently without invoking real `ps`, raised probe startup/turn budgets to 120 s in `scripts/wall-claude-probe.test.mjs`, and moved the `MONO-580` baseline config/defaults snapshots into `scripts/test-fixtures/mono-580-source-{config,settings-defaults}.json` so `scripts/settings.test.mjs` passes in shallow clones without `git show` (MONO-713).
+
+<!-- fragment: MONO-718 sha256:54b064102963545fcc4cc8ccd1dff08af6ee063c7ccd4c8f9af9d04b8c783b6c -->
+- Documented and instructed Second Voice (`scripts/agent-launch.mjs`, `references/orchestration-stages.md`, `references/second-voice.md`, `HANDBOOK.md`) that `diff` exit code 1 is a normal "differences found" result rather than a tool failure, treating only exit code > 1 or real launch/execution failures as errors (MONO-718).
+
+<!-- fragment: MONO-738 sha256:ac3adbc74651bd9a669be17ef4399ae6cfd7eeb960b76cc9351f9ea64a5efcdb -->
+- Stopped forcing `sandbox_mode="workspace-write"` in `scripts/transports/codex-cli.mjs` so Codex workers inherit the host's native sandbox mode and can write `.agents/` when merging `main`; deferred conflicting launch merges in `scripts/orchestrator/launch-merge.mjs`, `scripts/orchestrator/dispatch.mjs`, and `scripts/gate.mjs` to the worker instead of refusing launch, and removed the manual-merge ban from the dispatch docs (`references/orchestration-dispatch.md`, `templates/orchestrator-dispatch.md`, `HANDBOOK.md`) (MONO-738).
+
+<!-- fragment: MONO-852 sha256:d975fd2f689a1280764403d9306e1fe03dd376e1ff6a10c96e3719a8683a3902 -->
+- Add `scripts/orchestrator/control.mjs` to manage `control.json` states (`active`/`resume`, `draining`/`pause`, `idle`, `halt`/`stop`, `status`) with atomic write and read-back verification (MONO-852)
+
+<!-- fragment: MONO-1043 sha256:d70f8f79989e428deb251dcf152be1f1a041ef031fa59d79b87f2b3a5dade739 -->
+- Made the detached verification child test in `scripts/code-review.test.mjs` event-driven (`fs.watch` + atomic signal/reply files, 180 s safety watchdog, and `t.after` child PID cleanup) instead of polling with a 15 s cap, so slow macOS volume detaches no longer trigger spurious `ENOENT` failures (MONO-1043).
+
+<!-- fragment: MONO-1044 sha256:e4ec744a56f3c7b3dfe7515604b8bb22f6274d2e2875e560e15153ea7555e9f2 -->
+- Cleared the 30-second timeout timer in `scripts/review-rounds.test.mjs` once `leakedExited` resolves so the `MONO-716 stopHostGroup` test exits immediately instead of holding Node open for 30 seconds (MONO-1044).
+
+<!-- fragment: MONO-1053 sha256:8c61aa33695484b9f3b52d8efedaab0c1f8d90edfa844641be758437250b440a -->
+- Canonicalized the parent directory of the U12 `handoff-check` proposal file via `fs.realpathSync(path.dirname(targetFile))` in `scripts/workbench.mjs` so valid regular JSON proposals written under `/tmp` on macOS (`/tmp` -> `/private/tmp`) are accepted while symlinked proposal files remain rejected (MONO-1053).
+
+<!-- fragment: MONO-1060 sha256:c30db26a776d457c6b65fb0fb8435c4a2cb27c3c82cb22339d880ff8f0a828e6 -->
+- Cached U4 journal verification results by `(path, dev, ino, size, mtimeNs, ctimeNs, manifest)` in `scripts/workbench-agent.mjs` (`collectPublicationAdoptions`) so the U4 collection loop skips re-reading unchanged journals on every 500 ms poll while still re-verifying immediately on any journal change or new journal file (MONO-1060).
+
+<!-- fragment: MONO-1061 sha256:b77b9b8cc87ab3aab1172dd90e07cf84de71b33d80575d1141372df029e3c65e -->
+- Raised the `sysctl` timeout in `readMonotonicClock` (`scripts/workbench-operation.mjs`) to 15 s, added retry support for `readyAt` clock capture (`scripts/pack-install.mjs`, `scripts/workbench-holders.mjs`), and backfilled missing `readyClock`/`baseClock` readings once the clock recovers (`scripts/workbench-agent.mjs`, `scripts/workbench-operation.mjs`) so a one-off clock glitch at `readyAt` never hangs Workbench collection (MONO-1061).
+
+<!-- fragment: MONO-1073 sha256:f3090ee364fedc6c5b64917c0724dd2b39af9e32521dbcc02a5c8956c4891b48 -->
+- Accelerated pack release verification (`scripts/pack-release.mjs verify`) under 3 min via full green GitHub CI provenance + parallel host-only checks (no silent full re-run, no shared host-slot queue, runnable from Workbench chats), split heavy `workbench` tests in `scripts/verify.mjs`, made local `scripts/validate-workflow.mjs` fast (~6 s `--fast` / auto-fast on doc-only diffs, parallel shard fan-out for full local runs), folded in PR #697 hotspot optimizations, and fixed `workbench-rollback` T4.7 Terminal `/usr/bin/login`, Mac Mini 15/25 watcher `SIGTERM` race, `remark-check` startup race, and `--collect` stdout flush truncation (MONO-1073).
+
+<!-- fragment: MONO-1074 sha256:950e671370ed9fd73324f1ed8400624671b93e6956e226e77c544e541e9fbf40 -->
+- Excluded retired and closed attempts (`retired.json`, `retired/`, completed `retire-plan.json`, superseded/landed attempts, and unregistered attempts whose rounds are all terminal) from review-round holder scans in `scripts/workbench-holders.mjs`, `scripts/pack-install.mjs`, and `scripts/verify-pack-state.mjs`, narrowed Claude `preLockFolders` to installed and target versions and scoped `packRoot` before scanning `collections/`, and tightened review-holder and `lockTreeDead` liveness checks to require a live PID matching its recorded start time (or recorded command when start time is unavailable) with epoch-aware group ownership so reused PIDs/PGIDs of unrelated programs never stall installation (MONO-1074).
+
+<!-- fragment: MONO-1075 sha256:9e238e5f0ba484c92d2530d03ba82ce9f497599e9f1a96289b564a391029f2bc -->
+- Enforced a hard code-review round limit with no exceptions (2 strict rounds + 1 `recheck-only` pass that cannot open new blockers, then merge with remaining/new items filed in one Triage issue), removed the dangerous-findings / `gate-bypass` round-extension code and prose, and tightened blocker criteria to reachable breakage only (MONO-1075).
+- Added `scripts/orchestrator/rounds.mjs` (`next`/`show`) and unified stage-approval countercheck and pre-write package review rules (`mono:check`, Second Voice, Handoff) on a hard 2-round limit per subject where a new text version does not reset the count and the stage lead decides after round 2 with recorded reason and disagreement (MONO-1075, MONO-851).
+
+<!-- fragment: MONO-1077 sha256:cea17e926ed9a68873ae6625faaefb3a7d85eab47800ced4eee86dd4594aaee1 -->
+- Rewrote `AGENTS.md` around the owner's no-new-restrictions / speed-first policy, real repo anti-patterns, and December 2026 context-engineering practices; Claude Code (v2.1.277+) and Antigravity read `AGENTS.md` natively, so the repo keeps no `CLAUDE.md` (a `CLAUDE.md` would stop Claude Code from reading `AGENTS.md` directly); updated broken `HANDBOOK.md` anchors and the `validate-workflow.mjs` heading pin (MONO-1077).
+
+<!-- fragment: MONO-1078 sha256:7028c4cd4ad4e1470ff1a13cf1d890b8562912291808bc502d6a1793822e8fde -->
+- Started review immediately in parallel with the latest GitHub `validate` CI run (`push` matching `head^{tree}` or `pull_request` verifying `head` merged with a base-branch commit) on Mono `ciVerification` attempts (`isMonoCiReview` + `watchPinnedCiCheck` in `scripts/gate.mjs`, `scripts/code-review.mjs`, and `scripts/orchestrator/collector.mjs`), without reserving a host-run or falling back to full host verification before review, failing fast by aborting review on red/mismatched CI and keeping wait on missing CI responses (MONO-1078).
+
+<!-- fragment: MONO-1079 sha256:9a8e9875c3dc8f300719c898107770efe27d7bb4ec669036893e30e366999a59 -->
+- Removed process-ancestry admission (`ps`/`lsof`/`codesign` chain, Developer ID verification, signature cache, trusted-directory/profile-name/HOME location gates, and chat-origin refusals in `verify.mjs`, `skills-run.mjs`, `skills-suite.mjs`, `workbench-probe.mjs`, and `workbench-transition-profile.mjs`); `workbench-host.mjs` now selects the host adapter and session directly from passed context while process-ownership checks before signaling foreign processes remain intact (MONO-1079).
+
+<!-- fragment: MONO-1080 sha256:a624eff017bfe944a5ea5079f0c54dc8f2ba190eacb2d8e4c9044fed8e75e3bc -->
+- Roles (scouts, stages, QA, issue, and Workbench bundles) now inherit host tools directly without Mono `tools`/`disallowedTools` lists, Linear tool-name checks (`render`, `launch-claude`, `requireTools`, `missingLinearTools`), or role-based Linear entity/field filters (MONO-1080, closes MONO-720).
+
+<!-- fragment: MONO-1082 sha256:e86617919bd94d4db1cca11def4a85500a91ac141e1d03eb7f70344baafac077 -->
+- Removed synchronous Workbench `PreToolUse` per-call admission (`workbench-hook.mjs`, `workbench.mjs guard`, and generated role `PreToolUse` hooks), blocking full journal replay, mandatory readback ordering, `ToolSearch` schema-loading order checks, and stage poisoning after a rejected/failed tool call; session journal reading and hook logging are now optional and prior errors, new tools, or unfamiliar profile names no longer lock the next turn (MONO-1082, closes MONO-1076).
+
+<!-- fragment: MONO-1083 sha256:0fcc40619dc538fd41bbfc7abbd32130cf2c70854393a261729ba118216bfa99 -->
+- Allowed `mono:orchestrate` to prepare a short task package (short decision plus execution Issues with goal, dependencies, expected outcome, and criteria) directly in one session without mandatory separate stage agents or the rigid Idea → Research → Discovery → Tech → Handoff chain; made Second Voice and independent counterchecks opt-in, and dropped mandatory separate `mono:review` and `mono:check` gates before writing or starting work while keeping the owner's explicit stop (MONO-1083).
+
+<!-- fragment: MONO-1084 sha256:a0839aef22763c3a8f9111fd904aaadb64dcce2d0f5e49ffc2e14e858a5eaba0 -->
+- Direct worker start without mandatory watcher PID/pulse, two-phase ACK handshake, `control.state` admission, stale-PID blocking, or the `maxParallelWorkers` cap; locks only per-attempt local writes with zero network calls under lock, keeping explicit owner `control.halt` (closes MONO-850) (MONO-1084)
+
+<!-- fragment: MONO-1085 sha256:4ed53c96fca1059b015b523665809aa290e44735d97bcd9d0a7236fdbcce4fc0 -->
+- Make Preflight optional, build the Ship report directly from the PR without a second admission or manual certificate, remove Greptile waiting and per-PR network locks, and evaluate the latest check event per check name on `HEAD` without a second checks polling loop (MONO-1085)
+
+<!-- fragment: MONO-1086 sha256:a970e856340ff93a01b3bb0b2a3ef8f538300d7607bb525f7d58c5b209633bfe -->
+- Replaced fixed sleeps and short polling deadlines in `collector-alive`, `MONO-717`, `remark-check`, and `watcher-launch` tests (`scripts/test-fixtures/ready-barrier.mjs`, `scripts/remark-check.test.mjs`, `scripts/pack-install.test.mjs`, `scripts/watcher-launch.test.mjs`) with a shared event-driven ready/file/close barrier, synthetic clock grace checks, 60-second emergency child timeouts, and `finally` cleanup, and hardened `readRegularJson` (`scripts/remark-check.mjs`), `awaitCollectorReady` (`scripts/orchestrator/collector.mjs`), and `inspectBenchRoot` / `cleanupAbandonedBenchRoot` (`scripts/verify-pack-state.mjs`) against atomic-rename `nlink=0`, mid-`execve` live-argv, and post-`SIGTERM` mid-exit argv races (MONO-1086).
+
+<!-- fragment: MONO-1087 sha256:9a14c68b008958128f931050365be4f4ea40d771fddaa37fd31fe5ce0eb2c999 -->
+- Replace the 600 s wall-clock abort in the review and Second Voice runners with an 1800 s no-progress stall notification, and remove mandatory `host-slots` waiting on the review path (MONO-1087)
+
+<!-- fragment: MONO-1088 sha256:c8148d211dea93bcc652a1a69903b0c018d8b96876d16cc3e8ef057b19e39eb3 -->
+- Added `scripts/pack-update.mjs` and `pack-install.mjs --background` for on-demand background pack updates via macOS user-domain `launchd` (`gui/<uid>`, temporary `0600` plist, `bootstrap` + `kickstart` without `-k`), eliminating Terminal windows, 20 s sleeps, shared Codex warmup and separate admission passes while coalescing duplicate requests and deferring Codex cleanly while ChatGPT runs (MONO-1088).
+
+<!-- fragment: MONO-1089 sha256:cd340fe98126efb6f9356fde00cff3bd2747106d68d56e796a406ed3aa6c3847 -->
+- Added side-by-side immutable Mono releases (`scripts/pack-releases.mjs`), decoupled plugin entrypoint versions from bundle `VERSION`, and connected Codex/ChatGPT (`scripts/codex-entry.mjs`), Claude profiles (`~/.claude`, `~/.claude-depot`, custom profiles preserving user/project scopes), and Antigravity (`scripts/host-entry.mjs`) to side-by-side releases without plugin rewrites, restarts, or mandatory model `fresh` calls while refusing real `agy` under a temporary `HOME` and tolerating Claude's `.orphaned_at` marker (MONO-1089).
+
+<!-- fragment: MONO-1091 sha256:e3b703859aad585070d2eafb66e92c50d44dcfae899358ecfe3d9ba9a3d1e04f -->
+- Сократили тексты навыков `mono:idea`, `mono:initiative` и `mono:research` (и вынесли примеры и шаблоны разведки Idea в условное чтение), убрав микроменеджмент общения и обязательные церемонии разведчиков при сохранении контрактов записи и решений владельца (MONO-1091).
+
+<!-- fragment: MONO-1092 sha256:a1cb6e01042294639a3a0df1b10dbe824ceda6dd88988183e46266ab877f9c1a -->
+- Сократили тексты навыков `mono:discovery`, `mono:design` и `mono:tech-evaluation` (и вынесли `examples.md` Discovery и Tech Evaluation в условное чтение), убрав микроменеджмент общения и повторы при сохранении контрактов утверждения, дизайн-памяти и решений владельца (MONO-1092).
+
+<!-- fragment: MONO-1093 sha256:fae02e90d236cbc85515f116d29e341ad6ada7bed4b91a605da5a2e3cfcdae86 -->
+- Сократили тексты навыков `mono:handoff` и `mono:issue` (и вынесли `examples.md` Handoff в условное чтение), убрав повторы диалоговых правил и встроенные примеры при сохранении границ PR, правил оценки размера, маркера `issue-only` и решений владельца (MONO-1093).
+
+<!-- fragment: MONO-1094 sha256:bfa6278022f72d41e3793dd2ded8573fecafe54b0d7333ad3ae7ea4f6179aa2d -->
+- Сократили тексты навыков `mono:qa`, `mono:deploy` и `mono:code-review`, убрав повторы фаз, шаблонов и дублирующее описание ограничений транспортов при сохранении контрактов доказательств, сертификатов, отката и жёстких границ (MONO-1094).
+
+<!-- fragment: MONO-1095 sha256:45393321a6620bac6b5f0f61d44b366ce7b088d4adbc4dd237e9e6c395f9b230 -->
+- Сократили тексты навыков `mono:review` и `mono:check`, убрав повторы и шаблонные формулировки при сохранении режимов, границ без мутаций и лимита двух раундов (MONO-1095).
+
+<!-- fragment: MONO-1096 sha256:665642c3c6722091d57c397dd40d4fbfd9303ab5f9e75bf2b6ddcbd6fdc0b4e2 -->
+- Cut duplicated and verbose instructions in `implement`, `deliver`, `preflight`, and `ship` skills on top of `MONO-1085` and restore the Deploy config block owner-consent note in `skills/deploy/SKILL.md` (MONO-1096)
+
+<!-- fragment: MONO-1097 sha256:d6e5384e1287f59a5c3c8d39bfbdbe77bb8ae3d66884c2b25051ec4724de262a -->
+- Cut duplicated reference prose from `skills/orchestrate/SKILL.md` and move detailed file schemas and weekly-pass protocol from `.claude/skills/session-audit/SKILL.md` into `.claude/skills/session-audit/references/` (MONO-1097)
+
 ## [0.75.9] - 2026-12-22
 
 <!-- fragment: MONO-994 sha256:9a4a93fcbdd7608c22b8aef5a7ff4428be614f96770aa9a713ce1c9e13dba846 -->
