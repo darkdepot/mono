@@ -1,0 +1,1 @@
+- Documented and instructed Second Voice (`scripts/agent-launch.mjs`, `references/orchestration-stages.md`, `references/second-voice.md`, `HANDBOOK.md`) that `diff` exit code 1 is a normal "differences found" result rather than a tool failure, treating only exit code > 1 or real launch/execution failures as errors (MONO-718).

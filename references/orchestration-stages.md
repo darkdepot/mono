@@ -209,6 +209,9 @@ Use the [Second Voice launch](second-voice.md) with the actual host and the
 Handoff author's family. Start each check in a fresh session. For a follow-up,
 include the earlier findings, answers and disputed points in the prompt and
 record the session, model, effort and round. Read the JSON even on exit 1.
+When Second Voice compares files (for example with `diff`), exit code 1 means
+differences were found — a normal result, not a tool failure; only exit code
+above 1 or a launch/execution failure is a tool error.
 Carry the `recordNote` from either verdict into the visible package review
 record.
 

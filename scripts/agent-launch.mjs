@@ -397,8 +397,9 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
       reject(route.role, route, route.role === 'qa' ? 'тестировщик вызвал помощника' : 'второе мнение вызвало помощника');
     }
     const qa = route.role === 'qa';
-    // A finished read-only command may exit nonzero (an empty search exits 1); QA and the
-    // second voice judge from command output, so only unfinished or broken tool calls reject.
+    // A finished read-only command may exit nonzero (an empty search or `diff` finding
+    // differences exits 1); QA and the second voice judge from command output, so only
+    // unfinished or broken tool calls reject.
     const allowNonzero = qa || route.role === 'second-voice';
     const failure = (qa && qaCodexToolRefusal(scoped, codexStream)) || codexTurnFailure(scoped, turn, { allowNonzero });
     if (failure) reject(route.role, route, `инструмент Codex вернул ошибку: ${failure}`);
@@ -628,6 +629,7 @@ const conclusionSchema = {
 const conclusionInstructions = [
   'Ты проверяешь черновик в отдельной сессии. Только чтение, без изменений, подключений и помощников.',
   'Дай заключение по заданию. Вердикт block при любом оставшемся блокере, approve при их отсутствии.',
+  'Код выхода 1 у diff означает «есть различия» (обычный результат, не ошибка инструмента); ошибкой сравнения считай только код больше 1 или сбой запуска.',
   'В conclusion запиши вывод, возражения и их основания. Если проверку завершить нельзя, укажи причину и verdict block.',
 ].join('\n') + '\n\n';
 

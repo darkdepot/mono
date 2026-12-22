@@ -2492,6 +2492,9 @@ a fresh session. A family match with the content author adds «противов�
 семьи» to the record for either verdict. In Codex, Second Voice uses the code
 reviewer's settings and catalog rewrite to disable delegation. A helper
 call in the checked turn, even unfinished, invalidates the conclusion.
+Finished read-only commands exiting nonzero (such as `diff` exit 1 when
+differences are found) are normal results, not tool failures; only real tool
+failures invalidate the run.
 Orchestrator approval and mandatory package writes require an unblocked
 conclusion. After a blocker, a fresh
 check must clear the revised draft. Advisory reviews record how the author
