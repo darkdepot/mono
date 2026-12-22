@@ -9,7 +9,7 @@ import { atomicJson, canonical, digest, readJson, flags, identity, isMain, proce
 import { selectWorkerAttempt } from "./worker-transport.mjs";
 import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries, deliveryTiming } from "./orchestrator/command-state.mjs";
 
-import { runReviewRound, prRemarkFindings, blocksReviewLanding, remarkCheckEscalates, ROUND_LIMIT } from './code-review.mjs';
+import { runReviewRound, prRemarkFindings, isOwnerOrCiRemark, remarkCheckEscalates, ROUND_LIMIT, RECHECK_ROUND } from './code-review.mjs';
 import { roundLimit, elapsed, timestamp } from './timing.mjs';
 import { powerEvents, awakeWindow } from './qa-sleep.mjs';
 import { greptileCertificateLines } from './ship-certificate.mjs';
@@ -176,8 +176,8 @@ export function verifyModelPins(request, base) {
   } else requireThat(config.models === undefined, 'modelRoutes launch pins required for product model overrides');
   requireThat(['tiny', 'standard', 'deep', 'risky'].includes(request.risk) && (!request.critical || request.risk === 'risky'), 'unresolved final risk route');
 }
-// The strict path advises at ROUND_LIMIT. The fast path verifies fixes after one round per contract.
-export { ROUND_LIMIT };
+// Hard limit, no exceptions: ROUND_LIMIT (2) strict rounds + 1 recheck-only pass (RECHECK_ROUND = 3).
+export { ROUND_LIMIT, RECHECK_ROUND };
 export { roundLimit };
 const ACCEPTED = ['clean', 'clean-with-successors'];
 const findingLine = finding => `${finding.weight} ${finding.file}:${finding.line} ${finding.title}`;
@@ -328,30 +328,32 @@ export function readHeadChecks(repo, head, { timeoutMs = 15_000 } = {}) {
     .map(check => ({ ...check, head: check.checkSuite?.commit?.oid }));
 }
 const isSeparateIssue = finding => finding.section === 'separate-issue' && finding.unchecked === true &&
-  finding.danger === false && ['P2', 'P3'].includes(finding.gateWeight ?? finding.weight);
-// The first round keeps its normal fix pass. From the convergence limit onward,
-// every open non-dangerous finding becomes a required successor to file after merge.
+  finding.danger === false && (finding.recheckNew === true || ['P2', 'P3'].includes(finding.gateWeight ?? finding.weight));
+// Hard limit: 2 strict rounds, then 1 recheck-only pass (RECHECK_ROUND = 3), then merge.
+// At RECHECK_ROUND every remaining or new item moves to one Triage successor issue with no exceptions.
 export function roundOutcome(record, round, strict = false) {
   const open = leftover(record);
-  const threshold = strict && round >= ROUND_LIMIT;
-  const successor = finding => threshold || finding.outOfContract || isSeparateIssue(finding) ||
+  const capReached = round >= RECHECK_ROUND;
+  const minorAtRoundTwo = strict && round >= ROUND_LIMIT;
+  const successor = finding => capReached || finding.outOfContract || isSeparateIssue(finding) ||
     (finding.origin === 'pre-existing' && finding.outcome !== 'unresolved') ||
-    (finding.unchecked === true && ['P2', 'P3'].includes(finding.gateWeight ?? finding.weight));
-  const blockers = open.some(finding => blocksReviewLanding(finding) || !successor(finding));
+    (!isOwnerOrCiRemark(finding) && ['P2', 'P3'].includes(finding.gateWeight ?? finding.weight) && finding.unchecked === true) ||
+    (minorAtRoundTwo && !isOwnerOrCiRemark(finding) && finding.outcome !== 'unresolved' && ['P2', 'P3'].includes(finding.weight));
+  const blockers = !capReached && open.some(finding => !successor(finding));
   const raisedRisk = record.findings.some(finding => finding.riskRaised);
   const flags = raisedRisk || record.findings.some(finding => finding.outOfContract);
-  const notes = [threshold && (open.length || flags) && `review has not converged after ${ROUND_LIMIT} rounds`, raisedRisk && 'review raised the risk'].filter(Boolean);
+  const notes = [capReached && (open.length || flags) && `review reached hard limit (${ROUND_LIMIT} strict rounds + 1 recheck); remaining items moved to Triage`, raisedRisk && 'review raised the risk'].filter(Boolean);
   const warning = notes.length ? { warning: `warning: ${notes.join('; ')}` } : {};
   const simplifications = record.simplifications?.length ? { simplifications: record.simplifications } : {};
   if (!['clean', 'not-converged'].includes(record.outcome) || blockers)
     return { outcome: blockers && record.outcome === 'clean' ? 'not-converged' : record.outcome, successors: [], ...simplifications, ...warning };
   if (!open.length) return { outcome: 'clean', successors: [], ...simplifications, ...warning };
-  const priority = item => threshold && item.members.some(finding => finding.origin !== 'pre-existing' && !finding.outOfContract &&
+  const priority = item => capReached && item.members.some(finding => finding.origin !== 'pre-existing' && !finding.outOfContract &&
     ['P0', 'P1'].includes(finding.gateWeight ?? finding.weight));
   const ordered = openItems(open).sort((a, b) => Number(priority(b)) - Number(priority(a)));
   return { outcome: 'clean-with-successors', successors: ordered.map(item => {
     const separate = item.members.find(isSeparateIssue);
-    const mustFile = threshold || Boolean(separate) || item.members.some(finding => finding.outOfContract || (finding.danger !== false && finding.weight !== 'P3'));
+    const mustFile = capReached || (minorAtRoundTwo && item.members.some(finding => finding.origin !== 'pre-existing')) || Boolean(separate) || item.members.some(finding => finding.outOfContract || (finding.danger !== false && finding.weight !== 'P3'));
     return {
       key: item.key,
       origin: item.origin,
@@ -362,27 +364,26 @@ export function roundOutcome(record, round, strict = false) {
   }), ...simplifications, ...warning };
 }
 function reviewRefusal(review, host = false, risk = undefined, ciPinned = false) {
-  if (review.outcome === 'refused') return /review round limit|extraRound|extra round/.test(review.reason ?? '')
-    ? `warning: review threshold is ${ROUND_LIMIT} rounds; request a new collection with gate.mjs preflight` : review.reason;
+  if (review.outcome === 'refused') return review.reason;
   if (review.outcome === 'not-reviewed') return review.repeated
     ? `blocked: ${notReviewedTwice(review.streakCause ?? review.cause, review.causes, review.streakWork ?? receiptWork(review))}: ${review.reason}`
     : `not-reviewed: ${review.reason}; no round spent, request this head once more`;
   // The collector reads the last 64 KiB of gate output: keep the line inside it and say what was left out.
   const limit = review.limit ?? ROUND_LIMIT;
   const strict = strictPath(risk, limit);
-  const all = openDefects(review.record)
-    .sort((a, b) => Number(b.members.some(blocksReviewLanding)) - Number(a.members.some(blocksReviewLanding)))
-    .map(openLine), round = roundText(review.round, review.startedAt ? limit : review.attemptLimit ?? limit, strict), open = [];
+  const all = openDefects(review.record).map(openLine), round = roundText(review.round, review.startedAt ? limit : review.attemptLimit ?? limit, strict), open = [];
   for (const line of all) { if (open.join('; ').length + line.length > 40000) break; open.push(line); }
   const list = `${all.length} open: ${open.join('; ')}${open.length < all.length ? `; ${all.length - open.length} more in the next round` : ''}`;
-  const safetyFix = leftover(review.record).some(blocksReviewLanding);
-  if (!strict && !safetyFix) return `review not-converged (${round}); ${host ? HOST_FAST_FIX : ciPinned ? CI_FAST_FIX : FAST_FIX}; ${list}${roundElapsed(review)}`;
-  const hint = review.warning ? `${review.warning}; ` : strict && review.round >= ROUND_LIMIT ? `warning: review has not converged after ${ROUND_LIMIT} rounds; ` : '';
-  return `${hint}review not-converged (${round}); fix and request the next round with gate.mjs preflight; ${list}${roundElapsed(review)}`;
+  if (!strict) return `review not-converged (${round}); ${host ? HOST_FAST_FIX : ciPinned ? CI_FAST_FIX : FAST_FIX}; ${list}${roundElapsed(review)}`;
+  const nextStep = review.round >= ROUND_LIMIT
+    ? 'fix and request the final recheck-only pass with gate.mjs preflight'
+    : 'fix and request the next round with gate.mjs preflight';
+  const hint = review.warning ? `${review.warning}; ` : '';
+  return `${hint}review not-converged (${round}); ${nextStep}; ${list}${roundElapsed(review)}`;
 }
 // Strictness comes from the pinned risk (older receipts without it: from their limit, the fast path has one round).
 const strictPath = (risk, limit) => risk === undefined ? limit > 1 : risk === 'risky';
-const roundText = (round, limit, strict) => round <= limit ? `round ${round} of ${limit}` : `round ${round}${strict ? ` (advisory threshold ${limit})` : ''}`;
+const roundText = (round, limit, strict) => round <= limit ? `round ${round} of ${limit}` : round === RECHECK_ROUND ? `round ${round} (recheck-only)` : `round ${round}${strict ? ` (limit ${limit})` : ''}`;
 const roundElapsed = review => Number.isFinite(timestamp(review.startedAt)) ? `; ${elapsed(review.startedAt, Date.now())}` : '';
 // MONO-505: what the orchestrator picks itself, records with «Решил сам:» and reports to the owner without a question;
 // MONO-512: also the way out after the last not-converged round, never another round.
@@ -393,8 +394,7 @@ const isCleanReceipt = (receipt, base, contractDigest) =>
   ACCEPTED.includes(receipt.review?.outcome) &&
   receipt.base === base &&
   (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest) &&
-  receipt.consistency?.passed !== false &&
-  !leftover(receipt.review?.record).some(blocksReviewLanding);
+  receipt.consistency?.passed !== false;
 function remarkSettled(remark, cleanReceipts, record, urgent = Boolean(remark.urgent)) {
   const [{ key }] = prRemarkFindings([remark]);
   const existing = record?.findings?.find(finding => finding.key === key);
@@ -457,10 +457,9 @@ function loadRemarkChecks(heads, { remarkChecks = null, remarkCheck = null, root
   }
   return out;
 }
-// Clean is final for its head on the current base and contract: after the first clean
-// receipt, only (a) a dangerous finding (data, security, or an unsettled urgent/escalated remark),
-// (b) an unsettled red CI check, (c) an unsettled owner remark, or (d) a failed live run
-// on the clean head may open another round.
+// Clean is final for its head on the current base and contract; within the hard cap
+// (ROUND_LIMIT strict rounds + 1 recheck), only an unsettled urgent remark, red CI,
+// an owner remark, or a failed live run may open another round. At RECHECK_ROUND clean is final.
 export function postCleanReason({ receipts = [], base, contractDigest, prRemarks = [], record = null, liveRunFailed = false, pins = null, binding = null, remarkChecks = null, remarkCheck = null, root = null, worktree = null }) {
   const sameScope = receipts.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.base === base &&
     (!contractDigest || !receipt.review?.contractDigest || receipt.review.contractDigest === contractDigest));
@@ -469,6 +468,14 @@ export function postCleanReason({ receipts = [], base, contractDigest, prRemarks
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
   if (!cleanReceipts.length) return { cleanHead: null, reason: null, cleanReceipts: [], escalatedIds: new Set() };
   const latestClean = cleanReceipts.at(-1), cleanHead = latestClean.head;
+  const spentTotal = receipts.filter(receipt => receipt?.producer === REVIEW_PRODUCER && receipt.review?.spent === true).length;
+  const isCiOnlyFix = Boolean(prRemarks?.length) && prRemarks.every(item => item?.source === 'ci');
+  if (spentTotal >= RECHECK_ROUND) {
+    if (isCiOnlyFix && prRemarks.some(item => !remarkSettled(item, cleanReceipts, record, false))) {
+      return { cleanHead, reason: 'red-ci', cleanReceipts, escalatedIds: new Set() };
+    }
+    return { cleanHead, reason: 'frozen', cleanReceipts, escalatedIds: new Set() };
+  }
   const cleanHeads = [...new Set(cleanReceipts.map(receipt => receipt.head))];
   const latestSpent = sameScope
     .filter(receipt => receipt.review?.spent === true)
@@ -483,8 +490,7 @@ export function postCleanReason({ receipts = [], base, contractDigest, prRemarks
   );
   const isUrgentBot = item => item.source === 'bot' && (item.urgent === true || escalatedIds.has(item.id));
   const unsettled = (prRemarks ?? []).filter(item => !remarkSettled(item, cleanReceipts, record, isUrgentBot(item)));
-  const unsettledUrgentBot = unsettled.some(isUrgentBot);
-  if (leftover(record).some(blocksReviewLanding) || unsettledUrgentBot)
+  if (unsettled.some(isUrgentBot))
     return { cleanHead, reason: 'dangerous-finding', cleanReceipts, escalatedIds };
   if (unsettled.some(item => item.source === 'ci'))
     return { cleanHead, reason: 'red-ci', cleanReceipts, escalatedIds };
@@ -506,7 +512,7 @@ export function postCleanFreeze({ receipts = [], head, base, contractDigest, prR
   if (cleanOnHead && !remarksDiffer) return null;
   return {
     cleanHead: state.cleanHead,
-    reason: `clean head ${state.cleanHead} is final on this contract; only a dangerous finding (data, security), a red CI check, or an owner remark may open another review round; record anything else as a successor issue note`,
+    reason: `clean head ${state.cleanHead} is final on this contract; within the hard limit (${ROUND_LIMIT} strict rounds + 1 recheck) only an unsettled urgent remark, a red CI check, or an owner remark may open another review round; record anything else in one Triage issue`,
   };
 }
 const FAST_FIX = 'fix, run the full verification on the final head and request it with workerVerification {head, exitCode: 0}';
@@ -1378,8 +1384,6 @@ export function validatePreflight(receipt, head, base, options = {}) {
   // MONO-481: the worker cannot read the host ledger; the round's line carries the host's screen check of this head.
   const screen = receipt.screenCheck?.head === head ? `; screen check on the host passed on this head (report ${receipt.screenCheck.report})` : '';
   requireThat(ACCEPTED.includes(receipt.review.outcome), reviewRefusal(receipt.review, receipt.verification?.host === true, receipt.risk, ciPinned) + screen + sizeNote(receipt));
-  requireThat(!leftover(receipt.review.record).some(blocksReviewLanding),
-    "review has an open blocking finding; fix and request the next round with gate.mjs preflight");
   requireThat(receipt.consistency?.passed === true && receipt.consistency.error === null, `collection consistency failed or missing: ${receipt.consistency?.error ?? "no record"}`);
   const verdict = judgeHeadVerification(receipt, {
     head,
@@ -1722,7 +1726,9 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
   const hostVerify = pins?.hostVerification === true;
   const ciPinned = Boolean(pins?.ciVerification);
   const monoCiParallel = isMonoCiReview(pins);
-  const closedRefusal = () => `review round spent (1 of 1 on this task attempt); ${monoCiParallel ? CI_FAST_FIX : hostVerify ? HOST_FAST_FIX : ciPinned ? CI_FAST_FIX : FAST_FIX}`;
+  const closedRefusal = prior => prior?.spent >= RECHECK_ROUND
+    ? `review round limit reached (${ROUND_LIMIT} strict rounds + 1 recheck); no further review rounds allowed`
+    : `review round spent (1 of 1 on this task attempt); ${monoCiParallel ? CI_FAST_FIX : hostVerify ? HOST_FAST_FIX : ciPinned ? CI_FAST_FIX : FAST_FIX}`;
   const evidenceRoot = preflightEvidenceRoot(request);
   validateEvidenceGrants(request.packRoot ?? request.skillsRoot, request.workerWritableRoots, 'packRoot');
   validateEvidenceGrants(request.skillsRoot, request.workerWritableRoots, 'installed skillsRoot');
@@ -1737,9 +1743,10 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     finding.class === 'pr-remark' && finding.source === 'bot' && finding.status === 'closed' &&
     finding.unchecked === false && ['P0', 'P1'].includes(finding.gateWeight ?? finding.weight ?? 'P1')));
   const roundOpen = (prior, receipts = attemptReceipts) => {
+    if (prior.spent >= RECHECK_ROUND) return false;
     const postClean = postCleanOf(prior, receipts);
     if (postClean.reason !== null) return postClean.reason !== 'frozen';
-    return strict || hasUrgentBot || prior.onContract < 1 || leftover(prior.record).some(blocksReviewLanding);
+    return strict || hasUrgentBot || prior.onContract < 1;
   };
   if (pins && head !== request.head) throw new Error(`collection request mismatch: head; expected ${canonical(head)}`);
   if (pins && !new RegExp(`^preflight-collect:${head}:[1-9][0-9]*$`).test(request.collectionId ?? ""))
@@ -1891,12 +1898,17 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
   function workerFixed(prior, verified = workerVerified, dropCi = false) {
     const verdict = typeof verified === "object" && verified !== null ? verified : null;
     const passed = verdict ? verdict.ok === true : Boolean(verified);
-    if (strict || prior.onContract < 1 || !passed) return null;
-    // Never issue an unreviewed clean receipt for a new head once a clean head already exists.
+    if (prior.onContract < 1 || !passed) return null;
+    // Never issue an unreviewed clean receipt for a new head once a clean head already exists,
+    // except for a verified CI-only fix after the final recheck round (no 4th review round).
     const postClean = postCleanOf(prior, attemptReceipts);
-    if (postClean.cleanHead && !postClean.cleanReceipts.some(receipt => receipt.head === head)) return null;
+    const ciOnlyAfterCap = prior.spent >= RECHECK_ROUND && postClean.reason === 'red-ci' &&
+      Boolean(request.prRemarks?.length) && request.prRemarks.every(item => item?.source === 'ci');
+    if (strict && !ciOnlyAfterCap) return null;
+    if (postClean.cleanHead && !postClean.cleanReceipts.some(receipt => receipt.head === head) && !ciOnlyAfterCap) return null;
     // The attempt's last completed round, on any base: a newer base does not clear its blockers or successors.
-    const last = receiptHistory(request.evidenceRoot, request.pins.file).filter(receipt => receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true)
+    const sourceReceipts = request.pins ? receiptHistory(request.evidenceRoot, request.pins.file) : attemptReceipts;
+    const last = sourceReceipts.filter(receipt => receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true)
       .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1)?.review ?? null;
     const lastRecord = dropCi && hasOpenCi(last?.record) ? dropGreenCiFindings(last.record, loadHeadChecks(), head) : (last?.record ?? null);
     const older = leftover(lastRecord).filter(finding => finding.origin === 'pre-existing' || finding.outOfContract || isSeparateIssue(finding));
@@ -2885,7 +2897,7 @@ preflight request: {product,collectionId,root,worktree,head,issue?,skillsRoot,ri
   Pinned hostVerification (BASE orchestration.delivery.hostVerification): collect:true first runs the pinned verification in a clean checkout of the head
   outside the worker sandbox (log in <evidenceRoot>/verification/). Mono on macOS can pair green validate on that head with focused host tests.
   Releases still require full verification. Exit 0 passes in place of workerVerification, a red head spends no round.
-  Strict path warns after ${ROUND_LIMIT} rounds and accepts non-dangerous leftovers as successors. Fast path verifies fixes after one round per contract. Blocking findings need a checked fix. After the first clean/clean-with-successors on a base and contract, clean is final for its head: only a dangerous finding (data, security, or unsettled urgent remark), a red CI check, or an owner remark may open another round. The same head reuses its round; not-reviewed spends nothing.
+  Hard limit, no exceptions: ${ROUND_LIMIT} strict rounds, then 1 recheck-only pass (recheck cannot open new blockers), then merge; anything remaining or new goes into one Triage issue. Fast path verifies fixes after one round per contract. First clean/clean-with-successors is final for its head; within the hard limit only an unsettled urgent remark, a red CI check, or an owner remark may open another round. The same head reuses its round; not-reviewed spends nothing.
   not-reviewed names review.cause: environment (every failed role attempt timed out, met a sleeping host, the network, a login still failing after its refresh, an overloaded model or a rate limit)
   or review (anything else, and older receipts); with host load at the start and end of the round and a sleep flag. Twice in a row on a head is blocked:
   environment -> restore it and resume the worker with reviewRetry (no task change, no round, same contract); review -> fix the cause (a code fix is a new head) or resume with reviewRetry; never a task change.

@@ -281,6 +281,7 @@ const steps = [
   { id: "pack-update", weight: 6, label: "node --test background pack update", cmd: "node", cmdArgs: ["--test", "scripts/pack-update.test.mjs"] },
   { id: "pack-releases", weight: 5, label: "node --test side-by-side pack releases", cmd: "node", cmdArgs: ["--test", "scripts/pack-releases.test.mjs"] },
   { id: "decision-storage", weight: 3, label: "node --test decision storage and pack tree", cmd: "node", cmdArgs: ["--test", "scripts/decision-storage.test.mjs"] },
+  { id: "rounds", weight: 1, label: "node --test countercheck rounds", cmd: "node", cmdArgs: ["--test", "scripts/rounds.test.mjs"] },
   { id: "remark-check", weight: 8, label: "node --test remark check and collector alive", cmd: "node", cmdArgs: ["--test", "scripts/remark-check.test.mjs"] },
   { id: "verify-plan", weight: 10, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
   // A green run still names the wiki pages whose sources changed since they were last read.

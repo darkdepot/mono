@@ -24,40 +24,32 @@ needs the host (Mono's own reads the process table, which the Codex sandbox
 forbids) sets `orchestration.delivery.hostVerification: true`; see
 [host verification](#host-verification). The change sets the path: Handoff marks installer,
 delivery, deploy and release, product prod scripts, user data and migrations,
-security, public API and review-gate changes `risky`. The strict path warns
-after two rounds. Everything else, `deep` included, takes the fast
-path with one round, after which the worker fixes and the final head passes on
-its full verification. Urgent managed on-demand bot remarks require a checked round.
-First `clean`/`clean-with-successors` is final for its head on the current base
-and contract: a new round runs only for a dangerous finding (`data`, `security`,
-or an unsettled urgent remark), a red CI check, or an owner remark; anything else
-becomes a successor issue note. Run a behavior change's main
-scenario before the first round. For pack skills and stages run by the
-orchestrator in the test Linear workspace, `dispatch.mjs --live-run` lets review
-start with the host run pending. [Ship waits for the result on its head](references/orchestration-delivery.md#live-run).
-A task change («Изменение задачи»)
-keeps the strict path's count and gives the fast path one more round, even on an
-unchanged head. Only round 1 of the first attempt reads the whole change and blocks only on real
-normal-operation defects (data loss/corruption, wrong result, security hole, or
-demonstrable gate bypass); rare/exotic edge cases pass a «точно ли нужно»
-self-check and leave non-blocking via «В отдельную задачу» (`separateIssues`
-with `whyNeeded`; filed in Triage with duplicate check, scenario, PR link and
-«Почему нужно», then decided again at Triage review), and «Можно проще»
-(`simplifications`) suggests non-blocking simplifications. Every other round,
-after a task change or in a new attempt on the same branch (its record, last
-reviewed head and spent round count carry over), verifies only prior blockers
-(never rechecking `separateIssues` or `simplifications`, and not searching for
-new topics), plus the files the task change names and any reviewed file
-rewritten by more than half. The worker fixes open findings and asks for the next round without
-waiting for anyone. The checker rechecks P0/P1 findings of a `risky` task and urgent
-managed on-demand bot remarks on either path.
-Elsewhere findings stand as the reviewer reported them, and a finding closes when
-the reviewer stops reporting it (a checked one also needs the checker's verified
-fix). After the second strict round (counted across attempts of the issue), open non-dangerous findings become required
-successors, and CI-sourced findings whose check is green on the current head are dropped. Open `security`, `data` and reproduced P0/P1 `gate-bypass` findings (letting unreviewed/failing code reach merge or a worker forge evidence; unverified `gate-bypass` reclassifies as ordinary, while a confirmed or unchecked reproduced bypass stays strict until fixed) hold Ship and
-Deploy, including defects outside the task. Fix and request another round via
-`gate.mjs preflight` in the same attempt. The collector
-uses subscription logins for the pinned review roles. A family match is marked
+security, public API and review-gate changes `risky`. Hard limit, no exceptions:
+2 strict rounds across attempts, then 1 recheck-only pass (`recheck-only`,
+cannot open new blockers), then merge; anything remaining or new goes into one
+Triage issue per PR. Everything else, `deep` included, takes the fast path with
+one round, after which the worker fixes and the final head passes on its full
+verification (urgent managed on-demand bot remarks get a checked round within
+the same hard cap). First `clean`/`clean-with-successors` is final for its head
+on the current base and contract: within the hard cap, only an unsettled urgent
+remark, a red CI check, or an owner remark opens another round; at the cap clean
+is final with no exceptions. Run a behavior change's main scenario before the
+first round. For pack skills and stages run by the orchestrator in the test
+Linear workspace, `dispatch.mjs --live-run` lets review start with the host run
+pending. [Ship waits for the result on its head](references/orchestration-delivery.md#live-run).
+A task change («Изменение задачи») keeps the strict path's count and gives the
+fast path one more round within the hard cap, even on an unchanged head. Round 1
+reads the whole change and blocks only on reachable breakage in normal operation
+(user-visible failure, data loss/corruption, or security hole); "could be
+stricter", missing edge-case tests, incomplete coverage, and requests for new
+restrictions/checks never block and go to «В отдельную задачу» (`separateIssues`,
+after the «точно ли нужно» self-check) or «Можно проще» (`simplifications`).
+Round 2 (`fixes-and-open-findings`) checks only prior blockers and fix breakage
+(plus task-change files and >50% rewritten files); round 3 (`recheck-only`)
+checks only whether round 2's blockers are fixed and demotes any new finding to
+a non-blocking Triage item. The checker rechecks P0/P1 findings of a `risky`
+task and urgent managed on-demand bot remarks on either path; open green CI
+findings drop. The collector uses subscription logins for the pinned review roles. A family match is marked
 «одна семья». A logged-out CLI whose role has to run gives `not-reviewed`. The Claude login refreshes itself: before each Claude role on the host, and every five minutes from the watcher while a worker is registered; a role that fails on an expired login names it («вход Claude истёк или не найден»), gets one refresh and one relaunch. Spawn and resume first check each pinned role's CLI login in the profile it runs with, a second Claude profile included, and refuse with `login-expired` and the profile to log in without spending the attempt; the watcher re-checks hourly. A `not-reviewed` receipt names its cause: `environment` when every failed role attempt timed out, met a sleeping host, the network, a login still failing after its refresh, an overloaded model or a rate limit (the second attempt waits a minute), otherwise `review`, with the host load and a sleep flag; two in a row on one head park `blocked`, and a pair is retried by resuming the worker with `reviewRetry` after the host or the cause is fixed, never with a task change; a `review` pair names the work's cause on its blocked line (a malformed or incomplete answer, incomplete coverage, a refused model fallback, unreadable or binary files, a CLI that could not start) and mentions the CLI login only when a login failed. See [review rounds](references/orchestration-delivery.md#review-rounds).
 A large change (over about 200 KB of diff, or over the engine's input limit: Codex 1,000,000 bytes, Claude 800,000) is reviewed in small file groups of about 200 KB of diff, files of one directory together, a large file by its hunks (one indivisible hunk over 200 KB gets a group of its own up to the engine limit), with the same contract and open findings in every group plus a bounded map of the whole change (every changed file with its added and removed lines and the headers of its changed places; hunk headers are dropped first when the map is too large); the groups of one pass run two at a time, each call with its own single retry (the PR remark check also goes in groups, where one group's needs-fix decides). Every role call keeps the fixed 600 s limit, and a timeout names it (`role failed (timeout after 600 s)`, cause `timeout`). Answers of finished groups are kept in the host's evidence root (`review-groups/<head>.json`, outside every worker grant, bound to head, base, contract and launch pins and judged by the host-run evidence snapshot for the current head: any change, a symlink or a missing file discards the saved answers instead of restoring them, it is touched evidence for the attempt whose run it was). Reuse is off under host verification: when this attempt or any attempt of the orchestrator root has `hostVerification` pinned (checked under launch.lock at opening and again right before every read and write), nothing is saved or read and every collection reviews every group, because host verification runs worker code with host rights that could plant saved answers; isolating it is MONO-489. Otherwise, when a group fails twice the round is `not-reviewed` and spends nothing, and the next collection on the same head and contract runs only the missing groups; any change of head, contract, open findings or group plan reuses nothing. The round is spent only when every group of every pass is covered: each pass must cover every changed file from its own answers (an answer that leaves out files it was sent gets its pass one focused pass on them, then the round is `not-reviewed`), so an empty answer never rides on an earlier pass; from round 2 on (same contract) the checker reads the fixes since the last round and the change and files only around the open findings; the checker's evidence is otherwise cut to the findings' regions to fit; over 16 findings go to the checker in batches of at most 16 (whole files, one directory together, halved when over the input limit, two at a time, each with its own retry), a merge holds only inside one batch (a duplicate across a batch boundary counts twice) and one failed batch leaves the round `not-reviewed`; what cannot fit fails with its reason, as does a role failure, which keeps the engine's trimmed stderr.
 Every collection requires a pinned request and correlated admission; unpinned
@@ -1115,7 +1107,7 @@ A gate proves only its stated boundary. `mono:review` returns quality/risk findi
 
 | Gate | What it proves |
 | --- | --- |
-| Package review and approval | Pre-write `mono:review`, Second Voice and `mono:check` are opt-in at every risk and task count (no mandatory repeat rounds to write); short packages may be written directly in one orchestrator context. Implementation needs start authorization |
+| Package review and approval | Pre-write `mono:review`, Second Voice and `mono:check` are opt-in at every risk and task count (no mandatory repeat rounds to write); when run, hard-capped at 2 rounds (`scripts/orchestrator/rounds.mjs`, new text version does not reset count; after round 2 lead decides and records reason/disagreement); short packages may be written directly in one orchestrator context. Implementation needs start authorization |
 | Pack identity / `gate.mjs start` | Installed pack is compatible under [the versioning rule](references/install.md#compatibility); branch, base and clean worktree match the start request |
 | Start handshake / delivery check | The worker checked snapshot, approvals, resolved findings and context seam; the orchestrator applied/read back lifecycle changes; the updated package is ready for code |
 | `gate.mjs preflight` | Current committed head/merge-base has an authentic receipt with review `clean` or `clean-with-successors` and the worker's verification exit 0 on that head; missing, stale, fabricated, old-format or incomplete evidence fails |
@@ -1486,11 +1478,11 @@ host-run evidence snapshot covers this attempt's control files. Each settlement
 holds `launch.lock`, checks the marker and rereads the contract and retries.
 The next opening settles retired attempts whose groups have ended. For control files,
 a resume writing one waits for every host run and, with a retry, for the
-attempt's round in flight. After two strict rounds, the gate warns when review
-has not converged. Open non-dangerous findings go into required successors and
-the ready work proceeds through Ship and Deploy. Fix any open gate-bypass,
-security or data finding and request another round in the same attempt. Failed
-checks and open owner remarks still hold landing.
+attempt's round in flight. Hard limit, no exceptions: 2 strict rounds, then 1
+recheck-only pass (`recheck-only`, cannot open new blockers), then merge; every
+remaining or new item moves to required successors and the ready work proceeds
+through Ship and Deploy. Failed checks and open owner remarks within the cap
+still hold landing.
 Refusals are receipts too and reach the worker as a `gate preflight: fail:`
 line. With pin `screenCheck` the attempt's first round waits for the host's
 screen check of the same head; waiting and mismatches spend no round. The optional
@@ -1501,8 +1493,7 @@ the machine. Host verification uses a separate pool under `host-slots/verificati
 one slot per four available cores, rounded down with a minimum of one (4 on 18 cores).
 Both pools reclaim dead owners. In both, the wait is outside the role timer, the role's
 time and sleep check and the gate's stuck ceiling, never yields `not-reviewed`, and Ctrl-C
-ends it without launching; a stopped gate ends its host-verification group before releasing. The orchestrator approves nothing between rounds and after merge decides
-which candidates from the receipt's list become Issues (every `must-file` one does; the task's Linear writer files them in Triage as at most two Issues per PR — money/security/data guards in one high-priority Issue and the rest as a list in a second, each row keeping its finding key and place): [review rounds](references/orchestration-delivery.md#review-rounds),
+ends it without launching; a stopped gate ends its host-verification group before releasing. The orchestrator approves nothing between rounds and after merge the task's Linear writer files all `must-file` entries in Triage as one Issue per PR (serious findings first, each row keeping its finding key and place): [review rounds](references/orchestration-delivery.md#review-rounds),
 worker [round rule](references/review-admission.md).
 
 ### Host verification
@@ -2623,7 +2614,7 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-21.** Invalidate approval whenever an approved issue-only body changes and obtain new review and fingerprint approval, so the approved text remains the executed contract — [Renewal recovery](skills/issue/references/decisions.md#повторный-вход).
 - **K-22.** Run code review at every risk class with the reviewer resolved by the role policy. The checker pinned at launch rechecks P0/P1 findings on `risky` tasks, urgent PR remarks from any bot (`bot` source) in a managed Greptile on-demand attempt or escalated by `remark-check`, and serious PR remarks named in a task change, on both fast and strict paths. The two roles default to different model families. A same-family pair is allowed. Saving it triggers a warning and the review report marks it «одна семья». See [Roles](references/model-policy.md#roles) and [Review admission](references/review-admission.md#review-admission).
 - **K-23.** Classify work as tiny, standard, deep or risky to set artifact requirements and review depth, treating money, data, access, production and public interfaces as risky domains, so dangerous work cannot pass through a light process — [Risk Classification](references/readiness-gates.md#risk-classification).
-- **K-24.** Treat pre-write `mono:review` and separate `mono:check` before start as opt-in diagnostics at every risk class (including single-Issue and tiny/standard/deep/risky), while keeping the owner's explicit stop intact — [Review Gate Policy](references/readiness-gates.md#review-gate-policy).
+- **K-24.** Treat pre-write `mono:review` and separate `mono:check` before start as opt-in diagnostics at every risk class (including single-Issue and tiny/standard/deep/risky), capped at 2 rounds via `scripts/orchestrator/rounds.mjs` when run (after round 2 the stage lead decides and records reason/disagreement), while keeping the owner's explicit stop intact — [Review Gate Policy](references/readiness-gates.md#review-gate-policy).
 - **K-25.** Close an Issue on confirmed merge and keep delivery truth, proof, checker and date in its closeout comment — [Deploy](skills/deploy/SKILL.md#run).
 - **K-26.** Verify user-facing changes live against Issue acceptance after deployment and file defects as immediate out-of-queue hotfixes, and keep unverified results visible in the closed Issue, so automated checks cannot substitute for the user experience — [Deploy](skills/deploy/SKILL.md#run).
 - **K-27.** Include a compact checked/not-checked boundary in every stage result and call uninspected work unverified, so the owner cannot infer unsupported confidence — [Checked / Not Checked](references/human-friendly-output.md#checked--not-checked).
@@ -2736,7 +2727,7 @@ The [writing guide](references/writing.md) gives the form of every text kind for
 
 The templates open in plain words. An Issue starts with «Коротко», two or three sentences on what changes and why; current behavior, desired behavior and reproduction steps belong only to bug and performance Issues, other Issues omit them rather than marking them «Не относится», and «Что не входит» is required in every Issue. Section order is not part of the Issue contract: the issue-context resolver and criteria capture find sections by heading. PRD and Tech Spec open with «Кратко» without codes; requirement and decision lines open with `- R<n>.` and `- U<n>.` so the dispatch snapshot can extract them (an Issue's coverage names the `AE` examples its requirements rely on), a requirement stays within three sentences and a decision within five, and sources go to «Откуда:» lines and «Связи». The Research document leads with the main result and findings and ends its «Для Discovery» part with one advice line `**Совет: …**`; the `research-draft` check accepts the advice only there or, in older documents, in «Кратко», and still refuses a ready or hold draft without it; Discovery reads the advice from the same two places.
 
-Runtime scripts live in [scripts/](scripts/): `gate.mjs` checks evidence; `delivery-state.mjs` publishes reports and waits for review rounds (`wait-round`); `review-rounds.mjs` keeps the round ledger; `runtime.mjs` provides role resolution, config validation, durable writes, locks and hashes; `orchestrator/spawn.mjs`, `resume.mjs` and `consume-gate-ack.mjs` use the shared launch implementation; `watch-workers.mjs` monitors registered work and keeps the Claude login fresh (`claude-login.mjs`); `resolve-issue-context.mjs` resolves the issue-only seam; `verify-pack-state.mjs` verifies identity/quiescence; `wave-cost.mjs` measures cost; `read-budget.mjs` bounds reading. Invoke runtime scripts from the installed pack, with `--help` and pinned dispatch inputs. Install and update through the [GitHub marketplace](references/install.md#plugin-updates); maintain product config with `project-config.mjs` from the upstream checkout.
+Runtime scripts live in [scripts/](scripts/): `gate.mjs` checks evidence; `delivery-state.mjs` publishes reports and waits for review rounds (`wait-round`); `review-rounds.mjs` keeps the round ledger; `orchestrator/rounds.mjs` enforces the 2-round countercheck and package review cap; `runtime.mjs` provides role resolution, config validation, durable writes, locks and hashes; `orchestrator/spawn.mjs`, `resume.mjs` and `consume-gate-ack.mjs` use the shared launch implementation; `watch-workers.mjs` monitors registered work and keeps the Claude login fresh (`claude-login.mjs`); `resolve-issue-context.mjs` resolves the issue-only seam; `verify-pack-state.mjs` verifies identity/quiescence; `wave-cost.mjs` measures cost; `read-budget.mjs` bounds reading. Invoke runtime scripts from the installed pack, with `--help` and pinned dispatch inputs. Install and update through the [GitHub marketplace](references/install.md#plugin-updates); maintain product config with `project-config.mjs` from the upstream checkout.
 
 ## Principles
 
@@ -2764,7 +2755,7 @@ persistence. Technical failure returns no round and is retried once.
 Changed-file coverage gets one focused pass. Risky/1000-line first rounds add an
 ordinary second pass, combined by stable class/file/code-anchor key. The reviewer
 weighs each finding P0-P3 and marks its origin (task or preexisting; without a checker a
-preexisting one is a successor, never blocking); rare/exotic edge cases in `separateIssues` («В отдельную задачу», with `whyNeeded`, `danger: false`, P2/P3) and `simplifications` («Можно проще») never block (any dangerous, `data`/`security`/`gate-bypass`, P0/P1, or already-open blocker placed in `separateIssues` is promoted back to a blocking finding), and recheck rounds send only prior blockers in `openFindings` while preserving carried `separateIssues` as `must-file` successors; the checker runs for P0/P1 (unweighted counts as P1)
+preexisting one is a successor, never blocking); rare/exotic edge cases and non-blocking "later" items in `separateIssues` («В отдельную задачу», with `whyNeeded`, `danger: false`, P2/P3) and `simplifications` («Можно проще») never block, round 2 sends only prior blockers in `openFindings` while preserving carried `separateIssues` as `must-file` successors, and round 3 (`recheck-only`, hard cap) cannot open new blockers (any new finding is demoted to a non-blocking `separate-issue` successor for the single Triage issue, and round 4+ is refused with 0 LLM calls); the checker runs for P0/P1 (unweighted counts as P1)
 of a risky task and urgent managed on-demand bot remarks on either path, and sees each such open finding (over 16, split into batches), original base content, current files and prior decisions;
 only its evidence closes or reopens a checked key. Checker wire IDs are F1..Fn; code maps
 them back to stable keys. Each failed answer is kept in the record, capped at 8 KiB. The checker assigns P0-P3, R7 danger/case,

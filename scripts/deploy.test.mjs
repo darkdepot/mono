@@ -2277,8 +2277,11 @@ for (const author of [pr437, lateOwner, lateGuest]) test(`MONO-623: danger from 
   f.reply('fixed', { head: F, at: 5_000 });
   assert.deepEqual(f.open({ ...receipt, review: { ...receipt.review, taskChanges: [{ text: `Unrelated ${id}-other` }] } }), [id]);
   const blocked = structuredClone(receipt);
-  blocked.review.record.findings[1].dangerCase = 'security';
+  blocked.review.outcome = 'not-converged';
   assert.deepEqual(f.open(blocked), [id]);
+  const cappedWithSecurity = structuredClone(receipt);
+  cappedWithSecurity.review.record.findings[1].dangerCase = 'security';
+  assert.deepEqual(f.open(cappedWithSecurity), []);
   assert.deepEqual(f.open(receipt), []);
   f.data.snapshot.head = 'f'.repeat(40);
   f.publications.push(latePublication(f.data.snapshot.head, 6_000));

@@ -124,7 +124,7 @@ Workflow states:
    - Clear idea: write one short decision (goal, key constraints, non-goals, risk) and execution Issues (goal, dependencies, expected outcome, verification criteria) directly in this session in Linear, without repeated retelling across separate stages. Confirm owner approval/delegation before starting and record the short-package start comment (`mono-package: start project=<uuid> mode=short issues=T1:<KEY>,... by=owner|orchestrator` + `approval_status=approved`; no separate `mono-idea` or Research document required); honor the owner's explicit stop at any point.
    - Gap in facts, open product choice, UI mockup or complex architecture: open only the needed stage skill (`mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`) in this session or as a stage agent per `references/orchestration-stages.md` and `references/owner-dialog.md`. Never copy Workbench chats to files.
    - Idea approval on unclear scope, first-product exemplars and new taste rules stay with the owner; their words reopen any decision.
-   - Second Voice, independent counterchecks, `mono:review` and `mono:check` are opt-in: run them only when explicitly requested or for a contested decision, never as a mandatory gate or retry loop before writing a package or starting work. If run, record verdict, model and version outside fences.
+   - Second Voice, independent counterchecks, `mono:review` and `mono:check` are opt-in: run them only when explicitly requested or for a contested decision, never as a mandatory gate or retry loop before writing a package or starting work. When run, count rounds via `scripts/orchestrator/rounds.mjs next --root DIR --subject <project-uuid>:<stage>` (hard limit: 2 rounds per subject; new text version does not reset count; after round 2 decide yourself and record reason, disagreement, verdict, model and version outside fences).
    - Use `mono:issue` for delegated small fixes under `orchestration.smallFixes.permission`
      with a confirmed QA publication or a safe successor finding in the host review
      receipt (record attempt, receipt ID, finding key, title and file), and for
@@ -214,8 +214,8 @@ Workflow states:
      link and those words in the resume file; a risk or grant change is a new attempt on the same branch.
      A `not-reviewed twice … (environment: …)` park: restore the host (wake, load,
      network, login; capacity or rate limit: wait), then resume.mjs with reviewRetry: true.
-     After two strict rounds, non-dangerous findings go to successors. For
-     an open dangerous finding, fix it and request the next round in the same attempt.
+     Hard limit, no exceptions: 2 strict rounds, then 1 recheck-only pass (cannot
+     open new blockers), then merge; anything remaining or new goes into one Triage issue.
      Grant workers reports/ only. The collector uses subscription logins for the pinned review roles. A logged-out CLI for a required role gives `not-reviewed`. The review record marks «одна семья» when the roles share a family. Approve nothing between rounds ([Review rounds](../../references/orchestration-delivery.md#review-rounds)); recheck collect:false before ship.
      Never send a stage-resume prompt to a worker waiting on a round.
    - Validate each terminal verification_items list against every Issue line;

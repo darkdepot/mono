@@ -47,7 +47,7 @@ Rules:
 - Report-only: never mutate Linear artifacts, record comments, or create Issues/PRs.
 - Execution Issues exclude `Этап` stage tasks.
 - Do not use `PASS`, `FAIL`, or `BLOCKED` as the main review status (those belong to `mono:check`).
-- Pre-write `handoff` and `issue-only` reviews are opt-in at every risk class (including single-Issue and `tiny`/`standard`/`deep`/`risky`), with no mandatory repeat rounds just to write.
+- Pre-write `handoff` and `issue-only` reviews are opt-in at every risk class (including single-Issue and `tiny`/`standard`/`deep`/`risky`), with no mandatory repeat rounds just to write; when run, hard-capped at 2 rounds via `scripts/orchestrator/rounds.mjs` (new text version does not reset count; after round 2 the stage lead decides and records reason and disagreement).
 - In `artifact` mode, check the proposed repair class against `references/repair-machine.md` and report class effects.
 - Keep Linear-facing findings in the project config language (Russian by default).
 
