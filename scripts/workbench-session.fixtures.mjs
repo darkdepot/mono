@@ -199,7 +199,8 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   // read ps, including an interrupted test that never reaches its finally.
   const watchdog = dispatch && write(path.join(home, 'collector-watch.cjs'),
     "if (process.argv.includes('--foreground')) " + ownerWatchdog());
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !key.startsWith('GIT_') && !key.startsWith('ANTIGRAVITY_') && key !== 'MONO_HOST' && key !== 'MONO_WORKBENCH_CLIENT'));
   const env = { ...clean, HOME: home, PATH: binDir + path.delimiter + (clean.PATH ?? ''), CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
   if (watchdog) env.NODE_OPTIONS += ' --require=' + JSON.stringify(watchdog);
@@ -1489,6 +1490,52 @@ test('MONO-1079: host selection uses passed context without ps/lsof/codesign and
   // Outside a registered/worker directory, session env does not force workbench.
   assert.equal(runHost({ CLAUDE_SESSION_ID: session }, f.env.HOME).stdout.trim(), 'legacy');
   assert.equal(runHost({ MONO_HOST: 'workbench' }, f.env.HOME).stdout.trim(), 'workbench');
+});
+
+test('MONO-1079 regression 1: two Claude chats in the same folder without CLAUDE_SESSION_ID respect explicit --session', t => {
+  const f = fixture(t, 'claude', 'handoff', 'work', false, 'demo');
+  delete f.env.CLAUDE_SESSION_ID;
+  // Write a second, newer live Claude chat registration in the exact same folder.
+  const newerSession = 'chat-newer-same-folder';
+  write(path.join(f.env.CLAUDE_CONFIG_DIR, 'sessions/98765099.json'), {
+    pid: 98765099,
+    sessionId: newerSession,
+    cwd: f.cwd,
+    procStart: 'Sun Dec 13 10:05:00 2026',
+  });
+  // Explicit --session of the first chat must succeed and never conflict with the newer chat.
+  const res = ok(f.run([wb, 'before', '--role', 'handoff', ...f.before]));
+  assert.equal(res.session, session);
+  assert.equal(res.name, f.role.name);
+  // Even without --session, ancestor PID disambiguates the caller's live chat from the newer chat.
+  const prod = ok(f.run([wb, 'product']));
+  assert.equal(prod.product, 'demo');
+  // Even without NODE_OPTIONS process stub (pure explicit --session without CLAUDE_SESSION_ID), explicit --session still wins.
+  const noStubEnv = { ...f.env };
+  delete noStubEnv.NODE_OPTIONS;
+  const noStub = spawnSync(process.execPath, [wb, 'before', '--role', 'handoff', ...f.before],
+    { cwd: f.cwd, env: noStubEnv, encoding: 'utf8' });
+  assert.equal(noStub.status, 0, noStub.stderr);
+  assert.equal(JSON.parse(noStub.stdout).session, session);
+});
+
+test('MONO-1079 regression 2: Antigravity with inherited CLAUDE_CONFIG_DIR picks Antigravity adapter', t => {
+  const f = agyFixture(t);
+  const agyWb = path.join(f.agyPack, 'scripts/workbench.mjs');
+  const agyInstall = path.join(f.agyPack, 'scripts/workbench-install.mjs');
+  // Inherited CLAUDE_CONFIG_DIR leftover from user shell (no Claude session registration inside).
+  const inherited = path.join(f.home, '.claude-depot');
+  fs.mkdirSync(inherited, { recursive: true });
+  f.env.CLAUDE_CONFIG_DIR = inherited;
+  const product = ok(f.run([agyWb, 'product']));
+  assert.equal(product.root, f.root);
+  assert.equal(f.run([agyInstall]).stdout.trim(), f.agyPack);
+  // Also works without process stub when ANTIGRAVITY_* host env is present alongside inherited CLAUDE_CONFIG_DIR.
+  const envOnly = { ...f.env };
+  delete envOnly.NODE_OPTIONS;
+  const plain = spawnSync(process.execPath, [agyWb, 'product'], { cwd: f.cwd, env: envOnly, encoding: 'utf8' });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal(JSON.parse(plain.stdout).root, f.root);
 });
 
 test('the current call must match even after a delayed append. A missing id times out, and a final effort change fails', t => {

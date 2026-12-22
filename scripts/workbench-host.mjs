@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -17,6 +18,9 @@ export const GUARD_JOURNAL_WAIT_MS = 8000;
 export const INITIAL_LINEAR_WAIT_MS = 8000;
 export const JOURNAL_TIMEOUT_REASON = 'истекло время проверки журнала Workbench';
 const validSessionId = id => typeof id === 'string' && /^[\w-]+$/.test(id);
+const workerNames = new Set(['linear-local-coding-worker', 'Linear Coding Worker']);
+const isWorkerComm = comm => workerNames.has(path.basename(comm)) ||
+  /\/Linear Coding Worker\.app(?:\.[^/]+\.old)?\/Contents\/MacOS\//.test(comm);
 const cacheDir = path.join(home, '.mono-agent-workflow', 'workbench-cache');
 
 export class ProcessTimeout extends Error {
@@ -91,6 +95,35 @@ function parseProcStart(stamp) {
   return NaN;
 }
 
+function readAncestors() {
+  const rows = [];
+  let pid = process.ppid;
+  for (let i = 0; pid > 1 && i < 32; i++) {
+    let out;
+    try {
+      out = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'ppid=,comm='],
+        { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    } catch { break; }
+    const match = /^(\d+)\s+(.+)$/.exec(out);
+    if (!match || Number(match[1]) === pid) break;
+    const parent = Number(match[1]);
+    rows.push({ pid, parent, comm: match[2] });
+    pid = parent;
+  }
+  return rows;
+}
+
+function detectClientFromProcess() {
+  const rows = readAncestors();
+  for (let i = 0; i < rows.length; i++) {
+    if (isWorkerComm(rows[i].comm)) {
+      if (i > 0) return isAgyProcess(rows[i - 1].comm) ? 'antigravity' : 'claude';
+      return null;
+    }
+  }
+  return null;
+}
+
 function findSessionInDir(configDir, cwd) {
   const dir = path.join(configDir, 'sessions');
   let entries;
@@ -105,12 +138,22 @@ function findSessionInDir(configDir, cwd) {
     catch { continue; }
     if (!validSessionId(record?.sessionId) || typeof record?.cwd !== 'string') continue;
     if (canonicalCwd(record.cwd) !== cwd) continue;
+    const pid = Number.isInteger(record.pid) ? record.pid : (/^(\d+)\.json$/.test(name) ? Number(name.slice(0, -5)) : null);
     const started = parseProcStart(record.procStart);
     let mtimeMs = 0;
     try { mtimeMs = fs.statSync(file).mtimeMs; } catch {}
-    matches.push({ sessionId: record.sessionId, order: Number.isFinite(started) ? started : mtimeMs, name });
+    matches.push({ sessionId: record.sessionId, pid, order: Number.isFinite(started) ? started : mtimeMs, name });
   }
   if (!matches.length) return null;
+  if (matches.length > 1) {
+    const ancestorPids = new Set(readAncestors().map(row => row.pid));
+    const owned = matches.filter(match => match.pid !== null && ancestorPids.has(match.pid));
+    if (owned.length === 1) return owned[0].sessionId;
+    if (owned.length > 1) {
+      owned.sort((a, b) => b.order - a.order || b.name.localeCompare(a.name));
+      return owned[0].sessionId;
+    }
+  }
   matches.sort((a, b) => b.order - a.order || b.name.localeCompare(a.name));
   return matches[0].sessionId;
 }
@@ -150,8 +193,11 @@ function isPreparedProfileDir(configDir, readyList = readReadyFiles()) {
 function detectWorkbenchClient(cwd) {
   const explicit = process.env.MONO_WORKBENCH_CLIENT;
   if (explicit === 'claude' || explicit === 'antigravity') return explicit;
-  if (process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_CONFIG_DIR) return 'claude';
-  if (process.env.ANTIGRAVITY_AGENT || process.env.ANTIGRAVITY_CONVERSATION_ID) return 'antigravity';
+  if (process.env.CLAUDE_SESSION_ID) return 'claude';
+  if (process.env.ANTIGRAVITY_AGENT || process.env.ANTIGRAVITY_CONVERSATION_ID) {
+    return detectClientFromProcess() || 'antigravity';
+  }
+  if (process.env.CLAUDE_CONFIG_DIR) return 'claude';
   if (findSessionInDir(path.join(home, '.claude'), cwd)) return 'claude';
   return null;
 }
@@ -163,7 +209,7 @@ class CheckedOrigin {
   }
 }
 
-export function beforeStateChange(role, configDir, budget = processBudget()) {
+export function beforeStateChange(role, configDir, budget = processBudget(), requested) {
   const cwd = fs.realpathSync('.');
   const kind = hostKind(role, budget);
   if (!configDir) return new CheckedOrigin(cwd, kind, false, null, null, null);
@@ -172,7 +218,7 @@ export function beforeStateChange(role, configDir, budget = processBudget()) {
       const { session, started } = currentAntigravitySession(cwd, budget);
       return new CheckedOrigin(cwd, kind, configDir, session, 'antigravity', started);
     }
-    const session = currentSession(configDir, cwd, budget);
+    const session = currentSession(configDir, cwd, budget, undefined, requested);
     return new CheckedOrigin(cwd, kind, configDir, session, 'claude', null);
   } catch (error) { throw diagnostic(role, error); }
 }
@@ -206,7 +252,7 @@ export function hostKind(_role, budget = processBudget()) {
   return 'legacy';
 }
 
-export function currentSession(configDir, cwd = fs.realpathSync('.'), budget = processBudget(), checkSession) {
+export function currentSession(configDir, cwd = fs.realpathSync('.'), budget = processBudget(), checkSession, requested) {
   if (!configDir) throw new Error('нет профиля Claude');
   if (budget instanceof CheckedOrigin && budget.session) {
     checkSession?.(budget.session);
@@ -217,6 +263,9 @@ export function currentSession(configDir, cwd = fs.realpathSync('.'), budget = p
   if (fromEnv) {
     if (!validSessionId(fromEnv)) throw new Error('другая сессия Workbench');
     sessionId = fromEnv;
+  } else if (requested !== undefined) {
+    if (!validSessionId(requested)) throw new Error('другая сессия Workbench');
+    sessionId = requested;
   } else {
     sessionId = findSessionInDir(configDir, cwd);
   }
@@ -237,7 +286,7 @@ export function currentAntigravitySession(cwd = fs.realpathSync('.'), budget = p
   return { session: sessionId, started: Date.now() };
 }
 
-export function workbenchSession(cwd, budget = processBudget(), resolveClaudeConfigDir, checkSession) {
+export function workbenchSession(cwd, budget = processBudget(), resolveClaudeConfigDir, checkSession, requested) {
   if (budget instanceof CheckedOrigin && budget.session) {
     if (budget.client === 'antigravity') {
       checkSession?.(budget.session, 'antigravity');
@@ -252,7 +301,7 @@ export function workbenchSession(cwd, budget = processBudget(), resolveClaudeCon
     return { client: 'antigravity', session, started };
   }
   const configDir = typeof resolveClaudeConfigDir === 'function' ? resolveClaudeConfigDir() : resolveClaudeConfigDir;
-  const session = currentSession(configDir, cwd, budget, id => checkSession?.(id, 'claude'));
+  const session = currentSession(configDir, cwd, budget, id => checkSession?.(id, 'claude'), requested);
   return { client: 'claude', session, configDir };
 }
 

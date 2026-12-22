@@ -203,7 +203,7 @@ function recordClaudeVerification(identity, launch, prior, agentId, log, budget)
   checkReportLaunch(report, launch);
   const open = openPassReason(root, issue, head, scope, bytes);
   need(!open, open);
-  if (wbName(launch.agent)) budget = beforeStateChange('QA', sessionDirectory(home), budget);
+  if (wbName(launch.agent)) budget = beforeStateChange('QA', sessionDirectory(home), budget, launch.workbench?.session);
   clearConfirmation(paths.confirmation);
 
   const result = prior?.agentId && prior.agentId !== agentId
@@ -489,7 +489,7 @@ export function confirmQaPublication(input, budget) {
     try {
       const launch = readOptional(paths.launch);
       need(launch && launchId === launch.id, 'confirmation request names a different launch');
-      if (wbName(launch.agent)) budget = beforeStateChange('QA', sessionDirectory(home), budget);
+      if (wbName(launch.agent)) budget = beforeStateChange('QA', sessionDirectory(home), budget, launch.workbench?.session);
       // Invalidate before reading new evidence. A failed or interrupted retry cannot leave stale proof.
       clearConfirmation(paths.confirmation);
       checkLaunch(launch, input, paths.dir);

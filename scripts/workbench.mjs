@@ -293,7 +293,7 @@ function sessionContext(requested, probe = false, budget, { allowInitialLinear =
   const resolved = workbenchSession(cwd, budget, () => sessionDirectory(home), (id, client) => {
     need(validId(id) && (requested === undefined || requested === id) &&
       (client === 'antigravity' || !process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === id), 'другая сессия Workbench');
-  });
+  }, requested);
   if (resolved.client === 'antigravity') {
     need(!probe, 'приватная проба Workbench доступна только для Claude');
     const readyFile = path.join(root, 'workbench/ready.json');
