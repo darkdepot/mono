@@ -117,6 +117,33 @@ test("Claude adapter pins stdin, session, model, effort, and inherits host setti
   assert.equal(env.CUSTOM_HOST_VAR, "keep");
   assert.equal(env.MONO_ATTEMPT, undefined);
   assert.equal(env.BASH_MAX_TIMEOUT_MS, "6900000");
+
+  // Regression (Astra #758 blocker 4): pass configured provider.endpoint and credentialEnv through without printing secrets.
+  const secretToken = "fixture-provider-token-" + crypto.randomBytes(8).toString("hex");
+  const customEnv = transport.environment(
+    { engine: "claude", provider: { id: "proxy", endpoint: "https://proxy.example.invalid/v1" }, credentialEnv: "CUSTOM_CLAUDE_TOKEN" },
+    { HOME: "/Users/owner", ANTHROPIC_API_KEY: "stale-key", CUSTOM_CLAUDE_TOKEN: secretToken },
+  );
+  assert.equal(customEnv.ANTHROPIC_BASE_URL, "https://proxy.example.invalid/v1");
+  assert.equal(customEnv.ANTHROPIC_AUTH_TOKEN, secretToken);
+  assert.equal(customEnv.ANTHROPIC_API_KEY, undefined);
+  assert.equal(customEnv.HOME, "/Users/owner");
+
+  const apiKeyEnv = transport.environment(
+    { engine: "claude", provider: { id: "anthropic", endpoint: null }, credentialEnv: "ANTHROPIC_API_KEY" },
+    { HOME: "/Users/owner", ANTHROPIC_API_KEY: secretToken, ANTHROPIC_AUTH_TOKEN: "stale-token" },
+  );
+  assert.equal(apiKeyEnv.ANTHROPIC_API_KEY, secretToken);
+  assert.equal(apiKeyEnv.ANTHROPIC_AUTH_TOKEN, undefined);
+  assert.equal(apiKeyEnv.ANTHROPIC_BASE_URL, undefined);
+
+  assert.throws(
+    () => transport.environment(
+      { engine: "claude", provider: { id: "proxy", endpoint: "https://proxy.example.invalid/v1" }, credentialEnv: "MISSING_CLAUDE_KEY" },
+      { HOME: "/Users/owner" },
+    ),
+    error => /missing route credential variable MISSING_CLAUDE_KEY/.test(error.message) && !error.message.includes(secretToken),
+  );
 });
 
 const cliStub = String.raw`#!/usr/bin/env node
@@ -135,6 +162,8 @@ process.stdin.on("end", () => {
     args, input,
     envKeys: Object.keys(process.env),
     home: process.env.HOME,
+    anthropicBaseUrl: process.env.ANTHROPIC_BASE_URL ?? null,
+    anthropicTokenMatches: process.env.MONO_TEST_EXPECT_TOKEN ? process.env.ANTHROPIC_AUTH_TOKEN === process.env.MONO_TEST_EXPECT_TOKEN : null,
     journalIdentity: process.env.MONO_WORKER_JOURNAL_IDENTITY,
   }));
   const emit = event => console.log(JSON.stringify(event));
@@ -789,4 +818,33 @@ test("MONO-1084: halt set while waiting on workers.lock after Claude spawned kee
     }
     assert.equal(JSON.parse(fs.readFileSync(doneFile, "utf8")).finished, true, "worker must complete cleanly");
   });
+});
+
+test("MONO-1081 regression (Astra #758 blocker 4): Claude worker launch passes provider.endpoint and credentialEnv and redacts the secret", async () => {
+  const endpoint = "https://proxy.example.invalid/v1";
+  const secretToken = "fixture-token-" + crypto.randomBytes(12).toString("hex");
+  const config = {
+    orchestration: { transport: "claude-cli", delivery: {} },
+    models: {
+      roles: {
+        "worker-default": {
+          engine: "claude",
+          model: "claude-fixture-worker",
+          effort: "high",
+          provider: { id: "proxy", endpoint, credentialEnv: "CUSTOM_CLAUDE_TOKEN" },
+        },
+      },
+    },
+  };
+  await fixture(async ({ start, repo, registry, request }) => {
+    process.env.CUSTOM_CLAUDE_TOKEN = secretToken;
+    process.env.MONO_TEST_EXPECT_TOKEN = secretToken;
+    await start("success");
+    const observed = JSON.parse(fs.readFileSync(path.join(repo, "observed.json"), "utf8"));
+    assert.equal(observed.anthropicBaseUrl, endpoint);
+    assert.equal(observed.anthropicTokenMatches, true);
+    const entry = registry()[request.issue];
+    assert.equal(fs.readFileSync(entry.log, "utf8").includes(secretToken), false);
+    assert.equal(fs.readFileSync(entry.log.replace(/\.jsonl$/, ".stderr.log"), "utf8").includes(secretToken), false);
+  }, { config });
 });

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { readJsonLines } from "./journal.mjs";
+import { reviewEnvironment } from "../model-environment.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
 
 function assertStopped(entry) {
@@ -14,9 +15,14 @@ function assertStopped(entry) {
 
 const CLAUDE_BASH_TIMEOUT_MS = "6900000";
 
-function environment(_route, source = process.env) {
+function environment(route, source = process.env) {
   const env = { ...source };
   delete env.MONO_ATTEMPT;
+  if (route?.credentialEnv || route?.provider?.endpoint) {
+    for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]) delete env[key];
+    const credential = route.credentialEnv ? { [route.credentialEnv]: source[route.credentialEnv] } : {};
+    Object.assign(env, reviewEnvironment({ engine: "claude", provider: { id: "anthropic", endpoint: null }, ...route }, credential));
+  }
   env.BASH_MAX_TIMEOUT_MS ??= CLAUDE_BASH_TIMEOUT_MS;
   env.BASH_DEFAULT_TIMEOUT_MS ??= env.BASH_MAX_TIMEOUT_MS;
   return env;

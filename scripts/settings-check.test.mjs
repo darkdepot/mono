@@ -962,7 +962,7 @@ test('MONO-711: a local terminal recipe allows GPT selection before origin/main 
   { encoding: 'utf8', env: { ...process.env, ...f.env, PATH: bin + path.delimiter + process.env.PATH,
     MONO_MODEL_CATALOG_BIN: catalog, MONO_LOGIN_PROBE_BIN: fakeLogin, MONO_FAKE_LOGIN: '{}' } });
   assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /в origin\/main нужен конфиг с qa.mode terminal/);
+  assert.match(result.stderr, /в origin\/main нужен конфиг qa/);
   assert.equal(fs.existsSync(path.join(f.options.root, 'qa', issue, head, 'task-launch.json')), false);
 });
 

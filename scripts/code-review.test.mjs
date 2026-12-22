@@ -1408,7 +1408,7 @@ test('role invocations inherit host settings without Mono rights narrowing; new 
  const neutral=fs.mkdtempSync(path.join(os.tmpdir(),'mono-permissions-'));t.after(()=>fs.rmSync(neutral,{recursive:true,force:true}));
  const roles=resolveReviewRoles({},packRoot);
  const codex=roleInvocation('code-review-checker',roles['code-review-checker'],{scratch:neutral,worktree:os.tmpdir(),schemaFile:path.join(packRoot,'skills/code-review/checker.schema.json')});
- assert.equal(codex.cwd,neutral);assert.ok(Number(codex.env.GIT_CONFIG_COUNT)>2);assert.equal(codex.env.GIT_DIR,'/dev/null');assert.equal(codex.env.GIT_CONFIG_KEY_0,'core.hooksPath');assert.equal(codex.env.GIT_CONFIG_VALUE_0,'/dev/null');assert.equal(codex.env.GIT_CONFIG_KEY_1,'core.fsmonitor');assert.equal(codex.env.GIT_CONFIG_VALUE_1,'false');assert.equal(codex.env.GIT_NO_LAZY_FETCH,'1');
+ assert.equal(codex.cwd,neutral);assert.ok(Number(codex.env.GIT_CONFIG_COUNT)>2);assert.equal(codex.env.GIT_DIR,undefined);assert.equal(codex.env.GIT_WORK_TREE,undefined);assert.equal(codex.env.GIT_CONFIG_KEY_0,'core.hooksPath');assert.equal(codex.env.GIT_CONFIG_VALUE_0,'/dev/null');assert.equal(codex.env.GIT_CONFIG_KEY_1,'core.fsmonitor');assert.equal(codex.env.GIT_CONFIG_VALUE_1,'false');assert.equal(codex.env.GIT_NO_LAZY_FETCH,'1');
  for(const forbidden of ['--sandbox','read-only','--ignore-user-config','--ignore-rules','mcp_servers={}','project_doc_max_bytes=0','approval_policy="never"'])assert.equal(codex.args.includes(forbidden),false,`MONO-1081: Codex review must not inject ${forbidden}`);
  const claude=roleInvocation('code-review',roles['code-review'],{scratch:neutral,worktree:os.tmpdir(),schemaFile:path.join(packRoot,'skills/code-review/reviewer.schema.json')});
  for(const forbidden of ['--tools','--restricted','--safe-mode','--settings','--strict-mcp-config','--setting-sources','--permission-mode'])assert.equal(claude.args.includes(forbidden),false,`MONO-1081: Claude review must not inject ${forbidden}`);
@@ -1472,6 +1472,19 @@ test('the role environment prevents an automatic project fsmonitor hook, with a 
  const status=spawnSync('git',['--git-dir='+path.join(f.worktree,'.git'),'--work-tree='+f.worktree,'status','--porcelain'],{cwd:f.worktree,env:invocation.env,encoding:'utf8'});assert.equal(status.status,0,status.stderr);assert.equal(fs.existsSync(marker),false);
  const broken={...invocation.env};for(const name of Object.keys(broken))if(name.startsWith('GIT_CONFIG_')||['GIT_DIR','GIT_WORK_TREE'].includes(name))delete broken[name];
  spawnSync('git',['status','--porcelain'],{cwd:f.worktree,env:broken,encoding:'utf8'});assert.equal(fs.existsSync(marker),true,'negative control must exercise the project hook');
+});
+
+test('MONO-1081 regression (Astra #758 blocker 3): reviewer and checker environments allow git -C <repo> log -1 without GIT_DIR=/dev/null',t=>{
+ const f=fixture(t);
+ const roles=resolveReviewRoles({},packRoot);
+ for(const [role,schema] of [['code-review','reviewer.schema.json'],['code-review-checker','checker.schema.json']]){
+  const invocation=roleInvocation(role,roles[role],{scratch:os.tmpdir(),worktree:f.worktree,schemaFile:path.join(packRoot,'skills/code-review',schema)});
+  assert.equal(invocation.env.GIT_DIR,undefined,role);
+  assert.equal(invocation.env.GIT_WORK_TREE,undefined,role);
+  const log=spawnSync('git',['-C',f.worktree,'log','-1','--format=%s'],{cwd:os.tmpdir(),env:invocation.env,encoding:'utf8'});
+  assert.equal(log.status,0,`${role}: ${log.stderr}`);
+  assert.equal(log.stdout.trim(),'head');
+ }
 });
 
 // Host round 1 regressions, captured before the D1-D7 repair.

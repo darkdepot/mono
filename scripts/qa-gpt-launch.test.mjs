@@ -551,14 +551,12 @@ test('MONO-585: mismatched effort and invalid certificates leave no accepted rep
   }
 });
 
-test('MONO-585: non-terminal QA mode in origin/main stops before opening a terminal pass', t => {
+test('MONO-1081: web and mobile QA configs in origin/main are accepted by launch-gpt without a terminal-only gate', t => {
   for (const mode of ['web', 'mobile']) {
-    const f = fixture(t, { mode });
-    const result = f.launch();
-    assert.equal(result.status, 1, result.stderr);
-    assert.match(result.stderr, /в origin\/main нужен конфиг с qa\.mode terminal/);
-    assert.equal(fs.existsSync(path.join(f.dir, 'task-launch.json')), false);
-    assert.equal(fs.existsSync(f.modelCalls), false);
+    const f = fixture(t, { mode, kind: 'no-behavior' });
+    const result = success(f.launch({}, ['--video-omission-reason', 'No visual change']));
+    assert.equal(result.verdict, 'passed');
+    assert.equal(result.publication.commentId, 'comment-from-publisher');
   }
 });
 

@@ -388,8 +388,6 @@ export function roleInvocation(role, route, { scratch, worktree, schemaFile }) {
   gitSettings.forEach((setting, index) => {
     const split = setting.indexOf('='); env[`GIT_CONFIG_KEY_${index}`] = setting.slice(0, split); env[`GIT_CONFIG_VALUE_${index}`] = setting.slice(split + 1);
   });
-  // Roles receive pinned diffs/context and a pinned tree export without .git.
-  env.GIT_DIR = '/dev/null'; env.GIT_WORK_TREE = '/dev/null';
   const common = { cwd: scratch, env, boundary: {
     requested: { hostInherited: true }, observed: null,
     role, engine: route.engine, family: route.provider.id, model: route.model, servedModel: null,

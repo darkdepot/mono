@@ -1007,3 +1007,96 @@ test('MONO-1087: Second Voice progresses past 600 s and 1800 s without abort, no
     assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' }, 'orphaned child in exited Second Voice process group must be killed before close resolves');
   }
 });
+
+test('MONO-1081 regression (Astra #758 blockers 1 & 2): GPT scout from Claude Code and GPT stage check/render/stage-probe share engine decision and launch Codex', t => {
+  const f = workspace(t);
+  const gptScoutModel = defaults.roles.scout.gpt.model;
+  const gptStageModel = defaults.roles['stage-research'].gpt.model;
+  const file = f.write(CONFIG_FILE, config({
+    scout: { engine: 'codex', model: gptScoutModel, effort: 'low' },
+    'stage-research': { engine: 'codex', model: gptStageModel, effort: 'low' },
+  }));
+  const codexHome = path.join(f.dir, 'codex-home');
+  fs.mkdirSync(codexHome, { recursive: true });
+  const observed = path.join(f.dir, 'codex-observed.jsonl');
+  const claudeCanary = path.join(f.dir, 'claude-called');
+  const bin = path.join(f.dir, 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.chmodSync(f.write('bin/claude', `#!${process.execPath}
+require('node:fs').writeFileSync(${JSON.stringify(claudeCanary)}, 'should-not-run');
+process.exit(99);
+`), 0o700);
+  fs.chmodSync(f.write('bin/codex', `#!${process.execPath}
+const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+const args = process.argv.slice(2);
+const input = fs.readFileSync(0, 'utf8');
+const model = args[args.indexOf('--model') + 1];
+const effort = JSON.parse(args.find(arg => arg.startsWith('model_reasoning_effort=')).split('=')[1]);
+const session = crypto.randomUUID(), turn = 'turn-1';
+fs.appendFileSync(${JSON.stringify(observed)}, JSON.stringify({ args, input, model, effort, session }) + '\\n');
+const dir = path.join(process.env.CODEX_HOME, 'sessions', '2026', '12', '23');
+fs.mkdirSync(dir, { recursive: true });
+const rollout = [
+  { type: 'session_meta', payload: { id: session } },
+  { type: 'event_msg', payload: { type: 'task_started', turn_id: turn } },
+  { type: 'turn_context', payload: { turn_id: turn, model, effort } },
+  { type: 'event_msg', payload: { type: 'task_complete', turn_id: turn } },
+];
+fs.writeFileSync(path.join(dir, 'rollout-fixture-' + session + '.jsonl'), rollout.map(row => JSON.stringify(row)).join('\\n'));
+console.log(JSON.stringify({ type: 'thread.started', thread_id: session }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'codex-ok:' + model } }));
+console.log(JSON.stringify({ type: 'turn.completed' }));
+`), 0o700);
+  const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, CODEX_HOME: codexHome };
+  const prompt = f.write('prompt.md', 'Проверь код и историю.');
+  const task = f.write('task.md', 'Найди связанную реализацию.');
+
+  // Blocker 1: GPT scout from Claude Code — check picks codex-cli and scout launches Codex.
+  const checkScout = spawnSync(process.execPath, ['--import', terminal, launcher, 'check',
+    '--role', 'scout', '--kind', 'code', '--host', claudeHost, '--config', file], { env, encoding: 'utf8' });
+  assert.equal(checkScout.status, 0, checkScout.stderr);
+  assert.equal(JSON.parse(checkScout.stdout).mode, 'codex-cli');
+  assert.equal(JSON.parse(checkScout.stdout).engine, 'codex');
+
+  const runScoutRes = spawnSync(process.execPath, ['--import', terminal, launcher, 'scout',
+    '--role', 'scout', '--kind', 'code', '--host', claudeHost, '--config', file,
+    '--task', task, '--prompt', prompt, '--log', path.join(f.dir, 'gpt-scout.jsonl')], { env, encoding: 'utf8' });
+  assert.equal(runScoutRes.status, 0, runScoutRes.stderr);
+  const scoutOut = JSON.parse(runScoutRes.stdout);
+  assert.equal(scoutOut.model, gptScoutModel);
+  assert.equal(scoutOut.effort, 'low');
+  assert.equal(scoutOut.result, 'codex-ok:' + gptScoutModel);
+  assert.equal(fs.existsSync(claudeCanary), false, 'GPT scout must launch Codex, never Claude');
+
+  // Blocker 2: stage-research on GPT — check, render, and stage-probe share one engine decision.
+  const checkStage = spawnSync(process.execPath, ['--import', terminal, launcher, 'check',
+    '--role', 'stage-research', '--host', claudeHost, '--config', file], { env, encoding: 'utf8' });
+  assert.equal(checkStage.status, 0, checkStage.stderr);
+  assert.equal(JSON.parse(checkStage.stdout).engine, 'codex');
+  assert.equal(JSON.parse(checkStage.stdout).mode, 'codex-cli');
+
+  const stageDraft = f.write('stage-draft.md', definition.replace('mono-{{product}}-{{stage}}', 'mono-fixture-research'));
+  const renderStage = spawnSync(process.execPath, ['--import', terminal, launcher, 'render',
+    '--role', 'stage-research', '--host', claudeHost, '--config', file, '--definition', stageDraft], { env, encoding: 'utf8' });
+  assert.equal(renderStage.status, 0, renderStage.stderr);
+  assert.match(renderStage.stdout, new RegExp('^model: ' + gptStageModel + '$', 'm'));
+  assert.match(renderStage.stdout, /^effort: low$/m);
+  const renderedStage = f.write('stage-rendered.md', renderStage.stdout);
+
+  const probeStage = spawnSync(process.execPath, ['--import', terminal, launcher, 'stage-probe',
+    '--role', 'stage-research', '--host', claudeHost, '--config', file,
+    '--definition', renderedStage, '--name', 'mono-fixture-research',
+    '--prompt', prompt, '--log', path.join(f.dir, 'gpt-stage.jsonl')], { env, encoding: 'utf8' });
+  assert.equal(probeStage.status, 0, probeStage.stderr);
+  const probeOut = JSON.parse(probeStage.stdout);
+  assert.equal(probeOut.model, gptStageModel);
+  assert.equal(probeOut.effort, 'low');
+  assert.equal(probeOut.result, 'codex-ok:' + gptStageModel);
+  assert.equal(fs.existsSync(claudeCanary), false, 'GPT stage-probe must launch Codex, never Claude');
+
+  const calls = fs.readFileSync(observed, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].model, gptScoutModel);
+  assert.match(calls[0].input, /Найди связанную реализацию\./);
+  assert.equal(calls[1].model, gptStageModel);
+});

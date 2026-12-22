@@ -345,22 +345,29 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
   return { model, effort, session, evidence: init ? 'init + assistant' : 'assistant' };
 }
 
-export async function runClaudeScout(options) {
+export async function runScout(options) {
   if (options.role !== 'scout') throw new Error('scout: для запуска нужна роль разведчика');
   const route = await prepareAgentLaunch(options);
   const { kind } = options;
-  if (route.mode !== 'claude-cli') reject(route.role, route, 'для этой роли используйте ' + route.mode);
+  if (!['claude-cli', 'codex-cli'].includes(route.mode)) reject(route.role, route, 'для этой роли используйте ' + route.mode);
   const source = definitionParts(fs.readFileSync(path.join(packRoot, 'agents', kind + '-scout.md'), 'utf8'));
-  const args = ['--model', route.model, ...(options['mcp-config'] ? ['--mcp-config', options['mcp-config']] : [])];
   const task = options.task ? fs.readFileSync(options.task, 'utf8') : '';
   if (options.task && !task.trim()) reject(route.role, route, 'файл задания разведчика пуст');
-  return runClaudePrint(route, options, args, [source.body, task].filter(Boolean).join('\n\n') + '\n\n');
+  const prefix = [source.body, task].filter(Boolean).join('\n\n') + '\n\n';
+  if (route.mode === 'codex-cli') return runCodexPrint(route, options, prefix);
+  const args = ['--model', route.model, ...(options['mcp-config'] ? ['--mcp-config', options['mcp-config']] : [])];
+  return runClaudePrint(route, options, args, prefix);
 }
+export const runClaudeScout = runScout;
 
-async function runClaudeStageProbe(options) {
+async function runStageProbe(options) {
   const route = await prepareAgentLaunch(options);
   if (!route.role.startsWith('stage-')) reject(route.role, route, 'для пробы нужна роль этапа');
-  const args = ['--agent', options.name];
+  if (route.engine === 'codex') {
+    const prefix = options.definition ? definitionParts(fs.readFileSync(options.definition, 'utf8')).body + '\n\n' : '';
+    return runCodexPrint(route, options, prefix);
+  }
+  const args = options.name ? ['--agent', options.name] : ['--model', route.model];
   return runClaudePrint(route, options, args);
 }
 
@@ -506,6 +513,28 @@ function launchTiming(options, timing) {
   return helperTiming({ start, delivery, ...budget, round: Number(options.round), limit: Number(options['round-limit']) }) + '\n\n';
 }
 
+function runCodexPrint(route, options, prefix = '') {
+  assertDirectLaunchAllowed({ packRoot });
+  const env = hostCodexEnvironment();
+  const prompt = fs.readFileSync(options.prompt, 'utf8');
+  if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
+  const timeout = 300_000;
+  const args = [...codexArguments(route), '-'];
+  const fd = fs.openSync(options.log, 'wx', 0o600);
+  let result;
+  try {
+    result = spawnSync('codex', args, {
+      cwd: options.cwd, env, input: launchTiming(options, timeout) + prefix + prompt,
+      encoding: 'utf8', timeout, maxBuffer: 16 * 1024 * 1024,
+    });
+    fs.writeFileSync(fd, result.stdout ?? '');
+  } finally { fs.closeSync(fd); }
+  const { events, ...proof } = verifyCodexExecution(result, route, options.log);
+  const final = events.filter(event => event.type === 'item.completed' && event.item?.type === 'agent_message').at(-1);
+  if (!final || !String(final.item.text ?? '').trim()) reject(route.role, route, 'Codex не вернул итог запуска');
+  return { ...proof, result: final.item.text };
+}
+
 async function runCodexVoice(route, options) {
   assertDirectLaunchAllowed({ packRoot });
   const { cwd, log, grants = [] } = options;
@@ -528,13 +557,13 @@ async function runCodexVoice(route, options) {
     });
     fs.writeFileSync(fd, result.stdout ?? '');
   } finally { fs.closeSync(fd); }
-  const { events, ...proof } = verifyCodexExecution(result, route, env, log);
+  const { events, ...proof } = verifyCodexExecution(result, route, log);
   const final = events.filter(event => event.type === 'item.completed' && event.item?.type === 'agent_message').at(-1);
   if (!final) reject(route.role, route, 'Codex не вернул заключение');
   return { ...proof, result: parseJson(final.item.text) };
 }
 
-function verifyCodexExecution(result, route, env, log) {
+function verifyCodexExecution(result, route, log) {
   const cause = streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr);
   if (cause) reject(route.role, route, codexErrors[cause]);
   if (result.status !== 0) {
@@ -552,7 +581,7 @@ function verifyCodexExecution(result, route, env, log) {
       events.some(event => ['error', 'turn.failed'].includes(event.type) || event.item?.type === 'error')) {
     reject(route.role, route, 'Codex не завершил ход');
   }
-  const codexHome = env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   const dir = path.join(codexHome, 'sessions');
   const files = fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter(entry =>
     entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith(`-${session}.jsonl`)) : [];
@@ -583,7 +612,7 @@ export function runCodexQa(route, { env, output, log, prompt, timeout }) {
   const result = spawnSync('codex', args, { cwd: output, env: env ?? hostCodexEnvironment(), input: prompt, encoding: 'utf8',
     timeout, maxBuffer: 16 * 1024 * 1024 });
   fs.writeFileSync(log, result.stdout ?? '', { flag: 'wx', mode: 0o600 });
-  const { events, ...proof } = verifyCodexExecution(result, route, env ?? hostCodexEnvironment(), log);
+  const { events, ...proof } = verifyCodexExecution(result, route, log);
   return proof;
 }
 
@@ -669,7 +698,6 @@ async function main(argv) {
   switch (command) {
     case 'render': {
       const route = agentRoute(options);
-      if (route.engine !== 'claude') reject(options.role, route, 'определения Claude требуют модель Claude');
       const source = fs.readFileSync(options.definition, 'utf8');
       process.stdout.write(renderAgentDefinition(source, route));
       break;
@@ -678,10 +706,10 @@ async function main(argv) {
       console.log(JSON.stringify(await prepareAgentLaunch(options)));
       break;
     case 'scout':
-      console.log(JSON.stringify(await runClaudeScout(options)));
+      console.log(JSON.stringify(await runScout(options)));
       break;
     case 'stage-probe':
-      console.log(JSON.stringify(await runClaudeStageProbe(options)));
+      console.log(JSON.stringify(await runStageProbe(options)));
       break;
     case 'second-voice': {
       const result = await runSecondVoice(options);

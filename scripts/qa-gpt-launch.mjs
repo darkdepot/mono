@@ -321,8 +321,8 @@ export async function launchGptQa(identity, options, budget) {
     fs.mkdirSync(temp);
     const main = hostGit(repo, ['rev-parse', '--verify', 'refs/remotes/origin/main^{commit}'], hostTemp);
     const mainConfig = recipeConfigAt(repo, main);
-    requireInput(mainConfig.qa && validateQaConfig(mainConfig.qa, mainConfig).mode === 'terminal',
-      'в origin/main нужен конфиг с qa.mode terminal');
+    requireInput(Boolean(mainConfig.qa && validateQaConfig(mainConfig.qa, mainConfig)),
+      'в origin/main нужен конфиг qa');
     const gateConfig = readGateConfig(options.config);
     const config = { ...gateConfig, qa: { ...mainConfig.qa, earlyStart: (gateConfig.qa?.earlyStart ?? mainConfig.qa.earlyStart) === true } };
     if (input.mode === 'ship') requireInput(input.base === main, 'base прохода ship должен совпасть с текущим origin/main');
