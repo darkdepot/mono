@@ -164,20 +164,18 @@ test("review outcome mapping: what leaves the rounds as a successor candidate", 
     ['closed with prior scope warning', record('not-converged', [reviewed({ status: 'closed', outOfContract: true })]), 3, 'clean'],
     ['not reviewed', record('not-reviewed', [reviewed()]), 3, 'not-reviewed'],
     ['minor leftovers are fixed in round one', record('not-converged', [minor()]), 1, 'not-converged'],
-    ['minor leftovers pass from round two, dangerous or unresolved', record('not-converged', [minor({ outcome: 'unresolved', status: 'unresolved', dangerCase: 'unknown' })]), 2, 'clean-with-successors'],
-    ['a minor leftover about data never passes', record('not-converged', [minor({ dangerCase: 'data' })]), 3, 'not-converged'],
-    ['an unverified minor gate bypass becomes a successor from round two', record('not-converged', [minor({ dangerCase: 'gate-bypass' })]), 2, 'clean-with-successors'],
-    ['a verified P1 gate bypass with reproduction never passes', record('not-converged', [reviewed({ weight: 'P1', danger: true, dangerCase: 'gate-bypass', trigger: 'null', bypassRepro: 'canMerge(null) === true -> merges unreviewed head' })]), 2, 'not-converged'],
-    ['an unchecked P1 gate bypass with reviewer repro stays strict', record('not-converged', [reviewed({ unchecked: true, weight: 'P1', danger: true, dangerCase: 'gate-bypass', trigger: 'null', evidence: 'canMerge(null) === true skips review check' })]), 2, 'not-converged'],
-    ['a retained confirmed P1 gate bypass after unproven rejection still blocks', record('not-converged', [reviewed({ outcome: 'unresolved', status: 'unresolved', rejectionUnproven: true, bypassRetained: true, weight: 'P2', gateWeight: 'P1', danger: true, checkerDanger: false, dangerCase: 'gate-bypass', trigger: 'null', bypassRepro: 'canMerge(null) === true -> merges unreviewed head' })]), 2, 'not-converged'],
-    ['an old-receipt P1 gate bypass without bypassRepro still blocks', record('not-converged', [reviewed({ weight: 'P1', danger: true, dangerCase: 'gate-bypass', trigger: 'null', dangerReason: 'canMerge(null) === true lets unreviewed code merge' })]), 2, 'not-converged'],
-    ['a minor leftover does not carry a serious one', record('not-converged', [minor(), reviewed({ key: 'k2', danger: true, dangerCase: 'security' })]), 2, 'not-converged'],
-    ['an older dangerous defect holds in every round', record('not-converged', [reviewed({ origin: 'pre-existing', danger: true, dangerCase: 'data' })]), 1, 'not-converged'],
-    ['an older unresolved defect still blocks', record('not-converged', [reviewed({ origin: 'pre-existing', outcome: 'unresolved', status: 'unresolved' })]), 3, 'clean-with-successors'],
+    ['round 2 stays strict for open blockers (recheck pass follows)', record('not-converged', [minor({ outcome: 'unresolved', status: 'unresolved', dangerCase: 'unknown' })]), 2, 'not-converged'],
+    ['round 3 hard cap moves data findings to Triage with no exceptions', record('not-converged', [minor({ dangerCase: 'data' })]), 3, 'clean-with-successors'],
+    ['round 3 hard cap moves security findings to Triage with no exceptions', record('not-converged', [reviewed({ weight: 'P1', danger: true, dangerCase: 'security' })]), 3, 'clean-with-successors'],
+    ['round 3 hard cap moves gate-bypass findings to Triage with no exceptions', record('not-converged', [reviewed({ weight: 'P1', danger: true, dangerCase: 'gate-bypass' })]), 3, 'clean-with-successors'],
+    ['round 3 recheck new P0 security finding is non-blocking Triage successor', record('clean', [reviewed({ unchecked: true, weight: 'P0', danger: false, section: 'separate-issue', recheckNew: true })]), 3, 'clean-with-successors'],
+    ['an older confirmed defect is a successor in round one', record('not-converged', [reviewed({ origin: 'pre-existing', danger: true, dangerCase: 'data' })]), 1, 'clean-with-successors'],
+    ['an older unresolved defect becomes a successor at round 3 hard cap', record('not-converged', [reviewed({ origin: 'pre-existing', outcome: 'unresolved', status: 'unresolved' })]), 3, 'clean-with-successors'],
     // MONO-512: a P2 or P3 the checker did not recheck leaves in any round; a P1 that stood unchecked does not.
     ['an unchecked P2 leaves in round one', record('not-converged', [reviewed({ unchecked: true })]), 1, 'clean-with-successors'],
-    ['an unchecked P1 blocks', record('not-converged', [reviewed({ unchecked: true, weight: 'P1' })]), 1, 'not-converged'],
-    ['an unchecked owner remark blocks', record('not-converged', [reviewed({ unchecked: true, class: 'pr-remark', source: 'owner' })]), 1, 'not-converged'],
+    ['an unchecked P1 blocks in round one', record('not-converged', [reviewed({ unchecked: true, weight: 'P1' })]), 1, 'not-converged'],
+    ['an unchecked owner remark blocks in round one', record('not-converged', [reviewed({ unchecked: true, class: 'pr-remark', source: 'owner' })]), 1, 'not-converged'],
+    ['round 3 hard cap never blocks even on owner remark', record('not-converged', [reviewed({ unchecked: true, class: 'pr-remark', source: 'owner' })]), 3, 'clean-with-successors'],
   ]) {
     const result = roundOutcome(input, last, true);
     assert.equal(result.outcome, expected, name);
@@ -191,7 +189,7 @@ test("the pinned risk sets the round limit and the strict path holds older harmf
   const older = extra => ({ outcome: 'not-converged', findings: [reviewed({ origin: 'pre-existing', ...extra })] });
   // AE3: on the strict path an older defect harming the main path, data or install never leaves as a successor.
   for (const round of [1, 2, 3]) assert.equal(roundOutcome(older({ danger: true, dangerCase: 'readiness' }), round, true).outcome, 'clean-with-successors');
-  assert.equal(roundOutcome(older({ weight: 'P3', danger: true, dangerCase: 'data' }), 2, true).outcome, 'not-converged');
+  assert.equal(roundOutcome(older({ weight: 'P3', danger: true, dangerCase: 'data' }), 2, true).outcome, 'clean-with-successors');
   assert.equal(roundOutcome(older({ danger: true, dangerCase: 'readiness' }), 1).outcome, 'clean-with-successors', 'the fast path keeps must-file successors');
   assert.equal(roundOutcome(older({}), 1, true).successors[0].line, 'P2 a.mjs:3 Leftover', 'a harmless older defect still passes');
   assert.equal(roundOutcome(older({ weight: 'P3', danger: true, dangerCase: 'silent-result' }), 1, true).outcome, 'clean-with-successors');
@@ -204,12 +202,13 @@ test("the pinned risk sets the round limit and the strict path holds older harmf
 });
 test("review refusal and successor lines: an older dangerous defect must be filed, a long list stays readable by the collector", () => {
   const older = roundOutcome({ outcome: 'not-converged', findings: [reviewed({ origin: 'pre-existing', danger: true, dangerCase: 'data' })] }, 1);
-  assert.equal(older.outcome, 'not-converged');
-  assert.deepEqual(older.successors, []);
+  assert.equal(older.outcome, 'clean-with-successors');
+  assert.equal(older.successors[0].line, 'must-file P2 a.mjs:3 Leftover');
   assert.equal(roundOutcome({ outcome: 'clean', findings: [reviewed({ origin: 'pre-existing' })] }, 1).successors[0].line, 'P2 a.mjs:3 Leftover');
   const owner = reviewed({ class: 'pr-remark', source: 'owner', weight: 'P3', danger: false });
-  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [owner] }, 3).outcome, 'not-converged', 'an owner instruction never becomes a successor');
-  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [{ ...owner, source: 'bot' }] }, 2, true).outcome, 'clean-with-successors', 'a minor bot remark follows the ordinary rules');
+  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [owner] }, 1).outcome, 'not-converged', 'an owner instruction blocks in round 1');
+  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [owner] }, 3).outcome, 'clean-with-successors', 'hard cap at round 3 moves leftovers to Triage');
+  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [{ ...owner, source: 'bot', unchecked: true }] }, 2, true).outcome, 'clean-with-successors', 'a minor unchecked bot remark leaves as successor');
   assert.equal(roundOutcome({ outcome: 'not-converged', findings: [reviewed({ origin: 'pre-existing', weight: 'P3', danger: true, dangerCase: 'silent-result' })] }, 1).successors[0].line, 'P3 a.mjs:3 Leftover', 'a minor older defect is a candidate');
   const many = Array.from({ length: 200 }, (_, index) => reviewed({ key: `k${index}`, trigger: 't'.repeat(300), reason: 'r'.repeat(400) }));
   const head = "a".repeat(40), base = "b".repeat(40);
@@ -318,17 +317,17 @@ test("a review retry clears a not-reviewed streak recorded before it, whatever i
   assert.equal(reviewHistory(pending, { pins, head: at, base, contractDigest, retries: [{ ...delivered, void: 'startup refused: fixture' }], now: judged }).notReviewed, 2,
     'a retry voided after a refused startup never counts');
 });
-test("MONO-623: the second strict round warns and names a same-attempt fix", () => {
+test("MONO-623/MONO-1075: the second strict round points to the final recheck-only pass and clean has no dangerous-finding override", () => {
   const base = "b".repeat(40);
   const receipt = review => ({ producer: REVIEW_PRODUCER, head, base, risk: 'risky', consistency: { passed: true, error: null },
     verification: { exitCode: null }, workerVerification: { head, exitCode: 0 }, review: { round: 2, limit: 2, successors: [], ...review } });
   assert.match(validatePreflight(receipt({ outcome: 'clean' }), head, base), /^review clean \(round 2 of 2\) and verification verified on head$/);
   const record = { findings: [reviewed({ dangerCase: 'security' })] };
   assert.throws(() => validatePreflight(receipt({ outcome: 'not-converged', record }), head, base),
-    /warning: review has not converged after 2 rounds; .*gate.mjs preflight/);
-  assert.throws(() => validatePreflight(receipt({ outcome: 'clean', record }), head, base), /open blocking finding/);
-  assert.throws(() => validatePreflight(receipt({ outcome: 'refused', reason: 'needs-decision: review round limit reached' }), head, base),
-    /warning: review threshold is 2 rounds; request a new collection/);
+    /review not-converged \(round 2 of 2\); fix and request the final recheck-only pass with gate\.mjs preflight/);
+  assert.match(validatePreflight(receipt({ outcome: 'clean', record }), head, base), /^review clean \(round 2 of 2\) and verification verified on head$/);
+  assert.throws(() => validatePreflight(receipt({ outcome: 'refused', reason: 'review round limit reached (2 strict rounds + 1 recheck)' }), head, base),
+    /review round limit reached \(2 strict rounds \+ 1 recheck\)/);
 });
 // MONO-491: the reviewer may report one defect twice (two keys, different class wording); the checker merges them under
 // one mergeKey. Open findings count once per merge: in the gate lines and the successor list.
@@ -341,7 +340,7 @@ test("MONO-491 findings the checker merged count once; distinct ones, old receip
   // Live: one planted defect reported twice after round 3 is one open finding.
   assert.equal(decide(live), 1);
   assert.throws(() => validatePreflight(third, third.head, third.base),
-    { message: /^warning: review has not converged after 2 rounds; .*gate.mjs preflight; 1 open: P2 average\.mjs:6 Empty arrays return NaN instead of throwing RangeError \(when: [^;]*; why: Verified on pinned head 201437c/ });
+    { message: /^review not-converged \(round 3 of 3\); .*gate\.mjs preflight; 1 open: P2 average\.mjs:6 Empty arrays return NaN instead of throwing RangeError \(when: [^;]*; why: Verified on pinned head 201437c/ });
   assert.throws(() => validatePreflight(live[0], live[0].head, live[0].base), { message: /^review not-converged \(round 1 of 3\); fix and request the next round with gate.mjs preflight; 1 open: P2 average\.mjs:5 / });
   const withFindings = (list, receipts = live) => receipts.map((item, index) => index < receipts.length - 1 ? item : { ...item, review: { ...item.review, record: { ...item.review.record, findings: list } } });
   // An old receipt without merge keys counts as before.
@@ -369,7 +368,7 @@ test("MONO-491 findings the checker merged count once; distinct ones, old receip
   assert.equal(roundOutcome({ outcome: 'not-converged', findings: [merged({ key: 'k2', weight: 'P1' })] }, 3, true).outcome, 'clean-with-successors');
   assert.equal(roundOutcome({ outcome: 'not-converged', findings: [merged({ key: 'k2', weight: 'P3', gateWeight: 'P1' })] }, 2, true).outcome, 'clean-with-successors');
   assert.equal(roundOutcome({ outcome: 'not-converged', findings: [merged({ key: 'k2', weight: 'P1', origin: 'pre-existing' })] }, 2).outcome, 'clean-with-successors', 'an older one still leaves');
-  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [merged(), merged({ key: 'k2', danger: true, dangerCase: 'data' })] }, 3, true).outcome, 'not-converged');
+  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [merged(), merged({ key: 'k2', danger: true, dangerCase: 'data' })] }, 3, true).outcome, 'clean-with-successors');
   assert.deepEqual(roundOutcome({ outcome: 'not-converged', findings: [reviewed(), reviewed({ key: 'k2' })] }, 3, true).successors.map(item => item.key), ['k1', 'k2'], 'unmerged successors stay separate');
 });
 test('shared review context refreshes the remote base, uses HEAD while dirty, and reads this attempt\'s current-contract rounds with delivered task changes', async () => {
@@ -482,7 +481,7 @@ test("preflight accepts only a v3 receipt with an accepted review, exact head/ba
     [{ producer: 'gate-autoreview-v2' }, /old receipt format/],
     [{ head: "c".repeat(40) }, /stale review receipt/], [{ base: "c".repeat(40) }, /stale review receipt/],
     [{ review: { outcome: 'not-converged' } }, /^review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 a\.mjs:3 Leftover \(when: /],
-    [{ review: { outcome: 'not-converged', round: 2 } }, /^warning: review has not converged after 2 rounds; .*gate.mjs preflight; 1 open/],
+    [{ review: { outcome: 'not-converged', round: 2 } }, /^review not-converged \(round 2 of 2\); fix and request the final recheck-only pass with gate\.mjs preflight; 1 open/],
     [{ review: { outcome: 'not-reviewed', round: null, reason: 'role failed' } }, /^not-reviewed: role failed; no round spent, request this head once more$/],
     // MONO-488: the work's own cause is named from the receipt; login is mentioned only for a login failure.
     [{ review: { outcome: 'not-reviewed', round: null, reason: 'role failed', repeated: true } }, /^blocked: not-reviewed twice in a row on this head \(review\); fix it \(a code fix is a new head\) or resume the worker with reviewRetry, without a task change: role failed$/],
@@ -494,7 +493,7 @@ test("preflight accepts only a v3 receipt with an accepted review, exact head/ba
       /^blocked: not-reviewed twice in a row on this head \(review: CLI login, malformed or incomplete reviewer answer\); check the login of the failed review role, then fix it \(a code fix is a new head\) or resume the worker with reviewRetry, without a task change: role failed/],
     [{ review: { outcome: 'not-reviewed', round: null, reason: 'role failed (timeout)', repeated: true, cause: 'environment', causes: ['timeout', 'host-slept'] } },
       /^blocked: not-reviewed twice in a row on this head \(environment: timeout, host-slept\); restore the environment \(host awake, load down, network, CLI login; an overloaded model or a rate limit: wait 1, 5, 15 minutes\) and resume the worker with reviewRetry, without a task change: role failed \(timeout\)$/],
-    [{ review: { outcome: 'refused', round: null, reason: 'needs-decision: review round limit reached' } }, /^warning: review threshold is 2 rounds; request a new collection with gate.mjs preflight$/],
+    [{ review: { outcome: 'refused', round: null, reason: 'review round limit reached (2 strict rounds + 1 recheck)' } }, /^review round limit reached \(2 strict rounds \+ 1 recheck\)$/],
     [{ verification: { exitCode: 1, sandbox: { mode: "workspace-write", probed: true } } }, /^verification failed/],
     [{ verification: { exitCode: null } }, /^worker verification missing on this head/],
     [{ verification: { exitCode: null }, workerVerification: { head, exitCode: 1 } }, /^worker verification missing on this head/],
@@ -821,16 +820,16 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         const ownerRemark = { id: 'IC_owner_4', source: 'owner', file: 'input.mjs', line: 1, title: 'Owner check four', body: 'Please handle four', urgent: false, head: second };
         const fourthWithOwner = { ...at(fourth), prRemarks: [ownerRemark] };
         const unpublished = call(fourthWithOwner); assert.equal(unpublished.status, 2, 'owner remark after clean still opens another round');
-        receipt = await round(fourthWithOwner, 0, /pass: review clean-with-successors .*successor candidates: must-file .*Second leftover.*warning: review has not converged after 2 rounds/);
+        receipt = await round(fourthWithOwner, 0, /pass: review clean-with-successors \(round 3 \(recheck-only\)\).*successor candidates: must-file .*Second leftover.*warning: review reached hard limit/);
         assert.equal(receipt.review.round, 3);
         assert.ok(reviewCalls(bin).length > calls);
-        const url = 'https://linear.app/darkdepot/issue/MONO-999/x#comment-2', launchContract = receipt.review.contractDigest;
+        const url = 'https://linear.app/darkdepot/issue/MONO-999/x#comment-2';
         recordTaskChange(path.dirname(pinsFile), url, `Изменение задачи: ${url}\nNarrow: only input.mjs.`);
-        const fifth = commit('export const five = 5;\n');
-        receipt = await round(at(fifth), 0, /pass: review clean-with-successors .*warning:/);
-        assert.equal(receipt.review.round, 4);
-        assert.notEqual(receipt.review.contractDigest, launchContract);
-        assert.equal(receipt.review.contractDigest, digest(`# MONO-999\n\nFixture task contract.\n\n\n## Изменение задачи 1 (${url})\nИзменение задачи: ${url}\nNarrow: only input.mjs.`), 'the reviewer reads the task change with the Issue');
+        const fifth = commit('export const five = 5;\n'), callsAtCap = reviewCalls(bin).length;
+        const refusedFourth = call(at(fifth));
+        assert.equal(refusedFourth.status, 1, 'round 4 is impossible even after a task change');
+        assert.match(refusedFourth.stdout, /review round limit reached \(2 strict rounds \+ 1 recheck\)/);
+        assert.equal(reviewCalls(bin).length, callsAtCap, 'round 4 spends zero LLM calls');
         git('checkout', '-q', second);
         const stale = call(withRemarks(at(second))); assert.equal(stale.status, 1, 'a clean round from before the task change no longer counts');
         assert.match(stale.stdout, /the task changed after this review round/);
@@ -1156,8 +1155,8 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.equal(reviewers(), before, 'clean head stays final without another task change or qualifying trigger');
         changeTask(2); before = reviewers();
         setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Fast pass', title: 'Fast pass', weight: 'P1' })] });
-        await round(at(afterChange, 2), 1, /fail: review not-converged \(round 3\); fix, run the full verification/);
-        assert.equal(reviewers() - before, 1, 'a further task change gets a fast-path round in the same attempt');
+        await round(at(afterChange, 2), 0, /pass: review clean-with-successors \(round 3 \(recheck-only\)\).*must-file P1 input\.mjs:1 Fast pass/);
+        assert.equal(reviewers() - before, 1, 'round 3 runs recheck-only and moves new findings to Triage without blocking');
         const fresh =() => { for (const name of fs.readdirSync(path.join(evidence, 'history'))) fs.unlinkSync(path.join(evidence, 'history', name)); };
         // MONO-512: the fast path never calls the checker. A P2 the reviewer reports leaves as a successor candidate on
         // the clean head; chasing it on another commit is refused while P1 stands and blocks the round.
@@ -1169,46 +1168,11 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         fresh(); setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Serious', title: 'Serious', weight: 'P1' })] });
         await round(at(commit('export const serious = 1;\n')), 1, /fail: review not-converged \(round 1 of 1\); fix, run the full verification.*1 open: P1 input\.mjs:1 Serious/);
         assert.equal(checkers(), checked, 'no checker on the fast path');
-        // PR-590 regression #1 + sticky proof: standard-risk P1 gate-bypass with concrete repro stays strict across weak repeats ("n/a") and comment-only commits on both new and old receipts without bypassRepro.
-        for (const oldReceipt of [false, true]) {
-          fresh();
-          const bypass = reviewFinding('input.mjs', { class: 'gate-bypass', anchor: `canMerge(null) ${oldReceipt}`, title: 'canMerge(null) merges unreviewed head', weight: 'P1', danger: true, trigger: 'null', evidence: 'canMerge(null) === true lets unreviewed code merge' });
-          setReview(bin, { findings: [bypass] });
-          const bypassHead = commit(`export const canMerge_${oldReceipt ? 'old' : 'new'} = x => x === null;\n`);
-          let bypassReceipt = await round(at(bypassHead), 1, /fail: review not-converged \(round 1 of 1\).*P1 input\.mjs:1 canMerge\(null\)/);
-          assert.equal(bypassReceipt.review.record.findings[0].dangerCase, 'gate-bypass');
-          assert.equal(checkers(), checked, 'standard risk still skips the checker');
-          if (oldReceipt) {
-            // Strip bypassRepro from the stored R1 history receipt to simulate upgrading from an old receipt.
-            for (const name of fs.readdirSync(path.join(evidence, 'history'))) {
-              const p = path.join(evidence, 'history', name), doc = JSON.parse(fs.readFileSync(p, 'utf8'));
-              for (const item of doc.receipt?.review?.record?.findings ?? []) delete item.bypassRepro;
-              fs.writeFileSync(p, JSON.stringify(doc));
-            }
-          }
-          // R2: reviewer repeats the same P1 with weak evidence "n/a" on a comment-only commit.
-          setReview(bin, { findings: [{ ...bypass, evidence: 'n/a' }] });
-          const beforeR2 = reviewers();
-          const comment1 = commit(`// comment 1 (${oldReceipt})\n`);
-          bypassReceipt = await round(at(comment1), 1, /fail: review not-converged \(round 2\).*P1 input\.mjs:1 canMerge\(null\)/);
-          assert.equal(reviewers(), beforeR2 + 1, `oldReceipt=${oldReceipt}: R2 re-reviews instead of workerFixed clean`);
-          assert.equal(bypassReceipt.review.spent, true);
-          assert.equal(bypassReceipt.review.record.findings[0].evidence, bypass.evidence, `oldReceipt=${oldReceipt}: R1 repro stays sticky`);
-          // R3: next comment-only commit + green verification MUST still re-review (never pass clean via workerFixed).
-          const beforeR3 = reviewers();
-          const comment2 = commit(`// comment 2 (${oldReceipt})\n`);
-          await round(at(comment2), 1, /fail: review not-converged \(round 3\).*P1 input\.mjs:1 canMerge\(null\)/);
-          assert.equal(reviewers(), beforeR3 + 1, `oldReceipt=${oldReceipt}: R3 still re-reviews after R2 weak restatement`);
-          // Real fix closes the bypass and passes clean.
-          setReview(bin, { findings: [] });
-          const fixedBypass = commit(`export const canMergeFixed_${oldReceipt ? 'old' : 'new'} = x => x !== null;\n`);
-          await round(at(fixedBypass), 0, /pass: review clean \(round 4\) and verification verified on head/);
-        }
         return;
       }
       if (fixture.mode === 'review-limit') {
-        // MONO-512: two rounds per attempt on the strict path and no extra round. After the second not-converged round the
-        // line names the MONO-505 exits; a third head is refused with them and no role runs.
+        // MONO-1075: hard limit, no exceptions — 2 strict rounds, then 1 recheck-only pass (cannot open new blockers),
+        // then merge (remaining/new items go to one Triage issue); round 4 is impossible (0 LLM calls).
         const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
         const commit = text => { fs.appendFileSync(path.join(repo, 'input.mjs'), text); git('add', 'input.mjs'); git(...author, 'commit', '-m', text.trim()); return git('rev-parse', 'HEAD'); };
         const at = (tip, n = 1) => ({ ...request, head: tip, collectionId: `preflight-collect:${tip}:${n}`, workerVerification: { head: tip, exitCode: 0 } });
@@ -1223,11 +1187,21 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         let receipt = await round(at(commit('export const one = 1;\n')), 1, /fail: review not-converged \(round 1 of 2\)/);
         // MONO-505: the collection measures the change against the base; a small one is not oversized.
         assert.ok(receipt.size.lines > 0 && receipt.size.files > 0 && receipt.size.taskChanges === 0 && receipt.size.oversized === false, JSON.stringify(receipt.size));
-        receipt = await round(at(commit('export const two = 2;\n')), 1, /fail: warning: review has not converged after 2 rounds.*gate.mjs preflight.*P1 input\.mjs:1 Leftover/);
+        receipt = await round(at(commit('export const two = 2;\n')), 1, /fail: review not-converged \(round 2 of 2\); fix and request the final recheck-only pass with gate\.mjs preflight.*P1 input\.mjs:1 Leftover/);
+        // Round 3 is recheck-only: even with open P1 data finding + brand-new P0 security finding, it converges for merge!
+        const newP0 = reviewFinding('input.mjs', { class: 'security', anchor: 'brand-new', title: 'New security finding on recheck', weight: 'P0', danger: true });
+        setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Leftover', title: 'Leftover' }), newP0], verdict: dangerous });
         const third = commit('export const three = 3;\n'), calls = reviewers();
-        receipt = await round(at(third), 1, /fail: warning: review has not converged after 2 rounds.*round 3.*P1 input\.mjs:1 Leftover/);
-        assert.equal(receipt.review.outcome, 'not-converged');
-        assert.equal(reviewers() - calls, 1, 'the dangerous finding keeps the merge blocked and gets a third round');
+        receipt = await round(at(third), 0, /pass: review clean-with-successors \(round 3 \(recheck-only\)\).*must-file P1 input\.mjs:1 Leftover.*must-file P0 input\.mjs:1 New security finding on recheck/);
+        assert.equal(receipt.review.outcome, 'clean-with-successors');
+        assert.equal(receipt.review.record.round.scope, 'recheck-only');
+        assert.equal(reviewers() - calls, 1, 'round 3 runs the single recheck-only pass');
+        // Round 4 is impossible: refused with 0 LLM calls.
+        const fourth = commit('export const four = 4;\n'), callsBeforeFourth = reviewers();
+        const refused = call(at(fourth));
+        assert.equal(refused.status, 1);
+        assert.match(refused.stdout, /clean head .* is final on this contract/);
+        assert.equal(reviewers(), callsBeforeFourth, 'round 4 spends zero LLM calls');
         return;
       }
       let expectedField = null, expectedValue = null, expectedStatus = 2;
@@ -2185,24 +2159,20 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   assert.equal(comments.length, 6);
 });
 
-test('MONO-623: the second round sends unclassified P1 and out-of-contract findings to successors', () => {
+test('MONO-623/MONO-1075: hard cap at round 3 sends all remaining findings to successors with no dangerous-findings exception', () => {
   const findings = [reviewed({ weight: 'P1', danger: null, outOfContract: true }), reviewed({ key: 'k2', riskRaised: true, dangerCase: 'readiness' })];
   const record = { outcome: 'not-converged', findings };
   assert.equal(roundOutcome(record, 1, true).outcome, 'not-converged');
-  const decision = roundOutcome(record, 2, true);
+  assert.equal(roundOutcome(record, 2, true).outcome, 'clean-with-successors');
+  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [...findings, reviewed({ key: 'k3', weight: 'P1' })] }, 2, true).outcome, 'not-converged');
+  const decision = roundOutcome(record, 3, true);
   assert.equal(decision.outcome, 'clean-with-successors');
   assert.deepEqual(decision.successors.map(item => item.key), ['k1', 'k2']);
-  for (const dangerCase of ['data', 'security']) {
+  for (const dangerCase of ['data', 'security', 'gate-bypass']) {
     for (const origin of ['introduced', 'pre-existing']) {
-      const open = [...findings, reviewed({ key: 'k3', dangerCase, origin })];
-      assert.equal(roundOutcome({ ...record, findings: open }, 3, true).outcome, 'not-converged');
+      const open = [...findings, reviewed({ key: 'k3', weight: 'P1', danger: true, dangerCase, origin })];
+      assert.equal(roundOutcome({ ...record, findings: open }, 3, true).outcome, 'clean-with-successors');
     }
-  }
-  for (const origin of ['introduced', 'pre-existing']) {
-    const unverified = [...findings, reviewed({ key: 'k3', dangerCase: 'gate-bypass', origin })];
-    assert.equal(roundOutcome({ ...record, findings: unverified }, 3, true).outcome, 'clean-with-successors');
-    const verified = [...findings, reviewed({ key: 'k3', weight: 'P1', danger: true, dangerCase: 'gate-bypass', origin, trigger: 'worker writes checkout', bypassRepro: 'rewrite /tmp checkout before verify exits -> forged pass receipt' })];
-    assert.equal(roundOutcome({ ...record, findings: verified }, 3, true).outcome, 'not-converged');
   }
 });
 
@@ -2991,8 +2961,8 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
   assert.match(r2.checked.stdout, /successor candidates: must-file P2 input\.mjs:1 P2 edge case on one/);
   assert.equal(r2.receipt.review.record.findings.some(finding => finding.source === 'ci' || /^ci /.test(finding.anchor ?? '')), false, 'stale green CI finding was dropped');
 
-  // Unprompted new commit after clean-with-successors is frozen; a qualifying reason (e.g. owner/urgent remark) opens round 3,
-  // where a dangerous finding (security) still forces another round past round 2.
+  // Unprompted new commit after clean-with-successors is frozen; an owner remark opens round 3 (recheck-only),
+  // where a new security finding CANNOT open a new blocker and moves into Triage instead of opening round 4.
   const head3 = commit('export const three = 3;\n', 'third edit');
   const secFinding = reviewFinding('input.mjs', { anchor: 'three', title: 'Missing auth check', weight: 'P1', danger: true });
   setReview(bin, { findings: [secFinding], verdict: reviewVerdict({ outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'security', dangerReason: 'allows bypass', closed: false }) });
@@ -3000,9 +2970,9 @@ console.log(JSON.stringify({ data: { repository: { object: { statusCheckRollup: 
   assert.equal(r3Frozen.collected.status, 1, r3Frozen.collected.stdout + r3Frozen.collected.stderr);
   assert.match(r3Frozen.collected.stdout, /clean head .* is final on this contract/);
   const r3 = runPreflight(2, a2, head3, 2, { prRemarks: [{ id: 'owner:auth', source: 'owner', file: 'input.mjs', line: 1, title: 'Check auth', body: 'Verify auth check', urgent: false, head: head2 }] });
-  assert.equal(r3.collected.status, 1, r3.collected.stdout + r3.collected.stderr);
-  assert.match(r3.collected.stdout, /gate preflight: fail: warning: review has not converged after 2 rounds; review not-converged \(round 3 \(advisory threshold 2\)\)/);
-  assert.match(r3.collected.stdout, /Missing auth check/);
+  assert.equal(r3.collected.status, 0, r3.collected.stdout + r3.collected.stderr);
+  assert.match(r3.collected.stdout, /gate preflight: pass: review clean-with-successors \(round 3 \(recheck-only\)\)/);
+  assert.match(r3.collected.stdout, /must-file P1 input\.mjs:1 Missing auth check/);
 
   // Rewritten branch on attempt 3: earlier attempts' rounds do not carry; first full read is round 1 with a single reviewer pass.
   const a3 = setupAttempt(3);
@@ -3139,7 +3109,7 @@ test('MONO-931 replay: clean is final for its head; only dangerous findings, red
     const hNit = commit(`export const ${label} = 1;\n`);
     const refused = call(at(hNit, 1, [...carried, p2Extra]));
     assert.equal(refused.status, 1, `${label} must stop after clean`);
-    assert.match(refused.stdout, /clean head .* is final on this contract; only a dangerous finding \(data, security\), a red CI check, or an owner remark may open another review round; record anything else as a successor issue note/);
+    assert.match(refused.stdout, /clean head .* is final on this contract; within the hard limit \(2 strict rounds \+ 1 recheck\) only an unsettled urgent remark, a red CI check, or an owner remark may open another review round; record anything else in one Triage issue/);
     // Direct collect:true must also refuse without spending a review round.
     for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
     admitRound(root, issue, 1, at(hNit, 1, [...carried, p2Extra]));
@@ -3149,30 +3119,23 @@ test('MONO-931 replay: clean is final for its head; only dangerous findings, red
   }
   assert.equal(reviewCalls(bin).length, callsBeforeFreeze, 'post-clean nitpicks spend zero LLM calls');
 
-  // Dangerous finding (security) after clean STILL forces a round, and an open security finding forces the follow-up round.
+  // Hard cap reached (3 rounds spent): even a P1 security remark or owner remark CANNOT open round 4 (0 LLM calls).
   const hSec1 = commit('export const fixSec1 = () => true;\n');
   const secRemark = { id: 'PRRT_sec_1', source: 'bot', file: 'input.mjs', line: 1, title: 'P1 security: auth bypass', body: 'P1: security bypass', urgent: true, head: h3 };
-  setReview(bin, {
-    findings: [reviewFinding('input.mjs', { anchor: 'fixSec1', title: 'Auth bypass still open', weight: 'P1', danger: true })],
-    verdict: reviewVerdict({ outcome: 'confirmed', weight: 'P1', danger: true, dangerCase: 'security', dangerReason: 'Allows unauthorized access.', closed: false }),
-  });
-  const rSec1 = runRound(at(hSec1, 1, [secRemark]), 1);
-  assert.equal(rSec1.review.outcome, 'not-converged');
-  const hSec2 = commit('export const fixSec2 = () => true;\n');
-  setReview(bin, { findings: [], verdict: reviewVerdict({ outcome: 'rejected', closed: true }) });
-  const rSec2 = runRound(at(hSec2), 0);
-  assert.equal(rSec2.review.outcome, 'clean');
-
-  // Owner remark after clean ALSO forces a round.
+  const refusedSec = call(at(hSec1, 1, [secRemark]));
+  assert.equal(refusedSec.status, 1, 'round 4 refused even for P1 security remark');
+  assert.match(refusedSec.stdout, /clean head .* is final on this contract/);
   const hOwner = commit('export const fixOwner = () => true;\n');
-  const ownerRemark = { id: 'IC_owner_1', source: 'owner', file: 'input.mjs', line: 1, title: 'Owner instruction', body: 'Adjust error text', urgent: false, head: hSec2 };
-  const rOwner = runRound(at(hOwner, 1, [ownerRemark]), 0);
-  assert.equal(rOwner.review.outcome, 'clean');
+  const ownerRemark = { id: 'IC_owner_1', source: 'owner', file: 'input.mjs', line: 1, title: 'Owner instruction', body: 'Adjust error text', urgent: false, head: h3 };
+  const refusedOwner = call(at(hOwner, 1, [ownerRemark]));
+  assert.equal(refusedOwner.status, 1, 'round 4 refused even for owner remark');
+  assert.equal(reviewCalls(bin).length, callsBeforeFreeze, 'no 4th round may call LLM');
 
-  // Pure helper checks: data danger finding and red CI open rounds; clean base change clears freeze.
+  // Pure helper checks (within cap, 1 spent receipt): leftover data finding no longer lifts freeze; red CI and owner remarks still lift freeze within cap.
   const baseSha = r1.base, contractDigest = r1.review.contractDigest;
-  assert.equal(postCleanReason({ receipts: [r1], base: baseSha, contractDigest, record: { findings: [{ status: 'confirmed', dangerCase: 'data' }] } }).reason, 'dangerous-finding');
+  assert.equal(postCleanReason({ receipts: [r1], base: baseSha, contractDigest, record: { findings: [{ status: 'confirmed', dangerCase: 'data' }] } }).reason, 'frozen');
   assert.equal(postCleanReason({ receipts: [r1], base: baseSha, contractDigest, prRemarks: [{ id: 'ci:validate', source: 'ci', file: '(pr)', line: 1, title: 'CI failed', body: 'validate: FAILURE', urgent: false, head: h1 }] }).reason, 'red-ci');
+  assert.equal(postCleanReason({ receipts: [r1], base: baseSha, contractDigest, prRemarks: [{ id: 'IC_owner_2', source: 'owner', file: 'input.mjs', line: 1, title: 'Owner note', body: 'Fix wording', urgent: false, head: h1 }] }).reason, 'owner-remark');
   assert.equal(postCleanFreeze({ receipts: [r1], head: 'f'.repeat(40), base: 'e'.repeat(40), contractDigest }), null, 'a moved base is not frozen by an older base');
 });
 
@@ -3347,22 +3310,19 @@ test('PR 591 regression 3: reverted owner requirement on a later CI commit is no
     return { col, receipt: JSON.parse(fs.readFileSync(path.join(evidence, `${req.head}.json`), 'utf8')).receipt };
   };
 
-  // 1. Initial clean head.
+  // 1. Initial commit + owner requirement accepted cleanly on h2 (round 1).
   const h1 = writeAndCommit('export const base = 1;\n', 'initial');
-  setReview(bin, { findings: [] });
-  assert.equal(collect(at(h1), 0).receipt.review.outcome, 'clean');
-
-  // 2. Owner requirement accepted on h2.
   const ownerRemark = { id: 'IC_owner_guard', source: 'owner', file: 'input.mjs', line: 1, title: 'Keep guardAuth', body: 'Do not remove guardAuth', urgent: false, head: h1 };
   const h2 = writeAndCommit('export const base = 1;\nexport const guardAuth = true;\n', 'add owner guard');
+  setReview(bin, { findings: [] });
   assert.equal(collect(at(h2, 1, [ownerRemark]), 0).receipt.review.outcome, 'clean');
 
-  // 3. Later CI commit reverts guardAuth and repeats the original prRemarks -> reviewer sees ownerRemark and blocks.
+  // 2. Later CI commit reverts guardAuth and repeats the original prRemarks (round 2) -> reviewer sees ownerRemark and blocks.
   const ciRemark = { id: 'ci:validate', source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: validate', body: 'validate: FAILURE', urgent: false, head: h2 };
   const h3 = writeAndCommit('export const base = 1;\nexport const ciFix = true;\n', 'ci commit accidentally reverts owner guard');
-  const r3 = collect(at(h3, 1, [ownerRemark, ciRemark]), 1);
-  assert.equal(r3.receipt.review.outcome, 'not-converged');
-  assert.match(r3.col.stdout, /Keep guardAuth/);
+  const r2 = collect(at(h3, 1, [ownerRemark, ciRemark]), 1);
+  assert.equal(r2.receipt.review.outcome, 'not-converged');
+  assert.match(r2.col.stdout, /Keep guardAuth/);
   const lastSeen = JSON.parse(fs.readFileSync(seenOpenLog, 'utf8').trim().split('\n').at(-1));
   assert.ok(lastSeen.open.includes('owner IC_owner_guard'), 'owner requirement was not hidden from reviewer');
 });
@@ -3434,41 +3394,38 @@ test('PR 591 regression 4: verified Greptile P1 fix stays checked (unchecked: fa
       { shipBotMode: 'on-demand', botOutcome: 'ответил' }, verified));
   };
 
-  // 1. Initial clean head.
+  // 1. Initial head + urgent Greptile P1 verified fixed on h2 (round 1, status: closed, unchecked: false).
   const h1 = commit('export const init = 1;\n');
   setReview(bin, { findings: [], verdict: reviewVerdict({ outcome: 'rejected', closed: true }) });
-  assert.equal(collect(at(h1), 0).review.outcome, 'clean');
-
-  // 2. Urgent Greptile P1 verified fixed on h2 (status: closed, unchecked: false).
   const remarkAt = new Date(Date.now() - 5_000).toISOString();
   const greptileComment = { user: { login: 'greptile-apps[bot]' }, id: 'PRRT_p1_confirm', body: 'P1: null deref on empty payload', head: h1, updatedAt: remarkAt };
   const urgentBot = { id: greptileComment.id, source: 'bot', file: 'input.mjs', line: 1, title: 'P1: null deref', body: greptileComment.body, urgent: true, head: h1 };
   const h2 = commit('export const fixNullDeref = x => x ?? null;\n');
-  const r2 = collect(at(h2, 1, [urgentBot]), 0);
-  assert.equal(r2.review.outcome, 'clean');
-  const f2 = r2.review.record.findings.find(item => item.anchor === `bot ${urgentBot.id}`);
-  assert.deepEqual([f2?.status, f2?.unchecked], ['closed', false]);
-  checkShipPasses(r2, h2, greptileComment);
+  const r1 = collect(at(h2, 1, [urgentBot]), 0);
+  assert.equal(r1.review.outcome, 'clean');
+  const f1 = r1.review.record.findings.find(item => item.anchor === `bot ${urgentBot.id}`);
+  assert.deepEqual([f1?.status, f1?.unchecked], ['closed', false]);
+  checkShipPasses(r1, h2, greptileComment);
 
-  // 3. Subsequent CI commit repeating [urgentBot, ciRemark] keeps unchecked: false and passes Ship (including repeat on same SHA).
+  // 2. Subsequent CI commit (round 2) repeating [urgentBot, ciRemark] keeps unchecked: false and passes Ship (including repeat on same SHA).
   const ciRemark1 = { id: 'ci:validate', source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: validate', body: 'validate: FAILURE', urgent: false, head: h2 };
   const h3 = commit('export const fixCi1 = true;\n');
-  const r3 = collect(at(h3, 1, [urgentBot, ciRemark1]), 0);
-  const f3 = r3.review.record.findings.find(item => item.anchor === `bot ${urgentBot.id}`);
-  assert.deepEqual([f3?.status, f3?.unchecked], ['closed', false], 'P1 must remain checked (unchecked: false) after CI commit');
-  checkShipPasses(r3, h3, greptileComment);
-  const r3Repeat = collect(at(h3, 2, [urgentBot, ciRemark1]), 0);
-  const f3Repeat = r3Repeat.review.record.findings.find(item => item.anchor === `bot ${urgentBot.id}`);
-  assert.deepEqual([f3Repeat?.status, f3Repeat?.unchecked], ['closed', false]);
-  checkShipPasses(r3Repeat, h3, greptileComment);
+  const r2 = collect(at(h3, 1, [urgentBot, ciRemark1]), 0);
+  const f2 = r2.review.record.findings.find(item => item.anchor === `bot ${urgentBot.id}`);
+  assert.deepEqual([f2?.status, f2?.unchecked], ['closed', false], 'P1 must remain checked (unchecked: false) after CI commit');
+  checkShipPasses(r2, h3, greptileComment);
+  const r2Repeat = collect(at(h3, 2, [urgentBot, ciRemark1]), 0);
+  const f2Repeat = r2Repeat.review.record.findings.find(item => item.anchor === `bot ${urgentBot.id}`);
+  assert.deepEqual([f2Repeat?.status, f2Repeat?.unchecked], ['closed', false]);
+  checkShipPasses(r2Repeat, h3, greptileComment);
 
-  // 4. Subsequent CI commit WITHOUT repeating urgentBot in prRemarks ALSO preserves unchecked: false and passes Ship.
+  // 3. Subsequent CI commit (round 3) WITHOUT repeating urgentBot in prRemarks ALSO preserves unchecked: false and passes Ship.
   const ciRemark2 = { id: 'ci:lint', source: 'ci', file: '(pr)', line: 1, title: 'CI check failed: lint', body: 'lint: FAILURE', urgent: false, head: h3 };
   const h4 = commit('export const fixCi2 = true;\n');
-  const r4 = collect(at(h4, 1, [ciRemark2]), 0);
-  const f4 = r4.review.record.findings.find(item => item.anchor === `bot ${urgentBot.id}`);
-  assert.deepEqual([f4?.status, f4?.unchecked], ['closed', false], 'P1 verified status carries across CI heads');
-  checkShipPasses(r4, h4, greptileComment);
+  const r3 = collect(at(h4, 1, [ciRemark2]), 0);
+  const f3 = r3.review.record.findings.find(item => item.anchor === `bot ${urgentBot.id}`);
+  assert.deepEqual([f3?.status, f3?.unchecked], ['closed', false], 'P1 verified status carries across CI heads');
+  checkShipPasses(r3, h4, greptileComment);
 });
 
 test('MONO-889: failed liveRun on clean head lifts postCleanFreeze so fix head runs a full round and re-freezes once clean', async t => {

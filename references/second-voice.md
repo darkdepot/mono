@@ -6,10 +6,14 @@ family of the content author. For a package this is the Handoff author. For an
 approval check it is the author of the exact version under review. In an
 owner-led stage with one model it is the family of the stage session.
 
-For [approval counterchecks](orchestration-stages.md#approval-countercheck), use at
-most two rounds. Use round two only to check first-round objections. Route new
-topics to open questions or a follow-up. The orchestrator records its reason
-and any remaining disagreement with the approval.
+For [approval counterchecks](orchestration-stages.md#approval-countercheck) and
+pre-write package review, count every round first with
+`node "<pack>/scripts/orchestrator/rounds.mjs" next --root "<orchestrator-root>" --subject "<project-uuid>:<stage|package>"`
+(hard limit: 2 rounds per subject; a new text version does not reset the count;
+round 3 refuses). Use round 2 only to check first-round objections or targeted
+blocker fixes; route new topics to open questions or a follow-up. After round 2
+with `block`, the stage lead decides and records the reason and reviewer
+disagreement (owner-list disputes go to the owner).
 
 Write the task and exact draft to a prompt file. Include needed source text or
 absolute paths into the product repo. Pass Linear material as text because the
@@ -36,8 +40,7 @@ running, wait for that command to finish.
 
 Pass the original stage start for package and page reviews, or the start of
 the approval for its countercheck. Keep it across rounds. Pass
-`--round <number> --round-limit 3` for package review and `--round <number>
---round-limit 2` for counterchecks. The task shows the helper's UTC start and
+`--round <number> --round-limit 2` for both package review and counterchecks. The task shows the helper's UTC start and
 600-second limit, time since the case started and «попытки нет». For a delivery
 helper pass its context using `--delivery-root` and `--delivery-issue` as well.
 For a custom catalog pass the installer's registered absolute `--products-root DIR` or
@@ -58,14 +61,10 @@ visible line «противовес той же семьи» in the stage docume
 comment or package record, as directed by the stage. Confirm the line during
 read-back.
 
-For a mandatory approval countercheck, a missing conclusion holds approval.
-If disagreement remains after a second `block`, the orchestrator decides and
-records the reason and the reviewer's disagreement in the approval comment.
-
-For mandatory pre-write package review, a missing conclusion or blocker holds
-the write. Send the corrected draft and blocker disposition to a fresh Second
-Voice session within the package review limits. Proceed once its conclusion on
-the corrected version is `approve`.
+For a mandatory approval countercheck or pre-write package review, a missing
+conclusion holds approval or the write. After round 2 with `block`, the stage
+lead decides and records the reason and the reviewer's disagreement (owner-list
+disputes go to the owner).
 
 For advisory checks, identify the check as advisory in the stage record and
 explain how each blocker was addressed or remains a limit on the recommendation.

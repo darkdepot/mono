@@ -585,38 +585,28 @@ cores rounded down (at least one), in that order. The wait is
 outside the role timer and the gate's stuck ceiling and never yields `not-reviewed`.
 
 The worker fixes open findings and requests the next round. Review blocks merge
-only on real defects that happen in normal operation (data loss or corruption,
-wrong result, security hole, or a demonstrable gate bypass). Rare and exotic
-edge cases never block: the reviewer first runs the «это точно нужно, это не
-усложнение ради гипотетики?» self-check; surviving items go to «В отдельную
-задачу» (with Linear access the reviewer checks duplicates and files Triage
-Issues directly with scenario, PR link, and «Почему нужно»; in the read-only
-collector sandbox, `separateIssues` with `whyNeeded` pass as non-blocking
-`must-file` successors for automatic Triage filing without manual work, while
-dangerous or P0/P1 items placed there are promoted back to blockers). At Triage
-review, the agent decides again whether each issue is needed. «Можно проще»
-(`simplifications`) notes noticeable simplifications without losing behavior and
-never blocks (the implementer decides). The strict path's
-`ROUND_LIMIT` warns after two rounds. The fast path spends one round per
-contract plus checked rounds for urgent managed on-demand bot remarks. It verifies
-subsequent fixes on the host when pinned. First `clean`/`clean-with-successors`
-is final for its head on the current base and contract: a new round runs only for
-a dangerous finding (`data`, `security`, or unsettled urgent remark), a red CI
-check, or an owner remark; anything else becomes a successor note. A task change
-permits a new fast-path round even on the same head. A blocking finding gets a
-checked fix. Recheck rounds (`fixes-and-open-findings`) check only prior blockers
-and whether fixes broke adjacent behavior (never rechecking `separateIssues` or
-`simplifications`, and not hunting for new topics), plus the
-files named in a task change and reviewed files rewritten by more than half.
-An unchanged head and contract reuse the round. `not-reviewed` spends nothing.
-A new attempt on the same branch and risk carries the findings, last reviewed
-head and spent round count. The same verified receipt governs green Ship.
+only on reachable breakage in normal operation: user-visible failure (crash or
+wrong result), data loss or corruption, or a security hole. "Could be stricter",
+missing edge-case tests, incomplete coverage, and requests for new restrictions
+or checks never block; surviving "later" items (`separateIssues`, after the
+«это точно нужно, это не усложнение ради гипотетики?» self-check) and
+«Можно проще» (`simplifications`) never block.
 
-An open `security`, `data` or reproduced P0/P1 `gate-bypass` finding (letting
-unreviewed/failing code reach merge or a worker forge evidence; unverified
-`gate-bypass` reclassifies as ordinary, while a confirmed or unchecked reproduced
-bypass stays strict until fixed) holds work in and outside the task. Fix and request `gate.mjs preflight` in the same attempt. Repair a red
-verification and repeat `gate.mjs preflight` on the repaired head.
+Hard limit, no exceptions: 2 strict rounds across attempts, then 1 recheck-only
+pass of the fixes (`recheck-only`, cannot open new blockers), then merge.
+Anything remaining or new goes into one Triage issue per PR. The fast path
+spends one round per contract plus checked rounds for urgent managed on-demand
+bot remarks within the same hard cap, then verifies fixes on the host when
+pinned. First `clean`/`clean-with-successors` is final for its head on the
+current base and contract: within the hard cap, only an unsettled urgent remark,
+red CI, or owner remark opens another round; at the cap clean is final with no
+exceptions. Round 2 (`fixes-and-open-findings`) checks only prior blockers and
+fix breakage (plus task-change files and >50% rewritten files); round 3
+(`recheck-only`) checks only whether round 2's blockers are fixed and demotes
+any new finding to a non-blocking Triage item. An unchanged head and contract
+reuse the round; `not-reviewed` spends nothing. A new attempt on the same branch
+and risk carries findings, last reviewed head, and spent round count. Repair a
+red verification and repeat `gate.mjs preflight` on the repaired head.
 
 Parks:
 - blocked, `not-reviewed twice in a row on this head (environment: …)`: restore
@@ -637,16 +627,13 @@ Parks:
   the same head with `reviewRetry: true` as above. A collection again on the same
   head is never a task change: it would change the contract for nothing.
 
-`clean-with-successors` passes. After the second strict round (counted across
-attempts of the issue) every open non-dangerous finding is a required successor,
-including serious findings and ones outside the task. File serious findings of
-the task first. Open CI-sourced findings whose check is green on the current
-head are dropped before convergence is judged. A raised risk is a warning. After
-merge the task's Linear writer files the `must-file` entries of one PR as at
-most two Triage Issues of the product's team, never one Issue per entry:
-findings that reopen a money, security or data guard in one Issue with high
-priority, the rest as a list in one Issue; each row names its finding key and
-place, and both Issues are read back.
+`clean-with-successors` passes. On the recheck-only pass (round 3, across
+attempts of the issue) every remaining or new finding moves to required
+successors with no exceptions; open CI-sourced findings whose check is green on
+the current head are dropped before convergence is judged. A raised risk is a
+warning. After merge the task's Linear writer files all `must-file` entries of
+one PR into one Triage Issue of the product's team, listing serious findings
+first with each row naming its finding key and place, and reads the Issue back.
 
 ### Live run
 

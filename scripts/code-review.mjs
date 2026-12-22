@@ -13,7 +13,7 @@ import { acquireHostSlot, SLOT_POLL_MS } from './host-slots.mjs';
 import { CODEX_REVIEW_TOOL_OVERRIDES, decodeChildBytes, seedCodexModelCache, writeCodexReviewCatalog } from './codex-review-tools.mjs';
 
 import { namesRemark } from './pr-publications.mjs';
-import { ROUND_LIMIT, helperTiming } from './timing.mjs';
+import { ROUND_LIMIT, RECHECK_ROUND, helperTiming } from './timing.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { assertDirectLaunchAllowed } from './workbench-holders.mjs';
 
@@ -21,41 +21,11 @@ export const DANGER_CASES = ['data', 'security', 'gate-bypass', 'gate-stall', 's
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const requireValue = (ok, message) => { if (!ok) throw new Error(message); };
-export const ALWAYS_STRICT_DANGER = ['data', 'security'];
-export const STRICT_DANGER = ['data', 'security', 'gate-bypass'];
 const reproText = value => text(value) && !/^(?:none|n\/a|na|нет|-+)$/i.test(value.trim());
-const hasReviewerBypassRepro = finding => text(finding?.trigger) && (reproText(finding?.evidence) || reproText(finding?.bypassRepro));
-const hasCheckedBypassProof = finding => text(finding?.trigger) && (
-  Object.hasOwn(finding, 'bypassRepro')
-    ? reproText(finding.bypassRepro)
-    : reproText(finding?.dangerReason)
-);
-const recordedBypassProof = finding => {
-  if (!finding) return '';
-  if (reproText(finding.bypassRepro)) return finding.bypassRepro;
-  if (finding.unchecked === true && reproText(finding.evidence)) return finding.evidence;
-  if (finding.unchecked !== true && !Object.hasOwn(finding, 'bypassRepro') && reproText(finding.dangerReason)) return finding.dangerReason;
-  return '';
-};
-const bypassProofOf = finding => finding?.unchecked === true ? hasReviewerBypassRepro(finding) : hasCheckedBypassProof(finding);
-const confirmedBypass = finding => finding?.dangerCase === 'gate-bypass' &&
-  finding.danger !== false &&
-  (finding.unchecked === true || finding.checkerDanger !== false) &&
-  ['P0', 'P1'].includes(finding.weight) &&
-  finding.outcome === 'confirmed' &&
-  bypassProofOf(finding);
-const retainedBypass = finding => finding?.dangerCase === 'gate-bypass' &&
-  finding.danger !== false &&
-  (finding.bypassRetained === true || (finding.rejectionUnproven === true && !Object.hasOwn(finding, 'bypassRepro'))) &&
-  ['P0', 'P1'].includes(finding.gateWeight ?? finding.weight) &&
-  bypassProofOf(finding);
-export const verifiedGateBypass = finding => confirmedBypass(finding) || retainedBypass(finding);
 const maximumDanger = (...values) => values.includes(true) ? true : values.some(value => value !== false) ? null : false;
-// The strict path starts advising after two rounds. The fast path spends one round per contract.
-export { ROUND_LIMIT };
-export const blocksReviewLanding = finding => ALWAYS_STRICT_DANGER.includes(finding.dangerCase) ||
-  verifiedGateBypass(finding) ||
-  (finding.class === 'pr-remark' && ['owner', 'ci'].includes(finding.source));
+// Hard limit, no exceptions: ROUND_LIMIT (2) strict rounds + 1 recheck-only pass (RECHECK_ROUND = 3).
+export { ROUND_LIMIT, RECHECK_ROUND };
+export const isOwnerOrCiRemark = finding => finding?.class === 'pr-remark' && ['owner', 'ci'].includes(finding.source);
 const WEIGHTS = ['P0', 'P1', 'P2', 'P3'];
 const heaviest = (...weights) => weights.filter(weight => WEIGHTS.includes(weight)).sort()[0];
 // MONO-512 merge rules: the weight that gates (checker or not, blocking or not) is the heaviest any report or check gave,
@@ -1122,9 +1092,10 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
   try {
     requireValue(path.isAbsolute(worktree ?? '') && /^[a-f0-9]{40}$/.test(head) && /^[a-f0-9]{40}$/.test(base) && text(contract), 'absolute worktree, immutable head/base and task contract required');
     requireValue(['tiny', 'standard', 'deep', 'risky', 'riskyCritical'].includes(risk), 'unknown risk class');
-    // Keep the request field compatible. It now names the advisory threshold.
     const roundLimit = input.roundLimit === undefined ? ROUND_LIMIT : input.roundLimit;
     requireValue(roundLimit === ROUND_LIMIT, `invalid round limit: ${ROUND_LIMIT}`);
+    requireValue(number <= RECHECK_ROUND, `review round limit exceeded: max ${ROUND_LIMIT} strict rounds + 1 recheck-only pass`);
+    const recheckOnly = number > ROUND_LIMIT;
     const contractDigest = digest(contract);
     const setupPolicy = gitReadPolicy(worktree);
     const setupGit = (args, extraEnv = {}, raw = false, opts) => runPolicyGit(worktree, setupPolicy, args, extraEnv, raw, opts);
@@ -1280,7 +1251,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       return extra;
     };
     const defaultBinary = fitReviewBinary(0, Infinity);
-    const context = { worktree: exported.root, symlinks: exported.symlinks, head, base, contract, rules, round: number, scope: narrow ? 'fixes-and-open-findings' : 'full', files, diff: view(scoped), ...(taskChange ? { taskChange } : {}), ...(ownFragment ? { ownFragment } : {}) };
+    const context = { worktree: exported.root, symlinks: exported.symlinks, head, base, contract, rules, round: number, scope: recheckOnly ? 'recheck-only' : narrow ? 'fixes-and-open-findings' : 'full', files, diff: view(scoped), ...(taskChange ? { taskChange } : {}), ...(ownFragment ? { ownFragment } : {}) };
     // MONO-494: every group carries the map of the whole change; reused lists the groups answered by an earlier collection.
     const map = changeMap(full.parts.filter(part => !binary.has(part.file)), [...binary]), reused = [];
     const limitFor = role => {
@@ -1327,8 +1298,10 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
         }
       }
     };
-    const open = record.findings.filter(finding => !['closed', 'rejected'].includes(finding.status) || savedDanger(finding) !== false || finding.outOfContract || finding.riskRaised || rejudge.has(finding.key));
-    // MONO-1027: recheck rounds verify only prior blockers, never rechecking non-blocking «В отдельную задачу» items.
+    const open = recheckOnly
+      ? record.findings.filter(finding => !['closed', 'rejected'].includes(finding.status))
+      : record.findings.filter(finding => !['closed', 'rejected'].includes(finding.status) || savedDanger(finding) !== false || finding.outOfContract || finding.riskRaised || rejudge.has(finding.key));
+    // Recheck rounds verify only prior blockers, never rechecking non-blocking «В отдельную задачу» items.
     const openBlockers = open.filter(finding => finding.section !== 'separate-issue');
     const openBlockerKeys = new Set(openBlockers.map(finding => finding.key));
     const found = [], covered = new Set(), simplifications = [], simplificationKeys = new Set();
@@ -1339,21 +1312,24 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     // MONO-494 review: coverage is counted per pass: the pass must cover every changed file from its own answers,
     // otherwise it gets one focused pass on the missing files, then the round is not-reviewed.
     const passCovers = [];
-    // Never allow a dangerous, P0/P1, or previously open blocking finding to be downgraded via separateIssues.
+    // During strict rounds, P0/P1 or already-open blockers cannot be downgraded via separateIssues.
     const isSeparateIssueSafe = item =>
-      !ALWAYS_STRICT_DANGER.includes(item.class) &&
-      item.class !== 'gate-bypass' &&
+      !['data', 'security'].includes(item.class) &&
       item.class !== 'pr-remark' &&
       item.danger === false &&
       ['P2', 'P3'].includes(item.weight ?? 'P1') &&
       !openBlockerKeys.has(item.key);
+    const demoteRecheckNew = item => ({ ...item, section: 'separate-issue', recheckNew: true, danger: false, whyNeeded: item.whyNeeded || item.title });
     const absorb = (result, sent, cover) => {
       const listed = new Set(result.reviewedFiles);
       result.reviewedFiles.forEach(file => { covered.add(file); cover.files.add(file); });
       sent.forEach(unit => { if (listed.has(unit.file)) { coveredUnits.add(unit); cover.units.add(unit); } });
-      found.push(...result.findings);
+      for (const item of result.findings) {
+        found.push(recheckOnly && !openBlockerKeys.has(item.key) ? demoteRecheckNew(item) : item);
+      }
       for (const item of result.separateIssues ?? []) {
-        if (isSeparateIssueSafe(item)) found.push({ ...item, section: 'separate-issue' });
+        if (recheckOnly && !openBlockerKeys.has(item.key)) found.push(demoteRecheckNew(item));
+        else if (isSeparateIssueSafe(item)) found.push({ ...item, section: 'separate-issue' });
         else { const { whyNeeded: _why, ...promoted } = item; found.push(promoted); }
       }
       for (const item of result.simplifications ?? []) {
@@ -1433,40 +1409,34 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     const reports = new Set(found), markOf = item => item?.reviewerOrigin ?? (reports.has(item) ? 'task' : undefined);
     for (const finding of [...open, ...found]) {
       const prior = byKey.get(finding.key), saved = merged.get(finding.key);
-      const dangerMaximum = maximumDanger(...[saved, prior].filter(Boolean).map(savedDanger), savedDanger(finding));
+      const isRecheckNew = recheckOnly && !openBlockerKeys.has(finding.key) && finding.section === 'separate-issue' && finding.recheckNew === true;
+      const dangerMaximum = isRecheckNew ? false : maximumDanger(...[saved, prior].filter(Boolean).map(savedDanger), savedDanger(finding));
       // A PR remark keeps its source when the reviewer reports it again (owner instructions stay blocking).
       const source = finding.source ?? prior?.source ?? saved?.source;
       // The heaviest weight the reviewer or a check gave stays; an unweighted report counts as P1.
       const present = [saved, prior, finding].filter(Boolean), weight = heaviest(...present.map(item => item.weight ?? 'P1'));
       const gateWeight = heaviest(...present.map(gateWeightOf)), marks = present.map(markOf);
       const reviewerOrigin = marks.includes('task') ? 'task' : marks.includes('preexisting') ? 'preexisting' : undefined;
-      // Carry forward the strongest recorded evidence while this finding is still open so a weaker repeat (e.g. "n/a") never erases an earlier repro.
       const openPrior = prior && !['closed', 'rejected'].includes(prior.status) ? prior : null;
       const openSaved = saved && !['closed', 'rejected'].includes(saved.status) ? saved : null;
       const evidence = [finding, openPrior, openSaved].map(item => item?.evidence).find(reproText) ?? finding.evidence;
-      const allSeparate = present.every(item => item.section === 'separate-issue') &&
+      const allSeparate = isRecheckNew || (present.every(item => item.section === 'separate-issue') &&
         dangerMaximum === false &&
-        !ALWAYS_STRICT_DANGER.includes(finding.class) &&
-        finding.class !== 'gate-bypass' &&
+        !['data', 'security'].includes(finding.class) &&
         finding.class !== 'pr-remark' &&
-        ['P2', 'P3'].includes(gateWeight);
+        ['P2', 'P3'].includes(gateWeight));
       const whyNeeded = allSeparate ? present.map(item => item.whyNeeded).find(text) : undefined;
-      const { section: _dropSection, whyNeeded: _dropWhy, ...cleanFinding } = finding;
-      byKey.set(finding.key, { ...cleanFinding, ...(allSeparate ? { section: 'separate-issue', ...(whyNeeded ? { whyNeeded } : {}) } : {}), evidence, ...(source ? { source } : {}), weight, gateWeight, ...(reviewerOrigin ? { reviewerOrigin } : {}), reviewerDanger: Object.hasOwn(finding, 'reviewerDanger') ? finding.reviewerDanger : finding.danger ?? null,
+      const { section: _dropSection, whyNeeded: _dropWhy, recheckNew: _dropRecheck, ...cleanFinding } = finding;
+      byKey.set(finding.key, { ...cleanFinding, ...(allSeparate ? { section: 'separate-issue', ...(whyNeeded ? { whyNeeded } : {}) } : {}), ...(isRecheckNew ? { recheckNew: true } : {}), evidence, ...(source ? { source } : {}), weight, gateWeight, ...(reviewerOrigin ? { reviewerOrigin } : {}), reviewerDanger: isRecheckNew ? false : Object.hasOwn(finding, 'reviewerDanger') ? finding.reviewerDanger : finding.danger ?? null,
         dangerMaximum, danger: dangerMaximum !== false });
     }
     const findings = [...byKey.values()];
-    // MONO-512: the checker rechecks only the P0/P1 findings (unweighted counts as P1) of a risky task; every other
-    // finding stands as the reviewer reported it (an open one closes when the reviewer stops reporting it), and the
-    // unchecked P2 and below leave as successors. A scope or risk objection a task change reopened goes back to the
-    // checker whatever its weight: only the checker may raise it again.
-    // Once routed to the checker a finding keeps needing it until the checker closes it: reviewer silence alone never does.
     const routed = finding => { const saved = merged.get(finding.key); return saved?.needsChecker === true && !['closed', 'rejected'].includes(saved.status); };
     const lateFix = finding => finding.class === 'pr-remark' && serious(finding) &&
       contract.split('\n\n## Изменение задачи ').slice(1).some(change => namesRemark(change, finding.anchor.split(' ').at(-1)));
-    const toCheck = findings.filter(finding => lateFix(finding) ||
+    const toCheck = findings.filter(finding => !finding.recheckNew && (lateFix(finding) ||
       (input.checkBotRemarks && finding.class === 'pr-remark' && finding.source === 'bot' && serious(finding)) ||
-      (risk.startsWith('risky') && (serious(finding) || routed(finding) || rejudge.has(finding.key))));
+      (risk.startsWith('risky') && (serious(finding) || routed(finding) || rejudge.has(finding.key)))));
     const evidencePolicy = gitReadPolicy(worktree);
     const existsAt = (revision, file, blobOnly = true) => runPolicyGit(worktree, evidencePolicy, ['ls-tree', '-z', revision, '--', file]).split('\0')
       .some(row => row.slice(row.indexOf('\t') + 1) === file && (!blobOnly || row.includes(' blob ')));
@@ -1517,78 +1487,47 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     const verdictOf = new Map(checker.verdicts.map(verdict => [verdict.key, verdict]));
     const asReported = finding => {
       const saved = merged.get(finding.key);
-      // MONO-1027: «В отдельную задачу» items are not sent to recheck rounds; preserve them as open successors.
+      if (finding.recheckNew) {
+        return { key: finding.key, outcome: 'confirmed', weight: finding.weight ?? 'P1',
+          danger: false, dangerCase: null, dangerReason: 'Новое замечание на перепроверке: перенесено в Triage без блокировки.',
+          mergeKey: finding.key, origin: finding.reviewerOrigin === 'preexisting' ? 'pre-existing' : 'introduced',
+          outOfContract: false, riskRaised: false, closed: false, newEvidence: false, codeQuote: '', unchecked: true,
+          reason: `В отдельную задачу (перепроверка): ${finding.whyNeeded ?? finding.title}` };
+      }
+      // «В отдельную задачу» items are not sent to recheck rounds; preserve them as open successors.
       const carriedSeparate = finding.section === 'separate-issue' && !reported.has(finding.key) && saved?.section === 'separate-issue';
       const gone = !reported.has(finding.key) && !carriedSeparate;
-      const openSaved = saved && !['closed', 'rejected'].includes(saved.status) ? saved : null;
-      // A serious task finding reported again reopens even without the checker.
       const reopen = !gone && serious(finding) && finding.reviewerOrigin !== 'preexisting';
-      const reviewerBypass = (finding.class === 'gate-bypass' || verifiedGateBypass(openSaved)) &&
-        serious(finding) && finding.danger !== false && hasReviewerBypassRepro(finding);
-      const dangerCase = ALWAYS_STRICT_DANGER.includes(finding.class) ? finding.class
-        : reviewerBypass ? 'gate-bypass' : null;
+      const dangerCase = DANGER_CASES.includes(finding.class) ? finding.class : null;
       return { key: finding.key, outcome: gone ? 'rejected' : 'confirmed', weight: finding.weight ?? 'P1',
         danger: dangerCase ? true : finding.reviewerDanger ?? null, dangerCase,
         dangerReason: 'Проверяющий не вызывался: опасность по отметке ревьюера.', mergeKey: finding.key,
         origin: finding.reviewerOrigin === 'preexisting' ? 'pre-existing' : finding.reviewerOrigin === 'task' ? 'introduced' : saved?.origin ?? 'introduced',
-        outOfContract: false, riskRaised: false, closed: gone, newEvidence: reopen, codeQuote: '', bypassRepro: '', unchecked: true,
+        outOfContract: false, riskRaised: false, closed: gone, newEvidence: reopen, codeQuote: '', unchecked: true,
         reason: gone ? 'Ревьюер больше не сообщает замечание; проверяющий не вызывался.'
           : finding.section === 'separate-issue' ? `В отдельную задачу: ${finding.whyNeeded ?? 'редкий крайний случай.'}`
           : 'Замечание ревьюера без перепроверки.' };
     };
-    const roundBypassByMerge = new Map();
-    for (const verdict of checker.verdicts) {
-      const finding = byKey.get(verdict.key);
-      if (verdict.dangerCase === 'gate-bypass' && verdict.outcome !== 'rejected' &&
-          verifiedGateBypass({ ...finding, ...verdict, checkerDanger: verdict.danger }) &&
-          verdict.mergeKey && !roundBypassByMerge.has(verdict.mergeKey)) {
-        roundBypassByMerge.set(verdict.mergeKey, verdict);
-      }
-    }
     const checked = [...checker.verdicts, ...findings.filter(finding => !verdictOf.has(finding.key)).map(asReported)].map(verdict => {
       const finding = byKey.get(verdict.key), saved = merged.get(verdict.key);
-      const openSaved = saved && !['closed', 'rejected'].includes(saved.status) ? saved : null;
-      const strictCase = [saved?.dangerCase, verdict.dangerCase, finding.class].find(value => ALWAYS_STRICT_DANGER.includes(value));
       const evidence = headEvidence.find(item => item.file === finding.file);
       const deletionEvidence = evidence?.deletionEvidence;
-      // A fix closes a dangerous finding only when both roles agree on a later head: the checker
-      // verified it gone and the reviewer, shown the open finding, no longer reports it.
-      // The fix may live in another file: the reviewer checks every open finding, so its silence is the agreement.
-      // Once closed that way it stays closed until the reviewer reports it again or the checker stops rejecting it.
       const agreedFix = verdict.outcome === 'rejected' && verdict.closed === true && !!saved && saved.lastCheckedHead !== head &&
         !reported.has(verdict.key) && !unreviewedFiles.has(finding.file);
-      const peerBypass = !verdict.unchecked && verdict.dangerCase === 'gate-bypass' && verdict.outcome !== 'rejected'
-        ? roundBypassByMerge.get(verdict.mergeKey) ?? null : null;
-      // Once confirmed by the checker (or while an unchecked bypass stays unchecked), keep its own proof blocking until an agreed fix closes it.
-      const priorConfirmedBypass = verifiedGateBypass(openSaved) && (openSaved.unchecked !== true || verdict.unchecked === true);
-      const bypassHeld = !strictCase && priorConfirmedBypass && !agreedFix;
-      const carriedProof = recordedBypassProof(peerBypass) || (bypassHeld ? recordedBypassProof(openSaved) : '');
-      const bypassRepro = agreedFix ? ''
-        : reproText(verdict.bypassRepro) ? verdict.bypassRepro
-        : carriedProof || verdict.bypassRepro;
-      const bypassVerified = !strictCase && verdict.dangerCase === 'gate-bypass' && verdict.outcome !== 'rejected' &&
-        verifiedGateBypass({ ...finding, ...verdict, bypassRepro, checkerDanger: verdict.danger });
-      const bypassClaimed = !strictCase && !bypassHeld && verdict.dangerCase === 'gate-bypass' && verdict.outcome !== 'rejected';
-      const bypassReclassified = bypassClaimed && !bypassVerified;
-      const dangerMaximum = strictCase || bypassVerified || bypassHeld ? true : bypassReclassified ? false : maximumDanger(finding.dangerMaximum, verdict.danger);
+      const dangerMaximum = finding.recheckNew ? false : maximumDanger(finding.dangerMaximum, verdict.danger);
       const danger = dangerMaximum !== false;
-      // A PR remark sent as fixed closes only with a verified fix; settling it without code is the read-only pass's job.
-      const retained = (danger || unreviewedFiles.has(finding.file) || finding.class === 'pr-remark') && verdict.outcome === 'rejected' && !agreedFix;
-      const priorCase = saved?.dangerCase === 'gate-bypass' ? null : saved?.dangerCase;
-      const effectiveCase = bypassHeld || bypassVerified ? 'gate-bypass' : verdict.dangerCase === 'gate-bypass' ? null : verdict.dangerCase;
-      const codeQuote = text(verdict.codeQuote) ? verdict.codeQuote : bypassHeld && text(openSaved?.codeQuote) ? openSaved.codeQuote : verdict.codeQuote;
-      return { ...verdict, bypassRepro, codeQuote,
-        outOfContract: !ownScope(finding) && (!!saved?.outOfContract || verdict.outOfContract), riskRaised: !!saved?.riskRaised || verdict.riskRaised,
-        ...(deletionEvidence ? { deletionEvidence } : {}), ...(bypassHeld && !bypassVerified ? { bypassRetained: true } : {}),
+      const retained = !finding.recheckNew && (danger || unreviewedFiles.has(finding.file) || finding.class === 'pr-remark') && verdict.outcome === 'rejected' && !agreedFix;
+      const knownCase = value => value && value !== 'unknown' && DANGER_CASES.includes(value) ? value : null;
+      const dangerCase = danger ? knownCase(verdict.dangerCase) ?? knownCase(saved?.dangerCase) ?? knownCase(finding.class) ?? verdict.dangerCase ?? 'unknown' : null;
+      return { ...verdict,
+        outOfContract: !finding.recheckNew && !ownScope(finding) && (!!saved?.outOfContract || verdict.outOfContract),
+        riskRaised: !finding.recheckNew && (!!saved?.riskRaised || verdict.riskRaised),
+        ...(deletionEvidence ? { deletionEvidence } : {}),
         checkerDanger: verdict.danger, dangerMaximum, danger,
         origin: !verdict.unchecked && saved && savedDanger(saved) !== false ? saved.origin : verdict.origin,
-        // The checker may relabel the weight, never lower the one that gates.
         gateWeight: heaviest(finding.gateWeight, verdict.weight), needsChecker: !verdict.unchecked,
-        // data and security survive a weaker verdict from either role or an earlier round; a confirmed gate-bypass stays blocking until fixed.
-        dangerCase: danger ? strictCase ?? effectiveCase ?? priorCase ?? 'unknown' : null,
-        dangerReason: bypassReclassified
-          ? 'Переклассифицировано как обычное замечание: нет подтверждённого воспроизведения обхода ворот. ' + verdict.dangerReason
-          : danger && verdict.danger === false ? 'Сохранена ранее отмеченная или неясная опасность. ' + verdict.dangerReason : verdict.dangerReason,
+        dangerCase,
+        dangerReason: danger && verdict.danger === false ? 'Сохранена ранее отмеченная или неясная опасность. ' + verdict.dangerReason : verdict.dangerReason,
         ...(retained ? { outcome: 'unresolved', closed: false, rejectionUnproven: true, reason: (danger ? 'Отклонение опасной или неразмеченной находки оспаривается; находка остаётся открытой. ' : 'Содержимое файла не проверено; находка остаётся открытой. ') + verdict.reason } : {}) };
     });
     requireValue(treeIdentity(worktree) === identity, 'HEAD/tree changed during review; result discarded');
@@ -1600,23 +1539,21 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
         const changed = git(worktree, ['diff', '--unified=2', record.rounds[0]?.head ?? previous, head, '--', finding.file]);
         afterFirstRound = [...changed.matchAll(/^@@ .*\+(\d+)(?:,(\d+))? @@/gm)].some(match => finding.line >= Number(match[1]) && finding.line < Number(match[1]) + Number(match[2] ?? 1));
       }
-      const { bypassRetained: _prevRetained, ...baseFinding } = finding;
-      merged.set(verdict.key, { ...baseFinding, ...verdict, unchecked: verdict.unchecked === true, status: verdict.closed ? 'closed' : verdict.outcome,
+      merged.set(verdict.key, { ...finding, ...verdict, unchecked: verdict.unchecked === true, status: verdict.closed ? 'closed' : verdict.outcome,
         danger: verdict.danger !== false, afterFirstRound, firstSeenHead: old?.firstSeenHead ?? head, lastCheckedHead: head });
     }
     const current = [...merged.values()].map(finding => ownScope(finding) && finding.outOfContract ? { ...finding, outOfContract: false } : finding);
     const active = current.filter(finding => !['closed', 'rejected'].includes(finding.status));
-    // An owner's instruction on the PR stays blocking until it is done, whatever its origin.
-    // Unchecked: P2/P3 of the task, and anything the reviewer marked older code, leave as successors and never block.
-    const minorUnchecked = finding => finding.unchecked === true && !blocksReviewLanding(finding) &&
-      ((!serious(finding) && finding.origin !== 'pre-existing') || finding.reviewerOrigin === 'preexisting');
-    const blocking = active.filter(finding => blocksReviewLanding(finding) || (!minorUnchecked(finding) && (finding.outcome === 'unresolved' || finding.origin !== 'pre-existing')));
-    // A round only lists successors; after merge the task's Linear writer files them (references/review-admission.md).
-    const earlySuccessors = active.filter(finding => !blocksReviewLanding(finding) &&
+    const minorUnchecked = finding => finding.recheckNew === true || (finding.unchecked === true && !isOwnerOrCiRemark(finding) &&
+      ((!serious(finding) && finding.origin !== 'pre-existing') || finding.reviewerOrigin === 'preexisting'));
+    const blocking = recheckOnly
+      ? []
+      : active.filter(finding => isOwnerOrCiRemark(finding) || (!minorUnchecked(finding) && (finding.outcome === 'unresolved' || finding.origin !== 'pre-existing')));
+    const earlySuccessors = active.filter(finding => !isOwnerOrCiRemark(finding) &&
       (minorUnchecked(finding) || (finding.origin === 'pre-existing' && finding.danger)));
     const nonSeparateEarly = earlySuccessors.filter(finding => finding.section !== 'separate-issue');
-    const successors = risk.startsWith('risky') && number >= ROUND_LIMIT ? active.filter(finding => !blocksReviewLanding(finding)) : earlySuccessors;
-    const outcome = unreviewedFiles.size ? 'not-reviewed' : blocking.length || current.some(finding => finding.outOfContract || finding.riskRaised) || nonSeparateEarly.length ? 'not-converged' : 'clean';
+    const successors = recheckOnly || (risk.startsWith('risky') && number >= ROUND_LIMIT) ? active : earlySuccessors;
+    const outcome = unreviewedFiles.size ? 'not-reviewed' : !recheckOnly && (blocking.length || current.some(finding => finding.outOfContract || finding.riskRaised) || nonSeparateEarly.length) ? 'not-converged' : 'clean';
     const round = { number, head, base, scope: context.scope, checkerMergesSeparated: checker.mergesSeparated, binaryFiles, reviewedFiles: [...covered].filter(file => !unreviewedFiles.has(file)), findingKeys: checked.map(verdict => verdict.key), outcome, costs, ...(reviewPair ? { reviewPair } : {}), ...(reused.length ? { reusedGroups: reused } : {}) };
     const { simplifications: _prevSimplifications, ...recordBase } = record;
     return { ...recordBase, schemaVersion: 1, reviewPair, interrupted: false, base, contractDigest, rounds: [...record.rounds, round], findings: current, round, outcome,

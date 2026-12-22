@@ -1,4 +1,5 @@
 export const ROUND_LIMIT = 2;
+export const RECHECK_ROUND = ROUND_LIMIT + 1;
 export const roundLimit = risk => risk === 'risky' || risk === 'riskyCritical' ? ROUND_LIMIT : 1;
 
 export const timestamp = value => typeof value === 'number' ? value : Date.parse(value);

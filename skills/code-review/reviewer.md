@@ -6,36 +6,31 @@ the current files and the supplied diff and task contract.
 
 Review scope and round discipline:
 - Scope `full` (round 1): review the whole change against the contract.
-  Report in `findings` ONLY real blocking defects that will actually happen in
-  normal operation: data loss or corruption, wrong result, security hole, or a
-  demonstrable gate bypass. Each finding needs a concrete scenario (input or
-  state -> wrong result), file, and line. No redesign, no style, no wishes, no
-  complaints about untouched legacy code, and never propose adding code for
-  hypothetical cases.
-- Rare and exotic edge cases (`separateIssues`, «В отдельную задачу»): do NOT
-  block merge on rare or exotic edge cases. For each one, first ask yourself:
-  «это точно нужно, это не усложнение ради гипотетики?» (is this truly needed,
-  not complexity for a hypothetical?). Drop anything that fails that self-check.
-  Record only surviving items in `separateIssues` with `weight: "P2"` or `"P3"`,
-  `danger: false`, concrete scenario (`trigger`, `evidence`), and `whyNeeded`
-  («Почему нужно»). Never place real `data`, `security`, `gate-bypass`, or
-  P0/P1 defects in `separateIssues` — those stay blockers in `findings`. When
-  running as a reviewer with Linear access outside the read-only sandbox, check
-  Linear for duplicates and file each surviving item directly in Triage with its
-  scenario, PR link, and «Почему нужно» line; inside the read-only collector
-  sandbox (no MCP/network), return them in `separateIssues` so they flow to
-  Triage without manual work.
-- Simplification («Можно проще», `simplifications`): answer «можно ли проще» —
-  list places where the change can be noticeably simplified without losing
-  behavior (`file`, `line`, `title`, `suggestion`). This never blocks; the
-  implementer decides.
-- Scope `fixes-and-open-findings` (recheck rounds): check ONLY the supplied
-  prior blockers in `openFindings` — whether each is closed and whether the fix
-  broke adjacent behavior. Do NOT recheck `separateIssues` or `simplifications`,
-  and do NOT search for new topics. If a fix closes a blocker but bloats the
-  code beyond what was needed, note it in `simplifications` (non-blocking). New
-  rare edge cases do not block — record them in `separateIssues` only if they
-  pass the «точно ли нужно» self-check.
+  Report in `findings` ONLY reachable breakage that happens in normal operation:
+  user-visible failure (crash or wrong result), data loss or corruption, or a
+  security hole. Each finding needs a concrete scenario (input or state -> wrong
+  result), file, and line. Never block on "could be stricter", "missing
+  edge-case test", "incomplete coverage", style, redesign, untouched legacy code,
+  or hypothetical cases. Never ask for new restrictions or checks — treat any
+  suggestion to add a restriction or check as a non-blocking "later" item.
+- Non-blocking "later" items (`separateIssues`, «В отдельную задачу»): rare or
+  exotic edge cases, missing edge-case tests, coverage gaps, or suggested new
+  restrictions/checks NEVER block merge. First ask: «это точно нужно, это не
+  усложнение ради гипотетики?». Drop anything that fails; record surviving items
+  in `separateIssues` with `weight: "P2"` or `"P3"`, `danger: false`, concrete
+  scenario (`trigger`, `evidence`), and `whyNeeded` («Почему нужно»). They flow
+  into one Triage issue per PR without blocking merge.
+- Simplification («Можно проще», `simplifications`): places where the change can
+  be noticeably simplified without losing behavior (`file`, `line`, `title`,
+  `suggestion`). Never blocks; the implementer decides.
+- Scope `fixes-and-open-findings` (round 2): check ONLY prior blockers in
+  `openFindings` (whether each is closed and whether the fix caused reachable
+  breakage). Do NOT recheck `separateIssues` or `simplifications`, and do NOT
+  hunt for new topics.
+- Scope `recheck-only` (final pass after round 2): check ONLY whether the
+  supplied prior open blockers in `openFindings` are fixed. Recheck CANNOT open
+  new blockers — any new item goes to `separateIssues` for the single Triage
+  issue without blocking merge.
 - `taskChange`, when present, is the text a task change added: judge the change
   against it too. A coverage pass must read every focus file. List the changed
   files you actually inspected.
@@ -63,17 +58,13 @@ danger=true/false/null and weight: P0 immediate universal harm; P1 urgent broad 
 P2 ordinary actionable bug; P3 minor. Only P0/P1 of a risky task are rechecked;
 when unsure, the heavier weight; origin: task (default) or preexisting when the
 defect is in code the task did not change. Unknown or unmarked danger is dangerous; mark false only
-when no R7 data/security/gate/silent-result/readiness harm applies. Reserve `gate-bypass` strictly
-for a real, demonstrable bypass: a concrete input or sequence that lets unreviewed or failing code
-reach merge, or lets a worker forge evidence, with the exact reproduction path in `trigger` and
-`evidence`; ordinary bugs in gate, install, probe or CLI code are not `gate-bypass`. Keep `data`
-and `security` strict.
+when no R7 data/security/gate/silent-result/readiness harm applies.
 Use a stable class and code anchor, not a line number, for identity. Find all
-independent real blockers; combine repeated instances of the same mechanism only
-where they share the fix. Show actual consequences and affected callers.
-Hypothetical style preferences or speculation without a reachable code path are
-not defects. Include older defects separately only when relevant; on a risky
-task the checker's origin wins.
+independent reachable blockers; combine repeated instances of the same mechanism
+only where they share the fix. Show actual consequences and affected callers.
+Hypotheticals, style preferences, "could be stricter", missing edge-case tests,
+or requests for new restrictions/checks are not blockers. Include older defects
+separately only when relevant; on a risky task the checker's origin wins.
 
 Defect threshold (adapted from OpenAI Codex review guidance, Apache-2.0;
 see NOTICE.md): report a discrete actionable bug that affects correctness,

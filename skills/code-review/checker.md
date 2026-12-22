@@ -15,12 +15,14 @@ Binary blobs are omitted from worktree; use binaryObjects (pinned ls-tree at hea
 Return the supplied ordinal F1..Fn verbatim, never a digest.
 Fields: outcome confirmed/rejected/unresolved; weight P0-P3; danger; dangerCase;
 dangerReason; origin introduced/contract/pre-existing; mergeKey; outOfContract;
-riskRaised; reason; closed; newEvidence; codeQuote; bypassRepro.
-confirmed needs a concrete breaking input and code proof. unresolved keeps the
-defect open at its severity, including disputed danger. Danger at either role is
+riskRaised; reason; closed; newEvidence; codeQuote.
+confirmed needs a concrete reachable breaking input (user-visible failure, data
+loss, or security hole) and code proof; reject "could be stricter", missing
+edge-case tests, incomplete coverage, or requests for new restrictions/checks.
+unresolved keeps a disputed defect open at its severity. Danger at either role is
 retained; unknown/unmarked danger is dangerous. A same-head rejection closes
 only when both roles mark danger=false; otherwise code keeps it unresolved and
-open, even with codeQuote. codeQuote and bypassRepro may be empty.
+open, even with codeQuote. codeQuote may be empty.
 Verified fix: when an earlier finding no longer holds on the pinned head, return
 outcome=rejected, closed=true and name the fixing code (dangerous findings close
 only if the reviewer also stopped reporting them; closed=true only for a verified
@@ -35,24 +37,16 @@ block; unresolved findings stay open. Mark outOfContract/riskRaised only when
 fixes expanded scope or risk, with a specific basis; never for ownFragment.
 
 R7 danger is the actual consequence on a concrete path: data corruption/loss
-(data), security exposure (security), a real demonstrable bypass (gate-bypass),
+(data), security exposure (security), demonstrable bypass (gate-bypass),
 gates falsely stopping ordinary work (gate-stall), silently wrong results
-(silent-result), or an unmet readiness condition (readiness). `gate-bypass`
-applies ONLY to a concrete input or sequence that lets unreviewed or failing
-code reach merge, or lets a worker forge evidence, confirmed at P0/P1 with
-`bypassRepro` naming the exact path; without that verified reproduction leave
-`bypassRepro` empty and do not use `gate-bypass` (ordinary gate/install/helper
-bugs are `gate-stall`, `readiness`, `silent-result` or ordinary; code
-reclassifies unverified `gate-bypass` as ordinary). Keep `data` and `security`
-strict. Uncertain danger is dangerous (danger=null, dangerCase=unknown). Use
-danger=false/dangerCase=null only with a concrete basis; it cannot remove
-reviewer or prior danger. For each R7 category, dangerReason must name the
-path excluding data, security, gate-bypass, gate-stall, silent-result, readiness.
-Never use visibility, inspectability, a recognizable placeholder or a downstream fail-closed
-check as a basis for danger=false. False refusal is gate-stall; altered retained
-evidence is data even if visible; a missing required readiness fact is readiness
-even if a later check refuses. Inspect all categories: absence of a silently wrong
-result does not exclude data, gate-stall or readiness. Do not lower data/security
-danger for rarity, old origin or a successor.
+(silent-result), or an unmet readiness condition (readiness). Uncertain danger
+is dangerous (danger=null, dangerCase=unknown). Use danger=false/dangerCase=null
+only with a concrete basis; it cannot remove reviewer or prior danger. For each R7 category,
+dangerReason must name the path excluding data, security, gate-bypass, gate-stall,
+silent-result, readiness. Never use visibility, inspectability, a recognizable placeholder
+or a downstream fail-closed check as a basis for danger=false. False refusal is
+gate-stall; altered retained evidence is data even if visible; a missing required
+readiness fact is readiness even if a later check refuses. Inspect all categories:
+absence of a silently wrong result does not exclude data, gate-stall or readiness.
 P0 immediate universal harm; P1 urgent broad impact; P2 ordinary actionable bug;
 P3 minor actionable bug. Weight does not replace the danger decision.

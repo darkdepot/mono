@@ -36,9 +36,10 @@ Linear: worker-contract Linear Writes.
 2. Preflight/commit (no pre-request verify with hostVerification/ciVerification; workerVerification
    only on CI fallback, new request); round request, wait-round, gate.mjs preflight collect:false
    per worker-contract/review-admission; ready certificate once.
-3. Ship. First `clean`/`clean-with-successors` is final for its head: a new round
-   runs only for a dangerous finding (`data`, `security`), red CI, or owner remark;
-   anything else is a successor note, not another commit or round.
+3. Ship. Hard limit: 2 strict rounds + 1 recheck-only pass, then merge; anything
+   remaining or new goes into one Triage issue. First `clean`/`clean-with-successors`
+   is final for its head (within the limit, only an unsettled urgent remark, red CI,
+   or owner remark opens another round).
    gate.mjs ship --request <file> → pass/decision/deadline; ready, In Review, certificate.
    Orchestrator rechecks collect:false at green.
 

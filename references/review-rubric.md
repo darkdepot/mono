@@ -105,18 +105,22 @@ Repair classification:
 
 Single-Issue handoff, any risk including tiny: both reviewers, one full round;
 wording fixes without a new round; blocking P0/P1 substance fixes rechecked only
-by their finder on that finding. Reject a blocker only with source refutation,
-never “it was so before”. Multiple Issues keep up to three rounds and tiny advisory
+by their finder on that finding (round 2). Reject a blocker only with source refutation,
+never “it was so before”. Multiple Issues keep up to two rounds (counted by
+`scripts/orchestrator/rounds.mjs next`; a new text version does not reset the
+count; after round 2 the stage lead decides and records the reason and
+disagreement, escalating owner-list disputes to the owner) and tiny advisory
 with reason. Check every needed Spec decision is in U; do not duplicate it in the Issue.
 
 ## Code Review Rubric
 
 For pre-PR code review rounds (`skills/code-review/reviewer.md`, collector and manual review):
 
-1. **Block only on real defects in normal operation:** data loss or corruption, wrong result, security hole, or a demonstrable gate bypass (with concrete breaking input/state -> wrong result, file, and line). No redesign, style, wishes, untouched legacy complaints, or defensive code for hypotheticals. Dangerous findings (P0/P1 with a real scenario, `data`, `security`, reproduced `gate-bypass`) always block.
-2. **Rare and exotic edge cases never block («В отдельную задачу»):** for each rare/exotic case, the reviewer first asks «это точно нужно, это не усложнение ради гипотетики?». Drop it if not genuinely needed. Surviving items go to Triage without blocking merge: with Linear access the reviewer itself checks duplicates and files a Triage Issue with the concrete scenario, PR link, and «Почему нужно» line; inside the read-only collector sandbox, the reviewer returns them in `separateIssues` (with `whyNeeded`) so the collector records non-blocking `must-file` successors for Triage without manual work. During Triage review, the agent decides again whether each issue is needed (owner decision 2026-12-21).
-3. **Simplification («Можно проще»):** answer «можно ли проще» in `simplifications` — places where the change (or a bloated fix) can be noticeably simplified without losing behavior. Non-blocking; the implementer decides.
-4. **Recheck rounds check only prior blockers:** later rounds verify whether each prior blocker is closed and whether the fix broke adjacent behavior. Do not recheck «В отдельную задачу» or «Можно проще», and do not hunt for new topics.
+1. **Hard limit, no exceptions:** 2 strict rounds, then 1 recheck-only pass of the fixes (`recheck-only`, cannot open new blockers), then merge. Anything remaining or new goes into one Triage issue per PR.
+2. **Block only on reachable breakage:** user-visible failure (crash or wrong result), data loss or corruption, or security hole (with concrete breaking input/state -> wrong result, file, and line). "Could be stricter", "missing edge-case test", "incomplete coverage", style, redesign, untouched legacy code, and hypotheticals never block.
+3. **No new restrictions or checks:** reviewers must not ask for new restrictions or checks; any suggestion to add one is a non-blocking "later" item (`separateIssues`).
+4. **Non-blocking "later" items («В отдельную задачу», `separateIssues`) and simplifications («Можно проще», `simplifications`):** rare/exotic edge cases pass «это точно нужно, это не усложнение ради гипотетики?» first and record «Почему нужно» (`whyNeeded`); surviving items flow into the PR's single Triage issue without blocking merge. Simplifications never block; the implementer decides.
+5. **Round focus:** round 2 checks only prior blockers and fix breakage; round 3 (`recheck-only`) checks only whether round 2's blockers are fixed and cannot open new blockers.
 
 ## Finding Format
 

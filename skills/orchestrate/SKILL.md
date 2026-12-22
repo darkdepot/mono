@@ -161,11 +161,13 @@ Workflow states:
      Carry it to owner; require their Idea agreement in words, confirmed record and fresh check.
      Never approve that snapshot through your reply or work-start comment.
    - Research start `by=orchestrator` is not approval: reason only, no second model.
-     Before orchestrator approvals/work start run the foreground read-only
-     countercheck in `references/orchestration-stages.md`. Use at most two rounds.
-     The second checks first-round objections only. Route new topics to open
-     questions or a follow-up. Decide remaining disagreements and record them
-     with your reason, verdict, model and version outside fences.
+     Before orchestrator approvals/work start count the round with
+     `scripts/orchestrator/rounds.mjs next --root DIR --subject <project-uuid>:<stage>`
+     and run the foreground read-only countercheck in `references/orchestration-stages.md`.
+     Hard limit: 2 rounds per subject; a new text version does not reset the count
+     (round 3 refuses). Round 2 checks first-round objections only. After round 2
+     decide remaining disagreements yourself and record your reason, disagreement,
+     verdict, model and version outside fences (owner-list disputes go to owner).
    - Use `mono:issue` for delegated small fixes under `orchestration.smallFixes.permission`
      with a confirmed QA publication or a safe successor finding in the host review
      receipt. For review, record the attempt, receipt ID, finding key, title and file
@@ -257,8 +259,8 @@ Workflow states:
      link and those words in the resume file; a risk or grant change is a new attempt on the same branch.
      A `not-reviewed twice … (environment: …)` park: restore the host (wake, load,
      network, login; capacity or rate limit: wait), then resume.mjs with reviewRetry: true.
-     After two strict rounds, non-dangerous findings go to successors. For
-     an open dangerous finding, fix it and request the next round in the same attempt.
+     Hard limit, no exceptions: 2 strict rounds, then 1 recheck-only pass (cannot
+     open new blockers), then merge; anything remaining or new goes into one Triage issue.
      Grant workers reports/ only. The collector uses subscription logins for the pinned review roles. A logged-out CLI for a required role gives `not-reviewed`. The review record marks «одна семья» when the roles share a family. Approve nothing between rounds ([Review rounds](../../references/orchestration-delivery.md#review-rounds)); recheck collect:false before ship.
      Never send a stage-resume prompt to a worker waiting on a round.
    - Validate each terminal verification_items list against every Issue line;

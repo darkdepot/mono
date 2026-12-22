@@ -16,10 +16,10 @@ For each remark id return `verdict` (`confirmed` or `needs-fix`), `weight`
 in this change to data, money, security, or an irreversible effect; `false`
 otherwise), and `reason` naming the code that decides it.
 Answer `confirmed` only when the code at the pinned head proves the decision:
-a rejected remark describes no real defect (`harm` is `false`); a deferred one
-has weight `P2` or `P3`, `harm` is `false`, is not dangerous (no data/money
-loss, security hole, irreversible effect, gate bypass, false green, or blocked
-normal use), and stays inside the task; an informational one asks for no change
-(`harm` is `false`). An `urgent` (P0/P1) remark is confirmed only when the code
-proves it describes no real defect. Otherwise answer `needs-fix`.
+a rejected remark describes no reachable breakage (`harm` is `false`); a
+deferred one has weight `P2` or `P3`, `harm` is `false` (no data/money loss,
+security hole, or user-visible failure), or asks for stricter checks/missing
+edge-case tests/coverage; an informational one asks for no change (`harm` is
+`false`). An `urgent` (P0/P1) remark is confirmed only when the code proves it
+describes no reachable breakage. Otherwise answer `needs-fix`.
 Uncertainty is `needs-fix` (with `harm: true` when harm cannot be ruled out).

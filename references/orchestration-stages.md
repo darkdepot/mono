@@ -186,13 +186,17 @@ minor correction per `references/owner-dialog.md`, without another check round.
 The approved version is the shown text plus only those fixes; bind the approval
 to the corrected updatedAt/hash. In that same comment outside fences keep verdict,
 model, reviewed version and «Поправки по формулировке: было → стало» with each fix.
-Use at most two rounds. The second checks only whether objections from the first
-were addressed. Move new topics to open questions in the approved artifact or
-a follow-up Issue. If disagreement remains after round two, the orchestrator
-decides and records the reason and the reviewer's disagreement in the approval
-comment. A failed response may be retried once within the same two rounds. If no
-conclusion is available, report the reason and continue other Projects. The
-package dialogue below has its own rounds.
+Count every round before launch with
+`scripts/orchestrator/rounds.mjs next --root <orchestrator-root> --subject <project-uuid>:<stage>`.
+Hard limit: 2 rounds per subject; a new text version does not reset the count
+(round 3 refuses). Round 2 checks only whether objections from round 1 were
+addressed; move new topics to open questions or a follow-up Issue. After round 2
+with `block`, the stage lead (orchestrator) decides and records the reason and
+the reviewer's disagreement in the approval comment (owner-list disputes go to
+the owner). A failed response may be retried once within the same two rounds. If
+no conclusion is available, report the reason and continue other Projects. The
+package dialogue below uses its own `<project-uuid>:package` subject with the
+same 2-round limit.
 
 For an issue-only approval, apply the [delegated small-fix rule](issue-only-lane.md#delegated-small-fix).
 The orchestrator checks that the fix restores the approved criterion within
@@ -215,10 +219,7 @@ record.
 #### Unavailable route
 
 An unavailable route or absent conclusion holds a mandatory package write.
-After `block`, the write needs a fresh `approve` on the corrected draft
-within the review limit. Multi-Issue tiny packages treat the review as
-advisory. Record how each blocker was addressed or what it limits. A skip
-needs a recorded reason.
+Multi-Issue tiny packages treat the review as advisory (record reason or skip).
 
 Dispatch shape per skill run: the reviewer role and the named skill; the
 product brief and Linear links; repo read access; the instruction to
@@ -226,16 +227,15 @@ deliver questions and challenges as its final message — never through
 user-question tools, there is no user on its side; and the required
 closing verdict: strengths, top risks, contested items, recommendation.
 
-Dialogue protocol: rounds of ask → answer → challenge, capped at 3
-rounds per skill (guidance, not a gate), except single-Issue package review:
-exactly one full round at any risk, including tiny, with both reviewers. Its
-wording fixes after `approve` need no round; P0/P1 substance fixes go only to their finder for
-targeted recheck, rejection needs source refutation. Unresolved blockers stop
-writing. Multiple-Issue packages keep the prior limit and tiny advisory reason.
-After the cap, unresolved
-disagreements that are Always-ask class go to the user as checkpoint
-items; the rest the orchestrator decides, recording both positions under
-«Решил сам:».
+Dialogue protocol: rounds of ask → answer → challenge, hard-capped at 2 rounds
+per subject (`scripts/orchestrator/rounds.mjs next --root <orchestrator-root> --subject <project-uuid>:package`;
+a new text version does not reset the count; round 3 refuses). Single-Issue
+package review runs one full round at any risk including tiny with both
+reviewers; wording fixes after `approve` need no round; P0/P1 substance fixes
+go only to their finder for targeted recheck (round 2), rejection needs source
+refutation. After round 2 with `block`, Always-ask (owner-list) disputes go to
+the owner; for everything else the stage lead decides and records both positions
+and the reason under «Решил сам:».
 
 Boundaries: the Second Voice never talks to the user, never writes
 Linear, and never dispatches or steers workers; it is discovery work and

@@ -279,10 +279,12 @@ Required:
 - Owner retains new taste rules and first exemplars. Each result reaches them with
   «Утвердил сам, потому что…» and leading «Решил за тебя: …, потому что …» where needed.
 - Every `by=orchestrator` approval requires an independent foreground read-only
-  countercheck of at most two rounds, with the second limited to first-round objections.
-  Route new topics to open questions or a follow-up. If disagreement remains, the
-  orchestrator decides and records the reason and disagreement. Record verdict, model,
-  version and any «противовес той же семьи» outside fences in the same comment.
+  countercheck of at most two rounds (`scripts/orchestrator/rounds.mjs next`,
+  a new text version does not reset the count; round 2 checks first-round
+  objections only). Route new topics to open questions or a follow-up. After
+  round 2 the stage lead decides and records the reason and disagreement
+  (owner-list disputes go to the owner). Record verdict, model, version and any
+  «противовес той же семьи» outside fences in the same comment.
 - In Workbench never store chats or link conversation files. Elsewhere append messages immediately to product `.claude/session-views/`, locally excluded
   via `.git/info/exclude` if needed; link conversation in owner result.
 - Deploy approval follows configured policy.
