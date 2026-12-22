@@ -6,6 +6,20 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.75.9] - 2026-12-22
+
+<!-- fragment: MONO-994 sha256:9a4a93fcbdd7608c22b8aef5a7ff4428be614f96770aa9a713ce1c9e13dba846 -->
+- Unified Workbench forward and rollback readiness order in `scripts/pack-install.mjs`: place state classification (`returned`/`still-new`/`mixed`), login check before fresh-session calls on reconciled mixed places (`«нужен вход»`), mandatory fresh-session verification for retained profiles on rollback, zero-replacement post-decision crash resume, and strict pause/lock preservation on incomplete rollback (MONO-994).
+- Added Live Codex П4 (`--codex-outside-workbench`) and П5 (`--codex-incompatible-with-prior`) support across `scripts/pack-install.mjs`, `scripts/workbench-install.mjs`, `scripts/workbench-publication.mjs`, and `scripts/orchestrator/launch.mjs`: Codex upgrades only after collection closes with zero Codex processes (otherwise `«Codex отложен»`), watchers use the explicit verified Claude Mono tree (`watcherPackRoot`), and incompatible deferred Codex worker launches are refused (MONO-994).
+- Updated `scripts/deploy.mjs` and `skills/deploy/references/pack.md` to read operation state by `operationId` (`waiting`, `collecting`, closed `collected` -> «выкатили и проверили», closed `rolled-back` -> «откатили», closed `not-installed`/missing -> `stopped`) without prematurely closing open releases (MONO-994).
+
+<!-- fragment: MONO-1068 sha256:30fab896ae4e6e11e1cfa9032a9f951fee24b5e2666be755073ea5626d8442a3 -->
+- Added dual support for both Linear MCP tool generations (legacy `snake_case` and new `PascalCase` tools such as `RetrieveEntities`, `SearchEntities`, `PostComment`, `EditComment`, `Create*`/`Update*`, `List*`, and file upload tools) across Workbench, stage/scout/QA/worker role allow-lists, record verification, rollback recovery, and polish/initiative/idea gates, preserving exact rights and validation parity with the previous tool set (MONO-1068).
+- Updated stage, scout, QA, and check instructions to name the required `selectByType` fields for `RetrieveEntities` reads (including `Project` `identifier`/`url`/`teams`/`createdAt`/`content`, `Issue` `identifier`/`project`/`team`/`url`/`relations`/`comments`, `Document` `parent`/`url`/`body`/`updatedAt`, and `Initiative` `content`), with actionable refusals naming missing selection fields (MONO-1068).
+
+<!-- fragment: MONO-1070 sha256:92c59afc3e42bd9349e037e572d6844b422c76e8b2a7fe845947c121215ba7e8 -->
+- Added the `issue` Workbench role and a creating-mode standalone Issue path (`{"create":true,"projectId":null}`) so `mono:issue` can verify the registered team, create one projectless Issue in that team across both Linear MCP tool sets with old-set parity, read it back by UUID with `selectByType`, complete its stage records in the same session, and return the key and UUID for `targets.standaloneIssueIds` registration while Delivery (`dispatch.mjs`) and other roles remain gated until registration (MONO-1070).
+
 ## [0.75.8] - 2026-12-21
 
 <!-- fragment: MONO-908 sha256:1cb21973c84e50ff6feef20ee12c2c8043e69d6c6c7c0b64bd71bd03e612232e -->
