@@ -16,11 +16,9 @@ import { uncountedReason, attemptCapState } from './orchestrator/command-state.m
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fake = path.join(here, 'test-fixtures/fake-codex-linear.mjs');
 const APP = 'asdk_app_69a089a326dc8191b32a3f2553f5be2c';
-const APP_GRANT = `apps.${APP}.tools={"linear.save_comment"={approval_mode="approve"},"linear.save_issue"={approval_mode="approve"}}`;
+const APP_GRANT = `apps.${APP}.tools={"linear.PostComment"={approval_mode="approve"},"linear.EditComment"={approval_mode="approve"},"linear.UpdateIssue"={approval_mode="approve"}}`;
 const APP_ARGS = ['-c', `apps.${APP}.default_tools_approval_mode="auto"`, '-c', APP_GRANT];
 const MCP_GRANTS = [
-  'mcp_servers.linear.tools.save_comment.approval_mode="approve"',
-  'mcp_servers.linear.tools.save_issue.approval_mode="approve"',
   'mcp_servers.linear.tools.PostComment.approval_mode="approve"',
   'mcp_servers.linear.tools.EditComment.approval_mode="approve"',
   'mcp_servers.linear.tools.UpdateIssue.approval_mode="approve"',
@@ -28,8 +26,8 @@ const MCP_GRANTS = [
 
 const linearCache = (dir, name, tools, id = APP) => atomicJson(path.join(dir, 'cache/codex_apps_tools', name), { tools: [
   ...tools.map(tool => ({ connector_id: id, connector_name: 'Linear', tool: typeof tool === 'string' ? { name: tool } : tool })),
-  { connector_id: 'connector_other', connector_name: 'Other', tool: { name: 'other.save_comment' } }] });
-function home({ tools = ['linear.save_comment', 'linear.save_issue', 'linear.get_issue'], id = APP, config = '' } = {}) {
+  { connector_id: 'connector_other', connector_name: 'Other', tool: { name: 'other.PostComment' } }] });
+function home({ tools = ['linear.PostComment', 'linear.EditComment', 'linear.UpdateIssue', 'linear.RetrieveEntities'], id = APP, config = '' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-codex-linear-'));
   if (tools) linearCache(dir, 'fixture.json', tools, id);
   fs.writeFileSync(path.join(dir, 'config.toml'), config);
@@ -37,7 +35,7 @@ function home({ tools = ['linear.save_comment', 'linear.save_issue', 'linear.get
 }
 const resolve = (spec, codexHome, recorded, cwd) => resolveLinearPath({ recorded, cwd,
   env: { ...process.env, MONO_CODEX_PROBE_BIN: fake, MONO_FAKE_CODEX_LINEAR: JSON.stringify(spec), CODEX_HOME: codexHome } });
-const HOME_TOOLS = ['linear.save_comment', 'linear.save_issue', 'linear.get_issue'];
+const HOME_TOOLS = ['linear.PostComment', 'linear.EditComment', 'linear.UpdateIssue', 'linear.RetrieveEntities'];
 const appPath = (extra = {}) => ({ kind: 'app', connectorId: APP, ...extra });
 const resolvedApp = (extra = {}) => appPath({ writeTools: HOME_TOOLS, ...extra });
 const urlDigest = url => createHash('sha256').update(url).digest('hex');
@@ -218,8 +216,8 @@ test('the resolver prefers an authorized linear server, else the cached Linear a
 test('the probe runs in the worker worktree and resolves a relative CODEX_HOME there', () => {
   const worktree = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-codex-cwd-'))), cwdFile = path.join(worktree, 'cwd.log');
   try {
-    linearCache(path.join(worktree, 'codex'), 'fixture.json', ['linear.save_comment', 'linear.save_issue']);
-    assert.deepEqual(resolve({ mcp: 'absent', cwdFile }, 'codex', null, worktree), appPath({ writeTools: ['linear.save_comment', 'linear.save_issue'] }));
+    linearCache(path.join(worktree, 'codex'), 'fixture.json', ['linear.PostComment', 'linear.UpdateIssue']);
+    assert.deepEqual(resolve({ mcp: 'absent', cwdFile }, 'codex', null, worktree), appPath({ writeTools: ['linear.PostComment', 'linear.UpdateIssue'] }));
     assert.deepEqual([...new Set(fs.readFileSync(cwdFile, 'utf8').trim().split('\n'))], [worktree]);
   } finally { fs.rmSync(worktree, { recursive: true, force: true }); }
 });
@@ -228,12 +226,12 @@ test('only the newest apps cache file counts', () => {
   const dir = home({ tools: null }), cache = path.join(dir, 'cache/codex_apps_tools');
   const age = (name, seconds) => { const at = new Date(Date.now() - seconds * 1000); fs.utimesSync(path.join(cache, name), at, at); };
   try {
-    linearCache(dir, 'other-identity.json', ['linear.save_comment', 'linear.save_issue']);
+    linearCache(dir, 'other-identity.json', ['linear.PostComment', 'linear.UpdateIssue']);
     linearCache(dir, 'active.json', []);
     age('other-identity.json', 600); age('active.json', 10);
     assert.throws(() => resolve({ mcp: 'absent' }, dir), /no Linear connection/, 'no union across identities');
     age('other-identity.json', 5);
-    assert.deepEqual(resolve({ mcp: 'absent' }, dir), appPath({ writeTools: ['linear.save_comment', 'linear.save_issue'] }));
+    assert.deepEqual(resolve({ mcp: 'absent' }, dir), appPath({ writeTools: ['linear.PostComment', 'linear.UpdateIssue'] }));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -248,7 +246,7 @@ test('config that turns the Linear app or its write tools off refuses the app pa
     [`[apps.${APP}]\ndestructive_enabled = false\n`, 'destructive_enabled = false'],
     [`[apps.${APP}]\nopen_world_enabled = false\n`, 'open_world_enabled = false'],
     [`[apps._default]\nopen_world_enabled = false\n`, 'open_world_enabled = false'],
-    [`[apps._default]\ndefault_tools_enabled = false\n`, 'default_tools_enabled = false leaves linear.save_comment off'],
+    [`[apps._default]\ndefault_tools_enabled = false\n`, 'default_tools_enabled = false leaves linear.PostComment off'],
   ];
   for (const [config, reason] of cases) {
     const dir = home({ config });
@@ -256,7 +254,7 @@ test('config that turns the Linear app or its write tools off refuses the app pa
     finally { fs.rmSync(dir, { recursive: true, force: true }); }
   }
   for (const [config, expectedTools] of [
-    [`[apps.${APP}]\ndefault_tools_enabled = false\n[apps.${APP}.tools."linear.save_comment"]\nenabled = true\n[apps.${APP}.tools."linear.save_issue"]\nenabled = true\n`, ['linear.save_comment', 'linear.save_issue']],
+    [`[apps.${APP}]\ndefault_tools_enabled = false\n[apps.${APP}.tools."linear.PostComment"]\nenabled = true\n[apps.${APP}.tools."linear.UpdateIssue"]\nenabled = true\n`, ['linear.PostComment', 'linear.UpdateIssue']],
     [`[apps._default]\nenabled = false\ndefault_tools_approval_mode = "approve"\n[apps.${APP}]\nenabled = true\n`, HOME_TOOLS],
     [`[apps._default]\nopen_world_enabled = false\n[apps.${APP}]\nopen_world_enabled = true\n`, HOME_TOOLS],
   ]) {
@@ -265,7 +263,7 @@ test('config that turns the Linear app or its write tools off refuses the app pa
     finally { fs.rmSync(allowed, { recursive: true, force: true }); }
   }
   // When every cached tool of the Linear app is disabled (by name or title), the app path refuses.
-  const titled = home({ tools: [{ name: 'linear.save_comment', title: 'Comment on issue' }], config: `[apps.${APP}.tools."Comment on issue"]\nenabled = false\n` });
+  const titled = home({ tools: [{ name: 'linear.PostComment', title: 'Comment on issue' }], config: `[apps.${APP}.tools."Comment on issue"]\nenabled = false\n` });
   try { assert.throws(() => resolve({ mcp: 'absent' }, titled), /tools\."Comment on issue"\.enabled = false/); }
   finally { fs.rmSync(titled, { recursive: true, force: true }); }
   assert.equal(configValues('[apps."a.b".tools."x.y"]\nenabled=false\n').get(['apps', 'a.b', 'tools', 'x.y', 'enabled'].join('\u0000')), false);
@@ -304,13 +302,13 @@ test('Codex config failures retain their diagnosis and the next dispatch counts 
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 
-test('MONO-1080 / MONO-720 regression #4: Codex Linear app accepts any host Linear tool names including mixed PostComment + save_issue on resume', async t => {
+test('MONO-1080 / MONO-720 regression #4: Codex Linear app accepts any host Linear tool names on resume', async t => {
   const newAppDir = home({ tools: ['linear.RetrieveEntities', 'linear.PostComment', 'linear.EditComment', 'linear.UpdateIssue'] });
-  const mixedAppDir = home({ tools: ['linear.PostComment', 'linear.save_issue'] });
+  const subsetAppDir = home({ tools: ['linear.PostComment', 'linear.UpdateIssue'] });
   const renamedAppDir = home({ tools: ['linear.ListTeams'] });
   t.after(() => {
     fs.rmSync(newAppDir, { recursive: true, force: true });
-    fs.rmSync(mixedAppDir, { recursive: true, force: true });
+    fs.rmSync(subsetAppDir, { recursive: true, force: true });
     fs.rmSync(renamedAppDir, { recursive: true, force: true });
   });
   const resolved = resolve({ mcp: 'absent' }, newAppDir);
@@ -318,11 +316,11 @@ test('MONO-1080 / MONO-720 regression #4: Codex Linear app accepts any host Line
   const args = linearArgs(resolved);
   assert.ok(args.some(a => a.includes('"linear.PostComment"={approval_mode="approve"}') && a.includes('"linear.UpdateIssue"={approval_mode="approve"}')));
 
-  // Resuming an old Codex attempt via Linear app succeeds when cache exposes mixed PascalCase + snake_case tools.
-  const resumedMixed = resolve({ mcp: 'absent' }, mixedAppDir, appPath());
-  assert.deepEqual(resumedMixed, appPath({ writeTools: ['linear.PostComment', 'linear.save_issue'] }));
-  const mixedArgs = linearArgs(resumedMixed);
-  assert.ok(mixedArgs.some(a => a.includes('"linear.PostComment"={approval_mode="approve"}') && a.includes('"linear.save_issue"={approval_mode="approve"}')));
+  // Resuming a Codex attempt via Linear app succeeds with a subset of PascalCase tools.
+  const resumedSubset = resolve({ mcp: 'absent' }, subsetAppDir, appPath());
+  assert.deepEqual(resumedSubset, appPath({ writeTools: ['linear.PostComment', 'linear.UpdateIssue'] }));
+  const subsetArgs = linearArgs(resumedSubset);
+  assert.ok(subsetArgs.some(a => a.includes('"linear.PostComment"={approval_mode="approve"}') && a.includes('"linear.UpdateIssue"={approval_mode="approve"}')));
 
   // Any non-empty host Linear tool set is accepted without requiring specific hardcoded tool names.
   assert.deepEqual(resolve({ mcp: 'absent' }, renamedAppDir, appPath()), appPath({ writeTools: ['linear.ListTeams'] }));

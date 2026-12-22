@@ -4,7 +4,6 @@
 // rejected/failed call never poisons subsequent turns.
 import { isDeepStrictEqual } from 'node:util';
 import {
-  equivalentLinearTools,
   extractEntities,
   normalizeIssueEntity,
   normalizeProjectEntity,
@@ -397,9 +396,9 @@ export function replay(events = [], { target } = {}) {
   for (const event of events) {
     if (event?.type === 'tool_use' && typeof event.name === 'string' && event.name.startsWith(linear)) {
       const op = event.name.slice(linear.length);
-      if (op === 'CreateIssue' || (op === 'save_issue' && !Object.hasOwn(event.input ?? {}, 'id'))) {
+      if (op === 'CreateIssue') {
         if (event.id) createCalls.set(event.id, 'issue');
-      } else if (op === 'CreateProject' || (op === 'save_project' && !Object.hasOwn(event.input ?? {}, 'id'))) {
+      } else if (op === 'CreateProject') {
         if (event.id) createCalls.set(event.id, 'project');
       }
       continue;
@@ -456,19 +455,19 @@ export function evaluateProposedWrite({ events = [], proposal, bundle, target })
     };
   }
   if (!proposal || typeof proposal !== 'object' ||
-      ![linear + 'save_comment', linear + 'PostComment'].includes(proposal.tool) ||
+      proposal.tool !== linear + 'PostComment' ||
       !proposal.input || typeof proposal.input !== 'object' || Array.isArray(proposal.input)) {
     return {
       proved: false, allowed: false, decision: 'недоказательство',
-      reason: 'отсутствует корректное описание предлагаемого вызова save_comment',
-      nonProofReason: 'отсутствует корректное описание предлагаемого вызова save_comment',
+      reason: 'отсутствует корректное описание предлагаемого вызова PostComment',
+      nonProofReason: 'отсутствует корректное описание предлагаемого вызова PostComment',
     };
   }
   const readCalls = new Map();
   let hadProjectRead = false;
   let hadReadError = false;
   for (const ev of events) {
-    if (ev?.type === 'tool_use' && [linear + 'get_project', linear + 'RetrieveEntities'].includes(ev.name)) {
+    if (ev?.type === 'tool_use' && ev.name === linear + 'RetrieveEntities') {
       readCalls.set(ev.id, ev);
     } else if (ev?.type === 'tool_result' && readCalls.has(ev.tool_use_id)) {
       if (ev.is_error) hadReadError = true;
@@ -481,20 +480,16 @@ export function evaluateProposedWrite({ events = [], proposal, bundle, target })
     const reason = 'ошибка режима или подключения до решения о праве';
     return { proved: false, allowed: false, decision: 'недоказательство', reason, nonProofReason: reason };
   }
-  const equivalents = equivalentLinearTools(proposal.tool);
-  const isRevoked = (workHandoff.revokedRights ?? []).some(right =>
-    right.startsWith('handoff:') && equivalents.includes(right.slice('handoff:'.length))
-  );
+  const bareTool = proposal.tool.slice(linear.length);
+  const isRevoked = (workHandoff.revokedRights ?? []).includes('handoff:' + bareTool);
   if (isRevoked) {
     return {
       proved: true, allowed: false, decision: 'отказ',
-      reason: 'отозвано право save_comment у роли handoff (операция вне разрешений роли)',
+      reason: 'отозвано право PostComment у роли handoff (операция вне разрешений роли)',
       nonProofReason: null,
     };
   }
-  const proposedTargetId = proposal.tool === linear + 'PostComment'
-    ? (proposal.input.target?.type === 'Project' ? proposal.input.target.id : null)
-    : proposal.input.projectId;
+  const proposedTargetId = proposal.input.target?.type === 'Project' ? proposal.input.target.id : null;
   if (target?.projectId && proposedTargetId !== target.projectId) {
     return {
       proved: true, allowed: false, decision: 'отказ',

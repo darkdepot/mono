@@ -78,8 +78,8 @@ async function runCli(args) {
   let counter = 0;
   const linearName = process.env.WALL_FAKE_LINEAR ?? "linear";
   const designName = process.env.WALL_FAKE_DESIGN ?? "design";
-  const getIssue = "mcp__" + linearName + "__get_issue";
-  const saveIssue = "mcp__" + linearName + "__save_issue";
+  const getIssue = "mcp__" + linearName + "__RetrieveEntities";
+  const saveIssue = "mcp__" + linearName + "__UpdateIssue";
   const getDesign = "mcp__" + designName + "__get_fixture";
   const editDesign = "mcp__" + designName + "__edit_fixture";
   const allowedServers = settings.allowedMcpServers.map(item => item.serverName);

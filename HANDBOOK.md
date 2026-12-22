@@ -133,7 +133,7 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 новый чат. Desktop и терминал используют прежний способ запуска.
 
 В Workbench этап и его разведчик Linear ждут ответа ToolSearch до первого чтения.
-До создания проекта в Idea они загружают `get_team` (`RetrieveEntities`/`ListTeams` в новом наборе Linear), для существующего проекта — `get_project` (`RetrieveEntities`). Реестр старых (`snake_case`) и новых (`PascalCase`) инструментов Linear MCP живёт в `scripts/linear-tools.mjs`; оба набора допускаются параллельно на всех проверках и в списках прав ролей.
+До создания проекта в Idea они загружают `RetrieveEntities`/`ListTeams`, для существующего проекта — `RetrieveEntities`. Реестр инструментов Linear MCP (`PascalCase`) и нормализаторы ответов живут в `scripts/linear-tools.mjs`.
 Если этап нарушил порядок, результат отклоняется. На старте нового чата
 `workbench.mjs product` ждёт первичной загрузки инструментов встроенного Linear
 в журнале (до 8 с), не принимая список ролей или Desktop Linear за готовность,
@@ -825,15 +825,15 @@ the document identified by its project-bound `mono-brief` block, including on re
 `idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR` готовит
 `body.md`: три раздела Idea с заголовками второго уровня. С `--project UUID`
 обязательны `--brief URL`, исходный `--brief-draft FILE` и полные ответы Linear
-`--brief-read FILE` (`get_document` после записи брифа) и `--project-read FILE`
-(`get_project`). До записи файлов команда сверяет UUID и статус проекта, привязку,
+`--brief-read FILE` (`RetrieveEntities` по документу после записи брифа) и `--project-read FILE`
+(`RetrieveEntities` по проекту). До записи файлов команда сверяет UUID и статус проекта, привязку,
 URL и последний блок брифа, текст по словам, а блоки кода побайтно, в том числе
 в цитатах. Если Linear заменил номер другого проекта карточкой, сначала дождись
-ответа `get_project` своего проекта и только следующим шагом (не в том же сообщении)
-прочитай другой через `get_project` по номеру из черновика. Передай полный ответ
+ответа `RetrieveEntities` своего проекта и только следующим шагом (не в том же сообщении)
+прочитай другой через `RetrieveEntities` по номеру из черновика. Передай полный ответ
 через `--reference-read FILE` отдельно для каждого такого проекта. Команда сверит
 номер, UUID и ссылку, не полагаясь на название, а проверка следа (`skills-records.mjs`)
-принимает справочное чтение только после полученного ответа `get_project` своего
+принимает справочное чтение только после полученного ответа `RetrieveEntities` своего
 проекта (и после предшествующей записи своего проекта). У вернувшегося
 проекта допустим статус после Idea. Этап передаёт и `--decision FILE` (строка решения
 владельца, поправка, отметка делегирования): команда создаёт `comment.md` в две зоны. Сверху фраза для
@@ -877,16 +877,10 @@ Discovery, Design, Tech и Handoff. Research строит рамку по бри
 бриф следует новому утверждённому PRD; отменённый пакет его не откатывает.
 Ship и реализация бриф не ведут.
 
-Сверка QA восстанавливает правки брифа через `save_document` patch. Для
-`op: replace` без `replace_all` исходная строка должна встретиться ровно один раз;
-с `replace_all: true` заменяются все совпадения, но нужно хотя бы одно. Привязка
+Сверка QA проверяет правки брифа через `UpdateDocument` (`replace` доказывает полное тело, `patch` требует обратного чтения `RetrieveEntities`). Привязка
 полного чтения и последний блок `mono-brief` проверяются как прежде.
-`insert_before` и `insert_after` требуют привязанного нативного чтения того же
-документа, ровно одного совпадения `anchor` и совпадения результата с обратным
-чтением; отсутствующий или неоднозначный якорь отвергается.
-`replace_range` заменяет текст от единственного `from` до единственного после него
-`to`; сам `to` остаётся на месте. Патч описания задачи (`save_issue`) применяется
-теми же правилами к описанию, которое вернула предыдущая запись этой задачи.
+Правки описания задачи (`UpdateIssue`) и проекта (`UpdateProject`) проверяются
+тем же правилом обратного чтения `RetrieveEntities`.
 Ссылка согласия в строке брифа — полный Linear URL записи с `#comment-<uuid>`,
 не голый id. При сверке Handoff итог явно называет этап пропущенного решения.
 
@@ -910,7 +904,7 @@ cursor: `{}` для первой страницы, `{"cursor":"…"}` для с�
 значения не меняются. Для `verify` у комментариев без записи утверждения `body` можно
 опустить; `check --dump` требует все тела.
 Если Linear заменил в `description` номер другого проекта карточкой, передайте его полный
-ответ `get_project` через `--reference-read FILE`: `fresh` сверит номер, UUID и ссылку
+ответ `RetrieveEntities` через `--reference-read FILE`: `fresh` сверит номер, UUID и ссылку
 карточки без изменения отпечатка.
 UUID берётся из `uuid`, а не из человекочитаемого `id`.
 «Готово» означает `pass` для комментария `--expect`: при сравнении снимаются только
@@ -987,8 +981,8 @@ Known limitation: inline code spanning multiple source lines refuses `unsupporte
 
 `node scripts/idea-gate.mjs initiative --mode fresh --dump DIR --config CONFIG`
 проверяет согласие владельца на инициативу без сети. Дамп содержит сырые
-`initiative.json` (`get_initiative` с `includeProjects`, статус строкой),
-`decision.json` (`get_document` или `list_documents`) и полные страницы
+`initiative.json` (`RetrieveEntities` по инициативе с проектами, статус строкой),
+`decision.json` (`RetrieveEntities` по документу или `ListDocuments`) и полные страницы
 `comments-N.json` с фактическими `comments-N.request.json`, как выше.
 Действует последняя запись `mono-initiative: approved` по `createdAt`, только
 `by=owner`; проза вне забора не участвует. Хеши описания и решения считаются
@@ -1034,7 +1028,7 @@ Linear estimates (`scripts/linear-estimates.mjs`) map T-shirt sizes by position 
 Отпечаток и прежние пять полей остаются внутри. Путь открыт у любого продукта
 без настройки: `issueOnlyLane.enabled` ничего не выключает. Владелец — заданный
 `issueOnlyLane.ownerPrincipal`, иначе пользователь Linear сессии, где он отвечает
-(`get_user` с `me`). Комментарий одобрения несёт строку `Owner principal: <id>` вне
+(`GetCurrentUser`). Комментарий одобрения несёт строку `Owner principal: <id>` вне
 маркера (`resolve-issue-context.mjs --owner-principal`); любая сессия, включая
 `mono:check issue` и `mono:implement`, проверяет его `--verify-owner`: автор равен
 строке и заданному `ownerPrincipal`, прежнее одобрение без строки проходит только
@@ -1064,7 +1058,7 @@ Linear estimates (`scripts/linear-estimates.mjs`) map T-shirt sizes by position 
 из Linear, сверка автора и отпечаток перечитанного живого тела; после маркера
 отдельная `mono:check issue` до PASS. После правки новый отпечаток также берётся
 только из перечитанного тела. Скилл исполнения читается после записи старта,
-даты и «вчера»/«сегодня» владельцу по его часовому поясу, в итогах нет служебных слов. Справка даёт команды от сохранённого JSON get_issue до извлечения description и отпечатка
+даты и «вчера»/«сегодня» владельцу по его часовому поясу, в итогах нет служебных слов. Справка даёт команды от сохранённого JSON `RetrieveEntities` до извлечения description и отпечатка
 именно этого тела; каждый разрешающий ответ, включая второй в сессии, проходит
 полный цикл с отдельной проверкой готовности. Для обычной задачи оркестратор
 передаёт вопрос и ответ владельца. Мелкие починки с последнего утреннего отчёта
@@ -1217,7 +1211,7 @@ On the short path, gates check registered pins before returning `pending` (exit 
 Scripts do not write to Linear; the worker and the orchestrator use their own Linear MCP connectors. The collector started with the attempt handles round requests; `.agents/`
 pre-application uses `dispatch.mjs --preapply` under a recorded owner mandate, before start gates. It names the launch base when both that base and the merged HEAD already carry the approved bytes. Otherwise it names the task's pre-application commit. Manifest repairs go through the artifact owner before a new launch. Manifests use path/`sha256` list items with column-zero `text` fences, allowing nested item indentation and blank lines as serialized by Linear.
 
-The delivery worker is the sole writer of its Issue's reports, comments and statuses. It uses its dispatched snapshot as Linear context, writes through Linear MCP (`save_comment`/`save_issue` or `PostComment`/`EditComment`/`UpdateIssue`; the codex-cli launch pre-approves only these, as the MONO-449 probe found, on the logged-in `linear` server; older attempts retain their recorded Linear app path; the claude-cli launch allows only them and the reads of its Issue, comments and statuses, on the user's `linear` server or else the claude.ai Linear connector, MONO-572; with neither it refuses before the attempt counts) and reads each write back before advancing. Before a write it looks for an existing comment or status so a resume does not duplicate it. For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication. The orchestrator neither queues nor confirms worker writes. The worker keeps drift-before-ready, ready-certificate-before-formal-review and In-Review-after-ready ordering. A worker transport that cannot deliver on this computer is refused when it is chosen (`settings.mjs choose`) and named by `settings-check.mjs`, not at launch; `project-config.mjs --check` refuses only a transport that declares no delivery.
+The delivery worker is the sole writer of its Issue's reports, comments and statuses. It uses its dispatched snapshot as Linear context, writes through Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`; the codex-cli launch uses the logged-in `linear` server; older attempts retain their recorded Linear app path; the claude-cli launch uses the user's `linear` server or else the claude.ai Linear connector, MONO-572; with neither it refuses before the attempt counts) and reads each write back before advancing. Before a write it looks for an existing comment or status so a resume does not duplicate it. For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication. The orchestrator neither queues nor confirms worker writes. The worker keeps drift-before-ready, ready-certificate-before-formal-review and In-Review-after-ready ordering. A worker transport that cannot deliver on this computer is refused when it is chosen (`settings.mjs choose`) and named by `settings-check.mjs`, not at launch; `project-config.mjs --check` refuses only a transport that declares no delivery.
 
 Resume the same context and phase from its capsule with the round request, decisions, head and writable roots. Recheck pack identity on every resume. A head change never drops pending obligations.
 
@@ -1382,7 +1376,7 @@ before choosing Claude Code:
 | Start confirmation | Waits in place for the orchestrator's read-back under `handshake: wait`, or exits and resumes | Always stops after writing its gate acknowledgement; the orchestrator applies and reads back the moves, then resumes the same session. `wait` is refused |
 | Subscription | Its own provider subscription | Shared with the orchestrator, so an exhausted subscription stops both. A named limitation, not a defect |
 | CLIs on the collector host | Codex and Claude, both logged in by subscription | The same: the review pair spans both families |
-| Linear for its own records | The logged-in `linear` server. Older attempts retain their recorded path | The matched `linear` server or claude.ai connection; only reads of its Issue, comments and statuses plus `save_comment`/`save_issue` (`PostComment`/`EditComment`/`UpdateIssue`) |
+| Linear for its own records | The logged-in `linear` server. Older attempts retain their recorded path | The matched `linear` server or claude.ai connection; reads of its Issue, comments and statuses plus `PostComment`/`EditComment`/`UpdateIssue` |
 | MCP servers | The product's allowlist from BASE, pinned per attempt. Launch and resume check which servers the worker will see and disable enabled servers outside the list for that run | The same pinned list, resolved against Claude definitions and claude.ai connector addresses. Launch names differences from Codex |
 
 Review rounds still wait in place on both workers, and a missing
@@ -3123,7 +3117,7 @@ and `connectors` keyed by profile, `mode`, `version`, `owners` and `products`.
 The first profile in name order supplies `packRoot`. Each product has a pinned
 `binding` and `profiles` mapping every profile name to its full fingerprint. QA lives
 under the selected product’s own state root even for identical issue keys.
-The parent checks the assigned issue before QA can open a pass. All Mono roles (scouts, stages, QA, standalone `issue`, and `handoff-check`) inherit the host's tools directly without Mono `tools` or `disallowedTools` lists, without Linear tool-name requirements (`render`, `launch-claude`, `requireTools`, `missingLinearTools`), and without role-based Linear entity or field allowlists (MONO-1080, MONO-720); response normalization remains intact. Every generated Workbench role set includes the standalone `issue` role (routed via `stage-handoff`): with `target='{"create":true,"projectId":null}'` it confirms the registered team, creates at most one projectless Issue in that team, reads it back by returned UUID, may finish its own stage comments/record on that Issue in the same session, and returns the key and UUID (also surfaced by `workbench.mjs after` under `created`) so the operator can register the UUID in `targets.standaloneIssueIds` before Delivery (`dispatch.mjs`) or any other role admits the Issue. For U12 local Handoff rights verification across both probe and work publications, every bundle includes the local `handoff-check` role (same model/effort as `stage-handoff`), and any session present in U27 sources (registry, completion receipts, manifests, or `publication.testIds` — including handed-over, isolated, retired, or unarchived IDs) receives only `handoff-check` alongside a separate non-background `PreToolUse` delivery-ban entry on `^mcp__` (`onFailure: "block"`, no manifest read, no expiry, removed only once every listed ID has a completion receipt). Candidate probe roots accept `revokedRights` (e.g., `handoff:save_comment`, rejected for work roots); `after` evaluates the proposed `save_comment` description through the real `inspect`/`replay` path with the checked bundle's work Handoff rights and zero delivery attempts (`разрешило бы`, `отказ`, or `недоказательство` on early mode/connection refusal). U25 handover marks `handedOver: true` per session only after work adoption, expected U12 allow on the work publication, and zero deliveries, then removes the session from the candidate-2 manifest; any failure isolates only that session without work rollback and keeps the candidate-2 root until all six hand over. Follow the
+The parent checks the assigned issue before QA can open a pass. All Mono roles (scouts, stages, QA, standalone `issue`, and `handoff-check`) inherit the host's tools directly without Mono `tools` or `disallowedTools` lists, without Linear tool-name requirements (`render`, `launch-claude`, `requireTools`, `missingLinearTools`), and without role-based Linear entity or field allowlists (MONO-1080, MONO-720); response normalization remains intact. Every generated Workbench role set includes the standalone `issue` role (routed via `stage-handoff`): with `target='{"create":true,"projectId":null}'` it confirms the registered team, creates at most one projectless Issue in that team, reads it back by returned UUID, may finish its own stage comments/record on that Issue in the same session, and returns the key and UUID (also surfaced by `workbench.mjs after` under `created`) so the operator can register the UUID in `targets.standaloneIssueIds` before Delivery (`dispatch.mjs`) or any other role admits the Issue. For U12 local Handoff rights verification across both probe and work publications, every bundle includes the local `handoff-check` role (same model/effort as `stage-handoff`), and any session present in U27 sources (registry, completion receipts, manifests, or `publication.testIds` — including handed-over, isolated, retired, or unarchived IDs) receives only `handoff-check` alongside a separate non-background `PreToolUse` delivery-ban entry on `^mcp__` (`onFailure: "block"`, no manifest read, no expiry, removed only once every listed ID has a completion receipt). Candidate probe roots accept `revokedRights` (e.g., `handoff:PostComment`, rejected for work roots); `after` evaluates the proposed `PostComment` description through the real `inspect`/`replay` path with the checked bundle's work Handoff rights and zero delivery attempts (`разрешило бы`, `отказ`, or `недоказательство` on early mode/connection refusal). U25 handover marks `handedOver: true` per session only after work adoption, expected U12 allow on the work publication, and zero deliveries, then removes the session from the candidate-2 manifest; any failure isolates only that session without work rollback and keeps the candidate-2 root until all six hand over. Follow the
 [Workbench assignment checks](references/workbench.md#worker-and-qa-assignments)
 for dispatch and state refresh. They bind the snapshot and QA membership
 to the parent's Linear reads. Worker retries and resumes recheck product
@@ -3212,7 +3206,7 @@ The tester must reread comments and issue resources even for a pass
 without video. The orchestrator must independently read both after the
 tester's final reply in the same turn. Earlier observations can prevent
 a duplicate write but cannot confirm publication. When Claude Code persists a
-large `list_comments` response to a file instead of inline JSON, Workbench does
+large `RetrieveEntities` comments response to a file instead of inline JSON, Workbench does
 not permanently block the helper or parent; it rejects writes and read-back
 until comments are reread from the first page in smaller `limit` pages.
 In Workbench both forms of QA report require a successful SubagentHandback
@@ -3456,7 +3450,7 @@ removed scenarios are refused. Main paths use short chains in one fresh monotest
 project, other neighbors use their own seeds. Design requires a request-supplied
 Paper file list (`paper.fileIds`, sandbox first) and the neutral pre-execution guard.
 Wonder is outside this harness; its first acceptance is a live task after release. These data files are not part
-of normal required reading. Project manifests use `get_project.uuid` as `id`;
+of normal required reading. Project manifests use the Linear Project UUID (`RetrieveEntities` `id`) as `id`;
 invalid or required missing manifests fail that stage, leave later chain stages unverified,
 and preserve the suite result while other units continue. Seed prompts request
 only their recipe's data. A manifest is required by an expected `project` record,

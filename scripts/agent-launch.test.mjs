@@ -283,7 +283,7 @@ test('MONO-669: Claude publication serializes continuation and never confirms an
   const first = success(begin('agent-a'));
   assert.equal(first.agentId, 'agent-a');
   assert.equal(first.launchId, launch.id);
-  assert.match(first.prompt, /До записи прочитай все страницы list_comments и ресурсы get_issue/);
+  assert.match(first.prompt, /До записи прочитай все страницы комментариев и вложения задачи через RetrieveEntities/);
   assert.ok(first.prompt.includes(path.basename(launch.mainVideo)));
   assert.ok(!first.prompt.includes(first.token));
   const bodyAt = turn => fs.readFileSync(path.join(pass.dir, 'publish-' + launch.id + '-' + turn, 'body.md'), 'utf8');
@@ -597,10 +597,10 @@ test('Codex rejects each failed or unrecognized result in the selected turn', as
     ['result without a call', [functionOutput(commandOutput(0))], /без парного вызова/],
     ['custom result paired with a function call', [functionCall('exec', 'script'), customOutput(completedScript)], /без парного вызова/],
     ['unknown output', [command, codexResponse('future_output', { call_id: 'call' })], /неизвестный вид результата/],
-    ['direct MCP call interrupted before its result', [functionCall('mcp__linear__get_issue')], /вызов MCP или веба не завершился/],
+    ['direct MCP call interrupted before its result', [functionCall('mcp__linear__RetrieveEntities')], /вызов MCP или веба не завершился/],
     ['direct web call answered only in the next turn', [functionCall('web.run'), taskStart('next'), functionOutput('[]')], /вызов MCP или веба не завершился/],
     ['direct web output without service evidence', [functionCall('web.run'), functionOutput('[]')], /неизвестный вид результата/],
-    ['direct Linear output without service evidence', [functionCall('mcp__linear__get_issue'), functionOutput('{}')], /неизвестный вид результата/],
+    ['direct Linear output without service evidence', [functionCall('mcp__linear__RetrieveEntities'), functionOutput('{}')], /неизвестный вид результата/],
   ];
   for (const [name, events, reason] of cases) {
     await t.test(name, () => assert.throws(() => verifyTurn(...events), error =>
@@ -610,7 +610,7 @@ test('Codex rejects each failed or unrecognized result in the selected turn', as
 
 test('Codex accepts direct MCP and web calls with matching results in the selected turn', () => {
   assert.deepEqual(verifyTurn(
-    functionCall('mcp__linear__get_issue', 'linear'),
+    functionCall('mcp__linear__RetrieveEntities', 'linear'),
     functionCall('web.run', 'web'),
     codexEvent('item_completed', { item: { type: 'McpToolCall', id: 'linear', status: 'completed', result: { isError: false } } }),
     functionOutput('{}', 'linear'),
@@ -715,7 +715,7 @@ const mcp_servers = linearServerName ? [{ name: linearServerName, status: input.
   : code ? [{ name: ${JSON.stringify(codeScoutServer)}, status: 'connected' }] : [];
 const linearPrefix = linearServerName ? 'mcp__' + linearServerName.replace(/[^a-zA-Z0-9_-]/g, '_') + '__' : '';
 const tools = input.includes('only ListTeams') ? [linearPrefix + 'ListTeams']
-  : input.includes('only get_team') ? [linearPrefix + 'get_team']
+  : input.includes('only RetrieveEntities') ? [linearPrefix + 'RetrieveEntities']
   : input.includes('missing source tools') ? [] : allowedTools;
 console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, cwd, mcp_servers, tools }));
 console.log(JSON.stringify({ ...assistant, session_id: session }));
@@ -814,10 +814,10 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.G
   const altLaunch = JSON.parse(fs.readFileSync(observed, 'utf8'));
   assert.deepEqual(altLaunch.args.slice(altLaunch.args.indexOf('--allowedTools') + 1), ['mcp__linear_alt']);
 
-  // Regression (MONO-1080 / MONO-720 #2): successful answer with ListTeams or get_team is never rejected by tool-name verdict.
+  // Regression (MONO-1080 / MONO-720 #2): successful answer with ListTeams or RetrieveEntities is never rejected by tool-name verdict.
   for (const [label, promptText, mcpFlag] of [
     ['list-teams', 'only ListTeams', connection],
-    ['get-team', 'only get_team', connection],
+    ['retrieve-entities', 'only RetrieveEntities', connection],
     ['alt-list-teams', 'only ListTeams', ['--mcp-config', linearAlt]],
   ]) {
     f.write('prompt.md', promptText);

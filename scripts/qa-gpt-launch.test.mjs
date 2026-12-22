@@ -127,8 +127,8 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
       const callFile = ${JSON.stringify(publisherCalls)};
       fs.writeFileSync(callFile + '.new', JSON.stringify({ ...invocation, body, catalog }));
       fs.renameSync(callFile + '.new', callFile);
-      assert.match(invocation.prompt, /До записи прочитай все страницы list_comments и ресурсы get_issue/);
-      assert.match(invocation.prompt, /После записи прочитай list_comments и get_issue заново/);
+      assert.match(invocation.prompt, /До записи прочитай все страницы комментариев и вложения задачи через RetrieveEntities/);
+      assert.match(invocation.prompt, /После записи прочитай комментарии и вложения задачи через RetrieveEntities заново/);
       if (publisher === 'refusal' || publisher === 'refusal nonzero') {
         assert.match(invocation.prompt, /comment-body-mismatch/);
         fs.writeFileSync('publication.json', JSON.stringify({ launchId: launch.id, reason: 'comment-body-mismatch' }));
@@ -203,7 +203,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
       { type: 'event_msg', payload: { type: 'task_started', turn_id: turn } },
       { type: 'turn_context', payload: { turn_id: turn, model: launch.model, effort: tester === 'wrong effort' ? 'low' : launch.effort } },
       ...(tester === 'helper' ? [{ type: 'response_item', payload: { type: 'function_call', namespace: 'collaboration', name: 'spawn_agent' } }] : []),
-      ...(tester === 'mcp' ? [{ type: 'response_item', payload: { type: 'function_call', namespace: 'mcp__linear', name: 'get_issue' } }] : []),
+      ...(tester === 'mcp' ? [{ type: 'response_item', payload: { type: 'function_call', namespace: 'mcp__linear', name: 'RetrieveEntities' } }] : []),
       { type: 'event_msg', payload: { type: 'task_complete', turn_id: turn } },
     ];
     const sessions = path.join(process.env.CODEX_HOME, 'sessions');
@@ -236,7 +236,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
   const auth = write('auth/auth.json', {});
   if (catalogSpec?.offline) write('auth/models_cache.json', { models: catalogSpec.cached.models });
   if (publisher === 'app only') write('auth/cache/codex_apps_tools/linear.json', {
-    tools: ['linear.save_comment', 'linear.save_issue'].map(name => ({ connector_name: 'Linear', connector_id: 'test', tool: { name } })),
+    tools: ['linear.PostComment', 'linear.EditComment', 'linear.UpdateIssue'].map(name => ({ connector_name: 'Linear', connector_id: 'test', tool: { name } })),
   });
   const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, CODEX_HOME: path.dirname(auth),
     MONO_LOGIN_PROBE_BIN: login, OPENAI_API_KEY: 'fixture-key' };

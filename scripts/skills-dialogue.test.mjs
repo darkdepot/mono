@@ -58,7 +58,7 @@ for(const host of ['claude','codex'])for(const scenario of shippedCatalog.scenar
  const authFile=path.join(dir,'auth.json');fs.writeFileSync(authFile,'{}');
  const result=await runScenario({host,cwd:dir,packRoot:process.cwd(),outputDir:path.join(dir,'run'),authFile,timeoutMs:10000,idleMs:10,
   binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-text-host.mjs'),'plan','--plan',plan]},
-  mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__get_workspace',path:['name'],equals:'Test Space'},
+  mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'},
   scenario:{prompt:'Run text',allowedTools:['*'],...flow}});
  assert.equal(result.status,'passed',JSON.stringify(result));
  assert.deepEqual(result.replies.map(r=>r.reply),flow.expectedReplies.map(r=>r.intent==='inherited'?null:r.reply));assert(result.replies.every(r=>r.received));

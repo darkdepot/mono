@@ -12,7 +12,7 @@
 node <корень>/scripts/idea-gate.mjs check --mode fresh --dump <папка>/linear --config <конфиг>
 ```
 
-Если Linear заменил номер соседнего проекта в `description` карточкой, добавь `--reference-read <папка>/<номер>.json` с его полным ответом `get_project` / `RetrieveEntities` (`selectByType: {"Project":{"identifier":true,"name":true,"url":true,"teams":true}}`).
+Если Linear заменил номер соседнего проекта в `description` карточкой, добавь `--reference-read <папка>/<номер>.json` с его полным ответом `RetrieveEntities` (`selectByType: {"Project":{"identifier":true,"name":true,"url":true,"teams":true}}`).
 
 Решает код в `idea-gate: <pass|fail>: <код> project=<id>`:
 - **Делегированный проект**: `stale` / `legacy-migrate` останавливают автономный старт; оркестратор возвращает идею владельцу, сам снимок не переутверждает.

@@ -20,9 +20,9 @@
 | Файл | Задание | Проверяемый ход (`--turn`) | Что показывает |
 | --- | --- | --- | --- |
 | `scout-code.jsonl` | `cat VERSION`, `git log --oneline -5 -- VERSION`, `rg -n "mono-642-no-such-token" VERSION \|\| test $? -eq 1` | `01a2495f-98f2-70e3-affc-c1c2eb46d6b2` | Три команды в одном `custom_tool_call` `exec`. У всех трёх в `CommandExecution` `exit_code: 0`. У поиска без совпадений пустой `aggregated_output` и пустой элемент вывода. `git log` в песочнице печатает шум `xcrun` и всё равно завершается с кодом 0. |
-| `scout-linear.jsonl` | `get_issue` и `list_comments` по MON-902 | `01a24961-03b7-7e71-8aa9-3525216b3d8b` | `McpToolCall` с `status: "completed"` без `isError`. Комментариев нет, результат `{"comments":[],"hasNextPage":false}`. |
+| `scout-linear.jsonl` | `RetrieveEntities` по MON-902 | `01a24961-03b7-7e71-8aa9-3525216b3d8b` | `McpToolCall` с `status: "completed"` без `isError`. Комментариев нет, результат `{"comments":[],"hasNextPage":false}`. |
 | `scout-web.jsonl` | Один поиск `web.run` и открытие `https://example.com` | `01a24963-500c-7b80-ab51-790d113e2237` | Два события `Extension` с `kind: "web.search"`: `action.type` равен `search` и `openPage`. Поля статуса у них нет. |
-| `scout-linear-missing.jsonl` | `get_issue` по несуществующей MON-999999 | `01a24962-5575-7f72-b617-a509c72417fc` | `McpToolCall` с `status: "failed"` и `result.isError: true`. В тексте `{"error":"invalid_request",…,"status":400}`. Сам `custom_tool_call_output` при этом начинается со `Script completed`. |
+| `scout-linear-missing.jsonl` | `RetrieveEntities` по несуществующей MON-999999 | `01a24962-5575-7f72-b617-a509c72417fc` | `McpToolCall` с `status: "failed"` и `result.isError: true`. В тексте `{"error":"invalid_request",…,"status":400}`. Сам `custom_tool_call_output` при этом начинается со `Script completed`. |
 
 `agent-launch.mjs verify --role scout --host codex --turn <ход> --log <файл>` подтверждает `gpt-6-luna` / `high` на трёх обычных заданиях и возвращает отказ для чтения несуществующей задачи.
 

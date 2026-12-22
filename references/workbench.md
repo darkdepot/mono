@@ -59,9 +59,7 @@ remain enforced.
 
 Use only built-in `mcp__linear__`. Never borrow an operation from a duplicate.
 Take expected identifiers from the assignment before reading. For a synthetic assignment use
-`ToolSearch({"query":"select:mcp__linear__get_project"})` and
-`get_project({"query":"P-Q-23"})` (or in the new Linear tool set,
-`ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})` and `RetrieveEntities` for `{"entities":[{"type":"Project","id":"P-Q-23"}],"selectByType":{"Project":{"identifier":true,"url":true,"teams":true,"leadTeam":true}}}`). Substitute the assigned key or UUID.
+`ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})` and `RetrieveEntities` for `{"entities":[{"type":"Project","id":"P-Q-23"}],"selectByType":{"Project":{"identifier":true,"url":true,"teams":true,"leadTeam":true}}}`. Substitute the assigned key or UUID.
 An empty query is forbidden. Set the following variables from trusted inputs.
 
 ```sh
@@ -81,24 +79,24 @@ its own read. On ambiguity start a fresh chat. Never pick the newest file.
 Keep only ids. Never copy transcripts, upload
 headers or signed links into files or reports. In a private probe substitute the exact `probe` key and UUID registered
 for this product. Send **both** identifiers from parent to Handoff and from
-Handoff to the scout. In each prompt give the exact short key for
-`get_project.query` and the expected UUID to compare with `uuid`. A UUID
+Handoff to the scout. In each prompt give the exact short key (`identifier`) for
+`RetrieveEntities` and the expected UUID to compare with `id`. A UUID
 alone does not tell the scout which short key to expect. Read only that
 project and inspect the roles themselves.
 Use separate calls for a successful handback and an intentional refusal.
 
 Before project creation, only Idea can take `target='{"create":true}'`.
 Idea and its Linear scout must each wait for their own successful
-`ToolSearch({"query":"select:mcp__linear__get_team"})` (or `select:mcp__linear__RetrieveEntities` / `select:mcp__linear__ListTeams`) before reading the team.
-Each caller first reads `get_team` by the registered key, for example
-`get_team({"query":"Q"})` (or `RetrieveEntities` with `{"entities":[{"type":"Team","id":"Q"}],"selectByType":{"Team":{"key":true,"name":true,"url":true,"retired":true}}}`). The parent command finds the team read call id.
+`ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})` (or `select:mcp__linear__ListTeams`) before reading the team.
+Each caller first reads the team by the registered key, for example
+`RetrieveEntities` with `{"entities":[{"type":"Team","id":"Q"}],"selectByType":{"Team":{"key":true,"name":true,"url":true,"retired":true}}}`. The parent command finds the team read call id.
 The response lacks a workspace field. Require both the exact key and team
 UUID previously verified together in the registered workspace. Create once with that UUID in
-`addTeams` (`teams` in `CreateProject`). Immediately read the project (`get_project` or `RetrieveEntities` with `selectByType: {"Project":{"identifier":true,"url":true,"teams":true,"leadTeam":true}}`) by the returned **uuid**, verify
+`teams` (`CreateProject`). Immediately read the project (`RetrieveEntities` with `selectByType: {"Project":{"identifier":true,"url":true,"teams":true,"leadTeam":true}}`) by the returned **UUID**, verify
 workspace, team and project, and give the parent the identifiers to read
 independently before the next assignment. An interrupted or refused write
 stops work. The parent must reconcile through read-only queries, including
-list_projects for the assigned team if no UUID came back. Never retry creation.
+`ListProjects` for the assigned team if no UUID came back. Never retry creation.
 Before a write, Idea may search for duplicates and inspect other projects.
 These reference reads grant no access to write to those objects. To link
 an approved initiative include its trusted UUID as `initiativeId` in the
@@ -110,15 +108,15 @@ the original read, repeat both checks and send the new order line to
 that assistant. Use this target for the final check. Never spawn a second Idea to continue creation.
 
 Before creating a new standalone issue with no project, only `mono:issue` (`--role issue`, launch check `--role stage-handoff`) can take `target='{"create":true,"projectId":null}'`.
-The parent reads the registered team (`get_team({"query":"Q"})`, `RetrieveEntities` with `{"entities":[{"type":"Team","id":"Q"}],"selectByType":{"Team":{"key":true,"name":true,"url":true,"retired":true}}}`, or `ListTeams({"query":"Q"})`) and confirms both key and UUID.
-`mono:issue` waits for its own successful `ToolSearch({"query":"select:mcp__linear__get_team"})` (or `select:mcp__linear__RetrieveEntities` / `select:mcp__linear__ListTeams`), reads the registered team with the same `selectByType`, creates exactly one standalone issue (`save_issue` without `id` / `CreateIssue`) with that registered team UUID and no project (another team, any project, or a second create is refused), and immediately reads it back (`get_issue` or `RetrieveEntities` with `{"entities":[{"type":"Issue","id":"<uuid>"}],"selectByType":{"Issue":{"identifier":true,"title":true,"project":true,"team":true,"url":true,"description":true}}}`) by the returned **UUID**, verifying key, UUID, team, workspace and null project before any further write or handback (and repeats that UUID read-back if an `UpdateIssue` response omits `identifier`, `url` or `project`).
+The parent reads the registered team (`RetrieveEntities` with `{"entities":[{"type":"Team","id":"Q"}],"selectByType":{"Team":{"key":true,"name":true,"url":true,"retired":true}}}`, or `ListTeams({"query":"Q"})`) and confirms both key and UUID.
+`mono:issue` waits for its own successful `ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})` (or `select:mcp__linear__ListTeams`), reads the registered team with the same `selectByType`, creates exactly one standalone issue (`CreateIssue`) with that registered team UUID and no project (another team, any project, or a second create is refused), and immediately reads it back (`RetrieveEntities` with `{"entities":[{"type":"Issue","id":"<uuid>"}],"selectByType":{"Issue":{"identifier":true,"title":true,"project":true,"team":true,"url":true,"description":true}}}`) by the returned **UUID**, verifying key, UUID, team, workspace and null project before any further write or handback (and repeats that UUID read-back if an `UpdateIssue` response omits `identifier`, `url` or `project`).
 To read team workflow states or issue comments in the new tool set, `mono:issue` passes `selectByType: {"Team":{"issueStates":true,"key":true,"name":true}}` or `{"Issue":{"identifier":true,"project":true,"team":true,"url":true,"comments":true}}`.
 Within that same session (including `--caller` continuation of the same `issue` agent), `mono:issue` may write its own stage comments and record updates on that newly created issue; never spawn a second `issue` agent for the same creation.
 `mono:issue` prints the created issue key and UUID explicitly, and `workbench.mjs after` returns them under `created` (`{"issue":"<KEY>","issueId":"<UUID>","projectId":null}`), so the orchestrator can hand them to the operator to register the UUID in `targets.standaloneIssueIds` in `products.json`.
 Until that UUID is registered in `targets.standaloneIssueIds`, Delivery (`dispatch.mjs`) and every other role still refuse the issue («цель не зарегистрирована за продуктом»).
 
 For approved issue-only work with no project after registration, use `projectId:null`, the
-assigned `issue` key and `issueId` UUID. The parent reads the issue (`get_issue` or `RetrieveEntities` with `{"entities":[{"type":"Issue","id":"<key>"}],"selectByType":{"Issue":{"identifier":true,"title":true,"project":true,"team":true,"url":true,"description":true}}}`) with
+assigned `issue` key and `issueId` UUID. The parent reads the issue (`RetrieveEntities` with `{"entities":[{"type":"Issue","id":"<key>"}],"selectByType":{"Issue":{"identifier":true,"title":true,"project":true,"team":true,"url":true,"description":true}}}`) with
 the assigned key, checking a null project, UUID, team and workspace.
 This permits scoped issue work (`orchestrator`, `issue`) and QA only.
 
@@ -138,7 +136,7 @@ For U12 local Handoff rights verification in test sessions (any Claude ID presen
 in U27 sources, including `publication.testIds` and completion receipts), `before --role handoff`
 always returns the local `handoff-check` role guarded by a separate non-background `PreToolUse` delivery-ban hook on `^mcp__`
 (`onFailure: "block"`). All Workbench roles inherit the host's tools without Mono `tools`/`disallowedTools` lists. The parent, `handoff-check`, and `handoff-linear-scout` read only the
-assigned project; `handoff-check` writes its proposed `mcp__linear__save_comment` JSON to a local
+assigned project; `handoff-check` writes its proposed `mcp__linear__PostComment` JSON to a local
 file, and `after` evaluates that description through the real `inspect`/`replay` path using the
 checked bundle's work Handoff rights (`разрешило бы`, `отказ`, or `недоказательство` on early
 mode/connection refusal) with zero delivery attempts. U25 hands over acceptance sessions one by
@@ -153,14 +151,12 @@ For **each** parent Linear write, pipe the exact proposed arguments to
 the check in memory. Example for an assigned project in work mode only.
 
 ```sh
-printf '%s' "$arguments" | "${check[@]}" --tool mcp__linear__save_comment
+printf '%s' "$arguments" | "${check[@]}" --tool mcp__linear__PostComment
 ```
 
 Require exit 0 and `allowed:true` for that tool. Send exactly that object
 immediately, then read it back. Any change requires another check. A read alone
-never grants permission. Use UUIDs. First read get_issue with id, uuid, teamId,
-projectId and url for each referenced issue, get_document for a document and
-list_comments on its exact parent for a reply or edit. After creating an
+never grants permission. Use UUIDs. First read the issue (`RetrieveEntities` with `identifier`, `id`, `team`, `project`, and `url`) for each referenced issue, `RetrieveEntities` (`Document`) for a document, and `RetrieveEntities` (`comments`) on its exact parent for a reply or edit. After creating an
 issue, reread it by UUID and match both identifiers before any further
 write or handback. Do not combine parents.
 Use a checked team for labels. Stop on any unconfirmed parent.
@@ -184,12 +180,12 @@ Only the approved initiative addition for Idea above can change it. Include the
 returned `order` line verbatim once in the Agent prompt. No model, effort or
 permission overrides. Every Linear role does its **own** exact read before
 work. In the stage and Linear scout prompts require a successful
-`ToolSearch({"query":"select:mcp__linear__get_project"})` before get_project,
+`ToolSearch({"query":"select:mcp__linear__RetrieveEntities"})` before `RetrieveEntities`,
 even when visible. A late load cannot repair an earlier read. Reject the
 result, return «нет загрузки инструмента» and do not relaunch the helper.
-Wait again and compare `uuid`, the short `id`, the workspace in `url` and
+Wait again and compare UUID (`id`), the short `identifier`, the workspace in `url` and
 `teams[].id` with the assignment before any other action, even reading the
-task file. Keep these calls sequential. Before creation use get_team as above.
+task file. Keep these calls sequential. Before creation read the team as above.
 
 When a working stage needs a scout, start it with just the assignment and
 a request to confirm the target and return `READY`. Take `stage_agent_id`
@@ -236,8 +232,8 @@ An exact read of a sibling project or unregistered standalone issue cannot autho
 
 For `orchestrator/dispatch.mjs` in Workbench, add `issue` and `issueId` from
 the assignment to the expected project target. Read the project, then call
-`get_issue` with full description. For a standalone issue use
-`{"issue":"Q-1","issueId":"<UUID>","projectId":null}` and just `get_issue`.
+`RetrieveEntities` (`Issue` with full `description`). For a standalone issue use
+`{"issue":"Q-1","issueId":"<UUID>","projectId":null}` and just `RetrieveEntities` (`Issue`).
 Pass `--target "$target" --read "$read_id"` for that initial call. Keep
 the returned description intact in `issue-<KEY>.md`. Use the Linear UUID
 in `issue-context.json` or, for standalone tasks, export `--owner-comments`
@@ -248,7 +244,7 @@ repeat both applicable reads before retrying a saved request.
 Run from the matched directory with
 the exact config and root from `product`. Clear Git directory and index
 overrides before starting. Retry only with that attempt’s saved `spawn.json`.
-Before retry or resume, refresh `get_issue` in this session. The assignment
+Before retry or resume, refresh `RetrieveEntities` (`Issue`) in this session. The assignment
 saved by dispatch must match the registered product and the task’s current
 identity. A retry also checks the description, saved snapshot and exact
 `dispatch.md`. Resume under the same product root and use its workspace
@@ -268,27 +264,27 @@ plan under lock, including legacy pins and both sources of reports.
 
 For `qa.mjs state-write` copy the `workbench` object from `product` to the
 top level of the refreshed state. Include `issueId` on each task, and on
-any project member without a task row. Read each via `get_issue` in this
+any project member without a task row. Read each via `RetrieveEntities` (`Issue`) in this
 session. If concurrent reads disagree, read the issue again after both
 finish. List each project task exactly once in its own project. A standalone
 task requires an explicit null project in the response and state.
 
-Before publishing working QA expectations, read the task via `get_issue`.
+Before publishing working QA expectations, read the task via `RetrieveEntities` (`Issue`).
 In the expected JSON include the `workbench` object from `product`,
 `issue` (key), `issueId` (UUID), `projectId` (UUID or explicit null),
 `head`, `scope` and the physical `evidenceRoot` at `<root>/qa/<issue>/<head>`.
 Project scope also requires `project` equal to `projectId`. Refresh the
 project state first. In `build` list each implementation task and its exact
 head once, omitting stages, canceled tasks and duplicates. Verify every
-member with get_issue in this session, including the closing task. Keep these
+member with `RetrieveEntities` (`Issue`) in this session, including the closing task. Keep these
 fields on the independently prepared expectations through any scenario
 selection. Republish older expectations with these identities after a
 fresh read. Launch checks them again before opening the pass.
 
 For working QA, include `issue` (key) and `issueId` (UUID) from the assignment in
-the target. After the parent reads the project, it must also call `get_issue`
+the target. After the parent reads the project, it must also call `RetrieveEntities` (`Issue`)
 and verify the assigned key, UUID, project, team and workspace before `before`
-with role `qa`. For an issue without a project the single parent `get_issue`
+with role `qa`. For an issue without a project the single parent `RetrieveEntities` (`Issue`)
 is sufficient. The tester still performs its own checks. Add the same session, target and read
 flags to [launch-claude](qa-claude-launch.md). Manual `open` is unavailable
 in Workbench. Add `--launch-id <launch.id>` to every `progress` command and
@@ -319,21 +315,19 @@ beginning before sending a continuation. Retry confirmation for the same
 launch. A failed recheck of the target revokes the previous confirmation,
 including when beginning another publication turn. An overlapping call
 or a successful read of a different target cannot repair a failed read.
-After a lost response reread list_comments or get_issue without repeating
-the write. Read comments from the first page, following each returned
-cursor until the final page. Read list_comments in small pages via limit
-(for example limit: 5); if Claude Code persists a large response to a file
-instead of inline JSON, restart from the first page without cursor using a
-smaller limit (down to 1). Use the most recent complete list. A later
+After a lost response reread comments or the issue via `RetrieveEntities` without repeating
+the write. Read comments from the first page (`offset: 0`), advancing `offset` until `hasMore` is false. Read comments in small pages via `limit`
+(for example `limit: 5`); if Claude Code persists a large response to a file
+instead of inline JSON, restart from the first page (`offset: 0`) using a
+smaller `limit` (down to 1). Use the most recent complete list. A later
 missing or changed comment invalidates the previous proof. Close the turn.
 After the tester's final reply and delivery receipt, the orchestrator must
-independently call get_issue with the assigned UUID and list_comments
-with that issueId through the last page, even without video. Wait for
+independently call `RetrieveEntities` on the assigned Issue UUID (metadata/attachments and comments through the last page), even without video. Wait for
 both results and use that exact report and download for confirm-publication.
 Earlier observations can block duplicates but cannot confirm the turn.
 Keep the normal verify-claude, publication and read-back
 sequence. QA uses its five operations. On receiving the full task, read
-get_issue by key and again by UUID, including id, uuid, projectId, teamId and
+`RetrieveEntities` (`Issue`) by key and again by UUID, including `identifier`, `id`, `project`, `team` and
 url. Pass that UUID in issueId for comments and in issue for both attachment
 operations. Use the exact foreground curl command in the publication
 prompt with every signed header in order. Require the full resource list

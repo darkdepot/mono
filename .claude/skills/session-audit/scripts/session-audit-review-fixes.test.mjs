@@ -320,11 +320,11 @@ test("confirm checks the target of an update and the saved words and links", (t)
     if (next.done) break;
     const sent = ok(w.env, ["op", "sent", next.key, "--session", ME, "--now", NOW]);
     const answer = linear.call(sent.call, NOW);
-    if (sent.call.tool === "save_issue" && sent.call.args.id) {
+    if (sent.call.tool === "UpdateIssue") {
       const wrong = run(w.env, ["op", "confirm", next.key, "--response", save(w, passUuid, "wrong.json", { id: "MONO-999", identifier: "MONO-999", statusType: "triage" }), "--session", ME, "--now", NOW]);
       assert.equal(wrong.status, 2, "another issue in Triage does not confirm the update");
     }
-    if (sent.call.tool === "save_issue" && !sent.call.args.id) {
+    if (sent.call.tool === "CreateIssue") {
       const altered = { ...answer, description: answer.description.replace("Make the first review step", "Something else") };
       const refused = run(w.env, ["op", "confirm", next.key, "--response", save(w, passUuid, "altered.json", altered), "--session", ME, "--now", NOW]);
       assert.equal(refused.status, 2, "a marker with other words does not confirm");

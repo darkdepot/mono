@@ -9,10 +9,8 @@ import { isMcpServerName } from "../settings.mjs";
 // app: else Codex's built-in Linear app connector, found in Codex's apps tool cache with both write tools: apps stay on
 // and only those two tools are pre-approved. Neither: the launch refuses and no attempt is spent.
 // MONO_CODEX_PROBE_BIN replaces the `codex` used for the probe (fixtures); CODEX_HOME locates config.toml and the cache.
-export const LINEAR_APP_WRITE_TOOLS = Object.freeze(["linear.save_comment", "linear.save_issue"]);
+export const LINEAR_APP_WRITE_TOOLS = Object.freeze(["linear.PostComment", "linear.EditComment", "linear.UpdateIssue"]);
 const DEFAULT_TITLES = Object.freeze({
-  "linear.save_comment": "Save comment",
-  "linear.save_issue": "Save issue",
   "linear.PostComment": "Post comment",
   "linear.EditComment": "Edit comment",
   "linear.UpdateIssue": "Update issue",
@@ -184,7 +182,7 @@ function appState(bin, env, cwd, codexHome) {
   // A per-app setting wins over apps._default, in both directions.
   const setting = name => get("apps", id, name) ?? get("apps", "_default", name);
   if (setting("enabled") === false) return { usable: false, disabled: `apps.${get("apps", id, "enabled") === false ? id : "_default"}.enabled = false turns the Linear app off` };
-  if (setting("destructive_enabled") === false) return { usable: false, disabled: "destructive_enabled = false (save_comment and save_issue are destructive)" };
+  if (setting("destructive_enabled") === false) return { usable: false, disabled: "destructive_enabled = false (PostComment, EditComment and UpdateIssue are destructive)" };
   if (setting("open_world_enabled") === false) return { usable: false, disabled: "open_world_enabled = false turns off the Linear app's write tools" };
   const tools = connectors.get(id);
   const enabledTools = [];

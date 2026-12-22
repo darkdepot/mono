@@ -19,7 +19,7 @@ if(args[0]==='exec') {
  const item=payload=>fresh.push({type:'response_item',payload}),prompt=args.at(-1);
  const turnId='text-turn-'+rows.length,start=()=>fresh.push({type:'event_msg',payload:{type:'task_started',turn_id:turnId}});
  if(!userBeforeStart||!rows.length)start();
- if(!rows.length){item({type:'function_call',name:'mcp__monotest__get_workspace',call_id:'workspace',arguments:'{}'});item({type:'function_call_output',call_id:'workspace',output:'{"name":"Test Space"}'});}
+ if(!rows.length){item({type:'function_call',name:'mcp__monotest__GetCurrentUser',call_id:'workspace',arguments:'{}'});item({type:'function_call_output',call_id:'workspace',output:'{"name":"Test Space"}'});}
  else {
   if(mode!=='drop-reply'||prompt==='Run text')item({type:'message',role:'user',content:[{type:'input_text',text:prompt}]});
   if(userBeforeStart)start();
@@ -39,7 +39,7 @@ let started=resume>=0;
 const input=readline.createInterface({input:process.stdin});
 input.on('line',line=>{
  const e=JSON.parse(line);if(e.type!=='user')return;
- if(!started){started=true;out({type:'assistant',message:{content:[{type:'tool_use',id:'workspace',name:'mcp__monotest__get_workspace',input:{}}]}});out({type:'user',message:{content:[{type:'tool_result',tool_use_id:'workspace',content:'{"name":"Test Space"}'}]}});}
+ if(!started){started=true;out({type:'assistant',message:{content:[{type:'tool_use',id:'workspace',name:'mcp__monotest__GetCurrentUser',input:{}}]}});out({type:'user',message:{content:[{type:'tool_result',tool_use_id:'workspace',content:'{"name":"Test Space"}'}]}});}
  else {
   if(plan?.nativeBackground&&planTurn===1&&!offerReady)throw new Error('owner replied while background notification was pending');
   if(args.includes('--replay-user-messages')&&mode!=='drop-reply')out(e);

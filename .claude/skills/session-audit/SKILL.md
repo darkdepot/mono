@@ -40,7 +40,7 @@ Follow `references/weekly-pass.md` in order:
 3. `signals --extra <file>` — rank mechanical + owner signals by cost and pick 3 seeded random sessions.
 4. Open the 3 random sessions and signals in order (one subagent each with `references/opening-brief.md`, chunks, tag `SKILL.md`/refs, and `candidates`), calling `opened` after each until `budget.exhausted`.
 5. `check <file>` on each subagent finding file from `runs/<uuid>/inbox/`.
-6. Read existing Linear issues referenced by `sameAs` (`get_issue`) into `inbox/linear.json`, then run `register --linear <file>`.
+6. Read existing Linear issues referenced by `sameAs` (`RetrieveEntities`) into `inbox/linear.json`, then run `register --linear <file>`.
 7. `select` — pick up to 5 Triage issues from confirmed recurring/high-cost pack findings still present in the latest release.
 8. `plan` — build sanitized `plan.json` (requires `reportTeam`/`projectId` and `triageTeam` in `<data root>/config.json`).
 9. Apply `plan.json` sequentially via `op next` → `op sent` → verbatim MCP call → read-back → `op confirm` (or `op lost` + `op reconcile`).

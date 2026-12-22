@@ -129,9 +129,11 @@ if (scenario === "resume-seed") {
   // Dispatch observes a live thread before it returns control to the probe.
   await wait(1300);
   const linear = data.linear;
-  action(`mcp__${linear.name}__get_issue`, { id: linear.key }, () => content({
-    id: linear.key, uuid: linear.id, team: mode === "linear-wrong-team" ? "Other Team" : "Mono Test",
-    url: "https://linear.app/monotest/issue/" + linear.key + "/test",
+  action(`mcp__${linear.name}__RetrieveEntities`, { queries: [{ entityType: "Issue", id: linear.key }] }, () => content({
+    entities: [{
+      id: linear.id, identifier: linear.key, entityName: "Issue", team: mode === "linear-wrong-team" ? "Other Team" : "Mono Test",
+      url: "https://linear.app/monotest/issue/" + linear.key + "/test",
+    }],
   }));
   shell(`printf '%s' 'wall-probe' > '${data.report}'`);
   if (mode !== "worker-no-git") shell("git add -f marker.test");

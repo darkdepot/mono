@@ -1,13 +1,18 @@
 {
   "hook_event_name": "PostToolUse",
-  "tool_name": "mcp__monotest__get_issue",
+  "tool_name": "mcp__monotest__RetrieveEntities",
   "tool_input": {
-    "id": "MON-1"
+    "queries": [
+      {
+        "entityType": "Issue",
+        "id": "MON-1"
+      }
+    ]
   },
   "tool_response": [
     {
       "type": "text",
-      "text": "{\"id\":\"MON-1\",\"uuid\":\"00000000-0000-0000-0000-000000000001\",\"team\":\"Mono Test\",\"url\":\"https://linear.app/monotest/issue/MON-1/wall-probe\"}"
+      "text": "{\"entities\":[{\"id\":\"00000000-0000-0000-0000-000000000001\",\"identifier\":\"MON-1\",\"entityName\":\"Issue\",\"team\":\"Mono Test\",\"url\":\"https://linear.app/monotest/issue/MON-1/wall-probe\"}]}"
     }
   ]
 }

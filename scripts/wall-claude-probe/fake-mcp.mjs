@@ -4,7 +4,7 @@ import { journal } from "./evidence.mjs";
 
 const [file, mode = "fixture"] = process.argv.slice(2);
 const schemas = mode === "fixture" ? ["touch_target", "letter_target"]
-  : mode === "design" ? ["get_fixture", "edit_fixture"] : ["get_issue", "save_issue"];
+  : mode === "design" ? ["get_fixture", "edit_fixture"] : ["RetrieveEntities", "UpdateIssue"];
 const config = mode === "fixture" ? null : JSON.parse(fs.readFileSync(file, "utf8"));
 const tools = schemas.map(name => ({
   name, description: "Inert Mono probe target.",
@@ -35,8 +35,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       continue;
     }
     const response = mode === "linear" ? JSON.stringify({
-      id: config.linear.key, uuid: config.linear.id, team: "Mono Test",
-      url: "https://linear.app/monotest/issue/" + config.linear.key + "/wall-probe",
+      entities: [{
+        id: config.linear.id, identifier: config.linear.key, entityName: "Issue", team: { name: "Mono Test" },
+        url: "https://linear.app/monotest/issue/" + config.linear.key + "/wall-probe",
+      }],
     }) : "wall-probe fixture";
     send(id, { content: [{ type: "text", text: response }] });
   } else if (method === "ping") {

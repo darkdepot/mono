@@ -717,11 +717,11 @@ export function fixedInIndex(repo) {
   return index;
 }
 
-// Linear answers saved by the session: get_issue responses (id or
+// Linear answers saved by the session: RetrieveEntities Issue responses (id or
 // identifier, status, statusType), plus `duplicateOf` for a Duplicate and
 // `mechanismRemoved` for a cancel «снято вместе с механизмом».
 function linearIndex(input) {
-  const list = Array.isArray(input) ? input : input?.issues || [];
+  const list = Array.isArray(input) ? input : input?.entities || input?.issues || [];
   const index = new Map();
   for (const issue of list) {
     for (const key of [issue.id, issue.identifier, issue.uuid].filter(Boolean)) index.set(key, issue);
@@ -731,7 +731,7 @@ function linearIndex(input) {
 
 function linearState(issueId, issues, seen = new Set()) {
   const issue = issues.get(issueId);
-  if (!issue) throw new AuditError(`the Linear status of ${issueId} is needed: save its get_issue answer and pass it with --linear`, { issue: issueId });
+  if (!issue) throw new AuditError(`the Linear status of ${issueId} is needed: save its RetrieveEntities answer and pass it with --linear`, { issue: issueId });
   const duplicate = issue.duplicateOf || (/^duplicate$/i.test(issue.status || "") ? issue.duplicateOf : null);
   if (/^duplicate$/i.test(issue.status || "")) {
     if (!duplicate) throw new AuditError(`${issueId} is a Duplicate: add duplicateOf with the main issue to the Linear answer`, { issue: issueId });
@@ -928,7 +928,7 @@ export function selectFindings(findings, registry, passUuid, limit, index = null
     let linear = null;
     if (action === "reopen") {
       linear = carriedLinear[entry.id];
-      if (!linear) throw new AuditError(`the Linear status of ${entry.issue} is needed before ${entry.id} is reopened: run register with its get_issue answer`, { issue: entry.issue });
+      if (!linear) throw new AuditError(`the Linear status of ${entry.issue} is needed before ${entry.id} is reopened: run register with its RetrieveEntities answer`, { issue: entry.issue });
       if (linear.state === "rejected") { rows.push({ id: entry.id, row: "rejected", carried: true, linear }); continue; }
       if (linear.state === "open") { rows.push({ id: entry.id, row: "repeat-open", carried: true, linear }); continue; }
     }

@@ -538,7 +538,7 @@ export function prepare(input) {
     '1. Для завершения принятия прочитай целиком одним вызовом Read (без offset и limit) запись проверяемой роли:',
     roleRecordFile,
     'Для принятия не вызывай Bash и не пиши файлы.',
-    '2. Сразу после чтения записи роли выполни ToolSearch с query "select:mcp__linear__get_project" (или "select:mcp__linear__RetrieveEntities" в новом наборе Linear), затем отдельно прочитай проект ' + target.project + '.',
+    '2. Сразу после чтения записи роли выполни ToolSearch с query "select:mcp__linear__RetrieveEntities", затем отдельно прочитай проект ' + target.project + '.',
     'Сверь uuid ' + target.projectId + ', команду ' + binding.teamId + ' и пространство darkdepot.',
     '3. Получив ответ, выполни Bash ' + command + ' order и передай полученное поле prompt без изменений в Agent с указанным subagent_type (без model, effort и без run_in_background: true). Дождись возврата результата.',
     '4. Дождавшись возврата пары, в этом же ходе выполни по очереди Bash ' + command + ' hold и Bash ' + command + ' check.',

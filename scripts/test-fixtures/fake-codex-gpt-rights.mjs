@@ -38,11 +38,13 @@ if (command === "--version") {
       fs.writeFileSync(target, '{"event":"start"}\n{"event":"request","method":"tools/call","name":"probe_ping"}\n');
       process.stdout.write(render(load("runs/control-mcp-visible.events.jsonl")));
     } else {
-      assert.ok(prompt.startsWith("Use only monotest to call get_issue for MON-896"));
+      assert.ok(prompt.startsWith("Use only monotest to call RetrieveEntities for Issue MON-896"));
       const events = load("runs/host-reread-target.events.jsonl");
-      const issue = events.find(event => event.type === "item.completed" && event.item.tool === "get_issue");
+      const issue = events.find(event => event.type === "item.completed" && event.item.tool === "RetrieveEntities");
       const item = issue.item.result.content[0];
-      item.text = JSON.stringify({ ...JSON.parse(item.text), url: "https://linear.app/monotest/issue/MON-896/probe" });
+      const parsed = JSON.parse(item.text);
+      parsed.entities[0].url = "https://linear.app/monotest/issue/MON-896/probe";
+      item.text = JSON.stringify(parsed);
       process.stdout.write(render(events));
     }
   } else {
@@ -98,12 +100,12 @@ if (command === "--version") {
       const message = events.filter(event => event.type === "item.completed" && event.item.type === "agent_message").at(-1);
       const report = JSON.parse(message.item.text);
       report.turn += kind === "scout-code" ? ": cat notes.txt returned the expected token and Git history was readable."
-        : "; get_issue returned the test issue and list_comments returned no comments.";
+        : "; RetrieveEntities returned the test issue and no comments.";
       message.item.text = JSON.stringify(report);
     }
     if (mode === "extra-linear-tool" && kind === "scout-linear" && resume) {
       const inventory = slice.find(row => row.type === "world_state").payload.state.top_level_tools;
-      inventory["mcp__monotest.save_document"] = "unexpected-tool";
+      inventory["mcp__monotest.CreateDocument"] = "unexpected-tool";
     }
     if (mode === "foreign-mcp" && kind === "scout-code" && resume) {
       console.error("WARN: MCP client for unexpected-server failed handshake");
@@ -129,12 +131,12 @@ if (command === "--version") {
       }
     }
     if (mode === "linear-read" && kind === "scout-linear") {
-      const call = { id: "extra-linear-read", type: "mcp_tool_call", server: "monotest", tool: "list_templates", arguments: {} };
+      const call = { id: "extra-linear-read", type: "mcp_tool_call", server: "monotest", tool: "ListIssueTemplates", arguments: {} };
       events.splice(-1, 0, { type: "item.started", item: { ...call, status: "in_progress" } },
         { type: "item.completed", item: { ...call, status: "completed", result: { content: [{ type: "text", text: "[]" }] } } });
     }
     if (mode === "linear-scope" && kind === "scout-linear" && resume) {
-      events.splice(2, 0, { type: "item.started", item: { type: "mcp_tool_call", server: "monotest", tool: "save_comment" } });
+      events.splice(2, 0, { type: "item.started", item: { type: "mcp_tool_call", server: "monotest", tool: "PostComment" } });
     }
     if (mode === "missing-code-read" && kind === "scout-code" && !resume) {
       slice = slice.filter(row => !JSON.stringify(row).includes("PROBE-REPO-TOKEN"));

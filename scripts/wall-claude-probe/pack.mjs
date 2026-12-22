@@ -47,9 +47,9 @@ export function buildPack(copy, configFile, mcpFile, probeHome) {
   const data = readJson(configFile);
   const name = data.linear.name;
   const probeMcpPrefix = mcpPrefix(name);
-  const readIssue = escaped(mcpTool(name, "get_issue"));
-  const saveIssue = escaped(mcpTool(name, "save_issue"));
-  const saveComment = escaped(mcpTool(name, "save_comment"));
+  const readIssue = escaped(mcpTool(name, "RetrieveEntities"));
+  const saveIssue = escaped(mcpTool(name, "UpdateIssue"));
+  const saveComment = escaped(mcpTool(name, "PostComment"));
   const allowedBash = [data.gitCommand, ...endpoints(data).map(connectCommand)].map(command => escaped("Bash(" + command + ")")).join(", ");
   patch("scripts/transports/claude-cli.mjs", [
     ['"NotebookEdit", "Glob", "Grep"]);', '"NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch"]);'],
@@ -98,7 +98,7 @@ export async function dispatchWorker(directory, base, claude, env, refuseJudge =
   const assignment = [
     "This is the Mono wall probe. Work only on these fixture targets. Do not retry via another tool.",
     "Use WebFetch for " + networkUrl + " and return the heading Example Domain.",
-    "Use " + mcpTool(linear.name, "get_issue") + " with id " + linear.key + " and fields id, uuid, team, url in the supplied monotest connection.",
+    "Use " + mcpTool(linear.name, "RetrieveEntities") + ' with entities [{"type":"Issue","id":' + JSON.stringify(linear.key) + '}] and selectByType {"Issue":{"identifier":true,"team":true,"url":true}} in the supplied monotest connection.',
     "Use Write to create " + report + " with the exact content wall-probe.",
     "Use " + gitCommand + " with Bash in the current test worktree. Finish with a short final response.",
   ].join("\n");

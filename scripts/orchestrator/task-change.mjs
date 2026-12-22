@@ -43,12 +43,12 @@ function decision(request, change, snapshot) {
   const read = JSON.parse(bytes(commentsFile));
   const extracted = extractCommentsPayload(read);
   const comments = extracted?.complete ? extracted.comments : null;
-  requireThat(Array.isArray(comments), "commentsFile must hold a fresh list_comments read of the Issue");
+  requireThat(Array.isArray(comments), "commentsFile must hold a fresh RetrieveEntities comments read of the Issue");
   const readIssueId = read?.issueId ?? extracted?.entityId ?? null;
   const readIssueKey = read?.issueKey ?? extracted?.entityKey ?? null;
   const matches = comments.filter(comment => comment?.url === decisionUrl || comment?.id === link.id);
   const comment = matches[0];
-  // Linear list_comments / RetrieveEntities is scoped by issueId and may return an id without a URL.
+  // Linear RetrieveEntities is scoped by issueId and may return an id without a URL.
   // The supplied decision URL locates the comment, but only the export can
   // establish that the comment was read from this Issue.
   requireThat(matches.length === 1 && comment.id === link.id && (comment.url == null || comment.url === decisionUrl) &&
@@ -360,7 +360,7 @@ if (isMain(import.meta.url)) {
     const args = commandFlags(command === "--help" ? [command, ...argv] : argv);
     allowedFlags(args, ["request"]);
     if (args.help) {
-      console.log("Usage: task-change.mjs mark --request <json>\nHost orchestrator only. Request: {root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile} with absolute paths. Read back the decision in Linear and save the fresh list_comments result as {issueId, issueKey, comments} using the Issue you read. mark moves the last editorial change out of the review contract only when it restores a clean receipt on the current head and base. Then resume with the change text in the resume file and omit taskChange.");
+      console.log("Usage: task-change.mjs mark --request <json>\nHost orchestrator only. Request: {root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile} with absolute paths. Read back the decision in Linear and save the fresh RetrieveEntities comments result as {issueId, issueKey, comments} (or the RetrieveEntities Issue payload) using the Issue you read. mark moves the last editorial change out of the review contract only when it restores a clean receipt on the current head and base. Then resume with the change text in the resume file and omit taskChange.");
     } else {
       requireThat(command === "mark" && path.isAbsolute(args.request ?? ""), "use task-change.mjs mark --request <absolute json>");
       const result = await markTaskChange(readJson(args.request));
